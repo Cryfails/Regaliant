@@ -137,12 +137,16 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
         (0x28c6c, 26, 16, "draw.color.view_mip"),
         (0x28ec0, 28, 16, "draw.color.max_mip"),
         (0x28ee0, 24, 4, "draw.color.resource_type"),
+        (0x28ee0, 14, 32, "draw.color.sw_mode"),
     ] {
         let before = ctx_reg(&regs, address);
         let mask = (encodings - 1) << shift;
         for value in 0..encodings {
             write(&mut regs, address, before & !mask | value << shift);
-            let passed = if address == 0x28ee0 {
+            let passed = if rule == "draw.color.sw_mode" {
+                // Every COLOR_SW_MODE is named: the guest sync, not the decode, refuses the modes with no layout.
+                true
+            } else if address == 0x28ee0 {
                 value != 2
             } else if address == 0x28c70 {
                 // 8_8_8_8 UNORM STD: 8IN16 and 8IN32 permute its byte channels (covcb2t2r); 8IN64 does not.

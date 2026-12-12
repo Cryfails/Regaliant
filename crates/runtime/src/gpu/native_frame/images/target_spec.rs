@@ -178,13 +178,23 @@ fn color_target_view_checked<const OBSERVE: bool>(view: u32, attrib2: u32, attri
     let mip = checks.require_field(TargetField::ColorMip(view), name::TARGET_VIEW, "CB_COLOR_VIEW.MIP_LEVEL")?;
     let max_mip = checks.require_field(TargetField::ColorMaxMip(attrib2), name::TARGET_VIEW, "CB_COLOR_ATTRIB2.MAX_MIP")?;
     let resource = checks.require_field(TargetField::ColorResource(attrib3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.RESOURCE_TYPE")?;
+    let sw_mode = checks.require_field(TargetField::ColorSwMode(attrib3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.COLOR_SW_MODE")?;
     let slices = checks.require_field(TargetField::ColorOrder(first, last), name::TARGET_VIEW, "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START")?;
-    Ok((mip && max_mip && resource && slices).then_some((first, last)))
+    Ok((mip && max_mip && resource && sw_mode && slices).then_some((first, last)))
 }
 
 #[inline(always)]
 fn color_resource_supported(encoding: u32) -> bool {
     encoding != 2
+}
+
+/// CB_COLORn_ATTRIB3.COLOR_SW_MODE (bits 18:14, Mesa `gfx103.json` type CB_COLOR0_ATTRIB3) is a field of its own at the view: every one of its 32
+/// values names a surface layout (AMD `ADDR_SW_MODE`), so the field is named and never refused here. Which modes the guest surface has a layout
+/// for is the guest sync's refusal (`image_guest_layout_unknown`, `swizzle_mode_not_on_chip`), which stays the first stop of a mode with none
+/// (covcb2t2r2b: no target decode refusal comes before it).
+#[inline(always)]
+fn color_sw_mode_named(_value: u32) -> bool {
+    true
 }
 
 #[inline(always)]
@@ -211,6 +221,7 @@ enum TargetField {
     ColorMip(u32),
     ColorMaxMip(u32),
     ColorResource(u32),
+    ColorSwMode(u32),
     ColorOrder(u32, u32),
     DepthMip(u32),
     DepthMaxMip(u32),
@@ -233,6 +244,7 @@ fn target_field_predicate<P: rdna::seal::EvaluationPolicy>(
         TargetField::ColorMip(value) => value & 0x3c00_0000 == 0,
         TargetField::ColorMaxMip(value) => value >> 28 == 0,
         TargetField::ColorResource(value) => color_resource_supported((value >> 24) & 3),
+        TargetField::ColorSwMode(value) => color_sw_mode_named(value),
         TargetField::ColorOrder(first, last) => last >= first,
         TargetField::DepthMip(value) => value & 0x3c00_0000 == 0,
         TargetField::DepthMaxMip(value) => value & 0xf_0000 == 0,
@@ -416,6 +428,7 @@ fn target_field_partition(
         "CB_COLOR_VIEW.MIP_LEVEL" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x4000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorMip(word), class, pass)),
         "CB_COLOR_ATTRIB2.MAX_MIP" if !regs.proven_addr(a2) => [(0x0, "accepted", true), (0x10000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorMaxMip(word), class, pass)),
         "CB_COLOR_ATTRIB3.RESOURCE_TYPE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x1000000, "accepted", true), (0x2000000, "refused", false), (0x3000000, "accepted", true)].into_iter().all(|(word, class, pass)| check(TargetField::ColorResource(word), class, pass)),
+        "CB_COLOR_ATTRIB3.COLOR_SW_MODE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x4000, "accepted", true), (27 << 14, "accepted", true), (0x7c000, "accepted", true)].into_iter().all(|(word, class, pass)| check(TargetField::ColorSwMode(word), class, pass)),
         "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorOrder(word, 0), class, pass)),
         "DB_DEPTH_VIEW.MIPID" if !regs.proven_addr(0x28008) => [(0x0, "accepted", true), (0x4000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthMip(word), class, pass)),
         "DB_Z_INFO.MAXMIP" if !regs.proven_addr(0x28040) => [(0x0, "accepted", true), (0x10000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthMaxMip(word), class, pass)),
@@ -454,6 +467,7 @@ pub(in crate::gpu::native_frame) fn seal_target_fields_fixture() -> rdna::seal::
         ("draw.color.view_mip", "CB_COLOR_VIEW.MIP_LEVEL", false),
         ("draw.color.max_mip", "CB_COLOR_ATTRIB2.MAX_MIP", false),
         ("draw.color.resource_type", "CB_COLOR_ATTRIB3.RESOURCE_TYPE", false),
+        ("draw.color.sw_mode", "CB_COLOR_ATTRIB3.COLOR_SW_MODE", false),
         ("draw.color.slice_order", "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START", false),
         ("draw.depth.view_mip", "DB_DEPTH_VIEW.MIPID", true),
         ("draw.depth.max_mip", "DB_Z_INFO.MAXMIP", true),
@@ -506,6 +520,10 @@ fn target_requirement(regs: &Regs, slot: Option<u32>, field: &'static str, pass:
         "CB_COLOR_ATTRIB3.RESOURCE_TYPE" => ("draw.color.resource_type", {
             let value = word(a3).map(|word| (word >> 24) & 3);
             (wifdraw::field(value, 4, color_resource_supported), value.map(u64::from))
+        }),
+        "CB_COLOR_ATTRIB3.COLOR_SW_MODE" => ("draw.color.sw_mode", {
+            let value = word(a3).map(|word| (word >> 14) & 31);
+            (wifdraw::field(value, 32, |_| true), value.map(u64::from))
         }),
         "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" => ("draw.color.slice_order", ordered(view)),
         "DB_DEPTH_VIEW.MIPID" => ("draw.depth.view_mip", known(0x28008, 0x3c00_0000, 0)),

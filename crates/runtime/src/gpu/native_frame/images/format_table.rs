@@ -257,8 +257,10 @@ pub(crate) fn srgb_twin(format: vk::Format) -> Option<vk::Format> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ColorPlan {
     pub format: vk::Format,
-    /// `rdna::translate::MrtSpec::swz`: channel `j` of `format` stores exported component `mrt_swz_source(swz, j)`; 0: none.
-    pub swz: u16,
+    /// `rdna::translate::MrtSpec::swz`: bits 0 to 15: channel `j` of `format` stores exported component `mrt_swz_source(swz, j)`, 0 none; bits
+    /// 16 to 31 (`rdna::translate::cbpack::code_of`, covcb2t2r2b): `format` is the unsigned integer format of the element's size, and the pixel
+    /// stage's second form writes the element's bytes as the CB would (conversion, field order, ENDIAN); 0: none.
+    pub swz: u32,
 }
 
 /// Mesa gfx10 ColorFormat and SurfaceNumber enums plus Linux's gfx10.3
@@ -319,7 +321,7 @@ pub(crate) fn color_plan(layout: u32, kind: u32, swap: u32) -> Result<ColorPlan,
     let order = rdna::translate::mrt_order(channels, swap as u8).ok_or("component swap order is not defined for this channel count")?;
     let swz = rdna::translate::mrt_swz_of(order);
     srgb_order_ok(format, channels, swz)?;
-    Ok(ColorPlan { format, swz })
+    Ok(ColorPlan { format, swz: u32::from(swz) })
 }
 
 /// Vulkan encodes R, G and B of an sRGB format and leaves A as it is (Vulkan Formats, sRGB color space): a sRGB format takes an order only where
@@ -341,7 +343,7 @@ fn srgb_order_ok(format: vk::Format, channels: u8, swz: u16) -> Result<(), &'sta
 /// channel is one byte that is a permutation of the channels, so it composes with the swap order: 8_8 under 8IN16 exchanges its two channels,
 /// 8_8_8_8 under 8IN16 exchanges each pair, and under 8IN32 reverses all four. A wider channel, 8IN64 and a unit that spans pixels are no
 /// channel permutation (named refusals).
-pub(crate) fn color_plan_endian(layout: u32, kind: u32, swap: u32, endian: u32) -> Result<ColorPlan, &'static str> {
+fn plain_plan_endian(layout: u32, kind: u32, swap: u32, endian: u32) -> Result<ColorPlan, &'static str> {
     if endian == 0 {
         return color_plan(layout, kind, swap);
     }
@@ -363,24 +365,65 @@ pub(crate) fn color_plan_endian(layout: u32, kind: u32, swap: u32, endian: u32) 
     }
     let swz = rdna::translate::mrt_swz_of(out);
     srgb_order_ok(format, channels, swz)?;
-    Ok(ColorPlan { format, swz })
+    Ok(ColorPlan { format, swz: u32::from(swz) })
+}
+
+/// The unsigned integer format of an element of `bytes` bytes (1, 2, 4, 8, 16), the format a packed colour target stores the console's bytes in
+/// (`rdna::translate::cbpack`): the engine's own image of the memory the CB writes.
+pub(crate) fn pack_format(bytes: u8) -> vk::Format {
+    match bytes {
+        1 => vk::Format::R8_UINT,
+        2 => vk::Format::R16_UINT,
+        4 => vk::Format::R32_UINT,
+        8 => vk::Format::R32G32_UINT,
+        _ => vk::Format::R32G32B32A32_UINT,
+    }
+}
+
+/// [`plain_plan_endian`], and where no Vulkan format holds the console's bytes in an order a channel permutation reaches, the packed plan
+/// (covcb2t2r2b): the unsigned integer format of the element's size with the CB's conversion in the pixel stage's second form
+/// (`rdna::translate::cbpack::plan`: scaled types, the reversed packed orders, every channel wider than a byte under ENDIAN, 8IN64, and a
+/// format the created device does not offer). Where neither is defined the plain plan's refusal is the answer (so the refusal names do not change).
+pub(crate) fn color_plan_endian(layout: u32, kind: u32, swap: u32, endian: u32) -> Result<ColorPlan, &'static str> {
+    plain_plan_endian(layout, kind, swap, endian).or_else(|why| {
+        if layout > 31 || kind > 7 || swap > 3 || endian > 3 {
+            return Err(why);
+        }
+        let p = rdna::translate::cbpack::plan(layout, kind, swap, endian).map_err(|_| why)?;
+        Ok(ColorPlan { format: pack_format(p.bytes), swz: rdna::translate::cbpack::code_of(layout, kind, swap, endian) })
+    })
 }
 
 /// Which of the target's channels the channel mask of Vulkan's colorWriteMask takes: the CB_TARGET_MASK nibble (bit 0 R .. bit 3 A) names
 /// exported components, as Mesa radv builds CB_TARGET_MASK from the API's colour write mask unchanged (`radv_cmd_buffer.c`, `cb_target_mask =
 /// color_write_enable & color_write_mask`) for every format, including alpha-only ones (`radv_shader_graphics.c`, `colormask` of the
 /// format is checked against the same bits); the CB swaps after masking. So channel `j` of a permuted target (`swz`, of a format of `channels`
-/// channels) is written when the component it stores is enabled.
-pub(crate) fn stored_write_mask(mask: u8, swz: u16, channels: u8) -> u8 {
+/// channels) is written when the component it stores is enabled. A packed target (`swz` bits 16 to 31) has one channel for each 32 bit word
+/// of its element: a word is written when every component it stores is enabled (a word none of whose components is enabled keeps its
+/// bytes); [`packed_mask_partial`] names the mixed case, which no Vulkan write mask expresses.
+pub(crate) fn stored_write_mask(mask: u8, swz: u32, channels: u8) -> u8 {
     if swz == 0 {
         return mask;
+    }
+    if let Some(p) = rdna::translate::cbpack::plan_of(swz) {
+        return (0..p.words()).fold(0u8, |m, w| m | u8::from(p.word_comps(w) & !mask == 0) << w);
     }
     (0..usize::from(channels)).fold(0u8, |m, j| m | (mask >> rdna::translate::mrt_swz_source(swz, j) & 1) << j)
 }
 
-/// The components (bit 0 R .. bit 3 A) a permuted target stores; None for a target with no permutation (the format's own channels are
+/// Whether the write mask `mask` enables some but not all of the components a 32 bit word of a packed target's element stores: the CB
+/// would write those fields and keep the word's others, and a Vulkan color write mask cannot select bits of a channel (no framebuffer fetch
+/// or read-modify-write of an attachment is a native way). False for a target with no pack.
+pub(crate) fn packed_mask_partial(mask: u8, swz: u32) -> bool {
+    rdna::translate::cbpack::plan_of(swz).is_some_and(|p| (0..p.words()).any(|w| p.word_comps(w) & mask != 0 && p.word_comps(w) & !mask != 0))
+}
+
+/// The components (bit 0 R .. bit 3 A) a permuted or packed target stores; None for a target with no permutation (the format's own channels are
 /// checked by `draw::reads::format_channels`).
-pub(crate) fn stored_components(swz: u16, channels: u8) -> Option<u8> {
+pub(crate) fn stored_components(swz: u32, channels: u8) -> Option<u8> {
+    if let Some(p) = rdna::translate::cbpack::plan_of(swz) {
+        return Some(p.stored());
+    }
     (swz != 0).then(|| (0..usize::from(channels)).fold(0u8, |m, j| m | 1 << rdna::translate::mrt_swz_source(swz, j)))
 }
 

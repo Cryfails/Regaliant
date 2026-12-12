@@ -876,6 +876,20 @@ fn form_need(p: &StageIo, tgt: &Targets, state: &EmitState, sel: ColorSelect) ->
     }
     let mut classes = 0u16;
     for slot in 0..count {
+        // A packed target (`ColorTarget::swz`, covcb2t2r2b) writes one unsigned output of the element's bytes whatever class the program's
+        // data has (`rdna::translate::mrt_slot_classes`); the data must be of the class its number type reads (the float and normalized
+        // and scaled types read floats, UINT unsigned, SINT signed values) or the draw is `mrt_class_mismatch`, as for any slot.
+        if p.mrt_mask >> slot & 1 != 0 && let Some(pack) = tgt.colors[slot].and_then(|t| rdna::translate::cbpack::plan_of(t.swz)) {
+            let want = match pack.num {
+                rdna::translate::cbpack::Num::Uint => 2,
+                rdna::translate::cbpack::Num::Sint => 1,
+                _ => 0,
+            };
+            if u32::from(p.mrt_classes[slot]) >> want & 1 == 0 {
+                return Err(refusal::MRT_CLASS_MISMATCH);
+            }
+            continue;
+        }
         if tgt.colors[slot].is_none() || p.mrt_mask >> slot & 1 == 0 || p.mrt_split >> slot & 1 == 0 {
             continue;
         }
@@ -2260,6 +2274,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         let mut blend = state.colors[i];
         // The CB's write mask names exported components; a target whose channels hold them in another order is masked by channel
         // (`format_table::stored_write_mask`).
+        if super::images::format_table::packed_mask_partial(sel.mask(i), slot.swz) {
+            return Err(ds::refusal::PACK_MASK_PARTIAL);
+        }
         blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(super::images::format_table::stored_write_mask(sel.mask(i), slot.swz, super::images::format_table::target_channels(slot.format))));
         if enable {
             // A slot whose CB_COLORn_INFO.BLEND_BYPASS is set, or whose number type is UINT or SINT (AMD drivers always bypass there: Mesa
@@ -4072,7 +4089,7 @@ fn overwrite_samples_interior(state: &EmitState) -> bool {
 
 /// Whether a draw whose colour write mask is `mask` (CB_TARGET_MASK and CB_SHADER_MASK, exported components) writes the target's surface
 /// (a target with a component order, `swz` nonzero, stores only the components its order names).
-fn color_enabled(mask: u8, swz: u16, surface: &Surface) -> bool {
+fn color_enabled(mask: u8, swz: u32, surface: &Surface) -> bool {
     mask & super::images::format_table::stored_components(swz, super::images::format_table::target_channels(surface.format)).unwrap_or_else(|| reads::format_channels(surface.format)) != 0
 }
 
@@ -7595,7 +7612,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
         // The slots whose target stores the pixel stage's components in another order (`ColorTarget::swap`) the draw writes: one pass
         // over at most 8 slots, no allocation; a draw whose targets keep the format's own order pays nothing more.
-        let mut swz = [0u16; 8];
+        let mut swz = [0u32; 8];
         for slot in 0..tgt.color_count() {
             if let Some(t) = tgt.colors[slot].filter(|t| t.swz != 0 && p.mrt_mask >> slot & 1 != 0 && sel.mask(slot) != 0) {
                 swz[slot] = t.swz;

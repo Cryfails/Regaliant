@@ -1768,7 +1768,7 @@ pub(crate) fn half_to_f<H: EmissionHook>(tr: &mut T<'_, H>, raw: Word, hi: bool)
 /// 65504). Each half that rounded away from zero (its unpacked magnitude above the input's, as
 /// integer bit tests a driver cannot fold) steps back one ulp: a magnitude step in sign-magnitude,
 /// so no borrow. A NaN input stays as packed; an infinity packs exactly. (`Spec::pkrtz_rtz`.)
-fn pkrtz_toward_zero<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word, h: Word) -> R<Word> {
+pub(crate) fn pkrtz_toward_zero<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word, h: Word) -> R<Word> {
     let back = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, h)?;
     let mut sub = tr.u(0);
     for (i, x) in [a, b].into_iter().enumerate() {

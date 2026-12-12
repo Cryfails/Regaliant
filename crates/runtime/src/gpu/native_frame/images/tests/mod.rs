@@ -20,6 +20,7 @@ mod createinfo;
 mod formats;
 mod covcb2t;
 mod covcb2t2r;
+mod covcb2t2r2b;
 pub(super) mod refill;
 #[path = "../../issue/allwhy/what_if/wifdraw/witness_targets.rs"]
 pub(in crate::gpu::native_frame) mod witness_targets;

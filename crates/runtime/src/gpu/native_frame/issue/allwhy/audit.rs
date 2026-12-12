@@ -302,6 +302,7 @@ const TARGET_GUARDS: &[(&str, &str, &str)] = &[
     ("images/target_spec.rs", "color_target_view_checked", "\"CB_COLOR_VIEW.MIP_LEVEL\""),
     ("images/target_spec.rs", "color_target_view_checked", "\"CB_COLOR_ATTRIB2.MAX_MIP\""),
     ("images/target_spec.rs", "color_target_view_checked", "\"CB_COLOR_ATTRIB3.RESOURCE_TYPE\""),
+    ("images/target_spec.rs", "color_target_view_checked", "\"CB_COLOR_ATTRIB3.COLOR_SW_MODE\""),
     ("images/target_spec.rs", "color_target_view_checked", "\"CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START\""),
     ("images/target_spec.rs", "depth_target_view_checked", "\"DB_DEPTH_VIEW.MIPID\""),
     ("images/target_spec.rs", "depth_target_view_checked", "\"DB_Z_INFO.MAXMIP\""),

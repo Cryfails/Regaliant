@@ -870,7 +870,9 @@ fn fixm6dev_stencil_copy_probe() {
 /// Ignored: run by name with `--include-ignored --nocapture`. Research only.
 #[test]
 #[ignore = "research probe of the stencil copy: four child processes, run by name"]
-fn fixm6dev_probe_in_fresh_processes() {
+fn fixm6dev_stencil_copy_probe_in_fresh_processes() {
+    // Holds `DEVICE` for the four runs, so the in-process probe above (which takes it) never runs beside them: each run is alone on the device.
+    let _device = crate::mem::test_state::DEVICE.lock();
     let probe = concat!(module_path!(), "::fixm6dev_stencil_copy_probe");
     let (_, probe) = probe.split_once("::").expect("test path");
     let mut lost = 0;

@@ -103,6 +103,8 @@ pub(super) struct ObjectView {
     pub float_mode: rdna::translate::floatmode::FloatMode,
     /// The stage's own VGPR allocation, the VGPRS field of the same RSRC1 pair (`rdna::translate::Spec::vgprs`).
     pub vgprs: u8,
+    /// The stage's RSRC2 SHARED_VGPR_CNT ([31:28], `rdna::vgprs::Allocation::shared`).
+    pub shared_vgprs: u8,
 }
 
 /// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
@@ -165,11 +167,13 @@ impl ObjectView {
         // The stage's RSRC1 (FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL): a header without it refuses by name.
         let (rsrc1_pair, stage) = if kind == BUNDLE_VERTEX { (GS_RSRC1_PAIR, rdna::translate::Stage::Vertex) } else { (PS_RSRC1_PAIR, rdna::translate::Stage::Fragment) };
         let mut found = object[sh_at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc1_pair)).map(|p| rd32(p, 4).unwrap());
+        // The stage's RSRC2 EXCP_EN (PS [24:16], GS [15:7]) and SHARED_VGPR_CNT ([31:28]): the registers the draw's spec reads them from (`stagedecode`).
+        let excp_shift = if kind == BUNDLE_VERTEX { 7 } else { 16 };
         let (float_mode, vgprs) = match (found.next(), found.next()) {
-            (Some(v), None) => (rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v), (v & rdna::vgprs::FIELD_MASK) as u8),
+            (Some(v), None) => (rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v).with_excp(value >> excp_shift), (v & rdna::vgprs::FIELD_MASK) as u8),
             _ => return Err(rdna::translate::floatmode::refusal::HEADER_MISSING),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & if kind == BUNDLE_VERTEX { rdna::translate::RSRC2_TRAP_PRESENT } else { rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs })
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & if kind == BUNDLE_VERTEX { rdna::translate::RSRC2_TRAP_PRESENT } else { rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs, shared_vgprs: (value >> 28 & 0xF) as u8 })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -882,7 +886,7 @@ pub(super) fn build_program(
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
     let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
     vspec.float_mode = Some(vs.stage.view.float_mode);
-    vspec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(vs.stage.view.vgprs), vspec.wave64));
+    vspec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(vs.stage.view.vgprs), vspec.wave64).with_shared(u32::from(vs.stage.view.shared_vgprs) << 28));
     vspec.clip_planes = true;
     vspec.resources = vs_resources.to_vec();
     let record = |stage: &Stage, spec: &rdna::translate::Spec| StageRecord {
@@ -894,7 +898,7 @@ pub(super) fn build_program(
             let px = entry.stage.view.pixel().ok_or("object_stage_kind")?;
             let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, entry.stage.view.trap_present, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
             spec.float_mode = Some(entry.stage.view.float_mode);
-            spec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(entry.stage.view.vgprs), spec.wave64));
+            spec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(entry.stage.view.vgprs), spec.wave64).with_shared(u32::from(entry.stage.view.shared_vgprs) << 28));
             spec.resources = resources.to_vec();
             spec.ps_words = file_ps_words(device, &entry.stage.view.header, px.input_addr)?;
             Some((record(&entry.stage, &spec), entry.stage.clone()))

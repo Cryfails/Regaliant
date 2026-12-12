@@ -546,12 +546,12 @@ fn the_allocation_is_the_encoded_count_rounded_up_to_the_allocation_granule() {
         }
     }
     // Spot values: VGPRS 0 allocates 8 in wave64 (4 encoded) and 16 in wave32 (8 encoded); VGPRS 1 is already whole.
-    assert_eq!(Allocation::of_field(0, true), Allocation { encoded: 4, allocated: 8 });
-    assert_eq!(Allocation::of_field(0, false), Allocation { encoded: 8, allocated: 16 });
-    assert_eq!(Allocation::of_field(1, true), Allocation { encoded: 8, allocated: 8 });
-    assert_eq!(Allocation::of_field(1, false), Allocation { encoded: 16, allocated: 16 });
+    assert_eq!(Allocation::of_field(0, true), Allocation { encoded: 4, allocated: 8, shared: 0 });
+    assert_eq!(Allocation::of_field(0, false), Allocation { encoded: 8, allocated: 16, shared: 0 });
+    assert_eq!(Allocation::of_field(1, true), Allocation { encoded: 8, allocated: 8, shared: 0 });
+    assert_eq!(Allocation::of_field(1, false), Allocation { encoded: 16, allocated: 16, shared: 0 });
     // The file caps the range: wave32 VGPRS 63 encodes and allocates 512, the range is 256 and there is no gap inside the file.
-    assert_eq!(Allocation::of_field(63, false), Allocation { encoded: 512, allocated: 512 });
+    assert_eq!(Allocation::of_field(63, false), Allocation { encoded: 512, allocated: 512, shared: 0 });
     assert_eq!(Allocation::of_field(63, false).range(), FILE);
     assert!(!Allocation::of_field(63, false).has_gap());
     assert!(!Allocation::of_field(63, true).has_gap());

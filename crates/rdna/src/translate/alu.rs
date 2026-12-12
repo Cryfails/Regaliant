@@ -3000,7 +3000,7 @@ mod relative_tests {
         }
     }
 
-    const AGREE_24: Allocation = Allocation { encoded: 24, allocated: 24 };
+    const AGREE_24: Allocation = Allocation { encoded: 24, allocated: 24, shared: 0 };
 
     /// Read (movrels, base v5): an index inside the allocation reaches its register, the first at it and any past it read VGPR0.
     #[test]

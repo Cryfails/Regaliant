@@ -95,8 +95,9 @@ pub mod refusal {
 /// The `OpModuleProcessed` text of a module's request: `MARKER` and the word in hex.
 pub const MARKER: &str = "float_mode:";
 
-/// A stage's float mode: RSRC1's FLOAT_MODE and the three flags that change what a float result is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// A stage's float mode: RSRC1's FLOAT_MODE and the three flags that change what a float result is, and RSRC2's EXCP_EN (the MODE bits a program can read
+/// back with `s_getreg_b32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FloatMode {
     /// RSRC1.FLOAT_MODE [19:12]: MODE[7:0].
     pub mode: u8,
@@ -106,7 +107,32 @@ pub struct FloatMode {
     pub ieee: bool,
     /// RSRC1.FP16_OVFL ([26] compute, [29] pixel, [31] vertex and geometry).
     pub fp16_ovfl: bool,
+    /// The stage's SPI_SHADER_PGM_RSRC2_*.EXCP_EN (PS [24:16], GS [15:7]; nine bits): MODE[20:12] (RDNA 2 ISA 3.5 Table 4, 3.12.1 Table 6: "initialized from
+    /// SPI_SHADER_PGM_RSRC2_*.excp_en"). Vulkan raises no float exception, and with no trap handler (STATUS.TRAP_EN 0, ISA 3.10) "all traps and exceptions are
+    /// ignored", so the only thing it changes is what an `s_getreg_b32` of MODE returns (`mode_register`). 0 for every compute dispatch and every
+    /// stage that sets none: the key, text and hash of such a mode are as they were (the `Hash` below and `word`).
+    pub excp_en: u16,
 }
+
+/// The tag hashed before a nonzero `excp_en` (ASCII "EXCP"): a mode without it hashes exactly as the earlier four-field mode did.
+const EXCP_TAG: u32 = 0x4558_4350;
+
+impl std::hash::Hash for FloatMode {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.mode.hash(state);
+        self.dx10_clamp.hash(state);
+        self.ieee.hash(state);
+        self.fp16_ovfl.hash(state);
+        if self.excp_en != 0 {
+            EXCP_TAG.hash(state);
+            self.excp_en.hash(state);
+        }
+    }
+}
+
+/// The nine EXCP_EN bits (MODE[20:12]).
+pub const EXCP_EN_MASK: u16 = 0x1FF;
 
 impl FloatMode {
     /// The fields of a stage's RSRC1 (Mesa gfx10 / gfx103 register tables).
@@ -116,16 +142,24 @@ impl FloatMode {
             Stage::Fragment => 29,
             Stage::Vertex => 31,
         };
-        FloatMode { mode: ((rsrc1 >> 12) & 0xFF) as u8, dx10_clamp: rsrc1 >> 21 & 1 != 0, ieee: rsrc1 >> 23 & 1 != 0, fp16_ovfl: rsrc1 >> ovfl & 1 != 0 }
+        FloatMode { mode: ((rsrc1 >> 12) & 0xFF) as u8, dx10_clamp: rsrc1 >> 21 & 1 != 0, ieee: rsrc1 >> 23 & 1 != 0, fp16_ovfl: rsrc1 >> ovfl & 1 != 0, excp_en: 0 }
     }
 
-    /// The mode as the spec's word (and the module's marker): FLOAT_MODE, then DX10_CLAMP, IEEE and FP16_OVFL as bits 8, 9 and 10.
+    /// The same mode with the stage's EXCP_EN (its RSRC2 field, nine bits; a wider value keeps its low nine).
+    pub fn with_excp(self, excp_en: u32) -> FloatMode {
+        FloatMode { excp_en: (excp_en & u32::from(EXCP_EN_MASK)) as u16, ..self }
+    }
+
+    /// The mode as the spec's word (and the module's marker): FLOAT_MODE, then DX10_CLAMP, IEEE and FP16_OVFL as bits 8, 9 and 10, then EXCP_EN as bits 19:11
+    /// (zero for every mode the earlier forms made, so their words are as they were).
     pub fn word(&self) -> u32 {
-        u32::from(self.mode) | u32::from(self.dx10_clamp) << 8 | u32::from(self.ieee) << 9 | u32::from(self.fp16_ovfl) << 10
+        u32::from(self.mode) | u32::from(self.dx10_clamp) << 8 | u32::from(self.ieee) << 9 | u32::from(self.fp16_ovfl) << 10 | u32::from(self.excp_en) << 11
     }
 
     pub fn from_word(w: u32) -> Option<FloatMode> {
-        (w < 1 << 11).then(|| FloatMode { mode: (w & 0xFF) as u8, dx10_clamp: w >> 8 & 1 != 0, ieee: w >> 9 & 1 != 0, fp16_ovfl: w >> 10 & 1 != 0 })
+        (w < 1 << 20).then(|| FloatMode {
+            mode: (w & 0xFF) as u8, dx10_clamp: w >> 8 & 1 != 0, ieee: w >> 9 & 1 != 0, fp16_ovfl: w >> 10 & 1 != 0, excp_en: (w >> 11 & u32::from(EXCP_EN_MASK)) as u16,
+        })
     }
 
     /// FP_ROUND [1:0]: single precision (0 nearest even, 1 +infinity, 2 -infinity, 3 toward zero).
@@ -164,11 +198,12 @@ impl FloatMode {
     }
 
     /// The MODE register (RDNA 2 ISA 3.5, Table 4) as the program holds it, which no instruction of a translated program changes (every change is
-    /// `mode_changed_in_program`): FP_ROUND [3:0] and FP_DENORM [7:4] (`mode`), DX10_CLAMP 8, IEEE 9, FP16_OVFL 23. Every other bit (LOD_CLAMPED 10,
-    /// DEBUG 11, EXCP_EN 20:12, DISABLE_PERF 27, the reserved ones) is 0: the translation has no effect from them and the program, which cannot
+    /// `mode_changed_in_program`): FP_ROUND [3:0] and FP_DENORM [7:4] (`mode`), DX10_CLAMP 8, IEEE 9, FP16_OVFL 23, EXCP_EN [20:12] (the stage's
+    /// RSRC2 field, `excp_en`; Table 4 "EXCP_EN 20:12"). Every other bit (LOD_CLAMPED 10,
+    /// DEBUG 11, DISABLE_PERF 27, the reserved ones) is 0: the translation has no effect from them and the program, which cannot
     /// change MODE, has nothing of its own in them (owner G391 best-evidence rule, PS5-gate shader answers 3).
     pub fn mode_register(&self) -> u32 {
-        u32::from(self.mode) | u32::from(self.dx10_clamp) << 8 | u32::from(self.ieee) << 9 | u32::from(self.fp16_ovfl) << 23
+        u32::from(self.mode) | u32::from(self.dx10_clamp) << 8 | u32::from(self.ieee) << 9 | u32::from(self.fp16_ovfl) << 23 | u32::from(self.excp_en) << 12
     }
 
     /// The MODE register's value at launch for the bits this mechanism knows: FP_ROUND and FP_DENORM (what s_round_mode and s_denorm_mode set).
@@ -595,7 +630,7 @@ mod tests {
     use rspirv::spirv::Op;
 
     /// The game's value set (FLOAT_MODE 192, DX10_CLAMP 1, IEEE 0, FP16_OVFL 0), every stage.
-    const GAME: FloatMode = FloatMode { mode: 0xC0, dx10_clamp: true, ieee: false, fp16_ovfl: false };
+    const GAME: FloatMode = FloatMode { mode: 0xC0, dx10_clamp: true, ieee: false, fp16_ovfl: false, excp_en: 0 };
 
     fn with(mode: u8) -> FloatMode {
         FloatMode { mode, ..GAME }
@@ -1044,7 +1079,7 @@ mod tests {
         // RSRC1 -> mode: the game's PS word (FLOAT_MODE 192, DX10_CLAMP 1, MEM_ORDERED 1) and FP16_OVFL's stage bits.
         let ps = (192 << 12) | (1 << 21) | (1 << 25);
         assert_eq!(FloatMode::from_rsrc1(Stage::Fragment, ps), GAME);
-        assert_eq!(FloatMode::from_rsrc1(Stage::Compute, 0x402c_0145 & !0), FloatMode { mode: 0xC0, dx10_clamp: true, ieee: false, fp16_ovfl: false });
+        assert_eq!(FloatMode::from_rsrc1(Stage::Compute, 0x402c_0145 & !0), FloatMode { mode: 0xC0, dx10_clamp: true, ieee: false, fp16_ovfl: false, excp_en: 0 });
         assert!(FloatMode::from_rsrc1(Stage::Fragment, 1 << 29).fp16_ovfl && !FloatMode::from_rsrc1(Stage::Fragment, 1 << 31).fp16_ovfl);
         assert!(FloatMode::from_rsrc1(Stage::Vertex, 1 << 31).fp16_ovfl && FloatMode::from_rsrc1(Stage::Compute, 1 << 26).fp16_ovfl);
     }

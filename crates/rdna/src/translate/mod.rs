@@ -500,6 +500,19 @@ pub struct PsInput {
 /// per-vertex values (VK_KHR_fragment_shader_barycentric `fragmentShaderBarycentric`).
 pub const CYL_WRAP_UNOFFERED: &str = "cyl_wrap_unoffered";
 
+/// The refusal of a wave64 stage with wave-shared VGPRs (RSRC2 SHARED_VGPR_CNT, `vgprs::Allocation::shared`) whose program names a VGPR at or past its private
+/// allocation, directly or through M0 (RDNA 2 ISA 3.6.5: the shared VGPRs "logically occupy the VGPR addresses immediately following the private VGPRs",
+/// and are shared between the two halves of the wave64). The translation keeps one register per lane, so a shared register would be two registers, one per half,
+/// and the ISA does not say how the halves of one instruction order a write and a read of it. Every program that names none is translated as before.
+pub const SHARED_VGPR_ACCESS: &str = "shared_vgpr_access";
+
+/// Whether a program of the allocation `a` names no VGPR at or past its private allocation (`a.allocated`) and has no M0-relative VGPR access: it cannot touch a
+/// shared VGPR. A program whose operands cannot all be sized (`vgprs::VgprRefusal`) is not proved. Cost: one linear walk of the program, in the translation
+/// (store build) of a stage with a nonzero SHARED_VGPR_CNT only; never per frame.
+pub fn shared_vgprs_untouched(code: &[Inst], a: crate::vgprs::Allocation) -> bool {
+    matches!(crate::vgprs::vgpr_extent_bounded(code), Ok(x) if !x.relative && x.fixed <= a.allocated)
+}
+
 /// The pixel stage's input words that change what the translation builds (SPI_BARYC_CNTL and SPI_PS_INPUT_CNTL fields), set by the
 /// runtime from the draw's registers and only where they differ from the default form. Part of the spec's words and hash only when
 /// not the default, so a stage whose words are the defaults keeps its key.
@@ -4922,6 +4935,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         |evaluation| emission_seal::program_extent(evaluation, code)) {
         return Err("empty program".into());
     }
+    if let Some(a) = spec.vgprs && a.has_shared(spec.wave64) && !H::SHADOW && !shared_vgprs_untouched(code, a) {
+        return Err(SHARED_VGPR_ACCESS.into());
+    }
     // The diagnostic instantiation builds only to visit native predicates.
     // Policy refusals that leave the lowering operands intact need not stop
     // its private builder. It can never return a shader.
@@ -7796,7 +7812,11 @@ impl Spec {
             w.push(format!("m{:x}", fm.word()));
         }
         if let Some(a) = vgprs {
-            w.push(format!("g{}.{}", a.encoded, a.allocated));
+            if a.shared == 0 {
+                w.push(format!("g{}.{}", a.encoded, a.allocated));
+            } else {
+                w.push(format!("g{}.{}.{}", a.encoded, a.allocated, a.shared));
+            }
         }
         if let Some(c) = tests_declare.code() {
             w.push(format!("t{c}"));
@@ -7979,8 +7999,17 @@ impl Spec {
         }
         let mut vgprs = None;
         if let Some(w) = rest.and_then(|w| w.strip_prefix('g')) {
-            let (encoded, allocated) = w.split_once('.')?;
-            let a = crate::vgprs::Allocation { encoded: encoded.parse().ok()?, allocated: allocated.parse().ok()? };
+            let mut parts = w.split('.');
+            let (encoded, allocated) = (parts.next()?, parts.next()?);
+            // The third part is the wave-shared count, written only when nonzero (`Allocation::shared`).
+            let shared = match parts.next() {
+                None => 0,
+                Some(n) => n.parse::<u32>().ok().filter(|&n| (1..=15).contains(&n))?,
+            };
+            if parts.next().is_some() {
+                return None;
+            }
+            let a = crate::vgprs::Allocation { encoded: encoded.parse().ok()?, allocated: allocated.parse().ok()?, shared };
             // The allocation holds at least the encoded count (`Allocation::of_field` rounds up).
             if a.allocated < a.encoded {
                 return None;
@@ -8110,6 +8139,9 @@ mod pad_tests;
 
 #[cfg(test)]
 mod spec_bits_tests;
+
+#[cfg(test)]
+mod spish_tests;
 
 #[cfg(test)]
 mod tests {

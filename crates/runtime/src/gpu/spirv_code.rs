@@ -465,7 +465,7 @@ mod float_tests {
         FloatFacts { snz: 7, preserve: 7, flush: 7, rte: 7, rtz: 7, denorm_independence: Independence::Only32, rounding_independence: Independence::Only32, shader: ALL_TYPES };
 
     /// The game's value (FLOAT_MODE 192, DX10_CLAMP 1).
-    const GAME: FloatMode = FloatMode { mode: 0xC0, dx10_clamp: true, ieee: false, fp16_ovfl: false };
+    const GAME: FloatMode = FloatMode { mode: 0xC0, dx10_clamp: true, ieee: false, fp16_ovfl: false, excp_en: 0 };
 
     /// A module of a float-mode program, as the store lowers a compute program (`native_spec` with the header's RSRC1).
     fn module(mode: FloatMode, f16: bool) -> Vec<u32> {

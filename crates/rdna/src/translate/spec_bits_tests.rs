@@ -152,7 +152,7 @@ fn with_tail(base: &Spec, which: u32) -> Spec {
     s.out_semantics = if which & 1 != 0 { vec![(1, 4), (2, 9)] } else { Vec::new() };
     s.vertex_input_limit = (which & 2 != 0).then_some(32);
     s.float_mode = (which & 4 != 0).then(|| floatmode::FloatMode::from_word(0x7ff).unwrap());
-    s.vgprs = (which & 8 != 0).then_some(crate::vgprs::Allocation { encoded: 20, allocated: 32 });
+    s.vgprs = (which & 8 != 0).then_some(crate::vgprs::Allocation { encoded: 20, allocated: 32, shared: 0 });
     s.tests_declare = if which & 16 != 0 { TestsDeclare::EarlyAndLateFragmentTests } else { TestsDeclare::Nothing };
     s.ps_words = if which & 32 != 0 { PsWords { pos_ulc: true, front_all_bits: true, cyl_wrap: vec![1, 0, 15] } } else { PsWords::default() };
     s.vs_out = (which & 64 != 0).then_some(0x00a5_0f3c);
@@ -231,7 +231,7 @@ fn the_words_token_names_the_grammar_and_an_old_word_is_never_read_with_the_new_
     assert_eq!(words.split(' ').next(), Some(WORDS_TOKEN));
     for with_g in [false, true] {
         let mut s = base.clone();
-        s.vgprs = with_g.then_some(crate::vgprs::Allocation { encoded: 16, allocated: 16 });
+        s.vgprs = with_g.then_some(crate::vgprs::Allocation { encoded: 16, allocated: 16, shared: 0 });
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The same words under the old token: refused (an `s1` word of a build before this grammar, `g16.32` there being the two readings).

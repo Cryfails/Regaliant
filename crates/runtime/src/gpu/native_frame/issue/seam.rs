@@ -2269,6 +2269,20 @@ pub trait ImageStore {
         Ok(None)
     }
 
+    /// The scratch plan of a draw the cut does not serve (covdbz6, `images/prtfault.rs`: the scratch round trip): the holes of each plane the draw uses per
+    /// layer of `layers` (first, count) inside its region, and the values the scratch holds over them. Ok(None) where there is no hole (the draw is as it is);
+    /// Err with a name where it cannot be served. The default (a store with no depth image): no hole.
+    fn prt_fault_scratch_plan(&self, _arena: &dyn Arena, _base: u64, _layers: (u32, u32), _ask: &super::super::images::PrtScratchAsk)
+        -> Result<Option<super::super::images::PrtScratchPlan>, &'static str> {
+        Ok(None)
+    }
+
+    /// The scratch depth/stencil image for the depth surface at `base` and its view over `layers` (first, count) (covdbz6, `images/prtscratch.rs`), made
+    /// on the first call and kept. The default refuses by name.
+    fn prt_fault_scratch(&mut self, _base: u64, _layers: (u32, u32)) -> Result<Surface, &'static str> {
+        Err("target_prt_fault_scratch_unmade")
+    }
+
     /// Whether a running group's image generation or owed bytes require a rebind.
     fn group_refill_owed(&self, uses: &[RefillUse], _depth: Option<Surface>) -> bool {
         self.refill_owed(uses)

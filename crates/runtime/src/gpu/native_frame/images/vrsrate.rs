@@ -23,6 +23,8 @@ use std::sync::Mutex;
 /// The HTILE of the pass's depth surface: its guest base, extent and sample count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RateSource {
+    /// DB_HTILE_SURFACE.VRS_HTILE_ENCODING of the surface: 1 the 2 bit form (x rate bit 10, y rate bit 11), 2 the 4 bit form (x bits 7:6, y bits 11:10).
+    pub encoding: u8,
     pub base: u64,
     pub width: u32,
     pub height: u32,
@@ -155,7 +157,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let src = c.buffer_address(guest.buffer).wrapping_add(guest.offset);
         let cmd = io.rec.cmd();
         super::super::gpudetile::record(cmd, &[super::super::gpudetile::Job { src, dst: addr, words }])?;
-        super::super::gpuword::record(cmd, &[super::super::gpuword::Job { src: addr, dst: addr + gathered, count: n.div_ceil(4), mode: super::super::gpuword::Mode::HtileRate, aux: n }])?;
+        super::super::gpuword::record(cmd, &[super::super::gpuword::Job { src: addr, dst: addr + gathered, count: n.div_ceil(4), mode: if source.encoding == 1 { super::super::gpuword::Mode::HtileRate2Bit } else { super::super::gpuword::Mode::HtileRate }, aux: n }])?;
         barrier(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_WRITE);
         let region = vk::BufferImageCopy::default()
             .buffer_offset(gathered)

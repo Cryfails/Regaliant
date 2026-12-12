@@ -21,6 +21,8 @@ use std::sync::OnceLock;
 pub enum Mode {
     /// Four HTILE dwords to the four attachment texels of a dword (`aux`: the tile count).
     HtileRate,
+    /// Four HTILE dwords of the 2 bit VRS encoding (x rate bit 10, y rate bit 11) to the four attachment texels of a dword (`aux`: the tile count).
+    HtileRate2Bit,
     /// A float depth dword to the 24-bit unorm word of the guest.
     F32ToD24,
     /// A guest 24-bit unorm word to the float depth dword.
@@ -39,6 +41,7 @@ impl Mode {
     pub fn code(self) -> u32 {
         match self {
             Mode::HtileRate => rdna::kernels::word_map::MODE_HTILE_RATE,
+            Mode::HtileRate2Bit => rdna::kernels::word_map::MODE_HTILE_RATE_2BIT,
             Mode::F32ToD24 => rdna::kernels::word_map::MODE_F32_TO_D24,
             Mode::D24ToF32 => rdna::kernels::word_map::MODE_D24_TO_F32,
             Mode::U16ToF32 => rdna::kernels::word_map::MODE_U16_TO_F32,
@@ -146,6 +149,7 @@ mod tests {
         let j = Job { src: 0x1_2345_6780, dst: 0x2_0000_0010, count: 77, mode: Mode::D24ToF32, aux: 9 };
         assert_eq!(j.push_constants(), [0x2345_6780, 1, 0x10, 2, 77, 2, 9, 0]);
         assert_eq!(Job { mode: Mode::HtileRate, ..j }.push_constants()[5], 0);
+        assert_eq!(Job { mode: Mode::HtileRate2Bit, ..j }.push_constants()[5], 7);
         assert_eq!(Job { mode: Mode::F32ToD24, ..j }.push_constants()[5], 1);
         for (mode, code) in [(Mode::U16ToF32, 3), (Mode::F32ToU16, 4), (Mode::U16ToD24, 5), (Mode::D24ToU16, 6)] {
             assert_eq!(Job { mode, ..j }.push_constants()[5], code);

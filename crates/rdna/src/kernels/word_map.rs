@@ -34,6 +34,8 @@ pub const MODE_U16_TO_F32: u32 = 3;
 pub const MODE_F32_TO_U16: u32 = 4;
 pub const MODE_U16_TO_D24: u32 = 5;
 pub const MODE_D24_TO_U16: u32 = 6;
+/// covdbz6: the same as [`MODE_HTILE_RATE`] for an HTILE with the 2 bit VRS encoding (DB_HTILE_SURFACE.VRS_HTILE_ENCODING 1): the x rate is bit 10 and the y rate bit 11.
+pub const MODE_HTILE_RATE_2BIT: u32 = 7;
 
 /// The module of the kernel.
 pub fn word_map() -> Vec<u32> {
@@ -44,6 +46,15 @@ pub fn word_map() -> Vec<u32> {
 pub fn htile_rate_texel(word: u32) -> u8 {
     let x = ((word >> 6) & 3).min(2);
     let y = ((word >> 10) & 3).min(2);
+    ((x << 2) | y) as u8
+}
+
+/// The attachment texel of one HTILE dword with the 2 bit VRS encoding (the CPU model of mode 7). Source: PAL `gfx9MaskRam.cpp` `Gfx9Htile::GetInitialValue`: for
+/// Z + stencil with 2 bit VRS the dword has "VRS Y-rate 0" at bit 11 and "VRS X-rate 0" at bit 10, "unused bits used to encode the LSB of the VRS X and Y
+/// rates"; the rates are 0 based (Mesa `ac_descriptors.h`: "(0, 0) means VRS 1x1"), so each is 0 (1 pixel) or 1 (2 pixels) and the texel is `(x << 2) | y`.
+pub fn htile_rate_texel_2bit(word: u32) -> u8 {
+    let x = (word >> 10) & 1;
+    let y = (word >> 11) & 1;
     ((x << 2) | y) as u8
 }
 
@@ -169,7 +180,9 @@ fn build() -> Result<Vec<u32>, rspirv::dr::Error> {
     };
     let out = b.variable(p_fn, None, StorageClass::Function, None);
     b.store(out, k[0], None, [])?;
-    let is0 = b.i_equal(bool_, None, mode, k[0])?;
+    let is_rate4 = b.i_equal(bool_, None, mode, k[0])?;
+    let is_rate2 = b.i_equal(bool_, None, mode, k[7])?;
+    let is0 = b.logical_or(bool_, None, is_rate4, is_rate2)?;
     let (l_rate, l_depth, l_join) = (b.id(), b.id(), b.id());
     b.selection_merge(l_join, SelectionControl::NONE)?;
     b.branch_conditional(is0, l_rate, l_depth, [])?;
@@ -187,6 +200,13 @@ fn build() -> Result<Vec<u32>, rspirv::dr::Error> {
             let vy = b.bitwise_and(u32t, None, s10, k_3)?;
             let vx = b.ext_inst(u32t, None, glsl, G::UMin as u32, [Operand::IdRef(vx), Operand::IdRef(k_2)])?;
             let vy = b.ext_inst(u32t, None, glsl, G::UMin as u32, [Operand::IdRef(vy), Operand::IdRef(k_2)])?;
+            // Mode 7 (the 2 bit encoding): one bit of each rate, x at bit 10 and y at bit 11.
+            let s10b = b.shift_right_logical(u32t, None, w, k[10])?;
+            let x2 = b.bitwise_and(u32t, None, s10b, k_1)?;
+            let s11 = b.shift_right_logical(u32t, None, w, k[11])?;
+            let y2 = b.bitwise_and(u32t, None, s11, k_1)?;
+            let vx = b.select(u32t, None, is_rate2, x2, vx)?;
+            let vy = b.select(u32t, None, is_rate2, y2, vy)?;
             let sx = b.shift_left_logical(u32t, None, vx, k_2)?;
             let code = b.bitwise_or(u32t, None, sx, vy)?;
             let ok = b.u_less_than(bool_, None, t, aux)?;
@@ -375,6 +395,19 @@ mod tests {
             assert!(caps.contains(&need), "{need:?}");
         }
         assert!(module.execution_modes.iter().any(|i| i.operands.contains(&rspirv::dr::Operand::LiteralBit32(LOCAL_SIZE))));
+    }
+
+    /// The 2 bit HTILE dword model of mode 7 (covdbz6): bit 10 is the x rate and bit 11 the y rate, every pair, other bits of the word not read.
+    #[test]
+    fn covdbz6_htile_rate_texel_2bit_every_field_pair() {
+        for x in 0..2u32 {
+            for y in 0..2u32 {
+                for junk in [0u32, !0xC00 & 0xFFFF_FFFF] {
+                    let w = (junk & !((1 << 10) | (1 << 11))) | (x << 10) | (y << 11);
+                    assert_eq!(htile_rate_texel_2bit(w), ((x << 2) | y) as u8, "{x} {y}");
+                }
+            }
+        }
     }
 
     /// The HTILE dword model of mode 0: every pair of the two 2-bit fields, other bits of the word not read, 8 held as 4.

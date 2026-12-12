@@ -87,6 +87,11 @@ pub mod name {
     pub const ONE_SAMPLED: &str = "target_prt_fault_one_sampled";
     /// The draw's vertex stage stores, so a draw issued once per piece would store more than once.
     pub const SPLIT_VERTEX_WRITES: &str = "target_prt_fault_split_vertex_writes";
+    /// The scratch image of the round trip (`ScratchPlan`) could not be made (no memory, or a format the device does not give these usages).
+    pub const SCRATCH_UNMADE: &str = "target_prt_fault_scratch_unmade";
+    /// The depth attachment's sample locations are not the standard ones and the device does not offer a copy of that image with them
+    /// (`Recorder::depth_copy_locations_offered`): the copy-in of the round trip would not keep the sample positions.
+    pub const SAMPLE_LOCATIONS: &str = "standard_sample_locations_not_offered";
 }
 
 /// The value a missing page gives a plane (`DbPRTFaultBehavior`).
@@ -217,7 +222,13 @@ fn z_one_constant(op: vk::CompareOp) -> Option<bool> {
 
 /// The stencil test of one face against a plane that reads 0xFF (Vulkan: `reference & compareMask` op `stencil & compareMask`).
 fn s_one_result(op: vk::CompareOp, reference: u32, mask: u32) -> bool {
-    let (r, s) = (reference & mask & 0xFF, 0xFF & mask);
+    s_result(op, reference, mask, 0xFF)
+}
+
+/// The stencil test of one face against the stored byte `stored` (Vulkan Fragment Operations, Stencil Comparison Operators: `reference & compareMask`
+/// op `stencil & compareMask`).
+fn s_result(op: vk::CompareOp, reference: u32, mask: u32, stored: u32) -> bool {
+    let (r, s) = (reference & mask & 0xFF, stored & mask & 0xFF);
     match op {
         vk::CompareOp::NEVER => false,
         vk::CompareOp::LESS => r < s,
@@ -553,4 +564,247 @@ pub(super) fn pieces_of(dl: depth_layout::DepthLayout, samples: u32, arena: &dyn
     let layout = anchor.raw_db_layout(if dl.depth.is_some() { DsPlane::Depth } else { DsPlane::Stencil }, samples > 1)?;
     let m = layout.mips.first().ok_or(name::LAYOUT_UNMODELED)?;
     pieces(m.texel_w, m.texel_h, ask, &sets[0], &sets[1])
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// covdbz6: the scratch round trip (rows COVDBZ-0005, 0007, 0016, 0018).
+//
+// Where the cut, the mirror and the window stop (a z-dependent ONE on a plain image or with a depth export or a float bias on a sparse one, layers whose
+// holes differ, a vertex stage that stores, a plane the instance samples or holds read only), the draw is recorded ONCE into a scratch depth/stencil image of
+// the real image's format, samples and layers. The scratch holds, over the pages that are not resident, the value those pages read (`stored_depth`,
+// `stored_stencil`) and the real image's own texels elsewhere (a copy in of the draw's region), and the region is copied back to the real image except over
+// the pages that are not resident (a write to a missing page is dropped, on every value). The pool pages route (one page bound to every missing block by
+// `vkQueueBindSparse` around the instance) is not built: a bind is a queue operation on the resource, so every queue would see the page and not the
+// instance's draws alone, it runs in submission order against the queue's batches (the bind that undoes it can run before an unsubmitted batch that
+// holds the draw), and it serves sparse images only (Vulkan Sparse Resources, `vkQueueBindSparse`). The scratch is recorded in the one command buffer of
+// the draw, serves sparse, dense and plain images alike and is the same in a replay and a live engine.
+//
+// Sources: Vulkan Fragment Operations (Depth Comparison, Stencil Comparison Operators, Depth Bounds Test), Controlling the Viewport (z lies in
+// [minDepth, maxDepth], both in [0, 1] unless depth range unrestricted), vkCmdCopyImage ("The sample count of srcImage and dstImage must match"; a copy
+// outside a render pass instance), vkCmdClearAttachments ("executes as a drawing command, rather than a transfer command"), Sparse Resources
+// (`residencyNonResidentStrict`: a non-resident region reads zero and drops writes).
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+/// The value the scratch holds over the pages that are not resident, per plane: None where the plane's effect is not FAIL, PASS or ONE (the real image's own
+/// texels are copied in there).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stored {
+    pub depth: Option<f32>,
+    pub stencil: Option<u8>,
+}
+
+/// The depth value `v` for which `z <op> v` is the console's result for every z in [0, 1] (Controlling the Viewport), where the plane's behaviour is `fault`:
+/// ONE reads 1.0 (every op); FAIL: NEVER any (0.0), LESS 0.0, GREATER 1.0; PASS: ALWAYS any (0.0), LESS_OR_EQUAL 1.0, GREATER_OR_EQUAL 0.0. Any other op has
+/// no value in [0, 1] (`z <= v` is false for every z only below 0, `z == v` is false for every z only outside [0, 1]). With the depth bounds test on
+/// (`bounds` = [min, max]) the value must also give the bounds result the plane's other forms give (ONE: the stored 1.0 is what the console tests; FAIL and
+/// PASS: the zero a missing page reads on every route, which the cut route tests), else None.
+pub fn stored_depth(fault: Fault, op: vk::CompareOp, bounds: Option<[f32; 2]>) -> Option<f32> {
+    let within = |v: f32| bounds.is_none_or(|[lo, hi]| lo <= v && v <= hi);
+    let v = match (fault, op) {
+        (Fault::Zero, _) => return None,
+        (Fault::One, _) => return Some(1.0),
+        (Fault::Fail, vk::CompareOp::NEVER | vk::CompareOp::LESS) => 0.0,
+        (Fault::Fail, vk::CompareOp::GREATER) => 1.0,
+        (Fault::Pass, vk::CompareOp::ALWAYS | vk::CompareOp::GREATER_OR_EQUAL) => 0.0,
+        (Fault::Pass, vk::CompareOp::LESS_OR_EQUAL) => 1.0,
+        _ => return None,
+    };
+    (within(v) == within(0.0)).then_some(v)
+}
+
+/// The stencil byte for which both faces' compare gives the console's result: ONE reads 0xFF; FAIL and PASS the first byte `s` in 0..=255 for which
+/// `(reference & mask) <op> (s & mask)` is false (FAIL) or true (PASS) for the front and the back face (Stencil Comparison Operators); None if no byte does.
+pub fn stored_stencil(fault: Fault, faces: [(vk::CompareOp, u32, u32); 2]) -> Option<u8> {
+    match fault {
+        Fault::Zero => None,
+        Fault::One => Some(0xFF),
+        Fault::Fail | Fault::Pass => (0..=255u32)
+            .find(|&s| faces.iter().all(|&(op, reference, mask)| s_result(op, reference, mask, s) == (fault == Fault::Pass)))
+            .map(|s| s as u8),
+    }
+}
+
+impl Ask {
+    /// The values the scratch holds over the missing pages for the planes this draw tests under FAIL, PASS or ONE; Err where a plane that does has none.
+    /// `bounds` is the draw's depth bounds test, `[min, max]`, when it is on.
+    pub fn stored(&self, bounds: Option<[f32; 2]>) -> Result<Stored, &'static str> {
+        let depth = match self.z {
+            Some(f) if f != Fault::Zero && self.z_test => Some(stored_depth(f, self.z_compare, bounds).ok_or("no_stored_depth")?),
+            _ => None,
+        };
+        let stencil = match self.s {
+            Some(f) if f != Fault::Zero && self.s_test => Some(stored_stencil(f, self.s_faces).ok_or("no_stored_stencil")?),
+            _ => None,
+        };
+        Ok(Stored { depth, stencil })
+    }
+}
+
+/// `r` without the rectangles `holes`, as disjoint rectangles (an occupancy grid of the distinct edges, free cells merged along x and then along y).
+/// Cost: O(cells + holes).
+pub fn subtract(r: Px, holes: &[Px]) -> Vec<Px> {
+    if r.x0 >= r.x1 || r.y0 >= r.y1 {
+        return Vec::new();
+    }
+    let clipped: Vec<Px> = holes.iter().filter_map(|h| {
+        let c = Px { x0: h.x0.max(r.x0), y0: h.y0.max(r.y0), x1: h.x1.min(r.x1), y1: h.y1.min(r.y1) };
+        (c.x0 < c.x1 && c.y0 < c.y1).then_some(c)
+    }).collect();
+    if clipped.is_empty() {
+        return vec![r];
+    }
+    let (mut xs, mut ys) = (vec![r.x0, r.x1], vec![r.y0, r.y1]);
+    for h in &clipped {
+        xs.extend([h.x0, h.x1]);
+        ys.extend([h.y0, h.y1]);
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    let (nx, ny) = (xs.len() - 1, ys.len() - 1);
+    let mut gone = vec![false; nx * ny];
+    for h in &clipped {
+        let (i0, i1) = (xs.partition_point(|&e| e < h.x0), xs.partition_point(|&e| e < h.x1));
+        let (j0, j1) = (ys.partition_point(|&e| e < h.y0), ys.partition_point(|&e| e < h.y1));
+        for j in j0..j1 {
+            gone[j * nx + i0..j * nx + i1].fill(true);
+        }
+    }
+    let mut out: Vec<Px> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for j in 0..ny {
+        let mut row: Vec<(u32, u32)> = Vec::new();
+        for i in 0..nx {
+            if gone[j * nx + i] {
+                continue;
+            }
+            match row.last_mut() {
+                Some(last) if last.1 == xs[i] => last.1 = xs[i + 1],
+                _ => row.push((xs[i], xs[i + 1])),
+            }
+        }
+        let mut now = Vec::new();
+        for (x0, x1) in row {
+            let found = open.iter().copied().find(|&k| out[k].y1 == ys[j] && out[k].x0 == x0 && out[k].x1 == x1);
+            match found {
+                Some(k) => {
+                    out[k].y1 = ys[j + 1];
+                    now.push(k);
+                }
+                None => {
+                    out.push(Px { x0, y0: ys[j], x1, y1: ys[j + 1] });
+                    now.push(out.len() - 1);
+                }
+            }
+        }
+        open = now;
+    }
+    out
+}
+
+/// What the planner needs of a draw (`prt_fault_scratch_plan`): its asks, its depth bounds test, the planes it touches (tests, writes) and writes, and the
+/// region of pixels it can reach (its scissors clipped to the render area, level 0).
+#[derive(Clone, Debug)]
+pub struct ScratchAsk {
+    pub ask: Ask,
+    pub z_bounds: Option<[f32; 2]>,
+    pub touch: [bool; 2],
+    pub write: [bool; 2],
+    pub region: Px,
+}
+
+/// The plan of one scratch draw: the region, the layers (first, count), the values over the holes, the holes per plane (depth, stencil) and per layer of
+/// the view, inside the region, and the planes copied in and copied back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScratchPlan {
+    pub region: Px,
+    pub first_layer: u32,
+    pub layers: u32,
+    pub values: Stored,
+    pub holes: [Vec<Vec<Px>>; 2],
+    pub copy_in: [bool; 2],
+    pub copy_out: [bool; 2],
+}
+
+impl ScratchPlan {
+    /// The pieces of the region copied back for plane `plane` (0 depth, 1 stencil) in layer index `layer`: the region without the plane's holes.
+    pub fn copy_back(&self, plane: usize, layer: usize) -> Vec<Px> {
+        subtract(self.region, self.holes[plane].get(layer).map_or(&[][..], |v| v.as_slice()))
+    }
+
+    /// The rectangles of plane `plane` in layer index `layer` that the scratch holds the stored value in.
+    pub fn fill(&self, plane: usize, layer: usize) -> &[Px] {
+        self.holes[plane].get(layer).map_or(&[][..], |v| v.as_slice())
+    }
+}
+
+/// The plan from the per-plane per-layer rectangles that are not resident (`rects[plane][layer index]`): the holes clipped to the region, the planes
+/// copied in (a plane the draw tests or writes, and the depth plane under a bounds test) and out (a plane the draw writes), and the values the planes that
+/// act hold. Ok(None) where no plane the draw uses has a hole in the region (the draw is recorded as it is). Err where a plane that acts over a hole has no
+/// stored value.
+pub fn scratch_plan(rects: [Vec<Vec<Px>>; 2], first_layer: u32, layers: u32, sa: &ScratchAsk) -> Result<Option<ScratchPlan>, &'static str> {
+    let r = sa.region;
+    let copy_in = [sa.touch[0] || sa.write[0] || sa.z_bounds.is_some(), sa.touch[1] || sa.write[1]];
+    let mut holes: [Vec<Vec<Px>>; 2] = [Vec::new(), Vec::new()];
+    let mut any = [false; 2];
+    for plane in 0..2 {
+        let per_layer = &rects[plane];
+        holes[plane] = (0..layers.max(1) as usize).map(|l| {
+            let v: Vec<Px> = if copy_in[plane] { per_layer.get(l).map_or_else(Vec::new, |v| v.iter().filter_map(|h| {
+                let c = Px { x0: h.x0.max(r.x0), y0: h.y0.max(r.y0), x1: h.x1.min(r.x1), y1: h.y1.min(r.y1) };
+                (c.x0 < c.x1 && c.y0 < c.y1).then_some(c)
+            }).collect()) } else { Vec::new() };
+            v
+        }).collect();
+        any[plane] = holes[plane].iter().any(|v| !v.is_empty());
+    }
+    if !any[0] && !any[1] {
+        return Ok(None);
+    }
+    let mut values = sa.ask.stored(sa.z_bounds)?;
+    // A plane with no hole in the region needs no value (nothing is filled there).
+    if !any[0] {
+        values.depth = None;
+    }
+    if !any[1] {
+        values.stencil = None;
+    }
+    Ok(Some(ScratchPlan { region: r, first_layer, layers: layers.max(1), values, holes, copy_in, copy_out: sa.write }))
+}
+
+/// The non-resident rectangles of each plane the draw asked (`planes`: Some where the plane is partially resident, whatever the behaviour; `want`: the
+/// draw tests or writes it), per layer of `layers` (first, count; a count of 0 asks the base layer alone). The layer count is the view's, so a layer that
+/// differs from another is not a stop here (the scratch is per layer).
+pub(super) fn scratch_rects(dl: depth_layout::DepthLayout, samples: u32, arena: &dyn Arena, layers: (u32, u32), planes: [Option<Fault>; 2], want: [bool; 2])
+    -> Result<[Vec<Vec<Px>>; 2], &'static str> {
+    let n = layers.1.max(1);
+    let mut out: [Vec<Vec<Px>>; 2] = [Vec::new(), Vec::new()];
+    for (slot, plane, p) in [(0, DsPlane::Depth, dl.depth), (1, DsPlane::Stencil, dl.stencil)] {
+        out[slot] = vec![Vec::new(); n as usize];
+        let (Some(p), Some(_), true) = (p, planes[slot], want[slot]) else { continue };
+        let range = p.range();
+        let spans = arena.non_resident_spans(range);
+        if spans.is_empty() {
+            continue;
+        }
+        let layout = p.raw_db_layout(plane, samples > 1)?;
+        for (i, layer) in (layers.0..layers.0.saturating_add(n)).enumerate() {
+            out[slot][i] = nonresident_rects(&layout, range.base, layer, &spans)?;
+        }
+    }
+    Ok(out)
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// The scratch plan of the next draw into the depth surface at `base` over the target layers `layers` (first, count) (covdbz6): Ok(None) where the
+    /// surface holds no depth image or no plane the draw uses has a hole in its region; Err with a name where it cannot be served (a layout that cannot give
+    /// rectangles, a plane that acts over a hole and has no stored value: `no_stored_depth`, `no_stored_stencil`), the caller keeps the stop it came from.
+    pub(in crate::gpu::native_frame) fn prt_fault_scratch_plan(&self, arena: &dyn Arena, base: u64, layers: (u32, u32), sa: &ScratchAsk) -> Result<Option<ScratchPlan>, &'static str> {
+        let Some(e) = self.active.surfaces.get(&base) else { return Ok(None) };
+        let Some(dl) = e.depth_layout else { return Ok(None) };
+        let planes = [sa.ask.z, sa.ask.s];
+        let rects = scratch_rects(dl, e.samples, arena, layers, planes, [sa.touch[0] || sa.write[0] || sa.z_bounds.is_some(), sa.touch[1] || sa.write[1]])?;
+        scratch_plan(rects, layers.0, layers.1, sa)
+    }
 }

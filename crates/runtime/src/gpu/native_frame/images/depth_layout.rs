@@ -23,6 +23,8 @@ pub(super) struct DepthBindings {
     pub(super) stencil_of: HashMap<u64, u64>,
     /// Depth images lent to the colour image that holds their plane (`depth_lend.rs`).
     pub(super) lent: depth_lend::Lends,
+    /// The scratch depth images of the PRT fault round trip (covdbz6, `prtscratch.rs`).
+    pub(super) prt_scratch: super::prtscratch::PrtScratches,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

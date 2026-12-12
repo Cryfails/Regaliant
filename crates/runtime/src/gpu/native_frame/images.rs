@@ -67,8 +67,11 @@ mod msaaattach;
 mod msaamove;
 mod msaaroute;
 mod prtfault;
+mod prtscratch;
+pub use prtscratch::{census_row as prt_scratch_row, note_draw as prt_scratch_note_draw};
 pub use prtfault::name as prt_fault_name;
 pub use prtfault::{census_row as prt_fault_row, EXTRA_DRAWS as PRT_FAULT_EXTRA_DRAWS};
+pub use prtfault::{ScratchAsk as PrtScratchAsk, ScratchPlan as PrtScratchPlan, Stored as PrtStored};
 pub use prtfault::{Ask as PrtFaultAsk, Cut as PrtFaultCut, Fault as PrtFault, Fill as PrtFaultFill, Piece as PrtFaultPiece, Px as PrtFaultPx};
 mod refill;
 mod samplercap;
@@ -2395,6 +2398,14 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         NativeImages::prt_fault_pieces(self, arena, base, layers, ask)
     }
 
+    fn prt_fault_scratch_plan(&self, arena: &dyn Arena, base: u64, layers: (u32, u32), ask: &PrtScratchAsk) -> Result<Option<PrtScratchPlan>, &'static str> {
+        NativeImages::prt_fault_scratch_plan(self, arena, base, layers, ask)
+    }
+
+    fn prt_fault_scratch(&mut self, base: u64, layers: (u32, u32)) -> Result<Surface, &'static str> {
+        NativeImages::prt_fault_scratch(self, base, layers)
+    }
+
     fn refused_write(&mut self, base: u64) {
         self.alias_write_extent(base, None);
         let base = self.canon(base);
@@ -3088,7 +3099,7 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         {
             crate::warn!("native images: replay sparse binds at teardown: {why}");
         }
-        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
+        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.depth_bindings.prt_scratch.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }
         // Device objects exist only in a store that made one (`device`): a store that holds entries and made none holds handles no device
@@ -3101,6 +3112,7 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         unsafe {
             c.wait_idle();
             self.depth_bindings.depth_moves.free(&self.active.placer);
+            self.depth_bindings.prt_scratch.free(&self.active.placer);
             let mut sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
             sides.extend(self.depth_bindings.lent.entries());
             for e in self.retirement.graveyard.drain(..).chain(self.retirement.doomed.drain(..).map(|d| d.0)).chain(self.contents.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.active.surfaces.drain().map(|(_, e)| e)) {

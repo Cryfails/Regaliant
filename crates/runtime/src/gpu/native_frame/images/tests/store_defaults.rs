@@ -62,7 +62,8 @@ fn assert_store<D: ImageDiagnostics>(
     assert_eq!((srgb_limits.capacity(), *srgb_remade), (0, 0));
     assert!(srgb_family.is_empty());
 
-    let depth_layout::DepthBindings { depth_pattern, depth_moves, stencil_of, lent } = depth_bindings;
+    let depth_layout::DepthBindings { depth_pattern, depth_moves, stencil_of, lent, prt_scratch } = depth_bindings;
+    assert!(prt_scratch.is_empty());
     assert!(depth_pattern.is_none());
     assert!(lent.is_empty());
     assert_eq!(stencil_of.capacity(), 0);

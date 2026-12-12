@@ -333,6 +333,12 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
         super::draw::record_fault_clear(cb, fills, layers, 0.0, 0);
         self.leaf.window_remove(fills);
     }
+    fn ds_copy(&mut self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, copies: &[super::draw::DsCopy]) {
+        super::draw::record_ds_copy(cb, src, dst, copies);
+    }
+    fn fault_clear_values(&mut self, cb: vk::CommandBuffer, stencil: bool, depth: f32, stencil_value: u32, rects: &[(u32, [u32; 4])]) {
+        super::draw::record_fault_values(cb, stencil, depth, stencil_value, rects);
+    }
     fn rendering_open(&self, cb: vk::CommandBuffer) -> bool {
         self.leaf.is_open(cb)
     }

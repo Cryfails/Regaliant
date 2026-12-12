@@ -33,6 +33,9 @@ thread_local! {
     /// What the fake store answers a draw's PRT fault question (`ImageStore::prt_fault_pieces`), what it was asked, and the states the fake device was given.
     static FAULT_CUT: RefCell<Result<Option<crate::gpu::native_frame::images::PrtFaultCut>, &'static str>> = const { RefCell::new(Ok(None)) };
     static FAULT_ASKS: RefCell<Vec<crate::gpu::native_frame::images::PrtFaultAsk>> = const { RefCell::new(Vec::new()) };
+    /// What `ImageStore::prt_fault_scratch_plan` answers (covdbz6), and what it was asked.
+    static FAULT_SCRATCH: RefCell<Result<Option<crate::gpu::native_frame::images::PrtScratchPlan>, &'static str>> = const { RefCell::new(Ok(None)) };
+    static SCRATCH_ASKS: RefCell<Vec<crate::gpu::native_frame::images::PrtScratchAsk>> = const { RefCell::new(Vec::new()) };
     static STATES: RefCell<Vec<EmitState>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -199,6 +202,13 @@ impl DrawDevice for FakeDev {
     }
     fn fault_window_restore(&mut self, cb: vk::CommandBuffer, fills: &[(bool, [u32; 4])], layers: u32) {
         self.log.borrow_mut().push(format!("fault_restore cb{} {fills:?} layers {layers}", cb.as_raw()));
+    }
+    fn ds_copy(&mut self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, copies: &[DsCopy]) {
+        let regions: Vec<String> = copies.iter().map(|c| format!("{:?} layer {} {:?}", c.aspect, c.layer, c.rect)).collect();
+        self.log.borrow_mut().push(format!("ds_copy cb{} {} -> {} [{}]", cb.as_raw(), src.as_raw(), dst.as_raw(), regions.join("; ")));
+    }
+    fn fault_clear_values(&mut self, cb: vk::CommandBuffer, stencil: bool, depth: f32, stencil_value: u32, rects: &[(u32, [u32; 4])]) {
+        self.log.borrow_mut().push(format!("fault_values cb{} {} {} {rects:?}", cb.as_raw(), if stencil { "stencil" } else { "depth" }, if stencil { stencil_value as f32 } else { depth }));
     }
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState) {
         STATES.with(|s| s.borrow_mut().push(new.clone()));
@@ -484,6 +494,9 @@ struct Imgs {
     views: Vec<((u32, u32), u64)>,
 }
 
+/// The scratch image of the fault round trip is this plus the depth surface's image.
+const SCRATCH_IMAGE: u64 = 0x5C00_0000_0000;
+
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
 const COPY_IMAGE: u64 = 0xC0DE_0000_0000;
 
@@ -511,6 +524,19 @@ impl seam::ImageStore for Imgs {
         -> Result<Option<crate::gpu::native_frame::images::PrtFaultCut>, &'static str> {
         FAULT_ASKS.with(|a| a.borrow_mut().push(*ask));
         FAULT_CUT.with(|c| c.borrow().clone())
+    }
+    fn prt_fault_scratch_plan(&self, _arena: &dyn seam::Arena, _base: u64, _layers: (u32, u32), ask: &crate::gpu::native_frame::images::PrtScratchAsk)
+        -> Result<Option<crate::gpu::native_frame::images::PrtScratchPlan>, &'static str> {
+        SCRATCH_ASKS.with(|a| a.borrow_mut().push(ask.clone()));
+        FAULT_SCRATCH.with(|c| c.borrow().clone())
+    }
+    /// The scratch image and its view: named by the depth surface's base plus 0x5C00_0000_0000.
+    fn prt_fault_scratch(&mut self, base: u64, layers: (u32, u32)) -> Result<Surface, &'static str> {
+        self.log.borrow_mut().push(format!("scratch {base:#x} layers {layers:?}"));
+        let mut s = surface(base, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH);
+        s.image = vk::Image::from_raw(SCRATCH_IMAGE + (base >> 8));
+        s.view = vk::ImageView::from_raw(SCRATCH_IMAGE + (base >> 8));
+        Ok(s)
     }
     fn survey_sampler_branch(&self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<DrawBranch> {
         self.sampler_caps.and_then(|caps| sampler_spec_check::<true>(words, compare, caps, uses).branch)
@@ -3396,7 +3422,9 @@ fn covdbz4_a_draw_over_a_partially_resident_depth_surface_is_recorded_per_piece(
     assert!(log[at + 1..].iter().any(|l| l.starts_with("draw cb")) && !log[..at].iter().any(|l| l.starts_with("draw cb")), "{log:#?}");
     let (_, log, _, _) = fault_draw(true, 1, Ok(Some(Cut { pieces: vec![left, right], fills: vec![fill], mirror: false, acts: [true, false] })), false);
     assert_eq!((draws(&log), log.iter().filter(|l| l.starts_with("fault_fill cb")).count()), (2, 1), "one window for the instance, not a fill per draw: {log:#?}");
-    // A vertex stage that stores is never issued twice: the named stop, nothing recorded.
+    // A vertex stage that stores is never issued twice: where the scratch round trip cannot serve it either (covdbz6: here the store has no value for the plane)
+    // it is the named stop, nothing recorded. (With a scratch plan it is one draw: `covdbz6_former_stops_take_the_scratch`.)
+    FAULT_SCRATCH.with(|c| *c.borrow_mut() = Err("no_stored_depth"));
     let (v, log, _, _) = fault_draw(true, 3, Ok(Some(Cut { pieces: vec![left, right], fills: vec![], mirror: false, acts: [true, false] })), true);
     assert_eq!(v, Verdict::Skip("target_prt_fault_split_vertex_writes"), "{log:#?}");
     assert_eq!(draws(&log), 0);
@@ -3529,6 +3557,126 @@ fn covdbz5c_a_second_run_of_a_vertex_stage_is_the_same_only_where_it_reads_nothi
     // Must change nothing: no store is the same on a second run, with or without a known read set.
     assert!(stage(vec![g(0x1000, 256)], vec![false], vec![]).rerun_is_same());
     assert!(stage(vec![], vec![], vec![]).rerun_is_same());
+}
+
+/// One scratch draw of `fault_rig` (D32, LESS, write): the store's cut stops by `stop`, its scratch plan answers `plan`; the verdict, the log and the asks.
+fn scratch_draw(fault: u32, stop: &'static str, plan: Result<Option<crate::gpu::native_frame::images::PrtScratchPlan>, &'static str>, vertex_writes: bool, dctl: u32)
+    -> (Verdict, Vec<String>, Vec<crate::gpu::native_frame::images::PrtScratchAsk>) {
+    FAULT_CUT.with(|c| *c.borrow_mut() = Err(stop));
+    FAULT_SCRATCH.with(|c| *c.borrow_mut() = plan);
+    SCRATCH_ASKS.with(|a| a.borrow_mut().clear());
+    STATES.with(|s| s.borrow_mut().clear());
+    let mut r = fault_rig(vertex_writes);
+    let regs = fault_regs_with(true, fault, dctl);
+    let verdict = r.auto(&regs);
+    (verdict, r.take(), SCRATCH_ASKS.with(|a| a.borrow().clone()))
+}
+
+fn scratch_plan_of(holes: Vec<crate::gpu::native_frame::images::PrtFaultPx>, depth: Option<f32>, copy_out: bool) -> crate::gpu::native_frame::images::PrtScratchPlan {
+    use crate::gpu::native_frame::images::{PrtScratchPlan, PrtStored};
+    PrtScratchPlan {
+        region: crate::gpu::native_frame::images::PrtFaultPx { x0: 0, y0: 0, x1: 1024, y1: 512 }, first_layer: 0, layers: 1,
+        values: PrtStored { depth, stencil: None }, holes: [vec![holes], vec![vec![]]], copy_in: [true, false], copy_out: [copy_out, false],
+    }
+}
+
+/// covdbz6, rows COVDBZ-0005, 0007, 0016, 0018: the scratch round trip in the draw lane. The draw is recorded ONCE, in this order: the scratch image, the
+/// real image read and the scratch written by the copy in (the region, every plane the draw uses), the scratch as the instance's depth attachment, the
+/// value over each hole, the draw, the end of the instance, the scratch read and the real image written by the copy back (the region without the
+/// holes, only for a plane the draw writes). A read-only draw (no depth write) copies nothing back.
+#[test]
+fn covdbz6_scratch_draw_order() {
+    use crate::gpu::native_frame::images::PrtFaultPx as Px;
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let hole = Px { x0: 256, y0: 128, x1: 512, y1: 256 };
+    let real = 0x1102590000u64 >> 8;
+    let scratch = SCRATCH_IMAGE + real;
+    let (v, log, asks) = scratch_draw(1, "target_prt_fault_one_compare", Ok(Some(scratch_plan_of(vec![hole], Some(1.0), true))), true, 2 | 4 | (1 << 4));
+    assert_eq!(v, Verdict::Done, "{log:#?}");
+    assert_eq!(asks.len(), 1, "{log:#?}");
+    let pos = |what: &str| log.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("{what} not in {log:#?}"));
+    let calls = |what: &str| log.iter().filter(|l| l.starts_with(what)).count();
+    // The draw once, though its vertex stage stores.
+    assert_eq!(calls("draw cb"), 1, "{log:#?}");
+    let order = [
+        format!("use image {real} TransferSrc"), format!("use image {scratch} TransferDst"), "ds_copy".to_string(), format!("use image {scratch} Depth {{ write: true }}"),
+        "begin cb".to_string(), "fault_values".to_string(), "draw cb".to_string(), "end cb".to_string(), format!("use image {scratch} TransferSrc"), format!("use image {real} TransferDst"),
+    ];
+    let at: Vec<usize> = order.iter().map(|o| pos(o)).collect();
+    let copy_back = log.iter().rposition(|l| l.starts_with("ds_copy")).unwrap();
+    assert!(at[0] < at[1] && at[1] < at[2] && at[2] < at[3] && at[3] < at[4] && at[4] < at[5] && at[5] < at[6] && at[6] < at[7] && at[7] < at[8] && at[8] < at[9] && at[9] < copy_back, "{at:?} {log:#?}");
+    // The instance is begun on the scratch's view, and the value one is put in the hole.
+    assert!(log[at[4]].contains(&format!("depth Some({scratch})")), "{}", log[at[4]]);
+    assert!(log[at[5]].contains("depth 1") && log[at[5]].contains("[(0, [256, 128, 512, 256])]"), "{}", log[at[5]]);
+    // The copy in is the whole region; the copy back is the region without the hole (no rectangle meets it).
+    assert!(log[at[2]].contains(&format!("{real} -> {scratch}")) && log[at[2]].contains("DEPTH layer 0 [0, 0, 1024, 512]"), "{}", log[at[2]]);
+    let back = &log[copy_back];
+    assert!(back.contains(&format!("{scratch} -> {real}")), "{back}");
+    let mut covered = 0u64;
+    for r in back.split("DEPTH layer 0 [").skip(1) {
+        let n: Vec<u32> = r.split(']').next().unwrap().split(", ").map(|v| v.parse().unwrap()).collect();
+        assert!(n[2] <= hole.x0 || n[0] >= hole.x1 || n[3] <= hole.y0 || n[1] >= hole.y1, "{back}");
+        covered += u64::from(n[2] - n[0]) * u64::from(n[3] - n[1]);
+    }
+    assert_eq!(covered, 1024 * 512 - 256 * 128, "{back}");
+    // The ask carries what the draw is: the compare, the bounds test, the planes it uses and the region it reaches.
+    assert_eq!(asks[0].z_bounds, None);
+    assert_eq!((asks[0].touch, asks[0].write), ([true, false], [true, false]));
+    assert_eq!(asks[0].region, Px { x0: 0, y0: 0, x1: 1024, y1: 512 });
+    // A draw that writes no depth copies nothing back (its plan says so).
+    let (v, log, _) = scratch_draw(1, "target_prt_fault_one_read_only", Ok(Some(scratch_plan_of(vec![hole], Some(1.0), false))), false, 2 | (1 << 4));
+    assert_eq!(v, Verdict::Done, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("ds_copy")).count(), 1, "only the copy in: {log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("draw cb")).count(), 1);
+    // The scratch instance ends the group: the next draw begins its own, against the real image.
+    let mut r = fault_rig(false);
+    FAULT_CUT.with(|c| *c.borrow_mut() = Err("target_prt_fault_one_compare"));
+    FAULT_SCRATCH.with(|c| *c.borrow_mut() = Ok(Some(scratch_plan_of(vec![hole], Some(1.0), true))));
+    let regs = fault_regs(true, 1);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    FAULT_CUT.with(|c| *c.borrow_mut() = Ok(None));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    let log = r.take();
+    let begins: Vec<&String> = log.iter().filter(|l| l.starts_with("begin cb")).collect();
+    assert_eq!(begins.len(), 2, "{log:#?}");
+    assert!(begins[0].contains(&format!("depth Some({scratch})")) && !begins[1].contains(&format!("Some({scratch})")), "{begins:?}");
+}
+
+/// covdbz6: every stop the cut returns that the scratch serves (a z-dependent ONE with no form, layers whose holes differ, a vertex stage that stores,
+/// a plane the instance samples or holds read only) is Done with the scratch, once; a plan that cannot be made keeps the cut's own name; no hole in the
+/// region is the draw as it is; any other stop of the cut is the store's own; a draw with no pixel is one draw with no pixel.
+#[test]
+fn covdbz6_former_stops_take_the_scratch() {
+    use crate::gpu::native_frame::images::PrtFaultPx as Px;
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let hole = Px { x0: 0, y0: 0, x1: 512, y1: 512 };
+    let dctl = 2 | 4 | (1 << 4);
+    for stop in ["target_prt_fault_one_compare", "target_prt_fault_layers_differ", "target_prt_fault_split_vertex_writes", "target_prt_fault_one_sampled", "target_prt_fault_one_read_only"] {
+        let (v, log, asks) = scratch_draw(1, stop, Ok(Some(scratch_plan_of(vec![hole], Some(1.0), true))), true, dctl);
+        assert_eq!((v, asks.len()), (Verdict::Done, 1), "{stop}: {log:#?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("draw cb")).count(), 1, "{stop}: {log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("ds_copy")) && log.iter().any(|l| l.starts_with("fault_values")), "{stop}: {log:#?}");
+        // No stored value for a plane that acts over a hole: the stop is the cut's own, nothing is recorded.
+        let (v, log, _) = scratch_draw(1, stop, Err("no_stored_depth"), true, dctl);
+        assert_eq!(v, Verdict::Skip(stop), "{stop}: {log:#?}");
+        assert_eq!(log.iter().filter(|l| l.starts_with("draw cb") || l.starts_with("ds_copy")).count(), 0, "{stop}: {log:#?}");
+        // No hole in the draw's region: the draw as it is (no copy, no scratch image).
+        let (v, log, _) = scratch_draw(1, stop, Ok(None), true, dctl);
+        assert_eq!(v, Verdict::Done, "{stop}: {log:#?}");
+        assert_eq!((log.iter().filter(|l| l.starts_with("draw cb")).count(), log.iter().filter(|l| l.starts_with("ds_copy") || l.starts_with("scratch")).count()), (1, 0), "{stop}: {log:#?}");
+    }
+    // The cut's other stops are the store's own, and the scratch is not asked.
+    let (v, _, asks) = scratch_draw(1, "target_prt_fault_layout_unmodeled", Ok(Some(scratch_plan_of(vec![hole], Some(1.0), true))), false, dctl);
+    assert_eq!((v, asks.len()), (Verdict::Skip("target_prt_fault_layout_unmodeled"), 0));
+    // Must change nothing: a plane that is not partially resident asks the scratch nothing and records no scratch call.
+    FAULT_CUT.with(|c| *c.borrow_mut() = Ok(None));
+    SCRATCH_ASKS.with(|a| a.borrow_mut().clear());
+    let mut r = fault_rig(false);
+    assert_eq!(r.auto(&fault_regs(false, 1)), Verdict::Done);
+    let log = r.take();
+    assert!(SCRATCH_ASKS.with(|a| a.borrow().is_empty()));
+    assert!(!log.iter().any(|l| l.starts_with("ds_copy") || l.starts_with("scratch") || l.starts_with("fault_values")), "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("draw cb")).count(), 1);
 }
 
 // ---------------------------------------------------------------------------------------------

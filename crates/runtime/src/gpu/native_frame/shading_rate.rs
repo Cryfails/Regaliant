@@ -72,6 +72,14 @@ pub(crate) fn htile_word_rate_log2(word: u32) -> [u8; 2] {
     [((word >> 6) & 3) as u8, ((word >> 10) & 3) as u8]
 }
 
+/// The one-bit field of each rate of one 8x8 tile's HTILE dword with the 2BIT encoding (`VRS_HTILE_ENCODING` 1), as a log2 size (covdbz6, row COVDBZ-0034).
+/// Source: PAL `src/core/hw/gfxip/gfx9/gfx9MaskRam.cpp`, `Gfx9Htile::GetInitialValue`, the table "Z, stencil, 2 bit VRS encoding": "VRS Y-rate 0" is bit 11 and
+/// "VRS X-rate 0" is bit 10, "unused bits used to encode the LSB of the VRS X and Y rates" (so each rate is 0 or 1: 1 or 2 pixels, the 0 based codes of the 4BIT
+/// fields, Mesa `ac_descriptors.h`: "(0, 0) means VRS 1x1").
+pub(crate) fn htile_word_rate_log2_2bit(word: u32) -> [u8; 2] {
+    [((word >> 10) & 1) as u8, ((word >> 11) & 1) as u8]
+}
+
 /// The Vulkan shading rate attachment texel for a log2 rate: Vulkan, `VK_KHR_fragment_shading_rate` ("Attachment Shading Rate"): the texel's
 /// bits 3:2 are log2 of the width, bits 1:0 log2 of the height (`texel = (log2(w) << 2) | log2(h)`), values above 2 (4x) not defined, so
 /// the console's 8x is held as 4x.
@@ -123,6 +131,24 @@ mod tests {
         }
         assert_eq!(attachment_texel_code([0, 0]), 0);
         assert_eq!(attachment_texel_code([1, 1]), 0b0101);
+    }
+
+    /// covdbz6, row COVDBZ-0034: the 2BIT dword (x rate bit 10, y rate bit 11), every pair, against the attachment texel code; the bits the 4BIT fields use
+    /// (7:6 and the high bit of 11:10) are not read.
+    #[test]
+    fn covdbz6_htile_word_rate_2bit_and_texel_code() {
+        let uncompressed = 0xF | (3 << 4) | (3 << 8) | (0x3F << 12) | (0x3FFF << 18);
+        assert_eq!(htile_word_rate_log2_2bit(uncompressed), [0, 0]);
+        for x in 0..2u32 {
+            for y in 0..2u32 {
+                for noise in [0u32, 3 << 6] {
+                    let w = uncompressed | noise | (x << 10) | (y << 11);
+                    assert_eq!(htile_word_rate_log2_2bit(w), [x as u8, y as u8], "x {x} y {y} noise {noise:#x}");
+                    assert_eq!(attachment_texel_code(htile_word_rate_log2_2bit(w)), ((x << 2) | y) as u8);
+                    assert_eq!(rdna::kernels::word_map::htile_rate_texel_2bit(w), attachment_texel_code(htile_word_rate_log2_2bit(w)));
+                }
+            }
+        }
     }
 
     /// The HTILE rate is present only with HTILE on, an encoding of 1 or 2 and the combiner not PASSTHRU; the saves' words (encoding 0, combiner 0) give none.

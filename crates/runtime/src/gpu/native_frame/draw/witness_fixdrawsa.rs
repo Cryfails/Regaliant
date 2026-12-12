@@ -86,6 +86,7 @@ fn program() -> GraphicsProgram {
         mrt: [None; 8],
         objects: None,
         form: None,
+        geometry: None,
     }
 }
 

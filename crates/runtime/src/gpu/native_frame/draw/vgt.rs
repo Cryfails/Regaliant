@@ -44,13 +44,25 @@ const STAGE_RULES: &[(u32, u32, &str)] = &[
     // the ES slot) and the reserved 3 both have bit 3 set.
     (0x0000_0008, 0, "vgt_stage_unsupported:es_en"),
     (0x0000_0020, 0, "vgt_stage_unsupported:gs_en"),
+    // VS_EN (bits 7:6), census (`covvgt2a`, `wholeset_vgt2a_census.rs`, the whole game: 1277 distinct vertex objects of 6430 game files and the
+    // executable): 0 in all 1277, so no game program or draw path uses a nonzero value. radv sets VS_EN only on the non-NGG path (VS_STAGE_DS,
+    // COPY_SHADER; Mesa `radv_cmd_buffer.c` `radv_emit_vgt_shader_config`), which PRIMGEN_EN 1 already refuses; under PRIMGEN_EN 1 no driver text writes it.
     (0x0000_00C0, 0, "vgt_stage_unsupported:vs_en"),
     (0x0000_0100, 0, "vgt_stage_unsupported:dynamic_hs"),
+    // DISPATCH_DRAW_EN (bit 9): census 0 of 1277 game vertex objects; it is set by no driver text here (PAL's ABI mapping `gfx9AbiToPipelineRegisters.h`
+    // lists the stage fields it takes from the compiler and has none for it; neither radv nor radeonsi writes it).
     (0x0000_0200, 0, "vgt_stage_unsupported:dispatch_draw_en"),
+    // VS_WAVE_ID_EN (bit 12): census 0 of 1277 game vertex objects (the library writes only the program's own value, `sceAgcCreatePrimState`). Neither radv
+    // nor radeonsi sets it on gfx10.3. A program that read the wave id would need the hardware's launch order, which Vulkan does not give between
+    // invocations (a counter in launch order is no PC form); the PC way for such a program is its stream-out (VK_EXT_transform_feedback, not built here).
     (0x0000_1000, 0, "vgt_stage_unsupported:vs_wave_id_en"),
     (0x0000_2000, 0x0000_2000, "vgt_stage_unsupported:primgen_off"),
+    // ORDERED_ID_MODE (bit 14): census 0 of 1277 game vertex objects. PAL takes it from the compiler's metadata (`gfx9AbiToPipelineRegisters.h`); same
+    // reasoning as VS_WAVE_ID_EN.
     (0x0000_4000, 0, "vgt_stage_unsupported:ordered_id_mode"),
     (0x0018_0000, 0, "vgt_stage_unsupported:gs_fast_launch"),
+    // NGG_WAVE_ID_EN (bit 24): census 0 of 1277 game vertex objects. radeonsi sets it only for stream-out or the mesh scratch ring (`si_state_shaders.cpp`),
+    // PAL from the compiler's metadata; same reasoning as VS_WAVE_ID_EN.
     (0x0100_0000, 0, "vgt_stage_unsupported:ngg_wave_id_en"),
     // PRIMGEN_PASSTHRU_NO_MSG (bit 26) has no rule of its own: it is set only with PRIMGEN_PASSTHRU_EN (Mesa `radv_emit_vgt_shader_config_gfx`:
     // `PRIMGEN_PASSTHRU_NO_MSG(key->ngg_passthrough && has_ngg_passthru_no_msg)`; radeonsi `si_state_shaders.cpp`: `gfx10_is_ngg_passthrough(shader) &&
@@ -367,7 +379,14 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
         check(Rule::DrawVgtState, part, word(addr), u32::MAX, expected, name);
         part += 1;
     }
-    for &(addr, mask, name) in ZERO_CTX.iter().chain(ZERO_UC) {
+    for &(addr, mask, name) in ZERO_CTX {
+        check(Rule::DrawVgtState, part, word(addr), mask, 0, name);
+        part += 1;
+    }
+    // Part 48 of `draw.vgt.field` was GE_INDX_OFFSET's zero-only rule (`catalogue/retired.tsv`, retired by covvgt2a): the draw
+    // takes every value of it (`draw.rs` `index_offset_of`), so the part is skipped and the parts after it keep their numbers.
+    part += 1;
+    for &(addr, mask, name) in ZERO_UC {
         check(Rule::DrawVgtState, part, word(addr), mask, 0, name);
         part += 1;
     }
@@ -558,21 +577,26 @@ pub(super) const ANY_COUNTED: &[(u32, u32, &str)] = &[
     (0x28B9C, 0x0FFFFC3F, "VGT_DMA_EVENT_INITIATOR"),
 ];
 /// The uconfig registers of the same kind (`GE_INDX_OFFSET`, `GE_MULTI_PRIM_IB_RESET_EN`, `GE_STEREO_CNTL`, `GE_USER_VGPR_EN`).
-/// `GE_INDX_OFFSET` (0x30928, row L1-agc-0491): Mesa `gfx10.json` lists the register (`register_mappings`, mm 0x30928) with no
-/// `type_ref`, so no primary source in the saved tables gives its 32 bits a field or a meaning; Vulkan's only counterpart of an index
-/// offset is the `vertexOffset` of `vkCmdDrawIndexed`, and nothing proves this register is that value, so a nonzero value refuses by
-/// name (every saved draw carries 0). Cost: one more masked compare in the same loop, no GPU work.
+/// `GE_INDX_OFFSET` (0x30928, row L1-agc-0491) is not in this table: its 32-bit value is the draw's index offset, taken by the draw recorder
+/// (`draw.rs` `index_offset_of`) as Vulkan's `vertexOffset` (indexed) or `firstVertex` (not indexed): AMD's `gc_10_3_0_sh_mask.h` gives the
+/// register one field, `INDX_OFFSET` 31:0, and its older twin `VGT_INDX_OFFSET` the same; Vulkan: "vertexOffset is the value added to the vertex index
+/// before indexing into the vertex buffer" (`vkCmdDrawIndexed`). Every value is taken (the sum is the same 32-bit wrap), so the gate reads nothing of it.
 const ZERO_UC: &[(u32, u32, &str)] = &[
-    (0x30928, 0xFFFFFFFF, "vgt_state_unproven:GE_INDX_OFFSET"),
     (0x3092C, 0x00000003, "vgt_state_unproven:GE_MULTI_PRIM_IB_RESET_EN"),
     // GE_STEREO_CNTL: EN_STEREO (bit 8) and the undefined bits 7 and 9 to 31 are zero only (hardware stereo needs multiview and PA_STEREO_CNTL).
+    // The PC way of EN_STEREO is VK_KHR_multiview (core 1.1): viewMask 1 | 1 << RT_SLICE_OFFSET over attachments based at RT_SLICE, and the second view's
+    // ViewportIndex = VIEWPORT + VP_ID_OFFSET (PAL `GraphicsPipeline::SetupStereoRegisters`, two view instances); PA_STEREO_CNTL's modes belong to `covpa2r`.
+    // The library writes GE_STEREO_CNTL only through its default table (value 0, `agc_defaults.rs`) and the saved draws carry 0, so no draw uses it today.
     // RT_SLICE (bits 2:0) and VIEWPORT (bits 6:3) are not in the mask: they name the render target slice and the viewport of the first view
     // instance and reach a draw only through VGT_DRAW_PAYLOAD_CNTL EN_REG_RT_INDEX (bit 1) and EN_DRAW_VP (bit 4) (PAL `GraphicsPipeline::
     // SetupStereoRegisters` sets EN_REG_RT_INDEX when RT_SLICE is nonzero and EN_DRAW_VP when VIEWPORT is nonzero, and takes both values from the
     // view instancing description), and both payload bits are zero only (`VGT_DRAW_PAYLOAD_CNTL` above), so with the payload off neither value
     // is read by the draw.
     (0x3097C, 0xFFFF_FF80, "vgt_state_unproven:GE_STEREO_CNTL"),
-    // GE_USER_VGPR_EN (EN_USER_VGPR1 to 3, bits 2:0, and the undefined bits above): the contents of the user VGPRs are in no source here.
+    // GE_USER_VGPR_EN (EN_USER_VGPR1 to 3, bits 2:0, and the undefined bits above): GE_USER_VGPR1..3 are 32-bit DATA registers (Linux `gc_10_3_0_offset.h`
+    // `mmGE_USER_VGPR1`, `sh_mask.h` `DATA` 31:0), so EN_USER_VGPRn loads that per-draw word into a vertex-stage VGPR, but which VGPR slot the stage
+    // reads it from is in no local source. Census (`covvgt2a`, the whole game: 1277 distinct vertex objects): GE_USER_VGPR_EN is 0 in all 1277, so no game
+    // program reads a user VGPR and no draw path sets one; the value stays refused with that count.
     (0x30988, 0xFFFF_FFFF, "vgt_state_unproven:GE_USER_VGPR_EN"),
 ];
 
@@ -673,20 +697,19 @@ mod tests {
     }
 
     #[test]
-    fn ge_indx_offset_is_zero_only_and_every_single_bit_refuses_by_name() {
-        // The saved value 0 passes (also as an explicit write), every nonzero single bit refuses, and the other zero-only
-        // uconfig registers keep their own names.
-        let mut r = saved();
-        r.set(Space::Uc, 0x24A, 0);
-        assert_eq!(gate(&r), Ok(()));
+    fn ge_indx_offset_takes_every_value_and_the_other_uconfig_rows_keep_their_names() {
+        // The saved value 0 and every other value pass the gate (the draw recorder takes the offset as vertexOffset / firstVertex);
+        // the other zero-only uconfig registers keep their own names.
+        for v in [0, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+            let mut r = saved();
+            r.set(Space::Uc, 0x24A, v);
+            assert_eq!(gate(&r), Ok(()), "offset {v:#x}");
+        }
         for bit in 0..32u32 {
             let mut r = saved();
             r.set(Space::Uc, 0x24A, 1 << bit);
-            assert_eq!(gate(&r), Err("vgt_state_unproven:GE_INDX_OFFSET"), "bit {bit}");
+            assert_eq!(gate(&r), Ok(()), "bit {bit}");
         }
-        let mut all = saved();
-        all.set(Space::Uc, 0x24A, u32::MAX);
-        assert_eq!(gate(&all), Err("vgt_state_unproven:GE_INDX_OFFSET"));
         let mut other = saved();
         other.set(Space::Uc, (0x30988 - 0x30000) / 4, 1);
         assert_eq!(gate(&other), Err("vgt_state_unproven:GE_USER_VGPR_EN"));
@@ -1259,7 +1282,7 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-880", Space::Ctx, 0x28B9C, 1, 0x0, 27, 27, Class::Any),
     ("ctx-993", Space::Ctx, 0x28C58, 1, 0x0, 0, 7, Class::Any),
     ("ctx-994", Space::Ctx, 0x28C5C, 1, 0x0, 0, 6, Class::Any),
-    ("L1-agc-0491", Space::Uc, 0x30928, 1, 0x0, 0, 31, Class::Zero),
+    ("L1-agc-0491", Space::Uc, 0x30928, 1, 0x0, 0, 31, Class::Acts),
     ("sh-619", Space::Uc, 0x3092C, 1, 0x0, 1, 1, Class::Zero),
     ("sh-620", Space::Uc, 0x3092C, 1, 0x0, 0, 0, Class::Zero),
     ("sh-623", Space::Uc, 0x30938, 1, 0x0, 0, 15, Class::Any),

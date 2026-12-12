@@ -3638,6 +3638,22 @@ pub static ARGS_FORM_DISPATCH: u32 = 2;
 pub static ARGS_FORM_IDS: u32 = 3;
 /// The ids form's index count shares the dword of the group limit x (a dispatch's; the ids form is a draw, so the limits are unused).
 pub static ARGS_IDS_INDEX_COUNT: u32 = ARGS_LIMITS;
+/// The index form: `count` output indices of 32 bits, copied from the draw's index range (device address `src`, elements `src_stride` bytes apart: 1, 2 or
+/// 4) into the job's block, `dst_stride` 4. With flag [`ARGS_INDEX_RESTART`] an element equal to the compare value (dword [`ARGS_INDEX_RESET`]) becomes
+/// 0xFFFFFFFF, Vulkan's restart index of a 32-bit index type; every other element is zero extended. With [`ARGS_INDEX_APPEND_FIRST`] the output whose
+/// ordinal (the job's first output ordinal, dword [`ARGS_INDEX_FIRST`], plus its place in the job) equals the number of source elements (dword
+/// [`ARGS_INDEX_SRC_ELEMS`]) is element 0 of the source again (a line loop closed by its first index). With [`ARGS_INDEX_GENERATE`] there is no source:
+/// output `k` is the ordinal `k` (a draw that is not indexed, as a line loop needs it). `src` is the job's own first element (the base plus the
+/// first ordinal's bytes). Nothing is refused: the draw's own range is the whole of it.
+pub static ARGS_FORM_INDEX: u32 = 4;
+pub static ARGS_INDEX_RESET: u32 = ARGS_LIMITS;
+pub static ARGS_INDEX_SRC_ELEMS: u32 = ARGS_LIMITS + 1;
+pub static ARGS_INDEX_FIRST: u32 = ARGS_LIMITS + 2;
+pub static ARGS_INDEX_RESTART: u32 = 16;
+pub static ARGS_INDEX_APPEND_FIRST: u32 = 32;
+pub static ARGS_INDEX_GENERATE: u32 = 64;
+/// The most output indices one index-form job makes (the job is one invocation that loops over them).
+pub static ARGS_INDEX_PER_JOB: u32 = 256;
 /// Flags: the record's vertex word (first vertex, or the vertex offset of an indexed record) and its first instance word reach no
 /// shader (the packet's location for it is 0), so a nonzero one is refused; the dispatch's sizes are threads; the count word.
 pub static ARGS_ZERO_VERTEX: u32 = 1;
@@ -4238,6 +4254,34 @@ pub fn selected_draw_arguments(count: u32, word: Option<u32>) -> SelectedDrawArg
     SelectedDrawArguments { count, branch }
 }
 
+/// The index form's output for every width and every compare: only the element equal to the compare value becomes the 32-bit restart index; an element
+/// that is all ones of its own width but not the compare value stays its zero extended self (it is a vertex on the console and must not restart in
+/// Vulkan); with no restart nothing changes; a generated output is its ordinal.
+#[test]
+fn index_form_output_maps_only_the_compare_value_and_widens_every_other_element() {
+    for width in [1u32, 2, 4] {
+        let ones = match width { 1 => 0xFF, 2 => 0xFFFF, _ => u32::MAX };
+        for addr_low in [0u32, 1, 2, 3].into_iter().filter(|a| a % width == 0 && a + width <= 4) {
+            for element in [0u32, 1, 0x7F, 0x80, 0xFE, 0xFF, 0x1234, 0xFFFE, 0xFFFF, 0x1234_5678, 0xFFFF_FFFE, u32::MAX] {
+                let element = element & ones;
+                // The element at the place of the word, the other bytes of the word set to a value that would show a wrong shift.
+                let word = (0xA5A5_A5A5u32 & !(ones.checked_shl(addr_low * 8).unwrap_or(0))) | element << (addr_low * 8);
+                for reset in [0u32, 1, 0x80, 0xFE, 0xFF, 0x1234, 0xFFFE, 0xFFFF, 0x1234_5678, u32::MAX] {
+                    let reset = reset & ones;
+                    let off = index_form_output(word, addr_low, width, false, reset, None);
+                    assert_eq!(off, element, "width {width} at {addr_low}: no restart widens");
+                    let on = index_form_output(word, addr_low, width, true, reset, None);
+                    assert_eq!(on, if element == reset { u32::MAX } else { element }, "width {width} at {addr_low} element {element:#x} reset {reset:#x}");
+                }
+            }
+        }
+    }
+    for ordinal in [0u32, 1, 5, 255, 256, 70000] {
+        assert_eq!(index_form_output(0xDEAD_BEEF, 0, 4, false, 0, Some(ordinal)), ordinal);
+        assert_eq!(index_form_output(0xDEAD_BEEF, 0, 4, true, ordinal, Some(ordinal)), u32::MAX);
+    }
+}
+
 #[test]
 fn draw_argument_selection_retains_each_count_boundary() {
     for count in [0, 1, 20, u32::MAX] {
@@ -4256,6 +4300,77 @@ fn draw_argument_selection_retains_each_count_boundary() {
 /// raw words and one status per word. It has no binding-key or refusal-ring use.
 pub fn desc_resolve_probe() -> Vec<u32> {
     build_desc_resolve::<false, false, true>(None).expect("descriptor readback kernel")
+}
+
+/// The value of one index-form output (`ARGS_FORM_INDEX`), on the CPU: the same arithmetic the kernel does, for the tests. `word` is the aligned
+/// 32-bit word that holds the element, `addr_low` the low bits of the element's byte address, `width` its width in bytes (1, 2 or 4), `restart` and
+/// `reset` the compare, `generated` the ordinal of a generated index (no source).
+pub fn index_form_output(word: u32, addr_low: u32, width: u32, restart: bool, reset: u32, generated: Option<u32>) -> u32 {
+    let raw = match generated {
+        Some(ordinal) => ordinal,
+        None => {
+            let mask = match width {
+                1 => 0xFF,
+                2 => 0xFFFF,
+                _ => u32::MAX,
+            };
+            (word >> ((addr_low & 3) * 8)) & mask
+        }
+    };
+    if restart && raw == reset { u32::MAX } else { raw }
+}
+
+/// One output of the index form (`ARGS_FORM_INDEX`): `i` is the output's place in the job, `d` its address, `s` the address of source element `i`
+/// (`src` + `i` * width), `scratch` a function variable. See [`index_form_output`] for what it computes.
+#[allow(clippy::too_many_arguments)]
+fn index_record(k: &mut K, job: Word, flags: Word, src: Word, sstride: Word, s: Word, d: Word, i: Word, scratch: Word) -> Rr<()> {
+    let zero = k.c(0);
+    let reset = k.ld_at(job, 4 * u64::from(ARGS_INDEX_RESET))?;
+    let elems = k.ld_at(job, 4 * u64::from(ARGS_INDEX_SRC_ELEMS))?;
+    let first = k.ld_at(job, 4 * u64::from(ARGS_INDEX_FIRST))?;
+    let ordinal = k.add(first, i)?;
+    let f_gen = k.mask(flags, ARGS_INDEX_GENERATE)?;
+    let generate = k.ne(f_gen, zero)?;
+    let f_restart = k.mask(flags, ARGS_INDEX_RESTART)?;
+    let restart = k.ne(f_restart, zero)?;
+    let f_append = k.mask(flags, ARGS_INDEX_APPEND_FIRST)?;
+    let append = k.ne(f_append, zero)?;
+    let at_end = k.eq(ordinal, elems)?;
+    let closing = k.and(append, at_end)?;
+    k.if_else(
+        generate,
+        |k| k.put32(scratch, ordinal),
+        |k| {
+            // The closing output reads element 0: the base is `src` less the first ordinal's bytes (the job's `src` is element `first`).
+            let first64 = k.b.u_convert(k.u64t, None, first)?;
+            let w64 = k.b.u_convert(k.u64t, None, sstride)?;
+            let back = k.b.i_mul(k.u64t, None, first64, w64)?;
+            let base = k.b.i_sub(k.u64t, None, src, back)?;
+            let from = k.b.select(k.u64t, None, closing, base, s)?;
+            let not3 = k.k64(!3u64);
+            let word_at = k.b.bitwise_and(k.u64t, None, from, not3)?;
+            let word = k.ld(word_at)?;
+            let low = k.lo(from)?;
+            let low = k.mask(low, 3)?;
+            let eight = k.c(8);
+            let shift = k.b.i_mul(k.u32t, None, low, eight)?;
+            let raw = k.b.shift_right_logical(k.u32t, None, word, shift)?;
+            let (one, two) = (k.c(1), k.c(2));
+            let (m8, m16, m32) = (k.c(0xFF), k.c(0xFFFF), k.c(u32::MAX));
+            let is1 = k.eq(sstride, one)?;
+            let is2 = k.eq(sstride, two)?;
+            let wide = k.b.select(k.u32t, None, is2, m16, m32)?;
+            let mask = k.b.select(k.u32t, None, is1, m8, wide)?;
+            let v = k.b.bitwise_and(k.u32t, None, raw, mask)?;
+            k.put32(scratch, v)
+        },
+    )?;
+    let v = k.get32(scratch)?;
+    let same = k.eq(v, reset)?;
+    let hit = k.and(restart, same)?;
+    let ones = k.c(u32::MAX);
+    let out = k.b.select(k.u32t, None, hit, ones, v)?;
+    k.st(d, out)
 }
 
 /// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
@@ -4373,6 +4488,11 @@ fn args_body(
                     Ok(())
                 },
                 |k| {
+                    let index_form = {
+                        let c = k.c(ARGS_FORM_INDEX);
+                        k.eq(form, c)?
+                    };
+                    k.if_else(index_form, |k| index_record(k, job, flags, src, sstride, s, d, i, w4v), |k| {
                     let ids_form = {
                         let c = k.c(ARGS_FORM_IDS);
                         k.eq(form, c)?
@@ -4429,6 +4549,7 @@ fn args_body(
                     })
                         },
                     )
+                    })
                 },
             )?;
             k.bump(ai_v)

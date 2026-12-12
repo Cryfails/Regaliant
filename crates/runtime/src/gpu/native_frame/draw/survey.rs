@@ -404,7 +404,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         out.push(Reason::own(r.name()));
                     }
                     let caps = self.dev.caps();
-                    if let Err(n) = state.validate(caps, GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: program.pixel.unwrap_or_default() }) {
+                    if let Err(n) = state.validate(caps, GraphicsShaders { vertex: program.vertex, geometry: program.geometry.unwrap_or_default(), fragment: program.pixel.unwrap_or_default() }) {
                         out.push(Reason::own(n));
                     }
                 } else {

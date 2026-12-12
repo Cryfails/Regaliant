@@ -51,6 +51,10 @@ pub mod refusal {
     pub const PANICKED: &str = "second_form_builder_panicked";
     /// The stored program holds no objects to create the form against, or the stage keeps no source to translate again.
     pub const NO_SOURCE: &str = "second_form_no_source";
+    /// A rect-list form on a device without the geometry stage (the device's own report).
+    pub const RECT_GEOMETRY: &str = "rect_list_geometry_unoffered";
+    /// A rect-list draw whose vertex stage is a batched one: its batch varying is not in the parameter mask the geometry stage passes.
+    pub const RECT_BATCHED: &str = "rect_list_vs_batched";
 }
 
 /// What a draw's pixel stage keeps so a second form can be made of it: its program and its translation (spec, plan, output).
@@ -131,6 +135,26 @@ pub struct FormRequest<'a> {
     pub base: &'a Arc<GraphicsProgram>,
 }
 
+/// What a rect-list draw asks the store for: the program's vertex stage (its translation: the outputs the geometry stage passes on and the module
+/// the form's vertex object is made again from), the pixel stage's input locations (`Output::in_mask`: the ones the vertex stage does not write get
+/// zeros), and the program (the stored one, or its pixel second form) whose vertex object the form replaces and whose geometry slot it fills.
+pub struct RectRequest<'a> {
+    pub vertex: &'a FormSource,
+    pub ps_in_mask: u32,
+    pub base: &'a Arc<GraphicsProgram>,
+}
+
+/// The identity of a rect form: the raw handles of the program's vertex object and pixel object (0 for none). The geometry stage is a function of
+/// the vertex translation and the pixel input mask, and both are fixed by the objects.
+pub type RectKey = (u64, u64);
+
+impl RectRequest<'_> {
+    pub fn key(&self) -> RectKey {
+        use ash::vk::Handle;
+        (self.base.vertex.as_raw(), self.base.pixel.map_or(0, |p| p.as_raw()))
+    }
+}
+
 /// The answer.
 #[derive(Clone, Debug)]
 pub enum Form {
@@ -156,9 +180,29 @@ struct Job {
     base: Arc<GraphicsProgram>,
 }
 
+/// A rect form to build (`FormService::lookup_rect`).
+struct RectJob {
+    key: RectKey,
+    vertex: FormSource,
+    ps_in_mask: u32,
+    base: Arc<GraphicsProgram>,
+}
+
+/// What the worker is asked to build.
+enum Work {
+    Pixel(Job),
+    Rect(RectJob),
+}
+
+/// How a rect form is made from a request (the worker calls it). The Vulkan one is [`build_rect`]; a test passes its own.
+pub type RectBuilder = dyn Fn(&FormSource, u32, &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> + Send + Sync;
+
 struct Shared {
     forms: Mutex<HashMap<FormKey, State>>,
     done: Condvar,
+    /// The rect forms (`lookup_rect`), with their own lock and wake-up.
+    rects: Mutex<HashMap<RectKey, State>>,
+    rect_done: Condvar,
     /// A replay waits for a form; live play does not.
     waits: AtomicBool,
     built: AtomicU64,
@@ -169,23 +213,34 @@ struct Shared {
 /// The session's second forms and the worker that makes them.
 pub struct FormService {
     shared: Arc<Shared>,
-    tx: Mutex<Option<Sender<Job>>>,
+    tx: Mutex<Option<Sender<Work>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl FormService {
-    /// A service whose forms are made by `builder`.
+    /// A service whose forms are made by `builder`. It makes no rect form (`lookup_rect` refuses `second_form_no_source`).
     pub fn with_builder(builder: Arc<Builder>, waits: bool) -> FormService {
-        let shared = Arc::new(Shared { forms: Mutex::new(HashMap::new()), done: Condvar::new(), waits: AtomicBool::new(waits), built: AtomicU64::new(0), refused: AtomicU64::new(0), held: AtomicU64::new(0) });
-        let (tx, rx) = channel::<Job>();
+        Self::with_builders(builder, Arc::new(|_, _, _| Err(refusal::NO_SOURCE)), waits)
+    }
+
+    /// A service whose pixel forms are made by `builder` and whose rect forms are made by `rect_builder`.
+    pub fn with_builders(builder: Arc<Builder>, rect_builder: Arc<RectBuilder>, waits: bool) -> FormService {
+        let shared = Arc::new(Shared {
+            forms: Mutex::new(HashMap::new()), done: Condvar::new(), rects: Mutex::new(HashMap::new()), rect_done: Condvar::new(),
+            waits: AtomicBool::new(waits), built: AtomicU64::new(0), refused: AtomicU64::new(0), held: AtomicU64::new(0),
+        });
+        let (tx, rx) = channel::<Work>();
         let s = Arc::clone(&shared);
         let worker = std::thread::Builder::new()
             .name("form-worker".into())
             .spawn(move || {
                 super::flipstats::register_thread(super::flipstats::ROLE_FORMS);
-                while let Ok(job) = rx.recv() {
+                while let Ok(work) = rx.recv() {
                     // A builder that panics refuses its form by name; a replay waiting on it must not wait for ever.
-                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder(&job.key, &job.src, &job.base))).unwrap_or(Err(refusal::PANICKED));
+                    let made = match &work {
+                        Work::Pixel(job) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder(&job.key, &job.src, &job.base))).unwrap_or(Err(refusal::PANICKED)),
+                        Work::Rect(job) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rect_builder(&job.vertex, job.ps_in_mask, &job.base))).unwrap_or(Err(refusal::PANICKED)),
+                    };
                     let state = match made {
                         Ok(p) => {
                             s.built.fetch_add(1, Ordering::Relaxed);
@@ -196,17 +251,25 @@ impl FormService {
                             State::Refused(name)
                         }
                     };
-                    s.forms.lock().insert(job.key, state);
-                    s.done.notify_all();
+                    match work {
+                        Work::Pixel(job) => {
+                            s.forms.lock().insert(job.key, state);
+                            s.done.notify_all();
+                        }
+                        Work::Rect(job) => {
+                            s.rects.lock().insert(job.key, state);
+                            s.rect_done.notify_all();
+                        }
+                    }
                 }
             })
             .expect("the form worker thread starts");
         FormService { shared, tx: Mutex::new(Some(tx)), worker: Mutex::new(Some(worker)) }
     }
 
-    /// The service of a Vulkan device ([`build`]).
+    /// The service of a Vulkan device ([`build`], [`build_rect`]).
     pub fn vulkan(waits: bool) -> FormService {
-        Self::with_builder(Arc::new(build), waits)
+        Self::with_builders(Arc::new(build), Arc::new(build_rect), waits)
     }
 
     /// Whether a draw waits for its form (a replay) or is held back (live play).
@@ -234,7 +297,7 @@ impl FormService {
                 return Form::Refused(refusal::BUDGET);
             }
             forms.insert(req.key, State::Pending);
-            let job = Job { key: req.key, src: req.src.clone(), base: Arc::clone(req.base) };
+            let job = Work::Pixel(Job { key: req.key, src: req.src.clone(), base: Arc::clone(req.base) });
             let sent = self.tx.lock().as_ref().is_some_and(|tx| tx.send(job).is_ok());
             if !sent {
                 // The worker is gone (the service is shutting down): nothing will build it.
@@ -246,6 +309,38 @@ impl FormService {
                 Some(State::Ready(p)) => return Form::Ready(Arc::clone(p)),
                 Some(State::Refused(name)) => return Form::Refused(name),
                 Some(State::Pending) | None if waits => self.shared.done.wait(&mut forms),
+                _ => {
+                    self.shared.held.fetch_add(1, Ordering::Relaxed);
+                    return Form::Pending;
+                }
+            }
+        }
+    }
+
+    /// The rect form of `req`: ready, being built (live play), or refused, as [`Self::lookup`] answers for a pixel form. The first request of a key
+    /// starts its build; a replay waits for it. One hash lookup once the form is known. The session's [`BUDGET`] counts both kinds of form.
+    pub fn lookup_rect(&self, req: &RectRequest<'_>) -> Form {
+        let waits = self.shared.waits.load(Ordering::Relaxed);
+        let key = req.key();
+        let pixel_forms = self.shared.forms.lock().len();
+        let mut rects = self.shared.rects.lock();
+        if !rects.contains_key(&key) {
+            if pixel_forms + rects.len() >= BUDGET {
+                self.shared.refused.fetch_add(1, Ordering::Relaxed);
+                return Form::Refused(refusal::BUDGET);
+            }
+            rects.insert(key, State::Pending);
+            let job = Work::Rect(RectJob { key, vertex: req.vertex.clone(), ps_in_mask: req.ps_in_mask, base: Arc::clone(req.base) });
+            let sent = self.tx.lock().as_ref().is_some_and(|tx| tx.send(job).is_ok());
+            if !sent {
+                rects.insert(key, State::Refused(refusal::CREATE));
+            }
+        }
+        loop {
+            match rects.get(&key) {
+                Some(State::Ready(p)) => return Form::Ready(Arc::clone(p)),
+                Some(State::Refused(name)) => return Form::Refused(name),
+                Some(State::Pending) | None if waits => self.shared.rect_done.wait(&mut rects),
                 _ => {
                     self.shared.held.fetch_add(1, Ordering::Relaxed);
                     return Form::Pending;
@@ -268,10 +363,20 @@ impl Drop for FormService {
             let _ = w.join();
         }
         let forms = std::mem::take(&mut *self.shared.forms.lock());
+        let rects = std::mem::take(&mut *self.shared.rects.lock());
         if let Some(d) = crate::gpu::vk::try_ctx().and_then(|c| c.direct.as_ref()) {
             for (_, state) in forms {
                 if let State::Ready(p) = state {
                     if let Some(shader) = p.pixel {
+                        unsafe { d.destroy_form(shader) };
+                    }
+                }
+            }
+            // A rect form owns its vertex object and its geometry object (its pixel object is the program's, shared with the form it was made from).
+            for (_, state) in rects {
+                if let State::Ready(p) = state {
+                    unsafe { d.destroy_form(p.vertex) };
+                    if let Some(shader) = p.geometry {
                         unsafe { d.destroy_form(shader) };
                     }
                 }
@@ -285,6 +390,40 @@ impl Drop for FormService {
 /// replaced. Logs `form_ready` with the translate and create times (the cost of a second form, once per key, on the worker).
 pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> {
     build_with(key, src, base, translate_form)
+}
+
+/// The Vulkan rect builder: the geometry stage that completes each rectangle (`rdna::translate::gs::rect_list_gs`: v3 = v1 + v2 - v0 for the
+/// position, every parameter the vertex stage writes and its clip distances; the pixel inputs the vertex stage does not write get zeros), and the
+/// stored program's vertex module made again as a vertex object that may be followed by the geometry stage. The program returned is the one it was
+/// made from with those two objects in place; its pixel object is the same one. Logs `form_ready rect` with the create time (once per key, on the
+/// worker). Cost on the device: one geometry invocation per rectangle that emits four vertices.
+pub fn build_rect(vs: &FormSource, ps_in_mask: u32, base: &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> {
+    let objects = base.objects.ok_or(refusal::NO_SOURCE)?;
+    let c = crate::gpu::vk::ctx();
+    let d = c.direct.as_ref().ok_or(refusal::CREATE)?;
+    if !d.offers_geometry() {
+        return Err(refusal::RECT_GEOMETRY);
+    }
+    let out = &vs.tr.out;
+    // The batch varying is written by the vertex stage and left out of its parameter mask by design: the geometry stage would drop it.
+    if out.batched {
+        return Err(refusal::RECT_BATCHED);
+    }
+    let start = Instant::now();
+    let geometry = translate::gs::rect_list_gs(out.param_mask, out.param_mask | ps_in_mask, vs.tr.spec.clip_planes);
+    crate::gpu::spirv_code::float_check(&geometry)?;
+    let geometry_words = crate::gpu::spirv_code::module_code_for_objects(&geometry);
+    if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&geometry_words)) {
+        return Err(missing.detail());
+    }
+    let vertex_words = crate::gpu::spirv_code::module_code_for_objects(&out.spirv);
+    let subgroup = c.wants_subgroup32(ash::vk::ShaderStageFlags::VERTEX).then_some(32);
+    let (vertex, gs) = unsafe { d.create_rect_form(&objects.interface(), &vertex_words, subgroup, &geometry_words, base.pixel.is_some()) }.map_err(|_| refusal::CREATE)?;
+    let mut p = (**base).clone();
+    p.vertex = vertex;
+    p.geometry = Some(gs);
+    eprintln!("form_ready rect param_mask={:#x} ps_in_mask={ps_in_mask:#x} clip={} create_ms={:.2}", out.param_mask, vs.tr.spec.clip_planes, start.elapsed().as_micros() as f64 / 1000.0);
+    Ok(Arc::new(p))
 }
 
 // Only the WhatIf worker keeps lowering receipts. The live and strict
@@ -507,6 +646,7 @@ pub(crate) mod tests {
             mrt: [None; 8],
             objects: None,
             form: None,
+            geometry: None,
         })
     }
 

@@ -418,10 +418,10 @@ fn writer_reads(record: &mut dyn FnMut(&Scope)) {
         let range = range(i);
         Place { range, buf: rig.arena.locate(range).unwrap() }
     };
-    let direct = Issue::Indexed { ty: vk::IndexType::UINT16, index: place(0), count: 8, ids: Some(place(1)) };
+    let direct = Issue::Indexed { ty: vk::IndexType::UINT16, index: place(0), count: 8, ids: Some(place(1)), rewrite: None };
     let indirect = Issue::Indirect {
         indexed: true, args: place(2), count: 1, stride: 20, index: Some((vk::IndexType::UINT16, place(3))),
-        start_loc: 0, count_word: Some(place(4)),
+        start_loc: 0, count_word: Some(place(4)), rewrite: None,
     };
     let mut vertex = io(0, Vec::new(), vec![vsharp(range(6).base, 16), Resolved::Image(Tsharp::decode(&raw))]);
     vertex.reads.push((range(5).base, range(5).len));

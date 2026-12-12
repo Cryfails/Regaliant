@@ -1375,7 +1375,8 @@ impl NativeStage {
         io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code));
         io.mrtz_alpha = self.code.mrtz_alpha;
         io.export_no_write = self.code.export_no_write;
-        if self.tr.spec.stage == StageKind::Fragment {
+        // The pixel stage's second forms (`forms::FormService::lookup`) and the vertex stage's rect form (`lookup_rect`) are made from the stage's own translation.
+        if matches!(self.tr.spec.stage, StageKind::Fragment | StageKind::Vertex) {
             io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr) });
         }
         io

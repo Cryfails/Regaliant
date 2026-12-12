@@ -73,6 +73,8 @@ use rdna::translate::fmtplan::Form;
 use rdna::translate::{self as tr, BindingKind};
 
 mod writer_spans;
+mod indexform;
+use indexform::{IndexForm, IndexRewrite};
 
 /// Refusal names of the draw lane (stable: holes-<i>.txt is matched by them). The target names are in
 /// `targets::refusal`, the store's and the image store's are theirs.
@@ -96,6 +98,36 @@ pub mod refusal {
     pub const PRIMITIVE_UNSUPPORTED: &str = "primitive_unsupported";
     /// A rect list needs the geometry stage the store pair does not carry.
     pub const RECT_LIST: &str = "rect_list_unsupported";
+    /// GE_INDX_OFFSET nonzero on an indirect draw (or the private multi-instanced draw, which is recorded as indirect records): the record's own base
+    /// vertex word is the one `VkDrawIndexedIndirectCommand` carries, and the args job refuses a nonzero one (`indirect_base_vertex`), so no record
+    /// could take the register's offset on top of it without a new args form; named, not drawn.
+    pub const GE_INDX_OFFSET_INDIRECT: &str = "ge_indx_offset_indirect";
+    /// A custom reset index (VGT_MULTI_PRIM_IB_RESET_INDX naming an index that is not all ones of the width) over 32-bit indices: an index 0xFFFFFFFF that is
+    /// not the reset index is a vertex on the console and a restart in Vulkan, and no CPU read of the indices may tell them apart (`indexform`).
+    pub const RESTART_INDEX_CUSTOM_32BIT: &str = "restart_index_custom_32bit";
+    /// A line loop (type 18) with the primitive restart on: no source says where a reset index puts the closing line.
+    pub const LINE_LOOP_RESTART: &str = "line_loop_with_restart";
+    /// A line loop of a draw that is not indexed (DRAW_INDEX_AUTO): the closing index would have to be generated, which the index form builds only for a range.
+    pub const LINE_LOOP_AUTO: &str = "line_loop_not_indexed";
+    /// A line loop of an indirect draw: the vertex count is in the records and the CPU does not read them.
+    pub const LINE_LOOP_INDIRECT: &str = "line_loop_indirect";
+    /// An index rewrite (custom reset index, line loop) of more output indices than the engine's cap (`indexform::MAX_OUT_ELEMS`).
+    pub const INDEX_REWRITE_OVER_CAP: &str = "index_rewrite_over_cap";
+    /// The source range of an index rewrite has no device address.
+    pub const INDEX_REWRITE_SOURCE: &str = "index_rewrite_source_unmapped";
+    /// An index rewrite under WhatIf (the table probes bind their own index ranges and know no rewrite).
+    pub const INDEX_REWRITE_WHAT_IF: &str = "index_rewrite_what_if_unmodeled";
+    /// A rect-list draw (type 7 or 17) with the primitive restart on: no source says how a reset index splits a rectangle's three vertices.
+    pub const RECT_LIST_RESTART: &str = "rect_list_with_restart";
+    /// A rect-list draw whose vertex stage writes `Layer` or `ViewportIndex` (PA_CL_VS_OUT_CNTL USE_VTX_RENDER_TARGET_INDX / USE_VTX_VIEWPORT_INDX): the
+    /// rect form's geometry stage passes position, parameters and clip distances only.
+    pub const RECT_LIST_VS_OUT: &str = "rect_list_vs_output_unpassed";
+    /// A rect-list draw on a device that does not offer the geometry stage (`Capabilities::geometry_shader`).
+    pub const RECT_LIST_GEOMETRY: &str = "rect_list_geometry_unoffered";
+    /// A rect-list draw whose pixel stage takes its inputs through a barycentric geometry stage (`Output::bary_gs`): two geometry stages cannot be bound.
+    pub const RECT_LIST_BARY: &str = "rect_list_with_bary_gs";
+    /// A rect-list draw under WhatIf (the table probes bind their own shaders and know no geometry stage).
+    pub const RECT_LIST_WHAT_IF: &str = "rect_list_what_if_unmodeled";
     pub const VIEWPORT_TRANSFORM_OFF: &str = "viewport_transform_disabled";
     pub const POLYGON_MODE: &str = "polygon_mode_unsupported";
     pub const BLEND_UNSUPPORTED: &str = "blend_unsupported";
@@ -1208,7 +1240,8 @@ pub trait DrawDevice {
     }
     /// The state commands from `old` to `new`.
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState);
-    fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>);
+    /// Binds the draw's stages; `geometry` is the rect form's geometry object (null for every other draw: the slot is bound empty).
+    fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT);
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]);
     /// The same writes for a program whose set layout is not a push layout (more descriptors than `maxPushDescriptors`
     /// guarantees, an image table's 64 images): written into a set allocated for the draw and bound. Refused by name when no
@@ -1233,6 +1266,10 @@ pub trait DrawDevice {
         self.push_sgpr_bases(cb, layout, bases);
     }
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32);
+    /// A direct draw with a GE_INDX_OFFSET other than 0 (`index_offset_of`): indexed, `vertex_offset` is the draw's `vertexOffset`; not indexed it is
+    /// the `firstVertex` (the same bits). `count` is the index or vertex count, `first_instance` as `draw_first`. No default body: a device that
+    /// cannot record it must say so, never draw without the offset.
+    fn draw_offset(&mut self, cb: vk::CommandBuffer, indexed: bool, count: u32, instances: u32, first_instance: u32, vertex_offset: i32);
     /// `draw` with a first instance (`gl_BaseInstance`): a direct draw of a vertex stage that takes the start instance from a user
     /// word (`Spec::base_instance_sgpr`) passes that word. A device that cannot record it draws from instance 0.
     fn draw_first(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32, _first_instance: u32) {
@@ -1622,9 +1659,9 @@ impl DrawDevice for VkDraw {
         p.buffer_features.contains(features)
     }
 
-    fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
+    fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT) {
         let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
-        let (stages, shaders, len) = graphics_binds(vertex, pixel, direct.capabilities.geometry_shader);
+        let (stages, shaders, len) = graphics_binds(vertex, pixel, direct.capabilities.geometry_shader, geometry);
         unsafe { crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &stages[..len], &shaders[..len]) };
     }
 
@@ -1680,6 +1717,18 @@ impl DrawDevice for VkDraw {
 
     fn draw_first(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32, first_instance: u32) {
         unsafe { crate::gpu::vk::ctx().device.cmd_draw(cb, vertices, instances, 0, first_instance) };
+    }
+
+    fn draw_offset(&mut self, cb: vk::CommandBuffer, indexed: bool, count: u32, instances: u32, first_instance: u32, vertex_offset: i32) {
+        let device = &crate::gpu::vk::ctx().device;
+        // Vulkan: `vertexOffset` of vkCmdDrawIndexed is added to the vertex index; `firstVertex` of vkCmdDraw starts `VertexIndex` there.
+        unsafe {
+            if indexed {
+                device.cmd_draw_indexed(cb, count, instances, 0, vertex_offset, first_instance)
+            } else {
+                device.cmd_draw(cb, count, instances, vertex_offset as u32, first_instance)
+            }
+        };
     }
 
     fn set_attachment_locations(&mut self, cb: vk::CommandBuffer, locations: &[u32]) {
@@ -1811,10 +1860,19 @@ fn draw_topology_predicate<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, prim: u32,
 ) -> Result<vk::PrimitiveTopology, &'static str> {
     match super::drawstate::primitive(prim) {
-        Ok(super::drawstate::Prim::Topology(topology)) => {
+        // A line loop (type 18) is the line strip over its indices and the first one again (`indexform`): Vulkan has no line loop topology.
+        Ok(prim @ (super::drawstate::Prim::Topology(_) | super::drawstate::Prim::LineLoop)) => {
+            let topology = match prim {
+                super::drawstate::Prim::Topology(topology) => topology,
+                _ => vk::PrimitiveTopology::LINE_STRIP,
+            };
             rdna::decide!(P, evaluation, "draw.state.topology.native", Ok(topology))
         }
-        Ok(super::drawstate::Prim::Rect) => rdna::decide!(P, evaluation, "draw.state.topology.rectangle", Err(refusal::RECT_LIST)),
+        // A rectangle (types 7 and 17) is drawn as the triangle list of its three vertices with the fourth corner a geometry stage completes
+        // (`rect_form`, `forms::build_rect`); the draw's program is the rect form. Best evidence for the corner (G391, web text of Mesa's radeonsi VS blit
+        // shader, 2017: `sel_x1` = vertex_id <= 1 and `sel_y1` = vertex_id != 1, "only the middle one should use y2"): the three vertices are
+        // v0 = (x1, y1), v1 = (x1, y2), v2 = (x2, y1), so v0 is the shared corner and the generated one, (x2, y2), is v1 + v2 - v0 (`rect_list_gs`).
+        Ok(super::drawstate::Prim::Rect) => rdna::decide!(P, evaluation, "draw.state.topology.rectangle", Ok(vk::PrimitiveTopology::TRIANGLE_LIST)),
         Err(name) => rdna::decide!(P, evaluation, "draw.state.topology.unsupported", Err(name)),
     }
 }
@@ -3945,10 +4003,12 @@ enum Issue {
     /// DRAW_INDEX_OFFSET_2: `count` indices starting at the placed index range. `ids`: the placed ids table of a private multi-instanced
     /// draw whose vertex program reads the instance id (one dword per instance, `CommandCtx::num_instances` of them): the instances are
     /// drawn one by one by an indirect draw whose records the args job makes from it (`rdna::kernels::ARGS_FORM_IDS`).
-    Indexed { ty: vk::IndexType, index: Place, count: u32, ids: Option<Place> },
+    /// `rewrite`: the range is made into the 32-bit index range the draw binds (a custom reset index, a line loop: `indexform`).
+    Indexed { ty: vk::IndexType, index: Place, count: u32, ids: Option<Place>, rewrite: Option<IndexRewrite> },
     /// The indirect forms: `count` argument records `stride` bytes apart; an indexed one also fetches its indices.
     /// `count_word`: the count the packet reads from memory (COUNT_INDIRECT_ENABLE; `count` is then the most it may be).
-    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32, count_word: Option<Place> },
+    /// `rewrite`: as for `Indexed`, over the whole bound index range.
+    Indirect { indexed: bool, args: Place, count: u32, stride: u32, index: Option<(vk::IndexType, Place)>, start_loc: u32, count_word: Option<Place>, rewrite: Option<IndexRewrite> },
 }
 
 /// The rectangle of its target a draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
@@ -4078,6 +4138,14 @@ fn mark_cover(images: &mut dyn super::issue::seam::ImageStore, base: u64, layers
 }
 
 impl Issue {
+    /// The device rewrite of the draw's index range, if it has one.
+    fn rewrite(&self) -> Option<&IndexRewrite> {
+        match self {
+            Issue::Indexed { rewrite, .. } | Issue::Indirect { rewrite, .. } => rewrite.as_ref(),
+            Issue::Auto(_) => None,
+        }
+    }
+
     fn indexed(&self) -> bool {
         match self {
             Issue::Auto(_) => false,
@@ -4874,10 +4942,12 @@ fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
     // where the device offers primitiveTopologyListRestart (`State::validate` names the device that does not). The compare value is all ones
     // of the width (the restart), or one no index of the width can equal under MATCH_ALL_BITS (no restart, `drawstate::restart_mode`); any
     // other value would need the index it names rewritten, which Vulkan has no state for.
+    // A compare value that is some other index is a custom reset index: 8 and 16-bit ranges are rewritten to Vulkan's all-ones one on the device
+    // (`indexform`); a 32-bit range cannot be (an element 0xFFFFFFFF that is not the compare value would restart), a named stop.
     let reset_en = ctx(regs, 0x28A94);
-    if reset_en & 1 != 0 && matches!(prim, 1..=6) {
+    if reset_en & 1 != 0 && matches!(prim, 1..=6) && width == 4 {
         if !restart_index_predicate::<false>(ctx(regs, 0x2840C), reset_en & 2 != 0, width, None) {
-            return Err(refusal::RESTART_INDEX_UNSUPPORTED);
+            return Err(refusal::RESTART_INDEX_CUSTOM_32BIT);
         }
     }
     Ok(())
@@ -5419,7 +5489,8 @@ fn depth_plane_load_proved_check<const OBSERVE: bool>(no_holes: bool, covers: im
 
 fn resolver_jobs(pair: &StagePair, issue: &Issue) -> Result<usize, &'static str> {
     Ok(pair.vertex.resolver_job_count()? + pair.pixel.as_ref().map_or(Ok(0), StageIo::resolver_job_count)?
-        + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. })))
+        + usize::from(matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. }))
+        + issue.rewrite().map_or(0, |r| r.jobs()))
 }
 
 #[inline]
@@ -6724,12 +6795,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             return Ok(None);
         }
         restart_index_ok(regs, width)?;
+        let Some(rewrite) = indexform::plan(regs, width, count, W::ENABLED)? else { return Ok(None) };
         let base = index_start(c.index_base, offset, width).ok_or(hole::ARENA_GAP)?;
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place::<OBSERVE>(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit), shadow.as_deref_mut())?;
         self.check_index_range::<OBSERVE>(cx.io.arena, index, shadow.as_deref_mut())?;
-        Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
+        Ok(Some(Issue::Indexed { ty, index, count, ids: None, rewrite }))
     }
 
     /// DRAW_INDEX_2 (payload: max size, index base low and high dwords, index count, draw initiator; RADV's
@@ -6753,11 +6825,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             return Ok(None);
         }
         restart_index_ok(regs, width)?;
+        let Some(rewrite) = indexform::plan(regs, width, count, W::ENABLED)? else { return Ok(None) };
         let range = GuestRange { base, len: u64::from(count) * width };
         self.serve_images(cx, range)?;
         let index = place::<OBSERVE>(cx, range, width, refusal::INDEX_BASE_MISALIGNED, cx.io.arena.submission(c.queue, c.submit), shadow.as_deref_mut())?;
         self.check_index_range::<OBSERVE>(cx.io.arena, index, shadow.as_deref_mut())?;
-        Ok(Some(Issue::Indexed { ty, index, count, ids: None }))
+        Ok(Some(Issue::Indexed { ty, index, count, ids: None, rewrite }))
     }
 
     /// DRAW_INDEX_INDIRECT, DRAW_INDEX_INDIRECT_MULTI, DRAW_INDIRECT and DRAW_INDIRECT_MULTI: the checks before the stages are
@@ -6769,6 +6842,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// draw_index_enable (31). The data offset is from the SET_BASE base. None: nothing to draw.
     fn plan_indirect<const OBSERVE: bool>(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
+        // A line loop's vertex count is in the records, which the CPU does not read (the closing index could not be placed).
+        if indexform::is_line_loop(regs) {
+            return Err(Skip::of(refusal::LINE_LOOP_INDIRECT));
+        }
         let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
         let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
         let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
@@ -6854,12 +6931,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         let mut width = 0;
         let mut ty = vk::IndexType::UINT16;
+        let mut rewrite = None;
         if indexed {
             (ty, width) = index_type_of(regs, || caps.index_uint8)?;
             if !range_offset_aligned(c.index_base, width) {
                 return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
             }
             restart_index_ok(regs, width)?;
+            // A custom reset index rewrites the whole bound range (the records' own first index and count stay valid: the elements keep their places).
+            rewrite = indexform::plan(regs, width, c.index_count, W::ENABLED)?.flatten();
         }
         let sub = cx.io.arena.submission(c.queue, c.submit);
         let args_base = indirect_start(indirect_base, p(0)).ok_or(hole::ARENA_GAP)?;
@@ -6893,7 +6973,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             None
         };
-        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc: p(2), count_word }))
+        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc: p(2), count_word, rewrite }))
     }
 
     /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read and a packet whose
@@ -7031,6 +7111,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 };
                 // The packet's draw initiator (dw2) is the plain auto-index form the saved draws carry (`vgt::initiator`).
                 vgt::initiator(initiator, 2)?;
+                // A line loop of a draw that is not indexed would need its closing index generated: named, not drawn (`indexform`).
+                if indexform::is_line_loop(c.regs) && !zero_draw_count(vertices) {
+                    return Err(refusal::LINE_LOOP_AUTO.into());
+                }
                 (!zero_draw_count(vertices)).then_some(Issue::Auto(vertices))
             }
             op::DRAW_INDEX_OFFSET_2 => self.plan_offset::<OBSERVE>(c, cx, shadow.as_deref_mut())?,
@@ -7194,6 +7278,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             return Err(Skip::of(refusal::STAGE_PREPARE_FAILED));
         }
         self.bind_instance_ids::<OBSERVE>(c, cx, pair, &mut issue, shadow.as_deref_mut())?;
+        index_offset_admitted(c.regs, &issue)?;
         self.issue::<OBSERVE, WHAT_IF>(at, c, cx, pair, issue, pops, proof, evidence, shadow, watch)
     }
 
@@ -7633,6 +7718,35 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
     }
 
+    /// The rect form of the program a rect-list draw (VGT_PRIMITIVE_TYPE 7 or 17) needs: the program with its vertex object made again with the
+    /// geometry stage as its next stage and the geometry object `rdna::translate::gs::rect_list_gs` made for the program's own outputs
+    /// (`forms::build_rect`): each three vertices are one rectangle, the geometry stage emits the strip v0 v1 v2 v3 with v3 = v1 + v2 - v0 for the
+    /// position, every parameter and the clip distances (the topology of the vertex stage is the triangle list, `draw_topology_predicate`).
+    /// Ready (a replay waits for it), refused by name, or still being built (live play: `form_pending`, the draw is held back).
+    ///
+    /// The checks, each a named stop, come before the lookup: the primitive restart (no source says how a reset index splits a rectangle), a vertex
+    /// stage that writes `Layer` or `ViewportIndex` (the geometry stage passes neither), a pixel stage fed by a barycentric geometry stage, and a
+    /// device without the geometry stage (`Capabilities::geometry_shader`, the device's own report).
+    fn rect_form<const OBSERVE: bool>(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, regs: &Regs, indexed: bool) -> Result<Arc<GraphicsProgram>, &'static str> {
+        rect_list_admitted(regs, indexed, self.dev.caps().geometry_shader)?;
+        let Some(vertex) = pair.vertex.form.as_ref() else { return Err(forms::refusal::NO_SOURCE) };
+        let ps_in_mask = match pair.pixel.as_ref() {
+            None => 0,
+            Some(p) => {
+                let Some(form) = p.form.as_ref() else { return Err(forms::refusal::NO_SOURCE) };
+                if form.tr.out.bary_gs.is_some() {
+                    return Err(refusal::RECT_LIST_BARY);
+                }
+                form.tr.out.in_mask
+            }
+        };
+        match cx.shaders.rect_form(&forms::RectRequest { vertex, ps_in_mask, base: program }) {
+            forms::Form::Ready(f) => Ok(f),
+            forms::Form::Pending => Err(forms::refusal::PENDING),
+            forms::Form::Refused(name) => Err(name),
+        }
+    }
+
     /// Records the draw: what was recorded for it (`Recorded::Nothing`: nothing of it is inside the scissor).
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(feature = "loop-watchdog"), allow(unused_variables))]
@@ -7714,7 +7828,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
         let formed: Arc<GraphicsProgram>;
-        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, shadow.as_deref_mut())? {
+        let program: &Arc<GraphicsProgram> = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, shadow.as_deref_mut())? {
             Some(f) => {
                 if OBSERVE && let Some(visit) = &mut shadow {
                     visit.scope.translation_draw.form = Some(Arc::clone(&f));
@@ -7724,8 +7838,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             None => program,
         };
+        // A rect-list draw (types 7 and 17) is drawn through the program's rect form: its vertex object and the geometry object that adds the
+        // fourth corner (`rect_form`). One hash lookup per rect draw; nothing for any other draw.
+        let rect_formed: Arc<GraphicsProgram>;
+        let program: &GraphicsProgram = if is_rect_list(regs) {
+            if WHAT_IF {
+                return Err(refusal::RECT_LIST_WHAT_IF);
+            }
+            rect_formed = self.rect_form::<OBSERVE>(cx, pair, program, regs, issue.indexed())?;
+            &rect_formed
+        } else {
+            program
+        };
         if OBSERVE {
-            let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: pair.bound_pixel(program).unwrap_or_default() };
+            let shaders = GraphicsShaders { vertex: program.vertex, geometry: program.geometry.unwrap_or_default(), fragment: pair.bound_pixel(program).unwrap_or_default() };
             self.observe_bound_program(c, cx, pair, program, tgt, facts, &state, back.as_ref(), issue, shaders, pops,
                 evidence.as_mut().expect("run-all evidence"), shadow.as_deref_mut());
         }
@@ -7753,7 +7879,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             _ => None,
         };
-        let shaders = GraphicsShaders { vertex: program.vertex, geometry: vk::ShaderEXT::null(), fragment: pair.bound_pixel(program).unwrap_or_default() };
+        let shaders = GraphicsShaders { vertex: program.vertex, geometry: program.geometry.unwrap_or_default(), fragment: pair.bound_pixel(program).unwrap_or_default() };
         // The modules whose f32 denormals the device decides (`float_denorm32_device_choice`), by handle: counted once a frame by the census tool.
         // Where the device offers the modes no flag is set and this is two bool tests.
         if C::ENABLED && program.denorm32_left[0] {
@@ -8777,7 +8903,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The records of an indirect draw: copied into the engine's ring, where the draw reads them (below).
         let mut indirect_at: Option<(vk::Buffer, u64, u64)> = None;
         let mut diagnostic_args = None;
-        if let Issue::Indirect { indexed, args, count, stride, index, start_loc, count_word } = issue {
+        if let Issue::Indirect { indexed, args, count, stride, index, start_loc, count_word, .. } = issue {
             let slotted = indirect_slot(pair, *start_loc)?;
             let record = record_bytes(*indexed);
             // The ring holds, 16 bytes apart: the count word, then the records packed `record` apart (the stride Vulkan is
@@ -8845,12 +8971,29 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 index_elems: 0,
                 count_src: 0,
                 count_dst: 0,
-                // The ids form's index count (`rdna::kernels::ARGS_IDS_INDEX_COUNT`).
-                limits: [*count, 0, 0],
+                // The ids form's index count (`rdna::kernels::ARGS_IDS_INDEX_COUNT`): the indices the draw draws (a line loop's closing one included).
+                limits: [*count + u32::from(issue.rewrite().is_some_and(|r| r.append_first)), 0, 0],
                 local: [1; 3],
             };
             jobs.push(Job::args(job, (buffer, offset + 16)));
             indirect_at = Some((buffer, offset, 16));
+        }
+        // The index range the draw binds, rewritten on the device (`indexform`: a custom reset index at 8 or 16 bits, a line loop): the source
+        // range's elements made 32-bit in the engine's ring, `ceil(n / 256)` jobs of the same resolver batch. One ring range of 4 bytes an index.
+        let mut rewritten: Option<BufRef> = None;
+        if let Some(r) = issue.rewrite() {
+            let source = match issue {
+                Issue::Indexed { index, .. } => index,
+                Issue::Indirect { index: Some((_, p)), .. } => p,
+                _ => return Err(refusal::INDEX_REWRITE_SOURCE),
+            };
+            let address = self.dev.buffer_address(source.buf.buffer);
+            if address == 0 {
+                return Err(refusal::INDEX_REWRITE_SOURCE);
+            }
+            let (buffer, offset, _) = self.dev.args_alloc(r.ring_bytes())?;
+            jobs.extend(indexform::jobs(r, address + source.buf.offset, source.range.base, (buffer, offset)));
+            rewritten = Some(BufRef { buffer, offset, len: r.ring_bytes() });
         }
         if job_count != 0 {
             if jobs.len() != job_count {
@@ -8967,7 +9110,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // The ordered writer log at this draw's read position, held for the table's descriptor reads after the fence.
             let writers = cx.io.rec.writer_log().and_then(|log| log.read_view(cx.unrun.what_if_replay_book()));
             for _ in 0..=u32::from(split) {
-                for_each_draw_call(issue, c.num_instances, first, indirect_at, limit, |call| {
+                for_each_draw_call(issue, c.num_instances, first, index_offset_of(c.regs), indirect_at, limit, |call| {
                     let arguments = call.arguments();
                     let mut tickets = std::array::from_fn(|index| {
                         let Some(probe) = probes[index].as_ref().map_err(|&reason| reason)? else { return Ok(None) };
@@ -9015,7 +9158,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             None
         };
-        self.dev.bind_shaders(cb, program.vertex, pixel);
+        self.dev.bind_shaders(cb, program.vertex, pixel, program.geometry.unwrap_or_default());
         if OBSERVE && let Some(visit) = &mut shadow {
             visit.scope.translation_draw.bound = true;
             allwhy::what_if::translation_seal::adopted_graphics(
@@ -9088,11 +9231,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             _ => None,
         };
         if let Some((ty, p)) = index {
-            let bind = (p.buf, ty);
+            // A rewritten range is bound as the 32-bit indices the device made of it.
+            let bind = match rewritten {
+                Some(buf) => (buf, vk::IndexType::UINT32),
+                None => (p.buf, ty),
+            };
             let g = self.group.as_mut().expect("a group is open");
             if g.index != Some(bind) {
                 g.index = Some(bind);
-                self.dev.bind_index(cb, bind.0, ty);
+                self.dev.bind_index(cb, bind.0, bind.1);
             }
         }
         let first = first_instance_of(issue, pair);
@@ -9223,7 +9370,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         mut visit: Option<&mut DrawVisit<'_>>,
     ) {
         let limit = indexed_batch_limit(&*self.dev, issue);
-        for_each_draw_call(issue, c.num_instances, first, indirect_at, limit, |call| {
+        for_each_draw_call(issue, c.num_instances, first, index_offset_of(c.regs), indirect_at, limit, |call| {
             if WHAT_IF && let Some(table) = &mut table {
                 let probe = &mut visit.as_mut().expect("WhatIf draw visit").scope.shader_probe;
                 table.record(&mut *self.dev, cb, call, probe);
@@ -9724,10 +9871,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 /// rule holds for vkCmdDrawIndexed, vkCmdDrawIndirect and the other draw commands). The device enables geometryShader whenever the
 /// card has it (`Capabilities::geometry_shader`), so the stage is bound, empty (these programs have no geometry stage), in the
 /// same call as the other two: one more list word per bind, no extra command.
-fn graphics_binds(vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_shader: bool) -> ([vk::ShaderStageFlags; 3], [vk::ShaderEXT; 3], usize) {
+fn graphics_binds(vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_shader: bool, geometry: vk::ShaderEXT) -> ([vk::ShaderStageFlags; 3], [vk::ShaderEXT; 3], usize) {
     (
         [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::GEOMETRY],
-        [vertex, pixel.unwrap_or_default(), vk::ShaderEXT::null()],
+        [vertex, pixel.unwrap_or_default(), geometry],
         2 + usize::from(geometry_shader),
     )
 }
@@ -9917,7 +10064,8 @@ struct GraphicsTableProbe {
 
 #[derive(Clone, Copy)]
 pub(super) enum DrawCall {
-    Direct { indexed: bool, vertices: u32, instances: u32, first: u32 },
+    /// `offset`: GE_INDX_OFFSET (`index_offset_of`), added to every vertex index: Vulkan's `vertexOffset` (indexed) or `firstVertex` (not indexed).
+    Direct { indexed: bool, vertices: u32, instances: u32, first: u32, offset: i32 },
     Indirect { indexed: bool, buffer: vk::Buffer, offset: u64, count: u32, stride: u32, count_offset: Option<u64> },
 }
 
@@ -9933,12 +10081,14 @@ impl DrawCall {
 
     pub(super) fn record(self, dev: &mut dyn DrawDevice, cb: vk::CommandBuffer) {
         match self {
-            Self::Direct { indexed, vertices, instances, first } => match (indexed, first) {
+            // Offset 0 is the draws as they were recorded before the register was read (the same calls, nothing added).
+            Self::Direct { indexed, vertices, instances, first, offset: 0 } => match (indexed, first) {
                 (true, 0) => dev.draw_indexed(cb, vertices, instances),
                 (true, _) => dev.draw_indexed_first(cb, vertices, instances, first),
                 (false, 0) => dev.draw(cb, vertices, instances),
                 (false, _) => dev.draw_first(cb, vertices, instances, first),
             },
+            Self::Direct { indexed, vertices, instances, first, offset } => dev.draw_offset(cb, indexed, vertices, instances, first, offset),
             Self::Indirect { indexed, buffer, offset, count, stride, count_offset } => match (indexed, count_offset) {
                 (true, None) => dev.draw_indexed_indirect(cb, buffer, offset, count, stride),
                 (false, None) => dev.draw_indirect(cb, buffer, offset, count, stride),
@@ -9949,15 +10099,66 @@ impl DrawCall {
     }
 }
 
+/// GE_INDX_OFFSET (uconfig 0x30928): the draw's index offset, the register's one 32-bit field `INDX_OFFSET` (31:0; AMD `gc_10_3_0_sh_mask.h`,
+/// `GE_INDX_OFFSET__INDX_OFFSET_MASK` 0xFFFFFFFF), added to every vertex index before the vertex stage sees it. Vulkan's counterpart is
+/// `vertexOffset` of `vkCmdDrawIndexed` ("the value added to the vertex index before indexing into the vertex buffer") for an indexed draw and
+/// `firstVertex` of `vkCmdDraw` (`VertexIndex` = firstVertex + the vertex number) for a draw that is not; both are 32-bit and the sum wraps the same
+/// way, so the register's bits are taken as the two's complement `i32` (`firstVertex` as the same bits). Best evidence for the auto-index form (G391):
+/// Mesa's r600 driver writes the older twin `VGT_INDX_OFFSET` as the index bias of an indexed draw and as the start vertex of a draw with no index
+/// buffer (`r600_draw_vbo`). Cost: one register load a draw; nothing on the device (it is an argument of the draw call).
+#[inline]
+fn index_offset_of(regs: &Regs) -> i32 {
+    regs.get(Space::Uc, GE_INDX_OFFSET_INDEX) as i32
+}
+
+/// Whether the draw's primitive type is a rectangle list: DI_PT_2D_RECTANGLE (7) or DI_PT_RECTLIST (17) (`drawstate::primitive`). One mask and two compares.
+#[inline]
+fn is_rect_list(regs: &Regs) -> bool {
+    matches!(regs.get(Space::Uc, 0x242) & 0x3F, 7 | 17)
+}
+
+/// The stops of a rect-list draw that come before its form: the primitive restart on (GE_MULTI_PRIM_IB_RESET_EN on an indexed draw: no source says
+/// how a reset index splits a rectangle's three vertices), a vertex stage that writes `Layer` or `ViewportIndex` (PA_CL_VS_OUT_CNTL
+/// USE_VTX_RENDER_TARGET_INDX and USE_VTX_VIEWPORT_INDX through `posexport::Layout`: the geometry stage passes position, parameters and clip
+/// distances only; a point size reaches no triangle), and a device without the geometry stage (`geometry`, the device's own report).
+fn rect_list_admitted(regs: &Regs, indexed: bool, geometry: bool) -> Result<(), &'static str> {
+    use super::drawstate as ds;
+    let width = ds::index_width_of(regs.get(Space::Uc, 0x243));
+    if ds::restart_enabled(targets::ctx(regs, 0x28A94), targets::ctx(regs, 0x2840C), width, indexed) {
+        return Err(refusal::RECT_LIST_RESTART);
+    }
+    let vs_out = targets::ctx(regs, 0x2881C);
+    if rdna::translate::posexport::Layout::of(vs_out).layer() || ds::vs_out_viewports(vs_out) {
+        return Err(refusal::RECT_LIST_VS_OUT);
+    }
+    if !geometry {
+        return Err(refusal::RECT_LIST_GEOMETRY);
+    }
+    Ok(())
+}
+
+/// The uconfig register index of GE_INDX_OFFSET (address 0x30928).
+const GE_INDX_OFFSET_INDEX: u32 = 0x24A;
+
+/// A draw recorded as indirect records (an indirect packet, or the private multi-instanced draw's ids table) takes no GE_INDX_OFFSET: the record
+/// carries its own base vertex word (`GE_INDX_OFFSET_INDIRECT`). A zero register is every saved draw.
+#[inline]
+fn index_offset_admitted(regs: &Regs, issue: &Issue) -> Result<(), &'static str> {
+    if index_offset_of(regs) != 0 && matches!(issue, Issue::Indirect { .. } | Issue::Indexed { ids: Some(_), .. }) {
+        return Err(refusal::GE_INDX_OFFSET_INDIRECT);
+    }
+    Ok(())
+}
+
 fn indexed_batch_limit(dev: &dyn DrawDevice, issue: &Issue) -> u32 {
     if matches!(issue, Issue::Indexed { ids: Some(_), .. }) { dev.caps().max_indirect_count.max(1) } else { 1 }
 }
 
-fn for_each_draw_call(issue: &Issue, instances: u32, first: u32, indirect: Option<(vk::Buffer, u64, u64)>,
+fn for_each_draw_call(issue: &Issue, instances: u32, first: u32, offset: i32, indirect: Option<(vk::Buffer, u64, u64)>,
     limit: u32, mut call: impl FnMut(DrawCall),
 ) {
     match *issue {
-        Issue::Auto(vertices) => call(DrawCall::Direct { indexed: false, vertices, instances, first }),
+        Issue::Auto(vertices) => call(DrawCall::Direct { indexed: false, vertices, instances, first, offset }),
         Issue::Indexed { ids: Some(_), .. } => {
             let (buffer, offset, _) = indirect.expect("the indexed instance arguments were resolved");
             let stride = record_bytes(true);
@@ -9971,7 +10172,7 @@ fn for_each_draw_call(issue: &Issue, instances: u32, first: u32, indirect: Optio
                 done += count;
             }
         }
-        Issue::Indexed { count, .. } => call(DrawCall::Direct { indexed: true, vertices: count, instances, first }),
+        Issue::Indexed { count, rewrite, .. } => call(DrawCall::Direct { indexed: true, vertices: count + u32::from(rewrite.is_some_and(|r| r.append_first)), instances, first, offset }),
         Issue::Indirect { indexed, count, ref count_word, .. } => {
             let (buffer, offset, _) = indirect.expect("the draw arguments were resolved");
             call(DrawCall::Indirect { indexed, buffer, offset: offset + 16, count, stride: record_bytes(indexed) as u32,
@@ -9986,13 +10187,13 @@ pub(super) fn table_readback_fixture_calls(indexed_instances: bool, indirect: vk
     if indexed_instances {
         let index = Place { range: GuestRange { base: 0, len: 4 },
             buf: BufRef { buffer: indirect, offset: 0, len: 4 } };
-        let issue = Issue::Indexed { ty: vk::IndexType::UINT16, index, count: 1, ids: Some(index) };
+        let issue = Issue::Indexed { ty: vk::IndexType::UINT16, index, count: 1, ids: Some(index), rewrite: None };
         // A made-up device offer of one draw per call forces two batches.
-        for_each_draw_call(&issue, 2, 0, Some((indirect, 32, 0)), 1, |call| calls.push(call));
+        for_each_draw_call(&issue, 2, 0, 0, Some((indirect, 32, 0)), 1, |call| calls.push(call));
     } else {
         let issue = Issue::Auto(1);
         for _ in 0..2 {
-            for_each_draw_call(&issue, 1, 0, None, 1, |call| calls.push(call));
+            for_each_draw_call(&issue, 1, 0, 0, None, 1, |call| calls.push(call));
         }
     }
     calls
@@ -10021,7 +10222,7 @@ impl GraphicsTableRecording {
         let addresses = std::array::from_fn(|i| ticket(i).map_or(self.addresses[i], |ticket| ticket.graphics_address()));
         let bound = (shader(0).unwrap_or(self.canonical.0), shader(1).or(self.canonical.1));
         if bound != self.current {
-            dev.bind_shaders(cb, bound.0, bound.1);
+            dev.bind_shaders(cb, bound.0, bound.1, vk::ShaderEXT::null());
             self.current = bound;
         }
         if self.bindless {

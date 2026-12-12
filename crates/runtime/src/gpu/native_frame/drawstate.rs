@@ -148,18 +148,24 @@ pub mod refusal {
 }
 
 /// The primitive type (VGT_PRIMITIVE_TYPE.PRIM_TYPE, enum `VGT_DI_PRIM_TYPE`): its Vulkan topology, or `Rect` (the rectangle
-/// types 7 and 17, which the translator lane's rectangle expansion owns), or the named reason there is none
+/// types 7 and 17, drawn through the rect form: a geometry stage adds the fourth corner), or `LineLoop` (18, the line strip closed by an index
+/// rewrite), or the named reason there is none
 /// (`tables::primitive_topology`, which holds the enum).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prim {
     Topology(vk::PrimitiveTopology),
     Rect,
+    /// DI_PT_LINELOOP (18): the line strip over the draw's indices closed by the first one (`draw/indexform.rs`).
+    LineLoop,
 }
 
 pub fn primitive(prim: u32) -> Result<Prim, &'static str> {
     use refusal as r;
     if matches!(prim, 7 | 17) {
         return Ok(Prim::Rect);
+    }
+    if prim == 18 {
+        return Ok(Prim::LineLoop);
     }
     match tables::primitive_topology(prim) {
         Ok(t) => Ok(Prim::Topology(t)),
@@ -168,7 +174,6 @@ pub fn primitive(prim: u32) -> Result<Prim, &'static str> {
             9 => r::PRIMITIVE_PATCH,
             10..=13 => r::PRIMITIVE_ADJACENCY,
             16 => r::PRIMITIVE_TRI_WFLAGS,
-            18 => r::PRIMITIVE_LINE_LOOP,
             19 | 20 => r::PRIMITIVE_QUAD,
             21 => r::PRIMITIVE_POLYGON,
             _ => r::PRIMITIVE_UNDEFINED,
@@ -197,7 +202,8 @@ pub fn restart(reset_en: u32, indexed: bool) -> bool {
 /// Vulkan has one restart value, all ones of the index type: "the restart index is 0xFFFFFFFF, 0xFFFF or 0xFF" (Vulkan, Fixed-Function Vertex
 /// Processing, Primitive Restart, by `indexType`). The compare value is that value (`AllOnes`: Vulkan's own restart), or it is a value no index of
 /// the width can have (`Off`: every index is a vertex, which is what Vulkan does with the restart disabled), or it is some other value (`Custom`:
-/// the index it names would have to be turned into the all-ones one first; no Vulkan state does that, so the draw stops by name).
+/// the index it names is turned into the all-ones one first: an 8 or 16-bit range is rewritten on the device, `draw/indexform.rs`; a 32-bit range stops
+/// by name, `restart_index_custom_32bit`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Restart {
     Off,
@@ -233,7 +239,7 @@ pub fn restart_mode(reset_en: u32, reset_index: u32, width: u64) -> Restart {
 }
 
 /// Whether Vulkan's primitive restart is enabled for the draw: an indexed draw whose compare value is not one no index can match. A `Custom`
-/// compare value counts as enabled (the draw is stopped by name before it is issued, `restart_index_ok`).
+/// compare value counts as enabled (the draw is rewritten to the all-ones restart index, or stopped by name for a 32-bit range: `restart_index_ok`).
 #[inline]
 pub fn restart_enabled(reset_en: u32, reset_index: u32, width: u64, indexed: bool) -> bool {
     indexed && restart_mode(reset_en, reset_index, width) != Restart::Off
@@ -2163,6 +2169,7 @@ mod tests {
         }
         assert_eq!(primitive(7), Ok(Prim::Rect));
         assert_eq!(primitive(17), Ok(Prim::Rect));
+        assert_eq!(primitive(18), Ok(Prim::LineLoop));
         let named = [
             (0, refusal::PRIMITIVE_NONE),
             (8, refusal::PRIMITIVE_UNDEFINED),
@@ -2172,7 +2179,6 @@ mod tests {
             (14, refusal::PRIMITIVE_UNDEFINED),
             (15, refusal::PRIMITIVE_UNDEFINED),
             (16, refusal::PRIMITIVE_TRI_WFLAGS),
-            (18, refusal::PRIMITIVE_LINE_LOOP),
             (19, refusal::PRIMITIVE_QUAD),
             (20, refusal::PRIMITIVE_QUAD),
             (21, refusal::PRIMITIVE_POLYGON),

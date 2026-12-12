@@ -205,6 +205,7 @@ fn depth_coverage() -> rdna::seal::WitnessBatch {
 pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
     crate::seal_audit::retired::proofs("wifdraw", |test| match test {
         "vgt_census_has_no_draw_consumer" => Some((|| *std::sync::OnceLock::get_or_init(&VGT_NO_CONSUMER, vgt_census_has_no_draw_consumer)) as fn() -> bool),
+        "ge_indx_offset_has_no_draw_gate" => Some((|| *std::sync::OnceLock::get_or_init(&VGT_INDX_OFFSET_NO_GATE, ge_indx_offset_has_no_draw_gate)) as fn() -> bool),
         "vgt_not_eop_has_no_draw_consumer" => Some((|| *std::sync::OnceLock::get_or_init(&VGT_NOT_EOP_NO_CONSUMER, vgt_not_eop_has_no_draw_consumer)) as fn() -> bool),
         _ => None,
     })
@@ -212,6 +213,29 @@ pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
 
 static VGT_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static VGT_NOT_EOP_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static VGT_INDX_OFFSET_NO_GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// GE_INDX_OFFSET (uconfig 0x30928, 32 bits: `INDX_OFFSET` 31:0) is the draw's index offset and the recorder takes every value as Vulkan's `vertexOffset`
+/// (`draw.rs` `index_offset_of`), so its zero-only rule (part 48 of `draw.vgt.field`) is gone: no value of the register moves the gate, and the what-if
+/// records the parts around it (47 and 49) and none for 48. The only draws it refuses are the ones whose offset cannot be added (`ge_indx_offset_indirect`).
+fn ge_indx_offset_has_no_draw_gate() -> bool {
+    const INDX_OFFSET: u32 = 0x30928;
+    let base = native_regs(decompress_regs());
+    let baseline = [vgt::gate(&base, false), vgt::gate(&base, true)];
+    for word in std::iter::once(0).chain((0..32).map(|bit| 1_u32 << bit)).chain([u32::MAX]) {
+        let mut regs = base.clone();
+        set(&mut regs, INDX_OFFSET, word);
+        if [vgt::gate(&regs, false), vgt::gate(&regs, true)] != baseline {
+            return false;
+        }
+    }
+    [true, false].into_iter().all(|indexed| {
+        let mut scope = Scope::seal_fixture();
+        vgt::what_if(AT, &base, indexed, Some(if indexed { 0 } else { 2 }), &mut scope);
+        let parts: Vec<u8> = test_checks(&scope, AT, "draw.vgt.field").into_iter().map(|check| check.0).collect();
+        parts.contains(&47) && parts.contains(&49) && !parts.contains(&48)
+    })
+}
 
 /// VGT_DRAW_INITIATOR.NOT_EOP (bit 5) only lets the hardware merge draws into one wave (Mesa `radv_cs_emit_draw_indexed_packet`), so the engine
 /// takes both values (`vgt::initiator`) and its catalogue part (3 of `draw.initiator.field`) has no decision: the word with the bit set decides as

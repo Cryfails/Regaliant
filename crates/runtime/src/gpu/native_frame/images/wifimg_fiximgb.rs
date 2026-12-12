@@ -658,7 +658,7 @@ fn held_layout(batch: &mut WitnessBatch) {
                 false,
                 false
             ),
-            Err(which.layout_error())
+            Err(if which == DsPlane::Depth { name::TEXTURE_DEPTH_VIEW_DESC } else { which.layout_error() })
         );
     }
     let plain_stencil = texture_spec(&texture_words(stencil, size, 5, 24, DCC_ENABLE)).unwrap();
@@ -683,7 +683,8 @@ fn held_layout(batch: &mut WitnessBatch) {
             (&missing_layout, &plain, "missing_held_plane", plane.layout_error()),
             (e, &refused_layout, "refused_guest_layout", "swizzle_mode_not_on_chip"),
             (&tiled, &plain, "missing_metadata_storage", plane.storage_error()),
-            (&tiled, &wrong_meta, "mismatched_metadata_descriptor", plane.storage_error()),
+            (&tiled, &wrong_meta, "mismatched_metadata_descriptor",
+                if plane == DsPlane::Depth { name::TEXTURE_DEPTH_METADATA_BASE } else { plane.storage_error() }),
         ] {
             assert_eq!(
                 entry.take_texture_range(&mut evaluation(batch, row, class, kind), plane, spec, false, false),

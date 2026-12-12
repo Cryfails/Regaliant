@@ -412,6 +412,25 @@ pub mod name {
     pub const SAVED_DEPTH_PRODUCER_UNIDENTIFIED: &str = "saved_depth_producer_unidentified";
     pub const SAVED_STENCIL_PRODUCER_UNIDENTIFIED: &str = "saved_stencil_producer_unidentified";
     pub const TARGET_DEPTH_STORAGE_CHANGED: &str = "target_depth_storage_changed";
+    /// A sampled view of a held depth plane, refused by the field of its plane that differs (`PlaneLayout::view_field`): the
+    /// view's layers reach past the plane's (after any growth the depth image may take), its levels are not the plane's, its
+    /// slice description (swizzle mode, element size, size, linear pitch) is another, or its slice stride is another.
+    pub const TEXTURE_DEPTH_VIEW_LAYERS: &str = "texture_depth_view_layers_beyond_plane";
+    pub const TEXTURE_DEPTH_VIEW_LEVELS: &str = "texture_depth_view_levels_beyond_plane";
+    pub const TEXTURE_DEPTH_VIEW_DESC: &str = "texture_depth_view_desc_changed";
+    pub const TEXTURE_DEPTH_VIEW_STRIDE: &str = "texture_depth_view_stride_changed";
+    /// A sampled depth view names more layers than the device's `maxImageArrayLayers` (VkPhysicalDeviceLimits, read from the
+    /// device's report): the depth image cannot grow to them.
+    pub const DEPTH_LAYERS_OVER_DEVICE_LIMIT: &str = "depth_layers_over_device_limit";
+    /// A compressed view (T# COMPRESSION_EN) of a depth plane names metadata (META_DATA_ADDRESS, META_PIPE_ALIGNED) other than
+    /// the HTILE the depth target bound: another allocation.
+    pub const TEXTURE_DEPTH_METADATA_BASE: &str = "texture_depth_metadata_base_differs";
+    /// A compressed view (T# COMPRESSION_EN) of a depth plane the depth target bound without HTILE: the metadata it names is
+    /// no allocation of this plane.
+    pub const TEXTURE_DEPTH_METADATA_ON_PLAIN: &str = "texture_depth_metadata_on_plain_plane";
+    /// A shader store into a depth plane through a T# with COMPRESSION_EN or WRITE_COMPRESS_ENABLE set (RDNA2 ISA Table 45
+    /// bits 213, 212): a compressed store native has no form of.
+    pub const TEXTURE_DEPTH_COMPRESSED_STORE: &str = "texture_depth_compressed_store";
     /// A proven fill of a surface's memory whose byte has no exact clear value in the surface's format (a float or snorm
     /// format with the byte 0xFF).
     pub const FILL_CLEAR_INEXACT: &str = "fill_clear_inexact";
@@ -1422,7 +1441,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let plane_of_held = reads_depth_plane(&f, &s);
         if plane_of_held {
             let proof = if write {
-                e.check_texture_plane(DsPlane::Depth, &s, true)
+                e.check_texture_plane(DsPlane::Depth, &s, true).and_then(|()| self.check_htile_store(t.base, e))
             } else if matches!(s.dim, Dim::Cube | Dim::CubeArray) {
                 Err(name::SURFACE_ALIAS)
             } else {

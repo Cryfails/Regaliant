@@ -94,8 +94,9 @@ fn depthfix_alias_colour_store_uses_reshape_and_keeps_the_latest_writer_proof() 
 
     let mut invalid = depthfix_tsharp(DEPTH_BASE, SIDE, 22, 24);
     invalid[5] |= 1 << 4;
-    assert_eq!(r.im.survey_texture(&invalid, false, uses), vec![name::TARGET_DEPTH_LAYOUT_CHANGED]);
-    assert_eq!(r.im.texture_used(&mut io, &invalid, false, uses), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+    // MAX_MIP 1: two levels against the plane's one, named by the field (`PlaneLayout::view_field`).
+    assert_eq!(r.im.survey_texture(&invalid, false, uses), vec![name::TEXTURE_DEPTH_VIEW_LEVELS]);
+    assert_eq!(r.im.texture_used(&mut io, &invalid, false, uses), Err(name::TEXTURE_DEPTH_VIEW_LEVELS));
 
     let color = depthfix_tsharp(DEPTH_BASE, 64, 71, 27);
     assert_eq!(r.im.texture_used(&mut io, &color, true, uses), Err(name::SURFACE_ALIAS), "one command cannot write two shapes at one base");

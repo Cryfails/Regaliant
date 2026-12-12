@@ -1106,4 +1106,5 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
     }
 
     mod range;
+    mod depth_array;
 }

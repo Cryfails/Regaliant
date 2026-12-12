@@ -293,7 +293,9 @@ fn depthslice4_sampled_planes_match_addressing_independent_of_component_mapping(
         good[3] ^= 1;
         assert!(e.check_texture_plane(which, &texture_spec(&good).unwrap(), false).is_ok());
         let bad = words(base, format, 27);
-        assert_eq!(e.check_texture_plane(which, &texture_spec(&bad).unwrap(), false), Err(which.layout_error()));
+        // A depth plane's view refusal is named by the field (`PlaneLayout::view_field`): the swizzle mode is the slice description.
+        let want = if which == DsPlane::Depth { name::TEXTURE_DEPTH_VIEW_DESC } else { which.layout_error() };
+        assert_eq!(e.check_texture_plane(which, &texture_spec(&bad).unwrap(), false), Err(want));
     }
     let (t, proof) = attachment(&db(3, true, true, false)).unwrap();
     let compressed = retained(t, proof);
@@ -574,7 +576,8 @@ fn depthslice4_predraw_snapshot_requires_the_whole_proved_source() {
     let arena = empty();
     assert!(im.preflight_side_plane(&arena, &s).is_ok());
     let wrong = texture_spec(&words(DEPTH, 22, 27)).unwrap();
-    assert_eq!(im.preflight_side_plane(&arena, &wrong).err(), Some(name::TARGET_DEPTH_LAYOUT_CHANGED));
+    // Named by the field (`PlaneLayout::view_field`): the swizzle mode is the slice description.
+    assert_eq!(im.preflight_side_plane(&arena, &wrong).err(), Some(name::TEXTURE_DEPTH_VIEW_DESC));
     let mut bigger = s.clone();
     bigger.layers = 2;
     bigger.desc.slices = 2;
@@ -607,8 +610,9 @@ fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer(
             let spec = texture_spec(&last).unwrap();
             let whole_ok = images.survey_texture(&whole, false, uses);
 
-            // The existing guest storage check still applies when a shader
-            // stores, and a compressed T# must name the actual metadata.
+            // A store through a T# with compression off into the HTILE-backed plane is the depth aspect's values given to
+            // the colour image (`decide_texture_range`, fixm5depth B; no HTILE fill owed here), and a compressed T# must name
+            // the actual metadata (another base is `texture_depth_metadata_base_differs`).
             let mut wrong_meta = whole;
             wrong_meta[6] |= DCC_ENABLE | (1 << 19);
             let storage = images.survey_texture(&whole, true, uses);
@@ -629,7 +633,7 @@ fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer(
 
             assert!(whole_ok.is_empty(), "{whole_ok:?}, z={z}, samples={}", t.samples);
             if log == 0 {
-                assert_eq!(storage, vec![name::TARGET_DEPTH_STORAGE_CHANGED]);
+                assert!(storage.is_empty(), "{storage:?}");
                 assert_eq!(copied, Some(hole::READ_BEFORE_WRITE));
                 assert_eq!(copied_after_repair, None);
             } else {
@@ -637,7 +641,7 @@ fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer(
                 assert_eq!(copied, Some(name::IMAGE_MSAA_COPY));
                 assert_eq!(copied_after_repair, Some(name::IMAGE_MSAA_COPY));
             }
-            assert_eq!(wrong_meta, vec![name::TARGET_DEPTH_STORAGE_CHANGED]);
+            assert_eq!(wrong_meta, vec![name::TEXTURE_DEPTH_METADATA_BASE]);
             assert_eq!(skipped_full, vec![hole::READ_BEFORE_WRITE]);
             assert!(skipped_outside_view.is_empty());
             assert!(repaired.is_empty());

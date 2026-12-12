@@ -710,6 +710,11 @@ pub(in crate::gpu) struct SampleUses {
     /// takes `skip_degamma` (word 0 bit 31) as that view, and makes the sampler of the words with the bit clear. False for every caller without such
     /// views: the bit keeps its refusal (`rres_sampler_bits_unmapped:skip_degamma`) unless `no_srgb_views` proves it inert.
     pub unorm_view: bool,
+    /// The T# MIN_LOD of every image the sampler object serves is past that image's multi-level view, in 1/256 LOD of the view's space, the same for all of them
+    /// (`tsharp::sampler_lod_floor`; a sampler held per (T#, S#) pair has the floor of its own image): the sampler's `minLod` and `maxLod` are both this value, so a sample or a
+    /// gather selects the view's last level whatever the S# says, and a texel fetch (which ignores the sampler) reads the level it names (covdesc2t6 R1). 0: no clamp, the S#'s own
+    /// range (every caller without the T#, and every T# whose MIN_LOD is within its view).
+    pub lod_floor: u16,
 }
 
 /// What a caller proved for a min or max reduction (`SampleUses::minmax`).

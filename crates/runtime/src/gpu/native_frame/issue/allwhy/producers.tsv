@@ -1545,6 +1545,7 @@
 1	native_frame/compute.rs	run_observation	return	Err(Why::at(refusal::SPEC_DIFFERS,t.base))
 1	native_frame/compute.rs	run_observation	return	Err(Why::at(refusal::SPEC_DIFFERS,v.base))
 1	native_frame/compute.rs	run_observation	return	Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT,at.packet))
+1	native_frame/compute.rs	run_observation	return	Err(Why::at(super::draw::refusal::SAMPLER_MIN_LOD_FIXED_LAYOUT,at.packet))
 3	native_frame/compute.rs	run_observation	return	Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED,at.packet))
 1	native_frame/compute.rs	run_observation	return	Err(Why::at(super::draw::refusal::STORE_BINDINGS_DIFFER,base))
 1	native_frame/compute.rs	run_observation	return	Err(Why::at(super::resolve::refusal::NOT_BINDLESS,at.packet))
@@ -2206,6 +2207,7 @@
 1	native_frame/draw.rs	<module>	name	RECT_LIST_WHAT_IF="rect_list_what_if_unmodeled"
 1	native_frame/draw.rs	<module>	name	RESTART_INDEX_UNSUPPORTED="restart_index_unsupported"
 1	native_frame/draw.rs	<module>	name	SAMPLER_BORDER_FIXED_LAYOUT="sampler_border_fixed_layout"
+1	native_frame/draw.rs	<module>	name	SAMPLER_MIN_LOD_FIXED_LAYOUT="sampler_min_lod_fixed_layout"
 1	native_frame/draw.rs	<module>	name	SAMPLER_BORDER_MAP_GPU_RESOLVED="sampler_border_map_gpu_resolved"
 1	native_frame/draw.rs	<module>	name	SAMPLE_MASK="sample_mask_unsupported"
 1	native_frame/draw.rs	<module>	name	SET_BASE_UNKNOWN="set_base_unknown"

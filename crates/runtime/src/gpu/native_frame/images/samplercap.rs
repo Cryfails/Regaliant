@@ -16,7 +16,7 @@ use std::collections::HashMap;
 pub(super) struct SamplerCache {
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub(super) last_sampler_field: &'static str,
-    pub(super) samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool, Option<u8>, bool, crate::gpu::native_pass::rres_sampler::Minmax, bool, crate::gpu::native_pass::rres_sampler::Unnorm, crate::gpu::native_pass::rres_sampler::BorderTable, bool), vk::Sampler>,
+    pub(super) samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool, Option<u8>, bool, crate::gpu::native_pass::rres_sampler::Minmax, bool, crate::gpu::native_pass::rres_sampler::Unnorm, crate::gpu::native_pass::rres_sampler::BorderTable, bool, u16), vk::Sampler>,
     /// One VkSampler for each distinct Vulkan state (`rres_sampler::SamplerSpec`, which `create_info` is a function of), shared by every S# word
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
     pub(super) sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,

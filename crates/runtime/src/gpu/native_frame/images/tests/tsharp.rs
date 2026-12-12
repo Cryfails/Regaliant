@@ -1462,17 +1462,26 @@ fn min_lod_past_the_view_clamps_for_sample_and_gather_and_is_none_for_fetch() {
         assert_eq!(view_min_lod(&at(3 * 256 + 1).t, 4, false, true, u), Ok(3 * 256));
         // In range it is the value, as before; the feature is still needed for a view of several levels.
         assert_eq!(view_min_lod(&at(0x180).t, 4, false, true, u), Ok(0x180));
-        assert_eq!(view_min_lod(&past.t, 4, false, false, u), Err(name::TEXTURE_MIN_LOD));
+        // covdesc2t6 R1: a device without the view's `minLod` takes the clamp on the sampler (`sampler_lod_floor`), the view carries none; a storage view still refuses.
+        assert_eq!(view_min_lod(&past.t, 4, false, false, u), Ok(0));
         assert_eq!(view_min_lod(&past.t, 4, true, true, u), Err(name::TEXTURE_MIN_LOD));
+        // An in-range value still needs the feature, as before.
+        assert_eq!(view_min_lod(&at(0x180).t, 4, false, false, u), Err(name::TEXTURE_MIN_LOD));
     }
     // A depth-comparison sample is a sample (covdesc2t2): the same clamp.
     let compare = ImageUses { other: true, compared: true, ..Default::default() };
     assert_eq!(view_min_lod(&past.t, 4, false, true, compare), Ok(3 * 256));
-    // Nothing proven, a view that mixes a sample with a fetch (one VkImageView cannot carry the clamp for one and none for the other), a sample with another use,
-    // a fetch with another use and another use alone stay named.
-    for u in [ImageUses::default(), ImageUses { sample: true, fetch: true, ..Default::default() }, ImageUses { sample: true, other: true, ..Default::default() },
-              ImageUses { sample: true, store: true, ..Default::default() }, ImageUses { fetch: true, other: true, ..Default::default() }, ImageUses { other: true, ..Default::default() }] {
+    // Nothing proven, a sample with another use, a fetch with another use and another use alone stay named. A view that mixes a sample with a fetch or a store
+    // (one VkImageView cannot carry the clamp for one and none for the other) carries none: the sampler's `minLod` is the clamp (covdesc2t6 R1, `sampler_lod_floor`),
+    // on every device.
+    for u in [ImageUses::default(), ImageUses { sample: true, other: true, ..Default::default() }, ImageUses { fetch: true, other: true, ..Default::default() }, ImageUses { other: true, ..Default::default() }] {
         assert_eq!(view_min_lod(&past.t, 4, false, true, u), Err(name::TEXTURE_MIN_LOD_RANGE), "{u:?}");
+    }
+    for u in [ImageUses { sample: true, fetch: true, ..Default::default() }, ImageUses { sample: true, store: true, ..Default::default() },
+              ImageUses { gather: true, fetch: true, store: true, ..Default::default() }, ImageUses { other: true, compared: true, fetch: true, ..Default::default() }] {
+        for supported in [false, true] {
+            assert_eq!(view_min_lod(&past.t, 4, false, supported, u), Ok(0), "{u:?} {supported}");
+        }
     }
     // A fetch or a store computes no LOD (covdesc2t2 R2b): no MIN_LOD reaches it, so the view carries none, on a device with or without the feature.
     for u in [ImageUses { fetch: true, ..Default::default() }, ImageUses { store: true, ..Default::default() }, ImageUses { fetch: true, store: true, ..Default::default() }] {
@@ -1496,8 +1505,8 @@ fn min_lod_past_the_view_clamps_for_sample_and_gather_and_is_none_for_fetch() {
     for u in [ImageUses { sample: true, other: true, ..Default::default() }, ImageUses { fetch: true, other: true, ..Default::default() }, ImageUses { other: true, ..Default::default() }] {
         assert_eq!(view_min_lod(&past.t, 1, false, true, u), Err(name::TEXTURE_MIN_LOD_RANGE), "{u:?}");
     }
-    // Must change nothing: the same mix on a view of several levels is still the named refusal.
-    assert_eq!(view_min_lod(&past.t, 4, false, true, ImageUses { sample: true, fetch: true, ..Default::default() }), Err(name::TEXTURE_MIN_LOD_RANGE));
+    // Must change nothing: a sample with another use (a LOD query or resource info) on a view of several levels is still the named refusal.
+    assert_eq!(view_min_lod(&past.t, 4, false, true, ImageUses { sample: true, other: true, ..Default::default() }), Err(name::TEXTURE_MIN_LOD_RANGE));
     // BASE_LEVEL 2, view of levels 2..=5: the clamp is the absolute index of the last level.
     let mut b = w;
     b[5] = 6 << 4;

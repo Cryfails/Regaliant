@@ -1706,23 +1706,23 @@ fn a_sampler_held_per_pair_takes_the_perf_mod_of_each_image() {
     let io = build(sec, vec![Some(t(5)), None, Some(t(3)), Some(t(5))]);
     assert!(io.paired(true, 3));
     assert_eq!(io.uses_of(3, false, true).unwrap().perf_mod, None, "no one value for the S# across images of 7, 0, 5 and 3");
-    assert_eq!(keys(&io, 0), vec![(None, Some(7))]);
-    assert_eq!(keys(&io, 1), vec![(None, Some(0))]);
-    assert_eq!(keys(&io, 2), vec![(None, Some(5)), (None, Some(3))], "the null slot takes the first entry's perf_mod");
+    assert_eq!(keys(&io, 0), vec![(None, Some(7), 0)]);
+    assert_eq!(keys(&io, 1), vec![(None, Some(0), 0)]);
+    assert_eq!(keys(&io, 2), vec![(None, Some(5), 0), (None, Some(3), 0)], "the null slot takes the first entry's perf_mod");
     assert_eq!(io.null_perf(3, io.table(2).unwrap()), Some(5));
     // Entries that agree: one object. A table with no entry that has a T#: the null slot has none to take (the decode refuses by name).
-    assert_eq!(keys(&build(sec, vec![Some(t(2)), None, Some(t(2))]), 2), vec![(None, Some(2))]);
-    assert_eq!(keys(&build(sec, vec![None, None]), 2), vec![(None, None)]);
+    assert_eq!(keys(&build(sec, vec![Some(t(2)), None, Some(t(2))]), 2), vec![(None, Some(2), 0)]);
+    assert_eq!(keys(&build(sec, vec![None, None]), 2), vec![(None, None, 0)]);
     // An S# without a secondary bias: no perf_mod anywhere, one key for each pair.
     let io = build(none, vec![Some(t(5)), None, Some(t(3))]);
     for p in 0..3 {
-        assert_eq!(keys(&io, p), vec![(None, None)], "pair {p}");
+        assert_eq!(keys(&io, p), vec![(None, None, 0)], "pair {p}");
     }
     // An image the device reads (no T# here) has no perf_mod to give: its sampler refuses by name where it is made.
     let mut io = build(sec, vec![Some(t(5))]);
     io.resources[1] = Resolved::Image(t(0));
     io.resources[0] = Resolved::Sampler(sec);
-    assert_eq!(keys(&io, 0), vec![(None, None)]);
+    assert_eq!(keys(&io, 0), vec![(None, None, 0)]);
 }
 
 /// `force_degamma` (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows") is read by the sampler of a stage only when
@@ -1821,7 +1821,7 @@ fn a_sampler_held_per_pair_takes_the_mapping_of_each_use() {
         for p in &io.pairs {
             assert_eq!(maps(&io, p).len(), 1, "border {border}");
         }
-        assert_eq!(io.pair_uses(&io.pairs[1]).unwrap()[0].0, (None, None));
+        assert_eq!(io.pair_uses(&io.pairs[1]).unwrap()[0].0, (None, None, 0));
     }
 }
 
@@ -10130,4 +10130,47 @@ fn covdesc2t5_a_skipped_draw_notes_the_volume_a_3d_uav_of_a_level_above_0_stores
     // Must change nothing: a T# the store resolves to nothing (every other T#) is noted by its own geometry.
     let (unknown, end, _) = note(None, srv);
     assert_eq!((unknown, end), (None, true));
+}
+
+/// covdesc2t6 R1 (COVDESC-0002b): the T# MIN_LOD past a multi-level view is the sampler's clamp (`images::sampler_lod_floor`: `minLod` and `maxLod` the view's last level, in view
+/// space), taken from each image's own T#. A sampler held per pair has one object for each floor its images need (the key's third part, `SampleUses::lod_floor`); a table's null slot
+/// has none. In the fixed layout (one object for the binding) images that need different floors of one S# are the named refusal `sampler_min_lod_fixed_layout`; images that agree take
+/// the one floor. The must-change-nothing cases: a MIN_LOD within the view (at its last level, or 0) has floor 0 and the keys the sampler always had.
+#[test]
+fn a_sampler_takes_the_t_min_lod_clamp_of_each_image_it_is_used_with() {
+    // A 2D T# of 61 texels (a chain of 6 levels) viewed as levels 0..=3 (LAST_LEVEL 3, MAX_MIP 3) with MIN_LOD `lod` (4.8 fixed point, word 1 bits 19:8).
+    let t = |lod: u32| Tsharp::decode(&[0x1000, lod << 8, 15, (9 << 28) | (3 << 16), 0, 3 << 4, 0, 0]);
+    let s = [2u32, 0, 0, 0];
+    // The fixed layout: one image, then two that agree, then two that differ.
+    let fixed = |lods: &[u32]| {
+        let mut resources: Vec<Resolved> = lods.iter().map(|&l| Resolved::Image(t(l))).collect();
+        resources.push(Resolved::Sampler(s));
+        let smp = lods.len();
+        let mut io = io(0xbb, vec![], resources);
+        io.sample_uses = (0..lods.len()).map(|i| (i, smp, true, 1)).collect();
+        io.uses_of(smp, false, false)
+    };
+    assert_eq!(fixed(&[0xfff]).unwrap().lod_floor, 3 * 256);
+    assert_eq!(fixed(&[0x301]).unwrap().lod_floor, 3 * 256, "one step past the last level");
+    assert_eq!(fixed(&[0xfff, 0x500]).unwrap().lod_floor, 3 * 256, "images that agree take the one floor");
+    assert_eq!(fixed(&[0xfff, 0]).unwrap_err(), refusal::SAMPLER_MIN_LOD_FIXED_LAYOUT);
+    assert_eq!(fixed(&[0, 0x301]).unwrap_err(), refusal::SAMPLER_MIN_LOD_FIXED_LAYOUT);
+    // Must change nothing: a MIN_LOD within the view (the view carries it) or none has no floor, one image or two.
+    for lods in [&[0u32][..], &[0x180], &[0x300], &[0, 0x300], &[0x180, 0x300, 0]] {
+        assert_eq!(fixed(lods).unwrap().lod_floor, 0, "{lods:?}");
+    }
+    // Held per pair: image 0 within the view, image 1 past it, a table of entries with and without a T#.
+    let table = vec![Some(t(0xfff)), None, Some(t(0)), Some(t(0x401))];
+    let mut io = io(0xbb, vec![], vec![Resolved::Image(t(0)), Resolved::Image(t(0xfff)), Resolved::ImageTable(table), Resolved::Sampler(s)]);
+    io.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1), (2, 3, true, 1)];
+    io.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, over_column: 1, plain: true, compare: true }).collect();
+    assert!(io.paired(true, 3));
+    assert_eq!(io.uses_of(3, false, true).unwrap().lod_floor, 0, "a sampler held per pair has no floor of its own: its pairs have");
+    let keys = |p: usize| io.pair_uses(&io.pairs[p]).unwrap().into_iter().map(|(k, u)| {
+        assert_eq!((u.perf_mod, u.border_dst_sel, u.lod_floor), (k.1, k.0, k.2), "the key is what the sampler is made under");
+        k
+    }).collect::<Vec<_>>();
+    assert_eq!(keys(0), vec![(None, None, 0)]);
+    assert_eq!(keys(1), vec![(None, None, 3 * 256)]);
+    assert_eq!(keys(2), vec![(None, None, 0), (None, None, 3 * 256)], "the null slot has no floor; entries past the view share one object");
 }

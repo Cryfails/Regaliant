@@ -155,6 +155,10 @@ pub mod refusal {
     pub const SAMPLER_BORDER_MAP_GPU_RESOLVED: &str = "sampler_border_map_gpu_resolved";
     /// A stage without pair rows (the fixed layout: one sampler binding per S#) whose images need different border mappings of one S#.
     pub const SAMPLER_BORDER_FIXED_LAYOUT: &str = "sampler_border_fixed_layout";
+    /// One S# bound in the fixed layout (no pair rows: one binding is one sampler object) used with images whose T# MIN_LOD clamps differ (`images::sampler_lod_floor`: the sampler's
+    /// `minLod` and `maxLod` carry it, covdesc2t6 R1): one object cannot hold two clamps. A sampler held per pair (every bindless S# used with two images or a table) gives each
+    /// image its own object and never refuses.
+    pub const SAMPLER_MIN_LOD_FIXED_LAYOUT: &str = "sampler_min_lod_fixed_layout";
     pub const ADDRESS_MODE: &str = "address_mode_unsupported";
     pub const BATCHED: &str = "batched_stage_unsupported";
     /// A V# whose OOB_SELECT says no range check (`Vsharp::byte_size`): nothing proves how far the shader reaches.
@@ -3327,13 +3331,26 @@ impl StageIo {
                 }
             });
         let mut border_dst_sel = None;
+        let mut lod_floor = 0;
         if !self.paired(bindless, smp) {
             let mut seen = Vec::new();
+            let mut floors: Vec<u16> = Vec::new();
             for t in self.sampled_with(smp) {
                 let b = self.border_for(smp, t.as_ref())?;
                 if !seen.contains(&b) {
                     seen.push(b);
                 }
+                // The sampler's clamp for the T# MIN_LOD past the view (`images::sampler_lod_floor`; a T# the device reads has none the CPU can know: 0).
+                let f = t.as_ref().map_or(0, super::images::sampler_lod_floor);
+                if !floors.contains(&f) {
+                    floors.push(f);
+                }
+            }
+            // One sampler object holds one clamp: images that need different ones of this S# are `sampler_min_lod_fixed_layout`.
+            match floors.as_slice() {
+                [] => {}
+                [f] => lod_floor = *f,
+                _ => return Err(refusal::SAMPLER_MIN_LOD_FIXED_LAYOUT),
             }
             match seen.as_slice() {
                 [] => {}
@@ -3394,7 +3411,7 @@ impl StageIo {
             }
             _ => Default::default(),
         };
-        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod, degamma_view, minmax, no_srgb_views, unnorm, border_table, unorm_view })
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod, degamma_view, minmax, no_srgb_views, unnorm, border_table, unorm_view, lod_floor })
     }
 
     /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the sampler object it names (`PairKey`: the
@@ -3418,6 +3435,8 @@ impl StageIo {
             _ => None,
         };
         let perf = |t: Option<&[u32; 8]>| words.and_then(|s| crate::gpu::native_pass::rres_sampler::perf_mod_of_use(s, t));
+        // The sampler's clamp of the pair's own image (`images::sampler_lod_floor`): a sampler held per pair has one object for each (covdesc2t6 R1).
+        let floor = |t: Option<&[u32; 8]>| t.map_or(0, super::images::sampler_lod_floor);
         let mut keys: Vec<PairKey> = Vec::new();
         let mut push = |k: PairKey| {
             if !keys.contains(&k) {
@@ -3425,17 +3444,17 @@ impl StageIo {
             }
         };
         match self.resources.get(p.img) {
-            Some(Resolved::Image(t)) => push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw)))),
+            Some(Resolved::Image(t)) => push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw)), floor(Some(&t.raw)))),
             Some(Resolved::ImageTable(e)) => {
                 let mapping = if self.gpu_res.iter().any(|g| g.table && g.res == p.img) { self.border_for(p.smp, None)? } else { None };
-                push((mapping, self.null_perf(p.smp, e)));
+                push((mapping, self.null_perf(p.smp, e), 0));
                 for t in e.iter().flatten() {
-                    push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw))));
+                    push((self.border_for(p.smp, Some(&t.raw))?, perf(Some(&t.raw)), floor(Some(&t.raw))));
                 }
             }
-            _ => push((self.border_for(p.smp, None)?, perf(None))),
+            _ => push((self.border_for(p.smp, None)?, perf(None), 0)),
         }
-        Ok(keys.into_iter().map(|k| (k, crate::gpu::native_pass::rres_sampler::SampleUses { border_dst_sel: k.0, perf_mod: k.1, ..base })).collect())
+        Ok(keys.into_iter().map(|k| (k, crate::gpu::native_pass::rres_sampler::SampleUses { border_dst_sel: k.0, perf_mod: k.1, lod_floor: k.2, ..base })).collect())
     }
 
     /// The perf_mod of the sampler an image table's null slot takes (an entry with no T#): that of the table's first entry with a T#, or None
@@ -3933,9 +3952,10 @@ fn level_reach_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources
     }
 }
 
-/// What names one sampler object of a pair row: the border colour mapping it carries (`images::border_map`) and the T# perf_mod its secondary
-/// LOD bias is scaled by (`SampleUses::perf_mod`; None for an S# without such a bias).
-type PairKey = (Option<(u16, bool)>, Option<u8>);
+/// What names one sampler object of a pair row: the border colour mapping it carries (`images::border_map`), the T# perf_mod its secondary
+/// LOD bias is scaled by (`SampleUses::perf_mod`; None for an S# without such a bias) and the clamp of its image's T# MIN_LOD past the view
+/// (`SampleUses::lod_floor`; 0 for none).
+type PairKey = (Option<(u16, bool)>, Option<u8>, u16);
 
 /// The `force_degamma` flags of `ImageUses` (`degamma`, `no_degamma`) of each image resource, from the stage's instructions and the S# words it
 /// resolved (`images::degamma_of_fetches`). RDNA2 ISA Table 46, S# bit 20: "force format to srgb if data_format allows". Cost: one pass over the
@@ -9246,7 +9266,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let s = (words, io.uses_of(res, false, program.bindless)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_full(&s.0, false, s.1.border_dst_sel, s.1.perf_mod, s.1.border_table)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_full(&s.0, false, s.1.border_dst_sel, s.1.perf_mod, s.1.border_table, s.1.lod_floor)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -9260,7 +9280,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
                             // The comparing sampler's index is the bind row's second dword (`Translator::sampler_value`).
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_full(&s.0, true, s.1.border_dst_sel, s.1.perf_mod, s.1.border_table)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_full(&s.0, true, s.1.border_dst_sel, s.1.perf_mod, s.1.border_table, s.1.lod_floor)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -9360,7 +9380,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let mut slot_of = |key: PairKey| -> Result<u32, &'static str> {
                             let (_, u) = uses.iter().find(|(m, _)| *m == key).ok_or(refusal::BINDING_MISMATCH)?;
                             let (_, smp) = group.samplers.iter().find(|(k, _)| *k == ((words, *u), compare)).ok_or(refusal::BINDING_MISMATCH)?;
-                            let key = super::bindless::Key::ssharp_full(&words, compare, key.0, u.perf_mod, u.border_table);
+                            let key = super::bindless::Key::ssharp_full(&words, compare, key.0, u.perf_mod, u.border_table, u.lod_floor);
                             if p.table {
                                 let binding = bindless_binding_of(&program.bindless_slots, stage, p.smp, None).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
                                 self.dev.table_sampler_slot(binding, *smp, key)
@@ -9370,7 +9390,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         };
                         // The sampler object of one image: its border mapping and the perf_mod of its own T# (`pair_uses`).
                         let key_of = |t: Option<&[u32; 8]>| -> Result<PairKey, &'static str> {
-                            Ok((io.border_for(p.smp, t)?, crate::gpu::native_pass::rres_sampler::perf_mod_of_use(words, t)))
+                            Ok((io.border_for(p.smp, t)?, crate::gpu::native_pass::rres_sampler::perf_mod_of_use(words, t), t.map_or(0, super::images::sampler_lod_floor)))
                         };
                         if p.table {
                             let extent = io.table_extent(&data, p.img)?;
@@ -9378,7 +9398,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                             let null = (None, match io.resources.get(p.img) {
                                 Some(Resolved::ImageTable(entries)) => io.null_perf(p.smp, entries),
                                 _ => None,
-                            });
+                            }, 0);
                             let none = slot_of(null)?;
                             row.fill(&mut data, extent.len, none);
                             if let Some(Resolved::ImageTable(entries)) = io.resources.get(p.img) {

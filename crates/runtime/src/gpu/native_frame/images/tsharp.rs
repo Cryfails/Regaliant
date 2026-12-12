@@ -111,7 +111,7 @@ pub(super) const INERT: [(usize, u32, &str); 6] = [
 /// The census rows of one T# use: which of `INERT` hold a nonzero bit (bit i of the result is `INERT[i]`), plus bit 6 for ARRAY_PITCH bits the type does
 /// not describe (`array_pitch_inert`), bit 7 for a BASE_LEVEL, LAST_LEVEL or MAX_MIP clamped into the chain (`mip_range_clamped`, R8),
 /// bit 8 for the HEIGHT of a 1D T# (`noted_t_1d_height`, R6), bit 9 for a FORMAT id no AMD table defines (read as INVALID, R4), bit 10 for a DST_SEL of 3 (read as ONE,
-/// R5b) and bit 11 for an unbound resource (FORMAT INVALID or undefined, a stand-in image, R3). Pure.
+/// R5b) bit 11 for an unbound resource (FORMAT INVALID or undefined, a stand-in image, R3) and bit 12 for a MIN_LOD past a multi-level view (the sampler's clamp, `sampler_lod_floor`). Pure.
 pub(super) fn inert_notes(words: &[u32; 8]) -> u16 {
     let mut bits = 0u16;
     for (i, &(w, mask, _)) in INERT.iter().enumerate() {
@@ -131,6 +131,8 @@ pub(super) fn inert_notes(words: &[u32; 8]) -> u16 {
     bits |= u16::from(!format_defined(format as u16)) << 9;
     bits |= u16::from((0..4).any(|i| (words[3] >> (3 * i)) & 7 == 3)) << 10;
     bits |= u16::from(is_unbound(words)) << 11;
+    // Bit 12: a T# MIN_LOD past a multi-level view, which the sampler clamps (`sampler_lod_floor`, covdesc2t6 R1).
+    bits |= u16::from(sampler_lod_floor(words) != 0) << 12;
     bits
 }
 
@@ -757,6 +759,15 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool, 
     if past && !other && last == t.base_level * 256 {
         return Ok(0);
     }
+    // MIN_LOD past a multi-level view that the one view cannot carry: samples mixed with fetches or stores (the view carries no clamp for the fetch), or a device without
+    // the view's `minLod` (covdesc2t6 R1, owner G397). The PC way is the SAMPLER's clamp, not the view's: Vulkan's level selection `d' = max(level_base + clamp(lambda, 0, q),
+    // minLod_imageView)` takes `lambda` after the sampler's `minLod` and `maxLod` clamp (`lambda' = clamp(lambda, minLod_sampler, maxLod_sampler)`), so a sampler whose `minLod` and
+    // `maxLod` are `q` (the view's last level in view space) selects level `q` for every sample and gather, and a texel fetch ignores the sampler, so it reads the level its
+    // operand names. The view then carries none (Ok(0)) and the sampler of each (T#, S#) pair carries `sampler_lod_floor` (`SampleUses::lod_floor`; one stored program form
+    // serves every clamp, G254). An `other` use (atomics, resource info, a LOD query) reports a LOD or writes, which no source gives under the clamp: it keeps its refusals.
+    if past && sample_like && !other && !(sample_only && supported) {
+        return Ok(0);
+    }
     if !supported {
         return Err(name::TEXTURE_MIN_LOD);
     }
@@ -765,6 +776,43 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool, 
         (true, true) => Ok(last),
         (true, false) => Err(name::TEXTURE_MIN_LOD_RANGE),
     }
+}
+
+/// The minimum LOD a SAMPLER carries for the T# `raw` that a sampled view of it reads, in 1/256 of a LOD in the view's space (0.0 = BASE_LEVEL, as Vulkan's
+/// `minLod` and `maxLod` of a sampler): the view's last level, `(LAST_LEVEL - BASE_LEVEL) * 256`, when the T# MIN_LOD is past it (`view_min_lod`; RDNA2 ISA Table 45
+/// "min lod ... 4.8" is the lower clamp of the LOD a sampling instruction computes, so a MIN_LOD at or above the view's last level selects that level in both mip modes),
+/// and 0 (no clamp: the sampler is the S#'s own) for every other T#. The sampler's `minLod` and `maxLod` are both set to it (`sampler_inner_with`): Vulkan clamps
+/// the sample's LOD into `[minLod, maxLod]`, so the level selected is the last one whatever the S# range and the computed LOD are, and a one level view, a T# with
+/// MIN_LOD at or below its BASE_LEVEL (the clamp never acts: `view_min_lod`) and an MSAA type (types 14 and 15 are fetched, never filtered) keep 0. The T# MIN_LOD is
+/// counted from level 0 of the image (`view_min_lod`), so past the last level means above `LAST_LEVEL * 256`. Every T# value maps (0 to 4095). Pure.
+/// Cost: one decode and two compares per pair or table entry when a sampler is chosen for it (once per stage build of a draw, once per dispatch), nothing per draw beyond.
+pub fn sampler_lod_floor(raw: &[u32; 8]) -> u16 {
+    if matches!(raw[3] >> 28, 14 | 15) {
+        return 0;
+    }
+    let t = Tsharp::decode(raw);
+    // The view's own range (`view_range`: LAST_LEVEL and MAX_MIP taken into the chain), the same `view_levels` `view_min_lod` is given by the image store.
+    let (first, last) = view_range(&t);
+    let q = last - first;
+    if q == 0 || t.min_lod <= (t.base_level + q) * 256 {
+        return 0;
+    }
+    (q * 256) as u16
+}
+
+/// The sampler state of `spec` under the T# MIN_LOD clamp `floor` (`sampler_lod_floor`; 0 returns the spec as it is): Vulkan's sampler `minLod` and `maxLod` are both the floor, so the
+/// LOD of every sample and gather is clamped to the view's last level (Vulkan, "LOD Operation": `lambda'` is `lod_max` above `maxLod`, `lod_min` below `minLod`, with `lod_min` and `lod_max` the sampler's `minLod` and `maxLod`; then "Image Level(s) Selection":
+/// `d' = max(level_base + clamp(lambda, 0, q), minLod_imageView)`; with `lambda' = q` and `q` the view's last level index, level `q` is chosen in both mip modes; a mip filter of
+/// none, whose recipe is `[minLod, minLod + 0.25]`, still rounds to `q`). A sampler of unnormalized coordinates must have `minLod` and `maxLod` zero (VkSamplerCreateInfo valid usage for `unnormalizedCoordinates`) and
+/// its views are one level (`unnorm_verdict`), which has no floor: reached only by a caller that broke that rule, refused by name. Cost: a compare; two stores when the floor is set.
+pub(super) fn lod_floor_spec(spec: rres_sampler::SamplerSpec, floor: u16) -> Result<rres_sampler::SamplerSpec, &'static str> {
+    if floor == 0 {
+        return Ok(spec);
+    }
+    if spec.unnormalized {
+        return Err(name::TEXTURE_MIN_LOD_RANGE);
+    }
+    Ok(rres_sampler::SamplerSpec { min_lod: u32::from(floor), max_lod: u32::from(floor), ..spec })
 }
 
 /// One DST_SEL component selector (3 bits, RDNA2 ISA Table 45 DST_SEL_X/Y/Z/W): 0 is 0, 1 is 1, 4 to 7 are X, Y, Z, W. 2 is `SQ_SEL_N_BC_1` (PAL
@@ -1923,7 +1971,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // made under the proof of non-volume views, or under one perf_mod, is not handed to a use without it (the count by name and the
         // secondary bias differ), and the S# bit `force_degamma` makes a sampler only under the proof of the sRGB views (else it is refused).
         // The Vulkan sampler of a force-degamma S# is the one of the same words with the bit clear (`sampler_states`): the view is what differs.
-        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view);
+        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view, uses.lod_floor);
         if let Some(&v) = self.sampler_cache.samplers.get(&key) {
             return Ok(v);
         }
@@ -1946,6 +1994,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.sampler_cache.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)
         })?;
+        // The T# MIN_LOD past the view (`sampler_lod_floor`, covdesc2t6 R1): the sampler selects the view's last level, its `minLod` and `maxLod` both the level's index in the
+        // view's space. A spec of an unnormalized-coordinates sampler has LOD 0 to 0 by Vulkan's rule (`unnorm_verdict` proves one level views only), so it cannot hold the clamp:
+        // never reached (a one level view has no floor), and refused by name if it ever is.
+        let spec = lod_floor_spec(spec, uses.lod_floor)?;
         // A state made before (another word set, the same Vulkan sampler): no new object.
         if let Some(&v) = self.sampler_cache.sampler_states.get(&(spec, border)) {
             self.sampler_cache.samplers.insert(key, v);

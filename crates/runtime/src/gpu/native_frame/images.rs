@@ -577,6 +577,8 @@ pub mod name {
     /// A T# whose FORMAT is INVALID (0) or undefined: an unbound resource, which returns 0,0,0,0 (RDNA2 ISA, "A resource set to all zeros acts as an unbound
     /// texture"), made as a 1x1 zero stand-in image of the shader's own dimension (covdesc2t2 R3). Counted per use (defined behavior, not an inert bit).
     pub const NOTED_T_UNBOUND: &str = "noted_t_unbound_resource";
+    /// A T# whose MIN_LOD is past its multi-level view: the sampler of each (T#, S#) pair clamps to the view's last level (`tsharp::sampler_lod_floor`, covdesc2t6 R1). Counted per use.
+    pub const NOTED_T_MIN_LOD_SAMPLER_CLAMP: &str = "noted_t_min_lod_sampler_clamp";
     /// An unbound resource that a shader both stores to and loads from: the stores are dropped and the loads return zero on the console, which one scratch
     /// image cannot give (a load would read what a store wrote): refused by name (covdesc2t2 R3). The PC way is a null storage image descriptor (robustness2
     /// `nullDescriptor`: reads zero, writes discarded), which the image store has no surface for (every surface is a `VkImage` with a layout and a barrier); an integer scratch
@@ -2278,6 +2280,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             (name::NOTED_T_FORMAT_UNDEFINED, self.frame_census.t_inert[9].get()),
             (name::NOTED_T_DST_SEL_RESERVED, self.frame_census.t_inert[10].get()),
             (name::NOTED_T_UNBOUND, self.frame_census.t_inert[11].get()),
+            (name::NOTED_T_MIN_LOD_SAMPLER_CLAMP, self.frame_census.t_inert[12].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.frame_census.float_left.len() as u64),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.recorders.counts.plain()),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, self.recorders.counts.merged()),
@@ -2793,7 +2796,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.sampler_cache.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view)) {
+        if self.sampler_cache.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view, uses.lod_floor)) {
             return None;
         }
         let c = ctx();

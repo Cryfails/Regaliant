@@ -1327,6 +1327,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => self.create_spec(&req)?,
         };
         let cube_ok = spec.cube_ok;
+        // A square depth image of six layers or more is made cube compatible so a cube view of it can be made later (VUID-
+        // VkImageViewCreateInfo-image-01003); where the device does not offer the format and usage with the flag it is made
+        // plain, as before, and the fill line names it (a cube view of it is refused `image_cube_compatible_unsupported`).
+        if depth && ms.is_none() && !cube_ok && createinfo::cube_shape(req.cube, req.volume, req.depth, req.layers, req.width, req.height) {
+            self.fill_line(format!("{}: {:#x} {:?} {}x{} x{} made plain", name::DEPTH_CUBE_NOT_OFFERED, p.base, p.format, p.width, p.height, p.layers));
+        }
         // The device's own limits first (`maxImageDimension2D`, `3D`, `Cube`, `maxImageArrayLayers`), by name.
         let offer = crate::gpu::offer::current();
         #[cfg(test)]

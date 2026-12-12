@@ -766,6 +766,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.regrow(io, base, layers, false)
     }
 
+    /// A CUBE or CUBE_ARRAY view of the depth image held at `base` needs an image made with `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`
+    /// (VUID-VkImageViewCreateInfo-image-01003), and create flags cannot be added to a live image. A square depth image of six
+    /// layers or more is made with the flag where the device offers its format and usage with it (`createinfo::cube_shape`,
+    /// `create_spec`; so is the image `grow` makes of a smaller one). One made without it (made before the offer was asked, or by
+    /// a route that did not ask) is made again once, as `grow` makes it, when the device offers the flag. The device not offering
+    /// it is the named refusal `image_cube_compatible_unsupported` (and the fill line `depth_cube_not_offered`); a multisampled
+    /// image (VUID-VkImageCreateInfo-samples-02257) or a non-square one is `texture_depth_cube_multisampled` / `_shape`.
+    /// Cost: nothing for an image that carries the flag; one device offer query per (format, usage), kept, and one recreate with
+    /// a copy of the held layers (`grow`) for an image that lacks it; never per frame.
+    pub(in crate::gpu::native_frame::images) fn depth_make_cube_compatible(&mut self, io: &mut Io<'_>, base: u64) -> Result<(), &'static str> {
+        let Some(e) = self.active.surfaces.get(&base) else { return Ok(()) };
+        if e.made != Made::Depth || e.cube_ok {
+            return Ok(());
+        }
+        if e.samples > 1 {
+            return Err(name::TEXTURE_DEPTH_CUBE_MSAA);
+        }
+        if e.width != e.height || e.layers < 6 {
+            return Err(name::TEXTURE_DEPTH_CUBE_SHAPE);
+        }
+        let req = Request { format: e.format, volume: false, cube: false, width: e.width, height: e.height, depth: 1, levels: e.levels, layers: e.layers };
+        let offered = self.create_spec(&req)?.cube_ok;
+        self.depth_cube_regrow(io, base, offered)
+    }
+
+    /// The decision half of `depth_make_cube_compatible`, with the device's answer (`offered`) passed in.
+    pub(in crate::gpu::native_frame::images) fn depth_cube_regrow(&mut self, io: &mut Io<'_>, base: u64, offered: bool) -> Result<(), &'static str> {
+        let Some(e) = self.active.surfaces.get(&base) else { return Ok(()) };
+        let (layers, format) = (e.layers, e.format);
+        if !offered {
+            self.fill_line(format!("{}: {:#x} {:?} x{} made without CUBE_COMPATIBLE", name::DEPTH_CUBE_NOT_OFFERED, base, format, layers));
+            return Err(name::IMAGE_CUBE_UNSUPPORTED);
+        }
+        self.grow(io, base, layers)?;
+        if self.active.surfaces.get(&base).is_some_and(|e| e.cube_ok) { Ok(()) } else { Err(name::IMAGE_CUBE_UNSUPPORTED) }
+    }
+
     /// `grow`, and with `locations` the new image is a multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`)
     /// whatever the old one was: Vulkan has no way to add that flag to a live image. The
     /// recorder preserves the source layout and carries each copied subresource's history.

@@ -1755,7 +1755,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if uses.degamma && (depth_read || twin.is_some()) {
             return Err(name::TEXTURE_DEGAMMA_NO_PAIR);
         }
-        if depth_read && matches!(s.dim, Dim::Cube | Dim::CubeArray) {
+        // A CUBE or CUBE_ARRAY view of a depth image: only a sampled read of the image the depth target made (`decide_texture_range`,
+        // `cube_view_refusal`); a cube store and a cube view of any other depth image stay `surface_alias_mismatch`.
+        let cube_view = matches!(s.dim, Dim::Cube | Dim::CubeArray);
+        if depth_read && cube_view && (write || self.active.surfaces.get(&t.base).is_none_or(|e| e.made != Made::Depth)) {
             return Err(name::SURFACE_ALIAS);
         }
         // A read or a store of more layers than the depth target's image has (a bind of one slice came first): the image grows.
@@ -1763,6 +1766,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if depth_read && self.active.surfaces.get(&t.base).is_some_and(|e| e.made == Made::Depth && e.levels >= s.levels && e.layers < s.layers) {
             self.depth_layers_fit_device(s.layers)?;
             self.grow(io, t.base, s.layers)?;
+        }
+        // A cube view needs an image made `CUBE_COMPATIBLE`, and create flags cannot be added later (VUID-VkImageViewCreateInfo-
+        // image-01003): a depth image made without the flag (it was made before the device's offer was known, or by a route that
+        // did not ask) is made again once, as `grow` makes it, with the flag where the device offers it.
+        if depth_read && cube_view {
+            self.depth_make_cube_compatible(io, t.base)?;
         }
         // A T# of the held colour image's own shape (format, size, levels, tiling) naming more array layers than the image has: the
         // memory is the same bytes, the T# only reaches further along the slices (every slice has the same size, `slice_size`), so

@@ -7,7 +7,7 @@
 use super::*;
 use crate::gpu::offer::{Offer, Report};
 
-fn array_tsharp(layers: Option<u32>) -> [u32; 8] {
+pub(super) fn array_tsharp(layers: Option<u32>) -> [u32; 8] {
     let mut w = depthfix_tsharp(DEPTH_BASE, SIDE, 22, 24);
     if let Some(n) = layers {
         // RDNA2 ISA Table 45: TYPE 13 is 2D_ARRAY, DEPTH (w4 bits 0..12) the last array slice.
@@ -17,20 +17,20 @@ fn array_tsharp(layers: Option<u32>) -> [u32; 8] {
     w
 }
 
-fn held(r: &Run) -> (vk::Image, u32, Made) {
+pub(super) fn held(r: &Run) -> (vk::Image, u32, Made) {
     let e = &r.im.active.surfaces[&DEPTH_BASE];
     (e.image, e.layers, e.made)
 }
 
 /// The depth aspect of layer `layer` of the image held now (after a growth, not the bind's image).
-fn layer_depth(r: &mut Run, layer: u32) -> Vec<u8> {
+pub(super) fn layer_depth(r: &mut Run, layer: u32) -> Vec<u8> {
     let e = &r.im.active.surfaces[&DEPTH_BASE];
     let (image, aspect) = (e.image, e.aspect);
     r.rec.read(image, aspect, vk::ImageAspectFlags::DEPTH, layer, (SIDE, SIDE), (SIDE * SIDE) as usize * 4)
 }
 
 /// A one-slice D32 bind whose HTILE fill (depth 0.25) is the bind's clear.
-fn htile_one_slice() -> Run {
+pub(super) fn htile_one_slice() -> Run {
     let t = depth_spec(vk::Format::D32_SFLOAT, 1, 0, 1);
     let meta = htile_bind_of(&t, 0.25, 0, true);
     let r = bind(t, Made::Depth, &[(meta.base, meta.size.unwrap(), metaclear::htile_word(0.25, false))], Some(meta));
@@ -39,7 +39,7 @@ fn htile_one_slice() -> Run {
 }
 
 /// The use, in a later command than the bind (the bind's own command writes the target: `bound_writer`).
-fn read(r: &mut Run, w: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
+pub(super) fn read(r: &mut Run, w: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
     r.im.contents.ledger.cmd += 1;
     let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
     let mut holes = HoleList::default();

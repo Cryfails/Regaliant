@@ -1413,6 +1413,22 @@ impl Entry {
         !write && !tsharp::guest_compression_enabled(&s.t.raw) && self.depth_layout.is_some_and(|d| !d.depth.is_plain())
     }
 
+    /// Whether a CUBE or CUBE_ARRAY view of this depth image, as `s` asks, has the shape of a cube. Vulkan,
+    /// VkImageCreateInfo valid usage for `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`: "imageType must be VK_IMAGE_TYPE_2D,
+    /// extent.width and extent.height must be equal, arrayLayers must be greater than or equal to 6"; VUID-VkImageCreateInfo-
+    /// samples-02257: a multisampled image has no such flag; VkImageViewCreateInfo: a cube array view's layerCount is a
+    /// multiple of 6. An image of fewer layers than the view is grown first (`texture_surface_of`), so only the square face and
+    /// the whole cubes are asked here. Pure: two integer compares per cube sample, nothing per frame.
+    pub(super) fn cube_view_refusal(&self, s: &TextureSpec) -> Option<&'static str> {
+        if self.samples > 1 {
+            Some(name::TEXTURE_DEPTH_CUBE_MSAA)
+        } else if self.width != self.height || s.t.width != s.t.height || s.view_layers == 0 || s.view_layers % 6 != 0 {
+            Some(name::TEXTURE_DEPTH_CUBE_SHAPE)
+        } else {
+            None
+        }
+    }
+
     fn texture_plane_range(&self, plane: DsPlane, s: &TextureSpec, write: bool, native_only: bool) -> Result<GuestRange, &'static str> {
         self.take_texture_range(&mut Evaluation::<SealOff>::off(), plane, s, write, native_only)
     }
@@ -1434,8 +1450,11 @@ impl Entry {
             Err(why) => return rdna::decide!(P, evaluation, "image.depth.texture_range.held", Err(why)),
         };
         let allowed = match plane {
+            // A CUBE or CUBE_ARRAY view (a sampled read only: a cube store is a 2D_ARRAY storage view of the colour image) of a
+            // depth image the depth target made is a view of its layers when the image is, or can be made, cube compatible
+            // (`cube_view_refusal`, `NativeImages::depth_make_cube_compatible`); a depth image a texture read made keeps its own rule.
             DsPlane::Depth => matches!(s.dim, Dim::D2 | Dim::D2Array | Dim::D2Msaa | Dim::D2MsaaArray)
-                || (self.made == Made::Texture && matches!(s.dim, Dim::Cube | Dim::CubeArray)),
+                || (matches!(s.dim, Dim::Cube | Dim::CubeArray) && (self.made == Made::Texture || (!write && self.made == Made::Depth))),
             DsPlane::Stencil => !write && s.format == vk::Format::R8_UINT && s.dim == Dim::D2 && s.samples == 1
                 && (s.base_level, s.view_levels, s.levels, s.base_layer, s.view_layers, s.layers) == (0, 1, 1, 0, 1, 1),
         };
@@ -1443,8 +1462,17 @@ impl Entry {
         if plane == DsPlane::Stencil && p.is_plain() && compressed_view {
             return rdna::decide!(P, evaluation, "image.depth.texture_range.plain_stencil", Err(name::TEXTURE_STENCIL_COMPRESSION_ON_PLAIN_PLANE));
         }
-        if !allowed || (plane == DsPlane::Depth && !vkformat::depth_family(s.format).contains(&self.format)) {
-            return rdna::decide!(P, evaluation, "image.depth.texture_range.alias", Err(name::SURFACE_ALIAS));
+        // A view that cannot be of this image is the alias refusal, named by the field when the image is a depth image the depth
+        // target made and the view a cube: the shape of a cube (`cube_view_refusal`) is the field.
+        let view_refusal = if !allowed || (plane == DsPlane::Depth && !vkformat::depth_family(s.format).contains(&self.format)) {
+            Some(name::SURFACE_ALIAS)
+        } else if plane == DsPlane::Depth && self.made == Made::Depth && matches!(s.dim, Dim::Cube | Dim::CubeArray) {
+            self.cube_view_refusal(s)
+        } else {
+            None
+        };
+        if let Some(why) = view_refusal {
+            return rdna::decide!(P, evaluation, "image.depth.texture_range.alias", Err(why));
         }
         // Mesa gfx10-rsrc.json SQ_IMG_RSRC_WORD3/4: SW_MODE addresses memory,
         // and DST_SEL independently maps the components of an accessible texel.

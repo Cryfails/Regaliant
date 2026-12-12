@@ -712,3 +712,64 @@ fn an_unbound_resource_reads_zero_from_its_stand_in_and_a_store_to_it_lands_in_t
     assert_ne!(store.active.surfaces[&A].views.keys().next().unwrap().comps, [vk::ComponentSwizzle::ZERO.as_raw(); 4]);
     rig.flush(&mut store);
 }
+
+/// covdesc2t3 R3b (COVDESC-0003, 0046): the stand-in kinds on the device. A depth-comparison sample of an unbound resource reads the depth stand-in (its D32 depth twin, selects of the
+/// constant 0: the compare result is 0,0,0,0); an atomic that returns no value stores to the integer scratch stand-in and a texel read of it is the named refusal; a multisampled
+/// DIM reads the 8-sample stand-in (a device that does not report it names the refusal of its report). Each skips with a printed reason where the device lacks the format.
+#[test]
+fn covdesc2t3_the_stand_in_kinds_are_ordinary_zero_images_on_the_device() {
+    let what = "covdesc2t3_the_stand_in_kinds_are_ordinary_zero_images_on_the_device";
+    let Some(mut rig) = rig(what) else { return };
+    let mut store = NativeImages::new();
+    let mut sink = Sink;
+    // The depth stand-in: a compare use.
+    let compare = ImageUses { other: true, compared: true, ..Default::default() };
+    let depth_t = unbound_words_of(StandIn::Depth, 9, 1, false);
+    if NativeImages::<NoDiag>::depth_compare_offer(vk::Format::D32_SFLOAT) {
+        let got = store.texture_used(&mut rig.io(&mut sink), &depth_t, false, compare).unwrap_or_else(|e| panic!("depth stand-in: {e}"));
+        assert!(is_unbound_base(got.base) && !is_unbound_scratch(got.base));
+        assert_eq!(got.format, vk::Format::D32_SFLOAT);
+        assert!(got.aspect.contains(vk::ImageAspectFlags::DEPTH));
+        let key = *store.active.surfaces[&got.base].views.iter().find(|(_, v)| **v == got.view).map(|(k, _)| k).expect("the depth stand-in's key");
+        assert_eq!(key.comps, [vk::ComponentSwizzle::ZERO.as_raw(); 4], "every select is the constant 0");
+        // The same stand-in again: one image.
+        next_command(&mut store);
+        assert_eq!(store.texture_used(&mut rig.io(&mut sink), &depth_t, false, compare).map(|s| s.image), Ok(got.image));
+    } else {
+        eprintln!("{what}: no D32 depth compare on the device; the depth stand-in is not asked");
+    }
+    // The integer scratch stand-in of a non-returning atomic: a use that is the atomic alone is bound, a texel read of it is refused by name.
+    let atomic = ImageUses { other: true, ..Default::default() };
+    for (kind, format) in [(StandIn::Uint, vk::Format::R32_UINT), (StandIn::Sint, vk::Format::R32_SINT)] {
+        if !NativeImages::<NoDiag>::usage_of(format, false).contains(vk::ImageUsageFlags::STORAGE) {
+            eprintln!("{what}: no storage use of {format:?} on the device");
+            continue;
+        }
+        let t = unbound_words_of(kind, 9, 1, true);
+        next_command(&mut store);
+        let got = store.texture_used(&mut rig.io(&mut sink), &t, true, atomic).unwrap_or_else(|e| panic!("{kind:?} stand-in: {e}"));
+        assert!(is_unbound_scratch(got.base));
+        assert_eq!(got.format, format);
+        next_command(&mut store);
+        let loads = ImageUses { other: true, fetch: true, ..Default::default() };
+        assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, true, loads), Err(crate::gpu::native_frame::images::name::TEXTURE_UNBOUND_STORAGE_READ), "{kind:?}");
+    }
+    // The multisampled stand-in: a sample of the 8-sample image, or the refusal the device's report names.
+    let msaa_t = unbound_words_of(StandIn::Colour, 14, 1, false);
+    let sample = ImageUses { sample: true, ..Default::default() };
+    next_command(&mut store);
+    match store.texture_used(&mut rig.io(&mut sink), &msaa_t, false, sample) {
+        Ok(got) => {
+            assert!(is_unbound_base(got.base));
+            assert!(store.active.surfaces.contains_key(&got.base));
+        }
+        Err(e) if matches!(e, "image_msaa_samples_unsupported" | "image_msaa_storage_unsupported") => eprintln!("{what}: the device's report refuses the 8-sample stand-in ({e})"),
+        Err(e) => panic!("multisampled stand-in: {e}"),
+    }
+    // Must change nothing: a bound T# of the same shape is an ordinary image.
+    next_command(&mut store);
+    let normal = t_sharp(A, 3, 0, 2, SWAPPED_DST);
+    let held = store.texture_used(&mut rig.io(&mut sink), &normal, false, sample).unwrap_or_else(|e| panic!("bound: {e}"));
+    assert!(!is_unbound_base(held.base));
+    rig.flush(&mut store);
+}

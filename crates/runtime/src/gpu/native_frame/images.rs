@@ -177,8 +177,10 @@ pub mod name {
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
     /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
     pub const TEXTURE_3D_MODE: &str = "texture_3d_mode_unmodeled";
-    /// A 3D UAV T# (ARRAY_PITCH bit 0, RDNA2 ISA Table 45) of another level than 0 or of a resource with a mip chain: the T# does not carry the resource's depth, which the byte offset of a
-    /// level past 0 needs.
+    /// A 3D UAV T# (ARRAY_PITCH bit 0, RDNA2 ISA Table 45) of another level than 0 or of a resource with a mip chain read as a texture: in UAV mode the T#'s DEPTH is the last slice of
+    /// the bound level, not "Depth-1 of Mip0" (ISA Table 45 bits 163:160 "depth w.r.t. mip level specified"; Mesa `ac_descriptors.c`: "In SRV mode, BASE_ARRAY is ignored and DEPTH is the
+    /// last slice of mipmap level 0. In UAV mode, BASE_ARRAY is the first slice and DEPTH is the last slice of the bound level"), so the volume's level 0 depth, which the byte
+    /// offset of a level past 0 needs, is in no field of the T# (covdesc2t3 R7c).
     pub const TEXTURE_3D_UAV_DEPTH: &str = "texture_3d_uav_depth_unknown";
     /// A 3D UAV T# whose window of slices does not start at slice 0 (BASE_ARRAY nonzero): a sliced view (`VkImageViewSlicedCreateInfoEXT`, `VK_EXT_image_sliced_view_of_3d`), which the
     /// device layer does not enable.
@@ -492,7 +494,9 @@ pub mod name {
     /// texture"), made as a 1x1 zero stand-in image of the shader's own dimension (covdesc2t2 R3). Counted per use (defined behavior, not an inert bit).
     pub const NOTED_T_UNBOUND: &str = "noted_t_unbound_resource";
     /// An unbound resource that a shader both stores to and loads from: the stores are dropped and the loads return zero on the console, which one scratch
-    /// image cannot give (a load would read what a store wrote): refused by name (covdesc2t2 R3).
+    /// image cannot give (a load would read what a store wrote): refused by name (covdesc2t2 R3). The PC way is a null storage image descriptor (robustness2
+    /// `nullDescriptor`: reads zero, writes discarded), which the image store has no surface for (every surface is a `VkImage` with a layout and a barrier); an integer scratch
+    /// stand-in of an atomic that returns no value (covdesc2t3 R3b) reads nothing and is not this refusal.
     pub const TEXTURE_UNBOUND_STORAGE_READ: &str = "texture_unbound_storage_read";
     /// Census count, never a refusal (G391, `cgimgpipes`): the surfaces the frame put in the store whose layout takes the chip-wide pipe input without a
     /// game record of its own (`detile::pipes_chip_wide`: an XOR mode with a pattern table at an element size the game's records of modes 24 and 27

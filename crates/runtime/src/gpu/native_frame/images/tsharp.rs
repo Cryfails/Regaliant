@@ -145,10 +145,62 @@ pub(in crate::gpu::native_frame) fn is_unbound(words: &[u32; 8]) -> bool {
 }
 
 /// Where the 1x1 zero stand-in images of unbound resources live: a range of guest addresses no guest allocation reaches (the top of the 48-bit space the
-/// T#'s 40-bit base in 256-byte units spans), one 1 MiB slot for each stand-in (a 64 KiB slice for each of up to 12 layers).
+/// T#'s 40-bit base in 256-byte units spans), one 1 MiB slot for each stand-in (a 64 KiB slice for each of up to 12 layers; an 8-sample plane set for the
+/// multisampled ones).
 pub(in crate::gpu::native_frame) const UNBOUND_BASE: u64 = 0x7e00_0000_0000;
 const UNBOUND_SLOT: u64 = 0x10_0000;
-const UNBOUND_SLOTS: u64 = 32;
+/// 16 TYPE values for each of the four kinds of stand-in (`StandIn`), a read slot and a scratch slot for each.
+const UNBOUND_SLOTS: u64 = 128;
+
+/// What an unbound resource is bound as (covdesc2t3 R3b). Every kind is a 1x1 image whose four selects are the constant 0 (RDNA2 ISA, "A resource set to all zeros acts
+/// as an unbound texture or buffer (return 0,0,0,0)"), so every read gives 0,0,0,0 whatever the image holds, and a store lands in the kind's scratch slot, which no
+/// read sees:
+/// * `Colour`: RGBA8 UNORM (T# format 56), every sample, gather, fetch and store.
+/// * `Depth`: R32 float (T# format 22) made as its depth twin (`depth_twin`, D32): the image a depth-comparison sample needs, since Vulkan makes `OpImageSampleDref*` valid on a
+///   depth format only (the compare result goes through the view's selects, which are the constant 0: Vulkan "Image Operations" does the depth comparison before the component
+///   substitution, so the result is 0,0,0,0 as an unbound resource's read is).
+/// * `Uint` and `Sint`: R32 UINT and SINT (T# formats 20 and 21), the 32-bit one-component integer image `OpImageTexelPointer` and the atomics need (Vulkan, SPIR-V environment
+///   appendix "Image Format"): an atomic with no returned value changes nothing a read can see, since its image is never read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) enum StandIn {
+    Colour = 0,
+    Depth = 1,
+    Uint = 2,
+    Sint = 3,
+}
+
+impl StandIn {
+    fn format(self) -> u32 {
+        match self {
+            StandIn::Colour => 56,
+            StandIn::Depth => 22,
+            StandIn::Uint => 20,
+            StandIn::Sint => 21,
+        }
+    }
+
+    /// The kind whose stand-in holds `base`, or None for any other address.
+    pub(in crate::gpu::native_frame) fn of_base(base: u64) -> Option<StandIn> {
+        if !is_unbound_base(base) {
+            return None;
+        }
+        Some(match (base - UNBOUND_BASE) / UNBOUND_SLOT / 32 {
+            0 => StandIn::Colour,
+            1 => StandIn::Depth,
+            2 => StandIn::Uint,
+            _ => StandIn::Sint,
+        })
+    }
+
+    /// Whether a use of the kind's scratch slot reads it: an integer (atomic) stand-in is only ever bound for atomics that return no value (`stagedecode::bound_image_words`),
+    /// so a use that is not a texel read (`other` is the atomic) reads nothing.
+    pub(in crate::gpu::native_frame) fn scratch_read(self, uses: ImageUses) -> bool {
+        match self {
+            StandIn::Uint | StandIn::Sint => uses.sample || uses.gather || uses.fetch,
+            _ => uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default(),
+        }
+    }
+}
 
 /// Whether `base` is one of the stand-in images of unbound resources.
 pub(in crate::gpu::native_frame) fn is_unbound_base(base: u64) -> bool {
@@ -160,16 +212,24 @@ pub(in crate::gpu::native_frame) fn is_unbound_scratch(base: u64) -> bool {
     is_unbound_base(base) && (base - UNBOUND_BASE) / UNBOUND_SLOT & 1 == 1
 }
 
-/// The T# of the stand-in an unbound resource is bound as: a 1x1 (one layer, or six for a cube, twelve for a cube array) one level RGBA8 UNORM image of the
-/// TYPE `ty` and `depth` (the shader's own dimension), whose four selects are all 0 (the constant zero: RDNA2 ISA Table 45 DST_SEL, 0 is 0), so every read is
-/// 0,0,0,0 whatever the image holds, as an unbound resource returns. A store lands in the scratch slot, never in the one a read uses. Pure.
+/// The T# of the colour stand-in of an unbound resource: [`unbound_words_of`] for `StandIn::Colour`.
 pub(in crate::gpu::native_frame) fn unbound_words(ty: u32, depth: u32, written: bool) -> [u32; 8] {
-    let slot = u64::from(ty) * 2 + u64::from(written);
+    unbound_words_of(StandIn::Colour, ty, depth, written)
+}
+
+/// The T# of the stand-in an unbound resource is bound as: a 1x1 (one layer, or six for a cube, twelve for a cube array) one level image of the format of `kind`, of the
+/// TYPE `ty` and `depth` (the shader's own dimension), whose four selects are all 0 (the constant zero: RDNA2 ISA Table 45 DST_SEL, 0 is 0), so every read is
+/// 0,0,0,0 whatever the image holds, as an unbound resource returns. A store lands in the scratch slot, never in the one a read uses. A multisampled TYPE (14, 15) is the
+/// one of 8 samples (LAST_LEVEL and MAX_MIP the log2, `msaaimg::samples_of_tsharp`): every sample index 0..8 reads zero. Pure.
+pub(in crate::gpu::native_frame) fn unbound_words_of(kind: StandIn, ty: u32, depth: u32, written: bool) -> [u32; 8] {
+    let slot = (kind as u64 * 16 + u64::from(ty)) * 2 + u64::from(written);
     let base = UNBOUND_BASE + slot * UNBOUND_SLOT;
-    // RGBA8 UNORM (56), a 1x1 resource of one level, RESOURCE_LEVEL set (w2 bit 31), in the 64 KiB S swizzle mode (9) (a 1D T# takes only the modes of its mask,
-    // `one_d_swizzle_mode`: 64 KiB Z_X, 24).
-    let sw = if matches!(ty, 8 | 12) { 24 } else { 9 };
-    [(base >> 8) as u32, (56 << 20) | (base >> 40) as u32, 1 << 31, (sw << 20) | (ty << 28), depth - 1, 0, 0, 0]
+    // A 1x1 resource of one level, RESOURCE_LEVEL set (w2 bit 31), in the 64 KiB S swizzle mode (9) (a 1D T# takes only the modes of its mask,
+    // `one_d_swizzle_mode`, and a multisampled one the Z_X of `MsaaLayout::for_game`: 64 KiB Z_X, 24).
+    let msaa = matches!(ty, 14 | 15);
+    let sw = if matches!(ty, 8 | 12) || msaa { 24 } else { 9 };
+    let (last_level, max_mip) = if msaa { (3, 3 << 4) } else { (0, 0) };
+    [(base >> 8) as u32, (kind.format() << 20) | (base >> 40) as u32, 1 << 31, (sw << 20) | (ty << 28) | (last_level << 16), depth - 1, max_mip, 0, 0]
 }
 
 /// The ARRAY_PITCH bits (w5 bits 3:0) the T# type does not describe, read and ignored (RDNA2 ISA Table 45 bits 163:160: "array pitch for quilts ...
@@ -624,7 +684,11 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool, 
         return Ok(0);
     }
     let sample_only = sample_like && !uses.fetch && !other && !uses.store;
-    if past && sample_only && last == t.base_level * 256 {
+    // A view of one level (covdesc2t3 R2c): the clamp has no level to choose between. Vulkan's level selection `d' = max(level_base + clamp(lambda, 0, q), minLod_imageView)` has
+    // `q = 0`, so a sample reads `level_base` with or without a minLod, and a fetch or a gather names the one level the view has: no use that computes a texel can tell
+    // the clamp from none. So the view carries none, whatever mix of samples, gathers, fetches and compares the T# is read by (an `other` use, resource info or a LOD query,
+    // reports the LOD itself, which a minLod past the view changes: those keep the rule below).
+    if past && !other && last == t.base_level * 256 {
         return Ok(0);
     }
     if !supported {
@@ -1934,6 +1998,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
+        let declared = uses;
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = match checked {
             Some(s) => s,
@@ -1946,7 +2011,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let t = &s.t;
         // The scratch stand-in of an unbound resource takes stores only (the console drops them): a read of it would see what a store wrote (covdesc2t2 R3).
-        if is_unbound_scratch(t.base) && reads {
+        // (An integer stand-in is bound only for atomics that return no value: a use of it that reads no texel reads nothing, `StandIn::scratch_read`.)
+        if is_unbound_scratch(t.base) && StandIn::of_base(t.base).is_some_and(|kind| kind.scratch_read(declared)) {
             return Err(name::TEXTURE_UNBOUND_STORAGE_READ);
         }
         // A force-degamma S# reads the image through the sRGB twin of its format (`srgbpair::held_view_format`): one view for every use of the image
@@ -2101,6 +2167,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // An unbound resource's stand-in is made by a zero clear: nothing of the save is in it (covdesc2t2 R3).
             let dcc_clear = if is_unbound_base(t.base) { Some(vk::ClearColorValue { float32: [0.0; 4] }) }
                 else if no_data_fill { self.texture_dcc_clear(&s) } else { None };
+            // Metadata a whole proven fill says is uncompressed: the data bytes are plain texels, no start hole (covdesc2t3 R24, `texture_dcc_plain`).
+            let dcc_plain = no_data_fill && dcc_clear.is_none() && self.texture_dcc_plain(&s);
             let dcc_saved = no_data_fill && dcc_clear.is_none() && !self.dcc_meta_touched(&s) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
             let plan = Plan {
                 base: t.base,
@@ -2116,7 +2184,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 made: Made::Texture,
                 layout: s.layout.clone(),
                 slice_extent: slice_extent(&s.layout, &s.desc),
-                start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),
+                start_hole: (s.dcc && !dcc_saved && !dcc_plain && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),
                 stencil_hole: false,
                 depth_layout: twin.map(|_| DepthLayout::for_twin(&s)).transpose()?,
                 stencil_plane: None,

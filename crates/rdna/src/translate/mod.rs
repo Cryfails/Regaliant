@@ -238,6 +238,9 @@ pub struct MimgFacts {
     /// `Uint` for the rest (SPIR-V `OpAtomic*` on an `OpImageTexelPointer` takes a 32-bit one-component integer image: format
     /// R32ui or R32i, Vulkan "Image Format" of OpTypeImage in the SPIR-V environment appendix).
     pub atomic: Option<NumClass>,
+    /// Some atomic of the resource returns the value the memory held (`glc`, MIMG dword 0 bit 13: RDNA2 ISA, MIMG "GLC: ... for atomics, return pre-op
+    /// value to VGPRs"). False when no atomic returns one, or there is none.
+    pub atomic_returns: bool,
 }
 
 impl MimgFacts {
@@ -271,6 +274,7 @@ pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usi
         if let Some(op) = name.strip_prefix("image_atomic_") {
             let signed = matches!(op, "smin" | "smax");
             facts.atomic = Some(if signed || facts.atomic == Some(NumClass::Sint) { NumClass::Sint } else { NumClass::Uint });
+            facts.atomic_returns |= inst.glc();
         }
         let compare = name.trim_start_matches("image_sample").trim_start_matches("image_gather4").split('_').any(|m| m == "c");
         if name.starts_with("image_sample") || name.starts_with("image_gather4") {

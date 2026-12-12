@@ -1438,6 +1438,19 @@ fn min_lod_past_the_view_clamps_for_sample_and_gather_and_is_none_for_fetch() {
     assert_eq!(view_min_lod(&past.t, 1, false, true, sample), Ok(0));
     assert_eq!(view_min_lod(&past.t, 1, false, false, sample), Ok(0));
     assert_eq!(view_min_lod(&past.t, 1, false, true, ImageUses { fetch: true, ..Default::default() }), Ok(0));
+    // covdesc2t3 R2c: a view of one level has no level for the clamp to choose, so any mix of samples, gathers, fetches, stores and compares carries none, on every device;
+    // a resource info or LOD query (`other`) reports the LOD itself and keeps the named refusal.
+    for u in [ImageUses { sample: true, fetch: true, ..Default::default() }, ImageUses { sample: true, gather: true, fetch: true, store: true, ..Default::default() },
+              ImageUses { sample: true, store: true, ..Default::default() }, ImageUses { gather: true, fetch: true, ..Default::default() }, ImageUses { other: true, compared: true, fetch: true, ..Default::default() }] {
+        for supported in [false, true] {
+            assert_eq!(view_min_lod(&past.t, 1, false, supported, u), Ok(0), "{u:?} {supported}");
+        }
+    }
+    for u in [ImageUses { sample: true, other: true, ..Default::default() }, ImageUses { fetch: true, other: true, ..Default::default() }, ImageUses { other: true, ..Default::default() }] {
+        assert_eq!(view_min_lod(&past.t, 1, false, true, u), Err(name::TEXTURE_MIN_LOD_RANGE), "{u:?}");
+    }
+    // Must change nothing: the same mix on a view of several levels is still the named refusal.
+    assert_eq!(view_min_lod(&past.t, 4, false, true, ImageUses { sample: true, fetch: true, ..Default::default() }), Err(name::TEXTURE_MIN_LOD_RANGE));
     // BASE_LEVEL 2, view of levels 2..=5: the clamp is the absolute index of the last level.
     let mut b = w;
     b[5] = 6 << 4;
@@ -1646,4 +1659,42 @@ fn the_stand_in_of_an_unbound_resource_is_an_ordinary_zero_texture_of_the_codes_
     // The cube of six faces and the volume of one slice: the shader's own dimension.
     assert_eq!(texture_spec(&unbound_words(11, 6, false)).unwrap().layers, 6);
     assert_eq!(texture_spec(&unbound_words(10, 1, false)).unwrap().depth, 1);
+}
+
+/// covdesc2t3 R3b: the stand-in of every kind is an ordinary T#. The depth one is a 32-bit float image (its depth twin is made where a compare reads it), the integer ones
+/// R32 UINT and SINT in the scratch slot with a storage view, the multisampled ones an 8-sample image of the Z_X mode: every one a 1x1 image whose selects are the constant 0, in a
+/// slot of its own that holds every layer, not unbound itself.
+#[test]
+fn covdesc2t3_the_stand_in_of_every_kind_is_an_ordinary_zero_texture() {
+    let zero = vk::ComponentSwizzle::ZERO;
+    let storage_uses = ImageUses { other: true, ..Default::default() };
+    for kind in [StandIn::Colour, StandIn::Depth, StandIn::Uint, StandIn::Sint] {
+        let format = match kind {
+            StandIn::Colour => vk::Format::R8G8B8A8_UNORM,
+            StandIn::Depth => vk::Format::R32_SFLOAT,
+            StandIn::Uint => vk::Format::R32_UINT,
+            StandIn::Sint => vk::Format::R32_SINT,
+        };
+        let integer = matches!(kind, StandIn::Uint | StandIn::Sint);
+        for ty in 8..=15u32 {
+            let depth = if ty == 11 { 6 } else { 1 };
+            for written in [false, true] {
+                let words = unbound_words_of(kind, ty, depth, written);
+                assert!(!is_unbound(&words), "{kind:?} ty {ty}");
+                let t = Tsharp::decode(&words);
+                assert_eq!(StandIn::of_base(t.base), Some(kind));
+                assert_eq!(is_unbound_scratch(t.base), written);
+                let s = if integer && !matches!(ty, 14 | 15) { texture_spec_view(&words, false, storage_uses, true) } else { texture_spec(&words) }
+                    .unwrap_or_else(|e| panic!("{kind:?} ty {ty}: {e}"));
+                assert_eq!((s.format, s.levels, s.t.width, s.t.height), (format, 1, 1, 1), "{kind:?} ty {ty}");
+                assert_eq!(s.samples, if matches!(ty, 14 | 15) { 8 } else { 1 }, "{kind:?} ty {ty}");
+                assert_eq!((s.swizzle.r, s.swizzle.g, s.swizzle.b, s.swizzle.a), (zero, zero, zero, zero));
+                assert!(s.layout.is_ok() && !s.dcc, "{kind:?} ty {ty}: {:?}", s.layout);
+                assert!(s.layout.as_ref().unwrap().slice_size * u64::from(s.layers) <= 0x10_0000, "{kind:?} ty {ty}");
+            }
+        }
+    }
+    // The depth stand-in has a depth twin; the colour and integer ones are the formats of their own (a compare of those is no depth sample).
+    assert_eq!(depth_twin(texture_spec(&unbound_words_of(StandIn::Depth, 9, 1, false)).unwrap().format), Some(vk::Format::D32_SFLOAT));
+    assert_eq!(depth_twin(texture_spec(&unbound_words(9, 1, false)).unwrap().format), None);
 }

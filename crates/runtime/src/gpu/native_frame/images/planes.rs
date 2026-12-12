@@ -1259,6 +1259,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Whether the DCC texture the T# describes has metadata a whole proven fill says is uncompressed (covdesc2t3 R24): the fill word is `DCC_UNCOMPRESSED`, 0xFF in every byte
+    /// (Mesa `si_pipe.h` `DCC_UNCOMPRESSED`, `metaclear::dcc_code`; PAL `Gfx9DccClearColor` 0xFF, "invalid", the value of a DCC that is not compressed), so every metadata block
+    /// says its data is plain: the surface's data bytes are the texels in the T#'s own layout (DCC is lossless and keeps the data surface where it is, Mesa
+    /// `ac_set_mutable_tex_desc_fields`: `va + surf_offset`, the metadata at `meta_offset` beside it), and the texture is made as a plain one from them. The fill may cover more than the
+    /// texture's extent (every block it covers says uncompressed). A fill of any other word, a partial fill and a metadata nobody filled leave the hole (`texture_dcc`). The fill stays
+    /// pending: a target that binds the metadata later sees it as before. The engine's own record of its proven fills (`Pending`, voided by every write over the metadata
+    /// and by a shader write through a DCC T#), nothing is read from the GPU. Cost: once per DCC texture made, one lookup.
+    pub(in crate::gpu::native_frame::images) fn texture_dcc_plain(&mut self, s: &TextureSpec) -> bool {
+        let Ok((lo, size)) = texture_dcc_meta(s) else { return false };
+        match self.refills.meta.find(lo, lo + size) {
+            metaclear::Found::Whole(f) if metaclear::dcc_code(f.word) == Err(metaclear::name::DCC_UNCOMPRESSED) => {
+                self.fill_line(format!("meta fill #{} dcc {lo:#x}+{size:#x} word {:#010x}: texture {:#x} {:?} plain (uncompressed metadata)", f.index, f.word, s.t.base, s.format));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Entry {
     pub(in crate::gpu::native_frame::images) fn check_htile_clear(&self, meta: MetaBind, target: &TargetSpec, layers: (u32, u32), value: metaclear::DepthClear) -> Result<(), &'static str> {
         let proof = self.depth_layout.ok_or(metaclear::name::EXTENT_UNPROVEN)?;

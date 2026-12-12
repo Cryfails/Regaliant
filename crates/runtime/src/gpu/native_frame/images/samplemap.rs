@@ -19,7 +19,7 @@ use super::target_spec::{COLOR_CLEAR_CHANGED, target_fill_placement};
 
 /// The dispatches of one gather: a job for each rectangle of its pixels, in order.
 pub(super) fn jobs_of(g: &SampleGather, samples: u32) -> Vec<msaaimg::GatherJob> {
-    g.rects.iter().map(|r| msaaimg::GatherJob { x: r.x, y: r.y, width: r.w, height: r.h, layer: r.layer, frags: samples, map: g.map.nibbles }).collect()
+    g.rects.iter().map(|r| msaaimg::GatherJob { x: r.x, y: r.y, width: r.w, height: r.h, layer: r.layer, frags: samples, map: g.map.nibbles, step: g.step }).collect()
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -69,7 +69,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if let Some(e) = self.active.surfaces.get(&t.base) {
                     for r in &g.rects {
                         let mut write = writer_spans::ImageWrite::new(vk::ImageAspectFlags::COLOR, 0, (r.layer, 1), issue::allwhy::writer_log::Strength::May);
-                        write.area = Some((r.x, r.y, r.x + r.w, r.y + r.h));
+                        // The pixels the rectangle's gather reaches: `step` apart, the last one `(w - 1) * step` in.
+                        write.area = Some((r.x, r.y, r.x + (r.w - 1) * g.step + 1, r.y + (r.h - 1) * g.step + 1));
                         writer_spans::resident(&mut log, e, write, origin);
                     }
                 }
@@ -97,9 +98,12 @@ mod tests {
     #[test]
     fn covcb2m3_a_gather_is_a_job_for_each_rectangle() {
         let rects = vec![AreaRect { layer: 0, x: 0, y: 0, w: 256, h: 256 }, AreaRect { layer: 1, x: 256, y: 512, w: 100, h: 7 }];
-        let g = SampleGather { fill: MetaFill { lo: 0, hi: 0x20000, word: 0, index: 0 }, plane: "fmask", map: SampleMap::zero(4), rects };
+        let g = SampleGather { fill: MetaFill { lo: 0, hi: 0x20000, word: 0, index: 0 }, plane: "fmask", map: SampleMap::zero(4), step: 1, rects: rects.clone() };
         assert_eq!(jobs_of(&g, 4), vec![
-            msaaimg::GatherJob { x: 0, y: 0, width: 256, height: 256, layer: 0, frags: 4, map: 0 },
-            msaaimg::GatherJob { x: 256, y: 512, width: 100, height: 7, layer: 1, frags: 4, map: 0 }]);
+            msaaimg::GatherJob { x: 0, y: 0, width: 256, height: 256, layer: 0, frags: 4, map: 0, step: 1 },
+            msaaimg::GatherJob { x: 256, y: 512, width: 100, height: 7, layer: 1, frags: 4, map: 0, step: 1 }]);
+        // A lane of the quads of FMASK byte elements: the same rectangles, every second pixel.
+        let g = SampleGather { step: 2, ..g };
+        assert!(jobs_of(&g, 4).iter().all(|j| j.step == 2));
     }
 }

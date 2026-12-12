@@ -74,6 +74,7 @@ pub(crate) mod lr;
 pub(crate) mod importrule;
 pub mod memstat;
 pub mod metaclear;
+pub mod metapattern;
 pub mod mipproof;
 pub mod coverproof;
 pub mod storeproof;

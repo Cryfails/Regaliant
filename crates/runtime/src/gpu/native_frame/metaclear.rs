@@ -24,6 +24,8 @@
 
 use ash::vk;
 
+use super::metapattern;
+
 /// The refusal names of this module (the frame's holes and lines).
 pub mod name {
     /// The metadata's byte size is not proven for this target (a swizzle mode, a pipe alignment or a resource type the
@@ -70,9 +72,9 @@ pub mod name {
     pub const DCC_UNCOMPRESSED: &str = "target_dcc";
     /// An HTILE word that is not the fast-clear word of the depth clear register.
     pub const HTILE_WORD: &str = "target_htile";
-    /// A CMASK fill word whose nibbles differ (neighbouring tiles of the plane in different states: which pixels each is for needs the CMASK's own
-    /// address equation, the `GFX10_CMASK_*` pattern tables of addrlib, which the engine does not carry), or the clear registers' fast clear word
-    /// beside DCC (illegal with DCC, Mesa `ac_descriptors.h`). Every code that has a meaning is taken (see [`cmask_state`], [`fmask_map`]).
+    /// The clear registers' fast clear word beside DCC (illegal with DCC, Mesa `ac_descriptors.h`), and a fill word that is not one map for the whole
+    /// word where one is asked (`fmask_map`). A CMASK word whose nibbles differ and an FMASK word whose bytes differ are placed tile by tile and pixel by pixel
+    /// by addrlib's own pattern tables (`metapattern.rs`, [`cmask_plan`], [`fmask_gathers`]). Every code that has a meaning is taken (see [`cmask_state`], [`fmask_map`]).
     pub const CMASK_FMASK_FILL_UNMODELED: &str = "target_cmask_fmask_fill_unmodeled";
     /// A metadata layout addrlib itself refuses (`ADDR_INVALIDPARAMS`), so no source gives the plane's bytes: a CMASK or FMASK swizzle mode that is not
     /// in `Gfx10ZSwModeMask` (`ADDR_SW_64KB_Z_X`, `ADDR_SW_VAR_Z_X`), `ADDR_SW_VAR_Z_X` on the console's library (`m_blockVarSizeLog2` is set only
@@ -383,6 +385,296 @@ pub fn blocks_area(g: &MetaGeometry, layers: u32, width: u32, height: u32, lo: u
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tiles of metadata bytes (addrlib's pattern tables, `metapattern.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// The most rectangles one fill piece placed tile by tile is turned into (as [`AREA_RECT_CAP`] for whole blocks): more is `FILL_PARTIAL`, a named line, never a silent drop.
+pub const TILE_RECT_CAP: usize = 4096;
+
+/// Whether the plane's first byte is the first byte of a metadata block: addrlib's block offset is taken from the block's start with no xor (`pipeXor` 0), which is what this
+/// engine's placement and `blocks_area` both take. A plane that starts inside a block (the surface's pipe xor is in the base address bits) is not placed tile by tile.
+pub fn plane_origin_aligned(base: u64, g: &MetaGeometry) -> bool {
+    base % g.block_bytes == 0
+}
+
+/// `ceil(a / b)` of the cells a picture of `extent` pixels holds from `from` with a cell of `cell` pixels.
+fn cells_in(extent: u32, from: u32, cell: u32) -> u32 {
+    extent.saturating_sub(from).div_ceil(cell)
+}
+
+/// The cells `pts` (`(layer, y, x)` of their corners) as rectangles of one array slice in pixels, `cell_w` by `cell_h` a cell, clipped to the picture: neighbours in a row are
+/// one rectangle, and rows of cells with the same extent are one rectangle. Cost: a sort and one pass over the cells.
+fn merge_cells(mut pts: Vec<(u32, u32, u32)>, cell_w: u32, cell_h: u32, width: u32, height: u32) -> Result<Vec<AreaRect>, &'static str> {
+    pts.sort_unstable();
+    pts.dedup();
+    let mut runs: Vec<AreaRect> = Vec::new();
+    for (layer, y, x) in pts {
+        let (w, h) = (cell_w.min(width - x), cell_h.min(height - y));
+        if let Some(last) = runs.last_mut().filter(|r| r.layer == layer && r.y == y && r.h == h && r.x + r.w == x) {
+            last.w += w;
+            continue;
+        }
+        runs.push(AreaRect { layer, x, y, w, h });
+    }
+    let mut out: Vec<AreaRect> = Vec::new();
+    let mut open: std::collections::HashMap<(u32, u32, u32), usize> = std::collections::HashMap::new();
+    for r in runs {
+        let key = (r.layer, r.x, r.w);
+        if let Some(&i) = open.get(&key) {
+            if out[i].y + out[i].h == r.y && out[i].h % cell_h == 0 {
+                out[i].h += r.h;
+                continue;
+            }
+        }
+        open.insert(key, out.len());
+        out.push(r);
+        if out.len() > TILE_RECT_CAP {
+            return Err(name::FILL_PARTIAL);
+        }
+    }
+    Ok(out)
+}
+
+/// The dword run `lo..hi` (offsets from the plane's origin) inside the plane: a fill writes whole dwords from the origin, whose four bytes are the word's, so a run is
+/// placed from its first dword. A run that is not whole dwords, or leaves the plane, is `FILL_PARTIAL`.
+fn dword_run_in(g: &MetaGeometry, layers: u32, lo: u64, hi: u64) -> Result<(), &'static str> {
+    let total = g.slice_bytes() * layers.max(1) as u64;
+    if lo >= hi || hi > total || lo % 4 != 0 || hi % 4 != 0 {
+        return Err(name::FILL_PARTIAL);
+    }
+    Ok(())
+}
+
+/// `fmaskElemLog2` of a CMASK of `samples` samples: `Log2(GetFmaskBpp(numSamples, numFrags) >> 3)`.
+pub fn fmask_elem_log2(samples: u32) -> u32 {
+    (fmask_bpp(samples, samples) >> 3).trailing_zeros()
+}
+
+/// The tiles of the CMASK bytes `lo..hi` (offsets from the plane's origin) filled with `word`, grouped by the nibble each holds: a nibble of the word is placed on the tile addrlib
+/// puts it on (`metapattern::cmask_nibble_address`, `GFX10_CMASK_64K_PATIDX` and `GFX10_CMASK_SW_PATTERN`), each tile is 8 by 8 pixels of one array slice, and the tiles of
+/// one nibble are merged into rectangles. Nibble `k` of the word is the low (even `k`) or high nibble of byte `k / 2` of the dword (`bitPosition = (blkOffset & 1) << 2`).
+/// Tiles of the block padding outside the picture are dropped. Cost: one pass over the nibbles of the run (and the inverse table of the block's slice class, made once).
+pub fn cmask_tiles_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32) -> Result<Vec<(u8, Vec<AreaRect>)>, &'static str> {
+    dword_run_in(g, layers, lo, hi)?;
+    let elem = fmask_elem_log2(samples);
+    let per_slice = g.blocks_x * g.blocks_y;
+    let mut by_nibble: [Vec<(u32, u32, u32)>; 16] = Default::default();
+    for b in lo / g.block_bytes..=(hi - 1) / g.block_bytes {
+        let (layer, index) = ((b / per_slice) as u32, b % per_slice);
+        let (bx, by) = ((index % g.blocks_x) as u32, (index / g.blocks_x) as u32);
+        let tiles = metapattern::cmask_tiles(elem, layer).ok_or(name::EXTENT_UNPROVEN)?;
+        let (start, end) = (lo.max(b * g.block_bytes) - b * g.block_bytes, hi.min((b + 1) * g.block_bytes) - b * g.block_bytes);
+        for jb in start..end {
+            let byte = ((word >> (8 * ((jb & 3) as u32))) & 0xFF) as u8;
+            for half in 0..2u64 {
+                let tile = tiles[((jb * 2 + half) as usize)];
+                let (tx, ty) = ((tile & 127) as u32, (tile >> 7) as u32);
+                let (x, y) = (bx * g.block_w + tx * metapattern::CMASK_TILE, by * g.block_h + ty * metapattern::CMASK_TILE);
+                if x < width && y < height {
+                    by_nibble[((byte >> (4 * half)) & 0xF) as usize].push((layer, y, x));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for (nibble, pts) in by_nibble.into_iter().enumerate() {
+        if pts.is_empty() {
+            continue;
+        }
+        let rects = merge_cells(pts, metapattern::CMASK_TILE, metapattern::CMASK_TILE, width, height)?;
+        total += rects.len();
+        if total > TILE_RECT_CAP {
+            return Err(name::FILL_PARTIAL);
+        }
+        out.push((nibble as u8, rects));
+    }
+    Ok(out)
+}
+
+/// What a CMASK fill piece does to the tiles it covers (`cmask_plan`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CmaskPlan {
+    /// Tiles in the clear registers' fast clear state (`CmaskState::ColorClearReg`): cleared to the registers' colour.
+    pub clear: Vec<AreaRect>,
+    /// Tiles whose FMASK reads sample 0 with no clear of the colour beside it (`CmaskState::Fmask0ColorExpanded`): the samples are gathered from sample 0.
+    pub gather0: Vec<AreaRect>,
+    /// Some tile is in a state that leaves the colours as they are.
+    pub unchanged: bool,
+}
+
+/// The state a CMASK nibble means (`cmask_state` of the word that has it in every nibble).
+pub fn cmask_nibble_state(nibble: u8, samples: u32) -> Result<CmaskState, &'static str> {
+    cmask_state(u32::from(nibble) * 0x1111_1111, samples)
+}
+
+/// A CMASK fill piece `lo..hi` of `word`, tile by tile (Mesa `ac_descriptors.h` states of each nibble, placed by [`cmask_tiles_in`]): which tiles are cleared to the registers' colour,
+/// which are gathered from sample 0 and whether some are left as they are. `beside_dcc`: the target has DCC, whose clear is the colour's (the registers' clear state is illegal
+/// beside DCC and stays `CMASK_FMASK_FILL_UNMODELED`; "FMASK cleared to 0" is then no gather, the colours being the DCC clear's). A nibble no source names is its own refusal (the
+/// first by value among the nibbles that sit on a tile of the picture). Whole blocks of one nibble need no placement: [`blocks_area`]. `geometry` is needed only for a piece
+/// that changes a tile; a piece whose every nibble leaves the colours alone needs none.
+#[allow(clippy::too_many_arguments)]
+pub fn cmask_plan(geometry: &Result<MetaGeometry, &'static str>, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32, beside_dcc: bool,
+    origin_aligned: bool) -> Result<CmaskPlan, &'static str> {
+    let acts = |nibble: u8| -> Result<(bool, bool, bool), &'static str> {
+        // (clear, gather0, unchanged)
+        Ok(match cmask_nibble_state(nibble, samples)? {
+            CmaskState::ColorClearReg if beside_dcc => return Err(name::CMASK_FMASK_FILL_UNMODELED),
+            CmaskState::ColorClearReg => (true, false, false),
+            CmaskState::Fmask0ColorExpanded if beside_dcc => (false, false, true),
+            CmaskState::Fmask0ColorExpanded => (false, true, false),
+            CmaskState::Uncompressed { .. } => (false, false, true),
+        })
+    };
+    let uniform = word == (word & 0xF) * 0x1111_1111;
+    let g = match geometry {
+        Ok(g) => g,
+        Err(why) => {
+            // No geometry: only a piece that touches no tile's colour can be answered, whichever tile each nibble is for.
+            let mut plan = CmaskPlan::default();
+            for k in 0..8 {
+                match acts(((word >> (4 * k)) & 0xF) as u8) {
+                    Ok((false, false, true)) => plan.unchanged = true,
+                    Ok(_) => return Err(why),
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(plan);
+        }
+    };
+    let aligned = lo % g.block_bytes == 0 && hi % g.block_bytes == 0;
+    let groups: Vec<(u8, Vec<AreaRect>)> = if uniform && aligned {
+        vec![((word & 0xF) as u8, blocks_area(g, layers, width, height, lo, hi)?)]
+    } else if origin_aligned {
+        cmask_tiles_in(g, layers, width, height, samples, lo, hi, word)?
+    } else {
+        // The plane starts inside a block: the surface's pipe xor is in the base (`plane_origin_aligned`).
+        return Err(name::FILL_PARTIAL);
+    };
+    let mut plan = CmaskPlan::default();
+    let mut total = 0usize;
+    for (nibble, rects) in groups {
+        let (clear, gather0, unchanged) = acts(nibble)?;
+        total += rects.len();
+        if total > TILE_RECT_CAP {
+            return Err(name::FILL_PARTIAL);
+        }
+        if clear {
+            plan.clear.extend(rects);
+        } else if gather0 {
+            plan.gather0.extend(rects);
+        } else if unchanged {
+            plan.unchanged = true;
+        }
+    }
+    Ok(plan)
+}
+
+/// What FMASK element `i` of a dword is (`fmask_lane_maps`): the map of the element, for each of the dword's four bytes when the element is a byte.
+pub fn fmask_lane_maps(word: u32, samples: u32) -> Result<[SampleMap; 4], &'static str> {
+    let one = |v: u32| -> Result<SampleMap, &'static str> {
+        let expand = |bits: u32, count: u32| (0..count).fold(0u32, |acc, i| acc | (((v >> (bits * i)) & ((1 << bits) - 1)) << (4 * i)));
+        match samples {
+            2 if v > 3 => Err(name::FMASK_CODE_UNNAMED),
+            2 => Ok(SampleMap { samples, nibbles: expand(1, 2) }),
+            4 => Ok(SampleMap { samples, nibbles: expand(2, 4) }),
+            _ => Err(name::EXTENT_UNPROVEN),
+        }
+    };
+    match samples {
+        2 | 4 => {
+            let mut lanes = [SampleMap::zero(samples); 4];
+            for (l, lane) in lanes.iter_mut().enumerate() {
+                *lane = one((word >> (8 * l)) & 0xFF)?;
+            }
+            Ok(lanes)
+        }
+        8 if (0..8).any(|i| (word >> (4 * i)) & 0xF > 7) => Err(name::FMASK_CODE_UNNAMED),
+        8 => Ok([SampleMap { samples, nibbles: word }; 4]),
+        _ => Err(name::EXTENT_UNPROVEN),
+    }
+}
+
+/// One gather the FMASK fill piece asks: the pixels `(x + i * step, y + j * step)` of each rectangle (`i < w`, `j < h`; `step` 1 is the plain rectangle) are gathered through `map`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneGather {
+    pub map: SampleMap,
+    pub step: u32,
+    pub rects: Vec<AreaRect>,
+}
+
+/// The pixels of the FMASK bytes `lo..hi` of a plane (offsets from its origin), each placed by the FMASK's own swizzle pattern (`metapattern::fmask_elements`): rectangles of
+/// pixels and the unit they are made of, 2 (the 2 by 2 pixel quad one dword of byte elements is) or 1 (one dword is one pixel). Padding outside the picture is dropped.
+#[allow(clippy::too_many_arguments)]
+pub fn fmask_units_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64) -> Result<(u32, Vec<AreaRect>), &'static str> {
+    dword_run_in(g, layers, lo, hi)?;
+    let elem = fmask_elem_log2(samples);
+    let unit = if metapattern::fmask_dword_is_quad(elem) { 2 } else if elem == 2 { 1 } else { return Err(name::EXTENT_UNPROVEN) };
+    let per_slice = g.blocks_x * g.blocks_y;
+    let mut pts: Vec<(u32, u32, u32)> = Vec::new();
+    for b in lo / g.block_bytes..=(hi - 1) / g.block_bytes {
+        let (layer, index) = ((b / per_slice) as u32, b % per_slice);
+        let (bx, by) = ((index % g.blocks_x) as u32, (index / g.blocks_x) as u32);
+        let elems = metapattern::fmask_elements(elem, layer).ok_or(name::EXTENT_UNPROVEN)?;
+        let (start, end) = (lo.max(b * g.block_bytes) - b * g.block_bytes, hi.min((b + 1) * g.block_bytes) - b * g.block_bytes);
+        for jb in (start..end).step_by(4) {
+            let e = elems[(jb >> elem) as usize];
+            let (x, y) = (bx * g.block_w + (e & 0xFF) as u32, by * g.block_h + (e >> 8) as u32);
+            if x < width && y < height {
+                pts.push((layer, y, x));
+            }
+        }
+    }
+    Ok((unit, merge_cells(pts, unit, unit, width, height)?))
+}
+
+/// The gathers an FMASK fill piece `lo..hi` of `word` asks, from the maps its bytes hold (`fmask_lane_maps`): identity maps ask none. All four bytes of a dword the same map (and 8 sample
+/// elements, a dword each) is one gather over the pixels of the piece; bytes that differ are four pixels of a 2 by 2 quad, each lane its own gather of every second pixel of every second
+/// row (`step` 2) over the quads of the piece. A piece of whole blocks needs no placement ([`blocks_area`]) when its bytes agree. Cost: one pass over the dwords of the piece.
+#[allow(clippy::too_many_arguments)]
+pub fn fmask_gathers(geometry: &Result<MetaGeometry, &'static str>, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32,
+    origin_aligned: bool) -> Result<Vec<LaneGather>, &'static str> {
+    let lanes = fmask_lane_maps(word, samples)?;
+    if lanes.iter().all(|m| m.is_identity()) {
+        return Ok(Vec::new());
+    }
+    let g = geometry.as_ref().map_err(|why| *why)?;
+    let agree = lanes.iter().all(|m| *m == lanes[0]);
+    let whole = lo % g.block_bytes == 0 && hi % g.block_bytes == 0;
+    if agree && whole {
+        return Ok(vec![LaneGather { map: lanes[0], step: 1, rects: blocks_area(g, layers, width, height, lo, hi)? }]);
+    }
+    if !origin_aligned {
+        return Err(name::FILL_PARTIAL);
+    }
+    let (unit, rects) = fmask_units_in(g, layers, width, height, samples, lo, hi)?;
+    if agree {
+        return Ok(vec![LaneGather { map: lanes[0], step: 1, rects }]);
+    }
+    debug_assert_eq!(unit, 2, "bytes that differ are the lanes of a quad");
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for (l, map) in lanes.iter().enumerate() {
+        if map.is_identity() {
+            continue;
+        }
+        let (ox, oy) = ((l & 1) as u32, (l >> 1) as u32);
+        let rects: Vec<AreaRect> = rects.iter().filter_map(|r| {
+            let (w, h) = (cells_in(r.x + r.w, r.x + ox, 2), cells_in(r.y + r.h, r.y + oy, 2));
+            (w > 0 && h > 0).then_some(AreaRect { layer: r.layer, x: r.x + ox, y: r.y + oy, w, h })
+        }).collect();
+        total += rects.len();
+        if total > TILE_RECT_CAP {
+            return Err(name::FILL_PARTIAL);
+        }
+        if !rects.is_empty() {
+            out.push(LaneGather { map: *map, step: 2, rects });
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
 // DCC clear codes
 // ---------------------------------------------------------------------------------------------
 
@@ -439,8 +731,9 @@ pub enum CmaskState {
     Uncompressed { samples: u32 },
 }
 
-/// The state a CMASK fill word means for a target of `samples` samples (Mesa `ac_descriptors.h` CMASK codes, PAL `CmaskCode`). A word whose nibbles
-/// differ puts neighbouring tiles in different states, which only the CMASK address equation can place (`CMASK_FMASK_FILL_UNMODELED`). The one sample
+/// The state a CMASK fill word means for a target of `samples` samples (Mesa `ac_descriptors.h` CMASK codes, PAL `CmaskCode`) when all its nibbles are one code. A word
+/// whose nibbles differ puts neighbouring tiles in different states, which [`cmask_plan`] places tile by tile (addrlib's pattern tables); here it is `CMASK_FMASK_FILL_UNMODELED`:
+/// the word is not one state. The one sample
 /// codes `CMASK_NOAA_*` are Mesa's gfx6-9 driver states; they are the codes `CLR00_F0` and `CLR11_FX` of the register enum, which the register database
 /// carries for gfx10 too (best evidence, G391), so one sample takes 0x0 and 0xF. A code no source gives a meaning for is `CMASK_CODE_UNNAMED`.
 pub fn cmask_state(word: u32, samples: u32) -> Result<CmaskState, &'static str> {
@@ -487,10 +780,9 @@ impl SampleMap {
 /// `ac_descriptors.h`: "8x MSAA stores 8 4-bit sample indices (only using range [0, 7]) in FMASK that map logical samples to physical samples, 4x MSAA stores
 /// 4 2-bit sample indices (range [0, 3]), and 2x MSAA stores 2 1-bit sample indices"; the expanded values `FMASK_2xMSAA_EXPANDED` 0x02 and
 /// `FMASK_4xMSAA_EXPANDED` 0xE4 are bytes, `FMASK_8xMSAA_EXPANDED` is a dword). The element is `GetFmaskBpp / 8` bytes (`fmask_bpp`): 8 samples fill whole
-/// dwords, so every pixel has the word's map; 2 and 4 samples are a byte each and a fill writes the dword's four bytes in turn, so the bytes of one word
-/// are four pixels' elements, and which pixels they are is the FMASK's address equation (the `GFX10_FMASK_*` pattern tables of addrlib, which the engine
-/// does not carry): a word of four equal bytes is one map for every pixel, a word whose bytes differ is `CMASK_FMASK_FILL_UNMODELED`. An index no source
-/// defines is `FMASK_CODE_UNNAMED`; a sample count with no FMASK is `EXTENT_UNPROVEN`.
+/// dwords, so every pixel has the word's map; 2 and 4 samples are a byte each and a fill writes the dword's four bytes in turn, so the bytes of one word are
+/// four pixels' elements ([`fmask_lane_maps`], placed by [`fmask_gathers`]): this is the word as ONE map for every pixel, so a word whose bytes differ is
+/// `CMASK_FMASK_FILL_UNMODELED` here. An index no source defines is `FMASK_CODE_UNNAMED`; a sample count with no FMASK is `EXTENT_UNPROVEN`.
 pub fn fmask_map(word: u32, samples: u32) -> Result<SampleMap, &'static str> {
     let byte = word & 0xFF;
     let uniform = word == byte * 0x0101_0101;

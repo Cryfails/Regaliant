@@ -917,20 +917,62 @@ fn covcb2m3_fmask_fill_words_every_sample_count() {
             assert!(plane(&s));
             assert_eq!(gathers.len(), 1, "{samples}x {word:#x}");
             let g = &gathers[0];
-            assert_eq!((g.plane, g.map, g.rects.clone()), ("fmask", metaclear::fmask_map(word, samples).unwrap(),
+            assert_eq!((g.plane, g.map, g.step, g.rects.clone()), ("fmask", metaclear::fmask_map(word, samples).unwrap(), 1,
                 vec![metaclear::AreaRect { layer: 0, x: 0, y: 0, w: 128, h: 64 }]), "{samples}x {word:#x}");
             assert!(aux_lines(&s, "fmask").is_empty(), "the line is written when the gather is recorded");
         }
-        // The same maps over half a block: which pixels the bytes are for needs the address equation (the block is the unit): named.
-        let mut s = NativeImages::new();
-        s.meta_filled(GuestRange { base: fmask, len: 0x8000 }, 0);
-        assert!(s.meta_aux_pending(&r, slot, &t).is_empty());
-        let lines = aux_lines(&s, "fmask");
-        assert!(lines.len() == 1 && lines[0].contains(&format!("not cleared ({})", metaclear::name::FILL_PARTIAL)), "{samples}x {lines:?}");
-        // A word of different bytes (2 and 4 samples) and an index no source defines.
+        // The same map over half a block (covcb2m4): the pixels whose elements lie in those bytes, placed by the FMASK's own swizzle pattern, gathered; the pixels of the
+        // other half are not. The two halves together are the whole picture, and the half the picture's pixels are not in is no gather at all.
+        let elem = metaclear::fmask_elem_log2(samples);
+        let area_in = |lo: u32, hi: u32, gs: &[crate::gpu::native_frame::images::planes::SampleGather]| {
+            let mut pixels = std::collections::BTreeSet::new();
+            for g in gs {
+                for r in &g.rects {
+                    for j in 0..r.h {
+                        for i in 0..r.w {
+                            assert!(pixels.insert((r.x + i * g.step, r.y + j * g.step)), "gathered twice");
+                        }
+                    }
+                }
+            }
+            let mut want = std::collections::BTreeSet::new();
+            for y in 0..64u32 {
+                for x in 0..128u32 {
+                    let off = crate::gpu::native_frame::metapattern::fmask_blk_offset(elem, x, y, 0).unwrap();
+                    if (lo..hi).contains(&off) {
+                        want.insert((x, y));
+                    }
+                }
+            }
+            assert_eq!(pixels, want, "{samples}x {lo:#x}..{hi:#x}");
+            want.len()
+        };
+        let mut covered = 0;
+        for (lo, hi) in [(0u32, 0x8000u32), (0x8000, 0x10000)] {
+            let mut s = NativeImages::new();
+            s.meta_filled(GuestRange { base: fmask + lo as u64, len: (hi - lo) as u64 }, 0);
+            let gathers = s.meta_aux_pending(&r, slot, &t);
+            assert!(plane(&s));
+            covered += area_in(lo, hi, &gathers);
+            let lines = aux_lines(&s, "fmask");
+            assert!(lines.is_empty() == !gathers.is_empty() && lines.iter().all(|l| l.contains("unchanged (no pixel of the picture)")), "{samples}x {lines:?}");
+        }
+        assert_eq!(covered, 128 * 64, "{samples}x");
+        // A word of different bytes (2 and 4 samples): each byte is the map of the pixels it lies on, a gather for each lane that is no identity; an index no source defines.
+        if samples != 8 {
+            let word = if samples == 2 { 0x0300_0102u32 } else { 0xFF00_1BE4 };
+            let mut s = NativeImages::new();
+            s.meta_filled(GuestRange { base: fmask, len: 0x10000 }, word);
+            let gathers = s.meta_aux_pending(&r, slot, &t);
+            assert!(plane(&s) && aux_lines(&s, "fmask").is_empty());
+            assert_eq!(gathers.len(), 3, "{samples}x lanes 1, 2 and 3 are no identity");
+            assert!(gathers.iter().all(|g| g.step == 2 && g.plane == "fmask"));
+            // Each lane is every second pixel of every second row of the picture: 64 columns, 32 rows.
+            assert!(gathers.iter().all(|g| g.rects == vec![metaclear::AreaRect { layer: 0, x: (g.rects[0].x), y: g.rects[0].y, w: 64, h: 32 }] && g.rects[0].x < 2 && g.rects[0].y < 2));
+        }
         let bad: &[(u32, &str)] = match samples {
-            2 => &[(0x0202_0200, metaclear::name::CMASK_FMASK_FILL_UNMODELED), (0x0404_0404, metaclear::name::FMASK_CODE_UNNAMED)],
-            4 => &[(0xE4E4_E4E5, metaclear::name::CMASK_FMASK_FILL_UNMODELED)],
+            2 => &[(0x0404_0404, metaclear::name::FMASK_CODE_UNNAMED), (0x0202_0204, metaclear::name::FMASK_CODE_UNNAMED)],
+            4 => &[],
             _ => &[(0x7654_3218, metaclear::name::FMASK_CODE_UNNAMED)],
         };
         for &(word, why) in bad {
@@ -941,14 +983,15 @@ fn covcb2m3_fmask_fill_words_every_sample_count() {
             let lines = aux_lines(&s, "fmask");
             assert!(lines.len() == 1 && lines[0].contains(&format!("not cleared ({why})")), "{samples}x {word:#x} {lines:?}");
         }
-        // Two pieces: the first half identity, the second half a clear to sample 0: one line for the identity, and the second half is part of a block: named.
+        // Two pieces: the first half identity, the second half a clear to sample 0: one line for the identity, and the second half's pixels gathered.
         let mut s = NativeImages::new();
         s.meta_filled(GuestRange { base: fmask, len: 0x8000 }, identity);
         s.meta_filled(GuestRange { base: fmask + 0x8000, len: 0x8000 }, 0);
-        assert!(s.meta_aux_pending(&r, slot, &t).is_empty());
+        let gathers = s.meta_aux_pending(&r, slot, &t);
         assert!(plane(&s));
+        area_in(0x8000, 0x10000, &gathers);
         let lines = aux_lines(&s, "fmask");
-        assert!(lines.len() == 2 && lines[0].contains("unchanged") && lines[1].contains(metaclear::name::FILL_PARTIAL), "{lines:?}");
+        assert!(lines.len() == 1 && lines[0].contains("unchanged (identity map)"), "{lines:?}");
         // Nothing pending, or a fill past the plane: nothing is written.
         let mut s = NativeImages::new();
         s.meta_aux_pending(&r, slot, &t);

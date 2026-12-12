@@ -1109,7 +1109,8 @@ mod tests {
             let mut audit = crate::seal_audit::replay::Frame::new(crate::seal_audit::replay::registry().unwrap(), &[]);
             scope.translation_selections.feed_replay(&mut audit, &mut collected);
             assert_eq!(collected.matches("seal_runtime_gap=lowering_receipts_absent").count(), missing.len(), "{collected}");
-            assert!(!collected.contains("seal_event="), "stored projections are separate: {collected}");
+            // The receipt-lookup decisions are the only catalogue events here (fixm6t feeds them under the row's own provider); stored projections are separate.
+            assert!(collected.lines().filter(|l| l.starts_with("seal_event=")).all(|l| l.contains("receipt_selection.rs::lookup")), "stored projections are separate: {collected}");
             for stage in missing {
                 assert!(report.contains(&format!("stage={stage} refusal=lowering_receipts_absent")), "{report}");
                 assert!(collected.contains(&format!("stage={stage}")), "{collected}");

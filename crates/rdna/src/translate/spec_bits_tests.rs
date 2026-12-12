@@ -178,7 +178,7 @@ fn every_flag_and_every_trailing_word_set_at_once_round_trip_in_one_order() {
         }
     }
     assert_eq!(mask_of(&on.to_words()), (1u64 << FLAGS.len()) - 1);
-    assert_eq!(FLAGS.len(), 39, "bits 0..=38");
+    assert_eq!(FLAGS.len(), 40, "bits 0..=39");
     let all = with_tail(&on, 127);
     let words = all.to_words();
     assert_eq!(Spec::from_words(&words).as_ref(), Some(&all), "{words}");

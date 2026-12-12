@@ -502,7 +502,7 @@ fn cs_a_dispatch_with_an_image_binding_refuses_as_unproven_contents_before_any_b
 #[test]
 fn cs_unknown_initiator_bits_and_registers_that_differ_from_the_header_refuse_by_name() {
     let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
-    let bits = (1 << 14) | (1 << 9);
+    let bits = (1 << 8) | (1 << 9);
     assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], bits | INITIATOR_W32), PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, bits));
     // NUM_THREAD high half set: partial groups.
     let mut r = regs();
@@ -623,8 +623,8 @@ fn cs_a_dispatch_with_compute_shader_en_clear_launches_nothing_and_with_it_set_r
     assert!(c.recorded.lock().is_empty());
     assert!(c.mem.lock().writes.is_empty());
     // An undefined bit is named before the enable (the bits are the detail).
-    d.initiator = 1 << 14;
-    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 14));
+    d.initiator = 1 << 8;
+    assert_eq!(c.consumer.dispatch(&at(), &d, PROG, &regs()), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 8));
     // Where it must change nothing: the initiators of the saved frames, 0x41 and 0x61 and the indirect 0x41.
     for init in [0x41, 0x61, 0x41 | INITIATOR_W32] {
         d.initiator = init;
@@ -632,7 +632,7 @@ fn cs_a_dispatch_with_compute_shader_en_clear_launches_nothing_and_with_it_set_r
     }
     assert_eq!(c.recorded.lock().len(), 3);
     assert_eq!(initiator_refusal(0x41), None);
-    assert!(shader_en_clear_noop(0) && shader_en_clear_noop(INITIATOR_W32) && !shader_en_clear_noop(1) && !shader_en_clear_noop(1 << 14) && shader_en_clear_noop(INITIATOR_TUNNEL_ENABLE));
+    assert!(shader_en_clear_noop(0) && shader_en_clear_noop(INITIATOR_W32) && !shader_en_clear_noop(1) && !shader_en_clear_noop(1 << 8) && shader_en_clear_noop(INITIATOR_TUNNEL_ENABLE));
 }
 
 #[test]
@@ -3215,8 +3215,8 @@ pub(super) mod seam_consumer {
         assert!(t.gpu.lock().runs.is_empty() && t.holes.0.is_empty());
         assert_eq!(t.images.launch_notes, vec![crate::gpu::native_frame::images::name::COMPUTE_SHADER_EN_CLEAR_NOOP; 3]);
         // An unknown bit is refused first, even with the enable clear.
-        d.initiator = 1 << 14;
-        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 14));
+        d.initiator = 1 << 8;
+        assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 8));
         // Must change nothing: the enable set runs.
         assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41), p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs.len(), 1);
@@ -3234,7 +3234,7 @@ pub(super) mod seam_consumer {
         assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
         assert_eq!(t.gpu.lock().runs[0].1, Launch::Direct([4, 3, 1]));
         // RESTORE stays an unknown bit (no source defines what it does).
-        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41 | 1 << 14), p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 14));
+        assert_eq!(t.dispatch(&direct_packet([4, 3, 1], 0x41 | 1 << 8), p, &regs_for(READER_AT, TABLE)), Verdict::SkipDetail(refusal::INITIATOR_BITS_UNKNOWN, 1 << 8));
         assert_eq!(t.gpu.lock().runs.len(), 1);
     }
 

@@ -25,6 +25,7 @@ pub(in crate::gpu::native_frame) fn seal_reserved_bit_fixtures() -> rdna::seal::
     reserved_bits::seal_fixtures()
 }
 mod stencil_export;
+mod depth_block;
 
 pub const MAX_COLOR: usize = 8;
 
@@ -98,7 +99,7 @@ pub mod refusal {
     pub const DB_SHADER_ORDER_UNMODELED: &str = "db_shader_order_unmodeled";
     pub const PS_OVERLAP_ORDER_UNOFFERED: &str = "ps_overlap_order_unoffered";
     pub const POPS_OVERLAP_SAMPLES_RESERVED: &str = "pops_overlap_samples_reserved";
-    /// DB_SHADER_CONTROL.PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23).
+    /// DB_SHADER_CONTROL.PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23) with a pixel program that receives the coverage input (SAMPLE_COVERAGE, bit 14 of SPI_PS_INPUT_ENA or ADDR).
     pub const POST_DEPTH_COVERAGE_UNSUPPORTED: &str = "post_depth_coverage_unsupported";
     /// CB_COLORn_INFO.BLEND_OPT_DONT_RD_DST (22:20) or BLEND_OPT_DISCARD_PIXEL (25:23) with a value of 2 to 7 on a written slot: the
     /// `BlendOpt` enum (`FORCE_OPT_ENABLE_IF_SRC_A_0` ...) forces the destination read or the pixel to be skipped for a source value; 0
@@ -124,8 +125,19 @@ pub mod refusal {
     /// CB_COLORn_INFO.ROUND_MODE (bit 18) is not the AMD driver rule for the slot's format (0 for UNORM, SNORM and SRGB, 1 otherwise): the
     /// draw is made with the card's own per-format conversion. A named hole, not a refusal.
     pub const ROUND_MODE_OFF: &str = "round_mode_off_format_rule";
-    /// DB_RENDER_OVERRIDE.FORCE_COLOR_KILL (bit 10) or DB_RENDER_OVERRIDE2.DISABLE_COLOR_ON_VALIDATION (bit 7) with a colour slot written.
+    /// DB_RENDER_OVERRIDE2.DISABLE_COLOR_ON_VALIDATION (bit 7) with a colour slot written ("validation" is defined by no source), or
+    /// DB_RENDER_OVERRIDE.FORCE_COLOR_KILL (bit 10) / the depth-result colour kill (`depth_block::color_killed`) that removes the only consumer of a
+    /// pixel program that EXEC_ON_NOOP clear would otherwise turn off: whether the depth block turns the pixel stage off for a killed colour has no source.
     pub const TARGET_COLOR_KILL_UNMODELED: &str = "target_color_kill_unmodeled";
+    /// DB_DFSM_CONTROL.PUNCHOUT_MODE FORCE_ON (1) or RESERVED (3) on a draw whose pixel stage runs: a forced punch-out removes pixel-stage launches by a
+    /// rule no source gives (AUTO and FORCE_OFF, what RADV writes, launch for every fragment the tests pass).
+    pub const DFSM_PUNCHOUT_FORCED: &str = "dfsm_punchout_forced";
+    /// DB_RENDER_OVERRIDE FORCE_HIZ_ENABLE, FORCE_HIS_ENABLE0, FORCE_HIS_ENABLE1 or FORCE_FULL_Z_RANGE with the value FORCE_RESERVED (3), or a forced
+    /// hierarchical depth (stencil) test (FORCE_ENABLE) beside a pixel program that exports the depth (the stencil value), with a plane bound.
+    pub const DB_HIER_FORCE_UNMODELED: &str = "db_hier_force_unmodeled";
+    /// DB_RENDER_OVERRIDE2.SEPARATE_HIZS_FUNC_ENABLE with a hierarchical compare function (HIZ_ZFUNC, HIS_SFUNC_FF, HIS_SFUNC_BF) that is not the draw's own
+    /// (ZFUNC, STENCILFUNC, STENCILFUNC_BF) for a test that runs, with a plane bound.
+    pub const DB_HIER_FUNC_SEPARATE: &str = "db_hier_func_separate";
     /// DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT value 3, EXPORT_RESERVED (0, 1 and 2 are the promises `ConservativeZExport` names).
     pub const CONSERVATIVE_Z_EXPORT_RESERVED: &str = "conservative_z_export_reserved";
     /// DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE (bit 11) with DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE (bit 0) set: alpha to mask is enabled and
@@ -161,8 +173,16 @@ pub struct ColorSelect {
 }
 
 impl ColorSelect {
+    /// A killed colour (`depth_block::color_killed`: DB_RENDER_OVERRIDE.FORCE_COLOR_KILL, or the depth-result bits of DB_DEPTH_CONTROL that write no colour
+    /// on any outcome) is every write mask 0, the same path a zero CB_TARGET_MASK nibble takes: no slot is drawn to. Two register reads a draw; the
+    /// depth facts only when DB_DEPTH_CONTROL bit 31 is set with bit 30 clear.
     pub fn of(regs: &Regs, mrt_mask: u32) -> ColorSelect {
-        ColorSelect { write_masks: ctx(regs, 0x28238) & ctx(regs, 0x2823C), col_format: ctx(regs, 0x28714), mrt_mask }
+        let killed = depth_block::color_killed(ctx(regs, 0x28800), ctx(regs, 0x2800C), || {
+            let facts = ds_facts_of(regs);
+            facts.z_test || facts.s_test
+        });
+        let write_masks = if killed { 0 } else { ctx(regs, 0x28238) & ctx(regs, 0x2823C) };
+        ColorSelect { write_masks, col_format: ctx(regs, 0x28714), mrt_mask }
     }
 
     #[inline]
@@ -544,7 +564,9 @@ fn admit_pops_samples<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::se
 
 #[inline]
 fn pops_exec_supported<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, shader: u32) -> bool {
-    if shader & (1 << 17) == 0 {
+    // EXEC_IF_OVERLAPPED (bit 17) is a field of the ordered pixel shader (bit 16): AMD's term for the overlap is the ordered shader's (RDNA 2 ISA 3.12.2), so
+    // with bit 16 clear no ordering acts and the program runs for every fragment that passes the tests, as Vulkan runs it. Both set: no source for the ordered form.
+    if shader & (3 << 16) != 3 << 16 {
         rdna::decide!(P, evaluation, "draw.pops.execution.accept", true)
     } else {
         rdna::decide!(P, evaluation, "draw.pops.execution.refuse", false)
@@ -724,7 +746,7 @@ fn pixel_invocation_predicate<P: rdna::seal::EvaluationPolicy>(
     if shader & (1 << 10) != 0 || color_written || shader & 7 != 0 {
         return rdna::decide!(P, evaluation, "draw.stage.pixel_invocation.consumer", true);
     }
-    let changes_write = shader & 0x1C0 != 0 || alpha_to_mask & 1 != 0;
+    let changes_write = shader & 0x1C0 != 0 || super::drawstate::alpha_to_mask_on(alpha_to_mask, shader);
     if (facts.z_write || facts.s_write) && changes_write {
         rdna::decide!(P, evaluation, "draw.stage.pixel_invocation.changes_write", true)
     } else {
@@ -769,7 +791,7 @@ fn ps_draw_predicate<P: rdna::seal::EvaluationPolicy>(
             Err(refusal::PIXEL_WRITES_MEMORY_UNKNOWN));
     };
     let order = ps_order(shader, writes_memory, early_and_late);
-    let early_alpha_to_mask = order == PsOrder::EarlyOnly && (facts.z_write || facts.s_write) && alpha_to_mask & 1 != 0;
+    let early_alpha_to_mask = order == PsOrder::EarlyOnly && (facts.z_write || facts.s_write) && super::drawstate::alpha_to_mask_on(alpha_to_mask, shader);
     rdna::decide!(P, evaluation, "draw.state.pixel_execution.invoked",
         Ok(PsDraw { no_stage: false, order, early_alpha_to_mask }))
 }
@@ -794,11 +816,20 @@ pub(in crate::gpu) fn ds_facts_of(regs: &Regs) -> DsFacts {
 /// CB_COLOR_CONTROL, SX_PS_DOWNCONVERT, CB_COVERAGE_OUT_CONTROL, DB_DEPTH_CONTROL, DB_SHADER_CONTROL, DB_VRS_OVERRIDE_CNTL and, with a
 /// plane bound, DB_Z_INFO, DB_STENCIL_INFO and DB_HTILE_SURFACE. `colors` are the written slots, `facts` the depth decision.
 #[inline]
-fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: u32) -> Result<(), &'static str> {
-    draw_fields_into(regs, colors, facts, Some(log2), Err)
+fn draw_fields(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: u32, kill_removed: bool) -> Result<(), &'static str> {
+    draw_fields_into(regs, colors, facts, Some(log2), kill_removed, Err)
 }
 
-fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: Option<u32>, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
+/// Whether a killed colour (`depth_block::color_killed`) removed a slot the draw's registers and program would have written: the kill is in force and the
+/// unkilled select (CB_TARGET_MASK and CB_SHADER_MASK, SPI_SHADER_COL_FORMAT, the program's exports) picks a slot. Only the draws with a kill pay for it.
+fn kill_removed_slot(regs: &Regs, sel: ColorSelect, facts: &DsFacts) -> bool {
+    depth_block::color_killed(ctx(regs, 0x28800), ctx(regs, 0x2800C), || facts.z_test || facts.s_test) && {
+        let unkilled = ColorSelect { write_masks: ctx(regs, 0x28238) & ctx(regs, 0x2823C), ..sel };
+        (0..MAX_COLOR).any(|i| unkilled.mask(i) != 0)
+    }
+}
+
+fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], facts: &DsFacts, log2: Option<u32>, kill_removed: bool, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
     let any_color = colors.iter().any(Option::is_some);
     if any_color {
         if ctx(regs, 0x28808) & (1 << 3) != 0 {
@@ -816,14 +847,19 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
         // that fails a test writes no colour and ENABLE_COLOR_WRITES_ON_DEPTH_FAIL (bit 30) has no form; the same holds for
         // DISABLE_COLOR_WRITES_ON_DEPTH_PASS (bit 31) turning a passed fragment's colour write off. Field names and bits: Mesa
         // `gfx103.json` type DB_DEPTH_CONTROL.
-        if (facts.z_test || facts.s_test) && ctx(regs, 0x28800) >> 30 != 0 {
+        // Bit 31 alone (no colour on a pass, none on a fail) is a killed colour (`ColorSelect::of`), so no slot is written here; bit 30 is the refusal.
+        if depth_block::color_on_fail(ctx(regs, 0x28800), facts.z_test || facts.s_test) {
             refuse(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED)?;
         }
     }
     let shader = ctx(regs, 0x2880C);
     // Check register encodings here. Draw admission checks the device offer.
     if let Err(name) = pops_request(shader) { refuse(name)?; }
-    if shader & (1 << 23) != 0 {
+    // PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23) changes the one value a pixel program can see of it: the coverage input (SAMPLE_COVERAGE, bit 14 of
+    // SPI_PS_INPUT_ENA and SPI_PS_INPUT_ADDR, the delivery the translation reads). RADV writes it from the SPIR-V PostDepthCoverage mode (`radv_shader_graphics.c`),
+    // the input's coverage taken after the early depth test. A program that does not receive the coverage has nothing the bit changes: handled for both values;
+    // one that does needs PostDepthCoverage (VK_EXT_post_depth_coverage) in a translated form this draw state does not give: refused.
+    if shader & (1 << 23) != 0 && (ctx(regs, 0x286CC) | ctx(regs, 0x286D0)) & (1 << 14) != 0 {
         refuse(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED)?;
     }
     // Rows of round R6b. DB_SHADER_CONTROL (Mesa `gfx103.json`):
@@ -838,13 +874,22 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
     if (shader >> 13) & 3 == 3 {
         refuse(refusal::CONSERVATIVE_Z_EXPORT_RESERVED)?;
     }
-    // Alpha to mask enabled (DB_ALPHA_TO_MASK bit 0) and disabled for the shader: the native alpha to coverage reads the enable alone.
-    // With the enable clear the disable bit has nothing to switch off.
-    if shader & (1 << 11) != 0 && ctx(regs, 0x28B70) & 1 != 0 {
-        refuse(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE)?;
-    }
-    if any_color && (over & (1 << 10) != 0 || over2 & (1 << 7) != 0) {
+    // ALPHA_TO_MASK_DISABLE (bit 11) is no refusal: with or without the enable it is "no alpha to mask", `drawstate::alpha_to_mask_on`.
+    // A killed colour (FORCE_COLOR_KILL, DB_DEPTH_CONTROL bit 31 alone) writes no slot (`ColorSelect::of`). It is exact unless the kill removed the only consumer of
+    // the pixel program (the registers could select a slot, no other consumer is left): whether the depth block then turns the pixel stage off has no source.
+    let dctl = ctx(regs, 0x28800);
+    let killed = depth_block::color_killed(dctl, over, || facts.z_test || facts.s_test);
+    let alpha_to_mask = ctx(regs, 0x28B70);
+    let invoked = |color: bool| admit_pixel_invocation(&mut rdna::seal::Evaluation::off(), shader, alpha_to_mask, facts, color);
+    if kill_removed && !any_color && !invoked(false) && invoked(true) {
         refuse(refusal::TARGET_COLOR_KILL_UNMODELED)?;
+    }
+    if any_color && over2 & (1 << 7) != 0 {
+        refuse(refusal::TARGET_COLOR_KILL_UNMODELED)?;
+    }
+    // DB_DFSM_CONTROL.PUNCHOUT_MODE FORCE_ON and RESERVED on a pixel stage that runs.
+    if depth_block::dfsm_punchout_forced(ctx(regs, 0x28038)) && invoked(any_color || killed) {
+        refuse(refusal::DFSM_PUNCHOUT_FORCED)?;
     }
     // DB_EQAA (0x28804): the one-sample rule admits the intersection hint with the EQAA fields clear.
     // The multisampled draw's settings are checked by `msaa::decide`.
@@ -864,6 +909,9 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
         }
         if (z_bound && zinfo & (1 << 12) != 0) || (s_bound && sinfo & (1 << 12) != 0) {
             refuse(refusal::TARGET_PARTIALLY_RESIDENT)?;
+        }
+        if let Some(name) = depth_block::hier_refusal(over, over2, shader, dctl, facts.z_test, facts.s_test) {
+            refuse(name)?;
         }
         if ctx(regs, 0x28ABC) & (3 << 19) != 0 {
             refuse(refusal::VRS_UNSUPPORTED)?;
@@ -1382,7 +1430,7 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
     let log2 = super::msaa::log2_samples(regs)?;
     let colors = colors_of(regs, sel, log2)?;
     let (depth, facts) = depth_of(regs, modes)?;
-    draw_fields(regs, &colors, &facts, log2)?;
+    draw_fields(regs, &colors, &facts, log2, kill_removed_slot(regs, sel, &facts))?;
     reserved_bits::check(regs, &colors, depth.as_ref())?;
     let zinfo = ctx(regs, 0x28040);
     let raster = super::msaa::decide(regs, log2, depth.is_some(), if zinfo & 3 != 0 { (zinfo >> 2) & 3 } else { 0 })?;
@@ -1406,14 +1454,16 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
             // attachment it has nothing to apply and the word is read as it was. The copies (2, 3, 7, 11:8) and PS_INVOKE_DISABLE (13)
             // have no such source and refuse. With no plane bound every bit of 12:0 acts on no surface and PS_INVOKE_DISABLE is a
             // rasterizer discard (`targetstate`); a bit above 13 has no field and refuses.
-            db_control(ctx(regs, 0x28000), super::targetstate::plane_bound(regs), 0x1070 | super::targetstate::PS_INVOKE_DISABLE, refusal::DB_RENDER_CONTROL_UNSUPPORTED)?;
+            let db = ctx(regs, 0x28000);
+            db_control(db, super::targetstate::plane_bound(regs), depth_block::render_control_allowed(db, 0x1070 | super::targetstate::PS_INVOKE_DISABLE), refusal::DB_RENDER_CONTROL_UNSUPPORTED)?;
         }
         // (An instance with no attachment has the rasterizer's sample count: `raster.samples`.)
         None => {
             // DB_RENDER_CONTROL (0x28000) with a plane bound: only bits 4 to 6 (RESUMMARIZE_ENABLE, STENCIL_COMPRESS_DISABLE,
             // DEPTH_COMPRESS_DISABLE) are left out of the clears, copies and DECOMPRESS_ENABLE (the set `inert_regs` calls effects, AMD
             // field names, gc_10_1_0_sh_mask.h). With no plane bound `targetstate`'s rule.
-            db_control(ctx(regs, 0x28000), super::targetstate::plane_bound(regs), 0x70 | super::targetstate::PS_INVOKE_DISABLE, refusal::ATTACHLESS_DB_RENDER_CONTROL)?;
+            let db = ctx(regs, 0x28000);
+            db_control(db, super::targetstate::plane_bound(regs), depth_block::render_control_allowed(db, 0x1070 | super::targetstate::PS_INVOKE_DISABLE), refusal::ATTACHLESS_DB_RENDER_CONTROL)?;
             t.attachless = Some(attachless_area(regs));
         }
     }
@@ -1433,19 +1483,19 @@ pub(super) fn what_if_pops(regs: &Regs, mode: Option<u32>, offer: impl Fn() -> b
         let supported = admit_pops_execution(&mut rdna::seal::Evaluation::off(), word);
         visit.check(POPS_EXEC, 0, DrawOutcome::Exact(supported), Some(u64::from(word)));
     } else {
-        // EXEC_IF_OVERLAPPED is a single bit.
-        let mut probe = |word, class| {
-            if let Some(mut evaluation) = visit.pops_field_evaluation(POPS_EXEC, class) {
+        // EXEC_IF_OVERLAPPED (bit 17) refuses only with PRIMITIVE_ORDERED_PIXEL_SHADER (bit 16): the four encodings of the two bits, indexed by (bit 17, bit 16).
+        let cases = ["exec_bit_clear", "exec_ordered_only", "exec_overlap_only", "exec_bit_set"];
+        let mut pass_bits = 0;
+        for (index, case) in cases.into_iter().enumerate() {
+            let word = (index as u32) << 16;
+            let pass = if let Some(mut evaluation) = visit.pops_field_evaluation(POPS_EXEC, case) {
                 admit_pops_execution(&mut evaluation, word)
             } else {
                 admit_pops_execution(&mut rdna::seal::Evaluation::off(), word)
-            }
-        };
-        let supported = probe(0, "exec_bit_clear");
-        let refused = !probe(1 << 17, "exec_bit_set");
-        let outcome = if supported && refused { DrawOutcome::MaskEqual { mask: 1 << 17, expected: 0 } }
-            else { DrawOutcome::Unresolved("pops_execution_partition_disagrees_with_native_predicate") };
-        visit.check(POPS_EXEC, 0, outcome, None);
+            };
+            if pass { pass_bits |= 1 << index; }
+        }
+        visit.check(POPS_EXEC, 0, DrawOutcome::Finite { encodings: 4, pass_bits }, None);
     }
     let ordered = |visit: &mut DrawVisit<'_>| {
         let samples = word.map(|word| (word >> 20) & 7);
@@ -1496,7 +1546,7 @@ pub(in crate::gpu::native_frame) fn seal_pops_fixtures() -> rdna::seal::WitnessB
         assert_eq!(PopsRequest::Required.resolve_with::<true>(|| offered, Some(&mut visit)), expected);
     }
     let batch = scope.take_sealed();
-    assert_eq!(batch.events().count(), 12);
+    assert_eq!(batch.events().count(), 14);
     batch
 }
 
@@ -1872,7 +1922,8 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
             None
         }
     };
-    let _ = draw_fields_into(regs, &colors, &facts, log2, |name| {
+    let kill_removed = select.is_some_and(|sel| kill_removed_slot(regs, sel, &facts));
+    let _ = draw_fields_into(regs, &colors, &facts, log2, kill_removed, |name| {
         stop.refuse(evidence, name, None);
         Ok(())
     });
@@ -2102,6 +2153,7 @@ pub(in crate::gpu) enum Disp {
 pub(in crate::gpu) enum Why {
     CacheControl, Reserved, Occlusion, DepthAccel, HtileEncoding, DccMetadata, MetaAbsent, PrtGated, VrsGated, CoverageGated, ShaderZOrderHint,
     DownconvertGated, SxOptDisable, Dfsm, DualQuad, SResults, Preload, PopsGated, MsaaGated, ResourceLevel, Legacy, FetchSize,
+    CopyParams, HtileState, CentroidMode,
 }
 
 impl Why {
@@ -2120,7 +2172,10 @@ impl Why {
             Why::ShaderZOrderHint => "DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER: a scheduling hint PAL sets whenever Z_ORDER is RE_Z (RE_Z takes the late order, `ps_order`), so it names no order of its own and no Vulkan state has a form for it",
             Why::DownconvertGated => "switches the export format mapping of a slot that has an export conversion: every conversion but 0 (NO_CONVERSION) is refused (`sx_downconvert_unsupported`)",
             Why::SxOptDisable => "turns an export-unit blend optimization off: the optimization only removes work, and its non-zero settings are refused (`sx_blend_opt_unmodeled`)",
-            Why::Dfsm => "the deferred-shading punch-out mode and its overflow and drain behaviour (AUTO, FORCE_ON, FORCE_OFF): a culling accelerator of the depth block, and the drain bit is the workaround of a hardware bug of the console's own primitive ordering (Mesa `has_pops_missed_overlap_bug`), which Vulkan's interlock does not need",
+            Why::Dfsm => "the deferred-shading bin overflow and the drain bit of the depth block's culling accelerator (the punch-out mode is its own refusal, `dfsm_punchout_forced`): the drain bit is the workaround of a hardware bug of the console's own primitive ordering (Mesa `has_pops_missed_overlap_bug`), which Vulkan's interlock does not need",
+            Why::CopyParams => "the centroid and sample a depth or stencil copy reads (DB_RENDER_CONTROL.COPY_CENTROID, COPY_SAMPLE): read only by a copy, and DEPTH_COPY and STENCIL_COPY with a plane bound are refused (`db_render_control_unsupported`), so with both copy bits clear the parameters name nothing",
+            Why::HtileState => "the state or use of the depth plane's HTILE, tile summaries or compression (valid, dirty, preserve, decompress, express clear, SMEM clear): a native plane keeps no HTILE (the image rule `target_htile`), so its tile state is always \"valid and decompressed\" and the tests give the same fragments",
+            Why::CentroidMode => "which sample the centroid of a multisampled pixel is computed at: a single-sample pixel has one centroid, and where the centroid of several samples lies is the card's own sample pattern, how the PC does it (owner G251 and G268: the sample pattern is the PC card's, not imitated); the Vulkan section is Rasterization, Interpolation (not in the local spec copy)",
             Why::DualQuad => "whether the pixel stage launches a pair of quads: a scheduling choice, not a value",
             Why::SResults => "a parameter of the stencil-results compare, active only with its ENABLE bit, which is refused (`db_sresults_compare_unmodeled`)",
             Why::Preload => "the region the depth block preloads into its cache: a cache preload hint, not a value",
@@ -2156,6 +2211,9 @@ impl Why {
             Why::ResourceLevel => "RDNA2 ISA Table 45 (bit \"Resource level, Set to 1\"), PAL gfx9Device.cpp and Mesa ac_gpu_info.c as cited in images/tsharp.rs; Mesa gfx103.json CB_COLOR0_ATTRIB3.RESOURCE_LEVEL; the saves write 1 on every written slot of every draw",
             Why::Legacy => "Mesa gfx103.json CB_COLOR0_ATTRIB.TILE_MODE_INDEX beside CB_COLOR0_ATTRIB3.COLOR_SW_MODE",
             Why::FetchSize => "Mesa gfx103.json CB_COLOR0_ATTRIB.LIMIT_COLOR_FETCH_TO_256B_MAX",
+            Why::CopyParams => "Mesa gfx103.json DB_RENDER_CONTROL.COPY_CENTROID and COPY_SAMPLE beside DEPTH_COPY and STENCIL_COPY; `decode`'s DB_RENDER_CONTROL_UNSUPPORTED gate",
+            Why::HtileState => "Mesa gfx103.json types DB_RENDER_CONTROL (DECOMPRESS_ENABLE), DB_RENDER_OVERRIDE (FORCE_Z_DIRTY, FORCE_STENCIL_DIRTY, FORCE_Z_VALID, FORCE_STENCIL_VALID, PRESERVE_COMPRESSION) and DB_RENDER_OVERRIDE2 (DISABLE_ZMASK_EXPCLEAR_OPTIMIZATION, DISABLE_SMEM_EXPCLEAR_OPTIMIZATION, DECOMPRESS_Z_ON_FLUSH, DISABLE_REG_SNOOP, PRESERVE_ZRANGE, PRESERVE_SRESULTS, DISABLE_FAST_PASS); radeonsi si_blit_decompress_zs_planes_in_place and RADV radv_expand_depth_stencil; the image rule's target_htile hole (images.rs)",
+            Why::CentroidMode => "Mesa gfx103.json DB_RENDER_OVERRIDE2.CENTROID_COMPUTATION_MODE; the native sample rule of `msaa.rs`",
         }
     }
 }
@@ -2177,9 +2235,9 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0003", reg: "DB_RENDER_CONTROL", name: "STENCIL_CLEAR_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::DEPTH_CLEAR_UNSUPPORTED) },
     Field { id: "ctx-0004", reg: "DB_RENDER_CONTROL", name: "DEPTH_COPY", addr: 0x28000, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
     Field { id: "ctx-0005", reg: "DB_RENDER_CONTROL", name: "STENCIL_COPY", addr: 0x28000, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
-    Field { id: "ctx-0009", reg: "DB_RENDER_CONTROL", name: "COPY_CENTROID", addr: 0x28000, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
-    Field { id: "ctx-0010", reg: "DB_RENDER_CONTROL", name: "COPY_SAMPLE", addr: 0x28000, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
-    Field { id: "ctx-0011", reg: "DB_RENDER_CONTROL", name: "DECOMPRESS_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::ATTACHLESS_DB_RENDER_CONTROL) },
+    Field { id: "ctx-0009", reg: "DB_RENDER_CONTROL", name: "COPY_CENTROID", addr: 0x28000, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Inert(Why::CopyParams) },
+    Field { id: "ctx-0010", reg: "DB_RENDER_CONTROL", name: "COPY_SAMPLE", addr: 0x28000, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Inert(Why::CopyParams) },
+    Field { id: "ctx-0011", reg: "DB_RENDER_CONTROL", name: "DECOMPRESS_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::HtileState) },
     Field { id: "ctx-0012", reg: "DB_RENDER_CONTROL", name: "PS_INVOKE_DISABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Applied("draw.rs state_of_faces (no plane bound: rasterizerDiscardEnable) and StagePair::drop_uninvoked_pixel (a plane bound: no fragment shader object, depth and stencil only); targetstate::ps_invoke_disabled, ps_depth_only") },
     Field { id: "ctx-0013", reg: "DB_COUNT_CONTROL", name: "ZPASS_INCREMENT_DISABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Occlusion) },
     Field { id: "ctx-0014", reg: "DB_COUNT_CONTROL", name: "PERFECT_ZPASS_COUNTS", addr: 0x28004, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::Occlusion) },
@@ -2192,47 +2250,47 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0021", reg: "DB_COUNT_CONTROL", name: "DBFAIL_ENABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 20, hi: 23, disp: Disp::Inert(Why::Occlusion) },
     Field { id: "ctx-0022", reg: "DB_COUNT_CONTROL", name: "SLICE_EVEN_ENABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 24, hi: 27, disp: Disp::Inert(Why::Occlusion) },
     Field { id: "ctx-0023", reg: "DB_COUNT_CONTROL", name: "SLICE_ODD_ENABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Inert(Why::Occlusion) },
-    Field { id: "ctx-0031", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIZ_ENABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0032", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIS_ENABLE0", addr: 0x2800C, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0033", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIS_ENABLE1", addr: 0x2800C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0031", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIZ_ENABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Refused(refusal::DB_HIER_FORCE_UNMODELED) },
+    Field { id: "ctx-0032", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIS_ENABLE0", addr: 0x2800C, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Refused(refusal::DB_HIER_FORCE_UNMODELED) },
+    Field { id: "ctx-0033", reg: "DB_RENDER_OVERRIDE", name: "FORCE_HIS_ENABLE1", addr: 0x2800C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Refused(refusal::DB_HIER_FORCE_UNMODELED) },
     Field { id: "ctx-0034", reg: "DB_RENDER_OVERRIDE", name: "FORCE_SHADER_Z_ORDER", addr: 0x2800C, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Inert(Why::ShaderZOrderHint) },
     Field { id: "ctx-0035", reg: "DB_RENDER_OVERRIDE", name: "FAST_Z_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0036", reg: "DB_RENDER_OVERRIDE", name: "FAST_STENCIL_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0037", reg: "DB_RENDER_OVERRIDE", name: "NOOP_CULL_DISABLE", addr: 0x2800C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0038", reg: "DB_RENDER_OVERRIDE", name: "FORCE_COLOR_KILL", addr: 0x2800C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Refused(refusal::TARGET_COLOR_KILL_UNMODELED) },
+    Field { id: "ctx-0038", reg: "DB_RENDER_OVERRIDE", name: "FORCE_COLOR_KILL", addr: 0x2800C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Applied("targets.rs ColorSelect::of with depth_block::color_killed (every slot's write mask 0, the path a zero CB_TARGET_MASK nibble takes); draw_fields_into refuses only a kill that removes the pixel program's only consumer (target_color_kill_unmodeled)") },
     Field { id: "ctx-0039", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_READ", addr: 0x2800C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0040", reg: "DB_RENDER_OVERRIDE", name: "FORCE_STENCIL_READ", addr: 0x2800C, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0041", reg: "DB_RENDER_OVERRIDE", name: "FORCE_FULL_Z_RANGE", addr: 0x2800C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0041", reg: "DB_RENDER_OVERRIDE", name: "FORCE_FULL_Z_RANGE", addr: 0x2800C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Refused(refusal::DB_HIER_FORCE_UNMODELED) },
     Field { id: "ctx-0042", reg: "DB_RENDER_OVERRIDE", name: "FORCE_QC_SMASK_CONFLICT", addr: 0x2800C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0044", reg: "DB_RENDER_OVERRIDE", name: "IGNORE_SC_ZRANGE", addr: 0x2800C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0045", reg: "DB_RENDER_OVERRIDE", name: "DISABLE_FULLY_COVERED", addr: 0x2800C, count: 1, stride: 0x0, lo: 18, hi: 18, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0046", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_LIMIT_SUMM", addr: 0x2800C, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0047", reg: "DB_RENDER_OVERRIDE", name: "MAX_TILES_IN_DTT", addr: 0x2800C, count: 1, stride: 0x0, lo: 21, hi: 25, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0048", reg: "DB_RENDER_OVERRIDE", name: "DISABLE_TILE_RATE_TILES", addr: 0x2800C, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0049", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_DIRTY", addr: 0x2800C, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0050", reg: "DB_RENDER_OVERRIDE", name: "FORCE_STENCIL_DIRTY", addr: 0x2800C, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0051", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_VALID", addr: 0x2800C, count: 1, stride: 0x0, lo: 29, hi: 29, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0052", reg: "DB_RENDER_OVERRIDE", name: "FORCE_STENCIL_VALID", addr: 0x2800C, count: 1, stride: 0x0, lo: 30, hi: 30, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0053", reg: "DB_RENDER_OVERRIDE", name: "PRESERVE_COMPRESSION", addr: 0x2800C, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0049", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_DIRTY", addr: 0x2800C, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::HtileState) },
+    Field { id: "ctx-0050", reg: "DB_RENDER_OVERRIDE", name: "FORCE_STENCIL_DIRTY", addr: 0x2800C, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Inert(Why::HtileState) },
+    Field { id: "ctx-0051", reg: "DB_RENDER_OVERRIDE", name: "FORCE_Z_VALID", addr: 0x2800C, count: 1, stride: 0x0, lo: 29, hi: 29, disp: Disp::Inert(Why::HtileState) },
+    Field { id: "ctx-0052", reg: "DB_RENDER_OVERRIDE", name: "FORCE_STENCIL_VALID", addr: 0x2800C, count: 1, stride: 0x0, lo: 30, hi: 30, disp: Disp::Inert(Why::HtileState) },
+    Field { id: "ctx-0053", reg: "DB_RENDER_OVERRIDE", name: "PRESERVE_COMPRESSION", addr: 0x2800C, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Inert(Why::HtileState) },
     Field { id: "ctx-0054", reg: "DB_RENDER_OVERRIDE2", name: "PARTIAL_SQUAD_LAUNCH_CONTROL", addr: 0x28010, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Inert(Why::DepthAccel) },
     Field { id: "ctx-0055", reg: "DB_RENDER_OVERRIDE2", name: "PARTIAL_SQUAD_LAUNCH_COUNTDOWN", addr: 0x28010, count: 1, stride: 0x0, lo: 2, hi: 4, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0056", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_ZMASK_EXPCLEAR_OPTIMIZATION", addr: 0x28010, count: 1, stride: 0x0, lo: 5, hi: 5, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0057", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_SMEM_EXPCLEAR_OPTIMIZATION", addr: 0x28010, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0056", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_ZMASK_EXPCLEAR_OPTIMIZATION", addr: 0x28010, count: 1, stride: 0x0, lo: 5, hi: 5, disp: Disp::Inert(Why::HtileState) },
+    Field { id: "ctx-0057", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_SMEM_EXPCLEAR_OPTIMIZATION", addr: 0x28010, count: 1, stride: 0x0, lo: 6, hi: 6, disp: Disp::Inert(Why::HtileState) },
     Field { id: "ctx-0058", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_COLOR_ON_VALIDATION", addr: 0x28010, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Refused(refusal::TARGET_COLOR_KILL_UNMODELED) },
-    Field { id: "ctx-0059", reg: "DB_RENDER_OVERRIDE2", name: "DECOMPRESS_Z_ON_FLUSH", addr: 0x28010, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0060", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_REG_SNOOP", addr: 0x28010, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Inert(Why::DepthAccel) },
+    Field { id: "ctx-0059", reg: "DB_RENDER_OVERRIDE2", name: "DECOMPRESS_Z_ON_FLUSH", addr: 0x28010, count: 1, stride: 0x0, lo: 8, hi: 8, disp: Disp::Inert(Why::HtileState) },
+    Field { id: "ctx-0060", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_REG_SNOOP", addr: 0x28010, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Inert(Why::HtileState) },
     Field { id: "ctx-0061", reg: "DB_RENDER_OVERRIDE2", name: "DEPTH_BOUNDS_HIER_DEPTH_DISABLE", addr: 0x28010, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0062", reg: "DB_RENDER_OVERRIDE2", name: "SEPARATE_HIZS_FUNC_ENABLE", addr: 0x28010, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0063", reg: "DB_RENDER_OVERRIDE2", name: "HIZ_ZFUNC", addr: 0x28010, count: 1, stride: 0x0, lo: 12, hi: 14, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0064", reg: "DB_RENDER_OVERRIDE2", name: "HIS_SFUNC_FF", addr: 0x28010, count: 1, stride: 0x0, lo: 15, hi: 17, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0065", reg: "DB_RENDER_OVERRIDE2", name: "HIS_SFUNC_BF", addr: 0x28010, count: 1, stride: 0x0, lo: 18, hi: 20, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0066", reg: "DB_RENDER_OVERRIDE2", name: "PRESERVE_ZRANGE", addr: 0x28010, count: 1, stride: 0x0, lo: 21, hi: 21, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0067", reg: "DB_RENDER_OVERRIDE2", name: "PRESERVE_SRESULTS", addr: 0x28010, count: 1, stride: 0x0, lo: 22, hi: 22, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0068", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_FAST_PASS", addr: 0x28010, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0069", reg: "DB_RENDER_OVERRIDE2", name: "ALLOW_PARTIAL_RES_HIER_KILL", addr: 0x28010, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0070", reg: "DB_RENDER_OVERRIDE2", name: "FORCE_VRS_RATE_FINE", addr: 0x28010, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0071", reg: "DB_RENDER_OVERRIDE2", name: "CENTROID_COMPUTATION_MODE", addr: 0x28010, count: 1, stride: 0x0, lo: 27, hi: 28, disp: Disp::Inert(Why::DepthAccel) },
-    Field { id: "ctx-0083", reg: "DB_DFSM_CONTROL", name: "PUNCHOUT_MODE", addr: 0x28038, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Inert(Why::Dfsm) },
+    Field { id: "ctx-0062", reg: "DB_RENDER_OVERRIDE2", name: "SEPARATE_HIZS_FUNC_ENABLE", addr: 0x28010, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Refused(refusal::DB_HIER_FUNC_SEPARATE) },
+    Field { id: "ctx-0063", reg: "DB_RENDER_OVERRIDE2", name: "HIZ_ZFUNC", addr: 0x28010, count: 1, stride: 0x0, lo: 12, hi: 14, disp: Disp::Refused(refusal::DB_HIER_FUNC_SEPARATE) },
+    Field { id: "ctx-0064", reg: "DB_RENDER_OVERRIDE2", name: "HIS_SFUNC_FF", addr: 0x28010, count: 1, stride: 0x0, lo: 15, hi: 17, disp: Disp::Refused(refusal::DB_HIER_FUNC_SEPARATE) },
+    Field { id: "ctx-0065", reg: "DB_RENDER_OVERRIDE2", name: "HIS_SFUNC_BF", addr: 0x28010, count: 1, stride: 0x0, lo: 18, hi: 20, disp: Disp::Refused(refusal::DB_HIER_FUNC_SEPARATE) },
+    Field { id: "ctx-0066", reg: "DB_RENDER_OVERRIDE2", name: "PRESERVE_ZRANGE", addr: 0x28010, count: 1, stride: 0x0, lo: 21, hi: 21, disp: Disp::Inert(Why::HtileState) },
+    Field { id: "ctx-0067", reg: "DB_RENDER_OVERRIDE2", name: "PRESERVE_SRESULTS", addr: 0x28010, count: 1, stride: 0x0, lo: 22, hi: 22, disp: Disp::Inert(Why::HtileState) },
+    Field { id: "ctx-0068", reg: "DB_RENDER_OVERRIDE2", name: "DISABLE_FAST_PASS", addr: 0x28010, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Inert(Why::HtileState) },
+    Field { id: "ctx-0069", reg: "DB_RENDER_OVERRIDE2", name: "ALLOW_PARTIAL_RES_HIER_KILL", addr: 0x28010, count: 1, stride: 0x0, lo: 25, hi: 25, disp: Disp::Inert(Why::PrtGated) },
+    Field { id: "ctx-0070", reg: "DB_RENDER_OVERRIDE2", name: "FORCE_VRS_RATE_FINE", addr: 0x28010, count: 1, stride: 0x0, lo: 26, hi: 26, disp: Disp::Inert(Why::VrsGated) },
+    Field { id: "ctx-0071", reg: "DB_RENDER_OVERRIDE2", name: "CENTROID_COMPUTATION_MODE", addr: 0x28010, count: 1, stride: 0x0, lo: 27, hi: 28, disp: Disp::Inert(Why::CentroidMode) },
+    Field { id: "ctx-0083", reg: "DB_DFSM_CONTROL", name: "PUNCHOUT_MODE", addr: 0x28038, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Refused(refusal::DFSM_PUNCHOUT_FORCED) },
     Field { id: "ctx-0084", reg: "DB_DFSM_CONTROL", name: "POPS_DRAIN_PS_ON_OVERLAP", addr: 0x28038, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Inert(Why::Dfsm) },
     Field { id: "ctx-0085", reg: "DB_DFSM_CONTROL", name: "DISALLOW_OVERFLOW", addr: 0x28038, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Inert(Why::Dfsm) },
     Field { id: "ctx-0086", reg: "DB_RESERVED_REG_2", name: "FIELD_1", addr: 0x2803C, count: 1, stride: 0x0, lo: 0, hi: 3, disp: Disp::Inert(Why::Reserved) },
@@ -2312,7 +2370,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0279", reg: "DB_STENCILREFMASK_BF", name: "STENCILTESTVAL_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 0, hi: 7, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face)") },
     Field { id: "ctx-0280", reg: "DB_STENCILREFMASK_BF", name: "STENCILMASK_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 8, hi: 15, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face)") },
     Field { id: "ctx-0281", reg: "DB_STENCILREFMASK_BF", name: "STENCILWRITEMASK_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 16, hi: 23, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face)") },
-    Field { id: "ctx-0282", reg: "DB_STENCILREFMASK_BF", name: "STENCILOPVAL_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 24, hi: 31, disp: Disp::Applied("targets.rs decode (stencil_consumed gate; the op value is read only through the exported op, refused)") },
+    Field { id: "ctx-0282", reg: "DB_STENCILREFMASK_BF", name: "STENCILOPVAL_BF", addr: 0x28434, count: 1, stride: 0x0, lo: 24, hi: 31, disp: Disp::Applied("direct/part.rs RasterFacts::facts (face): the back face's stencil reference, mask, write mask and, read by REPLACE_OP and the logic operations, the op value (BACKFACE_ENABLE, DB_DEPTH_CONTROL bit 7); an op value taken from the pixel program's export is refused (stencil_export_unsupported)") },
     Field { id: "ctx-0396", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT0_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::DownconvertGated) },
     Field { id: "ctx-0397", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT1_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::DownconvertGated) },
     Field { id: "ctx-0398", reg: "SX_PS_DOWNCONVERT_CONTROL", name: "MRT2_FMT_MAPPING_DISABLE", addr: 0x28750, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Inert(Why::DownconvertGated) },
@@ -2361,7 +2419,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0441", reg: "SX_MRTn_BLEND_OPT", name: "ALPHA_DST_OPT", addr: 0x28760, count: 8, stride: 0x4, lo: 20, hi: 22, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
     Field { id: "ctx-0442", reg: "SX_MRTn_BLEND_OPT", name: "ALPHA_COMB_FCN", addr: 0x28760, count: 8, stride: 0x4, lo: 24, hi: 26, disp: Disp::Refused(refusal::SX_BLEND_OPT_UNMODELED) },
     Field { id: "ctx-0477", reg: "DB_DEPTH_CONTROL", name: "ENABLE_COLOR_WRITES_ON_DEPTH_FAIL", addr: 0x28800, count: 1, stride: 0x0, lo: 30, hi: 30, disp: Disp::Refused(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED) },
-    Field { id: "ctx-0478", reg: "DB_DEPTH_CONTROL", name: "DISABLE_COLOR_WRITES_ON_DEPTH_PASS", addr: 0x28800, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Refused(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED) },
+    Field { id: "ctx-0478", reg: "DB_DEPTH_CONTROL", name: "DISABLE_COLOR_WRITES_ON_DEPTH_PASS", addr: 0x28800, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Applied("targets.rs ColorSelect::of with depth_block::color_killed (bit 31 with bit 30 clear and a test that can fail: colour is written on no outcome, so no slot is written)") },
     Field { id: "ctx-0479", reg: "DB_EQAA", name: "MAX_ANCHOR_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
     Field { id: "ctx-0480", reg: "DB_EQAA", name: "PS_ITER_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
     Field { id: "ctx-0481", reg: "DB_EQAA", name: "MASK_EXPORT_NUM_SAMPLES", addr: 0x28804, count: 1, stride: 0x0, lo: 8, hi: 10, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
@@ -2383,12 +2441,12 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0499", reg: "DB_SHADER_CONTROL", name: "Z_ORDER", addr: 0x2880C, count: 1, stride: 0x0, lo: 4, hi: 5, disp: Disp::Applied("targets.rs ps_order (the program's declaration, or the late order, from Z_ORDER with DEPTH_BEFORE_SHADER and a memory-writing program; cgimgpsorder over round R6c)") },
     Field { id: "ctx-0503", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_HIER_FAIL", addr: 0x2880C, count: 1, stride: 0x0, lo: 9, hi: 9, disp: Disp::Applied("targets.rs ps_order (set: the late order for a program that writes memory; cgimgpsorder over round R6c)") },
     Field { id: "ctx-0504", reg: "DB_SHADER_CONTROL", name: "EXEC_ON_NOOP", addr: 0x2880C, count: 1, stride: 0x0, lo: 10, hi: 10, disp: Disp::Applied("targets.rs ps_no_consumer (EXEC_ON_NOOP clear and no consumer of the program: the draw is built with no fragment stage, draw.rs issue; cgimgpsorder over round R6c)") },
-    Field { id: "ctx-0505", reg: "DB_SHADER_CONTROL", name: "ALPHA_TO_MASK_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Refused(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE) },
+    Field { id: "ctx-0505", reg: "DB_SHADER_CONTROL", name: "ALPHA_TO_MASK_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Applied("drawstate.rs alpha_to_mask_on (the shader turns alpha to mask off: no alphaToCoverageEnable, whatever DB_ALPHA_TO_MASK says); read by alpha_to_coverage, ps_no_consumer, ps_draw_predicate and the stage decode") },
     Field { id: "ctx-0507", reg: "DB_SHADER_CONTROL", name: "CONSERVATIVE_Z_EXPORT", addr: 0x2880C, count: 1, stride: 0x0, lo: 13, hi: 14, disp: Disp::Refused(refusal::CONSERVATIVE_Z_EXPORT_RESERVED) },
     Field { id: "ctx-0508", reg: "DB_SHADER_CONTROL", name: "DUAL_QUAD_DISABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 15, hi: 15, disp: Disp::Inert(Why::DualQuad) },
     Field { id: "ctx-0509", reg: "DB_SHADER_CONTROL", name: "PRIMITIVE_ORDERED_PIXEL_SHADER", addr: 0x2880C, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Applied("targets.rs pops_form (ordered pixel interlock where offered, ps_overlap_order_unoffered otherwise)") },
     Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", name: "EXEC_IF_OVERLAPPED", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
-    Field { id: "ctx-0511", reg: "DB_SHADER_CONTROL", name: "POPS_OVERLAP_NUM_SAMPLES", addr: 0x2880C, count: 1, stride: 0x0, lo: 20, hi: 22, disp: Disp::Inert(Why::PopsGated) },
+    Field { id: "ctx-0511", reg: "DB_SHADER_CONTROL", name: "POPS_OVERLAP_NUM_SAMPLES", addr: 0x2880C, count: 1, stride: 0x0, lo: 20, hi: 22, disp: Disp::Refused(refusal::POPS_OVERLAP_SAMPLES_RESERVED) },
     Field { id: "ctx-0512", reg: "DB_SHADER_CONTROL", name: "PRE_SHADER_DEPTH_COVERAGE_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Refused(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED) },
     Field { id: "ctx-0776", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_1", addr: 0x28ABC, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Reserved) },
     Field { id: "ctx-0777", reg: "DB_HTILE_SURFACE", name: "FULL_CACHE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::HtileEncoding) },
@@ -2535,6 +2593,7 @@ mod tests {
         assert!(!clean.reason_lines().iter().any(|line| line.starts_with("research ")), "{:#?}", clean.reason_lines());
         set(&mut r, 0x28C70, (5 << 2) | (7 << 8) | (1 << 7));
         set(&mut r, 0x2880C, 1 << 23);
+        set(&mut r, 0x286CC, 1 << 14);
         assert_eq!(decode(&r, sel(&r)).err(), Some(refusal::TARGET_LINEAR_GENERAL_UNMODELED));
         let mut evidence = Evidence::default();
         observe_geometry(&r, Some(sel(&r)), &modes, &mut evidence);
@@ -2651,13 +2710,23 @@ mod tests {
             set(&mut r, 0x28000, 0x10 | bit);
             assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
         }
-        // With a plane bound the same words refuse by name (the clears by the attachless row; the plane is not tested or written).
+        // With a plane bound the clears and the copies refuse by name (the clears by the attachless row; the plane is not tested or written). The copy
+        // parameters (COPY_CENTROID, COPY_SAMPLE) with both copy bits clear name nothing, and DECOMPRESS_ENABLE is HTILE only (`depth_block`): admitted.
         set(&mut r, 0x28040, 1);
-        for bit in [0x1u32, 0x2, 0x4, 0x8, 0x80, 0x100, 0x1000] {
+        for bit in [0x1u32, 0x2, 0x4, 0x8] {
             set(&mut r, 0x28000, 0x10 | bit);
             // A depth clear of the bound depth plane is named for the plane; the others by the attachless row.
             let want = if bit == 1 { refusal::DEPTH_CLEAR_UNSUPPORTED } else { refusal::ATTACHLESS_DB_RENDER_CONTROL };
             assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(want), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
+        }
+        for word in [0x80u32, 0x100, 0xF00, 0x1000, 0x1F80] {
+            set(&mut r, 0x28000, 0x10 | word);
+            assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "DB_RENDER_CONTROL {:#x}", 0x10 | word);
+            // With a copy bit beside them the copy refuses.
+            for copy in [0x4u32, 0x8] {
+                set(&mut r, 0x28000, 0x10 | word | copy);
+                assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL), "DB_RENDER_CONTROL {:#x}", 0x10 | word | copy);
+            }
         }
         // Must change nothing for a draw with an attachment and a plane bound: the word is read as it was.
         let mut r = all_targets();
@@ -3220,7 +3289,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (18, 85, 190)
+            (21, 89, 183)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -3240,7 +3309,10 @@ mod tests {
     #[test]
     fn every_refused_field_refuses_by_its_name_on_every_written_instance() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
-        let special = ["ctx-0011", "ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-1003", "ctx-1005", "ctx-1006"];
+        // The covdbs rows whose refusal needs more than the field alone (a plane and an exporting program, a pixel stage that runs, the ordered
+        // pixel shader bit) are checked by value in `covdbs_depth_block_rows_by_value`.
+        let special = ["ctx-0031", "ctx-0032", "ctx-0033", "ctx-0041", "ctx-0062", "ctx-0063", "ctx-0064", "ctx-0065", "ctx-0083", "ctx-0510", "ctx-0511", "ctx-0512",
+            "ctx-0011", "ctx-0094", "ctx-0494", "ctx-0497", "ctx-0498", "ctx-1003", "ctx-1005", "ctx-1006"];
         let mut exercised = 0;
         for f in FIELDS {
             let Disp::Refused(name) = f.disp else { continue };
@@ -3263,7 +3335,6 @@ mod tests {
                 // with the alpha to mask enable, the SRESULTS enables with a plane bound (all_targets has one).
                 match f.id {
                     "ctx-1036" | "ctx-1037" => or_bits(&mut r, 0x28C70 + 0x3C * k, (1 << 28)),
-                    "ctx-0505" => set(&mut r, 0x28B70, 1),
                     _ => {}
                 }
                 put_field(&mut r, f, k, v);
@@ -3280,8 +3351,7 @@ mod tests {
     #[test]
     fn the_rows_with_a_format_pair_or_a_consumed_stencil_refuse_by_name() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
-        // ctx-0011 DECOMPRESS_ENABLE: refused with no attachment and a plane bound (`ATTACHLESS_DB_RENDER_CONTROL`), read as it was with an
-        // attachment, and inert with no plane bound (`targetstate`).
+        // ctx-0011 DECOMPRESS_ENABLE: a decompress of the plane's metadata, with no plane or with one: no change to what the draw makes (inert, `Why::HtileState`).
         let mut r = all_targets();
         set(&mut r, 0x28000, 1 << 12);
         assert!(decode(&r, all_sel(&r)).is_ok());
@@ -3290,7 +3360,7 @@ mod tests {
         set(&mut r, 0x28000, 1 << 12);
         assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         set(&mut r, 0x28040, 1);
-        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL));
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         // ctx-0094 DB_Z_INFO.FORMAT Z_24 (2): not admitted. Z_INVALID (0) with no stencil: no depth plane. Z_16 and Z_32_FLOAT: admitted.
         let mut r = all_targets();
         for (z, ok) in [(0u32, true), (1, true), (2, false), (3, true)] {
@@ -3380,6 +3450,198 @@ mod tests {
             let mut r = all_targets();
             or_bits(&mut r, a, (v << lo));
             assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{a:#x} bit {lo} value {v}");
+        }
+    }
+
+    /// Piece covdbs, rows ctx-0083 and the DB_DFSM_CONTROL rows 61 to 63: PUNCHOUT_MODE AUTO (0) and FORCE_OFF (2, the game's word and RADV's) change nothing; FORCE_ON (1) and
+    /// RESERVED (3) are refused on a draw whose pixel stage runs and read as nothing on one that has none; the drain and overflow bits change nothing.
+    #[test]
+    fn covdbs_dfsm_punchout_every_value() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        for mode in 0..4u32 {
+            let mut r = all_targets();
+            set(&mut r, 0x28038, mode);
+            let got = decode(&r, all_sel(&r));
+            assert_eq!(got, if mode == 1 || mode == 3 { Err(refusal::DFSM_PUNCHOUT_FORCED) } else { Ok(want) }, "mode {mode}");
+            // No colour slot, no consumer of the program (EXEC_ON_NOOP clear, nothing that changes a write): no pixel stage runs, so nothing is forced.
+            let none = ColorSelect::of(&r, 0);
+            assert!(decode(&r, none).is_ok(), "mode {mode} without a pixel stage");
+            // EXEC_ON_NOOP keeps the stage that runs with no colour.
+            or_bits(&mut r, 0x2880C, 1 << 10);
+            assert_eq!(decode(&r, none).is_ok(), mode == 0 || mode == 2, "mode {mode} with EXEC_ON_NOOP");
+        }
+        // The game's word (FORCE_OFF) with every other bit pattern of the register: POPS_DRAIN_PS_ON_OVERLAP and DISALLOW_OVERFLOW change nothing.
+        for word in [0x2u32, 0x6, 0xA, 0xE, 0xFFFF_FFF2] {
+            let mut r = all_targets();
+            set(&mut r, 0x28038, word);
+            assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{word:#x}");
+        }
+    }
+
+    /// Piece covdbs, rows ctx-0031 to 0033, 0041, 0062 to 0065: the forced hierarchical tests and the separate hierarchical functions.
+    #[test]
+    fn covdbs_hier_force_every_value_with_and_without_export() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        // FORCE_HIZ_ENABLE (1:0), FORCE_HIS_ENABLE0 (3:2), FORCE_HIS_ENABLE1 (5:4), FORCE_FULL_Z_RANGE (14:13): 0, 1 (alone) and 2 change nothing; 3 is reserved.
+        for lo in [0u32, 2, 4, 13] {
+            for v in 0..4u32 {
+                let mut r = all_targets();
+                set(&mut r, 0x2800C, v << lo);
+                let got = decode(&r, all_sel(&r));
+                assert_eq!(got, if v == 3 { Err(refusal::DB_HIER_FORCE_UNMODELED) } else { Ok(want) }, "field at {lo} value {v}");
+                // Not a plane bound: the field acts on no surface.
+                let mut r = Regs::new();
+                set(&mut r, 0x28034, (64 << 16) | 64);
+                set(&mut r, 0x2800C, v << lo);
+                assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "no plane, field at {lo} value {v}");
+            }
+        }
+        // FORCE_ENABLE beside the program's depth export (DB_SHADER_CONTROL bit 0) with a plane bound; the stencil value exports (bits 1, 2) by the pure rule
+        // (the draw decode refuses a consumed stencil test beside them on its own, `stencil_export`).
+        let mut r = all_targets();
+        set(&mut r, 0x2880C, 1);
+        let with_export = decode(&r, all_sel(&r)).unwrap();
+        for (lo, exports, ok) in [(0u32, 1u32, false), (2, 1, true), (4, 1, true), (13, 1, true)] {
+            let mut r = all_targets();
+            set(&mut r, 0x2880C, exports);
+            set(&mut r, 0x2800C, 1 << lo);
+            assert_eq!(decode(&r, all_sel(&r)), if ok { Ok(with_export) } else { Err(refusal::DB_HIER_FORCE_UNMODELED) }, "field at {lo} with a depth export");
+        }
+        use depth_block::hier_refusal as hr;
+        for (lo, shader, refused) in [(0u32, 2u32, false), (0, 4, false), (2, 1, false), (2, 2, true), (2, 4, true), (4, 2, true), (4, 4, true), (4, 1, false), (13, 7, false)] {
+            assert_eq!(hr(1 << lo, 0, shader, 0, true, true).is_some(), refused, "field at {lo} shader {shader:#x}");
+        }
+        // SEPARATE_HIZS_FUNC_ENABLE (bit 11 of DB_RENDER_OVERRIDE2): HIZ_ZFUNC (14:12), HIS_SFUNC_FF (17:15), HIS_SFUNC_BF (20:18) against ZFUNC (6:4),
+        // STENCILFUNC (10:8) and STENCILFUNC_BF (22:20). all_targets: ZFUNC LESS (1), both stencil functions NEVER (0), both tests running.
+        let word = |z: u32, ff: u32, bf: u32| (1u32 << 11) | (z << 12) | (ff << 15) | (bf << 18);
+        for (over2, refused) in [(word(1, 0, 0), false), (word(2, 0, 0), true), (word(1, 3, 0), true), (word(1, 0, 7), true), (word(7, 7, 7), true), (0x1F_F000, false)] {
+            let mut r = all_targets();
+            set(&mut r, 0x28010, over2);
+            assert_eq!(decode(&r, all_sel(&r)), if refused { Err(refusal::DB_HIER_FUNC_SEPARATE) } else { Ok(want) }, "{over2:#x}");
+        }
+        // A function of a test that does not run is read by nothing; the enable clear leaves every function alone.
+        let mut r = all_targets();
+        set(&mut r, 0x28800, 2 | 4 | (1 << 4));
+        set(&mut r, 0x28010, word(1, 5, 6));
+        assert!(decode(&r, all_sel(&r)).is_ok(), "stencil test off");
+        set(&mut r, 0x28800, 1 | (1 << 4));
+        set(&mut r, 0x28010, word(5, 0, 0));
+        assert!(decode(&r, all_sel(&r)).is_ok(), "depth test off");
+    }
+
+    /// Piece covdbs, rows 27, 47, 68, 69: FORCE_COLOR_KILL and the depth-result bits of DB_DEPTH_CONTROL kill the colour (every write mask 0); ENABLE_COLOR_WRITES_ON_DEPTH_FAIL with a
+    /// test that can fail stays refused; DISABLE_COLOR_ON_VALIDATION stays refused with a colour slot.
+    #[test]
+    fn covdbs_color_kill_and_depth_result_bits() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let base = all_targets();
+        let (want, _) = decode(&base, all_sel(&base)).unwrap();
+        assert_eq!(want.color_count(), 8);
+        // The kill by the override: no slot is drawn to. The pixel program's only consumer was the colour: the depth block's rule for a killed colour has no source.
+        let mut r = all_targets();
+        set(&mut r, 0x2800C, 1 << 10);
+        assert_eq!(ColorSelect::of(&r, 0xFF).write_masks, 0);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_COLOR_KILL_UNMODELED));
+        // A program that is a consumer by another way (EXEC_ON_NOOP, KILL_ENABLE with a depth write): exact, no colour attachment.
+        for shader in [1u32 << 10, 1 << 6] {
+            let mut r = all_targets();
+            set(&mut r, 0x2800C, 1 << 10);
+            set(&mut r, 0x2880C, shader);
+            let (t, f) = decode(&r, all_sel(&r)).unwrap();
+            assert_eq!((t.color_count(), t.depth.is_some(), f.z_write), (0, true, true), "shader {shader:#x}");
+        }
+        // The same by DB_DEPTH_CONTROL bit 31 with bit 30 clear while a test can fail; the override's other bits change nothing.
+        let mut r = all_targets();
+        let dctl = ctx(&r, 0x28800) | (1 << 31);
+        set(&mut r, 0x28800, dctl);
+        set(&mut r, 0x2880C, 1 << 10);
+        assert_eq!(decode(&r, all_sel(&r)).unwrap().0.color_count(), 0);
+        // Bit 30 alone, and bits 30 and 31: colour on a failing fragment, which Vulkan discards: refused by name; with no test that can fail they change nothing.
+        for bits in [1u32 << 30, 3 << 30] {
+            let mut r = all_targets();
+            let dctl = ctx(&r, 0x28800) | (bits << 0);
+            set(&mut r, 0x28800, dctl);
+            assert_eq!(decode(&r, all_sel(&r)), Err(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED), "bits {bits:#x}");
+            let mut r = all_targets();
+            set(&mut r, 0x28800, bits);
+            let t = decode(&r, all_sel(&r)).unwrap().0;
+            assert_eq!(t.color_count(), 8, "no test can fail: colour unchanged, bits {bits:#x}");
+        }
+        // DISABLE_COLOR_ON_VALIDATION (DB_RENDER_OVERRIDE2 bit 7) with a colour slot: refused; without one nothing is written.
+        let mut r = all_targets();
+        set(&mut r, 0x28010, 1 << 7);
+        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_COLOR_KILL_UNMODELED));
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
+        // The pure rule: the two forms and what they need.
+        assert!(depth_block::color_killed(0, 1 << 10, || unreachable!()));
+        assert!(depth_block::color_killed(1 << 31, 0, || true));
+        assert!(!depth_block::color_killed(1 << 31, 0, || false));
+        assert!(!depth_block::color_killed(3 << 30, 0, || true));
+        assert!(!depth_block::color_killed(0, 0, || true));
+    }
+
+    /// Piece covdbs, rows 9 to 19 (DB_COUNT_CONTROL), the game's words of the override registers and DB_STENCILREFMASK_BF: any word decodes as the base does.
+    #[test]
+    fn covdbs_count_control_and_game_words_change_nothing() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        // DB_COUNT_CONTROL: the reset word the game keeps (0x11000100), all ones and each field alone at each of its values.
+        for word in [0x1100_0100u32, 0, u32::MAX, 0x1, 0x2, 0x4, 0x8, 0x70, 0xF00, 0xF000, 0xF_0000, 0xF0_0000, 0xF00_0000, 0xF000_0000, 0x5555_5555, 0xAAAA_AAAA] {
+            let mut r = all_targets();
+            set(&mut r, 0x28004, word);
+            assert_eq!(decode(&r, all_sel(&r)), Ok(want), "DB_COUNT_CONTROL {word:#x}");
+        }
+        // DB_RENDER_OVERRIDE 0 and 0x20000000 (FORCE_Z_VALID), DB_RENDER_OVERRIDE2 0, DB_DFSM_CONTROL 2, DB_RENDER_CONTROL 0x10 and 0x60 (the game's words).
+        for (a, w) in [(0x2800Cu32, 0u32), (0x2800C, 0x2000_0000), (0x28010, 0), (0x28038, 2), (0x28000, 0x10), (0x28000, 0x60)] {
+            let mut r = all_targets();
+            set(&mut r, a, w);
+            assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{a:#x} = {w:#x}");
+        }
+        // DB_STENCILREFMASK_BF (0x0180C340 to 0x01FFFFFF in the saves): the decode does not read it; the back face's words are `facts` (the face tests).
+        for w in [0x0180_C340u32, 0x01FF_FF44, 0x01FF_FFFF, 0, u32::MAX] {
+            let mut r = all_targets();
+            set(&mut r, 0x28434, w);
+            assert!(decode(&r, all_sel(&r)).is_ok(), "{w:#x}");
+        }
+    }
+
+    /// Piece covdbs, rows 80 to 83: EXEC_IF_OVERLAPPED (bit 17) beside PRIMITIVE_ORDERED_PIXEL_SHADER (bit 16), POPS_OVERLAP_NUM_SAMPLES (22:20) and PRE_SHADER_DEPTH_COVERAGE_ENABLE (bit 23).
+    #[test]
+    fn covdbs_pops_and_post_depth_coverage_rows() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // The four encodings of bits 17 and 16: only both set is refused (the ordered form with an overlap-only execution has no source).
+        for (word, want) in [(0u32, Ok(PopsRequest::Off)), (1 << 16, Ok(PopsRequest::Required)), (1 << 17, Ok(PopsRequest::Off)), (3 << 16, Err(refusal::DB_SHADER_ORDER_UNMODELED))] {
+            assert_eq!(pops_request(word), want, "{word:#x}");
+            // The game's word 0x20600 (EXEC_IF_OVERLAPPED with the ordered shader off, the saves' 1-1): admitted.
+        }
+        assert_eq!(pops_request(0x20600), Ok(PopsRequest::Off));
+        // The overlap samples: read only with the ordered shader; 0 to 4 are log2 of 1 to 16 samples (RADV), 5 to 7 are refused.
+        for v in 0..8u32 {
+            assert_eq!(pops_request(v << 20), Ok(PopsRequest::Off), "ordered off, samples {v}");
+            assert_eq!(pops_request((1 << 16) | (v << 20)), if v <= 4 { Ok(PopsRequest::Required) } else { Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED) }, "ordered on, samples {v}");
+        }
+        // PRE_SHADER_DEPTH_COVERAGE_ENABLE: read only by a program that receives the coverage input (SPI_PS_INPUT_ENA or ADDR bit 14).
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        for (ena, addr, refused) in [(0u32, 0u32, false), (1 << 14, 0, true), (0, 1 << 14, true), (0x7FFF & !(1 << 14), 0x7FFF & !(1 << 14), false)] {
+            let mut r = all_targets();
+            set(&mut r, 0x286CC, ena);
+            set(&mut r, 0x286D0, addr);
+            set(&mut r, 0x2880C, 1 << 23);
+            assert_eq!(decode(&r, all_sel(&r)), if refused { Err(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED) } else { Ok(want) }, "ENA {ena:#x} ADDR {addr:#x}");
+            set(&mut r, 0x2880C, 0);
+            assert_eq!(decode(&r, all_sel(&r)), Ok(want), "bit 23 clear, ENA {ena:#x} ADDR {addr:#x}");
+        }
+        // CONSERVATIVE_Z_EXPORT (14:13): 0 any, 1 less-than and 2 greater-than are promises that leave the result alone (Vulkan DepthLess and DepthGreater); 3 is reserved.
+        for v in 0..4u32 {
+            let mut r = all_targets();
+            set(&mut r, 0x2880C, 1 | (v << 13));
+            assert_eq!(decode(&r, all_sel(&r)), if v == 3 { Err(refusal::CONSERVATIVE_Z_EXPORT_RESERVED) } else { Ok(decode(&{ let mut z = all_targets(); set(&mut z, 0x2880C, 1); z }, all_sel(&r)).unwrap()) }, "value {v}");
         }
     }
 
@@ -3493,15 +3755,15 @@ mod tests {
         assert!(decode(&r, all_sel(&r)).is_ok());
         set(&mut r, 0x28780, 1 << 30);
         assert!(decode(&r, all_sel(&r)).is_ok());
-        // ALPHA_TO_MASK_DISABLE (DB_SHADER_CONTROL bit 11) with the alpha to mask enable clear: admitted; with it set: refused.
+        // ALPHA_TO_MASK_DISABLE (DB_SHADER_CONTROL bit 11), with the alpha to mask enable clear or set, is no refusal (`drawstate::alpha_to_mask_on`).
         let mut r = all_targets();
+        let want = decode(&r, all_sel(&r)).unwrap();
         set(&mut r, 0x2880C, 1 << 11);
-        assert!(decode(&r, all_sel(&r)).is_ok());
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want));
         set(&mut r, 0x28B70, 1);
-        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::ALPHA_TO_MASK_DISABLE_WITH_ENABLE));
-        // The enable alone is the alpha to coverage rule's.
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want));
         set(&mut r, 0x2880C, 0);
-        assert!(decode(&r, all_sel(&r)).is_ok());
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want));
         // Lossy DCC: the precision words with DCC_ENABLE refuse, without it they are not read; a slot not written is not read.
         let mut r = all_targets();
         set(&mut r, 0x28C78 + 0x3C * 2, 0xF << 14);
@@ -3514,15 +3776,17 @@ mod tests {
         set(&mut r, 0x28758, 0xF << 12);
         assert_eq!(decode(&r, all_sel(&r)), Err(refusal::SX_BLEND_OPT_UNMODELED));
         assert!(decode(&r, ColorSelect::of(&r, 0xF7)).is_ok());
-        // The colour-kill overrides need a colour slot; the shader order bits and EQAA need nothing but a draw.
+        // DISABLE_COLOR_ON_VALIDATION needs a colour slot (no source defines "validation"); the shader order bits and EQAA need nothing but a draw.
         let mut r = all_targets();
-        set(&mut r, 0x2800C, 1 << 10);
+        set(&mut r, 0x28010, 1 << 7);
         assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_COLOR_KILL_UNMODELED));
         assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         let mut r = Regs::new();
         set(&mut r, 0x28034, (64 << 16) | 64);
-        // EXEC_IF_OVERLAPPED is refused even without an attachment.
+        // EXEC_IF_OVERLAPPED beside PRIMITIVE_ORDERED_PIXEL_SHADER is refused even without an attachment; alone it is admitted (covdbs row 81).
         set(&mut r, 0x2880C, 1 << 17);
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
+        set(&mut r, 0x2880C, 3 << 16);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DB_SHADER_ORDER_UNMODELED));
         // EXEC_ON_HIER_FAIL and FORCE_SHADER_Z_ORDER are the draw's order, not refusals.
         set(&mut r, 0x2880C, 1 << 9);
@@ -3790,11 +4054,13 @@ mod tests {
 
     #[test]
     fn depthslice4_db_copies_refuse_and_inert_htile_controls_pass() {
-        for word in [1 << 2, 1 << 3, 1 << 7, 1 << 8, 1 << 9, 1 << 10, 1 << 11] {
-            assert_eq!(db_control(word, true, 0x1070, refusal::DB_RENDER_CONTROL_UNSUPPORTED), Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED));
+        let allowed = |word: u32| depth_block::render_control_allowed(word, 0x1070);
+        // A copy refuses, alone or with its parameters; the parameters alone (no copy bit) are read as nothing (covdbs rows 5 and 6).
+        for word in [1 << 2, 1 << 3, (1 << 2) | (1 << 7), (1 << 3) | (0xF << 8), (1 << 2) | (1 << 3) | (1 << 7) | (0xF << 8)] {
+            assert_eq!(db_control(word, true, allowed(word), refusal::DB_RENDER_CONTROL_UNSUPPORTED), Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED), "{word:#x}");
         }
-        for word in [1 << 4, 1 << 5, 1 << 6, 1 << 12] {
-            assert_eq!(db_control(word, true, 0x1070, refusal::DB_RENDER_CONTROL_UNSUPPORTED), Ok(()));
+        for word in [1 << 4, 1 << 5, 1 << 6, 1 << 12, 1 << 7, 1 << 8, 1 << 9, 1 << 10, 1 << 11, 0xF80, 0x1FF0] {
+            assert_eq!(db_control(word, true, allowed(word), refusal::DB_RENDER_CONTROL_UNSUPPORTED), Ok(()), "{word:#x}");
         }
     }
 
@@ -4135,6 +4401,8 @@ mod tests {
         assert_eq!(decode(&r, all_sel(&r)), Ok(want), "FORCE_SHADER_Z_ORDER");
         let mut r = all_targets();
         set(&mut r, 0x2880C, 1 << 17);
+        assert_eq!(decode(&r, all_sel(&r)), Ok(want), "EXEC_IF_OVERLAPPED without the ordered shader is read by nothing");
+        set(&mut r, 0x2880C, 3 << 16);
         assert_eq!(decode(&r, all_sel(&r)), Err(refusal::DB_SHADER_ORDER_UNMODELED));
     }
 
@@ -4148,8 +4416,8 @@ mod tests {
                     let word = (u32::from(ordered) << 16) | (u32::from(exec_if_overlapped) << 17) | (samples << 20);
                     let request = match (ordered, exec_if_overlapped, samples) {
                         (true, _, 5..=7) => Err(refusal::POPS_OVERLAP_SAMPLES_RESERVED),
-                        (_, true, _) => Err(refusal::DB_SHADER_ORDER_UNMODELED),
-                        (false, false, _) => Ok(PopsRequest::Off),
+                        (true, true, _) => Err(refusal::DB_SHADER_ORDER_UNMODELED),
+                        (false, _, _) => Ok(PopsRequest::Off),
                         (true, false, _) => Ok(PopsRequest::Required),
                     };
                     set(&mut regs, 0x2880C, word);

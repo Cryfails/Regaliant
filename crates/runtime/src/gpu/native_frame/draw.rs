@@ -1854,13 +1854,13 @@ mod state_predicate {
         assembly(mode: u32, window_offset: u32, vs_out: u32, strmout: u32, cliprect_rule: u32, lines: bool) -> () => { ds::assembly(mode, window_offset, vs_out, strmout, cliprect_rule, lines) }
         line_mode(word: u32, lines: bool) -> vk::LineRasterizationModeEXT => { ds::line_mode(word, lines) }
         line_width(word: u32, lines: bool) -> u32 => { ds::line_width(word, lines) }
-        shader_control(word: u32) -> () => { ds::shader_control(word) }
+        shader_control(word: u32, alpha_to_mask: u32) -> () => { ds::shader_control(word, alpha_to_mask) }
         raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -> () => { ds::raster_registers_ms(regs, lines, points, msaa) }
         depth_bounds(dctl: u32, min: u32, max: u32) -> (bool, [u32; 2]) => { ds::depth_bounds(dctl, min, max) }
         depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> (bool, Option<[u32; 3]>, bool, BiasUnit) => { ds::depth_bias(regs, mode, rect, depth) }
         stencil(dctl: u32, sctl: u32, refm: u32, refm_bf: u32, s_test: bool, z_test: bool) -> [StencilWords; 2] => { ds::stencil(dctl, sctl, refm, refm_bf, s_test, z_test) }
         sample_mask(w0: u32, w1: u32) -> [u32; 2] => { ds::sample_mask(w0, w1) }
-        alpha_to_coverage(word: u32) -> bool => { ds::alpha_to_coverage(word) }
+        alpha_to_coverage(word: u32, shader: u32) -> bool => { ds::alpha_to_coverage(word, shader) }
         viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: bool) -> [u32; 6] => { ds::viewport(vte, console, range_free, negative_one) }
         clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> (bool, bool, bool) => { ds::clip_volume(clip, render_override, zmin, zmax, depth) }
         logic_operation(rop3: u32) -> Option<vk::LogicOp> => { ds::logic_op(rop3) }
@@ -2073,9 +2073,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.shader_control", 0, None))
     {
-        ds::admit_shader_control(&mut evaluation, ctx(regs, 0x2880C))
+        ds::admit_shader_control(&mut evaluation, ctx(regs, 0x2880C), ctx(regs, 0x28B70))
     } else {
-        ds::shader_control(ctx(regs, 0x2880C))
+        ds::shader_control(ctx(regs, 0x2880C), ctx(regs, 0x28B70))
     }?;
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.raster_registers", 0, None))
@@ -2129,6 +2129,11 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
     // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
     let clamp_range = ds::clamp_range(ctx(regs, 0x28810), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]);
+    // The clamp beyond the Z clip disables (DISABLE_VIEWPORT_CLAMP, a depth export, a narrow ZMIN and ZMAX): `viewport_clamp::decide`.
+    let form = super::viewport_clamp::decide(
+        ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x2880C), (depth_clamp, depth_clip), clamp_range, facts.z_test, range_free,
+    )?;
+    let (depth_clamp, depth_clip, clamp_range) = (form.clamp, form.clip, form.range);
     let fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.clamp_range", 0, None))
     {
@@ -2146,6 +2151,11 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     // allocation; nothing for any other draw.
     let mut extra: Vec<(Viewport, vk::Rect2D)> = Vec::new();
     if ds::vs_out_viewports(ctx(regs, 0x2881C)) {
+        // The other viewports' ZMIN and ZMAX are compared with the clamp range of viewport 0 below; a clamp state of `viewport_clamp` is a rule about
+        // the draw's one depth, not about sixteen viewports' ranges.
+        if form.changed {
+            return Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
+        }
         extra.reserve_exact(ds::VIEWPORTS - 1);
         for n in 1..ds::VIEWPORTS as u32 {
             let words = ds::viewport_words(regs, n);
@@ -2202,9 +2212,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         alpha_to_coverage: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None))
         {
-            ds::admit_alpha_to_coverage(&mut evaluation, ctx(regs, 0x28B70))
+            ds::admit_alpha_to_coverage(&mut evaluation, ctx(regs, 0x28B70), ctx(regs, 0x2880C))
         } else {
-            ds::alpha_to_coverage(ctx(regs, 0x28B70))
+            ds::alpha_to_coverage(ctx(regs, 0x28B70), ctx(regs, 0x2880C))
         }?,
         alpha_to_one: false,
         logic_enable: logic.is_some(),

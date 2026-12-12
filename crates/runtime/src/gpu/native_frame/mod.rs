@@ -32,6 +32,7 @@ mod pm4_min;
 pub mod fmtbuf;
 pub mod vtxin;
 pub mod drawstate;
+mod viewport_clamp;
 pub mod dump;
 mod prtpics;
 #[cfg(test)]

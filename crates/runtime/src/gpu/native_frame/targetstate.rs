@@ -271,7 +271,8 @@ mod tests {
     fn a_bound_depth_plane_keeps_every_effect_bit_refused() {
         // DB_Z_INFO.FORMAT Z_16 (1), then a stencil-only plane (DB_STENCIL_INFO.FORMAT 1): each is a plane that is bound.
         for (z, s) in [(1u32, 0u32), (3, 1), (0, 1)] {
-            for bit in [1u32 << 2, 1 << 3, 1 << 7, 1 << 8, 1 << 11, PS_INVOKE_DISABLE | (1 << 3), 1 << 14] {
+            // The copy parameters (bits 7 to 11) alone are read by no copy: admitted (`depth_block::render_control_allowed`); beside a copy bit they refuse.
+            for bit in [1u32 << 2, 1 << 3, (1 << 7) | (1 << 2), (1 << 8) | (1 << 3), (1 << 11) | (1 << 2), PS_INVOKE_DISABLE | (1 << 3), 1 << 14] {
                 let mut r = one_slot(0, 7, 0);
                 set(&mut r, 0x28040, z);
                 set(&mut r, 0x28044, s);

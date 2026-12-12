@@ -2624,7 +2624,7 @@ pub(super) fn observe_draw_state(
         }
         evidence.unevaluated("line_width_and_mode:topology_or_polygon_mode");
     }
-    record!("draw.state.shader_control", 0, state_predicate::shader_control::<true>(ctx(regs, 0x2880c)));
+    record!("draw.state.shader_control", 0, state_predicate::shader_control::<true>(ctx(regs, 0x2880c), ctx(regs, 0x28b70)));
     ds::observe_raster(regs, lines, points, t.raster.samples > 1, evidence);
     if let Some(visit) = &mut shadow {
         match lines.zip(points) {
@@ -2641,7 +2641,7 @@ pub(super) fn observe_draw_state(
     let stencil_dctl = (dctl & !8) | (u32::from(targets::tests_can_reject(dctl, t).bounds) << 3);
     record!("draw.state.stencil", 0, state_predicate::stencil::<true>(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test));
     record!("draw.state.sample_mask", 0, state_predicate::sample_mask::<true>(ctx(regs, 0x28c38), ctx(regs, 0x28c3c)));
-    record!("draw.state.alpha_to_coverage", 0, state_predicate::alpha_to_coverage::<true>(ctx(regs, 0x28b70)));
+    record!("draw.state.alpha_to_coverage", 0, state_predicate::alpha_to_coverage::<true>(ctx(regs, 0x28b70), ctx(regs, 0x2880c)));
 
     let clip = ctx(regs, 0x28810);
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
@@ -2652,7 +2652,19 @@ pub(super) fn observe_draw_state(
         Ok(v) => {
             let depth = [v[4], v[5]];
             record!("draw.state.clip_volume", 0, state_predicate::clip_volume::<true>(clip, ctx(regs, 0x2800c), low, high, depth));
-            let clamp = ds::clamp_range(clip, low, high, depth);
+            let base_range = ds::clamp_range(clip, low, high, depth);
+            let clamp = match ds::clip_volume(clip, ctx(regs, 0x2800c), low, high, depth) {
+                Ok(base) => match super::super::viewport_clamp::decide(clip, ctx(regs, 0x2800c), ctx(regs, 0x2880c),
+                    (base.0, base.1), base_range, facts.z_test, range_free)
+                {
+                    Ok(form) => form.range,
+                    Err(name) => {
+                        evidence.failure(name);
+                        base_range
+                    }
+                },
+                Err(_) => base_range,
+            };
             let fits = production(shadow.as_deref_mut(), state_rule("draw.state.clamp_range"), 0, None,
                 clamp_range_fits_check::<true>(range_free, clamp));
             if !fits {

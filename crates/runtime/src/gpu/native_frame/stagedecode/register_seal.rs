@@ -129,7 +129,7 @@ pub(crate) fn stage_register_seal_fixtures() -> WitnessBatch {
 
     for (addr, value, branch) in [
         (SPI_PS_INPUT_ENA, 1, "input_layout"), (SPI_PS_IN_CONTROL, 33, "input_count"),
-        (SPI_SHADER_COL_FORMAT, 10 << 28, "mrt"), (DB_SHADER_CONTROL, 1 << 17, "pops"),
+        (SPI_SHADER_COL_FORMAT, 10 << 28, "mrt"), (DB_SHADER_CONTROL, 3 << 16, "pops"),
     ] {
         let mut regs = baseline.clone();
         set(&mut regs, addr, value);

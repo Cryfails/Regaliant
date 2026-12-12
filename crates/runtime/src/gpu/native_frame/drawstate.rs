@@ -61,9 +61,13 @@ pub mod refusal {
     pub const CLIP_PLANES: &str = "user_clip_plane";
     pub const CLIP_EDGE_FLAG: &str = "boundary_edge_flag";
     pub const CLIP_PLANES_DIFFER: &str = "depth_clip_near_far_differ";
+    /// DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP (bit 16) set on a draw whose depth can leave the viewport's range (a ZCLIP disable set, or a depth export) and is
+    /// tested, with a depth attachment that is not a 32-bit float: no source gives the console's result for a fixed-point depth with no clamp (`viewport_clamp`).
     pub const CLAMP_OFF: &str = "depth_clip_off_clamp_off";
     pub const CLAMP_RANGE: &str = "depth_clamp_range_differs";
     pub const SAMPLE_MASK_PIXELS: &str = "sample_mask_pixels_differ";
+    /// Retired (covdbs round): the dither words of DB_ALPHA_TO_MASK no longer refuse (`alpha_to_coverage`: the dither is the card's own conversion of alpha to a
+    /// coverage mask, Vulkan fragops "No specific algorithm is specified"). The name stays for the old hole files that carry it.
     pub const ALPHA_TO_MASK_DITHER: &str = "alpha_to_mask_dither_unmodeled";
     pub const LOGIC_OP_UNNAMED: &str = "logic_op_unnamed";
     pub const LOGIC_OP_SLOTS: &str = "logic_op_slots_differ";
@@ -99,8 +103,9 @@ pub mod refusal {
     /// A hole, not a refusal (`scissor_beyond_viewport`): the draw's scissor, clamped to the framebuffer, reaches outside the
     /// viewport rectangle, so the console's guard band may keep geometry there that Vulkan's clip volume removes.
     pub const SCISSOR_BEYOND_VIEWPORT: &str = "scissor_wider_than_viewport";
-    /// A census name, not a refusal: the pixel stage exports the alpha channel to the Z target (EXP target 8, EN bit 3), which no field of
-    /// the depth block reads (`gfx103.json` DB_SHADER_CONTROL has no alpha-to-mask-from-Z field; Mesa reads it on GFX11 only).
+    /// A census name, not a refusal: the pixel stage exports the alpha channel to the Z target (EXP target 8, EN bit 3). The alpha to coverage reads it only
+    /// with DB_SHADER_CONTROL.COVERAGE_TO_MASK_ENABLE (bit 7; Mesa `radv_cmd_buffer.c` and `si_state_shaders.cpp`), and a draw with that bit and alpha to
+    /// mask on is refused (`PS_COVERAGE_TO_MASK`), so the dropped export is read by nothing.
     pub const MRTZ_ALPHA_IGNORED: &str = "mrtz_alpha_ignored";
     /// A census name, not a refusal: the pixel stage has an export with no enabled channel (EN=0) to a colour target or MRTZ, which the strict
     /// translation lowers as a no-write export (`rdna::translate::EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE`; RDNA 2 ISA Table 106 gives EN=0 the
@@ -138,8 +143,8 @@ pub mod refusal {
     /// mask (what the hardware then reads is no source's), or the program exports one and the bit is clear (whether the hardware drops the export has no
     /// source text either).
     pub const PS_MASK_EXPORT: &str = "ps_sample_mask_export";
-    /// DB_SHADER_CONTROL.COVERAGE_TO_MASK_ENABLE (bit 7): Mesa's `gfx103.json` names the field and neither RADV nor radeonsi writes it for a Vulkan or
-    /// GL state; no source says what it does here.
+    /// DB_SHADER_CONTROL.COVERAGE_TO_MASK_ENABLE (bit 7) with the draw's alpha to mask on: the bit makes alpha to coverage read MRTZ.a (RADV and radeonsi write it
+    /// only for that), and Vulkan's alpha to coverage reads the Location 0 output's alpha alone. With alpha to mask off the bit is read by nothing (`shader_control`).
     pub const PS_COVERAGE_TO_MASK: &str = "ps_coverage_to_mask"; 
     /// A guard band factor (PA_CL_GB_*_CLIP_ADJ, *_DISC_ADJ) below 1 or not a finite number (`guard_band`).
     pub const GUARD_BAND: &str = "guard_band_below_viewport";
@@ -785,9 +790,8 @@ fn clip_volume_predicate<P: rdna::seal::EvaluationPolicy>(
     if clip & (3 << 26) == 0 {
         return rdna::decide!(P, evaluation, "draw.state.clip_volume.normal_clip", Ok((false, true, discard)));
     }
-    if render_override & (1 << 16) != 0 {
-        return rdna::decide!(P, evaluation, "draw.state.clip_volume.clamp_disabled", Err(refusal::CLAMP_OFF));
-    }
+    // DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP (bit 16) is `viewport_clamp::decide`'s: it needs what the draw does with its depth.
+    let _ = render_override;
     // The hardware clamps to PA_SC_VPORT_ZMIN_0 and ZMAX_0, which must be an ordered range of numbers; when it is not the
     // viewport's, the draw has its own clamp range (`clamp_range`).
     let _ = depth;
@@ -872,35 +876,42 @@ fn sample_mask_predicate<P: rdna::seal::EvaluationPolicy>(
     rdna::decide!(P, evaluation, "draw.state.sample_mask.uniform", Ok([m | 0xFFFF_0000, !0]))
 }
 
-/// Alpha to coverage from DB_ALPHA_TO_MASK (0x28B70). ALPHA_TO_MASK_ENABLE (bit 0) clear is off whatever the dither words are.
-/// Set, the hardware dithers the coverage by the offsets (bits 8..15) and OFFSET_ROUND (bit 16): RADV writes the Vulkan
-/// state as offsets 3, 1, 0, 2 and OFFSET_ROUND 1 (`radv_emit_alpha_to_coverage_enable`, and radeonsi's `si_state.c` the same
-/// words). Any other dither is a coverage pattern Vulkan does not specify and is refused.
-pub fn alpha_to_coverage(word: u32) -> Result<bool, &'static str> {
-    admit_alpha_to_coverage(&mut rdna::seal::Evaluation::off(), word)
+/// Whether the draw's alpha to mask is on (rows R1 and R2 of the covdbs piece): DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE (bit 0 of 0x28B70) set
+/// and DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE (bit 11 of 0x2880C) clear. Mesa `gfx103.json` names DB_SHADER_CONTROL bit 11 ALPHA_TO_MASK_DISABLE:
+/// the shader turns the draw's alpha to mask off, so the PS5's result for a set bit is no alpha to mask, whatever the enable says. One AND and one
+/// compare per draw; the one reader every site that asks "is alpha to mask on" calls (the draw state, the pixel invocation, the order census).
+#[inline]
+pub fn alpha_to_mask_on(alpha_to_mask: u32, shader_control: u32) -> bool {
+    alpha_to_mask & 1 != 0 && shader_control & (1 << 11) == 0
+}
+
+/// Alpha to coverage from DB_ALPHA_TO_MASK (0x28B70) and DB_SHADER_CONTROL (0x2880C) (`alpha_to_mask_on`), for every value of the register.
+/// The offsets (ALPHA_TO_MASK_OFFSET0 to 3, bits 8..15) and OFFSET_ROUND (bit 16) are the dither of the conversion of alpha to a coverage mask
+/// per pixel of a quad (Mesa `gfx103.json` DB_ALPHA_TO_MASK; RADV writes offsets 3, 1, 0, 2 and rounding 1 for its Vulkan state,
+/// `radv_emit_alpha_to_coverage_enable`). Vulkan, Fragment Operations (`fragops.txt`, "Multisample Coverage"): "No specific algorithm is
+/// specified for converting the alpha value to a temporary coverage mask ... The algorithm may be different at different framebuffer coordinates."
+/// The dither is therefore how the card converts alpha to a mask, the card's own fixed-function way, and what the game asks for is the on or off
+/// the enable and the shader's disable bit give: every offset and rounding value is handled by the same Vulkan `alphaToCoverageEnable` (owner G251:
+/// the PS5's result for what the game asks, the PC's way for how). No shader that copies the AMD dither is built (not native).
+/// The result is never a refusal; the type stays a `Result` for the callers that carry it.
+pub fn alpha_to_coverage(word: u32, shader_control: u32) -> Result<bool, &'static str> {
+    admit_alpha_to_coverage(&mut rdna::seal::Evaluation::off(), word, shader_control)
 }
 
 #[inline]
 pub(super) fn admit_alpha_to_coverage<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, shader_control: u32,
 ) -> Result<bool, &'static str> {
-    let result = alpha_to_coverage_predicate(evaluation, word);
+    let result = alpha_to_coverage_predicate(evaluation, word, shader_control);
     rdna::consume_decision!(P, evaluation, "draw.state.alpha_to_coverage.consume", result)
 }
 
 #[inline]
 fn alpha_to_coverage_predicate<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, shader_control: u32,
 ) -> Result<bool, &'static str> {
-    if word & 1 == 0 {
-        return rdna::decide!(P, evaluation, "draw.state.alpha_to_coverage.disabled", Ok(false));
-    }
-    let rada = (3 << 8) | (1 << 10) | (2 << 14) | (1 << 16);
-    if word & !1 == rada {
-        rdna::decide!(P, evaluation, "draw.state.alpha_to_coverage.ordered_dither", Ok(true))
-    } else {
-        rdna::decide!(P, evaluation, "draw.state.alpha_to_coverage.unknown_dither", Err(refusal::ALPHA_TO_MASK_DITHER))
-    }
+    // One accepting decision: every register word is a value of the one PC state (alpha to coverage on or off), never a refusal.
+    rdna::decide!(P, evaluation, "draw.state.alpha_to_coverage.accepted", Ok(alpha_to_mask_on(word, shader_control)))
 }
 
 /// The Vulkan logic op for a ROP3 byte (CB_COLOR_CONTROL bits 16..23, enum `ROP3` of the register database): COPY (0xCC) is
@@ -1386,25 +1397,32 @@ pub fn gfx10_only_register(regs: &Regs) -> Option<&'static str> {
     WORDS.iter().find(|&&(addr, mask, _)| ctx(regs, addr) & mask != 0).map(|&(_, _, name)| name)
 }
 
-/// DB_SHADER_CONTROL bits the translated pixel stage does not honour: COVERAGE_TO_MASK_ENABLE (bit 7) is refused by name (`PS_COVERAGE_TO_MASK`);
-/// MASK_EXPORT_ENABLE (bit 8) is `mask_export`'s, decided where the program is known.
-pub fn shader_control(word: u32) -> Result<(), &'static str> {
-    admit_shader_control(&mut rdna::seal::Evaluation::off(), word)
+/// DB_SHADER_CONTROL bits the translated pixel stage does not honour: COVERAGE_TO_MASK_ENABLE (bit 7) with the draw's alpha to mask on
+/// (`alpha_to_mask_on`) is refused by name (`PS_COVERAGE_TO_MASK`); MASK_EXPORT_ENABLE (bit 8) is `mask_export`'s, decided where the program is known.
+///
+/// COVERAGE_TO_MASK_ENABLE selects the alpha that alpha to coverage reads: Mesa writes it for "the alpha value from MRTZ.a for alpha-to-coverage when
+/// alpha-to-one is also enabled" (RADV `radv_cmd_buffer.c`, gfx level below 11) and radeonsi from `alpha_to_coverage_via_mrtz` (`si_state_shaders.cpp`,
+/// gfx 10.3 and below), so with alpha to coverage off it names no alpha anything reads and both values are the same draw (best evidence, named: PAL's
+/// `DetermineBinningOnOff` counts the bit beside KILL_ENABLE as a way the pixel stage can kill, which the pipeline's own alpha to mask enable gates in
+/// every driver that writes it). With alpha to coverage on, Vulkan's alpha to coverage reads the alpha of the Location 0 output alone and no Vulkan
+/// state picks another source, so the MRTZ alpha form is a translator form this draw state does not give: refused.
+pub fn shader_control(word: u32, alpha_to_mask: u32) -> Result<(), &'static str> {
+    admit_shader_control(&mut rdna::seal::Evaluation::off(), word, alpha_to_mask)
 }
 
 #[inline]
 pub(super) fn admit_shader_control<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, alpha_to_mask: u32,
 ) -> Result<(), &'static str> {
-    let result = shader_control_predicate(evaluation, word);
+    let result = shader_control_predicate(evaluation, word, alpha_to_mask);
     rdna::consume_decision!(P, evaluation, "draw.state.shader_control.consume", result)
 }
 
 #[inline]
 fn shader_control_predicate<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, alpha_to_mask: u32,
 ) -> Result<(), &'static str> {
-    if word & 0x80 != 0 {
+    if word & 0x80 != 0 && alpha_to_mask_on(alpha_to_mask, word) {
         rdna::decide!(P, evaluation, "draw.state.shader_control.unsupported", Err(refusal::PS_COVERAGE_TO_MASK))
     } else {
         rdna::decide!(P, evaluation, "draw.state.shader_control.supported", Ok(()))
@@ -2443,7 +2461,8 @@ mod tests {
         // Both disables: the clamp, when it is on and over the viewport's range (either order of the depth values).
         assert_eq!(clip_volume(dx | (3 << 26), 0, zmin, zmax, range), Ok((true, false, false)));
         assert_eq!(clip_volume(dx | (3 << 26), 0, zmin, zmax, [range[1], range[0]]), Ok((true, false, false)));
-        assert_eq!(clip_volume(dx | (3 << 26), 1 << 16, zmin, zmax, range), Err(refusal::CLAMP_OFF));
+        // DISABLE_VIEWPORT_CLAMP is `viewport_clamp::decide`'s now (it needs the draw's depth use): this function's answer does not depend on it.
+        assert_eq!(clip_volume(dx | (3 << 26), 1 << 16, zmin, zmax, range), Ok((true, false, false)));
         // Another range than the viewport's is the draw's own clamp range; an unordered one or a NaN is not a range.
         assert_eq!(clip_volume(dx | (3 << 26), 0, 0.5f32.to_bits(), zmax, range), Ok((true, false, false)));
         assert_eq!(clamp_range(dx | (3 << 26), 0.5f32.to_bits(), zmax, range), Some([0.5f32.to_bits(), zmax]));
@@ -2487,13 +2506,46 @@ mod tests {
     }
 
     #[test]
-    fn alpha_to_coverage_is_radvs_dither_or_off() {
+    fn a2m_reset_word_aa00_unchanged() {
+        // The title's word (the reset value: enable clear, offsets 2, 2, 2, 2, round 0) and RADV's own enabled word are what they always were.
         let radv = (3 << 8) | (1 << 10) | (2 << 14) | (1 << 16);
-        assert_eq!(alpha_to_coverage(0xAA00), Ok(false), "the title's disabled word");
-        assert_eq!(alpha_to_coverage(0), Ok(false));
-        assert_eq!(alpha_to_coverage(radv | 1), Ok(true));
-        assert_eq!(alpha_to_coverage(0xAA01), Err(refusal::ALPHA_TO_MASK_DITHER));
-        assert_eq!(alpha_to_coverage(1), Err(refusal::ALPHA_TO_MASK_DITHER));
+        assert_eq!(alpha_to_coverage(0xAA00, 0), Ok(false), "the title's disabled word");
+        assert_eq!(alpha_to_coverage(0, 0), Ok(false));
+        assert_eq!(alpha_to_coverage(radv | 1, 0), Ok(true));
+        // The shader words the saves write (0, 0x10, 0x50, 0x52, 0x810, 0x1410, 0x20600) do not change the disabled word's result.
+        for shader in [0u32, 0x10, 0x50, 0x52, 0x810, 0x1410, 0x20600] {
+            assert_eq!(alpha_to_coverage(0xAA00, shader), Ok(false), "shader {shader:#x}");
+        }
+    }
+
+    /// Rows R1 of the covdbs piece (DB_ALPHA_TO_MASK ALPHA_TO_MASK_OFFSET0 to 3 and OFFSET_ROUND, rows 84 to 88): every one of the 2^9 dither words
+    /// is the card's own alpha to coverage when the enable is set, and off when it is clear; never a refusal.
+    #[test]
+    fn a2m_every_offset_and_round_value_is_alpha_to_coverage() {
+        for dither in 0..(1u32 << 9) {
+            let word = dither << 8;
+            assert_eq!(alpha_to_coverage(word | 1, 0), Ok(true), "enable set, dither {dither:#x}");
+            assert_eq!(alpha_to_coverage(word, 0), Ok(false), "enable clear, dither {dither:#x}");
+            assert_eq!(alpha_to_coverage(word | 1, 1 << 11), Ok(false), "disabled for the shader, dither {dither:#x}");
+        }
+        // The fields one at a time, every value of each (offsets are two bits from bit 8, OFFSET_ROUND is bit 16).
+        for (lo, bits) in [(8u32, 2u32), (10, 2), (12, 2), (14, 2), (16, 1)] {
+            for v in 0..(1u32 << bits) {
+                assert_eq!(alpha_to_coverage(1 | (v << lo), 0), Ok(true), "field at {lo} = {v}");
+            }
+        }
+    }
+
+    /// Row R2 (DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE, row 77): the four pairs of the enable and the disable bit; the other bits of the shader word change nothing.
+    #[test]
+    fn a2m_disable_bit_turns_alpha_to_coverage_off() {
+        for (enable, disable, want) in [(0u32, 0u32, false), (1, 0, true), (0, 1, false), (1, 1, false)] {
+            for other in [0u32, 0x10, 0x52, 0x1410, 0x20600, !(1 << 11)] {
+                let shader = other & !(1 << 11) | (disable << 11);
+                assert_eq!(alpha_to_coverage(0x1AA00 | enable, shader), Ok(want), "enable {enable} disable {disable} other {other:#x}");
+                assert_eq!(alpha_to_mask_on(0x1AA00 | enable, shader), want);
+            }
+        }
     }
 
     #[test]
@@ -2562,11 +2614,15 @@ mod tests {
         assert_eq!(points(p, l, 1 << 16, unit.0, unit.1), Ok(POINT_SIZE_VERTEX), "the vertex stage's size");
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::POINT, 0, 8 | (8 << 16), 8 | (8 << 16)), Ok(8));
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::LINE, 0, 0, 0), Ok(8));
-        assert_eq!(shader_control(0x1410), Ok(()));
-        assert_eq!(shader_control(0x80), Err(refusal::PS_COVERAGE_TO_MASK));
-        assert_eq!(shader_control(0x180), Err(refusal::PS_COVERAGE_TO_MASK));
+        assert_eq!(shader_control(0x1410, 0), Ok(()));
+        // COVERAGE_TO_MASK_ENABLE (bit 7, covdbs row 73): refused only with the draw's alpha to mask on (the enable set, DB_SHADER_CONTROL bit 11 clear).
+        assert_eq!(shader_control(0x80, 0), Ok(()), "alpha to mask off: the bit is read by nothing");
+        assert_eq!(shader_control(0x180, 0xAA00), Ok(()));
+        assert_eq!(shader_control(0x80, 1), Err(refusal::PS_COVERAGE_TO_MASK));
+        assert_eq!(shader_control(0x180, 0x1AA01), Err(refusal::PS_COVERAGE_TO_MASK));
+        assert_eq!(shader_control(0x80 | (1 << 11), 1), Ok(()), "disabled for the shader: no alpha to mask");
         // The mask export bit is the program's: both values with and without the export.
-        assert_eq!(shader_control(0x100), Ok(()));
+        assert_eq!(shader_control(0x100, 1), Ok(()));
         for word in [0u32, 0x1410, 0x100, 0x1510, 0xFFFF_FE7F] {
             assert_eq!(mask_export(word, word & 0x100 != 0), Ok(()), "{word:#x}");
             assert_eq!(mask_export(word, word & 0x100 == 0), Err(refusal::PS_MASK_EXPORT), "{word:#x}");
@@ -3224,15 +3280,16 @@ mod tests {
     }
 
     #[test]
-    fn each_alpha_to_mask_field_is_radvs_value_or_refused() {
-        // ALPHA_TO_MASK_OFFSET0..3 are two bits each from bit 8, OFFSET_ROUND is bit 16; RADV's words are 3, 1, 0, 2 and 1.
+    fn each_alpha_to_mask_field_changes_nothing_but_the_enable() {
+        // ALPHA_TO_MASK_OFFSET0..3 are two bits each from bit 8, OFFSET_ROUND is bit 16; RADV's words are 3, 1, 0, 2 and 1. Any value of any field is the
+        // same alpha to coverage as RADV's word (the dither is the card's own conversion).
         let radv = [(8, 2, 3), (10, 2, 1), (12, 2, 0), (14, 2, 2), (16, 1, 1)];
         let word = radv.iter().fold(1u32, |w, &(lo, _, v)| w | v << lo);
-        assert_eq!(alpha_to_coverage(word), Ok(true));
-        for &(lo, bits, want) in &radv {
+        assert_eq!(alpha_to_coverage(word, 0), Ok(true));
+        for &(lo, bits, _) in &radv {
             for v in 0..(1u32 << bits) {
                 let w = word & !(((1 << bits) - 1) << lo) | v << lo;
-                assert_eq!(alpha_to_coverage(w), if v == want { Ok(true) } else { Err(refusal::ALPHA_TO_MASK_DITHER) }, "field at {lo} = {v}");
+                assert_eq!(alpha_to_coverage(w, 0), Ok(true), "field at {lo} = {v}");
             }
         }
     }
@@ -3384,7 +3441,7 @@ mod tests {
         for (state, r) in production_states() {
             // Registers a rule reads that this state holds a value for are all taken; a register not held is not the state's (the draw refuses it unwritten).
             if named(&r, 0x28B70) {
-                assert_eq!(alpha_to_coverage(at(&r, 0x28B70)), Ok(false), "{state} DB_ALPHA_TO_MASK");
+                assert_eq!(alpha_to_coverage(at(&r, 0x28B70), at(&r, 0x2880C)), Ok(false), "{state} DB_ALPHA_TO_MASK");
             }
             if named(&r, 0x28C38) && named(&r, 0x28C3C) {
                 assert!(sample_mask(at(&r, 0x28C38), at(&r, 0x28C3C)).is_ok(), "{state} PA_SC_AA_MASK");
@@ -3403,7 +3460,7 @@ mod tests {
                 }
             }
             if named(&r, 0x2880C) {
-                assert_eq!(shader_control(at(&r, 0x2880C)), Ok(()), "{state} DB_SHADER_CONTROL");
+                assert_eq!(shader_control(at(&r, 0x2880C), at(&r, 0x28B70)), Ok(()), "{state} DB_SHADER_CONTROL");
             }
             if named(&r, 0x28814) && named(&r, 0x2881C) && named(&r, 0x28B94) && named(&r, 0x2820C) && named(&r, 0x28238) {
                 for lines in [false, true] {

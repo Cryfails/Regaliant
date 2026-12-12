@@ -4141,7 +4141,7 @@ fn early_ok(ctx: &dyn Fn(u32) -> u32) -> bool {
     let z_write = dctl & 6 == 6;
     let s_write = dctl & 1 != 0 && (ctx(DB_STENCILREFMASK) | ctx(DB_STENCILREFMASK_BF)) & 0x00FF_0000 != 0 && ctx(DB_STENCIL_CONTROL) & 0xFF_FFFF != 0;
     let exports = dsc & (0x7 | 0x3 << 7) != 0;
-    let may_kill = dsc & (1 << 6) != 0 || ctx(DB_ALPHA_TO_MASK) & 1 != 0;
+    let may_kill = dsc & (1 << 6) != 0 || super::drawstate::alpha_to_mask_on(ctx(DB_ALPHA_TO_MASK), dsc);
     OPTIONS.early_auto && !exports && (!may_kill || !(z_write || s_write))
 }
 

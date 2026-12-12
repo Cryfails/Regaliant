@@ -2117,17 +2117,19 @@ fn a_pixel_program_that_writes_memory_takes_the_order_of_the_tests_its_word_name
 /// EXEC_ON_NOOP set, keep the stage; the census counts it (`ps_noop_no_fragment_stage`).
 #[test]
 fn a_draw_with_exec_on_noop_clear_and_no_consumer_binds_no_fragment_stage() {
-    let run = |shader: u32, dctl: u32, targets_mask: u32| {
+    let run_with = |shader: u32, dctl: u32, targets_mask: u32, alpha_to_mask: u32| {
         let mut r = rig();
         *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(io(0xbb, vec![bind(2, BindingKind::SgprData)], vec![])))));
         let mut regs = regs_with_depth(0x10d0980000, dctl, false);
         set(&mut regs, 0x2880C, shader);
         set(&mut regs, 0x28238, targets_mask);
+        set(&mut regs, 0x28B70, alpha_to_mask);
         let v = r.auto(&regs);
         let log = r.take();
         let shaders: Vec<String> = log.iter().filter(|l| l.starts_with("shaders ")).cloned().collect();
         (v, shaders)
     };
+    let run = |shader: u32, dctl: u32, targets_mask: u32| run_with(shader, dctl, targets_mask, 0);
     let zwrite = 0x2 | 0x4 | (1 << 4);
     let (with_stage, without) = (vec!["shaders 11 Some(12)".to_string()], vec!["shaders 11 None".to_string()]);
     // No colour slot written (CB_TARGET_MASK 0), EXEC_ON_NOOP clear: no stage, whatever Z_ORDER and the depth state say.
@@ -2140,8 +2142,14 @@ fn a_draw_with_exec_on_noop_clear_and_no_consumer_binds_no_fragment_stage() {
     // A kill is a consumer when the draw writes depth (when it only tests it nothing is drawn at all: the draw is inert,
     // and `targets::ps_no_consumer` is tested for that case beside the rule).
     assert_eq!(run((1 << 4) | (1 << 6), zwrite, 0), (Verdict::Done, with_stage.clone()));
-    // DB_SHADER_CONTROL bit 7 (COVERAGE_TO_MASK_ENABLE) has its own refusal.
-    assert_eq!(run((1 << 4) | (1 << 7), zwrite, 0).0, Verdict::Skip(crate::gpu::native_frame::drawstate::refusal::PS_COVERAGE_TO_MASK));
+    // DB_SHADER_CONTROL bit 7 (COVERAGE_TO_MASK_ENABLE) has its own refusal with the alpha to mask on; with it off the bit is read by nothing, and the
+    // program that can change the depth write by it (`ps_no_consumer`'s `changes_write`) keeps the stage.
+    assert_eq!(run_with((1 << 4) | (1 << 7), zwrite, 0, 1).0, Verdict::Skip(crate::gpu::native_frame::drawstate::refusal::PS_COVERAGE_TO_MASK));
+    assert_eq!(run_with((1 << 4) | (1 << 7), zwrite, 0, 0), (Verdict::Done, with_stage.clone()));
+    // ALPHA_TO_MASK_DISABLE (bit 11) with the enable set: no alpha to mask, so nothing can change the write and a no-consumer draw has no stage.
+    assert_eq!(run_with((1 << 4) | (1 << 11), zwrite, 0, 1), (Verdict::Done, without.clone()));
+    // The enable set, bit 11 clear: alpha to mask can drop a sample, so it is a consumer of a depth write.
+    assert_eq!(run_with(1 << 4, zwrite, 0, 1), (Verdict::Done, with_stage.clone()));
     // Bit 8 (MASK_EXPORT_ENABLE) requires an actual shader export when the fragment stage is used.
     assert_eq!(run((1 << 4) | (1 << 8), zwrite, 0xF).0, Verdict::Skip(crate::gpu::native_frame::drawstate::refusal::PS_MASK_EXPORT));
     // The default word with a colour slot: nothing changes for a draw.
@@ -2273,7 +2281,8 @@ fn primitive_ordered_pixel_shading_records_only_with_the_offered_ordered_module(
 fn exec_if_overlapped_refuses_before_a_stage_or_fixed_resolve_can_bypass_it() {
     use targets::refusal as ps;
     for pixel_consumer in [false, true] {
-        for order in [0, 1 << 16] {
+        // EXEC_IF_OVERLAPPED beside the ordered pixel shader (the one encoding refused); alone it is read by nothing (`targets::pops_request`).
+        for order in [1 << 16] {
             for fixed_resolve in [false, true] {
                 let mut r = storing_rig(false);
                 r.live = true;
@@ -2303,7 +2312,7 @@ fn pops_survey_names_the_refusal_even_without_stages_or_a_store_program() {
     use targets::refusal as ps;
     for (shader, want) in [
         (1 << 16, ps::PS_OVERLAP_ORDER_UNOFFERED),
-        (1 << 17, ps::DB_SHADER_ORDER_UNMODELED),
+        ((1 << 17) | (1 << 16), ps::DB_SHADER_ORDER_UNMODELED),
         ((1 << 17) | (1 << 16) | (5 << 20), ps::POPS_OVERLAP_SAMPLES_RESERVED),
     ] {
         for stage_prepared in [false, true] {
@@ -3318,8 +3327,9 @@ fn ps_invoke_disable_with_a_depth_plane_binds_no_fragment_shader_and_runs_depth_
     let s = state_of(&regs, &t, &f, ColorSelect::of(&regs, 0), false).unwrap();
     assert!(s.depth_test && s.depth_write && !s.rasterizer_discard, "the draw is not a discard: depth is written");
     assert_eq!(s.color_count, 0);
-    // The DB copy bits and a depth clear beside it stay refused (never loosened), and a bit above 13 too.
-    for bit in [1u32 << 2, 1 << 3, 1 << 7, 1 << 8, 1 << 11, 1 << 14, 1 << 31] {
+    // The DB copy bits and a depth clear beside it stay refused (never loosened), and a bit above 13 too. The copy parameters (bits 7 to 11) are read
+    // only by a copy (`depth_block::render_control_allowed`): alone they are no refusal, with a copy bit they are.
+    for bit in [1u32 << 2, 1 << 3, (1 << 7) | (1 << 2), (1 << 8) | (1 << 3), (1 << 11) | (1 << 2), 1 << 14, 1 << 31] {
         let (verdict, log, _) = run(PS_INVOKE_DISABLE | bit, false, dctl);
         assert!(matches!(verdict, Verdict::Skip(_)), "bit {bit:#x} {log:#?}");
         assert_eq!(count(&log, "draw"), 0);
@@ -3670,12 +3680,14 @@ fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
     set(&mut clamp, 0x282D0, 0.25f32.to_bits());
     let s = state(&clamp, 1).unwrap();
     assert_eq!(s.clamp_range.map(|r| r.map(f32::from_bits)), Some([0.25, 1.0]));
-    // An unordered range is not one; the clamp off in DB_RENDER_OVERRIDE is still refused.
+    // An unordered range is not one. The clamp off in DB_RENDER_OVERRIDE on a draw with no depth test is the same state as the clamp on
+    // (`viewport_clamp::decide`: the depth is not consumed; the rules with a depth test are that module's tests).
     set(&mut clamp, 0x282D0, 2f32.to_bits());
     assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::CLAMP_RANGE));
     set(&mut clamp, 0x282D0, 0f32.to_bits());
+    let on = state(&clamp, 1).unwrap();
     set(&mut clamp, 0x2800C, 1 << 16);
-    assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::CLAMP_OFF));
+    assert_eq!(state(&clamp, 1).unwrap(), on);
 }
 
 #[test]
@@ -8151,14 +8163,14 @@ pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::sea
         assert_eq!(ds::admit_sample_mask(&mut evaluation, w0, w1).is_ok(), valid);
     }
     let valid_dither = 0x18700;
-    for (word, expected) in [(0, Ok(false)), (u32::MAX & !1, Ok(false)), (valid_dither | 1, Ok(true)),
-        (1, Err(ds::refusal::ALPHA_TO_MASK_DITHER)), ((valid_dither ^ 0x100) | 1, Err(ds::refusal::ALPHA_TO_MASK_DITHER))] {
+    for (word, shader, expected) in [(0, 0, false), (u32::MAX & !1, 0, false), (valid_dither | 1, 0, true), (1, 0, true),
+        ((valid_dither ^ 0x100) | 1, 0, true), (valid_dither | 1, 1 << 11, false), (u32::MAX, u32::MAX, false)] {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None).unwrap();
-        assert_eq!(ds::admit_alpha_to_coverage(&mut evaluation, word), expected);
+        assert_eq!(ds::admit_alpha_to_coverage(&mut evaluation, word, shader), Ok(expected));
     }
-    for word in [0, 0x100, 0x80, u32::MAX] {
+    for (word, a2m) in [(0, 1), (0x100, 1), (0x80, 1), (u32::MAX, 1), (0x80, 0), (u32::MAX, 0), (0x80 | 1 << 11, 1), (u32::MAX, u32::MAX)] {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.shader_control", 0, None).unwrap();
-        assert_eq!(ds::admit_shader_control(&mut evaluation, word).is_ok(), word & 0x80 == 0);
+        assert_eq!(ds::admit_shader_control(&mut evaluation, word, a2m).is_ok(), !(word & 0x80 != 0 && ds::alpha_to_mask_on(a2m, word)));
     }
     for active in [false, true] {
         for (lo, hi) in [(0.0, 1.0), (-1.0, 2.0), (f32::NEG_INFINITY, f32::INFINITY), (f32::NAN, 1.0), (0.0, -f32::NAN)] {
@@ -8260,7 +8272,7 @@ pub(in crate::gpu::native_frame) fn seal_draw_geometry_state_fixture() -> rdna::
         (0, 0, z[0], z[1], true), (3 << 26, 0, z[0], z[1], true),
         (1 << 26, 0, z[0], z[1], false), (1 << 16, 0, z[0], z[1], false),
         (1, 0, z[0], z[1], false), (1 << 18, 0, z[0], z[1], false),
-        (3 << 26, 1 << 16, z[0], z[1], false), (3 << 26, 0, z[1], z[0], false),
+        (3 << 26, 1 << 16, z[0], z[1], true), (3 << 26, 0, z[1], z[0], false),
     ] {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.clip_volume", 0, None).unwrap();
         assert_eq!(ds::admit_clip_volume(&mut evaluation, clip, override_word, min, max, z).is_ok(), accepted);

@@ -5,8 +5,10 @@
 //!
 //! Sources (quoted in the comments where each is used):
 //! - Mesa `src/amd/registers/gfx10-rsrc.json`, enum `GFX10_FORMAT` (ids and names: `MESA_GFX10_FORMAT`).
-//! - Mesa `src/amd/registers/gfx10.json` (the gfx10 family file the gfx103 registers share), enums `ColorFormat`, `SurfaceNumber`
-//!   (the CB NUMBER_TYPE field) and `SurfaceSwap` (the COMP_SWAP field): `MESA_COLOR_FORMAT`, `MESA_NUMBER_TYPE`, `MESA_SURFACE_SWAP`.
+//! - Mesa `src/amd/registers/gfx10.json` (the gfx10 family file) and `gfx103.json` (the RDNA2 file the PS5's registers are), enums `ColorFormat`,
+//!   `SurfaceNumber` (the CB NUMBER_TYPE field) and `SurfaceSwap` (the COMP_SWAP field): `MESA_COLOR_FORMAT`, `MESA_NUMBER_TYPE`,
+//!   `MESA_SURFACE_SWAP`. The one difference of the two files in the ColorFormat enum is value 24: `COLOR_RESERVED_24` in gfx10.json,
+//!   `COLOR_5_9_9_9` in gfx103.json; the RDNA2 file is the table's source for 24.
 //! - RDNA2 ISA Table 45 / Table 47 (the T# FORMAT field, 9 bits: ids 0..=511) and Linux `gc_10_3_0_sh_mask.h`
 //!   `CB_COLOR0_INFO__FORMAT` (bits 6:2), `__NUMBER_TYPE` (bits 10:8), `__COMP_SWAP` (bits 12:11).
 //! - Vulkan spec, chapter Formats: a packed format names its components from the most significant bit down
@@ -66,7 +68,7 @@ const MESA_COLOR_FORMAT: [(u32, &str); 32] = [
     (12, "16_16_16_16"), (13, "RESERVED_13"), (14, "32_32_32_32"), (15, "RESERVED_15"),
     (16, "5_6_5"), (17, "1_5_5_5"), (18, "5_5_5_1"), (19, "4_4_4_4"),
     (20, "8_24"), (21, "24_8"), (22, "X24_8_32_FLOAT"), (23, "RESERVED_23"),
-    (24, "RESERVED_24"), (25, "RESERVED_25"), (26, "RESERVED_26"), (27, "RESERVED_27"),
+    (24, "5_9_9_9"), (25, "RESERVED_25"), (26, "RESERVED_26"), (27, "RESERVED_27"),
     (28, "RESERVED_28"), (29, "RESERVED_29"), (30, "RESERVED_30"), (31, "2_10_10_10_6E4"),
 ];
 
@@ -324,9 +326,9 @@ fn every_cb_format_number_type_pair_maps_or_is_refused() {
             }
         }
     }
-    // 43 pairs map (8: 5, 16: 5, 8_8: 5, 32: 3, 16_16: 5, 10_11_11: 1, 2_10_10_10: 2, 8_8_8_8: 5, 32_32: 3, 16_16_16_16: 5,
-    // 32_32_32_32: 3, 5_6_5: 1); the other 213 are refused.
-    assert_eq!((mapped, refused), (43, 213));
+    // 44 pairs map (8: 5, 16: 5, 8_8: 5, 32: 3, 16_16: 5, 10_11_11: 1, 2_10_10_10: 2, 8_8_8_8: 5, 32_32: 3, 16_16_16_16: 5,
+    // 32_32_32_32: 3, 5_6_5: 1, 5_9_9_9: 1); the other 212 are refused.
+    assert_eq!((mapped, refused), (44, 212));
     // Values the fields cannot hold are no pair either.
     for (fmt, ntype) in [(32u32, 0u32), (255, 7), (10, 8), (10, 0xff), (u32::MAX, 0)] {
         assert_eq!(cb_format(fmt, ntype, 0), None, "FORMAT {fmt} NUMBER_TYPE {ntype}");
@@ -357,7 +359,10 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
             let base = cb_format(fmt, ntype, 0);
             for swap in 0..4u32 {
                 let got = cb_format(fmt, ntype, swap);
-                assert_eq!(got, oracle::cb_format(fmt, ntype, swap), "CB {fmt}/{ntype}/{swap}");
+                // The old core's table (a hint only) has no 5_9_9_9 pair; every other pair is the same.
+                if fmt != 24 {
+                    assert_eq!(got, oracle::cb_format(fmt, ntype, swap), "CB {fmt}/{ntype}/{swap}");
+                }
                 let want = match (base, swap) {
                     (None, _) => None,
                     (Some(f), 0) => Some(f),
@@ -375,8 +380,8 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
             }
         }
     }
-    // ALT maps three of the 43 pairs; 40 are refused by name.
-    assert_eq!((alt_mapped, alt_refused), (3, 40));
+    // ALT maps three of the 44 pairs; 41 are refused by name.
+    assert_eq!((alt_mapped, alt_refused), (3, 41));
     assert_eq!(cb_format(10, 0, 1), Some(vk::Format::B8G8R8A8_UNORM));
     assert_eq!(cb_format(10, 6, 1), Some(vk::Format::B8G8R8A8_SRGB));
     assert_eq!(cb_format(9, 0, 1), Some(vk::Format::A2R10G10B10_UNORM_PACK32));
@@ -386,7 +391,7 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
 
     // Through the store's entry point (`color_target_spec`): every (FORMAT, NUMBER_TYPE, COMP_SWAP) the 12 bits of CB_COLOR0_INFO
     // hold gives the table's format, or `target_format_unmapped`; FORMAT 0 is no target (`target_not_bound`); the sRGB number type
-    // on the 8 and 8_8 formats stays refused by the store, whatever the table says.
+    // on the 8 and 8_8 formats is the table's R8_SRGB and R8G8_SRGB (the same AMD image formats the T# path decodes).
     let mut r = Regs::new();
     let slot = 1u32;
     set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000);
@@ -401,8 +406,6 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
                 let table = cb_format(fmt, ntype, swap);
                 let want = if fmt == 0 {
                     Err(name::TARGET_UNBOUND)
-                } else if ntype == 6 && [1, 3].contains(&fmt) {
-                    Err(name::TARGET_FORMAT)
                 } else {
                     table.ok_or(name::TARGET_FORMAT)
                 };
@@ -538,4 +541,132 @@ fn reverse_format_facts_keep_every_old_size_and_distinguish_copy_planes() {
     assert_eq!(format_table::buffer_format(72), Some(F::R32G32B32_UINT));
     assert_eq!(format_table::color(F::R32G32B32_UINT).unwrap().block.bytes, 12);
     assert_eq!(texture_spec(&with_format(72)).unwrap_err(), name::TEXTURE_FORMAT);
+}
+
+// ---- covcb: CB_COLORn_INFO FORMAT, NUMBER_TYPE and COMP_SWAP, and CB_COLORn_VIEW SLICE_MAX ----
+
+/// Every triple the 12 bits of CB_COLORn_INFO hold (FORMAT 0..31 x NUMBER_TYPE 0..7 x COMP_SWAP 0..3 = 1024), against the rule written from
+/// the sources: swap 0 is the Vulkan format the component widths and number type name (`expected_vulkan`, from Mesa `gfx103.json` ColorFormat and
+/// SurfaceNumber, with COLOR_5_9_9_9 = 24 of the RDNA2 file), swap 1 (SWAP_ALT) is the red-blue exchange of the three formats the table names, swaps
+/// 2 and 3 (the reversed forms) and every format the sources do not define are refused. The SRGB number type of the 8 and 8_8 formats is the
+/// R8_SRGB and R8G8_SRGB of the gfx10 image formats 8_SRGB and 8_8_SRGB (128 and 129), and 5_9_9_9 FLOAT is E5B9G9R9_UFLOAT_PACK32 (132).
+#[test]
+fn covcb_color_triple_every_value() {
+    let alt = |f: vk::Format| match f {
+        vk::Format::R8G8B8A8_UNORM => Some(vk::Format::B8G8R8A8_UNORM),
+        vk::Format::R8G8B8A8_SRGB => Some(vk::Format::B8G8R8A8_SRGB),
+        vk::Format::A2B10G10R10_UNORM_PACK32 => Some(vk::Format::A2R10G10B10_UNORM_PACK32),
+        _ => None,
+    };
+    let mut mapped = 0;
+    for fmt in 0..32u32 {
+        for ntype in 0..8u32 {
+            let layout = color_layout(fmt).unwrap();
+            let base = expected_vulkan(layout, number_name(ntype).unwrap());
+            for swap in 0..4u32 {
+                let want = match (base, swap) {
+                    (None, _) => None,
+                    (Some(f), 0) => Some(f),
+                    (Some(f), 1) => alt(f),
+                    _ => None,
+                };
+                assert_eq!(cb_format(fmt, ntype, swap), want, "FORMAT {fmt} ({layout}) NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                mapped += want.is_some() as u32;
+            }
+        }
+    }
+    // 44 pairs at swap 0 and the three exchanged forms.
+    assert_eq!(mapped, 47);
+    // The forms the work added, and the neighbours that stay refused by name.
+    assert_eq!(cb_format(1, 6, 0), Some(vk::Format::R8_SRGB));
+    assert_eq!(cb_format(3, 6, 0), Some(vk::Format::R8G8_SRGB));
+    assert_eq!(cb_format(24, 7, 0), Some(vk::Format::E5B9G9R9_UFLOAT_PACK32));
+    for (fmt, ntype) in [(24u32, 0u32), (24, 1), (24, 4), (24, 5), (24, 6), (23, 7), (25, 7), (7, 7), (8, 0), (17, 0), (18, 0), (19, 0), (20, 0), (21, 0), (22, 7), (1, 2), (1, 3), (3, 2), (3, 3)] {
+        for swap in 0..4 {
+            assert_eq!(cb_format(fmt, ntype, swap), None, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+        }
+    }
+    // Through the store's entry point (the register word), every triple is the table's format or `target_format_unmapped`; FORMAT 0 is no target.
+    let mut r = Regs::new();
+    set(&mut r, 0x28C60, 0x10bf_9000);
+    set(&mut r, 0x28EC0, (63 << 14) | 31);
+    set(&mut r, 0x28EE0, 27 << 14);
+    for fmt in 0..32u32 {
+        for ntype in 0..8u32 {
+            for swap in 0..4u32 {
+                set(&mut r, 0x28C70, (fmt << 2) | (ntype << 8) | (swap << 11));
+                let want = if fmt == 0 { Err(name::TARGET_UNBOUND) } else { cb_format(fmt, ntype, swap).ok_or(name::TARGET_FORMAT) };
+                assert_eq!(color_target_spec(&r, 0).map(|t| t.format), want, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+            }
+        }
+    }
+    // Must change nothing: the pairs the saves reach.
+    for (fmt, ntype, want) in [(1, 0, vk::Format::R8_UNORM), (2, 0, vk::Format::R16_UNORM), (3, 0, vk::Format::R8G8_UNORM), (5, 7, vk::Format::R16G16_SFLOAT),
+        (9, 0, vk::Format::A2B10G10R10_UNORM_PACK32), (10, 0, vk::Format::R8G8B8A8_UNORM), (10, 6, vk::Format::R8G8B8A8_SRGB), (12, 7, vk::Format::R16G16B16A16_SFLOAT),
+        (6, 7, vk::Format::B10G11R11_UFLOAT_PACK32), (4, 4, vk::Format::R32_UINT)] {
+        assert_eq!(cb_format(fmt, ntype, 0), Some(want));
+    }
+}
+
+/// A colour target of a format the device does not list as COLOR_ATTACHMENT stops by name: the usage the spec was made with (`usage_by_features`)
+/// leaves the bit out and `color_target_usage_offered` refuses it, for the formats the work admitted (R8_SRGB, R8G8_SRGB, E5B9G9R9_UFLOAT_PACK32)
+/// and for the ones always there, with made-up device reports (the same code on every device); a texture or depth image never needs the bit, and a
+/// device that offers it admits the target.
+#[test]
+fn covcb_a_colour_target_needs_the_formats_attachment_feature() {
+    use vk::FormatFeatureFlags as Ft;
+    let sampled = Ft::SAMPLED_IMAGE | Ft::TRANSFER_SRC | Ft::TRANSFER_DST;
+    for format in [vk::Format::R8_SRGB, vk::Format::R8G8_SRGB, vk::Format::E5B9G9R9_UFLOAT_PACK32, vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT] {
+        for (features, offered) in [(sampled, false), (sampled | Ft::COLOR_ATTACHMENT, true), (sampled | Ft::COLOR_ATTACHMENT | Ft::COLOR_ATTACHMENT_BLEND | Ft::STORAGE_IMAGE, true)] {
+            let usage = crate::gpu::native_frame::images::createinfo::usage_by_features(features, format, false);
+            assert_eq!(usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT), offered, "{format:?} {features:?}");
+            assert_eq!(create::color_target_usage_offered(Made::Color, false, usage), offered, "{format:?} {features:?}");
+            // A texture is made with or without the bit; a volume never has it and is no colour target.
+            assert!(create::color_target_usage_offered(Made::Texture, false, usage));
+            assert!(create::color_target_usage_offered(Made::Color, true, usage));
+        }
+    }
+    // A depth image is made for DEPTH_STENCIL_ATTACHMENT, not this usage.
+    let depth = crate::gpu::native_frame::images::createinfo::usage_by_features(sampled, vk::Format::D32_SFLOAT, false);
+    assert!(create::color_target_usage_offered(Made::Depth, false, depth));
+}
+
+/// CB_COLORn_VIEW.SLICE_MAX (bits 25:13) is 13 bits wide, 0 to 8191. The decode takes every value as the slot's layers (`color_view_slices`);
+/// the layer count a device cannot hold is the device's limit (`VkPhysicalDeviceLimits::maxImageArrayLayers`), decided where the image is asked
+/// for, here with made-up device reports of 2048 and of 8192 layers.
+#[test]
+fn covcb_slice_max_every_width() {
+    use crate::gpu::offer::{Offer, Report};
+    for (slice_max, start) in [(0u32, 0u32), (1, 0), (24, 3), (2046, 0), (2047, 0), (2048, 0), (2049, 1), (4095, 0), (8190, 0), (8191, 0), (8191, 8191)] {
+        let view = (slice_max << 13) | start;
+        assert_eq!(color_view_slices(view), (start, slice_max), "SLICE_MAX {slice_max}");
+        // The bits above the field (31:30) are no slice, and the mip bits (29:26) sit above it.
+        assert_eq!(color_view_slices(view | (3 << 30)), (start, slice_max));
+        assert_eq!(color_view_slices(view | (0xF << 26)), (start, slice_max));
+    }
+    for limit in [2048u32, 8192] {
+        let mut report = Report::everything();
+        report.limits.max_image_array_layers = limit;
+        let offer = Offer::from_report(report);
+        for slice_max in [0u32, 1, 2046, 2047, 2048, 4095, 8190, 8191] {
+            let layers = slice_max + 1;
+            let req = crate::gpu::native_frame::images::createinfo::Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false, width: 64, height: 64, depth: 1, levels: 1, layers };
+            assert_eq!(req.extent_fits(&offer, false), layers <= limit, "SLICE_MAX {slice_max} against {limit} layers");
+        }
+    }
+    // The decode of a written slot with each width: the slices the slot names, no refusal of its own (a slot whose SLICE_MAX is below SLICE_START is
+    // the one named refusal of the view).
+    let mut r = Regs::new();
+    set(&mut r, 0x28C60, 0x10bf_9000);
+    set(&mut r, 0x28C70, (10 << 2) | (0 << 8));
+    set(&mut r, 0x28EC0, (63 << 14) | 31);
+    set(&mut r, 0x28EE0, 27 << 14);
+    for (slice_max, start, ok) in [(0u32, 0u32, true), (2047, 0, true), (2048, 0, true), (8191, 0, true), (8191, 8191, true), (2048, 2049, false), (5, 6, false)] {
+        set(&mut r, 0x28C6C, (slice_max << 13) | start);
+        let spec = color_target_spec(&r, 0);
+        assert_eq!(spec.is_ok(), ok, "SLICE_MAX {slice_max} SLICE_START {start}: {spec:?}");
+        if let Ok(t) = spec {
+            assert_eq!((t.slice, t.slice_count), (start, slice_max - start + 1));
+        }
+    }
 }

@@ -2713,6 +2713,11 @@ pub(super) fn observe_draw_state(
             let equation = production(shadow.as_deref_mut(), state_rule("draw.state.blend_equation"), i as u8, None,
                 state_predicate::blend_equation::<true>(control));
             if equation.is_err() { evidence.failure(refusal::BLEND_UNSUPPORTED); }
+            if let Ok(e) = &equation {
+                if let Err(name) = ds::forced_dst_alpha_equation(*e, slot.format, ctx(regs, 0x28c74 + 0x3c * i as u32), sel.mask(i)) {
+                    evidence.failure(name);
+                }
+            }
             let rule = state_rule("draw.state.blend_offer");
             let check = state_predicate::blend_offer::<true>(slot.format, &blend_offer);
             let offered = check.value;
@@ -2732,6 +2737,7 @@ pub(super) fn observe_draw_state(
         if matches!(logic, Ok(Some(_))) && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
                 rop_slots.0 = true;
+                if let Err(name) = ds::forced_dst_alpha_logic(ctx(regs, 0x28c74 + 0x3c * i as u32)) { evidence.failure(name); }
                 if let Some(visit) = &mut shadow {
                     production(Some(visit), state_rule("draw.state.logic_blend"), i as u8, None, blend_disabled_check::<true>(control));
                     production(Some(visit), state_rule("draw.state.logic_format"), i as u8, None, state_predicate::logic_format::<true>(slot.format));

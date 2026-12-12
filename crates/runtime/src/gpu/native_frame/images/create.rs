@@ -81,11 +81,21 @@ pub(super) struct ActiveImages {
     pub(super) placer: SharedPlacer,
     /// What the device allows of a cube-compatible 2D image by (format, usage): (largest side, array layers, mip levels), or none.
     pub(super) cube_limits: HashMap<(i32, u32), Option<(u32, u32, u32)>>,
+    /// The CB_COLORn_CLEAR_WORD0/1 a colour target's register clear (DCC code 0x20) was applied with, by the target's guest base: what a later
+    /// fast-clear eliminate or DCC decompress pass over that target would expand with on the card (`register_clear_words_changed`).
+    pub(super) register_clear_words: HashMap<u64, [u32; 2]>,
     #[cfg(test)]
     pub(super) create_offer: Option<crate::gpu::offer::Offer>,
 }
 
 use crate::gpu::native_frame::issue::allwhy::writer_log::{ReadVersion, Resource};
+
+/// Whether an image made as a colour target has the usage a rendering instance needs: the spec leaves `COLOR_ATTACHMENT` out where the device's
+/// `optimalTilingFeatures` of the format do not hold `COLOR_ATTACHMENT` (`createinfo::usage_by_features`). Every other kind of image (a texture, a
+/// depth target, a volume, which never has the usage) is admitted here. Pure; one bit test per image made.
+pub(super) fn color_target_usage_offered(made: Made, volume: bool, usage: vk::ImageUsageFlags) -> bool {
+    made != Made::Color || volume || usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+}
 
 pub(super) const FILL_VOIDED_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     owner: "images/create.rs::fill", check: "image.fill.route", part: "2",
@@ -1354,6 +1364,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, p.format) }.optimal_tiling_features;
             self.contents.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
             match create_usage(&self.contents.ledger.diagnostics, spec, features) {
+                // A colour target needs the format's COLOR_ATTACHMENT feature (Vulkan, `VkFormatProperties`: `optimalTilingFeatures` lists what
+                // `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT` may be used with; the spec's mandatory colour attachment formats do not include every
+                // format a CB FORMAT and NUMBER_TYPE name, e.g. R8_SRGB, R8G8_SRGB and E5B9G9R9_UFLOAT_PACK32). The usage the spec was made with
+                // leaves the bit out where the device does not offer it, so a bind of such a format stops here by name, whatever the device.
+                Ok(spec) if !color_target_usage_offered(p.made, p.volume, spec.usage) => {
+                    crate::warn!("native images: {:?} is not a colour attachment format on this device", p.format);
+                    return Err(name::IMAGE_FORMAT_USAGE);
+                }
                 Ok(spec) => spec,
                 Err(refusal) => {
                     crate::warn!("native images: {:?} lacks a feature of the usage {:?}", p.format, spec.usage);

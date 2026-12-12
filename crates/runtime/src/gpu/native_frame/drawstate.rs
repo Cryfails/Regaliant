@@ -71,6 +71,10 @@ pub mod refusal {
     pub const LOGIC_OP_FLOAT: &str = "logic_op_float_target";
     /// A blend on a colour format whose features do not say it can blend (`blendable`: COLOR_ATTACHMENT_BLEND), read from the device.
     pub const BLEND_FORMAT: &str = "blend_format_not_offered";
+    /// A slot with CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1 whose blend or logic operation reads a destination alpha that Vulkan's attachment holds
+    /// as a stored value, in a form no Vulkan equation reproduces (`tables::force_dst_alpha_one`; a logic op beside the bit: no source says
+    /// whether the colour block's ROP reads the forced alpha).
+    pub const FORCE_DST_ALPHA_UNEXPRESSIBLE: &str = "force_dst_alpha_unexpressible";
     /// A blend factor reads the second colour output (SRC1: the game's blend state with a second source, which the hardware takes
     /// from the pixel stage's export 1 for target 0). Vulkan expresses it only as output Index 1 at the Location of attachment 0
     /// (interfaces.adoc, Fragment Output Interface: "Outputs identified with an Index of one are directed to the second input of the
@@ -1012,6 +1016,27 @@ pub(super) fn observed_blend_offer(format: vk::Format) -> Option<bool> {
 /// (`msaa::resolve_mode`).
 pub fn is_integer(format: vk::Format) -> bool {
     super::images::format_table::is_integer_color(format)
+}
+
+/// CB_COLORn_ATTRIB bit 17, FORCE_DST_ALPHA_1.
+pub const FORCE_DST_ALPHA_1: u32 = 1 << 17;
+
+/// The blend equation of a slot whose CB_COLORn_ATTRIB is `attrib`: the equation as it is when FORCE_DST_ALPHA_1 is clear, the equation with
+/// the destination alpha read as 1 when it is set (`tables::force_dst_alpha_one`), or the refusal by name. `write_mask` is the slot's channel
+/// mask (bit 3 is alpha). A compare and, with the bit set, a few compares, once per draw state of a blending slot.
+pub fn forced_dst_alpha_equation(
+    equation: super::super::native_pass::tables::BlendEquation, format: vk::Format, attrib: u32, write_mask: u8,
+) -> Result<super::super::native_pass::tables::BlendEquation, &'static str> {
+    if attrib & FORCE_DST_ALPHA_1 == 0 {
+        return Ok(equation);
+    }
+    super::super::native_pass::tables::force_dst_alpha_one(equation, format, write_mask & 8 != 0)
+        .map_err(|_| refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE)
+}
+
+/// A slot that takes the draw's logic operation with FORCE_DST_ALPHA_1 set: refused (`refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE`).
+pub fn forced_dst_alpha_logic(attrib: u32) -> Result<(), &'static str> {
+    if attrib & FORCE_DST_ALPHA_1 == 0 { Ok(()) } else { Err(refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE) }
 }
 
 /// Whether a blend factor reads the second fragment output (dual-source blending): the translator exports one colour
@@ -2515,6 +2540,63 @@ mod tests {
         assert!(takes_logic_op(vk::Format::R8G8B8A8_UNORM) && takes_logic_op(vk::Format::R32_UINT));
         assert!(!takes_logic_op(vk::Format::R16G16B16A16_SFLOAT) && !takes_logic_op(vk::Format::R8G8B8A8_SRGB) && !takes_logic_op(vk::Format::B10G11R11_UFLOAT_PACK32));
         assert!(dual_source(vk::BlendFactor::SRC1_ALPHA) && !dual_source(vk::BlendFactor::SRC_ALPHA));
+    }
+
+    /// CB_COLOR_CONTROL.ROP3 (bits 23:16), every byte 0 to 255. A ROP3 byte is the truth table of f(P, S, D) with the operands as the Windows raster
+    /// operation indexes them (P = 0xF0, S = 0xCC, D = 0xAA; Mesa `gfx103.json` enum ROP3 names these bytes: ROP3_CLEAR 0x00, ROP3_NOR 0x11, ...
+    /// ROP3_COPY 0xCC ... ROP3_SET 0xFF). A byte whose two nibbles are equal does not depend on P (the nibbles are the table's P = 1 and P = 0
+    /// halves), which leaves exactly the sixteen two-operand functions of the source and the destination, each one Vulkan logic operation (Vulkan,
+    /// Framebuffer, Logical operations table) or, for 0xCC, no logic operation. Every other byte reads the pattern operand, which no source defines for the
+    /// colour block: refused by name. The oracle derives each byte from the Vulkan table itself.
+    #[test]
+    fn covcb_rop3_every_byte() {
+        use vk::LogicOp as L;
+        // (S, D) -> result, from the Vulkan logical operation table (s = source, d = destination).
+        let table = |op: L, s: bool, d: bool| -> bool {
+            match op {
+                L::CLEAR => false,
+                L::AND => s && d,
+                L::AND_REVERSE => s && !d,
+                L::COPY => s,
+                L::AND_INVERTED => !s && d,
+                L::NO_OP => d,
+                L::XOR => s ^ d,
+                L::OR => s || d,
+                L::NOR => !(s || d),
+                L::EQUIVALENT => !(s ^ d),
+                L::INVERT => !d,
+                L::OR_REVERSE => s || !d,
+                L::COPY_INVERTED => !s,
+                L::OR_INVERTED => !s || d,
+                L::NAND => !(s && d),
+                L::SET => true,
+                other => panic!("{other:?}"),
+            }
+        };
+        let ops = [L::CLEAR, L::AND, L::AND_REVERSE, L::COPY, L::AND_INVERTED, L::NO_OP, L::XOR, L::OR, L::NOR, L::EQUIVALENT, L::INVERT,
+            L::OR_REVERSE, L::COPY_INVERTED, L::OR_INVERTED, L::NAND, L::SET];
+        let byte_of = |op: L| (0..8).fold(0u32, |byte, i| {
+            let (s, d) = ((0xCCu32 >> i) & 1 == 1, (0xAAu32 >> i) & 1 == 1);
+            byte | u32::from(table(op, s, d)) << i
+        });
+        let mut named = 0;
+        for rop in 0..=255u32 {
+            let independent_of_pattern = rop & 0xF == rop >> 4;
+            let got = logic_op(rop);
+            if independent_of_pattern {
+                let want = ops.iter().copied().find(|&op| byte_of(op) == rop).unwrap_or_else(|| panic!("{rop:#x} is a two-operand function"));
+                assert_eq!(got, Ok(if want == L::COPY { None } else { Some(want) }), "{rop:#x}");
+                named += 1;
+            } else {
+                assert_eq!(got, Err(refusal::LOGIC_OP_UNNAMED), "{rop:#x}");
+            }
+        }
+        // Sixteen two-operand functions of two operands; 0xCC is COPY (no operation), the other fifteen are Vulkan operations.
+        assert_eq!(named, 16);
+        // The field is eight bits: the bits above it are not read.
+        assert_eq!(logic_op(0x1CC), Ok(None));
+        // Must change nothing: the byte the saves write (0xCC) and the table of the old test.
+        assert_eq!(logic_op(0xCC), Ok(None));
     }
 
     #[test]

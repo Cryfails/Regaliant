@@ -683,19 +683,15 @@ fn resolve_forms(record: &mut dyn FnMut(&Scope)) {
 
     // A resolve view spans one layer if its two 13-bit endpoints are equal.
     // The equality partition includes increasing and decreasing endpoints.
-    // CB_COLORn_VIEW.SLICE_MAX above 2047 hits the earlier slot_fields refusal
-    // even when the endpoints are equal.
+    // CB_COLORn_VIEW.SLICE_MAX above 2047 is a slice of the view like any other
+    // (the device's layer limit is the image's, `image_over_limit`).
     for slot in [0, 1] {
         for (first, last) in [(0, 0), (97, 97), (0x7ff, 0x7ff), (0x1fff, 0x1fff), (96, 97), (97, 96)] {
             let mut input = regs.clone();
             set(&mut input, 0x28c6c + 0x3c * slot, (last << 13) | first);
             let scope = targets(&input);
             expect_report(&scope, AT, "draw.resolve.pair_form", 5 + slot as u8, first == last);
-            if last > 0x7ff {
-                assert_eq!(targets::decode_resolve(&input).err(), Some(targets::refusal::TARGET_VIEW_SLICE_MAX_WIDE));
-            } else {
-                assert_eq!(targets::decode_resolve(&input).is_ok(), first == last);
-            }
+            assert_eq!(targets::decode_resolve(&input).is_ok(), first == last);
             record(&scope);
         }
     }

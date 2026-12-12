@@ -650,9 +650,6 @@ fn mapped_depth_format_with<const MARK: bool>(format: u32, stencil: bool,
 fn color_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32,
 ) -> Result<vk::Format, &'static str> {
-    if number == 6 && matches!(format, 1 | 3) {
-        return rdna::decide!(P, evaluation, "draw.color.bind_format.unsupported_number", Err(name::TARGET_FORMAT));
-    }
     match format_table::color_target(format, number, swap) {
         Ok(mapped) => rdna::decide!(P, evaluation, "draw.color.bind_format.mapped", Ok(mapped)),
         Err(_) => rdna::decide!(P, evaluation, "draw.color.bind_format.unmapped", Err(name::TARGET_FORMAT)),
@@ -1018,7 +1015,7 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                     for word in 0..32 {
                         let (number, swap) = (word & 7, word >> 3);
                         let mapped = mapped_color_format(format, number, swap).is_ok();
-                        let class = if mapped { 0 } else if number == 6 && matches!(format, 1 | 3) { 1 } else { 2 };
+                        let class = if mapped { 0 } else { 2 };
                         representatives[class].get_or_insert((format, number, swap));
                         pass_bits |= u64::from(mapped) << word;
                     }
@@ -1687,6 +1684,8 @@ pub struct ColorClearJob {
     fill: metaclear::MetaFill,
     layers: (u32, u32),
     bits: [u32; 4],
+    /// CB_COLORn_CLEAR_WORD0/1 in force at the bind when the fill is a register clear (DCC code 0x20): what the colour was taken from.
+    register_words: Option<[u32; 2]>,
 }
 
 impl ColorClearJob {
@@ -1960,7 +1959,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 None => return Err(metaclear::name::EXTENT_UNPROVEN),
             }
         };
-        rdna::decide!(P, evaluation, "draw.target.color_clear_job.selected", Ok(Some(ColorClearJob { image, target, range, fill, layers, bits: unsafe { value.uint32 } })))
+        rdna::decide!(P, evaluation, "draw.target.color_clear_job.selected", Ok(Some(ColorClearJob { image, target, range, fill, layers, bits: unsafe { value.uint32 },
+            register_words: (code == metaclear::DccCode::Register).then(|| [ctx_reg(regs, word0), ctx_reg(regs, word0 + 4)]) })))
     }
 
     pub(super) fn survey_color_load(&self, regs: &Regs, slot: u32, layers: u32, area: CoverRect) -> Option<Vec<Hole>> {
@@ -2148,12 +2148,37 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         rdna::decide!(P, evaluation, "draw.clear.depth_claim.accepted", Ok(()))
     }
 
+    /// Whether a fast-clear eliminate or DCC decompress pass (CB_COLOR_CONTROL.MODE 2 or 6) would expand a register clear (DCC code 0x20) with other
+    /// words than the one this store applied: a bound slot whose target had its register clear applied here with CB_COLORn_CLEAR_WORD0/1 that
+    /// the registers no longer hold. The card expands the surface's 0x20 blocks with the words in force at the pass (PAL `gfx9ColorTargetView.cpp`
+    /// writes them per target; the pass has no other source), and the native image holds the colour converted at the fill, so a pass over words
+    /// that differ is not nothing to do. A slot whose clear this store never applied by register has no record and no such difference. One map
+    /// lookup per bound slot of the pass, per eliminate pass (not per draw).
+    pub(super) fn register_clear_words_changed(&self, regs: &Regs) -> bool {
+        if self.active.register_clear_words.is_empty() {
+            return false;
+        }
+        (0..8u32).any(|slot| {
+            if (ctx_reg(regs, color_info_addr(slot)) >> 2) & 0x1F == 0 {
+                return false;
+            }
+            let base = ((ctx_reg(regs, 0x28C60 + 0x3C * slot) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
+            self.active.register_clear_words.get(&base).is_some_and(|words| {
+                *words != [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)]
+            })
+        })
+    }
+
     pub(super) fn take_color_clear(&mut self, clear: &ColorClearJob) {
         self.refills.meta.take(clear.range.0, clear.range.1);
     }
 
     pub(super) fn complete_color_clear(&mut self, clear: ColorClearJob, end: Option<&Arc<super::super::draw::color_pass::End>>) {
         let base = clear.target.base;
+        match clear.register_words {
+            Some(words) => { self.active.register_clear_words.insert(base, words); }
+            None => { self.active.register_clear_words.remove(&base); }
+        }
         let Some(e) = self.active.surfaces.get_mut(&base).filter(|e| e.image == clear.image) else { return };
         let all = clear.layers == (0, e.layers);
         if all {

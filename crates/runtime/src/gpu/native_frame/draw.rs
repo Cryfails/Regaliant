@@ -2277,6 +2277,8 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                 } else {
                     state_predicate::blend_equation::<false>(control).value
                 }?;
+                // FORCE_DST_ALPHA_1 (CB_COLORn_ATTRIB bit 17): the destination alpha reads 1 in the blend (`tables::force_dst_alpha_one`).
+                let e = ds::forced_dst_alpha_equation(e, slot.format, ctx(regs, 0x28C74 + 0x3C * i as u32), sel.mask(i))?;
                 // Only a format whose features say it can blend (the device's report, not the format's class alone): a slot that is not
                 // bypassed is a float, UNORM, SNORM or sRGB one, which Vulkan defines blending for.
                 let blendable = state_predicate::blend_offer::<false>(slot.format, |format| {
@@ -2302,6 +2304,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         if logic.is_some() && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
                 rop_slots.0 = true;
+                ds::forced_dst_alpha_logic(ctx(regs, 0x28C74 + 0x3C * i as u32))?;
                 let logic_blend_fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
                     .and_then(|visit| visit.exact_guard_evaluation("draw.state.logic_blend", 0, Some(LOGIC_BLEND_SLOTS[i])))
                 {
@@ -3109,6 +3112,13 @@ pub(in crate::gpu) fn inert(regs: &Regs, stages: &[&StageIo]) -> bool {
     inert_regs(regs) && stages.iter().all(|s| !s.address_mode && !s.written.iter().any(|&w| w))
 }
 
+/// A fast-clear eliminate or DCC decompress pass (CB_COLOR_CONTROL.MODE 2 or 6, inert by `inert_regs`) over a target whose register clear was
+/// applied with other CB_COLORn_CLEAR_WORD0/1 than the registers hold: the card would expand it with the new words, the native image holds the
+/// colour of the fill. Refused by name (`targets::refusal::FAST_CLEAR_ELIMINATE_WORD_CHANGED`). Mode bits and a map lookup, only for such a pass.
+fn eliminate_words_changed(cx: &Ctx<'_>, regs: &Regs) -> bool {
+    matches!((targets::ctx(regs, 0x28808) >> 4) & 7, 2 | 6) && cx.images.register_clear_words_changed(regs)
+}
+
 /// The register half of [`inert`]: nothing the draw's state can write (a colour slot, depth, stencil, a clear, streamout).
 pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
     let ctx = |a: u32| targets::ctx(regs, a);
@@ -3128,6 +3138,15 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
         // implementation-dependent; RADV `radv_expand_fmask_image_inplace` runs on layout transitions only, never for a draw), and every read of
         // it is one `OpImageFetch` of a sample: the draw has nothing to do. A guest read of the FMASK or CMASK words is `target_cmask_fmask_unmodeled`.
         5 => {}
+        // CB_ELIMINATE_FAST_CLEAR (2) and CB_DCC_DECOMPRESS (6): AMD's driver sets these modes with every channel of the target enabled to rewrite
+        // how the surface is STORED, not what it holds: PAL `gfx9GraphicsPipeline.cpp` ("DCC decompress ops imply fmask decompress and
+        // fast-clear eliminate"). A native image holds its plain colours (Vulkan, Resource Memory Association: the arrangement of an optimal
+        // tiling image is implementation-dependent; RADV expands on layout transitions itself, never for a draw), and every DCC clear code is
+        // applied as a Vulkan clear when it is filled (`metaclear`: 0x00, 0x40, 0x80, 0xC0 and the register clear 0x20 by CB_COLORn_CLEAR_WORD), so
+        // the draw has nothing to do. The one case where the card's result is not the native colours is a register clear expanded with other
+        // words than the fill used: `images::register_clear_words_changed`, asked where this is decided to be inert (`eliminate_words_changed`).
+        // CB_DECOMPRESS (4) has no AMD-authored description (no gfx10 driver code writes it) and CB_RESERVED (7) is reserved: both stay refused.
+        2 | 6 => {}
         _ => return false,
     }
     let f = targets::ds_regs(regs, ctx(0x28040) & 3 != 0, ctx(0x28044) & 1 != 0).facts();
@@ -7083,6 +7102,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     }
                 };
                 if code_inert {
+                    if eliminate_words_changed(cx, regs) {
+                        return Err(Skip::of(targets::refusal::FAST_CLEAR_ELIMINATE_WORD_CHANGED));
+                    }
                     self.plan_inert_depth::<OBSERVE>(regs, cx, shadow);
                     return Ok(Drawn::default());
                 }
@@ -7128,6 +7150,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         if inert(regs, &[&pair.vertex].into_iter().chain(pair.pixel.as_ref()).collect::<Vec<_>>()) {
+            if eliminate_words_changed(cx, regs) {
+                return Err(Skip::of(targets::refusal::FAST_CLEAR_ELIMINATE_WORD_CHANGED));
+            }
             // It writes nothing the native frame holds (HTILE only): it draws no pixel, as an empty scissor does. Its
             // depth surface is still the surface the game binds from here on: it is planned now (made, or made again
             // over an image only a read made), so a read of it that comes before the first draw that renders into it

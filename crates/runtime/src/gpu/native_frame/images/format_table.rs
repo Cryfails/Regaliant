@@ -265,6 +265,9 @@ pub(crate) fn color_target(layout: u32, kind: u32, swap: u32) -> Result<vk::Form
         (12, 0) => 65, (12, 1) => 66, (12, 4) => 69, (12, 5) => 70, (12, 7) => 71,
         (14, 4) => 75, (14, 5) => 76, (14, 7) => 77,
         (16, 0) => 133,
+        // Mesa gfx103.json ColorFormat COLOR_5_9_9_9 (24) with NUMBER_FLOAT: the gfx10 image format 5_9_9_9_FLOAT (132, gfx10-rsrc.json),
+        // Vulkan E5B9G9R9_UFLOAT_PACK32 (a packed format lists its components from the most significant bit down).
+        (24, 7) => 132,
         _ => return Err("color format and number type pair is not admitted"),
     };
     match (swap, id) {

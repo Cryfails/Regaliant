@@ -4012,9 +4012,18 @@ fn a_draw_with_any_effect_is_not_inert() {
     // A colour channel: the ordinary draw (CB_NORMAL, masks 0xF, col_format 4), and CB modes other than 0 and 1.
     assert!(!inert(&regs_with(0x10d0980000), &[&vs, &ps]));
     let mut regs = decompress_regs();
-    for mode in [2u32, 3, 4, 6, 7] {
+    for mode in [3u32, 4, 7] {
         set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
         assert!(!inert(&regs, &[&vs, &ps]), "CB mode {mode}");
+    }
+    // CB_ELIMINATE_FAST_CLEAR (2) and CB_DCC_DECOMPRESS (6) rewrite how a surface is stored: the native image holds plain colours, so the draw has
+    // nothing to do (the guard for a register clear expanded with other words is `eliminate_words_changed`); with an effect of its own it stays refused.
+    for mode in [2u32, 6] {
+        let mut regs = decompress_regs();
+        set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
+        assert!(inert(&regs, &[&vs, &ps]), "CB mode {mode}");
+        set(&mut regs, 0x28B94, 1);
+        assert!(!inert(&regs, &[&vs, &ps]), "CB mode {mode} with streamout");
     }
     // FMASK_DECOMPRESS (5) rewrites a multisampled surface's fragment mask, which a native surface does not have: the draw has nothing to do. With
     // a colour slot written or a depth write it still has an effect of its own to refuse, as before.
@@ -8445,4 +8454,100 @@ fn draw_pointer_extent_from_the_games_map_table() {
     assert_eq!(bound(&vs), Err(refusal::BUFFER_UNBOUNDED));
     assert_eq!(vs.bind_map_extents(&arena, &images), 1);
     assert_eq!(bound(&vs), Ok((A + 0x200, 0x8000 - 0x200)));
+}
+
+// ---- covcb: colour targets and blend state ----
+
+/// CB_COLOR_CONTROL.MODE (bits 6:4), every value 0 to 7. The register half of `inert` takes the modes that only change how a surface is stored
+/// (CB_DISABLE 0, CB_NORMAL 1 with no slot written, CB_ELIMINATE_FAST_CLEAR 2, CB_FMASK_DECOMPRESS 5, CB_DCC_DECOMPRESS 6: PAL
+/// `gfx9GraphicsPipeline.cpp`); CB_RESOLVE 3 is the resolve route, CB_DECOMPRESS 4 has no AMD-authored description and CB_RESERVED 7 is reserved.
+/// The target decode keeps its one rule (modes 0 and 1) for every draw that is not inert, and the draw with an effect of its own stays refused
+/// in modes 2, 5 and 6.
+#[test]
+fn covcb_cb_mode_every_value() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let (vs, ps, _) = textured(0x1000, 0x10_0100);
+    let ps = ps.unwrap();
+    for mode in 0..8u32 {
+        let mut regs = decompress_regs();
+        set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
+        let inert_mode = matches!(mode, 0 | 1 | 2 | 5 | 6);
+        assert_eq!(inert_regs(&regs), inert_mode, "mode {mode}");
+        assert_eq!(inert(&regs, &[&vs, &ps]), inert_mode, "mode {mode}");
+        // Any effect of its own keeps the draw out of the inert route, in every mode.
+        let mut effect = regs.clone();
+        set(&mut effect, 0x28B94, 1);
+        assert!(!inert_regs(&effect), "mode {mode} with streamout");
+        let mut stores = ps.clone();
+        stores.written[0] = true;
+        assert!(!inert(&regs, &[&vs, &stores]), "mode {mode} with a store");
+        // The decode: modes 0 and 1 are the applied ones, every other mode is the one named refusal.
+        let all = ColorSelect::of(&regs, 0xFF);
+        let decoded = targets::decode(&regs, all);
+        if mode < 2 { assert!(decoded.is_ok(), "mode {mode}"); } else { assert_eq!(decoded.err(), Some(targets::refusal::CB_MODE_UNSUPPORTED), "mode {mode}"); }
+        assert_eq!(targets::geometry_mode_supported(mode), mode < 2);
+    }
+    // CB_NORMAL with a slot written is a draw with an effect.
+    assert!(!inert_regs(&regs_with(0x10d0980000)));
+    // Modes 2, 5 and 6 take no slot test (the pass binds its target with the target mask of the ordinary draw; the card ignores the colours the
+    // program exports and rewrites the storage), unlike CB_NORMAL.
+    for mode in [2u32, 5, 6] {
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
+        assert!(inert_regs(&regs), "mode {mode} with a slot selected");
+    }
+}
+
+/// CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1 (bit 17) through the draw's state, for the slot formats of the saves and for the forms the equation rule names.
+/// A format with no A component is the draw it was; one with an A component reads the destination alpha as 1 where that is exact and is refused
+/// by name where it is not (`tables::force_dst_alpha_one`); a logic operation beside the bit is refused; with the bit clear nothing changes.
+#[test]
+fn covcb_force_dst_alpha_through_the_draw_state() {
+    use vk::BlendFactor as B;
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let rgba = (10 << 2) | (1 << 15);
+    let rg16f = (5 << 2) | (7 << 8) | (1 << 18);
+    let run = |info: u32, attrib: u32, control: u32, mask: u32, rop3: u32| {
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28C70, info);
+        set(&mut regs, 0x28C74, attrib);
+        set(&mut regs, 0x28780, control);
+        set(&mut regs, 0x28808, 0x0000_0010 | (rop3 << 16));
+        set(&mut regs, 0x28238, mask);
+        set(&mut regs, 0x2823C, mask);
+        state(&regs, 1)
+    };
+    // ENABLE (bit 30), SEPARATE_ALPHA_BLEND (bit 29); colour DST_ALPHA / ONE_MINUS_DST_ALPHA / ADD; alpha ZERO / ZERO / ADD.
+    let reads_dst_alpha = (1 << 30) | (1 << 29) | 6 | (7 << 8);
+    // A format with no alpha component: the bit changes nothing.
+    let plain = run(rg16f, 0, reads_dst_alpha, 0x3, 0xCC).unwrap();
+    assert_eq!((plain.colors[0].color.0, plain.colors[0].color.1), (B::DST_ALPHA, B::ONE_MINUS_DST_ALPHA));
+    assert_eq!(run(rg16f, 1 << 17, reads_dst_alpha, 0x3, 0xCC).unwrap().colors[0], plain.colors[0]);
+    // A format with alpha and the bit clear: the equation as written. With the bit: the destination alpha is 1 (DST_ALPHA is ONE, ONE_MINUS is ZERO).
+    let normal = run(rgba, 0, reads_dst_alpha, 0xF, 0xCC).unwrap();
+    assert_eq!((normal.colors[0].color.0, normal.colors[0].color.1), (B::DST_ALPHA, B::ONE_MINUS_DST_ALPHA));
+    let forced = run(rgba, 1 << 17, reads_dst_alpha, 0xF, 0xCC).unwrap();
+    assert!(forced.colors[0].enable);
+    assert_eq!((forced.colors[0].color.0, forced.colors[0].color.1), (B::ONE, B::ZERO));
+    assert_eq!(forced.colors[0].alpha, normal.colors[0].alpha, "an alpha equation without the destination term is the draw's own");
+    // Blend off with the bit: the draw is the one without it.
+    assert_eq!(run(rgba, 1 << 17, 0, 0xF, 0xCC).unwrap().colors[0], run(rgba, 0, 0, 0xF, 0xCC).unwrap().colors[0]);
+    // An alpha equation that adds the stored destination alpha (alpha ONE / ONE_MINUS_SRC_ALPHA / ADD, "over"): refused by name where alpha is
+    // written, the draw's own where it is not written.
+    let over = (1 << 30) | (1 << 29) | 1 | (5 << 8) | (1 << 16) | (5 << 24);
+    assert_eq!(run(rgba, 1 << 17, over, 0xF, 0xCC).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
+    assert!(run(rgba, 0, over, 0xF, 0xCC).is_ok());
+    let no_alpha_written = run(rgba, 1 << 17, over, 0x7, 0xCC).unwrap();
+    assert_eq!(no_alpha_written.colors[0].alpha, run(rgba, 0, over, 0x7, 0xCC).unwrap().colors[0].alpha);
+    // SRC_ALPHA_SATURATE (10) as a colour factor: ZERO on UNORM (source alpha clamped to [0, 1]), refused on a float attachment with alpha.
+    let saturate = (1 << 30) | 10 | (1 << 8);
+    // (Alpha not written here: the alpha equation of this word adds the stored alpha, the case above.)
+    assert_eq!(run(rgba, 1 << 17, saturate, 0x7, 0xCC).unwrap().colors[0].color.0, B::ZERO);
+    assert_eq!(run((12 << 2) | (7 << 8), 1 << 17, saturate, 0x7, 0xCC).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
+    assert_eq!(run(rgba, 1 << 17, saturate, 0xF, 0xCC).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
+    // A logic operation (ROP3 AND 0x88) on a slot with the bit: refused by name; DISABLE_ROP3 (bit 31 of the blend word) keeps the slot out of it; the
+    // bit clear is the logic draw it was.
+    assert!(run(rgba, 0, 0, 0xF, 0x88).is_ok());
+    assert_eq!(run(rgba, 1 << 17, 0, 0xF, 0x88).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
+    assert!(run(rgba, 1 << 17, 1 << 31, 0xF, 0x88).is_ok());
 }

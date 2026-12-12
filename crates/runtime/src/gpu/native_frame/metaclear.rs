@@ -951,11 +951,20 @@ mod tests {
     #[test]
     fn every_format_the_engine_writes_as_a_target_is_valued_as_a_texture() {
         use crate::gpu::native_pass::tables::color_format;
-        let mut seen = 0;
+        let (mut seen, mut unvalued) = (0, 0);
         for fmt in 0..32 {
             for ntype in 0..8 {
                 let Ok(vkf) = color_format(fmt, ntype, 0) else { continue };
                 let fid = id(vkf);
+                // covcb: E5B9G9R9 (COLOR_5_9_9_9, number type FLOAT) is a target format with no "1" a DCC code names (a shared exponent,
+                // `NO_ONE_LAYOUTS`): the code 0xC0 over it stays refused by name for a texture and a target, code 0x00 is zero.
+                if vkf == vk::Format::E5B9G9R9_UFLOAT_PACK32 {
+                    assert_eq!(dcc_clear_view(DccCode::C1111, fid, true).err(), Some(name::TEXTURE_DCC_VALUE_UNPROVEN));
+                    assert_eq!(dcc_clear(DccCode::C1111, vkf, 0, None).err(), Some(name::DCC_ALPHA_UNPROVEN));
+                    assert!(dcc_clear_view(DccCode::C0000, fid, true).is_ok() && dcc_clear(DccCode::C0000, vkf, 0, None).is_ok());
+                    unvalued += 1;
+                    continue;
+                }
                 let got = dcc_clear_view(DccCode::C1111, fid, true).unwrap_or_else(|e| panic!("{vkf:?}: {e}"));
                 if let Ok(want) = dcc_clear(DccCode::C1111, vkf, 0, None) {
                     unsafe { assert_eq!((got.uint32, got.float32.map(f32::to_bits)), (want.uint32, want.float32.map(f32::to_bits)), "{vkf:?}") };
@@ -969,7 +978,7 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 43);
+        assert_eq!((seen, unvalued), (43, 1));
     }
 
     #[test]

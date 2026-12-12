@@ -1922,6 +1922,12 @@ pub trait ImageStore {
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
         let _ = (regs, color_slot);
     }
+    /// A fast-clear eliminate or DCC decompress pass (CB_COLOR_CONTROL.MODE 2 or 6) over a bound colour slot whose register clear (DCC code 0x20)
+    /// was applied with CB_COLORn_CLEAR_WORD0/1 other than the registers hold now (`images::register_clear_words_changed`). False by default.
+    fn register_clear_words_changed(&self, regs: &Regs) -> bool {
+        let _ = regs;
+        false
+    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so

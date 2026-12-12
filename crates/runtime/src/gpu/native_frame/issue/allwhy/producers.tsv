@@ -2788,6 +2788,7 @@
 1	native_frame/drawstate.rs	<module>	name	BLEND_DUAL_OTHER_TARGET_WRITTEN="blend_dual_source_other_target_written"
 1	native_frame/drawstate.rs	<module>	name	BLEND_DUAL_SOURCE="blend_dual_source_unsupported"
 1	native_frame/drawstate.rs	<module>	name	BLEND_FORMAT="blend_format_not_offered"
+1	native_frame/drawstate.rs	<module>	name	FORCE_DST_ALPHA_UNEXPRESSIBLE="force_dst_alpha_unexpressible"
 1	native_frame/drawstate.rs	<module>	name	CLAMP_OFF="depth_clip_off_clamp_off"
 1	native_frame/drawstate.rs	<module>	name	CLAMP_RANGE="depth_clamp_range_differs"
 1	native_frame/drawstate.rs	<module>	name	CLIPRECT_RULE="cliprect_rule_unmodeled"
@@ -2874,6 +2875,8 @@
 1	native_frame/drawstate.rs	face	return	ok_or_else(||stencil_op_name(sel))
 1	native_frame/drawstate.rs	faces_differ	return	Err(refusal::POLYGON_FACES)
 1	native_frame/drawstate.rs	gfx10_only_register	name	WORDS=[(0x283A0,!0,"register_layout_gfx10_only:PA_SC_RIGHT_VERT_GRID"),(0x283A4,!0,"register_layout_gfx10_only:PA_SC_LEFT_VERT_GRID"),(0x283A8,!0,"register_layout_gfx10_only:PA_SC_HORIZ_GRID"),(0x28834,3,"register_layout_gfx10_only:PA_CL_OBJPRIM_ID_CNTL"),]
+1	native_frame/drawstate.rs	forced_dst_alpha_equation	return	map_err(|_|refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE)
+1	native_frame/drawstate.rs	forced_dst_alpha_logic	return	Err(refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE)
 1	native_frame/drawstate.rs	guard_band	return	Err(refusal::GUARD_BAND)
 1	native_frame/drawstate.rs	line_mode	return	Err(refusal::LINE_MODE_COMBINED)
 1	native_frame/drawstate.rs	line_width	return	Err(refusal::LINE_WIDTH_ZERO)
@@ -5933,6 +5936,7 @@
 1	native_frame/targets.rs	<module>	name	BLEND_CLAMP_ON_UNCLAMPED="blend_clamp_on_vulkan_does_not_clamp"
 1	native_frame/targets.rs	<module>	name	CB_DEGAMMA_UNSUPPORTED="cb_degamma_unsupported"
 1	native_frame/targets.rs	<module>	name	CB_MODE_UNSUPPORTED="cb_mode_unsupported"
+1	native_frame/targets.rs	<module>	name	FAST_CLEAR_ELIMINATE_WORD_CHANGED="fast_clear_eliminate_word_changed"
 1	native_frame/targets.rs	<module>	name	COLOR_FORMAT_UNMAPPED="color_format_unmapped"
 1	native_frame/targets.rs	<module>	name	COLOR_SLOTS_ALIAS="color_slots_alias"
 1	native_frame/targets.rs	<module>	name	CONSERVATIVE_Z_EXPORT_RESERVED="conservative_z_export_reserved"
@@ -5961,14 +5965,12 @@
 1	native_frame/targets.rs	<module>	name	TARGET_COLOR_KILL_UNMODELED="target_color_kill_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_DCC_LOSSY_UNMODELED="target_dcc_lossy_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_EQAA_UNMODELED="target_eqaa_unmodeled"
-1	native_frame/targets.rs	<module>	name	TARGET_FORCE_DST_ALPHA_UNSUPPORTED="target_force_dst_alpha_unsupported"
 1	native_frame/targets.rs	<module>	name	TARGET_LINEAR_GENERAL_UNMODELED="target_linear_general_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_NBC_TILING_UNMODELED="target_nbc_tiling_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_PARTIALLY_RESIDENT="target_partially_resident"
 1	native_frame/targets.rs	<module>	name	TARGET_PITCH_SLICE_UNMODELED="target_pitch_slice_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_RESOURCE_TYPE_UNMODELED="target_resource_type_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_SIZE="target_size"
-1	native_frame/targets.rs	<module>	name	TARGET_VIEW_SLICE_MAX_WIDE="target_view_slice_max_wide"
 1	native_frame/targets.rs	<module>	name	VRS_UNSUPPORTED="vrs_unsupported"
 1	native_frame/targets.rs	color_slot	propagation	.map_err(|_|refusal::COLOR_FORMAT_UNMAPPED)?
 1	native_frame/targets.rs	color_slot	propagation	?;slot_fields(regs,n,log2)?
@@ -6023,11 +6025,9 @@
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::SX_BLEND_OPT_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_CMASK_FMASK_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_DCC_LOSSY_UNMODELED)?
-1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_LINEAR_GENERAL_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_NBC_TILING_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_PITCH_SLICE_UNMODELED)?
-1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_VIEW_SLICE_MAX_WIDE)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::VRS_UNSUPPORTED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	(attrib,log2){refuse(name)?
 1	native_frame/targets.rs	slot_fields_into	propagation	12)&7){refuse(name)?

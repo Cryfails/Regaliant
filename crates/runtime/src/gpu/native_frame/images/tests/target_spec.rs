@@ -193,10 +193,11 @@ fn colour_target_refuses_endian_and_unproven_srgb_formats() {
     assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_ENDIAN);
     set(&mut r, info, (10 << 2) | (6 << 8));
     assert_eq!(color_target_spec(&r, slot).unwrap().format, vk::Format::R8G8B8A8_SRGB);
-    // SRGB number type on the 8 and 8_8 formats is refused; on 8_8_8_8 it is not.
-    for fmt in [1u32, 3] {
+    // SRGB number type on the 8 and 8_8 formats: the gfx10 image formats 8_SRGB (128) and 8_8_SRGB (129) are R8_SRGB and R8G8_SRGB (covcb;
+    // a device that offers no COLOR_ATTACHMENT for either stops where the image is made, `image_format_usage_not_offered`).
+    for (fmt, want) in [(1u32, vk::Format::R8_SRGB), (3, vk::Format::R8G8_SRGB)] {
         set(&mut r, info, (fmt << 2) | (6 << 8));
-        assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_FORMAT, "format {fmt}");
+        assert_eq!(color_target_spec(&r, slot).unwrap().format, want, "format {fmt}");
     }
     // The same formats with another number type are as before.
     set(&mut r, info, (1 << 2) | (4 << 8));

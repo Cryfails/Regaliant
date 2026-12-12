@@ -45,7 +45,8 @@ fn assert_store<D: ImageDiagnostics>(
         active, texture_decode, sampler_cache, srgb_views, depth_bindings, contents, aliases,
         retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand,
     } = &mut store;
-    let create::ActiveImages { store_only_maker, surfaces, placer, cube_limits, create_offer } = active;
+    let create::ActiveImages { store_only_maker, surfaces, placer, cube_limits, create_offer, register_clear_words } = active;
+    assert!(register_clear_words.is_empty());
     assert!(create_offer.is_none());
     assert!(!*store_only_maker);
     assert_eq!((surfaces.capacity(), cube_limits.capacity()), (0, 0));

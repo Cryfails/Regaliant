@@ -1915,6 +1915,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
+    fn register_clear_words_changed(&self, regs: &Regs) -> bool {
+        NativeImages::register_clear_words_changed(self, regs)
+    }
+
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
         if self.refills.meta.is_empty() {
             return;

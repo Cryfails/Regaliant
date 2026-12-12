@@ -63,6 +63,10 @@ const BUILD_LIMIT: usize = 512;
 pub mod name {
     pub const PROVED: &str = "cover_proved";
     pub const VS_LOAD: &str = "cover_vs_load";
+    /// The fetch's bytes lie where recorded device work wrote (finished or not): the live arena's CPU view of them is the device's, never read (ALIAS-07c).
+    pub const VS_LOAD_DEVICE_WROTE: &str = "cover_vs_load_device_wrote";
+    /// A draw's proved rectangle does not reach every texel of its target (ALIAS-09-tiled: an in-place decompress draw that covers part of its target).
+    pub const PARTIAL: &str = "cover_partial";
     pub const VS_INSTANCE: &str = "cover_vs_instance";
     pub const VS_EXEC: &str = "cover_vs_exec";
     pub const VS_BRANCH: &str = "cover_vs_branch";
@@ -429,7 +433,8 @@ impl VsPos {
 // ---------------------------------------------------------------------------------------------
 
 /// The memory a typed fetch reads: the bytes the save holds, where no command of the frame wrote them. Only a strict replay has
-/// one ([`SaveBytes`]); a live draw gives none, so a fetch is `cover_vs_load` there.
+/// one ([`SaveBytes`]): a strict replay's, and a live colour draw's with an HTILE partner (ALIAS-07c: the live arena refuses a byte a GPU write is
+/// pending on, and `gpu_written` bytes, so nothing is read back from the device). A draw with no such memory has a fetch that is `cover_vs_load`.
 pub trait FetchMem {
     /// `out.len()` bytes at guest address `addr`, or the refusal (`cover_vs_load`: the save does not hold them as the game had them).
     fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), &'static str>;
@@ -451,6 +456,11 @@ impl FetchMem for SaveBytes<'_> {
         let r = super::compute::GuestRange { base: addr, len: out.len() as u64 };
         if self.arena.save_hole(r).is_some() || self.arena.gpu_written(r) {
             return Err(name::VS_LOAD);
+        }
+        // ALIAS-07c (live): a range recorded device work wrote that is finished still reads as the device's bytes on the CPU (Vulkan "Host Access",
+        // HOST_COHERENT); a PC engine reads on the CPU only vertex data its CPU owns. Strict: `device_wrote` is `gpu_written`, already refused above.
+        if self.arena.device_wrote(r) {
+            return Err(name::VS_LOAD_DEVICE_WROTE);
         }
         // The overwrite evaluator supplies the ordered writer check. Reach it
         // only when the saved bytes have survived both preceding gates.

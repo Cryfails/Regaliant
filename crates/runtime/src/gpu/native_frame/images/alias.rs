@@ -37,6 +37,23 @@ pub(in crate::gpu::native_frame::images) struct Overlaps {
     pub(in crate::gpu::native_frame::images) overlap: HashMap<u64, Vec<u64>>,
     /// The surface and extent a write was last reported for (consecutive writes of one extent of one surface report once).
     pub(in crate::gpu::native_frame::images) alias_last: (u64, Extent),
+    /// The DCC range each colour target's recorded draws write (target base to `[lo, hi)`), by `target_meta_written` (`alias/meta.rs`, ALIAS-08):
+    /// the bytes of a colour target's compression words are no backing of its Entry (they change every frame), so they are kept here.
+    pub(in crate::gpu::native_frame::images) color_meta: HashMap<u64, (u64, u64)>,
+    /// Per colour slot, the (target, lo, hi, surface epoch) of the DCC write last put, so a repeat of it is one comparison.
+    pub(in crate::gpu::native_frame::images) color_meta_last: [Option<(u64, u64, u64, u64)>; 8],
+    /// The layers of a depth partner (by its base) marked by nothing but the HTILE words a write put over them, while the image held proven contents
+    /// and no command had written it (`alias/htile.rs`, ALIAS-07b): an uncompressed word over them leaves the plane bytes standing. Any other
+    /// mark of the partner forgets the entry (`apply_marks`).
+    pub(in crate::gpu::native_frame::images) htile_owed: HashMap<u64, BTreeSet<u32>>,
+    /// The colour targets (by base) a draw being recorded writes one constant word into every dword of (`alias/psword.rs`, ALIAS-07c), armed by
+    /// `arm_color_word` and gone when the draw's writes are reported.
+    pub(in crate::gpu::native_frame::images) write_words: Vec<(u64, u32)>,
+    /// The coverproof name of why the draw being recorded has no cover proof (`ImageStore::color_cover_why`), taken by the `cover_unproven` count
+    /// and gone with `disarm_color_words`.
+    pub(in crate::gpu::native_frame::images) cover_why: Option<&'static str>,
+    /// The layers of a depth image (by base) whose stencil plane has HTILE and is known expanded (smem 3 read at a bind, no write since), `alias/stencil_meta.rs`.
+    pub(in crate::gpu::native_frame::images) stencil_expanded: HashMap<u64, BTreeSet<u32>>,
 }
 
 /// Guest byte spans `[start, end)`, sorted and disjoint.
@@ -68,6 +85,11 @@ impl AliasHoles {
     /// The number of marked subresources.
     pub(in crate::gpu::native_frame::images) fn len(&self) -> usize {
         self.cells.len()
+    }
+
+    /// Whether a mark lies on a (level, layer) of `layer`.
+    pub(in crate::gpu::native_frame::images) fn has_layer(&self, layer: u32) -> bool {
+        self.cells.iter().any(|c| c.1 == layer)
     }
 
     /// A write that overwrote every byte of `layers` took their marks away.
@@ -308,8 +330,30 @@ mod creation;
 pub(in crate::gpu::native_frame::images) mod handoff;
 #[path = "alias/partial.rs"]
 mod partial;
+#[path = "alias/meta.rs"]
+mod meta;
+#[path = "alias/htile.rs"]
+mod htile;
 #[path = "alias/stencil.rs"]
 pub(in crate::gpu::native_frame::images) mod stencil;
+#[path = "alias/psword.rs"]
+mod psword;
+#[path = "alias/stencil_meta.rs"]
+mod stencil_meta;
+#[path = "alias/htile_part.rs"]
+mod htile_part;
+
+/// The names `alias_htile_partial_<why>` counts (`alias/htile_part.rs`).
+pub(in crate::gpu::native_frame::images) fn htile_partial_refusals() -> &'static [&'static str; 8] {
+    &htile_part::REFUSALS
+}
+
+/// The names `alias_htile_word_not_proven_<name>` counts (`alias/psword.rs`).
+pub(in crate::gpu::native_frame::images) fn ps_word_refusals() -> &'static [&'static str; 8] {
+    &psword::REFUSALS
+}
+#[path = "alias/stencil_msaa.rs"]
+pub(in crate::gpu::native_frame::images) mod stencil_msaa;
 
 #[cfg(test)]
 #[path = "alias/fiximgc_witnesses.rs"]
@@ -409,15 +453,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let canon = self.canon(base);
         // A write of the surface (or its refusal) ends what the engine knew of its metadata: the console may compress it again (ALIAS-12).
         self.meta_reset_image(canon);
+        // A write through the depth image's stencil plane (the plane's own T# base, `canon != base`) names the plane's layers, not the depth
+        // image's cells: ALIAS-09, a partner is marked by the plane's bytes of those layers (`put_homes`), not the whole image.
+        let plane_layers = if canon == base { None } else { extent.map(|(_, _, layers)| layers) };
         let extent = if canon == base { extent } else { None };
-        let key = (canon, extent);
+        let key = (canon, if canon == base { extent } else { plane_layers.map(|l| (u32::MAX, u32::MAX, l)) });
         // A repeat is skipped only when the homes table says it is a repeat of this frame's last write with nothing put since:
         // `alias_last` outlives the frame, and the first write of a frame by the surface that wrote last in the one before
         // was skipped though the partners made since hold the save's bytes (COVERAGE mem-0016).
         if std::mem::replace(&mut self.aliases.alias_last, key) == key && self.contents.ledger.homes.is_repeat(key) {
             return;
         }
-        let Some((spans, exact)) = self.put_homes(canon, extent, canon != base) else {
+        let Some((spans, exact)) = self.put_homes(canon, extent, canon != base, plane_layers) else {
             // The surface's layout gives no bytes: the write reached bytes nobody can place (COVERAGE mem-0014).
             self.contents.ledger.homes.set_last(key);
             self.unplaced_write(canon);
@@ -425,6 +472,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         self.contents.ledger.homes.set_last(key);
         self.shadow_parked_by(canon, &spans);
+        self.dcc_overwritten(canon, &spans);
         let Some(partners) = self.aliases.overlap.get(&canon).cloned() else { return };
         // The bytes the write reached, cell by cell, when the extent names them (a handoff gives a partner these and no others).
         let exact = (ran && exact && canon == base).then(|| spans.clone());
@@ -444,8 +492,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // writer's image is the one whose bytes the memory then holds, whole cell by whole cell).
         let exact = exact.filter(|_| whole || self.writer_cells_hold_memory(canon, extent));
         for b in partners {
-            if let Some(spans) = &exact && self.alias_handoff(canon, b, spans) {
+            let reached = exact.as_deref().or(match &reach { Reach::Spans(s) => Some(s.as_slice()), Reach::Unknown => None });
+            let mut htile_only = BTreeSet::new();
+            if let Some(spans) = reached {
+                self.count_htile_varying(b, spans);
+                self.htile_word_owed(canon, b, spans);
+                htile_only = self.htile_only_layers(b, spans);
+            }
+            if let Some(spans) = &exact && let Some(rest) = self.alias_handoff(canon, b, spans) {
+                if !rest.is_empty() {
+                    self.take_from_partner(b, Marks::Cells(rest));
+                }
+                self.htile_owed_add(b, htile_only);
                 continue;
+            }
+            // Today's mark of everything the write met, the stencil plane too: counted.
+            if let Some(spans) = reached {
+                self.count_stencil_kept(b, spans);
             }
             let Some(p) = self.active.surfaces.get(&b) else { continue };
             let marks = match &reach {
@@ -453,22 +516,35 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Reach::Spans(spans) => p.cells_meeting(spans).map_or(Marks::Whole, Marks::Cells),
             };
             self.take_from_partner(b, marks);
+            self.htile_owed_add(b, htile_only);
         }
     }
 
     pub(in crate::gpu::native_frame::images) fn alias_depth_dependencies(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags) {
         let Some(layout) = self.active.surfaces.get(&base).and_then(|e| e.depth_layout) else { return };
-        for r in layout.written_dependencies(layers, aspects).into_iter().flatten() {
+        // `written_dependencies` is [the stencil plane, the HTILE words]: ALIAS-13 counts the HTILE words (index 1) a partner is met by.
+        for (index, r) in layout.written_dependencies(layers, aspects).into_iter().enumerate().filter_map(|(i, r)| r.map(|r| (i, r))) {
             let end = r.base + r.len;
             self.contents.ledger.homes.put(r.base, end, Home::Unknown(name::IMAGE_GUEST_DEPTH_UNSERVED), crate::gpu::native_frame::images::issue::arena::write_stamp());
             self.shadow_parked(r.base, end);
             self.fills_subtract(r.base, end);
             self.refills.meta.subtract(r.base, end);
             self.meta_writes_note(r.base, end);
+            // The DB's words (the stencil plane's bytes or the HTILE words) over a colour target's DCC words (ALIAS-08b).
+            self.dcc_overwritten(base, &[(r.base, end)]);
             if let Some(partners) = self.aliases.overlap.get(&base).cloned() {
                 for partner in partners {
                     if let Some(e) = self.active.surfaces.get(&partner) {
                         let marks = e.cells_meeting(&[(r.base, end)]).map_or(Marks::Whole, Marks::Cells);
+                        // ALIAS-13: the bytes are the DB's compression words (a native engine does not make them, and a colour or other depth image
+                        // over them is unproven by them): the mark is today's, counted. The native answer for the target is the cover proof (fixm6a1).
+                        if index == 1 && !matches!(&marks, Marks::Cells(c) if c.is_empty()) {
+                            self.refills.refill.alias3.htile_by_db += 1;
+                        }
+                        // ALIAS-09a: the stencil plane's bytes over a colour partner are owed it by the stencil aspect copy (`alias/stencil.rs`).
+                        if index == 0 && self.stencil_owe(base, partner, r.base, end) {
+                            continue;
+                        }
                         self.take_from_partner(partner, marks);
                     }
                 }
@@ -530,7 +606,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// whole range as one piece. None: the surface's layout gives no bytes (no range or layer stride), so the write has no span to
     /// put (`unplaced_write`). Returns the spans put (sorted, may touch). Cost: one map cut and insert per cell, one per write of a
     /// surface not written just before.
-    fn put_homes(&mut self, canon: u64, extent: Extent, plane: bool) -> Option<(Spans, bool)> {
+    fn put_homes(&mut self, canon: u64, extent: Extent, plane: bool, plane_layers: Option<(u32, u32)>) -> Option<(Spans, bool)> {
         let stamp = crate::gpu::native_frame::images::issue::arena::write_stamp();
         let Some(e) = self.active.surfaces.get(&canon) else { return Some((Vec::new(), false)) };
         // Whether the spans are the bytes of the cells the extent names, one span per cell.
@@ -581,7 +657,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             _ => {
                 // A stencil plane's write (the canon is the depth image) lies in the plane's memory; any other write that names no
                 // level reached the surface's range.
-                let (a, b) = if plane { e.stencil.map_or((lo, lo + len), |(sb, sl)| (sb, sb + sl)) } else { (lo, lo + len) };
+                // With the layers it names, a plain or tiled stencil plane's write reaches those layers' bytes only (`PlaneLayout::layers_range`); a
+                // write that names none, or layers the plane does not have, reaches the whole plane as before.
+                let (a, b) = if plane {
+                    let layers = plane_layers.and_then(|(first, count)| e.depth_layout?.stencil?.layers_range(first, count.max(1)));
+                    layers.map(|r| (r.base, r.base + r.len)).unwrap_or_else(|| e.stencil.map_or((lo, lo + len), |(sb, sl)| (sb, sb + sl)))
+                } else {
+                    (lo, lo + len)
+                };
                 whole(&mut self.contents.ledger.homes, a, b);
                 spans.push((a, b));
             }
@@ -628,6 +711,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// contents) are unproven (a read of one is `image_contents_unproven`) until a write of their own is recorded. It is not a
     /// same-base shape change, so its own base's reshape rule still sees the image as it was.
     pub(in crate::gpu::native_frame::images) fn apply_marks(&mut self, base: u64, marks: Marks) {
+        // Any mark of the partner: the HTILE words are no longer the only reason a layer is unproven (`alias/htile.rs`).
+        self.aliases.htile_owed.remove(&base);
+        // The layers a mark names are no longer known expanded (ALIAS-09-tiled): another surface's write reached their bytes and kept today's mark.
+        match &marks {
+            Marks::Whole => self.stencil_meta_forget(Some(base)),
+            Marks::Cells(cells) => self.stencil_meta_forget_layers(base, cells.iter().map(|c| c.1)),
+        }
         match marks {
             Marks::Whole => self.unprove_shared(base),
             Marks::Cells(cells) => {

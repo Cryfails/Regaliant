@@ -959,6 +959,11 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
         } else { None };
         let at = if <D::WhatIf as WhatIfPolicy>::ENABLED { self.cp_packet().map(|(at, _)| at) } else { None };
         let result = w.cp_op(r, CpTransfer::Fill(v), at);
+        // ALIAS-07b: a CP fill is a word written over its range: a depth target's HTILE bound there is cleared by it as by a dispatch fill
+        // (`meta_filled`; the memory write itself was reported first, by `cp_op_evaluated`).
+        if result.is_ok() && r.len != 0 {
+            w.images.meta_filled(r, v);
+        }
         let predicate = NativePredicate::evaluate(|| result).1;
         if <D::WhatIf as WhatIfPolicy>::ENABLED {
             D::collecting(&mut w.allwhy).finish_writer(reservation, result.is_ok());

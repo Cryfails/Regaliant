@@ -136,6 +136,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// is the record the keys read by: a bounded reach puts its spans in the written ranges, so only a texture whose keys lie in them loses its read;
     /// an unbounded one turns key reads off for the session (`WRITER_UNKNOWN`). Cost: the spans' inserts (a live engine), nothing for a replay.
     pub(in crate::gpu::native_frame::images) fn void_unknown_writes(&mut self, reach: Option<&RangeSet>) {
+        self.stencil_meta_forget(None);
         for e in self.active.surfaces.values_mut() {
             e.stencil_absorbed = false;
         }
@@ -149,6 +150,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.invalidate_unknown_depth_writes();
         self.invalidate_unknown_color_writes();
         self.drop_all_lends();
+        self.dcc_unknown_write();
     }
 
     /// One line per (texture, reason), 64 a session, then one line naming the cap (nothing is dropped silently).

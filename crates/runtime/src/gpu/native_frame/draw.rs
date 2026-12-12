@@ -428,6 +428,8 @@ pub struct StageIo {
     pub fmt: std::sync::Arc<rdna::translate::fmtplan::FormatPlan>,
     /// Strict replay's position or unconditional pixel export evidence. Ordinary stage preparation leaves it deferred.
     pub cover: StageCover,
+    /// A pixel stage's constant colour exports (`psfillproof.rs`, made once with the stage), None for another stage or a program the proof refuses.
+    pub ps_exports: Option<std::sync::Arc<super::psfillproof::PsExports>>,
     /// The stage's program writes memory (`rdna::translate::writes_memory`, made once with the program: `stagedecode::Code`): the order of
     /// the depth and stencil tests against a pixel program matters only to one that does (`targets::ps_order`). None: not known (a stage
     /// known only by its analysis, `of_plan`).
@@ -563,6 +565,7 @@ impl StageIo {
             form: None,
             fmt: Default::default(),
             cover: StageCover::Deferred,
+            ps_exports: None,
             writes_memory: None,
             lod_feed: None,
             lod_forms: std::sync::Arc::from([]),
@@ -682,6 +685,7 @@ impl StageIo {
             form: None,
             fmt: tr.format_plan(insts),
             cover: StageCover::Deferred,
+            ps_exports: (tr.spec.stage == tr::Stage::Fragment).then(|| super::psfillproof::prove(insts, tr.spec.user_sgprs).ok().map(std::sync::Arc::new)).flatten(),
             writes_memory: Some(writes_memory),
             lod_feed,
             lod_forms: if tr.plan.resources.iter().any(|r| matches!(r.kind, rdna::analysis::ResKind::Image | rdna::analysis::ResKind::ImageTable)) {
@@ -4656,6 +4660,32 @@ enum Issue {
     Generated { count: u32, rewrite: IndexRewrite },
 }
 
+/// ALIAS-09-tiled: whether an inert in-place decompress draw covers every texel of its depth target (the same proof as a depth overwrite, `cover_of`,
+/// from the draw's own recorded state: scissor, viewport and the primitives read from the vertex data it binds through `SaveBytes`); then the target's
+/// first layer is decompressed (`ImageStore::stencil_decompressed`). The name of what is not proven otherwise. Cost: one decode of the state and at most
+/// six vertex evaluations, for a draw with the bit set over a tracked plane only.
+fn decompress_cover(cx: &mut Ctx<'_>, regs: &Regs, pair: &StagePair, issue: &Issue, instances: u32, sel: ColorSelect) -> Result<(), &'static str> {
+    let (tgt, facts) = targets::decode(regs, sel)?;
+    let state = state_of(regs, &tgt, &facts, sel, false)?;
+    // A shader-selected layer or viewport does not prove the first layer's cover from register state.
+    if tgt.layered.is_some() || !state.extra.is_empty() {
+        return Err(coverproof::name::STATE);
+    }
+    let area = tgt.area().ok_or(coverproof::name::STATE)?;
+    let r = {
+        let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
+        let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
+        let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
+        cover_of(pair, regs, issue, instances, &state, &tgt, false, Some(&save))?
+    };
+    if r.0 <= 0 && r.1 <= 0 && r.2 >= i64::from(area.0) && r.3 >= i64::from(area.1) {
+        cx.images.stencil_decompressed(regs);
+        Ok(())
+    } else {
+        Err(coverproof::name::PARTIAL)
+    }
+}
+
 /// The rectangle of its target a draw is proved to cover (`coverproof::must_rect`), or the name of why not. Only an auto
 /// draw of at most six vertices is asked: an indexed or an indirect one has no proof, and nothing is guessed from the size of its
 /// issue. `split`: a draw made once for each face has the state of one face only. Saved vertex bytes must have current contents.
@@ -7820,7 +7850,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.stored.clear();
         let run_all = cx.unrun.run_all();
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-        let depth_cover = cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0;
+        // The cover proof (`coverproof.rs`) is attached to the stages for an auto draw of at most six vertices when the strict replay may overwrite
+        // a depth or stencil plane with it, or (live and replay alike, ALIAS-07c) when a colour slot it writes has a depth partner with HTILE
+        // words (`color_word_partner`: one `is_empty` check of the overlap map while no surface overlaps another). The attach is cached per program.
+        let depth_cover = (cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0)
+            || (matches!(&issue, Issue::Auto(3..=6)) && cx.images.color_word_partner(regs))
+            // ALIAS-09-tiled: an in-place stencil decompress draw (STENCIL_COMPRESS_DISABLE) over a tracked stencil plane is asked for its cover.
+            || (matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28000) & 0x20 != 0 && cx.images.stencil_decompress_wanted(regs));
         let mut translation_stop = None;
         let stages = watch.with_native_capture(|capture| {
             if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
@@ -7954,6 +7990,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // records its first contents (a clear), which cannot sit inside a rendering instance, so one that is open
             // ends first, and only when an image has to be made.
             self.plan_inert_depth::<OBSERVE>(regs, cx, shadow);
+            // ALIAS-09-tiled: an in-place decompress draw of the stencil plane (STENCIL_COMPRESS_DISABLE, no write; radeonsi `si_blit_decompress_zs_planes_in_place`)
+            // that is proved to cover its target leaves the layer's stencil tiles uncompressed: the plane holds the stencil. Nothing for another draw.
+            if targets::ctx(regs, 0x28000) & 0x20 != 0 && matches!(&issue, Issue::Auto(3..=6)) && cx.images.stencil_decompress_wanted(regs) {
+                let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
+                if let Err(why) = decompress_cover(cx, regs, pair, &issue, c.num_instances, sel) {
+                    cx.images.stencil_expand_refused(why);
+                }
+            }
             return Ok(Drawn::default());
         }
         if OBSERVE {
@@ -9171,6 +9215,33 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads::<OBSERVE>(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit), shadow.as_deref_mut())?;
         let proved = if replay && run_all && !cx.unrun.tainted_now() { prove(cx, &self.census, shadow.as_deref_mut()) } else { proved };
+        // ALIAS-07c: whether the draw is proved to write every texel of its colour targets (`images/alias/psword.rs`), asked only of a pixel program
+        // whose exports `psfillproof` proved constant. The proof is `cover_of` (`coverproof::must_rect`) from the draw's own recorded state: its
+        // scissor, viewport and primitives (a rect list, a full-screen triangle or a quad) read from the vertex bytes the draw binds, as the draw is
+        // recorded, in the live path and the strict replay alike. The vertex bytes are read through `SaveBytes`: a range device work wrote, a
+        // pending GPU write, a skipped writer or a newer image refuses (`cover_vs_load`), so no byte a GPU wrote is read by the CPU. A draw the
+        // proof cannot give is `cover_unproven` with its coverproof name (`ImageStore::color_cover_why`). Cost: nothing for another program; for
+        // one, a few vertices.
+        let mut cover_why: Option<&'static str> = None;
+        let color_cover: Option<bool> = pair.pixel.as_ref().filter(|p| p.ps_exports.is_some()).and_then(|_| {
+            if tgt.depth.is_some() || tgt.layered.is_some() || !state.extra.is_empty() {
+                return Some(false);
+            }
+            let area = tgt.area()?;
+            let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
+            let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
+            let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
+            match cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), Some(&save)) {
+                Ok(r) => Some(r.0 <= 0 && r.1 <= 0 && r.2 >= i64::from(area.0) && r.3 >= i64::from(area.1)),
+                Err(why) => {
+                    cover_why = Some(why);
+                    None
+                }
+            }
+        });
+        if let Some(why) = cover_why {
+            cx.images.color_cover_why(why);
+        }
         if OBSERVE && let Some(visit) = &mut shadow {
             use allwhy::what_if::Outcome;
             if cx.unrun.tainted_now() {
@@ -10177,7 +10248,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let target = tgt.colors[i]?;
                 Some(color_pass::Read { surface, level: target.mip, layers: (target.first_layer(), target.layers_of(tgt.layered.unwrap_or(1))), samples: tgt.raster.samples })
             });
+            // ALIAS-07c: a pixel program that exports a proven constant to a slot whose target has an HTILE partner: the one word every dword of
+            // the target's bytes then holds is armed for the writes reported next (`images/alias/psword.rs`). The target's cover is proved by the
+            // draw's own geometry (`color_cover`, live and strict replay); no depth or stencil target may drop a pixel.
+            if let Some(exports) = pair.pixel.as_ref().and_then(|io| io.ps_exports.as_deref()) {
+                for (i, w) in writes[..group.colors.len()].iter().enumerate() {
+                    let (Some(_), Some((compr, en, words))) = (w, exports.words(i, super::stagedecode::pixel_user(regs))) else { continue };
+                    cx.images.arm_color_word(regs, i as u32, (compr, en, words), color_cover);
+                }
+            }
             cx.images.record_color_stores(&writes[..group.colors.len()], end, *at);
+            cx.images.disarm_color_words();
+            // ALIAS-08: a recorded draw with DCC on writes its compression words over its DCC range.
+            for (i, w) in writes[..group.colors.len()].iter().enumerate() {
+                if w.is_some() {
+                    cx.images.target_meta_written(regs, i as u32);
+                }
+            }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             let (level, layers) = super::images::depth_target_spec(regs).map_or((0, (0, 1)), |t| (t.mip, (t.slice, t.slice_count)));
@@ -10204,6 +10291,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             if facts.s_write || facts.clear_s {
                 aspects |= vk::ImageAspectFlags::STENCIL;
+            }
+            if aspects.contains(vk::ImageAspectFlags::STENCIL) {
+                // ALIAS-09-tiled: a stencil write the DB makes with DB_RENDER_CONTROL.STENCIL_COMPRESS_DISABLE (bit 5) keeps a stencil plane's tiles
+                // uncompressed; a clear (`facts.clear_s`) or any other write leaves the layers unknown. Cost: one map lookup while a layer is tracked.
+                cx.images.stencil_db_write(d.base, layers, targets::ctx(regs, 0x28000) & 0x20 != 0 && !facts.clear_s);
             }
             mark_cover(&mut *cx.images, d.base, level, layers, cover, Some(aspects));
         }

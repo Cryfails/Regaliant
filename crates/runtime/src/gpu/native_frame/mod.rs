@@ -22,6 +22,7 @@
 pub mod boot;
 pub(crate) mod detile;
 pub(crate) mod dccextent;
+pub(crate) mod psfillproof;
 pub mod bindless;
 pub mod readinplace;
 pub mod census;
@@ -50,6 +51,7 @@ pub mod copyfresh;
 pub mod streamnote;
 pub mod copyproof;
 pub mod fillproof;
+pub mod fillproof_image;
 pub(crate) mod fixcompc;
 mod guest;
 mod bordertable;

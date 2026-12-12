@@ -7,7 +7,7 @@ use super::*;
 use super::refill::entry;
 use crate::gpu::native_frame::issue::seam::RefillUse;
 use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
-use crate::gpu::native_frame::images::alias::stencil::{stencil_split, StencilPart};
+use crate::gpu::native_frame::images::alias::stencil_msaa::{stencil_split, StencilPart};
 use crate::gpu::native_frame::images::depth_layout::{DepthLayout, PlaneLayout};
 use crate::gpu::native_frame::images::msaaroute::{Counts, MsaaCaps};
 

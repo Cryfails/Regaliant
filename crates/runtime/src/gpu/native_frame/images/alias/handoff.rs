@@ -169,7 +169,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         // The bytes of the write over the partner's stencil plane (a multisampled depth-stencil image: whole layers, `stencil_msaa::stencil_split`) are owed to its
         // stencil aspect; the rest of the write is what the rules below decide. A stencil plane the engine cannot serve is today's mark, as before.
-        let Ok(msaa) = super::stencil_msaa::stencil_split(p, spans, caps) else { return None };
+        // (A one-sample partner's stencil plane is the one-sample pass's, below: `stencil_split` names every one-sample plane it meets as a refusal, so it is asked of multisampled partners only.)
+        let msaa = if p.samples > 1 {
+            let Ok(part) = super::stencil_msaa::stencil_split(p, spans, caps) else { return None };
+            part
+        } else {
+            None
+        };
         let spans = msaa.as_ref().map_or(spans, |part| part.rest.as_slice());
         // The bytes of the write that lie on the partner's plane, and the cells of the partner they meet: the same cells the old mark
         // would make, none of them reached through an HTILE or stencil plane range.

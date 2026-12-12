@@ -62,9 +62,9 @@ impl Drop for Img {
         let c = gvk::ctx();
         unsafe {
             for v in &self.views {
-                c.device.destroy_image_view(*v, None);
+                super::bindless::destroy_view(&c.device, *v);
             }
-            c.device.destroy_image(self.image, None);
+            super::bindless::destroy_owned_image(&c.device, self.image);
             c.device.free_memory(self.mem, None);
         }
     }

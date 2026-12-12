@@ -3780,6 +3780,50 @@ pub static ARGS_ADD_VALUE: u32 = ARGS_LIMITS + 1;
 /// local dwords 0 and 1 [`ARGS_LOCAL`], its element width in bytes dword 2); a record of a draw that is not indexed has the vertex numbers themselves.
 /// A record of fewer than two indices (or one the draw's own record checks refuse) draws no instance.
 pub static ARGS_CLOSE_LOOP: u32 = 1024;
+/// The scanning index form: the walking forms ([`ARGS_INDEX_WALK_LOOP`], [`ARGS_INDEX_WALK_RECT`]) over a range of any length, made by many jobs (a prefix
+/// sum over the restarts) in two phases that the resolver runs in two dispatches with a barrier between them, and, with [`ARGS_SCAN_RECORDS`], over the
+/// ranges that the records of an indirect draw (written by the GPU) name, one range per record.
+/// A range of `n` elements (the job's [`ARGS_INDEX_SRC_ELEMS`], or the record's index count) is `B` blocks of `L = ceil(n / B)` elements; a *cell* is
+/// (record `r`, block `b`), cell number `r * B + b`; one job handles the cells `job, job + jobs, ..` ([`ARGS_SCAN_JOB`], [`ARGS_SCAN_JOBS`], so any number
+/// of cells needs at most as many jobs as the resolver batch takes). A segment is the elements between two restarts (the range's start and end end one
+/// too); its closing contribution `c(len)` is 1 for a loop segment of two or more elements (the closing line) and `len / 3` complete rectangles for a
+/// rectangle list.
+/// * [`ARGS_SCAN_COUNT`] (phase A): the cell's summary `{first restart, last restart, sum of c over the segments that end at its later restarts}`
+///   (16 bytes at [`ARGS_SCAN_SUMMARY`] + 16 * cell; no restart: 0xFFFFFFFF twice), read from the range's elements only.
+/// * [`ARGS_SCAN_WRITE`] (phase B): the cell folds the summaries of the record's blocks (`B` of them: the segment start and the contributions so far, a
+///   prefix sum), then writes its block's output at the positions the fold gives: element `p` of a loop is slot `p + total`, a restart that ends a
+///   segment of two or more is the segment's first element then the restart, and a rectangle list's complete group number `g` is slots `3g .. 3g + 2`.
+///   The record's region of the output is [`ARGS_SCAN_CAP`] elements at [`ARGS_SCAN_OUT`] + 4 * cap * record. The last block also writes the open
+///   segment's closing line. A direct draw's output ends in padding (restarts for a loop, zero groups for a rectangle list), written by every block
+///   in turn; an indirect draw's record is the exact output count instead: with [`ARGS_SCAN_RECORDS`] the last block writes the record's index count
+///   and first index (words 0 and 2 of the output record at [`ARGS_SCAN_DST_RECORDS`] + `dst_stride` * record) as `T` and `cap * record`.
+/// Without [`ARGS_SCAN_RECORDS`] the range is the one job range: first element 0, [`ARGS_INDEX_SRC_ELEMS`] elements, one record. With it each record
+/// is read from [`ARGS_SCAN_RECORD_SRC`] + [`ARGS_SCAN_RECORD_STRIDE`] * r (an indexed record: count, instances, first index, vertex offset, first
+/// instance), a record the draw's own checks refuse (a vertex or instance word the packet cannot carry, a range past [`ARGS_SCAN_INDEX_ELEMS`]
+/// elements) has no elements, as do the records past the count word's value. The element width is [`ARGS_SRC_STRIDE`], the compare value
+/// [`ARGS_INDEX_RESET`], the rebase [`ARGS_INDEX_DELTA`].
+pub static ARGS_FORM_SCAN: u32 = 5;
+pub static ARGS_SCAN_COUNT: u32 = 2048;
+pub static ARGS_SCAN_WRITE: u32 = 4096;
+pub static ARGS_SCAN_RECORDS: u32 = 8192;
+/// From dword 30: dwords 27 to 29 are the dispatch's tail words ([`ARGS_TAIL_DST`], [`ARGS_PARTIAL`]).
+pub static ARGS_SCAN: u32 = 30;
+pub static ARGS_SCAN_JOB: u32 = ARGS_SCAN;
+pub static ARGS_SCAN_JOBS: u32 = ARGS_SCAN + 1;
+pub static ARGS_SCAN_CELLS: u32 = ARGS_SCAN + 2;
+pub static ARGS_SCAN_BLOCKS: u32 = ARGS_SCAN + 3;
+/// Device addresses (two dwords each): the block summaries, the output indices, the GPU-written source records and the output records.
+pub static ARGS_SCAN_SUMMARY: u32 = ARGS_SCAN + 4;
+pub static ARGS_SCAN_OUT: u32 = ARGS_SCAN + 6;
+pub static ARGS_SCAN_CAP: u32 = ARGS_SCAN + 8;
+pub static ARGS_SCAN_RECORD_SRC: u32 = ARGS_SCAN + 9;
+pub static ARGS_SCAN_RECORD_STRIDE: u32 = ARGS_SCAN + 11;
+pub static ARGS_SCAN_DST_RECORDS: u32 = ARGS_SCAN + 12;
+pub static ARGS_SCAN_INDEX_ELEMS: u32 = ARGS_SCAN + 14;
+/// Dwords of the scan words of a job (from [`ARGS_SCAN`]).
+pub static ARGS_SCAN_WORDS: u32 = 15;
+/// The summary of a cell with no restart, in both its restart words.
+pub static ARGS_SCAN_NONE: u32 = u32::MAX;
 /// Flags: the record's vertex word (first vertex, or the vertex offset of an indexed record) and its first instance word reach no
 /// shader (the packet's location for it is 0), so a nonzero one is refused; the dispatch's sizes are threads; the count word.
 pub static ARGS_ZERO_VERTEX: u32 = 1;
@@ -4466,6 +4510,40 @@ fn index_walk_closes_each_loop_segment_and_keeps_only_complete_rectangles() {
     assert_eq!(index_walk_cpu(&[1, 2, 3], r, 0, 3, false), vec![1, 2, 3]);
 }
 
+/// The scanning form (many jobs, a prefix sum over the restarts) writes exactly what the serial walk writes, for every length, every restart pattern and
+/// every block count: the same output slot for slot (a direct draw, with its padding), and, for an indirect record (no padding), the same first `T` slots and
+/// the count `T`; the blocks may be more than the elements and a range may be empty.
+#[test]
+fn index_scan_is_the_serial_walk_for_every_block_count() {
+    let mut seed = 0x1234_5678_9ABC_DEF1u64;
+    let mut next = move |m: u32| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as u32) % m
+    };
+    let r = 0xFFFF_u32;
+    for lines in [true, false] {
+        for case in 0..400u32 {
+            let n = (next(70) + u32::from(case % 7 == 0) * next(300)) as usize;
+            let density = 1 + next(6);
+            let elems: Vec<u32> = (0..n).map(|_| if next(density + 1) == 0 { r } else { next(1000) }).collect();
+            let delta = if case % 3 == 0 { 0 } else { next(50) };
+            let cap = if lines { n + n / 2 } else { n / 3 * 3 };
+            let walk = index_walk_cpu(&elems, r, delta, cap, lines);
+            for blocks in [1u32, 2, 3, 5, 8, 17, 64, 100] {
+                let (padded, t) = index_scan_cpu(&elems, r, delta, blocks, cap, lines, true, 0xDEAD);
+                assert_eq!(padded, walk, "lines {lines} n {n} blocks {blocks} elems {elems:?}");
+                let (record, t2) = index_scan_cpu(&elems, r, delta, blocks, cap, lines, false, 0xDEAD);
+                assert_eq!(t, t2);
+                assert_eq!(&record[..t as usize], &walk[..t as usize]);
+                assert!(record[t as usize..].iter().all(|&x| x == 0xDEAD), "no slot past T is written");
+                assert!(walk[t as usize..].iter().all(|&x| x == if lines { u32::MAX } else { 0 }), "the serial walk pads after T");
+            }
+        }
+    }
+    // An empty range: nothing, with any blocks.
+    assert_eq!(index_scan_cpu(&[], r, 0, 4, 0, true, true, 0), (vec![], 0));
+}
+
 #[test]
 fn draw_argument_selection_retains_each_count_boundary() {
     for count in [0, 1, 20, u32::MAX] {
@@ -4745,6 +4823,479 @@ pub fn index_walk_cpu(elems: &[u32], reset: u32, delta: u32, slots: usize, lines
     out
 }
 
+/// The closing contribution `c(len)` of a segment of `len` elements that a restart ends (see [`ARGS_FORM_SCAN`]): a loop segment of two or more
+/// elements is closed by one more index, a rectangle list segment makes `len / 3` complete rectangles. `is_loop` is a bool.
+fn scan_contrib(k: &mut K, len: Word, is_loop: Word) -> Rr<Word> {
+    let (zero, one, two, three) = (k.c(0), k.c(1), k.c(2), k.c(3));
+    let long = k.b.u_greater_than_equal(k.bool_, None, len, two)?;
+    let closing = k.b.select(k.u32t, None, long, one, zero)?;
+    let groups = k.b.u_div(k.u32t, None, len, three)?;
+    k.b.select(k.u32t, None, is_loop, closing, groups)
+}
+
+/// Element number `at` (absolute, in the draw's index range) of width `sstride` bytes, zero extended.
+fn scan_elem(k: &mut K, src: Word, sstride: Word, at: Word) -> Rr<Word> {
+    let a64 = k.b.u_convert(k.u64t, None, at)?;
+    let w64 = k.b.u_convert(k.u64t, None, sstride)?;
+    let off = k.b.i_mul(k.u64t, None, a64, w64)?;
+    let from = k.b.i_add(k.u64t, None, src, off)?;
+    index_element(k, from, sstride)
+}
+
+/// Writes `value` to slot `slot` of the record's region (`base` elements in, `cap` elements long) of the output at `out`; a slot past the region is
+/// never written (it cannot be reached: the positions are proved below `cap`, this keeps a wrong range from writing outside its region).
+fn scan_put(k: &mut K, out: Word, base: Word, cap: Word, slot: Word, value: Word) -> Rr<()> {
+    let inside = k.b.u_less_than(k.bool_, None, slot, cap)?;
+    k.if_(inside, |k| {
+        let at = k.add(base, slot)?;
+        let a = k.dw(out, at)?;
+        k.st(a, value)
+    })
+}
+
+/// The scanning index form ([`ARGS_FORM_SCAN`]): one job's cells of phase A (the block summaries) or phase B (the fold, then the block's output).
+/// `v`: function variables. See [`index_scan_cpu`] for the same arithmetic on the CPU.
+#[allow(clippy::too_many_arguments)]
+fn index_scan(k: &mut K, job: Word, flags: Word, src: Word, sstride: Word, v: [Word; 24]) -> Rr<()> {
+    let [v_cell, v_r, v_b, v_n, v_first, v_p0, v_p1, v_p, v_fr, v_lr, v_sa, v_seg, v_tot, v_j, v_sbseg, v_sbtot, v_sfseg, v_sftot, v_t, v_nrec, _v_bad, v_q, _v_x, _v_y] = v;
+    let (zero, one, three) = (k.c(0), k.c(1), k.c(3));
+    let none = k.c(ARGS_SCAN_NONE);
+    let ones = k.c(u32::MAX);
+    let reset = k.ld_at(job, 4 * u64::from(ARGS_INDEX_RESET))?;
+    let delta = k.ld_at(job, 4 * u64::from(ARGS_INDEX_DELTA))?;
+    let flag = |k: &mut K, bit: u32| -> Rr<Word> {
+        let m = k.mask(flags, bit)?;
+        k.ne(m, zero)
+    };
+    let is_loop = flag(k, ARGS_INDEX_WALK_LOOP)?;
+    let write = flag(k, ARGS_SCAN_WRITE)?;
+    let records = flag(k, ARGS_SCAN_RECORDS)?;
+    let has_count = flag(k, ARGS_COUNT_WORD)?;
+    let zero_vertex = flag(k, ARGS_ZERO_VERTEX)?;
+    let zero_instance = flag(k, ARGS_ZERO_INSTANCE)?;
+    let ld = |k: &mut K, d: u32| k.ld_at(job, 4 * u64::from(d));
+    let (job_no, jobs, cells, blocks) = (ld(k, ARGS_SCAN_JOB)?, ld(k, ARGS_SCAN_JOBS)?, ld(k, ARGS_SCAN_CELLS)?, ld(k, ARGS_SCAN_BLOCKS)?);
+    let (lo, hi) = (ld(k, ARGS_SCAN_SUMMARY)?, ld(k, ARGS_SCAN_SUMMARY + 1)?);
+    let scratch = k.join(lo, hi)?;
+    let (lo, hi) = (ld(k, ARGS_SCAN_OUT)?, ld(k, ARGS_SCAN_OUT + 1)?);
+    let outb = k.join(lo, hi)?;
+    let cap = ld(k, ARGS_SCAN_CAP)?;
+    let (lo, hi) = (ld(k, ARGS_SCAN_RECORD_SRC)?, ld(k, ARGS_SCAN_RECORD_SRC + 1)?);
+    let recs = k.join(lo, hi)?;
+    let rstride = ld(k, ARGS_SCAN_RECORD_STRIDE)?;
+    let (lo, hi) = (ld(k, ARGS_SCAN_DST_RECORDS)?, ld(k, ARGS_SCAN_DST_RECORDS + 1)?);
+    let dstrec = k.join(lo, hi)?;
+    let dstride = ld(k, ARGS_DST_STRIDE)?;
+    let bound_elems = ld(k, ARGS_SCAN_INDEX_ELEMS)?;
+    let direct_n = ld(k, ARGS_INDEX_SRC_ELEMS)?;
+    // The records the draw uses: the packet's count, or the count word's value where that is less (the same selection as the record copy).
+    let rcount = ld(k, ARGS_COUNT)?;
+    k.put32(v_nrec, rcount)?;
+    k.if_(has_count, |k| {
+        let (cl, ch) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC) + 4)?);
+        let ca = k.join(cl, ch)?;
+        let word = k.ld(ca)?;
+        let n = select_draw_argument_count(word, rcount, |word, count| {
+            let less = k.b.u_less_than(k.bool_, None, word, count)?;
+            k.b.select(k.u32t, None, less, word, count)
+        })?;
+        k.put32(v_nrec, n)
+    })?;
+    k.put32(v_cell, job_no)?;
+    k.while_(
+        |k| {
+            let c = k.get32(v_cell)?;
+            k.b.u_less_than(k.bool_, None, c, cells)
+        },
+        |k| {
+            let cell = k.get32(v_cell)?;
+            let r = k.b.u_div(k.u32t, None, cell, blocks)?;
+            let b = k.b.u_mod(k.u32t, None, cell, blocks)?;
+            k.put32(v_r, r)?;
+            k.put32(v_b, b)?;
+            k.put32(v_n, zero)?;
+            k.put32(v_first, zero)?;
+            let nrec = k.get32(v_nrec)?;
+            let valid = k.b.u_less_than(k.bool_, None, r, nrec)?;
+            k.if_(valid, |k| {
+                k.if_else(
+                    records,
+                    |k| {
+                        let r64 = k.b.u_convert(k.u64t, None, r)?;
+                        let s64 = k.b.u_convert(k.u64t, None, rstride)?;
+                        let off = k.b.i_mul(k.u64t, None, r64, s64)?;
+                        let a = k.b.i_add(k.u64t, None, recs, off)?;
+                        let (w0, w2, w3, w4) = (k.ld_at(a, 0)?, k.ld_at(a, 8)?, k.ld_at(a, 12)?, k.ld_at(a, 16)?);
+                        let indexed = k.eq(one, one)?;
+                        // The record copy's own checks (a vertex or instance word the packet cannot carry, a range past the bound index buffer): such a
+                        // record draws nothing, so it has no elements.
+                        let mut checks = SpirvDrawArgs { kernel: k, zero };
+                        let bad_v = draw_arg_zero(&mut checks, DrawArgField::Vertex, zero_vertex, w3)?.failed;
+                        let bad_i = draw_arg_zero(&mut checks, DrawArgField::Instance, zero_instance, w4)?.failed;
+                        let past = draw_arg_index(&mut checks, indexed, w2, w0, bound_elems)?.failed;
+                        let bad = k.or(bad_v, bad_i)?;
+                        let bad = k.or(bad, past)?;
+                        let fine = k.b.logical_not(k.bool_, None, bad)?;
+                        k.if_(fine, |k| {
+                            k.put32(v_n, w0)?;
+                            k.put32(v_first, w2)
+                        })
+                    },
+                    |k| k.put32(v_n, direct_n),
+                )
+            })?;
+            let n = k.get32(v_n)?;
+            let first = k.get32(v_first)?;
+            // The block: elements [p0, p1) of the range, L = ceil(n / B) of them.
+            let bm1 = k.b.i_sub(k.u32t, None, blocks, one)?;
+            let nb = k.add(n, bm1)?;
+            let len_b = k.b.u_div(k.u32t, None, nb, blocks)?;
+            let start = k.b.i_mul(k.u32t, None, b, len_b)?;
+            let before_n = k.b.u_less_than(k.bool_, None, start, n)?;
+            let p0 = k.b.select(k.u32t, None, before_n, start, n)?;
+            let end = k.add(p0, len_b)?;
+            let before_e = k.b.u_less_than(k.bool_, None, end, n)?;
+            let p1 = k.b.select(k.u32t, None, before_e, end, n)?;
+            k.put32(v_p0, p0)?;
+            k.put32(v_p1, p1)?;
+            let cell64 = k.b.u_convert(k.u64t, None, cell)?;
+            let sixteen = k.k64(16);
+            let soff = k.b.i_mul(k.u64t, None, cell64, sixteen)?;
+            let slot = k.b.i_add(k.u64t, None, scratch, soff)?;
+            k.if_else(
+                write,
+                |k| {
+                    // Phase B. The fold over the record's blocks: segment start and contributions so far, the state before this block and after the last.
+                    k.put32(v_seg, zero)?;
+                    k.put32(v_tot, zero)?;
+                    k.put32(v_sbseg, zero)?;
+                    k.put32(v_sbtot, zero)?;
+                    k.put32(v_j, zero)?;
+                    let row = k.b.i_mul(k.u32t, None, r, blocks)?;
+                    k.while_(
+                        |k| {
+                            let j = k.get32(v_j)?;
+                            k.b.u_less_than(k.bool_, None, j, blocks)
+                        },
+                        |k| {
+                            let j = k.get32(v_j)?;
+                            let mine = k.eq(j, b)?;
+                            k.if_(mine, |k| {
+                                let (seg, tot) = (k.get32(v_seg)?, k.get32(v_tot)?);
+                                k.put32(v_sbseg, seg)?;
+                                k.put32(v_sbtot, tot)
+                            })?;
+                            let at = k.add(row, j)?;
+                            let at64 = k.b.u_convert(k.u64t, None, at)?;
+                            let sx = k.b.i_mul(k.u64t, None, at64, sixteen)?;
+                            let sa_ = k.b.i_add(k.u64t, None, scratch, sx)?;
+                            let (fr, lr, sa) = (k.ld_at(sa_, 0)?, k.ld_at(sa_, 4)?, k.ld_at(sa_, 8)?);
+                            let some = k.ne(fr, none)?;
+                            k.if_(some, |k| {
+                                let seg = k.get32(v_seg)?;
+                                let len = k.b.i_sub(k.u32t, None, fr, seg)?;
+                                let c = scan_contrib(k, len, is_loop)?;
+                                let tot = k.get32(v_tot)?;
+                                let tot = k.add(tot, c)?;
+                                let tot = k.add(tot, sa)?;
+                                k.put32(v_tot, tot)?;
+                                let next = k.add(lr, one)?;
+                                k.put32(v_seg, next)
+                            })?;
+                            k.bump(v_j)
+                        },
+                    )?;
+                    let (seg, tot) = (k.get32(v_seg)?, k.get32(v_tot)?);
+                    k.put32(v_sfseg, seg)?;
+                    k.put32(v_sftot, tot)?;
+                    // The block's output.
+                    let (sbseg, sbtot) = (k.get32(v_sbseg)?, k.get32(v_sbtot)?);
+                    k.put32(v_seg, sbseg)?;
+                    k.put32(v_tot, sbtot)?;
+                    k.put32(v_p, p0)?;
+                    let base = k.b.i_mul(k.u32t, None, r, cap)?;
+                    k.while_(
+                        |k| {
+                            let p = k.get32(v_p)?;
+                            k.b.u_less_than(k.bool_, None, p, p1)
+                        },
+                        |k| {
+                            let p = k.get32(v_p)?;
+                            let at = k.add(first, p)?;
+                            let e = scan_elem(k, src, sstride, at)?;
+                            let hit = k.eq(e, reset)?;
+                            k.if_else(
+                                hit,
+                                |k| {
+                                    let (seg, tot) = (k.get32(v_seg)?, k.get32(v_tot)?);
+                                    let len = k.b.i_sub(k.u32t, None, p, seg)?;
+                                    let c = scan_contrib(k, len, is_loop)?;
+                                    k.if_(is_loop, |k| {
+                                        let slot = k.add(p, tot)?;
+                                        let closes = k.ne(c, zero)?;
+                                        k.if_else(
+                                            closes,
+                                            |k| {
+                                                let at = k.add(first, seg)?;
+                                                let f = scan_elem(k, src, sstride, at)?;
+                                                let f = k.b.i_sub(k.u32t, None, f, delta)?;
+                                                scan_put(k, outb, base, cap, slot, f)?;
+                                                let next = k.add(slot, one)?;
+                                                scan_put(k, outb, base, cap, next, ones)
+                                            },
+                                            |k| scan_put(k, outb, base, cap, slot, ones),
+                                        )
+                                    })?;
+                                    let tot = k.add(tot, c)?;
+                                    k.put32(v_tot, tot)?;
+                                    let next = k.add(p, one)?;
+                                    k.put32(v_seg, next)
+                                },
+                                |k| {
+                                    let (seg, tot) = (k.get32(v_seg)?, k.get32(v_tot)?);
+                                    let m = k.b.i_sub(k.u32t, None, e, delta)?;
+                                    k.if_else(
+                                        is_loop,
+                                        |k| {
+                                            let slot = k.add(p, tot)?;
+                                            scan_put(k, outb, base, cap, slot, m)
+                                        },
+                                        |k| {
+                                            let off = k.b.i_sub(k.u32t, None, p, seg)?;
+                                            let phase = k.b.u_mod(k.u32t, None, off, three)?;
+                                            let two = k.c(2);
+                                            let completes = k.eq(phase, two)?;
+                                            k.if_(completes, |k| {
+                                                let groups = k.b.u_div(k.u32t, None, off, three)?;
+                                                let g = k.add(tot, groups)?;
+                                                let at3 = k.b.i_mul(k.u32t, None, g, three)?;
+                                                let prev = k.b.i_sub(k.u32t, None, at, one)?;
+                                                let prev2 = k.b.i_sub(k.u32t, None, prev, one)?;
+                                                let e1 = scan_elem(k, src, sstride, prev)?;
+                                                let e2 = scan_elem(k, src, sstride, prev2)?;
+                                                let e1 = k.b.i_sub(k.u32t, None, e1, delta)?;
+                                                let e2 = k.b.i_sub(k.u32t, None, e2, delta)?;
+                                                scan_put(k, outb, base, cap, at3, e2)?;
+                                                let at3b = k.add(at3, one)?;
+                                                scan_put(k, outb, base, cap, at3b, e1)?;
+                                                let at3c = k.add(at3b, one)?;
+                                                scan_put(k, outb, base, cap, at3c, m)
+                                            })
+                                        },
+                                    )
+                                },
+                            )?;
+                            k.bump(v_p)
+                        },
+                    )?;
+                    // The output count T (every cell has it), the open segment's closing line (the last block), the record (the last block) and the
+                    // padding of a direct draw's fixed count (every block, a share each).
+                    let (sfseg, sftot) = (k.get32(v_sfseg)?, k.get32(v_sftot)?);
+                    let open = k.b.i_sub(k.u32t, None, n, sfseg)?;
+                    let tail = scan_contrib(k, open, is_loop)?;
+                    let loop_total = {
+                        let t = k.add(n, sftot)?;
+                        k.add(t, tail)?
+                    };
+                    let rect_total = {
+                        let g = k.add(sftot, tail)?;
+                        k.b.i_mul(k.u32t, None, g, three)?
+                    };
+                    let total = k.b.select(k.u32t, None, is_loop, loop_total, rect_total)?;
+                    k.put32(v_t, total)?;
+                    let last = k.eq(b, bm1)?;
+                    k.if_(last, |k| {
+                        let closing = k.ne(tail, zero)?;
+                        let wants = k.and(closing, is_loop)?;
+                        k.if_(wants, |k| {
+                            let at = k.add(first, sfseg)?;
+                            let f = scan_elem(k, src, sstride, at)?;
+                            let f = k.b.i_sub(k.u32t, None, f, delta)?;
+                            let slot = k.add(n, sftot)?;
+                            scan_put(k, outb, base, cap, slot, f)
+                        })?;
+                        k.if_(records, |k| {
+                            let r64 = k.b.u_convert(k.u64t, None, r)?;
+                            let d64 = k.b.u_convert(k.u64t, None, dstride)?;
+                            let off = k.b.i_mul(k.u64t, None, r64, d64)?;
+                            let rec = k.b.i_add(k.u64t, None, dstrec, off)?;
+                            k.st(rec, total)?;
+                            let at2 = k.at(rec, 8)?;
+                            k.st(at2, base)
+                        })
+                    })?;
+                    let direct = k.b.logical_not(k.bool_, None, records)?;
+                    k.if_(direct, |k| {
+                        let total = k.get32(v_t)?;
+                        let first_pad = k.add(total, b)?;
+                        k.put32(v_q, first_pad)?;
+                        let pad = k.b.select(k.u32t, None, is_loop, ones, zero)?;
+                        k.while_(
+                            |k| {
+                                let q = k.get32(v_q)?;
+                                k.b.u_less_than(k.bool_, None, q, cap)
+                            },
+                            |k| {
+                                let q = k.get32(v_q)?;
+                                scan_put(k, outb, base, cap, q, pad)?;
+                                let next = k.add(q, blocks)?;
+                                k.put32(v_q, next)
+                            },
+                        )
+                    })
+                },
+                |k| {
+                    // Phase A: the block's summary.
+                    k.put32(v_fr, none)?;
+                    k.put32(v_lr, none)?;
+                    k.put32(v_sa, zero)?;
+                    k.put32(v_p, p0)?;
+                    k.while_(
+                        |k| {
+                            let p = k.get32(v_p)?;
+                            k.b.u_less_than(k.bool_, None, p, p1)
+                        },
+                        |k| {
+                            let p = k.get32(v_p)?;
+                            let at = k.add(first, p)?;
+                            let e = scan_elem(k, src, sstride, at)?;
+                            let hit = k.eq(e, reset)?;
+                            k.if_(hit, |k| {
+                                let fr = k.get32(v_fr)?;
+                                let is_first = k.eq(fr, none)?;
+                                k.if_else(
+                                    is_first,
+                                    |k| k.put32(v_fr, p),
+                                    |k| {
+                                        let lr = k.get32(v_lr)?;
+                                        let gap = k.b.i_sub(k.u32t, None, p, lr)?;
+                                        let len = k.b.i_sub(k.u32t, None, gap, one)?;
+                                        let c = scan_contrib(k, len, is_loop)?;
+                                        let sa = k.get32(v_sa)?;
+                                        let sa = k.add(sa, c)?;
+                                        k.put32(v_sa, sa)
+                                    },
+                                )?;
+                                k.put32(v_lr, p)
+                            })?;
+                            k.bump(v_p)
+                        },
+                    )?;
+                    let (fr, lr, sa) = (k.get32(v_fr)?, k.get32(v_lr)?, k.get32(v_sa)?);
+                    k.st(slot, fr)?;
+                    let a4 = k.at(slot, 4)?;
+                    k.st(a4, lr)?;
+                    let a8 = k.at(slot, 8)?;
+                    k.st(a8, sa)?;
+                    let a12 = k.at(slot, 12)?;
+                    k.st(a12, zero)
+                },
+            )?;
+            let cell = k.get32(v_cell)?;
+            let next = k.add(cell, jobs)?;
+            k.put32(v_cell, next)
+        },
+    )
+}
+
+/// The scanning form on the CPU, for the tests: the output of cell (`record`, `block`) of phase B for a range of `elems` split into `blocks` blocks, applied
+/// over a whole output of `cap` slots (every slot the cell writes), after the phase A summaries of every block. Returns `(output, total)`; slots no
+/// cell writes keep `fill` (a direct draw's padding is written when `pad` is set, a record's is not).
+pub fn index_scan_cpu(elems: &[u32], reset: u32, delta: u32, blocks: u32, cap: usize, lines: bool, pad: bool, fill: u32) -> (Vec<u32>, u32) {
+    let n = elems.len() as u32;
+    let contrib = |len: u32| if lines { u32::from(len >= 2) } else { len / 3 };
+    let len_b = n.div_ceil(blocks);
+    let block = |b: u32| {
+        let p0 = (b * len_b).min(n);
+        (p0, (p0 + len_b).min(n))
+    };
+    // Phase A.
+    let summaries: Vec<(u32, u32, u32)> = (0..blocks)
+        .map(|b| {
+            let (p0, p1) = block(b);
+            let (mut fr, mut lr, mut sa) = (u32::MAX, u32::MAX, 0);
+            for p in p0..p1 {
+                if elems[p as usize] == reset {
+                    if fr == u32::MAX {
+                        fr = p;
+                    } else {
+                        sa += contrib(p - lr - 1);
+                    }
+                    lr = p;
+                }
+            }
+            (fr, lr, sa)
+        })
+        .collect();
+    let mut out = vec![fill; cap];
+    let mut put = |slot: u32, v: u32| {
+        if (slot as usize) < cap {
+            out[slot as usize] = v;
+        }
+    };
+    let mut total_all = 0;
+    for b in 0..blocks {
+        // The fold.
+        let (mut seg, mut tot) = (0u32, 0u32);
+        let (mut sb_seg, mut sb_tot) = (0, 0);
+        for (j, &(fr, lr, sa)) in summaries.iter().enumerate() {
+            if j as u32 == b {
+                (sb_seg, sb_tot) = (seg, tot);
+            }
+            if fr != u32::MAX {
+                tot += contrib(fr - seg) + sa;
+                seg = lr + 1;
+            }
+        }
+        let (sf_seg, sf_tot) = (seg, tot);
+        let (mut seg, mut tot) = (sb_seg, sb_tot);
+        let (p0, p1) = block(b);
+        for p in p0..p1 {
+            let e = elems[p as usize];
+            if e == reset {
+                let c = contrib(p - seg);
+                if lines {
+                    if c != 0 {
+                        put(p + tot, elems[seg as usize].wrapping_sub(delta));
+                        put(p + tot + 1, u32::MAX);
+                    } else {
+                        put(p + tot, u32::MAX);
+                    }
+                }
+                tot += c;
+                seg = p + 1;
+            } else {
+                let m = e.wrapping_sub(delta);
+                if lines {
+                    put(p + tot, m);
+                } else {
+                    let off = p - seg;
+                    if off % 3 == 2 {
+                        let at = 3 * (tot + off / 3);
+                        put(at, elems[p as usize - 2].wrapping_sub(delta));
+                        put(at + 1, elems[p as usize - 1].wrapping_sub(delta));
+                        put(at + 2, m);
+                    }
+                }
+            }
+        }
+        let tail = contrib(n - sf_seg);
+        let total = if lines { n + sf_tot + tail } else { 3 * (sf_tot + tail) };
+        total_all = total;
+        if b == blocks - 1 && lines && tail != 0 {
+            put(n + sf_tot, elems[sf_seg as usize].wrapping_sub(delta));
+        }
+        if pad {
+            let mut q = total + b;
+            while (q as usize) < cap {
+                put(q, if lines { u32::MAX } else { 0 });
+                q += blocks;
+            }
+        }
+    }
+    (out, total_all)
+}
+
 /// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
 /// by writing a record that draws or launches nothing, a record Vulkan would not accept or the game's packet says nothing for:
 /// * a draw: `instanceCount` 0 for a record whose vertex word or first instance word is nonzero where the packet's location for
@@ -4756,7 +5307,7 @@ pub fn index_walk_cpu(elems: &[u32], reset: u32, delta: u32, slots: usize, lines
 /// The first failing record's code is the invocation's failure (the caller appends one HOLE entry); every failing record is zeroed.
 /// With a count word the records copied are the first `min(count word, count)` and that number is written to the ring.
 fn args_body(
-    k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word, walk: [Word; 6], probe: Option<(Word, Word, [u32; 2])>,
+    k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word, walk: [Word; 6], scan: [Word; 24], probe: Option<(Word, Word, [u32; 2])>,
 ) -> Rr<()> {
     let zero = k.c(0);
     let one = k.c(1);
@@ -4810,10 +5361,19 @@ fn args_body(
     let f_close = k.mask(flags, ARGS_CLOSE_LOOP)?;
     let close = k.ne(f_close, zero)?;
     // The walking index forms are one invocation over their own slots: the record loop below then has nothing to do.
+    let f_scan = k.mask(flags, ARGS_SCAN_COUNT | ARGS_SCAN_WRITE)?;
+    let scanning = k.ne(f_scan, zero)?;
     let f_walk = k.mask(flags, ARGS_INDEX_WALK_LOOP | ARGS_INDEX_WALK_RECT)?;
-    let walking = k.ne(f_walk, zero)?;
+    let walk_only = k.ne(f_walk, zero)?;
+    let not_scanning = k.b.logical_not(k.bool_, None, scanning)?;
+    let walking = k.and(walk_only, not_scanning)?;
     k.if_(walking, |k| {
         index_walk(k, job, flags, src, sstride, blk, count, walk)?;
+        k.put32(an_v, zero)
+    })?;
+    // The scanning form: many jobs over a range of any length (and over the ranges of an indirect draw's records), in two phases.
+    k.if_(scanning, |k| {
+        index_scan(k, job, flags, src, sstride, scan)?;
         k.put32(an_v, zero)
     })?;
     k.put32(ai_v, zero)?;
@@ -5523,6 +6083,11 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
     let (entry_v, found_v) = (k.var64(z64)?, k.var64(z64)?);
     let (ai_v, an_v, w4_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
     let walk_v = [k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?];
+    let mut scan_vars = Vec::with_capacity(24);
+    for _ in 0..24 {
+        scan_vars.push(k.var32(zero)?);
+    }
+    let scan_v: [Word; 24] = scan_vars.try_into().expect("24 scan variables");
     // The address entry's range kind (`translate::ADDR_RANGE_UNCHECKED`): 1 for a V# that does not check the byte offset.
     let kind_v = k.var32(zero)?;
     let g = k.b.load(v3, None, gid_v, None, [])?;
@@ -5662,7 +6227,7 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
         let args_kind = k.c(JOB_ARGS);
         let is_args = k.eq(kind, args_kind)?;
         let args_probe = probe.zip(texture_bits).map(|((record, enabled), bits)| (record, enabled, [bits[7], bits[8]]));
-        k.if_(is_args, |k| args_body(k, job, blk, ai_v, an_v, w4_v, walk_v, args_probe))?;
+        k.if_(is_args, |k| args_body(k, job, blk, ai_v, an_v, w4_v, walk_v, scan_v, args_probe))?;
         // ---- a buffer
         let ok = k.clean()?;
         let do_buf = k.and(is_buf, ok)?;

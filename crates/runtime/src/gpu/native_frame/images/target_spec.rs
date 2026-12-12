@@ -917,10 +917,10 @@ fn htile_stencil_disabled(sinfo: u32) -> bool {
 /// base, PIPE_ALIGNED and TILE_STENCIL_DISABLE separately from the depth and stencil data bases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_frame) struct HtileLayout {
-    pub(super) base: u64,
+    pub(in crate::gpu::native_frame) base: u64,
     pub(super) pipe_aligned: bool,
     pub(super) stencil_disabled: bool,
-    pub(super) vrs_encoding: u8,
+    pub(in crate::gpu::native_frame) vrs_encoding: u8,
 }
 
 pub(in crate::gpu::native_frame) fn htile_layout(regs: &Regs, sinfo: u32) -> HtileLayout {

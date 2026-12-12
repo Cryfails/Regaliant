@@ -102,6 +102,14 @@ pub(in crate::gpu) fn create_flags(stage: vk::ShaderStageFlags, full: bool) -> v
     if stage == vk::ShaderStageFlags::COMPUTE {
         flags |= vk::ShaderCreateFlagsEXT::DISPATCH_BASE;
     }
+    // VK_EXT_shader_object: FRAGMENT_SHADING_RATE_ATTACHMENT "specifies that a fragment shader can be used with a fragment shading rate attachment"
+    // (VUID-vkCmdDraw-None-09535-class rule: a rendering instance with a shading rate attachment draws only fragment shaders created with it), and it
+    // needs the `attachmentFragmentShadingRate` feature. Every fragment shader of a device that enabled the feature carries it (covdbz4), so there
+    // is no second form of a fragment program and a pass may bind the rate of its HTILE (`images::vrsrate`). A device without the feature creates
+    // exactly the flags it always did. (Like the compute flag above, the one function also decides the store's driver key.)
+    if stage == vk::ShaderStageFlags::FRAGMENT && crate::gpu::vk::fsr().is_some_and(|(_, caps)| caps.attachment) {
+        flags |= vk::ShaderCreateFlagsEXT::FRAGMENT_SHADING_RATE_ATTACHMENT;
+    }
     flags
 }
 

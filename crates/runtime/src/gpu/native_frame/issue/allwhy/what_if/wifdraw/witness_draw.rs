@@ -152,7 +152,7 @@ impl NativeRig {
         let cb = self.rec.cmd();
         let view = PassViews {
             area: rect, layers: 1, colors: vec![Some((surface.view, ColorLoad::Clear([0; 4])))],
-            resolves: Vec::new(), depth: None, depth_load: DepthLoad::default(), depth_form: DepthForm::Attachment,
+            resolves: Vec::new(), depth: None, depth_load: DepthLoad::default(), depth_form: DepthForm::Attachment, vrs: None,
         };
         self.lane.dev.begin_rendering(cb, &view);
         self.lane.dev.end_rendering(cb);

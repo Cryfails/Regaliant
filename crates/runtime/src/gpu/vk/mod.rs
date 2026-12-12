@@ -382,7 +382,7 @@ pub fn fsr() -> Option<&'static (ash::khr::fragment_shading_rate::Device, crate:
 /// Vulkan, VUID-vkCmdDraw-pipelineFragmentShadingRate-09238: with `pipelineFragmentShadingRate` enabled and no pipeline bound (shader
 /// objects), the rate must have been set in the command buffer before a draw; `fsr_default` sets it at the start of every command buffer.
 pub(in crate::gpu) unsafe fn fsr_record(cb: vk::CommandBuffer, size: [u32; 2], ops: [vk::FragmentShadingRateCombinerOpKHR; 2]) {
-    if let Some((device, _)) = FSR.get() {
+    if let Some((device, caps)) = FSR.get() && caps.pipeline {
         let size = vk::Extent2D { width: size[0], height: size[1] };
         unsafe { (device.fp().cmd_set_fragment_shading_rate_khr)(cb, &size, &ops) };
     }
@@ -1583,7 +1583,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             let _ = LOCAL_READ.set(ash::khr::dynamic_rendering_local_read::Device::new(&instance, &device));
         }
         // The shading rate command, where `direct::Enable` enabled the pipeline rate (its feature structure is in the creation chain).
-        if let Some(caps) = direct_features.as_ref().map(direct::Enable::fsr).filter(|c| c.pipeline) {
+        if let Some(caps) = direct_features.as_ref().map(direct::Enable::fsr).filter(|c| c.pipeline || c.attachment) {
             let _ = FSR.set((ash::khr::fragment_shading_rate::Device::new(&instance, &device), caps));
         }
         let device = defer::install(device);

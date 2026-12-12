@@ -83,15 +83,19 @@ pub(crate) fn combine_log2(op: u8, a: [u8; 2], b: [u8; 2]) -> [u8; 2] {
     [per(a[0], b[0]), per(a[1], b[1])]
 }
 
-/// The attachment texel size (a square of 8, 16 or 32) a device takes a shading rate attachment of, from its limits: the smallest that is
-/// within [min, max] on both sides (Vulkan, VkPhysicalDeviceFragmentShadingRatePropertiesKHR `minFragmentShadingRateAttachmentTexelSize`,
-/// `maxFragmentShadingRateAttachmentTexelSize`); None where none is. The HTILE rate is per 8x8 pixels (one HTILE dword), so a larger texel
-/// holds the finest rate of the dwords it covers (`vrs_htile_texel_widened`).
+/// The attachment texel size (8 x 8 pixels, the HTILE rate's own tile: one HTILE dword) a device takes a shading rate attachment of, from its
+/// limits (Vulkan, VkPhysicalDeviceFragmentShadingRatePropertiesKHR `minFragmentShadingRateAttachmentTexelSize` and
+/// `maxFragmentShadingRateAttachmentTexelSize`); None where the feature is off or 8 is outside [min, max] (`vrs_htile_rate_full`).
 pub(crate) fn attachment_texel(caps: &crate::gpu::offer::FsrCaps) -> Option<u32> {
     let l = caps.limits;
-    caps.attachment
-        .then(|| [8u32, 16, 32].into_iter().find(|&t| t >= l.min_attachment_texel_size[0].max(l.min_attachment_texel_size[1]) && t <= l.max_attachment_texel_size[0].min(l.max_attachment_texel_size[1])))
-        .flatten()
+    (caps.attachment && l.min_attachment_texel_size[0] <= 8 && l.min_attachment_texel_size[1] <= 8 && l.max_attachment_texel_size[0] >= 8 && l.max_attachment_texel_size[1] >= 8)
+        .then_some(8)
+}
+
+/// A draw's HTILE rate could not be given by an attachment (no attachment on the device, a texel size other than 8, an HTILE layout no source
+/// gives, a failed build): counted once, the draw shades at the HTILE rate 1x1 (`vrs_htile_rate_full`).
+pub(crate) fn note_htile_full() {
+    FSR_HTILE_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl Fsr {
@@ -650,8 +654,16 @@ impl State {
         // Fragment shading rate (VK_KHR_fragment_shading_rate, covdbz4). A command buffer begins at full rate (`vk::fsr_default`, 1x1 with both
         // combiners KEEP, which a device that enabled the pipeline rate needs set before any draw), so a draw whose rate is that of the one before
         // it (or full rate with no draw before) records nothing: every draw of the saved frames, whose registers hold no rate, adds no command.
-        if self.fsr != old.map_or(Fsr::default(), |p| p.fsr) && let Some((size, ops)) = self.fsr.resolve(&caps.fsr) {
-            change!(false, C::Extension(S::FragmentShadingRate(size, ops)));
+        if self.fsr != old.map_or(Fsr::default(), |p| p.fsr) {
+            // (The sizes a device lists are those it shades at with one sample per pixel: a multisampled draw is shaded at full rate, with no HTILE rate.)
+            let (mut fsr, mut fcaps) = (self.fsr, caps.fsr);
+            if self.samples != vk::SampleCountFlags::TYPE_1 {
+                fsr.htile = false;
+                fcaps.rates = 1;
+            }
+            if let Some((size, ops)) = fsr.resolve(&fcaps) {
+                change!(false, C::Extension(S::FragmentShadingRate(size, ops)));
+            }
         }
         change!(stencil_test => C::StencilTest(self.stencil_test));
         for (i, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().enumerate() {

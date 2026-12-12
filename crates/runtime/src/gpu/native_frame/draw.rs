@@ -1172,6 +1172,8 @@ pub trait DrawDevice {
         false
     }
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
+    /// A draw's HTILE shading rate could not be given by an attachment: counted (`vrs_htile_rate_full`).
+    fn note_vrs_htile_full(&mut self) {}
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
     fn begin_tracked_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews, _color_end: Option<&Arc<color_pass::End>>) {
         self.begin_rendering(cb, views);
@@ -1532,6 +1534,10 @@ impl DrawDevice for VkDraw {
         Ok(a)
     }
 
+    fn note_vrs_htile_full(&mut self) {
+        crate::gpu::native_pass::direct::part::note_htile_full();
+    }
+
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
         // The layouts are the recorder's own for these uses (`rendering_layouts`): one source for the barriers and this info.
         let (color_layout, depth_layout) = rendering_layouts(views.depth_form);
@@ -1559,6 +1565,16 @@ impl DrawDevice for VkDraw {
             if *has_stencil {
                 ri = ri.stencil_attachment(stencil);
             }
+        }
+        // The shading rate attachment (VK_KHR_fragment_shading_rate, `images::vrsrate`): the view the HTILE rate was built into, in the layout the
+        // build left it in, one texel per `texel` x `texel` pixels.
+        let mut rate_info;
+        if let Some((view, texel)) = views.vrs {
+            rate_info = vk::RenderingFragmentShadingRateAttachmentInfoKHR::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR)
+                .shading_rate_attachment_texel_size(vk::Extent2D { width: texel, height: texel });
+            ri = ri.push_next(&mut rate_info);
         }
         unsafe { crate::gpu::vk::ctx().device.cmd_begin_rendering(cb, &ri) };
     }
@@ -2234,7 +2250,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
     // The draw's fragment shading rate (covdbz4; full rate for every draw whose enable and combiner are clear, the saves' words).
-    state.fsr = super::shading_rate::fsr_of(regs, false);
+    state.fsr = super::shading_rate::fsr_of(regs, true);
     state.line_mode = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.line_mode", 0, Some(if lines { "lines" } else { "non_line" })))
     {
@@ -3841,6 +3857,11 @@ struct Group {
     /// The image uses (textures, storage views, targets) the group's resolve asked the image store to serve: a draw that would join the
     /// group asks the store whether a write since left one of them owed (`ImageStore::refill_owed`).
     refill: Vec<RefillUse>,
+    /// The shading rate attachment of the instance, built from the depth surface's HTILE when the group's first draw combines it
+    /// (`PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE` not PASSTHRU, covdbz4), and whether the group was asked for one (a draw that needs the
+    /// attachment joins only a group that was; one the build failed for shades every such draw at the HTILE rate 1x1, `vrs_htile_rate_full`).
+    vrs: Option<super::images::RateAttachment>,
+    vrs_tried: bool,
 }
 
 /// The draw consumer.
@@ -7245,6 +7266,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             depth: None,
             depth_load: DepthLoad::default(),
             depth_form: DepthForm::Attachment,
+            vrs: None,
         };
         begin_resolve_pass::<OBSERVE>(cx.images, &loads, area, clears, &mut |_| self.dev.begin_rendering(cb, &views),
             shadow.as_deref_mut())?;
@@ -8052,8 +8074,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // Vulkan vkCmdUpdateBuffer and vkCmdFillBuffer must be recorded outside
         // rendering. The normal group transition orders the previous STORE
         // before the LOAD for a draw which has private table blocks to initialize.
+        let vrs_want = state.fsr.htile;
         let joins = (!WHAT_IF || table_probes.is_none()) && self.group.as_ref().is_some_and(|g| {
             (job_count == 0 || joinable) && g.rendering && g.cb == cb && g.rec == rec0 && self.dev.rendering_open(cb)
+                // A draw that combines the HTILE rate joins only an instance that was made for one (a rendering instance has one
+                // attachment, begun with it).
+                && (!vrs_want || g.vrs_tried)
                 && !(image_jobs && cx.io.rec.would_sync_unbounded_images(storage_jobs))
                 && g.targets == *tgt
                 && rect_contains(g.area, area)
@@ -8913,6 +8939,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // State, shaders, descriptors, the draw.
         let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
         let had_state = old.is_some();
+        // The draw's HTILE rate is the attachment's where the instance has one; where the build failed the draw shades at the HTILE rate 1x1.
+        let mut state = state;
+        state.fsr.htile = state.fsr.htile && self.group.as_ref().is_some_and(|g| g.vrs.is_some());
         self.dev.set_state(cb, old, &state);
         self.last = Some((cb, state));
         let split = back.is_some();
@@ -9064,6 +9093,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // block for every emitted call. The ordinary resource bindings stay as they are.
         if let Some(back) = back {
             let (_, front) = self.last.take().expect("the front face's state was just set");
+            let mut back = back;
+            back.fsr.htile = back.fsr.htile && self.group.as_ref().is_some_and(|g| g.vrs.is_some());
             self.dev.set_state(cb, Some(&front), &back);
             self.last = Some((cb, back));
             self.record_draw::<WHAT_IF>(cb, c, issue, first, indirect_at,
@@ -9303,7 +9334,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             (None, None)
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
+        let mut g = Group { vrs: None, vrs_tried: false, cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (stage, io, items) in [("vertex", Some(&pair.vertex), v_items), ("pixel", pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -9591,8 +9622,37 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         g.cb = cb_now;
         g.rec = seen_rec;
+        // The shading rate attachment (covdbz4), built before the instance begins: one gather of the guest's HTILE, one kernel, one copy, per
+        // group that has a draw combining the HTILE rate; nothing for every other group.
+        if super::shading_rate::fsr_of(regs, true).htile {
+            g.vrs_tried = true;
+            g.vrs = self.htile_rate_attachment(cx, tgt);
+            if cx.io.rec.recording() != seen_rec {
+                return Err(refusal::DRAW_BATCH_SPLIT);
+            }
+        }
         self.group = Some(g);
         Ok(cb_now)
+    }
+
+    /// The shading rate attachment of the group about to open, from the HTILE of its depth surface: `None` (counted `vrs_htile_rate_full`) where the
+    /// device or the surface cannot give it (see `images::vrsrate`): no depth surface, an array or layered one, an HTILE encoding whose dword layout
+    /// no source gives (`2BIT`), or a failure of the build. Only the single-layer 4BIT encoding (Mesa `ac_descriptors.c` `zs_vrs`) is built.
+    fn htile_rate_attachment(&mut self, cx: &mut Ctx<'_>, tgt: &Targets) -> Option<super::images::RateAttachment> {
+        let caps = self.dev.caps().fsr;
+        let built = (|| {
+            let d = tgt.depth.filter(|_| tgt.layered.is_none() && tgt.raster.samples == 1).ok_or("vrs_htile_layers")?;
+            let h = d.htile.filter(|h| h.vrs_encoding == 2 && d.slices.0 == 0).ok_or("vrs_htile_encoding_layout")?;
+            let source = super::images::RateSource { base: h.base, width: d.width, height: d.height, samples: tgt.raster.samples };
+            cx.images.htile_rate_attachment(&mut cx.io, source, &caps)
+        })();
+        match built {
+            Ok(a) => Some(a),
+            Err(_) => {
+                self.dev.note_vrs_htile_full();
+                None
+            }
+        }
     }
 
     fn open_group<const OBSERVE: bool>(&mut self, cx: &mut Ctx<'_>, at: At, area: super::images::CoverRect,
@@ -9629,6 +9689,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             },
             depth_load: DepthLoad::default(),
             depth_form: g.form,
+            vrs: g.vrs.map(|a| (a.view, a.texel)),
         };
         let end = reads.iter().any(Option::is_some).then(|| Arc::new(color_pass::End::new(at, g.rec)));
         let depth_load = cx.images.begin_color_pass(&loads[..g.colors.len()], area, &clears, g.depth_clear.as_ref(), &mut |depth_load| {

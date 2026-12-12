@@ -72,6 +72,8 @@ pub(crate) use ledger::alias::fiximgc_witnesses as fiximgc_alias_witnesses;
 pub(crate) use ledger::fiximgc_witnesses as fiximgc_ledger_witnesses;
 pub mod stagingretire;
 mod target_spec;
+mod vrsrate;
+pub use vrsrate::{RateAttachment, RateSource};
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};
 mod tsharp;
@@ -1704,6 +1706,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                 self.contents.ledger.color_store(base, write.layers, end, at);
             }
         }
+    }
+
+    fn htile_rate_attachment(&mut self, io: &mut Io<'_>, source: RateSource, caps: &crate::gpu::offer::FsrCaps) -> Result<RateAttachment, &'static str> {
+        self.build_htile_rate(io, source, caps)
     }
 
     fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, range: super::issue::barrier::Subresources, pattern: super::issue::barrier::Held, custom: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {

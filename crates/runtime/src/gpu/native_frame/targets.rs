@@ -953,12 +953,13 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
         // 1x1 when VGT_DRAW_PAYLOAD_CNTL.EN_VRS_RATE is clear and GE_VRS_RATE's otherwise (covdbz4: `shading_rate.rs`, the pipeline rate of the device
         // with the combiner folded in: MIN and OVERRIDE give 1x1, MAX, SATURATE and PASSTHRU the draw's own rate; best evidence, owner G391). A draw that does have an HTILE rate with a combiner other than PASSTHRU stays `vrs_unsupported`
         // (the rate attachment is not built); encoding 3 there is `vrs_htile_encoding_reserved`.
+        // covdbz4: a draw that does have an HTILE rate (encoding 1 or 2) with a combiner other than PASSTHRU is drawn. The pass binds the rate as a
+        // fragment shading rate attachment built on the device from the guest's HTILE (`images::vrsrate`: a gather of the HTILE dwords, a kernel,
+        // one copy) and the combiner is the pipeline's second Vulkan combiner op (`direct::emit::Fsr`); where the device or the HTILE layout cannot give
+        // the attachment the draw shades at the HTILE rate 1x1, never coarser than the console (`vrs_htile_rate_full`). Encoding 3 is reserved.
         let encoding = (ctx(regs, 0x28ABC) >> 19) & 3;
-        if combiner != 0 && encoding != 0 && ((z_bound && zinfo & (1 << 29) != 0) || (s_bound && !z_bound)) {
-            if encoding == 3 {
-                refuse(refusal::VRS_HTILE_ENCODING_RESERVED)?;
-            }
-            refuse(refusal::VRS_UNSUPPORTED)?;
+        if combiner != 0 && encoding == 3 && ((z_bound && zinfo & (1 << 29) != 0) || (s_bound && !z_bound)) {
+            refuse(refusal::VRS_HTILE_ENCODING_RESERVED)?;
         }
         // DB_SRESULTS_COMPARE_STATE0 and 1, ENABLE bit 24.
         if (ctx(regs, 0x28AC0) | ctx(regs, 0x28AC4)) & (1 << 24) != 0 {
@@ -2044,6 +2045,9 @@ pub struct PassViews {
     pub depth_load: DepthLoad,
     /// How the depth and stencil attachment is held (the image is also sampled by the draws when it is not `Attachment`: `DescWrite::DepthRead`).
     pub depth_form: DepthForm,
+    /// The shading rate attachment the instance binds (covdbz4: the view of the HTILE rate of the depth surface and its texel size in pixels);
+    /// None for every instance of the saved frames.
+    pub vrs: Option<(vk::ImageView, u32)>,
 }
 
 /// The content decision for one bound colour slot at pass setup.
@@ -4554,7 +4558,7 @@ mod covdbz_tests {
 
     /// Row 0034 (covdbz2, covdbz3): VRS_HTILE_ENCODING 0, 1, 2 and 3 all pass with the HTILE combiner at PASSTHRU (0). A combiner of 5 to 7 is
     /// `vrs_htile_combiner_reserved` whatever the encoding. A combiner of 1 to 4 passes when no HTILE rate exists (encoding 0) and, with an
-    /// encoding of 1 or 2 on a surface with HTILE, stays `vrs_unsupported` (the rate attachment is not built); encoding 3 there is
+    /// encoding of 1 or 2 on a surface with HTILE, passes too since covdbz4 (the rate attachment is built from the HTILE); encoding 3 there is
     /// `vrs_htile_encoding_reserved`. Without HTILE (TILE_SURFACE_ENABLE 0) or without a depth surface there is no HTILE rate: 1 to 4 pass.
     #[test]
     fn covdbz2_vrs_encoding_every_value_with_each_htile_combiner() {
@@ -4569,8 +4573,6 @@ mod covdbz_tests {
                     Err(refusal::VRS_HTILE_COMBINER_RESERVED)
                 } else if v == 3 && combiner != 0 {
                     Err(refusal::VRS_HTILE_ENCODING_RESERVED)
-                } else if v != 0 && combiner != 0 {
-                    Err(refusal::VRS_UNSUPPORTED)
                 } else {
                     Ok(())
                 };

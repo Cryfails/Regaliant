@@ -56,6 +56,7 @@ pub mod gputime;
 pub mod lockstat;
 pub mod images;
 pub mod gpudetile;
+pub mod gpuword;
 pub mod issue;
 pub mod live;
 pub mod live_draw;

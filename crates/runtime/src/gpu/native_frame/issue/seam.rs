@@ -1809,6 +1809,11 @@ pub trait ImageStore {
         }
     }
 
+    /// The shading rate attachment of a pass whose depth surface holds an HTILE rate (covdbz4, `images::vrsrate`): built into the open command
+    /// buffer outside a rendering instance, or the reason it cannot be (the draws then shade at the HTILE rate 1x1, `vrs_htile_rate_full`).
+    fn htile_rate_attachment(&mut self, _io: &mut Io<'_>, _source: super::super::images::RateSource, _caps: &crate::gpu::offer::FsrCaps) -> Result<super::super::images::RateAttachment, &'static str> {
+        Err("vrs_no_images")
+    }
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
     fn depth_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
         self.depth_target(io, regs)

@@ -29,6 +29,9 @@ pub(super) struct FrameCensus {
     /// The frame's census count of the T# uses the survey met, by RESOURCE_LEVEL (w2 bit 31): [0, all] (desc-0158; `census_names`). Kept only when
     /// the census tool asked (`counts.on()`): a store of the game adds nothing but that one flag test per use.
     pub(super) rl_uses: [std::cell::Cell<u64>; 2],
+    /// The frame's census counts of the T# bits read and ignored (`tsharp::inert_notes`, covdesc2t; `census_names`): one count per use per row. Kept only when the
+    /// census tool asked.
+    pub(super) t_inert: [std::cell::Cell<u64>; 9],
     /// The commands (their `set_command` sequence numbers) of this frame with at least one RESOURCE_LEVEL 0 T# use, for the census text only.
     pub(super) rl_cmds: std::cell::RefCell<BTreeSet<u64>>,
     /// The shader objects (by handle) the frame's draws and dispatches ran whose f32 denormals the device decides (`ImageStore::note_float_module`):
@@ -63,6 +66,7 @@ impl FrameCensus {
         counts.new_frame();
         self.saved_layout_from_consumer = 0;
         self.rl_uses = Default::default();
+        self.t_inert = Default::default();
         self.dcc_view_clears = 0;
         self.dcc_reversed_clears = 0;
         self.dcc_partial.clear();

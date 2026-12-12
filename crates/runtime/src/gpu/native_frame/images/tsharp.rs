@@ -72,14 +72,95 @@ pub(super) fn linear_bc_custom_pitch(t: &Tsharp) -> bool {
 /// Every dword not listed is read whole.
 const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[],
-    &[(1 << 29, "format_bit29")],
+    // (w1 bit 29, between FORMAT and WIDTH_LO, is read and ignored with a census line: `INERT`, covdesc2t R3.)
+    &[],
     &[(0x3 << 12, "width_hi_gap"), (0x3 << 28, "height_hi_gap"), (1 << 30, "w2_bit30")],
     &[(0x7 << 25, "bc_swizzle")],
-    &[(0x7 << 13, "w4_gap"), (0x7 << 29, "w4_upper")],
-    &[(0xf, "array_pitch"), (!0xff & !(0x7 << 20) & !(1 << 25), "w5_upper")],
+    // (w4 bits 15:14 and 31:29 are read and ignored with a census line: `INERT`, covdesc2t R3.)
+    &[(1 << 13, "w4_gap")],
+    // w5 bits 3:0 ARRAY_PITCH are type dependent (`array_pitch_inert`); bits 23, 24 and 26 stay refused (no row here). Bits 19:8 MIN_LOD_WARN,
+    // 30:27 and 31 BIG_PAGE are read and ignored with a census line (`INERT`, covdesc2t R3 and R4).
+    &[(0xf, "array_pitch"), ((1 << 23) | (1 << 24) | (1 << 26), "w5_upper")],
     &[(!0x3ff, "w6")],
     &[(!0, "w7")],
 ];
+
+/// The T# bits read and ignored, each with a census row (covdesc2t R3 and R4, owner G397: a field or bit no AMD text defines is inert, never a refusal,
+/// unless a source shows it changes the result): (word, mask, census name). RDNA2 ISA Table 45 and Mesa `gfx10-rsrc.json` (SQ_IMG_RSRC_WORD1/4/5:
+/// FORMAT 28:20, WIDTH_LO 31:30, DEPTH 12:0, PITCH_MSB 13, BASE_ARRAY 28:16, PRT_DEFAULT 26, BIG_PAGE 31) list none of w1 bit 29, w4 bits 15:14 and 31:29,
+/// w5 bits 30:27. BIG_PAGE (w5 bit 31), best evidence (G391, named): the same name is a cache page-size hint in CB_RMI_GL2_CACHE_CONTROL COLOR_BIG_PAGE,
+/// DB_RMI_L2_CACHE_CONTROL Z_BIG_PAGE and GCR_GENERAL_CNTL BIG_PAGE_FILTER_DISABLE (Linux `gc_10_3_0_sh_mask.h`), and PAL `gfx10_sq_ko_reg.h` names it
+/// beside the LLC no-alloc hint; Vulkan chooses placement and caching for its own images, so no texel changes. MIN_LOD_WARN (w5 bits 19:8, ISA Table 45
+/// "feedback trigger for LOD"): its only outputs are the MIMG LWE status dword and the MODE register's LOD_CLAMPED bit (ISA 3.5). The engine makes
+/// neither: a MIMG with LWE = 1 is refused by name before any T# is read (`rdna` `vgprs.rs` `vgpr_mimg_lwe_unsized`: "LWE (no status location in the ISA)"),
+/// and `s_getreg_b32` of MODE serves the program's static MODE with LOD_CLAMPED 0 (`rdna` `floatmode.rs` `mode_register`). No program the engine runs can
+/// see the field. One mask test per T# use, counted only when the census tool asked.
+pub(super) const INERT: [(usize, u32, &str); 6] = [
+    (1, 1 << 29, name::NOTED_T_W1_BIT29),
+    (4, 0x3 << 14, name::NOTED_T_W4_BITS_15_14),
+    (4, 0x7 << 29, name::NOTED_T_W4_BITS_31_29),
+    (5, 0xf << 27, name::NOTED_T_W5_BITS_30_27),
+    (5, 1 << 31, name::NOTED_T_BIG_PAGE),
+    (5, 0xfff << 8, name::NOTED_T_MIN_LOD_WARN),
+];
+
+/// The census rows of one T# use: which of `INERT` hold a nonzero bit (bit i of the result is `INERT[i]`), plus bit 6 for ARRAY_PITCH bits the type does
+/// not describe (`array_pitch_inert`), bit 7 for a LAST_LEVEL past the resource's chain read as the chain's last level (`last_level_past_chain`, R8),
+/// bit 8 for the HEIGHT of a 1D T# (`noted_t_1d_height`, R6). Pure.
+pub(super) fn inert_notes(words: &[u32; 8]) -> u16 {
+    let mut bits = 0u16;
+    for (i, &(w, mask, _)) in INERT.iter().enumerate() {
+        bits |= u16::from(words[w] & mask != 0) << i;
+    }
+    let ty = words[3] >> 28;
+    bits |= u16::from(words[5] & array_pitch_inert(ty) != 0) << 6;
+    // A 1D T# is a height-1 image: its HEIGHT field is not read (R6).
+    bits |= u16::from(matches!(ty, 8 | 12) && (words[2] >> 14) & 0x3fff != 0) << 8;
+    bits
+}
+
+/// The ARRAY_PITCH bits (w5 bits 3:0) the T# type does not describe, read and ignored (RDNA2 ISA Table 45 bits 163:160: "array pitch for quilts ...
+/// 8..15 reserved"; "For 3D, bit 0 indicates SRV or UAV"; Mesa `ac_descriptors.c` "ARRAY_PITCH is only meaningful for 3D images, 0 means SRV, 1 means
+/// UAV"). The field is described for the array types only (11, 12, 13, 15: a quilt, refused by name when nonzero: no source gives a quilt layout) and,
+/// bit 0, for a 3D T# (SRV or UAV); for 1D (8), 2D (9) and 2D MSAA (14) it is not described, and 3D bits 3:1 are not described. Every other type value is
+/// refused by its own name, so its bits stay named too.
+pub(super) fn array_pitch_inert(ty: u32) -> u32 {
+    match ty {
+        8 | 9 | 14 => 0xf,
+        10 => 0xe,
+        _ => 0,
+    }
+}
+
+/// The ARRAY_PITCH bit a rule of the decode reads: bit 0 of a 3D T#, SRV (0) or UAV (1) (`volume_uav`); not refused, not counted.
+pub(super) fn array_pitch_read(ty: u32) -> u32 {
+    u32::from(ty == 10)
+}
+
+/// Whether a 3D T# is a UAV view (RDNA2 ISA Table 45 bits 163:160, ARRAY_PITCH: "For 3D, bit 0 indicates SRV or UAV ... 1: UAV (base_array and depth are first
+/// and last layer in view, and w.r.t. mip level specified)"; Mesa `ac_descriptors.c` "ARRAY_PITCH is only meaningful for 3D images, 0 means SRV, 1 means UAV"). The
+/// view is a window of slices BASE_ARRAY..=DEPTH of the one level the T# names. `texture_3d_view` decides what the engine makes of it (covdesc2t R7).
+pub(super) fn volume_uav(t: &Tsharp) -> bool {
+    t.ty == 10 && t.raw[5] & 1 != 0
+}
+
+/// The refusal of a 3D UAV T# the engine cannot make a view of (covdesc2t R7). The T# does not carry the resource's depth, which the byte offset of a level
+/// past 0 needs, so a UAV of another level than 0, or of a resource with a chain (MAX_MIP), is `texture_3d_uav_depth_unknown`. A window that does not start
+/// at slice 0 is a sliced view of the volume (`VkImageViewSlicedCreateInfoEXT`, storage only, `VK_EXT_image_sliced_view_of_3d`), which this device layer
+/// does not enable: `texture_3d_slice_view_unavailable`. A window from 0 is the plain 3D view of the image holding slices 0..=DEPTH (the address of a slice
+/// of one level does not depend on the volume's depth: the pitch and height are the level's, `NativeLayout::for_game_3d`). Cost: three compares per 3D T#.
+pub(super) fn volume_uav_refusal(t: &Tsharp) -> Option<&'static str> {
+    if !volume_uav(t) {
+        None
+    } else if t.base_level != 0 || t.max_mip != 0 {
+        Some(name::TEXTURE_3D_UAV_DEPTH)
+    } else if t.base_array != 0 {
+        Some(name::TEXTURE_3D_SLICE_VIEW)
+    } else {
+        None
+    }
+}
+
 // (w6 bits 31:15 and w7 are listed above and not refused: the DCC and compressed-write fields, `unread_fields`.)
 
 /// T# word 6 bit 21: delta colour compression on (RDNA2 ISA Table 45, "compression enable"). DCC is lossless, so a
@@ -122,6 +203,8 @@ fn unread_fields(words: &[u32; 8]) -> impl Iterator<Item = (&'static str, u32)> 
     if linearpitch::reads_pitch_msb(&words) {
         words[4] &= !linearpitch::PITCH_MSB;
     }
+    // w5 bits 3:0 ARRAY_PITCH: read and ignored for the types that do not describe it (`array_pitch_inert`).
+    words[5] &= !(array_pitch_inert(words[3] >> 28) | array_pitch_read(words[3] >> 28));
     words.into_iter().zip(UNMAPPED).flat_map(|(word, fields)| {
         fields.iter().filter_map(move |&(mask, field)| (word & mask != 0).then_some((field, word & mask)))
     })
@@ -132,6 +215,7 @@ fn observe_unread_fields(words: [Option<u32>; 8], watch: impl super::super::issu
     let watch = watch.predicate("tsharp::unread_fields");
     let compressed = words[6].map(|w| w & DCC_ENABLE != 0);
     let reads_pitch = words[3].map(linearpitch::reads_pitch_msb_word);
+    let pitch_type = words[3].map(|w| w >> 28);
     let mut part = 0;
     for (index, fields) in UNMAPPED.iter().enumerate() {
         for &(mask, _) in *fields {
@@ -151,6 +235,11 @@ fn observe_unread_fields(words: [Option<u32>; 8], watch: impl super::super::issu
                     None => (mask & 0x7fff, mask & (0x7fff | WRITE_COMPRESS_ENABLE) & !DCC_ENABLE),
                 },
                 7 => (0, 0),
+                // (covdesc2t R3/R7: ARRAY_PITCH is read and ignored for the types that do not describe it.)
+                5 if mask == 0xf => match pitch_type {
+                    Some(ty) => (mask & !(array_pitch_inert(ty) | array_pitch_read(ty)), mask & !(array_pitch_inert(ty) | array_pitch_read(ty))),
+                    None => (0, mask),
+                },
                 _ => (mask, mask),
             };
             let value = words[index];
@@ -169,8 +258,11 @@ fn observe_unread_fields(words: [Option<u32>; 8], watch: impl super::super::issu
                             if mask == 0 { O::Finite { encodings: 1, pass_bits: 1 } }
                             else { O::MaskEqual { mask, expected: 0 } }
                         }, |w| O::Exact(w & mask == 0));
-                        let form = if index == 4 { ["linear_2d_pitch", "not_linear_2d_pitch"] }
-                            else { ["compression_enabled", "compression_disabled"] };
+                        let form = match index {
+                            4 => ["linear_2d_pitch", "not_linear_2d_pitch"],
+                            5 => ["type_without_array_pitch", "type_describes_array_pitch"],
+                            _ => ["compression_enabled", "compression_disabled"],
+                        };
                         watch.record(R::ImageBits, 2 * part + branch as u8, outcome,
                             value.map(|w| u64::from(w & mask)), Some(form[branch]));
                     }
@@ -430,23 +522,46 @@ pub fn levels_filled_or_written(filled: (u32, u32), base: u32, last: u32, writte
 /// so it never sees a minLod either. The answer is 0 (no extension, no view key difference) for a sampled view, a storage view and a device
 /// without the `minLod` feature alike. Above BASE_LEVEL * 256 the rules above stand.
 /// Cost: once per view (nothing per draw; the view is made once and kept by `ViewKey`); one compare more.
-pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool) -> Result<u32, &'static str> {
+pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool, uses: ImageUses) -> Result<u32, &'static str> {
     if t.min_lod <= t.base_level * 256 {
         return Ok(0);
     }
-    if write || !supported {
+    if write {
         return Err(name::TEXTURE_MIN_LOD);
     }
-    if t.min_lod > (t.base_level + view_levels.saturating_sub(1)) * 256 {
-        return Err(name::TEXTURE_MIN_LOD_RANGE);
+    let last = (t.base_level + view_levels.saturating_sub(1)) * 256;
+    let past = t.min_lod > last;
+    // MIN_LOD past the view's last level (covdesc2t R2, owner G397). A view whose uses are samples or gathers only takes the T#'s level clamp: the hardware
+    // clamps the level into the view (RDNA2 ISA Tables 45 and 46: the S# MIN_LOD and MAX_LOD are "in resource view space (0.0 = T#.base_level)" and the T# view
+    // runs BASE_LEVEL..LAST_LEVEL; best evidence, G391, named), and Vulkan's own clamp is the same: "Image Level(s) Selection" gives
+    // `d' = max(level_base + clamp(lambda, 0, q), minLod_imageView)` with `level_base + q` the view's last level, so every `minLod` at or above `level_base + q`
+    // selects level `q` in both mip modes, and VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456 allows exactly `level_base + q`. The view carries
+    // `level_base + q`; a one level view needs no minLod at all (the level is the base on every device). A fetch (or any other use) of the view keeps the named
+    // refusal: Vulkan treats a fetched level below `minLod` as out of bounds and no source gives the PS5's fetch result under a MIN_LOD past the view.
+    // Cost: two compares more, once per view made.
+    let sample_only = (uses.sample || uses.gather) && !uses.fetch && !uses.other && !uses.store;
+    if past && sample_only && last == t.base_level * 256 {
+        return Ok(0);
     }
-    Ok(t.min_lod)
+    if !supported {
+        return Err(name::TEXTURE_MIN_LOD);
+    }
+    match (past, sample_only) {
+        (false, _) => Ok(t.min_lod),
+        (true, true) => Ok(last),
+        (true, false) => Err(name::TEXTURE_MIN_LOD_RANGE),
+    }
 }
 
+/// One DST_SEL component selector (3 bits, RDNA2 ISA Table 45 DST_SEL_X/Y/Z/W): 0 is 0, 1 is 1, 4 to 7 are X, Y, Z, W. 2 is `SQ_SEL_N_BC_1` (PAL
+/// `gfx9_plus_merged_enum.h` `SQ_SEL_N_BC_1 = 2`: "N BC" read as "not border colour", one) and 3 is `SQ_SEL_RESERVED_1`. Best evidence (G391, named) for 2:
+/// a constant 1 for every texel that is not a border-colour texel, so the component is ONE, exact where no border texel can be read (a fetch, or a
+/// sample or gather whose S# addresses no border: `border_check` refuses the other case by name, `texture_dst_sel_n_bc_1_border`). 3 stays refused (no
+/// source gives it a meaning). Cost: none beyond the match.
 fn component(sel: u16) -> Option<vk::ComponentSwizzle> {
     let result = match sel {
         0 => Some(vk::ComponentSwizzle::ZERO),
-        1 => Some(vk::ComponentSwizzle::ONE),
+        1 | 2 => Some(vk::ComponentSwizzle::ONE),
         4 => Some(vk::ComponentSwizzle::R),
         5 => Some(vk::ComponentSwizzle::G),
         6 => Some(vk::ComponentSwizzle::B),
@@ -522,10 +637,18 @@ pub fn uses_border(s: &[u32; 4]) -> bool {
 /// or whose format is an integer one: the view would remap or reclass a colour nothing here knows. (Every S# of type 3 is refused when its
 /// sampler object is made, `rres_sampler_border_table`; this names it at the use, in graphics, compute and image tables alike.)
 pub fn border_check(s: &[u32; 4], t: &[u32; 8]) -> Result<Option<(u16, bool)>, &'static str> {
+    if has_n_bc_1(t) && uses_border(s) {
+        return Err(name::TEXTURE_DST_SEL_N_BC_1_BORDER);
+    }
     if s[3] >> 30 == 3 && ((t[3] & 0xfff) as u16 != 0xfac || view_format_is_int(t)) {
         return Err(name::SAMPLER_BORDER_CUSTOM_MAPPED);
     }
     Ok(border_map(s, t))
+}
+
+/// Whether a DST_SEL component of the T# is `SQ_SEL_N_BC_1` (2): the component is 1 except for a border-colour texel (`component`).
+pub fn has_n_bc_1(t: &[u32; 8]) -> bool {
+    (0..4).any(|c| (t[3] >> (3 * c)) & 7 == 2)
 }
 
 /// The view's component mapping from the T#'s DST_SEL (x, y, z, w in 3 bits each).
@@ -586,7 +709,7 @@ pub const IDENTITY: vk::ComponentMapping = vk::ComponentMapping { r: vk::Compone
 pub fn texture_layers(words: &[u32; 8]) -> (u32, u32) {
     let t = Tsharp::decode(words);
     match t.ty {
-        11 | 13 | 15 => (t.base_array, t.depth.max(1).saturating_sub(t.base_array).max(1)),
+        11 | 12 | 13 | 15 => (t.base_array, t.depth.max(1).saturating_sub(t.base_array).max(1)),
         _ => (0, 1),
     }
 }
@@ -640,13 +763,17 @@ pub(super) fn texture_spec_levels(words: &[u32; 8], lax: bool, all_levels: bool,
 pub(super) fn saved_texture_layout(t: &Tsharp) -> Result<(SurfaceDesc, u32), &'static str> {
     let (slices, volume, msaa) = match t.ty {
         9 => (1, false, false),
-        10 if t.raw[5] & 1 == 0 => (t.depth, true, false),
-        10 => return Err("saved_tsharp_volume_mip0_depth"),
-        11 | 13 | 15 if t.raw[5] & 0xf != 0 => return Err("saved_tsharp_array_pitch_layout"),
-        11 | 13 => (t.depth, false, false),
+        10 => match volume_uav_refusal(t) {
+            None => (t.depth, true, false),
+            Some(why) => return Err(why),
+        },
+        11 | 12 | 13 | 15 if t.raw[5] & 0xf != 0 => return Err("saved_tsharp_array_pitch_layout"),
+        11 | 12 | 13 => (t.depth, false, false),
         14 => (1, false, true),
         15 => (t.depth, false, true),
-        8 | 12 => return Err("saved_tsharp_1d_layout"),
+        8 if !one_d_swizzle_mode(t.sw_mode) => return Err(name::TEXTURE_1D_LAYOUT),
+        12 if !one_d_swizzle_mode(t.sw_mode) => return Err(name::TEXTURE_1D_LAYOUT),
+        8 => (1, false, false),
         _ => return Err(name::TEXTURE_TYPE),
     };
     if t.base == 0 {
@@ -655,14 +782,30 @@ pub(super) fn saved_texture_layout(t: &Tsharp) -> Result<(SurfaceDesc, u32), &'s
     // The resource count is MAX_MIP + 1. A larger LAST_LEVEL can describe
     // a storage view. When MAX_MIP is zero it does not prove any extra mips.
     let levels = if msaa { 1 } else { t.max_mip + 1 };
-    let longest = t.width.max(t.height).max(if volume { slices } else { 1 });
+    // A 1D T# is a height-1 image: its HEIGHT field is not read (`one_d_height`).
+    let height = one_d_height(t);
+    let longest = t.width.max(height).max(if volume { slices } else { 1 });
     if levels > 32 - longest.leading_zeros() {
         return Err(name::TEXTURE_MIPS);
     }
     let samples = if msaa { super::msaaimg::samples_of_tsharp(t.base_level, t.last_level, t.max_mip)? } else { 1 };
-    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height: t.height,
+    let desc = SurfaceDesc { sw_mode: t.sw_mode, format: t.format, width: t.width, height,
         levels, slices, linear_pitch: linearpitch::linear_pitch(t)? };
     Ok((desc, samples))
+}
+
+/// The swizzle modes a 1D or 1D-array T# can carry (covdesc2t R6): AMD's address library `Gfx10Lib::ValidateSwModeParams` takes a 1D resource in
+/// `Gfx10Rsrc1dSwModeMask` only: `ADDR_SW_LINEAR`, the Z_X and R_X modes of 64 KiB (and the variable-size twins, which this engine does not lay out);
+/// `addrtypes.h` numbers them 0, `ADDR_SW_64KB_Z_X` 24 and `ADDR_SW_64KB_R_X` 27. Every other mode is `texture_1d_layout_unmodeled`.
+pub(super) fn one_d_swizzle_mode(sw: u32) -> bool {
+    matches!(sw, 0 | 24 | 27)
+}
+
+/// The height the layout of a T# has: 1 for a 1D or 1D-array T# (RDNA2 ISA 8.2 MIMG address table: a 1D access has x only, so the HEIGHT field is not read
+/// by it; AMD's address library lays a 1D resource out by the same code as a 2D one, `Gfx10Lib` has no 1D-specific surface path and only a 1D mode mask,
+/// and `InitEquationTable` builds no equation of its own for 1D: the surface is the 2D one of height 1, best evidence, G391, named), else the field.
+pub(super) fn one_d_height(t: &Tsharp) -> u32 {
+    if matches!(t.ty, 8 | 12) { 1 } else { t.height }
 }
 
 pub(super) fn saved_texture_dcc(t: &Tsharp, desc: SurfaceDesc, samples: u32) -> Result<u64, &'static str> {
@@ -681,8 +824,11 @@ fn texture_dim(t: &Tsharp) -> Result<Dim, &'static str> {
 
 pub(in crate::gpu::native_frame) fn texture_dim_of(ty: u32, depth: u32, base_array: u32) -> Result<Dim, &'static str> {
     let dim = match ty {
-        9 => Some(Dim::D2),
-        13 => Some(Dim::D2Array),
+        // 1D and 1D-array T#s (8, 12): the translator binds 1D shader images as 2D views of a height-1 image (`rdna::translate::bindless_dim`: "1D and 2D
+        // images are 2D views"; a float coordinate is padded with the row centre 0.5 and an integer one with 0), so the image is a 2D image of height 1
+        // (`one_d_swizzle_mode`, covdesc2t R6).
+        8 | 9 => Some(Dim::D2),
+        12 | 13 => Some(Dim::D2Array),
         11 if depth.saturating_sub(base_array) == 6 => Some(Dim::Cube),
         11 if depth.saturating_sub(base_array) % 6 == 0 && depth > base_array => Some(Dim::CubeArray),
         10 => Some(Dim::D3),
@@ -845,7 +991,9 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields_in(
             }
         }
         Some(Ok(dim)) => {
-            observe_unread_mips(max_mip, Some((base_level, last_level)), storage, (min_width, max_width), words[2], layers, Some(dim == Dim::D3), watch);
+            // A 1D T# is a height-1 image: its HEIGHT field is not read (`one_d_height`).
+            let word2 = if matches!(ty, 8 | 12) { words[2].map(|w| w & !(0x3fff << 14)) } else { words[2] };
+            observe_unread_mips(max_mip, Some((base_level, last_level)), storage, (min_width, max_width), word2, layers, Some(dim == Dim::D3), watch);
             if dim == Dim::D2 {
                 image_forms(uses, false, watch);
             }
@@ -926,9 +1074,9 @@ fn observe_unread_mips(
         _ => depth.unwrap_or(8192),
     });
     if let Some((base, last)) = base_last {
-        let effective_last = if storage { base } else { last };
         let max_mips = max_mip.map_or(0..16, |mip| mip..mip + 1);
         for mip in max_mips {
+            let effective_last = if storage { base } else { clamped_last_level(base, last, mip) };
             let levels = if mip > 0 { mip + 1 } else { last + 1 };
             let need = 1 << (levels - 1);
             let outcome = if max_mip.is_some() && longest_lo == longest_hi {
@@ -959,8 +1107,24 @@ fn observe_unread_mips(
 }
 
 fn mip_range_invalid(t: &Tsharp, levels: u32, longest: u32, storage: bool) -> bool {
-    let last = if storage { t.base_level } else { t.last_level };
+    let last = if storage { t.base_level } else { view_last_level(t) };
     mip_shape_invalid(t.base_level, last, levels, longest)
+}
+
+/// The last level of a sampled T#'s view: LAST_LEVEL, or MAX_MIP when LAST_LEVEL lies past the resource's chain (covdesc2t R8a, owner G397).
+/// RDNA2 ISA Table 45 says MAX_MIP "Describes the resource, as opposed to base-level and last-level which describes the resource-view", so levels past
+/// the resource's last one hold no texels of it: the view ends at the resource's last level (best evidence, G391, named; the same reading as the ISA's
+/// level clamp "in resource view space"). Vulkan's own level selection (Image Level(s) Selection: `d' = level_base + clamp(lambda, 0, q)`) gives the
+/// last level of the view for every LOD above it, so a view that ends at MAX_MIP is the exact result. Only when MAX_MIP names a chain (nonzero: with
+/// MAX_MIP 0 the resource count is LAST_LEVEL + 1 and nothing is past it) and BASE_LEVEL lies inside it; BASE_LEVEL past the chain, BASE_LEVEL above
+/// LAST_LEVEL, and a chain longer than the size allows stay `texture_mip_range_unmapped` (the two clamp orders give different levels and no source
+/// picks one). A storage view reads BASE_LEVEL only and never reaches this. Cost: three compares per T# use.
+pub fn view_last_level(t: &Tsharp) -> u32 {
+    clamped_last_level(t.base_level, t.last_level, t.max_mip)
+}
+
+pub(in crate::gpu::native_frame) fn clamped_last_level(base: u32, last: u32, max_mip: u32) -> u32 {
+    if max_mip > 0 && last > max_mip && base <= max_mip { max_mip } else { last }
 }
 
 pub(in crate::gpu::native_frame) fn mip_shape_invalid(base: u32, last: u32, levels: u32, longest: u32) -> bool {
@@ -985,7 +1149,7 @@ pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, sto
             evidence.detail(name::TEXTURE_WORDS, format!("{field}={bits:#x}"));
         }
     }
-    let t = Tsharp::decode(words);
+    let mut t = Tsharp::decode(words);
     if t.base == 0 {
         stop.refuse(evidence, name::TEXTURE_BASE, None);
     }
@@ -999,6 +1163,12 @@ pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, sto
             return None;
         }
     };
+    if matches!(t.ty, 8 | 12) {
+        if !one_d_swizzle_mode(t.sw_mode) {
+            stop.refuse(evidence, name::TEXTURE_1D_LAYOUT, None);
+        }
+        t.height = 1;
+    }
     let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
     if msaa {
         if storage {
@@ -1011,6 +1181,9 @@ pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, sto
     }
     if dim == Dim::D3 && !super::detile::volume_mode(t.sw_mode) {
         stop.refuse(evidence, name::TEXTURE_3D_MODE, None);
+    }
+    if dim == Dim::D3 && let Some(why) = volume_uav_refusal(&t) {
+        stop.refuse(evidence, why, None);
     }
     let format = match vkformat::observe_resolve(t.format) {
         Ok(Some(format)) => Some(format),
@@ -1080,6 +1253,14 @@ fn decide_texture_spec<P: EvaluationPolicy>(
         return Err(name::TEXTURE_BASE);
     }
     let dim = checked_texture_dim(&t, evaluation)?;
+    let mut t = t;
+    if matches!(t.ty, 8 | 12) {
+        // A 1D or 1D-array T# (covdesc2t R6): the image is the 2D one of height 1, in a mode the 1D mask allows.
+        if !one_d_swizzle_mode(t.sw_mode) {
+            return Err(name::TEXTURE_1D_LAYOUT);
+        }
+        t.height = 1;
+    }
     // A multisampled T#: the sample count is LAST_LEVEL's log2, BASE_LEVEL is 0 (RDNA2 ISA, image resource; `msaaimg::samples_of_tsharp`), and the
     // resource is one level. The view is that one level, so the level fields are read once here and are 0 and 0 below.
     let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
@@ -1101,10 +1282,13 @@ fn decide_texture_spec<P: EvaluationPolicy>(
         return Err(name::IMAGE_VIEW_FORMS_DIFFER);
     }
     if dim == Dim::D3 {
-        // The same refusals as `texture_3d_bytes`: a mode `detile::volume_mode` lays out. (The T#'s SRV or UAV bit, w5 bit 0,
-        // is an unread bit here, so only a shader resource view reaches this point, where the ISA says "base_array ignored".)
+        // The same refusals as `texture_3d_bytes`: a mode `detile::volume_mode` lays out. (The T#'s SRV or UAV bit, w5 bit 0: a shader resource view
+        // ignores BASE_ARRAY (ISA); a UAV is the window of slices 0..=DEPTH when it starts at 0, `volume_uav_refusal`, covdesc2t R7.)
         if !valid_volume_mode(t.sw_mode, evaluation) {
             return Err(name::TEXTURE_3D_MODE);
+        }
+        if let Some(why) = volume_uav_refusal(&t) {
+            return Err(why);
         }
         // (Every level of the volume is laid out: `detile::NativeLayout::for_game_3d` takes the mip chain of AMD's `ComputeSurfaceInfoMacroTiled`;
         // the level range is checked below as for any other T#, against the chain the volume's own size allows.)
@@ -1128,6 +1312,9 @@ fn decide_texture_spec<P: EvaluationPolicy>(
         t.last_level = t.base_level;
     } else if !all_levels && !valid_texture_mips(&t, levels, longest, false, evaluation) {
         return Err(name::TEXTURE_MIPS);
+    } else if !all_levels {
+        // A LAST_LEVEL past the resource's chain ends the view at MAX_MIP (`view_last_level`).
+        t.last_level = view_last_level(&t);
     }
     let layers = match dim {
         Dim::D2 | Dim::D3 | Dim::D2Msaa => 1,
@@ -1719,7 +1906,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
-        let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
+        let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod(), uses)?;
         // The stencil plane of a depth image: the T# at its base reads the image's stencil aspect.
         if let Some(&dbase) = self.depth_bindings.stencil_of.get(&t.base) {
             if uses.degamma {

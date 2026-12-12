@@ -2843,7 +2843,10 @@ impl StageIo {
     /// reads (no `Resolved::Sampler`) is bound by the resolver, which makes no mapping: the same refusal when its image is not the
     /// identity, and the image's own refusal is the caller's.
     fn border_for(&self, smp: usize, t: Option<&[u32; 8]>) -> Result<Option<(u16, bool)>, &'static str> {
-        let Some(Resolved::Sampler(s)) = self.resources.get(smp) else { return Ok(None) };
+        let Some(Resolved::Sampler(s)) = self.resources.get(smp) else {
+            // A sampler the device reads (the resolver binds it): its border is unknown, so a DST_SEL 2 (`SQ_SEL_N_BC_1`, 1 except a border texel) cannot be proven.
+            return if t.is_some_and(super::images::has_n_bc_1) { Err(super::images::name::TEXTURE_DST_SEL_N_BC_1_BORDER) } else { Ok(None) };
+        };
         match t {
             Some(t) => super::images::border_check(s, t),
             // (An S# that addresses with its border and is not the custom one needs the integer class of its view too: its format is as unknown.)
@@ -3209,7 +3212,7 @@ fn table_entry_contents<const OBSERVE: bool>(
     images: &dyn ImageStore, t: &[u32; 8], reach: LevelReach, shadow: Option<&mut DrawVisit<'_>>,
 ) -> Option<&'static str> {
     let d = Tsharp::decode(t);
-    let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
+    let (lo, hi) = reach.levels(d.base_level, super::images::view_last_level(&d), d.min_lod);
     let layers = super::images::texture_layers(t);
     if OBSERVE && let Some(visit) = shadow {
         let status = images.unproven_draw_view(d.base, lo, hi, layers, 2, visit);
@@ -6095,7 +6098,7 @@ fn unrun_findings<const OBSERVE: bool>(
                         // Only the levels a fetch through the stage's samplers can reach (`LevelReach`).
                         let res = match *item { Item::Image { res, .. } | Item::ImageTable { res, .. } => res, _ => unreachable!() };
                         let reach = io.image_uses_of(res).reach;
-                        let (lo, hi) = reach.levels(d.base_level, d.last_level, d.min_lod);
+                        let (lo, hi) = reach.levels(d.base_level, super::images::view_last_level(&d), d.min_lod);
                         cx.images.log_read(d.base, &|| {
                             let mut smps: Vec<[u32; 4]> = Vec::new();
                             for u in io.sample_uses.iter().filter(|u| u.0 == res) {

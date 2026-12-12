@@ -74,13 +74,15 @@ pub(super) fn reads_pitch_msb(words: &[u32; 8]) -> bool {
 }
 
 pub(super) fn reads_pitch_msb_word(word3: u32) -> bool {
-    (word3 >> 20) & 0x1f == 0 && word3 >> 28 == 9
+    // A linear 1D T# (TYPE 8) is read like a 2D one of height 1 (ISA Table 45: "(pitch-1)[13] of mip0 for 1D, 2D and 2D-MSAA"; Mesa: "GFX10.3+ can set a
+    // custom pitch for 1D and 2D non-array"; covdesc2t R6).
+    (word3 >> 20) & 0x1f == 0 && matches!(word3 >> 28, 8 | 9)
 }
 
 /// The row pitch in elements of a linear 2D T# (see the module text), or None where this rule gives none (not a linear 2D T#, or a
 /// format it does not cover; the layout then refuses as before).
 pub(super) fn linear_pitch(t: &Tsharp) -> Result<Option<u32>, &'static str> {
-    if t.sw_mode != 0 || t.ty != 9 {
+    if t.sw_mode != 0 || !matches!(t.ty, 8 | 9) {
         return Ok(None);
     }
     linear_pitch_fields(t.format, t.width, t.raw[4])

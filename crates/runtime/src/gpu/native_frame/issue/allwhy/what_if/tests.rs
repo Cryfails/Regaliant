@@ -187,8 +187,8 @@ fn component_select_exhausts_one_missing_field_and_keeps_its_siblings() {
     }
     for (value, checks) in shadow.checks[&at].chunks_exact(4).enumerate() {
         assert_eq!(checks[0].outcome, Outcome::Exact(true));
-        assert_eq!(checks[1].outcome, Outcome::Exact(!matches!(value, 2 | 3)));
-        assert_eq!(checks[2].outcome, Outcome::Finite { encodings: 8, pass_bits: 0xf3 });
+        assert_eq!(checks[1].outcome, Outcome::Exact(value != 3));
+        assert_eq!(checks[2].outcome, Outcome::Finite { encodings: 8, pass_bits: 0xf7 });
         assert_eq!(checks[3].outcome, Outcome::Exact(true));
     }
 }

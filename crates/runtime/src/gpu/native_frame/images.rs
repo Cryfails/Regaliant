@@ -167,14 +167,22 @@ pub mod name {
     /// The T# min lod (absolute level index of the image, `view_min_lod`) is above the index of the view's last mip level, `base_level + levels - 1`
     /// (Vulkan VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
     pub const TEXTURE_MIN_LOD_RANGE: &str = "texture_min_lod_beyond_view";
-    /// 1D, 1D array or no type (MSAA T# types 14 and 15 are `msaaimg`'s).
+    /// No type (T# types 0 to 7; 1D and 1D-array are the 2D images of height 1, `tsharp::one_d_swizzle_mode`; MSAA T# types 14 and 15 are `msaaimg`'s).
     pub const TEXTURE_TYPE: &str = "texture_type_unmapped";
+    /// A 1D or 1D-array T# whose swizzle mode is outside the 1D mask of AMD's address library (`Gfx10Rsrc1dSwModeMask`: linear, 64 KiB Z_X, 64 KiB R_X).
+    pub const TEXTURE_1D_LAYOUT: &str = "texture_1d_layout_unmodeled";
     /// A 2D T# two bindings of one draw read in two forms, a plain 2D image and a one-layer 2D array (`ImageUses`): one view cannot be both.
     pub const IMAGE_VIEW_FORMS_DIFFER: &str = "image_view_forms_differ";
     /// A 3D volume the store does not model (kept as a name: the T# reads as a volume only in the 64 KiB S mode, one level).
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
     /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
     pub const TEXTURE_3D_MODE: &str = "texture_3d_mode_unmodeled";
+    /// A 3D UAV T# (ARRAY_PITCH bit 0, RDNA2 ISA Table 45) of another level than 0 or of a resource with a mip chain: the T# does not carry the resource's depth, which the byte offset of a
+    /// level past 0 needs.
+    pub const TEXTURE_3D_UAV_DEPTH: &str = "texture_3d_uav_depth_unknown";
+    /// A 3D UAV T# whose window of slices does not start at slice 0 (BASE_ARRAY nonzero): a sliced view (`VkImageViewSlicedCreateInfoEXT`, `VK_EXT_image_sliced_view_of_3d`), which the
+    /// device layer does not enable.
+    pub const TEXTURE_3D_SLICE_VIEW: &str = "texture_3d_slice_view_unavailable";
     /// A 3D T# whose element is a block format (every level of a plain volume is laid out, `detile::NativeLayout::for_game_3d`).
     pub const TEXTURE_3D_MIPS: &str = "texture_3d_mips_unmodeled";
     /// The T# format has no Vulkan format here.
@@ -196,8 +204,11 @@ pub mod name {
     /// (a write back or a refill from the arena of a repacked image): the guest bytes of the two are not the same bytes (the image holds
     /// them rotated), and the kernels that write back move bytes without converting.
     pub const IMAGE_REPACK_TRANSFER: &str = "image_repack_transfer";
-    /// A swizzle selector the view cannot express (not 0, 1, 4 to 7).
+    /// A swizzle selector the view cannot express (not 0, 1, 2, 4 to 7: 3 is `SQ_SEL_RESERVED_1`).
     pub const TEXTURE_DST_SEL: &str = "texture_dst_sel_unmapped";
+    /// A T# whose DST_SEL holds `SQ_SEL_N_BC_1` (2: one, except for a border-colour texel) sampled through an S# that addresses with its border (a
+    /// clamp mode 4 to 7): the value of a border texel in that component has no source (covdesc2t R5).
+    pub const TEXTURE_DST_SEL_N_BC_1_BORDER: &str = "texture_dst_sel_n_bc_1_border";
     /// The base or last level is outside the resource's mip chain, or the chain is longer than the size allows.
     pub const TEXTURE_MIPS: &str = "texture_mip_range_unmapped";
     /// A texture base of 0.
@@ -461,6 +472,18 @@ pub mod name {
     pub const NOTED_T_RESOURCE_LEVEL_0: &str = "noted_t_resource_level_0";
     pub const NOTED_T_RESOURCE_LEVEL_0_COMMANDS: &str = "noted_t_resource_level_0_commands";
     pub const NOTED_T_USES: &str = "noted_t_uses";
+    /// Census counts, never refusals (covdesc2t R3, R4, R6, R7, R8; owner G397: a field or bit no AMD text defines is inert, counted): the T# uses the survey met
+    /// with a nonzero value in a bit no source defines or none can see (`tsharp::INERT`, one count per use per row), with ARRAY_PITCH bits the T# type does not
+    /// describe, with a LAST_LEVEL past the resource's chain taken as the chain's last level, and with the HEIGHT of a 1D T# (not read by a 1D access).
+    pub const NOTED_T_W1_BIT29: &str = "noted_t_w1_bit29";
+    pub const NOTED_T_W4_BITS_15_14: &str = "noted_t_w4_bits_15_14";
+    pub const NOTED_T_W4_BITS_31_29: &str = "noted_t_w4_bits_31_29";
+    pub const NOTED_T_W5_BITS_30_27: &str = "noted_t_w5_bits_30_27";
+    pub const NOTED_T_BIG_PAGE: &str = "noted_t_big_page";
+    pub const NOTED_T_MIN_LOD_WARN: &str = "noted_t_min_lod_warn";
+    pub const NOTED_T_ARRAY_PITCH_INERT: &str = "noted_t_array_pitch_inert";
+    pub const NOTED_T_LAST_LEVEL_PAST_CHAIN: &str = "noted_t_last_level_past_chain";
+    pub const NOTED_T_1D_HEIGHT: &str = "noted_t_1d_height";
     /// Census count, never a refusal (G391, `cgimgpipes`): the surfaces the frame put in the store whose layout takes the chip-wide pipe input without a
     /// game record of its own (`detile::pipes_chip_wide`: an XOR mode with a pattern table at an element size the game's records of modes 24 and 27
     /// do not cover), once each by base.
@@ -1401,6 +1424,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.frame_census.rl_uses[0].set(self.frame_census.rl_uses[0].get() + 1);
                 self.frame_census.rl_cmds.borrow_mut().insert(self.contents.ledger.cmd);
             }
+            // covdesc2t R3: the bits read and ignored, one count per use per row (`tsharp::inert_notes`).
+            let notes = inert_notes(tsharp);
+            if notes != 0 {
+                for (i, cell) in self.frame_census.t_inert.iter().enumerate() {
+                    cell.set(cell.get() + u64::from(notes >> i & 1));
+                }
+            }
         }
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let s = match known.map_or_else(|| texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, write), Ok) {
@@ -1426,7 +1456,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !OBSERVE && self.census_on() && linear_bc_custom_pitch(t) {
             self.frame_census.bc_pitch_texels.borrow_mut().insert(t.base);
         }
-        if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod()) {
+        if let Err(n) = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod(), uses) {
             if !OBSERVE { return vec![n]; }
             reasons.push(n);
         }
@@ -2006,6 +2036,15 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             (name::NOTED_T_RESOURCE_LEVEL_0, self.frame_census.rl_uses[0].get()),
             (name::NOTED_T_RESOURCE_LEVEL_0_COMMANDS, self.frame_census.rl_cmds.borrow().len() as u64),
             (name::NOTED_T_USES, self.frame_census.rl_uses[1].get()),
+            (name::NOTED_T_W1_BIT29, self.frame_census.t_inert[0].get()),
+            (name::NOTED_T_W4_BITS_15_14, self.frame_census.t_inert[1].get()),
+            (name::NOTED_T_W4_BITS_31_29, self.frame_census.t_inert[2].get()),
+            (name::NOTED_T_W5_BITS_30_27, self.frame_census.t_inert[3].get()),
+            (name::NOTED_T_BIG_PAGE, self.frame_census.t_inert[4].get()),
+            (name::NOTED_T_MIN_LOD_WARN, self.frame_census.t_inert[5].get()),
+            (name::NOTED_T_ARRAY_PITCH_INERT, self.frame_census.t_inert[6].get()),
+            (name::NOTED_T_LAST_LEVEL_PAST_CHAIN, self.frame_census.t_inert[7].get()),
+            (name::NOTED_T_1D_HEIGHT, self.frame_census.t_inert[8].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.frame_census.float_left.len() as u64),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.recorders.counts.plain()),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, self.recorders.counts.merged()),

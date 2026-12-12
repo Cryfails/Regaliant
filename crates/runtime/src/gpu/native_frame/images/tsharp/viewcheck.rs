@@ -92,6 +92,7 @@ fn in_range((base, count): (u32, u32), bound: u32) -> bool {
 fn view_usage(
     s: &TextureSpec,
     storage: bool,
+    uses: ImageUses,
     facts: Facts,
     mut check: impl FnMut(u8, bool, &'static str),
 ) {
@@ -131,7 +132,7 @@ fn view_usage(
             name::IMAGE_FORMAT_USAGE
         },
     );
-    if let Err(reason) = view_min_lod(&s.t, s.view_levels, storage, facts.min_lod) {
+    if let Err(reason) = view_min_lod(&s.t, s.view_levels, storage, facts.min_lod, uses) {
         check(7, false, reason);
     } else {
         check(7, true, "-");
@@ -141,6 +142,7 @@ fn view_usage(
 fn preflight(
     s: &TextureSpec,
     storage: bool,
+    uses: ImageUses,
     facts: Facts,
     query: impl Fn(ImageQuery) -> ImageOffer,
     watch: impl Watch,
@@ -203,7 +205,7 @@ fn preflight(
         })
     };
     let mut viable = true;
-    view_usage(s, storage, facts, |part, pass, reason| {
+    view_usage(s, storage, uses, facts, |part, pass, reason| {
         viable &= pass;
         watch.assumed(R::ImageSpec, part, pass, FRESH, None, Some(reason));
     });
@@ -294,6 +296,7 @@ pub(super) fn observe(
     preflight(
         &spec,
         storage,
+        uses,
         facts,
         |query| image_offer(device, query),
         watch,
@@ -366,6 +369,7 @@ mod tests {
                 preflight(
                     spec,
                     storage,
+                    ImageUses::default(),
                     facts,
                     |q| {
                         assert_eq!(q.image_type, vk::ImageType::TYPE_2D);

@@ -2486,7 +2486,7 @@ fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: Im
     cx.images.observe_texture(cx.io.arena, raw, write, uses, evidence);
     if !read { return; }
     let t = Tsharp::decode(raw);
-    let (lo, hi) = if write { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };
+    let (lo, hi) = if write { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, crate::gpu::native_frame::images::view_last_level(&t), t.min_lod) };
     let layers = super::super::images::texture_layers(raw);
     let bytes = super::super::images::texture_bytes(raw);
     // The storage read uses view contents and taint. Its legacy survey also

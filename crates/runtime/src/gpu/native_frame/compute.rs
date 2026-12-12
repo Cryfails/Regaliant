@@ -5972,7 +5972,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                         }
                                     }
                                 }
-                                super::images::describe_read(&t, uses, uses.reach.levels(t.base_level, t.last_level, t.min_lod), &smps)
+                                super::images::describe_read(&t, uses, uses.reach.levels(t.base_level, super::images::view_last_level(&t), t.min_lod), &smps)
                             });
                         }
                         overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
@@ -7998,7 +7998,7 @@ fn take_image(
         v
     };
     // The levels and layers the dispatch reads of the image (a storage view is its base level only): what a refused writer is matched against.
-    let (lo, hi) = if written { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };
+    let (lo, hi) = if written { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, super::images::view_last_level(&t), t.min_lod) };
     let (first_layer, layer_count) = super::images::texture_layers(w);
     let view = super::issue::seam::Span { base: t.base, lo, hi, first: first_layer, count: layer_count };
     if bytes.is_some_and(|r| unrun.covers_memory(r)) {

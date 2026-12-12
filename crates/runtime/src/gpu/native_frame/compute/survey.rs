@@ -2847,7 +2847,7 @@ fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, 
             let roots = if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(r, false) } else { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) };
             out.push(Reason::with(hole::READ_BEFORE_WRITE, true, roots));
         }
-        let (lo, hi) = if written { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, t.last_level, t.min_lod) };
+        let (lo, hi) = if written { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, crate::gpu::native_frame::images::view_last_level(&t), t.min_lod) };
         if read {
             let layers = crate::gpu::native_frame::images::texture_layers(w);
             if OBSERVE {

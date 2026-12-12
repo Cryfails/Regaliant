@@ -204,7 +204,7 @@ fn texture_guards(batch: &mut WitnessBatch) {
         assert_eq!(vkformat::preferred_evaluated(encoding, &mut evaluation), native);
     }
     for selector in 0..=0xfff {
-        let accepts = (0..4).all(|c| !matches!((selector >> (3 * c)) & 7, 2 | 3));
+        let accepts = (0..4).all(|c| (selector >> (3 * c)) & 7 != 3);
         let mut evaluation = exercise(batch, "images/tsharp.rs::swizzle_of", "texture.component_select",
             class(accepts), "all four 3-bit DST_SEL fields", "the mapping applies to the whole sampled view", selector.into());
         assert_eq!(images::swizzle_of_evaluated(selector, &mut evaluation).is_some(), accepts);

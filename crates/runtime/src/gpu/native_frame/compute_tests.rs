@@ -1601,6 +1601,19 @@ fn cs_no_old_core_function_runs_in_the_lane() {
     for needle in ["cp::", "exec::", "gpu::exec", "shaders::", "precompile", "gfx_key", "pcache", "native_pass", "fe2", "core2::", "program_hash", "program_local", "guest_readable"] {
         assert!(!code.contains(needle), "compute.rs uses {needle}");
     }
+    // The border table items reach the lane through `bordertable.rs`, which names `native_pass` only as `rres_sampler`: that module is shared native
+    // code (a pure S# decode and a frozen map of the engine's own samplers; `source_wall.rs` lists it as a shared helper), and its code names no
+    // old-core part (cp, exec, pipeline cache, shader store, core2, handover, span, packet, resident). Both facts are checked here, so a later
+    // edit that pulls the old core into the module the lane reaches fails this guard.
+    let code_of = |text: &str| -> String { text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n") };
+    let border = include_str!("bordertable.rs");
+    let border = code_of(&border[..border.find("#[cfg(test)]").unwrap()]);
+    assert_eq!(border.matches("native_pass").count(), border.matches("native_pass::rres_sampler").count(), "bordertable.rs names a native_pass part beside rres_sampler");
+    let sampler = include_str!("../native_pass/rres_sampler.rs");
+    let sampler = code_of(&sampler[..sampler.find("\nmod tests {").unwrap()]);
+    for needle in ["cp::", "exec::", "gpu::exec", "shaders::", "precompile", "gfx_key", "pcache", "fe2", "core2::", "oldcore", "handover", "span::", "packet::", "resident::"] {
+        assert!(!sampler.contains(needle), "rres_sampler.rs uses {needle}");
+    }
     // The only outside reads are the HLE shader registry and the host's memory.
     assert!(code.contains("hle::libs::agc::shader_registrations"));
     // The reader's compute path calls only this lane.

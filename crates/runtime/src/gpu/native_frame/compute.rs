@@ -3335,7 +3335,7 @@ pub(super) enum Bound {
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
     /// `border`: the border colour mapping the sampler object carries (`images::border_map`). `compare`: the row of the comparing
     /// form of the S# (`compare.rs`): the sampler has `compareEnable` and the S# DEPTH_COMPARE_FUNC as its `compareOp`.
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8>, table: crate::gpu::native_pass::rres_sampler::BorderTable },
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8>, table: super::bordertable::BorderTable },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]> },
@@ -6430,15 +6430,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let mut proof = compare::with_unorm_proof(plan, &unorm_res, res, words, proof, empty_table);
                     // The border colour table of a type 3 S# that clamps to its border (TA_CS_BC_BASE_ADDR, `bordertable.rs`): read once per such S# of the dispatch.
                     if words[3] >> 30 == 3 {
-                        proof.border_table = if !crate::gpu::native_pass::rres_sampler::uses_border_axis(words) {
-                            crate::gpu::native_pass::rres_sampler::BorderTable::Unneeded
+                        proof.border_table = if !super::images::uses_border(&words) {
+                            super::bordertable::BorderTable::Unneeded
                         } else {
                             let entry = super::bordertable::base_registers(regs, super::bordertable::Table::Compute)
                                 .and_then(|b| super::bordertable::read_entry(&guest, b, words));
                             let formats: Vec<Option<vk::Format>> = plan.inst_res.values().filter(|(img, smp)| *smp == Some(res) && !empty_table(*img)).map(|(img, _)| *img)
                                 .map(|img| image_t(&bound, img).and_then(|t| super::images::vkformat::resolve(Tsharp::decode(&t).format).ok().map(|nf| nf.format))).collect();
                             let one = formats.first().copied().flatten().filter(|f| formats.iter().all(|g| *g == Some(*f)));
-                            crate::gpu::native_pass::rres_sampler::border_table_proof(entry, one, crate::gpu::vk::custom_border_offer())
+                            super::bordertable::border_table_proof(entry, one, crate::gpu::vk::custom_border_offer())
                         };
                     }
                     proof
@@ -6449,13 +6449,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // whose T# the device reads when the S# border is opaque black or addresses with its border (the view's format is unknown).
                 let unresolved = |t: Option<[u32; 8]>| -> Result<Option<(u16, bool)>, Why> {
                     // A custom border (type 3) whose colour the dispatch read, or that never clamps to its border, is mapped as the opaque black one is.
-                    let proven = words[3] >> 30 == 3 && (matches!(base.border_table, crate::gpu::native_pass::rres_sampler::BorderTable::Colour(_)) || !super::images::uses_border(&words));
+                    let proven = words[3] >> 30 == 3 && (matches!(base.border_table, super::bordertable::BorderTable::Colour(_)) || !super::images::uses_border(&words));
                     match t {
                         // (A DST_SEL 2 under a clamp to the border stays refused whatever the table holds: `border_check`.)
                         Some(t) if proven && super::images::has_n_bc_1(&t) && super::images::uses_border(&words) => Err(Why::at(super::images::name::TEXTURE_DST_SEL_N_BC_1_BORDER, at.packet)),
                         Some(t) if proven => Ok(super::images::border_check_proven(&words, &t)),
                         Some(t) => super::images::border_check(&words, &t).map_err(|n| Why::at(n, at.packet)),
-                        None if words[3] >> 30 == 1 || (super::images::uses_border(&words) && (words[3] >> 30 != 3 || matches!(base.border_table, crate::gpu::native_pass::rres_sampler::BorderTable::Colour(_)))) => Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)),
+                        None if words[3] >> 30 == 1 || (super::images::uses_border(&words) && (words[3] >> 30 != 3 || matches!(base.border_table, super::bordertable::BorderTable::Colour(_)))) => Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)),
                         None => Ok(None),
                     }
                 };

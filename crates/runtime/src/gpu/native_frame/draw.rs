@@ -1174,6 +1174,10 @@ pub trait DrawDevice {
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews);
     /// A draw's HTILE shading rate could not be given by an attachment: counted (`vrs_htile_rate_full`).
     fn note_vrs_htile_full(&mut self) {}
+    /// Fills pixel rectangles of the open instance's depth (`false`) or stencil (`true`) attachment with the value a page that is not resident reads
+    /// under FAULT_ONE (covdbz4, `images/prtfault.rs`): depth 1.0, stencil 0xFF, over `layers` layers from the view's first. Each rectangle is
+    /// `[x0, y0, x1, y1)` inside the render area. Nothing in the default (a device that records nothing).
+    fn clear_fault_one(&mut self, _cb: vk::CommandBuffer, _fills: &[(bool, [u32; 4])], _layers: u32) {}
     fn end_rendering(&mut self, cb: vk::CommandBuffer);
     fn begin_tracked_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews, _color_end: Option<&Arc<color_pass::End>>) {
         self.begin_rendering(cb, views);
@@ -1581,6 +1585,27 @@ impl DrawDevice for VkDraw {
 
     fn end_rendering(&mut self, cb: vk::CommandBuffer) {
         unsafe { crate::gpu::vk::ctx().device.cmd_end_rendering(cb) };
+    }
+
+    fn clear_fault_one(&mut self, cb: vk::CommandBuffer, fills: &[(bool, [u32; 4])], layers: u32) {
+        // Vulkan, vkCmdClearAttachments: "executes as a drawing command, rather than a transfer command, with writes performed by it executed in
+        // rasterization order"; each rectangle must be inside the render area (the caller clips them to it).
+        for stencil in [false, true] {
+            let rects: Vec<vk::ClearRect> = fills.iter().filter(|f| f.0 == stencil).map(|f| vk::ClearRect {
+                rect: vk::Rect2D { offset: vk::Offset2D { x: f.1[0] as i32, y: f.1[1] as i32 }, extent: vk::Extent2D { width: f.1[2] - f.1[0], height: f.1[3] - f.1[1] } },
+                base_array_layer: 0,
+                layer_count: layers.max(1),
+            }).collect();
+            if rects.is_empty() {
+                continue;
+            }
+            let clear = vk::ClearAttachment {
+                aspect_mask: if stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH },
+                color_attachment: 0,
+                clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0xFF } },
+            };
+            unsafe { crate::gpu::vk::ctx().device.cmd_clear_attachments(cb, &[clear], &rects) };
+        }
     }
 
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState) {
@@ -8937,6 +8962,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         // State, shaders, descriptors, the draw.
+        // The pieces a partially resident depth plane's FAULT_BEHAVIOR cuts the draw into (covdbz4, `images/prtfault.rs`): the first piece is the draw
+        // as it is recorded below, the others are issued after it with their own scissor and test state. A draw whose planes ask nothing of a missing
+        // page (every draw of the saved frames: PARTIALLY_RESIDENT 0) is the one variant, unchanged.
+        let (state, back, extra, fills, fill_layers) = self.prt_fault_variants(cx, regs, tgt, facts, pair, state, back)?;
         let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
         let had_state = old.is_some();
         // The draw's HTILE rate is the attachment's where the instance has one; where the build failed the draw shades at the HTILE rate 1x1.
@@ -8944,7 +8973,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         state.fsr.htile = state.fsr.htile && self.group.as_ref().is_some_and(|g| g.vrs.is_some());
         self.dev.set_state(cb, old, &state);
         self.last = Some((cb, state));
-        let split = back.is_some();
+        let draw_count = 1 + u32::from(back.is_some()) + extra.iter().map(|(_, b)| 1 + u32::from(b.is_some())).sum::<u32>();
+        let split = back.is_some() || !extra.is_empty();
         let pixel = pair.bound_pixel(program);
         let mut table_recording = if WHAT_IF && let (Some(probes), Some(visit)) = (table_probes, &mut shadow) {
             let mut first_launch = resolver_launches;
@@ -8953,7 +8983,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let first = first_instance_of(issue, pair);
             // The ordered writer log at this draw's read position, held for the table's descriptor reads after the fence.
             let writers = cx.io.rec.writer_log().and_then(|log| log.read_view(cx.unrun.what_if_replay_book()));
-            for _ in 0..=u32::from(split) {
+            for _ in 0..draw_count {
                 for_each_draw_call(issue, c.num_instances, first, indirect_at, limit, |call| {
                     let arguments = call.arguments();
                     let mut tickets = std::array::from_fn(|index| {
@@ -9083,6 +9113,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         let first = first_instance_of(issue, pair);
+        // Pages that read one (FAULT_ONE where the compare is not constant) are filled before every draw of the command: a write to one is dropped
+        // on the console, here it lands and the next fill takes it away.
+        if !fills.is_empty() {
+            self.dev.clear_fault_one(cb, &fills, fill_layers);
+        }
         self.record_draw::<WHAT_IF>(cb, c, issue, first, indirect_at,
             table_recording.as_mut(), shadow.as_deref_mut());
         if OBSERVE {
@@ -9097,8 +9132,26 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             back.fsr.htile = back.fsr.htile && self.group.as_ref().is_some_and(|g| g.vrs.is_some());
             self.dev.set_state(cb, Some(&front), &back);
             self.last = Some((cb, back));
+            if !fills.is_empty() {
+                self.dev.clear_fault_one(cb, &fills, fill_layers);
+            }
             self.record_draw::<WHAT_IF>(cb, c, issue, first, indirect_at,
                 table_recording.as_mut(), shadow.as_deref_mut());
+        }
+        // The other pieces of a draw cut by a plane's PRT fault behaviour: the same command again over each piece's pixels (and, where a plane's test is
+        // forced to pass there, with that test passing and its writes off). The pieces are disjoint, so every fragment is shaded once.
+        for (front, back) in extra {
+            for mut next in std::iter::once(front).chain(back) {
+                next.fsr.htile = next.fsr.htile && self.group.as_ref().is_some_and(|g| g.vrs.is_some());
+                let (_, last) = self.last.take().expect("the last piece's state was just set");
+                self.dev.set_state(cb, Some(&last), &next);
+                self.last = Some((cb, next));
+                if !fills.is_empty() {
+                    self.dev.clear_fault_one(cb, &fills, fill_layers);
+                }
+                self.record_draw::<WHAT_IF>(cb, c, issue, first, indirect_at,
+                    table_recording.as_mut(), shadow.as_deref_mut());
+            }
         }
         let group = self.group.as_mut().expect("a group is open");
         if let (Some(draw), Some(surface)) = (group.depth_draw, group.depth) {
@@ -10963,6 +11016,68 @@ fn lookup_draw_program<const REPORT: bool>(cx: &Ctx<'_>, key: &GraphicsKey, mut 
 }
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
+    /// The variants a draw is recorded as when a partially resident depth or stencil plane's FAULT_BEHAVIOR acts on a page that is not resident
+    /// (covdbz4, rows COVDBZ-0005, 0007, 0016, 0018; `images/prtfault.rs` has the rule, its sources and its named stops): the draw's state (and its back
+    /// face's) as it is, and the further (front, back) states of the other pieces, each its own scissor and, where a plane's test passes by the fault
+    /// behaviour, that plane's compare op ALWAYS with its writes off. A draw with no piece to draw (every pixel in a failing page) is one variant whose
+    /// scissor has no pixel. Nothing changes for a draw whose planes are not partially resident (two register reads and a compare) or that clears
+    /// the plane (a clear does not test), and a draw whose vertex stage stores is never issued twice (`target_prt_fault_split_vertex_writes`).
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn prt_fault_variants(&self, cx: &Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, pair: &StagePair, state: EmitState, back: Option<EmitState>)
+        -> Result<(EmitState, Option<EmitState>, Vec<(EmitState, Option<EmitState>)>, Vec<(bool, [u32; 4])>, u32), &'static str> {
+        use super::images::{PrtFault, PrtFaultAsk};
+        let (Some(d), Some(group)) = (tgt.depth, self.group.as_ref()) else { return Ok((state, back, Vec::new(), Vec::new(), 0)) };
+        let plane = |on: bool, reg: u32| if on { PrtFault::of_info(targets::ctx(regs, reg)) } else { None };
+        let (z, s) = (plane(d.has_depth, 0x28040), plane(d.has_stencil, 0x28044));
+        if z.is_none() && s.is_none() || facts.clear_z || facts.clear_s {
+            return Ok((state, back, Vec::new(), Vec::new(), 0));
+        }
+        let Some(surface) = group.depth else { return Ok((state, back, Vec::new(), Vec::new(), 0)) };
+        let faces = state.stencil_values();
+        let ask = PrtFaultAsk {
+            z, z_test: state.depth_test, z_compare: state.depth_compare,
+            s, s_test: state.stencil_test, s_faces: [(faces[0].0 .3, faces[0].3, faces[0].1), (faces[1].0 .3, faces[1].3, faces[1].1)],
+            fill_ok: false,
+        };
+        let layers = (d.slices.0, d.slices.1 - d.slices.0 + 1);
+        let Some(cut) = cx.images.prt_fault_pieces(cx.io.arena, surface.base, layers, &ask)? else { return Ok((state, back, Vec::new(), Vec::new(), 0)) };
+        let pieces = cut.pieces;
+        if pieces.len() > 1 && pair.vertex.written.iter().any(|w| *w) {
+            return Err(super::images::prt_fault_name::SPLIT_VERTEX_WRITES);
+        }
+        // The rectangles to fill, clipped to the render area (the clear must be inside it); a depth plane is filled where the pass holds it writable
+        // (the form `ReadOnly` or the other plane's `...Writable` holds it as a read-only attachment, which a clear cannot write).
+        let writable = |stencil: bool| match group.form {
+            DepthForm::Attachment => true,
+            DepthForm::ReadOnly => false,
+            DepthForm::StencilWritable => stencil,
+            DepthForm::DepthWritable => !stencil,
+        };
+        let (ax0, ay0, ax1, ay1) = group.area;
+        let mut fills = Vec::new();
+        for f in &cut.fills {
+            if !writable(f.stencil) {
+                return Err(super::images::prt_fault_name::ONE_READ_ONLY);
+            }
+            let (x0, y0, x1, y1) = (f.rect.x0.max(ax0), f.rect.y0.max(ay0), f.rect.x1.min(ax1), f.rect.y1.min(ay1));
+            if x0 < x1 && y0 < y1 {
+                fills.push((f.stencil, [x0, y0, x1, y1]));
+            }
+        }
+        let variant = |p: &super::images::PrtFaultPiece| {
+            let r = [p.rect.x0, p.rect.y0, p.rect.x1, p.rect.y1];
+            let one = |st: &EmitState| st.cut_to(r).forced_pass(p.z_pass, p.s_pass);
+            (one(&state), back.as_ref().map(one))
+        };
+        let mut all: Vec<(EmitState, Option<EmitState>)> = if pieces.is_empty() {
+            vec![(state.cut_to([0; 4]), back.as_ref().map(|b| b.cut_to([0; 4])))]
+        } else {
+            pieces.iter().map(variant).collect()
+        };
+        let (first, first_back) = all.remove(0);
+        Ok((first, first_back, all, fills, layers.1))
+    }
+
     fn draw_with<const OBSERVE: bool, const WHAT_IF: bool>(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch) -> Verdict {
         let applicable = OBSERVE && self.observe_prefix(at, c, cx, evidence.as_deref_mut().expect("run-all evidence"), shadow.as_deref_mut());
         if applicable {

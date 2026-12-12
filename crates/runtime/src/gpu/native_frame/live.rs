@@ -2996,6 +2996,11 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.depth_start_holes(base, layers, stencil)
     }
 
+    fn prt_fault_pieces(&self, arena: &dyn Arena, base: u64, layers: (u32, u32), ask: &super::images::PrtFaultAsk)
+        -> Result<Option<super::images::PrtFaultCut>, &'static str> {
+        self.shared.lock_images().0.prt_fault_pieces(arena, base, layers, ask)
+    }
+
     fn group_refill_owed(&self, uses: &[super::issue::seam::RefillUse], depth: Option<Surface>) -> bool {
         self.shared.lock_images().0.group_refill_owed(uses, depth)
     }

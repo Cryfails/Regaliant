@@ -26,6 +26,13 @@ pub(crate) mod witness_fixm3b3;
 
 type Log = Rc<RefCell<Vec<String>>>;
 
+thread_local! {
+    /// What the fake store answers a draw's PRT fault question (`ImageStore::prt_fault_pieces`), what it was asked, and the states the fake device was given.
+    static FAULT_CUT: RefCell<Result<Option<crate::gpu::native_frame::images::PrtFaultCut>, &'static str>> = const { RefCell::new(Ok(None)) };
+    static FAULT_ASKS: RefCell<Vec<crate::gpu::native_frame::images::PrtFaultAsk>> = const { RefCell::new(Vec::new()) };
+    static STATES: RefCell<Vec<EmitState>> = const { RefCell::new(Vec::new()) };
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fakes
 // ---------------------------------------------------------------------------------------------
@@ -180,7 +187,11 @@ impl DrawDevice for FakeDev {
     fn end_rendering(&mut self, cb: vk::CommandBuffer) {
         self.log.borrow_mut().push(format!("end cb{}", cb.as_raw()));
     }
+    fn clear_fault_one(&mut self, cb: vk::CommandBuffer, fills: &[(bool, [u32; 4])], layers: u32) {
+        self.log.borrow_mut().push(format!("fault_fill cb{} {fills:?} layers {layers}", cb.as_raw()));
+    }
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState) {
+        STATES.with(|s| s.borrow_mut().push(new.clone()));
         let bias = new.depth_bias.map(f32::from_bits);
         self.log.borrow_mut().push(format!("state cb{} old {} colors {} cull {:?} bias {} {:?} polygon {:?}", cb.as_raw(), old.is_some(), new.color_count, new.cull, new.depth_bias_enable, bias, new.polygon_mode));
     }
@@ -466,6 +477,11 @@ fn target_read_surface(word: u32) -> Surface {
 }
 
 impl seam::ImageStore for Imgs {
+    fn prt_fault_pieces(&self, _arena: &dyn seam::Arena, _base: u64, _layers: (u32, u32), ask: &crate::gpu::native_frame::images::PrtFaultAsk)
+        -> Result<Option<crate::gpu::native_frame::images::PrtFaultCut>, &'static str> {
+        FAULT_ASKS.with(|a| a.borrow_mut().push(*ask));
+        FAULT_CUT.with(|c| c.borrow().clone())
+    }
     fn survey_sampler_branch(&self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<DrawBranch> {
         self.sampler_caps.and_then(|caps| sampler_spec_check::<true>(words, compare, caps, uses).branch)
     }
@@ -3164,6 +3180,97 @@ fn a_depth_only_draw_has_no_colour_attachment_and_no_pixel_stage() {
     assert!(log.iter().any(|l| l.starts_with("begin cb1 1024x512 colors[] depth Some(")), "{log:#?}");
     assert!(log.iter().any(|l| l == "use image 285366528 Depth { write: true }"), "{log:#?}");
     assert!(log.iter().any(|l| l == "shaders 11 None"), "{log:#?}");
+}
+
+/// One depth-only draw (D32, depth test LESS and write, 1024 x 512) whose DB_Z_INFO has PARTIALLY_RESIDENT `resident` and FAULT_BEHAVIOR `fault`,
+/// against a store that answers `cut`: the verdict, the device's log, the states it was given and what the store was asked.
+fn fault_draw(resident: bool, fault: u32, cut: Result<Option<crate::gpu::native_frame::images::PrtFaultCut>, &'static str>, vertex_writes: bool)
+    -> (Verdict, Vec<String>, Vec<EmitState>, Vec<crate::gpu::native_frame::images::PrtFaultAsk>) {
+    FAULT_CUT.with(|c| *c.borrow_mut() = cut);
+    FAULT_ASKS.with(|a| a.borrow_mut().clear());
+    STATES.with(|s| s.borrow_mut().clear());
+    let mut r = rig();
+    let mut vs = io(0xaa, vec![bind(1, BindingKind::SgprData)], vec![]);
+    if vertex_writes {
+        vs.written = vec![true];
+    }
+    *r.script.borrow_mut() = Some(Ok((vs, None)));
+    r.store = Store(Ok(program(vec![], false)));
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x28238, 0);
+    set(&mut regs, 0x28040, 3 | (u32::from(resident) << 12) | (fault << 9));
+    set(&mut regs, 0x28800, 2 | 4 | (1 << 4));
+    set(&mut regs, 0x2801C, (511 << 16) | 1023);
+    set(&mut regs, 0x28048, (0x1102590000u64 >> 8) as u32);
+    set(&mut regs, 0x28068, (0x1102590000u64 >> 40) as u32);
+    set(&mut regs, 0x28050, (0x1102590000u64 >> 8) as u32);
+    set(&mut regs, 0x28070, (0x1102590000u64 >> 40) as u32);
+    set(&mut regs, 0x28818, 0x43F);
+    accept_raster(&mut regs);
+    for (a, v) in [(0x2843C, 512.0f32), (0x28440, 512.0), (0x28444, 256.0), (0x28448, 256.0)] {
+        set(&mut regs, a, v.to_bits());
+    }
+    let verdict = r.auto(&regs);
+    let log = r.take();
+    (verdict, log, STATES.with(|s| s.borrow().clone()), FAULT_ASKS.with(|a| a.borrow().clone()))
+}
+
+/// covdbz4, rows COVDBZ-0005, 0007, 0016, 0018 in the draw lane: a draw whose plane is not partially resident asks the store nothing and records the one
+/// draw it always did; one the store does not cut is that same draw; one it cuts is the draw again for each piece with the piece's scissor and, where
+/// the plane's test passes by the fault behaviour, that test forced to pass; a cut with no piece is a draw with no pixel; the pixels that read one are
+/// filled before every draw of the command; a draw whose vertex stage stores is never issued twice.
+#[test]
+fn covdbz4_a_draw_over_a_partially_resident_depth_surface_is_recorded_per_piece() {
+    use crate::gpu::native_frame::images::{PrtFault, PrtFaultCut as Cut, PrtFaultFill as Fill, PrtFaultPiece as Piece, PrtFaultPx as Px};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let draws = |log: &[String]| log.iter().filter(|l| l.starts_with("draw cb")).count();
+    // Not partially resident (every draw of the saved frames): the store is not asked, one draw, one state.
+    let (v, log, states, asks) = fault_draw(false, 3, Ok(None), false);
+    assert_eq!((v, draws(&log), states.len(), asks.len()), (Verdict::Done, 1, 1, 0), "{log:#?}");
+    let base = states[0].clone();
+    assert!(base.depth_test && base.depth_write && base.depth_compare != vk::CompareOp::ALWAYS);
+    // Partially resident, FAULT_PASS, nothing cut: the store is asked once, with the registers' words, and the draw is as before.
+    let (v, log, states, asks) = fault_draw(true, 3, Ok(None), false);
+    assert_eq!((v, draws(&log), asks.len()), (Verdict::Done, 1, 1), "{log:#?}");
+    assert_eq!(states, vec![base.clone()]);
+    assert_eq!((asks[0].z, asks[0].z_test, asks[0].z_compare, asks[0].s, asks[0].s_test), (Some(PrtFault::Pass), true, base.depth_compare, None, false));
+    // Each value reaches the store as the value the register holds.
+    for (fault, want) in [(0, PrtFault::Zero), (1, PrtFault::One), (2, PrtFault::Fail), (3, PrtFault::Pass)] {
+        let (_, _, _, asks) = fault_draw(true, fault, Ok(None), false);
+        assert_eq!(asks.iter().map(|a| a.z).collect::<Vec<_>>(), [Some(want)], "fault {fault}");
+    }
+    // Two pieces: the draw twice, each with its scissor; the second passes the depth test.
+    let left = Piece { rect: Px { x0: 0, y0: 0, x1: 512, y1: 512 }, z_pass: false, s_pass: false };
+    let right = Piece { rect: Px { x0: 512, y0: 0, x1: 1024, y1: 512 }, z_pass: true, s_pass: false };
+    let (v, log, states, _) = fault_draw(true, 3, Ok(Some(Cut { pieces: vec![left, right], fills: vec![] })), false);
+    assert_eq!((v, draws(&log), states.len()), (Verdict::Done, 2, 2), "{log:#?}");
+    assert_eq!(states[0], base.cut_to([0, 0, 512, 512]));
+    assert_eq!(states[1], base.cut_to([512, 0, 1024, 512]).forced_pass(true, false));
+    assert_eq!((states[1].depth_compare, states[1].depth_write), (vk::CompareOp::ALWAYS, false));
+    // FAULT_FAIL over the whole surface: the one draw with no pixel.
+    let (v, log, states, _) = fault_draw(true, 2, Ok(Some(Cut { pieces: vec![], fills: vec![] })), false);
+    assert_eq!((v, draws(&log), states.len()), (Verdict::Done, 1, 1), "{log:#?}");
+    assert!(states[0].scissors_empty());
+    // FAULT_ONE: the fill, clipped by the lane to the render area, before the draw (and before each piece's draw).
+    let whole = Piece { rect: Px { x0: 0, y0: 0, x1: 1024, y1: 512 }, z_pass: false, s_pass: false };
+    let fill = Fill { stencil: false, rect: Px { x0: 100, y0: 50, x1: 4000, y1: 300 } };
+    let (v, log, _, _) = fault_draw(true, 1, Ok(Some(Cut { pieces: vec![whole], fills: vec![fill] })), false);
+    assert_eq!((v, draws(&log)), (Verdict::Done, 1), "{log:#?}");
+    let at = log.iter().position(|l| l.starts_with("fault_fill cb")).unwrap_or_else(|| panic!("{log:#?}"));
+    assert!(log[at].contains("[(false, [100, 50, 1024, 300])]"), "{}", log[at]);
+    assert!(log[at + 1..].iter().any(|l| l.starts_with("draw cb")) && !log[..at].iter().any(|l| l.starts_with("draw cb")), "{log:#?}");
+    let (_, log, _, _) = fault_draw(true, 1, Ok(Some(Cut { pieces: vec![left, right], fills: vec![fill] })), false);
+    assert_eq!((draws(&log), log.iter().filter(|l| l.starts_with("fault_fill cb")).count()), (2, 2), "{log:#?}");
+    // A vertex stage that stores is never issued twice: the named stop, nothing recorded.
+    let (v, log, _, _) = fault_draw(true, 3, Ok(Some(Cut { pieces: vec![left, right], fills: vec![] })), true);
+    assert_eq!(v, Verdict::Skip("target_prt_fault_split_vertex_writes"), "{log:#?}");
+    assert_eq!(draws(&log), 0);
+    // One piece is one draw even then.
+    let (v, log, _, _) = fault_draw(true, 3, Ok(Some(Cut { pieces: vec![right], fills: vec![] })), true);
+    assert_eq!((v, draws(&log)), (Verdict::Done, 1), "{log:#?}");
+    // The store's own stops are the draw's.
+    let (v, _, _, _) = fault_draw(true, 3, Err("target_prt_fault_rects_over_cap"), false);
+    assert_eq!(v, Verdict::Skip("target_prt_fault_rects_over_cap"));
 }
 
 // ---------------------------------------------------------------------------------------------

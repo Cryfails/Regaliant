@@ -72,8 +72,9 @@ pub mod refusal {
     /// A written depth or stencil plane whose write base (DB_Z_WRITE_BASE, DB_STENCIL_WRITE_BASE, with their HI words) is not its
     /// read base: Vulkan has one image address for the read and the write of an attachment.
     pub const DEPTH_WRITE_BASE_DIFFERS: &str = "depth_write_base_differs";
-    /// A bound depth or stencil plane marked PARTIALLY_RESIDENT (DB_Z_INFO bit 12, DB_STENCIL_INFO bit 12) whose FAULT_BEHAVIOR (bits 10:9) is not
-    /// FAULT_ZERO: the value a missing page returns (1 FAULT_ONE) or the test result it forces (2 FAULT_FAIL, 3 FAULT_PASS) has no Vulkan form.
+    /// RETIRED by covdbz4 (no draw or bind produces it now): a bound depth or stencil plane marked PARTIALLY_RESIDENT (DB_Z_INFO bit 12,
+    /// DB_STENCIL_INFO bit 12) whose FAULT_BEHAVIOR (bits 10:9) is not FAULT_ZERO was refused for want of a form. The draw is cut over the pages
+    /// that are not resident instead (`images/prtfault.rs`, whose own `target_prt_fault_*` names are the stops left).
     pub const TARGET_PRT_FAULT_UNMODELED: &str = "target_prt_fault_unmodeled";
     /// A written slot whose CB_COLORn_INFO FAST_CLEAR (bit 13) or COMPRESSION (bit 14) is set, or whose CMASK or FMASK base is not
     /// zero: surface contents that live partly in colour-clear and fragment-mask metadata the native image does not carry.
@@ -931,12 +932,12 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
         // sparse where the device offers it (route B) or dense with zero bytes under every non-resident span (route C), and a span with none is
         // plain (`images/create.rs`, `sparse/dense.rs`); Vulkan `residencyNonResidentStrict` reads a non-resident region "as if the resource was
         // populated with 0". So FAULT_ZERO (0) is what the image gives a missing page, and PARTIALLY_RESIDENT 0 or 1 makes the same image. Best
-        // evidence (owner G391): FAULT_ONE, FAULT_FAIL and FAULT_PASS have no Vulkan form (no page value but 0, no forced test result).
+        // evidence (owner G391): FAULT_ONE reads one, FAULT_FAIL fails and FAULT_PASS passes the plane's test on a page that is not resident; covdbz4
+        // gives the last two (and FAULT_ONE where its compare against one is constant) by cutting the draw over those pages.
         // covdbz3: the register's value is not what decides, the image is. A fault behaviour acts only on a tile that is not resident, and an
         // image the one creation made plain holds no non-resident byte (no sparse record, no dense record, no device-value layer), so for
         // such an image every FAULT_BEHAVIOR value gives the result the console gives (nothing is missing). The bind asks the image's route
-        // (`images/target_spec.rs` `prt_fault_admission`) and a partially resident plane with fault 1 to 3 on an image that does hold a
-        // non-resident span is the named `target_prt_fault_unmodeled` there; this gate reads nothing of it.
+        // (`images/prtfault.rs`: the draw is cut over the pages that are not resident); this gate reads nothing of it.
         // DB_HTILE_SURFACE.VRS_HTILE_ENCODING (bits 20:19) says how the HTILE holds a shading rate; that rate reaches a draw only through
         // PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE (bits 8:6, Mesa `gfx103.json` enum VRSCombinerModeSC, 0 = SC_VRS_COMB_MODE_PASSTHRU, which
         // keeps the incoming rate as Vulkan's VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR does, "combine(A, B) = A"). With the combiner at 0
@@ -2214,7 +2215,7 @@ impl Why {
             Why::HtileEncoding => "a parameter of the depth plane's HTILE or compression state (z range precision, express clear, iteration, decompress count, read size, cache use): native keeps no HTILE (its contents are the image rule's `target_htile` hole)",
             Why::DccMetadata => "a parameter of how the card encodes DCC metadata (block sizes, constant encoding, overwrite combiner, transform): native keeps no DCC (a DCC target's frame-start contents are the image rule's `target_dcc` hole), and the lossy precisions that change stored colours are refused by name",
             Why::MetaAbsent => "describes a CMASK or FMASK surface: a written slot's CMASK and FMASK bases, FAST_CLEAR and COMPRESSION are refused unless zero (`target_cmask_fmask_unmodeled`), so no such surface exists for the field to describe",
-            Why::PrtGated => "marks the plane partially resident: the target image is the one creation every image has (sparse where the device offers it, dense with zero bytes under a missing span, else plain), the same image whether the bit is set or not; what a missing page returns is FAULT_BEHAVIOR (only FAULT_ZERO is taken, the rest is `target_prt_fault_unmodeled`)",
+            Why::PrtGated => "marks the plane partially resident: the target image is the one creation every image has (sparse where the device offers it, dense with zero bytes under a missing span, else plain), the same image whether the bit is set or not; what a missing page returns is FAULT_BEHAVIOR (FAULT_ZERO is the image's own zero; FAULT_ONE, FAULT_FAIL and FAULT_PASS cut the draw over the pages that are not resident, `images/prtfault.rs`)",
             Why::VrsGated => "a shading rate used only when the override combiner is not PASSTHRU: that is refused (`vrs_unsupported`)",
             Why::CoverageGated => "a parameter of coverage output, used only with COVERAGE_OUT_ENABLE, which is refused with a colour slot written (`coverage_out_unsupported`)",
             Why::ShaderZOrderHint => "DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER: a scheduling hint PAL sets whenever Z_ORDER is RE_Z (RE_Z takes the late order, `ps_order`), so it names no order of its own and no Vulkan state has a form for it",
@@ -2241,7 +2242,7 @@ impl Why {
             Why::HtileEncoding => "Mesa gfx103.json types DB_Z_INFO, DB_STENCIL_INFO, DB_HTILE_SURFACE (TILE_SURFACE_ENABLE, ZRANGE_PRECISION, ALLOW_EXPCLEAR, ITERATE_*, DECOMPRESS_ON_N_ZPLANES, READ_SIZE, FULL_CACHE, DST_OUTSIDE_ZERO_TO_ONE); the image rule's target_htile hole (images.rs); Mesa ac_descriptors.c (ac_init_gfx9_ds_surface, ac_set_mutable_ds_surface_fields, ac_get_decompress_on_z_planes) writes ALLOW_EXPCLEAR only with HTILE, FULL_CACHE 1 with every HTILE, DECOMPRESS_ON_N_ZPLANES as the count of compressed Z planes (\"0 = full compression. N = only compress up to N-1 Z planes\"), ITERATE_FLUSH and ITERATE_256 only for TC-compatible HTILE and ZRANGE_PRECISION as a choice of the HTILE word's range encoding; the reads native makes of HTILE (metaclear.rs, a fast-clear word with zdelta 0) are the same for both ZRANGE_PRECISION values; READ_SIZE and DST_OUTSIDE_ZERO_TO_ONE are written by no driver text in the coverage sources and name no Vulkan state, so they stay inert with the group",
             Why::DccMetadata => "Mesa gfx103.json types CB_DCC_CONTROL and CB_COLOR0_DCC_CONTROL (enums CB_COLOR_DCC_CONTROL__MAX_UNCOMPRESSED_BLOCK_SIZE, __MIN_COMPRESSED_BLOCK_SIZE); the image rule's target_dcc hole (images.rs)",
             Why::MetaAbsent => "Mesa gfx103.json types CB_COLOR0_INFO, CB_COLOR0_ATTRIB, CB_COLOR0_ATTRIB3, CB_COLOR0_PITCH, CB_COLOR0_CMASK_SLICE (CMASK_*, FMASK_* names); slot_fields' TARGET_CMASK_FMASK_UNMODELED gate",
-            Why::PrtGated => "Mesa gfx103.json DB_Z_INFO.FAULT_BEHAVIOR (enum DbPRTFaultBehavior FAULT_ZERO/ONE/FAIL/PASS, typed so in PAL gfx9_plus_merged_enum.h, whose text gives the four names and no result) with PARTIALLY_RESIDENT; draw_fields' TARGET_PRT_FAULT_UNMODELED gate; Vulkan, Sparse Resources: with `residencyNonResidentStrict` a non-resident region reads \"as if the resource was populated with 0\"",
+            Why::PrtGated => "Mesa gfx103.json DB_Z_INFO.FAULT_BEHAVIOR (enum DbPRTFaultBehavior FAULT_ZERO/ONE/FAIL/PASS, typed so in PAL gfx9_plus_merged_enum.h, whose text gives the four names and no result) with PARTIALLY_RESIDENT; draw_fields' PRT fault note (covdbz4: the draw's own cut, `images/prtfault.rs`); Vulkan, Sparse Resources: with `residencyNonResidentStrict` a non-resident region reads \"as if the resource was populated with 0\"",
             Why::VrsGated => "Mesa gfx103.json type DB_VRS_OVERRIDE_CNTL (VRS_OVERRIDE_RATE_X, _Y beside the combiner modes); draw_fields' VRS_UNSUPPORTED gate; DB_HTILE_SURFACE.VRS_HTILE_ENCODING reaches a draw only through PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE (Mesa gfx103.json enum VRSCombinerModeSC, 0 = SC_VRS_COMB_MODE_PASSTHRU), which Vulkan VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR (combine(A, B) = A) matches",
             Why::CoverageGated => "Mesa gfx103.json type CB_COVERAGE_OUT_CONTROL (COVERAGE_OUT_ENABLE, _MRT, _CHANNEL, _SAMPLES); draw_fields' COVERAGE_OUT_UNSUPPORTED gate",
             Why::ShaderZOrderHint => "PAL gfx9GraphicsPipeline.cpp (coverage public r6c): \"On recommendation from h/ware team FORCE_SHADER_Z_ORDER will be set whenever Re-Z is being used\", dbRenderOverride.bits.FORCE_SHADER_Z_ORDER = (Z_ORDER == RE_Z); Mesa gfx103.json DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER",
@@ -2345,7 +2346,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0093", reg: "DB_RESERVED_REG_2", name: "RESOURCE_LEVEL", addr: 0x2803C, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Inert(Why::Reserved) },
     Field { id: "ctx-0094", reg: "DB_Z_INFO", name: "FORMAT", addr: 0x28040, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Applied("format_table::depth_target_pc (Z_16, Z_24 and Z_32_FLOAT map alone and with stencil; Z_24 alone is X8_D24_UNORM_PACK32, covdbz3) and images/depth_formats.rs held (a format the device does not offer is depth_format_unoffered)") },
     Field { id: "ctx-0095", reg: "DB_Z_INFO", name: "NUM_SAMPLES", addr: 0x28040, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Applied("nf/msaa.rs (the rasterizer count, every target equal or a named refusal)") },
-    Field { id: "ctx-0097", reg: "DB_Z_INFO", name: "FAULT_BEHAVIOR", addr: 0x28040, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Applied("images/target_spec.rs prt_fault_admission: a plane of an image that holds no non-resident byte gets the console result for every value; FAULT_ONE, FAULT_FAIL and FAULT_PASS on an image that does are target_prt_fault_unmodeled") },
+    Field { id: "ctx-0097", reg: "DB_Z_INFO", name: "FAULT_BEHAVIOR", addr: 0x28040, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Applied("images/prtfault.rs: a draw is cut over the pages of the plane that are not resident (FAULT_FAIL: no fragment there; FAULT_PASS: that plane's test passes there; FAULT_ONE: the compare against one where it is constant); FAULT_ZERO is the image's own zero") },
     Field { id: "ctx-0098", reg: "DB_Z_INFO", name: "ITERATE_FLUSH", addr: 0x28040, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0099", reg: "DB_Z_INFO", name: "PARTIALLY_RESIDENT", addr: 0x28040, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::PrtGated) },
     Field { id: "ctx-0100", reg: "DB_Z_INFO", name: "RESERVED_FIELD_1", addr: 0x28040, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Inert(Why::Reserved) },
@@ -2354,7 +2355,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0104", reg: "DB_Z_INFO", name: "ALLOW_EXPCLEAR", addr: 0x28040, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0105", reg: "DB_Z_INFO", name: "READ_SIZE", addr: 0x28040, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0107", reg: "DB_Z_INFO", name: "ZRANGE_PRECISION", addr: 0x28040, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Inert(Why::HtileEncoding) },
-    Field { id: "ctx-0110", reg: "DB_STENCIL_INFO", name: "FAULT_BEHAVIOR", addr: 0x28044, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Applied("images/target_spec.rs prt_fault_admission: a plane of an image that holds no non-resident byte gets the console result for every value; FAULT_ONE, FAULT_FAIL and FAULT_PASS on an image that does are target_prt_fault_unmodeled") },
+    Field { id: "ctx-0110", reg: "DB_STENCIL_INFO", name: "FAULT_BEHAVIOR", addr: 0x28044, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Applied("images/prtfault.rs: a draw is cut over the pages of the plane that are not resident (FAULT_FAIL: no fragment there; FAULT_PASS: that plane's test passes there; FAULT_ONE: the compare against one where it is constant); FAULT_ZERO is the image's own zero") },
     Field { id: "ctx-0111", reg: "DB_STENCIL_INFO", name: "ITERATE_FLUSH", addr: 0x28044, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0112", reg: "DB_STENCIL_INFO", name: "PARTIALLY_RESIDENT", addr: 0x28044, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::PrtGated) },
     Field { id: "ctx-0113", reg: "DB_STENCIL_INFO", name: "RESERVED_FIELD_1", addr: 0x28044, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Inert(Why::Reserved) },
@@ -4527,7 +4528,7 @@ mod covdbz_tests {
             assert!(matches!(FIELDS.iter().find(|f| f.id == id).unwrap().disp, Disp::Inert(Why::PrtGated)), "{id}");
         }
         for id in ["ctx-0097", "ctx-0110"] {
-            assert!(matches!(FIELDS.iter().find(|f| f.id == id).unwrap().disp, Disp::Applied(text) if text.contains("prt_fault_admission")), "{id}");
+            assert!(matches!(FIELDS.iter().find(|f| f.id == id).unwrap().disp, Disp::Applied(text) if text.contains("images/prtfault.rs")), "{id}");
         }
     }
 

@@ -2203,6 +2203,14 @@ pub trait ImageStore {
         self.start_holes(base)
     }
 
+    /// The pieces a draw into the depth surface at `base` (target layers `layers`: first, count) is cut into where a partially resident plane's
+    /// FAULT_BEHAVIOR acts on a page that is not resident (covdbz4, `images/prtfault.rs`); None where the draw is not cut (the default: a store
+    /// with no depth image, and every draw whose planes ask nothing of a missing page).
+    fn prt_fault_pieces(&self, _arena: &dyn Arena, _base: u64, _layers: (u32, u32), _ask: &super::super::images::PrtFaultAsk)
+        -> Result<Option<super::super::images::PrtFaultCut>, &'static str> {
+        Ok(None)
+    }
+
     /// Whether a running group's image generation or owed bytes require a rebind.
     fn group_refill_owed(&self, uses: &[RefillUse], _depth: Option<Surface>) -> bool {
         self.refill_owed(uses)

@@ -2322,9 +2322,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Inert setup has its own admission at the completed bind below. It
         // supplies no target selected for rendering and no draw-bind credit.
         let bind_visit = if INERT { None } else { shadow.as_deref_mut() };
-        // The PRT fault rule asks the image the bind made or held (`prt_fault_admission`); its refusal is the contents refusal of this bind.
+        // The PRT fault behaviour of a plane is the draw's (covdbz4, `images/prtfault.rs`): the draw is cut over the pages that are not resident, so the
+        // bind admits every value of the field and asks nothing of the image's route.
         let made = self.target_with_clear::<WHAT_IF>(io, t, Made::Depth, meta, stencil, defer, bind_visit, 8, None);
-        let (surface, clear) = match made.and_then(|bound| self.prt_fault_admission(regs, t.base).map(|()| bound)) {
+        let (surface, clear) = match made {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.depth_bind.contents_refused", Err(why)),
         };
@@ -2357,32 +2358,6 @@ pub(crate) fn prt_fault_asked(zinfo: u32, sinfo: u32) -> bool {
 /// value for a non-resident region (`Entry::device_value`). The one creation makes every image so that has nothing missing (`images/create.rs`).
 pub(in crate::gpu::native_frame::images) fn holds_no_nonresident_byte(sparse: bool, dense: bool, device_value: bool) -> bool {
     !sparse && !dense && !device_value
-}
-
-impl<D: ImageDiagnostics> NativeImages<D> {
-    /// The PRT fault rule of a depth bind (covdbz3, rows 0005, 0007, 0016, 0018). A `FAULT_BEHAVIOR` acts only on a tile that is not resident (Mesa
-    /// `gfx103.json` DbPRTFaultBehavior, PAL `gfx9_plus_merged_enum.h`), so a bound plane of an image that holds no non-resident byte
-    /// (`holds_no_nonresident_byte`: the plain route) gets the console's result for every value of the field: nothing it names happens. An image of
-    /// the sparse or dense route, or one that holds a device-value layer, has a non-resident span, and FAULT_ONE (a page value of one),
-    /// FAULT_FAIL and FAULT_PASS (a forced test result) have no form there yet: the named `target_prt_fault_unmodeled`. FAULT_ZERO needs no
-    /// check (the image gives a missing page zero). Cost: two register reads and one bit test per depth bind, a map lookup only when a plane asks.
-    fn prt_fault_admission(&self, regs: &Regs, base: u64) -> Result<(), &'static str> {
-        let held = self.active.surfaces.get(&base).map(|e| (e.sparse.is_some(), e.dense.is_some(), !e.device_value.is_empty()));
-        prt_fault_rule(regs, held)
-    }
-}
-
-/// `prt_fault_admission` over the held image's three route facts (sparse record, dense record, device-value layers); `None`: no image held.
-pub(in crate::gpu::native_frame::images) fn prt_fault_rule(regs: &Regs, held: Option<(bool, bool, bool)>) -> Result<(), &'static str> {
-    if !prt_fault_asked(ctx_reg(regs, 0x28040), ctx_reg(regs, 0x28044)) {
-        return Ok(());
-    }
-    match held {
-        Some((sparse, dense, device_value)) if !holds_no_nonresident_byte(sparse, dense, device_value) => {
-            Err(super::super::targets::refusal::TARGET_PRT_FAULT_UNMODELED)
-        }
-        _ => Ok(()),
-    }
 }
 
 const COLOR_CLEAR_SLOTS: [&str; 8] = ["slot0", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7"];

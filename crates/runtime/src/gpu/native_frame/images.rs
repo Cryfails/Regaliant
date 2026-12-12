@@ -63,6 +63,9 @@ pub(super) mod depth_layout;
 mod evict;
 mod guestsync;
 mod ledger;
+mod prtfault;
+pub use prtfault::name as prt_fault_name;
+pub use prtfault::{Ask as PrtFaultAsk, Cut as PrtFaultCut, Fault as PrtFault, Fill as PrtFaultFill, Piece as PrtFaultPiece, Px as PrtFaultPx};
 mod refill;
 mod samplercap;
 pub mod sparse;
@@ -2108,6 +2111,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         NativeImages::start_holes(self, base)
+    }
+
+    fn prt_fault_pieces(&self, arena: &dyn Arena, base: u64, layers: (u32, u32), ask: &PrtFaultAsk) -> Result<Option<PrtFaultCut>, &'static str> {
+        NativeImages::prt_fault_pieces(self, arena, base, layers, ask)
     }
 
     fn refused_write(&mut self, base: u64) {

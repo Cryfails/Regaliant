@@ -392,6 +392,47 @@ impl State {
         empty(&self.scissor) && self.extra.iter().all(|e| empty(&e.1))
     }
 
+    /// The draw cut to the pixel rectangle `[x0, y0, x1, y1)` (covdbz4, a piece of a draw over a partially resident depth surface): every scissor of the
+    /// draw intersected with it (an empty intersection is a scissor of no pixel). Vulkan Fragment Operations, Scissor Test: a fragment outside the
+    /// scissor is discarded.
+    pub(in crate::gpu) fn cut_to(&self, rect: [u32; 4]) -> State {
+        let cut = |r: &vk::Rect2D| {
+            let x0 = i64::from(r.offset.x).max(i64::from(rect[0]));
+            let y0 = i64::from(r.offset.y).max(i64::from(rect[1]));
+            let x1 = (i64::from(r.offset.x) + i64::from(r.extent.width)).min(i64::from(rect[2]));
+            let y1 = (i64::from(r.offset.y) + i64::from(r.extent.height)).min(i64::from(rect[3]));
+            if x1 <= x0 || y1 <= y0 {
+                vk::Rect2D { offset: vk::Offset2D { x: x0.clamp(0, i64::from(i32::MAX)) as i32, y: y0.clamp(0, i64::from(i32::MAX)) as i32 }, extent: vk::Extent2D { width: 0, height: 0 } }
+            } else {
+                vk::Rect2D { offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 }, extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } }
+            }
+        };
+        let mut out = self.clone();
+        out.scissor = cut(&self.scissor);
+        for e in &mut out.extra {
+            e.1 = cut(&e.1);
+        }
+        out
+    }
+
+    /// The draw with the depth test (`z`) and the stencil test (`s`) forced to pass and their writes off (covdbz4, a piece over a plane whose
+    /// FAULT_BEHAVIOR is FAULT_PASS: the test passes and a write to a page that is not resident is dropped). The compare op ALWAYS passes every
+    /// fragment (Vulkan Fragment Operations, Depth Comparison and Stencil Comparison Operators); a depth write off and a stencil write mask of 0 write nothing.
+    pub(in crate::gpu) fn forced_pass(&self, z: bool, s: bool) -> State {
+        let mut out = self.clone();
+        if z {
+            out.depth_compare = vk::CompareOp::ALWAYS;
+            out.depth_write = false;
+        }
+        if s {
+            for f in &mut out.stencil {
+                f.ops.3 = vk::CompareOp::ALWAYS;
+                f.write_mask = 0;
+            }
+        }
+        out
+    }
+
     /// The pixel rectangle of every non-empty scissor of the draw together (x0, y0, x1, y1, the far edges outside): viewport 0's scissor
     /// alone for a draw with one viewport, the bounding box of them all for one with a viewport index. Empty (x1 <= x0) when all are.
     pub(in crate::gpu) fn scissor_bounds(&self) -> (i64, i64, i64, i64) {
@@ -1348,5 +1389,48 @@ mod tests {
         assert_eq!(rates(&s, None, fsr_caps(&trivial)), [([1, 1], [0, 0])]);
         let s = with_rate(Fsr { log2: [1, 1], op: 1, htile: true });
         assert_eq!(rates(&s, None, fsr_caps(&trivial)), [([2, 2], [0, 1])]);
+    }
+
+    /// covdbz4, a piece of a draw over a partially resident depth surface: the scissors are cut to the piece (every viewport's), an empty cut is a scissor
+    /// of no pixel, and the passing planes' tests are forced to pass with their writes off; a piece that forces nothing changes nothing else.
+    #[test]
+    fn covdbz4_a_piece_cuts_every_scissor_and_forces_the_tests_that_pass() {
+        let rect = |x, y, w, h| vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width: w, height: h } };
+        let face = StencilFace { ops: (vk::StencilOp::KEEP, vk::StencilOp::REPLACE, vk::StencilOp::KEEP, vk::CompareOp::LESS), compare_mask: 0xFF, write_mask: 0xFF, reference: 7 };
+        let mut s = plain();
+        s.scissor = rect(10, 20, 100, 50);
+        s.extra = vec![(Viewport::default(), rect(0, 0, 30, 30)), (Viewport::default(), rect(200, 200, 5, 5))];
+        s.depth_test = true;
+        s.depth_write = true;
+        s.depth_compare = vk::CompareOp::LESS;
+        s.stencil_test = true;
+        s.stencil = [face; 2];
+        // The piece [40, 30, 90, 60): inside viewport 0's scissor wholly on x, cut on y (the scissor ends at 70, the piece at 60); viewport 1's has no pixel there, viewport 2's is outside.
+        let cut = s.cut_to([40, 30, 90, 60]);
+        assert_eq!(cut.scissor, rect(40, 30, 50, 30));
+        assert_eq!((cut.extra[0].1.extent.width, cut.extra[0].1.extent.height), (0, 0));
+        assert_eq!((cut.extra[1].1.extent.width, cut.extra[1].1.extent.height), (0, 0));
+        assert!(!cut.scissors_empty() && cut.scissor_bounds() == (40, 30, 90, 60));
+        assert!(s.cut_to([0, 0, 0, 0]).scissors_empty());
+        // The whole-surface piece leaves the scissors as they are.
+        assert_eq!(s.cut_to([0, 0, 1 << 20, 1 << 20]).scissor, s.scissor);
+        // Everything else is untouched by a cut.
+        let mut same = cut.clone();
+        same.scissor = s.scissor;
+        same.extra = s.extra.clone();
+        assert_eq!(same, s);
+        // Forcing: depth only, stencil only, both, neither.
+        let z = s.forced_pass(true, false);
+        assert_eq!((z.depth_compare, z.depth_write, z.stencil), (vk::CompareOp::ALWAYS, false, s.stencil));
+        let st = s.forced_pass(false, true);
+        assert_eq!((st.depth_compare, st.depth_write), (vk::CompareOp::LESS, true));
+        for f in &st.stencil {
+            assert_eq!((f.ops.3, f.write_mask, f.ops.0, f.ops.1, f.reference), (vk::CompareOp::ALWAYS, 0, vk::StencilOp::KEEP, vk::StencilOp::REPLACE, 7));
+        }
+        let both = s.forced_pass(true, true);
+        assert_eq!((both.depth_compare, both.depth_write, both.stencil), (vk::CompareOp::ALWAYS, false, st.stencil));
+        assert_eq!(s.forced_pass(false, false), s);
+        // A forced piece is another state than the draw (the state diff then records the compare op and the write enable).
+        assert_ne!(both, s);
     }
 }

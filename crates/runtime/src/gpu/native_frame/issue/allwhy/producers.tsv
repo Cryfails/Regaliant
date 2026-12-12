@@ -2875,7 +2875,6 @@
 1	native_frame/drawstate.rs	faces_differ	return	Err(refusal::POLYGON_FACES)
 1	native_frame/drawstate.rs	gfx10_only_register	name	WORDS=[(0x283A0,!0,"register_layout_gfx10_only:PA_SC_RIGHT_VERT_GRID"),(0x283A4,!0,"register_layout_gfx10_only:PA_SC_LEFT_VERT_GRID"),(0x283A8,!0,"register_layout_gfx10_only:PA_SC_HORIZ_GRID"),(0x28834,3,"register_layout_gfx10_only:PA_CL_OBJPRIM_ID_CNTL"),]
 1	native_frame/drawstate.rs	forced_dst_alpha_equation	return	map_err(|_|refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE)
-1	native_frame/drawstate.rs	forced_dst_alpha_logic	return	Err(refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE)
 1	native_frame/drawstate.rs	guard_band	return	Err(refusal::GUARD_BAND)
 1	native_frame/drawstate.rs	line_mode	return	Err(refusal::LINE_MODE_COMBINED)
 1	native_frame/drawstate.rs	line_width	return	Err(refusal::LINE_WIDTH_ZERO)

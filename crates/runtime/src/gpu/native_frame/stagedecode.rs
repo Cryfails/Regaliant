@@ -2092,12 +2092,20 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
     }
     if let Some(fold) = key.fold {
         // The fold form (covcb2b2): every slot it changes is exported and a float output (a typed untyped export, or a typed float export format);
-        // the dual form has no fold.
+        // beside the program's own second source (the dual form) only slot 0 is folded, slot 1 stays the second source as exported.
         let slots = fold.slots();
-        if key.dual || slots == 0 || u32::from(slots) & !exported != 0 || fold.slot > 7
+        if slots == 0 || (key.dual && (slots != 1 || fold.carry)) || u32::from(slots) & !exported != 0 || fold.slot > 7
             || (0..8usize).any(|n| slots >> n & 1 != 0 && (!translate::mrt_slot_classes(&spec.mrt[n]).contains(&0) || translate::mrt_multi(&spec.mrt[n])))
         {
             return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
+        }
+        // A carry fold (`AlphaFold::carry`) is the dual-source layout whose second source the form makes from slot 0's alpha: slot 0 only, slot 1
+        // marked as the second source (it needs no export of its own), no other colour output.
+        if fold.carry {
+            if fold.slot != 0 || !fold.folds(0) {
+                return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
+            }
+            spec.mrt[1] = translate::MrtSpec { export_format: spec.mrt[1].export_format, class: translate::MRT_SRC1 };
         }
         spec.alpha_fold = Some(fold);
     }

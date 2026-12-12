@@ -6998,7 +6998,7 @@ fn a_forced_alpha_equation_no_equation_serves_draws_through_the_fold_form() {
     assert!(log.iter().any(|l| l == "shaders 11 Some(79)"), "the fold form's pixel object is bound: {log:#?}");
     assert_eq!(asked.len(), 1);
     assert_eq!((asked[0].classes, asked[0].dual, asked[0].pixel), (FormKey::pack([(0, 0)]), false, 0xbb));
-    assert_eq!(asked[0].fold, Some(AlphaFold { slot: 0, clamp: 1, op: FoldOp::Add, src: one, dst: one_minus_a, rgb_saturate: false, srgb: 0 }));
+    assert_eq!(asked[0].fold, Some(AlphaFold { slot: 0, clamp: 1, op: FoldOp::Add, src: one, dst: one_minus_a, rgb_saturate: false, srgb: 0, carry: false }));
     // Must change nothing: the bit clear, the alpha not written, or no blend asks for no fold and draws with the stored objects.
     for (attrib, control, mask) in [(0, over_alpha, 0xF), (1 << 17, over_alpha, 0x7), (1 << 17, 0, 0xF)] {
         let (verdict, log, asked) = run(attrib, control, mask, 0xCC, false);
@@ -7006,11 +7006,47 @@ fn a_forced_alpha_equation_no_equation_serves_draws_through_the_fold_form() {
         assert!(log.iter().any(|l| l == "shaders 11 Some(12)"), "{attrib:#x} {control:#x} {mask:#x}: {log:#?}");
         assert!(asked.iter().all(|k| k.fold.is_none()), "{attrib:#x} {control:#x} {mask:#x}: {asked:?}");
     }
-    // A colour factor that reads the source alpha beside an alpha fold: refused by name, no form asked for.
+    // The program's own second source beside an alpha fold (colour ONE / SRC1_COLOR, alpha ONE / ONE_MINUS_SRC_ALPHA): the dual-source form with the
+    // fold on slot 0 (the key is the program's own dual, not a carry).
+    {
+        let mut r = rig();
+        script_form(&mut r, splitting_stage(true));
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28C70, rgba);
+        set(&mut regs, 0x28C74, 1 << 17);
+        set(&mut regs, 0x28780, DUAL_BLEND | (1 << 29) | (1 << 16) | (5 << 24));
+        let map = MrtMap { split: 0, classes: [1, 1, 0, 0, 0, 0, 0, 0], at: [0, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX], count: 1, dual: true };
+        FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(78, map, [None; 8])));
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        let asked = ASKED_FORMS.with(|a| a.borrow().clone());
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].dual, asked[0].fold.map(|f| (f.slot, f.carry, f.op))), (true, Some((0, false, FoldOp::Add))));
+    }
+    // A colour factor that reads the source alpha beside an alpha fold (the common over blend: SRC_ALPHA, ONE_MINUS_SRC_ALPHA): the fold form
+    // carries the source alpha as the second source (`AlphaFold::carry`), the slot is the dual-source layout, and the key is not the program's own dual.
     let reads_alpha = (1 << 30) | (1 << 29) | 4 | (5 << 8) | (1 << 16) | (5 << 24);
-    let (verdict, _, asked) = run(1 << 17, reads_alpha, 0xF, 0xCC, false);
-    assert_eq!(verdict, Verdict::Skip(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
-    assert!(asked.is_empty());
+    let (verdict, log, asked) = run(1 << 17, reads_alpha, 0xF, 0xCC, false);
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].dual, asked[0].fold.map(|f| (f.carry, f.op))), (false, Some((true, FoldOp::Add))));
+    // An alpha that is not written carries nothing (the colour factors read the program's own alpha); a fold of an equation with no source-alpha
+    // colour factor carries nothing either (the first case above: carry false).
+    let (_, _, asked) = run(1 << 17, reads_alpha, 0x7, 0xCC, false);
+    assert!(asked.iter().all(|k| k.fold.is_none()), "{asked:?}");
+    // The carry form is the dual-source layout of slot 0: a later target the draw writes is refused by the dual-source name, no form asked for.
+    {
+        let mut r = rig();
+        let mut ps = splitting_stage(true);
+        ps.mrt_mask = 0b11;
+        script_form(&mut r, ps);
+        let mut regs = regs_with(0x10d0980000);
+        bind_slots(&mut regs, 2);
+        set(&mut regs, 0x28C70, rgba);
+        set(&mut regs, 0x28C74, 1 << 17);
+        set(&mut regs, 0x28780, reads_alpha);
+        assert_eq!(r.auto(&regs), Verdict::Skip(ds::refusal::BLEND_DUAL_OTHER_TARGET_WRITTEN));
+        assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+    }
     // DEGAMMA_ENABLE beside a logic operation (AND 0x88): the UNORM attachment, an sRGB-encoding pixel stage (the fold form's `srgb` mask).
     // (The rig's device offers no logic operation: the draw stops at the device's feature check, after the form was asked for.)
     let (verdict, log, asked) = run(0, 0, 0xF, 0x88, true);
@@ -8599,10 +8635,13 @@ fn covcb_force_dst_alpha_through_the_draw_state() {
     assert_eq!(forced.colors[0].alpha, normal.colors[0].alpha, "an alpha equation without the destination term is the draw's own");
     // Blend off with the bit: the draw is the one without it.
     assert_eq!(run(rgba, 1 << 17, 0, 0xF, 0xCC).unwrap().colors[0], run(rgba, 0, 0, 0xF, 0xCC).unwrap().colors[0]);
-    // An alpha equation that adds the stored destination alpha (alpha ONE / ONE_MINUS_SRC_ALPHA / ADD, "over"): refused by name where alpha is
-    // written, the draw's own where it is not written.
+    // An alpha equation that adds the stored destination alpha (alpha ONE / ONE_MINUS_SRC_ALPHA / ADD, "over"): covcb2b2: served by the fold form
+    // where alpha is written (the alpha equation becomes ONE, ZERO, ADD on the folded alpha; the colour factor that read the source alpha reads
+    // the second source, `AlphaFold::carry`), the draw's own where it is not written.
     let over = (1 << 30) | (1 << 29) | 1 | (5 << 8) | (1 << 16) | (5 << 24);
-    assert_eq!(run(rgba, 1 << 17, over, 0xF, 0xCC).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
+    let carried = run(rgba, 1 << 17, over, 0xF, 0xCC).unwrap();
+    assert_eq!((carried.colors[0].color.0, carried.colors[0].color.1), (B::ONE, B::ONE_MINUS_SRC1_ALPHA));
+    assert_eq!(carried.colors[0].alpha, (B::ONE, B::ZERO, vk::BlendOp::ADD));
     assert!(run(rgba, 0, over, 0xF, 0xCC).is_ok());
     let no_alpha_written = run(rgba, 1 << 17, over, 0x7, 0xCC).unwrap();
     assert_eq!(no_alpha_written.colors[0].alpha, run(rgba, 0, over, 0x7, 0xCC).unwrap().colors[0].alpha);
@@ -8616,10 +8655,10 @@ fn covcb_force_dst_alpha_through_the_draw_state() {
     assert_eq!(float_sat.colors[0].color.0, B::ONE);
     let folded = run(rgba, 1 << 17, saturate, 0xF, 0xCC).unwrap();
     assert_eq!((folded.colors[0].color.0, folded.colors[0].alpha), (B::ZERO, (B::ONE, B::ZERO, vk::BlendOp::ADD)));
-    // A logic operation (ROP3 AND 0x88) on a slot with the bit: refused by name; DISABLE_ROP3 (bit 31 of the blend word) keeps the slot out of it; the
-    // bit clear is the logic draw it was.
+    // A logic operation (ROP3 AND 0x88) on a slot with the bit: covcb2b2: taken (the alpha of a bit-set format is not data, `forced_dst_alpha_logic`);
+    // DISABLE_ROP3 (bit 31 of the blend word) keeps the slot out of it; the bit clear is the logic draw it was.
     assert!(run(rgba, 0, 0, 0xF, 0x88).is_ok());
-    assert_eq!(run(rgba, 1 << 17, 0, 0xF, 0x88).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
+    assert!(run(rgba, 1 << 17, 0, 0xF, 0x88).is_ok());
     assert!(run(rgba, 1 << 17, 1 << 31, 0xF, 0x88).is_ok());
     // covcb2b: an op that reads no destination (COPY_INVERTED 0x33), alpha not written, or no A in the format: the bit changes nothing.
     assert!(run(rgba, 1 << 17, 0, 0xF, 0x33).is_ok());

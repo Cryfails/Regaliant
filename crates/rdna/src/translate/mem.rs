@@ -6842,7 +6842,7 @@ pub fn exports_no_write(insts: &[Inst]) -> bool {
 /// (`constant + slope * A`): ADD A * fs + fd, SUBTRACT A * fs - fd, REVERSE_SUBTRACT fd - A * fs, MIN min(A, 1), MAX max(A, 1) (Vulkan,
 /// Framebuffer, Blending, the blend operations with the destination alpha 1), PASS A. `rgb_saturate`: R, G and B (clamped like A) are multiplied
 /// by min(A, 0), the SRC_ALPHA_SATURATE factor min(A, 1 - A_d) with A_d = 1. Cost: at most a dozen scalar operations per fold export.
-fn fold_alpha<H: EmissionHook>(tr: &mut T<'_, H>, fold: super::AlphaFold, slot: u32, cs: &mut [Word]) -> R<()> {
+fn fold_alpha<H: EmissionHook>(tr: &mut T<'_, H>, fold: super::AlphaFold, slot: u32, cs: &mut [Word]) -> R<Option<Word>> {
     use super::FoldOp;
     let f = tr.t.f32;
     let bt = tr.t.bool_;
@@ -6865,7 +6865,7 @@ fn fold_alpha<H: EmissionHook>(tr: &mut T<'_, H>, fold: super::AlphaFold, slot: 
         }
     }
     if !fold.folds(slot) {
-        return Ok(());
+        return Ok(None);
     }
     let raw = cs[3];
     let a = if fold.clamp != 0 {
@@ -6901,6 +6901,8 @@ fn fold_alpha<H: EmissionHook>(tr: &mut T<'_, H>, fold: super::AlphaFold, slot: 
         let m = e(tr.b.f_mul(f, None, s, a))?;
         e(tr.b.f_add(f, None, c, m))
     };
+    // The alpha before the fold (clamped, a NaN 0, as the blender reads it) is the second source of a carry form (`AlphaFold::carry`).
+    let carried = fold.carry.then_some(a);
     cs[3] = match fold.op {
         FoldOp::Pass => raw,
         FoldOp::Min => tr.glsl2(f, GLOp::FMin, a, one)?,
@@ -6915,7 +6917,7 @@ fn fold_alpha<H: EmissionHook>(tr: &mut T<'_, H>, fold: super::AlphaFold, slot: 
             }
         }
     };
-    Ok(())
+    Ok(carried)
 }
 
 pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
@@ -7004,7 +7006,9 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             // The dual-source form (`mrt_dual`) declares outputs for slots 0 and 1 only: a later slot's export has no output (the draw
             // names a bound, written target of one as a refusal before it asks for the form).
             let dual = super::mrt_dual(&tr.spec.mrt);
-            let classes: &[u8] = if dual && tgt >= 2 { &[] } else { super::mrt_slot_classes(&mrt) };
+            // A carry form (`AlphaFold::carry`) is a dual-source layout whose second source is made here, so its slot 1 has no output of its own.
+            let carry = tr.spec.alpha_fold.is_some_and(|fold| fold.carry && fold.folds(0));
+            let classes: &[u8] = if dual && (tgt >= 2 || (carry && tgt >= 1)) { &[] } else { super::mrt_slot_classes(&mrt) };
             let multi = super::mrt_multi(&mrt);
             let base = if classes.is_empty() { 0 } else { tr.mrt_at[tgt as usize] };
             tr.mrt_mask |= 1 << tgt;
@@ -7046,8 +7050,9 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                     cs.push(if ty == tr.t.v4f { tr.f(0.0) } else if ty == tr.t.v4i { tr.i(0) } else { tr.u(0) });
                 }
                 // The alpha fold form (`Spec::alpha_fold`): the slot's float output carries the alpha the console's blender gives.
+                let mut carried = None;
                 if ty == tr.t.v4f && let Some(fold) = tr.spec.alpha_fold.filter(|fold| fold.folds(tgt) || fold.encodes(tgt)) {
-                    fold_alpha(tr, fold, tgt, &mut cs)?;
+                    carried = fold_alpha(tr, fold, tgt, &mut cs)?;
                 }
                 let mut v = e(tr.b.composite_construct(ty, None, cs))?;
                 if let Some(pv) = tr.probe_var {
@@ -7063,6 +7068,22 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                     };
                 }
                 tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
+                if let Some(a) = carried.filter(|_| dual && tgt == 0) {
+                    // The second source of slot 0 (Location 0, Index 1; the dual form's slot 1 output): the source alpha in every channel, which the
+                    // draw's SRC1_ALPHA and ONE_MINUS_SRC1_ALPHA colour factors read in place of the folded alpha of the first output.
+                    // `out_mrt` at slot 1 holds its variable (no other export of the form has an output there).
+                    let second = match tr.out_mrt.get(&1).copied() {
+                        Some((_, var)) => var,
+                        None => {
+                            let var = tr.output(tr.t.v4f, None, Some(base));
+                            tr.b.decorate(var, spirv::Decoration::Index, [Operand::LiteralBit32(1)]);
+                            tr.out_mrt.insert(1, (tr.t.v4f, var));
+                            var
+                        }
+                    };
+                    let both = e(tr.b.composite_construct(tr.t.v4f, None, [a, a, a, a]))?;
+                    tr.guarded(act, &mut |tr| ok(tr.b.store(second, both, None, [])))?;
+                }
             }
         }
         ExportTarget::Depth => mrtz(tr, ins, &vals, act)?,

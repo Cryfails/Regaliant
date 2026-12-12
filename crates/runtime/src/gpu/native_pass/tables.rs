@@ -321,6 +321,9 @@ pub(crate) fn force_dst_alpha_fold(
     let reads_source_colour = |f: B| matches!(f, B::SRC_COLOR | B::ONE_MINUS_SRC_COLOR);
     let mut out = e;
     let mut rgb_saturate = false;
+    // A colour factor of the game's own that reads the second source (its export 1, the dual-source form): the fold is of slot 0's first output and
+    // leaves the second one as the program wrote it.
+    let mut game_second = false;
     if !matches!(e.color_op, vk::BlendOp::MIN | vk::BlendOp::MAX) {
         let sub = |f: B| match f {
             B::DST_ALPHA => B::ONE,
@@ -346,13 +349,11 @@ pub(crate) fn force_dst_alpha_fold(
             rgb_saturate = true;
             out.src_color = B::ONE;
         }
-        if reads_second(out.src_color) || reads_second(out.dst_color) {
-            return no("FORCE_DST_ALPHA_1 fold beside a colour factor that reads the second source");
-        }
+        game_second = reads_second(out.src_color) || reads_second(out.dst_color);
     }
     let mut fold = AlphaFold {
         slot: 0, clamp, op: FoldOp::Pass,
-        src: FoldFactor { constant: 0, slope: 0 }, dst: FoldFactor { constant: 0, slope: 0 }, rgb_saturate, srgb: 0,
+        src: FoldFactor { constant: 0, slope: 0 }, dst: FoldFactor { constant: 0, slope: 0 }, rgb_saturate, srgb: 0, carry: false,
     };
     if alpha_written {
         // The alpha channel's factor value with A_d = 1, as constant + slope * A_s0 (`FoldFactor`).
@@ -385,9 +386,22 @@ pub(crate) fn force_dst_alpha_fold(
         out.src_alpha = B::ONE;
         out.dst_alpha = B::ZERO;
         out.alpha_op = vk::BlendOp::ADD;
-        // The colour factors read the alpha the pixel stage now exports.
+        // The colour factors read the source alpha, which the exported alpha no longer is: they read the second source instead, which the form
+        // fills with the alpha before the fold (`AlphaFold::carry`; Vulkan, Framebuffer, Blending: SRC1_ALPHA is the A of the second output,
+        // ONE_MINUS_SRC1_ALPHA one minus it, the same clamping for a normalized attachment as SRC_ALPHA). The draw is then the dual-source form
+        // of slot 0 (`draw::second_form`): another slot, another output Location or a device without dual-source blending is refused there.
         if !matches!(e.color_op, vk::BlendOp::MIN | vk::BlendOp::MAX) && (reads_source_alpha(out.src_color) || reads_source_alpha(out.dst_color)) {
-            return no("FORCE_DST_ALPHA_1 alpha fold beside a colour factor that reads the source alpha");
+            if game_second {
+                return no("FORCE_DST_ALPHA_1 alpha fold beside colour factors that read the source alpha and the second source: the one second source is the program's own");
+            }
+            for f in [&mut out.src_color, &mut out.dst_color] {
+                *f = match *f {
+                    B::SRC_ALPHA => B::SRC1_ALPHA,
+                    B::ONE_MINUS_SRC_ALPHA => B::ONE_MINUS_SRC1_ALPHA,
+                    other => other,
+                };
+            }
+            fold.carry = true;
         }
     }
     Ok((out, Some(fold)))
@@ -1264,9 +1278,11 @@ mod tests {
                         let alpha_fold = written;
                         let cause = (colour_blend && dc == B::SRC_ALPHA_SATURATE)
                             || (rgb_saturate && matches!(dc, B::SRC_COLOR | B::ONE_MINUS_SRC_COLOR))
-                            || (colour_blend && (second(sc) || second(dc)))
-                            || (alpha_fold && !matches!(e.alpha_op, O::MIN | O::MAX) && (second(e.src_alpha) || second(e.dst_alpha)))
-                            || (alpha_fold && colour_blend && (source_alpha(if rgb_saturate { B::ONE } else { sc }) || source_alpha(dc)));
+                            || (alpha_fold && !matches!(e.alpha_op, O::MIN | O::MAX) && (second(e.src_alpha) || second(e.dst_alpha)));
+                        // A colour factor that reads the source alpha beside an alpha fold reads the second source, the alpha before the fold.
+                        let carries = alpha_fold && colour_blend && (source_alpha(if rgb_saturate { B::ONE } else { sc }) || source_alpha(dc));
+                        // The one second source cannot be both the program's own and the carried alpha.
+                        let cause = cause || (carries && (second(sc) || second(dc)));
                         let Ok((out, fold)) = got else {
                             assert!(cause, "{format:?} {e:?} written {written}: refused with no cause");
                             refused += 1;
@@ -1277,6 +1293,11 @@ mod tests {
                         folded += 1;
                         assert_eq!((fold.rgb_saturate, fold.clamp), (rgb_saturate, if unit { 1 } else if float { 0 } else { 2 }), "{format:?} {e:?}");
                         assert_eq!(fold.op == FoldOp::Pass, !written, "the alpha is folded exactly where it is written");
+                        assert_eq!(fold.carry, carries, "{format:?} {e:?} written {written}: the second source is carried exactly where a colour factor reads the source alpha");
+                        if carries {
+                            assert!(!source_alpha(out.src_color) || out.src_color == B::SRC_ALPHA_SATURATE);
+                            assert!(!matches!(out.src_color, B::SRC_ALPHA | B::ONE_MINUS_SRC_ALPHA) && !matches!(out.dst_color, B::SRC_ALPHA | B::ONE_MINUS_SRC_ALPHA));
+                        }
                         ops_seen.insert(format!("{:?}", fold.op));
                         if written {
                             assert_eq!((out.src_alpha, out.dst_alpha, out.alpha_op), (B::ONE, B::ZERO, O::ADD), "the folded alpha is stored unchanged");
@@ -1289,11 +1310,12 @@ mod tests {
                                 if k(constants[3]) != cc { continue; }
                                 for stored_a in [0.0, 0.3, 1.0] {
                                     let s = [s_a, 0.8 - s_a * 0.5, 0.5, s_a];
-                                    let s1 = [0.3, 0.9, 0.1, 0.2];
                                     let c = [cc, 1.0 - cc, 0.25, cc];
                                     let clampit = |v: f64| clamp.map_or(v, |(lo, hi)| v.clamp(lo, hi));
                                     // Vulkan clamps the source, the destination and the blend factors' inputs, and the result, for a normalized attachment.
                                     let (s_c, c_c) = (s.map(clampit), c.map(clampit));
+                                    // The second source: the program's own (unused by a case that reads none) or, in a carry form, the source alpha.
+                                    let s1 = if fold.carry { [s_c[3]; 4] } else { [0.3, 0.9, 0.1, 0.2] };
                                     let d_true = [0.4, 0.2, 0.7, stored_a];
                                     let d_seen = [0.4, 0.2, 0.7, 1.0];
                                     let exported = fold_export(&fold, s);
@@ -1320,14 +1342,18 @@ mod tests {
             assert!(ops_seen.contains(op), "{op} never folded");
         }
         // The hand cases: a format with no A component and the bit clear are the caller's (`force_dst_alpha_one`); "over" alpha (ONE, ONE_MINUS_SRC_ALPHA)
-        // folds to the constant 1 beside a colour equation that reads no source alpha, and is refused beside one that reads it.
+        // folds to the constant 1 beside a colour equation that reads no source alpha, and beside one that reads it (the common "over") the colour
+        // factors read the second source, which carries the source alpha.
         let over_alpha = BlendEquation { src_color: B::ONE, dst_color: B::ONE, color_op: O::ADD, src_alpha: B::ONE, dst_alpha: B::ONE_MINUS_SRC_ALPHA, alpha_op: O::ADD };
         let (out, fold) = force_dst_alpha_fold(over_alpha, F::R8G8B8A8_UNORM, true, [0; 4]).unwrap();
         assert_eq!((out.src_alpha, out.dst_alpha, out.alpha_op), (B::ONE, B::ZERO, O::ADD));
         let fold = fold.unwrap();
         assert_eq!(fold_export(&fold, [0.1, 0.2, 0.3, 0.4])[3], 0.4 * 1.0 + (1.0 - 0.4));
         let over = BlendEquation { src_color: B::SRC_ALPHA, dst_color: B::ONE_MINUS_SRC_ALPHA, ..over_alpha };
-        assert!(force_dst_alpha_fold(over, F::R8G8B8A8_UNORM, true, [0; 4]).is_err());
-        assert!(force_dst_alpha_fold(over, F::R8G8B8A8_UNORM, false, [0; 4]).is_ok());
+        let (out, fold) = force_dst_alpha_fold(over, F::R8G8B8A8_UNORM, true, [0; 4]).unwrap();
+        assert_eq!((out.src_color, out.dst_color), (B::SRC1_ALPHA, B::ONE_MINUS_SRC1_ALPHA));
+        assert!(fold.unwrap().carry);
+        let (out, fold) = force_dst_alpha_fold(over, F::R8G8B8A8_UNORM, false, [0; 4]).unwrap();
+        assert_eq!((out.src_color, out.dst_color, fold), (B::SRC_ALPHA, B::ONE_MINUS_SRC_ALPHA, None), "an alpha that is not written is the exact rule's");
     }
 }

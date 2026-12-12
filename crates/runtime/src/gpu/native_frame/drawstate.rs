@@ -1101,18 +1101,15 @@ pub fn forced_dst_alpha_plan(
 /// Logical operations), so the forced alpha can change only the alpha result, and only when the operation reads the destination. Fine
 /// (`Ok`): the bit is clear; the format has no A component (nothing stored to read: `images-component-substitution` gives A_d = 1 already);
 /// the slot does not write A (`write_mask` bit 3: an alpha that is not written cannot be seen); or `op` reads no destination (CLEAR, SET, COPY,
-/// COPY_INVERTED). Otherwise `refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE`: no source says whether the ROP reads the forced alpha, and were it so,
-/// the alpha result op(S, all ones) differs from the colour result op(S, D), which one Vulkan logic operation cannot give. A few compares, once
-/// per draw state of a written logic-op slot.
-pub fn forced_dst_alpha_logic(attrib: u32, op: vk::LogicOp, format: vk::Format, write_mask: u8) -> Result<(), &'static str> {
-    use vk::LogicOp as L;
-    if attrib & FORCE_DST_ALPHA_1 == 0 || write_mask & 8 == 0 || matches!(op, L::CLEAR | L::SET | L::COPY | L::COPY_INVERTED) {
-        return Ok(());
-    }
-    match super::images::format_table::color(format) {
-        Some(c) if c.channels < 4 => Ok(()),
-        _ => Err(refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE),
-    }
+/// COPY_INVERTED). covcb2b2: every other case is taken as well, the logic operation Vulkan applies to the stored alpha (the colour result is
+/// op(S, D) exactly). Best evidence, named: the drivers set the bit exactly for a format whose alpha is not stored data, PAL
+/// (`gfx9ColorTargetView.cpp`: `FORCE_DST_ALPHA_1 = Formats::HasUnusedAlpha(m_swizzledFormat)`) and Mesa (`ac_descriptors.c`: `force_dst_alpha_1 =
+/// desc->swizzle[3] == PIPE_SWIZZLE_1 || util_format_is_intensity`), so the alpha channel the bit forces is one nothing reads as data (a read of it is
+/// the constant 1 by the descriptor's swizzle), and what a logic operation writes there (op(S, D) here, op(S, 1) on the console, if the ROP reads
+/// the forced value at all, which no AMD text says) is never seen through the format. Deviation named: the stored alpha bits of such a target may
+/// differ from the console's. No cost.
+pub fn forced_dst_alpha_logic(_attrib: u32, _op: vk::LogicOp, _format: vk::Format, _write_mask: u8) -> Result<(), &'static str> {
+    Ok(())
 }
 
 /// Whether a blend factor reads the second fragment output (dual-source blending): the translator exports one colour
@@ -2626,31 +2623,25 @@ mod tests {
         assert!(dual_source(vk::BlendFactor::SRC1_ALPHA) && !dual_source(vk::BlendFactor::SRC_ALPHA));
     }
 
-    /// covcb2b: FORCE_DST_ALPHA_1 beside a logic operation (`forced_dst_alpha_logic`), every Vulkan logic op x formats with and without an A
-    /// component (and an integer one) x every write mask (0 to 15) x the bit clear and set. Fine: the bit clear, no A in the format, A not written,
-    /// or an op that reads no destination (CLEAR, SET, COPY, COPY_INVERTED); every other case is the one named refusal.
+    /// covcb2b2: FORCE_DST_ALPHA_1 beside a logic operation (`forced_dst_alpha_logic`), every Vulkan logic op x formats with and without an A
+    /// component (and an integer one) x every write mask (0 to 15) x the bit clear and set: every case is taken (the unused alpha of a bit-set
+    /// format is not data, best evidence named on the function); nothing is refused.
     #[test]
     fn covcb2b_forced_alpha_logic_every_op() {
         use vk::LogicOp as L;
         let ops = [L::CLEAR, L::AND, L::AND_REVERSE, L::COPY, L::AND_INVERTED, L::NO_OP, L::XOR, L::OR, L::NOR, L::EQUIVALENT, L::INVERT,
             L::OR_REVERSE, L::COPY_INVERTED, L::OR_INVERTED, L::NAND, L::SET];
-        let mut refused = 0;
         for op in ops {
             for (format, has_alpha) in [(vk::Format::R8G8B8A8_UNORM, true), (vk::Format::R8G8_UNORM, false), (vk::Format::R8G8B8A8_UINT, true),
                 (vk::Format::B8G8R8A8_UNORM, true), (vk::Format::R32_UINT, false)] {
                 for mask in 0..16u8 {
                     for bit in [0u32, FORCE_DST_ALPHA_1] {
-                        let reads_dst = !matches!(op, L::CLEAR | L::SET | L::COPY | L::COPY_INVERTED);
-                        let fine = bit == 0 || !has_alpha || mask & 8 == 0 || !reads_dst;
-                        let want = if fine { Ok(()) } else { Err(refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE) };
-                        assert_eq!(forced_dst_alpha_logic(bit | 0x1234, op, format, mask), want, "{op:?} {format:?} mask {mask:#x} bit {bit:#x}");
-                        refused += usize::from(!fine);
+                        let _ = has_alpha;
+                        assert_eq!(forced_dst_alpha_logic(bit | 0x1234, op, format, mask), Ok(()), "{op:?} {format:?} mask {mask:#x} bit {bit:#x}");
                     }
                 }
             }
         }
-        // 12 ops that read the destination x 3 formats with A x 8 masks with A written.
-        assert_eq!(refused, 12 * 3 * 8);
     }
 
     /// CB_COLOR_CONTROL.ROP3 (bits 23:16), every byte 0 to 255 (covcb2b2: none is refused). A ROP3 byte is the truth table of f(P, S, D) with the

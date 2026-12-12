@@ -400,6 +400,11 @@ pub struct AlphaFold {
     /// written: the UNORM attachment of a draw whose CB_COLOR_CONTROL.DEGAMMA_ENABLE treats it as sRGB beside a logic operation (Vulkan applies no
     /// logic operation to an sRGB attachment; the console converts the colour to sRGB before the ROP). Independent of `slot` and `op`.
     pub srgb: u8,
+    /// The draw's colour factors that read the source alpha read the SECOND source instead (`SRC1_ALPHA`, `ONE_MINUS_SRC1_ALPHA`) and this form writes
+    /// the alpha it exports before the fold (clamped like `A` for a normalized attachment) as the second source (Index 1) of slot 0, because the
+    /// exported alpha of the slot is the folded one. Needs `slot` 0 folded and no other colour output (Vulkan, interfaces: with the second source
+    /// in use every output Location stays below maxFragmentDualSrcAttachments): the spec's slot 1 is then [`MRT_SRC1`] with no export of its own.
+    pub carry: bool,
 }
 
 impl AlphaFold {
@@ -419,7 +424,7 @@ impl AlphaFold {
     }
 
     /// The form's words (`Spec::to_words`): `x<slot>.<flags>.<op>.<src.constant>.<src.slope>.<dst.constant>.<dst.slope>.<srgb>` in hex, flags bits 0
-    /// and 1 the clamp, bit 2 rgb_saturate, op 0 to 5 in the order of [`FoldOp`].
+    /// and 1 the clamp, bit 2 rgb_saturate, bit 3 carry, op 0 to 5 in the order of [`FoldOp`].
     pub fn words(&self) -> String {
         let op = match self.op {
             FoldOp::Pass => 0,
@@ -429,13 +434,13 @@ impl AlphaFold {
             FoldOp::Min => 4,
             FoldOp::Max => 5,
         };
-        format!("x{:x}.{:x}.{op:x}.{:x}.{:x}.{:x}.{:x}.{:x}", self.slot, self.clamp | u8::from(self.rgb_saturate) << 2, self.src.constant, self.src.slope, self.dst.constant, self.dst.slope, self.srgb)
+        format!("x{:x}.{:x}.{op:x}.{:x}.{:x}.{:x}.{:x}.{:x}", self.slot, self.clamp | u8::from(self.rgb_saturate) << 2 | u8::from(self.carry) << 3, self.src.constant, self.src.slope, self.dst.constant, self.dst.slope, self.srgb)
     }
 
     /// The fold of `words` (the token `x...` of `Spec::to_words`), None if it is not one.
     pub fn from_words(w: &str) -> Option<AlphaFold> {
         let n = w.strip_prefix('x')?.split('.').map(|v| u32::from_str_radix(v, 16).ok()).collect::<Option<Vec<u32>>>()?;
-        if n.len() != 8 || n[0] > 7 || n[1] > 6 || n[1] & 3 == 3 || n[7] > 0xFF {
+        if n.len() != 8 || n[0] > 7 || n[1] > 14 || n[1] & 3 == 3 || n[7] > 0xFF {
             return None;
         }
         let op = match n[2] {
@@ -447,7 +452,7 @@ impl AlphaFold {
             5 => FoldOp::Max,
             _ => return None,
         };
-        Some(AlphaFold { slot: n[0] as u8, clamp: (n[1] & 3) as u8, op, src: FoldFactor { constant: n[3], slope: n[4] }, dst: FoldFactor { constant: n[5], slope: n[6] }, rgb_saturate: n[1] & 4 != 0, srgb: n[7] as u8 })
+        Some(AlphaFold { slot: n[0] as u8, clamp: (n[1] & 3) as u8, op, src: FoldFactor { constant: n[3], slope: n[4] }, dst: FoldFactor { constant: n[5], slope: n[6] }, rgb_saturate: n[1] & 4 != 0, srgb: n[7] as u8, carry: n[1] & 8 != 0 })
     }
 }
 
@@ -11159,6 +11164,12 @@ mod tests {
     /// own SPIR-V by evaluating its scalar float operations (constants, bitcasts, register variables, multiplies, adds, subtracts, selects,
     /// ordered equality, GLSL FMin and FMax and the output vector's construction), as the lane that runs it sees it.
     fn fold_export_of(fold: Option<AlphaFold>, rgba: [f32; 4]) -> [f32; 4] {
+        fold_outputs(fold, rgba, false).into_iter().find(|&(index, _)| index == 0).expect("an output at Index 0").1
+    }
+
+    /// Every colour output the stage stores, as (its Index decoration, its value): the fold form of `fold_export_of`, with slot 1 marked as the second
+    /// source (`MRT_SRC1`) when `dual` (a carry form).
+    fn fold_outputs(fold: Option<AlphaFold>, rgba: [f32; 4], dual: bool) -> Vec<(u32, [f32; 4])> {
         use rspirv::dr::Operand as O;
         use rspirv::spirv::Op;
         use std::collections::HashMap;
@@ -11173,6 +11184,9 @@ mod tests {
         let mut spec = ps_spec(&[]);
         spec.known_active = true;
         spec.mrt[0] = MrtSpec { export_format: 9, class: 0 };
+        if dual {
+            spec.mrt[1] = MrtSpec { export_format: 9, class: MRT_SRC1 };
+        }
         spec.alpha_fold = fold;
         let out = translate(&code, &plan, &spec).unwrap();
         let m = rspirv::dr::load_words(&out.spirv).expect("a module");
@@ -11189,7 +11203,7 @@ mod tests {
         let mut val: HashMap<Word, Val> = HashMap::new();
         let mut ptr: HashMap<Word, (Word, Vec<u32>)> = HashMap::new();
         let mut mem: HashMap<(Word, Vec<u32>), Val> = HashMap::new();
-        let mut stored_to_output: Option<Val> = None;
+        let mut stored: Vec<(Word, Val)> = Vec::new();
         let outputs: Vec<Word> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Variable && matches!(i.operands.first(), Some(O::StorageClass(spirv::StorageClass::Output)))).filter_map(|i| i.result_id).collect();
         let body = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter());
         for ins in m.types_global_values.iter().chain(body) {
@@ -11203,7 +11217,7 @@ mod tests {
                     if let (Some(k), Some(v)) = (ptr.get(&target), val.get(&id(&ins.operands[1]))) {
                         mem.insert(k.clone(), v.clone());
                         if outputs.contains(&k.0) {
-                            stored_to_output = Some(v.clone());
+                            stored.push((k.0, v.clone()));
                         }
                     }
                 }
@@ -11256,9 +11270,18 @@ mod tests {
                 val.insert(r, v);
             }
         }
-        let Some(Val::V(v)) = stored_to_output else { panic!("no colour output stored") };
-        assert_eq!(v.len(), 4);
-        [f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2]), f32::from_bits(v[3])]
+        assert!(!stored.is_empty(), "no colour output stored");
+        let index_of = |var: Word| {
+            m.annotations.iter().find_map(|a| match (a.class.opcode, a.operands.as_slice()) {
+                (Op::Decorate, [O::IdRef(t), O::Decoration(spirv::Decoration::Index), O::LiteralBit32(i)]) if *t == var => Some(*i),
+                _ => None,
+            }).unwrap_or(0)
+        };
+        stored.into_iter().map(|(var, v)| {
+            let Val::V(v) = v else { panic!("a colour output is a vector") };
+            assert_eq!(v.len(), 4);
+            (index_of(var), [f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2]), f32::from_bits(v[3])])
+        }).collect()
     }
 
     /// covcb2b2: the alpha fold form (`Spec::alpha_fold`) of a pixel stage: with no fold the export is the program's colour; with a fold of each
@@ -11271,7 +11294,7 @@ mod tests {
         let zero = FoldFactor { constant: 0, slope: 0 };
         let src_a = FoldFactor { constant: 0, slope: 1f32.to_bits() };
         let inv_src_a = FoldFactor { constant: 1f32.to_bits(), slope: (-1f32).to_bits() };
-        let fold = |clamp, op, src, dst, rgb_saturate| Some(AlphaFold { slot: 0, clamp, op, src, dst, rgb_saturate, srgb: 0 });
+        let fold = |clamp, op, src, dst, rgb_saturate| Some(AlphaFold { slot: 0, clamp, op, src, dst, rgb_saturate, srgb: 0, carry: false });
         let rgba = [0.25, 0.5, 0.75, 0.4];
         // No fold: the program's colour, exactly.
         assert_eq!(fold_export_of(None, rgba), rgba);
@@ -11299,7 +11322,7 @@ mod tests {
             let c = c.clamp(0.0, 1.0);
             if c <= 0.0031308 { c * 12.92 } else { c.powf(1.0 / 2.4) * 1.055 - 0.055 }
         };
-        let enc = Some(AlphaFold { slot: 0, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb: 1 });
+        let enc = Some(AlphaFold { slot: 0, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb: 1, carry: false });
         for c in [[0.0f32, 0.002, 0.0031308, 0.5], [0.25, 0.75, 1.0, 0.3], [1.5, -0.25, 0.04, 1.0]] {
             let got = fold_export_of(enc, c);
             for k in 0..3 {
@@ -11309,6 +11332,26 @@ mod tests {
             // Another slot's mask does not encode slot 0.
             assert_eq!(fold_export_of(enc.map(|f| AlphaFold { srgb: 2, ..f }), c), c);
         }
+        // A carry form (`AlphaFold::carry`, the dual-source layout): the first output is the folded colour, the second (Index 1) the source alpha in every
+        // channel (clamped like the fold's A, a NaN 0), and no output exists but those two; without `carry` there is one output and its words differ.
+        let carry = |clamp, op, src, dst, rgb_saturate| Some(AlphaFold { carry: true, ..fold(clamp, op, src, dst, rgb_saturate).unwrap() });
+        for a in [0.0f32, 0.4, 1.0, 1.5, -0.5, f32::NAN] {
+            let c = [0.25, 0.5, 0.75, a];
+            let unit = if a.is_nan() { 0.0 } else { a.clamp(0.0, 1.0) };
+            let outs = fold_outputs(carry(1, FoldOp::Add, one, inv_src_a, false), c, true);
+            assert_eq!(outs.len(), 2, "{outs:?}");
+            let first = outs.iter().find(|o| o.0 == 0).unwrap().1;
+            let second = outs.iter().find(|o| o.0 == 1).unwrap().1;
+            assert_eq!(first[3], unit * 1.0 + (1.0 + -1.0 * unit));
+            assert_eq!(second, [unit; 4]);
+            let floating = fold_outputs(carry(0, FoldOp::Min, zero, zero, false), [0.25, 0.5, 0.75, a], true);
+            if !a.is_nan() {
+                assert_eq!(floating.iter().find(|o| o.0 == 1).unwrap().1, [a; 4]);
+            }
+        }
+        // No carry: one output, as before (must change nothing).
+        assert_eq!(fold_outputs(fold(1, FoldOp::Add, one, inv_src_a, false), rgba, true).len(), 1);
+        assert_eq!(fold_outputs(fold(1, FoldOp::Add, one, inv_src_a, false), rgba, false).len(), 1);
         // A NaN alpha is 0 in a normalized attachment.
         assert_eq!(fold_export_of(fold(1, FoldOp::Add, one, zero, false), [0.0, 0.0, 0.0, f32::NAN])[3], 0.0 * 1.0 + 0.0);
         // The words round-trip, and a stored form's words and hash are as they were (no token, no extra hash).
@@ -11321,7 +11364,7 @@ mod tests {
             spec.hash(&mut h);
             h.finish()
         };
-        for f in [fold(1, FoldOp::Add, one, inv_src_a, false), fold(0, FoldOp::Min, zero, zero, true), fold(2, FoldOp::ReverseSubtract, src_a, one, false), fold(0, FoldOp::Pass, zero, zero, true)] {
+        for f in [carry(1, FoldOp::Add, one, inv_src_a, false), fold(1, FoldOp::Add, one, inv_src_a, false), fold(0, FoldOp::Min, zero, zero, true), fold(2, FoldOp::ReverseSubtract, src_a, one, false), fold(0, FoldOp::Pass, zero, zero, true)] {
             spec.alpha_fold = f;
             let words = spec.to_words();
             assert_eq!(Spec::from_words(&words).unwrap(), spec, "{words}");

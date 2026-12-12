@@ -919,9 +919,13 @@ fn fold_need(regs: &Regs, tgt: &Targets, state: &EmitState, sel: ColorSelect) ->
         }
         let Ok(equation) = tables::blend_equation(targets::ctx(regs, 0x28780 + 4 * i as u32)) else { continue };
         let (_, fold) = super::drawstate::forced_dst_alpha_plan(equation, target.format, attrib, sel.mask(i), blend_constants(regs), i)?;
-        if fold.is_some() {
+        if let Some(f) = fold {
             if found.is_some() {
                 return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
+            }
+            // A carry fold (the second source of the first slot, `AlphaFold::carry`): Vulkan's second input is the blend unit of Location 0 only.
+            if f.carry && i != 0 {
+                return Err(super::drawstate::refusal::BLEND_DUAL_NOT_TARGET0);
             }
             found = fold;
         }
@@ -930,7 +934,7 @@ fn fold_need(regs: &Regs, tgt: &Targets, state: &EmitState, sel: ColorSelect) ->
     Ok(match (found, srgb) {
         (None, 0) => None,
         (Some(fold), srgb) => Some(AlphaFold { srgb, ..fold }),
-        (None, srgb) => Some(AlphaFold { slot: 0, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb }),
+        (None, srgb) => Some(AlphaFold { slot: 0, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb, carry: false }),
     })
 }
 
@@ -7644,18 +7648,31 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         regs: &Regs, tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
         let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
-        let need = form_need(p, tgt, state, sel)?;
+        let fold = fold_need(regs, tgt, state, sel)?;
+        // A carry fold's draw reads the second source because the fold form fills it (`AlphaFold::carry`), not because the program exports one:
+        // the program's own stored-form need is not asked (its factors are the form's), and the form is the dual-source layout of slot 0.
+        let carry = fold.is_some_and(|f| f.carry);
+        let need = if carry { None } else { form_need(p, tgt, state, sel)? };
         #[cfg(feature = "form-probe")]
         let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
-        let fold = fold_need(regs, tgt, state, sel)?;
+        if carry {
+            // No other output Location may be written (VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239), and the device must offer the second source.
+            for slot in 1..tgt.color_count() {
+                if tgt.colors[slot].is_some() && p.mrt_mask >> slot & 1 != 0 && sel.mask(slot) != 0 {
+                    return Err(super::drawstate::refusal::BLEND_DUAL_OTHER_TARGET_WRITTEN);
+                }
+            }
+            self.dev.dual_source_ok()?;
+        }
         let (mut classes, dual) = match (need, fold) {
             (None, None) => return Ok(None),
             (need, _) => need.unwrap_or((0, false)),
         };
         if let Some(f) = fold {
             // The fold form writes each folded slot as the float output it blends (an untyped export the stored form writes in three classes
-            // is typed float), needs the program to export the slot, and is not the dual-source form.
-            if dual || f.slots() & !(p.mrt_mask as u8) != 0 {
+            // is typed float) and needs the program to export the slot. Beside the program's own second source (the dual-source form) only slot 0 is
+            // folded: slot 1 is the second source, which the fold leaves as the program wrote it.
+            if f.slots() & !(p.mrt_mask as u8) != 0 || (dual && f.slots() & !1 != 0) {
                 return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
             }
             for slot in (0..8usize).filter(|&slot| f.slots() >> slot & 1 != 0 && p.mrt_split >> slot & 1 != 0) {

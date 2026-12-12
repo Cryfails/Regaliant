@@ -74,11 +74,11 @@ pub fn first_lanes(n: u32, wave64: bool) -> (u32, u32) {
 /// Whether the module may be built in the early-exit form (see the module documentation): no instruction of the program needs another
 /// invocation of the group (no workgroup barrier, LDS access, lane read or lane-layout instruction, cross-lane operation or mask read as a value) and
 /// the translation uses no subgroup operation of its own for it (no lockstep, wave-mask or subgroup-wave mode, no wave-aggregated append, vote,
-/// election or atomic-result read, no refusal ring, no probe). Vulkan (SPIR-V `OpControlBarrier`): a barrier must be executed by all
+/// election or atomic-result read, no probe; the refusal ring's one function is an atomic compare-exchange, no subgroup operation). Vulkan (SPIR-V `OpControlBarrier`): a barrier must be executed by all
 /// invocations of the workgroup, which is why an invocation may leave early only where the module has none; the output is checked again at the end
 /// of the build (`convergent_ops`).
-pub(super) fn early_exit_ok<H: EmissionHook>(tr: &T<'_, H>, code: &[Inst], ring_writes: bool) -> bool {
-    if tr.lockstep || tr.wave_masks || tr.sg_waves || ring_writes || tr.spec.probe.is_some() || tr.spec.lane_votes || tr.spec.batched {
+pub(super) fn early_exit_ok<H: EmissionHook>(tr: &T<'_, H>, code: &[Inst]) -> bool {
+    if tr.lockstep || tr.wave_masks || tr.sg_waves || tr.spec.probe.is_some() || tr.spec.lane_votes || tr.spec.batched {
         return false;
     }
     if !tr.sg.leaders.is_empty() || !tr.elections.is_empty() || !tr.own_lane_reads.is_empty() {
@@ -98,7 +98,15 @@ pub(super) fn early_exit_ok<H: EmissionHook>(tr: &T<'_, H>, code: &[Inst], ring_
             || name.starts_with("v_permlane")
             || name.starts_with("v_readlane_")
             || name.starts_with("v_readfirstlane_")
+            || implicit_derivative(i, name)
     })
+}
+
+/// An image sample whose level comes from the derivatives of the neighbouring invocations (implicit LOD: no explicit level `_l`, `_lz` or gradients
+/// `_d` in its name; `image_get_lod` likewise): Vulkan defines those derivatives only while the neighbours of the derivative group execute it too, so an
+/// invocation that left early would change a valid one's result.
+fn implicit_derivative(i: &Inst, name: &str) -> bool {
+    i.enc == Enc::Mimg && (name.starts_with("image_sample") && !name.contains("_l") && !name.contains("_d") || name == "image_get_lod")
 }
 
 /// Whether a module's words hold an operation that needs the other invocations of the workgroup or subgroup: `OpControlBarrier` (224), the

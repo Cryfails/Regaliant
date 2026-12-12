@@ -5678,7 +5678,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         && spec.bindless
         && !spec.batched
         && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 1;
-    tr.cs_early_exit = tr.cs_partial_on && partial_tail::early_exit_ok(&tr, code, ring_writes);
+    tr.cs_early_exit = tr.cs_partial_on && partial_tail::early_exit_ok(&tr, code);
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
         tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0 && (!tr.cs_partial_on || tr.cs_early_exit));
     }

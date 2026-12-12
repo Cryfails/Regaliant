@@ -2898,4 +2898,39 @@ mod tests {
         assert!(table_entry_fits(Some(ResSpec::Image { dim: ImageDim::Cube, class: NumClass::Any, depth: false }), &entry(11)));
         assert!(table_entry_fits(None, &entry(9)));
     }
+
+    /// A survey of a partial last group (covcomp3, `Regs::tail` on the reader's canonical registers) names a stored program made without the
+    /// partial-group word, as the dispatch does; a program with the word, a whole launch and a program of one thread are not named.
+    #[test]
+    fn a_survey_of_a_partial_last_group_names_a_program_made_without_the_word() {
+        use crate::gpu::native_frame::regs::PartialTail;
+        let program = |masked: bool, local: [u32; 3]| CsProgram {
+            object: ComputeObject {
+                shader: Default::default(), set_layout: Default::default(), pipeline_layout: Default::default(), push: true, sgpr_pc: false,
+                bindless: false, addresses: false, lod_stats: false, local_size: local,
+            },
+            bindings: Vec::new(),
+            rsrc2: 0,
+            rsrc1: 0,
+            vgprs: Ok(rdna::vgprs::Extent { fixed: 0, relative: false }),
+            uses: Ok(Default::default()),
+            denorm32_left: false,
+            partial_tail: masked,
+        };
+        let named = |tail: PartialTail, prog: &CsProgram| {
+            let mut regs = Regs::new();
+            regs.tail = tail;
+            let mut out = Vec::new();
+            observe_register_fields(&regs, Some(prog), 0, &mut out);
+            out.iter().any(|r| r.name == refusal::PARTIAL_TAIL_MODULE_UNMASKED)
+        };
+        let counts = PartialTail { counts: [3, 0, 0], ..Default::default() };
+        let device = PartialTail { indirect_dims: true, ..Default::default() };
+        for tail in [counts, device] {
+            assert!(named(tail, &program(false, [8, 4, 2])), "{tail:?}");
+            assert!(!named(tail, &program(true, [8, 4, 2])), "{tail:?}");
+            assert!(!named(tail, &program(false, [1, 1, 1])), "{tail:?}: a group of one thread has no partial group");
+        }
+        assert!(!named(PartialTail::default(), &program(false, [8, 4, 2])), "a launch of whole groups takes any program");
+    }
 }

@@ -3352,8 +3352,9 @@ pub(super) mod seam_consumer {
         let jobs: Vec<_> = t.gpu.lock().resolved.iter().flatten().filter_map(|j| j.args.clone().map(|a| (a, j.block))).collect();
         let flags: Vec<u32> = jobs.iter().map(|(a, _)| a.flags).collect();
         assert_eq!(flags, vec![0, rdna::kernels::ARGS_THREAD_DIMS | rdna::kernels::ARGS_TAIL_WORD]);
-        let (second, block) = &jobs[1];
-        assert_eq!(second.tail_dst, 0x4_0000_0000 + block.0.as_raw() + block.1 + 4 * u64::from(rdna::translate::ring::CS_TAIL_DWORD), "the dword of the command's own SGPR block");
+        let (second, _) = &jobs[1];
+        // (The fake uploads the second command's block to buffer 50 at 0x200: the dword is `CS_TAIL_DWORD` of that block, by device address.)
+        assert_eq!(second.tail_dst, 0x4_0000_0000 + 50 + 0x200 + 4 * u64::from(rdna::translate::ring::CS_TAIL_DWORD), "the dword of the command's own SGPR block");
         assert_eq!(jobs[0].0.tail_dst, 0, "a launch with whole groups has no tail dword");
         // A program that was made without the word cannot take a launch whose tail the device makes: refused by name, nothing recorded.
         t.store.0.get_mut(&p).expect("the reader's program").partial_tail = false;

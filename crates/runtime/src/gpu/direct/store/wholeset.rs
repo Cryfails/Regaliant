@@ -1434,7 +1434,7 @@ mod tests {
         let game = std::path::PathBuf::from(std::env::var("DS_R4_GAME").expect("DS_R4_GAME"));
         let mut seen = BTreeSet::<u64>::new();
         let mut stats = BTreeMap::<String, u64>::new();
-        let (started, cap_secs) = (std::time::Instant::now(), std::env::var("DS_COVCOMP3_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1200));
+        let (started, cap_secs) = (std::time::Instant::now(), std::env::var("DS_COVCOMP3_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1100));
         let offer = crate::gpu::offer_modes::current().lod_offer();
         let ops = |spirv: &[u32], wanted: &[u32]| {
             let (mut i, mut n) = (5, 0u64);
@@ -1465,9 +1465,6 @@ mod tests {
                 let mut off = spec.clone();
                 off.partial_tail = false;
                 let off_t = translate_specialization(words, hash, off.clone())?;
-                let mut no_shortcut = off.clone();
-                no_shortcut.known_active = false;
-                let nk_t = translate_specialization(words, hash, no_shortcut)?;
                 let on_t = translate_specialization(words, hash, spec.clone());
                 bump("modules", 1);
                 for (key, yes) in [("mode_wave_masks", off_t.1.out.wave_masks), ("mode_sg_waves", off_t.1.out.sg_waves), ("mode_lockstep", off_t.1.out.lockstep)] {
@@ -1478,10 +1475,14 @@ mod tests {
                     return Ok(off_t);
                 };
                 if !on_t.1.out.partial_tail { bump("word_declined", 1); }
+                if ops(&on_t.1.out.spirv, &[253]) > ops(&off_t.1.out.spirv, &[253]) { bump("early_exit_form_modules", 1); }
                 let a = off_t.1.out.known_active;
                 if a > 0 {
                     bump("A_modules_with_known_active", 1);
                     bump("A_known_active_pcs", u64::from(a));
+                    let mut no_shortcut = off.clone();
+                    no_shortcut.known_active = false;
+                    let nk_t = translate_specialization(words, hash, no_shortcut)?;
                     let lost = guards(&nk_t.1.out.spirv).saturating_sub(guards(&off_t.1.out.spirv));
                     bump("A_guards_the_lost_shortcut_costs", lost);
                     if on_t.1.out.known_active == a {

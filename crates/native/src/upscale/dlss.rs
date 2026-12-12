@@ -594,15 +594,20 @@ pub mod below {
         let _ = HOOK.set(h);
     }
 
-    /// A swapchain made below Streamline: its handle, format, size, images' usage.
+    /// A swapchain made below Streamline: its handle, format, size, images' usage, and its place
+    /// among the swapchains made there (from 1): the driver gives a swapchain made after another
+    /// was destroyed that one's handle again (2026-12-12: frame generation switched off and on, a
+    /// burst's capture kept the destroyed swapchain's images and the driver faulted).
     #[derive(Clone, Copy, Debug)]
     pub struct Made {
         pub swapchain: vk::SwapchainKHR,
         pub format: vk::Format,
         pub extent: vk::Extent2D,
         pub usage: vk::ImageUsageFlags,
+        pub serial: u64,
     }
     static MADE: Mutex<Vec<Made>> = Mutex::new(Vec::new());
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
 
     /// The swapchain `sc` as it was made below Streamline (None: not made there).
     pub fn made(sc: vk::SwapchainKHR) -> Option<Made> {
@@ -883,7 +888,8 @@ pub mod below {
             if v.len() >= 32 {
                 v.remove(0);
             }
-            v.push(Made { swapchain: sc, format: c.image_format, extent: c.image_extent, usage: c.image_usage });
+            let serial = SERIAL.fetch_add(1, Relaxed) + 1;
+            v.push(Made { swapchain: sc, format: c.image_format, extent: c.image_extent, usage: c.image_usage, serial });
             note(format!("a swapchain made below an SDK: {}x{} {:?}, {} images at least, {:?}, its images {:?}", c.image_extent.width, c.image_extent.height, c.image_format, c.min_image_count, c.present_mode, c.image_usage));
         } else {
             note(format!("a swapchain below an SDK not made: {r}"));

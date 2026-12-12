@@ -1583,14 +1583,7 @@ impl<'a, E: Env> Group<'a, E> {
                 "v_cvt_f32_ubyte3" => u((us(0)? >> 24) as f32),
                 "v_cvt_f16_f32" => f32_to_half(fs(0)?) as u32,
                 "v_cvt_f32_f16" => Self::fres(&v, half_to_f32(us(0)? as u16)),
-                "v_cvt_pkrtz_f16_f32" => {
-                    // Round toward zero.
-                    let h = |x: f32| -> u32 {
-                        let r = f32_to_half(x);
-                        if (half_to_f32(r) as f64).abs() > (x as f64).abs() && r & 0x3FF != 0 { (r - 1) as u32 } else { r as u32 }
-                    };
-                    h(fs(0)?) | (h(fs(1)?) << 16)
-                }
+                "v_cvt_pkrtz_f16_f32" => half_rtz(fs(0)?) as u32 | ((half_rtz(fs(1)?) as u32) << 16),
                 "v_cvt_pk_i16_i32" => {
                     let s = |x: u32| (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF;
                     s(us(0)?) | (s(us(1)?) << 16)
@@ -2482,6 +2475,39 @@ fn cube(name: &str, x: f32, y: f32, z: f32) -> f32 {
             "v_cubetc_f32" => -y,
             _ => 2.0 * x,
         }
+    }
+}
+
+/// A half of v_cvt_pkrtz_f16_f32: `x` rounded toward zero. A half rounded away from zero is one
+/// step smaller, an overflow included (the largest finite half, 65504, never an infinity from a
+/// finite value) and a value rounded up to a power of two (its mantissa 0).
+fn half_rtz(x: f32) -> u16 {
+    let r = f32_to_half(x);
+    if (half_to_f32(r) as f64).abs() > (x as f64).abs() { r - 1 } else { r }
+}
+
+#[cfg(test)]
+mod pkrtz_tests {
+    use super::{half_rtz, half_to_f32};
+
+    #[test]
+    fn pkrtz_rounds_toward_zero() {
+        // An overflow keeps the largest finite half (rounding to nearest gives an infinity).
+        assert_eq!(half_rtz(70000.0), 0x7BFF);
+        assert_eq!(half_rtz(-1.0e9), 0xFBFF);
+        assert_eq!(half_to_f32(half_rtz(65519.0)), 65504.0);
+        // A value rounded up to a power of two keeps the smaller half.
+        assert_eq!(half_to_f32(half_rtz(2047.9)), 2047.0);
+        assert_eq!(half_to_f32(half_rtz(-2047.9)), -2047.0);
+        // Exact values, infinities and NaNs stay.
+        assert_eq!(half_to_f32(half_rtz(1.5)), 1.5);
+        assert_eq!(half_rtz(f32::INFINITY), 0x7C00);
+        assert_eq!(half_rtz(f32::NEG_INFINITY), 0xFC00);
+        assert!(half_to_f32(half_rtz(f32::NAN)).is_nan());
+        // Truncation, and tiny values toward zero of their sign.
+        assert_eq!(half_to_f32(half_rtz(1.0 + 1.9 / 1024.0)), 1.0 + 1.0 / 1024.0);
+        assert_eq!(half_rtz(1.0e-9), 0x0000);
+        assert_eq!(half_rtz(-1.0e-9), 0x8000);
     }
 }
 

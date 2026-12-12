@@ -2573,6 +2573,26 @@ struct ExecSample {
     at: Instant,
 }
 
+/// The draws and dispatches the lister recorded for each of the last 1024 flips, by flip
+/// (`flip_counts`; the bursts' csv rows carry them): a frame whose scene went black with its
+/// draws as many as its neighbours' is the game's own picture (geometry at the camera), one
+/// with far fewer lost its draws (2026-12-12, the whole game's check).
+static FLIP_COUNTS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+static FLIP_TOTALS: parking_lot::Mutex<(u64, u64)> = parking_lot::Mutex::new((0, 0));
+
+/// The flip's draws and dispatches (`FLIP_COUNTS`), if still kept.
+pub fn flip_counts(flip: u64) -> Option<(u64, u64)> {
+    let v = FLIP_COUNTS[(flip % 1024) as usize].load(Ordering::Relaxed);
+    (v != 0 && v >> 40 == flip & 0xFF_FFFF).then_some(((v >> 20) & 0xF_FFFF, v & 0xF_FFFF))
+}
+
+fn note_flip_counts(flip: u64, draws: u64, dispatches: u64) {
+    let mut t = FLIP_TOTALS.lock();
+    let (d, x) = (draws.saturating_sub(t.0).min(0xF_FFFF), dispatches.saturating_sub(t.1).min(0xF_FFFF));
+    *t = (draws, dispatches);
+    FLIP_COUNTS[(flip % 1024) as usize].store((flip & 0xFF_FFFF) << 40 | d << 20 | x, Ordering::Relaxed);
+}
+
 static LIVE: parking_lot::Mutex<Option<ExecSample>> = parking_lot::Mutex::new(None);
 static AT_PRESENTS: parking_lot::Mutex<VecDeque<(u64, ExecSample)>> = parking_lot::Mutex::new(VecDeque::new());
 static PUBLISH_N: AtomicU64 = AtomicU64::new(0);
@@ -18430,6 +18450,7 @@ impl Run {
                 super::framegen::on_flip(self.flips);
                 // (The lister's counters for the reports, as it left them: NATIVE-DESIGN.md 10.)
                 self.lsnap = self.k.sync().stats.clone();
+                note_flip_counts(self.flips, self.lsnap.draws, self.lsnap.dispatches);
                 if AB_SLOW_FLIP.load(Ordering::Relaxed) == 1 {
                     static US: OnceLock<u64> = OnceLock::new();
                     let us = *US.get_or_init(|| std::env::var("DS_NATIVE_SLOW_FLIP_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500));

@@ -347,6 +347,32 @@ fn open_merged_args(r: &Resolved, path: &str, extra: &str) -> Option<i32> {
     Some(alloc_fd(Fd { kind: Kind::File { file, writable: false }, pos: Mutex::new(0), path: path.to_string() }))
 }
 
+/// Game files the game opened that its folder lacks (issues #56 and #57: a copy missing files,
+/// 37 and 66 of them, crashed in the game's own code at its start and after the intro). A
+/// complete copy lacks none (462 runs of 2026-12-10 to 12). The crash message names them
+/// (`missing_game_files`), so the player learns the copy is incomplete.
+static MISSING_GAME_FILES: Mutex<(u64, Vec<String>)> = Mutex::new((0, Vec::new()));
+
+/// A file of the game's own folder the game opened and the folder lacks.
+pub(crate) fn note_missing_game_file(path: &str) {
+    if !(path.starts_with("/app0/") || path.starts_with("/hostapp/")) {
+        return;
+    }
+    let mut g = MISSING_GAME_FILES.lock();
+    g.0 += 1;
+    if g.1.len() < 4 {
+        g.1.push(path.to_string());
+    }
+    if g.0 == 1 {
+        crate::warn!("game files: '{path}' is missing from the game folder: the copy looks incomplete (the crash message names such files)");
+    }
+}
+
+/// How many of the game's files were missing from its folder this session, and the first.
+pub fn missing_game_files() -> (u64, Vec<String>) {
+    MISSING_GAME_FILES.lock().clone()
+}
+
 pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
     let Some(r) = resolve(path) else {
         crate::warn!("open '{path}': no mount");
@@ -395,6 +421,9 @@ pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {
         } else {
             crate::debug!("open '{path}': not found");
         }
+        if !r.writable {
+            note_missing_game_file(path);
+        }
         return sce(ENOENT);
     }
     let host = existing.unwrap_or_else(|| r.candidates[0].clone());
@@ -435,6 +464,7 @@ fn open_in_archive(path: &str, flags: i32, a: &Arc<Archive>, p: &str) -> i32 {
         } else {
             crate::debug!("open '{path}': not found");
         }
+        note_missing_game_file(path);
         return sce(ENOENT);
     };
     if a.is_dir(n) {

@@ -1551,6 +1551,33 @@ pub(crate) fn f_to_half(tr: &mut T, x: Word) -> R<Word> {
     tr.glsl1(tr.t.u32, GLOp::PackHalf2x16, vv)
 }
 
+/// v_cvt_pkrtz_f16_f32's rounding toward zero on `r`, the halves of `a` and `b` as GLSL's
+/// PackHalf2x16 rounds them (to nearest): each half larger in magnitude than its input is made one
+/// step smaller. So a finite value above 65504 packs as 65504, as the hardware's, not as an
+/// infinity (bright sky, light shafts and fire cores in the f16 colour targets the pixel programs
+/// export to: an infinity there spread into one-frame coloured glows, 2026-12-12), and a value
+/// rounded up to a power of two keeps the smaller half. A NaN, an infinity and a half that came
+/// out exact are left as they are; the step never borrows across the halves (a half larger in
+/// magnitude than its input is not zero).
+fn pack_rtz(tr: &mut T, r: Word, a: Word, b: Word) -> R<Word> {
+    let f = tr.t.f32;
+    let u = tr.t.u32;
+    let bt = tr.t.bool_;
+    let back = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, r)?;
+    let zero = tr.u(0);
+    let mut out = r;
+    for (k, x) in [(0u32, a), (1, b)] {
+        let h = e(tr.b.composite_extract(f, None, back, [k]))?;
+        let ah = tr.glsl1(f, GLOp::FAbs, h)?;
+        let ax = tr.glsl1(f, GLOp::FAbs, x)?;
+        let away = e(tr.b.f_ord_greater_than(bt, None, ah, ax))?;
+        let step = tr.u(1 << (16 * k));
+        let d = e(tr.b.select(u, None, away, step, zero))?;
+        out = e(tr.b.i_sub(u, None, out, d))?;
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Vector
 
@@ -2108,6 +2135,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 _ => GLOp::PackHalf2x16,
             };
             let r = tr.glsl1(u, op, vv)?;
+            let r = if name == "v_cvt_pkrtz_f16_f32" { pack_rtz(tr, r, a, b)? } else { r };
             uout(tr, &v, r)?;
         }
         "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {

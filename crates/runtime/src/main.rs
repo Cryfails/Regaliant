@@ -162,6 +162,68 @@ fn report_huge_alloc(size: usize) {
     }
 }
 
+/// Memory set aside at the start for the end's message and log when the host heap runs out
+/// (`heap_refused`), given back first.
+static HEAP_RESERVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The end for want of host memory under way (`heap_refused`).
+static HEAP_END: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The player told why the game ends (`fatal_exit`'s message up).
+static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets `HEAP_RESERVE` aside: 32 MiB of commit, never touched.
+fn reserve_heap_room() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let p = unsafe { VirtualAlloc(std::ptr::null(), 32 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    HEAP_RESERVE.store(p as usize, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host heap refused a request: Windows' commit limit reached (a player's log of
+/// 2026-12-11, issue #5, ended at a bare abort, 0xc0000409 and no message, after "error
+/// 1455"). Tried again for about 3 s while memory frees up, then the game ends with the memory
+/// message, as a refused commit of the game's own memory does (`mem::commit_retry`).
+#[cold]
+#[inline(never)]
+fn heap_refused(size: usize, again: impl Fn() -> *mut u8) -> *mut u8 {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    // (A huge request is a misread value, not want of memory: it fails as it would.)
+    if size > HUGE_ALLOC {
+        return std::ptr::null_mut();
+    }
+    // (The end under way: this thread waits for it, as `fatal_exit`'s later callers do.)
+    let wait = || -> ! {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    };
+    if ENDING.load(Relaxed) || HEAP_END.load(Relaxed) {
+        wait();
+    }
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        let p = again();
+        if !p.is_null() {
+            return p;
+        }
+    }
+    if HEAP_END.swap(true, SeqCst) {
+        wait();
+    }
+    let r = HEAP_RESERVE.swap(0, SeqCst);
+    if r != 0 {
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(r as _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+    // (This thread may hold a lock the end needs, the log's: the message and the end from a
+    // thread of their own if the end has not told the player within 10 s.)
+    let _ = std::thread::Builder::new().name("memory end".into()).spawn(|| {
+        std::thread::sleep(Duration::from_secs(10));
+        if !TOLD.swap(true, SeqCst) {
+            player_error(&fatal_text(EXIT_MEMORY, "out of memory"));
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), EXIT_MEMORY) };
+        }
+    });
+    fatal_exit(EXIT_MEMORY, &format!("out of memory: the host heap refused {size} bytes for 3 s"))
+}
+
 unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
         // (A records' worker writing a record: its blocks from its slab, `recslab`.)
@@ -177,7 +239,10 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
-        let p = unsafe { heap::HostAlloc.alloc(l) };
+        let mut p = unsafe { heap::HostAlloc.alloc(l) };
+        if p.is_null() {
+            p = heap_refused(l.size(), || unsafe { heap::HostAlloc.alloc(l) });
+        }
         if !p.is_null() {
             heapsites::count(p, l.size() as i64);
         }
@@ -200,7 +265,10 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
-        let p = unsafe { heap::HostAlloc.alloc_zeroed(l) };
+        let mut p = unsafe { heap::HostAlloc.alloc_zeroed(l) };
+        if p.is_null() {
+            p = heap_refused(l.size(), || unsafe { heap::HostAlloc.alloc_zeroed(l) });
+        }
         if !p.is_null() {
             heapsites::count(p, l.size() as i64);
         }
@@ -244,7 +312,10 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         if heapsites::tracked(l.size()) {
             heapsites::note_free(p);
         }
-        let q = unsafe { heap::HostAlloc.realloc(p, l, new_size) };
+        let mut q = unsafe { heap::HostAlloc.realloc(p, l, new_size) };
+        if q.is_null() {
+            q = heap_refused(new_size, || unsafe { heap::HostAlloc.realloc(p, l, new_size) });
+        }
         if !q.is_null() {
             heapsites::count(p, -(l.size() as i64));
             heapsites::count(q, new_size as i64);
@@ -2027,8 +2098,16 @@ fn fscan(cmd: &str, arg: &str) -> Result<(), String> {
 
 pub fn fatal_report(text: &str) {
     crate::log::write(crate::log::Level::Error, format_args!("{text}"));
+    let (missing, first) = hle::kernel::fs::missing_game_files();
+    if missing > 0 {
+        crate::log::write(crate::log::Level::Error, format_args!("game files: {missing} file(s) the game opened are missing from its folder, the first {first:?}: the copy is incomplete"));
+    }
     if let Some(dir) = RUN_DIR.get() {
-        let _ = std::fs::write(dir.join("crash.txt"), crate::log::redact(text).as_bytes());
+        let mut t = crate::log::redact(text).into_owned();
+        if missing > 0 {
+            t.push_str(&format!("\ngame files missing from the game folder: {missing}, the first {first:?}\n"));
+        }
+        let _ = std::fs::write(dir.join("crash.txt"), t.as_bytes());
     }
     keep_run("crashed (crash.txt)");
 }
@@ -2201,7 +2280,11 @@ fn fatal_text(code: u32, reason: &str) -> String {
         EXIT_MEMORY => format!("Windows ran out of memory for the game, so it has to close.\n\nClose other programs and start the game again. If it happens again, let Windows manage the page file size (Settings > System > About > Advanced system settings > Performance > Advanced > Virtual memory).{log}"),
         EXIT_START => format!("The game could not start ({reason}).\n\nPlease report it and attach the log.{log}"),
         EXIT_NO_GPU => format!("The game could not start the graphics card ({reason}).\n\nIf Windows reported a graphics driver problem, restart Windows. Otherwise update the graphics driver: the game needs a Vulkan 1.3 graphics card.{log}"),
-        _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
+        _ => match hle::kernel::fs::missing_game_files() {
+            // (A copy missing files the game opened: the crash comes from them, issues #56 and #57.)
+            (n, first) if n > 0 => format!("The game has to close because {n} of its files are missing from the game folder, for example:\n{}\n\nCopy the game from your PS5 again and choose the new folder in the launcher.{log}", first.first().map(|p| p.trim_start_matches('/')).unwrap_or_default()),
+            _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
+        },
     }
 }
 
@@ -2425,7 +2508,9 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     if let Some(w) = gpu::vk::window::get() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(w.hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE) };
     }
-    player_error(&fatal_text(code, reason));
+    if !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        player_error(&fatal_text(code, reason));
+    }
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
     }
@@ -2810,6 +2895,7 @@ This happens when other software takes that range. Restart the PC and try again.
     mem::note_host_holes();
     mem::note_address_space();
     mem::start_commit_census();
+    reserve_heap_room();
     info!("files: {:?} layout, settings and saves in {}, logs and caches in {}", cfg.paths.layout, cfg.paths.user.display(), cfg.paths.cache.display());
     if let Some(p) = &cfg.game_problem {
         error!("game files: {}", p.replace('\n', " "));
@@ -3052,6 +3138,9 @@ This happens when other software takes that range. Restart the PC and try again.
         // compiler, `native::store::clear_crash_suspects`; a crash never reaches here.)
         ::native::store::clear_crash_suspects();
         log::flush();
+        // (A release build's training: the preparation's counters too, before a teardown the
+        // watch below may end.)
+        pgo_write();
         // (A teardown that stalls in the driver ends the process 60 s later, as the compute step's.)
         let _ = std::thread::Builder::new().name("exit-watch".into()).spawn(move || {
             std::thread::sleep(Duration::from_secs(60));
@@ -3273,3 +3362,36 @@ This happens when other software takes that range. Restart the PC and try again.
         }
     }
 }
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+
+    #[test]
+    fn heap_refused_tries_again() {
+        // (A request that goes through on its third try is answered; a huge one fails at once.)
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let mut x = 0u8;
+        let px = &mut x as *mut u8;
+        let p = heap_refused(4096, || if tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2 { px } else { std::ptr::null_mut() });
+        assert_eq!(p, px);
+        assert_eq!(tries.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert!(heap_refused(HUGE_ALLOC + 1, || px).is_null());
+    }
+
+    #[test]
+    fn crash_message_names_missing_game_files() {
+        assert!(fatal_text(0xD501, "fatal exception").contains("cannot recover"));
+        hle::kernel::fs::note_missing_game_file("/savedata0/not-a-game-file");
+        assert_eq!(hle::kernel::fs::missing_game_files().0, 0);
+        hle::kernel::fs::note_missing_game_file("/app0/levels/a.cmsh");
+        hle::kernel::fs::note_missing_game_file("/app0/levels/b.cmsh");
+        let t = fatal_text(0xD501, "fatal exception");
+        assert!(t.contains("2 of its files are missing"), "{t}");
+        assert!(t.contains("app0/levels/a.cmsh"), "{t}");
+        assert!(!t.contains(';'));
+        // (The other ends keep their own messages.)
+        assert!(fatal_text(EXIT_MEMORY, "out of memory").contains("ran out of memory"));
+    }
+}
+

@@ -1001,6 +1001,9 @@ struct CapShot {
     /// Below Streamline's present: its place in the presenter's present (0 first) and its time
     /// in microseconds from the run's start (the csv's `sub` and `us`).
     below: Option<(u32, u64)>,
+    /// The executor's flip of the picture (the csv's `draws` and `dispatches`:
+    /// `exec::flip_counts`; `frame` is the presenter's own count outside frame generation).
+    flip: u64,
 }
 
 /// Captured frames read and not yet written (`wait_shots` waits for them too).
@@ -1020,7 +1023,7 @@ pub fn request_burst(name: String, count: u32, width: u32) {
 /// The next burst frame's name and capture, `rw`x`rh` the picture's size in the window and
 /// `sw`x`sh` the picture's own (a burst wider than the window's picture is taken from the
 /// picture itself, up to its full size: the upscalers' pixels): None while no burst is asked for.
-unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, sw: u32, sh: u32, picture: u64) -> Option<()> {
+unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, sw: u32, sh: u32, picture: u64, flip: u64) -> Option<()> {
     // (With frame generation the burst is taken below Streamline's present, every frame that
     // reaches the screen: `below_capture`.)
     if below_takes_burst() {
@@ -1061,6 +1064,7 @@ unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, sw: u32, sh: 
         height: cap.height,
         format: cap.format,
         below: None,
+        flip,
     });
     Some(())
 }
@@ -1209,17 +1213,22 @@ fn cap_writer() -> &'static Mutex<std::sync::mpsc::Sender<(CapShot, Vec<u8>)>> {
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&s.csv) {
                         let file = s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         match s.below {
+                            // (The executor's draws and dispatches of the picture's flip, if kept:
+                            // `exec::flip_counts`; the lister's totals at the executor's flip, so a
+                            // frame's count can hold a few of the next frame's draws.)
                             None => {
                                 if new {
-                                    let _ = writeln!(f, "index,frame,picture,ms,file");
+                                    let _ = writeln!(f, "index,frame,picture,ms,file,draws,dispatches");
                                 }
-                                let _ = writeln!(f, "{},{},{},{},{file}", s.index, s.frame, s.picture, s.ms);
+                                let (d, x) = super::exec::flip_counts(s.flip).map_or((String::new(), String::new()), |(d, x)| (d.to_string(), x.to_string()));
+                                let _ = writeln!(f, "{},{},{},{},{file},{d},{x}", s.index, s.frame, s.picture, s.ms);
                             }
                             Some((sub, us)) => {
                                 if new {
-                                    let _ = writeln!(f, "index,frame,picture,ms,file,sub,us");
+                                    let _ = writeln!(f, "index,frame,picture,ms,file,sub,us,draws,dispatches");
                                 }
-                                let _ = writeln!(f, "{},{},{},{},{file},{sub},{us}", s.index, s.frame, s.picture, s.ms);
+                                let (d, x) = super::exec::flip_counts(s.flip).map_or((String::new(), String::new()), |(d, x)| (d.to_string(), x.to_string()));
+                                let _ = writeln!(f, "{},{},{},{},{file},{sub},{us},{d},{x}", s.index, s.frame, s.picture, s.ms);
                             }
                         }
                     }
@@ -1263,7 +1272,9 @@ struct Below {
     pool: vk::CommandPool,
     slots: Vec<BelowSlot>,
     size: (u32, u32, vk::Format),
-    images: (vk::SwapchainKHR, Vec<vk::Image>),
+    /// The swapchain whose images were taken, its serial (`below::Made::serial`: a handle can
+    /// come again for a new swapchain), its images.
+    images: (vk::SwapchainKHR, u64, Vec<vk::Image>),
     /// The semaphore each present of an image of `images` waits for when captured, one an image:
     /// a present's wait is done only once its image is acquired again, so a semaphore is signalled
     /// again only for its own image's next present.
@@ -1312,7 +1323,7 @@ fn below_base(o: &Own, family: u32) {
     let sc = ash::khr::swapchain::Device::new(&o.instance, &o.device);
     // SAFETY: a queue the device was made with (Streamline's, `upscale::make_device_dlss`).
     let sl_queue = super::upscale::SL_GRAPHICS_QUEUE.get().filter(|q| q.0 == family).map_or(vk::Queue::null(), |q| unsafe { o.device.get_device_queue(q.0, q.1) });
-    *g = Some(Below { device: o.device.clone(), sc, queue: o.queue, sl_queue, ffx_queue: vk::Queue::null(), mem: o.mem, pool, slots: Vec::new(), size: (0, 0, vk::Format::UNDEFINED), images: (vk::SwapchainKHR::null(), Vec::new()), sems: Vec::new(), retired: Vec::new(), said: 0 });
+    *g = Some(Below { device: o.device.clone(), sc, queue: o.queue, sl_queue, ffx_queue: vk::Queue::null(), mem: o.mem, pool, slots: Vec::new(), size: (0, 0, vk::Format::UNDEFINED), images: (vk::SwapchainKHR::null(), 0, Vec::new()), sems: Vec::new(), retired: Vec::new(), said: 0 });
     ::native::upscale::dlss::below::set_hook(below_present);
 }
 
@@ -1456,7 +1467,7 @@ impl Below {
 
     /// The images of swapchain `sc` taken, with a semaphore for each: the last swapchain's
     /// semaphores retired, those of the one before it destroyed.
-    unsafe fn take_images(&mut self, sc: vk::SwapchainKHR) -> Result<(), String> {
+    unsafe fn take_images(&mut self, sc: vk::SwapchainKHR, serial: u64) -> Result<(), String> {
         let d = self.device.clone();
         unsafe {
             // SAFETY: the driver's swapchain, made below frame generation on this device.
@@ -1481,7 +1492,7 @@ impl Below {
                     d.destroy_semaphore(s, None);
                 }
             }
-            self.images = (sc, images);
+            self.images = (sc, serial, images);
             self.sems = sems;
         }
         Ok(())
@@ -1535,13 +1546,13 @@ unsafe fn below_capture(queue: vk::Queue, pi: &vk::PresentInfoKHR, frame: u64, s
         b.say(format!("its swapchain's images cannot be read ({:?}): not captured", made.usage));
         return None;
     }
-    if b.images.0 != sc
-        && let Err(e) = unsafe { b.take_images(sc) }
+    if (b.images.0, b.images.1) != (sc, made.serial)
+        && let Err(e) = unsafe { b.take_images(sc, made.serial) }
     {
         b.say(format!("its swapchain's images: {e}"));
         return None;
     }
-    let image = *b.images.1.get(idx as usize)?;
+    let image = *b.images.2.get(idx as usize)?;
     let sem = *b.sems.get(idx as usize)?;
     let (name, index, width) = {
         let mut gb = OWN_BURST.lock();
@@ -1599,7 +1610,7 @@ unsafe fn below_capture(queue: vk::Queue, pi: &vk::PresentInfoKHR, frame: u64, s
         b.say(format!("burst frame {index} not captured: {e}"));
         return None;
     }
-    s.shot = Some(CapShot { path: dir.join(format!("{name}_{index:04}.png")), csv: dir.join(format!("{name}.csv")), index, frame: frame as usize, picture: n, ms: us / 1000, width: w, height: h, format: made.format, below: Some((sub, us)) });
+    s.shot = Some(CapShot { path: dir.join(format!("{name}_{index:04}.png")), csv: dir.join(format!("{name}.csv")), index, frame: frame as usize, picture: n, ms: us / 1000, width: w, height: h, format: made.format, below: Some((sub, us)), flip: frame });
     Some(sem)
 }
 
@@ -2948,7 +2959,7 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         let shown = if o.ffx.is_some() { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::PRESENT_SRC_KHR };
         // (A burst's frame: the window's picture as it is presented, blitted small and copied
         // to this frame's host buffer, `request_burst`.)
-        if o.readable && own_burst_frame(o, f, rw, rh, sw, sh, n).is_some() {
+        if o.readable && own_burst_frame(o, f, rw, rh, sw, sh, n, p.flip).is_some() {
             let cap = o.cap.as_ref().expect("made by own_burst_frame");
             let (cw, ch) = (cap.width, cap.height);
             own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);

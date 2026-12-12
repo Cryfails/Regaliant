@@ -119,12 +119,13 @@ impl SavedImages {
         let plan = self.plans.entry((code.hash, count, base))
             .or_insert_with(|| SavedPlan::analyze(&code.insts, count, base))
             .as_ref().ok_or(SavedImageGap::Program(addr, "stage_code_leaves"))?;
-        let user = stage_user(regs, data, count);
+        let mut words = [0u32; 32];
+        let user = stage_user_words(regs, data, count, &plan.plan, &mut words);
         let guest = Guest {
             arena: mem.arena, stale: &Default::default(), unrun: None,
             blanket: false, log: None, sub: mem.sub, lax: None, watch: (),
         };
-        read_descriptors(plan, user, addr, &guest, covered, |i| sh_word(data + u32::from(i)), &mut observe);
+        read_descriptors(plan, user, addr, &guest, covered, |i| sh_word(user_register(data, u32::from(i))), &mut observe);
         if !plan.plan.errors.is_empty() { return Err(SavedImageGap::Plan(addr)); }
         legacy.map_or(Ok(()), Err)
     }

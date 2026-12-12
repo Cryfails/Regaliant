@@ -38,18 +38,22 @@ pub enum RecipeOp {
     Binding,
     Stores,
     BufferPointer,
+    /// The merged ES+GS wave's user data address (`rdna::analysis::USER_ADDR`): dwords 30 and 31 of the SGPR data's user area, which the draw fills from
+    /// the address registers (`SPI_SHADER_USER_DATA_ADDR_LO/HI_GS`). Only a stage of user base `MERGED_USER_BASE` with at most `USER_ADDR` user words has one;
+    /// `a` is `USER_ADDR`, and it is no user word of the stage (the head row's user mask does not name it).
+    UserAddrPointer,
 }
 
 impl RecipeOp {
     fn read(tag: u16) -> Option<Self> {
         use RecipeOp::*;
         [Stage, Sgpr, UserPointer, PcPointer, MemoryPointer, Load, Resource, UserWord,
-            Constant, MemoryWord, PointerLow, PointerHigh, Binding, Stores, BufferPointer]
+            Constant, MemoryWord, PointerLow, PointerHigh, Binding, Stores, BufferPointer, UserAddrPointer]
             .get(usize::from(tag.checked_sub(1)?)).copied()
     }
 
     fn pointer(self) -> bool {
-        matches!(self, Self::UserPointer | Self::PcPointer | Self::MemoryPointer | Self::BufferPointer)
+        matches!(self, Self::UserPointer | Self::PcPointer | Self::MemoryPointer | Self::BufferPointer | Self::UserAddrPointer)
     }
 
     fn word(self) -> bool {
@@ -179,6 +183,13 @@ struct Projection {
     rows: Vec<RecipeRow>,
     users: u32,
     user_count: u32,
+    /// The stage is a merged ES+GS wave with room for the user data address pair (`has_user_addr`).
+    user_addr: bool,
+}
+
+/// Whether a stage's SGPR data can hold the user data address pair of the merged wave: user base `MERGED_USER_BASE` and no user word at or past `USER_ADDR`.
+fn has_user_addr(spec: &Spec) -> bool {
+    spec.user_base == rdna::analysis::MERGED_USER_BASE && spec.user_sgprs <= rdna::analysis::USER_ADDR
 }
 
 impl Projection {
@@ -202,6 +213,9 @@ impl Projection {
             pointer = parent;
         }
         let mut index = match *pointer {
+            Ptr::User(first) if self.user_addr && first == rdna::analysis::USER_ADDR => {
+                self.add(RecipeOp::UserAddrPointer, 0, u32::from(first), 0, 0)?
+            }
             Ptr::User(first) => {
                 let first = u32::from(first);
                 self.user(first, 2)?;
@@ -369,7 +383,7 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
     if !matches!(sgpr.kind, BindingKind::SgprData | BindingKind::SgprUniform) { return Err(MODE); }
     // The v1 recipe admits u16 destinations and resource indices.
     if plan.resources.len() > usize::from(u16::MAX) || plan.loads.len() > MAX_ROWS { return Err(CAP); }
-    let mut p = Projection { rows: Vec::new(), users: 0, user_count: u32::from(spec.user_sgprs) };
+    let mut p = Projection { rows: Vec::new(), users: 0, user_count: u32::from(spec.user_sgprs), user_addr: has_user_addr(spec) };
     let dims = u32::from(spec.user_base) | p.user_count << 16;
     p.add(RecipeOp::Stage, stage as u16 | u16::from(spec.sgpr_ubo) << 8, dims, 0, 0)?;
     p.add(RecipeOp::Sgpr, u16::from(sgpr.kind == BindingKind::SgprUniform),
@@ -499,6 +513,7 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
         match op {
             UserPointer if flags == 0 && b == 0 && c == 0 => users |= user_mask(user_count, a, 2)?,
             PcPointer if flags == 0 && c == 0 => {}
+            UserAddrPointer if flags == 0 && b == 0 && c == 0 && a == u32::from(rdna::analysis::USER_ADDR) && has_user_addr(spec) => {}
             MemoryPointer if flags == 0 && c == 0 && pointer(a) => {}
             BufferPointer if flags == 0 && c == 0 && b & 3 == 0 && buffer_words == 4
                 && (a as usize).checked_add(4) == Some(i + 2) => buffer_words = 0,
@@ -742,5 +757,48 @@ mod tests {
         assert!(validate(&v, &spec, &record, &bindings).is_err());
         // The live lowering reads no table.
         assert!(super::super::super::plan::lower_stage(&table, &spec, record.write_bits.as_deref(), record.code_hash).is_err());
+    }
+
+    /// The merged ES+GS wave's user data address (`rdna::analysis::USER_ADDR`) is its own pointer row, named by no user word of the stage; only a stage of the
+    /// merged base with at most `USER_ADDR` user words has one (every other stage, and a pair that is real user words, take the rows they took).
+    #[test]
+    fn the_user_data_address_pair_is_its_own_pointer_row_for_a_merged_stage_only() {
+        let (rows, mut spec, record, bindings) = fixture();
+        for (base, count, want) in [(8, 0, true), (8, 2, true), (8, 30, true), (8, 31, false), (8, 32, false), (0, 2, false), (0, 0, false)] {
+            spec.user_base = base;
+            spec.user_sgprs = count;
+            assert_eq!(has_user_addr(&spec), want, "base {base} count {count}");
+        }
+        let mut p = Projection { rows: Vec::new(), users: 0, user_count: 2, user_addr: true };
+        let at = p.pointer(&Ptr::Mem(Box::new(Ptr::User(30)), 0x10)).unwrap();
+        assert_eq!(at, 1);
+        assert_eq!(p.rows[0], RecipeRow { op: RecipeOp::UserAddrPointer, flags: 0, a: 30, b: 0, c: 0 });
+        assert_eq!(p.rows[1].op, RecipeOp::MemoryPointer);
+        assert_eq!(p.users, 0, "no user word of the stage");
+        assert_eq!(p.pointer(&Ptr::User(0)).map(|i| p.rows[i as usize].op), Ok(RecipeOp::UserPointer));
+        assert_eq!(p.users, 0b11);
+        // Not a merged stage: the pair is user words 30 and 31 past the stage's count, as before.
+        let mut plain = Projection { rows: Vec::new(), users: 0, user_count: 2, user_addr: false };
+        assert_eq!(plain.pointer(&Ptr::User(30)), Err(PROVENANCE));
+        // Validation takes the row for the merged base and refuses it for any other.
+        let with_row = |rows: &[RecipeRow]| {
+            let mut v = rows.to_vec();
+            v.insert(2, RecipeRow { op: RecipeOp::UserAddrPointer, flags: 0, a: 30, b: 0, c: 0 });
+            v
+        };
+        assert_eq!(validate(&with_row(&rows), &spec, &record, &bindings), Err(INVALID), "base {}", spec.user_base);
+        let (mut merged_rows, mut merged, _, _) = fixture();
+        merged.user_base = 8;
+        merged_rows[0].a = 8 | u32::from(merged.user_sgprs) << 16;
+        assert_eq!(validate(&with_row(&merged_rows), &merged, &record, &bindings), validate(&merged_rows, &merged, &record, &bindings));
+        for edit in [|row: &mut RecipeRow| row.a = 28, |row: &mut RecipeRow| row.b = 1, |row: &mut RecipeRow| row.flags = 1] {
+            let mut bad = with_row(&merged_rows);
+            edit(&mut bad[2]);
+            assert_eq!(validate(&bad, &merged, &record, &bindings), Err(INVALID));
+        }
+        // The file form carries the row.
+        let mut bytes = Vec::new();
+        write(&mut bytes, &with_row(&merged_rows)).unwrap();
+        assert_eq!(read(&mut Bytes(&bytes)).unwrap(), with_row(&merged_rows));
     }
 }

@@ -6879,6 +6879,23 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         };
         tr.set_sreg(spec.user_base as u32 + i, v)?;
     }
+    // A merged ES+GS wave's SGPRs 0 and 1 are its user data address (`analysis::USER_ADDR`): the last two dwords of the SGPR data's user area,
+    // which the runtime fills from SPI_SHADER_USER_DATA_ADDR_LO/HI_GS. Read once here, so every later read of the incoming pair is exact.
+    if tr.plan.user_addr && spec.user_base == crate::analysis::MERGED_USER_BASE {
+        for k in 0..2u32 {
+            let at = u32::from(crate::analysis::USER_ADDR) + k;
+            let v = match dep {
+                Some(d) => {
+                    let k = tr.u(at);
+                    let k = e(tr.b.i_add(tr.t.u32, None, k, d))?;
+                    let k = tr.sgpr_index(k)?;
+                    tr.sgpr_raw(k)?
+                }
+                None => tr.sgpr_data(at)?,
+            };
+            tr.set_sreg(k, v)?;
+        }
+    }
     if spec.addresses {
         mem::preload_addresses(&mut tr)?;
     }

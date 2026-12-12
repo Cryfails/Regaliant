@@ -799,6 +799,14 @@ mod tests {
         ]
     }
 
+    /// The direct record has no word for the merged wave's user data address (`RecipeOp::UserAddrPointer`): a stage that reads through it refuses.
+    #[test]
+    fn a_user_data_address_pointer_row_refuses_in_the_direct_record() {
+        let mut rows = rows();
+        rows[2] = row(RecipeOp::UserAddrPointer, 0, 30, 0, 0);
+        assert!(lower_stage(&rows, &spec('v', 4), Some(&bits()), 0x77).is_err());
+    }
+
     #[test]
     fn a_recipe_lowers_to_its_exact_layout() {
         let lowered = lower_stage(&rows(), &spec('v', 4), Some(&bits()), 0x77).unwrap();

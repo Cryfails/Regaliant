@@ -158,6 +158,34 @@ fn stage_user(regs: &Regs, base: u32, count: u16) -> &[u32] {
     &regs.sh[base as usize..base as usize + usize::from(count)]
 }
 
+/// `mmSPI_SHADER_USER_DATA_ADDR_LO_GS` 0x1a22 and `mmSPI_SHADER_USER_DATA_ADDR_HI_GS` 0x1a23 (Mesa `gfx103.json`: 45576 = 0xB208 and 45580 = 0xB20C; the
+/// user data registers `SPI_SHADER_USER_DATA_GS_0` start at 0xB230): the merged ES+GS wave's SGPRs 0 and 1 (RDNA 2 ISA 3.12.2 "SGPR Initialization",
+/// Geometry Shader (ES+GS): "GS User Data Address Low/High comes from SPI_SHADER_USER_DATA_LO/HI_GS").
+const GS_USER_ADDR: u32 = sh_index(0x1a22);
+
+/// The register that fills dword `index` of the user area of the stage whose user data registers start at `base`: the stage's own register, and for the
+/// merged wave's two address dwords (`rdna::analysis::USER_ADDR`) the address registers (`GS_USER_ADDR`).
+fn user_register(base: u32, index: u32) -> u32 {
+    let addr = u32::from(rdna::analysis::USER_ADDR);
+    if base == GS_USER_DATA && (addr..addr + 2).contains(&index) { GS_USER_ADDR + (index - addr) } else { base + index }
+}
+
+/// A stage's user words as its SGPR data holds them: `count` words from the user data registers, then (a plan that names the user data address,
+/// `Plan::user_addr`, of the merged ES+GS wave) zero words up to the pair's dwords and the address registers' two words, 32 in all, taken as the hardware loads
+/// them (nothing is assumed of a register no command wrote: a read through it refuses as any other pointer read does). Every other stage borrows its registers.
+fn stage_user_words<'a>(regs: &'a Regs, base: u32, count: u16, plan: &Plan, buf: &'a mut [u32; 32]) -> &'a [u32] {
+    if !plan.user_addr || base != GS_USER_DATA {
+        return stage_user(regs, base, count);
+    }
+    let words = usize::from(count.min(rdna::analysis::USER_ADDR));
+    buf.fill(0);
+    buf[..words].copy_from_slice(stage_user(regs, base, words as u16));
+    for k in 0..2 {
+        buf[usize::from(rdna::analysis::USER_ADDR) + k] = sh(regs, GS_USER_ADDR + k as u32);
+    }
+    &buf[..]
+}
+
 /// The address of the draw's pixel program from the registers (`PS_PGM_LO`/`HI`), 0 when none is set.
 pub(crate) fn pixel_addr(regs: &Regs) -> u64 {
     program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI))
@@ -1327,9 +1355,45 @@ pub struct DeviceFacts {
     pub vs_out: rdna::translate::posexport::Offer,
 }
 
+/// Test builds only: a made-up device report for the thread (a unit test has no Vulkan context). The store tool's canonical program reads the device's position
+/// outputs through `DeviceFacts::of_device` as a draw's stage does; a test that builds a program that exports a layer or a viewport index gives the report it
+/// builds with here, and the thread reads the process's own again when the guard drops.
+#[cfg(test)]
+pub(crate) mod test_device {
+    use super::DeviceFacts;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OFFER: RefCell<Option<DeviceFacts>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn current() -> Option<DeviceFacts> {
+        OFFER.with(|o| o.borrow().clone())
+    }
+
+    /// Restores what the thread read before.
+    #[must_use = "the guard restores the report when it drops"]
+    pub struct Guard(Option<DeviceFacts>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OFFER.with(|o| *o.borrow_mut() = self.0.take());
+        }
+    }
+
+    /// This thread reads `facts` as the device's until the guard drops.
+    pub(crate) fn with(facts: DeviceFacts) -> Guard {
+        Guard(OFFER.with(|o| o.borrow_mut().replace(facts)))
+    }
+}
+
 impl DeviceFacts {
     /// From the process's Vulkan context (all off before it exists).
     pub fn of_device() -> DeviceFacts {
+        #[cfg(test)]
+        if let Some(facts) = test_device::current() {
+            return facts;
+        }
         // (No write-back switch of the old front end is read: a native stage translation has no written-bit map, by
         // construction, see `common_spec_of`.)
         match crate::gpu::vk::try_ctx() {
@@ -4466,7 +4530,8 @@ impl<C: Census> Stages for NativeStages<C> {
                 continue;
             }
             let planned = self.plan(&code, user_sgprs, user_base).map_err(|r| CodeRefusal::from(r.detail))?;
-            let user = stage_user(regs, user_data, user_sgprs);
+            let mut words = [0u32; 32];
+            let user = stage_user_words(regs, user_data, user_sgprs, &planned.plan, &mut words);
             for res in planned.plan.resources.iter().filter(|r| r.written) {
                 stores.push(CodeStore { kind: res.kind, proven_extent: res.proven_extent, proven_index: res.proven_index, dwords: res.dwords.clone(), user: user.to_vec(), code_base: addr });
             }
@@ -7869,5 +7934,82 @@ mod psinputs_tests {
         regs.ctx[((SPI_PS_IN_CONTROL - 0x28000) / 4) as usize] = 32;
         regs.ctx[input_word(31)] = 0xF << 13;
         assert_eq!(pixel(offered, &regs).unwrap().ps_words.wrap_of(31), 0xF);
+    }
+}
+
+/// The merged ES+GS wave's user data address (RDNA 2 ISA 3.12.2, Geometry Shader (ES+GS): SGPRs 0 and 1 come from SPI_SHADER_USER_DATA_ADDR_LO/HI_GS): the stage's
+/// user words as the SGPR data holds them, and the registers that fill them.
+#[cfg(test)]
+mod esgs_user_tests {
+    use super::*;
+    use crate::gpu::native_frame::regs::Space;
+
+    /// `s_load_dwordx2 s[8:9], s[0:1], 0; s_load_dwordx4 s[12:15], s[8:9], 0x10; s_waitcnt; buffer_load_dword v1, v0, s[12:15]; s_endpgm`, and the same
+    /// program that loads through its own user words (`s[8:9]`) only.
+    const PAIR: [u32; 8] = [0xf404_0200, 0xfa00_0000, 0xf408_0304, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100, 0xbf81_0000];
+    const OWN: [u32; 6] = [0xf408_0304, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100, 0xbf81_0000];
+
+    fn plan(words: &[u32], count: u16, base: u16) -> Plan {
+        rdna::analysis::analyze_native(&rdna::decode_program(words).unwrap(), count, base, &Default::default())
+    }
+
+    #[test]
+    fn esgs_user_words_take_the_address_registers() {
+        let mut regs = Regs::unwritten();
+        regs.set(Space::Sh, GS_USER_DATA, 0x1111);
+        regs.set(Space::Sh, GS_USER_DATA + 1, 0x2222);
+        regs.set(Space::Sh, GS_USER_ADDR, 0xAAAA_0000);
+        regs.set(Space::Sh, GS_USER_ADDR + 1, 0xBBBB);
+        let with_pair = plan(&PAIR, 2, NGG_USER_BASE);
+        assert!(with_pair.user_addr, "{:?}", with_pair.errors);
+        let mut buf = [0xFFFF_FFFF; 32];
+        let user = stage_user_words(&regs, GS_USER_DATA, 2, &with_pair, &mut buf);
+        assert_eq!(user.len(), 32);
+        assert_eq!(&user[..2], &[0x1111, 0x2222]);
+        assert!(user[2..30].iter().all(|&w| w == 0), "the area is zero padded");
+        assert_eq!(&user[30..], &[0xAAAA_0000, 0xBBBB], "the pair is the address registers");
+        // No pair in the plan: the registers' own words, borrowed, no copy.
+        let own = plan(&OWN, 2, NGG_USER_BASE);
+        assert!(!own.user_addr);
+        let mut buf = [0xFFFF_FFFF; 32];
+        let user = stage_user_words(&regs, GS_USER_DATA, 2, &own, &mut buf);
+        assert_eq!(user, &[0x1111, 0x2222]);
+        assert_eq!(user.as_ptr(), regs.sh[GS_USER_DATA as usize..].as_ptr());
+        assert!(buf.iter().all(|&w| w == 0xFFFF_FFFF), "the buffer is not touched");
+        // The pixel and the compute stages never take the pair: their user data starts at s0.
+        for base in [PS_USER_DATA, compute::REG_USER_DATA] {
+            let mut buf = [0; 32];
+            assert_eq!(stage_user_words(&regs, base, 2, &with_pair, &mut buf).len(), 2, "base {base}");
+        }
+        // The registers: the two address dwords of the merged stage only.
+        let addr = u32::from(rdna::analysis::USER_ADDR);
+        assert_eq!((user_register(GS_USER_DATA, addr), user_register(GS_USER_DATA, addr + 1)), (GS_USER_ADDR, GS_USER_ADDR + 1));
+        assert_eq!((user_register(GS_USER_DATA, 0), user_register(GS_USER_DATA, addr - 1)), (GS_USER_DATA, GS_USER_DATA + addr - 1));
+        assert_eq!(user_register(GS_USER_DATA, addr + 2), GS_USER_DATA + addr + 2);
+        assert_eq!((user_register(PS_USER_DATA, addr), user_register(PS_USER_DATA, addr + 1)), (PS_USER_DATA + addr, PS_USER_DATA + addr + 1));
+        assert_eq!(GS_USER_DATA - GS_USER_ADDR, 10, "Mesa gfx103.json: ADDR_LO_GS 0xB208, USER_DATA_GS_0 0xB230, ten dwords later");
+    }
+
+    /// The two registers' words are read raw as the hardware loads them: a draw that differs only in `SPI_SHADER_USER_DATA_ADDR_LO_GS` gets other words
+    /// (the memo key of the facts copies all 32), a plan with 30 user words keeps its words, and the address pair of a stage that names it is the last
+    /// two words however many user words it has.
+    #[test]
+    fn esgs_stage_user_words_follow_the_registers_at_every_count() {
+        let with_pair = plan(&PAIR, 0, NGG_USER_BASE);
+        let mut regs = Regs::unwritten();
+        for count in [0u16, 1, 2, 21, 30] {
+            for k in 0..u32::from(count) {
+                regs.set(Space::Sh, GS_USER_DATA + k, 100 + k);
+            }
+            for lo in [0u32, 0x1234_0000, u32::MAX] {
+                regs.set(Space::Sh, GS_USER_ADDR, lo);
+                regs.set(Space::Sh, GS_USER_ADDR + 1, 7);
+                let mut buf = [0; 32];
+                let user = stage_user_words(&regs, GS_USER_DATA, count, &with_pair, &mut buf);
+                assert_eq!(user.len(), 32);
+                assert!((0..u32::from(count)).all(|k| user[k as usize] == 100 + k));
+                assert_eq!((user[30], user[31]), (lo, 7), "count {count}");
+            }
+        }
     }
 }

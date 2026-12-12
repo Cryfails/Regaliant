@@ -257,8 +257,12 @@ pub(super) fn inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
     let provoking = scratch(tr);
     let prim_count = var(tr, StorageClass::Private, u);
 
-    // The draw words.
+    // The draw words. The SGPR data's user area holds, in order: the stage's user words, the draw's words, and (a program that reads SGPRs 0 and 1, the
+    // wave's user data address, `analysis::USER_ADDR`) the address pair in its last two dwords: the draw's words must end before it.
     let at = tr.spec.user_sgprs as u32;
+    if tr.plan.user_addr && at + WORDS > u32::from(crate::analysis::USER_ADDR) {
+        return Err(USER_WORDS_OVER_RECORD.into());
+    }
     let mut dw = [0 as Word; WORDS as usize];
     for (k, slot) in dw.iter_mut().enumerate() {
         *slot = tr.sgpr_data(at + k as u32)?;
@@ -811,5 +815,38 @@ mod tests {
         // OpCapability ShaderViewportIndexLayerEXT (5254) and the MeshShadingEXT capability (5283).
         let caps: Vec<u32> = m.iter().filter(|x| x.0 == 17).map(|x| x.1[1]).collect();
         assert!(caps.contains(&5283) && caps.contains(&5254), "{caps:?}");
+    }
+
+    /// A geometry program that loads its pointer table through `s[0:1]`, the merged wave's user data address (`analysis::USER_ADDR`): with the native plan it
+    /// translates with no unresolved load, reading the pair from the last two dwords of the SGPR data's user area; the draw's words must end before them
+    /// (`USER_WORDS_OVER_RECORD`); a program without the pair is the same module as before.
+    #[test]
+    fn a_geometry_program_reading_the_user_data_address_translates_with_the_pair() {
+        let pair = [0xf404_0200u32, 0xfa00_0000, 0xf408_0300 | 4, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100];
+        let mut with_pair = pair.to_vec();
+        with_pair.extend(program());
+        let native = |words: &[u32], spec: &Spec| {
+            let code = crate::decode_program(words).unwrap();
+            let plan = crate::analysis::analyze_native(&code, spec.user_sgprs, spec.user_base, &Default::default());
+            (plan.user_addr, translate(&code, &plan, spec))
+        };
+        let (user_addr, out) = native(&with_pair, &mesh_spec(MeshOut::Triangles, false));
+        assert!(user_addr);
+        let out = out.expect("translates");
+        assert!(!out.warnings.iter().any(|w| w.contains("without resolved address")), "{:?}", out.warnings);
+        // The user words and the draw's words end at dword 30 at the latest.
+        let mut fits = mesh_spec(MeshOut::Triangles, false);
+        fits.user_sgprs = 20;
+        assert!(native(&with_pair, &fits).1.is_ok());
+        let mut over = mesh_spec(MeshOut::Triangles, false);
+        over.user_sgprs = 21;
+        assert_eq!(native(&with_pair, &over).1.err().as_deref(), Some(super::USER_WORDS_OVER_RECORD));
+        // Without the pair: 22 user words and the draw's words still translate (they end at 32), and the plan names no pair.
+        let mut wide = mesh_spec(MeshOut::Triangles, false);
+        wide.user_sgprs = 22;
+        let (user_addr, out) = native(&program(), &wide);
+        assert!(!user_addr && out.is_ok());
+        let (user_addr, plain) = native(&program(), &mesh_spec(MeshOut::Triangles, false));
+        assert!(!user_addr && plain.is_ok());
     }
 }

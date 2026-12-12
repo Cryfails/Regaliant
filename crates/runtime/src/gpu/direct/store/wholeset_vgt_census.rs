@@ -120,6 +120,8 @@ fn covvgt3g_translates_and_creates_the_games_gs_programs() {
         },
         ..Default::default()
     };
+    // The store tool's canonical program reads the device's position outputs as a draw's stage does (`DeviceFacts::of_device`): the thread gives it the same report.
+    let _device = crate::gpu::native_frame::stagedecode::test_device::with(device);
     let mut built = 0u32;
     for raw in &raws {
         let ctx: Vec<String> = pairs(&raw.object, 0x5b, 0x18).iter().map(|(r, v)| format!("{:#x}={v:#x}", 0x28000 + 4 * r)).collect();

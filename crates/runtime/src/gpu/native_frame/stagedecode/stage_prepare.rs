@@ -54,10 +54,11 @@ pub(super) fn pre<O: Operands>(
 ) -> Result<Pre<O::Facts>, Refuse> {
     let mut spec = ops.spec(kind, regs, instance)?;
     let user_base = if kind == StageKind::Vertex { GS_USER_DATA } else { PS_USER_DATA };
-    let user = stage_user(regs, user_base, spec.user_sgprs);
     let code = ops.program(kind, mem, addr)?;
     ops.declaration(regs, &code, &mut spec);
     let planned = ops.plan(&code, &spec).map_err(|reason| ops.pops_precedence(&code, &spec, reason))?;
+    let mut words = [0u32; 32];
+    let user = stage_user_words(regs, user_base, spec.user_sgprs, &planned.plan, &mut words);
     let facts = ops.facts(regs, mem, &code, &planned, user, addr, &spec)
         .map_err(|reason| ops.pops_precedence(&code, &spec, reason))?;
     let decoded = facts.as_ref();
@@ -284,9 +285,13 @@ pub(super) fn study_binding_ranges<C: Census>(
             }
         };
         watch.assumed(R::ResourcePlan, 0, true, "stage_program_and_user_sgpr_count_are_proven", Some(count.into()), None);
-        let mask = (0..u32::from(count)).filter(|&i| regs.proven(Space::Sh, data + i)).fold(0, |mask, i| mask | (1 << i));
+        // A plan that names the user data address reads the two address registers as the stage's last user words (`stage_user_words`).
+        let words = if planned.plan.user_addr { 32 } else { u32::from(count) };
+        let mask = (0..words).filter(|&i| i < u32::from(count) || i >= u32::from(rdna::analysis::USER_ADDR))
+            .filter(|&i| regs.proven(Space::Sh, user_register(data, i))).fold(0, |mask, i| mask | (1 << i));
         watch.user_mask(mask);
-        let user = stage_user(regs, data, count);
+        let mut buf = [0u32; 32];
+        let user = stage_user_words(regs, data, count, &planned.plan, &mut buf);
         let guest = super::super::guest::GuestReader::<false, _> {
             arena: mem.arena, stale: &Default::default(), unrun, blanket: false, log: None, sub: mem.sub, lax: None, watch,
         };

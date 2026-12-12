@@ -178,7 +178,20 @@ pub struct Plan {
     /// Validated table-entry origins by scalar producer PC. The residual
     /// dword offset is added once at binding and subtracted in the index.
     pub table_grids: HashMap<u32, u8>,
+    /// The plan names the stage's user data address (`USER_ADDR`): a pointer chain, descriptor dword or table load reads the SGPR pair 0:1 of a
+    /// merged ES+GS wave (`MERGED_USER_BASE`) as the hardware fills it. Only the native analysis seeds the pair.
+    pub user_addr: bool,
 }
+
+/// The first SGPR number of the user data of a merged (NGG ES+GS) wave: SGPR 0 to 7 are fixed, then the user data registers (RDNA 2 ISA 3.12.2
+/// "SGPR Initialization", Geometry Shader (ES+GS)).
+pub const MERGED_USER_BASE: u16 = 8;
+/// The plan's name for the user data address of a merged wave: the stage's user area dwords `USER_ADDR` (low) and `USER_ADDR + 1` (high), the
+/// last two of the 32 the SGPR data holds. RDNA 2 ISA 3.12.2, Geometry Shader (ES+GS): "0 GS User Data Address Low ([31:0]) comes from:
+/// SPI_SHADER_USER_DATA_LO_GS", "1 GS User Data Address High ([47:32]) comes from: SPI_SHADER_USER_DATA_HI_GS" (Mesa's `gfx10.json`:
+/// SPI_SHADER_USER_DATA_ADDR_LO_GS 0xB208, SPI_SHADER_USER_DATA_ADDR_HI_GS 0xB20C). A merged stage whose user words reach `USER_ADDR` has no
+/// free word for the pair: it keeps the unresolved-address error.
+pub const USER_ADDR: u16 = 30;
 
 /// The joined shader interval of a backing's non-table accesses, measured from its own base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +629,7 @@ fn native_plan<const REPLAY: bool>(
     let mut lane_reads = HashMap::default();
     let (mut plan, _) = run_with(code, user_sgprs, user_base, &HashSet::new(), seeds, None, Some(&mut lane_reads), observer, recorder);
     plan.native_table_offsets = true;
+    plan.user_addr = names_user_addr(&plan);
     plan.load_data = data_only_loads(&plan);
     table_extents(&mut plan);
     table_proven_extents_with_lane_reads(&mut plan, code, &lane_reads);
@@ -844,6 +858,28 @@ pub(crate) fn table_proven_extents_for_test(code: &[Inst], res: Resource) -> Opt
     plan.resources[0].proven_extent
 }
 
+/// Whether the plan's provenance names the user data address pair (`USER_ADDR`): a load's pointer chain, a descriptor dword or a table load.
+fn names_user_addr(plan: &Plan) -> bool {
+    fn ptr(p: &Ptr) -> bool {
+        match p {
+            Ptr::User(i) => *i == USER_ADDR,
+            Ptr::Mem(inner, _) => ptr(inner),
+            Ptr::Buffer(vsharp, _) => vsharp.iter().any(prov),
+            Ptr::Pc(_) => false,
+        }
+    }
+    fn prov(p: &Prov) -> bool {
+        match p {
+            Prov::User(i) => *i == USER_ADDR || *i == USER_ADDR + 1,
+            Prov::Mem(p, _) | Prov::PtrLo(p, _) | Prov::PtrHi(p, _) => ptr(p),
+            Prov::Const(_) | Prov::Unknown | Prov::Table(..) => false,
+        }
+    }
+    plan.resources.iter().any(|r| r.dwords.iter().any(prov))
+        || plan.loads.iter().any(|l| ptr(&l.ptr))
+        || plan.table_loads.values().any(|v| v.iter().any(prov))
+}
+
 /// Which scalar loads only produce data: no dword they read is a descriptor
 /// dword (of a resource or an s_buffer_load table) or a pointer that a load
 /// or descriptor goes through.
@@ -906,6 +942,11 @@ fn run_with<const REPLAY: bool>(
         if let Some(s) = init.s.get_mut((user_base + i) as usize) {
             *s = Prov::User(i);
         }
+    }
+    // The merged ES+GS wave's SGPRs 0 and 1 are the stage's user data address (`USER_ADDR`).
+    if native && user_base == MERGED_USER_BASE && user_sgprs <= USER_ADDR {
+        init.s[0] = Prov::User(USER_ADDR);
+        init.s[1] = Prov::User(USER_ADDR + 1);
     }
     let n = code.len();
     if n == 0 {
@@ -2378,5 +2419,61 @@ mod tests {
         // SOFFSET s9 (unset): none. SOFFSET null (0x7d): offset 0, 4 bytes.
         assert_eq!(sbl(9), None);
         assert_eq!(sbl(0x7d), Some(4));
+    }
+
+    /// The merged ES+GS wave's SGPRs 0 and 1 are the stage's user data address (RDNA 2 ISA 3.12.2, Geometry Shader (ES+GS): "GS User Data Address
+    /// Low/High comes from SPI_SHADER_USER_DATA_LO/HI_GS"): the game's geometry program loads its pointer table through `s[0:1]`.
+    /// `s_load_dwordx2 s[8:9], s[0:1], 0; s_load_dwordx4 s[12:15], s[8:9], 0x10; s_waitcnt; buffer_load_dword v1, v0, s[12:15]; s_endpgm`.
+    const PAIR_PROGRAM: [u32; 8] = [0xf404_0200, 0xfa00_0000, 0xf408_0300 | 4, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100, 0xbf81_0000];
+
+    #[test]
+    fn merged_wave_s0_s1_are_the_user_data_address() {
+        let code = crate::decode_program(&PAIR_PROGRAM).unwrap();
+        assert_eq!(code[0].name(), Some("s_load_dwordx2"));
+        let plan = analyze_native(&code, 2, MERGED_USER_BASE, &Default::default());
+        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+        assert!(plan.user_addr);
+        assert_eq!(plan.loads[0].ptr, Ptr::User(USER_ADDR));
+        assert_eq!(plan.resources[0].kind, ResKind::Buffer);
+        // Every user count below the pair's words seeds it; at 31 and 32 no word is free: the named error stays (the cap).
+        for count in [0, 2, 21, USER_ADDR] {
+            let plan = analyze_native(&code, count, MERGED_USER_BASE, &Default::default());
+            assert!(plan.errors.is_empty() && plan.user_addr, "{count}: {:?}", plan.errors);
+        }
+        for count in [USER_ADDR + 1, USER_ADDR + 2] {
+            let plan = analyze_native(&code, count, MERGED_USER_BASE, &Default::default());
+            assert!(plan.errors.iter().any(|e| e.contains("s_load with unresolvable address")), "{count}: {:?}", plan.errors);
+            assert!(!plan.user_addr);
+        }
+        // A wave that is not merged starts its user data at s0: SGPRs 0 and 1 are user words 0 and 1 there, never the pair.
+        let other = analyze_native(&code, 2, 0, &Default::default());
+        assert!(!other.user_addr && other.errors.is_empty(), "{:?}", other.errors);
+        assert_eq!(other.loads[0].ptr, Ptr::User(0));
+        let none = analyze_native(&code, 0, 0, &Default::default());
+        assert!(!none.user_addr && none.errors.iter().any(|e| e.contains("s_load with unresolvable address")), "{:?}", none.errors);
+        // The old core's analysis is unchanged.
+        for old in [analyze(&code, 2, MERGED_USER_BASE), analyze_opts(&code, 2, MERGED_USER_BASE, false)] {
+            assert!(!old.user_addr && old.errors.iter().any(|e| e.contains("s_load with unresolvable address")), "{:?}", old.errors);
+        }
+    }
+
+    /// A merged wave that does not read SGPRs 0 and 1 as its address plans as it did: the loads through its own user words, and the game's pattern of
+    /// writing `s[0:1]` (a compare's lane mask) and reading the new value.
+    #[test]
+    fn a_merged_wave_that_does_not_read_s0_s1_plans_as_before() {
+        // `s_load_dwordx4 s[12:15], s[8:9], 0x10; s_waitcnt; buffer_load_dword v1, v0, s[12:15]; s_endpgm`.
+        let own = [0xf408_0300 | 4, 0xfa00_0010, 0xbf8c_c07f, 0xe030_1000, 0x8003_0100, 0xbf81_0000];
+        // The same with `s_mov_b64 s[0:1], 0` first and `s_mov_b64 exec, s[0:1]` before the end.
+        let mut written = vec![0xbe80_0480];
+        written.extend(own);
+        written.splice(written.len() - 1..written.len() - 1, [0xbefe_0400]);
+        for words in [own.to_vec(), written] {
+            let code = crate::decode_program(&words).unwrap();
+            let plan = analyze_native(&code, 2, MERGED_USER_BASE, &Default::default());
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            assert!(!plan.user_addr);
+            assert_eq!(plan.loads[0].ptr, Ptr::User(0));
+            assert_eq!(plan.resources.len(), 1);
+        }
     }
 }

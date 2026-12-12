@@ -36,6 +36,7 @@
 
 use crate::gpu::native_frame::issue::allwhy::writer_log::{Home, ImageVersion, ReadVersion, Resource};
 use super::*;
+use super::alias::Marks;
 use super::super::issue::allwhy::what_if::wifimg as w;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use super::super::issue::allwhy::what_if::wifdraw::DrawRule;
@@ -74,6 +75,8 @@ pub(super) struct RefillState {
     /// What the device offers the transfers between images (`TransferCaps`); None: asked of the device at the first decision. Set by tests
     /// with a made-up device report.
     pub(super) transfer_caps: Option<TransferCaps>,
+    /// What the device offers the multisample plane move (`plane_msaa.rs`); None: asked of the device's report. Set by tests with a made-up report.
+    pub(super) plane_msaa: Option<plane_msaa::PlaneMsaaOffer>,
     /// The (level, layer) cells a buffer, CP, DMA or fill write left the arena newer bytes of, and the refill that serves them (`images/refill.rs`).
     pub(super) refill: Refill,
 }
@@ -88,9 +91,73 @@ pub(super) struct Record {
     /// Every cell (a write whose cells the layout does not give).
     all: bool,
     cells: BTreeSet<(u32, u32)>,
+    /// The guest spans `(start, end, writer base)` whose newest bytes are another surface's image's, not the arena's: a write of
+    /// that surface reached them after this image held its own (`alias_handoff`). Sorted, disjoint. A cell that meets a span is
+    /// served only after the writer's bytes were written back to the arena (`sync_to_arena_of`, `images/alias/handoff.rs`).
+    pub(super) alias: Vec<(u64, u64, u64)>,
+    /// The cells in `cells` that are owed only because of `alias` (no buffer, CP, DMA or fill write marked them).
+    pub(super) alias_only: BTreeSet<(u32, u32)>,
 }
 
 impl Record {
+    pub(super) fn new(image: u64, grown: u64) -> Record {
+        Record { image, grown, all: false, cells: BTreeSet::new(), alias: Vec::new(), alias_only: BTreeSet::new() }
+    }
+
+    /// The alias spans every byte of `[a, b)` is cut out of (the bytes are another home's now, or the arena's).
+    pub(super) fn alias_subtract(&mut self, a: u64, b: u64) {
+        if self.alias.is_empty() || a >= b {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.alias.len() + 1);
+        for &(s, e, w) in &self.alias {
+            if e <= a || s >= b {
+                out.push((s, e, w));
+                continue;
+            }
+            if s < a {
+                out.push((s, a, w));
+            }
+            if e > b {
+                out.push((b, e, w));
+            }
+        }
+        self.alias = out;
+    }
+
+    /// `[a, b)` is `writer`'s: it takes the bytes from every other span and is kept sorted and disjoint.
+    pub(super) fn alias_put(&mut self, a: u64, b: u64, writer: u64) {
+        if a >= b {
+            return;
+        }
+        self.alias_subtract(a, b);
+        let at = self.alias.partition_point(|s| s.0 < a);
+        self.alias.insert(at, (a, b, writer));
+        // The spans of one writer that touch are one span.
+        if at + 1 < self.alias.len() && self.alias[at + 1].2 == writer && self.alias[at + 1].0 == b {
+            self.alias[at].1 = self.alias[at + 1].1;
+            self.alias.remove(at + 1);
+        }
+        if at > 0 && self.alias[at - 1].2 == writer && self.alias[at - 1].1 == a {
+            self.alias[at - 1].1 = self.alias[at].1;
+            self.alias.remove(at);
+        }
+    }
+
+    /// Whether an alias span meets `[a, b)`.
+    pub(super) fn alias_meets_span(&self, a: u64, b: u64) -> bool {
+        let i = self.alias.partition_point(|s| s.1 <= a);
+        self.alias.get(i).is_some_and(|s| s.0 < b)
+    }
+
+    /// Whether an alias span meets the bytes of (level, layer) of `e`; a cell whose bytes are not known meets every span.
+    pub(super) fn alias_meets(&self, e: &Entry, level: u32, layer: u32) -> bool {
+        if self.alias.is_empty() {
+            return false;
+        }
+        e.cell_span(level, layer).is_none_or(|(a, b)| self.alias_meets_span(a, b))
+    }
+
     #[cfg(test)]
     pub(super) fn cells(&self) -> &BTreeSet<(u32, u32)> {
         &self.cells
@@ -99,6 +166,11 @@ impl Record {
     #[cfg(test)]
     pub(super) fn all(&self) -> bool {
         self.all
+    }
+
+    #[cfg(test)]
+    pub(super) fn alias(&self) -> &[(u64, u64, u64)] {
+        &self.alias
     }
 }
 
@@ -121,6 +193,15 @@ pub(super) struct Refill {
     /// This frame's counts: cells marked, cells refilled, bytes refilled (the regions' bytes), layers synced first, and (a part of the
     /// first) cells marked over a surface with DCC or HTILE, which a use refuses by name.
     pub(super) counts: [u64; 5],
+    /// This frame's alias handoffs (`images/alias/handoff.rs`): cells owed the bytes another surface's write left, cells served from the
+    /// writer's bytes, cells that kept today's mark (unproven) instead because the writer or the image changed first.
+    pub(super) alias_counts: [u64; 3],
+    /// This frame's writes of part of a cell that kept today's mark (`alias_part_write_over_unproven`, ALIAS-11): a cell of the writer did not
+    /// hold the memory's newest bytes before the write, so the partner cannot be given the cell whole.
+    pub(super) alias_part_unproven: u64,
+    /// The image whose refill the layer syncs of `refill_run` serve (set around them): the sync writes back only the bytes of the other surfaces
+    /// that this image is owed from them (`alias_spans_into`).
+    pub(super) sync_for: Option<u64>,
     /// The image uses a group's resolve asked for while the draw lane watches (`ImageStore::refill_watch_begin`); None: not watching.
     pub(super) watch: Option<Vec<RefillUse>>,
     /// The stencil planes (the plane's own T# base) a recorded write reached since a resolve last asked for the plane: a plane is no cell
@@ -142,7 +223,10 @@ impl Refill {
     #[cfg(test)]
     pub(super) fn assert_cold(&self) {
         let Self { stale, index: Index { epoch: index_epoch, spans, reach },
-            counts, watch, stencil, epoch, slots, armed, skip } = self;
+            counts, alias_counts, alias_part_unproven, sync_for, watch, stencil, epoch, slots, armed, skip } = self;
+        assert_eq!(*alias_counts, [0; 3]);
+        assert_eq!(*alias_part_unproven, 0);
+        assert!(sync_for.is_none());
         assert_eq!((stale.capacity(), spans.capacity(), reach.capacity()), (0, 0, 0));
         assert_eq!(*counts, [0; 5]);
         assert!(index_epoch.is_none() && watch.is_none() && slots.get().is_none() && stencil.is_empty());
@@ -163,15 +247,24 @@ impl Refill {
     /// memory under an image makes the image stale and the store makes it again from the arena, which drops its marks.)
     pub(super) fn new_frame(&mut self) {
         self.counts = [0; 5];
+        self.alias_counts = [0; 3];
+        self.alias_part_unproven = 0;
         self.watch = None;
     }
 
     /// The frame's census line, for the census tool.
     pub(super) fn line(&self) -> String {
-        format!(
+        let mut line = format!(
             "image_refills: {} cells marked ({} of compressed surfaces, refused where used), {} cells refilled ({} bytes), {} layers synced first",
             self.counts[0], self.counts[4], self.counts[1], self.counts[2], self.counts[3]
-        )
+        );
+        if self.alias_counts != [0; 3] {
+            line.push_str(&format!("; alias handoffs: {} cells owed, {} served from the writer's bytes, {} kept as unproven", self.alias_counts[0], self.alias_counts[1], self.alias_counts[2]));
+        }
+        if self.alias_part_unproven != 0 {
+            line.push_str(&format!("; alias_part_write_over_unproven: {}", self.alias_part_unproven));
+        }
+        line
     }
 }
 
@@ -768,6 +861,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             bases.sort_unstable();
             bases.dedup();
         }
+        let mut forfeits: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
         for base in bases {
             let Some(e) = self.active.surfaces.get(&base) else { continue };
             let compressed = e.compressed();
@@ -776,10 +870,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 continue;
             }
             let image = e.image.as_raw();
-            let rec = self.refills.refill.stale.entry(base).or_insert_with(|| Record { image, grown, all: false, cells: BTreeSet::new() });
+            let rec = self.refills.refill.stale.entry(base).or_insert_with(|| Record::new(image, grown));
             if rec.image != image {
                 if rec.grown == grown || e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
-                    *rec = Record { image, grown, all: false, cells: BTreeSet::new() };
+                    // The image was made again from the arena: it holds the arena's bytes, not the bytes another surface's write left
+                    // that the arena never got (those cells keep today's mark, `alias_forfeit`).
+                    let old = std::mem::replace(rec, Record::new(image, grown));
+                    if !old.alias.is_empty() {
+                        forfeits.push((base, old.alias.iter().map(|s| (s.0, s.1)).collect()));
+                    }
                 } else {
                     rec.image = image;
                     rec.grown = grown;
@@ -790,13 +889,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Some(c) => {
                     self.refills.refill.counts[0] += c.len() as u64;
                     self.refills.refill.counts[4] += if compressed { c.len() as u64 } else { 0 };
+                    // A cell the arena now holds newer bytes of is owed by that write too.
+                    if !rec.alias_only.is_empty() {
+                        rec.alias_only.retain(|k| !c.contains(k));
+                    }
                     rec.cells.extend(c);
                 }
                 None => {
                     rec.all = true;
+                    rec.alias_only.clear();
                     self.refills.refill.counts[4] += u64::from(compressed);
                 }
             }
+        }
+        for (base, spans) in forfeits {
+            self.alias_forfeit(base, &spans);
         }
         self.refills.refill.epoch += u64::from(marked);
     }
@@ -821,8 +928,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 r.cells = all;
             }
         }
+        let spans: Vec<(u64, u64)> = match self.active.surfaces.get(&base) {
+            Some(e) if self.refills.refill.stale.get(&base).is_some_and(|r| !r.alias.is_empty()) => {
+                (layers.0..layers.0.saturating_add(layers.1.max(1))).flat_map(|y| (lo..=hi).filter_map(move |l| e.cell_span(l, y))).collect()
+            }
+            _ => Vec::new(),
+        };
         let Some(rec) = self.refills.refill.stale.get_mut(&base) else { return };
         rec.cells.retain(|&(l, y)| !(l >= lo && l <= hi && y >= layers.0 && y < layers.0.saturating_add(layers.1.max(1))));
+        rec.alias_only.retain(|c| rec.cells.contains(c));
+        for (a, b) in spans {
+            rec.alias_subtract(a, b);
+        }
         if rec.cells.is_empty() {
             self.refills.refill.stale.remove(&base);
         }
@@ -846,6 +963,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let grown = self.contents.grown;
         let (surfaces, parked) = (&self.active.surfaces, &self.contents.parked);
+        let mut forfeits: Vec<(u64, Vec<(u64, u64)>)> = Vec::new();
         self.refills.refill.stale.retain(|base, rec| match surfaces.get(base) {
             Some(e) => {
                 let raw = e.image.as_raw();
@@ -853,6 +971,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     rec.grown = grown;
                     true
                 } else if rec.grown == grown {
+                    // Made again from the arena, which never held the bytes another surface's write left: those cells keep today's mark.
+                    if !rec.alias.is_empty() {
+                        forfeits.push((*base, rec.alias.iter().map(|s| (s.0, s.1)).collect()));
+                    }
                     false
                 } else {
                     rec.image = raw;
@@ -862,6 +984,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             None => parked.get(base).is_some_and(|list| list.iter().any(|p| p.e.image.as_raw() == rec.image)),
         });
+        for (base, spans) in forfeits {
+            self.alias_forfeit(base, &spans);
+        }
     }
 
     /// Whether a record of `base` is still of the image the store holds there. An image made again since the marks (retired, replaced,
@@ -888,7 +1013,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             CurrentDebt::Missing => false,
             CurrentDebt::Held => true,
             CurrentDebt::Retire => {
-                self.refills.refill.stale.remove(&base);
+                let old = self.refills.refill.stale.remove(&base);
+                if let Some(old) = old.filter(|r| !r.alias.is_empty()) {
+                    let spans: Vec<(u64, u64)> = old.alias.iter().map(|s| (s.0, s.1)).collect();
+                    self.alias_forfeit(base, &spans);
+                }
                 false
             }
             CurrentDebt::Retarget(image) => {
@@ -1254,7 +1383,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             } else {
                 take_newer(&mut Evaluation::<SealOff>::off(), arena, abs, stamp)
             };
-            if !newer {
+            // A cell over bytes another surface's write left holds its newest bytes in that surface's image, not in the arena
+            // (`images/alias/handoff.rs`): the layer is synced first whatever the arena's stamps say, so the writer's bytes are written back.
+            if !newer || rec.alias_meets(e, level, layer) {
                 sync_layers.insert(layer);
             }
             let route = if SEAL && recorder.is_some() {
@@ -1331,7 +1462,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// source is known to be readable, so a refusal leaves no half-served image.
     pub(super) fn refill_run(&mut self, io: &mut Io<'_>, base: u64, plan: Plan) -> Result<(), &'static str> {
         for r in &plan.sync {
+            self.refills.refill.sync_for = Some(base);
             let synced = self.sync_to_arena_of(io, *r);
+            self.refills.refill.sync_for = None;
             self.observe_image_result(ImageStage::RefillSync, &synced, || None);
             synced?;
             self.refills.refill.counts[3] += 1;
@@ -1378,7 +1511,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             (e.image, e.aspect, copy_aspect)
         };
-        let c = ctx();
+        let c = self.device();
         let (mut device_stage, mut bytes) = (None, 0u64);
         if !device.is_empty() {
             let mut at = 0u64;
@@ -1461,6 +1594,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The cells are the arena's bytes now: nothing is owed them.
         let all = self.refills.refill.stale.get(&base).is_some_and(|r| r.all);
         let cells: BTreeSet<(u32, u32)> = if all { self.refill_all_cells(base) } else { BTreeSet::new() };
+        // The bytes of the served cells another surface's write left are the image's now (S4): its alias spans over them go, and a repeat of
+        // that writer's write is a new write of those bytes again.
+        let served: Vec<(u64, u64)> = match (self.active.surfaces.get(&base), self.refills.refill.stale.get(&base)) {
+            (Some(e), Some(rec)) if !rec.alias.is_empty() => plan.cells.iter().filter(|c| rec.alias_meets(e, c.level, c.layer))
+                .filter_map(|c| e.cell_span(c.level, c.layer)).collect(),
+            _ => Vec::new(),
+        };
         if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
             if all {
                 rec.all = false;
@@ -1468,10 +1608,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             for c in &plan.cells {
                 rec.cells.remove(&(c.level, c.layer));
+                rec.alias_only.remove(&(c.level, c.layer));
+            }
+            for &(a, b) in &served {
+                rec.alias_subtract(a, b);
             }
             if rec.cells.is_empty() {
                 self.refills.refill.stale.remove(&base);
             }
+        }
+        if !served.is_empty() {
+            self.refills.refill.alias_counts[1] += served.len() as u64;
+            self.contents.ledger.homes.forget_last();
         }
         Ok(())
     }
@@ -1570,6 +1718,181 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (l_lo, l_hi) = (levels.0.min(level_count - 1), levels.1.min(level_count - 1).max(levels.0.min(level_count - 1)));
         let (y_lo, y_hi) = (layers.0.min(layer_count - 1), layers.0.saturating_add(layers.1.max(1)).min(layer_count));
         (y_lo..y_hi).any(|y| (l_lo..=l_hi).any(|l| rec.cells.contains(&(l, y))))
+    }
+}
+
+/// Debts of bytes another surface's write left under an image (`images/alias/handoff.rs`): kept in the image's `Record`, served by the refill.
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// The record of `base` when it is of the image the store holds there (the rule of `refill_view_owed`).
+    fn alias_record(&self, base: u64) -> Option<&Record> {
+        let (rec, e) = (self.refills.refill.stale.get(&base)?, self.active.surfaces.get(&base)?);
+        (rec.image == e.image.as_raw() || rec.grown != self.contents.grown).then_some(rec)
+    }
+
+    /// The surface at `writer` wrote `spans` (cell by cell, whole cells) over the partner at `b`, whose `cells` meet them: those cells are
+    /// owed the writer's bytes (R18 step 2: marked at the write, refilled at the next use). The cells keep their proof: the refill makes
+    /// their bytes the writer's. An open draw group that holds the partner ends at its next joining draw (`refill_owed`).
+    pub(super) fn alias_owe(&mut self, writer: u64, b: u64, spans: &[(u64, u64)], cells: BTreeSet<(u32, u32)>) {
+        let Some(e) = self.active.surfaces.get(&b) else { return };
+        let (image, grown) = (e.image.as_raw(), self.contents.grown);
+        let rec = self.refills.refill.stale.entry(b).or_insert_with(|| Record::new(image, grown));
+        let mut forfeit: Vec<(u64, u64)> = Vec::new();
+        if rec.image != image {
+            if rec.grown == grown || e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
+                let old = std::mem::replace(rec, Record::new(image, grown));
+                forfeit = old.alias.iter().map(|s| (s.0, s.1)).collect();
+            } else {
+                rec.image = image;
+                rec.grown = grown;
+            }
+        }
+        for &(a, z) in spans {
+            rec.alias_put(a, z, writer);
+        }
+        self.refills.refill.alias_counts[0] += cells.len() as u64;
+        if !rec.all {
+            for &c in &cells {
+                if rec.cells.insert(c) {
+                    rec.alias_only.insert(c);
+                }
+            }
+        }
+        self.refills.refill.epoch += 1;
+        if !forfeit.is_empty() {
+            self.alias_forfeit(b, &forfeit);
+        }
+    }
+
+    /// The bytes `spans` of the image at `base` are no longer owed from another surface's image (that image changed or left, or the
+    /// image itself was written without the refill first): the cells over them keep today's mark, unproven until a write of their own, and
+    /// are owed nothing from the arena that only the alias debt owed them. Cost: one pass over the cells the spans meet.
+    pub(super) fn alias_forfeit(&mut self, base: u64, spans: &[(u64, u64)]) {
+        if spans.is_empty() {
+            return;
+        }
+        let cells = self.active.surfaces.get(&base).map(|e| e.cells_meeting(spans));
+        if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
+            for &(a, b) in spans {
+                rec.alias_subtract(a, b);
+            }
+            match &cells {
+                Some(Some(c)) => {
+                    for k in c {
+                        if rec.alias_only.remove(k) {
+                            rec.cells.remove(k);
+                        }
+                    }
+                }
+                _ => {
+                    let only = std::mem::take(&mut rec.alias_only);
+                    for k in only {
+                        rec.cells.remove(&k);
+                    }
+                }
+            }
+            if rec.cells.is_empty() && !rec.all {
+                self.refills.refill.stale.remove(&base);
+            }
+        }
+        match cells {
+            Some(c) => {
+                self.refills.refill.alias_counts[2] += c.as_ref().map_or(1, |c| c.len() as u64);
+                self.take_from_partner(base, c.map_or(Marks::Whole, Marks::Cells));
+            }
+            // A parked image over those bytes cannot come back by `Restore`: its record was made of a writer that is gone.
+            None => {
+                if let Some(list) = self.contents.parked.get_mut(&base) {
+                    for p in list.iter_mut() {
+                        p.shadowed = true;
+                    }
+                }
+            }
+        }
+        self.refills.refill.epoch += 1;
+    }
+
+    /// The image of the surface at `writer` left the store or was replaced by another image: the images owed bytes of it keep today's mark.
+    /// Cost: one pass over the records, only while one holds alias spans.
+    pub(super) fn alias_source_left(&mut self, writer: u64) {
+        if self.refills.refill.stale.is_empty() || !self.refills.refill.stale.values().any(|r| r.alias.iter().any(|s| s.2 == writer)) {
+            return;
+        }
+        let owed: Vec<(u64, Vec<(u64, u64)>)> = self.refills.refill.stale.iter()
+            .map(|(b, r)| (*b, r.alias.iter().filter(|s| s.2 == writer).map(|s| (s.0, s.1)).collect::<Vec<_>>()))
+            .filter(|(_, v)| !v.is_empty()).collect();
+        for (b, spans) in owed {
+            self.alias_forfeit(b, &spans);
+        }
+    }
+
+    /// A write of the surface at `canon` that reached `reach` while it is owed bytes of other surfaces there. `whole`: the write overwrote every
+    /// byte of the cells it reached (a clear, a whole cover): the debts over them are paid, nothing is owed them. Otherwise the refill before
+    /// the write did not run (a route that skips it), so those debts are given up and the cells keep today's mark.
+    pub(super) fn alias_own_debt(&mut self, canon: u64, reach: &Reach, whole: bool) {
+        let Some(rec) = self.alias_record(canon) else { return };
+        let spans: Vec<(u64, u64)> = match reach {
+            Reach::Unknown => rec.alias.iter().map(|s| (s.0, s.1)).collect(),
+            // Only the bytes the write reached: the cells over them are the ones it may have written.
+            Reach::Spans(w) => rec.alias.iter().flat_map(|s| w.iter().filter_map(move |&(a, z)| {
+                let (a, z) = (a.max(s.0), z.min(s.1));
+                (a < z).then_some((a, z))
+            })).collect(),
+        };
+        if !whole {
+            self.alias_forfeit(canon, &spans);
+            return;
+        }
+        let cells = self.active.surfaces.get(&canon).and_then(|e| e.cells_meeting(&spans));
+        if let Some(rec) = self.refills.refill.stale.get_mut(&canon) {
+            for &(a, b) in &spans {
+                rec.alias_subtract(a, b);
+            }
+            let only: Vec<(u32, u32)> = rec.alias_only.iter().copied().filter(|k| cells.as_ref().is_none_or(|c| c.contains(k))).collect();
+            for k in only {
+                rec.alias_only.remove(&k);
+                rec.cells.remove(&k);
+            }
+            if rec.cells.is_empty() && !rec.all {
+                self.refills.refill.stale.remove(&canon);
+            }
+        }
+        self.refills.refill.epoch += 1;
+    }
+
+    /// The guest spans of the layer `range` of the surface at `base` that the layer sync must not write back (`sync_to_arena_of`), added to
+    /// `theirs` (sorted and merged): while a refill of image P is served (`Refill::sync_for`), the bytes of another surface that P is not
+    /// owed from it, and the bytes P is owed from others; otherwise the bytes `base` itself is owed from another surface's image (its own copy
+    /// of them is older). Cost: one pass over the record's spans, none while nothing is owed.
+    pub(super) fn alias_spans_into(&self, base: u64, range: GuestRange, mut theirs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+        let end = range.base.saturating_add(range.len);
+        let served = self.refills.refill.sync_for.filter(|p| *p != base).and_then(|p| self.alias_record(p)).filter(|r| !r.alias.is_empty());
+        if let Some(rec) = served {
+            // Only the writer's own bytes that the image is owed: everything else of this layer is the image's or the arena's.
+            let mut at = range.base;
+            for &(a, z, _) in rec.alias.iter().filter(|s| s.2 == base && s.1 > range.base && s.0 < end) {
+                let (a, z) = (a.max(range.base), z.min(end));
+                if a > at {
+                    theirs.push((at, a));
+                }
+                at = at.max(z);
+            }
+            if at < end {
+                theirs.push((at, end));
+            }
+        } else if let Some(rec) = self.alias_record(base).filter(|r| !r.alias.is_empty()) {
+            theirs.extend(rec.alias.iter().filter(|s| s.1 > range.base && s.0 < end).map(|s| (s.0.max(range.base), s.1.min(end))));
+        } else {
+            return theirs;
+        }
+        theirs.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(theirs.len());
+        for (a, z) in theirs {
+            match merged.last_mut() {
+                Some(l) if l.1 >= a => l.1 = l.1.max(z),
+                _ => merged.push((a, z)),
+            }
+        }
+        merged
     }
 }
 

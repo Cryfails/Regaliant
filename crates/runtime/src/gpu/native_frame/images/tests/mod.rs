@@ -4,6 +4,8 @@
 use super::*;
 
 mod dense;
+mod alias_handoff;
+mod unwind_drop;
 mod depthslice4;
 mod fixm5taint;
 mod fixm5taintb;
@@ -11,6 +13,9 @@ pub(super) mod depthslice7;
 mod depthslice8;
 mod fixm5depth;
 mod fixm5cube;
+mod fixm6dimp;
+mod fixm6dimp4;
+mod zd16;
 mod tsharp;
 mod target_spec;
 pub(super) mod planes;

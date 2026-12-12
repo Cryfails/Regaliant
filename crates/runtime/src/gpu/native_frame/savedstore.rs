@@ -923,6 +923,7 @@ mod tests {
     #[test]
     #[ignore = "reads the store named by DS_LIVE_LOAD_STORE and needs the device"]
     fn live_store_load_phases_off_the_game() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         let root = PathBuf::from(std::env::var_os("DS_LIVE_LOAD_STORE").expect("DS_LIVE_LOAD_STORE names a shared store root"));
         crate::gpu::native_pass::direct::device::enable_tool();
         crate::gpu::vk::init().unwrap();

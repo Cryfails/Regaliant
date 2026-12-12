@@ -42,6 +42,8 @@ pub use lost::{is_lost as is_lost_code, lost_code, vk_lost, vk_lost_pair};
 #[cfg(test)]
 mod audit;
 #[cfg(test)]
+mod devicehold_audit;
+#[cfg(test)]
 mod lost_tests;
 
 /// The owner's cutover word (G231/G232) has been given: a player install selects the native reader by default.

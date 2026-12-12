@@ -1849,7 +1849,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         }
                         // Vulkan Clear Commands: “the same value is written to all samples”.
                         let value = vk::ClearColorValue { uint32: clear.bits };
-                        unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                        unsafe { self.device().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
                         if D::WHAT_IF && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None)) {
                             self.publish_color_clear(&mut log, &clear, None);
                         }
@@ -2159,7 +2159,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if all {
             e.pending = super::planes::pending_after_meta_clear(&e.pending, &[name::TARGET_DCC, name::TEXTURE_DCC], true);
         }
-        self.alias_write_extent(base, Some((0, 0, clear.layers)));
+        self.alias_wrote(base, Some((0, 0, clear.layers)));
         self.after_meta_clear(base, Some(if all { (0, 0) } else { clear.layers }));
         self.contents.ledger.color_producer(base, (0, 0), clear.layers, ColorStore::Dcc { end: end.cloned(), index: clear.fill.index });
         self.refill_cleared(base, 0, 0, clear.layers);
@@ -2780,6 +2780,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // larger of the read's and the target's. Any other held image of another shape is parked below by `reshape`.
         let mut layers = t.layers;
         let mut planes: Vec<(u64, PlaneOf, Entry)> = Vec::new();
+        // The HTILE-tiled stencil plane of a depth image this bind takes back from its lend: the lent image holds the plane.
+        let mut stencil_kept = false;
         if depth {
             // An image of an earlier frame meets this frame's save first (`touch`): it may be replaced by a fresh one.
             if self.facts(t.base).is_some_and(|f| holds_depth_plane(&f, &t)) {
@@ -2791,7 +2793,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 layers = layers.max(f.layers);
                 if let Some(old) = self.take_surface(t.base) {
+                    // The depth image the colour image's plane was exported from, lent and proved by the preflight
+                    // (`depth_lend.rs`), is the image of the bind again: the plane's bytes are copied into it below.
+                    let lent = self.wrote(t.base, &old) && depth_layout.is_some_and(|p| self.lend_matches(&t, p, t.base, &old));
                     planes.push((t.base, PlaneOf::Depth, old));
+                    if lent {
+                        stencil_kept = self.lend_stencil_matches(&t);
+                        self.restore_lent(t.base);
+                    }
                 }
             }
         }
@@ -2827,29 +2836,35 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let first_use = self.active.surfaces.get(&t.base).is_some_and(|e| e.touched != self.contents.frame_no);
         self.touch(io, t.base, same, t.compressed);
         if depth && t.stencil_base != 0 && t.stencil_base != t.base && self.depth_bindings.stencil_of.get(&t.stencil_base) != Some(&t.base) {
-            if self.facts(t.stencil_base).is_some_and(|f| holds_stencil_plane(&f, &t)) {
+            if self.facts(t.stencil_base).is_some_and(|f| self.holds_stencil_plane_here(&f, &t)) {
                 self.touch(io, t.stencil_base, true, false);
             }
             match self.facts(t.stencil_base) {
-                Some(f) if holds_stencil_plane(&f, &t) => {
-                    let e = &self.active.surfaces[&t.stencil_base];
-                    if e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd)) {
+                Some(f) if self.holds_stencil_plane_here(&f, &t) => {
+                    let (bound, compressed, wrote, range, held_layers) = {
+                        let e = &self.active.surfaces[&t.stencil_base];
+                        (e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd)), e.compressed(), self.wrote(t.stencil_base, e), e.range, e.layers)
+                    };
+                    if bound {
                         return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
                     }
-                    if self.wrote(t.stencil_base, e) {
+                    // A lent depth image's tiled stencil plane (`StencilLend`): the image's own stencil aspect holds the values and the
+                    // colour copy, which no one wrote since the export, is dropped.
+                    let kept = stencil_kept && !compressed;
+                    if !kept && wrote {
                         // A colour image supplies a plain stencil plane. AMD
                         // DB_STENCIL_INFO.TILE_STENCIL_DISABLE controls whether
                         // the plane's bytes alone hold its values.
-                        if t.stencil_tiled || e.compressed() {
+                        if t.stencil_tiled || compressed {
                             return Err(self.put_back_planes(planes, name::TARGET_STENCIL_STORAGE_CHANGED));
                         }
-                        let slice = stencil.map(|r| (r.base, r.len / u64::from(t.layers)));
-                        if e.range != slice || slice.is_none() {
+                        let slice = stencil.map(|r| (r.base, r.len / u64::from(t.layers) * u64::from(held_layers)));
+                        if range != slice || slice.is_none() {
                             return Err(self.put_back_planes(planes, name::TARGET_STENCIL_LAYOUT_CHANGED));
                         }
                     }
                     if let Some(old) = self.take_surface(t.stencil_base) {
-                        planes.push((t.stencil_base, PlaneOf::Stencil, old));
+                        planes.push((t.stencil_base, if kept { PlaneOf::StencilKept } else { PlaneOf::Stencil }, old));
                     }
                 }
                 Some(_) => return Err(self.put_back_planes(planes, name::SURFACE_ALIAS)),
@@ -2941,6 +2956,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Err(why) = self.import_target_planes::<WHAT_IF>(io, &t, planes, shadow.as_deref_mut(), part) {
             return rdna::decide!(P, evaluation, "draw.target.initial_contents.import_refused", Err(why));
         }
+        self.lend_done(t.base);
         // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
         if depth && t.stencil {
             self.depth_bindings.stencil_of.insert(t.stencil_base, t.base);

@@ -1989,6 +1989,7 @@ pub(super) mod tests {
     #[test]
     #[ignore]
     fn the_resolve_on_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use super::super::bindless::{Key, Purpose, Value};
         use super::super::issue::seam::Recorder;
         let _one_stream = super::super::bindless::one_stream();
@@ -2083,6 +2084,7 @@ pub(super) mod tests {
     #[test]
     #[ignore]
     fn a_device_read_sampler_is_looked_up_under_its_views_mapping() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use super::super::bindless::{Key, Value, border_word};
         use super::super::images::BORDER_INT;
         use super::super::issue::seam::Recorder;
@@ -2173,6 +2175,7 @@ pub(super) mod tests {
     #[test]
     #[ignore]
     fn a_chain_through_a_pointer_on_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use super::super::issue::seam::Recorder;
         let _one_stream = super::super::bindless::one_stream();
         crate::gpu::vk::init().unwrap();
@@ -2264,6 +2267,7 @@ pub(super) mod tests {
     #[test]
     #[ignore]
     fn the_args_job_on_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use super::super::issue::seam::Recorder;
         use rdna::kernels as k;
         let _one_stream = super::super::bindless::one_stream();

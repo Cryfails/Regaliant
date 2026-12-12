@@ -4451,8 +4451,10 @@ mod tests {
             assert!(self.spine.wait_done(self.slot, pending, Duration::from_secs(10)));
             self.spine.submit_binds().unwrap();
             // A bare unbind may have no subsequent graphics batch yet.
-            // Wait for it on the actual device before inspecting its value.
-            unsafe { crate::gpu::vk::ctx().device.device_wait_idle().unwrap() };
+            // Wait for it on the actual device before inspecting its value. Through `Ctx::wait_idle`, which holds every queue: Vulkan,
+            // vkDeviceWaitIdle, "Host access to all VkQueue objects created from device must be externally synchronized" (the spine
+            // threads submit on the main queue meanwhile).
+            crate::gpu::vk::ctx().wait_idle();
             self.spine.bind_done()
         }
 

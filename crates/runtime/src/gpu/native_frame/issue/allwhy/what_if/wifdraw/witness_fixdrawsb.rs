@@ -506,6 +506,8 @@ pub(crate) fn depth_import_preflight() -> WitnessBatch {
         verify(&rig, target, Err(plane.storage_error()));
         rig.0.active.surfaces.get_mut(&base).unwrap().dcc = false;
     }
+    // The multisample cases are the no-route case: the made-up device offers no multisample plane move (`plane_msaa.rs`).
+    rig.0.refills.plane_msaa = Some(crate::gpu::native_frame::images::plane_msaa::PlaneMsaaOffer::NONE);
     for samples in [2, 4, 8] {
         let multisample = TargetSpec { samples, ..target };
         for base in [DEPTH, STENCIL] { rig.0.active.surfaces.get_mut(&base).unwrap().samples = samples; }
@@ -514,6 +516,24 @@ pub(crate) fn depth_import_preflight() -> WitnessBatch {
         verify(&rig, multisample, Err(name::IMAGE_MSAA_COPY));
         rig.0.active.surfaces.get_mut(&DEPTH).unwrap().native_made = true;
     }
+    // A depth plane the game stored through a colour T# and binds as depth again, its HTILE-backed depth image lent
+    // (`depth_lend.rs`): the bind takes the image back (`image.depth.import.written_plane_lent_back`); the plane's own storage is
+    // not proved again. The same plane with no lend is the compressed-source refusal above (`written_incompatible`).
+    let regs = depth_regs(false, true);
+    let target = depth_target_spec(&regs).unwrap();
+    let proof = depth_entry(target, &regs).depth_layout.unwrap();
+    let mut rig = Rig::new();
+    rig.0.refills.transfer_caps = Some(TransferCaps::of_device(true));
+    let mut source = import_source(target, DsPlane::Depth);
+    source.native_made = true;
+    rig.0.surf_insert(DEPTH, source);
+    rig.0.lend_depth(DEPTH, depth_entry(target, &regs));
+    let mut visit = Visit { at: AT, scope: &mut scope };
+    assert_eq!(rig.0.preflight_imports_for_target::<true>(&target, proof, Some(&mut visit)), Ok(()));
+    let mut evidence = Evidence::default();
+    rig.0.observe_preflight_imports(&target, proof, &mut evidence, Some(&mut visit));
+    assert!(!evidence.has_failure());
+    assert_eq!(rig.0.preflight_imports(&target, proof), Ok(()));
     scope.take_sealed()
 }
 

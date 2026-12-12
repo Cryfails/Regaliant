@@ -706,7 +706,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if jobs.is_empty() {
             return Ok(done);
         }
-        let c = ctx();
+        let c = self.device();
         // One zero buffer for every layer zeroed by this call: the largest region's bytes, held to the frame's fence.
         let zero_bytes = jobs.iter().map(|j| j.zero.bytes).max().unwrap_or(0);
         let zero_buffer = if zero_bytes > 0 {

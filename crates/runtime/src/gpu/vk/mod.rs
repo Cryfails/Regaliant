@@ -226,6 +226,14 @@ enum SparseQueue {
     Own(Mutex<vk::Queue>),
 }
 
+/// The queues `Ctx::wait_idle` holds for one device, as `[main, present, compute, copy, own sparse]`: main always, each other queue when the
+/// device made it, the own sparse queue only for `SparseQueue::Own` (the main, copy and compute choices are those queues, already counted).
+/// Every queue the device made is in the list (Vulkan, vkDeviceWaitIdle: host access to all VkQueue objects created from the device must be
+/// externally synchronized); `wait_idle` takes them in this order.
+fn idle_queues(present: bool, compute: bool, copy: bool, sparse: Option<&SparseQueue>) -> [bool; 5] {
+    [true, present, compute, copy, matches!(sparse, Some(SparseQueue::Own(_)))]
+}
+
 pub struct CopyQueue {
     pub family: u32,
     pub queue: Mutex<vk::Queue>,
@@ -237,6 +245,10 @@ pub struct CopyQueue {
 /// Actual vkQueueSubmit2 calls on the main queue and the compute queue (one per API call; `vksubmit` status line).
 pub static VK_SUBMITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CTX: OnceLock<Ctx> = OnceLock::new();
+/// Held across the whole of device creation: one device per process (the engine's rule: one `Ctx`, whose handles the direct device's
+/// `OnceLock`s and every store share). Vulkan allows several VkDevices in one process; two threads that both found `CTX` empty would each
+/// make one and the loser's would be dropped with objects made on it.
+static INIT_ONE: Mutex<()> = Mutex::new(());
 
 /// What the device lets a module declare about floats (`VkPhysicalDeviceFloatControlsProperties`, Vulkan 1.2 core) and which shader types it
 /// reports, kept as the module-load check's input (`spirv_code::float_check`) and the modes' (`offer_modes::modes`); set when the device is
@@ -447,6 +459,12 @@ pub(in crate::gpu) fn init_with_cp_queue<P: rdna::seal::EvaluationPolicy>(
             crate::info!("gpu: loop watchdog limit {n} blocks per invocation (DS_LOOP_LIMIT)");
         }
     }
+    if CTX.get().is_some() {
+        return Ok(());
+    }
+    // One device per process: the second caller waits here, finds the device made and returns. A failed init leaves `CTX` empty, so the
+    // next caller tries again (as before). `init_inner` calls no init, so the lock cannot wait on itself.
+    let _one = INIT_ONE.lock();
     if CTX.get().is_some() {
         return Ok(());
     }
@@ -1761,7 +1779,10 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
                 device.store = native;
             }
         }
-        CTX.set(ctx).ok();
+        if CTX.set(ctx).is_err() {
+            // Unreachable under `INIT_ONE`; named, never dropped silently (the second device would leak with its objects).
+            return Err("vk_init_twice: a device was already made for this process".to_string());
+        }
         crate::info!("Vulkan memory heaps: {}", ctx_heaps());
         crate::info!("Vulkan memory types: {}", ctx_types());
         Ok(())
@@ -3294,13 +3315,19 @@ impl Ctx {
     /// created with VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR"). Source: the Vulkan reference pages vkDeviceWaitIdle(3) and
     /// vkQueueSubmit2(3), registry.khronos.org/vulkan/specs/latest/man/html/ (fetched 2026-12-08). The port creates no queue with that bit, so a
     /// thread that waits for the whole device cannot do it while another thread submits (a submit and a wait for idle at once lost the device,
-    /// or returned work that was not done). Queue locks are taken in the order main, present, compute, copy; no other path holds two. Cost:
-    /// none on a frame path (teardown and tests only).
+    /// or returned work that was not done). Queue locks are taken in the order main, present, compute, copy, own sparse queue (the queue made
+    /// for sparse binds when no other queue's family has the sparse-binding flag, `SparseQueue::Own`: a bind on it during the wait is the
+    /// same breach); no other path holds two. Cost: none on a frame path (teardown and tests only).
     pub fn wait_idle(&self) {
-        let _main = self.queue.lock();
-        let _present = self.present_queue.as_ref().map(|q| q.lock());
-        let _compute = self.compute.as_ref().map(|q| q.queue.lock());
-        let _copy = self.copy.as_ref().map(|q| q.queue.lock());
+        let held = idle_queues(self.present_queue.is_some(), self.compute.is_some(), self.copy.is_some(), self.sparse_queue.as_ref());
+        let _main = held[0].then(|| self.queue.lock());
+        let _present = self.present_queue.as_ref().filter(|_| held[1]).map(|q| q.lock());
+        let _compute = self.compute.as_ref().filter(|_| held[2]).map(|q| q.queue.lock());
+        let _copy = self.copy.as_ref().filter(|_| held[3]).map(|q| q.queue.lock());
+        let _own_sparse = match self.sparse_queue.as_ref() {
+            Some(SparseQueue::Own(q)) if held[4] => Some(q.lock()),
+            _ => None,
+        };
         unsafe { self.device.device_wait_idle().map_err(vk_lost("vkDeviceWaitIdle")).ok() };
     }
 
@@ -3329,5 +3356,73 @@ impl Ctx {
         let si = vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(waits).signal_semaphore_infos(&ss);
         VK_SUBMITS[0].fetch_add(1, Ordering::Relaxed);
         unsafe { self.device.queue_submit2(*q, &[si], fence).map_err(vk_lost("vkQueueSubmit2")) }
+    }
+}
+
+#[cfg(test)]
+mod one_device_tests {
+    use super::*;
+
+    /// Every queue the device made is held by `Ctx::wait_idle` (Vulkan, vkDeviceWaitIdle: host access to all VkQueue objects created from
+    /// the device must be externally synchronized): main always, the present, compute and copy queues when made, and the queue made for
+    /// sparse binds only when it is a queue of its own. Must change nothing: no sparse queue, or one that is the main, copy or compute queue,
+    /// holds the same four as before (those queues are in the list already).
+    #[test]
+    fn wait_idle_holds_every_queue_the_device_made() {
+        let own = SparseQueue::Own(Mutex::new(vk::Queue::null()));
+        let sparse: [(Option<&SparseQueue>, bool); 5] = [
+            (None, false),
+            (Some(&SparseQueue::Main), false),
+            (Some(&SparseQueue::Copy), false),
+            (Some(&SparseQueue::Compute), false),
+            (Some(&own), true),
+        ];
+        for present in [false, true] {
+            for compute in [false, true] {
+                for copy in [false, true] {
+                    for (queue, is_own) in sparse {
+                        let held = idle_queues(present, compute, copy, queue);
+                        assert_eq!(held, [true, present, compute, copy, is_own], "present {present} compute {compute} copy {copy} own sparse {is_own}");
+                        // Every queue made is held: the count is the number of queues the report made.
+                        let made = 1 + usize::from(present) + usize::from(compute) + usize::from(copy) + usize::from(is_own);
+                        assert_eq!(held.iter().filter(|h| **h).count(), made);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two threads that both find no device ask for one at once: one device is made (`INIT_ONE`), both get it, and a later ask is the
+    /// fast path. Runs in a child process of its own (a fresh `CTX`, and the only test there). Skipped by name when the machine has no
+    /// usable device.
+    #[test]
+    fn init_twice_at_once_makes_one_device() {
+        if !crate::mem::test_state::isolated(concat!(module_path!(), "::init_twice_at_once_makes_one_device")) {
+            return;
+        }
+        assert!(try_ctx().is_none(), "a fresh process has no device yet");
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let asks: Vec<_> = (0..2)
+            .map(|_| {
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    init()
+                })
+            })
+            .collect();
+        let results: Vec<Result<(), String>> = asks.into_iter().map(|t| t.join().expect("init does not panic")).collect();
+        if results.iter().any(|r| r.is_err()) {
+            // No device here: both asks fail alike and nothing is made (a failed init leaves CTX empty, the next ask tries again).
+            assert!(results.iter().all(|r| r.is_err()), "{results:?}");
+            assert!(try_ctx().is_none());
+            eprintln!("init_twice_at_once_makes_one_device skipped: no Vulkan device ({:?})", results[0]);
+            return;
+        }
+        let first = ctx() as *const Ctx;
+        assert!(init().is_ok());
+        assert_eq!(ctx() as *const Ctx, first, "one Ctx per process");
+        let props = unsafe { ctx().instance.get_physical_device_properties(ctx().pdev) };
+        eprintln!("DEVICE-RUN init_twice_at_once_makes_one_device: device '{}'", props.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     }
 }

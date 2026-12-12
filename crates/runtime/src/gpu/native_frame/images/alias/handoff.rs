@@ -1,0 +1,132 @@
+//! A write of one surface over bytes another held image covers: the PC way (R18, owner G397).
+//!
+//! Vulkan, "Memory Aliasing": a write through one alias leaves the contents of another alias undefined where the two share bytes. The PS5's
+//! result is that the memory holds exactly the bytes the writer wrote, so where the writer's bytes can be given, a native engine copies
+//! them explicitly and does not leave the other image unproven: the writer's image is written back to the arena (`sync_to_arena_of`:
+//! `vkCmdCopyImageToBuffer` and the tile kernel, the exact inverse of the detile) and the other image's cells are refilled from the arena by
+//! the detile kernel and `vkCmdCopyBufferToImage` (`refill_run`), before the first command that reads, loads or writes them. Nothing is
+//! copied while no command asks: the cells are only owed (`Record::alias`, `alias_owe`).
+//!
+//! Which handoffs this gives (everything else keeps today's mark, `take_from_partner`, the same name and order):
+//! - the writer is the surface's own image (not a stencil plane), its write ran and its extent names the cells it wrote: whole (a clear,
+//!   a whole cover: `Must::Whole`), so the bytes of those cells are the writer image's and no others; or in part (a rectangle, a store
+//!   of unproven extent, a write that names no level: `Must::Rect`, `Must::Nothing`, ALIAS-11), when each cell held the memory's newest
+//!   bytes before the write (`writer_cells_hold_memory`, `alias/partial.rs`), so the whole cell of the writer's image is the memory's after it;
+//! - the writer's layers can be written back (`writer_gives_bytes`: the static checks of `layer_verdict_with`);
+//! - the partner is held with a layout, a range and a layer stride, is not DCC or HTILE compressed (its bytes would be decoded by the
+//!   console's compressor, which a native engine does not do) and has one sample; a sparse partner's non-resident layers keep the device's
+//!   value and are left out (ALIAS-12), its resident cells are owed;
+//! - the partner's cells can be refilled (`partner_takes_bytes`: the checks of `refill_plan_with` that depend on the image alone, with the
+//!   device's own report for depth ranges, `TransferCaps`) and the transfer between the two shapes is not refused (`transfer_between`);
+//! - every cell the write meets lies on the partner's plane bytes (a write that also meets a depth image's HTILE or stencil plane keeps
+//!   today's mark: those bytes are not texels).
+//! A writer that did not run (refused or skipped), a stencil plane, an unknown extent, and a partner without a layout are `alias_write_extent`
+//! as before: the cells are unproven and the cascade names the refused writer.
+//!
+//! Cost. Per distinct recorded write of a surface that has partners: a few comparisons per partner (`transfer_between`, the static checks),
+//! the `cells_meeting` call the old mark made too, and one insert into the partner's record. Nothing per draw. At the first use of an owed
+//! cell: the writer's layers under it are written back (about 2 times their bytes on the GPU), the partner's own layer less the writer's
+//! spans too, and the cells are refilled (about 3 times their bytes); see `guestsync.rs` and `refill.rs`.
+
+use crate::gpu::native_frame::images::*;
+use rdna::seal::{Evaluation, Off};
+use super::{Spans, in_device_runs};
+use super::super::guestsync::{geometry, guest_plane};
+use super::super::ledger::family_of;
+use super::super::upload::{Transfer, TransferCaps, transfer_between};
+use super::super::refill::{take_color_format, take_depth_format, take_depth_plane, take_layout, take_reach, take_stride};
+
+/// Whether the engine can give the guest bytes of the image of `e` (`guestsync::layer_verdict_with` and `sync_to_arena_of`, the checks
+/// that depend on the image alone; the dynamic ones, unproven contents and two homes, refuse by their own names where the layer is
+/// written back).
+pub(in crate::gpu::native_frame::images) fn writer_gives_bytes(e: &Entry) -> bool {
+    let Some((_, slice, _)) = geometry(e) else { return false };
+    let Some((aspect, plane_bytes)) = guest_plane(e) else { return false };
+    let Ok(layout) = &e.layout else { return false };
+    slice > 0
+        && !layout.repack
+        && u64::from(plane_bytes) == 1u64 << layout.elem_log2
+        && !(layout.thick.is_some() && layout.mips.iter().any(|m| m.tail.is_some()))
+        && (e.samples == 1 || e.msaa_storage)
+        && (aspect != vk::ImageAspectFlags::DEPTH || e.checked_plane(DsPlane::Depth, e.image, (0, e.levels), (0, e.layers)).is_ok())
+}
+
+/// Whether the cells `cells` of the image of `p` can be refilled from the arena's bytes (`refill_plan_with`'s checks of the image alone:
+/// not compressed, a layout, a range and a layer stride, a depth format the device's report allows, a colour format of the layout's
+/// texel, a depth plane proven, each cell's reach), for a device that offers `caps`.
+pub(in crate::gpu::native_frame::images) fn partner_takes_bytes(p: &Entry, cells: &BTreeSet<(u32, u32)>, caps: TransferCaps) -> bool {
+    let off = || Evaluation::<Off>::off();
+    // A sparse partner's non-resident layers are not in `cells` (`alias_handoff` leaves them out, they keep the device's value): only resident cells are asked.
+    if p.compressed() || p.samples > 1 || cells.iter().any(|c| in_device_runs(&p.device_value, c.1)) {
+        return false;
+    }
+    let Some((layout, lo, slice)) = take_layout(&mut off(), p) else { return false };
+    let want: Vec<(u32, u32)> = cells.iter().map(|&(l, y)| (l, y)).collect();
+    if !take_stride(&mut off(), slice, layout, p.volume, &want) {
+        return false;
+    }
+    if take_depth_format(&mut off(), p.format, layout.elem_log2, caps).is_some() || !take_color_format(&mut off(), p.format, layout.elem_log2) {
+        return false;
+    }
+    if p.aspect.contains(vk::ImageAspectFlags::DEPTH)
+        && take_depth_plane(&mut off(), p, (0, p.levels.saturating_sub(1)), (0, p.layers)).is_err()
+    {
+        return false;
+    }
+    cells.iter().all(|&(level, layer)| take_reach(&mut off(), p, level, layer, lo + u64::from(layer) * slice, slice).is_some())
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// The recorded write of the surface at `canon` reached exactly `spans` (cell by cell, each cell written whole): decides whether the partner
+    /// at `b` is owed those bytes from the writer's image instead of being unproven by them, and if so records the debt. True: the partner's
+    /// cells are owed (served by `refill_run` after the writer's bytes were written back) and the old mark must not be made. False: the caller
+    /// makes today's mark. See the module text. Cost: see the module text.
+    pub(in crate::gpu::native_frame::images) fn alias_handoff(&mut self, canon: u64, b: u64, spans: &[(u64, u64)]) -> bool {
+        let caps = self.transfer_caps();
+        let (Some(w), Some(p)) = (self.active.surfaces.get(&canon), self.active.surfaces.get(&b)) else { return false };
+        let Some((lo, len)) = p.range else { return false };
+        if !writer_gives_bytes(w) {
+            return false;
+        }
+        // The bytes of the write that lie on the partner's plane, and the cells of the partner they meet: the same cells the old mark
+        // would make, none of them reached through an HTILE or stencil plane range.
+        let on_plane: Spans = spans.iter().filter_map(|&(a, e)| {
+            let (a, e) = (a.max(lo), e.min(lo.saturating_add(len)));
+            (a < e).then_some((a, e))
+        }).collect();
+        let Some(mut all) = p.cells_meeting(spans) else { return false };
+        let Some(mut cells) = p.cells_meeting(&on_plane) else { return false };
+        // ALIAS-12, device-value partner (a sparse image's non-resident layers): a write through another alias cannot change what a
+        // non-resident layer reads (Vulkan, `residencyNonResidentStrict`: "as if the resource was populated with 0", the write is discarded), so those
+        // cells are neither owed nor marked (`take_from_partner`'s rule); the resident cells get the handoff, over the bytes of those cells only.
+        let on_plane = if p.device_value.is_empty() {
+            on_plane
+        } else {
+            all.retain(|c| !in_device_runs(&p.device_value, c.1));
+            cells.retain(|c| !in_device_runs(&p.device_value, c.1));
+            let mut spans: Spans = cells.iter().filter_map(|&(l, y)| p.cell_span(l, y)).flat_map(|(ca, cz)| {
+                on_plane.iter().filter_map(move |&(a, z)| {
+                    let (a, z) = (a.max(ca), z.min(cz));
+                    (a < z).then_some((a, z))
+                })
+            }).collect();
+            spans.sort_unstable();
+            let mut merged: Spans = Vec::with_capacity(spans.len());
+            for (a, z) in spans {
+                match merged.last_mut() {
+                    Some(last) if last.1 >= a => last.1 = last.1.max(z),
+                    _ => merged.push((a, z)),
+                }
+            }
+            merged
+        };
+        if cells.is_empty() || cells != all || !partner_takes_bytes(p, &cells, caps) {
+            return false;
+        }
+        if matches!(transfer_between(&family_of(w), &family_of(p), caps), Transfer::Refuse(_)) {
+            return false;
+        }
+        self.alias_owe(canon, b, &on_plane, cells);
+        true
+    }
+}

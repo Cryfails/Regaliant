@@ -1177,7 +1177,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn make_image_predicate<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>, spec: &createinfo::CreateSpec, srgb_pair: Option<vk::Format>, sharing: &Option<Vec<u32>>,
         mut failure: impl FnMut(&mut D, CreateStage, vk::Image)) -> Result<(vk::Image, vk::DeviceMemory), &'static str> {
-        let c = ctx();
+        let c = self.device();
         let srgb_pair = w::with_image_evaluation(&self.contents.ledger.diagnostics, FORMAT_LIST_ROW, FORMAT_LIST_ROW.prerequisite,
             |evaluation| take_format_list(evaluation, srgb_pair),
             || take_format_list(&mut Evaluation::<SealOff>::off(), srgb_pair));
@@ -1296,7 +1296,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None
         };
         let start_hole = if saved_depth.is_some() { None } else { p.start_hole };
-        let c = ctx();
+        let c = self.device();
         let store_only = std::mem::take(&mut self.active.store_only_maker);
         let aspect = create_aspects(&self.contents.ledger.diagnostics, p.format, p.samples)?;
         let depth = aspect != vk::ImageAspectFlags::COLOR;
@@ -1926,7 +1926,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         }
-        let c = ctx();
+        let c = self.device();
         let range = full_range(aspect, p.levels, p.layers);
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
@@ -2038,7 +2038,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut done: BTreeSet<u32> = BTreeSet::new();
         let mut fills: Vec<msaaimg::Fill> = Vec::new();
         let mut device_value: Vec<(u32, u32)> = Vec::new();
-        let c = ctx();
+        let c = self.device();
         self.contents.ledger.diagnostics.what_if(|v| {
             v.result(w::FILL_MSAA, 0, &m.offer.contents, Some(p.base));
             let layout = p.layout.as_ref().map_err(|r| r.name());
@@ -2195,7 +2195,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if layers.is_empty() {
             return Ok(None);
         }
-        let c = ctx();
+        let c = self.device();
         let stride = msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2);
         let total = stride * u64::from(ms.frags) * layers.len() as u64;
         let (buffer, memory, addr) = c.device_buffer_addressed(total, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
@@ -2259,7 +2259,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if layers.is_empty() {
             return Ok(None);
         }
-        let c = ctx();
+        let c = self.device();
         let mut at = 0u64;
         for l in &mut layers {
             for (r, w) in &mut l.mips {

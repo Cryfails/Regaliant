@@ -584,6 +584,7 @@ fn depth_map_copy(sparse: bool) {
 #[test]
 #[ignore = "needs the device"]
 fn a_fully_resident_prt_image_is_made_sparse_and_follows_a_late_unmap_and_a_remap_on_the_device() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     if !offered() {
         return;
     }
@@ -633,6 +634,7 @@ fn a_fully_resident_prt_image_is_made_sparse_and_follows_a_late_unmap_and_a_rema
 #[test]
 #[ignore = "needs the device"]
 fn a_fully_resident_prt_image_made_dense_follows_a_late_unmap_on_the_device() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     crate::gpu::vk::init().unwrap();
     for shape in SHAPES {
         let desc = format!("{}x{} lv{} x{}", shape.w, shape.h, shape.levels, shape.layers);
@@ -663,6 +665,7 @@ fn a_fully_resident_prt_image_made_dense_follows_a_late_unmap_on_the_device() {
 #[test]
 #[ignore = "needs the device"]
 fn an_image_outside_every_aperture_is_made_plain_on_the_device() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     crate::gpu::vk::init().unwrap();
     let mut r = Rig::new(Shape { w: 40, h: 24, levels: 3, layers: 2 }, true);
     let arena = Arc::new(DevArena { base: BASE, bytes: Mutex::new(r.arena_bytes()), nonres: Mutex::new(Vec::new()), aperture: (BASE + 0x100_0000, BASE + 0x200_0000) });
@@ -682,6 +685,7 @@ fn an_image_outside_every_aperture_is_made_plain_on_the_device() {
 #[test]
 #[ignore = "needs the device"]
 fn a_sub_block_image_is_made_sparse_by_its_own_flags_on_the_device() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     if !offered() {
         return;
     }
@@ -703,6 +707,7 @@ fn a_sub_block_image_is_made_sparse_by_its_own_flags_on_the_device() {
 #[test]
 #[ignore = "needs the device"]
 fn a_retired_sparse_image_is_held_until_the_real_bind_timeline_passes_its_unbinds() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     if !offered() {
         return;
     }
@@ -736,6 +741,7 @@ fn a_retired_sparse_image_is_held_until_the_real_bind_timeline_passes_its_unbind
 #[test]
 #[ignore = "needs the device"]
 fn the_device_gives_the_sparse_facts_of_the_images_the_store_makes() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     if !offered() {
         return;
     }
@@ -806,6 +812,7 @@ impl BindSink for MetaTrack {
 #[test]
 #[ignore = "needs the device"]
 fn a_depth_images_metadata_aspect_is_bound_with_the_metadata_flag_on_the_device() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     if !offered() {
         return;
     }
@@ -934,6 +941,7 @@ fn a_depth_images_metadata_aspect_is_bound_with_the_metadata_flag_on_the_device(
 #[test]
 #[ignore = "needs the device"]
 fn a_volume_takes_the_masked_upload_into_its_newly_mapped_3d_units_on_the_device() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     crate::gpu::vk::init().unwrap();
     let c = ctx();
     if !(c.sparse.usable() && c.sparse.image3d) {
@@ -988,6 +996,7 @@ fn a_volume_takes_the_masked_upload_into_its_newly_mapped_3d_units_on_the_device
 #[test]
 #[ignore = "needs the device"]
 fn a_multisampled_prt_image_follows_the_report_and_moves_its_planes_through_the_kernels_on_the_device() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     crate::gpu::vk::init().unwrap();
     let c = ctx();
     if !(c.storage_image_multisample && msaaimg::available()) {

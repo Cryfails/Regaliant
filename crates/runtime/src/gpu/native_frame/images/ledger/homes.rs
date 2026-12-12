@@ -61,6 +61,12 @@ impl WriteHomes {
         self.last == Some(key)
     }
 
+    /// The last image write is no longer one a repeat of can be skipped: a partner served from its bytes (`alias_forfeit`, refill.rs) holds
+    /// them as its own now, so the same write again reaches them again.
+    pub(in crate::gpu::native_frame::images) fn forget_last(&mut self) {
+        self.last = None;
+    }
+
     /// Notes `key` as the image write put last (call after its spans were put).
     pub(in crate::gpu::native_frame::images) fn set_last(&mut self, key: (u64, Extent)) {
         self.last = Some(key);

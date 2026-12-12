@@ -43,8 +43,9 @@ fn assert_store<D: ImageDiagnostics>(
     // The image store's initial values come from the flat constructor at 787a7196.
     let NativeImages {
         active, texture_decode, sampler_cache, srgb_views, depth_bindings, contents, aliases,
-        retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand,
+        retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand, device,
     } = &mut store;
+    assert!(device.get().is_none(), "a new store owns no device object");
     let create::ActiveImages { store_only_maker, surfaces, placer, cube_limits, create_offer } = active;
     assert!(create_offer.is_none());
     assert!(!*store_only_maker);
@@ -59,8 +60,9 @@ fn assert_store<D: ImageDiagnostics>(
     assert_eq!((srgb_limits.capacity(), *srgb_remade), (0, 0));
     assert!(srgb_family.is_empty());
 
-    let depth_layout::DepthBindings { depth_pattern, depth_moves, stencil_of } = depth_bindings;
+    let depth_layout::DepthBindings { depth_pattern, depth_moves, stencil_of, lent } = depth_bindings;
     assert!(depth_pattern.is_none());
+    assert!(lent.is_empty());
     assert_eq!(stencil_of.capacity(), 0);
     depth_moves.assert_cold();
     let ledger::Contents { parked, grown, ledger, frame_no, session_written, session_written_ranges } = contents;
@@ -82,9 +84,9 @@ fn assert_store<D: ImageDiagnostics>(
     assert_eq!((staging.capacity(), *staging_bytes), (0, 0));
     assert!(live_staging.is_none() && scratch.is_none());
 
-    let refill::RefillState { voided, fills, meta, transfer_caps, refill } = refills;
+    let refill::RefillState { voided, fills, meta, transfer_caps, plane_msaa, refill } = refills;
     assert_eq!((voided.len(), fills.capacity()), (0, 0));
-    assert!(meta.is_empty() && transfer_caps.is_none());
+    assert!(meta.is_empty() && transfer_caps.is_none() && plane_msaa.is_none());
     meta.add(4, 8, 0x0102_0304);
     assert_eq!(meta.find(4, 8), metaclear::Found::Whole(metaclear::MetaFill {
         lo: 4, hi: 8, word: 0x0102_0304, index: 0,

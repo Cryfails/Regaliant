@@ -1029,3 +1029,65 @@ fn a_waiting_sparse_image_does_not_hold_the_plain_images_behind_it() {
     assert_eq!(recv(&rx).1, vec![7]);
     finish(s, &dev);
 }
+
+// ---------------------------------------------------------------------------------------------
+// fixm6dev: a store that made no device object never reaches the process device
+// ---------------------------------------------------------------------------------------------
+
+/// A pure store (made-up handles; the process device, if any, is another test's) hands images to the reaper, releases staging, ends and drops:
+/// no Vulkan call is made for a handle no device made (Vulkan, vkDestroyImage: the image "must be a valid VkImage handle"; a parallel run
+/// destroyed made-up handles on the real device and lost it). The books are updated and the images counted in `NO_DEVICE_FREED`.
+#[test]
+fn a_store_that_made_no_device_object_never_reaches_the_process_device() {
+    // The process device is present when the machine has one: it must stay untouched by this store.
+    let _hold = crate::mem::test_state::device("a_store_that_made_no_device_object_never_reaches_the_process_device").ok();
+    let dev = Dev::new(4096, 64 * GIB);
+    let mut s = store();
+    assert!(s.owned_device().is_none(), "a new store owns no device object");
+    for n in 1..=3 {
+        let mut d = dev.clone();
+        s.active.placer.place(&mut d, img(n), 0, own(150 * MIB)).unwrap();
+        s.retirement.doomed.push((entry(base_of(n), n), 0, false));
+    }
+    s.retirement.reaps = 9;
+    let (gate, calm) = (Gate::open(), Rep::one(0, 40 * GIB));
+    let before = super::super::evict::NO_DEVICE_FREED.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        s.reap_with(&gate, &calm);
+    }
+    // The flip's own entry takes the same path as `reap_with` (no device: no budget, no Vulkan call).
+    s.reap_evict(&gate);
+    s.stop_reaper();
+    let freed = super::super::evict::NO_DEVICE_FREED.load(Ordering::Relaxed) - before;
+    assert!(freed >= 3, "the three images were counted as freed without a device: {freed}");
+    assert!(s.active.placer.placed_of(&[img(1), img(2), img(3)]).iter().all(Option::is_none), "the placer's books gave their ranges back");
+    // Staging a pure store holds is made-up too.
+    s.hold(super::super::super::memstat::Kind::Upload, vk::Buffer::from_raw(7), vk::DeviceMemory::from_raw(7), 64);
+    s.release_staging();
+    assert!(s.transfers.staging.is_empty());
+    // And the store ends holding a surface with made-up handles: the drop makes no Vulkan call.
+    s.surf_insert(base_of(9), entry(base_of(9), 9));
+    assert!(s.owned_device().is_none());
+    drop(s);
+}
+
+/// Must change nothing: a store that made a device object remembers the process device, its staging is destroyed on it, and its drop and
+/// reaper take the same path as before.
+#[test]
+fn a_store_that_made_a_device_object_owns_the_process_device_and_frees_as_before() {
+    let Ok(hold) = crate::mem::test_state::device("a_store_that_made_a_device_object_owns_the_process_device_and_frees_as_before") else { return };
+    let mut s = store();
+    let c = s.device();
+    assert!(std::ptr::eq(c, hold.ctx), "one device per process");
+    assert!(std::ptr::eq(s.owned_device().unwrap(), hold.ctx));
+    let (buffer, memory, _) = c.host_buffer(4096, vk::BufferUsageFlags::TRANSFER_SRC).expect("a host buffer");
+    s.hold(super::super::super::memstat::Kind::Upload, buffer, memory, 4096);
+    assert_eq!(s.transfers.staging.len(), 1);
+    s.release_staging();
+    assert!(s.transfers.staging.is_empty(), "the device buffer was destroyed");
+    // The reaper's free of a store with a device runs on the device (nothing to free here: the counter does not move).
+    let before = super::super::evict::NO_DEVICE_FREED.load(Ordering::Relaxed);
+    s.reap_evict(&Gate::open());
+    s.stop_reaper();
+    assert_eq!(super::super::evict::NO_DEVICE_FREED.load(Ordering::Relaxed), before, "a device store never counts a no-device free");
+}

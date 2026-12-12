@@ -1385,6 +1385,7 @@ impl<P: PicturePolicy, F: WriterFence> Drop for VkRecorder<P, F> {
 #[cfg(test)]
 #[test]
 fn fixrsparse_empty_strict_frame_keeps_its_submission_count() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     use super::super::images::sparse::host::ReplayBind;
 
     let _stream = super::super::bindless::one_stream();
@@ -2258,6 +2259,7 @@ mod tests {
     #[test]
     #[ignore]
     fn recorder_hazard_rules_on_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         crate::gpu::vk::init().unwrap();
         let c = ctx();
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
@@ -2278,6 +2280,7 @@ mod tests {
     #[test]
     #[ignore]
     fn recorder_on_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         crate::gpu::vk::init().unwrap();
         let c = ctx();
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;

@@ -445,7 +445,7 @@ fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
         samples: 1,
     };
     #[derive(Clone, Copy)]
-    enum Source { Missing, Foreign, Owned, Bound, Unwritten, Multisample, Restricted, Compatible, Compressed }
+    enum Source { Missing, Foreign, Owned, Bound, Unwritten, Multisample, Restricted, Compatible, Lent, Compressed }
     let cases = [
         (DsPlane::Depth, "depth_absent", Source::Missing, Ok(())),
         (DsPlane::Stencil, "stencil_absent", Source::Missing, Ok(())),
@@ -461,6 +461,7 @@ fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
         (DsPlane::Depth, "depth_restricted", Source::Restricted, Err(IMAGE_REFILL_DEPTH_RANGE)),
         (DsPlane::Depth, "depth_written_compatible", Source::Compatible, Ok(())),
         (DsPlane::Stencil, "stencil_written_compatible", Source::Compatible, Ok(())),
+        (DsPlane::Depth, "depth_written_plane_lent_back", Source::Lent, Ok(())),
         (DsPlane::Depth, "depth_written_incompatible", Source::Compressed, Err(DsPlane::Depth.storage_error())),
         (DsPlane::Stencil, "stencil_written_incompatible", Source::Compressed, Err(DsPlane::Stencil.storage_error())),
     ];
@@ -468,9 +469,19 @@ fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
         images.active.surfaces.clear();
         images.depth_bindings.stencil_of.clear();
         images.refills.transfer_caps = Some(TransferCaps::of_device(!matches!(source, Source::Restricted)));
-        let t = TargetSpec { samples: if matches!(source, Source::Multisample) { 2 } else { 1 }, ..target };
+        // The multisample witnesses are the no-route case (`plane_msaa.rs` has its own tests of every offer): the made-up device offers none.
+        images.refills.plane_msaa = Some(plane_msaa::PlaneMsaaOffer::NONE);
+        images.depth_bindings.lent = Default::default();
+        let lent = matches!(source, Source::Lent);
+        let t = TargetSpec { samples: if matches!(source, Source::Multisample) { 2 } else { 1 }, compressed: lent, ..target };
         let stencil = stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap();
-        let proof = DepthLayout::for_target(&t, None, Some(stencil)).unwrap();
+        // The lent plane is an HTILE-backed depth image (RDNA2 DB_Z_INFO.TILE_SURFACE_ENABLE) with its stencil plane untiled.
+        let meta = lent.then(|| {
+            let stride = depth_layout::htile_stride(&t, true).expect("the HTILE stride of the fixture target");
+            MetaBind { base: t.base + 0x4000_0000, size: Ok(stride * u64::from(t.layers)), pipe_aligned: true,
+                kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: true } }
+        });
+        let proof = DepthLayout::for_target(&t, meta.as_ref(), Some(stencil)).unwrap();
         let plane = proof.plane(which).unwrap();
         let base = plane.range().base;
         if !matches!(source, Source::Missing) {
@@ -482,7 +493,7 @@ fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
             };
             let mut held = entry(base, plane.remap_reference_layout().unwrap(), format, Made::Texture, 1, 1);
             held.samples = t.samples;
-            held.native_made = matches!(source, Source::Multisample | Source::Restricted | Source::Compatible | Source::Compressed);
+            held.native_made = matches!(source, Source::Multisample | Source::Restricted | Source::Compatible | Source::Lent | Source::Compressed);
             held.dcc = matches!(source, Source::Compressed);
             if matches!(source, Source::Bound) {
                 held.bound_writer = Some((images.contents.frame_no, images.contents.ledger.cmd));
@@ -491,6 +502,14 @@ fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
                 images.depth_bindings.stencil_of.insert(base, t.base);
             }
             images.active.surfaces.insert(base, held);
+            if lent {
+                let desc = target_desc(&t, true).unwrap();
+                let layout = NativeLayout::for_game(&desc).unwrap();
+                let mut depth = entry(t.base, layout, t.format, Made::Depth, 1, t.layers);
+                (depth.width, depth.height, depth.samples, depth.aspect) = (t.width, t.height, t.samples, vkformat::image_aspects(t.format));
+                depth.depth_layout = Some(proof);
+                images.lend_depth(base, depth);
+            }
         }
         let diag = &images.contents.ledger.diagnostics;
         supply(diag, PLANE_IMPORT_ROW, class, Provenance::Premise {
@@ -501,6 +520,7 @@ fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
     }
     images.active.surfaces.clear();
     images.depth_bindings.stencil_of.clear();
+    drop(images.depth_bindings.lent.entries());
 }
 
 fn color_plan(samples: u32) -> Plan {

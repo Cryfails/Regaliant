@@ -78,7 +78,7 @@ mod parity_pictures;
 
 use create::{createinfo, memplace};
 pub(super) use createinfo::{CUBE_EXTENT_NOT_SQUARE, image_create_shape_violation};
-use depth_layout::{msaaimg, planes};
+use depth_layout::{msaaimg, plane_msaa, planes};
 pub(in crate::gpu) use depth_layout::depth_restore;
 pub(crate) use depth_layout::depth_restore::RestoreProof;
 #[cfg(test)]
@@ -369,6 +369,25 @@ pub mod name {
     /// A copy between a multisampled image and a differently shaped one (a refill of a stale multisampled cell through the arena, a stand-in's
     /// copy): only a direct copy of an image of the same shape is made, since the buffer copies take a one-sample image.
     pub const IMAGE_MSAA_COPY: &str = "image_msaa_copy_unserved";
+    /// A multisampled depth or stencil plane and its colour image whose formats Vulkan does not list as size-compatible for a bit-wise
+    /// depth-stencil to colour copy (Vulkan Formats, "Compatible Formats for Depth-Stencil to/from Color Copies"): no route moves the samples
+    /// exactly (`plane_msaa.rs`).
+    pub const IMAGE_MSAA_PLANE_FORMAT: &str = "image_msaa_plane_format_unpaired";
+    /// A multisampled 32-bit float depth plane moved by the sample pass on a device that does not preserve float denormals, signed zero, infinity
+    /// and NaN (`shaderDenormPreserveFloat32`, `shaderSignedZeroInfNanPreserveFloat32`): a shader may flush or change them (`plane_msaa.rs`).
+    pub const IMAGE_MSAA_PLANE_FLOAT: &str = "image_msaa_plane_float_inexact";
+    /// A multisampled 16-bit (or 24-bit) depth plane without the maintenance8 copy: a sampled UNORM depth is a float and a float to UNORM write is
+    /// only "one of the two closest" values, so the pass is not proven exact (`plane_msaa.rs`).
+    pub const IMAGE_MSAA_PLANE_UNORM: &str = "image_msaa_plane_unorm_inexact";
+    /// A multisampled 32-bit depth import without the maintenance8 copy: writing `FragDepth` of a colour plane's float, which may be a NaN or an
+    /// infinity, is poison outside the depth range, and no CPU read may prove it holds none (`plane_msaa.rs`).
+    pub const IMAGE_MSAA_PLANE_DEPTH: &str = "image_msaa_plane_depth_nonfinite";
+    /// A multisampled plane move whose colour format has no `COLOR_ATTACHMENT` and `SAMPLED_IMAGE` use on the device (a guard: Vulkan's mandatory
+    /// format support lists both for the formats the move uses).
+    pub const IMAGE_MSAA_PLANE_ATTACHMENT: &str = "image_msaa_plane_attachment_unoffered";
+    /// A multisampled stencil plane moved by the sample pass to or from an 8-bit colour format other than R8_UINT: the conversion of a byte to a
+    /// signed or normalised value is not proven exact (`plane_msaa.rs`); the maintenance8 copy is.
+    pub const IMAGE_MSAA_PLANE_CONVERSION: &str = "image_msaa_plane_conversion_unproven";
     pub const IMAGE_MSAA_STENCIL_CLEAR_QUEUE: &str = "image_msaa_stencil_clear_queue";
     pub const IMAGE_STENCIL_CLEAR_QUEUE: &str = "image_stencil_clear_queue";
     pub const IMAGE_DEPTH_CLEAR_QUEUE: &str = "image_depth_clear_queue";
@@ -803,6 +822,8 @@ struct KeptRows {
 enum PlaneOf {
     Depth,
     Stencil,
+    /// The colour image of a lent depth image's HTILE-tiled stencil plane (`depth_lend.rs`): dropped at the bind, not copied.
+    StencilKept,
 }
 
 struct Staging {
@@ -836,6 +857,10 @@ pub(super) struct NativeImages<D: ImageDiagnostics = NoDiag> {
     srgb_views: srgbpair::ViewFamily,
     refills: refill::RefillState,
     frame_census: diagnostics::FrameCensus,
+    /// The process device, set by the first store method that makes or hands out a device object (`device`). A store that never made one
+    /// (the pure tests' stores hold made-up handles that no device made) has none: its drop, its reaper and its flip's reap never reach
+    /// the process device, which another test may be using. Vulkan, vkDestroyImage: the image "must be a valid VkImage handle".
+    device: std::sync::OnceLock<&'static crate::gpu::vk::Ctx>,
 }
 
 /// Surfaces a live engine retired, freed, and holds waiting for their queues (the `NFRAME LIVE` row).
@@ -1108,6 +1133,52 @@ impl NativeImages {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// The process device, for a store method that makes or hands out a device object: the store remembers that it owns some from now on
+    /// (`owned_device`). Cost: one atomic load after the first call; nothing per draw or dispatch.
+    #[inline]
+    pub(super) fn device(&self) -> &'static crate::gpu::vk::Ctx {
+        self.device.get_or_init(ctx)
+    }
+
+    /// The device if this store ever made a device object, else None: what a destroy, a reap or a drop may touch.
+    #[inline]
+    pub(super) fn owned_device(&self) -> Option<&'static crate::gpu::vk::Ctx> {
+        self.device.get().copied()
+    }
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// `ImageStore::mark_written_cover`; `handoff` false is the write that only unproves its partners (a test of that rule).
+    pub(super) fn mark_written_cover_with(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must, handoff: bool) {
+        self.stand.epoch += 1;
+        // A write that overwrote every texel of the cells it names (a clear, a whole cover) put those cells' bytes in the surface's image: a
+        // partner over them is owed them. A write of part of a cell leaves the rest of its bytes to whoever held them: today's mark.
+        if handoff && must == Must::Whole {
+            self.alias_wrote(base, Some((lo, hi, layers)));
+        } else if handoff {
+            // A part of the cells (ALIAS-11): handed over whole where each cell held the memory's newest bytes before the write.
+            self.alias_wrote_part(base, Some((lo, hi, layers)));
+        } else {
+            self.alias_write_extent(base, Some((lo, hi, layers)));
+        }
+        // A rectangle names texels of one level, in that level's extent; a surface whose levels have no 2D extent (a volume), or
+        // that is not held, proves nothing.
+        let must = match must {
+            Must::Rect { rect, .. } => match self.active.surfaces.get(&base) {
+                Some(e) if lo == hi && !e.volume && lo < e.levels => Must::Rect { rect, extent: ((e.width >> lo).max(1), (e.height >> lo).max(1)) },
+                _ => Must::Nothing,
+            },
+            m => m,
+        };
+        self.contents.ledger.record_command_write(base, lo, hi, layers, must);
+        // A clear or a fill of exactly these cells wrote every texel: the arena's older bytes are not owed them.
+        if must == Must::Whole {
+            self.refill_cleared(base, lo, hi, layers);
+        }
+        // The same rule as `mark_written`, over the bytes of the levels and layers recorded.
+        self.fills_subtract_written(base, Some((lo, hi, layers)));
+    }
+
     pub(super) fn with_diagnostics() -> Self {
         Self::default()
     }
@@ -1218,6 +1289,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.srgb_views.srgb_family.remove(&b);
             self.retire(b);
         }
+        self.drop_lends_meeting(&meets);
         n + self.retire_parked_meeting(gone)
     }
 
@@ -1288,15 +1360,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Frees the staging buffers of uploads whose submit has completed.
     pub fn release_staging(&mut self) {
-        let c = ctx();
+        let device = self.owned_device();
         let (mut bytes, mut n) = (0, 0);
         for s in self.transfers.staging.drain(..) {
             bytes += s.bytes;
             n += 1;
-            super::faultnames::forget(s.buffer);
-            unsafe {
-                c.device.destroy_buffer(s.buffer, None);
-                c.device.free_memory(s.memory, None);
+            // A buffer held by a store that made no device object is a made-up handle: nothing to destroy.
+            if let Some(c) = device {
+                super::faultnames::forget(s.buffer);
+                unsafe {
+                    c.device.destroy_buffer(s.buffer, None);
+                    c.device.free_memory(s.memory, None);
+                }
             }
         }
         self.transfers.staging_bytes = 0;
@@ -1318,7 +1393,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// held until the frame's end made a frame of many copies as large as all of them together. A larger one replaces it and the
     /// old one goes with the other buffers held until a submit has completed.
     fn scratch_for(&mut self, io: &mut Io<'_>, bytes: u64) -> Result<vk::Buffer, String> {
-        let c = ctx();
+        let c = self.device();
         if let Some((buffer, _, size)) = self.transfers.scratch {
             if size >= bytes {
                 // Vulkan spec, "Synchronization": a write after a read needs an execution dependency; the earlier copy out of the
@@ -1910,8 +1985,14 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn mark_written(&mut self, base: u64) {
         self.stand.epoch += 1;
-        self.alias_write_extent(base, None);
         let layers = self.whole_layers(base);
+        // The write names no level: its extent is the whole surface, handled as a write of part of its cells (ALIAS-11; `mark_written` has
+        // no production caller, the seam default and the live path's tests reach it). A surface not held keeps the unknown extent.
+        let last = self.active.surfaces.get(&self.canon(base)).map(|e| e.levels.saturating_sub(1));
+        match last {
+            Some(last) if self.canon(base) == base => self.alias_wrote_part(base, Some((0, last, layers))),
+            _ => self.alias_write_extent(base, None),
+        }
         self.contents.ledger.record_command_write(base, 0, 0, layers, Must::Whole);
         // A write through the surface leaves a proven fill of its memory standing only around it.
         self.fills_subtract_written(base, None);
@@ -1943,6 +2024,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.refills.meta = metaclear::Pending::default();
         self.invalidate_unknown_depth_writes();
         self.invalidate_unknown_color_writes();
+        self.drop_all_lends();
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
@@ -2156,24 +2238,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must) {
-        self.stand.epoch += 1;
-        self.alias_write_extent(base, Some((lo, hi, layers)));
-        // A rectangle names texels of one level, in that level's extent; a surface whose levels have no 2D extent (a volume), or
-        // that is not held, proves nothing.
-        let must = match must {
-            Must::Rect { rect, .. } => match self.active.surfaces.get(&base) {
-                Some(e) if lo == hi && !e.volume && lo < e.levels => Must::Rect { rect, extent: ((e.width >> lo).max(1), (e.height >> lo).max(1)) },
-                _ => Must::Nothing,
-            },
-            m => m,
-        };
-        self.contents.ledger.record_command_write(base, lo, hi, layers, must);
-        // A clear or a fill of exactly these cells wrote every texel: the arena's older bytes are not owed them.
-        if must == Must::Whole {
-            self.refill_cleared(base, lo, hi, layers);
-        }
-        // The same rule as `mark_written`, over the bytes of the levels and layers recorded.
-        self.fills_subtract_written(base, Some((lo, hi, layers)));
+        self.mark_written_cover_with(base, lo, hi, layers, must, true);
     }
 
     fn mark_depth_cover(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: Must) {
@@ -2690,6 +2755,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn attach_sparse(&mut self, host: Option<sparse::host::SharedBinder>, lane: Arc<sparse::feed::SparseLane>, pending: Arc<sparse::host::PendingMaps>) {
+        // A binder works on the process device: the store owns device objects from here on.
+        if host.is_some() {
+            self.device();
+        }
         self.sparse.host = host;
         self.sparse.lane = Some(lane);
         self.sparse.pending = Some(pending);
@@ -2763,6 +2832,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.frame_census.touches = [0; 3];
         self.frame_census.touches_native = [0; 3];
         self.refills.refill.new_frame();
+        self.carry_lends(f);
         self.refill_prune();
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();
@@ -2813,20 +2883,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 impl<D: ImageDiagnostics> Drop for NativeImages<D> {
     fn drop(&mut self) {
+        // Rust Reference, "Destructors": a panic in a destructor that runs while the thread unwinds from another panic aborts the process
+        // (exit code 0xc0000409 on Windows: the one failing test ends the whole test process and every other test's report with it).
+        // Nothing here may reach the device then: `ctx()` panics without one, and a store made without a device holds handles no device
+        // made. Vulkan, vkDestroyImage: the image "must be a valid VkImage handle". An unwinding thread leaves what the store holds, counted
+        // in one line (the thread is ending, the process device lives on); the cost is one thread-state read per store drop.
+        if std::thread::panicking() {
+            let held = self.active.surfaces.len() + self.contents.parked.len() + self.retirement.graveyard.len() + self.retirement.doomed.len() + self.sparse.discarded.len();
+            if held != 0 || self.transfers.scratch.is_some() {
+                crate::warn!("native images: dropped while the thread unwinds from a panic: {held} images and the transfer scratch are left to the device");
+            }
+            return;
+        }
+        let owned = self.owned_device();
         self.stop_reaper();
         if D::SAVED_REPLAY && let Some(host) = &self.sparse.host
             && let Err(why) = host.lock().submit_pending()
         {
             crate::warn!("native images: replay sparse binds at teardown: {why}");
         }
-        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
+        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }
-        let c = ctx();
+        // Device objects exist only in a store that made one (`device`): a store that holds entries and made none holds handles no device
+        // made (a store of the pure tests), so there is nothing to destroy, whether or not the process has a device (another test's), and
+        // `ctx()` would panic in a destructor.
+        let Some(c) = owned else {
+            crate::warn!("native images: dropped holding {} surfaces and no device object of its own: nothing to destroy", self.active.surfaces.len());
+            return;
+        };
         unsafe {
             c.wait_idle();
             self.depth_bindings.depth_moves.free(&self.active.placer);
-            let sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
+            let mut sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
+            sides.extend(self.depth_bindings.lent.entries());
             for e in self.retirement.graveyard.drain(..).chain(self.retirement.doomed.drain(..).map(|d| d.0)).chain(self.contents.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.active.surfaces.drain().map(|(_, e)| e)) {
                 for v in e.views.values() {
                     bindless::destroy_view(&c.device, *v);

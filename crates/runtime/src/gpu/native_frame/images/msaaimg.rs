@@ -436,7 +436,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn msaa_stage_with(&mut self, bytes: &[u8],
         row: Option<rdna::seal::RowKey<'static>>,
     ) -> Result<u64, &'static str> {
-        let c = ctx();
+        let c = self.device();
         let size = bytes.len() as u64;
         let (buffer, memory, ptr) = if D::WHAT_IF && let Some(row) = row {
             crate::gpu::native_frame::issue::allwhy::what_if::wifimg::with_image_evaluation(&self.contents.ledger.diagnostics, row, row.prerequisite,

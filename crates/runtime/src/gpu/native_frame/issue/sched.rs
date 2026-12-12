@@ -1259,6 +1259,7 @@ fn what_if_copy_keeps_destination_alignment_after_a_missing_source() {
 #[cfg(test)]
 #[test]
 fn what_if_cp_copy_and_fill_preserve_recording_and_bytes_in_all_four_cells() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     use super::allwhy::{Collect, CollectWithWhatIf, Collector};
     use super::allwhy::what_if::{Off, On};
     use super::super::{images::ImageAllWhyOnly, prtpics::policy::{Off as PicturesOff, Record}};
@@ -3221,6 +3222,7 @@ mod writer_log_tests {
 
     #[test]
     fn writer_log_batches_follow_baton_order_and_keep_record_and_fence_failures_separate() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         let _one = super::super::super::bindless::one_stream();
         if let Err(error) = crate::gpu::vk::init() {
             eprintln!("writer log device fixture unavailable: {error}");
@@ -3287,6 +3289,7 @@ mod writer_log_tests {
 
     #[test]
     fn writer_log_cp_packet_forms_and_what_if_off_parity() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         let _one = super::super::super::bindless::one_stream();
         if let Err(error) = crate::gpu::vk::init() {
             eprintln!("writer log device fixture unavailable: {error}");

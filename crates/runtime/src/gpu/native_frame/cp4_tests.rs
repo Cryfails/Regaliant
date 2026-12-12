@@ -97,9 +97,6 @@ impl ImageStore for Spy {
     }
 }
 
-/// One device test at a time (the queue is shared).
-static DEVICE: Mutex<()> = Mutex::new(());
-
 /// A one-frame test save (one 64 KiB block at `BASE`), a gfx queue that walks `stream` through `QueueHost` over the real arena and
 /// recorder, and what the image store was told, in order.
 fn walk_stream(tag: &str, stream: &[u32]) -> Option<Vec<Told>> {
@@ -171,7 +168,8 @@ fn cp_write_voids_fill_proof_through_queue_host() {
         pkt(op::COPY_DATA, &[5 | (5 << 8) | (1 << 16), 0x77, 0, lo(i), hi(i)]),
         pkt(op::WRITE_DATA, &[(5 << 8) | (1 << 16), lo(j), hi(j), 1, 2]),
     ]);
-    let _one = DEVICE.lock();
+    // One device test at a time: the process-wide group (a private lock here did not exclude the other device tests).
+    let _one = crate::mem::test_state::DEVICE.lock();
     let Some(told) = walk_stream("cp4write", &stream) else { return };
     assert_eq!(
         told,

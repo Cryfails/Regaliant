@@ -109,6 +109,31 @@ pub(crate) static MEM_BODY: GroupLock = GroupLock::new(200, "MEM_BODY");
 pub(crate) static ALL: [&GroupLock; 11] =
     [&ARM, &WHOLE, &PACKET, &STREAMS, &IMAGES, &BACKING, &SAVE, &RANGE_LOG, &PCACHE, &DEVICE, &MEM_BODY];
 
+/// The process device held for one test body: `DEVICE` (one test at a time uses a queue, the validation error list and the GPU timer) and
+/// the made device. Vulkan, Threading Behavior: a VkQueue's submit, wait and present need external synchronization, and the engine's queue
+/// locks keep one call at a time safe, not a test's whole sequence of submits and waits; two tests on one queue at once is how a parallel
+/// run lost the device.
+pub(crate) struct DeviceHold {
+    _group: GroupGuard,
+    pub(crate) ctx: &'static crate::gpu::vk::Ctx,
+}
+
+/// `DEVICE`, then the process device (`vk::init`, one `Ctx` per process however many tests ask), and the line every device run prints:
+/// `DEVICE-RUN <what>: device '<name>'`. Err (printed as "skipped"): the machine has no usable device. First lock of a test after
+/// `isolated`; a test that holds a lower-ranked group takes it before this one (`hold` order).
+pub(crate) fn device(what: &str) -> Result<DeviceHold, String> {
+    let group = DEVICE.lock();
+    if let Err(why) = crate::gpu::vk::init() {
+        eprintln!("{what} skipped: no Vulkan device ({why})");
+        return Err(why);
+    }
+    let ctx = crate::gpu::vk::ctx();
+    let props = unsafe { ctx.instance.get_physical_device_properties(ctx.pdev) };
+    let name = props.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    eprintln!("DEVICE-RUN {what}: device '{name}'");
+    Ok(DeviceHold { _group: group, ctx })
+}
+
 /// Takes several groups in rank order, whatever order they are named in. Panics when one is named twice.
 /// Two groups: one `hold` call, first line of the test.
 pub(crate) fn hold(groups: &[&'static GroupLock]) -> Vec<GroupGuard> {

@@ -1268,6 +1268,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for s in self.transfers.staging.drain(..) {
             bytes += s.bytes;
             n += 1;
+            super::faultnames::forget(s.buffer);
             unsafe {
                 c.device.destroy_buffer(s.buffer, None);
                 c.device.free_memory(s.memory, None);
@@ -1280,6 +1281,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// A buffer the recorded work reads or writes: held until a submit has completed.
     fn hold(&mut self, kind: super::memstat::Kind, buffer: vk::Buffer, memory: vk::DeviceMemory, bytes: u64) {
         super::memstat::held(kind, bytes);
+        // (Named in a device fault report: `faultnames`; forgotten where the buffer is destroyed.)
+        super::faultnames::note_held(buffer, bytes, kind.name(), self.contents.ledger.slot);
         self.transfers.staging_bytes += bytes;
         self.transfers.staging.push(Staging { buffer, memory, bytes, slot: self.contents.ledger.slot });
     }
@@ -1302,6 +1305,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let size = bytes.next_multiple_of(16 << 20);
         let (buffer, memory) = c.device_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)?;
+        super::faultnames::note_scratch(buffer, size);
         if let Some((b, m, old)) = self.transfers.scratch.replace((buffer, memory, size)) {
             self.hold(super::memstat::Kind::PlaneCopy, b, m, old);
         }
@@ -2818,6 +2822,7 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         }
         self.release_staging();
         if let Some((buffer, memory, _)) = self.transfers.scratch.take() {
+            super::faultnames::forget(buffer);
             unsafe {
                 c.device.destroy_buffer(buffer, None);
                 c.device.free_memory(memory, None);

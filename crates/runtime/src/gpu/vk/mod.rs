@@ -2379,8 +2379,10 @@ pub fn note_gpu_freed(buf: vk::Buffer) {
     }
 }
 
-/// Where a GPU address lies among the noted ranges.
-fn describe_address(a: u64) -> String {
+/// Where a GPU address lies: among the old core's noted ranges, and among the native owners' allocations
+/// (`native_frame::faultnames`: arena runs, frame-space blocks, the plane scratch, held staging, images), each owner asked
+/// once. `lo..=hi` is the fault range of the address info (`faultnames::fault_range`; a point lookup passes the address twice).
+fn describe_address(a: u64, lo: u64, hi: u64) -> String {
     let g = GPU_RANGES.lock();
     let now = crate::log::elapsed_ms();
     let mut hits: Vec<String> = g
@@ -2401,64 +2403,88 @@ fn describe_address(a: u64) -> String {
     if m != 0 && m <= a && a < m + (rdna::translate::PT_END - rdna::translate::PT_BASE) {
         hits.push(format!("in front end 2's mirror at guest {:#x}", rdna::translate::PT_BASE + (a - m)));
     }
+    hits.extend(crate::gpu::native_frame::faultnames::describe(a, lo, hi));
     if hits.is_empty() {
         // The nearest noted ranges below and above.
         let below = g.iter().filter(|r| r.va + r.size <= a).max_by_key(|r| r.va + r.size).map(|r| format!("{:#x} past the end of {}", a - (r.va + r.size), r.what));
         let above = g.iter().filter(|r| r.va > a).min_by_key(|r| r.va).map(|r| format!("{:#x} before {}", r.va - a, r.what));
-        hits.push(format!("in no noted range ({} ranges noted; {})", g.len(), [below, above].into_iter().flatten().collect::<Vec<_>>().join("; ")));
+        hits.push(format!("{} ({} old-core ranges noted; {})", crate::gpu::native_frame::faultnames::OUTSIDE, g.len(), [below, above].into_iter().flatten().collect::<Vec<_>>().join("; ")));
     }
     hits.join(" | ")
 }
 
-/// The device's account of a loss (VK_EXT_device_fault): description,
-/// faulting addresses with the noted ranges they fall in, vendor codes; the
-/// vendor binary goes to `gpu-fault.bin` in the run directory. Computed once.
-pub fn fault_report() -> String {
-    static REPORT: OnceLock<String> = OnceLock::new();
+/// Reads the device's fault report (VK_EXT_device_fault, `vkGetDeviceFaultInfoEXT`: a first call for the counts, a second
+/// for the infos) and the vendor binary, which is returned apart. Err: the call's own failure text.
+fn read_device_fault(c: &Ctx, f: &ash::ext::device_fault::Device) -> Result<(crate::gpu::native_frame::faultnames::RawFault, Vec<u8>), String> {
+    unsafe {
+        let mut counts = vk::DeviceFaultCountsEXT::default();
+        let r = (f.fp().get_device_fault_info_ext)(c.device.handle(), &mut counts, std::ptr::null_mut());
+        if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+            return Err(format!("vkGetDeviceFaultInfoEXT: {r}"));
+        }
+        let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+        let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+        let mut bin = vec![0u8; counts.vendor_binary_size as usize];
+        let mut info = vk::DeviceFaultInfoEXT::default();
+        info.p_address_infos = if addrs.is_empty() { std::ptr::null_mut() } else { addrs.as_mut_ptr() };
+        info.p_vendor_infos = if vendors.is_empty() { std::ptr::null_mut() } else { vendors.as_mut_ptr() };
+        info.p_vendor_binary_data = if bin.is_empty() { std::ptr::null_mut() } else { bin.as_mut_ptr().cast() };
+        let r = (f.fp().get_device_fault_info_ext)(c.device.handle(), &mut counts, &mut info);
+        if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
+            return Err(format!("vkGetDeviceFaultInfoEXT: {r}"));
+        }
+        let text = |p: &[std::ffi::c_char]| CStr::from_ptr(p.as_ptr()).to_string_lossy().into_owned();
+        let raw = crate::gpu::native_frame::faultnames::RawFault {
+            description: text(&info.description),
+            addresses: addrs.iter().take(counts.address_info_count as usize).map(|a| (format!("{:?}", a.address_type), a.reported_address, a.address_precision)).collect(),
+            vendors: vendors.iter().take(counts.vendor_info_count as usize).map(|v| (text(&v.description), v.vendor_fault_code, v.vendor_fault_data)).collect(),
+            binary_len: bin.len(),
+        };
+        Ok((raw, bin))
+    }
+}
+
+/// The device's account of a loss (VK_EXT_device_fault), as report lines: the description, every address info with its type,
+/// reported address and range and the native allocation that holds it (or `faultnames::OUTSIDE`), every vendor info, and
+/// where the vendor binary went. The binary is saved as bytes (never parsed) to `gpu-fault.bin` in the run directory of a
+/// development checkout (a player's log folder is what they attach to a public report: a line says so). A device without
+/// the extension gives `faultnames::NO_DEVICE_FAULT`. Read once (the first loss); later calls return the same lines.
+pub fn fault_report_lines() -> Vec<String> {
+    use crate::gpu::native_frame::faultnames as names;
+    static REPORT: OnceLock<Vec<String>> = OnceLock::new();
+    let Some(c) = try_ctx() else { return vec!["(no Vulkan device)".to_string()] };
     REPORT
         .get_or_init(|| {
-            let Some(c) = try_ctx() else { return String::new() };
-            let Some(f) = &c.fault else { return "(no VK_EXT_device_fault)".into() };
-            unsafe {
-                let mut counts = vk::DeviceFaultCountsEXT::default();
-                let r = (f.fp().get_device_fault_info_ext)(c.device.handle(), &mut counts, std::ptr::null_mut());
-                if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
-                    return format!("vkGetDeviceFaultInfoEXT: {r}");
-                }
-                let mut addrs = vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
-                let mut vendors = vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
-                let mut bin = vec![0u8; counts.vendor_binary_size as usize];
-                let mut info = vk::DeviceFaultInfoEXT::default();
-                info.p_address_infos = if addrs.is_empty() { std::ptr::null_mut() } else { addrs.as_mut_ptr() };
-                info.p_vendor_infos = if vendors.is_empty() { std::ptr::null_mut() } else { vendors.as_mut_ptr() };
-                info.p_vendor_binary_data = if bin.is_empty() { std::ptr::null_mut() } else { bin.as_mut_ptr().cast() };
-                let r = (f.fp().get_device_fault_info_ext)(c.device.handle(), &mut counts, &mut info);
-                if r != vk::Result::SUCCESS && r != vk::Result::INCOMPLETE {
-                    return format!("vkGetDeviceFaultInfoEXT: {r}");
-                }
-                let desc = CStr::from_ptr(info.description.as_ptr()).to_string_lossy().into_owned();
-                let mut out = vec![format!("device fault: '{desc}'")];
-                for a in addrs.iter().take(counts.address_info_count as usize) {
-                    out.push(format!("{:?} at {:#x} (precision {:#x}): {}", a.address_type, a.reported_address, a.address_precision, describe_address(a.reported_address)));
-                }
-                for v in vendors.iter().take(counts.vendor_info_count as usize) {
-                    let d = CStr::from_ptr(v.description.as_ptr()).to_string_lossy().into_owned();
-                    out.push(format!("vendor '{d}' code {:#x} data {:#x}", v.vendor_fault_code, v.vendor_fault_data));
-                }
-                // (The vendor's binary in development checkouts only: a player's log folder is
-                // what they attach to a public report.)
-                if !bin.is_empty() && crate::paths().layout == dsconfig::paths::Layout::Dev {
-                    if let Some(dir) = crate::run_dir() {
+            let Some(f) = &c.fault else { return names::fault_lines(None, &|_, _, _| Vec::new()) };
+            let (raw, bin) = match read_device_fault(c, f) {
+                Ok(r) => r,
+                Err(e) => return vec![e],
+            };
+            let mut out = names::fault_lines(Some(&raw), &|at, lo, hi| {
+                // (`describe_address` joins the old core's ranges and the native owners; one string per address.)
+                vec![describe_address(at, lo, hi)]
+            });
+            if !bin.is_empty() {
+                out.push(match (crate::paths().layout == dsconfig::paths::Layout::Dev, crate::run_dir()) {
+                    (false, _) => format!("vendor binary ({} bytes) not saved: a player install's log folder is attached to public reports", bin.len()),
+                    (true, None) => format!("vendor binary ({} bytes) not saved: no run directory", bin.len()),
+                    (true, Some(dir)) => {
                         let p = dir.join("gpu-fault.bin");
-                        if std::fs::write(&p, &bin).is_ok() {
-                            out.push(format!("vendor binary ({} bytes): {}", bin.len(), p.display()));
+                        match std::fs::write(&p, &bin) {
+                            Ok(()) => format!("vendor binary ({} bytes): {}", bin.len(), p.display()),
+                            Err(e) => format!("vendor binary ({} bytes) not saved: {e}", bin.len()),
                         }
                     }
-                }
-                out.join("; ")
+                });
             }
+            out
         })
         .clone()
+}
+
+/// `fault_report_lines` as one string (the old core's loss line and `checkpoint_report`).
+pub fn fault_report() -> String {
+    fault_report_lines().join("; ")
 }
 
 /// The queue's last checkpoints per pipeline stage, after a device loss

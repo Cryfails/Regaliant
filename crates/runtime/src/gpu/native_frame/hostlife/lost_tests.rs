@@ -26,6 +26,9 @@ impl Sink for Rec {
     fn end(&self, code: u32, reason: &str, after: Duration) {
         self.ends.lock().push((code, reason.to_string(), after));
     }
+    fn fault_report(&self) -> Vec<String> {
+        vec!["(no VK_EXT_device_fault)".to_string()]
+    }
 }
 
 /// Every result code the tests cover: the core range, and the swapchain, surface and full-screen codes a present or acquire returns.
@@ -94,7 +97,7 @@ fn hostlife_lost_at_present_reports_once_and_at_acquire_reports_once_more_does_n
     assert!(sink.logs.lock()[0].contains("vkQueuePresentKHR"));
     // The acquire that sees the same loss next adds nothing.
     assert_eq!(fake_acquire(Err(vk::Result::ERROR_DEVICE_LOST), &lost, &sink), Err(vk::Result::ERROR_DEVICE_LOST));
-    assert_eq!((sink.ends.lock().len(), sink.kept.lock().len(), sink.logs.lock().len()), (1, 1, 1));
+    assert_eq!((sink.ends.lock().len(), sink.kept.lock().len(), sink.logs.lock().len()), (1, 1, 2));
     // Each path alone, on a fresh flag, reports exactly once.
     for acquire_first in [true, false] {
         let lost = AtomicBool::new(false);
@@ -104,7 +107,7 @@ fn hostlife_lost_at_present_reports_once_and_at_acquire_reports_once_more_does_n
         } else {
             fake_present(Err(vk::Result::ERROR_DEVICE_LOST), &lost, &sink).ok();
         }
-        assert_eq!((sink.ends.lock().len(), sink.kept.lock().len(), sink.logs.lock().len()), (1, 1, 1), "acquire_first {acquire_first}");
+        assert_eq!((sink.ends.lock().len(), sink.kept.lock().len(), sink.logs.lock().len()), (1, 1, 2), "acquire_first {acquire_first}");
         assert!(sink.logs.lock()[0].contains(if acquire_first { "vkAcquireNextImageKHR" } else { "vkQueuePresentKHR" }));
     }
 }

@@ -18,6 +18,13 @@ pub enum Kind {
     Retired = 4,
 }
 
+impl Kind {
+    /// The kind's name in the counters line and in a device fault report (`faultnames`).
+    pub fn name(self) -> &'static str {
+        KINDS[self as usize]
+    }
+}
+
 const KINDS: [&str; 5] = ["upload", "plane_copy", "plane_export", "plane_import", "retired_images"];
 const Z: AtomicU64 = AtomicU64::new(0);
 static MADE_N: [AtomicU64; 5] = [Z; 5];

@@ -1099,7 +1099,11 @@ impl GpuArena {
         for i in 0..table.len() {
             let (base, len) = table.run(i);
             match c.device_buffer(len, usage) {
-                Ok((buffer, memory)) => runs.push(Run { base, len, buffer, memory }),
+                Ok((buffer, memory)) => {
+                    // (Named in a device fault report: `faultnames`; forgotten in `free_runs` and the drop.)
+                    super::super::faultnames::note_arena_run(buffer, base, len);
+                    runs.push(Run { base, len, buffer, memory });
+                }
                 Err(e) => {
                     free_runs(&runs);
                     return Err(format!("arena run {base:#x}+{len:#x}: {e}"));
@@ -1423,6 +1427,7 @@ impl GpuArena {
                         Ok(memory) => memory,
                         Err(name) => return rdna::decide!(P, evaluation, "wifcomp.fixcompc.cp_placement.allocation_refused", Err(name)),
                     };
+                    super::super::faultnames::note_frame_space(buffer, block, BLOCK_BYTES);
                     self.space_bufs.insert(block, (buffer, memory));
                     self.devver += 1;
                     added = Some((buffer, block, BLOCK_BYTES));
@@ -1474,6 +1479,7 @@ impl Drop for GpuArena {
         let c = ctx();
         unsafe {
             for (buffer, memory) in self.space_bufs.values() {
+                super::super::faultnames::forget(*buffer);
                 c.device.destroy_buffer(*buffer, None);
                 c.device.free_memory(*memory, None);
             }
@@ -1486,6 +1492,7 @@ fn free_runs(runs: &[Run]) {
     unsafe {
         c.wait_idle();
         for r in runs {
+            super::super::faultnames::forget(r.buffer);
             c.device.destroy_buffer(r.buffer, None);
             c.device.free_memory(r.memory, None);
         }

@@ -13,6 +13,9 @@
 //!   (`crate::keep_run`), logs once, then ends the game with `EXIT_DEVICE_LOST` and the player message after the
 //!   device's own reports are logged (`DEVICE_LOST_DELAY`, the old core's wait, `gpu::exec::lose_device`). Later
 //!   reports do nothing. The old core's own flag and rule (`exec::lose_device`) are unchanged.
+//! * Fault report: the first report also logs the device's own account of the loss before the game ends (`Sink::fault_report`:
+//!   VK_EXT_device_fault, every address named by the native allocation that holds it, `faultnames`; a device without the
+//!   extension logs `(no VK_EXT_device_fault)`). Once per loss, live and replay alike; a working device never calls it.
 //! * Failed start-up (`vk_init_failed`): a failed `vk::init` ends the game at once with `EXIT_NO_GPU` and the player
 //!   message, through the same sink (the old rule of `exec::enabled`, `crate::no_gpu_exit`).
 //! * Free paths (`is_lost`, `free_allowed`): after the flag no free path frees a Vulkan object (spec above: the
@@ -28,7 +31,8 @@
 //!   lists every such call in the native and shared Vulkan paths and fails on one that does not report.
 //!
 //! The exit and the message go through an injected `Sink` so the rules are tested without a process exit.
-//! Cost: nothing per frame or per command (one atomic load in a free path, a set-once swap in a failure path).
+//! Cost: nothing per frame or per command (one atomic load in a free path, a set-once swap in a failure path; the fault report is
+//! read once, in the first loss report).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -80,6 +84,10 @@ pub trait Sink {
     fn log(&self, line: &str);
     /// End the game with `code` and the player message for it, `reason` named in it, after `after` (zero: now).
     fn end(&self, code: u32, reason: &str, after: Duration);
+    /// The device's own account of the loss, as log lines: its fault report with every faulting address named by the native
+    /// allocation that holds it (`vk::fault_report_lines`; `faultnames::NO_DEVICE_FAULT` for a device without the extension).
+    /// Called once, by the first report, before `end`.
+    fn fault_report(&self) -> Vec<String>;
 }
 
 /// The first device-lost report on `lost`: sets the flag, keeps the run directory, logs once, ends the game with
@@ -90,6 +98,11 @@ pub fn report_device_lost(lost: &AtomicBool, sink: &dyn Sink, what: &str) -> boo
     }
     sink.keep_run("the GPU device was lost");
     sink.log(&format!("hostlife: the GPU device was lost ({what}): the game ends in {} s", DEVICE_LOST_DELAY.as_secs()));
+    // The device's own fault report, before the game ends (Vulkan spec, VK_EXT_device_fault: `vkGetDeviceFaultInfoEXT` is
+    // for a device that returned VK_ERROR_DEVICE_LOST, which is why this is the first report and nothing earlier).
+    for line in sink.fault_report() {
+        sink.log(&format!("hostlife: device fault: {line}"));
+    }
     sink.end(crate::EXIT_DEVICE_LOST, "the GPU device was lost", DEVICE_LOST_DELAY);
     true
 }
@@ -143,6 +156,10 @@ impl Sink for HostSink {
 
     fn log(&self, line: &str) {
         crate::error!("{line}");
+    }
+
+    fn fault_report(&self) -> Vec<String> {
+        crate::gpu::vk::fault_report_lines()
     }
 
     fn end(&self, code: u32, reason: &str, after: Duration) {

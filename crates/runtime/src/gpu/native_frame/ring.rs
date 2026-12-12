@@ -79,6 +79,12 @@ pub const CODE_GLOBAL_OUT_OF_EXTENT: u32 = rdna::translate::ring::CODE_GLOBAL_OU
 /// reads memory past the bytes the V# states; the engine binds the arena run behind the base for every access form, so only a lane past that
 /// run is named: the access read 0 or was dropped and the hole names that the data was not given. One code, one name, in every access form.
 pub const CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT: u32 = rdna::translate::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT;
+/// A lane ran an access through a V# the CPU left undecided (`fmtbuf::executed_only`, covdesc2v2): its TYPE is not 0, it has a word 3 bit no
+/// source lists, or a formatted access reads a FORMAT no source names. No source gives the access a result, so the refusal is named when a lane
+/// runs it, by the V# refusal's own name (`addr` the lane's byte offset, `extra` the plan's resource index).
+pub const CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED: u32 = rdna::translate::ring::CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED;
+pub const CODE_BUFFER_WORDS_UNMAPPED_EXECUTED: u32 = rdna::translate::ring::CODE_BUFFER_WORDS_UNMAPPED_EXECUTED;
+pub const CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED: u32 = rdna::translate::ring::CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED;
 /// A lane gave a 2D-array image instruction a slice outside the layers of the view bound to the image (`addr` the slice's bits, `extra`
 /// the view's layer count): for a 2D T# read as a one-layer 2D array every slice but 0, a texel nothing defines. The draw is marked.
 pub const CODE_IMAGE_SLICE_OUT_OF_RANGE: u32 = rdna::translate::ring::CODE_IMAGE_SLICE_OUT_OF_RANGE;
@@ -102,6 +108,9 @@ pub fn code_name(code: u32) -> Option<&'static str> {
         CODE_DESC_GPU_REFUSED => Some("desc_gpu_refused"),
         CODE_GLOBAL_OUT_OF_EXTENT => Some("global_out_of_extent"),
         CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT => Some("buffer_unchecked_out_of_extent"),
+        CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED => Some(crate::gpu::desc::V_TYPE_NOT_BUFFER),
+        CODE_BUFFER_WORDS_UNMAPPED_EXECUTED => Some(crate::gpu::desc::V_WORDS_UNMAPPED),
+        CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED => Some(super::fmtbuf::refusal::FORMAT_UNSUPPORTED),
         CODE_IMAGE_SLICE_OUT_OF_RANGE => Some("image_slice_out_of_range"),
         // The args job's refusals (`resolve.rs`, `rdna::kernels::JOB_ARGS`; statics, so guards and not patterns).
         // A V# the resolver kernel read whose TYPE (word 3 bits 31:30) is not 0, or that has a bit set that no source lists (word 3 bits 20:19 and 25):

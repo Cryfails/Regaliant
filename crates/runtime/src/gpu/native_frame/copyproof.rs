@@ -3592,9 +3592,11 @@ fn buffer_layout_with<P: EvaluationPolicy>(
 fn decide_buffer_layout<P: EvaluationPolicy>(
     v: &Vsharp, typed: bool, dwords: u8, evaluation: &mut Evaluation<'_, P>,
 ) -> Result<(), &'static str> {
-    // RDNA2 ISA Tables 33 and 37: ADD_TID and the two swizzle bits
-    // are distinct from the 14-bit linear byte stride.
-    if v.add_tid || v.raw[1] >> 30 != 0 {
+    // RDNA2 ISA Tables 33 and 37: ADD_TID and SWIZZLE_ENABLE change the address (the layout of the swizzled formula is not the affine
+    // mixed-radix layout of the lanes this proof evaluates: the dispatch itself runs on the device through the swizzled side of the translated
+    // accesses, and the words it stores stay what the device wrote, resolved by the device resolver). CACHE_SWIZZLE (word 1 bit 30) is
+    // inert: Table 37 "swizzle texture cache TC L0 cache banks" (`Vsharp::cache_swizzle`), it changes no address and no byte moved.
+    if v.add_tid || v.swizzle_en() {
         return rdna::decide!(P, evaluation, "wifcomp.copy.buffer_layout.addressing", Err(why::ADDRESSING));
     }
     if typed {
@@ -4200,11 +4202,15 @@ mod tests {
         assert_eq!(go(&base, [1, 1, 1]).unwrap().dst.len, 256);
         assert_eq!(go(&base, [0, 1, 1]).unwrap_err(), why::EMPTY);
         for d in [0usize, 4] {
-            for (word, bit) in [(1usize, 31u32), (1, 30), (3, 23)] {
+            for (word, bit) in [(1usize, 31u32), (3, 23)] {
                 let mut u = base.clone();
                 u[d + word] |= 1 << bit;
                 assert_eq!(go(&u, [1, 1, 1]).unwrap_err(), why::ADDRESSING, "descriptor {d} word {word} bit {bit}");
             }
+            // CACHE_SWIZZLE (covdesc2v2, COVDESC-0034) changes no address: the proof is what it is without the bit.
+            let mut u = base.clone();
+            u[d + 1] |= 1 << 30;
+            assert_eq!(go(&u, [1, 1, 1]), go(&base, [1, 1, 1]), "descriptor {d}: CACHE_SWIZZLE");
         }
         // The destination selects: component x from selector 5 (G) is a swizzled component.
         let mut u = base.clone();

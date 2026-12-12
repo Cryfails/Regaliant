@@ -59,11 +59,15 @@ pub(super) fn scalar_vsharp_range_with_linearity<W: Watch>(
     if W::ENABLED {
         super::fmtbuf::observe_vsharp_fields(Some(v.raw[3]), watch);
     }
-    super::fmtbuf::v_sharp_fields_watched(v, watch).map_err(|name| Why::at(name, v.base))?;
-    if !linearity(v) {
-        on_linearity(false);
-        return Err(Why::at(super::fmtbuf::refusal::SWIZZLED_SCALAR, v.base));
-    }
+    // (A scalar memory read does not read TYPE, FORMAT or the unlisted bits: ISA 7.2.1 "Buffer constant fields used: base_address, stride,
+    // num_records. Other fields are ignored", so the fields are recorded for the census and decide nothing; covdesc2v2, COVDESC-0045.)
+    let _fields_are_inert = super::fmtbuf::v_sharp_fields_watched(v, watch);
+    // A scalar memory read of a V# whose SWIZZLE_ENABLE or ADD_TID is set is a linear read, whatever the layout bits say: RDNA2 ISA 7.2.1,
+    // "Buffer constant fields used: base_address, stride, num_records. Other fields are ignored. Scalar memory read does not support
+    // swizzled buffers. Stride is used only for memory address bounds checking, not for computing the address to access." (the layout
+    // is a vector-memory property, `scalar_reads_of_a_swizzled_v_sharp_are_linear`). The layout test is still made (the census
+    // counts the swizzled ones) but decides nothing.
+    let _layout_is_linear = linearity(v);
     on_linearity(true);
     super::ranges::checked_scalar_span(v, watch)
         .ok_or_else(|| Why::at(refusal::IMAGE_TABLE_EXTENT, v.base & !3))

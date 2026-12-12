@@ -202,14 +202,22 @@ pub fn raw_layout_of(id: u16) -> Option<(u32, u32, RawKind)> {
 }
 
 /// The packed formats of a raw texel buffer element (`raw_word_of`): the whole element is one dword and its components are bit fields
-/// of it, X from the least significant bit (`rdna::format`: `bits`, X first).
+/// of it, X from the least significant bit (`rdna::format`: `bits`, X first). The four layouts are the four bit orders RDNA 2 ISA Table 47
+/// names (the name lists the components from the most significant bits down): `10_11_11` (X 11 bits), `2_10_10_10` (X 10 bits, W 2),
+/// `11_11_10` (X 10 bits) and `10_10_10_2` (X 2 bits, W 10). Each is served with every number format its ids list (covdesc2v2, COVDESC-0039
+/// and 0040: the raw route does the conversion in the translated program, `mem::raw_decode`, as Vulkan defines each, because Vulkan has a
+/// texel format for `10_11_11` FLOAT and `2_10_10_10` only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RawPacked {
-    /// X 11 bits, Y 11 bits, Z 10 bits: unsigned floats (Khronos Data Format Specification, "Unsigned 11-bit floating-point numbers"
-    /// and "Unsigned 10-bit floating-point numbers"); Vulkan `B10G11R11_UFLOAT_PACK32`.
+    /// X 11 bits, Y 11 bits, Z 10 bits: unsigned floats for ISA 36 (Khronos Data Format Specification, "Unsigned 11-bit floating-point
+    /// numbers" and "Unsigned 10-bit floating-point numbers"; Vulkan `B10G11R11_UFLOAT_PACK32`), or any other number format (ids 30 to 35).
     F10_11_11 = 1,
     /// X, Y, Z 10 bits, W the top 2 bits, one `RawKind` number format; Vulkan `A2B10G10R10_*_PACK32`.
     A2_10_10_10 = 2,
+    /// X 10 bits, Y 11 bits, Z 11 bits (ids 37 to 43; the float one has an unsigned 10-bit float X and 11-bit floats Y and Z).
+    P11_11_10 = 3,
+    /// X 2 bits, Y, Z, W 10 bits (ids 44 to 49).
+    P10_10_10_2 = 4,
 }
 
 impl RawPacked {
@@ -217,6 +225,8 @@ impl RawPacked {
         match c {
             1 => Some(RawPacked::F10_11_11),
             2 => Some(RawPacked::A2_10_10_10),
+            3 => Some(RawPacked::P11_11_10),
+            4 => Some(RawPacked::P10_10_10_2),
             _ => None,
         }
     }
@@ -231,50 +241,62 @@ impl RawPacked {
             (RawPacked::A2_10_10_10, 1) => Some((10, 10)),
             (RawPacked::A2_10_10_10, 2) => Some((20, 10)),
             (RawPacked::A2_10_10_10, 3) => Some((30, 2)),
+            (RawPacked::P11_11_10, 0) => Some((0, 10)),
+            (RawPacked::P11_11_10, 1) => Some((10, 11)),
+            (RawPacked::P11_11_10, 2) => Some((21, 11)),
+            (RawPacked::P10_10_10_2, 0) => Some((0, 2)),
+            (RawPacked::P10_10_10_2, 1) => Some((2, 10)),
+            (RawPacked::P10_10_10_2, 2) => Some((12, 10)),
+            (RawPacked::P10_10_10_2, 3) => Some((22, 10)),
             _ => None,
         }
     }
 
     pub fn comps(self) -> u32 {
         match self {
-            RawPacked::F10_11_11 => 3,
-            RawPacked::A2_10_10_10 => 4,
+            RawPacked::F10_11_11 | RawPacked::P11_11_10 => 3,
+            RawPacked::A2_10_10_10 | RawPacked::P10_10_10_2 => 4,
         }
     }
 }
 
 /// The value of the log2 field of the raw word (`raw_word`) that says the layout is a packed one (bits 7 and 8 name which).
 pub const RAW_PACKED_LOG2: u32 = 3;
-/// Where the packed layout code (`RawPacked`) sits in the raw word.
+/// Where the packed layout code (`RawPacked`) sits in the raw word, and its width mask (three bits: codes 1 to 4).
 pub const RAW_PACKED_SHIFT: u32 = 7;
+pub const RAW_PACKED_MASK: u32 = 7;
 
 /// The raw word of a packed layout (`raw_word_of`): bits 0 to 1 the components less one, bits 2 to 3 `RAW_PACKED_LOG2`, bits 4 to 6
-/// the `RawKind`, bits 7 and up the `RawPacked` code.
+/// the `RawKind`, bits 7 to 9 the `RawPacked` code.
 pub fn raw_word_packed(p: RawPacked, kind: RawKind) -> u32 {
     (p.comps() - 1) | RAW_PACKED_LOG2 << 2 | (kind as u32) << 4 | (p as u32) << RAW_PACKED_SHIFT
 }
 
-/// The packed layout of a unified format id: 10_11_11 with unsigned float components and 2_10_10_10 with any one of the six integer
-/// number formats (the formats of `rdna::format` whose Vulkan counterparts are the `*_PACK32` ones). None for any other.
+/// The packed layout of a unified format id: every format whose bit widths are 11, 11, 10 (ids 30 to 36), 10, 11, 11 (37 to 43), 10, 10, 10, 2
+/// (50 to 55) or 2, 10, 10, 10 (44 to 49), with its number format as a `RawKind` (a float one is the unsigned 10 and 11-bit floats). None for
+/// any other.
 pub fn raw_packed_of(id: u16) -> Option<(RawPacked, RawKind)> {
     use crate::format::Num;
     let f = crate::format::gfx10(id).filter(|f| !f.block)?;
-    match (f.bits, f.num) {
-        ([11, 11, 10, 0], Num::Float) => Some((RawPacked::F10_11_11, RawKind::Float)),
-        ([10, 10, 10, 2], num) => {
-            let kind = match num {
-                Num::Unorm => RawKind::Unorm,
-                Num::Snorm => RawKind::Snorm,
-                Num::Uscaled => RawKind::Uscaled,
-                Num::Sscaled => RawKind::Sscaled,
-                Num::Uint => RawKind::Uint,
-                Num::Sint => RawKind::Sint,
-                _ => return None,
-            };
-            Some((RawPacked::A2_10_10_10, kind))
-        }
-        _ => None,
-    }
+    let layout = match f.bits {
+        [11, 11, 10, 0] => RawPacked::F10_11_11,
+        [10, 11, 11, 0] => RawPacked::P11_11_10,
+        [10, 10, 10, 2] => RawPacked::A2_10_10_10,
+        [2, 10, 10, 10] => RawPacked::P10_10_10_2,
+        _ => return None,
+    };
+    let kind = match f.num {
+        Num::Unorm => RawKind::Unorm,
+        Num::Snorm => RawKind::Snorm,
+        Num::Uscaled => RawKind::Uscaled,
+        Num::Sscaled => RawKind::Sscaled,
+        Num::Uint => RawKind::Uint,
+        Num::Sint => RawKind::Sint,
+        // (An unsigned small float: only the two layouts that have 10 and 11-bit components.)
+        Num::Float if matches!(layout, RawPacked::F10_11_11 | RawPacked::P11_11_10) => RawKind::Float,
+        _ => return None,
+    };
+    Some((layout, kind))
 }
 
 /// The raw word of any unified format id the raw route covers, and its number format: the plain layouts (`raw_layout_of`) and the
@@ -686,7 +708,7 @@ mod tests {
             let l2 = lw >> 2 & 3;
             let plain = 8 << (if l2 == 3 { 0 } else { l2 });
             if l2 == 3 {
-                let p = RawPacked::from_code(lw >> RAW_PACKED_SHIFT & 3).unwrap();
+                let p = RawPacked::from_code(lw >> RAW_PACKED_SHIFT & RAW_PACKED_MASK).unwrap();
                 p.field(k as usize).unwrap_or(RawPacked::A2_10_10_10.field(k as usize).unwrap())
             } else {
                 (k * plain, plain)
@@ -887,14 +909,15 @@ mod tests {
 
     #[test]
     fn every_mapped_format_has_a_raw_word_and_a_packed_one_names_its_fields() {
-        // The formats `fmtbuf::vulkan` maps: 1 to 29, 36, 50 to 77.
-        for id in (1..=29u16).chain([36]).chain(50..=77) {
+        // Every format with fields of its own: 1 to 77 (30 to 35, 37 to 49 are the packed ones Vulkan has no texel format of, served by the raw
+        // route alone, covdesc2v2).
+        for id in 1..=77u16 {
             let (w, kind) = raw_word_of(id).unwrap_or_else(|| panic!("format {id}"));
             assert_eq!(w >> 4 & 7, kind as u32, "format {id}");
             let f = crate::format::gfx10(id).unwrap();
             assert_eq!((w & 3) + 1, f.components() as u32, "format {id}");
             let packed = w >> 2 & 3 == RAW_PACKED_LOG2;
-            assert_eq!(packed, matches!(id, 36 | 50..=55), "format {id}");
+            assert_eq!(packed, matches!(id, 30..=55), "format {id}");
             // The fields of every component the format has are the table's, in order from bit 0, without a gap.
             let mut at = 0;
             for k in 0..f.components() {
@@ -903,12 +926,23 @@ mod tests {
                 at += width;
             }
         }
-        // No other format has one: the unmapped packed formats and the sRGB, block and depth ones.
-        for id in [30u16, 31, 35, 37, 42, 43, 44, 49, 78, 128, 130, 131, 132, 133, 169] {
+        // No other format has one: the ids no source names and the sRGB, block and depth ones.
+        for id in [0u16, 78, 127, 128, 130, 131, 132, 133, 169] {
             assert_eq!(raw_word_of(id), None, "format {id}");
         }
         assert_eq!(raw_packed_of(36), Some((RawPacked::F10_11_11, RawKind::Float)));
         assert_eq!(raw_packed_of(54), Some((RawPacked::A2_10_10_10, RawKind::Uint)));
+        // (The four layouts and every number format of the ids Vulkan has no texel format of, ISA Table 47.)
+        for (id, p, k) in [(30u16, RawPacked::F10_11_11, RawKind::Unorm), (31, RawPacked::F10_11_11, RawKind::Snorm), (32, RawPacked::F10_11_11, RawKind::Uscaled),
+            (33, RawPacked::F10_11_11, RawKind::Sscaled), (34, RawPacked::F10_11_11, RawKind::Uint), (35, RawPacked::F10_11_11, RawKind::Sint),
+            (37, RawPacked::P11_11_10, RawKind::Unorm), (38, RawPacked::P11_11_10, RawKind::Snorm), (39, RawPacked::P11_11_10, RawKind::Uscaled),
+            (40, RawPacked::P11_11_10, RawKind::Sscaled), (41, RawPacked::P11_11_10, RawKind::Uint), (42, RawPacked::P11_11_10, RawKind::Sint),
+            (43, RawPacked::P11_11_10, RawKind::Float), (44, RawPacked::P10_10_10_2, RawKind::Unorm), (45, RawPacked::P10_10_10_2, RawKind::Snorm),
+            (46, RawPacked::P10_10_10_2, RawKind::Uscaled), (47, RawPacked::P10_10_10_2, RawKind::Sscaled), (48, RawPacked::P10_10_10_2, RawKind::Uint),
+            (49, RawPacked::P10_10_10_2, RawKind::Sint)] {
+            assert_eq!(raw_packed_of(id), Some((p, k)), "format {id}");
+            assert_eq!(RawPacked::from_code(p as u32), Some(p));
+        }
     }
 
     #[test]

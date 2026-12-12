@@ -531,8 +531,8 @@ fn component(f: &rdna::format::Format, raw: &[u8], k: usize) -> Result<Val, &'st
 
 /// One typed fetch for one vertex: the four values the destination VGPRs hold.
 ///
-/// The V# is the four words (RDNA 2 ISA 8.1.8, Table 37) of the user data; a swizzled one (`SWIZZLE_ENABLE`), one that adds the thread id
-/// (`ADD_TID_ENABLE`) and one whose TYPE or reserved bits are set are `cover_vs_load`. The address is the linear one (8.1.5, "Address
+/// The V# is the four words (RDNA 2 ISA 8.1.8, Table 37) of the user data; one that adds the thread id (`ADD_TID_ENABLE`) and one whose TYPE or
+/// reserved bits are set are `cover_vs_load`; a swizzled one (`SWIZZLE_ENABLE`) is followed by its own address (below). The address is the linear one (8.1.5, "Address
 /// Calculation for a Linear Buffer"): base + stride * index + the VGPR offset + the instruction's OFFSET + the SGPR offset. The access is
 /// proved in range under every reading of the range checks (Table 35 and 33): the V# has records, the index is below `NUM_RECORDS` and
 /// the record's offset and the bytes moved fit the stride when there is one, and the whole access ends inside the descriptor's extent
@@ -551,7 +551,8 @@ fn fetch_eval(f: &Fetch, vals: &[Val], mem: Option<&dyn FetchMem>) -> Result<[Va
         if v.err == 0.0 { Ok(v.bits) } else { Err(name::VS_VALUE) }
     };
     let v = crate::gpu::desc::Vsharp::decode(&[word(f.rsrc[0])?, word(f.rsrc[1])?, word(f.rsrc[2])?, word(f.rsrc[3])?]);
-    if v.unmapped_field().is_some() || v.swizzle_en() || v.add_tid {
+    // (ADD_TID adds the lane's thread id to the index (8.1.5): a vertex of this walk has no lane the hardware gave it, so that fetch is not followed.)
+    if v.unmapped_field().is_some() || v.add_tid {
         return Err(name::VS_LOAD);
     }
     if v.num_records == 0 {
@@ -563,16 +564,32 @@ fn fetch_eval(f: &Fetch, vals: &[Val], mem: Option<&dyn FetchMem>) -> Result<[Va
     let offset = u64::from(word(f.voff)?) + u64::from(f.offset);
     let bytes = u64::from(fmt.bytes());
     let payload = bytes.div_ceil(4) * 4;
-    let end = index * stride + offset + u64::from(word(f.soff)?) + payload;
-    if (stride != 0 && (index >= u64::from(v.num_records) || offset + payload > stride)) || end > v.extent() {
-        return Err(name::VS_LOAD);
-    }
-    let addr = v.base + index * stride + offset + u64::from(word(f.soff)?);
-    if addr % 4 != 0 {
-        return Err(name::VS_LOAD);
-    }
+    let soff = u64::from(word(f.soff)?);
     let mut raw = [0u8; 16];
-    mem.read(addr, &mut raw[..bytes as usize])?;
+    if v.swizzle_en() {
+        // SWIZZLE_ENABLE (covdesc2v2, COVDESC-0034, ISA 8.1.5 "Swizzled Buffer Addressing", the formula `fmtbuf::swz_byte_offset`): dword `j` of the
+        // element is at `base + sgpr_offset + swz(index, offset + 4 j)`; proved in range under every reading of Table 35: the V# has records, the
+        // index is below NumRecords and `offset + payload` fits the stride (a stride of 0 is `cover_vs_load`: the readings differ), the offset
+        // is dword aligned ("Swizzled addressing also requires Dword-aligned accesses") and so is the address.
+        let is = 8u64 << ((v.raw[3] >> 21) & 3);
+        if stride == 0 || index >= u64::from(v.num_records) || offset + payload > stride || offset % 4 != 0 || (v.base + soff) % 4 != 0 {
+            return Err(name::VS_LOAD);
+        }
+        for j in 0..payload / 4 {
+            let at = v.base + soff + super::fmtbuf::swz_byte_offset(index, offset + 4 * j, stride, is, true);
+            mem.read(at, &mut raw[4 * j as usize..4 * j as usize + 4])?;
+        }
+    } else {
+        let end = index * stride + offset + soff + payload;
+        if (stride != 0 && (index >= u64::from(v.num_records) || offset + payload > stride)) || end > v.extent() {
+            return Err(name::VS_LOAD);
+        }
+        let addr = v.base + index * stride + offset + soff;
+        if addr % 4 != 0 {
+            return Err(name::VS_LOAD);
+        }
+        mem.read(addr, &mut raw[..bytes as usize])?;
+    }
     let n = fmt.components();
     let have = |k: usize| component(&fmt, &raw, k);
     let zero = Val { bits: 0, err: 0.0 };

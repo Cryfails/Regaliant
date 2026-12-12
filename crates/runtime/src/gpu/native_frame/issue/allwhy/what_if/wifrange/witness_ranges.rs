@@ -113,7 +113,8 @@ fn bindings_and_backings(watch: impl Watch) {
         resource(ResKind::Buffer, vec![Prov::Unknown; 4], true, None),
         resource(ResKind::ImageTable, vec![Prov::Const(TARGET as u32), Prov::Const(0), Prov::Unknown, Prov::Const(3 << 28)], true, None),
         resource(ResKind::Buffer, words(OTHER, 32, 1 << 23).to_vec(), false, None),
-        resource(ResKind::Buffer, vec![Prov::Const(OTHER as u32), Prov::Const(1 << 31), Prov::Const(64), Prov::Const(3 << 28)], true, None),
+        // (A swizzled V# read as a vector layout is refused as a target; a scalar one is a linear read, ISA 7.2.1, and would own OTHER beside the plain buffer.)
+        resource(ResKind::Buffer, vec![Prov::Const(OTHER as u32), Prov::Const(1 << 31), Prov::Const(64), Prov::Const(3 << 28)], false, None),
         resource(ResKind::Sampler, vec![Prov::Const(0); 4], false, None),
         buffer(TARGET, 0), buffer(TARGET + 32, 8), long.clone(), long, buffer(OTHER, 64),
     ], ..Default::default() };
@@ -292,7 +293,7 @@ fn wifrange_scalar_target_linearity_rejects_a_precheck() {
     let checks = &scope.checks[&at];
     assert!(checks.iter().any(|check| check.rule == Rule::Range(R::TargetLinear)
         && matches!(check.predicate, Some(PredicateVisit::Partition { id: TARGET_LINEAR, .. }))
-        && check.outcome == Outcome::Finite { encodings: 4, pass_bits: 1 }));
+        && check.outcome == Outcome::Exact(true)));
     let rejection = audit_row(&scope, R::TargetLinear);
     assert_eq!(rejection.len(), 1);
     assert!(rejection[0].contains("diagnostic probes cannot supply"));
@@ -313,11 +314,17 @@ fn wifrange_scalar_target_linearity_rejects_a_precheck() {
                         let actual = RecordedBindings::new(&plan).target(&guest, &[], &[], 0, TARGET);
                         assert_eq!(actual, RecordedBindings::new(&plan).target(&strict, &[], &[], 0, TARGET));
                         let valid = ty == 0 && reserved == 0;
-                        let linear = swizzle == 0 && tid == 0;
-                        assert_eq!(actual.is_some(), valid && linear);
+                        // (A scalar read ignores the layout bits, ISA 7.2.1: it is linear whatever they say.)
+                        // (Both kinds here are read by the scalar decoder; `swizzle`, `tid` and `scalar` change nothing.)
+                        let _ = (swizzle, tid, scalar);
+                        let linear = true;
+                        // (Nor does it read TYPE or the unlisted bits, ISA 7.2.1 "Other fields are ignored": the fields are recorded and decide nothing;
+                        // covdesc2v2, COVDESC-0045.)
+                        let _ = valid;
+                        assert_eq!(actual.is_some(), linear);
                         let checks = &scope.checks[&at];
                         let branch = checks.iter().position(|check| check.rule == Rule::Range(R::TargetLinear));
-                        assert_eq!(branch.is_some(), valid, "V# fields gate the scalar decoder");
+                        assert!(branch.is_some(), "the linearity branch is recorded for every V# the scalar decoder reads");
                         if let Some(branch) = branch {
                             assert_eq!(checks[branch].predicate, Some(PredicateVisit::Branch {
                                 id: TARGET_LINEAR, edge: PredicateEdge::of(linear),

@@ -34,9 +34,8 @@ pub(in crate::gpu::native_frame) fn vsharp_range_seal_fixtures() -> (rdna::seal:
         (["linear_scalar:wave32", "linear_scalar:wave64"], 0, 3 << 28, true, true, true),
         (["linear_vector:wave32", "linear_vector:wave64"], 0, 3 << 28, false, true, true),
         (["addressing_refused:wave32", "addressing_refused:wave64"], 16 << 16 | 1 << 31, 0, false, false, false),
-        (["scalar_refused:wave32", "scalar_refused:wave64"], 16 << 16 | 1 << 31, 0, true, true, false),
+        (["swizzled_scalar:wave32", "swizzled_scalar:wave64"], 16 << 16 | 1 << 31, 0, true, false, true),
         (["swizzled_accepted:wave32", "swizzled_accepted:wave64"], 16 << 16 | 1 << 31, 0, false, true, true),
-        (["swizzled_refused:wave32", "swizzled_refused:wave64"], 6 << 16 | 1 << 31, 0, false, true, false),
     ];
     for (classes, word1, word3, scalar, addressed, pass) in cases {
         for (class, wave64) in classes.into_iter().zip([false, true]) {

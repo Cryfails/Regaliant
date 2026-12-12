@@ -523,6 +523,8 @@ struct Buf {
     state: String,
     /// The V#'s four words as read (zero for a global pointer): the census counts RESOURCE_LEVEL from them.
     words: [u32; 4],
+    /// `Vsharp::deferred`: the V# was left undecided and is named only if a lane runs an access through it (0: decided).
+    deferred: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -671,7 +673,7 @@ fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Decod
                 let base = if used.scalar { v.base & !3 } else { v.base };
                 let bytes = len.unwrap_or(0);
                 let state = len.map_or_else(|| "buffer_range_unknown".to_owned(), |bytes| state_of(base, bytes, gpu_holes));
-                f.buffers.push(Buf { index: i, kind: "V#", base, bytes, stride: v.stride, format: v.format as u32, written, state, words: v.raw });
+                f.buffers.push(Buf { index: i, kind: "V#", base, bytes, stride: v.stride, format: v.format as u32, written, state, words: v.raw, deferred: v.deferred });
             }
             Resolved::Global(base, n) => {
                 // A pointer no proof bounds: the bytes the game's GPU-visible mapping holding its base gives it (`ptrext`), row
@@ -683,7 +685,7 @@ fn stage_facts(name: &'static str, addr: u64, header: String, prep: Result<Decod
                         Err(rule) => (0, format!("buffer_range_unknown {rule}")),
                     },
                 };
-                f.buffers.push(Buf { index: i, kind: "global", base: *base, bytes, stride: 0, format: 0, written, state, words: [0; 4] });
+                f.buffers.push(Buf { index: i, kind: "global", base: *base, bytes, stride: 0, format: 0, written, state, words: [0; 4], deferred: 0 });
             }
             Resolved::Image(t) => f.textures.push(tex_of(i, t, written, gpu_holes)),
             Resolved::ImageTable(e) => {
@@ -1092,9 +1094,20 @@ fn vsharp_level_census(c: &Census) -> String {
     let mut by: [(u64, BTreeSet<[u32; 4]>, BTreeSet<u64>); 2] = Default::default();
     let mut ones = Vec::new();
     let mut other_bits = 0u64;
+    // covdesc2v2 (plan R6): the V# uses that are swizzled (word 1 bit 31) or add the thread id (word 3 bit 23), and the stages that still name
+    // `buffer_swizzled_addressing` (a stage with no address block: expected 0, every native stage with a buffer has one, `stagedecode::addressable`).
+    let (mut swizzled, mut unaddressed) = (0u64, 0u64);
+    // covdesc2v2 (COVDESC-0041 and 0045): the V# uses left undecided because no source gives them a result (TYPE, an unlisted bit, a FORMAT no source
+    // names), by field: named only if a lane runs an access through them. A V# read by a scalar load is decided by nothing of the three (ISA 7.2.1).
+    let mut undecided = [0u64; 4];
     for m in &c.cmds {
         for st in &m.stages {
+            if st.prepare_error.as_deref().is_some_and(|e| e.contains(super::fmtbuf::refusal::SWIZZLED_ADDRESSING)) {
+                unaddressed += 1;
+            }
             for b in st.buffers.iter().filter(|b| b.kind == "V#") {
+                swizzled += u64::from(b.words[1] >> 31 != 0 || (b.words[3] >> 23) & 1 != 0);
+                undecided[usize::from(b.deferred.min(3))] += 1;
                 let level = ((b.words[3] >> 24) & 1) as usize;
                 by[level].0 += 1;
                 by[level].1.insert(b.words);
@@ -1117,6 +1130,11 @@ fn vsharp_level_census(c: &Census) -> String {
         s.push('\n');
     }
     let _ = writeln!(s, "    V# uses with TYPE or an unlisted bit set (buffer_type_not_buffer, buffer_words_unmapped): {other_bits}");
+    let _ = writeln!(s, "    vsharp_swizzled_or_add_tid_uses: {swizzled}");
+    let _ = writeln!(s, "    vsharp_undecided_type_uses (named only if executed, covdesc2v2): {}", undecided[1]);
+    let _ = writeln!(s, "    vsharp_undecided_words_uses (named only if executed, covdesc2v2): {}", undecided[2]);
+    let _ = writeln!(s, "    vsharp_undecided_format_uses (named only if executed, covdesc2v2): {}", undecided[3]);
+    let _ = writeln!(s, "    swizzled_without_address_block (stages naming buffer_swizzled_addressing, expected 0): {unaddressed}");
     s
 }
 

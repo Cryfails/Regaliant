@@ -5136,10 +5136,20 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let unl_mask = k.c(RESOLVE_V_UNLISTED_WORD3);
             let unl = k.b.bitwise_and(k.u32t, None, w3, unl_mask)?;
             let r_unl = k.ne(unl, z)?;
-            k.if_(r_type, |k| k.set_fail_first(CODE_DESC_GPU_TYPE_NOT_BUFFER))?;
-            k.if_(r_unl, |k| k.set_fail_first(CODE_DESC_GPU_WORDS_UNMAPPED))?;
-            let refused = k.or(r_tid, r_sw)?;
-            k.if_(refused, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
+            // (covdesc2v2, COVDESC-0045, "decide only what executes": a scalar memory read reads base, stride and NUM_RECORDS only, "Other fields are
+            // ignored" (RDNA2 ISA 7.2.1), so it refuses nothing here; a vector access to a V# whose TYPE or unlisted bits no source gives a result
+            // binds an unbound resource (no records, like FORMAT 0 below) and marks the address entry's kind word (`ADDR_NOT_DECIDED_TYPE` and
+            // `_WORDS`): the lane that runs an access through it names the refusal (`mem::name_undecided`). `resolve::buffer_record` is the CPU twin.)
+            let vector0 = k.eq(scalar_flag, z)?;
+            let und_type = k.and(r_type, vector0)?;
+            let no_type = k.b.logical_not(k.bool_, None, r_type)?;
+            let und_words = k.and(r_unl, no_type)?;
+            let und_words = k.and(und_words, vector0)?;
+            let undecided = k.or(und_type, und_words)?;
+            // ADD_TID_ENABLE and SWIZZLE_ENABLE: a vector access reads them (RDNA2 ISA 8.1.5 "Swizzled Buffer Addressing"; the swizzled record below,
+            // `fmtbuf::swizzled_bytes` is its CPU twin); a scalar read has no swizzled form and reads the linear bytes (ISA 7.2.1: "Scalar memory read
+            // does not support swizzled buffers", other fields ignored).
+            let swz = k.or(r_tid, r_sw)?;
             // FORMAT 0 (INVALID) is an unbound resource for the vector memory accesses (RDNA2 ISA 8.1.4, under Table 31: "that format has specific
             // meaning (unbound resource), and for that case the data format is not replaced by the instruction's implied data format"; 8.1.8:
             // "A resource set to all zeros acts as an unbound texture or buffer"): it holds no records, so every access is out of range (reads 0,
@@ -5147,7 +5157,8 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             // read does not read the format. (`resolve::buffer_record` is the same rule on the CPU, `Vsharp::decode_bound`.)
             let fmt_zero = k.eq(fmt, z)?;
             let vector_read = k.eq(scalar_flag, z)?;
-            let unbound = k.and(fmt_zero, vector_read)?;
+            let fmt_zero_or_undecided = k.or(fmt_zero, undecided)?;
+            let unbound = k.and(fmt_zero_or_undecided, vector_read)?;
             let w2 = k.b.select(k.u32t, None, unbound, z, w2)?;
             // The spec the stored program was made for (the raw form is (0, 0)).
             let formatted = k.mask(flags, 1)?;
@@ -5182,6 +5193,10 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let index_only = k.eq(oob, one)?;
             let no_check = k.eq(oob, c2)?;
             let unchecked = k.or(index_only, no_check)?;
+            // A swizzled or ADD_TID V# of select 3 has no byte bound from its count either (rule A checks the index, rule B the offset: Table 35):
+            // like select 1 and 2 its range is the shader's proven reach (`fmtbuf::swizzled_bytes`).
+            let oob_nonzero = k.ne(oob, z)?;
+            let unchecked = k.b.select(k.bool_, None, swz, oob_nonzero, unchecked)?;
             let nonempty = k.ne(w2, z)?;
             let vector = k.eq(scalar_flag, z)?;
             let needs_proof = k.and(unchecked, nonempty)?;
@@ -5206,13 +5221,112 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let scaled = k.b.i_mul(k.u64t, None, index64, st64)?;
             let reach = k.b.i_add(k.u64t, None, scaled, end64)?;
             let extent = k.b.select(k.u64t, None, needs_proof, reach, declared)?;
+            // The bytes of a swizzled or ADD_TID V# (`fmtbuf::swizzled_bytes` with the job's reach as the highest index, the highest offset plus the
+            // SGPR offset as the VGPR offset and 64 lanes): RDNA2 ISA 8.1.5, `(index_msb * stride + offset_msb * 4) * index_stride + index_lsb * 4 +
+            // offset_lsb` for SWIZZLE_ENABLE and `stride * index + offset` for ADD_TID alone, the thread id added to the index.
+            let o0 = k.eq(oob, z)?;
+            let o3 = k.eq(oob, c3)?;
+            let (one64, k15, k63, z64s) = (k.k64(1), k.k64(15), k.k64(63), k.k64(0));
+            let ic = k.shr(w3, 21)?;
+            let ic = k.mask(ic, 3)?;
+            let ic = k.b.u_convert(k.u64t, None, ic)?;
+            let k3 = k.k64(3);
+            let sh = k.b.i_add(k.u64t, None, ic, k3)?;
+            let has = k.b.logical_not(k.bool_, None, no_proof)?;
+            let tid64 = k.b.select(k.u64t, None, r_tid, k63, z64s)?;
+            let nrm1 = k.b.i_sub(k.u64t, None, nr64, one64)?;
+            let it = k.b.i_add(k.u64t, None, index64, tid64)?;
+            let lt = k.b.u_less_than(k.bool_, None, it, nrm1)?;
+            let i_cap = k.b.select(k.u64t, None, lt, it, nrm1)?;
+            let rule_a = k.and(r_sw, strided)?;
+            let rule_a = k.and(rule_a, o3)?;
+            let o1 = k.eq(oob, one)?;
+            let i3 = k.b.select(k.u64t, None, rule_a, i_cap, it)?;
+            let i12 = k.b.select(k.u64t, None, o1, i_cap, it)?;
+            let i0 = k.b.select(k.u64t, None, has, i_cap, nrm1)?;
+            let o2 = k.eq(oob, c2)?;
+            let is12 = k.or(o1, o2)?;
+            let imax = k.b.select(k.u64t, None, is12, i12, i3)?;
+            let imax = k.b.select(k.u64t, None, o0, i0, imax)?;
+            let min64 = |k: &mut K, a: Word, b: Word| -> Rr<Word> {
+                let lt = k.b.u_less_than(k.bool_, None, a, b)?;
+                k.b.select(k.u64t, None, lt, a, b)
+            };
+            let st15 = k.b.i_add(k.u64t, None, st64, k15)?;
+            let v_a = min64(k, end64, st64)?;
+            let v_b = min64(k, end64, nr64)?;
+            let vr3 = k.b.select(k.u64t, None, rule_a, v_a, v_b)?;
+            let v0c = min64(k, end64, st15)?;
+            let v0 = k.b.select(k.u64t, None, has, v0c, st15)?;
+            let vmax = k.b.select(k.u64t, None, is12, end64, vr3)?;
+            let vmax = k.b.select(k.u64t, None, o0, v0, vmax)?;
+            // swizzled: the last dword of the highest offset, `(vmax.max(1) - 1) / 4 * 4`
+            let vz = k.b.i_equal(k.bool_, None, vmax, z64s)?;
+            let vdec = k.b.i_sub(k.u64t, None, vmax, one64)?;
+            let vm1 = k.b.select(k.u64t, None, vz, z64s, vdec)?;
+            let k2 = k.k64(2);
+            let v4 = k.b.shift_right_logical(k.u64t, None, vm1, k2)?;
+            let v4 = k.b.shift_left_logical(k.u64t, None, v4, k2)?;
+            let msb = k.b.shift_right_logical(k.u64t, None, imax, sh)?;
+            let ones = k.b.shift_left_logical(k.u64t, None, one64, sh)?;
+            let lmask = k.b.i_sub(k.u64t, None, ones, one64)?;
+            let lsb = k.b.bitwise_and(k.u64t, None, imax, lmask)?;
+            let rec = k.b.i_mul(k.u64t, None, msb, st64)?;
+            let rec = k.b.i_add(k.u64t, None, rec, v4)?;
+            let rec = k.b.shift_left_logical(k.u64t, None, rec, sh)?;
+            let lane4 = k.b.shift_left_logical(k.u64t, None, lsb, k2)?;
+            let pos = k.b.i_add(k.u64t, None, rec, lane4)?;
+            let k4 = k.k64(4);
+            let pos = k.b.i_add(k.u64t, None, pos, k4)?;
+            let lin = k.b.i_mul(k.u64t, None, imax, st64)?;
+            let lin = k.b.i_add(k.u64t, None, lin, vmax)?;
+            let sw_ext = k.b.select(k.u64t, None, r_sw, pos, lin)?;
+            let empty_rec = k.and(o0, zs)?;
+            let no_rec = k.eq(w2, z)?;
+            let empty_rec = k.or(empty_rec, no_rec)?;
+            let sw_ext = k.b.select(k.u64t, None, empty_rec, z64s, sw_ext)?;
+            let sw_vec = k.and(swz, vector)?;
+            let extent = k.b.select(k.u64t, None, sw_vec, sw_ext, extent)?;
+            // The limit word: `Vsharp::index_limit`: the records where the index is checked (select 0 or 1 with a stride, rule A of select 3) and
+            // where select 3 is checked at the end of the access (`ADDR_OFFSET_END_CHECKED`).
             let le1 = k.b.u_less_than_equal(k.bool_, None, oob, one)?;
             let lim_on = k.and(le1, strided)?;
+            let sw_a = k.and(o3, r_sw)?;
+            let sw_a = k.and(sw_a, strided)?;
+            let lim_on = k.or(lim_on, sw_a)?;
+            let sw_end = k.and(o3, swz)?;
+            let lim_on = k.or(lim_on, sw_end)?;
             let lim_on = k.and(lim_on, vector)?;
             let none = k.c(u32::MAX);
             let limit = k.b.select(k.u32t, None, lim_on, w2, none)?;
             k.put32(lim_v, limit)?;
+            // The kind word (`fmtbuf::swizzle_kind`): the range kind, then for a swizzled or ADD_TID V# the swizzle bits.
             let mark = k.b.select(k.u32t, None, needs_proof, one, z)?;
+            let tid_bit = k.c(crate::translate::ADDR_ADD_TID);
+            let sw_bit = k.c(crate::translate::ADDR_SWIZZLED);
+            let z0 = k.c(0);
+            let ic32 = k.shr(w3, 21)?;
+            let ic32 = k.mask(ic32, 3)?;
+            let ish = k.c(crate::translate::ADDR_INDEX_STRIDE_SHIFT);
+            let ic32 = k.b.shift_left_logical(k.u32t, None, ic32, ish)?;
+            let b_sw = k.b.select(k.u32t, None, r_sw, sw_bit, z0)?;
+            let b_tid = k.b.select(k.u32t, None, r_tid, tid_bit, z0)?;
+            let off_checked = k.c(crate::translate::ADDR_OFFSET_CHECKED);
+            let b_off = k.b.select(k.u32t, None, o0, off_checked, z0)?;
+            let end_checked = k.c(crate::translate::ADDR_OFFSET_END_CHECKED | crate::translate::ADDR_RANGE_UNCHECKED);
+            let b_end = k.b.select(k.u32t, None, o3, end_checked, z0)?;
+            let kb = k.b.bitwise_or(k.u32t, None, ic32, b_sw)?;
+            let kb = k.b.bitwise_or(k.u32t, None, kb, b_tid)?;
+            let kb = k.b.bitwise_or(k.u32t, None, kb, b_off)?;
+            let kb = k.b.bitwise_or(k.u32t, None, kb, b_end)?;
+            let kb = k.b.select(k.u32t, None, sw_vec, kb, z0)?;
+            let mark = k.b.bitwise_or(k.u32t, None, mark, kb)?;
+            let not_decided_type = k.c(crate::translate::ADDR_NOT_DECIDED_TYPE);
+            let not_decided_words = k.c(crate::translate::ADDR_NOT_DECIDED_WORDS);
+            let b_ty = k.b.select(k.u32t, None, und_type, not_decided_type, z0)?;
+            let b_wd = k.b.select(k.u32t, None, und_words, not_decided_words, z0)?;
+            let mark = k.b.bitwise_or(k.u32t, None, mark, b_ty)?;
+            let mark = k.b.bitwise_or(k.u32t, None, mark, b_wd)?;
             k.put32(kind_v, mark)?;
             let max = k.k64(u64::from(u32::MAX));
             let too_big = k.b.u_greater_than(k.bool_, None, extent, max)?;

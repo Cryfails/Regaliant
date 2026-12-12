@@ -93,11 +93,8 @@ impl RefusalLog {
 ///   "element_size ... fixed at 4 bytes", index stride 8, 16, 32 or 64, "requires Dword-aligned accesses", "STRIDE must be a multiple of
 ///   element_size"). The address entry's kind word carries the V#'s layout (`swizzle_kind`), every buffer access of the translation takes the
 ///   swizzled address on the lanes whose word says so (`rdna::translate::mem::swz_branch`: one uniform branch, no variant of the program), and
-///   the bound is `swizzled_bytes`. Still named: `buffer_swizzled_scalar` (a scalar memory read: "Scalar memory read does not support swizzled
-///   buffers", 8.1.5), `buffer_swizzled_stride` (a stride that is not a multiple of 4), `buffer_swizzled_bounds_undecided` (OOB_SELECT 3 where
-///   the ISA and Mesa differ and the program's reach does not put every access in range under both: see `swizzled_bytes`), `buffer_add_tid_raw_units`
-///   (ADD_TID without SWIZZLE_ENABLE under OOB_SELECT 3: the ISA's two tables give NumRecords two units) and `buffer_add_tid_wave64` (ADD_TID
-///   in a 64-lane wave, whose thread id this engine's 32-lane subgroup does not give).
+///   the bound is `swizzled_bytes`. Named only for a stage with no address block, which no native stage is (every native stage with a buffer or a
+///   global has one: `stagedecode::addressable`, `compute::specialization_spec`).
 /// * `texel_stride_not_element` and `texel_offset_not_element` (round 8: SERVED by rule for every format with a raw layout, the raw route by
 ///   byte position): a stride or constant offset that is not a whole number of elements puts an element at a byte the view's elements do
 ///   not reach. The ISA's address is `stride * index + offset` in bytes (RDNA 2 ISA 8.1, Table 37 "Stride", and "else linear (stride *
@@ -152,21 +149,8 @@ pub mod refusal {
     pub const FORMAT_UNSUPPORTED: &str = "buffer_format_unsupported";
     pub const SWIZZLE_UNSUPPORTED: &str = "buffer_swizzle_unsupported";
     pub const SWIZZLED_ADDRESSING: &str = "buffer_swizzled_addressing";
-    /// A scalar memory read of a swizzled V#: RDNA 2 ISA 8.1.5 (Buffer Addressing): "Scalar memory read does not support "swizzled" buffers."
-    pub const SWIZZLED_SCALAR: &str = "buffer_swizzled_scalar";
-    /// A swizzled V# whose stride is not a multiple of 4: "The buffer's STRIDE must be a multiple of element_size" (8.1.5, Swizzled Buffer
-    /// Addressing), with the element size "fixed at 4 bytes" (8.1.5).
-    pub const SWIZZLED_STRIDE: &str = "buffer_swizzled_stride";
-    /// OOB_SELECT 3 on a swizzled V# whose accesses the stage's own address math does not prove inside what the V# checks under BOTH sources'
-    /// rules, which differ (see `swizzled_bytes`).
+    /// (No longer produced: OOB_SELECT 3's check is the translated access's, `ADDR_OFFSET_END_CHECKED`, see `swizzled_bytes`.)
     pub const SWIZZLED_BOUNDS_UNDECIDED: &str = "buffer_swizzled_bounds_undecided";
-    /// ADD_TID_ENABLE without SWIZZLE_ENABLE under OOB_SELECT 3: NumRecords is in bytes by Table 33 ("Bytes if: const_stride == 0 || or
-    /// const_swizzle_enable == false") and in stride units by Table 37 ("In units of stride if (stride >= 1), else in bytes"): the ISA's two
-    /// tables disagree and no other source says which the raw check uses.
-    pub const ADD_TID_RAW_UNITS: &str = "buffer_add_tid_raw_units";
-    /// ADD_TID_ENABLE in a stage of 64-lane waves that is not a compute group with its lanes known: the thread id is `thread_id[5:0]` (8.1.5)
-    /// and a Vulkan subgroup of the stage holds 32 lanes, so the lane 32 to 63 would be read as 0 to 31.
-    pub const ADD_TID_WAVE64: &str = "buffer_add_tid_wave64";
     pub const TEXEL_STRIDE_NOT_ELEMENT: &str = "texel_stride_not_element";
     pub const TEXEL_OFFSET_NOT_ELEMENT: &str = "texel_offset_not_element";
     pub const TEXEL_OFFSET_ALIGNMENT: &str = "texel_offset_alignment";
@@ -248,8 +232,15 @@ pub fn map(format: u16, dst_sel: u16) -> Result<Mapped, &'static str> {
 }
 
 
+/// The format as the engine serves it: its Vulkan texel/vertex format and the guest layout, or (`vk::Format::UNDEFINED`) a format Vulkan has no
+/// buffer format of that the raw route unpacks in the translated program (`fmtplan::raw_word_of`: the packed 10_11_11, 11_11_10 and
+/// 10_10_10_2 layouts of every number format, ISA Table 47; covdesc2v2, COVDESC-0039 and 0040). A `Mapped` of it has no view to make: the
+/// texel route (`texel_view`) takes the raw side for it whatever the device offers, the vertex route (`vtxin`) the raw attribute.
 fn native_format(format: u16) -> Option<(vk::Format, rdna::format::Format)> {
-    let mapped = vulkan(format).and_then(|vk| super::images::format_table::guest(format).map(|guest| (vk, guest)));
+    let mapped = match vulkan(format) {
+        Some(vk) => super::images::format_table::guest(format).map(|guest| (vk, guest)),
+        None => rdna::translate::fmtplan::raw_word_of(format).and_then(|_| super::images::format_table::guest(format)).map(|guest| (vk::Format::UNDEFINED, guest)),
+    };
     #[cfg(test)]
     descriptor_branch!(BufferFormat, mapped.is_some());
     mapped
@@ -275,11 +266,8 @@ pub(super) fn map_used_evaluated<P: rdna::seal::EvaluationPolicy>(
     let native = decide_buffer_format(format, evaluation);
     let (mut vkf, f) = adopt_buffer_format(native, evaluation)?;
     let comps = f.components() as u8;
-    // (A value of 2 or 3 selects nothing the ISA table defines: refused for a component the program takes; the select of a component it
-    // does not take is never seen, as `identity_like` has it.)
-    if (0..u32::from(used.min(4))).any(|i| matches!((dst_sel >> (3 * i)) & 7, 2 | 3)) {
-        return Err(refusal::SWIZZLE_UNSUPPORTED);
-    }
+    // (A value of 2 or 3 is read as the constant 1, `crate::gpu::desc::effective_dst_sel`: best evidence, named `dst_sel_2_3_read_one`.)
+    let dst_sel = crate::gpu::desc::effective_dst_sel(dst_sel);
     let mut swizzle = 0;
     let mut twin = false;
     if !identity_like(dst_sel, comps, used) {
@@ -326,6 +314,7 @@ impl Mapped {
     /// swizzle word applies; so a DST_SEL with a SEL_1 among the `used` components is a word when the unit's own components would
     /// make it none (a format's default component). A store applies no swizzle: it keeps `swizzle` as `map_used` gave it.
     pub fn for_load(mut self, dst_sel: u16, used: u8) -> Mapped {
+        let dst_sel = crate::gpu::desc::effective_dst_sel(dst_sel);
         let selects_one = (0..u32::from(used)).any(|i| (dst_sel >> (3 * i)) & 7 == 1);
         if self.swizzle == 0 && selects_one && dst_sel & 0xFFF != IDENTITY && !self.twin {
             self.swizzle = (dst_sel ^ IDENTITY) & 0xFFF;
@@ -385,7 +374,88 @@ pub fn swizzle_kind(v: &crate::gpu::desc::Vsharp) -> u32 {
     if v.oob_select == 0 {
         k |= tr::ADDR_OFFSET_CHECKED;
     }
+    // OOB_SELECT 3: the range check is made at the end of the access (`ADDR_OFFSET_END_CHECKED`, `Vsharp::oob3_end_checked`), and the bytes
+    // bound may be the arena run behind the base where the program's reach proves no end (`swizzled_bytes`): a lane past what was bound
+    // names itself (`ADDR_RANGE_UNCHECKED`, as for select 1 and 2).
+    if v.oob3_end_checked() {
+        k |= tr::ADDR_OFFSET_END_CHECKED | tr::ADDR_RANGE_UNCHECKED;
+    }
     k
+}
+
+/// "Decide only what executes" (covdesc2v2, COVDESC-0041 and 0045; owner G398): a V# field no source gives a result (TYPE not 0, a word 3 bit no
+/// source lists, a FORMAT id no source names) is a refusal only for an access that RUNS. The plan names a resource for every instruction of the
+/// program, executed or not (a branch the draw never takes, a T# or a table word read as a descriptor by a resource slot no executed instruction
+/// reads), so the stage no longer refuses at decode: the V# is bound undecided (`Vsharp::undecided`: no records, every access out of range and
+/// reading 0) and a lane that runs an access through it names the refusal to the ring (`not_decided_kind`, `rdna::translate::ring::
+/// CODE_BUFFER_*_EXECUTED`: nothing a lane that does not run it pays). Only where the translated stage can name a lane: `undecided_nameable`
+/// (a program with a V# whose word 3 the code does not show to check the offset is translated with the refusal ring, which every buffer access
+/// shares) and the stage reads buffers by address (the caller's `addressing`); anywhere else the refusal stays at decode, as it was.
+pub fn undecided_nameable(plan: &rdna::analysis::Plan) -> bool {
+    plan.resources.iter().any(rdna::translate::maybe_unchecked_buffer)
+}
+
+/// The kind word bits of an undecided V# (`Vsharp::deferred`), 0 for any other.
+pub fn not_decided_kind(v: &crate::gpu::desc::Vsharp) -> u32 {
+    use crate::gpu::desc as d;
+    use rdna::translate as tr;
+    match v.deferred {
+        d::DEFERRED_TYPE => tr::ADDR_NOT_DECIDED_TYPE,
+        d::DEFERRED_WORDS => tr::ADDR_NOT_DECIDED_WORDS,
+        d::DEFERRED_FORMAT => tr::ADDR_NOT_DECIDED_FORMAT,
+        _ => 0,
+    }
+}
+
+/// The refusal an undecided V# names when a lane runs an access through it, or when the stage cannot name a lane (`buffer_*` of `refusal`).
+pub fn deferred_name(v: &crate::gpu::desc::Vsharp) -> Option<&'static str> {
+    use crate::gpu::desc as d;
+    match v.deferred {
+        d::DEFERRED_TYPE => Some(d::V_TYPE_NOT_BUFFER),
+        d::DEFERRED_WORDS => Some(d::V_WORDS_UNMAPPED),
+        d::DEFERRED_FORMAT => Some(refusal::FORMAT_UNSUPPORTED),
+        _ => None,
+    }
+}
+
+/// `v_sharp_fields`' answer for a V# that a stage's decode may leave undecided (`eligible`: a vector access, no vertex attribute, a stage that can
+/// name a lane, `undecided_nameable`). A refusal of the fields (`fields`) becomes an undecided V#; a formatted access that reads the V#'s own FORMAT
+/// (`mubuf_format`) makes one of an id no source names. Any other V# is returned as it is, and a refusal of an ineligible one is kept.
+pub fn executed_only(v: &crate::gpu::desc::Vsharp, fields: Result<(), &'static str>, eligible: bool, mubuf_format: bool) -> Result<crate::gpu::desc::Vsharp, &'static str> {
+    use crate::gpu::desc as d;
+    match fields {
+        Err(name) if eligible => Ok(v.undecided(if name == d::V_TYPE_NOT_BUFFER { d::DEFERRED_TYPE } else { d::DEFERRED_WORDS })),
+        Err(name) => Err(name),
+        Ok(()) if eligible && mubuf_format && v.undecided_reason(true) == Some(d::DEFERRED_FORMAT) => Ok(v.undecided(d::DEFERRED_FORMAT)),
+        Ok(()) => Ok(*v),
+    }
+}
+
+/// `executed_only` for a decode that has its range already (`range`: the sealed `compute::buffer_range` answer, whose `fields_refused` branch is the
+/// field check): the refusal of the fields gives the undecided V# and the range of an unbound resource, no bytes.
+pub fn executed_only_range(
+    v: &crate::gpu::desc::Vsharp, range: Result<Option<u64>, &'static str>, eligible: bool, mubuf_format: bool,
+) -> Result<(crate::gpu::desc::Vsharp, Option<u64>), &'static str> {
+    use crate::gpu::desc as d;
+    match range {
+        Err(name @ (d::V_TYPE_NOT_BUFFER | d::V_WORDS_UNMAPPED)) if eligible => Ok((v.undecided(if name == d::V_TYPE_NOT_BUFFER { d::DEFERRED_TYPE } else { d::DEFERRED_WORDS }), Some(0))),
+        Err(name) => Err(name),
+        Ok(r) => executed_only(v, Ok(()), eligible, mubuf_format).map(|u| (u, r)),
+    }
+}
+
+/// The byte offset of an access from the V#'s base apart from the SGPR offset (RDNA 2 ISA 8.1.5 "Swizzled Buffer Addressing" and Table 37 "Swizzle
+/// enable: swizzle AOS according to stride, index_stride, and element_size, else linear (stride * index + offset)"): `index` already has the thread id
+/// added, `offset` is the VGPR offset plus the instruction's, `stride` the V#'s, `index_stride` 8, 16, 32 or 64 and `element_size` 4 ("fixed at 4
+/// bytes"): `buffer_offset = (index_msb * stride + offset_msb * element_size) * index_stride + index_lsb * element_size + offset_lsb`. The one CPU
+/// copy of the formula (the bound `swizzled_bytes`, the cover proof's fetch, the resolver's twin); the translated accesses (`mem::buffer_addr_swz`) and
+/// the resolver kernel are its SPIR-V copies, checked against it. Cost: two divisions and two multiplies.
+pub fn swz_byte_offset(index: u64, offset: u64, stride: u64, index_stride: u64, swizzled: bool) -> u64 {
+    if !swizzled {
+        return stride * index + offset;
+    }
+    let (msb, lsb) = (index / index_stride, index % index_stride);
+    (msb * stride + (offset / 4) * 4) * index_stride + lsb * 4 + offset % 4
 }
 
 /// The bytes of the bound range of a swizzled V# (`swizzled(v)`): the highest byte any access that passes the V#'s own checks can reach, from
@@ -399,15 +469,16 @@ pub fn swizzle_kind(v: &crate::gpu::desc::Vsharp) -> u32 {
 /// * OOB_SELECT 1 ("index >= NumRecords" in both sources) and 2 ("NumRecords == 0" in both): the byte offset is not checked, so the bytes are what
 ///   the program's own address math reaches (`reach`; the index limited by NumRecords under select 1); with no proof `Ok(None)` and the caller
 ///   binds the arena run behind the base, as for a linear unchecked V# (`ADDR_RANGE_UNCHECKED` names a lane past it).
-/// * OOB_SELECT 3, where the two sources DISAGREE: the RDNA 2 ISA, Table 35, says "if (swizzle_en & const_stride != 0x0) OOB = (index >=
-///   NumRecords() || (offset+payload > stride)) else OOB = (offset+payload > NumRecords)" ("payload" being "the number of dwords the
-///   instruction transfers"), and Mesa `ac_set_buf_desc_word3` for GFX10 says "3: if SWIZZLE_ENABLE: swizzle_address >= NUM_RECORDS else:
-///   offset >= NUM_RECORDS". (Mesa's GFX11+ branch of the same comment states the ISA's rule.) The engine does not choose: the access is served
-///   only when the program's own address math (`reach`) proves every access in range under BOTH rules, where they give one answer; the bytes are
-///   then the reach. The stricter reading of each is used (payload in bytes; NumRecords as the byte limit of the swizzled address). Any other
-///   binding is `buffer_swizzled_bounds_undecided`, never a guess.
-/// Refused by name: a stride that is not a multiple of 4 (`buffer_swizzled_stride`) and ADD_TID with no SWIZZLE_ENABLE under select 3
-/// (`buffer_add_tid_raw_units`).
+/// * OOB_SELECT 3, `oob3_swizzled_isa_rule` (RDNA1 and RDNA2 ISA Table 35 give it in the same words; Mesa's GFX11+ comment states it too, only its
+///   GFX10 comment, "3: if SWIZZLE_ENABLE: swizzle_address >= NUM_RECORDS else: offset >= NUM_RECORDS", differs, so the ISA wins): "if (swizzle_en
+///   & const_stride != 0x0) OOB = (index >= NumRecords() || (offset+payload > stride)) else OOB = (offset+payload > NumRecords)", NumRecords
+///   "reduced by sgpr_offset". The range check is the translated access's own, made at the end of the access on the lanes whose kind word says so
+///   (`ADDR_OFFSET_END_CHECKED`, `swizzle_kind`: per dword for a dword access, Table 35 note 4, all or nothing for a format access, note 3, payload
+///   in bytes), so the bytes bound are the program's reach clipped by what the V# can reach (rule A: index below NumRecords and offset within the
+///   stride; rule B: offset within NumRecords less the SGPR offset), and with no proof of the reach `Ok(None)`: the arena run behind the base, where a
+///   lane past it names itself (`ADDR_RANGE_UNCHECKED`) as for select 1 and 2.
+/// No stride or ADD_TID combination is refused here (`buffer_swizzled_stride`, `buffer_add_tid_raw_units`, `buffer_swizzled_bounds_undecided` are
+/// gone); `v_sharp_fields` names a V# that is not a buffer's.
 pub fn swizzled_bytes(v: &crate::gpu::desc::Vsharp, reach: Option<SwzReach>, wave: u32) -> Result<Option<u64>, &'static str> {
     swizzled_bytes_evaluated(v, reach, wave, &mut rdna::seal::Evaluation::off())
 }
@@ -419,19 +490,16 @@ pub(super) fn swizzled_bytes_evaluated<P: rdna::seal::EvaluationPolicy>(
 ) -> Result<Option<u64>, &'static str> {
     v_sharp_fields(v)?;
     let sw = v.swizzle_en();
-    if sw && v.stride % 4 != 0 {
-        return rdna::decide!(P, evaluation, "descriptor.byte_extent.unaligned_stride", Err(refusal::SWIZZLED_STRIDE));
-    }
-    if !sw && v.add_tid && v.oob_select == 3 {
-        return rdna::decide!(P, evaluation, "descriptor.byte_extent.add_tid_raw", Err(refusal::ADD_TID_RAW_UNITS));
-    }
+    // (No refusal for a stride that is not a multiple of 4, or for ADD_TID with no SWIZZLE_ENABLE under select 3: 8.1.5's "STRIDE must be a
+    // multiple of element_size" is a rule on the program, and the formula below is defined for every stride, `swizzled_stride_formula_as_written`;
+    // NumRecords of a linear ADD_TID V# under select 3 is in bytes, Table 33, `add_tid_raw_records_are_bytes`.)
     let is = 8u64 << ((v.raw[3] >> 21) & 3);
     let (stride, nr) = (u64::from(v.stride), u64::from(v.num_records));
     let tid = if v.add_tid { u64::from(wave.max(1)) - 1 } else { 0 };
     // The end of the highest byte: the SGPR offset, the swizzled position of index `imax` and offset `vmax` bytes (its last dword).
     let end = |imax: u64, vmax: u64, soff: u64| -> u64 {
         if sw {
-            soff + (imax / is) * stride * is + (imax % is) * 4 + (vmax.max(1) - 1) / 4 * 4 * is + 4
+            soff + swz_byte_offset(imax, (vmax.max(1) - 1) / 4 * 4, stride, is, true) + 4
         } else {
             soff + imax * stride + vmax
         }
@@ -459,18 +527,24 @@ pub(super) fn swizzled_bytes_evaluated<P: rdna::seal::EvaluationPolicy>(
             None => rdna::decide!(P, evaluation, "descriptor.byte_extent.index_bounds_without_reach", Ok(None)),
         },
         _ => {
+            // OOB_SELECT 3, `oob3_swizzled_isa_rule` (two AMD documents, RDNA1 and RDNA2 ISA Table 35, give it in the same words and Mesa's GFX11+
+            // comment states it too; only Mesa's GFX10 comment differs, so the ISA wins): rule A (swizzled, strided) is `index >= NumRecords ||
+            // offset + payload > stride`, rule B (any other) `offset + payload > NumRecords` with NumRecords reduced by the SGPR offset. Both are
+            // checked by the translated access at the end of the access (`ADDR_OFFSET_END_CHECKED`, `swizzle_kind`), so the bytes bound are the
+            // proven reach clipped by the V#'s own limit where the V# has one, and with no proof the arena run behind the base (`Ok(None)`, the
+            // ring names a lane past it as for select 1 and 2).
             let Some(r) = reach else {
-                return rdna::decide!(P, evaluation, "descriptor.byte_extent.no_raw_reach", Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
+                return rdna::decide!(P, evaluation, "descriptor.byte_extent.no_raw_reach", Ok(None));
             };
-            let (imax, vmax, soff) = (u64::from(r.index) + tid, u64::from(r.voffset), u64::from(r.soffset));
-            let phys = end(imax, vmax, soff);
-            // The ISA's rule, and Mesa's: both must call every access in range.
-            let isa = if sw && stride != 0 { imax < nr && vmax <= stride } else { vmax + soff <= nr };
-            let mesa = if sw { phys <= nr } else { vmax <= nr };
-            if isa && mesa {
-                rdna::decide!(P, evaluation, "descriptor.byte_extent.raw_bounds_agree", Ok(Some(phys)))
+            let soff = u64::from(r.soffset);
+            if sw && stride != 0 {
+                let imax = (u64::from(r.index) + tid).min(nr - 1);
+                let vmax = u64::from(r.voffset).min(stride);
+                rdna::decide!(P, evaluation, "descriptor.byte_extent.raw_bounds_agree", Ok(Some(end(imax, vmax, soff))))
             } else {
-                rdna::decide!(P, evaluation, "descriptor.byte_extent.raw_bounds_refuse", Err(refusal::SWIZZLED_BOUNDS_UNDECIDED))
+                // (Rule B: no index check; an Offset beyond NumRecords less the SGPR offset is out, so it is not reached either.)
+                let vmax = u64::from(r.voffset).min(nr.saturating_sub(soff));
+                rdna::decide!(P, evaluation, "descriptor.byte_extent.raw_bounds_rule_b", Ok(Some(end(u64::from(r.index) + tid, vmax, soff))))
             }
         }
     }
@@ -901,6 +975,10 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
     // A swizzled V# has no view: a texel buffer view is a run of elements of the V#'s linear range. Its accesses take the raw route by device address,
     // which computes the swizzled address of each dword of the element (`mem::raw_texel_position`).
     v_sharp_fields(v)?;
+    // DST_SEL 2 and 3 read as the constant 1 (`dst_sel_2_3_read_one`); a V# built field by field gets the same rule as a decoded one.
+    let mut effective = *v;
+    effective.dst_sel = crate::gpu::desc::effective_dst_sel(v.dst_sel);
+    let v = &effective;
     let sw = swizzled(v);
     // FORMAT 0 (INVALID) is an unbound resource (RDNA2 ISA 8.1.4, under Table 31: "that format has specific meaning (unbound resource), and for
     // that case the data format is not replaced by the instruction's implied data format"; 8.1.8: "A resource set to all zeros acts as an unbound
@@ -921,7 +999,7 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
     let m = if unbound {
         map_used(unified, if all_own { IDENTITY } else { v.dst_sel }, used)?
     } else if mixed && (v.dst_sel & 0xFFF) != IDENTITY {
-        if mine.iter().filter_map(|t| t.own_format).any(|f| vulkan(f) != vulkan(u16::from(v.format))) {
+        if mine.iter().filter_map(|t| t.own_format).any(|f| vulkan(f) != vulkan(u16::from(v.format)) || (vulkan(f).is_none() && f != u16::from(v.format))) {
             return Err(refusal::SWIZZLE_UNSUPPORTED);
         }
         let by_v = map_used_watched(u16::from(v.format), v.dst_sel, used, watch)?;
@@ -960,7 +1038,10 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
     // these four limits (the view's route is chosen per resource, in the bind word, as the unchecked bit is: no variant of the program).
     let want = if storage { vk::FormatFeatureFlags::STORAGE_TEXEL_BUFFER } else { vk::FormatFeatureFlags::UNIFORM_TEXEL_BUFFER };
     let class_mismatch = class != NumClass::Any && m.class != class;
-    let offered = if SEALED && !sw && !class_mismatch
+    // (A format with no Vulkan texel format, `native_format`: no device offers it, the raw side is the only one.)
+    let offered = if m.format == vk::Format::UNDEFINED {
+        false
+    } else if SEALED && !sw && !class_mismatch
         && let Some(mut evaluation) = trace.as_deref_mut().and_then(|trace| trace.native_evaluation(TEXEL_FEATURE, "texel buffer format offer"))
     {
         texel_offer_with(supports, m.format, want, &mut evaluation)
@@ -1117,7 +1198,7 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
     let (index_scale, count) = if stride == 0 { (0, len / bytes) } else { (stride / m.bytes, records_in(records) * u64::from(stride / m.bytes)) };
     let bound = if v.unchecked() { (range / bytes).min(u64::from(u32::MAX)) as u32 } else { 0 };
     // (A raw route applies the swizzle the unit's own BGRA twin format would have: the data is in the V#'s own component order.)
-    let swizzle = if raw.is_some() && m.twin { (v.dst_sel ^ IDENTITY) & 0xFFF } else { m.swizzle };
+    let swizzle = if raw.is_some() && m.twin { (crate::gpu::desc::effective_dst_sel(v.dst_sel) ^ IDENTITY) & 0xFFF } else { m.swizzle };
     if raw.is_some() {
         // The raw route's info block is the byte-position one (`TexelInfo`, `raw_texel_info`): what the shader's `stride * index + offset`
         // and its all-or-nothing end check need, whatever the stride and offset are to the element.
@@ -1406,7 +1487,6 @@ mod tests {
 
     use super::*;
 
-    const SELS: [u16; 6] = [0, 1, 4, 5, 6, 7];
 
     /// Every unified format value under every swizzle value maps to one Vulkan format or to a named refusal; nothing is guessed.
     #[test]
@@ -1425,7 +1505,8 @@ mod tests {
                                     assert_eq!(m.bytes, f.bytes(), "format {id}");
                                     assert_eq!(m.comps as usize, f.components(), "format {id}");
                                     assert!(!f.block && f.num != Num::Srgb, "format {id}");
-                                    assert!([x, y, z, w].iter().all(|s| SELS.contains(s)), "format {id} swizzle {dst:#x}");
+                                    // (The selects 2 and 3 read as 1, `dst_sel_2_3_read_one`: every select value maps.)
+                                    assert!([x, y, z, w].iter().all(|s| *s < 8), "format {id} swizzle {dst:#x}");
                                     assert_eq!(m.class, class_of(id).unwrap(), "format {id}");
                                     assert!(m.align.is_power_of_two() && m.bytes % m.align == 0, "format {id}");
                                 }
@@ -1450,6 +1531,10 @@ mod tests {
                 continue;
             };
             match r {
+                Ok(m) if m.format == vk::Format::UNDEFINED => {
+                    // (The raw-only packed formats: their layout is `fmtplan::RawPacked`'s, checked with it.)
+                    assert!(rdna::translate::fmtplan::raw_packed_of(id).is_some(), "format {id}");
+                }
                 Ok(m) => {
                     let name = format!("{:?}", m.format);
                     let num = match f.num {
@@ -1509,9 +1594,10 @@ mod tests {
         for (z, w, word) in [(6, 7, false), (0, 1, false), (0, 7, false), (1, 1, true), (0, 0, true), (4, 7, true)] {
             assert_eq!(map(62, rg(z, w)).unwrap().swizzle != 0, word, "{z} {w}");
         }
-        // The reserved selects 2 and 3 select nothing the ISA defines.
-        assert_eq!(map(62, rg(2, 7)), Err(refusal::SWIZZLE_UNSUPPORTED));
-        assert_eq!(map(62, rg(6, 3)), Err(refusal::SWIZZLE_UNSUPPORTED));
+        // The selects 2 and 3 no text defines read as 1 (`dst_sel_2_3_read_one`).
+        assert_eq!(map(62, rg(2, 7)), map(62, rg(1, 7)));
+        assert_eq!(map(62, rg(6, 3)), map(62, rg(6, 1)));
+        assert_ne!(map(62, rg(2, 7)).unwrap().swizzle, 0);
         // A one-component format with the identity (the rest default) and with X in every channel.
         assert_eq!(map(22, IDENTITY).unwrap().swizzle, 0);
         assert_ne!(map(22, 4 | 4 << 3 | 4 << 6 | 4 << 9).unwrap().swizzle, 0);
@@ -1538,8 +1624,8 @@ mod tests {
         // The vertex unit's format for an sRGB V# is its UNORM sibling (the load decodes); no other format has one.
         assert_eq!(srgb_unorm(map(130, IDENTITY).unwrap().format), Some(vk::Format::R8G8B8A8_UNORM));
         assert_eq!(srgb_unorm(map(56, IDENTITY).unwrap().format), None);
-        // Not mapped: block, the 10_10_10_2 and 11_11_10 orders Vulkan has no format for, 3-component 8-bit data.
-        for id in [131, 132, 133, 169, 181, 44, 37, 30, 78, 0, 127] {
+        // Not mapped: block, 3-component 8-bit data, the ids no source names.
+        for id in [131, 132, 133, 169, 181, 78, 0, 127] {
             assert_eq!(map(id, IDENTITY), Err(refusal::FORMAT_UNSUPPORTED), "format {id}");
         }
     }
@@ -1581,13 +1667,13 @@ mod tests {
     #[test]
     fn a_select_of_a_component_the_program_does_not_take_is_never_seen() {
         let rg = |z: u16, w: u16| 4 | 5 << 3 | z << 6 | w << 9;
-        // The reserved selects 2 and 3 are refused where a component the program takes has one, not where only an unused one does.
+        // The selects 2 and 3 read as 1 where a component the program takes has one, and are not seen where only an unused one does.
         assert_eq!(map_used(62, rg(2, 7), 2).map(|m| m.swizzle), Ok(0));
         assert_eq!(map_used(62, rg(6, 3), 3).map(|m| m.swizzle), Ok(0));
-        assert_eq!(map_used(62, rg(2, 7), 3), Err(refusal::SWIZZLE_UNSUPPORTED));
-        assert_eq!(map_used(62, rg(6, 3), 4), Err(refusal::SWIZZLE_UNSUPPORTED));
+        assert_eq!(map_used(62, rg(2, 7), 3), map_used(62, rg(1, 7), 3));
+        assert_eq!(map_used(62, rg(6, 3), 4), map_used(62, rg(6, 1), 4));
         assert_eq!(map_used(22, 4 | 2 << 3, 1).map(|m| m.swizzle), Ok(0));
-        assert_eq!(map_used(22, 2 | 4 << 3, 1), Err(refusal::SWIZZLE_UNSUPPORTED));
+        assert_eq!(map_used(22, 2 | 4 << 3, 1), map_used(22, 1 | 4 << 3, 1));
     }
 
     #[test]
@@ -1638,13 +1724,59 @@ mod tests {
         use rdna::translate as tr;
         let v = |w1: u32, w3: u32| crate::gpu::desc::Vsharp::decode(&[0, w1, 64, w3]);
         assert_eq!(swizzle_kind(&v(16 << 16, 3 << 28)), 0);
-        assert_eq!(swizzle_kind(&v(16 << 16 | 1 << 31, 3 << 28 | 2 << 21)), tr::ADDR_SWIZZLED | 2 << tr::ADDR_INDEX_STRIDE_SHIFT);
-        assert_eq!(swizzle_kind(&v(16 << 16, 3 << 28 | 1 << 23)), tr::ADDR_ADD_TID);
+        assert_eq!(swizzle_kind(&v(16 << 16 | 1 << 31, 3 << 28 | 2 << 21)), tr::ADDR_SWIZZLED | 2 << tr::ADDR_INDEX_STRIDE_SHIFT | tr::ADDR_OFFSET_END_CHECKED | tr::ADDR_RANGE_UNCHECKED);
+        // (Select 3 is the end check; the other selects have none.)
+        assert_eq!(swizzle_kind(&v(16 << 16 | 1 << 31, 2 << 28 | 2 << 21)), tr::ADDR_SWIZZLED | 2 << tr::ADDR_INDEX_STRIDE_SHIFT);
+        assert_eq!(swizzle_kind(&v(16 << 16, 3 << 28 | 1 << 23)), tr::ADDR_ADD_TID | tr::ADDR_OFFSET_END_CHECKED | tr::ADDR_RANGE_UNCHECKED);
         assert_eq!(swizzle_kind(&v(16 << 16 | 1 << 31, 1 << 23 | 3 << 21)), tr::ADDR_SWIZZLED | tr::ADDR_ADD_TID | 3 << tr::ADDR_INDEX_STRIDE_SHIFT | tr::ADDR_OFFSET_CHECKED);
     }
 
-    /// `swizzled_bytes`: the bound of each OOB_SELECT, and the refusals of the two sources' disagreement (OOB_SELECT 3) and of the ISA's own
-    /// requirements (a stride that is a multiple of 4; ADD_TID with no swizzle under select 3).
+    /// covdesc2v2 (COVDESC-0041 and 0045): the decode's answer for a V# no source gives a result. An eligible access (a vector access that is no vertex
+    /// attribute, in a stage that can name a lane) leaves it undecided with the kind bits of its field; anything else keeps the refusal as it was; a
+    /// V# whose fields all are listed is returned as it is, for every eligibility (must change nothing).
+    #[test]
+    fn a_v_sharp_no_source_decides_is_left_undecided_only_where_a_lane_can_name_it() {
+        use crate::gpu::desc::{DEFERRED_FORMAT, DEFERRED_TYPE, DEFERRED_WORDS, Vsharp};
+        use rdna::translate as tr;
+        let v = |w3: u32| Vsharp::decode(&[0x1000, 16 << 16, 8, w3 | 3 << 28]);
+        let good = v(5 << 12);
+        for (eligible, mubuf) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(executed_only(&good, v_sharp_fields(&good), eligible, mubuf), Ok(good), "{eligible} {mubuf}");
+            assert_eq!(executed_only_range(&good, Ok(Some(128)), eligible, mubuf), Ok((good, Some(128))));
+            assert_eq!(not_decided_kind(&good), 0);
+            assert_eq!(deferred_name(&good), None);
+        }
+        for (w3, name, field, bit) in [
+            (1u32 << 30 | 5 << 12, refusal::TYPE_NOT_BUFFER, DEFERRED_TYPE, tr::ADDR_NOT_DECIDED_TYPE),
+            (1 << 19 | 5 << 12, refusal::WORDS_UNMAPPED, DEFERRED_WORDS, tr::ADDR_NOT_DECIDED_WORDS),
+        ] {
+            let bad = v(w3);
+            assert_eq!(v_sharp_fields(&bad), Err(name));
+            assert_eq!(executed_only(&bad, v_sharp_fields(&bad), false, false), Err(name), "a stage that cannot name a lane keeps the refusal");
+            let u = executed_only(&bad, v_sharp_fields(&bad), true, false).unwrap();
+            assert_eq!((u.deferred, not_decided_kind(&u), deferred_name(&u), u.num_records), (field, bit, Some(name), 0));
+            assert!(v_sharp_fields(&u).is_ok(), "the undecided V# holds no field to refuse");
+            assert_eq!(executed_only_range(&bad, Err(name), true, false), Ok((u, Some(0))));
+            assert_eq!(executed_only_range(&bad, Err(name), false, false), Err(name));
+        }
+        // A FORMAT no source names is read by a formatted access that has no format of its own; any other access of the V# is the V# it was.
+        for id in 78..128u32 {
+            let b = v(id << 12);
+            assert_eq!(v_sharp_fields(&b), Ok(()));
+            assert_eq!(executed_only(&b, Ok(()), true, false), Ok(b), "format {id}: an access that reads no FORMAT");
+            assert_eq!(executed_only(&b, Ok(()), false, true), Ok(b), "format {id}: a stage that cannot name a lane");
+            let u = executed_only(&b, Ok(()), true, true).unwrap();
+            assert_eq!((u.deferred, u.format, u.num_records, not_decided_kind(&u), deferred_name(&u)), (DEFERRED_FORMAT, 0, 8, tr::ADDR_NOT_DECIDED_FORMAT, Some(refusal::FORMAT_UNSUPPORTED)), "format {id}");
+        }
+        // The ids the sources name, and the unbound resource, are decided.
+        for id in 0..78u32 {
+            let b = v(id << 12);
+            assert_eq!(executed_only(&b, Ok(()), true, true), Ok(b), "format {id}");
+        }
+    }
+
+    /// `swizzled_bytes`: the bound of each OOB_SELECT; under OOB_SELECT 3 the bound is the reach clipped by the V#'s limit, the range check being the
+    /// translated access's own at the end of the access (Table 35, `ADDR_OFFSET_END_CHECKED`), and the arena run where the reach is not proven.
     #[test]
     fn the_bound_of_a_swizzled_v_sharp() {
         let v = |stride: u32, records: u32, w1_sw: bool, add_tid: bool, code: u32, oob: u32| {
@@ -1656,27 +1788,112 @@ mod tests {
         // The reach shortens it: index 3, 8 bytes at offset 0 and an SGPR offset of 64: (0 + 4) * 8 + 3 * 4 + 4 + 64.
         let r = SwzReach { index: 3, voffset: 8, soffset: 64 };
         assert_eq!(swizzled_bytes(&a, Some(r), 32), Ok(Some(4 * 8 + 3 * 4 + 4 + 64)));
-        // No records: nothing is in range. A stride that is not a multiple of 4.
+        // No records: nothing is in range. A stride that is not a multiple of 4 follows the 8.1.5 formula as written
+        // (`swizzled_stride_formula_as_written`): (3 / 8 * 6 * 8) + (3 % 8) * 4 + (21 - 1) / 4 * 4 * 8 + 4.
         assert_eq!(swizzled_bytes(&v(16, 0, true, false, 0, 0), None, 32), Ok(Some(0)));
-        assert_eq!(swizzled_bytes(&v(6, 4, true, false, 0, 0), None, 32), Err(refusal::SWIZZLED_STRIDE));
+        assert_eq!(swizzled_bytes(&v(6, 4, true, false, 0, 0), None, 32), Ok(Some(12 + 160 + 4)));
         // OOB 1 and 2 check no offset: no bound without the reach.
         assert_eq!(swizzled_bytes(&v(16, 20, true, false, 1, 1), None, 32), Ok(None));
         assert_eq!(swizzled_bytes(&v(16, 20, true, true, 1, 2), None, 32), Ok(None));
         // ADD_TID adds up to the wave's lanes less one to the index: index 3 + 31 = 34 under select 2.
         let some = swizzled_bytes(&v(16, 20, true, true, 1, 2), Some(r), 32).unwrap().unwrap();
         assert_eq!(some, (34 / 16 * 16 * 16 + 34 % 16 * 4) + (8 - 1) / 4 * 4 * 16 + 4 + 64);
-        // OOB 3 (the sources differ): provable only with the reach, inside both rules.
+        // OOB 3 (the ISA's rule alone, `oob3_swizzled_isa_rule`; the check is the translated access's, `ADDR_OFFSET_END_CHECKED`): with no proof of the
+        // reach the bytes are the arena run behind the base (`Ok(None)`, a lane past it names itself); with the reach, the reach clipped by the V#'s limit.
         let raw = |stride: u32, records: u32| v(stride, records, true, false, 0, 3);
-        assert_eq!(swizzled_bytes(&raw(0, 1 << 20), None, 32), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
+        assert_eq!(swizzled_bytes(&raw(0, 1 << 20), None, 32), Ok(None));
+        assert_eq!(swizzled_bytes(&raw(16, 1 << 20), None, 32), Ok(None));
         let r0 = SwzReach { index: 0, voffset: 4, soffset: 0 };
-        // stride 0: the ISA's `offset + payload > NumRecords`, Mesa's `swizzle_address >= NUM_RECORDS`: the swizzled address of dword 0 at lane 0 is 4.
+        // stride 0 (rule B, `offset + payload > NumRecords`): the swizzled address of dword 0 at lane 0 is 4.
         assert_eq!(swizzled_bytes(&raw(0, 4096), Some(r0), 32), Ok(Some(4)));
-        // Past what the swizzled address needs of NumRecords: the sources differ, undecided.
-        assert_eq!(swizzled_bytes(&raw(0, 4), Some(SwzReach { index: 0, voffset: 8, soffset: 0 }), 32), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
-        // ADD_TID with no swizzle under select 3: the ISA's tables disagree on the unit of NumRecords.
-        assert_eq!(swizzled_bytes(&v(16, 8, false, true, 0, 3), Some(r0), 32), Err(refusal::ADD_TID_RAW_UNITS));
+        // Past NumRecords by that rule: an offset beyond it is out, so it is not reached either (8 bytes of reach, 4 of NumRecords: the last dword
+        // is the one at offset 0): (0 + 0) * 8 + 4.
+        assert_eq!(swizzled_bytes(&raw(0, 4), Some(SwzReach { index: 0, voffset: 8, soffset: 0 }), 32), Ok(Some(4)));
+        // The SGPR offset reduces NumRecords (Table 35): 4 bytes of NumRecords and an SGPR offset of 4 leave no offset in range.
+        assert_eq!(swizzled_bytes(&raw(0, 4), Some(SwzReach { index: 0, voffset: 8, soffset: 4 }), 32), Ok(Some(4 + 4)));
+        // ADD_TID with no swizzle under select 3: NumRecords is in bytes (`add_tid_raw_records_are_bytes`, Table 33), the linear end of the
+        // highest lane: 31 * 16 + 4; an offset of 12 against 8 bytes is clipped to 8: 31 * 16 + 8.
+        assert_eq!(swizzled_bytes(&v(16, 8, false, true, 0, 3), Some(r0), 32), Ok(Some(31 * 16 + 4)));
+        assert_eq!(swizzled_bytes(&v(16, 8, false, true, 0, 3), Some(SwzReach { index: 0, voffset: 12, soffset: 0 }), 32), Ok(Some(31 * 16 + 8)));
+        // A swizzled strided select 3 V# by the ISA's rule alone (rule A): index < NumRecords and offset + payload <= stride. Stride 16, 8 records,
+        // lane 0, 16 bytes: (0 + 3 * 4 * 8) + 4. An index past the records or an offset past the stride is the shader's check, the bytes are clipped
+        // to the records (index 7) and the stride (16).
+        let sw3 = v(16, 8, true, false, 0, 3);
+        let ok3 = SwzReach { index: 0, voffset: 16, soffset: 0 };
+        assert_eq!(swizzled_bytes(&sw3, Some(ok3), 32), Ok(Some(3 * 4 * 8 + 4)));
+        assert_eq!(swizzled_bytes(&sw3, Some(SwzReach { index: 8, ..ok3 }), 32), Ok(Some(7 * 4 + 3 * 4 * 8 + 4)));
+        assert_eq!(swizzled_bytes(&sw3, Some(SwzReach { voffset: 20, ..ok3 }), 32), Ok(Some(3 * 4 * 8 + 4)));
         // ADD_TID with no swizzle under select 0: the linear address with the thread id in the index.
         assert_eq!(swizzled_bytes(&v(16, 8, false, true, 0, 0), None, 32), Ok(Some(7 * 16 + 31)));
+    }
+
+    /// covdesc2v R1 (COVDESC-0032): a swizzled V# of ANY stride (not only a multiple of 4) follows RDNA2 ISA 8.1.5 as written
+    /// (`swizzled_stride_formula_as_written`): the last dword of the access lies at `sgpr_offset + (index_msb * stride + offset_msb * 4) *
+    /// IS + index_lsb * 4`, four bytes long. Checked against a second copy of the formula for strides 0 to 67, the four index strides and
+    /// reaches on and off the group edges.
+    #[test]
+    fn swizzled_stride_every_value_follows_the_8_1_5_formula() {
+        for stride in 0..=67u32 {
+            for code in 0..4u32 {
+                let is = 8u32 << code;
+                for (index, voff, soff) in [(0u32, 4u32, 0u32), (1, 4, 8), (is - 1, 8, 0), (is, 12, 4), (3 * is + 5, 16, 64), (7, 3, 0)] {
+                    // OOB_SELECT 2 checks no offset and no index limit: the bytes are the program's reach.
+                    let v = crate::gpu::desc::Vsharp::decode(&[0x1000, 1 << 31 | stride << 16, 1000, 2 << 28 | code << 21]);
+                    let got = swizzled_bytes(&v, Some(SwzReach { index, voffset: voff, soffset: soff }), 32);
+                    let off = 4 * ((voff - 1) / 4);
+                    let addr = u64::from(soff) + (u64::from(index / is) * u64::from(stride) + u64::from(off / 4) * 4) * u64::from(is) + u64::from(index % is) * 4;
+                    assert_eq!(got, Ok(Some(addr + 4)), "stride {stride} index stride {is} index {index} offset {voff} sgpr {soff}");
+                }
+            }
+        }
+    }
+
+    /// covdesc2v R2 and R3 (COVDESC-0042): ADD_TID adds `thread_id[5:0]` to the index (8.1.5), so a 64-lane wave reaches lane 63 and a
+    /// 32-lane one lane 31, with no refusal for the wave size; without SWIZZLE_ENABLE under select 3 NumRecords counts bytes (Table 33,
+    /// `add_tid_raw_records_are_bytes`).
+    #[test]
+    fn add_tid_wave64_lane_is_the_guest_lane_in_every_frame() {
+        let sw = crate::gpu::desc::Vsharp::decode(&[0x1000, 1 << 31 | 16 << 16, 1000, 2 << 28 | 1 << 23]);
+        let lin = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16, 1000, 2 << 28 | 1 << 23]);
+        let r = SwzReach { index: 2, voffset: 4, soffset: 0 };
+        for wave in [32u32, 64] {
+            let last = u64::from(2 + wave - 1);
+            // Swizzled, IS 8: (last / 8 * 16 + 0) * 8 + (last % 8) * 4 + 4.
+            assert_eq!(swizzled_bytes(&sw, Some(r), wave), Ok(Some((last / 8 * 16) * 8 + (last % 8) * 4 + 4)), "wave {wave}");
+            // Linear: stride * index + the offset bytes.
+            assert_eq!(swizzled_bytes(&lin, Some(r), wave), Ok(Some(last * 16 + 4)), "wave {wave}");
+        }
+        // Raw units: select 3, ADD_TID, no swizzle, 8 records of 16 bytes: NumRecords is 8 BYTES, so an offset of 4 passes and 12 does not.
+        let raw = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16, 8, 3 << 28 | 1 << 23]);
+        assert_eq!(swizzled_bytes(&raw, Some(SwzReach { index: 0, voffset: 8, soffset: 0 }), 32), Ok(Some(31 * 16 + 8)));
+        assert_eq!(swizzled_bytes(&raw, Some(SwzReach { index: 0, voffset: 12, soffset: 0 }), 32), Ok(Some(31 * 16 + 8)));
+        // Must change nothing: a V# in the linear layout has no swizzled bytes asked for, and its kind word is 0.
+        let plain = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16, 8, 3 << 28]);
+        assert!(!swizzled(&plain) && swizzle_kind(&plain) == 0);
+    }
+
+    /// covdesc2v R5 (COVDESC-0035): a scalar memory read of a V# whose SWIZZLE_ENABLE, CACHE_SWIZZLE or ADD_TID is set is a linear read
+    /// (RDNA2 ISA 7.2.1: "Other fields are ignored"), bound by the scalar span whatever the layout bits say, in a stage with or without an
+    /// address block; a vector read of the same V# still needs the address block.
+    #[test]
+    fn scalar_reads_of_a_swizzled_v_sharp_are_linear() {
+        use crate::gpu::native_frame::compute;
+        let res = |scalar: bool| rdna::analysis::Resource {
+            kind: rdna::analysis::ResKind::Buffer, dwords: vec![], written: false, read: true, formatted: false, atomic: false, table: None,
+            extent: None, proven_extent: None, proven_index: 0, proven_voffset: 4, proven_soffset: 0, scalar,
+        };
+        let linear = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16, 20, 3 << 28]);
+        let want = compute::buffer_range(&linear, &res(true), false, false);
+        assert_eq!(want, Ok(Some(20 * 16)));
+        for (sw, cache, tid) in [(1u32, 0u32, 0u32), (0, 1, 0), (0, 0, 1), (1, 1, 1)] {
+            let v = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16 | sw << 31 | cache << 30, 20, 3 << 28 | tid << 23]);
+            for wave64 in [false, true] {
+                assert_eq!(compute::buffer_range(&v, &res(true), false, wave64), want, "sw {sw} cache {cache} tid {tid}");
+            }
+            if sw == 1 || tid == 1 {
+                assert_eq!(compute::buffer_range(&v, &res(false), false, false), Err(refusal::SWIZZLED_ADDRESSING));
+            }
+        }
     }
 
     #[test]
@@ -1742,7 +1959,7 @@ mod tests {
     }
 
     fn vsharp(format: u16) -> crate::gpu::desc::Vsharp {
-        crate::gpu::desc::Vsharp { base: 0x1000, stride: 12, num_records: 1200, dst_sel: IDENTITY, format: format as u8, add_tid: false, oob_select: 3, raw: [0; 4] }
+        crate::gpu::desc::Vsharp { base: 0x1000, stride: 12, num_records: 1200, dst_sel: IDENTITY, format: format as u8, add_tid: false, deferred: 0, oob_select: 3, raw: [0; 4] }
     }
 
     fn access(store: bool, comps: u8) -> rdna::translate::fmtplan::TexelAccess {
@@ -1820,8 +2037,11 @@ mod tests {
             assert_eq!(raw_layout(&bind), Some(raw_word_packed(RawPacked::A2_10_10_10, kind)), "format {id}");
             assert!(raw_is_scaled(raw_layout(&bind).unwrap()));
         }
-        // A format the translator has no layout for (a packed one with no Vulkan format maps nowhere): refused by name.
-        assert_eq!(texel_view(&l, &none, &vsharp(44), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
+        // A packed format with no Vulkan texel format is the raw route of its own layout (covdesc2v2, COVDESC-0039 and 0040); an id no source names
+        // has no layout and keeps the name.
+        let (bind, _, _) = texel_view(&l, &none, &vsharp(44), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap();
+        assert_eq!(raw_layout(&bind), Some(raw_word_packed(RawPacked::P10_10_10_2, RawKind::Unorm)));
+        assert_eq!(texel_view(&l, &none, &vsharp(78), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
         // A code that uses the value as an integer against a float format is the class mismatch of a view: the raw route moves the converted
         // bits untyped, so a format with a raw layout takes it (`what_a_view_cannot_serve_is_the_raw_route_by_rule`); the sRGB formats, which
         // have none, keep the name.
@@ -2068,66 +2288,91 @@ mod tests {
     /// (2-bit X). The ids 78 to 127 have no name in either source. The formats that map (36, 50 to 55, and every other served id) are
     /// checked unchanged.
     #[test]
-    fn a_buffer_format_with_no_vulkan_or_raw_layout_is_refused_by_name() {
-        let named: [(u16, &str); 20] = [
-            (30, "10_11_11_UNORM"), (31, "10_11_11_SNORM"), (32, "10_11_11_USCALED"), (33, "10_11_11_SSCALED"), (34, "10_11_11_UINT"), (35, "10_11_11_SINT"),
-            (37, "11_11_10_UNORM"), (38, "11_11_10_SNORM"), (39, "11_11_10_USCALED"), (40, "11_11_10_SSCALED"), (41, "11_11_10_UINT"), (42, "11_11_10_SINT"),
-            (43, "11_11_10_FLOAT"), (44, "10_10_10_2_UNORM"), (45, "10_10_10_2_SNORM"), (46, "10_10_10_2_USCALED"), (47, "10_10_10_2_SSCALED"), (48, "10_10_10_2_UINT"),
-            (49, "10_10_10_2_SINT"), (0, "INVALID"),
+    fn a_packed_buffer_format_with_no_vulkan_texel_format_takes_the_raw_route_and_an_unnamed_id_is_refused() {
+        use rdna::translate::fmtplan::{raw_word_of, raw_word_packed, RawKind, RawPacked};
+        let named: [(u16, &str, RawPacked, RawKind); 19] = [
+            (30, "10_11_11_UNORM", RawPacked::F10_11_11, RawKind::Unorm), (31, "10_11_11_SNORM", RawPacked::F10_11_11, RawKind::Snorm),
+            (32, "10_11_11_USCALED", RawPacked::F10_11_11, RawKind::Uscaled), (33, "10_11_11_SSCALED", RawPacked::F10_11_11, RawKind::Sscaled),
+            (34, "10_11_11_UINT", RawPacked::F10_11_11, RawKind::Uint), (35, "10_11_11_SINT", RawPacked::F10_11_11, RawKind::Sint),
+            (37, "11_11_10_UNORM", RawPacked::P11_11_10, RawKind::Unorm), (38, "11_11_10_SNORM", RawPacked::P11_11_10, RawKind::Snorm),
+            (39, "11_11_10_USCALED", RawPacked::P11_11_10, RawKind::Uscaled), (40, "11_11_10_SSCALED", RawPacked::P11_11_10, RawKind::Sscaled),
+            (41, "11_11_10_UINT", RawPacked::P11_11_10, RawKind::Uint), (42, "11_11_10_SINT", RawPacked::P11_11_10, RawKind::Sint),
+            (43, "11_11_10_FLOAT", RawPacked::P11_11_10, RawKind::Float), (44, "10_10_10_2_UNORM", RawPacked::P10_10_10_2, RawKind::Unorm),
+            (45, "10_10_10_2_SNORM", RawPacked::P10_10_10_2, RawKind::Snorm), (46, "10_10_10_2_USCALED", RawPacked::P10_10_10_2, RawKind::Uscaled),
+            (47, "10_10_10_2_SSCALED", RawPacked::P10_10_10_2, RawKind::Sscaled), (48, "10_10_10_2_UINT", RawPacked::P10_10_10_2, RawKind::Uint),
+            (49, "10_10_10_2_SINT", RawPacked::P10_10_10_2, RawKind::Sint),
         ];
-        for (id, name) in named {
-            // (Id 0 has no entry in the format table: INVALID.)
-            if id != 0 {
-                assert_eq!(format::gfx10(id).map(|f| f.name), Some(name), "format {id}");
-            } else {
-                assert!(format::gfx10(0).is_none());
-            }
+        // Device facts as offered (a made-up report each): a card that offers every texel format, one that offers none; the result is the same.
+        let cards: [&dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool; 2] = [&|_, _| true, &|_, _| false];
+        for (id, name, packed, kind) in named {
+            let f = format::gfx10(id).unwrap();
+            assert_eq!(f.name, name, "format {id}");
+            // (Vulkan has no buffer format of these bit orders; the raw route unpacks them: `native_format` gives them `vk::Format::UNDEFINED`.)
             assert!(vulkan(id).is_none(), "format {id} {name}");
-            assert!(rdna::translate::fmtplan::raw_word_of(id).is_none(), "format {id} {name}");
+            assert_eq!(raw_word_of(id), Some((raw_word_packed(packed, kind), kind)), "format {id} {name}");
             for dst in [IDENTITY, 0] {
-                assert_eq!(map(id, dst).unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id} {name}");
-                assert_eq!(map_used(id, dst, 1).unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id} {name}");
+                for used in 1..=4u8 {
+                    let m = map_used(id, dst, used).unwrap_or_else(|e| panic!("format {id} {name}: {e}"));
+                    assert_eq!((m.format, m.bytes, m.comps as usize), (vk::Format::UNDEFINED, 4, f.components()), "format {id} {name}");
+                    assert_eq!(m.class, class_of(id).unwrap(), "format {id} {name}");
+                }
             }
-            // The texel route refuses it the same (the V# of that format, a view the card would offer or not). Id 0 is no format: an unbound
-            // resource that binds the null slot (`an_unbound_v_sharp_binds_the_null_slot_for_loads_and_stores`).
+            // The texel route takes the raw side of its layout, for a load and a store, whatever the card offers; the view's refusal is the name.
             let v = vsharp(id);
-            for card in [true, false].into_iter().filter(|_| id != 0) {
-                let r = texel_view(&Limits::GUARANTEED, &|_, _| card, &v, &[&access(false, 4)], NumClass::Any, false, 4, 400, 0);
-                assert_eq!(r.unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id} {name}");
+            for card in cards {
+                for store in [false, true] {
+                    let (bind, class, info) = texel_view(&Limits::GUARANTEED, card, &v, &[&access(store, f.components() as u8)], NumClass::Any, store, 4, 400, 0)
+                        .unwrap_or_else(|e| panic!("format {id} {name}: {e}"));
+                    assert_eq!(bind, TexelBind::Raw { layout: raw_word_packed(packed, kind), view_refusal: refusal::FORMAT_UNSUPPORTED }, "format {id} {name}");
+                    assert_eq!(class, class_of(id).unwrap());
+                    assert_eq!((info.stride, info.index_scale, info.count), (4, 4, 100), "format {id} {name}");
+                }
             }
         }
-        // The 7-bit values neither source names.
+        // Id 0 is no format: an unbound resource that binds the null slot (`an_unbound_v_sharp_binds_the_null_slot_for_loads_and_stores`).
+        assert!(format::gfx10(0).is_none());
+        // The 7-bit values neither source names stay refused by name, for a view the card offers or not.
         for id in 78..128u16 {
-            assert!(format::gfx10(id).is_none() && vulkan(id).is_none(), "format {id}");
+            assert!(format::gfx10(id).is_none() && vulkan(id).is_none() && raw_word_of(id).is_none(), "format {id}");
             assert_eq!(map(id, IDENTITY).unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id}");
+            for card in cards {
+                assert_eq!(texel_view(&Limits::GUARANTEED, card, &vsharp(id), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED, "format {id}");
+            }
         }
-        // Must change nothing: the packed formats the engine serves keep their Vulkan format and raw layout.
+        // Must change nothing: the packed formats the engine served before keep their Vulkan format and raw layout, and the view of a card that offers it.
         for id in [36u16, 50, 51, 52, 53, 54, 55] {
-            assert!(vulkan(id).is_some() && map(id, IDENTITY).is_ok() && rdna::translate::fmtplan::raw_word_of(id).is_some(), "format {id}");
+            assert!(vulkan(id).is_some() && map(id, IDENTITY).is_ok_and(|m| m.format != vk::Format::UNDEFINED) && raw_word_of(id).is_some(), "format {id}");
+            let (bind, _, _) = texel_view(&Limits::GUARANTEED, &|_, _| true, &vsharp(id), &[&access(false, 4)], NumClass::Any, false, 4, 400, 0).unwrap();
+            assert!(matches!(bind, TexelBind::View { .. }), "format {id}");
         }
     }
 
-    /// desc-0137: a DST_SEL component of 2 or 3 (not defined by Table 37: "0=0, 1=1, 4=R, 5=G, 6=B, 7=A") is refused for a component the
-    /// program takes and not seen for one it does not; the six defined values of every component are not refused.
+    /// covdesc2v R9 (COVDESC-0037): a DST_SEL component of 2 or 3 (not defined by Table 37: "0=0, 1=1, 4=R, 5=G, 6=B, 7=A") reads as the constant 1
+    /// (`dst_sel_2_3_read_one`, PAL `SQ_SEL_N_BC_1 = 2`, `SQ_SEL_RESERVED_1 = 3`): the format maps as it does with SEL_1 in that component, for every
+    /// component and every `used`, and a load applies the 1 as the load's swizzle word where the unit's own component would not give it.
     #[test]
-    fn a_dst_sel_of_two_or_three_is_refused_for_the_components_taken() {
+    fn dst_sel_2_and_3_read_one() {
         for comp in 0..4u32 {
             for bad in [2u16, 3] {
                 let dst = (IDENTITY & !(7 << (3 * comp))) | bad << (3 * comp);
+                let one = (IDENTITY & !(7 << (3 * comp))) | 1 << (3 * comp);
+                assert_eq!(crate::gpu::desc::effective_dst_sel(dst), one, "component {comp} value {bad}");
                 for used in 1..=4u8 {
-                    let r = map_used(56, dst, used);
-                    if u32::from(used) > comp {
-                        assert_eq!(r.unwrap_err(), refusal::SWIZZLE_UNSUPPORTED, "component {comp} value {bad} used {used}");
-                    } else {
-                        assert!(r.is_ok(), "component {comp} value {bad} used {used}");
-                    }
+                    assert_eq!(map_used(56, dst, used), map_used(56, one, used), "component {comp} value {bad} used {used}");
+                    assert_eq!(map_used(56, dst, used).map(|m| m.for_load(dst, used)), map_used(56, one, used).map(|m| m.for_load(one, used)));
                 }
             }
             for good in [0u16, 1, 4, 5, 6, 7] {
                 let dst = (IDENTITY & !(7 << (3 * comp))) | good << (3 * comp);
+                assert_eq!(crate::gpu::desc::effective_dst_sel(dst), dst);
                 assert!(map_used(56, dst, 4).is_ok(), "component {comp} value {good}");
             }
         }
+        // A V# decoded from words carries the rule, its raw words stay as written.
+        let v = crate::gpu::desc::Vsharp::decode(&[0, 0, 0, 0x9 << 0 | 0x7 << 12 | (2 << 6)]);
+        assert_eq!(v.dst_sel & 0o7000, 0);
+        assert_eq!((v.dst_sel >> 6) & 7, 1);
+        assert_eq!((v.raw[3] >> 6) & 7, 2);
     }
 
     /// covdesc R1 (COVDESC-0038 and 0047): a V# of FORMAT 0 is an unbound resource (RDNA2 ISA 8.1.4 under Table 31: "that format has specific meaning
@@ -2166,13 +2411,18 @@ mod tests {
         v.dst_sel = sel1_w;
         assert_eq!(texel_view(&l, &all, &v, &[&access(false, 4)], NumClass::Any, false, 12, 1200, 0).unwrap_err(), refusal::TEXEL_CLASS_MISMATCH);
         assert!(texel_view(&l, &all, &v, &[&access(false, 3)], NumClass::Any, false, 12, 1200, 0).is_ok());
-        // DST_SEL 2 and 3 are not defined (Table 37): refused for a component taken, even through an unbound V#.
-        v.dst_sel = (IDENTITY & !7) | 2;
-        assert_eq!(texel_view(&l, &all, &v, &[&access(false, 4)], NumClass::Float, false, 12, 1200, 0).unwrap_err(), refusal::SWIZZLE_UNSUPPORTED);
+        // DST_SEL 2 and 3 read as 1 (`dst_sel_2_3_read_one`), through an unbound V# too: the same bind and word as the SEL_1 select.
+        let mut v2 = vsharp(0);
+        v2.dst_sel = (IDENTITY & !7) | 2;
+        let mut v1 = vsharp(0);
+        v1.dst_sel = (IDENTITY & !7) | 1;
+        assert_eq!(texel_view(&l, &all, &v2, &[&access(false, 4)], NumClass::Float, false, 12, 1200, 0), texel_view(&l, &all, &v1, &[&access(false, 4)], NumClass::Float, false, 12, 1200, 0));
         // Must change nothing: a bound format keeps its range and its view, and a format with no mapping stays refused.
         let (bind, _, info) = texel_view(&l, &all, &vsharp(56), &[&access(false, 4)], NumClass::Any, false, 4, 1200, 0).unwrap();
         assert!(matches!(bind, TexelBind::View { range, .. } if range != 0) && info.count != 0);
-        assert_eq!(texel_view(&l, &all, &vsharp(30), &[&access(false, 4)], NumClass::Any, false, 4, 1200, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
+        assert_eq!(texel_view(&l, &all, &vsharp(78), &[&access(false, 4)], NumClass::Any, false, 4, 1200, 0).unwrap_err(), refusal::FORMAT_UNSUPPORTED);
+        // (A packed 10_11_11 format has no Vulkan texel format: the raw route reads it, `a_packed_buffer_format_with_no_vulkan_texel_format_takes_the_raw_route...`.)
+        assert!(matches!(texel_view(&l, &all, &vsharp(30), &[&access(false, 4)], NumClass::Any, false, 4, 1200, 0), Ok((TexelBind::Raw { .. }, ..))));
     }
 
     /// proof-0120: a raw texel buffer range that holds no whole element is `texel_range_empty` (the raw route has no null slot); the view route

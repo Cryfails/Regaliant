@@ -320,7 +320,8 @@ fn fill() -> WitnessBatch {
             let mut words = original.clone();
             words[1] |= mode << 30;
             words[3] |= thread_id << 23;
-            dispatch(&words, groups, local, true, if mode == 0 && thread_id == 0 { Ok(()) } else { Err(fillproof::why::ADDRESSING) });
+            // (Mode bit 0 is CACHE_SWIZZLE, word 1 bit 30: inert, Table 37 "swizzle texture cache TC L0 cache banks"; covdesc2v2, COVDESC-0034.)
+            dispatch(&words, groups, local, true, if mode & 2 == 0 && thread_id == 0 { Ok(()) } else { Err(fillproof::why::ADDRESSING) });
         }
         let mut words = original.clone();
         words[3] = (words[3] & !(3 << 28)) | (mode << 28);

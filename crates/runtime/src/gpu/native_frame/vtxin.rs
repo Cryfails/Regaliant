@@ -291,7 +291,8 @@ fn unit_resource(
                             }
                             m.format = unorm;
                         }
-                        if !supports(m.format) {
+                        // (A format with no Vulkan vertex format, `fmtbuf::native_format`: the raw attribute is the route.)
+                        if m.format == vk::Format::UNDEFINED || !supports(m.format) {
                             return Err(fmtbuf::refusal::FORMAT_UNSUPPORTED);
                         }
                         fmtbuf::attribute(limits, &m, a.class, stride, a.offset - start, begin + u64::from(a.offset - start))?;

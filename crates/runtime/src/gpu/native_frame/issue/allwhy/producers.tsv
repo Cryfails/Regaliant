@@ -3138,13 +3138,9 @@
 1	native_frame/fillproof.rs	prove	return	ok_or(UNLISTED)
 1	native_frame/flipstats.rs	<module>	name	ROLE_NAMES=["game","present","forms","other","reader_q0","reader_q1","reader_q2","reader_q3","reader_q4","reader_q5","reader_q6","reader_q7"]
 1	native_frame/flipstats.rs	<module>	name	SITE_NAMES=["at_flip","batch_done_draw_ring","batch_done_readback","batch_done_other","ring_full","cpu_read","label","img_lock","book_lock","hook_wait","hook_catch_up","present_fence","present_acquire","present_queue","present_mailbox_idle","feed_idle",]
-1	native_frame/fmtbuf.rs	<module>	name	ADD_TID_RAW_UNITS="buffer_add_tid_raw_units"
-1	native_frame/fmtbuf.rs	<module>	name	ADD_TID_WAVE64="buffer_add_tid_wave64"
 1	native_frame/fmtbuf.rs	<module>	name	FORMAT_UNSUPPORTED="buffer_format_unsupported"
 1	native_frame/fmtbuf.rs	<module>	name	SWIZZLED_ADDRESSING="buffer_swizzled_addressing"
 1	native_frame/fmtbuf.rs	<module>	name	SWIZZLED_BOUNDS_UNDECIDED="buffer_swizzled_bounds_undecided"
-1	native_frame/fmtbuf.rs	<module>	name	SWIZZLED_SCALAR="buffer_swizzled_scalar"
-1	native_frame/fmtbuf.rs	<module>	name	SWIZZLED_STRIDE="buffer_swizzled_stride"
 1	native_frame/fmtbuf.rs	<module>	name	SWIZZLE_UNSUPPORTED="buffer_swizzle_unsupported"
 1	native_frame/fmtbuf.rs	<module>	name	TEXEL_CLASS_MISMATCH="texel_class_mismatch"
 1	native_frame/fmtbuf.rs	<module>	name	TEXEL_OFFSET_ALIGNMENT="texel_offset_alignment"

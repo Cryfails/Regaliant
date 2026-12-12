@@ -764,9 +764,10 @@ fn a_mubuf_fetch_applies_the_destination_selects_of_the_v_sharp() {
     assert_eq!(eval(5 | (4 << 3) | (6 << 6)).map(|p| [p[0], p[1], p[2]]), Ok([0.5, 0.25, 0.75]));
     assert_eq!(eval(1 << 3 | (6 << 6)).map(|p| [p[0], p[1], p[2]]), Ok([0.0, 1.0, 0.75]));
     assert_eq!(eval(6 | (6 << 3) | (6 << 6)).map(|p| [p[0], p[1], p[2]]), Ok([0.75, 0.75, 0.75]));
-    // A select the table does not define (2, 3), and the alpha channel a 3 component format does not have.
-    assert_eq!(eval(2), Err(name::VS_LOAD));
-    assert_eq!(eval(3 | (5 << 3) | (6 << 6)), Err(name::VS_LOAD));
+    // A select the table does not define (2, 3) reads as the constant 1 (`dst_sel_2_and_3_read_one`: PAL SQ_SEL_N_BC_1, SQ_SEL_RESERVED_1), and the alpha
+    // channel a 3 component format does not have is not followed.
+    assert_eq!(eval(2).map(|p| [p[0], p[1], p[2]]), Ok([1.0, 0.0, 0.0]));
+    assert_eq!(eval(3 | (5 << 3) | (6 << 6)).map(|p| [p[0], p[1], p[2]]), Ok([1.0, 0.5, 0.75]));
     assert_eq!(eval(7 | (5 << 3) | (6 << 6)), Err(name::VS_LOAD));
     // An integer format's 1 is the integer 1.
     let ints = Mem::bytes(BASE, vec![7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -824,10 +825,12 @@ fn the_access_must_be_in_range_aligned_and_of_a_plain_v_sharp() {
     assert_eq!(eval(vsharp(BASE, 8, 4, XYZ1, 74), 0), Err(name::VS_LOAD));
     // Not dword aligned.
     assert_eq!(eval(vsharp(BASE + 2, 12, 4, XYZ1, 74), 0), Err(name::VS_LOAD));
-    // A swizzled V# (word 1 bit 31), one that adds the thread id (word 3 bit 23), a type that is not a buffer (bits 31:30), bits no source defines.
+    // A swizzled V# (word 1 bit 31) is read at its swizzled bytes (`a_swizzled_v_sharp_is_fetched_at_its_swizzled_bytes`): over the bytes of this
+    // linear table (48 bytes) its dwords at 32 and 64 are not held.
     let mut w = good;
     w[1] |= 1 << 31;
     assert_eq!(eval(w, 0), Err(name::VS_LOAD));
+    // One that adds the thread id (word 3 bit 23: the vertex has no lane here), a type that is not a buffer (bits 31:30), bits no source defines.
     let mut w = good;
     w[3] |= 1 << 23;
     assert_eq!(eval(w, 0), Err(name::VS_LOAD));
@@ -986,4 +989,49 @@ fn the_save_bytes_are_given_only_where_nothing_wrote_or_may_have_written_them() 
     assert_eq!(read(&held(false, false), false, true, 16), Err(name::VS_LOAD));
     // Bytes the arena does not hold.
     assert_eq!(read(&held(false, false), false, false, 1000), Err(name::VS_LOAD));
+}
+
+/// covdesc2v2 (COVDESC-0034): a fetch through a V# with SWIZZLE_ENABLE reads each dword at the address of RDNA 2 ISA 8.1.5 (`fmtbuf::swz_byte_offset`):
+/// `(index_msb * stride + offset_msb * 4) * IS + index_lsb * 4`, for every index stride and for indices of more than one group; the range rules
+/// of Table 35 are proved under every reading (index below the records, `offset + payload` within the stride, dword alignment).
+#[test]
+fn a_swizzled_v_sharp_is_fetched_at_its_swizzled_bytes() {
+    let vs = fetch_vs();
+    for code in 0..4u32 {
+        let is = 8u64 << code;
+        let (stride, records) = (12u64, 2 * is as u32);
+        // Four vertices: index 0, 1, is - 1 and is (the next group), each three floats whose value names it.
+        let positions: Vec<(u32, [f32; 3])> = vec![(0, [-1.0, -1.0, 0.0]), (1, [1.0, -1.0, 0.0]), (is as u32 - 1, [-1.0, 1.0, 0.0]), (is as u32, [1.0, 1.0, 0.0])];
+        let mut bytes = vec![0u8; (2 * is * stride) as usize];
+        for &(index, xyz) in &positions {
+            for (j, v) in xyz.iter().enumerate() {
+                let at = crate::gpu::native_frame::fmtbuf::swz_byte_offset(u64::from(index), 4 * j as u64, stride, is, true) as usize;
+                bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mem = Mem::bytes(BASE, bytes);
+        let mut w = vsharp(BASE, stride as u32, records, XYZ1, 74);
+        w[1] |= 1 << 31;
+        w[3] |= code << 21;
+        let at = |vertex_index: u32| -> Result<[f32; 3], &'static str> {
+            let user = user_of(w);
+            // (The walk's vertex id is the fetch's index.)
+            vs.eval_with(vertex_index, &user, Some(&mem)).map(|p| [f32::from_bits(p[0].bits), f32::from_bits(p[1].bits), f32::from_bits(p[2].bits)])
+        };
+        for &(index, xyz) in &positions {
+            assert_eq!(at(index), Ok(xyz), "index stride {is} index {index}");
+        }
+        // An index past the records is out of range; an offset past the stride is too; a record of the table not held is not read.
+        assert_eq!(at(records), Err(name::VS_LOAD));
+        let mut short = w;
+        short[1] = (short[1] & !(0x3FFF << 16)) | 8 << 16;
+        assert_eq!(vs.eval_with(0, &user_of(short), Some(&mem)), Err(name::VS_LOAD));
+        // A stride of 0 is not followed (the readings of Table 35 differ), nor is a base that is not dword aligned.
+        let mut zero = w;
+        zero[1] &= !(0x3FFF << 16);
+        assert_eq!(vs.eval_with(0, &user_of(zero), Some(&mem)), Err(name::VS_LOAD));
+        let mut odd = w;
+        odd[0] += 2;
+        assert_eq!(vs.eval_with(0, &user_of(odd), Some(&mem)), Err(name::VS_LOAD));
+    }
 }

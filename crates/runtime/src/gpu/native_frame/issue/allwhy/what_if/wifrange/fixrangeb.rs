@@ -302,7 +302,8 @@ fn targets(driver: &mut Driver) {
                         &[]
                     )
                     .is_some(),
-                    linear
+                    // (A scalar target ignores the layout bits, ISA 7.2.1.)
+                    linear || scalar
                 );
             }
         }

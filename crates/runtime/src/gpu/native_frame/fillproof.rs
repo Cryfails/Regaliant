@@ -257,7 +257,7 @@ fn dispatch_fill_with<P: seal::TracePolicy, const OBSERVE: bool>(
             Outcome::Exact(word.is_some_and(|w| uniform_byte(w).is_some()))
         } else if first == Err(why::USER_SHORT)
             && d.as_ref().zip(n).is_some_and(|(d, n)| {
-                d.dst_sel == 0xFAC && !d.add_tid && d.raw[1] >> 30 == 0 && d.oob_select <= 1
+                d.dst_sel == 0xFAC && !d.add_tid && !d.swizzle_en() && d.oob_select <= 1
                     && fill_stride(shape, d.stride, n)
                     && usize::from(shape.data[0]) >= user.len()
                     && shape.data[..n as usize].iter().all(|&k| k == shape.data[0])
@@ -564,7 +564,8 @@ fn addressing_with<P: EvaluationPolicy>(d: &Vsharp, evaluation: &mut Evaluation<
 
 #[inline(always)]
 fn decide_addressing<P: EvaluationPolicy>(d: &Vsharp, evaluation: &mut Evaluation<'_, P>) -> bool {
-    if !d.add_tid && d.raw[1] >> 30 == 0 {
+    // (CACHE_SWIZZLE, word 1 bit 30, is inert: Table 37 "swizzle texture cache TC L0 cache banks"; only ADD_TID and SWIZZLE_ENABLE change an address.)
+    if !d.add_tid && !d.swizzle_en() {
         return rdna::decide!(P, evaluation, "wifcomp.fixcompc.addressing.accepted", true);
     }
     rdna::decide!(P, evaluation, "wifcomp.fixcompc.addressing.refused", false)
@@ -1180,11 +1181,16 @@ mod tests {
         let mut v = u.clone();
         v[3] = 0xFAC | (1 << 12) | (1 << 28);
         assert_eq!(go(&v, [16, 1, 1]), why::FORMAT, "an 8-bit component is not a 32-bit word");
-        for (word, bit) in [(1usize, 31u32), (1, 30), (3, 23)] {
+        for (word, bit) in [(1usize, 31u32), (3, 23)] {
             let mut v = u.clone();
             v[word] |= 1 << bit;
             assert_eq!(go(&v, [16, 1, 1]), why::ADDRESSING, "word {word} bit {bit}");
         }
+        // CACHE_SWIZZLE (word 1 bit 30, covdesc2v2 COVDESC-0034) changes no address: the dispatch is what it is without it.
+        let mut v = u.clone();
+        v[1] |= 1 << 30;
+        let s2 = prove(&insts(&kernel(6)), 8).unwrap();
+        assert_eq!(dispatch_fill(&s2, &v, RSRC2, [16, 1, 1], [64, 1, 1], true), dispatch_fill(&s2, &u, RSRC2, [16, 1, 1], [64, 1, 1], true));
         for sel in [2u32, 3] {
             let mut v = u.clone();
             v[3] = (v[3] & !(3 << 28)) | (sel << 28);

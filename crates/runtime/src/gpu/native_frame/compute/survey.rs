@@ -2317,7 +2317,8 @@ fn joint_buffer_range_preserves_affecting_bits_and_source_equalities() {
     let select3 = HeldBits { mask: u32::MAX, bits: 3 << 28, ..HeldBits::default() };
     let held = [HeldBits::default(), sw, HeldBits::default(), select3];
     assert_eq!(joint_range_outcomes(held, [0, 1, 1, 3], accepts), (true, false));
-    assert_eq!(joint_range_outcomes(held, [0, 1, 2, 3], accepts), (true, true));
+    // (An independent count no longer fails: a swizzled select 3 follows the ISA's rule alone and its range check is the access's own, covdesc2v2.)
+    assert_eq!(joint_range_outcomes(held, [0, 1, 2, 3], accepts), (true, false));
 
     // Compare with brute force on all completions of several sparse
     // masks. Take every select, index-stride, TYPE and ADD_TID value,

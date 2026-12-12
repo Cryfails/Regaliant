@@ -1451,6 +1451,9 @@ mod tests {
         let mut stats = BTreeMap::<String, u64>::new();
         let (started, cap_secs) = (std::time::Instant::now(), std::env::var("DS_COVCOMP3_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1100));
         let stride = std::env::var("DS_COVCOMP3_STRIDE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
+        // covcomp4c: `DS_COVCOMP3_OFFSET` = j picks the programs whose position in the census is j modulo the stride, so k processes (offset 0..k-1, stride k)
+        // together translate the whole census, one line set each (the lines add up).
+        let offset = std::env::var("DS_COVCOMP3_OFFSET").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let seen_multi = std::cell::RefCell::new(0u64);
         let offer = crate::gpu::offer_modes::current().lod_offer();
         let ops = |spirv: &[u32], wanted: &[u32]| {
@@ -1476,7 +1479,7 @@ mod tests {
             // A stride sample (named in the output, never silent): the debug build translates a module in seconds, so `DS_COVCOMP3_STRIDE` = k
             // translates every k-th program of the census; the others are only counted.
             *seen_multi.borrow_mut() += 1;
-            if (*seen_multi.borrow() - 1) % stride != 0 {
+            if (*seen_multi.borrow() - 1) % stride != offset % stride {
                 bump("not_translated_by_the_stride_sample", 1);
                 return;
             }
@@ -1504,6 +1507,14 @@ mod tests {
                 };
                 if !on_t.1.out.partial_tail { bump("word_declined", 1); }
                 if ops(&on_t.1.out.spirv, &[253]) > ops(&off_t.1.out.spirv, &[253]) { bump("early_exit_form_modules", 1); }
+                // covcomp4c: the two-body form (the word's branch ends in one OpUnreachable, 255) and what the word adds to every module: guards and SPIR-V words.
+                let two_body = ops(&on_t.1.out.spirv, &[255]) > ops(&off_t.1.out.spirv, &[255]);
+                if two_body {
+                    bump("two_body_modules", 1);
+                    bump("two_body_spirv_words_with_word", on_t.1.out.spirv.len() as u64);
+                    bump("two_body_spirv_words_without_word", off_t.1.out.spirv.len() as u64);
+                }
+                bump("guards_added_by_the_word", guards(&on_t.1.out.spirv).saturating_sub(guards(&off_t.1.out.spirv)));
                 let a = off_t.1.out.known_active;
                 if a > 0 {
                     bump("A_modules_with_known_active", 1);
@@ -1515,6 +1526,7 @@ mod tests {
                     bump("A_guards_the_lost_shortcut_costs", lost);
                     if on_t.1.out.known_active == a {
                         bump("E_modules_keep_known_active", 1);
+                        if two_body { bump("E2_of_them_two_body_modules", 1); }
                     } else {
                         bump("D_modules_lose_known_active", 1);
                         bump("D_known_active_pcs", u64::from(a));

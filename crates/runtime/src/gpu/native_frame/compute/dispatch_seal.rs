@@ -738,9 +738,9 @@ fn decide_partial_tail_of<P: EvaluationPolicy>(
         return if counts != [0; 3] {
             rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.thread_dims", Ok(tail(counts, false)))
         } else if inert_count {
-            rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.inert_without_enable", Ok(tail(counts, false)))
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.thread_dims_inert_without_enable", Ok(tail(counts, false)))
         } else {
-            rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.whole", Ok(PartialTail::default()))
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.thread_dims_whole", Ok(PartialTail::default()))
         };
     }
     if counts != [0; 3] && dim.is_none() {

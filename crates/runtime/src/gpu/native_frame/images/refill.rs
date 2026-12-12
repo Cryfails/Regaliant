@@ -892,6 +892,23 @@ impl RefillAsk for ObservedAsk<'_> {
     }
 }
 
+/// The refusal of a refill of an image the device holds in another format than the guest's depth (`DepthLayout::conv`): the packing refusal where the
+/// word-map kernel is wanted and absent (`depth_formats::transfer_refusal`).
+fn held_refusal(e: &Entry) -> Option<&'static str> {
+    e.depth_layout.and_then(|d| depth_formats::transfer_refusal(d.conv, false))
+}
+
+/// The transfer caps a refill of `e` is planned with. An image held as a float from the guest's 24-bit or 16-bit words (covdbz4, covdbz5) is given
+/// floats in [0, 1] by the conversion, so the copy needs no `VK_EXT_depth_range_unrestricted`.
+fn plan_caps(e: &Entry, caps: TransferCaps) -> TransferCaps {
+    if e.depth_layout.is_some_and(|d| d.conv.word_mapped()) { TransferCaps { depth_range_unrestricted: true, ..caps } } else { caps }
+}
+
+/// The format a refill of `e` is planned against: its own, or the guest's where the held texels are wider than the guest's (`depth_formats::plan_format`).
+fn plan_format(e: &Entry) -> vk::Format {
+    depth_formats::plan_format(e.format, e.depth_layout.map_or(DepthConv::Exact, |d| d.conv))
+}
+
 /// The refusal for refilling a cell of an image of `format`, whose layout's element is `1 << elem_log2` bytes, on a device that
 /// offers `caps`: Vulkan, "Copying Data Between Buffers and Images": "If any region accesses a depth aspect in dstImage and the
 /// VK_EXT_depth_range_unrestricted extension is not enabled, values copied from srcBuffer outside of the range [0,1] will be written as
@@ -1338,7 +1355,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if after(RULE_STRIDE) && !stride {
                 research(evidence, name::IMAGE_MEMORY_WRITE_NOT_APPLIED, None);
             }
-            if after(RULE_DEPTH_FORMAT) && let Some(name) = take_depth_format(&mut off(), e.format, layout.elem_log2, caps) {
+            if after(RULE_DEPTH_FORMAT) && let Some(name) = take_depth_format(&mut off(), plan_format(e), layout.elem_log2, plan_caps(e, caps)).or_else(|| held_refusal(e)) {
                 research(evidence, name, None);
             }
             if after(RULE_COLOR_FORMAT) && !take_color_format(&mut off(), e.format, layout.elem_log2) {
@@ -1436,8 +1453,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.slice_invalid", Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
         }
         let depth_check = with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_DEPTH_FORMAT_ROW, CELL_DEPTH_FORMAT_ROW.prerequisite,
-            |evaluation| take_depth_format(evaluation, e.format, layout.elem_log2, caps),
-            || take_depth_format(&mut Evaluation::<SealOff>::off(), e.format, layout.elem_log2, caps));
+            |evaluation| take_depth_format(evaluation, plan_format(e), layout.elem_log2, plan_caps(e, caps)),
+            || take_depth_format(&mut Evaluation::<SealOff>::off(), plan_format(e), layout.elem_log2, plan_caps(e, caps)));
+        // An image held in a format other than the guest's has no guest bytes to copy in as they are: the unorm guest held as a float or another unorm
+        // is converted in the staging (host bytes, or the word-map kernel on the device); a device without the kernel is the packing refusal a 24 bit guest
+        // has always had (`depth_formats::transfer_refusal`).
+        let depth_check = depth_check.or_else(|| held_refusal(e));
         if let Some(n) = depth_check {
             ask.stopped(RULE_DEPTH_FORMAT, StopAt::Plan);
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.depth_range", Err(n));
@@ -1569,9 +1590,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The sources, as the arena stands now (a sync may have made a cell device-written).
         let mut device: Vec<DeviceLayer> = Vec::new();
         let (mut staging, mut cpu_regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
+        let mut conv = DepthConv::Exact;
         let (image, aspect, copy_aspect) = {
             let Some(e) = self.active.surfaces.get(&base) else { return Ok(()) };
             let Ok(layout) = &e.layout else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
+            conv = e.depth_layout.map_or(DepthConv::Exact, |d| d.conv);
             let Some((lo, _)) = e.range else { return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED) };
             let copy_aspect = if e.aspect.contains(vk::ImageAspectFlags::DEPTH) { vk::ImageAspectFlags::DEPTH } else { e.aspect };
             for c in &plan.cells {
@@ -1580,6 +1603,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let region = || ImageRegion { base, image: e.image, aspect: copy_aspect.as_raw(), levels: (c.level, 1),
                     layers: (c.layer, 1), rect: None, samples: None };
                 if io.arena.gpu_written(abs) {
+                    if let Some(why) = depth_formats::transfer_refusal(conv, true) {
+                        return Err(why);
+                    }
                     if !super::gpudetile::available() {
                         self.contents.ledger.diagnostics.record(|out| out.image_finding(ImageStage::RefillDetile, Some(region()), ImageResult::Failed(name::IMAGE_GPU_DETILE_UNAVAILABLE)));
                         return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
@@ -1614,8 +1640,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let mut at = 0u64;
             for l in &mut device {
                 for (r, w) in &mut l.mips {
+                    // (A held 16-bit depth has its held texels first, then the detiled guest texels: `depth_formats::guest_offset`.)
                     r.buffer_offset = at;
-                    at += super::gpudetile::slot_bytes(w[7]);
+                    at += depth_formats::extra_bytes(conv, r) + super::gpudetile::slot_bytes(w[7]);
                 }
             }
             // A buffer of the staging list (`images/stagingpool.rs`): the detile kernel's output and the copy's source, given back when the batch is done.
@@ -1633,11 +1660,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 io.rec.buffer_use(l.src, Use::Read);
                 let src = c.buffer_address(l.src.buffer).wrapping_add(l.src.offset).wrapping_sub(l.lo);
                 for (r, w) in &l.mips {
-                    jobs.push(super::gpudetile::Job { src, dst: addr + r.buffer_offset, words: *w });
+                    jobs.push(super::gpudetile::Job { src, dst: addr + depth_formats::guest_offset(conv, r), words: *w });
                     regions.push(*r);
                 }
             }
-            let recorded = super::gpudetile::record(io.rec.cmd(), &jobs);
+            let recorded = super::gpudetile::record(io.rec.cmd(), &jobs)
+                .and_then(|()| super::super::gpuword::record(io.rec.cmd(), &depth_formats::word_jobs(conv, depth_formats::Way::ToHeld, addr, &regions)));
             self.observe_image_result(ImageStage::RefillDetile, &recorded, || None);
             recorded?;
             self.contents.ledger.diagnostics.record(|out| {
@@ -1648,6 +1676,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let mut host_stage = None;
         if !cpu_regions.is_empty() {
+            // The guest's 24-bit words of a held depth become the held floats (covdbz4); other images are not touched.
+            if !depth_formats::convert_regions(conv, depth_formats::Way::ToHeld, &mut staging, &mut cpu_regions) {
+                return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+            }
             let staged = c.host_buffer(staging.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
                 crate::warn!("native images: refill staging {} bytes: {e}", staging.len());
                 name::IMAGE_UPLOAD

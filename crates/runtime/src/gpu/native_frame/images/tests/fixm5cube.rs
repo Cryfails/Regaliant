@@ -41,7 +41,7 @@ fn held(htile: bool, layers: u32) -> (Entry, DepthLayout) {
     let mut e = refill::entry(t.base, layout, t.format, Made::Depth, 1, layers);
     (e.width, e.height, e.samples, e.aspect) = (t.width, t.height, t.samples, vkformat::image_aspects(t.format));
     e.depth_layout = Some(d);
-    let r = d.depth.range();
+    let r = d.dz().range();
     e.range = Some((r.base, r.len));
     (e, d)
 }
@@ -71,19 +71,19 @@ fn fixm5cube_a_cube_view_of_a_depth_target_image_is_its_layers() {
         for layers in [6, 12] {
             let (e, d) = held(htile, layers);
             assert_eq!(e.depth_layout.unwrap().htile_range().is_some(), htile);
-            let want = d.depth.range();
+            let want = d.dz().range();
             let cube = tsharp(DEPTH, 11, layers, 0);
             assert_eq!(range(&e, &cube, false), Ok(want), "htile {htile} layers {layers}");
             assert_eq!(range(&e, &tsharp(DEPTH, 13, layers, 0), false), Ok(want), "the 2D array view: unchanged");
         }
         // A cube out of the middle of a 12 layer image: the plane of its own 6 layers.
         let (e, d) = held(htile, 12);
-        let stride = d.depth.slice_stride();
+        let stride = d.dz().slice_stride();
         assert_eq!(range(&e, &tsharp(DEPTH, 11, 6, 6), false), Ok(GuestRange { base: DEPTH + 6 * stride, len: 6 * stride }));
         // The one layer image grows to the cube's layers (the plane the growth would hold), as an array read grows it.
         let (one, d1) = held(htile, 1);
-        assert_eq!(range(&one, &tsharp(DEPTH, 11, 6, 0), false), Ok(d1.resized(6).unwrap().depth.range()));
-        assert_eq!(range(&one, &tsharp(DEPTH, 13, 6, 0), false), Ok(d1.resized(6).unwrap().depth.range()));
+        assert_eq!(range(&one, &tsharp(DEPTH, 11, 6, 0), false), Ok(d1.resized(6).unwrap().dz().range()));
+        assert_eq!(range(&one, &tsharp(DEPTH, 13, 6, 0), false), Ok(d1.resized(6).unwrap().dz().range()));
     }
 }
 
@@ -179,7 +179,7 @@ fn fixm5cube_a_square_depth_array_is_made_cube_compatible_when_offered() {
 #[test]
 fn fixm5cube_a_cube_view_that_grows_into_the_htile_refuses_as_a_2d_array_does() {
     let (e, d) = held(true, 1);
-    let gap = ((META - DEPTH) / d.depth.slice_stride()) as u32;
+    let gap = ((META - DEPTH) / d.dz().slice_stride()) as u32;
     let over = (6..=gap + 6).find(|&n| d.resized(n).is_err());
     if let Some(over) = over.filter(|n| n % 6 == 0) {
         let refused = d.resized(over).unwrap_err();
@@ -193,7 +193,7 @@ fn fixm5cube_a_cube_view_that_grows_into_the_htile_refuses_as_a_2d_array_does() 
 fn fixm5cube_a_two_d_view_of_a_cube_image_binds_as_before() {
     for htile in [false, true] {
         let (e, d) = held(htile, 6);
-        let one: PlaneLayout = d.depth;
+        let one: PlaneLayout = d.dz();
         let w2d = tsharp(DEPTH, 9, 1, 0);
         let s = texture_spec(&w2d).unwrap();
         assert_eq!(e.take_texture_range(&mut Evaluation::<SealOff>::off(), DsPlane::Depth, &s, false, e.native_only_depth_read(&s, false)).map(|r| r.base), Ok(one.range().base));

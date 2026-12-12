@@ -386,7 +386,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if which == DsPlane::Stencil {
             e.check_stencil_read(arena, e.image, (0, s.levels), (0, s.layers))?;
-        } else if e.depth_layout.is_some_and(|d| arena.gpu_written(d.depth.range())) {
+        } else if e.depth_layout.is_some_and(|d| d.depth.is_some_and(|z| arena.gpu_written(z.range()))) {
             return Err(name::IMAGE_PLANE_BUFFER_WRITE);
         }
         match self.contents.ledger.unproven_of(owner, s.t.base, 0, s.levels - 1, (0, s.layers), e.holes_for_plane(which, (0, s.layers)), e.incomplete) {

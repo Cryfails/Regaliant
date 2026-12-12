@@ -173,6 +173,7 @@ pub(in crate::gpu::native_frame::images) fn holds_depth_plane(e: &SurfaceFacts, 
         && !e.volume
         && e.samples == t.samples
         && e.format != t.format
+        && t.conv == DepthConv::Exact
         && vkformat::depth_family(e.format).contains(&t.format)
         && (e.width, e.height, e.levels, e.sw_mode) == (t.width, t.height, 1, t.sw_mode)
 }
@@ -590,6 +591,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let base = s.t.base;
         let Some(e) = self.active.surfaces.get(&base) else { return Err(name::SURFACE_ALIAS) };
         let Some(texel) = depth_aspect_texel(e.format) else { return Err(name::SURFACE_ALIAS) };
+        // (An image held in another format than the guest's does not hand its texels to a colour image as the guest's bytes.)
+        if e.depth_layout.is_some_and(|d| d.conv != DepthConv::Exact) {
+            return Err(name::SURFACE_ALIAS);
+        }
         // Levels: every level of the depth image goes to the same level of the colour image (one copy region per level, `export_plane`),
         // so the T# must name them all from the base (Vulkan spec, VkBufferImageCopy: one `imageSubresource.mipLevel` a region).
         if e.made != Made::Depth
@@ -824,6 +829,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             PlaneOf::Stencil => vk::ImageAspectFlags::STENCIL,
             PlaneOf::StencilKept => return Err(name::SURFACE_ALIAS),
         };
+        if aspect == vk::ImageAspectFlags::DEPTH && t.conv != DepthConv::Exact {
+            return Err(name::SURFACE_ALIAS);
+        }
         let texel = format_table::aspect_bytes(t.format, aspect).ok_or(name::SURFACE_ALIAS)?;
         if format_table::aspect_bytes(old.format, vk::ImageAspectFlags::COLOR) != Some(texel) {
             return Err(name::SURFACE_ALIAS);
@@ -1375,7 +1383,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.meta_unresolved(t.base, metaclear::name::CMASK_FMASK_FILL_UNMODELED);
             }
             MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } => {
-                let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.format) {
+                let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.guest_format()) {
                     Ok(c2) => c2,
                     Err(why) => {
                         // An uncompressed word is no clear but it says the data bytes are plain texels (`images/metastate.rs`, ALIAS-12).
@@ -1685,9 +1693,9 @@ impl Entry {
         // AddrLib's slice stride belongs to the held layout. The shorter bind
         // can name its prefix, and Vulkan clears only the selected subresources.
         if self.format != target.format || !proof.matches_target(target, meta.htile_layout())
-            || proof.depth.htile_layers((0, target.layers)) != Some(prefix)
+            || proof.htile_plane().and_then(|p| p.htile_layers((0, target.layers))) != Some(prefix)
             || layers.0.checked_add(layers.1).is_none_or(|end| end > target.layers)
-            || proof.depth.htile_layers(layers).is_none()
+            || proof.htile_plane().and_then(|p| p.htile_layers(layers)).is_none()
         {
             return Err(metaclear::name::EXTENT_UNPROVEN);
         }

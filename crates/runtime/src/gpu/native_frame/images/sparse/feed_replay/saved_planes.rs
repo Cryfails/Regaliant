@@ -1571,8 +1571,11 @@ mod tests {
                 2 => assert_eq!(db[0].missing, Some(Residual::CommandLayout("saved_db_z24_layout"))),
                 _ => assert!(db[0].end.is_some()),
             }
-            if fmt <= 1 {
-                assert!(images::depth_target_spec(&regs).is_err());
+            // (FORMAT 0 with stencil is the stencil alone since covdbz4: a target on every device report, held as the stencil alone or in a
+            // combined format; FORMAT 1 with stencil maps to D16S8 since covdbz2 and is held as the process's device offers it, so its bind
+            // depends on the device report this process has and is judged by `covdbz4_held_every_guest_with_made_up_offers`.)
+            if fmt == 0 {
+                assert!(images::depth_target_spec(&regs).is_ok(), "fmt {fmt}");
             }
         }
 

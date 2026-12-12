@@ -198,7 +198,7 @@ mod tests {
 
     fn target(width: u32, height: u32, layers: u32, samples: u32, sw_mode: u32) -> TargetSpec {
         TargetSpec { base: 0x2000, format: vk::Format::R8G8B8A8_UNORM, width, height, layers, slice: 0, slice_count: 1, sw_mode, compressed: true,
-            stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples, mip: 0, levels: 1, form: super::target_spec::ColorForm::Plain }
+            stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples, mip: 0, levels: 1, form: super::target_spec::ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact }
     }
 
     fn cmask(size: u64, samples: u32) -> MetaBind {

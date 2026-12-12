@@ -989,7 +989,7 @@ pub(super) mod tests {
         let native = NativeLayout::for_game(&desc).unwrap();
         let base = 0x20_0000;
         let depth = super::super::super::depth_layout::PlaneLayout::from_native(base, desc, &native, 1);
-        let proof = super::super::super::DepthLayout { depth, stencil: None };
+        let proof = super::super::super::DepthLayout { depth: Some(depth), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
         let mut visits = Visits::default();
         for layers in [2, 3] {
             let result = take_depth_registration(&mut Evaluation::<Off>::off(), Some(proof), DsPlane::Depth, &native, base, 1, layers, &StencilPlane::Absent);

@@ -901,7 +901,7 @@ pub(crate) mod fiximgk_witnesses {
         assert_eq!(take_dense_plane(&mut Evaluation::<Off>::off(), &entry, &dense, dense.base, &layout, vk::ImageAspectFlags::COLOR), Ok(()));
 
         let depth = depth_layout::PlaneLayout::from_native(dense.base, desc, &layout, 1);
-        entry.depth_layout = Some(DepthLayout { depth, stencil: None });
+        entry.depth_layout = Some(DepthLayout { depth: Some(depth), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact });
         let end = dense.range().base + dense.range().len;
         for (start, stop, expected) in [(lo - 4096, lo, false), (lo - 4096, lo + 1, true), (lo + 1, hi, true), (end, end + 4096, false)] {
             let events = [MapEvent { map_gen: 3, start, end: stop }];

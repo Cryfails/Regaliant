@@ -366,8 +366,9 @@ pub const UC: &[Range] = &[
     Range { lo: 0x259, hi: 0x25a, disp: Disp::Refused(Class::ValueUnsourced), rows: "sh-0643..sh-0644" },
     Range { lo: 0x25b, hi: 0x25b, disp: Disp::Applied("R9"), rows: "sh-0645+" },
     Range { lo: 0x25c, hi: 0x25e, disp: Disp::Refused(Class::KernelOnly), rows: "sh-0649..sh-0651" },
-    Range { lo: 0x25f, hi: 0x262, disp: Disp::Applied("R9"), rows: "sh-0652+..sh-0658+" },
-    Range { lo: 0x263, hi: 0x27f, disp: Disp::Refused(Class::Unlisted), rows: "" },
+    // 0x263 is GE_VRS_RATE (0x3098C, covdbz4): the draw's own shading rate, read by `shading_rate::draw_rate_log2` when VGT_DRAW_PAYLOAD_CNTL.EN_VRS_RATE (row ctx-764) is set.
+    Range { lo: 0x25f, hi: 0x263, disp: Disp::Applied("R9"), rows: "sh-0652+..sh-0658+" },
+    Range { lo: 0x264, hi: 0x27f, disp: Disp::Refused(Class::Unlisted), rows: "" },
     Range { lo: 0x280, hi: 0x281, disp: Disp::Applied("R7"), rows: "sh-0661..sh-0662+" },
     Range { lo: 0x282, hi: 0x283, disp: Disp::Refused(Class::Unlisted), rows: "" },
     Range { lo: 0x284, hi: 0x286, disp: Disp::Applied("R7"), rows: "sh-0664+..sh-0668+" },

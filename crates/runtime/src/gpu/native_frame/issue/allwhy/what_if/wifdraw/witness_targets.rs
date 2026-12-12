@@ -247,10 +247,11 @@ fn depth_registers(record: &mut dyn FnMut(&Scope)) {
             let scope = emit(&regs, record);
             assert_verdict(&scope, "draw.target.bound", z != 0 || stencil != 0);
             if z != 0 || stencil != 0 {
+                // Every bound pair maps (the stencil alone as S8_UINT since covdbz4).
                 assert_verdict(
                     &scope,
                     "draw.depth.bind_format",
-                    z == 3 || (z == 1 && stencil == 0),
+                    true,
                 );
             }
         }
@@ -347,7 +348,7 @@ fn depth_entry(t: TargetSpec, regs: &Regs) -> Entry {
         .then(|| stencil_bytes(&t, ctx_reg(regs, 0x28044), t.stencil_base).unwrap());
     let meta = t.compressed.then(|| htile_bind(regs, &t));
     let layout = DepthLayout::for_target(&t, meta.as_ref(), stencil).unwrap();
-    let range = layout.depth.range();
+    let range = layout.dz().range();
     entry.range = Some((range.base, range.len));
     entry.stencil = stencil.map(|r| (r.base, r.len));
     if t.stencil {

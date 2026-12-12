@@ -22,6 +22,12 @@ mod fixm5cube;
 mod fixm6dimp;
 mod fixm6dimp4;
 mod zd16;
+mod covdbz;
+mod covdbz3;
+mod covdbz4;
+mod covdbz4prt;
+mod covdbz5prt;
+mod covdbz5c;
 mod tsharp;
 mod target_spec;
 pub(super) mod planes;
@@ -522,6 +528,7 @@ fn title_depth() -> TargetSpec {
         stencil_sw_mode: 24,
         samples: 1, mip: 0, levels: 1,
         form: ColorForm::Plain,
+        conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
     }
 }
 

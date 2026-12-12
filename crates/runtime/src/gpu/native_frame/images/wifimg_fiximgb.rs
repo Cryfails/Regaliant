@@ -256,7 +256,7 @@ fn depth_entry(target: TargetSpec, layout: DepthLayout) -> Entry {
         plan.layers,
     );
     entry.depth_layout = Some(layout);
-    let depth = layout.depth.range();
+    let depth = layout.dz().range();
     let stencil = layout.stencil.unwrap().range();
     entry.range = Some((depth.base, depth.len));
     entry.stencil = Some((stencil.base, stencil.len));
@@ -287,19 +287,19 @@ fn layout_and_routes(batch: &mut WitnessBatch) {
         (u32::MAX, "outside"),
     ] {
         let result = plain
-            .depth
+            .dz()
             .take_layer_range(&mut varied(batch, SEAL_PLANE_RANGE, class), layer);
-        assert_eq!(result, plain.depth.layer_range(layer));
+        assert_eq!(result, plain.dz().layer_range(layer));
         assert_eq!(result.is_some(), layer < target.layers);
     }
     let metadata = tiled_db_layout(target, plain, false).1;
     assert!(take_metadata_route(
         &mut varied(batch, SEAL_METADATA_ROUTE, "nonplain_htile"),
-        metadata.depth
+        metadata.dz()
     ));
     assert!(!take_metadata_route(
         &mut Evaluation::<SealOff>::off(),
-        plain.depth
+        plain.dz()
     ));
 
     let no_stencil = DepthLayout {
@@ -693,7 +693,7 @@ fn held_layout(batch: &mut WitnessBatch) {
         }
     }
     // Two valid adjacent planes overlap if the texture asks to grow depth.
-    let depth_span = layout.depth.range();
+    let depth_span = layout.dz().range();
     let grow = TargetSpec { stencil_base: depth_span.base + depth_span.len, ..target };
     let stencil_span = GuestRange { base: grow.stencil_base, ..layout.stencil.unwrap().range() };
     let grow_layout = DepthLayout::for_target(&grow, None, Some(stencil_span)).unwrap();
@@ -1275,12 +1275,12 @@ fn htile_domain(classes: &[(&str, &str)], premises: &str) -> bool {
     let off = &mut Evaluation::<SealOff>::off();
     for samples in [1, 2, 4, 8] {
         let (target, plain) = db_layout(samples);
-        if take_metadata_route(off, plain.depth) {
+        if take_metadata_route(off, plain.dz()) {
             return false;
         }
         for tiled in [false, true] {
             let (_, layout) = tiled_db_layout(target, plain, tiled);
-            if !take_metadata_route(off, layout.depth)
+            if !take_metadata_route(off, layout.dz())
                 || take_metadata_route(off, layout.stencil.unwrap()) != tiled
             {
                 return false;
@@ -1557,7 +1557,7 @@ fn integer_copy_recording(batch: &mut WitnessBatch, pipes: &Pipelines) {
     let base = target.base;
     let arena = OneRun {
         base,
-        bytes: vec![0; layout.depth.range().len as usize],
+        bytes: vec![0; layout.dz().range().len as usize],
         save_holes: Vec::new(),
     };
     let mut rec = recorder();

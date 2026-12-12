@@ -146,7 +146,7 @@ pub(in crate::gpu::native_frame::images) fn entry(base: u64, layout: NativeLayou
     let depth = vkformat::is_depth_stencil(format);
     let (width, height) = (layout.mips[0].texel_w, layout.mips[0].texel_h);
     let desc = SurfaceDesc { sw_mode: layout.sw, width, height, levels, slices: layers, format: layout_format(1 << layout.elem_log2).unwrap(), linear_pitch: None };
-    let depth_layout = depth.then(|| DepthLayout { depth: depth_layout::PlaneLayout::from_native(base, desc, &layout, 1), stencil: None });
+    let depth_layout = depth.then(|| DepthLayout { depth: Some(depth_layout::PlaneLayout::from_native(base, desc, &layout, 1)), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact });
     Entry {
         cube_ok: false,
         sparse: None,
@@ -1110,7 +1110,7 @@ fn stencil_fill_checks_the_recording_family_for_every_sample_count() {
     for samples in [1, 2, 4, 8] {
         let t = TargetSpec {
             base: BASE, format: vk::Format::D32_SFLOAT_S8_UINT, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1,
-            sw_mode: 24, compressed: true, stencil: true, stencil_base: PLANE, stencil_tiled: false, stencil_sw_mode: 24, samples, mip: 0, levels: 1, form: ColorForm::Plain,
+            sw_mode: 24, compressed: true, stencil: true, stencil_base: PLANE, stencil_tiled: false, stencil_sw_mode: 24, samples, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
         };
         let mut regs = Regs::new();
         set(&mut regs, 0x28014, (0x80_0000 >> 8) as u32);

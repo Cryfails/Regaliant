@@ -1305,10 +1305,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             None
         };
-        let depth_priority = p.depth_layout.is_some_and(|d| {
-            let range = d.depth.range();
+        // A stencil-only guest has no depth plane to take saved depth from.
+        let depth_priority = p.depth_layout.and_then(|d| d.depth).is_some_and(|z| {
+            let range = z.range();
             self.fill_over(range.base, range.base + range.len).is_none()
-        }) && saved_kind_ok(io.arena.save_hole_at(p.base),
+        }) && p.depth_layout.is_some_and(|d| d.guest_bytes_are_texels())
+            && saved_kind_ok(io.arena.save_hole_at(p.base),
             if p.made == Made::Depth { &["target_depth"] } else { &["target_contents"] });
         let saved_depth = if depth_priority {
             let result = depth_layout::select_saved_plane(io.arena, p, DsPlane::Depth, &|| self.transfer_caps(), None);
@@ -1690,7 +1692,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
                 msaa_attach: ms.is_some_and(|m| m.attach),
             };
-        if depth && (p.samples > 1 || (start_hole.is_some() && p.depth_layout.is_some_and(|p| !p.depth.is_plain()))) {
+        if depth && p.depth_layout.is_none_or(|d| d.guest_bytes_are_texels())
+            && (p.samples > 1 || (start_hole.is_some() && p.depth_layout.is_some_and(|d| d.htile_plane().is_some_and(|p| !p.is_plain())))) {
             self.restore_saved_depth(io, p, &mut entry);
         }
         // A multisampled image's first planes go in through the engine's own kernel (`msaaimg`), once the image has its entry (its storage view).
@@ -2273,10 +2276,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// of `done` (`device_layer`, `two_homes`, `gpudetile::available`). A layer no buffer write touched keeps the name its own read gave.
     fn device_layers(&mut self, io: &mut Io<'_>, p: &Plan, layout: &NativeLayout, done: &mut BTreeSet<u32>, names: &mut BTreeSet<String>) -> Result<Option<(vk::Buffer, Vec<Region>)>, &'static str> {
         let mut layers: Vec<DeviceLayer> = Vec::new();
+        // An image held in another format than the guest's depth (`depth_formats`): the staged words are converted on the device after the
+        // detile (the word-map kernel); a conversion no kernel serves, or a device without the kernel, leaves the layers out by name.
+        let conv = p.depth_layout.map_or(DepthConv::Exact, |d| d.conv);
+        let conv_refusal = depth_formats::transfer_refusal(conv, true);
         for layer in (p.skip_layers..p.layers).filter(|l| !done.contains(l)) {
             let (lo, hi) = p.view.as_ref().map_or((0, layout.slice_size), |v| (v.lo, v.hi));
             let start = p.base + layer as u64 * layout.slice_size;
             if !io.arena.gpu_written(GuestRange { base: start + lo, len: hi - lo }) {
+                continue;
+            }
+            if let Some(why) = conv_refusal {
+                names.insert(why.to_string());
                 continue;
             }
             if !super::gpudetile::available() {
@@ -2301,8 +2312,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut at = 0u64;
         for l in &mut layers {
             for (r, w) in &mut l.mips {
+                // (A held 16-bit depth has its held texels first, then the detiled guest texels: `depth_formats::guest_offset`.)
                 r.buffer_offset = at;
-                at += super::gpudetile::slot_bytes(w[7]);
+                at += depth_formats::extra_bytes(conv, r) + super::gpudetile::slot_bytes(w[7]);
             }
         }
         let (buffer, memory, addr) = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
@@ -2316,12 +2328,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             io.rec.buffer_use(l.src, Use::Read);
             let src = c.buffer_address(l.src.buffer).wrapping_add(l.src.offset).wrapping_sub(l.lo);
             for (r, w) in &l.mips {
-                jobs.push(super::gpudetile::Job { src, dst: addr + r.buffer_offset, words: *w });
+                jobs.push(super::gpudetile::Job { src, dst: addr + depth_formats::guest_offset(conv, r), words: *w });
                 regions.push(*r);
             }
             done.insert(l.layer);
         }
         super::gpudetile::record(io.rec.cmd(), &jobs)?;
+        // The detiled guest words of a held depth become the held texels (24-bit: in place; 16-bit: into the region's held part) (`gpudetile::record` ends with its barrier).
+        super::super::gpuword::record(io.rec.cmd(), &depth_formats::word_jobs(conv, depth_formats::Way::ToHeld, addr, &regions))?;
         Ok(Some((buffer, regions)))
     }
 }

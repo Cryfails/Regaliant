@@ -18,8 +18,8 @@ fn held() -> (NativeImages, u64, GuestRange, GuestRange) {
     let mut images = store_for(t, d);
     let frame = images.contents.frame_no;
     images.active.surfaces.get_mut(&t.base).unwrap().touched = frame;
-    let meta = d.depth.htile_layers((0, 1)).expect("an HTILE depth plane");
-    (images, t.base, d.depth.range(), meta)
+    let meta = d.dz().htile_layers((0, 1)).expect("an HTILE depth plane");
+    (images, t.base, d.dz().range(), meta)
 }
 
 #[test]

@@ -1861,6 +1861,11 @@ pub trait ImageStore {
         }
     }
 
+    /// The shading rate attachment of a pass whose depth surface holds an HTILE rate (covdbz4, `images::vrsrate`): built into the open command
+    /// buffer outside a rendering instance, or the reason it cannot be (the draws then shade at the HTILE rate 1x1, `vrs_htile_rate_full`).
+    fn htile_rate_attachment(&mut self, _io: &mut Io<'_>, _source: super::super::images::RateSource, _caps: &crate::gpu::offer::FsrCaps) -> Result<super::super::images::RateAttachment, &'static str> {
+        Err("vrs_no_images")
+    }
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str>;
     fn depth_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
         self.depth_target(io, regs)
@@ -2254,6 +2259,14 @@ pub trait ImageStore {
     }
     fn depth_start_holes(&self, base: u64, _layers: (u32, u32), _stencil: bool) -> Vec<Hole> {
         self.start_holes(base)
+    }
+
+    /// The pieces a draw into the depth surface at `base` (target layers `layers`: first, count) is cut into where a partially resident plane's
+    /// FAULT_BEHAVIOR acts on a page that is not resident (covdbz4, `images/prtfault.rs`); None where the draw is not cut (the default: a store
+    /// with no depth image, and every draw whose planes ask nothing of a missing page).
+    fn prt_fault_pieces(&self, _arena: &dyn Arena, _base: u64, _layers: (u32, u32), _ask: &super::super::images::PrtFaultAsk)
+        -> Result<Option<super::super::images::PrtFaultCut>, &'static str> {
+        Ok(None)
     }
 
     /// Whether a running group's image generation or owed bytes require a rebind.

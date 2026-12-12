@@ -442,7 +442,7 @@ fn plane_import_inputs(images: &mut NativeImages<Diagnostics>) {
         base: REFILL_BASE, format: vk::Format::D32_SFLOAT_S8_UINT, width: 64, height: 64,
         layers: 1, slice: 0, slice_count: 1, sw_mode: 24, compressed: false,
         stencil: true, stencil_base: REFILL_BASE * 2, stencil_tiled: false, stencil_sw_mode: 24,
-        samples: 1, mip: 0, levels: 1, form: ColorForm::Plain,
+        samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
     };
     #[derive(Clone, Copy)]
     enum Source { Missing, Foreign, Owned, Bound, Unwritten, Multisample, Restricted, Compatible, Lent, Compressed }

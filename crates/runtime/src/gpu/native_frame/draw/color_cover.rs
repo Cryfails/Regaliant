@@ -264,7 +264,7 @@ mod tests {
 
     fn depth_target() -> crate::gpu::native_frame::targets::DepthTarget {
         crate::gpu::native_frame::targets::DepthTarget {
-            base: 0x20_0000, stencil_base: 0x30_0000, width: 64, height: 64, format: vk::Format::D32_SFLOAT_S8_UINT,
+            base: 0x20_0000, stencil_base: 0x30_0000, width: 64, height: 64, format: vk::Format::D32_SFLOAT_S8_UINT, guest: vk::Format::D32_SFLOAT_S8_UINT,
             has_depth: true, has_stencil: true, slices: (0, 0), mip: 0, sw_modes: [0; 2], htile: None,
         }
     }

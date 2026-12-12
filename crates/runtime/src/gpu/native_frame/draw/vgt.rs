@@ -521,7 +521,9 @@ const ZERO_CTX: &[(u32, u32, &str)] = &[
     (0x28A6C, 0xFFFF_FFC0, "vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"),
     (0x28A84, 0x00000007, "vgt_state_unproven:VGT_PRIMITIVEID_EN"),
     (0x28A8C, 0xFFFFFFFF, "vgt_state_unproven:VGT_PRIMITIVEID_RESET"),
-    (0x28A98, 0x0000005A, "vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"),
+    // Bit 6 (EN_VRS_RATE) is not a Zero field since covdbz4: it enables `GE_VRS_RATE`, the draw's own shading rate (`shading_rate.rs`), and every
+    // value of it is drawn (1x1 with the enable clear, the register's rate with it set).
+    (0x28A98, 0x0000001A, "vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"),
     (0x28AA0, 0xFFFFFFFF, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
     (0x28AA4, 0xFFFFFFFF, "vgt_state_unproven:VGT_INSTANCE_STEP_RATE"),
     (0x28AB8, 0x00000001, "vgt_state_unproven:VGT_VTX_CNT_EN"),
@@ -1238,7 +1240,7 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-761", Space::Ctx, 0x28A98, 1, 0x0, 1, 1, Class::Zero),
     ("ctx-762", Space::Ctx, 0x28A98, 1, 0x0, 3, 3, Class::Zero),
     ("ctx-763", Space::Ctx, 0x28A98, 1, 0x0, 4, 4, Class::Zero),
-    ("ctx-764", Space::Ctx, 0x28A98, 1, 0x0, 6, 6, Class::Zero),
+    ("ctx-764", Space::Ctx, 0x28A98, 1, 0x0, 6, 6, Class::Acts),
     ("ctx-765", Space::Ctx, 0x28AA0, 2, 0x4, 0, 31, Class::Zero),
     ("ctx-766", Space::Ctx, 0x28AA8, 1, 0x0, 0, 15, Class::Any),
     ("ctx-767", Space::Ctx, 0x28AA8, 1, 0x0, 16, 16, Class::Any),

@@ -784,7 +784,7 @@ pub(super) fn live_witnesses(clip: (u32, u32), clamp: u32, shader: (u32, u32), v
 // (`emit::State::from_facts`) both call, each with its own inputs: the old side fills them from the CP's registers,
 // the native side from sealed records. No lock, no allocation.
 
-pub(in crate::gpu) use super::emit::{BiasUnit, RasterEmission, State as EmitState, Viewport as EmitViewport};
+pub(in crate::gpu) use super::emit::{attachment_texel, combine_log2, fsr_row, note_htile_full, BiasUnit, Fsr, RasterEmission, State as EmitState, Viewport as EmitViewport};
 pub(in crate::gpu) use super::emit::{Conservative, Degenerate, DiscardRects, LineStipple, PaEmit};
 pub(in crate::gpu) use super::emit::{BIAS_UNIT_RANGE, BIAS_UNORM_ON_FLOAT, POINT_SIZE_ONE, POINT_SIZE_VERTEX};
 

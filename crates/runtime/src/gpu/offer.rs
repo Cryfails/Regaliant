@@ -58,6 +58,9 @@ features! {
     eds3_color_blend_equation, eds3_color_write_mask, vertex_input_dynamic_state, fragment_shader_barycentric,
     // VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD::shaderEarlyAndLateFragmentTests (VK_AMD_shader_early_and_late_fragment_tests)
     shader_early_and_late_fragment_tests,
+    // VkPhysicalDeviceFragmentShadingRateFeaturesKHR (VK_KHR_fragment_shading_rate): the pipeline rate (`vkCmdSetFragmentShadingRateKHR`) and the
+    // attachment rate (a `VkRenderingFragmentShadingRateAttachmentInfoKHR`). The primitive rate is never used (covdbz4).
+    pipeline_fragment_shading_rate, attachment_fragment_shading_rate,
     // VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT::fragmentShaderPixelInterlock (VK_EXT_fragment_shader_interlock)
     fragment_shader_pixel_interlock,
 }
@@ -101,6 +104,127 @@ pub struct Limits {
     pub min_subgroup_size: u32,
     pub max_subgroup_size: u32,
     pub required_subgroup_size_stages: vk::ShaderStageFlags,
+    /// VkPhysicalDeviceFragmentShadingRatePropertiesKHR (VK_KHR_fragment_shading_rate; all false or 0 where it is not offered).
+    pub fsr: FragmentShadingRateLimits,
+    /// `maxDiscardRectangles` (VkPhysicalDeviceDiscardRectanglePropertiesEXT); 0 where VK_EXT_discard_rectangles is not offered.
+    pub max_discard_rectangles: u32,
+}
+
+/// What a device reports of fragment shading rates (VkPhysicalDeviceFragmentShadingRatePropertiesKHR): the attachment texel sizes, the
+/// combiner support and the interactions with shader outputs. Plain data; the made-up reports of the tests set it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FragmentShadingRateLimits {
+    pub min_attachment_texel_size: [u32; 2],
+    pub max_attachment_texel_size: [u32; 2],
+    pub max_attachment_texel_aspect_ratio: u32,
+    /// `fragmentShadingRateNonTrivialCombinerOps`: combiner ops other than KEEP and REPLACE.
+    pub non_trivial_combiner_ops: bool,
+    pub max_fragment_size: [u32; 2],
+    pub max_fragment_size_aspect_ratio: u32,
+    pub with_shader_depth_stencil_writes: bool,
+    pub with_sample_mask: bool,
+    pub with_shader_sample_mask: bool,
+    /// `fragmentShadingRateStrictMultiplyCombiner`: MUL is exact (else it "may" add the log2 rates).
+    pub strict_multiply_combiner: bool,
+}
+
+/// What the shading-rate code of a draw and of a pass reads of a device: the two feature flags, the limits and which fragment sizes the device
+/// shades at (a bit per (log2 width, log2 height) of 1, 2 and 4: bit `3 * log2 width + log2 height`, for one sample per pixel). Plain `Copy`
+/// data of the made-up reports of the tests; nothing here is keyed to a card (owner G372).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsrCaps {
+    /// `pipelineFragmentShadingRate` enabled with `vkCmdSetFragmentShadingRateKHR` loaded.
+    pub pipeline: bool,
+    /// `attachmentFragmentShadingRate` enabled: a shading rate attachment may be bound.
+    pub attachment: bool,
+    pub limits: FragmentShadingRateLimits,
+    pub rates: u16,
+}
+
+impl Default for FsrCaps {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+
+impl FsrCaps {
+    /// A device without the extension.
+    pub const OFF: FsrCaps = FsrCaps {
+        pipeline: false,
+        attachment: false,
+        limits: FragmentShadingRateLimits {
+            min_attachment_texel_size: [0; 2],
+            max_attachment_texel_size: [0; 2],
+            max_attachment_texel_aspect_ratio: 0,
+            non_trivial_combiner_ops: false,
+            max_fragment_size: [0; 2],
+            max_fragment_size_aspect_ratio: 0,
+            with_shader_depth_stencil_writes: false,
+            with_sample_mask: false,
+            with_shader_sample_mask: false,
+            strict_multiply_combiner: false,
+        },
+        rates: 0,
+    };
+
+    /// The bit of a fragment size in `rates`: None for a size that is not 1, 2 or 4 on both sides.
+    pub fn bit(size: [u32; 2]) -> Option<u16> {
+        let log2 = |n: u32| match n {
+            1 => Some(0u32),
+            2 => Some(1),
+            4 => Some(2),
+            _ => None,
+        };
+        Some(1 << (3 * log2(size[0])? + log2(size[1])?))
+    }
+
+    /// What a report offers: the features as enabled (the extension named and the feature true) and the sizes with one sample per pixel.
+    pub fn of(report: &Report) -> FsrCaps {
+        let on = report.extensions.contains("VK_KHR_fragment_shading_rate");
+        if !on {
+            return FsrCaps::OFF;
+        }
+        let rates = report
+            .fragment_shading_rates
+            .iter()
+            .filter(|r| r.sample_counts & 1 != 0)
+            .filter_map(|r| FsrCaps::bit(r.size))
+            .fold(0u16, |m, b| m | b);
+        FsrCaps {
+            pipeline: report.features.pipeline_fragment_shading_rate,
+            attachment: report.features.attachment_fragment_shading_rate,
+            limits: report.limits.fsr,
+            // (1x1 is always a supported size: Vulkan, `vkGetPhysicalDeviceFragmentShadingRatesKHR` lists it first.)
+            rates: rates | 1,
+        }
+    }
+
+    /// Whether the device shades at exactly this size.
+    pub fn shades_at(&self, size: [u32; 2]) -> bool {
+        FsrCaps::bit(size).is_some_and(|b| self.rates & b != 0)
+    }
+
+    /// The size a device shades a requested one at: the requested one when offered, else the offered size, no larger than the request in
+    /// either dimension, that has the most pixels: never coarser than asked, so no pixel is shaded less than the console shades it (the
+    /// choice is the engine's, named `vrs_rate_clamped_finer`; Vulkan's own clamp of an unsupported size is not relied on).
+    pub fn nearest_not_coarser(&self, size: [u32; 2]) -> [u32; 2] {
+        let mut best = [1u32, 1];
+        for w in [1u32, 2, 4] {
+            for h in [1u32, 2, 4] {
+                if w <= size[0] && h <= size[1] && self.shades_at([w, h]) && w * h > best[0] * best[1] {
+                    best = [w, h];
+                }
+            }
+        }
+        best
+    }
+}
+
+/// One entry of `vkGetPhysicalDeviceFragmentShadingRatesKHR`: the sample counts the size is supported for, and the fragment size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FragmentRate {
+    pub sample_counts: u32,
+    pub size: [u32; 2],
 }
 
 /// What a device reports: plain data, read from Vulkan once ([`Report::query`]) or made up (the tests). Nothing in it decides by
@@ -122,6 +246,11 @@ pub struct Report {
     pub shader_binary_uuid: Option<[u8; 16]>,
     /// VK_MSFT_layered_driver's `underlyingAPI` (raw; 0 is none): None where the extension is not offered.
     pub layered_underlying_api: Option<i32>,
+    /// `vkGetPhysicalDeviceFragmentShadingRatesKHR` (the rates a device can shade at; empty where VK_KHR_fragment_shading_rate is not offered).
+    pub fragment_shading_rates: Vec<FragmentRate>,
+    /// The spec version of VK_EXT_discard_rectangles the device lists (0: not offered). Version 2 added the dynamic enable and mode
+    /// (`vkCmdSetDiscardRectangleEnableEXT`, `vkCmdSetDiscardRectangleModeEXT`).
+    pub discard_rectangles_spec_version: u32,
 }
 
 /// VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV (0x100, the Vulkan registry); the `ash` this port builds with has no constant for it.
@@ -153,6 +282,7 @@ impl Report {
                 "VK_KHR_swapchain", "VK_KHR_push_descriptor", "VK_EXT_shader_object", "VK_EXT_shader_stencil_export", "VK_NV_shader_subgroup_partitioned",
                 "VK_KHR_shader_maximal_reconvergence", "VK_KHR_shader_subgroup_uniform_control_flow", "VK_KHR_fragment_shader_barycentric",
                 "VK_AMD_shader_early_and_late_fragment_tests", "VK_EXT_fragment_shader_interlock", "VK_EXT_shader_viewport_index_layer",
+                "VK_KHR_fragment_shading_rate", "VK_EXT_discard_rectangles",
             ]
             .into_iter()
             .map(String::from)
@@ -192,10 +322,28 @@ impl Report {
                 min_subgroup_size: 32,
                 max_subgroup_size: 32,
                 required_subgroup_size_stages: stages,
+                fsr: FragmentShadingRateLimits {
+                    min_attachment_texel_size: [8, 8],
+                    max_attachment_texel_size: [32, 32],
+                    max_attachment_texel_aspect_ratio: 1,
+                    non_trivial_combiner_ops: true,
+                    max_fragment_size: [4, 4],
+                    max_fragment_size_aspect_ratio: 2,
+                    with_shader_depth_stencil_writes: true,
+                    with_sample_mask: true,
+                    with_shader_sample_mask: true,
+                    strict_multiply_combiner: true,
+                },
+                max_discard_rectangles: 8,
             },
             pipeline_cache_uuid: [0xaa; 16],
             shader_binary_uuid: Some([0xaa; 16]),
             layered_underlying_api: None,
+            fragment_shading_rates: [[1u32, 1], [1, 2], [2, 1], [2, 2], [2, 4], [4, 2], [4, 4]]
+                .into_iter()
+                .map(|size| FragmentRate { sample_counts: 0xF, size })
+                .collect(),
+            discard_rectangles_spec_version: 2,
         }
     }
 
@@ -236,10 +384,14 @@ impl Report {
                 min_subgroup_size: 0,
                 max_subgroup_size: 0,
                 required_subgroup_size_stages: vk::ShaderStageFlags::empty(),
+                fsr: FragmentShadingRateLimits::default(),
+                max_discard_rectangles: 0,
             },
             pipeline_cache_uuid: [0; 16],
             shader_binary_uuid: None,
             layered_underlying_api: None,
+            fragment_shading_rates: Vec::new(),
+            discard_rectangles_spec_version: 0,
         }
     }
 
@@ -250,10 +402,8 @@ impl Report {
         unsafe {
             let props = instance.get_physical_device_properties(pdev);
             let name = std::ffi::CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
-            let extensions: BTreeSet<String> = instance
-                .enumerate_device_extension_properties(pdev)
-                .map_err(vk_lost("vkEnumerateDeviceExtensionProperties"))
-                .unwrap_or_default()
+            let extension_list = instance.enumerate_device_extension_properties(pdev).map_err(vk_lost("vkEnumerateDeviceExtensionProperties")).unwrap_or_default();
+            let extensions: BTreeSet<String> = extension_list
                 .iter()
                 .map(|e| std::ffi::CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned())
                 .collect();
@@ -269,7 +419,15 @@ impl Report {
             let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
             let mut layered = vk::PhysicalDeviceLayeredDriverPropertiesMSFT::default();
             let mut push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
+            let mut fsr_p = vk::PhysicalDeviceFragmentShadingRatePropertiesKHR::default();
+            let mut discard_p = vk::PhysicalDeviceDiscardRectanglePropertiesEXT::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11).push_next(&mut p13);
+            if has("VK_KHR_fragment_shading_rate") {
+                p2 = p2.push_next(&mut fsr_p);
+            }
+            if has("VK_EXT_discard_rectangles") {
+                p2 = p2.push_next(&mut discard_p);
+            }
             if has("VK_KHR_push_descriptor") {
                 p2 = p2.push_next(&mut push);
             }
@@ -297,6 +455,7 @@ impl Report {
             let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
             let mut early_late = vk::PhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD::default();
             let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+            let mut fsr_f = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
             let mut m8 = super::vk::maintenance8::Features::new(false);
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
             if has("VK_KHR_maintenance8") && props.api_version >= vk::API_VERSION_1_1 {
@@ -331,6 +490,9 @@ impl Report {
             }
             if has("VK_EXT_fragment_shader_interlock") {
                 f2 = f2.push_next(&mut interlock);
+            }
+            if has("VK_KHR_fragment_shading_rate") {
+                f2 = f2.push_next(&mut fsr_f);
             }
             instance.get_physical_device_features2(pdev, &mut f2);
             let b = |x: vk::Bool32| x != 0;
@@ -406,7 +568,50 @@ impl Report {
                 fragment_shader_barycentric: has("VK_KHR_fragment_shader_barycentric") && b(bary.fragment_shader_barycentric),
                 shader_early_and_late_fragment_tests: has("VK_AMD_shader_early_and_late_fragment_tests") && b(early_late.shader_early_and_late_fragment_tests),
                 fragment_shader_pixel_interlock: has("VK_EXT_fragment_shader_interlock") && b(interlock.fragment_shader_pixel_interlock),
+                pipeline_fragment_shading_rate: has("VK_KHR_fragment_shading_rate") && b(fsr_f.pipeline_fragment_shading_rate),
+                attachment_fragment_shading_rate: has("VK_KHR_fragment_shading_rate") && b(fsr_f.attachment_fragment_shading_rate),
             };
+            let fsr_on = has("VK_KHR_fragment_shading_rate");
+            let sz = |e: vk::Extent2D| [e.width, e.height];
+            let fsr = if fsr_on {
+                FragmentShadingRateLimits {
+                    min_attachment_texel_size: sz(fsr_p.min_fragment_shading_rate_attachment_texel_size),
+                    max_attachment_texel_size: sz(fsr_p.max_fragment_shading_rate_attachment_texel_size),
+                    max_attachment_texel_aspect_ratio: fsr_p.max_fragment_shading_rate_attachment_texel_size_aspect_ratio,
+                    non_trivial_combiner_ops: b(fsr_p.fragment_shading_rate_non_trivial_combiner_ops),
+                    max_fragment_size: sz(fsr_p.max_fragment_size),
+                    max_fragment_size_aspect_ratio: fsr_p.max_fragment_size_aspect_ratio,
+                    with_shader_depth_stencil_writes: b(fsr_p.fragment_shading_rate_with_shader_depth_stencil_writes),
+                    with_sample_mask: b(fsr_p.fragment_shading_rate_with_sample_mask),
+                    with_shader_sample_mask: b(fsr_p.fragment_shading_rate_with_shader_sample_mask),
+                    strict_multiply_combiner: b(fsr_p.fragment_shading_rate_strict_multiply_combiner),
+                }
+            } else {
+                FragmentShadingRateLimits::default()
+            };
+            // The rates the device can shade at (`vkGetPhysicalDeviceFragmentShadingRatesKHR`), only where the extension is offered.
+            let fragment_shading_rates = if fsr_on {
+                // (The instance function: loaded through the loader's own entry points, as `vk::init` does.)
+                let mut out = Vec::new();
+                if let Ok(entry) = ash::Entry::load() {
+                    let fp = ash::khr::fragment_shading_rate::Instance::new(&entry, instance);
+                    let mut n = 0u32;
+                    if (fp.fp().get_physical_device_fragment_shading_rates_khr)(pdev, &mut n, std::ptr::null_mut()) == vk::Result::SUCCESS && n > 0 {
+                        let mut rates = vec![vk::PhysicalDeviceFragmentShadingRateKHR::default(); n as usize];
+                        let r = (fp.fp().get_physical_device_fragment_shading_rates_khr)(pdev, &mut n, rates.as_mut_ptr());
+                        if r == vk::Result::SUCCESS || r == vk::Result::INCOMPLETE {
+                            out = rates.iter().take(n as usize).map(|r| FragmentRate { sample_counts: r.sample_counts.as_raw(), size: sz(r.fragment_size) }).collect();
+                        }
+                    }
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            let discard_rectangles_spec_version = extension_list
+                .iter()
+                .find(|e| std::ffi::CStr::from_ptr(e.extension_name.as_ptr()).to_bytes() == b"VK_EXT_discard_rectangles")
+                .map_or(0, |e| e.spec_version);
             let limits = Limits {
                 max_image_dimension_2d: l.max_image_dimension2_d,
                 max_image_dimension_3d: l.max_image_dimension3_d,
@@ -433,6 +638,8 @@ impl Report {
                 min_subgroup_size: p13.min_subgroup_size,
                 max_subgroup_size: p13.max_subgroup_size,
                 required_subgroup_size_stages: p13.required_subgroup_size_stages,
+                fsr,
+                max_discard_rectangles: if has("VK_EXT_discard_rectangles") { discard_p.max_discard_rectangles } else { 0 },
             };
             let shader_binary_uuid = has("VK_EXT_shader_object").then_some(object.shader_binary_uuid);
             let layered_underlying_api = has("VK_MSFT_layered_driver").then_some(layered.underlying_api.as_raw());
@@ -447,6 +654,8 @@ impl Report {
                 pipeline_cache_uuid: props.pipeline_cache_uuid,
                 shader_binary_uuid,
                 layered_underlying_api,
+                fragment_shading_rates,
+                discard_rectangles_spec_version,
             }
         }
     }

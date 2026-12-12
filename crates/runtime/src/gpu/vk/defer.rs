@@ -1162,6 +1162,10 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                     let ticket = l.w2_begin.take();
                     if skip & SKIP_BEGIN == 0 {
                         let result = lost_code((f0.begin_command_buffer)(cb, &vk::CommandBufferBeginInfo::default().flags(flags)), "vkBeginCommandBuffer");
+                        // The pipeline shading rate every command buffer starts at (covdbz4, `vk::fsr_default`): full rate.
+                        if result == vk::Result::SUCCESS {
+                            super::fsr_default(cb);
+                        }
                         if let Some(ticket) = ticket { ticket.played(cb.as_raw(), Some(result == vk::Result::SUCCESS)); }
                     } else if let Some(ticket) = ticket {
                         ticket.played(cb.as_raw(), None);
@@ -1423,7 +1427,11 @@ unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, info: *con
         return vk::Result::SUCCESS;
     }
     direct(cb);
-    lost_code(unsafe { (real().fp_v1_0().begin_command_buffer)(cb, info) }, "vkBeginCommandBuffer")
+    let result = lost_code(unsafe { (real().fp_v1_0().begin_command_buffer)(cb, info) }, "vkBeginCommandBuffer");
+    if result == vk::Result::SUCCESS {
+        unsafe { super::fsr_default(cb) };
+    }
+    result
 }
 
 unsafe extern "system" fn end_command_buffer(cb: vk::CommandBuffer) -> vk::Result {

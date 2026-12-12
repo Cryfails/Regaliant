@@ -53,11 +53,14 @@ pub struct RenderLeaf {
     end: Box<dyn Fn(vk::CommandBuffer) + Send + Sync>,
     ended: AtomicU64,
     color: parking_lot::Mutex<Option<Arc<super::draw::color_pass::End>>>,
+    /// The fault window's rectangles of the open instance (covdbz5) and their layer count: cleared back to the value of a missing page by whoever
+    /// ends the instance, before it ends (`close_if`).
+    window: parking_lot::Mutex<(Vec<(bool, [u32; 4])>, u32)>,
 }
 
 impl RenderLeaf {
     pub fn new(end: Box<dyn Fn(vk::CommandBuffer) + Send + Sync>) -> RenderLeaf {
-        RenderLeaf { open: AtomicU64::new(0), end, ended: AtomicU64::new(0), color: parking_lot::Mutex::new(None) }
+        RenderLeaf { open: AtomicU64::new(0), end, ended: AtomicU64::new(0), color: parking_lot::Mutex::new(None), window: parking_lot::Mutex::new((Vec::new(), 1)) }
     }
 
     /// The leaf of the process's device (`vkCmdEndRendering`).
@@ -78,6 +81,10 @@ impl RenderLeaf {
     /// Ends the instance if it is open in `cb`. True: it was.
     pub fn close_if(&self, cb: vk::CommandBuffer) -> bool {
         if cb != vk::CommandBuffer::null() && self.open.compare_exchange(cb.as_raw(), 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let (window, layers) = std::mem::take(&mut *self.window.lock());
+            if !window.is_empty() {
+                super::draw::record_fault_clear(cb, &window, layers, 0.0, 0);
+            }
             (self.end)(cb);
             if let Some(end) = self.color.lock().take() {
                 end.finish();
@@ -86,6 +93,18 @@ impl RenderLeaf {
             return true;
         }
         false
+    }
+
+    /// The window of the open instance holds `fills` more (cleared back when the instance ends).
+    pub fn window_add(&self, fills: &[(bool, [u32; 4])], layers: u32) {
+        let mut w = self.window.lock();
+        w.0.extend_from_slice(fills);
+        w.1 = layers;
+    }
+
+    /// `fills` left the window (they were cleared back by the caller).
+    pub fn window_remove(&self, fills: &[(bool, [u32; 4])]) {
+        self.window.lock().0.retain(|w| !fills.contains(w));
     }
 
     /// Ends whatever instance is open. True: there was one. (One atomic load when none is.)
@@ -305,6 +324,14 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     }
     fn end_tracked_rendering(&mut self, cb: vk::CommandBuffer, _end: Option<&Arc<super::draw::color_pass::End>>) {
         self.end_rendering(cb);
+    }
+    fn fault_window_fill(&mut self, cb: vk::CommandBuffer, fills: &[(bool, [u32; 4])], layers: u32) {
+        super::draw::record_fault_clear(cb, fills, layers, 1.0, 0xFF);
+        self.leaf.window_add(fills, layers);
+    }
+    fn fault_window_restore(&mut self, cb: vk::CommandBuffer, fills: &[(bool, [u32; 4])], layers: u32) {
+        super::draw::record_fault_clear(cb, fills, layers, 0.0, 0);
+        self.leaf.window_remove(fills);
     }
     fn rendering_open(&self, cb: vk::CommandBuffer) -> bool {
         self.leaf.is_open(cb)
@@ -621,7 +648,7 @@ mod tests {
     fn the_leaf_ends_an_instance_once_whoever_asks() {
         let mut r = rig();
         let cb = vk::CommandBuffer::from_raw(5);
-        let views = PassViews { area: (0, 0, 4, 4), layers: 1, colors: vec![], general: [false; 8], resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment };
+        let views = PassViews { area: (0, 0, 4, 4), layers: 1, colors: vec![], general: [false; 8], resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment, vrs: None };
         let first = At { queue: 0, submit: 2, packet: 0, seq: 3 };
         let store = Arc::new(super::super::draw::color_pass::End::new(first, 7));
         r.dev.begin_tracked_rendering(cb, &views, Some(&store));

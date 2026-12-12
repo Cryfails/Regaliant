@@ -124,7 +124,7 @@ pub(crate) fn attempt_batch() -> WitnessBatch {
     let layout = NativeLayout::for_game(&desc).unwrap();
     let base = 0x20_0000;
     let depth = PlaneLayout::from_native(base, desc, &layout, 1);
-    let proof = DepthLayout { depth, stencil: None };
+    let proof = DepthLayout { depth: Some(depth), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
     for (supplied, layers, stencil, expected) in [
         (None, 2, StencilPlane::Absent, Err(DsPlane::Depth.layout_error())),
         (Some(proof), 3, StencilPlane::Absent, Err(DsPlane::Depth.layout_error())),

@@ -623,8 +623,9 @@ pub(crate) mod tests {
         e.format = vk::Format::D32_SFLOAT_S8_UINT;
         e.sparse = Some(id);
         e.depth_layout = Some(DepthLayout {
-            depth: depth_layout::PlaneLayout::from_native(base, desc, &layout, 1),
+            depth: Some(depth_layout::PlaneLayout::from_native(base, desc, &layout, 1)),
             stencil: Some(depth_layout::PlaneLayout::from_native(stencil_base, sten, &stencil, 1)),
+            conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
         });
         e.stencil = Some((stencil_base, stencil.slice_size));
         let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),

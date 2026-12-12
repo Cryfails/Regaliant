@@ -379,7 +379,7 @@ fn partner_layout_refused_is_counted_and_a_created_image_without_a_writer_change
 #[test]
 fn a_linear_colour_target_places_its_writes_and_owes_its_partner() {
     let t = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UNORM, width: 100, height: 50, layers: 3, slice: 0, slice_count: 1, sw_mode: 0, compressed: false,
-        stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain };
+        stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
     let layout = NativeLayout::for_game(&target_desc(&t, false).unwrap()).unwrap();
     assert!(layout.linear);
     // PowTwoAlign(100, 256 / 4) = 128 texels of 4 bytes a row.

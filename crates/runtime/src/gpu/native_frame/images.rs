@@ -54,6 +54,11 @@ pub(crate) use fixm3b1_attachments::{AttachmentRig as Fixm3b1AttachmentRig, carr
 pub(crate) use fixm3b1_attachments::{absent_span_input as fixm3b1b_absent_span_input, other_cell_input as fixm3b1b_other_cell_input,
     attachment_view as fixm3b1b_attachment_view};
 mod diagnostics;
+pub(crate) mod depth_formats;
+#[cfg(test)]
+pub(crate) use target_spec::prt_fault_asked as prt_fault_asked_for_tests;
+#[cfg(test)]
+pub(crate) mod depth_format_proof;
 pub(super) mod depth_layout;
 mod evict;
 mod guestsync;
@@ -61,6 +66,10 @@ mod ledger;
 mod msaaattach;
 mod msaamove;
 mod msaaroute;
+mod prtfault;
+pub use prtfault::name as prt_fault_name;
+pub use prtfault::{census_row as prt_fault_row, EXTRA_DRAWS as PRT_FAULT_EXTRA_DRAWS};
+pub use prtfault::{Ask as PrtFaultAsk, Cut as PrtFaultCut, Fault as PrtFault, Fill as PrtFaultFill, Piece as PrtFaultPiece, Px as PrtFaultPx};
 mod refill;
 mod samplercap;
 pub mod sparse;
@@ -73,6 +82,8 @@ mod stagingpool;
 mod partclear;
 mod samplemap;
 mod target_spec;
+mod vrsrate;
+pub use vrsrate::{RateAttachment, RateSource};
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};
 mod tsharp;
@@ -119,6 +130,7 @@ use super::dccextent;
 use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, memstat, savefmt, targets};
 
 use depth_layout::{DepthContents, DepthLayout, DsPlane};
+use depth_formats::DepthConv;
 use alias::{in_device_runs, AliasHoles, CreatedHoles, Extent, Reach};
 use cover::Cover;
 use createinfo::*;
@@ -1940,6 +1952,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
+    fn htile_rate_attachment(&mut self, io: &mut Io<'_>, source: RateSource, caps: &crate::gpu::offer::FsrCaps) -> Result<RateAttachment, &'static str> {
+        self.build_htile_rate(io, source, caps)
+    }
+
     fn depth_preflight(&self, rec: &dyn Recorder, regs: &Regs, range: super::issue::barrier::Subresources, pattern: super::issue::barrier::Held, custom: bool, caps: crate::gpu::native_pass::direct::device::Capabilities) -> Result<(), &'static str> {
         use super::issue::barrier::ClearEvidence;
         let t = depth_target_spec(regs)?;
@@ -2373,6 +2389,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn start_holes(&self, base: u64) -> Vec<Hole> {
         NativeImages::start_holes(self, base)
+    }
+
+    fn prt_fault_pieces(&self, arena: &dyn Arena, base: u64, layers: (u32, u32), ask: &PrtFaultAsk) -> Result<Option<PrtFaultCut>, &'static str> {
+        NativeImages::prt_fault_pieces(self, arena, base, layers, ask)
     }
 
     fn refused_write(&mut self, base: u64) {
@@ -2880,7 +2900,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                         return Err("probe_held_image_depth_plane_unproved");
                     }
                     self.check_sampled_depth(entry, spec)?;
-                    if entry.depth_layout.is_some_and(|layout| arena.gpu_written(layout.depth.range())) {
+                    if entry.depth_layout.is_some_and(|layout| layout.depth.is_some_and(|z| arena.gpu_written(z.range()))) {
                         return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                     }
                 } else {

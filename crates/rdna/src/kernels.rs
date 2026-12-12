@@ -7,6 +7,7 @@ use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, Execut
 
 pub mod depth_restore;
 pub mod plane_samples;
+pub mod word_map;
 
 /// Workgroup size of `shadow_merge`.
 pub const MERGE_LOCAL_SIZE: u32 = 64;

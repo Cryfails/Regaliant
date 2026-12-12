@@ -373,7 +373,7 @@ pub(crate) fn depth_attachment_forms() -> WitnessBatch {
             let mut regs = depth_regs(stencil, false);
             write(&mut regs, 0x28040, z | (24 << 4));
             write(&mut regs, 0x28800, if z == 0 { 1 } else { 2 });
-            let expected = if z == 2 { Err(refusal::DEPTH_FORMAT_UNMAPPED) } else { Ok(z != 0 || stencil) };
+            let expected = Ok(z != 0 || stencil);
             check(&regs, expected, "depth_and_stencil_format");
         }
     }
@@ -827,7 +827,9 @@ pub(crate) fn target_materialization_routes() -> Vec<WitnessBatch> {
     let mut bad = regs.clone();
     write(&mut bad, 0x28044, 1 | (31 << 4));
     assert!(depth_rig.0.bind_depth_with::<true, false>(&mut io, &bad, false, Some(&mut visit)).is_err());
+    // (No depth format and no stencil plane: no surface to describe; the stencil alone maps since covdbz4.)
     write(&mut bad, 0x28040, 0);
+    write(&mut bad, 0x28044, 0);
     assert!(depth_rig.0.bind_depth_with::<true, false>(&mut io, &bad, false, Some(&mut visit)).is_err());
     depth_rig.0.refill_mark(GuestRange { base: DEPTH, len: 1 });
     assert!(depth_rig.0.bind_depth_with::<true, false>(&mut io, &regs, false, Some(&mut visit)).is_err());

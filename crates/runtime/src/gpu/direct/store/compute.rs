@@ -2038,7 +2038,10 @@ mod tests {
         let a = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
         let b = lower(&capture(rsrc2(3, 0), [64, 1, 1]), true, None).ok().unwrap();
         let c = lower(&capture(rsrc2(2, 0), [32, 2, 1]), true, None).ok().unwrap();
-        for l in [&a, &b, &c] {
+        // A program stored WITH a trap handler (TRAP_PRESENT and an exception enable in its word): its whole word is its header.
+        let trap = rdna::translate::RSRC2_TRAP_PRESENT;
+        let d = lower(&capture(rsrc2(2, 0) | trap | (1 << 24), [16, 1, 1]), true, None).ok().unwrap();
+        for l in [&a, &b, &c, &d] {
             index.insert(&l.program, &l.resources).unwrap();
         }
         let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
@@ -2056,10 +2059,7 @@ mod tests {
             assert_eq!(by(rsrc2(3, 0) | excp, [64, 1, 1]), Ok(b.program.id()), "{excp:#x}");
         }
         // With a trap handler in either word the whole word is compared: a differing exception enable, or the trap bit alone, is unmatched.
-        let trap = rdna::translate::RSRC2_TRAP_PRESENT;
         assert_eq!(by(rsrc2(2, 0) | trap, [64, 1, 1]).err(), Some(lookup::STORE_HEADER_UNMATCHED));
-        let d = lower(&capture(rsrc2(2, 0) | trap | (1 << 24), [16, 1, 1]), true, None).ok().unwrap();
-        index.insert(&d.program, &d.resources).unwrap();
         assert_eq!(by(rsrc2(2, 0) | trap | (1 << 24), [16, 1, 1]), Ok(d.program.id()));
         assert_eq!(by(rsrc2(2, 0) | trap | (2 << 24), [16, 1, 1]).err(), Some(lookup::STORE_HEADER_UNMATCHED));
         assert_eq!(by(rsrc2(2, 0) | (1 << 24), [16, 1, 1]).err(), Some(lookup::STORE_HEADER_UNMATCHED));

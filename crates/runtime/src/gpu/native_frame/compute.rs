@@ -970,7 +970,7 @@ pub fn shader_en_clear_noop(initiator: u32) -> bool {
 /// size when the dimension is a multiple of it ("If aligned, these should be an entire block size, not 0"), and sets PARTIAL_TG_EN only
 /// "if (num_thread_partial[0] != cs_block_size[0] || ...)", so a last group of the full block size runs with the bit clear. So:
 /// * PARTIAL_TG_EN clear: an axis whose partial count is 0 or its own full count is a whole-group axis (both are what RADV writes with the
-///   bit clear); any other value on a clear bit has no source and stays as it was (refused `partial_group`).
+///   bit clear); any other count on a clear bit has no source, and a dispatch with one is left as it was (refused `partial_group`).
 /// * PARTIAL_TG_EN set: the last group of an axis has `count` threads, so when every axis' count equals its full count no group is partial: the
 ///   launch is the whole-group one with the bit dropped. A count of 0 on one axis (RADV writes 1..block), all counts 0 (`partial_tg_en_without_counts`)
 ///   and a count between 1 and the full count (a real partial group: the PS5's last group on that axis has `count` threads; the PC way, invocations
@@ -985,8 +985,9 @@ pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) 
     }
     let whole = |w: u32| w >> 16 == w & 0xFFFF;
     let en = d.initiator & INITIATOR_PARTIAL_TG_EN != 0;
+    // One axis that is not whole leaves the dispatch to the consumer as it was (its own refusal), whichever the bit says.
     let axes: [bool; 3] = words.map(|w| if en { whole(w) } else { w >> 16 == 0 || whole(w) });
-    if en && !axes.iter().all(|&a| a) || !en && !axes.iter().any(|&a| a) {
+    if !axes.iter().all(|&a| a) {
         return None;
     }
     let mut canonical = regs.clone();

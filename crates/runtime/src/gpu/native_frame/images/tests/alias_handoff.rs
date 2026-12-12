@@ -68,7 +68,7 @@ fn colour_colour_partial_overlap_is_owed_not_unproven() {
     // The write is the newest home of the bytes in the homes table, as before.
     assert!(s.contents.ledger.homes.pieces(p, p + 2 * ss).iter().all(|h| matches!(h.2, Home::Cell { base, .. } if base == w)));
     // The counts line names the handoff only when there was one.
-    assert!(s.refills.refill.line().contains("alias handoffs: 2 cells owed, 0 served, 0 kept as unproven"));
+    assert!(s.refills.refill.line().contains("alias handoffs: 2 cells owed, 0 served from the writer's bytes, 0 kept as unproven"));
     done(s);
 }
 
@@ -200,7 +200,8 @@ fn stencil_plane_write_is_unchanged() {
     // plane's bytes keep today's mark. (The HTILE and stencil bytes a depth write reaches stay `alias_depth_dependencies`', unchanged.)
     let layout = layout_of(27, 56, 128, 128, 1, 1);
     let ss = layout.slice_size;
-    let (w, plane, p) = (A, A + 0x100_0000, A + 0x100_0000);
+    // (The partner lies half a slice into the plane, not at its base: a write through the plane's base is recorded under that base.)
+    let (w, plane, p) = (A, A + 0x100_0000, A + 0x100_0000 + ss / 2);
     let mut s = NativeImages::new();
     s.refills.transfer_caps = Some(TransferCaps::of_device(true));
     let mut depth = entry(w, layout.clone(), vk::Format::D32_SFLOAT, Made::Depth, 1, 1);

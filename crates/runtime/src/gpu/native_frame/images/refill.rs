@@ -1815,9 +1815,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    /// A write of the surface at `canon` that reached `reach` while it is owed bytes of other surfaces there: the refill before the write did
-    /// not run (a route that skips it), so those debts are given up and the cells keep today's mark.
-    pub(super) fn alias_own_debt(&mut self, canon: u64, reach: &Reach) {
+    /// A write of the surface at `canon` that reached `reach` while it is owed bytes of other surfaces there. `whole`: the write overwrote every
+    /// byte of the cells it reached (a clear, a whole cover): the debts over them are paid, nothing is owed them. Otherwise the refill before
+    /// the write did not run (a route that skips it), so those debts are given up and the cells keep today's mark.
+    pub(super) fn alias_own_debt(&mut self, canon: u64, reach: &Reach, whole: bool) {
         let Some(rec) = self.alias_record(canon) else { return };
         let spans: Vec<(u64, u64)> = match reach {
             Reach::Unknown => rec.alias.iter().map(|s| (s.0, s.1)).collect(),
@@ -1827,7 +1828,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 (a < z).then_some((a, z))
             })).collect(),
         };
-        self.alias_forfeit(canon, &spans);
+        if !whole {
+            self.alias_forfeit(canon, &spans);
+            return;
+        }
+        let cells = self.active.surfaces.get(&canon).and_then(|e| e.cells_meeting(&spans));
+        if let Some(rec) = self.refills.refill.stale.get_mut(&canon) {
+            for &(a, b) in &spans {
+                rec.alias_subtract(a, b);
+            }
+            let only: Vec<(u32, u32)> = rec.alias_only.iter().copied().filter(|k| cells.as_ref().is_none_or(|c| c.contains(k))).collect();
+            for k in only {
+                rec.alias_only.remove(&k);
+                rec.cells.remove(&k);
+            }
+            if rec.cells.is_empty() && !rec.all {
+                self.refills.refill.stale.remove(&canon);
+            }
+        }
+        self.refills.refill.epoch += 1;
     }
 
     /// The guest spans of the layer `range` of the surface at `base` that the layer sync must not write back (`sync_to_arena_of`), added to

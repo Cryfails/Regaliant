@@ -2,6 +2,7 @@ use super::*;
 use crate::gpu::vk::test_failure::{Call, with_failures};
 use crate::gpu::native_frame::issue::{allwhy::{Evidence, ImageWork}, arena::Written, seam::fakes::OneRun};
 use ash::vk::Handle;
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::seal_audit::{Direction, DomainProof};
 use rdna::seal::{Input, Occurrence, Provenance, RowKey, Run, WitnessBatch};
 
@@ -92,7 +93,7 @@ fn placements(diag: &Diagnostics, c: &crate::gpu::vk::Ctx) {
         (true, false, false), (true, true, false),
         (false, false, false), (false, true, false), (false, true, true),
     ] {
-        let image = unsafe { c.device.create_image(&color_spec().info(), None) }.unwrap();
+        let image = unsafe { c.device.create_image(&color_spec().info(), None).map_err(vk_lost("vkCreateImage")) }.unwrap();
         let mut dedication = vk::MemoryDedicatedRequirements::default();
         let mut report = vk::MemoryRequirements2::default().push_next(&mut dedication);
         unsafe {
@@ -124,7 +125,7 @@ fn placements(diag: &Diagnostics, c: &crate::gpu::vk::Ctx) {
         } else {
             let placed = placed.as_ref().unwrap();
             assert_eq!(placed.offset, 0);
-            unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset) }.unwrap();
+            unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) }.unwrap();
         }
         unsafe { c.device.destroy_image(image, None) };
         assert_eq!(placer.release(&mut device, image), placed.is_ok());
@@ -190,7 +191,7 @@ fn placement_for_creation(diag: &mut Diagnostics, c: &crate::gpu::vk::Ctx) {
     use memplace::{CtxDevice, Device, PLACE_IMAGE_ROW, Policy, REQUIREMENTS_ROW, SharedPlacer};
     let placer = SharedPlacer::new();
     let spec = color_spec();
-    let image = unsafe { c.device.create_image(&spec.info(), None) }.unwrap();
+    let image = unsafe { c.device.create_image(&spec.info(), None).map_err(vk_lost("vkCreateImage")) }.unwrap();
     let mut dedication = vk::MemoryDedicatedRequirements::default();
     let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedication);
     unsafe {
@@ -215,7 +216,7 @@ fn placement_for_creation(diag: &mut Diagnostics, c: &crate::gpu::vk::Ctx) {
     assert!(placer.release_on(c, image));
     placer.free_idle(&mut device);
 
-    let image = unsafe { c.device.create_image(&spec.info(), None) }.unwrap();
+    let image = unsafe { c.device.create_image(&spec.info(), None).map_err(vk_lost("vkCreateImage")) }.unwrap();
     varied(diag, REQUIREMENTS_ROW, "valid_created_image", QUERY_PREMISES);
     placer.bind_on_with(c, image, diag, |_, _, _| {}).unwrap();
     unsafe { c.device.destroy_image(image, None) };

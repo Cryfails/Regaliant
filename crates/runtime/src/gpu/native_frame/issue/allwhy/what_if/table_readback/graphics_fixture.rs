@@ -15,6 +15,7 @@ use crate::gpu::native_pass::direct::{
     work::{DeviceWork, Site},
 };
 use ash::vk;
+use crate::gpu::native_frame::hostlife::vk_lost;
 use rdna::{analysis::ResKind, translate as tr};
 
 pub(super) const EXPECTED_INPUTS: usize = 52;
@@ -163,7 +164,7 @@ fn setup(stages: &[StageFixture; 2], set: vk::DescriptorSetLayout, area: vk::Rec
     let c = ctx();
     let layout = unsafe {
         c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&[set]).push_constant_ranges(&bindless::PUSH_RANGE), None)
+            .set_layouts(&[set]).push_constant_ranges(&bindless::PUSH_RANGE), None).map_err(vk_lost("vkCreatePipelineLayout"))
     }.unwrap();
     let args = c.device_buffer(128, vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER
         | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST).unwrap();

@@ -1,4 +1,4 @@
-use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::hostlife::{lost_code, vk_lost};
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::descriptor_branch;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use super::*;
@@ -1399,7 +1399,7 @@ pub(super) fn cube_compatible(p: &Plan) -> bool {
 fn device_view_result<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
     create_view: impl FnOnce() -> Result<vk::ImageView, vk::Result>,
 ) -> Result<vk::ImageView, vk::Result> {
-    match create_view().map_err(vk_lost("vkCreateImageView")) {
+    match create_view() {
         Ok(view) => rdna::decide!(P, evaluation, "draw.target.device_view.created", Ok(view)),
         Err(why) => rdna::decide!(P, evaluation, "draw.target.device_view.failed", Err(why)),
     }
@@ -1638,9 +1638,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     Purpose::Color => take(Call::ColorAttachmentView),
                     _ => None,
                 };
-                if let Some(why) = injected { return Err(why); }
+                if let Some(why) = injected { return Err(lost_code(why, "vkCreateImageView")); }
             }
-            unsafe { ctx().device.create_image_view(&ci, None) }
+            unsafe { ctx().device.create_image_view(&ci, None).map_err(vk_lost("vkCreateImageView")) }
         };
         // vkCreateImageView returns a view on VK_SUCCESS. Publish it only after
         // the native cache owns it. A failed call leaves that cache untouched.

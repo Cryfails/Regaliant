@@ -612,8 +612,7 @@ fn bind_buffer(
     if let Some(texel) = texel {
         words.copy_from_slice(&[texel.info.bound, texel.info.stride, texel.info.count, texel.info.index_scale]);
         owned.view = unsafe { c.device.create_buffer_view(&vk::BufferViewCreateInfo::default()
-            .buffer(owned.buffer.handle()).offset(offset).format(texel.format).range(texel.range), None) }
-            .map_err(vk_lost("vkCreateBufferView")).map_err(|_| "probe_private_texel_view_failed")?;
+            .buffer(owned.buffer.handle()).offset(offset).format(texel.format).range(texel.range), None).map_err(vk_lost("vkCreateBufferView")) }.map_err(|_| "probe_private_texel_view_failed")?;
         owned.texel = Some(texel);
     }
     Ok(Bound::Buffer(owned))
@@ -859,8 +858,7 @@ pub(super) struct ImageBinding {
 impl ImageBinding {
     fn create(c: &'static device::Ctx, spec: ImageSpec, staging: Option<Buffer>) -> Result<Self, &'static str> {
         let info = spec.create_info()?;
-        let offer = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, info.format, info.image_type, info.tiling, info.usage, info.flags) }
-            .map_err(|_| "probe_sampled_image_format_usage_unoffered")?;
+        let offer = unsafe { c.instance.get_physical_device_image_format_properties(c.pdev, info.format, info.image_type, info.tiling, info.usage, info.flags).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")) }.map_err(|_| "probe_sampled_image_format_usage_unoffered")?;
         if !image_fits(&spec, offer) { return Err("probe_sampled_image_offer_limits"); }
         if spec.storage {
             storage_image_access(&spec, format_features2(c, spec.format).optimal_tiling_features)?;
@@ -1036,7 +1034,7 @@ impl SamplerBinding {
                 .components(images::swizzle_of(dst).ok_or("probe_sampler_border_components_unproved")?);
             info = info.push_next(&mut mapping);
         }
-        let handle = unsafe { c.device.create_sampler(&info, None) }.map_err(vk_lost("vkCreateSampler"))
+        let handle = unsafe { c.device.create_sampler(&info, None).map_err(vk_lost("vkCreateSampler")) }
             .map_err(|_| "probe_private_sampler_create_failed")?;
         Ok(Self { device: &c.device, handle })
     }

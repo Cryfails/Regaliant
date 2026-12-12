@@ -1,6 +1,7 @@
 //! Inputs for the compute dispatch seal. All receipts come from the production entries.
 
 use super::{dispatch_seal as seal, *};
+use crate::gpu::native_frame::hostlife::{vk_lost, vk_lost_pair};
 use rdna::analysis::{BackingReach, Prov, Ptr, Resource};
 use rdna::seal::{Input, Occurrence, On, Provenance, RowKey, Run, WitnessBatch};
 
@@ -1616,11 +1617,11 @@ fn launch_recording_inputs(cases: &mut Cases) {
     builder.entry_point(spirv::ExecutionModel::GLCompute, main, "main", []);
     builder.execution_mode(main, spirv::ExecutionMode::LocalSize, [1, 1, 1]);
     let words = builder.module().assemble();
-    let shader = unsafe { device.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }.unwrap();
-    let layout = unsafe { device.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) }.unwrap();
+    let shader = unsafe { device.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).map_err(vk_lost("vkCreateShaderModule")) }.unwrap();
+    let layout = unsafe { device.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None).map_err(vk_lost("vkCreatePipelineLayout")) }.unwrap();
     let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(shader).name(c"main");
     let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout).flags(vk::PipelineCreateFlags::DISPATCH_BASE);
-    let pipeline = unsafe { device.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) }.unwrap()[0];
+    let pipeline = unsafe { device.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None).map_err(vk_lost_pair("vkCreateComputePipelines")) }.unwrap()[0];
     let mut gpu = PipelineGpu { device: &device.device, pipeline };
     let mut native = VkGpu::new();
     let mut recorder = VkRecorder::new(Vec::new(), Arc::new(Written::default())).unwrap();

@@ -49,7 +49,7 @@ use super::units::{self, LevelGeom, LevelMask};
 use super::{Part, Residency, SparseId};
 use crate::gpu::native_frame::compute::GuestRange;
 use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
-use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::hostlife::{lost_code, vk_lost};
 use crate::gpu::native_frame::images::{DsPlane, ImageDiagnostics, Io, NativeImages, Plan, ctx, is_compressed, name};
 use crate::gpu::native_frame::issue::seam::Arena;
 use ash::vk;
@@ -369,9 +369,9 @@ fn decide_sparse_creation<P: EvaluationPolicy>(
     #[cfg(not(test))]
     let mock = None::<vk::Result>;
     let created = match mock {
-        Some(error) => Err(error),
-        None => unsafe { device.create_image(info, None) },
-    }.map_err(vk_lost("vkCreateImage"));
+        Some(error) => Err(lost_code(error, "vkCreateImage")),
+        None => unsafe { device.create_image(info, None).map_err(vk_lost("vkCreateImage")) },
+    };
     match created {
         Ok(image) => rdna::decide!(P, evaluation, "image.sparse.create.created", Ok(image)),
         Err(error) => rdna::decide!(P, evaluation, "image.sparse.create.refused", Err(error)),

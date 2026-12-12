@@ -1023,10 +1023,10 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
                 return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.fence.end_failed", Err(reason));
             }
             self.open = false;
-            let api = || c.device.reset_fences(&[self.fence]);
+            let api = || c.device.reset_fences(&[self.fence]).map_err(vk_lost("vkResetFences"));
             #[cfg(test)]
             let api = || vk_test_failure(VkTestCall::CpResetFence).map_or_else(api, Err);
-            if let Err(e) = api().map_err(vk_lost("vkResetFences")) {
+            if let Err(e) = api() {
                 crate::error!("native issue: vkResetFences: {e}");
                 self.writer_fence.finish(false);
                 return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.fence.reset_fence_failed", Err("vk_submit_failed"));
@@ -1124,10 +1124,10 @@ impl<P: PicturePolicy, F: WriterFence> VkRecorder<P, F> {
             if let Some(g) = self.gpu.as_mut() {
                 g.after_wait();
             }
-            let api = || c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty());
+            let api = || c.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty()).map_err(vk_lost("vkResetCommandBuffer"));
             #[cfg(test)]
             let api = || vk_test_failure(VkTestCall::CpResetCommand).map_or_else(api, Err);
-            if let Err(e) = api().map_err(vk_lost("vkResetCommandBuffer")) {
+            if let Err(e) = api() {
                 crate::error!("native issue: vkResetCommandBuffer: {e}");
                 return rdna::decide!(Q, evaluation, "wifcomp.fixcompc.fence.reset_command_failed", Err("vk_submit_failed"));
             }

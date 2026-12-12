@@ -454,7 +454,7 @@ impl Drop for Img {
         let c = gvk::ctx();
         unsafe {
             for v in &self.views {
-                c.device.destroy_image_view(*v, None);
+                crate::gpu::native_frame::bindless::destroy_view(&c.device, *v);
             }
             crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, self.image);
             c.device.free_memory(self.mem, None);

@@ -657,7 +657,7 @@ fn draws_with_depth_seal<D: ImageDiagnostics>(diag: &D, row: rdna::seal::RowKey<
     Ok(Draws { job, view, output, pipes })
 }
 
-fn selected_pattern(e: &Entry, rec: &dyn Recorder, requested: Option<Held>) -> Result<Held, &'static str> {
+pub(super) fn selected_pattern(e: &Entry, rec: &dyn Recorder, requested: Option<Held>) -> Result<Held, &'static str> {
     take_selected_pattern(&mut Evaluation::<SealOff>::off(), e, rec, requested)
 }
 
@@ -692,7 +692,7 @@ fn decide_selected_pattern<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, 
     rdna::decide!(P, evaluation, "image.depth.restore.pattern.accepted", Ok(pattern))
 }
 
-fn subresource(layer: u32) -> Subresources {
+pub(super) fn subresource(layer: u32) -> Subresources {
     Subresources { mip: 0, levels: 1, layer, layers: 1 }
 }
 
@@ -2392,7 +2392,7 @@ unsafe fn push_draw(device: &ash::Device, cmd: vk::CommandBuffer, layout: vk::Pi
     device.cmd_draw(cmd, 3, 1, 0, 0);
 }
 
-fn order_depth_attachments(cmd: vk::CommandBuffer) {
+pub(super) fn order_depth_attachments(cmd: vk::CommandBuffer) {
     let tests = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
     let access = vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
     let order = [vk::MemoryBarrier2::default().src_stage_mask(tests)

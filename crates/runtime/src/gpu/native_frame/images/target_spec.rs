@@ -2963,7 +2963,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
         let view = match self.target_view::<WHAT_IF>(
             t.base,
-            ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), min_lod: 0, purpose: if depth { Purpose::Depth } else { Purpose::Color } },
+            ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), min_lod: 0, slices: (0, 0), purpose: if depth { Purpose::Depth } else { Purpose::Color } },
             shadow, part,
         ) {
             Ok(view) => view,

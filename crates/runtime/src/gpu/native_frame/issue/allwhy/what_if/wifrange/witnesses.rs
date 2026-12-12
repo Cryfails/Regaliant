@@ -691,7 +691,9 @@ fn wifrange_remaining_descriptor_diagnostics_exercise_their_inputs() {
             let id = fields.next().unwrap();
             witness_descriptors::owns(owner) && !matches!(id,
                 "binding.register.allocation" | "descriptor.tsharp.srgb_pair" | "table.offer.sampled_limit"
-                | "table.offer.sampled_nonuniform" | "table.offer.sampled_update_after_bind" | "table.offer.sampler_limit")
+                | "table.offer.sampled_nonuniform" | "table.offer.sampled_update_after_bind" | "table.offer.sampler_limit"
+                // One-sided since covdesc2t2: every mip range has a view and every DST_SEL selector a component (domain proofs in `fixrangea_fixtures::domains`).
+                | "descriptor.tsharp.mips" | "texture.component_select")
         }))
         .collect::<Vec<_>>().join("\n");
     let missing = missing_descriptor(&catalogue, &registered);

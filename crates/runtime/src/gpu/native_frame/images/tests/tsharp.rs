@@ -92,9 +92,9 @@ fn texture_spec_names_what_it_cannot_map() {
     for ty in [0u32, 1, 2, 3, 4, 5, 6, 7] {
         assert_eq!(n(with(3, (good()[3] & 0x0fff_ffff) | (ty << 28))), name::TEXTURE_TYPE, "type {ty}");
     }
-    // A format with no Vulkan format; a selector the view cannot express (2); a base that is zero.
+    // A format with no Vulkan format; a base that is zero. (FORMAT 3, 8_USCALED, is a defined id the table refuses: no unbound rule. DST_SEL 3 is ONE, covdesc2t2.)
     assert_eq!(n(with(1, (good()[1] & !(0x1ff << 20)) | (3 << 20))), name::TEXTURE_FORMAT);
-    assert_eq!(n(with(3, (good()[3] & !0xfff) | 3)), name::TEXTURE_DST_SEL);
+    assert_eq!(texture_spec(&with(3, (good()[3] & !0xfff) | 3)).unwrap().swizzle.r, vk::ComponentSwizzle::ONE);
     assert_eq!(n(with(0, 0)), name::TEXTURE_BASE);
     // Last level past the chain; last below base; more levels than 64 texels can have.
     // (A LAST_LEVEL past a named chain ends the view at MAX_MIP, covdesc2t R8a: `last_level_past_the_chain_clamps_and_backwards_ranges_stay_named`.)
@@ -102,8 +102,10 @@ fn texture_spec_names_what_it_cannot_map() {
     past[5] = 1 << 4;
     past[3] |= 3 << 16;
     assert_eq!(texture_spec(&past).unwrap().t.last_level, 1);
-    assert_eq!(n(with(3, (good()[3] & !(0xff << 12)) | (3 << 12) | (2 << 16))), name::TEXTURE_MIPS);
-    assert_eq!(n(with(5, 9 << 4)), name::TEXTURE_MIPS);
+    // (covdesc2t2 R8b: every mip range has a view: base above last is the one level BASE_LEVEL, a chain longer than the size allows is the size's chain.)
+    let backwards = texture_spec(&with(3, (good()[3] & !(0xff << 12)) | (3 << 12) | (2 << 16))).unwrap();
+    assert_eq!((backwards.base_level, backwards.view_levels, backwards.levels), (3, 1, 4));
+    assert_eq!(texture_spec(&with(5, 9 << 4)).unwrap().levels, 7);
 }
 
 #[test]
@@ -138,9 +140,10 @@ fn swizzle_selectors() {
     assert_eq!((m.r, m.g, m.b, m.a), (vk::ComponentSwizzle::R, vk::ComponentSwizzle::G, vk::ComponentSwizzle::B, vk::ComponentSwizzle::A));
     let m = swizzle_of(0 | (1 << 3) | (7 << 6) | (4 << 9)).unwrap();
     assert_eq!((m.r, m.g, m.b, m.a), (vk::ComponentSwizzle::ZERO, vk::ComponentSwizzle::ONE, vk::ComponentSwizzle::A, vk::ComponentSwizzle::R));
-    // 2 is SQ_SEL_N_BC_1 (one, except a border texel: covdesc2t R5); 3 is SQ_SEL_RESERVED_1 and stays refused.
+    // 2 is SQ_SEL_N_BC_1 (one, except a border texel: covdesc2t R5); 3 is SQ_SEL_RESERVED_1, read as ONE (covdesc2t2 R5b).
     assert_eq!(swizzle_of(2).unwrap().r, vk::ComponentSwizzle::ONE);
-    assert!(swizzle_of(3).is_none() && swizzle_of(3 << 3).is_none());
+    assert_eq!(swizzle_of(3).unwrap().r, vk::ComponentSwizzle::ONE);
+    assert_eq!(swizzle_of(3 << 3).unwrap().g, vk::ComponentSwizzle::ONE);
 }
 
 #[test]
@@ -337,7 +340,8 @@ fn a_volume_is_sized_by_the_thick_block_of_the_address_library() {
     assert!(two_len > 256 * 256 * 16 * 4);
     let mut based = volume(0x1000_0000, 4, 9);
     based[3] |= 1 << 12;
-    assert_eq!(texture_bytes(&based), Err(name::TEXTURE_MIPS));
+    // A view of level 1 with no MAX_MIP: the resource holds at least the levels up to the base (covdesc2t2 R8b), the extent of two levels.
+    assert_eq!(texture_bytes(&based), texture_bytes(&two));
     assert_eq!(texture_bytes(&volume(0, 4, 9)), Err(name::TEXTURE_BASE));
     // The read path makes a volume of the same T#, and refuses by the same names.
     let s = texture_spec(&volume(0x1000_0000, 4, 9)).unwrap();
@@ -348,7 +352,8 @@ fn a_volume_is_sized_by_the_thick_block_of_the_address_library() {
     let s2 = texture_spec(&two).unwrap();
     assert_eq!((s2.dim, s2.levels, s2.depth), (Dim::D3, 2, 4));
     assert_eq!(s2.layout.as_ref().unwrap().slice_size, two_len);
-    assert_eq!(texture_spec(&based).unwrap_err(), name::TEXTURE_MIPS);
+    let sb = texture_spec(&based).unwrap();
+    assert_eq!((sb.levels, sb.base_level, sb.view_levels), (2, 1, 1));
 }
 
 #[test]
@@ -399,19 +404,23 @@ fn a_write_through_an_unmapped_mip_range_is_bounded_by_the_whole_chain_and_never
     let w = [(base >> 8) as u32, (56 << 20) | (3 << 30), 0x7ff | (127 << 14) | (1 << 31), dst | (27 << 20) | (9 << 28) | (4 << 16) | (1 << 12), 0, 3 << 4, 0, 0];
     // (covdesc2t R8a: a LAST_LEVEL past MAX_MIP ends the view at MAX_MIP, so this T# names the resource's own four levels and its extent is the exact one.)
     assert_eq!(texture_bytes(&w).unwrap(), texture_write_bytes(&w).unwrap());
-    // A BASE_LEVEL past the chain is still unmapped: the exact path names it and the write bound is the whole chain the size allows.
+    // A BASE_LEVEL past the chain is the chain's last level (covdesc2t2 R8b): the exact extent is the named chain's, the write bound is the whole chain the size allows.
+    let four = w;
     let mut w = w;
     w[3] = dst | (27 << 20) | (9 << 28) | (6 << 16) | (5 << 12);
-    assert_eq!(texture_bytes(&w), Err(name::TEXTURE_MIPS));
+    assert_eq!(texture_bytes(&w), texture_bytes(&four));
+    // Every range has an exact extent now, so the write bound is that extent (no range is left unmapped for it to widen to the whole chain).
     let bound = texture_write_bytes(&w).unwrap();
     assert_eq!(bound.base, base);
-    // No resource of this size, with any level count, covers more than the bound.
+    assert_eq!(bound, texture_bytes(&four).unwrap());
+    // A resource of any level count the size allows is sized, and no more than the whole chain the size allows (the layout's own extent).
+    let whole = texture_spec_levels(&w, true, true, false, ImageUses::default()).map(|s| s.desc).and_then(|d| extent_bytes(&d)).unwrap();
     for levels in 1..=14 {
         let mut ok = w;
         ok[3] = dst | (27 << 20) | (9 << 28);
         ok[5] = (levels - 1) << 4;
         if let Ok(r) = texture_bytes(&ok) {
-            assert!(r.len <= bound.len, "levels {levels}: {} > {}", r.len, bound.len);
+            assert!(r.len <= whole, "levels {levels}: {} > {whole}", r.len);
         }
     }
     // Where it must change nothing: a T# the exact path sizes is sized by it.
@@ -580,10 +589,18 @@ fn the_extent_of_a_texture_dcc_is_addrlibs_for_the_allocation_the_t_sharp_descri
     chain[5] = 3 << 4;
     chain[3] |= 3 << 16;
     assert_eq!(texture_dcc_meta(&texture_spec(&chain).unwrap()).map(|m| m.1), Ok(0x1d000));
-    // A view that starts at a level other than 0 is not the allocation.
+    // A view that starts above level 0 names the same allocation (WIDTH and HEIGHT are of mip 0, the Meta Data Address is the allocation's: covdesc2t2 R24):
+    // the extent of the same chain, from the same address; and with no MAX_MIP the resource's levels are not proven by the view.
     let mut view = chain;
     view[3] |= 1 << 12;
-    assert_eq!(texture_dcc_meta(&texture_spec(&view).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    assert_eq!(texture_dcc_meta(&texture_spec(&view).unwrap()), texture_dcc_meta(&texture_spec(&chain).unwrap()));
+    assert_eq!(texture_dcc_meta(&texture_spec(&view).unwrap()).map(|m| m.1), Ok(0x1d000));
+    let mut open_view = view;
+    open_view[5] = 0;
+    assert_eq!(texture_dcc_meta(&texture_spec(&open_view).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
+    // The saved layout's DCC extent agrees for the view above level 0 and the one of level 0.
+    let (desc, samples) = saved_texture_layout(&Tsharp::decode(&view)).unwrap();
+    assert_eq!(saved_texture_dcc(&Tsharp::decode(&view), desc, samples), Ok(0x1d000));
     // A 2D array of two slices repeats the metadata for each slice.
     let mut array = w(27, on);
     array[3] = (array[3] & 0x0fff_ffff) | (13 << 28);
@@ -614,17 +631,20 @@ fn a_storage_view_reads_the_base_level_only() {
     // As a storage view only BASE_LEVEL is read: one level, the chain is the T#'s four.
     let s = texture_spec_view(&w, false, ImageUses::default(), true).unwrap();
     assert_eq!((s.levels, s.base_level, s.view_levels, s.t.last_level), (4, 1, 1, 1));
-    // The base level must still be inside the chain; the chain may not be longer than the size allows.
+    // A base level past the chain is the chain's last level; a chain longer than the size allows is the size's chain (covdesc2t2 R8b).
     let mut out = w;
     out[3] = (out[3] & !(0xf << 12)) | (4 << 12);
-    assert_eq!(texture_spec_view(&out, false, ImageUses::default(), true).unwrap_err(), name::TEXTURE_MIPS);
+    let o = texture_spec_view(&out, false, ImageUses::default(), true).unwrap();
+    assert_eq!((o.levels, o.base_level, o.view_levels), (4, 3, 1));
     let mut long = w;
     long[5] = (long[5] & !(0xf << 4)) | (14 << 4);
-    assert_eq!(texture_spec_view(&long, false, ImageUses::default(), true).unwrap_err(), name::TEXTURE_MIPS);
-    // A view that reads is checked whether or not a storage T# of the same words is taken: its base level past the chain is still named.
+    let l = texture_spec_view(&long, false, ImageUses::default(), true).unwrap();
+    assert_eq!((l.levels, l.base_level, l.view_levels), (14, 1, 1));
+    // A sampled view of the same words clamps the same way.
     let mut base_past = w;
     base_past[3] = (base_past[3] & !(0xf << 12)) | (4 << 12);
-    assert_eq!(texture_spec_view(&base_past, false, ImageUses::default(), false).unwrap_err(), name::TEXTURE_MIPS);
+    let b = texture_spec_view(&base_past, false, ImageUses::default(), false).unwrap();
+    assert_eq!((b.levels, b.base_level, b.view_levels), (4, 3, 1));
 }
 
 #[test]
@@ -868,21 +888,17 @@ fn r5_format_bit_29_and_undefined_dst_sel_values_are_refused_by_name() {
     assert_eq!(unread_field(&w), None);
     assert!(texture_spec(&w).is_ok());
     for pos in 0..4 {
-        for v in [3u32] {
-            let dst = (good()[3] & !(0x7 << (3 * pos))) | (v << (3 * pos));
-            assert_eq!(texture_spec(&with(3, dst)).unwrap_err(), name::TEXTURE_DST_SEL, "select {pos} = {v}");
-        }
-        // The values the ISA defines (0 zero, 1 one, 4..7 X Y Z W) and 2 (N_BC_1, one) map in the same place.
-        for v in [0u32, 1, 2, 4, 5, 6, 7] {
+        // The values the ISA defines (0 zero, 1 one, 4..7 X Y Z W), 2 (N_BC_1, one) and 3 (RESERVED_1, one: covdesc2t2) all map in the same place.
+        for v in 0u32..8 {
             let dst = (good()[3] & !(0x7 << (3 * pos))) | (v << (3 * pos));
             assert!(texture_spec(&with(3, dst)).is_ok(), "select {pos} = {v}");
         }
     }
 }
 
-/// desc-0031 (BASE_LEVEL > LAST_LEVEL, LAST_LEVEL >= the resource's levels, a chain longer than the size allows), mem-0122, proof-0171.
+/// desc-0031 (BASE_LEVEL > LAST_LEVEL, LAST_LEVEL >= the resource's levels, a chain longer than the size allows), mem-0122, proof-0171: covdesc2t2 gives each a view.
 #[test]
-fn r5_a_mip_range_outside_the_chain_is_refused_by_name() {
+fn r5_a_mip_range_outside_the_chain_has_a_clamped_view() {
     let r = |base: u32, last: u32, max_mip: u32| {
         let mut w = good();
         w[3] = (w[3] & !(0xff << 12)) | (base << 12) | (last << 16);
@@ -891,12 +907,16 @@ fn r5_a_mip_range_outside_the_chain_is_refused_by_name() {
     };
     // 64 x 32: the size allows 7 levels.
     assert!(r(0, 6, 6).is_ok() && r(2, 4, 6).is_ok() && r(3, 3, 0).is_ok());
-    assert_eq!(r(3, 2, 6).unwrap_err(), name::TEXTURE_MIPS, "base above last");
+    let one = r(3, 2, 6).unwrap();
+    assert_eq!((one.t.base_level, one.t.last_level), (3, 3), "base above last is the one level BASE_LEVEL");
     // (covdesc2t R8a: a LAST_LEVEL past a named chain ends the view at MAX_MIP: `last_level_past_the_chain_clamps_and_backwards_ranges_stay_named`.)
     assert_eq!(r(0, 3, 1).unwrap().t.last_level, 1, "last past the resource's levels ends the view at MAX_MIP");
-    assert_eq!(r(2, 3, 1).unwrap_err(), name::TEXTURE_MIPS, "base past the resource's levels");
-    assert_eq!(r(0, 6, 7).unwrap_err(), name::TEXTURE_MIPS, "a chain of 8 levels in 64 texels");
-    assert_eq!(r(0, 7, 0).unwrap_err(), name::TEXTURE_MIPS, "no MAX_MIP: the view's last level is the chain, and 8 is too long");
+    let past = r(2, 3, 1).unwrap();
+    assert_eq!((past.levels, past.t.base_level, past.t.last_level), (2, 1, 1), "base past the resource's levels is the chain's last level");
+    let long = r(0, 6, 7).unwrap();
+    assert_eq!((long.levels, long.t.last_level), (7, 6), "a chain of 8 levels in 64 texels is the size's 7");
+    let none = r(0, 7, 0).unwrap();
+    assert_eq!((none.levels, none.t.last_level), (7, 6), "no MAX_MIP: the view's last level is clamped into the size's chain");
 }
 
 /// desc-0032, desc-0049, mem-0069, mem-0073, mem-0076 (covdesc2t R6): T# types 8 (1D) and 12 (1D array) are the 2D image (2D array) of height 1 in a swizzle mode
@@ -959,7 +979,7 @@ fn r5_a_3d_t_sharp_is_refused_by_name_unless_it_is_the_modelled_volume() {
     assert_eq!(texture_spec(&full).unwrap().levels, 4, "MAX_MIP 3: the whole chain of an 8x8x8 volume");
     let mut beyond = vol;
     beyond[5] = 4 << 4;
-    assert_eq!(texture_spec(&beyond).unwrap_err(), name::TEXTURE_MIPS, "MAX_MIP 4: past the chain");
+    assert_eq!(texture_spec(&beyond).unwrap().levels, 4, "MAX_MIP 4: past the chain is the chain (covdesc2t2 R8b)");
     let mut base = vol;
     base[3] |= 1 << 12;
     base[3] |= 1 << 16;
@@ -970,7 +990,8 @@ fn r5_a_3d_t_sharp_is_refused_by_name_unless_it_is_the_modelled_volume() {
     assert_eq!((texture_spec(&last).unwrap().view_levels, texture_spec(&last).unwrap().levels), (2, 2), "LAST_LEVEL 1");
     let mut backwards = vol;
     backwards[3] |= 1 << 12;
-    assert_eq!(texture_spec(&backwards).unwrap_err(), name::TEXTURE_MIPS, "BASE_LEVEL 1, LAST_LEVEL 0");
+    let b = texture_spec(&backwards).unwrap();
+    assert_eq!((b.base_level, b.view_levels, b.levels), (1, 1, 2), "BASE_LEVEL 1, LAST_LEVEL 0 is the one level BASE_LEVEL (covdesc2t2 R8b)");
     assert_eq!(texture_spec(&volume_of(0x1000_0000, (8, 8, 8), 169)).unwrap_err(), name::TEXTURE_3D_MIPS, "block format");
 }
 
@@ -1285,43 +1306,68 @@ fn array_pitch_by_type() {
     }
 }
 
-/// covdesc2t R7 (COVDESC-0017): a 3D T# with ARRAY_PITCH bit 0 set is a UAV view, a window of slices BASE_ARRAY..=DEPTH of one level 0: from slice 0 it is the plain
-/// volume of DEPTH + 1 slices; from another slice it is a sliced view this device layer does not offer; any other level, or a mip chain, is `texture_3d_uav_depth_unknown`.
-/// The SRV (bit 0 clear) is as it was.
+/// covdesc2t R7 and covdesc2t2 R7b (COVDESC-0017): a 3D T# with ARRAY_PITCH bit 0 set is a UAV view, a window of slices BASE_ARRAY..=DEPTH of the one level it names: from slice 0
+/// it is the plain volume of DEPTH + 1 slices (a chain, MAX_MIP, adds no level to a storage view: the image is that one level); from another slice it is a sliced view
+/// (`VK_EXT_image_sliced_view_of_3d`) on a device that offers it, `texture_3d_slice_view_unavailable` on one that does not and for a sampled use; another level is
+/// `texture_3d_uav_depth_unknown` (no field holds the volume's depth the level's offset needs). The SRV (bit 0 clear) is as it was.
 #[test]
-fn a_3d_uav_t_sharp_is_the_window_of_slices_from_zero() {
+fn a_3d_uav_t_sharp_is_the_window_of_slices() {
     let vol = volume_of(0x1000_0000, (8, 8, 8), 56);
     let srv = texture_spec(&vol).unwrap();
-    let uav = |f: &dyn Fn(&mut [u32; 8])| {
+    let store = ImageUses { store: true, ..Default::default() };
+    let uav = |f: &dyn Fn(&mut [u32; 8]), storage: bool| {
         let mut w = vol;
         w[5] |= 1;
         f(&mut w);
-        texture_spec(&w)
+        texture_spec_view(&w, false, store, storage)
     };
     // From slice 0, level 0, no chain: the same volume as the SRV of the same words.
-    let s = uav(&|_| {}).unwrap();
-    assert_eq!((s.dim, s.depth, s.levels, s.layout.as_ref().unwrap().slice_size), (srv.dim, srv.depth, srv.levels, srv.layout.as_ref().unwrap().slice_size));
+    let s = uav(&|_| {}, false).unwrap();
+    assert_eq!((s.dim, s.depth, s.levels, s.slices, s.layout.as_ref().unwrap().slice_size), (srv.dim, srv.depth, srv.levels, (0, 0), srv.layout.as_ref().unwrap().slice_size));
     // A shorter window of the same volume: the image holds slices 0..=DEPTH, and the slice address does not depend on the depth of one level.
     let mut shallow = vol;
     shallow[4] = (shallow[4] & !0x1fff) | 3;
     shallow[5] |= 1;
     let s = texture_spec(&shallow).unwrap();
     assert_eq!((s.dim, s.depth), (Dim::D3, 4));
-    // A window that starts above slice 0, another level, a chain.
-    assert_eq!(uav(&|w| w[4] |= 2 << 16).unwrap_err(), name::TEXTURE_3D_SLICE_VIEW);
-    assert_eq!(uav(&|w| w[3] |= (1 << 12) | (1 << 16)).unwrap_err(), name::TEXTURE_3D_UAV_DEPTH);
-    assert_eq!(uav(&|w| w[5] |= 1 << 4).unwrap_err(), name::TEXTURE_3D_UAV_DEPTH);
+    // A chain on a storage view: the image is level 0 alone, whatever MAX_MIP says; a sampled use of it stays named.
+    let st = uav(&|w| w[5] |= 3 << 4, true).unwrap();
+    assert_eq!((st.dim, st.levels, st.view_levels, st.base_level, st.slices), (Dim::D3, 1, 1, 0, (0, 0)));
+    assert_eq!(uav(&|w| w[5] |= 3 << 4, false).unwrap_err(), name::TEXTURE_3D_UAV_DEPTH);
+    // A window that starts above slice 0: a sliced view where the device offers it, and only for a storage view.
+    for offered in [false, true] {
+        crate::gpu::vk::made_up_sliced_view_of_3d(Some(offered));
+        let r = uav(&|w| w[4] |= 2 << 16, true);
+        if offered {
+            let s = r.unwrap();
+            assert_eq!((s.dim, s.depth, s.levels, s.slices), (Dim::D3, 8, 1, (2, 6)), "the window of slices 2..=7");
+            // A window of the last slice alone, and the window whose first slice is the last.
+            let one = uav(&|w| w[4] |= 7 << 16, true).unwrap();
+            assert_eq!(one.slices, (7, 1));
+        } else {
+            assert_eq!(r.unwrap_err(), name::TEXTURE_3D_SLICE_VIEW);
+        }
+        assert_eq!(uav(&|w| w[4] |= 2 << 16, false).unwrap_err(), name::TEXTURE_3D_SLICE_VIEW, "a sampled view has no slice window");
+        // An empty window (BASE_ARRAY past DEPTH) has no slice to view: named, with or without the feature.
+        assert_eq!(uav(&|w| w[4] |= 8 << 16, true).unwrap_err(), name::TEXTURE_3D_SLICE_VIEW);
+        // Another level stays named, with or without the feature.
+        assert_eq!(uav(&|w| w[3] |= (1 << 12) | (1 << 16), true).unwrap_err(), name::TEXTURE_3D_UAV_DEPTH);
+    }
+    crate::gpu::vk::made_up_sliced_view_of_3d(None);
     // Must change nothing: an SRV carries BASE_ARRAY and levels as before (the base array is ignored) and a 2D T# with bit 0 is the plain 2D view.
     let mut srv_base = vol;
     srv_base[4] |= 2 << 16;
-    assert_eq!(texture_spec(&srv_base).unwrap().dim, Dim::D3);
+    let s = texture_spec_view(&srv_base, false, store, true).unwrap();
+    assert_eq!((s.dim, s.slices), (Dim::D3, (0, 0)));
     assert_eq!(texture_spec(&with(5, 1)).unwrap().dim, Dim::D2);
     assert_eq!(saved_texture_layout(&Tsharp::decode(&vol)).map(|r| r.0.slices), Ok(8));
     let mut w = vol;
     w[5] |= 1;
     assert_eq!(saved_texture_layout(&Tsharp::decode(&w)).map(|r| r.0.slices), Ok(8));
+    // The saved layout of a UAV T# is the one level of its slices, with or without a window or a chain.
     w[4] |= 2 << 16;
-    assert_eq!(saved_texture_layout(&Tsharp::decode(&w)).unwrap_err(), name::TEXTURE_3D_SLICE_VIEW);
+    w[5] |= 3 << 4;
+    assert_eq!(saved_texture_layout(&Tsharp::decode(&w)).map(|r| (r.0.slices, r.0.levels)), Ok((8, 1)));
 }
 
 /// covdesc2t R9 (COVDESC-0024): a DCC T# whose levels a command that ran wrote this frame reads with no start hole name: the view check asks the write ledger first
@@ -1348,9 +1394,10 @@ fn a_dcc_texture_a_native_writer_wrote_reads_without_texture_dcc() {
 }
 
 /// covdesc2t R2 (COVDESC-0002): a MIN_LOD past the view's last level is that level for a view of samples and gathers (Vulkan `d' = max(level_base + clamp(lambda, 0, q),
-/// minLod)`, VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456), stays named for a fetch and any other use, and a one level view needs no minLod.
+/// minLod)`, VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456), is none for a view of fetches and stores alone (no LOD is computed: covdesc2t2), stays named for a mixed view, and a
+/// one level view needs no minLod.
 #[test]
-fn min_lod_past_the_view_clamps_for_sample_and_gather_and_stays_named_for_fetch() {
+fn min_lod_past_the_view_clamps_for_sample_and_gather_and_is_none_for_fetch() {
     let mut w = good();
     w[5] = 3 << 4;
     w[3] |= 3 << 16;
@@ -1371,14 +1418,26 @@ fn min_lod_past_the_view_clamps_for_sample_and_gather_and_stays_named_for_fetch(
         assert_eq!(view_min_lod(&past.t, 4, false, false, u), Err(name::TEXTURE_MIN_LOD));
         assert_eq!(view_min_lod(&past.t, 4, true, true, u), Err(name::TEXTURE_MIN_LOD));
     }
-    for u in [ImageUses::default(), ImageUses { fetch: true, ..Default::default() }, ImageUses { sample: true, fetch: true, ..Default::default() },
-              ImageUses { sample: true, other: true, ..Default::default() }, ImageUses { sample: true, store: true, ..Default::default() }] {
+    // A depth-comparison sample is a sample (covdesc2t2): the same clamp.
+    let compare = ImageUses { other: true, compared: true, ..Default::default() };
+    assert_eq!(view_min_lod(&past.t, 4, false, true, compare), Ok(3 * 256));
+    // Nothing proven, a view that mixes a sample with a fetch (one VkImageView cannot carry the clamp for one and none for the other), a sample with another use,
+    // a fetch with another use and another use alone stay named.
+    for u in [ImageUses::default(), ImageUses { sample: true, fetch: true, ..Default::default() }, ImageUses { sample: true, other: true, ..Default::default() },
+              ImageUses { sample: true, store: true, ..Default::default() }, ImageUses { fetch: true, other: true, ..Default::default() }, ImageUses { other: true, ..Default::default() }] {
         assert_eq!(view_min_lod(&past.t, 4, false, true, u), Err(name::TEXTURE_MIN_LOD_RANGE), "{u:?}");
+    }
+    // A fetch or a store computes no LOD (covdesc2t2 R2b): no MIN_LOD reaches it, so the view carries none, on a device with or without the feature.
+    for u in [ImageUses { fetch: true, ..Default::default() }, ImageUses { store: true, ..Default::default() }, ImageUses { fetch: true, store: true, ..Default::default() }] {
+        for supported in [false, true] {
+            assert_eq!(view_min_lod(&past.t, 4, false, supported, u), Ok(0), "{u:?} {supported}");
+            assert_eq!(view_min_lod(&past.t, 1, false, supported, u), Ok(0), "{u:?} {supported}");
+        }
     }
     // A one level view: the level is the base on every device, so no extension is carried.
     assert_eq!(view_min_lod(&past.t, 1, false, true, sample), Ok(0));
     assert_eq!(view_min_lod(&past.t, 1, false, false, sample), Ok(0));
-    assert_eq!(view_min_lod(&past.t, 1, false, true, ImageUses { fetch: true, ..Default::default() }), Err(name::TEXTURE_MIN_LOD_RANGE));
+    assert_eq!(view_min_lod(&past.t, 1, false, true, ImageUses { fetch: true, ..Default::default() }), Ok(0));
     // BASE_LEVEL 2, view of levels 2..=5: the clamp is the absolute index of the last level.
     let mut b = w;
     b[5] = 6 << 4;
@@ -1392,7 +1451,7 @@ fn min_lod_past_the_view_clamps_for_sample_and_gather_and_stays_named_for_fetch(
 }
 
 /// covdesc2t R5 (COVDESC-0006): DST_SEL 2 is `SQ_SEL_N_BC_1` (one, except a border texel): ONE in the view, named where the S# addresses with its border;
-/// 3 stays refused.
+/// 3 is ONE without a border case.
 #[test]
 fn dst_sel_two_is_one_without_border_and_named_with_border() {
     let two = |pos: u32| with(3, (good()[3] & !(7 << (3 * pos))) | (2 << (3 * pos)));
@@ -1416,29 +1475,33 @@ fn dst_sel_two_is_one_without_border_and_named_with_border() {
         }
     }
     assert!(!has_n_bc_1(&good()));
-    // Must change nothing: a T# with no 2 is border-checked as before (the identity needs no mapping), 3 is refused.
+    // Must change nothing: a T# with no 2 is border-checked as before (the identity needs no mapping); 3 (RESERVED_1) is ONE with no border case (covdesc2t2).
     assert_eq!(border_check(&[6, 0, 0, 0], &good()), Ok(None));
-    assert_eq!(texture_spec(&with(3, (good()[3] & !7) | 3)).unwrap_err(), name::TEXTURE_DST_SEL);
+    let three = with(3, (good()[3] & !7) | 3);
+    assert_eq!(texture_spec(&three).unwrap().swizzle.r, vk::ComponentSwizzle::ONE);
+    assert!(!has_n_bc_1(&three));
+    assert_eq!(border_check(&[6, 0, 0, 0], &three), Ok(None));
 }
 
-/// covdesc2t R8 (COVDESC-0007): a LAST_LEVEL past a named chain (MAX_MIP > 0) ends a sampled view at MAX_MIP; a storage view reads BASE_LEVEL only; a BASE_LEVEL past the
-/// chain, above LAST_LEVEL, and a chain longer than the size allows stay named.
+/// covdesc2t R8 and covdesc2t2 R8b (COVDESC-0007): every BASE_LEVEL, LAST_LEVEL and MAX_MIP value has a view. A LAST_LEVEL past the chain ends the view at the chain's last level, a
+/// BASE_LEVEL past the chain is that last level, a BASE_LEVEL above LAST_LEVEL is the one level BASE_LEVEL, and a chain longer than the size allows is the size's own chain
+/// (`effective_mips`); a storage view reads BASE_LEVEL only. The census row (bit 7) counts exactly the T#s a clamp changes.
 #[test]
-fn last_level_past_the_chain_clamps_and_backwards_ranges_stay_named() {
+fn every_mip_range_has_a_view_and_clamps_are_counted() {
     let r = |base: u32, last: u32, max_mip: u32, storage: bool| {
         let mut w = good();
         w[3] = (w[3] & !(0xff << 12)) | (base << 12) | (last << 16);
         w[5] = max_mip << 4;
         texture_spec_view(&w, false, ImageUses::default(), storage)
     };
-    // The census row of the clamp (bit 7) counts exactly the T#s the clamp changes.
     let notes = |base: u32, last: u32, max_mip: u32| {
         let mut w = good();
         w[3] = (w[3] & !(0xff << 12)) | (base << 12) | (last << 16);
         w[5] = max_mip << 4;
         inert_notes(&w) >> 7 & 1
     };
-    assert_eq!((notes(0, 5, 3), notes(0, 3, 3), notes(0, 2, 3), notes(0, 5, 0), notes(4, 5, 3)), (1, 0, 0, 0, 0));
+    // (the census: LAST past the chain, inside it, MAX_MIP 0 with LAST above, base past the chain, base above last)
+    assert_eq!((notes(0, 5, 3), notes(0, 3, 3), notes(0, 2, 3), notes(0, 5, 0), notes(4, 5, 3), notes(3, 2, 3), notes(2, 2, 3)), (1, 0, 0, 0, 1, 1, 0));
     for last in 3..7 {
         let s = r(0, last, 3, false).unwrap();
         assert_eq!((s.levels, s.base_level, s.view_levels, s.t.last_level), (4, 0, 4, 3), "last {last}");
@@ -1450,19 +1513,37 @@ fn last_level_past_the_chain_clamps_and_backwards_ranges_stay_named() {
     assert_eq!((s.levels, s.view_levels), (4, 4));
     // Within the chain: as before.
     assert_eq!(r(1, 2, 3, false).unwrap().view_levels, 2);
-    // Still named: base past the chain, base above last, a chain longer than 64 texels allow, a storage view's base past the chain.
-    assert_eq!(r(4, 6, 3, false).unwrap_err(), name::TEXTURE_MIPS);
-    assert_eq!(r(3, 2, 3, false).unwrap_err(), name::TEXTURE_MIPS);
-    assert_eq!(r(0, 6, 7, false).unwrap_err(), name::TEXTURE_MIPS);
-    assert_eq!(r(4, 4, 3, true).unwrap_err(), name::TEXTURE_MIPS);
-    // A storage view of the same T# is its base level (LAST_LEVEL is not read).
+    // BASE_LEVEL past the chain: the chain's last level (both fields past it too).
+    let s = r(4, 6, 3, false).unwrap();
+    assert_eq!((s.levels, s.base_level, s.view_levels, s.t.last_level), (4, 3, 1, 3));
+    // BASE_LEVEL above LAST_LEVEL: the one level BASE_LEVEL (inside the chain, and with MAX_MIP 0 the chain reaches the base).
+    let s = r(3, 2, 3, false).unwrap();
+    assert_eq!((s.levels, s.base_level, s.view_levels), (4, 3, 1));
+    let s = r(3, 1, 0, false).unwrap();
+    assert_eq!((s.levels, s.base_level, s.view_levels), (4, 3, 1));
+    // A chain longer than 64 texels allow (7 levels for 64x32) is the size's chain; the view is clamped into it.
+    let s = r(0, 6, 7, false).unwrap();
+    assert_eq!((s.levels, s.view_levels, s.t.last_level), (7, 7, 6));
+    let s = r(9, 12, 12, false).unwrap();
+    assert_eq!((s.levels, s.base_level, s.view_levels), (7, 6, 1));
+    // A storage view of the same T# is its base level (LAST_LEVEL is not read), the base past the chain the chain's last level.
     let st = r(0, 6, 3, true).unwrap();
     assert_eq!((st.base_level, st.view_levels, st.t.last_level), (0, 1, 0));
-    // `view_last_level` is the one rule the readers of LAST_LEVEL take.
-    assert_eq!(clamped_last_level(0, 6, 3), 3);
-    assert_eq!(clamped_last_level(4, 6, 3), 6);
-    assert_eq!(clamped_last_level(0, 6, 0), 6);
-    assert_eq!(clamped_last_level(0, 2, 3), 2);
+    let st = r(4, 4, 3, true).unwrap();
+    assert_eq!((st.base_level, st.view_levels, st.t.last_level, st.levels), (3, 1, 3, 4));
+    // `view_range` is the one rule the readers of the levels take, and it agrees with the decode for every field value.
+    for base in 0..16u32 {
+        for last in 0..16u32 {
+            for max_mip in 0..16u32 {
+                let s = r(base, last, max_mip, false).unwrap();
+                let t = Tsharp::decode(&{ let mut w = good(); w[3] = (w[3] & !(0xff << 12)) | (base << 12) | (last << 16); w[5] = max_mip << 4; w });
+                assert_eq!(view_range(&t), (s.t.base_level, s.t.last_level), "{base} {last} {max_mip}");
+                assert!(s.t.base_level <= s.t.last_level && s.t.last_level < s.levels && s.levels <= 7);
+            }
+        }
+    }
+    // Must change nothing: a multisampled T# is its one level whatever the fields say.
+    assert_eq!(effective_mips(2, 5, 3, 64), (4, 2, 3));
 }
 
 /// covdesc2t R6 (COVDESC-0013): the 1D census row counts a HEIGHT other than 1 (the field is not read), the same T# at height 1 counts none, and the layout is the 2D one of height 1:
@@ -1498,4 +1579,71 @@ fn one_d_types_lay_out_as_2d_of_height_one() {
     assert_eq!(unread_field(&with(4, 1 << 13)).map(|f| f.0), Some("w4_gap"));
     l[4] = 1 << 13;
     assert_eq!(unread_field(&l), None);
+}
+
+/// covdesc2t2 R3 and R4 (COVDESC-0003, 0004, 0046): FORMAT 0 (INVALID) and an id no AMD table defines make an unbound resource (RDNA2 ISA: "A resource set to all zeros
+/// acts as an unbound texture or buffer (return 0,0,0,0)"); a defined id is never one, whether or not this engine maps it.
+#[test]
+fn format_zero_and_undefined_ids_are_unbound_and_defined_ids_never_are() {
+    let with_format = |id: u32| with(1, (good()[1] & !(0x1ff << 20)) | (id << 20));
+    // The ids Mesa `GFX10_FORMAT` names (160), by the same ranges the test of the table uses (78..=127, 155, 183..=264, 293..=511 are in no table).
+    let defined: Vec<u16> = (0..512u16).filter(|&id| format_defined(id)).collect();
+    assert_eq!(defined.len(), 160);
+    for id in [0u16, 77, 128, 154, 156, 182, 265, 292] {
+        assert!(format_defined(id), "{id}");
+    }
+    for id in [78u16, 127, 155, 183, 264, 293, 511] {
+        assert!(!format_defined(id), "{id}");
+    }
+    // INVALID, and every undefined id: unbound.
+    assert!(is_unbound(&[0; 8]));
+    assert!(is_unbound(&with_format(0)));
+    for id in [78u32, 100, 127, 155, 183, 200, 264, 293, 400, 511] {
+        assert!(is_unbound(&with_format(id)), "{id}");
+    }
+    // Must change nothing: every defined id is bound, the ones this engine maps and the ones it refuses by name (8_USCALED is 3).
+    for id in 1..512u32 {
+        if format_defined(id as u16) {
+            assert!(!is_unbound(&with_format(id)), "{id}");
+        }
+    }
+    assert!(!is_unbound(&good()));
+    assert_eq!(texture_spec(&with_format(3)).unwrap_err(), name::TEXTURE_FORMAT, "a defined id this engine does not map keeps its refusal");
+    // The census bits (covdesc2t2): 9 an undefined id, 10 a DST_SEL of 3, 11 an unbound resource.
+    let bits = |w: &[u32; 8]| inert_notes(w) >> 9 & 7;
+    assert_eq!(bits(&good()), 0);
+    assert_eq!(bits(&with_format(0)), 0b100);
+    assert_eq!(bits(&with_format(200)), 0b101);
+    assert_eq!(bits(&with(3, (good()[3] & !(7 << 6)) | (3 << 6))), 0b010);
+    assert_eq!(bits(&with(3, (good()[3] & !7) | 2)), 0, "DST_SEL 2 is defined (N_BC_1)");
+}
+
+/// covdesc2t2 R3: the T# of the zero stand-in of an unbound resource is an ordinary T# of the dimension the code names (a 1x1 one level RGBA8 image whose selects
+/// are all the constant 0), in a slot of its own for the stores that land in the scratch; no stand-in is itself unbound.
+#[test]
+fn the_stand_in_of_an_unbound_resource_is_an_ordinary_zero_texture_of_the_codes_dimension() {
+    let zero = vk::ComponentSwizzle::ZERO;
+    for (ty, depth, dim) in [(8u32, 1u32, Dim::D2), (9, 1, Dim::D2), (10, 1, Dim::D3), (11, 6, Dim::Cube), (12, 1, Dim::D2Array), (13, 1, Dim::D2Array)] {
+        for written in [false, true] {
+            let words = unbound_words(ty, depth, written);
+            assert!(!is_unbound(&words), "ty {ty}");
+            let s = texture_spec(&words).unwrap_or_else(|e| panic!("ty {ty}: {e}"));
+            assert_eq!((s.dim, s.format, s.levels, s.t.width, s.t.height), (dim, vk::Format::R8G8B8A8_UNORM, 1, 1, 1), "ty {ty}");
+            assert_eq!((s.swizzle.r, s.swizzle.g, s.swizzle.b, s.swizzle.a), (zero, zero, zero, zero), "every read is 0,0,0,0");
+            assert!(s.layout.is_ok(), "ty {ty}: {:?}", s.layout);
+            assert!(!s.dcc);
+            assert!(is_unbound_base(s.t.base), "ty {ty}");
+            assert_eq!(is_unbound_scratch(s.t.base), written, "ty {ty}");
+            // The slot holds the image: every layer of a 64 KiB slice fits before the next slot.
+            let slice = s.layout.as_ref().unwrap().slice_size;
+            assert!(slice * u64::from(s.layers) <= 0x10_0000, "ty {ty}: {slice} x {}", s.layers);
+        }
+    }
+    // Every slot is its own range, and no guest address of an allocation is one.
+    let bases: std::collections::BTreeSet<u64> = (8u32..=13).flat_map(|ty| [false, true].map(|w| Tsharp::decode(&unbound_words(ty, 1, w)).base)).collect();
+    assert_eq!(bases.len(), 12);
+    assert!(!is_unbound_base(0x10_0000_0000) && !is_unbound_base(0) && !is_unbound_base(Tsharp::decode(&good()).base));
+    // The cube of six faces and the volume of one slice: the shader's own dimension.
+    assert_eq!(texture_spec(&unbound_words(11, 6, false)).unwrap().layers, 6);
+    assert_eq!(texture_spec(&unbound_words(10, 1, false)).unwrap().depth, 1);
 }

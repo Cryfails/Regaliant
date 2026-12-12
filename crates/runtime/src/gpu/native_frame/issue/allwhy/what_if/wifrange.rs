@@ -338,7 +338,7 @@ mod tests {
         }
         assert_eq!(observed(&scope, RangeRule::ImageBase), Outcome::Exact(false));
         assert_eq!(observed(&scope, RangeRule::ImageType), Outcome::Finite { encodings: 16, pass_bits: 0xff00 });
-        assert_eq!(scope.checks[&at()].iter().filter(|check| check.rule == Rule::TextureSelect && check.outcome == (Outcome::Finite { encodings: 8, pass_bits: 0xf7 })).count(), 4);
+        assert_eq!(scope.checks[&at()].iter().filter(|check| check.rule == Rule::TextureSelect && check.outcome == (Outcome::Finite { encodings: 8, pass_bits: 0xff })).count(), 4);
         assert_eq!(observed(&scope, RangeRule::SamplerRatio), Outcome::Finite { encodings: 8, pass_bits: 0x1f });
         assert_eq!(observed(&scope, RangeRule::SamplerMip), Outcome::Finite { encodings: 4, pass_bits: 7 });
         assert_eq!(observed(&scope, RangeRule::SamplerBorder), Outcome::Finite { encodings: 4, pass_bits: 7 });

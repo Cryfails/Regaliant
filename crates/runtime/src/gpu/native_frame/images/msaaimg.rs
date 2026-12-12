@@ -364,7 +364,7 @@ pub(in crate::gpu::native_frame::images) fn storage_key(format: vk::Format, laye
         comps: [vk::ComponentSwizzle::IDENTITY.as_raw(); 4],
         levels: (0, 1),
         layers: (0, layers),
-        min_lod: 0,
+        min_lod: 0, slices: (0, 0),
         purpose: Purpose::Storage,
     })
 }

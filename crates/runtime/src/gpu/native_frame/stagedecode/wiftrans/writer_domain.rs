@@ -178,7 +178,9 @@ impl DescriptorField {
     fn accepts(self, value: u32) -> bool {
         match self {
             Self::Buffer => crate::gpu::native_frame::fmtbuf::v_sharp_fields(&Vsharp::decode(&[0, 0, 0, value])).is_ok(),
-            Self::ImageFormat => compute::image_num_class(Tsharp::decode(&[0, value, 0, 0, 0, 0, 0, 0]).format).is_ok(),
+            // (An unbound FORMAT, INVALID or in no AMD table, is the zero stand-in's and decides: `images::is_unbound`, covdesc2t2 R3, R4.)
+            Self::ImageFormat => crate::gpu::native_frame::images::is_unbound(&[0, value, 0, 0, 0, 0, 0, 0])
+                || compute::image_num_class(Tsharp::decode(&[0, value, 0, 0, 0, 0, 0, 0]).format).is_ok(),
             Self::ImageType => ImageDim::from_type(value >> 28, 1).is_some(),
         }
     }

@@ -5063,8 +5063,8 @@ pub(super) mod seam_consumer {
     fn a_mip_block_row_holds_each_levels_view_index_and_repeats_the_last() {
         use crate::gpu::native_frame::bindless::{Purpose, Slot};
         let binding = rdna::translate::bindless_storage_binding(0, NumClass::Float);
-        // A T# whose base level is 1, three levels.
-        let words = [0x1000u32, 0, 0, (9 << 28) | (1 << 12) | (3 << 16), 0, 0, 0, 0];
+        // A T# of 64x64 whose base level is 1, three levels (a level the size does not hold is clamped into the chain, `images::effective_mips`).
+        let words = [0x1000u32, 3 << 30, 15 | (63 << 14), (9 << 28) | (1 << 12) | (3 << 16), 0, 0, 0, 0];
         let views: Vec<vk::ImageView> = (0..3).map(|k| vk::ImageView::from_raw(100 + k)).collect();
         let mut asked: Vec<(u64, [u32; 8], Purpose)> = Vec::new();
         let row = mip_block_row(&words, &views, binding, &mut |view, key| {

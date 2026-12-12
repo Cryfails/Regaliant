@@ -480,7 +480,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
             levels: (s.base_level, s.view_levels),
             layers: (s.base_layer, s.view_layers),
-            min_lod: 0,
+            min_lod: 0, slices: (0, 0),
             purpose: Purpose::Sampled,
         };
         let view = Self::view_in(&mut sd.entry, t.base, vk_key)?;

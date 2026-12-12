@@ -145,7 +145,7 @@ fn entry(base: u64, n: u64) -> Entry {
         volume: false,
         aspect: vk::ImageAspectFlags::COLOR,
         made: Made::Texture,
-        views: HashMap::from([(ViewKey { ty: 1, format: 1, aspect: 1, comps: [0; 4], levels: (0, 0), layers: (0, 0), min_lod: 0, purpose: Purpose::Sampled }, vk::ImageView::from_raw(1000 + n))]),
+        views: HashMap::from([(ViewKey { ty: 1, format: 1, aspect: 1, comps: [0; 4], levels: (0, 0), layers: (0, 0), min_lod: 0, slices: (0, 0), purpose: Purpose::Sampled }, vk::ImageView::from_raw(1000 + n))]),
         last: None,
         bound_writer: None,
         pending: Vec::new(),

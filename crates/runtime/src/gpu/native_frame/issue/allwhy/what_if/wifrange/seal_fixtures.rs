@@ -716,6 +716,7 @@ fn wifrange_seal_audit_native_decisions() {
     expected.extend(range_b_expected);
     let mut proofs = domains();
     proofs.extend(fixrangeb::domains());
+    proofs.extend(super::fixrangea_fixtures::domains());
     let range_a = super::fixrangea_fixtures::collect(&mut expected);
     let (gpu, gpu_inputs) = super::super::table_readback::tests::sealed_table_decisions();
     expected.extend_from_slice(gpu_inputs);

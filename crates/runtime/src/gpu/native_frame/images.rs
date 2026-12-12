@@ -482,8 +482,18 @@ pub mod name {
     pub const NOTED_T_BIG_PAGE: &str = "noted_t_big_page";
     pub const NOTED_T_MIN_LOD_WARN: &str = "noted_t_min_lod_warn";
     pub const NOTED_T_ARRAY_PITCH_INERT: &str = "noted_t_array_pitch_inert";
-    pub const NOTED_T_LAST_LEVEL_PAST_CHAIN: &str = "noted_t_last_level_past_chain";
+    pub const NOTED_T_MIP_RANGE_CLAMPED: &str = "noted_t_mip_range_clamped";
     pub const NOTED_T_1D_HEIGHT: &str = "noted_t_1d_height";
+    /// A T# whose FORMAT id no AMD table defines (RDNA2 ISA Table 47, Mesa `GFX10_FORMAT`): read as INVALID, an unbound resource (covdesc2t2 R4). Counted per use.
+    pub const NOTED_T_FORMAT_UNDEFINED: &str = "noted_t_format_undefined_as_unbound";
+    /// A T# with a DST_SEL of 3, `SQ_SEL_RESERVED_1` (PAL), read as ONE (covdesc2t2 R5b). Counted per use.
+    pub const NOTED_T_DST_SEL_RESERVED: &str = "noted_t_dst_sel_reserved_as_one";
+    /// A T# whose FORMAT is INVALID (0) or undefined: an unbound resource, which returns 0,0,0,0 (RDNA2 ISA, "A resource set to all zeros acts as an unbound
+    /// texture"), made as a 1x1 zero stand-in image of the shader's own dimension (covdesc2t2 R3). Counted per use (defined behavior, not an inert bit).
+    pub const NOTED_T_UNBOUND: &str = "noted_t_unbound_resource";
+    /// An unbound resource that a shader both stores to and loads from: the stores are dropped and the loads return zero on the console, which one scratch
+    /// image cannot give (a load would read what a store wrote): refused by name (covdesc2t2 R3).
+    pub const TEXTURE_UNBOUND_STORAGE_READ: &str = "texture_unbound_storage_read";
     /// Census count, never a refusal (G391, `cgimgpipes`): the surfaces the frame put in the store whose layout takes the chip-wide pipe input without a
     /// game record of its own (`detile::pipes_chip_wide`: an XOR mode with a pattern table at an element size the game's records of modes 24 and 27
     /// do not cover), once each by base.
@@ -649,6 +659,8 @@ struct ViewKey {
     layers: (u32, u32),
     /// The view's minimum LOD in 1/256 (`view_min_lod`; 0 adds nothing to the create info).
     min_lod: u32,
+    /// The window of slices (first, count) of a storage view of a 3D image that is not the whole volume (`VkImageViewSlicedCreateInfoEXT`); (0, 0) adds nothing.
+    slices: (u32, u32),
     /// What the view is for.
     purpose: Purpose,
 }
@@ -2043,8 +2055,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             (name::NOTED_T_BIG_PAGE, self.frame_census.t_inert[4].get()),
             (name::NOTED_T_MIN_LOD_WARN, self.frame_census.t_inert[5].get()),
             (name::NOTED_T_ARRAY_PITCH_INERT, self.frame_census.t_inert[6].get()),
-            (name::NOTED_T_LAST_LEVEL_PAST_CHAIN, self.frame_census.t_inert[7].get()),
+            (name::NOTED_T_MIP_RANGE_CLAMPED, self.frame_census.t_inert[7].get()),
             (name::NOTED_T_1D_HEIGHT, self.frame_census.t_inert[8].get()),
+            (name::NOTED_T_FORMAT_UNDEFINED, self.frame_census.t_inert[9].get()),
+            (name::NOTED_T_DST_SEL_RESERVED, self.frame_census.t_inert[10].get()),
+            (name::NOTED_T_UNBOUND, self.frame_census.t_inert[11].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.frame_census.float_left.len() as u64),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.recorders.counts.plain()),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, self.recorders.counts.merged()),

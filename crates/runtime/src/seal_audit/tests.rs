@@ -604,6 +604,7 @@ fn all_five_catalogues_use_one_audit() {
     domains.extend(sparse_domains);
     domains.extend(seal_fixtures::domains());
     domains.extend(fixrangeb::domains());
+    domains.extend(fixrangea_fixtures::domains());
     domains.extend(stage_domains);
     domains.extend(reader::fixtrreada::domain_proofs());
     domains.extend(reader::fixtrreadb_fixtures::domain_proofs());

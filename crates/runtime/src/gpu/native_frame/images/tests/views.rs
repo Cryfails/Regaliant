@@ -46,7 +46,7 @@ impl crate::gpu::native_frame::issue::allwhy::ParityFixture for ImageParity {
         let mut e = super::refill::entry(A, layout, vk::Format::R8G8B8A8_UNORM, Made::Texture, 1, 6);
         e.image = vk::Image::from_raw(1);
         let bad = ViewKey { ty: vk::ImageViewType::CUBE.as_raw(), format: vk::Format::D32_SFLOAT.as_raw(),
-            aspect: vk::ImageAspectFlags::COLOR.as_raw(), comps: [0; 4], levels: (0, 1), layers: (0, 6), min_lod: 0, purpose: Purpose::Sampled };
+            aspect: vk::ImageAspectFlags::COLOR.as_raw(), comps: [0; 4], levels: (0, 1), layers: (0, 6), min_lod: 0, slices: (0, 0), purpose: Purpose::Sampled };
         let good = ViewKey { ty: vk::ImageViewType::TYPE_2D.as_raw(), format: e.format.as_raw(), layers: (0, 1), ..bad };
         let view = vk::ImageView::from_raw(2);
         e.views.insert(good, view);

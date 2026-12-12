@@ -4423,7 +4423,7 @@ pub(super) fn mip_block_row(
     words: &[u32; 8], views: &[vk::ImageView], binding: u32,
     slot_of: &mut dyn FnMut(vk::ImageView, Key) -> Result<super::bindless::Slot, &'static str>,
 ) -> Result<[u32; tr::MIP_VIEWS as usize], &'static str> {
-    let base_level = Tsharp::decode(words).base_level;
+    let base_level = super::images::view_base_level(&Tsharp::decode(words));
     let mut row = [0u32; tr::MIP_VIEWS as usize];
     let mut last = 0;
     for (k, at) in row.iter_mut().enumerate() {
@@ -5026,7 +5026,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             if res.kind == ResKind::Buffer {
                 return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
             }
-            let t = Tsharp::decode(&w);
+            // (An unbound T# is its zero stand-in's, as the bind below takes it: `stagedecode::bound_image_words`, covdesc2t2 R3.)
+            let t = Tsharp::decode(&super::stagedecode::bound_image_words(w, analysed.mimg.get(&i), res.written));
             image_spec(&t).map(Some).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))
         }).collect::<Result<Vec<_>, Why>>()?;
         Ok((specs, addresses))
@@ -5904,6 +5905,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     bound.push(Bound::Buffer { res: i, binding: texel_binding.unwrap_or(slot.binding), placed, stride, limit, count, back: texel_back, written: res.written, texel });
                 }
                 ResKind::Image => {
+                    // An unbound T# (FORMAT INVALID or in no AMD table) is bound as its zero stand-in image (covdesc2t2 R3, R4).
+                    let w = super::stagedecode::bound_image_words(w, analysed.mimg.get(&i), res.written);
                     let t = Tsharp::decode(&w);
                     let lod_form = analysed.lod_forms.get(i).copied().unwrap_or_default();
                     let info = super::lodfeed::compute_image_info(&t, &lod_form, &lod, &mut |why| self.gpu.lod_note(why, lod_at));
@@ -5972,7 +5975,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                         }
                                     }
                                 }
-                                super::images::describe_read(&t, uses, uses.reach.levels(t.base_level, super::images::view_last_level(&t), t.min_lod), &smps)
+                                super::images::describe_read(&t, uses, { let view = super::images::view_range(&t); uses.reach.levels(view.0, view.1, t.min_lod) }, &smps)
                             });
                         }
                         overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
@@ -6155,6 +6158,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let extent = TableExtent::read(&block, trow);
                     let row = extent.column(row, tr::table_pair_over_column(&pairs, pk, false) as usize);
                     // The first entry's job takes the pair row's place, the rest follow.
+                    if entries.iter().any(|(_, t, _)| super::images::has_n_bc_1(t)) {
+                        return Err(Why::at(super::images::name::TEXTURE_DST_SEL_N_BC_1_BORDER, at.packet));
+                    }
                     let mut made = super::resolve::sampler_table_jobs(&words, binding, (0..extent.len).map(|e| (row.at(e) as u32, entries.iter().find(|(x, _, _)| *x as usize == e).map(|(_, t, _)| t)))).into_iter();
                     if let Some(first) = made.next() {
                         jobs[ji] = first;
@@ -6162,12 +6168,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                 } else {
                     let Some(t) = image_t(&bound, img) else { return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)) };
+                    // A sampler the device reads: its border is unknown, so a DST_SEL 2 (`SQ_SEL_N_BC_1`, 1 except a border texel) cannot be proven (covdesc2t2; the draw's `border_for`).
+                    if super::images::has_n_bc_1(&t) {
+                        return Err(Why::at(super::images::name::TEXTURE_DST_SEL_N_BC_1_BORDER, at.packet));
+                    }
                     jobs[ji] = Job::sampler_mapped(words, row as u32, binding, Some(&t));
                 }
             }
             for (ji, res) in gpu_bind_jobs.iter().copied() {
                 let imgs: Vec<usize> = plan.inst_res.values().filter(|(_, smp)| *smp == Some(res)).map(|(img, _)| *img).collect();
                 let t = super::resolve::sampler_view(imgs, |img| image_t(&bound, img)).map_err(|n| Why::at(n, at.packet))?;
+                if t.as_ref().is_some_and(super::images::has_n_bc_1) {
+                    return Err(Why::at(super::images::name::TEXTURE_DST_SEL_N_BC_1_BORDER, at.packet));
+                }
                 let (words, binding, out) = (jobs[ji].words.clone(), jobs[ji].expect, jobs[ji].out);
                 jobs[ji] = Job::sampler_mapped(words, out, binding, t.as_ref());
             }
@@ -6870,7 +6883,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         for b in &bound {
             if let Bound::Image { res, written: true, words, surface, .. } = b {
-                let (level, layers) = (Tsharp::decode(words).base_level, super::images::texture_layers(words));
+                let (level, layers) = (super::images::view_base_level(&Tsharp::decode(words)), super::images::texture_layers(words));
                 // The level and layers are recorded as touched; the texels the stores are proven to overwrite (`storeproof.rs`,
                 // for a direct launch of whole groups) are the ones the write proves.
                 cx.images.mark_written_cover(surface.base, level, level, layers, super::images::Must::Nothing);
@@ -7047,7 +7060,7 @@ fn publish_dispatch_writes(
                 }
             }
             Bound::Image { surface, words, written: true, .. } if surface.view != vk::ImageView::null() => {
-                let mip = Tsharp::decode(words).base_level;
+                let mip = super::images::view_base_level(&Tsharp::decode(words));
                 stores.push((*surface, mip, super::images::texture_layers(words)));
             }
             Bound::Mips { words, levels, surfaces, .. } => {
@@ -7240,7 +7253,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w) => {
                     let t = Tsharp::decode(&w);
-                    cx.images.refused_write_levels(t.base, t.base_level, t.last_level, super::images::texture_layers(&w));
+                    cx.images.refused_write_levels(t.base, super::images::view_range(&t).0, super::images::view_range(&t).1, super::images::texture_layers(&w));
                     cx.images.unrun_texture_write(&w);
                     cx.unrun.taint_image(t.base, super::issue::taint::ALL);
                     match super::images::texture_write_bytes(&w) {
@@ -7998,7 +8011,8 @@ fn take_image(
         v
     };
     // The levels and layers the dispatch reads of the image (a storage view is its base level only): what a refused writer is matched against.
-    let (lo, hi) = if written { (t.base_level, t.base_level) } else { uses.reach.levels(t.base_level, super::images::view_last_level(&t), t.min_lod) };
+    let view_levels = super::images::view_range(&t);
+    let (lo, hi) = if written { (view_levels.0, view_levels.0) } else { uses.reach.levels(view_levels.0, view_levels.1, t.min_lod) };
     let (first_layer, layer_count) = super::images::texture_layers(w);
     let view = super::issue::seam::Span { base: t.base, lo, hi, first: first_layer, count: layer_count };
     if bytes.is_some_and(|r| unrun.covers_memory(r)) {

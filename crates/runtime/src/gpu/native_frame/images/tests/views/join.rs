@@ -81,10 +81,10 @@ fn a_storage_view_is_the_identity_mapping_on_one_level() {
         assert_eq!(store.texture(&mut rig.io(&mut sink), &t_sharp(A, 3, 1, 2, SWAPPED_DST), true).unwrap().view, store.active.surfaces[&A].views.iter().find(|(k, _)| k.purpose == Purpose::Storage && k.levels == (1, 1)).map(|(_, v)| *v).unwrap());
     }
     assert_eq!(store.active.surfaces[&A].views.len(), before);
-    // The T#'s selects are still checked: a DST_SEL the decode does not map is refused by name for a store too (no view made).
-    let bad = t_sharp(A, 3, 0, 2, 3 | (4 << 3) | (6 << 6) | (7 << 9));
-    assert_eq!(store.texture(&mut rig.io(&mut sink), &bad, true), Err(crate::gpu::native_frame::images::name::TEXTURE_DST_SEL));
-    assert_eq!(store.active.surfaces[&A].views.len(), before);
+    // DST_SEL 3 (SQ_SEL_RESERVED_1) is ONE (covdesc2t2): a store reads the identity mapping whatever the selects say, so it makes no new view.
+    let reserved = t_sharp(A, 3, 0, 2, 3 | (4 << 3) | (6 << 6) | (7 << 9));
+    assert!(store.texture(&mut rig.io(&mut sink), &reserved, true).is_ok());
+    assert_eq!(store.active.surfaces[&A].views.len(), before, "the level-0 storage view of the same image is reused");
     rig.flush(&mut store);
 }
 
@@ -667,5 +667,48 @@ fn a_force_degamma_use_reads_the_image_through_its_srgb_twin() {
     assert_eq!((store.srgb_views.srgb_remade, store.active.surfaces[&C].image), (1, p2.image));
     assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t2, false, sample).unwrap().view, p2.view);
     assert_eq!(store.active.surfaces[&C].views.len(), 1);
+    rig.flush(&mut store);
+}
+
+/// covdesc2t2 R3 (COVDESC-0003, 0004, 0046): an unbound resource is bound as its 1x1 zero stand-in image (made by a zero clear, never from the save): its view carries
+/// the selects of the constant 0, so every read is 0,0,0,0; a store to it lands in a scratch image of its own (the console drops it), which no read may see; a normal
+/// T# of the same shape is untouched.
+#[test]
+fn an_unbound_resource_reads_zero_from_its_stand_in_and_a_store_to_it_lands_in_the_scratch() {
+    let what = "an_unbound_resource_reads_zero_from_its_stand_in_and_a_store_to_it_lands_in_the_scratch";
+    let Some(mut rig) = rig(what) else { return };
+    if !rgba8_usable(what) {
+        return;
+    }
+    let mut store = NativeImages::new();
+    let mut sink = Sink;
+    let read_t = unbound_words(9, 1, false);
+    let scratch_t = unbound_words(9, 1, true);
+    let sample = ImageUses { sample: true, ..Default::default() };
+    let stored = ImageUses { store: true, ..Default::default() };
+    let first = store.texture_used(&mut rig.io(&mut sink), &read_t, false, sample).unwrap_or_else(|e| panic!("sampled stand-in: {e}"));
+    assert!(is_unbound_base(first.base) && !is_unbound_scratch(first.base));
+    assert_eq!(first.format, vk::Format::R8G8B8A8_UNORM);
+    let key = *store.active.surfaces[&first.base].views.iter().find(|(_, v)| **v == first.view).map(|(k, _)| k).expect("the stand-in's key");
+    assert_eq!(key.comps, [vk::ComponentSwizzle::ZERO.as_raw(); 4], "every select is the constant 0");
+    // The same stand-in again: one image, one view.
+    next_command(&mut store);
+    let again = store.texture_used(&mut rig.io(&mut sink), &read_t, false, sample).unwrap();
+    assert_eq!((again.image, again.view), (first.image, first.view));
+    assert_eq!(store.active.surfaces[&first.base].views.len(), 1);
+    // A store lands in the scratch image, another image; a load beside the store is refused by name, and a read of the scratch alone too.
+    next_command(&mut store);
+    let wrote = store.texture_used(&mut rig.io(&mut sink), &scratch_t, true, stored).unwrap_or_else(|e| panic!("scratch: {e}"));
+    assert!(is_unbound_scratch(wrote.base));
+    assert_ne!(wrote.image, first.image, "a store never reaches the image a read sees");
+    next_command(&mut store);
+    let loads = ImageUses { store: true, fetch: true, ..Default::default() };
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &scratch_t, true, loads), Err(crate::gpu::native_frame::images::name::TEXTURE_UNBOUND_STORAGE_READ));
+    // Must change nothing: a bound T# of the same shape is a normal image of its own, with the T#'s own selects.
+    next_command(&mut store);
+    let normal = t_sharp(A, 3, 0, 2, SWAPPED_DST);
+    let held = store.texture_used(&mut rig.io(&mut sink), &normal, false, sample).unwrap_or_else(|e| panic!("bound: {e}"));
+    assert!(!is_unbound_base(held.base));
+    assert_ne!(store.active.surfaces[&A].views.keys().next().unwrap().comps, [vk::ComponentSwizzle::ZERO.as_raw(); 4]);
     rig.flush(&mut store);
 }

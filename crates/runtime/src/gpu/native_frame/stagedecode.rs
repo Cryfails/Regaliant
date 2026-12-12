@@ -1189,6 +1189,29 @@ pub struct Refuse {
 
 /// The refusal of a T# whose TYPE field no image instruction defines: 0 is a buffer (V#) and 1 to 7 are reserved
 /// (RDNA 2 ISA, Table 45, image resource TYPE), each named by its value.
+/// The words an image resource is bound by (covdesc2t2 R3, R4): the T#'s own, or, for an unbound resource (FORMAT INVALID or in no AMD table: `images::is_unbound`),
+/// the T# of its 1x1 zero stand-in image of the dimension the code's MIMG instructions name (`images::unbound_words`; the lowest DIM when the code names several),
+/// so that every reader of the words (spec, class, byte ranges, view) sees one ordinary T#. RDNA2 ISA: "A resource set to all zeros acts as an unbound texture
+/// or buffer (return 0,0,0,0)" and a store to it is dropped (the stand-in a store lands in is never read). The forms the stand-in does not model keep their words and
+/// so their refusal by name: an atomic (no integer stand-in), a depth comparison (a colour image has no compare read), a multisampled dimension and a resource no
+/// MIMG instruction names a dimension of. Cost: one shift and a range test per image resource at preparation; nothing else for a bound T#.
+pub(super) fn bound_image_words(w: [u32; 8], facts: Option<&translate::MimgFacts>, written: bool) -> [u32; 8] {
+    if !super::images::is_unbound(&w) {
+        return w;
+    }
+    let Some(f) = facts.filter(|f| f.atomic.is_none() && !f.compared) else { return w };
+    let (ty, depth) = match f.dims.iter().next() {
+        Some(0) => (8, 1),
+        Some(1) => (9, 1),
+        Some(2) => (10, 1),
+        Some(3) => (11, 6),
+        Some(4) => (12, 1),
+        Some(5) => (13, 1),
+        _ => return w,
+    };
+    super::images::unbound_words(ty, depth, written)
+}
+
 fn image_type_name(ty: u32) -> &'static str {
     const NAMES: [&str; 8] = [
         "image_type_unknown:0_buffer", "image_type_unknown:1_reserved", "image_type_unknown:2_reserved", "image_type_unknown:3_reserved",
@@ -3392,7 +3415,8 @@ impl<C: Census> NativeStages<C> {
                     }
                     ResKind::Global => unreachable!("global resolved above"),
                     ResKind::Image => {
-                        let t = Tsharp::decode(&w);
+                        let facts = planned.images.iter().find(|(res, _)| *res == i).map(|(_, facts)| facts);
+                        let t = Tsharp::decode(&bound_image_words(w, facts, res.written));
                         let dim = ImageDim::from_type(t.ty, t.depth).ok_or(failed(image_type_name(t.ty)))?;
                         if OBSERVE {
                             if let Some((_, facts)) = planned.images.iter().find(|(res, _)| *res == i).filter(|(_, facts)| !facts.dims.is_empty()) {
@@ -6399,6 +6423,43 @@ mod r8_tests {
         }
         for ty in 8..16u32 {
             assert!(ImageDim::from_type(ty, 1).is_some(), "{ty}");
+        }
+    }
+
+    /// covdesc2t2 R3 (COVDESC-0003, 0004, 0046): an unbound T# (FORMAT INVALID or in no AMD table, an all-zero T# included) is bound as the zero stand-in of the dimension
+    /// the code's MIMG DIM names, the spec of which the code accepts; a bound T# is its own words; the forms the stand-in does not model keep the words (and their refusal).
+    #[test]
+    fn covdesc2t2_an_unbound_t_sharp_is_the_zero_stand_in_of_the_dimension_the_code_names() {
+        let facts = |dims: &[u8]| translate::MimgFacts { dims: dims.iter().copied().collect(), ..Default::default() };
+        let bound = [0x0010_0000u32, 56 << 20, 15 | (1 << 31), 9 << 28, 0, 0, 0, 0];
+        for (dim, ty, depth, want) in [(0u8, 8u32, 1u32, ImageDim::D1), (1, 9, 1, ImageDim::D2), (2, 10, 1, ImageDim::D3), (3, 11, 6, ImageDim::Cube),
+                                        (4, 12, 1, ImageDim::D1Array), (5, 13, 1, ImageDim::D2Array)] {
+            for unbound in [[0u32; 8], [0x0010_0000, 0, 15 | (1 << 31), 0, 0, 0, 0, 0], [0x0010_0000, 200 << 20, 15, (9 << 28) | 0x1234, 3, 0, 0, 0]] {
+                let f = facts(&[dim]);
+                for written in [false, true] {
+                    let got = bound_image_words(unbound, Some(&f), written);
+                    assert_eq!(got, super::super::images::unbound_words(ty, depth, written), "dim {dim}");
+                    let t = Tsharp::decode(&got);
+                    let mut shape = ImageDim::from_type(t.ty, t.depth).unwrap();
+                    assert_eq!(shape, want);
+                    assert!(dim_agrees(&mut shape, &f), "the code accepts the spec of dim {dim}");
+                    assert_eq!(compute::image_spec(&t), Ok(ResSpec::Image { dim: want, class: NumClass::Float, depth: false }));
+                }
+            }
+        }
+        // The lowest DIM names it when the code names several (a 2D T# is read as plain and as array alike).
+        assert_eq!(Tsharp::decode(&bound_image_words([0; 8], Some(&facts(&[5, 1])), false)).ty, 9);
+        // Must change nothing: a bound T# is its own words, with and without facts, written or not.
+        for f in [None, Some(facts(&[1])), Some(facts(&[]))] {
+            for written in [false, true] {
+                assert_eq!(bound_image_words(bound, f.as_ref(), written), bound);
+            }
+        }
+        // The forms the stand-in does not model keep the unbound words, so the T#'s refusal by name: an atomic, a depth comparison, a multisampled dimension, no dimension named.
+        let atomic = translate::MimgFacts { atomic: Some(NumClass::Uint), ..facts(&[1]) };
+        let compared = translate::MimgFacts { compared: true, ..facts(&[1]) };
+        for f in [Some(&atomic), Some(&compared), Some(&facts(&[6])), Some(&facts(&[7])), Some(&facts(&[])), None] {
+            assert_eq!(bound_image_words([0; 8], f, false), [0; 8]);
         }
     }
 

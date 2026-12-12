@@ -285,11 +285,16 @@ static SAMPLER_ANISOTROPY: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// The extension names (ash has the feature and create-info types of both, and no loader module: they add no commands).
 const MIN_LOD_EXT: &CStr = c"VK_EXT_image_view_min_lod";
 const NON_SEAMLESS_EXT: &CStr = c"VK_EXT_non_seamless_cube_map";
+/// `VK_EXT_image_sliced_view_of_3d` (ash has the feature and create-info types and no loader module: it adds no commands).
+const SLICED_VIEW_EXT: &CStr = c"VK_EXT_image_sliced_view_of_3d";
 /// The device offers image format lists (`VkImageFormatListCreateInfo`): core in Vulkan 1.2 (`VK_KHR_image_format_list` promoted), so
 /// the device's reported version decides. The list names the formats a `MUTABLE_FORMAT` image may be viewed as (`images/create.rs`).
 static IMAGE_FORMAT_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_image_view_min_lod` with its `minLod` feature enabled (the T# MIN_LOD field of a sampled view).
 static IMAGE_VIEW_MIN_LOD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device has `VK_EXT_image_sliced_view_of_3d` with its `imageSlicedViewOf3D` feature enabled (a storage view of a window of the slices of a 3D image: the
+/// T# UAV window, covdesc2t2).
+static IMAGE_SLICED_VIEW_OF_3D: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_non_seamless_cube_map` with its `nonSeamlessCubeMap` feature enabled (the S# DISABLE_CUBE_WRAP bit).
 static NON_SEAMLESS_CUBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_border_color_swizzle` with its `borderColorSwizzle` feature enabled (and the `VK_EXT_custom_border_color` it
@@ -360,6 +365,27 @@ pub fn image_format_list() -> bool {
 /// Whether a sampled image view may carry a minimum LOD (`VkImageViewMinLodCreateInfoEXT`, feature `minLod` enabled).
 pub fn image_view_min_lod() -> bool {
     IMAGE_VIEW_MIN_LOD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a storage view of a 3D image may be a window of its slices (`VkImageViewSlicedCreateInfoEXT`, feature `imageSlicedViewOf3D` enabled).
+pub fn image_sliced_view_of_3d() -> bool {
+    #[cfg(test)]
+    if let Some(offered) = MADE_UP_SLICED_VIEW.with(|m| m.get()) {
+        return offered;
+    }
+    IMAGE_SLICED_VIEW_OF_3D.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A made-up device report for the test of this thread: whether the device offers sliced views of 3D images (None: the process's own answer).
+    static MADE_UP_SLICED_VIEW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A made-up answer of `image_sliced_view_of_3d` for the rest of this thread's test (None: the process's own).
+#[cfg(test)]
+pub fn made_up_sliced_view_of_3d(offered: Option<bool>) {
+    MADE_UP_SLICED_VIEW.with(|m| m.set(offered));
 }
 
 /// The attachment-location commands of `VK_KHR_dynamic_rendering_local_read`, when the device has them.
@@ -482,6 +508,7 @@ struct CreateChain<'a> {
     interlock: Option<&'a mut vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>>,
     fault: Option<&'a mut vk::PhysicalDeviceFaultFeaturesEXT<'static>>,
     min_lod: Option<&'a mut vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static>>,
+    sliced_view: Option<&'a mut vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT<'static>>,
     local_read: Option<&'a mut vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>>,
     nonseamless: Option<&'a mut vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static>>,
     bc_swizzle: Option<&'a mut vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>>,
@@ -522,6 +549,9 @@ fn link_create_chain<'a>(mut dci: vk::DeviceCreateInfo<'a>, c: CreateChain<'a>) 
         dci = dci.push_next(x);
     }
     if let Some(x) = c.min_lod {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.sliced_view {
         dci = dci.push_next(x);
     }
     if let Some(x) = c.local_read {
@@ -673,6 +703,7 @@ unsafe fn device_digest(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
             vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR<'static> => shader_subgroup_uniform_control_flow,
             vk::PhysicalDeviceFaultFeaturesEXT<'static> => device_fault_vendor_binary,
             vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static> => min_lod,
+            vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT<'static> => image_sliced_view_of3_d,
             vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static> => dynamic_rendering_local_read,
             vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static> => non_seamless_cube_map,
             vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static> => border_color_swizzle_from_image,
@@ -1033,6 +1064,23 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             instance.get_physical_device_features2(pdev, &mut f2);
             (has(MIN_LOD_EXT) && ml.min_lod != 0, has(NON_SEAMLESS_EXT) && ns.non_seamless_cube_map != 0)
         };
+        // A window of the slices of a 3D image as a storage view (the T# UAV window, covdesc2t2): where the card offers the extension and its
+        // `imageSlicedViewOf3D` feature; a window that does not start at slice 0 is a named stop without it (`images::volume_uav_refusal`).
+        let has_sliced_view = {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has = exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == SLICED_VIEW_EXT);
+            let mut sv = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
+            if has {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut sv);
+                instance.get_physical_device_features2(pdev, &mut f2);
+            }
+            has && sv.image_sliced_view_of3_d != 0
+        };
+        let mut sliced_view_f = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default().image_sliced_view_of3_d(true);
+        if has_sliced_view {
+            dexts.push(SLICED_VIEW_EXT.as_ptr());
+        }
+        IMAGE_SLICED_VIEW_OF_3D.store(has_sliced_view, std::sync::atomic::Ordering::Relaxed);
         // Border colour swizzle (a sampler's opaque black border under an image view whose components are not the identity): where the
         // card offers the extension (with the custom border colour extension it requires) and the `borderColorSwizzle` feature.
         let (has_bc_swizzle, bc_from_image) = {
@@ -1529,6 +1577,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
                 interlock: pixel_interlock.then_some(&mut interlock_f),
                 fault: has_fault.then_some(&mut fault_f),
                 min_lod: has_min_lod.then_some(&mut min_lod_f),
+                sliced_view: has_sliced_view.then_some(&mut sliced_view_f),
                 local_read: has_local_read.then_some(&mut local_read_f),
                 nonseamless: has_nonseamless.then_some(&mut nonseamless_f),
                 bc_swizzle: has_bc_swizzle.then_some(&mut bc_swizzle_f),

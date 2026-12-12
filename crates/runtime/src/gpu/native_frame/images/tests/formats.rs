@@ -200,6 +200,8 @@ fn every_t_format_id_maps_to_the_format_its_name_says() {
     let (mut mapped, mut refused, mut undefined) = (0, 0, 0);
     for id in 0..=511u16 {
         let got = format_table::base_format(id);
+        // covdesc2t2: the ids an AMD table defines are exactly Mesa's; an id outside them (or INVALID) is an unbound resource.
+        assert_eq!(super::super::tsharp::format_defined(id), mesa.contains_key(&id), "defined T# FORMAT {id}");
         let want = mesa.get(&id).and_then(|n| expected_of_gfx10_name(n));
         assert_eq!(got, want, "T# FORMAT {id} ({:?})", mesa.get(&id));
         assert_eq!(got, oracle::vk_format(id), "old T# encoding {id}");

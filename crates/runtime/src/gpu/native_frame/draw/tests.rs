@@ -159,6 +159,10 @@ impl DrawDevice for FakeDev {
         }
         Ok(true)
     }
+    fn resolve_second_phase(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::super::resolve::Stamp, at: &At, ring: u64, runs: &super::super::issue::arena::DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        self.log.borrow_mut().push("resolve_second_phase".to_string());
+        self.resolve_loads(cb, jobs, stamp, at, ring, runs, uses)
+    }
     fn reserve(&mut self, dwords: usize, _align: u64) -> Result<BufRef, &'static str> {
         self.log.borrow_mut().push(format!("reserve {dwords}"));
         self.uploads.borrow_mut().push(Vec::new());
@@ -4884,8 +4888,8 @@ fn a_line_loop_draws_its_indices_and_the_first_again_in_every_draw_form() {
     assert!(log.iter().any(|l| l.starts_with("job Args form=0 count=1") && l.contains(" close_index=0x0 width 0")), "{log:#?}");
     assert!(log.iter().any(|l| l.starts_with("draw_indirect cb1 700")), "{log:#?}");
     assert!(log.iter().any(|l| l.starts_with("draw_indexed_indirect cb1 700")), "{log:#?}");
-    // The restart on an indirect indexed line loop is the one named stop (`line_loop_indirect_with_restart`); the same registers on a draw that is
-    // not indexed restart nothing.
+    // The restart on an indirect indexed line loop: no closing job; the scanning index form over the record's range (a first phase with the draw's other
+    // jobs, a second phase as a batch of its own), each segment closed inside the rewritten range, the draw bound to the 32-bit indices the device made.
     let mut r = indexed_rig();
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
     let mut regs = index_regs(1);
@@ -4893,7 +4897,34 @@ fn a_line_loop_draws_its_indices_and_the_first_again_in_every_draw_form() {
     set(&mut regs, 0x28A08, 8);
     set(&mut regs, 0x28A94, 1);
     set(&mut regs, 0x2840C, u32::MAX);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::LINE_LOOP_INDIRECT_RESTART));
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(!log.iter().any(|l| l.contains(" close_index=")), "{log:#?}");
+    let count_flag = rdna::kernels::ARGS_SCAN_COUNT;
+    let write_flag = rdna::kernels::ARGS_SCAN_WRITE;
+    let flags_of = |l: &String| -> u32 { l.split("flags=").nth(1).and_then(|t| t.split(' ').next()).and_then(|t| t.parse().ok()).unwrap_or(0) };
+    let scans: Vec<u32> = log.iter().filter(|l| l.starts_with("job Args form=5")).map(flags_of).collect();
+    assert!(scans.iter().any(|f| f & count_flag != 0) && scans.iter().any(|f| f & write_flag != 0), "{log:#?}");
+    assert!(scans.iter().all(|f| f & rdna::kernels::ARGS_SCAN_RECORDS != 0 && f & rdna::kernels::ARGS_INDEX_WALK_LOOP != 0 && f & rdna::kernels::ARGS_INDEX_RESTART != 0), "{log:#?}");
+    let second = log.iter().position(|l| l == "resolve_second_phase").unwrap_or_else(|| panic!("second phase in {log:#?}"));
+    assert!(log[..second].iter().any(|l| l.starts_with("job Args form=1 count=1")), "the record copy is in the first batch: {log:#?}");
+    assert!(log[second..].iter().all(|l| !l.starts_with("job Args form=1")) && log[second..].iter().any(|l| l.starts_with("job Args form=5")), "{log:#?}");
+    assert_eq!(count(&log, "draw_indexed_indirect"), 1, "one indirect draw over the rewritten range: {log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("bind_index cb1") && l.contains("UINT32")), "{log:#?}");
+    // The restart on a draw that is not indexed restarts nothing: the strip and its closing line records, no scan.
+    let mut r = indexed_rig();
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 0]);
+    let mut regs = regs_with(0x10d0980000);
+    regs.set(Space::Uc, 0x242, 18);
+    set(&mut regs, 0x28A08, 8);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, u32::MAX);
+    assert_eq!(r.array_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("job Args form=0 count=1") && l.contains(" close_index=0x0 width 0")), "{log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("job Args form=5") || l == "resolve_second_phase"), "{log:#?}");
     // Must change nothing: a strip (not a loop) draws no closing records.
     let mut r = indexed_rig();
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
@@ -8885,7 +8916,8 @@ fn a_rect_list_with_the_restart_on_draws_its_complete_rectangles_through_the_wal
         assert_eq!(count(&log, "job Args"), 0, "type {ty}: {log:#?}");
         assert!(log.contains(&"draw_indexed cb1 6".to_string()), "type {ty}: {log:#?}");
     }
-    // An indirect indexed packet with the restart on is the one named stop (the records' places are the game's, the compaction would move them).
+    // An indirect indexed packet with the restart on: the scanning index form over the records (each record's complete rectangles, a restart ending the
+    // rectangle it is in), the geometry stage as for a direct draw, one indirect draw over the rewritten range.
     let mut regs = index_regs(0);
     regs.set(Space::Uc, 0x242, 17);
     set(&mut regs, 0x28A6C, 4);
@@ -8895,7 +8927,23 @@ fn a_rect_list_with_the_restart_on_draws_its_complete_rectangles_through_the_wal
     script_rect(&mut r);
     r.msaa.set(Some(Capabilities { geometry_shader: true, ..Default::default() }));
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::RECT_LIST_INDIRECT_RESTART));
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("job Args form=5") && l.contains("flags=") && !l.contains("close_index")), "{log:#?}");
+    assert!(log.iter().any(|l| l == "resolve_second_phase"), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("shaders ") && l.contains("geometry")), "{log:#?}");
+    assert_eq!(count(&log, "draw_indexed_indirect"), 1, "{log:#?}");
+    // Must change nothing: the restart off over the same indirect packet is the records as they are, no scan.
+    set(&mut regs, 0x28A94, 0);
+    let mut r = indexed_rig();
+    script_rect(&mut r);
+    r.msaa.set(Some(Capabilities { geometry_shader: true, ..Default::default() }));
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(!log.iter().any(|l| l.starts_with("job Args form=5") || l == "resolve_second_phase"), "{log:#?}");
 }
 
 /// What comes before a rect form: the primitive restart on an indexed draw (made into complete rectangles by the walking index form), a vertex stage that

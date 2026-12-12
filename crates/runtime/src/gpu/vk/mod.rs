@@ -1344,6 +1344,8 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             // The vertex stage's clip and cull distances (`rdna::translate::posexport`, PA_CL_VS_OUT_CNTL).
             .shader_clip_distance(core.shader_clip_distance != 0)
             .shader_cull_distance(core.shader_cull_distance != 0)
+            // The rect geometry stage reads the vertex stage's `PointSize` (the carrier of the layer and viewport index, `native_frame::rectgs`): enabled only where reported.
+            .shader_tessellation_and_geometry_point_size(core.shader_tessellation_and_geometry_point_size != 0)
             // The vertex stage's layer and viewport index outputs declare the MultiViewport capability (`vs_out_offer`): only where reported.
             .multi_viewport(core.multi_viewport != 0)
             .sparse_binding(sparse_buffers || sparse_en.binding)

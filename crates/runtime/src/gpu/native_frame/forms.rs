@@ -430,11 +430,16 @@ pub fn build_rect(vs: &FormSource, params: &RectParams, base: &Arc<GraphicsProgr
     }
     let start = Instant::now();
     // The vertex stage's layer and viewport index (PA_CL_VS_OUT_CNTL USE_VTX_RENDER_TARGET_INDX and USE_VTX_VIEWPORT_INDX): a geometry stage cannot read a
-    // vertex stage's `Layer` or `ViewportIndex` built-in, so the vertex module writes each as a flat varying at a free location and the geometry stage
-    // writes the built-in from it (`rectgs::builtins_to_varyings`, `RectPass`). One extra output of the vertex stage per value, nothing else.
+    // vertex stage's `Layer` or `ViewportIndex` built-in (Vulkan, VUID-Layer-04274: an `Output` in the vertex and geometry stages), so the vertex module
+    // writes each as a flat varying at a free location and the geometry stage writes the built-in from it (`rectgs::builtins_to_varyings`,
+    // `RectPass`); with all 32 locations taken by parameters the two values are packed into the vertex stage's `PointSize`, which a geometry stage
+    // may read where the device offers `shaderTessellationAndGeometryPointSize` (`rectgs::builtins_to_point_size`). A named stop only when neither fits.
     let layout = translate::posexport::Layout::of(vs.tr.spec.vs_out.unwrap_or(0));
-    let wanted = super::rectgs::RectPass::at_free_locations(out.param_mask, layout.layer(), layout.viewport(), params.provoking_last).ok_or(refusal::RECT_VS_OUT)?;
-    let (vertex_module, pass) = if wanted.any() {
+    let point_size = crate::gpu::offer::shader_current().is_some_and(|offer| offer.geometry_point_size());
+    let wanted = super::rectgs::RectPass::choose(out.param_mask, layout.layer(), layout.viewport(), params.provoking_last, point_size).ok_or(refusal::RECT_VS_OUT)?;
+    let (vertex_module, pass) = if wanted.is_packed() {
+        super::rectgs::builtins_to_point_size(&out.spirv, &wanted).map_err(|_| refusal::TRANSLATE)?
+    } else if wanted.any() {
         super::rectgs::builtins_to_varyings(&out.spirv, &wanted).map_err(|_| refusal::TRANSLATE)?
     } else {
         (out.spirv.clone(), wanted)

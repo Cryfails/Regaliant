@@ -233,8 +233,11 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
         admit_attachment_layers(&mut Evaluation::off(), first, count, e.layers)
     };
     let Some(end) = end else { return unproven() };
-    if !load_gate!(AttachmentGate::Identity(e, surface, level), Some(base))
-        || !load_gate!(AttachmentGate::Extent(extent), Some(base))
+    // The surface's extent is asked before it is compared with the image: `identity_matches` compares against `mip_extent`, which never yields a zero
+    // axis (Vulkan "Conventional Images": `max(floor(extent / 2^level), 1)`, covcb2t2m 579668a13), so a zero extent would be named by the identity gate and
+    // the nonzero gate could never be seen to refuse. Both gates refuse by the same hole, so the verdict of a draw is the one it was.
+    if !load_gate!(AttachmentGate::Extent(extent), Some(base))
+        || !load_gate!(AttachmentGate::Identity(e, surface, level), Some(base))
         || !load_gate!(AttachmentGate::Shape(e), Some(base))
         || !load_gate!(AttachmentGate::Aspect(e, surface), Some(base))
     {

@@ -3050,8 +3050,11 @@ pub(in crate::gpu::native_frame) mod tests {
             set(&mut r, 0x28000, 0x10 | bit);
             assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
         }
-        // With a plane bound the clears and the copies refuse by name (the clears by the attachless row; the plane is not tested or written). The copy
-        // parameters (COPY_CENTROID, COPY_SAMPLE) with both copy bits clear name nothing, and DECOMPRESS_ENABLE is HTILE only (`depth_block`): admitted.
+        // With a plane bound the clears refuse by the attachless row (the plane is not tested or written); the copies are the copy draw's (covdbs4c,
+        // `depth_block::copy_of`: the plane a copy bit names is read, so the draw is not attachless) and the copy's own rule names what this draw lacks: it
+        // writes no colour slot (`db_copy_target`), or the plane it names is not the one bound (`db_copy_plane_absent`, the stencil copy of a depth-only
+        // plane). The copy parameters (COPY_CENTROID, COPY_SAMPLE) with both copy bits clear name nothing, and DECOMPRESS_ENABLE is HTILE only
+        // (`depth_block`): admitted.
         set(&mut r, 0x28040, 1);
         for bit in [0x1u32, 0x2, 0x4, 0x8] {
             set(&mut r, 0x28000, 0x10 | bit);
@@ -3064,17 +3067,28 @@ pub(in crate::gpu::native_frame) mod tests {
                 set(&mut r, 0x28800, 0);
                 continue;
             }
-            // The others (the copies, and a stencil clear of a plane with no stencil aspect) by the attachless row.
-            assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL), "DB_RENDER_CONTROL {:#x}", 0x10 | bit);
+            let got = decode(&r, ColorSelect::of(&r, 0));
+            match bit {
+                // A depth copy of the bound depth plane with no colour slot to write.
+                0x4 => assert_eq!(got, Err(refusal::DB_COPY_TARGET), "DB_RENDER_CONTROL {:#x}", 0x10 | bit),
+                // A stencil copy of a plane with no stencil aspect.
+                0x8 => assert_eq!(got, Err(refusal::DB_COPY_PLANE_ABSENT), "DB_RENDER_CONTROL {:#x}", 0x10 | bit),
+                // A stencil clear of a plane with no stencil aspect (bit 1), by the attachless row.
+                _ => assert_eq!(got, Err(refusal::ATTACHLESS_DB_RENDER_CONTROL), "DB_RENDER_CONTROL {:#x}", 0x10 | bit),
+            }
         }
         for word in [0x80u32, 0x100, 0xF00, 0x1000, 0x1F80] {
             set(&mut r, 0x28000, 0x10 | word);
             assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok(), "DB_RENDER_CONTROL {:#x}", 0x10 | word);
-            // With a copy bit beside them the copy refuses.
-            for copy in [0x4u32, 0x8] {
-                set(&mut r, 0x28000, 0x10 | word | copy);
-                assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL), "DB_RENDER_CONTROL {:#x}", 0x10 | word | copy);
-            }
+            // With a copy bit beside them the draw is a copy and the copy's rule refuses it by name (`depth_block::copy_of`, in its order): the stencil copy
+            // of this depth-only plane has no plane; the depth copy reads a sample of the one-sample plane (COPY_CENTROID set, or COPY_SAMPLE 0, else
+            // `db_copy_sample`), then has no colour slot to write.
+            let (centroid, sample) = (word & 0x80 != 0, (word >> 8) & 0xF);
+            set(&mut r, 0x28000, 0x10 | word | 0x4);
+            let want = if centroid || sample == 0 { refusal::DB_COPY_TARGET } else { refusal::DB_COPY_SAMPLE };
+            assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(want), "DB_RENDER_CONTROL {:#x}", 0x10 | word | 0x4);
+            set(&mut r, 0x28000, 0x10 | word | 0x8);
+            assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DB_COPY_PLANE_ABSENT), "DB_RENDER_CONTROL {:#x}", 0x10 | word | 0x8);
         }
         // Must change nothing for a draw with an attachment and a plane bound: the word is read as it was.
         let mut r = all_targets();

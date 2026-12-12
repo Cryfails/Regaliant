@@ -113,7 +113,8 @@ fn bindings_and_backings(watch: impl Watch) {
         resource(ResKind::Buffer, vec![Prov::Unknown; 4], true, None),
         resource(ResKind::ImageTable, vec![Prov::Const(TARGET as u32), Prov::Const(0), Prov::Unknown, Prov::Const(3 << 28)], true, None),
         resource(ResKind::Buffer, words(OTHER, 32, 1 << 23).to_vec(), false, None),
-        resource(ResKind::Buffer, vec![Prov::Const(OTHER as u32), Prov::Const(1 << 31), Prov::Const(64), Prov::Const(3 << 28)], true, None),
+        // (A swizzled V# read as a vector layout is refused as a target; a scalar one is a linear read, ISA 7.2.1, and would own OTHER beside the plain buffer.)
+        resource(ResKind::Buffer, vec![Prov::Const(OTHER as u32), Prov::Const(1 << 31), Prov::Const(64), Prov::Const(3 << 28)], false, None),
         resource(ResKind::Sampler, vec![Prov::Const(0); 4], false, None),
         buffer(TARGET, 0), buffer(TARGET + 32, 8), long.clone(), long, buffer(OTHER, 64),
     ], ..Default::default() };
@@ -313,7 +314,8 @@ fn wifrange_scalar_target_linearity_rejects_a_precheck() {
                         let actual = RecordedBindings::new(&plan).target(&guest, &[], &[], 0, TARGET);
                         assert_eq!(actual, RecordedBindings::new(&plan).target(&strict, &[], &[], 0, TARGET));
                         let valid = ty == 0 && reserved == 0;
-                        let linear = swizzle == 0 && tid == 0;
+                        // (A scalar read ignores the layout bits, ISA 7.2.1: it is linear whatever they say.)
+                        let linear = (swizzle == 0 && tid == 0) || scalar;
                         assert_eq!(actual.is_some(), valid && linear);
                         let checks = &scope.checks[&at];
                         let branch = checks.iter().position(|check| check.rule == Rule::Range(R::TargetLinear));

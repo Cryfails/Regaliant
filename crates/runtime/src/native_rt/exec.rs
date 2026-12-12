@@ -5148,6 +5148,31 @@ fn arm_on() -> bool {
 /// (Counted in looks, 8 in a row, the boot armed windows the title then wrote: 13,243 faults the
 /// host answered in 5 s, run -003339.)
 const ARM_QUIET_FLIPS: u32 = 30;
+
+/// An import's age in flips before the arming may protect its windows, those being made or made
+/// and not yet installed counted as new: protecting a new import's pages lost main's device on
+/// this card (main's TRIED.md, "Write-protecting imported guest pages": at the first load of every
+/// run, imports 60 flips old not), and the held pages keep the same rule. The arming's rounds,
+/// every 16 flips, could protect an import the worker had just made, and the device losses
+/// without a driver event or a fault address came with the arming's return (2026-12-07); each new
+/// import armed at once lost the device the same way 40 s into the boot, imports 1-16 flips old
+/// armed through a whole walk did not (NATIVE-FINDINGS.md 2026-12-12 night).
+const ARM_IMPORT_AGE: u64 = 60;
+
+/// `DS_NATIVE_ARM_YOUNG=1` (A/Bs only): windows over imports younger than `ARM_IMPORT_AGE` flips
+/// armed as before.
+fn arm_young_allowed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ARM_YOUNG").ok().as_deref() == Some("1") || arm_import_test())
+}
+
+/// `DS_NATIVE_ARM_IMPORT_TEST=1` (a test of the cause): each arming round also arms the target
+/// windows of the imports made in the last 16 flips, quiet or not (`=2`: each new import's pages
+/// armed by the import worker as soon as it is made, as main's test that lost its device did).
+fn arm_import_test() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ARM_IMPORT_TEST").ok().as_deref() == Some("1"))
+}
 const ARM_LEVEL_MAX: u8 = 6;
 /// The brake: past this many faults the host answered on armed pages since the last round (16
 /// flips), the title is rewriting memory armed as quiet (the boot and the level loads made ~13,000
@@ -13788,6 +13813,13 @@ struct XStats {
     arm_cut: u64,
     arm_round_max: u64,
     arm_fails: u64,
+    /// Imports younger than `ARM_IMPORT_AGE` flips under an arming run: window-rounds passed over,
+    /// windows armed over them (`arm_young_allowed`) and the youngest one's age plus one (0: none),
+    /// and windows armed over older imports.
+    arm_young_skipped: u64,
+    arm_young_armed: u64,
+    arm_young_min_age: u64,
+    arm_import_old: u64,
     arms_lost: u64,
     disarms: u64,
     arm_brakes: u64,
@@ -17868,6 +17900,22 @@ impl Run {
                 _ => runs.push((win, win + 1)),
             }
         }
+        // (The test of the cause, `arm_import_test`: the target windows of the imports made in the
+        // last 16 flips, quiet or not.)
+        if arm_import_test()
+            && let Some(im) = self.imports.as_ref()
+        {
+            let wsz = 1u64 << sh << 12;
+            for (s, e) in im.made_since(self.flips.saturating_sub(16)) {
+                for win in (s / wsz)..e.div_ceil(wsz) {
+                    let Some(i) = Self::arm_index(win) else { continue };
+                    if l.armed[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0 || !self.arm_targets[crate::engine::owner(win * wsz) as usize] {
+                        continue;
+                    }
+                    runs.push((win, win + 1));
+                }
+            }
+        }
         let (t_arm, budget, arms0) = (Instant::now(), arm_budget(), self.stats.arms);
         for (w0, w1) in runs {
             if !budget.is_zero() && t_arm.elapsed() >= budget {
@@ -17883,12 +17931,37 @@ impl Run {
                 }
                 continue;
             }
-            match crate::hosted::arm(a, n) {
+            // (Not over an import younger than `ARM_IMPORT_AGE` flips, nor one being made or not
+            // yet installed: the run waits for a later round, its windows still quiet. Asked and
+            // armed under the arm lock, which the import worker takes to disarm a range before
+            // importing it, so no import is made over the run in between; the imports' table's
+            // lock is the only one taken under it, and the mapping's check above stays outside,
+            // since a commit disarms under the arm lock.)
+            let arm_guard = crate::hosted::arm_lock();
+            let import_age = self.imports.as_ref().and_then(|im| im.newest_made_over(a, a + n)).map(|m| self.flips.saturating_sub(m));
+            if import_age.is_some_and(|g| g < ARM_IMPORT_AGE) && !arm_young_allowed() {
+                drop(arm_guard);
+                self.stats.arm_young_skipped += w1 - w0;
+                continue;
+            }
+            let armed = crate::hosted::arm(a, n);
+            drop(arm_guard);
+            match armed {
                 Ok(()) => {
                     for win in w0..w1 {
                         self.win_set_armed(win, true);
                     }
                     self.stats.arms += w1 - w0;
+                    match import_age {
+                        Some(g) if g < ARM_IMPORT_AGE => {
+                            self.stats.arm_young_armed += w1 - w0;
+                            if self.stats.arm_young_min_age == 0 || g + 1 < self.stats.arm_young_min_age {
+                                self.stats.arm_young_min_age = g + 1;
+                            }
+                        }
+                        Some(_) => self.stats.arm_import_old += w1 - w0,
+                        None => {}
+                    }
                     // (Looked at once more: a write between the last look and the arming is taken
                     // as a take's would be.)
                     let (p0, p1) = (w0 << sh, w1 << sh);
@@ -19050,7 +19123,7 @@ impl Run {
                 tp[9] += ta.elapsed();
                 if self.flips % 600 == 0 && self.stats.arms > 0 {
                     let armed: u32 = looks().armed.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum();
-                    crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed ({} rounds cut short by the time budget, at most {} windows in a round), {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed (switch-offs and brakes), {} brakes, {} pages found written right after arming; {} labels put back over takes' copies", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_cut, self.stats.arm_round_max, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_brakes, self.stats.arm_late_pages, self.stats.label_overlays);
+                    crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed ({} rounds cut short by the time budget, at most {} windows in a round), {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed (switch-offs and brakes), {} brakes, {} pages found written right after arming; imports younger than {ARM_IMPORT_AGE} flips: {} window-rounds passed over, {} windows armed over them (the youngest {}), {} windows armed over older imports; {} labels put back over takes' copies", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_cut, self.stats.arm_round_max, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_brakes, self.stats.arm_late_pages, self.stats.arm_young_skipped, self.stats.arm_young_armed, match self.stats.arm_young_min_age { 0 => "none".to_string(), v => format!("{} flips old", v - 1) }, self.stats.arm_import_old, self.stats.label_overlays);
                 }
                 self.stats.gath_union += self.gath_flip.len();
                 self.gath_flip = Pages::default();

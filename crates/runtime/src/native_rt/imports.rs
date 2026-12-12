@@ -137,6 +137,13 @@ fn free_one(imp: &HostImporter, FreeJob(b, r, log): FreeJob) {
     }
 }
 
+/// `DS_NATIVE_ARM_IMPORT_TEST=2` (a test of the device losses' cause, never for play): each new
+/// import's pages armed against writes as soon as it is made (exec.rs `ARM_IMPORT_AGE`).
+fn arm_at_import_test() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ARM_IMPORT_TEST").ok().as_deref() == Some("2"))
+}
+
 /// `DS_NATIVE_IMPORT_FREER=0`: imports freed on the executor's thread, as before 2026-12-07 evening.
 fn freer_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -511,6 +518,22 @@ impl Imports {
         (n > 0 && addr + n <= *e).then(|| (b.buffer, addr - s, self.made_at.get(&s).map_or(u64::MAX, |m| m.0)))
     }
 
+    /// The newest making flip of the imports overlapping guest [a, b), None when none does. Those
+    /// the worker is making or has made and the executor has not installed yet (in `LIVE`, not in
+    /// `live`) count as made now (`u64::MAX`), as does one whose making flip is not noted. Asked
+    /// under `hosted::arm_lock` with the arming that follows: the worker takes that lock to
+    /// disarm a range before importing it, so no import can be made over the range in between.
+    pub fn newest_made_over(&self, a: u64, b: u64) -> Option<u64> {
+        // (The imports never overlap: back from the last one starting before `b`.)
+        let all = LIVE.lock();
+        all.range(..b).rev().take_while(|(_, e)| **e > a).map(|(s, _)| if self.live.contains_key(s) { self.made_at.get(s).map_or(u64::MAX, |m| m.0) } else { u64::MAX }).max()
+    }
+
+    /// The live imports made at flip `since` or later, as guest [start, end) (the arming's test).
+    pub fn made_since(&self, since: u64) -> Vec<(u64, u64)> {
+        self.made_at.iter().filter(|(_, m)| m.0 >= since).filter_map(|(&s, _)| self.live.get(&s).map(|(e, _)| (s, *e))).collect()
+    }
+
     /// The drops, frees and imports asked for: `submitted` the executor's mark of its guest point
     /// (`exec::Run::next_mark`; all the work before it is done once the guest thread has passed it),
     /// `passed` the last mark the guest thread passed (`exec::GUEST_M_DONE`), NATIVE-DESIGN.md 10.
@@ -840,6 +863,17 @@ fn worker(imp: HostImporter, base: u64, span: u64, stop: Arc<AtomicBool>) {
                 match made {
                     Ok(b) => {
                         N_MADE.fetch_add(1, Ordering::Relaxed);
+                        // (`DS_NATIVE_ARM_IMPORT_TEST=2`, a test of the device losses' cause: the
+                        // new import's pages armed at once, as main's test that lost its device at
+                        // the first load of every run.)
+                        if arm_at_import_test() {
+                            let r = crate::hosted::arm(g0, g1 - g0);
+                            static T: AtomicU64 = AtomicU64::new(0);
+                            let n = T.fetch_add(1, Ordering::Relaxed);
+                            if n < 8 || n % 2000 == 0 {
+                                crate::warn!("native exec: alone mode: the test (DS_NATIVE_ARM_IMPORT_TEST=2) armed the new import of guest {g0:#x}..{g1:#x} at once ({} so far): {r:?}", n + 1);
+                            }
+                        }
                         N_BYTES.fetch_add(g1 - g0, Ordering::Relaxed);
                         MADE.lock().push(Made { g0, g1, b, seq, at: std::time::Instant::now() });
                     }

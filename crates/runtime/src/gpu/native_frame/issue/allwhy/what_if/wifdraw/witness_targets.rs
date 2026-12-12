@@ -145,7 +145,8 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
             // MIP_LEVEL must be inside the chain (MAX_MIP is 0 here: only level 0); the chain MAX_MIP must fit the 64 texel extent
             // (covcb2t2m R4: floor(log2(64)) + 1 = 7 levels, so 0..=6) with one sample.
             let passed = match address {
-                0x28ee0 => value != 2,
+                // RESOURCE_TYPE 0, 1 and 2 (a volume since covcb2t2r2a, 19ccee6f6) are the image rule's; 3 names no PAL image type.
+                0x28ee0 => value != 3,
                 0x28ec0 => value <= SIDE.ilog2(),
                 // 8_8_8_8 UNORM STD: 8IN16 and 8IN32 permute its byte channels (covcb2t2r); 8IN64 does not.
                 0x28c70 => value <= 2,
@@ -208,7 +209,9 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
     }
 
     regs = color_regs();
-    write(&mut regs, 0x28c70, (10 << 2) | (1 << 28));
+    // DCC_ENABLE (bit 28) names the DCC plane; FAST_CLEAR (13) and COMPRESSION (14) name the CMASK and FMASK planes: a base word is read only for a plane its
+    // flag names (`colorproof::aux_planes`, covcb2m), so all three flags bind all four planes.
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 28) | (1 << 13) | (1 << 14));
     let planes = [0x28c60, 0x28c7c, 0x28c84, 0x28c94];
     let names = ["colour", "cmask", "fmask", "dcc"];
     for (i, address) in planes.into_iter().enumerate() {

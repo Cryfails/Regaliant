@@ -2875,19 +2875,22 @@ fn depthslice_color_already_rebinds_each_changed_range() {
 fn depthslice_an_open_group_cannot_bypass_the_target_view_refusal() {
     use crate::gpu::native_frame::images::name::{TARGET_MIP_CHAIN_PAST_EXTENT, TARGET_MIP_OUTSIDE_CHAIN, TARGET_VIEW};
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
-    let check = |addr, bits, want| {
+    let check_all = |edits: &[(u32, u32)], want| {
         let mut regs = regs_with_depth(0x10d0980000, zctl(1), false);
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
         assert_eq!(r.auto(&regs), Verdict::Done);
         assert!(r.lane.is_open());
-        let saved = targets::ctx(&regs, addr);
-        set(&mut regs, addr, saved | bits);
-        assert_eq!(r.auto(&regs), Verdict::Skip(want), "{addr:#x}, bits {bits:#x}");
+        for &(addr, bits) in edits {
+            let saved = targets::ctx(&regs, addr);
+            set(&mut regs, addr, saved | bits);
+        }
+        assert_eq!(r.auto(&regs), Verdict::Skip(want), "{edits:#x?}");
         r.close();
         let log = r.take();
         assert_eq!((count(&log, "begin "), count(&log, "draw ")), (1, 1), "{log:#?}");
     };
+    let check = |addr, bits, want| check_all(&[(addr, bits)], want);
     // covcb2t2m: a level outside the chain (the chain is one level here) and a chain longer than the 3840 x 2160 extent holds (12 levels,
     // so MAX_MIP / MAXMIP 12..15) keep their own names; the slice and resource fields keep `target_view_unmodeled`.
     for (addr, shift, first, want) in [(0x28008, 26, 1, TARGET_MIP_OUTSIDE_CHAIN), (0x28C6C, 26, 1, TARGET_MIP_OUTSIDE_CHAIN),
@@ -2896,9 +2899,31 @@ fn depthslice_an_open_group_cannot_bypass_the_target_view_refusal() {
             check(addr, value << shift, want);
         }
     }
-    for (addr, bits) in [(0x28008, 1), (0x28C6C, 1), (0x28EE0, 2 << 24)] {
+    for (addr, bits) in [(0x28008, 1), (0x28C6C, 1)] {
         check(addr, bits, TARGET_VIEW);
     }
+    // RESOURCE_TYPE 2 is a volume since covcb2t2r2a (19ccee6f6): the one-slice view is accepted (`a_volume_colour_target_leaves_an_open_group`), a
+    // slice past the volume's depth (SLICE_START 1 of MIP0_DEPTH 0) keeps `target_view_unmodeled`, and RESOURCE_TYPE 3 names no image type.
+    check_all(&[(0x28EE0, 2 << 24), (0x28C6C, 1)], TARGET_VIEW);
+    check(0x28EE0, 3 << 24, crate::gpu::native_frame::targets::refusal::TARGET_RESOURCE_TYPE_UNMODELED);
+}
+
+/// Must change what it did: the volume form of the same target (RESOURCE_TYPE 2, covcb2t2r2a) is a different image view, so the open group
+/// ends and a new pass begins for it; nothing is refused.
+#[test]
+fn a_volume_colour_target_leaves_an_open_group() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = regs_with_depth(0x10d0980000, zctl(1), false);
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(r.lane.is_open());
+    let a3 = targets::ctx(&regs, 0x28EE0);
+    set(&mut regs, 0x28EE0, a3 | (2 << 24));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "begin "), count(&log, "draw ")), (2, 2), "{log:#?}");
 }
 
 #[test]
@@ -3523,9 +3548,11 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
         assert_eq!(state(&r, 1).map(|s| s.topology), Ok(vk::PrimitiveTopology::TRIANGLE_LIST), "type {ty}");
     }
     expect(&|r| { r.set(Space::Uc, 0x242, 20); }, ds::refusal::PRIMITIVE_QUAD);
-    // The transform enables clear are a transform of their own (covpa2v, `pastate::vte_words`); with a window-space vertex format bit and a clear
-    // enable no Vulkan viewport is that: native names it.
-    expect(&|r| set(r, 0x28818, 0x100), ds::refusal::VIEWPORT_TRANSFORM);
+    // The transform enables clear are a transform of their own (covpa2v, `pastate::vte_words`); a window-space vertex format bit (VTX_XY_FMT) is the
+    // vertex form's position transform since covpa2v2 (ddf10eaac, `pastate::pa_form`), whose clip volume is the stage's ClipDistance: the draw state
+    // names what the device lacks (these tests hold no device, so the report offers no ClipDistance; a device that offers it takes the form,
+    // `pastate_tests::covpa2v2_*`).
+    expect(&|r| set(r, 0x28818, 0x100), crate::gpu::native_frame::pastate::form_refusal::DEVICE_CLIP);
     // The dual mode with both types points: the point size is the register's (the rig's size words are zero: a point of no size is named).
     expect(&|r| set(r, 0x28814, 1 << 3), ds::refusal::POINT_SIZE_ZERO);
     // ... and the vertex stage's own size (USE_VTX_POINT_SIZE) is the program's, whatever the size words hold (`the_vertex_stages_own_point_size_...`).
@@ -3542,7 +3569,9 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     assert!(state(&aa, 1).is_ok());
     // The clip volume: the -1..1 clip space, a user clip plane, one Z clip disabled with the clamp off.
     expect(&|r| set(r, 0x28810, 1 << 26), ds::refusal::CLIP_SPACE);
-    expect(&|r| set(r, 0x28810, (1 << 19) | 1), ds::refusal::CLIP_PLANES);
+    // A user clip plane is the vertex form's ClipDistance since covpa2v2 (ddf10eaac): the draw state asks the device for it, and the test's empty report
+    // offers none (a device that offers it takes the draw, `pastate_tests`).
+    expect(&|r| set(r, 0x28810, (1 << 19) | 1), crate::gpu::native_frame::pastate::form_refusal::DEVICE_CLIP);
     // Stream output.
     expect(&|r| set(r, 0x28B94, 1), ds::refusal::STREAMOUT);
     // The edge flag with a polygon mode other than fill (the mode word's front type, bits 5..7: 1 = lines).
@@ -3568,7 +3597,7 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
         for k in 0..6u32 {
             set(r, 0x2843C + 0x18 * 5 + 4 * k, if k == 0 { 0 } else { 0x3F80_0000 });
         }
-    }, ds::refusal::VIEWPORT_SCALE);
+    }, crate::gpu::native_frame::pastate::form_refusal::TRANSFORM_BY_VIEWPORT_INDEX);
 }
 
 #[test]
@@ -3635,7 +3664,9 @@ fn a_viewport_index_draw_sets_sixteen_viewports_and_scissors() {
     assert!(!sb.rasterizer_discard, "the other viewports still draw");
     bad.set(Space::Uc, 0x242, 2);
     set(&mut bad, 0x28A08, 8);
-    assert_eq!(state(&bad, 1).err(), Some(ds::refusal::VIEWPORT_SCALE));
+    // covpa2v2 (ddf10eaac): a zero scale of a line draw is the vertex form's position transform of viewport 0, so on a viewport the stage can pick
+    // (viewport 7) it is the named stop `vertex_transform_by_viewport_index`, not `viewport_scale_unusable`.
+    assert_eq!(state(&bad, 1).err(), Some(crate::gpu::native_frame::pastate::form_refusal::TRANSFORM_BY_VIEWPORT_INDEX));
     // The depth clamp: the viewport's own range for every programmed viewport, or the draw's one user range for all.
     let mut clamp = r.clone();
     set(&mut clamp, 0x28810, (1 << 19) | (3 << 26));
@@ -4264,16 +4295,17 @@ fn a_draw_with_any_effect_is_not_inert() {
         set(&mut regs, 0x28000, 0x60 | bit);
         assert!(!inert(&regs, &[&vs, &ps]), "DB_RENDER_CONTROL {bit:#x}");
     }
-    // A colour channel: the ordinary draw (CB_NORMAL, masks 0xF, col_format 4), and CB modes other than 0 and 1.
+    // A colour channel: the ordinary draw (CB_NORMAL, masks 0xF, col_format 4), and CB modes other than 0, 1, 2, 4, 5 and 6 (CB_DECOMPRESS 4 is the
+    // in-place metadata pass of the eliminate family since covcb2b, 12254777a: RESOLVE 3 and RESERVED 7 stay refused).
     assert!(!inert(&regs_with(0x10d0980000), &[&vs, &ps]));
     let mut regs = decompress_regs();
-    for mode in [3u32, 4, 7] {
+    for mode in [3u32, 7] {
         set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
         assert!(!inert(&regs, &[&vs, &ps]), "CB mode {mode}");
     }
     // CB_ELIMINATE_FAST_CLEAR (2) and CB_DCC_DECOMPRESS (6) rewrite how a surface is stored: the native image holds plain colours, so the draw has
     // nothing to do (the guard for a register clear expanded with other words is `eliminate_words_changed`); with an effect of its own it stays refused.
-    for mode in [2u32, 6] {
+    for mode in [2u32, 4, 6] {
         let mut regs = decompress_regs();
         set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
         assert!(inert(&regs, &[&vs, &ps]), "CB mode {mode}");
@@ -5816,7 +5848,11 @@ fn viewport_reads_the_transform_register_not_the_restart_index() {
     assert!(state(&regs, 1).is_ok());
     set(&mut regs, 0x28818, 0x100);
     set(&mut regs, 0x2840C, 0x3F);
-    assert_eq!(state(&regs, 1).err(), Some(ds::refusal::VIEWPORT_TRANSFORM));
+    // VTX_XY_FMT is the vertex form's window-space position since covpa2v2 (ddf10eaac): the draw asks the device for ClipDistance, which the
+    // test's empty report lacks. The register decides it whatever the reset index holds.
+    assert_eq!(state(&regs, 1).err(), Some(crate::gpu::native_frame::pastate::form_refusal::DEVICE_CLIP));
+    set(&mut regs, 0x2840C, 0);
+    assert_eq!(state(&regs, 1).err(), Some(crate::gpu::native_frame::pastate::form_refusal::DEVICE_CLIP));
 }
 
 #[test]
@@ -5900,9 +5936,11 @@ fn full_and_partial_channel_masks_require_initial_contents() {
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.start = vec![(base, "read_before_write")];
-    // The fullscreen triangle has every channel enabled. LOAD still needs initialized contents.
-    assert_eq!(r.auto(&regs_with(base)), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
-    assert!(r.passes.borrow().is_empty());
+    // The fullscreen triangle has every channel enabled and nothing that keeps an old byte: since fixm6a1 (6c4af6e48, `color_cover`) it overwrites
+    // its whole target, so the pass opens DONT_CARE (Vulkan Render Pass, Load Operations) and names no hole. The partial mask below still LOADs.
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(r.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::DontCare);
+    assert!(r.holes.0.is_empty());
     // Only red written: green keeps the old value, which is read.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -6692,13 +6730,15 @@ fn a_draw_whose_test_can_discard_pixels_overwrites_nothing() {
     assert_eq!(covered.auto(&regs), Verdict::Done);
     assert_eq!(covered.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::Load);
     assert_eq!(proved_covers(&covered, cbase), [((0, 1), super::super::images::Must::Nothing)]);
-    // The same draw under ALWAYS still needs a colour producer.
+    // The same draw under ALWAYS (ZFUNC 7) drops no pixel: since fixm6a1 (6c4af6e48, `color_cover::draw_facts`, every other compare is
+    // `depth_stencil_test`) it overwrites its whole target and opens DONT_CARE, with no colour producer needed.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.start = vec![(cbase, "read_before_write")];
     let mut regs = depth_regs(dbase, false);
     set(&mut regs, 0x28800, zctl(7));
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(r.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::DontCare);
 }
 
 // ---------------------------------------------------------------------------------------------

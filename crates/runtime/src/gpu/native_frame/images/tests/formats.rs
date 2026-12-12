@@ -678,9 +678,11 @@ fn covcb_a_colour_target_needs_the_formats_attachment_feature() {
             let usage = crate::gpu::native_frame::images::createinfo::usage_by_features(features, format, false);
             assert_eq!(usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT), offered, "{format:?} {features:?}");
             assert_eq!(create::color_target_usage_offered(Made::Color, false, usage), offered, "{format:?} {features:?}");
-            // A texture is made with or without the bit; a volume never has it and is no colour target.
+            // A texture is made with or without the bit. A volume made as a colour target is asked for it like any colour target since covcb2t2r2a
+            // (19ccee6f6: a volume colour target is a TYPE_3D image rendered through 2D array views, `Request::target`): the volume flag changes nothing.
             assert!(create::color_target_usage_offered(Made::Texture, false, usage));
-            assert!(create::color_target_usage_offered(Made::Color, true, usage));
+            assert!(create::color_target_usage_offered(Made::Texture, true, usage));
+            assert_eq!(create::color_target_usage_offered(Made::Color, true, usage), offered, "{format:?} {features:?} volume");
         }
     }
     // A depth image is made for DEPTH_STENCIL_ATTACHMENT, not this usage.

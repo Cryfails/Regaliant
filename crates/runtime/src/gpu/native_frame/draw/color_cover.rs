@@ -346,17 +346,22 @@ mod tests {
 
     #[test]
     fn row_02_rop3_copy_passes_each_of_the_fifteen_other_named_ops_fails() {
-        let mut named = 0;
+        // Since covcb2b2 (7a4a57b76) every one of the 256 ROP3 bytes is a Vulkan logic op (no byte is refused): with the pattern the pixel stage's
+        // colour, byte b is the two-operand table c(S, D) = b(S, S, D), the bit at 6 * S + D. The bytes whose table is COPY (c = S: bits 0 and 1 clear,
+        // bits 6 and 7 set, `b & 0xC3 == 0xC0`: 0xCC and fifteen more) are no logic op and overwrite; the other 240 keep the load.
+        let mut copies = 0;
         for rop3 in 0..=0xFFu32 {
-            let Ok(op) = crate::gpu::native_frame::drawstate::logic_op(rop3) else { continue };
-            named += 1;
+            let op = crate::gpu::native_frame::drawstate::logic_op(rop3).unwrap_or_else(|e| panic!("{rop3:#x}: {e}"));
+            let copy = rop3 & 0xC3 == 0xC0;
+            assert_eq!(op.is_none(), copy, "{rop3:#x}");
+            copies += usize::from(copy);
             let mut r = Rig::new(RGBA16F);
             set(&mut r.regs, 0x28808, (rop3 << 16) | (1 << 4));
             r.state.logic_enable = op.is_some();
             r.state.logic_op = op;
-            assert_eq!(r.why(), if rop3 == 0xCC { None } else { Some(name::LOGIC_OP) }, "{rop3:#x}");
+            assert_eq!(r.why(), if copy { None } else { Some(name::LOGIC_OP) }, "{rop3:#x}");
         }
-        assert_eq!(named, 16);
+        assert_eq!(copies, 16);
     }
 
     #[test]

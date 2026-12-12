@@ -545,10 +545,13 @@ fn the_sampler_memo_keeps_the_non_volume_proof_apart() {
     assert_eq!((store.sampler_cache.samplers.len(), store.sampler_cache.sampler_states.len()), (2, 1));
     assert_eq!(store.sampler_inner(&words, false, proof).unwrap(), made);
     assert_eq!(store.sampler_cache.samplers.len(), 2);
-    // The secondary LOD bias: no perf_mod known refuses by name; a perf_mod makes the sampler, another perf_mod another one (its LOD bias differs).
+    // The secondary LOD bias: no perf_mod known takes the perf_mod every driver writes (`DEFAULT_PERF_MOD` 4, rule `sampler_lod_bias_sec_default_perf_mod`,
+    // aeff23bfc "lod_bias_sec default perf_mod") and is that perf_mod's sampler, not a refusal; a perf_mod makes the sampler, another perf_mod another one
+    // (its LOD bias differs).
     let sec: [u32; 4] = [0, 2048 << 12, (2 << 26) | (1 << 22) | (1 << 20) | (16 << 14), 0];
     let k = |k: u8| rres_sampler::SampleUses { perf_mod: Some(k), ..Default::default() };
-    assert_eq!(store.sampler_inner(&sec, false, none), Err("rres_sampler_bits_unmapped:lod_bias_sec"));
+    let unknown = store.sampler_inner(&sec, false, none).unwrap_or_else(|e| panic!("no perf_mod known: {e}"));
+    assert_eq!(store.sampler_inner(&sec, false, k(4)).unwrap(), unknown);
     let full = store.sampler_inner(&sec, false, k(7)).unwrap();
     let half = store.sampler_inner(&sec, false, k(3)).unwrap();
     assert_ne!(full, half);

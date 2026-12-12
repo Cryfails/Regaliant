@@ -114,7 +114,7 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 let bits = tr.to_u(f)?;
                 tr.set_vreg_raw(reg, bits)?;
             }
-            tr.set_vreg_raw(7, words[super::tess::W_REL_PATCH])?;
+            tr.set_vreg_raw(super::tess::DOMAIN_REL_PATCH_VGPR as u32, words[super::tess::W_REL_PATCH])?;
             tr.set_vreg_raw(8, words[super::tess::W_PATCH_ID])?;
             tr.vertex_ids = Some((words[super::tess::W_REL_PATCH], words[super::tess::W_PATCH_ID]));
             let zero_locations: Vec<u32> = tr.spec.out_semantics.iter().filter(|&&(p, _)| p == super::semantic::ZERO_PARAM).filter_map(|&(_, s)| super::semantic::semantic_location(s)).collect();

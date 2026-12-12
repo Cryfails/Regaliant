@@ -44,6 +44,10 @@ pub struct Seeds {
     /// base" and s4 "TF buffer base", the domain wave's s4 "Off-chip LDS base"): [off-chip, factor]. The analysis follows a buffer access whose
     /// SOFFSET is one of them unchanged as an access of the engine's ring (`Plan::rings`).
     pub rings: [Option<u16>; 2],
+    /// A VGPR the stage's front end fills in every lane that runs, with a value in `0..=max` (`(register, max)`). The tessellation evaluation
+    /// stage's v7 is the patch's index in its thread group (AMD RDNA 2 ISA 3.12.2, "Primitive Shader (GS)" VGPR table; the engine's own control stage
+    /// computes it as `PrimitiveId % patches`, `translate::tess`), so it is below the draw's patches per group.
+    pub front_vgpr: Option<(u16, u32)>,
 }
 
 impl Seeds {
@@ -66,7 +70,7 @@ impl Seeds {
                 tid_max[k] = Some(n - 1);
             }
         }
-        Seeds { tid_max, hull_user: None, rings: [None; 2] }
+        Seeds { tid_max, hull_user: None, rings: [None; 2], front_vgpr: None }
     }
 }
 
@@ -590,6 +594,11 @@ impl Lanes {
         // writes give EXEC (`s_bfm_b64 exec_lo, 10, 0`, a mask built from SGPRs). Without a launch there is no piece at all.
         // (A hull pass's v0 and v1 are the front end's patch id and `rel_ids`, not thread ids: it claims none, and the range of the one it
         // knows: `rel_ids` holds the patch's index in its group in bits 7:0 and the control point in 12:8, so it is below 2^13.)
+        if let Some((reg, max)) = seeds.front_vgpr {
+            if l.live(reg) {
+                l.pieces.push(Piece { reg, mask: Set::full(), lo: 0, hi: max, tz: if max == 0 { 32 } else { 0 } });
+            }
+        }
         if seeds.hull_user.is_some() {
             if l.live(1) {
                 l.pieces.push(Piece { reg: 1, mask: Set::full(), lo: 0, hi: 0x1FFF, tz: 0 });
@@ -907,7 +916,14 @@ impl Lanes {
         } else {
             sr.get(i).copied().flatten()
         };
-        range.map(|r| select_range(r, sel))
+        // A zero-extended byte or word select is below 2^8 or 2^16 whatever the source holds (RDNA2 ISA 13.3.7: SRC0_SEL 0..=5 BYTE_0..WORD_1,
+        // SEXT clear: `operand_code_selected` refuses SEXT); a whole dword (6) of an unknown source stays unknown.
+        match range {
+            Some(r) => Some(select_range(r, sel)),
+            None if sel <= 3 => Some((0, 0xFF)),
+            None if sel <= 5 => Some((0, 0xFFFF)),
+            None => None,
+        }
     }
 
     /// v_cmp / v_cmpx: "VCC[n] = EXEC[n] & (test passed for thread[n])"; v_cmpx writes the result to EXEC.
@@ -1602,7 +1618,8 @@ pub(crate) fn relevant_vgprs(code: &[Inst]) -> Option<Vec<bool>> {
                 _ => 0,
             };
             for i in 0..nsrc {
-                let Some(op) = operand_code(ins, i) else { continue };
+                // A selected byte or word of a source reads that source (RDNA2 ISA 13.3.7: SRC0 [39:32], S0 [55] 0 = VGPR; `operand_range` follows it).
+                let Some(op) = operand_code_selected(ins, i).map(|(op, _)| op) else { continue };
                 if op >= OP_VGPR0 && !live[usize::from(op - OP_VGPR0)] {
                     live[usize::from(op - OP_VGPR0)] = true;
                     grew = true;
@@ -1704,11 +1721,19 @@ mod tests {
     /// The proven extent of `global_load_dword v1, v1, s48 offset:12` after `body` (the words that set up v1 and others): the analysis the lane
     /// facts feed. `body` may make the load's address unknown (None) or known (the bytes it reaches).
     fn reach_after(body: &[u32]) -> Option<u32> {
+        reach_seeded(body, None)
+    }
+
+    /// `reach_after` for a program whose launch seeds are `seeds` (None: the plain analysis).
+    fn reach_seeded(body: &[u32], seeds: Option<&Seeds>) -> Option<u32> {
         let mut words = vec![0xf408_0c00, 0xfa00_0008];
         words.extend_from_slice(body);
         words.extend_from_slice(&[0xdc30_800c, 0x0130_0001, 0xbf81_0000]);
         let code = crate::decode_program(&words).unwrap();
-        let plan = crate::analysis::analyze(&code, 2, 0);
+        let plan = match seeds {
+            None => crate::analysis::analyze(&code, 2, 0),
+            Some(s) => crate::analysis::analyze_seeded(&code, 2, 0, false, s),
+        };
         let g: Vec<_> = plan.resources.iter().filter(|r| r.kind == crate::analysis::ResKind::Global && r.dwords.len() == 2).collect();
         assert_eq!(g.len(), 1, "{:?}", plan.resources);
         g[0].proven_extent
@@ -1815,6 +1840,62 @@ mod tests {
         // other (SRC1_SEL 0): the scalar side's range of the constant is read through the SDWA dword, so the product of 48 and the byte of 0 is 0.
         let mul = [tab_op(crate::tables::VOP2, "v_mul_u32_u24") << 25 | 1 << 17 | 2 << 9 | 0xf9, (128 + 48) | 6 << 8 | 6 << 16 | 1 << 23];
         assert_eq!(reach_after(&[set, set2, mul[0], mul[1]]), Some(16));
+    }
+
+    /// Rows covvgt4td-R2 and R3 (RDNA2 ISA 13.3.7 SDWA: SRC0_SEL [18:16], SRC1_SEL [26:24], 0 to 3 BYTE_0 to BYTE_3, 4 WORD_0, 5 WORD_1, 6 DWORD, 7 reserved;
+    /// SEXT [19] and [27] clear: zero-extended): a selected byte or word of a source is followed with the source's value (0 shifted out of a higher byte) and, of a
+    /// source with no fact, is below 2^8 or 2^16; a dword select of an unknown source and a reserved select give no range; a sign-extended select is not followed.
+    /// Cost: one match per SDWA source in the liveness walk and one compare per selected operand, at plan time.
+    #[test]
+    fn every_sdwa_source_select_is_followed_zero_extended() {
+        let set2 = vop1("v_mov_b32", 2, 128);
+        let mov = vop1("v_mov_b32", 1, 0xf9);
+        // v_mov_b32 v1, v2 with SRC0_SEL `sel`, v2 = 0: the select of 0 is 0 in every select, so the load at v1 reaches 16 bytes.
+        for sel in 0..=7u32 {
+            let want = if sel == 7 { None } else { Some(16) };
+            assert_eq!(reach_after(&[set2, mov, 2 | 6 << 8 | sel << 16]), want, "known 0, sel {sel}");
+            assert_eq!(reach_after(&[set2, mov, 2 | 6 << 8 | sel << 16 | 1 << 19]), None, "known 0, sel {sel} with SEXT");
+        }
+        // v2 holds nothing known (no write): a byte is below 2^8, a word below 2^16; a dword and the reserved select give nothing.
+        for sel in 0..=7u32 {
+            let want = match sel {
+                0..=3 => Some(0xFF + 16),
+                4 | 5 => Some(0xFFFF + 16),
+                _ => None,
+            };
+            assert_eq!(reach_after(&[mov, 2 | 6 << 8 | sel << 16]), want, "unknown, sel {sel}");
+            assert_eq!(reach_after(&[mov, 2 | 6 << 8 | sel << 16 | 1 << 19]), None, "unknown, sel {sel} with SEXT");
+        }
+        // A byte above the value: v2 = 5, BYTE_1 is 0, WORD_0 is 5, BYTE_0 is 5.
+        let set5 = vop1("v_mov_b32", 2, 133);
+        assert_eq!(reach_after(&[set5, mov, 2 | 6 << 8 | 1 << 16]), Some(16));
+        assert_eq!(reach_after(&[set5, mov, 2 | 6 << 8 | 4 << 16]), Some(21));
+        assert_eq!(reach_after(&[set5, mov, 2 | 6 << 8]), Some(21));
+        // VOP2 SRC1_SEL: v_mul_u32_u24 v1, 48, v2 with the byte 0 or the word 0 of the unknown v2: 48 * 255 and 48 * 65535 plus the load's 16 bytes.
+        let mul = |sel1: u32| [tab_op(crate::tables::VOP2, "v_mul_u32_u24") << 25 | 1 << 17 | 2 << 9 | 0xf9, (128 + 48) | 6 << 8 | 6 << 16 | 1 << 23 | sel1 << 24];
+        let m = mul(0);
+        assert_eq!(reach_after(&[m[0], m[1]]), Some(48 * 0xFF + 16));
+        let m = mul(4);
+        assert_eq!(reach_after(&[m[0], m[1]]), Some(48 * 0xFFFF + 16));
+        let m = mul(6);
+        assert_eq!(reach_after(&[m[0], m[1]]), None, "a dword of an unknown register");
+    }
+
+    /// Row covvgt4td-R1: a VGPR the stage's front end fills (`Seeds::front_vgpr`, the evaluation stage's v7, the patch's index in its group) is bounded in
+    /// every lane that runs, and no other register is: `v_lshlrev_b32 v1, 4, v7` reaches 254 * 16 + 16 bytes; the same program with no seed, and v8 with the
+    /// seed on v7, reach nothing. Cost: one piece per analysis, at plan time.
+    #[test]
+    fn a_front_vgpr_seed_bounds_its_register_and_no_other() {
+        let shl = |vsrc1: u32| tab_op(crate::tables::VOP2, "v_lshlrev_b32") << 25 | 1 << 17 | (vsrc1 - 256) << 9 | 132;
+        let seeds = |reg: u16, max: u32| Seeds { front_vgpr: Some((reg, max)), ..Default::default() };
+        assert_eq!(reach_seeded(&[shl(256 + 7)], Some(&seeds(7, 254))), Some(254 * 16 + 16));
+        assert_eq!(reach_seeded(&[shl(256 + 7)], Some(&seeds(7, 0))), Some(16));
+        // Must change nothing: no seed, the plain analysis, and the other register.
+        assert_eq!(reach_seeded(&[shl(256 + 7)], Some(&Seeds::default())), None);
+        assert_eq!(reach_after(&[shl(256 + 7)]), None);
+        assert_eq!(reach_seeded(&[shl(256 + 8)], Some(&seeds(7, 254))), None);
+        // A write replaces the seed: v7 = 3 after the front end's value.
+        assert_eq!(reach_seeded(&[vop1("v_mov_b32", 7, 131), shl(256 + 7)], Some(&seeds(7, 254))), Some(3 * 16 + 16));
     }
 
     /// Row proof-0035: the value range of a VALU result is followed only for the listed integer ops (`alu_range`): `v_add_u32` of 0 and 4 is 4

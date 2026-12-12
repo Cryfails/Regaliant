@@ -446,7 +446,9 @@ fn ring_of(st: &State, ins: &Inst) -> Option<u8> {
 /// the ring's base plus SOFFSET plus the VGPR offset plus the instruction's offset (RDNA 2 ISA 8.1.5, Buffer Addressing, linear addressing:
 /// "Final Address = const_base + sgpr_offset + buffer_offset" with `buffer_offset` the VGPR offset plus the instruction offset and a stride of
 /// 0 with no index). Anything else is `RING_ACCESS_UNPROVEN`. The reach is the VGPR offset's proven top, the instruction offset and the bytes moved.
-fn ring_access(st: &State, ins: &Inst, plan: &mut Plan) {
+/// `voffset_range` is the VGPR offset's interval read BEFORE the instruction's own result is written (a load can write over its address register: the
+/// game's domain program loads `buffer_load_dwordx4 v0, v0, ...`, the result registers are written after the address is read).
+fn ring_access(st: &State, ins: &Inst, plan: &mut Plan, voffset_range: Option<(u32, u32)>) {
     let Some(ring) = ring_of(st, ins) else { return };
     let name = ins.base_name().unwrap_or("");
     let (store, dwords) = match name {
@@ -467,7 +469,7 @@ fn ring_access(st: &State, ins: &Inst, plan: &mut Plan) {
         return;
     }
     let bytes = u64::from(dwords) * 4;
-    let voffset = if ins.buf_offen() { st.lm.reg_range(ins.buf_vaddr()) } else { Some((0, 0)) };
+    let voffset = if ins.buf_offen() { voffset_range } else { Some((0, 0)) };
     match voffset {
         Some((_, hi)) => {
             let reach = u64::from(hi) + u64::from(ins.buf_offset()) + bytes;
@@ -1380,6 +1382,7 @@ fn step<const REPLAY: bool>(
     // (it can be written over its address register).
     let extent = if last && ins.enc == Enc::Global { global_access_extent(&st.lm, ins) } else { None };
     let buffer_extent = if last && matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) { buffer_access_extent(st, ins) } else { None };
+    let ring_voffset = if last && matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) && ins.buf_offen() { st.lm.reg_range(ins.buf_vaddr()) } else { None };
     if last && ins.enc == Enc::Mimg && ins.mimg_dim() == 5 {
         let proven = mimg_slice_zero(&st.lm, ins);
         plan.slice_zero.entry(ins.pc).and_modify(|b| *b &= proven).or_insert(proven);
@@ -1782,7 +1785,7 @@ fn step<const REPLAY: bool>(
         }
         Enc::Mubuf | Enc::Mtbuf if ring_of(st, ins).is_some() => {
             if last {
-                ring_access(st, ins, plan);
+                ring_access(st, ins, plan, ring_voffset);
             }
         }
         Enc::Mubuf | Enc::Mtbuf => {

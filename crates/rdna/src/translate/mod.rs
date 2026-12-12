@@ -1622,7 +1622,11 @@ pub fn sgpr_pc_offset(stage: Stage) -> u32 {
 /// resource (`analysis::Plan::rings`). Every other stage has the default seeds (the analysis as it was). Cost: nothing per frame; one match at plan time.
 pub fn stage_seeds(stage: Stage) -> crate::analysis::Seeds {
     match stage {
-        Stage::TessEval => crate::analysis::Seeds { rings: [Some(tess::DOMAIN_OFFCHIP_SGPR), None], ..Default::default() },
+        Stage::TessEval => crate::analysis::Seeds {
+            rings: [Some(tess::DOMAIN_OFFCHIP_SGPR), None],
+            front_vgpr: Some((tess::DOMAIN_REL_PATCH_VGPR, tess::REL_PATCH_MAX)),
+            ..Default::default()
+        },
         Stage::Vertex | Stage::Fragment | Stage::Compute => crate::analysis::Seeds::default(),
     }
 }
@@ -1638,6 +1642,7 @@ pub fn spec_seeds(spec: &Spec) -> crate::analysis::Seeds {
             tid_max: [Some(spec.cs_local_size[0].saturating_sub(1)), None, None],
             hull_user: Some(user.min(255) as u8),
             rings: [Some(tess::HULL_OFFCHIP_SGPR), Some(tess::HULL_FACTOR_SGPR)],
+            front_vgpr: None,
         };
     }
     stage_seeds(spec.stage)

@@ -140,7 +140,7 @@ pub struct LsHsConfig {
 }
 
 pub fn ls_hs_config(word: u32) -> Result<LsHsConfig, &'static str> {
-    let c = LsHsConfig { patches: word & 0xFF, input_cp: word >> 8 & 0x3F, output_cp: word >> 14 & 0x3F };
+    let c = LsHsConfig { patches: word & PATCHES_MAX, input_cp: word >> 8 & 0x3F, output_cp: word >> 14 & 0x3F };
     if c.patches == 0 || c.input_cp == 0 || c.output_cp == 0 || word >> 20 != 0 {
         return Err(LS_HS_UNPROVEN);
     }
@@ -379,6 +379,15 @@ pub const HULL_LS_COMP_SHIFT: u32 = 28;
 /// The SGPR that holds the off-chip LDS base as the domain (NGG GS form) wave starts: AMD RDNA 2 ISA 3.12.2, "Primitive Shader (GS)", SGPR 4 (the
 /// register `SPI_SHADER_PGM_RSRC2_GS.OC_LDS_EN` enables). The hull wave's own are s2 (off-chip) and s4 (factor), `hull_inputs`.
 pub const DOMAIN_OFFCHIP_SGPR: u16 = 4;
+/// The VGPR that holds the patch's index in its thread group as the domain wave starts (the engine's evaluation stage sets v7 from `W_REL_PATCH`,
+/// `translate::mem`; AMD RDNA 2 ISA 3.12.2, "Primitive Shader (GS)": the ES-stage VGPRs, relative patch id). The control stage computes it as
+/// `PrimitiveId % patches` with `patches` from `ls_hs_config` (VGT_LS_HS_CONFIG.NUM_PATCHES, bits 7:0, 0 refused), so it is at most
+/// [`REL_PATCH_MAX`] in every lane that runs.
+pub const DOMAIN_REL_PATCH_VGPR: u16 = 7;
+/// NUM_PATCHES is bits 7:0 of VGT_LS_HS_CONFIG (`gfx103.json`).
+pub const PATCHES_MAX: u32 = 0xFF;
+/// The largest relative patch id: one below the most patches a group holds.
+pub const REL_PATCH_MAX: u32 = PATCHES_MAX - 1;
 /// The hull wave's off-chip LDS base (s2) and tessellation factor buffer base (s4), AMD RDNA 2 ISA 3.12.2, "Front End Shader (LS+HS)".
 pub const HULL_OFFCHIP_SGPR: u16 = 2;
 pub const HULL_FACTOR_SGPR: u16 = 4;
@@ -1310,7 +1319,7 @@ mod tests {
             spec.cs_rsrc2 = if hull { RSRC2_HULL } else { 0 };
             spec
         };
-        let seeds = |n: u8| crate::lanes::Seeds { tid_max: [Some(254), None, None], hull_user: Some(n), rings: [None; 2] };
+        let seeds = |n: u8| crate::lanes::Seeds { tid_max: [Some(254), None, None], hull_user: Some(n), rings: [None; 2], front_vgpr: None };
         // 2 user words of the HS (the game's hs_main has 2): s0 s1, s2 to s7, s8 s9, then the block.
         let user = HULL_PREFIX_DWORDS as u16 + 2 + HULL_BLOCK_DWORDS as u16;
         let plan = crate::analysis::analyze_seeded(&code, user, 0, false, &seeds(2));
@@ -1384,7 +1393,7 @@ mod tests {
             let joined = join_ls_hs(&ls, &[ENDPGM], comp);
             let words = joined.unwrap_or_else(|why| panic!("comp_cnt {comp}: {why}"));
             let code = crate::decode_program(&words).unwrap();
-            let seeds = crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(2), rings: [Some(2), Some(4)] };
+            let seeds = crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(2), rings: [Some(2), Some(4)], front_vgpr: None };
             let plan = crate::analysis::analyze_seeded(&code, user, 0, false, &seeds);
             let mut spec: Spec = super::super::tests::cs_spec([255, 1, 1]);
             spec.stage = Stage::Compute;
@@ -1413,8 +1422,55 @@ mod tests {
         let code = crate::decode_program(&words).unwrap();
         // 4 user words of the HS (s8 to s11: the V#), the hull layout round them.
         let user = HULL_PREFIX_DWORDS as u16 + 4 + HULL_BLOCK_DWORDS as u16;
-        let seeds = crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(4), rings: [Some(2), Some(4)] };
+        let seeds = crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(4), rings: [Some(2), Some(4)], front_vgpr: None };
         crate::analysis::analyze_seeded(&code, user, 0, false, &seeds)
+    }
+
+    /// Row covvgt4td-R1 (the game's domain program, `ds_main`: `v_lshlrev_b32 v0, 4, v7; s_load_dwordx4 s[0:3], s[8:9], 0x30; v_lshl_add_u32 v0, v0, 1, v0`, then three
+    /// `buffer_load_dwordx4 v[11:14], v0, s[0:3], s4 offen` at offsets 0, 16 and 32): v7 is the patch's index in its group, below 255, so the ring reads reach
+    /// `48 * 254 + 32 + 16` bytes and are proven. With the older seeds (no front-end register) the offset is unbounded; for any other stage there is no ring access
+    /// at all. Cost: plan time only.
+    #[test]
+    fn domain_rel_patch_bounds_the_offchip_reads() {
+        use super::super::{stage_seeds, Stage};
+        // The game's destinations: v[11:14], v[7:10] and v[0:3], the last over its own address register v0 (the address is read before the result is written).
+        let load = |offset: u32, vdata: u32| mubuf("buffer_load_dwordx4", 0, vdata, 0, offset, true, false, 4);
+        let mut words = vec![0x3400_0e84, 0xF408_0004, 0xFA00_0030, 0xD746_0000, 0x0401_0300];
+        for (offset, vdata) in [(0, 11), (16, 7), (32, 0)] {
+            words.extend_from_slice(&load(offset, vdata));
+        }
+        words.push(ENDPGM);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze_seeded(&code, 2, 8, false, &stage_seeds(Stage::TessEval));
+        assert_eq!(plan.ring_refusal, None);
+        assert_eq!(plan.rings.len(), 3, "the three loads are ring accesses");
+        assert_eq!((plan.ring_reach, plan.ring_unproven), ([48 * 254 + 32 + 16, 0], [false, false]));
+        assert_eq!(ring_reaches(&plan), Ok([12240, 0]));
+        // Must change nothing: the seeds of before the rule leave the reach unproven, and a stage that is not the evaluation stage has no ring.
+        let old = crate::lanes::Seeds { rings: [Some(DOMAIN_OFFCHIP_SGPR), None], ..Default::default() };
+        let plan = crate::analysis::analyze_seeded(&code, 2, 8, false, &old);
+        assert_eq!((plan.rings.len(), plan.ring_unproven[0]), (3, true));
+        assert_eq!(ring_reaches(&plan), Err(RING_REACH_UNPROVEN));
+        assert_eq!(crate::analysis::analyze_seeded(&code, 2, 8, false, &stage_seeds(Stage::Vertex)).rings.len(), 0);
+        // The seeded register is v7 and no other: the same loads off v8 (the patch id of the draw, a whole u32) stay unproven.
+        let mut other = words.clone();
+        other[0] = 0x3400_0000 | 8 << 9 | 0x84;
+        let code = crate::decode_program(&other).unwrap();
+        let plan = crate::analysis::analyze_seeded(&code, 2, 8, false, &stage_seeds(Stage::TessEval));
+        assert_eq!(ring_reaches(&plan), Err(RING_REACH_UNPROVEN));
+    }
+
+    /// Row covvgt4td-R1: `REL_PATCH_MAX` covers every patch count the config reads: `rel = PrimitiveId % patches` is at most `patches - 1`, and `NUM_PATCHES` is bits 7:0.
+    #[test]
+    fn rel_patch_max_covers_every_patch_count() {
+        for n in 0..=255u32 {
+            let word = n | 1 << 8 | 1 << 14;
+            match ls_hs_config(word) {
+                Err(why) => assert_eq!((n, why), (0, LS_HS_UNPROVEN)),
+                Ok(c) => assert!(c.patches - 1 <= REL_PATCH_MAX && c.patches == n, "{n}"),
+            }
+        }
+        assert_eq!(REL_PATCH_MAX, 254);
     }
 
     /// The engine's rings: an access whose SOFFSET is s2 or s4 as the wave started takes the ring and no V#; every other form is a named refusal.
@@ -1441,13 +1497,13 @@ mod tests {
         };
         let code = crate::decode_program(&[mubuf("buffer_store_dword", 1, 4, 8, 16, true, false, 2)[0], mubuf("buffer_store_dword", 1, 4, 8, 16, true, false, 2)[1], ENDPGM]).unwrap();
         let user = HULL_PREFIX_DWORDS as u16 + 4 + HULL_BLOCK_DWORDS as u16;
-        let seeds = crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(4), rings: [Some(2), Some(4)] };
+        let seeds = crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(4), rings: [Some(2), Some(4)], front_vgpr: None };
         let plan = crate::analysis::analyze_seeded(&code, user, 0, false, &seeds);
         let out = translate(&code, &plan, &spec(user)).expect("a hull pass with a ring store translates");
         let (m, _) = entry(&out.spirv);
         let ptrs = |m: &rspirv::dr::Module| m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == spirv::Op::ConvertUToPtr).count();
         let loads = ptrs(&m);
-        let no_ring = crate::analysis::analyze_seeded(&code, user, 0, false, &crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(4), rings: [None; 2] });
+        let no_ring = crate::analysis::analyze_seeded(&code, user, 0, false, &crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(4), rings: [None; 2], front_vgpr: None });
         assert_eq!(no_ring.rings.len(), 0);
         assert_eq!(no_ring.resources.len(), 1, "without the ring seeds the access is an ordinary V# access");
         assert!(loads > 0);

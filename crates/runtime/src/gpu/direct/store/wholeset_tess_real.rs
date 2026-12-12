@@ -79,7 +79,7 @@ fn covvgt3t_real_tess_programs_translate() {
         spec.cs_local_size = [threads, 1, 1];
         spec.wave64 = true;
         spec.cs_rsrc2 = tess::RSRC2_HULL | (rsrc2 >> 18 & 0x1FF) << 15;
-        let plan = rdna::analysis::analyze_native(&insts, spec.user_sgprs, 0, &rdna::analysis::Seeds { tid_max: [Some(threads - 1), None, None], hull_user: Some(user as u8), rings: [None; 2] });
+        let plan = rdna::analysis::analyze_native(&insts, spec.user_sgprs, 0, &rdna::analysis::Seeds { tid_max: [Some(threads - 1), None, None], hull_user: Some(user as u8), rings: [None; 2], front_vgpr: None });
         let result = translate_for_stage(&insts, &plan, &spec, SgFrame::Exact32, 32, false);
         match &result {
             Ok(out) => {
@@ -108,12 +108,29 @@ fn covvgt4t_real_tess_set_draws_its_triangle() {
     let game = PathBuf::from(std::env::var("DS_R4_GAME").expect("DS_R4_GAME"));
     let (mut domain, mut hulls): (Vec<RawStage>, Vec<RawStage>) = (Vec::new(), Vec::new());
     let (mut programs, mut with_setpc, mut undecoded) = (0u32, 0u32, 0u32);
+    // The store census of the lane-range rules `covvgt4td` adds: programs with an SDWA VOP1/VOP2/VOPC instruction that selects a byte or word of a source
+    // without SEXT (RDNA2 ISA 13.3.7: SRC0_SEL [18:16], SEXT [19], SRC1_SEL [26:24], SEXT [27]; sel 0..=5), and of those the ones with a global, buffer
+    // or typed-buffer access: the most programs whose plans the liveness and the unknown-source select rules can change.
+    let (mut sdwa_select, mut sdwa_select_addr) = (0u32, 0u32);
     bundles(&game, &mut |bytes| {
         let Ok(stages) = read_bundle(bytes) else { return };
         for raw in stages {
             programs += 1;
             match rdna::decode_program(&words(&raw.code)) {
-                Ok(insts) => with_setpc += u32::from(insts.iter().any(|i| i.base_name() == Some("s_setpc_b64"))),
+                Ok(insts) => {
+                    with_setpc += u32::from(insts.iter().any(|i| i.base_name() == Some("s_setpc_b64")));
+                    let selects = insts.iter().any(|i| match i.ext {
+                        rdna::Ext::Sdwa(d) if matches!(i.enc, rdna::Enc::Vop1 | rdna::Enc::Vop2 | rdna::Enc::Vopc) => {
+                            let two = i.enc != rdna::Enc::Vop1;
+                            (rdna::bits(d, 16, 3) <= 5 && rdna::bits(d, 19, 1) == 0) || (two && rdna::bits(d, 24, 3) <= 5 && rdna::bits(d, 27, 1) == 0)
+                        }
+                        _ => false,
+                    });
+                    if selects {
+                        sdwa_select += 1;
+                        sdwa_select_addr += u32::from(insts.iter().any(|i| matches!(i.enc, rdna::Enc::Global | rdna::Enc::Mubuf | rdna::Enc::Mtbuf)));
+                    }
+                }
                 Err(_) => undecoded += 1,
             }
             if raw.object.len() < 0x60 {
@@ -126,6 +143,7 @@ fn covvgt4t_real_tess_set_draws_its_triangle() {
             }
         }
     });
+    println!("COVVGT4TD census: {sdwa_select} sdwa-select programs, {sdwa_select_addr} with an address, of {programs} programs");
     println!("COVVGT4T first-stage scan: {programs} programs, {with_setpc} with s_setpc_b64, {undecoded} not decoded; domain {} hull {}", domain.len(), hulls.len());
     assert_eq!(with_setpc, 0, "the game ships no first-stage program (every first stage ends in s_setpc_b64)");
     assert!(!domain.is_empty() && !hulls.is_empty());
@@ -202,6 +220,11 @@ fn covvgt4t_real_tess_set_draws_its_triangle() {
     spec.addresses = true;
     spec.sgpr_pc = Some(rdna::translate::sgpr_pc_offset(TStage::TessEval));
     let dplan = rdna::analysis::analyze_native(&dinsts, spec.user_sgprs, spec.user_base, &rdna::translate::spec_seeds(&spec));
+    for (pc, a) in &dplan.rings {
+        if let Some(i) = dinsts.iter().find(|i| i.pc == *pc) { println!("COVVGT4TD domain ring access pc {pc}: ring {} store {} dwords {}: {}", a.ring, a.store, a.dwords, rdna::disasm(i)); }
+    }
+    for i in &dinsts { println!("COVVGT4TD domain pass {}", rdna::disasm(i)); }
+    println!("COVVGT4TD domain ring reach {:?} unproven {:?} refusal {:?}", dplan.ring_reach, dplan.ring_unproven, dplan.ring_refusal);
     let tes_out = rdna::translate::translate(&dinsts, &dplan, &spec).expect("the domain program translates as the evaluation stage");
     let tes_sgpr = vec![0u32; rdna::translate::sgpr_data_dwords_bindless(&dplan) as usize + 64];
     for (pc, a) in &hull_plan.rings {

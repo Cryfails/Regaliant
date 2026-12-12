@@ -2385,7 +2385,8 @@ mod tests {
         for resource in 0..4 {
             assert_eq!(pass_bits & (1 << resource) != 0, images::color_target_view(0, 0, 0, resource << 24).is_ok());
         }
-        assert_eq!(pass_bits, 0b1011);
+        // RESOURCE_TYPE 0, 1 and 2 pass (2 is a volume since covcb2t2r2a, 19ccee6f6); 3 names no image type.
+        assert_eq!(pass_bits, 0b0111);
         for check in checks {
             if let Rule::DrawCoverage(rule) = check.rule {
                 let rule = scope.draw_rules.get(rule);

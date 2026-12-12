@@ -151,6 +151,7 @@ fn spec(resources: Vec<ResSpec>, by_address: bool, cs_rsrc2: u32) -> Spec {
         out_semantics: Vec::new(),
         lane_identity: false,
         lane_pad: false,
+        partial_tail: false,
         stencil_dropped: false,
         vertex_input_limit: None,
         float_mode: None,

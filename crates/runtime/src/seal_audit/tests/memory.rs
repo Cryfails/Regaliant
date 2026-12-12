@@ -324,16 +324,16 @@ fn stage_cases(f: &mut Fixtures) {
     }
     f.workgroup_domain();
     // COMPUTE_PGM_RSRC2.LDS_SIZE is nine bits in 128-dword units. Zero
-    // skips the declaration; 1–96 are in the fixed translator limit.
+    // skips the declaration; 1–128 (up to 64 kB, ISA 2.3.1) are in the translator limit.
     for size in 1..512 {
         let mut compute = spec(Stage::Compute);
         compute.cs_rsrc2 = size << 15;
         f.observe(
             "lds_limit",
-            accepted(size <= 96),
+            accepted(size <= 128),
             &Program::new(&[END], compute),
             "LDS_SIZE; TG_SIZE_EN clear and one 64-thread group",
-            size == 96 || size == 97,
+            size == 128 || size == 129,
         );
     }
     for mode in [SampleMode::Single, SampleMode::PerSample] {

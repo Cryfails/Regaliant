@@ -1363,6 +1363,68 @@ mod tests {
         println!("R4 FILES scanned={files} refused_programs={refused}");
     }
 
+    /// Research probe (ignored; `DS_R4_GAME` names the game's folder), covcomp2 census: how many distinct compute programs of the game (its
+    /// files and the executable's own, counted once by code hash) have each kind the second pass of the compute dispatch registers makes a rule
+    /// for. Lines `COVCOMP2 <key> programs=<n>`; the rules (`compute.rs` program_use_refusal, the partial-group lane layout, the ordered-count
+    /// refusal) quote these counts.
+    #[test]
+    #[ignore = "reads the game's files, named by DS_R4_GAME"]
+    fn covcomp2_census_of_compute_program_kinds() {
+        use super::super::compute::ComputeRegs;
+        let game = std::path::PathBuf::from(std::env::var("DS_R4_GAME").expect("DS_R4_GAME"));
+        let mut kinds: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        let mut note = |key: &str, hash: u64| {
+            kinds.entry(key.to_string()).or_default().insert(hash);
+        };
+        let add = |raw: &RawStage, note: &mut dyn FnMut(&str, u64)| {
+            let Ok(cap) = compute_capture(raw) else { return };
+            let Ok(regs) = ComputeRegs::read(&cap.header) else { return };
+            let h = cap.code_hash;
+            note("compute_programs", h);
+            if regs.rsrc1 & (1 << 20) != 0 { note("header_PRIV=1", h); }
+            if regs.rsrc1 & (1 << 31) != 0 { note("header_FWD_PROGRESS=1", h); }
+            if regs.rsrc2 & 1 != 0 { note("header_SCRATCH_EN=1", h); }
+            if regs.rsrc2 & (1 << 10) != 0 { note("header_TG_SIZE_EN=1", h); }
+            if ComputeRegs::sh_pairs(&cap.header).is_ok_and(|p| p.iter().any(|&(r, v)| r == 0x228 && v & 0xF != 0)) { note("header_SHARED_VGPR_CNT!=0", h); }
+            for (k, axis) in ["x", "y", "z"].into_iter().enumerate() {
+                if regs.num_thread[k] >> 16 != 0 { note(&format!("header_NUM_THREAD_PARTIAL_{axis}!=0"), h); }
+            }
+            if regs.num_thread.iter().map(|&w| (w & 0xFFFF).max(1)).product::<u32>() > 1 { note("local_size_product>1", h); }
+            let Ok(insts) = rdna::decode_native_program(&cap.code) else { note("undecodable", h); return };
+            let uses = crate::gpu::native_frame::compute::reguse::uses_of(&insts, regs.rsrc2);
+            if uses.names_ttmp { note("code_names_ttmp", h); }
+            if uses.ttmp_read { note("code_ttmp_source_operand", h); }
+            if uses.ttmp_write { note("code_ttmp_destination_operand", h); }
+            if insts.iter().any(|i| i.base_name().is_some_and(|n| n.starts_with("s_movrel") || n.starts_with("s_set_gpr_idx") || n.starts_with("s_subvector"))) { note("code_movrel_or_gpr_idx", h); }
+            if uses.reads_hw_state { note("code_reads_hw_state", h); }
+            if uses.memory_read_loop { note("code_memory_read_loop", h); }
+            if uses.lane_layout { note("code_lane_layout", h); }
+            if uses.scratch_touched { note("code_scratch_touched", h); }
+            if regs.rsrc1 & (1 << 31) != 0 && uses.memory_read_loop { note("FWD_PROGRESS=1_with_memory_read_loop", h); }
+            if regs.rsrc1 & (1 << 20) != 0 && (uses.names_ttmp || uses.reads_hw_state) { note("PRIV=1_with_ttmp_or_hw_state", h); }
+            for i in &insts {
+                let name = i.base_name().unwrap_or("");
+                if name == "ds_ordered_count" { note("ds_ordered_count", h); }
+                if name.starts_with("ds_gws_") { note("ds_gws", h); }
+                if name == "s_trap" { note("s_trap", h); }
+                if matches!(i.enc, rdna::Enc::Ds) && i.ds_gds() { note("ds_with_gds_bit", h); }
+            }
+        };
+        let eboot = super::super::ebootset::read(&game);
+        for p in &eboot.programs {
+            add(&p.raw, &mut |k, h| note(k, h));
+        }
+        let files = scan_raw(&game, |raw| {
+            if raw.kind == BUNDLE_COMPUTE {
+                add(raw, &mut |k, h| note(k, h));
+            }
+        }).unwrap();
+        println!("COVCOMP2 files_scanned={files}");
+        for (key, set) in &kinds {
+            println!("COVCOMP2 {key} programs={}", set.len());
+        }
+    }
+
     fn wholeset_scan_for_probe(game: &Path, files: &mut u32, refused: &mut u32) {
         let mut shown = BTreeSet::new();
         *files = scan(game, |folder, bytes| {

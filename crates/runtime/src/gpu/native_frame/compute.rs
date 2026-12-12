@@ -48,7 +48,7 @@ use super::guest::{Addr, Guest, Val, Why, covered};
 use super::issue::arena::DeviceRuns;
 use super::resolve::{Chain, Job, Src};
 use rdna::translate::ring as rc;
-use super::regs::{Regs, Space};
+use super::regs::{PartialTail, Regs, Space};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
@@ -65,6 +65,23 @@ pub const REG_START_X: u32 = 0x204;
 pub const REG_NUM_THREAD_X: u32 = 0x207;
 pub const REG_RSRC1: u32 = 0x212;
 pub const REG_RSRC2: u32 = 0x213;
+/// COMPUTE_PGM_RSRC3 (SH dword index 0x228, byte 0xB8A0).
+pub const REG_RSRC3: u32 = 0x228;
+/// The bits of COMPUTE_PGM_RSRC2 the translation never reads while TRAP_PRESENT is clear: EXCP_EN_MSB [14:13] and EXCP_EN [30:24] (Mesa
+/// gfx103.json). `rdna::translate` reads of `Spec::cs_rsrc2`: the user-SGPR count, the three group-id enables, TG_SIZE_EN, TIDIG_COMP_CNT, LDS_SIZE
+/// and TRAP_PRESENT (mem.rs, alu.rs), so a program translated for one value of these bits is the same module for any other.
+pub const RSRC2_EXCP_BITS: u32 = (3 << 13) | (0x7F << 24);
+/// The bits of a stored program's header RSRC2 a dispatch's RSRC2 must equal: every bit, except the exception enables of a program
+/// with no trap handler (RDNA2 ISA 3.10: with no trap handler present no trap or exception is taken, so EXCP_EN is unobservable).
+#[inline(always)]
+pub const fn rsrc2_compare_mask(header: u32) -> u32 {
+    if header & rdna::translate::RSRC2_TRAP_PRESENT == 0 { !RSRC2_EXCP_BITS } else { u32::MAX }
+}
+/// Whether a dispatch's RSRC2 is the stored program's header RSRC2 under `rsrc2_compare_mask`. Cost: one xor, one and, one compare.
+#[inline(always)]
+pub const fn rsrc2_matches_header(dispatch: u32, header: u32) -> bool {
+    (dispatch ^ header) & rsrc2_compare_mask(header) == 0
+}
 pub const REG_USER_DATA: u32 = 0x240;
 /// The most user-data dwords a compute program takes.
 pub const MAX_USER_SGPRS: u32 = 16;
@@ -99,6 +116,7 @@ pub const MAX_USER_SGPRS: u32 = 16;
 ///   `QueueCreateInfo::dispatchTunneling` ("This queue uses compute dispatch tunneling", palQueue.h; "Mask of QueuePrioritySupport flags indicating which queue
 ///   priority levels support dispatch tunneling on this engine", palDevice.h): a property of how the queue is scheduled against others, which
 ///   moves no data. Vulkan promises no order between queues' work beyond its barriers either. No effect, counted (`dispatch_tunnel_noop`).
+/// * RESERVED (12), RESTORE (14) (covcomp2, best evidence, G391): taken as no effect and counted, see `INITIATOR_RESERVED`.
 /// * RESTORE (14) and every bit above 15 (and 7 to 9, 12) stay refused `initiator_bits_unknown` with the bits as detail: Mesa and Linux name RESTORE, no
 ///   source read defines what a dispatch with it does (its place beside the COMPUTE_WAVE_RESTORE_ADDR registers points at relaunching saved
 ///   waves, which no title code does: the Agc dispatch writer keeps only the bits `0xA038`, bit 14 not among them), so there is nothing to carry out.
@@ -112,6 +130,12 @@ pub const INITIATOR_ORDERED_APPEND_ENBL: u32 = 1 << 3;
 pub const INITIATOR_ORDERED_APPEND_MODE: u32 = 1 << 4;
 pub const INITIATOR_ORDERED_APPEND: u32 = INITIATOR_ORDERED_APPEND_ENBL | INITIATOR_ORDERED_APPEND_MODE;
 pub const INITIATOR_TUNNEL_ENABLE: u32 = 1 << 13;
+/// Bit 12 (Mesa gfx103.json `RESERVED`, Linux gc_10_3_0_sh_mask.h `COMPUTE_DISPATCH_INITIATOR__RESERVED`) and bit 14 (`RESTORE`): named by both and
+/// given no meaning by any source read (best evidence, owner G391, covcomp2): the game's only dispatch writer keeps the bits `0xA038` of the
+/// modifier (`hle/libs/agc_cmd.rs`), so it never sets them, and nothing a program can read depends on them, so they are taken as no effect and
+/// counted (`dispatch_initiator_reserved_inert`, `dispatch_initiator_restore_inert`). A source that shows a result change for either makes them refuse again.
+pub const INITIATOR_RESERVED: u32 = 1 << 12;
+pub const INITIATOR_RESTORE: u32 = 1 << 14;
 pub const INITIATOR_SCALAR_L1_INV_VOL: u32 = 1 << 10;
 pub const INITIATOR_VECTOR_L1_INV_VOL: u32 = 1 << 11;
 pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS
@@ -123,7 +147,9 @@ pub const INITIATOR_KNOWN: u32 = INITIATOR_USE_THREAD_DIMENSIONS
     | INITIATOR_ORDERED_APPEND
     | INITIATOR_TUNNEL_ENABLE
     | INITIATOR_SCALAR_L1_INV_VOL
-    | INITIATOR_VECTOR_L1_INV_VOL;
+    | INITIATOR_VECTOR_L1_INV_VOL
+    | INITIATOR_RESERVED
+    | INITIATOR_RESTORE;
 
 // ---------------------------------------------------------------------------------------------
 // The compute registers in force at a dispatch: what each field is allowed to hold (round R11)
@@ -168,6 +194,12 @@ pub enum FieldRule {
     /// with no trap handler present no trap or exception is taken, and every trap instruction is a nop). With TRAP_PRESENT set a nonzero
     /// value is refused `cs_reg_field_undefined` as before (a taken trap has no form here). Counted like `WaveOnly` while it passes.
     NoEffectWithoutTrap,
+    /// The field changes the launch state a wave starts with (PRIV, FWD_PROGRESS, SCRATCH_EN, SHARED_VGPR_CNT) and what the program's own
+    /// code does with that state decides whether the change is observable (`reguse`, `program_use_refusal`): 0 always passes, a nonzero
+    /// value passes for a program whose code cannot see it and is refused by a name of its own (`priv_trap_handler_mode`,
+    /// `fwd_progress_memory_read_loop`, `scratch_offset_read`, `shared_vgpr_reachable`) for a program that can. Checked beside `registers_refusal`'s mask
+    /// tests, once per dispatch, only when one of the four fields is nonzero.
+    ProgramUse,
     /// Not closed: the value is not checked and no rule claims it (the `why` says what the rule needs).
     Open,
 }
@@ -203,10 +235,16 @@ impl Field {
 
 const SRC_NAME: &str = "Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no meaning; the RDNA2 ISA and the PAL PM4 headers do not mention it";
 const SRC_WAVES: &str = "RDNA2 ISA 3.12 Initial Wave State (3.12.1 Table 6, 3.12.2 Compute Shader SGPR order, the three VGPRs) lists the complete state a launched compute wave starts with and none of this field is in it; the field only sizes, places, paces or traces waves (a launch limit, a priority, a request-control weight, a trace enable), so no result of a dispatch that runs reads it; Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no other meaning; the same fields of the pixel and NGG stages are already `Rule::Any` (stagedecode.rs src::SIZING)";
-const SRC_SCRATCH_SIZE: &str = "RDNA2 ISA 3.12.2 Compute Shader: the scratch offset SGPR is built only with COMPUTE_PGM_RSRC2.scratch_en, and sh-0234 keeps SCRATCH_EN at 0 (`FieldRule::Unmodeled(0)`), so the scratch ring's size and base (TMPRING_SIZE, DISPATCH_SCRATCH_BASE_HI) are read by no wave of a dispatch that runs; ISA 3.12 lists no other use";
+const SRC_SCRATCH_SIZE: &str = "RDNA2 ISA 3.12.2 Compute Shader: the scratch offset SGPR is built only with COMPUTE_PGM_RSRC2.scratch_en, and sh-0234 passes SCRATCH_EN 1 only for a program that names no scratch offset or private segment (`FieldRule::ProgramUse`), so the scratch ring's size and base (TMPRING_SIZE, DISPATCH_SCRATCH_BASE_HI) are read by no wave of a dispatch that runs; ISA 3.12 lists no other use";
 const SRC_EXCP: &str = "RDNA2 ISA 3.12.1 Table 6 (EXCP_EN initialised from the stage's RSRC2 excp_en) and 3.5 Table 4 (EXCP_EN: 'Enabled means if the exception occurs and TRAP_EN==1, a trap is taken'), 3.10 (STATUS.TRAP_EN: 'When one [a trap handler] is not present, traps are not taken ... If trap_en == 0, all traps and exceptions are ignored, and s_trap is converted by hardware to NOP'); COMPUTE_PGM_RSRC2.TRAP_PRESENT (bit 6, rdna translate RSRC2_TRAP_PRESENT; Mesa radv_postprocess_config sets it when a trap handler shader exists) is the trap handler's presence, so with it clear no value of EXCP_EN is observable; with it set a nonzero EXCP_EN can take a trap, which nothing here models, and stays refused";
 const SRC_MODE: &str = "RDNA2 ISA 3.5 Table 4 (MODE register: FP_ROUND, FP_DENORM, DX10_CLAMP, IEEE, FP16_OVFL) and 3.12.1 Table 6 (round and denorm modes, dx10_clamp initialised from the stage RSRC1); Mesa gfx103.json for the fields' bits; the translation is made from the program's own header RSRC1 (translate/floatmode.rs, Spec::float_mode), so the dispatch's fields must equal the program's (Program rule)";
 const SRC_TUNNEL: &str = "COMPUTE_DISPATCH_TUNNEL (SH 0x27D, byte 0xB9F4: OFF_DELAY bits 9:0, IMMEDIATE bit 10; Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h give the bits) is command state (Mesa ac_shadowed_regs.c Gfx10CsShShadowRange holds 0xB9F4) that tunnels a queue's dispatch waves ahead of the other queues, a scheduling control for the order the card runs waves of different queues in. The engine orders work across queues only by the game's own sync packets (a release, a wait, an event), and Vulkan gives no other cross-queue order; the PC way to say how urgent a queue is is the queue priority given at queue creation (VkDeviceQueueCreateInfo.pQueuePriorities), never a value per dispatch. So no value of either field reaches what a dispatch computes or writes, and the console's own default (0x4FF: OFF_DELAY 0xFF, IMMEDIATE 1, hle/libs/agc_defaults.rs, register type 0xBE7DCD73) is in force on every queue the game never wrote it on";
+const SRC_PRIORITY: &str = "LLVM AMDGPUUsage compute_pgm_rsrc1 PRIORITY: 'Start executing wavefront at the specified priority. CP is responsible for filling in COMPUTE_PGM_RSRC1.PRIORITY'; RDNA2 ISA 4.1 S_SETPRIO and Table 3 (STATUS.SPI_PRIO bits 2:1, 'Wavefront priority set by the shader processor interpolator (SPI) when the wavefront is created'): a scheduling priority between waves (the translation takes s_setprio as a nop, rdna translate/alu.rs), so no value a dispatch computes depends on it; SRC_WAVES";
+const SRC_BULKY: &str = "LLVM AMDGPUUsage compute_pgm_rsrc1 BULKY: 'Only one work-group allowed to execute on a compute unit. CP is responsible for filling in COMPUTE_PGM_RSRC1.BULKY': a limit on how many work-groups share a compute unit (placement, no value a wave reads); SRC_WAVES";
+const SRC_PRIV: &str = "LLVM AMDGPUUsage compute_pgm_rsrc1 PRIV: 'Start executing wavefront in privilege trap handler mode.'; RDNA2 ISA 3.10: 'All Trap temporary SGPRs (TTMP*) are privileged for writes - they can be written only when in the trap handler (status.priv = 1). When not privileged, writes to these are ignored', Table 3 (STATUS.PRIV: 'Gives write access to the TTMP, TMA, and TBA registers'), 4.1 S_SETHALT ('The halt flag is ignored while PRIV == 1'), S_TRAP and S_RFE_B64 (they set and clear PRIV). So PRIV changes only what a program sees of TTMP, TMA, TBA, the halt flag and STATUS: a program whose code names none of them (`reguse::Uses`: no TTMP operand, no s_sethalt, s_rfe_b64 or s_getreg/s_setreg of a register other than MODE; s_trap is a nop without a trap handler, ISA 3.10) cannot see the field, and 0 and 1 give it the same result; a program that names one is refused `priv_trap_handler_mode` (the console's privileged trap state has no Vulkan form)";
+const SRC_FWD: &str = "LLVM AMDGPUUsage compute_pgm_rsrc1 FWD_PROGRESS: 'If 0 execute SIMD wavefronts using oldest first policy. If 1 execute SIMD wavefronts to ensure wavefronts will make some forward progress.' It is the scheduler's choice between waves of one SIMD; the values a program computes do not depend on it unless a wave loops on memory another wave writes (a cross-wave wait), which Vulkan promises nothing for either (SPIR-V/Vulkan: invocations of different workgroups are unordered, and no forward progress between them is guaranteed). A program with no backward branch over a memory read (`reguse::Uses::memory_read_loop`) cannot wait on another wave, so 0 and 1 pass for it; a program with one is refused `fwd_progress_memory_read_loop` (the scan does not tell a wait from an ordinary loop over loads, so it keeps the refusal for both)";
+const SRC_SCRATCH: &str = "RDNA2 ISA 3.12.2 (Compute Shader SGPR order: the user data, the enabled threadgroup ids, the thread group size word, then 'Scratch offset (in bytes)' enabled by COMPUTE_PGM_RSRC2.scratch_en: one more SGPR after all the others, so no other SGPR moves) and 9.8 (scratch space): the offset is a console scratch-ring byte offset that only a program that names that SGPR, or addresses a private segment (the SCRATCH and FLAT encodings), can read (`reguse::Uses::scratch_touched`); for any other program 0 and 1 give the same result, and the scratch ring's size and base (TMPRING_SIZE, DISPATCH_SCRATCH_BASE_HI) are read by no wave of such a dispatch; a program that reads it is refused `scratch_offset_read` (its value names console memory, and the private-segment form belongs to the shader translation, which refuses scratch instructions)";
+const SRC_SHARED: &str = "RDNA2 ISA 3.6.5 (Wave Shared VGPRs): 'Shared VGPRs logically occupy the VGPR addresses immediately following the private VGPRs', and 3.6.1 (an out-of-range VGPR reads VGPR0, a destination write is dropped): a program whose named VGPRs all lie inside the private allocation (`CsProgram::vgprs` Ok, with no M0-relative access) cannot reach a shared VGPR, so any SHARED_VGPR_CNT gives it the same result; a program with an M0-relative VGPR access can index into the shared range and is refused `shared_vgpr_reachable` (the translation range checks that index against the private allocation, ISA 3.6.1, and has no shared file)";
 const SRC_GDS: &str = "RDNA2 ISA: GDS is reached only by DS instructions with the GDS bit, DS_GWS_* and DS_ORDERED_COUNT; the store refuses every program that has one (direct/store/compute.rs binding_refusal: BindingKind::Gds is `compute_binding_unsupported:gds`, translate/mod.rs layout_fixed_unsupported:gds), so no dispatch that runs reads a GDS register";
 
 macro_rules! fld {
@@ -224,18 +262,18 @@ pub const FIELDS: &[Field] = &[
     fld!("sh-0216", "COMPUTE_DISPATCH_PKT_ADDR_HI.DATA", Sh, 0x20F, 0, 8, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0218", "COMPUTE_DISPATCH_SCRATCH_BASE_HI.DATA", Sh, 0x211, 0, 8, FieldRule::WaveOnly, SRC_SCRATCH_SIZE),
     fld!("sh-0229", "COMPUTE_PGM_RSRC1.VGPRS", Sh, 0x212, 0, 6, FieldRule::VgprAlloc, "LLVM AMDGPUUsage compute_pgm_rsrc1 GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / 4) - 1) wave64, / 8 wave32, vgprs_used the highest VGPR named plus one) and RDNA2 ISA 3.6.1 (a source VGPR out of the allocation reads VGPR0, a destination is dropped: the translation of an M0-relative access checks the index against the program's own allocation, Spec::vgprs), LLVM AMDGPUBaseInfo.cpp getVGPREncodingGranule (4 wave64, 8 wave32) and getVGPRAllocGranule with hasGFX10_3Insts (8 wave64, 16 wave32; RDNA2 ISA 3.6.4): the allocation is (VGPRS + 1) encoding granules rounded up to the allocation granule (rdna::vgprs::Allocation::of_field), and the program fits when its highest VGPR is inside it"),
-    fld!("sh-0228", "COMPUTE_PGM_RSRC1.SGPRS", Sh, 0x212, 6, 4, FieldRule::NoEffect, "RDNA2 ISA 3.6.2: every wavefront is allocated a fixed number of SGPRs (106 + VCC + 16 trap temporaries) and SGPRs cannot be out of range (3.6.1), so the field sizes nothing a program can observe"),
-    fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0228", "COMPUTE_PGM_RSRC1.SGPRS", Sh, 0x212, 6, 4, FieldRule::NoEffect, "RDNA2 ISA 3.6.2: every wavefront is allocated a fixed number of SGPRs (106 + VCC + 16 trap temporaries) and SGPRs cannot be out of range (3.6.1), so the field sizes nothing a program can observe; LLVM AMDGPUUsage compute_pgm_rsrc1 GRANULATED_WAVEFRONT_SGPR_COUNT: 'GFX10-GFX12 Reserved, must be 0. (128 SGPRs always allocated.)'"),
+    fld!("sh-0226", "COMPUTE_PGM_RSRC1.PRIORITY", Sh, 0x212, 10, 2, FieldRule::WaveOnly, SRC_PRIORITY),
     fld!("sh-0221", "COMPUTE_PGM_RSRC1.FLOAT_MODE", Sh, 0x212, 12, 8, FieldRule::Program, SRC_MODE),
-    fld!("sh-0227", "COMPUTE_PGM_RSRC1.PRIV", Sh, 0x212, 20, 1, FieldRule::Undefined, SRC_NAME),
+    fld!("sh-0227", "COMPUTE_PGM_RSRC1.PRIV", Sh, 0x212, 20, 1, FieldRule::ProgramUse, SRC_PRIV),
     fld!("sh-0220", "COMPUTE_PGM_RSRC1.DX10_CLAMP", Sh, 0x212, 21, 1, FieldRule::Program, SRC_MODE),
     fld!("sh-0224", "COMPUTE_PGM_RSRC1.IEEE_MODE", Sh, 0x212, 23, 1, FieldRule::Program, SRC_MODE),
-    fld!("sh-0219", "COMPUTE_PGM_RSRC1.BULKY", Sh, 0x212, 24, 1, FieldRule::WaveOnly, SRC_WAVES),
+    fld!("sh-0219", "COMPUTE_PGM_RSRC1.BULKY", Sh, 0x212, 24, 1, FieldRule::WaveOnly, SRC_BULKY),
     fld!("sh-0222", "COMPUTE_PGM_RSRC1.FP16_OVFL", Sh, 0x212, 26, 1, FieldRule::Program, SRC_MODE),
-    fld!("sh-0230", "COMPUTE_PGM_RSRC1.WGP_MODE", Sh, 0x212, 29, 1, FieldRule::Unmodeled(0), "RDNA2 ISA 10.3 (LDS modes and allocation: CU vs WGP mode: the waves of a workgroup may span both CUs of a WGP and the LDS is allocated by mode); nothing here models the WGP mode"),
-    fld!("sh-0225", "COMPUTE_PGM_RSRC1.MEM_ORDERED", Sh, 0x212, 30, 1, FieldRule::Unmodeled(1), SRC_NAME),
-    fld!("sh-0223", "COMPUTE_PGM_RSRC1.FWD_PROGRESS", Sh, 0x212, 31, 1, FieldRule::Undefined, SRC_NAME),
-    fld!("sh-0234", "COMPUTE_PGM_RSRC2.SCRATCH_EN", Sh, 0x213, 0, 1, FieldRule::Unmodeled(0), "RDNA2 ISA 3.12.2 (CS SGPR order: the scratch offset follows the thread group SGPRs when COMPUTE_PGM_RSRC2.scratch_en is set); no scratch offset SGPR is built"),
+    fld!("sh-0230", "COMPUTE_PGM_RSRC1.WGP_MODE", Sh, 0x212, 29, 1, FieldRule::WaveOnly, "LLVM AMDGPUUsage compute_pgm_rsrc1 WGP_MODE (GFX10-GFX12): 'If 0 execute work-groups in CU wavefront execution mode. If 1 execute work-groups on in WGP wavefront execution mode'; RDNA2 ISA 10.3 (the mode places a work-group's waves on one CU or across the two CUs of a WGP and chooses where its LDS is allocated) and 2.3.1 (a work-group's LDS is one array of up to 64 kB in either mode): where a work-group runs is placement and the translation's workgroup memory and barriers are Vulkan's, so no value a dispatch computes depends on the mode; both values are taken and counted when nonzero (`reg_field_no_effect`)"),
+    fld!("sh-0225", "COMPUTE_PGM_RSRC1.MEM_ORDERED", Sh, 0x212, 30, 1, FieldRule::NoEffect, "LLVM AMDGPUUsage compute_pgm_rsrc1 MEM_ORDERED (GFX10-GFX12): 'Controls the behavior of the s_waitcnt's vmcnt and vscnt counters. If 0 vmcnt reports completion of load and atomic with return out of order with sample instructions ... If 1 vmcnt reports completion of load, atomic with return and sample instructions in order'; it changes only the order the wait counters report completions, and the translation runs every access in program order and takes s_waitcnt as no instruction (rdna translate/alu.rs; test `mem_ordered_changes_no_module`), so a result is used only after its access completed whichever order the counter reports: 0 and 1 give the same dispatch"),
+    fld!("sh-0223", "COMPUTE_PGM_RSRC1.FWD_PROGRESS", Sh, 0x212, 31, 1, FieldRule::ProgramUse, SRC_FWD),
+    fld!("sh-0234", "COMPUTE_PGM_RSRC2.SCRATCH_EN", Sh, 0x213, 0, 1, FieldRule::ProgramUse, SRC_SCRATCH),
     fld!("sh-0241", "COMPUTE_PGM_RSRC2.USER_SGPR", Sh, 0x213, 1, 5, FieldRule::Acted, "read at compute.rs `ComputeConsumer::run` and `SeamCompute::run` (the user-data count, over 16 refused user_sgpr_over_16); the word must equal the program object's RSRC2"),
     fld!("sh-0239", "COMPUTE_PGM_RSRC2.TIDIG_COMP_CNT", Sh, 0x213, 11, 2, FieldRule::AtMost(2), "RDNA2 ISA 3.12.2: compute shaders have up to 3 VGPRs initialised, and the LLVM AMDGPUUsage table of `ENABLE_VGPR_WORKITEM_ID` defines 0 (X), 1 (X, Y), 2 (X, Y, Z) (rdna/src/lanes.rs:44); 3 names no axes and is refused"),
     fld!("sh-0232", "COMPUTE_PGM_RSRC2.EXCP_EN_MSB", Sh, 0x213, 13, 2, FieldRule::NoEffectWithoutTrap, SRC_EXCP),
@@ -268,7 +306,7 @@ pub const FIELDS: &[Field] = &[
     fld!("sh-0275", "COMPUTE_USER_ACCUM_1.CONTRIBUTION", Sh, 0x225, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0275", "COMPUTE_USER_ACCUM_2.CONTRIBUTION", Sh, 0x226, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0275", "COMPUTE_USER_ACCUM_3.CONTRIBUTION", Sh, 0x227, 0, 7, FieldRule::WaveOnly, SRC_WAVES),
-    fld!("sh-0276", "COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT", Sh, 0x228, 0, 4, FieldRule::Undefined, "RDNA2 ISA 3.6.4 (wave64 waves may be allocated wave-shared VGPRs in blocks of 16 dwords); nothing here models shared VGPRs, so only 0 passes"),
+    fld!("sh-0276", "COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT", Sh, 0x228, 0, 4, FieldRule::ProgramUse, SRC_SHARED),
     fld!("sh-0277", "COMPUTE_DDID_INDEX.INDEX", Sh, 0x229, 0, 11, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0281", "COMPUTE_RELAUNCH.PAYLOAD", Sh, 0x22B, 0, 30, FieldRule::WaveOnly, SRC_WAVES),
     fld!("sh-0279", "COMPUTE_RELAUNCH.IS_EVENT", Sh, 0x22B, 30, 1, FieldRule::WaveOnly, SRC_WAVES),
@@ -337,13 +375,17 @@ struct Checks {
     vgpr_mask: u32,
     /// The bits of COMPUTE_PGM_RSRC2 that must be zero while TRAP_PRESENT is set (`FieldRule::NoEffectWithoutTrap`).
     trap_mask: u32,
+    /// The bits of RSRC1, RSRC2 and RSRC3 whose meaning depends on the program's code (`FieldRule::ProgramUse`).
+    use_rsrc1: u32,
+    use_rsrc2: u32,
+    use_rsrc3: u32,
 }
 
 fn checks() -> &'static Checks {
     static CHECKS: std::sync::OnceLock<Checks> = std::sync::OnceLock::new();
     CHECKS.get_or_init(|| {
         let mut zero: BTreeMap<u32, u32> = BTreeMap::new();
-        let mut c = Checks { zero: Vec::new(), exact: Vec::new(), at_most: Vec::new(), program_mask: 0, vgpr_mask: 0, trap_mask: 0 };
+        let mut c = Checks { zero: Vec::new(), exact: Vec::new(), at_most: Vec::new(), program_mask: 0, vgpr_mask: 0, trap_mask: 0, use_rsrc1: 0, use_rsrc2: 0, use_rsrc3: 0 };
         for f in FIELDS.iter().filter(|f| f.space == Space::Sh) {
             match f.rule {
                 FieldRule::Undefined => *zero.entry(f.index).or_insert(0) |= f.mask(),
@@ -361,6 +403,12 @@ fn checks() -> &'static Checks {
                     assert_eq!(f.index, REG_RSRC2, "the exception enables are COMPUTE_PGM_RSRC2 fields");
                     c.trap_mask |= f.mask();
                 }
+                FieldRule::ProgramUse => match f.index {
+                    REG_RSRC1 => c.use_rsrc1 |= f.mask(),
+                    REG_RSRC2 => c.use_rsrc2 |= f.mask(),
+                    REG_RSRC3 => c.use_rsrc3 |= f.mask(),
+                    _ => unreachable!("the program-use fields are RSRC1, RSRC2 and RSRC3 fields"),
+                },
                 FieldRule::Acted | FieldRule::NoEffect | FieldRule::WaveOnly | FieldRule::Open => {}
             }
         }
@@ -401,9 +449,63 @@ fn registers_refusal_with(
     let rsrc2 = regs.get(Space::Sh, REG_RSRC2);
     bad |= rsrc2 & c.trap_mask & 0u32.wrapping_sub(u32::from(rsrc2 & rdna::translate::RSRC2_TRAP_PRESENT != 0));
     if bad == 0 {
+        if let Some(refused) = program_use_refusal(regs, prog) {
+            return Some(refused);
+        }
+        if let Some(refused) = dispatch_seal::partial_tail_program(&mut Evaluation::off(), &regs.tail, prog) {
+            return Some(refused);
+        }
         return vgpr(rsrc1 & c.vgpr_mask, prog, wave64);
     }
     FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| field_refusal(regs, f, Some(prog)))
+}
+
+/// The `FieldRule::ProgramUse` fields (PRIV, FWD_PROGRESS, SCRATCH_EN, SHARED_VGPR_CNT): each nonzero value passes for a program whose
+/// code cannot see it (`reguse`, the record's `uses`) and is refused by its own name for a program that can. Cost per dispatch: three
+/// register reads, three ands and one compare while all four fields are zero (every dispatch of the saved frames); a nonzero field adds
+/// one field test and one test of the program record's flags (no code is read at a dispatch).
+pub fn program_use_refusal(regs: &Regs, prog: &CsProgram) -> Option<(&'static str, u32)> {
+    let c = checks();
+    let rsrc1 = regs.get(Space::Sh, REG_RSRC1) & c.use_rsrc1;
+    let rsrc2 = regs.get(Space::Sh, REG_RSRC2) & c.use_rsrc2;
+    let rsrc3 = regs.get(Space::Sh, REG_RSRC3) & c.use_rsrc3;
+    let field = |name: &str| FIELDS.iter().find(|f| f.name == name).map_or(0, Field::address);
+    // A source operand that is a trap temporary (TTMP0..15) holds the trap handler's values, which a launch does not give (RDNA2 ISA 3.10, 3.12):
+    // refused whatever PRIV says (a write is ignored without PRIV, ISA 3.10, and the translation drops it: `T::set_sreg`). One flag test of the record.
+    if prog.uses.is_ok_and(|u| u.ttmp_read) {
+        return Some((refusal::TTMP_READ_UNPRIVILEGED, field("COMPUTE_PGM_RSRC1.PRIV")));
+    }
+    if rsrc1 | rsrc2 | rsrc3 == 0 {
+        return None;
+    }
+    let on = |name: &str| {
+        let f = FIELDS.iter().find(|f| f.name == name).expect("a ProgramUse field");
+        regs.get(Space::Sh, f.index) & f.mask() != 0
+    };
+    // A program that could not be scanned is refused by the name of why, for the fields that need the scan.
+    let scanned = |name: &str| prog.uses.map_err(|why| (why, field(name)));
+    if on("COMPUTE_PGM_RSRC1.PRIV") {
+        let uses = match scanned("COMPUTE_PGM_RSRC1.PRIV") { Ok(u) => u, Err(e) => return Some(e) };
+        if uses.names_ttmp || uses.reads_hw_state {
+            return Some((refusal::PRIV_TRAP_HANDLER_MODE, field("COMPUTE_PGM_RSRC1.PRIV")));
+        }
+    }
+    if on("COMPUTE_PGM_RSRC1.FWD_PROGRESS") {
+        let uses = match scanned("COMPUTE_PGM_RSRC1.FWD_PROGRESS") { Ok(u) => u, Err(e) => return Some(e) };
+        if uses.memory_read_loop {
+            return Some((refusal::FWD_PROGRESS_MEMORY_READ_LOOP, field("COMPUTE_PGM_RSRC1.FWD_PROGRESS")));
+        }
+    }
+    if on("COMPUTE_PGM_RSRC2.SCRATCH_EN") {
+        let uses = match scanned("COMPUTE_PGM_RSRC2.SCRATCH_EN") { Ok(u) => u, Err(e) => return Some(e) };
+        if uses.scratch_touched {
+            return Some((refusal::SCRATCH_OFFSET_READ, field("COMPUTE_PGM_RSRC2.SCRATCH_EN")));
+        }
+    }
+    if on("COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT") && !prog.vgprs.is_ok_and(|e| !e.relative) {
+        return Some((refusal::SHARED_VGPR_REACHABLE, field("COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT")));
+    }
+    None
 }
 
 fn field_refusal(regs: &Regs, f: &Field, prog: Option<&CsProgram>) -> Option<(&'static str, u32)> {
@@ -498,6 +600,7 @@ use allwhy::what_if::table_readback as shader_probe;
 
 mod dispatch_seal;
 pub(super) mod indirect_seal;
+pub(crate) mod reguse;
 
 pub(super) const COMPUTE_SHAPE_ROWS: [rdna::seal::RowKey<'static>; 2] =
     [dispatch_seal::COPY_SHAPE, dispatch_seal::FILL_SHAPE];
@@ -861,12 +964,28 @@ pub fn initiator_refusal(initiator: u32) -> Option<(&'static str, Option<u32>)> 
 /// The census rows of the initiator bits that change nothing a program can read (`ORDERED_APPEND_*` here is only called for a program that
 /// passed the ordered-count check): `dispatch_ordered_append_noop` once when either append bit is set, `dispatch_tunnel_noop` once when TUNNEL_ENABLE
 /// is. Cost: two bit tests per dispatch that runs; the notes themselves cost nothing unless the census tool asked.
-pub fn launch_rule_notes(initiator: u32, mut note: impl FnMut(&'static str)) {
+pub fn launch_rule_notes(initiator: u32, tail: &PartialTail, indirect: bool, mut note: impl FnMut(&'static str)) {
+    use super::images::name;
     if initiator & INITIATOR_ORDERED_APPEND != 0 {
-        note(super::images::name::DISPATCH_ORDERED_APPEND_NOOP);
+        note(name::DISPATCH_ORDERED_APPEND_NOOP);
     }
     if initiator & INITIATOR_TUNNEL_ENABLE != 0 {
-        note(super::images::name::DISPATCH_TUNNEL_NOOP);
+        note(name::DISPATCH_TUNNEL_NOOP);
+    }
+    if initiator & INITIATOR_RESERVED != 0 {
+        note(name::DISPATCH_INITIATOR_RESERVED_INERT);
+    }
+    if initiator & INITIATOR_RESTORE != 0 {
+        note(name::DISPATCH_INITIATOR_RESTORE_INERT);
+    }
+    if tail.counts != [0; 3] {
+        note(name::DISPATCH_PARTIAL_TAIL);
+    }
+    if tail.inert_count {
+        note(name::DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE);
+    }
+    if indirect && initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
+        note(name::DISPATCH_INDIRECT_THREAD_DIMS_TAIL);
     }
 }
 
@@ -876,8 +995,39 @@ pub fn shader_en_clear_noop(initiator: u32) -> bool {
     !dispatch_seal::execute_shader(&mut Evaluation::off(), initiator)
 }
 
+/// The dispatch's last thread group, taken to the form the consumers read (covcomp2). `dispatch_seal::partial_tail_of` decides what the dispatch
+/// initiator and COMPUTE_NUM_THREAD_X/Y/Z say (its doc has the sources and the cases: Mesa gfx103.json, RADV `radv_get_dispatch_params` and
+/// `radv_emit_dispatch_packets`); a dispatch with a NUM_THREAD_PARTIAL half or a dimension in threads is handed on as a copy of the register file with
+/// the partial halves cleared, PARTIAL_TG_EN dropped, and the last group's thread counts in `Regs::tail` (0 per axis: a whole last group). A real partial
+/// last group (a count of 1 to the full count minus one) is the PC way: the dispatch's push word carries the counts, the translated compute program
+/// starts the invocations past them with EXEC 0, and the launch is split so the last groups alone have the word set (`Launch::Tail`).
+/// A launch the rule does not take (all three counts 0 with the bit set, a count above the full count, thread dimensions that disagree with the
+/// counts, an indirect launch with a partial count) is left as it was and refused by the consumer (`partial_tg_en_without_counts`, `partial_group`).
+/// Cost per dispatch: three register reads, two ors and one compare for a dispatch in groups with no partial half (every dispatch of the saved frames);
+/// a dimension in threads adds three remainders; a copy of the register file only for a dispatch that carries a half or thread dimensions.
+pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) -> Option<(Result<DispatchPacket, &'static str>, Regs)> {
+    let d = packet.as_ref().ok()?;
+    let words = [0, 1, 2].map(|k| regs.get(Space::Sh, REG_NUM_THREAD_X + k));
+    let halves = (words[0] | words[1] | words[2]) >> 16 != 0;
+    // The dispatches of the saved frames: no partial half and dimensions in groups. A dimension in threads is cut into groups here (3 remainders).
+    if !halves && d.initiator & INITIATOR_USE_THREAD_DIMENSIONS == 0 {
+        return None;
+    }
+    let tail = dispatch_seal::partial_tail_of(&mut Evaluation::off(), d.initiator, words, d.groups).ok()?;
+    if !halves && tail == PartialTail::default() {
+        return None;
+    }
+    let mut canonical = regs.clone();
+    for (k, &word) in words.iter().enumerate() {
+        // Written in the file itself: the register keeps its proof bit (a clone, so the reader's own file is untouched).
+        canonical.sh[(REG_NUM_THREAD_X as usize) + k] = word & 0xFFFF;
+    }
+    canonical.tail = tail;
+    Some((Ok(DispatchPacket { initiator: d.initiator & !INITIATOR_PARTIAL_TG_EN, ..*d }), canonical))
+}
+
 /// PARTIAL_TG_EN is set and the COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) are all zero. The dispatch path
-/// refuses a nonzero partial field (`PARTIAL_GROUP`) before this is asked.
+/// refuses a nonzero partial field (`PARTIAL_GROUP`) before this is asked (`whole_launch` has already taken the counts that make no partial group).
 pub fn partial_tg_en_without_counts(initiator: u32, regs: &Regs) -> bool {
     !dispatch_seal::check_partial_enable(&mut Evaluation::off(), initiator, regs)
 }
@@ -1006,6 +1156,19 @@ pub mod refusal {
     /// (`Spec::vgprs`), and COMPUTE_PGM_RSRC1.VGPRS in force differs from it. Detail: the register's byte address.
     pub const VGPR_ALLOCATION_DIFFERS: &str = "vgpr_allocation_differs_from_program";
 
+    /// COMPUTE_PGM_RSRC1.PRIV is set and the program's code names a trap temporary, `s_sethalt`, `s_rfe_b64` or a hardware register other than
+    /// MODE (`reguse::Uses`): the privileged trap state of the console has no form here. Without those PRIV changes nothing the program reads.
+    pub const PRIV_TRAP_HANDLER_MODE: &str = "priv_trap_handler_mode";
+    /// COMPUTE_PGM_RSRC1.FWD_PROGRESS is set and the program has a backward branch over a memory read: a wave that waits on another wave's
+    /// write needs the scheduler's forward progress, which Vulkan does not promise between invocations.
+    /// Census (covcomp2): 0 of the game's programs have FWD_PROGRESS set, so the combination does not occur and keeps its named refusal (a cross-wave spin
+    /// has no Vulkan form: no forward progress is promised between invocations).
+    pub const FWD_PROGRESS_MEMORY_READ_LOOP: &str = "fwd_progress_memory_read_loop";
+    /// COMPUTE_PGM_RSRC2.SCRATCH_EN is set and the program reads the scratch offset SGPR or addresses a private segment.
+    pub const SCRATCH_OFFSET_READ: &str = "scratch_offset_read";
+    /// COMPUTE_PGM_RSRC3.SHARED_VGPR_CNT is nonzero and the program can index past its private VGPRs (an M0-relative VGPR access), or its
+    /// VGPR extent is unknown.
+    pub const SHARED_VGPR_REACHABLE: &str = "shared_vgpr_reachable";
     /// The program address is not a registered shader object.
     pub const PGM_UNREGISTERED: &str = "cs_pgm_unregistered";
     /// Registered, but its code is not mapped.
@@ -1018,6 +1181,8 @@ pub mod refusal {
     /// A dispatch with ORDERED_APPEND_ENBL or ORDERED_APPEND_MODE set whose program has a GWS or ordered-count instruction (or one of a memory encoding the
     /// decoder cannot name, `WaveOrder::Refused`): the ISA gives those the launch order of the waves (lines 703 and 11369 of the RDNA2 ISA text) and Vulkan's
     /// dispatch promises none. Any queue. Without such an instruction the two bits change nothing a program can read (`dispatch_ordered_append_noop`).
+    /// Census (covcomp2): 0 of the game's programs have a ds_ordered_count, GWS instruction or a DS instruction with the GDS bit, so the refusal does not
+    /// occur in the game and keeps its named refusal (the launch order of the waves has no unordered-dispatch form).
     pub const ORDERED_APPEND_WITH_ORDERED_COUNT: &str = "ordered_append_with_ordered_count";
     /// The consumer that has no program code to read (`ComputeConsumer`) takes ORDERED_APPEND_ENBL or ORDERED_APPEND_MODE as refused: whether the program
     /// has an ordered-count instruction is not known to it (`SeamCompute` knows, and counts the dispatch instead).
@@ -1041,6 +1206,19 @@ pub mod refusal {
     /// A dispatch with a V# a shader of the frame wrote, and no dyn_buffers variant of its program in the store.
     pub const INITIATOR_BITS_UNKNOWN: &str = "initiator_bits_unknown";
     pub const PARTIAL_GROUP: &str = "partial_group";
+    /// A dispatch with a partial last thread group whose stored program does not mask it (`CsProgram::partial_tail`: a module made without the
+    /// per-dispatch partial-group word, or one the translator declined it for): every invocation of the last group would run.
+    pub const PARTIAL_TAIL_MODULE_UNMASKED: &str = "partial_tail_module_unmasked";
+    /// A dispatch with a partial last thread group whose program's result can depend on which invocations share a wave (`reguse::Uses::lane_layout`:
+    /// lane reads, DPP, permlanes, `ds_swizzle`/`ds_permute`/`ds_bpermute`, `v_mbcnt`, `v_writelane`, `ds_append`/`ds_consume`, a lane mask read as data)
+    /// or that takes the thread group size word (RSRC2.TG_SIZE_EN, whose wave count is the group's): no AMD text says how the threads of a partial
+    /// group are packed into waves, so the console's result is not known.
+    pub const PARTIAL_GROUP_LANE_LAYOUT: &str = "partial_group_lane_layout";
+    /// The program reads a trap temporary (TTMP0..15) as a source operand: a launch gives them no value (RDNA2 ISA 3.10, 3.12) and nothing here holds a
+    /// trap handler's values. Census (covcomp2, the whole game's 8981 compute programs in 6430 files): 0 programs read a TTMP as a source, so the refusal
+    /// is unreachable for the game and no kind of it is built; 479 programs write a TTMP only, which is a no-op without PRIV (ISA 3.10, the translation drops
+    /// the write) and is not refused.
+    pub const TTMP_READ_UNPRIVILEGED: &str = "ttmp_read_unprivileged";
     pub const REGS_DIFFER_HEADER: &str = "cs_regs_differ_header";
     pub const USER_SGPR_OVER_16: &str = "user_sgpr_over_16";
     /// A word a shader of the frame wrote that the command reads where it takes no hint (a launch argument, what a skipped
@@ -1809,9 +1987,15 @@ pub struct CsProgram {
     /// by name never for the allocation (the allocation is one value, `rdna::vgprs::Allocation`). The dispatch's allocation
     /// must be the header's (`vgpr_allocation_differs_from_program`).
     pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
+    /// What the program's code does with the launch state PRIV, FWD_PROGRESS, SCRATCH_EN and SHARED_VGPR_CNT set up (`reguse`, made once
+    /// at store load from the stored code and the header's RSRC2), or the name of why it could not be scanned (`FieldRule::ProgramUse`).
+    pub uses: Result<reguse::Uses, &'static str>,
     /// The module leaves its f32 denormals to the device (`spirv_code::denorm32_left`): the dispatch tells the image store the module it ran
     /// by its handle, for the replay census's row `float_denorm32_device_choice` (`ImageStore::note_float_module`).
     pub denorm32_left: bool,
+    /// The module masks a partial last thread group (`Spec::partial_tail` honoured by the translation: it reads the partial-group push word). A launch
+    /// with a partial last group runs only a program with it (`partial_tail_module_unmasked`).
+    pub partial_tail: bool,
 }
 
 /// What the lax store gives a dispatch the strict store has no program for (`--run-all` only, `ShaderStore::lax_compute`): the
@@ -2086,7 +2270,11 @@ impl ComputeConsumer {
         if partial_tg_en_without_counts(d.initiator, regs) {
             return Err(Verdict::Skip(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
         }
-        if local != prog.object.local_size || regs.get(Space::Sh, REG_RSRC2) != prog.rsrc2 {
+        // This consumer (the M1 seam's, parked) builds no launch: a partial last group (`whole_launch`) stays refused here.
+        if regs.tail.counts != [0; 3] {
+            return Err(Verdict::Skip(refusal::PARTIAL_GROUP));
+        }
+        if local != prog.object.local_size || !rsrc2_matches_header(regs.get(Space::Sh, REG_RSRC2), prog.rsrc2) {
             return Err(Verdict::Skip(refusal::REGS_DIFFER_HEADER));
         }
         if let Some((n, a)) = registers_refusal(regs, &prog, wave64) {
@@ -2489,7 +2677,39 @@ pub enum Launch {
     Direct([u32; 3]),
     /// `vkCmdDispatchBase`: the first group and the group count.
     Base { start: [u32; 3], count: [u32; 3] },
+    /// A launch with a partial last thread group: the groups `start` to `start + count` as `Base`, with the thread counts of the last group of each
+    /// axis in `partial` (0: that axis' last group is whole). Recorded as up to eight `vkCmdDispatchBase` (`tail_split`), the partial-group push word
+    /// set for the sub-launches that hold last groups.
+    Tail { start: [u32; 3], count: [u32; 3], partial: [u32; 3] },
     Indirect { buffer: vk::Buffer, offset: u64 },
+}
+
+/// The sub-launches of a `Launch::Tail`: (first group, group count, partial-group push word) for each subset of the partial axes, the groups with
+/// no last group first (word 0, the one `push_fixed` wrote). On each axis `k` with a count the last group is `start + count - 1`; a sub-launch holds
+/// the last group on the axes of its subset and the other groups on the other partial axes, so the sub-launches partition the launch exactly, and
+/// the word of one holds the counts of its subset's axes only (every group of it is a last group on those axes and a whole one on the rest).
+/// Vulkan (`vkCmdDispatchBase`): "WorkgroupId values ranging from [baseGroup*, baseGroup* + groupCount*) in each component", so each sub-launch's
+/// groups keep the ids they have in the whole launch; groups of one dispatch have no order the program can see (`WaveOrder::AnyValid`), so the split
+/// changes no result. At most 8 entries; an empty sub-launch (a partial axis of one group has no other groups) is left out.
+pub fn tail_split(start: [u32; 3], count: [u32; 3], partial: [u32; 3]) -> Vec<([u32; 3], [u32; 3], u32)> {
+    let axes: Vec<usize> = (0..3).filter(|&k| partial[k] != 0).collect();
+    let mut out = Vec::with_capacity(1 << axes.len());
+    for subset in 0..(1u32 << axes.len()) {
+        let (mut base, mut n, mut word) = (start, count, 0u32);
+        for (bit, &k) in axes.iter().enumerate() {
+            if subset >> bit & 1 != 0 {
+                base[k] = start[k] + count[k] - 1;
+                n[k] = 1;
+                word |= partial[k] << (rc::CS_PARTIAL_BITS * k as u32);
+            } else {
+                n[k] = count[k] - 1;
+            }
+        }
+        if !n.contains(&0) {
+            out.push((base, n, word));
+        }
+    }
+    out
 }
 
 /// The device side of a dispatch (a fake in the tests).
@@ -5259,6 +5479,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             // refusal order. Strict and live keep the mask fast path.
             FIELDS.iter().filter(|f| f.space == Space::Sh).find_map(|f| {
                 compute_decision!(trace, epoch0, REGISTER_FIELD, check_compute_field(regs, f, Some(&prog)))
+            }).or_else(|| program_use_refusal(regs, &prog)).or_else(|| {
+                compute_decision!(trace, epoch0, PARTIAL_PROGRAM, partial_tail_program(&regs.tail, &prog))
             }).or_else(|| {
                 let field = regs.get(Space::Sh, REG_RSRC1) & checks().vgpr_mask;
                 let recorded = compute_decision!(trace, epoch0, REGISTER_VGPR, check_compute_vgpr(field, &prog, wave64));
@@ -5403,7 +5625,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             cx.images.note_compute_launch(super::images::name::DISPATCH_ORDER_ANY_VALID);
         }
         // ORDERED_APPEND_* with no ordered-count instruction in the program, and TUNNEL_ENABLE: no effect, counted (`launch_rule_notes`).
-        if C::ENABLED { launch_rule_notes(d.initiator, |row| cx.images.note_compute_launch(row)); }
+        if C::ENABLED { launch_rule_notes(d.initiator, &regs.tail, d.groups.is_none(), |row| cx.images.note_compute_launch(row)); }
         if !compute_decision!(trace, epoch0, BINDING_COUNT, program_bindings_match(plan, &prog)) {
             // A table is stored only in the bindless form: a plain program of the id has none.
             if !prog.object.bindless && plan.resources.iter().any(|r| r.kind == ResKind::ImageTable) {
@@ -6595,6 +6817,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let launch = match launch_args {
             Some((buffer, offset)) => Launch::Indirect { buffer, offset },
+            // A partial last group (`whole_launch`): the module masks the invocations past its counts and the last groups carry them.
+            None if regs.tail.counts != [0; 3] && !count.contains(&0) => Launch::Tail { start, count, partial: regs.tail.counts },
             None if start != [0, 0, 0] => Launch::Base { start, count },
             None => Launch::Direct(groups),
         };
@@ -7021,7 +7245,7 @@ fn publish_dispatch_writes(
 ) {
     use allwhy::writer_log::{Origin, ReadVersion, Resource, Strength};
     use super::images::ImageWrite;
-    if matches!(launch, Launch::Direct(count) | Launch::Base { count, .. } if count.contains(&0)) {
+    if matches!(launch, Launch::Direct(count) | Launch::Base { count, .. } | Launch::Tail { count, .. } if count.contains(&0)) {
         return;
     }
     let exact = exact.filter(|_| matches!(launch, Launch::Direct(_)) && !unranged && log.unconditionally_launched());
@@ -7684,11 +7908,23 @@ pub(super) fn device_max_range(dev: &dyn super::live::winhost::WinDevice) -> u64
 /// SAFETY: the caller supplies a recording compute command buffer, the
 /// bound shader or pipeline, and a validated launch and indirect buffer.
 #[inline(always)]
-unsafe fn record_vulkan_launch(device: &ash::Device, cb: vk::CommandBuffer, launch: Launch) {
+unsafe fn record_vulkan_launch(device: &ash::Device, cb: vk::CommandBuffer, layout: vk::PipelineLayout, launch: Launch) {
     unsafe {
         match launch {
             Launch::Direct(groups) => device.cmd_dispatch(cb, groups[0], groups[1], groups[2]),
             Launch::Base { start, count } => device.cmd_dispatch_base(cb, start[0], start[1], start[2], count[0], count[1], count[2]),
+            Launch::Tail { start, count, partial } => {
+                // The word is at byte 4 of the fixed push range (`ring::PUSH_CS_PARTIAL`); `push_fixed` wrote 0 there, and the sub-launches without
+                // a last group come first, so a push is made only to change it. Every stage of the range (vkCmdPushConstants).
+                let mut current = 0u32;
+                for (base, n, word) in tail_split(start, count, partial) {
+                    if word != current {
+                        device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, rc::PUSH_CS_PARTIAL, &word.to_le_bytes());
+                        current = word;
+                    }
+                    device.cmd_dispatch_base(cb, base[0], base[1], base[2], n[0], n[1], n[2]);
+                }
+            }
             Launch::Indirect { buffer, offset } => device.cmd_dispatch_indirect(cb, buffer, offset),
         }
     }
@@ -7781,7 +8017,7 @@ impl CsGpu for VkGpu {
                     c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, object.pipeline_layout, at_set, &[set], &[]);
                 }
             }
-            record_vulkan_launch(&c.device, cb, launch);
+            record_vulkan_launch(&c.device, cb, object.pipeline_layout, launch);
         }
         Ok(())
     }

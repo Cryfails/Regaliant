@@ -24,12 +24,13 @@ const PS_INPUT_VGPRS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 
 /// amount of bits to shift": `Gfx9LdsDwGranularity = 128`, `Gfx9LdsDwGranularityShift = 7`. The field is bits 23:15 (Mesa
 /// `gfx103.json`, COMPUTE_PGM_RSRC2.LDS_SIZE).
 pub const LDS_UNIT_DWORDS: u32 = 128;
-/// The most workgroup memory a translation declares: 12288 dwords (48 KiB). The RDNA 2 ISA guide (section 2.3.1) lets "a single
-/// workgroup ... allocate up to 64kB of LDS space", and Vulkan's `maxComputeSharedMemorySize` is a device limit (the least it may
-/// report is 16 KiB), so what a device takes is checked where the pipeline is made; this bound is the one the store's compute path
-/// refuses above too (`store/compute.rs` `MAX_LDS_DWORDS`), 96 field units. A larger LDS_SIZE is the named refusal
-/// `lds_size_over_limit` (the translation keeps the old clamp so the old path is unchanged; the warning refuses the program).
-pub const LDS_MAX_DWORDS: u32 = 12_288;
+/// The most workgroup memory a translation declares: 16384 dwords (64 KiB), 128 field units. The RDNA 2 ISA guide (section 2.3.1) lets "a
+/// single workgroup ... allocate up to 64kB of LDS space", so no workgroup of the console has a larger LDS_SIZE and a field above it
+/// names an LDS no wave can have. Vulkan's `maxComputeSharedMemorySize` is a device limit (the least it may report is 16 KiB), so what a
+/// device takes is checked where the pipeline is made (`store/compute.rs` `device_workgroup_fits`, with the device's own figure); this bound is
+/// the one the store's compute path refuses above too (`store/compute.rs` `MAX_LDS_DWORDS`). A larger LDS_SIZE is the named refusal
+/// `lds_size_over_limit` (the warning refuses the program; the module clamps).
+pub const LDS_MAX_DWORDS: u32 = 16_384;
 
 pub(super) fn lds_dwords(rsrc2: u32) -> u32 {
     bits(rsrc2, 15, 9) * LDS_UNIT_DWORDS
@@ -337,6 +338,57 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 let (one, zero) = (tr.u(1), tr.u(0));
                 let lo = e(tr.b.select(tr.t.u32, None, valid, one, zero))?;
                 tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+            }
+            // The partial last group (`Spec::partial_tail`): an invocation whose thread id on an axis is at or past that axis' count in the
+            // dispatch's partial-group word (0: the whole axis) is a lane with no work-item and starts with its EXEC bit 0, as the padding lanes
+            // above do (RDNA 2 ISA, section 3.12.1, Table 6: EXEC is the "workitem valid mask"). The thread ids are cut from the thread index,
+            // x fastest, as everywhere above; an axis of one thread has no count (a count of 1 on it is the whole axis).
+            if let Some(word) = tr.cs_partial {
+                let [sx, sy, sz] = tr.spec.cs_local_size.map(|x| x.max(1));
+                let mut valid: Option<Word> = None;
+                for k in 0..3u32 {
+                    let size = [sx, sy, sz][k as usize];
+                    if size == 1 {
+                        continue;
+                    }
+                    let lid = match k {
+                        0 => {
+                            let kx = tr.u(sx);
+                            e(tr.b.u_mod(tr.t.u32, None, idx, kx))?
+                        }
+                        1 => {
+                            let kx = tr.u(sx);
+                            let q = e(tr.b.u_div(tr.t.u32, None, idx, kx))?;
+                            if sz == 1 {
+                                q
+                            } else {
+                                let ky = tr.u(sy);
+                                e(tr.b.u_mod(tr.t.u32, None, q, ky))?
+                            }
+                        }
+                        _ => {
+                            let kxy = tr.u(sx * sy);
+                            e(tr.b.u_div(tr.t.u32, None, idx, kxy))?
+                        }
+                    };
+                    let (shift, mask) = (tr.u(k * super::ring::CS_PARTIAL_BITS), tr.u((1 << super::ring::CS_PARTIAL_BITS) - 1));
+                    let moved = e(tr.b.shift_right_logical(tr.t.u32, None, word, shift))?;
+                    let count = e(tr.b.bitwise_and(tr.t.u32, None, moved, mask))?;
+                    let zero = tr.u(0);
+                    let whole = e(tr.b.i_equal(tr.t.bool_, None, count, zero))?;
+                    let inside = e(tr.b.u_less_than(tr.t.bool_, None, lid, count))?;
+                    let axis_ok = e(tr.b.logical_or(tr.t.bool_, None, whole, inside))?;
+                    valid = Some(match valid {
+                        Some(v) => e(tr.b.logical_and(tr.t.bool_, None, v, axis_ok))?,
+                        None => axis_ok,
+                    });
+                }
+                if let Some(valid) = valid {
+                    let exec = tr.sreg(crate::OP_EXEC_LO as u32)?;
+                    let zero = tr.u(0);
+                    let lo = e(tr.b.select(tr.t.u32, None, valid, exec, zero))?;
+                    tr.set_sreg(crate::OP_EXEC_LO as u32, lo)?;
+                }
             }
             // (Subgroup waves: lanes numbered within the subgroup, `T::lane`.)
             if !tr.sg_waves {

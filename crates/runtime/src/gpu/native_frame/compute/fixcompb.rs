@@ -498,7 +498,9 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
             fixed: 0,
             relative: false,
         }),
+        uses: Ok(reguse::Uses::default()),
         denorm32_left: false,
+        partial_tail: false,
     }
 }
 
@@ -801,12 +803,74 @@ pub(crate) fn fixcompb_fixture_batch() -> WitnessBatch {
     backing_interval(&mut cases);
     overwrite_operands(&mut cases);
     register_domains(&mut cases);
+    partial_tail_inputs(&mut cases);
     proof_operands(&mut cases);
     native_sampler_inputs(&mut cases);
     native_recording_inputs(&mut cases);
     launch_recording_inputs(&mut cases);
     table_reader_inputs(&mut cases);
     cases.batch
+}
+
+/// The partial last thread group rows (covcomp2): `partial_tail_of` for every field form (PARTIAL_TG_EN with every kind of count, thread dimensions,
+/// both, neither, a direct and an indirect launch) and `partial_tail_program` for every program form.
+fn partial_tail_inputs(cases: &mut Cases) {
+    use super::super::regs::PartialTail;
+    let full = [8u32, 4, 2];
+    let words = |half: [u32; 3]| -> [u32; 3] { std::array::from_fn(|k| (half[k] << 16) | full[k]) };
+    let (en, thread) = (INITIATOR_PARTIAL_TG_EN, INITIATOR_USE_THREAD_DIMENSIONS);
+    let tail = |counts: [u32; 3], inert_count: bool| Ok(PartialTail { counts, inert_count });
+    let groups = Some([3, 2, 1]);
+    let dim = Some([19, 4, 3]);
+    let domain = || varied("PARTIAL_TG_EN, USE_THREAD_DIMENSIONS and the NUM_THREAD_PARTIAL halves", "each form");
+    for (initiator, half, dim_in, expected) in [
+        // PARTIAL_TG_EN clear: the halves are not read.
+        (0, [0, 0, 0], groups, tail([0; 3], false)),
+        (0, [8, 4, 2], groups, tail([0; 3], false)),
+        (0, [5, 0, 0], groups, tail([0; 3], true)),
+        (0, [9, 4, 2], groups, tail([0; 3], true)),
+        // PARTIAL_TG_EN set: every axis 1 to its full count.
+        (en, [8, 4, 2], groups, tail([0; 3], false)),
+        (en, [3, 4, 2], groups, tail([3, 0, 0], false)),
+        (en, [8, 1, 1], groups, tail([0, 1, 1], false)),
+        (en, [7, 3, 1], groups, tail([7, 3, 1], false)),
+        (en, [0, 0, 0], groups, Err(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS)),
+        (en, [3, 0, 2], groups, Err(refusal::PARTIAL_GROUP)),
+        (en, [9, 4, 2], groups, Err(refusal::PARTIAL_GROUP)),
+        (en, [8, 5, 2], groups, Err(refusal::PARTIAL_GROUP)),
+        (en, [3, 4, 2], None, Err(refusal::PARTIAL_GROUP)),
+        (en, [8, 4, 2], None, tail([0; 3], false)),
+        // The dimensions in threads: the remainder of each axis is the last group's count.
+        (thread, [0, 0, 0], dim, tail([3, 0, 1], false)),
+        (thread, [0, 0, 0], Some([16, 8, 4]), tail([0; 3], false)),
+        (thread, [0, 0, 0], None, tail([0; 3], false)),
+        (thread | en, [3, 4, 1], dim, tail([3, 0, 1], false)),
+        (thread | en, [4, 4, 1], dim, Err(refusal::PARTIAL_GROUP)),
+        (thread, [5, 0, 0], dim, tail([3, 0, 1], true)),
+    ] {
+        check!(cases, PARTIAL_TAIL, domain(), expected, partial_tail_of(initiator, words(half), dim_in));
+    }
+    let mut masked = program(Vec::new());
+    masked.partial_tail = true;
+    let unmasked = program(Vec::new());
+    let mut lanes = masked.clone();
+    lanes.uses = Ok(reguse::Uses { lane_layout: true, ..Default::default() });
+    let mut size_word = masked.clone();
+    size_word.rsrc2 |= super::dispatch_seal::RSRC2_TG_SIZE_EN;
+    let mut unscanned = masked.clone();
+    unscanned.uses = Err("program_use_decode_failed");
+    let whole = PartialTail::default();
+    let some = PartialTail { counts: [3, 0, 0], inert_count: false };
+    for (tail, prog, expected) in [
+        (whole, &unmasked, None),
+        (some, &masked, None),
+        (some, &unmasked, Some((refusal::PARTIAL_TAIL_MODULE_UNMASKED, 0))),
+        (some, &lanes, Some((refusal::PARTIAL_GROUP_LANE_LAYOUT, 0))),
+        (some, &size_word, Some((refusal::PARTIAL_GROUP_LANE_LAYOUT, 0))),
+        (some, &unscanned, Some(("program_use_decode_failed", 0))),
+    ] {
+        check!(cases, PARTIAL_PROGRAM, varied("the program's partial-group form", "each form"), expected, partial_tail_program(&tail, prog));
+    }
 }
 
 fn contents_and_store_routes(cases: &mut Cases) {
@@ -1179,7 +1243,15 @@ fn overwrite_operands(cases: &mut Cases) {
 fn register_domains(cases: &mut Cases) {
     let mut prog = program(Vec::new());
     let mut regs = Regs::new();
-    for f in FIELDS.iter().filter(|f| f.space == Space::Sh) {
+    // The rules `Undefined` and `Unmodeled` are kept for any field a source leaves open or defines and nothing models; no field of the
+    // table holds them now (every compute field has its rule), so each is exercised on a stand-in field of COMPUTE_VMID, whose real rule
+    // (`WaveOnly`) no dispatch reads: the sealed branches keep their cases.
+    let stand_ins = [
+        Field { row: "stand-in", name: "stand-in Undefined field", space: Space::Sh, index: 0x214, lo: 0, bits: 4, rule: FieldRule::Undefined, why: "" },
+        Field { row: "stand-in", name: "stand-in Unmodeled field", space: Space::Sh, index: 0x214, lo: 0, bits: 4, rule: FieldRule::Unmodeled(1), why: "" },
+    ];
+    let fields: Vec<Field> = FIELDS.iter().chain(stand_ins.iter()).filter(|f| f.space == Space::Sh).copied().collect();
+    for f in fields.iter() {
         let max = f.mask() >> f.lo;
         // Field rules read only the comparison listed in FIELDS. The named
         // threshold and its adjacent encodings exhaust each ordering class.
@@ -1591,7 +1663,7 @@ fn launch_recording_inputs(cases: &mut Cases) {
             assert!(descs.is_empty());
             unsafe {
                 self.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
-                record_vulkan_launch(self.device, cb, launch);
+                record_vulkan_launch(self.device, cb, vk::PipelineLayout::null(), launch);
             }
             Ok(())
         }

@@ -47,6 +47,7 @@ const FLAGS: &[(&str, fn(&mut Spec))] = &[
     ("stencil_dropped", |s| s.stencil_dropped = !s.stencil_dropped),
     ("lane_pad", |s| s.lane_pad = !s.lane_pad),
     ("pops_interlock", |s| s.pops_interlock = !s.pops_interlock),
+    ("partial_tail", |s| s.partial_tail = !s.partial_tail),
 ];
 
 fn hash(s: &Spec) -> u64 {

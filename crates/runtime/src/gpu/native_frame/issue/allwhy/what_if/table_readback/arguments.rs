@@ -14,7 +14,7 @@ impl From<crate::gpu::native_frame::compute::Launch> for Arguments {
     fn from(launch: crate::gpu::native_frame::compute::Launch) -> Self {
         use crate::gpu::native_frame::compute::Launch;
         match launch {
-            Launch::Direct(count) | Launch::Base { count, .. } => Self::Dispatch(count),
+            Launch::Direct(count) | Launch::Base { count, .. } | Launch::Tail { count, .. } => Self::Dispatch(count),
             Launch::Indirect { buffer, offset } => Self::DispatchIndirect { buffer, offset },
         }
     }

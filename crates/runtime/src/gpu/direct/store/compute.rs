@@ -53,9 +53,10 @@ pub(crate) const MAX_USER_SGPRS: u32 = 16;
 /// The most workgroup invocations the build admits (the old rule, `precompile::local_ok`); the load
 /// checks the device's own limit.
 pub(crate) const MAX_WORKGROUP: u64 = 1024;
-/// The translator clamps workgroup memory above this many dwords with a warning
-/// (`translate/mem.rs`); native refuses instead.
-pub(crate) const MAX_LDS_DWORDS: u32 = 12_288;
+/// The most workgroup memory an RDNA 2 workgroup has: 16384 dwords, 64 kB (RDNA2 ISA 2.3.1), 128 LDS_SIZE units. The translator clamps above
+/// this with a warning (`translate/mem.rs` `LDS_MAX_DWORDS`); native refuses by name instead (`lds_size_over_isa_limit`). What the device
+/// holds is its own figure (`device_workgroup_fits`: `lds_over_limit`).
+pub(crate) const MAX_LDS_DWORDS: u32 = 16_384;
 
 /// The refusal of a workgroup of `local` invocations and `lds_dwords` of workgroup memory the device's limits do not hold
 /// (`offer::Offer::workgroup_fits`, under the engine's own ceilings `MAX_WORKGROUP` and `MAX_LDS_DWORDS`). Without a device offer
@@ -110,8 +111,12 @@ pub(crate) mod refusal {
     pub const PARTIAL_GROUP: &str = "partial_group";
     pub const WORKGROUP_OVER_LIMIT: &str = "workgroup_over_limit";
     pub const USER_SGPR_OVER_16: &str = "user_sgpr_over_16";
-    pub const TG_SIZE_SGPR: &str = "tg_size_sgpr";
+    /// COMPUTE_PGM_RSRC2.TG_SIZE_EN with a program that reads the thread group size word in a way that exposes its `ordered_append_term`
+    /// bits [17:6] (RDNA2 ISA 3.12.2 names the field, no source gives a value: `reguse::tg_size_term_read`).
+    pub const TG_SIZE_TERM_READ: &str = "tg_size_append_term_read";
     pub const LDS_OVER_LIMIT: &str = "lds_over_limit";
+    /// COMPUTE_PGM_RSRC2.LDS_SIZE above 128 units (16384 dwords): no wave of the console has more workgroup memory (RDNA2 ISA 2.3.1, "up to 64kB").
+    pub const LDS_SIZE_OVER_ISA_LIMIT: &str = "lds_size_over_isa_limit";
     pub const RESOURCE_SPEC_UNKNOWN: &str = "resource_spec_unknown";
     pub const RESOURCE_SPEC_COUNT: &str = "resource_spec_count";
     pub const TRANSLATE_REFUSED: &str = "translate_refused";
@@ -385,6 +390,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         lane_identity: true,
         stencil_dropped: false,
         lane_pad: false,
+        partial_tail: false,
         vertex_input_limit: None,
         float_mode: Some(regs.float_mode()),
         vgprs: Some(regs.vgprs(wave64)),
@@ -722,11 +728,8 @@ pub(crate) fn lowering_threads(regs: &ComputeRegs) -> Result<u64, Refusal> {
     if regs.user_sgprs() > MAX_USER_SGPRS {
         return Err(Refusal::with(refusal::USER_SGPR_OVER_16, regs.user_sgprs().to_string()));
     }
-    if regs.rsrc2 & RSRC2_TG_SIZE_EN != 0 {
-        return Err(Refusal::new(refusal::TG_SIZE_SGPR));
-    }
     if regs.lds_dwords() > MAX_LDS_DWORDS {
-        return Err(Refusal::with(refusal::LDS_OVER_LIMIT, regs.lds_dwords().to_string()));
+        return Err(Refusal::with(refusal::LDS_SIZE_OVER_ISA_LIMIT, regs.lds_dwords().to_string()));
     }
     // The device's maxComputeWorkGroupInvocations, maxComputeWorkGroupSize and maxComputeSharedMemorySize.
     device_workgroup_fits(regs.num_thread, regs.lds_dwords())?;
@@ -734,6 +737,13 @@ pub(crate) fn lowering_threads(regs: &ComputeRegs) -> Result<u64, Refusal> {
 }
 
 pub(crate) fn lowering_lanes(insts: &[rdna::Inst], regs: &ComputeRegs, wave64: bool, threads: u64, check: bool) -> Result<super::lanes::Scan, Refusal> {
+    // TG_SIZE_EN: the translation builds the word (`translate/mem.rs` `tg_size_sgpr`: wave count, wave id, first wave) with the append term 0;
+    // a program that can see the term's bits is refused by name.
+    if regs.rsrc2 & RSRC2_TG_SIZE_EN != 0 {
+        if let Some(pc) = crate::gpu::native_frame::compute::reguse::tg_size_term_read(insts, regs.rsrc2) {
+            return Err(Refusal::with(refusal::TG_SIZE_TERM_READ, format!("pc {pc:#x}")));
+        }
+    }
     let lanes = if check { super::lanes::scan(insts, wave64, threads, u64::from(regs.lds_dwords()) * 4) } else { Default::default() };
     if let Some(form) = lanes.refused {
         return Err(Refusal::with(refusal::CROSS_LANE_UNPROVEN, form));
@@ -748,6 +758,9 @@ pub(crate) fn specialization_spec(regs: &ComputeRegs, wave64: bool, specs: Vec<R
     // feedback is selected from the Vulkan offer and the program's samples.
     spec.addresses = addresses || (bindless && plan.resources.iter().any(|r| matches!(r.kind, ResKind::Buffer | ResKind::Global)));
     spec.lod_stats = crate::gpu::native_frame::lodfeed::stage_wants(offer, bindless, insts, Stage::Compute);
+    // The partial last thread group (covcomp2): the module reads the per-dispatch partial-group push word of the fixed layout, which only the bindless
+    // form has, and masks the invocations past it. A group of one thread has no partial group. `specialize` clears it where the translation declines.
+    spec.partial_tail = bindless && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 1;
     spec
 }
 
@@ -781,6 +794,9 @@ pub(crate) fn specialize(
         spec.lane_pad = true;
         translated = translate(&spec)?;
     }
+    // A translation that declined the partial-group word (`Output::partial_tail` false: wave-mask and subgroup-wave modes) made the module it makes
+    // without the flag, so the spec says so: the store never records a module as masking that does not.
+    spec.partial_tail &= translated.out.partial_tail;
     Ok((spec, translated))
 }
 
@@ -1088,6 +1104,8 @@ pub(crate) struct Facts {
     pub rsrc1: u32,
     /// The program's highest named VGPR plus one, made once from the stored code when the program is added (`CsProgram::vgprs`).
     pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
+    /// What the program's code does with PRIV, FWD_PROGRESS, SCRATCH_EN and SHARED_VGPR_CNT (`CsProgram::uses`), scanned once at insert.
+    pub uses: Result<crate::gpu::native_frame::compute::reguse::Uses, &'static str>,
     pub rsrc2: u32,
     pub local_size: [u32; 3],
     pub bindings: Vec<CsBinding>,
@@ -1110,6 +1128,8 @@ pub(crate) struct Facts {
     /// The module's f32 denormals are the device's (`spirv_code::denorm32_left` of the program's own float mode against what the device
     /// reports it offers; the store's key holds those offers).
     pub denorm32_left: bool,
+    /// The module masks a partial last thread group (`Spec::partial_tail`, honoured: the stored spec carries the flag only then).
+    pub partial_tail: bool,
 }
 
 impl Facts {
@@ -1182,6 +1202,7 @@ impl ComputeIndex {
             program_id: program.id(),
             rsrc1: regs.rsrc1,
             vgprs: rdna::vgprs::vgpr_extent_bounded_words(&program.cs.code).map_err(|r| r.name),
+            uses: crate::gpu::native_frame::compute::reguse::uses_of_words(&program.cs.code, regs.rsrc2),
             rsrc2: regs.rsrc2,
             local_size: spec.cs_local_size,
             bindings: resources.iter().map(|r| CsBinding { res: r.res, kind: r.kind, writes: r.writes }).collect(),
@@ -1196,6 +1217,7 @@ impl ComputeIndex {
             spirv_hash: program.cs.spirv_hash,
             addresses: spec.addresses,
             denorm32_left: spec.float_mode.is_some_and(|fm| crate::gpu::spirv_code::denorm32_left(fm, &crate::gpu::vk::float_facts())),
+            partial_tail: spec.partial_tail,
         };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: spec.wave64 } };
         let entry = self.by_id.entry(id).or_default();
@@ -1236,7 +1258,12 @@ impl ComputeIndex {
         if many.is_empty() {
             return Err(lookup::STORE_MISS);
         }
-        let same: Vec<&Facts> = many.into_iter().filter(|f| f.rsrc2 == header.rsrc2 && f.local_size == header.local).collect();
+        // The stored header that is the dispatch's own word comes first; failing one, a header that differs only in the exception enables
+        // of a program with no trap handler (`rsrc2_matches_header`: the translation reads none of those bits).
+        let mut same: Vec<&Facts> = many.iter().copied().filter(|f| f.rsrc2 == header.rsrc2 && f.local_size == header.local).collect();
+        if same.is_empty() {
+            same = many.into_iter().filter(|f| crate::gpu::native_frame::compute::rsrc2_matches_header(header.rsrc2, f.rsrc2) && f.local_size == header.local).collect();
+        }
         if same.is_empty() {
             return Err(lookup::STORE_HEADER_UNMATCHED);
         }
@@ -1278,9 +1305,13 @@ impl ComputeIndex {
     ) -> Result<&Facts, &'static str> {
         let forms = self.by_id.get(id).ok_or(lookup::STORE_MISS)?;
         let key = rsrc1 & TRANSLATION_RSRC1_MASK;
-        let mut candidates = forms.iter().filter(|f| {
-            f.rsrc2 == header.rsrc2 && f.local_size == header.local && f.rsrc1 & TRANSLATION_RSRC1_MASK == key
-        }).peekable();
+        // The stored word equal to the dispatch's own first; else one that differs only in the exception enables of a program with no
+        // trap handler (`rsrc2_matches_header`).
+        let select = |relaxed: bool| forms.iter().filter(move |f| {
+            let header_matches = if relaxed { crate::gpu::native_frame::compute::rsrc2_matches_header(header.rsrc2, f.rsrc2) } else { f.rsrc2 == header.rsrc2 };
+            header_matches && f.local_size == header.local && f.rsrc1 & TRANSLATION_RSRC1_MASK == key
+        });
+        let mut candidates = select(select(false).next().is_none()).peekable();
         let Some(first) = candidates.peek().copied() else {
             return Err(lookup::STORE_HEADER_UNMATCHED);
         };
@@ -1357,7 +1388,7 @@ impl ComputeIndex {
 
     fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
-        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs, denorm32_left: facts.denorm32_left })
+        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs, uses: facts.uses, denorm32_left: facts.denorm32_left, partial_tail: facts.partial_tail })
     }
 
     fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {
@@ -1732,9 +1763,16 @@ mod tests {
         assert_eq!(ok(rsrc2(2, 0), [64 | 1 << 16, 1, 1]), refusal::PARTIAL_GROUP);
         assert_eq!(ok(rsrc2(17, 0), [64, 1, 1]), refusal::USER_SGPR_OVER_16);
         assert_eq!(ok(rsrc2(16, 0), [64, 1, 1]), "");
-        assert_eq!(ok(rsrc2(2, 0) | RSRC2_TG_SIZE_EN, [64, 1, 1]), refusal::TG_SIZE_SGPR);
-        assert_eq!(ok(rsrc2(2, 96), [64, 1, 1]), "");
-        assert_eq!(ok(rsrc2(2, 97), [64, 1, 1]), refusal::LDS_OVER_LIMIT);
+        // TG_SIZE_EN is taken: the one-wave group builds the word, and a program that reads it whole is the named refusal.
+        assert_eq!(ok(rsrc2(2, 0) | RSRC2_TG_SIZE_EN, [64, 1, 1]), "");
+        // Row sh-0233 (LDS_SIZE): every unit count up to the ISA's 64 kB is taken (the device's own limit is `lds_over_limit`: no device here),
+        // above it no workgroup of the console exists.
+        for units in [0, 1, 17, 96, 97, 100, 127, 128] {
+            assert_eq!(ok(rsrc2(2, units), [64, 1, 1]), "", "units {units}");
+        }
+        for units in [129, 130, 255, 511] {
+            assert_eq!(ok(rsrc2(2, units), [64, 1, 1]), refusal::LDS_SIZE_OVER_ISA_LIMIT, "units {units}");
+        }
     }
 
     #[test]
@@ -2010,7 +2048,10 @@ mod tests {
         let a = lower(&capture(rsrc2(2, 0), [64, 1, 1]), true, None).ok().unwrap();
         let b = lower(&capture(rsrc2(3, 0), [64, 1, 1]), true, None).ok().unwrap();
         let c = lower(&capture(rsrc2(2, 0), [32, 2, 1]), true, None).ok().unwrap();
-        for l in [&a, &b, &c] {
+        // A program stored WITH a trap handler (TRAP_PRESENT and an exception enable in its word): its whole word is its header.
+        let trap = rdna::translate::RSRC2_TRAP_PRESENT;
+        let d = lower(&capture(rsrc2(2, 0) | trap | (1 << 24), [16, 1, 1]), true, None).ok().unwrap();
+        for l in [&a, &b, &c, &d] {
             index.insert(&l.program, &l.resources).unwrap();
         }
         let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
@@ -2020,6 +2061,18 @@ mod tests {
         assert_eq!(by(rsrc2(2, 0), [64, 1, 1]), Ok(a.program.id()));
         assert_eq!(by(rsrc2(3, 0), [64, 1, 1]), Ok(b.program.id()));
         assert_eq!(by(rsrc2(2, 0), [32, 2, 1]), Ok(c.program.id()));
+        // Rows sh-0231, sh-0232: the exception enables (EXCP_EN [30:24], EXCP_EN_MSB [14:13]) are no part of the header of a program with no
+        // trap handler (the translation reads none of them), so a dispatch that differs only in them finds the stored program, and the
+        // stored word equal to the dispatch's own still comes first.
+        for excp in [1u32 << 24, 0x7F << 24, 3 << 13, (0x7F << 24) | (3 << 13)] {
+            assert_eq!(by(rsrc2(2, 0) | excp, [64, 1, 1]), Ok(a.program.id()), "{excp:#x}");
+            assert_eq!(by(rsrc2(3, 0) | excp, [64, 1, 1]), Ok(b.program.id()), "{excp:#x}");
+        }
+        // With a trap handler in either word the whole word is compared: a differing exception enable, or the trap bit alone, is unmatched.
+        assert_eq!(by(rsrc2(2, 0) | trap, [64, 1, 1]).err(), Some(lookup::STORE_HEADER_UNMATCHED));
+        assert_eq!(by(rsrc2(2, 0) | trap | (1 << 24), [16, 1, 1]), Ok(d.program.id()));
+        assert_eq!(by(rsrc2(2, 0) | trap | (2 << 24), [16, 1, 1]).err(), Some(lookup::STORE_HEADER_UNMATCHED));
+        assert_eq!(by(rsrc2(2, 0) | (1 << 24), [16, 1, 1]).err(), Some(lookup::STORE_HEADER_UNMATCHED));
         // A header no stored program has is named, never the nearest; an id that is not stored is a miss.
         assert_eq!(by(rsrc2(4, 0), [64, 1, 1]).err(), Some(lookup::STORE_HEADER_UNMATCHED));
         let miss = ComputeId { cs: std::num::NonZeroU64::new(1).unwrap(), spec: contract::ComputeSpec { wave64: true } };

@@ -663,6 +663,137 @@ pub(super) fn check_partial_enable<P: EvaluationPolicy>(
     )
 }
 
+pub(super) const PARTIAL_TAIL: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::whole_launch",
+    check: "dispatch.partial_tail",
+    part: "0",
+    prerequisite: "dispatch packet decoded",
+};
+
+/// The last-group thread counts of a direct or indirect dispatch (covcomp2): what the dispatch initiator and COMPUTE_NUM_THREAD_X/Y/Z say about
+/// a last thread group with fewer threads than the group. `words` are the three COMPUTE_NUM_THREAD registers ([15:0] NUM_THREAD_FULL, [31:16]
+/// NUM_THREAD_PARTIAL), `dim` the packet's direct dimensions (None for an indirect dispatch, whose dimensions are in GPU memory).
+///
+/// Sources: Mesa gfx103.json (COMPUTE_NUM_THREAD_X: NUM_THREAD_FULL [15:0], NUM_THREAD_PARTIAL [31:16]; COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN [1],
+/// USE_THREAD_DIMENSIONS [5]) and RADV `radv_get_dispatch_params` / `radv_emit_dispatch_packets` (mesa-radv_cmd_buffer.c lines 15724-15848): an
+/// unaligned launch writes per axis the thread count of the last group, "If aligned, these should be an entire block size, not 0", and sets
+/// PARTIAL_TG_EN only when one count differs from the block size; with the bit clear NUM_THREAD_PARTIAL is 0 (`memset`, a launch that is not
+/// unaligned) and with it set every axis holds 1 to the block size. Its async-compute path keeps the dimensions in threads (USE_THREAD_DIMENSIONS)
+/// together with PARTIAL_TG_EN and the same counts, and an unaligned indirect dispatch sets USE_THREAD_DIMENSIONS alone (:15750-15752). So:
+/// * PARTIAL_TG_EN set: each axis holds 1 to its full count; a count equal to the full count is a whole last group (count 0 in the result), any other
+///   is the thread count of the last group. All three zero is `partial_tg_en_without_counts` (RADV never writes it); a count above the full count
+///   or 0 on an axis (no source writes either) is refused `partial_group`.
+/// * USE_THREAD_DIMENSIONS with direct dimensions: the last group of an axis has `dim mod full` threads (0: a whole last group), as the hardware
+///   cuts the dimension in threads into groups (RADV passes `ceil(dim / block)` groups and the remainder as the partial count). With
+///   PARTIAL_TG_EN also set the two must agree, else refused `partial_group`.
+/// * PARTIAL_TG_EN clear: the NUM_THREAD_PARTIAL halves are not read (the bit is the enable, and RADV writes the full count there); counted
+///   (`PartialTail::inert_count`) when one holds a count that is neither 0 nor the full count.
+/// * An indirect dispatch has no CPU-known last group: a count the enable bit gives on one is refused `partial_group`; thread dimensions in GPU
+///   memory are the named gap `dispatch_indirect_thread_dims_tail` (counted, `launch_rule_notes`).
+/// A count is at most 1023 (a last group has fewer threads than the group, and a group has at most 1024), so the push word's 10-bit fields hold it.
+/// Cost: a few compares per dispatch with a nonzero half or thread dimensions; the dispatches of the saved frames take the first compare.
+#[inline(always)]
+fn decide_partial_tail_of<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    initiator: u32,
+    words: [u32; 3],
+    dim: Option<[u32; 3]>,
+) -> Result<PartialTail, &'static str> {
+    let enable = initiator & INITIATOR_PARTIAL_TG_EN != 0;
+    let thread = initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
+    let full = words.map(|w| (w & 0xFFFF).max(1));
+    let half = words.map(|w| w >> 16);
+    let mut counts = [0u32; 3];
+    let mut inert_count = false;
+    if enable {
+        if half == [0; 3] {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.no_counts", Err(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
+        }
+        if (0..3).any(|k| half[k] == 0 || half[k] > full[k]) {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.out_of_range", Err(refusal::PARTIAL_GROUP));
+        }
+        counts = std::array::from_fn(|k| if half[k] == full[k] { 0 } else { half[k] });
+        if dim.is_none() && counts != [0; 3] {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.indirect", Err(refusal::PARTIAL_GROUP));
+        }
+    } else {
+        inert_count = (0..3).any(|k| half[k] != 0 && half[k] != full[k]);
+    }
+    if thread && let Some(dim) = dim {
+        let cut: [u32; 3] = std::array::from_fn(|k| dim[k] % full[k]);
+        if enable && cut != counts {
+            return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.disagrees", Err(refusal::PARTIAL_GROUP));
+        }
+        counts = cut;
+    }
+    if counts != [0; 3] {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.tail", Ok(PartialTail { counts, inert_count }))
+    } else if inert_count {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.inert_without_enable", Ok(PartialTail { counts, inert_count }))
+    } else {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.whole", Ok(PartialTail::default()))
+    }
+}
+
+#[inline(always)]
+pub(super) fn partial_tail_of<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    initiator: u32,
+    words: [u32; 3],
+    dim: Option<[u32; 3]>,
+) -> Result<PartialTail, &'static str> {
+    let decision = decide_partial_tail_of(evaluation, initiator, words, dim);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.partial_tail.use", decision)
+}
+
+pub(super) const PARTIAL_PROGRAM: RowKey<'static> = RowKey {
+    family: "wifcomp",
+    owner: "compute.rs::registers_refusal",
+    check: "dispatch.partial_tail.program",
+    part: "0",
+    prerequisite: "dispatch selected",
+};
+
+/// COMPUTE_PGM_RSRC2.TG_SIZE_EN (bit 10): the launch gives the program the thread group size word (waves in the group, wave id), a count of waves that
+/// a partial last group would change (RDNA 2 ISA, COMPUTE_PGM_RSRC2).
+pub(in crate::gpu::native_frame) const RSRC2_TG_SIZE_EN: u32 = 1 << 10;
+
+/// A launch with a partial last group runs only a program whose module masks it (`CsProgram::partial_tail`: the module reads the partial-group
+/// push word) and whose result cannot depend on which invocations share a wave (`reguse::Uses::lane_layout`, no AMD text says how the threads of a
+/// partial group are packed into waves), with no thread group size word (RSRC2.TG_SIZE_EN: the wave count in it is the group's, ISA 3.12.2).
+/// A launch of whole groups takes none of these. Cost: one compare of three words per dispatch; the program checks only for a partial launch.
+#[inline(always)]
+fn decide_partial_tail_program<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    tail: &PartialTail,
+    prog: &CsProgram,
+) -> Option<(&'static str, u32)> {
+    if tail.counts == [0; 3] {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.whole", None);
+    }
+    if !prog.partial_tail {
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.unmasked", Some((refusal::PARTIAL_TAIL_MODULE_UNMASKED, 0)));
+    }
+    match prog.uses {
+        Err(why) => rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.unscanned", Some((why, 0))),
+        Ok(uses) if uses.lane_layout || prog.rsrc2 & RSRC2_TG_SIZE_EN != 0 => {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.lane_layout", Some((refusal::PARTIAL_GROUP_LANE_LAYOUT, 0)))
+        }
+        Ok(_) => rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.program.carried", None),
+    }
+}
+
+#[inline(always)]
+pub(super) fn partial_tail_program<P: EvaluationPolicy>(
+    evaluation: &mut Evaluation<'_, P>,
+    tail: &PartialTail,
+    prog: &CsProgram,
+) -> Option<(&'static str, u32)> {
+    let decision = decide_partial_tail_program(evaluation, tail, prog);
+    rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.partial_tail.program.use", decision)
+}
+
 pub(super) const INDIRECT_START: RowKey<'static> = RowKey {
     family: "wifcomp",
     owner: "compute.rs::run_observation",
@@ -813,7 +944,7 @@ fn decide_check_store_header_match<P: EvaluationPolicy>(
     regs: &Regs,
     prog: &CsProgram,
 ) -> bool {
-    if local == prog.object.local_size && regs.get(Space::Sh, REG_RSRC2) == prog.rsrc2 {
+    if local == prog.object.local_size && rsrc2_matches_header(regs.get(Space::Sh, REG_RSRC2), prog.rsrc2) {
         rdna::decide!(
             P,
             evaluation,

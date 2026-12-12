@@ -1109,3 +1109,44 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
     mod depth_array;
     mod depth_cube;
 }
+
+/// covdesc2t3 R24 (COVDESC-0024): a DCC texture whose metadata a whole proven fill sets to `DCC_UNCOMPRESSED` (0xFF in every byte: Mesa `si_pipe.h`, PAL `Gfx9DccClearColor`) is plain:
+/// its data bytes are texels, so it has no start hole. A fill that covers more is as good; a partial one, a clear code, any other byte, a word that is not one byte four times, no
+/// fill and a T# with no DCC are not plain (the hole `texture_dcc` or the clear route stays).
+#[test]
+fn covdesc2t3_a_dcc_texture_whose_metadata_is_filled_uncompressed_is_plain() {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (width, height) = (3840u32 - 1, 2160u32 - 1);
+    let words_of = |dcc: bool| {
+        let on = if dcc { DCC_ENABLE | DCC_PIPE_ALIGNED } else { 0 };
+        [0x0010_0000, (56 << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f]
+    };
+    let s = texture_spec(&words_of(true)).unwrap();
+    let (lo, size) = texture_dcc_meta(&s).unwrap();
+    let run = |spec: &TextureSpec, fill: Option<(u64, u64, u32)>| {
+        let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
+        if let Some((a, b, word)) = fill {
+            im.refills.meta.add(a, b, word);
+        }
+        let plain = im.texture_dcc_plain(spec);
+        let held = !matches!(im.refills.meta.find(lo, lo + size), metaclear::Found::None);
+        (plain, held, im.frame_census.fill_lines.clone())
+    };
+    let uncompressed = u32::MAX;
+    let (plain, held, lines) = run(&s, Some((lo, lo + size, uncompressed)));
+    assert!(plain && held, "the fill stays pending for a target that binds it");
+    assert!(lines.iter().any(|l| l.contains("plain (uncompressed metadata)")), "{lines:?}");
+    // A fill that covers the range and more.
+    assert!(run(&s, Some((lo, lo + size + 0x1000, uncompressed))).0);
+    assert!(run(&s, Some((lo.saturating_sub(0x100), lo + size, uncompressed))).0);
+    // Must change nothing: a partial fill, a clear code, another byte, a word that is not one byte four times, no fill and a T# with no DCC are not plain.
+    assert!(!run(&s, Some((lo + 0x100, lo + size, uncompressed))).0, "partial");
+    assert!(!run(&s, Some((lo, lo + size - 0x100, uncompressed))).0, "partial");
+    for byte in [0x00u8, 0x20, 0x40, 0x80, 0xC0, 0x10, 0xFE, 0x7F] {
+        assert!(!run(&s, Some((lo, lo + size, u32::from_ne_bytes([byte; 4])))).0, "code {byte:#x}");
+    }
+    assert!(!run(&s, Some((lo, lo + size, 0xFFFF_FF00))).0, "not one byte");
+    assert!(!run(&s, None).0, "nobody filled it");
+    let plain_t = texture_spec(&words_of(false)).unwrap();
+    assert!(!run(&plain_t, Some((lo, lo + size, uncompressed))).0, "a T# with no DCC");
+}

@@ -180,9 +180,14 @@ pub mod name {
     pub const TEXTURE_3D: &str = "texture_3d_unmodeled";
     /// A 3D T# whose swizzle mode is not the one the extent is sized for (64 KiB S, mode 9).
     pub const TEXTURE_3D_MODE: &str = "texture_3d_mode_unmodeled";
-    /// A 3D UAV T# (ARRAY_PITCH bit 0, RDNA2 ISA Table 45) of another level than 0 or of a resource with a mip chain: the T# does not carry the resource's depth, which the byte offset of a
-    /// level past 0 needs.
+    /// A 3D UAV T# (ARRAY_PITCH bit 0, RDNA2 ISA Table 45) of another level than 0 or of a resource with a mip chain read as a texture: in UAV mode the T#'s DEPTH is the last slice of
+    /// the bound level, not "Depth-1 of Mip0" (ISA Table 45 bits 163:160 "depth w.r.t. mip level specified"; Mesa `ac_descriptors.c`: "In SRV mode, BASE_ARRAY is ignored and DEPTH is the
+    /// last slice of mipmap level 0. In UAV mode, BASE_ARRAY is the first slice and DEPTH is the last slice of the bound level"), so the volume's level 0 depth, which the byte
+    /// offset of a level past 0 needs, is in no field of the T# (covdesc2t3 R7c).
     pub const TEXTURE_3D_UAV_DEPTH: &str = "texture_3d_uav_depth_unknown";
+    /// A 3D UAV T# of a level above 0 whose window of slices (`DEPTH + 1`) is deeper than that level of the volume the image store made (covdesc2t4, `resolve_volume_uav_level`):
+    /// the T# and the image disagree, so no view is made.
+    pub const TEXTURE_3D_UAV_WINDOW: &str = "texture_3d_uav_window_past_level";
     /// A 3D UAV T# whose window of slices does not start at slice 0 (BASE_ARRAY nonzero): a sliced view (`VkImageViewSlicedCreateInfoEXT`, `VK_EXT_image_sliced_view_of_3d`), which the
     /// device layer does not enable.
     pub const TEXTURE_3D_SLICE_VIEW: &str = "texture_3d_slice_view_unavailable";
@@ -561,8 +566,14 @@ pub mod name {
     /// texture"), made as a 1x1 zero stand-in image of the shader's own dimension (covdesc2t2 R3). Counted per use (defined behavior, not an inert bit).
     pub const NOTED_T_UNBOUND: &str = "noted_t_unbound_resource";
     /// An unbound resource that a shader both stores to and loads from: the stores are dropped and the loads return zero on the console, which one scratch
-    /// image cannot give (a load would read what a store wrote): refused by name (covdesc2t2 R3).
+    /// image cannot give (a load would read what a store wrote): refused by name (covdesc2t2 R3). The PC way is a null storage image descriptor (robustness2
+    /// `nullDescriptor`: reads zero, writes discarded), which the image store has no surface for (every surface is a `VkImage` with a layout and a barrier); an integer scratch
+    /// stand-in of an atomic that returns no value (covdesc2t3 R3b) reads nothing and is not this refusal.
     pub const TEXTURE_UNBOUND_STORAGE_READ: &str = "texture_unbound_storage_read";
+    /// An unbound T# (FORMAT INVALID or in no AMD table) that the PS5 reads as zeros and drops the writes of, in a form no image can serve (a returning atomic, a store beside a
+    /// load, a depth comparison of a 3D or multisampled resource): the PC way is a null descriptor (VK_EXT_robustness2 `nullDescriptor`: loads return zero, stores and atomics are
+    /// discarded), and this device does not offer the feature (covdesc2t4).
+    pub const TEXTURE_NULL_DESCRIPTOR: &str = "texture_null_descriptor_unavailable";
     /// Census count, never a refusal (G391, `cgimgpipes`): the surfaces the frame put in the store whose layout takes the chip-wide pipe input without a
     /// game record of its own (`detile::pipes_chip_wide`: an XOR mode with a pattern table at an element size the game's records of modes 24 and 27
     /// do not cover), once each by base.
@@ -1765,6 +1776,16 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+        // A NULL stand-in of an unbound resource (covdesc2t4) names no image: no surface is made, no use declared, no layout changed, nothing entered in the ledger.
+        if let Some(null) = null_stand_in(tsharp)? {
+            return Ok(null);
+        }
+        // A 3D UAV T# of a level above 0 is the plain storage view of that level of the volume the store made, over a window of its slices (covdesc2t4).
+        let (resolved, window) = match self.resolve_volume_uav_level(tsharp, write)? {
+            Some((words, window)) => (words, Some(window)),
+            None => (*tsharp, None),
+        };
+        let tsharp = &resolved;
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
         // newer bytes of are served before it (outside any rendering instance).
@@ -1777,7 +1798,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             self.note_texture_compression(tsharp)?;
         }
         self.refill_for_texture(io, tsharp, write, uses, checked.as_ref())?;
-        let s = self.texture_surface(io, tsharp, write, uses, checked)?;
+        let s = self.texture_surface(io, tsharp, write, uses, checked, window)?;
         self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
@@ -2512,7 +2533,15 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn survey_texture(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Vec<&'static str> {
-        self.survey_texture_impl::<false>(tsharp, write, uses, None)
+        match self.resolve_volume_uav_level(tsharp, write) {
+            Err(why) => vec![why],
+            Ok(Some((words, _))) => self.survey_texture_impl::<false>(&words, write, uses, None),
+            Ok(None) => self.survey_texture_impl::<false>(tsharp, write, uses, None),
+        }
+    }
+
+    fn uav_level_words(&self, tsharp: &[u32; 8], write: bool) -> Option<[u32; 8]> {
+        self.resolve_volume_uav_level(tsharp, write).ok().flatten().map(|(words, _)| words)
     }
 
     fn observe_texture(&self, arena: &dyn Arena, tsharp: &[u32; 8], write: bool, uses: ImageUses, evidence: &mut super::issue::allwhy::Evidence) {
@@ -2522,6 +2551,15 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         // refill, then the surface's own checks (`texture_surface_of`) and its creation. The first refusal is the native stop; a later
         // step's refusals are research lines (`NativeStop`).
         let mut stop = super::issue::allwhy::NativeStop::default();
+        // A 3D UAV T# of a level above 0 is observed as the storage view of that level of the volume the store made (`resolve_volume_uav_level`, covdesc2t4).
+        let resolved = match self.resolve_volume_uav_level(tsharp, write) {
+            Ok(r) => r.map(|(words, _)| words),
+            Err(why) => {
+                stop.refuse(evidence, why, None);
+                return;
+            }
+        };
+        let tsharp = resolved.as_ref().unwrap_or(tsharp);
         let spec = tsharp::observe_spec(tsharp, uses, write, &mut stop, evidence);
         self.observe_texture_planes(arena, tsharp, write, spec.as_ref(), &mut stop, evidence);
         let Some(spec) = spec else { return };

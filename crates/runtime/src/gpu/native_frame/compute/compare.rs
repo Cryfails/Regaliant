@@ -273,7 +273,8 @@ pub(super) fn check_view(t: &[u32; 8], surface: &Surface, images: &mut dyn Image
     } else if !supported {
         return Err(draw_refusal::COMPARE_SAMPLER_FORMAT);
     }
-    if (t[3] & 7) != 4 {
+    // (The stand-in of an unbound resource has the constant 0 for every select by its own rule, so that the compare result is the zero the unbound read gives: covdesc2t3 R3b.)
+    if (t[3] & 7) != 4 && !crate::gpu::native_frame::images::is_unbound_base(crate::gpu::desc::Tsharp::decode(t).base) {
         return Err(draw_refusal::COMPARE_SAMPLER_SWIZZLE);
     }
     Ok(())
@@ -294,7 +295,10 @@ pub(super) fn check_views(pairs: &[(usize, usize)], slots: &ComputeSlots, bound:
                     if *written {
                         return Err(Why::at(IMAGE_WRITTEN, surface.base));
                     }
-                    check_view(words, surface, images).map_err(|n| Why::at(n, surface.base))?;
+                    // (A NULL stand-in of an unbound resource has no view to check: its Dref reads the null descriptor, zero; covdesc2t4.)
+                    if !surface.is_null() {
+                        check_view(words, surface, images).map_err(|n| Why::at(n, surface.base))?;
+                    }
                 }
                 Bound::Table { res, entries, .. } if *res == img => {
                     seen = true;

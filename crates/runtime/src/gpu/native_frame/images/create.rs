@@ -1532,7 +1532,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     range.base_array_layer = p.skip_layers;
                     range.layer_count = p.layers - p.skip_layers;
                 }
-                unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                if aspect.contains(vk::ImageAspectFlags::DEPTH) {
+                    // The depth stand-in of an unbound resource (`StandIn::Depth`, covdesc2t3): its depth is the zero of the colour clear (vkCmdClearDepthStencilImage,
+                    // "aspectMask ... DEPTH_BIT": the aspect is the one the image has; nothing else makes a depth image by a colour clear value).
+                    let depth_value = vk::ClearDepthStencilValue { depth: unsafe { value.float32[0] }, stencil: 0 };
+                    unsafe { c.device.cmd_clear_depth_stencil_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &depth_value, &[range]) };
+                } else {
+                    unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                }
                 Ok((Vec::new(), None, Vec::new()))
             }
             None => {

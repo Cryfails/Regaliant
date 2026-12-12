@@ -1929,6 +1929,10 @@ pub(super) mod seam_consumer {
         }
         fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
             self.textures.push((*t, write));
+            // A NULL stand-in of an unbound resource: no image, as the image store answers it (covdesc2t4).
+            if let Some(null) = crate::gpu::native_frame::images::null_stand_in(t)? {
+                return Ok(null);
+            }
             Ok(Surface {
                 base: (t[0] as u64) << 8,
                 image: vk::Image::from_raw(70),
@@ -3642,6 +3646,66 @@ pub(super) mod seam_consumer {
         // (the fake gives the slot of the binding asked for: the stored binding it is asked in is the translation's own)
         assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done);
         assert_eq!(t.gpu.lock().requests[0].0, array + 3);
+    }
+
+    /// The program of `image_program` with an image atomic in place of the load: `glc` returns the value the memory held.
+    fn image_atomic_program(glc: bool) -> Vec<u32> {
+        use rdna::tables::{MIMG, MUBUF};
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        vec![
+            (0x3C << 26) | (op(MIMG, "image_atomic_umax") << 18) | (1 << 8) | (1 << 3) | if glc { 1 << 13 } else { 0 },
+            4 << 8,
+            (0x38 << 26) | (op(MUBUF, "buffer_store_dwordx4") << 18) | (1 << 13),
+            4 << 8 | 2 << 16 | 0x80 << 24,
+            0xBF81_0000,
+        ]
+    }
+
+    /// covdesc2t4 R3c (COVDESC-0003e): an atomic that returns the value on an unbound T# (all zeros) is bound as the NULL stand-in: the bind block holds 0 (element 0 of the array, the
+    /// table's null descriptor: reads and returned values are zero, the atomic is discarded), no slot is asked of the table and no descriptor is written; a device without `nullDescriptor`
+    /// refuses the dispatch. An atomic that returns nothing keeps its scratch image and its own slot (must change nothing).
+    #[test]
+    fn covdesc2t4_a_returning_atomic_on_an_unbound_t_sharp_binds_the_null_slot() {
+        use crate::gpu::native_frame::images::{StandIn, unbound_null_words_of, unbound_words_of};
+        let storage = rdna::translate::bindless_storage_binding(0, NumClass::Uint);
+        for glc in [true, false] {
+            let words = image_atomic_program(glc);
+            let p = hash_of(&words);
+            let (mut r, _) = image_regs(&words);
+            // The unbound T#: all zeros.
+            for i in 0..8 {
+                r.set(Space::Sh, REG_USER_DATA + i, 0);
+            }
+            let res = vec![slot(0, storage, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }), slot(1, 2, raw_buffer())];
+            let mut t = bindless_rig(&words, p, (12 << 1) | (1 << 7), vec![CsBinding { res: 0, kind: BindKind::Image, writes: true }, buffer(1, true)], res, 2);
+            let insts = rdna::decode_program(&words).unwrap();
+            let plan = rdna::analysis::analyze_opts(&insts, 12, 0, false);
+            let bind_at = rdna::translate::bind_info_offset(&plan) as usize;
+            // A device that has the feature: the null slot for the returning atomic, the scratch image for the other.
+            crate::gpu::vk::made_up_null_descriptor(Some(true));
+            assert_eq!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Done, "glc {glc}: {:?}", t.holes.0);
+            let g = t.gpu.lock();
+            assert!(g.runs[0].0.is_empty(), "no descriptor is written: {:?}", g.runs[0].0);
+            if glc {
+                assert_eq!(t.images.textures, vec![(unbound_null_words_of(StandIn::Uint, 9, 1), true)]);
+                assert_eq!(g.blocks[0][bind_at], 0, "element 0 of the array: the null descriptor");
+                assert!(g.requests.is_empty(), "the table is asked for no slot: {:?}", g.requests);
+            } else {
+                assert_eq!(t.images.textures, vec![(unbound_words_of(StandIn::Uint, 9, 1, true), true)]);
+                assert_ne!(g.blocks[0][bind_at], 0, "the scratch image has its own slot");
+                assert_eq!(g.requests.len(), 1);
+            }
+            drop(g);
+            // A device without the feature refuses the returning atomic by the image store's name, and nothing is bound.
+            if glc {
+                let mut t = bindless_rig(&words, p, (12 << 1) | (1 << 7), vec![CsBinding { res: 0, kind: BindKind::Image, writes: true }, buffer(1, true)],
+                    vec![slot(0, storage, ResSpec::Image { dim: ImageDim::D2, class: NumClass::Uint, depth: false }), slot(1, 2, raw_buffer())], 2);
+                crate::gpu::vk::made_up_null_descriptor(Some(false));
+                assert!(matches!(t.dispatch(&direct_packet([2, 1, 1], 0), p, &r), Verdict::Skip(_)));
+                assert!(t.gpu.lock().runs.is_empty());
+            }
+            crate::gpu::vk::made_up_null_descriptor(None);
+        }
     }
 
 

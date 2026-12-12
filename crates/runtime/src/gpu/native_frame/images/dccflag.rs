@@ -435,7 +435,7 @@ mod tests {
         ("tsharp.rs", "self.touch(io, t.base, same, s.dcc);", Dcc::Use),
         ("tsharp.rs", "if s.dcc && !self.refills.meta.is_empty() {", Dcc::Use),
         ("tsharp.rs", "let no_data_fill = s.dcc && s.layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * s.layers as u64).is_none());", Dcc::Use),
-        ("tsharp.rs", "start_hole: (s.dcc && !dcc_saved && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),", Dcc::Use),
+        ("tsharp.rs", "start_hole: (s.dcc && !dcc_saved && !dcc_plain && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC),", Dcc::Use),
         ("tsharp.rs", "if self.stand.on && write && s.dcc && self.frame_census.target_lines.len() < 96 {", Dcc::Use),
     ];
 

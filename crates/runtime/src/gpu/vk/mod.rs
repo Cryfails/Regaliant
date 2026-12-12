@@ -409,6 +409,29 @@ pub fn made_up_sliced_view_of_3d(offered: Option<bool>) {
     MADE_UP_SLICED_VIEW.with(|m| m.set(offered));
 }
 
+/// Whether the device was brought up with `VK_EXT_robustness2` `nullDescriptor`: a descriptor may name no image view (and no buffer), and Vulkan
+/// defines the access: (Vulkan VK_EXT_robustness2: accesses to null descriptors are well defined; a load gives zero, a store and an atomic write nothing). The null storage
+/// and sampled image of an unbound T# (`images::unbound_null_words_of`) rest on it (covdesc2t4).
+pub fn null_descriptor() -> bool {
+    #[cfg(test)]
+    if let Some(offered) = MADE_UP_NULL_DESCRIPTOR.with(|m| m.get()) {
+        return offered;
+    }
+    CTX.get().is_some_and(|c| c.null_descriptor)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A made-up device report for the test of this thread: whether the device offers `nullDescriptor` (None: the process's own answer).
+    static MADE_UP_NULL_DESCRIPTOR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A made-up answer of `null_descriptor` for the rest of this thread's test (None: the process's own).
+#[cfg(test)]
+pub fn made_up_null_descriptor(offered: Option<bool>) {
+    MADE_UP_NULL_DESCRIPTOR.with(|m| m.set(offered));
+}
+
 /// The attachment-location commands of `VK_KHR_dynamic_rendering_local_read`, when the device has them.
 pub fn local_read() -> Option<&'static ash::khr::dynamic_rendering_local_read::Device> {
     LOCAL_READ.get()

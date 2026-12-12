@@ -351,9 +351,15 @@ pub const MRT_FLOAT_UINT: u8 = 6;
 /// shader's colour outputs 0 and 1 feed it).
 pub const MRT_SRC1: u8 = 7;
 
+/// `MrtSpec::class` of slot 1 in a fold form (`Spec::alpha_fold`) whose pixel stage consumes the program's second export itself (an alpha factor or
+/// a colour factor of the fold reads it: `AlphaFold::second_used`) or makes the second source of slot 0 (`AlphaFold::carry`), and whose blend does
+/// not read the program's own second source (the form of `MRT_SRC1`): the dual-source layout (`mrt_dual`: slot 0 the first source, no output of
+/// any slot after it) in which slot 1 has no output of its own; with `AlphaFold::carry` the second source of slot 0 is the carry, else there is none.
+pub const MRT_SRC1_FOLDED: u8 = 8;
+
 /// Whether the spec is the dual-source form: slot 1 is [`MRT_SRC1`], slot 0 the first source, and no other slot has an output.
 pub fn mrt_dual(mrt: &[MrtSpec; 8]) -> bool {
-    mrt[1].class == MRT_SRC1
+    matches!(mrt[1].class, MRT_SRC1 | MRT_SRC1_FOLDED)
 }
 
 /// The alpha blend operation of an [`AlphaFold`] (Vulkan, Framebuffer, Blending: the blend operations table).
@@ -369,12 +375,58 @@ pub enum FoldOp {
 }
 
 /// A blend factor of an [`AlphaFold`] as the value it has for the fold's alpha channel once the destination alpha reads 1: the f32 bits of
-/// `constant + slope * A` where A is the source alpha the blend sees (`AlphaFold::clamp`). ZERO is (0, 0), ONE (1, 0), SRC_ALPHA or SRC_COLOR
-/// (as an alpha factor) (0, 1), ONE_MINUS_SRC_ALPHA (1, -1), a blend constant c (c, 0), one minus it (1 - c, 0).
+/// `constant + slope * A + second * A1` where A is the source alpha the blend sees (`AlphaFold::clamp`) and A1 the alpha of the program's second
+/// export (the second source, export 1; clamped like A). ZERO is (0, 0, 0), ONE (1, 0, 0), SRC_ALPHA or SRC_COLOR (as an alpha factor) (0, 1, 0),
+/// ONE_MINUS_SRC_ALPHA (1, -1, 0), SRC1_ALPHA or SRC1_COLOR (as an alpha factor: the A of the second output) (0, 0, 1), ONE_MINUS_SRC1_ALPHA (1, 0, -1),
+/// a blend constant c (c, 0, 0), one minus it (1 - c, 0, 0) (Vulkan, Framebuffer, Blending: the blend factor tables).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FoldFactor {
     pub constant: u32,
     pub slope: u32,
+    pub second: u32,
+}
+
+/// The factor the fold multiplies the exported colour (R, G and B) by, for the colour blend factor of the draw that the fold takes over (covcb2b3):
+/// the blend's source colour factor, which reads the source alpha the fold has changed, or the second source the form uses for something else, is
+/// ONE in the draw and the fold form writes the colour already multiplied (the blender clamps the source colour and the factor to the attachment's
+/// range, and the product is the same: the form clamps both the same way first). Vulkan, Framebuffer, Blending: the blend factor table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FoldRgb {
+    None,
+    /// SRC_ALPHA: the source alpha before the fold, A.
+    SrcAlpha,
+    /// ONE_MINUS_SRC_ALPHA: 1 - A.
+    OneMinusSrcAlpha,
+    /// SRC1_COLOR: the second export's R, G and B (clamped).
+    Src1Color,
+    OneMinusSrc1Color,
+    /// SRC1_ALPHA: the second export's A in every channel (clamped).
+    Src1Alpha,
+    OneMinusSrc1Alpha,
+}
+
+impl FoldRgb {
+    /// Whether the factor reads the program's second export.
+    pub fn reads_second(self) -> bool {
+        matches!(self, FoldRgb::Src1Color | FoldRgb::OneMinusSrc1Color | FoldRgb::Src1Alpha | FoldRgb::OneMinusSrc1Alpha)
+    }
+
+    fn code(self) -> u32 {
+        self as u32
+    }
+
+    fn of_code(c: u32) -> Option<FoldRgb> {
+        Some(match c {
+            0 => FoldRgb::None,
+            1 => FoldRgb::SrcAlpha,
+            2 => FoldRgb::OneMinusSrcAlpha,
+            3 => FoldRgb::Src1Color,
+            4 => FoldRgb::OneMinusSrc1Color,
+            5 => FoldRgb::Src1Alpha,
+            6 => FoldRgb::OneMinusSrc1Alpha,
+            _ => return None,
+        })
+    }
 }
 
 /// A pixel stage's colour export folded for CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1 (`Spec::alpha_fold`, a session-only second form of a pixel
@@ -386,8 +438,8 @@ pub struct FoldFactor {
 /// Blending: "the components of the source and destination values and blend factors are each clamped to [0,1] or [-1,1] respectively for an
 /// unsigned normalized or signed normalized color attachment"; a NaN is 0 (its conversion to a normalized value); 0 leaves the alpha as it is
 /// (a floating-point attachment). `rgb_saturate`: the colour factor SRC_ALPHA_SATURATE, min(A, 1 - A_d) = min(A, 0), multiplies the exported
-/// colour (the draw's colour factor is then ONE). The draw's other factors that read the source alpha
-/// are not served by this form (the exported alpha is no longer the source alpha): the draw refuses them by name.
+/// colour (the draw's colour factor is then ONE); `rgb_mul`: so does another source colour factor the fold takes over. The draw's destination
+/// colour factor that reads the source the fold changed reads the carry (`carry`) instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AlphaFold {
     pub slot: u8,
@@ -400,17 +452,20 @@ pub struct AlphaFold {
     /// written: the UNORM attachment of a draw whose CB_COLOR_CONTROL.DEGAMMA_ENABLE treats it as sRGB beside a logic operation (Vulkan applies no
     /// logic operation to an sRGB attachment; the console converts the colour to sRGB before the ROP). Independent of `slot` and `op`.
     pub srgb: u8,
-    /// The draw's colour factors that read the source alpha read the SECOND source instead (`SRC1_ALPHA`, `ONE_MINUS_SRC1_ALPHA`) and this form writes
-    /// the alpha it exports before the fold (clamped like `A` for a normalized attachment) as the second source (Index 1) of slot 0, because the
-    /// exported alpha of the slot is the folded one. Needs `slot` 0 folded and no other colour output (Vulkan, interfaces: with the second source
-    /// in use every output Location stays below maxFragmentDualSrcAttachments): the spec's slot 1 is then [`MRT_SRC1`] with no export of its own.
+    /// The draw's destination colour factor that reads the source colour or alpha reads the SECOND source instead (`SRC1_COLOR`, `SRC1_ALPHA` and
+    /// their one-minus), and this form writes the exported colour and alpha before the fold (clamped like A for a normalized attachment) as the
+    /// second source (Index 1) of slot 0, because the exported colour and alpha of the slot are the folded ones. Needs `slot` 0 folded and no other
+    /// colour output (Vulkan, interfaces: with the second source in use every output Location stays below maxFragmentDualSrcAttachments): the
+    /// spec's slot 1 is then [`MRT_SRC1_FOLDED`].
     pub carry: bool,
+    /// The colour factor the fold takes over from the draw's source colour factor.
+    pub rgb_mul: FoldRgb,
 }
 
 impl AlphaFold {
     /// Whether the fold changes the alpha or the colour of slot `slot` by a factor (not only the sRGB encoding of its colour).
     pub fn folds(&self, slot: u32) -> bool {
-        u32::from(self.slot) == slot && (self.op != FoldOp::Pass || self.rgb_saturate)
+        u32::from(self.slot) == slot && (self.op != FoldOp::Pass || self.rgb_saturate || self.rgb_mul != FoldRgb::None || self.carry)
     }
 
     /// The colour slots (a bit each) the fold changes the export of.
@@ -423,8 +478,14 @@ impl AlphaFold {
         slot < 8 && self.srgb >> slot & 1 != 0
     }
 
-    /// The form's words (`Spec::to_words`): `x<slot>.<flags>.<op>.<src.constant>.<src.slope>.<dst.constant>.<dst.slope>.<srgb>` in hex, flags bits 0
-    /// and 1 the clamp, bit 2 rgb_saturate, bit 3 carry, op 0 to 5 in the order of [`FoldOp`].
+    /// Whether the form reads the program's second export (export 1) in the pixel stage: an alpha factor or the colour factor of the fold reads it.
+    pub fn second_used(&self) -> bool {
+        let reads = |f: FoldFactor| f.second << 1 != 0;
+        reads(self.src) || reads(self.dst) || self.rgb_mul.reads_second()
+    }
+
+    /// The fold's words, `x<slot>.<flags>.<op>.<src>.<dst>.<srgb>.<rgb_mul>` in hex (`src` and `dst` each three words: constant, slope, second),
+    /// flags bits 0 and 1 the clamp, bit 2 rgb_saturate, bit 3 carry, op 0 to 5 in the order of [`FoldOp`].
     pub fn words(&self) -> String {
         let op = match self.op {
             FoldOp::Pass => 0,
@@ -434,13 +495,14 @@ impl AlphaFold {
             FoldOp::Min => 4,
             FoldOp::Max => 5,
         };
-        format!("x{:x}.{:x}.{op:x}.{:x}.{:x}.{:x}.{:x}.{:x}", self.slot, self.clamp | u8::from(self.rgb_saturate) << 2 | u8::from(self.carry) << 3, self.src.constant, self.src.slope, self.dst.constant, self.dst.slope, self.srgb)
+        format!("x{:x}.{:x}.{op:x}.{:x}.{:x}.{:x}.{:x}.{:x}.{:x}.{:x}.{:x}", self.slot, self.clamp | u8::from(self.rgb_saturate) << 2 | u8::from(self.carry) << 3, self.src.constant,
+            self.src.slope, self.src.second, self.dst.constant, self.dst.slope, self.dst.second, self.srgb, self.rgb_mul.code())
     }
 
-    /// The fold of `words` (the token `x...` of `Spec::to_words`), None if it is not one.
+    /// The fold of `words` (one `x...` token of `AlphaFolds::words`), None if it is not one.
     pub fn from_words(w: &str) -> Option<AlphaFold> {
         let n = w.strip_prefix('x')?.split('.').map(|v| u32::from_str_radix(v, 16).ok()).collect::<Option<Vec<u32>>>()?;
-        if n.len() != 8 || n[0] > 7 || n[1] > 14 || n[1] & 3 == 3 || n[7] > 0xFF {
+        if n.len() != 11 || n[0] > 7 || n[1] > 14 || n[1] & 3 == 3 || n[9] > 0xFF {
             return None;
         }
         let op = match n[2] {
@@ -452,7 +514,67 @@ impl AlphaFold {
             5 => FoldOp::Max,
             _ => return None,
         };
-        Some(AlphaFold { slot: n[0] as u8, clamp: (n[1] & 3) as u8, op, src: FoldFactor { constant: n[3], slope: n[4] }, dst: FoldFactor { constant: n[5], slope: n[6] }, rgb_saturate: n[1] & 4 != 0, srgb: n[7] as u8, carry: n[1] & 8 != 0 })
+        Some(AlphaFold {
+            slot: n[0] as u8, clamp: (n[1] & 3) as u8, op, src: FoldFactor { constant: n[3], slope: n[4], second: n[5] },
+            dst: FoldFactor { constant: n[6], slope: n[7], second: n[8] }, rgb_saturate: n[1] & 4 != 0, srgb: n[9] as u8, carry: n[1] & 8 != 0,
+            rgb_mul: FoldRgb::of_code(n[10])?,
+        })
+    }
+}
+
+/// The folds of a pixel stage's colour exports, at most one a slot (`Spec::alpha_fold`, `forms::FormKey::fold`): a draw whose slots need a
+/// fold each gets the one form that folds them all (covcb2b3). Each member's `slot` is its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AlphaFolds([Option<AlphaFold>; 8]);
+
+impl AlphaFolds {
+    /// The folds `folds` (a slot twice, or a slot after 7, is None; so is none at all).
+    pub fn of(folds: impl IntoIterator<Item = AlphaFold>) -> Option<AlphaFolds> {
+        let mut set = [None; 8];
+        for f in folds {
+            let slot = usize::from(f.slot);
+            if slot > 7 || set[slot].is_some() {
+                return None;
+            }
+            set[slot] = Some(f);
+        }
+        set.iter().any(Option::is_some).then_some(AlphaFolds(set))
+    }
+
+    /// The fold of slot `slot`, if it has one.
+    pub fn get(&self, slot: u32) -> Option<AlphaFold> {
+        self.0.get(slot as usize).copied().flatten()
+    }
+
+    /// The folds, in slot order.
+    pub fn iter(&self) -> impl Iterator<Item = AlphaFold> + '_ {
+        self.0.iter().flatten().copied()
+    }
+
+    /// The colour slots (a bit each) whose export a fold changes.
+    pub fn slots(&self) -> u8 {
+        self.iter().fold(0, |m, f| m | f.slots())
+    }
+
+    /// Whether some fold uses the second source (`AlphaFold::carry`).
+    pub fn carry(&self) -> bool {
+        self.iter().any(|f| f.carry)
+    }
+
+    /// Whether some fold reads the program's second export in the pixel stage (`AlphaFold::second_used`).
+    pub fn second_used(&self) -> bool {
+        self.iter().any(|f| f.second_used())
+    }
+
+    /// The words (`Spec::to_words`): each fold's words joined with `+`.
+    pub fn words(&self) -> String {
+        self.iter().map(|f| f.words()).collect::<Vec<_>>().join("+")
+    }
+
+    /// The folds of `words`, None if they are not.
+    pub fn from_words(w: &str) -> Option<AlphaFolds> {
+        let folds = w.split('+').map(AlphaFold::from_words).collect::<Option<Vec<_>>>()?;
+        AlphaFolds::of(folds)
     }
 }
 
@@ -1134,7 +1256,7 @@ pub struct Spec {
     pub vs_out: Option<u32>,
     /// Pixel stage: the colour export of one slot folded for FORCE_DST_ALPHA_1 (`AlphaFold`; a session-only second form). None for every stored
     /// form. Part of the spec's words and hash only when set.
-    pub alpha_fold: Option<AlphaFold>,
+    pub alpha_fold: Option<AlphaFolds>,
 }
 
 /// The execution mode a pixel stage declares for its depth and stencil tests beyond `Spec::early_tests` (`Spec::tests_declare`).
@@ -2591,6 +2713,10 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub out_pos: Option<Word>,
     pub out_params: HashMap<u32, Word>,
     pub out_mrt: HashMap<u32, (Word, Word)>,
+    /// A fold form that reads the program's second export (`AlphaFold::second_used`): the private variable that holds export 1's four floats, and the
+    /// one that holds the exported four floats of each folded slot (`mem::export`).
+    pub fold_second: Option<Word>,
+    pub fold_inputs: HashMap<u32, Word>,
     /// A split slot's three outputs (float, sint, uint), `MRT_SPLIT`.
     pub out_mrt_split: HashMap<u32, [(Word, Word); 3]>,
     /// The colour slots the program exports (`mrt_exports`) and their first Locations (`mrt_locations`).
@@ -5203,6 +5329,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         out_pos: None,
         out_params: HashMap::default(),
         out_mrt: HashMap::default(),
+        fold_second: None,
+        fold_inputs: HashMap::default(),
         out_mrt_split: HashMap::default(),
         // A strict translation names no Location for a slot only a no-write export (`EXPORT_ENABLE_EMPTY_COLOR_NO_WRITE`) names, as the
         // draw's remap (`mrt_locations` over `Output::mrt_mask`) does not.
@@ -8144,7 +8272,7 @@ impl Spec {
         }
         let mut alpha_fold = None;
         if let Some(w) = rest.filter(|w| w.starts_with('x')) {
-            alpha_fold = Some(AlphaFold::from_words(w)?);
+            alpha_fold = Some(AlphaFolds::from_words(w)?);
             rest = t.next();
         }
         if rest.is_some() {
@@ -11163,13 +11291,19 @@ mod tests {
     /// The alpha of the exported colour of slot 0 (R, G, B, A moved into v0 to v3 as floats) after `Spec::alpha_fold`, read off the module's
     /// own SPIR-V by evaluating its scalar float operations (constants, bitcasts, register variables, multiplies, adds, subtracts, selects,
     /// ordered equality, GLSL FMin and FMax and the output vector's construction), as the lane that runs it sees it.
-    fn fold_export_of(fold: Option<AlphaFold>, rgba: [f32; 4]) -> [f32; 4] {
+    fn fold_export_of(fold: Option<AlphaFolds>, rgba: [f32; 4]) -> [f32; 4] {
         fold_outputs(fold, rgba, false).into_iter().find(|&(index, _)| index == 0).expect("an output at Index 0").1
     }
 
     /// Every colour output the stage stores, as (its Index decoration, its value): the fold form of `fold_export_of`, with slot 1 marked as the second
     /// source (`MRT_SRC1`) when `dual` (a carry form).
-    fn fold_outputs(fold: Option<AlphaFold>, rgba: [f32; 4], dual: bool) -> Vec<(u32, [f32; 4])> {
+    fn fold_outputs(fold: Option<AlphaFolds>, rgba: [f32; 4], dual: bool) -> Vec<(u32, [f32; 4])> {
+        fold_outputs_of(fold, rgba, None, false, if dual { MRT_SRC1_FOLDED } else { 0 })
+    }
+
+    /// `fold_outputs` of a program that also exports slot 1 (`second`, after slot 0 or, with `second_first`, before it) with `class` as slot 1's class (`MRT_SRC1`,
+    /// `MRT_SRC1_FOLDED`, or 0 for no dual layout). The last value stored to each output is the output's.
+    fn fold_outputs_of(fold: Option<AlphaFolds>, rgba: [f32; 4], second: Option<[f32; 4]>, second_first: bool, class: u8) -> Vec<(u32, [f32; 4])> {
         use rspirv::dr::Operand as O;
         use rspirv::spirv::Op;
         use std::collections::HashMap;
@@ -11178,14 +11312,26 @@ mod tests {
         for (d, v) in rgba.iter().enumerate() {
             words.extend([(0x3F << 25) | ((d as u32) << 17) | (op("v_mov_b32") << 9) | 255, v.to_bits()]);
         }
-        words.extend([0xF800_0000 | 0xF, 0x0302_0100, 0xBF81_0000]);
+        let export0 = [0xF800_0000 | 0xF, 0x0302_0100];
+        let export1 = [0xF800_0000 | 1 << 4 | 0xF, 0x0706_0504];
+        if let Some(sec) = second {
+            for (d, v) in sec.iter().enumerate() {
+                words.extend([(0x3F << 25) | (((4 + d) as u32) << 17) | (op("v_mov_b32") << 9) | 255, v.to_bits()]);
+            }
+        }
+        match (second.is_some(), second_first) {
+            (false, _) => words.extend(export0),
+            (true, false) => words.extend(export0.into_iter().chain(export1)),
+            (true, true) => words.extend(export1.into_iter().chain(export0)),
+        }
+        words.push(0xBF81_0000);
         let code = crate::decode_program(&words).unwrap();
-        let plan = crate::analysis::analyze(&code, 2, 0);
+        let plan = crate::analysis::analyze(&code, 8, 0);
         let mut spec = ps_spec(&[]);
         spec.known_active = true;
         spec.mrt[0] = MrtSpec { export_format: 9, class: 0 };
-        if dual {
-            spec.mrt[1] = MrtSpec { export_format: 9, class: MRT_SRC1 };
+        if class != 0 {
+            spec.mrt[1] = MrtSpec { export_format: 9, class };
         }
         spec.alpha_fold = fold;
         let out = translate(&code, &plan, &spec).unwrap();
@@ -11264,6 +11410,10 @@ mod tests {
                     }.to_bits()))
                 }
                 Op::CompositeConstruct => Some(Val::V(ins.operands.iter().filter_map(|o| scalar(&val, o)).collect())),
+                Op::CompositeExtract => match (val.get(&id(&ins.operands[0])), ins.operands.get(1)) {
+                    (Some(Val::V(v)), Some(O::LiteralBit32(i))) => v.get(*i as usize).map(|x| Val::S(*x)),
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some(v) = v {
@@ -11277,24 +11427,37 @@ mod tests {
                 _ => None,
             }).unwrap_or(0)
         };
-        stored.into_iter().map(|(var, v)| {
+        // The last value stored to each output is the output's (a fold form makes slot 0's output again at the export of the second source).
+        let mut last: Vec<(Word, Val)> = Vec::new();
+        for (var, v) in stored {
+            match last.iter_mut().find(|(x, _)| *x == var) {
+                Some(entry) => entry.1 = v,
+                None => last.push((var, v)),
+            }
+        }
+        last.into_iter().map(|(var, v)| {
             let Val::V(v) = v else { panic!("a colour output is a vector") };
             assert_eq!(v.len(), 4);
             (index_of(var), [f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2]), f32::from_bits(v[3])])
         }).collect()
     }
 
-    /// covcb2b2: the alpha fold form (`Spec::alpha_fold`) of a pixel stage: with no fold the export is the program's colour; with a fold of each
-    /// operation the exported alpha is the value the operation gives with the destination alpha read as 1 (and the colour is the program's, or
-    /// the program's colour times min(A, 0) for `rgb_saturate`). The fold is part of the spec's hash and words, and absent from both when None.
+    /// covcb2b2, covcb2b3: the alpha fold form (`Spec::alpha_fold`) of a pixel stage: with no fold the export is the program's colour; with a fold of each
+    /// operation the exported alpha is the value the operation gives with the destination alpha read as 1 (and the colour is the program's, or the
+    /// program's colour times the factor the fold takes over: min(A, 0) for `rgb_saturate`, A, 1 - A or the second export's for `rgb_mul`). A factor that
+    /// reads the second export reads it whether the program exports it before or after slot 0. The carry is the colour and alpha before the fold. The
+    /// folds are part of the spec's hash and words, and absent from both when None.
     #[test]
     fn the_alpha_fold_form_exports_the_alpha_the_console_blender_gives() {
         use std::hash::{Hash, Hasher};
-        let one = FoldFactor { constant: 1f32.to_bits(), slope: 0 };
-        let zero = FoldFactor { constant: 0, slope: 0 };
-        let src_a = FoldFactor { constant: 0, slope: 1f32.to_bits() };
-        let inv_src_a = FoldFactor { constant: 1f32.to_bits(), slope: (-1f32).to_bits() };
-        let fold = |clamp, op, src, dst, rgb_saturate| Some(AlphaFold { slot: 0, clamp, op, src, dst, rgb_saturate, srgb: 0, carry: false });
+        let ff = |constant: f32, slope: f32, second: f32| FoldFactor { constant: constant.to_bits(), slope: slope.to_bits(), second: second.to_bits() };
+        let one = ff(1.0, 0.0, 0.0);
+        let zero = ff(0.0, 0.0, 0.0);
+        let src_a = ff(0.0, 1.0, 0.0);
+        let inv_src_a = ff(1.0, -1.0, 0.0);
+        let mk = |clamp, op, src, dst, rgb_saturate| AlphaFold { slot: 0, clamp, op, src, dst, rgb_saturate, srgb: 0, carry: false, rgb_mul: FoldRgb::None };
+        let set = |f: AlphaFold| AlphaFolds::of([f]);
+        let fold = |clamp, op, src, dst, rgb_saturate| set(mk(clamp, op, src, dst, rgb_saturate));
         let rgba = [0.25, 0.5, 0.75, 0.4];
         // No fold: the program's colour, exactly.
         assert_eq!(fold_export_of(None, rgba), rgba);
@@ -11316,13 +11479,19 @@ mod tests {
             let sat = fold_export_of(fold(2, FoldOp::Pass, zero, zero, true), [1.5, -0.5, 0.25, a]);
             let m = a.clamp(-1.0, 1.0).min(0.0);
             assert_eq!(sat, [1.0 * m, -0.5 * m, 0.25 * m, a]);
+            // rgb_mul SRC_ALPHA and ONE_MINUS_SRC_ALPHA (covcb2b3): the clamped colour times A or 1 - A, the alpha folded as asked.
+            for (kind, f) in [(FoldRgb::SrcAlpha, unit), (FoldRgb::OneMinusSrcAlpha, 1.0 - unit)] {
+                let got = fold_export_of(set(AlphaFold { rgb_mul: kind, ..mk(1, FoldOp::Add, one, inv_src_a, false) }), [1.5, -0.5, 0.25, a]);
+                assert_eq!(got[..3], [1.0 * f, 0.0 * f, 0.25 * f], "{kind:?} a {a}");
+                assert_eq!(got[3], unit * 1.0 + (1.0 + -1.0 * unit));
+            }
         }
         // The sRGB encoding of the colour of the slots the mask names (Vulkan, Textures, sRGB transfer functions), the alpha and the other slots as they were.
         let encode = |c: f32| {
             let c = c.clamp(0.0, 1.0);
             if c <= 0.0031308 { c * 12.92 } else { c.powf(1.0 / 2.4) * 1.055 - 0.055 }
         };
-        let enc = Some(AlphaFold { slot: 0, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb: 1, carry: false });
+        let enc = set(AlphaFold { srgb: 1, ..mk(0, FoldOp::Pass, zero, zero, false) });
         for c in [[0.0f32, 0.002, 0.0031308, 0.5], [0.25, 0.75, 1.0, 0.3], [1.5, -0.25, 0.04, 1.0]] {
             let got = fold_export_of(enc, c);
             for k in 0..3 {
@@ -11330,30 +11499,60 @@ mod tests {
             }
             assert_eq!(got[3], c[3]);
             // Another slot's mask does not encode slot 0.
-            assert_eq!(fold_export_of(enc.map(|f| AlphaFold { srgb: 2, ..f }), c), c);
+            assert_eq!(fold_export_of(set(AlphaFold { srgb: 2, ..mk(0, FoldOp::Pass, zero, zero, false) }), c), c);
         }
-        // A carry form (`AlphaFold::carry`, the dual-source layout): the first output is the folded colour, the second (Index 1) the source alpha in every
-        // channel (clamped like the fold's A, a NaN 0), and no output exists but those two; without `carry` there is one output and its words differ.
-        let carry = |clamp, op, src, dst, rgb_saturate| Some(AlphaFold { carry: true, ..fold(clamp, op, src, dst, rgb_saturate).unwrap() });
+        // A carry form (`AlphaFold::carry`, the dual-source layout): the first output is the folded colour, the second (Index 1) the colour and alpha before
+        // the fold (clamped like the fold's A, a NaN 0), and no output exists but those two; without `carry` there is one output and its words differ.
+        let carry = |clamp, op, src, dst, rgb_saturate| set(AlphaFold { carry: true, ..mk(clamp, op, src, dst, rgb_saturate) });
         for a in [0.0f32, 0.4, 1.0, 1.5, -0.5, f32::NAN] {
-            let c = [0.25, 0.5, 0.75, a];
+            let c = [0.25, 1.5, -0.75, a];
             let unit = if a.is_nan() { 0.0 } else { a.clamp(0.0, 1.0) };
             let outs = fold_outputs(carry(1, FoldOp::Add, one, inv_src_a, false), c, true);
             assert_eq!(outs.len(), 2, "{outs:?}");
             let first = outs.iter().find(|o| o.0 == 0).unwrap().1;
             let second = outs.iter().find(|o| o.0 == 1).unwrap().1;
             assert_eq!(first[3], unit * 1.0 + (1.0 + -1.0 * unit));
-            assert_eq!(second, [unit; 4]);
+            assert_eq!(second, [0.25, 1.0, 0.0, unit]);
             let floating = fold_outputs(carry(0, FoldOp::Min, zero, zero, false), [0.25, 0.5, 0.75, a], true);
             if !a.is_nan() {
-                assert_eq!(floating.iter().find(|o| o.0 == 1).unwrap().1, [a; 4]);
+                assert_eq!(floating.iter().find(|o| o.0 == 1).unwrap().1, [0.25, 0.5, 0.75, a]);
             }
         }
         // No carry: one output, as before (must change nothing).
-        assert_eq!(fold_outputs(fold(1, FoldOp::Add, one, inv_src_a, false), rgba, true).len(), 1);
+        assert_eq!(fold_outputs(fold(1, FoldOp::Add, one, inv_src_a, false), rgba, true).len(), 0 + 1);
         assert_eq!(fold_outputs(fold(1, FoldOp::Add, one, inv_src_a, false), rgba, false).len(), 1);
         // A NaN alpha is 0 in a normalized attachment.
         assert_eq!(fold_export_of(fold(1, FoldOp::Add, one, zero, false), [0.0, 0.0, 0.0, f32::NAN])[3], 0.0 * 1.0 + 0.0);
+        // The program's second export (covcb2b3): an alpha factor of the second source (SRC1_ALPHA, one minus it) and a colour factor of it
+        // (`rgb_mul`) read export 1 of the program whichever of the two exports comes first, and the form has the layout without an output for it.
+        let sec_a = ff(0.0, 0.0, 1.0);
+        let inv_sec_a = ff(1.0, 0.0, -1.0);
+        for second_first in [false, true] {
+            for a1 in [0.0f32, 0.3, 1.0, 1.7, -0.4] {
+                let sec = [0.9, 0.2, 1.4, a1];
+                let u1 = a1.clamp(0.0, 1.0);
+                let outs = |f: AlphaFold| fold_outputs_of(AlphaFolds::of([f]), [0.25, 0.5, 0.75, 0.4], Some(sec), second_first, MRT_SRC1_FOLDED);
+                let add = outs(mk(1, FoldOp::Add, sec_a, inv_sec_a, false));
+                assert_eq!(add.len(), 1, "{add:?}: no output for export 1");
+                assert_eq!(add[0].1[3], 0.4 * u1 + (1.0 - u1), "second_first {second_first} a1 {a1}");
+                assert_eq!(add[0].1[..3], [0.25, 0.5, 0.75]);
+                let colour = outs(AlphaFold { rgb_mul: FoldRgb::Src1Color, ..mk(1, FoldOp::Pass, zero, zero, false) });
+                assert_eq!(colour[0].1, [0.25 * 0.9, 0.5 * 0.2, 0.75 * 1.0, 0.4], "second_first {second_first}");
+                let one_minus = outs(AlphaFold { rgb_mul: FoldRgb::OneMinusSrc1Alpha, ..mk(1, FoldOp::Pass, zero, zero, false) });
+                assert_eq!(one_minus[0].1[..3], [0.25 * (1.0 - u1), 0.5 * (1.0 - u1), 0.75 * (1.0 - u1)]);
+                // A carry beside it: Index 1 holds the colour and alpha before the fold, not the program's export.
+                let both = fold_outputs_of(AlphaFolds::of([AlphaFold { carry: true, rgb_mul: FoldRgb::Src1Alpha, ..mk(1, FoldOp::Add, one, inv_src_a, false) }]),
+                    [0.25, 0.5, 0.75, 0.4], Some(sec), second_first, MRT_SRC1_FOLDED);
+                assert_eq!(both.len(), 2, "{both:?}");
+                assert_eq!(both.iter().find(|o| o.0 == 1).unwrap().1, [0.25, 0.5, 0.75, 0.4]);
+                assert_eq!(both.iter().find(|o| o.0 == 0).unwrap().1[..3], [0.25 * u1, 0.5 * u1, 0.75 * u1]);
+            }
+        }
+        // The program's own second source (`MRT_SRC1`) still has its Index 1 output beside a fold that reads it.
+        let own = fold_outputs_of(AlphaFolds::of([mk(1, FoldOp::Add, sec_a, zero, false)]), [0.25, 0.5, 0.75, 0.4], Some([0.9, 0.2, 1.4, 0.5]), false, MRT_SRC1);
+        assert_eq!(own.len(), 2, "{own:?}");
+        assert_eq!(own.iter().find(|o| o.0 == 1).unwrap().1, [0.9, 0.2, 1.4, 0.5]);
+        assert_eq!(own.iter().find(|o| o.0 == 0).unwrap().1[3], 0.4 * 0.5);
         // The words round-trip, and a stored form's words and hash are as they were (no token, no extra hash).
         let mut spec = ps_spec(&[]);
         let plain_words = spec.to_words();
@@ -11364,16 +11563,24 @@ mod tests {
             spec.hash(&mut h);
             h.finish()
         };
-        for f in [carry(1, FoldOp::Add, one, inv_src_a, false), fold(1, FoldOp::Add, one, inv_src_a, false), fold(0, FoldOp::Min, zero, zero, true), fold(2, FoldOp::ReverseSubtract, src_a, one, false), fold(0, FoldOp::Pass, zero, zero, true)] {
+        let two = AlphaFolds::of([mk(1, FoldOp::Add, one, inv_src_a, false), AlphaFold { slot: 2, rgb_mul: FoldRgb::OneMinusSrc1Color, ..mk(2, FoldOp::Min, zero, zero, false) }]);
+        assert_eq!(two.map(|s| (s.slots(), s.carry(), s.second_used())), Some((0b101, false, true)));
+        assert_eq!(AlphaFolds::of([mk(1, FoldOp::Add, one, one, false), mk(1, FoldOp::Add, one, zero, false)]), None, "one fold a slot");
+        let mut seen = std::collections::HashSet::new();
+        for f in [carry(1, FoldOp::Add, one, inv_src_a, false), fold(1, FoldOp::Add, one, inv_src_a, false), fold(0, FoldOp::Min, zero, zero, true), fold(2, FoldOp::ReverseSubtract, src_a, one, false),
+            fold(0, FoldOp::Pass, zero, zero, true), set(AlphaFold { rgb_mul: FoldRgb::Src1Alpha, ..mk(1, FoldOp::Add, sec_a, inv_sec_a, false) }), two] {
             spec.alpha_fold = f;
             let words = spec.to_words();
             assert_eq!(Spec::from_words(&words).unwrap(), spec, "{words}");
             let mut h = std::collections::hash_map::DefaultHasher::new();
             spec.hash(&mut h);
             assert_ne!(h.finish(), plain_hash);
+            assert!(seen.insert(words), "every fold has words of its own");
         }
-        assert!(Spec::from_words(&format!("{plain_words} x0.7.0.0.0.0.0.0")).is_none(), "a clamp of 3 is no clamp");
-        assert!(Spec::from_words(&format!("{plain_words} x9.0.0.0.0.0.0.0")).is_none(), "a slot after 7 is no slot");
+        assert!(Spec::from_words(&format!("{plain_words} x0.7.0.0.0.0.0.0.0.0.0")).is_none(), "a clamp of 3 is no clamp");
+        assert!(Spec::from_words(&format!("{plain_words} x9.0.0.0.0.0.0.0.0.0.0")).is_none(), "a slot after 7 is no slot");
+        assert!(Spec::from_words(&format!("{plain_words} x0.0.0.0.0.0.0.0.0.0.9")).is_none(), "a colour factor after 6 is none");
+        assert!(Spec::from_words(&format!("{plain_words} x0.0.0.0.0.0.0.0.0.0.0+x0.0.0.0.0.0.0.0.0.0.0")).is_none(), "a slot twice");
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

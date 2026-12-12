@@ -6971,7 +6971,7 @@ fn a_forced_alpha_equation_no_equation_serves_draws_through_the_fold_form() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     use super::super::forms::{FormKey, MrtMap};
     use crate::gpu::native_pass::direct::store_id::MrtClass;
-    use rdna::translate::{AlphaFold, FoldFactor, FoldOp};
+    use rdna::translate::{AlphaFold, FoldFactor, FoldOp, FoldRgb};
     let rgba = (10 << 2) | (1 << 15);
     // ENABLE (bit 30), SEPARATE_ALPHA_BLEND (bit 29); colour ONE / ZERO / ADD; alpha ONE / ONE_MINUS_SRC_ALPHA (5) / ADD.
     let over_alpha = (1 << 30) | (1 << 29) | 1 | (1 << 16) | (5 << 24);
@@ -6991,14 +6991,15 @@ fn a_forced_alpha_equation_no_equation_serves_draws_through_the_fold_form() {
         r.close();
         (verdict, r.take(), ASKED_FORMS.with(|a| a.borrow().clone()))
     };
-    let one = FoldFactor { constant: 1f32.to_bits(), slope: 0 };
-    let one_minus_a = FoldFactor { constant: 1f32.to_bits(), slope: (-1f32).to_bits() };
+    let one = FoldFactor { constant: 1f32.to_bits(), slope: 0, second: 0 };
+    let one_minus_a = FoldFactor { constant: 1f32.to_bits(), slope: (-1f32).to_bits(), second: 0 };
+    let slot0 = |k: &super::super::forms::FormKey| k.fold.and_then(|s| s.get(0));
     let (verdict, log, asked) = run(1 << 17, over_alpha, 0xF, 0xCC, false);
     assert_eq!(verdict, Verdict::Done, "{log:#?}");
     assert!(log.iter().any(|l| l == "shaders 11 Some(79)"), "the fold form's pixel object is bound: {log:#?}");
     assert_eq!(asked.len(), 1);
     assert_eq!((asked[0].classes, asked[0].dual, asked[0].pixel), (FormKey::pack([(0, 0)]), false, 0xbb));
-    assert_eq!(asked[0].fold, Some(AlphaFold { slot: 0, clamp: 1, op: FoldOp::Add, src: one, dst: one_minus_a, rgb_saturate: false, srgb: 0, carry: false }));
+    assert_eq!(slot0(&asked[0]), Some(AlphaFold { slot: 0, clamp: 1, op: FoldOp::Add, src: one, dst: one_minus_a, rgb_saturate: false, srgb: 0, carry: false, rgb_mul: FoldRgb::None }));
     // Must change nothing: the bit clear, the alpha not written, or no blend asks for no fold and draws with the stored objects.
     for (attrib, control, mask) in [(0, over_alpha, 0xF), (1 << 17, over_alpha, 0x7), (1 << 17, 0, 0xF)] {
         let (verdict, log, asked) = run(attrib, control, mask, 0xCC, false);
@@ -7020,7 +7021,7 @@ fn a_forced_alpha_equation_no_equation_serves_draws_through_the_fold_form() {
         assert_eq!(r.auto(&regs), Verdict::Done);
         let asked = ASKED_FORMS.with(|a| a.borrow().clone());
         assert_eq!(asked.len(), 1);
-        assert_eq!((asked[0].dual, asked[0].fold.map(|f| (f.slot, f.carry, f.op))), (true, Some((0, false, FoldOp::Add))));
+        assert_eq!((asked[0].dual, slot0(&asked[0]).map(|f| (f.slot, f.carry, f.op))), (true, Some((0, false, FoldOp::Add))));
     }
     // A colour factor that reads the source alpha beside an alpha fold (the common over blend: SRC_ALPHA, ONE_MINUS_SRC_ALPHA): the fold form
     // carries the source alpha as the second source (`AlphaFold::carry`), the slot is the dual-source layout, and the key is not the program's own dual.
@@ -7028,7 +7029,7 @@ fn a_forced_alpha_equation_no_equation_serves_draws_through_the_fold_form() {
     let (verdict, log, asked) = run(1 << 17, reads_alpha, 0xF, 0xCC, false);
     assert_eq!(verdict, Verdict::Done, "{log:#?}");
     assert_eq!(asked.len(), 1);
-    assert_eq!((asked[0].dual, asked[0].fold.map(|f| (f.carry, f.op))), (false, Some((true, FoldOp::Add))));
+    assert_eq!((asked[0].dual, slot0(&asked[0]).map(|f| (f.carry, f.op, f.rgb_mul))), (false, Some((true, FoldOp::Add, FoldRgb::SrcAlpha))));
     // An alpha that is not written carries nothing (the colour factors read the program's own alpha); a fold of an equation with no source-alpha
     // colour factor carries nothing either (the first case above: carry false).
     let (_, _, asked) = run(1 << 17, reads_alpha, 0x7, 0xCC, false);
@@ -7047,12 +7048,126 @@ fn a_forced_alpha_equation_no_equation_serves_draws_through_the_fold_form() {
         assert_eq!(r.auto(&regs), Verdict::Skip(ds::refusal::BLEND_DUAL_OTHER_TARGET_WRITTEN));
         assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
     }
+    // covcb2b3: a colour factor that reads the source alpha on the SOURCE side (SRC_ALPHA, ONE) is made in the pixel stage (`AlphaFold::rgb_mul`): no carry,
+    // no second source, the stored layout (key not dual).
+    let premult = (1 << 30) | (1 << 29) | 4 | (1 << 8) | (1 << 16) | (5 << 24);
+    let (verdict, log, asked) = run(1 << 17, premult, 0xF, 0xCC, false);
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].dual, slot0(&asked[0]).map(|f| (f.carry, f.rgb_mul, f.second_used()))), (false, Some((false, FoldRgb::SrcAlpha, false))));
+    // covcb2b3 case 2: an alpha factor that reads the second source (alpha ONE / SRC1_ALPHA, ADD): the fold reads the program's export 1 in the pixel stage
+    // (`AlphaFold::second_used`), the draw's equation reads no second source, and the key is not the program's own dual.
+    {
+        let mut r = rig();
+        script_form(&mut r, splitting_stage(true));
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28C70, rgba);
+        set(&mut regs, 0x28C74, 1 << 17);
+        set(&mut regs, 0x28780, (1 << 30) | (1 << 29) | 1 | (1 << 16) | (17 << 24));
+        let map = MrtMap { split: 0, classes: [1, 1, 0, 0, 0, 0, 0, 0], at: [0, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX], count: 1, dual: true };
+        FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(77, map, [None; 8])));
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        let asked = ASKED_FORMS.with(|a| a.borrow().clone());
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].dual, slot0(&asked[0]).map(|f| (f.carry, f.second_used(), f.op))), (false, Some((false, true, FoldOp::Add))));
+    }
+    // covcb2b3 case 3: colour factors that read the source alpha AND the program's own second source in one draw. The source alpha on the source side
+    // (SRC_ALPHA, SRC1_COLOR) is made in the pixel stage and the dual form stays the program's own; the second source on the source side with the source
+    // alpha on the destination side (SRC1_COLOR, ONE_MINUS_SRC_ALPHA) makes the second source the carry and reads the program's export 1 in the pixel stage.
+    for (control, own_dual, mul, carry) in [
+        ((1 << 30) | (1 << 29) | 4 | (15 << 8) | (1 << 16) | (5 << 24), true, FoldRgb::SrcAlpha, false),
+        ((1 << 30) | (1 << 29) | 15 | (5 << 8) | (1 << 16) | (5 << 24), false, FoldRgb::Src1Color, true),
+    ] {
+        let mut r = rig();
+        script_form(&mut r, splitting_stage(true));
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28C70, rgba);
+        set(&mut regs, 0x28C74, 1 << 17);
+        set(&mut regs, 0x28780, control);
+        let map = MrtMap { split: 0, classes: [1, 1, 0, 0, 0, 0, 0, 0], at: [0, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX], count: 1, dual: true };
+        FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(76, map, [None; 8])));
+        assert_eq!(r.auto(&regs), Verdict::Done, "{control:#x}");
+        let asked = ASKED_FORMS.with(|a| a.borrow().clone());
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].dual, slot0(&asked[0]).map(|f| (f.carry, f.rgb_mul))), (own_dual, Some((carry, mul))), "{control:#x}");
+    }
+    // covcb2b3 case 1: a slot the draw writes no channel of (the program exports no slot 1: its mask nibble is zero) with FORCE_DST_ALPHA_1 and a blend the
+    // fold cannot serve (SRC_ALPHA_SATURATE as the destination colour factor on an SNORM attachment) is not refused: nothing is written there.
+    {
+        let mut r = rig();
+        script_form(&mut r, splitting_stage(false));
+        let mut regs = regs_with(0x10d0980000);
+        bind_slots(&mut regs, 2);
+        set(&mut regs, 0x28C70, rgba);
+        set(&mut regs, 0x28C70 + 0x3C, rgba | (1 << 8));
+        set(&mut regs, 0x28C74 + 0x3C, 1 << 17);
+        set(&mut regs, 0x28784, (1 << 30) | 1 | (10 << 8));
+        set(&mut regs, 0x28238, 0xF);
+        set(&mut regs, 0x2823C, 0xFF);
+        set(&mut regs, 0x28714, 0x44);
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+        // The same slot written is the refusal it was.
+        let mut r = rig();
+        let mut ps = splitting_stage(false);
+        ps.mrt_mask = 0b11;
+        script_form(&mut r, ps);
+        let mut regs = regs_with(0x10d0980000);
+        bind_slots(&mut regs, 2);
+        set(&mut regs, 0x28C70, rgba);
+        set(&mut regs, 0x28C70 + 0x3C, rgba | (1 << 8));
+        set(&mut regs, 0x28C74 + 0x3C, 1 << 17);
+        set(&mut regs, 0x28784, (1 << 30) | 1 | (10 << 8));
+        assert_eq!(r.auto(&regs), Verdict::Skip(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
+    }
+    // covcb2b3 case 4: two slots that need a fold in one draw are one form with a fold each.
+    {
+        let mut r = rig();
+        let mut ps = splitting_stage(false);
+        ps.mrt_mask = 0b11;
+        script_form(&mut r, ps);
+        let mut regs = regs_with(0x10d0980000);
+        bind_slots(&mut regs, 2);
+        set(&mut regs, 0x28C70, rgba);
+        set(&mut regs, 0x28C74, 1 << 17);
+        set(&mut regs, 0x28780, over_alpha);
+        set(&mut regs, 0x28C70 + 0x3C, rgba);
+        set(&mut regs, 0x28C74 + 0x3C, 1 << 17);
+        set(&mut regs, 0x28784, over_alpha);
+        let map = MrtMap { split: 0, classes: [1, 1, 0, 0, 0, 0, 0, 0], at: [0, 1, 2, 3, 4, 5, 6, 7], count: 2, dual: false };
+        FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(75, map, [Some(crate::gpu::native_pass::direct::store_id::MrtClass::Float), Some(crate::gpu::native_pass::direct::store_id::MrtClass::Float), None, None, None, None, None, None])));
+        assert_eq!(r.auto(&regs), Verdict::Done);
+        let asked = ASKED_FORMS.with(|a| a.borrow().clone());
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].fold.map(|s| (s.slots(), s.get(0).map(|f| f.op), s.get(1).map(|f| f.op))), Some((0b11, Some(FoldOp::Add), Some(FoldOp::Add))));
+    }
+    // covcb2b3 case 5: a carry on a slot after the first, or beside another written target, has no Vulkan route (the second source is Location 0's)
+    // and keeps its dual-source refusal; the same fold needing no carry (a source factor) is served on the later slot.
+    {
+        let mut ps = splitting_stage(false);
+        ps.mrt_mask = 0b11;
+        let mut later = |control: u32| {
+            let mut r = rig();
+            script_form(&mut r, ps.clone());
+            let mut regs = regs_with(0x10d0980000);
+            bind_slots(&mut regs, 2);
+            set(&mut regs, 0x28C70, rgba);
+            set(&mut regs, 0x28C70 + 0x3C, rgba);
+            set(&mut regs, 0x28C74 + 0x3C, 1 << 17);
+            set(&mut regs, 0x28784, control);
+            let map = MrtMap { split: 0, classes: [1, 1, 0, 0, 0, 0, 0, 0], at: [0, 1, 2, 3, 4, 5, 6, 7], count: 2, dual: false };
+            FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(74, map, [None; 8])));
+            r.auto(&regs)
+        };
+        assert_eq!(later(reads_alpha), Verdict::Skip(ds::refusal::BLEND_DUAL_NOT_TARGET0));
+        assert_eq!(later(premult), Verdict::Done);
+    }
     // DEGAMMA_ENABLE beside a logic operation (AND 0x88): the UNORM attachment, an sRGB-encoding pixel stage (the fold form's `srgb` mask).
     // (The rig's device offers no logic operation: the draw stops at the device's feature check, after the form was asked for.)
     let (verdict, log, asked) = run(0, 0, 0xF, 0x88, true);
     assert!(matches!(verdict, Verdict::Done | Verdict::Skip("state_feature_disabled")), "{verdict:?} {log:#?}");
     assert_eq!(asked.len(), 1);
-    assert_eq!(asked[0].fold.map(|f| (f.srgb, f.op, f.rgb_saturate)), Some((1, FoldOp::Pass, false)));
+    assert_eq!(slot0(&asked[0]).map(|f| (f.srgb, f.op, f.rgb_saturate)), Some((1, FoldOp::Pass, false)));
     // The bit with no logic operation (COPY: an sRGB attachment, no form), the logic operation without the bit, and DISABLE_ROP3 on the slot.
     for (control, rop3, degamma) in [(0, 0xCC, true), (0, 0x88, false), (1 << 31, 0x88, true)] {
         let (_, log, asked) = run(0, control, 0xF, rop3, degamma);

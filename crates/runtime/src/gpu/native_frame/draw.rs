@@ -892,50 +892,47 @@ fn blend_constants(regs: &Regs) -> [u32; 4] {
     [0x28414, 0x28418, 0x2841C, 0x28420].map(|a| targets::ctx(regs, a))
 }
 
-/// The fold of the pixel stage's colour export a draw needs (covcb2b2, `rdna::translate::AlphaFold`): the first blending, written slot with
-/// CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1 whose blend is not an equation alone (`drawstate::forced_dst_alpha_plan`), and the written slots that are an
-/// 8_8_8_8 UNORM attachment of a DEGAMMA_ENABLE draw beside a logic operation (`targets::degamma_logic`: the colour is sRGB encoded). None for every
-/// draw whose slots are served by the stored form. A second slot with an alpha fold is `force_dst_alpha_unexpressible` (one a draw). Per draw: a
+/// The folds of the pixel stage's colour exports a draw needs (covcb2b2, covcb2b3, `rdna::translate::AlphaFolds`): one for each written, blending slot
+/// with CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1 whose blend is not an equation alone (`drawstate::forced_dst_alpha_plan`), and one for each written slot that
+/// is an 8_8_8_8 UNORM attachment of a DEGAMMA_ENABLE draw beside a logic operation (`targets::degamma_logic`: the colour is sRGB encoded). None for
+/// every draw whose slots are served by the stored form. A fold that makes the second source (`AlphaFold::carry`) or reads the program's second export is
+/// Vulkan's second input of the blend of slot 0 only (the unit of Location 0): on a later slot it is `blend_dual_source_not_target0`. Per draw: a
 /// compare of at most 8 slots; for a slot with the bit set, the equation and its fold (a few compares).
-fn fold_need(regs: &Regs, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<rdna::translate::AlphaFold>, &'static str> {
-    use rdna::translate::{AlphaFold, FoldFactor, FoldOp};
-    let mut found: Option<AlphaFold> = None;
-    let mut srgb = 0u8;
+fn fold_need(regs: &Regs, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<rdna::translate::AlphaFolds>, &'static str> {
+    use rdna::translate::{AlphaFold, AlphaFolds, FoldFactor, FoldOp, FoldRgb};
+    let mut folds: [Option<AlphaFold>; 8] = [None; 8];
     let degamma = targets::ctx(regs, 0x28808) & (1 << 3) != 0;
     for i in 0..tgt.color_count() {
         let Some(target) = tgt.colors[i] else { continue };
         if sel.mask(i) == 0 {
             continue;
         }
+        let mut member: Option<AlphaFold> = None;
+        if state.colors[i].enable {
+            let attrib = targets::ctx(regs, 0x28C74 + 0x3C * i as u32);
+            if attrib & super::drawstate::FORCE_DST_ALPHA_1 != 0
+                && let Ok(equation) = tables::blend_equation(targets::ctx(regs, 0x28780 + 4 * i as u32))
+            {
+                let (_, fold) = super::drawstate::forced_dst_alpha_plan(equation, target.format, attrib, sel.mask(i), blend_constants(regs), i)?;
+                if let Some(f) = fold {
+                    // The second source is the blend unit of Location 0 only (the console's blender takes the program's export 1 for MRT0).
+                    if (f.carry || f.second_used()) && i != 0 {
+                        return Err(super::drawstate::refusal::BLEND_DUAL_NOT_TARGET0);
+                    }
+                    member = Some(f);
+                }
+            }
+        }
         if degamma && targets::degamma_logic(regs, i as u32, targets::ctx(regs, 0x28C70 + 0x3C * i as u32)) {
-            srgb |= 1 << i;
+            let zero = FoldFactor { constant: 0, slope: 0, second: 0 };
+            member = Some(match member {
+                Some(f) => AlphaFold { srgb: 1 << i, ..f },
+                None => AlphaFold { slot: i as u8, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb: 1 << i, carry: false, rgb_mul: FoldRgb::None },
+            });
         }
-        if !state.colors[i].enable {
-            continue;
-        }
-        let attrib = targets::ctx(regs, 0x28C74 + 0x3C * i as u32);
-        if attrib & super::drawstate::FORCE_DST_ALPHA_1 == 0 {
-            continue;
-        }
-        let Ok(equation) = tables::blend_equation(targets::ctx(regs, 0x28780 + 4 * i as u32)) else { continue };
-        let (_, fold) = super::drawstate::forced_dst_alpha_plan(equation, target.format, attrib, sel.mask(i), blend_constants(regs), i)?;
-        if let Some(f) = fold {
-            if found.is_some() {
-                return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
-            }
-            // A carry fold (the second source of the first slot, `AlphaFold::carry`): Vulkan's second input is the blend unit of Location 0 only.
-            if f.carry && i != 0 {
-                return Err(super::drawstate::refusal::BLEND_DUAL_NOT_TARGET0);
-            }
-            found = fold;
-        }
+        folds[i] = member;
     }
-    let zero = FoldFactor { constant: 0, slope: 0 };
-    Ok(match (found, srgb) {
-        (None, 0) => None,
-        (Some(fold), srgb) => Some(AlphaFold { srgb, ..fold }),
-        (None, srgb) => Some(AlphaFold { slot: 0, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb, carry: false }),
-    })
+    Ok(AlphaFolds::of(folds.into_iter().flatten()))
 }
 
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
@@ -2331,7 +2328,14 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                 // FORCE_DST_ALPHA_1 (CB_COLORn_ATTRIB bit 17): the destination alpha reads 1 in the blend (`tables::force_dst_alpha_one`).
                 // Where an equation alone is not the console's result, the draw is served by the fold form (`fold_need`, `forms`): the equation here is
                 // the one the Vulkan blend runs with it.
-                let (e, _fold) = ds::forced_dst_alpha_plan(e, slot.format, ctx(regs, 0x28C74 + 0x3C * i as u32), sel.mask(i), blend_constants(regs), i)?;
+                // A slot the draw writes no channel of (the program exports no such slot, or its masks are zero: the console writes nothing there, so
+                // the fold has nothing to do, covcb2b3) is no draw's to refuse for an equation it never runs: the equation is as the plan gives it where
+                // it can and the game's own where it cannot.
+                let (e, _fold) = if sel.mask(i) == 0 {
+                    ds::forced_dst_alpha_plan(e, slot.format, ctx(regs, 0x28C74 + 0x3C * i as u32), 0, blend_constants(regs), i).unwrap_or((e, None))
+                } else {
+                    ds::forced_dst_alpha_plan(e, slot.format, ctx(regs, 0x28C74 + 0x3C * i as u32), sel.mask(i), blend_constants(regs), i)?
+                };
                 // Only a format whose features say it can blend (the device's report, not the format's class alone): a slot that is not
                 // bypassed is a float, UNORM, SNORM or sRGB one, which Vulkan defines blending for.
                 let blendable = state_predicate::blend_offer::<false>(slot.format, |format| {
@@ -7651,17 +7655,33 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let fold = fold_need(regs, tgt, state, sel)?;
         // A carry fold's draw reads the second source because the fold form fills it (`AlphaFold::carry`), not because the program exports one:
         // the program's own stored-form need is not asked (its factors are the form's), and the form is the dual-source layout of slot 0.
-        let carry = fold.is_some_and(|f| f.carry);
+        let carry = fold.is_some_and(|f| f.carry());
+        // A fold that reads the program's second export in the pixel stage (`AlphaFold::second_used`): the dual-source layout as well (slot 0 the first
+        // source, export 1 the second, no other output), whether or not the draw's own equation still reads the second source.
+        let consumes = fold.is_some_and(|f| f.second_used());
         let need = if carry { None } else { form_need(p, tgt, state, sel)? };
         #[cfg(feature = "form-probe")]
         let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
-        if carry {
-            // No other output Location may be written (VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239), and the device must offer the second source.
+        if consumes {
+            // The program's export 1 is the second source: the form needs it, and no slot after it may be written.
+            if p.mrt_mask & 3 != 3 {
+                return Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
+            }
+            for slot in 2..tgt.color_count() {
+                if tgt.colors[slot].is_some() && p.mrt_mask >> slot & 1 != 0 && sel.mask(slot) != 0 {
+                    return Err(super::drawstate::refusal::BLEND_DUAL_OTHER_TARGET_WRITTEN);
+                }
+            }
+        } else if carry {
+            // No other output Location may be written (VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239).
             for slot in 1..tgt.color_count() {
                 if tgt.colors[slot].is_some() && p.mrt_mask >> slot & 1 != 0 && sel.mask(slot) != 0 {
                     return Err(super::drawstate::refusal::BLEND_DUAL_OTHER_TARGET_WRITTEN);
                 }
             }
+        }
+        if carry {
+            // The device must offer the second source (the carry is the draw's SRC1 factor).
             self.dev.dual_source_ok()?;
         }
         let (mut classes, dual) = match (need, fold) {
@@ -7670,9 +7690,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         };
         if let Some(f) = fold {
             // The fold form writes each folded slot as the float output it blends (an untyped export the stored form writes in three classes
-            // is typed float) and needs the program to export the slot. Beside the program's own second source (the dual-source form) only slot 0 is
-            // folded: slot 1 is the second source, which the fold leaves as the program wrote it.
-            if f.slots() & !(p.mrt_mask as u8) != 0 || (dual && f.slots() & !1 != 0) {
+            // is typed float) and needs the program to export the slot. In the dual-source layout (the program's own second source, a carry or a
+            // consumed second export) only slot 0 is folded: the layout has no output after it.
+            if f.slots() & !(p.mrt_mask as u8) != 0 || ((dual || carry || consumes) && f.slots() & !1 != 0) || (dual && carry) {
                 return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
             }
             for slot in (0..8usize).filter(|&slot| f.slots() >> slot & 1 != 0 && p.mrt_split >> slot & 1 != 0) {

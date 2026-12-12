@@ -2090,24 +2090,27 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
         }
         spec.mrt[1].class = translate::MRT_SRC1;
     }
-    if let Some(fold) = key.fold {
-        // The fold form (covcb2b2): every slot it changes is exported and a float output (a typed untyped export, or a typed float export format);
-        // beside the program's own second source (the dual form) only slot 0 is folded, slot 1 stays the second source as exported.
-        let slots = fold.slots();
-        if slots == 0 || (key.dual && (slots != 1 || fold.carry)) || u32::from(slots) & !exported != 0 || fold.slot > 7
+    if let Some(set) = key.fold {
+        // The fold form (covcb2b2, covcb2b3): every slot it changes is exported and a float output (a typed untyped export, or a typed float export format).
+        let slots = set.slots();
+        let layout = key.dual || set.carry() || set.second_used();
+        if slots == 0 || u32::from(slots) & !exported != 0 || (layout && slots & !1 != 0) || (key.dual && set.carry())
+            || set.iter().any(|f| (f.carry || f.second_used()) && f.slot != 0)
             || (0..8usize).any(|n| slots >> n & 1 != 0 && (!translate::mrt_slot_classes(&spec.mrt[n]).contains(&0) || translate::mrt_multi(&spec.mrt[n])))
         {
             return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
         }
-        // A carry fold (`AlphaFold::carry`) is the dual-source layout whose second source the form makes from slot 0's alpha: slot 0 only, slot 1
-        // marked as the second source (it needs no export of its own), no other colour output.
-        if fold.carry {
-            if fold.slot != 0 || !fold.folds(0) {
-                return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
-            }
-            spec.mrt[1] = translate::MrtSpec { export_format: spec.mrt[1].export_format, class: translate::MRT_SRC1 };
+        // A fold that reads the program's second export in the pixel stage (`AlphaFold::second_used`) needs it exported, as a float.
+        if set.second_used() && (exported & 2 == 0 || !translate::mrt_slot_classes(&unfit[1]).contains(&0)) {
+            return Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
         }
-        spec.alpha_fold = Some(fold);
+        // A fold that consumes export 1 itself or makes the second source (`AlphaFold::carry`), where the draw's own equation does not read the
+        // program's second source (`key.dual`), is the dual-source layout of slot 0 with no output for slot 1 (`MRT_SRC1_FOLDED`): the carry is the
+        // second source of slot 0, else there is none, and no other colour output.
+        if !key.dual && (set.carry() || set.second_used()) {
+            spec.mrt[1] = translate::MrtSpec { export_format: spec.mrt[1].export_format, class: translate::MRT_SRC1_FOLDED };
+        }
+        spec.alpha_fold = Some(set);
     }
     if translate::mrt_location_count(&spec.mrt, exported) > output_location_limit() {
         return Err(refusal::MRT_UNTYPED_OVER_LOCATIONS);

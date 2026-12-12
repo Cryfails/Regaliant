@@ -50,7 +50,8 @@ fn note(c: &mut Census, label: &'static str, stage: Stage, rsrc1: Option<u32>, s
     };
     *c.by_value.entry((label, v)).or_default() += 1;
     let from_header = FloatMode::from_rsrc1(stage, v);
-    if spec_mode.is_some_and(|m| m != from_header) {
+    // The spec's mode also carries the stage's RSRC2 EXCP_EN (`FloatMode::excp_en`), which RSRC1 does not hold: the fields of RSRC1 are compared.
+    if spec_mode.is_some_and(|m| (FloatMode { excp_en: 0, ..m }) != from_header) {
         c.differs += 1;
     }
     if crate::gpu::spirv_code::denorm32_left(from_header, &crate::gpu::vk::float_facts()) {

@@ -97,12 +97,14 @@ pub(super) struct ObjectView {
     /// The stage's user data dword count (its RSRC2 pair's USER_SGPR and USER_SGPR_MSB fields, `stagedecode::user_count`).
     pub user_sgprs: u16,
     /// The RSRC2 pair's bits the stage's spec carries (`Spec::cs_rsrc2`), the rest of the word cleared: TRAP_PRESENT (`rdna::translate::RSRC2_TRAP_PRESENT`),
-    /// and for a pixel stage also the two POPS collision loads (`rdna::translate::RSRC2_PS_BITS`).
+    /// for an NGG stage also OC_LDS_EN (`rdna::translate::RSRC2_NGG_OC_LDS_EN`), and for a pixel stage also the two POPS collision loads (`rdna::translate::RSRC2_PS_BITS`).
     pub trap_present: u32,
     /// The stage's own float mode, from the RSRC1 pair of its header (`rdna::translate::floatmode`).
     pub float_mode: rdna::translate::floatmode::FloatMode,
     /// The stage's own VGPR allocation, the VGPRS field of the same RSRC1 pair (`rdna::translate::Spec::vgprs`).
     pub vgprs: u8,
+    /// The stage's RSRC2 SHARED_VGPR_CNT ([31:28], `rdna::vgprs::Allocation::shared`).
+    pub shared_vgprs: u8,
 }
 
 /// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
@@ -165,11 +167,13 @@ impl ObjectView {
         // The stage's RSRC1 (FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL): a header without it refuses by name.
         let (rsrc1_pair, stage) = if kind == BUNDLE_VERTEX { (GS_RSRC1_PAIR, rdna::translate::Stage::Vertex) } else { (PS_RSRC1_PAIR, rdna::translate::Stage::Fragment) };
         let mut found = object[sh_at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(rsrc1_pair)).map(|p| rd32(p, 4).unwrap());
+        // The stage's RSRC2 EXCP_EN (PS [24:16], GS [15:7]) and SHARED_VGPR_CNT ([31:28]): the registers the draw's spec reads them from (`stagedecode`).
+        let excp_shift = if kind == BUNDLE_VERTEX { 7 } else { 16 };
         let (float_mode, vgprs) = match (found.next(), found.next()) {
-            (Some(v), None) => (rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v), (v & rdna::vgprs::FIELD_MASK) as u8),
+            (Some(v), None) => (rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v).with_excp(value >> excp_shift), (v & rdna::vgprs::FIELD_MASK) as u8),
             _ => return Err(rdna::translate::floatmode::refusal::HEADER_MISSING),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & if kind == BUNDLE_VERTEX { rdna::translate::RSRC2_TRAP_PRESENT } else { rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs })
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: if kind == BUNDLE_VERTEX { rdna::translate::ngg_rsrc2_bits(value) } else { value & rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs, shared_vgprs: (value >> 28 & 0xF) as u8 })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -882,7 +886,7 @@ pub(super) fn build_program(
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
     let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
     vspec.float_mode = Some(vs.stage.view.float_mode);
-    vspec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(vs.stage.view.vgprs), vspec.wave64));
+    vspec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(vs.stage.view.vgprs), vspec.wave64).with_shared(u32::from(vs.stage.view.shared_vgprs) << 28));
     vspec.clip_planes = true;
     vspec.resources = vs_resources.to_vec();
     let record = |stage: &Stage, spec: &rdna::translate::Spec| StageRecord {
@@ -894,7 +898,7 @@ pub(super) fn build_program(
             let px = entry.stage.view.pixel().ok_or("object_stage_kind")?;
             let mut spec = file_pixel_spec(device, entry.stage.view.user_sgprs, entry.stage.view.trap_present, px.wave64, px.input_addr, px.early_tests, px.export_formats, *classes, Vec::new());
             spec.float_mode = Some(entry.stage.view.float_mode);
-            spec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(entry.stage.view.vgprs), spec.wave64));
+            spec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(entry.stage.view.vgprs), spec.wave64).with_shared(u32::from(entry.stage.view.shared_vgprs) << 28));
             spec.resources = resources.to_vec();
             spec.ps_words = file_ps_words(device, &entry.stage.view.header, px.input_addr)?;
             Some((record(&entry.stage, &spec), entry.stage.clone()))
@@ -1376,6 +1380,83 @@ mod tests {
                 }
             }
         }).unwrap_or(0);
+    }
+
+    /// The census of the shader program register values the game's own programs set (the `covspish2` piece, step 1): every graphics stage of the whole-game set
+    /// (the bundles and the executable's built-in programs, `DS_R4_GAME` names the folder), counted by the value of each field whose value has no rule yet or a
+    /// refusal: `COVSPISH2 <stage> <field>=<value> programs=<n>`. Programs are counted once by their registered content hash.
+    #[test]
+    #[ignore = "reads the game's files, named by DS_R4_GAME"]
+    fn covspish2_census_of_program_register_values() {
+        let game = std::path::PathBuf::from(std::env::var("DS_R4_GAME").expect("DS_R4_GAME"));
+        let mut seen = BTreeSet::new();
+        let mut table = BTreeMap::<String, u32>::new();
+        let mut total = [0u32; 3];
+        let mut one = |raw: &RawStage| {
+            if !matches!(raw.kind, BUNDLE_PIXEL | BUNDLE_VERTEX) || raw.object.len() < 0x60 {
+                return;
+            }
+            let kind = raw.kind;
+            if !seen.insert((kind, hash_words(&raw.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect::<Vec<_>>()), hash_words(&raw.object.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect::<Vec<_>>()))) {
+                return;
+            }
+            let (cx, sh) = (usize::from(raw.object[0x5b]), usize::from(raw.object[0x5c]));
+            let pairs = |field: usize, n: usize| section(&raw.object, field, 8 * n).map(|r| raw.object[r].chunks_exact(8).map(|p| (rd32(p, 0).unwrap(), rd32(p, 4).unwrap())).collect::<Vec<_>>()).unwrap_or_default();
+            let (cxp, shp) = (pairs(0x18, cx), pairs(0x20, sh));
+            let get = |v: &[(u32, u32)], reg: u32| v.iter().find(|p| p.0 == reg).map(|p| p.1);
+            let ngg = kind == BUNDLE_VERTEX;
+            total[kind as usize] += 1;
+            let mut put = |name: &str, v: u32| *table.entry(format!("{} {name}={v}", if ngg { "ngg" } else { "ps" })).or_default() += 1;
+            let (r1p, r2p) = if ngg { (GS_RSRC1_PAIR, GS_RSRC2_PAIR) } else { (PS_RSRC1_PAIR, PS_RSRC2_PAIR) };
+            let (Some(r1), Some(r2)) = (get(&shp, r1p), get(&shp, r2p)) else { put("rsrc_missing", 1); return };
+            let bit = |w: u32, b: u32| w >> b & 1;
+            let fm = r1 >> 12 & 0xFF;
+            put("FP_ROUND32", fm & 3);
+            put("FP_ROUND16_64", fm >> 2 & 3);
+            put("FP_DENORM32", fm >> 4 & 3);
+            put("FP_DENORM16_64", fm >> 6 & 3);
+            put("DX10_CLAMP", bit(r1, 21));
+            put("IEEE_MODE", bit(r1, 23));
+            put("PRIV", bit(r1, 20));
+            put("FP16_OVFL", bit(r1, if ngg { 31 } else { 29 }));
+            put("EXCP_EN_nonzero", u32::from((r2 >> if ngg { 7 } else { 16 } & 0x1FF) != 0));
+            put("TRAP_PRESENT", bit(r2, 6));
+            put("SCRATCH_EN", bit(r2, 0));
+            put("EXCP_EN_nonzero_with_TRAP_PRESENT", u32::from((r2 >> if ngg { 7 } else { 16 } & 0x1FF) != 0 && bit(r2, 6) == 1));
+            if ngg {
+                put("ES_VGPR_COMP_CNT", r2 >> 16 & 3);
+                put("OC_LDS_EN", bit(r2, 18));
+                if let Some(idx) = get(&cxp, 0x1C2) {
+                    put("IDX0_EXPORT_FORMAT", idx & 0xF);
+                } else {
+                    put("IDX0_EXPORT_FORMAT_absent", 1);
+                }
+            } else {
+                put("LOAD_PROVOKING_VTX", bit(r1, 27));
+                put("WAVE_CNT_EN", bit(r2, 7));
+            }
+            let words: Vec<u32> = raw.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            match rdna::decode_native_program(&words) {
+                Ok(insts) => {
+                    let trap = insts.iter().any(|i| i.enc == rdna::Enc::Sopp && i.op == 0x12);
+                    put("S_TRAP_in_code", u32::from(trap));
+                    let scratch = insts.iter().any(|i| i.enc == rdna::Enc::Scratch);
+                    put("scratch_instruction_in_code", u32::from(scratch));
+                    let flat_scratch = insts.iter().any(|i| i.enc == rdna::Enc::Flat);
+                    put("flat_instruction_in_code", u32::from(flat_scratch));
+                }
+                Err(_) => put("code_undecodable", 1),
+            }
+        };
+        let files = scan_raw(&game, &mut one).unwrap_or(0);
+        let eboot = super::super::ebootset::read(&game);
+        for g in &eboot.graphics {
+            one(&g.raw);
+        }
+        println!("COVSPISH2 files={files} distinct_pixel_stages={} distinct_ngg_stages={}", total[BUNDLE_PIXEL as usize], total[BUNDLE_VERTEX as usize]);
+        for (k, n) in &table {
+            println!("COVSPISH2 {k} programs={n}");
+        }
     }
 
     #[test]

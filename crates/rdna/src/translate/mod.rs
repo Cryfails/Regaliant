@@ -500,6 +500,19 @@ pub struct PsInput {
 /// per-vertex values (VK_KHR_fragment_shader_barycentric `fragmentShaderBarycentric`).
 pub const CYL_WRAP_UNOFFERED: &str = "cyl_wrap_unoffered";
 
+/// The refusal of a wave64 stage with wave-shared VGPRs (RSRC2 SHARED_VGPR_CNT, `vgprs::Allocation::shared`) whose program names a VGPR at or past its private
+/// allocation, directly or through M0 (RDNA 2 ISA 3.6.5: the shared VGPRs "logically occupy the VGPR addresses immediately following the private VGPRs",
+/// and are shared between the two halves of the wave64). The translation keeps one register per lane, so a shared register would be two registers, one per half,
+/// and the ISA does not say how the halves of one instruction order a write and a read of it. Every program that names none is translated as before.
+pub const SHARED_VGPR_ACCESS: &str = "shared_vgpr_access";
+
+/// Whether a program of the allocation `a` names no VGPR at or past its private allocation (`a.allocated`) and has no M0-relative VGPR access: it cannot touch a
+/// shared VGPR. A program whose operands cannot all be sized (`vgprs::VgprRefusal`) is not proved. Cost: one linear walk of the program, in the translation
+/// (store build) of a stage with a nonzero SHARED_VGPR_CNT only; never per frame.
+pub fn shared_vgprs_untouched(code: &[Inst], a: crate::vgprs::Allocation) -> bool {
+    matches!(crate::vgprs::vgpr_extent_bounded(code), Ok(x) if !x.relative && x.fixed <= a.allocated)
+}
+
 /// The pixel stage's input words that change what the translation builds (SPI_BARYC_CNTL and SPI_PS_INPUT_CNTL fields), set by the
 /// runtime from the draw's registers and only where they differ from the default form. Part of the spec's words and hash only when
 /// not the default, so a stage whose words are the defaults keeps its key.
@@ -645,6 +658,21 @@ pub const RSRC2_TRAP_PRESENT: u32 = 1 << 6;
 pub const RSRC2_LOAD_COLLISION_WAVEID: u32 = 1 << 25;
 /// Bit 26 of SPI_SHADER_PGM_RSRC2_PS (LOAD_INTRAWAVE_COLLISION, `sh-0024`): one more SGPR, `{16'b0, Intra-Wave Quad Overlap[15:0]}` (same table).
 pub const RSRC2_LOAD_INTRAWAVE_COLLISION: u32 = 1 << 26;
+/// OC_LDS_EN of SPI_SHADER_PGM_RSRC2_GS (`sh-0123`, register bit 18) as the NGG stage's spec carries it, [`Spec::cs_rsrc2`] bit 31: SGPR 4 of the stage holds the
+/// off-chip LDS base (RDNA 2 ISA 3.12.2, Geometry Shader table: SGPR 4 "Off-chip LDS base [31:0]", enabled by SPI_SHADER_PGM_RSRC2_GS.oc_lds_en; the user data
+/// follow at SGPR 8 whatever the enables are, so no other register moves). The register's own bit 18 is not used: it lies in the LDS_SIZE field the compute
+/// reading of the same word (`mem::lds_dwords`) takes, and bit 31 is read by nothing. The engine runs no stage that writes an off-chip LDS (the tessellation
+/// stages of a draw are refused by the stage gate), so a program that reads SGPR 4 is refused [`NGG_OFFCHIP_LDS_BASE_READ`]; one that does not is translated as
+/// it is with the bit clear.
+pub const RSRC2_NGG_OC_LDS_EN: u32 = 1 << 31;
+/// The part of an NGG stage's SPI_SHADER_PGM_RSRC2 its spec carries ([`Spec::cs_rsrc2`] of a vertex stage holds this and nothing else): TRAP_PRESENT as it is
+/// and OC_LDS_EN as [`RSRC2_NGG_OC_LDS_EN`].
+pub const fn ngg_rsrc2_bits(rsrc2: u32) -> u32 {
+    (rsrc2 & RSRC2_TRAP_PRESENT) | ((rsrc2 >> 18) & 1) << 31
+}
+/// The refusal of an NGG stage with OC_LDS_EN whose program reads SGPR 4 (the off-chip LDS base).
+pub const NGG_OFFCHIP_LDS_BASE_READ: &str = "ngg_offchip_lds_base_read";
+
 /// The bits of a pixel stage's SPI_SHADER_PGM_RSRC2 the translation reads: [`Spec::cs_rsrc2`] of a pixel stage holds these and nothing else.
 pub const RSRC2_PS_BITS: u32 = RSRC2_TRAP_PRESENT | RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
 
@@ -2811,6 +2839,11 @@ impl<'a, H: EmissionHook> T<'a, H> {
         if idx == crate::OP_NULL as u32 || idx >= 128 {
             return Ok(self.u(0));
         }
+        // An NGG stage with OC_LDS_EN has the off-chip LDS base in SGPR 4 (`RSRC2_NGG_OC_LDS_EN`): no stage of this engine writes an off-chip LDS, so a read of it
+        // is refused by name. (A stage with the bit clear, every stage of the saves, takes one compare of a stage and a bit per scalar read at translation.)
+        if idx == 4 && self.spec.stage == Stage::Vertex && self.spec.cs_rsrc2 & RSRC2_NGG_OC_LDS_EN != 0 {
+            self.warn(format!("{:#x}: {NGG_OFFCHIP_LDS_BASE_READ}: SGPR 4 holds the off-chip LDS base", self.cur_pc));
+        }
         let p = self.sreg_ptr(idx)?;
         e(self.b.load(self.t.u32, None, p, None, []))
     }
@@ -4921,6 +4954,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     if !emission.evaluate("site.28840bfa027b.1", 0,
         |evaluation| emission_seal::program_extent(evaluation, code)) {
         return Err("empty program".into());
+    }
+    if let Some(a) = spec.vgprs && a.has_shared(spec.wave64) && !H::SHADOW && !shared_vgprs_untouched(code, a) {
+        return Err(SHARED_VGPR_ACCESS.into());
     }
     // The diagnostic instantiation builds only to visit native predicates.
     // Policy refusals that leave the lowering operands intact need not stop
@@ -7796,7 +7832,11 @@ impl Spec {
             w.push(format!("m{:x}", fm.word()));
         }
         if let Some(a) = vgprs {
-            w.push(format!("g{}.{}", a.encoded, a.allocated));
+            if a.shared == 0 {
+                w.push(format!("g{}.{}", a.encoded, a.allocated));
+            } else {
+                w.push(format!("g{}.{}.{}", a.encoded, a.allocated, a.shared));
+            }
         }
         if let Some(c) = tests_declare.code() {
             w.push(format!("t{c}"));
@@ -7979,8 +8019,17 @@ impl Spec {
         }
         let mut vgprs = None;
         if let Some(w) = rest.and_then(|w| w.strip_prefix('g')) {
-            let (encoded, allocated) = w.split_once('.')?;
-            let a = crate::vgprs::Allocation { encoded: encoded.parse().ok()?, allocated: allocated.parse().ok()? };
+            let mut parts = w.split('.');
+            let (encoded, allocated) = (parts.next()?, parts.next()?);
+            // The third part is the wave-shared count, written only when nonzero (`Allocation::shared`).
+            let shared = match parts.next() {
+                None => 0,
+                Some(n) => n.parse::<u32>().ok().filter(|&n| (1..=15).contains(&n))?,
+            };
+            if parts.next().is_some() {
+                return None;
+            }
+            let a = crate::vgprs::Allocation { encoded: encoded.parse().ok()?, allocated: allocated.parse().ok()?, shared };
             // The allocation holds at least the encoded count (`Allocation::of_field` rounds up).
             if a.allocated < a.encoded {
                 return None;
@@ -8110,6 +8159,9 @@ mod pad_tests;
 
 #[cfg(test)]
 mod spec_bits_tests;
+
+#[cfg(test)]
+mod spish_tests;
 
 #[cfg(test)]
 mod tests {

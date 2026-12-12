@@ -91,6 +91,39 @@ pub(crate) fn nonfinite_bits<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<W
     e(tr.b.u_greater_than_equal(tr.t.bool_, None, abs, inf))
 }
 
+/// A signaling NaN as its bits are tested (the exponent all ones, the fraction nonzero, the quiet bit 22 clear), and the same value quieted (RDNA 2 ISA
+/// 3.5: "quiet and propagate signaling NaN inputs per IEEE 754-2008"; `Quiet(x)` sets the quiet bit).
+fn snan_and_quieted<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<(Word, Word)> {
+    let (abs, inf) = abs_bits(tr, x)?;
+    let nan = e(tr.b.u_greater_than(tr.t.bool_, None, abs, inf))?;
+    let bits = tr.to_u(x)?;
+    let qbit = tr.u(0x0040_0000);
+    let has_q = e(tr.b.bitwise_and(tr.t.u32, None, bits, qbit))?;
+    let zero = tr.u(0);
+    let quiet = e(tr.b.i_not_equal(tr.t.bool_, None, has_q, zero))?;
+    let not_quiet = e(tr.b.logical_not(tr.t.bool_, None, quiet))?;
+    let snan = e(tr.b.logical_and(tr.t.bool_, None, nan, not_quiet))?;
+    let q = e(tr.b.bitwise_or(tr.t.u32, None, bits, qbit))?;
+    Ok((snan, tr.to_f(q)?))
+}
+
+/// V_MIN_F32 and V_MAX_F32 (RDNA 2 ISA 12.7): a NaN operand gives the other operand (`NMin`, `NMax`: the non-NaN operand wins); with the program's IEEE_MODE 1
+/// a signaling NaN in S0, else in S1, gives that operand quieted (`if (IEEE_MODE && S0.f == sNaN) D.f = Quiet(S0.f); else if (IEEE_MODE && S1.f == sNaN)
+/// D.f = Quiet(S1.f)`, tested first). The `>=` against `>` the ISA has for IEEE_MODE in V_MAX_F32 differs only for equal operands, which are the same value
+/// (the signed zeros are cases of their own before it). Cost with IEEE_MODE 0 (every program of the game's saves): none; with 1: about a dozen integer ops
+/// per instruction in the module.
+fn fmin_max<H: EmissionHook>(tr: &mut T<'_, H>, min: bool, a: Word, b: Word) -> R<Word> {
+    let f = tr.t.f32;
+    let r = tr.glsl2(f, if min { GLOp::NMin } else { GLOp::NMax }, a, b)?;
+    if !tr.spec.float_mode.is_some_and(|fm| fm.ieee) {
+        return Ok(r);
+    }
+    let (sa, qa) = snan_and_quieted(tr, a)?;
+    let (sb, qb) = snan_and_quieted(tr, b)?;
+    let inner = e(tr.b.select(f, None, sb, qb, r))?;
+    e(tr.b.select(f, None, sa, qa, inner))
+}
+
 /// Whole-quad mode: each 4-bit group becomes 0xF if any bit is set.
 fn wqm32<H: EmissionHook>(tr: &mut T<'_, H>, v: Word) -> R<Word> {
     let mut acc = tr.u(0);
@@ -1797,6 +1830,13 @@ pub(crate) fn f_to_half<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> 
     tr.glsl1(tr.t.u32, GLOp::PackHalf2x16, vv)
 }
 
+/// An f32 value as the f16 result of a vector ALU instruction (`v_cvt_f16_f32`, `v_fma_mixlo_f16`, `v_fma_mixhi_f16`): the program's FP16_OVFL clamp
+/// (`floatmode::fp16_overflow_clamp`), then the conversion. A memory format conversion (`f_to_half` of an image store) is no MODE-governed result.
+fn f_to_half_result<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> {
+    let x = super::floatmode::fp16_overflow_clamp(tr, x)?;
+    f_to_half(tr, x)
+}
+
 // ---------------------------------------------------------------------------
 // Vector
 
@@ -2084,8 +2124,8 @@ pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                     "v_subrev_f32" => e(tr.b.f_sub(f, None, b, a))?,
                     "v_mul_f32" => e(tr.b.f_mul(f, None, a, b))?,
                     "v_mul_legacy_f32" => legacy_mul(tr, a, b)?,
-                    "v_min_f32" => tr.glsl2(f, GLOp::NMin, a, b)?,
-                    _ => tr.glsl2(f, GLOp::NMax, a, b)?,
+                    "v_min_f32" => fmin_max(tr, true, a, b)?,
+                    _ => fmin_max(tr, false, a, b)?,
                 }
             };
             fout(tr, &v, r)?;
@@ -2143,13 +2183,14 @@ pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             let b = fsrc(tr, ins, &v, 1)?;
             let c = fsrc(tr, ins, &v, 2)?;
             let r = match name {
+                // (V_MIN3_F32 and V_MAX3_F32 are V_MIN_F32 and V_MAX_F32 of V_MIN_F32 and V_MAX_F32, RDNA 2 ISA 12.12: each step has the IEEE_MODE rule.)
                 "v_min3_f32" => {
-                    let m = tr.glsl2(f, GLOp::NMin, a, b)?;
-                    tr.glsl2(f, GLOp::NMin, m, c)?
+                    let m = fmin_max(tr, true, a, b)?;
+                    fmin_max(tr, true, m, c)?
                 }
                 "v_max3_f32" => {
-                    let m = tr.glsl2(f, GLOp::NMax, a, b)?;
-                    tr.glsl2(f, GLOp::NMax, m, c)?
+                    let m = fmin_max(tr, false, a, b)?;
+                    fmin_max(tr, false, m, c)?
                 }
                 _ => {
                     // As the hardware does it (AMD's RDNA2 ISA reference, V_MED3_F32): with a
@@ -2162,7 +2203,9 @@ pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                     let mx = tr.glsl2(f, GLOp::NMax, a, b)?;
                     let m2 = tr.glsl2(f, GLOp::NMin, mx, c)?;
                     let med = tr.glsl2(f, GLOp::NMax, mn, m2)?;
-                    let min3 = tr.glsl2(f, GLOp::NMin, mn, c)?;
+                    // The NaN branch is V_MIN3_F32 (IEEE_MODE 1: V_MIN_F32 of V_MIN_F32, each step quieting a signaling NaN).
+                    let mn_ieee = fmin_max(tr, true, a, b)?;
+                    let min3 = fmin_max(tr, true, mn_ieee, c)?;
                     let bt = tr.t.bool_;
                     let na = nan_bits(tr, a)?;
                     let nb = nan_bits(tr, b)?;
@@ -2290,7 +2333,7 @@ pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             if v.clamp && tr.spec.float_mode.is_some() {
                 a = super::floatmode::f16_result_clamp(tr, a)?;
             }
-            let h = f_to_half(tr, a)?;
+            let h = f_to_half_result(tr, a)?;
             // VOP3 op_sel[3]: write the high half, keep the low half.
             let r = if v.opsel & 8 != 0 {
                 let k16 = tr.u(16);
@@ -2429,7 +2472,7 @@ pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 let ru = tr.to_u(r)?;
                 uout(tr, &v, ru)?;
             } else {
-                let h = f_to_half(tr, r)?;
+                let h = f_to_half_result(tr, r)?;
                 let old = tr.vreg(v.dst as u32)?;
                 let res = if name == "v_fma_mixlo_f16" {
                     let mh = tr.u(0xFFFF_0000);
@@ -3000,7 +3043,7 @@ mod relative_tests {
         }
     }
 
-    const AGREE_24: Allocation = Allocation { encoded: 24, allocated: 24 };
+    const AGREE_24: Allocation = Allocation { encoded: 24, allocated: 24, shared: 0 };
 
     /// Read (movrels, base v5): an index inside the allocation reaches its register, the first at it and any past it read VGPR0.
     #[test]

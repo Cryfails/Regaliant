@@ -38,10 +38,29 @@ pub const FILE: u32 = 256;
 /// its change list "VGPR & LDS allocation-unit size doubled"; the RDNA1 text, 4 and 8, is the encoding granule). So an odd `VGPRS + 1`
 /// allocates one granule more than the field encodes: the registers in `[encoded, allocated)` exist, and RDNA2 ISA 3.6.1 calls an index out of
 /// range only at or past the allocation ("Out-of-range = (vgpr < 0 || (vgpr >= vgpr_size))").
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allocation {
     pub encoded: u32,
     pub allocated: u32,
+    /// RSRC2's SHARED_VGPR_CNT (the stage's SPI_SHADER_PGM_RSRC2_*, [31:28], Mesa gfx103.json; RDNA 2 ISA 3.6.5): the wave-shared VGPRs a wave64 holds, which
+    /// "logically occupy the VGPR addresses immediately following the private VGPRs". The field's count, 0..15; 0 for every program that has none
+    /// (the hash and the spec's words of such an allocation are as they were).
+    pub shared: u32,
+}
+
+/// The tag hashed before a nonzero `shared` (ASCII "SHVG"): an allocation without shared VGPRs hashes exactly as the earlier two-field one did.
+const SHARED_TAG: u32 = 0x5348_5647;
+
+impl std::hash::Hash for Allocation {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.encoded.hash(state);
+        self.allocated.hash(state);
+        if self.shared != 0 {
+            SHARED_TAG.hash(state);
+            self.shared.hash(state);
+        }
+    }
 }
 
 impl Allocation {
@@ -50,7 +69,19 @@ impl Allocation {
     pub fn of_field(field: u32, wave64: bool) -> Allocation {
         let (enc, alloc) = if wave64 { (4, 8) } else { (8, 16) };
         let encoded = ((field & FIELD_MASK) + 1) * enc;
-        Allocation { encoded, allocated: encoded.next_multiple_of(alloc) }
+        Allocation { encoded, allocated: encoded.next_multiple_of(alloc), shared: 0 }
+    }
+
+    /// The same allocation with the stage's SHARED_VGPR_CNT (the four bits [31:28] of its RSRC2, `rsrc2 >> 28`). Only a wave64 holds shared VGPRs (RDNA 2 ISA
+    /// 3.6.5, "Wave64's can be allocated wave-private and wave-shared VGPRs"); the count of a wave32 stage is kept as the register holds it.
+    /// Cost: a shift and a mask, once per stage per draw.
+    pub fn with_shared(self, rsrc2: u32) -> Allocation {
+        Allocation { shared: rsrc2 >> 28 & 0xF, ..self }
+    }
+
+    /// Whether a program of this allocation can name a shared VGPR: the count is nonzero and the wave is wave64.
+    pub fn has_shared(&self, wave64: bool) -> bool {
+        self.shared != 0 && wave64
     }
 
     /// The bound an M0-relative access is range-checked against: the allocation, capped at the file (nothing past v255 is in range

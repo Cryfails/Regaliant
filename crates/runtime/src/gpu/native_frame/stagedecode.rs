@@ -64,6 +64,8 @@ mod predicate;
 mod offer_seal;
 mod register_seal;
 #[cfg(test)]
+mod spish;
+#[cfg(test)]
 pub(crate) use register_seal::stage_register_seal_fixtures;
 #[cfg(test)]
 pub(crate) use offer_seal::device_offer_seal_fixtures;
@@ -235,8 +237,10 @@ const VGT_PRIMITIVE_TYPE: usize = 0x242;
 //   gives the complete initial state of a wave and none of these is in it. SPI_TMPRING_SIZE sizes the scratch ring, which a
 //   stage reads only with SCRATCH_EN (ISA 3.12.2), and SCRATCH_EN is `Only(0)`. VS_EXPORT_COUNT and PRIM_EXPORT_COUNT size the
 //   parameter cache for the exports the vertex program's own `exp` instructions make.
+//   Two `Any` fields are carried: EXCP_EN (`FloatMode::excp_en`, read back by `s_getreg_b32` of MODE; refused with a trap handler present) and SHARED_VGPR_CNT
+//   (`Allocation::shared`; the translation refuses a wave64 program that names a shared register).
 // * `Counted`: `Any` for a field that only sizes, places or paces waves and has no state in ISA 3.12: ROTATE_PC_PTR (SPI_PS_INPUT_CNTL),
-//   LATE_PC_DEALLOC (SPI_PS_IN_CONTROL), CU_GROUP_DISABLE and CU_GROUP_ENABLE (the pixel and NGG RSRC1), and the second-attribute block of
+//   LATE_PC_DEALLOC (SPI_PS_IN_CONTROL), CU_GROUP_DISABLE, CU_GROUP_ENABLE and FWD_PROGRESS (the pixel and NGG RSRC1), and the second-attribute block of
 //   SPI_PS_INPUT_CNTL (DUP, USE_DEFAULT_ATTR1, DEFAULT_VAL_ATTR1, PT_SPRITE_TEX_ATTR1: inert while ATTR1_VALID and FP16_INTERP_MODE are 0, and
 //   both of those stay `Only(0)`). Every value is taken and nothing is read; the replay census counts the draws that carry a nonzero value
 //   (`counted_nonzero`, rows `reg_field_no_effect:<name>`), which no draw does itself.
@@ -331,34 +335,40 @@ mod src {
     pub const ULC: &str = "Mesa radeonsi si_shader_ps (23.1, si_state_shaders.cpp) writes SPI_BARYC_CNTL POS_FLOAT_ULC(info->base.fs.pixel_center_integer): 1 puts the upper-left corner of the pixel in the position VGPRs (GLSL pixel_center_integer: FragCoord.xy a half pixel below Vulkan's pixel-center FragCoord), 0 the center; RADV never sets it";
     pub const POSLOC: &str = "RADV radv_emit_rasterization_samples: POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; the position at the sample is the value of a per-sample draw (`pixel_spec`, one sample count: Vulkan FragCoord under sample shading), pinned to 0 for every other draw";
     pub const FFALL: &str = "Value 0, the float sign: Mesa (main, src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c) lowers load_front_face to a float compare `0 < VGPR` (nir_fgt_imm) and load_front_face_fsign to the VGPR itself, and RADV (radv_emit_rast_samples_state) writes FRONT_FACE_ALL_BITS(0): +1.0 front, -1.0 back, the form the translation builds from FrontFacing. Value 1 (the game's own, and RADV 23.1.0's): the name says every bit of the VGPR is the facing, so all ones for a front face and zero for a back face, a form an integer nonzero test reads (older Mesa read value 1 so: the previous commits switching radv and radeonsi to value 0, hashes aee0c7274 and 43fca7ff, whose pages could not be fetched in this round). The game's own pixel programs read it that way: of the 32 distinct pixel programs of the three saved stores that name the front face VGPR in their input address and use it in code, 31 test it first with v_cmp_lg_u32 0, v (integer not equal zero) and none with a float compare (v_cmp_*_f32); the one other first mention is an SDWA v_max_f32 operand the disassembler cannot place, not a front face test. Each value gets its own form (PsWords::front_all_bits), counted by value (ps_front_face_bits:<v>)";
-    pub const IDX: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT (0 NONE, 1 1COMP, 2 2COMP, 3 4COMPRESS, 4 4COMP); RADV radv_emit_hw_ngg writes IDX0 1COMP, or 2COMP when a layer, viewport index or shading rate is exported per primitive (no form)";
-    pub const POS: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT; RADV radv_emit_hw_ngg writes POS0 4COMP and POS1..3 4COMP when the program exports that many positions, NONE otherwise; what position exports 1 to 4 carry comes from PA_CL_VS_OUT_CNTL (raster rows)";
+    pub const IDX: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT (0 NONE, 1 1COMP, 2 2COMP, 3 4COMPRESS, 4 4COMP); RADV radv_shader_graphics.c radv_precompute_registers_hw_vs (radv_emit_hw_ngg) writes IDX0 1COMP, or 2COMP when a layer, viewport index or shading rate is exported per primitive (the second dword is the per-primitive layer, viewport index and shading rate): the PC route for 2COMP is a stage the translation does not build (VK_EXT_mesh_shader PerPrimitiveEXT or a geometry stage; Vulkan's vertex-stage Layer and ViewportIndex are per vertex), and no source defines a primitive export in the other formats, so they stay refused";
+    pub const POS: &str = "Mesa gfx103.json enum SPI_SHADER_FORMAT (0 NONE, 1 1COMP, 2 2COMP, 3 4COMPRESS, 4 4COMP: no other value is named); RADV radv_shader_graphics.c radv_emit_hw_ngg (radv_precompute_registers_hw_vs) writes only NONE or 4COMP for every position slot, 4COMP from the number of position exports the program makes; RDNA 2 ISA Table 56 defines a position export as x, y, z, w, and no read source says what a 1 or 2 component or compressed position export puts in the other channels, so those values (1, 2, 3) stay refused; NONE and 4COMP are taken at POS1..POS4 (the exports after POS0 land by PA_CL_VS_OUT_CNTL, `posexport`, and no vector of it lands in POS4); POS0 is the position itself and stays 4COMP";
     pub const COL: &str = "Mesa gfx103.json enum SPI_SHADER_EX_FORMAT (0 ZERO, 1 32_R, 2 32_GR, 3 32_AR, 4 FP16_ABGR, 5 UNORM16_ABGR, 6 SNORM16_ABGR, 7 UINT16_ABGR, 8 SINT16_ABGR, 9 32_ABGR): the export format of each colour slot, which the translation reads (MrtSpec.export_format)";
     pub const SIZING: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a wave and none of this field is in it: it sizes or places waves, or sizes the parameter cache for exports the program makes";
     pub const VGPRS: &str = "LLVM AMDGPUUsage GRANULATED_WORKITEM_VGPR_COUNT (GFX10-GFX12: max(0, ceil(vgprs_used / g) - 1), g 4 wave64 / 8 wave32) and RDNA 2 ISA 3.6.1 (an M0-relative VGPR index at or past the allocation reads VGPR0 or drops the write): the field is the program's own VGPR allocation, which the translation of an M0-relative access checks against (`Spec::vgprs`); RDNA 2 ISA 3.12 Initial Wave State has none of it, so no other part of the spec depends on it";
     pub const GATE: &str = "Mesa gfx103.json enums VGT_STAGES_*_EN name the stages; PAL and RADV write only the active stage's registers (RADV radv_emit_hw_ngg writes the NGG stage's program to the ES register and its resources to the GS registers; PAL AbiRegisters fill a stage's registers only when the pipeline has the stage) and VGT_SHADER_STAGES_EN is the documented enable of each stage (Mesa enums VGT_STAGES_*_EN), so a register of a stage that VGT_SHADER_STAGES_EN keeps off is not read by the decode and cannot act; a draw that turns one of those stages on is refused `legacy_stage_enabled`";
     pub const CUGRP: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a wave and CU_GROUP_DISABLE (pixel) and CU_GROUP_ENABLE (NGG) are not in it; PAL pal-gfx9AbiToPipelineRegisters.h writes them from its device settings (gsCuGroupEnabled, numPsWavesSoftGroupedPerCu: scheduling settings, not pipeline results); Mesa gfx103.json names them; they place waves on compute units, so no result of a draw depends on them";
-    pub const FMTR: &str = "FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL: owned by the float-mode lane (tree Regaliant-fmtr), left refused here; RADV writes DX10_CLAMP 1 and the shader's FLOAT_MODE (radv_postprocess_config)";
-    pub const FWD: &str = "LLVM AMDGPUUsage FWD_PROGRESS: 1 executes SIMD wavefronts so that wavefronts make forward progress (a program that waits on another wave); RADV never sets it; the engine promises no forward progress between invocations";
+    pub const FLOAT: &str = "RDNA 2 ISA 3.5 Table 4 and 6.4 Table 24 (MODE: FP_ROUND [1:0] single and [3:2] double and half, 0 nearest even, 1 +infinity, 2 -infinity, 3 toward zero; FP_DENORM [5:4] and [7:6], 0 flush input and output, 1 allow input only, 2 allow output only, 3 allow both; DX10_CLAMP; IEEE; FP16_OVFL) and 3.12.1 Table 6 (initialised from SPI_SHADER_PGM_RSRC1_*.FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL; Mesa gfx103.json field positions): every one of the four fields is carried in `Spec::float_mode` (`rdna::translate::floatmode::FloatMode::from_rsrc1`), which makes the module's Vulkan float controls (SPV_KHR_float_controls RoundingModeRTE and RTZ, DenormPreserve, DenormFlushToZero, SignedZeroInfNanPreserve; Vulkan precision text) and the DX10_CLAMP 0 NaN pass-through; FLOAT_MODE takes the sixteen values whose four two-bit groups are each 0 or 3 (a value Vulkan has a mode for), and the values Vulkan has no mode for stay refused by name (FloatMode::refusal: float_round_directed for FP_ROUND 1 or 2, float_denorm_partial for FP_DENORM 1 or 2: no program of the game's files sets either, covspish2 census, and Vulkan float controls offer only RTE and RTZ and DenormPreserve or DenormFlushToZero per width); IEEE_MODE 1 (the signaling NaN quieting of V_MIN/V_MAX_F32 and the ignored OMOD, ISA 3.5, 6.2.2, 12.7) and FP16_OVFL 1 (the clamp of an overflowed f16 result to +/-MAX_FP16, ISA 3.5) are translation rules and take both values; what the device offers of those modes is judged at module load (`spirv_code::float_check`); RADV radv_postprocess_config writes DX10_CLAMP 1 and the shader's own FLOAT_MODE";
+    pub const FWD: &str = "LLVM AMDGPUUsage rsrc1.txt FWD_PROGRESS (GFX10-GFX12): 0 executes SIMD wavefronts oldest first, 1 executes them so that wavefronts make some forward progress; it is a wave scheduling policy, RDNA 2 ISA 3.12 Initial Wave State has no state from it, Mesa gfx103.json names it and RADV never sets it: every value is taken, nothing is read, and the replay census counts the draws that carry 1 (`Counted`)";
     pub const PROVOKE: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: LOAD_PROVOKING_VTX adds the provoking vertex as one more SGPR; the translation initialises none";
     pub const MEMORD: &str = "LLVM AMDGPUUsage MEM_ORDERED: 0 or 1 only changes the order in which s_waitcnt's vmcnt counts loads and samples completing; RADV writes 1 for gfx10 on; the translation takes s_waitcnt as a nop (rdna translate/alu.rs): every access completes before its result is used, so no counter order is observable";
     pub const PRIO: &str = "RDNA 2 ISA 4.1 S_SETPRIO: priority 0 lowest to 3 highest, scheduling only; LLVM AMDGPUUsage PRIORITY: the wavefront's starting priority; the translation takes s_setprio as a nop (rdna translate/alu.rs)";
     pub const PRIV: &str = "LLVM AMDGPUUsage PRIV (the same-named field of SPI_SHADER_PGM_RSRC1_*, Mesa gfx103.json): start in privilege trap handler mode, must be 0; RADV never sets it";
-    pub const EXCP: &str = "RDNA 2 ISA MODE.EXCP_EN[8:0] floating point and memory exception enables, Mesa enum EXCP_EN bits 0..8; RADV sets bit 8 (memory violation) only with a trap handler; the engine runs no trap handler";
+    pub const EXCP: &str = "RDNA 2 ISA 3.10 (\"If trap_en == 0, all traps and exceptions are ignored\"; STATUS.TRAP_EN is the trap handler being present) and 3.12.1 Table 6 (MODE.EXCP_EN initialised from SPI_SHADER_PGM_RSRC2_*.excp_en; MODE[20:12] is readable with s_getreg, 5.8): with TRAP_PRESENT 0 every value is taken and carried in `FloatMode::excp_en`, which `s_getreg_b32` of MODE reads back exactly (`FloatMode::mode_register`); Vulkan raises no float exceptions (precision text: exceptions are never raised); with TRAP_PRESENT 1 and a nonzero EXCP_EN a handler would run, its code is system code no source defines, so the draw is refused `excp_en_with_trap_handler`; RADV sets bit 8 only with a trap handler";
     pub const COLLISION: &str = "RDNA 2 ISA 3.12.2 places the enabled POPS inputs after the user data and prim-mask SGPR. Native translation proves the GFX10.3 wave wait or refuses a read of guest collision state";
     pub const SCRATCH: &str = "RDNA 2 ISA 3.12.2: SCRATCH_EN adds the scratch offset SGPR; RADV sets it when the program uses scratch (scratch_bytes_per_wave > 0); the translation has no scratch ring";
-    pub const SHARED: &str = "RADV radv_postprocess_config: SHARED_VGPR_CNT in blocks of 8 shared VGPRs (RDNA ref 3.6.5), from the program's own count; the translation has no shared VGPR file";
+    pub const SHARED: &str = "RDNA 2 ISA 3.6.5 (wave64 only: shared VGPRs \"logically occupy the VGPR addresses immediately following the private VGPRs\", shared between the two halves of a wave64) and the register tables (Mesa gfx103.json SHARED_VGPR_CNT [31:28]): every value is taken and carried in `Allocation::shared`; the translation keeps one private register per lane, so a wave64 program that names a VGPR at or past its private allocation while the count is nonzero is refused `shared_vgpr_access` (the ISA does not say how the two halves of one instruction order a write and a read of the shared register); every other program does not touch them and reads and writes what it did before";
     pub const TRAP: &str = "RADV radv_postprocess_config: TRAP_PRESENT when a trap handler shader exists; both values pass here and the translation refuses s_trap itself (translate::RSRC2_TRAP_PRESENT)";
     pub const WAVECNT: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: WAVE_CNT_EN adds {ps_wave_id, ps_wave_index} as an SGPR; the translation initialises none";
     pub const MEMBASE: &str = "RADV radv_emit_hw_ngg writes the NGG program address to SPI_SHADER_PGM_LO_ES (va >> 8) and the resources to RSRC1_GS and RSRC2_GS; it writes no GS program address, so the ES_GS and GS high words are not the NGG program's";
-    pub const GSCOMP: &str = "RADV radv_postprocess_config: GS_VGPR_COMP_CNT 3 when the program uses InvocationID, 2 PrimitiveID, 1 vertex offsets 2 and 3, else 0 (VGPR0..n loaded); the translation gives the vertex stage no value in v1..v3 (list note, float-mode lane)";
+    pub const GSCOMP: &str = "RADV radv_postprocess_config and radeonsi si_state_shaders.cpp (si_shader_gs): GS_VGPR_COMP_CNT 3 when the program uses InvocationID, 2 PrimitiveID, 1 the vertex offsets 2 and 3, else 0, and the offsets 4 and 5 force VGPR[0:4] whatever the count (\"GS_VGPR_COMP_CNT is ignored\"): VGPR0 holds offsets 0 and 1, VGPR1 offsets 2 and 3, VGPR2 the primitive id, VGPR3 the invocation id, at fixed registers, and the count only says how many of them are loaded, so the registers loaded under n are a prefix of those loaded under 3; the translation gives the vertex stage no value in v0..v4 and v5 (vertex id) and v8 (instance id) sit past them whatever the count (rdna translate/mem.rs stage_inputs): every value 0..3 is taken, a program written for n reads only what it also gets here";
     pub const WGP: &str = "LLVM AMDGPUUsage WGP_MODE (gfx10): 0 executes work-groups in CU wavefront execution mode, 1 in WGP mode; RADV writes either (radv_should_use_wgp_mode); where a group runs is placement, the translation's workgroup memory and barriers are Vulkan's";
-    pub const ESCOMP: &str = "RADV radv_postprocess_config: ES_VGPR_COMP_CNT 3 when a vertex program needs the instance id, else 0 (VGPR5 vertex id, VGPR8 instance id: the two the translation gives, RDNA 2 ISA NGG vertex stage as rdna translate/mem.rs stage_inputs has it); 1 and 2 load the user VGPRs 6 and 7, which the translation does not give";
-    pub const LDS: &str = "RADV radv_postprocess_config: LDS_SIZE(the program's LDS blocks) in the NGG stage's RSRC2; the vertex stage has no workgroup memory in the translation";
-    pub const OCLDS: &str = "RDNA 2 ISA 3.12.2 GS: OC_LDS_EN enables the off-chip LDS base SGPR; RADV sets it only for tessellation evaluation (radv_postprocess_config)";
+    pub const ESCOMP: &str = "radeonsi si_state_shaders.cpp si_get_vs_vgpr_comp_cnt (GFX10 ES: the VGPRs are VertexID, UserVGPR1, UserVGPR2 or VSPrimID, UserVGPR3 or InstanceID, loaded in that order up to the count) and RADV radv_postprocess_config (3 when a vertex program needs the instance id, else 0): VGPR5 holds the vertex id and VGPR8 the instance id, the two the translation gives (rdna translate/mem.rs stage_inputs), so 0 and 3 are taken; 1 and 2 load UserVGPR1 and UserVGPR2, whose values no source gives (and 2 may carry VSPrimID), so they are refused by name";
+    pub const LDS: &str = "RDNA 2 ISA 3.6.6 (\"All accesses to LDS are restricted to the space allocated\": the size bounds LDS accesses and nothing else) and the translation (rdna translate/mem.rs `ds`: a vertex or pixel stage has no workgroup memory, a DS access to LDS is a translator warning, which the store records as translator_warning so the program is not run; only ds_swizzle, ds_permute, ds_bpermute and the addtid spill forms translate, none reads LDS): every LDS_SIZE value is taken, since no program the engine runs reads the allocation; RADV radv_postprocess_config writes the program's own LDS blocks";
+    pub const SGPRS: &str = "LLVM AMDGPUUsage rsrc1.txt GRANULATED_WAVEFRONT_SGPR_COUNT: \"GFX10-GFX12 Reserved, must be 0. (128 SGPRs always allocated.)\" (Mesa gfx103.json SGPRS [9:6]); no SGPR count depends on the field on this generation, RDNA 2 ISA 3.6.2 gives every wave the same fixed SGPRs, and 3.12 Initial Wave State has none of it";
+    pub const EXTRALDS: &str = "RDNA 2 ISA 3.12.2 pixel shader SGPR order and 3.6.6 (LDS accesses are restricted to the allocated space): the extra LDS the pixel stage is given (Mesa gfx103.json EXTRA_LDS_SIZE [15:8]) bounds LDS accesses and holds the parameters of parameter interpolation, whose results the translation takes from the interpolant inputs; a pixel stage has no workgroup memory in the translation (rdna translate/mem.rs `ds`: an LDS access is a translator warning the store refuses), so no program the engine runs reads the allocation";
+    pub const OCLDS: &str = "RDNA 2 ISA 3.12.2 Geometry Shader table: SGPR 4 is the off-chip LDS base [31:0], enabled by SPI_SHADER_PGM_RSRC2_GS.oc_lds_en, and the user data follow at SGPR 8 whatever the enables are (no other register moves); RADV sets it only for tessellation evaluation (radv_postprocess_config). One program of the game's files sets it (the tessellation test's domain shader, covspish2 census): both values are taken, the bit is kept in the stage's spec (`translate::RSRC2_NGG_OC_LDS_EN`), and a program that reads SGPR 4 is refused ngg_offchip_lds_base_read, since no stage of the engine writes an off-chip LDS (a draw with a tessellation stage is refused by the stage gate)";
 }
 
 const UP_TO_32: [u32; 33] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
+/// The FLOAT_MODE values (MODE[7:0], RDNA 2 ISA 3.5 Table 4) the translation has a Vulkan float control for: FP_ROUND and FP_DENORM of both widths each
+/// 0 or 3 (nearest even or toward zero; flush or preserve), the sixteen values `FloatMode::refusal` takes (the game's own 0xC0 first: the test baseline) (`float_round_directed`, `float_denorm_partial`
+/// for the rest).
+const FLOAT_MODE_TAKEN: [u32; 16] = [0xC0, 0x00, 0x03, 0x0C, 0x0F, 0x30, 0x33, 0x3C, 0x3F, 0xC3, 0xCC, 0xCF, 0xF0, 0xF3, 0xFC, 0xFF];
 const UP_TO_9: [u32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 /// SPI_PS_INPUT_CNTL_0 (`mmSPI_PS_INPUT_CNTL_0` 0x0191, Linux `gc_10_3_0_offset.h`), SPI_PS_INPUT_ENA 0x286CC, SPI_INTERP_CONTROL_0
@@ -442,9 +452,9 @@ static FIELDS: &[Fld] = &[
     Fld { row: "ctx-0381", sp: Sp::Ctx, addr: 0x28708, lo: 0, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::IDX, rule: Rule::Only(&[1]), refusal: "spi_idx_format" },
     Fld { row: "ctx-0382", sp: Sp::Ctx, addr: 0x2870C, lo: 0, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[4]), refusal: "spi_pos_format" },
     Fld { row: "ctx-0383", sp: Sp::Ctx, addr: 0x2870C, lo: 4, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0, 4]), refusal: "spi_pos_format" },
-    Fld { row: "ctx-0384", sp: Sp::Ctx, addr: 0x2870C, lo: 8, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
-    Fld { row: "ctx-0385", sp: Sp::Ctx, addr: 0x2870C, lo: 12, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
-    Fld { row: "ctx-0386", sp: Sp::Ctx, addr: 0x2870C, lo: 16, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0384", sp: Sp::Ctx, addr: 0x2870C, lo: 8, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0, 4]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0385", sp: Sp::Ctx, addr: 0x2870C, lo: 12, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0, 4]), refusal: "spi_pos_format" },
+    Fld { row: "ctx-0386", sp: Sp::Ctx, addr: 0x2870C, lo: 16, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::POS, rule: Rule::Only(&[0, 4]), refusal: "spi_pos_format" },
     Fld { row: "ctx-0388", sp: Sp::Ctx, addr: 0x28714, lo: 0, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
     Fld { row: "ctx-0389", sp: Sp::Ctx, addr: 0x28714, lo: 4, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
     Fld { row: "ctx-0390", sp: Sp::Ctx, addr: 0x28714, lo: 8, w: 4, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), src: src::COL, rule: Rule::Only(&UP_TO_9), refusal: "spi_col_format" },
@@ -458,23 +468,23 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0005", sp: Sp::Sh, addr: 0xB01C, lo: 22, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0006", sp: Sp::Sh, addr: 0xB01C, lo: 16, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0009", sp: Sp::Sh, addr: 0xB028, lo: 24, w: 1, inst: 1, stride: 4, def: Def::All, src: src::CUGRP, rule: Rule::Counted, refusal: "" },
-    Fld { row: "sh-0010", sp: Sp::Sh, addr: 0xB028, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[1]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0011", sp: Sp::Sh, addr: 0xB028, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[192]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0012", sp: Sp::Sh, addr: 0xB028, lo: 29, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0013", sp: Sp::Sh, addr: 0xB028, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::FWD, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0014", sp: Sp::Sh, addr: 0xB028, lo: 23, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0010", sp: Sp::Sh, addr: 0xB028, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Only(&[1, 0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0011", sp: Sp::Sh, addr: 0xB028, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Only(&FLOAT_MODE_TAKEN), refusal: "ps_float_mode" },
+    Fld { row: "sh-0012", sp: Sp::Sh, addr: 0xB028, lo: 29, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0013", sp: Sp::Sh, addr: 0xB028, lo: 26, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FWD, rule: Rule::Counted, refusal: "" },
+    Fld { row: "sh-0014", sp: Sp::Sh, addr: 0xB028, lo: 23, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0015", sp: Sp::Sh, addr: 0xB028, lo: 27, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::PROVOKE, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0016", sp: Sp::Sh, addr: 0xB028, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::MEMORD, rule: Rule::Only(&[1, 0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0017", sp: Sp::Sh, addr: 0xB028, lo: 10, w: 2, inst: 1, stride: 4, def: Def::All, src: src::PRIO, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0018", sp: Sp::Sh, addr: 0xB028, lo: 20, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::PRIV, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0019", sp: Sp::Sh, addr: 0xB028, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0019", sp: Sp::Sh, addr: 0xB028, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SGPRS, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0020", sp: Sp::Sh, addr: 0xB028, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::VGPRS, rule: Rule::Vgprs, refusal: "" },
-    Fld { row: "sh-0021", sp: Sp::Sh, addr: 0xB02C, lo: 16, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0022", sp: Sp::Sh, addr: 0xB02C, lo: 8, w: 8, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0021", sp: Sp::Sh, addr: 0xB02C, lo: 16, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0022", sp: Sp::Sh, addr: 0xB02C, lo: 8, w: 8, inst: 1, stride: 4, def: Def::All, src: src::EXTRALDS, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0023", sp: Sp::Sh, addr: 0xB02C, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0024", sp: Sp::Sh, addr: 0xB02C, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::COLLISION, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0025", sp: Sp::Sh, addr: 0xB02C, lo: 0, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::SCRATCH, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
-    Fld { row: "sh-0026", sp: Sp::Sh, addr: 0xB02C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SHARED, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
+    Fld { row: "sh-0026", sp: Sp::Sh, addr: 0xB02C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SHARED, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0027", sp: Sp::Sh, addr: 0xB02C, lo: 6, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::TRAP, rule: Rule::Only(&[0, 1]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0030", sp: Sp::Sh, addr: 0xB02C, lo: 7, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::WAVECNT, rule: Rule::Only(&[0]), refusal: "ps_rsrc_bits" },
     Fld { row: "sh-0032", sp: Sp::Sh, addr: 0xB0C0, lo: 17, w: 3, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
@@ -545,24 +555,24 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0104", sp: Sp::Sh, addr: 0xB21C, lo: 16, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0106", sp: Sp::Sh, addr: 0xB224, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::MEMBASE, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0107", sp: Sp::Sh, addr: 0xB228, lo: 24, w: 1, inst: 1, stride: 4, def: Def::All, src: src::CUGRP, rule: Rule::Counted, refusal: "" },
-    Fld { row: "sh-0108", sp: Sp::Sh, addr: 0xB228, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[1]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0109", sp: Sp::Sh, addr: 0xB228, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[192]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0110", sp: Sp::Sh, addr: 0xB228, lo: 31, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0111", sp: Sp::Sh, addr: 0xB228, lo: 26, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::FWD, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0112", sp: Sp::Sh, addr: 0xB228, lo: 29, w: 2, inst: 1, stride: 4, def: Def::All, src: src::GSCOMP, rule: Rule::Only(&[3]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0113", sp: Sp::Sh, addr: 0xB228, lo: 23, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FMTR, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0108", sp: Sp::Sh, addr: 0xB228, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Only(&[1, 0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0109", sp: Sp::Sh, addr: 0xB228, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Only(&FLOAT_MODE_TAKEN), refusal: "ngg_float_mode" },
+    Fld { row: "sh-0110", sp: Sp::Sh, addr: 0xB228, lo: 31, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0111", sp: Sp::Sh, addr: 0xB228, lo: 26, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FWD, rule: Rule::Counted, refusal: "" },
+    Fld { row: "sh-0112", sp: Sp::Sh, addr: 0xB228, lo: 29, w: 2, inst: 1, stride: 4, def: Def::All, src: src::GSCOMP, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0113", sp: Sp::Sh, addr: 0xB228, lo: 23, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0114", sp: Sp::Sh, addr: 0xB228, lo: 25, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::MEMORD, rule: Rule::Only(&[1, 0]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0115", sp: Sp::Sh, addr: 0xB228, lo: 10, w: 2, inst: 1, stride: 4, def: Def::All, src: src::PRIO, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0116", sp: Sp::Sh, addr: 0xB228, lo: 20, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::PRIV, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0117", sp: Sp::Sh, addr: 0xB228, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0117", sp: Sp::Sh, addr: 0xB228, lo: 6, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SGPRS, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0118", sp: Sp::Sh, addr: 0xB228, lo: 0, w: 6, inst: 1, stride: 4, def: Def::All, src: src::VGPRS, rule: Rule::Vgprs, refusal: "" },
     Fld { row: "sh-0119", sp: Sp::Sh, addr: 0xB228, lo: 27, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::WGP, rule: Rule::Only(&[0, 1]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0120", sp: Sp::Sh, addr: 0xB22C, lo: 16, w: 2, inst: 1, stride: 4, def: Def::All, src: src::ESCOMP, rule: Rule::Only(&[3, 0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0121", sp: Sp::Sh, addr: 0xB22C, lo: 7, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0122", sp: Sp::Sh, addr: 0xB22C, lo: 19, w: 8, inst: 1, stride: 4, def: Def::All, src: src::LDS, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0123", sp: Sp::Sh, addr: 0xB22C, lo: 18, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::OCLDS, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0121", sp: Sp::Sh, addr: 0xB22C, lo: 7, w: 9, inst: 1, stride: 4, def: Def::All, src: src::EXCP, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0122", sp: Sp::Sh, addr: 0xB22C, lo: 19, w: 8, inst: 1, stride: 4, def: Def::All, src: src::LDS, rule: Rule::Any, refusal: "" },
+    Fld { row: "sh-0123", sp: Sp::Sh, addr: 0xB22C, lo: 18, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::OCLDS, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0124", sp: Sp::Sh, addr: 0xB22C, lo: 0, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::SCRATCH, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
-    Fld { row: "sh-0125", sp: Sp::Sh, addr: 0xB22C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SHARED, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0125", sp: Sp::Sh, addr: 0xB22C, lo: 28, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SHARED, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0126", sp: Sp::Sh, addr: 0xB22C, lo: 6, w: 1, inst: 1, stride: 4, def: Def::List(&[0, 1]), src: src::TRAP, rule: Rule::Only(&[0, 1]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0130", sp: Sp::Sh, addr: 0xB2C0, lo: 17, w: 3, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0131", sp: Sp::Sh, addr: 0xB2C0, lo: 16, w: 1, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
@@ -665,6 +675,8 @@ const COUNTED_NAMES: &[(&str, &str)] = &[
     ("ctx-0368", "SPI_PS_IN_CONTROL.LATE_PC_DEALLOC"),
     ("sh-0009", "SPI_SHADER_PGM_RSRC1_PS.CU_GROUP_DISABLE"),
     ("sh-0107", "SPI_SHADER_PGM_RSRC1_GS.CU_GROUP_ENABLE"),
+    ("sh-0013", "SPI_SHADER_PGM_RSRC1_PS.FWD_PROGRESS"),
+    ("sh-0111", "SPI_SHADER_PGM_RSRC1_GS.FWD_PROGRESS"),
 ];
 
 /// The bits of an SPI_PS_INPUT_CNTL word the decode takes without reading (ROTATE_PC_PTR 11, DUP 18, USE_DEFAULT_ATTR1 20, DEFAULT_VAL_ATTR1
@@ -695,6 +707,21 @@ pub(super) fn counted_nonzero(regs: &Regs) -> Vec<&'static str> {
 fn vertex_side(f: &Fld) -> bool {
     f.refusal.starts_with("ngg_") || f.sp == Sp::Ctx && matches!(f.addr, 0x286C4 | 0x28708 | 0x2870C)
 }
+
+/// EXCP_EN's first bit in the pixel stage's RSRC2 ([24:16]) and in the NGG stage's, the GS RSRC2 ([15:7]) (Mesa gfx103.json, SPI_SHADER_PGM_RSRC2_PS and _GS).
+const PS_EXCP_SHIFT: u32 = 16;
+const GS_EXCP_SHIFT: u32 = 7;
+
+/// A stage with a trap handler present (RSRC2 TRAP_PRESENT) and an exception enabled (EXCP_EN, nine bits at `shift`): the exception would take a trap into
+/// the handler (RDNA 2 ISA 3.5 Table 4 "Enabled means if the exception occurs and TRAP_EN==1, a trap is taken", 3.10), whose code is system code no source
+/// defines, so the stage is refused by name. With no handler "all traps and exceptions are ignored" (ISA 3.10): every EXCP_EN value is taken and carried in
+/// `FloatMode::excp_en` (`FIELDS`, `src::EXCP`). Cost: two mask tests per stage per draw.
+fn excp_trap_refusal(rsrc2: u32, shift: u32) -> Option<&'static str> {
+    (rsrc2 & translate::RSRC2_TRAP_PRESENT != 0 && (rsrc2 >> shift) & u32::from(translate::floatmode::EXCP_EN_MASK) != 0).then_some(EXCP_WITH_TRAP_HANDLER)
+}
+
+/// The refusal of a stage with a trap handler present and an exception enabled (`excp_trap_refusal`).
+const EXCP_WITH_TRAP_HANDLER: &str = "excp_en_with_trap_handler";
 
 fn folded() -> &'static Folded {
     static FOLDED: std::sync::OnceLock<Folded> = std::sync::OnceLock::new();
@@ -2715,17 +2742,17 @@ impl<C: Census> NativeStages<C> {
             return rdna::decide!(P, evaluation, "translation.stage.registers.vertex.legacy", Err(failed(LEGACY_STAGE_ENABLED)));
         }
         let f = folded();
-        if let Some(d) = interface(regs, &f.vertex, &f.vertex_choices, &[]) {
+        let rsrc2 = sh(regs, GS_RSRC2);
+        if let Some(d) = interface(regs, &f.vertex, &f.vertex_choices, &[]).or_else(|| excp_trap_refusal(rsrc2, GS_EXCP_SHIFT)) {
             return rdna::decide!(P, evaluation, "translation.stage.registers.vertex.interface", Err(failed(d)));
         }
-        let rsrc2 = sh(regs, GS_RSRC2);
         let mut spec = self.common_spec(StageKind::Vertex);
         spec.user_sgprs = user_count(rsrc2);
-        spec.cs_rsrc2 = rsrc2 & translate::RSRC2_TRAP_PRESENT;
-        spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, sh(regs, GS_RSRC1)));
+        spec.cs_rsrc2 = translate::ngg_rsrc2_bits(rsrc2);
+        spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, sh(regs, GS_RSRC1)).with_excp(rsrc2 >> GS_EXCP_SHIFT));
         spec.user_base = NGG_USER_BASE;
         spec.wave64 = (stages >> 22) & 1 == 0;
-        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64));
+        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64).with_shared(rsrc2));
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
         rdna::decide!(P, evaluation, "translation.stage.registers.vertex.accept", Ok(spec))
     }
@@ -2806,7 +2833,7 @@ impl<C: Census> NativeStages<C> {
         let mode = pixel.sample_mode(regs, ctx(SPI_PS_INPUT_ADDR));
         let per_sample = mode == translate::SampleMode::PerSample;
         let free = pixel_free_fields(per_sample);
-        if let Some(d) = interface(regs, &f.pixel, &f.pixel_choices, free) {
+        if let Some(d) = interface(regs, &f.pixel, &f.pixel_choices, free).or_else(|| excp_trap_refusal(rsrc2, PS_EXCP_SHIFT)) {
             return rdna::decide!(Q, registers, "translation.stage.registers.pixel.interface", Err(failed(d)));
         }
         if per_sample {
@@ -2836,10 +2863,10 @@ impl<C: Census> NativeStages<C> {
         spec.user_sgprs = user_count(rsrc2);
         // The trap bit and the two POPS collision loads (`translate::RSRC2_PS_BITS`): the words the pixel stage's SGPRs carry (`translate::ps_collision_sgprs`).
         spec.cs_rsrc2 = rsrc2 & translate::RSRC2_PS_BITS;
-        spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Fragment, sh(regs, PS_RSRC1)));
+        spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Fragment, sh(regs, PS_RSRC1)).with_excp(rsrc2 >> PS_EXCP_SHIFT));
         spec.user_base = 0;
         spec.wave64 = (in_control >> 15) & 1 == 0;
-        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, PS_RSRC1), spec.wave64));
+        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, PS_RSRC1), spec.wave64).with_shared(rsrc2));
         spec.ps_input_addr = ctx(SPI_PS_INPUT_ADDR);
         spec.sample_mode = mode;
         spec.barycentric = self.device.barycentric;
@@ -5947,18 +5974,26 @@ mod r8_tests {
                 assert!(!v.is_empty() && v.iter().all(|&x| defined(x)), "{}: every taken value is defined by its source", f.row);
                 assert!(!f.refusal.is_empty(), "{}", f.row);
             }
-            if f.src == src::FMTR {
+            if f.src == src::FLOAT {
                 fmtr.push(f.row);
             }
         }
-        // The float and mode fields belong to the float-mode lane (tree Regaliant-fmtr): the same eight rows, each still refused for a
+        // The float and mode fields (the float-mode mechanism, `rdna::translate::floatmode`): the same eight rows. DX10_CLAMP takes both values;
+        // FLOAT_MODE the sixteen with every two-bit group 0 or 3, IEEE_MODE and FP16_OVFL only 0: each still refused, by its own name, for a
         // value the table does not take.
         assert_eq!(fmtr, ["sh-0010", "sh-0011", "sh-0012", "sh-0014", "sh-0108", "sh-0109", "sh-0110", "sh-0113"]);
         let lane = lane();
         for row in &fmtr {
             let f = FIELDS.iter().find(|f| f.row == *row).unwrap();
-            let Rule::Only(v) = f.rule else { panic!("{row}") };
-            let outside = (0..=(((1u64 << f.w) - 1) as u32)).find(|x| !v.contains(x)).expect("a value not taken");
+            // IEEE_MODE and FP16_OVFL take both values (the translation has a rule for each: `rdna` `floatmode`).
+            let Rule::Only(v) = f.rule else {
+                assert!(matches!(f.rule, Rule::Any) && f.refusal.is_empty() && matches!(*row, "sh-0012" | "sh-0014" | "sh-0110" | "sh-0113"), "{row}");
+                continue;
+            };
+            let Some(outside) = (0..=(((1u64 << f.w) - 1) as u32)).find(|x| !v.contains(x)) else {
+                assert!(v.len() == 1 << f.w, "{row}: DX10_CLAMP takes every value");
+                continue;
+            };
             let mut regs = iface_baseline();
             iface_write(&mut regs, f, 0, outside);
             let got = if f.addr < 0xB100 { pixel(&lane, &regs) } else { vertex(&lane, &regs) };
@@ -6172,11 +6207,29 @@ mod r8_tests {
                         if f.row == "sh-0027" || f.row == "sh-0126" {
                             assert_eq!(spec.cs_rsrc2, x << 6, "{note}: the trap bit is kept");
                             assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
+                        } else if f.row == "sh-0123" {
+                            // OC_LDS_EN (covspish2): both values taken, the bit kept as `RSRC2_NGG_OC_LDS_EN` for the translation's read of SGPR 4.
+                            assert_eq!(spec.cs_rsrc2, x * translate::RSRC2_NGG_OC_LDS_EN, "{note}: the OC_LDS_EN flag is kept");
+                            assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
                         } else if f.row == "sh-0023" || f.row == "sh-0024" {
                             // The POPS collision loads (cgshdpopsxlate): both values taken, the bit kept in the pixel stage's spec (`RSRC2_PS_BITS`) for
                             // the SGPRs the translator checks (`translate::ps_collision_sgprs`), nothing else of the spec changes.
                             assert_eq!(spec.cs_rsrc2, x << f.lo, "{note}: the load bit is kept");
                             assert_eq!(Spec { cs_rsrc2: 0, ..spec }, Spec { cs_rsrc2: 0, ..want.clone() }, "{note}");
+                        } else if f.src == src::FLOAT || f.src == src::EXCP {
+                            // The float fields and EXCP_EN are the stage's own float mode (`FloatMode`, `Spec::float_mode`): a taken value sets it and nothing
+                            // else of the spec changes.
+                            let stage = if ps { StageKind::Fragment } else { StageKind::Vertex };
+                            let rsrc1 = if f.src == src::FLOAT { regs.sh[((f.addr - 0xB000) / 4) as usize] } else { regs.sh[((f.addr - 4 - 0xB000) / 4) as usize] };
+                            let excp = if f.src == src::EXCP { x } else { 0 };
+                            let mode = translate::floatmode::FloatMode::from_rsrc1(stage, rsrc1).with_excp(excp);
+                            assert_eq!(spec.float_mode, Some(mode), "{note}: the field is the mode's");
+                            assert_eq!(&Spec { float_mode: want.float_mode, ..spec }, want, "{note}: a taken value changes nothing else");
+                        } else if f.src == src::SHARED {
+                            // SHARED_VGPR_CNT is part of the program's own allocation (`Allocation::shared`).
+                            let alloc = want.vgprs.expect("an allocation");
+                            assert_eq!(spec.vgprs, Some(rdna::vgprs::Allocation { shared: x, ..alloc }), "{note}: SHARED_VGPR_CNT sets Allocation::shared");
+                            assert_eq!(&Spec { vgprs: want.vgprs, ..spec }, want, "{note}: a taken value changes nothing else");
                         } else if matches!(f.rule, Rule::Vgprs) {
                             // VGPRS is the program's own allocation (Spec::vgprs, RDNA 2 ISA 3.6.1): a taken value sets it and nothing else.
                             let alloc = rdna::vgprs::Allocation::of_field(x, spec.wave64);
@@ -6317,7 +6370,7 @@ mod r8_tests {
             iface_write(&mut base, f, 0, 1);
         }
         assert!(pixel(&lane, &base).is_ok() && vertex(&lane, &base).is_ok());
-        for (row, name, ngg) in [("sh-0018", "ps_rsrc_bits", false), ("sh-0116", "ngg_rsrc_bits", true), ("ctx-0367", "ps_in_control_bits", false), ("ctx-0370", "ps_in_control_bits", false), ("sh-0013", "ps_rsrc_bits", false), ("sh-0111", "ngg_rsrc_bits", true)] {
+        for (row, name, ngg) in [("sh-0018", "ps_rsrc_bits", false), ("sh-0116", "ngg_rsrc_bits", true), ("ctx-0367", "ps_in_control_bits", false), ("ctx-0370", "ps_in_control_bits", false), ("sh-0015", "ps_rsrc_bits", false), ("sh-0124", "ngg_rsrc_bits", true)] {
             let f = FIELDS.iter().find(|f| f.row == row).unwrap();
             let mut regs = base.clone();
             iface_write(&mut regs, f, 0, 1);

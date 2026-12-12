@@ -240,15 +240,20 @@ mod tests {
                 Verdict::Exact(domain.pass_bits >> index & 1 != 0)
             );
         }
-        let mode = from_mode_bits(1 << 10);
+        // FP_ROUND 1 (word 1) is the refusal of the launch mode; IEEE_MODE and FP16_OVFL (words 1 << 9, 1 << 10) have translation rules and pass.
         let mut spec = cs_spec([1, 1, 1]);
-        spec.float_mode = Some(mode);
+        spec.float_mode = Some(from_mode_bits(1));
         let fail = translate(&program, &crate::analysis::Plan::default(), &spec).unwrap();
         assert!(
             fail.warnings
                 .iter()
-                .any(|w| w.contains(refusal::FP16_OVFL_1))
+                .any(|w| w.contains(refusal::ROUND_DIRECTED))
         );
+        for word in [1 << 9, 1 << 10, 3 << 9] {
+            spec.float_mode = Some(from_mode_bits(word));
+            let taken = translate(&program, &crate::analysis::Plan::default(), &spec).unwrap();
+            assert!(taken.warnings.is_empty(), "{word:#x}: {:?}", taken.warnings);
+        }
         spec.float_mode = Some(from_mode_bits(1 << 8));
         let pass = translate(&program, &crate::analysis::Plan::default(), &spec).unwrap();
         assert!(pass.warnings.is_empty(), "{:?}", pass.warnings);

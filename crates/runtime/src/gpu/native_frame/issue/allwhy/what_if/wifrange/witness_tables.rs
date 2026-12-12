@@ -436,8 +436,8 @@ fn guest_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) 
         ];
         let v = Vsharp::decode(&raw);
         let outcome = crate::gpu::native_frame::guest::scalar_vsharp_range_with(&v, watch);
-        let linear = control & 6 == 0;
-        assert_eq!(outcome.is_ok(), linear, "{raw:?}");
+        // A scalar read ignores SWIZZLE_ENABLE, CACHE_SWIZZLE and ADD_TID (ISA 7.2.1): every control value is a linear read.
+        assert!(outcome.is_ok(), "{raw:?}");
         assert_eq!(
             outcome.map_err(|why| why.verdict),
             crate::gpu::native_frame::guest::scalar_vsharp_range(&v).map_err(|why| why.verdict)

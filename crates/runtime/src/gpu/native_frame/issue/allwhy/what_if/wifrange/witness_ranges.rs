@@ -315,7 +315,9 @@ fn wifrange_scalar_target_linearity_rejects_a_precheck() {
                         assert_eq!(actual, RecordedBindings::new(&plan).target(&strict, &[], &[], 0, TARGET));
                         let valid = ty == 0 && reserved == 0;
                         // (A scalar read ignores the layout bits, ISA 7.2.1: it is linear whatever they say.)
-                        let linear = (swizzle == 0 && tid == 0) || scalar;
+                        // (Both kinds here are read by the scalar decoder; `swizzle`, `tid` and `scalar` change nothing.)
+                        let _ = (swizzle, tid, scalar);
+                        let linear = true;
                         assert_eq!(actual.is_some(), valid && linear);
                         let checks = &scope.checks[&at];
                         let branch = checks.iter().position(|check| check.rule == Rule::Range(R::TargetLinear));

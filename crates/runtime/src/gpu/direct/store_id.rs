@@ -278,11 +278,7 @@ pub(super) fn recorded_ps_input_controls(header: &[u8]) -> Option<Vec<PsInput>> 
     }
     (0..count).map(|index| {
         let control = unique_register(pairs, SPI_PS_INPUT_CNTL_0_PAIR + index)?;
-        Some(PsInput {
-            param: (control & 0x1f) as u8,
-            flat: control & (1 << 10) != 0,
-            default: (control & 0x20 != 0).then_some(((control >> 8) & 3) as u8),
-        })
+        crate::gpu::native_frame::stagedecode::ps_input_of(control)
     }).collect()
 }
 
@@ -367,11 +363,9 @@ pub(super) fn semantic_ps_input_controls(vs: &[u8], ps: &[u8]) -> Option<Option<
         }
         inputs.iter().map(|&input| {
             let control = crate::hle::libs::agc::input_control(input, outputs.iter().copied());
-            (control & !0x73f == 0).then_some((PsInput {
-                param: (control & 0x1f) as u8,
-                flat: control & (1 << 10) != 0,
-                default: (control & 0x20 != 0).then_some(((control >> 8) & 3) as u8),
-            }, control))
+            // The game's own interpolant-mapping rule writes parameters and constants only; the translator's input of a word is the draw's
+            // rule (`stagedecode::ps_input_of`), so a passthrough word would be read as the draw reads it.
+            (control & !0x73f == 0).then_some(()).and_then(|()| crate::gpu::native_frame::stagedecode::ps_input_of(control)).map(|input| (input, control))
         }).collect::<Option<Vec<_>>>().map(|both| both.into_iter().unzip())
     })())
 }

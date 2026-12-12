@@ -412,19 +412,29 @@ fn pixel_registers(regs: &Regs, barycentric: bool, at: At, scope: &mut Scope) {
             "ps_input_ena",
         );
     } else {
-        // Preserve a proved word. Equality and any differing bit exhaust
-        // the unread word's two outcomes under the native comparison.
-        let fixed = enabled.or(layout).unwrap_or(0);
-        let equal = replay_field(scope, at, Field::InputEnable(fixed, fixed), true);
-        let (a, b) = if enabled.is_some() { (fixed, fixed ^ 1) } else { (fixed ^ 1, fixed) };
-        let unequal = replay_field(scope, at, Field::InputEnable(a, b), true);
-        let enable = enabled
-            .or(layout)
-            .map_or(Outcome::WordEquality, |expected| Outcome::MaskEqual {
-                mask: u32::MAX,
-                expected,
-            });
-        let enable = if equal == unequal { Outcome::Exact(equal) } else { enable };
+        // Preserve a proved word. The enabled word is a subset of the address word: with one word proved, the other's extreme
+        // values (every bit set, no bit set) bound both outcomes, and they differ unless the proved word decides alone.
+        let (all, none) = match (enabled, layout) {
+            (Some(a), _) => (
+                replay_field(scope, at, Field::InputEnable(a, u32::MAX), true),
+                replay_field(scope, at, Field::InputEnable(a, 0), true),
+            ),
+            (None, b) => (
+                replay_field(scope, at, Field::InputEnable(0, b.unwrap_or(0)), true),
+                replay_field(scope, at, Field::InputEnable(u32::MAX, b.unwrap_or(0)), true),
+            ),
+        };
+        let enable = if all == none {
+            Outcome::Exact(all)
+        } else {
+            match (enabled, layout) {
+                // The address word is proved: the enabled word passes when it has no bit outside it.
+                (None, Some(address)) => Outcome::MaskEqual { mask: !address, expected: 0 },
+                // The enabled word is proved: the address word passes when it holds every enabled bit.
+                (Some(enable), None) => Outcome::MaskEqual { mask: enable, expected: enable },
+                _ => Outcome::Relation { domain: "u32xu32", passes_if: "enable & !address == 0" },
+            }
+        };
         record_site(
             scope,
             at,
@@ -563,7 +573,8 @@ fn interpolant(regs: &Regs, barycentric: bool, at: At, slot: u8, scope: &mut Sco
             // constants and flat inputs cannot wrap. For every other valid
             // input only zero versus nonzero CYL_WRAP affects this decision.
             for (representative, guard) in [
-                (0x20, "valid_control && OFFSET==32"),
+                (0x20, "valid_control && OFFSET==32 && FLAT_SHADE==0"),
+                (0x21, "valid_control && OFFSET>32 (passthrough input)"),
                 (1 << 10, "valid_control && OFFSET<32 && FLAT_SHADE==1"),
                 (0, "valid_control && OFFSET<32 && FLAT_SHADE==0 && CYL_WRAP==0"),
                 (1 << 13, "valid_control && OFFSET<32 && FLAT_SHADE==0 && CYL_WRAP!=0"),
@@ -851,8 +862,8 @@ pub(super) mod tests {
         assert_eq!(
             outcome(&regs, sites::PIXEL_ENABLE, 0),
             Outcome::MaskEqual {
-                mask: u32::MAX,
-                expected: matching
+                mask: !matching,
+                expected: 0
             }
         );
     }
@@ -930,7 +941,7 @@ pub(super) mod tests {
             regs.set(
                 Space::Ctx,
                 (SPI_PS_INPUT_CNTL_0 - 0x28000) / 4 + 31,
-                if invalid { 0x20 | 1 << 10 } else { 0x1f },
+                if invalid { 0x20 | 1 << 10 | 1 << 8 } else { 0x1f },
             );
             let base = lane.pixel_spec_impl::<false>(&regs, &crate::gpu::offer_modes::Modes::NONE);
             assert_eq!(
@@ -998,10 +1009,10 @@ pub(super) mod tests {
                 panic!("{outcome:?}")
             };
             for offset in 0..64 {
-                assert_eq!(
-                    pass_bits & (1 << offset) != 0,
-                    offset < 32 || (offset == 32 && flat == 0)
-                );
+                // Every OFFSET is a form (parameter, constant, passthrough) with DEFAULT_VAL 0; the pair no source defines
+                // (OFFSET 0x20, FLAT_SHADE, DEFAULT_VAL 1 to 3) is a DEFAULT_VAL value and not in this domain.
+                let _ = flat;
+                assert!(pass_bits & (1 << offset) != 0, "{offset}");
             }
         }
     }
@@ -1014,8 +1025,11 @@ pub(super) mod tests {
             for flat in 0..2 {
                 for wrap in 0..16 {
                     let word = offset | flat << 10 | wrap << 13;
-                    let expected = (offset < 32 || offset == 32 && flat == 0)
-                        .then_some(wrap == 0 || offset == 32 || flat == 1);
+                    // Every OFFSET is a valid form; it needs the per-vertex values when it is a passthrough input (OFFSET above 32, or 32
+                    // with FLAT_SHADE) or an interpolated parameter with a wrapped channel.
+                    let passthrough = offset > 32 || offset == 32 && flat == 1;
+                    let wrapped = offset < 32 && flat == 0 && wrap != 0;
+                    let expected = Some(!(passthrough || wrapped));
                     assert_eq!(predicate::survey_wrap(word, mask), expected);
                     assert!(predicate::survey_wrap(word | reserved_bit, mask).is_none());
                 }
@@ -1034,8 +1048,11 @@ pub(super) mod tests {
         unknown.shader_checks.start_sealed_replay();
         interpolant(&regs, false, AT, 0, &mut unknown);
         let outcomes: Vec<_> = unknown.shader_test_rows(AT, check).collect();
-        assert_eq!(outcomes.len(), 4);
+        // The constant, the flat parameter and the plain parameter need nothing of the device; the wrapped parameter and the passthrough input
+        // need its per-vertex values.
+        assert_eq!(outcomes.len(), 5);
         assert_eq!(outcomes.iter().filter(|(_, result, guarded)| *guarded && *result == Outcome::Exact(true)).count(), 3);
+        assert_eq!(outcomes.iter().filter(|(_, result, guarded)| *guarded && *result == Outcome::Exact(false)).count(), 2);
         assert!(outcomes.contains(&(0, Outcome::Exact(false), true)));
         assert!(<rdna::seal::On as Policy>::seal_batch(&mut unknown).events().next().is_none());
     }
@@ -1051,7 +1068,7 @@ pub(super) mod tests {
         assert!(regs.write_by_addr(SPI_PS_IN_CONTROL, 1));
         for (header, control, object_branch, pixel_branch) in [
             (Header::Registered, 0, "translation.stage.object.registered", "translation.pixel.control.accept"),
-            (Header::Registered, 63, "translation.stage.object.registered", "translation.pixel.control.offset"),
+            (Header::Registered, 0x520, "translation.stage.object.registered", "translation.pixel.control.offset"),
             (Header::Headerless, 0, "translation.stage.object.headerless", "translation.pixel.control.accept"),
         ] {
             assert!(regs.write_by_addr(SPI_PS_INPUT_CNTL_0, control));
@@ -1172,7 +1189,7 @@ pub(super) mod tests {
             assert!(branches.contains(branch), "{branch}");
         }
         assert!(!run(&control, true).0.contains("translation.field.input_wrap.fail"));
-        assert!(control.write_by_addr(SPI_PS_INPUT_CNTL_0, 63));
+        assert!(control.write_by_addr(SPI_PS_INPUT_CNTL_0, 0x520));
         let (blocked, _) = run(&control, false);
         assert!(!blocked.iter().any(|branch| branch.starts_with("translation.pixel.control.") || branch.starts_with("translation.field.input_wrap.")));
         assert!(control.write_by_addr(SPI_PS_IN_CONTROL, 0));

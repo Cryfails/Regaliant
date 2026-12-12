@@ -97,6 +97,11 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
         Stage::Fragment => {
             let fc = tr.input(tr.t.v4f, Some(BuiltIn::FragCoord), None);
             tr.frag_coord = Some(fc);
+            // A point sprite input (`PsWords::sprite`) reads the point coordinate (Vulkan: PointCoord, normalized to the size of the point with its
+            // origin in the upper left corner of the point; defined for point primitives, which the draw's decode checks).
+            if tr.spec.ps_words.sprite.iter().any(|&w| w & super::SPRITE_ON != 0 && (0..4).any(|c| matches!((w >> (3 * c)) & 7, 2 | 3))) {
+                tr.point_coord = Some(tr.input(tr.t.v2f, Some(BuiltIn::PointCoord), None));
+            }
             let ff = tr.input(tr.t.bool_, Some(BuiltIn::FrontFacing), None);
             let fcv = e(tr.b.load(tr.t.v4f, None, fc, None, []))?;
             // Barycentrics (perspective-correct and linear): vertex 0's
@@ -1257,6 +1262,33 @@ pub fn interp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     }
     let attr = ins.intrp_attr();
     let chan = ins.intrp_chan();
+    // SPI_PS_INPUT_CNTL.PT_SPRITE_TEX with SPI_INTERP_CONTROL_0 (`PsWords::sprite`): the channel is overridden by 0.0, 1.0, the point
+    // coordinate's s or t (t from the bottom with PNT_SPRITE_TOP_1: 1 - t), or, for SEL_NONE, is the input's own value (read below).
+    let sprite = tr.spec.ps_words.sprite_of(attr);
+    if sprite & super::SPRITE_ON != 0 {
+        let sel = (sprite >> (3 * chan)) & 7;
+        if sel != super::SPRITE_SEL_NONE {
+            let f = tr.t.f32;
+            let val = match sel {
+                0 => tr.f(0.0),
+                1 => tr.f(1.0),
+                2 | 3 => {
+                    let var = tr.point_coord.ok_or("point sprite input without the point coordinate")?;
+                    let pc = e(tr.b.load(tr.t.v2f, None, var, None, []))?;
+                    let c = e(tr.b.composite_extract(f, None, pc, [(sel - 2) as u32]))?;
+                    if sel == 3 && sprite & super::SPRITE_TOP_1 != 0 {
+                        let one = tr.f(1.0);
+                        e(tr.b.f_sub(f, None, one, c))?
+                    } else {
+                        c
+                    }
+                }
+                _ => return Err(format!("point sprite override {sel} at {:#x}", ins.pc)),
+            };
+            let u = tr.to_u(val)?;
+            return tr.set_vreg(ins.vdst() as u32, u);
+        }
+    }
     if super::attr_location(tr.spec, attr).is_some_and(|(loc, _)| tr.per_vertex_locs.contains(&loc)) {
         return interp_per_vertex(tr, ins, attr, chan);
     }
@@ -1384,12 +1416,30 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
         let p0 = raw(tr, 0)?;
         cyl_wrap_vertex(tr, x, p0)
     };
-    let val = if ins.base_name() == Some("v_interp_mov_f32") {
+    // SPI_PS_INPUT_CNTL OFFSET bit 5 (`PsWords::passthrough`): the parameter cache holds each vertex's raw value, so P0, P10 and P20 are the
+    // raw values of vertices 0, 1 and 2 (RADV `radv_ps_input_type_bits`; vertex order: the order of `PerVertexKHR`, the one the per-vertex
+    // inputs of every other form here are read in) and the instructions are the ISA's own (RDNA 2 ISA 10.4.2, Table 53): p1 is
+    // P10 * S + P0 and p2 is P20 * S + D with S the instruction's own VSRC VGPR, whatever it holds.
+    let passthrough = tr.spec.ps_words.passthrough_of(attr) != 0;
+    let name = ins.base_name();
+    let val = if passthrough && name == Some("v_interp_p1_f32") {
+        let (p0, p10) = (vert(tr, 0)?, vert(tr, 1)?);
+        let s = tr.vreg(ins.intrp_vsrc() as u32)?;
+        let s = tr.to_f(s)?;
+        tr.glsl3(f, GLOp::Fma, p10, s, p0)?
+    } else if passthrough && name == Some("v_interp_p2_f32") {
+        let p20 = vert(tr, 2)?;
+        let s = tr.vreg(ins.intrp_vsrc() as u32)?;
+        let s = tr.to_f(s)?;
+        let d = tr.vreg(ins.vdst() as u32)?;
+        let d = tr.to_f(d)?;
+        tr.glsl3(f, GLOp::Fma, p20, s, d)?
+    } else if name == Some("v_interp_mov_f32") {
         match ins.intrp_vsrc() & 3 {
             2 => vert(tr, 0)?,
             sel => {
                 let x = vert(tr, sel as u32 + 1)?;
-                if flat {
+                if flat || passthrough {
                     x
                 } else {
                     let p0 = vert(tr, 0)?;

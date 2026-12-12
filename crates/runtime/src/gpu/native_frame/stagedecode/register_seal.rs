@@ -135,7 +135,7 @@ pub(crate) fn stage_register_seal_fixtures() -> WitnessBatch {
         set(&mut regs, addr, value);
         check(&regs, false, &format!("pixel.{branch}"));
     }
-    for (word, branch) in [(folded().cntl_mask & folded().cntl_mask.wrapping_neg(), "input_bits"), (63, "input_offset"), (1 << 13, "input_wrap")] {
+    for (word, branch) in [(folded().cntl_mask & folded().cntl_mask.wrapping_neg(), "input_bits"), (0x520, "input_offset"), (1 << 13, "input_wrap"), (0x21, "input_wrap"), (1 << 17, "input_wrap")] {
         let mut regs = baseline.clone();
         set(&mut regs, SPI_PS_IN_CONTROL, 1);
         set(&mut regs, SPI_PS_INPUT_CNTL_0, word);

@@ -863,9 +863,19 @@ pub(crate) fn file_ps_words(
 ) -> Result<rdna::translate::PsWords, &'static str> {
     let baryc = super::super::store_id::recorded_baryc(header).map_err(|()| super::tool::PIXEL_INPUT_DIFFERS)?;
     let controls = super::super::store_id::recorded_ps_input_words(header);
+    // A point sprite word reads SPI_INTERP_CONTROL_0 and the draw's primitive type, which a shader file does not carry.
+    if controls.iter().any(|&c| c & (1 << 17) != 0) {
+        return Err("ps_point_sprite_store_unrecorded");
+    }
     let words = crate::gpu::native_frame::stagedecode::ps_words_of(baryc, input_addr, &controls);
-    if !words.cyl_wrap.is_empty() && !device.barycentric {
-        return Err(rdna::translate::CYL_WRAP_UNOFFERED);
+    // The wrapped channels and the passthrough inputs need per-vertex values: fragmentShaderBarycentric or the geometry-stage route (as the draw).
+    if !device.barycentric && !device.bary_gs {
+        if !words.cyl_wrap.is_empty() {
+            return Err(rdna::translate::CYL_WRAP_UNOFFERED);
+        }
+        if !words.passthrough.is_empty() {
+            return Err(rdna::translate::PASSTHROUGH_UNOFFERED);
+        }
     }
     Ok(words)
 }

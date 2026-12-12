@@ -204,6 +204,10 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
                 if reg & !0x73f != 0 {
                     return Err("ps_input_control_bits");
                 }
+                // ROTATE_PC_PTR, which a record drops (`PS_INPUT_CNTL_NO_EFFECT`), orders the vertices of a passthrough input: no record holds one.
+                if crate::gpu::native_frame::stagedecode::pixel_input_passthrough(ctx(SPI_PS_INPUT_CNTL_0 + index)) != 0 {
+                    return Err("ps_input_passthrough_unrecorded");
+                }
                 added.extend_from_slice(&(SPI_PS_INPUT_CNTL_0 + index).to_le_bytes());
                 added.extend_from_slice(&reg.to_le_bytes());
             }
@@ -613,6 +617,11 @@ mod tests {
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2)])), Ok(0));
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
         assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | noise)])), Err("ps_input_control_differs"));
+        // A passthrough input (OFFSET bit 5 with a parameter) depends on ROTATE_PC_PTR, which a record drops: refused by name, with or without it.
+        for word in [0x21 | 1 << 10, 0x21 | 1 << 10 | 1 << 11, 0x3f, 0x20 | 1 << 10] {
+            let mut ps = pixel_stage(1, &[]);
+            assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, word)])), Err("ps_input_passthrough_unrecorded"), "{word:#x}");
+        }
     }
 
     #[test]

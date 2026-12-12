@@ -50,7 +50,7 @@ pub(crate) fn stage_field_fixtures() -> WitnessBatch {
     for held in [0, 0x8000_0000, u32::MAX] {
         check(Field::InputEnable(held, held), true);
         for bit in 0..32 {
-            check(Field::InputEnable(held, held ^ (1 << bit)), false);
+            check(Field::InputEnable(held, held ^ (1 << bit)), held & (1 << bit) == 0);
         }
     }
     assert!(batch.events().any(|(event, _, _)| event.outcome() == Outcome::Pass));

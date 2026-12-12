@@ -145,9 +145,40 @@ pub struct TargetSpec {
     pub mip: u32,
     /// The levels of the image's chain (CB_COLORn_ATTRIB2.MAX_MIP + 1 or DB_Z_INFO.MAXMIP + 1). `width` and `height` are level 0's.
     pub levels: u32,
+    /// What the target's image is (`ColorForm`): a plain 2D (array) image for every depth target and every colour target the game makes as one.
+    pub form: ColorForm,
+}
+
+/// What a colour target's registers make of the image it renders to. PAL `gfx9ColorTargetView.cpp`, `Gfx10ColorTargetView::InitRegisters`:
+/// `RESOURCE_TYPE = static_cast<uint32>(imageType)` ("no HW enums"; Tex1d 0, Tex2d 1, Tex3d 2) with `MIP0_DEPTH = ((imageType == Tex3d) ?
+/// extent.depth : arraySize) - 1`, and for a typed buffer as a target (`isBufferView`, `InitCommonBufferView`) `LINEAR_GENERAL = 1` with the byte
+/// address in BASE * 256 + SLICE_START.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ColorForm {
+    /// A 2D image of `layers` array layers (RESOURCE_TYPE 0 and 1, LINEAR_GENERAL 0): every depth target and every colour target before this form.
+    #[default]
+    Plain,
+    /// RESOURCE_TYPE 2: a `TYPE_3D` image of `layers` slices (MIP0_DEPTH + 1) made with `2D_ARRAY_COMPATIBLE`, rendered through a 2D array view of
+    /// the slices SLICE_START..=SLICE_MAX (Vulkan, `VkImageViewCreateInfo`: a 2D or 2D array view of a 3D image names slices by `baseArrayLayer`
+    /// and `layerCount`).
+    Volume,
+    /// LINEAR_GENERAL 1 with the words of PAL's buffer view: one row of MIP0_WIDTH + 1 texels in linear memory at `base`, which is BASE * 256 + SLICE_START
+    /// (a byte address, not 256 aligned). The image is a one row optimal image; guest sync lays the bytes out linear (`NativeLayout::new_linear`).
+    LinearRow,
 }
 
 impl TargetSpec {
+    /// The layers of the image store the target covers (ledger rows, refills, writers): a volume is one layer of the store (`guestsync.rs`, `Entry::volume`),
+    /// every other target its view's layers.
+    pub fn store_layers(&self) -> (u32, u32) {
+        if self.form == ColorForm::Volume { (0, 1) } else { (self.slice, self.slice_count.max(1)) }
+    }
+
+    /// The `layers` an image made for the target has (`Entry::layers`): 1 for a volume, whose depth is `layers` here.
+    pub(super) fn image_layers(&self) -> u32 {
+        if self.form == ColorForm::Volume { 1 } else { self.layers }
+    }
+
     /// The extent of the level the draw renders to: Vulkan "Conventional Images", level n is `max(floor(extent / 2^n), 1)` per axis.
     pub fn level_extent(&self) -> (u32, u32) {
         mip_extent(self.width, self.height, self.mip)
@@ -190,6 +221,66 @@ pub(in crate::gpu::native_frame) fn mip_chain_refusal(max_mip: u32, log_samples:
 /// colour slot of a draw.
 pub(in crate::gpu::native_frame) fn color_view_slices(view: u32) -> (u32, u32) {
     (view & 0x1FFF, (view >> 13) & 0x1FFF)
+}
+
+/// The form of a colour target and where its bytes are, from the slot's registers (`info` CB_COLORn_INFO, `view` CB_COLORn_VIEW, `attrib`
+/// CB_COLORn_ATTRIB, `a2` CB_COLORn_ATTRIB2, `a3` CB_COLORn_ATTRIB3, `base` BASE * 256 | BASE_EXT << 40). One pure function of six words, the one
+/// home of the rule for `targets::color_slot` and `color_target_spec_checked`; a few bit tests per written colour slot of a draw.
+///
+/// Sources (coverage public folder `r6c/`, AMD PAL `pal-gfx9ColorTargetView.cpp`, Mesa `mesa-ac_descriptors.c`):
+/// * RESOURCE_TYPE (ATTRIB3 bits 25:24) is PAL's `ImageType` (`InitRegisters`: `RESOURCE_TYPE = static_cast<uint32>(imageType); // no HW enums`;
+///   Mesa `ac_init_gfx10_cb_surface`: `RESOURCE_TYPE(surf->u.gfx9.resource_type)`), and `MIP0_DEPTH = ((imageType == Tex3d) ? extent.depth :
+///   arraySize) - 1`: 2 is a volume of MIP0_DEPTH + 1 slices. `InitCommonImageView` programs a 3D view as SLICE_START = zRange.offset and
+///   SLICE_MAX = offset + extent - 1, the slices of the volume. A SLICE_MAX at or past the depth names no slice (Vulkan VUID-VkImageViewCreateInfo-
+///   subresourceRange-02725: baseArrayLayer + layerCount must not exceed the depth): `target_view`. A multisampled volume has no image: Vulkan
+///   `VkImageCreateInfo` allows samples above one only for `VK_IMAGE_TYPE_2D`: `target_volume_msaa_unmodeled`.
+/// * LINEAR_GENERAL (INFO bit 7): PAL's buffer view (`InitCommonBufferView` and the buffer branch of `InitRegisters`) writes the byte address as
+///   BASE_256B of `bufferAddr & ~0xFF` and SLICE_START = `bufferAddr & 0xFF` ("The view slice_start is overloaded to specify the base offset"),
+///   SLICE_MAX 0, MIP_LEVEL 0, MAX_MIP 0, MIP0_HEIGHT 0, MIP0_WIDTH = extent - 1, MIP0_DEPTH 0, COLOR_SW_MODE SW_LINEAR, RESOURCE_TYPE Tex1d, NUM_SAMPLES 0,
+///   NUM_FRAGMENTS 0, no DCC, and no pitch or slice register: one row of MIP0_WIDTH + 1 texels at BASE * 256 + SLICE_START. Any other word with the
+///   bit set (SLICE_START above 255, SLICE_MAX or MIP0_DEPTH not 0, MIP0_HEIGHT not 0, a swizzle mode, RESOURCE_TYPE 2 or 3, samples or fragments, DCC)
+///   is a surface no PAL code makes and no source says what the CB does with: `target_linear_general_unmodeled` (read: PAL
+///   `gfx9ColorTargetView.cpp`, Mesa `ac_descriptors.c` and `radv_cmd_buffer.c`, which never set the bit, and `gfx103.json`, which only names it).
+///   A RESOURCE_TYPE of 1 is taken with MIP0_HEIGHT 0 (one row either way; best evidence, G391).
+/// RESOURCE_TYPE 3 is `targets::refusal::TARGET_RESOURCE_TYPE_UNMODELED`, decided before this function by `slot_fields`.
+pub(in crate::gpu::native_frame) fn color_form(info: u32, view: u32, attrib: u32, a2: u32, a3: u32, base: u64) -> Result<ColorShape, &'static str> {
+    use super::super::targets::refusal;
+    let resource = (a3 >> 24) & 3;
+    let (first, last) = color_view_slices(view);
+    if info & (1 << 7) != 0 {
+        // MIP_LEVEL and MAX_MIP are 0 in PAL's buffer view (a chain is not a row: the row has one level, `covcb2t2m` keeps every chain for the plain images).
+        let buffer_view = first <= 255 && last == 0 && a2 & 0x3FFF == 0 && (a3 >> 14) & 0x1F == 0 && a3 & 0x1FFF == 0 && resource < 2
+            && attrib & 0x1F000 == 0 && info & (1 << 28) == 0 && view >> 26 & 0xF == 0 && a2 >> 28 == 0;
+        return if buffer_view {
+            Ok(ColorShape { form: ColorForm::LinearRow, base: base + u64::from(first), view: view & !0x1FFF })
+        } else {
+            Err(refusal::TARGET_LINEAR_GENERAL_UNMODELED)
+        };
+    }
+    if resource == 2 {
+        if attrib & 0x1F000 != 0 {
+            return Err(refusal::TARGET_VOLUME_MSAA_UNMODELED);
+        }
+        if last > (a3 & 0x1FFF) {
+            return Err(name::TARGET_VIEW);
+        }
+        // A volume's chain (MIP_LEVEL or MAX_MIP above 0) stays refused as a view the target cannot name, as before volumes were built: the 3D chain's levels halve
+        // the depth too, and no rule of the level extents and slice ranges of a volume is written (merge of `covcb2t2m` and `covcb2t2r2a`).
+        if view >> 26 & 0xF != 0 || a2 >> 28 != 0 {
+            return Err(name::TARGET_VIEW);
+        }
+        return Ok(ColorShape { form: ColorForm::Volume, base, view });
+    }
+    Ok(ColorShape { form: ColorForm::Plain, base, view })
+}
+
+/// What `color_form` decides: the form, the base of the bytes (a linear row's includes SLICE_START), and the view word the slice checks
+/// read (a linear row's SLICE_START is a byte offset, not a slice: it is cleared).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) struct ColorShape {
+    pub form: ColorForm,
+    pub base: u64,
+    pub view: u32,
 }
 
 /// The slice range a DB_DEPTH_VIEW names: (first, last). Mesa `gfx103.json` type DB_DEPTH_VIEW: SLICE_START bits 10:0 with SLICE_START_HI
@@ -247,9 +338,11 @@ fn color_target_view_checked<const OBSERVE: bool>(view: u32, attrib: u32, attrib
     Ok((mip && chain_ok && resource && slices).then_some(TargetView { first, last, mip: level, levels: max_mip + 1 }))
 }
 
+/// RESOURCE_TYPE 0, 1 and 2 are the image rule's (`color_form`: a volume is a 3D image with 2D array views); 3 names no PAL image type (`ImageType` is 0, 1,
+/// 2): it is refused here as a view the target cannot name, and by its own name earlier in the draw's decode (`targets::slot_fields`, which comes first).
 #[inline(always)]
 fn color_resource_supported(encoding: u32) -> bool {
-    encoding != 2
+    encoding != 3
 }
 
 // CB_COLORn_INFO FAST_CLEAR (bit 13) and COMPRESSION (bit 14) name where the card keeps a colour target's samples (CMASK tile state, the FMASK
@@ -308,12 +401,17 @@ enum TargetField {
     SampleMatch(u32, u32),
 }
 
+/// CB_COLORn_INFO.ENDIAN of the word `info` is none, or a permutation of the format's channels that composes with its COMP_SWAP.
+fn color_endian_ok(info: u32) -> bool {
+    info & 3 == 0 || format_table::color_plan_endian((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3, info & 3).is_ok()
+}
+
 #[inline(always)]
 fn target_field_predicate<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, field: TargetField,
 ) -> bool {
     let supported = match field {
-        TargetField::ColorEndian(value) => value & 3 == 0,
+        TargetField::ColorEndian(value) => color_endian_ok(value),
         TargetField::ColorMip { level, max_mip } => level <= max_mip,
         TargetField::ColorMaxMip { attrib2, log_frags } => {
             let (max_mip, w0, h0) = color_chain_words(attrib2);
@@ -462,6 +560,18 @@ impl<const OBSERVE: bool> TargetChecks<'_, OBSERVE> {
         }
     }
 
+    /// The colour target's form (`color_form`): its refusal is a check of the target like the format's.
+    #[inline(always)]
+    fn shape(&mut self, result: Result<ColorShape, &'static str>) -> Result<Option<ColorShape>, &'static str> {
+        match result {
+            Ok(shape) => Ok(Some(shape)),
+            Err(name) => {
+                self.require(false, name, "color target form")?;
+                Ok(None)
+            }
+        }
+    }
+
     #[inline(always)]
     fn format(&mut self, result: Result<vk::Format, &'static str>) -> Result<Option<vk::Format>, &'static str> {
         match result {
@@ -515,7 +625,7 @@ fn target_field_partition(
             [(0x0, "accepted", true), (0xF000_0000, "refused", false)].into_iter()
                 .all(|(attrib2, class, pass)| check(TargetField::ColorMaxMip { attrib2, log_frags }, class, pass))
         }
-        "CB_COLOR_ATTRIB3.RESOURCE_TYPE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x1000000, "accepted", true), (0x2000000, "refused", false), (0x3000000, "accepted", true)].into_iter().all(|(word, class, pass)| check(TargetField::ColorResource(word), class, pass)),
+        "CB_COLOR_ATTRIB3.RESOURCE_TYPE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x1000000, "accepted", true), (0x2000000, "accepted", true), (0x3000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorResource(word), class, pass)),
         "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorOrder(word, 0), class, pass)),
         "DB_DEPTH_VIEW.MIPID" if !regs.proven_addr(0x28008) => {
             let max_mip = target_word(regs, 0x28040).map_or(0, |word| (word >> 16) & 0xF);
@@ -740,14 +850,14 @@ pub fn color_target_spec(regs: &Regs, slot: u32) -> Result<TargetSpec, &'static 
     color_target_spec_checked(regs, slot, &mut TargetChecks::<false>::default())
 }
 
-fn mapped_color_format(format: u32, number: u32, swap: u32) -> Result<vk::Format, &'static str> {
-    mapped_color_format_with::<false>(format, number, swap, None, 0, None)
+fn mapped_color_format(format: u32, number: u32, swap: u32, endian: u32) -> Result<vk::Format, &'static str> {
+    mapped_color_format_with::<false>(format, number, swap, endian, None, 0, None)
 }
 
 #[inline]
-fn mapped_color_format_with<const MARK: bool>(format: u32, number: u32, swap: u32,
+fn mapped_color_format_with<const MARK: bool>(format: u32, number: u32, swap: u32, endian: u32,
     visit: Option<&mut Visit<'_>>, part: u8, raw: Option<u64>) -> Result<vk::Format, &'static str> {
-    let result = admit_color_target_format(&mut rdna::seal::Evaluation::off(), format, number, swap);
+    let result = admit_color_target_format(&mut rdna::seal::Evaluation::off(), format, number, swap, endian);
     target_gate::<MARK, _>(visit, CB_FORMAT, part, result, raw)
 }
 
@@ -766,9 +876,9 @@ fn mapped_depth_format_with<const MARK: bool>(format: u32, stencil: bool,
 // operands in gfx103.json. The platform table is the sole Vulkan map.
 #[inline]
 fn color_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32, endian: u32,
 ) -> Result<vk::Format, &'static str> {
-    match format_table::color_target(format, number, swap) {
+    match format_table::color_plan_endian(format, number, swap, endian).map(|plan| plan.format) {
         Ok(mapped) => rdna::decide!(P, evaluation, "draw.color.bind_format.mapped", Ok(mapped)),
         Err(_) => rdna::decide!(P, evaluation, "draw.color.bind_format.unmapped", Err(name::TARGET_FORMAT)),
     }
@@ -776,9 +886,9 @@ fn color_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
 
 #[inline]
 fn admit_color_target_format<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, number: u32, swap: u32, endian: u32,
 ) -> Result<vk::Format, &'static str> {
-    let result = color_target_format_predicate(evaluation, format, number, swap);
+    let result = color_target_format_predicate(evaluation, format, number, swap, endian);
     rdna::consume_decision!(P, evaluation, "draw.color.bind_format.consume", result)
 }
 
@@ -865,15 +975,18 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
         Some((base, info, ctx_reg(regs, view), (ctx_reg(regs, attrib3) & 0x1FFF) + 1))
     };
     let (base, info, view, a3_layers) = one(slot).ok_or(name::TARGET_UNBOUND)?;
-    // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): a swapped colour
-    // is not a Vulkan format, so any value but 0 is refused before the format is looked up.
+    // CB_COLORn_INFO bits 1:0 are ENDIAN (Linux gc_10_3_0_sh_mask.h `CB_COLOR0_INFO__ENDIAN_MASK` 0x3): an ENDIAN is admitted where it is a
+    // permutation of the format's one byte channels (`format_table::color_plan_endian`, composed with COMP_SWAP) and refused otherwise, before
+    // the format is looked up.
     checks.require_field(TargetField::ColorEndian(info), name::TARGET_ENDIAN, "CB_COLOR_INFO.ENDIAN")?;
     // NUMBER_TYPE 6 (SRGB) with the 8 or 8_8 formats (CB format 1, 3): the old core's table maps them, nothing proves them.
-    let format = checks.format(mapped_color_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3))?;
+    let format = checks.format(mapped_color_format((info >> 2) & 0x1F, (info >> 8) & 7, (info >> 11) & 3, if color_endian_ok(info) { info & 3 } else { 0 }))?;
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
     let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
-    let view_fields = color_target_view_checked(view, r(0x14), a2, a3, checks)?;
+    // The form is decided here and refused after the view and sample fields below, so every refusal that came before it still comes first.
+    let shape = color_form(info, view, r(0x14), a2, a3, base);
+    let view_fields = color_target_view_checked(shape.map_or(view, |s| s.view), r(0x14), a2, a3, checks)?;
     // The image must hold every slice any slot on this base views.
     // CB_COLORn_ATTRIB (0x28C74 + 0x3C n) NUM_SAMPLES bits 14:12 and NUM_FRAGMENTS bits 16:15 (AMD's gfx10.3 register database, `CB_COLOR0_ATTRIB`): each
     // the log2 of its count. One fragment per sample is plain multisampling (`MsaaLayout`: one plane per sample); more samples than fragments is EQAA,
@@ -886,10 +999,11 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     // plane's own rules key on `dcc` alone.
     let dcc = info & (1 << 28) != 0;
     let compressed = dcc || info & (3 << 13) != 0;
+    let shape = checks.shape(shape)?;
     if OBSERVE {
         colorproof::observe_bases(regs, slot, checks, base, sw_mode, dcc)?;
     }
-    let (Some(format), Some(TargetView { first, last, mip, levels }), true) = (format, view_fields, plain_msaa) else {
+    let (Some(format), Some(TargetView { first, last, mip, levels }), true, Some(shape)) = (format, view_fields, plain_msaa, shape) else {
         if OBSERVE {
             colorproof::observe_overlaps(regs, slot, checks, base, dcc, None)?;
             checks.blocked("color_plane_spans", "mapped format, valid view and plain multisampling");
@@ -897,12 +1011,18 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
         }
         return Err(checks.first.unwrap_or(name::TARGET_VIEW));
     };
-    let layers = (0..8)
-        .filter_map(one)
-        .filter(|o| o.0 == base)
-        .map(|(_, _, view, layers)| (color_view_slices(view).1 + 1).max(layers))
-        .max().unwrap_or(1).max(last + 1).max(a3_layers);
-    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags, mip, levels };
+    // A volume has exactly its depth in slices (`color_form` kept SLICE_MAX inside it) and a linear row one layer: no other slot's view makes either larger.
+    let layers = match shape.form {
+        ColorForm::Plain => (0..8)
+            .filter_map(one)
+            .filter(|o| o.0 == base)
+            .map(|(_, _, view, layers)| (color_view_slices(view).1 + 1).max(layers))
+            .max().unwrap_or(1).max(last + 1).max(a3_layers),
+        ColorForm::Volume => a3_layers,
+        ColorForm::LinearRow => 1,
+    };
+    let height = if shape.form == ColorForm::LinearRow { 1 } else { (a2 & 0x3FFF) + 1 };
+    let spec = TargetSpec { base: shape.base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags, mip, levels, form: shape.form };
     // The colour plane's base and the slot's planes (colour, CMASK, FMASK, DCC) are proven as the depth target's are (`colorproof.rs`).
     if OBSERVE {
         colorproof::observe_overlaps(regs, slot, checks, base, dcc, Some(&spec))?;
@@ -970,6 +1090,7 @@ fn depth_target_spec_checked<const OBSERVE: bool>(regs: &Regs, checks: &mut Targ
         samples: 1 << ((zinfo >> 2) & 3),
         mip,
         levels,
+        form: ColorForm::Plain,
     };
     // Rows L1-im1-0299, 0314 and 0327: every bound plane has a base (non-zero, on its swizzle block), and the planes and the HTILE are
     // disjoint memory (`depthproof.rs`).
@@ -1129,8 +1250,8 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
             if let Some(info) = info {
                 // Only the live format gate consumes mapped formats. Keep checking independent
                 // fields below to explain which register operands would block a target.
-                if info & 3 == 0 {
-                    let _ = mapped_color_format_with::<true>((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3,
+                if color_endian_ok(info) {
+                    let _ = mapped_color_format_with::<true>((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3, info & 3,
                         Some(visit), (slot * 32 + ((info >> 2) & 31)) as u8, Some(u64::from(info)));
                 }
                 let _ = color_target_spec_checked(regs, slot, &mut TargetChecks::what_if(regs, Some(slot), visit));
@@ -1146,7 +1267,7 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                     let mut pass_bits = 0;
                     for word in 0..32 {
                         let (number, swap) = (word & 7, word >> 3);
-                        let mapped = mapped_color_format(format, number, swap).is_ok();
+                        let mapped = mapped_color_format(format, number, swap, 0).is_ok();
                         let class = if mapped { 0 } else { 2 };
                         representatives[class].get_or_insert((format, number, swap));
                         pass_bits |= u64::from(mapped) << word;
@@ -1157,7 +1278,7 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                 }
                 for (format, number, swap) in representatives.into_iter().flatten() {
                     if let Some(mut evaluation) = visit.target_format_evaluation(CB_FORMAT, slot as u8, "active_format") {
-                        let _ = admit_color_target_format(&mut evaluation, format, number, swap);
+                        let _ = admit_color_target_format(&mut evaluation, format, number, swap, 0);
                     }
                 }
                 let mut checks = TargetChecks::what_if(regs, Some(slot), visit);
@@ -1380,7 +1501,7 @@ fn what_if_target_extent(req: &Request, offer: Option<&crate::gpu::offer::Offer>
 pub(in crate::gpu::native_frame) fn what_if_target_extent_witnesses(record: &mut dyn FnMut(&Scope)) {
     use crate::gpu::{offer::{Offer, Report}, native_frame::{compute::At, issue::allwhy::what_if::wifdraw::test_checks}};
     let req = Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false,
-        width: 373, height: 181, depth: 1, levels: 1, layers: 17 };
+        width: 373, height: 181, depth: 1, levels: 1, layers: 17, target: false };
     let at = At { queue: 0, submit: 0, seq: 0, packet: 0 };
     for (dimension, layers, pass) in [(373, 17, true), (372, 17, false), (373, 16, false), (374, 18, true)] {
         let mut report = Report::everything();
@@ -1689,7 +1810,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             observed
         };
         let Ok(t) = enter_target_descendants::<true>(description, part, shadow.as_deref_mut(), true) else { return; };
-        let layers = (t.slice, t.slice_count.max(1));
+        let layers = t.store_layers();
         let held = self.held_target::<true>(t.base, part, shadow.as_deref_mut());
         // The bind in the native order (`finish_depth_bind`, `finish_color_bind`, `materialize_target`): the depth layout, the held depth
         // image's rebind and bound planes, the import layout and plane imports, the growth, the creation, then the target's refill. The
@@ -1764,7 +1885,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if held.is_none() {
             let work = super::super::issue::allwhy::ImageWork::Target(slot);
-            let req = Request { format: t.format, volume: false, cube: false, width: t.width, height: t.height, depth: 1, levels: t.levels, layers: t.layers };
+            let volume = t.form == ColorForm::Volume;
+            let req = Request { format: t.format, volume, cube: false, width: t.width, height: t.height, depth: if volume { t.layers } else { 1 }, levels: t.levels, layers: t.image_layers(), target: volume };
             if let Some(visit) = &mut shadow {
                 if stop.at().is_none() {
                     what_if_target_extent(&req, crate::gpu::offer::current(), t.samples, part, t.base, visit);
@@ -1863,7 +1985,8 @@ impl ColorClearCheck {
 fn saved_target_color_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, arena: &dyn Arena,
     t: &TargetSpec, made: Made, no_fill: bool,
 ) -> bool {
-    if made != Made::Depth && no_fill && saved_whole(arena, made, true, t.base, t.format, t.width, t.height, t.layers, 1, 1).is_some() {
+    // (The old core's saved image records are 2D arrays: a volume's or a linear row's start is its guest bytes, never a saved record.)
+    if made != Made::Depth && t.form == ColorForm::Plain && no_fill && saved_whole(arena, made, true, t.base, t.format, t.width, t.height, t.layers, 1, 1).is_some() {
         rdna::decide!(P, evaluation, "draw.target.saved_color.available", true)
     } else {
         rdna::decide!(P, evaluation, "draw.target.saved_color.unavailable", false)
@@ -1930,7 +2053,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_bind.contents_refused", Err(why)),
         };
-        let layers = (target.slice, target.slice_count.max(1));
+        let layers = target.store_layers();
         self.note_compression(surface.base, target.compressed);
         let mut deferred = None;
         // CMASK and FMASK planes (FAST_CLEAR or COMPRESSION): a pending fill that reaches one changed the card's samples. The CMASK of a
@@ -2146,16 +2269,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The surface of the draw's own level: its extent is that level's (the last bound surface may be another level's).
         let (width, height) = t.level_extent();
         let surface = Surface { extent: vk::Extent3D { width, height, depth: 1 }, ..last };
+        // A volume is one layer of the store, whatever its slices (`TargetSpec::store_layers`).
+        let (first, layers) = if t.form == ColorForm::Volume { (0, 1) } else { (t.slice, layers) };
         if let Some(meta) = color_clear_meta(regs, slot, &t).filter(|_| !self.refills.meta.is_empty()) {
             match self.color_clear_job(regs, slot, t, e.image, meta) {
-                Ok(Some(job)) if t.slice.checked_add(layers)? <= job.layers.0.checked_add(job.layers.1)? && t.slice >= job.layers.0 => {
+                Ok(Some(job)) if first.checked_add(layers)? <= job.layers.0.checked_add(job.layers.1)? && first >= job.layers.0 => {
                     return Some(Vec::new());
                 }
                 Ok(_) => {}
                 Err(why) => return Some(vec![Hole::new(why, t.base)]),
             }
         }
-        Some(super::attachment::holes_at(self, &surface, t.mip, (t.slice, layers), area))
+        Some(super::attachment::holes_at(self, &surface, t.mip, (first, layers), area))
     }
 
     pub(super) fn validate_color_clears(&self, clears: &[ColorClearJob]) -> Result<(), &'static str> {
@@ -2694,7 +2819,7 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
         (oi >> 2) & 0x1F != 0 && oi & (1 << 28) != 0 && dcc_base(o) == base && image_base(o) != t.base
     });
     let words = [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)];
-    MetaBind { base, size, pipe_aligned, kind: MetaKind::Dcc { comp_swap: (info >> 11) & 3, words, shared } }
+    MetaBind { base, size, pipe_aligned, kind: MetaKind::Dcc { comp_swap: ((info >> 11) & 3) | if info & 3 != 0 { 4 } else { 0 }, words, shared } }
 }
 
 /// The depth target's HTILE (DB_HTILE_DATA_BASE and its high bits, DB_HTILE_SURFACE.PIPE_ALIGNED, DB_DEPTH_CLEAR,
@@ -2730,6 +2855,8 @@ pub(super) fn target_desc(t: &TargetSpec, depth: bool) -> Result<SurfaceDesc, &'
     // 256 B, which the same alignment leaves). A linear depth target keeps `detile_linear_pitch_missing`: no local source defines a gfx10
     // linear Z surface (the layout names the gap).
     let linear_pitch = (t.sw_mode == 0 && !depth).then(|| bytes.map(|b| super::tsharp::natural_pitch(b.trailing_zeros(), t.width))).flatten();
+    // A linear row's rows are not padded (`linearpitch`, rule 3: `actualHeight = height`; PAL's buffer view has one row of MIP0_WIDTH + 1 texels): the pitch is the width.
+    let linear_pitch = if t.form == ColorForm::LinearRow { Some(t.width) } else { linear_pitch };
     Ok(SurfaceDesc { sw_mode: t.sw_mode, format, width: t.width, height: t.height, levels: t.levels, slices: t.layers, linear_pitch })
 }
 
@@ -2755,6 +2882,18 @@ pub(super) fn chain_first_tail(desc: &SurfaceDesc) -> Result<u32, &'static str> 
         m.insert(key, made);
         made
     })
+}
+
+/// The guest layout of a target's image: addrlib's 3D layout for a volume (`NativeLayout::for_game_3d`, `desc.slices` is the depth), the multisampled
+/// layout for samples above one, else the 2D one (a linear row is `desc.linear_pitch`'s linear layout).
+pub(super) fn target_layout(t: &TargetSpec, desc: &SurfaceDesc) -> Result<NativeLayout, Refusal> {
+    if t.form == ColorForm::Volume {
+        NativeLayout::for_game_3d(desc)
+    } else if t.samples > 1 {
+        NativeLayout::for_game_msaa(desc, t.samples)
+    } else {
+        NativeLayout::for_game(desc)
+    }
 }
 
 /// The bytes a surface's array slices cover: `slices` times the size of the padded mip chain. The slice XOR
@@ -2806,7 +2945,30 @@ pub(super) fn slice_extent(layout: &Result<NativeLayout, Refusal>, desc: &Surfac
 /// The guest memory a target covers, or the name of why its extent is not known.
 pub fn target_bytes(t: &TargetSpec, depth: bool) -> Result<super::compute::GuestRange, &'static str> {
     // A multisampled target's slice holds every fragment plane (`MsaaLayout`: `pitch * height * element bytes * fragments`).
-    Ok(super::compute::GuestRange { base: t.base, len: extent_bytes_with_samples(&target_desc(t, depth)?, t.samples)? })
+    let desc = target_desc(t, depth)?;
+    let len = if t.form == ColorForm::Volume { extent_bytes_volume(&desc)? } else { extent_bytes_with_samples(&desc, t.samples)? };
+    Ok(super::compute::GuestRange { base: t.base, len })
+}
+
+/// The bytes of a volume (`NativeLayout::for_game_3d`: `slice_size` is the whole surface), made once per description on each thread like `extent_bytes`'s.
+pub(super) fn extent_bytes_volume(desc: &SurfaceDesc) -> Result<u64, &'static str> {
+    type Key = (u32, u16, u32, u32, u32);
+    thread_local! {
+        static VOLUMES: std::cell::RefCell<std::collections::HashMap<Key, Result<u64, &'static str>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key: Key = (desc.sw_mode, desc.format, desc.width, desc.height, desc.slices);
+    VOLUMES.with(|m| {
+        if let Some(&hit) = m.borrow().get(&key) {
+            return hit;
+        }
+        let made = NativeLayout::for_game_3d(desc).map_err(|r| r.name()).map(|l| l.slice_size);
+        let mut m = m.borrow_mut();
+        if m.len() >= EXTENT_MEMO_MAX {
+            m.clear();
+        }
+        m.insert(key, made);
+        made
+    })
 }
 
 /// The guest memory of a depth target's stencil plane (one byte a texel, DB_STENCIL_INFO's own swizzle mode, bits 8:4
@@ -2850,7 +3012,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn saved_target_color<const WHAT_IF: bool>(&self, arena: &dyn Arena, t: TargetSpec, made: Made, layout: &Result<NativeLayout, Refusal>,
         shadow: Option<&mut Visit<'_>>, part: u8) -> (bool, bool) {
         let depth = made == Made::Depth;
-        let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * u64::from(t.layers)).is_none());
+        let no_fill = layout.as_ref().is_ok_and(|l| self.fill_over(t.base, t.base + l.slice_size * u64::from(t.image_layers())).is_none());
         const SAVED: DrawRule = DrawRule::new("draw.target.saved_compressed_color", "-", "AMD AddrLib DCC layout and exact saved image format/extent");
         if WHAT_IF && let Some(visit) = shadow {
             if depth || !t.compressed {
@@ -2935,8 +3097,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     {
         use super::super::issue::allwhy::writer_log::{Home, ReadVersion};
         let Some(e) = self.active.surfaces.get(&t.base) else { return Vec::new() };
-        let first = t.slice;
-        let end = first.saturating_add(t.slice_count).min(e.layers);
+        let (first, count) = t.store_layers();
+        let end = first.saturating_add(count).min(e.layers);
         // The planes the target binds are its format's aspects (DB_Z_INFO.FORMAT and DB_STENCIL_INFO.FORMAT make
         // `t.format`, `depth_target_spec`); a colour target binds the held image's one colour aspect.
         let bound = super::vkformat::image_aspects(t.format);
@@ -3121,7 +3283,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         }
-        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: None, levels: t.levels, sw_mode: t.sw_mode, repack: false, samples: t.samples };
+        let volume = t.form == ColorForm::Volume;
+        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: volume.then_some(t.layers), levels: t.levels, sw_mode: t.sw_mode, repack: false, samples: t.samples };
+        // The layers an image of this bind has (1 for a volume, whose slices are its depth), what the held image's layers are compared with.
+        let held_layers = t.image_layers();
         // The planes the bind covers were taken above. A bind of a depth-and-stencil format is a shape like any other here
         // (the AskedShape `stencil` flag is for a texture read of a stencil format); a held depth-and-stencil image of
         // another shape stays with the checks below, which refuse it by name.
@@ -3149,7 +3314,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         // A target's image that has fewer layers than this bind names is made larger below (`grow`), so its first touch
         // of a later frame keeps it as it keeps any other image of the spec.
-        let same = self.active.surfaces.get(&t.base).is_some_and(|e| family_of(e) == family && (e.layers >= t.layers || e.made == made));
+        let same = self.active.surfaces.get(&t.base).is_some_and(|e| family_of(e) == family && (e.layers >= held_layers || e.made == made));
         // An image of an earlier frame this frame meets for the first time: a whole-plane fill of its stencil plane that came
         // before this bind (a fill after it clears the image in `memory_filled`).
         let first_use = self.active.surfaces.get(&t.base).is_some_and(|e| e.touched != self.contents.frame_no);
@@ -3190,16 +3355,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 None => {}
             }
         }
+        // A volume a texture made has no colour attachment usage and no 2D array compatibility (`createinfo::usage_by_features`): it is made again once as a
+        // target's image, its slices copied on the GPU (`regrow_volume_target`).
+        if volume && self.active.surfaces.get(&t.base).is_some_and(|e| e.volume && e.made == Made::Texture && family_of(e) == family) {
+            if let Err(why) = self.regrow_volume_target(io, t.base) {
+                return Err(self.put_back_planes(planes, why));
+            }
+        }
         if let Some(e) = self.held_target::<false>(t.base, part, None) {
             // The same base, format, size and level count with more layers than the image has: the image grows. A texture's
             // image does not (its layers are what its T# named); anything else is a real reinterpretation.
-            if family_of(e) != family || (e.layers < t.layers && e.made != made) {
+            if family_of(e) != family || (e.layers < held_layers && e.made != made) {
                 return Err(self.put_back_planes(planes, name::SURFACE_ALIAS));
             }
             // A multisampled depth image rendered under custom sample locations has the flag for them (`msaaimg::create_flags`): one made without it
             // is made again, with its layers and contents (`regrow`), the first time it is so rendered.
             let remake = depth && self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
-            if e.layers < t.layers || remake {
+            if e.layers < held_layers || remake {
                 if let Err(why) = self.regrow(io, t.base, t.layers.max(e.layers), remake) {
                     return Err(self.put_back_planes(planes, why));
                 }
@@ -3216,7 +3388,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             let depth_layout = depth_layout.map(|proof| proof.resized(layers)).transpose()?;
             let desc = target_desc(&TargetSpec { layers, ..t }, depth)?;
-            let layout = if t.samples > 1 { NativeLayout::for_game_msaa(&desc, t.samples) } else { NativeLayout::for_game(&desc) };
+            let layout = target_layout(&t, &desc);
             // A whole-plane one-byte fill of the stencil plane the bind names: the stencil aspect is cleared to that byte
             // after the image is made, so the plane is no hole.
             let stencil = depth_layout.and_then(|d| d.stencil).map(|p| p.range());
@@ -3240,11 +3412,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 width: t.width,
                 height: t.height,
                 levels: t.levels,
-                layers,
+                layers: if volume { 1 } else { layers },
                 sw_mode: t.sw_mode,
                 cube: false,
-                volume: false,
-                depth: 1,
+                volume,
+                depth: if volume { t.layers } else { 1 },
                 made,
                 layout,
                 slice_extent,

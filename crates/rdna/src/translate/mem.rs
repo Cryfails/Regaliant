@@ -7127,6 +7127,14 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 }
                 c
             };
+            // A second form for a target that stores its components in another order than its format's own (`MrtSpec::swz`, from the
+            // CB's COMP_SWAP, `mrt_swz`): channel j of the output takes the exported component the order names, so the plain format
+            // of the same bits holds the bytes the console's CB would store. One extra composite per export, in that form only.
+            let comps: Vec<Word> = if mrt.swz != 0 {
+                (0..4).map(|j| comps.get(super::mrt_swz_source(mrt.swz, j)).copied().unwrap_or_else(|| tr.f(0.0))).collect()
+            } else {
+                comps
+            };
             // A multi-class slot (`mrt_multi`: an untyped export format whose class the program's code does not fix to one) writes its
             // colour once per output class it may be bound to (`mrt_slot_classes`: float, sint, uint) at consecutive Locations; the
             // draw's attachment-location remap picks the one of the bound target's class and the writes to the others are

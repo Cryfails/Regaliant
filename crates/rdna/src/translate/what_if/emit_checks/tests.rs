@@ -1042,7 +1042,7 @@ fn export_output(words: &[u32], spec: &Spec) -> Result<Output, String> {
 fn empty_enable_colour_and_depth_exports_lower_as_no_write_exports() {
     let mut spec = ps_spec(&[]);
     for slot in 0..8 {
-        spec.mrt[slot] = translate::MrtSpec { export_format: 1, class: 0 };
+        spec.mrt[slot] = translate::MrtSpec { export_format: 1, class: 0, swz: 0 };
     }
     let word = |target: u32, compr: u32, en: u32, done: u32, vm: u32| 0xf800_0000 | vm << 12 | done << 11 | compr << 10 | target << 4 | en;
     for target in 0..=8u32 {
@@ -1081,7 +1081,7 @@ fn empty_enable_colour_and_depth_exports_lower_as_no_write_exports() {
     // draw's remap runs over `mrt_mask`). With slots 0 and 1 both split (three Locations each), slot 1 takes Locations 0 to 2 when slot 0
     // has only a no-write export, whichever export comes first, and 3 to 5 when slot 0 has a real one.
     let mut split = spec.clone();
-    split.mrt[0] = translate::MrtSpec { export_format: 1, class: translate::MRT_SPLIT };
+    split.mrt[0] = translate::MrtSpec { export_format: 1, class: translate::MRT_SPLIT, swz: 0 };
     split.mrt[1] = split.mrt[0];
     for words in [
         vec![word(0, 0, 0, 0, 0), 0, word(1, 0, 0xf, 1, 0), 0, END],

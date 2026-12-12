@@ -1709,7 +1709,7 @@ fn parse_stage(text: &str) -> Option<StageSeen> {
     if m.len() != 16 {
         return None;
     }
-    let mrt: [MrtSpec; 8] = std::array::from_fn(|k| MrtSpec { export_format: m[2 * k], class: m[2 * k + 1] });
+    let mrt: [MrtSpec; 8] = std::array::from_fn(|k| MrtSpec { export_format: m[2 * k], class: m[2 * k + 1], swz: 0 });
     let (mut ps_inputs, mut resources) = (Vec::new(), Vec::new());
     for t in it {
         if let Some(p) = t.strip_prefix('p') {
@@ -2144,7 +2144,7 @@ mod tests {
             base_instance: (!ps).then_some(11),
             ps_input_addr: if ps { 0x2 } else { 0 },
             ps_inputs: if ps { vec![PsInput { param: 0, flat: false, default: None }, PsInput { param: 3, flat: true, default: Some(2) }] } else { Vec::new() },
-            mrt: std::array::from_fn(|k| MrtSpec { export_format: if ps && k < 2 { 9 } else { 0 }, class: if k == 1 { 2 } else { 0 } }),
+            mrt: std::array::from_fn(|k| MrtSpec { export_format: if ps && k < 2 { 9 } else { 0 }, class: if k == 1 { 2 } else { 0 }, swz: 0 }),
             early_tests: ps,
             early_ok: ps,
             lod_measure: ps,

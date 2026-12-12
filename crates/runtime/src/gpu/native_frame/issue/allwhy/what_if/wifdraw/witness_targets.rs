@@ -147,6 +147,8 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
             let passed = match address {
                 0x28ee0 => value != 2,
                 0x28ec0 => value <= SIDE.ilog2(),
+                // 8_8_8_8 UNORM STD: 8IN16 and 8IN32 permute its byte channels (covcb2t2r); 8IN64 does not.
+                0x28c70 => value <= 2,
                 _ => value == 0,
             };
             assert_verdict(&emit(&regs, record), rule, passed);

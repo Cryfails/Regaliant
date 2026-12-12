@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn a_32_bit_export_takes_its_class_from_a_record_of_the_draws_own_registers() {
         use rdna::translate::MrtSpec;
-        let slot = |export_format, class| MrtSpec { export_format, class };
+        let slot = |export_format, class| MrtSpec { export_format, class, swz: 0 };
         assert_eq!(MrtClass::of_slot(slot(1, 2), true), Some(MrtClass::Uint));
         assert_eq!(MrtClass::of_slot(slot(1, 2), false), None);
         assert_eq!(MrtClass::of_slot(slot(7, 0), false), Some(MrtClass::Uint));

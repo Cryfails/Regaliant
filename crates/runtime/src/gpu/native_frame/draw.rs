@@ -2370,7 +2370,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         let control = ctx(regs, 0x28780 + 4 * i as u32);
         let enable = !blend_disabled(control);
         let mut blend = state.colors[i];
-        blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(sel.mask(i)));
+        // The CB's write mask names exported components; a target whose channels hold them in another order is masked by channel
+        // (`format_table::stored_write_mask`).
+        blend.write_mask = vk::ColorComponentFlags::from_raw(u32::from(super::images::format_table::stored_write_mask(sel.mask(i), slot.swz, super::images::format_table::target_channels(slot.format))));
         if enable {
             // A slot whose CB_COLORn_INFO.BLEND_BYPASS is set, or whose number type is UINT or SINT (AMD drivers always bypass there: Mesa
             // `ac_descriptors.c` "set blend bypass according to docs if SINT/UINT"), writes the source. Vulkan, Fragment Operations: "Blending
@@ -2408,6 +2410,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                 if !offered {
                     return Err(ds::refusal::BLEND_FORMAT);
                 }
+                ds::swap_blend(slot.swz, super::images::format_table::target_channels(slot.format), [e.src_color, e.dst_color, e.src_alpha, e.dst_alpha])?;
                 blend.enable = true;
                 blend.color = (e.src_color, e.dst_color, e.color_op);
                 blend.alpha = (e.src_alpha, e.dst_alpha, e.alpha_op);
@@ -4252,8 +4255,10 @@ fn overwrite_samples_interior(state: &EmitState) -> bool {
     }
 }
 
-fn color_enabled(mask: u8, surface: &Surface) -> bool {
-    mask & reads::format_channels(surface.format) != 0
+/// Whether a draw whose colour write mask is `mask` (CB_TARGET_MASK and CB_SHADER_MASK, exported components) writes the target's surface
+/// (a target with a component order, `swz` nonzero, stores only the components its order names).
+fn color_enabled(mask: u8, swz: u16, surface: &Surface) -> bool {
+    mask & super::images::format_table::stored_components(swz, super::images::format_table::target_channels(surface.format)).unwrap_or_else(|| reads::format_channels(surface.format)) != 0
 }
 
 /// Records a draw's write of a target: the layers are touched; the proved rectangle (when there is one) is proved of the first layer
@@ -6464,7 +6469,7 @@ fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
                     {
                         #[cfg(feature = "live5-timing")]
                         let _t = super::live5time::part(super::live5time::Part::TImages);
-                        let layers = (spec.slice, spec.slice_count);
+                        let layers = spec.store_layers();
                         if let Some(area) = color_area {
                             cx.images.refuse_color_area(spec.base, spec.mip, layers, area);
                         } else {
@@ -7408,7 +7413,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             survey::what_if_unreached_resolve_operations(visit, 0, "resolve_views_bound");
         }
         let ((src, clear), dst) = admit_resolve_views::<OBSERVE>(src, dst, shadow.as_deref_mut())?;
-        let source_layers = (pair.source.slices.0, 1);
+        let source_layers = (pair.source.first_layer(), 1);
         let read = color_pass::Read { surface: src, level: pair.source.mip, layers: source_layers, samples: pair.samples };
         let Some(source) = distinct_resolve_source::<OBSERVE>(read, dst, shadow.as_deref_mut()) else {
             if OBSERVE && let Some(visit) = &mut shadow {
@@ -7426,7 +7431,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let plan = plan?;
         let used = resolve_image_uses::<OBSERVE>(cx.io.rec, [
             ImageUse::color_level(src.image, pair.source.mip, source_layers),
-            ImageUse::color_level(dst.image, pair.dest.mip, (pair.dest.slices.0, 1)),
+            ImageUse::color_level(dst.image, pair.dest.mip, (pair.dest.first_layer(), 1)),
         ], shadow.as_deref_mut());
         if OBSERVE && let Some(visit) = &mut shadow {
             if used.is_err() {
@@ -7468,7 +7473,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // Vulkan Render Pass Multisample Resolve Operations: "Fixed-function
             // resolve operations only update values within the defined render area".
             let strength = if load == ColorLoad::Diagnostic { Strength::May } else { Strength::Definite };
-            let mut write = ImageWrite::new(dst.aspect, 0, (pair.dest.slices.0, 1), strength);
+            let mut write = ImageWrite::new(dst.aspect, 0, (pair.dest.first_layer(), 1), strength);
             write.area = Some(area);
             cx.images.publish_image_write(&mut log, dst, write);
         }
@@ -7484,7 +7489,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             cx.unrun.taint_image(src.base, area);
             Self::note_unproven_resolve::<false>(cx, regs, None);
         } else {
-            cx.images.record_color_resolve(dst, pair.dest.mip, pair.dest.slices.0, at);
+            cx.images.record_color_resolve(dst, pair.dest.mip, pair.dest.first_layer(), at);
         }
         Ok(Drawn::default())
     }
@@ -7498,7 +7503,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 return;
             }
         };
-        cx.images.refused_write_levels(dest.base, dest.mip, dest.mip, (dest.slice, dest.slice_count));
+        cx.images.refused_write_levels(dest.base, dest.mip, dest.mip, dest.store_layers());
         cx.unrun.taint_image(dest.base, (0, 0, dest.width, dest.height));
         let unknown = match super::images::target_bytes(&dest, false) {
             Ok(range) => {
@@ -7786,17 +7791,31 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The rasterizer-state forms of the draw (`state.pa.form`, covpa2v2) ride on the same key as the pixel stage's colour and dual-source forms (`form_need`) and
         // its output forms (`ps_out_need`, covpa2r).
         let pa = state.pa.form;
-        let (need, out) = match pair.pixel.as_ref() {
+        let (need, out, swz, ordered) = match pair.pixel.as_ref() {
             Some(p) => {
                 let need = form_need(p, tgt, state, sel)?;
                 #[cfg(feature = "form-probe")]
                 let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
-                (need, ps_out_need(regs, p, tgt, state)?)
+                // The slots whose target stores the pixel stage's components in another order (`ColorTarget::swap`) the draw writes: one pass
+                // over at most 8 slots, no allocation; a draw whose targets keep the format's own order pays nothing more.
+                let mut swz = [0u16; 8];
+                for slot in 0..tgt.color_count() {
+                    if let Some(t) = tgt.colors[slot].filter(|t| t.swz != 0 && p.mrt_mask >> slot & 1 != 0 && sel.mask(slot) != 0) {
+                        swz[slot] = t.swz;
+                    }
+                }
+                let ordered = swz != [0; 8];
+                let need = match (need, ordered) {
+                    (None, false) => None,
+                    (None, true) => Some((0, false)),
+                    (found, _) => found,
+                };
+                (need, ps_out_need(regs, p, tgt, state)?, swz, ordered)
             }
             // Per-pixel AA masks need the pixel stage's `SampleMask` output (`pastate::aa_masks`), a line or point depth offset its `FragDepth` output:
             // a draw with no pixel stage gets a generated minimal one (`forms::build_generated`), made of the vertex stage's source. A draw that needs
             // neither has no such form (two register tests).
-            None => (None, ps_out_need_no_pixel(regs, tgt.raster.samples, state.topology, tgt.depth.is_some())?),
+            None => (None, ps_out_need_no_pixel(regs, tgt.raster.samples, state.topology, tgt.depth.is_some())?, [0; 8], false),
         };
         let generated = pair.pixel.is_none() && !out.is_default();
         let pa = rdna::translate::PaForm { persp_off: pa.persp_off && pair.pixel.is_some(), ..pa };
@@ -7826,7 +7845,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 Some(src) => src,
                 None if need.is_none() && pa.persp_off => return Err(super::drawstate::refusal::PERSP_CORR_OFF),
                 None if need.is_none() => return Err(forms::refusal::NO_SOURCE),
-                None => return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else { refusal::MRT_CLASS_MISMATCH }),
+                None => return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else if ordered { targets::refusal::TARGET_SWAP_UNMAPPED } else { refusal::MRT_CLASS_MISMATCH }),
             }
         } else {
             vertex.ok_or(refusal::MRT_CLASS_MISMATCH)?
@@ -7834,7 +7853,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let pixel = if generated { pair.pixel_off.unwrap_or(0) } else { pair.pixel.as_ref().map_or(0, |p| p.code_hash) };
         let key = FormKey {
             vertex: key.vertex, pixel, instance_slot: key.instance_slot, shared: key.key,
-            rt: key.rt.and_then(Result::ok), classes, dual, out, generated, pa,
+            rt: key.rt.and_then(Result::ok), classes, dual, out, generated, pa, swz,
         };
         self.form_of::<OBSERVE>(cx, src, vertex, program, key, shadow, at)
     }
@@ -9388,9 +9407,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         if let Some(end) = group.color_end.as_ref().filter(|_| !rasterizer_discard && !cx.unrun.tainted_now()) {
             let writes: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
-                let surface = group.colors.get(i).copied().flatten().filter(|s| color_enabled(sel.mask(i), s))?;
+                let surface = group.colors.get(i).copied().flatten().filter(|s| color_enabled(sel.mask(i), tgt.colors[i].map_or(0, |t| t.swz), s))?;
                 let target = tgt.colors[i]?;
-                Some(color_pass::Read { surface, level: target.mip, layers: (target.slices.0, tgt.layered.unwrap_or(1)), samples: tgt.raster.samples })
+                Some(color_pass::Read { surface, level: target.mip, layers: (target.first_layer(), target.layers_of(tgt.layered.unwrap_or(1))), samples: tgt.raster.samples })
             });
             cx.images.record_color_stores(&writes[..group.colors.len()], end, *at);
         }
@@ -9946,7 +9965,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let reads: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
             let surface = g.colors.get(i).copied().flatten()?;
             let target = tgt.colors[i]?;
-            Some(color_pass::Read { surface, level: target.mip, layers: (target.slices.0, layers), samples: tgt.raster.samples })
+            Some(color_pass::Read { surface, level: target.mip, layers: (target.first_layer(), target.layers_of(layers)), samples: tgt.raster.samples })
         });
         let preferred = if g.depth.is_none() && g.colors.iter().any(Option::is_some) {
             tgt.area().map_or(area, |(w, h)| (0, 0, w, h))

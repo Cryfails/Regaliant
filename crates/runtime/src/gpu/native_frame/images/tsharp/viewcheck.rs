@@ -155,6 +155,7 @@ fn preflight(
         depth: s.depth,
         levels: s.levels,
         layers: s.layers,
+        target: false,
     };
     let unavailable = Cell::new(false);
     let ask = |usage, flags| match query(ImageQuery {

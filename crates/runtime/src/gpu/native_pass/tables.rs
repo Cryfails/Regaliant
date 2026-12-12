@@ -575,10 +575,11 @@ mod tests {
         assert!(color_format(10, 7, 0).is_err());
         assert!(color_format(8, 0, 0).is_err());
         assert!(color_format(0, 0, 0).is_err());
-        // covcb2t: the swapped SNORM form of 8_8_8_8 is B8G8R8A8_SNORM; the reversed byte orders have no Vulkan format.
+        // covcb2t: the swapped SNORM form of 8_8_8_8 is B8G8R8A8_SNORM; covcb2t2r: the reversed byte orders have no Vulkan format, so they are the
+        // plain format of the bytes (the pixel stage's second form permutes its channels, `ColorPlan::swz`).
         assert_eq!(color_format(10, 1, 1), Ok(F::B8G8R8A8_SNORM));
-        assert!(color_format(10, 0, 2).is_err());
-        assert!(color_format(10, 0, 3).is_err());
+        assert_eq!(color_format(10, 0, 2), Ok(F::R8G8B8A8_UNORM));
+        assert_eq!(color_format(10, 0, 3), Ok(F::R8G8B8A8_UNORM));
         assert!(color_format(1, 0, 1).is_err());
         assert!(color_format(32, 0, 0).is_err());
         assert!(color_format(10, 8, 0).is_err());
@@ -633,7 +634,7 @@ mod tests {
             (T_COMPARE_OP, 8, 8, 0),
             (T_STENCIL_OP, 16, 9, 8),
             (T_PRIMITIVE, 64, 6, 2),
-            (T_COLOR_FORMAT, 1024, 47, 0),
+            (T_COLOR_FORMAT, 1024, 145, 0),
             (T_DEPTH_FORMAT, 8, 5, 3),
         ];
         for (name, domain, supported, faults) in want {

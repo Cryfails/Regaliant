@@ -280,7 +280,7 @@ pub(crate) fn target_extent_offers() -> WitnessBatch {
     let mut scope = Scope::seal_fixture();
     for part in 0..=8 {
         let req = Request { format: if part == 8 { vk::Format::D32_SFLOAT } else { vk::Format::R8G8B8A8_UNORM },
-            cube: false, volume: false, width: 64, height: 32, depth: 1, levels: 1, layers: 2 };
+            cube: false, volume: false, width: 64, height: 32, depth: 1, levels: 1, layers: 2, target: false };
         for (req, dimension, layers, expected) in [
             (req, 64, 2, true), (req, 63, 2, false),
             (Request { width: 32, height: 64, ..req }, 63, 2, false), (req, 64, 1, false),
@@ -316,7 +316,7 @@ pub(crate) fn target_description_routes() -> WitnessBatch {
                 write(&mut regs, address, 0);
             }
             write(&mut regs, 0x28c60 + 0x3c * slot, (COLOR >> 8) as u32);
-            write(&mut regs, 0x28c70 + 0x3c * slot, (10 << 2) | u32::from(!supported));
+            write(&mut regs, 0x28c70 + 0x3c * slot, (10 << 2) | 3 * u32::from(!supported));
             write(&mut regs, 0x28ec0 + 4 * slot, ((SIDE - 1) << 14) | (SIDE - 1));
             write(&mut regs, 0x28ee0 + 4 * slot, (27 << 14) | (1 << 24) | (1 << 30));
             let mut visit = Visit { at: AT, scope: &mut scope };

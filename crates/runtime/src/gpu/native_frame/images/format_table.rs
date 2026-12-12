@@ -250,16 +250,48 @@ pub(crate) fn srgb_twin(format: vk::Format) -> Option<vk::Format> {
     })
 }
 
+/// How a colour target's format and component order are read from CB_COLORn_INFO (FORMAT, NUMBER_TYPE, COMP_SWAP): the Vulkan
+/// format whose bytes are the target's bytes, and, when the console's CB stores the components in an order that no Vulkan format of those
+/// bytes has, the permutation the pixel stage's second form writes its output channels by (covcb2t2r; `swz` 0 means the format is stored
+/// as it is: a native format, or the identity order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColorPlan {
+    pub format: vk::Format,
+    /// `rdna::translate::MrtSpec::swz`: channel `j` of `format` stores exported component `mrt_swz_source(swz, j)`; 0: none.
+    pub swz: u16,
+}
+
 /// Mesa gfx10 ColorFormat and SurfaceNumber enums plus Linux's gfx10.3
 /// CB_COLOR0_INFO register masks. Mesa si_translate_colorswap maps XYZW
 /// to STD and ZYXW to ALT. Vulkan packed formats specify the bit order.
 pub(crate) fn color_target(layout: u32, kind: u32, swap: u32) -> Result<vk::Format, &'static str> {
+    color_plan(layout, kind, swap).map(|p| p.format)
+}
+
+/// The channels of the uniform-field colour layouts a component swap can permute as plain channels (COLOR_8, 16, 32: one; 8_8, 16_16,
+/// 32_32: two; 8_8_8_8, 16_16_16_16, 32_32_32_32: four): every field has the width of the Vulkan format's channel, so the same bytes are
+/// that plain format and the order is a permutation of its channels. The packed layouts have a Vulkan format only for the orders
+/// `swapped_color_pair` lists, and no plain format of the bytes for the rest.
+fn plain_layout_channels(layout: u32) -> Option<u8> {
+    match layout {
+        1 | 2 | 4 => Some(1),
+        3 | 5 | 11 => Some(2),
+        10 | 12 | 14 => Some(4),
+        _ => None,
+    }
+}
+
+/// [`color_target`] with the order the pixel stage's channels must be permuted by (`ColorPlan`). A swap order of a plain layout
+/// is the plain format of the same bytes with the permutation `rdna::translate::mrt_order` gives (Mesa `ac_translate_colorswap`); a sRGB format is permuted only where every channel Vulkan encodes (R, G, B) still takes a colour component and the
+/// unencoded one (A) takes alpha, since a colour stored in the wrong channel would be converted wrongly (or alpha encoded): the other orders
+/// stay named refusals.
+pub(crate) fn color_plan(layout: u32, kind: u32, swap: u32) -> Result<ColorPlan, &'static str> {
     if layout > 31 || kind > 7 || swap > 3 {
         return Err("color format, number type or swap is wider than its field");
     }
     if let Some(format) = swapped_color_pair(layout, kind, swap) {
         // A format of a later Vulkan version or an extension the created device does not report is the unmapped stop (a named fallback).
-        return if color_format_device_offers(format) { Ok(format) } else { Err("color format is not offered by the created device") };
+        return if color_format_device_offers(format) { Ok(ColorPlan { format, swz: 0 }) } else { Err("color format is not offered by the created device") };
     }
     let id = match (layout, kind) {
         (1, 0) => 1, (1, 1) => 2, (1, 4) => 5, (1, 5) => 6, (1, 6) => 128,
@@ -279,10 +311,82 @@ pub(crate) fn color_target(layout: u32, kind: u32, swap: u32) -> Result<vk::Form
         (24, 7) => 132,
         _ => return Err("color format and number type pair is not admitted"),
     };
-    match (swap, id) {
-        (0, id) => base_format(id).ok_or("color format and number type pair is not admitted"),
-        _ => Err("component swap is not admitted for this color format"),
+    let format = base_format(id).ok_or("color format and number type pair is not admitted")?;
+    if swap == 0 {
+        return Ok(ColorPlan { format, swz: 0 });
     }
+    let channels = plain_layout_channels(layout).ok_or("component swap is not admitted for this color format")?;
+    let order = rdna::translate::mrt_order(channels, swap as u8).ok_or("component swap order is not defined for this channel count")?;
+    let swz = rdna::translate::mrt_swz_of(order);
+    srgb_order_ok(format, channels, swz)?;
+    Ok(ColorPlan { format, swz })
+}
+
+/// Vulkan encodes R, G and B of an sRGB format and leaves A as it is (Vulkan Formats, sRGB color space): a sRGB format takes an order only where
+/// every encoded channel stores a colour component and the unencoded alpha channel stores alpha.
+fn srgb_order_ok(format: vk::Format, channels: u8, swz: u16) -> Result<(), &'static str> {
+    if color(format).is_some_and(|c| matches!(c.kind, Num::Srgb)) {
+        let encoded = if channels == 4 { 3 } else { channels as usize };
+        let source = |j| rdna::translate::mrt_swz_source(swz, j);
+        if (0..encoded).any(|j| source(j) > 2) || (channels == 4 && source(3) != 3) {
+            return Err("component swap puts alpha in a colour channel of an sRGB format");
+        }
+    }
+    Ok(())
+}
+
+/// [`color_plan`] with CB_COLORn_INFO.ENDIAN (bits 1:0; Mesa `SurfaceEndian`: 0 none, 1 8IN16, 2 8IN32, 3 8IN64). The endian reverses the bytes
+/// of each 16, 32 or 64 bit unit of the element as the CB stores it, after the component swap places the channels (Mesa's `do_endian_swap`,
+/// `ac_formats.c`, folds an endian into the swap the same way: 8_8_8_8 ALT_REV under 8IN32 is ALT, 8_8 STD_REV under 8IN16 is STD). Where every
+/// channel is one byte that is a permutation of the channels, so it composes with the swap order: 8_8 under 8IN16 exchanges its two channels,
+/// 8_8_8_8 under 8IN16 exchanges each pair, and under 8IN32 reverses all four. A wider channel, 8IN64 and a unit that spans pixels are no
+/// channel permutation (named refusals).
+pub(crate) fn color_plan_endian(layout: u32, kind: u32, swap: u32, endian: u32) -> Result<ColorPlan, &'static str> {
+    if endian == 0 {
+        return color_plan(layout, kind, swap);
+    }
+    let perm: [usize; 4] = match (layout, endian) {
+        (3, 1) => [1, 0, 2, 3],
+        (10, 1) => [1, 0, 3, 2],
+        (10, 2) => [3, 2, 1, 0],
+        _ => return Err("endian swap is not a channel permutation of this color format"),
+    };
+    if layout > 31 || kind > 7 || swap > 3 {
+        return Err("color format, number type or swap is wider than its field");
+    }
+    let channels = plain_layout_channels(layout).ok_or("endian swap is not a channel permutation of this color format")?;
+    let format = color_plan(layout, kind, 0)?.format;
+    let order = rdna::translate::mrt_order(channels, swap as u8).ok_or("component swap order is not defined for this channel count")?;
+    let mut out = [0u8, 1, 2, 3];
+    for j in 0..usize::from(channels) {
+        out[j] = order[perm[j]];
+    }
+    let swz = rdna::translate::mrt_swz_of(out);
+    srgb_order_ok(format, channels, swz)?;
+    Ok(ColorPlan { format, swz })
+}
+
+/// Which of the target's channels the channel mask of Vulkan's colorWriteMask takes: the CB_TARGET_MASK nibble (bit 0 R .. bit 3 A) names
+/// exported components, as Mesa radv builds CB_TARGET_MASK from the API's colour write mask unchanged (`radv_cmd_buffer.c`, `cb_target_mask =
+/// color_write_enable & color_write_mask`) for every format, including alpha-only ones (`radv_shader_graphics.c`, `colormask` of the
+/// format is checked against the same bits); the CB swaps after masking. So channel `j` of a permuted target (`swz`, of a format of `channels`
+/// channels) is written when the component it stores is enabled.
+pub(crate) fn stored_write_mask(mask: u8, swz: u16, channels: u8) -> u8 {
+    if swz == 0 {
+        return mask;
+    }
+    (0..usize::from(channels)).fold(0u8, |m, j| m | (mask >> rdna::translate::mrt_swz_source(swz, j) & 1) << j)
+}
+
+/// The components (bit 0 R .. bit 3 A) a permuted target stores; None for a target with no permutation (the format's own channels are
+/// checked by `draw::reads::format_channels`).
+pub(crate) fn stored_components(swz: u16, channels: u8) -> Option<u8> {
+    (swz != 0).then(|| (0..usize::from(channels)).fold(0u8, |m, j| m | 1 << rdna::translate::mrt_swz_source(swz, j)))
+}
+
+/// The channels of a colour target's Vulkan format (4 for a format the table does not know: the conservative full mask).
+pub(crate) fn target_channels(format: vk::Format) -> u8 {
+    color(format).map_or(4, |c| c.channels)
 }
 
 /// CB_COLORn_INFO FORMAT, NUMBER_TYPE and COMP_SWAP triples whose bit and byte order is a Vulkan format of the same bits (covcb2t, 0023, 0025,
@@ -294,11 +398,12 @@ pub(crate) fn color_target(layout: u32, kind: u32, swap: u32) -> Result<vk::Form
 /// A2R10G10B10; 1_5_5_5 STD is A1B5G5R5 and ALT A1R5G5B5; 5_5_5_1 (the 1 bit field low) STD_REV is R5G5B5A1 and ALT_REV B5G5R5A1; 4_4_4_4 STD
 /// A4B4G4R4, ALT A4R4G4B4, STD_REV R4G4B4A4, ALT_REV B4G4R4A4; 5_6_5 STD B5G6R5 (R low) and STD_REV R5G6B5; 8_8_8_8 ALT B8G8R8A8 (array order,
 /// Vulkan lists the bytes in memory order). No other order of these widths has a
-/// Vulkan format: those triples, the 2 channel ALT and ALT_REV orders (Vulkan has no two channel format that stores alpha), the 1 channel ALT and
-/// STD_REV, the 3 channel ALT and ALT_REV and the 10_10_10_2 and 5_5_5_1 orders no Vulkan format has are not mapped (a named stop, the PS5
-/// result needs an element permutation: see `detile` repack). COLOR_8 with ALT_REV (alpha only, A8_UNORM of Vulkan 1.4 or maintenance5) is
-/// also not mapped: the engine's colour write mask takes a format's channels as the first n of RGBA (`draw::reads::format_channels`), and no
-/// source in hand says which CB_TARGET_MASK bit an alpha-only target answers to.
+/// Vulkan format: the orders of the plain layouts (8, 16, 32 and their pairs and quads) are `color_plan`'s plain format of the same bytes with the
+/// pixel stage's channels permuted (a second form, `forms`); the packed orders no Vulkan format has (reversed 10_10_10_2, 2_10_10_10 STD_REV and
+/// ALT_REV, 1_5_5_5 and 5_5_5_1 orders that put a colour in the one bit field, the 10_11_11 and 11_11_10 orders) and the orders
+/// `ac_translate_colorswap` never returns (three channel ALT and ALT_REV, one channel ALT and STD_REV) are named stops. COLOR_8 with ALT_REV
+/// (alpha only) is the plain R8 with the alpha component in its one channel: its CB_TARGET_MASK bit is bit 3 (radv builds CB_TARGET_MASK from
+/// the API colour write mask unchanged for every format, `radv_cmd_buffer.c`; `stored_write_mask`).
 fn swapped_color_pair(layout: u32, kind: u32, swap: u32) -> Option<vk::Format> {
     use vk::Format as F;
     // kind: 0 UNORM, 1 SNORM, 4 UINT, 5 SINT, 6 SRGB (gfx103.json NumberFormat).

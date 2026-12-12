@@ -77,10 +77,24 @@ pub mod refusal {
     pub const DEPTH_WRITE_BASE_DIFFERS: &str = "depth_write_base_differs";
     /// A bound depth or stencil plane marked PARTIALLY_RESIDENT (DB_Z_INFO bit 12, DB_STENCIL_INFO bit 12).
     pub const TARGET_PARTIALLY_RESIDENT: &str = "target_partially_resident";
-    /// A written slot whose CB_COLORn_INFO LINEAR_GENERAL (bit 7) is set.
+    /// A written slot whose CB_COLORn_INFO LINEAR_GENERAL (bit 7) is set with any word PAL's buffer view does not write. PAL (AMD
+    /// `gfx9ColorTargetView.cpp`, `InitCommonBufferView` and the buffer branch of `InitRegisters`) makes a typed buffer render target as: base = CB_COLORn_BASE * 256
+    /// + SLICE_START (SLICE_START is "overloaded to specify the base offset", 0 to 255 bytes), SLICE_MAX 0, MIP_LEVEL 0, MAX_MIP 0, MIP0_HEIGHT 0, MIP0_DEPTH 0,
+    /// linear mode, RESOURCE_TYPE Tex1d, no samples or fragments, no DCC: that is built (`images::ColorForm::LinearRow`, one row of MIP0_WIDTH + 1 texels in an
+    /// image the guest sync lays out linear). Any other word with the bit set (SLICE_START above 255, a slice range, a second row, a swizzle mode, a volume,
+    /// samples, DCC) is a surface no PAL code makes and no read source says what the CB does with, so no PS5 result is known: this refusal.
     pub const TARGET_LINEAR_GENERAL_UNMODELED: &str = "target_linear_general_unmodeled";
-    /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 3 (the values 0, 1 and 2 are the image rule's).
+    /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 3 (the values 0, 1 and 2 are the image rule's). What the field holds (AMD PAL
+    /// `gfx9ColorTargetView.cpp`, `Gfx10ColorTargetView::InitRegisters`: `RESOURCE_TYPE = static_cast<uint32>(imageType)`, "no HW enums", with
+    /// PAL's `ImageType` 0 Tex1d, 1 Tex2d, 2 Tex3d; Mesa `ac_descriptors.c` `ac_init_gfx10_cb_surface`: `RESOURCE_TYPE(surf->u.gfx9.resource_type)`):
+    /// the image's type, so 3 names no image type and no PC image has it (a named refusal, nothing to render to). The value 2 (a volume target:
+    /// MIP0_DEPTH is the volume's depth, SLICE_START and SLICE_MAX are its z slices) is built, as a 3D image created with
+    /// `2D_ARRAY_COMPATIBLE` and a 2D array view (`images::ColorForm::Volume`).
     pub const TARGET_RESOURCE_TYPE_UNMODELED: &str = "target_resource_type_unmodeled";
+    /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 2 (a volume, `images::ColorForm::Volume`) and whose CB_COLORn_ATTRIB NUM_SAMPLES or NUM_FRAGMENTS is not 0.
+    /// A volume is a `TYPE_3D` image and Vulkan has no multisampled 3D image (`VkImageCreateInfo`: samples other than `VK_SAMPLE_COUNT_1_BIT` need
+    /// `VK_IMAGE_TYPE_2D`), so no PC image holds it; PAL's `ImageCreateInfo` makes a volume with one sample and one fragment.
+    pub const TARGET_VOLUME_MSAA_UNMODELED: &str = "target_volume_msaa_unmodeled";
     /// Variable rate shading state set: CB_COLORn_ATTRIB3.VRS_RATE_HINT_ENABLE, DB_HTILE_SURFACE.VRS_HTILE_ENCODING, or
     /// DB_VRS_OVERRIDE_CNTL's combiner mode not PASSTHRU.
     pub const VRS_UNSUPPORTED: &str = "vrs_unsupported";
@@ -99,7 +113,13 @@ pub mod refusal {
     /// `BlendOpt` enum (`FORCE_OPT_ENABLE_IF_SRC_A_0` ...) forces the destination read or the pixel to be skipped for a source value; 0
     /// (AUTO) and 1 (FORCE_OPT_DISABLE, the plain path) are the admitted values.
     pub const TARGET_BLEND_OPT_FORCED: &str = "target_blend_opt_forced";
+    /// A written colour target whose COMP_SWAP order the pixel stage's second form cannot take: the pixel stage keeps no source to
+    /// translate again (`forms`), or the order is one no source defines (`rdna::translate::mrt_swz`).
+    pub const TARGET_SWAP_UNMAPPED: &str = "target_swap_unmapped";
     /// CB_COLORn_INFO.NBC_TILING (bit 31) on a written slot: a tiling variant of the surface, the layout the image rule reads from the swizzle mode.
+    /// No text defines it: the bit is named (never described) in Mesa `gfx103.json` and Linux `gc_10_3_0_sh_mask.h`; Mesa `ac_init_gfx10_cb_surface`
+    /// (`ac_descriptors.c`), `radv_cmd_buffer.c`, PAL `gfx9ColorTargetView.cpp`, `gfx9GraphicsPipeline.cpp` and the PAL gfx10 headers never set or
+    /// read it (Mesa's `nbc_view` is a mip and layer window of a block-compressed image, with no CB_COLOR_INFO bit), so the PS5's result is unknowable.
     pub const TARGET_NBC_TILING_UNMODELED: &str = "target_nbc_tiling_unmodeled";
     /// CB_COLORn_PITCH.TILE_MAX or CB_COLORn_SLICE.TILE_MAX not zero on a written slot: a pitch or slice the native image (width and height from
     /// CB_COLORn_ATTRIB2, layout from the swizzle mode) does not take.
@@ -197,6 +217,11 @@ pub struct ColorTarget {
     pub width: u32,
     pub height: u32,
     pub format: vk::Format,
+    /// How the CB's COMP_SWAP and ENDIAN permute the pixel stage's channels before they reach `format` (`format_table::ColorPlan::swz`,
+    /// `rdna::translate::MrtSpec::swz`): 0 for every target whose format holds the components in their own order (the stored form of the pixel
+    /// stage serves it), else the pixel stage's second form permutes its output (`forms::FormKey::swz`) and the write mask and blend are read
+    /// through the order.
+    pub swz: u16,
     /// CB_COLORn_ATTRIB3 swizzle mode (the surface identity, with the base).
     pub sw_mode: u32,
     /// CB_COLORn_VIEW SLICE_START and SLICE_MAX: the array layers the slot renders to (the pass identity, with the base).
@@ -204,6 +229,22 @@ pub struct ColorTarget {
     /// CB_COLORn_VIEW.MIP_LEVEL: the level of the image's chain the slot renders to. `width` and `height` are that level's extent
     /// (the render area, Vulkan "Conventional Images"), so two slots of one base at different levels are two subresources.
     pub mip: u32,
+    /// The slot is a volume (CB_COLORn_ATTRIB3.RESOURCE_TYPE 2, `images::ColorForm::Volume`): `slices` are z slices of a `TYPE_3D` image, which the store,
+    /// the barriers and the ledger keep as one layer (`first_layer`, `layers_of`). Part of the pass identity: a volume is another image than an array at its base.
+    pub volume: bool,
+}
+
+impl ColorTarget {
+    /// The first layer of the image the draw's writes, barriers and ledger rows name: a volume is one layer of the store (Vulkan: a barrier or a copy of a
+    /// 3D image names layer 0, count 1; the slices are the view's), every other target its first array layer.
+    pub fn first_layer(&self) -> u32 {
+        if self.volume { 0 } else { self.slices.0 }
+    }
+
+    /// The layer count of a draw that renders `layers` layers of the view (`Targets::layered`), as the image's layers: 1 for a volume.
+    pub fn layers_of(&self, layers: u32) -> u32 {
+        if self.volume { 1 } else { layers }
+    }
 }
 
 /// The depth and stencil attachment.
@@ -312,10 +353,13 @@ fn slot_fields(regs: &Regs, n: u32, log2: u32) -> Result<(), &'static str> {
 
 fn slot_fields_into(regs: &Regs, n: u32, log2: Option<u32>, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<(), &'static str> {
     let info = ctx(regs, 0x28C70 + 0x3C * n);
-    if info & (1 << 7) != 0 {
-        refuse(refusal::TARGET_LINEAR_GENERAL_UNMODELED)?;
-    }
     let attrib = ctx(regs, 0x28C74 + 0x3C * n);
+    // LINEAR_GENERAL with the words of PAL's buffer view is a one row target (`images::color_form`); with any other it is this refusal, at the place the bit
+    // was refused before.
+    if info & (1 << 7) != 0 {
+        let (view, a2, a3) = (ctx(regs, 0x28C6C + 0x3C * n), ctx(regs, 0x28EC0 + 4 * n), ctx(regs, 0x28EE0 + 4 * n));
+        if let Err(name) = super::images::color_form(info, view, attrib, a2, a3, 0) { refuse(name)?; }
+    }
     // CB_COLORn_ATTRIB NUM_SAMPLES (bits 14:12) and NUM_FRAGMENTS (16:15), each a log2: both the rasterizer's count (`msaa::slot_samples`);
     // more samples than fragments is EQAA. With a one-sample rasterizer this is the refusal of every count above one it always was.
     if let Some(log2) = log2 {
@@ -334,6 +378,10 @@ fn slot_fields_into(regs: &Regs, n: u32, log2: Option<u32>, mut refuse: impl FnM
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
     if (a3 >> 24) & 3 == 3 {
         refuse(refusal::TARGET_RESOURCE_TYPE_UNMODELED)?;
+    }
+    // A volume (RESOURCE_TYPE 2) is a 3D image, and Vulkan has no multisampled 3D image: the decode of the form names it (`images::color_form`).
+    if (a3 >> 24) & 3 == 2 && info & (1 << 7) == 0 && attrib & 0x1F000 != 0 {
+        refuse(refusal::TARGET_VOLUME_MSAA_UNMODELED)?;
     }
     if a3 >> 31 != 0 {
         refuse(refusal::VRS_UNSUPPORTED)?;
@@ -885,25 +933,36 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
     if fmt == 0 {
         return Ok(None);
     }
-    let format = tables::color_format(fmt, (info >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+    // An ENDIAN that is no channel permutation of the format is the bind's refusal (`target_endian_unmapped`), as it always was: the decode
+    // keeps the order of its COMP_SWAP and the bind stops it.
+    let plan = super::images::format_table::color_plan_endian(fmt, (info >> 8) & 7, (info >> 11) & 3, info & 3)
+        .or_else(|why| if info & 3 != 0 { super::images::format_table::color_plan(fmt, (info >> 8) & 7, (info >> 11) & 3) } else { Err(why) })
+        .map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+    let (format, swz) = (plan.format, plan.swz);
     slot_fields(regs, n, log2)?;
     let a2 = ctx(regs, 0x28EC0 + 4 * n);
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
     let (width, height) = color_extent(a2);
-    let view = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * n), ctx(regs, 0x28C74 + 0x3C * n), a2, a3)
+    let base = ((ctx(regs, 0x28C60 + 0x3C * n) as u64) << 8) | ((ctx(regs, 0x28E40 + 4 * n) as u64 & 0xFF) << 40);
+    // The form (`images::color_form`): a volume's slices are z slices; a linear row's base holds SLICE_START as a byte offset, and no slice.
+    let shape = super::images::color_form(info, ctx(regs, 0x28C6C + 0x3C * n), ctx(regs, 0x28C74 + 0x3C * n), a2, a3, base)
+        .map_err(|why| super::images::color_target_spec(regs, n).err().unwrap_or(why))?;
+    let view = super::images::color_target_view(shape.view, ctx(regs, 0x28C74 + 0x3C * n), a2, a3)
         // On refusal, keep the bind's precedence for a slot with more than one invalid field.
         .or_else(|why| Err(super::images::color_target_spec(regs, n).err().unwrap_or(why)))?;
     // MIP0_WIDTH and MIP0_HEIGHT are level 0 of the chain (PAL gfx9ColorTargetView.cpp: the base extent): the render area is the level's.
     let (width, height) = super::images::mip_extent(width, height, view.mip);
     Ok(Some(ColorTarget {
         slot: n as u8,
-        base: ((ctx(regs, 0x28C60 + 0x3C * n) as u64) << 8) | ((ctx(regs, 0x28E40 + 4 * n) as u64 & 0xFF) << 40),
+        base: shape.base,
         width,
         height,
         format,
+        swz,
         sw_mode: (a3 >> 14) & 0x1F,
         slices: view.slices(),
         mip: view.mip,
+        volume: shape.form == super::images::ColorForm::Volume,
     }))
 }
 
@@ -1894,7 +1953,7 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
 /// field), then the view (`color_target_view`, named by the description's refusal when that is first, as `color_slot` does).
 fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, stop: &mut NativeStop, evidence: &mut Evidence) {
     let info = ctx(regs, super::images::color_info_addr(slot));
-    if tables::color_format((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3).is_err() {
+    if super::images::format_table::color_plan((info >> 2) & 31, (info >> 8) & 7, (info >> 11) & 3).is_err() {
         stop.refuse(evidence, refusal::COLOR_FORMAT_UNMAPPED, None);
     }
     let _ = slot_fields_into(regs, slot, log2, |name| {
@@ -2497,7 +2556,7 @@ mod tests {
     fn a_no_write_export_gives_its_location_a_zero_write_mask() {
         let mut spec = crate::gpu::native_frame::stagedecode::common_spec_of(&crate::gpu::native_frame::stagedecode::DeviceFacts::default(), rdna::translate::Stage::Fragment);
         for slot in 0..8 {
-            spec.mrt[slot] = rdna::translate::MrtSpec { export_format: 1, class: 0 };
+            spec.mrt[slot] = rdna::translate::MrtSpec { export_format: 1, class: 0, swz: 0 };
         }
         let export = |target: u32, en: u32| 0xf800_0000 | 1 << 11 | target << 4 | en;
         let mut regs = Regs::default();
@@ -2549,6 +2608,29 @@ mod tests {
         assert!(decode(&r, sel(&r)).is_ok());
     }
 
+    /// covcb2t2r: a colour target whose COMP_SWAP has no Vulkan format of its bytes decodes to the plain format of the bytes with its order
+    /// (`ColorTarget::swap`, the form key's nibble); a native swapped format and the identity keep nibble 0, and an order no source defines
+    /// (one channel ALT) stays `color_format_unmapped`. Must change nothing: the title's RG16F target decodes as it did.
+    #[test]
+    fn covcb2t2r_colour_target_order_is_decoded() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let decoded = |layout: u32, kind: u32, swap: u32| {
+            let mut r = Regs::new();
+            color0(&mut r);
+            set(&mut r, 0x28C70, (layout << 2) | (kind << 8) | (swap << 11));
+            decode(&r, sel(&r)).map(|(t, _)| t.colors[0].map(|c| (c.format, c.swz)))
+        };
+        let z = rdna::translate::mrt_swz;
+        assert_eq!(decoded(5, 7, 0), Ok(Some((vk::Format::R16G16_SFLOAT, 0))));
+        assert_eq!(decoded(5, 7, 1), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 1).unwrap()))));
+        assert_eq!(decoded(5, 7, 2), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 2).unwrap()))));
+        assert_eq!(decoded(12, 7, 3), Ok(Some((vk::Format::R16G16B16A16_SFLOAT, z(4, 3).unwrap()))));
+        assert_eq!(decoded(10, 0, 1), Ok(Some((vk::Format::B8G8R8A8_UNORM, 0))));
+        assert_eq!(decoded(10, 0, 2), Ok(Some((vk::Format::R8G8B8A8_UNORM, z(4, 2).unwrap()))));
+        assert_eq!(decoded(1, 0, 3), Ok(Some((vk::Format::R8_UNORM, z(1, 3).unwrap()))));
+        assert_eq!(decoded(1, 0, 1), Err(refusal::COLOR_FORMAT_UNMAPPED));
+    }
+
     /// fixm4tgt: the run-all geometry decode credits only the native stop (`decode_with`'s first refusal); a refusal after it (the draw's
     /// post-depth coverage field, after the slot's field) is a research line. A clean slot is strict's decode with no failing rule and no research.
     #[test]
@@ -2588,6 +2670,43 @@ mod tests {
         assert!(t.colors[1..].iter().all(Option::is_none));
         assert_eq!((t.color_count(), t.area(), t.depth), (1, Some((3840, 2160)), None));
         assert_eq!(t.first_base(), Some(0x10d0980000));
+    }
+
+    /// covcb2t2r2a COVCB-0024 and COVCB-0069: a volume slot (RESOURCE_TYPE 2) and a linear-general buffer view decode to the slot the draw binds: the volume with
+    /// its z slices as `slices` and `volume` set, the row at the byte base BASE * 256 + SLICE_START with one slice; a plain 2D slot is as it was.
+    #[test]
+    fn a_volume_slot_and_a_linear_row_slot_decode() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = Regs::new();
+        color0(&mut r);
+        set(&mut r, 0x28C6C, 2 | (4 << 13));
+        set(&mut r, 0x28EE0, (9 << 14) | (2 << 24) | 15);
+        let c = decode(&r, sel(&r)).unwrap().0.colors[0].unwrap();
+        assert_eq!((c.base, c.slices, c.volume, c.sw_mode, c.first_layer(), c.layers_of(3)), (0x10d0980000, (2, 4), true, 9, 0, 1));
+        // The same words with RESOURCE_TYPE 1 are the array they were (a 2D array of 16 layers), and 3 stays refused.
+        set(&mut r, 0x28EE0, (9 << 14) | (1 << 24) | 15);
+        let c = decode(&r, sel(&r)).unwrap().0.colors[0].unwrap();
+        assert_eq!((c.slices, c.volume, c.first_layer(), c.layers_of(3)), ((2, 4), false, 2, 3));
+        set(&mut r, 0x28EE0, (9 << 14) | (3 << 24) | 15);
+        assert_eq!(decode(&r, sel(&r)).err(), Some(refusal::TARGET_RESOURCE_TYPE_UNMODELED));
+        // A slice past the depth.
+        set(&mut r, 0x28EE0, (9 << 14) | (2 << 24) | 3);
+        assert_eq!(decode(&r, sel(&r)).err(), Some(crate::gpu::native_frame::images::name::TARGET_VIEW));
+
+        let mut r = Regs::new();
+        color0(&mut r);
+        set(&mut r, 0x28C70, (5 << 2) | (7 << 8) | (1 << 7));
+        set(&mut r, 0x28C6C, 5);
+        set(&mut r, 0x28EC0, 99 << 14);
+        set(&mut r, 0x28EE0, 0);
+        let c = decode(&r, sel(&r)).unwrap().0.colors[0].unwrap();
+        assert_eq!((c.base, c.width, c.height, c.slices, c.sw_mode, c.volume), (0x10d0980005, 100, 1, (0, 0), 0, false));
+        // Any word PAL's buffer view does not write keeps the refusal: a swizzle mode, a second row, a slice range.
+        for (addr, word) in [(0x28EE0u32, 27u32 << 14), (0x28EC0, (99 << 14) | 1), (0x28C6C, 5 | (1 << 13))] {
+            let mut q = r.clone();
+            set(&mut q, addr, word);
+            assert_eq!(decode(&q, sel(&q)).err(), Some(refusal::TARGET_LINEAR_GENERAL_UNMODELED), "{addr:#x}");
+        }
     }
 
     /// The game's screen scissor, 0 to `w` by `h`.
@@ -3358,7 +3477,7 @@ mod tests {
         }
         // ctx-1003, 1005, 1006: the colour format, number type and swap triple is the native table's. Format 31 is no format;
         // 16_16_16_16 with USCALED (2) and 16_16 with swap 2 (STD_REV) are not admitted; RG16F (5, 7, 0) is; SWAP_ALT (1) is admitted for 8_8_8_8 UNORM only of these two.
-        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), false), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), false)] {
+        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), true), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), true), ((1 << 2) | (1 << 11), false), ((16 << 2) | (3 << 11), false)] {
             let mut r = all_targets();
             set(&mut r, 0x28C70, info);
             let d = decode(&r, all_sel(&r));

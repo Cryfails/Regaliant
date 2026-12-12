@@ -220,7 +220,7 @@ pub mod name {
     pub const TARGET_UNBOUND: &str = "target_not_bound";
     /// The CB format and number type have no Vulkan format.
     pub const TARGET_FORMAT: &str = "target_format_unmapped";
-    /// CB_COLORn_INFO.ENDIAN is not 0 (a byte swap of the stored colour; no native equivalent is proven).
+    /// CB_COLORn_INFO.ENDIAN is not 0 and is no permutation of the format's byte channels that composes with its COMP_SWAP (covcb2t2r: 8_8 under 8IN16 and 8_8_8_8 under 8IN16 or 8IN32 are; every other endian has no native equivalent).
     pub const TARGET_ENDIAN: &str = "target_endian_unmapped";
     /// DB_Z_INFO.FORMAT is a depth format with a stencil plane that is not Z_32_FLOAT (the only one whose Vulkan format is proven).
     pub const TARGET_ZS_FORMAT: &str = "target_depth_stencil_format_unmapped";
@@ -241,6 +241,10 @@ pub mod name {
     pub const IMAGE_OVER_LIMIT: &str = "image_over_limit";
     /// The format's optimal tiling features do not hold a usage the image is made for (`offer::Offer::image_usage_refusal`).
     pub const IMAGE_FORMAT_USAGE: &str = "image_format_usage_not_offered";
+    /// A colour target that is a volume (`ColorForm::Volume`) whose 3D image the device does not make with the colour attachment usage and
+    /// `2D_ARRAY_COMPATIBLE` (`vkGetPhysicalDeviceImageFormatProperties` of the format, `TYPE_3D`, OPTIMAL, the usage and the flag returned an error): asked
+    /// once per (format, usage), the device's own answer (`createinfo::decide_volume_target`).
+    pub const TARGET_VOLUME_UNOFFERED: &str = "target_volume_unoffered";
     /// More distinct sampler states than the device's `maxSamplerAllocationCount` (never a near sampler in their place).
     pub const SAMPLER_ALLOCATION_LIMIT: &str = "sampler_allocation_limit";
     /// A cube T# (or a CUBE view of a square array) asks for an image the device does not support as cube compatible for the
@@ -292,6 +296,9 @@ pub mod name {
     pub const PRT_SPARSE_UNSUPPORTED: &str = "prt_sparse_unsupported";
     /// `vkGetPhysicalDeviceSparseImageFormatProperties` returns no entry for the image's format, type, samples, usage and tiling: dense route.
     pub const PRT_SPARSE_FORMAT_UNSUPPORTED: &str = "prt_sparse_format_unsupported";
+    /// A colour target's volume (`ColorForm::Volume`) over bytes the game has not mapped: its image has `2D_ARRAY_COMPATIBLE`, which no sparse image has
+    /// (Vulkan VUID-VkImageCreateInfo-flags-09403), so it is made dense, named (the route of a format with no sparse entry).
+    pub const PRT_VOLUME_TARGET_DENSE: &str = "prt_volume_target_dense";
     /// No queue family has `VK_QUEUE_SPARSE_BINDING_BIT` (`vkQueueBindSparse` needs one): dense route.
     pub const PRT_SPARSE_NO_QUEUE: &str = "prt_sparse_no_queue";
     /// The format has `VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT` ("a single mip tail region for all array layers") on an array whose layers differ in residency: one tail cannot be per layer; dense route.
@@ -2458,7 +2465,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             let volume = spec.dim == Dim::D3;
             let format = self.observed_texture_format(&spec, write, uses);
             let wants_twin = D::WHAT_IF && ((uses.degamma && !uses.no_degamma && !write) || self.srgb_views.srgb_family.contains(&spec.t.base));
-            stop.nested(evidence, |evidence| self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers },
+            stop.nested(evidence, |evidence| self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers, target: false },
                 spec.samples, false, wants_twin, work, evidence));
             if !write || uses.fetch || uses.sample || uses.gather || uses.other {
                 evidence.image_pending(work, ImageCheck::TextureInitialContents);

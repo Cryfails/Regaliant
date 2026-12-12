@@ -595,6 +595,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         // From here the image has bytes the game has not mapped, or may unmap: sparse, or a named dense route.
+        // A colour target's volume is made with `2D_ARRAY_COMPATIBLE`, which Vulkan forbids with a sparse flag (VUID-VkImageCreateInfo-flags-09403): its
+        // bytes over unmapped pages take the named dense route, as a format the device has no sparse entry for does.
+        if ci.flags.contains(vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE) {
+            return self.sparse_dense(name::PRT_VOLUME_TARGET_DENSE);
+        }
         let ask = Ask { format: p.format, usage: ci.usage, flags: make::sparse_flags(ci.flags), volume: p.volume, samples: ci.samples, width: p.width, height: p.height, depth: p.depth, layers: p.layers, levels: p.levels };
         let offer = super::dense::device_offer();
         let attached = self.sparse.attached();

@@ -1541,7 +1541,7 @@ mod tests {
         set(&mut regs, 0x28c60, (BASE >> 8) as u32);
         set(&mut regs, 0x28ec0, (15 << 14) | 15);
         set(&mut regs, 0x28ee0, (27 << 14) | (1 << 24));
-        set(&mut regs, 0x28c70, (10 << 2) | 1); // CB endian swap is a bind refusal.
+        set(&mut regs, 0x28c70, (10 << 2) | 3); // CB endian swap is a bind refusal.
         assert!(images::color_target_spec(&regs, 0).is_err());
         let mut gaps = Gaps::new();
         let cb = colour(&regs, 0, &mut gaps).unwrap();

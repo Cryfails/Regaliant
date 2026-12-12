@@ -322,7 +322,7 @@ pub fn dims_of_mimg(dim: u8) -> Vec<ImageDim> {
 }
 
 /// Fragment output / export conversion for one MRT.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct MrtSpec {
     /// SPI_SHADER_COL_FORMAT value for this target (0 = none).
     pub export_format: u8,
@@ -331,6 +331,66 @@ pub struct MrtSpec {
     /// (`mrt_locations`) and the draw maps the target's attachment to the Location of the target's own class
     /// (`vkCmdSetRenderingAttachmentLocations`).
     pub class: u8,
+    /// The channel permutation of a second form of the stage whose target stores its components in another order than the
+    /// format's own (`mrt_swz`): 0 is the identity (every stored form), else nibble `j` (bits `4j..4j+4`) is 0 where the target's
+    /// channel `j` takes the exported component `j`, else the exported component `nibble - 1` (0 R .. 3 A). Components past the
+    /// exported four are written as zero. Hashed and printed only when set, so every form without one keeps its key and its text.
+    pub swz: u16,
+}
+
+impl std::hash::Hash for MrtSpec {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.export_format.hash(state);
+        self.class.hash(state);
+        if self.swz != 0 {
+            self.swz.hash(state);
+        }
+    }
+}
+
+/// The component of the pixel stage's exported colour that channel `j` of a target stores under `swz` (`MrtSpec::swz`).
+pub fn mrt_swz_source(swz: u16, j: usize) -> usize {
+    match (swz >> (4 * j)) & 0xF {
+        0 => j,
+        v => v as usize - 1,
+    }
+}
+
+/// `MrtSpec::swz` of a target of `channels` channels (1 to 4) under CB_COLORn_INFO.COMP_SWAP `swap` (0 STD, 1 ALT, 2 STD_REV, 3 ALT_REV),
+/// or None for an order whose meaning no source gives. The meaning of each order is Mesa's `ac_translate_colorswap` (`ac_formats.c`,
+/// Mesa 26.3.2): the swizzle it tests maps each exported component to the channel that holds it, so for the order it returns for a
+/// format, channel `j` (least significant first) stores:
+/// four channels: STD R G B A, ALT B G R A (ZYXW), STD_REV A B G R (WZYX), ALT_REV A R G B (YZWX: R in channel 1, G 2, B 3, A 0);
+/// three: STD R G B, STD_REV B G R (ZYX); two: STD R G, STD_REV G R (YX), ALT R A (X__Y), ALT_REV A R (Y__X); one: STD R, ALT_REV A (___X).
+/// The orders Mesa never returns for a width (one channel ALT and STD_REV, three channels ALT and ALT_REV) are None. Identity orders
+/// give 0.
+pub fn mrt_swz(channels: u8, swap: u8) -> Option<u16> {
+    mrt_order(channels, swap).map(mrt_swz_of)
+}
+
+/// The component (0 R .. 3 A) each channel (least significant first) of a target of `channels` channels stores under COMP_SWAP `swap`
+/// (the lists of `mrt_swz`); channels past the count keep their own index. None for an order no source defines.
+pub fn mrt_order(channels: u8, swap: u8) -> Option<[u8; 4]> {
+    let order: &[u8] = match (channels, swap) {
+        (1..=4, 0) => &[0, 1, 2, 3],
+        (4, 1) => &[2, 1, 0, 3],
+        (4, 2) => &[3, 2, 1, 0],
+        (4, 3) => &[3, 0, 1, 2],
+        (3, 2) => &[2, 1, 0],
+        (2, 2) => &[1, 0],
+        (2, 1) => &[0, 3],
+        (2, 3) => &[3, 0],
+        (1, 3) => &[3],
+        _ => return None,
+    };
+    let mut out = [0, 1, 2, 3];
+    out[..order.len().min(channels as usize)].copy_from_slice(&order[..order.len().min(channels as usize)]);
+    Some(out)
+}
+
+/// `MrtSpec::swz` of a channel order (`mrt_order`): 0 for the identity.
+pub fn mrt_swz_of(order: [u8; 4]) -> u16 {
+    order.iter().enumerate().fold(0u16, |m, (j, &src)| if src as usize == j { m } else { m | (u16::from(src) + 1) << (4 * j) })
 }
 
 /// `MrtSpec::class` of an untyped export slot whose class the program's own code does not name (`export_class`): float, signed
@@ -7941,7 +8001,7 @@ impl Spec {
             format!("{gpu_res:x}"),
             opt(outlier.map(|(a, b)| format!("{a},{b:x}"))),
         ];
-        w.push(mrt.iter().map(|m| format!("{}.{}", m.export_format, m.class)).collect::<Vec<_>>().join(","));
+        w.push(mrt.iter().map(|m| if m.swz == 0 { format!("{}.{}", m.export_format, m.class) } else { format!("{}.{}.{}", m.export_format, m.class, m.swz) }).collect::<Vec<_>>().join(","));
         w.push(if ps_inputs.is_empty() {
             "-".into()
         } else {
@@ -8089,8 +8149,13 @@ impl Spec {
         }
         let mut mrt = [MrtSpec::default(); 8];
         for (m, w) in mrt.iter_mut().zip(mrt_w) {
-            let (a, b) = w.split_once('.')?;
-            *m = MrtSpec { export_format: a.parse().ok()?, class: b.parse().ok()? };
+            let mut f = w.split('.');
+            let (a, b) = (f.next()?, f.next()?);
+            let swz = match f.next() {
+                Some(z) => z.parse().ok()?,
+                None => 0,
+            };
+            *m = MrtSpec { export_format: a.parse().ok()?, class: b.parse().ok()?, swz };
         }
         let ps_w = t.next()?;
         let ps_inputs = if ps_w == "-" {
@@ -8358,8 +8423,8 @@ mod tests {
     /// exported slots after it follow; an unexported slot has none.
     #[test]
     fn mrt_locations_are_slot_order_with_three_for_a_split_slot() {
-        let typed = MrtSpec { export_format: 4, class: 0 };
-        let split = MrtSpec { export_format: 9, class: MRT_SPLIT };
+        let typed = MrtSpec { export_format: 4, class: 0, swz: 0 };
+        let split = MrtSpec { export_format: 9, class: MRT_SPLIT, swz: 0 };
         let mut mrt = [typed; 8];
         assert_eq!(mrt_locations(&mrt, 0b1011), [0, 1, 2, 3, 4, 5, 6, 7]);
         mrt[1] = split;
@@ -8374,9 +8439,9 @@ mod tests {
     /// first, then the next, then the unsigned class; typed and single-class slots are never touched.
     #[test]
     fn mrt_fit_drops_signed_then_unsigned_until_the_form_fits() {
-        let typed = MrtSpec { export_format: 4, class: 0 };
-        let split = MrtSpec { export_format: 1, class: MRT_SPLIT };
-        let uint = MrtSpec { export_format: 1, class: 2 };
+        let typed = MrtSpec { export_format: 4, class: 0, swz: 0 };
+        let split = MrtSpec { export_format: 1, class: MRT_SPLIT, swz: 0 };
+        let uint = MrtSpec { export_format: 1, class: 2, swz: 0 };
         // The shape of a decal pass: two untyped slots the code does not type, two unsigned, two typed: 3+1+3+1+1+1 = 10.
         let mrt = [split, uint, split, uint, typed, typed, MrtSpec::default(), MrtSpec::default()];
         let exported = 0b11_1111;
@@ -8397,7 +8462,7 @@ mod tests {
         assert_eq!(same, mrt);
         // Signed and unsigned only: the signed one goes first and leaves the unsigned class alone; then nothing is left to drop
         // from a slot with one class, so the form stays over the limit (the draw's `mrt_untyped_over_locations`).
-        let ints = MrtSpec { export_format: 9, class: MRT_INTS };
+        let ints = MrtSpec { export_format: 9, class: MRT_INTS, swz: 0 };
         let mut many = [ints; 8];
         mrt_fit(&mut many, 0xff, 8);
         assert!(many.iter().all(|m| m.class == 2) && mrt_location_count(&many, 0xff) == 8);
@@ -8405,7 +8470,7 @@ mod tests {
         mrt_fit(&mut tiny, 0xff, 4);
         assert_eq!(mrt_location_count(&tiny, 0xff), 8);
         // Float or signed loses the signed class and keeps the float.
-        let fs = MrtSpec { export_format: 2, class: MRT_FLOAT_SINT };
+        let fs = MrtSpec { export_format: 2, class: MRT_FLOAT_SINT, swz: 0 };
         let mut one = [fs, fs, typed, typed, typed, typed, typed, typed];
         mrt_fit(&mut one, 0xff, 9);
         assert_eq!((one[0].class, one[1].class), (MRT_FLOAT_SINT, 0));
@@ -8431,8 +8496,8 @@ mod tests {
         s.ps_inputs = vec![PsInput { param: 3, flat: true, default: None }, PsInput { param: 7, flat: false, default: Some(2) }];
         s.barycentric = b();
         s.bary_gs = b();
-        s.mrt[0] = MrtSpec { export_format: 4, class: 2 };
-        s.mrt[7] = MrtSpec { export_format: 9, class: 1 };
+        s.mrt[0] = MrtSpec { export_format: 4, class: 2, swz: 0 };
+        s.mrt[7] = MrtSpec { export_format: 9, class: 1, swz: 0 };
         s.cs_rsrc2 = 0x8984;
         s.resources = vec![
             ResSpec::Buffer { format: 20, dst_sel: 4 },
@@ -11256,12 +11321,158 @@ mod tests {
         (found, out.mrt_mask)
     }
 
+    /// Mesa 26.3.2 `ac_translate_colorswap` (`ac_formats.c`) for a plain format, with `swizzle[i]` the channel (0 to 3, least significant
+    /// first) that holds component i (R G B A), 4 where it holds none: the tests of its `switch`, as written there (X Y Z W are the
+    /// channels 0 to 3 `desc->swizzle` names; the 8 bit and `is_array` cases only matter for the YZWX test). 0 STD, 1 ALT, 2 STD_REV, 3 ALT_REV.
+    fn mesa_colorswap(nr_channels: usize, swizzle: [u8; 4], is_array: bool, do_endian_swap: bool) -> Option<u8> {
+        let has = |chan: usize, swz: u8| swizzle[chan] == swz;
+        const NONE: u8 = 6;
+        let (x, y, z, w) = (0u8, 1u8, 2u8, 3u8);
+        match nr_channels {
+            1 => {
+                if has(0, x) { return Some(0) } // X___
+                if has(3, x) { return Some(3) } // ___X
+            }
+            2 => {
+                if (has(0, x) && has(1, y)) || (has(0, x) && has(1, NONE)) || (has(0, NONE) && has(1, y)) { return Some(0) } // XY__
+                if (has(0, y) && has(1, x)) || (has(0, y) && has(1, NONE)) || (has(0, NONE) && has(1, x)) { return Some(if do_endian_swap { 0 } else { 2 }) } // YX__
+                if has(0, x) && has(3, y) { return Some(1) } // X__Y
+                if has(0, y) && has(3, x) { return Some(3) } // Y__X
+            }
+            3 => {
+                if has(0, x) { return Some(if do_endian_swap { 2 } else { 0 }) }
+                if has(0, z) { return Some(2) } // ZYX
+            }
+            4 => {
+                if has(1, y) && has(2, z) { return Some(0) } // XYZW
+                if has(1, z) && has(2, y) { return Some(2) } // WZYX
+                if has(1, y) && has(2, x) { return Some(1) } // ZYXW
+                if has(1, z) && has(2, w) { return Some(if is_array { 3 } else if do_endian_swap { 1 } else { 3 }) } // YZWX
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// covcb2t2r step 1: `mrt_swz`, the order of each COMP_SWAP by channel count, is the order Mesa's function returns that swap for. For every
+    /// (channel count, swap) the table gives, the swizzle of its channel list makes the Mesa function return that swap (so the list is the
+    /// layout Mesa's swap names); for every channel assignment of every width, the swap Mesa returns is one the table has (the orders it
+    /// has no list for, one channel ALT and STD_REV, three channels ALT and ALT_REV, are ones Mesa never returns).
+    #[test]
+    fn the_channel_order_of_each_swap_is_the_one_mesa_names() {
+        for channels in 1..=4usize {
+            for swap in 0..4u8 {
+                let Some(swz) = mrt_swz(channels as u8, swap) else { continue };
+                // The channel list least significant first: channel j stores component `mrt_swz_source(swz, j)`.
+                let mut swizzle = [4u8; 4];
+                for j in 0..channels {
+                    swizzle[mrt_swz_source(swz, j)] = j as u8;
+                }
+                assert_eq!(mesa_colorswap(channels, swizzle, false, false), Some(swap), "{channels} channels, swap {swap}, list {:?}", (0..channels).map(|j| mrt_swz_source(swz, j)).collect::<Vec<_>>());
+            }
+        }
+        // Every assignment of components to channels: whatever swap Mesa returns has an order in the table.
+        fn assignments(n: usize, used: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if used.len() == n {
+                out.push(used.clone());
+                return;
+            }
+            for c in 0..4 {
+                if !used.contains(&c) {
+                    used.push(c);
+                    assignments(n, used, out);
+                    used.pop();
+                }
+            }
+        }
+        for channels in 1..=4usize {
+            let mut all = Vec::new();
+            assignments(channels, &mut Vec::new(), &mut all);
+            for list in all {
+                let mut swizzle = [4u8; 4];
+                for (j, &comp) in list.iter().enumerate() {
+                    swizzle[comp] = j as u8;
+                }
+                for array in [false, true] {
+                    for endian in [false, true] {
+                        if let Some(swap) = mesa_colorswap(channels, swizzle, array, endian) {
+                            assert!(mrt_swz(channels as u8, swap).is_some(), "{channels} channels {list:?} gives swap {swap}");
+                        }
+                    }
+                }
+            }
+        }
+        // The orders no source names.
+        assert_eq!([mrt_swz(1, 1), mrt_swz(1, 2), mrt_swz(3, 1), mrt_swz(3, 3)], [None; 4]);
+    }
+
+    /// The constituents (ids) of every four-component float `OpCompositeConstruct` of the function of a pixel stage that exports its four
+    /// channels from v0 to v3 to slot 0, under `mrt`.
+    fn colour_constituents(mrt: [MrtSpec; 8]) -> Vec<Vec<u32>> {
+        let words = [0xF800_000Fu32, 0x0302_0100, 0xBF81_0000];
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = ps_spec(&[]);
+        spec.mrt = mrt;
+        let out = translate(&code, &plan, &spec).unwrap();
+        let mut loader = rspirv::dr::Loader::new();
+        rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+        let m = loader.module();
+        let mut found = Vec::new();
+        for f in &m.functions {
+            for b in &f.blocks {
+                for i in &b.instructions {
+                    if i.class.opcode == spirv::Op::CompositeConstruct && i.operands.len() == 4 {
+                        found.push(i.operands.iter().filter_map(|o| match o { rspirv::dr::Operand::IdRef(x) => Some(*x), _ => None }).collect());
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// covcb2t2r: a form with a channel order (`MrtSpec::swz`) writes the colour output's channel `j` from the exported component the order
+    /// names, for every order of every channel count; the stored form (swz 0) is the form it always was, byte for byte, and its key
+    /// and text are what they were.
+    #[test]
+    fn a_form_with_a_channel_order_permutes_its_output_channels() {
+        let typed = MrtSpec { export_format: 4, class: 0, swz: 0 };
+        let mut mrt = [MrtSpec::default(); 8];
+        mrt[0] = typed;
+        let plain = colour_constituents(mrt);
+        let ids = plain.iter().find(|c| c.len() == 4 && c.iter().collect::<std::collections::HashSet<_>>().len() == 4).expect("the export's four components").clone();
+        for channels in 1..=4u8 {
+            for swap in 0..4u8 {
+                let Some(swz) = mrt_swz(channels, swap) else { continue };
+                mrt[0].swz = swz;
+                let got = colour_constituents(mrt);
+                if swz == 0 {
+                    assert_eq!(got, plain, "identity {channels} {swap}");
+                    continue;
+                }
+                let want: Vec<u32> = (0..4).map(|j| ids[mrt_swz_source(swz, j)]).collect();
+                assert!(got.contains(&want), "channels {channels} swap {swap}: want {want:?} in {got:?}");
+            }
+        }
+        // The default's hash and text carry no trace of the field; a set field changes both.
+        use std::hash::{Hash, Hasher};
+        let h = |m: &MrtSpec| {
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            m.hash(&mut s);
+            s.finish()
+        };
+        let mut s = std::collections::hash_map::DefaultHasher::new();
+        (4u8, 0u8).hash(&mut s);
+        assert_eq!(h(&typed), s.finish());
+        assert_ne!(h(&MrtSpec { swz: 1, ..typed }), h(&typed));
+    }
+
     /// A form typed by the draw (each untyped slot has one class: `MrtSpec::class` 0, 1 or 2) has one output at each slot's own
     /// Location, whatever the stored form's classes were; the dual-source form has Location 0 at Index 0 and Index 1 and no
     /// output for a later slot, and still reports every exported slot in `mrt_mask`.
     #[test]
     fn a_form_typed_by_the_draw_and_the_dual_source_form_declare_their_outputs() {
-        let typed = |class| MrtSpec { export_format: 1, class };
+        let typed = |class| MrtSpec { export_format: 1, class, swz: 0 };
         let none = MrtSpec::default();
         let mut mrt = [none; 8];
         mrt[0] = typed(1);
@@ -11274,7 +11485,7 @@ mod tests {
         assert_eq!(colour_outputs(mrt).0, vec![(0, 0, "f"), (1, 0, "i"), (2, 0, "u"), (3, 0, "u"), (4, 0, "f")]);
         // Dual source: slot 0 typed by the draw, slot 1 the second source.
         mrt[0] = typed(0);
-        mrt[1] = MrtSpec { export_format: 4, class: MRT_SRC1 };
+        mrt[1] = MrtSpec { export_format: 4, class: MRT_SRC1, swz: 0 };
         assert!(mrt_dual(&mrt) && !mrt_multi(&mrt[1]));
         assert_eq!(mrt_locations(&mrt, 0b111), [0, 0, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
         assert_eq!(mrt_location_count(&mrt, 0b111), 1);

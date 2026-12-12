@@ -3118,7 +3118,7 @@ fn ps_spec(addr: u64, rsrc2: u32, ctx: &dyn Fn(u32) -> u32) -> Spec {
             5 => 1,
             _ => 0,
         };
-        *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class };
+        *slot = MrtSpec { export_format: ((col >> (4 * m)) & 0xF) as u8, class, swz: 0 };
     }
     // A batched draw's pixel stage takes its SGPR data offset at the
     // `BATCH_VARYING` location: not batched when one of its own inputs is

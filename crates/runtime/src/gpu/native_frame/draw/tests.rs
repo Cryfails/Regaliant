@@ -2815,7 +2815,7 @@ fn depthslice_view_refusals_keep_the_binds_format_precedence() {
     let sel = |r: &Regs| ColorSelect::of(r, 1);
     let mut color = regs_with(0x10d0980000);
     let info = targets::ctx(&color, 0x28C70);
-    set(&mut color, 0x28C70, info | 1);
+    set(&mut color, 0x28C70, info | 3);
     set(&mut color, 0x28C6C, 1 << 26);
     assert_eq!(targets::decode(&color, sel(&color)), Err(TARGET_ENDIAN));
     for zfmt in [0, 1] {

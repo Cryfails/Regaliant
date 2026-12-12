@@ -603,7 +603,7 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         // core's LOD-statistics binding is not admitted: `lod_lean` stays off.)
         spec.lod_lean = false;
         // The one form: the export formats of the stage's record, each slot's class the program's own (`mrt_export_classes`).
-        spec.mrt = std::array::from_fn(|slot| MrtSpec { export_format: ((inputs.export_formats >> (4 * slot)) & 0xf) as u8, class: 0 });
+        spec.mrt = std::array::from_fn(|slot| MrtSpec { export_format: ((inputs.export_formats >> (4 * slot)) & 0xf) as u8, class: 0, swz: 0 });
         crate::gpu::native_frame::stagedecode::one_form_mrt(&mut spec.mrt, &code);
         stage.spec = spec.to_words();
     }
@@ -1663,7 +1663,7 @@ mod tests {
         spec.wave64 = false;
         spec.early_tests = control & (1 << 12) != 0;
         spec.early_ok = early_ok;
-        spec.mrt[0] = MrtSpec { export_format: exports as u8 & 0xf, class };
+        spec.mrt[0] = MrtSpec { export_format: exports as u8 & 0xf, class, swz: 0 };
         ps.spec = spec.to_words();
         let translate = |p: &super::super::StageRecord| {
             crate::gpu::shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec().unwrap()).unwrap()
@@ -2181,7 +2181,7 @@ mod tests {
         // the number type and the stage writes every class (`MRT_SPLIT`); the record's class (CB_COLOR0_INFO) and its origin
         // make no difference to the canonical spec.
         let code = || vec![0xf800080f, 0, 0xbf810000];
-        let one = MrtSpec { export_format: 1, class: rdna::translate::MRT_SPLIT };
+        let one = MrtSpec { export_format: 1, class: rdna::translate::MRT_SPLIT, swz: 0 };
         for (class, tag) in [(2u8, "unformed:saved_frame"), (0, "unformed:saved_frame"), (1, "unformed:saved_frame"), (2, "unformed:registered_bytes")] {
             let (_, program) = import_fixture(&root.0, captured_ps(code(), 0, 1, true, class), tag);
             assert_eq!(program.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], one);
@@ -2190,7 +2190,7 @@ mod tests {
         }
         // Formats that name their type ignore the record's class.
         let (_, typed) = import_fixture(&root.0, captured_ps(vec![0xf8000c0f, 0, 0xbf810000], 0, 7, true, 0), "unformed:saved_frame");
-        assert_eq!(typed.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 7, class: 2 });
+        assert_eq!(typed.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 7, class: 2, swz: 0 });
     }
 
     #[test]
@@ -2242,7 +2242,7 @@ mod tests {
         assert!(modes.contains(&ExecutionMode::DepthReplacing) && !modes.contains(&ExecutionMode::EarlyFragmentTests), "no game bit: no early tests with a depth export");
 
         let (_, raw) = import_fixture(&root.0, captured_ps(vec![0xf800080f, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
-        assert_eq!(raw.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 9, class: rdna::translate::MRT_SPLIT });
+        assert_eq!(raw.ps.as_ref().unwrap().key_spec().unwrap().mrt[0], MrtSpec { export_format: 9, class: rdna::translate::MRT_SPLIT, swz: 0 });
         assert!(Sources::check(&raw).is_ok());
         let (_, null) = import_fixture(&root.0, captured_ps(vec![0xf8000890, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
         let source = Sources::check(&null).unwrap().sources.unwrap();

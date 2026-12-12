@@ -3383,6 +3383,7 @@
 1	native_frame/images.rs	<module>	name	IMAGE_DEPTH_CLEAR_QUEUE="image_depth_clear_queue"
 1	native_frame/images.rs	<module>	name	IMAGE_DEPTH_LOCATIONS="image_depth_sample_locations_unsupported"
 1	native_frame/images.rs	<module>	name	IMAGE_FORMAT_USAGE="image_format_usage_not_offered"
+1	native_frame/images.rs	<module>	name	TARGET_VOLUME_UNOFFERED="target_volume_unoffered"
 1	native_frame/images.rs	<module>	name	IMAGE_GPU_DETILE_UNAVAILABLE="image_gpu_detile_unavailable"
 1	native_frame/images.rs	<module>	name	IMAGE_GPU_WRITTEN_NONRESIDENT="image_gpu_written_nonresident"
 1	native_frame/images.rs	<module>	name	IMAGE_GPU_WRITTEN_RANGE="image_gpu_written_range"
@@ -3431,6 +3432,7 @@
 1	native_frame/images.rs	<module>	name	PRT_PAGE_POOL_FULL="prt_page_pool_full"
 1	native_frame/images.rs	<module>	name	PRT_REPLAY_MAP_CHANGE="prt_replay_map_change"
 1	native_frame/images.rs	<module>	name	PRT_SPARSE_FORMAT_UNSUPPORTED="prt_sparse_format_unsupported"
+1	native_frame/images.rs	<module>	name	PRT_VOLUME_TARGET_DENSE="prt_volume_target_dense"
 1	native_frame/images.rs	<module>	name	PRT_SPARSE_NO_QUEUE="prt_sparse_no_queue"
 1	native_frame/images.rs	<module>	name	PRT_SPARSE_SINGLE_MIPTAIL="prt_sparse_single_miptail"
 1	native_frame/images.rs	<module>	name	PRT_SPARSE_UNSUPPORTED="prt_sparse_unsupported"
@@ -5981,6 +5983,7 @@
 1	native_frame/targets.rs	<module>	name	TARGET_PARTIALLY_RESIDENT="target_partially_resident"
 1	native_frame/targets.rs	<module>	name	TARGET_PITCH_SLICE_UNMODELED="target_pitch_slice_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_RESOURCE_TYPE_UNMODELED="target_resource_type_unmodeled"
+1	native_frame/targets.rs	<module>	name	TARGET_VOLUME_MSAA_UNMODELED="target_volume_msaa_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_SIZE="target_size"
 1	native_frame/targets.rs	<module>	name	VRS_UNSUPPORTED="vrs_unsupported"
 1	native_frame/targets.rs	color_slot	propagation	.map_err(|_|refusal::COLOR_FORMAT_UNMAPPED)?
@@ -6034,11 +6037,12 @@
 1	native_frame/targets.rs	ps_draw_of	return	ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)
 1	native_frame/targets.rs	resolve	return	Err(refusal::PS_OVERLAP_ORDER_UNOFFERED)
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::SX_BLEND_OPT_UNMODELED)?
-1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_LINEAR_GENERAL_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_NBC_TILING_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_PITCH_SLICE_UNMODELED)?
+1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_VOLUME_MSAA_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::VRS_UNSUPPORTED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	(attrib,log2){refuse(name)?
+1	native_frame/targets.rs	slot_fields_into	propagation	(info,view,attrib,a2,a3,0){refuse(name)?
 1	native_frame/targets.rs	slot_fields_into	propagation	12)&7){refuse(name)?
 1	native_frame/targets.rs	slot_fields_into	propagation	==3{refuse(refusal::TARGET_RESOURCE_TYPE_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	>=2{refuse(refusal::TARGET_BLEND_OPT_FORCED)?

@@ -758,7 +758,7 @@ pub(super) fn mrt_unfit(export_formats: u32, f: &Facts) -> MrtClasses {
 /// The one form's classes fitted to `limit` fragment output Locations (`rdna::translate::mrt_fit`).
 pub(super) fn mrt_fitted(export_formats: u32, f: &Facts, limit: u32) -> MrtClasses {
     let class = mrt_unfit(export_formats, f);
-    let mut mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+    let mut mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n], swz: 0 });
     rdna::translate::mrt_fit(&mut mrt, u32::from(f.exports), limit);
     std::array::from_fn(|n| mrt[n].class)
 }
@@ -775,7 +775,7 @@ pub(super) fn output_locations(export_formats: u32, f: &Facts) -> u32 {
 /// `output_locations` for a form fitted to `limit` Locations.
 pub(super) fn output_locations_at(export_formats: u32, f: &Facts, limit: u32) -> u32 {
     let class = mrt_fitted(export_formats, f, limit);
-    let mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+    let mrt: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((export_formats >> (4 * n)) & 0xf) as u8, class: class[n], swz: 0 });
     rdna::translate::mrt_location_count(&mrt, u32::from(f.exports))
 }
 
@@ -1179,7 +1179,7 @@ mod tests {
         // with no multi-class slot is slot n at n.
         let mrt = |formats: u32, exported: u8, classes: [Option<u8>; 8]| {
             let class = mrt_variants(formats, &facts(exported, classes))[0];
-            let spec: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((formats >> (4 * n)) & 0xf) as u8, class: class[n] });
+            let spec: [rdna::translate::MrtSpec; 8] = std::array::from_fn(|n| rdna::translate::MrtSpec { export_format: ((formats >> (4 * n)) & 0xf) as u8, class: class[n], swz: 0 });
             (rdna::translate::mrt_locations(&spec, u32::from(exported)), rdna::translate::mrt_location_count(&spec, u32::from(exported)))
         };
         let mut c = [None; 8];

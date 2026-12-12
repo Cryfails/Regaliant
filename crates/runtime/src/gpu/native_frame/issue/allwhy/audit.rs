@@ -307,6 +307,7 @@ const TARGET_GUARDS: &[(&str, &str, &str)] = &[
     ("images/target_spec.rs", "depth_target_view_checked", "\"DB_Z_INFO.MAXMIP\""),
     ("images/target_spec.rs", "depth_target_view_checked", "\"DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START\""),
     ("images/target_spec.rs", "format", "\"format selection\""),
+    ("images/target_spec.rs", "shape", "\"color target form\""),
     // `require_field` forwards its `field` argument to `require` unchanged (c1c77a0b5): the one forwarding call is classified here, and
     // every caller of `require_field` is its own entry above or below, by the field it names.
     ("images/target_spec.rs", "require_field", "field"),

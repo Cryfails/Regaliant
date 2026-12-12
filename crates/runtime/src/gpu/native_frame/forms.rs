@@ -2,13 +2,18 @@
 //! stored form cannot serve gets a second form of the same program, translated and created on its first appearance, in the
 //! background, and kept for the session only (nothing is stored; one form is stored per program).
 //!
-//! Two kinds of draw need one, and both are about the colour outputs of the pixel stage (`rdna::translate::MrtSpec`):
+//! Three kinds of draw need one, all about the colour outputs of the pixel stage (`rdna::translate::MrtSpec`):
 //!
 //! * the stored form of a stage whose untyped colour slots (export formats 1, 2, 3, 9) would take more output Locations than the
 //!   device has dropped the signed (then the unsigned) class of its highest multi-class slots (`rdna::translate::mrt_fit`); a draw
 //!   that binds a target of a dropped class to such a slot is served by the form that writes that slot as the target's class;
 //! * a draw whose blend equation of attachment 0 reads the second source (the blend factors `SRC1_*`) is served by the dual-source
 //!   form: the program's export 0 at Location 0 Index 0 and its export 1 at Location 0 Index 1, and no other colour output.
+//!
+//! * a draw whose colour target stores the components in another order than its format's own (CB_COLORn_INFO.COMP_SWAP with no Vulkan
+//!   format of the same bytes: `format_table::color_plan`, `ColorTarget::swap`) is served by the form whose output channels for that slot
+//!   are permuted by the order (`FormKey::swaps`, `MrtSpec::swz`); an attachment view cannot swizzle (Vulkan requires an identity swizzle
+//!   for a colour attachment view), so the order is in the shader.
 //!
 //! The form comes from the same translator and the same program; only the `Spec`'s colour slots differ
 //! (`stagedecode::second_form_spec`), so its bindings, push constants and SGPR data are the stored program's (checked when the form is
@@ -104,6 +109,9 @@ pub struct FormKey {
     /// The rasterizer-state forms (`covpa2v2`, `rdna::translate::PaForm`): the vertex stage's user clip planes, programmable near plane and position transform, and
     /// the pixel stage's linear interpolation. Default: none.
     pub pa: PaForm,
+    /// Per colour slot: 0 where the stored form's channel order serves, else the order the slot's target stores its components in
+    /// (`format_table::ColorPlan::swz`), so the form permutes that slot's output channels (`rdna::translate::MrtSpec::swz`).
+    pub swz: [u16; 8],
 }
 
 impl FormKey {
@@ -125,6 +133,15 @@ impl FormKey {
             0 => None,
             c => Some(c as u8 - 1),
         }
+    }
+
+    /// `swz` of slots with an order `(slot, swz)`.
+    pub fn pack_swz(orders: impl IntoIterator<Item = (usize, u16)>) -> [u16; 8] {
+        let mut out = [0u16; 8];
+        for (n, z) in orders {
+            out[n] = z;
+        }
+        out
     }
 
     /// `classes` of slots typed `(slot, class)`.
@@ -712,7 +729,7 @@ pub mod probe {
         if mode & 2 != 0 && p.mrt_mask & 3 == 3 && tgt.colors[0].is_some() {
             if let Some(src) = p.form.as_ref() {
                 let typed = if p.mrt_split & 1 != 0 { class_of(0).map_or(0, |c| FormKey::pack([(0, c as u8)])) } else { 0 };
-                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true, out: Default::default(), generated: false, pa: PaForm::default() };
+                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true, out: Default::default(), generated: false, pa: PaForm::default(), swz: [0; 8] };
                 match store.second_form(&FormRequest { key: fk, src, base, vertex: None, stored: None }) {
                     Form::Ready(_) => {
                         BUILT_DUAL.fetch_add(1, Ordering::Relaxed);
@@ -754,7 +771,7 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn key(n: u64) -> FormKey {
-        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false, out: Default::default(), generated: false, pa: PaForm::default() }
+        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false, out: Default::default(), generated: false, pa: PaForm::default(), swz: [0; 8] }
     }
 
     pub(crate) fn base() -> Arc<GraphicsProgram> {
@@ -965,6 +982,35 @@ pub(crate) mod tests {
         assert!(matches!(svc.lookup(&none), Form::Refused(refusal::NO_SOURCE)));
     }
 
+    /// covcb2t2r: the slots whose colour target stores the components in another order are in the key (`swz`, a permutation a slot) and the form
+    /// permutes those slots' output channels (`MrtSpec::swz`): the order of each slot, only exported slots, the second source of the dual-source form in
+    /// the order of attachment 0; a key without an order is the form it was.
+    #[test]
+    fn a_colour_target_order_is_in_the_key_and_permutes_the_forms_output() {
+        let typed = MrtSpec { export_format: 4, class: 0, swz: 0 };
+        let src = exporting([typed, typed, typed, MrtSpec::default(), MrtSpec::default(), MrtSpec::default(), MrtSpec::default(), MrtSpec::default()]);
+        let (rgba_rev, alpha_only) = (translate::mrt_swz(4, 2).unwrap(), translate::mrt_swz(1, 3).unwrap());
+        assert_eq!(FormKey::pack_swz([(0, rgba_rev), (3, alpha_only)]), [rgba_rev, 0, 0, alpha_only, 0, 0, 0, 0]);
+        let base = FormKey { classes: 0, ..key(1) };
+        let k = FormKey { swz: FormKey::pack_swz([(0, rgba_rev), (2, alpha_only)]), ..base };
+        let stored = translate_form(&base, &src).unwrap();
+        let (spec, out) = translate_form(&k, &src).unwrap();
+        assert_eq!(spec.mrt.map(|m| m.swz), [rgba_rev, 0, alpha_only, 0, 0, 0, 0, 0]);
+        assert_eq!(stored.0.mrt.map(|m| m.swz), [0; 8]);
+        // The same exports at the same Locations, in another module.
+        assert_eq!((out.mrt_mask, MrtMap::of(&spec.mrt, out.mrt_mask)), (stored.1.mrt_mask, MrtMap::of(&stored.0.mrt, stored.1.mrt_mask)));
+        assert_ne!(out.spirv, stored.1.spirv);
+        // A slot the program does not export has nothing to permute: the key is refused as a slot the code does not allow.
+        let unexported = FormKey { swz: FormKey::pack_swz([(5, rgba_rev)]), ..base };
+        assert_eq!(translate_form(&unexported, &src).err(), Some(super::super::draw::refusal::MRT_CLASS_MISMATCH));
+        // The dual-source form's second source is stored in the order of attachment 0.
+        let dual = FormKey { classes: 0, dual: true, swz: FormKey::pack_swz([(0, rgba_rev)]), ..key(1) };
+        let (spec, _) = translate_form(&dual, &src).unwrap();
+        assert_eq!((spec.mrt[0].swz, spec.mrt[1].swz, spec.mrt[1].class), (rgba_rev, rgba_rev, translate::MRT_SRC1));
+        // A second key per order: two draws of one program on targets of different orders are two forms.
+        assert_ne!(k, FormKey { swz: FormKey::pack_swz([(0, translate::mrt_swz(4, 3).unwrap())]), ..k });
+    }
+
     /// A refused form stays refused by its name, and past the budget a new key is refused `second_form_budget`.
     #[test]
     fn a_refusal_is_kept_and_the_budget_ends_at_1000() {
@@ -988,8 +1034,8 @@ pub(crate) mod tests {
     /// program's exported slots, its outputs at Location 0 Index 0 and 1, and needs slot 1 exported.
     #[test]
     fn a_second_form_is_the_stored_translation_with_the_slots_the_key_names() {
-        let fu = MrtSpec { export_format: 1, class: translate::MRT_FLOAT_UINT };
-        let typed = MrtSpec { export_format: 4, class: 0 };
+        let fu = MrtSpec { export_format: 1, class: translate::MRT_FLOAT_UINT, swz: 0 };
+        let typed = MrtSpec { export_format: 4, class: 0, swz: 0 };
         let mut mrt = [MrtSpec::default(); 8];
         mrt[0] = fu;
         mrt[1] = typed;
@@ -1023,7 +1069,7 @@ pub(crate) mod tests {
         assert_eq!(translate_form(&untyped, &src).err(), Some(super::super::draw::refusal::MRT_CLASS_MISMATCH));
         // A slot 1 whose export format is an integer type cannot be the second source.
         let mut ints = mrt;
-        ints[1] = MrtSpec { export_format: 7, class: 2 };
+        ints[1] = MrtSpec { export_format: 7, class: 2, swz: 0 };
         assert_eq!(translate_form(&dual, &exporting(ints)).err(), Some(super::super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT));
     }
 }

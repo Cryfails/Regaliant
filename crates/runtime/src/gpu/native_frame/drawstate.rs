@@ -75,6 +75,13 @@ pub mod refusal {
     /// as a stored value, in a form no Vulkan equation reproduces (`tables::force_dst_alpha_one`; a logic op beside the bit: no source says
     /// whether the colour block's ROP reads the forced alpha).
     pub const FORCE_DST_ALPHA_UNEXPRESSIBLE: &str = "force_dst_alpha_unexpressible";
+    /// A blend on a colour target whose CB component order puts alpha in another channel than Vulkan's alpha (covcb2t2r: a permuted plain
+    /// format, `ColorTarget::swap`): Vulkan blends the colour equation in channels 0 to 2 and the alpha equation in channel 3, and a factor
+    /// that reads the source or destination alpha reads channel 3, so no fixed-function blend reproduces the CB's.
+    pub const BLEND_SWAP_ALPHA_MOVED: &str = "blend_target_swap_alpha_moved";
+    /// A blend on a permuted colour target (alpha kept in channel 3) whose factor reads the constant colour: the constant's channels would
+    /// have to be permuted too, which the engine does not do (the blend constants are set per draw from the registers).
+    pub const BLEND_SWAP_CONSTANT: &str = "blend_target_swap_constant_color";
     /// A blend factor reads the second colour output (SRC1: the game's blend state with a second source, which the hardware takes
     /// from the pixel stage's export 1 for target 0). Vulkan expresses it only as output Index 1 at the Location of attachment 0
     /// (interfaces.adoc, Fragment Output Interface: "Outputs identified with an Index of one are directed to the second input of the
@@ -1057,6 +1064,23 @@ pub fn forced_dst_alpha_equation(
 /// A slot that takes the draw's logic operation with FORCE_DST_ALPHA_1 set: refused (`refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE`).
 pub fn forced_dst_alpha_logic(attrib: u32) -> Result<(), &'static str> {
     if attrib & FORCE_DST_ALPHA_1 == 0 { Ok(()) } else { Err(refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE) }
+}
+
+/// Whether a blend on a colour target with component order `swz` (`ColorTarget::swz`, 0: none) of a format of `channels` channels is one fixed-function blend reproduces.
+/// The pixel stage's second form writes the target's channel `j` from the component the order names, and Vulkan blends channel `j` with
+/// the equation of channel `j` and the factors of its channel (SRC_COLOR and DST_COLOR, per channel), so the equations hold while alpha
+/// stays in channel 3 (the alpha factors and the alpha equation read it there) and no factor reads the constant colour.
+pub(crate) fn swap_blend(swz: u16, channels: u8, factors: [vk::BlendFactor; 4]) -> Result<(), &'static str> {
+    if swz == 0 {
+        return Ok(());
+    }
+    if channels != 4 || rdna::translate::mrt_swz_source(swz, 3) != 3 {
+        return Err(refusal::BLEND_SWAP_ALPHA_MOVED);
+    }
+    if factors.into_iter().any(|f| matches!(f, vk::BlendFactor::CONSTANT_COLOR | vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR)) {
+        return Err(refusal::BLEND_SWAP_CONSTANT);
+    }
+    Ok(())
 }
 
 /// Whether a blend factor reads the second fragment output (dual-source blending): the translator exports one colour

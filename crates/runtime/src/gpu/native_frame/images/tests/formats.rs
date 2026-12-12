@@ -386,9 +386,16 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
                     0 => base,
                     _ => swapped.iter().find(|e| (e.0, e.1, e.2) == (fmt, ntype, swap)).map(|e| e.3),
                 };
-                assert_eq!(got, want, "CB FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                if want.is_none() && got.is_some() {
+                    // covcb2t2r: an order no Vulkan format has is the plain format of the same bits with the pixel stage's channels permuted
+                    // (`ColorPlan::swz`); the format is the swap 0 one.
+                    assert_eq!(got, base, "CB FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                    assert_ne!(format_table::color_plan(fmt, ntype, swap).unwrap().swz, 0, "CB FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                } else {
+                    assert_eq!(got, want, "CB FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                }
                 if swap == 1 && base.is_some() {
-                    if got.is_some() {
+                    if want.is_some() {
                         alt_mapped += 1;
                     } else {
                         alt_refused += 1;
@@ -598,7 +605,14 @@ fn covcb_color_triple_every_value() {
                 if let (Some(b), Some(l)) = (base, listed.filter(|_| swap == 0)) {
                     assert_eq!(b, l);
                 }
-                assert_eq!(cb_format(fmt, ntype, swap), want, "FORMAT {fmt} ({layout}) NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                let got = cb_format(fmt, ntype, swap);
+                if want.is_none() && got.is_some() {
+                    // covcb2t2r: the plain format of the same bits with a channel permutation (`ColorPlan::swz`).
+                    assert_eq!(got, base, "FORMAT {fmt} ({layout}) NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                    assert_ne!(format_table::color_plan(fmt, ntype, swap).unwrap().swz, 0, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                } else {
+                    assert_eq!(got, want, "FORMAT {fmt} ({layout}) NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+                }
                 mapped += want.is_some() as u32;
             }
         }
@@ -612,7 +626,7 @@ fn covcb_color_triple_every_value() {
     for (fmt, ntype, swap) in [(24u32, 0u32, 0u32), (24, 1, 0), (24, 4, 0), (24, 5, 0), (24, 6, 0), (23, 7, 0), (25, 7, 0), (7, 7, 0), (8, 0, 0), (20, 0, 0), (21, 0, 0), (22, 7, 0), (1, 2, 0), (1, 3, 0), (3, 2, 0), (3, 3, 0),
         // The orders no Vulkan format has (named): 10_10_10_2 (the 2 bit field low) in every order, the other orders of 1_5_5_5, 5_5_5_1 and 5_6_5,
         // 8_8_8_8 STD_REV and ALT_REV, the 1 and 2 channel ALT forms, and the 16 bit packed formats other than UNORM.
-        (17, 0, 2), (17, 0, 3), (18, 0, 0), (18, 0, 1), (16, 0, 1), (16, 0, 3), (10, 0, 2), (10, 0, 3), (1, 0, 1), (1, 0, 2), (1, 0, 3), (3, 0, 1), (3, 0, 2), (3, 0, 3),
+        (17, 0, 2), (17, 0, 3), (18, 0, 0), (18, 0, 1), (16, 0, 1), (16, 0, 3), (1, 0, 1), (1, 0, 2),
         (8, 0, 0), (8, 0, 1), (8, 0, 2), (8, 0, 3), (19, 1, 0), (19, 4, 0), (17, 4, 0), (16, 4, 2), (9, 0, 2), (9, 0, 3)] {
         assert_eq!(cb_format(fmt, ntype, swap), None, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
     }
@@ -691,7 +705,7 @@ fn covcb_slice_max_every_width() {
         let offer = Offer::from_report(report);
         for slice_max in [0u32, 1, 2046, 2047, 2048, 4095, 8190, 8191] {
             let layers = slice_max + 1;
-            let req = crate::gpu::native_frame::images::createinfo::Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false, width: 64, height: 64, depth: 1, levels: 1, layers };
+            let req = crate::gpu::native_frame::images::createinfo::Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false, width: 64, height: 64, depth: 1, levels: 1, layers, target: false };
             assert_eq!(req.extent_fits(&offer, false), layers <= limit, "SLICE_MAX {slice_max} against {limit} layers");
         }
     }

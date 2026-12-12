@@ -1705,7 +1705,7 @@ mod tests {
                     let pixel = draw.ps.as_mut().unwrap();
                     let mut spec = pixel.key_spec().unwrap();
                     spec.early_ok = tune && !(writes.z_write || writes.s_write);
-                    spec.mrt[0] = rdna::translate::MrtSpec { export_format: 4, class };
+                    spec.mrt[0] = rdna::translate::MrtSpec { export_format: 4, class, swz: 0 };
                     pixel.spec = spec.to_words();
                     let tags = format!("k1:000000000000000b:0000000000000016:0:-:0.00000000.00000004.0.0.0:{attachment}:{}",
                         u8::from(spec.early_ok));

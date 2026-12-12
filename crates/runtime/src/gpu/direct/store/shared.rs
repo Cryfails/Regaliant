@@ -752,8 +752,8 @@ mod tests {
         assert_ne!(key(&input), key(&base));
         let flat = with_ps_spec(base.clone(), |spec| spec.ps_inputs = vec![PsInput { param: 3, flat: true, default: None }]);
         assert_ne!(key(&flat), key(&input));
-        let class = with_ps_spec(base.clone(), |spec| spec.mrt[0] = MrtSpec { export_format: 4, class: 1 });
-        let other_class = with_ps_spec(base.clone(), |spec| spec.mrt[0] = MrtSpec { export_format: 4, class: 2 });
+        let class = with_ps_spec(base.clone(), |spec| spec.mrt[0] = MrtSpec { export_format: 4, class: 1, swz: 0 });
+        let other_class = with_ps_spec(base.clone(), |spec| spec.mrt[0] = MrtSpec { export_format: 4, class: 2, swz: 0 });
         assert_ne!(key(&class), key(&base));
         assert_ne!(key(&class), key(&other_class));
         assert_ne!(key(&canon(0x11, &[(0x006, 0x1000), (0x080, 0x2000)])), key(&base));

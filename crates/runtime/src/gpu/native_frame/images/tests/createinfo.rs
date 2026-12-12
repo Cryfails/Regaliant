@@ -25,11 +25,11 @@ fn all_formats() -> Vec<F> {
 }
 
 fn req(format: F, width: u32, height: u32, levels: u32, layers: u32) -> Request {
-    Request { format, volume: false, cube: false, width, height, depth: 1, levels, layers }
+    Request { format, volume: false, cube: false, width, height, depth: 1, levels, layers, target: false }
 }
 
 fn volume(format: F, width: u32, height: u32, depth: u32) -> Request {
-    Request { format, volume: true, cube: false, width, height, depth, levels: 1, layers: 1 }
+    Request { format, volume: true, cube: false, width, height, depth, levels: 1, layers: 1, target: false }
 }
 
 /// No device answer is wanted: a closure that fails the test when asked.

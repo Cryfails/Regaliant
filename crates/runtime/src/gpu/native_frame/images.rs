@@ -2111,7 +2111,13 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must) {
         self.stand.epoch += 1;
-        self.alias_write_extent(base, Some((lo, hi, layers)));
+        // A write that overwrote every texel of the cells it names (a clear, a whole cover) put those cells' bytes in the surface's image: a
+        // partner over them is owed them. A write of part of a cell leaves the rest of its bytes to whoever held them: today's mark.
+        if must == Must::Whole {
+            self.alias_wrote(base, Some((lo, hi, layers)));
+        } else {
+            self.alias_write_extent(base, Some((lo, hi, layers)));
+        }
         // A rectangle names texels of one level, in that level's extent; a surface whose levels have no 2D extent (a volume), or
         // that is not held, proves nothing.
         let must = match must {

@@ -199,7 +199,7 @@ fn owned_parts(range: GuestRange, theirs: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// its swizzle mode) and is not served: no write of the stencil aspect is recorded apart from the depth image's (`WriteLedger` has no planes), so
 /// which bytes of it are newest is not proven (`image_guest_depth_unserved`). Any other depth format (a packed 24-bit depth, a stencil-only
 /// image) has no guest layout of the console's depth formats: None.
-fn guest_plane(e: &Entry) -> Option<(vk::ImageAspectFlags, u32)> {
+pub(super) fn guest_plane(e: &Entry) -> Option<(vk::ImageAspectFlags, u32)> {
     if e.made != Made::Depth && !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
         return format_table::aspect_bytes(e.format, vk::ImageAspectFlags::COLOR).map(|bytes| (vk::ImageAspectFlags::COLOR, bytes));
     }
@@ -214,7 +214,7 @@ fn guest_plane(e: &Entry) -> Option<(vk::ImageAspectFlags, u32)> {
 }
 
 /// The geometry of a surface's layers: (first byte, bytes of a layer, layers).
-fn geometry(e: &Entry) -> Option<(u64, u64, u32)> {
+pub(super) fn geometry(e: &Entry) -> Option<(u64, u64, u32)> {
     let (lo, len) = e.range?;
     Some(match &e.layout {
         Ok(l) if l.slice_size > 0 => (lo, l.slice_size, if e.volume { 1 } else { e.layers.max(1) }),
@@ -233,7 +233,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if self.contents.ledger.log_on {
             self.contents.ledger.log_removal(base, format!("surf_insert: image {:?} {}x{} pending {:?} created_holes {} incomplete {} native_made {} prior_shape_wrote {}", e.format, e.width, e.height, e.pending, e.created_holes, e.incomplete, e.native_made, e.prior_shape_wrote));
         }
-        self.active.surfaces.insert(base, e)
+        let image = e.image;
+        let old = self.active.surfaces.insert(base, e);
+        // Another image holds the bytes the surfaces over this one were left by its writes now: they keep today's mark.
+        if old.as_ref().is_some_and(|o| o.image != image) {
+            self.alias_source_left(base);
+        }
+        old
     }
 
     /// `HashMap::remove` of a surface, noted for the registry's index.
@@ -242,7 +248,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if self.contents.ledger.log_on && self.active.surfaces.contains_key(base) {
             self.contents.ledger.log_removal(*base, "surf_remove: the image leaves the store (park, retire or take)".to_string());
         }
-        self.active.surfaces.remove(base)
+        let old = self.active.surfaces.remove(base);
+        if old.is_some() {
+            self.alias_source_left(*base);
+        }
+        old
     }
 
     /// The index of the surfaces' guest ranges, built again when a surface came, went or grew.
@@ -731,6 +741,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // wrote over is one part). Ordered writes only: `layer_verdict` refused the layer otherwise.
                 let stamp = self.layer_stamp(*base, e, l);
                 let theirs = if io.arena.gpu_written_none_newer(range, stamp) { Vec::new() } else { io.arena.gpu_written_newer_pieces(range, stamp).ok_or(name::IMAGE_TWO_HOMES)? };
+                // The bytes another surface's write left over this image's (`images/alias/handoff.rs`) are that surface's image's: it writes
+                // them back, this image's own older copy never does, so no byte has two images writing it in an unproven order.
+                let theirs = self.alias_spans_into(*base, range, theirs);
                 let mine = owned_parts(range, &theirs);
                 if mine.is_empty() {
                     continue;

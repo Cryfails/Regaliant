@@ -302,6 +302,9 @@ pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut E
     apply_alias_pending(&mut Evaluation::<Off>::off(), e)
 }
 
+#[path = "alias/handoff.rs"]
+mod handoff;
+
 #[cfg(test)]
 #[path = "alias/fiximgc_witnesses.rs"]
 pub(crate) mod fiximgc_witnesses;
@@ -376,6 +379,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// of a stencil plane's write, of a write that names no level and of any surface whose layout does not give its
     /// bytes is unknown: the whole partner image, as before. Cost: see the module text.
     pub(in crate::gpu::native_frame::images) fn alias_write_extent(&mut self, base: u64, extent: Extent) {
+        self.alias_write(base, extent, false);
+    }
+
+    /// A write of the surface at `base` that was recorded (a draw, clear, copy or dispatch that ran): the bytes it reached are in the
+    /// surface's image, so a partner over them is owed them (`alias_handoff`, `images/alias/handoff.rs`) where the PC way gives them, and
+    /// keeps today's mark where it does not. Cost: see the module text; per partner of a distinct write a few comparisons and one
+    /// record insert.
+    pub(in crate::gpu::native_frame::images) fn alias_wrote(&mut self, base: u64, extent: Extent) {
+        self.alias_write(base, extent, true);
+    }
+
+    fn alias_write(&mut self, base: u64, extent: Extent, ran: bool) {
         let canon = self.canon(base);
         let extent = if canon == base { extent } else { None };
         let key = (canon, extent);
@@ -385,7 +400,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if std::mem::replace(&mut self.aliases.alias_last, key) == key && self.contents.ledger.homes.is_repeat(key) {
             return;
         }
-        let Some(spans) = self.put_homes(canon, extent, canon != base) else {
+        let Some((spans, exact)) = self.put_homes(canon, extent, canon != base) else {
             // The surface's layout gives no bytes: the write reached bytes nobody can place (COVERAGE mem-0014).
             self.contents.ledger.homes.set_last(key);
             self.unplaced_write(canon);
@@ -394,6 +409,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.contents.ledger.homes.set_last(key);
         self.shadow_parked_by(canon, &spans);
         let Some(partners) = self.aliases.overlap.get(&canon).cloned() else { return };
+        // The bytes the write reached, cell by cell, when the extent names them (a handoff gives a partner these and no others).
+        let exact = (ran && exact && canon == base).then(|| spans.clone());
         let reach = self.active.surfaces.get(&canon).map_or(Reach::Unknown, |e| {
             if e.depth_layout.is_some() {
                 Reach::Spans(spans)
@@ -401,7 +418,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 e.reach(extent)
             }
         });
+        // A write of this surface that reaches bytes it is owed (the refill before the write did not run): those cells keep today's mark.
+        if self.refills.refill.stale.get(&canon).is_some_and(|r| !r.alias.is_empty()) {
+            self.alias_own_debt(canon, &reach);
+        }
         for b in partners {
+            if let Some(spans) = &exact && self.alias_handoff(canon, b, spans) {
+                continue;
+            }
             let Some(p) = self.active.surfaces.get(&b) else { continue };
             let marks = match &reach {
                 Reach::Unknown => Marks::Whole,
@@ -484,9 +508,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// whole range as one piece. None: the surface's layout gives no bytes (no range or layer stride), so the write has no span to
     /// put (`unplaced_write`). Returns the spans put (sorted, may touch). Cost: one map cut and insert per cell, one per write of a
     /// surface not written just before.
-    fn put_homes(&mut self, canon: u64, extent: Extent, plane: bool) -> Option<Spans> {
+    fn put_homes(&mut self, canon: u64, extent: Extent, plane: bool) -> Option<(Spans, bool)> {
         let stamp = crate::gpu::native_frame::images::issue::arena::write_stamp();
-        let Some(e) = self.active.surfaces.get(&canon) else { return Some(Vec::new()) };
+        let Some(e) = self.active.surfaces.get(&canon) else { return Some((Vec::new(), false)) };
+        // Whether the spans are the bytes of the cells the extent names, one span per cell.
+        let mut exact = false;
         let (Some((lo, len)), Some(slice)) = (e.range, e.slice) else { return None };
         let whole = |h: &mut WriteHomes, a: u64, b: u64| h.put(a, b, Home::Surface { base: canon }, stamp);
         let mut spans: Spans = Vec::new();
@@ -494,11 +520,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Some((l0, l1, (first, count))) if slice > 0 && l1.max(l0) < e.levels && first.saturating_add(count.max(1)) <= e.layers => {
                 let (l1, last) = (l1.max(l0), first + count.max(1));
                 if ((l1 - l0 + 1) as usize).saturating_mul((last - first) as usize) <= CELL_LIMIT {
+                    exact = true;
                     for y in first..last {
                         for l in l0..=l1 {
                             if let Some((a, b)) = e.cell_span(l, y) {
                                 self.contents.ledger.homes.put(a, b, Home::Cell { base: canon, level: l, layer: y }, stamp);
                                 spans.push((a, b));
+                            } else {
+                                exact = false;
                             }
                         }
                     }
@@ -517,7 +546,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 spans.push((a, b));
             }
         }
-        Some(spans)
+        Some((spans, exact))
     }
 
     /// A recorded buffer, CP, DMA or fill write of `r`: the arena is the newest home of those bytes. The hook is

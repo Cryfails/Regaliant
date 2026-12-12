@@ -2159,7 +2159,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if all {
             e.pending = super::planes::pending_after_meta_clear(&e.pending, &[name::TARGET_DCC, name::TEXTURE_DCC], true);
         }
-        self.alias_write_extent(base, Some((0, 0, clear.layers)));
+        self.alias_wrote(base, Some((0, 0, clear.layers)));
         self.after_meta_clear(base, Some(if all { (0, 0) } else { clear.layers }));
         self.contents.ledger.color_producer(base, (0, 0), clear.layers, ColorStore::Dcc { end: end.cloned(), index: clear.fill.index });
         self.refill_cleared(base, 0, 0, clear.layers);

@@ -3572,7 +3572,9 @@ mod tests {
                 let got = decode(&r, all_sel(&r));
                 if want.is_ok() {
                     checked += 1;
-                    assert_eq!(got, if refused && binner < 2 { Err(refusal::DFSM_PUNCHOUT_FORCED) } else { want }, "shader {shader:#x} mask {mask:#x} mode {mode} binning mode {binner}");
+                    // With CB_SHADER_MASK 0 the draw has no colour target and no depth result: its pixel stage is not invoked, so there is nothing to cull
+                    // and the decode has no punch-out refusal to give (the pure rule below still names the program as not allowed).
+                    assert_eq!(got, if refused && binner < 2 && mask != 0 { Err(refusal::DFSM_PUNCHOUT_FORCED) } else { want }, "shader {shader:#x} mask {mask:#x} mode {mode} binning mode {binner}");
                 }
                 assert_eq!(depth_block::dfsm_punchout_forced(mode, binner, depth_block::ps_allows_punchout(mask, shader)), refused && binner < 2, "pure rule: shader {shader:#x} mask {mask:#x} mode {mode} binning {binner}");
             }

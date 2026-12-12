@@ -43,8 +43,9 @@ fn assert_store<D: ImageDiagnostics>(
     // The image store's initial values come from the flat constructor at 787a7196.
     let NativeImages {
         active, texture_decode, sampler_cache, srgb_views, depth_bindings, contents, aliases,
-        retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand,
+        retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand, device,
     } = &mut store;
+    assert!(device.get().is_none(), "a new store owns no device object");
     let create::ActiveImages { store_only_maker, surfaces, placer, cube_limits, create_offer } = active;
     assert!(create_offer.is_none());
     assert!(!*store_only_maker);

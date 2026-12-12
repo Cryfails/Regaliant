@@ -777,7 +777,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let msaa = layout.msaa.as_deref().map(|ms| (ms.frags, msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2), ms_views[base], ms.elem_log2));
             copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, merged, msaa, layers });
         }
-        let c = ctx();
+        let c = self.device();
         let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
             crate::warn!("native images: guest sync staging {staged} bytes: {e}");
             name::IMAGE_UPLOAD
@@ -1992,6 +1992,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_synced_image_equals_tile_mip_on_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use crate::gpu::native_frame::issue::barrier::VkRecorder;
         use crate::gpu::native_frame::savefmt::SavedTexels;
         crate::gpu::vk::init().unwrap();

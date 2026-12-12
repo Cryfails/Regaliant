@@ -383,7 +383,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             };
             let image = e.image;
             let image_aspects = e.aspect;
-            let c = ctx();
+            let c = self.device();
             let size = upload.bytes.len();
             let (buffer, memory, ptr) = c.host_buffer(size as u64, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|err| {
                 crate::warn!("native images: sparse remap staging {size} bytes: {err}");

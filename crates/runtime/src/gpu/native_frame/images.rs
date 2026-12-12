@@ -820,6 +820,10 @@ pub(super) struct NativeImages<D: ImageDiagnostics = NoDiag> {
     srgb_views: srgbpair::ViewFamily,
     refills: refill::RefillState,
     frame_census: diagnostics::FrameCensus,
+    /// The process device, set by the first store method that makes or hands out a device object (`device`). A store that never made one
+    /// (the pure tests' stores hold made-up handles that no device made) has none: its drop, its reaper and its flip's reap never reach
+    /// the process device, which another test may be using. Vulkan, vkDestroyImage: the image "must be a valid VkImage handle".
+    device: std::sync::OnceLock<&'static crate::gpu::vk::Ctx>,
 }
 
 /// Surfaces a live engine retired, freed, and holds waiting for their queues (the `NFRAME LIVE` row).
@@ -1092,6 +1096,21 @@ impl NativeImages {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// The process device, for a store method that makes or hands out a device object: the store remembers that it owns some from now on
+    /// (`owned_device`). Cost: one atomic load after the first call; nothing per draw or dispatch.
+    #[inline]
+    pub(super) fn device(&self) -> &'static crate::gpu::vk::Ctx {
+        self.device.get_or_init(ctx)
+    }
+
+    /// The device if this store ever made a device object, else None: what a destroy, a reap or a drop may touch.
+    #[inline]
+    pub(super) fn owned_device(&self) -> Option<&'static crate::gpu::vk::Ctx> {
+        self.device.get().copied()
+    }
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// `ImageStore::mark_written_cover`; `handoff` false is the write that only unproves its partners (a test of that rule).
     pub(super) fn mark_written_cover_with(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must, handoff: bool) {
         self.stand.epoch += 1;
@@ -1304,14 +1323,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Frees the staging buffers of uploads whose submit has completed.
     pub fn release_staging(&mut self) {
-        let c = ctx();
+        let device = self.owned_device();
         let (mut bytes, mut n) = (0, 0);
         for s in self.transfers.staging.drain(..) {
             bytes += s.bytes;
             n += 1;
-            unsafe {
-                c.device.destroy_buffer(s.buffer, None);
-                c.device.free_memory(s.memory, None);
+            // A buffer held by a store that made no device object is a made-up handle: nothing to destroy.
+            if let Some(c) = device {
+                unsafe {
+                    c.device.destroy_buffer(s.buffer, None);
+                    c.device.free_memory(s.memory, None);
+                }
             }
         }
         self.transfers.staging_bytes = 0;
@@ -1331,7 +1353,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// held until the frame's end made a frame of many copies as large as all of them together. A larger one replaces it and the
     /// old one goes with the other buffers held until a submit has completed.
     fn scratch_for(&mut self, io: &mut Io<'_>, bytes: u64) -> Result<vk::Buffer, String> {
-        let c = ctx();
+        let c = self.device();
         if let Some((buffer, _, size)) = self.transfers.scratch {
             if size >= bytes {
                 // Vulkan spec, "Synchronization": a write after a read needs an execution dependency; the earlier copy out of the
@@ -2687,6 +2709,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn attach_sparse(&mut self, host: Option<sparse::host::SharedBinder>, lane: Arc<sparse::feed::SparseLane>, pending: Arc<sparse::host::PendingMaps>) {
+        // A binder works on the process device: the store owns device objects from here on.
+        if host.is_some() {
+            self.device();
+        }
         self.sparse.host = host;
         self.sparse.lane = Some(lane);
         self.sparse.pending = Some(pending);
@@ -2823,6 +2849,7 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
             }
             return;
         }
+        let owned = self.owned_device();
         self.stop_reaper();
         if D::SAVED_REPLAY && let Some(host) = &self.sparse.host
             && let Err(why) = host.lock().submit_pending()
@@ -2832,10 +2859,11 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }
-        // Device objects exist only on a device: a store that holds entries and no device holds handles no device made (a store of the pure
-        // tests), so there is nothing to destroy, and `ctx()` would panic in a destructor.
-        let Some(c) = crate::gpu::vk::try_ctx() else {
-            crate::warn!("native images: dropped holding {} surfaces and no Vulkan device: nothing to destroy", self.active.surfaces.len());
+        // Device objects exist only in a store that made one (`device`): a store that holds entries and made none holds handles no device
+        // made (a store of the pure tests), so there is nothing to destroy, whether or not the process has a device (another test's), and
+        // `ctx()` would panic in a destructor.
+        let Some(c) = owned else {
+            crate::warn!("native images: dropped holding {} surfaces and no device object of its own: nothing to destroy", self.active.surfaces.len());
             return;
         };
         unsafe {

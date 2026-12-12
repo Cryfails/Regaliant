@@ -818,3 +818,49 @@ pub(super) fn d16_copy_round_trips() {
     }
     assert!(ran > 0, "nothing ran on {}", d.name);
 }
+
+/// fixm6dev, research probe (never in the engine's path; `plane_msaa::route` is not changed by it). The one run that kept the stencil copy refused lost
+/// the device after a `vkCmdCopyImage` of an R8_UINT multisample colour image into the stencil aspect of a D32_SFLOAT_S8_UINT image, in a test run beside
+/// other tests (`plane_msaa.rs`, "The stencil copy"). This runs that copy alone, under `DEVICE` and with the device's queues now held one user at a time
+/// (Vulkan, Threading Behavior): colour -> stencil aspect -> a second colour image, at 2, 4 and 8 samples, both layers, every byte compared. It reports
+/// `PROBE-RESULT lost at <step>` and fails when the device is lost, and `PROBE-RESULT clean` after every byte matched. Ignored: run by name with
+/// `--include-ignored`.
+#[test]
+#[ignore = "research probe of the stencil copy: run alone by name"]
+fn fixm6dev_stencil_copy_probe() {
+    let what = "fixm6dev_stencil_copy_probe";
+    let Some(mut d) = dev(what) else { return };
+    if !d.offer.copy {
+        eprintln!("{what} skipped: {} does not enable VK_KHR_maintenance8 (the copy is not offered)", d.name);
+        return;
+    }
+    let errors = gvk::VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut ran = 0;
+    for samples in [2u32, 4, 8] {
+        let Ok(depth) = depth_image(F::D32_SFLOAT_S8_UINT, samples) else {
+            eprintln!("{what}: no {samples}-sample D32S8 image here; skipped");
+            continue;
+        };
+        let (Ok(src), Ok(back)) = (colour_image(F::R8_UINT, samples), colour_image(F::R8_UINT, samples)) else {
+            eprintln!("{what}: no {samples}-sample R8_UINT storage image here; skipped");
+            continue;
+        };
+        let want = pattern(1, samples, false);
+        d.fill(&src, samples, 1, &want);
+        for (step, dir, colour) in [("import copy", Dir::Import, &src), ("export copy", Dir::Export, &back)] {
+            plane_msaa::record_copy(&mut d.rec, dir, DsPlane::Stencil, &depth.side(), &colour.side()).expect("record the stencil copy");
+            if let Err(e) = d.rec.submit_wait() {
+                eprintln!("PROBE-RESULT lost at {step}, {samples} samples, device '{}': {e}", d.name);
+                panic!("the device was lost at the {step} of {samples} samples: {e}");
+            }
+        }
+        let got = d.read(&back, samples, 1);
+        assert_eq!(first_difference(&got, &want, samples, 1), None, "stencil copy {samples} samples");
+        d.ran(what, "copy Stencil R8_UINT", samples);
+        ran += 1;
+    }
+    assert!(ran > 0, "nothing ran on {}", d.name);
+    gvk::ctx().wait_idle();
+    assert_eq!(gvk::VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed), errors, "the validation layer reported an error");
+    eprintln!("PROBE-RESULT clean on device '{}': {ran} sample counts, every byte compared", d.name);
+}

@@ -17,6 +17,7 @@ use rdna::kernels as k;
 #[test]
 #[ignore]
 fn the_args_job_passes_a_record_of_zero_count_or_zero_instances_unchanged_and_names_nothing() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     let _one_stream = super::bindless::one_stream();
     crate::gpu::vk::init().unwrap();
     let written = std::sync::Arc::new(Written::default());

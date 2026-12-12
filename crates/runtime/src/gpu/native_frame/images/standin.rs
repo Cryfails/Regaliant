@@ -291,7 +291,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if at == 0 {
             return false;
         }
-        let c = ctx();
+        let c = self.device();
         let Ok(buffer) = self.scratch_for(io, at) else { return false };
         io.rec.image_use(src.image, src.aspect, Use::TransferSrc);
         io.rec.image_use(dst.image, dst.aspect, Use::TransferDst);

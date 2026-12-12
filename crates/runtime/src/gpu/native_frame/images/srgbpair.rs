@@ -462,7 +462,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn srgb_remake(&mut self, io: &mut Io<'_>, base: u64, twin: vk::Format, usage: vk::ImageUsageFlags) -> Result<(), &'static str> {
         let old = &self.active.surfaces[&base];
         let (old_image, aspect, levels, layers, format, width, height, cube_ok, depth, frame) = (old.image, old.aspect, old.levels, old.layers, old.format, old.width, old.height, old.cube_ok, old.depth, self.contents.frame_no);
-        let c = ctx();
+        let c = self.device();
         // The same create info `create_spec` makes of a one-sample 2D colour image of this shape (`createinfo::decide`), with the twin.
         let spec = createinfo::CreateSpec {
             flags: if cube_ok { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() },

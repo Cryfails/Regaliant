@@ -221,6 +221,7 @@ mod tests {
     #[test]
     #[ignore = "needs the device"]
     fn import_by_protection_off_the_game() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use ash::vk;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,

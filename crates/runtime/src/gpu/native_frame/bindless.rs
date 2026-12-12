@@ -2505,6 +2505,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_texel_view_idle_for_two_epochs_is_given_back_on_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         crate::gpu::vk::init().unwrap();
         let c = ctx();
         let usage = vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER;

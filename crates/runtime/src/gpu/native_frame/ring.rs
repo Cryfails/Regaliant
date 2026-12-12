@@ -1373,6 +1373,7 @@ pub(super) mod tests {
     #[test]
     #[ignore]
     fn ring_on_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         crate::gpu::vk::init().unwrap();
         let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
         let mut r = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();

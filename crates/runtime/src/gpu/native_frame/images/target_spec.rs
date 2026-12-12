@@ -1849,7 +1849,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         }
                         // Vulkan Clear Commands: “the same value is written to all samples”.
                         let value = vk::ClearColorValue { uint32: clear.bits };
-                        unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                        unsafe { self.device().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
                         if D::WHAT_IF && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None)) {
                             self.publish_color_clear(&mut log, &clear, None);
                         }

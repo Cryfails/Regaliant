@@ -90,6 +90,9 @@ static EVICTED: AtomicU64 = AtomicU64::new(0);
 static EVICT_NOTHING_COLD: AtomicU64 = AtomicU64::new(0);
 static BUDGET_UNREPORTED: AtomicU64 = AtomicU64::new(0);
 static REAPER_FREED: AtomicU64 = AtomicU64::new(0);
+/// Images a store handed to the reaper that made no device object of its own (made-up handles in a pure store): their placer books were updated
+/// and nothing was destroyed, because no device made them. Counted, never silent.
+pub(super) static NO_DEVICE_FREED: AtomicU64 = AtomicU64::new(0);
 
 /// (images released for the budget, flips with pressure and nothing cold, flips the budget was unreported, images the reaper freed)
 /// since the process began.
@@ -479,12 +482,37 @@ fn destroy_handles(c: &crate::gpu::vk::Ctx, d: &Dead) {
     }
 }
 
-/// The reaper's free on the real device.
-fn device_free(placer: SharedPlacer) -> FreeFn {
-    Box::new(move |dead, idle| {
-        let c = ctx();
-        free_batch(&placer, &mut super::memplace::CtxDevice(c), &dead, idle, &mut |d| destroy_handles(c, d));
-    })
+/// A store that made no device object (`NativeImages::owned_device` is None): the handles it holds are made up, so no Vulkan call is made for
+/// them; the placer's books are updated as a free would update them.
+struct NoDevice;
+
+impl Device for NoDevice {
+    fn max_allocations(&self) -> u32 {
+        u32::MAX
+    }
+    fn heap_size(&self, _ty: u32) -> u64 {
+        u64::MAX
+    }
+    fn allocate(&mut self, _ty: u32, _size: u64, _dedicated: Option<vk::Image>) -> Result<vk::DeviceMemory, String> {
+        Err("no device".into())
+    }
+    fn free(&mut self, _memory: vk::DeviceMemory) {}
+}
+
+/// Frees `dead` for a store: on its own device when it made device objects (`device` Some: the one the store captured), else the books only.
+fn free_for(placer: &SharedPlacer, device: Option<&'static crate::gpu::vk::Ctx>, dead: &[Dead], idle: Idle) {
+    match device {
+        Some(c) => free_batch(placer, &mut super::memplace::CtxDevice(c), dead, idle, &mut |d| destroy_handles(c, d)),
+        None => {
+            NO_DEVICE_FREED.fetch_add(dead.len() as u64, Ordering::Relaxed);
+            free_batch(placer, &mut NoDevice, dead, idle, &mut |_| {});
+        }
+    }
+}
+
+/// The reaper's free: on the device its store made objects on, if it did.
+fn device_free(placer: SharedPlacer, device: Option<&'static crate::gpu::vk::Ctx>) -> FreeFn {
+    Box::new(move |dead, idle| free_for(&placer, device, &dead, idle))
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -498,7 +526,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The flip's reap: free what is due off this thread, and release cold images when the device is short of memory.
     pub(super) fn reap_evict(&mut self, gate: &dyn super::issue::seam::RetireGate) {
-        match crate::gpu::vk::try_ctx() {
+        // The store's own device, never whatever device the process has: a pure store reads no real budget and frees nothing on it.
+        match self.owned_device() {
             Some(c) => self.reap_with(gate, &CtxReport(c)),
             None => self.reap_with(gate, &NoReport),
         };
@@ -613,7 +642,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn send(&mut self, job: Job) {
         if self.retirement.evict.reaper.is_none() {
-            let free = self.retirement.evict.free_override.take().unwrap_or_else(|| device_free(self.active.placer.clone()));
+            let free = self.retirement.evict.free_override.take().unwrap_or_else(|| device_free(self.active.placer.clone(), self.owned_device()));
             let pending = self.retirement.evict.pending.clone();
             let (tx, rx) = mpsc::channel::<Job>();
             let spawned = std::thread::Builder::new().name("img-reaper".into()).spawn(move || {
@@ -629,7 +658,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Where the thread cannot be made, the frees run in place (a slower flip, never a wrong one).
             self.retirement.evict.reaper = Some(match spawned {
                 Ok(join) => Reaper::Thread { tx, join },
-                Err(_) => Reaper::Inline(device_free(self.active.placer.clone())),
+                Err(_) => Reaper::Inline(device_free(self.active.placer.clone(), self.owned_device())),
             });
         }
         match self.retirement.evict.reaper.as_mut() {
@@ -704,8 +733,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !self.retirement.evict.busy() {
             return;
         }
-        let c = ctx();
-        c.wait_idle();
+        let device = self.owned_device();
+        if let Some(c) = device {
+            c.wait_idle();
+        }
         match self.retirement.evict.reaper.take() {
             Some(Reaper::Thread { tx, join }) => {
                 drop(tx);
@@ -715,7 +746,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let dead: Vec<Dead> = self.retirement.evict.ready.drain(..).collect();
         if !dead.is_empty() {
-            free_batch(&self.active.placer, &mut super::memplace::CtxDevice(c), &dead, Idle::KeepOne, &mut |d| destroy_handles(c, d));
+            free_for(&self.active.placer, device, &dead, Idle::KeepOne);
         }
     }
 }

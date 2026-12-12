@@ -243,6 +243,7 @@ fn a_partial_word_only_varies_bytes_the_consumer_does_not_prove() {
 
 #[test]
 fn device_snapshot_holds_pre_overwrite_words_on_the_existing_fence() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     use crate::gpu::native_frame::issue::{arena::Written, barrier::VkRecorder};
     use ash::vk;
     let _lock = crate::gpu::native_frame::bindless::one_stream();

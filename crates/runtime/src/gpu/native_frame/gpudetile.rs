@@ -285,6 +285,7 @@ mod tests {
     #[test]
     #[ignore]
     fn the_detile_on_the_device_equals_the_cpu() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use super::super::issue::seam::Recorder;
         crate::gpu::vk::init().unwrap();
         let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
@@ -465,6 +466,7 @@ mod tests {
     #[test]
     #[ignore]
     fn the_tile_on_the_device_equals_the_cpu() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use super::super::issue::seam::Recorder;
         crate::gpu::vk::init().unwrap();
         let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
@@ -542,6 +544,7 @@ mod tests {
     #[test]
     #[ignore]
     fn recorders_made_and_dropped_beside_each_other_keep_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use super::super::issue::seam::Recorder;
         crate::gpu::vk::init().unwrap();
         let threads: Vec<_> = (0..6u32)

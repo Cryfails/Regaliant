@@ -633,7 +633,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Every plane's non-resident spans as one sorted list (the planes are disjoint): what `units_of_planes` and the feed's query both see.
         spans.extend(stencil_spans);
         spans.sort_unstable();
-        let c = ctx();
+        let c = self.device();
         // The queue that binds may be in a family of its own (a device whose graphics family lacks `VK_QUEUE_SPARSE_BINDING_BIT`, prtb8queue): then the
         // image is `CONCURRENT` over the families in use and that one (`imagelife::sparse_sharing_families`); otherwise it is made as the dense image is.
         let mut in_use = vec![c.queue_family];
@@ -833,7 +833,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => 0,
         };
         if v == 0 {
-            unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&ctx().device, m.image) };
+            // (A store that made no device object holds a made-up handle: nothing to destroy.)
+            if let Some(c) = self.owned_device() {
+                unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, m.image) };
+            }
         } else {
             self.sparse.discarded.push((m.image, v));
         }
@@ -845,12 +848,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let done = self.sparse.host.as_ref().map_or(u64::MAX, |h| h.lock().bind_done());
-        let c = ctx();
+        let device = self.owned_device();
         self.sparse.discarded.retain(|&(image, v)| {
             if v > done {
                 return true;
             }
-            unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
+            if let Some(c) = device {
+                unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
+            }
             false
         });
     }

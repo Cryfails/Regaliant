@@ -1718,6 +1718,7 @@ fn fixcompb_native_instruction_fixtures() {
 
 #[test]
 fn fixcompb_reported_device_fixtures() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     let mut cases = Cases::default();
     native_sampler_inputs(&mut cases);
     native_recording_inputs(&mut cases);

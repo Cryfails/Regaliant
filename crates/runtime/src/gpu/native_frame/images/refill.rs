@@ -1511,7 +1511,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             (e.image, e.aspect, copy_aspect)
         };
-        let c = ctx();
+        let c = self.device();
         let (mut device_stage, mut bytes) = (None, 0u64);
         if !device.is_empty() {
             let mut at = 0u64;

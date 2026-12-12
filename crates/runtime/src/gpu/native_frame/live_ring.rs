@@ -466,6 +466,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_host_ring_on_the_device() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         crate::gpu::vk::init().unwrap();
         let mut r = HostRing::create(16, 64).unwrap();
         assert_ne!(r.address(), 0);

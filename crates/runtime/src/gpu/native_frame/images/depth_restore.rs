@@ -1377,7 +1377,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let image = w::with_image_evaluation(diagnostics, SEAL_SCRATCH, SEAL_SCRATCH.prerequisite,
             |evaluation| take_uint_image(evaluation, image),
             || take_uint_image(&mut Evaluation::<SealOff>::off(), image))?;
-        let c = ctx();
+        let c = self.device();
         let bytes = self.active.placer.placed_of(&[image])[0].expect("make_image placed scratch").size;
         let moves = &self.depth_bindings.depth_moves;
         let create_view = |vi: vk::ImageViewCreateInfo<'_>| {
@@ -1829,7 +1829,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn restore_device_sources(
         &mut self, rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, sources: Vec<DeviceSource>, bytes: u64,
     ) -> Result<Vec<(u32, vk::ImageAspectFlags)>, &'static str> {
-        let c = ctx();
+        let c = self.device();
         // The graphics route's queue must also be able to run the existing
         // buffer detiler. No CPU reads are used to obtain device-written values.
         let diag = &self.contents.ledger.diagnostics;

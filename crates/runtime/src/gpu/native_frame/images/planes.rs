@@ -766,7 +766,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // One region per level; every layer of the plane, the stencil plane's too (one stencil layer per depth layer).
         let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);
-        let c = ctx();
+        let c = self.device();
         let buffer = self.scratch_for(io, bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
             name::IMAGE_UPLOAD
@@ -811,7 +811,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let (new_image, new_aspect) = (new.image, new.aspect);
         let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);
-        let c = ctx();
+        let c = self.device();
         let buffer = self.scratch_for(io, bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
             name::IMAGE_UPLOAD
@@ -1006,7 +1006,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.surf_insert(base, old);
             return Err(e);
         }
-        let c = ctx();
+        let c = self.device();
         let Some(new) = self.active.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
         let image = new.image;
         let copied = issue::barrier::Subresources { mip: 0, levels: old.levels, layer: 0, layers: old.layers };
@@ -1129,6 +1129,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             metaclear::Found::None => return,
         };
         let head = format!("meta fill #{} {what} {lo:#x}+{size:#x} word {:#010x}: target {:#x} {:?}", f.index, f.word, t.base, t.format);
+        let device = self.device();
         let Some(e) = self.active.surfaces.get_mut(&t.base) else { return };
         match m.kind {
             MetaKind::Dcc { comp_swap, words, shared } => {
@@ -1150,7 +1151,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 };
                 io.rec.image_use(e.image, e.aspect, Use::TransferDst);
                 let cmd = io.rec.cmd();
-                unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+                unsafe { device.device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
                 if D::WHAT_IF && cmd != vk::CommandBuffer::null() {
                     writer_spans::transfer_clear(io.rec, e, range, Some((f.lo, f.hi)));
                 }
@@ -1273,11 +1274,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(in crate::gpu::native_frame::images) fn clear_texture_dcc(&mut self, io: &mut Io<'_>, base: u64, value: vk::ClearColorValue, spec: &TextureSpec) {
+        let device = self.device();
         let e = self.active.surfaces.get_mut(&base).expect("texture DCC clear needs a matching image");
         io.rec.image_use(e.image, e.aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
         let range = full_range(e.aspect, e.levels, e.layers);
-        unsafe { ctx().device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
+        unsafe { device.device.cmd_clear_color_image(cmd, e.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
         if D::WHAT_IF && cmd != vk::CommandBuffer::null() {
             let source = texture_dcc_meta(spec).ok().and_then(|(base, len)| Some((base, base.checked_add(len)?)));
             writer_spans::transfer_clear(io.rec, e, range, source);

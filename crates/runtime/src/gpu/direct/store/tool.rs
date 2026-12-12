@@ -2597,6 +2597,7 @@ mod tests {
 
     #[test]
     fn rebuild_kept_family_on_vulkan() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         // Opt in through lane_test with the capture, B004 reference, fresh output and family.
         let Some(input) = std::env::var_os("DS_C2S_B005_INPUT").map(PathBuf::from) else { return };
         let reference = PathBuf::from(std::env::var_os("DS_C2S_B005_REFERENCE").unwrap());

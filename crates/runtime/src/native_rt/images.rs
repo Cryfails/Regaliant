@@ -108,6 +108,9 @@ pub struct IStats {
     pub lingered: u64,
     pub linger_moved: u64,
     pub linger_skipped: u64,
+    /// Images given up kept until heap indices whose new views wait in another round no longer
+    /// hold their views (`retire_one`).
+    pub linger_held: u64,
     /// Images replaced by a larger one of the same memory (more layers or
     /// levels than the title had shown when they were made).
     pub superseded: u64,
@@ -247,7 +250,10 @@ struct Linger {
     /// The new views to write (binding, index, view) and each index's image then (index,
     /// storage, image): written only if the index still holds that image's view as made.
     writes: Vec<(u32, u32, vk::ImageView)>,
-    owners: Vec<(u32, bool, ImageKey)>,
+    /// Each index's image and the number of heap entries its view takes from it (a storage mip
+    /// chain's `MIP_VIEWS`, else 1: the plain storage indices beside it are others', the review
+    /// of 2026-12-12).
+    owners: Vec<(u32, bool, ImageKey, u32)>,
     at: Option<u64>,
     began: u64,
 }
@@ -2410,6 +2416,7 @@ impl Reg {
             }
         }
         let users = self.view_users.remove(&k).unwrap_or_default();
+        let raw = vk::Handle::as_raw(img.n.image);
         // (Its indices that work the GPU has not finished may read: kept holding its views, and it
         // kept with them, until the GPU is past the flip their new views are made at, `Linger`.
         // An index whose new view waits in a round already, this image's, goes the old way.)
@@ -2458,8 +2465,42 @@ impl Reg {
         if view_census() {
             self.vc.alive.remove(&vk::Handle::as_raw(img.n.image));
         }
+        // (Indices it no longer owns whose heap entry still holds its view, a draw free to use them
+        // as they are: a round of `Linger` begun by a new image of their memory moved their owner
+        // and holds no image, their new views written at its end. Destroyed now, work recorded
+        // before that end would read a destroyed view: it is kept until none is left, the review
+        // of 2026-12-12.)
+        let held: Vec<(u32, bool)> = if self.lingering.is_empty() {
+            Vec::new()
+        } else {
+            let mut h: Vec<(u32, bool)> = Vec::new();
+            for l in &self.lingering {
+                for &(i, st) in &l.all {
+                    if self.slot_img[st as usize].get(i as usize) == Some(&raw) && self.made.is_ok(i, st as u32) && !h.contains(&(i, st)) {
+                        h.push((i, st));
+                    }
+                }
+            }
+            h
+        };
+        if !held.is_empty() {
+            self.stats.linger_held += 1;
+            let n = self.stats.linger_held;
+            if n <= 20 || n.is_power_of_two() {
+                crate::info!("native exec: image {:#x} {}x{}x{} {:?} given up at flip {} kept until {} heap indices whose new views wait in another round no longer hold its view (the first {:?}; {why}; {n} so far)", k.base, k.width, k.height, k.layers, k.format, self.now, held.len(), held.first());
+            }
+        }
         if busy && !slots.is_empty() {
             self.linger_begin(Some((img.n, views)), slots, why);
+            if let Some(l) = self.lingering.last_mut() {
+                for x in held {
+                    if !l.all.contains(&x) {
+                        l.all.push(x);
+                    }
+                }
+            }
+        } else if !held.is_empty() {
+            self.lingering.push(Linger { img: Some((img.n, views)), slots: Vec::new(), all: held, writes: Vec::new(), owners: Vec::new(), at: Some(self.now), began: self.now });
         } else {
             ex.retire_image(img.n, views);
         }
@@ -2483,9 +2524,8 @@ impl Reg {
         let mut dropped = false;
         for l in &mut self.lingering {
             if let Some(p) = l.owners.iter().position(|o| o.0 == i && o.1 == st) {
-                l.owners.remove(p);
+                let n = l.owners.remove(p).3;
                 let binding = if st { HEAP_STORAGE } else { HEAP_SAMPLED };
-                let n = if st { MIP_VIEWS } else { 1 };
                 l.writes.retain(|w| !(w.0 == binding && w.1 >= i && w.1 < i + n));
                 dropped = true;
             }
@@ -2517,8 +2557,9 @@ impl Reg {
                         let owner = self.idx_owner[st as usize].get(i as usize).copied().flatten();
                         match (r, owner) {
                             (Ok(()), Some(o)) if !w.is_empty() => {
+                                let n = w.len() as u32;
                                 writes.extend(w);
-                                owners.push((i, st, o));
+                                owners.push((i, st, o, n));
                             }
                             // (A dummy or no view: its own write went to the heap, made now.)
                             _ => {}
@@ -2532,9 +2573,8 @@ impl Reg {
                 }
                 Some(at) if from > at + 1 => {
                     let l = self.lingering.swap_remove(k);
-                    for &(i, st, o) in &l.owners {
+                    for &(i, st, o, n) in &l.owners {
                         let binding = if st { HEAP_STORAGE } else { HEAP_SAMPLED };
-                        let n = if st { MIP_VIEWS } else { 1 };
                         if self.idx_owner[st as usize].get(i as usize) == Some(&Some(o)) && self.made.is_ok(i, st as u32) {
                             for w in l.writes.iter().filter(|w| w.0 == binding && w.1 >= i && w.1 < i + n) {
                                 ex.heap_put_ordered(w.0, w.1, w.2, vk::Sampler::null());
@@ -2660,9 +2700,6 @@ impl Reg {
         for k in 0..if view.mips { MIP_VIEWS } else { 1 } {
             ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null());
         }
-        if let Some(x) = self.slot_img[storage as usize].get_mut(i as usize) {
-            *x = 0;
-        }
         self.dummy_at.insert((i, storage));
         self.idx_owner_clear(i, storage);
         Ok(())
@@ -2672,6 +2709,10 @@ impl Reg {
     fn idx_owner_clear(&mut self, i: u32, storage: bool) {
         if let Some(o) = self.idx_owner[storage as usize].get_mut(i as usize) {
             *o = None;
+        }
+        // (Nor in the heap: a round of `Linger` keeps no image for it, the review of 2026-12-12.)
+        if let Some(x) = self.slot_img[storage as usize].get_mut(i as usize) {
+            *x = 0;
         }
     }
 

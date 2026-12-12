@@ -376,6 +376,9 @@ impl Progress {
             // crashes, `store::clear_crash_suspects`.)
             ::native::store::clear_crash_suspects();
             crate::log::flush();
+            // (A profile-instrumented build's counters first: the PGO training's preparation is
+            // stopped this way and wrote none, 2026-12-12.)
+            crate::pgo_write();
             // (Ended at once, not through `exit`: its teardown runs the libraries' own with the
             // driver's compiling threads cut off where they stood, which can hang.)
             // SAFETY: ends this process; the pseudo handle needs no close.

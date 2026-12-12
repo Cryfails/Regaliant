@@ -375,10 +375,14 @@ pub(crate) fn note_missing_game_file(path: &str) {
     }
 }
 
-/// How many of the game's files were missing from its folder this session, and the first.
+/// How many of the game's files were missing from its folder this session, and the first. None
+/// counted when the list stays held for 250 ms (the end's message and report ask it: a fault
+/// inside `note_missing_game_file` would wait for itself, the review of 2026-12-12).
 pub fn missing_game_files() -> (u64, Vec<String>) {
-    let g = MISSING_GAME_FILES.lock();
-    (g.0.len() as u64, g.1.clone())
+    match MISSING_GAME_FILES.try_lock_for(std::time::Duration::from_millis(250)) {
+        Some(g) => (g.0.len() as u64, g.1.clone()),
+        None => (0, Vec::new()),
+    }
 }
 
 pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {

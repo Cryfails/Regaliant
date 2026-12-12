@@ -215,8 +215,10 @@ fn heap_refused(size: usize, again: impl Fn() -> *mut u8) -> *mut u8 {
     if HEAP_END.swap(true, SeqCst) {
         wait();
     }
-    // (This thread may hold a lock the end needs, the log's: `fatal_exit`'s watchdog then
-    // tells the player and ends the game.)
+    // (This thread runs the end from here: a refused allocation of its own, the reason's below,
+    // fails at once instead of waiting for itself, the review of 2026-12-12. It may hold a lock
+    // the end needs, the log's: `fatal_exit`'s watchdog then tells the player and ends the game.)
+    let _ = ENDER.try_with(|e| e.set(true));
     release_heap_room();
     fatal_exit(EXIT_MEMORY, &format!("out of memory: the host heap refused {size} bytes for 3 s"))
 }
@@ -240,30 +242,35 @@ fn release_heap_room() {
 /// 15 s (a thread holding a lock the end needs, the log's, while it waits in `heap_refused`;
 /// stack walks or a log flush stuck under heavy paging). The message is made here, while the
 /// room is free.
-fn end_begun(code: u32, reason: &str) -> String {
+fn end_begun(code: u32, reason: &str) -> PreparedMessage {
     let _ = ENDER.try_with(|e| e.set(true));
     release_heap_room();
     let text = fatal_text(code, reason);
-    let told = text.clone();
+    // (The message prepared here, its text in UTF-16 and whether it is shown: the watchdog
+    // allocates nothing, and is an ender too, so that memory run out cannot hold it in
+    // `heap_refused` after it has claimed the telling, the review of 2026-12-12.)
+    let told = player_error_prepare(&text);
+    let mine = told.clone();
     let _ = std::thread::Builder::new().name("end watchdog".into()).spawn(move || {
+        let _ = ENDER.try_with(|e| e.set(true));
         std::thread::sleep(Duration::from_secs(15));
         if !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            player_error(&told);
+            player_error_show(&told);
             unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code) };
         }
     });
-    text
+    mine
 }
 
 /// Tells the player, unless another thread has (the watchdog: it ends the game once the player
 /// has read its message, so the end waits instead of closing that message under them).
-fn tell_once(text: &str) {
+fn tell_once(m: &PreparedMessage) {
     if TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
-    player_error(text);
+    player_error_show(m);
 }
 
 unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
@@ -2303,15 +2310,31 @@ pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// Tells the player about a failure in a message box (the log alone reaches no one), unless
 /// this is a development run (`DS_MESSAGES=1` shows them there too) or a headless one.
 pub fn player_error(text: &str) {
+    player_error_show(&player_error_prepare(text));
+}
+
+/// `player_error`'s message made ready: whether it is shown, its title and text in UTF-16.
+#[derive(Clone)]
+struct PreparedMessage {
+    show: bool,
+    title: Vec<u16>,
+    text: Vec<u16>,
+}
+
+fn player_error_prepare(text: &str) -> PreparedMessage {
     let dev = paths().layout == dsconfig::paths::Layout::Dev;
-    let show = std::env::var("DS_MESSAGES").map(|v| v == "1").unwrap_or(!dev);
-    if !show || HEADLESS.load(std::sync::atomic::Ordering::Relaxed) {
+    let show = std::env::var("DS_MESSAGES").map(|v| v == "1").unwrap_or(!dev) && !HEADLESS.load(std::sync::atomic::Ordering::Relaxed);
+    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    PreparedMessage { show, title: w("Regaliant"), text: w(text) }
+}
+
+/// Shows a prepared message (`player_error_prepare`), allocating nothing.
+fn player_error_show(m: &PreparedMessage) {
+    if !m.show {
         return;
     }
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
-    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (t, m) = (w("Regaliant"), w(text));
-    unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) };
+    unsafe { MessageBoxW(std::ptr::null_mut(), m.text.as_ptr(), m.title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) };
 }
 
 /// What the player is told when the game has to end (`fatal_exit`), with its log folder.
@@ -2545,7 +2568,15 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     ::native::store::clear_crash_suspects();
     // After a fault, every thread's frames (what the others were doing:
     // the title's teardown when a job read freed memory).
-    let summary = if reason == "fatal exception" { thread_summary_ex(true) } else { thread_summary() };
+    // (None at the memory's end: built before the player is told, it could take the room given
+    // back for the message, the review of 2026-12-12.)
+    let summary = if code == EXIT_MEMORY {
+        String::new()
+    } else if reason == "fatal exception" {
+        thread_summary_ex(true)
+    } else {
+        thread_summary()
+    };
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}\n{summary}"));
     crate::log::try_flush();
     // The player is told (the game's window out of the way of the message).

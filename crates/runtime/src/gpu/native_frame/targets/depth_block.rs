@@ -25,12 +25,15 @@ use super::refusal;
 /// sample (COPY_SAMPLE; COPY_CENTROID is always set beside it, so the sample is the covered one: best evidence, named `copy_covered_sample`, no AMD text defines the
 /// centroid bit). The shader's own colour is not what is written.
 /// The PC way is a draw whose pixel stage reads the plane's value at its own position and sample and writes it as the colour (the draw's own geometry, scissor and
-/// sample mask decide what is covered; nothing is read back to the CPU). The engine's whole-plane copies (`planes::export_plane`, `plane_msaa::record_copy`) move a plane
-/// for a lent depth image, not for the pixels a draw covers, and a copy limited to a rectangle would copy pixels the geometry does not cover (the draw's vertices are
-/// the game's GPU data, and a RECTLIST draw is refused at the topology, `rect_list_unsupported`). That pixel stage is a new mechanism (a plane-fetch fragment form
-/// of the draw: the plane bound read-only as an input attachment or a sampled view beside the same plane as the depth attachment), not built in this piece; the two rows stay
-/// `db_render_control_unsupported`, named for exactly that. The saved frames never set either bit (`coverage/cmdscan/regvals.tsv`: DB_RENDER_CONTROL is 0x10 or 0x60 in
-/// every draw of seven saves).
+/// sample mask decide what is covered; nothing is read back to the CPU).
+/// Fourth pass (covdbs4, rows 3 and 4): built. The two bits are handled by `copy_of` (the register half of the domain, below) and `draw/dbcopy.rs` (the pixel
+/// program half, the second form `forms_copy.rs`, the plane's sampled view and the descriptor set 1 bind). The game's pixel stage is replaced by
+/// `rdna::kernels::plane_copy` (`OpImageFetch` of the plane at the fragment's pixel and covered sample, exported to Location 0), made against an extended
+/// interface (the program's set 0 and the plane set 1) with the program's own vertex stage made again against it (and covvgt2a's geometry stage for the rect lists
+/// of types 7 and 17, which lifts the RECTLIST refusal covdbs3 named). The depth image stays the draw's depth attachment, read-only for the copied plane
+/// (`DepthForm`: the layouts Vulkan names for a read-only attachment that is also sampled), and the plane is read through a sampled view of that image.
+/// The saved frames never set either bit (`coverage/cmdscan-pair/regvals.tsv`, every value listed: DB_RENDER_CONTROL is 0x10 or 0x60 in all of them, and
+/// 0x3F800000 or 0xBF800000 in the 1-1-v1-97268901 capture, whose bits 3:2 are clear): zero copy draws, so the copy costs nothing per frame there.
 pub(super) const COPY_BITS: u32 = 0xC;
 /// DB_RENDER_CONTROL.COPY_CENTROID (bit 7) and COPY_SAMPLE (bits 11:8): the centroid and sample a copy reads. Read only by a copy
 /// (Mesa `gfx103.json` field names; radeonsi sets them beside DEPTH_COPY and STENCIL_COPY), so with both copy bits clear they name nothing.
@@ -43,6 +46,78 @@ pub(super) const DECOMPRESS: u32 = 0x1000;
 #[inline]
 pub(super) fn render_control_allowed(db: u32, base: u32) -> u32 {
     if db & COPY_BITS == 0 { base | COPY_PARAMS } else { base }
+}
+
+/// DB_RENDER_CONTROL.COPY_CENTROID (bit 7) and COPY_SAMPLE (bits 11:8).
+const COPY_CENTROID: u32 = 1 << 7;
+
+/// What a copy draw reads: the plane (`rdna::kernels::plane_copy::Plane`) and whether the plane has more than one sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_frame) struct Copy {
+    pub plane: rdna::kernels::plane_copy::Plane,
+    pub multisampled: bool,
+}
+
+/// The colour surface of a copy draw, as the decoded targets give it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_frame) struct CopyTarget {
+    /// How many colour slots the draw writes.
+    pub slots: usize,
+    /// The format of slot 0 when it is written.
+    pub slot0: Option<ash::vk::Format>,
+    /// The components slot 0 writes (CB_TARGET_MASK and CB_SHADER_MASK nibble 0, `ColorSelect::mask(0)`).
+    pub write_mask: u8,
+    /// CB_BLEND0_CONTROL.ENABLE (bit 30).
+    pub blend: bool,
+}
+
+/// The register half of the domain of a depth or stencil copy (covdbs4, rows 3 and 4; the sources are quoted at `COPY_BITS`): `Ok` with what the copy reads, or
+/// the named refusal. A pure function of the draw's words, about 25 bit tests; called only by a draw that sets DEPTH_COPY or STENCIL_COPY with a plane bound.
+/// * Exactly one of the two bits: both is radeonsi's packed colour formats only (`db_copy_both_planes`).
+/// * The named plane is bound (`db_copy_plane_absent`) and the draw neither writes nor clears it (`db_copy_plane_written`; the other plane may be written).
+/// * The sample read. A one-sample plane: sample 0, which COPY_CENTROID and COPY_SAMPLE 0 both name. More samples: the draw's sample mask (PA_SC_AA_MASK, the
+///   value the engine turns into the Vulkan sample mask) leaves exactly one sample s covered, and COPY_CENTROID is set (radeonsi always sets it) or COPY_SAMPLE
+///   is s (best evidence, named `copy_covered_sample`: no AMD text defines the centroid bit, and radeonsi's only form draws with `1 << sample`); else
+///   `db_copy_sample`. Choosing a "centroid" sample by the hardware's priority order in a shader is hardware internals and is not built.
+/// * The colour surface: exactly slot 0, blending off, the depth into a float, unorm or snorm class format and the stencil into an unsigned integer class
+///   format, no sRGB, and the written components the first only unless the format has one component (`db_copy_target`).
+pub(in crate::gpu::native_frame) fn copy_of(
+    db: u32, planes: (bool, bool), written: (bool, bool), samples: u32, aa_mask: u32, target: CopyTarget,
+) -> Result<Copy, &'static str> {
+    use rdna::kernels::plane_copy::Plane;
+    let (depth, stencil) = (db & 4 != 0, db & 8 != 0);
+    if depth && stencil {
+        return Err(refusal::DB_COPY_BOTH_PLANES);
+    }
+    let plane = if depth { Plane::Depth } else { Plane::Stencil };
+    let (bound, plane_written) = if depth { (planes.0, written.0) } else { (planes.1, written.1) };
+    if !bound {
+        return Err(refusal::DB_COPY_PLANE_ABSENT);
+    }
+    if plane_written {
+        return Err(refusal::DB_COPY_PLANE_WRITTEN);
+    }
+    let covered = aa_mask & ((1u32 << samples.min(16)) - 1);
+    let sample = (db >> 8) & 0xF;
+    let centroid = db & COPY_CENTROID != 0;
+    if samples <= 1 {
+        if !(centroid || sample == 0) {
+            return Err(refusal::DB_COPY_SAMPLE);
+        }
+    } else if covered.count_ones() != 1 || !(centroid || covered == 1 << sample) {
+        return Err(refusal::DB_COPY_SAMPLE);
+    }
+    let (Some(format), 1, false) = (target.slot0, target.slots, target.blend) else { return Err(refusal::DB_COPY_TARGET) };
+    let class = crate::gpu::native_pass::direct::store_client::split_class(format).map_err(|_| refusal::DB_COPY_TARGET)?;
+    if class != if depth { 0 } else { 2 } {
+        return Err(refusal::DB_COPY_TARGET);
+    }
+    let name = format!("{format:?}");
+    let one_component = ["R8_", "R16_", "R32_"].iter().any(|p| name.starts_with(p));
+    if name.contains("SRGB") || target.write_mask & 1 == 0 || (target.write_mask != 1 && !one_component) {
+        return Err(refusal::DB_COPY_TARGET);
+    }
+    Ok(Copy { plane, multisampled: samples > 1 })
 }
 
 /// Whether the draw's colour is killed (the covdbs rule for rows ctx-0038 and ctx-0478): DB_RENDER_OVERRIDE.FORCE_COLOR_KILL (bit 10), or

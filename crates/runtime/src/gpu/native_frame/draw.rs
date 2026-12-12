@@ -74,6 +74,7 @@ use rdna::translate::{self as tr, BindingKind};
 
 mod writer_spans;
 mod dbforms;
+mod dbcopy;
 use targets::depth_block;
 mod indexform;
 use indexform::{IndexForm, IndexRewrite};
@@ -737,6 +738,8 @@ pub struct StagePair {
     /// store still holds the program as the game made it with its pixel stage (`GraphicsKey::pixel`), so the lookup asks by this hash and
     /// the draw binds no fragment shader object. None for every other draw.
     pub pixel_off: Option<u64>,
+    /// The draw is a depth or stencil copy (`dbcopy`): its game pixel stage was taken out (its hash is in `pixel_off`), and the draw's colour is the copy's: slot 0 alone.
+    pub copy: bool,
 }
 
 impl StagePair {
@@ -752,7 +755,16 @@ impl StagePair {
 
     /// The fragment shader object the draw binds: the stored program's, unless the draw never invokes its pixel stage.
     pub(super) fn bound_pixel(&self, program: &GraphicsProgram) -> Option<vk::ShaderEXT> {
+        if self.copy {
+            // A copy draw binds the copy form's fragment object only (`dbcopy::form`): the stored program's is the game's pixel stage, which the copy replaces.
+            return program.copy.as_ref().and(program.pixel);
+        }
         self.pixel.as_ref().and(program.pixel)
+    }
+
+    /// The colour slots the draw's pixel stage exports (`StageIo::mrt_mask`): a copy draw's pixel stage writes slot 0 alone.
+    pub(super) fn mrt_mask(&self) -> u32 {
+        if self.copy { 1 } else { self.pixel.as_ref().map_or(0, |p| p.mrt_mask) }
     }
 
     /// Whether a draw of these stages may write a buffer (a stage stores to a resource).
@@ -776,6 +788,7 @@ impl StagePair {
             key_rt_indirect: self.key_rt_indirect,
             presence: self.presence,
             pixel_off: self.pixel_off,
+            copy: self.copy,
         }
     }
 }
@@ -3489,7 +3502,7 @@ fn program_binding_predicate<P: rdna::seal::EvaluationPolicy>(
 ) -> Result<(), &'static str> {
     match binding {
         ProgramBinding::Pixel(pair) => {
-            if program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some()) {
+            if program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some() || pair.copy) {
                 rdna::decide!(P, evaluation, "draw.program.stage_bindings.pixel_matches", Ok(()))
             } else {
                 rdna::decide!(P, evaluation, "draw.program.stage_bindings.pixel_differs", Err(refusal::STORE_BINDINGS_DIFFER))
@@ -3941,6 +3954,8 @@ struct Group {
     copied: Vec<[u32; 8]>,
     /// How the depth and stencil attachment is held, from the planes sampled and the planes the group's first draw writes.
     form: DepthForm,
+    /// The plane a copy draw of the group reads (`dbcopy`): the group's depth form holds it read-only.
+    copy: Option<dbcopy::CopyPlane>,
     /// The T#s the pixel stage stores to, resolved for writing.
     storage: Vec<(([u32; 8], bool), Surface)>,
     /// By the S# words, what the stage's instructions do with it, and whether it is the depth-compare variant.
@@ -7284,6 +7299,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // PS_INVOKE_DISABLE with a plane bound: the pixel stage never runs, the draw is decided as one with no pixel stage (`targetstate`).
         made.drop_uninvoked_pixel(regs);
+        // DEPTH_COPY or STENCIL_COPY with a plane bound: the game's pixel stage is replaced by the copy's (`dbcopy`, covdbs4); every other draw is returned as it was.
+        dbcopy::take_pixel::<WHAT_IF>(&mut made, regs).map_err(Skip::of)?;
         if cx.ring != 0 {
             let mut bound = 0;
             for io in std::iter::once(&mut made.vertex).chain(made.pixel.as_mut()) {
@@ -7563,7 +7580,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     ) -> Result<Drawn, Skip> {
         let regs = c.regs;
         let indexed = issue.indexed();
-        let sel = ColorSelect::of(regs, pair.pixel.as_ref().map_or(0, |p| p.mrt_mask));
+        let sel = ColorSelect::of(regs, pair.mrt_mask());
         let mut notes = match self.check_indirect::<OBSERVE>(cx, pair, &issue, shadow.as_deref_mut()) {
             Ok(n) => n,
             Err(mut s) => {
@@ -7900,7 +7917,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A rect-list draw (types 7 and 17) is drawn through the program's rect form: its vertex object and the geometry object that adds the
         // fourth corner (`rect_form`). One hash lookup per rect draw; nothing for any other draw.
         let rect_formed: Arc<GraphicsProgram>;
-        let program: &GraphicsProgram = if is_rect_list(regs) {
+        let program: &GraphicsProgram = if pair.copy {
+            // A depth or stencil copy draw is drawn through its copy form (`dbcopy::form`): its vertex stage (and the rect geometry stage of a rect list) with the
+            // plane-fetch pixel stage. One hash lookup per copy draw; nothing for any other draw.
+            rect_formed = dbcopy::form(cx.shaders, pair, program, regs, tgt, issue.indexed(), self.dev.caps().geometry_shader)?;
+            &rect_formed
+        } else if is_rect_list(regs) {
             if WHAT_IF {
                 return Err(refusal::RECT_LIST_WHAT_IF);
             }
@@ -8288,6 +8310,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // A group that samples its own depth target holds the plane it samples read-only: a draw that writes
                 // that plane opens its own.
                 && g.form.admits(ds_writes(facts))
+                // A copy draw joins only a group that holds the same plane read-only through the same view (`dbcopy::joins`).
+                && dbcopy::joins(g, pair, regs, tgt)
                 && needs.iter().all(|n| g.declared.contains(n))
                 // A texture of the group that is a copy of a plane taken before its first draw is not read by a later draw (the earlier
                 // draws may have written the plane since).
@@ -9271,6 +9295,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 self.dev.push_sgpr_bases(cb, program.pipeline_layout, [0, 0]);
             }
         }
+        // A copy form's plane set (covdbs4): set 1 of the form's extended layout, beside the program's own set 0 (the layouts are compatible for set 0 and the
+        // push constants, so nothing bound above is disturbed).
+        if let Some(copy) = &program.copy {
+            let write = self.group.as_ref().and_then(dbcopy::plane_write).ok_or(refusal::BINDING_MISMATCH)?;
+            self.dev.bind_set(cb, copy.layout, copy.set_layout, 1, &[write])?;
+        }
         // The attachment plan is applied after the fallible draw bindings.
         if self.group.as_ref().is_some_and(|g| !g.rendering) {
             self.open_group::<OBSERVE>(cx, *at, area, evidence.as_deref_mut(), shadow.as_deref_mut())?;
@@ -9543,7 +9573,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // a full render area a load clear can perform the same operation as the group opens.
             // The deferred HTILE load clear proves exactly one slice. A layered pass uses the transfer clear.
             let defer = depth_draw.is_some_and(|draw| draw.range.layers == 1) && no_jobs && area == (0, 0, d.width, d.height)
-                && !needs.iter().any(|n| matches!(n, UseKey::Texture(_) | UseKey::StorageTexture(_)));
+                && !needs.iter().any(|n| matches!(n, UseKey::Texture(_) | UseKey::StorageTexture(_)))
+                // A copy draw reads the plane: the transfer clear must have happened (covdbs4).
+                && !pair.copy;
             let pattern = depth_draw.map(|d| (d.pattern, d.custom));
             let bound = bind_draw_depth::<OBSERVE>(cx, regs, pattern, defer, shadow.as_deref_mut());
             admit_depth_attachment::<OBSERVE>(bound, d.base, shadow.as_deref_mut())?
@@ -9551,7 +9583,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             (None, None)
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
+        let mut g = Group { cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, copy: None, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
+        // A depth or stencil copy reads a plane of the draw's own depth attachment: its sampled view, and the plane marked sampled so the group holds it read-only.
+        if pair.copy {
+            dbcopy::bind_view(&mut *cx.images, regs, tgt, &mut g)?;
+        }
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (stage, io, items) in [("vertex", Some(&pair.vertex), v_items), ("pixel", pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -11220,7 +11256,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let result = self.run::<OBSERVE, WHAT_IF>(at, c, cx, &mut prepared, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
         if OBSERVE && let Some(visit) = &mut shadow {
             let proved = !cx.unrun.tainted_now() && self.stood.is_empty();
-            let select = prepared.as_ref().filter(|_| proved).map(|pair| ColorSelect::of(c.regs, pair.pixel.as_ref().map_or(0, |pixel| pixel.mrt_mask)));
+            let select = prepared.as_ref().filter(|_| proved).map(|pair| ColorSelect::of(c.regs, pair.mrt_mask()));
             targets::what_if_targets(c.regs, c.opcode, select, &crate::gpu::offer_modes::current(), visit);
             let (detail, reason) = match &result {
                 Ok(_) => (None, "-"),

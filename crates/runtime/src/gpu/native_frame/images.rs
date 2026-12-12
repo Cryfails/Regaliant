@@ -149,6 +149,12 @@ pub use tsharp::*;
 pub use target_spec::*;
 
 pub(super) mod predicate;
+
+/// Whether the device keeps a float that only passes through a shader as it is (`shaderDenormPreserveFloat32` and `shaderSignedZeroInfNanPreserveFloat32`, the
+/// device's own report, read once): the depth copy kernel (`rdna::kernels::plane_copy`) declares the float controls only then.
+pub(in crate::gpu::native_frame) fn plane_float32_exact() -> bool {
+    depth_layout::plane_msaa::PlaneMsaaOffer::of_device().float32_exact
+}
 use planes::*;
 pub use ledger::*;
 pub use upload::*;
@@ -1818,6 +1824,20 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         depth.is_some_and(|s| self.active.surfaces.get(&s.base)
             .is_none_or(|e| e.image != s.image || e.depth_layout.is_none() || e.touched != self.contents.frame_no))
             || NativeImages::refill_owed(self, uses)
+    }
+
+    fn depth_plane_view(&mut self, base: u64, aspect: vk::ImageAspectFlags, layers: (u32, u32), arrayed: bool) -> Result<Surface, &'static str> {
+        // The plane of the draw's own depth attachment, sampled through a single-aspect view of the same image (the view cache of the image's other views): the
+        // image's own format and the plane's aspect, identity components, the first level, the layers of the draw's rendering.
+        let e = self.active.surfaces.get(&base).ok_or(super::targets::refusal::DB_COPY_PLANE_UNREADABLE)?;
+        let (image, format, image_aspect, width, height) = (e.image, e.format, e.aspect, e.width, e.height);
+        if !(aspect == vk::ImageAspectFlags::DEPTH || aspect == vk::ImageAspectFlags::STENCIL) || !image_aspect.contains(aspect) {
+            return Err(super::targets::refusal::DB_COPY_PLANE_UNREADABLE);
+        }
+        let ty = if arrayed { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
+        let key = ViewKey { ty: ty.as_raw(), format: format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers, min_lod: 0, purpose: Purpose::Sampled };
+        let view = self.view(base, key)?;
+        Ok(Surface { base, image, view, format, extent: vk::Extent3D { width, height, depth: 1 }, aspect, image_aspect })
     }
 
     fn depth_planned(&self, regs: &Regs) -> bool {

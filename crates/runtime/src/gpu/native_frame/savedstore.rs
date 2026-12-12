@@ -213,7 +213,7 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .into_iter()
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Address).map(move |b| (stage, b.res)))
         .collect();
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, ps_tests_declare: e.ps_tests_declare, ps_pops_interlock: e.ps_pops_interlock, pops_delivery_mask: e.pops_delivery_mask, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None, geometry: None })
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, ps_tests_declare: e.ps_tests_declare, ps_pops_interlock: e.ps_pops_interlock, pops_delivery_mask: e.pops_delivery_mask, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None, geometry: None, copy: None })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each
@@ -620,6 +620,10 @@ impl ShaderStore for Arc<SavedStore> {
         (**self).rect_form(req)
     }
 
+    fn copy_form(&self, req: &super::forms::CopyRequest<'_>) -> super::forms::Form {
+        (**self).copy_form(req)
+    }
+
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
         (**self).compute_refusal(packet)
     }
@@ -749,6 +753,10 @@ impl ShaderStore for SavedStore {
 
     fn rect_form(&self, req: &super::forms::RectRequest<'_>) -> super::forms::Form {
         self.forms.lookup_rect(req)
+    }
+
+    fn copy_form(&self, req: &super::forms::CopyRequest<'_>) -> super::forms::Form {
+        self.forms.lookup_copy(req)
     }
 
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {

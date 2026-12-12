@@ -80,6 +80,7 @@ pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;
 pub mod forms;
+pub mod forms_copy;
 pub mod stagedecode;
 mod probe_seal;
 pub mod savedstore;

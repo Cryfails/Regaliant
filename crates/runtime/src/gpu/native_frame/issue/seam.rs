@@ -1849,6 +1849,13 @@ pub trait ImageStore {
     fn depth_compare_format(&mut self, _format: vk::Format) -> bool {
         false
     }
+    /// A sampled view of one plane (`aspect`: DEPTH or STENCIL) of the depth image held at `base`, the first level, `layers` (first, count) as a 2D view
+    /// (or a 2D array view when `arrayed`): what a depth or stencil copy draw's pixel stage fetches (`DB_RENDER_CONTROL.DEPTH_COPY`, `STENCIL_COPY`, covdbs4).
+    /// The image is the draw's own depth attachment, held read-only for that plane while the draw runs (`DepthForm`); the view is made once and cached with the
+    /// image's other views. A store with no images refuses by name.
+    fn depth_plane_view(&mut self, _base: u64, _aspect: vk::ImageAspectFlags, _layers: (u32, u32), _arrayed: bool) -> Result<Surface, &'static str> {
+        Err(super::super::targets::refusal::DB_COPY_PLANE_UNREADABLE)
+    }
     /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
     /// Only work that was actually recorded counts (see [`ImageStore::mark_written`]).
     fn written(&self, base: u64) -> Option<Surface>;
@@ -2465,6 +2472,16 @@ pub struct GraphicsProgram {
     /// corner (`rdna::translate::gs::rect_list_gs`), bound beside the form's own vertex object (made with the geometry stage as its next
     /// stage). None in every stored program.
     pub geometry: Option<vk::ShaderEXT>,
+    /// Set on a copy form (`forms::FormService::lookup_copy`, a depth or stencil copy draw): the pipeline layout and set layout of the plane's set 1, which the draw
+    /// binds beside the program's own set 0. None in every other program.
+    pub copy: Option<CopyBind>,
+}
+
+/// The plane set of a copy form: its extended pipeline layout (the program's set 0 and the plane's set 1, the program's push ranges) and the plane set's layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyBind {
+    pub layout: vk::PipelineLayout,
+    pub set_layout: vk::DescriptorSetLayout,
 }
 
 impl GraphicsProgram {
@@ -2560,6 +2577,13 @@ pub trait ShaderStore: ComputeStore {
     /// The rect form of a program a rect-list draw needs (`forms::build_rect`): its vertex object and a geometry object that completes each
     /// rectangle's fourth corner, made on first use in the background and kept for the session only. A store with no service refuses by name.
     fn rect_form(&self, req: &super::super::forms::RectRequest<'_>) -> super::super::forms::Form {
+        let _ = req;
+        super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE)
+    }
+    /// The copy form of a program a depth or stencil copy draw needs (`forms::build_copy`): the draw's vertex stage (and the rect geometry stage of a
+    /// rect list) made again with the plane-fetch pixel stage, all against the program's set 0 and the plane's set 1; made on first use in the background and
+    /// kept for the session only. A store with no service refuses by name.
+    fn copy_form(&self, req: &super::super::forms::CopyRequest<'_>) -> super::super::forms::Form {
         let _ = req;
         super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE)
     }

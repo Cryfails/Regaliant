@@ -58,7 +58,7 @@ fn pair() -> StagePair {
         key_rt: None,
         key_rt_indirect: None,
         presence: 0,
-        pixel_off: None,
+        pixel_off: None, copy: false,
     }
 }
 
@@ -87,6 +87,7 @@ fn program() -> GraphicsProgram {
         objects: None,
         form: None,
         geometry: None,
+        copy: None,
     }
 }
 

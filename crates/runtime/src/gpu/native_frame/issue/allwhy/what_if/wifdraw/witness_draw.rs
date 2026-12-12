@@ -429,7 +429,7 @@ fn writer_reads(record: &mut dyn FnMut(&Scope)) {
     pixel.written[0] = true;
     let pair = StagePair {
         vertex, pixel: Some(pixel), instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None,
-        deferred: None, key_rt: None, key_rt_indirect: None, presence: u32::MAX, pixel_off: None,
+        deferred: None, key_rt: None, key_rt_indirect: None, presence: u32::MAX, pixel_off: None, copy: false,
     };
     let vertex_items = [Item::Address { res: 0 }, Item::Image { binding: 1, res: 1 }];
     let pixel_items = [Item::StorageImage { binding: 0, res: 0 }];

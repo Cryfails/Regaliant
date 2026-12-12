@@ -1390,3 +1390,7 @@ mod tests {
 #[cfg(test)]
 #[path = "wholeset_push_tests.rs"]
 mod wholeset_push_tests;
+
+#[cfg(test)]
+#[path = "wholeset_msaa_census.rs"]
+mod msaa_census;

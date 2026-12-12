@@ -632,12 +632,12 @@ fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer(
             images.active.surfaces.clear();
 
             assert!(whole_ok.is_empty(), "{whole_ok:?}, z={z}, samples={}", t.samples);
+            // (A store through a multisampled T# is no refusal of the decode since covmsaast: the device's report decides where its view is made.)
+            assert!(storage.is_empty(), "{storage:?}");
             if log == 0 {
-                assert!(storage.is_empty(), "{storage:?}");
                 assert_eq!(copied, Some(hole::READ_BEFORE_WRITE));
                 assert_eq!(copied_after_repair, None);
             } else {
-                assert_eq!(storage, vec![name::TEXTURE_MSAA_STORE]);
                 assert_eq!(copied, Some(name::IMAGE_MSAA_COPY));
                 assert_eq!(copied_after_repair, Some(name::IMAGE_MSAA_COPY));
             }

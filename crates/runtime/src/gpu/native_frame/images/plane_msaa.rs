@@ -40,9 +40,10 @@
 //! (`image_msaa_plane_conversion_unproven` for a format only the copy could serve, `image_msaa_copy_unserved` where the pass is not offered),
 //! never a copy that may take the device down. The depth aspect copy is device-tested here at 2, 4 and 8 samples.
 //!
-//! The export of a multisampled plane is reached only through a store through a multisampled T#, which the shader store refuses before it
-//! (`texture_msaa_store_unmodeled`, another mechanism); this module is built and device-tested whole so the round trip exists the day that
-//! row falls, and the import (a written multisampled plane image bound as depth) is reachable now.
+//! The export of a multisampled plane is reached through a store through a multisampled T# (a storage T# of type 14 or 15 over the depth plane).
+//! That store no longer stops at the decode (`texture_msaa_store_unmodeled` has no producer since covmsaast: the translator writes a multisampled
+//! storage image with the `Sample` operand, and the view is gated by `msaaimg::store_view_refusal`), so the export is reached; the import (a
+//! written multisampled plane image bound as depth) was reachable before.
 //!
 //! Cost. Per swap of a multisampled plane: the COPY route is one `vkCmdCopyImage` (1920x1080 4x D32: 33 MB read and written; stencil 8 MB
 //! each way), no buffer; the PASS route is, per layer, one draw (sample rate) or N draws, and for the stencil bit route one clear and 8

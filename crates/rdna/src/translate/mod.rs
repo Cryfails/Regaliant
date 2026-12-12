@@ -5413,6 +5413,17 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
                         _ => spirv::ImageFormat::Unknown,
                     };
                     let img_ty = tr.b.type_image(sampled_ty, sd, 0, arrayed, ms, if storage { 2 } else { 1 }, format, None);
+                    if storage && ms == 1 {
+                        // SPIR-V, capabilities: `StorageImageMultisample` allows an `OpTypeImage` with MS = 1 and Sampled = 2, `ImageMSArray` one that is also
+                        // arrayed; the Vulkan SPIR-V environment asks `shaderStorageImageMultisample` of both (`offer.rs`, the capability rules). Declared once.
+                        let caps = [Capability::StorageImageMultisample, Capability::ImageMSArray];
+                        for cap in &caps[..if arrayed == 1 { 2 } else { 1 }] {
+                            let declared = tr.b.module_ref().capabilities.iter().any(|c| matches!(c.operands.first(), Some(Operand::Capability(x)) if x == cap));
+                            if !declared {
+                                tr.b.capability(*cap);
+                            }
+                        }
+                    }
                     let var_ty = if mips {
                         // Indexed by each lane's mip operand.
                         tr.b.extension("SPV_EXT_descriptor_indexing");
@@ -8110,6 +8121,9 @@ mod pad_tests;
 
 #[cfg(test)]
 mod spec_bits_tests;
+
+#[cfg(test)]
+mod msaa_store_tests;
 
 #[cfg(test)]
 mod tests {

@@ -258,7 +258,8 @@ mod tests {
             assert_eq!(vkformat::resolve(134).is_ok(), pass);
             assert_eq!(observed(&scope, RangeRule::ImageFormat), Outcome::Exact(pass));
             assert_eq!(observed(&scope, RangeRule::ImageSamples), Outcome::Finite { encodings: 16, pass_bits: 4 });
-            assert_eq!(observed(&scope, RangeRule::ImageMsaaStorage), Outcome::Exact(false));
+            // A stored-through multisampled T# of a 16-bit plain format has a storage form: the rule is the format's, whatever the device offers.
+            assert_eq!(observed(&scope, RangeRule::ImageMsaaStorage), Outcome::Exact(true));
         }
         vkformat::made_up_device(None);
     }
@@ -472,7 +473,7 @@ rules! {
     ImageFormatEncoding => ("descriptor.tsharp.format_encoding", "texture_format_unmapped", TSHARP),
     ImagePitch => ("descriptor.tsharp.pitch", "-", TSHARP),
     ImageSamples => ("descriptor.tsharp.samples", "-", TSHARP),
-    ImageMsaaStorage => ("descriptor.tsharp.msaa_storage", "texture_msaa_store_unmodeled", TSHARP),
+    ImageMsaaStorage => ("descriptor.tsharp.msaa_storage", "image_msaa_storage_unsupported", TSHARP),
     ImageMips => ("descriptor.tsharp.mips", "texture_mip_range_unmapped", TSHARP),
     ImageForms => ("descriptor.tsharp.forms", "image_view_forms_differ", TSHARP),
     ImageVolumeMode => ("descriptor.tsharp.volume_mode", "texture_3d_mode_unmodeled", TSHARP),

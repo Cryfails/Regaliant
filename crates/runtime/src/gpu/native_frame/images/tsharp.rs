@@ -685,7 +685,8 @@ mod viewcheck;
 fn texture_view_type(dim: Dim, write: bool) -> vk::ImageViewType {
     // A sampled cube uses the cube-array shader binding even for one cube.
     // VUID-VkImageViewCreateInfo-image-04972 limits multisampled views to
-    // 2D or 2D_ARRAY. The texture decoder refuses multisampled stores.
+    // 2D or 2D_ARRAY, sampled or stored through (a storage view of a
+    // multisampled T# is gated at its making, `msaaimg::store_view_refusal`).
     match dim {
         Dim::D2 | Dim::D2Msaa => vk::ImageViewType::TYPE_2D,
         Dim::D2Array | Dim::D2MsaaArray => vk::ImageViewType::TYPE_2D_ARRAY,
@@ -798,7 +799,7 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields_in(
 
     let max_mip = words[5].map(|word| (word >> 4) & 15);
     let Some(word3) = words[3] else {
-        watch.predicate("tsharp::texture_storage_allowed").assumed(R::ImageMsaaStorage, 0, texture_storage_allowed(true, storage), "texture_type_is_2d_msaa_or_msaa_array", None, None);
+        observe_msaa_storage(format, storage, false, watch);
         let outcome = O::DescriptorDomain(D::MsaaSamples { max_mip });
         watch.predicate("msaaimg::samples_of_tsharp").record(R::ImageSamples, 0, outcome, max_mip.map(u64::from), Some(name::TEXTURE_MSAA_RANGE));
         image_forms(uses, true, watch);
@@ -820,7 +821,7 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields_in(
             }
         }
         Some(Ok(Dim::D2Msaa | Dim::D2MsaaArray)) => {
-            watch.predicate("tsharp::texture_storage_allowed").exact(R::ImageMsaaStorage, texture_storage_allowed(true, storage), None);
+            observe_msaa_storage(format, storage, true, watch);
             if let Some(max_mip) = max_mip {
                 watch.predicate("msaaimg::samples_of_tsharp").result(R::ImageSamples, &samples(max_mip));
             } else {
@@ -840,13 +841,58 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields_in(
     }
 }
 
+/// The storage rule of a multisampled T# in the what-if: exact where the format code is known (`texture_storage_allowed`), one finite domain per 64
+/// format encodings where it is not and the T# is stored through (a view that is not stored through has no storage rule to fail), unknown where neither
+/// the type nor the format is.
+fn observe_msaa_storage(format: Option<u16>, storage: bool, type_known: bool, watch: impl super::super::issue::allwhy::what_if::wifrange::Watch) {
+    use super::super::issue::allwhy::what_if::{Outcome as O, wifrange::RangeRule as R};
+    let watch = watch.predicate("tsharp::texture_storage_allowed");
+    match (format, storage) {
+        (Some(code), _) => {
+            let pass = texture_storage_allowed(true, storage, code);
+            if type_known {
+                watch.exact(R::ImageMsaaStorage, pass, Some(u64::from(code)));
+            } else {
+                watch.assumed(R::ImageMsaaStorage, 0, pass, "texture_type_is_2d_msaa_or_msaa_array", Some(u64::from(code)), None);
+            }
+        }
+        (None, false) => {
+            let pass = texture_storage_allowed(true, false, 0);
+            if type_known {
+                watch.exact(R::ImageMsaaStorage, pass, None);
+            } else {
+                watch.assumed(R::ImageMsaaStorage, 0, pass, "texture_type_is_2d_msaa_or_msaa_array", None, None);
+            }
+        }
+        (None, true) if type_known => {
+            static ENCODINGS: std::sync::OnceLock<[u64; 8]> = std::sync::OnceLock::new();
+            let blocks = ENCODINGS.get_or_init(|| std::array::from_fn(|block| {
+                (0..64u16).filter(|&i| msaa_storage_form(64 * block as u16 + i)).fold(0, |mask, i| mask | (1 << i))
+            }));
+            for (block, &pass_bits) in blocks.iter().enumerate() {
+                // The operand is the base of this 64-encoding block.
+                watch.record(R::ImageMsaaStorage, block as u8, O::Finite { encodings: 64, pass_bits }, Some((64 * block) as u64), Some(name::IMAGE_MSAA_STORAGE));
+            }
+        }
+        (None, true) => watch.unknown(R::ImageMsaaStorage, "texture_type_and_format_unobserved"),
+    }
+}
+
 pub(super) fn degamma_uses_allowed(uses: ImageUses, storage: bool) -> bool {
     !uses.no_degamma && !storage
 }
 
 fn texture_forms_allowed(uses: ImageUses) -> bool { descriptor_branch!(ImageForms, !(uses.array_form && uses.plain_form)) }
 
-fn texture_storage_allowed(msaa: bool, storage: bool) -> bool { descriptor_branch!(ImageMsaaStorage, !(msaa && storage)) }
+/// Whether a multisampled T# of `format` (the T#'s own format code) has a storage form: a store through it is a multisampled storage image, which the
+/// engine makes only for a format that is not block compressed and whose texel has an unsigned integer view of its size (1, 2, 4, 8 or 16 bytes,
+/// `msaaimg::uint_format`; `msaaimg::shape` asks the storage use only then, as the engine's own kernels move the contents through that view). Pure and
+/// device free; the device's own report (`shaderStorageImageMultisample`, the count list, the format's storage feature) is asked at the view's making.
+fn msaa_storage_form(format: u16) -> bool {
+    super::detile::format_elem(format).is_ok_and(|(_, block)| !block)
+}
+
+fn texture_storage_allowed(msaa: bool, storage: bool, format: u16) -> bool { descriptor_branch!(ImageMsaaStorage, !(msaa && storage) || msaa_storage_form(format)) }
 
 fn texture_base_valid(base: u64) -> bool { descriptor_branch!(ImageBase, base != 0) }
 
@@ -985,8 +1031,8 @@ pub(super) fn observe_spec(words: &[u32; 8], uses: ImageUses, storage: bool, sto
     };
     let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
     if msaa {
-        if storage {
-            stop.refuse(evidence, name::TEXTURE_MSAA_STORE, None);
+        if storage && !msaa_storage_form(t.format) {
+            stop.refuse(evidence, name::IMAGE_MSAA_STORAGE, None);
         }
         super::msaaimg::observe_tsharp_sample_fields(t.base_level, t.last_level, t.max_mip, stop, evidence);
     }
@@ -1067,9 +1113,10 @@ fn decide_texture_spec<P: EvaluationPolicy>(
     // A multisampled T#: the sample count is LAST_LEVEL's log2, BASE_LEVEL is 0 (RDNA2 ISA, image resource; `msaaimg::samples_of_tsharp`), and the
     // resource is one level. The view is that one level, so the level fields are read once here and are 0 and 0 below.
     let msaa = matches!(dim, Dim::D2Msaa | Dim::D2MsaaArray);
-    if !valid_texture_storage(msaa, storage, evaluation) {
-        // No storage use of a multisampled T#: the stage's image dimension has no multisampled storage form here.
-        return Err(name::TEXTURE_MSAA_STORE);
+    if !valid_texture_storage(msaa, storage, t.format, evaluation) {
+        // A store through a multisampled T# of a format that has no multisampled storage form (`msaa_storage_form`); the rest of the storage
+        // rule is the device's, asked where the view is made.
+        return Err(name::IMAGE_MSAA_STORAGE);
     }
     let samples = if msaa { checked_texture_samples(&t, evaluation)? } else { 1 };
     let mut t = t;
@@ -1154,8 +1201,8 @@ fn valid_texture_base<P: EvaluationPolicy>(base: u64, evaluation: &mut Evaluatio
 }
 
 #[inline(always)]
-fn valid_texture_storage<P: EvaluationPolicy>(msaa: bool, storage: bool, evaluation: &mut Evaluation<'_, P>) -> bool {
-    if texture_storage_allowed(msaa, storage) {
+fn valid_texture_storage<P: EvaluationPolicy>(msaa: bool, storage: bool, format: u16, evaluation: &mut Evaluation<'_, P>) -> bool {
+    if texture_storage_allowed(msaa, storage, format) {
         rdna::decide!(P, evaluation, "range.tsharp.storage.accept", true)
     } else {
         rdna::decide!(P, evaluation, "range.tsharp.storage.refuse", false)
@@ -1904,6 +1951,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             min_lod,
             purpose: if write { Purpose::Storage } else { Purpose::Sampled },
         };
+        // A storage view of a multisampled image (a shader store through a multisampled T#): the device's report decides, once per new view (a cached
+        // view is passed again at no cost). Cost: one cached format-features lookup per view made.
+        if write && s.samples > 1 && !self.active.surfaces[&t.base].views.contains_key(&key) {
+            let e = &self.active.surfaces[&t.base];
+            if let Some(why) = msaaimg::store_view_refusal(e.msaa_storage, viewcheck::format_features(ctx(), view_format)) {
+                return Err(why);
+            }
+        }
         let view = self.view(t.base, key)?;
         let image = self.active.surfaces[&t.base].image;
         let extent = vk::Extent3D { width: (t.width >> s.base_level).max(1), height: (t.height >> s.base_level).max(1), depth: s.depth };

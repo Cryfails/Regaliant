@@ -818,3 +818,319 @@ pub(super) fn d16_copy_round_trips() {
     }
     assert!(ran > 0, "nothing ran on {}", d.name);
 }
+
+// ---------------------------------------------------------------------------------------------
+// covmsaast: a shader store through a multisampled T#, into the colour image the depth plane was exported to
+// ---------------------------------------------------------------------------------------------
+
+/// covmsaast, CMS-09 (host half): the export is reached. A storage T# of type 14 over the depth plane of a multisampled depth image used to stop at
+/// the decode (`texture_msaa_store_unmodeled`); it now reaches `depth_plane_to_colour`, which proves its route before taking anything: with no route
+/// offered it names `image_msaa_copy_unserved` and changes nothing (the same refusal as the direct call of `fixm6dimp4_a_refused_msaa_export_changes_nothing`).
+#[test]
+fn covmsaast_a_storage_t_sharp_over_a_msaa_depth_plane_reaches_the_export() {
+    for samples in [2u32, 4, 8] {
+        let r = db(3, true, META);
+        let t = depth_target_spec(&r).unwrap();
+        let desc = target_desc(&t, true).unwrap();
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let mut depth = refill::entry(t.base, layout, t.format, Made::Depth, 1, t.layers);
+        (depth.width, depth.height, depth.samples, depth.aspect, depth.image) = (t.width, t.height, samples, vkformat::image_aspects(t.format), vk::Image::from_raw(DEPTH_IMAGE));
+        let meta = t.compressed.then(|| htile_bind(&r, &t));
+        depth.depth_layout = Some(DepthLayout::for_target(&t, meta.as_ref(), None).unwrap());
+        let mut im = Store(ManuallyDrop::new(NativeImages::new()));
+        im.refills.plane_msaa = Some(PlaneMsaaOffer::NONE);
+        im.surf_insert(DEPTH, depth);
+        // Type 14 (2D MSAA), R32_FLOAT (22), LAST_LEVEL and MAX_MIP the log2 of the count: a storage view of the depth plane.
+        let log2 = samples.trailing_zeros();
+        let words = [(DEPTH >> 8) as u32, ((DEPTH >> 40) as u32 & 0xff) | (22 << 20) | (3 << 30), 15 | (63 << 14) | (1 << 31),
+            4 | (5 << 3) | (6 << 6) | (7 << 9) | (log2 << 16) | (24 << 20) | (14 << 28), 0, log2 << 4, 0, 0];
+        let uses = ImageUses { store: true, ..Default::default() };
+        // The decode accepts the storage use now (the old refusal has no producer).
+        let spec = texture_spec_view(&words, false, uses, true).unwrap_or_else(|why| panic!("{samples} samples: the decode refused: {why}"));
+        assert_eq!((spec.dim, spec.samples), (Dim::D2Msaa, samples));
+        let (arena, mut rec, mut sink) = (OneRun { base: 0x1000_0000, bytes: Vec::new(), save_holes: Vec::new() }, Count::default(), Sink);
+        let before = (im.active.surfaces[&DEPTH].image, im.active.surfaces[&DEPTH].made, im.active.surfaces.len(), im.retirement.graveyard.len());
+        let result = im.texture_surface(&mut Io { arena: &arena, rec: &mut rec, holes: &mut sink }, &words, true, uses, None);
+        assert_eq!(result.map(|_| ()), Err(name::IMAGE_MSAA_COPY), "{samples} samples: the store reaches the export, which names its route");
+        let after = (im.active.surfaces[&DEPTH].image, im.active.surfaces[&DEPTH].made, im.active.surfaces.len(), im.retirement.graveyard.len());
+        assert_eq!(before, after, "{samples} samples: a refused export changes nothing");
+        assert_eq!((rec.uses, rec.cmds), (0, 0), "{samples} samples: and records nothing");
+    }
+}
+
+/// The program of the device test: `buffer_load_dwordx4 v[8:11]` (the lane's address record), `buffer_load_dwordx4 v[4:7]` (its value record, 512 bytes on),
+/// `image_store v4, v[8:..], s[0:7] dmask 1 dim <dim>`, `s_endpgm`. The image is s[0:7] and the plain buffer s[8:11].
+struct StoreProg {
+    spirv: Vec<u32>,
+    plan: rdna::analysis::Plan,
+    image: usize,
+    plain: usize,
+    res: rdna::translate::ImageDim,
+}
+
+fn store_program(dim: u32, res: rdna::translate::ImageDim) -> StoreProg {
+    use rdna::translate as tr;
+    let mubuf_op = |name: &str| rdna::tables::MUBUF.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap().0 as u32;
+    let mimg_op = rdna::tables::MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_store")).unwrap().0 as u32;
+    let load = |vdata: u32, offset: u32| [(0x38u32 << 26) | (mubuf_op("buffer_load_dwordx4") << 18) | (1 << 13) | offset, vdata << 8 | (8 / 4) << 16 | 128 << 24];
+    let mut words = Vec::new();
+    words.extend(load(8, 0));
+    words.extend(load(4, 512));
+    // MIMG: opcode, dmask 1, dim, address VGPR 8, data VGPR 4, resource s[0:7].
+    words.extend([(0x3Cu32 << 26) | (mimg_op << 18) | (1 << 8) | (dim << 3), 8 | 4 << 8]);
+    words.push(0xBF81_0000);
+    let code = rdna::decode_program(&words).expect("decodes");
+    let plan = rdna::analysis::analyze(&code, 12, 0);
+    let image = plan.resources.iter().position(|r| r.kind == rdna::analysis::ResKind::Image).expect("an image");
+    let plain = plan.resources.iter().position(|r| r.kind == rdna::analysis::ResKind::Buffer).expect("a buffer");
+    let resources = plan.resources.iter().map(|r| match r.kind {
+        rdna::analysis::ResKind::Image => rdna::translate::ResSpec::Image { dim: res, class: rdna::translate::NumClass::Uint, depth: false },
+        _ => rdna::translate::ResSpec::Buffer { format: 0, dst_sel: 0 },
+    }).collect();
+    let spec = rdna::translate::Spec {
+        stage: rdna::translate::Stage::Compute,
+        user_sgprs: 12,
+        user_base: 0,
+        code_base: 0x1000,
+        wave64: false,
+        ps_input_addr: 0,
+        ps_inputs: Vec::new(),
+        sample_mode: Default::default(),
+        barycentric: false,
+        bary_gs: false,
+        mrt: [rdna::translate::MrtSpec::default(); 8],
+        cs_local_size: [32, 1, 1],
+        cs_rsrc2: 0,
+        resources,
+        binding_base: 0,
+        probe: None,
+        dump: None,
+        force_dispatcher: false,
+        dispatcher_for_loops: false,
+        dom_nest: false,
+        reg_vars: true,
+        lane_guards: true,
+        mip_views: true,
+        lod_stats: false,
+        lod_lean: false,
+        early_tests: false,
+        early_ok: false,
+        per_lane: false,
+        lane_votes: false,
+        lockstep_off: false,
+        sg_waves: false,
+        sg_appends: false,
+        known_active: false,
+        hw_bounds: false,
+        base_instance_sgpr: None,
+        sgpr_pc: None,
+        addresses: true,
+        batched: false,
+        write_marks: false,
+        marks_untouched: false,
+        touch_test: false,
+        mark_twice: false,
+        touch_twice: false,
+        part_twice: false,
+        dep_loads: false,
+        marks_part: false,
+        marks_held: false,
+        sgpr_ubo: 0,
+        gpu_loads: 0,
+        gpu_res: 0,
+        pt_linear: false,
+        outlier: None,
+        pkrtz_rtz: false,
+        bindless: true,
+        clip_planes: false,
+        out_semantics: Vec::new(),
+        lane_identity: false,
+        lane_pad: false,
+        stencil_dropped: false,
+        vertex_input_limit: None,
+        float_mode: None,
+        vgprs: None,
+        tests_declare: rdna::translate::TestsDeclare::Nothing,
+        pops_interlock: false,
+        ps_words: rdna::translate::PsWords::default(),
+        vs_out: None,
+    };
+    let out = tr::translate(&code, &plan, &spec).expect("the program translates");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    StoreProg { spirv: out.spirv, plan, image, plain, res }
+}
+
+impl Dev {
+    /// One group of 32 lanes of `prog`: lane `i` takes its address record at `plain[16 * i]` and its value at `plain[512 + 16 * i]` and stores the value
+    /// through the storage view at `slot` of the bindless table (the translator's own resource binding). The image is written in `GENERAL`, between two global
+    /// barriers, as the kernels of `msaaimg::record` are.
+    fn store_through(&mut self, prog: &StoreProg, image: vk::Image, view: vk::ImageView, plain: &Buf) {
+        use crate::gpu::native_frame::bindless;
+        use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
+        use rdna::translate as tr;
+        let c = gvk::ctx();
+        let binding = tr::bindless_storage_binding(tr::bindless_dim(prog.res), rdna::translate::NumClass::Uint);
+        let slot = bindless::table().expect("the bindless table").storage(view, binding, None).expect("a storage slot");
+        let plan = &prog.plan;
+        let dwords = tr::sgpr_data_dwords_bindless(plan) as usize + 64;
+        let mut d = vec![0u32; dwords];
+        let ri = |res: usize| (tr::res_info_offset(plan) + tr::RES_INFO_DWORDS * res as u32) as usize;
+        // A plain buffer's info: its bias, its stride (16: a lane's four dwords), and the index limit.
+        d[ri(prog.plain)..ri(prog.plain) + 4].copy_from_slice(&[0, 16, 0, u32::MAX]);
+        let zero = Buf::new(4096, 0);
+        let ai = tr::addr_info_offset(plan) as usize;
+        d[ai] = zero.addr as u32;
+        d[ai + 1] = (zero.addr >> 32) as u32;
+        let entry = |res: usize| ai + tr::ADDR_HEADER_DWORDS as usize + tr::ADDR_INFO_DWORDS as usize * res;
+        let pa = plain.addr;
+        d[entry(prog.plain)..entry(prog.plain) + 5].copy_from_slice(&[pa as u32, (pa >> 32) as u32, plain.size as u32, u32::MAX, 0]);
+        // The image's bind block: the index of its element in the array of its binding.
+        d[(tr::bind_info_offset(plan) + tr::BIND_INFO_DWORDS * prog.image as u32) as usize] = slot.index;
+        let sgpr = Buf::new(dwords * 4, 0);
+        sgpr.write(0, &d.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>());
+        let ring = self.rec.ring().address();
+        let mut push = [0u8; bindless::PUSH_BYTES as usize];
+        push[16..24].copy_from_slice(&ring.to_le_bytes());
+        push[24..32].copy_from_slice(&sgpr.addr.to_le_bytes());
+        // The table's guard is not held while the recorder works (it takes the table's lock itself to place layouts).
+        let (table_layout, table_set) = {
+            let table = bindless::table().expect("table");
+            (table.layout, table.set)
+        };
+        self.rec.image_use(image, vk::ImageAspectFlags::COLOR, Use::Write);
+        unsafe {
+            let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&prog.spirv), None, Site::Test).expect("shader module");
+            let layouts = [table_layout];
+            let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&bindless::PUSH_RANGE), None).expect("pipeline layout");
+            let mut sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
+                stage = stage.push_next(&mut sg);
+            }
+            let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+            let pipe = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[info], None, Site::Test).map_err(|(_, e)| e).expect("compute pipeline")[0];
+            let cb = self.rec.cmd();
+            c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            c.device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[table_set], &[]);
+            c.device.cmd_push_constants(cb, layout, bindless::PUSH_RANGE[0].stage_flags, 0, &push);
+            c.device.cmd_dispatch(cb, 1, 1, 1);
+            let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::MEMORY_READ);
+            c.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+            self.rec.submit_wait().expect("submit the store");
+            c.device.destroy_pipeline(pipe, None);
+            c.device.destroy_pipeline_layout(layout, None);
+            c.device.destroy_shader_module(module, None);
+        }
+    }
+}
+
+/// covmsaast, CMS-02, CMS-09 (device half), must-change-nothing: the translated `image_store` of DIM 7 (2D MSAA array: x, y, slice, fragid) and DIM 6
+/// (2D MSAA: x, y, fragid) writes through a storage view of the colour image a multisampled depth plane was exported to, in 2, 4 and 8 samples; the
+/// colour image goes back into the depth image and out again (the import and the export of fixm6dimp4, the maintenance8 copy), and every sample of every
+/// texel is compared with what the depth plane held, changed at exactly the texels the lanes wrote and at their fragment ids. The gate of the view is
+/// asked with the device's own report first (`msaaimg::store_view_refusal`); a device that lacks the feature or the copy is asserted to name the refusal.
+#[test]
+fn covmsaast_device_store_exports_and_imports_every_sample() {
+    let what = "covmsaast_device_store_exports_and_imports_every_sample";
+    // `dev` skips (printing why) where the device lacks the engine's multisampled kernels, which are the same feature the storage views need.
+    let Some(mut d) = dev(what) else { return };
+    let c = gvk::ctx();
+    let features = unsafe { c.instance.get_physical_device_format_properties(c.pdev, F::R32_UINT) }.optimal_tiling_features;
+    if !d.offer.copy {
+        // The depth plane is not moved by the copy on this device: the route is the pass or a named refusal, never a silent one.
+        let route = plane_msaa::route(d.offer, Dir::Export, DsPlane::Depth, F::D32_SFLOAT_S8_UINT, F::R32_UINT, 4);
+        assert!(route.is_ok() || route.as_ref().err().is_some_and(|why| why.starts_with("image_msaa_")), "{route:?}");
+        eprintln!("{what} skipped: {} does not enable VK_KHR_maintenance8 (the depth plane moves by the copy here); its route: {route:?}", d.name);
+        return;
+    }
+    // A fragment id past the image's sample count has no defined result in the ISA text; the best evidence is Vulkan's robust image access: where the
+    // device offers `robustImageAccess2` (the engine enables it then) an out-of-range write is discarded, so one lane writes past the count and must change
+    // nothing. Where the device does not offer it the lane is left out: the access is undefined there and is not made.
+    let robust = unsafe {
+        let named = c.instance.enumerate_device_extension_properties(c.pdev).unwrap_or_default().iter().any(|e| std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::robustness2::NAME);
+        let mut r2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        if named {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut r2);
+            c.instance.get_physical_device_features2(c.pdev, &mut f2);
+        }
+        named && r2.robust_image_access2 != 0
+    };
+    eprintln!("{what}: robustImageAccess2 {robust}");
+    let errors = gvk::VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut ran = 0;
+    for samples in [2u32, 4, 8] {
+        let Ok(depth) = depth_image(F::D32_SFLOAT_S8_UINT, samples) else {
+            eprintln!("{what}: no {samples}-sample D32S8 image here; skipped");
+            continue;
+        };
+        let (Ok(filler), Ok(colour), Ok(back)) = (colour_image(F::R32_UINT, samples), colour_image(F::R32_UINT, samples), colour_image(F::R32_UINT, samples)) else {
+            eprintln!("{what}: no {samples}-sample R32_UINT storage image here; skipped");
+            continue;
+        };
+        // The device's own report: the colour image has storage use and the view's format has the storage feature.
+        assert_eq!(msaaimg::store_view_refusal(true, features), None, "the gate passes where the device offers the use and the feature");
+        assert_eq!(msaaimg::store_view_refusal(true, features & !vk::FormatFeatureFlags::STORAGE_IMAGE), Some(name::IMAGE_VIEW_STORAGE_FEATURE));
+        assert_eq!(msaaimg::store_view_refusal(false, features), Some(name::IMAGE_MSAA_STORAGE));
+        for (dim, res, array) in [(7u32, rdna::translate::ImageDim::D2MsaaArray, true), (6, rdna::translate::ImageDim::D2Msaa, false)] {
+            // What the depth plane holds, put there by the import copy, and taken to the colour image by the export copy.
+            let want0 = pattern(4, samples, true);
+            d.fill(&filler, samples, 4, &want0);
+            plane_msaa::record_copy(&mut d.rec, Dir::Import, DsPlane::Depth, &depth.side(), &filler.side()).expect("import copy");
+            d.rec.submit_wait().expect("submit after the import copy");
+            plane_msaa::record_copy(&mut d.rec, Dir::Export, DsPlane::Depth, &depth.side(), &colour.side()).expect("export copy");
+            d.rec.submit_wait().expect("submit after the export copy");
+            // The lanes: lane i writes sample i % samples of texel k = i / samples, in the array layer k % 2 (DIM 7), or layer 1 (DIM 6, a one-layer view).
+            let prog = store_program(dim, res);
+            let plain = Buf::new(1024, 0);
+            let mut want = want0.clone();
+            let (stride, region) = region_of(samples, 2);
+            let mut writes = 0;
+            for i in 0..32u32 {
+                let (sample, k) = (i % samples, i / samples);
+                let (x, y) = ((k * 5 + 1) % W, (k * 3 + 2) % H);
+                let layer = if array { k % 2 } else { 1 };
+                let value = 0xC0DE_0000 | (layer << 12) | (sample << 8) | i;
+                // Lane 31 on a device with robust image access writes the sample past the count (nothing may change); else it is a valid write.
+                let past = robust && i == 31;
+                let id = if past { samples } else { sample };
+                let record = if array { [x, y, layer, id] } else { [x, y, id, 0] };
+                let bytes: Vec<u8> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
+                plain.write(16 * i as usize, &bytes);
+                plain.write(512 + 16 * i as usize, &[value.to_le_bytes(), [0; 4], [0; 4], [0; 4]].concat());
+                if !past {
+                    let at = layer as usize * region + sample as usize * stride + (y * W + x) as usize * 4;
+                    want[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                    writes += 1;
+                }
+            }
+            // The storage view the T# makes: the image's own format, usage STORAGE, 2D array over the layers (DIM 7) or 2D over layer 1 (DIM 6).
+            let (ty, base, count) = if array { (vk::ImageViewType::TYPE_2D_ARRAY, 0, LAYERS) } else { (vk::ImageViewType::TYPE_2D, 1, 1) };
+            let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+            let vi = vk::ImageViewCreateInfo::default().image(colour.image).view_type(ty).format(F::R32_UINT)
+                .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: base, layer_count: count })
+                .push_next(&mut usage);
+            let view = unsafe { c.device.create_image_view(&vi, None) }.expect("the storage view of the multisampled image");
+            d.store_through(&prog, colour.image, view, &plain);
+            // The colour image holds the depth plane's samples with the lanes' values in.
+            let got = d.read(&colour, samples, 4);
+            assert_eq!(first_difference(&got, &want, samples, 4), None, "{samples} samples DIM {dim}: the colour image after the store");
+            // Back into the depth image and out again: the lent plane keeps the stored samples.
+            plane_msaa::record_copy(&mut d.rec, Dir::Import, DsPlane::Depth, &depth.side(), &colour.side()).expect("import copy of the stored plane");
+            d.rec.submit_wait().expect("submit");
+            plane_msaa::record_copy(&mut d.rec, Dir::Export, DsPlane::Depth, &depth.side(), &back.side()).expect("export copy of the stored plane");
+            d.rec.submit_wait().expect("submit");
+            let again = d.read(&back, samples, 4);
+            assert_eq!(first_difference(&again, &want, samples, 4), None, "{samples} samples DIM {dim}: the depth plane after the store was taken back");
+            // Must change nothing: the lanes changed only what they wrote.
+            let changed = got.iter().zip(&want0).filter(|(a, b)| a != b).count();
+            assert!(changed > 0 && changed <= writes * 4, "{samples} samples DIM {dim}: {changed} bytes changed by {writes} writes");
+            c.wait_idle();
+            unsafe { crate::gpu::native_frame::bindless::destroy_view(&c.device, view) };
+            d.ran(what, &format!("shader store DIM {dim} through the export and import copies"), samples);
+            ran += 1;
+        }
+    }
+    assert!(ran > 0, "nothing ran on {}", d.name);
+    c.wait_idle();
+    assert_eq!(gvk::VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed), errors, "the validation layer reported an error");
+}

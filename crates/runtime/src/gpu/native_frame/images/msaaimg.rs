@@ -399,6 +399,26 @@ pub(in crate::gpu::native_frame::images) fn store_refusal(e: &Entry) -> Option<&
     store_refusal_of(e.samples, e.format, e.msaa_storage && available())
 }
 
+/// The gate of a storage view (a shader store, `image_store` or an atomic, through a multisampled T#) of a multisampled image, made once per new view:
+/// the refusal, if any. `image_storage` is whether the image was made with storage use (`Entry::msaa_storage`: the device enables
+/// `shaderStorageImageMultisample`, lists the sample count for the shape and the format has an integer view of its size, `shape`), and
+/// `view_features` the device's `optimalTilingFeatures` of the view's format. Pure; the device's report is the only input (nothing keyed to a card).
+///
+/// Vulkan, VkImageViewCreateInfo valid usage: VUID-VkImageViewCreateInfo-pNext-02662, the usage of a view (`VkImageViewUsageCreateInfo`) "must not
+/// include any bits that were not set" in the image's usage; VUID-VkImageViewCreateInfo-usage-02275, "If usage contains VK_IMAGE_USAGE_STORAGE_BIT,
+/// then the image view's format features must contain VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT". Without the storage use the view cannot be made
+/// (`image_msaa_storage_unsupported`, the device's report: the named fallback); without the feature neither
+/// (`image_view_storage_format_feature_missing`). A single-sample view never asks.
+pub(in crate::gpu::native_frame::images) fn store_view_refusal(image_storage: bool, view_features: vk::FormatFeatureFlags) -> Option<&'static str> {
+    if !image_storage {
+        Some(name::IMAGE_MSAA_STORAGE)
+    } else if !view_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+        Some(name::IMAGE_VIEW_STORAGE_FEATURE)
+    } else {
+        None
+    }
+}
+
 /// [`store_refusal`] of an image of `samples` samples and `format` whose storage use (made with it, and the kernels run) is `storage`. Pure.
 pub(in crate::gpu::native_frame::images) fn store_refusal_of(samples: u32, format: vk::Format, storage: bool) -> Option<&'static str> {
     sync_refusal(samples, vkformat::is_depth_stencil(format), storage)
@@ -620,5 +640,42 @@ mod tests {
         let pc = j.push_constants();
         assert_eq!((pc[0], pc[1], pc[2], pc[3], pc[4], pc[5], pc[6], pc[7], pc[8]), (0x2345_6780, 1, 133, 71, 4, 2, 3, plane_stride(133, 71, 2) as u32, 4 * 133 * 71));
         assert_eq!(rdna::kernels::MSAA_IMAGE_PC_WORDS, pc.len());
+    }
+    /// covmsaast, CMS-07: the gate of a storage view of a multisampled image is the device's report and nothing else: the image has storage use (what
+    /// `shape` makes of `shaderStorageImageMultisample`, the count list for the shape and the format's integer view) and the view's format has
+    /// `STORAGE_IMAGE`. Made-up reports (G372): each way to lack either is named, and the one way to have both passes.
+    #[test]
+    fn covmsaast_store_view_gate_follows_the_device_report() {
+        use vk::FormatFeatureFlags as F;
+        let (with, without) = (vk::SampleCountFlags::TYPE_2 | vk::SampleCountFlags::TYPE_4 | vk::SampleCountFlags::TYPE_8, vk::SampleCountFlags::TYPE_4);
+        let features = [F::empty(), F::SAMPLED_IMAGE | F::COLOR_ATTACHMENT, F::STORAGE_IMAGE, F::STORAGE_IMAGE | F::SAMPLED_IMAGE | F::COLOR_ATTACHMENT];
+        // (what the device reports for the shape) -> does the image get the storage use.
+        for (feature_enabled, uint_view, storage_counts, depth, image_storage) in [
+            (true, true, with, false, true),
+            // `shaderStorageImageMultisample` off: the image is made without the use (the count list for it is not even asked).
+            (false, true, vk::SampleCountFlags::empty(), false, false),
+            // The device lists the count for the shape without the storage use only: the image is made without it.
+            (true, true, vk::SampleCountFlags::empty(), false, false),
+            // A format with no integer view of its size (a 12-byte texel).
+            (true, false, with, false, false),
+            // A depth image has no storage use.
+            (true, true, with, true, false),
+        ] {
+            let made = shape(4, depth, false, true, feature_enabled, uint_view, |usage, _| if usage.contains(vk::ImageUsageFlags::STORAGE) { storage_counts } else { without }).unwrap();
+            assert_eq!(made.usage.contains(vk::ImageUsageFlags::STORAGE), image_storage, "feature {feature_enabled} uint view {uint_view} counts {storage_counts:?} depth {depth}");
+            for f in features {
+                let want = if !image_storage {
+                    Some(name::IMAGE_MSAA_STORAGE)
+                } else if !f.contains(F::STORAGE_IMAGE) {
+                    Some(name::IMAGE_VIEW_STORAGE_FEATURE)
+                } else {
+                    None
+                };
+                assert_eq!(store_view_refusal(made.usage.contains(vk::ImageUsageFlags::STORAGE), f), want, "image storage {image_storage} features {f:?}");
+            }
+        }
+        // The two names are the ones the what-if preflight reports, and differ.
+        assert_ne!(name::IMAGE_MSAA_STORAGE, name::IMAGE_VIEW_STORAGE_FEATURE);
+        assert_eq!(name::IMAGE_VIEW_STORAGE_FEATURE, "image_view_storage_format_feature_missing");
     }
 }

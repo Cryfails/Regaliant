@@ -338,7 +338,14 @@ pub mod name {
     pub const IMAGE_MSAA_SAMPLES: &str = "image_msaa_samples_unsupported";
     /// The device does not enable `shaderStorageImageMultisample` (or reports no storage use for the format's size class): a multisampled image
     /// cannot be given the guest bytes nor give them back, since `vkCmdCopyBufferToImage` and `vkCmdCopyImageToBuffer` need a one-sample image.
+    /// The same name stops a shader store through a multisampled T# (covmsaast): a format with no multisampled storage form (a block-compressed one, or a
+    /// texel size with no unsigned integer view, `msaaimg::uint_format`: such an image is made with no storage use), and a view over an image made
+    /// with no storage use (`msaaimg::store_view_refusal`).
     pub const IMAGE_MSAA_STORAGE: &str = "image_msaa_storage_unsupported";
+    /// A storage view's format has no `STORAGE_IMAGE` feature in the device's report (Vulkan VUID-VkImageViewCreateInfo-usage-02275: the view's format
+    /// features must contain `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT` for a view with storage usage). The live gate of a store through a multisampled T#
+    /// (`msaaimg::store_view_refusal`) and the what-if preflight (`viewcheck`) share the name.
+    pub const IMAGE_VIEW_STORAGE_FEATURE: &str = "image_view_storage_format_feature_missing";
     /// A multisampled depth image has no contents from guest bytes and gives none back: a depth format is no storage-image format and no
     /// buffer copy takes a multisampled image, so a target's start is a named hole and a texture of it is refused.
     pub const IMAGE_MSAA_DEPTH: &str = "image_msaa_depth_contents_unserved";
@@ -378,7 +385,9 @@ pub mod name {
     pub const IMAGE_DEPTH_CLEAR_QUEUE: &str = "image_depth_clear_queue";
     /// A PRT depth/stencil upload needs the graphics capability of its recording family.
     pub const IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE: &str = "image_map_depth_stencil_copy_queue";
-    /// A shader stores through a multisampled T# (the stage's multisampled image dimension is sampled and fetched here, never stored).
+    /// A shader stores through a multisampled T#. No rule makes it since covmsaast (the translator writes a multisampled storage image with the
+    /// `Sample` operand, the decode accepts the T#, the view is gated by `msaaimg::store_view_refusal`); the name stays so that a record or a test
+    /// that names it still compiles.
     pub const TEXTURE_MSAA_STORE: &str = "texture_msaa_store_unmodeled";
     /// A buffer reader meets an image whose texel size is not the guest element size of its layout (a format the engine converted).
     pub const IMAGE_GUEST_FORMAT: &str = "image_guest_format_unserved";

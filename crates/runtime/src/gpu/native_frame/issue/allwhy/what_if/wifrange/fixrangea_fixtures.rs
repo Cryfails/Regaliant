@@ -149,11 +149,13 @@ fn texture_guards(batch: &mut WitnessBatch) {
                 }
             }
         }
-        for storage in [false, true] {
-            let mut words = words_of_texture(ty, 56, 64, 64);
+        // A storage binding of a format with a multisampled storage form (a plain texel of 1, 2, 4, 8 or 16 bytes: 56 is 8_8_8_8) and of two
+        // without (74 is a 12-byte texel, 181 a block-compressed format); a sampled binding of any format.
+        for (storage, code, form) in [(false, 56, true), (true, 56, true), (true, 74, false), (true, 181, false)] {
+            let mut words = words_of_texture(ty, code, 64, 64);
             words[3] |= 2 << 16;
             words[5] = 2 << 4;
-            texture("msaa_storage", !storage, words, uses, storage,
+            texture("msaa_storage", !storage || form, words, uses, storage,
                 "MSAA descriptor used as a storage binding", &resolve);
         }
     }

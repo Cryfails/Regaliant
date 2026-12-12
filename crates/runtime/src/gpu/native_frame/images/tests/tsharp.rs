@@ -1081,8 +1081,46 @@ fn a_multisampled_t_sharp_is_a_multisample_spec() {
     let mut w = msaa_words(14, 2, 1);
     w[3] = (w[3] & !(0x1f << 20)) | (9 << 20);
     assert_eq!(texture_spec(&w).unwrap().layout.unwrap_err().name(), "detile_msaa_unmodeled");
-    // A store through one is no storage view.
-    assert_eq!(texture_spec_view(&msaa_words(14, 2, 1), false, ImageUses { store: true, ..Default::default() }, true).unwrap_err(), name::TEXTURE_MSAA_STORE);
+    // A store through one is a one level storage view of the same samples and layers (covmsaast: the translator writes a multisampled storage
+    // image with the `Sample` operand; RDNA2 ISA 8.2.3 Table 42, DIM 6 and 7), for every count and both types; the sampled spec is the same
+    // description. Every other field is read as the sampled one's, so the range refusals above hold for the storage use too.
+    let stored = ImageUses { store: true, ..Default::default() };
+    for (last, samples) in [(1u32, 2u32), (2, 4), (3, 8)] {
+        for (ty, layers) in [(14u32, 1u32), (15, 3)] {
+            let w = msaa_words(ty, last, layers);
+            let (view, sampled) = (texture_spec_view(&w, false, stored, true).unwrap(), texture_spec(&w).unwrap());
+            assert_eq!((view.dim, view.samples, view.levels, view.base_level, view.view_levels, view.layers, view.view_layers, view.base_layer),
+                (sampled.dim, samples, 1, 0, 1, layers, layers, 0), "type {ty}, {samples} samples");
+            assert_eq!(view.format, sampled.format);
+        }
+    }
+    let mut w = msaa_words(14, 2, 1);
+    w[3] |= 1 << 12;
+    assert_eq!(texture_spec_view(&w, false, stored, true).unwrap_err(), name::TEXTURE_MSAA_RANGE);
+    for last in [0u32, 4, 7] {
+        assert_eq!(texture_spec_view(&msaa_words(14, last, 1), false, stored, true).unwrap_err(), name::TEXTURE_MSAA_RANGE, "last {last}");
+    }
+    // Every format code: the storage use is named exactly where the format has no multisampled storage form (not block compressed, a texel of 1, 2, 4,
+    // 8 or 16 bytes: the sizes `msaaimg::uint_format` has an integer view of), and never for a sampled one.
+    for code in 0..512u32 {
+        let w = with_format_of(msaa_words(14, 2, 1), code);
+        let form = rdna::format::gfx10(code as u16).is_some_and(|f| !f.block && msaaimg::uint_format(f.bytes()).is_some());
+        let stored_err = texture_spec_view(&w, false, stored, true).err();
+        assert_eq!(stored_err == Some(name::IMAGE_MSAA_STORAGE), !form, "format {code}: {stored_err:?}");
+        assert_ne!(texture_spec_view(&w, false, ImageUses::default(), false).err(), Some(name::IMAGE_MSAA_STORAGE), "format {code} sampled");
+    }
+    // A format with no multisampled storage form (a 12-byte texel, a block-compressed one) is named, and only for the storage use.
+    for code in [74u32, 181] {
+        let w = with_format_of(msaa_words(14, 2, 1), code);
+        assert_eq!(texture_spec_view(&w, false, stored, true).unwrap_err(), name::IMAGE_MSAA_STORAGE, "format {code}");
+        assert_ne!(texture_spec_view(&w, false, ImageUses::default(), false).err(), Some(name::IMAGE_MSAA_STORAGE), "format {code} sampled");
+    }
+}
+
+/// `words` with the T# format code `code` (word 1 bits 20 to 28).
+fn with_format_of(mut words: [u32; 8], code: u32) -> [u32; 8] {
+    words[1] = (words[1] & !(0x1ff << 20)) | (code << 20);
+    words
 }
 
 /// Must change nothing: a one-sample T# has one sample, no multisample layout and the family it had; the multisampled read is no view interval.

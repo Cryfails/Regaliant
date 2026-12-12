@@ -4616,6 +4616,44 @@ fn is_array(dim: ImageDim) -> bool {
     matches!(dim, ImageDim::D1Array | ImageDim::D2Array | ImageDim::D2MsaaArray | ImageDim::CubeArray)
 }
 
+fn is_msaa(dim: ImageDim) -> bool {
+    matches!(dim, ImageDim::D2Msaa | ImageDim::D2MsaaArray)
+}
+
+/// The refusal of a `_mip` image form on a multisampled MIMG DIM (6 = 2D_MSAA, 7 = 2D_MSAA_ARRAY). RDNA2 ISA 8.2.3, Table 42 "Image Opcodes with
+/// No Sampler": `load / store / atomics` have the rows "2D MSAA: x, y, fragid" and "2D Array MSAA: x, y, slice, fragid"; `load_mip / store_mip`
+/// have rows for 1D, 1D array, 2D, 2D array, 3D and cube only, each ending in `mipid`. The text defines no address for a mip form of a multisampled
+/// image, so none is invented: a named refusal of the instruction.
+pub const MSAA_MIP_FORM: &str = "image_msaa_mip_form_undefined";
+
+/// The sample index of an image access to a multisampled resource: the `Sample` image operand of SPIR-V `OpImageFetch`, `OpImageRead`,
+/// `OpImageWrite` and the `Sample` operand of `OpImageTexelPointer` ("Sample ... selects the sample of a multisampled image"; Vulkan, shader
+/// image access: a multisampled image is read and written one sample at a time).
+///
+/// Where the instruction's DIM is multisampled too the index is the instruction's own address: RDNA2 ISA 8.2.3 Table 42, `load / store / atomics`,
+/// 2D MSAA (x, y, fragid) and 2D Array MSAA (x, y, slice, fragid): the fragment id is the LAST address component (`coord_count`; a 16-bit address
+/// (A16) holds it unpacked like the others, `Addr::take_int`). A multisampled resource addressed by a DIM that has no fragment id (a learned spec of a
+/// resource the code reads with another DIM) keeps the one sample it always had, sample 0. A DIM with a fragment id on a resource that is not
+/// multisampled has no sample to select: `None` (the id is dropped by `int_coord`, as before).
+///
+/// A fragment id at or past the resource's sample count: the text defines no result. It is an address component like x and y, and Vulkan's
+/// "Texel Coordinate Validation" counts a sample index outside the image's range as an out of bounds access, which `robustImageAccess2` (enabled where
+/// the device offers it) makes read as zero and drop on write; no run-time check is added here (best evidence, named).
+fn ms_sample<H: EmissionHook>(tr: &mut T<'_, H>, idim: ImageDim, rdim: ImageDim, cs: &[Word]) -> Option<Word> {
+    if !is_msaa(rdim) {
+        return None;
+    }
+    Some(if is_msaa(idim) { cs[coord_count(idim) as usize - 1] } else { tr.i(0) })
+}
+
+/// The image operands that carry `sample`.
+fn ms_operands(sample: Option<Word>) -> (Option<ImageOperands>, Vec<Operand>) {
+    match sample {
+        Some(s) => (Some(ImageOperands::SAMPLE), vec![Operand::IdRef(s)]),
+        None => (None, Vec::new()),
+    }
+}
+
 /// Address VGPR `k` of an image instruction (NSA or contiguous).
 fn addr_vgpr(ins: &Inst, k: u32) -> u32 {
     let nsa = bits(ins.w0, 1, 2);
@@ -4948,6 +4986,9 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
     use checks::ImageForm::*;
     match decisions::image_form(&mut tr.emission, Some(ins.pc), name) {
         Load => {
+            if name == "image_load_mip" && is_msaa(idim) {
+                return Err(format!("{:#x}: {name} on a multisampled dimension: {MSAA_MIP_FORM}", ins.pc));
+            }
             let mut cs = Vec::new();
             for _ in 0..coord_count(idim) {
                 let v = ad.take_int(tr, a16)?;
@@ -4956,6 +4997,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             if let (ImageDim::D2Array, ImageDim::D2Array, Some(&l)) = (idim, rdim, cs.get(2)) {
                 cs[2] = slice_clamp(tr, ins, image, l, Layers::of(storage))?;
             }
+            let sample = ms_sample(tr, idim, rdim, &cs);
             let coord = int_coord(tr, idim, rdim, cs)?;
             // The level operand's raw dword (`lodfeed::after_operand` counts it).
             let mut level_raw = None;
@@ -4968,10 +5010,11 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
                 } else {
                     image
                 };
-                e(tr.b.image_read(res_ty, None, img, coord, None, []))?
-            } else if matches!(rdim, ImageDim::D2Msaa | ImageDim::D2MsaaArray) {
-                let s = tr.i(0);
-                e(tr.b.image_fetch(res_ty, None, image, coord, Some(ImageOperands::SAMPLE), [Operand::IdRef(s)]))?
+                let (ops, extra) = ms_operands(sample);
+                e(tr.b.image_read(res_ty, None, img, coord, ops, extra))?
+            } else if is_msaa(rdim) {
+                let (ops, extra) = ms_operands(sample);
+                e(tr.b.image_fetch(res_ty, None, image, coord, ops, extra))?
             } else {
                 let lod = if name == "image_load_mip" {
                     let v = ad.take_int(tr, a16)?;
@@ -5021,6 +5064,9 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             if !decisions::image_write(&mut tr.emission, Some(ins.pc), storage) {
                 return Err(format!("{:#x}: image_store to a non-storage image", ins.pc));
             }
+            if name == "image_store_mip" && is_msaa(idim) {
+                return Err(format!("{:#x}: {name} on a multisampled dimension: {MSAA_MIP_FORM}", ins.pc));
+            }
             let mut cs = Vec::new();
             for _ in 0..coord_count(idim) {
                 let v = ad.take_int(tr, a16)?;
@@ -5045,6 +5091,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             if let (ImageDim::D2Array, ImageDim::D2Array, Some(&l)) = (idim, rdim, cs.get(2)) {
                 cs[2] = slice_clamp(tr, ins, image, l, Layers::of(storage))?;
             }
+            let sample = ms_sample(tr, idim, rdim, &cs);
             let coord = int_coord(tr, idim, rdim, cs)?;
             let mut comps = Vec::new();
             let mut k = 0;
@@ -5084,7 +5131,11 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             if let Some(k) = in_range {
                 act = e(tr.b.logical_and(tr.t.bool_, None, act, k))?;
             }
-            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, None, [])))?;
+            // A multisampled storage image is written one sample at a time: `OpImageWrite` with the `Sample` image operand (SPIR-V; the form the
+            // engine's own `kernels::msaa_image_store` uses on a device that enables `shaderStorageImageMultisample`, Vulkan
+            // VUID-VkImageCreateInfo-usage-00968).
+            let (ops, extra) = ms_operands(sample);
+            tr.guarded(act, &mut |tr| ok(tr.b.image_write(target, coord, texel, ops, extra.clone())))?;
             if tr.spec.bindless && tr.spec.lod_stats {
                 super::lodfeed::after_operand(tr, ins, level_raw, observer)?;
             }
@@ -5094,7 +5145,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             // RDNA2 ISA, MIMG atomics: "tmp = MEM[ADDR]; MEM[ADDR] = op(tmp, DATA); RETURN_DATA = tmp" on 32 bits, the
             // pre-op value returned into VDATA where GLC is set; image_atomic_cmpswap takes DATA[0] = src, DATA[1] = cmp.
             // SPIR-V `OpAtomic*` on `OpImageTexelPointer`: the image is 2D/3D/... of format R32ui or R32i (declared so where
-            // `Resource::atomic`), the texel at the coordinate, sample 0.
+            // `Resource::atomic`), the texel at the coordinate, sample 0 (the fragment id on a multisampled one).
             let Some(el) = decisions::image_atomic_view(&mut tr.emission, Some(ins.pc), element, storage, mips, class) else {
                 return Err(format!("{:#x}: {name} needs a 32-bit integer storage image (class {class:?})", ins.pc));
             };
@@ -5110,6 +5161,7 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             if let (ImageDim::D2Array, ImageDim::D2Array, Some(&l)) = (idim, rdim, cs.get(2)) {
                 cs[2] = slice_clamp(tr, ins, image, l, Layers::of(storage))?;
             }
+            let sample = ms_sample(tr, idim, rdim, &cs);
             let coord = int_coord(tr, idim, rdim, cs)?;
             let signed = class == NumClass::Sint;
             let data = tr.vreg(vd)?;
@@ -5118,9 +5170,14 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
             let glc = ins.glc();
             let act = tr.active()?;
             let pty = tr.b.type_pointer(None, StorageClass::Image, comp_ty);
-            let zero = tr.u(0);
+            // SPIR-V `OpImageTexelPointer`: "Sample ... the sample number of a multisampled image" (0 for a single-sample one). The fragment id of a
+            // multisampled DIM is the instruction's own (`ms_sample`).
+            let sample = match sample {
+                Some(s) => s,
+                None => tr.u(0),
+            };
             tr.guarded(act, &mut |tr| {
-                let texel = e(tr.b.image_texel_pointer(pty, None, el, coord, zero))?;
+                let texel = e(tr.b.image_texel_pointer(pty, None, el, coord, sample))?;
                 if table.is_some() || bind.is_some() {
                     tr.b.decorate(texel, Decoration::NonUniform, []);
                 }

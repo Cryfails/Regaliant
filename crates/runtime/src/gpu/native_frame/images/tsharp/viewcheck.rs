@@ -18,7 +18,7 @@ const ARRAY_OFFER: &str = "image_view_cube_array_feature_missing";
 const MIP_LIMIT: &str = "image_view_mip_range_outside_source";
 const LAYER_LIMIT: &str = "image_view_layer_range_outside_source";
 const CUBE_LAYERS: &str = "image_view_cube_array_layers_not_multiple_of_six";
-const STORAGE_FEATURE: &str = "image_view_storage_format_feature_missing";
+const STORAGE_FEATURE: &str = name::IMAGE_VIEW_STORAGE_FEATURE;
 
 #[derive(Clone, Copy)]
 struct Facts {
@@ -66,7 +66,7 @@ fn image_offer(device: &crate::gpu::vk::Ctx, query: ImageQuery) -> ImageOffer {
     Ok(properties)
 }
 
-fn format_features(device: &crate::gpu::vk::Ctx, format: vk::Format) -> vk::FormatFeatureFlags {
+pub(super) fn format_features(device: &crate::gpu::vk::Ctx, format: vk::Format) -> vk::FormatFeatureFlags {
     static FEATURES: OnceLock<Mutex<HashMap<vk::Format, vk::FormatFeatureFlags>>> = OnceLock::new();
     let mut features = FEATURES.get_or_init(Default::default).lock().unwrap();
     *features.entry(format).or_insert_with(|| unsafe {
@@ -135,6 +135,18 @@ fn view_usage(
         check(7, false, reason);
     } else {
         check(7, true, "-");
+    }
+}
+
+/// VkImageViewCreateInfo-pNext-02662: the view usage "must not include any bits that were not set" in the image's usage. A multisampled image made
+/// with no storage use (the device does not enable `shaderStorageImageMultisample`, or the format has no integer view of its size) names
+/// `image_msaa_storage_unsupported`, the name the live store gate gives (`msaaimg::store_view_refusal`); any other missing use is `image_format_usage`.
+fn view_usage_refusal(image_usage: vk::ImageUsageFlags, storage: bool, samples: u32) -> Result<(), &'static str> {
+    let usage = if storage { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED };
+    if image_usage.contains(usage) {
+        Ok(())
+    } else {
+        Err(if storage && samples > 1 { name::IMAGE_MSAA_STORAGE } else { name::IMAGE_FORMAT_USAGE })
     }
 }
 
@@ -214,16 +226,7 @@ fn preflight(
         if !ask(spec.usage, spec.flags).is_some_and(|properties| fits(&spec, properties)) {
             return Err(name::IMAGE_OVER_LIMIT);
         }
-        // VkImageViewCreateInfo-pNext-02662: the view usage "must not
-        // include any bits that were not set" in the image's usage.
-        let usage = if storage {
-            vk::ImageUsageFlags::STORAGE
-        } else {
-            vk::ImageUsageFlags::SAMPLED
-        };
-        if !spec.usage.contains(usage) {
-            return Err(name::IMAGE_FORMAT_USAGE);
-        }
+        view_usage_refusal(spec.usage, storage, s.samples)?;
         Ok(())
     });
     if unavailable.get() {
@@ -409,5 +412,19 @@ mod tests {
             assert!(report.contains(reason), "{report}");
             assert!(!report.contains(ALLOCATION), "{report}");
         }
+    }
+
+    /// covmsaast, CMS-07 (the what-if side of the live gate): a storage view of an image made without the storage use names `image_msaa_storage_unsupported`
+    /// where the image is multisampled (the name the live store gate gives) and `image_format_usage` where it is not; a sampled view never names it.
+    #[test]
+    fn covmsaast_view_usage_names_the_multisample_storage_use() {
+        let (with, without) = (vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        for samples in [1u32, 2, 4, 8] {
+            assert_eq!(view_usage_refusal(with, true, samples), Ok(()));
+            assert_eq!(view_usage_refusal(without, true, samples), Err(if samples > 1 { name::IMAGE_MSAA_STORAGE } else { name::IMAGE_FORMAT_USAGE }), "{samples} samples");
+            assert_eq!(view_usage_refusal(without, false, samples), Ok(()));
+            assert_eq!(view_usage_refusal(vk::ImageUsageFlags::STORAGE, false, samples), Err(name::IMAGE_FORMAT_USAGE));
+        }
+        assert_ne!(name::IMAGE_MSAA_STORAGE, STORAGE_FEATURE);
     }
 }

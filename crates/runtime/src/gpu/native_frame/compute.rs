@@ -6812,8 +6812,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // A launch with a partial last group (covcomp3): the device writes the thread-dimension remainders where the module reads them
                 // (`ring::CS_TAIL_DWORD`, the address patched below once the block has its place), after the registers' counts when PARTIAL_TG_EN gave some.
                 flags: if thread_dims { rdna::kernels::ARGS_THREAD_DIMS } else { 0 }
-                    | if regs.tail.indirect_dims { rdna::kernels::ARGS_TAIL_WORD } else { 0 }
-                    ,
+                    | if regs.tail.indirect_dims { rdna::kernels::ARGS_TAIL_WORD } else { 0 },
                 src_stride: 12,
                 dst_stride: 12,
                 index_elems: 0,

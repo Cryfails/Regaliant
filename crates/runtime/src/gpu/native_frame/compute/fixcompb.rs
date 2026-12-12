@@ -865,6 +865,7 @@ fn partial_tail_inputs(cases: &mut Cases) {
         (thread | en, [0, 0, 0], dim, tail([3, 0, 1], false)),
         (thread | en, [9, 0, 7], dim, tail([3, 0, 1], false)),
         (thread, [5, 0, 0], dim, tail([3, 0, 1], true)),
+        (thread, [5, 0, 0], Some([16, 8, 4]), tail([0; 3], true)),
     ] {
         check!(cases, PARTIAL_TAIL, domain(), expected, partial_tail_of(initiator, words(half), dim_in));
     }

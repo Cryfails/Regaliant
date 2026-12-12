@@ -7143,10 +7143,11 @@ fn an_attachless_draw_still_refuses_a_test_order_it_cannot_prove_and_its_other_r
     let mut r = storing_rig(false);
     let mut regs = attachless_regs();
     set(&mut regs, 0x28BE0, 2);
-    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::MSAA_DISABLED));
+    // (MSAA_ENABLE clear is the pixel-centre rasterization, covpa2r: the draw stops at the next field, the exposed sample count.)
+    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::EXPOSED_SAMPLES));
     let mut r = storing_rig(false);
     set(&mut regs, 0x28BE0, 4);
-    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::MSAA_DISABLED));
+    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::EXPOSED_SAMPLES));
     let mut r = storing_rig(false);
     set(&mut regs, 0x28BE0, 5);
     assert_eq!(r.auto(&regs), Verdict::Skip(targets::refusal::MSAA_UNSUPPORTED));
@@ -8148,7 +8149,7 @@ pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::sea
     for (w0, w1, valid) in [(0, 0, true), (u32::MAX, u32::MAX, true),
         (0x8000_8000, 0x8000_8000, true), (1, 0, false), (1 << 16, 0, false), (0, 1, false), (0, 1 << 16, false)] {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.sample_mask", 0, None).unwrap();
-        assert_eq!(ds::admit_sample_mask(&mut evaluation, w0, w1).is_ok(), valid);
+        assert_eq!(ds::admit_sample_mask(&mut evaluation, w0, w1, 16).is_ok(), valid);
     }
     let valid_dither = 0x18700;
     for (word, expected) in [(0, Ok(false)), (u32::MAX & !1, Ok(false)), (valid_dither | 1, Ok(true)),
@@ -8345,7 +8346,7 @@ pub(in crate::gpu::native_frame) fn seal_raster_assembly_fixture() -> rdna::seal
     }
 
     let regs = regs_with(0x10d0980000);
-    for (field, bits, accepted) in [(0x28A48, targets::ctx(&regs, 0x28A48) | 1, false),
+    for (field, bits, accepted) in [(0x28848, targets::ctx(&regs, 0x28848) | 1, false),
         (0x28200, 1, false), (0x28BE8, f32::NAN.to_bits(), false),
         (0x28BE8, 3.0f32.to_bits(), true)] {
         let mut candidate = regs.clone();

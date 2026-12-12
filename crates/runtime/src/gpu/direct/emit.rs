@@ -431,7 +431,8 @@ impl State {
         // A count the device offers for no attachment of the draw (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts`,
         // `framebufferNoAttachmentsSampleCounts`, each for the attachments the draw has: a stricter test than the union of the colour and depth lists) is
         // refused `sample_count_not_offered` from the capability table, which also checks the sample locations; one sample is always offered.
-        if valid_samples && self.samples != vk::SampleCountFlags::TYPE_1 {
+        // (One sample at the game's own location, `msaa::one_sample`, is VK_EXT_sample_locations state too.)
+        if valid_samples && (self.samples != vk::SampleCountFlags::TYPE_1 || matches!(self.sample_locations, msaa::Locations::Custom { .. })) {
             if let Err(name) = self.validate_samples(caps) { refuse(name)?; }
         }
         // Without independentBlend every attachment's blend state is the same (Vulkan valid usage of the colour blend state); the
@@ -997,6 +998,33 @@ mod ms_tests {
         // A device that lists no 16-sample locations refuses the state by name, as for any count.
         let eight = report(ALL, ALL, ALL, false, Some((vk::SampleCountFlags::from_raw(0b1111), 1)));
         assert_eq!(one.validate(eight, shaders()), Err("standard_sample_locations_not_offered"));
+    }
+
+    /// covpa2r: one sample at the game's own location (`msaa::one_sample`) is VK_EXT_sample_locations state with the count 1: the device must list TYPE_1
+    /// in its sample location report and a grid that fits; a standard one-sample state is unchanged on any device.
+    #[test]
+    fn covpa2r_one_sample_location_needs_the_device_to_list_one_sample() {
+        let mut s = base();
+        s.sample_locations = custom(false);
+        let two_up = vk::SampleCountFlags::from_raw(0b1_1110);
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, None), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((two_up, 1))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 0))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 1))), shaders()), Ok(()));
+        let (v, _) = commands(&s, None, report(ALL, ALL, ALL, true, Some((ALL, 1))));
+        assert_eq!(locs_commands(&v), (1, 1));
+        let set = v.iter().find_map(|c| match c { Command::Extension(ShaderState::SampleLocations { samples, grid2, packed }) => Some((*samples, *grid2, *packed)), _ => None }).unwrap();
+        assert_eq!((set.0, set.1, set.2[0]), (vk::SampleCountFlags::TYPE_1, false, 0x13));
+        s.sample_locations = custom(true);
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 1))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 2))), shaders()), Ok(()));
+        // Must change nothing: the standard one-sample state is valid and records no location command on a device with and without the extension.
+        s.sample_locations = Locations::Standard;
+        for caps in [report(ALL, ALL, ALL, true, None), report(ALL, ALL, ALL, false, Some((ALL, 1)))] {
+            assert_eq!(s.validate(caps, shaders()), Ok(()));
+            let (v, _) = commands(&s, None, caps);
+            assert_eq!(locs_commands(&v).1, 0);
+        }
     }
 
     #[test]

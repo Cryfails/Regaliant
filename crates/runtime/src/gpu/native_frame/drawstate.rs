@@ -851,24 +851,33 @@ pub fn clip_plane_bits(clip: u32) -> u32 {
 /// each pixel of a 2x2 quad. RADV writes the one Vulkan mask into all four (`radv_emit_sample_mask`: `mask | mask << 16`,
 /// twice), so a state whose four masks differ has no Vulkan mask. The mask returned is the two Vulkan words: the 16 bits
 /// (the hardware has at most 16 samples) with the bits above them set, which Vulkan ignores for a sample count of at most 16.
+/// `sample_mask` compares all sixteen bits (a draw of 16 samples); `sample_mask_of` only the bits of the draw's sample count.
 pub fn sample_mask(w0: u32, w1: u32) -> Result<[u32; 2], &'static str> {
-    admit_sample_mask(&mut rdna::seal::Evaluation::off(), w0, w1)
+    sample_mask_of(w0, w1, 16)
+}
+
+/// `sample_mask` for a draw of `samples` (covpa2r): only the first `samples` bits of each pixel's mask are samples of the draw (Vulkan, fragops, Sample Mask:
+/// "bit i of the mask ... sample i"; a bit at or above the count selects no sample, and RADV's one mask written to all four pixels has no pixel to differ in
+/// them), so masks that differ only above the count are one mask. The returned words are the first pixel's, as before. Cost: one `and`.
+pub fn sample_mask_of(w0: u32, w1: u32, samples: u32) -> Result<[u32; 2], &'static str> {
+    admit_sample_mask(&mut rdna::seal::Evaluation::off(), w0, w1, samples)
 }
 
 #[inline]
 pub(super) fn admit_sample_mask<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, w0: u32, w1: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, w0: u32, w1: u32, samples: u32,
 ) -> Result<[u32; 2], &'static str> {
-    let result = sample_mask_predicate(evaluation, w0, w1);
+    let result = sample_mask_predicate(evaluation, w0, w1, samples);
     rdna::consume_decision!(P, evaluation, "draw.state.sample_mask.consume", result)
 }
 
 #[inline]
 fn sample_mask_predicate<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, w0: u32, w1: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, w0: u32, w1: u32, samples: u32,
 ) -> Result<[u32; 2], &'static str> {
     let m = w0 & 0xFFFF;
-    if [w0 >> 16, w1 & 0xFFFF, w1 >> 16].iter().any(|&x| x != m) {
+    let keep = if samples >= 16 { 0xFFFF } else { (1u32 << samples) - 1 };
+    if [w0 >> 16, w1 & 0xFFFF, w1 >> 16].iter().any(|&x| (x ^ m) & keep != 0) {
         return rdna::decide!(P, evaluation, "draw.state.sample_mask.nonuniform", Err(refusal::SAMPLE_MASK_PIXELS));
     }
     rdna::decide!(P, evaluation, "draw.state.sample_mask.uniform", Ok([m | 0xFFFF_0000, !0]))
@@ -1475,7 +1484,7 @@ pub enum Kind {
     /// PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE, the sample locations, centroid priorities and MSAA fields behind
     /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (a one-sample draw never reads them; a multisampled draw's are `msaa::decide`'s, each a value or a named
     /// refusal, and the draw's sample locations, centroid priorities and AA_CONFIG fields are there decided), the conservative rasterization parameters
-    /// behind OVER_RAST_ENABLE and UNDER_RAST_ENABLE, the stereo state behind PA_STEREO_CNTL, the shading rate combiners behind
+    /// behind OVER_RAST_ENABLE and UNDER_RAST_ENABLE, the stereo state behind GE_STEREO_CNTL (`vgt_state_unproven`: PA_STEREO_CNTL's five fields), the geometry stage's cut flag (PA_CL_VS_OUT_CNTL.USE_VTX_GS_CUT_FLAG) behind the refused GS_EN, the shading rate combiners behind
     /// the vertex shading rate output.
     Gated,
     /// The field must hold this value (an enable or mode field of a hardware function Vulkan has no state for is 0, by the
@@ -1616,10 +1625,14 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Is(0), Need::Always, "ctx-0529", "PA_CL_CLIP_CNTL.VTE_VPORT_PROVOKE_DISABLE", 0x28810, 1, 0x0, 25, 1),
     f!(Kind::Is(0), Need::Always, "ctx-0532", "PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA", 0x28810, 1, 0x0, 28, 1),
     // PA_SU_SC_MODE_CNTL
-    f!(Kind::Is(0), Need::Always, "ctx-0541", "PA_SU_SC_MODE_CNTL.POLY_OFFSET_PARA_ENABLE", 0x28814, 1, 0x0, 13, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0545", "PA_SU_SC_MODE_CNTL.MULTI_PRIM_IB_ENA", 0x28814, 1, 0x0, 21, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0546", "PA_SU_SC_MODE_CNTL.RIGHT_TRIANGLE_ALTERNATE_GRADIENT_REF", 0x28814, 1, 0x0, 22, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0547", "PA_SU_SC_MODE_CNTL.NEW_QUAD_DECOMPOSITION", 0x28814, 1, 0x0, 23, 1),
+    // POLY_OFFSET_PARA_ENABLE (covpa2r): depth bias of line and point primitives, read by `pastate::para_bias` (RADV writes 0 for every Vulkan state, `radv_cmd_buffer.c` PA_SU_SC_MODE_CNTL; Vulkan, primsrast, Depth Bias: a polygon's fragments only).
+    f!(Kind::Free, Need::Always, "ctx-0541", "PA_SU_SC_MODE_CNTL.POLY_OFFSET_PARA_ENABLE", 0x28814, 1, 0x0, 13, 1),
+    // MULTI_PRIM_IB_ENA (covpa2r, best evidence: the register database's field name, a multi primitive index buffer): restart is VGT_MULTI_PRIM_IB_RESET_EN's (`restart`), stipple reset PA_SC_LINE_STIPPLE.AUTO_RESET_CNTL's (`pastate::line_stipple`); RADV writes 0 (`radv_cmd_buffer.c` PA_SU_SC_MODE_CNTL).
+    f!(Kind::Free, Need::Always, "ctx-0545", "PA_SU_SC_MODE_CNTL.MULTI_PRIM_IB_ENA", 0x28814, 1, 0x0, 21, 1),
+    // RIGHT_TRIANGLE_ALTERNATE_GRADIENT_REF (covpa2r, best evidence: the field name, the reference vertex of the attribute gradient of a right triangle): Vulkan leaves interpolation precision to the implementation (primsrast, Interpolation); RADV writes 0.
+    f!(Kind::Free, Need::Always, "ctx-0546", "PA_SU_SC_MODE_CNTL.RIGHT_TRIANGLE_ALTERNATE_GRADIENT_REF", 0x28814, 1, 0x0, 22, 1),
+    // NEW_QUAD_DECOMPOSITION (covpa2r, best evidence: the field name): quad and polygon primitive types are refused by the primitive rule; a rectangle list is a parallelogram whose two triangle splits are one plane, so the split changes neither coverage (the tie rule) nor interpolation; RADV writes 0.
+    f!(Kind::Free, Need::Always, "ctx-0547", "PA_SU_SC_MODE_CNTL.NEW_QUAD_DECOMPOSITION", 0x28814, 1, 0x0, 23, 1),
     f!(Kind::Free, Need::Always, "ctx-0548", "PA_SU_SC_MODE_CNTL.KEEP_TOGETHER_ENABLE", 0x28814, 1, 0x0, 24, 1),
     // PA_CL_VTE_CNTL
     f!(Kind::Is(1), Need::Always, "ctx-0557", "PA_CL_VTE_CNTL.VTX_W0_FMT", 0x28818, 1, 0x0, 10, 1),
@@ -1630,7 +1643,8 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Gated, Need::Always, "ctx-0581", "PA_CL_VS_OUT_CNTL.VS_OUT_CCDIST0_VEC_ENA", 0x2881C, 1, 0x0, 22, 1),
     f!(Kind::Gated, Need::Always, "ctx-0582", "PA_CL_VS_OUT_CNTL.VS_OUT_CCDIST1_VEC_ENA", 0x2881C, 1, 0x0, 23, 1),
     f!(Kind::Gated, Need::Always, "ctx-0583", "PA_CL_VS_OUT_CNTL.VS_OUT_MISC_SIDE_BUS_ENA", 0x2881C, 1, 0x0, 24, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0584", "PA_CL_VS_OUT_CNTL.USE_VTX_GS_CUT_FLAG", 0x2881C, 1, 0x0, 25, 1),
+    // USE_VTX_GS_CUT_FLAG (covpa2r): a GS cut flag exists only with a geometry stage, and VGT_SHADER_STAGES_EN.GS_EN is refused (`vgt_state_unproven`, draw/vgt.rs); gated behind that refusal.
+    f!(Kind::Gated, Need::Always, "ctx-0584", "PA_CL_VS_OUT_CNTL.USE_VTX_GS_CUT_FLAG", 0x2881C, 1, 0x0, 25, 1),
     f!(Kind::Gated, Need::Always, "ctx-0587", "PA_CL_VS_OUT_CNTL.BYPASS_VTX_RATE_COMBINER", 0x2881C, 1, 0x0, 29, 1),
     f!(Kind::Gated, Need::Always, "ctx-0588", "PA_CL_VS_OUT_CNTL.BYPASS_PRIM_RATE_COMBINER", 0x2881C, 1, 0x0, 30, 1),
     // PA_CL_NANINF_CNTL
@@ -1686,11 +1700,12 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Is(0), Need::Always, "ctx-0632", "PA_SU_OVER_RASTERIZATION_CNTL.DISCARD_0_AREA_RECTANGLES", 0x2883C, 1, 0x0, 3, 1),
     f!(Kind::Is(0), Need::Always, "ctx-0633", "PA_SU_OVER_RASTERIZATION_CNTL.USE_PROVOKING_ZW", 0x2883C, 1, 0x0, 4, 1),
     // PA_STEREO_CNTL
-    f!(Kind::Is(0), Need::Always, "ctx-0634", "PA_STEREO_CNTL.STEREO_MODE", 0x28840, 1, 0x0, 1, 4),
-    f!(Kind::Is(0), Need::Always, "ctx-0635", "PA_STEREO_CNTL.RT_SLICE_MODE", 0x28840, 1, 0x0, 5, 3),
-    f!(Kind::Is(0), Need::Always, "ctx-0636", "PA_STEREO_CNTL.RT_SLICE_OFFSET", 0x28840, 1, 0x0, 8, 4),
-    f!(Kind::Is(0), Need::Always, "ctx-0637", "PA_STEREO_CNTL.VP_ID_MODE", 0x28840, 1, 0x0, 16, 3),
-    f!(Kind::Is(0), Need::Always, "ctx-0638", "PA_STEREO_CNTL.VP_ID_OFFSET", 0x28840, 1, 0x0, 19, 4),
+    // PA_STEREO_CNTL (covpa2r): the second view of a stereo draw (PAL gfx9GraphicsPipeline.cpp: GE_STEREO_CNTL.EN_STEREO is the enable; VP_ID_OFFSET and RT_SLICE_OFFSET act only on the second view it makes). Any GE_STEREO_CNTL word but 0 is refused (`vgt_state_unproven:GE_STEREO_CNTL`), so the five fields are gated behind it. The PC way of EN_STEREO (a multiview view mask for the slices, ViewportIndex for the offset) belongs to GE_STEREO_CNTL.
+    f!(Kind::Gated, Need::Always, "ctx-0634", "PA_STEREO_CNTL.STEREO_MODE", 0x28840, 1, 0x0, 1, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0635", "PA_STEREO_CNTL.RT_SLICE_MODE", 0x28840, 1, 0x0, 5, 3),
+    f!(Kind::Gated, Need::Always, "ctx-0636", "PA_STEREO_CNTL.RT_SLICE_OFFSET", 0x28840, 1, 0x0, 8, 4),
+    f!(Kind::Gated, Need::Always, "ctx-0637", "PA_STEREO_CNTL.VP_ID_MODE", 0x28840, 1, 0x0, 16, 3),
+    f!(Kind::Gated, Need::Always, "ctx-0638", "PA_STEREO_CNTL.VP_ID_OFFSET", 0x28840, 1, 0x0, 19, 4),
     // PA_STATE_STEREO_X
     f!(Kind::Gated, Need::Always, "ctx-0639", "PA_STATE_STEREO_X.raw", 0x28844, 1, 0x0, 0, 32),
     // PA_CL_VRS_CNTL
@@ -1706,7 +1721,8 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Gated, Need::Always, "ctx-0653", "PA_SC_LINE_STIPPLE.PATTERN_BIT_ORDER", 0x28A0C, 1, 0x0, 28, 1),
     f!(Kind::Gated, Need::Always, "ctx-0654", "PA_SC_LINE_STIPPLE.AUTO_RESET_CNTL", 0x28A0C, 1, 0x0, 29, 2),
     // PA_SC_MODE_CNTL_0
-    f!(Kind::Is(0), Need::Always, "ctx-0698", "PA_SC_MODE_CNTL_0.MSAA_ENABLE", 0x28A48, 1, 0x0, 0, 1),
+    // MSAA_ENABLE (covpa2r): `msaa::decide` reads it for every sample count (RADV `msaa_enable`: more than one sample, or one sample at the application's location).
+    f!(Kind::Gated, Need::Always, "ctx-0698", "PA_SC_MODE_CNTL_0.MSAA_ENABLE", 0x28A48, 1, 0x0, 0, 1),
     f!(Kind::Free, Need::Always, "ctx-0700", "PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE", 0x28A48, 1, 0x0, 2, 1),
     f!(Kind::Free, Need::Always, "ctx-0701", "PA_SC_MODE_CNTL_0.SEND_UNLIT_STILES_TO_PKR", 0x28A48, 1, 0x0, 3, 1),
     f!(Kind::Free, Need::Always, "ctx-0702", "PA_SC_MODE_CNTL_0.ALTERNATE_RBS_PER_TILE", 0x28A48, 1, 0x0, 5, 1),
@@ -1721,17 +1737,22 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Free, Need::Always, "ctx-0710", "PA_SC_MODE_CNTL_1.TILE_WALK_ORDER_ENABLE", 0x28A4C, 1, 0x0, 8, 1),
     f!(Kind::Free, Need::Always, "ctx-0711", "PA_SC_MODE_CNTL_1.TILE_COVER_DISABLE", 0x28A4C, 1, 0x0, 9, 1),
     f!(Kind::Free, Need::Always, "ctx-0712", "PA_SC_MODE_CNTL_1.TILE_COVER_NO_SCISSOR", 0x28A4C, 1, 0x0, 10, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0713", "PA_SC_MODE_CNTL_1.ZMM_LINE_EXTENT", 0x28A4C, 1, 0x0, 11, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0714", "PA_SC_MODE_CNTL_1.ZMM_LINE_OFFSET", 0x28A4C, 1, 0x0, 12, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0715", "PA_SC_MODE_CNTL_1.ZMM_RECT_EXTENT", 0x28A4C, 1, 0x0, 13, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0716", "PA_SC_MODE_CNTL_1.KILL_PIX_POST_HI_Z", 0x28A4C, 1, 0x0, 14, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0717", "PA_SC_MODE_CNTL_1.KILL_PIX_POST_DETAIL_MASK", 0x28A4C, 1, 0x0, 15, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0718", "PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE", 0x28A4C, 1, 0x0, 16, 1),
+    // ZMM_LINE_EXTENT, ZMM_LINE_OFFSET, ZMM_RECT_EXTENT (covpa2r, best evidence: the field names, the Z min and max extent of a line or rectangle for the hierarchical Z range): RADV writes none of them and passes Vulkan's line and rectangle tests with 0 (`radv_cmd_buffer.c` PA_SC_MODE_CNTL_1); Vulkan's fragment result does not depend on early-test acceleration (fragops).
+    f!(Kind::Free, Need::Always, "ctx-0713", "PA_SC_MODE_CNTL_1.ZMM_LINE_EXTENT", 0x28A4C, 1, 0x0, 11, 1),
+    f!(Kind::Free, Need::Always, "ctx-0714", "PA_SC_MODE_CNTL_1.ZMM_LINE_OFFSET", 0x28A4C, 1, 0x0, 12, 1),
+    f!(Kind::Free, Need::Always, "ctx-0715", "PA_SC_MODE_CNTL_1.ZMM_RECT_EXTENT", 0x28A4C, 1, 0x0, 13, 1),
+    // KILL_PIX_POST_HI_Z: read by `pastate::decide` (only where EXEC_ON_HIER_FAIL is set).
+    f!(Kind::Free, Need::Always, "ctx-0716", "PA_SC_MODE_CNTL_1.KILL_PIX_POST_HI_Z", 0x28A4C, 1, 0x0, 14, 1),
+    // KILL_PIX_POST_DETAIL_MASK (covpa2r, best evidence): pixels whose AA mask leaves no sample are dropped before shading, which Vulkan's sample mask test does too (fragops, Sample mask test precedes fragment shading); RADV writes 0.
+    f!(Kind::Free, Need::Always, "ctx-0717", "PA_SC_MODE_CNTL_1.KILL_PIX_POST_DETAIL_MASK", 0x28A4C, 1, 0x0, 15, 1),
+    // PS_ITER_SAMPLE (covpa2r): one sample is one invocation whatever the bit (Vulkan, primsrast, Sample Shading: max(ceil(minSampleShading x rasterizationSamples), 1)); a multisampled draw's is `msaa::decide`'s (`msaa_ps_iter_inconsistent`). RADV writes it only for more than one iterated sample.
+    f!(Kind::Free, Need::Always, "ctx-0718", "PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE", 0x28A4C, 1, 0x0, 16, 1),
     f!(Kind::Free, Need::Always, "ctx-0719", "PA_SC_MODE_CNTL_1.MULTI_SHADER_ENGINE_PRIM_DISCARD_ENABLE", 0x28A4C, 1, 0x0, 17, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0720", "PA_SC_MODE_CNTL_1.MULTI_GPU_SUPERTILE_ENABLE", 0x28A4C, 1, 0x0, 18, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0721", "PA_SC_MODE_CNTL_1.GPU_ID_OVERRIDE_ENABLE", 0x28A4C, 1, 0x0, 19, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0722", "PA_SC_MODE_CNTL_1.GPU_ID_OVERRIDE", 0x28A4C, 1, 0x0, 20, 4),
-    f!(Kind::Is(0), Need::Always, "ctx-0723", "PA_SC_MODE_CNTL_1.MULTI_GPU_PRIM_DISCARD_ENABLE", 0x28A4C, 1, 0x0, 24, 1),
+    // MULTI_GPU_SUPERTILE_ENABLE, GPU_ID_OVERRIDE_ENABLE, GPU_ID_OVERRIDE, MULTI_GPU_PRIM_DISCARD_ENABLE (covpa2r, best evidence: the field names and PAL's counter PERF_PAPC_SU_MULTI_GPU_PRIM_FILTER_CULL): the split of one frame's work between GPUs. The engine renders on one device (a Vulkan device group of one covers the whole render area). RADV writes none (`radv_cmd_buffer.c` PA_SC_MODE_CNTL_1).
+    f!(Kind::Free, Need::Always, "ctx-0720", "PA_SC_MODE_CNTL_1.MULTI_GPU_SUPERTILE_ENABLE", 0x28A4C, 1, 0x0, 18, 1),
+    f!(Kind::Free, Need::Always, "ctx-0721", "PA_SC_MODE_CNTL_1.GPU_ID_OVERRIDE_ENABLE", 0x28A4C, 1, 0x0, 19, 1),
+    f!(Kind::Free, Need::Always, "ctx-0722", "PA_SC_MODE_CNTL_1.GPU_ID_OVERRIDE", 0x28A4C, 1, 0x0, 20, 4),
+    f!(Kind::Free, Need::Always, "ctx-0723", "PA_SC_MODE_CNTL_1.MULTI_GPU_PRIM_DISCARD_ENABLE", 0x28A4C, 1, 0x0, 24, 1),
     f!(Kind::Free, Need::Always, "ctx-0724", "PA_SC_MODE_CNTL_1.FORCE_EOV_CNTDWN_ENABLE", 0x28A4C, 1, 0x0, 25, 1),
     f!(Kind::Free, Need::Always, "ctx-0725", "PA_SC_MODE_CNTL_1.FORCE_EOV_REZ_ENABLE", 0x28A4C, 1, 0x0, 26, 1),
     // OUT_OF_ORDER_PRIMITIVE_ENABLE (bit 27): RADV sets it only for VK_AMD_rasterization_order RELAXED (`uses_out_of_order_rast`, r6c radv_cmd_buffer.c
@@ -1825,9 +1846,10 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Free, Need::Always, "ctx-0965", "PA_SC_BINNER_CNTL_0.FPOVS_PER_BATCH", 0x28C44, 1, 0x0, 19, 8),
     f!(Kind::Free, Need::Always, "ctx-0966", "PA_SC_BINNER_CNTL_0.OPTIMAL_BIN_SELECTION", 0x28C44, 1, 0x0, 27, 1),
     f!(Kind::Free, Need::Always, "ctx-0967", "PA_SC_BINNER_CNTL_0.FLUSH_ON_BINNING_TRANSITION", 0x28C44, 1, 0x0, 28, 1),
-    // BIN_MAPPING_MODE (bits 30:29): NONE 0 and RTA_INDEX 1 are binning by render target index (scheduling, taken); POPS 2 and the
-    // undefined 3 have bit 30 set and are refused: primitive ordered pixel shading has no Vulkan state here.
-    f!(Kind::Is(0), Need::Always, "ctx-0968", "PA_SC_BINNER_CNTL_0.BIN_MAPPING_MODE", 0x28C44, 1, 0x0, 30, 1),
+    // BIN_MAPPING_MODE (bits 30:29, covpa2r): NONE 0, RTA_INDEX 1 and POPS 2 are how the binner orders its bins (scheduling; Vulkan's rasterization order result and
+    // its fragment shader interlock hold without it: RADV never sets the field, `radv_cmd_buffer.c` binner words and POPS); 3 has no name in the register database
+    // (`gfx103.json`) and is refused by `pastate::decide` as `binner_mapping_undefined`. Read by `pastate::decide`.
+    f!(Kind::Free, Need::Always, "ctx-0968", "PA_SC_BINNER_CNTL_0.BIN_MAPPING_MODE", 0x28C44, 1, 0x0, 29, 2),
     // PA_SC_BINNER_CNTL_1
     f!(Kind::Free, Need::Always, "ctx-0969", "PA_SC_BINNER_CNTL_1.MAX_ALLOC_COUNT", 0x28C48, 1, 0x0, 0, 16),
     f!(Kind::Free, Need::Always, "ctx-0970", "PA_SC_BINNER_CNTL_1.MAX_PRIM_PER_BATCH", 0x28C48, 1, 0x0, 16, 16),
@@ -1847,8 +1869,10 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Gated, Need::Always, "ctx-0981", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNCERTAINTY_REGION_MODE", 0x28C4C, 1, 0x0, 16, 2),
     f!(Kind::Gated, Need::Always, "ctx-0982", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OUTER_UNCERTAINTY_EDGERULE_OVERRIDE", 0x28C4C, 1, 0x0, 18, 1),
     f!(Kind::Gated, Need::Always, "ctx-0983", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.INNER_UNCERTAINTY_EDGERULE_OVERRIDE", 0x28C4C, 1, 0x0, 19, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0984", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.NULL_SQUAD_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 20, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0985", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.COVERAGE_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 21, 1),
+    // NULL_SQUAD_AA_MASK_ENABLE (covpa2r, best evidence): RADV writes 1 for its off form and the console's clear state is 0; the field is no more than the null primitive's AA mask. Read by `pastate::conservative`, which takes both values in the off form and matches the two on words exactly.
+    f!(Kind::Free, Need::Always, "ctx-0984", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.NULL_SQUAD_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 20, 1),
+    // COVERAGE_AA_MASK_ENABLE: read by `pastate::conservative` (bit 21 stays `conservative_word_unsourced`: no AMD-authored code writes it).
+    f!(Kind::Free, Need::Always, "ctx-0985", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.COVERAGE_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 21, 1),
     f!(Kind::Free, Need::Always, "ctx-0986", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.PREZ_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 22, 1),
     f!(Kind::Free, Need::Always, "ctx-0987", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.POSTZ_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 23, 1),
     f!(Kind::Free, Need::Always, "ctx-0988", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.CENTROID_SAMPLE_OVERRIDE", 0x28C4C, 1, 0x0, 24, 1),
@@ -2016,8 +2040,8 @@ pub fn raster_registers(regs: &Regs, lines: bool, points: bool) -> Result<(), &'
 }
 
 /// `raster_registers` for a draw of `msaa` (more than one sample, `msaa::decide`): PA_SC_MODE_CNTL_0.MSAA_ENABLE (bit 0, row ctx-0698) and
-/// PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE (bit 16, row ctx-0718) are the multisample state's own, decided there (`msaa::refusal::MSAA_DISABLED`,
-/// `PS_ITER_INCONSISTENT`), so they are left out here; a one-sample draw holds both clear as it always did. Same cost: the skip is one `and`.
+/// PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE (bit 16, row ctx-0718) are the multisample state's own, decided there for every count (`msaa::decide`,
+/// `PS_ITER_INCONSISTENT`), and neither is in the table (covpa2r), so the draw's count changes nothing here. Same cost.
 pub fn raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -> Result<(), &'static str> {
     admit_raster_registers_ms(&mut rdna::seal::Evaluation::off(), regs, lines, points, msaa)
 }
@@ -2058,12 +2082,9 @@ fn raster_registers_ms_predicate<P: rdna::seal::EvaluationPolicy>(
     }
 }
 
-fn raster_skip(msaa: bool, address: u32) -> u32 {
-    match (msaa, address) {
-        (true, 0x28A48) => 1,
-        (true, 0x28A4C) => 1 << 16,
-        _ => 0,
-    }
+fn raster_skip(_msaa: bool, _address: u32) -> u32 {
+    // No field is left out for a multisampled draw any more: MSAA_ENABLE is `Gated` and PS_ITER_SAMPLE `Free` (covpa2r), both `msaa::decide`'s.
+    0
 }
 
 pub(super) fn observe_raster(regs: &Regs, lines: Option<bool>, points: Option<bool>, msaa: bool, evidence: &mut super::issue::allwhy::Evidence) {
@@ -2769,16 +2790,16 @@ mod tests {
             }
         }
         assert!(tried > 100);
-        // Multisampled: MSAA_ENABLE (ctx-0698, bit 0 of 0x28A48) and PS_ITER_SAMPLE (ctx-0718, bit 16 of 0x28A4C) are not this table's; every other
-        // checked row refuses as before, and so does every other bit of those two registers.
+        // Multisampled: MSAA_ENABLE (ctx-0698, bit 0 of 0x28A48) and PS_ITER_SAMPLE (ctx-0718, bit 16 of 0x28A4C) are not this table's for any count
+        // (covpa2r: `msaa::decide` reads them), so either value is taken at one sample and at several; every checked row refuses as before.
         for (addr, bit) in [(0x28A48u32, 0u32), (0x28A4C, 16)] {
             let mut r = raster_baseline();
             let w = ctx(&r, addr) ^ (1 << bit);
             set(&mut r, addr, w);
-            assert!(raster_registers(&r, false, false).is_err(), "{addr:#x} bit {bit} one sample");
+            assert_eq!(raster_registers(&r, false, false), Ok(()), "{addr:#x} bit {bit} one sample");
             assert_eq!(raster_registers_ms(&r, false, false, true), Ok(()), "{addr:#x} bit {bit} multisampled");
         }
-        for f in FIELDS.iter().filter(|f| matches!(f.kind, Kind::Is(_)) && !matches!((f.addr, f.lo), (0x28A48, 0) | (0x28A4C, 16))) {
+        for f in FIELDS.iter().filter(|f| matches!(f.kind, Kind::Is(_))) {
             for i in 0..f.count {
                 for v in values(f.bits) {
                     let mut r = raster_baseline();
@@ -2810,9 +2831,8 @@ mod tests {
         assert_eq!(ok(0, 0, 1 << 28, 0, 0xFFFF, false), Ok(()));
         // The stereo state through its modes and the shading rate combiners through their modes (the line stipple and the conservative
         // rasterization have their own rules, `pastate`).
+        // (PA_STEREO_CNTL is behind GE_STEREO_CNTL, refused by `vgt_state_unproven`; MSAA_ENABLE is `msaa::decide`'s: covpa2r.)
         for (addr, bit, name) in [
-            (0x28A48, 0, "raster_state:PA_SC_MODE_CNTL_0.MSAA_ENABLE"),
-            (0x28840, 1, "raster_state:PA_STEREO_CNTL.STEREO_MODE"),
             (0x28848, 0, "raster_state:PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE"),
         ] {
             let mut r = raster_baseline();
@@ -3135,14 +3155,9 @@ mod tests {
         let unit = (8 | (8 << 16), 8 | (8 << 16));
         assert_eq!(points(p, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Ok(POINT_SIZE_VERTEX));
         assert_eq!(points(vk::PrimitiveTopology::TRIANGLE_LIST, vk::PolygonMode::FILL, 1 << 16, unit.0, unit.1), Ok(8));
-        // The geometry cut flag output is the table's (the edge flag is `vs_out_outputs`' rule); the misc, clip distance slot and side bus enables and
+        // The geometry cut flag output (bit 25) is gated behind the refused geometry stage (covpa2r); the misc, clip distance slot and side bus enables and
         // the shading rate combiner bypasses are carried by the outputs above and read by nothing alone.
-        for bit in [25] {
-            let mut r = raster_baseline();
-            set(&mut r, 0x2881C, 1 << bit);
-            assert!(raster_registers(&r, false, false).is_err(), "bit {bit}");
-        }
-        for bit in [17, 21, 22, 23, 24, 29, 30] {
+        for bit in [17, 21, 22, 23, 24, 25, 29, 30] {
             let mut r = raster_baseline();
             set(&mut r, 0x2881C, 1 << bit);
             assert_eq!(raster_registers(&r, false, false), Ok(()), "bit {bit}");
@@ -3327,7 +3342,7 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 200, "{checked}");
+        assert!(checked > 100, "{checked}");
         // No exception: every console default meets its rule (the PA_SC_LINE_CNTL default 0x1000 sets DX10_DIAMOND_TEST_ENA, which is
         // the Vulkan Bresenham line mode by `line_mode`, not a refusal).
         assert!(bad.is_empty(), "{bad:?}");

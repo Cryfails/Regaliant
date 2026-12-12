@@ -42,9 +42,14 @@ pub mod refusal {
     /// PA_SC_AA_CONFIG.MAX_SAMPLE_DIST (bits 16:13) is not the largest distance of a sample from the pixel centre in the game's own sample
     /// locations (RADV and radeonsi write that value, `radv_emit_rasterization_samples`).
     pub const MAX_SAMPLE_DIST: &str = "msaa_max_sample_dist_differs";
-    /// PA_SC_MODE_CNTL_0.MSAA_ENABLE (bit 0) is clear for a multisampled draw (GL's multisample-disabled rasterization of a multisampled target:
-    /// every sample at the pixel centre, which Vulkan has no state for).
+    /// PA_SC_MODE_CNTL_0.MSAA_ENABLE (bit 0) is clear for a multisampled draw: no longer a refusal (covpa2r). GL's multisample-disabled rasterization is
+    /// fragment-centre rasterization with full coverage (OpenGL 4.6, 14.3.1; radeonsi `si_state.c` writes MSAA_ENABLE from the GL multisample enable), which
+    /// `decide` gives as every sample at the pixel centre (custom locations of zero). The name stays for the tests and the holes files that name it.
     pub const MSAA_DISABLED: &str = "msaa_enable_clear";
+    /// A one-sample draw (MSAA_ENABLE set: RADV `msaa_enable = rasterization_samples > 1 || enable_1x_user_sample_locs`, one sample at the application's
+    /// location) with a sample location away from the pixel centre and a depth or stencil plane bound: the plane's depth history is tracked for the
+    /// multisampled counts only (`depth_pattern`), so the draw is named; a colour-only draw takes the location as VK_EXT_sample_locations state with one sample.
+    pub const ONE_SAMPLE_LOCATION_DEPTH: &str = "msaa_one_sample_location_depth";
     /// DB_EQAA MAX_ANCHOR_SAMPLES, MASK_EXPORT_NUM_SAMPLES or ALPHA_TO_MASK_NUM_SAMPLES (each the log2 of a count) is not the count RADV writes for
     /// the draw: the anchor count is the larger of the depth plane's and the rasterizer's, the other two the rasterizer's.
     pub const EQAA_SAMPLES: &str = "msaa_eqaa_samples_differ";
@@ -147,10 +152,10 @@ pub fn vulkan_location(nibble: u8) -> (f32, f32) {
 }
 
 /// The locations to set as VK_EXT_sample_locations state for a draw of `samples` fragments, None for none: the game's own, or, on a device whose standard
-/// locations are not the Vulkan table's (`standardSampleLocations` false), the table itself. One sample: never. The one rule of the draw's state
+/// locations are not the Vulkan table's (`standardSampleLocations` false), the table itself. One sample: only the game's own location (`one_sample`). The one rule of the draw's state
 /// (`emit::State`) and of the depth image's layout transitions (`depth_locations`).
 pub fn locations_to_set(samples: u32, locations: &Locations, standard_device: bool) -> Option<(bool, [u8; 32])> {
-    if samples <= 1 {
+    if samples <= 1 && !matches!(locations, Locations::Custom { .. }) {
         return None;
     }
     match locations {
@@ -184,7 +189,7 @@ pub fn depth_pattern(samples: u32, locations: &Locations) -> Option<(u32, bool, 
 /// the per-count grid dimension. VkPhysicalDeviceSampleLocationsPropertiesEXT reports the coordinate range
 /// and subpixel precision. The input coordinates are exact multiples of 1/16.
 pub fn locations_offered(caps: crate::gpu::native_pass::direct::device::Capabilities, samples: u32, grid2: bool, packed: &[u8; 32]) -> bool {
-    if !matches!(samples, 2 | 4 | 8 | 16) || (grid2 && samples == 16) {
+    if !matches!(samples, 1 | 2 | 4 | 8 | 16) || (grid2 && samples == 16) {
         return false;
     }
     let grid = if grid2 { 2 } else { 1 };
@@ -378,14 +383,14 @@ pub(super) fn observe(regs: &Regs, log2: u32, depth: bool, z_log2: u32, stop: &m
 }
 
 fn decide_into(regs: &Regs, log2: u32, depth: bool, z_log2: u32, mut refuse: impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<Raster, &'static str> {
+    // PA_SC_MODE_CNTL_0.MSAA_ENABLE (bit 0): RADV `msaa_enable = rasterization_samples > 1 || enable_1x_user_sample_locs` (`radv_cmd_buffer.c`
+    // `radv_emit_msaa_state`); GL's multisample enable (radeonsi `si_state.c`). One load per decode.
+    let enabled = ctx(regs, 0x28A48) & 1 != 0;
     if log2 == 0 {
-        return Ok(Raster::ONE);
+        // One sample with the bit clear: what every draw of the saved frames is. With it set the sample is at the application's location.
+        return if enabled { one_sample(regs, depth, &mut refuse) } else { Ok(Raster::ONE) };
     }
     let samples = 1u32 << log2;
-    // PA_SC_MODE_CNTL_0.MSAA_ENABLE: RADV `msaa_enable = rasterization_samples > 1`.
-    if ctx(regs, 0x28A48) & 1 == 0 {
-        refuse(refusal::MSAA_DISABLED)?;
-    }
     let aa = ctx(regs, 0x28BE0);
     if aa & !AA_CONFIG_NAMED != 0 || aa & (1 << 4 | 3 << 24 | 1 << 28) != 0 {
         refuse(refusal::AA_CONFIG_FIELD)?;
@@ -409,6 +414,13 @@ fn decide_into(regs: &Regs, log2: u32, depth: bool, z_log2: u32, mut refuse: imp
         refuse(refusal::PS_SAMPLE_RATE)?;
     }
     let per_sample = ps_iter > 0;
+    if !enabled {
+        // Multisampling off on a multisampled target (OpenGL 4.6, 14.3.1: "If MULTISAMPLE is disabled, multisample rasterization of all primitives is
+        // equivalent to single-sample (fragment-centre) rasterization, except that the fragments' coverage is set to full coverage"): every sample at the
+        // pixel centre, each covered exactly when the centre is. The locations, MAX_SAMPLE_DIST and centroid words are not used by the hardware then (best
+        // evidence: radeonsi writes the locations only for an enabled state), so they are not read.
+        return Ok(Raster { samples, locations: Locations::Custom { grid2: false, packed: [0; 32] }, per_sample });
+    }
     // Sample locations of the four pixels of a quad, then what depends on them.
     let packed = read_locations(regs, samples);
     let std = standard(samples).ok_or(refusal::SAMPLES_UNSUPPORTED)?;
@@ -445,6 +457,36 @@ fn decide_into(regs: &Regs, log2: u32, depth: bool, z_log2: u32, mut refuse: imp
         Locations::Custom { grid2, packed: out }
     };
     Ok(Raster { samples, locations, per_sample })
+}
+
+/// A one-sample draw with PA_SC_MODE_CNTL_0.MSAA_ENABLE set (the register's first location word of each of the four pixels, `LOCATION_BASES`; RADV
+/// `radv_emit_sample_locations_state` writes the 1x user location as sample 0): the centre in all four pixels is the standard one-sample rasterization
+/// (`Raster::ONE`, the 1x standard location is the centre); another location is VK_EXT_sample_locations state with one sample (`Locations::Custom`, the
+/// device's `sampleLocationSampleCounts` decides at recording, `sample_locations_not_offered`), with MAX_SAMPLE_DIST the largest distance as for more
+/// samples. A depth or stencil plane bound with such a location is `msaa_one_sample_location_depth`.
+fn one_sample(regs: &Regs, depth: bool, refuse: &mut impl FnMut(&'static str) -> Result<(), &'static str>) -> Result<Raster, &'static str> {
+    let packed = read_locations(regs, 1);
+    if packed.iter().all(|p| p[0] == 0) {
+        return Ok(Raster::ONE);
+    }
+    if depth {
+        refuse(refusal::ONE_SAMPLE_LOCATION_DEPTH)?;
+    }
+    let dist = |v: u8| i32::from(((v & 0xF) as i8) << 4 >> 4).abs().max(i32::from(((v >> 4) as i8) << 4 >> 4).abs());
+    let max_dist = packed.iter().map(|p| dist(p[0])).max().unwrap_or(0) as u32;
+    if (ctx(regs, 0x28BE0) >> 13) & 0xF != max_dist {
+        refuse(refusal::MAX_SAMPLE_DIST)?;
+    }
+    let grid2 = packed[1..].iter().any(|p| p[0] != packed[0][0]);
+    let mut out = [0u8; 32];
+    if grid2 {
+        for (p, locs) in packed.iter().enumerate() {
+            out[8 * p] = locs[0];
+        }
+    } else {
+        out[0] = packed[0][0];
+    }
+    Ok(Raster { samples: 1, locations: Locations::Custom { grid2, packed: out }, per_sample: false })
 }
 
 /// How the pixel stage of a draw meets the samples (`rdna::translate::SampleMode`), from the same words `decide` reads and the layout word of the stage
@@ -636,6 +678,8 @@ mod tests {
         for a in [0x28A48, 0x28BE0, 0x28804, 0x28BD4, 0x28BD8, 0x28BF8, 0x28A4C] {
             set(&mut r, a, 0xFFFF_FFFF);
         }
+        // (With MSAA_ENABLE set the first location word of each pixel is read, `one_sample`: the console's clear state has it clear.)
+        set(&mut r, 0x28A48, 0xFFFF_FFFE);
         assert_eq!(decide(&r, 0, true, 0), Ok(Raster::ONE));
         assert_eq!(Raster::default(), Raster::ONE);
         let mut cleared = Regs::fresh();
@@ -670,9 +714,20 @@ mod tests {
         for l in 1..=4u32 {
             let ok = Raster { samples: 1 << l, locations: Locations::Standard, per_sample: false };
             // PA_SC_MODE_CNTL_0.MSAA_ENABLE
+            // Clear: every sample at the pixel centre (covpa2r), whatever the location, MAX_SAMPLE_DIST and centroid words hold; the other fields still decide.
+            let centre = Raster { samples: 1 << l, locations: Locations::Custom { grid2: false, packed: [0; 32] }, per_sample: false };
             let mut r = radv(l);
             set(&mut r, 0x28A48, 0);
-            assert_eq!(decide(&r, l, false, 0), Err(refusal::MSAA_DISABLED));
+            assert_eq!(decide(&r, l, false, 0), Ok(centre));
+            for (a, v) in [(0x28BD4u32, 0x1234_5678u32), (0x28BD8, 0x8765_4321), (0x28BF8, 0x7777_7777), (0x28C08, 0x3333_3333)] {
+                set(&mut r, a, v);
+            }
+            let w = ctx(&r, 0x28BE0) & !(0xF << 13) | 7 << 13;
+            set(&mut r, 0x28BE0, w);
+            assert_eq!(decide(&r, l, false, 0), Ok(centre), "unused words");
+            let w = ctx(&r, 0x28BE0) & !(7 << 20);
+            set(&mut r, 0x28BE0, w);
+            assert_eq!(decide(&r, l, false, 0), Err(refusal::EXPOSED_SAMPLES), "the other fields still decide");
             // PA_SC_AA_CONFIG: EXPOSED_SAMPLES every value.
             for e in 0..8u32 {
                 let mut r = radv(l);
@@ -825,12 +880,13 @@ mod tests {
     }
 
     /// Which draws set sample locations, and what the Vulkan form of them is: none for one sample; none for the standard ones on a device whose standard
-    /// is the Vulkan table; the table itself where it is not; the game's own always (the one rule of the draw's state and of the depth image's transitions).
+    /// is the Vulkan table; the table itself where it is not; the game's own always (one sample too) (the one rule of the draw's state and of the depth image's transitions).
     #[test]
     fn the_locations_a_draw_sets_and_their_vulkan_form() {
         let custom = Locations::Custom { grid2: false, packed: [0x21; 32] };
         for standard_device in [true, false] {
-            assert_eq!(locations_to_set(1, &custom, standard_device), None);
+            // (One sample at the game's own location, covpa2r: `one_sample`.)
+            assert_eq!(locations_to_set(1, &custom, standard_device), Some((false, [0x21; 32])));
             assert_eq!(locations_to_set(1, &Locations::Standard, standard_device), None);
             assert_eq!(locations_to_set(4, &custom, standard_device), Some((false, [0x21; 32])));
         }
@@ -887,15 +943,81 @@ fn allwhy_keeps_the_first_multisample_error_and_visits_independent_fields() {
     observe(&regs, 2, false, 0, &mut NativeStop::default(), &mut clean);
     assert!(!clean.has_failure());
     assert!(clean.reason_lines().is_empty(), "{:#?}", clean.reason_lines());
-    regs.set(Space::Ctx, (0x28a48 - 0x28000) / 4, 0);
-    regs.set(Space::Ctx, (0x28be0 - 0x28000) / 4, aa & !(7 << 20));
-    assert_eq!(decide(&regs, 2, false, 0).err(), Some(refusal::MSAA_DISABLED));
+    // (MSAA_ENABLE clear is no refusal any more, covpa2r: the first error is an AA_CONFIG field, the second the exposed sample count.)
+    regs.set(Space::Ctx, (0x28be0 - 0x28000) / 4, aa & !(7 << 20) | 1 << 4);
+    assert_eq!(decide(&regs, 2, false, 0).err(), Some(refusal::AA_CONFIG_FIELD));
     let mut evidence = Evidence::default();
     let mut stop = NativeStop::default();
     observe(&regs, 2, false, 0, &mut stop, &mut evidence);
-    assert_eq!(stop.at(), Some(refusal::MSAA_DISABLED));
-    assert!(evidence.contains(refusal::MSAA_DISABLED));
+    assert_eq!(stop.at(), Some(refusal::AA_CONFIG_FIELD));
+    assert!(evidence.contains(refusal::AA_CONFIG_FIELD));
     assert!(!evidence.contains(refusal::EXPOSED_SAMPLES));
-    let research = format!("research {}: after native stop at {}", refusal::EXPOSED_SAMPLES, refusal::MSAA_DISABLED);
+    let research = format!("research {}: after native stop at {}", refusal::EXPOSED_SAMPLES, refusal::AA_CONFIG_FIELD);
     assert!(evidence.reason_lines().contains(&research), "{:#?}", evidence.reason_lines());
+}
+
+/// covpa2r: PA_SC_MODE_CNTL_0.MSAA_ENABLE of a one-sample draw. Clear (every draw of the saved frames): `Raster::ONE`, nothing else read. Set (RADV's one sample
+/// at the application's location): the centre in the four pixels is `Raster::ONE` too; another location is one custom location (a 2x2 grid when the pixels
+/// differ) with MAX_SAMPLE_DIST of the largest, and a bound depth plane names `msaa_one_sample_location_depth`.
+#[cfg(test)]
+#[test]
+fn covpa2r_msaa_enable_one_sample() {
+    use super::regs::Space;
+    let set = |r: &mut Regs, a: u32, v: u32| r.set(Space::Ctx, (a - 0x28000) / 4, v);
+    // Must change nothing: the bit clear with any location words, and the bit set with the centre in all four pixels (the console's clear state).
+    for enable in [0u32, 1] {
+        let mut r = Regs::new();
+        set(&mut r, 0x28A48, 2 | enable);
+        if enable == 0 {
+            for a in [0x28BF8u32, 0x28C08, 0x28C18, 0x28C28] {
+                set(&mut r, a, 0x7777_7777);
+            }
+        }
+        for depth in [false, true] {
+            assert_eq!(decide(&r, 0, depth, 0), Ok(Raster::ONE), "enable {enable} depth {depth}");
+        }
+    }
+    // A location away from the centre in pixel 0 only (a 1x1 grid is the same location in all four): x = 3, y = 1 sixteenths, so MAX_SAMPLE_DIST 3.
+    let mut r = Regs::new();
+    set(&mut r, 0x28A48, 1);
+    for a in [0x28BF8u32, 0x28C08, 0x28C18, 0x28C28] {
+        set(&mut r, a, 0x13);
+    }
+    set(&mut r, 0x28BE0, 3 << 13);
+    let mut packed = [0u8; 32];
+    packed[0] = 0x13;
+    assert_eq!(decide(&r, 0, false, 0), Ok(Raster { samples: 1, locations: Locations::Custom { grid2: false, packed }, per_sample: false }));
+    assert_eq!(decide(&r, 0, true, 0), Err(refusal::ONE_SAMPLE_LOCATION_DEPTH));
+    // MAX_SAMPLE_DIST must be the largest distance.
+    set(&mut r, 0x28BE0, 2 << 13);
+    assert_eq!(decide(&r, 0, false, 0), Err(refusal::MAX_SAMPLE_DIST));
+    // The pixels differ: a 2x2 grid with each pixel's location; -8 sixteenths (nibble 8) is distance 8.
+    set(&mut r, 0x28C28, 0x08);
+    set(&mut r, 0x28BE0, 8 << 13);
+    let mut grid = [0u8; 32];
+    (grid[0], grid[8], grid[16], grid[24]) = (0x13, 0x13, 0x13, 0x08);
+    assert_eq!(decide(&r, 0, false, 0), Ok(Raster { samples: 1, locations: Locations::Custom { grid2: true, packed: grid }, per_sample: false }));
+    // The device side: one sample is a location count the caller may set only for the game's own location.
+    assert_eq!(locations_to_set(1, &Locations::Standard, false), None);
+    assert_eq!(locations_to_set(1, &Locations::Custom { grid2: false, packed }, true), Some((false, packed)));
+}
+
+/// covpa2r: the sample locations report of a made-up device with and without one sample (`locations_offered`): the count must be listed and a one-sample
+/// location must lie in the device's range and precision.
+#[cfg(test)]
+#[test]
+fn covpa2r_one_sample_locations_are_offered_only_from_the_device_report() {
+    use crate::gpu::native_pass::direct::device::Capabilities;
+    let mut packed = [0u8; 32];
+    packed[0] = 0x13;
+    let caps = |counts: u32| Capabilities {
+        sample_locations: true, sample_location_counts: ash::vk::SampleCountFlags::from_raw(counts), sample_location_grid: [2, 2], sample_location_grids: [[2; 2]; 5],
+        sample_location_range: [0.0, 0.9375], sample_location_bits: 4, variable_sample_locations: true, ..Capabilities::OFF
+    };
+    assert!(locations_offered(caps(0b1_1111), 1, false, &packed));
+    assert!(!locations_offered(caps(0b1_1110), 1, false, &packed), "one sample not listed");
+    assert!(!locations_offered(Capabilities { sample_location_range: [0.7, 0.9], ..caps(0b1_1111) }, 1, false, &packed), "location below the range");
+    assert!(locations_offered(caps(0b1_1111), 1, true, &packed), "a 2x2 grid of one sample fits a grid of 2");
+    assert!(!locations_offered(Capabilities { sample_location_grids: [[1; 2]; 5], ..caps(0b1_1111) }, 1, true, &packed));
+    assert!(!locations_offered(caps(0b1_1111), 3, false, &packed), "a count that is no power of two");
 }

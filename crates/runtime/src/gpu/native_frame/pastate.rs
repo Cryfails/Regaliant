@@ -23,6 +23,84 @@ pub mod refusal {
     pub const LINE_STIPPLE_UNSOURCED: &str = "line_stipple_unsourced";
     /// A conservative rasterization word that is neither the off form nor one of the two words RADV writes for Vulkan's overestimate and underestimate.
     pub const CONSERVATIVE_WORD: &str = "conservative_word_unsourced";
+    /// PA_SU_SC_MODE_CNTL.POLY_OFFSET_PARA_ENABLE set on a draw of line or point primitives with a depth plane and a nonzero polygon offset word: Vulkan's depth
+    /// bias is a polygon's (primsrast, Depth Bias); a line or point gets none. The D3D rule (the offset of a line or point from its own slope) in the
+    /// translated vertex stage would be AMD's bias math in a shader variant (not native), so the draw is named.
+    pub const DEPTH_BIAS_LINE_POINT: &str = "depth_bias_line_point_primitive";
+    /// PA_SC_MODE_CNTL_1.KILL_PIX_POST_HI_Z set with DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL: the game asks the pixel stage to run where the hierarchical Z test fails
+    /// (a stage that writes memory, RADV `radv_shader_graphics.c`) and to kill those pixels; no source orders the two.
+    pub const KILL_PIX_POST_HIZ: &str = "kill_pix_post_hiz_exec_on_hier_fail";
+    /// PA_SC_BINNER_CNTL_0.BIN_MAPPING_MODE (bits 30:29) of 3: the register database (`gfx103.json`) names 0 NONE, 1 RTA_INDEX and 2 POPS only.
+    pub const BINNER_MAPPING_UNDEFINED: &str = "binner_mapping_undefined";
+}
+
+const SU_SC_MODE_CNTL: u32 = 0x28814;
+const SHADER_CONTROL: u32 = 0x2880C;
+const MODE_CNTL_1: u32 = 0x28A4C;
+const BINNER_CNTL_0: u32 = 0x28C44;
+/// PA_SU_POLY_OFFSET_FRONT_SCALE, _FRONT_OFFSET, _BACK_SCALE, _BACK_OFFSET: the four polygon offset words (the clamp, 0x28B7C, is no offset by itself).
+const POLY_OFFSET_WORDS: [u32; 4] = [0x28B80, 0x28B84, 0x28B88, 0x28B8C];
+
+/// POLY_OFFSET_PARA_ENABLE (PA_SU_SC_MODE_CNTL bit 13, best evidence: the field's name, the offset of parallel lines and points): inert unless the draw rasterizes
+/// line or point primitives (a line or point topology; every polygon mode of a triangle topology takes Vulkan's polygon bias, RADV `radv_emit_raster_state`
+/// writes the front and back enables from `depthBiasEnable` for every mode), has a depth plane to bias, and has a nonzero offset word. Then
+/// `depth_bias_line_point_primitive`. Cost: one bit test; the topology compare and four loads only with the bit set.
+pub fn para_bias(regs: &Regs, topology: vk::PrimitiveTopology, depth: bool) -> Result<(), &'static str> {
+    if ctx(regs, SU_SC_MODE_CNTL) & (1 << 13) == 0 || !depth {
+        return Ok(());
+    }
+    use vk::PrimitiveTopology as T;
+    let line_or_point = matches!(topology, T::POINT_LIST | T::LINE_LIST | T::LINE_STRIP | T::LINE_LIST_WITH_ADJACENCY | T::LINE_STRIP_WITH_ADJACENCY);
+    if line_or_point && POLY_OFFSET_WORDS.iter().any(|&a| ctx(regs, a) != 0) {
+        return Err(refusal::DEPTH_BIAS_LINE_POINT);
+    }
+    Ok(())
+}
+
+/// KILL_PIX_POST_HI_Z (PA_SC_MODE_CNTL_1 bit 14) is inert unless DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL (bit 9) is set; BIN_MAPPING_MODE (PA_SC_BINNER_CNTL_0
+/// bits 30:29) is scheduling for 0, 1 and 2 (Vulkan's rasterization order and fragment shader interlock hold without it: RADV never writes the field) and
+/// undefined for 3. Cost: three loads and three bit tests.
+pub fn scheduling(regs: &Regs) -> Result<(), &'static str> {
+    if ctx(regs, MODE_CNTL_1) & (1 << 14) != 0 && ctx(regs, SHADER_CONTROL) & (1 << 9) != 0 {
+        return Err(refusal::KILL_PIX_POST_HIZ);
+    }
+    if (ctx(regs, BINNER_CNTL_0) >> 29) & 3 == 3 {
+        return Err(refusal::BINNER_MAPPING_UNDEFINED);
+    }
+    Ok(())
+}
+
+/// The fields this module takes with no Vulkan state and no effect on the result (`drawstate::Kind::Free` rows of covpa2r), each as its census name:
+/// (name, register, mask). Hardware names only: the source of each is the comment of its row in `drawstate::FIELDS`.
+const INERT: [(&str, u32, u32); 17] = [
+    ("pa_inert:POLY_OFFSET_PARA_ENABLE", SU_SC_MODE_CNTL, 1 << 13),
+    ("pa_inert:MULTI_PRIM_IB_ENA", SU_SC_MODE_CNTL, 1 << 21),
+    ("pa_inert:RIGHT_TRIANGLE_ALTERNATE_GRADIENT_REF", SU_SC_MODE_CNTL, 1 << 22),
+    ("pa_inert:NEW_QUAD_DECOMPOSITION", SU_SC_MODE_CNTL, 1 << 23),
+    ("pa_inert:ZMM_LINE_EXTENT", MODE_CNTL_1, 1 << 11),
+    ("pa_inert:ZMM_LINE_OFFSET", MODE_CNTL_1, 1 << 12),
+    ("pa_inert:ZMM_RECT_EXTENT", MODE_CNTL_1, 1 << 13),
+    ("pa_inert:KILL_PIX_POST_HI_Z", MODE_CNTL_1, 1 << 14),
+    ("pa_inert:KILL_PIX_POST_DETAIL_MASK", MODE_CNTL_1, 1 << 15),
+    ("pa_inert:PS_ITER_SAMPLE", MODE_CNTL_1, 1 << 16),
+    ("pa_inert:MULTI_GPU_SUPERTILE_ENABLE", MODE_CNTL_1, 1 << 18),
+    ("pa_inert:GPU_ID_OVERRIDE_ENABLE", MODE_CNTL_1, 1 << 19),
+    ("pa_inert:GPU_ID_OVERRIDE", MODE_CNTL_1, 0xF << 20),
+    ("pa_inert:MULTI_GPU_PRIM_DISCARD_ENABLE", MODE_CNTL_1, 1 << 24),
+    ("pa_inert:BIN_MAPPING_MODE", BINNER_CNTL_0, 3 << 29),
+    ("pa_inert:NULL_SQUAD_AA_MASK_ENABLE", CONSERVATIVE, 1 << 20),
+    ("pa_inert:USE_VTX_GS_CUT_FLAG", 0x2881C, 1 << 25),
+];
+
+/// The census names of the inert fields a draw holds set (a value other than the console's clear state, where every field of the table is 0): one call per
+/// draw inside the census hook only (`C::ENABLED`), so a shipping run reads none of it. PS_ITER_SAMPLE is inert for one sample only (a multisampled draw's is
+/// `msaa::decide`'s). Refused values are named by their refusal and not repeated here.
+pub fn census_rows(regs: &Regs, samples: u32, mut note: impl FnMut(&'static str)) {
+    for (name, addr, mask) in INERT {
+        if ctx(regs, addr) & mask != 0 && (samples == 1 || name != "pa_inert:PS_ITER_SAMPLE") {
+            note(name);
+        }
+    }
 }
 
 /// SPI_PS_INPUT_ENA (byte address 0x286CC): the pixel stage's enabled inputs (`gfx103.json` type SPI_PS_INPUT_ENA).
@@ -290,10 +368,12 @@ pub struct PaDecision {
     pub scissor: Option<[i32; 4]>,
 }
 
-/// All three, the first refusal by name. `topology` and `polygon` are the draw's (the stipple reads them).
-pub fn decide(regs: &Regs, topology: vk::PrimitiveTopology, polygon: vk::PolygonMode) -> Result<PaDecision, &'static str> {
+/// All three and the covpa2r rules (`para_bias`, `scheduling`), the first refusal by name. `topology`, `polygon` and `depth` (a depth plane is bound) are the draw's.
+pub fn decide(regs: &Regs, topology: vk::PrimitiveTopology, polygon: vk::PolygonMode, depth: bool) -> Result<PaDecision, &'static str> {
     let clip = cliprect(regs)?;
     let stipple = line_stipple(regs, topology, polygon)?;
     let conservative = conservative(regs)?;
+    para_bias(regs, topology, depth)?;
+    scheduling(regs)?;
     Ok(PaDecision { emit: PaEmit { discard: clip.discard, stipple, conservative }, scissor: clip.scissor })
 }

@@ -1859,7 +1859,7 @@ mod state_predicate {
         depth_bounds(dctl: u32, min: u32, max: u32) -> (bool, [u32; 2]) => { ds::depth_bounds(dctl, min, max) }
         depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> (bool, Option<[u32; 3]>, bool, BiasUnit) => { ds::depth_bias(regs, mode, rect, depth) }
         stencil(dctl: u32, sctl: u32, refm: u32, refm_bf: u32, s_test: bool, z_test: bool) -> [StencilWords; 2] => { ds::stencil(dctl, sctl, refm, refm_bf, s_test, z_test) }
-        sample_mask(w0: u32, w1: u32) -> [u32; 2] => { ds::sample_mask(w0, w1) }
+        sample_mask(w0: u32, w1: u32, samples: u32) -> [u32; 2] => { ds::sample_mask_of(w0, w1, samples) }
         alpha_to_coverage(word: u32) -> bool => { ds::alpha_to_coverage(word) }
         viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: bool) -> [u32; 6] => { ds::viewport(vte, console, range_free, negative_one) }
         clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> (bool, bool, bool) => { ds::clip_volume(clip, render_override, zmin, zmax, depth) }
@@ -2063,7 +2063,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     }?;
     // The clip rectangles, the line stipple and the conservative mode (`pastate`): each its Vulkan state or a named refusal; the clip rectangles' scissor
     // intersection applies to every scissor of the draw (below). Cost: three compares for a draw that uses none of them.
-    let pa = super::pastate::decide(regs, topology, polygon)?;
+    let pa = super::pastate::decide(regs, topology, polygon, t.depth.is_some())?;
     // The vertex stage's edge flag output (`posexport`): inert in fill mode, a named refusal in any other (`drawstate::vs_out_outputs`). Its layer
     // output is the rendering's layer count (`Targets::layered`, decoded with the targets) and its viewport index output the draw's sixteen
     // viewports and scissors (`viewport_set`, below).
@@ -2199,9 +2199,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         sample_mask: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.sample_mask", 0, None))
         {
-            ds::admit_sample_mask(&mut evaluation, ctx(regs, 0x28C38), ctx(regs, 0x28C3C))
+            ds::admit_sample_mask(&mut evaluation, ctx(regs, 0x28C38), ctx(regs, 0x28C3C), t.raster.samples)
         } else {
-            ds::sample_mask(ctx(regs, 0x28C38), ctx(regs, 0x28C3C))
+            ds::sample_mask_of(ctx(regs, 0x28C38), ctx(regs, 0x28C3C), t.raster.samples)
         }?,
         alpha_to_coverage: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None))
@@ -7516,7 +7516,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     proof.note_defaults(regs, &mut notes);
                 }
                 if C::ENABLED {
-                    C::record(&self.census, |out| out.targets.add(super::targetstate::rows_of(regs, &tgt, sel)));
+                    C::record(&self.census, |out| {
+                        out.targets.add(super::targetstate::rows_of(regs, &tgt, sel));
+                        // The inert raster fields the draw holds set (covpa2r): one named count each, nothing for the saved words.
+                        super::pastate::census_rows(regs, tgt.raster.samples, |name| *out.cover.entry(name).or_default() += 1);
+                    });
                 }
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {

@@ -2615,7 +2615,7 @@ pub(super) fn observe_draw_state(
     });
     // The clip rectangles, the line stipple and the conservative mode (`pastate::decide`): each reason it names, where the topology and polygon mode are proved.
     if let Some((ty, polygon)) = topology.zip(polygon) {
-        if let Err(name) = super::super::pastate::decide(regs, ty, polygon) {
+        if let Err(name) = super::super::pastate::decide(regs, ty, polygon, t.depth.is_some()) {
             evidence.failure(name);
         }
     }
@@ -2646,7 +2646,7 @@ pub(super) fn observe_draw_state(
     record!("draw.state.depth_bias", 0, state_predicate::depth_bias::<true>(regs, mode, false, t.depth.map(|d| d.format)));
     let stencil_dctl = (dctl & !8) | (u32::from(targets::tests_can_reject(dctl, t).bounds) << 3);
     record!("draw.state.stencil", 0, state_predicate::stencil::<true>(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test));
-    record!("draw.state.sample_mask", 0, state_predicate::sample_mask::<true>(ctx(regs, 0x28c38), ctx(regs, 0x28c3c)));
+    record!("draw.state.sample_mask", 0, state_predicate::sample_mask::<true>(ctx(regs, 0x28c38), ctx(regs, 0x28c3c), t.raster.samples));
     record!("draw.state.alpha_to_coverage", 0, state_predicate::alpha_to_coverage::<true>(ctx(regs, 0x28b70)));
 
     let clip = ctx(regs, 0x28810);

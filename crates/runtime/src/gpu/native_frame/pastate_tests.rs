@@ -336,10 +336,174 @@ fn covpa_the_games_words_change_nothing() {
         set(&mut r, a, v);
     }
     for t in [vk::PrimitiveTopology::TRIANGLE_LIST, vk::PrimitiveTopology::LINE_LIST, vk::PrimitiveTopology::POINT_LIST] {
-        let d = pastate::decide(&r, t, vk::PolygonMode::FILL).unwrap();
+        let d = pastate::decide(&r, t, vk::PolygonMode::FILL, true).unwrap();
         assert_eq!(d.emit, crate::gpu::native_pass::direct::part::PaEmit::default());
         assert_eq!(d.scissor, None);
     }
     // And the linear-attribute rule of row 22 and the edge flag rule of row 20 keep their words.
     assert!(!pastate::linear_inputs(0x1302));
+}
+
+// ---------------------------------------------------------------------------------------------
+// covpa2r: the rasterizer second pass (vertex output flags, stereo, sample and mode controls, AA masks, binner)
+// ---------------------------------------------------------------------------------------------
+
+/// Every field the pass takes as free or gated holds any value of its bits and `raster_registers` still passes, with every topology kind (a one-sample and a
+/// multisampled draw): rows ctx-0541 0545 0546 0547 (PA_SU_SC_MODE_CNTL), ctx-0584 (GS cut flag, gated), ctx-0634..0638 (PA_STEREO_CNTL, gated),
+/// ctx-0698 (MSAA_ENABLE, gated), ctx-0713..0718, ctx-0720..0723 (PA_SC_MODE_CNTL_1), ctx-0968 (BIN_MAPPING_MODE), ctx-0984 and 0985 (conservative).
+#[test]
+fn covpa2r_free_fields_take_every_value() {
+    let rows = [
+        ("ctx-0541", Kind::Free), ("ctx-0545", Kind::Free), ("ctx-0546", Kind::Free), ("ctx-0547", Kind::Free), ("ctx-0584", Kind::Gated),
+        ("ctx-0634", Kind::Gated), ("ctx-0635", Kind::Gated), ("ctx-0636", Kind::Gated), ("ctx-0637", Kind::Gated), ("ctx-0638", Kind::Gated),
+        ("ctx-0698", Kind::Gated), ("ctx-0713", Kind::Free), ("ctx-0714", Kind::Free), ("ctx-0715", Kind::Free), ("ctx-0716", Kind::Free),
+        ("ctx-0717", Kind::Free), ("ctx-0718", Kind::Free), ("ctx-0720", Kind::Free), ("ctx-0721", Kind::Free), ("ctx-0722", Kind::Free),
+        ("ctx-0723", Kind::Free), ("ctx-0968", Kind::Free), ("ctx-0984", Kind::Free), ("ctx-0985", Kind::Free),
+    ];
+    for (row, kind) in rows {
+        let f = field(row);
+        assert_eq!(f.kind, kind, "{row}");
+        for v in 0..(1u32 << f.bits) {
+            let mut r = baseline();
+            put(&mut r, f, v);
+            for (lines, points, msaa) in [(false, false, false), (true, true, false), (false, false, true)] {
+                assert_eq!(ds::raster_registers_ms(&r, lines, points, msaa), Ok(()), "{} = {v:#x}", f.name);
+            }
+        }
+    }
+    // The two conservative fields are read by `pastate::conservative`: NULL_SQUAD_AA_MASK_ENABLE takes both values in the off form, COVERAGE_AA_MASK_ENABLE
+    // (no AMD-authored code writes it) stays named.
+    for (word, want) in [(0x6000u32, Ok(pastate::Conservative::Off)), (0x6000 | 1 << 20, Ok(pastate::Conservative::Off)), (0x6000 | 1 << 21, Err(pastate::refusal::CONSERVATIVE_WORD))] {
+        let mut r = baseline();
+        set(&mut r, 0x28C4C, word);
+        assert_eq!(pastate::conservative(&r), want, "{word:#x}");
+    }
+    // Must change nothing: a field of the table that is still checked is refused as before.
+    let mut r = baseline();
+    put(&mut r, field("ctx-0640"), 1);
+    assert!(ds::raster_registers(&r, false, false).is_err());
+}
+
+/// The words of the saves (section 0 of the plan: every owned field 0) change nothing: `decide` takes them for every topology, with and without a depth plane,
+/// and the census names nothing.
+#[test]
+fn covpa2r_saved_words_change_nothing() {
+    let mut r = baseline();
+    for (a, v) in [
+        (0x28814, 0x0100_1A48), (0x2881C, 0x0124_0000), (0x28840, 0x0400_0000), (0x28A48, 2), (0x28A4C, 0x0602_0000), (0x28C38, !0), (0x28C3C, !0),
+        (0x28C44, 0x01FD_2002), (0x28C4C, 0x6000), (0x2880C, 0x0002_0600),
+    ] {
+        set(&mut r, a, v);
+    }
+    for t in [vk::PrimitiveTopology::TRIANGLE_LIST, vk::PrimitiveTopology::LINE_LIST, vk::PrimitiveTopology::POINT_LIST, vk::PrimitiveTopology::TRIANGLE_STRIP] {
+        for depth in [false, true] {
+            let d = pastate::decide(&r, t, vk::PolygonMode::FILL, depth).unwrap();
+            assert_eq!(d.emit, crate::gpu::native_pass::direct::part::PaEmit::default());
+        }
+    }
+    for samples in [1, 4] {
+        let mut named = Vec::new();
+        pastate::census_rows(&r, samples, |n| named.push(n));
+        assert!(named.is_empty(), "{named:?}");
+    }
+    assert_eq!(ds::raster_registers(&r, true, true), Ok(()));
+    assert_eq!(ds::sample_mask_of(!0, !0, 1), ds::sample_mask(!0, !0));
+}
+
+/// POLY_OFFSET_PARA_ENABLE (row ctx-0541): 0 and 1 x every primitive kind x polygon mode x depth plane x bias words zero or not.
+#[test]
+fn covpa2r_para_bias() {
+    use vk::PrimitiveTopology as T;
+    let bias = [0x28B80u32, 0x28B84, 0x28B88, 0x28B8C];
+    for para in [0u32, 1] {
+        for t in [T::TRIANGLE_LIST, T::TRIANGLE_STRIP, T::TRIANGLE_FAN, T::POINT_LIST, T::LINE_LIST, T::LINE_STRIP, T::LINE_LIST_WITH_ADJACENCY, T::LINE_STRIP_WITH_ADJACENCY] {
+            for polygon in [vk::PolygonMode::FILL, vk::PolygonMode::LINE, vk::PolygonMode::POINT] {
+                for depth in [false, true] {
+                    for word in [None, Some(0u32), Some(1), Some(2), Some(3)] {
+                        let mut r = baseline();
+                        set(&mut r, 0x28814, para << 13);
+                        if let Some(w) = word {
+                            set(&mut r, bias[w as usize % 4], 0x3F80_0000);
+                        }
+                        let line_or_point = !matches!(t, T::TRIANGLE_LIST | T::TRIANGLE_STRIP | T::TRIANGLE_FAN);
+                        let refused = para == 1 && depth && line_or_point && word.is_some();
+                        let got = pastate::decide(&r, t, polygon, depth).map(|_| ());
+                        let want = if refused { Err(pastate::refusal::DEPTH_BIAS_LINE_POINT) } else { Ok(()) };
+                        assert_eq!(got, want, "para {para} {t:?} {polygon:?} depth {depth} word {word:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// KILL_PIX_POST_HI_Z (row ctx-0716) x DB_SHADER_CONTROL.EXEC_ON_HIER_FAIL, and BIN_MAPPING_MODE (row ctx-0968): 0, 1 and 2 are scheduling, 3 is named.
+#[test]
+fn covpa2r_kill_pix_post_hiz_and_binner_mapping() {
+    for hiz in [0u32, 1 << 14] {
+        for shader in [0u32, 0x10, 0x50, 0x810, 0x1410, 0x20600, 0x200, 0x400] {
+            let mut r = baseline();
+            set(&mut r, 0x28A4C, 0x0602_0000 | hiz);
+            set(&mut r, 0x2880C, shader);
+            let want = if hiz != 0 && shader & 0x200 != 0 { Err(pastate::refusal::KILL_PIX_POST_HIZ) } else { Ok(()) };
+            assert_eq!(pastate::scheduling(&r), want, "hiz {hiz:#x} shader {shader:#x}");
+        }
+    }
+    for mode in 0..4u32 {
+        let mut r = baseline();
+        set(&mut r, 0x28C44, 0x01FD_2002 | mode << 29);
+        let want = if mode == 3 { Err(pastate::refusal::BINNER_MAPPING_UNDEFINED) } else { Ok(()) };
+        assert_eq!(pastate::scheduling(&r), want, "mode {mode}");
+        assert_eq!(ds::raster_registers(&r, true, true), Ok(()), "mode {mode} is not the table's");
+    }
+}
+
+/// The census names each inert field once where it holds a value other than the console's clear state, and PS_ITER_SAMPLE only for one sample.
+#[test]
+fn covpa2r_census_rows() {
+    let names = |r: &Regs, samples| {
+        let mut v = Vec::new();
+        pastate::census_rows(r, samples, |n| v.push(n));
+        v
+    };
+    for (a, bit, name) in [
+        (0x28814u32, 13u32, "pa_inert:POLY_OFFSET_PARA_ENABLE"), (0x28814, 21, "pa_inert:MULTI_PRIM_IB_ENA"), (0x28814, 22, "pa_inert:RIGHT_TRIANGLE_ALTERNATE_GRADIENT_REF"),
+        (0x28814, 23, "pa_inert:NEW_QUAD_DECOMPOSITION"), (0x28A4C, 11, "pa_inert:ZMM_LINE_EXTENT"), (0x28A4C, 12, "pa_inert:ZMM_LINE_OFFSET"),
+        (0x28A4C, 13, "pa_inert:ZMM_RECT_EXTENT"), (0x28A4C, 15, "pa_inert:KILL_PIX_POST_DETAIL_MASK"), (0x28A4C, 18, "pa_inert:MULTI_GPU_SUPERTILE_ENABLE"),
+        (0x28A4C, 19, "pa_inert:GPU_ID_OVERRIDE_ENABLE"), (0x28A4C, 22, "pa_inert:GPU_ID_OVERRIDE"), (0x28A4C, 24, "pa_inert:MULTI_GPU_PRIM_DISCARD_ENABLE"),
+        (0x28C44, 29, "pa_inert:BIN_MAPPING_MODE"), (0x28C44, 30, "pa_inert:BIN_MAPPING_MODE"), (0x28C4C, 20, "pa_inert:NULL_SQUAD_AA_MASK_ENABLE"),
+        (0x2881C, 25, "pa_inert:USE_VTX_GS_CUT_FLAG"),
+    ] {
+        let mut r = baseline();
+        set(&mut r, a, 1 << bit);
+        assert_eq!(names(&r, 1), vec![name], "{a:#x} bit {bit}");
+    }
+    let mut r = baseline();
+    set(&mut r, 0x28A4C, 1 << 16);
+    assert_eq!(names(&r, 1), vec!["pa_inert:PS_ITER_SAMPLE"]);
+    assert!(names(&r, 4).is_empty(), "a multisampled draw's PS_ITER_SAMPLE is msaa::decide's");
+    assert!(names(&baseline(), 1).is_empty());
+}
+
+/// The AA masks of the four pixels (rows COVPA-0096..0098): only the bits of the draw's samples are compared.
+#[test]
+fn covpa2r_sample_mask_reads_the_samples_bits() {
+    let m = 0x00FFu32;
+    let same = (m | m << 16, m | m << 16);
+    for samples in [1u32, 2, 4, 8, 16] {
+        let keep = (1u32 << samples) - 1;
+        for bit in 0..16u32 {
+            for (w0, w1) in [(same.0 ^ (1 << (16 + bit)), same.1), (same.0, same.1 ^ (1 << bit)), (same.0, same.1 ^ (1 << (16 + bit)))] {
+                let got = ds::sample_mask_of(w0, w1, samples);
+                if keep & (1 << bit) != 0 {
+                    assert_eq!(got, Err(ds::refusal::SAMPLE_MASK_PIXELS), "{samples} samples bit {bit}");
+                } else {
+                    assert_eq!(got, Ok([m | 0xFFFF_0000, !0]), "{samples} samples bit {bit} selects no sample");
+                }
+            }
+        }
+    }
+    // Must change nothing: the 16-sample form is `sample_mask`, and the console's all-ones words give the same mask words.
+    assert_eq!(ds::sample_mask_of(same.0, same.1, 16), ds::sample_mask(same.0, same.1));
+    assert_eq!(ds::sample_mask_of(!0, !0, 1), Ok([!0, !0]));
 }

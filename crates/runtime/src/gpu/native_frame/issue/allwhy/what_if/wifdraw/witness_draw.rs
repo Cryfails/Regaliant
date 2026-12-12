@@ -369,7 +369,10 @@ fn native_stages_and_writers(record: &mut dyn FnMut(&Scope)) {
         rig.unrun = Unrun::default();
         rig.native_program(POSITION);
         let (verdict, scope) = rig.draw(&input, AUTO, false, true);
-        if bounded {
+        if bounded && mode == 2 {
+            // CB_ELIMINATE_FAST_CLEAR is an inert metadata pass since covcb (`inert_regs`): nothing to run, the draw is done.
+            assert_eq!(verdict, Verdict::Done);
+        } else if bounded {
             assert_eq!(verdict, Verdict::Skip(hole::STORE_MISS));
             expect(&scope, AT, "draw.targets.decoded", 0, mode == 1);
         }

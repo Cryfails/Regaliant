@@ -722,3 +722,21 @@ fn regdisp_bench() {
         blend(mine_p, mine_s) - blend(base_p, base_s)
     );
 }
+
+/// Rows 109..112 (covpa): the four bits only GFX10's table names, PA_CL_VS_OUT_CNTL.USE_VTX_SHD_OBJPRIM_ID (bit 26 of 0x2881C), PA_SC_MODE_CNTL_0.SCALE_LINE_WIDTH_PAD
+/// (bit 4 of 0x28A48), PA_SU_SMALL_PRIM_FILTER_CNTL.SRBSL_ENABLE (bit 5) and SC_1XMSAA_COMPATIBLE_DISABLE (bit 6) of 0x28830. Each is never refused: a game
+/// write of 0 counts nothing, a write of 1 counts one `register_layout_one_table:<address>` and keeps its value (the console's own table is the reference, the
+/// Vulkan result does not change); a write that sets none of them, as every write of the saved frames, counts nothing.
+#[test]
+fn covpa_the_gfx10_only_bits_are_counted_when_set_and_never_refused() {
+    for (a, bit, game) in [(0x2881Cu32, 26u32, 0x0124_0000u32), (0x28A48, 4, 2), (0x28830, 5, 0), (0x28830, 6, 0)] {
+        let label = format!("register_layout_one_table:{a:#X}");
+        let e = entry_at(a).unwrap();
+        assert_ne!(e.flags(1 << bit), 0, "{a:#x} bit {bit} is named by one table only");
+        assert_eq!(e.flags(0), 0);
+        // Zero counts nothing; one counts the address once and keeps the value; the game's word counts nothing.
+        assert!(counted(a, 0).is_empty(), "{a:#x} zero");
+        assert_eq!(counted(a, 1 << bit), one(label), "{a:#x} bit {bit}");
+        assert!(counted(a, game).is_empty(), "{a:#x} the game's word {game:#x}");
+    }
+}

@@ -8330,7 +8330,7 @@ pub(in crate::gpu::native_frame) fn seal_raster_assembly_fixture() -> rdna::seal
         (1 << 20, 0, 0, 0, 0xffff, false, false),
         (1 << 16, 1, 0, 0, 0xffff, false, false),
         (0, 0, 1 << 20, 0, 0xffff, false, false),
-        (0, 0, 1 << 28, 0, 0xffff, false, false),
+        (0, 0, 1 << 28, 0, 0xffff, false, true),
         (0, 0, 1 << 27, 0, 0xffff, true, false),
         (0, 0, 1 << 27, 0, 0xffff, false, true),
     ] {

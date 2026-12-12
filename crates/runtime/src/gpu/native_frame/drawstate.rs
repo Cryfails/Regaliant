@@ -125,7 +125,9 @@ pub mod refusal {
     /// clear on some vertex has no Vulkan state (no shader can skip an edge of a primitive the rasterizer made); named, not drawn.
     pub const VS_OUT_EDGE_FLAG: &str = "vs_out_edge_flag_non_fill";
     pub const VS_OUT_KILL: &str = "vs_out_unsupported:kill_flag";
-    pub const VS_OUT_RATE: &str = "vs_out_unsupported:shading_rate";
+    /// The vertex stage's shading rate output (PA_CL_VS_OUT_CNTL.USE_VTX_VRS_RATE, bit 28) is not a refusal: the rate it exports reaches the
+    /// draw only through PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE, which `FIELDS` holds at PASSTHRU (`raster_state:PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE`
+    /// for any other value), so with the bit set the export changes nothing (test `pastate_tests::covpa_vrs_rate_is_kept_under_passthru`).
     pub const CLIPRECT_RULE: &str = "cliprect_rule_unmodeled";
     pub const VS_OUT_LINE_WIDTH: &str = "vs_out_unsupported:line_width";
     /// PA_SU_POINT_SIZE with HEIGHT and WIDTH apart: Vulkan's points are square.
@@ -1140,8 +1142,9 @@ fn line_width_predicate<P: rdna::seal::EvaluationPolicy>(
 /// set (the field names are the register database's):
 /// * PA_SU_SC_MODE_CNTL PERSP_CORR_DIS (bit 20, no Vulkan state), VTX_WINDOW_OFFSET_ENABLE (bit 16) with a nonzero PA_SC_WINDOW_OFFSET (a
 ///   window offset moves the vertices and the window scissor);
-/// * PA_CL_VS_OUT_CNTL: the kill flag output (bit 20), the shading rate (bit 28) and the vertex line width for a line
-///   (bit 27): the translated stages write none of them, so a state that reads them would draw with the wrong value. The clip and
+/// * PA_CL_VS_OUT_CNTL: the kill flag output (bit 20) and the vertex line width for a line (bit 27): the translated stages write
+///   neither, so a state that reads them would draw with the wrong value. The shading rate output (bit 28) is not one of them: the
+///   rate reaches the draw only through PA_CL_VRS_CNTL's combiner modes, held at PASSTHRU by `FIELDS` (test `pastate_tests::covpa_vrs_rate_is_kept_under_passthru`). The clip and
 ///   cull distances (bits 0..15), the render target index and viewport index (bits 18, 19) and the edge flag (17) are the
 ///   translated stages' outputs (`rdna::translate::posexport`, `vs_out_outputs`), and so is the vertex point size (bit 16), the stage's
 ///   one `PointSize` write (`points`);
@@ -1183,7 +1186,6 @@ fn assembly_predicate<P: rdna::seal::EvaluationPolicy>(
     }
     let named = [
         (1 << 20, r::VS_OUT_KILL),
-        (1 << 28, r::VS_OUT_RATE),
         (if lines { 1 << 27 } else { 0 }, r::VS_OUT_LINE_WIDTH),
     ];
     for (mask, name) in named {
@@ -1439,6 +1441,9 @@ pub enum Need {
     Lines,
     /// A draw that rasterizes points (a point list, or the point polygon mode).
     Points,
+    /// A draw whose pixel stage has a linear (noperspective) barycentric input: SPI_PS_INPUT_ENA (0x286CC) LINEAR_SAMPLE_ENA,
+    /// LINEAR_CENTER_ENA or LINEAR_CENTROID_ENA (bits 4..6, `gfx103.json` type SPI_PS_INPUT_ENA; `pastate::linear_inputs`).
+    LinearInputs,
 }
 
 /// What a field of a raster state register means for a draw.
@@ -1602,6 +1607,10 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Gated, Need::Always, "ctx-0519", "PA_CL_CLIP_CNTL.PS_UCP_Y_SCALE_NEG", 0x28810, 1, 0x0, 13, 1),
     f!(Kind::Gated, Need::Always, "ctx-0520", "PA_CL_CLIP_CNTL.PS_UCP_MODE", 0x28810, 1, 0x0, 14, 2),
     f!(Kind::Gated, Need::Always, "ctx-0522", "PA_CL_CLIP_CNTL.UCP_CULL_ONLY_ENA", 0x28810, 1, 0x0, 17, 1),
+    // DX_LINEAR_ATTR_CLIP_ENA (bit 24, the row ctx-0528): the clip rule of linear (noperspective) attributes. RADV writes 1 for every Vulkan draw
+    // (`radv_emit_clipping`, DX_LINEAR_ATTR_CLIP_ENA(1)); the bit changes only what a linear barycentric input reads, so a draw with no such input
+    // (SPI_PS_INPUT_ENA bits 4..6 clear) takes either value and a draw with one must hold 1 (no source defines the clip rule of 0).
+    f!(Kind::Is(1), Need::LinearInputs, "ctx-0528", "PA_CL_CLIP_CNTL.DX_LINEAR_ATTR_CLIP_ENA", 0x28810, 1, 0x0, 24, 1),
     f!(Kind::Is(0), Need::Always, "ctx-0525", "PA_CL_CLIP_CNTL.DIS_CLIP_ERR_DETECT", 0x28810, 1, 0x0, 20, 1),
     f!(Kind::Gated, Need::Always, "ctx-0526", "PA_CL_CLIP_CNTL.VTX_KILL_OR", 0x28810, 1, 0x0, 21, 1),
     f!(Kind::Is(0), Need::Always, "ctx-0529", "PA_CL_CLIP_CNTL.VTE_VPORT_PROVOKE_DISABLE", 0x28810, 1, 0x0, 25, 1),
@@ -1698,7 +1707,7 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Gated, Need::Always, "ctx-0654", "PA_SC_LINE_STIPPLE.AUTO_RESET_CNTL", 0x28A0C, 1, 0x0, 29, 2),
     // PA_SC_MODE_CNTL_0
     f!(Kind::Is(0), Need::Always, "ctx-0698", "PA_SC_MODE_CNTL_0.MSAA_ENABLE", 0x28A48, 1, 0x0, 0, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0700", "PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE", 0x28A48, 1, 0x0, 2, 1),
+    f!(Kind::Free, Need::Always, "ctx-0700", "PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE", 0x28A48, 1, 0x0, 2, 1),
     f!(Kind::Free, Need::Always, "ctx-0701", "PA_SC_MODE_CNTL_0.SEND_UNLIT_STILES_TO_PKR", 0x28A48, 1, 0x0, 3, 1),
     f!(Kind::Free, Need::Always, "ctx-0702", "PA_SC_MODE_CNTL_0.ALTERNATE_RBS_PER_TILE", 0x28A48, 1, 0x0, 5, 1),
     f!(Kind::Free, Need::Always, "ctx-0703", "PA_SC_MODE_CNTL_0.COARSE_TILE_STARTS_ON_EVEN_RB", 0x28A48, 1, 0x0, 6, 1),
@@ -1725,7 +1734,10 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Is(0), Need::Always, "ctx-0723", "PA_SC_MODE_CNTL_1.MULTI_GPU_PRIM_DISCARD_ENABLE", 0x28A4C, 1, 0x0, 24, 1),
     f!(Kind::Free, Need::Always, "ctx-0724", "PA_SC_MODE_CNTL_1.FORCE_EOV_CNTDWN_ENABLE", 0x28A4C, 1, 0x0, 25, 1),
     f!(Kind::Free, Need::Always, "ctx-0725", "PA_SC_MODE_CNTL_1.FORCE_EOV_REZ_ENABLE", 0x28A4C, 1, 0x0, 26, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0726", "PA_SC_MODE_CNTL_1.OUT_OF_ORDER_PRIMITIVE_ENABLE", 0x28A4C, 1, 0x0, 27, 1),
+    // OUT_OF_ORDER_PRIMITIVE_ENABLE (bit 27): RADV sets it only for VK_AMD_rasterization_order RELAXED (`uses_out_of_order_rast`, r6c radv_cmd_buffer.c
+    // 4970), which "specifies that operations for each primitive in a subpass may not occur in primitive order": Vulkan's strict order is one
+    // of the orders it allows, so either value gives a result the console's own setting allows (test `pastate_tests::covpa_out_of_order_is_free`).
+    f!(Kind::Free, Need::Always, "ctx-0726", "PA_SC_MODE_CNTL_1.OUT_OF_ORDER_PRIMITIVE_ENABLE", 0x28A4C, 1, 0x0, 27, 1),
     f!(Kind::Free, Need::Always, "ctx-0727", "PA_SC_MODE_CNTL_1.OUT_OF_ORDER_WATER_MARK", 0x28A4C, 1, 0x0, 28, 3),
     // PA_SC_CENTROID_PRIORITY_0
     f!(Kind::Gated, Need::Always, "ctx-0881", "PA_SC_CENTROID_PRIORITY_0.DISTANCE_0", 0x28BD4, 1, 0x0, 0, 4),
@@ -1819,10 +1831,12 @@ pub static FIELDS: &[Field] = &[
     // PA_SC_BINNER_CNTL_1
     f!(Kind::Free, Need::Always, "ctx-0969", "PA_SC_BINNER_CNTL_1.MAX_ALLOC_COUNT", 0x28C48, 1, 0x0, 0, 16),
     f!(Kind::Free, Need::Always, "ctx-0970", "PA_SC_BINNER_CNTL_1.MAX_PRIM_PER_BATCH", 0x28C48, 1, 0x0, 16, 16),
-    // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL
-    f!(Kind::Is(0), Need::Always, "ctx-0971", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVER_RAST_ENABLE", 0x28C4C, 1, 0x0, 0, 1),
+    // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL: the two enables and the three overrides (ctx-0971, 0973, 0986..0988) are read by `pastate::conservative`
+    // (Vulkan's conservative rasterization mode, or `conservative_word_unsourced`), not by this table; so is the stipple enable (ctx-0700) by
+    // `pastate::line_stipple`.
+    f!(Kind::Free, Need::Always, "ctx-0971", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVER_RAST_ENABLE", 0x28C4C, 1, 0x0, 0, 1),
     f!(Kind::Gated, Need::Always, "ctx-0972", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVER_RAST_SAMPLE_SELECT", 0x28C4C, 1, 0x0, 1, 4),
-    f!(Kind::Is(0), Need::Always, "ctx-0973", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNDER_RAST_ENABLE", 0x28C4C, 1, 0x0, 5, 1),
+    f!(Kind::Free, Need::Always, "ctx-0973", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNDER_RAST_ENABLE", 0x28C4C, 1, 0x0, 5, 1),
     f!(Kind::Gated, Need::Always, "ctx-0974", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNDER_RAST_SAMPLE_SELECT", 0x28C4C, 1, 0x0, 6, 4),
     f!(Kind::Gated, Need::Always, "ctx-0975", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.PBB_UNCERTAINTY_REGION_ENABLE", 0x28C4C, 1, 0x0, 10, 1),
     f!(Kind::Gated, Need::Always, "ctx-0976", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.ZMM_TRI_EXTENT", 0x28C4C, 1, 0x0, 11, 1),
@@ -1835,9 +1849,9 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Gated, Need::Always, "ctx-0983", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.INNER_UNCERTAINTY_EDGERULE_OVERRIDE", 0x28C4C, 1, 0x0, 19, 1),
     f!(Kind::Is(0), Need::Always, "ctx-0984", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.NULL_SQUAD_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 20, 1),
     f!(Kind::Is(0), Need::Always, "ctx-0985", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.COVERAGE_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 21, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0986", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.PREZ_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 22, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0987", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.POSTZ_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 23, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0988", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.CENTROID_SAMPLE_OVERRIDE", 0x28C4C, 1, 0x0, 24, 1),
+    f!(Kind::Free, Need::Always, "ctx-0986", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.PREZ_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 22, 1),
+    f!(Kind::Free, Need::Always, "ctx-0987", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.POSTZ_AA_MASK_ENABLE", 0x28C4C, 1, 0x0, 23, 1),
+    f!(Kind::Free, Need::Always, "ctx-0988", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.CENTROID_SAMPLE_OVERRIDE", 0x28C4C, 1, 0x0, 24, 1),
     f!(Kind::Gated, Need::Always, "ctx-0989", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNCERTAINTY_REGION_MULT", 0x28C4C, 1, 0x0, 25, 2),
     f!(Kind::Gated, Need::Always, "ctx-0990", "PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNCERTAINTY_REGION_PBB_MULT", 0x28C4C, 1, 0x0, 27, 2),
     // PA_SC_NGG_MODE_CNTL
@@ -2025,6 +2039,7 @@ fn raster_registers_ms_predicate<P: rdna::seal::EvaluationPolicy>(
             Need::Always => true,
             Need::Lines => lines,
             Need::Points => points,
+            Need::LinearInputs => super::pastate::linear_inputs(ctx(regs, super::pastate::SPI_PS_INPUT_ENA)),
         };
         if read {
             let word = ctx(regs, c.addr);
@@ -2057,6 +2072,7 @@ pub(super) fn observe_raster(regs: &Regs, lines: Option<bool>, points: Option<bo
             Need::Always => Some(true),
             Need::Lines => lines,
             Need::Points => points,
+            Need::LinearInputs => Some(super::pastate::linear_inputs(ctx(regs, super::pastate::SPI_PS_INPUT_ENA))),
         };
         if need.is_none() {
             evidence.unevaluated(format!("raster_field:{:#x}:primitive", c.addr));
@@ -2545,7 +2561,7 @@ mod tests {
             assert_eq!(ok(0, 0, 1 << bit, 0, 0xFFFF, false), Ok(()), "bit {bit}");
         }
         assert_eq!(ok(0, 0, 1 << 20, 0, 0xFFFF, false), Err(refusal::VS_OUT_KILL));
-        assert_eq!(ok(0, 0, 1 << 28, 0, 0xFFFF, false), Err(refusal::VS_OUT_RATE));
+        assert_eq!(ok(0, 0, 1 << 28, 0, 0xFFFF, false), Ok(()), "the shading rate output is kept under PASSTHRU (test `pastate_tests::covpa_vrs_rate_is_kept_under_passthru`)");
         // The vertex line width matters to a line only; the position-only misc enables (bits 21..24) to nothing.
         assert_eq!(ok(0, 0, 1 << 27, 0, 0xFFFF, false), Ok(()));
         assert_eq!(ok(0, 0, 1 << 27, 0, 0xFFFF, true), Err(refusal::VS_OUT_LINE_WIDTH));
@@ -2642,12 +2658,19 @@ mod tests {
             for v in values(f.bits) {
                 let mut r = raster_baseline();
                 put(&mut r, f, 0, v);
+                if f.when == Need::LinearInputs {
+                    // Read only by a draw whose pixel stage has a linear (noperspective) barycentric input: SPI_PS_INPUT_ENA bits 4..6.
+                    set(&mut r, 0x286CC, 0x70);
+                }
                 let got = raster_registers(&r, lines, points);
                 if v == want {
                     assert_eq!(got, Ok(()), "{} = {v}", f.name);
                 } else {
                     assert_eq!(got, Err(f.refusal), "{} = {v:#x}", f.name);
-                    if f.when != Need::Always {
+                    if f.when == Need::LinearInputs {
+                        set(&mut r, 0x286CC, 0);
+                        assert_eq!(raster_registers(&r, false, false), Ok(()), "{} unread without a linear input", f.name);
+                    } else if f.when != Need::Always {
                         // A field only a line or point draw reads is not read by a draw of another kind.
                         assert_eq!(raster_registers(&r, !lines && f.when == Need::Points, !points && f.when == Need::Lines), Ok(()), "{} unread", f.name);
                     }
@@ -2782,17 +2805,14 @@ mod tests {
         let mut r = raster_baseline();
         set(&mut r, 0x28810, (1 << 19) | (1 << 28));
         assert_eq!(raster_registers(&r, false, false), Err("raster_state:PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA"));
-        // The kill flag word and the shading rate outputs through their vertex stage outputs.
+        // The kill flag word through its vertex stage output; the shading rate output is kept under PASSTHRU, and any other combiner mode is the table's.
         assert_eq!(ok(0, 0, 1 << 20, 0, 0xFFFF, false), Err(refusal::VS_OUT_KILL));
-        assert_eq!(ok(0, 0, 1 << 28, 0, 0xFFFF, false), Err(refusal::VS_OUT_RATE));
-        // The line stipple through its enable, the stereo state through its modes, the conservative parameters through the two
-        // enables, the shading rate combiners through their modes.
+        assert_eq!(ok(0, 0, 1 << 28, 0, 0xFFFF, false), Ok(()));
+        // The stereo state through its modes and the shading rate combiners through their modes (the line stipple and the conservative
+        // rasterization have their own rules, `pastate`).
         for (addr, bit, name) in [
-            (0x28A48, 2, "raster_state:PA_SC_MODE_CNTL_0.LINE_STIPPLE_ENABLE"),
             (0x28A48, 0, "raster_state:PA_SC_MODE_CNTL_0.MSAA_ENABLE"),
             (0x28840, 1, "raster_state:PA_STEREO_CNTL.STEREO_MODE"),
-            (0x28C4C, 0, "raster_state:PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVER_RAST_ENABLE"),
-            (0x28C4C, 5, "raster_state:PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.UNDER_RAST_ENABLE"),
             (0x28848, 0, "raster_state:PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE"),
         ] {
             let mut r = raster_baseline();
@@ -3105,7 +3125,7 @@ mod tests {
         }
         assert_eq!(vs_out_outputs(0x00EF_FFFF & !(1 << 17), false), Ok(()), "every other bit with a mode that is not fill");
         assert_eq!(vs_out_outputs(0, false), Ok(()), "no output, nothing to place");
-        for (bit, name) in [(20, refusal::VS_OUT_KILL), (28, refusal::VS_OUT_RATE)] {
+        for (bit, name) in [(20, refusal::VS_OUT_KILL)] {
             assert_eq!(assembly(0, 0, 1 << bit, 0, 0xFFFF, tri), Err(name), "bit {bit}");
         }
         assert_eq!(assembly(0, 0, 1 << 27, 0, 0xFFFF, lines), Err(refusal::VS_OUT_LINE_WIDTH));
@@ -3288,6 +3308,10 @@ mod tests {
         for (state, r) in production_states() {
             for f in FIELDS {
                 let Kind::Is(want) = f.kind else { continue };
+                // The linear-attribute clip rule is read only for a pixel stage with a linear input; a default queue has none (SPI_PS_INPUT_ENA 0).
+                if matches!(f.when, Need::LinearInputs) && !crate::gpu::native_frame::pastate::linear_inputs(r.get(Space::Ctx, (crate::gpu::native_frame::pastate::SPI_PS_INPUT_ENA - 0x28000) / 4)) {
+                    continue;
+                }
                 let m = if f.bits >= 32 { !0 } else { (1u32 << f.bits) - 1 };
                 for k in 0..f.count {
                     let a = f.addr + k * f.stride;

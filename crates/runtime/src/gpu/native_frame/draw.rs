@@ -2034,6 +2034,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         offset: vk::Offset2D { x: s.0, y: s.1 },
         extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
     };
+
     let mode = match faces {
         Some(only) => (ctx(regs, 0x28814) & !3) | only,
         None => ctx(regs, 0x28814),
@@ -2056,10 +2057,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.assembly", 0, None))
     {
-        ds::admit_assembly(&mut evaluation, mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)
+        ds::admit_assembly(&mut evaluation, mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
     } else {
-        ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)
+        ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
     }?;
+    // The clip rectangles, the line stipple and the conservative mode (`pastate`): each its Vulkan state or a named refusal; the clip rectangles' scissor
+    // intersection applies to every scissor of the draw (below). Cost: three compares for a draw that uses none of them.
+    let pa = super::pastate::decide(regs, topology, polygon)?;
     // The vertex stage's edge flag output (`posexport`): inert in fill mode, a named refusal in any other (`drawstate::vs_out_outputs`). Its layer
     // output is the rendering's layer count (`Targets::layered`, decoded with the targets) and its viewport index output the draw's sixteen
     // viewports and scissors (`viewport_set`, below).
@@ -2122,9 +2126,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.clip_volume", 0, None))
         {
-            ds::admit_clip_volume(&mut evaluation, ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+            ds::admit_clip_volume(&mut evaluation, super::pastate::clip_word(ctx(regs, 0x28810), polygon == vk::PolygonMode::FILL), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
         } else {
-            ds::clip_volume(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+            ds::clip_volume(super::pastate::clip_word(ctx(regs, 0x28810), polygon == vk::PolygonMode::FILL), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
         }?;
     // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
     // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
@@ -2231,6 +2235,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     };
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
     state.extra = extra;
+    state.pa = pa.emit;
+    if pa.scissor.is_some() {
+        state.scissor = super::pastate::clip_scissor(state.scissor, pa.scissor);
+        for (_, rect) in &mut state.extra {
+            *rect = super::pastate::clip_scissor(*rect, pa.scissor);
+        }
+    }
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
     state.line_mode = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()

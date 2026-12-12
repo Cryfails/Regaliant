@@ -32,6 +32,9 @@ mod pm4_min;
 pub mod fmtbuf;
 pub mod vtxin;
 pub mod drawstate;
+pub mod pastate;
+#[cfg(test)]
+mod pastate_tests;
 pub mod dump;
 mod prtpics;
 #[cfg(test)]

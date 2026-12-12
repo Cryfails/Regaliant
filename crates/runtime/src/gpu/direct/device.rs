@@ -75,6 +75,18 @@ pub(crate) struct Capabilities {
     /// supported. If this feature is not enabled, the sampleShadingEnable member of the VkPipelineMultisampleStateCreateInfo structure must be
     /// set to VK_FALSE"; a module that declares SampleRateShading, as one reading SampleId does, needs it): a pixel stage that runs for every sample.
     pub sample_rate_shading: bool,
+    /// VK_EXT_line_rasterization's `stippledRectangularLines` and `stippledBresenhamLines` with the extended dynamic state 3 `vkCmdSetLineStippleEnableEXT`
+    /// (and `vkCmdSetLineStippleEXT` loaded): a stippled line of the rectangular, or the diamond-exit (Bresenham) mode, is offered. A draw whose line
+    /// mode is `DEFAULT` needs both (`strictLines` decides which of the two it is, and the made-up device report need not say).
+    pub line_stipple_rectangular: bool,
+    pub line_stipple_bresenham: bool,
+    /// VK_EXT_discard_rectangles (version 2, with `vkCmdSetDiscardRectangleEnableEXT` and `...ModeEXT` loaded):
+    /// `VkPhysicalDeviceDiscardRectanglePropertiesEXT::maxDiscardRectangles`, or 0 where the extension is not offered.
+    pub max_discard_rectangles: u32,
+    /// VK_EXT_conservative_rasterization with the extended dynamic state 3 conservative mode and extra primitive overestimation size: the
+    /// overestimate mode is offered; with `VkPhysicalDeviceConservativeRasterizationPropertiesEXT::primitiveUnderestimation` the underestimate mode too.
+    pub conservative_over: bool,
+    pub conservative_under: bool,
 }
 
 impl Capabilities {
@@ -83,11 +95,27 @@ impl Capabilities {
         self.line_bresenham || self.line_rectangular
     }
 
+    /// Whether the device enables VK_EXT_line_rasterization at all (a line mode, or a stippled line, is offered).
+    pub const fn line_extension(&self) -> bool {
+        self.line_modes() || self.line_stipple_rectangular || self.line_stipple_bresenham
+    }
+
+    /// Whether the device offers a stippled line of Vulkan line rasterization mode `mode`: `DEFAULT` needs both (see the fields).
+    pub fn stipple_offered(&self, mode: vk::LineRasterizationModeEXT) -> bool {
+        match mode {
+            vk::LineRasterizationModeEXT::BRESENHAM => self.line_stipple_bresenham,
+            vk::LineRasterizationModeEXT::RECTANGULAR => self.line_stipple_rectangular,
+            vk::LineRasterizationModeEXT::DEFAULT => self.line_stipple_bresenham && self.line_stipple_rectangular,
+            _ => false,
+        }
+    }
+
     /// A device report that offers nothing optional and has no multisample counts: the base of the made-up reports of the tests (`..Capabilities::OFF`).
     pub const OFF: Capabilities = Capabilities {
         geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
         depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
+        line_stipple_rectangular: false, line_stipple_bresenham: false, max_discard_rectangles: 0, conservative_over: false, conservative_under: false,
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
         standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
         sample_location_grids: [[0; 2]; 5], sample_location_range: [0.0; 2], sample_location_bits: 0, variable_sample_locations: false,
@@ -122,6 +150,22 @@ static SAMPLE_LOCATIONS: std::sync::OnceLock<vk::PFN_vkCmdSetSampleLocationsEXT>
 /// `vkCmdSetSampleLocationsEXT`, loaded when the device enables VK_EXT_sample_locations.
 pub(in crate::gpu) fn set_sample_locations() -> Option<vk::PFN_vkCmdSetSampleLocationsEXT> {
     SAMPLE_LOCATIONS.get().copied()
+}
+
+static DISCARD_RECTANGLE: std::sync::OnceLock<vk::PFN_vkCmdSetDiscardRectangleEXT> = std::sync::OnceLock::new();
+static DISCARD_RECTANGLE_ENABLE: std::sync::OnceLock<vk::PFN_vkCmdSetDiscardRectangleEnableEXT> = std::sync::OnceLock::new();
+static DISCARD_RECTANGLE_MODE: std::sync::OnceLock<vk::PFN_vkCmdSetDiscardRectangleModeEXT> = std::sync::OnceLock::new();
+static LINE_STIPPLE: std::sync::OnceLock<vk::PFN_vkCmdSetLineStippleKHR> = std::sync::OnceLock::new();
+
+/// `vkCmdSetDiscardRectangleEXT`, `vkCmdSetDiscardRectangleEnableEXT` and `vkCmdSetDiscardRectangleModeEXT`, loaded when the device enables
+/// VK_EXT_discard_rectangles (version 2).
+pub(in crate::gpu) fn set_discard_rectangles() -> Option<(vk::PFN_vkCmdSetDiscardRectangleEXT, vk::PFN_vkCmdSetDiscardRectangleEnableEXT, vk::PFN_vkCmdSetDiscardRectangleModeEXT)> {
+    Some((DISCARD_RECTANGLE.get().copied()?, DISCARD_RECTANGLE_ENABLE.get().copied()?, DISCARD_RECTANGLE_MODE.get().copied()?))
+}
+
+/// `vkCmdSetLineStippleEXT` (`vkCmdSetLineStippleKHR` under the KHR name), loaded when the device enables a stippled line.
+pub(in crate::gpu) fn set_line_stipple() -> Option<vk::PFN_vkCmdSetLineStippleKHR> {
+    LINE_STIPPLE.get().copied()
 }
 
 pub(in crate::gpu) fn set_depth_clamp_range() -> Option<SetDepthClampRange> {
@@ -191,6 +235,10 @@ pub(in crate::gpu) struct Report {
     /// VK_EXT_sample_locations' properties (counts, grid, precision, range): asked only where the extension and its dynamic state are, else zero.
     pub locs: vk::PhysicalDeviceSampleLocationsPropertiesEXT<'static>,
     pub loc_grids: [[u32; 2]; 5],
+    /// VK_EXT_discard_rectangles' `maxDiscardRectangles` (0 where the extension is not offered).
+    pub max_discard_rectangles: u32,
+    /// VK_EXT_conservative_rasterization's `primitiveUnderestimation` (false where the extension, or its dynamic state, is not offered).
+    pub conservative_underestimation: bool,
 }
 
 /// Feature structures are kept alive through vkCreateDevice.
@@ -308,7 +356,22 @@ impl Enable {
                 }
             }
         }
-        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids })
+        // VK_EXT_discard_rectangles' limit and VK_EXT_conservative_rasterization's underestimation property, each asked only where its extension is.
+        let mut max_discard_rectangles = 0;
+        if has(c"VK_EXT_discard_rectangles") {
+            let mut props = vk::PhysicalDeviceDiscardRectanglePropertiesEXT::default();
+            let mut query = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+            unsafe { instance.get_physical_device_properties2(physical, &mut query) };
+            max_discard_rectangles = props.max_discard_rectangles;
+        }
+        let mut conservative_underestimation = false;
+        if has(c"VK_EXT_conservative_rasterization") && has_eds3 {
+            let mut props = vk::PhysicalDeviceConservativeRasterizationPropertiesEXT::default();
+            let mut query = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+            unsafe { instance.get_physical_device_properties2(physical, &mut query) };
+            conservative_underestimation = props.primitive_underestimation != vk::FALSE;
+        }
+        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation })
     }
 
     /// What the device enables, from what it reports: the queried feature structures (`Report`), the names of the extensions it offers
@@ -320,12 +383,16 @@ impl Enable {
         limits: &vk::PhysicalDeviceLimits,
         report: Report,
     ) -> Option<Self> {
-        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids } = report;
+        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation } = report;
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         if object.shader_object == vk::FALSE {
             return None;
         }
+        let conservative_over = has(c"VK_EXT_conservative_rasterization")
+            && has_eds3
+            && eds3.extended_dynamic_state3_conservative_rasterization_mode != vk::FALSE
+            && eds3.extended_dynamic_state3_extra_primitive_overestimation_size != vk::FALSE;
         let has_locs = has(ext::sample_locations::NAME) && has_eds3 && eds3.extended_dynamic_state3_sample_locations_enable != vk::FALSE;
         let capabilities = Capabilities {
             color_sample_counts: limits.framebuffer_color_sample_counts,
@@ -365,6 +432,12 @@ impl Enable {
             large_points: core.large_points != vk::FALSE,
             point_size_range: limits.point_size_range,
             sample_rate_shading: core.sample_rate_shading != vk::FALSE,
+            // Stippled lines (VK_EXT_line_rasterization): the feature of the mode and the dynamic state that sets the enable.
+            line_stipple_rectangular: has_eds3 && has(line_name) && line.stippled_rectangular_lines != vk::FALSE && eds3.extended_dynamic_state3_line_stipple_enable != vk::FALSE,
+            line_stipple_bresenham: has_eds3 && has(line_name) && line.stippled_bresenham_lines != vk::FALSE && eds3.extended_dynamic_state3_line_stipple_enable != vk::FALSE,
+            max_discard_rectangles: if has(c"VK_EXT_discard_rectangles") { max_discard_rectangles } else { 0 },
+            conservative_over,
+            conservative_under: conservative_over && conservative_underestimation,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -389,6 +462,9 @@ impl Enable {
                 .extended_dynamic_state3_depth_clip_negative_one_to_one(capabilities.depth_clip_control)
                 .extended_dynamic_state3_provoking_vertex_mode(capabilities.provoking_last)
                 .extended_dynamic_state3_line_rasterization_mode(capabilities.line_modes())
+                .extended_dynamic_state3_line_stipple_enable(capabilities.line_stipple_rectangular || capabilities.line_stipple_bresenham)
+                .extended_dynamic_state3_conservative_rasterization_mode(capabilities.conservative_over)
+                .extended_dynamic_state3_extra_primitive_overestimation_size(capabilities.conservative_over)
                 .extended_dynamic_state3_sample_locations_enable(capabilities.sample_locations),
             vertex: vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(vertex.vertex_input_dynamic_state != vk::FALSE),
             legacy_vertex: LegacyVertexAttributesFeatures { legacy_vertex_attributes: vk::Bool32::from(capabilities.legacy_vertex_attributes), ..Default::default() },
@@ -397,7 +473,9 @@ impl Enable {
             provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT::default().provoking_vertex_last(capabilities.provoking_last),
             line: vk::PhysicalDeviceLineRasterizationFeaturesEXT::default()
                 .bresenham_lines(capabilities.line_bresenham)
-                .rectangular_lines(capabilities.line_rectangular),
+                .rectangular_lines(capabilities.line_rectangular)
+                .stippled_bresenham_lines(capabilities.line_stipple_bresenham)
+                .stippled_rectangular_lines(capabilities.line_stipple_rectangular),
             line_name,
             clamp_control: DepthClampControlFeatures::new(capabilities.depth_clamp_control),
             list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default().primitive_topology_list_restart(capabilities.list_restart),
@@ -424,7 +502,9 @@ impl Enable {
             (self.capabilities.depth_range_unrestricted, c"VK_EXT_depth_range_unrestricted"),
             (self.capabilities.depth_clip_control, c"VK_EXT_depth_clip_control"),
             (self.capabilities.provoking_last, c"VK_EXT_provoking_vertex"),
-            (self.capabilities.line_modes(), self.line_name),
+            (self.capabilities.line_extension(), self.line_name),
+            (self.capabilities.max_discard_rectangles > 0, c"VK_EXT_discard_rectangles"),
+            (self.capabilities.conservative_over, c"VK_EXT_conservative_rasterization"),
             (self.capabilities.depth_clamp_control, c"VK_EXT_depth_clamp_control"),
             (self.capabilities.sample_locations, ext::sample_locations::NAME),
             (self.capabilities.list_restart, c"VK_EXT_primitive_topology_list_restart"),
@@ -468,7 +548,7 @@ impl Enable {
         if self.capabilities.provoking_last {
             info = info.push_next(&mut self.provoking);
         }
-        if self.capabilities.line_modes() {
+        if self.capabilities.line_extension() {
             info = info.push_next(&mut self.line);
         }
         if self.capabilities.depth_clamp_control {
@@ -523,6 +603,33 @@ impl Enable {
                     let _ = DEPTH_BIAS2.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), SetDepthBias2>(f) });
                 }
             }
+            if features.capabilities.max_discard_rectangles > 0 {
+                // SAFETY: the names are the extension's commands and the device enabled it; the signatures are the specification's. Version 1 of the
+                // extension has no enable and mode commands: such a device offers no discard rectangle here.
+                let load = |name: &CStr| unsafe { instance.get_device_proc_addr(device.handle(), name.as_ptr()) };
+                match (load(c"vkCmdSetDiscardRectangleEXT"), load(c"vkCmdSetDiscardRectangleEnableEXT"), load(c"vkCmdSetDiscardRectangleModeEXT")) {
+                    (Some(rect), Some(enable), Some(mode)) => unsafe {
+                        let _ = DISCARD_RECTANGLE.set(std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCmdSetDiscardRectangleEXT>(rect));
+                        let _ = DISCARD_RECTANGLE_ENABLE.set(std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCmdSetDiscardRectangleEnableEXT>(enable));
+                        let _ = DISCARD_RECTANGLE_MODE.set(std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCmdSetDiscardRectangleModeEXT>(mode));
+                    },
+                    _ => features.capabilities.max_discard_rectangles = 0,
+                }
+            }
+            if features.capabilities.line_stipple_rectangular || features.capabilities.line_stipple_bresenham {
+                // SAFETY: the name is the extension's command (the EXT name, else the KHR one) and the device enabled it; the signature is the specification's.
+                let f = unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdSetLineStippleEXT".as_ptr()) }
+                    .or_else(|| unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdSetLineStippleKHR".as_ptr()) });
+                match f {
+                    Some(f) => {
+                        let _ = LINE_STIPPLE.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCmdSetLineStippleKHR>(f) });
+                    }
+                    None => {
+                        features.capabilities.line_stipple_rectangular = false;
+                        features.capabilities.line_stipple_bresenham = false;
+                    }
+                }
+            }
             let shaders = ext::shader_object::Device::new(instance, device);
             crate::gpu::vk::defer::register_shader_objects(&shaders);
             Device { shaders, capabilities: features.capabilities, cache: Default::default(), store: None }
@@ -560,6 +667,8 @@ impl Report {
             line: Default::default(),
             locs: Default::default(),
             loc_grids: [[0; 2]; 5],
+            max_discard_rectangles: 8,
+            conservative_underestimation: true,
         };
         on(&mut report.object);
         on(&mut report.eds1);

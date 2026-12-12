@@ -515,14 +515,20 @@ fn alias_handoff_gpu_cost_on_the_device() {
     crate::gpu::vk::init().unwrap();
     let c = ctx();
     eprintln!("alias_handoff_cost: device {:?}, timestampPeriod {} ns", c.device_name, c.limits.timestamp_period);
-    for (name, device_local, guest, fmt, w, h) in [
-        ("before: host-visible arena, R32G32_SFLOAT 1920x1080", false, 64u16, vk::Format::R32G32_SFLOAT, 1920u32, 1080u32),
-        ("after: device-local arena, R32G32_SFLOAT 1920x1080", true, 64, vk::Format::R32G32_SFLOAT, 1920, 1080),
-        ("before: host-visible arena, RGBA16F 1920x1080", false, 71, vk::Format::R16G16B16A16_SFLOAT, 1920, 1080),
-        ("after: device-local arena, RGBA16F 1920x1080", true, 71, vk::Format::R16G16B16A16_SFLOAT, 1920, 1080),
-        ("before: host-visible arena, RGBA16F 3840x2160", false, 71, vk::Format::R16G16B16A16_SFLOAT, 3840, 2160),
-        ("after: device-local arena, RGBA16F 3840x2160", true, 71, vk::Format::R16G16B16A16_SFLOAT, 3840, 2160),
+    // The staging buffers of a handoff come from the staging list (`images/stagingpool.rs`); a list with a cap of 0 keeps nothing, so every
+    // handoff makes and destroys its two buffers as it did before the list ("unpooled").
+    for (name, device_local, pooled, guest, fmt, w, h) in [
+        ("before: host-visible arena, R32G32_SFLOAT 1920x1080", false, true, 64u16, vk::Format::R32G32_SFLOAT, 1920u32, 1080u32),
+        ("after: device-local arena, R32G32_SFLOAT 1920x1080", true, true, 64, vk::Format::R32G32_SFLOAT, 1920, 1080),
+        ("before: host-visible arena, RGBA16F 1920x1080", false, true, 71, vk::Format::R16G16B16A16_SFLOAT, 1920, 1080),
+        ("unpooled staging: device-local arena, RGBA16F 1920x1080", true, false, 71, vk::Format::R16G16B16A16_SFLOAT, 1920, 1080),
+        ("pooled staging: device-local arena, RGBA16F 1920x1080", true, true, 71, vk::Format::R16G16B16A16_SFLOAT, 1920, 1080),
+        ("before: host-visible arena, RGBA16F 3840x2160", false, true, 71, vk::Format::R16G16B16A16_SFLOAT, 3840, 2160),
+        ("unpooled staging: device-local arena, RGBA16F 3840x2160", true, false, 71, vk::Format::R16G16B16A16_SFLOAT, 3840, 2160),
+        ("pooled staging: device-local arena, RGBA16F 3840x2160", true, true, 71, vk::Format::R16G16B16A16_SFLOAT, 3840, 2160),
     ] {
+        crate::gpu::native_frame::images::stagingpool::set_cap(if pooled { None } else { Some(0) });
+        crate::gpu::native_frame::images::stagingpool::trim(&c);
         let (mb, gpu, cpu) = handoff_cost_rounds(&c, device_local, guest, fmt, w, h);
         let warm = |v: &[f64]| v[1..].iter().sum::<f64>() / (v.len() - 1) as f64;
         eprintln!("alias_handoff_cost: {name}: one {mb} MB cell: gpu {gpu:.0?} us, cpu (refill_view call) {cpu:.0?} us per round (first is cold); warm mean gpu {:.0} us cpu {:.0} us", warm(&gpu), warm(&cpu));
@@ -530,12 +536,14 @@ fn alias_handoff_gpu_cost_on_the_device() {
             eprintln!("alias_handoff_gpu_slow: {name}: {:.0} us warm for {mb} MB (over 1 ms per 16.6 MB)", warm(&gpu));
         }
         if warm(&cpu) > 200.0 {
-            eprintln!("alias_handoff_staging_alloc: {name}: {:.0} us warm on the CPU: the two device buffers the writer's write-back and the refill allocate per handoff (device_buffer_addressed, guestsync.rs)", warm(&cpu));
+            eprintln!("alias_handoff_staging_alloc: {name}: {:.0} us warm on the CPU: the two device buffers the writer's write-back and the refill allocate per handoff (stagingpool.rs take, guestsync.rs, refill.rs)", warm(&cpu));
         }
     }
+    crate::gpu::native_frame::images::stagingpool::set_cap(None);
+    eprintln!("alias_handoff_cost: staging list: {}", crate::gpu::native_frame::images::stagingpool::row());
 }
 
-/// Four handoffs of a cell of `w` x `h` texels of guest format `guest` (Vulkan format `fmt`): returns the cell's size in MB and the GPU and CPU microseconds of each.
+/// Six handoffs of a cell of `w` x `h` texels of guest format `guest` (Vulkan format `fmt`): returns the cell's size in MB and the GPU and CPU microseconds of each.
 fn handoff_cost_rounds(c: &crate::gpu::vk::Ctx, device_local: bool, guest: u16, fmt: vk::Format, w: u32, h: u32) -> (u64, Vec<f64>, Vec<f64>) {
     use crate::gpu::native_frame::issue::arena::Written;
     use crate::gpu::native_frame::issue::barrier::VkRecorder;
@@ -616,7 +624,7 @@ fn handoff_cost_rounds(c: &crate::gpu::vk::Ctx, device_local: bool, guest: u16, 
     let pool = unsafe { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None) }.unwrap();
     let mut sink = Sink;
     let (mut gpu, mut cpu) = (Vec::new(), Vec::new());
-    for round in 0..4 {
+    for round in 0..6 {
         s.mark_written_levels(wb, 0, 0, (0, 2));
         assert_eq!(s.refills.refill.alias_counts[0] as usize, round + 1, "the handoff owes P's cell (0, 0) in round {round}");
         let cmd = rec.cmd();
@@ -630,6 +638,8 @@ fn handoff_cost_rounds(c: &crate::gpu::vk::Ctx, device_local: bool, guest: u16, 
         let cmd = rec.cmd();
         unsafe { c.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::ALL_COMMANDS, pool, 1) };
         rec.submit_wait().unwrap();
+        // The batch is done: the staging buffers go back to the list (what the frame's fence does in the engine).
+        s.release_staging();
         let mut t = [0u64; 2];
         unsafe { c.device.get_query_pool_results(pool, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.unwrap();
         gpu.push((t[1] - t[0]) as f64 * f64::from(c.limits.timestamp_period) / 1000.0);

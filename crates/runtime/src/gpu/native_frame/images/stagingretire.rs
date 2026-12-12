@@ -197,16 +197,29 @@ pub struct Held {
     pub memory: vk::DeviceMemory,
     /// What it holds of the budget (`memstat`).
     pub bytes: u64,
+    /// A buffer of the staging list (`stagingpool`) with its GPU address: freeing it gives it back to the list (`release`).
+    pub pooled: Option<u64>,
 }
 
-/// Destroys a held buffer and frees its memory (`memstat` counts it freed). The caller knows no queue reads it any more.
-pub fn destroy(h: Held) {
+/// Lets go of a held buffer no queue reads any more: back to the staging list if it came from there (`stagingpool::give`, which destroys it
+/// over the list's cap), else destroyed with its memory. No `memstat` count: the caller counts what it freed.
+pub fn release(h: Held) {
     let c = crate::gpu::vk::ctx();
+    if let Some(addr) = h.pooled {
+        super::stagingpool::give(c, super::stagingpool::Buf { buffer: h.buffer, memory: h.memory, addr, size: h.bytes });
+        return;
+    }
     unsafe {
         c.device.destroy_buffer(h.buffer, None);
         c.device.free_memory(h.memory, None);
     }
-    super::super::memstat::freed(h.bytes, 1);
+}
+
+/// [`release`], and `memstat` counts it freed. The caller knows no queue reads it any more.
+pub fn destroy(h: Held) {
+    let bytes = h.bytes;
+    release(h);
+    super::super::memstat::freed(bytes, 1);
 }
 
 /// The engine's line, shared by the image store (which pushes), the flip (which frees) and the queues' commands (which wait).
@@ -319,7 +332,7 @@ impl StagingBook {
         let (bytes, n) = self.waiting();
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         format!(
-            "staging_pushed={} staging_freed={} staging_waiting={n} staging_waiting_mib={} staging_peak_mib={} staging_budget_mib={} staging_back_pressure_waits={} staging_back_pressure_ms={} staging_wait_timeouts={}",
+            "staging_pushed={} staging_freed={} staging_waiting={n} staging_waiting_mib={} staging_peak_mib={} staging_budget_mib={} staging_back_pressure_waits={} staging_back_pressure_ms={} staging_wait_timeouts={} {}",
             g(&self.pushed),
             g(&self.freed),
             bytes >> 20,
@@ -328,6 +341,7 @@ impl StagingBook {
             g(&self.waits),
             g(&self.wait_ns) / 1_000_000,
             g(&self.timeouts),
+            super::stagingpool::row(),
         )
     }
 }
@@ -362,7 +376,7 @@ impl<D: super::ImageDiagnostics> super::NativeImages<D> {
         }
         let Some(book) = &self.transfers.live_staging else { return };
         for s in self.transfers.staging.drain(..) {
-            book.push(s.slot, Held { buffer: s.buffer, memory: s.memory, bytes: s.bytes });
+            book.push(s.slot, Held { buffer: s.buffer, memory: s.memory, bytes: s.bytes, pooled: s.pooled });
         }
         self.transfers.staging_bytes = 0;
     }

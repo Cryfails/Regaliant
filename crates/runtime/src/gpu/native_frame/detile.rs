@@ -932,7 +932,8 @@ impl NativeLayout {
             return None;
         }
         // The kernels move bytes and never convert: a repacked layout has no words (`image_repack_device_unmapped`).
-        if self.repack || self.slice_size >= 1 << 32 || hi > self.slice_size || lo > hi {
+        // (The kernels' dispatch reads the element size from the words: elements of 1 to 16 bytes, `rdna::kernels::detile_native`.)
+        if self.repack || self.slice_size >= 1 << 32 || hi > self.slice_size || lo > hi || self.elem_log2 > 4 {
             return None;
         }
         let m = self.mips.get(mip)?;

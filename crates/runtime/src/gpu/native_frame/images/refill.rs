@@ -1586,13 +1586,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     at += super::gpudetile::slot_bytes(w[7]);
                 }
             }
-            let staged = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+            // A buffer of the staging list (`images/stagingpool.rs`): the detile kernel's output and the copy's source, given back when the batch is done.
+            let staged = super::stagingpool::take(c, at).map_err(|e| {
                 crate::warn!("native images: refill staging {at} bytes: {e}");
                 name::IMAGE_UPLOAD
             });
             self.observe_image_result(ImageStage::RefillStaging, &staged, || None);
-            let (buffer, memory, addr) = staged?;
-            self.hold(super::memstat::Kind::Upload, buffer, memory, at);
+            let pooled = staged?;
+            let (buffer, addr) = (pooled.buffer, pooled.addr);
+            self.hold_pooled(super::memstat::Kind::Upload, pooled);
             let mut jobs = Vec::new();
             let mut regions = Vec::new();
             for l in &device {

@@ -778,11 +778,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, merged, msaa, layers });
         }
         let c = ctx();
-        let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
+        // A buffer of the staging list (`images/stagingpool.rs`): the write-back's copy target and tile kernel source, given back when the batch is done.
+        let pooled = super::stagingpool::take(c, staged).map_err(|e| {
             crate::warn!("native images: guest sync staging {staged} bytes: {e}");
             name::IMAGE_UPLOAD
         })?;
-        self.hold(super::super::memstat::Kind::Upload, staging, memory, staged);
+        let (staging, addr) = (pooled.buffer, pooled.addr);
+        self.hold_pooled(super::super::memstat::Kind::Upload, pooled);
         // The image's earlier writes are made visible to the copy and the image is moved to the layout the copy reads in
         // (`image_use`); the arena ranges are declared written before the kernel writes them, so earlier readers and writers of the guest
         // memory are ordered before it and later readers after it (`buffer_use`), as every writing command declares its ranges.

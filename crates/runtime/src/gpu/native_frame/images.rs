@@ -66,6 +66,7 @@ pub(crate) use ledger::alias::fiximgc_witnesses as fiximgc_alias_witnesses;
 #[cfg(test)]
 pub(crate) use ledger::fiximgc_witnesses as fiximgc_ledger_witnesses;
 pub mod stagingretire;
+mod stagingpool;
 mod target_spec;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};
@@ -776,6 +777,8 @@ struct Staging {
     /// The queue slot whose call recorded the work that reads it (`ledger.slot`): a live engine ties it to that queue's timeline
     /// (`stagingretire`).
     slot: usize,
+    /// A buffer of the staging list (`stagingpool`), with its GPU address: it goes back to the list when freed, not to the device.
+    pooled: Option<u64>,
 }
 
 /// The seam's [`ImageStore`] on the Vulkan device.
@@ -1282,15 +1285,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Frees the staging buffers of uploads whose submit has completed.
     pub fn release_staging(&mut self) {
-        let c = ctx();
         let (mut bytes, mut n) = (0, 0);
         for s in self.transfers.staging.drain(..) {
             bytes += s.bytes;
             n += 1;
-            unsafe {
-                c.device.destroy_buffer(s.buffer, None);
-                c.device.free_memory(s.memory, None);
-            }
+            stagingretire::release(stagingretire::Held { buffer: s.buffer, memory: s.memory, bytes: s.bytes, pooled: s.pooled });
         }
         self.transfers.staging_bytes = 0;
         super::memstat::freed(bytes, n);
@@ -1298,9 +1297,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A buffer the recorded work reads or writes: held until a submit has completed.
     fn hold(&mut self, kind: super::memstat::Kind, buffer: vk::Buffer, memory: vk::DeviceMemory, bytes: u64) {
+        self.hold_as(kind, buffer, memory, bytes, None);
+    }
+
+    /// A buffer of the staging list (`stagingpool::take`): held until a submit has completed, then given back to the list.
+    fn hold_pooled(&mut self, kind: super::memstat::Kind, b: stagingpool::Buf) {
+        self.hold_as(kind, b.buffer, b.memory, b.size, Some(b.addr));
+    }
+
+    fn hold_as(&mut self, kind: super::memstat::Kind, buffer: vk::Buffer, memory: vk::DeviceMemory, bytes: u64, pooled: Option<u64>) {
         super::memstat::held(kind, bytes);
         self.transfers.staging_bytes += bytes;
-        self.transfers.staging.push(Staging { buffer, memory, bytes, slot: self.contents.ledger.slot });
+        self.transfers.staging.push(Staging { buffer, memory, bytes, slot: self.contents.ledger.slot, pooled });
     }
 
     /// A device buffer of at least `bytes` for a copy that goes through a buffer (a depth plane to a colour image and back: the

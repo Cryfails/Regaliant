@@ -7447,6 +7447,14 @@ fn color0_float_output<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
     Ok(v)
 }
 
+/// The 32-bit channel enables of a COMPR parameter export with half-dword enables `en` (valid 0x0, 3, C, F: `packed_export_enable_supported`):
+/// the VSRC0 dword (EN bits 0 and 1) is channel 0 and the VSRC1 dword (EN bits 2 and 3) channel 1. A half enable that does not enable the
+/// whole dword (EN 1, 2, 4..) names no valid export and enables nothing.
+/// Cost: none per frame; a few bit operations per export at translation time.
+pub fn compressed_param_en(en: u32) -> u32 {
+    u32::from(en & 3 == 3) | u32::from(en & 0xC == 0xC) << 1
+}
+
 /// Whether the program exports the alpha channel (enabled-channels bit 0x8 of an uncompressed export) to the Z target: the draw counts
 /// `mrtz_alpha_ignored` for it (`mrtz`: no DB field of this hardware reads it).
 pub fn mrtz_alpha(insts: &[Inst]) -> bool {
@@ -8005,6 +8013,18 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 }
             };
             tr.params = tr.params.max(p + 1);
+            // COMPR 1 (RDNA 2 ISA 11.1, Table 56 and Table 106): "Compressed data. When set, indicates that the data being exported is 16-bits
+            // per component rather than the usual 32-bit"; EN is a half-dword enable (valid 0x0, 3, C, F): "[0] enables VSRC0 : R,G from one
+            // VGPR", "[2] enables VSRC1 : B,A from one VGPR"; the data is "written to consecutive components (rgba or xyzw)". Four 16-bit
+            // components are two packed dwords: the dword of VSRC0 (x in its low half, y in its high half) and the dword of VSRC1 (z, w). The
+            // parameter holds them as the dwords they are, bit for bit, in the first two channels (`compressed_param_en`): a pixel stage's 16-bit
+            // interpolation then reads the halves of those dwords as it reads any 16-bit input (`psfp16`: low half ATTR0, high half ATTR1;
+            // Mesa `ac_nir_export_parameters` packs 16-bit varyings the same way, one low and one high half per 32-bit channel, and exports them
+            // with COMPR clear), while the old reading took the four VGPRs of the instruction as four 32-bit channels (VSRC1 into the second
+            // channel for EN 3 and VSRC2 and VSRC3, which a compressed export does not carry, for EN 0xC). Best evidence, named
+            // `param_compr_dwords` (G391: no text says where the SPI places the halves; the ISA's two-dword form and the 16-bit input forms agree).
+            // A non-compressed export is read as it was.
+            let en = if ins.exp_compr() { compressed_param_en(en) } else { en };
             let mut cs = Vec::new();
             for (k, v) in vals.iter().enumerate() {
                 // Disabled channels export 0.

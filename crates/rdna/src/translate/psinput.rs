@@ -51,7 +51,9 @@
 //! * LINE_STIPPLE_TEX (bit 7): RADV sets it only as a dummy ("uses the least number of initialized VGPRs"), never read. Vulkan gives
 //!   stippling to the fixed-function rasterizer (VK_EXT_line_rasterization) and no shader-visible stipple coordinate; computing the
 //!   hardware's stipple counter in the shader would imitate AMD hardware (not native), and the VGPR's unit is in no text: a program that
-//!   names it is refused `ps_line_stipple_tex_read`.
+//!   names it is refused `ps_line_stipple_tex_read`. Census (covspips4, `covscan3` tag `ps_reg:addr_line_stipple_tex` over the 8973 pixel programs of the
+//!   game's files, and the saved captures' SPI_PS_INPUT_ADDR values 0x2, 0x302, 0x402, 0x802, 0xB02, 0x1002, 0x1302): 0 programs and 0 draws lay the VGPR out, so
+//!   the refusal changes no draw of the game; the PC way is VK_EXT_line_rasterization's fixed-function stipple, which has no shader-visible coordinate.
 //! * ANCILLARY (bit 13) outside a per-sample stage: only the sample id of a per-sample stage has a value (LLPC `BuiltInSampleId`); shading
 //!   rate, layer and fully-covered fields have no source here: `ps_ancillary_read`.
 //!

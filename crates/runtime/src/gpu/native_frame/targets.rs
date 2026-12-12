@@ -88,7 +88,12 @@ pub mod refusal {
     /// memory fact: guest sync lays the bytes out linear); not built here because the base, the slice range, the alignment proofs
     /// (`colorproof`) and the field catalogue all read BASE and SLICE_START as an aligned address and a layer.
     pub const TARGET_LINEAR_GENERAL_UNMODELED: &str = "target_linear_general_unmodeled";
-    /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 3 (the values 0, 1 and 2 are the image rule's).
+    /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 3 (the values 0, 1 and 2 are the image rule's). What the field holds (AMD PAL
+    /// `gfx9ColorTargetView.cpp`, `Gfx10ColorTargetView::InitRegisters`: `RESOURCE_TYPE = static_cast<uint32>(imageType)`, "no HW enums", with
+    /// PAL's `ImageType` 0 Tex1d, 1 Tex2d, 2 Tex3d; Mesa `ac_descriptors.c` `ac_init_gfx10_cb_surface`: `RESOURCE_TYPE(surf->u.gfx9.resource_type)`):
+    /// the image's type, so 3 names no image type and no PC image has it (a named refusal, nothing to render to). The value 2 (a volume target:
+    /// MIP0_DEPTH is the volume's depth, SLICE_START and SLICE_MAX are its z slices) is the PC way of a 3D image created with
+    /// `2D_ARRAY_COMPATIBLE` and a 2D array view; it is not built (`images::target_spec::color_resource_supported`).
     pub const TARGET_RESOURCE_TYPE_UNMODELED: &str = "target_resource_type_unmodeled";
     /// Variable rate shading state set: CB_COLORn_ATTRIB3.VRS_RATE_HINT_ENABLE, DB_HTILE_SURFACE.VRS_HTILE_ENCODING, or
     /// DB_VRS_OVERRIDE_CNTL's combiner mode not PASSTHRU.
@@ -112,6 +117,9 @@ pub mod refusal {
     /// translate again (`forms`), or the order is one no source defines (`rdna::translate::mrt_swz`).
     pub const TARGET_SWAP_UNMAPPED: &str = "target_swap_unmapped";
     /// CB_COLORn_INFO.NBC_TILING (bit 31) on a written slot: a tiling variant of the surface, the layout the image rule reads from the swizzle mode.
+    /// No text defines it: the bit is named (never described) in Mesa `gfx103.json` and Linux `gc_10_3_0_sh_mask.h`; Mesa `ac_init_gfx10_cb_surface`
+    /// (`ac_descriptors.c`), `radv_cmd_buffer.c`, PAL `gfx9ColorTargetView.cpp`, `gfx9GraphicsPipeline.cpp` and the PAL gfx10 headers never set or
+    /// read it (Mesa's `nbc_view` is a mip and layer window of a block-compressed image, with no CB_COLOR_INFO bit), so the PS5's result is unknowable.
     pub const TARGET_NBC_TILING_UNMODELED: &str = "target_nbc_tiling_unmodeled";
     /// CB_COLORn_INFO.DCC_ENABLE with CB_COLORn_DCC_CONTROL.LOSSY_RGB_PRECISION or LOSSY_ALPHA_PRECISION not zero: lossy colour compression
     /// changes the stored colours.

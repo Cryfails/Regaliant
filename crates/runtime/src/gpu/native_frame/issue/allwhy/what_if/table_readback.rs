@@ -1828,7 +1828,7 @@ pub(crate) mod tests {
             bindless::note_layout(image, to);
         };
         bindless::note_view(view, ViewInfo { image, base: 0x10000, levels: (0, 1), layers: (0, 1),
-            aspect: vk::ImageAspectFlags::COLOR.as_raw() });
+            aspect: vk::ImageAspectFlags::COLOR.as_raw(), volume: false });
         transition(rec.cmd(), vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
         let (set_layout, binding, slot, t) = {
             let mut table = bindless::table().expect("bindless device for table probe witness");

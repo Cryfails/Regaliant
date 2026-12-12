@@ -149,14 +149,14 @@ pub(crate) fn attachment_load_domains() -> WitnessBatch {
     ] {
         check(AttachmentGate::Aspect(entry, &wrong_aspect), false, "incompatible_requested_aspect");
     }
-    check(AttachmentGate::Identity(entry, &bound), true, "surface_matches");
+    check(AttachmentGate::Identity(entry, &bound, 0), true, "surface_matches");
     for (candidate, case) in [
         (Surface { image: vk::Image::from_raw(1), ..bound }, "different_image"),
         (Surface { format: vk::Format::R8_UINT, ..bound }, "different_format"),
         (Surface { extent: vk::Extent3D { width: SIDE - 1, ..bound.extent }, ..bound }, "different_width"),
         (Surface { extent: vk::Extent3D { height: SIDE - 1, ..bound.extent }, ..bound }, "different_height"),
     ] {
-        check(AttachmentGate::Identity(entry, &candidate), false, case);
+        check(AttachmentGate::Identity(entry, &candidate, 0), false, case);
     }
     for (area, pass, case) in [
         (FULL, true, "right_and_bottom_edges"), ((0, 0, 1, 1), true, "inside_edges"),
@@ -195,7 +195,7 @@ pub(crate) fn attachment_load_domains() -> WitnessBatch {
             Provenance::Premise { missing: "whether an earlier write still owes this cell a refill",
                 preserved: "the held color attachment and its requested base-level cell" },
         ));
-        assert_eq!(attachment::admit_attachment_refill(&mut evaluation, &rig.0, COLOR, 0), !owed);
+        assert_eq!(attachment::admit_attachment_refill(&mut evaluation, &rig.0, COLOR, 0, 0), !owed);
         let holes = attachment::holes(&rig.0, &bound, (0, 1), FULL);
         assert_eq!(holes.iter().any(|hole| hole.name == name::IMAGE_MEMORY_WRITE_NOT_APPLIED), owed);
         assert!(attachment::holes(&rig.0, &bound, (0, 1), (0, 0, 0, SIDE)).is_empty());
@@ -889,11 +889,11 @@ pub(crate) fn target_materialization_routes() -> Vec<WitnessBatch> {
                 // it owed for the final bind using the full mapped CPU source.
                 let stride = images.active.surfaces[&base].layout.as_ref().unwrap().slice_size;
                 images.refill_mark(GuestRange { base, len: 1 });
-                assert!(images.target_refill::<true>(&mut io, base, (1, 1), part as u8, Some(&mut visit)).is_ok());
-                assert!(images.target_refill::<true>(&mut io, base, (0, 1), part as u8, Some(&mut visit)).is_err());
+                assert!(images.target_refill::<true>(&mut io, base, 0, (1, 1), part as u8, Some(&mut visit)).is_ok());
+                assert!(images.target_refill::<true>(&mut io, base, 0, (0, 1), part as u8, Some(&mut visit)).is_err());
                 let cpu = OneRun { base, bytes: vec![0; stride as usize], save_holes: Vec::new() };
                 let mut io = Io { arena: &cpu, rec: &mut rec, holes: &mut holes };
-                let result = images.target_refill::<true>(&mut io, base, (0, 1), part as u8, Some(&mut visit));
+                let result = images.target_refill::<true>(&mut io, base, 0, (0, 1), part as u8, Some(&mut visit));
                 assert_eq!(result, Ok(()));
                 assert_eq!(images.active.surfaces[&base].image, surface.image);
             }

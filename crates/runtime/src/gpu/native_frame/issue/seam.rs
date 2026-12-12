@@ -493,7 +493,7 @@ pub enum Use {
 }
 
 /// One image use at a rendering boundary. The colour attachment view names
-/// mip zero and exactly the layers the next instance loads, stores or resolves.
+/// one mip level (zero unless the draw's CB_COLORn_VIEW.MIP_LEVEL says otherwise) and exactly the layers the next instance loads, stores or resolves.
 #[derive(Clone, Copy)]
 pub struct ImageUse {
     pub image: vk::Image,
@@ -507,11 +507,25 @@ impl ImageUse {
         Self { image, aspect, usage, intent: super::barrier::ImageIntent::Preserve }
     }
 
-    pub fn color(image: vk::Image, (first, count): (u32, u32)) -> Self {
+    pub fn color(image: vk::Image, range: (u32, u32)) -> Self {
+        Self::color_level(image, 0, range)
+    }
+
+    /// A colour attachment of level `level` of the image's chain (CB_COLORn_VIEW.MIP_LEVEL), layers `(first, count)`.
+    pub fn color_level(image: vk::Image, level: u32, (first, count): (u32, u32)) -> Self {
         Self {
             image, aspect: vk::ImageAspectFlags::COLOR, usage: Use::Color,
-            intent: super::barrier::ImageIntent::ColorAttachment { first, count },
+            intent: super::barrier::ImageIntent::ColorAttachment { level, first, count, general: false },
         }
+    }
+
+    /// This use with its image held in GENERAL: a colour attachment of an image the draw also samples or stores to on other cells (levels or
+    /// layers). Any other use is unchanged.
+    pub fn shared(mut self) -> Self {
+        if let super::barrier::ImageIntent::ColorAttachment { level, first, count, .. } = self.intent {
+            self.intent = super::barrier::ImageIntent::ColorAttachment { level, first, count, general: true };
+        }
+        self
     }
 }
 
@@ -1367,8 +1381,8 @@ pub struct ProbeImageSource {
 pub enum RefillUse {
     /// A texture or storage view by its T# words, as the use was asked (`write`: a storage use).
     Texture { tsharp: [u32; 8], write: bool, uses: ImageUses },
-    /// A colour or depth target at guest `base`, first slice and slice count.
-    Target { base: u64, layers: (u32, u32) },
+    /// A colour or depth target at guest `base`, the level it renders to, first slice and slice count.
+    Target { base: u64, level: u32, layers: (u32, u32) },
     /// DCC metadata written by a recorded fill while this group was open.
     ColorMeta { lo: u64, hi: u64 },
     /// Every image a descriptor a shader wrote can name (the slots of the bindless table: the device picks one, the CPU does not know
@@ -1795,17 +1809,17 @@ pub trait ImageStore {
 
     fn finish_color_clears(&mut self, _clears: &[super::super::images::ColorClearJob], _end: Option<&std::sync::Arc<super::super::draw::color_pass::End>>) {}
 
-    fn refuse_color_area(&mut self, base: u64, layers: (u32, u32), _area: super::super::images::CoverRect) {
-        self.refused_write_layers(base, layers);
+    fn refuse_color_area(&mut self, base: u64, level: u32, layers: (u32, u32), _area: super::super::images::CoverRect) {
+        self.refused_write_levels(base, level, level, layers);
     }
 
-    fn record_color_resolve(&mut self, surface: Surface, layer: u32, _at: At) {
-        self.mark_written_cover(surface.base, 0, 0, (layer, 1), super::super::images::Must::Whole);
+    fn record_color_resolve(&mut self, surface: Surface, level: u32, layer: u32, _at: At) {
+        self.mark_written_cover(surface.base, level, level, (layer, 1), super::super::images::Must::Whole);
     }
 
     fn record_color_stores(&mut self, writes: &[Option<super::super::draw::color_pass::Read>], _end: &std::sync::Arc<super::super::draw::color_pass::End>, _at: At) {
         for write in writes.iter().flatten() {
-            self.mark_written_cover(write.surface.base, 0, 0, write.layers, super::super::images::Must::Nothing);
+            self.mark_written_cover(write.surface.base, write.level, write.level, write.layers, super::super::images::Must::Nothing);
         }
     }
 
@@ -1922,6 +1936,12 @@ pub trait ImageStore {
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
         let _ = (regs, color_slot);
     }
+    /// A fast-clear eliminate or DCC decompress pass (CB_COLOR_CONTROL.MODE 2 or 6) over a bound colour slot whose register clear (DCC code 0x20)
+    /// was applied with CB_COLORn_CLEAR_WORD0/1 other than the registers hold now (`images::register_clear_words_changed`). False by default.
+    fn register_clear_words_changed(&self, regs: &Regs) -> bool {
+        let _ = regs;
+        false
+    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so
@@ -1996,8 +2016,8 @@ pub trait ImageStore {
         let _ = must;
         self.mark_written_levels(base, lo, hi, layers);
     }
-    fn mark_depth_cover(&mut self, base: u64, layers: (u32, u32), _aspects: vk::ImageAspectFlags, must: super::super::images::Must) {
-        self.mark_written_cover(base, 0, 0, layers, must);
+    fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), _aspects: vk::ImageAspectFlags, must: super::super::images::Must) {
+        self.mark_written_cover(base, level, level, layers, must);
     }
     /// [`ImageStore::mark_written`] for the array layers `layers` (first, count) of the surface's base level: a target's
     /// slice range.
@@ -2073,10 +2093,10 @@ pub trait ImageStore {
         false
     }
 
-    fn observe_attachment_history(&self, _surface: &Surface, _layer: u32, _rect: super::super::images::CoverRect, _evidence: &mut super::allwhy::Evidence) {}
+    fn observe_attachment_history(&self, _surface: &Surface, _level: u32, _layer: u32, _rect: super::super::images::CoverRect, _evidence: &mut super::allwhy::Evidence) {}
     /// Run-all only. A read of this held image used the saved replay's dense fallback.
     fn replay_map_order_unproven(&self, _base: u64, _image: Option<vk::Image>) -> bool { false }
-    fn what_if_color_attachment(&self, _surface: &Surface, _layers: (u32, u32), _rect: super::super::images::CoverRect, _part: u8, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
+    fn what_if_color_attachment(&self, _surface: &Surface, _level: u32, _layers: (u32, u32), _rect: super::super::images::CoverRect, _part: u8, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
     fn what_if_clear_claims(&self, _color: &[super::super::images::ColorClearJob], _depth: Option<&super::super::images::DepthClearJob>, _visit: &mut super::allwhy::what_if::wifdraw::Visit<'_>) {}
 
     fn observed_carried_writers(&self, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32)) -> Vec<super::allwhy::WriterRef> {

@@ -425,6 +425,7 @@ fn state_leaves(record: Record<'_>) {
         has_depth: true,
         has_stencil: true,
         slices: (0, 0),
+        mip: 0,
         sw_modes: [0, 0],
         htile: None,
     });

@@ -1504,8 +1504,9 @@ mod tests {
         for mip in 0..16 {
             set(&mut regs, 0x28c6c, mip << 26);
             set(&mut regs, 0x28008, mip << 26);
-            assert!(target_spec::color_target_view(mip << 26, 4 << 28 | cb_dimensions, 1 << 24).is_err());
-            assert!(target_spec::depth_target_view(mip << 26, zinfo).is_err());
+            // The engine's own target decode takes a level inside the chain (covcb2t2m) and names one past it.
+            assert_eq!(target_spec::color_target_view(mip << 26, 0, 4 << 28 | cb_dimensions, 1 << 24).is_ok(), mip <= 4);
+            assert_eq!(target_spec::depth_target_view(mip << 26, zinfo, 1023 | (511 << 16)).is_ok(), mip <= 4);
             let cb = colour(&regs, 0, &mut gaps).unwrap()[0];
             let db = depth(&regs, &mut gaps).unwrap()[0];
             for (plane, start, swizzle, bad_lod) in [

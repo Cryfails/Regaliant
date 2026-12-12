@@ -32,6 +32,9 @@ pub const MAX_COLOR: usize = 8;
 pub mod refusal {
     /// CB_COLOR_CONTROL.MODE is neither disabled nor normal (a metadata pass: eliminate, decompress, resolve).
     pub const CB_MODE_UNSUPPORTED: &str = "cb_mode_unsupported";
+    /// A fast-clear eliminate or DCC decompress pass (CB_COLOR_CONTROL.MODE 2 or 6) over a target whose register clear (DCC code 0x20) was applied with
+    /// CB_COLORn_CLEAR_WORD0/1 other than the registers hold now (`images::register_clear_words_changed`).
+    pub const FAST_CLEAR_ELIMINATE_WORD_CHANGED: &str = "fast_clear_eliminate_word_changed";
     /// A colour format, number type and swap pair the native table does not admit.
     pub const COLOR_FORMAT_UNMAPPED: &str = "color_format_unmapped";
     pub const DEPTH_FORMAT_UNMAPPED: &str = "depth_format_unmapped";
@@ -79,13 +82,8 @@ pub mod refusal {
     pub const TARGET_CMASK_FMASK_UNMODELED: &str = "target_cmask_fmask_unmodeled";
     /// A written slot whose CB_COLORn_INFO LINEAR_GENERAL (bit 7) is set.
     pub const TARGET_LINEAR_GENERAL_UNMODELED: &str = "target_linear_general_unmodeled";
-    /// A written slot whose CB_COLORn_ATTRIB FORCE_DST_ALPHA_1 (bit 17) is set.
-    pub const TARGET_FORCE_DST_ALPHA_UNSUPPORTED: &str = "target_force_dst_alpha_unsupported";
     /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 3 (the values 0, 1 and 2 are the image rule's).
     pub const TARGET_RESOURCE_TYPE_UNMODELED: &str = "target_resource_type_unmodeled";
-    /// A written slot whose CB_COLORn_VIEW SLICE_MAX (bits 25:13, Mesa gfx103.json) names a layer of 2048 or more, or has a bit set
-    /// in 31:30 that the image rule's view-slice reader takes as a high bit of its own.
-    pub const TARGET_VIEW_SLICE_MAX_WIDE: &str = "target_view_slice_max_wide";
     /// Variable rate shading state set: CB_COLORn_ATTRIB3.VRS_RATE_HINT_ENABLE, DB_HTILE_SURFACE.VRS_HTILE_ENCODING, or
     /// DB_VRS_OVERRIDE_CNTL's combiner mode not PASSTHRU.
     pub const VRS_UNSUPPORTED: &str = "vrs_unsupported";
@@ -209,6 +207,9 @@ pub struct ColorTarget {
     pub sw_mode: u32,
     /// CB_COLORn_VIEW SLICE_START and SLICE_MAX: the array layers the slot renders to (the pass identity, with the base).
     pub slices: (u32, u32),
+    /// CB_COLORn_VIEW.MIP_LEVEL: the level of the image's chain the slot renders to. `width` and `height` are that level's extent
+    /// (the render area, Vulkan "Conventional Images"), so two slots of one base at different levels are two subresources.
+    pub mip: u32,
 }
 
 /// The depth and stencil attachment.
@@ -225,6 +226,8 @@ pub struct DepthTarget {
     /// DB_DEPTH_VIEW SLICE_START and SLICE_MAX, including the high bits. VkImageSubresourceRange:
     /// "baseArrayLayer is the first array layer accessible to the view."
     pub slices: (u32, u32),
+    /// DB_DEPTH_VIEW.MIPID: the level of the image's chain the draw renders to; `width` and `height` are that level's extent.
+    pub mip: u32,
     /// The guest layout of each bound plane (AMD gc_10_3_0_sh_mask.h: DB_Z_INFO and DB_STENCIL_INFO SW_MODE).
     pub sw_modes: [u8; 2],
     /// Guest metadata backing is part of the binding only while TILE_SURFACE_ENABLE is set.
@@ -327,9 +330,7 @@ fn slot_fields_into(regs: &Regs, n: u32, log2: Option<u32>, mut refuse: impl FnM
         // EQAA can be decided from the slot even if the rasterizer count is invalid.
         refuse(name)?;
     }
-    if attrib & (1 << 17) != 0 {
-        refuse(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED)?;
-    }
+    // FORCE_DST_ALPHA_1 (bit 17) is the blend's rule: `drawstate::forced_dst_alpha_equation` (the draw's state), not a refusal of the slot.
     if info & (3 << 13) != 0
         || ctx(regs, 0x28C7C + 0x3C * n) != 0
         || ctx(regs, 0x28C84 + 0x3C * n) != 0
@@ -345,13 +346,11 @@ fn slot_fields_into(regs: &Regs, n: u32, log2: Option<u32>, mut refuse: impl FnM
     if a3 >> 31 != 0 {
         refuse(refusal::VRS_UNSUPPORTED)?;
     }
-    // CB_COLORn_VIEW (Mesa `gfx103.json`): SLICE_START bits 12:0, SLICE_MAX bits 25:13, MIP_LEVEL bits 29:26; bits 31:30 are no field and
-    // `images::color_view_slices` reads nothing from them. Vulkan, Image Creation Limits: "VkImageFormatProperties::maxArrayLayers is
-    // VkPhysicalDeviceLimits::maxImageArrayLayers", a device limit; a SLICE_MAX of 2048 or more (bits 25:24) is not a layer the native
-    // image is sized for (`images::color_target_spec` takes the slices the slots name), so it is refused by name.
-    if ctx(regs, 0x28C6C + 0x3C * n) & (3 << 24) != 0 {
-        refuse(refusal::TARGET_VIEW_SLICE_MAX_WIDE)?;
-    }
+    // CB_COLORn_VIEW (Mesa `gfx103.json`): SLICE_START bits 12:0, SLICE_MAX bits 25:13 (0..8191), MIP_LEVEL bits 29:26; bits 31:30 are no
+    // field and `images::color_view_slices` reads nothing from them. Every SLICE_MAX the field holds is the array layers the slot renders to
+    // (Vulkan: VkImageSubresourceRange layerCount); the layer count that the device's image cannot hold is the device's own limit, named when
+    // the image is asked for (Vulkan, Image Creation Limits: "VkImageFormatProperties::maxArrayLayers is VkPhysicalDeviceLimits::maxImageArrayLayers";
+    // `images::create` refuses it as `image_over_limit`), so this decode no longer refuses a SLICE_MAX of 2048 or more by a name of its own.
     // The fields below name no Vulkan state and no source defines them on a written slot (rows of round R6b, `FIELDS`). Per written slot
     // a dozen word reads and compares, all at state decode.
     // CB_COLORn_INFO (Mesa `gfx103.json`): BLEND_OPT_DONT_RD_DST 22:20 and BLEND_OPT_DISCARD_PIXEL 25:23 (enum BlendOpt:
@@ -898,9 +897,11 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
     let a2 = ctx(regs, 0x28EC0 + 4 * n);
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
     let (width, height) = color_extent(a2);
-    let slices = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * n), a2, a3)
+    let view = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * n), ctx(regs, 0x28C74 + 0x3C * n), a2, a3)
         // On refusal, keep the bind's precedence for a slot with more than one invalid field.
         .or_else(|why| Err(super::images::color_target_spec(regs, n).err().unwrap_or(why)))?;
+    // MIP0_WIDTH and MIP0_HEIGHT are level 0 of the chain (PAL gfx9ColorTargetView.cpp: the base extent): the render area is the level's.
+    let (width, height) = super::images::mip_extent(width, height, view.mip);
     Ok(Some(ColorTarget {
         slot: n as u8,
         base: ((ctx(regs, 0x28C60 + 0x3C * n) as u64) << 8) | ((ctx(regs, 0x28E40 + 4 * n) as u64 & 0xFF) << 40),
@@ -908,7 +909,8 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
         height,
         format,
         sw_mode: (a3 >> 14) & 0x1F,
-        slices,
+        slices: view.slices(),
+        mip: view.mip,
     }))
 }
 
@@ -1122,7 +1124,8 @@ fn colors_alias(colors: &[Option<ColorTarget>; MAX_COLOR]) -> bool {
         for j in i + 1..MAX_COLOR {
             if let (Some(a), Some(b)) = (colors[i], colors[j]) {
                 let layers_of_one_array = (a.format, a.width, a.height, a.sw_mode) == (b.format, b.width, b.height, b.sw_mode) && (a.slices.1 < b.slices.0 || b.slices.1 < a.slices.0);
-                if a.base == b.base && !layers_of_one_array {
+                // Two levels of one chain are two subresources: they never alias (Vulkan image subresources are (level, layer)).
+                if a.base == b.base && a.mip == b.mip && !layers_of_one_array {
                     return true;
                 }
             }
@@ -1208,8 +1211,8 @@ fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
     let size = ctx(regs, 0x2801C);
     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
     let base = if has_depth { ((ctx(regs, 0x28048) as u64) << 8) | ((ctx(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
-    let slices = match super::images::depth_target_view(ctx(regs, 0x28008), zinfo) {
-        Ok(slices) => slices,
+    let view = match super::images::depth_target_view(ctx(regs, 0x28008), zinfo, size) {
+        Ok(view) => view,
         Err(why) => return rdna::decide!(P, evaluation, "draw.depth.form.view_unproved",
             Err(super::images::depth_target_spec(regs).err().unwrap_or(why))),
     };
@@ -1217,12 +1220,14 @@ fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
         Some(DepthTarget {
             base,
             stencil_base: if stencil { stencil_base } else { 0 },
-            width: (size & 0x3FFF) + 1,
-            height: ((size >> 16) & 0x3FFF) + 1,
+            // X_MAX and Y_MAX are level 0 of the chain (Mesa ac_init_gfx9_ds_surface): the render area is the level's.
+            width: super::images::mip_extent((size & 0x3FFF) + 1, ((size >> 16) & 0x3FFF) + 1, view.mip).0,
+            height: super::images::mip_extent((size & 0x3FFF) + 1, ((size >> 16) & 0x3FFF) + 1, view.mip).1,
             format,
             has_depth,
             has_stencil: stencil,
-            slices,
+            slices: view.slices(),
+            mip: view.mip,
             sw_modes: [((zinfo >> 4) & 0x1F) as u8, if stencil { ((sinfo >> 4) & 0x1F) as u8 } else { 0 }],
             htile: super::images::depth_htile_enabled(zinfo).then(|| super::images::htile_layout(regs, sinfo)),
         }),
@@ -1907,7 +1912,7 @@ fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, stop: &mut Nati
         evidence.unevaluated(format!("color_slot_samples:{slot}:raster_samples"));
     }
     let (a2, a3) = (ctx(regs, 0x28EC0 + 4 * slot), ctx(regs, 0x28EE0 + 4 * slot));
-    if let Err(why) = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * slot), a2, a3) {
+    if let Err(why) = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * slot), ctx(regs, 0x28C74 + 0x3C * slot), a2, a3) {
         stop.refuse(evidence, super::images::color_target_spec(regs, slot).err().unwrap_or(why), None);
     }
 }
@@ -1944,6 +1949,9 @@ pub struct PassViews {
     /// The rendering's `layerCount`: 1, or `Targets::layered` (every attachment view has exactly this many layers).
     pub layers: u32,
     pub colors: Vec<Option<(vk::ImageView, ColorLoad)>>,
+    /// The colour slots whose image the draws of the instance also sample or store to on other cells (`draw::Group::shared`): the attachment is
+    /// in GENERAL (`ImageIntent::ColorAttachment::general`, the layout the recorder holds the image in), not COLOR_ATTACHMENT_OPTIMAL.
+    pub general: [bool; 8],
     /// The view each colour attachment is resolved into when the instance ends, and the resolve mode (VkRenderingAttachmentInfo::resolveImageView,
     /// `msaa::resolve_mode`: AVERAGE for the sourced noninteger form): empty for a draw, one entry for each attachment of a CB RESOLVE
     /// (`decode_resolve`).
@@ -2425,7 +2433,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0996", reg: "CB_COLORn_PITCH", name: "TILE_MAX", addr: 0x28C64, count: 8, stride: 0x3C, lo: 0, hi: 10, disp: Disp::Refused(refusal::TARGET_PITCH_SLICE_UNMODELED) },
     Field { id: "ctx-0997", reg: "CB_COLORn_PITCH", name: "FMASK_TILE_MAX", addr: 0x28C64, count: 8, stride: 0x3C, lo: 20, hi: 30, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-0998", reg: "CB_COLORn_SLICE", name: "TILE_MAX", addr: 0x28C68, count: 8, stride: 0x3C, lo: 0, hi: 21, disp: Disp::Refused(refusal::TARGET_PITCH_SLICE_UNMODELED) },
-    Field { id: "ctx-1000", reg: "CB_COLORn_VIEW", name: "SLICE_MAX", addr: 0x28C6C, count: 8, stride: 0x3C, lo: 13, hi: 25, disp: Disp::Refused(refusal::TARGET_VIEW_SLICE_MAX_WIDE) },
+    Field { id: "ctx-1000", reg: "CB_COLORn_VIEW", name: "SLICE_MAX", addr: 0x28C6C, count: 8, stride: 0x3C, lo: 13, hi: 25, disp: Disp::Applied("images::color_view_slices and images::create (every SLICE_MAX 0..8191 is the slot's array layers; a count above the device's maxImageArrayLayers is image_over_limit)") },
     Field { id: "ctx-1003", reg: "CB_COLORn_INFO", name: "FORMAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 2, hi: 6, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
     Field { id: "ctx-1004", reg: "CB_COLORn_INFO", name: "LINEAR_GENERAL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 7, hi: 7, disp: Disp::Refused(refusal::TARGET_LINEAR_GENERAL_UNMODELED) },
     Field { id: "ctx-1005", reg: "CB_COLORn_INFO", name: "NUMBER_TYPE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 8, hi: 10, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
@@ -2448,7 +2456,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1023", reg: "CB_COLORn_ATTRIB", name: "FMASK_BANK_HEIGHT", addr: 0x28C74, count: 8, stride: 0x3C, lo: 10, hi: 11, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1024", reg: "CB_COLORn_ATTRIB", name: "NUM_SAMPLES", addr: 0x28C74, count: 8, stride: 0x3C, lo: 12, hi: 14, disp: Disp::Applied("nf/msaa.rs (the rasterizer count, every target equal or a named refusal)") },
     Field { id: "ctx-1025", reg: "CB_COLORn_ATTRIB", name: "NUM_FRAGMENTS", addr: 0x28C74, count: 8, stride: 0x3C, lo: 15, hi: 16, disp: Disp::Applied("nf/msaa.rs (the rasterizer count, every target equal or a named refusal)") },
-    Field { id: "ctx-1026", reg: "CB_COLORn_ATTRIB", name: "FORCE_DST_ALPHA_1", addr: 0x28C74, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Refused(refusal::TARGET_FORCE_DST_ALPHA_UNSUPPORTED) },
+    Field { id: "ctx-1026", reg: "CB_COLORn_ATTRIB", name: "FORCE_DST_ALPHA_1", addr: 0x28C74, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Applied("drawstate::forced_dst_alpha_equation and native_pass::tables::force_dst_alpha_one (the blend reads the destination alpha as 1; the inexact forms are force_dst_alpha_unexpressible)") },
     Field { id: "ctx-1027", reg: "CB_COLORn_ATTRIB", name: "DISABLE_FMASK_NOFETCH_OPT", addr: 0x28C74, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1028", reg: "CB_COLORn_ATTRIB", name: "LIMIT_COLOR_FETCH_TO_256B_MAX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::FetchSize) },
     Field { id: "ctx-1029", reg: "CB_COLORn_DCC_CONTROL", name: "OVERWRITE_COMBINER_DISABLE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 0, hi: 0, disp: Disp::Inert(Why::DccMetadata) },
@@ -2527,6 +2535,23 @@ mod tests {
 
     fn sel(r: &Regs) -> ColorSelect {
         ColorSelect::of(r, 1)
+    }
+
+    /// covcb2t 0039: CB_COLORn_INFO.NBC_TILING (bit 31) 0 decodes; 1 stays `target_nbc_tiling_unmodeled`. The register database
+    /// (`gfx103.json`, Linux `gc_10_3_0_sh_mask.h`) names the bit and no enum, and neither Mesa `ac_init_gfx10_cb_surface` nor PAL's colour target
+    /// view ever sets it (Mesa places a non block compressed view by base offset and MIP_LEVEL): no text says what it changes, so no PS5 result
+    /// is known and the refusal stays. Every other INFO bit that is no refusal keeps decoding.
+    #[test]
+    fn covcb2t_nbc_tiling_both_values() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = Regs::new();
+        color0(&mut r);
+        assert!(decode(&r, sel(&r)).is_ok());
+        let info = ctx(&r, 0x28C70);
+        set(&mut r, 0x28C70, info | (1 << 31));
+        assert_eq!(decode(&r, sel(&r)).err(), Some(refusal::TARGET_NBC_TILING_UNMODELED));
+        set(&mut r, 0x28C70, info);
+        assert!(decode(&r, sel(&r)).is_ok());
     }
 
     /// fixm4tgt: the run-all geometry decode credits only the native stop (`decode_with`'s first refusal); a refusal after it (the draw's
@@ -3230,7 +3255,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (18, 85, 190)
+            (20, 83, 190)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -3257,10 +3282,9 @@ mod tests {
             if special.contains(&f.id) {
                 continue;
             }
-            // The smallest value outside what is applied: 1, except where the field is a width of a count (SLICE_MAX 2048 and up, a
-            // RESOURCE_TYPE of 3, whose 0..2 the image rule reads).
+            // The smallest value outside what is applied: 1, except where the field is a width of a count (a RESOURCE_TYPE of 3,
+            // whose 0..2 the image rule reads).
             let v = match f.id {
-                "ctx-1000" => 1 << 11,
                 "ctx-1061" => 3,
                 // BLEND_OPT_*: 1 is FORCE_OPT_DISABLE, the plain path; CONSERVATIVE_Z_EXPORT 1 and 2 are promises, 3 is reserved.
                 "ctx-1014" | "ctx-1015" => 2,
@@ -3390,6 +3414,132 @@ mod tests {
             let mut r = all_targets();
             or_bits(&mut r, a, (v << lo));
             assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{a:#x} bit {lo} value {v}");
+        }
+    }
+
+    /// covcb: every inert field of the colour block's registers (CB_DCC_CONTROL, CB_COLOR_CONTROL's launch bits and every CB_COLORn_* row the field
+    /// table marks inert: the DCC encoding knobs, the CMASK and FMASK descriptions of a surface that cannot exist, the legacy tile mode index, the fetch
+    /// size hint, RESOURCE_LEVEL), in every value of its width (all values for 8 bits or fewer; 0, 1, the top bit and all ones for wider ones), on
+    /// every instance: the decode is exactly the base decode. The meaning each is inert by is the row's `Why` (source in `Why::source`).
+    #[test]
+    fn covcb_inert_fields_every_value() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        let mut dcc = all_targets();
+        for k in 0..8 {
+            or_bits(&mut dcc, 0x28C70 + 0x3C * k, 1 << 28);
+        }
+        let want_dcc = decode(&dcc, all_sel(&dcc)).unwrap();
+        let (mut rows, mut checks) = (0, 0);
+        for f in FIELDS {
+            let mine = f.reg == "CB_DCC_CONTROL" || f.reg == "CB_COLOR_CONTROL" || f.reg.starts_with("CB_COLORn_");
+            if !mine || !matches!(f.disp, Disp::Inert(_)) {
+                continue;
+            }
+            rows += 1;
+            let bits = f.hi - f.lo + 1;
+            let values: Vec<u32> = if bits <= 8 { (0..1u32 << bits).collect() } else { vec![0, 1, 1u32 << (bits - 1), if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 }] };
+            for k in 0..f.count {
+                for &v in &values {
+                    // A DCC encoding field is read beside DCC_ENABLE too (the lossy precisions are refused there, by name, and are no inert row).
+                    for (start, expect) in [(&base, &want), (&dcc, &want_dcc)] {
+                        let mut r = start.clone();
+                        put_field(&mut r, f, k, v);
+                        assert_eq!(decode(&r, all_sel(&r)), Ok(*expect), "{} instance {k} value {v:#x}", f.id);
+                        checks += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 37, "inert colour-block rows");
+        assert!(checks > 1000, "{checks}");
+    }
+
+    /// covcb: the CB words the saves write (regvals of the seven saves) change nothing: CB_DCC_CONTROL 0x10, CB_COLOR_CONTROL MODE 1 with ROP3 0xCC,
+    /// the written FORMAT x NUMBER_TYPE pairs with BLEND_CLAMP, BLEND_BYPASS, ROUND_MODE and DCC_ENABLE each 0 or 1, the ATTRIB, CMASK and FMASK words
+    /// the game writes (zero) and ATTRIB3 with SW_MODE 27, FMASK_SW_MODE 24 and RESOURCE_LEVEL 1: each mapped pair decodes to its Vulkan format on every
+    /// slot, each unmapped pair refuses as `color_format_unmapped`, and the rest of the decode is the base decode.
+    #[test]
+    fn covcb_game_words_change_nothing() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut game = all_targets();
+        set(&mut game, 0x28424, 0x10);
+        set(&mut game, 0x28808, 0x00CC0010);
+        for k in 0..8u32 {
+            set(&mut game, 0x28C74 + 0x3C * k, 0);
+            set(&mut game, 0x28C7C + 0x3C * k, 0);
+            set(&mut game, 0x28C84 + 0x3C * k, 0);
+            set(&mut game, 0x28E60 + 4 * k, 0);
+            set(&mut game, 0x28E80 + 4 * k, 0);
+            set(&mut game, 0x28EE0 + 4 * k, (27 << 14) | (24 << 19) | (1 << 24) | (1 << 27));
+            set(&mut game, 0x28C78 + 0x3C * k, (2 << 2) | (1 << 5) | (1 << 19) | (1 << 20));
+        }
+        let (mut mapped, mut refused) = (0, 0);
+        for fmt in [1u32, 4, 5, 9, 10, 12] {
+            for ntype in [0u32, 4, 7] {
+                for flags in 0..32u32 {
+                    // BLEND_CLAMP 15, BLEND_BYPASS 16, SIMPLE_FLOAT 17, ROUND_MODE 18, DCC_ENABLE 28 (each is the blend's or the conversion's rule, not the decode's).
+                    let info = (fmt << 2) | (ntype << 8) | ((flags & 1) << 15) | (((flags >> 1) & 1) << 16) | (((flags >> 4) & 1) << 17) | (((flags >> 2) & 1) << 18) | (((flags >> 3) & 1) << 28);
+                    let mut r = game.clone();
+                    for k in 0..8u32 { set(&mut r, 0x28C70 + 0x3C * k, info); }
+                    let got = decode(&r, all_sel(&r)).map(|(t, _)| t.colors.iter().flatten().map(|c| c.format).collect::<Vec<_>>());
+                    match crate::gpu::native_pass::tables::color_format(fmt, ntype, 0) {
+                        Ok(format) => { assert_eq!(got, Ok(vec![format; 8]), "FORMAT {fmt} NUMBER_TYPE {ntype} flags {flags:#x}"); mapped += 1; }
+                        Err(_) => { assert_eq!(got, Err(refusal::COLOR_FORMAT_UNMAPPED), "FORMAT {fmt} NUMBER_TYPE {ntype}"); refused += 1; }
+                    }
+                }
+            }
+        }
+        // Every pair the saves reach maps; the pairs of the cross product that no game writes (a 32-bit float, a 10_11_11 UNORM, ...) are named refusals.
+        assert!(mapped >= 32 * 8 && refused > 0, "{mapped} mapped, {refused} refused");
+        // The ordinary game draw decodes as it did at the base: the same targets as the plain `all_targets`.
+        let plain = decode(&all_targets(), all_sel(&all_targets())).unwrap();
+        assert_eq!(decode(&game, all_sel(&game)), Ok(plain));
+    }
+
+    /// covcb: CB_COLORn_ATTRIB.NUM_SAMPLES (bits 14:12) and NUM_FRAGMENTS (16:15), every value of both against every rasterizer count the one-sample and
+    /// the multisample draws name (`msaa::slot_samples`): a slot is a draw's target only when its samples and fragments are equal (more samples than
+    /// fragments is EQAA, whose fragment mask native images do not have: named) and equal to the rasterizer's count (named otherwise); the saves' value
+    /// (both 0 beside a one-sample rasterizer) is the one the decode takes unchanged.
+    #[test]
+    fn covcb_num_samples_and_fragments_every_value() {
+        for samples in 0..8u32 {
+            for fragments in 0..4u32 {
+                for log2 in 0..8u32 {
+                    let attrib = (samples << 12) | (fragments << 15);
+                    let want = if samples != fragments {
+                        Err(refusal::TARGET_EQAA_UNMODELED)
+                    } else if fragments != log2 {
+                        Err(crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER)
+                    } else {
+                        Ok(())
+                    };
+                    assert_eq!(super::super::msaa::slot_samples(attrib, log2), want, "NUM_SAMPLES {samples} NUM_FRAGMENTS {fragments} rasterizer {log2}");
+                }
+            }
+        }
+        // The saves: both 0 with a one-sample rasterizer decode, on every slot, as the base does.
+        let r = all_targets();
+        assert!(decode(&r, all_sel(&r)).is_ok());
+    }
+
+    /// covcb: CB_COLORn_VIEW.SLICE_MAX (bits 25:13) of every width the decode meets: 0, 1, 2046 to 2049 (the old refusal's edge), 4095 and 8191 are the
+    /// slot's slices, and SLICE_MAX below SLICE_START is the one named refusal of the view (`target_view_unmodeled`).
+    #[test]
+    fn covcb_slice_max_decode_every_width() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        for slice_max in [0u32, 1, 5, 2046, 2047, 2048, 2049, 4095, 4096, 8190, 8191] {
+            for start in [0u32, 1, 2047, 2048, 8191] {
+                let mut r = all_targets();
+                set(&mut r, 0x28C6C, (slice_max << 13) | start);
+                let got = decode(&r, all_sel(&r));
+                if start <= slice_max {
+                    assert_eq!(got.unwrap().0.colors[0].unwrap().slices, (start, slice_max), "SLICE_MAX {slice_max} SLICE_START {start}");
+                } else {
+                    assert_eq!(got.err(), Some(crate::gpu::native_frame::images::name::TARGET_VIEW), "SLICE_MAX {slice_max} SLICE_START {start}");
+                }
+            }
         }
     }
 
@@ -3551,12 +3701,12 @@ mod tests {
         set(&mut r, 0x28044, 0);
         assert!(decode(&r, all_sel(&r)).is_ok());
         // View slices (row ctx-1000): bits 31:30 of CB_COLORn_VIEW are no field, so they are reserved bits (row L1-im1-0298: refused by the
-        // register's name, `reserved_bits.rs`); bit 24 is SLICE_MAX 2048 and refuses.
+        // register's name, `reserved_bits.rs`); bit 24 is SLICE_MAX 2048, a slice of the view like any other (the device limit is the image's).
         let mut r = all_targets();
         set(&mut r, 0x28C6C, 3 << 30);
         assert_eq!(decode(&r, all_sel(&r)), Err("reserved_bits:CB_COLORn_VIEW"));
         set(&mut r, 0x28C6C, 1 << 24);
-        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_VIEW_SLICE_MAX_WIDE));
+        assert_eq!(decode(&r, all_sel(&r)).unwrap().0.colors[0].unwrap().slices, (0, 2048));
         // A SLICE_MAX bit above bit 23 is a slice of the colour view (13 bits), not the depth view's read-only flag.
         set(&mut r, 0x28C6C, 5 << 13);
         assert_eq!(decode(&r, all_sel(&r)).unwrap().0.colors[0].unwrap().slices, (0, 5));

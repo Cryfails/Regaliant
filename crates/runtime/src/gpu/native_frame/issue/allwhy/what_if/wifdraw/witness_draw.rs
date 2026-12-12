@@ -151,7 +151,7 @@ impl NativeRig {
         self.rec.image_uses(&[ImageUse::color(surface.image, (0, 1))]);
         let cb = self.rec.cmd();
         let view = PassViews {
-            area: rect, layers: 1, colors: vec![Some((surface.view, ColorLoad::Clear([0; 4])))],
+            area: rect, layers: 1, colors: vec![Some((surface.view, ColorLoad::Clear([0; 4])))], general: [false; 8],
             resolves: Vec::new(), depth: None, depth_load: DepthLoad::default(), depth_form: DepthForm::Attachment,
         };
         self.lane.dev.begin_rendering(cb, &view);
@@ -159,7 +159,7 @@ impl NativeRig {
         let size = (surface.extent.width, surface.extent.height);
         let must = if rect == (0, 0, size.0, size.1) { Must::Whole } else { Must::Rect { rect, extent: size } };
         self.imgs.mark_written_cover(surface.base, 0, 0, (0, 1), must);
-        assert!(self.imgs.color_pass_holes(&[Some(color_pass::Read { surface, layers: (0, 1), samples })], rect)[0].is_empty());
+        assert!(self.imgs.color_pass_holes(&[Some(color_pass::Read { surface, level: 0, layers: (0, 1), samples })], rect)[0].is_empty());
     }
 
     fn bind_color(&mut self, regs: &Regs, slot: u32) -> Surface {
@@ -369,7 +369,10 @@ fn native_stages_and_writers(record: &mut dyn FnMut(&Scope)) {
         rig.unrun = Unrun::default();
         rig.native_program(POSITION);
         let (verdict, scope) = rig.draw(&input, AUTO, false, true);
-        if bounded {
+        if bounded && mode == 2 {
+            // CB_ELIMINATE_FAST_CLEAR is an inert metadata pass since covcb (`inert_regs`): nothing to run, the draw is done.
+            assert_eq!(verdict, Verdict::Done);
+        } else if bounded {
             assert_eq!(verdict, Verdict::Skip(hole::STORE_MISS));
             expect(&scope, AT, "draw.targets.decoded", 0, mode == 1);
         }
@@ -683,19 +686,15 @@ fn resolve_forms(record: &mut dyn FnMut(&Scope)) {
 
     // A resolve view spans one layer if its two 13-bit endpoints are equal.
     // The equality partition includes increasing and decreasing endpoints.
-    // CB_COLORn_VIEW.SLICE_MAX above 2047 hits the earlier slot_fields refusal
-    // even when the endpoints are equal.
+    // CB_COLORn_VIEW.SLICE_MAX above 2047 is a slice of the view like any other
+    // (the device's layer limit is the image's, `image_over_limit`).
     for slot in [0, 1] {
         for (first, last) in [(0, 0), (97, 97), (0x7ff, 0x7ff), (0x1fff, 0x1fff), (96, 97), (97, 96)] {
             let mut input = regs.clone();
             set(&mut input, 0x28c6c + 0x3c * slot, (last << 13) | first);
             let scope = targets(&input);
             expect_report(&scope, AT, "draw.resolve.pair_form", 5 + slot as u8, first == last);
-            if last > 0x7ff {
-                assert_eq!(targets::decode_resolve(&input).err(), Some(targets::refusal::TARGET_VIEW_SLICE_MAX_WIDE));
-            } else {
-                assert_eq!(targets::decode_resolve(&input).is_ok(), first == last);
-            }
+            assert_eq!(targets::decode_resolve(&input).is_ok(), first == last);
             record(&scope);
         }
     }
@@ -754,8 +753,8 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
 
     // Keep the same bound image and view, but let an unrecorded writer cut
     // the source's ordered coverage between load planning and pass begin.
-    rig.imgs.refuse_color_area(src.base, (0, 1), area);
-    let loads = [Some(color_pass::Read { surface: src, layers: (0, 1), samples: pair.samples })];
+    rig.imgs.refuse_color_area(src.base, 0, (0, 1), area);
+    let loads = [Some(color_pass::Read { surface: src, level: 0, layers: (0, 1), samples: pair.samples })];
     let scope = target_scope(|visit| {
         let result = begin_resolve_pass::<true>(&mut rig.imgs, &loads, area, &[],
             &mut |_| panic!("unproved LOAD reached Vulkan"), Some(visit));
@@ -858,10 +857,10 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
         }
 
         let mut reads = [None; 8];
-        reads[slot as usize] = Some(color_pass::Read { surface, layers: (0, 1), samples: 1 });
+        reads[slot as usize] = Some(color_pass::Read { surface, level: 0, layers: (0, 1), samples: 1 });
         rig.unrun = Unrun::default();
         rig.unrun.run_all = true;
-        rig.imgs.refuse_color_area(surface.base, (0, 1), AREA);
+        rig.imgs.refuse_color_area(surface.base, 0, (0, 1), AREA);
         named.clear();
         for (coverage, unknown, expect_area, diagnostic, dedup) in [
             (None, false, needed, true, Some(true)),

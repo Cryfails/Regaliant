@@ -928,7 +928,7 @@ pub(crate) mod tests {
         let first = compute::At { queue: 3, submit: 5, packet: 0, seq: 7 };
         let last = compute::At { seq: 8, ..first };
         let end = Arc::new(crate::gpu::native_frame::draw::color_pass::End::new(first, 19));
-        let target = crate::gpu::native_frame::draw::color_pass::Read { surface, layers: (0, 1), samples: 1 };
+        let target = crate::gpu::native_frame::draw::color_pass::Read { surface, level: 0, layers: (0, 1), samples: 1 };
         let full = (0, 0, 512, 512);
         let left = (0, 0, 256, 512);
         let right = (256, 0, 512, 512);
@@ -951,7 +951,7 @@ pub(crate) mod tests {
         assert_eq!(images.display_source(base), Ok(Some(surface)));
         assert!(images.unproven_contents(base, 0, 0, (1, 1)).is_some());
 
-        images.refuse_color_area(base, (0, 1), left);
+        images.refuse_color_area(base, 0, (0, 1), left);
         assert!(images.color_attachment_holes(&surface, 0, right).is_empty());
         assert!(images.color_attachment_holes(&surface, 0, full).iter().any(|h| h.name == hole::READ_BEFORE_WRITE));
         assert!(images.unproven_contents(base, 0, 0, (0, 1)).is_some());
@@ -970,7 +970,7 @@ pub(crate) mod tests {
         let lo = A + 0x1000_0000;
         let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
             slice: 1, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
-            stencil_tiled: false, stencil_sw_mode: 0, samples: 1 };
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 };
         let meta = MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
             kind: MetaKind::Dcc { comp_swap: 0, words: [0x0403_0201, 0], shared: false } };
         let mut regs = Regs::unwritten();
@@ -995,6 +995,79 @@ pub(crate) mod tests {
         done(std::mem::ManuallyDrop::into_inner(images));
     }
 
+    /// covcb2t2m R5: the DCC fill of a chain target is one fill of the chain's whole metadata (`dcc_size_chain`, every level of every layer): taken
+    /// whole it is a clear job; a fill of a part of it (one level's blocks) is `fill_partial` by name, never a clear of some of the levels.
+    #[test]
+    fn covcb2t2m_dcc_chain_fill_is_whole_or_named_partial() {
+        use crate::gpu::native_frame::images::target_spec::{MetaBind, MetaKind};
+        let (mut images, surface, _) = colorload_fixture();
+        let lo = A + 0x1000_0000;
+        let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
+            slice: 0, slice_count: 4, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 1, levels: 3 };
+        let meta = MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
+            kind: MetaKind::Dcc { comp_swap: 0, words: [0x0403_0201, 0], shared: false } };
+        let regs = Regs::unwritten();
+        images.refills.meta.add(lo, lo + 0x200, 0x0000_0000);
+        assert_eq!(images.color_clear_job(&regs, 0, target, surface.image, meta).err(), Some(metaclear::name::FILL_PARTIAL));
+        images.refills.meta.add(lo, lo + 0x400, 0x0000_0000);
+        assert!(images.color_clear_job(&regs, 0, target, surface.image, meta).unwrap().is_some());
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
+
+    /// covcb (CB_COLOR_CONTROL.MODE 2 and 6): the words a register clear (DCC code 0x20) was applied with are recorded when the clear is completed,
+    /// and a fast-clear eliminate or DCC decompress pass over that target with other CB_COLORn_CLEAR_WORD0/1 is told apart from one with the same
+    /// words, another target, an unbound slot, and a clear that was not a register clear (a record is dropped by the next clear of the target).
+    #[test]
+    fn covcb_register_clear_words_are_recorded_and_a_changed_word_is_told() {
+        use crate::gpu::native_frame::images::target_spec::{MetaBind, MetaKind};
+        let (mut images, surface, _) = colorload_fixture();
+        let lo = A + 0x1000_0000;
+        let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
+            slice: 1, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 };
+        let meta = MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
+            kind: MetaKind::Dcc { comp_swap: 0, words: [0x0403_0201, 0], shared: false } };
+        let mut regs = Regs::unwritten();
+        // Slot 0 binds the target, slot 1 another surface, slot 2 is unbound (FORMAT 0).
+        for (slot, base, format) in [(0u32, A, 10u32), (1, A + 0x4000_0000, 10), (2, A, 0)] {
+            assert!(regs.write_by_addr(0x28C60 + 0x3C * slot, (base >> 8) as u32));
+            assert!(regs.write_by_addr(0x28E40 + 4 * slot, ((base >> 40) & 0xFF) as u32));
+            assert!(regs.write_by_addr(0x28C70 + 0x3C * slot, format << 2));
+            assert!(regs.write_by_addr(0x28C8C + 0x3C * slot, 0x0403_0201));
+            assert!(regs.write_by_addr(0x28C90 + 0x3C * slot, 0));
+        }
+        // No clear applied yet: nothing to differ from.
+        assert!(!images.register_clear_words_changed(&regs));
+        images.refills.meta.add(lo + 0x100, lo + 0x200, 0x2020_2020);
+        let clear = images.color_clear_job(&regs, 0, target, surface.image, meta).unwrap().unwrap();
+        images.take_color_clear(&clear);
+        images.complete_color_clear(clear, None);
+        // The words in force at the fill: the pass expands the same colour.
+        assert!(!images.register_clear_words_changed(&regs));
+        // Another word0 or word1 on the slot that holds the target, either one: the card would expand it with the new colour.
+        for (addr, word) in [(0x28C8Cu32, 0x0403_0202u32), (0x28C90, 1), (0x28C8C, 0)] {
+            let mut changed = regs.clone();
+            assert!(changed.write_by_addr(addr, word));
+            assert!(images.register_clear_words_changed(&changed), "{addr:#x} {word:#x}");
+        }
+        // The words of a slot that does not hold the target (another surface, or no format) do not matter.
+        for slot in [1u32, 2] {
+            let mut other = regs.clone();
+            assert!(other.write_by_addr(0x28C8C + 0x3C * slot, 0x1111_1111));
+            assert!(!images.register_clear_words_changed(&other), "slot {slot}");
+        }
+        // A clear that is no register clear drops the record of its target: nothing to differ from afterwards.
+        images.refills.meta.add(lo + 0x100, lo + 0x200, 0x4040_4040);
+        let alpha_clear = images.color_clear_job(&regs, 0, target, surface.image, meta).unwrap().unwrap();
+        images.take_color_clear(&alpha_clear);
+        images.complete_color_clear(alpha_clear, None);
+        let mut changed = regs.clone();
+        assert!(changed.write_by_addr(0x28C8C, 0x7777_7777));
+        assert!(!images.register_clear_words_changed(&changed));
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
+
     #[test]
     fn allwhy_clear_claim_reports_both_failed_jobs_without_taking_other_fills() {
         use crate::gpu::native_frame::issue::allwhy::{ImageResult, ImageStage};
@@ -1006,7 +1079,7 @@ pub(crate) mod tests {
         images.active.surfaces.insert(A, held);
         let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 2,
             slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
-            stencil_tiled: false, stencil_sw_mode: 0, samples: 1 };
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 };
         let meta = |base| MetaBind { base, size: Ok(0x200), pipe_aligned: true,
             kind: MetaKind::Dcc { comp_swap: 0, words: [0, 0], shared: false } };
         let mut clear = |base| {

@@ -26,6 +26,8 @@ mod upload;
 mod stagingretire;
 mod createinfo;
 mod formats;
+mod covcb2t;
+mod covcb2t2m;
 pub(super) mod refill;
 #[path = "../../issue/allwhy/what_if/wifdraw/witness_targets.rs"]
 pub(in crate::gpu::native_frame) mod witness_targets;
@@ -512,7 +514,7 @@ fn title_depth() -> TargetSpec {
         stencil_base: 0x10c9860000,
         stencil_tiled: false,
         stencil_sw_mode: 24,
-        samples: 1,
+        samples: 1, mip: 0, levels: 1,
     }
 }
 

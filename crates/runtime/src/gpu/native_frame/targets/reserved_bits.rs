@@ -244,13 +244,13 @@ mod tests {
     }
 
     fn colour(slot: u8) -> ColorTarget {
-        ColorTarget { slot, base: 0x10d0980000, width: 64, height: 64, format: vk::Format::R8G8B8A8_UNORM, sw_mode: 27, slices: (0, 0) }
+        ColorTarget { slot, base: 0x10d0980000, width: 64, height: 64, format: vk::Format::R8G8B8A8_UNORM, sw_mode: 27, slices: (0, 0), mip: 0 }
     }
 
     fn depth(has_depth: bool, has_stencil: bool) -> DepthTarget {
         DepthTarget {
             base: 0x10c7880000, stencil_base: 0, width: 64, height: 64, format: vk::Format::D32_SFLOAT,
-            has_depth, has_stencil, slices: (0, 0), sw_modes: [24, if has_stencil { 24 } else { 0 }], htile: None,
+            has_depth, has_stencil, slices: (0, 0), mip: 0, sw_modes: [24, if has_stencil { 24 } else { 0 }], htile: None,
         }
     }
 

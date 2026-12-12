@@ -46,7 +46,8 @@ fn assert_store<D: ImageDiagnostics>(
         retirement, freshness, transfers, refills, guest_reads, recorders, frame_census, sparse, stand, device,
     } = &mut store;
     assert!(device.get().is_none(), "a new store owns no device object");
-    let create::ActiveImages { store_only_maker, surfaces, placer, cube_limits, create_offer } = active;
+    let create::ActiveImages { store_only_maker, surfaces, placer, cube_limits, create_offer, register_clear_words } = active;
+    assert!(register_clear_words.is_empty());
     assert!(create_offer.is_none());
     assert!(!*store_only_maker);
     assert_eq!((surfaces.capacity(), cube_limits.capacity()), (0, 0));

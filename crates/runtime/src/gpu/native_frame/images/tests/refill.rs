@@ -855,7 +855,7 @@ fn a_use_owes_a_refill_only_where_a_cell_of_its_own_view_is_marked() {
     let (mut s, a) = rgba(BASE);
     let (lo, hi) = span(&s, BASE, 1, 0);
     // Nothing marked: no use owes anything, whatever it asks (one emptiness test).
-    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 2) }]));
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, level: 0, layers: (0, 2) }]));
     assert!(!s.refill_owed(&texture_use(t_of(0, 2, 2), false)));
     write(&mut s, &a, lo, hi);
     assert_eq!(marked(&s, BASE), vec![(1, 0)]);
@@ -868,18 +868,18 @@ fn a_use_owes_a_refill_only_where_a_cell_of_its_own_view_is_marked() {
     assert!(!s.refill_owed(&texture_use(t_of(0, 2, 2), true)));
     assert!(s.refill_owed(&texture_use(t_of(1, 2, 2), true)));
     // A target is level 0 of its slices: the cell at level 1 is not its own; a write over level 0 of layer 1 is.
-    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 2) }]));
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, level: 0, layers: (0, 2) }]));
     let (lo0, hi0) = span(&s, BASE, 0, 1);
     write(&mut s, &a, lo0, hi0);
-    assert!(s.refill_owed(&[RefillUse::Target { base: BASE, layers: (1, 1) }]));
-    assert!(s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 2) }]));
-    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 1) }]), "layer 0 level 0 is not marked");
+    assert!(s.refill_owed(&[RefillUse::Target { base: BASE, level: 0, layers: (1, 1) }]));
+    assert!(s.refill_owed(&[RefillUse::Target { base: BASE, level: 0, layers: (0, 2) }]));
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, level: 0, layers: (0, 1) }]), "layer 0 level 0 is not marked");
     // Another image's use owes nothing, and a use whose T# does not decode is left to the resolver.
-    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE + 0x1000_0000, layers: (0, 2) }]));
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE + 0x1000_0000, level: 0, layers: (0, 2) }]));
     assert!(!s.refill_owed(&texture_use([0; 8], false)));
     // A mark whose image was replaced owes nothing to the image held.
     s.active.surfaces.get_mut(&BASE).unwrap().image = vk::Image::from_raw(4);
-    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, layers: (0, 2) }]));
+    assert!(!s.refill_owed(&[RefillUse::Target { base: BASE, level: 0, layers: (0, 2) }]));
     done(s);
 }
 
@@ -897,7 +897,7 @@ fn the_watch_keeps_the_uses_of_one_resolve_and_stops_when_asked() {
     let words = [BASE as u32, 0, 0, 0, 0, 0, 0, 0];
     s.refill_for_texture(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, &words, true, ImageUses::default(), None).unwrap();
     let got = s.refill_watch_end();
-    assert_eq!(got, vec![RefillUse::Target { base: BASE, layers: (0, 2) }, RefillUse::Texture { tsharp: words, write: true, uses: ImageUses::default() }]);
+    assert_eq!(got, vec![RefillUse::Target { base: BASE, level: 0, layers: (0, 2) }, RefillUse::Texture { tsharp: words, write: true, uses: ImageUses::default() }]);
     s.refill_for_target(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, BASE, (0, 2)).unwrap();
     assert!(s.refill_watch_end().is_empty());
     // A new frame stops a watch left on by a refused resolve.
@@ -948,7 +948,7 @@ fn plane_t() -> [u32; 8] {
 }
 
 fn view_of(base: u64, levels: (u32, u32), layers: (u32, u32), aspect: vk::ImageAspectFlags) -> ViewInfo {
-    ViewInfo { image: vk::Image::null(), base, levels, layers, aspect: aspect.as_raw() }
+    ViewInfo { image: vk::Image::null(), base, levels, layers, aspect: aspect.as_raw(), volume: false }
 }
 
 #[test]
@@ -1109,7 +1109,7 @@ fn stencil_fill_checks_the_recording_family_for_every_sample_count() {
     for samples in [1, 2, 4, 8] {
         let t = TargetSpec {
             base: BASE, format: vk::Format::D32_SFLOAT_S8_UINT, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1,
-            sw_mode: 24, compressed: true, stencil: true, stencil_base: PLANE, stencil_tiled: false, stencil_sw_mode: 24, samples,
+            sw_mode: 24, compressed: true, stencil: true, stencil_base: PLANE, stencil_tiled: false, stencil_sw_mode: 24, samples, mip: 0, levels: 1,
         };
         let mut regs = Regs::new();
         set(&mut regs, 0x28014, (0x80_0000 >> 8) as u32);
@@ -1344,7 +1344,7 @@ fn a_write_over_a_compressed_surface_after_its_group_began_ends_the_group_and_th
         let (lo, hi) = span(&t, BASE, 0, 1);
         ImageStore::memory_written(&mut t, range(lo, hi));
         assert_eq!(t.refill_view(&mut Io { arena: &b, rec: &mut rec, holes: &mut sink }, BASE, (0, 0), (0, 2)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
-        assert!(t.refill_owed(&[RefillUse::Target { base: BASE, layers: (1, 1) }]));
+        assert!(t.refill_owed(&[RefillUse::Target { base: BASE, level: 0, layers: (1, 1) }]));
         done(s);
         done(t);
     }
@@ -1410,8 +1410,8 @@ fn a_surface_without_metadata_is_refilled_as_before_beside_a_compressed_one() {
     assert_eq!(plan(&s, &a, dcc, (0, 0), (0, 1), TransferCaps::default()).err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
     // The group that holds only the plain surface is owed the resolve exactly as it was (the refill serves it); the compressed one ends it
     // and the resolve refuses.
-    assert!(s.refill_owed(&[RefillUse::Target { base: plain, layers: (0, 1) }]));
-    assert!(s.refill_owed(&[RefillUse::Target { base: dcc, layers: (0, 1) }]));
+    assert!(s.refill_owed(&[RefillUse::Target { base: plain, level: 0, layers: (0, 1) }]));
+    assert!(s.refill_owed(&[RefillUse::Target { base: dcc, level: 0, layers: (0, 1) }]));
     let (mut sink, mut rec) = (Sink, NoteRecorder::default());
     assert_eq!(s.refill_view(&mut Io { arena: &a, rec: &mut rec, holes: &mut sink }, dcc, (0, 0), (0, 1)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
     assert!(s.refills.refill.line().contains("1 of compressed surfaces"));

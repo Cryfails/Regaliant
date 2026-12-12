@@ -142,10 +142,12 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
         let mask = (encodings - 1) << shift;
         for value in 0..encodings {
             write(&mut regs, address, before & !mask | value << shift);
-            let passed = if address == 0x28ee0 {
-                value != 2
-            } else {
-                value == 0
+            // MIP_LEVEL must be inside the chain (MAX_MIP is 0 here: only level 0); the chain MAX_MIP must fit the 64 texel extent
+            // (covcb2t2m R4: floor(log2(64)) + 1 = 7 levels, so 0..=6) with one sample.
+            let passed = match address {
+                0x28ee0 => value != 2,
+                0x28ec0 => value <= SIDE.ilog2(),
+                _ => value == 0,
             };
             assert_verdict(&emit(&regs, record), rule, passed);
         }
@@ -271,7 +273,8 @@ fn depth_registers(record: &mut dyn FnMut(&Scope)) {
         let before = ctx_reg(&regs, register);
         for mip in 0..16 {
             write(&mut regs, register, before | mip << shift);
-            assert_verdict(&emit(&regs, record), rule, mip == 0);
+            // DB_DEPTH_VIEW.MIPID (inside the chain: MAXMIP 0, so level 0 only) and DB_Z_INFO.MAXMIP (the chain fits the extent).
+            assert_verdict(&emit(&regs, record), rule, if register == 0x28040 { mip <= SIDE.ilog2() } else { mip == 0 });
         }
         write(&mut regs, register, before);
     }
@@ -454,10 +457,10 @@ pub(in crate::gpu::native_frame) fn seal_attachment_cell_fixture() -> rdna::seal
     let left = (0, 0, SIDE / 2, SIDE);
     let end = Arc::new(crate::gpu::native_frame::draw::color_pass::End::new(AT, 0));
     rig.0.contents.ledger.cover.insert(cell, cover::Cover::of_rect(left, (SIDE, SIDE)).unwrap());
-    rig.0.contents.ledger.color_store(COLOR, (0, 1), &end, AT);
+    rig.0.contents.ledger.color_store(COLOR, 0, (0, 1), &end, AT);
     let mut scope = Scope::seal_fixture();
     for (area, pass) in [(left, true), (FULL, false)] {
-        rig.0.what_if_color_load(&actual, (0, 1), area, 0, &mut Visit { at: AT, scope: &mut scope });
+        rig.0.what_if_color_load(&actual, 0, (0, 1), area, 0, &mut Visit { at: AT, scope: &mut scope });
         assert_eq!(attachment::holes(&rig.0, &actual, (0, 1), area)[0].name, "color_attachment_store_pending");
         assert!(test_checks(&scope, AT, "draw.attachment.cell_contents").iter().any(|(_, outcome, _)| {
             *outcome == (Outcome::Assumed { pass, proof: "attachment_store_settled" })
@@ -555,7 +558,7 @@ fn attachment_state(record: &mut dyn FnMut(&Scope)) {
     let good = surface(target);
     let mut rig = Rig::new();
     let emit = |images: &NativeImages, surface: &Surface, layers, area| {
-        observe(|visit| images.what_if_color_load(surface, layers, area, 0, visit))
+        observe(|visit| images.what_if_color_load(surface, 0, layers, area, 0, visit))
     };
     let missing = emit(&rig.0, &good, (0, 1), FULL);
     assert_verdict(&missing, "draw.attachment.incarnation_present", false);
@@ -634,7 +637,7 @@ fn attachment_state(record: &mut dyn FnMut(&Scope)) {
     record(&emit(&rig.0, &good, (0, 1), FULL));
     rig.0.contents.ledger.initialize_cell(cell);
     let end = Arc::new(crate::gpu::native_frame::draw::color_pass::End::new(AT, 0));
-    rig.0.contents.ledger.color_store(COLOR, (0, 1), &end, AT);
+    rig.0.contents.ledger.color_store(COLOR, 0, (0, 1), &end, AT);
     let pending = emit(&rig.0, &good, (0, 1), FULL);
     assert_eq!(test_checks(&pending, AT, "draw.attachment.cell_contents"), [
         (0, Outcome::Exact(false), Some(0)),

@@ -117,6 +117,13 @@ fn meta_block(color: bool, elem_log2: u32, pipe_aligned: bool) -> (u32, u32, u32
     (size_log2 as u32, 1 << ((bits >> 1) + (bits & 1)), 1 << (bits >> 1))
 }
 
+/// One dimension of mip `i`: addrlib `Gfx10Lib::GetMipSize` (gfx10addrlib.h, read as web text from the Mesa addrlib source at sources.debian.org,
+/// mesa 26.3.2-2): `*pMipWidth = ShiftCeil(Max(mip0Width, 1u), mipId)`, with `ShiftCeil` (addrcommon.h) `(a >> b) + (((a & ((1 << b) - 1)) != 0) ? 1 : 0)`:
+/// the ceiling of the size over 2^i, not the floor (an odd size of 5 is 3 at mip 1, not 2).
+fn mip_dim(v: u32, i: u32) -> u32 {
+    ((u64::from(v.max(1)) + (1u64 << i) - 1) >> i) as u32
+}
+
 fn align_pow2(v: u32, a: u32) -> u64 {
     ((v as u64) + a as u64 - 1) & !(a as u64 - 1)
 }
@@ -146,7 +153,7 @@ pub fn dcc_size_chain(width: u32, height: u32, layers: u32, bytes: u32, sw_mode:
         // `offset` starts at one block for the tail; mips are laid from the first one before the tail down to level 0.
         let mut offset = if first_mip_in_tail == levels { 0 } else { block };
         for i in (0..first_mip_in_tail).rev() {
-            offset += blocks((width >> i).max(1), (height >> i).max(1)) * block;
+            offset += blocks(mip_dim(width, i), mip_dim(height, i)) * block;
         }
         offset
     };
@@ -155,12 +162,36 @@ pub fn dcc_size_chain(width: u32, height: u32, layers: u32, bytes: u32, sw_mode:
 
 /// The bytes of a depth target's HTILE (`HwlComputeHtileInfo`, one mip level). Only the 64KB_Z_X swizzle, pipe aligned.
 pub fn htile_size(width: u32, height: u32, layers: u32, sw_mode: u32, pipe_aligned: bool) -> Result<u64, &'static str> {
-    if sw_mode != SW_64KB_Z_X || !pipe_aligned || width == 0 || height == 0 {
+    htile_size_chain(width, height, layers, sw_mode, pipe_aligned, 1, 1)
+}
+
+/// [`htile_size`] for a chain of `levels` mip levels: AMD AddrLib `Gfx10Lib::HwlComputeHtileInfo` with `numMipLevels` above 1 (read as web text from
+/// the Mesa copy of addrlib, sources.debian.org mesa 26.3.2-2 `src/amd/addrlib/src/gfx10/gfx10addrlib.cpp`, as the page's text: the input check
+/// `swizzleMode != ADDR_SW_64KB_Z_X` (or `ADDR_SW_VAR_Z_X` with `m_blockVarSizeLog2 == 0`) or `hTileFlags.pipeAligned != TRUE` is `ADDR_INVALIDPARAMS`;
+/// `GetMetaBlkSize(Gfx10DataDepthStencil, ADDR_RSRC_TEX_2D, swizzleMode, 0, 0, TRUE, &metaBlk)`; `offset = (firstMipIdInTail == numMipLevels) ? 0 : metaBlkSize`;
+/// `for (INT_32 i = firstMipIdInTail - 1; i >= 0; i--)` with `GetMipSize(unalignedWidth, unalignedHeight, 1, i, ..)`, `PowTwoAlign(mipWidth, metaBlk.w)`,
+/// `mipSliceSize = pitchInM * heightInM * metaBlkSize`, `offset += mipSliceSize`; `sliceSize = offset`; `htileBytes = sliceSize * numSlices`, with no further
+/// alignment; the VAR_Z_X mode stays refused here: no RDNA2 variable block size is in the register sources). `offset` starts at one meta block when a mip tail exists (`firstMipIdInTail`
+/// below `numMipLevels`) and at 0 when it does not; each mip before the tail, from the last down to mip 0, takes its meta blocks
+/// (`PowTwoAlign` of the mip's size to the meta block, times the block size) and the slice size is the final offset; `htileBytes` is the slice size times
+/// `numSlices`. The same shape as [`dcc_size_chain`] with the HTILE meta block. `first_mip_in_tail` is `levels` when there is no tail.
+pub fn htile_size_chain(width: u32, height: u32, layers: u32, sw_mode: u32, pipe_aligned: bool, levels: u32, first_mip_in_tail: u32) -> Result<u64, &'static str> {
+    if sw_mode != SW_64KB_Z_X || !pipe_aligned || width == 0 || height == 0 || levels == 0 || levels > 16 || first_mip_in_tail > levels {
         return Err(name::EXTENT_UNPROVEN);
     }
     let (size_log2, w, h) = meta_block(false, 0, true);
-    let blocks = (align_pow2(width, w) / w as u64) * (align_pow2(height, h) / h as u64);
-    Ok(blocks * (1u64 << size_log2) * layers.max(1) as u64)
+    let block = 1u64 << size_log2;
+    let blocks = |mw: u32, mh: u32| (align_pow2(mw, w) / w as u64) * (align_pow2(mh, h) / h as u64);
+    let slice = if levels == 1 {
+        blocks(width, height) * block
+    } else {
+        let mut offset = if first_mip_in_tail == levels { 0 } else { block };
+        for i in (0..first_mip_in_tail).rev() {
+            offset += blocks(mip_dim(width, i), mip_dim(height, i)) * block;
+        }
+        offset
+    };
+    Ok(slice * layers.max(1) as u64)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -951,11 +982,20 @@ mod tests {
     #[test]
     fn every_format_the_engine_writes_as_a_target_is_valued_as_a_texture() {
         use crate::gpu::native_pass::tables::color_format;
-        let mut seen = 0;
+        let (mut seen, mut unvalued) = (0, 0);
         for fmt in 0..32 {
             for ntype in 0..8 {
                 let Ok(vkf) = color_format(fmt, ntype, 0) else { continue };
                 let fid = id(vkf);
+                // covcb: E5B9G9R9 (COLOR_5_9_9_9, number type FLOAT) is a target format with no "1" a DCC code names (a shared exponent,
+                // `NO_ONE_LAYOUTS`): the code 0xC0 over it stays refused by name for a texture and a target, code 0x00 is zero.
+                if vkf == vk::Format::E5B9G9R9_UFLOAT_PACK32 {
+                    assert_eq!(dcc_clear_view(DccCode::C1111, fid, true).err(), Some(name::TEXTURE_DCC_VALUE_UNPROVEN));
+                    assert_eq!(dcc_clear(DccCode::C1111, vkf, 0, None).err(), Some(name::DCC_ALPHA_UNPROVEN));
+                    assert!(dcc_clear_view(DccCode::C0000, fid, true).is_ok() && dcc_clear(DccCode::C0000, vkf, 0, None).is_ok());
+                    unvalued += 1;
+                    continue;
+                }
                 let got = dcc_clear_view(DccCode::C1111, fid, true).unwrap_or_else(|e| panic!("{vkf:?}: {e}"));
                 if let Ok(want) = dcc_clear(DccCode::C1111, vkf, 0, None) {
                     unsafe { assert_eq!((got.uint32, got.float32.map(f32::to_bits)), (want.uint32, want.float32.map(f32::to_bits)), "{vkf:?}") };
@@ -969,7 +1009,7 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 43);
+        assert_eq!((seen, unvalued), (43, 1));
     }
 
     #[test]

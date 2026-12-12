@@ -224,6 +224,14 @@ pub mod name {
     pub const TARGET_ZS_FORMAT: &str = "target_depth_stencil_format_unmapped";
     /// A target view this store does not model (3D, an array, a mip or a slice other than the first).
     pub const TARGET_VIEW: &str = "target_view_unmodeled";
+    /// CB_COLORn_VIEW.MIP_LEVEL or DB_DEPTH_VIEW.MIPID names a level past the chain CB_COLORn_ATTRIB2.MAX_MIP or DB_Z_INFO.MAXMIP gives
+    /// (PAL and Mesa program a level only inside the chain, `PC-covcb2t2m`: no text defines a level past it).
+    pub const TARGET_MIP_OUTSIDE_CHAIN: &str = "target_mip_outside_chain";
+    /// A mip chain (MAX_MIP or MAXMIP above 0) on a target of more than one sample (AddrLib `ValidateNonSwModeParams` rejects msaa with mipmap;
+    /// Vulkan VUID-VkImageCreateInfo-samples-02257: mipLevels must be 1).
+    pub const TARGET_MIP_CHAIN_MSAA: &str = "target_mip_chain_msaa";
+    /// A mip chain longer than the level-0 extent allows (Vulkan VUID-VkImageCreateInfo-mipLevels-00958).
+    pub const TARGET_MIP_CHAIN_PAST_EXTENT: &str = "target_mip_chain_past_extent";
     /// The Vulkan device refused the image, its memory or its views.
     pub const IMAGE_CREATE: &str = "image_create_failed";
     /// The image's extent or layer count is above the device's `maxImageDimension2D`/`3D`/`Cube` or `maxImageArrayLayers` (read
@@ -1796,23 +1804,24 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
-    fn refuse_color_area(&mut self, base: u64, layers: (u32, u32), area: CoverRect) {
+    fn refuse_color_area(&mut self, base: u64, level: u32, layers: (u32, u32), area: CoverRect) {
         let base = self.canon(base);
         let Some(e) = self.active.surfaces.get(&base) else { return };
-        let extent = (e.width, e.height);
+        // The area is texels of the one level, in that level's extent (Vulkan "Conventional Images").
+        let extent = target_spec::mip_extent(e.width, e.height, level);
         let Some(area) = cover::clip(area, extent) else { return };
-        self.alias_write_extent(base, Some((0, 0, layers)));
-        self.contents.ledger.refuse_color_area(base, layers, area, extent);
+        self.alias_write_extent(base, Some((level, level, layers)));
+        self.contents.ledger.refuse_color_area(base, level, layers, area, extent);
         if D::ENABLED {
             let image = self.active.surfaces[&base].image;
             self.contents.ledger.diagnostics.record(|out| out.refuse_color(base, layers, area, extent, self.contents.ledger.cmd, image));
         }
     }
 
-    fn record_color_resolve(&mut self, surface: Surface, layer: u32, at: compute::At) {
+    fn record_color_resolve(&mut self, surface: Surface, level: u32, layer: u32, at: compute::At) {
         if self.active.surfaces.get(&surface.base).is_some_and(|e| e.image == surface.image) {
-            self.mark_written_cover(surface.base, 0, 0, (layer, 1), Must::Whole);
-            self.contents.ledger.color_producer(surface.base, (0, 0), (layer, 1), ColorStore::Resolve(at));
+            self.mark_written_cover(surface.base, level, level, (layer, 1), Must::Whole);
+            self.contents.ledger.color_producer(surface.base, (level, level), (layer, 1), ColorStore::Resolve(at));
         }
     }
 
@@ -1820,8 +1829,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         for write in writes.iter().flatten() {
             let base = write.surface.base;
             if self.active.surfaces.get(&base).is_some_and(|e| e.image == write.surface.image) {
-                self.mark_written_cover(base, 0, 0, write.layers, Must::Nothing);
-                self.contents.ledger.color_store(base, write.layers, end, at);
+                self.mark_written_cover(base, write.level, write.level, write.layers, Must::Nothing);
+                self.contents.ledger.color_store(base, write.level, write.layers, end, at);
             }
         }
     }
@@ -1936,7 +1945,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         let htile = t.compressed.then(|| htile_layout(regs, ctx_reg(regs, 0x28044)));
         stencil_ok
             && self.active.surfaces.get(&t.base).is_some_and(|e| {
-                e.touched == self.contents.frame_no && !e.volume && (e.format, e.width, e.height, e.levels, e.sw_mode, e.samples) == (t.format, t.width, t.height, 1, t.sw_mode, t.samples) && e.layers >= t.layers
+                e.touched == self.contents.frame_no && !e.volume && (e.format, e.width, e.height, e.levels, e.sw_mode, e.samples) == (t.format, t.width, t.height, t.levels, t.sw_mode, t.samples) && e.layers >= t.layers
                     && e.depth_layout.is_some_and(|proof| proof.matches_target(&t, htile))
             })
     }
@@ -2047,6 +2056,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         if let Some((first, end)) = texture_dcc_write_void(tsharp, spec.as_ref()) {
             self.refills.meta.take(first, end);
         }
+    }
+
+    fn register_clear_words_changed(&self, regs: &Regs) -> bool {
+        NativeImages::register_clear_words_changed(self, regs)
     }
 
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
@@ -2254,13 +2267,13 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.mark_written_cover_with(base, lo, hi, layers, must, true);
     }
 
-    fn mark_depth_cover(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: Must) {
+    fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: Must) {
         self.alias_depth_dependencies(base, layers, aspects);
         if aspects.contains(vk::ImageAspectFlags::DEPTH) {
-            self.mark_written_cover(base, 0, 0, layers, must);
+            self.mark_written_cover(base, level, level, layers, must);
         } else {
             self.stand.epoch += 1;
-            self.contents.ledger.record_plane_cover(base, (0, 0), layers, &Must::Nothing, false);
+            self.contents.ledger.record_plane_cover(base, (level, level), layers, &Must::Nothing, false);
         }
     }
 
@@ -2371,7 +2384,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     fn color_pass_holes(&self, requests: &[Option<super::draw::color_pass::Read>], area: CoverRect) -> Vec<Vec<Hole>> {
         requests.iter().map(|request| request.map_or_else(Vec::new, |r| {
             if self.active.surfaces.get(&self.canon(r.surface.base)).is_some_and(|e| e.samples == r.samples) {
-                self.color_load_holes(&r.surface, r.layers, area)
+                attachment::holes_at(self, &r.surface, r.level, r.layers, area)
             } else {
                 vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, r.surface.base)]
             }
@@ -2536,7 +2549,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             image.is_none_or(|image| entry.image == image) && entry.replay_map_order_unproven())
     }
 
-    fn observe_attachment_history(&self, surface: &Surface, layer: u32, rect: CoverRect, evidence: &mut super::issue::allwhy::Evidence) {
+    fn observe_attachment_history(&self, surface: &Surface, level: u32, layer: u32, rect: CoverRect, evidence: &mut super::issue::allwhy::Evidence) {
         use ash::vk::Handle as _;
         let base = self.canon(surface.base);
         let extent = (surface.extent.width, surface.extent.height);
@@ -2545,7 +2558,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             return;
         }
         let Some(observed) = self.contents.ledger.diagnostics.state() else { return };
-        if let Some(cell) = observed.cells.get(&(base, 0, layer)) {
+        if let Some(cell) = observed.cells.get(&(base, level, layer)) {
             let mut writers = cell.writers.iter().filter(|cmd| {
                 cell.clean_by_writer.get(cmd).and_then(Option::as_ref).is_none_or(|c| !c.covers(rect, extent))
             }).copied().peekable();
@@ -2554,7 +2567,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                 evidence.detail(hole::READ_BEFORE_WRITE, format!("attachment_layer:{layer}"));
             }
         }
-        if let Some(cell) = observed.carry.get(&(base, surface.image.as_raw(), 0, layer)) {
+        if let Some(cell) = observed.carry.get(&(base, surface.image.as_raw(), level, layer)) {
             let mut writers = cell.writers.iter().filter(|writer| {
                 cell.clean_by_writer.get(writer).and_then(Option::as_ref).is_none_or(|c| !c.covers(rect, extent))
             }).copied().peekable();
@@ -2564,8 +2577,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
-    fn what_if_color_attachment(&self, surface: &Surface, layers: (u32, u32), rect: CoverRect, part: u8, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) {
-        self.what_if_color_load(surface, layers, rect, part, visit);
+    fn what_if_color_attachment(&self, surface: &Surface, level: u32, layers: (u32, u32), rect: CoverRect, part: u8, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) {
+        self.what_if_color_load(surface, level, layers, rect, part, visit);
     }
 
     fn what_if_clear_claims(&self, color: &[ColorClearJob], depth: Option<&DepthClearJob>, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) {

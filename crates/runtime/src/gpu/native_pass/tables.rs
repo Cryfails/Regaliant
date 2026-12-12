@@ -116,6 +116,73 @@ pub(crate) fn blend_equation(control: u32) -> Mapped<BlendEquation> {
     })
 }
 
+/// CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1 (bit 17): the blender reads the destination alpha as 1 (AMD: Mesa `ac_init_cb_surface` sets it when the
+/// format's alpha swizzle is 1, PAL `gfx9ColorTargetView.cpp` sets it from `Formats::HasUnusedAlpha`). The Vulkan form of "the destination
+/// has no alpha" is a framebuffer attachment without the A component: "If any components are missing in the framebuffer attachment, they are
+/// replaced as described in images-component-substitution" (Vulkan, Framebuffer, Blending), so a format with no A component already blends
+/// with A_d = 1 and the equation is the draw's own. For a format that has an A component, Vulkan reads the stored alpha, and the equation is
+/// rewritten with A_d = 1 where that is exact (the blend factor table and blend operation table of the same chapter):
+/// * every factor that reads A_d: DST_ALPHA is ONE and ONE_MINUS_DST_ALPHA is ZERO (RGB and alpha factors), and as an ALPHA factor DST_COLOR
+///   (A_d) is ONE and ONE_MINUS_DST_COLOR (1 - A_d) is ZERO (as an RGB factor they read R_d, G_d, B_d and stay);
+/// * SRC_ALPHA_SATURATE as an RGB factor is f = min(A_s0, 1 - A_d) = min(A_s0, 0): ZERO when the source alpha is clamped to [0,1] (an UNORM
+///   or sRGB attachment: "the components of the source and destination values and blend factors are each clamped to [0,1] or [-1,1] ...
+///   for an unsigned normalized or signed normalized color attachment"), otherwise not expressible; as an alpha factor it is 1 whatever A_d is;
+/// * the colour operation never reads A_d. The alpha operation does: only when the alpha channel is written (`alpha_written`: the slot's write
+///   mask has A; an alpha that is not written cannot be seen). ADD, SUBTRACT and REVERSE_SUBTRACT read A_d * D_a, and the stored alpha is not
+///   1, so the destination alpha factor must be ZERO (after the substitution above) for the result to be the PS5's; MIN is min(A_s0, 1) = A_s0
+///   for a source clamped to [0,1], which is ADD with factors (ONE, ZERO); MAX would be the constant 1, which no Vulkan factor pair makes.
+/// A case that is not exact is `Err` with the reason (the draw is refused by name), never a near equation.
+pub(crate) fn force_dst_alpha_one(e: BlendEquation, format: vk::Format, alpha_written: bool) -> Mapped<BlendEquation> {
+    use rdna::format::Num;
+    use vk::BlendFactor as B;
+    let Some(color) = crate::gpu::native_frame::images::format_table::color(format) else {
+        return no("FORCE_DST_ALPHA_1 on a format the table does not know");
+    };
+    if color.channels < 4 {
+        return Ok(e);
+    }
+    let clamped_unit = matches!(color.kind, Num::Unorm | Num::Srgb);
+    let rgb = |f: B| -> Mapped<B> {
+        Ok(match f {
+            B::DST_ALPHA => B::ONE,
+            B::ONE_MINUS_DST_ALPHA => B::ZERO,
+            B::SRC_ALPHA_SATURATE if clamped_unit => B::ZERO,
+            B::SRC_ALPHA_SATURATE => return no("FORCE_DST_ALPHA_1 with SRC_ALPHA_SATURATE on an attachment whose source alpha is not clamped to [0,1]"),
+            other => other,
+        })
+    };
+    let alpha = |f: B| match f {
+        B::DST_ALPHA | B::DST_COLOR => B::ONE,
+        B::ONE_MINUS_DST_ALPHA | B::ONE_MINUS_DST_COLOR => B::ZERO,
+        other => other,
+    };
+    let mut out = e;
+    // MIN and MAX read no blend factor (the blend operation table), so the colour factors are left as they are for them.
+    if !matches!(e.color_op, vk::BlendOp::MIN | vk::BlendOp::MAX) {
+        out.src_color = rgb(e.src_color)?;
+        out.dst_color = rgb(e.dst_color)?;
+    }
+    if !alpha_written {
+        return Ok(out);
+    }
+    out.src_alpha = alpha(e.src_alpha);
+    out.dst_alpha = alpha(e.dst_alpha);
+    match e.alpha_op {
+        vk::BlendOp::ADD | vk::BlendOp::SUBTRACT | vk::BlendOp::REVERSE_SUBTRACT if out.dst_alpha == B::ZERO => {}
+        vk::BlendOp::ADD | vk::BlendOp::SUBTRACT | vk::BlendOp::REVERSE_SUBTRACT => {
+            return no("FORCE_DST_ALPHA_1 with an alpha equation that adds the stored destination alpha (a Vulkan attachment with an A component holds the stored alpha, not 1)");
+        }
+        vk::BlendOp::MIN if clamped_unit => {
+            out.alpha_op = vk::BlendOp::ADD;
+            out.src_alpha = B::ONE;
+            out.dst_alpha = B::ZERO;
+        }
+        vk::BlendOp::MIN => return no("FORCE_DST_ALPHA_1 with the MIN alpha operation on an attachment whose source alpha is not clamped to [0,1]"),
+        _ => return no("FORCE_DST_ALPHA_1 with the MAX alpha operation (the constant 1 is no Vulkan factor pair)"),
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------- depth and stencil
 
 /// Depth and stencil compare function.
@@ -334,6 +401,7 @@ fn size_of(name: &'static str, domain: u32, ok: impl Fn(u32) -> bool) -> TableSi
         faults += old_core_fault(name, sel).is_some() as u32;
     }
     TableSize { name, domain, supported, old_core_faults: faults }
+
 }
 
 /// Domain size, supported count and old-core fault count of every table.
@@ -507,7 +575,8 @@ mod tests {
         assert!(color_format(10, 7, 0).is_err());
         assert!(color_format(8, 0, 0).is_err());
         assert!(color_format(0, 0, 0).is_err());
-        assert!(color_format(10, 1, 1).is_err());
+        // covcb2t: the swapped SNORM form of 8_8_8_8 is B8G8R8A8_SNORM; the reversed byte orders have no Vulkan format.
+        assert_eq!(color_format(10, 1, 1), Ok(F::B8G8R8A8_SNORM));
         assert!(color_format(10, 0, 2).is_err());
         assert!(color_format(10, 0, 3).is_err());
         assert!(color_format(1, 0, 1).is_err());
@@ -564,7 +633,7 @@ mod tests {
             (T_COMPARE_OP, 8, 8, 0),
             (T_STENCIL_OP, 16, 9, 8),
             (T_PRIMITIVE, 64, 6, 2),
-            (T_COLOR_FORMAT, 1024, 46, 0),
+            (T_COLOR_FORMAT, 1024, 47, 0),
             (T_DEPTH_FORMAT, 8, 5, 3),
         ];
         for (name, domain, supported, faults) in want {
@@ -572,5 +641,207 @@ mod tests {
             assert_eq!((r.domain, r.supported, r.old_core_faults), (domain, supported, faults), "{name}");
         }
         assert_eq!(row(T_STENCIL_OP).line(), "NPASS TABLES table=stencil_op domain=16 supported=9 old_core_faults=8");
+    }
+
+    // ---- covcb: colour targets and blend state (CB_BLENDn_CONTROL, CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1) ----
+
+    /// Every selector of the four 5-bit blend factor fields (0 to 31 and beyond the field) and of both 3-bit combine fields (0 to 7 and beyond):
+    /// Mesa `gfx103.json` enum BlendOp names 0 to 20 and CombFunc names 0 to 4. 11 and 12 (BLEND_BOTH_SRC_ALPHA, BLEND_BOTH_INV_SRC_ALPHA) are
+    /// named but no local AMD text says which factor pair they force, so they stay refused; 21 to 31 and 5 to 7 are no name. The eight blend
+    /// words the saves write (COLOR/ALPHA SRC 1 or 4, DST 0, 1, 4 or 5, COMB 0 or 3, SEPARATE_ALPHA 1) all map, field for field.
+    #[test]
+    fn covcb_blend_every_selector() {
+        use vk::BlendFactor as B;
+        let named = |sel: u32| match sel {
+            0..=10 | 13..=20 => true,
+            _ => false,
+        };
+        for sel in 0..64u32 {
+            assert_eq!(blend_factor(sel).is_ok(), named(sel), "factor selector {sel}");
+        }
+        for sel in 0..16u32 {
+            assert_eq!(blend_op(sel).is_ok(), sel <= 4, "combine selector {sel}");
+        }
+        // Each field is read through its own bit range: a refused selector in any of the four factor fields and both combine fields refuses
+        // the whole word (alpha fields only with SEPARATE_ALPHA_BLEND, bit 29).
+        for sel in 0..32u32 {
+            for (shift, alpha) in [(0, false), (8, false), (16, true), (24, true)] {
+                for sep in [0u32, 1] {
+                    let control = (sel << shift) | (sep << 29);
+                    let read = !alpha || sep == 1;
+                    // The other factor fields hold ZERO (selector 0), the combine fields ADD.
+                    assert_eq!(blend_equation(control).is_ok(), !read || named(sel), "selector {sel} at bit {shift}, separate alpha {sep}");
+                }
+            }
+        }
+        for sel in 0..8u32 {
+            for (shift, alpha) in [(5, false), (21, true)] {
+                for sep in [0u32, 1] {
+                    let control = (sel << shift) | (sep << 29);
+                    let read = !alpha || sep == 1;
+                    assert_eq!(blend_equation(control).is_ok(), !read || sel <= 4, "combine {sel} at bit {shift}, separate alpha {sep}");
+                }
+            }
+        }
+        // The game's words (coverage regvals): COLOR/ALPHA SRC {1,4}, DST {0,1,4,5}, COMB {0,3}, SEPARATE_ALPHA 1.
+        let factor = |sel: u32| match sel { 0 => B::ZERO, 1 => B::ONE, 4 => B::SRC_ALPHA, 5 => B::ONE_MINUS_SRC_ALPHA, _ => unreachable!() };
+        let op = |sel: u32| if sel == 0 { vk::BlendOp::ADD } else { vk::BlendOp::MAX };
+        let mut words = 0;
+        for cs in [1u32, 4] { for cd in [0u32, 1, 4, 5] { for cc in [0u32, 3] {
+            for a_s in [1u32, 4] { for ad in [0u32, 1, 4, 5] { for ac in [0u32, 3] {
+                let control = cs | (cc << 5) | (cd << 8) | (a_s << 16) | (ac << 21) | (ad << 24) | (1 << 29) | (1 << 30);
+                let e = blend_equation(control).unwrap();
+                assert_eq!(e, BlendEquation { src_color: factor(cs), dst_color: factor(cd), color_op: op(cc), src_alpha: factor(a_s), dst_alpha: factor(ad), alpha_op: op(ac) }, "{control:#x}");
+                words += 1;
+            } } }
+        } } }
+        assert_eq!(words, 2 * 4 * 2 * 2 * 4 * 2);
+        // SEPARATE_ALPHA_BLEND clear: the alpha equation is the colour one, whatever the alpha fields hold.
+        let e = blend_equation(4 | (3 << 5) | (5 << 8) | (31 << 16) | (7 << 21) | (31 << 24)).unwrap();
+        assert_eq!((e.src_alpha, e.dst_alpha, e.alpha_op), (vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendOp::MAX));
+    }
+
+    /// One channel of the Vulkan blend equation (Vulkan, Framebuffer, "Blend Factors" and "Blend Operations" tables, the oracle of the forced
+    /// destination alpha): `s` the first source, `d` the destination as the blender sees it, `s1` the second source, `c` the constants, all
+    /// R, G, B, A; `channel` 0 to 2 an RGB component, 3 alpha.
+    fn eval_channel(f: (vk::BlendFactor, vk::BlendFactor, vk::BlendOp), channel: usize, s: [f64; 4], d: [f64; 4], s1: [f64; 4], c: [f64; 4]) -> f64 {
+        use vk::BlendFactor as B;
+        let factor = |f: B| -> f64 {
+            let rgb = channel < 3;
+            match f {
+                B::ZERO => 0.0,
+                B::ONE => 1.0,
+                B::SRC_COLOR => s[channel],
+                B::ONE_MINUS_SRC_COLOR => 1.0 - s[channel],
+                B::DST_COLOR => d[channel],
+                B::ONE_MINUS_DST_COLOR => 1.0 - d[channel],
+                B::SRC_ALPHA => s[3],
+                B::ONE_MINUS_SRC_ALPHA => 1.0 - s[3],
+                B::DST_ALPHA => d[3],
+                B::ONE_MINUS_DST_ALPHA => 1.0 - d[3],
+                B::CONSTANT_COLOR => c[channel],
+                B::ONE_MINUS_CONSTANT_COLOR => 1.0 - c[channel],
+                B::CONSTANT_ALPHA => c[3],
+                B::ONE_MINUS_CONSTANT_ALPHA => 1.0 - c[3],
+                B::SRC_ALPHA_SATURATE => if rgb { s[3].min(1.0 - d[3]) } else { 1.0 },
+                B::SRC1_COLOR => s1[channel],
+                B::ONE_MINUS_SRC1_COLOR => 1.0 - s1[channel],
+                B::SRC1_ALPHA => s1[3],
+                B::ONE_MINUS_SRC1_ALPHA => 1.0 - s1[3],
+                other => panic!("{other:?}"),
+            }
+        };
+        let (sf, df) = (factor(f.0), factor(f.1));
+        match f.2 {
+            vk::BlendOp::ADD => s[channel] * sf + d[channel] * df,
+            vk::BlendOp::SUBTRACT => s[channel] * sf - d[channel] * df,
+            vk::BlendOp::REVERSE_SUBTRACT => d[channel] * df - s[channel] * sf,
+            vk::BlendOp::MIN => s[channel].min(d[channel]),
+            vk::BlendOp::MAX => s[channel].max(d[channel]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// FORCE_DST_ALPHA_1 (CB_COLORn_ATTRIB bit 17), every blend factor the table maps x every combine function x each attachment kind x the alpha
+    /// channel written or not. A result the function returns is the PS5's blend with the destination alpha read as 1 (the oracle evaluates the
+    /// Vulkan equation of the original with A_d = 1 and of the result with the attachment's stored alpha at several values, and the two
+    /// agree in every written channel); a format with no A component is returned as it came (Vulkan reads A_d = 1 there already); every refusal is
+    /// one of the three named forms. Must-change-nothing: the original equation comes back unchanged for a format without alpha, for the
+    /// colour equation when only the alpha equation is affected, and for the alpha equation when alpha is not written.
+    #[test]
+    fn covcb_force_dst_alpha_every_factor_op_format() {
+        use vk::BlendFactor as B;
+        use vk::BlendOp as O;
+        let factors: Vec<B> = (0..32).filter_map(|sel| blend_factor(sel).ok()).collect();
+        assert_eq!(factors.len(), 19);
+        let ops: Vec<O> = (0..8).filter_map(|sel| blend_op(sel).ok()).collect();
+        assert_eq!(ops.len(), 5);
+        // (format, clamp to [lo, hi] or none).
+        let alpha_formats = [
+            (F::R8G8B8A8_UNORM, Some((0.0, 1.0))), (F::R8G8B8A8_SRGB, Some((0.0, 1.0))), (F::R16G16B16A16_UNORM, Some((0.0, 1.0))),
+            (F::A2B10G10R10_UNORM_PACK32, Some((0.0, 1.0))), (F::R8G8B8A8_SNORM, Some((-1.0, 1.0))),
+            (F::R16G16B16A16_SFLOAT, None), (F::R32G32B32A32_SFLOAT, None),
+        ];
+        let plain_formats = [F::R8_UNORM, F::R8G8_UNORM, F::R16G16_SFLOAT, F::B10G11R11_UFLOAT_PACK32, F::E5B9G9R9_UFLOAT_PACK32, F::B5G6R5_UNORM_PACK16, F::R32_SFLOAT];
+        // The equations: the colour channel under test with a benign alpha equation, and the alpha channel under test with a benign colour one.
+        let mut equations = Vec::new();
+        for &sf in &factors { for &df in &factors { for &op in &ops {
+            equations.push(BlendEquation { src_color: sf, dst_color: df, color_op: op, src_alpha: B::ZERO, dst_alpha: B::ZERO, alpha_op: O::ADD });
+            equations.push(BlendEquation { src_color: B::ZERO, dst_color: B::ZERO, color_op: O::ADD, src_alpha: sf, dst_alpha: df, alpha_op: op });
+        } } }
+        assert_eq!(equations.len(), 19 * 19 * 5 * 2);
+        // A format with no alpha: the equation is Vulkan's own, whatever it holds.
+        for format in plain_formats {
+            for &e in &equations {
+                for written in [false, true] {
+                    assert_eq!(force_dst_alpha_one(e, format, written), Ok(e), "{format:?}");
+                }
+            }
+        }
+        let src = [0.0, 0.75];
+        let dst = [0.5, 1.0];
+        let stored = [0.0, 0.3, 1.0];
+        let (mut ok, mut refused) = (0u32, 0u32);
+        for (format, clamp) in alpha_formats {
+            for &e in &equations {
+                for written in [false, true] {
+                    let float = clamp.is_none();
+                    let unit = clamp == Some((0.0, 1.0));
+                    let got = force_dst_alpha_one(e, format, written);
+                    let Ok(out) = got else {
+                        refused += 1;
+                        // The refusal is one of the forms no Vulkan equation reproduces: SRC_ALPHA_SATURATE as a colour factor beside a source that is
+                        // not clamped to [0,1]; an alpha equation (alpha written) that adds the stored destination alpha; MIN on such an attachment;
+                        // MAX on any.
+                        let sat = |f: B| f == B::SRC_ALPHA_SATURATE;
+                        let colour_cause = !matches!(e.color_op, O::MIN | O::MAX) && (sat(e.src_color) || sat(e.dst_color)) && !unit;
+                        let alpha_cause = written && match e.alpha_op {
+                            O::MAX => true,
+                            O::MIN => !unit,
+                            _ => {
+                                let forced_dst = match e.dst_alpha { B::DST_ALPHA | B::DST_COLOR => B::ONE, B::ONE_MINUS_DST_ALPHA | B::ONE_MINUS_DST_COLOR => B::ZERO, f => f };
+                                forced_dst != B::ZERO
+                            }
+                        };
+                        assert!(colour_cause || alpha_cause, "{format:?} {e:?} written {written}: refused with no cause");
+                        continue;
+                    };
+                    ok += 1;
+                    for &s_a in &src { for &d_rgb in &dst { for &stored_a in &stored { for &cc in &[0.0, 0.6] {
+                        let s = [s_a, 1.0 - s_a, 0.5, s_a];
+                        let s1 = [0.3, 0.9, s_a, 0.2];
+                        let c = [cc, 1.0 - cc, 0.25, cc];
+                        // Floating-point attachments carry values outside [0,1]; a signed one [-1,1].
+                        let (s, d_scale) = if float { ([s[0] * 1.5, s[1], -0.5 * s[2], s[3] * 1.5], 1.5) } else if clamp == Some((-1.0, 1.0)) { ([-s[0], s[1], -s[2], -s[3]], 1.0) } else { (s, 1.0) };
+                        let d_true = [d_rgb * d_scale, 1.0 - d_rgb, 0.5 * d_rgb, stored_a];
+                        let d_seen = [d_true[0], d_true[1], d_true[2], 1.0];
+                        let clampit = |v: f64| clamp.map_or(v, |(lo, hi)| v.clamp(lo, hi));
+                        // RGB channels are always checked; alpha only where it is written.
+                        for channel in 0..4 {
+                            if channel == 3 && !written { continue; }
+                            let want = clampit(eval_channel(
+                                if channel < 3 { (e.src_color, e.dst_color, e.color_op) } else { (e.src_alpha, e.dst_alpha, e.alpha_op) },
+                                channel, s, d_seen, s1, c));
+                            let have = clampit(eval_channel(
+                                if channel < 3 { (out.src_color, out.dst_color, out.color_op) } else { (out.src_alpha, out.dst_alpha, out.alpha_op) },
+                                channel, s, d_true, s1, c));
+                            assert!((want - have).abs() < 1e-9, "{format:?} {e:?} -> {out:?} channel {channel} written {written}: {want} vs {have}");
+                        }
+                    } } } }
+                    // The equation the draw does not read comes back as it was.
+                    if !written {
+                        assert_eq!((out.src_alpha, out.dst_alpha, out.alpha_op), (e.src_alpha, e.dst_alpha, e.alpha_op));
+                    }
+                }
+            }
+        }
+        assert!(ok > 0 && refused > 0);
+        // The forms that are plain: the usual premultiplied-alpha and additive blends keep their meaning on an attachment with alpha.
+        let over = BlendEquation { src_color: B::ONE, dst_color: B::ONE_MINUS_SRC_ALPHA, color_op: O::ADD, src_alpha: B::ONE, dst_alpha: B::ONE_MINUS_SRC_ALPHA, alpha_op: O::ADD };
+        assert_eq!(force_dst_alpha_one(over, F::R8G8B8A8_UNORM, false), Ok(over));
+        assert!(force_dst_alpha_one(over, F::R8G8B8A8_UNORM, true).is_err(), "the stored alpha is read by the alpha term");
+        let dst_alpha = BlendEquation { src_color: B::DST_ALPHA, dst_color: B::ONE_MINUS_DST_ALPHA, color_op: O::ADD, src_alpha: B::ZERO, dst_alpha: B::ZERO, alpha_op: O::ADD };
+        let forced = force_dst_alpha_one(dst_alpha, F::R8G8B8A8_UNORM, true).unwrap();
+        assert_eq!((forced.src_color, forced.dst_color), (B::ONE, B::ZERO));
     }
 }

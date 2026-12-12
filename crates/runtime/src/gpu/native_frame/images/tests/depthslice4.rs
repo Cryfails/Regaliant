@@ -313,7 +313,7 @@ fn depthslice4_bindless_checks_second_slot_before_consuming_the_first() {
     let mut im = store_for(t, d);
     im.active.surfaces.get_mut(&t.base).unwrap().note_stencil_fill(0x2f);
     im.refills.refill.stencil.insert(STENCIL);
-    let s = ViewInfo { base: DEPTH, image: vk::Image::null(), levels: (0, 1), layers: (0, 1), aspect: vk::ImageAspectFlags::STENCIL.as_raw() };
+    let s = ViewInfo { base: DEPTH, image: vk::Image::null(), levels: (0, 1), layers: (0, 1), aspect: vk::ImageAspectFlags::STENCIL.as_raw(), volume: false };
     let replaced = ViewInfo { image: vk::Image::from_raw(19), ..s };
     let arena = empty();
     let mut rec = NoteRecorder::default();
@@ -598,7 +598,7 @@ fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer(
             let (t, proof) = attachment(&regs).unwrap();
             let mut images = store_for(t, proof);
             images.unprove_shared(t.base);
-            images.mark_depth_cover(t.base, (0, 2), vk::ImageAspectFlags::DEPTH, Must::Whole);
+            images.mark_depth_cover(t.base, 0, (0, 2), vk::ImageAspectFlags::DEPTH, Must::Whole);
 
             let mut whole = words(DEPTH, format, 24);
             let dim = if log == 0 { 13 } else { 15 };
@@ -624,7 +624,7 @@ fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer(
             let skipped_outside_view = images.survey_texture(&last, false, uses);
             let copied = images.preflight_side_plane(&arena, &spec).err();
 
-            images.mark_depth_cover(t.base, (0, 1), vk::ImageAspectFlags::DEPTH, Must::Whole);
+            images.mark_depth_cover(t.base, 0, (0, 1), vk::ImageAspectFlags::DEPTH, Must::Whole);
             let repaired = images.survey_texture(&whole, false, uses);
             let copied_after_repair = images.preflight_side_plane(&arena, &spec).err();
             images.refused_write_levels(t.base, 0, 0, (1, 1));
@@ -699,7 +699,7 @@ fn depthslice4_auxiliary_buffers_and_neighboring_ranges() {
     assert_eq!(im.guest_sync_refusal_of(&arena, meta), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
     assert_eq!(im.guest_sync_refusal_of(&arena, stencil), Some(name::IMAGE_GUEST_DEPTH_UNSERVED));
     assert_eq!(im.guest_sync_refusal_of(&arena, neighbor), None);
-    im.mark_depth_cover(DEPTH, (0, 1), vk::ImageAspectFlags::STENCIL, Must::Nothing);
+    im.mark_depth_cover(DEPTH, 0, (0, 1), vk::ImageAspectFlags::STENCIL, Must::Nothing);
     assert!(!im.contents.ledger.latest_layer.contains_key(&(DEPTH, 0)));
     assert_eq!(im.active.surfaces[&DEPTH].cells_meeting(&[(meta.base, meta.base + meta.len)]).unwrap(), BTreeSet::from([(0, 0)]));
     im.refill_mark(neighbor);

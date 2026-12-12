@@ -1648,7 +1648,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         match take_device_view(device, create_view) {
             Ok(view) => {
                 e.views.insert(key, view);
-                super::bindless::note_view(view, super::bindless::ViewInfo { image: e.image, base, levels: key.levels, layers: key.layers, aspect: key.aspect });
+                super::bindless::note_view(view, super::bindless::ViewInfo { image: e.image, base, levels: key.levels, layers: key.layers, aspect: key.aspect, volume: e.volume });
                 rdna::decide!(P, evaluation, "draw.target.view_creation.created", Ok(view))
             }
             Err(why) => {

@@ -178,11 +178,11 @@ fn views_of(store: &NativeImages, base: u64) -> Vec<ViewKey> {
 }
 
 fn colour_target(base: u64, layers: u32, slice: u32, slice_count: u32) -> TargetSpec {
-    TargetSpec { base, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers, slice, slice_count, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }
+    TargetSpec { base, format: vk::Format::R8G8B8A8_UNORM, width: 64, height: 64, layers, slice, slice_count, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 }
 }
 
 fn depth_target(base: u64, format: vk::Format) -> TargetSpec {
-    TargetSpec { base, format, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 24, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }
+    TargetSpec { base, format, width: 64, height: 64, layers: 1, slice: 0, slice_count: 1, sw_mode: 24, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 }
 }
 
 /// The usage the Vulkan spec's VkImageViewUsageCreateInfo lets a view of this purpose ask for.

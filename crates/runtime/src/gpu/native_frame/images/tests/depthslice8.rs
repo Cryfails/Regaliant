@@ -17,8 +17,10 @@ fn depthslice8_raw_db_layout_boundaries() {
     }
     for mip in 0..16 {
         for max in 0..16 {
-            let selection = depth_target_view(mip << 26, max << 16);
-            assert_eq!(selection, if mip == 0 && max == 0 { Ok((0, 0)) } else { Err(name::TARGET_VIEW) });
+            // A 16384 x 16384 level 0 (X_MAX and Y_MAX are 14 bits) has a chain of 15 levels: the chain rule is covcb2t2m's.
+            let selection = depth_target_view(mip << 26, max << 16, 0x3FFF | (0x3FFF << 16)).map(TargetView::slices);
+            let expected = if mip > max { Err(name::TARGET_MIP_OUTSIDE_CHAIN) } else if max > 14 { Err(name::TARGET_MIP_CHAIN_PAST_EXTENT) } else { Ok((0, 0)) };
+            assert_eq!(selection, expected);
         }
     }
     for samples in [1u32, 2, 4, 8] {

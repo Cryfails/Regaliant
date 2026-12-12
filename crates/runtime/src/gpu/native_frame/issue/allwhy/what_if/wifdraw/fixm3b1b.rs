@@ -70,7 +70,7 @@ pub(crate) fn clean_inputs_writers() -> (WitnessBatch, Vec<Input>) {
 
     for tainted in [false, true] {
         if tainted {
-            rig.imgs.refuse_color_area(src.base, (0, 1), area);
+            rig.imgs.refuse_color_area(src.base, 0, (0, 1), area);
         }
         rig.unrun = Unrun::default();
         let before = clean_events(&scope).len();

@@ -13,8 +13,9 @@ const VIEW_ROW: RowKey<'static> = RowKey { family: "wifdraw", owner: "images/att
     prerequisite: "held read-view incarnation, color/depth/stencil aspect, each requested mip and layer" };
 const CELL_CONTENTS: DrawRule = DrawRule::new("draw.attachment.cell_contents", hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE);
 
-fn identity_matches(e: &Entry, surface: &Surface) -> bool {
-    e.image == surface.image && e.format == surface.format && (e.width, e.height) == (surface.extent.width, surface.extent.height)
+fn identity_matches(e: &Entry, surface: &Surface, level: u32) -> bool {
+    // The surface of a draw at `level` of a chain has that level's extent (Vulkan "Conventional Images"); level 0 is the image's own.
+    e.image == surface.image && e.format == surface.format && super::target_spec::mip_extent(e.width, e.height, level) == (surface.extent.width, surface.extent.height)
 }
 
 fn is_color(e: &Entry, surface: &Surface) -> bool {
@@ -40,7 +41,7 @@ fn inside_layers(first: u32, count: u32, layers: u32) -> Option<u32> {
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_frame::images) enum AttachmentGate<'a> {
     Incarnation(Option<&'a Entry>),
-    Identity(&'a Entry, &'a Surface),
+    Identity(&'a Entry, &'a Surface, u32),
     Extent((u32, u32)),
     Shape(&'a Entry),
     Aspect(&'a Entry, &'a Surface),
@@ -66,7 +67,7 @@ impl AttachmentGate<'_> {
 fn attachment_gate_predicate<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, input: AttachmentGate<'_>) -> bool {
     let passed = match input {
         AttachmentGate::Incarnation(entry) => entry.is_some(),
-        AttachmentGate::Identity(entry, surface) => identity_matches(entry, surface),
+        AttachmentGate::Identity(entry, surface, level) => identity_matches(entry, surface, level),
         AttachmentGate::Extent(extent) => extent_nonzero(extent),
         AttachmentGate::Shape(entry) => image_shape(entry),
         AttachmentGate::Aspect(entry, surface) => is_color(entry, surface),
@@ -130,9 +131,9 @@ pub(in crate::gpu::native_frame::images) const REFILL_CURRENT: RowKey<'static> =
 
 #[inline(always)]
 fn attachment_refill_predicate<P: EvaluationPolicy, D: ImageDiagnostics>(evaluation: &mut Evaluation<'_, P>,
-    images: &NativeImages<D>, base: u64, layer: u32,
+    images: &NativeImages<D>, base: u64, level: u32, layer: u32,
 ) -> bool {
-    if images.refill_view_owed(base, (0, 0), (layer, 1)) {
+    if images.refill_view_owed(base, (level, level), (layer, 1)) {
         rdna::decide!(P, evaluation, "draw.attachment.refill.owed", false)
     } else {
         rdna::decide!(P, evaluation, "draw.attachment.refill.current", true)
@@ -141,9 +142,9 @@ fn attachment_refill_predicate<P: EvaluationPolicy, D: ImageDiagnostics>(evaluat
 
 #[inline(always)]
 pub(in crate::gpu::native_frame::images) fn admit_attachment_refill<P: EvaluationPolicy, D: ImageDiagnostics>(evaluation: &mut Evaluation<'_, P>,
-    images: &NativeImages<D>, base: u64, layer: u32,
+    images: &NativeImages<D>, base: u64, level: u32, layer: u32,
 ) -> bool {
-    let current = attachment_refill_predicate(evaluation, images, base, layer);
+    let current = attachment_refill_predicate(evaluation, images, base, level, layer);
     rdna::consume_decision!(P, evaluation, "draw.attachment.refill.admission", current)
 }
 
@@ -194,11 +195,17 @@ impl NativeImages {
 /// recover the result of a newer write through another image at overlapping guest addresses.
 /// https://docs.vulkan.org/refpages/latest/refpages/source/VkAttachmentLoadOp.html
 pub(in crate::gpu::native_frame::images) fn holes<D: ImageDiagnostics>(images: &NativeImages<D>, surface: &Surface, layers: (u32, u32), rect: CoverRect) -> Vec<Hole> {
-    holes_with::<false, D>(images, surface, layers, rect, 0, None)
+    holes_at(images, surface, 0, layers, rect)
+}
+
+/// [`holes`] for the attachment at `level` of the image's chain (CB_COLORn_VIEW.MIP_LEVEL): the cells, the refill marks and the
+/// surface's extent are that level's.
+pub(in crate::gpu::native_frame::images) fn holes_at<D: ImageDiagnostics>(images: &NativeImages<D>, surface: &Surface, level: u32, layers: (u32, u32), rect: CoverRect) -> Vec<Hole> {
+    holes_with::<false, D>(images, surface, level, layers, rect, 0, None)
 }
 
 fn holes_with<const MARK: bool, D: ImageDiagnostics>(
-    images: &NativeImages<D>, surface: &Surface, (first, count): (u32, u32), rect: CoverRect,
+    images: &NativeImages<D>, surface: &Surface, level: u32, (first, count): (u32, u32), rect: CoverRect,
     part: u8, mut shadow: Option<&mut Visit<'_>>,
 ) -> Vec<Hole> {
     let unproven = || if MARK { Vec::new() } else { vec![Hole::new(hole::IMAGE_CONTENTS_UNPROVEN, surface.base)] };
@@ -226,7 +233,7 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
         admit_attachment_layers(&mut Evaluation::off(), first, count, e.layers)
     };
     let Some(end) = end else { return unproven() };
-    if !load_gate!(AttachmentGate::Identity(e, surface), Some(base))
+    if !load_gate!(AttachmentGate::Identity(e, surface, level), Some(base))
         || !load_gate!(AttachmentGate::Extent(extent), Some(base))
         || !load_gate!(AttachmentGate::Shape(e), Some(base))
         || !load_gate!(AttachmentGate::Aspect(e, surface), Some(base))
@@ -244,26 +251,26 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
         return unproven();
     }
     let make = |n: &str, layer| Hole {
-        name: n.to_owned(), addr: surface.base, at: images.contents.ledger.last_color_store((base, 0, layer)).and_then(crate::gpu::native_frame::images::ColorStore::at),
-        area: Some(Area { surface: surface.base, x: rect.0, y: rect.1, w: rect.2 - rect.0, h: rect.3 - rect.1 }), detail: Some(layer), span: Some(crate::gpu::native_frame::images::Span { base, lo: 0, hi: 0, first: layer, count: 1 }),
+        name: n.to_owned(), addr: surface.base, at: images.contents.ledger.last_color_store((base, level, layer)).and_then(crate::gpu::native_frame::images::ColorStore::at),
+        area: Some(Area { surface: surface.base, x: rect.0, y: rect.1, w: rect.2 - rect.0, h: rect.3 - rect.1 }), detail: Some(layer), span: Some(crate::gpu::native_frame::images::Span { base, lo: level, hi: level, first: layer, count: 1 }),
     };
     let mut holes = Vec::new();
     for layer in first..end {
         // A clean upload interval is initial content evidence. Binding the image or finding its
         // pending list empty is insufficient, including at the first touch of a carried image.
-        let created = e.filled.0 != 0 || e.holes().at(0, layer);
+        let created = e.filled.0 != 0 || e.holes().at(level, layer);
         let current = if MARK && let Some(visit) = &mut shadow {
             let pass = if let Some(mut evaluation) = visit.replay_target_evaluation(REFILL_CURRENT, "attachment_load", "refill_cell",
                 surface.image.as_raw(), 0, "the attachment cell and the command-local refill ledger") {
-                admit_attachment_refill(&mut evaluation, images, base, layer)
+                admit_attachment_refill(&mut evaluation, images, base, level, layer)
             } else {
-                admit_attachment_refill(&mut Evaluation::off(), images, base, layer)
+                admit_attachment_refill(&mut Evaluation::off(), images, base, level, layer)
             };
             visit.named(DrawRule::new(REFILL_CURRENT.check, hole::IMAGE_CONTENTS_UNPROVEN, LOAD_SOURCE),
                 part, Outcome::Exact(pass), Some(u64::from(layer)), name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
             pass
         } else {
-            admit_attachment_refill(&mut Evaluation::off(), images, base, layer)
+            admit_attachment_refill(&mut Evaluation::off(), images, base, level, layer)
         };
         let owed = !current;
         let reason = if owed {
@@ -272,7 +279,7 @@ fn holes_with<const MARK: bool, D: ImageDiagnostics>(
             }
             name::IMAGE_MEMORY_WRITE_NOT_APPLIED
         } else {
-            let cell = (base, 0, layer);
+            let cell = (base, level, layer);
             let ledger = &images.contents.ledger;
             let Some(reason) = cell_contents::<MARK, _>(ledger, cell, rect, extent, created, e.incomplete, part, shadow.as_deref_mut()) else { continue };
             if MARK && reason == "color_attachment_store_pending" && let Some(visit) = &mut shadow {
@@ -389,8 +396,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         });
     }
 
-    pub(in crate::gpu::native_frame::images) fn what_if_color_load(&self, surface: &Surface, layers: (u32, u32), rect: CoverRect, part: u8, visit: &mut Visit<'_>) {
-        holes_with::<true, D>(self, surface, layers, rect, part, Some(visit));
+    pub(in crate::gpu::native_frame::images) fn what_if_color_load(&self, surface: &Surface, level: u32, layers: (u32, u32), rect: CoverRect, part: u8, visit: &mut Visit<'_>) {
+        holes_with::<true, D>(self, surface, level, layers, rect, part, Some(visit));
     }
 
     /// Full subresources share the attachment ledger. A read of a view can reach

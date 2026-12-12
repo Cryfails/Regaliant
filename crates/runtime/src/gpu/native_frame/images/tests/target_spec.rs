@@ -125,7 +125,7 @@ fn fixm4tgt_target_decode_seals_only_the_native_stop() {
     let mut regs = clean_color();
     set(&mut regs, 0x28C6C, 1 << 26);
     set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
-    assert_eq!(check(&regs, Some(0)), Err(name::TARGET_VIEW));
+    assert_eq!(check(&regs, Some(0)), Err(name::TARGET_MIP_OUTSIDE_CHAIN));
     // EQAA alone.
     let mut regs = clean_color();
     set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
@@ -142,7 +142,7 @@ fn fixm4tgt_target_decode_seals_only_the_native_stop() {
     set(&mut regs, 0x28048, 0x100);
     set(&mut regs, 0x2801C, 63 | (63 << 16));
     set(&mut regs, 0x28008, 1 << 26);
-    assert_eq!(check(&regs, None), Err(name::TARGET_VIEW));
+    assert_eq!(check(&regs, None), Err(name::TARGET_MIP_OUTSIDE_CHAIN));
     // Depth must change nothing: the same target with a clean view.
     set(&mut regs, 0x28008, 0);
     assert_eq!(check(&regs, None), depth_target_spec(&regs));
@@ -161,7 +161,7 @@ fn color_target_from_cb_registers() {
     // The slot's DCC has a base (a DCC with none is `target_base_unproven:dcc`, `colorproof.rs`), laid after the colour plane.
     set(&mut r, 0x28C94 + 0x3C * slot, 0x10ea_7f80_00u64.wrapping_shr(8) as u32);
     let t = color_target_spec(&r, slot).unwrap();
-    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 });
+    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 });
     assert_eq!(color_target_spec(&r, 0).unwrap_err(), name::TARGET_UNBOUND);
     assert_eq!(color_target_spec(&r, 8).unwrap_err(), name::TARGET_UNBOUND);
     // A format with no Vulkan format; a mip; an array.
@@ -170,7 +170,7 @@ fn color_target_from_cb_registers() {
     assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_FORMAT);
     set(&mut r, info, (12 << 2) | (7 << 8));
     set(&mut r, 0x28C6C + 0x3C * slot, 2 << 26);
-    assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_VIEW);
+    assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_MIP_OUTSIDE_CHAIN);
     // A 3D surface; a view that ends before it starts.
     set(&mut r, 0x28C6C + 0x3C * slot, 0);
     set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (2 << 24));
@@ -193,10 +193,11 @@ fn colour_target_refuses_endian_and_unproven_srgb_formats() {
     assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_ENDIAN);
     set(&mut r, info, (10 << 2) | (6 << 8));
     assert_eq!(color_target_spec(&r, slot).unwrap().format, vk::Format::R8G8B8A8_SRGB);
-    // SRGB number type on the 8 and 8_8 formats is refused; on 8_8_8_8 it is not.
-    for fmt in [1u32, 3] {
+    // SRGB number type on the 8 and 8_8 formats: the gfx10 image formats 8_SRGB (128) and 8_8_SRGB (129) are R8_SRGB and R8G8_SRGB (covcb;
+    // a device that offers no COLOR_ATTACHMENT for either stops where the image is made, `image_format_usage_not_offered`).
+    for (fmt, want) in [(1u32, vk::Format::R8_SRGB), (3, vk::Format::R8G8_SRGB)] {
         set(&mut r, info, (fmt << 2) | (6 << 8));
-        assert_eq!(color_target_spec(&r, slot).unwrap_err(), name::TARGET_FORMAT, "format {fmt}");
+        assert_eq!(color_target_spec(&r, slot).unwrap().format, want, "format {fmt}");
     }
     // The same formats with another number type are as before.
     set(&mut r, info, (1 << 2) | (4 << 8));
@@ -282,7 +283,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // A type that is no surface of either kind: the texture's own refusal.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
-    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 };
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };
@@ -422,9 +423,10 @@ fn a_draw_that_was_not_recorded_voids_the_pending_metadata_fills_of_the_targets_
     ImageStore::unrun_target_write(&mut s, &r, None);
     assert_eq!(s.refills.meta.find(hlo, hlo + hsize), metaclear::Found::None);
     assert_ne!(s.refills.meta.find(dlo, dlo + dsize), metaclear::Found::None);
-    // A target whose spec the registers do not prove (a 3D view): voided from its metadata base on, as far as any fill goes (the HTILE fill lies above it).
+    // A target whose spec the registers do not prove (a chain longer than 3840 x 2160 holds: MAX_MIP 12 is 13 levels, `target_mip_chain_past_extent`):
+    // voided from its metadata base on, as far as any fill goes (the HTILE fill lies above it).
     let mut bad = r.clone();
-    set(&mut bad, 0x28EC0 + 4 * slot, (3839 << 14) | 2159 | (1 << 28));
+    set(&mut bad, 0x28EC0 + 4 * slot, (3839 << 14) | 2159 | (12 << 28));
     assert!(color_target_spec(&bad, slot).is_err());
     assert_eq!(color_meta_write_void(&bad, slot), Some((dlo, u64::MAX)));
     let mut s = filled();
@@ -574,7 +576,7 @@ fn a_plane_base_must_be_non_zero_and_on_its_swizzle_block() {
     let mut r = game_depth();
     set(&mut r, 0x28048, 0);
     set(&mut r, 0x28008, 2 << 26);
-    assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_VIEW);
+    assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_MIP_OUTSIDE_CHAIN);
     let mut r = game_depth();
     set(&mut r, 0x28048, 0);
     set(&mut r, 0x28040, 0xA000_0182);

@@ -2382,7 +2382,7 @@ mod tests {
         let record = checks.iter().find(|c| matches!(c.rule, Rule::DrawCoverage(rule) if scope.draw_rules.get(rule).id == "draw.color.resource_type")).unwrap();
         let Outcome::Finite { encodings: 4, pass_bits } = record.outcome else { panic!("{:?}", record.outcome) };
         for resource in 0..4 {
-            assert_eq!(pass_bits & (1 << resource) != 0, images::color_target_view(0, 0, resource << 24).is_ok());
+            assert_eq!(pass_bits & (1 << resource) != 0, images::color_target_view(0, 0, 0, resource << 24).is_ok());
         }
         assert_eq!(pass_bits, 0b1011);
         for check in checks {
@@ -2410,7 +2410,7 @@ mod tests {
         assert!(slice.report("view").contains("fail=last<first"));
         for first in [0, 1, 4096, 8191] {
             for last in 0..=8191 {
-                assert_eq!(images::color_target_view(first | (last << 13), 0, 0).is_ok(), last >= first);
+                assert_eq!(images::color_target_view(first | (last << 13), 0, 0, 0).is_ok(), last >= first);
             }
         }
     }

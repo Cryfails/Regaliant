@@ -240,8 +240,9 @@ pub struct ImgState {
 }
 
 /// Layouts are still tracked for the whole image. While a colour image stays
-/// in its attachment layout, only the mip-zero layers used by earlier passes
-/// can conflict with another attachment pass. The usual single interval is inline.
+/// in its attachment layout, only the (level, layer) cells used by earlier passes
+/// can conflict with another attachment pass: a range is keyed `level << 14 | layer`, so two levels
+/// never intersect (a layer end is at most 8192, below `1 << 14`). The usual single interval is inline.
 pub struct TrackedImage {
     pub state: ImgState,
     color_layers: Option<ColorLayers>,
@@ -282,14 +283,19 @@ impl TrackedImage {
 
     pub fn use_as(&mut self, u: Use, aspect: vk::ImageAspectFlags, intent: ImageIntent) -> Option<ImgStep> {
         let (mut step, after) = intent.step(Some(self.state), u, aspect);
-        if let ImageIntent::ColorAttachment { first, count } = intent {
-            let layers = (first, first + count);
-            if self.state.last == Some(Use::Color) {
+        if let ImageIntent::ColorAttachment { level, first, count, general } = intent {
+            let key = level << 14;
+            let layers = (key | first, key | (first + count));
+            // A step that changes the layout orders every subresource of the image (its range is the whole image), and a pass whose image is
+            // also sampled on other cells (`general`) is ordered after the passes that wrote the cells it samples, which the attachment cells
+            // do not name: neither is ever dropped for being on other cells, and the cells restart from this pass.
+            let ordering = general || step.is_some_and(|s| s.old != s.new);
+            if self.state.last == Some(Use::Color) && !ordering {
                 // An unbounded declaration covers the whole image. With exact
                 // ranges, order just the conflicting attachment subresources.
                 if self.color_layers.as_mut().is_none_or(|prior| prior.add(layers)) {
                     if let Some(s) = step.as_mut().filter(|s| s.old == s.new) {
-                        s.range = Subresources { mip: 0, levels: 1, layer: first, layers: count };
+                        s.range = Subresources { mip: level, levels: 1, layer: first, layers: count };
                     }
                 } else {
                     step = None;
@@ -334,12 +340,18 @@ pub enum ImageIntent {
     Preserve,
     Initialize(Initialize),
     AttachmentClear,
-    ColorAttachment { first: u32, count: u32 },
+    /// The attachment's one level, first layer and layer count (`ImageUse::color_level`). `general`: the draw also samples (or stores to) other
+    /// cells of the image, so the image is held in GENERAL, the layout both uses may name (`ImageUse::shared`, `draw::Group::shared`).
+    ColorAttachment { level: u32, first: u32, count: u32, general: bool },
 }
 
 impl ImageIntent {
     pub fn step(self, state: Option<ImgState>, u: Use, aspect: vk::ImageAspectFlags) -> (Option<ImgStep>, ImgState) {
-        let (step, after) = image_step(state, u, aspect);
+        let layout = match self {
+            Self::ColorAttachment { general: true, .. } => vk::ImageLayout::GENERAL,
+            _ => layout_of(u, aspect),
+        };
+        let (step, after) = image_step_in(state, u, layout);
         // A new render instance clearing an attachment must be ordered after earlier writes
         // even when the attachment stays in the same layout.
         let step = step.or_else(|| match (self, state) {
@@ -373,7 +385,13 @@ pub struct ImgStep {
 
 /// The step an image takes for use `u`, and its state after it.
 pub fn image_step(state: Option<ImgState>, u: Use, aspect: vk::ImageAspectFlags) -> (Option<ImgStep>, ImgState) {
-    let new = layout_of(u, aspect);
+    image_step_in(state, u, layout_of(u, aspect))
+}
+
+/// [`image_step`] into `new`, the layout the use is made in (`layout_of(u)`, or GENERAL for a colour attachment that shares its image with a
+/// sampled or stored use: Vulkan, Image Layouts, "GENERAL supports all types of device access", and VUID-VkRenderingAttachmentInfo-imageView-06135
+/// lists only the layouts an attachment cannot be in).
+fn image_step_in(state: Option<ImgState>, u: Use, new: vk::ImageLayout) -> (Option<ImgStep>, ImgState) {
     let st = state.unwrap_or(ImgState { layout: vk::ImageLayout::UNDEFINED, last: None });
     let after = ImgState { layout: new, last: Some(u) };
     let after_write = st.last.is_some_and(writes);
@@ -2099,7 +2117,7 @@ mod tests {
         use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
         const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
         let mut image = TrackedImage::new(ImgState { layout: L::UNDEFINED, last: None });
-        let attachment = |first, count| ImageIntent::ColorAttachment { first, count };
+        let attachment = |first, count| ImageIntent::ColorAttachment { level: 0, first, count, general: false };
         let first = image.use_as(Use::Color, C, attachment(4, 2)).unwrap();
         assert_eq!((first.old, first.range, first.after_write), (L::UNDEFINED, Subresources::WHOLE, false));
         assert!(image.use_as(Use::Color, C, attachment(0, 2)).is_none(), "disjoint pass");
@@ -2133,6 +2151,66 @@ mod tests {
         }
         image.use_as(Use::Read, C, ImageIntent::Preserve).unwrap();
         assert!(image.use_as(Use::Read, C, ImageIntent::Preserve).is_none());
+    }
+
+    /// covcb2t2m2f R6: a colour pass whose image the draw also samples on other cells holds the image in GENERAL, and is never ordered away for
+    /// being on other cells: the pass before wrote the cells it samples. Plain passes around it keep their steps as before.
+    #[test]
+    fn covcb2t2m2f_shared_step_never_dropped() {
+        use vk::ImageLayout as L;
+        const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+        let mut image = TrackedImage::new(ImgState { layout: L::UNDEFINED, last: None });
+        let at = |level, general| ImageIntent::ColorAttachment { level, first: 0, count: 1, general };
+        let first = image.use_as(Use::Color, C, at(0, false)).unwrap();
+        assert_eq!((first.old, first.new), (L::UNDEFINED, L::COLOR_ATTACHMENT_OPTIMAL));
+        // Level 1 rendered from level 0, level 2 from level 1: a downsample chain.
+        let s1 = image.use_as(Use::Color, C, at(1, true)).expect("level 0 was written by the pass before: its write is made visible");
+        assert_eq!((s1.old, s1.new, s1.after_write, s1.range), (L::COLOR_ATTACHMENT_OPTIMAL, L::GENERAL, true, Subresources::WHOLE));
+        let s2 = image.use_as(Use::Color, C, at(2, true)).expect("level 1 was written by the pass before");
+        assert_eq!((s2.old, s2.new, s2.after_write), (L::GENERAL, L::GENERAL, true));
+        // A plain pass on level 3 follows: the layout changes back, so its step stays though its cells are new.
+        let s3 = image.use_as(Use::Color, C, at(3, false)).expect("GENERAL to the attachment layout");
+        assert_eq!((s3.old, s3.new, s3.after_write), (L::GENERAL, L::COLOR_ATTACHMENT_OPTIMAL, true));
+        // And plain passes on disjoint cells need none, as before.
+        assert!(image.use_as(Use::Color, C, at(4, false)).is_none());
+        assert!(image.use_as(Use::Color, C, at(5, false)).is_none());
+        // The barrier's masks cover the fragment read and the attachment write: the all-commands dependency.
+        let barrier = image_barrier(vk::Image::null(), C, s2);
+        assert_eq!((barrier.old_layout, barrier.new_layout), (L::GENERAL, L::GENERAL));
+        assert_eq!(barrier.dst_access_mask, vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+        assert_eq!(barrier.src_access_mask, vk::AccessFlags2::MEMORY_WRITE);
+        // A read of the image after the shared pass moves it from GENERAL, after the write.
+        let read = image.use_as(Use::Color, C, at(6, true)).unwrap();
+        assert_eq!((read.old, read.new), (L::COLOR_ATTACHMENT_OPTIMAL, L::GENERAL));
+        let r = image.use_as(Use::Read, C, ImageIntent::Preserve).unwrap();
+        assert_eq!((r.old, r.new, r.after_write), (L::GENERAL, L::SHADER_READ_ONLY_OPTIMAL, true));
+        // Must change nothing: no shared flag, no change: a plain pass over a fresh image.
+        let mut plain = TrackedImage::new(ImgState { layout: L::UNDEFINED, last: None });
+        plain.use_as(Use::Color, C, at(0, false)).unwrap();
+        assert!(plain.use_as(Use::Color, C, at(1, false)).is_none());
+        // A non-colour intent never takes the shared layout.
+        let (step, after) = ImageIntent::Preserve.step(None, Use::Read, C);
+        assert_eq!((step.unwrap().new, after.layout), (L::SHADER_READ_ONLY_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL));
+    }
+
+    /// covcb2t2m R6/R7: the attachments of two levels of one chain are disjoint subresources (no step between them); a second pass over the
+    /// same (level, layer) is ordered, and its step names that level.
+    #[test]
+    fn covcb2t2m_barrier_levels_disjoint() {
+        use vk::ImageLayout as L;
+        const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+        let mut image = TrackedImage::new(ImgState { layout: L::UNDEFINED, last: None });
+        let at = |level, first, count| ImageIntent::ColorAttachment { level, first, count, general: false };
+        image.use_as(Use::Color, C, at(0, 0, 1)).unwrap();
+        assert!(image.use_as(Use::Color, C, at(1, 0, 1)).is_none(), "level 1 layer 0 is no part of level 0 layer 0");
+        assert!(image.use_as(Use::Color, C, at(2, 0, 1)).is_none(), "level 2 layer 0 is no part of the other two");
+        let step = image.use_as(Use::Color, C, at(1, 0, 1)).expect("a prior pass stored level 1");
+        assert_eq!(step.range, Subresources { mip: 1, levels: 1, layer: 0, layers: 1 });
+        let step = image.use_as(Use::Color, C, at(0, 0, 1)).expect("a prior pass stored level 0");
+        assert_eq!(step.range, Subresources { mip: 0, levels: 1, layer: 0, layers: 1 });
+        // A level 0 pass of a layer past the first never meets a level 1 pass of the layer index it shares the number with.
+        assert!(image.use_as(Use::Color, C, at(0, 1, 1)).is_none());
+        assert!(image.use_as(Use::Color, C, at(1, 1, 1)).is_none());
     }
 
     #[test]

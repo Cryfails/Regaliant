@@ -11,6 +11,11 @@
 //!   the top byte 0 (`depth_formats::f32_to_unorm`, the CPU reference, step for step: Vulkan, Fundamentals, "Fixed-Point Data Conversions").
 //! - [`MODE_D24_TO_F32`] writes the float of the 24-bit unorm in the low bits of a word, `c / (2^24 - 1)` correctly rounded
 //!   (`depth_formats::unorm_to_f32`, step for step).
+//! - [`MODE_U16_TO_F32`] (covdbz5) writes the float of each 16-bit word (two to a source dword, the low one first), `c / (2^16 - 1)`: output dword `o` from
+//!   source halfword `o`. [`MODE_F32_TO_U16`] packs two floats (source dwords `2o` and `2o + 1`) into the two 16-bit words of output dword `o` by
+//!   `f32_to_unorm(f, 16)`; `aux` is the float count, and a second float past it is not loaded and its half is 0.
+//! - [`MODE_U16_TO_D24`] writes the 24-bit unorm nearest to each 16-bit word and [`MODE_D24_TO_U16`] packs two 24-bit words into two 16-bit words,
+//!   both by `depth_formats::rescale` (integer arithmetic, `(2 c nt + nf) / (2 nf)`).
 //!
 //! Push constants: {src (low, high): byte 0 of the source, dst (low, high): byte 0 of the output, count: output dwords, mode, aux, unused}.
 //! A dispatch of `groups_x` of at most 65535 groups of [`LOCAL_SIZE`], then `groups_y` rows of [`ROW`] dwords (as `detile_native`).
@@ -25,6 +30,10 @@ pub const ROW: u32 = 65535 * 64;
 pub const MODE_HTILE_RATE: u32 = 0;
 pub const MODE_F32_TO_D24: u32 = 1;
 pub const MODE_D24_TO_F32: u32 = 2;
+pub const MODE_U16_TO_F32: u32 = 3;
+pub const MODE_F32_TO_U16: u32 = 4;
+pub const MODE_U16_TO_D24: u32 = 5;
+pub const MODE_D24_TO_U16: u32 = 6;
 
 /// The module of the kernel.
 pub fn word_map() -> Vec<u32> {
@@ -88,6 +97,11 @@ fn build() -> Result<Vec<u32>, rspirv::dr::Error> {
     let k2_64 = u64c(&mut b, 2);
     let k4_64 = u64c(&mut b, 4);
     let k_n64 = u64c(&mut b, 0xFF_FFFF);
+    let k_n16_64 = u64c(&mut b, 0xFFFF);
+    let k_2n16_64 = u64c(&mut b, 0x1_FFFE);
+    let k_2n24_64 = u64c(&mut b, 0x1FF_FFFE);
+    let k_2p24_64 = u64c(&mut b, 1 << 24);
+    let k_ffff = b.constant_bit32(u32t, 0xFFFF);
     let k1_64 = u64c(&mut b, 1);
     let k0_64 = u64c(&mut b, 0);
     let k_ffffffff_64 = u64c(&mut b, 0xFFFF_FFFF);
@@ -156,90 +170,144 @@ fn build() -> Result<Vec<u32>, rspirv::dr::Error> {
         b.store(out, packed, None, [])?;
     }
     b.branch(l_join)?;
-    // Modes 1 and 2: one dword each way.
+    // Modes 1 to 6: depth words. Every value is computed straight line from the loaded dwords and the mode picks one.
     b.begin_block(Some(l_depth))?;
     {
-        let w = load_at(&mut b, o)?;
-        // Mode 1: `f32_to_unorm(f, 24)`.
-        let fl = b.bitcast(f32t, None, w)?;
-        let pos = b.f_ord_greater_than(bool_, None, fl, f_zero)?;
-        let big = b.f_ord_greater_than_equal(bool_, None, fl, f_one)?;
-        let sh23 = b.shift_right_logical(u32t, None, w, k[23])?;
-        let e = b.bitwise_and(u32t, None, sh23, k_ff)?;
-        let mant = b.bitwise_and(u32t, None, w, k_m23)?;
-        let m32 = b.bitwise_or(u32t, None, mant, k_hidden)?;
-        let m = b.u_convert(u64t, None, m32)?;
-        let s = b.i_sub(u32t, None, k_150, e)?;
-        let p = b.i_mul(u64t, None, m, k_n64)?;
-        let s_m1 = b.i_sub(u32t, None, s, k_1)?;
-        let s_m1_64 = b.u_convert(u64t, None, s_m1)?;
-        let half = b.shift_left_logical(u64t, None, k1_64, s_m1_64)?;
-        let sum = b.i_add(u64t, None, p, half)?;
-        let s64 = b.u_convert(u64t, None, s)?;
-        let r = b.shift_right_logical(u64t, None, sum, s64)?;
-        let r32 = b.u_convert(u32t, None, r)?;
-        let e0 = b.i_equal(bool_, None, e, k[0])?;
-        let tiny = b.u_greater_than(bool_, None, s, k_62)?;
-        let zero_case = b.logical_or(bool_, None, e0, tiny)?;
-        let mid = b.select(u32t, None, zero_case, k[0], r32)?;
-        let v_big = b.select(u32t, None, big, k_n24, mid)?;
-        let to_d24 = b.select(u32t, None, pos, v_big, k[0])?;
-        // Mode 2: `unorm_to_f32(w, 24)`.
-        let c = b.bitwise_and(u32t, None, w, k_n24)?;
-        let c_zero = b.i_equal(bool_, None, c, k[0])?;
-        let msb_c = b.ext_inst(u32t, None, glsl, G::FindUMsb as u32, [Operand::IdRef(c)])?;
-        let kk = b.i_sub(u32t, None, k_63, msb_c)?;
-        let c64 = b.u_convert(u64t, None, c)?;
-        let kk64 = b.u_convert(u64t, None, kk)?;
-        let num = b.shift_left_logical(u64t, None, c64, kk64)?;
-        let q = b.u_div(u64t, None, num, k_n64)?;
-        let rr = b.u_mod(u64t, None, num, k_n64)?;
-        let q_hi64 = b.shift_right_logical(u64t, None, q, k32_64)?;
-        let q_hi = b.u_convert(u32t, None, q_hi64)?;
-        let q_lo64 = b.bitwise_and(u64t, None, q, k_ffffffff_64)?;
-        let q_lo = b.u_convert(u32t, None, q_lo64)?;
-        let hi_nz = b.i_not_equal(bool_, None, q_hi, k[0])?;
-        let msb_hi = b.ext_inst(u32t, None, glsl, G::FindUMsb as u32, [Operand::IdRef(q_hi)])?;
-        let msb_hi = b.i_add(u32t, None, msb_hi, k[32])?;
-        let msb_lo = b.ext_inst(u32t, None, glsl, G::FindUMsb as u32, [Operand::IdRef(q_lo)])?;
-        let msb_q = b.select(u32t, None, hi_nz, msb_hi, msb_lo)?;
-        let len = b.i_add(u32t, None, msb_q, k_1)?;
-        let shift = b.i_sub(u32t, None, len, k[24])?;
-        let shift64 = b.u_convert(u64t, None, shift)?;
-        let mut mm = b.shift_right_logical(u64t, None, q, shift64)?;
-        let one_sh = b.shift_left_logical(u64t, None, k1_64, shift64)?;
-        let mask = b.i_sub(u64t, None, one_sh, k1_64)?;
-        let rem = b.bitwise_and(u64t, None, q, mask)?;
-        let sh_m1 = b.i_sub(u32t, None, shift, k_1)?;
-        let sh_m1_64 = b.u_convert(u64t, None, sh_m1)?;
-        let half2 = b.shift_left_logical(u64t, None, k1_64, sh_m1_64)?;
-        let gt = b.u_greater_than(bool_, None, rem, half2)?;
-        let eq = b.i_equal(bool_, None, rem, half2)?;
-        let r_nz = b.i_not_equal(bool_, None, rr, k0_64)?;
-        let m_odd64 = b.bitwise_and(u64t, None, mm, k1_64)?;
-        let m_odd = b.i_equal(bool_, None, m_odd64, k1_64)?;
-        let tie_up = b.logical_or(bool_, None, r_nz, m_odd)?;
-        let eq_up = b.logical_and(bool_, None, eq, tie_up)?;
-        let up = b.logical_or(bool_, None, gt, eq_up)?;
-        let inc = b.select(u64t, None, up, k1_64, k0_64)?;
-        mm = b.i_add(u64t, None, mm, inc)?;
-        let k24_64 = u64c(&mut b, 1 << 24);
-        let carry = b.i_equal(bool_, None, mm, k24_64)?;
-        let mm_half = b.shift_right_logical(u64t, None, mm, k1_64)?;
-        let mm = b.select(u64t, None, carry, mm_half, mm)?;
-        let shift_c = b.i_add(u32t, None, shift, k_1)?;
-        let shift = b.select(u32t, None, carry, shift_c, shift)?;
-        // exp2 = 23 + shift - k, the biased exponent exp2 + 127.
-        let t = b.i_add(u32t, None, shift, k[23])?;
-        let t = b.i_add(u32t, None, t, k_127)?;
-        let biased = b.i_sub(u32t, None, t, kk)?;
-        let e_bits = b.shift_left_logical(u32t, None, biased, k[23])?;
-        let mm32 = b.u_convert(u32t, None, mm)?;
-        let frac = b.bitwise_and(u32t, None, mm32, k_m23)?;
-        let f_bits = b.bitwise_or(u32t, None, e_bits, frac)?;
-        let to_f32 = b.select(u32t, None, c_zero, k[0], f_bits)?;
-        let is1 = b.i_equal(bool_, None, mode, k_1)?;
-        let v = b.select(u32t, None, is1, to_d24, to_f32)?;
+        let is = |b: &mut Builder, m: u32| b.i_equal(bool_, None, mode, k[m as usize]);
+        let (is1, is2, is3, is4, is5) = (is(&mut b, 1)?, is(&mut b, 2)?, is(&mut b, 3)?, is(&mut b, 4)?, is(&mut b, 5)?);
+        let is6 = is(&mut b, 6)?;
+        let is_pair = b.logical_or(bool_, None, is4, is6)?;
+        let is_half = b.logical_or(bool_, None, is3, is5)?;
+        // Which source dwords: a dword a word (1, 2), the dword of a pair of 16-bit words (3, 5: dword o / 2), or two dwords (4, 6: 2o and 2o + 1,
+        // the second only when it is inside `aux` texels, so no load is past the source).
+        let o2 = b.shift_left_logical(u32t, None, o, k_1)?;
+        let o2p1 = b.i_add(u32t, None, o2, k_1)?;
+        let oh = b.shift_right_logical(u32t, None, o, k_1)?;
+        let idx_half = b.select(u32t, None, is_half, oh, o)?;
+        let idx0 = b.select(u32t, None, is_pair, o2, idx_half)?;
+        let second_in = b.u_less_than(bool_, None, o2p1, aux)?;
+        let second = b.logical_and(bool_, None, is_pair, second_in)?;
+        let idx1 = b.select(u32t, None, second, o2p1, idx0)?;
+        let w = load_at(&mut b, idx0)?;
+        let w1 = load_at(&mut b, idx1)?;
+        // The 16-bit word `o & 1` of the dword (modes 3 and 5).
+        let odd = b.bitwise_and(u32t, None, o, k_1)?;
+        let sh16 = b.shift_left_logical(u32t, None, odd, k[4])?;
+        let half_sh = b.shift_right_logical(u32t, None, w, sh16)?;
+        let c16 = b.bitwise_and(u32t, None, half_sh, k_ffff)?;
+        // `f32_to_unorm(f, bits)` of the float bits `w`, for the unorm maximum `n32` (u32) and `n64` (u64).
+        let to_unorm = |b: &mut Builder, w: Word, n32: Word, n64: Word| -> Result<Word, rspirv::dr::Error> {
+            let fl = b.bitcast(f32t, None, w)?;
+            let pos = b.f_ord_greater_than(bool_, None, fl, f_zero)?;
+            let big = b.f_ord_greater_than_equal(bool_, None, fl, f_one)?;
+            let sh23 = b.shift_right_logical(u32t, None, w, k[23])?;
+            let e = b.bitwise_and(u32t, None, sh23, k_ff)?;
+            let mant = b.bitwise_and(u32t, None, w, k_m23)?;
+            let m32 = b.bitwise_or(u32t, None, mant, k_hidden)?;
+            let m = b.u_convert(u64t, None, m32)?;
+            let s = b.i_sub(u32t, None, k_150, e)?;
+            let p = b.i_mul(u64t, None, m, n64)?;
+            let s_m1 = b.i_sub(u32t, None, s, k_1)?;
+            let s_m1_64 = b.u_convert(u64t, None, s_m1)?;
+            let half = b.shift_left_logical(u64t, None, k1_64, s_m1_64)?;
+            let sum = b.i_add(u64t, None, p, half)?;
+            let s64 = b.u_convert(u64t, None, s)?;
+            let r = b.shift_right_logical(u64t, None, sum, s64)?;
+            let r32 = b.u_convert(u32t, None, r)?;
+            let e0 = b.i_equal(bool_, None, e, k[0])?;
+            let tiny = b.u_greater_than(bool_, None, s, k_62)?;
+            let zero_case = b.logical_or(bool_, None, e0, tiny)?;
+            let mid = b.select(u32t, None, zero_case, k[0], r32)?;
+            let v_big = b.select(u32t, None, big, n32, mid)?;
+            b.select(u32t, None, pos, v_big, k[0])
+        };
+        // `unorm_to_f32(c, bits)`: the float bits of `c / n`, `n64` the unorm maximum as a u64.
+        let to_float = |b: &mut Builder, c: Word, n64: Word| -> Result<Word, rspirv::dr::Error> {
+            let c_zero = b.i_equal(bool_, None, c, k[0])?;
+            let msb_c = b.ext_inst(u32t, None, glsl, G::FindUMsb as u32, [Operand::IdRef(c)])?;
+            let kk = b.i_sub(u32t, None, k_63, msb_c)?;
+            let c64 = b.u_convert(u64t, None, c)?;
+            let kk64 = b.u_convert(u64t, None, kk)?;
+            let num = b.shift_left_logical(u64t, None, c64, kk64)?;
+            let q = b.u_div(u64t, None, num, n64)?;
+            let rr = b.u_mod(u64t, None, num, n64)?;
+            let q_hi64 = b.shift_right_logical(u64t, None, q, k32_64)?;
+            let q_hi = b.u_convert(u32t, None, q_hi64)?;
+            let q_lo64 = b.bitwise_and(u64t, None, q, k_ffffffff_64)?;
+            let q_lo = b.u_convert(u32t, None, q_lo64)?;
+            let hi_nz = b.i_not_equal(bool_, None, q_hi, k[0])?;
+            let msb_hi = b.ext_inst(u32t, None, glsl, G::FindUMsb as u32, [Operand::IdRef(q_hi)])?;
+            let msb_hi = b.i_add(u32t, None, msb_hi, k[32])?;
+            let msb_lo = b.ext_inst(u32t, None, glsl, G::FindUMsb as u32, [Operand::IdRef(q_lo)])?;
+            let msb_q = b.select(u32t, None, hi_nz, msb_hi, msb_lo)?;
+            let len = b.i_add(u32t, None, msb_q, k_1)?;
+            let shift = b.i_sub(u32t, None, len, k[24])?;
+            let shift64 = b.u_convert(u64t, None, shift)?;
+            let mut mm = b.shift_right_logical(u64t, None, q, shift64)?;
+            let one_sh = b.shift_left_logical(u64t, None, k1_64, shift64)?;
+            let mask = b.i_sub(u64t, None, one_sh, k1_64)?;
+            let rem = b.bitwise_and(u64t, None, q, mask)?;
+            let sh_m1 = b.i_sub(u32t, None, shift, k_1)?;
+            let sh_m1_64 = b.u_convert(u64t, None, sh_m1)?;
+            let half2 = b.shift_left_logical(u64t, None, k1_64, sh_m1_64)?;
+            let gt = b.u_greater_than(bool_, None, rem, half2)?;
+            let eq = b.i_equal(bool_, None, rem, half2)?;
+            let r_nz = b.i_not_equal(bool_, None, rr, k0_64)?;
+            let m_odd64 = b.bitwise_and(u64t, None, mm, k1_64)?;
+            let m_odd = b.i_equal(bool_, None, m_odd64, k1_64)?;
+            let tie_up = b.logical_or(bool_, None, r_nz, m_odd)?;
+            let eq_up = b.logical_and(bool_, None, eq, tie_up)?;
+            let up = b.logical_or(bool_, None, gt, eq_up)?;
+            let inc = b.select(u64t, None, up, k1_64, k0_64)?;
+            mm = b.i_add(u64t, None, mm, inc)?;
+            let carry = b.i_equal(bool_, None, mm, k_2p24_64)?;
+            let mm_half = b.shift_right_logical(u64t, None, mm, k1_64)?;
+            let mm = b.select(u64t, None, carry, mm_half, mm)?;
+            let shift_c = b.i_add(u32t, None, shift, k_1)?;
+            let shift = b.select(u32t, None, carry, shift_c, shift)?;
+            // exp2 = 23 + shift - k, the biased exponent exp2 + 127.
+            let t = b.i_add(u32t, None, shift, k[23])?;
+            let t = b.i_add(u32t, None, t, k_127)?;
+            let biased = b.i_sub(u32t, None, t, kk)?;
+            let e_bits = b.shift_left_logical(u32t, None, biased, k[23])?;
+            let mm32 = b.u_convert(u32t, None, mm)?;
+            let frac = b.bitwise_and(u32t, None, mm32, k_m23)?;
+            let f_bits = b.bitwise_or(u32t, None, e_bits, frac)?;
+            b.select(u32t, None, c_zero, k[0], f_bits)
+        };
+        // `rescale(c, from, to)`: (2 c nt + nf) / (2 nf), the unorm maxima as u64 (`nf`, `nt`) and twice `nf` (`nf2`).
+        let rescale = |b: &mut Builder, c: Word, nf: Word, nf2: Word, nt: Word| -> Result<Word, rspirv::dr::Error> {
+            let c64 = b.u_convert(u64t, None, c)?;
+            let p = b.i_mul(u64t, None, c64, nt)?;
+            let p2 = b.shift_left_logical(u64t, None, p, k1_64)?;
+            let sum = b.i_add(u64t, None, p2, nf)?;
+            let q = b.u_div(u64t, None, sum, nf2)?;
+            b.u_convert(u32t, None, q)
+        };
+        let c24 = b.bitwise_and(u32t, None, w, k_n24)?;
+        let c24b = b.bitwise_and(u32t, None, w1, k_n24)?;
+        // Mode 1: float to the 24-bit word. Mode 2: the 24-bit word to the float. Mode 3: a 16-bit word to the float.
+        let m1 = to_unorm(&mut b, w, k_n24, k_n64)?;
+        let m2 = to_float(&mut b, c24, k_n64)?;
+        let m3 = to_float(&mut b, c16, k_n16_64)?;
+        // Mode 4: two floats to two 16-bit words (the second 0 past `aux`).
+        let lo4 = to_unorm(&mut b, w, k_ffff, k_n16_64)?;
+        let hi4 = to_unorm(&mut b, w1, k_ffff, k_n16_64)?;
+        let hi4 = b.select(u32t, None, second, hi4, k[0])?;
+        let hi4s = b.shift_left_logical(u32t, None, hi4, k[16])?;
+        let m4 = b.bitwise_or(u32t, None, lo4, hi4s)?;
+        // Mode 5: a 16-bit word to the 24-bit word. Mode 6: two 24-bit words to two 16-bit words.
+        let m5 = rescale(&mut b, c16, k_n16_64, k_2n16_64, k_n64)?;
+        let lo6 = rescale(&mut b, c24, k_n64, k_2n24_64, k_n16_64)?;
+        let hi6 = rescale(&mut b, c24b, k_n64, k_2n24_64, k_n16_64)?;
+        let hi6 = b.select(u32t, None, second, hi6, k[0])?;
+        let hi6s = b.shift_left_logical(u32t, None, hi6, k[16])?;
+        let m6 = b.bitwise_or(u32t, None, lo6, hi6s)?;
+        let v = b.select(u32t, None, is5, m5, m6)?;
+        let v = b.select(u32t, None, is4, m4, v)?;
+        let v = b.select(u32t, None, is3, m3, v)?;
+        let v = b.select(u32t, None, is2, m2, v)?;
+        let v = b.select(u32t, None, is1, m1, v)?;
         b.store(out, v, None, [])?;
     }
     b.branch(l_join)?;

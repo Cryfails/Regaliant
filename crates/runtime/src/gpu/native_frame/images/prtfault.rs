@@ -1,4 +1,4 @@
-//! covdbz4, rows COVDBZ-0005, 0007, 0016, 0018: what a depth or stencil plane marked PARTIALLY_RESIDENT does where a page is not resident.
+//! covdbz4 and covdbz5, rows COVDBZ-0005, 0007, 0016, 0018: what a depth or stencil plane marked PARTIALLY_RESIDENT does where a page is not resident.
 //!
 //! Sources. Mesa `gfx103.json` enum `DbPRTFaultBehavior` and PAL `gfx9_plus_merged_enum.h` name the four values of DB_Z_INFO and
 //! DB_STENCIL_INFO FAULT_BEHAVIOR (bits 10:9, with PARTIALLY_RESIDENT bit 12): 0 FAULT_ZERO, 1 FAULT_ONE, 2 FAULT_FAIL, 3 FAULT_PASS. No text gives
@@ -15,38 +15,69 @@
 //! in no piece. The pieces are disjoint, so every fragment is shaded once.
 //!
 //! ONE against the depth compare: z lies in [0, 1] after the viewport transform (Vulkan Controlling the Viewport), so `z <op> 1.0` is constant for ALWAYS,
-//! NEVER, GREATER (never) and LESS_OR_EQUAL (always); LESS, EQUAL, NOT_EQUAL and GREATER_OR_EQUAL depend on z and stay `target_prt_fault_one_compare`
-//! (the exact form is a fill of the non-resident tiles with the value, route C, not built). The stencil compare against 0xFF is constant (reference and
-//! compare mask are the draw's own words): Vulkan Fragment Operations, Stencil Test: the test passes when `reference & compareMask` compared with
-//! `stencil & compareMask` holds; both faces agreeing is the constant, faces that differ are `target_prt_fault_one_faces`.
+//! NEVER, GREATER (never) and LESS_OR_EQUAL (always) and those are cut as above. The stencil compare against 0xFF is constant when both faces agree
+//! (reference and compare mask are the draw's own words): Vulkan Fragment Operations, Stencil Test: the test passes when `reference & compareMask`
+//! compared with `stencil & compareMask` holds.
+//!
+//! Stencil faces that differ (covdbz5, `Effect::Faces`). The stencil compare against the stored 0xFF has a constant result per face (above), so two
+//! faces that differ need no memory: the piece over the plane's non-resident pixels has each face's compare op ALWAYS (the face passes) or NEVER (it
+//! fails), and the stencil write mask 0 (a write to a non-resident tile is dropped); the stencil ops of the face (its pass and fail ops) still run in
+//! the face's own state. Every route; the front and back faces are the draw's two stencil states (Vulkan Stencil Test: front and back compare ops).
+//!
+//! The depth compare that depends on z (LESS, EQUAL, NOT_EQUAL, GREATER_OR_EQUAL against the stored 1.0) has two forms, by the image's route:
+//! - The fault window (covdbz5, `Cut::fills`; an image whose memory holds every page: the dense route and a plain image). The pixels of the depth plane's
+//!   non-resident tiles hold 1.0 in the image's memory for the span of one rendering instance (opened by `vkCmdClearAttachments` over the rectangles,
+//!   which "executes as a drawing command, rather than a transfer command", and cleared back to the value a missing page holds on the dense route, zero,
+//!   before the instance ends, whoever ends it). The window supplies the value to the compare only. A write to a non-resident tile is dropped (best evidence
+//!   G391), and a page that held the one would take it, so the pixels that read one are a piece of their own that KEEPS the compare and has the depth
+//!   write off (`Piece::z_keep`; Vulkan Fragment Operations, Depth Attachment Writes: written only when depth writes are enabled). The window is therefore
+//!   never changed by a draw it serves, and a draw that writes the plane there without being cut closes it first (draw.rs).
+//! - The mirrored compare (`Cut::mirror`; a sparse image, which has no memory under a missing page and reads zero there, Vulkan Sparse Resources
+//!   `residencyNonResidentStrict`). The console tests `z <op> 1.0`. Vulkan allows a viewport whose minDepth is greater than its maxDepth (Controlling the
+//!   Viewport: `z_f = (maxDepth - minDepth) * z_clip + minDepth`), so with `minDepth' = 1 - minDepth` and `maxDepth' = 1 - maxDepth` the fragment depth is
+//!   `z' = 1 - z_f`, and `z_f <op> 1.0` is `z' <op'> 0.0` for the stored zero, with LESS and GREATER_OR_EQUAL mirrored (`z < 1` is `z' > 0`, `z >= 1` is
+//!   `z' <= 0`), EQUAL and NOT_EQUAL as they are (GREATER and LESS_OR_EQUAL are constant, above). Exact where the fragment depth is the rasterizer's alone: not with a
+//!   depth bias (its sign would flip), a depth bounds test (it tests the stored depth), a depth clamp range or a depth export by the pixel stage
+//!   (the exported depth is not transformed by the viewport): the draw states that (`Ask::mirror_ok`) and otherwise it is `target_prt_fault_one_compare`.
+//!
+//! Which blocks. A block of a plane is non-resident when its 64 KiB (or the layout's block) holds a non-resident byte span of the arena; a span that
+//! cuts a block (the guest maps and unmaps by smaller pages) is refined to pixels: the pixels of the block whose first byte lies in a span (the
+//! sample-0 byte of a multisampled pixel, best evidence G391: a partly mapped block faults per mapped page, the arena's span is the truth of residency),
+//! merged to runs and rectangles. A multisampled plane's block index comes from (x, y) only and its samples sit in the XOR inside the block (addrlib
+//! `ComputeSurfaceAddrFromCoordMacroTiled`, `detile/msaa.rs` rule 4), so every sample of a pixel is in one block and the scissor and the clears
+//! act on whole pixels. No cap on pieces: the rectangles' edges lie on block edges (or on a refined pixel edge), the cut is an occupancy grid
+//! (O(cells + covered cells)) and every draw issued beyond the first is counted (`prt_fault_extra_draws`, a count and not a refusal).
+//!
+//! Layers. A draw that exports no layer renders only the rendering's base layer (Vulkan Fragment Operations; `Targets::layered` is None): the draw
+//! asks that layer's rectangles alone (`layers` is then (base, 1)). A draw whose vertex stage exports the layer is one issue over every layer of the
+//! view, and a scissor is per viewport, never per layer: layers whose non-resident tiles differ stay `target_prt_fault_layers_differ`.
 //!
 //! Cost: nothing for a plane that is not asked (a bit test of two register words). For an asked plane one `non_resident_spans` query of its guest range
-//! and one pass over its blocks per draw; a draw is issued once per piece (at most [`MAX_PIECES`], else `target_prt_fault_rects_over_cap`).
+//! and one pass over its blocks per draw (pixels of cut blocks only); a draw is issued once per piece; the window is two clears per rendering instance
+//! (not per draw) and adds no draw.
 //!
-//! Not done by name: a multisampled depth plane (`target_prt_fault_msaa`), layers whose non-resident tiles differ (`target_prt_fault_layers_differ`),
-//! a span that cuts a block (`target_prt_fault_rects_unaligned`), a vertex stage that stores (the draw would store twice,
-//! `target_prt_fault_split_vertex_writes`, checked by the draw), and ONE on the compares above.
+//! Not done by name: layers whose non-resident tiles differ in a layer-exporting draw (`target_prt_fault_layers_differ`), a vertex stage that stores
+//! when the draw would be issued more than once (`target_prt_fault_split_vertex_writes`, checked by the draw), a window on a route that cannot hold the
+//! value (`target_prt_fault_one_compare`, `target_prt_fault_one_faces`), a window in an instance that holds the plane read only
+//! (`target_prt_fault_one_read_only`, `target_prt_fault_one_sampled`; draw.rs).
 
 use super::*;
 use crate::gpu::native_frame::detile::NativeLayout;
 
-pub const MAX_PIECES: usize = 64;
-
 pub mod name {
-    /// A multisampled depth or stencil plane with a non-resident tile and a fault behaviour that acts.
-    pub const MSAA: &str = "target_prt_fault_msaa";
-    /// A span of non-resident bytes that cuts a block (a block is wholly resident or wholly not).
-    pub const UNALIGNED: &str = "target_prt_fault_rects_unaligned";
-    /// More pieces than [`super::MAX_PIECES`].
-    pub const OVER_CAP: &str = "target_prt_fault_rects_over_cap";
-    /// A layered target whose layers do not have the same non-resident tiles.
+    /// A layout the rectangles cannot be taken from (no mip level, or an offset before the level).
+    pub const LAYOUT_UNMODELED: &str = "target_prt_fault_layout_unmodeled";
+    /// A layered target whose layers do not have the same non-resident tiles (a draw that exports the layer is one issue over every layer).
     pub const LAYERS_DIFFER: &str = "target_prt_fault_layers_differ";
-    /// FAULT_ONE on a depth compare that depends on z (LESS, EQUAL, NOT_EQUAL, GREATER_OR_EQUAL).
+    /// FAULT_ONE on a depth compare that depends on z (LESS, EQUAL, NOT_EQUAL, GREATER_OR_EQUAL) where neither of its two forms is open: the fault window
+    /// (an image whose memory holds every page, `Ask::fill_ok`) or the mirrored compare against the zero a missing page of a sparse image reads
+    /// (`Ask::mirror_ok`: the draw has no depth bias, no depth bounds test and no depth export).
     pub const ONE_COMPARE: &str = "target_prt_fault_one_compare";
-    /// FAULT_ONE on a stencil whose two faces get different results against 0xFF.
-    pub const ONE_FACES: &str = "target_prt_fault_one_faces";
-    /// FAULT_ONE where the pixels must be filled with the value, in a pass that holds that plane as a read-only attachment.
+    /// FAULT_ONE that needs the window, in an instance that holds the plane in a read-only layout without sampling it (a fill is a write).
     pub const ONE_READ_ONLY: &str = "target_prt_fault_one_read_only";
+    /// FAULT_ONE that needs the window, on a plane the instance samples: one memory serves the depth or stencil test (one) and the sampler (the console's
+    /// sampler reads 0 from a missing page), so the window would show the sampler the one.
+    pub const ONE_SAMPLED: &str = "target_prt_fault_one_sampled";
     /// The draw's vertex stage stores, so a draw issued once per piece would store more than once.
     pub const SPLIT_VERTEX_WRITES: &str = "target_prt_fault_split_vertex_writes";
 }
@@ -81,12 +112,6 @@ pub struct Px {
     pub y1: u32,
 }
 
-impl Px {
-    fn contains(self, x: u32, y: u32) -> bool {
-        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
-    }
-}
-
 /// What a draw's registers say about the fault of the planes it tests.
 #[derive(Clone, Copy, Debug)]
 pub struct Ask {
@@ -98,9 +123,12 @@ pub struct Ask {
     pub s: Option<Fault>,
     pub s_test: bool,
     pub s_faces: [(vk::CompareOp, u32, u32); 2],
-    /// The image can hold the value a missing page reads (the dense route: its memory is there for every page): FAULT_ONE on a compare that is not
-    /// constant is then given by filling the page's pixels with that value before the draw (`Fill`); without it that is a named stop.
+    /// The image's route can hold the value a missing page reads for the span of an instance (the fault window): FAULT_ONE on a compare that is not
+    /// constant is then the hardware's compare against that value (`Effect::One`); without it that is a named stop.
     pub fill_ok: bool,
+    /// The draw's state allows the mirrored compare (`EmitState::mirrored_depth`): no depth bias, no depth bounds test, no depth clamp range, and a pixel
+    /// stage that exports no depth. Used where the image is sparse (no window): a missing page of a sparse image reads zero.
+    pub mirror_ok: bool,
 }
 
 impl Ask {
@@ -110,28 +138,52 @@ impl Ask {
     }
 }
 
-/// One piece of a cut draw: its pixels and the planes whose test is forced to pass in it.
+/// One piece of a cut draw: its pixels, the planes whose test is forced to pass in it, the depth plane when it reads the one by its compare (`z_keep`: the
+/// compare is kept, as the window or the mirror gives it, and the depth write is off), and the stencil plane when it reads 0xFF and the faces differ
+/// (`s_faces`: the result of the front and the back face, each face's compare op becomes ALWAYS or NEVER and the stencil writes are off).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Piece {
     pub rect: Px,
     pub z_pass: bool,
     pub s_pass: bool,
+    pub z_keep: bool,
+    pub s_faces: Option<[bool; 2]>,
 }
 
-/// A rectangle of a plane that reads one (FAULT_ONE) where the compare is not constant: the draw fills it with the value first (a clear of the
-/// rectangle inside the pass, Vulkan `vkCmdClearAttachments`: it "executes as a drawing command, rather than a transfer command", so it is in order
-/// with the draws of the pass and needs no barrier). The depth plane's value is 1.0 and the stencil plane's 0xFF.
+/// A rectangle of a plane that reads one (FAULT_ONE) where the compare is not constant: the window holds the value there (a clear of the rectangle
+/// inside the instance, Vulkan `vkCmdClearAttachments`: it "executes as a drawing command, rather than a transfer command", so it is in order with the
+/// draws of the instance and needs no barrier). The depth plane's value is 1.0 and the stencil plane's 0xFF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fill {
     pub stencil: bool,
     pub rect: Px,
 }
 
-/// What a draw is cut into: its pieces, and the rectangles filled before each of its draws.
+/// What a draw is cut into: its pieces, and the rectangles the window holds for it. `mirror`: the depth plane's ONE is given by the mirrored compare
+/// (`EmitState::mirrored_depth`, an image with no window), not the window (`fills` is then empty). `acts` says per plane (depth, stencil) whether this
+/// draw's effect on the plane's non-resident tiles is one of FAIL, PASS or ONE, that is, whether the draw leaves them unwritten (a draw with the
+/// plane's test off and its writes on writes them: the window is closed before such a draw).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cut {
     pub pieces: Vec<Piece>,
     pub fills: Vec<Fill>,
+    pub mirror: bool,
+    pub acts: [bool; 2],
+}
+
+impl Cut {
+    /// The draws issued beyond the first (counted as `prt_fault_extra_draws`).
+    pub fn extra_draws(&self) -> u64 {
+        self.pieces.len().saturating_sub(1) as u64
+    }
+}
+
+/// The census of the draws issued beyond the first for a cut (a count, not a refusal).
+pub static EXTRA_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The census row of the fault cuts: ` prt_fault_extra_draws=n`.
+pub fn census_row() -> String {
+    format!(" prt_fault_extra_draws={}", EXTRA_DRAWS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -139,8 +191,11 @@ enum Effect {
     Nothing,
     Fail,
     Pass,
-    /// The plane reads one and the compare against it is not constant: the pixels are filled (`Fill`).
+    /// The depth plane reads one and the compare against it is not constant: the pieces keep the compare and the window holds the value (`Fill`), or
+    /// the compare is mirrored (`Cut::mirror`).
     One,
+    /// The stencil plane reads 0xFF and the two faces get different constant results: each face's compare op is ALWAYS or NEVER.
+    Faces([bool; 2]),
 }
 
 /// `z <op> 1.0` for every z in [0, 1]: Some(result) where it is constant.
@@ -176,7 +231,7 @@ impl Ask {
             (Some(Fault::One), true) => match z_one_constant(self.z_compare) {
                 Some(true) => Ok(Effect::Pass),
                 Some(false) => Ok(Effect::Fail),
-                None if self.fill_ok => Ok(Effect::One),
+                None if self.fill_ok || self.mirror_ok => Ok(Effect::One),
                 None => Err(name::ONE_COMPARE),
             },
         }
@@ -192,74 +247,151 @@ impl Ask {
                 match (s_one_result(fo, fr, fm), s_one_result(bo, br, bm)) {
                     (true, true) => Ok(Effect::Pass),
                     (false, false) => Ok(Effect::Fail),
-                    _ if self.fill_ok => Ok(Effect::One),
-                    _ => Err(name::ONE_FACES),
+                    (f, b) => Ok(Effect::Faces([f, b])),
                 }
             }
         }
     }
 }
 
-/// The pixel rectangles of level 0, layer `layer`, whose block holds no resident byte: `spans` are the non-resident byte ranges of the plane,
-/// `plane_base` its guest address (the layout's offsets are relative to it). A block that a span cuts is `target_prt_fault_rects_unaligned`. Blocks are
-/// merged into maximal rectangles (a run along the block row, then equal runs of the rows below). Cost: one overlap test per block.
-pub fn nonresident_rects(layout: &NativeLayout, plane_base: u64, layer: u32, spans: &[(u64, u64)]) -> Result<Vec<Px>, &'static str> {
-    if layout.msaa.is_some() {
-        return Err(name::MSAA);
+/// `spans` sorted and joined where they touch or overlap.
+fn joined(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = spans.iter().copied().filter(|s| s.0 < s.1).collect();
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(v.len());
+    for s in v {
+        match out.last_mut() {
+            Some(last) if s.0 <= last.1 => last.1 = last.1.max(s.1),
+            _ => out.push(s),
+        }
     }
-    let Some(m) = layout.mips.first() else { return Err(name::UNALIGNED) };
+    out
+}
+
+/// Whether byte `b` lies in a span of `spans` (joined, sorted): one binary search.
+fn in_spans(spans: &[(u64, u64)], b: u64) -> bool {
+    let i = spans.partition_point(|s| s.0 <= b);
+    i > 0 && spans[i - 1].1 > b
+}
+
+/// The bytes of `[start, end)` that `spans` (joined, sorted) cover.
+fn covered_bytes(spans: &[(u64, u64)], start: u64, end: u64) -> u64 {
+    let first = spans.partition_point(|s| s.1 <= start);
+    spans[first..].iter().take_while(|s| s.0 < end).map(|s| s.1.min(end) - s.0.max(start)).sum()
+}
+
+/// One band of pixel rows `[y0, y1)` and the x runs of its non-resident pixels.
+struct Band {
+    y0: u32,
+    y1: u32,
+    runs: Vec<(u32, u32)>,
+}
+
+/// What a block of a block row is: wholly resident, wholly not, or cut by a span.
+enum Cell {
+    Resident,
+    Gone,
+    Cut,
+}
+
+/// The pixel rectangles of level 0, layer `layer`, that are not resident: `spans` are the non-resident byte ranges of the plane, `plane_base` its guest
+/// address (the layout's offsets are relative to it). A block that no span touches is resident, one that a span covers whole is not, and one that a span
+/// cuts is refined to the pixels whose first byte (sample 0 of a multisampled pixel) lies in a span. Blocks and runs are merged into rectangles (a run
+/// along the block row, then equal runs of the rows below). A multisampled layout (`NativeLayout::msaa`) takes its addresses from `MsaaLayout::offset`
+/// (the block index from (x, y) only). Cost: one binary search per block, and per pixel of a cut block only.
+pub fn nonresident_rects(layout: &NativeLayout, plane_base: u64, layer: u32, spans: &[(u64, u64)]) -> Result<Vec<Px>, &'static str> {
+    let Some(m) = layout.mips.first() else { return Err(name::LAYOUT_UNMODELED) };
+    let spans = joined(spans);
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
     let (width, height) = (m.texel_w, m.texel_h);
     let elem = 1u64 << layout.elem_log2;
     let (bw, bh) = if layout.linear { (width, 1) } else if m.tail.is_some() { (width, height) } else { (layout.block_w, layout.block_h) };
     let block_bytes = if layout.linear { u64::from(width) * elem } else { 1u64 << layout.block_log2 };
     let mip_base = u64::from(layer) * layout.slice_size + m.offset;
+    // The byte offset of the pixel's sample 0 in the plane.
+    let at = |x: u32, y: u32| match layout.msaa.as_deref() {
+        Some(ms) => ms.offset(layer, x, y, 0),
+        None => layout.offset(0, layer, x, y),
+    };
     let mut out: Vec<Px> = Vec::new();
-    // The open rectangles of the block row above, by their x range: (x0, x1) -> index in `out`.
+    // The open rectangles of the band above, by their x range: (x0, x1) -> index in `out`.
     let mut above: Vec<((u32, u32), usize)> = Vec::new();
     let mut y0 = 0;
     while y0 < height {
         let y1 = height.min(y0 + bh);
-        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut cells: Vec<(u32, u32, Cell)> = Vec::new();
+        let mut any_cut = false;
         let mut x0 = 0;
         while x0 < width {
             let x1 = width.min(x0 + bw);
-            let at = layout.offset(0, layer, x0, y0);
-            let rel = at.checked_sub(mip_base).ok_or(name::UNALIGNED)?;
+            let rel = at(x0, y0).checked_sub(mip_base).ok_or(name::LAYOUT_UNMODELED)?;
             let start = plane_base + mip_base + if layout.linear { rel } else { rel & !(block_bytes - 1) };
-            let end = start + block_bytes;
-            let mut covered = 0u64;
-            for &(lo, hi) in spans {
-                let (a, b) = (lo.max(start), hi.min(end));
-                if a < b {
-                    covered += b - a;
-                }
-            }
-            if covered != 0 {
-                if covered != block_bytes {
-                    return Err(name::UNALIGNED);
-                }
-                match runs.last_mut() {
-                    Some(last) if last.1 == x0 => last.1 = x1,
-                    _ => runs.push((x0, x1)),
-                }
-            }
+            let covered = covered_bytes(&spans, start, start + block_bytes);
+            let cell = if covered == 0 {
+                Cell::Resident
+            } else if covered == block_bytes {
+                Cell::Gone
+            } else {
+                any_cut = true;
+                Cell::Cut
+            };
+            cells.push((x0, x1, cell));
             x0 = x1;
         }
-        let mut next = Vec::new();
-        for run in runs {
-            let i = match above.iter().find(|(k, _)| *k == run) {
-                Some(&(_, i)) if out[i].y1 == y0 => {
-                    out[i].y1 = y1;
-                    i
+        let mut bands: Vec<Band> = Vec::new();
+        if !any_cut {
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for (x0, x1, cell) in &cells {
+                if matches!(cell, Cell::Gone) {
+                    match runs.last_mut() {
+                        Some(last) if last.1 == *x0 => last.1 = *x1,
+                        _ => runs.push((*x0, *x1)),
+                    }
                 }
-                _ => {
-                    out.push(Px { x0: run.0, y0, x1: run.1, y1 });
-                    out.len() - 1
+            }
+            bands.push(Band { y0, y1, runs });
+        } else {
+            for y in y0..y1 {
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                let mut push = |a: u32, b: u32| match runs.last_mut() {
+                    Some(last) if last.1 == a => last.1 = b,
+                    _ => runs.push((a, b)),
+                };
+                for (x0, x1, cell) in &cells {
+                    match cell {
+                        Cell::Resident => {}
+                        Cell::Gone => push(*x0, *x1),
+                        Cell::Cut => {
+                            for x in *x0..*x1 {
+                                if in_spans(&spans, plane_base + at(x, y)) {
+                                    push(x, x + 1);
+                                }
+                            }
+                        }
+                    }
                 }
-            };
-            next.push((run, i));
+                bands.push(Band { y0: y, y1: y + 1, runs });
+            }
         }
-        above = next;
+        for band in bands {
+            let mut next = Vec::new();
+            for run in band.runs {
+                let i = match above.iter().find(|(k, _)| *k == run) {
+                    Some(&(_, i)) if out[i].y1 == band.y0 => {
+                        out[i].y1 = band.y1;
+                        i
+                    }
+                    _ => {
+                        out.push(Px { x0: run.0, y0: band.y0, x1: run.1, y1: band.y1 });
+                        out.len() - 1
+                    }
+                };
+                next.push((run, i));
+            }
+            above = next;
+        }
         y0 = y1;
     }
     out.sort();
@@ -268,8 +400,9 @@ pub fn nonresident_rects(layout: &NativeLayout, plane_base: u64, layer: u32, spa
 
 /// The pieces a draw over `width` x `height` pixels is cut into by the non-resident rectangles of its depth plane (`z_rects`) and stencil plane
 /// (`s_rects`) under `ask`, or None where no piece differs from the draw (no rectangle where a behaviour acts). A pixel where either plane's effect is
-/// FAIL is in no piece; where a plane's is PASS the piece forces that plane's test to pass. Adjacent cells of equal class are merged. At most
-/// [`MAX_PIECES`] pieces, else `target_prt_fault_rects_over_cap`. Cost: a grid of (rectangles x 2 + 1) squared cells.
+/// FAIL is in no piece; where a plane's is PASS the piece forces that plane's test to pass; where it is ONE the piece keeps the compare and turns the
+/// plane's writes off. Adjacent cells of equal class are merged. No cap. Cost: an occupancy grid of the distinct edges of the rectangles, marked once
+/// per rectangle (O(cells + covered cells)).
 pub fn pieces(width: u32, height: u32, ask: &Ask, z_rects: &[Px], s_rects: &[Px]) -> Result<Option<Cut>, &'static str> {
     let (ze, se) = (ask.z_effect()?, ask.s_effect()?);
     let z_rects: &[Px] = if ze == Effect::Nothing { &[] } else { z_rects };
@@ -289,40 +422,52 @@ pub fn pieces(width: u32, height: u32, ask: &Ask, z_rects: &[Px], s_rects: &[Px]
     }
     cut(&mut xs, width);
     cut(&mut ys, height);
-    // (drop, z_pass, s_pass) of the cell whose top-left pixel is (x, y).
-    let class = |x: u32, y: u32| -> (bool, bool, bool) {
-        let z = z_rects.iter().any(|r| r.contains(x, y));
-        let s = s_rects.iter().any(|r| r.contains(x, y));
+    // The cells are [xs[i], xs[i + 1]) x [ys[j], ys[j + 1]); each plane's rectangles mark the cells they cover once.
+    let (nx, ny) = (xs.len() - 1, ys.len() - 1);
+    let mark = |rects: &[Px]| -> Vec<bool> {
+        let mut grid = vec![false; nx * ny];
+        for r in rects {
+            let (i0, i1) = (xs.partition_point(|&e| e < r.x0), xs.partition_point(|&e| e < r.x1).min(nx));
+            let (j0, j1) = (ys.partition_point(|&e| e < r.y0), ys.partition_point(|&e| e < r.y1).min(ny));
+            for j in j0..j1 {
+                grid[j * nx + i0.min(i1)..j * nx + i1].fill(true);
+            }
+        }
+        grid
+    };
+    let (zg, sg) = (mark(z_rects), mark(s_rects));
+    // (drop, z_pass, s_pass, z_keep, s_faces) of cell (i, j).
+    let class = |i: usize, j: usize| -> (bool, bool, bool, bool, Option<[bool; 2]>) {
+        let (z, s) = (zg[j * nx + i], sg[j * nx + i]);
         let drop = (z && ze == Effect::Fail) || (s && se == Effect::Fail);
-        (drop, z && ze == Effect::Pass, s && se == Effect::Pass)
+        let faces = match se {
+            Effect::Faces(f) if s => Some(f),
+            _ => None,
+        };
+        (drop, z && ze == Effect::Pass, s && se == Effect::Pass, z && ze == Effect::One, faces)
     };
     let mut out: Vec<Piece> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
-    for yw in ys.windows(2) {
-        let (y0, y1) = (yw[0], yw[1]);
-        if y0 == y1 {
-            continue;
-        }
+    for j in 0..ny {
+        let (y0, y1) = (ys[j], ys[j + 1]);
         let mut row: Vec<Piece> = Vec::new();
-        for xw in xs.windows(2) {
-            let (x0, x1) = (xw[0], xw[1]);
-            if x0 == x1 {
-                continue;
-            }
-            let (drop, z_pass, s_pass) = class(x0, y0);
+        for i in 0..nx {
+            let (x0, x1) = (xs[i], xs[i + 1]);
+            let (drop, z_pass, s_pass, z_keep, s_faces) = class(i, j);
             if drop {
                 continue;
             }
             match row.last_mut() {
-                Some(last) if last.rect.x1 == x0 && last.z_pass == z_pass && last.s_pass == s_pass => last.rect.x1 = x1,
-                _ => row.push(Piece { rect: Px { x0, y0, x1, y1 }, z_pass, s_pass }),
+                Some(last) if last.rect.x1 == x0 && last.z_pass == z_pass && last.s_pass == s_pass && last.z_keep == z_keep && last.s_faces == s_faces => last.rect.x1 = x1,
+                _ => row.push(Piece { rect: Px { x0, y0, x1, y1 }, z_pass, s_pass, z_keep, s_faces }),
             }
         }
         let mut now = Vec::new();
         for p in row {
             let found = open.iter().copied().find(|&i| {
                 let q = out[i];
-                q.rect.y1 == y0 && q.rect.x0 == p.rect.x0 && q.rect.x1 == p.rect.x1 && q.z_pass == p.z_pass && q.s_pass == p.s_pass
+                q.rect.y1 == y0 && q.rect.x0 == p.rect.x0 && q.rect.x1 == p.rect.x1
+                    && (q.z_pass, q.s_pass, q.z_keep, q.s_faces) == (p.z_pass, p.s_pass, p.z_keep, p.s_faces)
             });
             match found {
                 Some(i) => {
@@ -337,16 +482,12 @@ pub fn pieces(width: u32, height: u32, ask: &Ask, z_rects: &[Px], s_rects: &[Px]
         }
         open = now;
     }
-    if out.len() > MAX_PIECES {
-        return Err(name::OVER_CAP);
-    }
-    let mut fills = Vec::new();
-    fills.extend(z_rects.iter().filter(|_| ze == Effect::One).map(|&rect| Fill { stencil: false, rect }));
-    fills.extend(s_rects.iter().filter(|_| se == Effect::One).map(|&rect| Fill { stencil: true, rect }));
-    if fills.len() > MAX_PIECES {
-        return Err(name::OVER_CAP);
-    }
-    Ok(Some(Cut { pieces: out, fills }))
+    // The compare is mirrored where the draw allows it (`mirror_ok`: no memory is written, no clear is recorded); the window holds the one for the draws
+    // that do not (a depth bias, a bounds test, a clamp range or a depth export), where the image's memory can (`fill_ok`).
+    let mirror = ze == Effect::One && ask.mirror_ok;
+    let fills: Vec<Fill> = z_rects.iter().filter(|_| ze == Effect::One && !mirror).map(|&rect| Fill { stencil: false, rect }).collect();
+    let acts = [ze != Effect::Nothing, se != Effect::Nothing];
+    Ok(Some(Cut { pieces: out, fills, mirror, acts }))
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -358,8 +499,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let Some(e) = self.active.surfaces.get(&base) else { return Ok(None) };
         let Some(dl) = e.depth_layout else { return Ok(None) };
-        // Only the dense route holds a page's value for every page (its memory is there); the sparse route's missing pages read zero and drop writes.
-        let ask = Ask { fill_ok: e.dense.is_some() && e.sparse.is_none(), ..*ask };
+        // The window holds the value in the image's memory for every non-resident page: the dense route and a plain image have that memory for every
+        // page. A sparse image has none under a missing page: its ONE is the mirrored compare (`Ask::mirror_ok`), else `target_prt_fault_one_compare`.
+        let ask = Ask { fill_ok: e.sparse.is_none(), ..*ask };
         pieces_of(dl, e.samples, arena, layers, &ask)
     }
 }
@@ -367,7 +509,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 /// The pieces of a draw into a depth surface laid out as `dl`: each asked plane asks the arena for the non-resident spans of its guest range (the
 /// image's route does not matter: the sparse record, the dense record and the plain image all leave the arena's mapping as the truth of what is
 /// resident), turns them into rectangles (`nonresident_rects`), and the rectangles of the planes are cut into pieces (`pieces`). Layers must agree
-/// on the rectangles (`target_prt_fault_layers_differ`).
+/// on the rectangles (`target_prt_fault_layers_differ`); a draw that exports no layer asks for one (the base).
 pub(super) fn pieces_of(dl: depth_layout::DepthLayout, samples: u32, arena: &dyn Arena, layers: (u32, u32), ask: &Ask) -> Result<Option<Cut>, &'static str> {
     let mut sets: [Vec<Px>; 2] = [Vec::new(), Vec::new()];
     for (slot, plane, p, on) in [(0, DsPlane::Depth, dl.depth, ask.z), (1, DsPlane::Stencil, dl.stencil, ask.s)] {
@@ -394,6 +536,6 @@ pub(super) fn pieces_of(dl: depth_layout::DepthLayout, samples: u32, arena: &dyn
     }
     let anchor = dl.anchor();
     let layout = anchor.raw_db_layout(if dl.depth.is_some() { DsPlane::Depth } else { DsPlane::Stencil }, samples > 1)?;
-    let m = layout.mips.first().ok_or(name::UNALIGNED)?;
+    let m = layout.mips.first().ok_or(name::LAYOUT_UNMODELED)?;
     pieces(m.texel_w, m.texel_h, ask, &sets[0], &sets[1])
 }

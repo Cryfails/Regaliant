@@ -2268,8 +2268,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut at = 0u64;
         for l in &mut layers {
             for (r, w) in &mut l.mips {
+                // (A held 16-bit depth has its held texels first, then the detiled guest texels: `depth_formats::guest_offset`.)
                 r.buffer_offset = at;
-                at += super::gpudetile::slot_bytes(w[7]);
+                at += depth_formats::extra_bytes(conv, r) + super::gpudetile::slot_bytes(w[7]);
             }
         }
         let (buffer, memory, addr) = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
@@ -2283,13 +2284,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             io.rec.buffer_use(l.src, Use::Read);
             let src = c.buffer_address(l.src.buffer).wrapping_add(l.src.offset).wrapping_sub(l.lo);
             for (r, w) in &l.mips {
-                jobs.push(super::gpudetile::Job { src, dst: addr + r.buffer_offset, words: *w });
+                jobs.push(super::gpudetile::Job { src, dst: addr + depth_formats::guest_offset(conv, r), words: *w });
                 regions.push(*r);
             }
             done.insert(l.layer);
         }
         super::gpudetile::record(io.rec.cmd(), &jobs)?;
-        // The detiled guest words of a held 24-bit depth become the held floats in place (`gpudetile::record` ends with its barrier).
+        // The detiled guest words of a held depth become the held texels (24-bit: in place; 16-bit: into the region's held part) (`gpudetile::record` ends with its barrier).
         super::super::gpuword::record(io.rec.cmd(), &depth_formats::word_jobs(conv, depth_formats::Way::ToHeld, addr, &regions))?;
         Ok(Some((buffer, regions)))
     }

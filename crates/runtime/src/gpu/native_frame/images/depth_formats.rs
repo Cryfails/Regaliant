@@ -16,19 +16,21 @@
 //! Held in another format (covdbz4, rows COVDBZ-0002): a guest depth the device does not offer is held in a format it does. The image
 //! is made, cleared, drawn to and read as a depth texture in the held format (`TargetSpec::format`, with `TargetSpec::conv`); its guest
 //! bytes are not its texels, so a guest transfer of its depth plane needs the conversion (the reference functions at the end, `convert`).
-//! The 24-bit unorm held as a float (`DepthConv::word_mapped`; guest word and held texel are both 4 bytes) is served: the arena's words are
-//! converted in the staging on the host (`convert_regions`, a creation's or refill's host route) or on the device (the word-map kernel,
-//! `gpuword`, over the detiled staging of memory the GPU wrote, `word_jobs`), and a guest sync copies the held floats to the staging and
-//! converts them to the guest's words there before the tile kernel scatters them. The 16-bit guest held as a float (2 bytes in the guest,
-//! 4 held) is the named stop `depth_held_conversion_unserved`, reported under the names a 24 bit guest has always had
-//! (`image_refill_depth_packing` on a refill or a creation, `image_guest_depth_unserved` on a guest sync); it is reached only by a device report
-//! that lacks D16_UNORM, which Vulkan makes mandatory (Formats, "Mandatory Format Support"). The word-map kernel has no hardware test here (the
-//! lane never boots); its CPU model is the reference conversion. The table (`held_with`), each row a fallback named in its `DepthConv`:
+//! The unorm guest held as another (`DepthConv::word_mapped`) is served: the arena's words are converted in the staging on the host
+//! (`convert_regions`, a creation's or refill's host route) or on the device (the word-map kernel, `gpuword`, over the detiled staging of memory
+//! the GPU wrote, `word_jobs`), and a guest sync copies the held texels to the staging and converts them to the guest's words there before the tile
+//! kernel scatters them. The 24-bit guest held as a float has a guest word and a held texel of 4 bytes each: the words convert in place. The 16-bit
+//! guest (covdbz5: 2 bytes in the guest, 4 held, as a float or as a 24-bit unorm) moves: a region's held texels and the guest's detiled texels are two
+//! parts of the staging (`held_bytes`, `guest_offset`, `extra_bytes`: the held part at the region's offset, the guest part after it), the kernel reads
+//! the one and writes the other. It is reached only by a device report that lacks D16_UNORM_S8_UINT (an optional format: Vulkan, Formats,
+//! "Mandatory Format Support" lists D16_UNORM, and one of D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT, so a device with neither D16_UNORM_S8_UINT nor
+//! D32_SFLOAT_S8_UINT has D24_UNORM_S8_UINT). The word-map kernel has no hardware test here (the lane never boots); its CPU model is the reference
+//! conversion. The table (`held_with`), each row a fallback named in its `DepthConv`:
 //!
 //! - `X8_D24_UNORM_PACK32` (Z_24): offered, `Exact`; else `D32_SFLOAT` (`Unorm24InF32`).
 //! - `D24_UNORM_S8_UINT` (Z_24 with stencil): offered, `Exact`; else `D32_SFLOAT_S8_UINT` (`Unorm24InF32`).
-//! - `D16_UNORM_S8_UINT` (Z_16 with stencil): offered, `Exact`; else `D32_SFLOAT_S8_UINT` (`Unorm16InF32`); never D24S8 (16 bits are not
-//!   a whole multiple of 24).
+//! - `D16_UNORM_S8_UINT` (Z_16 with stencil): offered, `Exact`; else `D32_SFLOAT_S8_UINT` (`Unorm16InF32`: c / (2^16 - 1) as a float); else
+//!   `D24_UNORM_S8_UINT` (`Unorm16InUnorm24`: the 24-bit unorm nearest to c / (2^16 - 1), `rescale`; it reads back as c, `rescale` the other way).
 //! - `S8_UINT` (stencil alone, DB_Z_INFO.FORMAT 0): offered as a depth-stencil attachment, `Exact`; else the first offered of
 //!   `D16_UNORM_S8_UINT`, `D24_UNORM_S8_UINT`, `D32_SFLOAT_S8_UINT` with its depth aspect unused (`StencilInCombined`, named
 //!   `stencil_only_in_combined`): the stencil aspect of every combined format copies as `S8_UINT` (Vulkan, Copies, Table 1).
@@ -42,7 +44,7 @@
 //! translated shader to imitate the unorm store).
 //!
 //! Cost: one match per depth target bind; format-property queries once per process; the conversions run per texel on a guest transfer of
-//! an image that is held `Unorm24InF32` or `Unorm16InF32` only (never on an `Exact` image).
+//! an image that is held as another conversion only (never on an `Exact` image): one pass over the staged words of a transfer.
 
 use super::*;
 
@@ -81,6 +83,8 @@ pub enum DepthConv {
     Unorm24InF32,
     /// A 16-bit unorm guest word held as a D32_SFLOAT depth (c / (2^16 - 1)).
     Unorm16InF32,
+    /// A 16-bit unorm guest word held as the 24-bit unorm of D24_UNORM_S8_UINT: the nearest 24-bit value (`rescale`), and back.
+    Unorm16InUnorm24,
 }
 
 impl DepthConv {
@@ -88,7 +92,26 @@ impl DepthConv {
     pub fn unorm_bits(self) -> Option<u32> {
         match self {
             DepthConv::Unorm24InF32 => Some(24),
-            DepthConv::Unorm16InF32 => Some(16),
+            DepthConv::Unorm16InF32 | DepthConv::Unorm16InUnorm24 => Some(16),
+            DepthConv::Exact | DepthConv::StencilInCombined => None,
+        }
+    }
+
+    /// Whether the held texel is a float (else a 24-bit unorm in the low bits of a word).
+    pub fn held_is_float(self) -> bool {
+        matches!(self, DepthConv::Unorm24InF32 | DepthConv::Unorm16InF32)
+    }
+
+    /// Whether the guest's texel is narrower than the held one (the 16-bit guest: 2 bytes in the guest, 4 held), so a transfer moves its regions.
+    pub fn moves(self) -> bool {
+        matches!(self, DepthConv::Unorm16InF32 | DepthConv::Unorm16InUnorm24)
+    }
+
+    /// The bytes of a guest texel of the depth plane where the conversion works on the guest's words (2 or 4); None for the others.
+    pub fn guest_texel_bytes(self) -> Option<u32> {
+        match self {
+            DepthConv::Unorm16InF32 | DepthConv::Unorm16InUnorm24 => Some(2),
+            DepthConv::Unorm24InF32 => Some(4),
             DepthConv::Exact | DepthConv::StencilInCombined => None,
         }
     }
@@ -181,6 +204,7 @@ pub fn held_with(guest: vk::Format, offer: &DepthOffer) -> Result<Held, &'static
         F::D16_UNORM | F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => exact(guest),
         F::D16_UNORM_S8_UINT if offer.d16_s8 => exact(guest),
         F::D16_UNORM_S8_UINT if offer.d32_s8 => wider(F::D32_SFLOAT_S8_UINT, DepthConv::Unorm16InF32),
+        F::D16_UNORM_S8_UINT if offer.d24_s8 => wider(F::D24_UNORM_S8_UINT, DepthConv::Unorm16InUnorm24),
         F::X8_D24_UNORM_PACK32 if offer.x8_d24 => exact(guest),
         F::X8_D24_UNORM_PACK32 if offer.d32 => wider(F::D32_SFLOAT, DepthConv::Unorm24InF32),
         F::D24_UNORM_S8_UINT if offer.d24_s8 => exact(guest),
@@ -210,7 +234,7 @@ pub fn guest_of(held: vk::Format, conv: DepthConv) -> vk::Format {
         (DepthConv::StencilInCombined, _) => F::S8_UINT,
         (DepthConv::Unorm24InF32, F::D32_SFLOAT) => F::X8_D24_UNORM_PACK32,
         (DepthConv::Unorm24InF32, _) => F::D24_UNORM_S8_UINT,
-        (DepthConv::Unorm16InF32, _) => F::D16_UNORM_S8_UINT,
+        (DepthConv::Unorm16InF32 | DepthConv::Unorm16InUnorm24, _) => F::D16_UNORM_S8_UINT,
     }
 }
 
@@ -268,33 +292,79 @@ pub fn f32_to_unorm(f: f32, bits: u32) -> u32 {
     ((p + (1u64 << (s - 1))) >> s) as u32
 }
 
+/// The unorm word of `from` bits (16 or 24) as the nearest unorm word of `to` bits, a half rounding up: `c / (2^from - 1)` kept as a fraction, not through
+/// a float (so the 16-bit guest held as a 24-bit unorm, `DepthConv::Unorm16InUnorm24`, converts the same on the host and in the kernel). Going from
+/// 16 to 24 bits and back gives the word it started from (a 24-bit step is under a 256th of a 16-bit one).
+pub fn rescale(c: u32, from: u32, to: u32) -> u32 {
+    debug_assert!(matches!(from, 16 | 24) && matches!(to, 16 | 24));
+    let (nf, nt) = ((1u64 << from) - 1, (1u64 << to) - 1);
+    let c = u64::from(c) & nf;
+    ((2 * c * nt + nf) / (2 * nf)) as u32
+}
+
 impl DepthConv {
     /// Whether a guest transfer of the depth plane is served by the word conversions (`convert_regions` on host bytes, the word-map kernel on
-    /// the device): the 24-bit unorm held as a float, whose guest word and held texel are both 4 bytes, so a transfer keeps its regions and
-    /// converts the words in place. The 16-bit guest is 2 bytes in the guest and 4 held: it would need its regions moved, and Vulkan makes
-    /// D16_UNORM a mandatory depth attachment format (Formats, "Mandatory Format Support"), so a real device never holds it (made-up reports
-    /// only): it stays the named stop `depth_held_conversion_unserved`.
+    /// the device): the 24-bit unorm held as a float (guest word and held texel both 4 bytes, converted in place) and the 16-bit unorm held as a
+    /// float or a 24-bit unorm (2 bytes in the guest, 4 held: the held part and the guest part are two parts of a region's staging, `guest_offset`).
     pub fn word_mapped(self) -> bool {
-        self == DepthConv::Unorm24InF32
-    }
-
-    /// Whether a transfer of the depth plane of this conversion is NOT served: the held texels are not the guest's bytes and no word conversion
-    /// applies (the 16-bit guest held as a float). A stencil-only image has no depth plane to transfer.
-    pub fn unserved(self) -> bool {
-        self == DepthConv::Unorm16InF32
+        self.guest_texel_bytes().is_some()
     }
 }
 
-/// Converts, in place, the words of each of `regions` (`width x height x depth` words of 4 bytes, tightly packed from the region's offset) of
-/// `staging` for `conv` in direction `way`. A conversion that is not word mapped leaves the bytes alone and returns false. Cost: one pass over
-/// the staged depth words, only for an image held `Unorm24InF32`.
-pub(super) fn convert_regions(conv: DepthConv, way: Way, staging: &mut [u8], regions: &[super::Region]) -> bool {
+/// The texels of a region.
+fn texels(r: &super::Region) -> u64 {
+    u64::from(r.width) * u64::from(r.height) * u64::from(r.depth)
+}
+
+/// The bytes the held texels of a region of a depth image take in a staging buffer (4 a texel, a multiple of 16 so the guest part after it keeps the
+/// detile slots' alignment).
+pub(super) fn held_bytes(r: &super::Region) -> u64 {
+    (4 * texels(r)).next_multiple_of(16)
+}
+
+/// The bytes a region has in front of its guest part in a device staging buffer: the held texels' (`held_bytes`) for a conversion that moves the
+/// regions, else none. The region's own `buffer_offset` is where the buffer-to-image copy reads and the image-to-buffer copy writes.
+pub(super) fn extra_bytes(conv: DepthConv, r: &super::Region) -> u64 {
+    if conv.moves() { held_bytes(r) } else { 0 }
+}
+
+/// Where the guest's texels of a region are in a device staging buffer: the detile kernel writes them here, the tile kernel reads them from here.
+pub(super) fn guest_offset(conv: DepthConv, r: &super::Region) -> u64 {
+    r.buffer_offset + extra_bytes(conv, r)
+}
+
+/// Converts the words of each of `regions` of `staging` for `conv`, host bytes, `ToHeld` only (a guest sync is on the device). A conversion that
+/// keeps the texel size converts in place (`width x height x depth` words of 4 bytes from the region's offset); one that moves the regions (the
+/// 16-bit guest) rebuilds `staging` with the held texels (4 a texel, `held_bytes` apart) and gives the regions their new offsets. A conversion
+/// that is not word mapped leaves everything alone and returns true; false: the bytes are short, or the way is not served. Cost: one pass over the
+/// staged depth words, only for an image held as another conversion.
+pub(super) fn convert_regions(conv: DepthConv, way: Way, staging: &mut Vec<u8>, regions: &mut [super::Region]) -> bool {
     if !conv.word_mapped() {
-        return !conv.unserved();
+        return true;
+    }
+    if conv.moves() {
+        if way != Way::ToHeld {
+            return false;
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(regions.iter().map(held_bytes).sum::<u64>() as usize);
+        let mut at_out = Vec::with_capacity(regions.len());
+        for r in regions.iter() {
+            let (at, n) = (r.buffer_offset as usize, texels(r) as usize);
+            let Some(guest) = staging.get(at..at + 2 * n) else { return false };
+            let held = convert(conv, way, guest);
+            at_out.push(out.len() as u64);
+            out.extend_from_slice(&held);
+            out.resize(at_out[at_out.len() - 1] as usize + held_bytes(r) as usize, 0);
+        }
+        for (r, at) in regions.iter_mut().zip(at_out) {
+            r.buffer_offset = at;
+        }
+        *staging = out;
+        return true;
     }
     for r in regions {
         let at = r.buffer_offset as usize;
-        let end = at + 4 * r.width as usize * r.height as usize * r.depth as usize;
+        let end = at + 4 * texels(r) as usize;
         let Some(words) = staging.get_mut(at..end) else { return false };
         let converted = convert(conv, way, words);
         words.copy_from_slice(&converted);
@@ -302,33 +372,50 @@ pub(super) fn convert_regions(conv: DepthConv, way: Way, staging: &mut [u8], reg
     true
 }
 
-/// The device jobs that convert the words of each of `regions` of a staging buffer at device address `base` in place (the word-map kernel):
-/// empty for an image whose conversion is not word mapped.
+/// The device jobs that convert the words of each of `regions` of a staging buffer at device address `base` (the word-map kernel): the 24-bit
+/// guest in place, the 16-bit guest from the guest part (`guest_offset`) to the held texels (`ToHeld`: one output dword a texel) or from the held
+/// texels to the guest part (`ToGuest`: one output dword for two texels, `aux` the texels). Empty for an image whose conversion is not word mapped.
 pub(super) fn word_jobs(conv: DepthConv, way: Way, base: u64, regions: &[super::Region]) -> Vec<super::super::gpuword::Job> {
+    use super::super::gpuword::Mode;
     if !conv.word_mapped() {
         return Vec::new();
     }
-    let mode = match way {
-        Way::ToHeld => super::super::gpuword::Mode::D24ToF32,
-        Way::ToGuest => super::super::gpuword::Mode::F32ToD24,
+    let mode = match (conv, way) {
+        (DepthConv::Unorm24InF32, Way::ToHeld) => Mode::D24ToF32,
+        (DepthConv::Unorm24InF32, Way::ToGuest) => Mode::F32ToD24,
+        (DepthConv::Unorm16InF32, Way::ToHeld) => Mode::U16ToF32,
+        (DepthConv::Unorm16InF32, Way::ToGuest) => Mode::F32ToU16,
+        (DepthConv::Unorm16InUnorm24, Way::ToHeld) => Mode::U16ToD24,
+        (DepthConv::Unorm16InUnorm24, Way::ToGuest) => Mode::D24ToU16,
+        (DepthConv::Exact | DepthConv::StencilInCombined, _) => return Vec::new(),
     };
     regions
         .iter()
         .map(|r| {
-            let at = base + r.buffer_offset;
-            super::super::gpuword::Job { src: at, dst: at, count: r.width * r.height * r.depth, mode, aux: 0 }
+            let n = texels(r) as u32;
+            let (held, guest) = (base + r.buffer_offset, base + guest_offset(conv, r));
+            match (conv.moves(), way) {
+                (false, _) => super::super::gpuword::Job { src: held, dst: held, count: n, mode, aux: 0 },
+                (true, Way::ToHeld) => super::super::gpuword::Job { src: guest, dst: held, count: n, mode, aux: n },
+                (true, Way::ToGuest) => super::super::gpuword::Job { src: held, dst: guest, count: n.div_ceil(2), mode, aux: n },
+            }
         })
         .collect()
 }
 
-/// The named stop of a transfer of a depth plane held in another format that no conversion serves, or of a device that cannot run the word
-/// conversion kernel when the words are on the device (`on_device`). None: the transfer can run (an `Exact` image, or a word mapped one; the
-/// kernel available where the words are on the device).
+/// The named stop of a device that cannot run the word conversion kernel when the words are on the device (`on_device`). None: the transfer can
+/// run (an `Exact` image, or a word mapped one; the kernel available where the words are on the device).
 pub(super) fn transfer_refusal(conv: DepthConv, on_device: bool) -> Option<&'static str> {
-    if conv.unserved() || on_device && conv.word_mapped() && !super::super::gpuword::available() {
+    if on_device && conv.word_mapped() && !super::super::gpuword::available() {
         return Some(super::IMAGE_REFILL_DEPTH_PACKING);
     }
     None
+}
+
+/// The format a depth image is planned against for its transfers: the guest's own where the conversion moves the regions (the guest's plane has
+/// the guest's texel, 2 bytes; the staged held texels are 4 bytes in [0, 1] and need no range check), else the image's own.
+pub(super) fn plan_format(format: vk::Format, conv: DepthConv) -> vk::Format {
+    if conv.moves() { guest_of(format, conv) } else { format }
 }
 
 /// Which way a guest transfer converts.
@@ -340,11 +427,11 @@ pub enum Way {
     ToGuest,
 }
 
-/// Converts the depth words of `bytes` (4 bytes a texel, little endian) in place for `conv` in direction `way`; an `Exact` or
-/// `StencilInCombined` image is left alone. A guest word of a 24-bit depth has its top byte written as 0 on the way to the guest
-/// (`d24_top_byte_zero`, best evidence G391: Vulkan Formats names those 8 bits "unused" and Mesa `u_format` Z24X8_UNORM keeps them 0).
-/// For the 16-bit guest the words are 2 bytes in the guest and 4 held: `bytes` is the held side for `ToGuest` (4 a texel in, 2 out) and the
-/// guest side for `ToHeld` (2 in, 4 out); `convert` returns the converted bytes.
+/// Converts the depth words of `bytes` (little endian) in place for `conv` in direction `way`; an `Exact` or `StencilInCombined` image is left alone.
+/// A guest word of a 24-bit depth has its top byte written as 0 on the way to the guest (`d24_top_byte_zero`, best evidence G391: Vulkan Formats
+/// names those 8 bits "unused" and Mesa `u_format` Z24X8_UNORM keeps them 0). For the 16-bit guest the words are 2 bytes in the guest and 4 held:
+/// `bytes` is the held side for `ToGuest` (4 a texel in, 2 out) and the guest side for `ToHeld` (2 in, 4 out); `convert` returns the converted
+/// bytes. A held 24-bit unorm (`Unorm16InUnorm24`) is the low 24 bits of the word, its top byte 0.
 pub fn convert(conv: DepthConv, way: Way, bytes: &[u8]) -> Vec<u8> {
     let Some(bits) = conv.unorm_bits() else { return bytes.to_vec() };
     let guest_bytes = if bits == 16 { 2 } else { 4 };
@@ -353,13 +440,17 @@ pub fn convert(conv: DepthConv, way: Way, bytes: &[u8]) -> Vec<u8> {
             .chunks_exact(guest_bytes)
             .flat_map(|w| {
                 let word = if bits == 16 { u32::from(u16::from_le_bytes([w[0], w[1]])) } else { u32::from_le_bytes([w[0], w[1], w[2], w[3]]) };
-                unorm_to_f32(word, bits).to_le_bytes()
+                if conv.held_is_float() { unorm_to_f32(word, bits).to_le_bytes() } else { rescale(word, 16, 24).to_le_bytes() }
             })
             .collect(),
         Way::ToGuest => bytes
             .chunks_exact(4)
             .flat_map(|w| {
-                let c = f32_to_unorm(f32::from_le_bytes([w[0], w[1], w[2], w[3]]), bits);
+                let c = if conv.held_is_float() {
+                    f32_to_unorm(f32::from_le_bytes([w[0], w[1], w[2], w[3]]), bits)
+                } else {
+                    rescale(u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & 0xFF_FFFF, 24, 16)
+                };
                 c.to_le_bytes().into_iter().take(guest_bytes).collect::<Vec<u8>>()
             })
             .collect(),

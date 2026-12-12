@@ -370,8 +370,8 @@ pub(in crate::gpu::native_frame::images) fn first_depth_for_fill<'a, D: ImageDia
         }
     }
     // The guest's 24-bit words as the held floats, before the range check (a held float is in [0, 1] by its construction).
-    if held {
-        depth_formats::convert_regions(conv, depth_formats::Way::ToHeld, staging, regions);
+    if held && !depth_formats::convert_regions(conv, depth_formats::Way::ToHeld, staging, regions) {
+        return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
     }
     wifimg::with_image_evaluation(diag, INITIAL_VALUE, INITIAL_VALUE.prerequisite,
         |evaluation| take_initial_depth_values(evaluation, p.format, caps, staging, regions),

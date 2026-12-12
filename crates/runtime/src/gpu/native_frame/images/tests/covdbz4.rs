@@ -39,6 +39,7 @@ fn covdbz4_held_every_guest_with_made_up_offers() {
                 F::D16_UNORM | F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => exact(g),
                 F::D16_UNORM_S8_UINT if o.d16_s8 => exact(g),
                 F::D16_UNORM_S8_UINT if o.d32_s8 => conv(F::D32_SFLOAT_S8_UINT, DepthConv::Unorm16InF32),
+                F::D16_UNORM_S8_UINT if o.d24_s8 => conv(F::D24_UNORM_S8_UINT, DepthConv::Unorm16InUnorm24),
                 F::X8_D24_UNORM_PACK32 if o.x8_d24 => exact(g),
                 F::X8_D24_UNORM_PACK32 if o.d32 => conv(F::D32_SFLOAT, DepthConv::Unorm24InF32),
                 F::D24_UNORM_S8_UINT if o.d24_s8 => exact(g),
@@ -63,6 +64,10 @@ fn covdbz4_held_every_guest_with_made_up_offers() {
     // The named fallbacks and prices.
     assert_eq!(DepthConv::Unorm24InF32.unorm_bits(), Some(24));
     assert_eq!(DepthConv::Unorm16InF32.unorm_bits(), Some(16));
+    assert_eq!(DepthConv::Unorm16InUnorm24.unorm_bits(), Some(16));
+    assert_eq!([DepthConv::Unorm24InF32, DepthConv::Unorm16InF32, DepthConv::Unorm16InUnorm24].map(|c| (c.word_mapped(), c.moves(), c.guest_texel_bytes())),
+        [(true, false, Some(4)), (true, true, Some(2)), (true, true, Some(2))]);
+    assert!(!DepthConv::Exact.word_mapped() && !DepthConv::StencilInCombined.word_mapped());
     assert_eq!(DepthConv::Exact.unorm_bits(), None);
     assert_eq!(DepthConv::StencilInCombined.unorm_bits(), None);
     // A made-up process device report reaches the target decode: Z_24 on a device without X8_D24 is held as D32_SFLOAT.
@@ -83,6 +88,10 @@ fn covdbz4_held_every_guest_with_made_up_offers() {
     assert_eq!(layout_of(DepthOffer { d32_s8: true, ..DepthOffer::NONE }), layout_of(DepthOffer::ALL), "the guest's layout does not depend on the held format");
     assert_eq!(format_table::target_depth_bytes(d16.guest_format()), Some(2));
     assert_eq!(format_table::target_depth_bytes(d16.format), Some(4));
+    // With D24S8 as the only holder the 16-bit guest is held as its 24-bit unorm (covdbz5).
+    let d16_24 = depth_formats::with_made_up_offer(DepthOffer { d24_s8: true, ..DepthOffer::NONE }, || depth_target_spec(&regs).unwrap());
+    assert_eq!((d16_24.format, d16_24.conv, d16_24.guest_format()), (F::D24_UNORM_S8_UINT, DepthConv::Unorm16InUnorm24, F::D16_UNORM_S8_UINT));
+    assert_eq!(layout_of(DepthOffer { d24_s8: true, ..DepthOffer::NONE }), layout_of(DepthOffer::ALL));
 }
 
 fn attachment_with(regs: &Regs, offer: DepthOffer) -> Result<(TargetSpec, DepthLayout), &'static str> {
@@ -160,11 +169,46 @@ fn covdbz4_convert_bytes_both_ways() {
     let held16 = convert(DepthConv::Unorm16InF32, Way::ToHeld, &guest16);
     assert_eq!(held16.len(), guest16.len() * 2);
     assert_eq!(convert(DepthConv::Unorm16InF32, Way::ToGuest, &held16), guest16);
+    // The 16-bit guest held as a 24-bit unorm: the nearest 24-bit word, the top byte 0, and back (`rescale`).
+    let held24 = convert(DepthConv::Unorm16InUnorm24, Way::ToHeld, &guest16);
+    assert_eq!(held24.len(), guest16.len() * 2);
+    for (i, c) in [0u32, 1, 0x8000, 0xFFFF, 0x1234].iter().enumerate() {
+        let w = u32::from_le_bytes(held24[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(w, (f64::from(*c) * f64::from(0xFF_FFFFu32) / f64::from(0xFFFFu32)).round() as u32, "c {c}: the nearest 24-bit word");
+        assert!(w <= 0xFF_FFFF);
+    }
+    assert_eq!(convert(DepthConv::Unorm16InUnorm24, Way::ToGuest, &held24), guest16);
+    // A held word with garbage in the top byte reads as its 24 bits.
+    assert_eq!(convert(DepthConv::Unorm16InUnorm24, Way::ToGuest, &0xAB_FF_FF_FFu32.to_le_bytes()), 0xFFFFu16.to_le_bytes().to_vec());
     for conv in [DepthConv::Exact, DepthConv::StencilInCombined] {
         for way in [Way::ToHeld, Way::ToGuest] {
             assert_eq!(convert(conv, way, &guest24), guest24, "{conv:?} {way:?}");
         }
     }
+}
+
+/// Rows COVDBZ-0002 (covdbz5), the 16-bit guest: every 16-bit word goes to the held float and back as itself, and to the held 24-bit unorm and back as
+/// itself; the float is the correctly rounded c / (2^16 - 1); the 24-bit word is the nearest to c * (2^24 - 1) / (2^16 - 1).
+#[test]
+fn covdbz5_unorm16_round_trips_every_value_in_f32_and_unorm24() {
+    let all: Vec<u8> = (0..=0xFFFFu32).flat_map(|c| (c as u16).to_le_bytes()).collect();
+    for conv in [DepthConv::Unorm16InF32, DepthConv::Unorm16InUnorm24] {
+        let held = convert(conv, Way::ToHeld, &all);
+        assert_eq!(held.len(), all.len() * 2);
+        assert_eq!(convert(conv, Way::ToGuest, &held), all, "{conv:?}: every word comes back as itself");
+    }
+    let n = 0xFFFFu32;
+    for c in 0..=n {
+        assert_eq!(unorm_to_f32(c, 16), (f64::from(c) / f64::from(n)) as f32, "float of {c}");
+        let want = (f64::from(c) * f64::from(0xFF_FFFFu32) / f64::from(n)).round() as u32;
+        let got = depth_formats::rescale(c, 16, 24);
+        // (the f64 product is exact; a quotient at a half is the one place `round` and half-up could differ, and none of these is one: 65535 and 16777215 share the factor 255, so a half needs an odd multiple of 65535 / 2)
+        assert_eq!(got, want, "24-bit word of {c}");
+        assert_eq!(depth_formats::rescale(got, 24, 16), c, "and back");
+    }
+    // The edges and a half: rescale rounds a half up.
+    assert_eq!((depth_formats::rescale(0, 16, 24), depth_formats::rescale(0xFFFF, 16, 24)), (0, 0xFF_FFFF));
+    assert_eq!(depth_formats::rescale(1, 16, 16), 1);
 }
 
 /// Rows COVDBZ-0002, stencil alone: DB_Z_INFO.FORMAT 0 with DB_STENCIL_INFO.FORMAT 1 is a target with no depth plane. Held as S8_UINT where the
@@ -302,15 +346,35 @@ fn covdbz4_the_arena_words_of_a_held_24_bit_depth_are_staged_as_floats() {
         let f = f32::from_le_bytes(w.try_into().unwrap());
         assert!((0.0..=1.0).contains(&f));
     }
-    // The 16-bit guest held as a float: the named stop, before anything is staged.
-    let (t16, d16) = attachment_with(&db(1, true, false), DepthOffer { d32_s8: true, ..DepthOffer::NONE }).unwrap();
-    assert_eq!(d16.conv, DepthConv::Unorm16InF32);
-    let p16 = depth_plan(t16, d16);
-    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let layout = p16.layout.as_ref().unwrap().clone();
-    let r = first_depth_upload(&p16, &layout, &arena, None, &mut None, false, TransferCaps::default(), &mut names, &mut staging, &mut regions);
-    assert_eq!(r.err(), Some(IMAGE_REFILL_DEPTH_PACKING));
-    assert!(staging.is_empty() && regions.is_empty());
+    // The 16-bit guest held as a float or as a 24-bit unorm (covdbz5): the staged texels are the converted words, 4 bytes a texel, each region where
+    // the rebuilt staging puts it; the image held as the guest's own format stages the 2 byte words untouched.
+    for held_offer in [DepthOffer { d32_s8: true, ..DepthOffer::NONE }, DepthOffer { d24_s8: true, ..DepthOffer::NONE }] {
+        let (t16, d16) = attachment_with(&db(1, true, false), held_offer).unwrap();
+        let (te, de) = attachment_with(&db(1, true, false), DepthOffer::ALL).unwrap();
+        assert_eq!((de.conv, d16.conv == DepthConv::Unorm16InF32 || d16.conv == DepthConv::Unorm16InUnorm24), (DepthConv::Exact, true));
+        let len16 = de.depth.unwrap().range().len as usize;
+        let arena16 = Words { base: te.base, bytes: (0..len16 / 2).flat_map(|i| ((i as u32).wrapping_mul(40503) as u16).to_le_bytes()).collect() };
+        let stage16 = |p: &Plan| {
+            let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+            let layout = p.layout.as_ref().unwrap().clone();
+            let done = first_depth_upload(p, &layout, &arena16, None, &mut None, false, TransferCaps::default(), &mut names, &mut staging, &mut regions);
+            (done.map(|d| d.0), staging, regions)
+        };
+        let (done_e, staged_e, regions_e) = stage16(&depth_plan(te, de));
+        let (done_h, staged_h, regions_h) = stage16(&depth_plan(t16, d16));
+        assert_eq!(done_e.as_ref().map(|d| d.len()), Ok(1));
+        assert_eq!(done_h, done_e);
+        assert_eq!(regions_h.len(), regions_e.len());
+        for (re, rh) in regions_e.iter().zip(&regions_h) {
+            assert_eq!((re.mip, re.layer, re.width, re.height, re.depth), (rh.mip, rh.layer, rh.width, rh.height, rh.depth));
+            let n = (re.width * re.height * re.depth) as usize;
+            let guest = &staged_e[re.buffer_offset as usize..re.buffer_offset as usize + 2 * n];
+            let held = &staged_h[rh.buffer_offset as usize..rh.buffer_offset as usize + 4 * n];
+            assert_eq!(held, &convert(d16.conv, Way::ToHeld, guest)[..], "{:?}", d16.conv);
+            assert_eq!(rh.buffer_offset % 16, 0);
+        }
+        assert_eq!(staged_h.len() as u64, regions_h.iter().map(depth_formats::held_bytes).sum::<u64>());
+    }
 }
 
 /// The in-place conversions of a staging buffer's regions and the device jobs of the same regions: the words of each region are converted and the
@@ -318,7 +382,7 @@ fn covdbz4_the_arena_words_of_a_held_24_bit_depth_are_staged_as_floats() {
 #[test]
 fn covdbz4_region_conversions_and_their_device_jobs() {
     use crate::gpu::native_frame::gpuword::Mode;
-    let regions = [
+    let mut regions = [
         Region { mip: 0, layer: 0, buffer_offset: 16, width: 3, height: 2, depth: 1 },
         Region { mip: 1, layer: 0, buffer_offset: 64, width: 1, height: 1, depth: 2 },
     ];
@@ -331,7 +395,7 @@ fn covdbz4_region_conversions_and_their_device_jobs() {
         staging[64 + i * 4..68 + i * 4].copy_from_slice(&w.to_le_bytes());
     }
     let before = staging.clone();
-    assert!(depth_formats::convert_regions(DepthConv::Unorm24InF32, Way::ToHeld, &mut staging, &regions));
+    assert!(depth_formats::convert_regions(DepthConv::Unorm24InF32, Way::ToHeld, &mut staging, &mut regions));
     assert_eq!(&staging[..16], &before[..16]);
     assert_eq!(&staging[40..64], &before[40..64]);
     assert_eq!(&staging[72..], &before[72..]);
@@ -339,28 +403,66 @@ fn covdbz4_region_conversions_and_their_device_jobs() {
         let at = if i < 6 { 16 + i * 4 } else { 64 + (i - 6) * 4 };
         assert_eq!(f32::from_le_bytes(staging[at..at + 4].try_into().unwrap()), unorm_to_f32(*w, 24), "word {i}");
     }
-    assert!(depth_formats::convert_regions(DepthConv::Unorm24InF32, Way::ToGuest, &mut staging, &regions));
+    assert!(depth_formats::convert_regions(DepthConv::Unorm24InF32, Way::ToGuest, &mut staging, &mut regions));
     let back = |at: usize| u32::from_le_bytes(before[at..at + 4].try_into().unwrap()) & 0x00FF_FFFF;
     for i in 0..6 {
         assert_eq!(u32::from_le_bytes(staging[16 + i * 4..20 + i * 4].try_into().unwrap()), back(16 + i * 4));
     }
-    // Not word mapped: untouched; the 16-bit guest is not served, an exact or stencil-only image has nothing to convert.
+    // Not word mapped: untouched, an exact or stencil-only image has nothing to convert.
     let mut same = before.clone();
-    for (conv, served) in [(DepthConv::Exact, true), (DepthConv::StencilInCombined, true), (DepthConv::Unorm16InF32, false)] {
-        assert_eq!(depth_formats::convert_regions(conv, Way::ToHeld, &mut same, &regions), served, "{conv:?}");
+    for conv in [DepthConv::Exact, DepthConv::StencilInCombined] {
+        assert!(depth_formats::convert_regions(conv, Way::ToHeld, &mut same, &mut regions), "{conv:?}");
         assert_eq!(same, before);
         assert!(depth_formats::word_jobs(conv, Way::ToHeld, 0x1000, &regions).is_empty());
     }
     // A region past the end is not converted.
-    assert!(!depth_formats::convert_regions(DepthConv::Unorm24InF32, Way::ToHeld, &mut staging[..70], &regions));
+    let mut short = staging[..70].to_vec();
+    assert!(!depth_formats::convert_regions(DepthConv::Unorm24InF32, Way::ToHeld, &mut short, &mut regions));
     let jobs = depth_formats::word_jobs(DepthConv::Unorm24InF32, Way::ToGuest, 0x1_0000_1000, &regions);
     assert_eq!(jobs.len(), 2);
     assert_eq!((jobs[0].src, jobs[0].dst, jobs[0].count, jobs[0].mode), (0x1_0000_1010, 0x1_0000_1010, 6, Mode::F32ToD24));
     assert_eq!((jobs[1].src, jobs[1].dst, jobs[1].count), (0x1_0000_1040, 0x1_0000_1040, 2));
     let up = depth_formats::word_jobs(DepthConv::Unorm24InF32, Way::ToHeld, 0, &regions);
     assert!(up.iter().all(|j| j.mode == Mode::D24ToF32));
-    // The stops: a 16-bit guest held as a float always; the kernel only where the words are on the device.
-    assert_eq!(depth_formats::transfer_refusal(DepthConv::Unorm16InF32, false), Some(IMAGE_REFILL_DEPTH_PACKING));
+    // The 16-bit guest (covdbz5): two bytes a texel in, four out; the regions move, each held part `held_bytes` (a multiple of 16) after the last, and the
+    // jobs read the guest part (the held part's end) and write the held part; the way back is one output dword for two texels.
+    for conv in [DepthConv::Unorm16InF32, DepthConv::Unorm16InUnorm24] {
+        let mut guest = vec![0xEEu8; 96];
+        let g16 = [0u16, 1, 0xFFFF, 0x8000, 0x1234, 7, 0xFFFE, 0x00FF];
+        for (i, w) in g16[..6].iter().enumerate() {
+            guest[16 + i * 2..18 + i * 2].copy_from_slice(&w.to_le_bytes());
+        }
+        for (i, w) in g16[6..].iter().enumerate() {
+            guest[64 + i * 2..66 + i * 2].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut moved = regions;
+        assert!(depth_formats::convert_regions(conv, Way::ToHeld, &mut guest, &mut moved), "{conv:?}");
+        assert_eq!((moved[0].buffer_offset, moved[1].buffer_offset, guest.len()), (0, 32, 32 + 16), "{conv:?}: 6 texels take 32 bytes, 2 take 16");
+        for (i, w) in g16.iter().enumerate() {
+            let at = if i < 6 { i * 4 } else { 32 + (i - 6) * 4 };
+            assert_eq!(guest[at..at + 4], convert(conv, Way::ToHeld, &w.to_le_bytes())[..], "{conv:?} word {i}");
+        }
+        let mut short = vec![0u8; 20];
+        assert!(!depth_formats::convert_regions(conv, Way::ToHeld, &mut short, &mut regions.clone()), "{conv:?}: bytes short");
+        assert!(!depth_formats::convert_regions(conv, Way::ToGuest, &mut guest, &mut moved), "{conv:?}: a guest sync is on the device");
+        let (up, down) = (Mode::U16ToF32, Mode::F32ToU16);
+        let (up, down) = if conv == DepthConv::Unorm16InF32 { (up, down) } else { (Mode::U16ToD24, Mode::D24ToU16) };
+        // The device staging of the regions as `refill_run` lays them out: held part, then the guest part.
+        let held_at = [0u64, 32];
+        let staged: Vec<Region> = regions.iter().zip(held_at).map(|(r, at)| Region { buffer_offset: at, ..*r }).collect();
+        assert_eq!((depth_formats::extra_bytes(conv, &staged[0]), depth_formats::guest_offset(conv, &staged[0]), depth_formats::guest_offset(conv, &staged[1])), (32, 32, 48));
+        let jobs = depth_formats::word_jobs(conv, Way::ToHeld, 0x1000, &staged);
+        assert_eq!(jobs.iter().map(|j| (j.src, j.dst, j.count, j.mode, j.aux)).collect::<Vec<_>>(), [(0x1020, 0x1000, 6, up, 6), (0x1030, 0x1020, 2, up, 2)]);
+        let jobs = depth_formats::word_jobs(conv, Way::ToGuest, 0x1000, &staged);
+        assert_eq!(jobs.iter().map(|j| (j.src, j.dst, j.count, j.mode, j.aux)).collect::<Vec<_>>(), [(0x1000, 0x1020, 3, down, 6), (0x1020, 0x1030, 1, down, 2)]);
+        // An odd count of texels: the last output dword holds one, `aux` says so.
+        let odd = [Region { mip: 0, layer: 0, buffer_offset: 0, width: 5, height: 1, depth: 1 }];
+        assert_eq!(depth_formats::word_jobs(conv, Way::ToGuest, 0, &odd).iter().map(|j| (j.count, j.aux)).collect::<Vec<_>>(), [(3, 5)]);
+        assert_eq!(depth_formats::transfer_refusal(conv, false), None, "{conv:?}: the host route needs no kernel");
+        assert_eq!(depth_formats::plan_format(F::D32_SFLOAT_S8_UINT, conv), F::D16_UNORM_S8_UINT);
+    }
+    assert_eq!(depth_formats::plan_format(F::D32_SFLOAT, DepthConv::Unorm24InF32), F::D32_SFLOAT);
+    // The stops: the kernel only where the words are on the device.
     assert_eq!(depth_formats::transfer_refusal(DepthConv::Unorm24InF32, false), None);
     assert_eq!(depth_formats::transfer_refusal(DepthConv::Exact, true), None);
     assert_eq!(depth_formats::transfer_refusal(DepthConv::StencilInCombined, true), None);

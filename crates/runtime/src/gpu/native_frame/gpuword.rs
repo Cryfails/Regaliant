@@ -4,6 +4,8 @@
 //!   attachment texels of them), so the rate attachment of a pass is built on the device from the guest's own HTILE bytes (never read by the CPU).
 //! - `F32ToD24` and `D24ToF32`: a 24-bit unorm depth held in a float (`depth_formats`) to the guest's word and back, for the guest sync and the
 //!   first contents of a depth image over memory the GPU wrote.
+//! - `U16ToF32`, `F32ToU16`, `U16ToD24` and `D24ToU16` (covdbz5): a 16-bit unorm guest depth, two to a dword in the guest and one a dword held, held as
+//!   a float or as a 24-bit unorm. The source and the output are different parts of the staging (`depth_formats::guest_offset`).
 //!
 //! Cost: one dispatch per job, about the output's bytes written and the input's read once, and two global barriers around the dispatches of a call,
 //! as `gpudetile::record`. The pipeline is made once.
@@ -23,6 +25,14 @@ pub enum Mode {
     F32ToD24,
     /// A guest 24-bit unorm word to the float depth dword.
     D24ToF32,
+    /// Each 16-bit guest word (two to a source dword) to the float depth dword (`count` outputs).
+    U16ToF32,
+    /// Two float depth dwords to the two 16-bit guest words of an output dword (`count` outputs, `aux` the float texels: the last dword of an odd count holds one).
+    F32ToU16,
+    /// Each 16-bit guest word to the 24-bit unorm held word.
+    U16ToD24,
+    /// Two held 24-bit unorm words to the two 16-bit guest words of an output dword (`aux` the held texels).
+    D24ToU16,
 }
 
 impl Mode {
@@ -31,6 +41,10 @@ impl Mode {
             Mode::HtileRate => rdna::kernels::word_map::MODE_HTILE_RATE,
             Mode::F32ToD24 => rdna::kernels::word_map::MODE_F32_TO_D24,
             Mode::D24ToF32 => rdna::kernels::word_map::MODE_D24_TO_F32,
+            Mode::U16ToF32 => rdna::kernels::word_map::MODE_U16_TO_F32,
+            Mode::F32ToU16 => rdna::kernels::word_map::MODE_F32_TO_U16,
+            Mode::U16ToD24 => rdna::kernels::word_map::MODE_U16_TO_D24,
+            Mode::D24ToU16 => rdna::kernels::word_map::MODE_D24_TO_U16,
         }
     }
 }
@@ -133,6 +147,9 @@ mod tests {
         assert_eq!(j.push_constants(), [0x2345_6780, 1, 0x10, 2, 77, 2, 9, 0]);
         assert_eq!(Job { mode: Mode::HtileRate, ..j }.push_constants()[5], 0);
         assert_eq!(Job { mode: Mode::F32ToD24, ..j }.push_constants()[5], 1);
+        for (mode, code) in [(Mode::U16ToF32, 3), (Mode::F32ToU16, 4), (Mode::U16ToD24, 5), (Mode::D24ToU16, 6)] {
+            assert_eq!(Job { mode, ..j }.push_constants()[5], code);
+        }
         assert_eq!(rdna::kernels::word_map::PC_WORDS, 8);
     }
 }

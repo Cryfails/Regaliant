@@ -433,6 +433,61 @@ impl State {
         out
     }
 
+    /// The draw with the writes of the plane (`z`: depth, `s`: stencil) off and its compare kept (covdbz5, a piece over a plane that reads the fault
+    /// window's value one: the test is the hardware's own against the one, and a write to a page that is not resident is dropped). Vulkan Fragment
+    /// Operations, Depth Attachment Writes: a depth value is written only when depth writes are enabled; a stencil write mask of 0 writes no bit.
+    pub(in crate::gpu) fn kept(&self, z: bool, s: bool) -> State {
+        let mut out = self.clone();
+        if z {
+            out.depth_write = false;
+        }
+        if s {
+            for f in &mut out.stencil {
+                f.write_mask = 0;
+            }
+        }
+        out
+    }
+
+    /// The draw with the depth compare mirrored against the stored zero (covdbz5, a piece over a depth plane that reads the one where the image has no
+    /// window): every viewport's depth range becomes `[1 - minDepth, 1 - maxDepth]` (Vulkan allows `minDepth > maxDepth`), so the fragment depth is
+    /// `z' = 1 - z`, the compare op is mirrored (LESS and GREATER_OR_EQUAL swap with GREATER and LESS_OR_EQUAL, the others stay) and the depth write is off.
+    /// `z <op> 1.0` is then `z' <op'> 0.0`; a sparse image's missing page reads zero. The caller checks the draw has no bias, bounds test, clamp range or
+    /// depth export (`prtfault::Ask::mirror_ok`).
+    pub(in crate::gpu) fn mirrored_depth(&self) -> State {
+        let mut out = self.clone();
+        out.depth_write = false;
+        out.depth_compare = match self.depth_compare {
+            vk::CompareOp::LESS => vk::CompareOp::GREATER,
+            vk::CompareOp::GREATER => vk::CompareOp::LESS,
+            vk::CompareOp::LESS_OR_EQUAL => vk::CompareOp::GREATER_OR_EQUAL,
+            vk::CompareOp::GREATER_OR_EQUAL => vk::CompareOp::LESS_OR_EQUAL,
+            other => other,
+        };
+        let mirror = |v: &mut Viewport| {
+            for at in [4, 5] {
+                v.0[at] = (1.0 - f32::from_bits(v.0[at])).to_bits();
+            }
+        };
+        mirror(&mut out.viewport);
+        for e in &mut out.extra {
+            mirror(&mut e.0);
+        }
+        out
+    }
+
+    /// The draw with each stencil face's compare op a constant (covdbz5, a piece over a stencil plane that reads 0xFF, where the two faces get different
+    /// results): ALWAYS for a face whose result is true, NEVER for one whose is false, and the stencil write mask 0 on both (a write to a page that is
+    /// not resident is dropped). Faces are [front, back] as `stencil_values`. Vulkan Fragment Operations, Stencil Comparison Operators.
+    pub(in crate::gpu) fn faces_const(&self, front: bool, back: bool) -> State {
+        let mut out = self.clone();
+        for (f, pass) in out.stencil.iter_mut().zip([front, back]) {
+            f.ops.3 = if pass { vk::CompareOp::ALWAYS } else { vk::CompareOp::NEVER };
+            f.write_mask = 0;
+        }
+        out
+    }
+
     /// The pixel rectangle of every non-empty scissor of the draw together (x0, y0, x1, y1, the far edges outside): viewport 0's scissor
     /// alone for a draw with one viewport, the bounding box of them all for one with a viewport index. Empty (x1 <= x0) when all are.
     pub(in crate::gpu) fn scissor_bounds(&self) -> (i64, i64, i64, i64) {
@@ -1432,5 +1487,40 @@ mod tests {
         assert_eq!(s.forced_pass(false, false), s);
         // A forced piece is another state than the draw (the state diff then records the compare op and the write enable).
         assert_ne!(both, s);
+        // Keeping (covdbz5): the compare stays, only the writes go: depth only, stencil only, both, neither.
+        let kz = s.kept(true, false);
+        assert_eq!((kz.depth_compare, kz.depth_write, kz.stencil), (vk::CompareOp::LESS, false, s.stencil));
+        let ks = s.kept(false, true);
+        assert_eq!((ks.depth_compare, ks.depth_write), (vk::CompareOp::LESS, true));
+        for f in &ks.stencil {
+            assert_eq!((f.ops.3, f.write_mask, f.ops.1, f.compare_mask, f.reference), (vk::CompareOp::LESS, 0, vk::StencilOp::REPLACE, 0xFF, 7));
+        }
+        let kb = s.kept(true, true);
+        assert_eq!((kb.depth_compare, kb.depth_write, kb.stencil), (vk::CompareOp::LESS, false, ks.stencil));
+        assert_eq!(s.kept(false, false), s);
+        // Mirroring (covdbz5): the viewport's depth range, every extra viewport's too, the compare op and the write.
+        let mut m = s.clone();
+        m.viewport = Viewport::from(vk::Viewport { x: 0.0, y: 0.0, width: 10.0, height: 10.0, min_depth: 0.25, max_depth: 1.0 });
+        m.extra = vec![(Viewport::from(vk::Viewport { x: 0.0, y: 0.0, width: 5.0, height: 5.0, min_depth: 0.0, max_depth: 0.5 }), rect(0, 0, 5, 5))];
+        for (op, want) in [(vk::CompareOp::LESS, vk::CompareOp::GREATER), (vk::CompareOp::GREATER_OR_EQUAL, vk::CompareOp::LESS_OR_EQUAL), (vk::CompareOp::EQUAL, vk::CompareOp::EQUAL),
+            (vk::CompareOp::NOT_EQUAL, vk::CompareOp::NOT_EQUAL), (vk::CompareOp::GREATER, vk::CompareOp::LESS), (vk::CompareOp::LESS_OR_EQUAL, vk::CompareOp::GREATER_OR_EQUAL)] {
+            m.depth_compare = op;
+            let mirrored = m.mirrored_depth();
+            assert_eq!((mirrored.depth_compare, mirrored.depth_write, mirrored.depth_test), (want, false, true), "{op:?}");
+            let (v, e) = (vk::Viewport::from(mirrored.viewport), vk::Viewport::from(mirrored.extra[0].0));
+            assert_eq!((v.min_depth, v.max_depth, e.min_depth, e.max_depth), (0.75, 0.0, 1.0, 0.5));
+            assert_eq!((v.x, v.width, e.width, mirrored.scissor, mirrored.stencil), (0.0, 10.0, 5.0, m.scissor, m.stencil));
+            // Mirroring twice is the draw's compare and range again (the write stays off).
+            let twice = mirrored.mirrored_depth();
+            assert_eq!((twice.depth_compare, twice.viewport, twice.extra[0].0), (op, m.viewport, m.extra[0].0));
+        }
+        // Constant faces: front true and back false, back true and front false; the face ops and masks other than compare and write mask stay.
+        let fc = s.faces_const(true, false);
+        assert_eq!((fc.stencil[0].ops.3, fc.stencil[1].ops.3, fc.stencil[0].write_mask, fc.stencil[1].write_mask), (vk::CompareOp::ALWAYS, vk::CompareOp::NEVER, 0, 0));
+        assert_eq!((fc.stencil[1].ops.1, fc.stencil[1].compare_mask, fc.stencil[0].reference, fc.depth_compare), (vk::StencilOp::REPLACE, 0xFF, 7, vk::CompareOp::LESS));
+        let fc = s.faces_const(false, true);
+        assert_eq!((fc.stencil[0].ops.3, fc.stencil[1].ops.3), (vk::CompareOp::NEVER, vk::CompareOp::ALWAYS));
+        // One plane kept and the other forced is one piece's state, in either order.
+        assert_eq!(s.forced_pass(true, false).kept(false, true), s.kept(false, true).forced_pass(true, false));
     }
 }

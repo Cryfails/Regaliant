@@ -14,6 +14,7 @@ mod covdbz;
 mod covdbz3;
 mod covdbz4;
 mod covdbz4prt;
+mod covdbz5prt;
 mod tsharp;
 mod target_spec;
 pub(super) mod planes;

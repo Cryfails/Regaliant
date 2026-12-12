@@ -65,6 +65,7 @@ mod guestsync;
 mod ledger;
 mod prtfault;
 pub use prtfault::name as prt_fault_name;
+pub use prtfault::{census_row as prt_fault_row, EXTRA_DRAWS as PRT_FAULT_EXTRA_DRAWS};
 pub use prtfault::{Ask as PrtFaultAsk, Cut as PrtFaultCut, Fault as PrtFault, Fill as PrtFaultFill, Piece as PrtFaultPiece, Px as PrtFaultPx};
 mod refill;
 mod samplercap;

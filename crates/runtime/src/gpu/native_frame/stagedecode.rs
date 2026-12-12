@@ -354,7 +354,7 @@ mod src {
     pub const SHARED: &str = "RDNA 2 ISA 3.6.5 (wave64 only: shared VGPRs \"logically occupy the VGPR addresses immediately following the private VGPRs\", shared between the two halves of a wave64) and the register tables (Mesa gfx103.json SHARED_VGPR_CNT [31:28]): every value is taken and carried in `Allocation::shared`; the translation keeps one private register per lane, so a wave64 program that names a VGPR at or past its private allocation while the count is nonzero is refused `shared_vgpr_access` (the ISA does not say how the two halves of one instruction order a write and a read of the shared register); every other program does not touch them and reads and writes what it did before";
     pub const TRAP: &str = "RADV radv_postprocess_config: TRAP_PRESENT when a trap handler shader exists; both values pass here and the translation refuses s_trap itself (translate::RSRC2_TRAP_PRESENT)";
     pub const WAVECNT: &str = "RDNA 2 ISA 3.12.2 pixel SGPRs: WAVE_CNT_EN adds {ps_wave_id, ps_wave_index} as an SGPR; the translation initialises none";
-    pub const MEMBASE: &str = "RADV radv_emit_hw_ngg writes the NGG program address to SPI_SHADER_PGM_LO_ES (va >> 8) and the resources to RSRC1_GS and RSRC2_GS; it writes no GS program address, so the ES_GS and GS high words are not the NGG program's";
+    pub const MEMBASE: &str = "RADV radv_emit_hw_ngg writes the NGG program address to SPI_SHADER_PGM_LO_ES (va >> 8) and the resources to RSRC1_GS and RSRC2_GS; it writes no GS program address, so the ES_GS and GS high words are not the NGG program's; radeonsi si_state_shaders.cpp (si_shader_gs, si_shader_ngg path) writes the GFX10 merged ES-GS program to R_00B320 (SPI_SHADER_PGM_LO_ES) and R_00B210 only below GFX10, and R_00B220/R_00B224 only in the pre-GFX9 GS branch, while Linux gc_10_3_0_offset.h names mmSPI_SHADER_PGM_LO_ES_GS/HI_ES_GS and LO_GS/HI_GS apart from LO_ES/HI_ES: with VGT_SHADER_STAGES_EN keeping every legacy stage off (a draw that turns one on is refused `legacy_stage_enabled`) the two high words are not read by the decode and cannot act, written or not";
     pub const GSCOMP: &str = "RADV radv_postprocess_config and radeonsi si_state_shaders.cpp (si_shader_gs): GS_VGPR_COMP_CNT 3 when the program uses InvocationID, 2 PrimitiveID, 1 the vertex offsets 2 and 3, else 0, and the offsets 4 and 5 force VGPR[0:4] whatever the count (\"GS_VGPR_COMP_CNT is ignored\"): VGPR0 holds offsets 0 and 1, VGPR1 offsets 2 and 3, VGPR2 the primitive id, VGPR3 the invocation id, at fixed registers, and the count only says how many of them are loaded, so the registers loaded under n are a prefix of those loaded under 3; the translation gives the vertex stage no value in v0..v4 and v5 (vertex id) and v8 (instance id) sit past them whatever the count (rdna translate/mem.rs stage_inputs): every value 0..3 is taken, a program written for n reads only what it also gets here";
     pub const WGP: &str = "LLVM AMDGPUUsage WGP_MODE (gfx10): 0 executes work-groups in CU wavefront execution mode, 1 in WGP mode; RADV writes either (radv_should_use_wgp_mode); where a group runs is placement, the translation's workgroup memory and barriers are Vulkan's";
     pub const ESCOMP: &str = "radeonsi si_state_shaders.cpp si_get_vs_vgpr_comp_cnt (GFX10 ES: the VGPRs are VertexID, UserVGPR1, UserVGPR2 or VSPrimID, UserVGPR3 or InstanceID, loaded in that order up to the count) and RADV radv_postprocess_config (3 when a vertex program needs the instance id, else 0): VGPR5 holds the vertex id and VGPR8 the instance id, the two the translation gives (rdna translate/mem.rs stage_inputs), so 0 and 3 are taken; 1 and 2 load UserVGPR1 and UserVGPR2, whose values no source gives (and 2 may carry VSPrimID), so they are refused by name";
@@ -548,12 +548,12 @@ static FIELDS: &[Fld] = &[
     Fld { row: "sh-0093", sp: Sp::Sh, addr: 0xB1EC, lo: 16, w: 2, inst: 1, stride: 4, def: Def::All, src: src::GATE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
     Fld { row: "sh-0095", sp: Sp::Sh, addr: 0xB204, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0096", sp: Sp::Sh, addr: 0xB204, lo: 16, w: 7, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0100", sp: Sp::Sh, addr: 0xB214, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::MEMBASE, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0100", sp: Sp::Sh, addr: 0xB214, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::MEMBASE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
     Fld { row: "sh-0101", sp: Sp::Sh, addr: 0xB21C, lo: 0, w: 16, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0102", sp: Sp::Sh, addr: 0xB21C, lo: 26, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0103", sp: Sp::Sh, addr: 0xB21C, lo: 22, w: 4, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
     Fld { row: "sh-0104", sp: Sp::Sh, addr: 0xB21C, lo: 16, w: 6, inst: 1, stride: 4, def: Def::All, src: src::SIZING, rule: Rule::Any, refusal: "" },
-    Fld { row: "sh-0106", sp: Sp::Sh, addr: 0xB224, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::MEMBASE, rule: Rule::Only(&[0]), refusal: "ngg_rsrc_bits" },
+    Fld { row: "sh-0106", sp: Sp::Sh, addr: 0xB224, lo: 0, w: 8, inst: 1, stride: 4, def: Def::All, src: src::MEMBASE, rule: Rule::Gated, refusal: "legacy_stage_enabled" },
     Fld { row: "sh-0107", sp: Sp::Sh, addr: 0xB228, lo: 24, w: 1, inst: 1, stride: 4, def: Def::All, src: src::CUGRP, rule: Rule::Counted, refusal: "" },
     Fld { row: "sh-0108", sp: Sp::Sh, addr: 0xB228, lo: 21, w: 1, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Only(&[1, 0]), refusal: "ngg_rsrc_bits" },
     Fld { row: "sh-0109", sp: Sp::Sh, addr: 0xB228, lo: 12, w: 8, inst: 1, stride: 4, def: Def::All, src: src::FLOAT, rule: Rule::Only(&FLOAT_MODE_TAKEN), refusal: "ngg_float_mode" },
@@ -5757,11 +5757,37 @@ fn iface_write(regs: &mut Regs, f: &Fld, k: u32, x: u32) {
 const R8_ROWS: &[&str] = &["ctx-0300", "ctx-0303", "ctx-0304", "ctx-0305", "ctx-0306", "ctx-0307", "ctx-0308", "ctx-0309", "ctx-0310", "ctx-0311", "ctx-0312", "ctx-0313", "ctx-0316", "ctx-0317", "ctx-0318", "ctx-0319", "ctx-0320", "ctx-0321", "ctx-0322", "ctx-0323", "ctx-0324", "ctx-0325", "ctx-0326", "ctx-0327", "ctx-0328", "ctx-0329", "ctx-0330", "ctx-0331", "ctx-0332", "ctx-0333", "ctx-0334", "ctx-0335", "ctx-0336", "ctx-0337", "ctx-0338", "ctx-0339", "ctx-0340", "ctx-0341", "ctx-0342", "ctx-0346", "ctx-0350", "ctx-0356", "ctx-0358", "ctx-0359", "ctx-0360", "ctx-0361", "ctx-0362", "ctx-0363", "ctx-0364", "ctx-0365", "ctx-0366", "ctx-0367", "ctx-0368", "ctx-0369", "ctx-0370", "ctx-0372", "ctx-0373", "ctx-0374", "ctx-0375", "ctx-0376", "ctx-0377", "ctx-0378", "ctx-0379", "ctx-0380", "ctx-0381", "ctx-0382", "ctx-0383", "ctx-0384", "ctx-0385", "ctx-0386", "ctx-0388", "ctx-0389", "ctx-0390", "ctx-0391", "ctx-0392", "ctx-0393", "ctx-0394", "ctx-0395", "desc-0050", "desc-0079", "sh-0002", "sh-0004", "sh-0005", "sh-0006", "sh-0009", "sh-0010", "sh-0011", "sh-0012", "sh-0013", "sh-0014", "sh-0015", "sh-0016", "sh-0017", "sh-0018", "sh-0019", "sh-0020", "sh-0021", "sh-0022", "sh-0023", "sh-0024", "sh-0025", "sh-0026", "sh-0027", "sh-0030", "sh-0032", "sh-0033", "sh-0034", "sh-0035", "sh-0036", "sh-0037", "sh-0038", "sh-0039", "sh-0040", "sh-0041", "sh-0043", "sh-0044", "sh-0045", "sh-0046", "sh-0048", "sh-0049", "sh-0050", "sh-0051", "sh-0052", "sh-0053", "sh-0054", "sh-0055", "sh-0056", "sh-0057", "sh-0058", "sh-0059", "sh-0060", "sh-0061", "sh-0062", "sh-0063", "sh-0064", "sh-0065", "sh-0066", "sh-0067", "sh-0068", "sh-0069", "sh-0070", "sh-0071", "sh-0072", "sh-0073", "sh-0074", "sh-0076", "sh-0077", "sh-0078", "sh-0079", "sh-0080", "sh-0081", "sh-0082", "sh-0083", "sh-0084", "sh-0085", "sh-0086", "sh-0087", "sh-0088", "sh-0089", "sh-0090", "sh-0091", "sh-0092", "sh-0093", "sh-0095", "sh-0096", "sh-0100", "sh-0101", "sh-0102", "sh-0103", "sh-0104", "sh-0106", "sh-0107", "sh-0108", "sh-0109", "sh-0110", "sh-0111", "sh-0112", "sh-0113", "sh-0114", "sh-0115", "sh-0116", "sh-0117", "sh-0118", "sh-0119", "sh-0120", "sh-0121", "sh-0122", "sh-0123", "sh-0124", "sh-0125", "sh-0126", "sh-0130", "sh-0131", "sh-0132", "sh-0133", "sh-0134", "sh-0135", "sh-0136", "sh-0137", "sh-0138", "sh-0142", "sh-0146", "sh-0147", "sh-0148", "sh-0149", "sh-0150", "sh-0152", "sh-0153", "sh-0154", "sh-0155", "sh-0156", "sh-0157", "sh-0158", "sh-0159", "sh-0160", "sh-0161", "sh-0162", "sh-0163", "sh-0164", "sh-0165", "sh-0166", "sh-0167", "sh-0168", "sh-0169", "sh-0170", "sh-0171", "sh-0172", "sh-0173", "sh-0175", "sh-0176", "sh-0177", "sh-0178", "sh-0179", "sh-0180", "sh-0181", "sh-0182", "sh-0183", "sh-0185"];
 
 #[cfg(test)]
-mod r8_tests {
+pub(crate) mod r8_tests {
     use super::*;
 
     fn lane() -> NativeStages {
         NativeStages::with_device(false, DeviceFacts::default())
+    }
+
+    /// The proof of the retirement of the draw gate's rows for SPI_SHADER_PGM_HI_ES_GS (0xB214) and SPI_SHADER_PGM_HI_GS (0xB224)
+    /// (`catalogue/retired.tsv`): the decode takes the NGG program from SPI_SHADER_PGM_LO_ES/HI_ES, so every value of the two high words
+    /// (rows sh-0100 and sh-0106, `Gated` by `legacy_stage_enabled`) leaves the pixel and the vertex stage's spec as it was, and the
+    /// draw gate's tables ask for neither register.
+    pub(crate) fn es_gs_pgm_hi_words_have_no_draw_consumer() -> bool {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let lane = lane();
+        let base = iface_baseline();
+        let (Ok(want_ps), Ok(want_vs)) = (pixel(&lane, &base), vertex(&lane, &base)) else { return false };
+        let rows: Vec<&Fld> = FIELDS.iter().filter(|f| f.row == "sh-0100" || f.row == "sh-0106").collect();
+        if rows.len() != 2 || rows.iter().any(|f| !matches!(f.rule, Rule::Gated) || !matches!(f.addr, 0xB214 | 0xB224)) {
+            return false;
+        }
+        for f in rows {
+            for x in probes(f.w) {
+                let mut regs = base.clone();
+                iface_write(&mut regs, f, 0, x);
+                if pixel(&lane, &regs) != Ok(want_ps.clone()) || vertex(&lane, &regs) != Ok(want_vs.clone()) {
+                    return false;
+                }
+            }
+        }
+        use crate::gpu::native_frame::regs::regvalid::{DRAW_CTX, DRAW_SH, DRAW_UC};
+        DRAW_CTX.iter().chain(DRAW_SH).chain(DRAW_UC).all(|e| !matches!(e.addr, 0xB214 | 0xB224))
     }
 
     /// The values to try in a field of `w` bits: every one of a narrow field, the corners and two bit patterns of a wide one.
@@ -6182,8 +6208,7 @@ mod r8_tests {
         assert_eq!(rows, 10);
     }
 
-    /// The two stages' RSRC, REQ_CTRL, USER_ACCUM and late allocation registers (sh-0002 to 0030 and sh-0095 to 0126, with the NGG stage's
-    /// own HI words): an `Any` field takes every value and changes nothing of either spec, an `Only` field refuses what it does not take,
+    /// The two stages' RSRC, REQ_CTRL, USER_ACCUM and late allocation registers (sh-0002 to 0030 and sh-0095 to 0126): an `Any` field takes every value and changes nothing of either spec, an `Only` field refuses what it does not take,
     /// TRAP_PRESENT passes both values (sh-0027, sh-0126) and keeps its bit for the translator's `s_trap` refusal.
     #[test]
     fn r8_stage_resource_registers_take_or_refuse_every_value() {
@@ -6245,10 +6270,10 @@ mod r8_tests {
                 }
             }
         }
-        assert_eq!(rows, 70);
+        assert_eq!(rows, 68);
     }
 
-    /// The registers of the stages the draw lane does not run (the legacy VS, GS_VS, HS and LS programs; 88 rows of sh-0004 to 0185) are
+    /// The registers of the stages the draw lane does not run (the legacy VS, GS_VS, HS and LS programs and the ES_GS and GS high words; 90 rows of sh-0004 to 0185) are
     /// never read: all ones or zero in every field changes neither stage's spec, and a draw that turns one of those stages on, or has no NGG,
     /// is refused (`legacy_stage_enabled`) before any of them could matter.
     #[test]
@@ -6270,7 +6295,7 @@ mod r8_tests {
                 }
             }
         }
-        assert_eq!(rows, 88);
+        assert_eq!(rows, 90);
         // The gate: LS_EN [1:0], HS_EN 2, ES_EN [4:3], GS_EN 5, VS_EN [7:6] (any value but 0: DS, copy shader, reserved) and PRIMGEN_EN 13.
         let at = ((VGT_SHADER_STAGES_EN - 0x28000) / 4) as usize;
         for bit in 0..8 {

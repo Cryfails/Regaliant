@@ -955,8 +955,9 @@ fn a_new_queue_holds_the_console_defaults() {
     assert_eq!(dispatch(&c), Err("register_unwritten:COMPUTE_USER_DATA_16"));
     put(&mut c, 0xB84C, 16 << 1);
     assert_eq!(dispatch(&c), Ok(()));
-    // A draw on it is refused by the first applied register nothing names (the SH ES/GS program's high word).
-    assert_eq!(draw(&r, AUTO), Err("register_unwritten:SPI_SHADER_PGM_HI_ES_GS"));
+    // A draw on it is no longer refused for the SH ES/GS program's high word: the ES_GS and GS program high words (0xB214, 0xB224) are not
+    // applied on GFX10 (the NGG program is at SPI_SHADER_PGM_LO_ES/HI_ES), and every other register a draw always applies is named by the console.
+    assert_eq!(draw(&r, AUTO), Ok(()));
     // The same queue after a clear state has the console values in the context file and the SH and UCONFIG files as they were.
     let mut after = r.clone();
     after.clear_context();
@@ -969,6 +970,36 @@ fn a_new_queue_holds_the_console_defaults() {
     assert_eq!((rig.reader.reg(Space::Sh, 3), rig.reader.reg(Space::Sh, 4), rig.reader.reg(Space::Sh, 0x204), rig.reader.reg(Space::Sh, 0x107)), (8, 0, 0, 0));
     assert_eq!(rig.reader.reg(Space::Uc, 0x383), 0);
     assert_eq!((rig.bits(Space::Ctx).len(), rig.bits(Space::Sh).len(), rig.bits(Space::Uc).len()), (16, 4, 2));
+}
+
+/// SPI_SHADER_PGM_HI_ES_GS (0xB214) and SPI_SHADER_PGM_HI_GS (0xB224) are not read on GFX10.3 (the NGG program address is SPI_SHADER_PGM_LO_ES and
+/// HI_ES, and the ES_GS and GS program words belong to the legacy stages a draw must have off): a draw whose every other applied register is
+/// written is not refused for them, and the file's bits of those two registers change nothing. Must change nothing: the NGG program's high
+/// word (0xB324) and the NGG stage's resource words still refuse by their own names when unwritten.
+#[test]
+fn the_es_gs_and_gs_program_high_words_are_not_applied_to_a_draw() {
+    for addr in [0xB214u32, 0xB224] {
+        assert!(DRAW_SH.iter().all(|e| e.addr != addr), "{addr:#x}");
+        let mut r = all_applied();
+        assert_eq!(draw(&r, AUTO), Ok(()));
+        let (s, i) = space_of(addr);
+        assert!(!r.proof.written(s, i), "{addr:#x}");
+        assert_eq!(draw(&r, INDEXED), Ok(()));
+        // Written with any value, the draw is the same.
+        for v in [0u32, 0xff, 0xffff_ffff] {
+            put(&mut r, addr, v);
+            assert_eq!(draw(&r, AUTO), Ok(()), "{addr:#x} {v:#x}");
+        }
+    }
+    for (addr, name) in [
+        (0xB324u32, "register_unwritten:SPI_SHADER_PGM_HI_ES"),
+        (0xB228, "register_unwritten:SPI_SHADER_PGM_RSRC1_GS"),
+        (0xB22C, "register_unwritten:SPI_SHADER_PGM_RSRC2_GS"),
+    ] {
+        let mut r = all_applied();
+        unprove(&mut r, addr);
+        assert_eq!(draw(&r, AUTO), Err(name), "{addr:#x}");
+    }
 }
 
 /// The SH registers the console's default table names with one value (the set `Regs::fresh` proves), and the value each takes.
@@ -1594,10 +1625,11 @@ fn a_new_queue_and_clear_state_are_unchanged_and_never_take_the_reset_name() {
     let mut d = all_applied();
     assert_eq!(draw(&d, op::DRAW_INDEX_AUTO), Ok(()));
     d.clear_sh();
-    // (the first register every draw applies that the console does not name: the console's own are proven by the reset)
-    let first_sh = DRAW_SH.iter().find(|e| e.gate == Gate::Always && !Regs::fresh().proof.test(Space::Sh, index_of(Space::Sh, e.addr))).unwrap();
-    let e = draw(&d, op::DRAW_INDEX_AUTO).unwrap_err();
-    assert_eq!(e, format!("register_unset_after_acb_reset:{}", first_sh.name.strip_prefix("register_unwritten:").unwrap()));
+    // (the console's own registers are proven by the reset, and since the ES_GS and GS program high words left the table every SH register a
+    // draw always applies is one the console names: a reset leaves a draw on a fresh queue as it was; the reset name of a register is
+    // tested on the dispatch path above)
+    assert!(DRAW_SH.iter().all(|e| e.gate != Gate::Always || Regs::fresh().proof.test(Space::Sh, index_of(Space::Sh, e.addr))));
+    assert_eq!(draw(&d, op::DRAW_INDEX_AUTO), Ok(()));
     for e in DRAW_SH {
         d.write_by_addr(e.addr, 0);
     }

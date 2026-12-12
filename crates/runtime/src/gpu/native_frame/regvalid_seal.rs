@@ -41,6 +41,10 @@ fn rows() -> &'static HashMap<(bool, &'static str), RegisterRow> {
             let _source = columns.next().unwrap();
             let part = columns.next().unwrap();
             assert_eq!(part, if resolve { "1" } else { "0" });
+            // A retired row (`catalogue/retired.tsv`) names a register the draw gate no longer asks for: it has no entry to seal.
+            if columns.next() == Some("RETIRED") {
+                continue;
+            }
             let row = RegisterRow {
                 key: RowKey { family: "wifdraw", owner, check, part, prerequisite },
                 #[cfg(test)]

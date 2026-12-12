@@ -125,7 +125,7 @@ fn covcb2t2m_level_count_unoffered_stops_by_name() {
         max_extent: vk::Extent3D { width: 16384, height: 16384, depth: 1 }, max_mip_levels, max_array_layers: 2048,
         sample_counts: vk::SampleCountFlags::TYPE_1, max_resource_size: u64::MAX,
     };
-    let req = |levels| Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false, width: 1920, height: 1080, depth: 1, levels, layers: 1 };
+    let req = |levels| Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false, width: 1920, height: 1080, depth: 1, levels, layers: 1, target: false };
     for offered in [1u32, 4, 11, 15] {
         for levels in 1..=16u32 {
             let fits = levels <= offered;
@@ -207,7 +207,7 @@ fn covcb2t2m_level_zero_changes_nothing() {
 #[test]
 fn covcb2t2m_dcc_chain_size_is_the_whole_chain() {
     let t = TargetSpec { base: 0x10bf_9000_00, format: vk::Format::R8G8B8A8_UNORM, width: 512, height: 512, layers: 1, slice: 0, slice_count: 1,
-        sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 };
+        sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain };
     let mut regs = Regs::new();
     set(&mut regs, 0x28EE0 + 4, (27 << 14) | (1 << 24) | (1 << 30));
     let one = super::super::target_spec::dcc_bind(&regs, 1, &t).size.unwrap();
@@ -226,7 +226,7 @@ fn covcb2t2m_dcc_chain_size_is_the_whole_chain() {
 #[test]
 fn covcb2t2m_htile_chain_is_the_whole_chain() {
     let t = TargetSpec { base: 0x10d2_9600_00, format: vk::Format::D32_SFLOAT, width: 1024, height: 1024, layers: 1, slice: 0, slice_count: 1,
-        sw_mode: 24, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 };
+        sw_mode: 24, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain };
     let one = depth_layout::htile_stride(&t, true).unwrap();
     assert_eq!(Ok(one), metaclear::htile_size(1024, 1024, 1, 24, true));
     assert_eq!(metaclear::htile_size_chain(1024, 1024, 1, 24, true, 1, 1), Ok(one));

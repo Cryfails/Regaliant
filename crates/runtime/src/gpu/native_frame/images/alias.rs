@@ -1004,7 +1004,7 @@ pub(crate) mod tests {
         let lo = A + 0x1000_0000;
         let target = TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
             slice: 0, slice_count: 4, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0,
-            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 1, levels: 3 };
+            stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 1, levels: 3, form: ColorForm::Plain };
         let meta = MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
             kind: MetaKind::Dcc { comp_swap: 0, words: [0x0403_0201, 0], shared: false } };
         let regs = Regs::unwritten();
@@ -1080,7 +1080,7 @@ pub(crate) mod tests {
         let lo = A + 0x1000_0000;
         let target = |samples| TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
             slice: 1, slice_count: 1, sw_mode: 24, compressed: true, stencil: false, stencil_base: 0,
-            stencil_tiled: false, stencil_sw_mode: 0, samples };
+            stencil_tiled: false, stencil_sw_mode: 0, samples, mip: 0, levels: 1, form: ColorForm::Plain };
         let meta = |samples| MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
             kind: MetaKind::Cmask { comp_swap: 0, words: [0x0403_0201, 0], samples } };
         let mut regs = Regs::unwritten();

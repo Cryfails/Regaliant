@@ -132,7 +132,7 @@ fn fixm5cube_what_cannot_be_a_cube_is_named() {
 #[test]
 fn fixm5cube_a_square_depth_array_is_made_cube_compatible_when_offered() {
     let features = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
-    let req = |w: u32, h: u32, layers: u32| Request { format: F::D32_SFLOAT, volume: false, cube: false, width: w, height: h, depth: 1, levels: 1, layers };
+    let req = |w: u32, h: u32, layers: u32| Request { format: F::D32_SFLOAT, volume: false, cube: false, width: w, height: h, depth: 1, levels: 1, layers, target: false };
     let fits = ci::CubeLimits { extent: 4096, layers: 256, mips: 13 };
     let asked = std::cell::Cell::new(Vec::new());
     for format in [F::D32_SFLOAT, F::D16_UNORM, F::D32_SFLOAT_S8_UINT, F::D24_UNORM_S8_UINT] {

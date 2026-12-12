@@ -984,7 +984,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if e.width != e.height || e.layers < 6 {
             return Err(name::TEXTURE_DEPTH_CUBE_SHAPE);
         }
-        let req = Request { format: e.format, volume: false, cube: false, width: e.width, height: e.height, depth: 1, levels: e.levels, layers: e.layers };
+        let req = Request { format: e.format, volume: false, cube: false, width: e.width, height: e.height, depth: 1, levels: e.levels, layers: e.layers, target: false };
         let offered = self.create_spec(&req)?.cube_ok;
         self.depth_cube_regrow(io, base, offered)
     }

@@ -140,8 +140,8 @@ fn volume_decode_every_mode_and_slice_range() {
     set(&mut r, ATTRIB, (1 << 12) | (1 << 15));
     assert_eq!(color_target_spec(&r, 0), Err(refusal::TARGET_VOLUME_MSAA_UNMODELED));
     // RESOURCE_TYPE 3 names no image type: refused by the slot decode by its own name (`targets::slot_fields`), and by the view check here.
-    assert_eq!(color_target_view(0, 0, 3 << 24), Err(name::TARGET_VIEW));
-    assert_eq!(color_target_view(0, 0, 2 << 24), Ok((0, 0)));
+    assert_eq!(color_target_view(0, 0, 0, 3 << 24), Err(name::TARGET_VIEW));
+    assert_eq!(color_target_view(0, 0, 0, 2 << 24), Ok(crate::gpu::native_frame::images::target_spec::TargetView { first: 0, last: 0, mip: 0, levels: 1 }));
 }
 
 #[test]

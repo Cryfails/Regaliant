@@ -642,7 +642,7 @@ fn the_depth_stencil_and_htile_ranges_of_a_target_must_not_overlap() {
 }
 
 fn colour_target(format: vk::Format, width: u32, height: u32, layers: u32, sw_mode: u32) -> TargetSpec {
-    TargetSpec { base: 0x10_0000_0000, format, width, height, layers, slice: 0, slice_count: 1, sw_mode, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1 }
+    TargetSpec { base: 0x10_0000_0000, format, width, height, layers, slice: 0, slice_count: 1, sw_mode, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, mip: 0, levels: 1, form: ColorForm::Plain }
 }
 
 /// ALIAS-10: every swizzle mode a colour target's registers can name (COLOR_SW_MODE is 5 bits) has a layout or a refusal by the layout's own name,

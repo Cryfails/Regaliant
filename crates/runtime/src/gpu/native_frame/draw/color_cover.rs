@@ -253,7 +253,7 @@ mod tests {
     }
 
     fn target(format: vk::Format) -> ColorTarget {
-        ColorTarget { slot: 0, base: 0x10_0000, width: 64, height: 64, format, sw_mode: 0, slices: (0, 0) }
+        ColorTarget { slot: 0, base: 0x10_0000, width: 64, height: 64, format, swz: 0, sw_mode: 0, slices: (0, 0), mip: 0, volume: false }
     }
 
     fn targets(format: vk::Format) -> Targets {
@@ -265,7 +265,7 @@ mod tests {
     fn depth_target() -> crate::gpu::native_frame::targets::DepthTarget {
         crate::gpu::native_frame::targets::DepthTarget {
             base: 0x20_0000, stencil_base: 0x30_0000, width: 64, height: 64, format: vk::Format::D32_SFLOAT_S8_UINT,
-            has_depth: true, has_stencil: true, slices: (0, 0), sw_modes: [0; 2], htile: None,
+            has_depth: true, has_stencil: true, slices: (0, 0), mip: 0, sw_modes: [0; 2], htile: None,
         }
     }
 

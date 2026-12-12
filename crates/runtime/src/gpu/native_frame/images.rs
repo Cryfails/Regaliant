@@ -1417,6 +1417,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.shadow_parked(r.base, end);
         self.fills_subtract(r.base, end);
         self.refills.meta.subtract(r.base, end);
+        // A write over a surface's metadata ends what the engine knew of it (`images/metastate.rs`, ALIAS-12).
+        self.meta_reset_over(r.base, end);
     }
 }
 
@@ -1937,6 +1939,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
         self.refills.fills.clear();
         self.refills.meta = metaclear::Pending::default();
+        self.meta_reset_all();
         self.invalidate_unknown_depth_writes();
         self.invalidate_unknown_color_writes();
     }
@@ -1967,6 +1970,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.refills.meta.add(r.base, r.base.saturating_add(r.len), word);
+        // A whole fill of a compressed surface's metadata with an uncompressed word makes its data bytes plain (`images/metastate.rs`, ALIAS-12).
+        self.meta_fill_state(r, word);
     }
 
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {

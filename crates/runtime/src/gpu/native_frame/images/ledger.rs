@@ -1525,8 +1525,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             return rdna::decide!(P, evaluation, "draw.target.create_reshape.refused", Err(why));
         }
-        if reshaped == Some(true) {
-            // A fill during creation cannot certify bytes after the preceding shape's writer.
+        let synced = self.refills.refill.reshape_synced.take() == Some(base);
+        if reshaped == Some(true) && !synced {
+            // A fill during creation cannot certify bytes after the preceding shape's writer (unless `reshape_sync` wrote the old shape back
+            // to the arena first: the fill then read the writer's own bytes, ALIAS-14 e).
             self.contents.ledger.log_removal(base, "create_reshaped(Replace): take_rows after the creation, the new image unproven".to_string());
             self.contents.ledger.take_rows(base);
             self.unprove(base);

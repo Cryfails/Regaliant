@@ -643,3 +643,64 @@ fn the_depth_stencil_and_htile_ranges_of_a_target_must_not_overlap() {
     assert!(!ranges_overlap(&[Some((0, 10)), None, None]));
     assert!(!ranges_overlap(&[None, None, None]));
 }
+
+fn colour_target(format: vk::Format, width: u32, height: u32, layers: u32, sw_mode: u32) -> TargetSpec {
+    TargetSpec { base: 0x10_0000_0000, format, width, height, layers, slice: 0, slice_count: 1, sw_mode, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 }
+}
+
+/// ALIAS-10: every swizzle mode a colour target's registers can name (COLOR_SW_MODE is 5 bits) has a layout or a refusal by the layout's own name,
+/// and a linear one (mode 0) has the natural pitch of its width (addrlib `HwlComputeSurfaceInfoLinear`: `PowTwoAlign(width, 256 / elementBytes)`,
+/// Mesa `ac_init_cb_surface`: the CB has no pitch register, a custom pitch is a multiple of 256 B in MIP0_WIDTH).
+#[test]
+fn every_target_sw_mode_has_a_layout_or_a_named_refusal() {
+    let formats = [
+        (vk::Format::R8_UNORM, 1u32), (vk::Format::R8G8_UNORM, 2), (vk::Format::R8G8B8A8_UNORM, 4),
+        (vk::Format::R16G16B16A16_SFLOAT, 8), (vk::Format::R32G32B32A32_SFLOAT, 16),
+    ];
+    for sw_mode in 0..32u32 {
+        for (format, bytes) in formats {
+            for layers in [1u32, 6] {
+                let t = colour_target(format, 100, 50, layers, sw_mode);
+                let desc = target_desc(&t, false).unwrap_or_else(|why| panic!("mode {sw_mode} {format:?}: {why}"));
+                let want = 100u32.next_multiple_of(256 / bytes);
+                assert_eq!(desc.linear_pitch, (sw_mode == 0).then_some(want), "mode {sw_mode} {format:?}");
+                match NativeLayout::for_game(&desc) {
+                    Ok(layout) if sw_mode == 0 => {
+                        assert!(layout.linear);
+                        assert_eq!((layout.mips[0].pitch, layout.slice_size), (want, u64::from(want) * 50 * u64::from(bytes)), "{format:?}");
+                        assert_eq!(target_bytes(&t, false).map(|r| r.len), Ok(u64::from(layers) * u64::from(want) * 50 * u64::from(bytes)));
+                    }
+                    Ok(layout) => assert!(!layout.linear, "mode {sw_mode}"),
+                    Err(why) => {
+                        // A refusal is the layout's own name: never the missing pitch of a linear mode, never an unmodeled slice term.
+                        assert_ne!(why.name(), "detile_linear_pitch_missing", "mode {sw_mode} {format:?}");
+                        assert_ne!(why.name(), "detile_slice_xor_unmodeled", "mode {sw_mode} {format:?}");
+                        assert!(sw_mode != 0, "the linear mode has a layout");
+                    }
+                }
+            }
+        }
+    }
+    // A width a custom pitch already aligned (a multiple of 256 B) is its own pitch.
+    for (format, bytes) in formats {
+        let width = 4096 / bytes;
+        assert_eq!(target_desc(&colour_target(format, width, 8, 1, 0), false).unwrap().linear_pitch, Some(width));
+    }
+}
+
+/// Must change nothing: a linear depth target has no source for its layout and refuses by the missing pitch; a tiled colour target's description
+/// carries no pitch.
+#[test]
+fn a_linear_depth_target_and_a_tiled_colour_target_are_as_before() {
+    let depth = TargetSpec { format: vk::Format::D32_SFLOAT, ..colour_target(vk::Format::R32_SFLOAT, 100, 50, 1, 0) };
+    let desc = target_desc(&depth, true).unwrap();
+    assert_eq!(desc.linear_pitch, None);
+    assert_eq!(NativeLayout::for_game(&desc).unwrap_err().name(), "detile_linear_pitch_missing");
+    assert_eq!(target_bytes(&depth, true), Err("detile_linear_pitch_missing"));
+    for sw_mode in [25u32, 27] {
+        assert_eq!(target_desc(&colour_target(vk::Format::R16G16B16A16_SFLOAT, 3840, 2160, 1, sw_mode), false).unwrap().linear_pitch, None);
+    }
+    // A linear multisampled colour target is still refused by the multisample layout.
+    let msaa = TargetSpec { samples: 4, ..colour_target(vk::Format::R8G8B8A8_UNORM, 64, 64, 1, 0) };
+    assert!(NativeLayout::for_game_msaa(&target_desc(&msaa, false).unwrap(), 4).is_err());
+}

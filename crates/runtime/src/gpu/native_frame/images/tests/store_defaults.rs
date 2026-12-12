@@ -82,9 +82,9 @@ fn assert_store<D: ImageDiagnostics>(
     assert_eq!((staging.capacity(), *staging_bytes), (0, 0));
     assert!(live_staging.is_none() && scratch.is_none());
 
-    let refill::RefillState { voided, fills, meta, transfer_caps, refill } = refills;
+    let refill::RefillState { voided, fills, meta, meta_states, transfer_caps, refill } = refills;
     assert_eq!((voided.len(), fills.capacity()), (0, 0));
-    assert!(meta.is_empty() && transfer_caps.is_none());
+    assert!(meta.is_empty() && transfer_caps.is_none() && meta_states.is_empty());
     meta.add(4, 8, 0x0102_0304);
     assert_eq!(meta.find(4, 8), metaclear::Found::Whole(metaclear::MetaFill {
         lo: 4, hi: 8, word: 0x0102_0304, index: 0,

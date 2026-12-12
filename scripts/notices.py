@@ -45,11 +45,15 @@ BY_HAND = {
 SINGLE_FILES = [rf'licen[cs]e{EXT}', rf'copying{EXT}']
 NOTICE_FILE = rf'notice{EXT}'
 # License texts of crates that ship none: iced's from its repository; rspirv and spirv are
-# Apache-2.0 with no NOTICE file upstream, so the license text itself.
+# Apache-2.0 with no NOTICE file upstream, so the license text itself. spirv-tools-sys builds
+# SPIRV-Tools' sources (v2025.1: Apache-2.0, a LICENSE and no NOTICE file upstream) into dsport.exe
+# and ships them without that file; the SPIR-V headers beside them carry their own notice
+# (`spirv_headers_notice`).
 UPSTREAM_TEXTS = {
     'iced-x86': ('MIT', 'third_party/licenses/iced-x86.txt'),
     'rspirv': ('Apache-2.0', 'third_party/licenses/Apache-2.0.txt'),
     'spirv': ('Apache-2.0', 'third_party/licenses/Apache-2.0.txt'),
+    'spirv-tools-sys': ('Apache-2.0', 'third_party/licenses/Apache-2.0.txt'),
 }
 WIDTH = 78
 
@@ -259,12 +263,29 @@ license files.
 """
 
 
+def spirv_headers_notice(meta):
+    """The SPIR-V headers spirv-tools-sys builds SPIRV-Tools with (their tables are in dsport.exe):
+    the Khronos notice their files carry, taken from the main header's opening comment."""
+    p = next((p for p in meta['packages'] if p['name'] == 'spirv-tools-sys'), None)
+    if p is None:
+        fail('spirv-tools-sys not in the dependency graph')
+    h = Path(p['manifest_path']).parent / 'spirv-headers' / 'include' / 'spirv' / 'unified1' / 'spirv.h'
+    if not h.is_file():
+        fail(f'no SPIR-V header at {h}')
+    m = re.match(r'\s*/\*(.*?)\*/', read(h), re.S)
+    if m is None or 'Permission is hereby granted' not in m.group(1):
+        fail(f'no notice at the top of {h}')
+    lines = [re.sub(r'^\*\* ?', '', l.strip()) for l in m.group(1).strip().splitlines()]
+    return '\n'.join(lines).strip() + '\n'
+
+
 def main():
     meta = metadata()
     sections = [
         ('Rust crates', crates_section(linked_crates(meta))),
         ('mimalloc (built by libmimalloc-sys): the memory allocator', mimalloc_notice(meta)),
         ('zstd (built by zstd-sys): the game read from and written to a .zar archive', zstd_notice(meta)),
+        ('SPIR-V headers (built by spirv-tools-sys with SPIRV-Tools): the renderer\'s shader checks', spirv_headers_notice(meta)),
         ('LibAtrac9 (third_party/libatrac9): ATRAC9 decoding', read(ROOT / 'third_party/libatrac9/LICENSE')),
         ('minimp3 (third_party/minimp3): MP3 decoding (CC0, no notice required)', read(ROOT / 'third_party/minimp3/LICENSE')),
         ('Mesa addrlib: the gfx10 surface layout tables and logic (crates/runtime/src/gpu/swizzle_tables.rs, tiling.rs)',

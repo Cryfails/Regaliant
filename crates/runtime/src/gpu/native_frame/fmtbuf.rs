@@ -215,6 +215,24 @@ fn identity_like(dst_sel: u16, comps: u8, used: u8) -> bool {
     })
 }
 
+/// Whether a store whose `Mapped` still carries a swizzle word (`identity_like` said no) is nevertheless one the store route serves, for
+/// the first `used` components of the data. A store applies no swizzle (the word is the loads'), so what matters is which memory channel
+/// each component of the data would land in. The sources, each named:
+/// * RDNA 2 ISA 8.1.4 (Table 31): the BUFFER_STORE_FORMAT_* instructions take the data format and the DST_SEL from the resource, and "DST_SEL
+///   identity: Depending on the number of components in the data-format, this is: X000, XY00, XYZ0, or XYZW". A component the format has
+///   selecting its own channel, and a component past the format selecting the constant 0, is that identity (`store_dst_sel_identity`).
+/// * `store_dst_sel_past_format_unwritten` (best evidence, G391): a component past the format selecting the constant 1 names no memory
+///   channel either, and the store writes only the format's own components (8.1.4: what is written "is controlled by the resource format
+///   field"); the load side already takes W = 1 past the format as the Vulkan default (`identity_like`), X, Y and Z get the same rule.
+/// Everything else (a component the format has selecting a constant or another channel, a channel selector past the format) has no text
+/// that says what the store writes: it stays `buffer_swizzle_unsupported`.
+fn store_dst_sel_ok(dst_sel: u16, comps: u8, used: u8) -> bool {
+    (0..u32::from(used.min(4))).all(|i| {
+        let s = (dst_sel >> (3 * i)) & 7;
+        if i < u32::from(comps) { s == sel(i) } else { s == 0 || s == 1 }
+    })
+}
+
 /// The format id (32 bits per component, four components) that types the null slot of an unbound V# for a code of this number class
 /// (`texel_view`): float for a class the code does not say (`NumClass::Any`).
 fn unbound_format(class: NumClass) -> u16 {
@@ -1021,9 +1039,10 @@ fn decide_texel_view<const SEALED: bool, P: rdna::seal::EvaluationPolicy>(
         let info = TexelInfo { stride: m.bytes, index_scale: 0, count: 0, bound: 0, swizzle, lead: 0, back: 0 };
         return Ok((TexelBind::View { format: m.format, range: 0 }, m.class, info));
     }
-    // A store applies the swizzle of no instruction the ISA defines (DST_SEL is the resource's for the store-format instructions, with
-    // no text on what it does to the data written).
-    if m.swizzle != 0 && mine.iter().any(|t| t.store) {
+    // A store applies the swizzle of no instruction the ISA defines (DST_SEL is the resource's for the store-format instructions): only the
+    // DST_SELs that name the ISA's own identity for the format (`store_dst_sel_ok`: X000, XY00, XYZ0, or a constant 1 past the format) are
+    // served, the word stays the loads' (`m.swizzle` is not changed); any other selector has no text on what the store writes.
+    if m.swizzle != 0 && mine.iter().any(|t| t.store) && !store_dst_sel_ok(v.dst_sel, m.comps, used) {
         return Err(refusal::SWIZZLE_UNSUPPORTED);
     }
     // What a texel buffer view of the card cannot serve, each by the rule that says so (Vulkan, "Buffer Views" and "Format features"):
@@ -1698,6 +1717,111 @@ mod tests {
         assert_eq!(view(&v, &[&own, &plain]), Ok((vk::Format::R8G8B8A8_UNORM, 0)));
         v.dst_sel = BGRA;
         assert_eq!(view(&v, &[&access(false, Some(57)), &plain]), Err(refusal::SWIZZLE_UNSUPPORTED));
+    }
+
+    /// The live title's store (`fixlive7`): a V# of format 62 (32_32_UINT), DST_SEL 0x02c, stride 256, 256 records, a `buffer_store_format_xyzw`.
+    fn live_store_view(
+        words: [u32; 4], store: bool, supports: &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, comps: u8,
+    ) -> Result<(TexelBind, NumClass, TexelInfo), &'static str> {
+        use rdna::translate::fmtplan::TexelAccess;
+        let v = crate::gpu::desc::Vsharp::decode(&words);
+        let a = TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps, idxen: true, offset: 0, dynamic: false, own_format: None };
+        texel_view(&Limits::GUARANTEED, supports, &v, &[&a], NumClass::Any, true, v.stride, 65536, 0)
+    }
+
+    fn live_v_sharp(dst_sel: u16, format: u16, swizzle_enable: bool, oob: u32) -> [u32; 4] {
+        [0, 256 << 16 | u32::from(swizzle_enable) << 31, 256, u32::from(dst_sel) | u32::from(format) << 12 | oob << 28]
+    }
+
+    /// Every DST_SEL value of a store4 against a table written from RDNA 2 ISA 8.1.4: the V#'s DST_SEL is served when the base served it (the
+    /// loads' identity form) or when each component the format has selects its own channel and each past it selects the constant 0 (the ISA's
+    /// identity X000, XY00, XYZ0) or 1 (`store_dst_sel_past_format_unwritten`).
+    #[test]
+    fn store_dst_sel_every_value() {
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let mut served_new = 0;
+        for format in [20u16, 62, 72, 75, 56] {
+            let comps = map(format, IDENTITY).unwrap().comps;
+            for dst in 0..4096u16 {
+                let eff = crate::gpu::desc::effective_dst_sel(dst);
+                let base_served = map_used(format, dst, 4).map(|m| m.swizzle == 0);
+                let identity_by_isa = (0..4u32).all(|i| {
+                    let s = (eff >> (3 * i)) & 7;
+                    if i < u32::from(comps) { s == sel(i) } else { s <= 1 }
+                });
+                let got = live_store_view(live_v_sharp(dst, format, false, 0), true, &all, 4);
+                // (The oracle: a refusal of the format or other names is as the base's; the swizzle refusal is the table's.)
+                let want_refused = base_served == Ok(false) && !identity_by_isa;
+                assert_eq!(got == Err(refusal::SWIZZLE_UNSUPPORTED), want_refused, "format {format} dst_sel {dst:#05x}");
+                if base_served == Ok(false) && identity_by_isa {
+                    served_new += 1;
+                    assert!(got.is_ok(), "format {format} dst_sel {dst:#05x}: {got:?}");
+                }
+            }
+        }
+        assert!(served_new > 0);
+        // The ISA's own identities, by name.
+        for (format, dst) in [(20u16, 4u16), (62, 4 | 5 << 3), (72, 4 | 5 << 3 | 6 << 6), (62, 4 | 5 << 3 | 1 << 6 | 1 << 9)] {
+            assert!(live_store_view(live_v_sharp(dst, format, false, 0), true, &all, 4).is_ok(), "format {format} dst_sel {dst:#05x}");
+        }
+    }
+
+    /// The live V# (format 62, DST_SEL 0x02c): a card that offers the storage texel buffer gets the view of R32G32_UINT over the whole range;
+    /// a card that offers none gets the raw route (with the view's reason); a swizzled V# has no view whatever the card offers.
+    #[test]
+    fn the_live_v_sharp_store_is_a_view_or_raw() {
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        let none = |_: vk::Format, _: vk::FormatFeatureFlags| false;
+        let xy00 = 4 | 5 << 3;
+        for oob in [0, 3] {
+            let (bind, class, info) = live_store_view(live_v_sharp(xy00, 62, false, oob), true, &all, 4).unwrap();
+            assert_eq!(bind, TexelBind::View { format: vk::Format::R32G32_UINT, range: 65536 }, "oob {oob}");
+            assert_eq!(class, NumClass::Uint);
+            assert_eq!(info.stride, 8, "the element's bytes");
+            let (bind, _, _) = live_store_view(live_v_sharp(xy00, 62, false, oob), true, &none, 4).unwrap();
+            assert!(matches!(bind, TexelBind::Raw { view_refusal: refusal::FORMAT_UNSUPPORTED, .. }), "oob {oob}: {bind:?}");
+            for card in [&all as &dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool, &none] {
+                let (bind, _, _) = live_store_view(live_v_sharp(xy00, 62, true, oob), true, card, 4).unwrap();
+                assert!(matches!(bind, TexelBind::Raw { view_refusal: refusal::SWIZZLED_ADDRESSING, .. }), "oob {oob}: {bind:?}");
+            }
+        }
+    }
+
+    /// Must change nothing: a load of any DST_SEL is as the base served it (a load never refuses for its swizzle, and keeps the word: a load4
+    /// of X, Y, 0, 0 reads W = 0, Table 37); a store the base served is served with the same word; a store2 over Z = R stays served.
+    #[test]
+    fn store_dst_sel_changes_nothing_the_base_served() {
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        for dst in 0..4096u16 {
+            let load = live_store_view(live_v_sharp(dst, 62, false, 0), false, &all, 4);
+            assert_ne!(load, Err(refusal::SWIZZLE_UNSUPPORTED), "dst_sel {dst:#05x}");
+            let m = map_used(62, dst, 4).unwrap().for_load(dst, 4);
+            assert_eq!(load.unwrap().2.swizzle, m.swizzle, "dst_sel {dst:#05x}");
+        }
+        let (_, _, info) = live_store_view(live_v_sharp(4 | 5 << 3, 62, false, 0), false, &all, 4).unwrap();
+        assert_eq!(info.swizzle, (4 | 5 << 3) ^ IDENTITY);
+        // A store the base served: the identity, X, Y, 0, 1 and Z = R with only two components taken.
+        for (dst, comps) in [(IDENTITY, 4u8), (4 | 5 << 3 | 1 << 9, 4), (4 | 5 << 3 | 4 << 6, 2)] {
+            let (_, _, info) = live_store_view(live_v_sharp(dst, 62, false, 0), true, &all, comps).unwrap();
+            assert_eq!(info.swizzle, 0, "dst_sel {dst:#05x}");
+        }
+        // A load and a store of XY00 in one resource: served, the load keeps the word.
+        use rdna::translate::fmtplan::TexelAccess;
+        let a = |store| TexelAccess { pc: 0, res: 0, store, class: NumClass::Any, comps: 4, idxen: true, offset: 0, dynamic: false, own_format: None };
+        let v = crate::gpu::desc::Vsharp::decode(&live_v_sharp(4 | 5 << 3, 62, false, 0));
+        let (_, _, info) = texel_view(&Limits::GUARANTEED, &all, &v, &[&a(false), &a(true)], NumClass::Any, true, 256, 65536, 0).unwrap();
+        assert_eq!(info.swizzle, (4 | 5 << 3) ^ IDENTITY);
+    }
+
+    /// Still refused by name (no text says what the store writes): a component the format has selecting a constant, a permutation of the
+    /// format's own channels, a channel selector for a component past the format.
+    #[test]
+    fn store_dst_sel_without_a_source_stays_refused() {
+        let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+        for dst in [4u16 | 0 << 3, 4 | 1 << 3, 5 | 4 << 3, 5 | 4 << 3 | 1 << 9, 4 | 5 << 3 | 4 << 6, 4 | 5 << 3 | 0 << 6 | 6 << 9, 6 | 5 << 3] {
+            assert_eq!(live_store_view(live_v_sharp(dst, 62, false, 0), true, &all, 4), Err(refusal::SWIZZLE_UNSUPPORTED), "dst_sel {dst:#05x}");
+            assert_eq!(live_store_view(live_v_sharp(dst, 62, true, 0), true, &all, 4), Err(refusal::SWIZZLE_UNSUPPORTED), "swizzled, dst_sel {dst:#05x}");
+        }
     }
 
     #[test]

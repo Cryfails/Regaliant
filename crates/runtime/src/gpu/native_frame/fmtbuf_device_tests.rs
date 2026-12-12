@@ -464,15 +464,22 @@ struct Case {
     soff: Option<u32>,
     /// A V# in AMD's swizzled layout: the index stride code (word 3 bits 22:21), ADD_TID and OOB_SELECT (round 9). None: the linear layout.
     swz: Option<(u32, bool, u32)>,
+    /// The V#'s DST_SEL (`IDENTITY` unless a test names another).
+    dst_sel: u16,
 }
 
 impl Case {
     fn new(id: u16, stride: u32, offset: u32, base: u64, records: u32) -> Case {
-        Case { id, stride, offset, base, records, class: NumClass::Any, voff: 0, soff: None, swz: None }
+        Case { id, stride, offset, base, records, class: NumClass::Any, voff: 0, soff: None, swz: None, dst_sel: IDENTITY }
     }
 
     fn swizzled(mut self, is_code: u32, add_tid: bool, oob: u32) -> Case {
         self.swz = Some((is_code, add_tid, oob));
+        self
+    }
+
+    fn with_dst_sel(mut self, dst_sel: u16) -> Case {
+        self.dst_sel = dst_sel;
         self
     }
 
@@ -485,10 +492,10 @@ impl Case {
     fn vsharp(&self) -> Vsharp {
         // OOB_SELECT 0 (index and offset) for a V# with a stride, 3 (raw, the bytes) for a stride of 0; DST_SEL the identity.
         if let Some((is_code, add_tid, oob)) = self.swz {
-            return Vsharp::decode(&[0, self.stride << 16 | 1 << 31, self.records, u32::from(IDENTITY) | u32::from(self.id) << 12 | is_code << 21 | u32::from(add_tid) << 23 | oob << 28]);
+            return Vsharp::decode(&[0, self.stride << 16 | 1 << 31, self.records, u32::from(self.dst_sel) | u32::from(self.id) << 12 | is_code << 21 | u32::from(add_tid) << 23 | oob << 28]);
         }
         let oob = if self.stride == 0 { 3 } else { 0 };
-        Vsharp::decode(&[0, self.stride << 16, self.records, u32::from(IDENTITY) | u32::from(self.id) << 12 | oob << 28])
+        Vsharp::decode(&[0, self.stride << 16, self.records, u32::from(self.dst_sel) | u32::from(self.id) << 12 | oob << 28])
     }
 
     /// The bytes bound for the V#: its extent, or (a swizzled V#) `fmtbuf::swizzled_bytes` with no reach proof (the whole rest of the
@@ -1262,6 +1269,26 @@ fn a_swizzled_formatted_buffer_is_loaded_and_stored_at_the_swizzled_bytes() {
     for case in swizzled_format_cases() {
         check_load(c, case, &l, &no_view, Some(refusal::SWIZZLED_ADDRESSING));
         check_store(c, case, &l, &no_view, Some(refusal::SWIZZLED_ADDRESSING));
+    }
+}
+
+/// The live title's store (`fixlive7`): BUFFER_STORE_FORMAT_XYZW over a 32_32_UINT V# (format 62) whose DST_SEL is 0x02c (X, Y, 0, 0: the
+/// ISA's identity for a two-component format, RDNA 2 ISA 8.1.4), stride 256. The store writes the format's two components and nothing
+/// else, on the linear layout and on AMD's swizzled one (the live V# is one of them), by the raw route (a card with no view).
+#[test]
+fn a_formatted_store_of_the_isa_identity_writes_the_two_components() {
+    let _g = crate::mem::test_state::DEVICE.lock();
+    let Some(c) = device() else { return };
+    let l = Limits::GUARANTEED;
+    let xy00: u16 = 4 | 5 << 3;
+    for case in [
+        Case::new(62, 256, 0, 0, 16).with_dst_sel(xy00),
+        Case::new(62, 256, 0, 0, 16).with_dst_sel(xy00).swizzled(0, false, 0),
+        Case::new(62, 256, 0, 0, 16).with_dst_sel(xy00).swizzled(0, true, 0),
+        Case::new(62, 256, 0, 0, 16).with_dst_sel(xy00).swizzled(0, false, 3),
+        Case::new(62, 256, 8, 0, 16).with_dst_sel(4 | 5 << 3 | 1 << 6 | 1 << 9),
+    ] {
+        check_store(c, case, &l, &no_view, None);
     }
 }
 

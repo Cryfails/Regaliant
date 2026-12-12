@@ -6076,7 +6076,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 let key = format!("{n}|{}|{:#05x}|{}|{accesses}", v.format, v.dst_sel, v.stride);
                                 let detail = format!("({n}): V# format {} dst_sel {:#05x} stride {}; accesses {accesses}", v.format, v.dst_sel, v.stride);
                                 if self.texel_log.borrow_mut().note(key, &detail) {
-                                    crate::info!("DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {}; accesses {accesses}", v.format, v.dst_sel, v.stride, v.num_records);
+                                    crate::info!("DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {} swz {} tid {} is {} oob {}; accesses {accesses}", v.format, v.dst_sel, v.stride, v.num_records, v.swizzle_en(), v.add_tid, (v.raw[3] >> 21) & 3, v.oob_select);
                                 }
                                 Why::at(n, base)
                             })?;

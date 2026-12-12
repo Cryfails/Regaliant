@@ -346,6 +346,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
         rsrc1: RSRC1_BASELINE,
         // The program names v0 to v3: the allocation of VGPRS 0 (4 dwords encoded in wave64, 8 allocated) is enough.
         vgprs: Ok(rdna::vgprs::Extent { fixed: 4, relative: false }),
+        uses: Ok(reguse::Uses::default()),
         denorm32_left: false,
     }
 }
@@ -744,7 +745,7 @@ fn cs_every_compute_register_field_follows_its_rule() {
                     }
                 }
             }
-            FieldRule::NoEffect | FieldRule::WaveOnly | FieldRule::NoEffectWithoutTrap => {
+            FieldRule::NoEffect | FieldRule::WaveOnly | FieldRule::NoEffectWithoutTrap | FieldRule::ProgramUse => {
                 // Every value of the field leaves the launch exactly as the zero value does (an exception enable with TRAP_PRESENT clear:
                 // the saved frames' RSRC2 has it clear; `cs_exception_enables_count_only_with_a_trap_handler` tests the set bit).
                 let mut seen = Vec::new();
@@ -908,7 +909,7 @@ fn cs_wave_sizing_fields_take_every_value_are_counted_and_the_saved_registers_co
             assert_eq!(wave_only_nonzero(&r), vec![f.name], "{} = {v:#x} is counted by its own name", f.name);
         }
     }
-    assert_eq!(n, 44, "the fields that size, place, pace or trace waves");
+    assert_eq!(n, 45, "the fields that size, place, pace or trace waves (WGP_MODE joined them)");
 }
 
 #[test]
@@ -939,13 +940,85 @@ fn cs_exception_enables_count_only_with_a_trap_handler_and_priv_and_the_rest_sti
             }
         }
     }
-    // Where it must change nothing: the other refusals are as they were. PRIV, FWD_PROGRESS (RSRC1) and SHARED_VGPR_CNT (RSRC3) at 1, and a
-    // scratch ring enabled (SCRATCH_EN is Unmodeled, so the TMPRING_SIZE it would read stays unread only while it is 0).
-    for (row, name, addr) in [("sh-0227", refusal::REG_FIELD_UNDEFINED, 0xB848), ("sh-0223", refusal::REG_FIELD_UNDEFINED, 0xB848), ("sh-0276", refusal::REG_FIELD_UNDEFINED, 0xB8A0), ("sh-0234", refusal::REG_FIELD_UNMODELED, 0xB84C)] {
+}
+
+/// Rows sh-0227 PRIV, sh-0223 FWD_PROGRESS, sh-0234 SCRATCH_EN, sh-0276 SHARED_VGPR_CNT (`FieldRule::ProgramUse`): the value 1 passes for a
+/// program whose code cannot see it and is refused by the rule's own name for one that can; 0 passes for every program (the game's value).
+#[test]
+fn cs_program_use_rules_priv_fwd_scratch_shared() {
+    use reguse::Uses;
+    let none = Uses::default();
+    // (row, uses that make the field visible, the name, the detail address)
+    let cases: [(&str, Uses, &str, u32); 5] = [
+        ("sh-0227", Uses { names_ttmp: true, ..none }, refusal::PRIV_TRAP_HANDLER_MODE, 0xB848),
+        ("sh-0227", Uses { reads_hw_state: true, ..none }, refusal::PRIV_TRAP_HANDLER_MODE, 0xB848),
+        ("sh-0223", Uses { memory_read_loop: true, ..none }, refusal::FWD_PROGRESS_MEMORY_READ_LOOP, 0xB848),
+        ("sh-0234", Uses { scratch_touched: true, ..none }, refusal::SCRATCH_OFFSET_READ, 0xB84C),
+        ("sh-0276", none, refusal::SHARED_VGPR_REACHABLE, 0xB8A0),
+    ];
+    for (row, uses, name, addr) in cases {
+        let f = FIELDS.iter().find(|f| f.row == row).unwrap();
+        let top = f.mask() >> f.lo;
+        for v in 0..=top {
+            for visible in [false, true] {
+                let (mut c, r) = with_field(f, v);
+                let mut p = program(vec![]);
+                p.rsrc2 = r.get(Space::Sh, REG_RSRC2);
+                if row == "sh-0276" {
+                    // SHARED_VGPR_CNT is visible only to a program that can index past its private VGPRs (M0-relative access).
+                    p.vgprs = Ok(rdna::vgprs::Extent { fixed: 4, relative: visible });
+                } else if visible {
+                    p.uses = Ok(uses);
+                }
+                c.consumer.store = Arc::new(OneStore(Some(p)));
+                let got = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+                if v != 0 && visible {
+                    assert_eq!(got, Verdict::SkipDetail(name, addr), "{row} = {v} visible");
+                    assert!(c.recorded.lock().is_empty());
+                } else {
+                    assert_eq!(got, Verdict::Done, "{row} = {v} visible {visible}");
+                    assert_eq!(c.recorded.lock().len(), 1);
+                }
+            }
+        }
+    }
+    // A program the scan could not read is refused by the scan's own name for the three code-dependent fields, never for SHARED_VGPR_CNT.
+    for (row, addr) in [("sh-0227", 0xB848u32), ("sh-0223", 0xB848), ("sh-0234", 0xB84C)] {
         let f = FIELDS.iter().find(|f| f.row == row).unwrap();
         let (mut c, r) = with_field(f, 1);
-        assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::SkipDetail(name, addr), "{row}");
-        assert!(c.recorded.lock().is_empty());
+        let mut p = program(vec![]);
+        p.rsrc2 = r.get(Space::Sh, REG_RSRC2);
+        p.uses = Err("program_use_decode_failed");
+        c.consumer.store = Arc::new(OneStore(Some(p)));
+        assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::SkipDetail("program_use_decode_failed", addr), "{row}");
+    }
+    let f = FIELDS.iter().find(|f| f.row == "sh-0276").unwrap();
+    let (mut c, r) = with_field(f, 1);
+    let mut p = program(vec![]);
+    p.uses = Err("program_use_decode_failed");
+    c.consumer.store = Arc::new(OneStore(Some(p)));
+    assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Done);
+    // The saved frames' words (all four fields zero) are never looked at: the same dispatch with every flag of the record set.
+    let mut p = program(vec![]);
+    p.uses = Ok(Uses { names_ttmp: true, reads_hw_state: true, scratch_touched: true, memory_read_loop: true });
+    assert_eq!(registers_refusal(&regs(), &p, true), None);
+    assert_eq!(program_use_refusal(&regs(), &p), None);
+}
+
+/// Rows sh-0230 WGP_MODE, sh-0225 MEM_ORDERED: both values pass with the same recorded launch.
+#[test]
+fn cs_wgp_mode_and_mem_ordered_take_both_values_with_one_launch() {
+    let mut seen = Vec::new();
+    for (row, bit) in [("sh-0230", 29u32), ("sh-0225", 30)] {
+        let f = FIELDS.iter().find(|f| f.row == row).unwrap();
+        assert_eq!(f.lo, bit);
+        for v in [0, 1] {
+            let (mut c, r) = with_field(f, v);
+            assert_eq!(c.consumer.dispatch(&at(), &direct_packet([3, 2, 1], 0), PROG, &r), Verdict::Done, "{row} = {v}");
+            let rec = c.recorded.lock();
+            seen.push(format!("{:?}", rec[0]));
+        }
+        assert!(seen.windows(2).all(|w| w[0] == w[1]), "{row}: {seen:?}");
     }
 }
 
@@ -1090,21 +1163,23 @@ fn cs_the_compute_register_table_names_each_row_once_and_the_baseline_passes() {
     let mut r = Regs::new();
     r.set(Space::Sh, REG_RSRC2, RSRC2);
     assert_eq!(registers_refusal(&r, &p, true), Some((refusal::FLOAT_MODE_DIFFERS, 0xB848)), "an RSRC1 of 0 differs from the program's own mode");
-    // Only MEM_ORDERED (bit 30, not a float field: still the saved frames' value) is left of the saved frames' mode: its own refusal.
+    // MEM_ORDERED 0 (bit 30, not a float field) is no longer refused: it changes nothing a program reads.
     let mut r = regs();
     r.set(Space::Sh, REG_RSRC1, RSRC1_BASELINE & !(1 << 30));
     let mut q = program(vec![]);
     q.rsrc1 = RSRC1_BASELINE & !(1 << 30);
-    assert_eq!(registers_refusal(&r, &q, true), Some((refusal::REG_FIELD_UNMODELED, 0xB848)));
-    // Two fields wrong at once: the first in table order is the detail (RSRC1 FWD_PROGRESS before RSRC3 SHARED_VGPR_CNT; both refused).
+    assert_eq!(registers_refusal(&r, &q, true), None);
+    // Two program-use fields refused at once: the first in table order is the detail (RSRC1 FWD_PROGRESS before RSRC3 SHARED_VGPR_CNT).
     let mut q = program(vec![]);
     q.rsrc1 = RSRC1_BASELINE | 1 << 31;
+    q.uses = Ok(reguse::Uses { memory_read_loop: true, ..Default::default() });
+    q.vgprs = Ok(rdna::vgprs::Extent { fixed: 4, relative: true });
     let mut r = regs();
     r.set(Space::Sh, 0x212, RSRC1_BASELINE | 1 << 31);
     r.set(Space::Sh, 0x228, 1);
-    assert_eq!(registers_refusal(&r, &q, true), Some((refusal::REG_FIELD_UNDEFINED, 0xB848)));
+    assert_eq!(registers_refusal(&r, &q, true), Some((refusal::FWD_PROGRESS_MEMORY_READ_LOOP, 0xB848)));
     r.set(Space::Sh, 0x212, RSRC1_BASELINE);
-    assert_eq!(registers_refusal(&r, &p, true), Some((refusal::REG_FIELD_UNDEFINED, 0xB8A0)));
+    assert_eq!(registers_refusal(&r, &q, true), Some((refusal::SHARED_VGPR_REACHABLE, 0xB8A0)));
     // The sizing fields that only paced waves no longer refuse, however many are set at once.
     let mut r = regs();
     for f in FIELDS.iter().filter(|f| f.rule == FieldRule::WaveOnly) {
@@ -3036,9 +3111,10 @@ pub(super) mod seam_consumer {
         let mut r = regs_for(READER_AT, TABLE);
         r.set(Space::Sh, 0x212, 0);
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::FLOAT_MODE_DIFFERS, 0xB848));
+        // A float-mode field that differs from the program's own refuses (the register-field rules are the same through this consumer).
         let mut r = regs_for(READER_AT, TABLE);
-        r.set(Space::Sh, 0x228, 1);
-        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::REG_FIELD_UNDEFINED, 0xB8A0));
+        r.set(Space::Sh, 0x212, RSRC1_BASELINE & !(1 << 21));
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), p, &r), Verdict::SkipDetail(refusal::FLOAT_MODE_DIFFERS, 0xB848));
         assert_eq!(t.holes.0.len(), 2);
         assert!(t.gpu.lock().runs.is_empty());
         // Where it must change nothing: the registers of the saved frames run as before.

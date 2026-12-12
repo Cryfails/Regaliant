@@ -1088,6 +1088,8 @@ pub(crate) struct Facts {
     pub rsrc1: u32,
     /// The program's highest named VGPR plus one, made once from the stored code when the program is added (`CsProgram::vgprs`).
     pub vgprs: Result<rdna::vgprs::Extent, &'static str>,
+    /// What the program's code does with PRIV, FWD_PROGRESS, SCRATCH_EN and SHARED_VGPR_CNT (`CsProgram::uses`), scanned once at insert.
+    pub uses: Result<crate::gpu::native_frame::compute::reguse::Uses, &'static str>,
     pub rsrc2: u32,
     pub local_size: [u32; 3],
     pub bindings: Vec<CsBinding>,
@@ -1182,6 +1184,7 @@ impl ComputeIndex {
             program_id: program.id(),
             rsrc1: regs.rsrc1,
             vgprs: rdna::vgprs::vgpr_extent_bounded_words(&program.cs.code).map_err(|r| r.name),
+            uses: crate::gpu::native_frame::compute::reguse::uses_of_words(&program.cs.code, regs.rsrc2),
             rsrc2: regs.rsrc2,
             local_size: spec.cs_local_size,
             bindings: resources.iter().map(|r| CsBinding { res: r.res, kind: r.kind, writes: r.writes }).collect(),
@@ -1236,7 +1239,12 @@ impl ComputeIndex {
         if many.is_empty() {
             return Err(lookup::STORE_MISS);
         }
-        let same: Vec<&Facts> = many.into_iter().filter(|f| f.rsrc2 == header.rsrc2 && f.local_size == header.local).collect();
+        // The stored header that is the dispatch's own word comes first; failing one, a header that differs only in the exception enables
+        // of a program with no trap handler (`rsrc2_matches_header`: the translation reads none of those bits).
+        let mut same: Vec<&Facts> = many.iter().copied().filter(|f| f.rsrc2 == header.rsrc2 && f.local_size == header.local).collect();
+        if same.is_empty() {
+            same = many.into_iter().filter(|f| crate::gpu::native_frame::compute::rsrc2_matches_header(header.rsrc2, f.rsrc2) && f.local_size == header.local).collect();
+        }
         if same.is_empty() {
             return Err(lookup::STORE_HEADER_UNMATCHED);
         }
@@ -1278,9 +1286,13 @@ impl ComputeIndex {
     ) -> Result<&Facts, &'static str> {
         let forms = self.by_id.get(id).ok_or(lookup::STORE_MISS)?;
         let key = rsrc1 & TRANSLATION_RSRC1_MASK;
-        let mut candidates = forms.iter().filter(|f| {
-            f.rsrc2 == header.rsrc2 && f.local_size == header.local && f.rsrc1 & TRANSLATION_RSRC1_MASK == key
-        }).peekable();
+        // The stored word equal to the dispatch's own first; else one that differs only in the exception enables of a program with no
+        // trap handler (`rsrc2_matches_header`).
+        let select = |relaxed: bool| forms.iter().filter(move |f| {
+            let header_matches = if relaxed { crate::gpu::native_frame::compute::rsrc2_matches_header(header.rsrc2, f.rsrc2) } else { f.rsrc2 == header.rsrc2 };
+            header_matches && f.local_size == header.local && f.rsrc1 & TRANSLATION_RSRC1_MASK == key
+        });
+        let mut candidates = select(select(false).next().is_none()).peekable();
         let Some(first) = candidates.peek().copied() else {
             return Err(lookup::STORE_HEADER_UNMATCHED);
         };
@@ -1357,7 +1369,7 @@ impl ComputeIndex {
 
     fn program_of(&self, facts: &Facts) -> Result<CsProgram, &'static str> {
         let object = *self.objects.get(&facts.program_id).ok_or(lookup::STORE_NOT_READY)?;
-        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs, denorm32_left: facts.denorm32_left })
+        Ok(CsProgram { object, bindings: facts.bindings.clone(), rsrc2: facts.rsrc2, rsrc1: facts.rsrc1, vgprs: facts.vgprs, uses: facts.uses, denorm32_left: facts.denorm32_left })
     }
 
     fn slots_of(&self, facts: &Facts) -> Result<ComputeSlots, &'static str> {

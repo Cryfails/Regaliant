@@ -497,6 +497,7 @@ fn program(bindings: Vec<CsBinding>) -> CsProgram {
             fixed: 0,
             relative: false,
         }),
+        uses: Ok(reguse::Uses::default()),
         denorm32_left: false,
     }
 }
@@ -1178,7 +1179,15 @@ fn overwrite_operands(cases: &mut Cases) {
 fn register_domains(cases: &mut Cases) {
     let mut prog = program(Vec::new());
     let mut regs = Regs::new();
-    for f in FIELDS.iter().filter(|f| f.space == Space::Sh) {
+    // The rules `Undefined` and `Unmodeled` are kept for any field a source leaves open or defines and nothing models; no field of the
+    // table holds them now (every compute field has its rule), so each is exercised on a stand-in field of COMPUTE_VMID, whose real rule
+    // (`WaveOnly`) no dispatch reads: the sealed branches keep their cases.
+    let stand_ins = [
+        Field { row: "stand-in", name: "stand-in Undefined field", space: Space::Sh, index: 0x214, lo: 0, bits: 4, rule: FieldRule::Undefined, why: "" },
+        Field { row: "stand-in", name: "stand-in Unmodeled field", space: Space::Sh, index: 0x214, lo: 0, bits: 4, rule: FieldRule::Unmodeled(1), why: "" },
+    ];
+    let fields: Vec<Field> = FIELDS.iter().chain(stand_ins.iter()).filter(|f| f.space == Space::Sh).copied().collect();
+    for f in fields.iter() {
         let max = f.mask() >> f.lo;
         // Field rules read only the comparison listed in FIELDS. The named
         // threshold and its adjacent encodings exhaust each ordering class.

@@ -813,7 +813,7 @@ fn decide_check_store_header_match<P: EvaluationPolicy>(
     regs: &Regs,
     prog: &CsProgram,
 ) -> bool {
-    if local == prog.object.local_size && regs.get(Space::Sh, REG_RSRC2) == prog.rsrc2 {
+    if local == prog.object.local_size && rsrc2_matches_header(regs.get(Space::Sh, REG_RSRC2), prog.rsrc2) {
         rdna::decide!(
             P,
             evaluation,

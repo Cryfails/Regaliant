@@ -305,7 +305,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             Some(p) => {
                 if let Some(scope) = trace.scope() {
                     for (part, (index, mask, want)) in [
-                        (REG_RSRC2, u32::MAX, p.rsrc2),
+                        (REG_RSRC2, rsrc2_compare_mask(p.rsrc2), p.rsrc2 & rsrc2_compare_mask(p.rsrc2)),
                         (REG_NUM_THREAD_X, 0xffff, p.object.local_size[0]),
                         (REG_NUM_THREAD_X + 1, 0xffff, p.object.local_size[1]),
                         (REG_NUM_THREAD_X + 2, 0xffff, p.object.local_size[2]),
@@ -319,7 +319,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         scope.native(*at, ShadowCheck::StoreHeaderMatch.rule(), part as u8, outcome, have.map(u64::from), Some(refusal::REGS_DIFFER_HEADER));
                     }
                 }
-                if local != p.object.local_size || regs.get(Space::Sh, REG_RSRC2) != p.rsrc2 {
+                if local != p.object.local_size || !rsrc2_matches_header(regs.get(Space::Sh, REG_RSRC2), p.rsrc2) {
                     out.push(Reason::own(refusal::REGS_DIFFER_HEADER));
                 }
             }
@@ -2731,6 +2731,9 @@ fn observe_register_fields(regs: &Regs, prog: Option<&CsProgram>, initiator: u32
         }
     }
     if let Some(prog) = prog {
+        if let Some((name, _)) = program_use_refusal(regs, prog) {
+            out.push(Reason::own(name));
+        }
         if let Some((name, _)) = vgpr_refusal(regs.get(Space::Sh, REG_RSRC1) & checks().vgpr_mask, prog, initiator & INITIATOR_W32 == 0) {
             out.push(Reason::own(name));
         }

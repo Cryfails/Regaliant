@@ -891,11 +891,17 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
     let killed = depth_block::color_killed(dctl, over, || facts.z_test || facts.s_test);
     let alpha_to_mask = ctx(regs, 0x28B70);
     let invoked = |color: bool| admit_pixel_invocation(&mut rdna::seal::Evaluation::off(), shader, alpha_to_mask, facts, color);
+    // Third pass (covdbs3, row 47): DISABLE_COLOR_ON_VALIDATION stays refused with a colour slot. The sources that name the field: Mesa `gfx103.json` and AMD
+    // `gc_10_3_0_sh_mask.h` (bit 7 of DB_RENDER_OVERRIDE2, no description), radeonsi `si_state.c` (the whole page text searched in four parts: no write of the field; only
+    // `R_02800C_DB_RENDER_OVERRIDE` is reset to 0 in the preamble and `si_emit_db_render_state` writes DB_RENDER_CONTROL and DB_RENDER_OVERRIDE2's other fields),
+    // RADV `radv_cmd_buffer.c` and PAL `gfx9GraphicsPipeline.cpp` (no write). No text says what "validation" is or which colour it disables, so the PS5's result is
+    // unknowable and no PC form exists for an unknown meaning. The saved frames set it in no draw: DB_RENDER_OVERRIDE2 (0x28010) is 0 in all 56892 draws and 36084
+    // dispatches of the four saves scanned (`coverage/cmdscan-pair/regvals.tsv`), so the count of draws that set it is 0.
     if any_color && over2 & (1 << 7) != 0 {
         refuse(refusal::TARGET_COLOR_KILL_UNMODELED)?;
     }
     // DB_DFSM_CONTROL.PUNCHOUT_MODE FORCE_ON and RESERVED on a pixel stage that runs.
-    if depth_block::dfsm_punchout_forced(ctx(regs, 0x28038), ctx(regs, 0x28C44)) && invoked(any_color || killed) {
+    if depth_block::dfsm_punchout_forced(ctx(regs, 0x28038), ctx(regs, 0x28C44), depth_block::ps_allows_punchout(ctx(regs, 0x2823C), shader)) && invoked(any_color || killed) {
         refuse(refusal::DFSM_PUNCHOUT_FORCED)?;
     }
     // DB_EQAA (0x28804): the one-sample rule admits the intersection hint with the EQAA fields clear.
@@ -3546,6 +3552,32 @@ mod tests {
             or_bits(&mut r, 0x2880C, 1 << 10);
             assert_eq!(decode(&r, none).is_ok(), mode == 0 || mode == 2, "mode {mode} with EXEC_ON_NOOP");
         }
+        // Third pass (covdbs3, row 61): with binning allowed or forced, FORCE_ON on a program PAL's `PsAllowsPunchout` allows (CB_SHADER_MASK set, no KILL_ENABLE, no
+        // EXEC_ON_HIER_FAIL or EXEC_ON_NOOP, Z_ORDER EARLY_Z_THEN_LATE_Z) is the plain launch the engine reads AUTO as; one it does not allow, and RESERVED, stay refused.
+        let mut checked = 0;
+        for (shader, mask, mode, refused) in [
+            (1u32 << 4, 0xFu32, 1u32, false), (1 << 4, 0xF, 3, true), (1 << 4, 0xF, 0, false), (1 << 4, 0xF, 2, false),
+            (0, 0xF, 1, true), (1 << 5, 0xF, 1, true), ((1 << 4) | (1 << 6), 0xF, 1, true), ((1 << 4) | (1 << 9), 0xF, 1, true),
+            ((1 << 4) | (1 << 10), 0xF, 1, true), (1 << 4, 0, 1, true),
+        ] {
+            for binner in [0u32, 1, 2, 3] {
+                let mut plain = all_targets();
+                set(&mut plain, 0x2880C, shader);
+                set(&mut plain, 0x2823C, mask);
+                set(&mut plain, 0x28C44, binner);
+                set(&mut plain, 0x28038, 2);
+                let want = decode(&plain, all_sel(&plain));
+                let mut r = plain.clone();
+                set(&mut r, 0x28038, mode);
+                let got = decode(&r, all_sel(&r));
+                if want.is_ok() {
+                    checked += 1;
+                    assert_eq!(got, if refused && binner < 2 { Err(refusal::DFSM_PUNCHOUT_FORCED) } else { want }, "shader {shader:#x} mask {mask:#x} mode {mode} binning mode {binner}");
+                }
+                assert_eq!(depth_block::dfsm_punchout_forced(mode, binner, depth_block::ps_allows_punchout(mask, shader)), refused && binner < 2, "pure rule: shader {shader:#x} mask {mask:#x} mode {mode} binning {binner}");
+            }
+        }
+        assert!(checked >= 16, "the decode of the plain draw ran for {checked} cases");
         // The game's word (FORCE_OFF) with every other bit pattern of the register: POPS_DRAIN_PS_ON_OVERLAP and DISALLOW_OVERFLOW change nothing.
         for word in [0x2u32, 0x6, 0xA, 0xE, 0xFFFF_FFF2] {
             let mut r = all_targets();
@@ -3599,12 +3631,47 @@ mod tests {
         // SEPARATE_HIZS_FUNC_ENABLE (bit 11 of DB_RENDER_OVERRIDE2): HIZ_ZFUNC (14:12), HIS_SFUNC_FF (17:15), HIS_SFUNC_BF (20:18) against ZFUNC (6:4),
         // STENCILFUNC (10:8) and STENCILFUNC_BF (22:20). all_targets: ZFUNC LESS (1), both stencil functions NEVER (0), both tests running.
         let word = |z: u32, ff: u32, bf: u32| (1u32 << 11) | (z << 12) | (ff << 15) | (bf << 18);
-        for (over2, refused) in [(word(1, 0, 0), false), (word(2, 0, 0), true), (word(1, 3, 0), true), (word(1, 0, 7), true), (word(7, 7, 7), true), (0x1F_F000, false)] {
+        // Third pass (covdbs3): a hierarchical function that accepts every relation the per-pixel one accepts (`covers`: ALWAYS, and LESS_EQUAL beside LESS) skips nothing
+        // the per-pixel test passes, so only a function that refuses a relation the per-pixel function accepts (EQUAL beside LESS) is refused.
+        for (over2, refused) in [(word(1, 0, 0), false), (word(2, 0, 0), true), (word(1, 3, 0), false), (word(1, 0, 7), false), (word(7, 7, 7), false), (word(3, 0, 0), false), (word(0, 0, 0), true), (word(4, 0, 0), true), (0x1F_F000, false)] {
             let mut r = all_targets();
             set(&mut r, 0x28010, over2);
             // Second pass (rows 51 to 54): the plane has no tile surface, so no hierarchical test exists to have a function; with one the functions are compared.
             assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{over2:#x}");
             assert_eq!(depth_block::hier_refusal(0, over2, 0, ctx(&r, 0x28800), 3 | (1 << 29), 1, true, true), refused.then_some(refusal::DB_HIER_FUNC_SEPARATE), "tiled {over2:#x}");
+        }
+        // The relation sets, every pair: `covers(own, per_pixel)` is "own accepts at least what per_pixel accepts" (CompareFrag is the bit set less 1, equal 2, greater 4).
+        for own in 0..8u32 {
+            for per_pixel in 0..8u32 {
+                let accepts = |f: u32, rel: u32| f & rel != 0;
+                assert_eq!(depth_block::covers(own, per_pixel), [1u32, 2, 4].into_iter().all(|rel| !accepts(per_pixel, rel) || accepts(own, rel)), "own {own} per-pixel {per_pixel}");
+            }
+        }
+        // The stencil functions take the same rule: STENCILFUNC (10:8) and STENCILFUNC_BF (22:20) against HIS_SFUNC_FF and HIS_SFUNC_BF, with the depth function equal.
+        {
+            let mut r = all_targets();
+            set(&mut r, 0x28800, 1 | 2 | 4 | (1 << 4) | (1 << 7) | (3 << 8) | (1 << 20));
+            let dctl = ctx(&r, 0x28800);
+            let tiled = 3 | (1 << 29);
+            let over2 = |z: u32, ff: u32, bf: u32| (1u32 << 11) | (z << 12) | (ff << 15) | (bf << 18);
+            for (ff, bf, refused) in [(3u32, 1u32, false), (7, 7, false), (3, 3, false), (2, 1, true), (3, 2, true), (1, 1, true)] {
+                assert_eq!(depth_block::hier_refusal(0, over2(1, ff, bf), 0, dctl, tiled, 1, true, true), refused.then_some(refusal::DB_HIER_FUNC_SEPARATE), "ff {ff} bf {bf}");
+            }
+        }
+        // FORCE_HIZ_ENABLE beside a depth export (third pass): a promise against the depth function leaves the hierarchical test exact (`conservative_matches`):
+        // GREATER_THAN_Z (2) beside LESS (1) and LESS_EQUAL (3), LESS_THAN_Z (1) beside GREATER (4) and GREATER_EQUAL (6); every other pairing, and no promise, stays refused.
+        for promise in 0..4u32 {
+            for zfunc in 0..8u32 {
+                let shader = 1 | (promise << 13);
+                let dctl = 1 | 2 | (zfunc << 4);
+                let exact = matches!((promise, zfunc), (1, 4 | 6) | (2, 1 | 3));
+                assert_eq!(depth_block::conservative_matches(shader, dctl), exact, "promise {promise} zfunc {zfunc}");
+                let got = depth_block::hier_refusal(1, 0, shader, dctl, 3 | (1 << 29), 1, true, true);
+                assert_eq!(got.is_none(), exact, "FORCE_ENABLE beside the export, promise {promise} zfunc {zfunc}");
+                // A depth test that is off has no direction to promise against; a stencil export is not helped by the depth promise.
+                assert!(depth_block::hier_refusal(1, 0, shader, dctl, 3 | (1 << 29), 1, false, true).is_some());
+                assert!(depth_block::hier_refusal(1 << 2, 0, shader | 2, dctl, 3 | (1 << 29), 1, true, true).is_some(), "HiS forced beside a stencil export");
+            }
         }
         // A function of a test that does not run is read by nothing; the enable clear leaves every function alone.
         let mut r = all_targets();

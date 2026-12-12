@@ -11,6 +11,26 @@
 use super::refusal;
 
 /// DB_RENDER_CONTROL.DEPTH_COPY (bit 2) and STENCIL_COPY (bit 3).
+///
+/// Third pass (covdbs3, rows 3 and 4). What the PS5 result is, read from radeonsi (Mesa 26.3.2, Debian `src/gallium/drivers/radeonsi/gfx/si_blit.c`, the one place
+/// the bits are set; `si_state.c` `si_emit_db_render_state` writes them):
+/// * `si_blit_dbcb_copy`: `if (planes & PIPE_MASK_Z) sctx->dbcb_depth_copy_enabled = true; if (planes & PIPE_MASK_S) sctx->dbcb_stencil_copy_enabled = true;`
+///   then, per level, layer and sample, `zsurf.texture = &src->buffer.b.b; ... cbsurf = zsurf; cbsurf.texture = &dst->buffer.b.b; cbsurf.format = dst->buffer.b.b.format;`
+///   `sctx->dbcb_copy_sample = sample;` and `util_blitter_custom_depth_stencil(sctx->blitter, &zsurf, &cbsurf, 1 << sample, sctx->custom_dsa_flush, 1.0f);`
+///   (`assert(sctx->gfx_level < GFX11)`: the bits are the RDNA1 and 2 depth block's).
+/// * `si_emit_db_render_state`: `db_render_control |= S_028000_DEPTH_COPY(sctx->dbcb_depth_copy_enabled) | S_028000_STENCIL_COPY(sctx->dbcb_stencil_copy_enabled) |
+///   S_028000_COPY_CENTROID(1) | S_028000_COPY_SAMPLE(sctx->dbcb_copy_sample);`
+/// So the result is: a draw of the blitter's geometry whose bound colour surface (a texture of the depth plane's own texel size, the flushed depth texture) receives, at
+/// each pixel and each sample the draw covers (the sample mask names one), the depth value (DEPTH_COPY) or the stencil byte (STENCIL_COPY) of the bound plane at that
+/// sample (COPY_SAMPLE; COPY_CENTROID is always set beside it, so the sample is the covered one: best evidence, named `copy_covered_sample`, no AMD text defines the
+/// centroid bit). The shader's own colour is not what is written.
+/// The PC way is a draw whose pixel stage reads the plane's value at its own position and sample and writes it as the colour (the draw's own geometry, scissor and
+/// sample mask decide what is covered; nothing is read back to the CPU). The engine's whole-plane copies (`planes::export_plane`, `plane_msaa::record_copy`) move a plane
+/// for a lent depth image, not for the pixels a draw covers, and a copy limited to a rectangle would copy pixels the geometry does not cover (the draw's vertices are
+/// the game's GPU data, and a RECTLIST draw is refused at the topology, `rect_list_unsupported`). That pixel stage is a new mechanism (a plane-fetch fragment form
+/// of the draw: the plane bound read-only as an input attachment or a sampled view beside the same plane as the depth attachment), not built in this piece; the two rows stay
+/// `db_render_control_unsupported`, named for exactly that. The saved frames never set either bit (`coverage/cmdscan/regvals.tsv`: DB_RENDER_CONTROL is 0x10 or 0x60 in
+/// every draw of seven saves).
 pub(super) const COPY_BITS: u32 = 0xC;
 /// DB_RENDER_CONTROL.COPY_CENTROID (bit 7) and COPY_SAMPLE (bits 11:8): the centroid and sample a copy reads. Read only by a copy
 /// (Mesa `gfx103.json` field names; radeonsi sets them beside DEPTH_COPY and STENCIL_COPY), so with both copy bits clear they name nothing.
@@ -36,15 +56,35 @@ pub(super) fn color_killed(dctl: u32, over: u32, tests_can_fail: impl FnOnce() -
 }
 
 /// DB_DFSM_CONTROL.PUNCHOUT_MODE (bits 1:0): AUTO (0) and FORCE_OFF (2, what RADV writes) leave the pixel stage launched for every fragment the tests
-/// pass; FORCE_ON (1) forces the depth block to cull pixel-stage launches by a rule no source gives, and RESERVED (3) is undefined.
+/// pass; FORCE_ON (1) makes the depth block cull pixel-stage launches in a binner batch, and RESERVED (3) is undefined.
 /// Second pass (covdbs2, row 61): the punch-out is the depth block's culling of launches in the deferred shading the binner batches
 /// (PAL `PsAllowsPunchout` beside `DetermineBinningOnOff`, the two decisions PAL makes together); with PA_SC_BINNER_CNTL_0.BINNING_MODE
 /// (0x28C44 bits 1:0, enum BinningMode) at DISABLE_BINNING_USE_NEW_SC (2) or DISABLE_BINNING_USE_LEGACY_SC (3) no batch is formed, the punch-out has
 /// nothing to cull in, and every mode is the plain launch of the tested fragments (best evidence, named `dfsm_needs_binning`: no source states the
-/// punch-out in a draw with binning disabled; RADV writes FORCE_OFF always). With binning allowed (0) or forced on (1) a forced mode stays refused.
+/// punch-out in a draw with binning disabled; RADV writes FORCE_OFF always).
+/// Third pass (covdbs3, row 61): with binning allowed (0) or forced on (1), FORCE_ON on a draw whose pixel program PAL's `PsAllowsPunchout` allows is the
+/// culling the hardware's AUTO does on that same program (`gfx9GraphicsPipeline.cpp`, quoted in `ps_allows_punchout`): the engine already reads AUTO as the
+/// plain launch (a fragment the punch-out culls is one a later fragment overwrites, with no side effect to lose: the program has no kill, no
+/// EXEC_ON_HIER_FAIL, no EXEC_ON_NOOP and tests early), so FORCE_ON there is the plain launch too (best evidence, named `punchout_allowed_is_auto`).
+/// FORCE_ON on a program PAL does not allow, and RESERVED, stay refused: no source gives the cull a forced mode makes where the program has a side
+/// effect (a kill, a store another reader sees) or tests late; its result is the hardware's, unknowable from any text. The saved frames set only FORCE_OFF
+/// (value 2, 113592 draws and 51564 dispatches of seven saves, `coverage/cmdscan/regvals.tsv`).
 #[inline]
-pub(super) fn dfsm_punchout_forced(word: u32, binner: u32) -> bool {
-    matches!(word & 3, 1 | 3) && binner & 3 < 2
+pub(super) fn dfsm_punchout_forced(word: u32, binner: u32, ps_allows: bool) -> bool {
+    binner & 3 < 2 && match word & 3 {
+        3 => true,
+        1 => !ps_allows,
+        _ => false,
+    }
+}
+
+/// PAL `GraphicsPipeline::PsAllowsPunchout` (`gfx9GraphicsPipeline.cpp`, about line 2279, quoted in `coverage/public/r6c`):
+/// `(cbShaderMask != 0) && (KILL_ENABLE == 0) && (EXEC_ON_HIER_FAIL == 0) && (EXEC_ON_NOOP == 0) && (Z_ORDER == EARLY_Z_THEN_LATE_Z)`,
+/// from CB_SHADER_MASK (0x2823C) and DB_SHADER_CONTROL (KILL_ENABLE bit 6, Z_ORDER bits 5:4, EXEC_ON_HIER_FAIL bit 9, EXEC_ON_NOOP bit 10;
+/// enum ZOrder 1 is EARLY_Z_THEN_LATE_Z, `gfx9_plus_merged_enum.h`).
+#[inline]
+pub(super) fn ps_allows_punchout(cb_shader_mask: u32, shader: u32) -> bool {
+    cb_shader_mask != 0 && shader & ((1 << 6) | (1 << 9) | (1 << 10)) == 0 && (shader >> 4) & 3 == 1
 }
 
 const FORCE_ENABLE: u32 = 1;
@@ -78,9 +118,16 @@ pub(super) fn tile_planes(zinfo: u32, sinfo: u32) -> (bool, bool) {
 /// HIS_SFUNC_FF 17:15, HIS_SFUNC_BF 20:18, enum CompareFrag as ZFUNC 6:4, STENCILFUNC 10:8 and STENCILFUNC_BF 22:20): a function that differs from
 /// the per-pixel one, for a test that runs, on a plane with a tile surface whose hierarchical test is not forced off, is a second test the native draw does
 /// not make. Equal functions are the same test; a test forced off (FORCE_DISABLE) reads no function; a plane with no tile surface has no hierarchical test.
+/// Third pass (covdbs3, rows 20 to 22, 30, 51 to 54): a hierarchical function that accepts every relation the per-pixel one accepts skips nothing the
+/// per-pixel test passes (`covers`), so it too is the same test; FORCE_HIZ_ENABLE beside a depth export that promises its direction against the depth function
+/// (`conservative_matches`) tests what the per-pixel test tests. What stays refused is exactly the hardware's own tile-bounds result: a function that refuses a
+/// relation the per-pixel test accepts, FORCE_ENABLE of a hierarchical test beside an export that makes no such promise, and the reserved value 3 (no source
+/// defines it: `gfx103.json` and `gc_10_3_0_sh_mask.h` name it FORCE_RESERVED). The hardware's culling is no metadata the engine's plain images hold: reproducing the
+/// HTILE bounds of a PS5 surface is hardware internals, not the PC way.
 pub(super) fn hier_refusal(over: u32, over2: u32, shader: u32, dctl: u32, zinfo: u32, sinfo: u32, z_test: bool, s_test: bool) -> Option<&'static str> {
     let (tile_z, tile_s) = tile_planes(zinfo, sinfo);
-    let exports_z = shader & 1 != 0;
+    // Third pass (covdbs3): a depth export that promises its direction against a depth test that fails the other way leaves the hierarchical test exact.
+    let exports_z = shader & 1 != 0 && !(z_test && conservative_matches(shader, dctl));
     let exports_s = shader & 6 != 0;
     let fields = [((over, 0), exports_z, tile_z), ((over, 2), exports_s, tile_s), ((over, 4), exports_s, tile_s), ((over >> 13, 0), false, tile_z)];
     for ((word, lo), exports, tiled) in fields {
@@ -90,7 +137,7 @@ pub(super) fn hier_refusal(over: u32, over2: u32, shader: u32, dctl: u32, zinfo:
         }
     }
     if over2 & (1 << 11) != 0 {
-        let differs = |own: u32, per_pixel: u32| own & 7 != per_pixel & 7;
+        let differs = |own: u32, per_pixel: u32| !covers(own, per_pixel);
         let his_off = (over >> 2) & 3 == FORCE_DISABLE && (over >> 4) & 3 == FORCE_DISABLE;
         if (z_test && tile_z && over & 3 != FORCE_DISABLE && differs(over2 >> 12, dctl >> 4))
             || (s_test && tile_s && !his_off && (differs(over2 >> 15, dctl >> 8) || differs(over2 >> 18, dctl >> 20)))
@@ -99,6 +146,29 @@ pub(super) fn hier_refusal(over: u32, over2: u32, shader: u32, dctl: u32, zinfo:
         }
     }
     None
+}
+
+/// Whether the hierarchical function `own` accepts every relation the per-pixel function accepts (third pass, covdbs3, rows 51 to 54). `CompareFrag` is a
+/// bit set over the relations of the incoming value to the stored one: bit 0 less, bit 1 equal, bit 2 greater (NEVER 0, LESS 1, EQUAL 2, LESS_EQUAL 3,
+/// GREATER 4, NOT_EQUAL 5, GREATER_EQUAL 6, ALWAYS 7; Mesa `gfx103.json` enum CompareFrag). The hierarchical test is an acceleration that may skip only a
+/// tile in which no pixel can pass (Mesa `ac_descriptors.h`, HTILE definitions: an expansion of the Z bounds is "No change to image data. It only affects
+/// subsequent Z tests", and `FORCE_FULL_Z_RANGE` "makes the HW ignore the Z bounds"), so a function that accepts at least what the per-pixel test accepts
+/// skips nothing the per-pixel test passes and the stored values are the per-pixel test's alone (best evidence, named `hier_func_superset_is_exact`). One that
+/// refuses a relation the per-pixel test accepts can skip a tile whose pixels pass: the result is the hardware's tile bounds, which a native image does not have.
+#[inline]
+pub(super) fn covers(own: u32, per_pixel: u32) -> bool {
+    per_pixel & !own & 7 == 0
+}
+
+/// DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT (bits 14:13, enum ConservativeZExport: 1 EXPORT_LESS_THAN_Z, 2 EXPORT_GREATER_THAN_Z) against the depth function
+/// (DB_DEPTH_CONTROL.ZFUNC, bits 6:4): a promise that the exported depth is not greater than the interpolated one (as Vulkan's `DepthLess`) leaves a test
+/// that fails a greater incoming value (GREATER, GREATER_EQUAL) with the same fragments failing at the interpolated depth, and a promise of not less (`DepthGreater`)
+/// does the same for LESS and LESS_EQUAL; the early test at the interpolated value, the one a hierarchical test makes, then leaves the result alone (Vulkan,
+/// Fragment Operations: with those modes "the implementation may perform depth bounds test before fragment shading and perform an additional depth test
+/// immediately after that using the interpolated depth value"). Best evidence, named `hiz_with_conservative_export`.
+#[inline]
+pub(super) fn conservative_matches(shader: u32, dctl: u32) -> bool {
+    matches!(((shader >> 13) & 3, (dctl >> 4) & 7), (1, 4 | 6) | (2, 1 | 3))
 }
 
 /// What a draw whose depth test can fail needs of its colour write (rows 68 and 69, second pass): DB_DEPTH_CONTROL.ENABLE_COLOR_WRITES_ON_DEPTH_FAIL

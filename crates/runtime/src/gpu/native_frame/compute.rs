@@ -6322,9 +6322,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 cx.unrun.taint_note(name, *addr, roots);
             }
             // The stand-ins the image store made for this dispatch's fetches (`images/standin.rs`).
-            for (kind, addr) in cx.images.take_stand_ins() {
-                cx.unrun.taint_note(&kind, addr, &[]);
-            }
+            // (An owed read carries the roots of its writers: `images::note_stand_ins`.)
+            super::images::note_stand_ins(&mut cx.unrun, cx.images.take_stand_ins());
             // A stand-in names itself, beside the refusal it covers (the lax store's program; its forms).
             if let Some((l, covers)) = &stand_in {
                 for form in &l.forms {

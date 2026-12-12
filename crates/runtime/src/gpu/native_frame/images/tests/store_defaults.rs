@@ -95,9 +95,10 @@ fn assert_store<D: ImageDiagnostics>(
     assert_eq!(*syncs, [0; 3]);
     homes.get_mut().assert_cold();
     sparse.assert_cold();
-    let standin::State { on, notes, epoch, side, predraw } = stand;
+    let standin::State { on, notes, epoch, side, predraw, owed } = stand;
     assert!(!*on);
     assert_eq!((notes.capacity(), *epoch, side.capacity(), *predraw), (0, 0, 0, 0));
+    assert_eq!(owed.get_mut().capacity(), 0);
 
     let diagnostics::FrameCensus {
         touches, touches_native, fill_lines, target_lines, saved_layout_from_consumer, rl_uses,

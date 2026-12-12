@@ -1569,7 +1569,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                         let next = match source {
                                             Ok(None) => {
                                                 let raw = raw.get_or_insert_with(|| {
-                                                    self.raw_restore_source_check(io, range)?;
+                                                    self.owed_raw_source(self.raw_restore_source_check(io, range), io.arena, range)?;
                                                     let mut bytes = raw_bytes(&self.contents.ledger.diagnostics, range.len, which)?;
                                                     let read = io.arena.read(range, &mut bytes);
                                                     if let Err(why) = read {
@@ -1647,7 +1647,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                                     }
                                 });
                             }
-                            source?;
+                            self.owed_raw_source(source, io.arena, range)?;
                             let mut bytes = raw_bytes(&self.contents.ledger.diagnostics, range.len, which)?;
                             let read = io.arena.read(range, &mut bytes);
                             if let Err(why) = read {
@@ -1755,6 +1755,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Some(evaluation) => self.take_raw_source(evaluation, io.arena, range),
                 None => self.raw_source(io.arena, range),
             })
+    }
+
+    /// `--run-all`, owner G271: a raw source a skipped or refused writer owes (`image.depth.restore.raw_source.skipped_writer`) is
+    /// restored from the arena's bytes and the read is a taint (`owe_read`); the rule's own answer, and every other refusal of the
+    /// source (a newer buffer write, a hole, bytes not resident), stand. The sealed decision itself is not changed: research
+    /// lines still show native's refusal. Strict and live (`stand.on` unset) get `source` back unchanged. Cost: three range lookups,
+    /// once per refused source.
+    pub(in crate::gpu::native_frame::images) fn owed_raw_source(&self, source: Result<(), &'static str>, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {
+        if source != Err(hole::READ_BEFORE_WRITE) || !self.stand.on {
+            return source;
+        }
+        let end = range.base + range.len;
+        if arena.gpu_written(range) || arena.gpu_image_dirty(range) || self.contents.session_written_ranges.overlaps(range.base, end)
+            || arena.non_resident(range) || arena.save_hole(range).is_some()
+        {
+            return source;
+        }
+        self.owe_read("depth_restore_source_owed", range.base);
+        Ok(())
     }
 
     fn raw_source(&self, arena: &dyn Arena, range: GuestRange) -> Result<(), &'static str> {

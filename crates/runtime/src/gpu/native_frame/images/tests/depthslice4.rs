@@ -4,11 +4,11 @@ use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRu
 use crate::gpu::native_frame::savefmt::{RegSeed, SavedDbProducer, SavedDepthLayout};
 use ash::vk::Handle;
 
-const DEPTH: u64 = 0x1030_0000_00;
+pub(super) const DEPTH: u64 = 0x1030_0000_00;
 const STENCIL: u64 = 0x1030_8000_00;
 const META: u64 = 0x1031_0000_00;
 
-fn db(z: u32, stencil: bool, htile: bool, stencil_plain: bool) -> Regs {
+pub(super) fn db(z: u32, stencil: bool, htile: bool, stencil_plain: bool) -> Regs {
     let mut r = Regs::new();
     set(&mut r, 0x2801C, (63 << 16) | 63);
     set(&mut r, 0x28040, z | (24 << 4) | (u32::from(htile) << 29));
@@ -25,7 +25,7 @@ fn db(z: u32, stencil: bool, htile: bool, stencil_plain: bool) -> Regs {
     r
 }
 
-fn attachment(r: &Regs) -> Result<(TargetSpec, DepthLayout), &'static str> {
+pub(super) fn attachment(r: &Regs) -> Result<(TargetSpec, DepthLayout), &'static str> {
     let t = depth_target_spec(r)?;
     let meta = t.compressed.then(|| htile_bind(r, &t));
     let stencil = t.stencil.then(|| stencil_bytes(&t, ctx_reg(r, 0x28044), t.stencil_base)).transpose()?;
@@ -59,7 +59,7 @@ fn retained(t: TargetSpec, proof: DepthLayout) -> Entry {
     e
 }
 
-fn store_for(t: TargetSpec, proof: DepthLayout) -> NativeImages {
+pub(super) fn store_for(t: TargetSpec, proof: DepthLayout) -> NativeImages {
     let mut images = NativeImages::new();
     images.refills.transfer_caps = Some(TransferCaps::default());
     images.surf_insert(t.base, retained(t, proof));
@@ -69,7 +69,7 @@ fn store_for(t: TargetSpec, proof: DepthLayout) -> NativeImages {
     images
 }
 
-fn words(base: u64, format: u32, sw: u32) -> [u32; 8] {
+pub(super) fn words(base: u64, format: u32, sw: u32) -> [u32; 8] {
     let components = 4 | (5 << 3) | (6 << 6) | (7 << 9);
     [
         (base >> 8) as u32, ((base >> 40) as u32 & 0xff) | (format << 20) | (3 << 30),
@@ -77,7 +77,7 @@ fn words(base: u64, format: u32, sw: u32) -> [u32; 8] {
     ]
 }
 
-fn empty() -> OneRun {
+pub(super) fn empty() -> OneRun {
     OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() }
 }
 

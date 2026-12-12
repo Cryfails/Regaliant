@@ -1597,6 +1597,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.refills.meta.subtract(r.base, end);
         // A write over a surface's metadata ends what the engine knew of it (`images/metastate.rs`, ALIAS-12).
         self.meta_reset_over(r.base, end);
+        // fixlive5: the game's memory no longer holds what a GPU command wrote there (live only, `images/dcckeys.rs`).
+        self.meta_writes_note(r.base, end);
     }
 }
 
@@ -2141,25 +2143,23 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn memory_write_unknown(&mut self) {
-        for e in self.active.surfaces.values_mut() {
-            e.stencil_absorbed = false;
-        }
-        self.refills.fills.clear();
-        self.refills.meta = metaclear::Pending::default();
-        self.meta_reset_all();
-        self.invalidate_unknown_depth_writes();
-        self.invalidate_unknown_color_writes();
-        self.drop_all_lends();
+        self.void_unknown_writes(None);
+    }
+
+    fn memory_write_unknown_reach(&mut self, reach: &RangeSet) {
+        self.void_unknown_writes(Some(reach));
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
-        if self.refills.meta.is_empty() {
+        // (A live engine records the write for the DCC keys of the game's memory, `images/dcckeys.rs`, whether a fill is held or not.)
+        if self.refills.meta.is_empty() && !self.retirement.live_retire {
             return;
         }
         // The decode is the lax one (the geometry the metadata size needs), as for the extent of the write itself.
         let spec = texture_spec_view(tsharp, true, ImageUses::default(), true).ok();
         if let Some((first, end)) = texture_dcc_write_void(tsharp, spec.as_ref()) {
             self.refills.meta.take(first, end);
+            self.meta_writes_note(first, end);
         }
     }
 
@@ -2168,7 +2168,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
-        if self.refills.meta.is_empty() {
+        // (A live engine records the write for the DCC keys of the game's memory, `images/dcckeys.rs`, whether a fill is held or not.)
+        if self.refills.meta.is_empty() && !self.retirement.live_retire {
             return;
         }
         let range = match color_slot {
@@ -2177,17 +2178,21 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         };
         if let Some((first, end)) = range {
             self.refills.meta.take(first, end);
+            self.meta_writes_note(first, end);
         }
         // The CMASK and FMASK planes of a colour target the draw would have written (covcb2m).
         if let Some(slot) = color_slot {
             for (first, end) in color_aux_write_void(regs, slot).into_iter().flatten() {
                 self.refills.meta.take(first, end);
+                self.meta_writes_note(first, end);
             }
         }
     }
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.refills.meta.add(r.base, r.base.saturating_add(r.len), word);
+        // The fill is a GPU write of those bytes: the game's memory does not hold them (`images/dcckeys.rs`).
+        self.meta_writes_note(r.base, r.base.saturating_add(r.len));
         // A whole fill of a compressed surface's metadata with an uncompressed word makes its data bytes plain (`images/metastate.rs`, ALIAS-12).
         self.meta_fill_state(r, word);
     }
@@ -3018,7 +3023,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         });
         self.refills.fills.clear();
         self.refills.voided = RangeSet::default();
-        self.refills.meta = metaclear::Pending::default();
+        self.frame_start_meta();
         self.frame_census.fill_lines.clear();
         self.frame_census.target_lines.clear();
         self.guest_reads.syncs = [0; 3];

@@ -6759,7 +6759,7 @@ fn area_to_taint(a: Option<Area>) -> taint::Rect {
 /// A skipped stage's stores: the range of each buffer it stores to, the memory of each storage image, and the image
 /// named to the image store. A pointer store, an unbounded buffer or an image whose extent is not modelled cannot be
 /// bounded: `unknown`, with its cause.
-fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>) {
+fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut super::issue::seam::Unknowns) {
     // A flat, scratch, global-by-VGPR or GDS write has no descriptor in the plan: nothing bounds it.
     if let Some(why) = io.unbounded_store {
         unknown.get_or_insert(why);
@@ -6778,11 +6778,24 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
                 Ok((range, _, _)) if range.len > 0 => cx.unrun.note(range),
                 Ok(_) => {}
                 Err(why) => {
-                    unknown.get_or_insert(match why {
+                    // fixlive5b: a store through a base of unproven extent could have written only where the game's own mapping runs from the base.
+                    let base = match io.resources.get(res) {
+                        Some(Resolved::Buffer(v)) => Some(v.base),
+                        Some(Resolved::Global(base, _)) => Some(*base),
+                        _ => None,
+                    };
+                    let cause = match why {
                         refusal::BUFFER_UNBOUNDED => "stage_store_buffer_unbounded",
                         refusal::BUFFER_UNBOUNDED_GLOBAL => "stage_store_pointer",
                         _ => why,
-                    });
+                    };
+                    match base {
+                        Some(base) if matches!(why, refusal::BUFFER_UNBOUNDED | refusal::BUFFER_UNBOUNDED_GLOBAL) => {
+                            let (arena, images) = (cx.io.arena, &*cx.images);
+                            unknown.bounded(&mut cx.unrun, cause, base, || super::ptrext::pointer_extent(arena, images, base, true, None).map(|bound| bound.len));
+                        }
+                        _ => unknown.get_or_insert(cause),
+                    }
                 }
             },
             Some(Resolved::Image(t)) => {
@@ -6803,7 +6816,7 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
 /// A skipped draw's targets, from the registers alone: every colour slot the draw could write (whatever the pixel
 /// stage exports) and the depth surface when it writes depth. Each is named to the image store (`refused_write`) and its
 /// memory goes on the book; a surface whose extent is not modelled (or MSAA) raises `unknown`.
-fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>, rect: taint::Rect, color_area: Option<taint::Rect>) {
+fn note_target_writes(regs: &Regs, cx: &mut Ctx<'_>, unknown: &mut super::issue::seam::Unknowns, rect: taint::Rect, color_area: Option<taint::Rect>) {
     use targets::ctx;
     let msaa = ctx(regs, 0x28BE0) & 7 != 0;
     let cb_mode = (ctx(regs, 0x28808) >> 4) & 7;
@@ -7083,7 +7096,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 Err(_) => None,
             },
         };
-        let mut unknown = None;
+        let mut unknown = super::issue::seam::Unknowns::default();
         match pair {
             Some(p) => {
                 #[cfg(feature = "live5-timing")]
@@ -7106,7 +7119,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             note_target_writes(c.regs, cx, &mut unknown, rect, None);
         }
         // One command, one unknown: the first thing about it that cannot be bounded.
-        note_writer_coverage::<REPORT>(&mut cx.unrun, unknown, visit);
+        note_writer_coverage::<REPORT>(&mut cx.unrun, unknown.cause(), unknown.is_bounded(), visit);
     }
 
     /// A skipped draw whose stages did not prepare: what its stages' code writes, from the code alone (a replay only;
@@ -7114,15 +7127,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// resource that cannot be bounded (a pointer, an image table, an unbounded V#, an image whose extent is not
     /// modelled) and a descriptor word that cannot be read raise `unknown` under their own names; a code that cannot
     /// be read or analysed raises `draw_stages_unprepared` (or the cause `code_only` names).
-    fn note_code_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, unknown: &mut Option<&'static str>) {
+    fn note_code_writes(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, unknown: &mut super::issue::seam::Unknowns) {
         if !cx.unrun.is_replay() {
-            *unknown = Some("draw_stages_unprepared");
+            unknown.set("draw_stages_unprepared");
             return;
         }
         let stores = match self.stages.code_only(c.regs, &StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) }) {
             Ok(s) => s,
             Err(why) => {
-                *unknown = Some(why.refusal);
+                unknown.set(why.refusal);
                 return;
             }
         };
@@ -7170,6 +7183,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         match len.and_then(|len| super::ranges::guest_range(v.base, len).ok()) {
                             Some(r) if r.len == 0 => {}
                             Some(r) => found.push(Store::Buffer(r)),
+                            // (a replay's code-only read: a replay keeps no reach, `Unknowns::bounded` is for a live call's stores)
                             None => { unknown.get_or_insert("stage_store_buffer_unbounded"); }
                         }
                     }
@@ -7895,7 +7909,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let dest = match super::images::color_target_spec(regs, 1) {
             Ok(dest) => dest,
             Err(why) => {
-                note_writer_coverage::<REPORT>(&mut cx.unrun, Some(why), visit);
+                note_writer_coverage::<REPORT>(&mut cx.unrun, Some(why), false, visit);
                 return;
             }
         };
@@ -7908,7 +7922,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             Err(why) => Some(why),
         };
-        note_writer_coverage::<REPORT>(&mut cx.unrun, unknown, visit);
+        note_writer_coverage::<REPORT>(&mut cx.unrun, unknown, false, visit);
     }
 
     /// A private multi-instanced draw whose packet names an ids table (`CommandCtx::instance_ids`): a vertex program that names no
@@ -8105,11 +8119,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     );
                 }
                 // Nothing is drawn, but the vertex stage runs whatever the scissor says: its stores are not recorded.
-                let mut unknown = None;
+                let mut unknown = super::issue::seam::Unknowns::default();
                 note_stage_writes(&pair.vertex, cx, &mut unknown);
-                if let Some(why) = unknown {
-                    cx.unrun.raise(why);
-                }
+                unknown.raise_on(&mut cx.unrun);
                 Ok(Drawn::default())
             }
             Ok(recorded) => {
@@ -10002,16 +10014,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // `--run-all`: a draw that ran on data nothing proved. What it wrote is tainted for every later reader, as the
             // book keeps what a skipped draw would have written (the same ranges and surfaces, from the same registers).
             if cx.unrun.tainted_now() {
-                let mut unknown = None;
+                let mut unknown = super::issue::seam::Unknowns::default();
                 note_stage_writes(&pair.vertex, cx, &mut unknown);
                 if let Some(px) = &pair.pixel {
                     note_stage_writes(px, cx, &mut unknown);
                 }
                 let rect = rect_to_taint(rect);
                 note_target_writes(regs, cx, &mut unknown, rect, Some(diagnostic_area.unwrap_or(rect)));
-                if let Some(why) = unknown {
-                    cx.unrun.raise(why);
-                }
+                unknown.raise_on(&mut cx.unrun);
                 // A later draw must establish its own LOAD after a diagnostic or tainted write.
                 self.end_group();
             }
@@ -11059,18 +11069,18 @@ fn refused_writer_destination<P: rdna::seal::EvaluationPolicy>(
 #[inline]
 fn apply_refused_writer_destination<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>,
-    book: &mut super::issue::seam::UnrunBook<'_>, unknown: Option<&'static str>,
+    book: &mut super::issue::seam::UnrunBook<'_>, unknown: Option<&'static str>, bounded: bool,
 ) -> Option<&'static str> {
     let unknown = refused_writer_destination(evaluation, unknown);
     if let Some(why) = unknown {
-        book.raise(why);
+        book.raise_with(why, bounded);
     }
     rdna::consume_decision!(P, evaluation, "draw.refused_writer_unbounded_destination.consume", unknown)
 }
 
 #[inline]
 fn note_writer_coverage<const REPORT: bool>(
-    book: &mut super::issue::seam::UnrunBook<'_>, unknown: Option<&'static str>, visit: Option<&mut DrawVisit<'_>>,
+    book: &mut super::issue::seam::UnrunBook<'_>, unknown: Option<&'static str>, bounded: bool, visit: Option<&mut DrawVisit<'_>>,
 ) {
     if REPORT && let Some(visit) = visit {
         let unknown = if let Some(mut evaluation) = visit.evaluation(
@@ -11081,14 +11091,14 @@ fn note_writer_coverage<const REPORT: bool>(
                 preserved: "the actual refused draw and its ordered reader prefix",
             }, 0, "draw_writer_coverage",
         ) {
-            apply_refused_writer_destination(&mut evaluation, book, unknown)
+            apply_refused_writer_destination(&mut evaluation, book, unknown, bounded)
         } else {
-            apply_refused_writer_destination(&mut rdna::seal::Evaluation::off(), book, unknown)
+            apply_refused_writer_destination(&mut rdna::seal::Evaluation::off(), book, unknown, bounded)
         };
         visit.writer_coverage(survey::REFUSED_WRITERS, unknown);
         return;
     }
-    apply_refused_writer_destination(&mut rdna::seal::Evaluation::off(), book, unknown);
+    apply_refused_writer_destination(&mut rdna::seal::Evaluation::off(), book, unknown, bounded);
 }
 
 fn distinct_resolve_images<const REPORT: bool>(source: vk::Image, dest: vk::Image, visit: Option<&mut DrawVisit<'_>>) -> bool {
@@ -11976,7 +11986,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     evidence.as_deref_mut().expect("run-all evidence").unevaluated("draw_recording:stage_and_packet_proof");
                 }
                 if super::regs::regvalid::is_proof_refusal(s.name) {
-                    note_writer_coverage::<OBSERVE>(&mut cx.unrun, Some(s.name), shadow.as_deref_mut());
+                    note_writer_coverage::<OBSERVE>(&mut cx.unrun, Some(s.name), false, shadow.as_deref_mut());
                     report_writers(cx, shadow);
                     let mut hole = Hole::new(s.name, c.at);
                     hole.at = Some(*at);

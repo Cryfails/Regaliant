@@ -61,6 +61,12 @@ pub(super) mod refill_slots;
 pub(super) mod dccflag;
 #[path = "metastate.rs"]
 pub(super) mod metastate;
+#[path = "dcckeys.rs"]
+pub(super) mod dcckeys;
+#[path = "dcckeymap.rs"]
+pub(super) mod dcckeymap;
+#[path = "dcccompose.rs"]
+pub(super) mod dcccompose;
 #[path = "refill_msaa.rs"]
 mod refill_msaa;
 pub(super) use refill_msaa::msaa_window;
@@ -79,6 +85,9 @@ pub(super) struct RefillState {
     pub(super) meta: metaclear::Pending,
     /// What the engine knows of its compressed surfaces' metadata: plain or fast-cleared (`images/metastate.rs`, ALIAS-12).
     pub(super) meta_states: metastate::MetaStates,
+    /// Every guest range a GPU command wrote since boot, or would have written (live only; never reset by a frame): the proof that the
+    /// game's own memory still holds the DCC keys the game wrote (`images/dcckeys.rs`).
+    pub(super) meta_writes: dcckeys::MetaWrites,
     /// What the device offers the transfers between images (`TransferCaps`); None: asked of the device at the first decision. Set by tests
     /// with a made-up device report.
     pub(super) transfer_caps: Option<TransferCaps>,

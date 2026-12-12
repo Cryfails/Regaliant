@@ -2376,6 +2376,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Metadata a whole proven fill says is uncompressed: the data bytes are plain texels, no start hole (covdesc2t3 R24, `texture_dcc_plain`).
             let dcc_plain = no_data_fill && dcc_clear.is_none() && self.texture_dcc_plain(&s);
             let dcc_saved = no_data_fill && dcc_clear.is_none() && !self.dcc_meta_touched(&s) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
+            // fixlive5: the keys the game's own memory holds (live engine only, `dcckeys.rs`) prove the contents of a texture no fill of this engine did.
+            let keys = if self.retirement.live_retire && no_data_fill && dcc_clear.is_none() && !dcc_plain && !dcc_saved && !gpu_produced(io.arena.save_hole_at(t.base)) {
+                self.texture_dcc_from_keys(io.arena, &s)
+            } else {
+                refill::dcckeys::KeysMade::Hole
+            };
+            // fixlive5b: keys of different kinds make the plain upload first and the compose over it (`dcccompose.rs`); its scratch images are made before the texture.
+            let (keys, compose_scratches) = self.texture_dcc_compose_prepare(&s, keys);
+            let (dcc_clear, dcc_plain) = match &keys {
+                refill::dcckeys::KeysMade::Clear(value) => (Some(*value), dcc_plain),
+                refill::dcckeys::KeysMade::Plain | refill::dcckeys::KeysMade::Compose(_) => (dcc_clear, true),
+                refill::dcckeys::KeysMade::Hole => (dcc_clear, dcc_plain),
+            };
             let plan = Plan {
                 base: t.base,
                 format: twin.unwrap_or(s.format),
@@ -2405,7 +2418,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.active.store_only_maker = write && !reads;
             let made = self.create_reshaped(io, plan, unproven);
             self.active.store_only_maker = false;
-            made?;
+            if let Err(why) = made {
+                if let Some(scratches) = compose_scratches {
+                    self.dcc_compose_abandon(scratches);
+                }
+                return Err(why);
+            }
+            self.texture_dcc_keys_made(&s, &keys);
+            self.texture_dcc_compose_apply(io, t.base, &keys, compose_scratches)?;
             if D::WHAT_IF && dcc_clear.is_some() {
                 let e = &self.active.surfaces[&t.base];
                 let source = texture_dcc_meta(&s).ok().and_then(|(base, len)| Some((base, base.checked_add(len)?)));
@@ -2419,6 +2439,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // The image just made is the depth image of the T#'s bytes: it is read through its depth aspect.
                 self.count_device_value(t.base, &s, write, uses);
                 return self.depth_plane_surface(t.base, &s, min_lod);
+            }
+        }
+        // fixlive5: a store through a DCC T# changes the keys the PS5 holds and the engine keeps images plain: the game's memory no longer says what the
+        // metadata is (`dcckeys.rs`). Noted after the image decision, so the store's own creation was judged on the keys before the store.
+        if write {
+            if let Some((first, end)) = texture_dcc_write_void(&t.raw, Some(&s)) {
+                self.meta_writes_note(first, end);
             }
         }
         self.count_device_value(t.base, &s, write, uses);

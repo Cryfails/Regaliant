@@ -701,6 +701,12 @@ pub struct Unrun {
     pub run_all: bool,
     /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
     pub unknown_cmds: Vec<u64>,
+    /// fixlive5b: where the commands that raised an unknown writer with a bounded reach could have written (`Unrun::raise_with`): the guest span of the
+    /// buffer or pointer they store through, as far as the game's own GPU-visible mapping runs (`ptrext::pointer_extent`, G391). Only a live call's delta reads it.
+    pub reach: super::arena::RangeSet,
+    /// How many of `unknown` had no bounded reach (every `raise` that is not `raise_with(.., true)`): while it is zero, a live engine knows where the unknown
+    /// writers could have written.
+    pub unbounded: u64,
     /// Commands that ran and wrote guest memory the CPU cannot bound (a store through a descriptor a shader of the frame wrote,
     /// `Unrun::device_ranged`): the device holds what they wrote, the CPU view does not. Their reach is the whole arena (the
     /// arena records no protection of a mapping), so a word the CPU reads after one is followed on the device
@@ -813,12 +819,26 @@ impl Unrun {
 
     /// A skipped command whose written ranges cannot be known: any later read may see what it wrote.
     pub fn raise(&mut self, why: &'static str) {
+        self.raise_with(why, false);
+    }
+
+    /// [`Unrun::raise`] with whether the command's reach was bounded (its spans were added by `note_reach`): the same counters and causes, so a replay's
+    /// results are those of `raise`; only `unbounded` differs.
+    pub fn raise_with(&mut self, why: &'static str, bounded: bool) {
+        if !bounded {
+            self.unbounded += 1;
+        }
         self.unknown += 1;
         self.first.get_or_insert(why);
         *self.why.entry(why).or_insert(0) += 1;
         if self.unknown_cmds.len() < Self::MAX_UNKNOWN_LOG && !self.unknown_cmds.contains(&self.cmd) {
             self.unknown_cmds.push(self.cmd);
         }
+    }
+
+    /// The span `[lo, hi)` an unknown writer of a bounded reach could have written.
+    pub fn note_reach(&mut self, lo: u64, hi: u64) {
+        self.reach.add(lo, hi);
     }
 
     /// A command that ran wrote memory the CPU cannot bound. A later texture built from memory is refused (`covers_memory`); the
@@ -1090,6 +1110,61 @@ impl BookRef<'_> {
     }
 }
 
+/// The cause of the one unknown a command raises ("one command, one unknown: the first thing about it that cannot be bounded") and whether every thing about
+/// the command that could not be bounded has a bounded reach (`bounded`, which also put the span on the book at once). A cause with no known base, or whose
+/// extent no rule gives, is `get_or_insert`: the command's reach is unbounded.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Unknowns {
+    first: Option<&'static str>,
+    unbounded: bool,
+}
+
+impl Unknowns {
+    /// A cause with no bound on where it wrote.
+    pub fn get_or_insert(&mut self, why: &'static str) {
+        self.unbounded = true;
+        self.first.get_or_insert(why);
+    }
+
+    /// As `*unknown = Some(why)`: the cause is this one, unbounded.
+    pub fn set(&mut self, why: &'static str) {
+        self.unbounded = true;
+        self.first = Some(why);
+    }
+
+    /// A cause whose writes lie in `[base, base + extent)` (`extent`: the game's mapping run that holds the base, `ptrext::pointer_extent`, asked only by a live
+    /// call; a refused extent, or a replay, leaves the cause unbounded). The span goes on the book now.
+    pub fn bounded(&mut self, book: &mut UnrunBook<'_>, why: &'static str, base: u64, extent: impl FnOnce() -> Result<u64, &'static str>) {
+        if !book.is_live() {
+            return self.get_or_insert(why);
+        }
+        match extent() {
+            Ok(len) if len > 0 => {
+                book.note_reach(base, base.saturating_add(len));
+                self.first.get_or_insert(why);
+            }
+            _ => self.get_or_insert(why),
+        }
+    }
+
+    /// The first cause.
+    pub fn cause(&self) -> Option<&'static str> {
+        self.first
+    }
+
+    /// Whether the cause (if any) has a bounded reach.
+    pub fn is_bounded(&self) -> bool {
+        self.first.is_some() && !self.unbounded
+    }
+
+    /// Raises the one unknown on the book.
+    pub fn raise_on(self, book: &mut UnrunBook<'_>) {
+        if let Some(why) = self.first {
+            book.raise_with(why, !self.unbounded);
+        }
+    }
+}
+
 impl<'a> UnrunBook<'a> {
     /// The replay's book.
     pub fn replay(book: &'a mut Unrun) -> UnrunBook<'a> {
@@ -1159,6 +1234,25 @@ impl<'a> UnrunBook<'a> {
         if let Some(u) = self.local_mut() {
             u.raise(why);
         }
+    }
+
+    /// See [`Unrun::raise_with`]; nothing without a book.
+    pub fn raise_with(&mut self, why: &'static str, bounded: bool) {
+        if let Some(u) = self.local_mut() {
+            u.raise_with(why, bounded);
+        }
+    }
+
+    /// See [`Unrun::note_reach`]; nothing without a book.
+    pub fn note_reach(&mut self, lo: u64, hi: u64) {
+        if let Some(u) = self.local_mut() {
+            u.note_reach(lo, hi);
+        }
+    }
+
+    /// Whether this is a live call's book (a live engine decides what an unknown writer could have written; a replay's results are not touched by it).
+    pub fn is_live(&self) -> bool {
+        matches!(self.0, Kind::Live(..))
     }
 
     /// See [`Unrun::device_ranged`]; nothing without a book (a live engine runs every command and reads no CPU view of memory).
@@ -1961,6 +2055,12 @@ pub trait ImageStore {
     }
     /// A command with no bounded write set can invalidate any pending fill.
     fn memory_write_unknown(&mut self) {}
+    /// fixlive5b: as `memory_write_unknown`, for commands that could have written only the spans `reach` holds (every unknown cause of the call had a bounded
+    /// reach, `Unrun::unbounded` is 0). A store that keeps no record of where may write takes it as an unbounded one.
+    fn memory_write_unknown_reach(&mut self, reach: &super::arena::RangeSet) {
+        let _ = reach;
+        self.memory_write_unknown();
+    }
     /// A command that was not recorded (a skipped or refused dispatch or draw) would have stored through this T#: when it
     /// has DCC, the metadata fills pending over its metadata no longer describe the image, as for a recorded store
     /// (`images::texture_dcc_write_void`). Nothing by default.

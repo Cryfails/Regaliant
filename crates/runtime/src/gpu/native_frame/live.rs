@@ -2696,7 +2696,10 @@ impl LockedImages {
     /// no fill proof of the store holds any more (`memory_write_unknown`, as the replay's `with_ctx` does after such a command). One
     /// compare of two counters when it did not; one take of the store when it did.
     pub fn void_unknown(&mut self, delta: &Unrun) {
-        if delta.unknown > 0 || delta.ranged > 0 {
+        if delta.unknown > 0 && delta.unbounded == 0 && delta.ranged == 0 {
+            // fixlive5b: every unknown cause of the call had a bounded reach (`Unrun::raise_with`): the store keeps where, not "anywhere".
+            self.shared.lock_images().0.memory_write_unknown_reach(&delta.reach);
+        } else if delta.unknown > 0 || delta.ranged > 0 {
             self.shared.lock_images().0.memory_write_unknown();
         }
     }
@@ -2917,6 +2920,10 @@ impl ImageStore for LockedImages {
 
     fn memory_write_unknown(&mut self) {
         self.shared.lock_images().0.memory_write_unknown()
+    }
+
+    fn memory_write_unknown_reach(&mut self, reach: &crate::gpu::native_frame::issue::arena::RangeSet) {
+        self.shared.lock_images().0.memory_write_unknown_reach(reach)
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
@@ -7596,6 +7603,9 @@ mod tests {
         fn memory_write_unknown(&mut self) {
             self.log.lock().push("memory_write_unknown".to_string());
         }
+        fn memory_write_unknown_reach(&mut self, reach: &super::super::issue::arena::RangeSet) {
+            self.log.lock().push(format!("memory_write_unknown_reach {:?}", reach.spans().collect::<Vec<_>>()));
+        }
     }
 
     fn cmd_rig() -> (Rig, Arc<Mutex<Vec<String>>>) {
@@ -7709,6 +7719,17 @@ mod tests {
         let mut unknown = Unrun { cmd: 1, ..Unrun::default() };
         unknown.raise("some_cause");
         images.void_unknown(&unknown);
+        assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()]);
+        log.lock().clear();
+        // fixlive5b: every unknown cause of the call with a bounded reach tells the store where; one unbounded cause makes it the old unknown writer.
+        let mut reach = Unrun { cmd: 1, ..Unrun::default() };
+        reach.raise_with("bounded_cause", true);
+        reach.note_reach(BASE, BASE + 0x40);
+        images.void_unknown(&reach);
+        assert_eq!(*log.lock(), vec![format!("memory_write_unknown_reach {:?}", vec![(BASE, BASE + 0x40)])]);
+        log.lock().clear();
+        reach.raise("unbounded_cause");
+        images.void_unknown(&reach);
         assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()]);
         log.lock().clear();
         images.void_unknown(&Unrun { cmd: 1, ranged: 1, ..Unrun::default() });

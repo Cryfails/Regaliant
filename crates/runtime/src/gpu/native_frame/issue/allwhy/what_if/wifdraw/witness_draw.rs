@@ -530,7 +530,7 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
         expect_report(&scope, AT, "draw.depth.attachment_selected", 8, selected);
         if selected {
             // The incoming target seal replaced the legacy native stamp.
-            let expected = if format == 2 { rdna::seal::Outcome::Fail } else { rdna::seal::Outcome::Pass };
+            let expected = rdna::seal::Outcome::Pass;
             assert!(scope.image_witness_batches().flat_map(rdna::seal::WitnessBatch::events)
                 .any(|(event, _, input)| input.row == targets::DEPTH_FORM_ROW && input.occurrence.command == AT.cmd()
                     && event.predicate() == "draw.depth.form" && event.outcome() == expected));

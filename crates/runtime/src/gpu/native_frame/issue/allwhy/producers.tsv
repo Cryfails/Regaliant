@@ -5970,6 +5970,8 @@
 1	native_frame/targets.rs	<module>	name	TARGET_SIZE="target_size"
 1	native_frame/targets.rs	<module>	name	TARGET_VIEW_SLICE_MAX_WIDE="target_view_slice_max_wide"
 1	native_frame/targets.rs	<module>	name	VRS_UNSUPPORTED="vrs_unsupported"
+1	native_frame/targets.rs	<module>	name	VRS_HTILE_COMBINER_RESERVED="vrs_htile_combiner_reserved"
+1	native_frame/targets.rs	<module>	name	VRS_HTILE_ENCODING_RESERVED="vrs_htile_encoding_reserved"
 1	native_frame/targets.rs	color_slot	propagation	.map_err(|_|refusal::COLOR_FORMAT_UNMAPPED)?
 1	native_frame/targets.rs	color_slot	propagation	?;slot_fields(regs,n,log2)?
 1	native_frame/targets.rs	color_slot	propagation	err().unwrap_or(why)))?
@@ -6004,12 +6006,15 @@
 1	native_frame/targets.rs	draw_fields_into	propagation	!=0{refuse(refusal::DB_SRESULTS_COMPARE_UNMODELED)?
 1	native_frame/targets.rs	draw_fields_into	propagation	!=0{refuse(refusal::DEPTH_RESULT_COLOR_WRITE_UNSUPPORTED)?
 1	native_frame/targets.rs	draw_fields_into	propagation	!=0{refuse(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED)?
-2	native_frame/targets.rs	draw_fields_into	propagation	!=0{refuse(refusal::VRS_UNSUPPORTED)?
+1	native_frame/targets.rs	draw_fields_into	propagation	!=0{refuse(refusal::VRS_UNSUPPORTED)?
+1	native_frame/targets.rs	draw_fields_into	propagation	>4{refuse(refusal::VRS_HTILE_COMBINER_RESERVED)?
+1	native_frame/targets.rs	draw_fields_into	propagation	==3{refuse(refusal::VRS_HTILE_ENCODING_RESERVED)?
+1	native_frame/targets.rs	draw_fields_into	propagation	}refuse(refusal::VRS_UNSUPPORTED)?
 1	native_frame/targets.rs	draw_fields_into	propagation	(zinfo,log2){refuse(name)?
 1	native_frame/targets.rs	draw_fields_into	propagation	0x2806C)){refuse(refusal::DEPTH_WRITE_BASE_DIFFERS)?
 1	native_frame/targets.rs	draw_fields_into	propagation	=0){refuse(refusal::SX_DOWNCONVERT_UNSUPPORTED)?
 1	native_frame/targets.rs	draw_fields_into	propagation	=0){refuse(refusal::TARGET_COLOR_KILL_UNMODELED)?
-1	native_frame/targets.rs	draw_fields_into	propagation	=0){refuse(refusal::TARGET_PRT_FAULT_UNMODELED)?
+1	native_frame/images/target_spec.rs	prt_fault_rule	return	Err(super::super::targets::refusal::TARGET_PRT_FAULT_UNMODELED)
 1	native_frame/targets.rs	draw_fields_into	propagation	==3{refuse(refusal::CONSERVATIVE_Z_EXPORT_RESERVED)?
 1	native_frame/targets.rs	draw_fields_into	propagation	=pops_request(shader){refuse(name)?
 1	native_frame/targets.rs	draw_fields_into	propagation	regs,0x28804)){refuse(name)?

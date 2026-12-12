@@ -55,6 +55,10 @@ pub(crate) use fixm3b1_attachments::{absent_span_input as fixm3b1b_absent_span_i
     attachment_view as fixm3b1b_attachment_view};
 mod diagnostics;
 pub(crate) mod depth_formats;
+#[cfg(test)]
+pub(crate) use target_spec::prt_fault_asked as prt_fault_asked_for_tests;
+#[cfg(test)]
+pub(crate) mod depth_format_proof;
 pub(super) mod depth_layout;
 mod evict;
 mod guestsync;

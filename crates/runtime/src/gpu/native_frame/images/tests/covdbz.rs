@@ -9,7 +9,7 @@ const STENCIL: u64 = 0x1040_8000_00;
 const META: u64 = 0x1041_0000_00;
 
 /// A 64x64 depth target: `z` is DB_Z_INFO.FORMAT, `stencil` the stencil plane, `htile` TILE_SURFACE_ENABLE; both planes mode 24.
-fn db(z: u32, stencil: bool, htile: bool) -> Regs {
+pub(super) fn db(z: u32, stencil: bool, htile: bool) -> Regs {
     let mut r = Regs::new();
     set(&mut r, 0x2801C, (63 << 16) | 63);
     set(&mut r, 0x28040, z | (24 << 4) | (u32::from(htile) << 29));
@@ -34,8 +34,9 @@ fn with_bits(r: &mut Regs, addr: u32, lo: u32, hi: u32, v: u32) {
 
 /// Rows COVDBZ-0002 (covdbz2): DB_Z_INFO.FORMAT (ZFormat 0 Z_INVALID, 1 Z_16, 2 Z_24, 3 Z_32_FLOAT) with DB_STENCIL_INFO.FORMAT (0, 1 STENCIL_8): every
 /// pair of the two fields maps to its Vulkan format. The native table (`depth_target_pc`) maps Z_24 with stencil as D24_UNORM_S8_UINT (the old table
-/// keeps its refusal); the image bind admits every pair but two, both open: the stencil-only one (S8_UINT has no depth plane to lay out: named
-/// `target_depth_stencil_format_unmapped`) and Z_24 alone (named `target_format_unmapped`: the sealed row `unmapped_depth` would lose its only witness).
+/// keeps its refusal); the image bind admits every pair but one, still open: the stencil-only one (S8_UINT has no depth plane to lay out: named
+/// `target_depth_stencil_format_unmapped`). Z_24 alone maps as X8_D24_UNORM_PACK32 since covdbz3 (the sealed branch `unmapped_depth` is closed by a
+/// branch proof, `depth_format_proof`).
 #[test]
 fn covdbz2_depth_format_every_pair_maps_or_is_named() {
     use vk::Format as F;
@@ -47,7 +48,7 @@ fn covdbz2_depth_format_every_pair_maps_or_is_named() {
                 (0, true) => Some(F::S8_UINT),
                 (1, false) => Some(F::D16_UNORM),
                 (1, true) => Some(F::D16_UNORM_S8_UINT),
-                (2, false) => None,
+                (2, false) => Some(F::X8_D24_UNORM_PACK32),
                 (2, true) => Some(F::D24_UNORM_S8_UINT),
                 (3, false) => Some(F::D32_SFLOAT),
                 (3, true) => Some(F::D32_SFLOAT_S8_UINT),
@@ -60,7 +61,6 @@ fn covdbz2_depth_format_every_pair_maps_or_is_named() {
             match (z, stencil) {
                 (0, false) => assert_eq!(spec, Err(name::TARGET_UNBOUND)),
                 (0, true) => assert_eq!(spec, Err(name::TARGET_ZS_FORMAT)),
-                (2, false) => assert_eq!(spec, Err(name::TARGET_FORMAT)),
                 _ => {
                     let t = spec.unwrap_or_else(|e| panic!("z {z} stencil {stencil}: {e}"));
                     assert_eq!((Some(t.format), t.stencil), (want, stencil));
@@ -73,7 +73,7 @@ fn covdbz2_depth_format_every_pair_maps_or_is_named() {
             }
         }
     }
-    assert_eq!(bound, 5);
+    assert_eq!(bound, 6);
 }
 
 /// Rows COVDBZ-0002: the held format under made-up device reports (every optional format offered, none, each one missing): the guest format itself
@@ -110,7 +110,7 @@ fn covdbz2_depth_format_every_pair_with_made_up_offers() {
             }
         }
     }
-    assert_eq!(cases, 6 * 5);
+    assert_eq!(cases, 7 * 5);
     for f in all {
         assert!(held_with(f, &DepthOffer::NONE).is_err());
         assert_eq!(held_with(f, &DepthOffer::ALL), Ok(f));

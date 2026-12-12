@@ -1471,7 +1471,7 @@ pub enum Kind {
     /// PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES (a one-sample draw never reads them; a multisampled draw's are `msaa::decide`'s, each a value or a named
     /// refusal, and the draw's sample locations, centroid priorities and AA_CONFIG fields are there decided), the conservative rasterization parameters
     /// behind OVER_RAST_ENABLE and UNDER_RAST_ENABLE, the stereo state behind PA_STEREO_CNTL, the shading rate combiners behind
-    /// the vertex shading rate output.
+    /// the vertex shading rate output, the HTILE rate combiner behind `targets.rs`'s own rule (`draw_fields_into`: reserved values, the HTILE rate).
     Gated,
     /// The field must hold this value (an enable or mode field of a hardware function Vulkan has no state for is 0, by the
     /// register database's field name; RADV's value for the others): any other value is refused by name.
@@ -1687,7 +1687,9 @@ pub static FIELDS: &[Field] = &[
     // PA_CL_VRS_CNTL
     f!(Kind::Is(0), Need::Always, "ctx-0640", "PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 0, 3),
     f!(Kind::Is(0), Need::Always, "ctx-0641", "PA_CL_VRS_CNTL.PRIMITIVE_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 3, 3),
-    f!(Kind::Is(0), Need::Always, "ctx-0642", "PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 6, 3),
+    // Read by `targets.rs` (`draw_fields_into`, covdbz3): 0 to 4 are named by Mesa, 5 to 7 are `vrs_htile_combiner_reserved`; with an HTILE rate present
+    // a value above 0 is `vrs_unsupported`; with none the draw's rate is the one it has.
+    f!(Kind::Gated, Need::Always, "ctx-0642", "PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE", 0x28848, 1, 0x0, 6, 3),
     f!(Kind::Is(0), Need::Always, "ctx-0643", "PA_CL_VRS_CNTL.SAMPLE_ITER_COMBINER_MODE", 0x28848, 1, 0x0, 9, 3),
     f!(Kind::Is(0), Need::Always, "ctx-0644", "PA_CL_VRS_CNTL.EXPOSE_VRS_PIXELS_MASK", 0x28848, 1, 0x0, 13, 1),
     f!(Kind::Free, Need::Always, "ctx-0645", "PA_CL_VRS_CNTL.CMASK_RATE_HINT_FORCE_ZERO", 0x28848, 1, 0x0, 14, 1),

@@ -476,7 +476,7 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
     for (z, s, want) in [
         (0u32, 0u32, Err(name::TARGET_UNBOUND)),
         (1, 0, Ok((vk::Format::D16_UNORM, false))),
-        (2, 0, Err(name::TARGET_FORMAT)),
+        (2, 0, Ok((vk::Format::X8_D24_UNORM_PACK32, false))),
         (3, 0, Ok((vk::Format::D32_SFLOAT, false))),
         (0, 1, Err(name::TARGET_ZS_FORMAT)),
         (1, 1, Ok((vk::Format::D16_UNORM_S8_UINT, true))),

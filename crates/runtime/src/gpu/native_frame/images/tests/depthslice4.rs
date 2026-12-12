@@ -89,7 +89,9 @@ fn depthslice4_target_pair_swizzle_samples_and_extent_table() {
             let expect = match (z, s) {
                 (0, false) => Err(name::TARGET_UNBOUND),
                 (1, false) => Ok(vk::Format::D16_UNORM),
-                (2, false) => Err(name::TARGET_FORMAT),
+                (2, false) => Ok(vk::Format::X8_D24_UNORM_PACK32),
+                (1, true) => Ok(vk::Format::D16_UNORM_S8_UINT),
+                (2, true) => Ok(vk::Format::D24_UNORM_S8_UINT),
                 (3, false) => Ok(vk::Format::D32_SFLOAT),
                 (3, true) => Ok(vk::Format::D32_SFLOAT_S8_UINT),
                 _ => Err(name::TARGET_ZS_FORMAT),

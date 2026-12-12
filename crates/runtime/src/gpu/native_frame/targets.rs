@@ -90,6 +90,12 @@ pub mod refusal {
     /// Variable rate shading state set: CB_COLORn_ATTRIB3.VRS_RATE_HINT_ENABLE, DB_HTILE_SURFACE.VRS_HTILE_ENCODING, or
     /// DB_VRS_OVERRIDE_CNTL's combiner mode not PASSTHRU.
     pub const VRS_UNSUPPORTED: &str = "vrs_unsupported";
+    /// PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE (bits 8:6) of 5, 6 or 7: Mesa `gfx103.json` enum VRSCombinerModeSC names 0 to 4 only, so no
+    /// source gives these a meaning.
+    pub const VRS_HTILE_COMBINER_RESERVED: &str = "vrs_htile_combiner_reserved";
+    /// DB_HTILE_SURFACE.VRS_HTILE_ENCODING 3 on a depth surface with HTILE, read by a draw whose HTILE combiner is not PASSTHRU: Mesa `gfx103.json`
+    /// enum VRSHtileEncoding names 0 DISABLE, 1 2BIT and 2 4BIT only.
+    pub const VRS_HTILE_ENCODING_RESERVED: &str = "vrs_htile_encoding_reserved";
     /// CB_COVERAGE_OUT_CONTROL.COVERAGE_OUT_ENABLE with a colour slot written.
     pub const COVERAGE_OUT_UNSUPPORTED: &str = "coverage_out_unsupported";
     /// SX_PS_DOWNCONVERT names an export conversion (a value other than 0, NO_CONVERSION) for a written slot.
@@ -883,6 +889,11 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
     if ctx(regs, 0x28064) & 7 != 0 {
         refuse(refusal::VRS_UNSUPPORTED)?;
     }
+    // PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE (covdbz3, row ctx-0642): 5 to 7 have no meaning in any source, with or without a depth surface.
+    let combiner = (ctx(regs, 0x28848) >> 6) & 7;
+    if combiner > 4 {
+        refuse(refusal::VRS_HTILE_COMBINER_RESERVED)?;
+    }
     let (zinfo, sinfo) = (ctx(regs, 0x28040), ctx(regs, 0x28044));
     let (z_bound, s_bound) = (zinfo & 3 != 0, sinfo & 1 != 0);
     if z_bound || s_bound {
@@ -908,18 +919,33 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
         // sparse where the device offers it (route B) or dense with zero bytes under every non-resident span (route C), and a span with none is
         // plain (`images/create.rs`, `sparse/dense.rs`); Vulkan `residencyNonResidentStrict` reads a non-resident region "as if the resource was
         // populated with 0". So FAULT_ZERO (0) is what the image gives a missing page, and PARTIALLY_RESIDENT 0 or 1 makes the same image. Best
-        // evidence (owner G391): FAULT_ONE, FAULT_FAIL and FAULT_PASS have no Vulkan form (no page value but 0, no forced test result), so a
-        // partially resident plane with one of them is the named `target_prt_fault_unmodeled`.
-        if (z_bound && zinfo & (1 << 12) != 0 && (zinfo >> 9) & 3 != 0) || (s_bound && sinfo & (1 << 12) != 0 && (sinfo >> 9) & 3 != 0) {
-            refuse(refusal::TARGET_PRT_FAULT_UNMODELED)?;
-        }
+        // evidence (owner G391): FAULT_ONE, FAULT_FAIL and FAULT_PASS have no Vulkan form (no page value but 0, no forced test result).
+        // covdbz3: the register's value is not what decides, the image is. A fault behaviour acts only on a tile that is not resident, and an
+        // image the one creation made plain holds no non-resident byte (no sparse record, no dense record, no device-value layer), so for
+        // such an image every FAULT_BEHAVIOR value gives the result the console gives (nothing is missing). The bind asks the image's route
+        // (`images/target_spec.rs` `prt_fault_admission`) and a partially resident plane with fault 1 to 3 on an image that does hold a
+        // non-resident span is the named `target_prt_fault_unmodeled` there; this gate reads nothing of it.
         // DB_HTILE_SURFACE.VRS_HTILE_ENCODING (bits 20:19) says how the HTILE holds a shading rate; that rate reaches a draw only through
         // PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE (bits 8:6, Mesa `gfx103.json` enum VRSCombinerModeSC, 0 = SC_VRS_COMB_MODE_PASSTHRU, which
         // keeps the incoming rate as Vulkan's VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR does, "combine(A, B) = A"). With the combiner at 0
-        // (the only value `drawstate` admits, row ctx-0642) the encoding feeds nothing, so every encoding draws at the rate the draw has
+        // (the value every covdbz2 draw has) the encoding feeds nothing, so every encoding draws at the rate the draw has
         // without the HTILE, full rate. The HTILE metadata of an encoding other than 0 keeps its unproven size (`htile_bind`), so no guest
-        // HTILE word of one is read. A combiner other than 0 with an encoding other than 0 stays the VRS refusal.
-        if ctx(regs, 0x28ABC) & (3 << 19) != 0 && (ctx(regs, 0x28848) >> 6) & 7 != 0 {
+        // HTILE word of one is read.
+        // covdbz3: the combiner values. Mesa `gfx103.json` VRSCombinerModeSC names 0 PASSTHRU, 1 OVERRIDE, 2 MIN, 3 MAX, 4 SATURATE; 5 to 7 have
+        // no name and no source gives them a meaning (`vrs_htile_combiner_reserved`). RADV `radv_cmd_buffer.c` (`radv_emit_fragment_shading_rate`)
+        // writes the Vulkan combiner op of the pipeline-to-attachment stage (`combiner_ops[1]`) unchanged into this field, so field value v is
+        // `VkFragmentShadingRateCombinerOpKHR` v (0 KEEP, 1 REPLACE, 2 MIN, 3 MAX, 4 MUL), and it states what a draw with no HTILE rate gets:
+        // that a draw with no VRS attachment has rates expected to be 1x1 (min and replace of 1x1 give 1x1, max and keep give the draw's own
+        // rate). The HTILE gives a rate only with HTILE on (DB_Z_INFO.TILE_SURFACE_ENABLE, bit 29; a stencil plane alone is
+        // taken as possibly tiled) and an encoding of 1 (2BIT) or 2 (4BIT); a draw without one has H = 1x1, and the engine's draw rate A is
+        // 1x1 for every draw (GE_VRS_RATE is read nowhere, a named gap of the lead), so every combiner of 1 to 4 gives 1x1, the rate the draw
+        // runs at (best evidence, owner G391). A draw that does have an HTILE rate with a combiner other than PASSTHRU stays `vrs_unsupported`
+        // (the rate attachment is not built); encoding 3 there is `vrs_htile_encoding_reserved`.
+        let encoding = (ctx(regs, 0x28ABC) >> 19) & 3;
+        if combiner != 0 && encoding != 0 && ((z_bound && zinfo & (1 << 29) != 0) || (s_bound && !z_bound)) {
+            if encoding == 3 {
+                refuse(refusal::VRS_HTILE_ENCODING_RESERVED)?;
+            }
             refuse(refusal::VRS_UNSUPPORTED)?;
         }
         // DB_SRESULTS_COMPARE_STATE0 and 1, ENABLE bit 24.
@@ -2297,9 +2323,9 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0091", reg: "DB_RESERVED_REG_2", name: "FIELD_6", addr: 0x2803C, count: 1, stride: 0x0, lo: 17, hi: 18, disp: Disp::Inert(Why::Reserved) },
     Field { id: "ctx-0092", reg: "DB_RESERVED_REG_2", name: "FIELD_7", addr: 0x2803C, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Inert(Why::Reserved) },
     Field { id: "ctx-0093", reg: "DB_RESERVED_REG_2", name: "RESOURCE_LEVEL", addr: 0x2803C, count: 1, stride: 0x0, lo: 28, hi: 31, disp: Disp::Inert(Why::Reserved) },
-    Field { id: "ctx-0094", reg: "DB_Z_INFO", name: "FORMAT", addr: 0x28040, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Applied("format_table::depth_target_pc (Z_16, Z_32_FLOAT and Z_24 with stencil map; Z_24 alone is depth_format_unmapped) and images/depth_formats.rs held (a format the device does not offer is depth_format_unoffered)") },
+    Field { id: "ctx-0094", reg: "DB_Z_INFO", name: "FORMAT", addr: 0x28040, count: 1, stride: 0x0, lo: 0, hi: 1, disp: Disp::Applied("format_table::depth_target_pc (Z_16, Z_24 and Z_32_FLOAT map alone and with stencil; Z_24 alone is X8_D24_UNORM_PACK32, covdbz3) and images/depth_formats.rs held (a format the device does not offer is depth_format_unoffered)") },
     Field { id: "ctx-0095", reg: "DB_Z_INFO", name: "NUM_SAMPLES", addr: 0x28040, count: 1, stride: 0x0, lo: 2, hi: 3, disp: Disp::Applied("nf/msaa.rs (the rasterizer count, every target equal or a named refusal)") },
-    Field { id: "ctx-0097", reg: "DB_Z_INFO", name: "FAULT_BEHAVIOR", addr: 0x28040, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Refused(refusal::TARGET_PRT_FAULT_UNMODELED) },
+    Field { id: "ctx-0097", reg: "DB_Z_INFO", name: "FAULT_BEHAVIOR", addr: 0x28040, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Applied("images/target_spec.rs prt_fault_admission: a plane of an image that holds no non-resident byte gets the console result for every value; FAULT_ONE, FAULT_FAIL and FAULT_PASS on an image that does are target_prt_fault_unmodeled") },
     Field { id: "ctx-0098", reg: "DB_Z_INFO", name: "ITERATE_FLUSH", addr: 0x28040, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0099", reg: "DB_Z_INFO", name: "PARTIALLY_RESIDENT", addr: 0x28040, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::PrtGated) },
     Field { id: "ctx-0100", reg: "DB_Z_INFO", name: "RESERVED_FIELD_1", addr: 0x28040, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Inert(Why::Reserved) },
@@ -2308,7 +2334,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0104", reg: "DB_Z_INFO", name: "ALLOW_EXPCLEAR", addr: 0x28040, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0105", reg: "DB_Z_INFO", name: "READ_SIZE", addr: 0x28040, count: 1, stride: 0x0, lo: 28, hi: 28, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0107", reg: "DB_Z_INFO", name: "ZRANGE_PRECISION", addr: 0x28040, count: 1, stride: 0x0, lo: 31, hi: 31, disp: Disp::Inert(Why::HtileEncoding) },
-    Field { id: "ctx-0110", reg: "DB_STENCIL_INFO", name: "FAULT_BEHAVIOR", addr: 0x28044, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Refused(refusal::TARGET_PRT_FAULT_UNMODELED) },
+    Field { id: "ctx-0110", reg: "DB_STENCIL_INFO", name: "FAULT_BEHAVIOR", addr: 0x28044, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Applied("images/target_spec.rs prt_fault_admission: a plane of an image that holds no non-resident byte gets the console result for every value; FAULT_ONE, FAULT_FAIL and FAULT_PASS on an image that does are target_prt_fault_unmodeled") },
     Field { id: "ctx-0111", reg: "DB_STENCIL_INFO", name: "ITERATE_FLUSH", addr: 0x28044, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0112", reg: "DB_STENCIL_INFO", name: "PARTIALLY_RESIDENT", addr: 0x28044, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::PrtGated) },
     Field { id: "ctx-0113", reg: "DB_STENCIL_INFO", name: "RESERVED_FIELD_1", addr: 0x28044, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Inert(Why::Reserved) },
@@ -2912,12 +2938,12 @@ mod tests {
         set(&mut r, 0x28034, (512 << 16) | 1024);
         let (t, _) = decode(&r, ColorSelect::of(&r, 0)).unwrap();
         assert_eq!((t.depth, t.area()), (None, Some((1024, 512))));
-        // Z_24 alone is not admitted yet (see `format_table::depth_target_pc`); with stencil it is D24_UNORM_S8_UINT (covdbz2).
+        // Z_24 alone is X8_D24_UNORM_PACK32 (covdbz3, see `format_table::depth_target_pc`); with stencil it is D24_UNORM_S8_UINT (covdbz2).
         set(&mut r, 0x28040, 2);
         set(&mut r, 0x28044, 0);
-        assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::DEPTH_FORMAT_UNMAPPED));
-        set(&mut r, 0x28044, 1);
         set(&mut r, 0x28800, 1 | 2 | 4);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.depth.unwrap().format, vk::Format::X8_D24_UNORM_PACK32);
+        set(&mut r, 0x28044, 1);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.depth.unwrap().format, vk::Format::D24_UNORM_S8_UINT);
     }
 
@@ -3277,7 +3303,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (19, 83, 191)
+            (21, 81, 191)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -3348,7 +3374,7 @@ mod tests {
         assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
         set(&mut r, 0x28040, 1);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Err(refusal::ATTACHLESS_DB_RENDER_CONTROL));
-        // ctx-0094 DB_Z_INFO.FORMAT: every value maps with stencil (Z_24 is D24_UNORM_S8_UINT); Z_24 alone is the one pair still refused by its name.
+        // ctx-0094 DB_Z_INFO.FORMAT: every value maps with stencil (Z_24 is D24_UNORM_S8_UINT) and alone (Z_24 is X8_D24_UNORM_PACK32, covdbz3).
         let mut r = all_targets();
         for z in 0u32..4 {
             for stencil in [0u32, 1] {
@@ -3356,11 +3382,7 @@ mod tests {
                 set(&mut r, 0x28040, z);
                 set(&mut r, 0x28044, stencil);
                 let d = decode(&r, all_sel(&r));
-                if z == 2 && stencil == 0 {
-                    assert_eq!(d, Err(refusal::DEPTH_FORMAT_UNMAPPED));
-                } else {
-                    assert!(d.is_ok(), "format {z} stencil {stencil}: {d:?}");
-                }
+                assert!(d.is_ok(), "format {z} stencil {stencil}: {d:?}");
             }
         }
         // ctx-0494 CB_COLOR_CONTROL.MODE 2..7 refuse; 0 and 1 are the two applied modes.
@@ -4416,8 +4438,8 @@ mod covdbz_tests {
         assert_eq!(gates(&r, 0), Ok(()));
     }
 
-    /// Rows 0007, 0018 (covdbz2) and FAULT_BEHAVIOR 0005, 0016: PARTIALLY_RESIDENT 1 with FAULT_ZERO passes on either plane; with FAULT_ONE, FAULT_FAIL
-    /// or FAULT_PASS it names `target_prt_fault_unmodeled`; with PARTIALLY_RESIDENT 0 every FAULT_BEHAVIOR passes; the word of an unbound plane is not read.
+    /// Rows 0007, 0018 (covdbz2, covdbz3) and FAULT_BEHAVIOR 0005, 0016: the register gate passes every value on either plane (the bind asks the image's
+    /// route: `images::target_spec::prt_fault_asked` and the image tests of covdbz3); the word of an unbound plane is not read.
     #[test]
     fn covdbz2_prt_every_fault_value_on_each_plane() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -4429,8 +4451,10 @@ mod covdbz_tests {
                     bits(&mut r, addr, 12, 12, resident);
                     bits(&mut r, addr, 9, 10, fault);
                     let plane_bound = if addr == 0x28040 { ctx(&r, 0x28040) & 3 != 0 } else { ctx(&r, 0x28044) & 1 != 0 };
-                    let want = if plane_bound && resident == 1 && fault != 0 { Err(refusal::TARGET_PRT_FAULT_UNMODELED) } else { Ok(()) };
-                    assert_eq!(gates(&r, 0), want, "{addr:#x} resident {resident} fault {fault}");
+                    assert_eq!(gates(&r, 0), Ok(()), "{addr:#x} resident {resident} fault {fault}");
+                    // The bind's question: asked of a bound, partially resident plane with fault 1 to 3 only.
+                    let asked = super::super::images::prt_fault_asked_for_tests(ctx(&r, 0x28040), ctx(&r, 0x28044));
+                    assert_eq!(asked, plane_bound && resident == 1 && fault != 0, "{addr:#x} resident {resident} fault {fault}");
                     cases += 1;
                 }
             }
@@ -4444,12 +4468,12 @@ mod covdbz_tests {
         let z = ctx(&r, 0x28040) | (1 << 12) | (3 << 9);
         set(&mut r, 0x28040, z);
         assert_eq!(gates(&r, 0), Ok(()));
-        // The rows: PARTIALLY_RESIDENT inert (the one creation makes the image), FAULT_BEHAVIOR refused by name.
+        // The rows: PARTIALLY_RESIDENT inert (the one creation makes the image), FAULT_BEHAVIOR applied by the bind's route rule.
         for id in ["ctx-0099", "ctx-0112"] {
             assert!(matches!(FIELDS.iter().find(|f| f.id == id).unwrap().disp, Disp::Inert(Why::PrtGated)), "{id}");
         }
         for id in ["ctx-0097", "ctx-0110"] {
-            assert!(matches!(FIELDS.iter().find(|f| f.id == id).unwrap().disp, Disp::Refused(refusal::TARGET_PRT_FAULT_UNMODELED)), "{id}");
+            assert!(matches!(FIELDS.iter().find(|f| f.id == id).unwrap().disp, Disp::Applied(text) if text.contains("prt_fault_admission")), "{id}");
         }
     }
 
@@ -4478,8 +4502,10 @@ mod covdbz_tests {
         }
     }
 
-    /// Row 0034 (covdbz2): VRS_HTILE_ENCODING 0, 1, 2 and 3 all pass with the HTILE combiner at PASSTHRU (0), the rate the HTILE gives is
-    /// ignored; with any other of the eight combiner values 1 to 3 refuse by name and 0 passes. No HTILE word of an encoding but 0 has a size.
+    /// Row 0034 (covdbz2, covdbz3): VRS_HTILE_ENCODING 0, 1, 2 and 3 all pass with the HTILE combiner at PASSTHRU (0). A combiner of 5 to 7 is
+    /// `vrs_htile_combiner_reserved` whatever the encoding. A combiner of 1 to 4 passes when no HTILE rate exists (encoding 0) and, with an
+    /// encoding of 1 or 2 on a surface with HTILE, stays `vrs_unsupported` (the rate attachment is not built); encoding 3 there is
+    /// `vrs_htile_encoding_reserved`. Without HTILE (TILE_SURFACE_ENABLE 0) or without a depth surface there is no HTILE rate: 1 to 4 pass.
     #[test]
     fn covdbz2_vrs_encoding_every_value_with_each_htile_combiner() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -4489,12 +4515,32 @@ mod covdbz_tests {
                 let mut r = game();
                 bits(&mut r, 0x28ABC, 19, 20, v);
                 bits(&mut r, 0x28848, 6, 8, combiner);
-                let want = if v != 0 && combiner != 0 { Err(refusal::VRS_UNSUPPORTED) } else { Ok(()) };
+                let want = if combiner > 4 {
+                    Err(refusal::VRS_HTILE_COMBINER_RESERVED)
+                } else if v == 3 && combiner != 0 {
+                    Err(refusal::VRS_HTILE_ENCODING_RESERVED)
+                } else if v != 0 && combiner != 0 {
+                    Err(refusal::VRS_UNSUPPORTED)
+                } else {
+                    Ok(())
+                };
                 assert_eq!(gates(&r, 0), want, "encoding {v} combiner {combiner}");
+                cases += 1;
+                // HTILE off (TILE_SURFACE_ENABLE 0): no HTILE rate, so only the reserved combiner values stop.
+                let mut off = r.clone();
+                bits(&mut off, 0x28040, 29, 29, 0);
+                let want_off = if combiner > 4 { Err(refusal::VRS_HTILE_COMBINER_RESERVED) } else { Ok(()) };
+                assert_eq!(gates(&off, 0), want_off, "no HTILE: encoding {v} combiner {combiner}");
+                cases += 1;
+                // No depth or stencil surface: nothing carries a rate.
+                let mut none = r.clone();
+                set(&mut none, 0x28040, 0);
+                set(&mut none, 0x28044, 0);
+                assert_eq!(gates(&none, 0), want_off, "no surface: encoding {v} combiner {combiner}");
                 cases += 1;
             }
         }
-        assert_eq!(cases, 32);
+        assert_eq!(cases, 96);
         let f = FIELDS.iter().find(|f| f.id == "ctx-0785").unwrap();
         assert!(matches!(f.disp, Disp::Inert(Why::VrsGated)));
     }

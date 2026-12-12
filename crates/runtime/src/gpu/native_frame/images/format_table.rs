@@ -292,11 +292,12 @@ pub(crate) fn depth_target(zfmt: u32, stencil: bool) -> Result<vk::Format, &'sta
     }
 }
 
-/// `depth_target` as the native engine reads it: DB_Z_INFO.FORMAT 2 (Z_24) with stencil is mapped too (D24_UNORM_S8_UINT). Z_24 without stencil
-/// (`X8_D24_UNORM_PACK32`, whose element, size and device check are built: `target_depth_bytes`, `depth_formats::held`) stays the old table's refusal
-/// for one reason only: the sealed row `draw.depth.bind_format.unmapped_depth` (catalogue `wifdraw.seal.tsv`, pinned roster) has no other failing
-/// depth-only pair to witness it, so admitting it needs that row retired first (a one-line change here, for the lead's merge). `depth_target` keeps the old table's meaning (the
-/// old direct path reads it and must not change); the native frame asks this one.
+/// `depth_target` as the native engine reads it: DB_Z_INFO.FORMAT 2 (Z_24) is mapped too, with stencil as D24_UNORM_S8_UINT and (covdbz3) alone as
+/// `X8_D24_UNORM_PACK32`, so every depth-bearing pair of the 2 bit field maps (the element, size and device check are `target_depth_bytes` and
+/// `depth_formats::held`). The sealed branch `draw.depth.bind_format.unmapped_depth` is therefore unreachable by a bound surface (the only pair it
+/// served, Z_24 alone, maps, and (0, no stencil) is unbound and never asked); it is closed by the branch proof
+/// `covdbz3_depth_only_unmapped_unreachable` (images/depth_format_proof.rs), named in `catalogue/retired.tsv` as a comment. `depth_target` keeps the
+/// old table's meaning (the old direct path reads it and must not change); the native frame asks this one.
 ///
 /// Z_24 (covdbz2, owner G391: no text under the coverage sources states the element, so the best evidence is named here). AMD's RDNA2 ISA
 /// lists no depth-buffer element; Mesa `ac_descriptors.c` (`ac_init_gfx9_ds_surface`) writes Z_24 through the same fields as the others and
@@ -307,8 +308,9 @@ pub(crate) fn depth_target(zfmt: u32, stencil: bool) -> Result<vk::Format, &'sta
 pub(crate) fn depth_target_pc(zfmt: u32, stencil: bool) -> Result<vk::Format, &'static str> {
     use vk::Format as F;
     match (zfmt, stencil) {
-        // Z_24 with stencil maps (the combined format); Z_24 alone stays unmapped for now (OPEN, see below).
+        // Z_24 with stencil maps to the combined format; Z_24 alone (covdbz3) maps to the 32-bit word with 24 unorm depth bits.
         (2, true) => Ok(F::D24_UNORM_S8_UINT),
+        (2, false) => Ok(F::X8_D24_UNORM_PACK32),
         _ => depth_target(zfmt, stencil),
     }
 }

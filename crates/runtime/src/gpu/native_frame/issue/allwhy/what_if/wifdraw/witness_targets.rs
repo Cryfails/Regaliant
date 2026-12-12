@@ -258,7 +258,7 @@ fn depth_registers(record: &mut dyn FnMut(&Scope)) {
                 assert_verdict(
                     &scope,
                     "draw.depth.bind_format",
-                    z == 3 || (z == 1 && stencil == 0),
+                    z != 0,
                 );
             }
         }

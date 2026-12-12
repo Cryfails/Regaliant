@@ -576,7 +576,8 @@ fn a_plane_base_must_be_non_zero_and_on_its_swizzle_block() {
     set(&mut r, 0x28068, 0x11);
     set(&mut r, 0x28048, 0x1000_0000);
     assert_eq!(depth_target_spec(&r).unwrap().base, (0x1000_0000u64 << 8) | (0x11u64 << 40));
-    // Named refusals that were there come first: a view of a later mip is still `target_view_unmodeled`, a Z_24 still `target_format_unmapped`.
+    // Named refusals that were there come first: a view of a later mip is still `target_view_unmodeled`; Z_24 alone maps since covdbz3, so with
+    // its base unproven the base is what is refused.
     let mut r = game_depth();
     set(&mut r, 0x28048, 0);
     set(&mut r, 0x28008, 2 << 26);
@@ -585,7 +586,7 @@ fn a_plane_base_must_be_non_zero_and_on_its_swizzle_block() {
     set(&mut r, 0x28048, 0);
     set(&mut r, 0x28040, 0xA000_0182);
     set(&mut r, 0x28044, 0x2000_0180);
-    assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_FORMAT);
+    assert_eq!(depth_target_spec(&r).unwrap_err(), DEPTH_BASE_UNPROVEN);
 }
 
 /// Row L1-im1-0327: the depth plane, the stencil plane and the HTILE of one target are disjoint memory. The game's own target lays

@@ -2164,6 +2164,7 @@
 1	native_frame/draw.rs	<module>	name	DRAW_NO_COMMAND_BUFFER="draw_no_command_buffer"
 1	native_frame/draw.rs	<module>	name	DRAW_OPCODE_UNSUPPORTED="draw_opcode_unsupported"
 1	native_frame/draw.rs	<module>	name	DRAW_PREDICATED="draw_predicated_unproven"
+1	native_frame/draw.rs	<module>	name	FEEDBACK_REMAKE="texture_is_target:feedback_remake"
 1	native_frame/draw.rs	<module>	name	GE_INDX_OFFSET_INDIRECT="ge_indx_offset_indirect"
 1	native_frame/draw.rs	<module>	name	IMAGE_TABLE="image_table_unsupported"
 1	native_frame/draw.rs	<module>	name	IMAGE_TABLE_ENTRY="image_table_entry_unusable"
@@ -2283,6 +2284,7 @@
 2	native_frame/draw.rs	cover_of	return	Err(coverproof::name::STATE)
 4	native_frame/draw.rs	cover_of	return	Err(e)
 1	native_frame/draw.rs	cover_of	return	ok_or(coverproof::name::STATE)
+1	native_frame/draw.rs	depth_loop_route	return	Err(refusal::FEEDBACK_REMAKE)
 1	native_frame/draw.rs	draw_checked	optional	Some(name)
 1	native_frame/draw.rs	draw_checked	propagation	&pair.vertex.addressing.on,)?
 1	native_frame/draw.rs	draw_checked	propagation	&words,true,None,None))?
@@ -2447,6 +2449,7 @@
 1	native_frame/draw.rs	draw_with	optional	Some(name)
 1	native_frame/draw.rs	draw_with	write	raise(s.name)
 1	native_frame/draw.rs	dual_source_ok	return	Err(super::drawstate::refusal::BLEND_DUAL_SOURCE)
+1	native_frame/draw.rs	feedback_route	return	Err(refusal::FEEDBACK_REMAKE)
 1	native_frame/draw.rs	form_need	propagation	[slot].ok_or(refusal::MRT_CLASS_MISMATCH)?
 1	native_frame/draw.rs	form_need	propagation	continue;}letclass=class_of(slot)?
 1	native_frame/draw.rs	form_need	propagation	pack([(0,class_of(0)?
@@ -2608,6 +2611,7 @@
 1	native_frame/draw.rs	prepare_group	return	Err(refusal::COMPARE_SAMPLER_SWIZZLE)
 1	native_frame/draw.rs	prepare_group	return	Err(refusal::DRAW_BATCH_SPLIT)
 1	native_frame/draw.rs	prepare_group	return	Err(refusal::DRAW_NO_COMMAND_BUFFER)
+1	native_frame/draw.rs	prepare_group	return	Err(refusal::FEEDBACK_REMAKE)
 1	native_frame/draw.rs	prepare_group	return	Err(refusal::STORAGE_IMAGE_ALIASED)
 1	native_frame/draw.rs	prepare_group	return	Err(refusal::TEXTURE_IS_TARGET)
 3	native_frame/draw.rs	prepare_group	return	failed()

@@ -16,6 +16,9 @@ pub(in crate::gpu) enum ShaderState {
     /// The depth clamp range of the draw's own (VK_EXT_depth_clamp_control, mode USER_DEFINED_RANGE): minDepthClamp, maxDepthClamp
     /// as f32 bits; `None` is the viewport's range (mode VIEWPORT_RANGE).
     DepthClampRange(Option<[u32; 2]>),
+    /// The attachment aspects that may be read as non-attachments by the draws that write them (VK_EXT_attachment_feedback_loop_dynamic_state,
+    /// `vkCmdSetAttachmentFeedbackLoopEnableEXT`).
+    AttachmentFeedbackLoop(vk::ImageAspectFlags),
     /// The depth bias in the FLOAT representation (VK_EXT_depth_bias_control, `vkCmdSetDepthBias2EXT` with a `VkDepthBiasRepresentationInfoEXT` of
     /// `VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT` and `depthBiasExact`): constant factor, clamp and slope factor as f32 bits. The constant factor is a
     /// factor of the constant r = 1.
@@ -61,6 +64,11 @@ impl ShaderState {
                     if let Some(set) = crate::gpu::native_pass::direct::device::set_depth_clamp_range() {
                         let r = range.map(|r| r.map(f32::from_bits));
                         set(cb, i32::from(r.is_some()), r.as_ref().map_or(std::ptr::null(), |r| r as *const [f32; 2]));
+                    }
+                }
+                Self::AttachmentFeedbackLoop(aspects) => {
+                    if let Some(set) = crate::gpu::native_pass::direct::device::set_feedback_loop_enable() {
+                        set(cb, aspects);
                     }
                 }
                 Self::DepthBiasFloat(bias) => {

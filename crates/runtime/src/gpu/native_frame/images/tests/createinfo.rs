@@ -393,3 +393,48 @@ fn the_start_is_the_upload_or_the_pattern_never_a_zero_stand_in() {
         }
     }
 }
+
+/// covcb2t2m4 R4: the usage an image is made with for the attachment feedback loop. Only a wanted remake, on a device that offers the loop, of an image with an
+/// attachment usage (COLOR_ATTACHMENT or DEPTH_STENCIL_ATTACHMENT) and SAMPLED, whose usage the device lists with the image's sample count, gets
+/// ATTACHMENT_FEEDBACK_LOOP (VUID-VkRenderingAttachmentInfo-imageView-10780); the format query is not asked in any other case; every other request is made with its
+/// usage as before. A multisampled colour image is listed by its sample count (the query's `sampleCounts`).
+#[test]
+fn covcb2t2m3_feedback_usage_is_added_only_for_a_wanted_offered_listed_image() {
+    let both = U::COLOR_ATTACHMENT | U::SAMPLED | U::TRANSFER_SRC;
+    let plus = both | U::ATTACHMENT_FEEDBACK_LOOP_EXT;
+    let one = vk::SampleCountFlags::TYPE_1;
+    let asked = Cell::new(0);
+    let list = |counts: Option<vk::SampleCountFlags>| { let asked = &asked; move |_: U| { asked.set(asked.get() + 1); counts } };
+    assert_eq!(feedback_usage(both, true, true, one, list(Some(one))), plus);
+    assert_eq!(asked.get(), 1);
+    assert_eq!(feedback_usage(both, true, true, one, list(None)), both, "the device does not list it: the image stays as it was");
+    // A depth/stencil image takes the usage the same way.
+    let depth = U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED;
+    assert_eq!(feedback_usage(depth, true, true, one, list(Some(one))), depth | U::ATTACHMENT_FEEDBACK_LOOP_EXT);
+    // A multisampled colour image: the count must be in the device's list for the shape.
+    let four = vk::SampleCountFlags::TYPE_4;
+    assert_eq!(feedback_usage(both, true, true, four, list(Some(vk::SampleCountFlags::TYPE_2 | four))), plus);
+    assert_eq!(feedback_usage(both, true, true, four, list(Some(vk::SampleCountFlags::TYPE_2))), both, "the shape is listed without this count");
+    for (usage, wanted, offered) in [(both, false, true), (both, true, false), (U::SAMPLED, true, true), (U::COLOR_ATTACHMENT, true, true), (U::DEPTH_STENCIL_ATTACHMENT, true, true), (both, false, false)] {
+        asked.set(0);
+        assert_eq!(feedback_usage(usage, wanted, offered, one, list(Some(one))), usage);
+        assert_eq!(asked.get(), 0, "no query when nothing changes");
+    }
+}
+
+/// covcb2t2m4c row FBL-VOLUME-COLOUR: Vulkan names no limit of the feedback loop for a 3D image (the overlap is per pixel, Render Pass, "Non-Overlapping Access
+/// Between Resources"; the usage is valid with COLOR_ATTACHMENT and SAMPLED, VUID-VkRenderingAttachmentInfo-imageView-10780), so a volume made as a colour target's
+/// image (`usage_by_features` with `volume` false: it has COLOR_ATTACHMENT) takes the loop's usage where the device lists it for the shape; a volume a texture
+/// made (no COLOR_ATTACHMENT) and a device that does not list it keep the usage they had (must change nothing).
+#[test]
+fn covcb2t2m4c_a_volume_target_takes_the_feedback_usage_where_listed() {
+    let features = vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE;
+    let one = vk::SampleCountFlags::TYPE_1;
+    let target = usage_by_features(features, F::R8G8B8A8_UNORM, false);
+    let texture = usage_by_features(features, F::R8G8B8A8_UNORM, true);
+    assert!(target.contains(U::COLOR_ATTACHMENT) && !texture.contains(U::COLOR_ATTACHMENT));
+    assert_eq!(feedback_usage(target, true, true, one, |_| Some(one)), target | U::ATTACHMENT_FEEDBACK_LOOP_EXT);
+    assert_eq!(feedback_usage(target, true, true, one, |_| None), target, "the device does not list the usage for the 3D shape");
+    assert_eq!(feedback_usage(texture, true, true, one, |_| panic!("no attachment usage: nothing to ask")), texture);
+    assert_eq!(feedback_usage(target, true, false, one, |_| panic!("no loop on the device: nothing to ask")), target);
+}

@@ -1864,7 +1864,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     if let Some(e) = held_depth {
                         let remake = e.samples > 1 && !e.locations && locations == Some(true);
                         let missing_locations = e.samples > 1 && !e.locations && locations.is_none();
-                        if e.layers < t.layers || remake {
+                        // The bind's own remake for the attachment feedback loop (`materialize_target`): the same growth preflight, `locations` unchanged.
+                        let feedback_remake = e.feedback == Feedback::Asked;
+                        if e.layers < t.layers || remake || feedback_remake {
                             let visit = if path_proved && layout.resized(layers).is_ok() { shadow.as_deref_mut() } else { None };
                             let growth = self.target_growth::<true>(t.base, t.layers.max(e.layers), remake, rec, || locations == Some(true), visit, true);
                             if let Err(n) = growth {
@@ -3244,7 +3246,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.preflight_imports_for_target::<WHAT_IF>(&t, depth_layout.expect("target proof"), shadow.as_deref_mut())?;
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
                 let remake = self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
-                if e.layers < t.layers || remake {
+                // An image a draw asked to feed back is made again with the loop's usage bit at the bind below (`regrow`): its preflight is asked here as a growth's is.
+                let feedback_remake = e.feedback == Feedback::Asked;
+                if e.layers < t.layers || remake || feedback_remake {
                     self.target_growth::<WHAT_IF>(t.base, t.layers.max(e.layers), remake, io.rec,
                         || self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom), shadow.as_deref_mut(), false)?;
                 }
@@ -3379,7 +3383,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // A multisampled depth image rendered under custom sample locations has the flag for them (`msaaimg::create_flags`): one made without it
             // is made again, with its layers and contents (`regrow`), the first time it is so rendered.
             let remake = depth && self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
-            if e.layers < held_layers || remake {
+            // An image a draw asked to feed back (`want_feedback`), colour or depth, is made again, once, with the loop's usage bit (`regrow`).
+            let feedback_remake = e.feedback == Feedback::Asked;
+            if e.layers < held_layers || remake || feedback_remake {
                 if let Err(why) = self.regrow(io, t.base, t.layers.max(e.layers), remake) {
                     return Err(self.put_back_planes(planes, why));
                 }

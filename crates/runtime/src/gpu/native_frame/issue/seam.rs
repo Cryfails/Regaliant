@@ -519,6 +519,26 @@ impl ImageUse {
         }
     }
 
+    /// The depth and stencil attachment's use of an instance that also samples other cells of the image (`DepthForm::General`): GENERAL.
+    pub fn depth_general(image: vk::Image, aspect: vk::ImageAspectFlags) -> Self {
+        Self { image, aspect, usage: Use::Depth { write: true }, intent: super::barrier::ImageIntent::DepthGeneral }
+    }
+
+    /// The depth and stencil attachment's use of an instance whose draws read a plane on the cell they render into, on a device without
+    /// `unifiedImageLayouts` (`DepthForm::LoopOptimal`): ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT.
+    pub fn depth_loop_optimal(image: vk::Image, aspect: vk::ImageAspectFlags) -> Self {
+        Self { image, aspect, usage: Use::Depth { write: true }, intent: super::barrier::ImageIntent::DepthLoopOptimal }
+    }
+
+    /// This colour attachment use with its image held in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (`ImageIntent::ColorLoopOptimal`); any other use is
+    /// unchanged. Applied after [`ImageUse::shared`].
+    pub fn loop_optimal(mut self) -> Self {
+        if let super::barrier::ImageIntent::ColorAttachment { level, first, count, .. } | super::barrier::ImageIntent::ColorLoopOptimal { level, first, count } = self.intent {
+            self.intent = super::barrier::ImageIntent::ColorLoopOptimal { level, first, count };
+        }
+        self
+    }
+
     /// This use with its image held in GENERAL: a colour attachment of an image the draw also samples or stores to on other cells (levels or
     /// layers). Any other use is unchanged.
     pub fn shared(mut self) -> Self {
@@ -1857,6 +1877,14 @@ impl Span {
     }
 }
 
+/// The answer of [`ImageStore::want_feedback`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackAsk {
+    Ready,
+    Remake,
+    Unavailable,
+}
+
 pub trait ImageStore {
     fn publish_image_write(&self, _: &mut super::allwhy::writer_log::RecordedWrites<'_>, _: Surface, _: super::super::images::ImageWrite) {}
 
@@ -1910,6 +1938,15 @@ pub trait ImageStore {
     fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         let _ = (io, tsharp, uses);
         Err("image_unresolved")
+    }
+    /// A draw reads, as a texture, the (level, layer) cell of the colour image `base` that it also renders into, on a device that offers the
+    /// attachment feedback loop (`Capabilities::attachment_feedback_loop`). A usage bit cannot be added to a live image: the answer says whether
+    /// the image has `ATTACHMENT_FEEDBACK_LOOP` ([`FeedbackAsk::Ready`]), whether the store has now marked it to be made again with the bit by the
+    /// next bind of its target ([`FeedbackAsk::Remake`], once in the image's life), or whether it cannot have it ([`FeedbackAsk::Unavailable`]: the
+    /// default, a volume, a multisampled image, a depth plane, or a shape the device does not list the usage for). Cost: one map lookup, only for such a draw.
+    fn want_feedback(&mut self, base: u64) -> FeedbackAsk {
+        let _ = base;
+        FeedbackAsk::Unavailable
     }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;

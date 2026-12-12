@@ -518,22 +518,6 @@ fn submit_complete_through_is_refused_after_the_reader_stopped() {
     assert_eq!(r.spine.ct[g].load(Ordering::SeqCst), 1, "the stopped submission and everything after it never count");
 }
 
-#[test]
-fn submit_write_facts_adapter_answers_complete_writes_by_game_queue_id() {
-    use crate::gpu::native_pass::clip::stamp::reach::WriteFacts;
-    let r = Rig::new();
-    let g = r.gfx();
-    r.cs(CS0);
-    r.spine.end_submission(g, 1, true).unwrap();
-    r.spine.end_submission(g, 2, true).unwrap();
-    r.spine.note_unrun_writer(g, 2);
-    let facts = NativeFacts(r.spine.clone());
-    assert_eq!(facts.complete_through(GFX), 1);
-    assert_eq!(facts.complete_through(CS0), 0);
-    assert_eq!(facts.complete_through(0x99), 0, "an unknown queue proves nothing");
-    assert_eq!(facts.epoch(), 0);
-}
-
 // ---------------------------------------------------------------------------------------------
 // Queues, pools, failures
 // ---------------------------------------------------------------------------------------------

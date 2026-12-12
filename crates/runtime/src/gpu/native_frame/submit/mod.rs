@@ -601,10 +601,6 @@ impl Spine {
         }
     }
 
-    fn slot_of_id(&self, queue_id: u32) -> Option<usize> {
-        self.ids.lock().iter().position(|e| e.as_ref().is_some_and(|(id, _)| *id == queue_id))
-    }
-
     fn q(&self, slot: usize) -> MutexGuard<'_, Q> {
         self.qs[slot].lock()
     }
@@ -2000,41 +1996,10 @@ impl Spine {
             .collect()
     }
 
-    /// `WriteFacts::complete_through` by game queue id (0 for an unknown queue or a refusal).
-    pub fn complete_writes_by_id(&self, queue_id: u32) -> u64 {
-        self.slot_of_id(queue_id).map_or(0, |s| self.complete_writes(s))
-    }
-
     /// The first queue with a pending native write to this word, if any.
     pub fn wait_source(&self, addr: u64) -> Option<usize> {
         let p = self.pending_for(&WaitReq { addr, wide: false, func: 0, mask: 0, reference: 0 });
         (p.mask != 0).then(|| p.mask.trailing_zeros() as usize)
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// WriteFacts adapter
-// ---------------------------------------------------------------------------------------------
-
-use crate::gpu::native_pass::clip::stamp::reach::{DrawKey, DrawWrites, WriteFacts};
-
-/// The native completion as the 7B clip and stamp code reads it (`WriteFacts::complete_through`, by game queue id).
-/// It answers `complete_writes`, so a skipped writer never counts as done. It knows no draw or dispatch facts (`fill`
-/// is false: every lookup with an earlier draw stays `shader_write_unknown`); lane M's tracker supplies those.
-/// Nothing installs it here.
-pub struct NativeFacts(pub Arc<Spine>);
-
-impl WriteFacts for NativeFacts {
-    fn epoch(&self) -> u64 {
-        0
-    }
-
-    fn fill(&self, _key: &DrawKey, _epoch: u64, _out: &mut DrawWrites) -> bool {
-        false
-    }
-
-    fn complete_through(&self, queue: u32) -> u64 {
-        self.0.complete_writes_by_id(queue)
     }
 }
 

@@ -1063,23 +1063,29 @@ mod ms_tests {
         }
     }
 
+    /// covpa2r (`msaa::locations_to_set`): without the extension a one-sample state records no locations command, whatever it holds (a custom one is
+    /// refused in `validate`). With it, the standard one-sample state adds only the enable (off), and the game's own one-sample location (a custom one)
+    /// adds the enable (on) and the locations command, so a one-sample draw is no longer exempt from custom locations.
     #[test]
-    fn a_one_sample_state_records_the_same_commands_as_before_on_a_device_without_the_extension() {
+    fn a_one_sample_state_records_no_location_command_without_the_extension_and_its_own_location_with_it() {
         let none = report(ALL, ALL, ALL, true, None);
         let one = base();
-        // With the extension absent the state records no locations command whatever the state holds (a custom one is refused in `validate`).
-        for s in [one.clone(), { let mut s = one.clone(); s.sample_locations = custom(true); s }] {
+        let with = report(ALL, ALL, ALL, true, Some((ALL, 2)));
+        // (state, commands more with the extension than without it: the standard state's enable only; a custom one's enable and locations)
+        for (s, extra) in [(one.clone(), 1), ({ let mut s = one.clone(); s.sample_locations = custom(true); s }, 2)] {
             let (v, calls) = commands(&s, None, none);
             assert_eq!(locs_commands(&v), (0, 0));
             assert_eq!(calls.skipped, 0);
-            // Every command of the first draw plus none: the same count with the extension (one more: the enable) as without.
-            let (w, _) = commands(&s, None, report(ALL, ALL, ALL, true, Some((ALL, 1))));
-            assert_eq!(w.len(), v.len() + 1);
+            let (w, _) = commands(&s, None, with);
+            assert_eq!(w.len(), v.len() + extra);
         }
-        // A one-sample draw never sets locations even when the state asks for custom ones: the draw has no multisample state.
+        // A one-sample draw sets the game's own locations when the state asks for custom ones (covpa2r): the enable and the locations, with count 1.
         let mut s = one.clone();
         s.sample_locations = custom(false);
-        let (v, _) = commands(&s, None, report(ALL, ALL, ALL, true, Some((ALL, 2))));
+        let (v, _) = commands(&s, None, with);
+        assert_eq!(locs_commands(&v), (1, 1));
+        // The standard one-sample state sets no locations on a device with the extension either.
+        let (v, _) = commands(&one, None, with);
         assert_eq!(locs_commands(&v), (1, 0));
         // And its validation is the old one: sample count one asks nothing of the multisample lists.
         assert_eq!(base().validate(report(vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), vk::SampleCountFlags::empty(), false, None), shaders()), Ok(()));

@@ -2156,7 +2156,7 @@ pub(crate) mod tests {
         }
         unsafe {
             bindless::destroy_view(&c.device, view);
-            c.device.destroy_image(image, None);
+            bindless::destroy_owned_image(&c.device, image);
             c.device.free_memory(image_memory, None);
         }
         (scope, audit_inputs)

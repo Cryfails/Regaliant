@@ -2026,7 +2026,6 @@ pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, trap_prese
 /// The spec of the game's domain program (the NGG passthrough form of a tessellation evaluation shader, `OC_LDS_EN` 1) as a Vulkan tessellation
 /// evaluation stage: the vertex stage's one form with the stage changed (`rdna::translate::tess`): the same registers (the ES program, the GS resources
 /// and user data), no start instance (a tessellation draw has no instance slot: the patches of every instance are drawn in one pass).
-#[allow(dead_code)]
 pub(crate) fn file_tess_eval_spec(device: &DeviceFacts, user_sgprs: u16, trap_present: u32, wave64: bool) -> Spec {
     let mut spec = file_vertex_spec(device, user_sgprs, trap_present, wave64, None);
     spec.stage = StageKind::TessEval;

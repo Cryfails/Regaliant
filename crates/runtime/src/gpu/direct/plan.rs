@@ -711,11 +711,14 @@ const _: () = assert!(VIEWPORT_BYTES == 24 && RECT_BYTES == 16 && STAGE_BYTES ==
 pub(in crate::gpu::native_pass) const DESCRIPTOR_WORDS: usize =
     array_words(WRITE_BYTES, 1) + array_words(if BUFFER_INFO_BYTES > IMAGE_INFO_BYTES { BUFFER_INFO_BYTES } else { IMAGE_INFO_BYTES }, 1);
 
-/// Words of `bind` with `stage_count` stages (2, or 3 with a geometry stage): the stage flags and
+/// Words of `bind` with `stage_count` stages (2, 3 with a geometry stage, 4 or 5 with the tessellation pair): the stage flags and
 /// the shader handles.
 pub(in crate::gpu::native_pass) const fn bind_words(stage_count: usize) -> usize {
     array_words(STAGE_BYTES, stage_count) + array_words(SHADER_BYTES, stage_count)
 }
+
+/// The most stages one bind names (`Capabilities::MAX_BIND_SLOTS`): the bound of a run opener's bind words.
+pub(in crate::gpu::native_pass) const MAX_BIND_SLOTS: usize = super::device::MAX_BIND_SLOTS;
 
 /// Words of `push_bases`: two u32 push constants.
 pub(in crate::gpu::native_pass) const PUSH_WORDS: usize = array_words(2 * 4, 1);

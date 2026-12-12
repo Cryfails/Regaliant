@@ -534,9 +534,10 @@ fn need_for(seal: &SealNeed) -> Result<Need, Refusal> {
 }
 
 fn need_words(runs: usize, descriptors: u32) -> usize {
-    // DeferSink binds vertex and fragment, and also the geometry slot when the device supports it.
+    // DeferSink binds vertex and fragment, the geometry slot when the device enables it and the two tessellation slots when it enables those: the
+    // bound is the five slots of the most it binds (`MAX_BIND_SLOTS`).
     // Each run adds its bind, push and state words, plus its descriptors. Use the sealed descriptor sum.
-    let opener_words = lowering::run_words(3, 0, true) + lowering::STATE_WORDS_MAX;
+    let opener_words = lowering::run_words(lowering::MAX_BIND_SLOTS, 0, true) + lowering::STATE_WORDS_MAX;
     part::words_known(0)
         .saturating_add(runs.saturating_mul(opener_words))
         .saturating_add((descriptors as usize).saturating_mul(lowering::DESCRIPTOR_WORDS))
@@ -4304,7 +4305,7 @@ mod tests {
         // A good seal: three run openers, each with state and five descriptors.
         let good = seal_of(&[a, a, a], &low).0;
         let need = need_with(&good, &heads).unwrap();
-        assert_eq!(need, Need { words: part::words_known(0) + 3 * (lowering::run_words(3, 5, true) + lowering::STATE_WORDS_MAX), sgpr_dwords: 120 });
+        assert_eq!(need, Need { words: part::words_known(0) + 3 * (lowering::run_words(lowering::MAX_BIND_SLOTS, 5, true) + lowering::STATE_WORDS_MAX), sgpr_dwords: 120 });
         // The SGPR cap is the walk's ring: exactly the cap passes, one dword more is `sgpr_room_short`, before any head is read.
         let cap = (ring::RING_BYTES / 4) as u32;
         let mut big = good;
@@ -4329,14 +4330,14 @@ mod tests {
         let seal = seal_of(&[run; 64], &lowered()).0;
         assert_eq!(seal.runs as usize, runs);
         // Even two bind slots can overrun the old allowance. The new bound covers all
-        // three slots that DeferSink can bind and all five state words for each opener.
+        // five slots that DeferSink can bind and all five state words for each opener.
         let old = part::words_known(runs) + runs * 5 * lowering::DESCRIPTOR_WORDS;
         assert!(old < runs * (lowering::run_words(2, 5, true) + lowering::STATE_WORDS_MAX));
         let need = need_with(&seal, &heads_ok).unwrap();
-        assert_eq!(need.words, part::words_known(0) + runs * (5 + 5 * 11 + 1 + 5));
+        assert_eq!(need.words, part::words_known(0) + runs * (lowering::bind_words(lowering::MAX_BIND_SLOTS) + 5 * 11 + 1 + 5));
         let plan = P3Plan::from_parts(0, runs, &seal, need, Vec::new(), OK);
         assert_eq!(plan.words_left(runs), need.words);
-        assert_eq!(plan.words_left(runs - 1), need.words - (5 + 1 + 5));
+        assert_eq!(plan.words_left(runs - 1), need.words - (lowering::bind_words(lowering::MAX_BIND_SLOTS) + 1 + 5));
         assert_eq!(plan.words_left(0), 0);
         assert!(with_emit(&PartGate::Off, P7_EMIT, |_| panic!("emit unavailable")).is_none());
     }

@@ -103,7 +103,14 @@ pub(super) struct ObjectView {
     pub float_mode: rdna::translate::floatmode::FloatMode,
     /// The stage's own VGPR allocation, the VGPRS field of the same RSRC1 pair (`rdna::translate::Spec::vgprs`).
     pub vgprs: u8,
+    /// A vertex-kind object whose GS RSRC2 has OC_LDS_EN: the NGG passthrough form of a tessellation evaluation (domain) program. RDNA 2 ISA 3.12.2
+    /// (GS: "OC_LDS_EN enables the off-chip LDS base SGPR") and Mesa `radv_postprocess_config` (RADV sets it only for tessellation evaluation): the
+    /// program's one stored form is the tessellation evaluation stage (`build_program`), never the vertex stage (G254).
+    pub domain: bool,
 }
+
+/// `SPI_SHADER_PGM_RSRC2_GS.OC_LDS_EN` (bit 18, `gfx103.json`).
+pub(super) const GS_RSRC2_OC_LDS_EN: u32 = 1 << 18;
 
 /// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
 /// `stagedecode::user_count` reads them (a sixth bit above 31 is clamped to the 32 the register file holds).
@@ -169,7 +176,7 @@ impl ObjectView {
             (Some(v), None) => (rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v), (v & rdna::vgprs::FIELD_MASK) as u8),
             _ => return Err(rdna::translate::floatmode::refusal::HEADER_MISSING),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & if kind == BUNDLE_VERTEX { rdna::translate::RSRC2_TRAP_PRESENT } else { rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs })
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & if kind == BUNDLE_VERTEX { rdna::translate::RSRC2_TRAP_PRESENT } else { rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs, domain: kind == BUNDLE_VERTEX && value & GS_RSRC2_OC_LDS_EN != 0 })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -569,10 +576,16 @@ pub(super) struct Facts {
 }
 
 pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
+    facts_with(code, user_sgprs, user_base, &Default::default())
+}
+
+/// `facts_of` under the seeds of the stage's form (`rdna::translate::stage_seeds`: a tessellation evaluation program's off-chip ring is the engine's, so
+/// its ring accesses name no resource).
+pub(super) fn facts_with(code: &[u32], user_sgprs: u16, user_base: u16, seeds: &rdna::analysis::Seeds) -> Facts {
     let Ok(insts) = rdna::decode_native_program(code) else {
         return Facts { plan_error: Some("code_undecodable".into()), ..Facts::default() };
     };
-    let plan = rdna::analysis::analyze_native(&insts, user_sgprs, user_base, &Default::default());
+    let plan = rdna::analysis::analyze_native(&insts, user_sgprs, user_base, seeds);
     if !plan.errors.is_empty() {
         return Facts { plan_error: Some(plan.errors[0].clone()), ..Facts::default() };
     }
@@ -827,10 +840,11 @@ pub(super) struct Entry {
 impl Entry {
     pub(super) fn of(stage: Arc<Stage>) -> Self {
         let (base, vertex) = match stage.kind { BUNDLE_VERTEX => (8, true), _ => (0, false) };
-        let facts = facts_of(&stage.code, stage.view.user_sgprs, base);
+        let seeds = rdna::translate::stage_seeds(if stage.view.domain { rdna::translate::Stage::TessEval } else { rdna::translate::Stage::Vertex });
+        let facts = facts_with(&stage.code, stage.view.user_sgprs, base, &seeds);
         // One form: the base-instance one when the object names a start-instance slot (the draw passes the first instance), else the
         // plain one.
-        let forms = vec![stage.view.vertex().and_then(|v| v.instance_location).filter(|_| vertex)];
+        let forms = vec![stage.view.vertex().and_then(|v| v.instance_location).filter(|_| vertex && !stage.view.domain)];
         let resources = if facts.plan_error.is_none() { resource_variants(&facts) } else { None };
         Self { stage, facts, forms, resources }
     }
@@ -880,7 +894,12 @@ pub(super) fn build_program(
     use super::super::store_id::Unformed;
     use super::{NativeTag, NativeTags, Program, StageRecord};
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
-    let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
+    // A domain program (OC_LDS_EN) is stored as the tessellation evaluation stage only: no instance slot (a tessellation draw has none), no vertex form.
+    let mut vspec = if vs.stage.view.domain {
+        crate::gpu::native_frame::stagedecode::file_tess_eval_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64)
+    } else {
+        file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form)
+    };
     vspec.float_mode = Some(vs.stage.view.float_mode);
     vspec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(vs.stage.view.vgprs), vspec.wave64));
     vspec.clip_planes = true;

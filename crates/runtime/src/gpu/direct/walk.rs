@@ -194,10 +194,8 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     }
 
     fn bind(&mut self, shaders: GraphicsShaders) {
-        use vk::ShaderStageFlags as Stage;
-        let stages = [Stage::VERTEX, Stage::FRAGMENT, Stage::GEOMETRY];
-        let handles = [shaders.vertex, shaders.fragment, shaders.geometry];
-        let len = 2 + usize::from(self.direct.capabilities.geometry_shader);
+        let null = vk::ShaderEXT::null();
+        let (stages, handles, len) = self.direct.capabilities.bind_list(shaders.vertex, shaders.fragment, shaders.geometry, (null, null));
         unsafe {
             defer::bind_shaders(self.cb, self.direct.shaders.fp(), &stages[..len], &handles[..len]);
         }
@@ -422,7 +420,7 @@ impl PartRecorder {
     pub(in crate::gpu::native_pass) fn budget(&self, out: &mut Vec<RunBudget>) {
         out.clear();
         let caps = self.emitter.caps;
-        let slots = 2 + usize::from(caps.geometry_shader);
+        let slots = caps.bind_slots();
         let mut previous = None;
         for part in &self.runs {
             let bindings = super::plan::run_words(slots, part.run.descriptors.items().len(), part.run.push);

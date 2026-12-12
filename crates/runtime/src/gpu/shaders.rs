@@ -4303,7 +4303,7 @@ pub(in crate::gpu) fn translate_code_unkept_with_plan(
     let plan_key = code_hash ^ (key_spec.user_sgprs as u64) << 48 ^ (key_spec.user_base as u64) << 56;
     let insts = rdna::decode_native_program(code).map_err(|e| format!("decode stored code: {}", e.0))?;
     let plan = Arc::new(if native {
-        rdna::analysis::analyze_native(&insts, key_spec.user_sgprs, key_spec.user_base, &Default::default())
+        rdna::analysis::analyze_native(&insts, key_spec.user_sgprs, key_spec.user_base, &rdna::translate::spec_seeds(&key_spec))
     } else {
         rdna::analysis::analyze_opts(&insts, key_spec.user_sgprs, key_spec.user_base, false)
     });

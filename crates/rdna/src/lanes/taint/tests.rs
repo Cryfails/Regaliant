@@ -242,16 +242,16 @@ fn extent(words: &[u32], seeds: &Seeds) -> Option<u32> {
 #[test]
 fn a_thread_id_bounds_a_global_access() {
     let words = global_x2(vop2("v_lshlrev_b32", 1, c(4), 0));
-    let seeds = Seeds { tid_max: [Some(63), None, None], hull_user: None };
+    let seeds = Seeds { tid_max: [Some(63), None, None], hull_user: None, rings: [None; 2] };
     assert_eq!(extent(&words, &seeds), Some(0x408));
     // A bigger group reaches further.
-    assert_eq!(extent(&words, &Seeds { tid_max: [Some(255), None, None], hull_user: None }), Some(16 + 16 * 255 + 8));
+    assert_eq!(extent(&words, &Seeds { tid_max: [Some(255), None, None], hull_user: None, rings: [None; 2] }), Some(16 + 16 * 255 + 8));
     // Unseeded: nothing is proven.
     assert_eq!(extent(&words, &Seeds::default()), None);
     // The Y id is not seeded when the axis is not initialised: an offset from v1 stays unproven.
     let words = global_x2(vop2("v_lshlrev_b32", 1, c(4), 1));
     assert_eq!(extent(&words, &seeds), None);
-    assert_eq!(extent(&words, &Seeds { tid_max: [Some(63), Some(3), None], hull_user: None }), Some(16 + 16 * 3 + 8));
+    assert_eq!(extent(&words, &Seeds { tid_max: [Some(63), Some(3), None], hull_user: None, rings: [None; 2] }), Some(16 + 16 * 3 + 8));
     // An offset that adds an unbounded register is not proven.
     let words = global_x2(cat(&[vop2("v_lshlrev_b32", 1, c(4), 0), vop2("v_add_u32", 1, v(5), 1)]));
     assert_eq!(extent(&words, &seeds), None);
@@ -274,7 +274,7 @@ fn seeds_change_nothing_without_a_use() {
 #[test]
 fn a_program_that_writes_exec_keeps_the_thread_id_bound() {
     let load = global_x2(vop2("v_lshlrev_b32", 1, c(4), 0));
-    let seeds = Seeds { tid_max: [Some(63), None, None], hull_user: None };
+    let seeds = Seeds { tid_max: [Some(63), None, None], hull_user: None, rings: [None; 2] };
     let mut words = sop2("s_bfm_b64", 126, c(10), c(0));
     words.extend(load.clone());
     assert_eq!(extent(&words, &seeds), Some(0x408));

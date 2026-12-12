@@ -178,7 +178,35 @@ pub struct Plan {
     /// Validated table-entry origins by scalar producer PC. The residual
     /// dword offset is added once at binding and subtracted in the index.
     pub table_grids: HashMap<u32, u8>,
+    /// A tessellation program's accesses of the engine's rings (`Seeds::rings`): the buffer accesses whose SOFFSET is the ring's base SGPR as the
+    /// wave started with it, by pc. They have no resource: the engine's ring is their buffer (`translate::tess`), and the V# the program
+    /// loaded for them is never read.
+    pub rings: HashMap<u32, RingAccess>,
+    /// The first ring access the lowering cannot take, by name (`RING_ACCESS_UNPROVEN`), and per ring (off-chip, factor) the bytes past the
+    /// SOFFSET term that any access reaches, with whether one access had no proof.
+    pub ring_refusal: Option<&'static str>,
+    pub ring_reach: [u64; 2],
+    pub ring_unproven: [bool; 2],
 }
+
+/// The ring a buffer access takes its SOFFSET from, and what it moves.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RingAccess {
+    /// 0 the off-chip ring, 1 the factor ring (`Seeds::rings`).
+    pub ring: u8,
+    pub store: bool,
+    /// Dwords moved (1 to 4).
+    pub dwords: u8,
+    /// The V# dwords the program named (dead: kept to find a V# also read by a non-ring access).
+    pub vsharp: Vec<Prov>,
+}
+
+/// A ring SGPR (hull: the off-chip base s2 and the factor ring base s4; domain: the off-chip base s4) as the analysis's `Prov::User(RING_USER + ring)`
+/// at the wave's start. No program has this many user data words (at most 32).
+pub const RING_USER: u16 = 0xFFF0;
+/// A ring access the lowering does not take: an index, a swizzle or format, a sub-dword or atomic access, the LDS form, or a V# that a non-ring
+/// access also reads.
+pub const RING_ACCESS_UNPROVEN: &str = "tess_ring_access_unproven";
 
 /// The joined shader interval of a backing's non-table accesses, measured from its own base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,6 +432,67 @@ fn first_lane_range(st: &State, ins: &Inst) -> Option<(u32, u32, u8)> {
         return None;
     }
     st.lm.first_lane_range(src - crate::OP_VGPR0)
+}
+
+/// The ring (0 off-chip, 1 factor) whose base SGPR, as the wave started with it, is the SOFFSET of a MUBUF or MTBUF access.
+fn ring_of(st: &State, ins: &Inst) -> Option<u8> {
+    match st.s.get(usize::from(ins.buf_soffset()))? {
+        Prov::User(u) if (RING_USER..RING_USER + 2).contains(u) => Some((*u - RING_USER) as u8),
+        _ => None,
+    }
+}
+
+/// Records a ring access (`Plan::rings`): the unformatted dword loads and stores with no index and no LDS form, whose address is
+/// the ring's base plus SOFFSET plus the VGPR offset plus the instruction's offset (RDNA 2 ISA 8.1.5, Buffer Addressing, linear addressing:
+/// "Final Address = const_base + sgpr_offset + buffer_offset" with `buffer_offset` the VGPR offset plus the instruction offset and a stride of
+/// 0 with no index). Anything else is `RING_ACCESS_UNPROVEN`. The reach is the VGPR offset's proven top, the instruction offset and the bytes moved.
+fn ring_access(st: &State, ins: &Inst, plan: &mut Plan) {
+    let Some(ring) = ring_of(st, ins) else { return };
+    let name = ins.base_name().unwrap_or("");
+    let (store, dwords) = match name {
+        "buffer_load_dword" => (false, 1),
+        "buffer_load_dwordx2" => (false, 2),
+        "buffer_load_dwordx3" => (false, 3),
+        "buffer_load_dwordx4" => (false, 4),
+        "buffer_store_dword" => (true, 1),
+        "buffer_store_dwordx2" => (true, 2),
+        "buffer_store_dwordx3" => (true, 3),
+        "buffer_store_dwordx4" => (true, 4),
+        _ => (false, 0),
+    };
+    // (Bit 16 of a MUBUF is its LDS bit: the data goes to LDS.)
+    let lds = ins.enc == Enc::Mubuf && crate::bits(ins.w0, 16, 1) != 0;
+    if ins.enc != Enc::Mubuf || dwords == 0 || ins.buf_idxen() || lds {
+        plan.ring_refusal.get_or_insert(RING_ACCESS_UNPROVEN);
+        return;
+    }
+    let bytes = u64::from(dwords) * 4;
+    let voffset = if ins.buf_offen() { st.lm.reg_range(ins.buf_vaddr()) } else { Some((0, 0)) };
+    match voffset {
+        Some((_, hi)) => {
+            let reach = u64::from(hi) + u64::from(ins.buf_offset()) + bytes;
+            let r = &mut plan.ring_reach[usize::from(ring)];
+            *r = (*r).max(reach);
+        }
+        None => {
+            eprintln!("RINGDEBUG unproven pc {} vaddr v{} offen {}", ins.pc, ins.buf_vaddr(), ins.buf_offen());
+            plan.ring_unproven[usize::from(ring)] = true
+        }
+    }
+    let vsharp = (0..4).map(|k| st.get(ins.mem_srsrc() + k)).collect();
+    plan.rings.insert(ins.pc, RingAccess { ring, store, dwords, vsharp });
+}
+
+/// After the final pass: a V# that a ring access and a non-ring access both name is a ring read through a changed offset (or a game buffer read
+/// with the ring's base): the ring base the engine gives is not what that access means, so the plan is refused by name.
+fn ring_check(plan: &mut Plan) {
+    if plan.rings.is_empty() {
+        return;
+    }
+    let mixed = plan.resources.iter().any(|r| r.kind == ResKind::Buffer && plan.rings.values().any(|a| a.vsharp == r.dwords));
+    if mixed {
+        plan.ring_refusal.get_or_insert(RING_ACCESS_UNPROVEN);
+    }
 }
 
 /// What a MUBUF or MTBUF access can reach from the base of its buffer V#: `(bytes, index)`, the reach being `bytes + index * stride` with the
@@ -911,6 +1000,12 @@ fn run_with<const REPLAY: bool>(
             *s = Prov::User(i);
         }
     }
+    // (After the user data: a ring SGPR is the engine's base, whatever a program's user data would have put there.)
+    for (k, reg) in seeds.rings.iter().enumerate() {
+        if let Some(s) = reg.and_then(|r| init.s.get_mut(usize::from(r))) {
+            *s = Prov::User(RING_USER + k as u16);
+        }
+    }
     let n = code.len();
     if n == 0 {
         return (Plan::default(), lanes::TaintOut::default());
@@ -1149,6 +1244,7 @@ fn run_with<const REPLAY: bool>(
             r.proven_extent = None;
         }
     }
+    ring_check(&mut plan);
     if native {
         backing::collect(&mut plan, native_accesses, range_proof);
     }
@@ -1682,6 +1778,11 @@ fn step<const REPLAY: bool>(
                 for k in 0..n {
                     st.set(d + k as u16, Prov::Unknown);
                 }
+            }
+        }
+        Enc::Mubuf | Enc::Mtbuf if ring_of(st, ins).is_some() => {
+            if last {
+                ring_access(st, ins, plan);
             }
         }
         Enc::Mubuf | Enc::Mtbuf => {

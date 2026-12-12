@@ -15,7 +15,7 @@
 //! This file holds the pure parts: the register decode, the three interfaces and the two generated modules. Cost per draw: the decode is a
 //! few shifts at draw time; the two modules are made once per distinct (modes, patches per group) and cached by the caller.
 
-use super::{e, EmissionHook, R, T};
+use super::{e, ok, EmissionHook, R, T};
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
@@ -154,8 +154,8 @@ pub fn ls_hs_config(word: u32) -> Result<LsHsConfig, &'static str> {
 
 /// The words a tessellation evaluation stage takes from the control stage as patch inputs: two `uvec4` at Locations 0 and 1, in the order
 /// of the `W_` indices (the SGPR data's offset and device address, the off-chip base the hull program wrote the patch's data under, the
-/// patch's index in its thread group and its id in its instance).
-pub const PATCH_WORD_COUNT: usize = 6;
+/// patch's index in its thread group, its id in its instance, and the device address of the engine's off-chip ring).
+pub const PATCH_WORD_COUNT: usize = 8;
 pub const PATCH_LOCATIONS: u32 = 2;
 pub const W_SGPR_BASE: usize = 0;
 pub const W_SGPR_ADDR_LO: usize = 1;
@@ -163,6 +163,8 @@ pub const W_SGPR_ADDR_HI: usize = 2;
 pub const W_OC_BASE: usize = 3;
 pub const W_REL_PATCH: usize = 4;
 pub const W_PATCH_ID: usize = 5;
+pub const W_OC_RING_LO: usize = 6;
+pub const W_OC_RING_HI: usize = 7;
 
 /// Declare the patch inputs of a tessellation evaluation stage and load its words (Vulkan, Shader Interfaces: a `Patch` input is per
 /// patch, not per vertex of it).
@@ -172,7 +174,7 @@ pub(super) fn patch_words<H: EmissionHook>(tr: &mut T<'_, H>) -> R<[Word; PATCH_
         let var = tr.input(tr.t.v4u, None, Some(location));
         tr.b.decorate(var, Decoration::Patch, []);
         let v = e(tr.b.load(tr.t.v4u, None, var, None, []))?;
-        let count = if location == 0 { 4 } else { PATCH_WORD_COUNT as u32 - 4 };
+        let count = 4;
         for k in 0..count {
             words[(location * 4 + k) as usize] = e(tr.b.composite_extract(tr.t.u32, None, v, [k]))?;
         }
@@ -184,11 +186,87 @@ pub(super) fn patch_words<H: EmissionHook>(tr: &mut T<'_, H>) -> R<[Word; PATCH_
 
 /// A first-stage (LS) program that is not the one form the join proves: see [`join_ls_hs`].
 pub const LS_JOIN_UNPROVEN: &str = "tess_ls_join_unproven";
-/// A first-stage (LS) half that touches vector registers: its wave's VGPRs after the patch id and `rel_ids` (the vertex id, the relative patch id, the
-/// instance id, as many as `SPI_SHADER_PGM_RSRC1_HS.LS_VGPR_COMP_CNT` loads) have a layout no source read here gives (AMD RDNA 2 ISA 3.12.2 lists the
-/// front-end SGPRs and no VGPR; Mesa `radv_shader_args.c` is not in the local text and its public page refuses automated clients), and an indexed draw's
-/// vertex id is an index the hull pass would have to fetch. The half is therefore proven only when it uses no vector instruction at all.
+/// A first-stage (LS) half that reads a vector register whose value no source gives: `UserVGPR1` (v4, "GFX10-11 LS (VertexID, RelAutoIndex, UserVGPR1,
+/// UserVGPR2 or InstanceID)", Mesa `si_state_shaders.cpp` `si_get_vs_vgpr_comp_cnt`) which the front end loads from no register the engine can read, or a
+/// register past the ones `SPI_SHADER_PGM_RSRC1_HS.LS_VGPR_COMP_CNT` loads (`1 + comp_cnt` of them from v2), before the half wrote it; or any
+/// vector instruction the scan below does not follow (so it cannot say what the half reads).
 pub const LS_VGPR_UNPROVEN: &str = "tess_ls_vgpr_inputs_unproven";
+
+/// The VGPR operands of one LS instruction, as `(reads, writes)`: each read a window of registers `(first, last)` and each write the register that
+/// is certainly written (a 64-bit result counts its first register only, so the scan keeps a register unwritten when in doubt). None for a vector
+/// instruction of a form the scan does not follow (images, flat, global and scratch memory, exports, interpolation, packed math).
+fn ls_vgpr_operands(ins: &crate::Inst) -> Option<(Vec<(u16, u16)>, Vec<u16>)> {
+    use crate::Enc;
+    let v = |op: u16, width: u16| (op >= crate::OP_VGPR0).then(|| (op - crate::OP_VGPR0, op - crate::OP_VGPR0 + width - 1));
+    let name = ins.base_name().unwrap_or("");
+    let no_vgpr_dst = name.starts_with("v_readlane") || name.starts_with("v_readfirstlane") || name.starts_with("v_cmp");
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    match ins.enc {
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem => {}
+        Enc::Vop1 | Enc::Vop2 | Enc::Vopc | Enc::Vop3 => {
+            if ins.ext != crate::Ext::None {
+                return None;
+            }
+            let sources = match ins.enc {
+                Enc::Vop1 => 1,
+                Enc::Vop2 | Enc::Vopc => 2,
+                _ => 3,
+            };
+            // (A source of a 64-bit form is a pair; every other source is one register.)
+            let width = if name.contains("64") { 2 } else { 1 };
+            for i in 0..sources {
+                reads.extend(v(ins.src(i), width));
+            }
+            if !no_vgpr_dst && ins.enc != Enc::Vopc {
+                writes.push(ins.vdst());
+            }
+        }
+        Enc::Mubuf => {
+            if ins.buf_idxen() || ins.buf_offen() {
+                reads.extend(v(crate::OP_VGPR0 + ins.buf_vaddr(), if ins.buf_idxen() && ins.buf_offen() { 2 } else { 1 }));
+            }
+            let data = crate::OP_VGPR0 + ins.vdst();
+            let dwords = if name.ends_with("x4") || name.ends_with("xyzw") { 4 } else if name.ends_with("x3") || name.ends_with("xyz") { 3 } else if name.ends_with("x2") || name.ends_with("xy") { 2 } else { 1 };
+            if name.contains("_load") {
+                writes.push(ins.vdst());
+            } else {
+                reads.extend(v(data, dwords));
+            }
+        }
+        Enc::Ds => {
+            reads.extend(v(crate::OP_VGPR0 + ins.ds_addr(), 1));
+            // (The data operands are the element width of the form: b128 four registers, b96 three, b64 two, the rest one; a pure read has none.)
+            if !(name.contains("read") || name.contains("load")) {
+                let width = if name.contains("128") { 4 } else if name.contains("96") { 3 } else if name.contains("64") { 2 } else { 1 };
+                reads.extend(v(crate::OP_VGPR0 + ins.ds_data0(), width));
+                reads.extend(v(crate::OP_VGPR0 + ins.ds_data1(), width));
+            }
+            if name.contains("read") || name.contains("load") || name.contains("_rtn") {
+                writes.push(ins.vdst());
+            }
+        }
+        _ => return None,
+    }
+    Some((reads, writes))
+}
+
+/// Whether an LS half may read, before writing it, one of the registers in `unproven` (in the order of its code: with a branch in the half, a
+/// half that names any of them is taken as reading it).
+fn ls_reads_unproven(insts: &[crate::Inst], unproven: &[u16]) -> bool {
+    let branches = insts.iter().any(|i| i.branch_target().is_some());
+    let mut written: Vec<u16> = Vec::new();
+    for ins in insts {
+        let Some((reads, writes)) = ls_vgpr_operands(ins) else { return true };
+        for (lo, hi) in reads {
+            if unproven.iter().any(|&r| lo <= r && r <= hi && (branches || !written.contains(&r))) {
+                return true;
+            }
+        }
+        written.extend(writes);
+    }
+    false
+}
 
 /// The scalar register a decoded instruction writes first, for the encodings that can name one (scalar ALU and memory, `v_readfirstlane`,
 /// and the VOP3 forms with a scalar destination: `v_readlane`, compares, the carry forms).
@@ -213,7 +291,7 @@ fn scalar_dst(ins: &crate::Inst) -> Option<u16> {
 /// and no instruction writes s6 or s7 (so the jump goes to the HS address the hardware gave), and every branch of the LS half lands inside
 /// it or on the jump, which is now the first instruction of the HS half. Anything else is the named refusal [`LS_JOIN_UNPROVEN`]. The
 /// branches of the HS half are relative and stay as they were. Cost: once per pair of programs, a decode and a copy.
-pub fn join_ls_hs(ls: &[u32], hs: &[u32]) -> Result<Vec<u32>, &'static str> {
+pub fn join_ls_hs(ls: &[u32], hs: &[u32], ls_vgpr_comp_cnt: u32) -> Result<Vec<u32>, &'static str> {
     use crate::Enc;
     let mut at = 0;
     let mut insts = Vec::new();
@@ -227,8 +305,14 @@ pub fn join_ls_hs(ls: &[u32], hs: &[u32]) -> Result<Vec<u32>, &'static str> {
         return Err(LS_JOIN_UNPROVEN);
     }
     let jump_pc = last.pc;
-    let vector = |ins: &crate::Inst| !matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem);
-    if insts.iter().any(vector) {
+    // The vector inputs of the half (the front end's, `hull_inputs`): v2 to v(2 + comp_cnt) are loaded (VertexID, RelAutoIndex, UserVGPR1 then
+    // InstanceID); UserVGPR1 has no value the engine can name, and the registers past the loaded ones hold nothing.
+    let comp = ls_vgpr_comp_cnt.min(3) as u16;
+    let mut unproven: Vec<u16> = (3 + comp..=5).collect();
+    if comp >= 2 {
+        unproven.push(4);
+    }
+    if ls_reads_unproven(&insts, &unproven) {
         return Err(LS_VGPR_UNPROVEN);
     }
     for ins in &insts[..insts.len() - 1] {
@@ -255,20 +339,108 @@ pub const HULL_LAYOUT: &str = "hull_layout";
 /// The words of the front-end state before the HS shader's user data (AMD RDNA 2 ISA 3.12.2, "Front End Shader (LS+HS)": s0 and s1 the user
 /// data address, s2 the off-chip LDS base, s3 the wave counts, s4 the TF buffer base, s5 the scratch offset, s6 and s7 the HS address).
 pub const HULL_PREFIX_DWORDS: u32 = 8;
-/// The per-draw words after the user data, the last [`HULL_BLOCK_DWORDS`] of the stage's `user_sgprs` words: the off-chip ring's slots and the
-/// bytes of one, the factor ring's slots and the bytes one thread group takes in it, the patches of the chunk, the geometry
-/// ([`hull_geometry`]), the chunk's first patch and the patches of one instance.
+/// The per-draw words after the user data, the last [`HULL_BLOCK_DWORDS`] of the stage's `user_sgprs` words: the bytes of one off-chip ring slot
+/// (bits 15:0) and of one thread group's factor slot (bits 31:16), the thread groups the rings hold (a chunk's groups share them in turn), the
+/// patches of the chunk, the geometry ([`hull_geometry`]), the chunk's first patch, the patches of one instance, and the device address of the
+/// extension block ([`EXT_DWORDS`], in engine memory: the ring, the vertex source).
 pub const HULL_BLOCK_DWORDS: u32 = 8;
-pub const H_OC_SLOTS: u32 = 0;
-pub const H_OC_SLOT_BYTES: u32 = 1;
-pub const H_TF_SLOTS: u32 = 2;
-pub const H_TF_GROUP_BYTES: u32 = 3;
-pub const H_TOTAL_PATCHES: u32 = 4;
-pub const H_GEOMETRY: u32 = 5;
-pub const H_FIRST_PATCH: u32 = 6;
-pub const H_PATCHES_PER_INSTANCE: u32 = 7;
+pub const H_SLOT_BYTES: u32 = 0;
+pub const H_GROUPS: u32 = 1;
+pub const H_TOTAL_PATCHES: u32 = 2;
+pub const H_GEOMETRY: u32 = 3;
+pub const H_FIRST_PATCH: u32 = 4;
+pub const H_PATCHES_PER_INSTANCE: u32 = 5;
+pub const H_EXT_LO: u32 = 6;
+pub const H_EXT_HI: u32 = 7;
+/// The hull pass's extension block (the device address in `H_EXT_LO`/`H_EXT_HI`; 16-byte aligned, written by the engine once a chunk): the engine
+/// ring's address, the vertex id source of the front end's LS vertices (the draw's own: the first vertex or the index offset, and for an
+/// indexed draw the address of the draw's first index and its width).
+pub const EXT_DWORDS: u32 = 8;
+pub const E_RING_LO: u32 = 0;
+pub const E_RING_HI: u32 = 1;
+/// `vertexOffset` of an indexed draw, `firstVertex` of a non-indexed one (Vulkan `VertexIndex`: "the value of the index ... plus vertexOffset", or
+/// "firstVertex" plus the vertex's position).
+pub const E_VERTEX_BASE: u32 = 2;
+pub const E_INDEX_LO: u32 = 3;
+pub const E_INDEX_HI: u32 = 4;
+pub const E_INDEX_KIND: u32 = 5;
+pub const INDEX_NONE: u32 = 0;
+pub const INDEX_U16: u32 = 1;
+pub const INDEX_U32: u32 = 2;
+pub const INDEX_U8: u32 = 3;
 /// The most hull user data words the layout holds (8 before them and the block after, in 32 words).
 pub const HULL_USER_MAX: u32 = 32 - HULL_PREFIX_DWORDS - HULL_BLOCK_DWORDS;
+/// `SPI_SHADER_PGM_RSRC1_HS.LS_VGPR_COMP_CNT` (bits 29:28, `gfx103.json`) of a hull-pass translation, in bits 29:28 of [`Spec::cs_rsrc2`](super::Spec::cs_rsrc2)
+/// (bits 30:24 of `COMPUTE_PGM_RSRC2` are exception enables, no behaviour of the engine's pass).
+pub const HULL_LS_COMP_SHIFT: u32 = 28;
+
+// ---- the engine's rings -------------------------------------------------------------------------------------------------------------
+
+/// The SGPR that holds the off-chip LDS base as the domain (NGG GS form) wave starts: AMD RDNA 2 ISA 3.12.2, "Primitive Shader (GS)", SGPR 4 (the
+/// register `SPI_SHADER_PGM_RSRC2_GS.OC_LDS_EN` enables). The hull wave's own are s2 (off-chip) and s4 (factor), `hull_inputs`.
+pub const DOMAIN_OFFCHIP_SGPR: u16 = 4;
+/// The hull wave's off-chip LDS base (s2) and tessellation factor buffer base (s4), AMD RDNA 2 ISA 3.12.2, "Front End Shader (LS+HS)".
+pub const HULL_OFFCHIP_SGPR: u16 = 2;
+pub const HULL_FACTOR_SGPR: u16 = 4;
+
+/// The thread groups the engine's rings hold: every chunk of a draw uses up to this many groups, each in a slot of its own, and the next chunk
+/// starts after a barrier.
+pub const RING_GROUPS: u32 = 64;
+/// The largest off-chip slot: 8K dwords, `VGT_HS_OFFCHIP_PARAM.OFFCHIP_GRANULARITY` 0 (`gfx103.json`), the largest the hardware's own ring names.
+pub const OC_SLOT_MAX_BYTES: u32 = 32768;
+/// The largest factor slot of a thread group: 255 patches (`VGT_LS_HS_CONFIG.NUM_PATCHES` is 8 bits) of the quad domain's 6 dwords.
+pub const TF_GROUP_MAX_BYTES: u32 = (255 * 6 * 4 + 15) / 16 * 16;
+pub const OC_RING_BYTES: u64 = RING_GROUPS as u64 * OC_SLOT_MAX_BYTES as u64;
+pub const TF_RING_BYTES: u64 = RING_GROUPS as u64 * TF_GROUP_MAX_BYTES as u64;
+/// One buffer: the off-chip ring first, then the factor ring.
+pub const RING_BYTES: u64 = OC_RING_BYTES + TF_RING_BYTES;
+/// A hull or domain ring access whose reach no proof gives.
+pub const RING_REACH_UNPROVEN: &str = "tess_ring_reach_unproven";
+/// A reach above the largest off-chip slot.
+pub const OFFCHIP_REACH_OVER: &str = "tess_offchip_reach_over_granularity";
+/// A factor-ring reach above the largest factor slot.
+pub const FACTOR_REACH_OVER: &str = "tess_factor_reach_over_slot";
+
+/// How the engine places one draw's data in its rings (sizes from the programs' own proven reach and the draw's patches, never from a register:
+/// the rings are the engine's, AMD RDNA 2 ISA 3.12.2 gives the programs the slot offsets `s2` and `s4` only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RingPlan {
+    /// The bytes of one thread group's off-chip slot and of its factor slot.
+    pub oc_slot_bytes: u32,
+    pub tf_group_bytes: u32,
+    /// The thread groups of one chunk: each takes a slot of its own (`s2 = slot * oc_slot_bytes`, `s4 = slot * tf_group_bytes`).
+    pub groups: u32,
+}
+
+/// The ring plan: an off-chip slot is the largest reach any ring access of the hull and the domain programs has past its SOFFSET (rounded to 16
+/// bytes), and a factor slot is a group's patches' factors (`patches * factor dwords * 4`) or the hull program's own reach when that is larger (a
+/// store `rel * stride` the analysis bounds by the 8 bits of `rel`, not by the patches of the group), at most [`TF_GROUP_MAX_BYTES`]. `oc` and
+/// `tf` are the largest reaches per ring over the two programs (`Plan::ring_reach`); a ring with no access has reach 0. The TF buffer base the
+/// hull wave starts with is 16 bits (ISA 3.12.2: s4 "TF buffer base [15:0]"), so the groups of a chunk are at most `0xFFFF / tf_group_bytes + 1`.
+pub fn ring_plan(config: LsHsConfig, domain: Domain, oc_reach: u64, tf_reach: u64) -> Result<RingPlan, &'static str> {
+    if oc_reach > u64::from(OC_SLOT_MAX_BYTES) {
+        return Err(OFFCHIP_REACH_OVER);
+    }
+    let group = u64::from(config.patches) * u64::from(domain.factor_dwords()) * 4;
+    let tf = group.max(tf_reach).next_multiple_of(16);
+    if tf > u64::from(TF_GROUP_MAX_BYTES) {
+        return Err(FACTOR_REACH_OVER);
+    }
+    let oc = oc_reach.max(16).next_multiple_of(16) as u32;
+    let tf = tf as u32;
+    Ok(RingPlan { oc_slot_bytes: oc, tf_group_bytes: tf, groups: (0xFFFF / tf + 1).min(RING_GROUPS) })
+}
+
+/// The reach of a plan's ring accesses, or the refusal by name: the plan's own (`Plan::ring_refusal`), or an access with no proof of its reach.
+pub fn ring_reaches(plan: &crate::analysis::Plan) -> Result<[u64; 2], &'static str> {
+    if let Some(why) = plan.ring_refusal {
+        return Err(why);
+    }
+    if plan.ring_unproven.iter().any(|&u| u) {
+        return Err(RING_REACH_UNPROVEN);
+    }
+    Ok(plan.ring_reach)
+}
 
 /// The geometry word of the hull block: patches per thread group in bits 7:0, the patch size in bits 13:8, the hull threads per patch in 19:14
 /// (the fields of `VGT_LS_HS_CONFIG` as [`ls_hs_config`] reads them).
@@ -315,31 +487,7 @@ pub(super) fn hull_inputs<H: EmissionHook>(tr: &mut T<'_, H>, idx: Word, wg: Wor
     }
     let g = e(tr.b.composite_extract(u, None, wg, [0]))?;
     let (shift, wave_size) = if tr.spec.wave64 { (6, 64) } else { (5, 32) };
-    let (zero, one) = (tr.u(0), tr.u(1));
-    // Small helpers: all unsigned 32-bit.
-    fn sel<H: EmissionHook>(tr: &mut T<'_, H>, c: Word, a: Word, b: Word) -> R<Word> {
-        e(tr.b.select(tr.t.u32, None, c, a, b))
-    }
-    fn umin<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
-        let c = e(tr.b.u_less_than(tr.t.bool_, None, a, b))?;
-        sel(tr, c, a, b)
-    }
-    fn umax<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
-        let c = e(tr.b.u_less_than(tr.t.bool_, None, a, b))?;
-        sel(tr, c, b, a)
-    }
-    fn sub_sat<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
-        let c = e(tr.b.u_less_than(tr.t.bool_, None, a, b))?;
-        let d = e(tr.b.i_sub(tr.t.u32, None, a, b))?;
-        let z = tr.u(0);
-        sel(tr, c, z, d)
-    }
-    fn nonzero<H: EmissionHook>(tr: &mut T<'_, H>, n: Word) -> R<Word> {
-        let z = tr.u(0);
-        let one = tr.u(1);
-        let c = e(tr.b.i_equal(tr.t.bool_, None, n, z))?;
-        sel(tr, c, one, n)
-    }
+    let zero = tr.u(0);
     let mask = |tr: &mut T<'_, H>, v: Word, shift: u32, bits: u32| -> R<Word> {
         let k = tr.u(shift);
         let m = tr.u((1u32 << bits) - 1);
@@ -353,13 +501,15 @@ pub(super) fn hull_inputs<H: EmissionHook>(tr: &mut T<'_, H>, idx: Word, wg: Wor
     let start = e(tr.b.i_mul(u, None, g, ppg))?;
     let left = sub_sat(tr, w[H_TOTAL_PATCHES as usize], start)?;
     let gp = umin(tr, left, ppg)?;
-    // s2, s4: the group's slots in the two rings.
-    let oc_n = nonzero(tr, w[H_OC_SLOTS as usize])?;
-    let oc_slot = e(tr.b.u_mod(u, None, g, oc_n))?;
-    let s2 = e(tr.b.i_mul(u, None, oc_slot, w[H_OC_SLOT_BYTES as usize]))?;
-    let tf_n = nonzero(tr, w[H_TF_SLOTS as usize])?;
-    let tf_slot = e(tr.b.u_mod(u, None, g, tf_n))?;
-    let s4 = e(tr.b.i_mul(u, None, tf_slot, w[H_TF_GROUP_BYTES as usize]))?;
+    // s2, s4: the group's slots in the two rings (one slot number for both: the chunk's groups).
+    let slots = nonzero(tr, w[H_GROUPS as usize])?;
+    let slot = e(tr.b.u_mod(u, None, g, slots))?;
+    let k16 = tr.u(16);
+    let kffff = tr.u(0xFFFF);
+    let oc_bytes = e(tr.b.bitwise_and(u, None, w[H_SLOT_BYTES as usize], kffff))?;
+    let tf_bytes = e(tr.b.shift_right_logical(u, None, w[H_SLOT_BYTES as usize], k16))?;
+    let s2 = e(tr.b.i_mul(u, None, slot, oc_bytes))?;
+    let s4 = e(tr.b.i_mul(u, None, slot, tf_bytes))?;
     // s3: this wave's thread counts.
     let ks = tr.u(shift);
     let wave = e(tr.b.shift_right_logical(u, None, idx, ks))?;
@@ -394,34 +544,209 @@ pub(super) fn hull_inputs<H: EmissionHook>(tr: &mut T<'_, H>, idx: Word, wg: Wor
     let out_n = nonzero(tr, out_cp)?;
     let rel_patch = e(tr.b.u_div(u, None, idx, out_n))?;
     let cp = e(tr.b.u_mod(u, None, idx, out_n))?;
-    let (kff, k1f) = (tr.u(0xFF), tr.u(0x1F));
+    let k1f = tr.u(0x1F);
     let rp = e(tr.b.bitwise_and(u, None, rel_patch, kff))?;
     let cp5 = e(tr.b.bitwise_and(u, None, cp, k1f))?;
     let cp5 = e(tr.b.shift_left_logical(u, None, cp5, k8))?;
     let rel_ids = e(tr.b.bitwise_or(u, None, rp, cp5))?;
     let global = e(tr.b.i_add(u, None, w[H_FIRST_PATCH as usize], start))?;
-    let global = e(tr.b.i_add(u, None, global, rel_patch))?;
+    let global_hs = e(tr.b.i_add(u, None, global, rel_patch))?;
     let per = w[H_PATCHES_PER_INSTANCE as usize];
     let per_n = nonzero(tr, per)?;
-    let wrapped = e(tr.b.u_mod(u, None, global, per_n))?;
+    let wrapped = e(tr.b.u_mod(u, None, global_hs, per_n))?;
     let has_per = e(tr.b.i_equal(boolean, None, per, zero))?;
-    let patch_id = sel(tr, has_per, global, wrapped)?;
-    let _ = one;
+    let patch_id = sel(tr, has_per, global_hs, wrapped)?;
     tr.set_sreg(2, s2)?;
     tr.set_sreg(3, s3)?;
     tr.set_sreg(4, s4)?;
     tr.set_sreg(5, zero)?;
     tr.set_vreg_raw(0, patch_id)?;
     tr.set_vreg_raw(1, rel_ids)?;
+
+    // The engine's rings (the extension block): the off-chip ring first, the factor ring after it.
+    let ext = u64_of_words(tr, w[H_EXT_LO as usize], w[H_EXT_HI as usize])?;
+    let ext_word = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
+        let at = if k == 0 {
+            ext
+        } else {
+            let o = tr.u64c(u64::from(k) * 4);
+            e(tr.b.i_add(tr.t.u64, None, ext, o))?
+        };
+        psb_u32(tr, at)
+    };
+    let (ring_lo, ring_hi) = (ext_word(tr, E_RING_LO)?, ext_word(tr, E_RING_HI)?);
+    let ring = u64_of_words(tr, ring_lo, ring_hi)?;
+    let tf_off = tr.u64c(OC_RING_BYTES);
+    let tf_ring = e(tr.b.i_add(tr.t.u64, None, ring, tf_off))?;
+    tr.ring_bases = [Some(ring), Some(tf_ring)];
+
+    // The LS vertex's VGPRs (Mesa `si_state_shaders.cpp`, `si_get_vs_vgpr_comp_cnt`: gfx10 LS "VertexID, RelAutoIndex, UserVGPR1, UserVGPR2 or
+    // InstanceID" from v2, as many as `LS_VGPR_COMP_CNT` + 1): the LS vertex of this invocation is thread `idx` of the group, vertex `idx % in_cp`
+    // of patch `idx / in_cp`.
+    let comp = tr.spec.cs_rsrc2 >> HULL_LS_COMP_SHIFT & 3;
+    let in_n = nonzero(tr, in_cp)?;
+    let ls_patch = e(tr.b.u_div(u, None, idx, in_n))?;
+    let ls_cp = e(tr.b.u_mod(u, None, idx, in_n))?;
+    let ls_global = e(tr.b.i_add(u, None, global, ls_patch))?;
+    let inst = e(tr.b.u_div(u, None, ls_global, per_n))?;
+    let in_inst = e(tr.b.u_mod(u, None, ls_global, per_n))?;
+    let inst = sel(tr, has_per, zero, inst)?;
+    let in_inst = sel(tr, has_per, ls_global, in_inst)?;
+    let vertex_k = e(tr.b.i_mul(u, None, in_inst, in_cp))?;
+    let vertex_k = e(tr.b.i_add(u, None, vertex_k, ls_cp))?;
+    let valid = e(tr.b.u_less_than(boolean, None, idx, ls_total))?;
+    let vbase = ext_word(tr, E_VERTEX_BASE)?;
+    let kind = ext_word(tr, E_INDEX_KIND)?;
+    let (ilo, ihi) = (ext_word(tr, E_INDEX_LO)?, ext_word(tr, E_INDEX_HI)?);
+    let ibase = u64_of_words(tr, ilo, ihi)?;
+    let indexed = {
+        let none = tr.u(INDEX_NONE);
+        let is_none = e(tr.b.i_equal(boolean, None, kind, none))?;
+        e(tr.b.logical_not(boolean, None, is_none))?
+    };
+    // The element's width as a shift: u8 0, u16 1, u32 2 (a draw with no index buffer reads none).
+    let (k_u8, k_u16) = (tr.u(INDEX_U8), tr.u(INDEX_U16));
+    let (c0, c1, c2) = (tr.u(0), tr.u(1), tr.u(2));
+    let is_u8 = e(tr.b.i_equal(boolean, None, kind, k_u8))?;
+    let is_u16 = e(tr.b.i_equal(boolean, None, kind, k_u16))?;
+    let sh = sel(tr, is_u8, c0, c2)?;
+    let sh = sel(tr, is_u16, c1, sh)?;
+    let byte = e(tr.b.shift_left_logical(u, None, vertex_k, sh))?;
+    let byte64 = e(tr.b.u_convert(tr.t.u64, None, byte))?;
+    let at = e(tr.b.i_add(tr.t.u64, None, ibase, byte64))?;
+    let load_here = e(tr.b.logical_and(boolean, None, valid, indexed))?;
+    // (A lane with no index to read reads the ring's own first dword: an address that is always there.)
+    let safe = {
+        let m = tr.u64c(!3u64);
+        let a = e(tr.b.bitwise_and(tr.t.u64, None, at, m))?;
+        e(tr.b.select(tr.t.u64, None, load_here, a, ring))?
+    };
+    let dword = psb_u32(tr, safe)?;
+    let k3 = tr.u(3);
+    let low = e(tr.b.bitwise_and(u, None, byte, k3))?;
+    let bits_in = e(tr.b.shift_left_logical(u, None, low, k3))?;
+    let shifted = e(tr.b.shift_right_logical(u, None, dword, bits_in))?;
+    let (m8, m16, m32) = (tr.u(0xFF), tr.u(0xFFFF), tr.u(u32::MAX));
+    let mask = sel(tr, is_u8, m8, m32)?;
+    let mask = sel(tr, is_u16, m16, mask)?;
+    let from_index = e(tr.b.bitwise_and(u, None, shifted, mask))?;
+    let from_index = e(tr.b.i_add(u, None, from_index, vbase))?;
+    let direct = e(tr.b.i_add(u, None, vbase, vertex_k))?;
+    let vertex_id = sel(tr, indexed, from_index, direct)?;
+    let vertex_id = sel(tr, valid, vertex_id, zero)?;
+    tr.set_vreg_raw(2, vertex_id)?;
+    if comp >= 1 {
+        tr.set_vreg_raw(3, idx)?;
+    }
+    if comp >= 2 {
+        // (`UserVGPR1`: no source gives it a value; a program that reads it before writing it is refused by `join_ls_hs`.)
+        tr.set_vreg_raw(4, zero)?;
+    }
+    if comp >= 3 {
+        let inst = sel(tr, valid, inst, zero)?;
+        tr.set_vreg_raw(5, inst)?;
+    }
     Ok(())
+}
+
+fn sel<H: EmissionHook>(tr: &mut T<'_, H>, c: Word, a: Word, b: Word) -> R<Word> {
+    e(tr.b.select(tr.t.u32, None, c, a, b))
+}
+fn umin<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
+    let c = e(tr.b.u_less_than(tr.t.bool_, None, a, b))?;
+    sel(tr, c, a, b)
+}
+fn umax<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
+    let c = e(tr.b.u_less_than(tr.t.bool_, None, a, b))?;
+    sel(tr, c, b, a)
+}
+fn sub_sat<H: EmissionHook>(tr: &mut T<'_, H>, a: Word, b: Word) -> R<Word> {
+    let c = e(tr.b.u_less_than(tr.t.bool_, None, a, b))?;
+    let d = e(tr.b.i_sub(tr.t.u32, None, a, b))?;
+    let z = tr.u(0);
+    sel(tr, c, z, d)
+}
+/// `n`, or 1 for 0 (a modulo or division by a count that is 0 is undefined in SPIR-V).
+fn nonzero<H: EmissionHook>(tr: &mut T<'_, H>, n: Word) -> R<Word> {
+    let z = tr.u(0);
+    let one = tr.u(1);
+    let c = e(tr.b.i_equal(tr.t.bool_, None, n, z))?;
+    sel(tr, c, one, n)
+}
+/// The u64 of two dwords (low, high).
+fn u64_of_words<H: EmissionHook>(tr: &mut T<'_, H>, lo: Word, hi: Word) -> R<Word> {
+    let u64t = tr.t.u64;
+    let lo = e(tr.b.u_convert(u64t, None, lo))?;
+    let hi = e(tr.b.u_convert(u64t, None, hi))?;
+    let k32 = tr.u(32);
+    let hi = e(tr.b.shift_left_logical(u64t, None, hi, k32))?;
+    e(tr.b.bitwise_or(u64t, None, lo, hi))
+}
+/// One dword at a device address (a Vulkan physical storage buffer access, aligned to its 4 bytes).
+fn psb_u32<H: EmissionHook>(tr: &mut T<'_, H>, address: Word) -> R<Word> {
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, tr.t.u32);
+    let p = e(tr.b.convert_u_to_ptr(pt, None, address))?;
+    e(tr.b.load(tr.t.u32, None, p, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]))
+}
+
+/// A hull or domain program's access of an engine ring (`Plan::rings`; the analysis found the SOFFSET to be the ring's base SGPR as the wave started
+/// with it): the address is the ring's base (`T::ring_bases`) plus SOFFSET plus the VGPR offset plus the instruction's offset (RDNA 2 ISA 8.1.5, linear
+/// addressing of a V# with stride 0 and no index: the V# the program loaded is not read, the ring is the engine's). A lane with EXEC off reads the
+/// ring's base and stores nothing. 64-bit sums: no wrap. Cost: about 12 integer instructions and one access of 4 to 16 bytes a dword.
+pub(super) fn ring_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &crate::Inst, acc: &crate::analysis::RingAccess) -> R<()> {
+    let Some(base) = tr.ring_bases[usize::from(acc.ring)] else { return Err(crate::analysis::RING_ACCESS_UNPROVEN.into()) };
+    let u64t = tr.t.u64;
+    let so = tr.operand(ins, ins.buf_soffset())?;
+    let so = e(tr.b.u_convert(u64t, None, so))?;
+    let mut at = e(tr.b.i_add(u64t, None, base, so))?;
+    let imm = tr.u64c(u64::from(ins.buf_offset()));
+    at = e(tr.b.i_add(u64t, None, at, imm))?;
+    if ins.buf_offen() {
+        let v = tr.vreg(u32::from(ins.buf_vaddr()))?;
+        let v = e(tr.b.u_convert(u64t, None, v))?;
+        at = e(tr.b.i_add(u64t, None, at, v))?;
+    }
+    let act = tr.active()?;
+    let vd = u32::from(ins.vdst());
+    let pt = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, tr.t.u32);
+    let dword_at = |tr: &mut T<'_, H>, a: Word, k: u32| -> R<Word> {
+        if k == 0 {
+            return Ok(a);
+        }
+        let o = tr.u64c(u64::from(k) * 4);
+        e(tr.b.i_add(tr.t.u64, None, a, o))
+    };
+    if acc.store {
+        let mut vals = Vec::new();
+        for k in 0..u32::from(acc.dwords) {
+            vals.push(tr.store_vreg(vd + k)?);
+        }
+        tr.guarded(act, &mut |tr| {
+            for (k, &v) in vals.iter().enumerate() {
+                let a = dword_at(tr, at, k as u32)?;
+                let p = e(tr.b.convert_u_to_ptr(pt, None, a))?;
+                ok(tr.b.store(p, v, Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]))?;
+            }
+            Ok(())
+        })
+    } else {
+        let safe = e(tr.b.select(u64t, None, act, at, base))?;
+        for k in 0..u32::from(acc.dwords) {
+            let a = dword_at(tr, safe, k)?;
+            let v = psb_u32(tr, a)?;
+            tr.set_vreg(vd + k, v)?;
+        }
+        Ok(())
+    }
 }
 
 // ---- the block of the draw's tessellation words -----------------------------------------------------------------------------------
 
-/// The words of the block the generated vertex stage reads by device address (16 dwords, 16-byte aligned), in order: the factor ring's
-/// address (low, high), the factor ring's slots (thread groups it holds), the off-chip ring's slots, the bytes of one off-chip slot, the
-/// patches of one instance, the chunk's first patch (its index in the draw), `VGT_HOS_MIN_TESS_LEVEL` and `VGT_HOS_MAX_TESS_LEVEL` (the
-/// words as floats), the domain stage's SGPR data offset and the SGPR data's device address (low, high).
+/// The words of the block the generated vertex stage reads by device address (16 dwords, 16-byte aligned), in order: the engine factor ring's
+/// address (low, high), the thread groups the rings hold (twice: the factor ring's and the off-chip ring's, both [`RingPlan::groups`]), the bytes of
+/// one off-chip slot, the patches of one instance, the chunk's first patch (its index in the draw), `VGT_HOS_MIN_TESS_LEVEL` and
+/// `VGT_HOS_MAX_TESS_LEVEL` (the words as floats), the domain stage's SGPR data offset and the SGPR data's device address (low, high), the engine
+/// off-chip ring's address (low, high) and the bytes of one thread group's factor slot.
 pub const BLOCK_DWORDS: u32 = 16;
 pub const B_TF_LO: usize = 0;
 pub const B_TF_HI: usize = 1;
@@ -435,6 +760,9 @@ pub const B_HOS_MAX: usize = 8;
 pub const B_SGPR_BASE: usize = 9;
 pub const B_SGPR_ADDR_LO: usize = 10;
 pub const B_SGPR_ADDR_HI: usize = 11;
+pub const B_OC_RING_LO: usize = 12;
+pub const B_OC_RING_HI: usize = 13;
+pub const B_TF_GROUP_BYTES: usize = 14;
 /// The vertex stage's outputs and the control stage's inputs: the block as four `uvec4` at Locations 0 to 3.
 pub const BLOCK_LOCATIONS: u32 = 4;
 
@@ -610,6 +938,9 @@ pub fn tess_tcs(modes: TesModes, patches: u32) -> Vec<u32> {
     let sgpr_base = word(&mut b, B_SGPR_BASE);
     let sgpr_lo = word(&mut b, B_SGPR_ADDR_LO);
     let sgpr_hi = word(&mut b, B_SGPR_ADDR_HI);
+    let oc_ring_lo = word(&mut b, B_OC_RING_LO);
+    let oc_ring_hi = word(&mut b, B_OC_RING_HI);
+    let tf_group_bytes = word(&mut b, B_TF_GROUP_BYTES);
     let min = b.bitcast(t.f32, None, min_bits).unwrap();
     let max = b.bitcast(t.f32, None, max_bits).unwrap();
 
@@ -625,19 +956,24 @@ pub fn tess_tcs(modes: TesModes, patches: u32) -> Vec<u32> {
     };
     let tf_slots = nonzero(&mut b, tf_slots);
     let oc_slots = nonzero(&mut b, oc_slots);
+    // (A patches-per-instance of 0 is a draw of one instance: the patch id is the draw's own, as the hull pass's `patch_id` is.)
+    let one_instance = b.i_equal(t.bool_, None, per_instance, k0).unwrap();
     let per_instance = nonzero(&mut b, per_instance);
     let slot = b.u_mod(t.u32, None, g, tf_slots).unwrap();
-    let at = b.i_mul(t.u32, None, slot, n).unwrap();
-    let at = b.i_add(t.u32, None, at, rel).unwrap();
     // The patch's factors: base + index * stride, in 64 bits.
     let lo = b.u_convert(t.u64, None, tf_lo).unwrap();
     let hi = b.u_convert(t.u64, None, tf_hi).unwrap();
     let k32 = k(&mut b, 32);
     let hi = b.shift_left_logical(t.u64, None, hi, k32).unwrap();
     let base = b.bitwise_or(t.u64, None, lo, hi).unwrap();
-    let index = b.u_convert(t.u64, None, at).unwrap();
+    // The patch's factors: the group's slot (`slot * tf_group_bytes`) and the patch's place in it (`rel * stride`).
+    let slot64 = b.u_convert(t.u64, None, slot).unwrap();
+    let group64 = b.u_convert(t.u64, None, tf_group_bytes).unwrap();
+    let group_at = b.i_mul(t.u64, None, slot64, group64).unwrap();
+    let rel64 = b.u_convert(t.u64, None, rel).unwrap();
     let stride = b.constant_bit64(t.u64, u64::from(modes.domain.factor_dwords()) * 4);
-    let offset = b.i_mul(t.u64, None, index, stride).unwrap();
+    let rel_at = b.i_mul(t.u64, None, rel64, stride).unwrap();
+    let offset = b.i_add(t.u64, None, group_at, rel_at).unwrap();
     let patch_at = b.i_add(t.u64, None, base, offset).unwrap();
     let dwords = modes.domain.factor_dwords();
     let mut raw = Vec::new();
@@ -691,9 +1027,10 @@ pub fn tess_tcs(modes: TesModes, patches: u32) -> Vec<u32> {
     let slot_oc = b.u_mod(t.u32, None, g, oc_slots).unwrap();
     let oc_base = b.i_mul(t.u32, None, slot_oc, oc_slot_bytes).unwrap();
     let global_patch = b.i_add(t.u32, None, first, p).unwrap();
-    let patch_id = b.u_mod(t.u32, None, global_patch, per_instance).unwrap();
+    let wrapped = b.u_mod(t.u32, None, global_patch, per_instance).unwrap();
+    let patch_id = b.select(t.u32, None, one_instance, global_patch, wrapped).unwrap();
     let w0 = b.composite_construct(t.v4u, None, [sgpr_base, sgpr_lo, sgpr_hi, oc_base]).unwrap();
-    let w1 = b.composite_construct(t.v4u, None, [rel, patch_id, k0, k0]).unwrap();
+    let w1 = b.composite_construct(t.v4u, None, [rel, patch_id, oc_ring_lo, oc_ring_hi]).unwrap();
     b.store(patch_out[0], w0, None, []).unwrap();
     b.store(patch_out[1], w1, None, []).unwrap();
     b.ret().unwrap();
@@ -827,8 +1164,8 @@ mod tests {
     fn hull_form_joins_an_ls_that_jumps_to_s6_and_refuses_any_other_exit() {
         let hs = [0xBE8C_030D, ENDPGM];
         // The one proven form: the jump to s[6:7] is the last instruction, and becomes the fall-through into the HS words.
-        assert_eq!(join_ls_hs(&[MOV_S10_S11, SETPC_S6], &hs), Ok(vec![MOV_S10_S11, 0xBE8C_030D, ENDPGM]));
-        assert_eq!(join_ls_hs(&[SETPC_S6], &hs), Ok(hs.to_vec()));
+        assert_eq!(join_ls_hs(&[MOV_S10_S11, SETPC_S6], &hs, 0), Ok(vec![MOV_S10_S11, 0xBE8C_030D, ENDPGM]));
+        assert_eq!(join_ls_hs(&[SETPC_S6], &hs, 0), Ok(hs.to_vec()));
         // Any other exit, a jump to another pair, a write to s6 or s7, an empty first stage: named.
         for bad in [
             vec![MOV_S10_S11, ENDPGM],
@@ -840,15 +1177,15 @@ mod tests {
             vec![ENDPGM, SETPC_S6],
             vec![],
         ] {
-            assert_eq!(join_ls_hs(&bad, &hs), Err(LS_JOIN_UNPROVEN), "{bad:x?}");
+            assert_eq!(join_ls_hs(&bad, &hs, 0), Err(LS_JOIN_UNPROVEN), "{bad:x?}");
         }
-        // A first half that touches vector registers reads wave inputs no source defines (v_mov_b32 v0, v0 here).
-        assert_eq!(join_ls_hs(&[0x7E00_0300, SETPC_S6], &hs), Err(LS_VGPR_UNPROVEN));
+        // A first half that reads the front end's own v0 (v_mov_b32 v0, v0) joins now: its vector inputs are the engine's (`vector_ls_*` below).
+        assert_eq!(join_ls_hs(&[0x7E00_0300, SETPC_S6], &hs, 0), Ok(vec![0x7E00_0300, 0xBE8C_030D, ENDPGM]));
         // A branch inside the first stage that lands on the jump is the join; one past it is not.
         let branch_to_jump = 0xBF82_0001; // s_branch +1: over the next dword, onto the jump.
-        assert!(join_ls_hs(&[branch_to_jump, MOV_S10_S11, SETPC_S6], &hs).is_ok());
+        assert!(join_ls_hs(&[branch_to_jump, MOV_S10_S11, SETPC_S6], &hs, 0).is_ok());
         let branch_past = 0xBF82_0002;
-        assert_eq!(join_ls_hs(&[branch_past, MOV_S10_S11, SETPC_S6], &hs), Err(LS_JOIN_UNPROVEN));
+        assert_eq!(join_ls_hs(&[branch_past, MOV_S10_S11, SETPC_S6], &hs, 0), Err(LS_JOIN_UNPROVEN));
     }
 
     #[test]
@@ -973,7 +1310,7 @@ mod tests {
             spec.cs_rsrc2 = if hull { RSRC2_HULL } else { 0 };
             spec
         };
-        let seeds = |n: u8| crate::lanes::Seeds { tid_max: [Some(254), None, None], hull_user: Some(n) };
+        let seeds = |n: u8| crate::lanes::Seeds { tid_max: [Some(254), None, None], hull_user: Some(n), rings: [None; 2] };
         // 2 user words of the HS (the game's hs_main has 2): s0 s1, s2 to s7, s8 s9, then the block.
         let user = HULL_PREFIX_DWORDS as u16 + 2 + HULL_BLOCK_DWORDS as u16;
         let plan = crate::analysis::analyze_seeded(&code, user, 0, false, &seeds(2));
@@ -1000,6 +1337,184 @@ mod tests {
         assert_eq!(translate(&code, &plan, &spec(false, user, true)).unwrap().spirv, plain.spirv);
     }
 
+    /// `v_mov_b32 v<dst>, v<src>` (VOP1: op 1, source 256 + src).
+    fn vmov(dst: u32, src: u32) -> u32 {
+        0x7E00_0000 | dst << 17 | 1 << 9 | (256 + src)
+    }
+
+    /// A first half that reads the front end's vector inputs: v2 to v(2 + LS_VGPR_COMP_CNT) are the loaded ones (VertexID, RelAutoIndex,
+    /// UserVGPR1, InstanceID); UserVGPR1 (v4) has no value the engine can name, and a register past the loaded ones holds nothing.
+    #[test]
+    fn vector_ls_inputs_follow_ls_vgpr_comp_cnt_and_user_vgpr1_is_refused() {
+        let hs = [0xBE8C_030D, ENDPGM];
+        let join = |ls: &[u32], comp: u32| join_ls_hs(ls, &hs, comp);
+        let with = |mut ls: Vec<u32>| {
+            ls.push(SETPC_S6);
+            ls
+        };
+        // Every loaded register reads; v2 always (VertexID).
+        assert!(join(&with(vec![vmov(6, 2)]), 0).is_ok());
+        assert!(join(&with(vec![vmov(6, 2), vmov(7, 3)]), 1).is_ok());
+        assert!(join(&with(vec![vmov(6, 2), vmov(7, 3), vmov(8, 5)]), 3).is_ok(), "InstanceID, as Mesa asks for it on gfx10: comp_cnt 3");
+        // v3 and above are not loaded at comp_cnt 0, v4 and above at 1, v5 at 2.
+        for (comp, reg) in [(0, 3), (0, 4), (0, 5), (1, 4), (1, 5), (2, 5)] {
+            assert_eq!(join(&with(vec![vmov(6, reg)]), comp), Err(LS_VGPR_UNPROVEN), "v{reg} at comp_cnt {comp}");
+        }
+        // UserVGPR1 is loaded at comp_cnt 2 and 3, and has no known value: read before written, refused; written first, read.
+        for comp in [2, 3] {
+            assert_eq!(join(&with(vec![vmov(6, 4)]), comp), Err(LS_VGPR_UNPROVEN), "v4 at comp_cnt {comp}");
+            assert!(join(&with(vec![vmov(4, 2), vmov(6, 4)]), comp).is_ok(), "v4 written first at comp_cnt {comp}");
+        }
+        // An unloaded register the half writes before it reads is its own temporary.
+        assert!(join(&with(vec![vmov(5, 2), vmov(6, 5)]), 0).is_ok());
+        // A half with a branch that names one of them reads it as far as the scan can say: refused.
+        assert_eq!(join(&[vmov(4, 2), 0xBF82_0001, vmov(6, 4), SETPC_S6], 3), Err(LS_VGPR_UNPROVEN));
+        // A vector instruction of a form the scan does not follow (here an export) refuses the half.
+        assert_eq!(join(&with(vec![0xF800_0000 | 0xF, 0x0000_0000]), 3), Err(LS_VGPR_UNPROVEN));
+    }
+
+    /// The joined pass takes a vector first stage: the vertex id (v2), the relative auto index (v3) and the instance id (v5) are the front end's, from the
+    /// draw (`hull_inputs`), as many as `LS_VGPR_COMP_CNT` loads; the translation differs with the count and keeps the half's reads of them.
+    #[test]
+    fn join_takes_a_vector_ls_and_seeds_vertex_relauto_and_instance() {
+        use super::super::{translate, Spec, Stage};
+        let user = HULL_PREFIX_DWORDS as u16 + 2 + HULL_BLOCK_DWORDS as u16;
+        let translated = |comp: u32| -> Vec<u32> {
+            let ls = if comp >= 3 { vec![vmov(6, 2), vmov(7, 3), vmov(8, 5), SETPC_S6] } else { vec![vmov(6, 2), vmov(7, 3), SETPC_S6] };
+            let joined = join_ls_hs(&ls, &[ENDPGM], comp);
+            let words = joined.unwrap_or_else(|why| panic!("comp_cnt {comp}: {why}"));
+            let code = crate::decode_program(&words).unwrap();
+            let seeds = crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(2), rings: [Some(2), Some(4)] };
+            let plan = crate::analysis::analyze_seeded(&code, user, 0, false, &seeds);
+            let mut spec: Spec = super::super::tests::cs_spec([255, 1, 1]);
+            spec.stage = Stage::Compute;
+            spec.user_base = 0;
+            spec.user_sgprs = user;
+            spec.wave64 = true;
+            spec.bindless = true;
+            spec.sgpr_pc = Some(0);
+            spec.cs_rsrc2 = RSRC2_HULL | comp << HULL_LS_COMP_SHIFT;
+            translate(&code, &plan, &spec).unwrap_or_else(|e| panic!("comp_cnt {comp}: {e:?}")).spirv
+        };
+        let (c1, c3) = (translated(1), translated(3));
+        assert_ne!(c1, c3, "comp_cnt 3 loads InstanceID too");
+        assert_eq!(c3, translated(3), "one translation per form");
+    }
+
+    fn mubuf(name: &str, vaddr: u32, vdata: u32, srsrc: u32, offset: u32, offen: bool, idxen: bool, soffset: u32) -> [u32; 2] {
+        let opc = crate::tables::MUBUF.iter().find(|(_, x)| x.split('/').next() == Some(name)).unwrap_or_else(|| panic!("no op {name}")).0 as u32;
+        [(0x38 << 26) | (opc << 18) | u32::from(idxen) << 13 | u32::from(offen) << 12 | offset, vaddr | vdata << 8 | (srsrc / 4) << 16 | soffset << 24]
+    }
+
+    fn ring_plan_of(pre: &[u32], parts: &[[u32; 2]]) -> crate::analysis::Plan {
+        let mut words: Vec<u32> = pre.to_vec();
+        words.extend(parts.iter().flatten().copied());
+        words.push(ENDPGM);
+        let code = crate::decode_program(&words).unwrap();
+        // 4 user words of the HS (s8 to s11: the V#), the hull layout round them.
+        let user = HULL_PREFIX_DWORDS as u16 + 4 + HULL_BLOCK_DWORDS as u16;
+        let seeds = crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(4), rings: [Some(2), Some(4)] };
+        crate::analysis::analyze_seeded(&code, user, 0, false, &seeds)
+    }
+
+    /// The engine's rings: an access whose SOFFSET is s2 or s4 as the wave started takes the ring and no V#; every other form is a named refusal.
+    #[test]
+    fn ring_accesses_use_the_engine_base_and_every_other_form_is_named() {
+        use super::super::{translate, Spec, Stage};
+        use crate::analysis::RING_ACCESS_UNPROVEN;
+        // Control points to the off-chip ring (s2) at v1 + 16, factors to the factor ring (s4) at v1.
+        let good = ring_plan_of(&[], &[mubuf("buffer_store_dword", 1, 4, 8, 16, true, false, 2), mubuf("buffer_store_dwordx4", 1, 4, 8, 0, true, false, 4)]);
+        assert_eq!((good.rings.len(), good.resources.len(), good.ring_refusal), (2, 0, None), "no V# is bound for a ring access");
+        // v1 is `rel_ids`: below 2^13 in the hull wave. The reach is that, the instruction offset and the bytes moved.
+        assert_eq!(ring_reaches(&good), Ok([0x1FFF + 16 + 4, 0x1FFF + 16]));
+        // The same program translates as the hull pass, with the ring accesses by device address.
+        let spec = |user: u16| -> Spec {
+            let mut spec = super::super::tests::cs_spec([255, 1, 1]);
+            spec.stage = Stage::Compute;
+            spec.user_base = 0;
+            spec.user_sgprs = user;
+            spec.wave64 = true;
+            spec.bindless = true;
+            spec.sgpr_pc = Some(0);
+            spec.cs_rsrc2 = RSRC2_HULL;
+            spec
+        };
+        let code = crate::decode_program(&[mubuf("buffer_store_dword", 1, 4, 8, 16, true, false, 2)[0], mubuf("buffer_store_dword", 1, 4, 8, 16, true, false, 2)[1], ENDPGM]).unwrap();
+        let user = HULL_PREFIX_DWORDS as u16 + 4 + HULL_BLOCK_DWORDS as u16;
+        let seeds = crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(4), rings: [Some(2), Some(4)] };
+        let plan = crate::analysis::analyze_seeded(&code, user, 0, false, &seeds);
+        let out = translate(&code, &plan, &spec(user)).expect("a hull pass with a ring store translates");
+        let (m, _) = entry(&out.spirv);
+        let ptrs = |m: &rspirv::dr::Module| m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == spirv::Op::ConvertUToPtr).count();
+        let loads = ptrs(&m);
+        let no_ring = crate::analysis::analyze_seeded(&code, user, 0, false, &crate::lanes::Seeds { tid_max: [None; 3], hull_user: Some(4), rings: [None; 2] });
+        assert_eq!(no_ring.rings.len(), 0);
+        assert_eq!(no_ring.resources.len(), 1, "without the ring seeds the access is an ordinary V# access");
+        assert!(loads > 0);
+        // Every other form: an index, a formatted access, a byte access, an atomic; each is the named refusal, and the V# stays unread.
+        for (what, parts) in [
+            ("an index", vec![mubuf("buffer_store_dword", 1, 4, 8, 0, false, true, 2)]),
+            ("a formatted access", vec![mubuf("buffer_store_format_x", 1, 4, 8, 0, true, false, 2)]),
+            ("a byte access", vec![mubuf("buffer_store_byte", 1, 4, 8, 0, true, false, 2)]),
+            ("an atomic", vec![mubuf("buffer_atomic_add", 1, 4, 8, 0, true, false, 2)]),
+        ] {
+            assert_eq!(ring_plan_of(&[], &parts).ring_refusal, Some(RING_ACCESS_UNPROVEN), "{what}");
+        }
+        // A V# that a non-ring access also names (a ring read at a changed offset, or a game buffer): refused. Here s6 as the SOFFSET.
+        let mixed = ring_plan_of(&[], &[mubuf("buffer_store_dword", 1, 4, 8, 16, true, false, 2), mubuf("buffer_load_dword", 1, 4, 8, 16, true, false, 6)]);
+        assert_eq!(mixed.ring_refusal, Some(RING_ACCESS_UNPROVEN));
+        // The base moved (s_add_u32 s10, s2, 4) then used as the offset: the access is no ring access, so the V# is shared: refused.
+        let moved = ring_plan_of(&[0x800A_8402], &[mubuf("buffer_store_dword", 1, 4, 8, 16, true, false, 2), mubuf("buffer_store_dword", 1, 4, 8, 16, true, false, 10)]);
+        assert_eq!(moved.ring_refusal, Some(RING_ACCESS_UNPROVEN));
+        // A VGPR offset with no proven range: the reach is the named refusal.
+        let unproven = ring_plan_of(&[], &[mubuf("buffer_store_dword", 9, 4, 8, 0, true, false, 2)]);
+        assert_eq!(ring_reaches(&unproven), Err(RING_REACH_UNPROVEN));
+        assert_eq!(ring_reaches(&ring_plan_of(&[], &[mubuf("buffer_store_dword", 1, 4, 8, 0, false, false, 4)])), Ok([0, 4]));
+    }
+
+    /// The game's own layout: the ring V# is loaded by the program from its user data table (`s_load_dwordx4` through s[8:9]), the other buffer it reads is a
+    /// V# of the table too. The ring access takes the ring and no resource, the game's buffer stays a resource, and both reaches are proven.
+    #[test]
+    fn ring_reach_is_proven_for_the_real_layout() {
+        let load = |sdata: u32, offset: u32| [0xF408_0000 | sdata << 6 | 8 / 2, 0xFA00_0000 | offset];
+        let words: Vec<[u32; 2]> = vec![
+            load(12, 0),
+            load(16, 16),
+            mubuf("buffer_store_dword", 1, 4, 12, 16, true, false, 2),
+            mubuf("buffer_load_dword", 1, 4, 16, 0, true, false, 128),
+            mubuf("buffer_store_dword", 1, 4, 12, 0, false, false, 4),
+        ];
+        let plan = ring_plan_of(&[], &words);
+        assert_eq!(plan.ring_refusal, None, "{:?}", plan.errors);
+        assert_eq!((plan.rings.len(), plan.resources.len()), (2, 1), "two ring accesses, the game's own buffer stays a resource");
+        assert_eq!(ring_reaches(&plan), Ok([0x1FFF + 16 + 4, 4]));
+    }
+
+    #[test]
+    fn ring_plan_comes_from_the_programs_reach_and_the_draws_patches_never_from_a_register() {
+        let c = |patches, input_cp, output_cp| LsHsConfig { patches, input_cp, output_cp };
+        // The game's hull layout (85 triangle patches; the off-chip slot is its 8K dwords): a factor slot of the patches' own 1360 bytes gives 49 groups.
+        assert_eq!(ring_plan(c(85, 3, 3), Domain::Triangles, 32768, 0), Ok(RingPlan { oc_slot_bytes: 32768, tf_group_bytes: 1360, groups: 49 }));
+        // The analysis bounds `rel_patch * 16` by its 8 bits, not by the 85 patches: 4096 bytes, 15 + 1 groups.
+        assert_eq!(ring_plan(c(85, 3, 3), Domain::Triangles, 32768, 4096), Ok(RingPlan { oc_slot_bytes: 32768, tf_group_bytes: 4096, groups: 16 }));
+        // Every domain, the smallest and the largest patch count.
+        for (domain, dwords) in [(Domain::Isolines, 2u32), (Domain::Triangles, 4), (Domain::Quads, 6)] {
+            for patches in [1u32, 255] {
+                let p = ring_plan(c(patches, 1, 1), domain, 0, 0).unwrap();
+                assert_eq!(p.tf_group_bytes, (patches * dwords * 4).next_multiple_of(16));
+                assert_eq!(p.oc_slot_bytes, 16);
+                assert!(p.groups >= 1 && p.groups <= RING_GROUPS);
+                // The last group's factor offset fits the 16-bit TF buffer base (ISA 3.12.2 s4 [15:0]).
+                assert!((p.groups - 1) * p.tf_group_bytes <= 0xFFFF);
+                assert!(u64::from(p.groups) * u64::from(p.oc_slot_bytes) <= OC_RING_BYTES && u64::from(p.groups) * u64::from(p.tf_group_bytes) <= TF_RING_BYTES);
+            }
+        }
+        assert_eq!(ring_plan(c(255, 3, 3), Domain::Quads, 0, 0).unwrap().tf_group_bytes, TF_GROUP_MAX_BYTES);
+        // One byte over the off-chip slot, one past the factor slot: named.
+        assert_eq!(ring_plan(c(85, 3, 3), Domain::Triangles, 32769, 0), Err(OFFCHIP_REACH_OVER));
+        assert_eq!(ring_plan(c(255, 3, 3), Domain::Quads, 0, u64::from(TF_GROUP_MAX_BYTES) + 1), Err(FACTOR_REACH_OVER));
+    }
+
     #[test]
     fn hull_resources_that_need_scratch_or_too_much_user_data_are_named() {
         assert_eq!(hull_rsrc2_refusal(0x20_0084), None, "hs_main: 2 user words, no scratch");
@@ -1015,7 +1530,7 @@ mod tests {
         let c = ls_hs_config(0xC355).unwrap();
         assert_eq!(hull_geometry(c), 0xC355);
         assert_eq!(hull_geometry(LsHsConfig { patches: 255, input_cp: 32, output_cp: 32 }) >> 14, 32);
-        let words = [H_OC_SLOTS, H_OC_SLOT_BYTES, H_TF_SLOTS, H_TF_GROUP_BYTES, H_TOTAL_PATCHES, H_GEOMETRY, H_FIRST_PATCH, H_PATCHES_PER_INSTANCE];
+        let words = [H_SLOT_BYTES, H_GROUPS, H_TOTAL_PATCHES, H_GEOMETRY, H_FIRST_PATCH, H_PATCHES_PER_INSTANCE, H_EXT_LO, H_EXT_HI];
         assert_eq!(words, [0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(HULL_USER_MAX, 16);
     }

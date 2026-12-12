@@ -2185,6 +2185,10 @@ fn swz_branch<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, body: &mut dyn FnMut
 }
 
 pub fn buffer<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
+    // A tessellation program's access of the engine's ring (`Plan::rings`): no V#, the ring's base and the access's offsets.
+    if let Some(acc) = tr.plan.rings.get(&ins.pc).cloned() {
+        return super::tess::ring_access(tr, ins, &acc);
+    }
     let name = ins.name().unwrap_or("");
     let Some((r, _)) = decisions::buffer_resource(&mut tr.emission, Some(ins.pc), tr.plan, ins) else { return Err(format!("{:#x}: buffer op without resource", ins.pc)) };
     if !decisions::buffer_flags(&mut tr.emission, Some(ins.pc), ins) {

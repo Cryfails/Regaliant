@@ -1235,21 +1235,38 @@ mod tests {
     }
 
     /// The registers of a tessellation draw: the saved ones with the game's hull program's values (`hs_main`: TF_PARAM 0x40069, LS_HS_CONFIG 0xC355, tess
-    /// levels 1 to 64) and a made-up ring, the stage word of the set with passthrough, a patch list and OUTPRIM_TYPE TRISTRIP.
+    /// levels 1 to 64; no ring register: the rings are the engine's), the stage word of the set with passthrough, a patch list and OUTPRIM_TYPE TRISTRIP.
     fn tess_draw() -> Regs {
         let mut r = saved();
         for (a, v) in [(0x28B54, 0x0200_2000 | 1 | 1 << 2 | 1 << 3 | 1 << 8), (0x28B6C, 0x40069), (0x28B58, 0xC355), (0x28A18, 64f32.to_bits()), (0x28A1C, 1f32.to_bits()), (0x28A6C, 2)] {
             set(&mut r, a, v);
         }
         r.set(Space::Uc, 0x242, 9);
-        for (a, v) in [(0x30938, 0x2000), (0x3093C, 0x40 | 1 << 10), (0x30940, 0x1234), (0x30984, 2)] {
-            r.set(Space::Uc, (a - 0x30000) / 4, v);
-        }
         r
     }
 
     fn device() -> super::super::tess_form::TessDevice {
         super::super::tess_form::TessDevice { tessellation_shader: true, max_tessellation_generation_level: 64, max_tessellation_patch_size: 32 }
+    }
+
+    /// A vertex-only draw changes nothing: its route is the vertex form with or without a tessellation device, and records no chunk, no barrier, no
+    /// upload and no hull pass (`tess::Recorded::default()`); every other refusal keeps its name; the tessellation set is the route only when the caller
+    /// turned the route on.
+    #[test]
+    fn vertex_only_draw_records_what_it_did() {
+        use super::super::tess::{route, Recorded, Route};
+        let dev = device();
+        assert_eq!(route(&saved(), false, None), Ok(Route::Vertex));
+        assert_eq!(route(&saved(), false, Some(&dev)), Ok(Route::Vertex));
+        assert_eq!(Recorded::default(), Recorded { chunks: 0, barriers: 0, uploads: 0 });
+        // The tessellation set: the vertex gate's name with no device; the form with one.
+        assert_eq!(route(&tess_draw(), false, None), Err("vgt_stage_unsupported:ls_en"));
+        assert!(matches!(route(&tess_draw(), false, Some(&dev)), Ok(Route::Tess(_))));
+        // A refusal that is not the tessellation set keeps its name with a device too (a changed stage word of the vertex form, an indexed restart).
+        let mut other = saved();
+        set(&mut other, 0x28B54, 0x0200_2000 | 1 << 5);
+        assert_eq!(route(&other, false, Some(&dev)), route(&other, false, None));
+        assert!(route(&other, false, None).is_err());
     }
 
     /// Rows COVVGT-0007 (LS_EN), 0008 (HS_EN), 0012 (DYNAMIC_HS) and the registers the set takes (VGT_HOS_MAX_TESS_LEVEL, VGT_HOS_MIN_TESS_LEVEL,

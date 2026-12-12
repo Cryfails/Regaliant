@@ -1126,6 +1126,32 @@ pub fn sgpr_pc_offset(stage: Stage) -> u32 {
     }
 }
 
+/// The analysis seeds of a stage's program as the engine runs it: a tessellation evaluation program's wave starts with the off-chip LDS base in s4 (AMD
+/// RDNA 2 ISA 3.12.2, "Primitive Shader (GS)" SGPR 4), the base of the engine's own ring (`tess::ring_plan`), so a buffer access at that SOFFSET names no
+/// resource (`analysis::Plan::rings`). Every other stage has the default seeds (the analysis as it was). Cost: nothing per frame; one match at plan time.
+pub fn stage_seeds(stage: Stage) -> crate::analysis::Seeds {
+    match stage {
+        Stage::TessEval => crate::analysis::Seeds { rings: [Some(tess::DOMAIN_OFFCHIP_SGPR), None], ..Default::default() },
+        Stage::Vertex | Stage::Fragment | Stage::Compute => crate::analysis::Seeds::default(),
+    }
+}
+
+/// The analysis seeds of a spec's program as the engine runs it: `stage_seeds`, and for the hull pass (`Stage::Compute` with `tess::RSRC2_HULL`) the
+/// front-end wave state (`Seeds::hull_user`, the HS's user words are the spec's user words less the prefix and the block), the largest thread id of
+/// its group (`cs_local_size`) and the two rings of the hull wave (s2 off-chip, s4 factor). One function for every site that analyses a spec's program,
+/// so the plan the translation uses and the plan the draw binds descriptors from are one. Cost: a match and a few compares at plan time.
+pub fn spec_seeds(spec: &Spec) -> crate::analysis::Seeds {
+    if spec.stage == Stage::Compute && spec.cs_rsrc2 & tess::RSRC2_HULL != 0 {
+        let user = u32::from(spec.user_sgprs).saturating_sub(tess::HULL_PREFIX_DWORDS + tess::HULL_BLOCK_DWORDS);
+        return crate::analysis::Seeds {
+            tid_max: [Some(spec.cs_local_size[0].saturating_sub(1)), None, None],
+            hull_user: Some(user.min(255) as u8),
+            rings: [Some(tess::HULL_OFFCHIP_SGPR), Some(tess::HULL_FACTOR_SGPR)],
+        };
+    }
+    stage_seeds(spec.stage)
+}
+
 /// As derived, except that `base_instance_sgpr`, `sgpr_pc` and the later
 /// switches are hashed only when set: translations and pipelines keyed by
 /// the hash of a spec without them keep their keys (pipeline cache files
@@ -2694,6 +2720,9 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub vertex_ids: Option<(Word, Word)>,
     /// A tessellation evaluation stage: the ids of the words its patch inputs carry (`tess::patch_words`).
     pub tess_words: Option<[Word; tess::PATCH_WORD_COUNT]>,
+    /// A tessellation stage's rings (`tess::ring_access`): the u64 base of the off-chip ring and of the factor ring as the engine placed them
+    /// (`Plan::rings`: the accesses whose SOFFSET is the ring's base SGPR). None where the stage has no ring.
+    pub ring_bases: [Option<Word>; 2],
     pub sb_struct: Option<Word>,
     /// Binding of each raw buffer variable, and its uvec2/uvec4 views
     /// (aliases of the same binding for aligned 8/16-byte accesses).
@@ -5213,6 +5242,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         wg_id: None,
         vertex_ids: None,
         tess_words: None,
+        ring_bases: [None; 2],
         sb_struct: None,
         buffer_binding: HashMap::default(),
         buffer_views: HashMap::default(),
@@ -5882,6 +5912,9 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         let hi = e(tr.b.shift_left_logical(tr.t.u64, None, hi, thirty_two))?;
         let address = e(tr.b.bitwise_or(tr.t.u64, None, lo, hi))?;
         tr.sgpr_addr = Some(address);
+        let (ring_lo, ring_hi) = (e(tr.b.u_convert(tr.t.u64, None, words[tess::W_OC_RING_LO]))?, e(tr.b.u_convert(tr.t.u64, None, words[tess::W_OC_RING_HI]))?);
+        let ring_hi = e(tr.b.shift_left_logical(tr.t.u64, None, ring_hi, thirty_two))?;
+        tr.ring_bases[0] = Some(e(tr.b.bitwise_or(tr.t.u64, None, ring_lo, ring_hi))?);
         tr.tess_words = Some(words);
     } else if spec.batched && spec.stage == Stage::Fragment {
         // A batched draw's pixel stage: its SGPR data offset from the

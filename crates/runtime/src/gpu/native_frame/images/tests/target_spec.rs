@@ -205,6 +205,12 @@ fn colour_target_refuses_endian_and_unproven_srgb_formats() {
 
 #[test]
 fn depth_target_with_stencil_needs_the_float_z_format() {
+    // The held format is the device's (`depth_formats::held`): this test asks the guest's own formats of a device that offers them all, not
+    // of whatever device report the process has (one without D16_UNORM_S8_UINT holds that guest as a D32 with stencil, covdbz4).
+    crate::gpu::native_frame::images::depth_formats::with_made_up_offer(crate::gpu::native_frame::images::depth_formats::DepthOffer::ALL, depth_target_with_stencil_formats);
+}
+
+fn depth_target_with_stencil_formats() {
     let mut r = Regs::new();
     set(&mut r, 0x28048, 0x10d2_9600);
     set(&mut r, 0x2804C, 0x10c9_8600);

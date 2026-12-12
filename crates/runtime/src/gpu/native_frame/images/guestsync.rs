@@ -207,8 +207,10 @@ fn guest_plane(e: &Entry) -> Option<(vk::ImageAspectFlags, u32)> {
         return None;
     }
     // An image held in another format than the guest's (`DepthLayout::conv`: a 24 bit unorm in a float, a stencil-only surface in a combined
-    // format) is not the guest's bytes: no guest plane (`image_guest_depth_unserved`, the name a 24 bit guest has always had).
-    if e.depth_layout.is_some_and(|d| !d.guest_bytes_are_texels()) {
+    // format) is not the guest's bytes. A 24 bit unorm held as a float of one sample is given as the guest's words (the held floats copied to the
+    // staging and converted there by the word-map kernel, `sync_to_arena_of`; Vulkan Fundamentals, fixed-point conversion); every other is no
+    // guest plane (`image_guest_depth_unserved`, the name a 24 bit guest has always had).
+    if e.depth_layout.is_some_and(|d| !d.guest_bytes_are_texels() && !(d.conv.word_mapped() && d.depth.is_some() && e.samples == 1)) {
         return None;
     }
     match e.format {
@@ -694,6 +696,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             first_layer: bool,
             /// The aspect whose texels the guest layout describes (`guest_plane`): the copy's aspect.
             plane: vk::ImageAspectFlags,
+            /// How the image holds the guest's depth words: a held 24 bit unorm is converted to the guest's words in the staging after the copy.
+            conv: DepthConv,
             /// The layers given in part only (newer buffer writes hold the rest) of a compressed surface.
             merged: u64,
             /// The fragment count and the plane stride of a multisampled image (its layers are read by `msaaimg`'s kernel, one region a layer, the
@@ -723,6 +727,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return Err(name::IMAGE_REPACK_TRANSFER);
             }
             let plane = guest_plane(e).map_or(vk::ImageAspectFlags::COLOR, |p| p.0);
+            let conv = e.depth_layout.map_or(DepthConv::Exact, |d| d.conv);
+            if depth_formats::transfer_refusal(conv, true).is_some() {
+                return Err(name::IMAGE_GUEST_DEPTH_UNSERVED);
+            }
             let mut merged = 0u64;
             let mut layers = Vec::new();
             for &l in owed {
@@ -767,7 +775,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 layers.push((range, buf, each));
             }
             let msaa = layout.msaa.as_deref().map(|ms| (ms.frags, msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2), ms_views[base], ms.elem_log2));
-            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, merged, msaa, layers });
+            copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, conv, merged, msaa, layers });
         }
         let c = ctx();
         let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
@@ -816,6 +824,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 })
                 .collect();
             unsafe { c.device.cmd_copy_image_to_buffer(io.rec.cmd(), cp.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &regions) };
+            // The held floats of a 24 bit depth become the guest's words in place before the tile kernel scatters them (one barrier pair around the dispatches).
+            let held: Vec<Region> = cp.layers.iter().flat_map(|(_, _, each)| each.iter().map(|(r, _)| *r)).collect();
+            super::super::gpuword::record(io.rec.cmd(), &depth_formats::word_jobs(cp.conv, depth_formats::Way::ToGuest, addr, &held))?;
             for (_, buf, each) in &cp.layers {
                 let dst = c.buffer_address(buf.buffer).wrapping_add(buf.offset);
                 for (r, ws) in each {
@@ -1739,6 +1750,33 @@ mod tests {
             });
             assert_eq!(guest_plane(&s.active.surfaces[&BASE]).map(|p| (p.0, p.1)), want.map(|b| (vk::ImageAspectFlags::DEPTH, b)), "{format:?} {aspect:?} {made:?}");
             done(s);
+        }
+    }
+
+    /// Rows COVDBZ-0002 (covdbz4): a 24 bit unorm guest held as a float of one sample gives the guest's words (the held floats are converted to them
+    /// in the sync's staging): the sync is owed, not refused; the 16 bit guest held as a float, and a multisampled image held so, stay
+    /// `image_guest_depth_unserved`; an image held as the guest's own format is as before (must change nothing).
+    #[test]
+    fn covdbz4_a_held_24_bit_depth_gives_the_guest_words() {
+        use crate::gpu::native_frame::images::depth_formats::DepthConv;
+        for (conv, samples, want) in [
+            (DepthConv::Exact, 1, Some(4)),
+            (DepthConv::Unorm24InF32, 1, Some(4)),
+            (DepthConv::Unorm24InF32, 2, None),
+            (DepthConv::Unorm16InF32, 1, None),
+        ] {
+            let (mut s, a, ss) = GuestDepthFixture::target(vk::Format::D32_SFLOAT, false, false);
+            let e = s.active.surfaces.get_mut(&BASE).unwrap();
+            e.depth_layout.as_mut().unwrap().conv = conv;
+            e.samples = samples;
+            assert_eq!(guest_plane(&s.active.surfaces[&BASE]).map(|p| (p.0, p.1)), want.map(|b| (vk::ImageAspectFlags::DEPTH, b)), "{conv:?} x{samples}");
+            if samples == 1 {
+                s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+                let want = if want.is_some() { vec![Verdict::Image; 2] } else { vec![Verdict::Refuse(name::IMAGE_GUEST_DEPTH_UNSERVED); 2] };
+                assert_eq!(verdicts(&s, &a, ss), want, "{conv:?}");
+                let all = GuestRange { base: BASE, len: 2 * ss };
+                assert_eq!(s.guest_sync_refusal_of(&a, all), if conv == DepthConv::Unorm16InF32 { Some(name::IMAGE_GUEST_DEPTH_UNSERVED) } else { None }, "{conv:?}");
+            }
         }
     }
 

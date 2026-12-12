@@ -515,7 +515,8 @@ pub(super) struct DepthLayout {
     pub(super) depth: Option<PlaneLayout>,
     pub(super) stencil: Option<PlaneLayout>,
     /// How the device holds the guest's depth values (`depth_formats::DepthConv`): `Exact` where the held format is the guest's own. A
-    /// surface held in another format has no guest transfer of its depth plane (the guest's bytes are not the image's: `depth_held_conversion_unserved`).
+    /// surface held in another format has no plain copy of its depth plane (the guest's bytes are not the image's); a 24 bit unorm held as a float is
+    /// converted word by word (`depth_formats::DepthConv::word_mapped`), the 16 bit one is `depth_held_conversion_unserved`.
     pub(super) conv: DepthConv,
 }
 

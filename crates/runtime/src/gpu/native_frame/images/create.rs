@@ -2232,10 +2232,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// of `done` (`device_layer`, `two_homes`, `gpudetile::available`). A layer no buffer write touched keeps the name its own read gave.
     fn device_layers(&mut self, io: &mut Io<'_>, p: &Plan, layout: &NativeLayout, done: &mut BTreeSet<u32>, names: &mut BTreeSet<String>) -> Result<Option<(vk::Buffer, Vec<Region>)>, &'static str> {
         let mut layers: Vec<DeviceLayer> = Vec::new();
+        // An image held in another format than the guest's depth (`depth_formats`): the staged words are converted on the device after the
+        // detile (the word-map kernel); a conversion no kernel serves, or a device without the kernel, leaves the layers out by name.
+        let conv = p.depth_layout.map_or(DepthConv::Exact, |d| d.conv);
+        let conv_refusal = depth_formats::transfer_refusal(conv, true);
         for layer in (p.skip_layers..p.layers).filter(|l| !done.contains(l)) {
             let (lo, hi) = p.view.as_ref().map_or((0, layout.slice_size), |v| (v.lo, v.hi));
             let start = p.base + layer as u64 * layout.slice_size;
             if !io.arena.gpu_written(GuestRange { base: start + lo, len: hi - lo }) {
+                continue;
+            }
+            if let Some(why) = conv_refusal {
+                names.insert(why.to_string());
                 continue;
             }
             if !super::gpudetile::available() {
@@ -2281,6 +2289,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             done.insert(l.layer);
         }
         super::gpudetile::record(io.rec.cmd(), &jobs)?;
+        // The detiled guest words of a held 24-bit depth become the held floats in place (`gpudetile::record` ends with its barrier).
+        super::super::gpuword::record(io.rec.cmd(), &depth_formats::word_jobs(conv, depth_formats::Way::ToHeld, addr, &regions))?;
         Ok(Some((buffer, regions)))
     }
 }

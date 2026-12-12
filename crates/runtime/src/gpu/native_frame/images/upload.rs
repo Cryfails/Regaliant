@@ -341,11 +341,19 @@ pub(in crate::gpu::native_frame::images) fn first_depth_for_fill<'a, D: ImageDia
     priority_checked: bool, caps: TransferCaps, names: &mut BTreeSet<String>, staging: &mut Vec<u8>, regions: &mut Vec<Region>,
 ) -> Result<(BTreeSet<u32>, Option<(u32, u32)>), &'static str> {
     let (first, last) = p.view.as_ref().map_or((0, p.levels - 1), |v| (v.base_level, v.last_level));
+    // An image held in another format than the guest's depth (covdbz4, `depth_formats`): the arena's guest words are converted to the held
+    // texels in the staging below (the 24-bit unorm as a float); the old core's saved texels are not the guest's words in a form this says, so
+    // they are not taken for it. A conversion nobody serves is the named stop.
+    let conv = p.depth_layout.map_or(DepthConv::Exact, |d| d.conv);
+    if let Some(why) = depth_formats::transfer_refusal(conv, false) {
+        return Err(why);
+    }
+    let held = conv.word_mapped();
     if let Some(record) = *picked {
         return upload_record_for_fill(diag, p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
     }
     if p.made == Made::Depth && depth_layout::raw_db_swizzle(layout.sw).is_err() {
-        if let Some(record) = depth_layout::select_saved_plane(arena, p, DsPlane::Depth, &|| caps, mask)? {
+        if !held && let Some(record) = depth_layout::select_saved_plane(arena, p, DsPlane::Depth, &|| caps, mask)? {
             *picked = Some(record);
             return upload_record_for_fill(diag, p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
         }
@@ -355,11 +363,15 @@ pub(in crate::gpu::native_frame::images) fn first_depth_for_fill<'a, D: ImageDia
     let mut arena_names = BTreeSet::new();
     let done = upload_layers_for_fill(diag, INITIAL_LAYER, p.skip_layers, p.base, p.layers, layout, p.view.as_ref(),
         arena, mask, &mut arena_names, staging, regions);
-    if !priority_checked && done.is_empty() && arena_names.len() == 1 && arena_names.contains(hole::ARENA_GAP) && p.depth_layout.is_some() {
+    if !priority_checked && !held && done.is_empty() && arena_names.len() == 1 && arena_names.contains(hole::ARENA_GAP) && p.depth_layout.is_some() {
         if let Some(record) = depth_layout::select_saved_plane(arena, p, DsPlane::Depth, &|| caps, mask)? {
             *picked = Some(record);
             return upload_record_for_fill(diag, p, record.texels, first, last, false, mask, staging, regions).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED);
         }
+    }
+    // The guest's 24-bit words as the held floats, before the range check (a held float is in [0, 1] by its construction).
+    if held {
+        depth_formats::convert_regions(conv, depth_formats::Way::ToHeld, staging, regions);
     }
     wifimg::with_image_evaluation(diag, INITIAL_VALUE, INITIAL_VALUE.prerequisite,
         |evaluation| take_initial_depth_values(evaluation, p.format, caps, staging, regions),

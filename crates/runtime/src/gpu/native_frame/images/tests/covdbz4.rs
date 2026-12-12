@@ -233,3 +233,135 @@ fn covdbz4_exact_holds_change_nothing() {
         }
     }
 }
+
+
+/// An arena of one run of known words (the guest's memory the fills read).
+struct Words {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl Arena for Words {
+    fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err(hole::ARENA_GAP) }
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        let at = r.base.checked_sub(self.base).ok_or(hole::ARENA_GAP)? as usize;
+        let from = self.bytes.get(at..at + out.len()).ok_or(hole::ARENA_GAP)?;
+        out.copy_from_slice(from);
+        Ok(())
+    }
+    fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+    fn gpu_written(&self, _: GuestRange) -> bool { false }
+}
+
+fn depth_plan(t: TargetSpec, d: DepthLayout) -> Plan {
+    let desc = target_desc(&t, true).unwrap();
+    Plan {
+        base: t.base, format: t.format, width: t.width, height: t.height, layers: t.layers, levels: 1,
+        sw_mode: t.sw_mode, cube: false, volume: false, depth: 1, made: Made::Depth,
+        layout: NativeLayout::for_game(&desc), slice_extent: None,
+        start_hole: None, stencil_hole: t.stencil,
+        depth_layout: Some(d), stencil_plane: None,
+        view: None, dcc_saved: false, dcc_clear: None, skip_layers: 0, samples: t.samples, locations: false,
+    }
+}
+
+/// Rows COVDBZ-0002, a 24-bit guest held as a float (the transfer of the arena's words into the image, the host route of a creation or refill): the
+/// staged texels are the words converted (Vulkan Fundamentals, fixed-point conversion), region for region, over words with garbage in the top byte
+/// and the edge values; the image held as the guest's own format stages the words untouched (must change nothing); the 16-bit guest held as a float
+/// is the named stop.
+#[test]
+fn covdbz4_the_arena_words_of_a_held_24_bit_depth_are_staged_as_floats() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = db(2, false, false);
+    let (et, ed) = attachment_with(&regs, DepthOffer::ALL).unwrap();
+    let (ht, hd) = attachment_with(&regs, DepthOffer { d32: true, ..DepthOffer::NONE }).unwrap();
+    assert_eq!((ed.conv, hd.conv), (DepthConv::Exact, DepthConv::Unorm24InF32));
+    let (exact, held) = (depth_plan(et, ed), depth_plan(ht, hd));
+    let len = ed.depth.unwrap().range().len as usize;
+    assert_eq!(len, hd.depth.unwrap().range().len as usize);
+    let mut bytes = Vec::with_capacity(len);
+    for i in 0..len / 4 {
+        let w = match i % 5 { 0 => 0, 1 => 0x00FF_FFFF, 2 => 0xAB00_0001, _ => (i as u32).wrapping_mul(2_654_435_761) };
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let arena = Words { base: et.base, bytes };
+    let stage = |p: &Plan| {
+        let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let layout = p.layout.as_ref().unwrap().clone();
+        let done = first_depth_upload(p, &layout, &arena, None, &mut None, false, TransferCaps::default(), &mut names, &mut staging, &mut regions);
+        (done.map(|d| d.0), staging, regions)
+    };
+    let (done_e, staged_e, regions_e) = stage(&exact);
+    let (done_h, staged_h, regions_h) = stage(&held);
+    assert_eq!(done_e.as_ref().map(|d| d.len()), Ok(1));
+    assert_eq!((done_h, regions_h.clone()), (done_e, regions_e.clone()));
+    assert_eq!(staged_h.len(), staged_e.len());
+    assert!(staged_e.chunks_exact(4).any(|w| w[3] != 0), "the words stand in the arena with a top byte");
+    assert_eq!(staged_h, convert(DepthConv::Unorm24InF32, Way::ToHeld, &staged_e));
+    for w in staged_h.chunks_exact(4) {
+        let f = f32::from_le_bytes(w.try_into().unwrap());
+        assert!((0.0..=1.0).contains(&f));
+    }
+    // The 16-bit guest held as a float: the named stop, before anything is staged.
+    let (t16, d16) = attachment_with(&db(1, true, false), DepthOffer { d32_s8: true, ..DepthOffer::NONE }).unwrap();
+    assert_eq!(d16.conv, DepthConv::Unorm16InF32);
+    let p16 = depth_plan(t16, d16);
+    let (mut names, mut staging, mut regions) = (BTreeSet::new(), Vec::new(), Vec::new());
+    let layout = p16.layout.as_ref().unwrap().clone();
+    let r = first_depth_upload(&p16, &layout, &arena, None, &mut None, false, TransferCaps::default(), &mut names, &mut staging, &mut regions);
+    assert_eq!(r.err(), Some(IMAGE_REFILL_DEPTH_PACKING));
+    assert!(staging.is_empty() && regions.is_empty());
+}
+
+/// The in-place conversions of a staging buffer's regions and the device jobs of the same regions: the words of each region are converted and the
+/// bytes between regions (the slot padding) are not; a conversion that is not word mapped is not touched; the jobs are one a region over its words.
+#[test]
+fn covdbz4_region_conversions_and_their_device_jobs() {
+    use crate::gpu::native_frame::gpuword::Mode;
+    let regions = [
+        Region { mip: 0, layer: 0, buffer_offset: 16, width: 3, height: 2, depth: 1 },
+        Region { mip: 1, layer: 0, buffer_offset: 64, width: 1, height: 1, depth: 2 },
+    ];
+    let mut staging = vec![0xEEu8; 96];
+    let words: [u32; 8] = [0, 1, 0x00FF_FFFF, 0x0080_0000, 0xAB12_3456, 7, 0x0012_3456, 0x00FF_0000];
+    for (i, w) in words[..6].iter().enumerate() {
+        staging[16 + i * 4..20 + i * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    for (i, w) in words[6..].iter().enumerate() {
+        staging[64 + i * 4..68 + i * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let before = staging.clone();
+    assert!(depth_formats::convert_regions(DepthConv::Unorm24InF32, Way::ToHeld, &mut staging, &regions));
+    assert_eq!(&staging[..16], &before[..16]);
+    assert_eq!(&staging[40..64], &before[40..64]);
+    assert_eq!(&staging[72..], &before[72..]);
+    for (i, w) in words.iter().enumerate() {
+        let at = if i < 6 { 16 + i * 4 } else { 64 + (i - 6) * 4 };
+        assert_eq!(f32::from_le_bytes(staging[at..at + 4].try_into().unwrap()), unorm_to_f32(*w, 24), "word {i}");
+    }
+    assert!(depth_formats::convert_regions(DepthConv::Unorm24InF32, Way::ToGuest, &mut staging, &regions));
+    let back = |at: usize| u32::from_le_bytes(before[at..at + 4].try_into().unwrap()) & 0x00FF_FFFF;
+    for i in 0..6 {
+        assert_eq!(u32::from_le_bytes(staging[16 + i * 4..20 + i * 4].try_into().unwrap()), back(16 + i * 4));
+    }
+    // Not word mapped: untouched; the 16-bit guest is not served, an exact or stencil-only image has nothing to convert.
+    let mut same = before.clone();
+    for (conv, served) in [(DepthConv::Exact, true), (DepthConv::StencilInCombined, true), (DepthConv::Unorm16InF32, false)] {
+        assert_eq!(depth_formats::convert_regions(conv, Way::ToHeld, &mut same, &regions), served, "{conv:?}");
+        assert_eq!(same, before);
+        assert!(depth_formats::word_jobs(conv, Way::ToHeld, 0x1000, &regions).is_empty());
+    }
+    // A region past the end is not converted.
+    assert!(!depth_formats::convert_regions(DepthConv::Unorm24InF32, Way::ToHeld, &mut staging[..70], &regions));
+    let jobs = depth_formats::word_jobs(DepthConv::Unorm24InF32, Way::ToGuest, 0x1_0000_1000, &regions);
+    assert_eq!(jobs.len(), 2);
+    assert_eq!((jobs[0].src, jobs[0].dst, jobs[0].count, jobs[0].mode), (0x1_0000_1010, 0x1_0000_1010, 6, Mode::F32ToD24));
+    assert_eq!((jobs[1].src, jobs[1].dst, jobs[1].count), (0x1_0000_1040, 0x1_0000_1040, 2));
+    let up = depth_formats::word_jobs(DepthConv::Unorm24InF32, Way::ToHeld, 0, &regions);
+    assert!(up.iter().all(|j| j.mode == Mode::D24ToF32));
+    // The stops: a 16-bit guest held as a float always; the kernel only where the words are on the device.
+    assert_eq!(depth_formats::transfer_refusal(DepthConv::Unorm16InF32, false), Some(IMAGE_REFILL_DEPTH_PACKING));
+    assert_eq!(depth_formats::transfer_refusal(DepthConv::Unorm24InF32, false), None);
+    assert_eq!(depth_formats::transfer_refusal(DepthConv::Exact, true), None);
+    assert_eq!(depth_formats::transfer_refusal(DepthConv::StencilInCombined, true), None);
+}

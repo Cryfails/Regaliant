@@ -406,7 +406,7 @@ pub(crate) fn run_shipping_route(c: &'static gvk::Ctx, input: &RouteIn<'_>) -> R
     state.scissor = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: WIDTH, height: HEIGHT } };
     let mut result: Result<(), &'static str> = Ok(());
     let mut log = Vec::new();
-    submit(c, |cb| {
+    unsafe { submit(c, |cb| {
         target.clear(c, cb);
         let (mut rendering, mut ring_read) = (false, false);
         for (index, (first, patches)) in chunks.iter().copied().enumerate() {
@@ -449,7 +449,7 @@ pub(crate) fn run_shipping_route(c: &'static gvk::Ctx, input: &RouteIn<'_>) -> R
             unsafe { c.device.cmd_end_rendering(cb) };
         }
         target.copy_out(c, cb);
-    });
+    }) };
     unsafe {
         c.device.destroy_pipeline_layout(layout, None);
         direct.destroy_form(tes);

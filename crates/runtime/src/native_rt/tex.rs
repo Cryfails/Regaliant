@@ -163,6 +163,11 @@ pub fn note_not_filled() {
     add(NOT_FILLED, 1);
 }
 
+/// First fills, changed parts applied and GPU-zeroed images so far (`DS_NATIVE_FLIP_EVENTS`).
+pub fn event_counts() -> [u64; 3] {
+    [STATS[FILLS].load(Ordering::Relaxed), STATS[APPLIED].load(Ordering::Relaxed), STATS[GPU_ZEROED].load(Ordering::Relaxed)]
+}
+
 /// The counts, for the windows' reports.
 pub fn line() -> String {
     let s: Vec<u64> = STATS.iter().map(|a| a.load(Ordering::Relaxed)).collect();

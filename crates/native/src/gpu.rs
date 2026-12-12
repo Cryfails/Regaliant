@@ -541,6 +541,27 @@ pub struct Mirror {
     block_bufs: Vec<vk::Buffer>,
     /// The written-bit map bound beside the mirror's pages (`MarksMap`), when it is sparse.
     pub marks: Option<MarksMap>,
+    /// Pages `claim` bound since the last `take_zero_fills`, to be filled before any use
+    /// (`mirror_fill`).
+    zero: Vec<u64>,
+}
+
+/// The dword a mirror page newly bound by `Mirror::claim` is filled with before any use
+/// (`Mirror::take_zero_fills`, the binding submission's first command buffer): zero, as fresh
+/// device memory reads, which is what a page no take copies in is taken to hold (the claims past
+/// the takes' ranges, `exec::GLOBAL_CLAIM_CAP`). The slot may hold another page's bytes, given
+/// back before it (`unclaim`, the trim under memory pressure every 30 flips): work that read
+/// such a page where no take had copied it read another page's words (the one-frame faults at
+/// effects and a guest pointer overwritten by command words, NATIVE-FINDINGS.md 2026-12-12).
+/// `DS_NATIVE_MIRROR_FILL=off`: no fill (as before); `=<hex>`: that dword (diagnosis: the reads
+/// of pages no take copied show).
+pub fn mirror_fill() -> Option<u32> {
+    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DS_NATIVE_MIRROR_FILL").ok().as_deref().map(str::trim) {
+        None | Some("") => Some(0),
+        Some("off") => None,
+        Some(v) => Some(u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0)),
+    })
 }
 
 /// Device memory a mirror takes at once for its pages.
@@ -877,6 +898,9 @@ impl Mirror {
             self.live[bi as usize] += 1;
             self.bound[w] |= 1 << b;
             self.pages += 1;
+            if mirror_fill().is_some() {
+                self.zero.push(p);
+            }
             if let Some(m) = self.marks.as_mut() {
                 m.cover_guest(gpu, self.base + p * self.page, self.page)?;
             }
@@ -1106,6 +1130,32 @@ impl Mirror {
         self.pending.len() + self.marks.as_ref().map_or(0, |m| m.pending.len())
     }
 
+    /// The pages `claim` bound since the last call and still bound, as runs (offset in the
+    /// buffer, bytes): to be filled (`mirror_fill`) in the submission that takes their bind, before
+    /// its work (one lane: with `DS_NATIVE_LANES=1` the other lane's work waits for the bind, not
+    /// for the fill).
+    pub fn take_zero_fills(&mut self) -> Vec<(u64, u64)> {
+        let mut v = std::mem::take(&mut self.zero);
+        v.sort_unstable();
+        v.dedup();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for p in v {
+            if self.bound.get((p / 64) as usize).is_none_or(|w| w >> (p % 64) & 1 == 0) {
+                continue;
+            }
+            let o = p * self.page;
+            let n = self.page.min(self.size.saturating_sub(o)) & !3;
+            if n == 0 {
+                continue;
+            }
+            match out.last_mut() {
+                Some(r) if r.0 + r.1 == o && r.1 % self.page == 0 => r.1 += n,
+                _ => out.push((o, n)),
+            }
+        }
+        out
+    }
+
     /// The claimed pages' binds (and the released pages' unbinds) not done yet, and the
     /// written-bit map's (its buffer and binds), taken for a bind done elsewhere (the executor's
     /// submission thread, `exec::Submitter`); None when none.
@@ -1157,11 +1207,21 @@ impl Mirror {
     /// claimed and bound first).
     pub fn upload(&mut self, gpu: &Gpu, guest: u64, bytes: &[u8]) -> Result<(), String> {
         self.claim(gpu, guest, bytes.len() as u64)?;
+        let fills = self.take_zero_fills();
         self.bind(gpu)?;
         let staging = gpu.buffer(bytes.len() as u64, true)?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr, bytes.len()) };
         let (dst, at) = (self.buffer, guest - self.base);
-        let r = gpu.run(|d, cb| unsafe { d.cmd_copy_buffer(cb, staging.buffer, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: at, size: bytes.len() as u64 }]) });
+        let value = mirror_fill().unwrap_or(0);
+        let r = gpu.run(|d, cb| unsafe {
+            for &(o, n) in &fills {
+                d.cmd_fill_buffer(cb, dst, o, n, value);
+            }
+            if !fills.is_empty() {
+                let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+                d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+            }
+            d.cmd_copy_buffer(cb, staging.buffer, dst, &[vk::BufferCopy { src_offset: 0, dst_offset: at, size: bytes.len() as u64 }]) });
         gpu.free_buffer(staging);
         r
     }
@@ -3193,7 +3253,7 @@ impl Gpu {
         SPARSE_SYS[0].store(sys_type.unwrap_or(u32::MAX), std::sync::atomic::Ordering::Relaxed);
         let address = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         let pages = size.div_ceil(req.alignment);
-        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None })
+        Ok(Mirror { buffer, address, base, size, page: req.alignment, mem_type, sys_type, blocks: Vec::new(), next: MIRROR_BLOCK, bound: vec![0; pages.div_ceil(64) as usize], pending: Vec::new(), pages: 0, slot: std::collections::HashMap::new(), live: Vec::new(), free_by: Vec::new(), fill: None, block_bufs: Vec::new(), marks: None, zero: Vec::new() })
     }
 
     /// The written-bit map of `size` bytes made sparse (`MarksMap`), its bytes from `dense_from`

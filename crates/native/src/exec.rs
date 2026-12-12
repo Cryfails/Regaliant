@@ -1429,6 +1429,8 @@ pub struct Stats {
     pub wb_stuck: u64,
     /// The sparse written-bit map's bytes zeroed as its pages were bound (`marks_fill_cb`).
     pub marks_zeroed: u64,
+    /// The mirror's bytes filled as its pages were bound (`mirror_fill_cb`, `gpu::mirror_fill`).
+    pub mirror_zeroed: u64,
     /// Exact write-backs: gathers recorded (`wb_gather`).
     pub wb_gathers: u64,
     /// `AB_SLOW_GPU`'s fills recorded.
@@ -4226,6 +4228,18 @@ impl Exec {
                 own.push(c);
             }
         }
+        // (The mirror's pages bound since the last submission filled first too, zero as fresh
+        // memory reads, in the submission that takes their bind (below) and waits for it: a slot
+        // another page gave back held that page's bytes, read where no take copied a page in,
+        // `gpu::mirror_fill`.)
+        if let Some(value) = crate::gpu::mirror_fill() {
+            let f = self.mirror.take_zero_fills();
+            if !f.is_empty() {
+                let c = self.mirror_fill_cb(&f, value)?;
+                all.insert(0, SubCb::Cb(c));
+                own.push(c);
+            }
+        }
         // (The claimed pages' bind signals its own timeline (`bind_timeline`); the work waits for
         // it on the GPU, the thread does not: a waited bind drained the GPU, ~16 ms each in
         // gameplay. On the executor's timeline the bind, unordered against the command buffers
@@ -4533,6 +4547,28 @@ impl Exec {
         }
         vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
         self.stats.marks_zeroed += fills.iter().map(|f| f.1).sum::<u64>();
+        Ok(cb)
+    }
+
+    /// The mirror's pages just bound filled with `value` (`gpu::mirror_fill`), one barrier after
+    /// them for every later use.
+    fn mirror_fill_cb(&mut self, fills: &[(u64, u64)], value: u32) -> Result<vk::CommandBuffer, String> {
+        let m = self.mirror.buffer;
+        let cb = match self.free.pop() {
+            Some(c) => c,
+            None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
+        };
+        let d = &self.gpu.device;
+        vkr(unsafe { d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+        let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+        unsafe {
+            for &(o, n) in fills {
+                d.cmd_fill_buffer(cb, m, o, n, value);
+            }
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
+        }
+        vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
+        self.stats.mirror_zeroed += fills.iter().map(|f| f.1).sum::<u64>();
         Ok(cb)
     }
 

@@ -1306,6 +1306,47 @@ fn vram_target_pct() -> u64 {
     pressure_vram_pct().saturating_sub(5)
 }
 const PRESSURE_MEMORY_MIB: u64 = 4096;
+/// `DS_NATIVE_MIRROR_PACE=<every>/<keep>` (diagnosis): the mirror's trim every that many flips,
+/// giving back blocks the walk has not touched for `keep` flips, whatever the memory says (a fast
+/// pace makes the give-backs' races with the walk's reads frequent, for their A/Bs).
+fn mirror_pace() -> Option<(u64, u64)> {
+    static P: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *P.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_MIRROR_PACE").ok()?;
+        let (a, b) = v.split_once(['/', ','])?;
+        let (e, k) = (a.trim().parse::<u64>().ok()?.max(1), b.trim().parse::<u64>().ok()?.max(4));
+        crate::info!("native exec: DS_NATIVE_MIRROR_PACE: the mirror's trim every {e} flips, blocks untouched for {k} given back");
+        Some((e, k))
+    })
+}
+
+/// `DS_NATIVE_FLIP_EVENTS=1` (diagnosis): at each of the executor's flips a line of what changed
+/// since the last (`Run::flip_events`): the mirror's pages bound again by how long after their
+/// give-back, pages unbound, the textures' first fills and changes applied, uses of general
+/// forms, takes over the GPU's writes: a one-frame fault's flip set against its neighbours.
+fn flip_events_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_FLIP_EVENTS").ok().as_deref() == Some("1"))
+}
+
+/// `native set press 0|1|2` (diagnosis): the memory pressure held off (0) or on (1) whatever the
+/// PC's memory says, or as it says (2, the default): its changes' give-back rounds at chosen times.
+pub static AB_PRESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// `DS_NATIVE_TRIM_LOG=1` (diagnosis): every give-back of the mirror's pages (`Op::MirrorRelease`)
+/// and of imports logged with the executor's flip.
+fn trim_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TRIM_LOG").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_PRESSURE_MIB=<MiB>` (diagnosis): the PC's memory short for us under this much
+/// available instead of `PRESSURE_MEMORY_MIB` (a large value holds the pressure on for a run: the
+/// mirror's trims and the imports' give-backs at their pressed pace, for A/Bs of them).
+fn pressure_memory_mib() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_PRESSURE_MIB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(PRESSURE_MEMORY_MIB))
+}
 /// The PC's memory short for this process (the memory thread's): under `PRESSURE_MEMORY_MIB`
 /// available, or this process's working set within 512 MiB of the cap it is held to (Windows
 /// then takes its least recently used pages out). The imports' locked pages are given back
@@ -2123,6 +2164,7 @@ pub fn set_switch(name: &str, value: u8) -> Result<(), String> {
         "fgkind" => &super::framegen::AB_FG_KIND,
         "upfail" => &super::upscale::AB_UP_FAIL,
         "upbias" => &super::upscale::AB_UP_BIAS,
+        "press" => &AB_PRESS,
         _ => return Err(format!("no switch {name} (fsr, fsrjit, fsrphase, fsrexpo, fsrmask, maskdump, updump, mvclean, poke, pokeat, pokesize, fg, fgdiag, fgshow, fgkind, upfail, upbias, hold, stretch, loadfilter, rereadcpu, recworker, arm, armcpu, slowexec, slowrec, slowwalk, leanwalk, takeruns, wwtax, walkcore, recslab, preslab, walkslab, skipprogs, slowgpu, skiploads, skiptakes, nolock, depthcmp, recpar, lookearly, splitflat, slowflip, slowlist)")),
     };
     v.store(value, Ordering::Relaxed);
@@ -3604,14 +3646,14 @@ fn take_dedupe() -> bool {
 /// heavy flip, 11% of the executor's thread in the system call (run -224612).
 static LOOK_CLOCK: AtomicU64 = AtomicU64::new(0);
 
-/// `DS_NATIVE_IMPORT_IDLE_EVERY=<every>,<keep>`, diagnosis: the imports' give-back rounds every
-/// `every` flips, of those unused for `keep`, under pressure or not (a churn of imports to bare what
-/// still uses one after its give-back, with `DS_NATIVE_GRAVE_FLIPS`).
+/// `DS_NATIVE_IMPORT_IDLE_EVERY=<every>/<keep>` (or a comma), diagnosis: the imports' give-back
+/// rounds every `every` flips, of those unused for `keep`, under pressure or not (a churn of imports
+/// to bare what still uses one after its give-back, with `DS_NATIVE_GRAVE_FLIPS`).
 fn import_idle_override() -> Option<(u64, u64)> {
     static V: OnceLock<Option<(u64, u64)>> = OnceLock::new();
     *V.get_or_init(|| {
         let v = std::env::var("DS_NATIVE_IMPORT_IDLE_EVERY").ok()?;
-        let (a, b) = v.split_once(',')?;
+        let (a, b) = v.split_once(['/', ','])?;
         Some((a.trim().parse::<u64>().ok()?.max(1), b.trim().parse().ok()?))
     })
 }
@@ -10035,6 +10077,11 @@ impl Front {
                 self.rule.samples.clear();
                 self.stats.mirror_released += confirmed.len() as u64;
                 self.ops.push(Op::MirrorRelease(confirmed));
+                // (The submission's first stretch begins after the give-back, its take there. At
+                // the ops' start, before it, the take would copy a page the give-back then unbinds
+                // under the stretch's own reads. Not met in the runs that looked for it (the trim
+                // log's count, NATIVE-FINDINGS.md 2026-12-12), right by reading.)
+                self.stretch_start = self.ops.len();
             }
         }
         // (Own pages a snapshot took for a CPU write: guest memory's from here, unless the
@@ -13547,6 +13594,18 @@ struct XStats {
     /// the look, and those holding data the zero marks missed.
     zero_audit: [u64; 3],
     take_untold: u64,
+    /// `DS_NATIVE_TRIM_LOG=1`: the takes' copies over pages the GPU wrote since the last gather.
+    take_over_gpu: u64,
+    /// `DS_NATIVE_TRIM_LOG=1`: pages a give-back unbound that its submission's take had listed
+    /// before it (the stretch's reads after it read zeros: the old order), and pages a take listed
+    /// after a give-back in its submission (copied in again: the fixed order).
+    trim_under: u64,
+    trim_after: u64,
+    /// The submissions ended so far (`Op::End`), the last take's page ranges and its submission,
+    /// and the blocks given back in the submission under way (`DS_NATIVE_TRIM_LOG=1`).
+    subs_ended: u64,
+    trim_take: (u64, Vec<(u64, u64)>),
+    trim_gone: (u64, Vec<u64>),
     snap_wait: Duration,
     /// Snapshots not taken within `SNAP_WAIT` at their marks, and those the executor copied
     /// itself at its mark (the watcher had not begun them).
@@ -15600,7 +15659,7 @@ impl Run {
                     let nv = nv.iter().take(6).map(|&(k, c)| format!("{} {}", names.get(&(k as u8)).cloned().unwrap_or_else(|| if k == 0 { "none".to_string() } else { format!("owner {k}") }), m(c))).collect::<Vec<_>>().join(", ");
                     format!("{}, {}, {}, {}, {}, {} (by owner: {nv})", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
                 };
-                { let lx = self.k.sync(); crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB)", (lx.ex.mirror.pages * lx.ex.mirror.page) >> 20, lx.ex.mirror.held_bytes() >> 20, lx.ex.mirror.holes() >> 20, self.lsnap.mirror_proposed, MIRROR_UNBOUND.load(Ordering::Relaxed), self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, lx.ex.stats.mirror_moved_pages, lx.ex.stats.mirror_blocks_freed, lx.ex.stats.binds_after_work, lx.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), lx.ex.stats.marks_zeroed >> 20); }
+                { let lx = self.k.sync(); crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB); the mirror's pages filled as bound {} MiB", (lx.ex.mirror.pages * lx.ex.mirror.page) >> 20, lx.ex.mirror.held_bytes() >> 20, lx.ex.mirror.holes() >> 20, self.lsnap.mirror_proposed, MIRROR_UNBOUND.load(Ordering::Relaxed), self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, lx.ex.stats.mirror_moved_pages, lx.ex.stats.mirror_blocks_freed, lx.ex.stats.binds_after_work, lx.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), lx.ex.stats.marks_zeroed >> 20, lx.ex.stats.mirror_zeroed >> 20); }
                 { let sw: Vec<u64> = ::native::exec::SAT_WAITS.iter().map(|a| a.load(Ordering::Relaxed)).collect(); crate::info!("native exec: the submissions' waits so far at flip {}: {} left out as passed, {} taken on the host ({:.1} ms, the longest {:.2} ms), {} kept for the GPU (`native set satwaits`)", self.flips, sw[0], sw[1], sw[3] as f64 / 1e6, sw[4] as f64 / 1e6, sw[2]); }
                 { let rc: Vec<u64> = ::native::gpu::RECLAIMS.iter().map(|a| a.load(Ordering::Relaxed)).collect(); let sites: Vec<String> = { let mut v: Vec<(u32, u64)> = ::native::gpu::RECLAIM_SITES.lock().ok().and_then(|g| g.as_ref().map(|m| m.iter().map(|(a, b)| (*a, *b)).collect())).unwrap_or_default(); v.sort_by(|a, b| b.1.cmp(&a.1)); v.iter().take(8).map(|(l, n)| format!("line {l} {n}")).collect() }; crate::info!("native exec: the mirror's pages bound so far at flip {}: {} given back before (since under 0.25 s {}, 1 s {}, 4 s {}, 30 s {}, longer {}; by the claim's line: {}), {} never given back", self.flips, rc[..5].iter().sum::<u64>(), rc[0], rc[1], rc[2], rc[3], rc[4], sites.join(", "), rc[5]); }
             }
@@ -15787,7 +15846,7 @@ impl Run {
                         if let Some(im) = self.imports.as_mut() {
                             let b = im.release(&starts, v, flips);
                             self.stats.import_idle_rounds += 1;
-                            if self.stats.import_idle_rounds <= 3 || self.stats.import_idle_rounds % 20 == 0 {
+                            if self.stats.import_idle_rounds <= 3 || self.stats.import_idle_rounds % 20 == 0 || trim_log() {
                                 crate::info!("native exec: alone mode: {} imports nothing used for {keep} flips given back at flip {flips} ({} MiB; {} so far, {} MiB; {} live now, {} MiB)", starts.len(), b >> 20, im.idle_released, im.idle_bytes >> 20, im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20);
                             }
                         }
@@ -16209,6 +16268,20 @@ impl Run {
                 self.stats.take_by_owner.entry((crate::engine::owner(p << 12), b)).or_insert([0; 7])[2] += 1;
             }
         }
+        // (`DS_NATIVE_TRIM_LOG=1`: a copy over a page the GPU wrote since the last gather, which
+        // puts guest memory's older bytes over the GPU's: logged, the first 400.)
+        if trim_log() {
+            for &p in &pages {
+                if self.gpu_dirty.overlaps(p, p + 1) || self.dma_dirty.overlaps(p, p + 1) || self.dirty_gather.overlaps(p, p + 1) {
+                    let i = (p - base) as usize;
+                    let known = self.known[i / 64] & (1 << (i % 64)) != 0;
+                    self.stats.take_over_gpu += 1;
+                    if self.stats.take_over_gpu <= 400 {
+                        crate::info!("native exec: trim log: a take copies over the GPU's writes not yet gathered: page {:#x} at flip {} (copied before {known}, written by the CPU {}, the GPU {}, a DMA {}, gathered set {})", p << 12, self.flips, wdirty_bit(p), self.gpu_dirty.overlaps(p, p + 1), self.dma_dirty.overlaps(p, p + 1), self.dirty_gather.overlaps(p, p + 1));
+                    }
+                }
+            }
+        }
         let c = LOOK_CLOCK.load(Ordering::SeqCst);
         // (Their written marks cleared a word at a time: a look on the look thread marking one of
         // them again meanwhile is fine, the copies read the page later, on the GPU or below.)
@@ -16485,6 +16558,72 @@ impl Run {
         }
         v.sort_unstable_by_key(|e| e.0);
         v
+    }
+
+    /// `DS_NATIVE_TRIM_LOG=1`, a take: its ranges kept for a give-back after it in the same
+    /// submission, and its pages in blocks given back before it in its submission counted.
+    fn trim_take_note(&mut self, ranges: &[(u64, u64)]) {
+        let sub = self.stats.subs_ended;
+        let per = 1u64 << (TOUCH_SHIFT - 12);
+        if self.stats.trim_gone.0 == sub && !self.stats.trim_gone.1.is_empty() {
+            let n: u64 = ranges.iter().map(|&(a, b)| (a..b).filter(|&p| p >= SPAN_BASE >> 12 && self.stats.trim_gone.1.binary_search(&((p - (SPAN_BASE >> 12)) / per)).is_ok()).count() as u64).sum();
+            if n > 0 {
+                self.stats.trim_after += n;
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+                    crate::info!("native exec: trim log: a take at flip {} lists {n} pages of the blocks given back before it in its submission (copied in again)", self.flips);
+                }
+            }
+        }
+        self.stats.trim_take = (sub, ranges.to_vec());
+    }
+
+    /// `DS_NATIVE_TRIM_LOG=1`, a give-back: its pages its submission's take listed before it (the
+    /// stretch's reads after it found them unbound), counted and logged.
+    fn trim_gone_note(&mut self, gs: &[u64], per: u64) {
+        let sub = self.stats.subs_ended;
+        let mut sorted = gs.to_vec();
+        sorted.sort_unstable();
+        if self.stats.trim_take.0 == sub {
+            let mut n = 0u64;
+            let mut first = 0u64;
+            for &(a, b) in &self.stats.trim_take.1 {
+                for p in a..b {
+                    if p >= SPAN_BASE >> 12 && sorted.binary_search(&((p - (SPAN_BASE >> 12)) / per)).is_ok() {
+                        if n == 0 {
+                            first = p << 12;
+                        }
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                self.stats.trim_under += n;
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 400 {
+                    crate::info!("native exec: trim log: the give-back at flip {} unbinds {n} pages its submission's take listed before it (the first {first:#x}): its stretch reads them unbound", self.flips);
+                }
+            }
+        }
+        if self.stats.trim_gone.0 == sub {
+            self.stats.trim_gone.1.extend_from_slice(&sorted);
+            self.stats.trim_gone.1.sort_unstable();
+        } else {
+            self.stats.trim_gone = (sub, sorted);
+        }
+    }
+
+    /// `DS_NATIVE_FLIP_EVENTS=1`: this flip's line (`flip_events_on`).
+    fn flip_events(&mut self) {
+        static LAST: parking_lot::Mutex<[u64; 16]> = parking_lot::Mutex::new([0; 16]);
+        let rc: Vec<u64> = ::native::gpu::RECLAIMS.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        let tx = super::tex::event_counts();
+        let now = [rc[0], rc[1], rc[2], rc[3], rc[4], rc[5], MIRROR_UNBOUND.load(Ordering::Relaxed), tx[0], tx[1], tx[2], self.lsnap.general_uses, self.lsnap.general_uses_gfx, self.stats.take_over_gpu, self.stats.mirror_kept_gpu, self.stats.trim_under, self.stats.trim_after];
+        let mut g = LAST.lock();
+        let d: Vec<u64> = now.iter().zip(g.iter()).map(|(a, b)| a.saturating_sub(*b)).collect();
+        *g = now;
+        drop(g);
+        crate::info!("native exec: flip events {}: bound again {}/{}/{}/{}/{} (under 0.25, 1, 4, 30 s after their give-back, later), new {}, unbound {}; textures: first fills {}, changes applied {}, zeroed for the GPU {}; general forms: dispatches {}, draws {}; takes over the GPU's writes {}; kept for the GPU {}; given back under their stretch's reads {}, copied in again after a give-back {}", self.flips, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]);
     }
 
     /// `DS_NATIVE_ALONE_CHANNEL_WATCH`: the watched images' channels (see `channel_watch`).
@@ -18057,7 +18196,12 @@ impl Run {
         let up0 = up_desc.map(|_| self.up_counts());
         let is_draw = matches!(o, Op::Draw(_));
         let r = match o {
-            Op::Take(ranges, at) => self.take_op(ranges, at),
+            Op::Take(ranges, at) => {
+                if trim_log() {
+                    self.trim_take_note(&ranges);
+                }
+                self.take_op(ranges, at)
+            }
             Op::Upload(mut v) => {
                 // (Lanes: these windows written into the mirror on this lane, noted by the lister
                 // once the upload's copies are recorded, `win_copy`.)
@@ -18471,6 +18615,10 @@ impl Run {
                         }
                     }
                 }
+                if trim_log() {
+                    crate::info!("native exec: trim log: {} of the mirror's blocks given back at flip {} (the first {:#x})", gs.len(), self.flips, gs.first().map_or(0, |&g| SPAN_BASE + (g * per << 12)));
+                    self.trim_gone_note(&gs, per);
+                }
                 self.k.go(move |l| {
                     let n = l.ex.mirror_release(&gs);
                     MIRROR_UNBOUND.fetch_add(n, Ordering::Relaxed);
@@ -18488,6 +18636,9 @@ impl Run {
                 super::framegen::on_flip(self.flips);
                 // (The lister's counters for the reports, as it left them: NATIVE-DESIGN.md 10.)
                 self.lsnap = self.k.sync().stats.clone();
+                if flip_events_on() {
+                    self.flip_events();
+                }
                 note_flip_counts(self.flips, self.lsnap.draws, self.lsnap.dispatches);
                 if AB_SLOW_FLIP.load(Ordering::Relaxed) == 1 {
                     static US: OnceLock<u64> = OnceLock::new();
@@ -19056,7 +19207,7 @@ impl Run {
                     // peaked at 2.75-2.88 GB a walk on an 8 GB card's budget, at 30 at 2.56, the
                     // copies into the mirror within the walks' spread: NATIVE-FINDINGS.md.)
                     if mirror_trim_on() {
-                        let (every_m, keep_m) = if MEM_PRESSURE.load(Ordering::Relaxed) { (30, 30) } else { (300, 1800) };
+                        let (every_m, keep_m) = mirror_pace().unwrap_or(if MEM_PRESSURE.load(Ordering::Relaxed) { (30, 30) } else { (300, 1800) });
                         if self.flips >= self.stats.last_mirror_trim + every_m {
                             self.stats.last_mirror_trim = self.flips;
                             let tm = Instant::now();
@@ -19320,6 +19471,7 @@ impl Run {
             }
             Op::End => {
                 self.stats.subs_in_frame += 1;
+                self.stats.subs_ended += 1;
                 if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
                     let queued: usize = self.queues.values().map(|v| v.len()).sum();
                     // (The order side's time by kind of op since the last submission's end, its
@@ -24239,7 +24391,10 @@ fn run(rx: Receiver<Msg>) {
                 let line = if was_hot { vram_target_pct() } else { pressure_vram_pct() };
                 let holes = EXEC_SLAB_FREE.load(Ordering::Relaxed);
                 let vram_hot = hard || budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * line);
-                let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
+                // (`native set press 0|1`, diagnosis: the PC's memory pressure held off or on
+                // whatever memory says; 2, the default, as memory says.)
+                let forced = AB_PRESS.load(Ordering::Relaxed);
+                let hot = if forced < 2 { forced == 1 } else { vram_hot || phys < pressure_memory_mib() };
                 VRAM_PRESSURE_HARD.store(hard, Ordering::Relaxed);
                 VRAM_EXCESS.store(budget.map_or(0, |(u, b)| u.saturating_sub(holes).saturating_sub(b / 100 * vram_target_pct())), Ordering::Relaxed);
                 VRAM_LOOK.fetch_add(1, Ordering::Relaxed);
@@ -24248,7 +24403,7 @@ fn run(rx: Receiver<Msg>) {
                 // the cap it is held to.)
                 let cap = WS_CAP[0].load(Ordering::Relaxed);
                 let res = if cap > 0 { process_mib().1 } else { 0 };
-                let phys_hot = phys < PRESSURE_MEMORY_MIB || (cap > 0 && res + 512 >= cap);
+                let phys_hot = if forced < 2 { forced == 1 } else { phys < pressure_memory_mib() || (cap > 0 && res + 512 >= cap) };
                 if phys_hot != PHYS_PRESSURE.swap(phys_hot, Ordering::Relaxed) {
                     let n = PHYS_PRESSURE_CHANGES.fetch_add(1, Ordering::Relaxed);
                     if n < 12 || n % 100 == 0 {

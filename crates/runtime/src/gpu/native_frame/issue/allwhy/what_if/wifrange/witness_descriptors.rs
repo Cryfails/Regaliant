@@ -105,7 +105,8 @@ fn image_checks(watch: impl Watch) {
     let mut no_base = offered;
     no_base[0] = 0;
     let mut bad_bits = offered;
-    bad_bits[7] = 1;
+    // (w6 bit 12 is listed by no source: with COMPRESSION_EN clear the DCC fields of w6 bits 31:15 and w7 are not refused, covdesc R8.)
+    bad_bits[6] = 1 << 12;
     let mut bad_pitch = offered;
     // 65 RGBA8 texels are greater than width but do not give a 256-byte row.
     bad_pitch[4] = 64;

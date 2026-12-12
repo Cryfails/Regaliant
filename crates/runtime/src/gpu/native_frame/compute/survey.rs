@@ -742,7 +742,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             match res.kind {
                 ResKind::Buffer | ResKind::Global => {
                     let (base, size) = if res.kind == ResKind::Buffer {
-                        let v = Vsharp::decode(&w);
+                        let v = if res.scalar { Vsharp::decode(&w) } else { Vsharp::decode_bound(&w) };
                         if let Some(slot) = slot {
                             let same = buffer_spec(res.formatted, &v) == slot.spec;
                             if descriptor_known {
@@ -1137,7 +1137,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             match res.kind {
                 ResKind::Buffer | ResKind::Global => {
                     let (base, size, binding_proved) = if res.kind == ResKind::Buffer {
-                        let v = Vsharp::decode(&w);
+                        let v = if res.scalar { Vsharp::decode(&w) } else { Vsharp::decode_bound(&w) };
                         let mut binding_proved = false;
                         if let Some(slot) = slot {
                             let spec_matches = super::super::issue::allwhy::what_if::wifrange::evaluate_range!(

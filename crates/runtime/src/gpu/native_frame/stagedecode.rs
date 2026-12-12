@@ -3379,7 +3379,9 @@ impl<C: Census> NativeStages<C> {
                 }
                 match res.kind {
                     ResKind::Buffer => {
-                        let v = Vsharp::decode(&w);
+                        // (A V# of FORMAT 0 is an unbound resource for the vector memory accesses: no records, `Vsharp::decode_bound`; a scalar
+                        // read does not read the format.)
+                        let v = if res.scalar { Vsharp::decode(&w) } else { Vsharp::decode_bound(&w) };
                         // A V# whose TYPE is not 0 (RDNA2 ISA 8.1.8, Table 37 "Value == 0 for buffer") or that has a bit set no source lists (word 3 bits 20:19
                         // and 25) is refused by name for every buffer a stage reads, typed or not, in a draw and in a dispatch (`fmtbuf::v_sharp_fields`; the
                         // device resolver kernel refuses the same two in a V# a shader wrote). Cost: one shift and one mask test per V# at stage preparation.

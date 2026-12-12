@@ -5110,6 +5110,15 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             k.if_(r_unl, |k| k.set_fail_first(CODE_DESC_GPU_WORDS_UNMAPPED))?;
             let refused = k.or(r_tid, r_sw)?;
             k.if_(refused, |k| k.set_fail_first(CODE_DESC_GPU_REFUSED))?;
+            // FORMAT 0 (INVALID) is an unbound resource for the vector memory accesses (RDNA2 ISA 8.1.4, under Table 31: "that format has specific
+            // meaning (unbound resource), and for that case the data format is not replaced by the instruction's implied data format"; 8.1.8:
+            // "A resource set to all zeros acts as an unbound texture or buffer"): it holds no records, so every access is out of range (reads 0,
+            // writes dropped) whatever spec the stored program was made for. NUM_RECORDS reads as 0 below, and the spec test is skipped. A scalar
+            // read does not read the format. (`resolve::buffer_record` is the same rule on the CPU, `Vsharp::decode_bound`.)
+            let fmt_zero = k.eq(fmt, z)?;
+            let vector_read = k.eq(scalar_flag, z)?;
+            let unbound = k.and(fmt_zero, vector_read)?;
+            let w2 = k.b.select(k.u32t, None, unbound, z, w2)?;
             // The spec the stored program was made for (the raw form is (0, 0)).
             let formatted = k.mask(flags, 1)?;
             let formatted = k.ne(formatted, z)?;
@@ -5121,6 +5130,8 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let d1 = k.ne(got_fmt, exp_fmt)?;
             let d2 = k.ne(got_sel, exp_sel)?;
             let differs = k.or(d1, d2)?;
+            let bound = k.b.logical_not(k.bool_, None, unbound)?;
+            let differs = k.and(differs, bound)?;
             k.if_(differs, |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS))?;
             // A SEL_1 component reads 1 out of range (ISA Table 35 note 1); the translator's out-of-range read is 0: refused. The
             // resource's destination select is read only by BUFFER_LOAD_FORMAT_* and BUFFER_STORE_FORMAT_*; every other buffer

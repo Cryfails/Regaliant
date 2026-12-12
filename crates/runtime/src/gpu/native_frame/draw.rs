@@ -6589,7 +6589,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
                 match s.kind {
                     rdna::analysis::ResKind::Buffer => {
-                        let v = crate::gpu::desc::Vsharp::decode(&w);
+                        // (A store through an unbound V#, FORMAT 0, is dropped: no records, `Vsharp::decode_bound`.)
+                        let v = crate::gpu::desc::Vsharp::decode_bound(&w);
                         let len = if super::fmtbuf::swizzled(&v) || v.unmapped_field().is_some() {
                             None
                         } else {

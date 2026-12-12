@@ -5664,7 +5664,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 ResKind::Buffer | ResKind::Global => {
                     let mut vsharp = None;
                     let (base, size, stride, limit) = if res.kind == ResKind::Buffer {
-                        let v = Vsharp::decode(&w);
+                        // (FORMAT 0 is an unbound resource for the vector accesses: `Vsharp::decode_bound`.)
+                        let v = if res.scalar { Vsharp::decode(&w) } else { Vsharp::decode_bound(&w) };
                         vsharp = Some(v);
                         let spec_matches = super::issue::allwhy::what_if::wifrange::evaluate_range!(
                             watch, "compute/survey.rs::survey_resources", "binding.resource.spec",
@@ -7215,7 +7216,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
                 stores.push(match res.kind {
                     ResKind::Buffer => {
-                        let v = Vsharp::decode(&w);
+                        // (A store through an unbound V#, FORMAT 0, is dropped: no records, `Vsharp::decode_bound`.)
+                        let v = Vsharp::decode_bound(&w);
                         match buffer_range(&v, res, true, true)
                             .ok().flatten().and_then(|len| super::ranges::guest_range(v.base, len).ok())
                         {

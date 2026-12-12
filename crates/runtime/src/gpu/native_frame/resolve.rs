@@ -651,8 +651,14 @@ fn buffer_record_with(w: &[u32; 4], formatted: bool, expect: (u8, u16), runs: &[
     if (w[3] >> 23) & 1 != 0 || w[1] >> 31 != 0 {
         return Err(rc::CODE_DESC_GPU_REFUSED);
     }
+    // FORMAT 0 (INVALID) is an unbound resource for the vector memory accesses: no records (every access out of range), whatever spec the
+    // stored program was made for (RDNA2 ISA 8.1.4, under Table 31, and 8.1.8; `Vsharp::decode_bound`). A scalar read does not read the format.
+    // The kernel's own rule (`desc_resolve`): NUM_RECORDS reads as 0 and the spec test is skipped.
+    let unbound = fmt == 0 && !proof.scalar;
+    let words = if unbound { [w[0], w[1], 0, w[3]] } else { *w };
+    let w = &words;
     let got = if formatted { (fmt, dsel) } else { (0, 0) };
-    if got != expect {
+    if got != expect && !unbound {
         return Err(rc::CODE_DESC_GPU_SPEC_DIFFERS);
     }
     if formatted && (0..4).any(|j| (dsel >> (3 * j)) & 7 == 1) {
@@ -1787,10 +1793,47 @@ pub(super) mod tests {
         assert_eq!(find_run(&r, u64::MAX - 2, 8), None, "wraps");
     }
 
+    /// covdesc R1 (COVDESC-0038, 0047): a V# whose FORMAT is 0 (INVALID) is an unbound resource for the vector memory accesses (RDNA2 ISA 8.1.4, under
+    /// Table 31: "that format has specific meaning (unbound resource)"; 8.1.8: "A resource set to all zeros acts as an unbound texture or buffer"):
+    /// no records, so the record is the empty one for every select, stride and spec, a formatted program's spec is not tested, and the same words
+    /// read by a scalar load keep their range (the SMEM chapter has no format). The kernel is the same rule (`desc_resolve`).
+    #[test]
+    fn an_unbound_v_sharp_resolves_to_no_records_and_a_scalar_read_keeps_its_range() {
+        let r = runs();
+        // FORMAT 0, a range that would resolve (8 records of 16 bytes at 0x1100), and every select.
+        for oob in 0..4u32 {
+            let w = [0x1100, 16 << 16, 8, 0xFAC | oob << 28];
+            let got = buffer_record(&w, false, (0, 0), &r).unwrap();
+            assert_eq!((got.addr, got.size), (0, 0), "OOB_SELECT {oob}");
+            // A formatted program of any spec: no spec test for an unbound V# (the loads read 0).
+            for expect in [(75u8, 0xFACu16), (0, 0xFAC)] {
+                let got = buffer_record(&w, true, expect, &r).unwrap();
+                assert_eq!((got.addr, got.size), (0, 0), "OOB_SELECT {oob} spec {expect:?}");
+            }
+            // The range is not looked up: a base in no run is no refusal.
+            let gap = [0x5000, 16 << 16, 8, 0xFAC | oob << 28];
+            assert_eq!(buffer_record(&gap, false, (0, 0), &r).map(|b| b.size), Ok(0), "OOB_SELECT {oob}");
+            // A select with no byte limit needs no proof for it.
+            assert!(buffer_record(&[0x1100, 4 << 16, 3, 0xFAC | 1 << 28], false, (0, 0), &r).is_ok());
+        }
+        // Scalar read: the V# range as before.
+        let scalar = BufferProof { scalar: true, access: None };
+        assert_eq!(buffer_record_with(&[0x1100, 0, 12, 0xFAC], false, (0, 0), &r, scalar).unwrap(),
+            BufRec { addr: 0xA100, size: 12, stride: 0, limit: u32::MAX });
+        // The rest of the checks stand: TYPE, the unlisted bits, ADD_TID and SWIZZLE_ENABLE refuse an unbound V# as before.
+        let type_code = rdna::kernels::CODE_DESC_GPU_TYPE_NOT_BUFFER;
+        assert_eq!(buffer_record(&[0x1100, 0, 8, 1 << 30], false, (0, 0), &r), Err(type_code));
+        assert_eq!(buffer_record(&[0x1100, 0, 8, 1 << 23], false, (0, 0), &r), Err(rc::CODE_DESC_GPU_REFUSED));
+        // Must change nothing: FORMAT 1 with the same words keeps its range, and a spec that differs is still refused.
+        let bound = [0x1100, 16 << 16, 8, 0xFAC | 1 << 12];
+        assert_eq!(buffer_record(&bound, false, (0, 0), &r).unwrap().size, 128);
+        assert_eq!(buffer_record(&bound, true, (2, 0xFAC), &r), Err(rc::CODE_DESC_GPU_SPEC_DIFFERS));
+    }
+
     #[test]
     fn a_buffer_is_decoded_by_table_35() {
         let r = runs();
-        let v = |w1_stride: u32, nrec: u32, oob: u32, extra3: u32| [0x1100, 0x0000 | w1_stride << 16, nrec, 0xFAC | oob << 28 | extra3];
+        let v = |w1_stride: u32, nrec: u32, oob: u32, extra3: u32| [0x1100, 0x0000 | w1_stride << 16, nrec, 0xFAC | 3 << 12 | oob << 28 | extra3];
         // Structured (OOB_SELECT 0): num_records x stride.
         let b = buffer_record(&v(16, 8, 0, 0), false, (0, 0), &r).unwrap();
         assert_eq!(b, BufRec { addr: 0xA100, size: 128, stride: 16, limit: 8 });
@@ -2011,7 +2054,7 @@ pub(super) mod tests {
         // A: at +0x100 a pointer to B+0x40. B+0x40: a V# of 8 records of 16 bytes at B+0x200; B+0x80: a T#; B+0xC0: an S#;
         // B+0x100: a T# no key knows; B+0x140: a T# whose entry is out of layout. B+0x300: the data of a load.
         put(ap, 0x40, &[0x40, 2]);
-        put(bp, 0x10, &[0x200, 0x0002 | 16 << 16, 8, 0xFAC]);
+        put(bp, 0x10, &[0x200, 0x0002 | 16 << 16, 8, 0x3FAC]);
         let t = |n: u32| [n, n ^ 7, 3, 4, 5, 6, 7, 8];
         put(bp, 0x20, &t(1));
         put(bp, 0x30, &[9, 8, 7, 6]);
@@ -2060,7 +2103,7 @@ pub(super) mod tests {
         rec.submit_wait().unwrap();
         let d: Vec<u32> = (0..40).map(|i| unsafe { kp.add(i).read() }).collect();
         // The V#: the same record as the CPU arm's (bias 0, stride 16, 128 bytes, limit 8) and the address entry.
-        let cpu = buffer_record(&[0x200, 0x0002 | 16 << 16, 8, 0xFAC], false, (0, 0), &table.runs).unwrap();
+        let cpu = buffer_record(&[0x200, 0x0002 | 16 << 16, 8, 0x3FAC], false, (0, 0), &table.runs).unwrap();
         assert_eq!(&d[0..4], &[0, cpu.stride, cpu.size, cpu.limit]);
         assert_eq!(&d[8..12], &[cpu.addr as u32, (cpu.addr >> 32) as u32, cpu.size, u32::MAX]);
         assert_eq!(cpu.addr, ba + 0x200, "the V# base 0x2_0000_0200 is B+0x200");
@@ -2389,6 +2432,20 @@ pub(super) mod tests {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // FORMAT 0 (INVALID): an unbound resource for the vector accesses, no records whatever the spec (covdesc R1; the scalar jobs among these keep the range).
+        for base in [gb + 0x200, 0x5000u64] {
+            for stride in [0u32, 4, 16] {
+                for n in [0u32, 8, 0x20000] {
+                    for oob in 0..4u32 {
+                        for dsel in [0xFACu32, 0xFA9] {
+                            for (formatted, expect) in [(false, (0u8, 0u16)), (true, (0, dsel as u16)), (true, (75, dsel as u16))] {
+                                cases.push(([base as u32, (base >> 32) as u32 | stride << 16, n, dsel | oob << 28], formatted, expect));
                             }
                         }
                     }

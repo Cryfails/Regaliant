@@ -80,10 +80,14 @@ const UNMAPPED: [&[(u32, &str)]; 8] = [
     &[(!0x3ff, "w6")],
     &[(!0, "w7")],
 ];
+// (w6 bits 31:15 and w7 are listed above and not refused: the DCC and compressed-write fields, `unread_fields`.)
 
 /// T# word 6 bit 21: delta colour compression on (RDNA2 ISA Table 45, "compression enable"). DCC is lossless, so a
 /// texture fetch returns the values written; with it set, the DCC fields (w6 bits 15 and up, all of w7) are read.
 pub const DCC_ENABLE: u32 = 1 << 21;
+
+/// T# word 6 bit 20: "Write compression enable: Enable compressed writes from shader" (RDNA2 ISA Table 45, bit 212).
+const WRITE_COMPRESS_ENABLE: u32 = 1 << 20;
 
 pub(super) fn guest_compression_enabled(words: &[u32; 8]) -> bool {
     words[6] & DCC_ENABLE != 0
@@ -100,10 +104,20 @@ pub fn unread_field(words: &[u32; 8]) -> Option<(&'static str, u32)> {
 
 fn unread_fields(words: &[u32; 8]) -> impl Iterator<Item = (&'static str, u32)> {
     let mut words = *words;
-    if words[6] & DCC_ENABLE != 0 {
-        words[6] &= 0x7fff;
-        words[7] = 0;
-    }
+    // w6 bits 31:15 and all of w7 are the T#'s DCC and compressed-write fields: RDNA2 ISA Table 45 bits 207 to 255 ("Maximum uncompressed block size
+    // used for compressed shader writes", "Maximum compressed block size used for compressed shader writes", "Meta Pipe Aligned: Maintains pipe
+    // alignment in metadata addressing (DCC and tiling)", "Write compression enable: Enable compressed writes from shader", "Compression Enable:
+    // enable delta color compression (DCC)", "Alpha is on MSB ... (DCC)", "Color Transform ... (DCC)", "Meta Data Address: Upper bits of meta-data
+    // address (DCC)"). Mesa writes them only for a DCC surface: `ac_build_gfx10_texture_descriptor` (the block sizes and ALPHA_IS_ON_MSB only
+    // `if (state->dcc_enabled)`) and `ac_set_mutable_tex_desc_fields` (COMPRESSION_EN, META_PIPE_ALIGNED, META_DATA_ADDRESS_LO, WRITE_COMPRESS_ENABLE
+    // and word 7 only `else if (meta_va)`, with COMPRESSION_EN set in the same statement). With COMPRESSION_EN set they are read (the DCC path); with it
+    // clear the surface has no metadata, there is nothing compressed for the fields to describe, and Vulkan has no such state: they are
+    // not read either way (covdesc R8). Bits 14:10 stay refused in both cases (no source lists 14:11; ITERATE_256 at 10 is an MSAA depth
+    // compression property this decode does not take). WRITE_COMPRESS_ENABLE (bit 20) with COMPRESSION_EN clear stays refused: a compressed
+    // shader write is a write property the depth plane check names (`fixm5depth`, `TEXTURE_DEPTH_COMPRESSED_STORE`), not a DCC read field.
+    let write_compress = if words[6] & DCC_ENABLE == 0 { words[6] & WRITE_COMPRESS_ENABLE } else { 0 };
+    words[6] = (words[6] & 0x7fff) | write_compress;
+    words[7] = 0;
     // w4 bit 13 is PITCH_MSB, read for a linear 2D T# only (`linearpitch`); anywhere else it is the unread gap.
     if linearpitch::reads_pitch_msb(&words) {
         words[4] &= !linearpitch::PITCH_MSB;
@@ -129,16 +143,14 @@ fn observe_unread_fields(words: [Option<u32>; 8], watch: impl super::super::issu
                     Some(false) => (mask, mask),
                     None => (mask & !linearpitch::PITCH_MSB, mask),
                 },
+                // (covdesc R8: the DCC fields are not read with COMPRESSION_EN set or clear, `unread_fields`; WRITE_COMPRESS_ENABLE still
+                // refuses with it clear.)
                 6 => match compressed {
                     Some(true) => (mask & 0x7fff, mask & 0x7fff),
-                    Some(false) => (mask, mask),
-                    None => (mask & 0x7fff, mask & !DCC_ENABLE),
+                    Some(false) => (mask & (0x7fff | WRITE_COMPRESS_ENABLE), mask & (0x7fff | WRITE_COMPRESS_ENABLE)),
+                    None => (mask & 0x7fff, mask & (0x7fff | WRITE_COMPRESS_ENABLE) & !DCC_ENABLE),
                 },
-                7 => match compressed {
-                    Some(true) => (0, 0),
-                    Some(false) => (mask, mask),
-                    None => (0, mask),
-                },
+                7 => (0, 0),
                 _ => (mask, mask),
             };
             let value = words[index];
@@ -412,10 +424,14 @@ pub fn levels_filled_or_written(filled: (u32, u32), base: u32, last: u32, writte
 /// shift of the value. Every value 0 to 4095 maps: 0 needs no extension; a nonzero value needs the device's `minLod` feature
 /// (`supported`), a sampled (not storage) view, and (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456) a value no larger than the
 /// absolute index of the view's last mip level, `base_level + view_levels - 1` (not `view_levels - 1`). Anything else refuses by
-/// name. A value below BASE_LEVEL maps too: it is a clamp the view's own `level_base` term already exceeds.
-/// Cost: once per view (nothing per draw; the view is made once and kept by `ViewKey`).
+/// name. A value at or below BASE_LEVEL * 256 maps with no clamp at all and on every device (covdesc R3): Vulkan "Image Level(s) Selection"
+/// is `d' = max(level_base + clamp(lambda, 0, q), minLod_imageView)` with `level_base = baseMipLevel`, and the first term is never below
+/// `level_base`, so a `minLod_imageView` at or below it cannot change `d'`; a storage view reads `level_base` only (one level, BASE_LEVEL),
+/// so it never sees a minLod either. The answer is 0 (no extension, no view key difference) for a sampled view, a storage view and a device
+/// without the `minLod` feature alike. Above BASE_LEVEL * 256 the rules above stand.
+/// Cost: once per view (nothing per draw; the view is made once and kept by `ViewKey`); one compare more.
 pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool) -> Result<u32, &'static str> {
-    if t.min_lod == 0 {
+    if t.min_lod <= t.base_level * 256 {
         return Ok(0);
     }
     if write || !supported {

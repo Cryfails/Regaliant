@@ -77,7 +77,8 @@ fn a_2d_t_sharp_read_as_a_2d_array_is_a_one_layer_array() {
 fn texture_spec_names_what_it_cannot_map() {
     let n = |w: [u32; 8]| texture_spec(&w).unwrap_err();
     assert_eq!(n(with(6, 1 << 10)), name::TEXTURE_WORDS);
-    assert_eq!(n(with(7, 0x8000)), name::TEXTURE_WORDS);
+    // (w7 is the metadata address: not read with COMPRESSION_EN clear, covdesc R8.)
+    assert!(texture_spec(&with(7, 0x8000)).is_ok());
     assert_eq!(n(with(5, 1)), name::TEXTURE_WORDS);
     // Type 10 is a volume now (mode 9, one level): a 64x32 one slice deep.
     let v = texture_spec(&with(3, (good()[3] & 0x0fff_ffff) | (10 << 28))).unwrap();
@@ -212,10 +213,14 @@ fn texture_spec_still_refuses_unproven_bits() {
     for value in 0..4 {
         assert!(texture_spec(&with(6, 0x5b | (value << 8))).is_ok());
     }
-    assert_eq!(unread(with(6, 0x8000_00d7)), Some("w6"));
+    // (Bit 31 is META_DATA_ADDRESS_LO, a DCC field: not read, covdesc R8.)
+    assert_eq!(unread(with(6, 0x8000_00d7)), None);
+    assert_eq!(unread(with(6, 0x0000_40d7)), Some("w6"));
     // DCC fields without the compression bit: w6 above the bank and w7 refuse.
+    // (covdesc R8: they are the DCC fields, not read; WRITE_COMPRESS_ENABLE, bit 20 of 0x00f6_0000, is the one that still refuses.)
     assert_eq!(unread(with(6, 0x00f6_0000 & !DCC_ENABLE)), Some("w6"));
-    assert_eq!(unread(with(7, 0x0010_ea7f)), Some("w7"));
+    assert_eq!(unread(with(6, 0x00e6_0000 & !DCC_ENABLE)), None);
+    assert_eq!(unread(with(7, 0x0010_ea7f)), None);
     assert_eq!(texture_spec(&with(6, 0x45b)).unwrap_err(), name::TEXTURE_WORDS);
     // With the compression bit set: w6 bits 10-14 still refuse. The bank, cache hint and DCC fields are read.
     let mut dcc = TITLE_A;
@@ -226,10 +231,10 @@ fn texture_spec_still_refuses_unproven_bits() {
     assert_eq!(unread(dcc), None);
     dcc[6] = TITLE_A[6] | (1 << 14);
     assert_eq!(unread(dcc), Some("w6"));
-    // w7 alone, without the compression bit in w6, refuses.
+    // w7 alone, without the compression bit in w6, is not read (covdesc R8).
     let mut w7 = TITLE_A;
     w7[6] = 0;
-    assert_eq!(unread(w7), Some("w7"));
+    assert_eq!(unread(w7), None);
 }
 
 #[test]
@@ -471,8 +476,15 @@ fn view_min_lod_is_an_absolute_level_index_not_relative_to_base_level() {
     assert_eq!(view_min_lod(&at(4 * 256).t, 4, false, true), Ok(4 * 256));
     assert_eq!(view_min_lod(&at(5 * 256).t, 4, false, true), Ok(5 * 256));
     assert_eq!(view_min_lod(&at(5 * 256 + 1).t, 4, false, true), Err(name::TEXTURE_MIN_LOD_RANGE));
-    // Below the base level maps too (a clamp the view's own level_base term exceeds).
-    assert_eq!(view_min_lod(&at(0x100).t, 4, false, true), Ok(0x100));
+    // At or below BASE_LEVEL * 256 the clamp cannot change d' = max(level_base + clamp(lambda, 0, q), minLod) (Vulkan, Image Level(s)
+    // Selection): the view carries none, with or without the feature, sampled or storage (covdesc R3).
+    assert_eq!(view_min_lod(&at(0x100).t, 4, false, true), Ok(0));
+    assert_eq!(view_min_lod(&at(0x200).t, 4, false, true), Ok(0));
+    assert_eq!(view_min_lod(&at(0x200).t, 4, false, false), Ok(0));
+    assert_eq!(view_min_lod(&at(0x200).t, 4, true, false), Ok(0));
+    assert_eq!(view_min_lod(&at(0x201).t, 4, false, true), Ok(0x201));
+    assert_eq!(view_min_lod(&at(0x201).t, 4, false, false), Err(name::TEXTURE_MIN_LOD));
+    assert_eq!(view_min_lod(&at(0x201).t, 4, true, true), Err(name::TEXTURE_MIN_LOD));
     // The feature and sampled-view rules are unchanged by the base level.
     assert_eq!(view_min_lod(&at(0x400).t, 4, false, false), Err(name::TEXTURE_MIN_LOD));
     assert_eq!(view_min_lod(&at(0x400).t, 4, true, true), Err(name::TEXTURE_MIN_LOD));
@@ -529,8 +541,10 @@ fn the_extent_of_a_texture_dcc_is_addrlibs_for_the_allocation_the_t_sharp_descri
     assert!(s.dcc);
     // The size is the game's own: 0x48000 for this surface.
     assert_eq!(texture_dcc_meta(&s), Ok((0x10ea_7f80_00, 0x48000)));
-    // Without compression the metadata words are unread bits: the T# itself is refused.
-    assert_eq!(texture_spec(&w(27, 0)).unwrap_err(), name::TEXTURE_WORDS);
+    // Without compression the metadata words are not read (covdesc R8): the T# is a plain one, with no DCC and no metadata extent.
+    let plain = texture_spec(&w(27, 0)).unwrap();
+    assert!(!plain.dcc);
+    assert_eq!(texture_dcc_meta(&plain), Err(metaclear::name::EXTENT_UNPROVEN));
     // Another swizzle mode (64KB_S_X): addrlib asserts a render-target-optimized mode for DCC; refused by name.
     assert_eq!(texture_dcc_meta(&texture_spec(&w(25, on)).unwrap()), Err(metaclear::name::EXTENT_UNPROVEN));
     // Not pipe aligned: the block is Min(data block, 12) = the same 4 KiB, so the same size.
@@ -929,7 +943,7 @@ fn r5_a_3d_t_sharp_is_refused_by_name_unless_it_is_the_modelled_volume() {
 
 /// desc-0052, 0053, 0055, 0057, 0059, 0065, 0066: every bit of the T# gaps and unread fields refuses by the field's name (w4 bit 13
 /// PITCH_MSB, w4 bits 15:14 and 31:29, w5 bits 3:0 ARRAY_PITCH, w5 bits 19:8 MIN_LOD_WARN, w5 bits 30:27, w5 bit 31 BIG_PAGE).
-/// desc-0072: w6 bits 31:15 and w7 refuse while COMPRESSION_EN is clear. desc-0077: with COMPRESSION_EN set the DCC fields of w6 bits
+/// desc-0072 (changed by covdesc R8: w6 bits 31:15 and w7 are not read with COMPRESSION_EN clear). desc-0077: with COMPRESSION_EN set the DCC fields of w6 bits
 /// 23:15 and all of w7 are read (the ISA's Table 45 names them), and w6 bits 14:10 refuse either way.
 #[test]
 fn r5_every_unread_t_sharp_bit_refuses_by_the_name_of_its_field() {
@@ -948,12 +962,10 @@ fn r5_every_unread_t_sharp_bit_refuses_by_the_name_of_its_field() {
         assert_eq!(n(5, b), Some("w5_upper"), "w5 bit {b}");
         assert_eq!(texture_spec(&with(5, 1 << b)).unwrap_err(), name::TEXTURE_WORDS);
     }
-    // Without COMPRESSION_EN: w6 bits 10..=31 (21 is the enable itself) and every bit of w7.
-    for b in (10..32).filter(|b| *b != 21) {
+    // Without COMPRESSION_EN: w6 bits 14:10 and bit 20 (WRITE_COMPRESS_ENABLE) refuse; the other bits of 31:15 and all of w7 are the DCC fields and
+    // are not read (covdesc R8, COVDESC-0023: `r8_the_dcc_fields_are_not_read_with_compression_clear`).
+    for b in (10..15).chain([20]) {
         assert_eq!(n(6, b), Some("w6"), "w6 bit {b}");
-    }
-    for b in 0..32 {
-        assert_eq!(n(7, b), Some("w7"), "w7 bit {b}");
     }
     // With COMPRESSION_EN: bits 31:15 of w6 and all of w7 are the DCC fields and are read; w6 bits 14:10 still refuse.
     let dcc = |i: usize, bit: u32| {
@@ -971,6 +983,47 @@ fn r5_every_unread_t_sharp_bit_refuses_by_the_name_of_its_field() {
     for b in 10..15 {
         assert_eq!(dcc(6, b), Some("w6"), "w6 bit {b} with compression");
     }
+}
+
+/// covdesc R8 (COVDESC-0023): w6 bits 31:15 and all of w7 are the DCC and compressed-write fields of RDNA2 ISA Table 45 (bits 207 to 255); Mesa writes
+/// them only for a DCC surface. With COMPRESSION_EN clear every bit of them is read and ignored (no refusal, the decode of the T# is the one without
+/// them); with it set they are read as before; w6 bits 14:10 refuse in both cases; a T# with them clear decodes as before.
+#[test]
+fn r8_the_dcc_fields_are_not_read_with_compression_clear() {
+    for b in (15..32).filter(|b| *b != 21 && *b != 20) {
+        let mut w = good();
+        w[6] |= 1 << b;
+        assert_eq!(unread_field(&w), None, "w6 bit {b}");
+        assert_eq!(texture_spec(&w).map(|s| s.t.raw[6]), Ok(w[6]), "w6 bit {b}");
+    }
+    for b in 0..32 {
+        let mut w = good();
+        w[7] |= 1 << b;
+        assert_eq!(unread_field(&w), None, "w7 bit {b}");
+        assert!(texture_spec(&w).is_ok(), "w7 bit {b}");
+    }
+    // Everything but bit 20 at once, with the enable clear and set: no refusal.
+    let dcc_fields = 0xffff_8000 & !DCC_ENABLE & !(1 << 20);
+    for enable in [0, DCC_ENABLE] {
+        let mut w = good();
+        w[6] = enable | dcc_fields;
+        w[7] = u32::MAX;
+        assert_eq!(unread_field(&w), None, "enable {enable:#x}");
+    }
+    // Must change nothing: the bits that refuse still refuse, with the enable clear or set (bit 20, WRITE_COMPRESS_ENABLE, only with it clear:
+    // `fixm5depth` names it where the enable is set), and the plain T# is as it was.
+    for enable in [0, DCC_ENABLE] {
+        for b in 10..15 {
+            let mut w = good();
+            w[6] = enable | 1 << b | dcc_fields;
+            w[7] = u32::MAX;
+            assert_eq!(unread_field(&w).map(|f| f.0), Some("w6"), "w6 bit {b} enable {enable:#x}");
+        }
+        let mut w = good();
+        w[6] = enable | 1 << 20;
+        assert_eq!(unread_field(&w).map(|f| f.0), if enable == 0 { Some("w6") } else { None }, "bit 20 enable {enable:#x}");
+    }
+    assert_eq!(unread_field(&good()), None);
 }
 
 /// proof-0168, mem-0124, desc: a 2D T# read in the plain and the array form by one draw is refused by name

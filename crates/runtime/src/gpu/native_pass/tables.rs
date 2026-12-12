@@ -575,7 +575,8 @@ mod tests {
         assert!(color_format(10, 7, 0).is_err());
         assert!(color_format(8, 0, 0).is_err());
         assert!(color_format(0, 0, 0).is_err());
-        assert!(color_format(10, 1, 1).is_err());
+        // covcb2t: the swapped SNORM form of 8_8_8_8 is B8G8R8A8_SNORM; the reversed byte orders have no Vulkan format.
+        assert_eq!(color_format(10, 1, 1), Ok(F::B8G8R8A8_SNORM));
         assert!(color_format(10, 0, 2).is_err());
         assert!(color_format(10, 0, 3).is_err());
         assert!(color_format(1, 0, 1).is_err());

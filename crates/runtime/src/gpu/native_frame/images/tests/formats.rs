@@ -294,6 +294,18 @@ fn storage_format_keeps_every_format_but_is_named_for_srgb() {
     assert_eq!(texture_spec_view(&with_format(56), false, store, true).unwrap().format, vk::Format::R8G8B8A8_UNORM);
 }
 
+/// covcb2t: the swap 0 (STD) pairs whose Vulkan format has no T# id of the same bits (`format_table::swapped_color_pair`): 2_10_10_10 SNORM and
+/// SINT (A2B10G10R10), 1_5_5_5 UNORM (A1B5G5R5) and 4_4_4_4 UNORM (A4B4G4R4). Everything else at swap 0 is `expected_vulkan`.
+fn swap0_added(fmt: u32, ntype: u32) -> Option<vk::Format> {
+    match (fmt, ntype) {
+        (9, 1) => Some(vk::Format::A2B10G10R10_SNORM_PACK32),
+        (9, 5) => Some(vk::Format::A2B10G10R10_SINT_PACK32),
+        (17, 0) => Some(vk::Format::A1B5G5R5_UNORM_PACK16_KHR),
+        (19, 0) => Some(vk::Format::A4B4G4R4_UNORM_PACK16),
+        _ => None,
+    }
+}
+
 /// The Mesa `ColorFormat` name of a CB FORMAT value and the `SurfaceNumber` name of a NUMBER_TYPE value, as the source writes them.
 fn color_layout(fmt: u32) -> Option<&'static str> {
     MESA_COLOR_FORMAT.iter().find(|e| e.0 == fmt).map(|e| e.1)
@@ -316,7 +328,7 @@ fn every_cb_format_number_type_pair_maps_or_is_refused() {
             let layout = color_layout(fmt).unwrap();
             let num = number_name(ntype).unwrap();
             // COLOR_INVALID, COLOR_RESERVED_n and the layouts that are no width lists give no expectation.
-            let want = expected_vulkan(layout, num);
+            let want = expected_vulkan(layout, num).or(swap0_added(fmt, ntype));
             let got = cb_format(fmt, ntype, 0);
             assert_eq!(got, want, "CB FORMAT {fmt} ({layout}) NUMBER_TYPE {ntype} ({num})");
             if got.is_some() {
@@ -326,9 +338,9 @@ fn every_cb_format_number_type_pair_maps_or_is_refused() {
             }
         }
     }
-    // 44 pairs map (8: 5, 16: 5, 8_8: 5, 32: 3, 16_16: 5, 10_11_11: 1, 2_10_10_10: 2, 8_8_8_8: 5, 32_32: 3, 16_16_16_16: 5,
-    // 32_32_32_32: 3, 5_6_5: 1, 5_9_9_9: 1); the other 212 are refused.
-    assert_eq!((mapped, refused), (44, 212));
+    // 48 pairs map (8: 5, 16: 5, 8_8: 5, 32: 3, 16_16: 5, 10_11_11: 1, 2_10_10_10: 4, 8_8_8_8: 5, 32_32: 3, 16_16_16_16: 5,
+    // 32_32_32_32: 3, 5_6_5: 1, 1_5_5_5: 1, 4_4_4_4: 1, 5_9_9_9: 1); the other 208 are refused.
+    assert_eq!((mapped, refused), (48, 208));
     // Values the fields cannot hold are no pair either.
     for (fmt, ntype) in [(32u32, 0u32), (255, 7), (10, 8), (10, 0xff), (u32::MAX, 0)] {
         assert_eq!(cb_format(fmt, ntype, 0), None, "FORMAT {fmt} NUMBER_TYPE {ntype}");
@@ -347,27 +359,32 @@ fn every_cb_format_number_type_pair_maps_or_is_refused() {
 #[test]
 fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
     assert_eq!(MESA_SURFACE_SWAP.iter().map(|e| e.1).collect::<Vec<_>>(), ["SWAP_STD", "SWAP_ALT", "SWAP_STD_REV", "SWAP_ALT_REV"]);
-    let alt = |f: vk::Format| match f {
-        vk::Format::R8G8B8A8_UNORM => Some(vk::Format::B8G8R8A8_UNORM),
-        vk::Format::R8G8B8A8_SRGB => Some(vk::Format::B8G8R8A8_SRGB),
-        vk::Format::A2B10G10R10_UNORM_PACK32 => Some(vk::Format::A2R10G10B10_UNORM_PACK32),
-        _ => None,
-    };
+    use vk::Format as F;
+    // covcb2t: every (FORMAT, NUMBER_TYPE, COMP_SWAP) the table maps beyond the swap 0 pairs, with Mesa `ac_translate_colorswap`'s order
+    // (`format_table::swapped_color_pair`).
+    let swapped: [(u32, u32, u32, vk::Format); 19] = [
+        (10, 0, 1, F::B8G8R8A8_UNORM), (10, 1, 1, F::B8G8R8A8_SNORM), (10, 4, 1, F::B8G8R8A8_UINT), (10, 5, 1, F::B8G8R8A8_SINT), (10, 6, 1, F::B8G8R8A8_SRGB),
+        (9, 0, 1, F::A2R10G10B10_UNORM_PACK32), (9, 1, 1, F::A2R10G10B10_SNORM_PACK32), (9, 4, 1, F::A2R10G10B10_UINT_PACK32), (9, 5, 1, F::A2R10G10B10_SINT_PACK32),
+        (16, 0, 2, F::R5G6B5_UNORM_PACK16),
+        (17, 0, 1, F::A1R5G5B5_UNORM_PACK16),
+        (18, 0, 2, F::R5G5B5A1_UNORM_PACK16), (18, 0, 3, F::B5G5R5A1_UNORM_PACK16),
+        (19, 0, 1, F::A4R4G4B4_UNORM_PACK16), (19, 0, 2, F::R4G4B4A4_UNORM_PACK16), (19, 0, 3, F::B4G4R4A4_UNORM_PACK16),
+        // Must change nothing: the swap 0 forms are the same table.
+        (10, 0, 0, F::R8G8B8A8_UNORM), (9, 0, 0, F::A2B10G10R10_UNORM_PACK32), (16, 0, 0, F::B5G6R5_UNORM_PACK16),
+    ];
     let (mut alt_mapped, mut alt_refused) = (0, 0);
     for fmt in 0..32u32 {
         for ntype in 0..8u32 {
             let base = cb_format(fmt, ntype, 0);
             for swap in 0..4u32 {
                 let got = cb_format(fmt, ntype, swap);
-                // The old core's table (a hint only) has no 5_9_9_9 pair; every other pair is the same.
-                if fmt != 24 {
+                // The old core's table (a hint only) has no 5_9_9_9 pair; every other pair is the same where the old core maps it.
+                if fmt != 24 && swap == 0 && swap0_added(fmt, ntype).is_none() {
                     assert_eq!(got, oracle::cb_format(fmt, ntype, swap), "CB {fmt}/{ntype}/{swap}");
                 }
-                let want = match (base, swap) {
-                    (None, _) => None,
-                    (Some(f), 0) => Some(f),
-                    (Some(f), 1) => alt(f),
-                    (Some(_), _) => None,
+                let want = match swap {
+                    0 => base,
+                    _ => swapped.iter().find(|e| (e.0, e.1, e.2) == (fmt, ntype, swap)).map(|e| e.3),
                 };
                 assert_eq!(got, want, "CB FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
                 if swap == 1 && base.is_some() {
@@ -380,8 +397,8 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
             }
         }
     }
-    // ALT maps three of the 44 pairs; 41 are refused by name.
-    assert_eq!((alt_mapped, alt_refused), (3, 41));
+    // ALT maps 11 of the 48 swap 0 pairs (8_8_8_8 UNORM SNORM UINT SINT SRGB, 2_10_10_10 UNORM SNORM UINT SINT, 1_5_5_5 and 4_4_4_4 UNORM); 37 are refused.
+    assert_eq!((alt_mapped, alt_refused), (11, 37));
     assert_eq!(cb_format(10, 0, 1), Some(vk::Format::B8G8R8A8_UNORM));
     assert_eq!(cb_format(10, 6, 1), Some(vk::Format::B8G8R8A8_SRGB));
     assert_eq!(cb_format(9, 0, 1), Some(vk::Format::A2R10G10B10_UNORM_PACK32));
@@ -552,40 +569,64 @@ fn reverse_format_facts_keep_every_old_size_and_distinguish_copy_planes() {
 /// R8_SRGB and R8G8_SRGB of the gfx10 image formats 8_SRGB and 8_8_SRGB (128 and 129), and 5_9_9_9 FLOAT is E5B9G9R9_UFLOAT_PACK32 (132).
 #[test]
 fn covcb_color_triple_every_value() {
-    let alt = |f: vk::Format| match f {
-        vk::Format::R8G8B8A8_UNORM => Some(vk::Format::B8G8R8A8_UNORM),
-        vk::Format::R8G8B8A8_SRGB => Some(vk::Format::B8G8R8A8_SRGB),
-        vk::Format::A2B10G10R10_UNORM_PACK32 => Some(vk::Format::A2R10G10B10_UNORM_PACK32),
-        _ => None,
-    };
+    use vk::Format as F;
+    // The table beyond the first pass, as a triple list (FORMAT, NUMBER_TYPE, COMP_SWAP) with the Mesa `ac_translate_colorswap` order that
+    // makes the Vulkan format's bits the CB's (`format_table::swapped_color_pair`).
+    let added: [(u32, u32, u32, vk::Format); 29] = [
+        (9, 1, 0, F::A2B10G10R10_SNORM_PACK32), (9, 5, 0, F::A2B10G10R10_SINT_PACK32),
+        (17, 0, 0, F::A1B5G5R5_UNORM_PACK16_KHR), (19, 0, 0, F::A4B4G4R4_UNORM_PACK16),
+        (10, 0, 1, F::B8G8R8A8_UNORM), (10, 1, 1, F::B8G8R8A8_SNORM), (10, 4, 1, F::B8G8R8A8_UINT), (10, 5, 1, F::B8G8R8A8_SINT), (10, 6, 1, F::B8G8R8A8_SRGB),
+        (9, 0, 1, F::A2R10G10B10_UNORM_PACK32), (9, 1, 1, F::A2R10G10B10_SNORM_PACK32), (9, 4, 1, F::A2R10G10B10_UINT_PACK32), (9, 5, 1, F::A2R10G10B10_SINT_PACK32),
+        (16, 0, 2, F::R5G6B5_UNORM_PACK16),
+        (17, 0, 1, F::A1R5G5B5_UNORM_PACK16),
+        (18, 0, 2, F::R5G5B5A1_UNORM_PACK16), (18, 0, 3, F::B5G5R5A1_UNORM_PACK16),
+        (19, 0, 1, F::A4R4G4B4_UNORM_PACK16), (19, 0, 2, F::R4G4B4A4_UNORM_PACK16), (19, 0, 3, F::B4G4R4A4_UNORM_PACK16),
+        // Must change nothing: swap 0 of the title's formats.
+        (10, 0, 0, F::R8G8B8A8_UNORM), (10, 6, 0, F::R8G8B8A8_SRGB), (9, 0, 0, F::A2B10G10R10_UNORM_PACK32),
+        (16, 0, 0, F::B5G6R5_UNORM_PACK16), (6, 7, 0, F::B10G11R11_UFLOAT_PACK32), (24, 7, 0, F::E5B9G9R9_UFLOAT_PACK32),
+        (1, 0, 0, F::R8_UNORM), (12, 7, 0, F::R16G16B16A16_SFLOAT), (4, 4, 0, F::R32_UINT),
+    ];
     let mut mapped = 0;
     for fmt in 0..32u32 {
         for ntype in 0..8u32 {
             let layout = color_layout(fmt).unwrap();
             let base = expected_vulkan(layout, number_name(ntype).unwrap());
             for swap in 0..4u32 {
-                let want = match (base, swap) {
-                    (None, _) => None,
-                    (Some(f), 0) => Some(f),
-                    (Some(f), 1) => alt(f),
-                    _ => None,
-                };
+                let listed = added.iter().find(|a| (a.0, a.1, a.2) == (fmt, ntype, swap)).map(|a| a.3);
+                let want = if swap == 0 { base.or(listed) } else { listed };
+                // The list agrees with the plain table wherever both name the pair.
+                if let (Some(b), Some(l)) = (base, listed.filter(|_| swap == 0)) {
+                    assert_eq!(b, l);
+                }
                 assert_eq!(cb_format(fmt, ntype, swap), want, "FORMAT {fmt} ({layout}) NUMBER_TYPE {ntype} COMP_SWAP {swap}");
                 mapped += want.is_some() as u32;
             }
         }
     }
-    // 44 pairs at swap 0 and the three exchanged forms.
-    assert_eq!(mapped, 47);
+    // 48 pairs at swap 0 (the 44 of the first pass and four with no T# id) and 16 swapped forms (counted by the list).
+    assert_eq!(mapped, 48 + added.iter().filter(|a| a.2 != 0).count() as u32);
     // The forms the work added, and the neighbours that stay refused by name.
     assert_eq!(cb_format(1, 6, 0), Some(vk::Format::R8_SRGB));
     assert_eq!(cb_format(3, 6, 0), Some(vk::Format::R8G8_SRGB));
     assert_eq!(cb_format(24, 7, 0), Some(vk::Format::E5B9G9R9_UFLOAT_PACK32));
-    for (fmt, ntype) in [(24u32, 0u32), (24, 1), (24, 4), (24, 5), (24, 6), (23, 7), (25, 7), (7, 7), (8, 0), (17, 0), (18, 0), (19, 0), (20, 0), (21, 0), (22, 7), (1, 2), (1, 3), (3, 2), (3, 3)] {
-        for swap in 0..4 {
-            assert_eq!(cb_format(fmt, ntype, swap), None, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+    for (fmt, ntype, swap) in [(24u32, 0u32, 0u32), (24, 1, 0), (24, 4, 0), (24, 5, 0), (24, 6, 0), (23, 7, 0), (25, 7, 0), (7, 7, 0), (8, 0, 0), (20, 0, 0), (21, 0, 0), (22, 7, 0), (1, 2, 0), (1, 3, 0), (3, 2, 0), (3, 3, 0),
+        // The orders no Vulkan format has (named): 10_10_10_2 (the 2 bit field low) in every order, the other orders of 1_5_5_5, 5_5_5_1 and 5_6_5,
+        // 8_8_8_8 STD_REV and ALT_REV, the 1 and 2 channel ALT forms, and the 16 bit packed formats other than UNORM.
+        (17, 0, 2), (17, 0, 3), (18, 0, 0), (18, 0, 1), (16, 0, 1), (16, 0, 3), (10, 0, 2), (10, 0, 3), (1, 0, 1), (1, 0, 2), (1, 0, 3), (3, 0, 1), (3, 0, 2), (3, 0, 3),
+        (8, 0, 0), (8, 0, 1), (8, 0, 2), (8, 0, 3), (19, 1, 0), (19, 4, 0), (17, 4, 0), (16, 4, 2), (9, 0, 2), (9, 0, 3)] {
+        assert_eq!(cb_format(fmt, ntype, swap), None, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
+    }
+    // A made-up device report: the Vulkan 1.3 and maintenance5 formats are taken only where the device reports them (the same code everywhere).
+    for (m5, f4444) in [(false, false), (true, false), (false, true), (true, true)] {
+        format_table::made_up_color_device(m5, f4444);
+        for (fmt, ntype, swap, format) in added {
+            let needs_m5 = matches!(format, F::A1B5G5R5_UNORM_PACK16_KHR);
+            let needs_4444 = matches!(format, F::A4B4G4R4_UNORM_PACK16 | F::A4R4G4B4_UNORM_PACK16);
+            let want = ((!needs_m5 || m5) && (!needs_4444 || f4444)).then_some(format);
+            assert_eq!(cb_format(fmt, ntype, swap), want, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap} maintenance5 {m5} 4444 {f4444}");
         }
     }
+    format_table::made_up_color_device(true, true);
     // Through the store's entry point (the register word), every triple is the table's format or `target_format_unmapped`; FORMAT 0 is no target.
     let mut r = Regs::new();
     set(&mut r, 0x28C60, 0x10bf_9000);

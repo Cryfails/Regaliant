@@ -2513,6 +2513,23 @@ mod tests {
         ColorSelect::of(r, 1)
     }
 
+    /// covcb2t 0039: CB_COLORn_INFO.NBC_TILING (bit 31) 0 decodes; 1 stays `target_nbc_tiling_unmodeled`. The register database
+    /// (`gfx103.json`, Linux `gc_10_3_0_sh_mask.h`) names the bit and no enum, and neither Mesa `ac_init_gfx10_cb_surface` nor PAL's colour target
+    /// view ever sets it (Mesa places a non block compressed view by base offset and MIP_LEVEL): no text says what it changes, so no PS5 result
+    /// is known and the refusal stays. Every other INFO bit that is no refusal keeps decoding.
+    #[test]
+    fn covcb2t_nbc_tiling_both_values() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = Regs::new();
+        color0(&mut r);
+        assert!(decode(&r, sel(&r)).is_ok());
+        let info = ctx(&r, 0x28C70);
+        set(&mut r, 0x28C70, info | (1 << 31));
+        assert_eq!(decode(&r, sel(&r)).err(), Some(refusal::TARGET_NBC_TILING_UNMODELED));
+        set(&mut r, 0x28C70, info);
+        assert!(decode(&r, sel(&r)).is_ok());
+    }
+
     /// fixm4tgt: the run-all geometry decode credits only the native stop (`decode_with`'s first refusal); a refusal after it (the draw's
     /// post-depth coverage field, after the slot's field) is a research line. A clean slot is strict's decode with no failing rule and no research.
     #[test]

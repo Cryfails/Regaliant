@@ -195,6 +195,12 @@ colors! {
         A8B8G8R8_SRGB_PACK32, Srgb, Plain, 4, 4;
         A2R10G10B10_UNORM_PACK32, Unorm, Plain, 4, 4;
         A2R10G10B10_UINT_PACK32, Uint, Plain, 4, 4;
+        A2R10G10B10_SNORM_PACK32, Snorm, Plain, 4, 4;
+        A2R10G10B10_SINT_PACK32, Sint, Plain, 4, 4;
+        A4R4G4B4_UNORM_PACK16, Unorm, Plain, 2, 4;
+        B4G4R4A4_UNORM_PACK16, Unorm, Plain, 2, 4;
+        R5G6B5_UNORM_PACK16, Unorm, Plain, 2, 3;
+        B5G5R5A1_UNORM_PACK16, Unorm, Plain, 2, 4;
         A4B4G4R4_UNORM_PACK16, Unorm, Plain, 2, 4;
         R4G4B4A4_UNORM_PACK16, Unorm, Plain, 2, 4;
         A1B5G5R5_UNORM_PACK16_KHR, Unorm, Plain, 2, 4;
@@ -248,9 +254,12 @@ pub(crate) fn srgb_twin(format: vk::Format) -> Option<vk::Format> {
 /// CB_COLOR0_INFO register masks. Mesa si_translate_colorswap maps XYZW
 /// to STD and ZYXW to ALT. Vulkan packed formats specify the bit order.
 pub(crate) fn color_target(layout: u32, kind: u32, swap: u32) -> Result<vk::Format, &'static str> {
-    use vk::Format as F;
     if layout > 31 || kind > 7 || swap > 3 {
         return Err("color format, number type or swap is wider than its field");
+    }
+    if let Some(format) = swapped_color_pair(layout, kind, swap) {
+        // A format of a later Vulkan version or an extension the created device does not report is the unmapped stop (a named fallback).
+        return if color_format_device_offers(format) { Ok(format) } else { Err("color format is not offered by the created device") };
     }
     let id = match (layout, kind) {
         (1, 0) => 1, (1, 1) => 2, (1, 4) => 5, (1, 5) => 6, (1, 6) => 128,
@@ -272,11 +281,84 @@ pub(crate) fn color_target(layout: u32, kind: u32, swap: u32) -> Result<vk::Form
     };
     match (swap, id) {
         (0, id) => base_format(id).ok_or("color format and number type pair is not admitted"),
-        (1, 56) => Ok(F::B8G8R8A8_UNORM),
-        (1, 130) => Ok(F::B8G8R8A8_SRGB),
-        (1, 50) => Ok(F::A2R10G10B10_UNORM_PACK32),
         _ => Err("component swap is not admitted for this color format"),
     }
+}
+
+/// CB_COLORn_INFO FORMAT, NUMBER_TYPE and COMP_SWAP triples whose bit and byte order is a Vulkan format of the same bits (covcb2t, 0023, 0025,
+/// 0026), and the format with no T# id or with a swap. The swap meaning is Mesa `ac_translate_colorswap` (ac_formats.c; the Linux/Mesa
+/// `si_translate_colorswap`): from the format's channels listed least significant first, one channel STD X, ALT_REV ___X; two STD XY, STD_REV YX,
+/// ALT X__Y, ALT_REV Y__X; three STD XYZ, STD_REV ZYX; four STD XYZW, STD_REV WZYX, ALT ZYXW, ALT_REV YZWX. The CB names a packed format from
+/// its most significant field (COLOR_2_10_10_10 holds the 2 bit field on top), channel X is the least significant field, and a Vulkan packed
+/// format lists its components from the most significant bit down (Vulkan Formats). So 2_10_10_10 STD (R low) is A2B10G10R10 and ALT (B low) is
+/// A2R10G10B10; 1_5_5_5 STD is A1B5G5R5 and ALT A1R5G5B5; 5_5_5_1 (the 1 bit field low) STD_REV is R5G5B5A1 and ALT_REV B5G5R5A1; 4_4_4_4 STD
+/// A4B4G4R4, ALT A4R4G4B4, STD_REV R4G4B4A4, ALT_REV B4G4R4A4; 5_6_5 STD B5G6R5 (R low) and STD_REV R5G6B5; 8_8_8_8 ALT B8G8R8A8 (array order,
+/// Vulkan lists the bytes in memory order). No other order of these widths has a
+/// Vulkan format: those triples, the 2 channel ALT and ALT_REV orders (Vulkan has no two channel format that stores alpha), the 1 channel ALT and
+/// STD_REV, the 3 channel ALT and ALT_REV and the 10_10_10_2 and 5_5_5_1 orders no Vulkan format has are not mapped (a named stop, the PS5
+/// result needs an element permutation: see `detile` repack). COLOR_8 with ALT_REV (alpha only, A8_UNORM of Vulkan 1.4 or maintenance5) is
+/// also not mapped: the engine's colour write mask takes a format's channels as the first n of RGBA (`draw::reads::format_channels`), and no
+/// source in hand says which CB_TARGET_MASK bit an alpha-only target answers to.
+fn swapped_color_pair(layout: u32, kind: u32, swap: u32) -> Option<vk::Format> {
+    use vk::Format as F;
+    // kind: 0 UNORM, 1 SNORM, 4 UINT, 5 SINT, 6 SRGB (gfx103.json NumberFormat).
+    Some(match (layout, kind, swap) {
+        (10, 0, 1) => F::B8G8R8A8_UNORM,
+        (10, 1, 1) => F::B8G8R8A8_SNORM,
+        (10, 4, 1) => F::B8G8R8A8_UINT,
+        (10, 5, 1) => F::B8G8R8A8_SINT,
+        (10, 6, 1) => F::B8G8R8A8_SRGB,
+        (9, 1, 0) => F::A2B10G10R10_SNORM_PACK32,
+        (9, 5, 0) => F::A2B10G10R10_SINT_PACK32,
+        (9, 0, 1) => F::A2R10G10B10_UNORM_PACK32,
+        (9, 1, 1) => F::A2R10G10B10_SNORM_PACK32,
+        (9, 4, 1) => F::A2R10G10B10_UINT_PACK32,
+        (9, 5, 1) => F::A2R10G10B10_SINT_PACK32,
+        (16, 0, 2) => F::R5G6B5_UNORM_PACK16,
+        (17, 0, 0) => F::A1B5G5R5_UNORM_PACK16_KHR,
+        (17, 0, 1) => F::A1R5G5B5_UNORM_PACK16,
+        (18, 0, 2) => F::R5G5B5A1_UNORM_PACK16,
+        (18, 0, 3) => F::B5G5R5A1_UNORM_PACK16,
+        (19, 0, 0) => F::A4B4G4R4_UNORM_PACK16,
+        (19, 0, 1) => F::A4R4G4B4_UNORM_PACK16,
+        (19, 0, 2) => F::R4G4B4A4_UNORM_PACK16,
+        (19, 0, 3) => F::B4G4R4A4_UNORM_PACK16,
+        _ => return None,
+    })
+}
+
+/// A Vulkan format a triple maps to that the device offers only through a later version or an extension (Vulkan 1.3 or VK_EXT_4444_formats:
+/// `A4B4G4R4`, `A4R4G4B4`; Vulkan 1.4 or VK_KHR_maintenance5: `A1B5G5R5`). Used only when the created device reports it
+/// (the enabled report, not the physical offer); every other mapped format is Vulkan 1.0.
+pub(crate) fn color_format_device_offers(format: vk::Format) -> bool {
+    use vk::Format as F;
+    let (maintenance5, core_4444) = color_device_report();
+    match format {
+        F::A4B4G4R4_UNORM_PACK16 | F::A4R4G4B4_UNORM_PACK16 => core_4444,
+        F::A1B5G5R5_UNORM_PACK16_KHR => maintenance5,
+        _ => true,
+    }
+}
+
+#[cfg(not(test))]
+fn color_device_report() -> (bool, bool) {
+    crate::gpu::vk::try_ctx().map_or((false, false), |c| (c.maintenance5, c.core_4444))
+}
+
+#[cfg(test)]
+thread_local! {
+    static COLOR_DEVICE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) };
+}
+
+#[cfg(test)]
+fn color_device_report() -> (bool, bool) {
+    COLOR_DEVICE.with(std::cell::Cell::get)
+}
+
+/// A made-up device report (maintenance5 or Vulkan 1.4, Vulkan 1.3 4444 formats) for the rest of this thread's test.
+#[cfg(test)]
+pub(crate) fn made_up_color_device(maintenance5: bool, core_4444: bool) {
+    COLOR_DEVICE.with(|c| c.set((maintenance5, core_4444)));
 }
 
 /// Mesa gfx10 DB_Z_INFO.ZFormat and DB_STENCIL_INFO.StencilFormat.
@@ -415,6 +497,8 @@ pub(crate) fn snapshot_plane(format: vk::Format) -> Option<(vk::ImageAspectFlags
         F::E5B9G9R9_UFLOAT_PACK32 | F::A2B10G10R10_SNORM_PACK32 | F::A2B10G10R10_SINT_PACK32
         | F::A2B10G10R10_USCALED_PACK32 | F::A2B10G10R10_SSCALED_PACK32 | F::B5G6R5_UNORM_PACK16
         | F::A4B4G4R4_UNORM_PACK16 | F::R4G4B4A4_UNORM_PACK16 | F::A1B5G5R5_UNORM_PACK16_KHR
+        | F::A4R4G4B4_UNORM_PACK16 | F::B4G4R4A4_UNORM_PACK16 | F::R5G6B5_UNORM_PACK16 | F::B5G5R5A1_UNORM_PACK16
+        | F::A2R10G10B10_SNORM_PACK32 | F::A2R10G10B10_SINT_PACK32
         | F::A1R5G5B5_UNORM_PACK16 | F::R5G5B5A1_UNORM_PACK16 | F::A8B8G8R8_UNORM_PACK32
         | F::A8B8G8R8_SRGB_PACK32 => None,
         _ => color(format).filter(|c| !c.compressed()).map(|c| (A::COLOR, c.block.bytes)),

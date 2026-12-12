@@ -18,6 +18,7 @@ mod upload;
 mod stagingretire;
 mod createinfo;
 mod formats;
+mod covcb2t;
 pub(super) mod refill;
 #[path = "../../issue/allwhy/what_if/wifdraw/witness_targets.rs"]
 pub(in crate::gpu::native_frame) mod witness_targets;

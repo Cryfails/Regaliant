@@ -275,7 +275,9 @@ fn a_compressed_parameter_export_is_the_vsrc0_and_vsrc1_dwords_in_the_first_two_
         assert_eq!(param_channels(&w), (0..4).map(|k| en >> k & 1 != 0).collect::<Vec<_>>(), "EN {en:#x}");
     }
     for en in 0u32..=15 {
-        assert_eq!(super::compressed_param_en(en), match en { 3 => 1, 0xC => 2, 0xF => 3, _ => 0 }, "EN {en:#x}");
+        // (A VSRC dword is enabled by both its halves; the three EN values with one half of a dword set are refused before the translation.)
+        let want = [0u32, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 2, 2, 2, 3][en as usize];
+        assert_eq!(super::compressed_param_en(en), want, "EN {en:#x}");
     }
 }
 

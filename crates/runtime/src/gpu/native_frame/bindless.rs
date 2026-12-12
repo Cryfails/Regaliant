@@ -351,12 +351,13 @@ impl Key {
     /// bias): the same S# under two perf_mods is two sampler objects. Word 5 holds `perf_mod + 1` (0 for none, so every key without one
     /// is what it was).
     pub fn ssharp_perf(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>, perf_mod: Option<u8>) -> Key {
-        Self::ssharp_full(s, compare, border, perf_mod, crate::gpu::native_pass::rres_sampler::BorderTable::Unproven)
+        Self::ssharp_full(s, compare, border, perf_mod, crate::gpu::native_pass::rres_sampler::BorderTable::Unproven, 0)
     }
 
     /// `ssharp_perf` with the border colour table proof of the S# (`SampleUses::border_table`): the same S# words under two table colours are two
-    /// sampler objects. Word 6 holds 1 + an interned id of the colour (`table_colour_id`), 0 for every S# without one, so every other key is what it was.
-    pub(in crate::gpu) fn ssharp_full(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>, perf_mod: Option<u8>, table: crate::gpu::native_pass::rres_sampler::BorderTable) -> Key {
+    /// sampler objects. Word 6 holds 1 + an interned id of the colour (`table_colour_id`), 0 for every S# without one, so every other key is what it was; word 7 holds the
+    /// `lod_floor` of the T# MIN_LOD clamp the sampler object carries.
+    pub(in crate::gpu) fn ssharp_full(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>, perf_mod: Option<u8>, table: crate::gpu::native_pass::rres_sampler::BorderTable, lod_floor: u16) -> Key {
         let mut words = [0; 8];
         words[..4].copy_from_slice(s);
         if let Some(m) = border {
@@ -368,6 +369,8 @@ impl Key {
         if let crate::gpu::native_pass::rres_sampler::BorderTable::Colour(c) = table {
             words[6] = table_colour_id(c);
         }
+        // Word 7 holds the floor of the sampler's T# MIN_LOD clamp (`SampleUses::lod_floor`; 0 for none, so every key without one is what it was).
+        words[7] = u32::from(lod_floor);
         Key { words, purpose: if compare { Purpose::CompareSampler } else { Purpose::Sampler } }
     }
 

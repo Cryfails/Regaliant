@@ -874,7 +874,7 @@ fn covdesc2t4_a_3d_uav_of_a_level_above_0_is_that_level_of_the_volume_the_store_
     assert_eq!((key.ty, key.levels, key.slices, key.purpose), (vk::ImageViewType::TYPE_3D.as_raw(), (1, 1), (0, 0), Purpose::Storage));
     assert_eq!(store.active.surfaces[&A].levels, 5, "the volume keeps its chain");
     // The words the store reads memory by: the whole volume, not the window.
-    let words = crate::gpu::native_frame::issue::seam::ImageStore::uav_level_words(&store, &uav(1, 0, 7), true).expect("resolved");
+    let words = crate::gpu::native_frame::issue::seam::ImageStore::uav_span_words(&store, &uav(1, 0, 7), true).expect("resolved").expect("a volume");
     assert_eq!(crate::gpu::native_frame::images::texture_bytes(&words), crate::gpu::native_frame::images::texture_bytes(&srv));
     // Level 4 (1 slice), level 2 (4 slices, a whole window and its last slice alone): the window is relative to that level.
     for (level, depth) in [(2u32, 4u32), (3, 2), (4, 1)] {
@@ -905,5 +905,68 @@ fn covdesc2t4_a_3d_uav_of_a_level_above_0_is_that_level_of_the_volume_the_store_
     let mut above = single;
     above[3] |= (1 << 12) | (1 << 16);
     assert_eq!(store.resolve_volume_uav_level(&above, true), Err(name::TEXTURE_3D_UAV_DEPTH));
+    rig.flush(&mut store);
+}
+
+/// covdesc2t5 (COVDESC-0017): ONE rule names the memory of a 3D UAV T# of a level above 0 for a draw and for a dispatch (`images::texture_span`, `texture_write_span`): the volume the store
+/// made, whole, and not the window of one level the T# names (`texture_bytes` of the T#'s own words). With no such volume it is the named `texture_3d_uav_depth_unknown`, never the
+/// T#'s own geometry. Every other T# (an SRV, a level 0 UAV, a sampled use) spans what `texture_bytes` says (must change nothing).
+#[test]
+fn covdesc2t5_one_rule_spans_the_volume_of_a_3d_uav_of_a_level_above_0_for_a_draw_and_a_dispatch() {
+    use crate::gpu::native_frame::images::{name, texture_bytes, texture_span, texture_write_bytes, texture_write_span};
+    let what = "covdesc2t5_one_rule_spans_the_volume_of_a_3d_uav_of_a_level_above_0_for_a_draw_and_a_dispatch";
+    let Some(mut rig) = rig(what) else { return };
+    if !rgba8_usable(what) {
+        return;
+    }
+    let mut store = NativeImages::new();
+    let mut sink = Sink;
+    let sample = ImageUses { sample: true, ..Default::default() };
+    let mut srv = volume_of(A, (128, 128, 128), 56);
+    srv[5] = 4 << 4;
+    srv[3] |= 4 << 16;
+    let uav = |level: u32, base_array: u32, last_slice: u32| {
+        let mut w = srv;
+        w[3] = (w[3] & !((0xf << 12) | (0xf << 16))) | (level << 12) | (level << 16);
+        w[4] = last_slice | (base_array << 16);
+        w[5] |= 1;
+        w
+    };
+    // No volume yet: the span is the named unknown depth, for a read span and a write span alike (not the T#'s own window geometry).
+    assert_eq!(texture_span(&store, &uav(1, 0, 7), true), Err(name::TEXTURE_3D_UAV_DEPTH));
+    assert_eq!(texture_write_span(&store, &uav(1, 0, 7)), Err(name::TEXTURE_3D_UAV_DEPTH));
+    // Must change nothing before any volume exists: every other T# and use spans what the T# says.
+    for (w, write) in [(uav(0, 0, 15), true), (uav(1, 0, 7), false), (srv, true), (srv, false)] {
+        assert_eq!(texture_span(&store, &w, write), texture_bytes(&w));
+    }
+    assert_eq!(texture_write_span(&store, &srv), texture_write_bytes(&srv));
+    if let Err(e) = store.texture_used(&mut rig.io(&mut sink), &srv, false, sample) {
+        eprintln!("{what} skipped: the device does not make the 3D RGBA8 chain ({e})");
+        return;
+    }
+    // The volume exists: a UAV of any level above 0 spans all of it (the memory of level `n` lies in the volume's chain), whatever its window.
+    let volume = texture_bytes(&srv).expect("the volume's bytes");
+    let volume_write = texture_write_bytes(&srv).expect("the volume's write bytes");
+    // (The T#'s own geometry rounds to the block of its swizzle mode, so a level's own window may coincide with the volume's span: the span below is the volume's for every window,
+    // and the windows whose own geometry names other bytes are counted, so the test cannot pass with the two rules equal everywhere.)
+    let mut differs = 0;
+    for (level, first, last) in [(1u32, 0u32, 63u32), (1, 8, 40), (2, 0, 31), (3, 0, 15), (4, 0, 7)] {
+        let w = uav(level, first, last);
+        differs += usize::from(texture_bytes(&w) != Ok(volume));
+        assert_eq!(texture_span(&store, &w, true), Ok(volume), "level {level} window {first}..={last}");
+        assert_eq!(texture_write_span(&store, &w), Ok(volume_write), "level {level} write span");
+        // A sampled use of the same words is no UAV store: unchanged.
+        assert_eq!(texture_span(&store, &w, false), texture_bytes(&w));
+    }
+    assert!(differs > 0, "no window has a geometry of its own that names other bytes than the volume's: the test proves nothing");
+    // A device without the sliced view still has the span (the bytes of the volume do not depend on the view); the view itself is refused by its own name.
+    crate::gpu::vk::made_up_sliced_view_of_3d(Some(false));
+    assert_eq!(texture_span(&store, &uav(1, 2, 5), true), Ok(volume));
+    assert_eq!(store.resolve_volume_uav_level(&uav(1, 2, 5), true), Err(name::TEXTURE_3D_SLICE_VIEW));
+    crate::gpu::vk::made_up_sliced_view_of_3d(None);
+    // Another size than the volume made: no span of it.
+    let mut other = uav(1, 0, 7);
+    other[2] = (other[2] & !0x3fff) | 7;
+    assert_eq!(texture_span(&store, &other, true), Err(name::TEXTURE_3D_UAV_DEPTH));
     rig.flush(&mut store);
 }

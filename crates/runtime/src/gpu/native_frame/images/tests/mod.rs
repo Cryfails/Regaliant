@@ -32,6 +32,7 @@ mod stagingretire;
 mod createinfo;
 mod formats;
 mod covcb2t;
+mod covdesc2t6;
 mod covcb2t2m;
 mod covcb2t2r;
 mod covcb2t2r2a;

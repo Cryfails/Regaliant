@@ -2489,7 +2489,8 @@ fn observe_image(cx: &Ctx<'_>, raw: &[u32; 8], write: bool, read: bool, uses: Im
     let view = crate::gpu::native_frame::images::view_range(&t);
     let (lo, hi) = if write { (view.0, view.0) } else { uses.reach.levels(view.0, view.1, t.min_lod) };
     let layers = super::super::images::texture_layers(raw);
-    let bytes = super::super::images::texture_bytes(raw);
+    // (One rule for a draw's storage image and a dispatch's: a 3D UAV T# of a level above 0 spans the volume the store holds, covdesc2t5.)
+    let bytes = super::super::images::texture_span(&*cx.images, raw, write);
     // The storage read uses view contents and taint. Its legacy survey also
     // reports possible byte writers, which do not decide the storage read.
     let hit = bytes.is_ok_and(|range| cx.unrun.covers_memory(range));

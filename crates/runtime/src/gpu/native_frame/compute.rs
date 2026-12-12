@@ -3335,7 +3335,7 @@ pub(super) enum Bound {
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
     /// `border`: the border colour mapping the sampler object carries (`images::border_map`). `compare`: the row of the comparing
     /// form of the S# (`compare.rs`): the sampler has `compareEnable` and the S# DEPTH_COMPARE_FUNC as its `compareOp`.
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8>, table: super::bordertable::BorderTable },
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8>, table: super::bordertable::BorderTable, lod_floor: u16 },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]> },
@@ -6225,7 +6225,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             compute_decision!(trace, epoch0, SAMPLER_BINDING, make_sampler_binding(&mut *cx.images, &s, row.compare, SampleUses::default()))
                                 .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?
                         };
-                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare, perf_mod: None, table: Default::default() });
+                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare, perf_mod: None, table: Default::default(), lod_floor: 0 });
                     }
                 }
                 ResKind::ImageTable => {
@@ -6461,28 +6461,41 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 };
                 if !pairs.iter().any(|p| p.1 == res) {
                     let mut maps: Vec<Option<(u16, bool)>> = Vec::new();
+                    let mut floors: Vec<u16> = Vec::new();
                     for &(img, smp) in plan.inst_res.values() {
                         if smp != Some(res) {
                             continue;
                         }
                         let t = image_t(&bound, img);
+                        // The sampler's clamp of the T# MIN_LOD past the view (`images::sampler_lod_floor`, covdesc2t6 R1; a T# the device reads has none the CPU knows: 0).
+                        let f = t.as_ref().map_or(0, super::images::sampler_lod_floor);
+                        if !floors.contains(&f) {
+                            floors.push(f);
+                        }
                         let m = unresolved(t)?;
                         if !maps.contains(&m) {
                             maps.push(m);
                         }
                     }
+                    // One sampler object holds one clamp (the fixed layout has no pair rows): images that need different ones of this S# are `sampler_min_lod_fixed_layout`.
+                    let floor = match floors.as_slice() {
+                        [] => 0,
+                        [f] => *f,
+                        _ => return Err(Why::at(super::draw::refusal::SAMPLER_MIN_LOD_FIXED_LAYOUT, at.packet)),
+                    };
                     let map = match maps.as_slice() {
                         [] => None,
                         [m] => *m,
                         _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
                     };
-                    if map.is_some() || reads {
-                        let made = compare::sampler_of(&mut *cx.images, &words, compare, SampleUses { border_dst_sel: map, ..base }).map_err(named)?;
-                        if let Bound::Sampler { sampler, border, perf_mod, table, .. } = &mut bound[k] {
+                    if map.is_some() || reads || floor != 0 {
+                        let made = compare::sampler_of(&mut *cx.images, &words, compare, SampleUses { border_dst_sel: map, lod_floor: floor, ..base }).map_err(named)?;
+                        if let Bound::Sampler { sampler, border, perf_mod, table, lod_floor, .. } = &mut bound[k] {
                             *sampler = made;
                             *border = map;
                             *perf_mod = base.perf_mod;
                             *table = base.border_table;
+                            *lod_floor = floor;
                         }
                     }
                     continue;
@@ -6499,17 +6512,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // The pair rows of this sampler: the sampler objects made once for each distinct (mapping, perf_mod). The perf_mod is the one of
                 // the pair's own image (`rres_sampler::perf_mod_of_use`: the secondary LOD bias of the S# is scaled by the T# perf_mod), so one S#
                 // used with images of different perf_mod has an object for each.
-                let mut made: Vec<((Option<(u16, bool)>, Option<u8>), usize)> = Vec::new();
-                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, key: (Option<(u16, bool)>, Option<u8>), pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
+                let mut made: Vec<((Option<(u16, bool)>, Option<u8>, u16), usize)> = Vec::new();
+                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, key: (Option<(u16, bool)>, Option<u8>, u16), pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
                     if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == key) {
                         return Ok(s);
                     }
-                    let s = compare::sampler_of(images, &words, compare, SampleUses { border_dst_sel: key.0, perf_mod: key.1, ..base }).map_err(named)?;
-                    pair_samplers.push((binding, s, Key::ssharp_full(&words, compare, key.0, key.1, base.border_table)));
+                    let s = compare::sampler_of(images, &words, compare, SampleUses { border_dst_sel: key.0, perf_mod: key.1, lod_floor: key.2, ..base }).map_err(named)?;
+                    pair_samplers.push((binding, s, Key::ssharp_full(&words, compare, key.0, key.1, base.border_table, key.2)));
                     made.push((key, pair_samplers.len() - 1));
                     Ok(pair_samplers.len() - 1)
                 };
                 let perf_of = |t: Option<&[u32; 8]>| compare::perf_mod_of_use(words, t);
+                // The sampler's clamp of the pair's own image (`images::sampler_lod_floor`, covdesc2t6 R1): one object for each image of a sampler held per pair.
+                let floor_of = |t: Option<&[u32; 8]>| t.map_or(0, super::images::sampler_lod_floor);
                 for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
                     if empty_table(img) {
                         continue;
@@ -6534,20 +6549,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let none_map = if entries.is_some() { None } else { unresolved(None)? };
                         // (The null slot's image is read by nothing a bias scales: it takes the perf_mod of the table's first entry, as the draw's.)
                         let none_perf = entries.and_then(|e| e.first()).and_then(|(_, t, _)| perf_of(Some(t)));
-                        let none = sampler_for(&mut *cx.images, (none_map, none_perf), &mut pair_samplers)?;
+                        let none = sampler_for(&mut *cx.images, (none_map, none_perf, 0), &mut pair_samplers)?;
                         for e in 0..extent.len {
                             pair_fills.push((row.at(e), none));
                         }
                         for (e, t, _) in entries.into_iter().flatten() {
-                            let key = (unresolved(Some(*t))?, perf_of(Some(t)));
-                            if key != (none_map, none_perf) {
+                            let key = (unresolved(Some(*t))?, perf_of(Some(t)), floor_of(Some(t)));
+                            if key != (none_map, none_perf, 0) {
                                 let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                                 pair_fills.push((row.at(*e as usize), s));
                             }
                         }
                     } else {
                         let t = image_t(&bound, img);
-                        let key = (unresolved(t)?, perf_of(t.as_ref()));
+                        let key = (unresolved(t)?, perf_of(t.as_ref()), floor_of(t.as_ref()));
                         let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                         pair_fills.push((row, s));
                     }
@@ -6694,8 +6709,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Sampler { res, binding, sampler, words, border, compare, perf_mod, table } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp_full(words, *compare, *border, *perf_mod, *table)).map_err(Why::new)?;
+                    Bound::Sampler { res, binding, sampler, words, border, compare, perf_mod, table, lod_floor } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp_full(words, *compare, *border, *perf_mod, *table, *lod_floor)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
@@ -7530,7 +7545,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     cx.images.refused_write_levels(t.base, super::images::view_range(&t).0, super::images::view_range(&t).1, super::images::texture_layers(&w));
                     cx.images.unrun_texture_write(&w);
                     cx.unrun.taint_image(t.base, super::issue::taint::ALL);
-                    match super::images::texture_write_bytes(&w) {
+                    match super::images::texture_write_span(&*cx.images, &w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {
                             unknown.get_or_insert(why);
@@ -8298,8 +8313,8 @@ fn take_image(
     }
     // A texture a skipped buffer write may have overwritten (an image a skipped command would have
     // written is the image store's: `read_before_write` by the surface's base).
-    // (A 3D UAV T# of a level above 0 spans the memory of the volume the store holds: `ImageStore::uav_level_words`, covdesc2t4.)
-    let bytes = super::images::texture_bytes(&images.uav_level_words(w, written).unwrap_or(*w)).ok();
+    // (A 3D UAV T# of a level above 0 spans the memory of the volume the store holds, as a draw's storage image does: `images::texture_span`, covdesc2t4, covdesc2t5.)
+    let bytes = super::images::texture_span(&*images, w, written).ok();
     // (The roots of a taint: the commands that wrote the image or the memory.)
     let roots = |base: u64, range: Option<GuestRange>| {
         let mut v = unrun.image_taint_roots(base).unwrap_or_default();

@@ -1637,6 +1637,11 @@ impl Arena for GpuArena {
         self.save_holes.iter().find(|(n, a)| !block_kind(n) && *a == base && !is_synced(&synced, n, *a)).map(|(n, _)| n.as_str())
     }
 
+    /// The save's map table of the frame (`FileHost`, `ptrext::SavedMaps`).
+    fn pointer_extent(&self, base: u64, write: bool) -> Result<u64, &'static str> {
+        super::super::effects::Host::pointer_extent(&*self.host, base, write)
+    }
+
     fn gpu_image_from(&self, base: u64) -> Option<u64> {
         let synced = self.synced.lock();
         let mut from = base;

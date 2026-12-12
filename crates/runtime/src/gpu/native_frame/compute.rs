@@ -5555,6 +5555,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut device_ranged = false;
         // `--run-all`: every such read, with the commands it comes from (the dispatch runs and is tainted by each).
         let mut taints: Vec<(&'static str, u64, Vec<u64>)> = Vec::new();
+        // The resources bound by their map extent (`ptrext`), for the census row `buffer_unbounded_arena_run`.
+        let mut map_bound = 0u32;
         for (i, res) in plan.resources.iter().enumerate() {
             watch.resource(i);
             #[cfg(feature = "live5-timing")]
@@ -5687,13 +5689,33 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let (base, bytes) = bindings.global_range(&guest, res, &user, code_base, table_bytes)?;
                         (base, bytes, 0, u32::MAX)
                     };
+                    // A pointer (or a V# that checks no offset) whose extent no proof gives, read by address in a stage translated with the
+                    // refusal ring, whose shader compares every lane with the bound length and names a lane past it: bound by the game's own
+                    // GPU-visible mapping that holds its base (`ptrext::pointer_extent`; written ones too, with PROT_GPU_WRITE). Read by address,
+                    // the VkBuffer behind it (the arena run) is the device's limit, so no storage limit applies. A base the rule refuses keeps
+                    // the refusal, with the rule's name as its detail. A stage whose globals are all proven never takes this path.
+                    let (size, extent_refused) = match size {
+                        None if addressed && cx.ring != 0 && !res.formatted => {
+                            match super::ptrext::pointer_extent(cx.io.arena, &*cx.images, base, res.written, None) {
+                                Ok(bound) => {
+                                    map_bound += 1;
+                                    (Some(bound.len), None)
+                                }
+                                Err(name) => (None, Some(name)),
+                            }
+                        }
+                        size => (size, None),
+                    };
                     let len = match compute_decision!(trace, epoch0, BUFFER_SIZE, require_buffer_size_with(|| super::ranges::require_bytes_with(size, res.kind, watch))) {
                         Ok(len) => len,
                         Err(name) if run_all && addressed && cx.ring != 0 && !res.written => {
-                            taints.push((name, base, Vec::new()));
+                            taints.push((extent_refused.unwrap_or(name), base, Vec::new()));
                             0
                         }
-                        Err(name) => return Err(Why::at(name, base)),
+                        Err(name) => return Err(match extent_refused {
+                            Some(rule) => Why::named(name, rule, base),
+                            None => Why::at(name, base),
+                        }),
                     };
                     let range = GuestRange { base, len };
                     let window = (watch.enabled() && !addressed).then(|| super::ranges::StorageWindowVisits::new(watch));
@@ -6076,6 +6098,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     bound.push(Bound::Table { res: i, binding: slot.binding, spec: slot.spec, entries, failed, len: read.len() as u32, classed });
                 }
             }
+        }
+        if map_bound > 0 {
+            cx.images.note_arena_runs(map_bound);
         }
 
         #[cfg(feature = "live5-timing")]

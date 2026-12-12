@@ -875,6 +875,9 @@ impl<D: ReplayDiagnostics, P: PicturePolicy> Host for QueueHost<D, P> {
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.sh.host.mapped(a, len)
     }
+    fn pointer_extent(&self, base: u64, write: bool) -> Result<u64, &'static str> {
+        self.sh.host.pointer_extent(base, write)
+    }
 
     fn check_read(&self, a: u64, len: u64, name: &'static str) -> bool {
         let current = if <D::WhatIf as WhatIfPolicy>::ENABLED && let Some((at, _)) = self.cp_packet() {

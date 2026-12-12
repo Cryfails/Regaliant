@@ -567,6 +567,11 @@ impl Arena for LiveArena {
         self.host.gpu_image_from(base)
     }
 
+    /// The host's map table (`LiveHost`: the kernel's live table; `ReplayHost`: the save's).
+    fn pointer_extent(&self, base: u64, write: bool) -> Result<u64, &'static str> {
+        self.host.pointer_extent(base, write)
+    }
+
     fn non_resident(&self, r: GuestRange) -> bool {
         self.host.non_resident(r)
     }
@@ -649,6 +654,10 @@ impl Arena for QueueArena<'_> {
 
     fn device_runs(&self) -> Option<DeviceRuns> {
         self.inner.device_runs()
+    }
+
+    fn pointer_extent(&self, base: u64, write: bool) -> Result<u64, &'static str> {
+        self.inner.pointer_extent(base, write)
     }
 }
 
@@ -3677,6 +3686,9 @@ impl Host for GuardHost {
     }
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.inner.mapped(a, len)
+    }
+    fn pointer_extent(&self, base: u64, write: bool) -> Result<u64, &'static str> {
+        self.inner.pointer_extent(base, write)
     }
     fn display(&self, index: i32) -> Option<FlipInfo> {
         self.inner.display(index)

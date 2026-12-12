@@ -47,6 +47,7 @@ pub mod fillproof;
 pub(crate) mod fixcompc;
 mod guest;
 mod ranges;
+pub mod ptrext;
 pub mod hostlife;
 pub mod imagelife;
 pub mod flipstats;

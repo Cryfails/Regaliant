@@ -105,6 +105,11 @@ pub trait Host: Send + Sync {
     }
     /// The range is mapped and readable.
     fn mapped(&self, a: u64, len: u64) -> bool;
+    /// See `Arena::pointer_extent`: the reach of an unproven pointer from the game's own map table. The default (a host with no
+    /// map table): `global_extent_no_map_table`.
+    fn pointer_extent(&self, _base: u64, _write: bool) -> Result<u64, &'static str> {
+        Err(super::ptrext::name::GLOBAL_EXTENT_NO_MAP_TABLE)
+    }
     /// Whether a reader can get this range from the CPU view. Replay records a named hole on refusal.
     fn check_read(&self, _a: u64, _len: u64, _hole: &'static str) -> bool {
         true
@@ -369,6 +374,11 @@ impl Host for LiveHost {
 
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.valid(a, len) && crate::mem::readable(a, len)
+    }
+
+    /// The kernel's live table (`ptrext::live_map_extent`, a per-thread copy kept while `MAP_GEN` stays).
+    fn pointer_extent(&self, base: u64, write: bool) -> Result<u64, &'static str> {
+        super::ptrext::live_map_extent(base, write)
     }
 
     fn rd32(&self, a: u64) -> u32 {

@@ -125,6 +125,8 @@ pub(crate) struct ReplayHost {
     noted: Mutex<Noted>,
     /// The calls kept while recording was on (the carry's line prints them).
     wrote_calls: AtomicU64,
+    /// The frame's saved map table, read once per frame (`Host::pointer_extent`).
+    maps: super::super::ptrext::SavedMaps,
 }
 
 impl ReplayHost {
@@ -148,6 +150,7 @@ impl ReplayHost {
             recording: AtomicBool::new(false),
             noted: Mutex::new(Noted::default()),
             wrote_calls: AtomicU64::new(0),
+            maps: Default::default(),
         })
     }
 
@@ -217,6 +220,10 @@ impl Host for ReplayHost {
     }
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.inner.mapped(a, len)
+    }
+    /// The save's map table of the frame the host answers for (`ptrext::SavedMaps`), not the process's own.
+    fn pointer_extent(&self, base: u64, write: bool) -> Result<u64, &'static str> {
+        self.maps.extent(&self.save, self.frame(), base, write)
     }
     fn check_read(&self, a: u64, len: u64, hole: &'static str) -> bool {
         self.inner.check_read(a, len, hole)

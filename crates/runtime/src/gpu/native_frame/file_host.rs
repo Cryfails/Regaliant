@@ -929,6 +929,8 @@ pub struct FileHost {
     /// What the reader-only pass of the frame wrote (`keep_planned_writes`): the words the frame's own commands set. A wait on
     /// such a word on a page the CPU rewrote waits for that write (`frame_start_stale`).
     planned: Mutex<super::issue::arena::RangeSet>,
+    /// The frame's saved map table, read once per frame (`Host::pointer_extent`).
+    maps: super::ptrext::SavedMaps,
 }
 
 /// NFSAVE4 records map generations and submission ordinals on separate
@@ -969,6 +971,7 @@ impl FileHost {
             cpuw: Mutex::new(None),
             wrote: Mutex::new(Default::default()),
             planned: Mutex::new(Default::default()),
+            maps: Default::default(),
         })
     }
 
@@ -1347,6 +1350,11 @@ impl Host for FileHost {
 
     fn mapped(&self, a: u64, len: u64) -> bool {
         self.valid(a, len)
+    }
+
+    /// The save's map table of the frame the host runs (`ptrext::SavedMaps`).
+    fn pointer_extent(&self, base: u64, write: bool) -> Result<u64, &'static str> {
+        self.maps.extent(&self.save, self.frame(), base, write)
     }
 
     fn rd32(&self, a: u64) -> u32 {

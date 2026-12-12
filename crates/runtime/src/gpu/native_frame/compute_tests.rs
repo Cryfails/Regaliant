@@ -5104,3 +5104,112 @@ fn allwhy_keeps_independent_packet_and_missing_applied_compute_registers() {
     assert!(evidence.contains(refusal::SET_BASE_UNKNOWN));
     assert_eq!(regvalid::dispatch(&regs), Err(first));
 }
+
+/// The extent of a pointer no proof bounds (`ptrext`): the game's own GPU-visible mapping run that holds its base, cut at the engine's
+/// newer image, the device's reported limit, the shader's 32-bit length and the arena run; every refusal named.
+mod ptrext_rule {
+    use super::super::ptrext::{self, PointerBind, fixture::{MapArena, rec}, name, pointer_extent, map_run_extent};
+    use super::super::compute::GuestRange;
+    use super::super::issue::seam::{Arena, BufRef, hole};
+    use crate::mem::{PROT_CPU_READ, PROT_CPU_WRITE, PROT_GPU_READ, PROT_GPU_WRITE};
+
+    const A: u64 = 0x10_0000_0000;
+    const GR: u32 = PROT_GPU_READ | PROT_CPU_READ;
+    const GRW: u32 = PROT_GPU_READ | PROT_GPU_WRITE | PROT_CPU_READ | PROT_CPU_WRITE;
+    const CPU: u32 = PROT_CPU_READ | PROT_CPU_WRITE;
+
+    fn arena(recs: Vec<crate::mem::MapRec>) -> MapArena {
+        MapArena { recs: Some(recs), run: (0, u64::MAX), image: None }
+    }
+    fn bind(a: &MapArena, base: u64, write: bool, cap: Option<u64>) -> Result<PointerBind, &'static str> {
+        pointer_extent(a, &crate::gpu::native_frame::images::NativeImages::new(), base, write, cap)
+    }
+
+    #[test]
+    fn ptrext_base_inside_a_gpu_readable_map() {
+        let a = arena(vec![rec(A, 0x1_0000, GR)]);
+        assert_eq!(bind(&a, A + 0x100, false, None), Ok(PointerBind { len: 0x1_0000 - 0x100, cut: None }));
+        assert_eq!(bind(&a, A, false, None), Ok(PointerBind { len: 0x1_0000, cut: None }));
+    }
+
+    #[test]
+    fn ptrext_gpu_neighbours_join_and_a_cpu_only_neighbour_or_gap_stops() {
+        let recs = vec![rec(A, 0x1000, GR), rec(A + 0x1000, 0x2000, GRW), rec(A + 0x3000, 0x1000, CPU), rec(A + 0x4000, 0x1000, GR)];
+        assert_eq!(map_run_extent(&recs, A + 0x10, false), Ok(0x3000 - 0x10));
+        assert_eq!(map_run_extent(&recs, A + 0x4000, false), Ok(0x1000), "past the CPU-only map: its own run");
+        let gap = vec![rec(A, 0x1000, GR), rec(A + 0x2000, 0x1000, GR)];
+        assert_eq!(map_run_extent(&gap, A, false), Ok(0x1000), "a gap ends the run");
+        let mut reserved = rec(A + 0x1000, 0x1000, GR);
+        reserved.kind = crate::mem::VmaKind::Reserved.code();
+        assert_eq!(map_run_extent(&[rec(A, 0x1000, GR), reserved], A, false), Ok(0x1000), "a reservation ends the run");
+    }
+
+    #[test]
+    fn ptrext_a_write_needs_gpu_write() {
+        let recs = vec![rec(A, 0x1000, GRW), rec(A + 0x1000, 0x1000, GR)];
+        assert_eq!(map_run_extent(&recs, A, true), Ok(0x1000), "a read-only neighbour ends a written run");
+        assert_eq!(map_run_extent(&recs, A, false), Ok(0x2000));
+        assert_eq!(map_run_extent(&recs, A + 0x1000, true), Err(name::GLOBAL_BASE_UNMAPPED));
+        assert_eq!(bind(&arena(recs), A + 0x1000, true, None), Err(name::GLOBAL_BASE_UNMAPPED));
+    }
+
+    #[test]
+    fn ptrext_image_cut_shorter_than_the_map() {
+        let mut a = arena(vec![rec(A, 0x10_0000, GR)]);
+        a.image = Some(A + 0x400);
+        assert_eq!(bind(&a, A, false, None), Ok(PointerBind { len: 0x400, cut: Some(name::GLOBAL_EXTENT_IMAGE_CUT) }));
+        // An image above the run cuts nothing.
+        a.image = Some(A + 0x20_0000);
+        assert_eq!(bind(&a, A, false, None), Ok(PointerBind { len: 0x10_0000, cut: None }));
+    }
+
+    #[test]
+    fn ptrext_base_in_a_gap_is_named() {
+        let a = arena(vec![rec(A, 0x1000, GR), rec(A + 0x2000, 0x1000, GR)]);
+        assert_eq!(bind(&a, A + 0x1800, false, None), Err(name::GLOBAL_BASE_UNMAPPED));
+        assert_eq!(bind(&a, A - 4, false, None), Err(name::GLOBAL_BASE_UNMAPPED));
+        assert_eq!(map_run_extent(&[], A, false), Err(name::GLOBAL_BASE_UNMAPPED));
+        assert_eq!(bind(&arena(vec![rec(A, 0x1000, CPU)]), A, false, None), Err(name::GLOBAL_BASE_UNMAPPED), "CPU-only base");
+    }
+
+    #[test]
+    fn ptrext_device_limit_clamp_with_a_made_up_device_report() {
+        // A made-up device that reports maxStorageBufferRange = 0x1800 (not a power of two, no real card).
+        struct Report { max_storage_buffer_range: u32 }
+        let made_up = Report { max_storage_buffer_range: 0x1802 };
+        let a = arena(vec![rec(A, 0x10_0000, GR)]);
+        let cap = Some(u64::from(made_up.max_storage_buffer_range));
+        assert_eq!(bind(&a, A, false, cap), Ok(PointerBind { len: 0x1800, cut: Some(name::GLOBAL_EXTENT_OVER_DEVICE_LIMIT) }), "clamped, whole dwords");
+        // A limit above the run cuts nothing.
+        assert_eq!(bind(&a, A, false, Some(1 << 30)), Ok(PointerBind { len: 0x10_0000, cut: None }));
+    }
+
+    #[test]
+    fn ptrext_over_4g_clamps_to_the_shader_length() {
+        let a = arena(vec![rec(A, 8 << 30, GR)]);
+        assert_eq!(bind(&a, A, false, None), Ok(PointerBind { len: ptrext::SHADER_LEN_MAX, cut: Some(name::GLOBAL_EXTENT_OVER_4G) }));
+    }
+
+    #[test]
+    fn ptrext_the_arena_run_end_cuts_as_arena_gap() {
+        let mut a = arena(vec![rec(A, 0x10_0000, GR)]);
+        a.run = (A - 0x1000, A + 0x2003);
+        assert_eq!(bind(&a, A, false, None), Ok(PointerBind { len: 0x2000, cut: Some(name::ARENA_GAP) }));
+        a.run = (A + 0x10, A + 0x2000);
+        assert_eq!(bind(&a, A, false, None), Ok(PointerBind { len: 0, cut: Some(name::ARENA_GAP) }), "no device run behind the base: every lane named");
+    }
+
+    #[test]
+    fn ptrext_no_map_table_refuses() {
+        let a = MapArena { recs: None, run: (0, u64::MAX), image: None };
+        assert_eq!(bind(&a, A, false, None), Err(name::GLOBAL_EXTENT_NO_MAP_TABLE));
+        // The seam's default (an arena that has no table) is the same refusal.
+        struct Bare;
+        impl Arena for Bare {
+            fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err(hole::ARENA_GAP) }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { Err("none") }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        }
+        assert_eq!(Arena::pointer_extent(&Bare, A, false), Err(name::GLOBAL_EXTENT_NO_MAP_TABLE));
+    }
+}

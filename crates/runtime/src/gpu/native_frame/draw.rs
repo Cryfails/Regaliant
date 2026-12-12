@@ -346,6 +346,8 @@ pub struct StageIo {
     pub ring_global: bool,
     pub ring_buffer: bool,
     null_reads: Vec<usize>,
+    /// Per resource bound by its map extent (`bind_map_extents`, `ptrext`): the bound length, or the rule's refusal name.
+    map_extent: Vec<(usize, Result<u64, &'static str>)>,
     /// Per resource: what the stage's accesses can reach from the V#'s base, `(proven_extent, proven_index)` of a buffer (`rdna::analysis::Resource::reach`:
     /// the bytes are the first plus the second times the V#'s stride); None where the analysis proves none.
     pub reach: Vec<Option<(u32, u32)>>,
@@ -503,6 +505,7 @@ impl StageIo {
             ring_global: false,
             ring_buffer: false,
             null_reads: Vec::new(),
+            map_extent: Vec::new(),
             reach: plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: false,
@@ -611,6 +614,7 @@ impl StageIo {
             ring_global: tr::global_ring_of_form(&tr.plan, &tr.spec, store_form),
             ring_buffer: tr::buffer_ring_of_form(&tr.plan, &tr.spec, store_form),
             null_reads: Vec::new(),
+            map_extent: Vec::new(),
             reach: tr.plan.resources.iter().map(|r| if r.kind == rdna::analysis::ResKind::Buffer { r.proven_extent.map(|e| (e, r.proven_index)) } else { None }).collect(),
             swz_use: tr.plan.resources.iter().map(super::fmtbuf::SwzUse::of).collect(),
             wave64: tr.spec.wave64,
@@ -2581,6 +2585,39 @@ impl StageIo {
     }
 
 
+    /// The resources whose extent no proof gives and whose every lane the translated shader checks against the bound length (a global
+    /// pointer of a stage with the global ring, `ring_global`; a V# that checks no offset, `names_unchecked`, outside the texel and attribute
+    /// forms) are bound by the game's own GPU-visible mapping that holds their base (`ptrext::pointer_extent`; a written one needs
+    /// PROT_GPU_WRITE). Read by address, the VkBuffer behind the range (the arena run) is the device's limit. A base the rule refuses keeps
+    /// the resource unbounded, with the rule's name for the run-all stand-in. Returns how many were bound (the census row
+    /// `buffer_unbounded_arena_run`). A stage whose globals are all proven binds exactly as before. Cost: one map lookup, one image cut
+    /// and one arena locate per such resource.
+    pub(super) fn bind_map_extents(&mut self, arena: &dyn super::issue::seam::Arena, images: &dyn ImageStore) -> u32 {
+        self.map_extent.clear();
+        if !self.addressing.on {
+            return 0;
+        }
+        let mut bound = 0;
+        for i in 0..self.resources.len() {
+            let base = match &self.resources[i] {
+                Resolved::Global(base, None) if self.ring_global => *base,
+                Resolved::Buffer(v) if self.names_unchecked(i) && !self.fmt.has_form(i, Form::Attribute)
+                    && !self.fmt.has_form(i, Form::Texel)
+                    && self.buffer(i) == Err(refusal::BUFFER_UNBOUNDED) => v.base,
+                _ => continue,
+            };
+            let extent = super::ptrext::pointer_extent(arena, images, base, self.is_written(i), None).map(|b| b.len);
+            bound += u32::from(extent.is_ok());
+            self.map_extent.push((i, extent));
+        }
+        bound
+    }
+
+    /// The length `bind_map_extents` bound resource `res` to.
+    fn map_len(&self, res: usize) -> Option<u64> {
+        self.map_extent.iter().find(|(i, _)| *i == res).and_then(|(_, e)| e.ok())
+    }
+
     /// Only address-based reads with bounds checks can use a zero-length
     /// substitute. Unknown writers go through the ordinary skip/taint path.
     fn use_null_reads(&mut self, stood: &mut Vec<taint::StandIn>) {
@@ -2588,9 +2625,11 @@ impl StageIo {
             return;
         }
         for (i, resource) in self.resources.iter().enumerate() {
-            if self.is_written(i) {
+            if self.is_written(i) || self.map_len(i).is_some() {
                 continue;
             }
+            // A base the map-extent rule refused names that rule.
+            let rule = self.map_extent.iter().find(|(k, _)| *k == i).and_then(|(_, e)| e.err());
             let (addr, hole) = match resource {
                 Resolved::Global(base, None) if self.ring_global => (*base, refusal::BUFFER_UNBOUNDED_GLOBAL),
                 Resolved::Buffer(v) if self.names_unchecked(i) && !self.fmt.has_form(i, Form::Attribute)
@@ -2599,7 +2638,7 @@ impl StageIo {
                 _ => continue,
             };
             self.null_reads.push(i);
-            stood.push(taint::StandIn { name: "buffer_empty_unproven_range", hole, addr });
+            stood.push(taint::StandIn { name: "buffer_empty_unproven_range", hole: rule.unwrap_or(hole), addr });
         }
     }
 
@@ -2669,14 +2708,14 @@ impl StageIo {
                         // The replay substitute below supplies the length.
                         None
                     } else {
-                        super::ranges::linear_bytes_with(v, || self.reach.get(res).copied().flatten(), watch)
+                        super::ranges::linear_bytes_with(v, || self.reach.get(res).copied().flatten(), watch).or_else(|| self.map_len(res))
                     }
                 }),
                 v.stride,
                 v.index_limit(),
                 rdna::analysis::ResKind::Buffer,
             ),
-            Some(Resolved::Global(base, n)) => (*base, *n, 0, u32::MAX, rdna::analysis::ResKind::Global),
+            Some(Resolved::Global(base, n)) => (*base, n.or_else(|| self.map_len(res)), 0, u32::MAX, rdna::analysis::ResKind::Global),
             _ => return Err(refusal::BINDING_MISMATCH),
         };
         let len = if self.null_reads.contains(&res) { 0 } else { super::ranges::require_bytes_with(size, kind, watch)? };
@@ -7060,6 +7099,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // PS_INVOKE_DISABLE with a plane bound: the pixel stage never runs, the draw is decided as one with no pixel stage (`targetstate`).
         made.drop_uninvoked_pixel(regs);
+        if cx.ring != 0 {
+            let mut bound = 0;
+            for io in std::iter::once(&mut made.vertex).chain(made.pixel.as_mut()) {
+                bound += io.bind_map_extents(cx.io.arena, &*cx.images);
+            }
+            if bound > 0 {
+                cx.images.note_arena_runs(bound);
+            }
+        }
         if run_all && cx.ring != 0 {
             for io in std::iter::once(&mut made.vertex).chain(made.pixel.as_mut()) {
                 io.use_null_reads(&mut self.stood);

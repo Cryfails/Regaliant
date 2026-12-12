@@ -831,6 +831,8 @@ pub struct SpineRecorder {
     /// Another number each time a batch's command buffer is begun (`Recorder::recording`: what a bound table is valid for; a pooled
     /// command buffer keeps its handle across batches).
     recording: u64,
+    /// The timeline value of the batch this recorder's state is for (0: none yet); another value is a new batch (`begin`).
+    batch: u64,
     /// The write epoch (`Recorder::write_epoch`) and what the recorder owes after a read or a write through an address no range names:
     /// the same state and rules as the replay recorder (`issue/barrier.rs`).
     unb: Unbounded,
@@ -841,6 +843,20 @@ pub struct SpineRecorder {
     /// buffer): if a wait for another queue closes the batch between two of them, they are declared again in the new batch (`carry`).
     pending_images: Vec<ImageUse>,
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
+}
+
+/// The steps every batch of a game queue starts with, run once by `Spine::open_cmd_batch` whoever opens the batch's command buffer (the live
+/// recorder's first command, or a same-queue wait's barrier), under the queue's lock, before anything is recorded in `cb` (`value` is the
+/// batch's timeline value):
+/// 1. the game's GPU stamp blocks start a new batch (`CmdOps::batch_begin`: a stamp of a later batch never joins an earlier batch's block);
+/// 2. the begin barrier (`CmdOps::barrier_all`): Vulkan synchronization2, "the first synchronization scope includes all commands that occur
+///    earlier in submission order" than the barrier, so it orders every earlier batch's writes on the queue before this batch's reads and
+///    writes (a command buffer boundary is no dependency by itself);
+/// 3. the GPU timer's begin stamp (`CmdOps::gpu_stamp`, paired with the end stamp the spine's batch-end hook writes).
+fn begin_steps(ops: &dyn CmdOps, slot: usize, cb: vk::CommandBuffer, value: u64) {
+    ops.batch_begin(slot, cb);
+    ops.barrier_all(cb);
+    ops.gpu_stamp(slot, cb, false, value);
 }
 
 /// Most times a carry starts over because a later use of the same command needs another wait (never expected above one or two).
@@ -854,9 +870,9 @@ impl SpineRecorder {
         let a = arena.clone();
         let l = leaf.clone();
         let o = ops.clone();
-        // (The game's GPU stamp blocks: a batch's block is booked for that batch alone, whoever opens the batch's command buffer.)
+        // (The begin steps of every batch, whoever opens its command buffer: the recorder's first command or a same-queue wait's barrier.)
         let ob = ops.clone();
-        spine.set_batch_begin(Box::new(move |slot, cmd| ob.batch_begin(slot, vk::CommandBuffer::from_raw(cmd))));
+        spine.set_batch_begin(Box::new(move |slot, cmd, value| begin_steps(&*ob, slot, vk::CommandBuffer::from_raw(cmd), value)));
         spine.set_batch_end(Box::new(move |slot, cmd| {
             let cb = vk::CommandBuffer::from_raw(cmd);
             // (L4: an open rendering instance ends first. The barriers that return the images come after it, and so does vkEndCommandBuffer:
@@ -876,6 +892,7 @@ impl SpineRecorder {
             hazards: Hazards::default(),
             failed: Cell::new(None),
             recording: 1,
+            batch: 0,
             unb: Unbounded::default(),
             leaf,
             pending_images: Vec::new(),
@@ -889,17 +906,17 @@ impl SpineRecorder {
         self.leaf.close_if(self.cb);
     }
 
-    /// The open batch's command buffer. A batch's first use begins with a memory barrier (an earlier batch's writes on this
-    /// queue are visible to it) and forgets the hazards. None: the queue could not give one (noted for `failed`).
+    /// The open batch's command buffer. A batch's first use forgets the hazards (the batch began with a memory barrier: `begin_steps`, run by
+    /// whoever opened its command buffer). None: the queue could not give one (noted for `failed`).
     fn begin(&mut self) -> Option<vk::CommandBuffer> {
-        match self.spine.open_cmd_new(self.slot) {
-            Ok((raw, fresh)) => {
+        match self.spine.open_cmd_batch(self.slot) {
+            Ok((raw, value, _)) => {
                 self.cb = vk::CommandBuffer::from_raw(raw);
-                if fresh {
-                    self.ops.barrier_all(self.cb);
-                    self.ops.gpu_stamp(self.slot, self.cb, false, self.spine.open_value(self.slot));
+                // (A batch another call began, a same-queue wait's barrier, ran the begin steps already: only this recorder's own state starts over.)
+                if value != self.batch {
+                    self.batch = value;
                     self.hazards.reset();
-                    // (That barrier covers both debts: every earlier command of the queue is ordered before the batch.)
+                    // (The begin barrier covers both debts: every earlier command of the queue is ordered before the batch.)
                     self.unb.settle();
                     self.recording += 1;
                 }
@@ -5812,6 +5829,100 @@ mod tests {
         // A read, which writes nothing, books nothing.
         r.queue.rec.lock().buffer_use(r.buf(a + 0x2000, 0x80), Use::Read);
         assert_eq!(r.arena.pending(), (1, 0));
+    }
+
+    // ---- the begin steps of every batch (`begin_steps`), whoever opens the batch's command buffer ----
+
+    /// A [`LogOps`] that also logs the begin steps the engine's device does not log by default: the game's stamp block start and the GPU timer's stamps.
+    struct BeginOps(LogOps);
+
+    impl CmdOps for BeginOps {
+        fn barrier_all(&self, cb: vk::CommandBuffer) {
+            self.0.barrier_all(cb)
+        }
+        fn barrier_cp(&self, cb: vk::CommandBuffer) {
+            self.0.barrier_cp(cb)
+        }
+        fn image_barrier(&self, cb: vk::CommandBuffer, i: vk::Image, a: vk::ImageAspectFlags, s: ImgStep) {
+            self.0.image_barrier(cb, i, a, s)
+        }
+        fn update_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, offset: u64, data: &[u8]) {
+            self.0.update_buffer(cb, b, offset, data)
+        }
+        fn copy_buffer(&self, cb: vk::CommandBuffer, s: vk::Buffer, d: vk::Buffer, so: u64, d_off: u64, n: u64) {
+            self.0.copy_buffer(cb, s, d, so, d_off, n)
+        }
+        fn fill_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, offset: u64, size: u64, v: u32) {
+            self.0.fill_buffer(cb, b, offset, size, v)
+        }
+        fn gpu_stamp(&self, slot: usize, cb: vk::CommandBuffer, end: bool, value: u64) {
+            if !end {
+                (self.0).0.lock().push((cb.as_raw(), format!("gpu_stamp slot={slot} value={value}")));
+            }
+        }
+        fn batch_begin(&self, slot: usize, cb: vk::CommandBuffer) {
+            (self.0).0.lock().push((cb.as_raw(), format!("batch_begin slot={slot}")));
+        }
+    }
+
+    /// A spine with one game queue whose recorder's ops log the begin steps; the log, the queue's slot and the recorder.
+    fn begin_rig() -> (Arc<Spine>, usize, Log, SpineRecorder) {
+        let fake = Arc::new(Fake::default());
+        let host = Arc::new(SparseHost::new());
+        let spine = Spine::new(fake.clone(), host.clone(), quick());
+        spine.set_live();
+        let slot = spine.attach(crate::gpu::GFX, "gfx").unwrap();
+        let arena = Arc::new(LiveArena::new(host, Arc::new(OneWindow), spine.clone()));
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let leaf = Arc::new(RenderLeaf::new(Box::new(|_| {})));
+        let rec = SpineRecorder::new(spine.clone(), slot, arena, Box::new(BeginOps(LogOps(log.clone(), fake))), leaf);
+        (spine, slot, log, rec)
+    }
+
+    /// The lines logged on `cb`.
+    fn lines_on(log: &Log, cb: u64) -> Vec<String> {
+        log.lock().iter().filter(|(c, _)| *c == cb).map(|(_, w)| w.clone()).collect()
+    }
+
+    /// Must change nothing: the recorder's own open of a batch runs the same steps in the same order as before (the game's stamp block, the begin
+    /// barrier, the GPU timer's begin stamp with the batch's timeline value), once per batch, and a second command of the batch adds none.
+    #[test]
+    fn live_begin_steps_the_recorders_own_open_runs_them_once_in_order() {
+        let (spine, slot, log, mut rec) = begin_rig();
+        let before = rec.recording();
+        let value = spine.open_value(slot);
+        let cb = rec.cmd();
+        assert_ne!(cb, vk::CommandBuffer::null());
+        let want = vec![format!("batch_begin slot={slot}"), "barrier_all".to_string(), format!("gpu_stamp slot={slot} value={value}")];
+        assert_eq!(lines_on(&log, cb.as_raw()), want);
+        assert_eq!(rec.recording(), before + 1, "a batch's first command is another recording");
+        assert_eq!(rec.cmd(), cb);
+        assert_eq!(lines_on(&log, cb.as_raw()), want, "the open batch's second command begins nothing");
+        assert_eq!(rec.recording(), before + 1);
+    }
+
+    /// A same-queue wait opens the batch's command buffer before any recorder command (`Spine::order_wait` calls `open_cmd_batch`): the batch has
+    /// the game's stamp block start, the begin barrier and the GPU timer's begin stamp already, and the recorder's first command adds none of them
+    /// but is a new recording (a bound table is bound again in the new command buffer).
+    #[test]
+    fn live_begin_steps_a_batch_a_wait_opened_has_them_and_the_recorder_starts_over() {
+        let (spine, slot, log, mut rec) = begin_rig();
+        rec.cmd();
+        spine.flush(slot).unwrap();
+        let recording = rec.recording();
+        let value = spine.open_value(slot);
+        let (raw, v, fresh) = spine.open_cmd_batch(slot).unwrap();
+        assert!(fresh);
+        assert_eq!(v, value);
+        assert_eq!(
+            lines_on(&log, raw),
+            vec![format!("batch_begin slot={slot}"), "barrier_all".to_string(), format!("gpu_stamp slot={slot} value={value}")],
+            "the wait's batch carries the begin barrier and both stamps before the recorder records anything"
+        );
+        let cb = rec.cmd();
+        assert_eq!(cb.as_raw(), raw, "the recorder joins the batch the wait opened");
+        assert_eq!(lines_on(&log, raw).len(), 3, "and begins nothing again");
+        assert_eq!(rec.recording(), recording + 1, "it is another batch: bound tables are bound again");
     }
 
     // ---- L3: images across two queues ----

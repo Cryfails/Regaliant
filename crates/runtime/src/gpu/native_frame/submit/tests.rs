@@ -1941,14 +1941,41 @@ fn submit_working_device_never_reports_to_hostlife() {
 fn submit_batch_begin_hook_runs_once_per_batch_whoever_opens_it() {
     let r = Rig::new();
     let g = r.gfx();
-    let seen: Arc<Mutex<Vec<(usize, CmdId)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen: Arc<Mutex<Vec<(usize, CmdId, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let s = seen.clone();
-    r.spine.set_batch_begin(Box::new(move |slot, cmd| s.lock().push((slot, cmd))));
+    r.spine.set_batch_begin(Box::new(move |slot, cmd, value| s.lock().push((slot, cmd, value))));
+    let v1 = r.spine.open_value(g);
     let c1 = r.spine.open_cmd(g).unwrap();
     assert_eq!(r.spine.open_cmd(g), Ok(c1), "the open batch's second call does not begin a batch");
-    assert_eq!(*seen.lock(), vec![(g, c1)]);
+    assert_eq!(*seen.lock(), vec![(g, c1, v1)], "with the batch's timeline value");
     r.spine.release(g, vec![label(A, 1)]).unwrap();
+    let v2 = r.spine.open_value(g);
+    assert_ne!(v1, v2);
     let (c2, fresh) = r.spine.open_cmd_new(g).unwrap();
     assert!(fresh);
-    assert_eq!(*seen.lock(), vec![(g, c1), (g, c2)], "the next batch's buffer begins a batch again");
+    assert_eq!(*seen.lock(), vec![(g, c1, v1), (g, c2, v2)], "the next batch's buffer begins a batch again");
+}
+
+/// A same-queue wait that opens a batch's command buffer (`order_wait`) runs the begin hook, once, with the batch's value; the begin barrier the
+/// hook records has the wait barrier's scopes (`Backend::wait_barrier`), so that wait records none of its own in the batch it began. A later
+/// wait inside the same batch (no begin) does record its barrier. Must change nothing without a hook: the wait's barrier is recorded (the
+/// test `submit_wait_on_same_queue_records_one_barrier_without_a_split`).
+#[test]
+fn submit_a_wait_that_opens_the_batch_runs_the_begin_hook_and_needs_no_second_barrier() {
+    let r = Rig::new();
+    let g = r.gfx();
+    let seen: Arc<Mutex<Vec<(usize, CmdId, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    r.spine.set_batch_begin(Box::new(move |slot, cmd, value| s.lock().push((slot, cmd, value))));
+    r.spine.release(g, vec![label(X, 1)]).unwrap();
+    r.spine.write_words(g, vec![(A, 1)], None).unwrap();
+    let v1 = r.spine.open_value(g);
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 1), None), WaitEnd::Ordered);
+    let cmd = r.spine.open_cmd(g).unwrap();
+    assert_eq!(*seen.lock(), vec![(g, cmd, v1)], "the wait began the batch: the hook ran once, with its value");
+    assert!(r.fake.barriers.lock().is_empty(), "the begin barrier is the wait's barrier");
+    r.spine.write_words(g, vec![(B, 2)], None).unwrap();
+    assert_eq!(r.spine.wait_mem(g, eq_req(B, 2), None), WaitEnd::Ordered);
+    assert_eq!(r.fake.barriers.lock().as_slice(), &[cmd], "a later wait in the same batch has no begin and records its barrier");
+    assert_eq!(seen.lock().len(), 1);
 }

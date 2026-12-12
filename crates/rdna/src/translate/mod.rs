@@ -1952,6 +1952,24 @@ pub const ADDR_SWIZZLED: u32 = 1 << 1;
 pub const ADDR_INDEX_STRIDE_SHIFT: u32 = 2;
 pub const ADDR_ADD_TID: u32 = 1 << 4;
 pub const ADDR_OFFSET_CHECKED: u32 = 1 << 5;
+/// Bit 6, OFFSET_END_CHECKED: OOB_SELECT is 3 on a swizzled or ADD_TID V#, whose check is made at the end of the access (RDNA 2 ISA Table 35,
+/// "if (swizzle_en & const_stride != 0x0) OOB = (index >= NumRecords() || (offset+payload > stride)) else OOB = (offset+payload > NumRecords)",
+/// "num_records is reduced by sgpr_offset"; note 4: a dword load or store checks each component, note 3: a format access all or nothing).
+/// The lane checks `offset + bytes <= stride` for a swizzled, strided V# and `sgpr_offset + offset + bytes <= NumRecords` (the info block's
+/// limit word then holds NumRecords, `Vsharp::index_limit`) for any other, with no index check in the second case (`mem::buffer_addr_swz`).
+pub const ADDR_OFFSET_END_CHECKED: u32 = 1 << 6;
+/// Bits 7 to 9 of the kind word (covdesc2v2, COVDESC-0041 and 0045): a V# the CPU left UNDECIDED because no source gives it a result, decided only
+/// if a lane executes an access through it ("decide only what executes"): bit 7 its TYPE is not 0 (RDNA 2 ISA 8.1.8 Table 37 "Value == 0 for
+/// buffer"), bit 8 a bit of word 3 that no source lists (bits 20:19 and 25), bit 9 its FORMAT is an id no source names (78 to 127, Table 47 ends at
+/// 77) for a formatted access that reads the V#'s own format. The V# is bound as an unbound resource (no records: every access is out of range and
+/// reads 0 or drops its write, RDNA 2 ISA 8.1.4 under Table 31), and a lane that executes an access through it names itself to the refusal ring
+/// (`ring::CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED`, `CODE_BUFFER_WORDS_UNMAPPED_EXECUTED`, `CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED`), where the
+/// stage used to be refused whether or not the access ran. An access that does not read FORMAT (a raw, atomic or scalar access, a formatted one
+/// with its own format) takes bits 7 and 8 only. Cost: nothing for a lane inside its range; a lane outside it tests three more bits of the kind
+/// word it reads already.
+pub const ADDR_NOT_DECIDED_TYPE: u32 = 1 << 7;
+pub const ADDR_NOT_DECIDED_WORDS: u32 = 1 << 8;
+pub const ADDR_NOT_DECIDED_FORMAT: u32 = 1 << 9;
 /// Dwords before the resources' entries in the address block: the zero
 /// page's address (low, high; out-of-range reads load from it), the page
 /// table's.
@@ -2102,6 +2120,13 @@ pub mod ring {
     /// behind it: the hardware reads memory past the bytes the V# states, the engine binds the run it has): the load reads 0 and the store is
     /// dropped, and the lane appends this HOLE. `addr` is the byte offset from the V#'s base, `extra` the plan's resource index.
     pub const CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT: u32 = 28;
+    /// A lane executed an access through a V# the CPU left undecided (`ADDR_NOT_DECIDED_TYPE`, `_WORDS`, `_FORMAT`; covdesc2v2): the V#'s TYPE is not
+    /// 0 (RDNA 2 ISA 8.1.8 Table 37 "Value == 0 for buffer"), it has a word 3 bit no source lists, or a formatted access reads a FORMAT no source
+    /// names. No source gives the access a result, so it is the refusal `buffer_type_not_buffer`, `buffer_words_unmapped` or
+    /// `buffer_format_unsupported`, named only because a lane ran the access. `addr` is the lane's byte offset, `extra` the plan's resource index.
+    pub const CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED: u32 = 30;
+    pub const CODE_BUFFER_WORDS_UNMAPPED_EXECUTED: u32 = 31;
+    pub const CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED: u32 = 32;
     /// The rounded slice a lane gave a 2D-array image instruction (DIM 5) was outside the layers of the view bound to the image. No
     /// shader writes it now: such a slice takes Vulkan's layer clamp (`mem::slice_clamp`), and the code stays so a ring written
     /// before still reads (`addr` the slice's bits, `extra` the view's layer count). The codes the
@@ -2740,6 +2765,11 @@ pub struct SwzUni {
     pub mult64: Word,
     pub range64: Word,
     pub plain: Word,
+    /// OOB_SELECT 3's end check (`ADDR_OFFSET_END_CHECKED`): an access of `bytes` at virtual offset `off` is in when `(off - end_adj) + bytes <=
+    /// end_lim` (u64, the largest value for a lane that has no end check). `end_adj` (u32) is what the virtual offset holds besides the
+    /// ISA's `Offset` term (an ADD_TID linear lane's virtual offset is its whole address), 0 for every other lane.
+    pub end_lim: Word,
+    pub end_adj: Word,
 }
 
 /// A GPU-resolved buffer resource's V# as its instruction reads it.

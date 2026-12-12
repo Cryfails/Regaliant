@@ -2234,7 +2234,8 @@ fn decide_buffer_range<P: rdna::seal::EvaluationPolicy, Q: rdna::seal::Evaluatio
     v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool, watch: impl Watch,
     evaluation: &mut Evaluation<'_, P>, ranges: &mut Evaluation<'_, Q>,
 ) -> Result<Option<u64>, &'static str> {
-    if let Err(reason) = super::fmtbuf::v_sharp_fields_watched(v, watch) {
+    // (A scalar memory read does not read TYPE or the unlisted bits, ISA 7.2.1 "Other fields are ignored": it refuses nothing here, covdesc2v2.)
+    if let Err(reason) = super::fmtbuf::v_sharp_fields_watched(v, watch) && !res.scalar {
         return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.fields_refused", Err(reason));
     }
     let linear = !super::fmtbuf::swizzled(v);
@@ -2283,9 +2284,12 @@ fn decide_buffer_range<P: rdna::seal::EvaluationPolicy, Q: rdna::seal::Evaluatio
             }, None, None);
         });
     }
+    // (`swizzled_bytes` refuses only a V# whose TYPE or reserved bits make it no buffer's, which `v_sharp_fields_watched` has already refused at the
+    // top: since covdesc2v2 an OOB_SELECT 3 access the reach does not prove is `Ok(None)`, bound by the shader's own end check, so the swizzled
+    // bound has no refusal of its own and no `swizzled_refused` branch.)
     match result {
         Ok(bytes) => rdna::decide!(P, evaluation, "wifcomp.vsharp.range.swizzled_accepted", Ok(bytes)),
-        Err(reason) => rdna::decide!(P, evaluation, "wifcomp.vsharp.range.swizzled_refused", Err(reason)),
+        Err(reason) => Err(reason),
     }
 }
 
@@ -5678,7 +5682,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             buffer_range_evaluated(&v, res, addressed, wave64, watch, &mut evaluation)
                         } else {
                             buffer_range_watched(&v, res, addressed, wave64, watch)
-                        }.map_err(|n| Why::at(n, v.base))?;
+                        };
+                        // A field no source gives a result (TYPE, an unlisted bit, a FORMAT no source names) refuses only an access that RUNS
+                        // (covdesc2v2, `fmtbuf::executed_only_range`): a dispatch has no vertex attribute, and the stage must name a lane.
+                        let mubuf_format = analysed.fmt.as_ref().is_ok_and(|f| f.texels.iter().any(|t| t.res == i && t.own_format.is_none()));
+                        let eligible = !res.scalar && bindless && addressed && cx.ring != 0 && super::fmtbuf::undecided_nameable(plan);
+                        let (v, size) = super::fmtbuf::executed_only_range(&v, size, eligible, mubuf_format).map_err(|n| Why::at(n, v.base))?;
+                        vsharp = Some(v);
                         if res.scalar {
                             (v.base & !3, size, 0, u32::MAX)
                         } else {
@@ -5795,7 +5805,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         block[ai + 1] = (va >> 32) as u32;
                         block[ai + 2] = len as u32;
                         block[ai + 3] = u32::MAX;
-                        block[ai + 4] = vsharp.map_or(0, |v| (if !res.scalar && v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(&v));
+                        block[ai + 4] = vsharp.map_or(0, |v| (if !res.scalar && v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(&v) | super::fmtbuf::not_decided_kind(&v));
                     }
                     // A formatted buffer is a texel buffer view (`fmtplan::Form::Texel`; a dispatch has no vertex input): the V#'s range in
                     // the V#'s format, checked by name before any view is made.

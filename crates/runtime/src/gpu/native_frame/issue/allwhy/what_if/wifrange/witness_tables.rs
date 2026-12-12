@@ -62,7 +62,23 @@ impl Partitions {
         covering_argument: &str,
         required_count: usize,
         cases: impl IntoIterator<Item = T>,
+        exercise: impl FnMut(T) -> Option<bool>,
+    ) {
+        self.prove_edges(watch, decision, covering_argument, required_count, cases, exercise, 0b11);
+    }
+
+    // `prove` for a decision with only the edges `required` (bit 1 pass, bit 0 fail): the swizzled byte extent can no longer fail
+    // (covdesc2v2: an OOB_SELECT 3 access the reach does not prove is `Ok(None)`), so its only edge is pass.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_edges<T: Copy + std::fmt::Debug>(
+        &mut self,
+        watch: &DecisionWatch<'_, '_>,
+        decision: Decision,
+        covering_argument: &str,
+        required_count: usize,
+        cases: impl IntoIterator<Item = T>,
         mut exercise: impl FnMut(T) -> Option<bool>,
+        required: u8,
     ) {
         let mut count = 0;
         let mut outcomes = 0;
@@ -82,7 +98,7 @@ impl Partitions {
         }
         assert_eq!(count, required_count, "{decision:?}: fixture does not cover the required class inventory");
         assert!(
-            count > 0 && uncovered == 0 && outcomes == 0b11,
+            count > 0 && uncovered == 0 && outcomes == required,
             "{decision:?}: {uncovered} uncovered of {count}, edges {outcomes:02b}\n\
              Covering argument: {covering_argument}\n{}",
             examples.join("\n"),
@@ -1454,7 +1470,6 @@ impl Swizzle {
         count: u64,
         reach: Option<(u32, u32, u32)>,
     ) -> Result<Option<u64>, &'static str> {
-        use crate::gpu::native_frame::fmtbuf::refusal;
         // (Every stride follows the 8.1.5 formula as written, and NumRecords of a linear ADD_TID V# under select 3 is in bytes, Table 33.)
         if count == 0 || (self.select == 0 && self.stride == 0) {
             return Ok(Some(0));
@@ -1477,21 +1492,18 @@ impl Swizzle {
             (2, Some((index, vector, scalar))) => Ok(Some(self.end(index, vector, scalar))),
             (1 | 2, None) => Ok(None),
             (3, Some((index, vector, scalar))) => {
-                let end = self.end(index, vector, scalar);
-                // Table 35 select 3: a swizzled strided V# checks the index against NumRecords and the offset plus payload against the
-                // stride, any other V# the offset plus payload against NumRecords (bytes, reduced by the SGPR offset).
-                let in_isa_bounds = if self.swizzled && self.stride != 0 {
-                    index < count && vector <= self.stride
+                // Table 35 select 3 is checked by the translated access at the end of the access (`ADDR_OFFSET_END_CHECKED`): a swizzled
+                // strided V# checks the index against NumRecords and the offset plus payload against the stride (rule A), any other V# the
+                // offset plus payload against NumRecords (bytes, reduced by the SGPR offset; rule B, no index check). The bytes bound are the
+                // reach clipped by the V#'s own limit.
+                if self.swizzled && self.stride != 0 {
+                    Ok(Some(self.end(index.min(count - 1), vector.min(self.stride), scalar)))
                 } else {
-                    vector + scalar <= count
-                };
-                if in_isa_bounds {
-                    Ok(Some(end))
-                } else {
-                    Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)
+                    Ok(Some(self.end(index, vector.min(count.saturating_sub(scalar)), scalar)))
                 }
             }
-            (3, None) => Err(refusal::SWIZZLED_BOUNDS_UNDECIDED),
+            // (No proof of the reach: the arena run behind the base, a lane past it names itself.)
+            (3, None) => Ok(None),
             _ => unreachable!(),
         }
     }
@@ -1640,7 +1652,7 @@ fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
     let mut geometry_visits = std::array::from_fn::<_, { OOB_MODES as usize }, _>(|_| {
         INDEX_MODES.map(|_| vec![[[0u64; 2]; SWIZZLE_GROUPS.len()]; (STRIDE_VALUES / ELEMENT_BYTES) as usize])
     });
-    partitions.prove(
+    partitions.prove_edges(
         watch,
         BYTE_EXTENT,
         SWIZZLE_COVER,
@@ -1661,6 +1673,7 @@ fn swizzled_extent(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions) {
             }
             Some(expected.is_ok())
         },
+        0b10,
     );
     // Independently require a bit for every residue in every legal
     // layout/stride pair, in two consecutive full groups for that ADD_TID.
@@ -2508,7 +2521,9 @@ pub(super) fn audit() {
             continue;
         }
         count += 1;
-        if id == "descriptor.vsharp.scalar_linear" {
+        // (One-sided rows: scalar linearity, and the swizzled byte extent, which cannot refuse since covdesc2v2: its `PassesForAll` domain proof
+        // is `seal_fixtures::swizzled_extent_never_refuses`, and its decision's one edge is proved by `prove_edges` above.)
+        if id == "descriptor.vsharp.scalar_linear" || id == "descriptor.vsharp.byte_extent" {
             continue;
         }
         if !demonstrated(&observed, &partitions, owner, id, mode) {

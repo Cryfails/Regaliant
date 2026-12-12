@@ -1039,7 +1039,7 @@ fn regs_with(base: u64) -> Regs {
 }
 
 fn vsharp(base: u64, bytes: u32) -> Resolved {
-    Resolved::Buffer(Vsharp { base, stride: 4, num_records: bytes, dst_sel: 0, format: 0, add_tid: false, oob_select: 3, raw: [0; 4] })
+    Resolved::Buffer(Vsharp { base, stride: 4, num_records: bytes, dst_sel: 0, format: 0, add_tid: false, deferred: 0, oob_select: 3, raw: [0; 4] })
 }
 
 fn tsharp(word0: u32) -> Resolved {
@@ -2390,7 +2390,7 @@ fn an_arena_gap_names_the_hole_and_unbounded_buffers_refuse() {
     r.store = Store(Ok(program(vec![named(GfxStage::Vertex, 0, BindKind::Buffer)], true)));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED_GLOBAL));
     // A V# with no range check.
-    let v = Resolved::Buffer(Vsharp { base: 0x10_0100, stride: 4, num_records: 4, dst_sel: 0, format: 0, add_tid: false, oob_select: 2, raw: [0; 4] });
+    let v = Resolved::Buffer(Vsharp { base: 0x10_0100, stride: 4, num_records: 4, dst_sel: 0, format: 0, add_tid: false, deferred: 0, oob_select: 2, raw: [0; 4] });
     let vs = io(0xaa, vec![bind(1, BindingKind::Buffer(0))], vec![v]);
     *r.script.borrow_mut() = Some(Ok((vs, Some(io(0xbb, vec![], vec![])))));
     assert_eq!(r.auto(&regs_with(0x10d0980000)), Verdict::Skip(refusal::BUFFER_UNBOUNDED));
@@ -2578,7 +2578,7 @@ fn draw_bindings_require_a_range_even_with_the_refusal_ring() {
         assert_eq!(run(Resolved::Global(base, Some(20)), ResSpec::Global, None, cut),
             (Verdict::Done, 0, Some(20)));
         for oob in 0u8..4 {
-            let v = Vsharp { base, stride: 4, num_records: 32, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] };
+            let v = Vsharp { base, stride: 4, num_records: 32, dst_sel: 0, format: 0, add_tid: false, deferred: 0, oob_select: oob, raw: [0; 4] };
             let spec = ResSpec::Buffer { format: 0, dst_sel: 0 };
             let expected = match oob {
                 0 => (Verdict::Done, 0, Some(128)),
@@ -5174,7 +5174,7 @@ fn a_skipped_draw_whose_writes_cannot_be_bounded_raises_unknown_once_with_its_ca
     let mut r = indexed_rig();
     r.store = Store(Err(hole::STORE_MISS));
     let (mut vs, ps, _) = textured(0x1000, 0x10_0100);
-    vs.resources = vec![Resolved::Global(0x10_0000, None), Resolved::Buffer(Vsharp { base: 0x10_0200, stride: 0, num_records: 0, dst_sel: 0, format: 0, add_tid: false, oob_select: 3, raw: [0; 4] })];
+    vs.resources = vec![Resolved::Global(0x10_0000, None), Resolved::Buffer(Vsharp { base: 0x10_0200, stride: 0, num_records: 0, dst_sel: 0, format: 0, add_tid: false, deferred: 0, oob_select: 3, raw: [0; 4] })];
     vs.written = vec![true, true];
     *r.script.borrow_mut() = Some(Ok((vs, ps)));
     r.auto(&regs);
@@ -6204,10 +6204,11 @@ fn a_command_blocked_by_an_unrun_writer_that_also_misses_the_store_lists_both_re
     assert!(c.cascade && c.roots == vec![1], "{c:?}");
 }
 
-/// A buffer store of a refused stage's code: V# words given as constants (base 0x100100, stride 4, 16 records).
+/// A buffer store of a refused stage's code: V# words given as constants (base 0x100100, stride 4, 16 records, FORMAT 3: a V# of FORMAT 0 is an
+/// unbound resource and holds no records, `Vsharp::decode_bound`).
 fn code_buffer_store() -> CodeStore {
     use rdna::analysis::{Prov, ResKind};
-    CodeStore { kind: ResKind::Buffer, proven_extent: None, proven_index: 0, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(0)], user: Vec::new(), code_base: 0 }
+    CodeStore { kind: ResKind::Buffer, proven_extent: None, proven_index: 0, dwords: vec![Prov::Const(0x10_0100), Prov::Const(4 << 16), Prov::Const(16), Prov::Const(3 << 12)], user: Vec::new(), code_base: 0 }
 }
 
 #[test]
@@ -6514,7 +6515,7 @@ fn a_colour_slot_off_the_amd_conversion_rule_is_drawn_with_a_named_hole_and_one_
 fn unchecked_v_sharp_access_forms_share_the_proven_reach() {
     use rdna::translate::fmtplan::Form;
     let make = |oob, forms, proof| {
-        let v = Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, oob_select: oob, raw: [0; 4] };
+        let v = Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, deferred: 0, oob_select: oob, raw: [0; 4] };
         let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v)]);
         s.fmt = Arc::new(rdna::translate::fmtplan::FormatPlan { forms, ..Default::default() });
         s.ring_buffer = true;
@@ -6551,7 +6552,7 @@ fn a_swizzled_v_sharp_is_refused_by_name_never_read_as_a_linear_one() {
     let v = |add_tid: bool, swizzle_en: bool| {
         let mut raw = [0u32; 4];
         raw[1] = u32::from(swizzle_en) << 31;
-        Resolved::Buffer(Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid, oob_select: 3, raw })
+        Resolved::Buffer(Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid, deferred: 0, oob_select: 3, raw })
     };
     let bound = |r: Resolved| io(1, Vec::new(), vec![r]).buffer(0).map(|(g, s, _)| (g.base, g.len, s));
     assert_eq!(bound(v(false, false)), Ok((0x1000, 8, 16)));
@@ -6565,7 +6566,7 @@ fn a_swizzled_v_sharp_is_refused_by_name_never_read_as_a_linear_one() {
 /// address formula) and a resource with no proof get none.
 #[test]
 fn an_unchecked_v_sharp_whose_accesses_are_bounded_takes_that_reach() {
-    let v = |oob: u8, add_tid: bool| Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid, oob_select: oob, raw: [0; 4] };
+    let v = |oob: u8, add_tid: bool| Vsharp { base: 0x1000, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid, deferred: 0, oob_select: oob, raw: [0; 4] };
     let stage = |reach: Option<(u32, u32)>| {
         let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v(1, false))]);
         s.reach = vec![reach];
@@ -6589,7 +6590,7 @@ fn an_unchecked_v_sharps_vertex_binding_ends_at_its_proven_reach() {
     use rdna::translate::fmtplan::{AttrFetch, Form, FormatPlan};
     let stage = |oob: u8, reach: Option<u32>| {
         // Two records of 16 bytes (32 stated bytes for select 0 and 1), format 56 (4 bytes an element).
-        let v = Vsharp { base: 0x1000, stride: 16, num_records: 2, dst_sel: 0xFAC, format: 56, add_tid: false, oob_select: oob, raw: [0; 4] };
+        let v = Vsharp { base: 0x1000, stride: 16, num_records: 2, dst_sel: 0xFAC, format: 56, add_tid: false, deferred: 0, oob_select: oob, raw: [0; 4] };
         let mut s = io(1, Vec::new(), vec![Resolved::Buffer(v)]);
         let a = AttrFetch { pc: 0, res: 0, location: 0, class: rdna::translate::NumClass::Float, comps: 4, instance: false, base: None, offset: 0, own_format: None };
         s.fmt = std::sync::Arc::new(FormatPlan { forms: vec![(0, Form::Attribute)], attrs: vec![a], ..Default::default() });
@@ -6631,7 +6632,7 @@ mod vertex_pulling {
         s
     }
     fn v(base: u64, stride: u32, records: u32, format: u16) -> Vsharp {
-        Vsharp { base, stride, num_records: records, dst_sel: 0xFAC, format: format as u8, add_tid: false, oob_select: 0, raw: [0; 4] }
+        Vsharp { base, stride, num_records: records, dst_sel: 0xFAC, format: format as u8, add_tid: false, deferred: 0, oob_select: 0, raw: [0; 4] }
     }
     fn run(s: &StageIo, l: &super::super::super::fmtbuf::Limits, first: Option<u32>, offset: u64, raw_ok: bool) -> Result<super::super::super::vtxin::VertexInput, &'static str> {
         let placed = move |base: u64, len: u64| (base >= 0x1000).then_some(BufRef { buffer: vk::Buffer::null(), offset: offset + (base - 0x1000), len });
@@ -6793,8 +6794,8 @@ mod vertex_pulling {
     #[test]
     fn a_format_with_no_form_keeps_the_name_the_unit_gave() {
         use super::super::super::fmtbuf::{map, IDENTITY};
-        // (Every format the unit maps has a raw layout: what is left is a format neither route has, the block and odd packed layouts.)
-        let id = (0u16..128).find(|&id| rdna::format::gfx10(id).is_some() && map(id, IDENTITY).is_err() && raw_word_of(id).is_none()).expect("a format neither route has");
+        // (Every format the unit maps has a raw layout, and so has every packed one, covdesc2v2: what is left of a 7-bit FORMAT is the ids no source names.)
+        let id = (0u16..128).find(|&id| rdna::format::gfx10(id).is_none() && id != 0 && map(id, IDENTITY).is_err() && raw_word_of(id).is_none()).expect("a format neither route has");
         let s = stage(vec![v(0x1000, 16, 8, id)], vec![attr(0, 0, NumClass::Float, 0)]);
         for raw_ok in [false, true] {
             assert_eq!(run(&s, &limits(), Some(0), 256, raw_ok).map(|_| ()), Err("buffer_format_unsupported"), "raw_ok {raw_ok}");
@@ -8439,7 +8440,7 @@ fn draw_pointer_extent_from_the_games_map_table() {
     assert_eq!(proven.bind_map_extents(&arena, &images), 0);
     assert_eq!((bound(&proven), before), (Ok((A + 0x100, 0x40)), Ok((A + 0x100, 0x40))));
     // An unchecked V# (OOB_SELECT 1) takes the same rule.
-    let v = Vsharp { base: A + 0x200, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, oob_select: 1, raw: [0; 4] };
+    let v = Vsharp { base: A + 0x200, stride: 16, num_records: 8, dst_sel: 0, format: 0, add_tid: false, deferred: 0, oob_select: 1, raw: [0; 4] };
     let mut vs = stage(Resolved::Buffer(v));
     vs.reach = vec![None];
     assert_eq!(bound(&vs), Err(refusal::BUFFER_UNBOUNDED));

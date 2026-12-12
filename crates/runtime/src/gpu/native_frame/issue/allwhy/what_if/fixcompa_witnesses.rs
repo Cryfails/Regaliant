@@ -456,11 +456,12 @@ pub(crate) fn copy_operands() -> (WitnessBatch, Vec<Input>) {
     const IDENTITY: u16 = 0b111_110_101_100;
     for row in [COPY_STORE_FLAGS, COPY_SOURCE_FLAGS, COPY_UNIFORM_FLAGS] {
         // RDNA2 ISA Table 37 supplies the independent ADD_TID and two
-        // swizzle bits. Each nonzero combination reaches the same refusal.
+        // swizzle bits. SWIZZLE_ENABLE (bit 31) and ADD_TID reach the refusal;
+        // CACHE_SWIZZLE (bit 30) picks cache banks and changes no address.
         for swizzle in 0..4 {
             for add_tid in [false, true] {
                 let v = descriptor(0, swizzle, add_tid, 0, 0);
-                let (class, want) = if swizzle == 0 && !add_tid {
+                let (class, want) = if swizzle & 2 == 0 && !add_tid {
                     ("untyped_linear", Ok(()))
                 } else {
                     ("addressing", Err(why::ADDRESSING))

@@ -7,7 +7,7 @@ use rdna::translate::fmtplan::{AttrFetch, Form, FormatPlan};
 
 /// A stage whose one V# of `records` records of `stride` bytes (OOB_SELECT 0: the stated bytes are records times stride) is read as vertex attributes.
 fn stage(code_hash: u64, base: u64, stride: u32, records: u32) -> StageIo {
-    let v = Vsharp { base, stride, num_records: records, dst_sel: 0xFAC, format: 56, add_tid: false, oob_select: 0, raw: [0; 4] };
+    let v = Vsharp { base, stride, num_records: records, dst_sel: 0xFAC, format: 56, add_tid: false, deferred: 0, oob_select: 0, raw: [0; 4] };
     let mut s = io(code_hash, Vec::new(), vec![Resolved::Buffer(v)]);
     let a = AttrFetch { pc: 0, res: 0, location: 0, class: rdna::translate::NumClass::Float, comps: 4, instance: false, base: None, offset: 0, own_format: None };
     s.fmt = std::sync::Arc::new(FormatPlan { forms: vec![(0, Form::Attribute)], attrs: vec![a], ..Default::default() });

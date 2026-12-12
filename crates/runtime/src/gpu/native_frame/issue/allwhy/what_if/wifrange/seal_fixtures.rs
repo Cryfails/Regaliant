@@ -529,8 +529,61 @@ fn legal_storage_domain(classes: &[(&str, &str)], premises: &str) -> bool {
     })
 }
 
+const EXTENT_PREMISES: &str = "A V# whose TYPE and reserved word 3 bits are clear (refused before the extent is asked, `v_sharp_fields`), any stride, NumRecords, OOB_SELECT, SWIZZLE_ENABLE, ADD_TID and INDEX_STRIDE, with or without a proven reach, at 32 or 64 lanes";
+const EXTENT_CLASSES: [(&str, &str); 8] = [
+    (SCENARIO, "no-records"), (SCENARIO, "zero-structured-stride"), (SCENARIO, "structured-reach"), (SCENARIO, "index-with-reach"),
+    (SCENARIO, "index-without-reach"), (SCENARIO, "raw-without-reach"), (SCENARIO, "raw-bounds-agree"), (SCENARIO, "raw-bounds-rule-b"),
+];
+
+/// The byte extent of a swizzled V# has no refusal of its own (covdesc2v2): every branch of `swizzled_bytes` that is not an `Err` of the field check
+/// bound the access or leave it to the shader's end check (`ADDR_OFFSET_END_CHECKED`), so the row passes for all of its domain. The walk takes the
+/// whole product of the V# fields' cuts and the reach cuts through the production function.
+fn swizzled_extent_never_refuses(classes: &[(&str, &str)], premises: &str) -> bool {
+    use crate::gpu::native_frame::fmtbuf::{SwzReach, swizzled_bytes};
+    if classes != EXTENT_CLASSES || premises != EXTENT_PREMISES {
+        return false;
+    }
+    let reaches = [None, Some(SwzReach { index: 0, voffset: 0, soffset: 0 }), Some(SwzReach { index: u32::MAX, voffset: u32::MAX, soffset: u32::MAX }),
+        Some(SwzReach { index: 7, voffset: 15, soffset: 4 })];
+    for select in 0..4u32 {
+        for (sw, tid) in [(false, true), (true, false), (true, true), (false, false)] {
+            for stride in [0u32, 1, 4, 16, 0x3fff] {
+                for records in [0u32, 1, 5, 64, u32::MAX] {
+                    for code in 0..4u32 {
+                        let words = [0, (u32::from(sw) << 31) | (stride << 16), records, (select << 28) | (u32::from(tid) << 23) | (code << 21)];
+                        let v = Vsharp::decode(&words);
+                        for reach in reaches {
+                            for wave in [32u32, 64] {
+                                if swizzled_bytes(&v, reach, wave).is_err() {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn domains() -> Vec<DomainProof<'static>> {
-    STORAGE_PROOFS.into_iter().map(|(check, branch, test, exclusion)| DomainProof {
+    let extent = catalogue().iter().copied().find(|row| row.key.check == "descriptor.vsharp.byte_extent").expect("the byte extent row");
+    let mut proofs: Vec<DomainProof<'static>> = vec![DomainProof {
+        row: extent.key,
+        direction: Direction::PassesForAll,
+        predicate: "descriptor.vsharp.byte_extent",
+        branch: "descriptor.byte_extent.no_records",
+        source: extent.source,
+        premises: EXTENT_PREMISES,
+        classes: &EXTENT_CLASSES,
+        exclusion: "swizzled_bytes returns Err only through the V# field check (TYPE, reserved bits), which the premises exclude; every select arm returns Ok",
+        test: "descriptor.vsharp.byte_extent.domain",
+        executable: swizzled_extent_never_refuses,
+        earlier_stop: None,
+        stop_inputs: &[],
+    }];
+    proofs.extend(STORAGE_PROOFS.into_iter().map(|(check, branch, test, exclusion)| DomainProof {
         row: row(check).key,
         direction: Direction::PassesForAll,
         predicate: check,
@@ -543,7 +596,8 @@ pub(crate) fn domains() -> Vec<DomainProof<'static>> {
         executable: legal_storage_domain,
         earlier_stop: None,
         stop_inputs: &[],
-    }).collect()
+    }));
+    proofs
 }
 
 fn storage(batch: &mut WitnessBatch) {
@@ -565,7 +619,6 @@ fn storage(batch: &mut WitnessBatch) {
 }
 
 fn swizzled_extent(batch: &mut WitnessBatch) {
-    use crate::gpu::native_frame::fmtbuf::refusal;
     let mut res = resource();
     for (wave, wave64) in [false, true].into_iter().enumerate() {
         for (i, (class, swizzle, add_tid, stride, records, mode, reach, expected)) in [
@@ -574,9 +627,9 @@ fn swizzled_extent(batch: &mut WitnessBatch) {
             ("structured-reach", true, false, 4, 1, 0, Some(4), Ok(Some(4))),
             ("index-with-reach", true, false, 4, 1, 1, Some(4), Ok(Some(4))),
             ("index-without-reach", true, false, 4, 1, 2, None, Ok(None)),
-            ("raw-without-reach", true, false, 4, 4, 3, None, Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)),
+            ("raw-without-reach", true, false, 4, 4, 3, None, Ok(None)),
             ("raw-bounds-agree", true, false, 4, 4, 3, Some(4), Ok(Some(4))),
-            ("raw-bounds-refuse", true, true, 4, 3, 3, Some(4), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)),
+            ("raw-bounds-rule-b", true, true, 0, 3, 3, Some(4), Ok(Some(32))),
         ].into_iter().enumerate() {
             res.proven_extent = reach;
             let v = Vsharp::decode(&[0x1000, (u32::from(swizzle) << 31) | (stride << 16), records,

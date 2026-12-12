@@ -405,8 +405,9 @@ fn source_domains(record: &mut impl FnMut(&Scope)) {
             let mut words = words;
             words[vs + 1] |= (flags & 3) << 30;
             words[vs + 3] |= (flags >> 2) << 23;
+            // (Flag bit 0 is CACHE_SWIZZLE, word 1 bit 30: inert, ISA Table 37 "swizzle texture cache TC L0 cache banks"; covdesc2v2, COVDESC-0034.)
             run(&mut scope, Specimen::new(), GROUPS, LOCAL, &words, &unread,
-                if flags == 0 { Ok(()) } else { Err(ADDRESSING) });
+                if flags & !1 == 0 { Ok(()) } else { Err(ADDRESSING) });
         }
     }
     for (records, expected) in [(3, Err(EMPTY)), (4, Ok(())), (16, Ok(()))] {
@@ -562,7 +563,7 @@ fn format_and_swizzle_variants(width: u8, require: &mut Require<'_>) {
             let mut words = baseline;
             words[slot + 1] |= (flags & 3) << 30;
             words[slot + 3] |= (flags >> 2) << 23;
-            let expected = if flags == 0 { Ok(()) } else { Err(why::ADDRESSING) };
+            let expected = if flags & !1 == 0 { Ok(()) } else { Err(why::ADDRESSING) };
             flag_variant(require, &typed, &words, slot, expected, &("address flags", width, slot, flags));
         }
 
@@ -900,6 +901,7 @@ fn indexed_store_prerequisites(wave: u32, width: u8, stride: u32, record: &mut I
     let shape = indexed_specimen(width).shape();
     let expected = if stride == 0 { Ok(()) } else { Err(why::STORE_RANGE) };
     probe(&shape, &words, expected, "dense offset spans all lanes");
+    let plain = expected;
     let mut too_short = words;
     too_short[6] = 4 * u32::from(width) - 1;
     let expected = if stride == 0 { Err(why::EMPTY) } else { Err(why::STORE_RANGE) };
@@ -910,7 +912,8 @@ fn indexed_store_prerequisites(wave: u32, width: u8, stride: u32, record: &mut I
         if addressing == 0 {
             changed[7] |= 1 << 23;
         }
-        probe(&shape, &changed, Err(why::ADDRESSING), "descriptor swizzle or ADD_TID");
+        // (CACHE_SWIZZLE alone, word 1 bit 30, is inert: the proof is the plain descriptor's; covdesc2v2, COVDESC-0034.)
+        probe(&shape, &changed, if addressing == 1 << 30 { plain } else { Err(why::ADDRESSING) }, "descriptor swizzle or ADD_TID");
     }
 
     let mut fixture = indexed_specimen(width);

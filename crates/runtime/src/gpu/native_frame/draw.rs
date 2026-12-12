@@ -2682,6 +2682,15 @@ impl StageIo {
         // Scalar memory read does not support swizzled buffers. Stride is used only for memory address bounds checking" (RDNA2 ISA 7.2.1), so
         // it binds `ranges::scalar_span` whatever SWIZZLE_ENABLE and ADD_TID say. A native plan keeps the scalar and the vector reads of one V#
         // as two resources (`Plan::resource` with `native_table_offsets`), each bound by its own rule (`scalar_reads_of_a_swizzled_v_sharp_are_linear`).
+        // An undecided V# (`fmtbuf::executed_only`) is named by the lane that runs an access through it: the stage needs its address block and the
+        // refusal ring for that (`ring_buffer`), or the refusal comes back at the bind, as it was at decode.
+        if let Some(Resolved::Buffer(v)) = self.resources.get(res) {
+            if let Some(name) = super::fmtbuf::deferred_name(v) {
+                if !(self.addressing.on && self.ring_buffer) {
+                    return Err(name);
+                }
+            }
+        }
         let swz_size = match self.resources.get(res) {
             Some(Resolved::Buffer(v)) if super::fmtbuf::swizzled(v) && !self.swz_use.get(res).is_some_and(|u| u.scalar) => {
                 if !self.addressing.on {
@@ -8290,7 +8299,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let kind = match io.resources.get(res) {
                             Some(Resolved::Buffer(v)) => {
                                 let scalar = io.swz_use.get(res).is_some_and(|uses| uses.scalar);
-                                (if !scalar && v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(v)
+                                (if !scalar && v.unchecked() { tr::ADDR_RANGE_UNCHECKED } else { 0 }) | super::fmtbuf::swizzle_kind(v) | super::fmtbuf::not_decided_kind(v)
                             },
                             _ => 0,
                         };

@@ -439,6 +439,7 @@ fn addr_ref<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, off: Word, ty: Word, b
     // A swizzled instruction's offset is virtual (`Swz`): the byte it names is `p0 + dword * mult` of the range, 64-bit so no sum wraps, and it is
     // inside when its whole access is below the range's end and the lane's own checks held. `off` below is then that byte's low 32 bits.
     let mut quiet = None;
+    let mut end_ok = None;
     let (o, inr, off) = if let Some(sw) = tr.swz.filter(|x| x.r == r) {
         // (`SwzUni`: the one body of a buffer access; the shift and the step are the lane's own, 2 and the dword step, or 0 and 1 for a lane
         // whose offset is the byte itself, so a plain lane's pointer is the byte `off` as it was.)
@@ -462,6 +463,19 @@ fn addr_ref<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, off: Word, ty: Word, b
         let end = e(tr.b.i_add(u64t, None, ph, nb64))?;
         let fit = e(tr.b.u_less_than_equal(b, None, end, range64))?;
         let inr = e(tr.b.logical_and(b, None, fit, sw.ok))?;
+        // OOB_SELECT 3's check at the end of the access (`ADDR_OFFSET_END_CHECKED`, ISA Table 35: `offset + payload` against the stride or
+        // NumRecords): a lane that fails it is out of range by the V#'s own rule, so it is no hole (`end_ok` below).
+        let inr = match sw.uni {
+            Some(un) => {
+                let rel = e(tr.b.i_sub(u, None, off, un.end_adj))?;
+                let rel64 = e(tr.b.u_convert(u64t, None, rel))?;
+                let reach = e(tr.b.i_add(u64t, None, rel64, nb64))?;
+                let ok = e(tr.b.u_less_than_equal(b, None, reach, un.end_lim))?;
+                end_ok = Some(ok);
+                e(tr.b.logical_and(b, None, inr, ok))?
+            }
+            None => inr,
+        };
         let off32 = e(tr.b.u_convert(u, None, ph))?;
         (ph, inr, off32)
     } else {
@@ -519,15 +533,62 @@ fn addr_ref<H: EmissionHook>(tr: &mut T<'_, H>, r: usize, off: Word, ty: Word, b
             Some(ok) => e(tr.b.logical_and(b, None, out, ok))?,
             None => out,
         };
+        // (A lane that fails OOB_SELECT 3's end check is out of range by the V#'s own rule, not a byte the engine cannot give.)
+        let out = match end_ok {
+            Some(ok) => e(tr.b.logical_and(b, None, out, ok))?,
+            None => out,
+        };
         tr.guarded(out, &mut |tr| {
             let kind = tr.addr_info(r, 4)?;
             let unchecked = tr.u(super::ADDR_RANGE_UNCHECKED);
-            let kind = e(tr.b.bitwise_and(tr.t.u32, None, kind, unchecked))?;
-            let set = e(tr.b.i_equal(tr.t.bool_, None, kind, unchecked))?;
-            tr.guarded(set, &mut |tr| ring_hole_res(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, r))
+            let bits = e(tr.b.bitwise_and(tr.t.u32, None, kind, unchecked))?;
+            let set = e(tr.b.i_equal(tr.t.bool_, None, bits, unchecked))?;
+            tr.guarded(set, &mut |tr| ring_hole_res(tr, super::ring::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT, off, r))?;
+            // An access of a V# the CPU left undecided (TYPE or an unlisted word 3 bit; FORMAT is read by a formatted access only): a lane that
+            // runs it is the refusal the V# was kept from until now (`name_undecided`).
+            name_undecided(tr, kind, off, r, super::ADDR_NOT_DECIDED_TYPE | super::ADDR_NOT_DECIDED_WORDS)
         })?;
     }
     Ok((p, inr))
+}
+
+/// A lane that runs an access through a V# whose kind word (`kind`, the address entry's dword 4) says the CPU left it undecided
+/// (`ADDR_NOT_DECIDED_TYPE`, `_WORDS` and `_FORMAT` of the `which` mask) names the refusal of that field (`ring::CODE_BUFFER_*_EXECUTED`: `at`
+/// the lane's byte offset, `r` the plan's resource). Called only for a lane out of the range the engine bound (an undecided V# binds none), inside
+/// the guard of an access the lane runs. Cost: one mask and compare per field of `which`, for a lane that is out of range only.
+fn name_undecided<H: EmissionHook>(tr: &mut T<'_, H>, kind: Word, at: Word, r: usize, which: u32) -> R<()> {
+    use super::ring as rg;
+    for (bit, code) in [
+        (super::ADDR_NOT_DECIDED_TYPE, rg::CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED),
+        (super::ADDR_NOT_DECIDED_WORDS, rg::CODE_BUFFER_WORDS_UNMAPPED_EXECUTED),
+        (super::ADDR_NOT_DECIDED_FORMAT, rg::CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED),
+    ] {
+        if which & bit == 0 {
+            continue;
+        }
+        let k = tr.u(bit);
+        let x = e(tr.b.bitwise_and(tr.t.u32, None, kind, k))?;
+        let set = e(tr.b.i_equal(tr.t.bool_, None, x, k))?;
+        tr.guarded(set, &mut |tr| ring_hole_res(tr, code, at, r))?;
+    }
+    Ok(())
+}
+
+/// `name_undecided` for a formatted access (the texel view and the raw texel route): a lane the access runs (`act`) that is outside the range the
+/// engine bound (`inr` false: an undecided V# binds the null slot or no records, so every lane is) reads the V#'s kind word and names the refusal.
+/// A formatted access reads the V#'s FORMAT unless it has its own (`ADDR_NOT_DECIDED_FORMAT`). Nothing without the refusal ring or the address block.
+fn name_undecided_lane<H: EmissionHook>(tr: &mut T<'_, H>, inr: Word, bytes: Word, r: usize) -> R<()> {
+    if tr.ring_push.is_none() || !tr.spec.addresses || tr.plan.resources.get(r).is_none_or(|x| x.kind != crate::analysis::ResKind::Buffer) {
+        return Ok(());
+    }
+    let b = tr.t.bool_;
+    let act = tr.active()?;
+    let out = e(tr.b.logical_not(b, None, inr))?;
+    let out = e(tr.b.logical_and(b, None, out, act))?;
+    tr.guarded(out, &mut |tr| {
+        let kind = tr.addr_info(r, 4)?;
+        name_undecided(tr, kind, bytes, r, super::ADDR_NOT_DECIDED_TYPE | super::ADDR_NOT_DECIDED_WORDS | super::ADDR_NOT_DECIDED_FORMAT)
+    })
 }
 
 /// The zero page's device address (loaded once in the entry block).
@@ -2031,6 +2092,7 @@ fn buffer_addr_swz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> 
     let sw = test(tr, super::ADDR_SWIZZLED)?;
     let tid = test(tr, super::ADDR_ADD_TID)?;
     let oc = test(tr, super::ADDR_OFFSET_CHECKED)?;
+    let ek = test(tr, super::ADDR_OFFSET_END_CHECKED)?;
     // The lane's layout is one of the kind word's: swizzled or ADD_TID (the layouts below), or neither (the plain linear address as it was).
     let any = test(tr, super::ADDR_SWIZZLED | super::ADDR_ADD_TID)?;
     let plain = e(tr.b.logical_not(b, None, any))?;
@@ -2054,7 +2116,15 @@ fn buffer_addr_swz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> 
     let limit = tr.res_info(r, 3)?;
     let bias = tr.res_info(r, 0)?;
     let soff = tr.operand(ins, ins.buf_soffset())?;
-    let idx_ok = e(tr.b.u_less_than(b, None, idx, limit))?;
+    // OOB_SELECT 3 (`ADDR_OFFSET_END_CHECKED`): a swizzled, strided V# checks its index and `offset + payload > stride` (rule A); any other
+    // checks `offset + payload > NumRecords` only (rule B: no index check; `limit` holds NumRecords). The end check is made per dword below
+    // (`addr_ref`, ISA Table 35 note 4), with `end_lim` and `end_adj`.
+    let stride_nz = e(tr.b.i_not_equal(b, None, stride, z))?;
+    let rule_a = e(tr.b.logical_and(b, None, sw, stride_nz))?;
+    let not_a = e(tr.b.logical_not(b, None, rule_a))?;
+    let rule_b = e(tr.b.logical_and(b, None, ek, not_a))?;
+    let idx_lt = e(tr.b.u_less_than(b, None, idx, limit))?;
+    let idx_ok = e(tr.b.logical_or(b, None, idx_lt, rule_b))?;
     let off_in = e(tr.b.u_less_than(b, None, off, stride))?;
     let not_oc = e(tr.b.logical_not(b, None, oc))?;
     let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
@@ -2123,7 +2193,22 @@ fn buffer_addr_swz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize) -> 
     let vsh = e(tr.b.select(u, None, any, k2, z))?;
     let (_, range) = *decisions::swz_range(&mut tr.emission, Some(ins.pc), tr.addr_vals.get(&r)).ok_or("a swizzled access of a resource without its address")?;
     let range64 = e(tr.b.u_convert(u64t, None, range))?;
-    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_, uni: Some(super::SwzUni { vsh, mult64, range64, plain }) });
+    // The end check's limit on the `Offset` term: the stride (rule A) or NumRecords less the SGPR offset (rule B, saturating); none (the
+    // largest value) for a lane without `ADDR_OFFSET_END_CHECKED`. An ADD_TID linear lane's virtual offset is its whole address, whose part
+    // besides `Offset` is `lin - off`.
+    let (stride64, limit64) = (e(tr.b.u_convert(u64t, None, stride))?, e(tr.b.u_convert(u64t, None, limit))?);
+    let have = e(tr.b.u_greater_than_equal(b, None, limit64, soff64))?;
+    let left = e(tr.b.i_sub(u64t, None, limit64, soff64))?;
+    let z64b = tr.u64c(0);
+    let left = e(tr.b.select(u64t, None, have, left, z64b))?;
+    let lim_b = e(tr.b.select(u64t, None, rule_a, stride64, left))?;
+    let top = tr.u64c(u64::MAX);
+    let end_lim = e(tr.b.select(u64t, None, ek, lim_b, top))?;
+    let not_sw_b = e(tr.b.logical_not(b, None, sw))?;
+    let adj_lane = e(tr.b.logical_and(b, None, ek, not_sw_b))?;
+    let adj = e(tr.b.i_sub(u, None, lin, off))?;
+    let end_adj = e(tr.b.select(u, None, adj_lane, adj, z))?;
+    tr.swz = Some(super::Swz { r, p0, mult, ok: ok_, uni: Some(super::SwzUni { vsh, mult64, range64, plain, end_lim, end_adj }) });
     Ok(virt)
 }
 
@@ -3228,16 +3313,27 @@ pub(super) mod eval {
 
 /// Where component `k` of a raw texel buffer element lies in the element, as `(bit offset, width in bits)`: a plain layout (`plain_bits`,
 /// the component's size) has them one after the other, a packed one (`fmtplan::RawPacked`) at its own fields (`packed`: the layout is a
-/// packed one, `is_f`: the 10_11_11 one, else the 2_10_10_10 one).
-fn raw_field<H: EmissionHook>(tr: &mut T<'_, H>, k: u32, plain_bits: Word, packed: Word, is_f: Word) -> R<(Word, Word)> {
+/// packed one, `code`: which of the four, `RawPacked`'s code, from `raw_layout`). A component a packed layout lacks gets a field of the
+/// last table (its value is the default, the caller selects by the component count).
+fn raw_field<H: EmissionHook>(tr: &mut T<'_, H>, k: u32, plain_bits: Word, packed: Word, code: Word) -> R<(Word, Word)> {
     use super::fmtplan::RawPacked;
     let kk = tr.u(k);
     let plain_off = r_mul(tr, kk, plain_bits)?;
-    let (ao, aw) = RawPacked::A2_10_10_10.field(k as usize).unwrap_or((0, 1));
-    let (fo, fw) = RawPacked::F10_11_11.field(k as usize).unwrap_or((ao, aw));
-    let (ao, aw, fo, fw) = (tr.u(ao), tr.u(aw), tr.u(fo), tr.u(fw));
-    let po = r_sel(tr, is_f, fo, ao)?;
-    let pw = r_sel(tr, is_f, fw, aw)?;
+    // The field of each table (a component the table lacks reads as the first table's, which the component count masks).
+    let field_of = |p: RawPacked| p.field(k as usize).or_else(|| RawPacked::A2_10_10_10.field(k as usize)).unwrap_or((0, 1));
+    let (mut po, mut pw) = {
+        let (o, w) = field_of(RawPacked::P10_10_10_2);
+        (tr.u(o), tr.u(w))
+    };
+    // (Codes 3, 2, 1 select over the code-4 table that is the start: the code is 1 to 4, `RawPacked::from_code`.)
+    for p in [RawPacked::P11_11_10, RawPacked::A2_10_10_10, RawPacked::F10_11_11] {
+        let (o, w) = field_of(p);
+        let (o, w) = (tr.u(o), tr.u(w));
+        let c = tr.u(p as u32);
+        let is = r_eq(tr, code, c)?;
+        po = r_sel(tr, is, o, po)?;
+        pw = r_sel(tr, is, w, pw)?;
+    }
     let off = r_sel(tr, packed, po, plain_off)?;
     let width = r_sel(tr, packed, pw, plain_bits)?;
     Ok((off, width))
@@ -3297,11 +3393,12 @@ fn raw_access_in<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word:
     // A V# that does not check the byte offset (the word's `FMT_UNCHECKED`, bit 30; the layout field ends below it): a lane outside what
     // is held names itself, as on the view side.
     name_unchecked_lane(tr, word, inr, below, ea, r)?;
+    name_undecided_lane(tr, inr, ea, r)?;
     let dw = r_shr(tr, ea, two)?;
     let vd = ins.vdst() as u32;
     let zero = tr.u(0);
     if acc.store {
-        let RawLayout { comps, packed, plain_bits, kind, is_f } = raw_layout(tr, word)?;
+        let RawLayout { comps, packed, plain_bits, kind, code } = raw_layout(tr, word)?;
         let act = tr.active()?;
         let go = e(tr.b.logical_and(b, None, act, inr))?;
         // The element's bits as up to four dwords: component `k` is the field at its bit offset.
@@ -3312,7 +3409,7 @@ fn raw_access_in<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, word:
             }
             let kk = tr.u(k);
             let has = r_lt(tr, kk, comps)?;
-            let (off, width) = raw_field(tr, k, plain_bits, packed, is_f)?;
+            let (off, width) = raw_field(tr, k, plain_bits, packed, code)?;
             let v = tr.store_vreg(vd + k)?;
             let field = raw_encode(tr, v, width, kind)?;
             let k5 = tr.u(5);
@@ -3427,7 +3524,8 @@ struct RawLayout {
     packed: Word,
     plain_bits: Word,
     kind: Word,
-    is_f: Word,
+    /// The `RawPacked` code (bits 7 to 9 of the layout word; 0 for a plain layout).
+    code: Word,
 }
 
 fn raw_layout<H: EmissionHook>(tr: &mut T<'_, H>, word: Word) -> R<RawLayout> {
@@ -3449,9 +3547,9 @@ fn raw_layout<H: EmissionHook>(tr: &mut T<'_, H>, word: Word) -> R<RawLayout> {
     let kind = r_and(tr, kind, seven)?;
     let pk = tr.u(super::fmtplan::RAW_PACKED_SHIFT);
     let pk = r_shr(tr, lw, pk)?;
-    let pk = r_and(tr, pk, k3)?;
-    let is_f = r_eq(tr, pk, one_u)?;
-    Ok(RawLayout { comps, packed, plain_bits, kind, is_f })
+    let pm = tr.u(super::fmtplan::RAW_PACKED_MASK);
+    let code = r_and(tr, pk, pm)?;
+    Ok(RawLayout { comps, packed, plain_bits, kind, code })
 }
 
 /// The default of a component the format lacks, W: 1.0 for a float-valued format (not UINT or SINT), else 1.
@@ -3490,7 +3588,7 @@ pub fn raw_load_function<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
 fn raw_decode_body<H: EmissionHook>(tr: &mut T<'_, H>, d: [Word; 4], fifth: Word, low: Word, word: Word) -> R<[Word; 4]> {
     let u = tr.t.u32;
     let (k3, k4, one_u) = (tr.u(3), tr.u(4), tr.u(1));
-    let RawLayout { comps, packed, plain_bits, kind, is_f } = raw_layout(tr, word)?;
+    let RawLayout { comps, packed, plain_bits, kind, code } = raw_layout(tr, word)?;
     let one_bits = raw_one_bits(tr, kind)?;
     let v4 = e(tr.b.composite_construct(tr.t.v4u, None, d))?;
     let low_bits = r_shl(tr, low, k3)?;
@@ -3499,7 +3597,7 @@ fn raw_decode_body<H: EmissionHook>(tr: &mut T<'_, H>, d: [Word; 4], fifth: Word
     for k in 0..4u32 {
         let kk = tr.u(k);
         let has = r_lt(tr, kk, comps)?;
-        let (off, width) = raw_field(tr, k, plain_bits, packed, is_f)?;
+        let (off, width) = raw_field(tr, k, plain_bits, packed, code)?;
         // The bit of the four dwords where the component starts: (address & 3) * 8 + its offset in the element.
         let pos = r_add(tr, low_bits, off)?;
         let k5 = tr.u(5);
@@ -3563,16 +3661,31 @@ fn raw_texel_position<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, 
                 let x = e(tr.b.bitwise_and(u, None, kind, k))?;
                 e(tr.b.i_not_equal(b, None, x, zero))
             };
-            let (sw, tid, oc) = (test(tr, super::ADDR_SWIZZLED)?, test(tr, super::ADDR_ADD_TID)?, test(tr, super::ADDR_OFFSET_CHECKED)?);
+            let (sw, tid, oc, ek) = (test(tr, super::ADDR_SWIZZLED)?, test(tr, super::ADDR_ADD_TID)?, test(tr, super::ADDR_OFFSET_CHECKED)?, test(tr, super::ADDR_OFFSET_END_CHECKED)?);
             let lane = tr.lane()?;
             let t = e(tr.b.select(u, None, tid, lane, zero))?;
             idx = e(tr.b.i_add(u, None, idx, t))?;
-            Some((kind, sw, oc))
+            Some((kind, sw, oc, ek))
         }
         None => None,
     };
     let no_index = e(tr.b.i_equal(b, None, stride, zero))?;
-    let idx_ok = e(tr.b.u_less_than(b, None, idx, records))?;
+    // OOB_SELECT 3 (`ADDR_OFFSET_END_CHECKED`, `buffer_addr_swz`): rule A (swizzled, strided: index and `offset + payload > stride`) or rule B
+    // (any other: `offset + payload > NumRecords`, no index check; the word of `records` is NumRecords, `Vsharp::index_limit`).
+    let (rule_a, rule_b) = match flags {
+        Some((_, sw, _, ek)) => {
+            let stride_nz = e(tr.b.logical_not(b, None, no_index))?;
+            let a = e(tr.b.logical_and(b, None, sw, stride_nz))?;
+            let not_a = e(tr.b.logical_not(b, None, a))?;
+            (a, e(tr.b.logical_and(b, None, ek, not_a))?)
+        }
+        None => {
+            let f = tr.bool_c(false);
+            (f, f)
+        }
+    };
+    let idx_lt = e(tr.b.u_less_than(b, None, idx, records))?;
+    let idx_ok = e(tr.b.logical_or(b, None, idx_lt, rule_b))?;
     let below_lin = e(tr.b.logical_or(b, None, no_index, idx_ok))?;
     let (idx64, stride64) = (e(tr.b.u_convert(u64t, None, idx))?, e(tr.b.u_convert(u64t, None, stride))?);
     let start = e(tr.b.i_mul(u64t, None, idx64, stride64))?;
@@ -3601,9 +3714,28 @@ fn raw_texel_position<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, 
     let end = e(tr.b.i_add(u64t, None, start, element64))?;
     let held64 = e(tr.b.u_convert(u64t, None, held))?;
     let fits = e(tr.b.u_less_than_equal(b, None, end, held64))?;
+    // The end check of OOB_SELECT 3 on the element's bytes (all or nothing, Table 35 note 3): `Offset + element <= stride` (rule A) or
+    // `<= NumRecords - sgpr_offset` (rule B); a lane without `ADDR_OFFSET_END_CHECKED` has none.
+    let end_ok = match flags {
+        Some((_, _, _, ek)) => {
+            let records64 = e(tr.b.u_convert(u64t, None, records))?;
+            let have = e(tr.b.u_greater_than_equal(b, None, records64, soff64))?;
+            let left = e(tr.b.i_sub(u64t, None, records64, soff64))?;
+            let z64 = tr.u64c(0);
+            let left = e(tr.b.select(u64t, None, have, left, z64))?;
+            let lim = e(tr.b.select(u64t, None, rule_a, stride64, left))?;
+            let off64 = e(tr.b.u_convert(u64t, None, off_v))?;
+            let reach = e(tr.b.i_add(u64t, None, off64, element64))?;
+            let within = e(tr.b.u_less_than_equal(b, None, reach, lim))?;
+            let no_check = e(tr.b.logical_not(b, None, ek))?;
+            e(tr.b.logical_or(b, None, no_check, within))?
+        }
+        None => tr.bool_c(true),
+    };
     let inr = e(tr.b.logical_and(b, None, below_lin, fits))?;
+    let inr = e(tr.b.logical_and(b, None, inr, end_ok))?;
     let at = e(tr.b.u_convert(u, None, start))?;
-    let Some((kind, sw, oc)) = flags else { return Ok((at, inr, below_lin)) };
+    let Some((kind, sw, oc, _)) = flags else { return Ok((at, inr, below_lin)) };
     // The swizzled address of dword `j` of the offset space: `p0 + j * mult` (`Swz`), the element's dwords from `off_v / 4` to its last byte's.
     let (k2, k3, one) = (tr.u(2), tr.u(3), tr.u(1));
     let code = e(tr.b.shift_right_logical(u, None, kind, k2))?;
@@ -3641,6 +3773,7 @@ fn raw_texel_position<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, 
     let not_oc = e(tr.b.logical_not(b, None, oc))?;
     let off_ok = e(tr.b.logical_or(b, None, not_oc, off_in))?;
     let below_sw = e(tr.b.logical_and(b, None, idx_ok, off_ok))?;
+    let below_sw = e(tr.b.logical_and(b, None, below_sw, end_ok))?;
     let inr_sw = e(tr.b.logical_and(b, None, below_sw, fits_sw))?;
     let inr_sw = e(tr.b.logical_and(b, None, inr_sw, aligned_))?;
     let z64 = tr.u64c(0);
@@ -3813,6 +3946,8 @@ fn texel_access<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, r: usize, ir: su
         let bytes = e(tr.b.i_mul(u, None, at, stride))?;
         name_unchecked_lane(tr, w, inr, below, bytes, r)?;
     }
+    let bytes = e(tr.b.i_mul(u, None, at, stride))?;
+    name_undecided_lane(tr, inr, bytes, r)?;
     let at = match bind_word {
         Some(w) => {
             let sh = tr.u(super::FMT_LEAD_SHIFT);
@@ -5700,6 +5835,11 @@ pub fn ring_name_function<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
             let c27 = is(tr, rg::CODE_GLOBAL_OUT_OF_EXTENT)?;
             let c28 = is(tr, rg::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT)?;
             let res = e(tr.b.logical_or(bt, None, c27, c28))?;
+            // (The three executed-undecided codes are a resource's too, one bit each: one refusal per resource and command.)
+            let (u30, u31, u32c) = (is(tr, rg::CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED)?, is(tr, rg::CODE_BUFFER_WORDS_UNMAPPED_EXECUTED)?, is(tr, rg::CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED)?);
+            let res = e(tr.b.logical_or(bt, None, res, u30))?;
+            let res = e(tr.b.logical_or(bt, None, res, u31))?;
+            let res = e(tr.b.logical_or(bt, None, res, u32c))?;
             let c2 = is(tr, rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE)?;
             let c40 = is(tr, rg::CODE_IMAGE_SLICE_OUT_OF_RANGE)?;
             let c3 = is(tr, rg::CODE_IMAGE_TABLE_ENTRY)?;

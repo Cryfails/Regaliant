@@ -105,8 +105,17 @@ pub struct Vsharp {
     /// swizzled strided surface checks index and offset against the
     /// stride). The title's raw buffers use 3.
     pub oob_select: u8,
+    /// covdesc2v2 (COVDESC-0041 and 0045, "decide only what executes"): 0 for a V# the stage decode decided, else why the decode left it
+    /// undecided (`DEFERRED_TYPE`, `DEFERRED_WORDS`, `DEFERRED_FORMAT`). An undecided V# is bound as an unbound resource and a lane that runs an
+    /// access through it names the refusal (`fmtbuf::not_decided_kind`, `rdna::translate::ADDR_NOT_DECIDED_TYPE`).
+    pub deferred: u8,
     pub raw: [u32; 4],
 }
+
+/// `Vsharp::deferred`: TYPE is not 0, a word 3 bit no source lists is set, a formatted access reads a FORMAT no source names.
+pub const DEFERRED_TYPE: u8 = 1;
+pub const DEFERRED_WORDS: u8 = 2;
+pub const DEFERRED_FORMAT: u8 = 3;
 
 impl Vsharp {
     pub fn decode(w: &[u32]) -> Vsharp {
@@ -118,7 +127,32 @@ impl Vsharp {
             format: bits(w[3], 12, 7) as u8,
             add_tid: bits(w[3], 23, 1) != 0,
             oob_select: bits(w[3], 28, 2) as u8,
+            deferred: 0,
             raw: [w[0], w[1], w[2], w[3]],
+        }
+    }
+
+    /// The V# a stage binds in place of one it cannot decide (`reason` one of `DEFERRED_TYPE` and `DEFERRED_WORDS`, or `DEFERRED_FORMAT` with
+    /// `self`'s own range): an unbound resource, FORMAT 0 with no records, so every access through it is out of range and reads 0 or drops its write
+    /// (RDNA2 ISA 8.1.4 under Table 31 and 8.1.8: "A resource set to all zeros acts as an unbound texture or buffer (return 0,0,0,0)"). It records the
+    /// reason; the lane that runs an access through it names the refusal. TYPE and the unlisted bits are not a buffer's words, so those two
+    /// reasons drop every word of the V# (a formatted FORMAT keeps the range an untyped access of the same V# reads).
+    pub fn undecided(&self, reason: u8) -> Vsharp {
+        if reason == DEFERRED_FORMAT {
+            return Vsharp { format: 0, deferred: reason, ..*self };
+        }
+        Vsharp { deferred: reason, ..Vsharp::decode(&[0; 4]) }
+    }
+
+    /// Which field a V# the decode must not decide is, if any (`reason` of `undecided`): TYPE and the unlisted bits of word 3 of every V# a vector
+    /// access reads (`unmapped_field`), and for a formatted access that reads the V#'s own FORMAT a 7-bit id no source names (78 to 127; 0 is the unbound
+    /// resource, 1 to 77 are Table 47's).
+    pub fn undecided_reason(&self, formatted: bool) -> Option<u8> {
+        match self.unmapped_field() {
+            Some(V_TYPE_NOT_BUFFER) => Some(DEFERRED_TYPE),
+            Some(_) => Some(DEFERRED_WORDS),
+            None if formatted && !self.unbound() && rdna::format::gfx10(u16::from(self.format)).is_none() => Some(DEFERRED_FORMAT),
+            None => None,
         }
     }
 
@@ -267,8 +301,25 @@ impl Vsharp {
 
     /// Records an index may address (the index checks: an index at
     /// or beyond reads 0 and drops writes); u32::MAX when not checked.
+    ///
+    /// For a V# with OOB_SELECT 3 that is swizzled or adds the thread id (`oob3_end_checked`) the word is NumRecords whether or not the index is
+    /// checked: rule A (`oob3_rule_a`) checks the index against it, rule B checks `offset + payload` against it (in bytes, ISA Table 35; the
+    /// shader's end check, `rdna::translate::ADDR_OFFSET_END_CHECKED`) and no index.
     pub fn index_limit(&self) -> u32 {
-        if self.stride != 0 && (self.oob_select <= 1 || (self.oob_select == 3 && self.swizzle_en())) { self.num_records } else { u32::MAX }
+        if self.stride != 0 && (self.oob_select <= 1 || (self.oob_select == 3 && self.swizzle_en())) || self.oob3_end_checked() { self.num_records } else { u32::MAX }
+    }
+
+    /// OOB_SELECT 3 on a V# that is swizzled (word 1 bit 31) or adds the thread id (word 3 bit 23): its range check is made at the end of the
+    /// access (RDNA 2 ISA Table 35 "if (swizzle_en & const_stride != 0x0) OOB = (index >= NumRecords() || (offset+payload > stride)) else
+    /// OOB = (offset+payload > NumRecords)"), by the translated access (`rdna::translate::ADDR_OFFSET_END_CHECKED`), not by the bytes bound.
+    pub fn oob3_end_checked(&self) -> bool {
+        self.oob_select == 3 && (self.swizzle_en() || self.add_tid)
+    }
+
+    /// Rule A of Table 35's select 3: swizzled with a stride (index against NumRecords, `offset + payload` against the stride); the other
+    /// swizzled or ADD_TID V# of `oob3_end_checked` is rule B (`offset + payload` against NumRecords reduced by the SGPR offset).
+    pub fn oob3_rule_a(&self) -> bool {
+        self.oob_select == 3 && self.swizzle_en() && self.stride != 0
     }
 }
 
@@ -368,7 +419,8 @@ mod tests {
             // Raw: bytes, even for a strided descriptor, until it is swizzled and strided.
             (3, false, 16, Some(100), u32::MAX),
             (3, false, 0, Some(100), u32::MAX),
-            (3, true, 0, Some(100), u32::MAX),
+            // (A swizzled surface of OOB_SELECT 3 has its range check at the end of the access, `oob3_end_checked`: the limit word is NumRecords.)
+            (3, true, 0, Some(100), 100),
             (3, true, 16, Some(1600), 100),
             (2, false, 16, None, u32::MAX),
         ] {
@@ -377,6 +429,62 @@ mod tests {
         }
         // No records: out of bounds everywhere under every check.
         assert_eq!(Vsharp::decode(&[0, 0, 0, 2 << 28]).byte_size(), Some(0));
+    }
+
+    /// covdesc2v2 (COVDESC-0035): which V# of OOB_SELECT 3 has its range check made at the end of the access, and by which rule of Table 35, for
+    /// every select, swizzle, ADD_TID and stride (zero and not): only select 3 and a swizzled or ADD_TID V# do; rule A is swizzled with a stride.
+    #[test]
+    fn oob_select_three_end_check_rules_follow_table_35() {
+        for oob in 0..4u32 {
+            for swizzle in [false, true] {
+                for add_tid in [false, true] {
+                    for stride in [0u32, 4, 16] {
+                        let w = [0, stride << 16 | (swizzle as u32) << 31, 100, oob << 28 | (add_tid as u32) << 23];
+                        let v = Vsharp::decode(&w);
+                        let end = oob == 3 && (swizzle || add_tid);
+                        assert_eq!(v.oob3_end_checked(), end, "oob {oob} swizzle {swizzle} tid {add_tid} stride {stride}");
+                        assert_eq!(v.oob3_rule_a(), oob == 3 && swizzle && stride != 0);
+                        // A V# with no end check has the limit word it always had.
+                        let before = if stride != 0 && (oob <= 1 || (oob == 3 && swizzle)) { 100 } else { u32::MAX };
+                        assert_eq!(v.index_limit(), if end { 100 } else { before }, "oob {oob} swizzle {swizzle} tid {add_tid} stride {stride}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// covdesc2v2 (COVDESC-0041 and 0045): which field a stage's decode leaves undecided, for every TYPE, every unlisted word 3 bit and every FORMAT id,
+    /// for an access that reads the V#'s FORMAT and one that does not, and the V# it binds in its place (an unbound resource, FORMAT 0).
+    #[test]
+    fn an_undecided_v_sharp_is_unbound_and_names_its_field() {
+        for ty in 0..4u32 {
+            for unlisted in [None, Some(19u32), Some(20), Some(25)] {
+                for format in 0..128u32 {
+                    for formatted in [false, true] {
+                        let w3 = ty << 30 | unlisted.map_or(0, |b| 1 << b) | format << 12 | 3 << 28;
+                        let v = Vsharp::decode(&[0x1000, 16 << 16, 8, w3]);
+                        assert_eq!(v.deferred, 0, "a decoded V# is a decided one");
+                        let want = if ty != 0 {
+                            Some(DEFERRED_TYPE)
+                        } else if unlisted.is_some() {
+                            Some(DEFERRED_WORDS)
+                        } else if formatted && format >= 78 {
+                            Some(DEFERRED_FORMAT)
+                        } else {
+                            None
+                        };
+                        assert_eq!(v.undecided_reason(formatted), want, "type {ty} unlisted {unlisted:?} format {format} formatted {formatted}");
+                        if let Some(reason) = want {
+                            let u = v.undecided(reason);
+                            assert!(u.unbound() && u.deferred == reason, "{reason}");
+                            // TYPE and the unlisted bits drop every word; a FORMAT keeps the range an untyped access of the same V# reads.
+                            assert_eq!((u.base, u.num_records, u.add_tid, u.raw), if reason == DEFERRED_FORMAT { (0x1000, 8, false, v.raw) } else { (0, 0, false, [0; 4]) });
+                            assert!(u.unmapped_field().is_none());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// RDNA2 ISA 8.1 Table 35: OOB_SELECT 1 and 2 do not check the byte offset of an access, so a V# with records and one of those

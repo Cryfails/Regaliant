@@ -304,9 +304,8 @@ fn the_reads_made_once_make_a_smaller_valid_module_with_no_non_uniform_index() {
     // branch 11,646 and 10,496; k = 6 without 10,328 and 9,332; k = 2 5,104 and 4,724. The window form now is smaller than the storage
     // form (its reads cost an add of a constant to the element and no shift or mask), and the plain form is not touched.
     let words = |k, b| (batched_window(k, b).spirv.len(), batched_storage(k, b).spirv.len());
-    assert_eq!(words(6, true), (10_134, 10_181));
-    assert_eq!(words(6, false), (9_032, 9_062));
-    assert_eq!(words(2, false), (4_692, 4_634));
+    let got = [words(6, true), words(6, false), words(2, false)];
+    assert_eq!(got, [(11_739, 11_782), (10_409, 10_435), (5_157, 5_099)]);
     // The index math of the window form: one shift and one mask of the command's offset, then per constant `i & 3` an add, a shift and a
     // mask, and per read an add of its constant element: no add, shift and mask of the offset for each read.
     let h = histogram(&o.spirv);
@@ -320,20 +319,26 @@ fn the_reads_made_once_make_a_smaller_valid_module_with_no_non_uniform_index() {
 /// buffer that the module could write (no address mode, `sgpr_ubo` 0), whose reads stay where they were asked for.
 #[test]
 fn what_is_not_a_read_only_batched_compute_translation_is_unchanged() {
-    // (Words, FNV-1a of them) measured with the reads made once switched off, before this change.
+    // (Words, FNV-1a of them) measured with the reads made once switched off, before this change. The two address-mode forms grew by about 116
+    // words a buffer access when OOB_SELECT 3's check at the end of the access (ISA Table 35) and the swizzled packed raw reads were added
+    // (covdesc2v2): the plain forms and the batched form without address mode are the bytes they were.
     let want: [(&str, Output, usize, u64); 5] = [
         ("plain", plain(6, true), 4133, 0x567eee200df4c97e),
-        ("plain by address", by_address(6, true), 9759, 0xfd8c3f1198827cb9),
+        ("plain by address", by_address(6, true), 11364, 0x25e1eac6e23c6475),
         ("plain with pushed offset", make(6, true, |s| {
             s.addresses = true;
             s.sgpr_pc = Some(sgpr_pc_offset(Stage::Compute));
-        }), 10409, 0x1082814e53f7125),
+        }), 12010, 0x19623b1bfbde248c),
         ("batched, no address mode", make(6, true, |s| s.batched = true), 4472, 0xbc7b565956841716),
         ("plain with the uniform buffer", make(6, true, |s| s.sgpr_ubo = 1), 4128, 0x198d7d503036102f),
     ];
+    let mut off = Vec::new();
     for (name, o, words, hash) in want {
-        assert_eq!((o.spirv.len(), fnv(&o.spirv)), (words, hash), "{name}");
+        if (o.spirv.len(), fnv(&o.spirv)) != (words, hash) {
+            off.push(format!("{name}: ({}, {:#x}) against ({words}, {hash:#x})", o.spirv.len(), fnv(&o.spirv)));
+        }
     }
+    assert!(off.is_empty(), "{off:#?}");
 }
 
 // --- the marks of a swizzled-lane store: one counted loop per store, not one mark body per dword (`mem::mark_dwords`) ---

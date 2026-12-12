@@ -933,8 +933,19 @@ impl SwzCase {
         let idx = if self.idxen { lane } else { 0 } + if self.add_tid { lane } else { 0 };
         let off = self.offset + self.voff;
         let soff = u64::from(self.soff.unwrap_or(0));
-        if idx >= v.index_limit() || (self.oob == 0 && off >= self.stride) {
+        // OOB_SELECT 3 on a swizzled or ADD_TID V# (ISA Table 35, `Vsharp::oob3_end_checked`): rule A checks the index against NumRecords, rule B
+        // checks no index; both check the end of the dword (note 4: dword ops per component) against the stride (A) or NumRecords less the SGPR
+        // offset (B).
+        let limit = if v.oob3_end_checked() && !v.oob3_rule_a() { u32::MAX } else { v.index_limit() };
+        if idx >= limit || (self.oob == 0 && off >= self.stride) {
             return None;
+        }
+        if v.oob3_end_checked() {
+            let end = u64::from(off) + 4 * u64::from(j) + 4;
+            let lim = if v.oob3_rule_a() { u64::from(self.stride) } else { u64::from(self.records).saturating_sub(soff) };
+            if end > lim {
+                return None;
+            }
         }
         if self.swizzle {
             if off % 4 != 0 {

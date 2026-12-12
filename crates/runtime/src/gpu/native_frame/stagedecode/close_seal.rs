@@ -431,10 +431,13 @@ fn stage_resource_and_translation_fixtures(batch: &mut WitnessBatch, at: At) {
         let user = [0x8000, 4 << 16, 8, (typ << 30) | (2 << 28)];
         let result = trial(batch, Run::Fixture, at, RESOURCES, "bound_descriptors", RESOURCE_INPUT,
             |eval| adopt_resources(eval, &stages, &guest, &plan, &user, 0, &mut (), &mut Vec::new(), |_, _| (None, true)).0);
-        assert_eq!(result.is_ok(), typ == 0, "{:?}", result.err());
+        // (A V# with TYPE other than 0 is bound undecided and refused by the lane that runs an access through it, covdesc2v2 COVDESC-0045: the
+        // decode of this stage, which can name a lane, accepts it.)
+        assert!(result.is_ok(), "{typ}: {:?}", result.err());
     }
     let before = batch.events().count();
-    let refused_user = [0x8000, 4 << 16, 8, (3 << 30) | (2 << 28)];
+    // (A descriptor missing its fourth word is refused by the decode whatever its fields say.)
+    let refused_user = [0x8000, 4 << 16, 8];
     let accepted_user = [0x8000, 4 << 16, 8, 2 << 28];
     let (selected, replaced) = trial(batch, Run::Fixture, at, RESOURCES, "bound_descriptors", RESOURCE_INPUT,
         |eval| adopt_resources(eval, &stages, &guest, &plan, &refused_user, 0, &mut (), &mut Vec::new(),

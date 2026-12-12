@@ -318,10 +318,13 @@ fn wifrange_scalar_target_linearity_rejects_a_precheck() {
                         // (Both kinds here are read by the scalar decoder; `swizzle`, `tid` and `scalar` change nothing.)
                         let _ = (swizzle, tid, scalar);
                         let linear = true;
-                        assert_eq!(actual.is_some(), valid && linear);
+                        // (Nor does it read TYPE or the unlisted bits, ISA 7.2.1 "Other fields are ignored": the fields are recorded and decide nothing;
+                        // covdesc2v2, COVDESC-0045.)
+                        let _ = valid;
+                        assert_eq!(actual.is_some(), linear);
                         let checks = &scope.checks[&at];
                         let branch = checks.iter().position(|check| check.rule == Rule::Range(R::TargetLinear));
-                        assert_eq!(branch.is_some(), valid, "V# fields gate the scalar decoder");
+                        assert!(branch.is_some(), "the linearity branch is recorded for every V# the scalar decoder reads");
                         if let Some(branch) = branch {
                             assert_eq!(checks[branch].predicate, Some(PredicateVisit::Branch {
                                 id: TARGET_LINEAR, edge: PredicateEdge::of(linear),

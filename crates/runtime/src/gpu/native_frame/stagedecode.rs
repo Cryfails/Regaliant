@@ -3383,9 +3383,20 @@ impl<C: Census> NativeStages<C> {
                         // read does not read the format.)
                         let v = if res.scalar { Vsharp::decode(&w) } else { Vsharp::decode_bound(&w) };
                         // A V# whose TYPE is not 0 (RDNA2 ISA 8.1.8, Table 37 "Value == 0 for buffer") or that has a bit set no source lists (word 3 bits 20:19
-                        // and 25) is refused by name for every buffer a stage reads, typed or not, in a draw and in a dispatch (`fmtbuf::v_sharp_fields`; the
-                        // device resolver kernel refuses the same two in a V# a shader wrote). Cost: one shift and one mask test per V# at stage preparation.
-                        super::fmtbuf::v_sharp_fields_watched(&v, watch).map_err(failed)?;
+                        // and 25) gives no access a result by any source (`fmtbuf::v_sharp_fields`). A scalar memory read does not read those fields: "Buffer
+                        // constant fields used: base_address, stride, num_records. Other fields are ignored" (ISA 7.2.1), so a scalar read refuses nothing. A
+                        // vector access refuses only if it RUNS (covdesc2v2, `fmtbuf::executed_only`): the plan has a resource for every instruction, executed or
+                        // not, so the V# is bound undecided and a lane that runs an access through it names the refusal. A vertex attribute (a fetch shader
+                        // runs every one of its loads) and a stage that cannot name a lane keep the refusal at decode. Cost: one shift and one mask test per V#.
+                        let fields = super::fmtbuf::v_sharp_fields_watched(&v, watch);
+                        let v = if res.scalar {
+                            v
+                        } else {
+                            let formatted = planned.formats & (1 << i.min(63)) != 0;
+                            let attribute = formatted && planned.fmt.as_ref().map_or(true, |f| f.has_form(i, translate::fmtplan::Form::Attribute));
+                            let mubuf_format = planned.fmt.as_ref().is_ok_and(|f| f.texels.iter().any(|t| t.res == i && t.own_format.is_none()));
+                            super::fmtbuf::executed_only(&v, fields, !attribute && super::fmtbuf::undecided_nameable(plan), mubuf_format).map_err(failed)?
+                        };
                         // The consuming draw checks the span when it binds the buffer.
                         specs.push(compute::buffer_spec(planned.formats & (1 << i.min(63)) != 0, &v));
                         resources.push(Resolved::Buffer(v));
@@ -4283,6 +4294,25 @@ mod tests {
         assert!(!buffer_ring(&buffer(Prov::Unknown), &spec));
         // Not a pointer or a V#: never a ring.
         assert!(!global_ring_of_form(&Plan::default(), &spec, true) && !buffer_ring_of_form(&Plan::default(), &spec, true));
+    }
+
+    /// covdesc2v2 (COVDESC-0035, plan R6): every native stage that has a buffer or a global base in its plan has the address block (`spec.addresses`), the
+    /// block the swizzled side of the translated accesses reads (`rdna::translate::mem::swz_branch`): so a swizzled or ADD_TID V# of a graphics stage is
+    /// served as a compute stage's, and `buffer_swizzled_addressing` (`DrawStage::buffer_with`) is a guard for a stage the engine did not make. A plan
+    /// with neither has none (an image-only stage is not changed).
+    #[test]
+    fn a_graphics_or_compute_stage_with_a_buffer_has_the_address_block() {
+        use rdna::analysis::{Plan, Prov, ResKind, Resource};
+        let res = |kind: ResKind| Resource {
+            kind, dwords: vec![Prov::Unknown; 4], written: false, read: true, formatted: false, atomic: false, table: None, extent: None, proven_extent: None,
+            proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false,
+        };
+        for kind in [ResKind::Buffer, ResKind::Global] {
+            let plan = Plan { resources: vec![res(ResKind::Image), res(kind)], ..Plan::default() };
+            assert!(addressable(&plan), "{kind:?}");
+        }
+        assert!(!addressable(&Plan { resources: vec![res(ResKind::Image)], ..Plan::default() }));
+        assert!(!addressable(&Plan::default()));
     }
 
     struct Words(Vec<u32>);
@@ -5434,13 +5464,18 @@ mod tests {
             (1 << 24 | 3 << 26, None),
             (0, None),
         ];
+        // (covdesc2v2, COVDESC-0045: a stage that can name a lane decodes a V# no source decides as an undecided one, unbound, and the lane that
+        // runs an access through it names the same refusal; so the name is the decode's refusal or the undecided V#'s.)
+        let undecided_name = |resources: &[Resolved]| resources.iter().find_map(|r| match r { Resolved::Buffer(v) => crate::gpu::native_frame::fmtbuf::deferred_name(v), _ => None });
         for (extra, want) in cases {
             let mem = Mem::new(false);
             let mut w = vsharp(BUFFER, 64);
             w[3] |= extra;
             mem.put(TABLE, &w);
             // The draw (the vertex stage of the reader).
-            assert_eq!(decode(&mut lane(&registry), &mem, &draw).err(), want, "draw, word 3 | {extra:#x}");
+            let got = decode(&mut lane(&registry), &mem, &draw);
+            let got = match &got { Err(e) => Some(*e), Ok(s) => undecided_name(&s.resources) };
+            assert_eq!(got, want, "draw, word 3 | {extra:#x}");
             if want.is_none() {
                 let s = decode(&mut lane(&registry), &mem, &draw).unwrap();
                 assert!(matches!(s.resources.as_slice(), [Resolved::Buffer(v)] if v.base == BUFFER && v.num_records == 64 && v.raw[3] == w[3]), "word 3 | {extra:#x}");
@@ -5449,7 +5484,7 @@ mod tests {
             mem.put(PROGRAM, &COMPUTE);
             let sm = StageMem { arena: &mem, images: &NoImages, sub: None, shaders: None };
             let got = lane(&registry).dispatch_stage(&dispatch, &sm);
-            assert_eq!(got.as_ref().err().map(|e| e.detail), want, "dispatch, word 3 | {extra:#x}");
+            assert_eq!(got.as_ref().err().map(|e| e.detail).or_else(|| undecided_name(&got.as_ref().unwrap().resources)), want, "dispatch, word 3 | {extra:#x}");
             if want.is_none() {
                 assert!(matches!(got.unwrap().resources.as_slice(), [Resolved::Buffer(v)] if v.base == BUFFER && v.raw[3] == w[3]), "word 3 | {extra:#x}");
             }

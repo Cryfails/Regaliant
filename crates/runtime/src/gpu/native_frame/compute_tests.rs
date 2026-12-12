@@ -4223,6 +4223,54 @@ pub(super) mod seam_consumer {
         }
     }
 
+    /// covdesc2v2 (COVDESC-0041 and 0045, owner G398 "decide only what executes"): a V# whose TYPE is not 0 (RDNA2 ISA 8.1.8 Table 37, "Value == 0
+    /// for buffer"), that has a word 3 bit no source lists (20:19, 25), or that a formatted access reads with a FORMAT no source names (Table 47
+    /// ends at 77) gives no access a result by any source. The plan names a resource for every instruction, executed or not, so the dispatch no
+    /// longer refuses at decode: it binds the V# undecided (no bytes, the kind word's `ADDR_NOT_DECIDED_*` bit) and a lane that runs an access
+    /// names the refusal to the ring (`buffer_type_not_buffer` ...). Where no ring can name a lane (no ring buffer) the refusal stays at decode,
+    /// by the same name. A V# whose fields are all listed is bound as it was (must change nothing).
+    #[test]
+    fn a_v_sharp_no_source_decides_is_named_by_the_lane_that_runs_it_not_by_the_dispatch() {
+        use rdna::translate::{ADDR_HEADER_DWORDS, ADDR_NOT_DECIDED_TYPE, ADDR_NOT_DECIDED_WORDS};
+        // buffer_load_dword v0, v1, s[4:7], 0 offen ; s_waitcnt ; s_endpgm. The V# is the user data's s[4:7].
+        let words = vec![(0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+        let p = hash_of(&words);
+        let rsrc2 = (8 << 1) | (1 << 7);
+        let insts = rdna::decode_program(&words).unwrap();
+        let plan = rdna::analysis::analyze_opts(&insts, 8, 0, false);
+        assert!(plan.errors.is_empty() && rdna::translate::maybe_unchecked_buffer(&plan.resources[0]), "{:?}", plan.resources);
+        let kind_at = (rdna::translate::addr_info_offset(&plan) + ADDR_HEADER_DWORDS + 4) as usize;
+        let run = |w3: u32, ring: u64| {
+            let mut t = bindless_rig(&words, p, rsrc2, vec![buffer(0, false)], vec![slot(0, 3, raw_buffer())], 1);
+            let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
+            r.set(Space::Sh, REG_RSRC2, rsrc2);
+            let mut v = vsharp(BUFFER, 16);
+            v[3] = w3;
+            for (i, w) in v.iter().enumerate() {
+                r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
+            }
+            t.ring = ring;
+            let verdict = t.dispatch(&direct_packet([1, 1, 1], 0), p, &r);
+            let g = t.gpu.lock();
+            // (The address entry: the bytes bound and the kind word.)
+            let at = |k: usize| g.blocks.first().and_then(|b| b.get(k)).copied();
+            (verdict, at(kind_at - 2), at(kind_at))
+        };
+        let ok3 = 3 << 28 | 4 << 12;
+        for (w3, name, bit) in [
+            (ok3 | 1 << 30, "buffer_type_not_buffer", ADDR_NOT_DECIDED_TYPE), (ok3 | 2 << 30, "buffer_type_not_buffer", ADDR_NOT_DECIDED_TYPE),
+            (ok3 | 3 << 30, "buffer_type_not_buffer", ADDR_NOT_DECIDED_TYPE), (ok3 | 1 << 19, "buffer_words_unmapped", ADDR_NOT_DECIDED_WORDS),
+            (ok3 | 1 << 20, "buffer_words_unmapped", ADDR_NOT_DECIDED_WORDS), (ok3 | 1 << 25, "buffer_words_unmapped", ADDR_NOT_DECIDED_WORDS),
+        ] {
+            assert_eq!(run(w3, 0xA000_0000), (Verdict::Done, Some(0), Some(bit)), "word 3 {w3:#x}: bound as no bytes, the lane that runs it names it");
+            assert_eq!(run(w3, 0).0, Verdict::Skip(name), "word 3 {w3:#x}: no ring can name a lane, the refusal is the decode's");
+        }
+        // Must change nothing: a V# whose fields all are listed is the 16 bytes it states, with the ring or without.
+        for ring in [0xA000_0000, 0] {
+            assert_eq!(run(ok3, ring), (Verdict::Done, Some(16), Some(0)), "ring {ring:#x}");
+        }
+    }
+
     /// A buffer V# that checks no offset (OOB_SELECT 1 and 2) whose accesses the program's own address math bounds (here a constant
     /// `offset:8` and four bytes) is bound as the bytes they reach (`buffer_bytes`: RDNA 2 ISA 8.1.5, the address is the base plus the
     /// SGPR offset, the instruction offset and the VGPR offset), so it needs neither the arena run nor the ring: the strict dispatch runs

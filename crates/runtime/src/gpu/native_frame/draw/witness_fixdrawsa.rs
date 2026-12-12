@@ -87,6 +87,7 @@ fn program() -> GraphicsProgram {
         objects: None,
         form: None,
         generated: Default::default(),
+        geometry: None,
     }
 }
 

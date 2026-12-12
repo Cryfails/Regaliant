@@ -2535,6 +2535,10 @@ pub struct GraphicsProgram {
     pub form: Option<super::super::forms::MrtMap>,
     /// Set on a second form that holds a generated pixel stage (`forms::build_generated`): the draw binds `pixel` though its stage pair has no pixel stage.
     pub generated: Generated,
+    /// Set on a rect-list form (`forms::FormService::lookup_rect`): the geometry shader object that completes each rectangle's fourth
+    /// corner (`rdna::translate::gs::rect_list_gs`), bound beside the form's own vertex object (made with the geometry stage as its next
+    /// stage). None in every stored program.
+    pub geometry: Option<vk::ShaderEXT>,
 }
 
 impl GraphicsProgram {
@@ -2627,6 +2631,12 @@ pub trait ShaderStore: ComputeStore {
     /// session only. A store with no service refuses by the name the draw had before forms existed.
     fn second_form(&self, req: &super::super::forms::FormRequest<'_>) -> super::super::forms::Form {
         super::super::forms::Form::Refused(if req.key.dual { super::super::drawstate::refusal::BLEND_DUAL_SOURCE } else { super::super::draw::refusal::MRT_CLASS_MISMATCH })
+    }
+    /// The rect form of a program a rect-list draw needs (`forms::build_rect`): its vertex object and a geometry object that completes each
+    /// rectangle's fourth corner, made on first use in the background and kept for the session only. A store with no service refuses by name.
+    fn rect_form(&self, req: &super::super::forms::RectRequest<'_>) -> super::super::forms::Form {
+        let _ = req;
+        super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE)
     }
     /// The content hashes of compute programs the store built with no shader object next to their code, from the
     /// registers every dispatch of the program ran with (`from_registers`). The walk accepts a program at an

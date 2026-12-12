@@ -85,6 +85,7 @@ pub mod replay_cli;
 pub(crate) mod present;
 pub mod save;
 pub mod forms;
+mod rectgs;
 pub mod stagedecode;
 mod probe_seal;
 pub mod savedstore;
@@ -1060,6 +1061,8 @@ mod pops_validation_tests;
 mod live_host_tests;
 #[cfg(test)]
 mod args_zero_record_tests;
+#[cfg(test)]
+mod index_form_device_tests;
 #[cfg(test)]
 mod live_window_tests;
 #[cfg(test)]

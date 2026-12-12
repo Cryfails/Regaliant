@@ -4,7 +4,7 @@ use super::{ColorSelect, DsFacts, Group, ImageStore, Issue, Item, Regs, StageIo,
 
 pub(super) fn possible_work(issue: &Issue, instances: u32) -> bool {
     match issue {
-        Issue::Auto(count) | Issue::Indexed { count, .. } => instances != 0 && *count != 0,
+        Issue::Auto(count) | Issue::Indexed { count, .. } | Issue::Generated { count, .. } => instances != 0 && *count != 0,
         // The resolver supplies the device's argument and possible count word.
         Issue::Indirect { count, .. } => *count != 0,
     }

@@ -86,6 +86,8 @@ fn output_primitives(record: Record<'_>) {
             1 => Some(0),
             2 | 3 => Some(1),
             4..=6 => Some(2),
+            7 => Some(3),
+            17 => Some(4),
             _ => None,
         };
         for output in 0..if expected.is_some() { 64 } else { 1 } {

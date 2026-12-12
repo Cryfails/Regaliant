@@ -2224,7 +2224,7 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
     let stream = cat(&[
         pkt(op::SET_CONTEXT_REG, &[0xDB, 5]), // CONTEXT_RESERVED_REG0: reg_reserved
         pkt(op::SET_CONTEXT_REG, &[0x10, 1]), // applied: nothing
-        pkt(op::SET_UCONFIG_REG, &[0x24A, 0]), // GE_INDX_OFFSET: reg_value_unsourced
+        pkt(op::SET_UCONFIG_REG, &[0x249, 0]), // the unsourced register before GE_INDX_OFFSET: reg_value_unsourced
         pkt(op::SET_SH_REG, &[6, 0x55]),      // SPI_SHADER_PGM_CHKSUM_PS: no effect, nothing
         pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(table), hi(table), 3]), // 0xDB again, 0x10, and an index past the file
         pkt(op::WRITE_DATA, &[0, 0xB000 / 4, 0, 3]),                 // SH dword 0 by MMIO index: reg_unlisted
@@ -2236,7 +2236,7 @@ fn r13_the_walk_names_the_registers_the_table_names_and_only_those() {
     let want: std::collections::BTreeMap<String, u64> = [
         ("reg_reserved_0x2836C", 1),
         ("register_layout_one_table:0x2836C", 1), // gfx103.json names CONTEXT_RESERVED_REG0, gfx10.json has no register there
-        ("reg_value_unsourced_0x30928", 1),
+        ("reg_value_unsourced_0x30924", 1),
         ("reg_unlisted_0x0B000", 1),
         ("reg_beyond_file:4", 1),
     ]

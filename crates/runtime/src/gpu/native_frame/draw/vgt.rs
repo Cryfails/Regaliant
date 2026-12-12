@@ -39,18 +39,39 @@ use super::super::targets::ctx;
 const STAGE_RULES: &[(u32, u32, &str)] = &[
     (0x0000_0003, 0, "vgt_stage_unsupported:ls_en"),
     (0x0000_0004, 0, "vgt_stage_unsupported:hs_en"),
-    (0x0000_0018, 0, "vgt_stage_unsupported:es_en"),
+    // ES_EN (bits 4:3): 0 ES_STAGE_OFF and 2 ES_STAGE_REAL are the NGG stage itself (radv `radv_emit_vgt_shader_config_gfx` programs REAL for a plain NGG
+    // vertex draw and radeonsi `si_state_shaders.cpp` does too; `stagedecode::VGT_STAGES_LEGACY`); 1 ES_STAGE_DS (a tessellation evaluation shader in
+    // the ES slot) and the reserved 3 both have bit 3 set.
+    (0x0000_0008, 0, "vgt_stage_unsupported:es_en"),
     (0x0000_0020, 0, "vgt_stage_unsupported:gs_en"),
+    // VS_EN (bits 7:6), census (`covvgt2a`, `wholeset_vgt2a_census.rs`, the whole game: 1277 distinct vertex objects of 6430 game files and the
+    // executable): 0 in all 1277, so no game program or draw path uses a nonzero value. radv sets VS_EN only on the non-NGG path (VS_STAGE_DS,
+    // COPY_SHADER; Mesa `radv_cmd_buffer.c` `radv_emit_vgt_shader_config`), which PRIMGEN_EN 1 already refuses; under PRIMGEN_EN 1 no driver text writes it.
     (0x0000_00C0, 0, "vgt_stage_unsupported:vs_en"),
     (0x0000_0100, 0, "vgt_stage_unsupported:dynamic_hs"),
+    // DISPATCH_DRAW_EN (bit 9): census 0 of 1277 game vertex objects; it is set by no driver text here (PAL's ABI mapping `gfx9AbiToPipelineRegisters.h`
+    // lists the stage fields it takes from the compiler and has none for it; neither radv nor radeonsi writes it).
     (0x0000_0200, 0, "vgt_stage_unsupported:dispatch_draw_en"),
+    // VS_WAVE_ID_EN (bit 12): census 0 of 1277 game vertex objects (the library writes only the program's own value, `sceAgcCreatePrimState`). Neither radv
+    // nor radeonsi sets it on gfx10.3. A program that read the wave id would need the hardware's launch order, which Vulkan does not give between
+    // invocations (a counter in launch order is no PC form); the PC way for such a program is its stream-out (VK_EXT_transform_feedback, not built here).
     (0x0000_1000, 0, "vgt_stage_unsupported:vs_wave_id_en"),
     (0x0000_2000, 0x0000_2000, "vgt_stage_unsupported:primgen_off"),
+    // ORDERED_ID_MODE (bit 14): census 0 of 1277 game vertex objects. PAL takes it from the compiler's metadata (`gfx9AbiToPipelineRegisters.h`); same
+    // reasoning as VS_WAVE_ID_EN.
     (0x0000_4000, 0, "vgt_stage_unsupported:ordered_id_mode"),
     (0x0018_0000, 0, "vgt_stage_unsupported:gs_fast_launch"),
+    // NGG_WAVE_ID_EN (bit 24): census 0 of 1277 game vertex objects. radeonsi sets it only for stream-out or the mesh scratch ring (`si_state_shaders.cpp`),
+    // PAL from the compiler's metadata; same reasoning as VS_WAVE_ID_EN.
     (0x0100_0000, 0, "vgt_stage_unsupported:ngg_wave_id_en"),
+    // PRIMGEN_PASSTHRU_NO_MSG (bit 26) has no rule of its own: it is set only with PRIMGEN_PASSTHRU_EN (Mesa `radv_emit_vgt_shader_config_gfx`:
+    // `PRIMGEN_PASSTHRU_NO_MSG(key->ngg_passthrough && has_ngg_passthru_no_msg)`; radeonsi `si_state_shaders.cpp`: `gfx10_is_ngg_passthrough(shader) &&
+    // has_ngg_passthru_no_msg`) and only drops the GS_ALLOC_REQ message the passthrough shader would send, which the translator emits as nothing
+    // (`rdna::translate`, the vertex stage), so with PRIMGEN_PASSTHRU_EN set both of its values are the same draw. With PRIMGEN_PASSTHRU_EN clear
+    // the draw is refused by the rule below, whatever bit 26 holds.
     (0x0200_0000, 0x0200_0000, "vgt_stage_unsupported:primgen_passthru_off"),
-    (0x0400_0000, 0, "vgt_stage_unsupported:primgen_passthru_no_msg"),
+    // Bits 27 to 31 have no field in Mesa `gfx103.json` (VGT_SHADER_STAGES_EN ends at PRIMGEN_PASSTHRU_NO_MSG, bit 26): no source gives them a meaning.
+    (0xF800_0000, 0, "vgt_stage_unsupported:reserved_bits"),
 ];
 
 /// The bits of `STAGE_RULES` as one mask and the value they must have (for the one compare a draw makes).
@@ -73,12 +94,19 @@ const fn fold(which: usize) -> u32 {
 /// (adjacency, patch, quad, polygon, line loop, rectangle) is refused by the primitive rule of `drawstate` and not asked here.
 pub const OUT_PRIM_DIFFERS: &str = "vgt_gs_out_prim_class_differs";
 
-/// What `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` must be for a primitive type the lane draws.
+/// What `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` must be for a primitive type with an output class. The two rectangle types have one each in PAL's
+/// enum `VGT_GS_OUTPRIM_TYPE` (`gfx9_plus_merged_enum.h`: POINTLIST 0, LINESTRIP 1, TRISTRIP 2, RECT_2D 3, RECTLIST 4; PAL's
+/// `VgtGsOutPrimType` asserts its ABI names RectList and Rect2d equal the hardware's): DI_PT_2D_RECTANGLE (7) is RECT_2D and DI_PT_RECTLIST (17)
+/// is RECTLIST (Mesa `gfx103.json` names value 3 RECTLIST; its value is the same). The saved draws carry 3 with primitive type 7. A rectangle
+/// draw is refused later for its topology (`rect_list_unsupported`: no Vulkan topology and no source for the corner the hardware adds); the class
+/// is checked so that the register is not read as agreeing with a primitive it does not describe.
 fn out_prim_class(prim: u32) -> Option<u32> {
     match prim {
         1 => Some(0),
         2 | 3 => Some(1),
         4..=6 => Some(2),
+        7 => Some(3),
+        17 => Some(4),
         _ => None,
     }
 }
@@ -138,8 +166,7 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
         }
     }
     // AMD gc_10_3_0_sh_mask.h defines only RESET_EN and MATCH_ALL_BITS in the context word.
-    // The indexed path supports RESET_EN; MATCH_ALL_BITS and all undefined bits refuse.
-    // Preserve the existing match-mode diagnostic for a known word on a non-indexed draw.
+    // An indexed draw supports both (`drawstate::restart_mode`); every undefined bit refuses. A draw that is not indexed compares no index.
     let unsupported_restart = restart_bits(regs, indexed);
     let mut left = unsupported_restart;
     for &(a, want, _) in INDEX_IDENTITY {
@@ -160,9 +187,7 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
 #[inline]
 fn restart_bits(regs: &Regs, indexed: bool) -> u32 {
     if indexed {
-        predicate::changed(ctx(regs, 0x28A94), !1, 0)
-    } else if regs.proven_addr(0x28A94) {
-        predicate::changed(ctx(regs, 0x28A94), 2, 0)
+        predicate::changed(ctx(regs, 0x28A94), !3, 0)
     } else {
         0
     }
@@ -272,27 +297,34 @@ pub(super) fn replay_census(regs: &Regs, visit: &mut super::DrawVisit<'_>) {
 /// plain ones the saved draws carry: `source` (2 AUTO_INDEX for DRAW_INDEX_AUTO and DRAW_INDIRECT*, 0 DMA for the indexed forms)
 /// with every other bit 0. The refusal names the first field that differs, in the order of the register: no source gives a
 /// meaning to a major mode other than 0, a sprite, an opaque (stream-out sized) draw or a render-target index in the initiator,
-/// or to its bits 7 to 28, and NOT_EOP only paces the end-of-pipe event, which the engine does not model (it refuses it as it
-/// always did). Exactly one value is accepted, as before; only the name is finer. Cost: five bit tests per draw.
+/// or to its bits 7 to 28; NOT_EOP is taken (`NOT_EOP`). Cost: five bit tests per draw.
 pub(super) fn initiator(v: u32, source: u32) -> Result<(), &'static str> {
-    if predicate::changed(v, u32::MAX, source) == 0 {
+    if predicate::changed(v, !NOT_EOP, source) == 0 {
         return Ok(());
     }
     Err(initiator_name(v, source))
 }
 
+/// VGT_DRAW_INITIATOR.NOT_EOP (bit 5). Mesa `radv_cs_emit_draw_indexed_packet`: "NOT_EOP allows merging multiple draws into 1 wave, but only user
+/// VGPRs can be changed between draws and GS fast launch must be disabled." The merge decides which draws share a wave, not what a draw
+/// draws: the engine draws every draw on its own, and the user VGPRs (`GE_USER_VGPR_EN`) and GS fast launch (`STAGE_RULES`) are zero only, so
+/// both values are the same draw.
+const NOT_EOP: u32 = 0x20;
+
 const INITIATOR_FIELDS: &[(u32, &'static str)] = &[
     (3, "draw_initiator_unsupported:source_select"),
     (0xc, "draw_initiator_unsupported:major_mode"),
     (0x10, "draw_initiator_unsupported:sprite_en"),
-    (0x20, "draw_initiator_unsupported:not_eop"),
+    // Part 3 of the sealed catalogue (`catalogue/retired.tsv`, retired by covvgt): NOT_EOP is taken, so the field names nothing and the what-if has
+    // no row for it. The entry keeps the parts after it where the catalogue holds them.
+    (NOT_EOP, "draw_initiator_unsupported:not_eop"),
     (0x40, "draw_initiator_unsupported:use_opaque"),
     (0xe000_0000, "draw_initiator_unsupported:reg_rt_index"),
     (0x1fff_ff80, "draw_initiator_unsupported:reserved_bits"),
 ];
 
 fn bad_initiator_fields(v: u32, source: u32) -> impl Iterator<Item = &'static str> {
-    INITIATOR_FIELDS.iter().filter_map(move |&(mask, name)| (predicate::changed(v, mask, source) != 0).then_some(name))
+    INITIATOR_FIELDS.iter().filter(|field| field.0 != NOT_EOP).filter_map(move |&(mask, name)| (predicate::changed(v, mask, source) != 0).then_some(name))
 }
 
 #[cold]
@@ -332,6 +364,9 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
     };
     let source = if indexed { 0 } else { 2 };
     for (part, &(mask, name)) in INITIATOR_FIELDS.iter().enumerate() {
+        if mask == NOT_EOP {
+            continue;
+        }
         check(Rule::DrawInitiator, part as u8, initiator, mask, source & mask, name);
     }
     let word = |addr| regs.proven_addr(addr).then(|| absolute_word(regs, addr));
@@ -344,15 +379,22 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
         check(Rule::DrawVgtState, part, word(addr), u32::MAX, expected, name);
         part += 1;
     }
-    for &(addr, mask, name) in ZERO_CTX.iter().chain(ZERO_UC) {
+    for &(addr, mask, name) in ZERO_CTX {
+        check(Rule::DrawVgtState, part, word(addr), mask, 0, name);
+        part += 1;
+    }
+    // Part 48 of `draw.vgt.field` was GE_INDX_OFFSET's zero-only rule (`catalogue/retired.tsv`, retired by covvgt2a): the draw
+    // takes every value of it (`draw.rs` `index_offset_of`), so the part is skipped and the parts after it keep their numbers.
+    part += 1;
+    for &(addr, mask, name) in ZERO_UC {
         check(Rule::DrawVgtState, part, word(addr), mask, 0, name);
         part += 1;
     }
     let known = word(0x28a94);
-    if indexed || known.is_some() {
-        check(Rule::DrawVgtState, part, known, if indexed { !1 } else { 2 }, 0, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN");
+    if indexed {
+        check(Rule::DrawVgtState, part, known, !3, 0, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN");
     } else {
-        shadow.named(at, Rule::DrawVgtState, part, Outcome::NotApplicable("nonindexed_without_restart_word"), None,
+        shadow.named(at, Rule::DrawVgtState, part, Outcome::NotApplicable("nonindexed_draw_compares_no_index"), None,
             Some("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"));
     }
     let rule = DrawRule::new("draw.vgt.output_primitive", OUT_PRIM_DIFFERS, REGISTERS);
@@ -365,9 +407,10 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
         } else {
             // One matching encoding and every other six-bit encoding share
             // their respective native outcomes within an active primitive class.
-            let scenario = ["point", "line", "triangle"][class as usize];
+            // (The rectangle classes have no sealed row: they are evaluated plainly.)
+            let scenario = ["point", "line", "triangle"].get(class as usize).copied();
             let mut probe = |output, case| {
-                if let Some(mut evaluation) = visit.vgt_output_evaluation(scenario, case) {
+                if let Some(mut evaluation) = scenario.and_then(|scenario| visit.vgt_output_evaluation(scenario, case)) {
                     predicate::require_output(&mut evaluation, output, class)
                 } else {
                     predicate::output_primitive(output, class)
@@ -384,10 +427,10 @@ pub(super) fn what_if(at: super::At, regs: &Regs, indexed: bool, initiator: Opti
             None => Visit { at, scope: shadow }.check(rule, 0, Outcome::NotApplicable("primitive_has_no_vgt_output_class"), None),
         },
         None => {
-            for (guard, class) in [("PRIM_TYPE=1", 0), ("PRIM_TYPE=2..=3", 1), ("PRIM_TYPE=4..=6", 2)] {
+            for (guard, class) in [("PRIM_TYPE=1", 0), ("PRIM_TYPE=2..=3", 1), ("PRIM_TYPE=4..=6", 2), ("PRIM_TYPE=7", 3), ("PRIM_TYPE=17", 4)] {
                 shadow.guarded(at, guard, |shadow| record(shadow, class));
             }
-            shadow.guarded(at, "PRIM_TYPE=0 or 7..=63", |shadow| {
+            shadow.guarded(at, "PRIM_TYPE=0, 8..=16 or 18..=63", |shadow| {
                 Visit { at, scope: shadow }.check(rule, 0, Outcome::NotApplicable("primitive_has_no_vgt_output_class"), None);
             });
         }
@@ -401,13 +444,13 @@ pub(in crate::gpu::native_frame) fn seal_fixtures() -> rdna::seal::WitnessBatch 
     let mut scope = Scope::seal_fixture();
     what_if(at, &Regs::unwritten(), true, None, &mut scope);
 
-    for (primitive, want) in [(1, 0), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2)] {
+    for (primitive, want) in [(1, 0), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2), (7, 3), (17, 4)] {
         assert_eq!(out_prim_class(primitive), Some(want));
         for word in 0..64 {
             assert_eq!(predicate::output_primitive(word, want), word == want);
         }
     }
-    for primitive in [0, 7, 63] {
+    for primitive in [0, 8, 16, 18, 63] {
         assert_eq!(out_prim_class(primitive), None);
     }
     scope.take_sealed()
@@ -436,7 +479,7 @@ pub(in crate::gpu::native_frame) fn what_if_vgt_witnesses(record: &mut dyn FnMut
     assert_eq!(gate(&regs, true), Ok(()));
     assert_eq!(initiator(0, 0), Ok(()));
     evaluate(&regs, 0, record);
-    for &(mask, reason) in INITIATOR_FIELDS {
+    for &(mask, reason) in INITIATOR_FIELDS.iter().filter(|field| field.0 != NOT_EOP) {
         let wrong = 1 << mask.trailing_zeros();
         assert_eq!(initiator(wrong, 0), Err(reason));
         evaluate(&regs, wrong, record);
@@ -444,7 +487,7 @@ pub(in crate::gpu::native_frame) fn what_if_vgt_witnesses(record: &mut dyn FnMut
     for (addr, mask, reason) in STAGE_RULES.iter().map(|&(mask, _, reason)| (0x28b54, mask, reason))
         .chain(INDEX_IDENTITY.iter().map(|&(addr, _, reason)| (addr, u32::MAX, reason)))
         .chain(ZERO_CTX.iter().chain(ZERO_UC).copied())
-        .chain([(0x28a94, 2, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN")])
+        .chain([(0x28a94, 4, "vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN")])
     {
         let mut unsupported = regs.clone();
         set(&mut unsupported, addr, regs.by_addr(addr) ^ (1 << mask.trailing_zeros()));
@@ -473,8 +516,9 @@ const ZERO_CTX: &[(u32, u32, &str)] = &[
     (0x28A18, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MAX_TESS_LEVEL"),
     (0x28A1C, 0xFFFFFFFF, "vgt_state_unproven:VGT_HOS_MIN_TESS_LEVEL"),
     (0x28A40, 0x007FFFFF, "vgt_state_unproven:VGT_GS_MODE"),
-    // OUTPRIM_TYPE (bits 5:0, clear value TRISTRIP) is handled by out_prim_class.
-    (0x28A6C, 0x8FFF3F00, "vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"),
+    // OUTPRIM_TYPE (bits 5:0, clear value TRISTRIP) is handled by out_prim_class. Every other bit is zero only: OUTPRIM_TYPE_1 to _3 and
+    // UNIQUE_TYPE_PER_STREAM are the per-stream types of a geometry stage (none runs, `STAGE_RULES`), and bits 6, 7, 14, 15 and 28 to 30 have no field.
+    (0x28A6C, 0xFFFF_FFC0, "vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"),
     (0x28A84, 0x00000007, "vgt_state_unproven:VGT_PRIMITIVEID_EN"),
     (0x28A8C, 0xFFFFFFFF, "vgt_state_unproven:VGT_PRIMITIVEID_RESET"),
     (0x28A98, 0x0000005A, "vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"),
@@ -499,7 +543,8 @@ const ZERO_CTX: &[(u32, u32, &str)] = &[
     (0x28B58, 0x000FFFFF, "vgt_state_unproven:VGT_LS_HS_CONFIG"),
     (0x28B6C, 0x039FFFFF, "vgt_state_unproven:VGT_TF_PARAM"),
     (0x28B74, 0xFFFFFFFF, "vgt_state_unproven:VGT_DISPATCH_DRAW_INDEX"),
-    (0x28B90, 0x800001FD, "vgt_state_unproven:VGT_GS_INSTANCE_CNT"),
+    // VGT_GS_INSTANCE_CNT (ENABLE, CNT, EN_MAX_VERT_OUT_PER_GS_INSTANCE: GS instancing, which needs the geometry stage): every bit, the undefined ones too.
+    (0x28B90, 0xFFFF_FFFF, "vgt_state_unproven:VGT_GS_INSTANCE_CNT"),
     (0x28B98, 0x0000FFFF, "vgt_state_unproven:VGT_STRMOUT_BUFFER_CONFIG"),
 ];
 /// The registers a draw takes without reading them, counted by the replay census (`no_effect_nonzero`, rows `reg_field_no_effect:<name>`): the
@@ -532,15 +577,27 @@ pub(super) const ANY_COUNTED: &[(u32, u32, &str)] = &[
     (0x28B9C, 0x0FFFFC3F, "VGT_DMA_EVENT_INITIATOR"),
 ];
 /// The uconfig registers of the same kind (`GE_INDX_OFFSET`, `GE_MULTI_PRIM_IB_RESET_EN`, `GE_STEREO_CNTL`, `GE_USER_VGPR_EN`).
-/// `GE_INDX_OFFSET` (0x30928, row L1-agc-0491): Mesa `gfx10.json` lists the register (`register_mappings`, mm 0x30928) with no
-/// `type_ref`, so no primary source in the saved tables gives its 32 bits a field or a meaning; Vulkan's only counterpart of an index
-/// offset is the `vertexOffset` of `vkCmdDrawIndexed`, and nothing proves this register is that value, so a nonzero value refuses by
-/// name (every saved draw carries 0). Cost: one more masked compare in the same loop, no GPU work.
+/// `GE_INDX_OFFSET` (0x30928, row L1-agc-0491) is not in this table: its 32-bit value is the draw's index offset, taken by the draw recorder
+/// (`draw.rs` `index_offset_of`) as Vulkan's `vertexOffset` (indexed) or `firstVertex` (not indexed): AMD's `gc_10_3_0_sh_mask.h` gives the
+/// register one field, `INDX_OFFSET` 31:0, and its older twin `VGT_INDX_OFFSET` the same; Vulkan: "vertexOffset is the value added to the vertex index
+/// before indexing into the vertex buffer" (`vkCmdDrawIndexed`). Every value is taken (the sum is the same 32-bit wrap), so the gate reads nothing of it.
 const ZERO_UC: &[(u32, u32, &str)] = &[
-    (0x30928, 0xFFFFFFFF, "vgt_state_unproven:GE_INDX_OFFSET"),
     (0x3092C, 0x00000003, "vgt_state_unproven:GE_MULTI_PRIM_IB_RESET_EN"),
-    (0x3097C, 0x0000017F, "vgt_state_unproven:GE_STEREO_CNTL"),
-    (0x30988, 0x00000007, "vgt_state_unproven:GE_USER_VGPR_EN"),
+    // GE_STEREO_CNTL: EN_STEREO (bit 8) and the undefined bits 7 and 9 to 31 are zero only (hardware stereo needs multiview and PA_STEREO_CNTL).
+    // The PC way of EN_STEREO is VK_KHR_multiview (core 1.1): viewMask 1 | 1 << RT_SLICE_OFFSET over attachments based at RT_SLICE, and the second view's
+    // ViewportIndex = VIEWPORT + VP_ID_OFFSET (PAL `GraphicsPipeline::SetupStereoRegisters`, two view instances); PA_STEREO_CNTL's modes belong to `covpa2r`.
+    // The library writes GE_STEREO_CNTL only through its default table (value 0, `agc_defaults.rs`) and the saved draws carry 0, so no draw uses it today.
+    // RT_SLICE (bits 2:0) and VIEWPORT (bits 6:3) are not in the mask: they name the render target slice and the viewport of the first view
+    // instance and reach a draw only through VGT_DRAW_PAYLOAD_CNTL EN_REG_RT_INDEX (bit 1) and EN_DRAW_VP (bit 4) (PAL `GraphicsPipeline::
+    // SetupStereoRegisters` sets EN_REG_RT_INDEX when RT_SLICE is nonzero and EN_DRAW_VP when VIEWPORT is nonzero, and takes both values from the
+    // view instancing description), and both payload bits are zero only (`VGT_DRAW_PAYLOAD_CNTL` above), so with the payload off neither value
+    // is read by the draw.
+    (0x3097C, 0xFFFF_FF80, "vgt_state_unproven:GE_STEREO_CNTL"),
+    // GE_USER_VGPR_EN (EN_USER_VGPR1 to 3, bits 2:0, and the undefined bits above): GE_USER_VGPR1..3 are 32-bit DATA registers (Linux `gc_10_3_0_offset.h`
+    // `mmGE_USER_VGPR1`, `sh_mask.h` `DATA` 31:0), so EN_USER_VGPRn loads that per-draw word into a vertex-stage VGPR, but which VGPR slot the stage
+    // reads it from is in no local source. Census (`covvgt2a`, the whole game: 1277 distinct vertex objects): GE_USER_VGPR_EN is 0 in all 1277, so no game
+    // program reads a user VGPR and no draw path sets one; the value stays refused with that count.
+    (0x30988, 0xFFFF_FFFF, "vgt_state_unproven:GE_USER_VGPR_EN"),
 ];
 
 /// What the draw does with a field (see the module doc).
@@ -559,6 +616,10 @@ enum Class {
     Stage,
     /// `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` against the primitive class.
     OutPrim,
+    /// `VGT_SHADER_STAGES_EN.PRIMGEN_PASSTHRU_NO_MSG`: both values are the same draw while `PRIMGEN_PASSTHRU_EN` is set.
+    NoMsg,
+    /// `VGT_SHADER_STAGES_EN.ES_EN`: 0 and 2 (`ES_STAGE_REAL`) are the NGG stage; 1 and 3 are not.
+    EsEn,
 }
 
 #[cfg(test)]
@@ -636,20 +697,19 @@ mod tests {
     }
 
     #[test]
-    fn ge_indx_offset_is_zero_only_and_every_single_bit_refuses_by_name() {
-        // The saved value 0 passes (also as an explicit write), every nonzero single bit refuses, and the other zero-only
-        // uconfig registers keep their own names.
-        let mut r = saved();
-        r.set(Space::Uc, 0x24A, 0);
-        assert_eq!(gate(&r), Ok(()));
+    fn ge_indx_offset_takes_every_value_and_the_other_uconfig_rows_keep_their_names() {
+        // The saved value 0 and every other value pass the gate (the draw recorder takes the offset as vertexOffset / firstVertex);
+        // the other zero-only uconfig registers keep their own names.
+        for v in [0, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+            let mut r = saved();
+            r.set(Space::Uc, 0x24A, v);
+            assert_eq!(gate(&r), Ok(()), "offset {v:#x}");
+        }
         for bit in 0..32u32 {
             let mut r = saved();
             r.set(Space::Uc, 0x24A, 1 << bit);
-            assert_eq!(gate(&r), Err("vgt_state_unproven:GE_INDX_OFFSET"), "bit {bit}");
+            assert_eq!(gate(&r), Ok(()), "bit {bit}");
         }
-        let mut all = saved();
-        all.set(Space::Uc, 0x24A, u32::MAX);
-        assert_eq!(gate(&all), Err("vgt_state_unproven:GE_INDX_OFFSET"));
         let mut other = saved();
         other.set(Space::Uc, (0x30988 - 0x30000) / 4, 1);
         assert_eq!(gate(&other), Err("vgt_state_unproven:GE_USER_VGPR_EN"));
@@ -721,9 +781,33 @@ mod tests {
                             assert_eq!(gate(&at(0)), Err(rule.2), "{row}");
                         }
                     }
+                    Class::EsEn => {
+                        let at = |v: u32| {
+                            let mut r = saved();
+                            let kept = get(&r, space, a) & !m;
+                            put(&mut r, space, a, kept | v << lo);
+                            r
+                        };
+                        assert_eq!(gate(&at(0)), Ok(()), "{row} ES_STAGE_OFF");
+                        assert_eq!(gate(&at(2)), Ok(()), "{row} ES_STAGE_REAL");
+                        assert_eq!(gate(&at(1)), Err("vgt_stage_unsupported:es_en"), "{row} ES_STAGE_DS");
+                        assert_eq!(gate(&at(3)), Err("vgt_stage_unsupported:es_en"), "{row} reserved");
+                    }
+                    Class::NoMsg => {
+                        for v in [0, m] {
+                            let mut r = saved();
+                            let kept = get(&r, space, a) & !m;
+                            put(&mut r, space, a, kept | v);
+                            assert_eq!(gate(&r), Ok(()), "{row} value {v:#x}");
+                            // With PRIMGEN_PASSTHRU_EN clear the draw is the passthrough rule's refusal, whatever bit 26 holds.
+                            let cleared = (get(&r, space, a) & !(1 << 25)) | v;
+                            put(&mut r, space, a, cleared);
+                            assert_eq!(gate(&r), Err("vgt_stage_unsupported:primgen_passthru_off"), "{row} value {v:#x}");
+                        }
+                    }
                     Class::OutPrim => {
-                        // The class of the draw's primitive: points 0, lines 1, triangles 2; every other value refuses.
-                        for (prim, class) in [(1u32, 0u32), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2)] {
+                        // The class of the draw's primitive: points 0, lines 1, triangles 2, rectangles 3 and 4; every other value refuses.
+                        for (prim, class) in [(1u32, 0u32), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2), (7, 3), (17, 4)] {
                             for out in 0..=m {
                                 let mut r = saved();
                                 r.set(Space::Uc, 0x242, prim);
@@ -788,9 +872,10 @@ mod tests {
             set(&mut r, a, 1);
             assert_eq!(gate(&r), Err(name), "{a:#x}");
         }
-        for (a, name) in [(0x3097C, "vgt_state_unproven:GE_STEREO_CNTL"), (0x30988, "vgt_state_unproven:GE_USER_VGPR_EN")] {
+        // EN_STEREO is bit 8 of GE_STEREO_CNTL (bits 2:0 RT_SLICE and 6:3 VIEWPORT change nothing while the payload is off).
+        for (a, bit, name) in [(0x3097C, 0x100, "vgt_state_unproven:GE_STEREO_CNTL"), (0x30988, 1, "vgt_state_unproven:GE_USER_VGPR_EN")] {
             let mut r = base.clone();
-            r.set(Space::Uc, (a - 0x30000) / 4, 1);
+            r.set(Space::Uc, (a - 0x30000) / 4, bit);
             assert_eq!(gate(&r), Err(name), "{a:#x}");
         }
     }
@@ -867,13 +952,144 @@ mod tests {
         assert_eq!(initiator(2 | 4, 2), Err("draw_initiator_unsupported:major_mode"));
         assert_eq!(initiator(2 | 8, 2), Err("draw_initiator_unsupported:major_mode"));
         assert_eq!(initiator(2 | 0x10, 2), Err("draw_initiator_unsupported:sprite_en"));
-        assert_eq!(initiator(0x20, 0), Err("draw_initiator_unsupported:not_eop"));
+        // NOT_EOP is taken (`NOT_EOP`): the same draw, whatever else is plain.
+        assert_eq!(initiator(0x20, 0), Ok(()));
+        assert_eq!(initiator(2 | 0x20, 2), Ok(()));
+        assert_eq!(initiator(0x20 | 0x40, 0), Err("draw_initiator_unsupported:use_opaque"));
+        assert_eq!(initiator(2 | 0x20, 0), Err("draw_initiator_unsupported:source_select"));
         assert_eq!(initiator(2 | 0x40, 2), Err("draw_initiator_unsupported:use_opaque"));
         for rt in 1..8u32 {
             assert_eq!(initiator(2 | rt << 29, 2), Err("draw_initiator_unsupported:reg_rt_index"));
         }
         assert_eq!(initiator(2 | 0x80, 2), Err("draw_initiator_unsupported:reserved_bits"));
         assert_eq!(initiator(2 | 1 << 28, 2), Err("draw_initiator_unsupported:reserved_bits"));
+    }
+
+    #[test]
+    fn stages_reserved_bits_refuse_and_passthru_no_msg_is_the_same_draw() {
+        // Rows ctx-831 and the undefined bits 27 to 31 of VGT_SHADER_STAGES_EN (Mesa gfx103.json ends the register at bit 26).
+        let at = |v: u32| {
+            let mut r = saved();
+            set(&mut r, 0x28B54, v);
+            r
+        };
+        let game = 0x0200_2000;
+        assert_eq!(gate(&at(game)), Ok(()));
+        // PRIMGEN_PASSTHRU_NO_MSG with PRIMGEN_PASSTHRU_EN: the same draw as without it (the gate and the stage names do not move).
+        assert_eq!(gate(&at(game | 1 << 26)), Ok(()));
+        assert_eq!(gate(&at(game & !(1 << 25) | 1 << 26)), Err("vgt_stage_unsupported:primgen_passthru_off"));
+        for bit in 27..32 {
+            assert_eq!(gate(&at(game | 1 << bit)), Err("vgt_stage_unsupported:reserved_bits"), "bit {bit}");
+            assert_eq!(gate(&at(game | 1 << 26 | 1 << bit)), Err("vgt_stage_unsupported:reserved_bits"), "bit {bit} with no_msg");
+        }
+        assert_eq!(gate(&at(game | 0xF800_0000)), Err("vgt_stage_unsupported:reserved_bits"));
+        // Another field first keeps its own name (the order of the rules).
+        assert_eq!(gate(&at(game | 1 << 27 | 1 << 5)), Err("vgt_stage_unsupported:gs_en"));
+        // The fields the saves leave at other values (fast launch refused, wave size, primgroup size) keep their names and acceptance.
+        assert_eq!(gate(&at(game | 1 << 22 | 1 << 21 | 1 << 23)), Ok(()));
+        assert_eq!(gate(&at(game | 0x0007_8000)), Ok(()));
+    }
+
+    #[test]
+    fn gs_out_prim_reserved_bits_refuse_and_rect_needs_the_rect_class() {
+        // Rows ctx-733 to 737: OUTPRIM_TYPE is the class of the draw's primitive; every other bit is zero only, the undefined ones too.
+        for bit in (6..8).chain(14..16).chain(28..31).chain(8..14).chain(16..28).chain([31]) {
+            let mut r = saved();
+            set(&mut r, 0x28A6C, 2 | 1 << bit);
+            assert_eq!(gate(&r), Err("vgt_state_unproven:VGT_GS_OUT_PRIM_TYPE"), "bit {bit}");
+        }
+        // The rectangle types have a class of their own (PAL VGT_GS_OUTPRIM_TYPE: RECT_2D 3 for type 7, RECTLIST 4 for type 17).
+        for (prim, class) in [(7u32, 3u32), (17, 4)] {
+            for out in 0..64 {
+                let mut r = saved();
+                r.set(Space::Uc, 0x242, prim);
+                set(&mut r, 0x28A6C, out);
+                assert_eq!(gate(&r), if out == class { Ok(()) } else { Err(OUT_PRIM_DIFFERS) }, "prim {prim} out {out}");
+            }
+        }
+        // A type with no class (adjacency, patch, quad, ...) reads no class: the primitive rule of the draw refuses it, not this register.
+        for prim in [0u32, 8, 9, 10, 16, 18, 19, 21, 63] {
+            let mut r = saved();
+            r.set(Space::Uc, 0x242, prim);
+            for out in [0u32, 2, 3, 4, 63] {
+                set(&mut r, 0x28A6C, out);
+                assert_eq!(gate(&r), Ok(()), "prim {prim} out {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_viewport_and_slice_change_nothing_while_the_payload_is_off() {
+        // Rows sh-652 to 654: RT_SLICE (2:0) and VIEWPORT (6:3) take every value with EN_STEREO clear and the draw payload enables off.
+        for v in 0..8u32 {
+            for vp in 0..16u32 {
+                let mut r = saved();
+                r.set(Space::Uc, (0x3097C - 0x30000) / 4, v | vp << 3);
+                assert_eq!(gate(&r), Ok(()), "slice {v} viewport {vp}");
+            }
+        }
+        // EN_STEREO (bit 8) and every undefined bit (7, 9..31) refuse by name.
+        for bit in [7, 8, 9, 15, 31] {
+            let mut r = saved();
+            r.set(Space::Uc, (0x3097C - 0x30000) / 4, 1 << bit);
+            assert_eq!(gate(&r), Err("vgt_state_unproven:GE_STEREO_CNTL"), "bit {bit}");
+        }
+        // The payload enables that would bring the two values to a draw stay refused (VGT_DRAW_PAYLOAD_CNTL EN_REG_RT_INDEX and EN_DRAW_VP).
+        for bit in [1, 3, 4, 6] {
+            let mut r = saved();
+            r.set(Space::Uc, (0x3097C - 0x30000) / 4, 5 | 3 << 3);
+            set(&mut r, 0x28A98, 1 << bit);
+            assert_eq!(gate(&r), Err("vgt_state_unproven:VGT_DRAW_PAYLOAD_CNTL"), "payload bit {bit}");
+        }
+    }
+
+    #[test]
+    fn gs_instance_count_and_user_vgprs_refuse_every_bit_the_register_could_hold() {
+        // Rows ctx-863 to 865 and sh-658 to 660: zero only, the undefined bits too; the saved zero passes.
+        for bit in 0..32 {
+            let mut r = saved();
+            set(&mut r, 0x28B90, 1 << bit);
+            assert_eq!(gate(&r), Err("vgt_state_unproven:VGT_GS_INSTANCE_CNT"), "bit {bit}");
+            let mut r = saved();
+            r.set(Space::Uc, (0x30988 - 0x30000) / 4, 1 << bit);
+            assert_eq!(gate(&r), Err("vgt_state_unproven:GE_USER_VGPR_EN"), "bit {bit}");
+        }
+        assert_eq!(gate(&saved()), Ok(()));
+    }
+
+    #[test]
+    fn match_all_bits_is_taken_for_an_indexed_draw_and_every_other_bit_of_the_word_refuses() {
+        // Row ctx-760 and the restart word: bit 0 RESET_EN and bit 1 MATCH_ALL_BITS (gc_10_3_0_sh_mask.h) are the only defined bits.
+        let at = |v: u32| {
+            let mut r = saved();
+            set(&mut r, 0x28A94, v);
+            r
+        };
+        for v in 0..4 {
+            assert_eq!(super::gate(&at(v), true), Ok(()), "word {v}");
+            assert_eq!(super::gate(&at(v), false), Ok(()), "word {v} without an index to compare");
+        }
+        for bit in 2..32 {
+            assert_eq!(super::gate(&at(1 | 1 << bit), true), Err("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"), "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn not_eop_draws_the_same() {
+        // Row COVVGT-0048 NOT_EOP (bit 5): taken for both draw forms, with every other field plain; nothing else of the word moves.
+        for (source, v) in [(2, 2 | 0x20), (0, 0x20)] {
+            assert_eq!(initiator(v, source), Ok(()));
+            assert_eq!(initiator(source, source), Ok(()));
+            for (bit, name) in [(2, "major_mode"), (4, "sprite_en"), (6, "use_opaque"), (7, "reserved_bits"), (28, "reserved_bits"), (29, "reg_rt_index")] {
+                assert_eq!(initiator(v | 1 << bit, source), Err(match name {
+                    "major_mode" => "draw_initiator_unsupported:major_mode",
+                    "sprite_en" => "draw_initiator_unsupported:sprite_en",
+                    "use_opaque" => "draw_initiator_unsupported:use_opaque",
+                    "reserved_bits" => "draw_initiator_unsupported:reserved_bits",
+                    _ => "draw_initiator_unsupported:reg_rt_index",
+                }), "bit {bit}");
+            }
+        }
     }
 }
 
@@ -907,7 +1123,7 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-811", Space::Ctx, 0x28B50, 1, 0x0, 29, 31, Class::Any),
     ("ctx-812", Space::Ctx, 0x28B54, 1, 0x0, 0, 1, Class::Stage),
     ("ctx-813", Space::Ctx, 0x28B54, 1, 0x0, 2, 2, Class::Stage),
-    ("ctx-814", Space::Ctx, 0x28B54, 1, 0x0, 3, 4, Class::Stage),
+    ("ctx-814", Space::Ctx, 0x28B54, 1, 0x0, 3, 4, Class::EsEn),
     ("ctx-815", Space::Ctx, 0x28B54, 1, 0x0, 5, 5, Class::Stage),
     ("ctx-816", Space::Ctx, 0x28B54, 1, 0x0, 6, 7, Class::Stage),
     ("ctx-817", Space::Ctx, 0x28B54, 1, 0x0, 8, 8, Class::Stage),
@@ -923,7 +1139,7 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-828", Space::Ctx, 0x28B54, 1, 0x0, 23, 23, Class::Any),
     ("ctx-829", Space::Ctx, 0x28B54, 1, 0x0, 24, 24, Class::Stage),
     ("ctx-830", Space::Ctx, 0x28B54, 1, 0x0, 25, 25, Class::Stage),
-    ("ctx-831", Space::Ctx, 0x28B54, 1, 0x0, 26, 26, Class::Stage),
+    ("ctx-831", Space::Ctx, 0x28B54, 1, 0x0, 26, 26, Class::NoMsg),
     ("ctx-863", Space::Ctx, 0x28B90, 1, 0x0, 0, 0, Class::Zero),
     ("ctx-864", Space::Ctx, 0x28B90, 1, 0x0, 2, 8, Class::Zero),
     ("ctx-865", Space::Ctx, 0x28B90, 1, 0x0, 31, 31, Class::Zero),
@@ -935,8 +1151,8 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("sh-647", Space::Uc, 0x3096C, 1, 0x0, 0, 8, Class::Any),
     ("sh-648", Space::Uc, 0x3096C, 1, 0x0, 9, 17, Class::Any),
     ("sh-652", Space::Uc, 0x3097C, 1, 0x0, 8, 8, Class::Zero),
-    ("sh-653", Space::Uc, 0x3097C, 1, 0x0, 0, 2, Class::Zero),
-    ("sh-654", Space::Uc, 0x3097C, 1, 0x0, 3, 6, Class::Zero),
+    ("sh-653", Space::Uc, 0x3097C, 1, 0x0, 0, 2, Class::Any),
+    ("sh-654", Space::Uc, 0x3097C, 1, 0x0, 3, 6, Class::Any),
     ("sh-658", Space::Uc, 0x30988, 1, 0x0, 0, 0, Class::Zero),
     ("sh-659", Space::Uc, 0x30988, 1, 0x0, 1, 1, Class::Zero),
     ("sh-660", Space::Uc, 0x30988, 1, 0x0, 2, 2, Class::Zero),
@@ -1018,7 +1234,7 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-756", Space::Ctx, 0x28A90, 1, 0x0, 0, 5, Class::Any),
     ("ctx-757", Space::Ctx, 0x28A90, 1, 0x0, 10, 26, Class::Any),
     ("ctx-758", Space::Ctx, 0x28A90, 1, 0x0, 27, 27, Class::Any),
-    ("ctx-760", Space::Ctx, 0x28A94, 1, 0x0, 1, 1, Class::Zero),
+    ("ctx-760", Space::Ctx, 0x28A94, 1, 0x0, 1, 1, Class::Acts),
     ("ctx-761", Space::Ctx, 0x28A98, 1, 0x0, 1, 1, Class::Zero),
     ("ctx-762", Space::Ctx, 0x28A98, 1, 0x0, 3, 3, Class::Zero),
     ("ctx-763", Space::Ctx, 0x28A98, 1, 0x0, 4, 4, Class::Zero),
@@ -1066,7 +1282,7 @@ const ROWS: &[(&str, Space, u32, u32, u32, u32, u32, Class)] = &[
     ("ctx-880", Space::Ctx, 0x28B9C, 1, 0x0, 27, 27, Class::Any),
     ("ctx-993", Space::Ctx, 0x28C58, 1, 0x0, 0, 7, Class::Any),
     ("ctx-994", Space::Ctx, 0x28C5C, 1, 0x0, 0, 6, Class::Any),
-    ("L1-agc-0491", Space::Uc, 0x30928, 1, 0x0, 0, 31, Class::Zero),
+    ("L1-agc-0491", Space::Uc, 0x30928, 1, 0x0, 0, 31, Class::Acts),
     ("sh-619", Space::Uc, 0x3092C, 1, 0x0, 1, 1, Class::Zero),
     ("sh-620", Space::Uc, 0x3092C, 1, 0x0, 0, 0, Class::Zero),
     ("sh-623", Space::Uc, 0x30938, 1, 0x0, 0, 15, Class::Any),
@@ -1095,7 +1311,7 @@ fn allwhy_reports_every_bad_initiator_field_and_keeps_the_existing_priority() {
     assert_eq!(initiator(bad, 2), Err(INITIATOR_FIELDS[0].1));
     let mut evidence = super::allwhy::Evidence::default();
     observe_initiator(bad, 2, &mut evidence);
-    for &(_, name) in INITIATOR_FIELDS {
+    for &(_, name) in INITIATOR_FIELDS.iter().filter(|field| field.0 != NOT_EOP) {
         assert!(evidence.contains(name), "{name}");
     }
     let mut clear = super::allwhy::Evidence::default();

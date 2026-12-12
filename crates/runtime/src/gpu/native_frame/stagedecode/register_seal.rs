@@ -91,7 +91,8 @@ pub(crate) fn stage_register_seal_fixtures() -> WitnessBatch {
         let mut regs = baseline.clone();
         let other = regs.by_addr(VGT_SHADER_STAGES_EN) & !(VGT_STAGES_LEGACY | VGT_STAGES_PRIMGEN_EN);
         set(&mut regs, VGT_SHADER_STAGES_EN, other | (mode & 255) | ((mode >> 8) * VGT_STAGES_PRIMGEN_EN));
-        check(&regs, true, if mode == 256 { "vertex.accept" } else { "vertex.legacy" });
+        // (ES_EN 2, bit 4 alone, is the NGG stage: `VGT_STAGES_LEGACY` leaves it out.)
+        check(&regs, true, if mode >= 256 && (mode & VGT_STAGES_LEGACY) == 0 { "vertex.accept" } else { "vertex.legacy" });
     }
     for vertex in [true, false] {
         let pins = if vertex { &folded().vertex } else { &folded().pixel };

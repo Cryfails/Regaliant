@@ -213,7 +213,7 @@ fn program_of(e: GraphicsEntry) -> Result<GraphicsProgram, &'static str> {
         .into_iter()
         .flat_map(|(stage, list)| list.iter().filter(|b| b.kind == BindingClass::Address).map(move |b| (stage, b.res)))
         .collect();
-    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, ps_tests_declare: e.ps_tests_declare, ps_pops_interlock: e.ps_pops_interlock, pops_delivery_mask: e.pops_delivery_mask, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None, generated: Default::default() })
+    Ok(GraphicsProgram { vertex: o.shaders.vertex, pixel, set_layout: o.set_layout, pipeline_layout: o.pipeline_layout, bindings, bindless: o.bindless, bindless_slots, buffer_slots, addressed, #[cfg(feature = "loop-watchdog")] watchdogs, storage_images, compare_samplers, ps_early_tests: e.ps_early_tests, ps_tests_declare: e.ps_tests_declare, ps_pops_interlock: e.ps_pops_interlock, pops_delivery_mask: e.pops_delivery_mask, denorm32_left: e.denorm32_left, push: o.push, mrt: e.mrt, objects: Some(o), form: None, generated: Default::default(), geometry: None })
 }
 
 /// The file `storecap` writes next to the capture input's manifest: one `<packet address> <refusal name>` row for each
@@ -616,6 +616,10 @@ impl ShaderStore for Arc<SavedStore> {
         (**self).second_form(req)
     }
 
+    fn rect_form(&self, req: &super::forms::RectRequest<'_>) -> super::forms::Form {
+        (**self).rect_form(req)
+    }
+
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {
         (**self).compute_refusal(packet)
     }
@@ -751,6 +755,10 @@ impl ShaderStore for SavedStore {
             self.store.replay_graphics_table_spec(shader, stage, hash, keys).cloned()
         };
         self.forms.lookup(&super::forms::FormRequest { key: req.key, src: req.src, base: req.base, vertex: req.vertex, stored: Some(&stored) })
+    }
+
+    fn rect_form(&self, req: &super::forms::RectRequest<'_>) -> super::forms::Form {
+        self.forms.lookup_rect(req)
     }
 
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {

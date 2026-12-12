@@ -12,7 +12,7 @@ pub(crate) fn stage_field_fixtures() -> WitnessBatch {
     };
     for legacy in 0..256 {
         for primgen in [0, VGT_STAGES_PRIMGEN_EN] {
-            check(Field::VertexLegacy(legacy | primgen), legacy == 0 && primgen != 0);
+            check(Field::VertexLegacy(legacy | primgen), legacy & VGT_STAGES_LEGACY == 0 && primgen != 0);
         }
     }
     check(Field::PixelEnable(0), false);

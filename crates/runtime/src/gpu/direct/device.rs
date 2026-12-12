@@ -63,6 +63,9 @@ pub(crate) struct Capabilities {
     /// VK_EXT_primitive_topology_list_restart with `primitiveTopologyListRestart` (Vulkan, VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT:
     /// "list type primitives ... can use the primitive restart index value in index buffers"): a list topology may have the restart enabled.
     pub list_restart: bool,
+    /// VK_KHR_index_type_uint8 (or VK_EXT_index_type_uint8) with `indexTypeUint8` (Vulkan, VkPhysicalDeviceIndexTypeUint8FeaturesKHR: "indexTypeUint8 indicates
+    /// that VK_INDEX_TYPE_UINT8 can be used with vkCmdBindIndexBuffer"): the 8-bit index type (the console's VGT_INDEX_8) may be bound.
+    pub index_uint8: bool,
     /// VK_EXT_depth_bias_control with `floatRepresentation` and `depthBiasExact` (and `vkCmdSetDepthBias2EXT`): a depth bias whose constant factor
     /// is a factor of the constant r = 1 (VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT: "a factor of constant r equal to 1"), applied without scaling.
     pub depth_bias_float: bool,
@@ -121,7 +124,7 @@ impl Capabilities {
     pub const OFF: Capabilities = Capabilities {
         geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
-        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
+        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, index_uint8: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
         line_stipple_rectangular: false, line_stipple_bresenham: false, max_discard_rectangles: 0, conservative_over: false, conservative_under: false,
         conservative_degenerate_triangles: false, conservative_degenerate_lines: false, conservative_point_and_line: false,
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
@@ -214,6 +217,8 @@ unsafe impl vk::ExtendsDeviceCreateInfo for LegacyVertexAttributesFeatures {}
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for LegacyVertexAttributesFeatures {}
 
 const LEGACY_VERTEX_ATTRIBUTES: &CStr = c"VK_EXT_legacy_vertex_attributes";
+const INDEX_UINT8_KHR: &CStr = c"VK_KHR_index_type_uint8";
+const INDEX_UINT8_EXT: &CStr = c"VK_EXT_index_type_uint8";
 const LINE_RASTERIZATION_EXT: &CStr = c"VK_EXT_line_rasterization";
 const LINE_RASTERIZATION_KHR: &CStr = c"VK_KHR_line_rasterization";
 
@@ -238,6 +243,7 @@ pub(in crate::gpu) struct Report {
     pub provoking: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
     pub clamp_control: DepthClampControlFeatures,
     pub list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
+    pub index_uint8: vk::PhysicalDeviceIndexTypeUint8FeaturesKHR<'static>,
     pub bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
     pub line: vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>,
     /// VK_EXT_sample_locations' properties (counts, grid, precision, range): asked only where the extension and its dynamic state are, else zero.
@@ -269,6 +275,9 @@ pub(in crate::gpu) struct Enable {
     line_name: &'static CStr,
     clamp_control: DepthClampControlFeatures,
     list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
+    index_uint8: vk::PhysicalDeviceIndexTypeUint8FeaturesKHR<'static>,
+    /// The extension name the device offers the 8-bit index type under (KHR, else EXT; both share the structure and the index type value).
+    index_uint8_name: &'static CStr,
     bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
     has_eds3: bool,
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
@@ -311,6 +320,7 @@ impl Enable {
         let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         let mut clamp_control = DepthClampControlFeatures::new(false);
         let mut list_restart = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
+        let mut index_uint8 = vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::default();
         let mut bias_control = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         {
@@ -348,6 +358,9 @@ impl Enable {
             }
             if has(c"VK_EXT_primitive_topology_list_restart") {
                 features = features.push_next(&mut list_restart);
+            }
+            if has(INDEX_UINT8_KHR) || has(INDEX_UINT8_EXT) {
+                features = features.push_next(&mut index_uint8);
             }
             if has(c"VK_EXT_depth_bias_control") {
                 features = features.push_next(&mut bias_control);
@@ -389,7 +402,7 @@ impl Enable {
             conservative_degenerate_lines = props.degenerate_lines_rasterized != vk::FALSE;
             conservative_point_and_line = props.conservative_point_and_line_rasterization != vk::FALSE;
         }
-        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line })
+        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line })
     }
 
     /// What the device enables, from what it reports: the queried feature structures (`Report`), the names of the extensions it offers
@@ -401,7 +414,7 @@ impl Enable {
         limits: &vk::PhysicalDeviceLimits,
         report: Report,
     ) -> Option<Self> {
-        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line } = report;
+        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line } = report;
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         if object.shader_object == vk::FALSE {
@@ -443,6 +456,7 @@ impl Enable {
             line_bresenham: has_eds3 && has(line_name) && line.bresenham_lines != vk::FALSE && eds3.extended_dynamic_state3_line_rasterization_mode != vk::FALSE,
             line_rectangular: has_eds3 && has(line_name) && line.rectangular_lines != vk::FALSE && eds3.extended_dynamic_state3_line_rasterization_mode != vk::FALSE,
             list_restart: has(c"VK_EXT_primitive_topology_list_restart") && list_restart.primitive_topology_list_restart != vk::FALSE,
+            index_uint8: (has(INDEX_UINT8_KHR) || has(INDEX_UINT8_EXT)) && index_uint8.index_type_uint8 != vk::FALSE,
             depth_bias_float: has(c"VK_EXT_depth_bias_control")
                 && bias_control.depth_bias_control != vk::FALSE
                 && bias_control.float_representation != vk::FALSE
@@ -500,6 +514,8 @@ impl Enable {
             line_name,
             clamp_control: DepthClampControlFeatures::new(capabilities.depth_clamp_control),
             list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default().primitive_topology_list_restart(capabilities.list_restart),
+            index_uint8: vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::default().index_type_uint8(capabilities.index_uint8),
+            index_uint8_name: if has(INDEX_UINT8_KHR) { INDEX_UINT8_KHR } else { INDEX_UINT8_EXT },
             bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default()
                 .depth_bias_control(capabilities.depth_bias_float)
                 .float_representation(capabilities.depth_bias_float)
@@ -531,6 +547,7 @@ impl Enable {
             (self.capabilities.depth_clamp_control, c"VK_EXT_depth_clamp_control"),
             (self.capabilities.sample_locations, ext::sample_locations::NAME),
             (self.capabilities.list_restart, c"VK_EXT_primitive_topology_list_restart"),
+            (self.capabilities.index_uint8, self.index_uint8_name),
             (self.capabilities.depth_bias_float, c"VK_EXT_depth_bias_control"),
         ]
         .into_iter()
@@ -579,6 +596,9 @@ impl Enable {
         }
         if self.capabilities.list_restart {
             info = info.push_next(&mut self.list_restart);
+        }
+        if self.capabilities.index_uint8 {
+            info = info.push_next(&mut self.index_uint8);
         }
         if self.capabilities.depth_bias_float {
             info = info.push_next(&mut self.bias_control);
@@ -686,6 +706,7 @@ impl Report {
             provoking: Default::default(),
             clamp_control: DepthClampControlFeatures::new(true),
             list_restart: Default::default(),
+            index_uint8: Default::default(),
             bias_control: Default::default(),
             line: Default::default(),
             locs: Default::default(),
@@ -706,6 +727,7 @@ impl Report {
         on(&mut report.clip_control);
         on(&mut report.provoking);
         on(&mut report.list_restart);
+        on(&mut report.index_uint8);
         on(&mut report.bias_control);
         on(&mut report.line);
         // The properties of a device that offers sixteenths-precise locations over the whole unit square, any count, a grid of two.
@@ -800,8 +822,8 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        // (The shader object device's twelve, with the line rasterization features of a device that offers a line mode.)
-        assert_eq!(t.len(), 13);
+        // (The shader object device's twelve, with the line rasterization features of a device that offers a line mode, and the 8-bit index feature.)
+        assert_eq!(t.len(), 14);
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
     }
@@ -816,7 +838,7 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        assert_eq!(t.len(), 11);
+        assert_eq!(t.len(), 12);
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
         // Reported off while offered: the same.
@@ -829,6 +851,40 @@ mod tests {
         let mut none = Report::all_on();
         none.object = Default::default();
         assert!(Enable::from_report(|_| true, &core, &limits, none).is_none());
+    }
+
+    /// `Capabilities::index_uint8` is the device's own `indexTypeUint8` report under either extension name (made-up reports): offered under the KHR
+    /// name, under the EXT name only, under neither, and reported off while offered. A device that offers it chains the one feature structure and
+    /// names the extension it offers; the others chain nothing and name nothing.
+    #[test]
+    fn index_uint8_is_the_devices_own_report_under_either_extension_name() {
+        let limits = vk::PhysicalDeviceLimits::default();
+        let core = core();
+        let uint8_type = vk::StructureType::PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR.as_raw();
+        let khr = c"VK_KHR_index_type_uint8";
+        let ext = c"VK_EXT_index_type_uint8";
+        let mut both = Enable::from_report(|_| true, &core, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(both.capabilities.index_uint8);
+        let names: Vec<_> = both.names().collect();
+        assert!(names.contains(&khr) && !names.contains(&ext));
+        assert!(types(&both.chain(vk::DeviceCreateInfo::default().enabled_features(&core))).contains(&uint8_type));
+        let mut only_ext = Enable::from_report(|n| n != khr, &core, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(only_ext.capabilities.index_uint8);
+        let names: Vec<_> = only_ext.names().collect();
+        assert!(names.contains(&ext) && !names.contains(&khr));
+        assert!(types(&only_ext.chain(vk::DeviceCreateInfo::default().enabled_features(&core))).contains(&uint8_type));
+        let mut neither = Enable::from_report(|n| n != khr && n != ext, &core, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(!neither.capabilities.index_uint8);
+        let names: Vec<_> = neither.names().collect();
+        assert!(!names.contains(&khr) && !names.contains(&ext));
+        assert!(!types(&neither.chain(vk::DeviceCreateInfo::default().enabled_features(&core))).contains(&uint8_type));
+        let mut off = Report::all_on();
+        off.index_uint8 = Default::default();
+        let mut reported_off = Enable::from_report(|_| true, &core, &limits, off).expect("shader objects offered");
+        assert!(!reported_off.capabilities.index_uint8);
+        assert!(!types(&reported_off.chain(vk::DeviceCreateInfo::default().enabled_features(&core))).contains(&uint8_type));
+        // Nothing else moves with it: the list restart report is its own.
+        assert!(both.capabilities.list_restart && neither.capabilities.list_restart && reported_off.capabilities.list_restart);
     }
 
     /// `Capabilities::sample_rate_shading` is the device's own `sampleRateShading` report, nothing else (a made-up report, feature on and off):

@@ -262,7 +262,7 @@ fn record_with_index(
                 DrawCall::Indirect { indexed: false, buffer: fixture.args.0, offset: 16,
                     count: u32::from(ctx().draw_indirect_count), stride: 16, count_offset: ctx().draw_indirect_count.then_some(0) }
             } else {
-                DrawCall::Direct { indexed: false, vertices: 1, instances: 1, first: 0 }
+                DrawCall::Direct { indexed: false, vertices: 1, instances: 1, first: 0, offset: 0 }
             };
             (draw, 100 + draw as u64, 0, call, false)
         }).collect();
@@ -272,7 +272,7 @@ fn record_with_index(
             }
         }
         for (indexed, seq) in [(true, 116), (false, 117)] {
-            calls.push((0, seq, 0, DrawCall::Direct { indexed, vertices: 1, instances: 1, first: 1 }, true));
+            calls.push((0, seq, 0, DrawCall::Direct { indexed, vertices: 1, instances: 1, first: 1, offset: 0 }, true));
         }
         calls
     } else {
@@ -343,7 +343,7 @@ fn record_with_index(
                 ..Default::default()
             };
             draw.set_state(cb, None, &state);
-            draw.bind_shaders(cb, fixture.objects[0], Some(fixture.objects[1]));
+            draw.bind_shaders(cb, fixture.objects[0], Some(fixture.objects[1]), vk::ShaderEXT::null());
             draw.bind_bindless_set(cb, fixture.layout);
             draw.push_bindless_constants(cb, fixture.layout, [0; 2], at.seq as u32, at.queue, rec.ring().address(), 0,
                 [tickets[0].graphics_address(), tickets[1].graphics_address()]);
@@ -363,8 +363,8 @@ fn record_with_index(
                 call.record(draw, cb);
             } else {
                 match call {
-                    DrawCall::Direct { indexed: true, vertices, instances, first } => device.cmd_draw_indexed(cb, vertices, instances, 0, 0, first),
-                    DrawCall::Direct { vertices, instances, first, .. } => device.cmd_draw(cb, vertices, instances, 0, first),
+                    DrawCall::Direct { indexed: true, vertices, instances, first, offset } => device.cmd_draw_indexed(cb, vertices, instances, 0, offset, first),
+                    DrawCall::Direct { vertices, instances, first, offset, .. } => device.cmd_draw(cb, vertices, instances, offset as u32, first),
                     DrawCall::Indirect { buffer, offset, count, stride, indexed: true, count_offset: Some(at), .. } =>
                         device.cmd_draw_indexed_indirect_count(cb, buffer, offset, buffer, at, count, stride),
                     DrawCall::Indirect { buffer, offset, count, stride, indexed: true, count_offset: None } =>

@@ -86,7 +86,7 @@ fn one_write_per_class_names_it_with_its_address() {
         (Class::NotCommandState, 0x28360),
         (Class::KernelOnly, 0x30000 + 4 * u32::from(UC_RANGES.iter().find(|r| r.disp == Disp::Refused(Class::KernelOnly)).unwrap().lo)),
         (Class::PerfCounter, 0x34000),
-        (Class::ValueUnsourced, 0x30928),
+        (Class::ValueUnsourced, 0x30924),
         (Class::Unlisted, 0xB000),
     ];
     for (class, a) in cases {
@@ -97,7 +97,7 @@ fn one_write_per_class_names_it_with_its_address() {
         assert_eq!(got.get(&format!("{}_{:#07X}", class.name(), a)), Some(&1), "{got:?}");
     }
     // The names read like the census lines the plan lists.
-    assert_eq!(name_of(Class::ValueUnsourced, 0x30928), "reg_value_unsourced_0x30928");
+    assert_eq!(name_of(Class::ValueUnsourced, 0x30924), "reg_value_unsourced_0x30924");
     assert_eq!(name_of(Class::Unlisted, 0xB000), "reg_unlisted_0x0B000");
     // Every class a register can have has a register in the table.
     for c in Class::IN_FILE {
@@ -108,7 +108,7 @@ fn one_write_per_class_names_it_with_its_address() {
 /// Every value of the register is named alike: the table does not look at the value.
 #[test]
 fn every_value_of_a_refused_register_is_named_alike() {
-    for a in [0x2836C, 0x283AC, 0x30B4C, 0xBA00, 0x30928] {
+    for a in [0x2836C, 0x283AC, 0x30B4C, 0xBA00, 0x30924] {
         for v in [0, 1, 0x2000, 0xFF00_FF00, 0x8000_0000, u32::MAX] {
             let (_, got) = write(a, v);
             let got = class_lines(&got);
@@ -329,7 +329,8 @@ fn the_agc_default_table_registers_of_the_listed_rows_have_their_classes() {
 /// COHER_DEST_BASE, CP_SCRATCH_INDEX (not command state).
 #[test]
 fn the_registers_the_saves_write_have_the_dispositions_the_plan_gives() {
-    assert_eq!(disp_of_addr(0x30928), Disp::Refused(Class::ValueUnsourced)); // GE_INDX_OFFSET
+    assert_eq!(disp_of_addr(0x30928), Disp::Applied("covvgt2a")); // GE_INDX_OFFSET: the draw recorder takes it as the vertex offset
+    assert_eq!(disp_of_addr(0x30924), Disp::Refused(Class::ValueUnsourced)); // the register before it
     for a in [0x281E8, 0x281F8, 0x281FC, 0x28248, 0x2824C] {
         assert_eq!(class_of_addr(a), Some(Class::ValueUnsourced), "COHER_DEST_BASE* {a:#x}");
     }
@@ -353,13 +354,13 @@ fn the_registers_the_saves_write_have_the_dispositions_the_plan_gives() {
 fn fold_adds_counts_and_empties_the_pending_list() {
     let mut r = Regs::new();
     for _ in 0..19 {
-        r.set(Space::Uc, 0x24A, 0); // GE_INDX_OFFSET, as the saves write it
+        r.set(Space::Uc, 0x249, 0); // the unsourced register before GE_INDX_OFFSET (the saves write both)
     }
     r.set(Space::Sh, 0, 1);
     let mut skips = Skips::default();
     fold(&mut r.pending, &mut skips);
     assert!(r.pending.is_empty());
-    assert_eq!(lines(&skips).get("reg_value_unsourced_0x30928"), Some(&19));
+    assert_eq!(lines(&skips).get("reg_value_unsourced_0x30924"), Some(&19));
     assert_eq!(count(&skips, Class::ValueUnsourced), 19);
     assert_eq!(count(&skips, Class::Unlisted), 1);
     fold(&mut r.pending, &mut skips);

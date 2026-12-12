@@ -1631,6 +1631,56 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
                     let _ = writeln!(r, "  [{name}] {a:#x}: {}", q.join(" "));
                 }
             }
+            // The objects the base registers point to, further (0x200 bytes), and what their
+            // pointers point to (64 bytes each, at most 40), each with the engine allocator that
+            // owns its MiB and when the native renderer's GPU results last landed in it: a
+            // pointer read from memory a late write-back changed shows there (the game's fault at
+            // eboot+0x981a06, run 20261212-044621: a pointer three loads deep read as 0x2ce00).
+            {
+                let note = |a: u64| -> String {
+                    let mut t = match crate::engine::owner_known(a) {
+                        Some(o) => format!("engine allocator {o}"),
+                        None => "engine allocator not known".to_string(),
+                    };
+                    if let Some(n) = crate::native_rt::exec::wb_landed_note(a) {
+                        t.push_str("; ");
+                        t.push_str(&n);
+                    }
+                    t
+                };
+                let guest = |a: u64| (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(&a);
+                let mut seen: Vec<u64> = Vec::new();
+                let mut next: Vec<(String, u64)> = Vec::new();
+                for (name, v) in [("rbx", ctx.Rbx), ("rsi", ctx.Rsi), ("rdi", ctx.Rdi), ("r12", ctx.R12), ("r13", ctx.R13), ("r14", ctx.R14), ("r15", ctx.R15)] {
+                    let a = v & !7;
+                    if !guest(a) || seen.contains(&a) {
+                        continue;
+                    }
+                    seen.push(a);
+                    let _ = writeln!(r, "  [{name}] {a:#x} ({})", note(a));
+                    for row in 0..8u64 {
+                        let ra = a + row * 64;
+                        if !readable(ra) {
+                            break;
+                        }
+                        let q: Vec<u64> = (0..8).map(|i| *((ra + i * 8) as *const u64)).collect();
+                        let t: Vec<String> = q.iter().map(|x| format!("{x:016x}")).collect();
+                        let _ = writeln!(r, "    +{:#05x}: {}", row * 64, t.join(" "));
+                        for (i, &x) in q.iter().enumerate() {
+                            if x & 7 == 0 && guest(x) && next.len() < 40 && !next.iter().any(|n| n.1 == x) {
+                                next.push((format!("[{name}+{:#x}]", row * 64 + i as u64 * 8), x));
+                            }
+                        }
+                    }
+                }
+                for (what, x) in next {
+                    if !readable(x) {
+                        continue;
+                    }
+                    let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *((x + i * 8) as *const u64))).collect();
+                    let _ = writeln!(r, "  {what} -> {x:#x} ({}): {}", note(x), q.join(" "));
+                }
+            }
             // Unmaps of the memory registers point into: a pointer read from
             // freed and reused memory faults elsewhere (the Nexus crash read
             // an owner pointer from memory holding float data).

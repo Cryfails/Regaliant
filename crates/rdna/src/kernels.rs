@@ -3083,3 +3083,132 @@ fn build_fg_ui_alpha() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.execution_mode(f, ExecutionMode::LocalSize, [FG_UI_ALPHA_LOCAL, FG_UI_ALPHA_LOCAL, 1]);
     Ok(b.module().assemble())
 }
+
+/// `native-gpu rop-test`'s vertex stage: one triangle over the whole target from the vertex
+/// index ((-1, -1), (3, -1), (-1, 3)).
+pub fn rop_test_vs() -> Vec<u32> {
+    build_rop_vs().expect("rop test vertex stage")
+}
+
+fn build_rop_vs() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let p_in = b.type_pointer(None, StorageClass::Input, i32t);
+    let p_out = b.type_pointer(None, StorageClass::Output, v4);
+    let vid = global(&mut b, p_in, StorageClass::Input);
+    b.decorate(vid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::VertexIndex)]);
+    let pos = global(&mut b, p_out, StorageClass::Output);
+    b.decorate(pos, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::Position)]);
+    let c1 = b.constant_bit32(i32t, 1);
+    let c2 = b.constant_bit32(i32t, 2);
+    let f0 = b.constant_bit32(f32t, 0.0f32.to_bits());
+    let f1 = b.constant_bit32(f32t, 1.0f32.to_bits());
+    let f2 = b.constant_bit32(f32t, 2.0f32.to_bits());
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let i = b.load(i32t, None, vid, None, [])?;
+    let s = b.shift_left_logical(i32t, None, i, c1)?;
+    let x = b.bitwise_and(i32t, None, s, c2)?;
+    let y = b.bitwise_and(i32t, None, i, c2)?;
+    let mut xy = Vec::new();
+    for v in [x, y] {
+        let vf = b.convert_s_to_f(f32t, None, v)?;
+        let m = b.f_mul(f32t, None, vf, f2)?;
+        xy.push(b.f_sub(f32t, None, m, f1)?);
+    }
+    let p = b.composite_construct(v4, None, [xy[0], xy[1], f0, f1])?;
+    b.store(pos, p, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::Vertex, f, "main", [vid, pos]);
+    Ok(b.module().assemble())
+}
+
+/// `native-gpu rop-test`'s pixel stage: the push constants' four floats to target 0.
+pub fn rop_test_fs() -> Vec<u32> {
+    build_rop_fs().expect("rop test pixel stage")
+}
+
+fn build_rop_fs() -> Result<Vec<u32>, rspirv::dr::Error> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let pc = b.type_struct([v4]);
+    b.decorate(pc, Decoration::Block, []);
+    b.member_decorate(pc, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcv = b.type_pointer(None, StorageClass::PushConstant, v4);
+    let p_out = b.type_pointer(None, StorageClass::Output, v4);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let out = global(&mut b, p_out, StorageClass::Output);
+    b.decorate(out, Decoration::Location, [Operand::LiteralBit32(0)]);
+    let c0 = b.constant_bit32(i32t, 0);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let p = b.access_chain(p_pcv, None, pcv, [c0])?;
+    let v = b.load(v4, None, p, None, [])?;
+    b.store(out, v, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::Fragment, f, "main", [out]);
+    b.execution_mode(f, ExecutionMode::OriginUpperLeft, []);
+    Ok(b.module().assemble())
+}
+
+/// `native-gpu rop-test`'s store: the push constants' four floats stored to texel (0, 0) of the
+/// storage image at set 0 binding 0, of format `Rgba16f` (`half`) or `R11fG11fB10f`.
+pub fn rop_test_store(half: bool) -> Vec<u32> {
+    build_rop_store(half).expect("rop test store")
+}
+
+fn build_rop_store(half: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::StorageImageExtendedFormats);
+    b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let i32t = b.type_int(32, 1);
+    let f32t = b.type_float(32, None);
+    let v4 = b.type_vector(f32t, 4);
+    let v2i = b.type_vector(i32t, 2);
+    let fmt = if half { spirv::ImageFormat::Rgba16f } else { spirv::ImageFormat::R11fG11fB10f };
+    let img_t = b.type_image(f32t, spirv::Dim::Dim2D, 0, 0, 0, 2, fmt, None);
+    let p_img = b.type_pointer(None, StorageClass::UniformConstant, img_t);
+    let img = global(&mut b, p_img, StorageClass::UniformConstant);
+    b.decorate(img, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(img, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let pc = b.type_struct([v4]);
+    b.decorate(pc, Decoration::Block, []);
+    b.member_decorate(pc, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcv = b.type_pointer(None, StorageClass::PushConstant, v4);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let c0 = b.constant_bit32(i32t, 0);
+    let xy = b.constant_composite(v2i, [c0, c0]);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let p = b.access_chain(p_pcv, None, pcv, [c0])?;
+    let v = b.load(v4, None, p, None, [])?;
+    let im = b.load(img_t, None, img, None, [])?;
+    b.image_write(im, xy, v, None, [])?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, f, "main", []);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
+    Ok(b.module().assemble())
+}

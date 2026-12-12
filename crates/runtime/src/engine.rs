@@ -86,6 +86,13 @@ pub fn owner(addr: u64) -> u8 {
     unsafe { std::ptr::read_volatile((t + i) as *const u8) }
 }
 
+/// As `owner`, only once the table is known (no lookup of it: the crash report's, which takes
+/// no locks).
+pub fn owner_known(addr: u64) -> Option<u8> {
+    let (i, t) = (addr >> 20, TABLE.load(Ordering::Relaxed));
+    (t != 0 && i < MIB_ENTRIES).then(|| unsafe { std::ptr::read_volatile((t + i) as *const u8) })
+}
+
 /// The census of front end 2's events by owning allocator
 /// (`DS_ENGINE_CENSUS=1`): ranges bound for GPU writes (`Exec::note_write`),
 /// pages uploaded into the mirror (`fe2::upload_census`), in bytes; command

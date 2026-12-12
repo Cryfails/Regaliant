@@ -162,7 +162,9 @@ fn make_ours(dir: &Path) -> Result<(), String> {
 
 /// The update's folders in `install` (Uninstall removes them) and its journal, when there.
 pub fn own_files(install: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(install).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| ours(p)).collect();
+    // (With the folder probes an antivirus kept from being removed, `writable`.)
+    let probe = |p: &Path| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(PROBE));
+    let mut v: Vec<PathBuf> = std::fs::read_dir(install).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| ours(p) || probe(p)).collect();
     let j = install.join(JOURNAL);
     if j.is_file() {
         v.push(j);
@@ -443,6 +445,15 @@ fn update(app: &mut App) {
         return;
     }
     let Some(o) = app.update.offer.clone() else { return };
+    // (The folder first, before the download: a player's 0.1.9 downloaded the whole zip, then
+    // Windows refused its update folder in the install ("os error 5"), and every try downloaded
+    // it again, 2026-12-02. Program Files' permissions or Controlled folder access refuse it.)
+    if let Err(e) = writable(&app.paths.exe_dir) {
+        log(app, &format!("the update to {}: Windows refuses changes to {}: {e}", o.version, app.paths.exe_dir.display()));
+        refused(app, &app.paths.exe_dir.clone(), &format!("Download Regaliant {} from its release page and unzip it over this folder.", o.version));
+        app.set_status(&format!("Windows does not let the launcher update its folder. Regaliant {VERSION} stays."));
+        return;
+    }
     // (Unpacked before, but not installed then: no second download.)
     if let Some(s) = app.update.staged.clone().filter(|s| s.version == o.version && s.dir.is_dir()) {
         install(app, &s);
@@ -470,6 +481,48 @@ fn update(app: &mut App) {
     unsafe { SetTimer(app.hwnd, TIMER, 500, None) };
     refresh(app);
     app.set_status(&status);
+}
+
+/// The releases' page, where a version can be downloaded by hand (`refused`).
+const RELEASES_PAGE: &str = "https://github.com/SulphurS16/Regaliant/releases/latest";
+
+/// Whether Windows lets the launcher change `dir`: a folder made there and removed again. Not
+/// under Program Files' permissions or Controlled folder access (`update`, and the DLSS download
+/// into the upscalers folder, `dlss::start`).
+pub fn writable(dir: &Path) -> std::io::Result<()> {
+    // (A probe folder an earlier launcher could not remove, an antivirus holding it, is removed
+    // first and its name not taken again: one left in the way read as a refusal, the review of
+    // 2026-12-12. Uninstall removes any left, `own_files`.)
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(PROBE) {
+            let _ = std::fs::remove_dir(e.path());
+        }
+    }
+    let mut taken = None;
+    for k in 0..4 {
+        let probe = dir.join(format!("{PROBE}{}-{k}", std::process::id()));
+        match std::fs::create_dir(&probe) {
+            Ok(()) => {
+                let _ = std::fs::remove_dir(&probe);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => taken = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(taken.unwrap_or_else(|| std::io::Error::other("no probe name free")))
+}
+
+/// The names of `writable`'s probe folders.
+const PROBE: &str = ".regaliant-write-check-";
+
+/// Says that Windows refuses changes to `dir` and what to do instead (`then`), and offers the
+/// releases' page.
+pub fn refused(app: &App, dir: &Path, then: &str) {
+    let t = format!("Windows does not let the launcher change this folder:\n{}\n\n{then} Open the release page?", dir.display());
+    if unsafe { ui::message(app.hwnd, &t, TITLE, MB_ICONWARNING | MB_YESNO) } == IDYES {
+        ui::open_url(RELEASES_PAGE);
+    }
 }
 
 /// The timer: the download's progress, then its end.

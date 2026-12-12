@@ -350,8 +350,9 @@ fn open_merged_args(r: &Resolved, path: &str, extra: &str) -> Option<i32> {
 /// Game files the game opened that its folder lacks (issues #56 and #57: a copy missing files,
 /// 37 and 66 of them, crashed in the game's own code at its start and after the intro). A
 /// complete copy lacks none (462 runs of 2026-12-10 to 12). The crash message names them
-/// (`missing_game_files`), so the player learns the copy is incomplete.
-static MISSING_GAME_FILES: Mutex<(u64, Vec<String>)> = Mutex::new((0, Vec::new()));
+/// (`missing_game_files`), so the player learns the copy is incomplete. Each file counted once
+/// (the game opens a missing file again at every load), the first four kept in their order.
+static MISSING_GAME_FILES: Mutex<(std::collections::BTreeSet<String>, Vec<String>)> = Mutex::new((std::collections::BTreeSet::new(), Vec::new()));
 
 /// A file of the game's own folder the game opened and the folder lacks.
 pub(crate) fn note_missing_game_file(path: &str) {
@@ -359,18 +360,25 @@ pub(crate) fn note_missing_game_file(path: &str) {
         return;
     }
     let mut g = MISSING_GAME_FILES.lock();
-    g.0 += 1;
+    if g.0.contains(path) {
+        return;
+    }
+    g.0.insert(path.to_string());
     if g.1.len() < 4 {
         g.1.push(path.to_string());
     }
-    if g.0 == 1 {
+    let first = g.0.len() == 1;
+    // (The log's lock not taken under this one: the crash message reads it.)
+    drop(g);
+    if first {
         crate::warn!("game files: '{path}' is missing from the game folder: the copy looks incomplete (the crash message names such files)");
     }
 }
 
 /// How many of the game's files were missing from its folder this session, and the first.
 pub fn missing_game_files() -> (u64, Vec<String>) {
-    MISSING_GAME_FILES.lock().clone()
+    let g = MISSING_GAME_FILES.lock();
+    (g.0.len() as u64, g.1.clone())
 }
 
 pub fn vfs_open(path: &str, flags: i32, _mode: u32) -> i32 {

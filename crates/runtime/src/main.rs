@@ -189,6 +189,13 @@ fn heap_refused(size: usize, again: impl Fn() -> *mut u8) -> *mut u8 {
     if size > HUGE_ALLOC {
         return std::ptr::null_mut();
     }
+    // (The thread running the end: the room set aside given back, one more try, then the
+    // request fails, which aborts: waiting here would wait for itself, the game frozen with no
+    // message, the review of 2026-12-12.)
+    if ENDER.try_with(|e| e.get()).unwrap_or(false) {
+        release_heap_room();
+        return again();
+    }
     // (The end under way: this thread waits for it, as `fatal_exit`'s later callers do.)
     let wait = || -> ! {
         loop {
@@ -208,20 +215,55 @@ fn heap_refused(size: usize, again: impl Fn() -> *mut u8) -> *mut u8 {
     if HEAP_END.swap(true, SeqCst) {
         wait();
     }
-    let r = HEAP_RESERVE.swap(0, SeqCst);
+    // (This thread may hold a lock the end needs, the log's: `fatal_exit`'s watchdog then
+    // tells the player and ends the game.)
+    release_heap_room();
+    fatal_exit(EXIT_MEMORY, &format!("out of memory: the host heap refused {size} bytes for 3 s"))
+}
+
+thread_local! {
+    /// This thread runs the end (`fatal_exit`, `no_gpu_exit`): its refused allocations fail at
+    /// once (`heap_refused`).
+    static ENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gives `HEAP_RESERVE` back to Windows (once): room for the end's own allocations.
+fn release_heap_room() {
+    let r = HEAP_RESERVE.swap(0, std::sync::atomic::Ordering::SeqCst);
     if r != 0 {
         unsafe { windows_sys::Win32::System::Memory::VirtualFree(r as _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
     }
-    // (This thread may hold a lock the end needs, the log's: the message and the end from a
-    // thread of their own if the end has not told the player within 10 s.)
-    let _ = std::thread::Builder::new().name("memory end".into()).spawn(|| {
-        std::thread::sleep(Duration::from_secs(10));
-        if !TOLD.swap(true, SeqCst) {
-            player_error(&fatal_text(EXIT_MEMORY, "out of memory"));
-            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), EXIT_MEMORY) };
+}
+
+/// The end begun on this thread (`fatal_exit`, `no_gpu_exit`): the room set aside given back,
+/// and a watchdog that tells the player and ends the game if the end has not told them within
+/// 15 s (a thread holding a lock the end needs, the log's, while it waits in `heap_refused`;
+/// stack walks or a log flush stuck under heavy paging). The message is made here, while the
+/// room is free.
+fn end_begun(code: u32, reason: &str) -> String {
+    let _ = ENDER.try_with(|e| e.set(true));
+    release_heap_room();
+    let text = fatal_text(code, reason);
+    let told = text.clone();
+    let _ = std::thread::Builder::new().name("end watchdog".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        if !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            player_error(&told);
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code) };
         }
     });
-    fatal_exit(EXIT_MEMORY, &format!("out of memory: the host heap refused {size} bytes for 3 s"))
+    text
+}
+
+/// Tells the player, unless another thread has (the watchdog: it ends the game once the player
+/// has read its message, so the end waits instead of closing that message under them).
+fn tell_once(text: &str) {
+    if TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    player_error(text);
 }
 
 unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
@@ -2473,11 +2515,12 @@ pub fn no_gpu_exit(reason: &str) -> ! {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+    let text = end_begun(EXIT_NO_GPU, reason);
     display::restore_on_exit();
     session_ended();
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}"));
     crate::log::try_flush();
-    player_error(&fatal_text(EXIT_NO_GPU, reason));
+    tell_once(&text);
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), EXIT_NO_GPU);
     }
@@ -2492,6 +2535,7 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+    let text = end_begun(code, reason);
     // Exclusive fullscreen's display mode back first (the desktop must not stay changed).
     display::restore_on_exit();
     session_ended();
@@ -2508,9 +2552,7 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     if let Some(w) = gpu::vk::window::get() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(w.hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE) };
     }
-    if !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        player_error(&fatal_text(code, reason));
-    }
+    tell_once(&text);
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
     }
@@ -3134,6 +3176,9 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     if cfg.native_prepare {
         let code = native_rt::libprep::run(&cfg.code_dir, cfg.progress.as_deref());
+        // (Its health line as the compute step's, for the launcher's log and tools/prephealth.py:
+        // its status and time; main's renderer's counters in it stay 0, nothing of it runs.)
+        prepplay::write_health(cfg.progress.as_deref(), &prepplay::health_line("native", code));
         // (Its end, whatever its status: faults the driver took in it were no crashes of its
         // compiler, `native::store::clear_crash_suspects`; a crash never reaches here.)
         ::native::store::clear_crash_suspects();
@@ -3386,6 +3431,8 @@ mod end_tests {
         assert_eq!(hle::kernel::fs::missing_game_files().0, 0);
         hle::kernel::fs::note_missing_game_file("/app0/levels/a.cmsh");
         hle::kernel::fs::note_missing_game_file("/app0/levels/b.cmsh");
+        // (A missing file opened again counts once.)
+        hle::kernel::fs::note_missing_game_file("/app0/levels/a.cmsh");
         let t = fatal_text(0xD501, "fatal exception");
         assert!(t.contains("2 of its files are missing"), "{t}");
         assert!(t.contains("app0/levels/a.cmsh"), "{t}");

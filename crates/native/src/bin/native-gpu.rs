@@ -90,6 +90,7 @@ fn main() {
         "emu-check" => native::check::emu_check(args.collect(), &cwd),
         "gfx-compile-time" => gfx_compile_time(args.collect(), &cwd),
         "mirror-test" => mirror_test(),
+        "rop-test" => rop_test(),
         "mem-types" => mem_types(),
         "host-mirror-test" => host_mirror_test(),
         "translate-prog" => translate_prog(args.collect()),
@@ -112,6 +113,191 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// `rop-test`: how this device's colour output converts a value past a target format's largest
+/// finite one (the bright lights' coloured noise, NATIVE-FINDINGS.md 2026-12-12): a pixel stage
+/// writes a constant into a 4x1 R16G16B16A16_SFLOAT and B10G11R11_UFLOAT_PACK32 target, alone and
+/// added (ONE, ONE) over a cleared value; the first texel's channels printed as read back.
+fn rop_test() {
+    use ash::vk;
+    let entry = unsafe { ash::Entry::load() }.expect("Vulkan loader");
+    let app = vk::ApplicationInfo::default().application_name(c"regaliant-native-test").api_version(vk::API_VERSION_1_3);
+    let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }.expect("instance");
+    let pdevs = unsafe { instance.enumerate_physical_devices() }.expect("devices");
+    let pick = pdevs.iter().copied().max_by_key(|&p| (unsafe { instance.get_physical_device_properties(p) }.device_type == vk::PhysicalDeviceType::DISCRETE_GPU) as u32).expect("a Vulkan device");
+    let props = unsafe { instance.get_physical_device_properties(pick) };
+    println!("device: {:?}, driver version {:#x}", unsafe { std::ffi::CStr::from_ptr(props.device_name.as_ptr()) }, props.driver_version);
+    let fams = unsafe { instance.get_physical_device_queue_family_properties(pick) };
+    let gfam = fams.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).expect("a graphics family") as u32;
+    let prio = [1.0f32];
+    let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(gfam).queue_priorities(&prio)];
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
+    let device = unsafe { instance.create_device(pick, &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).push_next(&mut f13), None) }.expect("device");
+    let queue = unsafe { device.get_device_queue(gfam, 0) };
+    let mprops = unsafe { instance.get_physical_device_memory_properties(pick) };
+    let memory = |req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags| -> vk::DeviceMemory {
+        let mt = (0..mprops.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && mprops.memory_types[i as usize].property_flags.contains(want)).expect("a memory type");
+        unsafe { device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }.expect("memory")
+    };
+    let buf = unsafe { device.create_buffer(&vk::BufferCreateInfo::default().size(4096).usage(vk::BufferUsageFlags::TRANSFER_DST), None) }.expect("buffer");
+    let bmem = memory(unsafe { device.get_buffer_memory_requirements(buf) }, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT);
+    unsafe { device.bind_buffer_memory(buf, bmem, 0) }.expect("bind");
+    let mapped = unsafe { device.map_memory(bmem, 0, 4096, vk::MemoryMapFlags::empty()) }.expect("map") as *const u8;
+    let (vsw, fsw) = (rdna::kernels::rop_test_vs(), rdna::kernels::rop_test_fs());
+    let vsm = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vsw), None) }.expect("vertex module");
+    let fsm = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fsw), None) }.expect("pixel module");
+    let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).offset(0).size(16)];
+    let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pcr), None) }.expect("layout");
+    let pool = unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.expect("pool");
+    let cb = unsafe { device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }.expect("command buffer")[0];
+    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.expect("fence");
+    let half = |h: u16| -> f32 {
+        let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 31) as i32, (h & 0x3FF) as f32);
+        let v = if e == 31 { if m == 0.0 { f32::INFINITY } else { f32::NAN } } else if e == 0 { m * 2f32.powi(-24) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
+        if s == 1 { -v } else { v }
+    };
+    let small = |bits: u32, mb: u32| -> f32 {
+        let (e, m) = (((bits >> mb) & 31) as i32, (bits & ((1 << mb) - 1)) as f32);
+        if e == 31 { if m == 0.0 { f32::INFINITY } else { f32::NAN } } else if e == 0 { m * 2f32.powi(-14 - mb as i32) } else { (1.0 + m / (1u32 << mb) as f32) * 2f32.powi(e - 15) }
+    };
+    // (Past the largest finite value, and in range between two values: 1 - 2^-13 lies between
+    // the half below 1 and 1 (to nearest: 1, toward zero: 0.99951), 1 + 3 * 2^-12 between
+    // 1.00049... and 1.00098 (to nearest: 1.00098, toward zero: 1); for the 11/10-bit floats
+    // 0.999 (to nearest 1, toward zero 0.9922 and 0.9844) and 1.0117 (to nearest 1.0156, toward
+    // zero 1.0078 and 1).)
+    let formats = [
+        (vk::Format::R16G16B16A16_SFLOAT, vec![65504.0f32, 65519.0, 65520.0, 66000.0, 70000.0, 1.0e6, f32::INFINITY, 1.0 - 2f32.powi(-13), 1.0 + 3.0 * 2f32.powi(-12), 2049.5, -0.99988]),
+        (vk::Format::B10G11R11_UFLOAT_PACK32, vec![65024.0, 65200.0, 65279.0, 65281.0, 65504.0, 70000.0, f32::INFINITY, 0.999, 1.0117, 2049.5]),
+    ];
+    for (fmt, alone) in formats.iter().cloned() {
+        let storage_ok = unsafe { instance.get_physical_device_format_properties(pick, fmt) }.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+        let img = unsafe {
+            device.create_image(
+                &vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(fmt).extent(vk::Extent3D { width: 4, height: 1, depth: 1 }).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | if storage_ok { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() }),
+                None,
+            )
+        }
+        .expect("image");
+        let imem = memory(unsafe { device.get_image_memory_requirements(img) }, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        unsafe { device.bind_image_memory(img, imem, 0) }.expect("bind");
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+        let view = unsafe { device.create_image_view(&vk::ImageViewCreateInfo::default().image(img).view_type(vk::ImageViewType::TYPE_2D).format(fmt).subresource_range(range), None) }.expect("view");
+        let pipe = |blend: bool| -> vk::Pipeline {
+            let stages = [vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vsm).name(c"main"), vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fsm).name(c"main")];
+            let vi = vk::PipelineVertexInputStateCreateInfo::default();
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let vp = [vk::Viewport { x: 0.0, y: 0.0, width: 4.0, height: 1.0, min_depth: 0.0, max_depth: 1.0 }];
+            let sc = [vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 4, height: 1 } }];
+            let vps = vk::PipelineViewportStateCreateInfo::default().viewports(&vp).scissors(&sc);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let att = [vk::PipelineColorBlendAttachmentState::default().blend_enable(blend).src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ONE).color_blend_op(vk::BlendOp::ADD).src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(vk::BlendFactor::ONE).alpha_blend_op(vk::BlendOp::ADD).color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let cbs = vk::PipelineColorBlendStateCreateInfo::default().attachments(&att);
+            let fmts = [fmt];
+            let mut rinfo = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&fmts);
+            let info = vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vi).input_assembly_state(&ia).viewport_state(&vps).rasterization_state(&rs).multisample_state(&ms).color_blend_state(&cbs).layout(layout).push_next(&mut rinfo);
+            unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }.map_err(|e| e.1).expect("pipeline")[0]
+        };
+        let (p_alone, p_add) = (pipe(false), pipe(true));
+        // (One case: the target cleared to `dst`, then the constant `src` drawn with `p` (none: the
+        // clear alone); the first texel's channels.)
+        let run = |dst: f32, p: Option<vk::Pipeline>, src: f32| -> [f32; 4] {
+            unsafe {
+                device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).expect("reset");
+                device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
+                let bar = |old: vk::ImageLayout, new: vk::ImageLayout| vk::ImageMemoryBarrier::default().old_layout(old).new_layout(new).src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE).image(img).subresource_range(range);
+                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[bar(vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL)]);
+                device.cmd_clear_color_image(cb, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &vk::ClearColorValue { float32: [dst; 4] }, &[range]);
+                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[bar(vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)]);
+                if let Some(p) = p {
+                    let att = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+                    let ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 4, height: 1 } }).layer_count(1).color_attachments(&att);
+                    device.cmd_begin_rendering(cb, &ri);
+                    device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p);
+                    let pc: Vec<u8> = [src; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+                    device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::FRAGMENT, 0, &pc);
+                    device.cmd_draw(cb, 3, 1, 0, 0);
+                    device.cmd_end_rendering(cb);
+                }
+                device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[bar(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)]);
+                let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1)).image_extent(vk::Extent3D { width: 4, height: 1, depth: 1 });
+                device.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+                device.end_command_buffer(cb).expect("end");
+                device.reset_fences(&[fence]).expect("reset fence");
+                let cbs = [cb];
+                device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).expect("submit");
+                device.wait_for_fences(&[fence], true, u64::MAX).expect("wait");
+                let b = std::slice::from_raw_parts(mapped, 8);
+                if fmt == vk::Format::R16G16B16A16_SFLOAT {
+                    let h = |k: usize| half(u16::from_le_bytes([b[2 * k], b[2 * k + 1]]));
+                    [h(0), h(1), h(2), h(3)]
+                } else {
+                    let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    [small(w & 0x7FF, 6), small((w >> 11) & 0x7FF, 6), small(w >> 22, 5), 1.0]
+                }
+            }
+        };
+        println!("{fmt:?}:");
+        for &v in &alone {
+            println!("  clear {v}: {:?}; drawn {v} over 0: {:?}", run(v, None, 0.0), run(0.0, Some(p_alone), v));
+        }
+        // (A compute stage's image store of the same values.)
+        let fprops = unsafe { instance.get_physical_device_format_properties(pick, fmt) };
+        if fprops.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            let sw = rdna::kernels::rop_test_store(fmt == vk::Format::R16G16B16A16_SFLOAT);
+            let sm = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&sw), None) }.expect("store module");
+            let binds = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+            let dsl = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None) }.expect("set layout");
+            let dsls = [dsl];
+            let spcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(16)];
+            let slayout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&spcr), None) }.expect("layout");
+            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+            let spipe = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(slayout)], None) }.map_err(|e| e.1).expect("store pipeline")[0];
+            let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1)];
+            let dpool = unsafe { device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }.expect("descriptor pool");
+            let set = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&dsls)) }.expect("set")[0];
+            let ii = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+            unsafe { device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&ii)], &[]) };
+            for &v in &alone {
+                let got = unsafe {
+                    device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).expect("reset");
+                    device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
+                    let bar = |old: vk::ImageLayout, new: vk::ImageLayout| vk::ImageMemoryBarrier::default().old_layout(old).new_layout(new).src_access_mask(vk::AccessFlags::MEMORY_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE).image(img).subresource_range(range);
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[bar(vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL)]);
+                    device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, spipe);
+                    device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, slayout, 0, &[set], &[]);
+                    let pc: Vec<u8> = [v; 4].iter().flat_map(|x| x.to_le_bytes()).collect();
+                    device.cmd_push_constants(cb, slayout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                    device.cmd_dispatch(cb, 1, 1, 1);
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[bar(vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)]);
+                    let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1)).image_extent(vk::Extent3D { width: 4, height: 1, depth: 1 });
+                    device.cmd_copy_image_to_buffer(cb, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+                    device.end_command_buffer(cb).expect("end");
+                    device.reset_fences(&[fence]).expect("reset fence");
+                    let cbs = [cb];
+                    device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).expect("submit");
+                    device.wait_for_fences(&[fence], true, u64::MAX).expect("wait");
+                    let b = std::slice::from_raw_parts(mapped, 8);
+                    if fmt == vk::Format::R16G16B16A16_SFLOAT {
+                        let h = |k: usize| half(u16::from_le_bytes([b[2 * k], b[2 * k + 1]]));
+                        [h(0), h(1), h(2), h(3)]
+                    } else {
+                        let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        [small(w & 0x7FF, 6), small((w >> 11) & 0x7FF, 6), small(w >> 22, 5), 1.0]
+                    }
+                };
+                println!("  stored {v}: {got:?}");
+            }
+        } else {
+            println!("  (no storage image support)");
+        }
+        let max = if fmt == vk::Format::R16G16B16A16_SFLOAT { 65504.0 } else { 65024.0 };
+        for (dst, src) in [(40000.0f32, 40000.0f32), (max, 1.0), (max, 100.0), (max, 1000.0), (60000.0, 10000.0), (32768.0, 32768.0)] {
+            println!("  {src} added over {dst}: {:?}", run(dst, Some(p_add), src));
+        }
+    }
+    unsafe { device.device_wait_idle() }.ok();
 }
 
 /// `gfx-compile-time [--every N]`: the graphics pipelines of every Nth
@@ -746,13 +932,13 @@ fn internal_reps(ep: &ash::khr::pipeline_executable_properties::Device, pipe: as
     }
     let mut reps = vec![vk::PipelineExecutableInternalRepresentationKHR::default(); n as usize];
     // SAFETY: n entries; their sizes asked first (no data pointers).
-    unsafe { get(ep.device(), &info, &mut n, reps.as_mut_ptr()) };
+    let _ = unsafe { get(ep.device(), &info, &mut n, reps.as_mut_ptr()) };
     let mut bufs: Vec<Vec<u8>> = reps.iter().map(|r| vec![0u8; r.data_size]).collect();
     for (r, b) in reps.iter_mut().zip(bufs.iter_mut()) {
         r.p_data = b.as_mut_ptr().cast();
     }
     // SAFETY: each entry's buffer of its size.
-    unsafe { get(ep.device(), &info, &mut n, reps.as_mut_ptr()) };
+    let _ = unsafe { get(ep.device(), &info, &mut n, reps.as_mut_ptr()) };
     for (k, (r, b)) in reps.iter().zip(&bufs).enumerate() {
         let name = r.name_as_c_str().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
         let data: &[u8] = if r.is_text != 0 { &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())] } else { b };

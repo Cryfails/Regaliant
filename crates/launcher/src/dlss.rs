@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_OKCANCEL, SetTimer};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IDOK, KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, SetTimer};
 
 /// DLSS's file's name in the upscalers folder.
 pub const FILE: &str = "nvngx_dlss.dll";
@@ -172,6 +172,15 @@ fn start(app: &mut App) {
     let mb = ((total + 500_000) / 1_000_000).max(1);
     let (it, accept) = if one { ("It is", "it") } else { ("They are", "them") };
     let lic = if licenses.contains('\n') { "NVIDIA's licenses" } else { "NVIDIA's license" };
+    // (The folder first: Windows may refuse changes to it, as it refused a player's update
+    // folder, 2026-12-02. Made when missing, as the download would make it.)
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| crate::update::writable(&dir)) {
+        crate::shaders::log(app, &format!("DLSS {noun}: Windows refuses changes to {}: {e}", dir.display()));
+        let own = if one { "a copy of NVIDIA's file" } else { "copies of NVIDIA's files" };
+        let t = format!("Windows does not let the launcher change this folder:\n{}\n\nCopy {own} into it yourself, or move Regaliant to a folder outside Program Files.", dir.display());
+        unsafe { ui::message(app.hwnd, &t, crate::TITLE, MB_ICONWARNING | MB_OK) };
+        return;
+    }
     let text = format!(
         "Download NVIDIA's DLSS {noun} ({names}, {mb} MB) from NVIDIA's repositories on GitHub?\n\n{it} NVIDIA's software. By downloading {accept} you accept {lic}:\n{licenses}\n\nThe launcher checks the {noun} and puts {accept} in the upscalers folder."
     );

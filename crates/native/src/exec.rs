@@ -4039,6 +4039,13 @@ impl Exec {
         Ok(())
     }
 
+    /// The flip of the oldest submission of lane 0 not seen done, else the flip being recorded:
+    /// work from that flip on may still read the heap's views (the views' indices made again,
+    /// `native_rt::images`).
+    pub fn pending_from(&self) -> u64 {
+        self.in_flight.iter().find(|f| f.value > self.tl_done[0]).map_or(self.flip_now, |f| f.what.flip)
+    }
+
     /// The submissions not yet seen done, for a lost device's report: the last values seen done
     /// (both lanes') and the oldest 8 in flight with what each held (`SubWhat`). (A loss at an
     /// arrival with no fault reported, a full wait run out after 20 s, told nothing of the work

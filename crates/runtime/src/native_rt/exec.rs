@@ -288,6 +288,42 @@ fn exec_write_flips() -> &'static [AtomicU32] {
     EXEC_WRITE_FLIPS.get_or_init(|| (0..(SPAN_END - SPAN_BASE) >> 16).map(|_| AtomicU32::new(0)).collect())
 }
 
+/// Each 64 KiB of the marks' window, the executor's flip (plus one; 0: never) when the GPU's
+/// results last landed there (`stamp_landed`), and the latest such flip: the crash report tells
+/// whether memory a faulting read went through was changed by them lately (a late write-back over
+/// memory the title had reused since reads so; the game's own fault at eboot+0x981a06 in run
+/// 20261212-044621, a pointer read as 0x2ce00, `wb_landed_note`).
+static WB_LANDED: [AtomicU32; (rdna::kernels::MARK_SPAN_BYTES >> 16) as usize] = [const { AtomicU32::new(0) }; (rdna::kernels::MARK_SPAN_BYTES >> 16) as usize];
+static WB_LANDED_NOW: AtomicU32 = AtomicU32::new(0);
+
+/// The GPU's results landed in [lo, hi) at the executor's flip `flip`.
+fn note_landed(lo: u64, hi: u64, flip: u64) {
+    let (b0, b1) = (MARKS_BASE, MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES);
+    let (lo, hi) = (lo.max(b0), hi.min(b1));
+    if hi <= lo {
+        return;
+    }
+    let f = (flip as u32).wrapping_add(1).max(1);
+    for k in (lo - b0) >> 16..=(hi - 1 - b0) >> 16 {
+        WB_LANDED[k as usize].store(f, Ordering::Relaxed);
+    }
+    WB_LANDED_NOW.fetch_max(f, Ordering::Relaxed);
+}
+
+/// For the crash report: when the GPU's results last landed in `addr`'s 64 KiB (no locks).
+pub fn wb_landed_note(addr: u64) -> Option<String> {
+    let b0 = MARKS_BASE;
+    if !(b0..b0 + rdna::kernels::MARK_SPAN_BYTES).contains(&addr) {
+        return None;
+    }
+    let f = WB_LANDED[((addr - b0) >> 16) as usize].load(Ordering::Relaxed);
+    if f == 0 {
+        return None;
+    }
+    let now = WB_LANDED_NOW.load(Ordering::Relaxed);
+    Some(format!("the GPU's results last landed in its 64 KiB at the executor's flip {} ({} flips before its latest landing)", f - 1, now.saturating_sub(f)))
+}
+
 /// The walk met a write of the executor's work to pages [first, end).
 fn note_exec_write(first: u64, end: u64) {
     let (a, b) = ((first << 12).max(SPAN_BASE), (end << 12).min(SPAN_END));
@@ -16658,6 +16694,7 @@ impl Run {
         for (&a, &b) in &p.0 {
             super::ww::zero_clear(a << 12, b.saturating_sub(a) << 12, super::ww::ZC_STAMP);
             mark_import_use(a << 12, b << 12, self.flips);
+            note_landed(a << 12, b << 12, self.flips);
         }
         if p.is_empty() || !(load_filter() || late_words_on() || landed_on()) {
             return;
@@ -16689,6 +16726,7 @@ impl Run {
         super::ww::zero_clear_pages(pages.iter().copied(), super::ww::ZC_STAMP);
         for &p in pages {
             mark_import_use(p << 12, (p + 1) << 12, self.flips);
+            note_landed(p << 12, (p + 1) << 12, self.flips);
         }
         if pages.is_empty() || !(load_filter() || late_words_on() || landed_on()) {
             return;

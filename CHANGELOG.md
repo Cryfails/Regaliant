@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- A new renderer made for PC graphics cards draws the game. The old one translated the PS5's
+  graphics commands one by one. The new one takes what the game already knows about each frame
+  and makes its shaders ahead from the game's own files.
+- The shader preparation reads the game's shader files instead of playing through the game. It
+  takes about 20 minutes once on a fast PC, longer on others, and runs again after a graphics
+  driver update.
+- DLSS, FSR and XeSS were rebuilt for the new renderer and checked frame by frame in every
+  mode at 1440p, Ultra Performance included.
+- Frame generation: DLSS Frame Generation on RTX 40 and RTX 50 cards, with 3x and 4x on RTX 50
+  (not tested yet), and FSR Frame Generation on other cards. The launcher downloads NVIDIA's
+  frame generation files with the DLSS file.
+- The performance overlay shows the frames frame generation adds beside the game's own.
+- Texture Detail in Graphics & Display. Automatic keeps full textures and picks smaller ones on
+  6 GB cards.
+- Fog, smoke and particles no longer flicker with an upscaler (issue #54).
+- Bright lights such as embers and sunlit windows no longer flash into large coloured glows for
+  a few frames.
+- When files are missing from the game folder, the game says so instead of crashing (issues #56
+  and #57).
+- When Windows runs out of memory, the game says so instead of closing without a message
+  (issue #5).
+
 ## 0.1.10
 
 - The US release (PPSA01342, version 1.07) is supported.

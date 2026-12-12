@@ -102,6 +102,12 @@ pub struct IStats {
     pub dummies: u64,
     /// Sampled views made again over a depth surface made after them.
     pub depth_remakes: u64,
+    /// Heap indices kept on an image given up or replaced while work the GPU had not finished
+    /// may read them (`Reg::lingering`): the rounds begun, the indices made again once the GPU
+    /// was past, and the new views not written because the index had changed since.
+    pub lingered: u64,
+    pub linger_moved: u64,
+    pub linger_skipped: u64,
     /// Images replaced by a larger one of the same memory (more layers or
     /// levels than the title had shown when they were made).
     pub superseded: u64,
@@ -216,6 +222,34 @@ fn driver_calls() -> [[u64; 2]; 4] {
 fn view_census() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_VIEW_CENSUS").is_ok_and(|v| v == "1"))
+}
+
+/// `DS_NATIVE_LINGER=0`: a heap index whose image is given up or replaced made again at its next
+/// use, as before 2026-12-12 (`Reg::lingering`).
+fn linger_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LINGER").ok().as_deref() != Some("0"))
+}
+
+/// Heap indices whose image was given up or replaced while work the GPU had not finished may
+/// read them (`Reg::lingering`). The heap is one descriptor set written at once, so a view
+/// written there reaches the work already submitted: that work read the new image before its
+/// fill and its first layout, which come after it in the queue (NATIVE-FINDINGS.md 2026-12-12).
+/// So the indices keep the old views, and the old image is kept with them (`img`; none where it
+/// lives on), until the views of their new images are made (`writes`, the first flip after,
+/// `at`) and the GPU is past that flip's work: then they are written and the old image retired.
+struct Linger {
+    img: Option<(NImage, Vec<vk::ImageView>)>,
+    slots: Vec<(u32, bool)>,
+    /// The indices it began with: the old image is retired once none of them that a draw may
+    /// use without making it again still holds its view (`Reg::slot_img`).
+    all: Vec<(u32, bool)>,
+    /// The new views to write (binding, index, view) and each index's image then (index,
+    /// storage, image): written only if the index still holds that image's view as made.
+    writes: Vec<(u32, u32, vk::ImageView)>,
+    owners: Vec<(u32, bool, ImageKey)>,
+    at: Option<u64>,
+    began: u64,
 }
 
 /// The views and samplers made at heap indices (Ok) or that could not be (Err, with why), by
@@ -477,6 +511,18 @@ pub struct Reg {
     /// views): content lost on screen (`zeroed_check`).
     zeroed_unread: HashMap<ImageKey, u64>,
     zeroed_read: [u64; 2],
+    /// Diagnosis, the one-frame coloured noise over effects (NATIVE-FINDINGS.md 2026-12-12): the
+    /// image each heap index's view was last made of (sampled, storage; its handle), the flip of
+    /// the index's use before the one being made ready (`ensure_view`), and the indices made
+    /// again with another image's view while work the GPU had not finished may read the old one
+    /// (`slot_check`).
+    slot_img: [Vec<u64>; 2],
+    prev_use: u64,
+    slot_swaps: [u64; 2],
+    /// The indices kept on images given up or replaced (`Linger`), and where `make_view` puts
+    /// its heap writes while their new views are made (`linger_tick`).
+    lingering: Vec<Linger>,
+    defer_writes: Option<Vec<(u32, u32, vk::ImageView)>>,
     /// The GPU's images a sampled view read in a flip after the one that last wrote them, kept
     /// once seen: a history read before its write in the same flip would else look unread at
     /// that flip's end (`keeps_content`).
@@ -1103,6 +1149,7 @@ impl Reg {
                     self.dummy_at.remove(&(i + k, v.storage));
                     self.unreadable_view.remove(&(i + k, v.storage as u32));
                 }
+                self.linger_drop(i, v.storage);
                 self.stats.views_recycled += 1;
             }
         }
@@ -1237,6 +1284,17 @@ impl Reg {
             self.dummy_at.clear();
         }
         let mut pins: Vec<(u64, u64)> = Vec::new();
+        // (The rounds of `Linger` end with the rest, their old images destroyed now as the others
+        // are; their new views go with their images' own.)
+        for l in std::mem::take(&mut self.lingering) {
+            if let Some((n, views)) = l.img {
+                for v in views {
+                    unsafe { ex.gpu.device.destroy_image_view(v, None) };
+                }
+                ex.destroy_image_now(&n);
+                pins.extend(n.pin);
+            }
+        }
         for (_, img) in self.images.drain() {
             self.layout_gen += 1;
             ex.destroy_image_now(&img.n);
@@ -1542,9 +1600,29 @@ impl Reg {
                 };
                 raw.is_some_and(|(r, _)| Tsharp::decode(r).base == base)
             };
+            // (Those work the GPU has not finished may read keep their views until it is past
+            // the flip their new ones are made at: `Linger`. The images they view live on.)
+            let from = ex.pending_from().saturating_sub(1);
+            let (lf, linger) = (&self.idx_flip, linger_on());
+            let mut busy: Vec<(u32, bool)> = Vec::new();
             let before = self.made.len();
-            self.made.retain(|&(i, st), _| !at(i, st));
+            self.made.retain(|&(i, st), _| {
+                if !at(i, st) {
+                    return true;
+                }
+                if linger && st < 2 && lf[st as usize].get(i as usize).is_some_and(|&f| f > 0 && f >= from) {
+                    busy.push((i, st == 1));
+                    return true;
+                }
+                false
+            });
             self.stats.depth_remakes += (before - self.made.len()) as u64;
+            if !busy.is_empty() {
+                for &(i, st) in &busy {
+                    self.linger_drop(i, st);
+                }
+                self.linger_begin(None, busy, "a new image of their memory");
+            }
             self.att.retain(|(k, ..), _| k.base != base);
             self.alias.retain(|_, v| v.base != base);
         }
@@ -2262,12 +2340,32 @@ impl Reg {
                 crate::info!("native exec: image {:#x} {}x{}x{} {:?} over main's memory (region {:#x}+{:#x}) retired at title flip {} ({why}; {n} so far)", k.base, k.width, k.height, k.layers, k.format, p.0, p.1, self.title_flip);
             }
         }
+        let users = self.view_users.remove(&k).unwrap_or_default();
+        // (Its indices that work the GPU has not finished may read: kept holding its views, and it
+        // kept with them, until the GPU is past the flip their new views are made at, `Linger`.
+        // An index whose new view waits in a round already, this image's, goes the old way.)
+        let from = ex.pending_from().saturating_sub(1);
+        let mut busy = false;
+        for &(i, st, _) in &users {
+            if self.idx_owner[st as usize].get(i as usize) != Some(&Some(k)) {
+                continue;
+            }
+            if self.linger_drop(i, st) {
+                continue;
+            }
+            busy |= linger_on() && self.idx_flip[st as usize].get(i as usize).is_some_and(|&f| f > 0 && f >= from);
+        }
         let mut views = Vec::new();
-        for (i, st, vs) in self.view_users.remove(&k).unwrap_or_default() {
+        let mut slots = Vec::new();
+        for (i, st, vs) in users {
             // (An index holding another image's view now keeps it, `idx_owner`.)
             if let Some(o) = self.idx_owner[st as usize].get_mut(i as usize).filter(|o| **o == Some(k)) {
                 *o = None;
-                self.made.remove(&(i, st as u32));
+                if busy {
+                    slots.push((i, st));
+                } else {
+                    self.made.remove(&(i, st as u32));
+                }
             }
             views.extend(vs);
         }
@@ -2291,8 +2389,115 @@ impl Reg {
         if view_census() {
             self.vc.alive.remove(&vk::Handle::as_raw(img.n.image));
         }
-        ex.retire_image(img.n, views);
+        if busy && !slots.is_empty() {
+            self.linger_begin(Some((img.n, views)), slots, why);
+        } else {
+            ex.retire_image(img.n, views);
+        }
         Some(bytes)
+    }
+
+    /// A round of `Linger` begun for `slots` (`img`: the image given up, kept until its end).
+    fn linger_begin(&mut self, img: Option<(NImage, Vec<vk::ImageView>)>, slots: Vec<(u32, bool)>, why: &str) {
+        self.stats.lingered += 1;
+        let n = self.stats.lingered;
+        if n <= 20 || n.is_power_of_two() {
+            crate::info!("native exec: {} heap indices (the first {:?}) kept on their views at flip {} until the GPU is past the work that may read them ({why}; {n} rounds so far, {} indices moved, {} not written)", slots.len(), slots.first(), self.now, self.stats.linger_moved, self.stats.linger_skipped);
+        }
+        let all = slots.clone();
+        self.lingering.push(Linger { img, slots, all, writes: Vec::new(), owners: Vec::new(), at: None, began: self.now });
+    }
+
+    /// Index `i`'s new view waiting in a round dropped (its image given up, or the index given to
+    /// another T#): whether one was.
+    fn linger_drop(&mut self, i: u32, st: bool) -> bool {
+        let mut dropped = false;
+        for l in &mut self.lingering {
+            if let Some(p) = l.owners.iter().position(|o| o.0 == i && o.1 == st) {
+                l.owners.remove(p);
+                let binding = if st { HEAP_STORAGE } else { HEAP_SAMPLED };
+                let n = if st { MIP_VIEWS } else { 1 };
+                l.writes.retain(|w| !(w.0 == binding && w.1 >= i && w.1 < i + n));
+                dropped = true;
+            }
+            l.slots.retain(|s| *s != (i, st));
+        }
+        dropped
+    }
+
+    /// Every frame drawn, at a flip: the rounds of `Linger`. A new one's indices get the views of
+    /// their new images made (their images made and filled now), held from the heap; once the GPU
+    /// is past the flip after, the views are written and the old image retired.
+    fn linger_tick(&mut self, ex: &mut Exec) {
+        if self.lingering.is_empty() {
+            return;
+        }
+        let from = ex.pending_from();
+        let mut k = 0;
+        while k < self.lingering.len() {
+            match self.lingering[k].at {
+                None => {
+                    let slots = self.lingering[k].slots.clone();
+                    let (mut writes, mut owners) = (Vec::new(), Vec::new());
+                    for (i, st) in slots {
+                        self.made.remove(&(i, st as u32));
+                        self.defer_writes = Some(Vec::new());
+                        self.cur_handle = (0, 0);
+                        let r = self.ensure_view(ex, i, st);
+                        let w = self.defer_writes.take().unwrap_or_default();
+                        let owner = self.idx_owner[st as usize].get(i as usize).copied().flatten();
+                        match (r, owner) {
+                            (Ok(()), Some(o)) if !w.is_empty() => {
+                                writes.extend(w);
+                                owners.push((i, st, o));
+                            }
+                            // (A dummy or no view: its own write went to the heap, made now.)
+                            _ => {}
+                        }
+                    }
+                    let l = &mut self.lingering[k];
+                    l.writes = writes;
+                    l.owners = owners;
+                    l.at = Some(self.now);
+                    k += 1;
+                }
+                Some(at) if from > at + 1 => {
+                    let l = self.lingering.swap_remove(k);
+                    for &(i, st, o) in &l.owners {
+                        let binding = if st { HEAP_STORAGE } else { HEAP_SAMPLED };
+                        let n = if st { MIP_VIEWS } else { 1 };
+                        if self.idx_owner[st as usize].get(i as usize) == Some(&Some(o)) && self.made.is_ok(i, st as u32) {
+                            for w in l.writes.iter().filter(|w| w.0 == binding && w.1 >= i && w.1 < i + n) {
+                                ex.heap_put_ordered(w.0, w.1, w.2, vk::Sampler::null());
+                            }
+                            if let Some(img) = self.images.get(&o) {
+                                let v = &mut self.slot_img[st as usize];
+                                if v.len() > i as usize {
+                                    v[i as usize] = vk::Handle::as_raw(img.n.image);
+                                }
+                            }
+                            self.stats.linger_moved += 1;
+                        } else {
+                            self.stats.linger_skipped += 1;
+                        }
+                    }
+                    // (An index it began with that still holds the old image's view, and that a draw
+                    // may use as it is: its new view waits in another round, the old image with it.)
+                    let still = l.img.as_ref().is_some_and(|(n, _)| {
+                        let raw = vk::Handle::as_raw(n.image);
+                        l.all.iter().any(|&(i, st)| self.slot_img[st as usize].get(i as usize) == Some(&raw) && self.made.is_ok(i, st as u32))
+                    });
+                    if still && self.now < l.began + 600 {
+                        self.lingering.push(Linger { writes: Vec::new(), owners: Vec::new(), slots: Vec::new(), at: Some(self.now), ..l });
+                        continue;
+                    }
+                    if let Some((n, views)) = l.img {
+                        ex.retire_image(n, views);
+                    }
+                }
+                Some(_) => k += 1,
+            }
+        }
     }
 
     /// Every frame drawn, at a flip: the images over main's memory at the bases main changed
@@ -2385,6 +2590,9 @@ impl Reg {
         let binding = if storage { HEAP_STORAGE } else { HEAP_SAMPLED };
         for k in 0..if view.mips { MIP_VIEWS } else { 1 } {
             ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null());
+        }
+        if let Some(x) = self.slot_img[storage as usize].get_mut(i as usize) {
+            *x = 0;
         }
         self.dummy_at.insert((i, storage));
         self.idx_owner_clear(i, storage);
@@ -2629,7 +2837,9 @@ impl Reg {
                 self.dummy_at.insert((i + k, storage));
                 self.dummy(ex, vt, storage, view.class)?
             } else {
-                let ahead = ::native::exec::views_ahead_on();
+                // (Not ahead while a round of `Linger` holds its writes: the ahead thread writes the
+                // heap itself.)
+                let ahead = ::native::exec::views_ahead_on() && self.defer_writes.is_none();
                 let fallback = if ahead { self.dummy(ex, vt, storage, view.class)? } else { vk::ImageView::null() };
                 let img = &self.images[&key];
                 let (bl, nl) = if storage {
@@ -2714,7 +2924,13 @@ impl Reg {
                 self.stats.views += 1;
                 v
             };
-            ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null());
+            match self.defer_writes.as_mut() {
+                Some(w) => w.push((binding, i + k, v)),
+                None => ex.heap_put_ordered(binding, i + k, v, vk::Sampler::null()),
+            }
+        }
+        if self.defer_writes.is_none() {
+            self.slot_check(ex, i, storage, &key);
         }
         let owners = &mut self.idx_owner[storage as usize];
         if owners.len() <= i as usize {
@@ -3534,6 +3750,7 @@ impl Reg {
         if slots.len() <= i as usize {
             slots.resize((i as usize + 1).next_power_of_two(), 0);
         }
+        self.prev_use = slots[i as usize];
         slots[i as usize] = self.now;
         if self.cur_handle.0 != 3 {
             let d = &mut self.idx_direct[storage as usize];
@@ -3580,6 +3797,29 @@ impl Reg {
             self.stats.null_retries += 1;
         }
         r
+    }
+
+    /// Diagnosis: heap index `i` given a view of `key`'s image where it held another image's
+    /// view that work the GPU has not finished may read (the index used at or after the oldest
+    /// submission not seen done): the heap is written at once, so that work reads the new view,
+    /// of an image whose fill and first layout come after it. Counted and logged.
+    fn slot_check(&mut self, ex: &Exec, i: u32, storage: bool, key: &ImageKey) {
+        let Some(img) = self.images.get(key) else { return };
+        let raw = vk::Handle::as_raw(img.n.image);
+        let v = &mut self.slot_img[storage as usize];
+        if v.len() <= i as usize {
+            v.resize((i as usize + 1).next_power_of_two(), 0);
+        }
+        let old = std::mem::replace(&mut v[i as usize], raw);
+        let from = ex.pending_from().saturating_sub(1);
+        if old == 0 || old == raw || self.prev_use == 0 || self.prev_use < from {
+            return;
+        }
+        self.slot_swaps[storage as usize] += 1;
+        let n = self.slot_swaps[0] + self.slot_swaps[1];
+        if n <= 40 || n.is_power_of_two() {
+            crate::info!("native exec: heap index {i}{} made again at flip {} with a view of another image, {:#x} {}x{}x{} {:?} ({} levels), while work from flip {from} on may still read the old one (the index last used at flip {}; program {:016x}, handle kind {}, entry {}; {n} so far)", if storage { " (storage)" } else { "" }, self.now, key.base, key.width, key.height, key.layers, key.format, key.levels, self.prev_use, self.cur_writer, self.cur_handle.0, self.cur_handle.1);
+        }
     }
 
     /// Diagnosis: sampled heap index `i` made ready while its image is one of the GPU's made
@@ -4629,6 +4869,7 @@ impl Reg {
 
     pub fn refresh_changed(&mut self, ex: &mut Exec) {
         let t_all = std::time::Instant::now();
+        self.linger_tick(ex);
         self.rparts = [std::time::Duration::ZERO; 5];
         // (The images of the views the binder found named again: bound now, so that a texture in
         // steady use stays among those checked, `shadow::IdRegistry::used_views`.)

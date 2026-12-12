@@ -278,3 +278,47 @@ fn a_module_with_the_refusal_ring_takes_the_early_exit_form() {
     assert_eq!(count(&on.spirv, OP_RETURN), count(&off.spirv, OP_RETURN) + 1, "one OpReturn: the invocation with no work-item leaves");
     assert!(!super::partial_tail::convergent_ops(&on.spirv));
 }
+
+/// covcomp4, the two-body form: a program that needs the whole group (no early exit) keeps its entry shortcut (`known_active`) in a whole launch. The module
+/// holds the body twice behind the uniform test of the push word: word 0 the body the module had before the tail word (with the shortcut), word not 0 the
+/// tail body (the packed group's EXEC, no shortcut). RDNA 2 ISA 3.12.1, Table 6 (EXEC at the entry); SPIR-V: a push constant is uniform for the launch.
+#[test]
+fn a_program_that_needs_the_whole_group_keeps_known_active_in_a_whole_launch_by_two_bodies() {
+    // (a straight-line module, and one with a branch: structured emission with blocks)
+    let branchy = vec![0xBF8A_0000, 0xBF85_0001, 0x7E04_0301, 0xbf81_0000];
+    for words in [barrier_words(), branchy] {
+        for local in [[64u32, 1, 1], [8, 4, 2], [5, 3, 1]] {
+            let known = |flag: bool, shortcut: bool| {
+                let mut s = spec(local, flag);
+                s.known_active = shortcut;
+                s
+            };
+            let off = make(&words, &known(false, true));
+            let on = make(&words, &known(true, true));
+            assert!(off.known_active > 0, "{local:?}: the program keeps the shortcut without the word");
+            assert!(on.partial_tail);
+            assert_eq!(on.known_active, off.known_active, "{local:?}: a whole launch keeps every known_active pc");
+            // Two bodies: the program's barrier and its return are in the module twice, behind one more uniform branch.
+            assert_eq!(count(&on.spirv, OP_CONTROL_BARRIER), 2 * count(&off.spirv, OP_CONTROL_BARRIER), "{local:?}");
+            assert_eq!(count(&on.spirv, OP_RETURN), count(&off.spirv, OP_RETURN) * 2, "{local:?}: each body returns");
+            assert!(on.spirv.len() > off.spirv.len() && on.spirv.len() < off.spirv.len() * 3, "{local:?}: the growth is the body once more plus the tail entry");
+            assert!(count(&on.spirv, OP_BRANCH_CONDITIONAL) >= count(&off.spirv, OP_BRANCH_CONDITIONAL) + 2 + 1, "{local:?}: the word's test and the tail entry's");
+            // The tail entry (the packed group's ids) is in the module once.
+            assert!(count(&on.spirv, OP_U_DIV) + count(&on.spirv, OP_U_MOD) > count(&off.spirv, OP_U_DIV) + count(&off.spirv, OP_U_MOD), "{local:?}");
+            // OpUnreachable (255): the merge of the two bodies.
+            assert_eq!(count(&on.spirv, 255), 1, "{local:?}");
+            // The module is not built twice where the shortcut was never asked for (nothing to keep), nor without the word.
+            let none = make(&words, &known(true, false));
+            assert_eq!(count(&none.spirv, OP_CONTROL_BARRIER), count(&off.spirv, OP_CONTROL_BARRIER), "{local:?}: no shortcut asked, one body");
+            assert_eq!(count(&none.spirv, 255), 0);
+            assert_eq!(make(&words, &known(false, true)).spirv, off.spirv, "{local:?}: deterministic");
+        }
+    }
+    // An early-exit module is the module it was (covcomp3): one body, the entry shortcut kept, one OpReturn more.
+    let words = vec![0x7E040301, 0xbf81_0000];
+    let mut s = spec([64, 1, 1], true);
+    s.known_active = true;
+    let early = make(&words, &s);
+    assert_eq!(count(&early.spirv, 255), 0);
+    assert_eq!(count(&early.spirv, OP_RETURN), 2);
+}

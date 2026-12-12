@@ -681,18 +681,26 @@ pub(super) const PARTIAL_TAIL: RowKey<'static> = RowKey {
 /// PARTIAL_TG_EN only when one count differs from the block size; with the bit clear NUM_THREAD_PARTIAL is 0 (`memset`, a launch that is not
 /// unaligned) and with it set every axis holds 1 to the block size. Its async-compute path keeps the dimensions in threads (USE_THREAD_DIMENSIONS)
 /// together with PARTIAL_TG_EN and the same counts, and an unaligned indirect dispatch sets USE_THREAD_DIMENSIONS alone (:15750-15752). So:
-/// * PARTIAL_TG_EN set: each axis holds 1 to its full count; a count equal to the full count is a whole last group (count 0 in the result), any other
-///   is the thread count of the last group. All three zero is `partial_tg_en_without_counts` (RADV never writes it); a count above the full count
-///   or 0 on an axis (no source writes either) is refused `partial_group`.
+/// * PARTIAL_TG_EN set, no dimension in threads: each axis holds 1 to its full count; a count equal to the full count is a whole last group (count 0 in
+///   the result), any other is the thread count of the last group. A count of 0 (covcomp4; RADV writes "an entire block size, not 0" for an aligned
+///   axis, so 0 is not the whole group) is the thread count of the last group taken literally, best evidence `partial_count_zero_last_group_empty`
+///   (G391; no text reads otherwise, see `PartialTail::empty_last`): that axis' last group has no threads and launches nothing. All three zero (the
+///   old `partial_tg_en_without_counts`) is that rule on every axis. A count above the full count is the one value left refused, `partial_group`:
+///   no text defines what the CP does with it (read: Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and its 16 bits only, the RDNA 2 and
+///   RDNA 1 ISA guides and PAL's gfx9 PM4 packet headers do not mention it, RADV never writes it), so the PS5 result is unknowable.
 /// * USE_THREAD_DIMENSIONS with direct dimensions: the last group of an axis has `dim mod full` threads (0: a whole last group), as the hardware
 ///   cuts the dimension in threads into groups (RADV passes `ceil(dim / block)` groups and the remainder as the partial count). With
-///   PARTIAL_TG_EN also set the two must agree, else refused `partial_group`.
+///   PARTIAL_TG_EN also set the dimension decides (covcomp4, best evidence `thread_dimensions_decide_the_last_group`, G391): the dimension in threads
+///   is the only thing that says how many groups there are, RADV writes the counts together with it (`dim + block - ALIGN_NPOT(dim, block)`, which is
+///   `dim mod block`, or `block` for an aligned axis: the same last group as the remainder) and for an indirect unaligned launch the bit alone with
+///   the counts 0 (`radv_get_dispatch_params`, :15750-15752), so with the dimension in threads the counts are never what makes the last group. The
+///   registers' counts are then not read at all (a disagreement is no refusal).
 /// * PARTIAL_TG_EN clear: the NUM_THREAD_PARTIAL halves are not read (the bit is the enable, and RADV writes the full count there); counted
 ///   (`PartialTail::inert_count`) when one holds a count that is neither 0 nor the full count.
 /// * An indirect dispatch has no CPU-known last group (covcomp3): the counts PARTIAL_TG_EN gives apply to the launch's last group on each axis
 ///   (`wifcomp.dispatch.partial_tail.indirect_counts`, push word bit `ring::CS_PARTIAL_BY_LAST_GROUP`); thread dimensions in GPU memory give
-///   counts the arguments job makes on the device and the module reads from the SGPR block (`...indirect_dims`, `ring::CS_PARTIAL_FROM_BLOCK`;
-///   with PARTIAL_TG_EN too, the job checks the two agree, named hole `CODE_ARGS_PARTIAL_DISAGREES`). No CPU read of GPU memory.
+///   counts the arguments job makes on the device and the module reads from the SGPR block (`...indirect_dims`, `ring::CS_PARTIAL_FROM_BLOCK`).
+///   An axis with an empty last group (count 0) has the job take one group off its count (`ARGS_EMPTY_LAST`). No CPU read of GPU memory.
 /// A count is at most 1023 (a last group has fewer threads than the group, and a group has at most 1024), so the push word's 10-bit fields hold it.
 /// Cost: a few compares per dispatch with a nonzero half or thread dimensions; the dispatches of the saved frames take the first compare.
 #[inline(always)]
@@ -707,38 +715,44 @@ fn decide_partial_tail_of<P: EvaluationPolicy>(
     let full = words.map(|w| (w & 0xFFFF).max(1));
     let half = words.map(|w| w >> 16);
     let mut counts = [0u32; 3];
+    let mut empty_last = [false; 3];
     let mut inert_count = false;
-    if enable {
-        if half == [0; 3] {
-            return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.no_counts", Err(refusal::PARTIAL_TG_EN_WITHOUT_COUNTS));
-        }
-        if (0..3).any(|k| half[k] == 0 || half[k] > full[k]) {
+    if enable && !thread {
+        if (0..3).any(|k| half[k] > full[k]) {
             return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.out_of_range", Err(refusal::PARTIAL_GROUP));
         }
+        empty_last = std::array::from_fn(|k| half[k] == 0);
         counts = std::array::from_fn(|k| if half[k] == full[k] { 0 } else { half[k] });
-    } else {
+    } else if !enable {
         inert_count = (0..3).any(|k| half[k] != 0 && half[k] != full[k]);
     }
+    let tail = |counts: [u32; 3], indirect_dims: bool| PartialTail { counts, inert_count, indirect_dims, empty_last };
     if thread && dim.is_none() {
         // An indirect launch with thread dimensions: the dimensions are GPU-written, so the last group's counts are made on the device
-        // (`ArgsJob::tail_dst`, `ring::CS_PARTIAL_FROM_BLOCK`); the registers' counts, when PARTIAL_TG_EN gave some, are checked against them there.
-        return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.indirect_dims", Ok(PartialTail { counts, inert_count, indirect_dims: true, indirect_check: enable }));
+        // (`ArgsJob::tail_dst`, `ring::CS_PARTIAL_FROM_BLOCK`); the registers' counts, when PARTIAL_TG_EN gave some, are not read.
+        return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.indirect_dims", Ok(tail([0; 3], true)));
     }
     if thread && let Some(dim) = dim {
-        let cut: [u32; 3] = std::array::from_fn(|k| dim[k] % full[k]);
-        if enable && cut != counts {
-            return rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.disagrees", Err(refusal::PARTIAL_GROUP));
-        }
-        counts = cut;
+        // The dimension in threads decides (see above): the registers' counts, if any, are not read.
+        counts = std::array::from_fn(|k| dim[k] % full[k]);
+        return if counts != [0; 3] {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.thread_dims", Ok(tail(counts, false)))
+        } else if inert_count {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.inert_without_enable", Ok(tail(counts, false)))
+        } else {
+            rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.whole", Ok(PartialTail::default()))
+        };
     }
     if counts != [0; 3] && dim.is_none() {
         // PARTIAL_TG_EN counts on an indirect launch: the groups are GPU-written, the counts apply to the launch's last group on each axis
         // (`ring::CS_PARTIAL_BY_LAST_GROUP`).
-        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.indirect_counts", Ok(PartialTail { counts, inert_count, indirect_dims: false, indirect_check: false }))
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.indirect_counts", Ok(tail(counts, false)))
     } else if counts != [0; 3] {
-        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.tail", Ok(PartialTail { counts, inert_count, indirect_dims: false, indirect_check: false }))
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.tail", Ok(tail(counts, false)))
+    } else if empty_last != [false; 3] {
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.empty_last", Ok(tail(counts, false)))
     } else if inert_count {
-        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.inert_without_enable", Ok(PartialTail { counts, inert_count, indirect_dims: false, indirect_check: false }))
+        rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.inert_without_enable", Ok(tail(counts, false)))
     } else {
         rdna::decide!(P, evaluation, "wifcomp.dispatch.partial_tail.whole", Ok(PartialTail::default()))
     }

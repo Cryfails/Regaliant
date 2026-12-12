@@ -9562,7 +9562,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     Some(p) => src(p)?,
                     None => 0,
                 },
-                count_dst: addr, tail_dst: 0, partial: 0,
+                count_dst: addr, tail_dst: 0, empty_last: 0,
                 limits: [0, add as u32, 0],
                 local: [1; 3],
             };
@@ -9616,7 +9616,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 dst_stride: record as u32,
                 index_elems: 0,
                 count_src: 0,
-                count_dst: 0, tail_dst: 0, partial: 0,
+                count_dst: 0, tail_dst: 0, empty_last: 0,
                 // The ids form's index count (`rdna::kernels::ARGS_IDS_INDEX_COUNT`): the indices the draw draws (a line loop's closing one included).
                 // The vertex offset is the draw's GE_INDX_OFFSET and the rebase of the range (`ARGS_ADD_VALUE`, limit y).
                 limits: [issue.rewrite().map_or(*count, |r| r.out_elems()), add as u32, 0],

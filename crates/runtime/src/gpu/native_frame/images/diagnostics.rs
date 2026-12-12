@@ -55,7 +55,7 @@ pub(super) struct FrameCensus {
     pub(super) bc_pitch_texels: std::cell::RefCell<BTreeSet<u64>>,
     /// The frame's census counts of the compute launch rows (`name::LAUNCH_ROWS`; `ImageStore::note_compute_launch`). Kept only when the census
     /// tool asked.
-    pub(super) launch_counts: [u64; 10],
+    pub(super) launch_counts: [u64; 11],
     /// The frame's census counts of the pixel order (`targets::ps_rows`, `ImageStore::note_ps_order`). Kept only when the census tool asked.
     pub(super) ps_order_rows: [u64; targets::ps_rows::COUNT],
 }
@@ -76,7 +76,7 @@ impl FrameCensus {
         self.arena_runs = 0;
         self.bc_pitch_texels.get_mut().clear();
         *predraw = 0;
-        self.launch_counts = [0; 10];
+        self.launch_counts = [0; 11];
         self.ps_order_rows = [0; targets::ps_rows::COUNT];
     }
 }

@@ -13,10 +13,12 @@ pub(crate) fn digest(words: &[u32]) -> (usize, u64) {
 }
 
 /// (words, FNV-1a) of `desc_resolve()` and `desc_resolve_pictures()`. Measured at 4d6d99df: 0x1e5d / 0x593d35beebf2aabe and 0x1f7a /
-/// 0x6e6bbdcbca99b047. Moved at the cycle 1 merge (fixm9) to the merged tree's values, because every lane merged in changed the resolver kernel on
-/// purpose (the resolver's own `Off` code, not a probe form): covdesc (FORMAT 0 and undecided V# are unbound records, swizzled and ADD_TID V#
-/// bytes, scalar reads ignore TYPE and swizzle bits), covcomp2 and covcomp3 (the tail group counts word of a dispatch record), covvgt2a and
-/// covvgt3a (the index forms: custom reset index, line loop, rect list walk, GE_INDX_OFFSET add). The values below are the merged tree's.
+/// 0x6e6bbdcbca99b047. Moved to the merged tree's values at the cycle 1 merge (fixm9): every step since is a lane's intended change of the
+/// resolver's own `Off` code (probe forms are other code). Plain kernel words, measured at each merge: fixm8 0x1e7b (covdesc FORMAT 0 is an
+/// unbound V#, and the lanes of rounds 5 to 8), covdesc2v2 0x1fee (undecided V# bound as an unbound record the lane names, swizzled and ADD_TID V#
+/// bytes by the ISA formula, scalar reads ignore TYPE and swizzle bits), covcomp3 0x20d2 (the dispatch record's tail group counts word), covvgt3a
+/// 0x27be (the index forms of a draw record: custom reset index, line loop, rect list walk, the GE_INDX_OFFSET add); the other lanes of the merge
+/// leave the resolver kernel as it was.
 const BASE_PLAIN: (usize, u64) = (0x27be, 0x77f09c1aea304e8c);
 const BASE_PICTURES: (usize, u64) = (0x28db, 0x6940f7eab51bbb0d);
 

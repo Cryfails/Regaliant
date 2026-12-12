@@ -5,8 +5,8 @@
 //!   have put the package in a folder with other files, even the game's), the prepared shaders,
 //!   logs and the game's runtime folders (the cache folder), and the settings (the user folder).
 //! - Kept always: the game's folder and its .zar archive (Regaliant only reads them), add-on
-//!   packages ("Add-ons" folders: the player's own), the player's own `nvngx_dlss.dll` and
-//!   `nvngx_dlssg.dll`.
+//!   packages ("Add-ons" folders: the player's own), the player's own `nvngx_dlss.dll`,
+//!   `nvngx_dlssg.dll` and `NvLowLatencyVk.dll`.
 //! - Saves (each Save Folder's saves, the save backups, the PS5 Saves import folder, the trophy
 //!   progress): kept unless the player chooses to delete them.
 //!
@@ -39,6 +39,7 @@ pub(crate) const PACKAGE_FILES: &[&str] = &[
     "upscalers\\streamline.3rd-party-licenses.md",
     "upscalers\\amd_fidelityfx_loader_vk.dll",
     "upscalers\\amd_fidelityfx_upscaler_vk.dll",
+    "upscalers\\amd_fidelityfx_framegeneration_vk.dll",
     "upscalers\\fidelityfx.license.md",
 ];
 
@@ -297,8 +298,11 @@ fn perform(paths: &Paths, others: &[PathBuf], delete_saves: bool) -> (Vec<String
             kept.push(format!("Your saves are kept in {}.", p.display()));
         }
     }
-    if up.join("nvngx_dlss.dll").is_file() {
+    let own = ["nvngx_dlss.dll", "nvngx_dlssg.dll", "NvLowLatencyVk.dll"].iter().filter(|f| up.join(f).is_file()).count();
+    if own == 1 {
         kept.push(format!("Your own DLSS file is kept in {}.", up.display()));
+    } else if own > 1 {
+        kept.push(format!("Your own DLSS files are kept in {}.", up.display()));
     }
     (failed, kept)
 }

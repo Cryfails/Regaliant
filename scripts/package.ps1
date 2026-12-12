@@ -86,14 +86,16 @@ foreach ($f in $programs.Keys) {
   if ((Get-FileHash $src).Hash -ne (Get-FileHash (Join-Path $out $f)).Hash) { Write-Host "$f was not copied whole"; exit 1 }
 }
 # The upscalers' libraries and their licenses (an allowlist of names). DLSS itself,
-# nvngx_dlss.dll, and its frame generation, nvngx_dlssg.dll, are not among them: they are under
-# NVIDIA's own license, so players add their own (the launcher downloads DLSS's on consent).
-# Streamline's frame generation plugins (sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll) are left out
-# while the game leaves frame generation out (0.1.10: the game's framegen::enabled).
+# nvngx_dlss.dll, its frame generation, nvngx_dlssg.dll, and Reflex's Vulkan library,
+# NvLowLatencyVk.dll, are not among them: they are under NVIDIA's own licenses, so players add
+# their own (the launcher downloads them on consent). Streamline's frame generation plugins
+# (sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll) and FSR's frame generation are in since 0.2.0, whose
+# native renderer has both frame generations (0.1.10 left them out).
 $upNames = @(
   'libxess.dll', 'libxess.license.txt', 'libxess.third-party-programs.txt',
-  'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'streamline.license.txt', 'streamline.3rd-party-licenses.md',
-  'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll', 'fidelityfx.license.md'
+  'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll',
+  'streamline.license.txt', 'streamline.3rd-party-licenses.md',
+  'amd_fidelityfx_loader_vk.dll', 'amd_fidelityfx_upscaler_vk.dll', 'amd_fidelityfx_framegeneration_vk.dll', 'fidelityfx.license.md'
 )
 if (-not $NoUpscalers) {
   $upSrc = if ($Upscalers) { $Upscalers } else { Join-Path $root 'local-data\upscalers' }

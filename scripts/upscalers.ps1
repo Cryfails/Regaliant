@@ -1,10 +1,11 @@
 # Fetches the upscalers' libraries for the player package into local-data\upscalers
 # (git-ignored): Intel XeSS (libxess.dll), NVIDIA Streamline with DLSS and its frame
 # generation (sl.interposer.dll, sl.common.dll, sl.dlss.dll, sl.dlss_g.dll,
-# sl.reflex.dll, sl.pcl.dll; nvngx_dlss.dll and nvngx_dlssg.dll for development
-# runs only - the package leaves them out, players add their own)
-# and AMD FSR
-# (amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll), each with
+# sl.reflex.dll, sl.pcl.dll; nvngx_dlss.dll, nvngx_dlssg.dll and Reflex's
+# NvLowLatencyVk.dll for development runs only - the package leaves them out, players
+# add their own) and AMD FSR with its frame generation
+# (amd_fidelityfx_loader_vk.dll, amd_fidelityfx_upscaler_vk.dll,
+# amd_fidelityfx_framegeneration_vk.dll), each with
 # its license texts, from the vendors' release archives on GitHub - pinned
 # versions and SHA-256 hashes. The archives are kept in
 # local-data\downloads\<name>\ and reused when present; every DLL must carry a
@@ -40,6 +41,8 @@ $sdks = @(
       'bin/x64/nvngx_dlss.dll' = 'nvngx_dlss.dll'
       'bin/x64/nvngx_dlssg.dll' = 'nvngx_dlssg.dll'
       'bin/x64/nvngx_dlss.license.txt' = 'nvngx_dlss.license.txt'
+      'bin/x64/NvLowLatencyVk.dll' = 'NvLowLatencyVk.dll'
+      'bin/x64/reflex.license.txt' = 'reflex.license.txt'
       'license.txt' = 'streamline.license.txt'
       '3rd-party-licenses.md' = 'streamline.3rd-party-licenses.md'
     }
@@ -52,6 +55,7 @@ $sdks = @(
     files = [ordered]@{
       'FidelityFX-SDK-2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll' = 'amd_fidelityfx_loader_vk.dll'
       'FidelityFX-SDK-2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll' = 'amd_fidelityfx_upscaler_vk.dll'
+      'FidelityFX-SDK-2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_vk.dll' = 'amd_fidelityfx_framegeneration_vk.dll'
       'FidelityFX-SDK-2.4.0/Kits/FidelityFX/docs/license.md' = 'fidelityfx.license.md'
     }
   }

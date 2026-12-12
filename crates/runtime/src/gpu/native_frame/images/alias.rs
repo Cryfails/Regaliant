@@ -302,6 +302,8 @@ pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut E
     apply_alias_pending(&mut Evaluation::<Off>::off(), e)
 }
 
+#[path = "alias/creation.rs"]
+mod creation;
 #[path = "alias/handoff.rs"]
 mod handoff;
 #[path = "alias/partial.rs"]

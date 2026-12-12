@@ -226,6 +226,15 @@ fn unknown_layout_partner_refused_writer_and_part_cell_writes_are_unchanged() {
     s.mark_written_levels(w, 0, 0, (0, 3));
     assert!(s.refills.refill.record(p).is_none());
     assert!(s.active.surfaces[&p].created_holes);
+    assert_eq!(s.refills.refill.alias_layout_refused, 1, "ALIAS-10: counted by name");
+    assert!(s.refills.refill.line().contains("alias_partner_layout_refused: 1"));
+    done(s);
+    // A partner whose layout is refused by detile (no map from the guest's bytes to its texels): the same mark, the same count.
+    let (mut s, w, p, _) = pair(TransferCaps::default());
+    s.active.surfaces.get_mut(&p).unwrap().layout = Err(crate::gpu::native_frame::detile::Refusal::SwizzleModeNotOnChip);
+    s.mark_written_levels(w, 0, 0, (0, 3));
+    assert!(s.refills.refill.record(p).is_none());
+    assert_eq!(s.refills.refill.alias_layout_refused, 1);
     done(s);
     // A writer that did not run (refused): the cells are unproven by the cascade, nothing is owed.
     let (mut s, w, p, ss) = pair(TransferCaps::default());
@@ -311,11 +320,9 @@ fn a_write_of_more_cells_than_the_homes_limit_is_owed_too() {
 }
 
 #[test]
-fn compressed_msaa_repack_partner_unchanged() {
+fn msaa_repack_partner_unchanged() {
     for edit in [
-        (|e: &mut Entry| e.dcc = true) as fn(&mut Entry),
-        |e: &mut Entry| e.metadata = true,
-        |e: &mut Entry| e.samples = 4,
+        (|e: &mut Entry| e.samples = 4) as fn(&mut Entry),
         |e: &mut Entry| if let Ok(l) = &mut e.layout { l.repack = true },
     ] {
         let (mut s, w, p, _) = pair(TransferCaps::default());
@@ -324,6 +331,95 @@ fn compressed_msaa_repack_partner_unchanged() {
         assert!(s.refills.refill.record(p).is_none(), "the partner keeps today's mark");
         done(s);
     }
+}
+
+/// The compressed forms of a partner: DCC (`dcc`), the frame-start metadata hole (`metadata`) and both.
+const COMPRESSED: [(&str, fn(&mut Entry)); 3] = [
+    ("dcc", |e: &mut Entry| e.dcc = true),
+    ("metadata", |e: &mut Entry| e.metadata = true),
+    ("both", |e: &mut Entry| { e.dcc = true; e.metadata = true; }),
+];
+
+#[test]
+fn compressed_partner_is_owed_the_writers_plain_cells() {
+    // ALIAS-12: the engine keeps no compression, so a compressed partner is owed the writer's plain bytes, exactly as a plain one is, when
+    // every cell it is owed is owed by the alias debt alone. The plan is then served (sync and detile), not refused by compression.
+    let caps = TransferCaps::default();
+    for (what, edit) in COMPRESSED {
+        let (mut s, w, p, ss) = pair(caps);
+        edit(s.active.surfaces.get_mut(&p).unwrap());
+        s.mark_written_levels(w, 0, 0, (0, 3));
+        assert_eq!(marked(&s, p), vec![(0, 0), (0, 1)], "{what}");
+        let rec = s.refills.refill.record(p).unwrap();
+        assert_eq!(rec.alias_only().iter().copied().collect::<Vec<_>>(), vec![(0, 0), (0, 1)], "{what}: owed by the debt alone");
+        assert_eq!(rec.alias(), &[(p, p + 2 * ss, w)], "{what}");
+        assert_eq!(s.refills.refill.alias_compressed_plain, 2, "{what}");
+        assert!(s.refills.refill.line().contains("alias_compressed_partner_as_plain: 2"), "{what}");
+        let a = Arn::new(A, 12 * ss as usize);
+        let planned = plan(&s, &a, p, (0, 8), caps).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+        assert_eq!(planned.cells.iter().map(|c| (c.level, c.layer)).collect::<Vec<_>>(), vec![(0, 0), (0, 1)], "{what}");
+        done(s);
+    }
+    // A plain partner is counted nowhere.
+    let (mut s, w, _, _) = pair(caps);
+    s.mark_written_levels(w, 0, 0, (0, 3));
+    assert_eq!(s.refills.refill.alias_compressed_plain, 0);
+    done(s);
+    // A 16-bit depth image: a compressed (HTILE) depth partner is owed the same, or keeps today's mark by the depth plane's own refusal.
+    let layout = layout_of(27, 14, 128, 128, 1, 1);
+    let ss = layout.slice_size;
+    for reported in [true, false] {
+        let (w, p) = (A, A + ss);
+        let mut s = NativeImages::new();
+        s.refills.transfer_caps = Some(TransferCaps::of_device(reported));
+        s.surf_insert(w, entry(w, layout.clone(), vk::Format::R16_UNORM, Made::Color, 1, 2));
+        s.surf_insert(p, entry(p, layout.clone(), vk::Format::D16_UNORM, Made::Depth, 1, 2));
+        s.active.surfaces.get_mut(&p).unwrap().dcc = true;
+        s.link_overlaps(w);
+        s.link_overlaps(p);
+        s.contents.ledger.record_levels(p, 0, 0, (0, 2));
+        s.mark_written_levels(w, 0, 0, (0, 2));
+        assert_eq!(marked(&s, p), vec![(0, 0)], "reported {reported}");
+        assert_eq!(s.refills.refill.alias_compressed_plain, 1, "reported {reported}");
+        done(s);
+    }
+}
+
+#[test]
+fn compressed_partner_with_a_buffer_owed_cell_keeps_todays_mark() {
+    // A cell the arena also owes from a buffer write may hold compressed words: it is not owed the writer's bytes, today's mark stays and the
+    // refill refuses by compression, by name.
+    let caps = TransferCaps::default();
+    for (what, edit) in COMPRESSED {
+        let (mut s, w, p, ss) = pair(caps);
+        edit(s.active.surfaces.get_mut(&p).unwrap());
+        let a = Arn::new(A, 12 * ss as usize);
+        ImageStore::memory_written(&mut s, range(p, p + ss));
+        assert!(s.refills.refill.record(p).unwrap().alias_only().is_empty(), "{what}");
+        s.mark_written_levels(w, 0, 0, (0, 3));
+        assert_eq!(s.refills.refill.alias_counts, [0; 3], "{what}: no debt");
+        assert_eq!(s.refills.refill.alias_compressed_plain, 0, "{what}");
+        assert_eq!(unproven(&s, p, 0).map(|u| u.0), Some(hole::IMAGE_CONTENTS_UNPROVEN), "{what}");
+        assert_eq!(plan(&s, &a, p, (0, 8), caps).err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED), "{what}");
+        done(s);
+    }
+}
+
+#[test]
+fn a_buffer_write_after_the_debt_refuses_by_compression() {
+    // The debt was owed by the alias alone; a buffer write then marks one cell: its bytes may be compressed words, so the plan is refused.
+    let caps = TransferCaps::default();
+    let (mut s, w, p, ss) = pair(caps);
+    s.active.surfaces.get_mut(&p).unwrap().dcc = true;
+    let a = Arn::new(A, 12 * ss as usize);
+    s.mark_written_levels(w, 0, 0, (0, 3));
+    assert!(plan(&s, &a, p, (0, 8), caps).unwrap().is_some());
+    ImageStore::memory_written(&mut s, range(p, p + ss));
+    assert_eq!(s.refills.refill.record(p).unwrap().alias_only().iter().copied().collect::<Vec<_>>(), vec![(0, 1)]);
+    assert_eq!(plan(&s, &a, p, (0, 8), caps).err(), Some(name::IMAGE_GUEST_BYTES_COMPRESSED));
+    // The view of the cell that is still owed by the alias alone is served.
+    assert!(plan(&s, &a, p, (1, 1), caps).unwrap().is_some());
+    done(s);
 }
 
 #[test]

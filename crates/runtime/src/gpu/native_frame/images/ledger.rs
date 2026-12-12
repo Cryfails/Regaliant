@@ -1534,6 +1534,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Made from the save over bytes another surface's writer wrote: the save does not hold them (the subresources those
             // writers reached; every one where a writer's extent is not known).
             if let Some(marks) = self.marks_at_creation(base) {
+                // ALIAS-14: bytes a held writer's image holds are owed to the new image, not marked (`alias/creation.rs`).
+                let marks = self.creation_handoff(base, marks);
                 self.apply_marks(base, marks);
             }
         }

@@ -5,6 +5,7 @@ use super::*;
 
 mod dense;
 mod alias_handoff;
+mod alias_creation;
 mod depthslice4;
 mod fixm5taint;
 mod fixm5taintb;

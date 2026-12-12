@@ -13,8 +13,10 @@
 //!   of unproven extent, a write that names no level: `Must::Rect`, `Must::Nothing`, ALIAS-11), when each cell held the memory's newest
 //!   bytes before the write (`writer_cells_hold_memory`, `alias/partial.rs`), so the whole cell of the writer's image is the memory's after it;
 //! - the writer's layers can be written back (`writer_gives_bytes`: the static checks of `layer_verdict_with`);
-//! - the partner is held with a layout, a range and a layer stride, is not DCC or HTILE compressed (its bytes would be decoded by the
-//!   console's compressor, which a native engine does not do) and has one sample; a sparse partner's non-resident layers keep the device's
+//! - the partner is held with a layout, a range and a layer stride (else `alias_partner_layout_refused`, ALIAS-10: no PC operation places guest
+//!   bytes into a non-linear image without that image's own layout, so today's mark stays) and has one sample; a DCC or HTILE partner (ALIAS-12) is
+//!   owed only where every owed cell is owed by an alias debt alone (`alias_plain_cells`): the bytes are the writer's plain image and the
+//!   engine's own plain image, never compressed words, and the cells are counted `alias_compressed_partner_as_plain`; a sparse partner's non-resident layers keep the device's
 //!   value and are left out (ALIAS-12), its resident cells are owed;
 //! - the partner's cells can be refilled (`partner_takes_bytes`: the checks of `refill_plan_with` that depend on the image alone, with the
 //!   device's own report for depth ranges, `TransferCaps`) and the transfer between the two shapes is not refused (`transfer_between`);
@@ -52,12 +54,12 @@ pub(in crate::gpu::native_frame::images) fn writer_gives_bytes(e: &Entry) -> boo
 }
 
 /// Whether the cells `cells` of the image of `p` can be refilled from the arena's bytes (`refill_plan_with`'s checks of the image alone:
-/// not compressed, a layout, a range and a layer stride, a depth format the device's report allows, a colour format of the layout's
+/// (a compressed partner is `alias_plain_cells`' to decide), a layout, a range and a layer stride, a depth format the device's report allows, a colour format of the layout's
 /// texel, a depth plane proven, each cell's reach), for a device that offers `caps`.
 pub(in crate::gpu::native_frame::images) fn partner_takes_bytes(p: &Entry, cells: &BTreeSet<(u32, u32)>, caps: TransferCaps) -> bool {
     let off = || Evaluation::<Off>::off();
     // A sparse partner's non-resident layers are not in `cells` (`alias_handoff` leaves them out, they keep the device's value): only resident cells are asked.
-    if p.compressed() || p.samples > 1 || cells.iter().any(|c| in_device_runs(&p.device_value, c.1)) {
+    if p.samples > 1 || cells.iter().any(|c| in_device_runs(&p.device_value, c.1)) {
         return false;
     }
     let Some((layout, lo, slice)) = take_layout(&mut off(), p) else { return false };
@@ -84,18 +86,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn alias_handoff(&mut self, canon: u64, b: u64, spans: &[(u64, u64)]) -> bool {
         let caps = self.transfer_caps();
         let (Some(w), Some(p)) = (self.active.surfaces.get(&canon), self.active.surfaces.get(&b)) else { return false };
-        let Some((lo, len)) = p.range else { return false };
         if !writer_gives_bytes(w) {
             return false;
         }
+        // ALIAS-10: a partner whose layout, range or layer stride is not known cannot be given bytes (no PC operation places guest bytes into a
+        // non-linear image without its layout: Vulkan makes an image's memory layout implementation-defined, and the engine's detile model is the
+        // only map). Today's mark stays, the same name and order; the line names it.
+        let (Some((lo, len)), Some(_), Ok(_)) = (p.range, p.slice, &p.layout) else {
+            self.refills.refill.alias_layout_refused += 1;
+            return false;
+        };
         // The bytes of the write that lie on the partner's plane, and the cells of the partner they meet: the same cells the old mark
         // would make, none of them reached through an HTILE or stencil plane range.
         let on_plane: Spans = spans.iter().filter_map(|&(a, e)| {
             let (a, e) = (a.max(lo), e.min(lo.saturating_add(len)));
             (a < e).then_some((a, e))
         }).collect();
-        let Some(mut all) = p.cells_meeting(spans) else { return false };
-        let Some(mut cells) = p.cells_meeting(&on_plane) else { return false };
+        let (Some(mut all), Some(mut cells)) = (p.cells_meeting(spans), p.cells_meeting(&on_plane)) else {
+            self.refills.refill.alias_layout_refused += 1;
+            return false;
+        };
         // ALIAS-12, device-value partner (a sparse image's non-resident layers): a write through another alias cannot change what a
         // non-resident layer reads (Vulkan, `residencyNonResidentStrict`: "as if the resource was populated with 0", the write is discarded), so those
         // cells are neither owed nor marked (`take_from_partner`'s rule); the resident cells get the handoff, over the bytes of those cells only.
@@ -126,7 +136,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if matches!(transfer_between(&family_of(w), &family_of(p), caps), Transfer::Refuse(_)) {
             return false;
         }
+        // ALIAS-12, a compressed partner: every cell it would hold owed must be owed by an alias debt alone (a cell a buffer, CP, DMA or fill
+        // write also owes may hold compressed words: it keeps today's mark and the refill's own refusal by name).
+        let compressed = p.compressed();
+        if compressed && !self.alias_plain_cells(b, &cells) {
+            return false;
+        }
+        let owed = cells.len() as u64;
         self.alias_owe(canon, b, &on_plane, cells);
+        if compressed {
+            self.refills.refill.alias_compressed_plain += owed;
+        }
         true
     }
 }

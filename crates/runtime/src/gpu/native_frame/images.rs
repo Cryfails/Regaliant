@@ -1795,10 +1795,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         let Some(e) = self.active.surfaces.get_mut(&base) else { return FeedbackAsk::Unavailable };
         match e.feedback {
             Feedback::Made => FeedbackAsk::Ready,
-            // No volume (it has no attachment usage), and a colour image of any sample count or a depth/stencil image of one sample (the usage is asked of the
+            // A colour image of any sample count, a volume made as a target's image among them (Vulkan names no limit of the loop for a 3D image: the per-pixel overlap of Render
+            // Pass, "Non-Overlapping Access Between Resources"; the device lists the usage for it or the remake is `Unavailable`), or a depth/stencil image of one sample (the usage is asked of the
             // device for the shape and the count, `build_with_target`; a multisampled depth image keeps the copy route: the layout change of its
             // image carries sample locations); the mark lives and dies with the entry.
-            Feedback::No if !e.volume && (e.samples == 1 || !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)) => {
+            Feedback::No if (e.samples == 1 || !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)) => {
                 e.feedback = Feedback::Asked;
                 FeedbackAsk::Remake
             }

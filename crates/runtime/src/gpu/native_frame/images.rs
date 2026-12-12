@@ -766,6 +766,8 @@ struct KeptRows {
 enum PlaneOf {
     Depth,
     Stencil,
+    /// The colour image of a lent depth image's HTILE-tiled stencil plane (`depth_lend.rs`): dropped at the bind, not copied.
+    StencilKept,
 }
 
 struct Staging {

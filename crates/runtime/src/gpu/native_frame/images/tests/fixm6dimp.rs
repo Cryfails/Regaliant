@@ -328,3 +328,180 @@ fn fixm6dimp_restore_relend_and_sweep() {
     decommit.drop_lends_meeting(&|r| r.is_some_and(|(b, l)| b < htile.base + htile.len && htile.base < b + l));
     assert_eq!(decommit.depth_bindings.lent.len(), 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// fixm6dimp3: every level, layer and the HTILE-tiled stencil plane
+// ---------------------------------------------------------------------------------------------
+
+/// A bind of 64x64 whose stencil plane HTILE tiles (DB_STENCIL_INFO.TILE_STENCIL_DISABLE clear, RDNA2 gfx103 register database bit 29).
+fn db_tiled(z: u32, meta: u64) -> Regs {
+    let mut r = db(z, true, true, meta, true);
+    set(&mut r, 0x28044, 1 | (24 << 4));
+    r
+}
+
+/// The 8-bit colour image of the stencil plane the export makes (one layer per depth layer), at the stencil base.
+fn stencil_colour(proof: DepthLayout, layers: u32) -> Entry {
+    let splane = proof.plane(DsPlane::Stencil).expect("a stencil plane");
+    let mut s = refill::entry(splane.range().base, splane.remap_reference_layout().unwrap(), vk::Format::R8_UINT, Made::Texture, 1, layers);
+    s.native_made = true;
+    s.image = vk::Image::from_raw(0x55);
+    s
+}
+
+/// fixm6dimp3-02: the copy regions of a plane through a buffer, one per level, any level count; one level is the one region at offset 0
+/// the copy always had (must change nothing). Vulkan, VkBufferImageCopy: a region names one mip level, texels are packed layer after
+/// layer, `bufferOffset` of a depth or stencil format image is a multiple of 4.
+#[test]
+fn fixm6dimp3_a_plane_copy_has_one_region_per_level() {
+    for (w, h, layers, texel) in [(64u32, 64u32, 1u32, 4u64), (64, 64, 3, 2), (37, 21, 2, 1), (1, 1, 1, 2)] {
+        let (one, bytes) = crate::gpu::native_frame::images::planes::level_plane_regions(w, h, 1, layers, texel);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].0, one[0].1, one[0].2.width, one[0].2.height), (0, 0, w, h), "one level: the old single region");
+        assert_eq!(bytes, (u64::from(w) * u64::from(h) * u64::from(layers) * texel).next_multiple_of(4));
+        for levels in [2u32, 3, 6] {
+            let (spans, total) = crate::gpu::native_frame::images::planes::level_plane_regions(w, h, levels, layers, texel);
+            assert_eq!(spans.len(), levels as usize, "{w}x{h} {levels} levels");
+            let mut end = 0u64;
+            for (k, (level, offset, extent)) in spans.iter().enumerate() {
+                assert_eq!(*level as usize, k);
+                assert_eq!((extent.width, extent.height), ((w >> k).max(1), (h >> k).max(1)), "level {k} extent");
+                assert_eq!(offset % 4, 0, "level {k} offset is a multiple of 4");
+                assert!(*offset >= end, "level {k} starts after the one before");
+                end = offset + u64::from(extent.width) * u64::from(extent.height) * u64::from(layers) * texel;
+            }
+            assert!(total >= end && total % 4 == 0, "the buffer holds the last level");
+        }
+    }
+}
+
+/// fixm6dimp3-01: levels. The export names the levels it cannot copy: a T# of another level count, or one that does not start at the
+/// base, is refused by `surface_alias_mismatch` before anything is made (the copy is level for level), and the depth image stays.
+#[test]
+fn fixm6dimp3_an_export_with_another_level_count_is_refused_and_changes_nothing() {
+    let (t, proof) = attachment(&db(3, false, false, META, true));
+    let base = TextureSpec { ..texture_spec(&plane_words_for(22)).unwrap() };
+    for (what, held_levels, s) in [
+        ("held 3, T# 1", 3u32, base.clone()),
+        ("held 1, T# 3", 1, TextureSpec { levels: 3, ..base.clone() }),
+        ("held 1, T# from level 1", 1, TextureSpec { base_level: 1, ..base.clone() }),
+    ] {
+        let mut im = Store(ManuallyDrop::new(NativeImages::new()));
+        let mut depth = depth_entry(t, proof);
+        depth.levels = held_levels;
+        im.surf_insert(DEPTH, depth);
+        let arena = crate::gpu::native_frame::issue::seam::fakes::OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let mut rec = crate::gpu::native_frame::issue::seam::fakes::NoteRecorder::default();
+        let mut holes = crate::gpu::native_frame::issue::seam::fakes::HoleList::default();
+        assert_eq!(im.depth_plane_to_colour(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &s), Err(name::SURFACE_ALIAS), "{what}");
+        assert_eq!(im.active.surfaces[&DEPTH].image, vk::Image::from_raw(DEPTH_IMAGE), "{what}: the depth image stays");
+        assert!(rec.0.is_empty() && im.retirement.graveyard.is_empty(), "{what}: nothing recorded or buried");
+    }
+}
+
+fn plane_words_for(code: u32) -> [u32; 8] {
+    [
+        (DEPTH >> 8) as u32, ((DEPTH >> 40) as u32 & 0xff) | (code << 20) | (3 << 30),
+        15 | (63 << 14) | (1 << 31), 4 | (5 << 3) | (6 << 6) | (7 << 9) | (24 << 20) | (9 << 28), 0, 0, 0, 0,
+    ]
+}
+
+/// fixm6dimp3-03: the stencil plane of an image of several layers. An 8-bit image of the stencil plane with as many layers as the depth
+/// image is the plane (every layer count the export takes); one with more layers than the bind's depth image is not (it stays the
+/// foreign-image refusal); one layer is as before (must change nothing).
+#[test]
+fn fixm6dimp3_the_stencil_plane_of_an_image_of_several_layers_is_lent_back() {
+    for layers in [1u32, 2, 3, 8] {
+        let (t1, p1) = attachment(&db(3, true, true, META, true));
+        let (t, proof) = if layers == 1 { (t1, p1) } else { (TargetSpec { layers, ..t1 }, p1.resized(layers).expect("room for the layers")) };
+        let mut with = exported(t, proof, 22, true);
+        let mut without = exported(t, proof, 22, false);
+        for im in [&mut with, &mut without] {
+            let s = stencil_colour(proof, layers);
+            im.surf_insert(proof.plane(DsPlane::Stencil).unwrap().range().base, s);
+            im.depth_bindings.stencil_of.insert(t.stencil_base, t.base);
+        }
+        assert_eq!(with.preflight_imports(&t, proof), Ok(()), "{layers} layers: lent back, the plain stencil plane by its own proof");
+        assert_eq!(without.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED), "{layers} layers: no lend");
+    }
+    // More stencil layers than the bind's depth image has: not the plane of this bind.
+    let (t, proof) = attachment(&db(3, true, true, META, true));
+    let mut im = exported(t, proof, 22, true);
+    let facts_of = |im: &Store, layers: u32| SurfaceFacts { layers, ..im.facts(t.base).unwrap() };
+    let mut s = stencil_colour(proof, 1);
+    s.layers = 4;
+    im.surf_insert(t.stencil_base, s);
+    let held = SurfaceFacts { layers: 4, format: vk::Format::R8_UINT, sw_mode: t.stencil_sw_mode, ..facts_of(&im, 4) };
+    assert!(!im.holds_stencil_plane_here(&held, &t), "4 stencil layers, a one-layer depth bind");
+    assert!(im.holds_stencil_plane_here(&SurfaceFacts { layers: 1, ..held }, &t), "one layer: as before");
+    let three = TargetSpec { layers: 3, ..t };
+    assert!(im.holds_stencil_plane_here(&SurfaceFacts { layers: 3, ..held }, &three), "3 layers under a 3-layer bind");
+    assert!(!im.holds_stencil_plane_here(&SurfaceFacts { layers: 4, ..held }, &three), "4 layers under a 3-layer bind");
+}
+
+/// fixm6dimp3-04: the stencil plane HTILE tiles (TILE_STENCIL_DISABLE clear): its bytes are a plane of memory of their own (Mesa
+/// `ac_init_gfx9_ds_surface`: `db_stencil_base = va + stencil_offset`, its own SW_MODE, set whether the HTILE tiles it or not), so it is
+/// lent with the depth image: the lend passes the preflight where the earlier route refused by name, a writer over the plane's memory
+/// or a skipped writer, in any frame it is carried through, drops it, and a clean carry keeps it. Must change nothing: the same plane
+/// with no stencil lend refuses as before.
+#[test]
+fn fixm6dimp3_an_htile_tiled_stencil_plane_is_lent_with_its_depth_image() {
+    for layers in [1u32, 3] {
+        let (t1, p1) = attachment(&db_tiled(3, META));
+        assert!(t1.stencil_tiled && !p1.plane(DsPlane::Stencil).unwrap().is_plain(), "the plane is HTILE-tiled");
+        let (t, proof) = if layers == 1 { (t1, p1) } else { (TargetSpec { layers, ..t1 }, p1.resized(layers).expect("room for the layers")) };
+        let sbase = proof.plane(DsPlane::Stencil).unwrap().range();
+        let make = |lend_stencil: bool| {
+            let mut im = exported(t, proof, 22, true);
+            let s = stencil_colour(proof, layers);
+            im.surf_insert(sbase.base, s);
+            im.depth_bindings.stencil_of.insert(t.stencil_base, t.base);
+            if lend_stencil {
+                im.lend_stencil(t.base, sbase.base, sbase);
+            }
+            im
+        };
+        assert_eq!(make(false).preflight_imports(&t, proof), Err(DsPlane::Stencil.storage_error()), "{layers}: the earlier route, no stencil lend");
+        let im = make(true);
+        assert!(im.lend_stencil_matches(&t));
+        assert_eq!(im.preflight_imports(&t, proof), Ok(()), "{layers}: lent back with its stencil plane");
+        // A writer over the stencil plane's memory after the export, a skipped writer, another image at its base.
+        let end = sbase.base + sbase.len;
+        let mut wrote = make(true);
+        wrote.contents.ledger.homes.put(sbase.base, end, Home::Arena, 1 << 40);
+        assert_eq!(wrote.preflight_imports(&t, proof), Err(DsPlane::Stencil.storage_error()), "{layers}: a write over the stencil plane");
+        let mut skipped = make(true);
+        skipped.contents.ledger.homes.put(sbase.base, end, Home::Unknown(hole::READ_BEFORE_WRITE), 1 << 40);
+        assert_eq!(skipped.preflight_imports(&t, proof), Err(DsPlane::Stencil.storage_error()), "{layers}: a skipped writer");
+        let mut other = make(true);
+        other.active.surfaces.get_mut(&sbase.base).unwrap().image = vk::Image::from_raw(0x66);
+        assert!(!other.lend_stencil_matches(&t), "{layers}: another image at the stencil base");
+        // Carried frames: a clean frame keeps the lend and its baseline; a write in the frame that ended, a changed save block under the
+        // plane and a refused command's range over it drop the depth lend too (the stencil plane was part of what it proved).
+        let clean = || frame(PrevWrites::default(), &[], 1);
+        let mut carried = make(true);
+        for n in 1..=3 {
+            carried.carry_lends(&clean());
+            assert_eq!(carried.depth_bindings.lent.len(), 1, "{layers}: clean frame {n}");
+            assert!(carried.lend_stencil_matches(&t));
+        }
+        carried.contents.ledger.homes.put(sbase.base, sbase.base + 0x40, Home::Arena, 7);
+        assert!(!carried.lend_stencil_matches(&t), "{layers}: a write in the carried frame");
+        carried.carry_lends(&clean());
+        assert_eq!(carried.depth_bindings.lent.len(), 0, "{layers}: dropped at the next frame start");
+        let mut changed = make(true);
+        changed.carry_lends(&frame(PrevWrites::default(), &[sbase.base & !0xffff], 1));
+        assert_eq!(changed.depth_bindings.lent.len(), 0, "{layers}: a changed save block under the stencil plane");
+        let mut ranges = RangeSet::default();
+        ranges.add(sbase.base + 0x10, sbase.base + 0x20);
+        let mut refused = make(true);
+        refused.carry_lends(&frame(PrevWrites { ranges: Arc::new(ranges), ..PrevWrites::default() }, &[], 1));
+        assert_eq!(refused.depth_bindings.lent.len(), 0, "{layers}: a refused command's range over the stencil plane");
+        // The memory of the lend counts the stencil aspect of every layer; nothing for a lend without one.
+        assert_eq!(make(true).lent_bytes(), 64 * 64 * u64::from(layers) * 5);
+    }
+    // An untiled stencil plane never records a stencil lend and its 8-bit image is imported as before.
+    let (t, proof) = attachment(&db(3, true, true, META, true));
+    assert!(!t.stencil_tiled);
+    assert!(!exported(t, proof, 22, true).lend_stencil_matches(&t));
+}

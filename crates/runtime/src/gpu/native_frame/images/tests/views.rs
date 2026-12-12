@@ -119,6 +119,20 @@ struct Rig {
     _one: crate::mem::test_state::GroupGuard,
 }
 
+/// Bytes the read-back helpers returned since the rig took the device lock: what a test compared (RUN lines print it).
+static COMPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A device test that ran to its end says so: the device's name and the bytes it read back to compare (a test that skipped prints
+/// "skipped" and why; one that compared nothing fails here, so a run that did no work cannot pass).
+fn ran(what: &str, detail: &str) {
+    let c = gvk::ctx();
+    let props = unsafe { c.instance.get_physical_device_properties(c.pdev) };
+    let name = props.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let compared = COMPARED.swap(0, std::sync::atomic::Ordering::SeqCst);
+    assert!(compared > 0, "{what}: no byte was read back from the device");
+    eprintln!("DEVICE-RUN {what}: ran on device '{name}', compared {compared} bytes read back from device images ({detail})");
+}
+
 /// The device and a recorder, or why not.
 fn rig(what: &str) -> Option<Rig> {
     let one = crate::mem::test_state::DEVICE.lock();
@@ -133,6 +147,7 @@ fn rig(what: &str) -> Option<Rig> {
             return None;
         }
     };
+    COMPARED.store(0, std::sync::atomic::Ordering::SeqCst);
     Some(Rig { rec, arena: OneRun { base: ARENA, bytes: vec![0u8; ARENA_LEN], save_holes: Vec::new() }, _one: one })
 }
 
@@ -406,7 +421,9 @@ fn put_plane<D: ImageDiagnostics>(rig: &mut Rig, store: &mut NativeImages<D>, im
 }
 
 fn read_plane(rig: &mut Rig, image: vk::Image, image_aspect: vk::ImageAspectFlags, copy: vk::ImageAspectFlags, texel: u64) -> Vec<u8> {
-    rig.rec.read_image_regions(image, image_aspect, copy, &[(0, 0, 64, 64, 0)], 64 * 64 * texel).expect("read back")
+    let bytes = rig.rec.read_image_regions(image, image_aspect, copy, &[(0, 0, 64, 64, 0)], 64 * 64 * texel).expect("read back");
+    COMPARED.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::SeqCst);
+    bytes
 }
 
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
@@ -473,6 +490,7 @@ fn plane_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32
         let e = &store.active.surfaces[&B];
         assert_eq!((e.image, e.made, store.retirement.graveyard.len()), (colour_image, Made::Texture, 1));
         rig.flush(&mut store);
+        ran(what, "outbound copy and the named inbound range refusal");
         eprintln!("{what}: tested the outbound copy and the named inbound range refusal");
         return;
     }
@@ -483,6 +501,7 @@ fn plane_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32
     let got = read_plane(&mut rig, back.image, back.image_aspect, vk::ImageAspectFlags::DEPTH, texel);
     assert_eq!(first_difference(&got, &pat), None, "{what}: the depth plane holds the colour image's bytes: the round trip keeps the pattern");
     rig.flush(&mut store);
+    ran(what, "both copies verified");
     eprintln!("{what}: verified both copies");
 }
 
@@ -534,7 +553,9 @@ fn put_layers<D: ImageDiagnostics>(rig: &mut Rig, store: &mut NativeImages<D>, i
 fn read_layers(rig: &mut Rig, image: vk::Image, image_aspect: vk::ImageAspectFlags, copy: vk::ImageAspectFlags, layers: u32, texel: u64) -> Vec<u8> {
     let each = 64 * 64 * texel;
     let regions: Vec<(u32, u32, u32, u32, u64)> = (0..layers).map(|k| (0, k, 64, 64, u64::from(k) * each)).collect();
-    rig.rec.read_image_regions(image, image_aspect, copy, &regions, each * u64::from(layers)).expect("read back")
+    let bytes = rig.rec.read_image_regions(image, image_aspect, copy, &regions, each * u64::from(layers)).expect("read back");
+    COMPARED.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::SeqCst);
+    bytes
 }
 
 /// The T# of the plane (float code `code`, 64x64) as a 2D or 2D-array view of `layers` layers (RDNA2 ISA Table 45: TYPE 9 is 2D, 13 is
@@ -553,7 +574,7 @@ fn lent_words(base: u64, code: u32, layers: u32) -> [u32; 8] {
 /// with the colour bytes in its depth aspect, every layer: restore, then read back (Vulkan, "Depth/Stencil Aspect Copies", for the
 /// bytes through the buffer). The HTILE is guest memory the lend leaves as it was; the lent image costs `width x height x layers x
 /// texel` bytes until the take-back.
-fn lent_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32, texel: u64, layers: u32, stencil: bool) {
+fn lent_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32, texel: u64, layers: u32, stencil: bool, tiled: bool) {
     let Some(mut rig) = rig(what) else { return };
     let c = gvk::ctx();
     let need = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::SAMPLED_IMAGE;
@@ -563,23 +584,28 @@ fn lent_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32,
     }
     let mut store = NativeImages::new();
     if texel == 4 && !store.transfer_caps().depth_range_unrestricted {
-        eprintln!("{what} skipped: the device offers no unrestricted depth range (the named refusal image_refill_depth_range is the unit test's)");
-        return;
+        // The device's report lacks `VK_EXT_depth_range_unrestricted`, which only matters for float values outside [0, 1] (Vulkan spec,
+        // VK_EXT_depth_range_unrestricted: depth values outside the range are otherwise undefined). The test's patterns are all in
+        // [0, 1) (`layer_pattern`), so the test runs with the offer made up as present; the refusal without the offer is the unit
+        // test's (`fixm6dimp_the_device_depth_range_offer_keeps_its_refusal_for_a_lent_plane`). It is not skipped (fixm6dimp3-05).
+        store.refills.transfer_caps = Some(TransferCaps::of_device(true));
+        eprintln!("{what}: the device does not enable depth_range_unrestricted: the test supplies the offer, its values are all in [0, 1)");
     }
     let mut sink = Sink;
     let spec = TargetSpec {
         layers, slice_count: layers, compressed: true, stencil, stencil_base: if stencil { LENT_STENCIL } else { 0 },
-        stencil_sw_mode: if stencil { 24 } else { 0 }, ..depth_target(B, depth)
+        stencil_sw_mode: if stencil { 24 } else { 0 }, stencil_tiled: stencil && tiled, ..depth_target(B, depth)
     };
     let stride = crate::gpu::native_frame::images::depth_layout::htile_stride(&spec, true).expect("HTILE stride");
-    let meta = MetaBind { base: LENT_META, size: Ok(stride * u64::from(layers)), pipe_aligned: true, kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: true } };
+    let meta = MetaBind { base: LENT_META, size: Ok(stride * u64::from(layers)), pipe_aligned: true, kind: MetaKind::Htile { depth_bits: 0, stencil_clear: 0, tile_stencil_disabled: !tiled } };
     let sr = stencil.then(|| stencil_bytes(&spec, spec.stencil_sw_mode << 4, spec.stencil_base).expect("stencil bytes"));
     let surface = store.target(&mut rig.io(&mut sink), spec, Made::Depth, Some(meta), sr).unwrap_or_else(|e| panic!("{what}: HTILE depth target: {e}"));
     let first = layer_pattern(texel as usize, layers, 1);
     put_layers(&mut rig, &mut store, surface.image, surface.image_aspect, vk::ImageAspectFlags::DEPTH, layers, &first);
-    let stencil_first: Vec<u8> = (0..64 * 64u32).map(|i| (i % 251) as u8).collect();
+    // The stencil plane has one layer of its own per depth layer, each its own bytes.
+    let stencil_first: Vec<u8> = (0..layers).flat_map(|k| (0..64 * 64u32).map(move |i| ((i + 7 * k) % 251) as u8)).collect();
     if stencil {
-        put_layers(&mut rig, &mut store, surface.image, surface.image_aspect, vk::ImageAspectFlags::STENCIL, 1, &stencil_first);
+        put_layers(&mut rig, &mut store, surface.image, surface.image_aspect, vk::ImageAspectFlags::STENCIL, layers, &stencil_first);
     }
     assert_eq!(read_layers(&mut rig, surface.image, surface.image_aspect, vk::ImageAspectFlags::DEPTH, layers, texel), first, "{what}: the pattern is in the depth plane");
     // The swap: the plane goes to a colour image of the T#; the depth image is lent, not buried.
@@ -591,6 +617,12 @@ fn lent_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32,
     store.contents.ledger.record_levels(B, 0, 0, (0, layers));
     assert_eq!(store.depth_bindings.lent.len(), 1, "{what}: the HTILE-backed depth image is lent");
     assert_eq!(store.lent_bytes(), 64 * 64 * u64::from(layers) * (texel + u64::from(stencil)), "{what}: the lend's memory");
+    if stencil {
+        let sc = &store.active.surfaces[&LENT_STENCIL];
+        assert_eq!((sc.format, sc.layers, sc.made), (vk::Format::R8_UINT, layers, Made::Texture), "{what}: the stencil plane's 8-bit image has the depth image's layers");
+        let sc_image = sc.image;
+        assert_eq!(read_layers(&mut rig, sc_image, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR, layers, 1), stencil_first, "{what}: the 8-bit image holds every layer of the stencil plane");
+    }
     let e = &store.active.surfaces[&B];
     assert_eq!((e.made, e.format, e.layers), (Made::Texture, colour, layers), "{what}: the colour image of the T#");
     let colour_image = e.image;
@@ -607,30 +639,47 @@ fn lent_round_trip(what: &str, depth: vk::Format, colour: vk::Format, code: u32,
     assert_eq!(store.active.surfaces[&B].made, Made::Depth);
     assert_eq!(read_layers(&mut rig, back.image, back.image_aspect, vk::ImageAspectFlags::DEPTH, layers, texel), second, "{what}: restore then read back: the depth aspect holds the colour image's bytes in every layer");
     if stencil {
-        assert_eq!(read_layers(&mut rig, back.image, back.image_aspect, vk::ImageAspectFlags::STENCIL, 1, 1), stencil_first, "{what}: the stencil aspect kept its plane");
+        assert_eq!(read_layers(&mut rig, back.image, back.image_aspect, vk::ImageAspectFlags::STENCIL, layers, 1), stencil_first, "{what}: the stencil aspect kept its plane, every layer");
     }
     rig.flush(&mut store);
+    ran(what, "the lend and the take-back verified");
     eprintln!("{what}: verified the lend and the take-back");
 }
 
 #[test]
 fn a_lent_htile_depth_image_is_taken_back_with_the_colour_bytes_d32() {
-    lent_round_trip("a_lent_htile_depth_image_is_taken_back_with_the_colour_bytes_d32", vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT, 22, 4, 1, false);
+    lent_round_trip("a_lent_htile_depth_image_is_taken_back_with_the_colour_bytes_d32", vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT, 22, 4, 1, false, false);
 }
 
 #[test]
 fn a_lent_htile_depth_image_is_taken_back_in_every_layer() {
-    lent_round_trip("a_lent_htile_depth_image_is_taken_back_in_every_layer", vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT, 22, 4, 3, false);
+    lent_round_trip("a_lent_htile_depth_image_is_taken_back_in_every_layer", vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT, 22, 4, 3, false, false);
 }
 
 #[test]
 fn a_lent_htile_d32s8_image_is_taken_back_with_its_stencil_kept() {
-    lent_round_trip("a_lent_htile_d32s8_image_is_taken_back_with_its_stencil_kept", vk::Format::D32_SFLOAT_S8_UINT, vk::Format::R32_SFLOAT, 22, 4, 1, true);
+    lent_round_trip("a_lent_htile_d32s8_image_is_taken_back_with_its_stencil_kept", vk::Format::D32_SFLOAT_S8_UINT, vk::Format::R32_SFLOAT, 22, 4, 1, true, false);
 }
 
 #[test]
 fn a_lent_htile_d16_image_is_taken_back_with_the_colour_bytes() {
-    lent_round_trip("a_lent_htile_d16_image_is_taken_back_with_the_colour_bytes", vk::Format::D16_UNORM, vk::Format::R16_UNORM, 7, 2, 1, false);
+    lent_round_trip("a_lent_htile_d16_image_is_taken_back_with_the_colour_bytes", vk::Format::D16_UNORM, vk::Format::R16_UNORM, 7, 2, 1, false, false);
+}
+
+/// The stencil plane of an image of several layers: one 8-bit layer per depth layer, untiled or HTILE-tiled (`stencil_tiled`).
+#[test]
+fn a_lent_htile_d32s8_image_keeps_every_stencil_layer_untiled() {
+    lent_round_trip("a_lent_htile_d32s8_image_keeps_every_stencil_layer_untiled", vk::Format::D32_SFLOAT_S8_UINT, vk::Format::R32_SFLOAT, 22, 4, 3, true, false);
+}
+
+#[test]
+fn a_lent_htile_d32s8_image_keeps_its_htile_tiled_stencil_plane() {
+    lent_round_trip("a_lent_htile_d32s8_image_keeps_its_htile_tiled_stencil_plane", vk::Format::D32_SFLOAT_S8_UINT, vk::Format::R32_SFLOAT, 22, 4, 1, true, true);
+}
+
+#[test]
+fn a_lent_htile_d32s8_image_keeps_every_layer_of_its_tiled_stencil_plane() {
+    lent_round_trip("a_lent_htile_d32s8_image_keeps_every_layer_of_its_tiled_stencil_plane", vk::Format::D32_SFLOAT_S8_UINT, vk::Format::R32_SFLOAT, 22, 4, 3, true, true);
 }
 
 /// The pre-draw copy a draw takes of the depth plane it also writes (`pre_draw_copy`, `draw::own_plane`): the reader gets an image that is

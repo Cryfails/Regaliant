@@ -22,14 +22,23 @@
 //! layout must match the lent image's (`DepthLayout::check_rebind`: the whole `Htile`: base, stride, pipe alignment, stencil
 //! flag). Any other case leaves the lend unused, and the earlier route runs and refuses by its own name.
 //!
-//! Which planes are lent. The export (`depth_plane_to_colour`) takes a depth image of one level and one sample, any layer count,
-//! D16, D32 and D32S8 (the stencil plane, of one layer and not HTILE-tiled, goes to its own 8-bit colour image; the lent image
-//! keeps its stencil aspect and the bind copies the 8-bit bytes back into it). Of those, the HTILE-backed images are lent. A plain
-//! plane (no HTILE) is NOT lent, on purpose: it has no metadata the colour image cannot hold, so `PlaneLayout::colour_source`
-//! proves its storage again (`is_plain`) and the bind makes its image from the colour bytes as before: keeping a second image for
-//! it would cost memory for no result. Levels over one and sample counts over one stay the export's own refusals
-//! (`surface_alias_mismatch`, `image_msaa_copy`): Vulkan spec, `vkCmdCopyImageToBuffer`, VUID-vkCmdCopyImageToBuffer-srcImage-00188
-//! says the source image must have a sample count of `VK_SAMPLE_COUNT_1_BIT`, and the plane goes through a buffer.
+//! Which planes are lent. The export (`depth_plane_to_colour`) takes a depth image of one sample, any layer count, D16, D32 and D32S8
+//! (every level of the depth plane goes to the same level of the colour image, one copy region per level, `level_plane_regions`; the
+//! stencil plane, of one level, goes to its own 8-bit colour image with one layer per depth layer, and the lent image keeps its
+//! stencil aspect, every layer, which the bind copies the 8-bit bytes back into). Of those, the HTILE-backed images are lent. A plane
+//! HTILE tiles (`stencil_tiled`, TILE_STENCIL_DISABLE clear) is lent too (`StencilLend`): its bytes are a plane of memory of their own
+//! whether HTILE tiles it or not (Mesa `ac_init_gfx9_ds_surface`, used for GFX10 and GFX10.3: `db_stencil_base = va + stencil_offset`
+//! and the stencil `SW_MODE` are set apart from `htile_stencil_disabled`, which only adds the plane's state to the HTILE:
+//! `S_02803C_TILE_STENCIL_DISABLE`), so the same proof holds as for the depth plane (no writer of the HTILE or of the stencil plane's
+//! memory since the lend, in every frame it is carried), and the bind drops the 8-bit copy, no one having written it, keeping the lent
+//! image's own stencil aspect. A plain plane (no HTILE) is NOT lent, on purpose: it has no metadata the colour image cannot hold, so
+//! `PlaneLayout::colour_source` proves its storage again (`is_plain`) and the bind makes its image from the colour bytes as before:
+//! keeping a second image for it would cost memory for no result. Still named refusals: sample counts over one stay the export's own
+//! refusal (`image_msaa_copy`): Vulkan spec, `vkCmdCopyImageToBuffer`, VUID-vkCmdCopyImageToBuffer-srcImage-00188 says the source
+//! image must have a sample count of `VK_SAMPLE_COUNT_1_BIT`, and the plane goes through a buffer (the PC route is a sample-rate pass
+//! or, where `shaderStorageImageMultisample` is offered, a compute pass: not built); a depth image of several levels is exported but
+//! never lent or bound back (a depth bind names one level and an HTILE layout has one level, `Htile` check in `depth_layout.rs`), so
+//! the later bind of a one-level target over its colour image keeps the reshape rule's named refusal.
 //!
 //! Cost per frame. CPU: with no lend, one `is_empty` per depth bind, per frame start and per retire. With one: per bind a map
 //! lookup, a homes walk of the HTILE range and a layout compare; per frame start one homes walk, one range-set lookup and one
@@ -50,13 +59,29 @@ pub(in crate::gpu::native_frame::images) struct Lent {
     /// The newest write stamp over the HTILE range at the lend (or at the frame start that carried it: none), the baseline
     /// every later bind and carry compares against in the frame of the ledger it was read from.
     htile_stamp: Option<u64>,
+    /// The stencil plane HTILE tiles (TILE_STENCIL_DISABLE clear), whose 8-bit colour image holds a copy of the lent image's stencil
+    /// aspect: see [`StencilLend`].
+    stencil: Option<StencilLend>,
+}
+
+/// The 8-bit colour image of a lent depth image's HTILE-tiled stencil plane. The plane is a plane of memory of its own with its
+/// own base and swizzle mode whether HTILE tiles it or not (Mesa `ac_init_gfx9_ds_surface`, GFX10 and GFX10.3: `db_stencil_base =
+/// va + stencil_offset` and `SW_MODE = stencil_swizzle_mode` are set before and whatever `htile_stencil_disabled` is; the field only
+/// adds the plane's state to the HTILE, `S_02803C_TILE_STENCIL_DISABLE`), so it is lent like the depth plane: the lent image keeps
+/// the true stencil aspect, the colour image is a copy of it that no one has written, and the bind drops the copy.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame::images) struct StencilLend {
+    pub(in crate::gpu::native_frame::images) base: u64,
+    pub(in crate::gpu::native_frame::images) image: vk::Image,
+    range: GuestRange,
+    stamp: Option<u64>,
 }
 
 /// The lent depth images by base, and the ones a bind has taken back and not finished with.
 #[derive(Default)]
 pub(in crate::gpu::native_frame::images) struct Lends {
     lent: HashMap<u64, Lent>,
-    taken: HashMap<u64, (vk::Image, Option<u64>)>,
+    taken: HashMap<u64, (vk::Image, Option<u64>, Option<StencilLend>)>,
 }
 
 impl Lends {
@@ -90,7 +115,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let htile_stamp = self.contents.ledger.homes.newest_stamp(htile.base, htile.base.saturating_add(htile.len));
-        let lent = Lent { depth: old, colour, htile_stamp };
+        let lent = Lent { depth: old, colour, htile_stamp, stencil: None };
         self.depth_bindings.lent.taken.remove(&base);
         if let Some(previous) = self.depth_bindings.lent.lent.insert(base, lent) {
             self.bury(previous.depth);
@@ -105,7 +130,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let Some(l) = self.depth_bindings.lent.lent.get(&base) else { return false };
         let d = &l.depth;
-        if l.colour != colour.image || colour.layers != d.layers || colour.levels != 1 || colour.samples != 1 {
+        if l.colour != colour.image || colour.layers != d.layers || colour.levels != d.levels || colour.samples != 1 {
             return false;
         }
         if d.made != Made::Depth || (d.format, d.width, d.height, d.samples) != (t.format, t.width, t.height, t.samples)
@@ -128,11 +153,43 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         homes.newest_stamp(meta.base, end) == l.htile_stamp
     }
 
+    /// Whether the depth image `e` of a plane can be lent when its plane is exported: HTILE backs it (see `lend_depth`).
+    pub(in crate::gpu::native_frame::images) fn lendable(&self, e: &Entry) -> bool {
+        e.made == Made::Depth && e.sparse.is_none() && e.depth_layout.is_some_and(|d| d.htile_range().is_some())
+    }
+
+    /// The export gave the depth plane at `base` and its HTILE-tiled stencil plane at `sbase` (range `range`) to colour images and
+    /// lent the depth image: the stencil plane's colour image is recorded with the lend. Cost: one map lookup and one homes walk.
+    pub(in crate::gpu::native_frame::images) fn lend_stencil(&mut self, base: u64, sbase: u64, range: GuestRange) {
+        let Some(image) = self.active.surfaces.get(&sbase).map(|e| e.image) else { return };
+        let stamp = self.contents.ledger.homes.newest_stamp(range.base, range.base.saturating_add(range.len));
+        if let Some(l) = self.depth_bindings.lent.lent.get_mut(&base) {
+            l.stencil = Some(StencilLend { base: sbase, image, range, stamp });
+        }
+    }
+
+    /// Whether the depth bind `t` finds the lent image's HTILE-tiled stencil plane as the export left it: the colour image of the
+    /// plane is the image at its base, and no writer met its memory since (the write homes of the frame, as `lend_matches` reads the
+    /// HTILE's). Then the stencil aspect of the lent image is the plane's truth and the colour copy is dropped, not copied back.
+    /// Pure reads; one map lookup and one homes walk, only for a bind of a tiled stencil plane.
+    pub(in crate::gpu::native_frame::images) fn lend_stencil_matches(&self, t: &TargetSpec) -> bool {
+        if !t.stencil_tiled || self.depth_bindings.lent.lent.is_empty() {
+            return false;
+        }
+        let Some(s) = self.depth_bindings.lent.lent.get(&t.base).and_then(|l| l.stencil) else { return false };
+        if s.base != t.stencil_base || self.active.surfaces.get(&s.base).is_none_or(|e| e.image != s.image || e.compressed()) {
+            return false;
+        }
+        let end = s.range.base.saturating_add(s.range.len);
+        let homes = &self.contents.ledger.homes;
+        !homes.has_skipped_writer(s.range.base, end) && homes.newest_stamp(s.range.base, end) == s.stamp
+    }
+
     /// The bind takes the lent image at `base` back as the image of the store (the colour image `colour` was taken out for the
     /// import). Cost: one map remove and one index refresh.
     pub(in crate::gpu::native_frame::images) fn restore_lent(&mut self, base: u64) -> bool {
         let Some(l) = self.depth_bindings.lent.lent.remove(&base) else { return false };
-        self.depth_bindings.lent.taken.insert(base, (l.colour, l.htile_stamp));
+        self.depth_bindings.lent.taken.insert(base, (l.colour, l.htile_stamp, l.stencil));
         self.surf_insert(base, l.depth);
         self.link_overlaps(base);
         true
@@ -140,9 +197,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A bind that took the lent image back did not finish: the image is lent again (the colour image goes back into the store).
     pub(in crate::gpu::native_frame::images) fn relend(&mut self, base: u64) -> bool {
-        let Some((colour, htile_stamp)) = self.depth_bindings.lent.taken.remove(&base) else { return false };
+        let Some((colour, htile_stamp, stencil)) = self.depth_bindings.lent.taken.remove(&base) else { return false };
         let Some(depth) = self.surf_remove(&base) else { return false };
-        self.depth_bindings.lent.lent.insert(base, Lent { depth, colour, htile_stamp });
+        self.depth_bindings.lent.lent.insert(base, Lent { depth, colour, htile_stamp, stencil });
         true
     }
 
@@ -181,10 +238,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 || ledger::meets_block(&f.changed, meta.base, meta.len)
                 || homes.has_skipped_writer(meta.base, end)
                 || homes.newest_stamp(meta.base, end) != l.htile_stamp
+                || l.stencil.is_some_and(|s| {
+                    let send = s.range.base.saturating_add(s.range.len);
+                    f.prev.ranges.overlaps(s.range.base, send)
+                        || ledger::meets_block(&f.changed, s.range.base, s.range.len)
+                        || homes.has_skipped_writer(s.range.base, send)
+                        || homes.newest_stamp(s.range.base, send) != s.stamp
+                })
         }).map(|(b, _)| *b).collect();
         self.drop_lends(&dead);
         for l in self.depth_bindings.lent.lent.values_mut() {
             l.htile_stamp = None;
+            if let Some(s) = &mut l.stencil {
+                s.stamp = None;
+            }
         }
     }
 
@@ -205,7 +272,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let d = &l.depth;
             let texel = |a| format_table::aspect_bytes(d.format, a).map_or(0, u64::from);
             let per = texel(vk::ImageAspectFlags::DEPTH) + if d.aspect.contains(vk::ImageAspectFlags::STENCIL) { texel(vk::ImageAspectFlags::STENCIL) } else { 0 };
-            u64::from(d.width) * u64::from(d.height) * u64::from(d.layers) * per
+            (0..d.levels).map(|k| u64::from((d.width >> k).max(1)) * u64::from((d.height >> k).max(1))).sum::<u64>() * u64::from(d.layers) * per
         }).sum()
     }
 

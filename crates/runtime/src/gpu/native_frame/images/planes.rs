@@ -24,6 +24,23 @@ impl ImportDecision {
 }
 
 
+/// The copy regions of a plane through a buffer: one per level (`vkCmdCopyImageToBuffer` and `vkCmdCopyBufferToImage` take one
+/// `imageSubresource.mipLevel` a region, Vulkan spec, VkBufferImageCopy), each holding `layers` layers of `max(width >> level, 1) x
+/// max(height >> level, 1)` texels one after the other (VkBufferImageCopy: with `bufferRowLength` and `bufferImageHeight` zero the
+/// texels are tightly packed, a layer after a layer). A level starts at a buffer offset that is a multiple of 4 (VkBufferImageCopy
+/// valid usage: `bufferOffset` of a depth or stencil format image is a multiple of 4). Returns (level, buffer offset, extent) and
+/// the buffer's bytes. One level gives the one region at offset 0 the copy always had. Pure; no cost beyond a short vector.
+pub(in crate::gpu::native_frame::images) fn level_plane_regions(width: u32, height: u32, levels: u32, layers: u32, texel: u64) -> (Vec<(u32, u64, vk::Extent3D)>, u64) {
+    let mut at = 0u64;
+    let spans = (0..levels).map(|level| {
+        let extent = vk::Extent3D { width: (width >> level).max(1), height: (height >> level).max(1), depth: 1 };
+        let offset = at;
+        at = (at + u64::from(extent.width) * u64::from(extent.height) * u64::from(layers) * texel).next_multiple_of(4);
+        (level, offset, extent)
+    }).collect();
+    (spans, at)
+}
+
 fn grow_copy_regions(aspect: vk::ImageAspectFlags, levels: u32, layers: u32, width: u32, height: u32) -> Vec<vk::ImageCopy> {
     // vkCmdCopyImage (00142, 00143, 12201): each mask "must specify aspects present" and depth/stencil masks
     // "must match". Growth preserves the format, so one region can copy both aspects. The single-bit rule
@@ -141,6 +158,22 @@ pub(in crate::gpu::native_frame::images) fn replaces_stencil_read(e: &SurfaceFac
 /// hands its bytes to the stencil aspect of the depth image (`NativeImages::import_plane`).
 pub(in crate::gpu::native_frame::images) fn holds_stencil_plane(e: &SurfaceFacts, t: &TargetSpec) -> bool {
     e.made == Made::Texture && !e.volume && e.samples == t.samples && e.format == vk::Format::R8_UINT && (e.width, e.height, e.levels, e.layers) == (t.width, t.height, 1, 1) && e.sw_mode == t.stencil_sw_mode
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// [`holds_stencil_plane`] for an image of more layers than one: the export makes the stencil plane's image with the depth
+    /// image's layers (`depth_plane_to_colour`), one stencil layer per depth layer, so an 8-bit image of the target's size and
+    /// stencil swizzle mode with up to as many layers as the depth image the bind makes (the target's, or the depth plane's colour
+    /// image's when that has more: `target_import_layout`) is the plane. One field read for the layer count and the shape of the
+    /// earlier function; the depth plane's facts only for an image of more than one layer.
+    pub(in crate::gpu::native_frame::images) fn holds_stencil_plane_here(&self, e: &SurfaceFacts, t: &TargetSpec) -> bool {
+        if holds_stencil_plane(e, t) {
+            return true;
+        }
+        let depth_layers = self.facts(t.base).filter(|f| holds_depth_plane(f, t)).map_or(t.layers, |f| t.layers.max(f.layers));
+        e.layers > 1 && e.layers <= depth_layers
+            && holds_stencil_plane(&SurfaceFacts { layers: 1, ..*e }, t)
+    }
 }
 
 /// Whether a T# at a depth image's stencil base reads that image's stencil plane: a plain 8-bit unsigned 2D texture of
@@ -340,7 +373,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let matches = match which {
             DsPlane::Depth => holds_depth_plane(&f, t),
-            DsPlane::Stencil => holds_stencil_plane(&f, t),
+            DsPlane::Stencil => self.holds_stencil_plane_here(&f, t),
         };
         if !matches {
             if which == DsPlane::Stencil {
@@ -378,7 +411,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         // The depth image this plane was exported from is still lent, and its HTILE and layout are what this bind names: the plane
         // goes back into that image (`depth_lend.rs`), so no storage is proved again.
-        let lent = which == DsPlane::Depth && self.lend_matches(t, proof, base, e);
+        // The stencil plane HTILE tiles is lent with the depth image (`StencilLend`): the depth image's own stencil aspect is the plane.
+        let lent = match which {
+            DsPlane::Depth => self.lend_matches(t, proof, base, e),
+            DsPlane::Stencil => t.stencil_tiled && self.active.surfaces.get(&t.base).is_some_and(|c| self.lend_matches(t, proof, t.base, c)) && self.lend_stencil_matches(t),
+        };
         if lent {
             return rdna::decide!(P, evaluation, "image.depth.import.written_plane_lent_back", ImportDecision::pass("written_plane_lent_back"));
         }
@@ -442,6 +479,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     ) -> Result<(), &'static str> {
         let mut rest = planes;
         while let Some((base, plane, old)) = rest.pop() {
+            if plane == PlaneOf::StencilKept {
+                // The lent depth image keeps its own stencil aspect: the colour copy of the plane is dropped, nothing is copied.
+                self.bury(old);
+                continue;
+            }
             let written = self.wrote(base, &old);
             if !written {
                 self.bury(old);
@@ -489,10 +531,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// `VK_IMAGE_ASPECT_STENCIL_BIT` is 8-bit unsigned integer), copied the same way. The depth image goes to the graveyard,
     /// its flags and the ledger's rows of its writers carry to the colour images (the stencil plane's refused rows too); a
     /// later depth bind over these images takes the bytes back (`import_planes`, the same copies the other way, the depth
-    /// image's stencil aspect from the 8-bit image). Not taken, and named `surface_alias_mismatch`: a stencil plane that HTILE
-    /// carries (`stencil_tiled`: its bytes are not a plane of memory of their own), one the image does not know the memory of,
-    /// a stencil plane of an image with more than one layer, more than one level or a base level over the T#'s, a T# with DCC,
-    /// a volume or cube. Layers: an image with fewer layers than the T# names is made larger first (`grow`, the caller).
+    /// image's stencil aspect from the 8-bit image). Levels: every level goes over, one copy region per level
+    /// (`level_plane_regions`). Layers: the stencil plane's 8-bit image has the depth image's layers. A stencil plane that HTILE
+    /// carries (`stencil_tiled`) is taken only with a depth image that is lent (`depth_lend.rs`, `StencilLend`: its bytes are a
+    /// plane of memory of their own, Mesa `ac_init_gfx9_ds_surface`). Not taken, and named `surface_alias_mismatch`: a tiled stencil
+    /// plane of an image that cannot be lent, one the image does not know the memory of, a stencil plane of an image of more than
+    /// one level, a T# of another level count than the image, a base level over the T#'s, a T# with DCC, a volume or cube. Layers: an image with fewer layers than the T# names is made larger first (`grow`, the caller).
     /// Cost: once per swap, one device-local buffer of the plane's bytes per plane (8 MiB for 1920x1080 D32, 2 MiB for its
     /// stencil) and two transfer commands each, no CPU read and no upload (the colour images are cleared, not made from the
     /// save: the copy overwrites every texel); a frame that does not store into a depth plane pays nothing.
@@ -512,10 +556,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let base = s.t.base;
         let Some(e) = self.active.surfaces.get(&base) else { return Err(name::SURFACE_ALIAS) };
         let Some(texel) = depth_aspect_texel(e.format) else { return Err(name::SURFACE_ALIAS) };
+        // Levels: every level of the depth image goes to the same level of the colour image (one copy region per level, `export_plane`),
+        // so the T# must name them all from the base (Vulkan spec, VkBufferImageCopy: one `imageSubresource.mipLevel` a region).
         if e.made != Made::Depth
             || e.volume
-            || e.levels != 1
-            || s.levels != 1
+            || e.levels != s.levels
             || s.base_level != 0
             || e.layers < s.layers
             || s.dcc
@@ -526,9 +571,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::SURFACE_ALIAS);
         }
         // The stencil plane of a depth-and-stencil image: its memory, when it is a plane of its own that another image does not hold.
+        // Layers: the 8-bit image of the plane has the depth image's layers (the stencil plane's slices follow the depth plane's, one
+        // stencil layer per depth layer: `DepthLayout::for_target`, one `PlaneLayout` of `layers` slices each). A stencil plane HTILE
+        // tiles (`stencil_tiled`, TILE_STENCIL_DISABLE clear) is still a plane of memory of its own (`depth_lend.rs`), and goes only
+        // with a depth image that is lent (the bind must find the stencil aspect again).
         let stencil_at: Option<u64> = if e.aspect.contains(vk::ImageAspectFlags::STENCIL) {
             match e.stencil {
-                Some((sbase, _)) if sbase != base && !e.stencil_tiled && e.layers == 1 && !self.active.surfaces.contains_key(&sbase) && self.contents.parked.get(&sbase).is_none_or(Vec::is_empty) => Some(sbase),
+                Some((sbase, _)) if sbase != base && (!e.stencil_tiled || self.lendable(e)) && e.levels == 1 && !self.active.surfaces.contains_key(&sbase) && self.contents.parked.get(&sbase).is_none_or(Vec::is_empty) => Some(sbase),
                 _ => return Err(name::SURFACE_ALIAS),
             }
         } else {
@@ -545,9 +594,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // below. Cost: one range lookup per swap of an HTILE-backed plane; a plain plane pays nothing.
         self.check_htile_store(base, e)?;
         if stencil_at.is_some() {
-            e.checked_plane(DsPlane::Stencil, e.image, (0, 1), (0, 1))?;
+            e.checked_plane(DsPlane::Stencil, e.image, (0, 1), (0, e.layers))?;
         }
-        let (layers, extent, stencil_sw) = (e.layers, (e.width, e.height), e.stencil_sw_mode);
+        let (layers, extent, stencil_sw, e_levels) = (e.layers, (e.width, e.height), e.stencil_sw_mode, e.levels);
         let Some(old_entry) = self.take_surface(base) else { return Err(name::SURFACE_ALIAS) };
         // The colour images are made by a clear, not from the save (`dcc_clear`): the copies overwrite every texel, so nothing of
         // the save is read, nothing is uploaded and no hole is named for the creation.
@@ -564,7 +613,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             why
         };
         if let Some(sbase) = stencil_at {
-            let desc = SurfaceDesc { sw_mode: stencil_sw, format: 1, width: extent.0, height: extent.1, levels: 1, slices: 1, linear_pitch: None };
+            let desc = SurfaceDesc { sw_mode: stencil_sw, format: 1, width: extent.0, height: extent.1, levels: 1, slices: layers, linear_pitch: None };
             let layout = NativeLayout::for_game(&desc);
             let plan = Plan {
                 base: sbase,
@@ -572,7 +621,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 width: extent.0,
                 height: extent.1,
                 levels: 1,
-                layers: 1,
+                layers,
                 sw_mode: stencil_sw,
                 cube: false,
                 volume: false,
@@ -591,7 +640,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 samples: 1,
                 locations: false,
             };
-            let kept = self.keep_rows(sbase, 1);
+            let kept = self.keep_rows(sbase, layers);
             if let Err(why) = self.create_reshaped(io, plan, None) {
                 return Err(fail(self, old_entry, &made, why));
             }
@@ -603,7 +652,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             format: s.format,
             width: s.t.width,
             height: s.t.height,
-            levels: 1,
+            levels: e_levels,
             layers,
             sw_mode: s.t.sw_mode,
             cube: false,
@@ -666,7 +715,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 new.touched = self.contents.frame_no;
             }
         }
+        let stencil_lend = stencil_at.filter(|_| old_entry.stencil_tiled).and_then(|sb| old_entry.depth_layout.and_then(|d| d.stencil).map(|p| (sb, p.range())));
         self.lend_depth(base, old_entry);
+        if let Some((sbase, range)) = stencil_lend {
+            self.lend_stencil(base, sbase, range);
+        }
         self.contents.grown += 1;
         self.fill_line(format!(
             "plane export of {base:#x}: depth plane {}x{} x{} copied through a buffer to a colour image{}",
@@ -692,8 +745,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let texel = u64::from(texel);
         let (new_image, new_aspect) = (new.image, new.aspect);
-        let layers_n = if aspect == vk::ImageAspectFlags::STENCIL { 1 } else { old.layers };
-        let bytes = old.width as u64 * old.height as u64 * layers_n as u64 * texel;
+        if new.levels != old.levels || new.layers != old.layers {
+            return Err(name::SURFACE_ALIAS);
+        }
+        // One region per level; every layer of the plane, the stencil plane's too (one stencil layer per depth layer).
+        let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);
         let c = ctx();
         let buffer = self.scratch_for(io, bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
@@ -701,16 +757,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         })?;
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
         io.rec.image_use(new_image, new_aspect, Use::TransferDst);
-        let extent = vk::Extent3D { width: old.width, height: old.height, depth: 1 };
-        let layers = |aspect_mask| vk::ImageSubresourceLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: layers_n };
-        let out = vk::BufferImageCopy::default().image_subresource(layers(aspect)).image_extent(extent);
-        let back = vk::BufferImageCopy::default().image_subresource(layers(vk::ImageAspectFlags::COLOR)).image_extent(extent);
+        let regions = |aspect_mask| -> Vec<vk::BufferImageCopy> { spans.iter().map(|&(level, offset, extent)| vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask, mip_level: level, base_array_layer: 0, layer_count: old.layers })
+            .image_extent(extent)).collect() };
+        let (out, back) = (regions(aspect), regions(vk::ImageAspectFlags::COLOR));
         let cmd = io.rec.cmd();
         let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         unsafe {
-            c.device.cmd_copy_image_to_buffer(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &[out]);
+            c.device.cmd_copy_image_to_buffer(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &out);
             c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
-            c.device.cmd_copy_buffer_to_image(cmd, buffer, new_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[back]);
+            c.device.cmd_copy_buffer_to_image(cmd, buffer, new_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &back);
         }
         Ok(())
     }
@@ -719,6 +776,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let aspect = match plane {
             PlaneOf::Depth => vk::ImageAspectFlags::DEPTH,
             PlaneOf::Stencil => vk::ImageAspectFlags::STENCIL,
+            PlaneOf::StencilKept => return Err(name::SURFACE_ALIAS),
         };
         let texel = format_table::aspect_bytes(t.format, aspect).ok_or(name::SURFACE_ALIAS)?;
         if format_table::aspect_bytes(old.format, vk::ImageAspectFlags::COLOR) != Some(texel) {
@@ -726,14 +784,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let texel = u64::from(texel);
         let Some(new) = self.active.surfaces.get(&t.base) else { return Err(name::IMAGE_CREATE) };
-        if !new.aspect.contains(aspect) || old.levels != 1 {
+        if !new.aspect.contains(aspect) || old.levels != new.levels || old.layers > new.layers {
             return Err(name::SURFACE_ALIAS);
         }
         if old.samples > 1 || new.samples > 1 {
             return Err(name::IMAGE_MSAA_COPY);
         }
         let (new_image, new_aspect) = (new.image, new.aspect);
-        let bytes = old.width as u64 * old.height as u64 * old.layers as u64 * texel;
+        let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);
         let c = ctx();
         let buffer = self.scratch_for(io, bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
@@ -741,16 +799,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         })?;
         io.rec.image_use(old.image, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
         io.rec.image_use(new_image, new_aspect, Use::TransferDst);
-        let extent = vk::Extent3D { width: old.width, height: old.height, depth: 1 };
-        let layers = |aspect_mask| vk::ImageSubresourceLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: old.layers };
-        let out = vk::BufferImageCopy::default().image_subresource(layers(vk::ImageAspectFlags::COLOR)).image_extent(extent);
-        let back = vk::BufferImageCopy::default().image_subresource(layers(aspect)).image_extent(extent);
+        let regions = |aspect_mask| -> Vec<vk::BufferImageCopy> { spans.iter().map(|&(level, offset, extent)| vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .image_subresource(vk::ImageSubresourceLayers { aspect_mask, mip_level: level, base_array_layer: 0, layer_count: old.layers })
+            .image_extent(extent)).collect() };
+        let (out, back) = (regions(vk::ImageAspectFlags::COLOR), regions(aspect));
         let cmd = io.rec.cmd();
         let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         unsafe {
-            c.device.cmd_copy_image_to_buffer(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &[out]);
+            c.device.cmd_copy_image_to_buffer(cmd, old.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &out);
             c.device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
-            c.device.cmd_copy_buffer_to_image(cmd, buffer, new_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[back]);
+            c.device.cmd_copy_buffer_to_image(cmd, buffer, new_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &back);
         }
         self.fill_line(format!("plane import {aspect:?} of {:#x}: {:?} {}x{} x{} copied through a buffer ({} KiB)", t.base, old.format, old.width, old.height, old.layers, bytes >> 10));
         Ok(())

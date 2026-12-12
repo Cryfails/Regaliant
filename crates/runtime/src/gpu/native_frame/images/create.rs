@@ -1562,7 +1562,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         msaa_fills = fills;
                         (names, uploaded, device_value)
                     }),
-                    None => self.fill(io, image, p, aspect, depth, stencil, mask, route.is_dense(), start_hole, depth_priority, saved_depth, caps, &mut uploaded_cells),
+                    None => {
+                        // The fill of a new image is one map-work scope (`Recorder::side_scope_begin`): a PRT depth or stencil upload that the queue's
+                        // family cannot record goes to a graphics side batch, closed with the scope (`submit::side`).
+                        io.rec.side_scope_begin();
+                        let filled = self.fill(io, image, p, aspect, depth, stencil, mask, route.is_dense(), start_hole, depth_priority, saved_depth, caps, &mut uploaded_cells);
+                        let closed = io.rec.side_scope_end();
+                        match (filled, closed) {
+                            (Ok(f), Ok(())) => Ok(f),
+                            (Err(why), _) | (Ok(_), Err(why)) => Err(why),
+                        }
+                    }
                 }
             }
         };
@@ -1784,7 +1794,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // prove the same queue capability for its new PRT upload.
         let check_prt_queue = depth && (mask.is_some() || dense_prt);
         let prt_queue = if check_prt_queue {
-            sparse::dense::check_map_copy_queue(aspect, io.rec.graphics_queue())
+            sparse::dense::check_map_copy_queue(aspect, io.rec.graphics_for(aspect))
         } else {
             Ok(())
         };

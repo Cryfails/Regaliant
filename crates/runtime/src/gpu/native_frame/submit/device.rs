@@ -8,10 +8,10 @@
 //! family's queue when the device has one, else to the main VkQueue. Several game queues share a VkQueue; their
 //! timelines stay separate. A VkQueue's lock is taken only around vkQueueSubmit2.
 
-use super::family::{self, FALLBACK_NAME};
+use super::family::{self, FALLBACK_NAME, SIDE_ON_MAIN_NAME, SideQueue};
 use super::binds::{BindBatch, ChunkRef};
 use crate::gpu::native_frame::hostlife::vk_lost;
-use super::{Backend, BackendError, CmdId, MAX_QUEUES, RING, SubmitItem, name};
+use super::{Backend, BackendError, CmdId, MAX_QUEUES, RING, Side, SubmitItem, name};
 use crate::gpu::vk::{Ctx, try_ctx};
 use ash::vk::{self, Handle};
 use parking_lot::Mutex;
@@ -51,6 +51,12 @@ pub struct VkBackend {
     ctx: &'static Ctx,
     sems: [vk::Semaphore; MAX_QUEUES],
     pools: Vec<Vec<Mutex<Pool>>>,
+    /// The graphics side batches (`side`), per slot that has them (`family::side_family`): a timeline semaphore and a ring of pools of the main
+    /// family. A null semaphore and an empty ring: the slot has none.
+    side_sems: [vk::Semaphore; MAX_QUEUES],
+    side_pools: Vec<Vec<Mutex<Pool>>>,
+    /// Which VkQueue of the main family submits the side batches (`family::side_queue`).
+    side_queue: SideQueue,
     /// The bind timeline: every `vkQueueBindSparse` batch signals its value, every batch queued after it waits it (`Spine::queue_bind`).
     bind_sem: vk::Semaphore,
     /// The sparse page pool's device-memory chunks by chunk number (`alloc_chunk`); they live as long as the process.
@@ -79,6 +85,9 @@ impl VkBackend {
         };
         let mut sems = [vk::Semaphore::null(); MAX_QUEUES];
         let mut pools: Vec<Vec<Mutex<Pool>>> = Vec::new();
+        let mut side_sems = [vk::Semaphore::null(); MAX_QUEUES];
+        let mut side_pools: Vec<Vec<Mutex<Pool>>> = Vec::new();
+        let compute_family = ctx.compute.as_ref().map(|c| c.family);
         for (slot, s) in sems.iter_mut().enumerate() {
             let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             *s = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tci), None).map_err(vk_lost("vkCreateSemaphore")) }.map_err(|e| setup(e, "timeline semaphore"))?;
@@ -89,6 +98,21 @@ impl VkBackend {
                 ring.push(Mutex::new(Pool { pool, bufs: Vec::new(), next: 0 }));
             }
             pools.push(ring);
+            // The slot's graphics side batches (`side`): only a slot whose family lacks GRAPHICS, on a device whose main family has it.
+            let mut side_ring = Vec::new();
+            if let Some(sf) = family::side_family(&ctx.queue_family_properties, slot, ctx.queue_family, compute_family) {
+                let mut stci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+                side_sems[slot] = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut stci), None).map_err(vk_lost("vkCreateSemaphore")) }.map_err(|e| setup(e, "side timeline semaphore"))?;
+                for _ in 0..RING {
+                    let pool = unsafe { ctx.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(sf), None).map_err(vk_lost("vkCreateCommandPool")) }.map_err(|e| setup(e, "side command pool"))?;
+                    side_ring.push(Mutex::new(Pool { pool, bufs: Vec::new(), next: 0 }));
+                }
+            }
+            side_pools.push(side_ring);
+        }
+        let side_queue = family::side_queue(ctx.present_queue.is_some());
+        if side_pools.iter().any(|r| !r.is_empty()) {
+            crate::info!("native_frame submit: graphics side batches for depth and stencil map work of the compute queues, on {}", if side_queue == SideQueue::Second { "the main family's second queue" } else { SIDE_ON_MAIN_NAME });
         }
         let mut btci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let bind_sem = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut btci), None).map_err(vk_lost("vkCreateSemaphore")) }.map_err(|e| setup(e, "bind timeline semaphore"))?;
@@ -97,7 +121,7 @@ impl VkBackend {
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut tl);
         unsafe { ctx.instance.get_physical_device_properties2(ctx.pdev, &mut p2) };
         let max_timeline_diff = tl.max_timeline_semaphore_value_difference;
-        Ok(VkBackend { ctx, sems, pools, bind_sem, chunks: Mutex::new(HashMap::new()), max_timeline_diff })
+        Ok(VkBackend { ctx, sems, pools, side_sems, side_pools, side_queue, bind_sem, chunks: Mutex::new(HashMap::new()), max_timeline_diff })
     }
 
     fn on_compute(ctx: &Ctx, slot: usize) -> bool {
@@ -164,7 +188,7 @@ impl Backend for VkBackend {
         // Each batch signals its own value (an empty batch is a signal-only submission).
         let sigs: Vec<[vk::SemaphoreSubmitInfo; 1]> =
             items.iter().map(|it| [vk::SemaphoreSubmitInfo::default().semaphore(self.sems[slot]).value(it.value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)]).collect();
-        let waits: Vec<Vec<vk::SemaphoreSubmitInfo>> = if items.iter().any(|it| it.bind_wait.is_some() || it.waits.iter().any(|&v| v != 0)) {
+        let waits: Vec<Vec<vk::SemaphoreSubmitInfo>> = if items.iter().any(|it| it.bind_wait.is_some() || it.side_wait.is_some() || it.waits.iter().any(|&v| v != 0)) {
             items.iter().map(|it| {
                 let mut w: Vec<vk::SemaphoreSubmitInfo> = it.waits.iter().enumerate().filter(|&(_, &value)| value != 0).map(|(w, &value)| {
                     vk::SemaphoreSubmitInfo::default().semaphore(self.sems[w]).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -172,6 +196,10 @@ impl Backend for VkBackend {
                 // The sparse bind's own timeline: this batch runs after the bind (vkQueueBindSparse is ordered with queue work by semaphores only).
                 if let Some(v) = it.bind_wait {
                     w.push(vk::SemaphoreSubmitInfo::default().semaphore(self.bind_sem).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+                }
+                // The graphics side batch this batch follows (`side`): the batch runs after it.
+                if let Some(v) = it.side_wait {
+                    w.push(vk::SemaphoreSubmitInfo::default().semaphore(self.side_sems[slot]).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
                 }
                 w
             }).collect()
@@ -190,6 +218,70 @@ impl Backend for VkBackend {
             unsafe { self.ctx.device.queue_submit2(*q, &infos, vk::Fence::null()) }
         };
         r.map_err(|e| map(e, "vkQueueSubmit2"))
+    }
+
+    fn side_offered(&self, slot: usize) -> bool {
+        self.side_pools.get(slot).is_some_and(|r| !r.is_empty())
+    }
+
+    fn side_reset_pool(&self, slot: usize, pool: usize) -> Result<(), BackendError> {
+        let mut p = self.side_pools[slot][pool].lock();
+        unsafe { self.ctx.device.reset_command_pool(p.pool, vk::CommandPoolResetFlags::empty()) }.map_err(|e| map(e, "vkResetCommandPool"))?;
+        p.next = 0;
+        Ok(())
+    }
+
+    fn side_begin_cmd(&self, slot: usize, pool: usize) -> Result<CmdId, BackendError> {
+        let mut p = self.side_pools[slot][pool].lock();
+        if p.next >= p.bufs.len() {
+            let info = vk::CommandBufferAllocateInfo::default().command_pool(p.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+            let cb = unsafe { self.ctx.device.allocate_command_buffers(&info) }.map_err(|e| map(e, "vkAllocateCommandBuffers"))?[0];
+            p.bufs.push(cb);
+        }
+        let cb = p.bufs[p.next];
+        p.next += 1;
+        unsafe { self.ctx.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }.map_err(|e| map(e, "vkBeginCommandBuffer"))?;
+        Ok(cb.as_raw())
+    }
+
+    fn side_submit(&self, slot: usize, side: &Side) -> Result<(), BackendError> {
+        let cb = vk::CommandBuffer::from_raw(side.cmd);
+        // The side batch's writes reach the host with the slot's own batches (`submit`): the same end barrier, when the engine runs with it.
+        if let Some(end) = end_barrier(host_barrier_on()) {
+            let barrier = end.to_vk();
+            let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+            unsafe { self.ctx.device.cmd_pipeline_barrier2(cb, &info) };
+        }
+        unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map(e, "vkEndCommandBuffer"))?;
+        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+        // After the slot's batch `after`, the other queues' values the side batch's uses need, and the sparse bind.
+        let mut waits: Vec<vk::SemaphoreSubmitInfo> = Vec::new();
+        if side.after != 0 {
+            waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.sems[slot]).value(side.after).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
+        for (w, &value) in side.waits.iter().enumerate().filter(|&(_, &v)| v != 0) {
+            waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.sems[w]).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
+        if let Some(v) = side.bind_wait {
+            waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.bind_sem).value(v).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
+        let sigs = [vk::SemaphoreSubmitInfo::default().semaphore(self.side_sems[slot]).value(side.value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let info = [vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&waits).signal_semaphore_infos(&sigs)];
+        let r = match (self.side_queue, self.ctx.present_queue.as_ref()) {
+            (SideQueue::Second, Some(pq)) => {
+                let q = pq.lock();
+                unsafe { self.ctx.device.queue_submit2(*q, &info, vk::Fence::null()) }
+            }
+            _ => {
+                let q = self.ctx.queue.lock();
+                unsafe { self.ctx.device.queue_submit2(*q, &info, vk::Fence::null()) }
+            }
+        };
+        r.map_err(|e| map(e, "vkQueueSubmit2"))
+    }
+
+    fn side_value(&self, slot: usize) -> Result<u64, BackendError> {
+        unsafe { self.ctx.device.get_semaphore_counter_value(self.side_sems[slot]) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (side)"))
     }
 
     fn value(&self, slot: usize) -> Result<u64, BackendError> {
@@ -241,7 +333,12 @@ impl Backend for VkBackend {
         let image_infos: Vec<vk::SparseImageMemoryBindInfo> = block_images.iter().zip(&blocks).map(|(&i, b)| vk::SparseImageMemoryBindInfo::default().image(i).binds(b)).collect();
         let opaque_infos: Vec<vk::SparseImageOpaqueMemoryBindInfo> = opaque_images.iter().zip(&opaques).map(|(&i, b)| vk::SparseImageOpaqueMemoryBindInfo::default().image(i).binds(b)).collect();
         // The bind waits the newest submitted value of every game queue (the work recorded before it) and signals its own timeline.
-        let (wait_sems, wait_vals): (Vec<vk::Semaphore>, Vec<u64>) = batch.waits.iter().enumerate().filter(|&(_, &v)| v != 0).map(|(w, &v)| (self.sems[w], v)).unzip();
+        let (mut wait_sems, mut wait_vals): (Vec<vk::Semaphore>, Vec<u64>) = batch.waits.iter().enumerate().filter(|&(_, &v)| v != 0).map(|(w, &v)| (self.sems[w], v)).unzip();
+        // The graphics side batches (`side`) submitted before the bind was queued are queue work too: the bind waits them.
+        for (w, &v) in batch.side_waits.iter().enumerate().filter(|&(_, &v)| v != 0) {
+            wait_sems.push(self.side_sems[w]);
+            wait_vals.push(v);
+        }
         let signal = [self.bind_sem];
         let signal_vals = [batch.value];
         // `VkTimelineSemaphoreSubmitInfo` rules before the call (`bindcheck::check_timeline`): one counter read per semaphore of the batch, per batch.

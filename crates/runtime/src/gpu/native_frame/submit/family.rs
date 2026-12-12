@@ -33,6 +33,32 @@ pub fn graphics_for_slot(families: &[ash::vk::QueueFamilyProperties], slot: usiz
     families.get(family_for(slot, main, compute) as usize).is_some_and(|family| family.queue_flags.contains(ash::vk::QueueFlags::GRAPHICS))
 }
 
+/// The name of the fallback in the log: the graphics side batches share the main family's only queue.
+pub const SIDE_ON_MAIN_NAME: &str = "graphics_side_on_main_queue";
+
+/// The family of the graphics SIDE batches of `slot` (`side`): `Some(main)` when the slot's own family has no GRAPHICS capability and the main family has it,
+/// else None (the slot's own family records depth and stencil copies itself, or the device offers no graphics family to move them to).
+///
+/// Source: Vulkan, VUID-vkCmdCopyBufferToImage-commandBuffer-07739: without GRAPHICS on the command pool's family (and without the
+/// maintenance10 feature) the `aspectMask` of a copy into an image "must not be VK_IMAGE_ASPECT_DEPTH_BIT or VK_IMAGE_ASPECT_STENCIL_BIT". A family
+/// with GRAPHICS is always allowed. Only the device report enters (`queue_family_properties`, G372): no card, vendor or driver.
+pub fn side_family(families: &[ash::vk::QueueFamilyProperties], slot: usize, main: u32, compute: Option<u32>) -> Option<u32> {
+    let has = |f: u32| families.get(f as usize).is_some_and(|p| p.queue_flags.contains(ash::vk::QueueFlags::GRAPHICS));
+    (!has(family_for(slot, main, compute)) && has(main)).then_some(main)
+}
+
+/// Which VkQueue of the main family records the side batches: the second queue when the family offers two or more (the first is slot 0's, and
+/// a side batch must not wait behind slot 0's stream), else the first (named fallback `SIDE_ON_MAIN_NAME`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideQueue {
+    Second,
+    Main,
+}
+
+pub fn side_queue(second_queue_offered: bool) -> SideQueue {
+    if second_queue_offered { SideQueue::Second } else { SideQueue::Main }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +96,39 @@ mod tests {
             assert_eq!(family_for(slot, 0, Some(0)), 0, "slot {slot}");
             assert_eq!(family_for(slot, 4, Some(4)), 4, "slot {slot}");
         }
+    }
+
+    fn fam(flags: ash::vk::QueueFlags) -> ash::vk::QueueFamilyProperties {
+        ash::vk::QueueFamilyProperties { queue_flags: flags, queue_count: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn side_family_from_made_up_reports() {
+        use ash::vk::QueueFlags as F;
+        // A report in the shape of a desktop card: [graphics+compute+transfer, transfer only, compute+transfer].
+        let a = [fam(F::GRAPHICS | F::COMPUTE | F::TRANSFER), fam(F::TRANSFER), fam(F::COMPUTE | F::TRANSFER)];
+        assert_eq!(side_family(&a, 0, 0, Some(2)), None, "slot 0 is on the main family, which records depth itself");
+        for slot in 1..MAX_QUEUES {
+            assert_eq!(side_family(&a, slot, 0, Some(2)), Some(0), "slot {slot}");
+        }
+        // No compute family: every slot is on the main family.
+        for slot in 0..MAX_QUEUES {
+            assert_eq!(side_family(&a, slot, 0, None), None, "slot {slot}");
+        }
+        // A compute family with GRAPHICS needs no side.
+        let c = [fam(F::GRAPHICS | F::COMPUTE), fam(F::GRAPHICS | F::COMPUTE | F::TRANSFER)];
+        assert_eq!(side_family(&c, 3, 0, Some(1)), None);
+        // A main family without GRAPHICS offers nowhere to send the work.
+        let d = [fam(F::COMPUTE | F::TRANSFER), fam(F::COMPUTE)];
+        assert_eq!(side_family(&d, 3, 0, Some(1)), None);
+        // A family index the report does not hold.
+        assert_eq!(side_family(&a, 3, 0, Some(9)), Some(0));
+        assert_eq!(side_family(&[], 3, 0, Some(2)), None);
+    }
+
+    #[test]
+    fn side_queue_by_queue_count() {
+        assert_eq!(side_queue(false), SideQueue::Main);
+        assert_eq!(side_queue(true), SideQueue::Second);
     }
 }

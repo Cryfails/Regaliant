@@ -374,8 +374,9 @@ fn decide_map_copy_queue<P: rdna::seal::EvaluationPolicy>(
     // VUID-vkCmdCopyBufferToImage-commandBuffer-07739: on a non-graphics
     // family without maintenance10, the mask "must not be
     // VK_IMAGE_ASPECT_DEPTH_BIT or VK_IMAGE_ASPECT_STENCIL_BIT".
-    // The native recorder offers no ordered handoff of this upload to a
-    // graphics command buffer in the middle of the consuming batch.
+    // `graphics_queue` is what the recorder answers for this aspect (`Recorder::graphics_for`): a live compute queue offers a graphics side batch
+    // (`submit::side`, ordered between its batches by timeline semaphores) inside a map-work scope; where it offers none (replay fakes, a device with no
+    // graphics family to send it to) this is the named refusal.
     if !graphics_queue && aspects.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
         return rdna::decide!(P, evaluation, "image.map.copy_queue.requires_graphics",
             Err(name::IMAGE_MAP_DEPTH_STENCIL_COPY_QUEUE));
@@ -678,7 +679,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             let zero_plan = zero_plan(layout, &d.mips, &zero);
             if !zero_plan.regions.is_empty() || !regions.is_empty() {
-                let graphics = io.rec.graphics_queue();
+                let graphics = io.rec.graphics_for(aspect);
                 let queue = w::with_image_evaluation(&self.contents.ledger.diagnostics, DENSE_QUEUE_ROW,
                     DENSE_QUEUE_ROW.prerequisite, |evaluation| take_map_copy_queue(evaluation, aspect, graphics),
                     || check_map_copy_queue(aspect, graphics));

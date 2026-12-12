@@ -596,6 +596,15 @@ pub trait Recorder {
     }
     /// Replay records on the main graphics/compute family. Live uses the recording slot's family.
     fn graphics_queue(&self) -> bool { true }
+    /// Whether a copy of `aspect` into an image can be recorded now. Replay and every graphics queue: yes (`graphics_queue`). A live compute queue:
+    /// yes for a colour aspect; for DEPTH or STENCIL (VUID-vkCmdCopyBufferToImage-commandBuffer-07739: the pool's family needs GRAPHICS) only inside a
+    /// map-work scope (`side_scope_begin`) on a device that offers graphics side batches (`submit::side`): the call opens one, and every command up
+    /// to `side_scope_end` is recorded into it, ordered between the queue's batches by timeline semaphores.
+    fn graphics_for(&mut self, _aspect: vk::ImageAspectFlags) -> bool { self.graphics_queue() }
+    /// A map-work scope begins (`apply_map_work`, the fill of a new image): depth or stencil copies may use a graphics side batch until it ends.
+    fn side_scope_begin(&mut self) {}
+    /// The outermost map-work scope ends: an open graphics side batch is closed and queued. Err: it could not be (named).
+    fn side_scope_end(&mut self) -> Result<(), &'static str> { Ok(()) }
     /// Take the command buffer at an out-of-rendering boundary and invalidate
     /// any graphics state cached by the next caller of `recording`.
     fn graphics_utility_cmd(&mut self) -> vk::CommandBuffer { self.cmd() }

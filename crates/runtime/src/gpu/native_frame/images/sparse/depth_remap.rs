@@ -993,7 +993,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         });
         let record = (|| {
             if !upload.transfers.is_empty() {
-                let result = super::dense::check_map_copy_queue(e.aspect, io.rec.graphics_queue()).and_then(|()| {
+                let result = super::dense::check_map_copy_queue(e.aspect, io.rec.graphics_for(e.aspect)).and_then(|()| {
                     self.upload_single_sample_remap(io, e.image, e.aspect, &upload.staged, &upload.transfers, SINGLE_BATCH)
                 });
                 if let Err(why) = result {
@@ -1117,7 +1117,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                 return Err(SOURCE_UNPROVEN);
             }
         }
-        super::dense::check_map_copy_queue(e.aspect, io.rec.graphics_queue())?;
+        super::dense::check_map_copy_queue(e.aspect, io.rec.graphics_for(e.aspect))?;
         let pattern = pattern(e, io.rec, region)?;
         // A 2x2 pattern is anchored at absolute framebuffer coordinates.
         if pattern.is_some_and(|p| p.1 && (region.rect.offset.x | region.rect.offset.y) & 1 != 0) {
@@ -1226,7 +1226,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         }
         let (image, aspects) = (e.image, e.aspect);
         if !copies.is_empty() {
-            super::dense::check_map_copy_queue(aspects, io.rec.graphics_queue())?;
+            super::dense::check_map_copy_queue(aspects, io.rec.graphics_for(aspects))?;
         }
         self.apply_incoming(io, base, image, aspects, upload)?;
         self.copy_preserved_rectangles(io, image, aspects, &copies)?;
@@ -1485,7 +1485,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
     fn apply_incoming(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, aspects: vk::ImageAspectFlags, upload: Incoming) -> Result<(), &'static str> {
         use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         if !upload.transfers.is_empty() {
-            let graphics = io.rec.graphics_queue();
+            let graphics = io.rec.graphics_for(aspects);
             let queue = w::with_image_evaluation(&self.contents.ledger.diagnostics, MAP_QUEUE, MAP_QUEUE.prerequisite,
                 |evaluation| take_map_queue(evaluation, aspects, graphics),
                 || take_map_queue(&mut Evaluation::<SealOff>::off(), aspects, graphics));

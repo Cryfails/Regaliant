@@ -88,6 +88,13 @@ fn timed(steps: usize, body: impl FnOnce(vk::CommandBuffer, &dyn Fn(vk::CommandB
 const REPS: usize = 9;
 fn timed_best(steps: usize, body: impl Fn(vk::CommandBuffer, &dyn Fn(vk::CommandBuffer, u32))) -> Vec<f64> {
     let runs: Vec<Vec<f64>> = (0..REPS).map(|_| timed(steps, &body)).collect();
+    // The median of the same runs, step by step, is printed beside the fastest (the line of the result that follows gives the fastest).
+    let median: Vec<String> = (0..steps).map(|i| {
+        let mut v: Vec<f64> = runs.iter().map(|r| r[i]).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        format!("{:.0}", v[v.len() / 2])
+    }).collect();
+    eprintln!("devalias4m (median of {REPS}): per step, us: {}", median.join(", "));
     (0..steps).map(|i| runs.iter().map(|r| r[i]).fold(f64::MAX, f64::min)).collect()
 }
 

@@ -9,8 +9,8 @@
 //!   `vkCmdCopyImage` between its colour aspect and the depth aspect of the image (VK_KHR_maintenance8, "bit-wise copy operations"; "the sample count of
 //!   srcImage and dstImage must match"). One scratch serves the layers of one call, retired with the frame's other scratch (`DepthMoves::retire_uint`).
 //!
-//! - `Route::StencilCopy(way)` (fixm6alias5m): the same, with an `R8_UINT` scratch and the stencil aspect of the image (`msaa_store_stencil_layers`,
-//!   `msaa_load_stencil_layers`; the stencil plane's own guest layout, `PlaneLayout::msaa_layout`).
+//! - `Route::StencilCopy(way)` (fixm6alias5m): the same, with an `R8_UINT` scratch and the stencil aspect of the image (`msaa_store_stencil_layers`; the stencil plane's own guest layout, `PlaneLayout::msaa_layout`).
+//!   Only the refill direction is wired: the engine proves no newest bytes for the stencil plane's memory when a reader asks for them (`guestsync::auxiliary_meeting`: `image_guest_depth_unserved`, the same for one sample), so the write back of the stencil aspect has no caller; `plane_load` serves the depth plane's.
 //!
 //! Bytes are moved, never converted. Cost per (layer, sample): one dispatch (or one draw) of the plane; a depth plane adds one copy of the layer and one scratch
 //! image per call.
@@ -296,17 +296,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // The stencil plane has its own entry: `route_for` never gives it.
             Route::StencilCopy(_) => Err(name::IMAGE_MSAA_DEPTH),
         }
-    }
-
-    /// Reads the stencil plane's samples of `items` (the plane's own guest layout, `PlaneLayout::msaa_layout`) out of the stencil aspect of the multisampled
-    /// depth-stencil image at `base` into the guest layers, through an `R8_UINT` scratch (`Route::StencilCopy`). The caller declared the guest ranges written. Cost per layer: one
-    /// copy and one dispatch per sample (or one fetch pass); one scratch image per call.
-    pub(in crate::gpu::native_frame::images) fn msaa_load_stencil_layers(&mut self, io: &mut Io<'_>, base: u64, items: &[LoadItem]) -> Result<(), &'static str> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let (way, ms, image, aspect) = self.stencil_move_of(base)?;
-        self.plane_load(io, image, aspect, vk::ImageAspectFlags::STENCIL, Geo::of(&ms), way, items)
     }
 
     /// The write back of a depth or stencil plane (`plane`: the aspect copied out): per layer the aspect copied into the scratch's colour aspect, then the

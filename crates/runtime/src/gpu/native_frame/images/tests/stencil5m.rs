@@ -125,7 +125,7 @@ fn a_write_over_the_whole_stencil_plane_is_owed_to_the_stencil_aspect() {
         let rec = s.refills.refill.record(p).unwrap();
         assert!(rec.cells().is_empty() && !rec.all(), "no depth cell is owed");
         assert_eq!(rec.alias().iter().map(|a| (a.0, a.1, a.2)).collect::<Vec<_>>(), vec![(layers(0, 2).0, layers(0, 2).1, w)]);
-        assert!(s.stencil_owed(p) && s.refill_owed(&[RefillUse::Target { base: p, layers: (0, LAYERS) }]));
+        assert!(s.stencil_owed(p) && s.refill_owed(&[RefillUse::Target { base: p, level: 0, layers: (0, LAYERS) }]));
         assert!(s.active.surfaces[&p].alias_holes.is_empty(), "no cell is marked unproven");
         done(s);
     }

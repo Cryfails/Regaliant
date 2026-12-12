@@ -434,6 +434,8 @@ pub(super) fn scan_jobs(r: &IndexRewrite, place: &ScanPlace, second: bool) -> Ve
                 index_elems: r.delta,
                 count_src: rec.map_or(0, |x| x.count_word),
                 count_dst: 0,
+                tail_dst: 0,
+                partial: 0,
                 limits: [r.reset.unwrap_or(0), r.elems, 0],
                 local: [1; 3],
             };

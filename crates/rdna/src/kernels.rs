@@ -5321,6 +5321,10 @@ fn args_body(
     let index_elems = k.ld_at(job, 4 * u64::from(ARGS_INDEX_ELEMS))?;
     let f_count = k.mask(flags, ARGS_COUNT_WORD)?;
     let has_count = k.ne(f_count, zero)?;
+    // A scanning job (`ARGS_FORM_SCAN`) reads the count word as the record copy does but never writes the destination count word: the copy job of the same
+    // draw wrote it, and the scan job's destination word is 0 (a store there would be a device fault).
+    let f_scan_flags = k.mask(flags, ARGS_SCAN_COUNT | ARGS_SCAN_WRITE)?;
+    let is_scan = k.ne(f_scan_flags, zero)?;
     k.put32(an_v, count)?;
     k.if_(has_count, |k| {
         let (cl, ch) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_SRC) + 4)?);
@@ -5331,9 +5335,12 @@ fn args_body(
             k.b.select(k.u32t, None, less, word, count)
         })?;
         k.put32(an_v, n)?;
-        let (dl, dh) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST) + 4)?);
-        let da = k.join(dl, dh)?;
-        k.st(da, n)
+        let writes = k.b.logical_not(k.bool_, None, is_scan)?;
+        k.if_(writes, |k| {
+            let (dl, dh) = (k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST))?, k.ld_at(job, 4 * u64::from(ARGS_COUNT_DST) + 4)?);
+            let da = k.join(dl, dh)?;
+            k.st(da, n)
+        })
     })?;
     let f_zv = k.mask(flags, ARGS_ZERO_VERTEX)?;
     let zero_vertex = k.ne(f_zv, zero)?;

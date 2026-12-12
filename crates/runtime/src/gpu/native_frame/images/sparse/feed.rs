@@ -1066,6 +1066,12 @@ pub(crate) mod tests {
     #[test]
     fn wifimg_fiximgk_feed_domains() {
         use crate::seal_audit::{AuditMode, Proofs, catalogues, verify};
+        // The census fixture reads the device context, which another test used to start: with a narrow filter this one ran alone and panicked
+        // "Vulkan not initialized". It starts the context itself and is skipped on a machine with no Vulkan device (as `fixrsparse2_strict_keeps...`).
+        if let Err(e) = crate::gpu::vk::init() {
+            eprintln!("wifimg_fiximgk_feed_domains skipped: no Vulkan device ({e})");
+            return;
+        }
         let catalogue = catalogues::Catalogue::in_tree(catalogues::runtime_path(), "wifimg").unwrap();
         let keys = [CENSUS_EMPTY_ROW, CENSUS_DEDUP_ROW, CENSUS_PRIMARY_ROW, CENSUS_SECONDARY_ROW];
         let rows: Vec<_> = catalogue.catalogue_rows().unwrap().into_iter()

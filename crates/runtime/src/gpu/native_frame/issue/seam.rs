@@ -601,6 +601,15 @@ pub trait Recorder {
     /// map-work scope (`side_scope_begin`) on a device that offers graphics side batches (`submit::side`): the call opens one, and every command up
     /// to `side_scope_end` is recorded into it, ordered between the queue's batches by timeline semaphores.
     fn graphics_for(&mut self, _aspect: vk::ImageAspectFlags) -> bool { self.graphics_queue() }
+    /// Whether graphics-only work (a depth or stencil clear, a multisample depth or stencil copy, a render pass: Vulkan, the pool "must support
+    /// VK_QUEUE_GRAPHICS_BIT operations", VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool, VUID-vkCmdBeginRendering-commandBuffer-cmdpool,
+    /// VUID-vkCmdCopyImage-commandBuffer-12449) can be recorded: now, or in a scope the caller opens (`graphics_scoped`). Replay and every graphics
+    /// queue: yes (`graphics_queue`). A live compute queue: yes only where the device offers graphics side batches (`submit::side`). It opens nothing.
+    fn graphics_work_offered(&self) -> bool { self.graphics_queue() }
+    /// Makes graphics-only work recordable: on a live compute queue inside a scope (`side_scope_begin`) with side batches offered it opens one
+    /// (once per scope, `graphics_for`'s side batch), and every command up to `side_scope_end` is recorded into it. False: it cannot be (the
+    /// caller names its own refusal; a failure of the queue is in `failed`). A graphics queue and a replay recorder: `graphics_queue`, nothing opens.
+    fn graphics_work(&mut self) -> bool { self.graphics_queue() }
     /// A map-work scope begins (`apply_map_work`, the fill of a new image): depth or stencil copies may use a graphics side batch until it ends.
     fn side_scope_begin(&mut self) {}
     /// The outermost map-work scope ends: an open graphics side batch is closed and queued. Err: it could not be (named).
@@ -675,6 +684,19 @@ pub trait Recorder {
     /// Nothing was recorded then, and a consumer refuses by this name. A replay's recorder never fails that way.
     fn failed(&self) -> Option<&'static str> {
         None
+    }
+}
+
+/// Runs `work` inside a scope in which graphics-only work of a compute queue may use a graphics side batch (`Recorder::graphics_work`, opened by
+/// the first command that needs it, closed with the scope). Nested scopes join the outermost one's batch. The work's refusal wins; else the
+/// close's. Cost: two trait calls on a graphics queue or a replay; on a compute queue that records graphics-only work, one batch split.
+pub fn graphics_scoped<T>(rec: &mut dyn Recorder, work: impl FnOnce(&mut dyn Recorder) -> Result<T, &'static str>) -> Result<T, &'static str> {
+    rec.side_scope_begin();
+    let done = work(&mut *rec);
+    let closed = rec.side_scope_end();
+    match (done, closed) {
+        (Ok(v), Ok(())) => Ok(v),
+        (Err(why), _) | (Ok(_), Err(why)) => Err(why),
     }
 }
 

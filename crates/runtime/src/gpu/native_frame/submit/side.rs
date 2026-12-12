@@ -7,6 +7,14 @@
 //! way is the same two-queue handoff every engine uses for a transfer only another family can do: record it in a command buffer of that family and
 //! order it with semaphores, no ownership transfer (the engine's images are CONCURRENT over the families in use: `imagelife`).
 //!
+//! The second pass (piece fixlive8b) sends the other graphics-only work of a compute queue the same way (`Recorder::graphics_work`, one scope each,
+//! `issue::seam::graphics_scoped`): a depth or stencil clear (VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the pool "must support
+//! VK_QUEUE_GRAPHICS_BIT operations": the HTILE clear, the stencil plane clear, the hole pattern clear, the depth stand-in clear: `image_depth_clear_queue`
+//! and the stencil clear names), a copy of a multisample depth or stencil image (VUID-vkCmdCopyImage-commandBuffer-12449: the grown image copy, the plane
+//! copy, and the plane render pass, VUID-vkCmdBeginRendering-commandBuffer-cmdpool: `image_msaa_copy_unserved`), and the depth restore's clears and draws
+//! (VUID-vkCmdClearAttachments-commandBuffer-cmdpool, VUID-vkCmdBeginRendering-commandBuffer-cmdpool: `image_depth_restore_graphics_queue`). Each asks
+//! `graphics_work_offered` (the old refusal where the device offers none) and opens the batch right before it records.
+//!
 //! Order (all edges point to earlier work, so the spine's deadlock rule holds):
 //!
 //! ```text

@@ -1015,14 +1015,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.regrow_with(io, base, 1, false, true)
     }
 
+    /// `regrow_inner` with the copy of a multisample depth image as one scope of graphics-only work: on a live compute queue it is recorded in a
+    /// graphics side batch (`submit::side`) that closes here. Any other regrow opens no scope.
     fn regrow_with(&mut self, io: &mut Io<'_>, base: u64, layers: u32, locations: bool, volume_target: bool) -> Result<(), &'static str> {
+        let scoped = self.active.surfaces.get(&base).is_some_and(|e| e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH));
+        if !scoped {
+            return self.regrow_inner(io, base, layers, locations, volume_target);
+        }
+        io.rec.side_scope_begin();
+        let grown = self.regrow_inner(io, base, layers, locations, volume_target);
+        let closed = io.rec.side_scope_end();
+        grown.and(closed)
+    }
+
+    fn regrow_inner(&mut self, io: &mut Io<'_>, base: u64, layers: u32, locations: bool, volume_target: bool) -> Result<(), &'static str> {
         if self.active.surfaces.get(&base).is_some_and(|e| e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))) {
             return Err(name::SURFACE_ALIAS);
         }
         let multisampled_depth = self.active.surfaces.get(&base).is_some_and(|e| e.samples > 1 && e.aspect.contains(vk::ImageAspectFlags::DEPTH));
         // VUID-vkCmdCopyImage-commandBuffer-12449: a depth/stencil copy on a queue without
         // graphics support requires both images to have VK_SAMPLE_COUNT_1_BIT.
-        if multisampled_depth && !io.rec.graphics_queue() {
+        // A live compute queue on a device that offers graphics side batches records it in one (below, `graphics_work`); the refusal stays where
+        // the device offers none.
+        if multisampled_depth && !io.rec.graphics_work_offered() {
             return Err(name::IMAGE_MSAA_COPY);
         }
         // (Another live queue's call may hold the old image: the copy below is recorded through `image_use`, which makes this queue wait on
@@ -1089,6 +1104,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Some(new) = self.active.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
         let image = new.image;
         let copied = issue::barrier::Subresources { mip: 0, levels: old.levels, layer: 0, layers: old.layers };
+        // The multisample depth copy is graphics-only work: the side batch (if the queue needs one) opens before the images are used, and closes below.
+        let graphics = !multisampled_depth || io.rec.graphics_work();
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
         if multisampled_depth {
             io.rec.image_initialize(image, new.aspect, issue::barrier::Initialize { range: copied, aspects: old.aspect });
@@ -1097,7 +1114,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let regions = if old.volume { volume_copy_regions(old.aspect, old.levels, old.width, old.height, old.depth) } else { grow_copy_regions(old.aspect, old.levels, old.layers, old.width, old.height) };
         let cmd = io.rec.cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MSAA_COPY)) {
+        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null() || !graphics).then_some(name::IMAGE_MSAA_COPY)) {
             if let Some(failed) = self.surf_insert(base, old) {
                 self.bury(failed);
             }
@@ -1398,7 +1415,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
                 let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
                 let range = layers_range(full_range(aspect, e.levels, e.layers), slices);
-                if !io.rec.graphics_queue() {
+                // VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the pool "must support VK_QUEUE_GRAPHICS_BIT operations". A live compute
+                // queue on a device that offers graphics side batches records it in one (`record_depth_clear`, `submit::side`).
+                if !io.rec.graphics_work_offered() {
                     let why = name::IMAGE_DEPTH_CLEAR_QUEUE;
                     io.holes.hole(Hole::new(why, t.base));
                     self.fill_line(format!("{head} not cleared ({why})"));
@@ -1463,8 +1482,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         // VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the command pool
-        // "must support VK_QUEUE_GRAPHICS_BIT operations" at every sample count.
-        if !io.rec.graphics_queue() {
+        // "must support VK_QUEUE_GRAPHICS_BIT operations" at every sample count. A live compute queue on a device that offers graphics side batches
+        // records the clear in one (`record_depth_clear`, `submit::side`); the refusal stays where the device offers none.
+        if !io.rec.graphics_work_offered() {
             e.stencil_absorbed = false;
             e.stencil_hole = true;
             e.created_holes = true;
@@ -1504,7 +1524,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.after_meta_clear(base, Some((0, 0)));
     }
 
+    /// `record_depth_clear_in` as one scope of graphics-only work (`Recorder::graphics_work`): on a live compute queue the clear (and the
+    /// image's use before it) is recorded in a graphics side batch that closes here. False: nothing was recorded (a failure of the queue is
+    /// in `failed`). Cost on a graphics queue: two trait calls; on a compute queue, one batch split per clear.
     fn record_depth_clear(io: &mut Io<'_>, e: &Entry, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) -> bool {
+        io.rec.side_scope_begin();
+        let recorded = io.rec.graphics_work() && Self::record_depth_clear_in(io, e, range, value);
+        let closed = io.rec.side_scope_end();
+        recorded && closed.is_ok()
+    }
+
+    fn record_depth_clear_in(io: &mut Io<'_>, e: &Entry, range: vk::ImageSubresourceRange, value: vk::ClearDepthStencilValue) -> bool {
         use issue::barrier::{Initialize, Subresources};
         let init = Initialize { range: Subresources::of(range), aspects: range.aspect_mask };
         if e.samples > 1 {

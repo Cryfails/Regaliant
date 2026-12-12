@@ -1444,8 +1444,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// Make each aspect independently. Missing bytes in one aspect never
-    /// overwrite the independently restored aspect or the grown image's prefix.
+    /// overwrite the independently restored aspect or the grown image's prefix. The whole restore is one scope of graphics-only work: on a live
+    /// compute queue its clears and draws share one graphics side batch (`submit::side`), opened by the first, closed here. (A close that fails
+    /// is in the recorder's `failed`, which every later command of the queue reports.)
     pub(in crate::gpu::native_frame::images) fn restore_saved_depth(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
+        io.rec.side_scope_begin();
+        self.restore_saved_depth_in(io, p, e);
+        let _ = io.rec.side_scope_end();
+    }
+
+    fn restore_saved_depth_in(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
         let single = with_depth_evaluation(&self.contents.ledger.diagnostics, SEAL_ROUTE, e.samples,
             take_restore_route, take_restore_route);
         if single {
@@ -2031,7 +2039,10 @@ fn sample_offset(v: &mut w::Visits, bytes: &[u8], job: Samples, samples: u32) ->
 
 #[inline(always)]
 fn decide_graphics_queue<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, rec: &dyn Recorder) -> Result<(), &'static str> {
-    if rec.graphics_queue() {
+    // Offered on a graphics queue, and on a live compute queue whose device offers graphics side batches (`submit::side`): the restore is then
+    // recorded inside a `graphics_scoped` scope, in a side batch (VUID-vkCmdBeginRendering-commandBuffer-cmdpool and
+    // VUID-vkCmdClearAttachments-commandBuffer-cmdpool: the pool "must support VK_QUEUE_GRAPHICS_BIT operations").
+    if rec.graphics_work_offered() {
         return rdna::decide!(P, evaluation, "image.depth.restore.graphics.offered", Ok(()));
     }
     rdna::decide!(P, evaluation, "image.depth.restore.graphics.unavailable", Err(GRAPHICS_QUEUE))
@@ -2175,16 +2186,16 @@ fn clear_value(format: vk::Format, plane: DsPlane, value: u32) -> Result<vk::Cle
 pub(in crate::gpu::native_frame::images) fn record_clear_regions(
     rec: &mut dyn Recorder, e: &mut Entry, base: u64, jobs: &[ClearRegion], pattern: Option<Held>,
 ) -> Result<(), &'static str> {
-    take_clear_regions(&mut Evaluation::<SealOff>::off(), rec, e, base, jobs, pattern)
+    crate::gpu::native_frame::issue::seam::graphics_scoped(rec, |rec| take_clear_regions(&mut Evaluation::<SealOff>::off(), rec, e, base, jobs, pattern))
 }
 
 pub(in crate::gpu::native_frame::images) fn record_clear_regions_with<D: ImageDiagnostics>(diag: &D,
     row: rdna::seal::RowKey<'static>, rec: &mut dyn Recorder, e: &mut Entry, base: u64,
     jobs: &[ClearRegion], pattern: Option<Held>,
 ) -> Result<(), &'static str> {
-    with_depth_evaluation(diag, row, (rec, e, base, jobs, pattern),
+    crate::gpu::native_frame::issue::seam::graphics_scoped(rec, |rec| with_depth_evaluation(diag, row, (rec, e, base, jobs, pattern),
         |eval, (rec, e, base, jobs, pattern)| take_clear_regions(eval, rec, e, base, jobs, pattern),
-        |eval, (rec, e, base, jobs, pattern)| take_clear_regions(eval, rec, e, base, jobs, pattern))
+        |eval, (rec, e, base, jobs, pattern)| take_clear_regions(eval, rec, e, base, jobs, pattern)))
 }
 
 #[inline(always)]
@@ -2199,7 +2210,7 @@ fn decide_clear_regions<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
     rec: &mut dyn Recorder, e: &mut Entry, base: u64, jobs: &[ClearRegion], pattern: Option<Held>,
 ) -> Result<(), &'static str> {
     if jobs.is_empty() { return Ok(()) }
-    if !rec.graphics_queue() {
+    if !rec.graphics_work_offered() {
         return rdna::decide!(P, evaluation, "image.depth.restore.clear.queue", Err(GRAPHICS_QUEUE));
     }
     let mut planned = Vec::with_capacity(jobs.len());
@@ -2225,9 +2236,11 @@ fn decide_clear_regions<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
     }
     let d = &ctx().device;
     for (region, value, view) in planned {
+        // The side batch (if the queue needs one) opens before the image is used: nothing of this region was recorded before it.
+        let graphics = rec.graphics_work();
         rec.image_use(e.image, e.aspect, Use::Depth { write: true });
         let cmd = rec.graphics_utility_cmd();
-        if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(GRAPHICS_QUEUE)) {
+        if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null() || !graphics).then_some(GRAPHICS_QUEUE)) {
             return rdna::decide!(P, evaluation, "image.depth.restore.clear.command", Err(why));
         }
         order_depth_attachments(cmd);
@@ -2295,9 +2308,9 @@ fn record_with_depth_seal<D: ImageDiagnostics>(diag: &D, row: rdna::seal::RowKey
     rec: &mut dyn Recorder, e: &Entry, cache: &Pipelines, pattern: Held, addr: u64, jobs: &[Draws],
     scratch: Option<&UintScratch>,
 ) -> Result<(), &'static str> {
-    with_depth_evaluation(diag, row, (rec, e, cache, pattern, addr, jobs, scratch),
+    crate::gpu::native_frame::issue::seam::graphics_scoped(rec, |rec| with_depth_evaluation(diag, row, (rec, e, cache, pattern, addr, jobs, scratch),
         |eval, (rec, e, cache, pattern, addr, jobs, scratch)| take_record(eval, rec, e, cache, pattern, addr, jobs, scratch),
-        |eval, (rec, e, cache, pattern, addr, jobs, scratch)| take_record(eval, rec, e, cache, pattern, addr, jobs, scratch))
+        |eval, (rec, e, cache, pattern, addr, jobs, scratch)| take_record(eval, rec, e, cache, pattern, addr, jobs, scratch)))
 }
 
 #[inline(always)]
@@ -2316,6 +2329,8 @@ fn decide_record<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
     let device = &ctx().device;
     let locations = LocChain::new(pattern);
     for draw in jobs {
+        // The side batch (if the queue needs one) opens before anything of this draw is recorded.
+        let graphics = rec.graphics_work();
         let mut job = draw.job;
         let color = (draw.output == Output::Uint16).then(|| scratch.expect("integer restore scratch was prepared"));
         let partial = job.mask.is_some_and(|mask| mask != (1 << e.samples) - 1);
@@ -2335,7 +2350,7 @@ fn decide_record<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>,
             (draw.view, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, vk::AttachmentLoadOp::LOAD, e.width, e.height)
         };
         let cmd = rec.graphics_utility_cmd();
-        if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(GRAPHICS_QUEUE)) {
+        if let Some(why) = rec.failed().or_else(|| (cmd == vk::CommandBuffer::null() || !graphics).then_some(GRAPHICS_QUEUE)) {
             return rdna::decide!(P, evaluation, "image.depth.restore.record.command", Err(why));
         }
         // Ordered attachment use can elide a same-layout transition. A

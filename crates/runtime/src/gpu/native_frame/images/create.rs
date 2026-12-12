@@ -1526,9 +1526,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut uploaded_cells = Vec::new();
         let names = match filled_with {
             Some(value) => {
+                // The depth stand-in's clear is graphics-only work (VUID-vkCmdClearDepthStencilImage-commandBuffer-cmdpool: the pool "must support
+                // VK_QUEUE_GRAPHICS_BIT operations"): one scope, a graphics side batch on a live compute queue that offers them (`submit::side`).
+                let clear_depth = aspect.contains(vk::ImageAspectFlags::DEPTH);
+                if clear_depth {
+                    io.rec.side_scope_begin();
+                }
+                let graphics = !clear_depth || io.rec.graphics_work();
                 io.rec.image_use(image, aspect, Use::TransferDst);
                 let cmd = io.rec.cmd();
-                if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
+                if let Some(why) = io.rec.failed().or_else(|| if !graphics { Some(name::IMAGE_DEPTH_CLEAR_QUEUE) } else { (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD) }) {
+                    if clear_depth {
+                        let _ = io.rec.side_scope_end();
+                    }
                     match &sparse_made {
                         Some(m) => self.sparse_discard(m),
                         None => {
@@ -1552,7 +1562,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else {
                     unsafe { c.device.cmd_clear_color_image(cmd, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &value, &[range]) };
                 }
-                Ok((Vec::new(), None, Vec::new()))
+                match if clear_depth { io.rec.side_scope_end() } else { Ok(()) } {
+                    Ok(()) => Ok((Vec::new(), None, Vec::new())),
+                    Err(why) => Err(why),
+                }
             }
             None => {
                 let mask = sparse_made.as_ref().map(|m| &m.mask);
@@ -1960,7 +1973,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             (0..p.levels).any(|mip| mip_outside(mip, (view.base_level, view.last_level), uploaded))
         });
         let (pattern, queue_ok) = select_start_pattern(&self.contents.ledger.diagnostics, p.format, whole,
-            !outside.is_empty(), outside_if_proven, stencil_open, || io.rec.graphics_queue(), p.base);
+            !outside.is_empty(), outside_if_proven, stencil_open, || io.rec.graphics_work_offered(), p.base);
         let pattern = if !queue_ok {
             names.insert(name::IMAGE_DEPTH_CLEAR_QUEUE.to_string());
             if regions.is_empty() && stencil_regions.is_empty() && device_copies.is_empty() && device_stage.is_none() {
@@ -1991,11 +2004,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let c = self.device();
         let range = full_range(aspect, p.levels, p.layers);
+        // The depth hole pattern is a clear: graphics-only work. A live compute queue that offers graphics side batches records it in one, opened
+        // here before the image is used (`select_start_pattern` asked `graphics_work_offered`); the fill's scope closes it.
+        let graphics = !matches!(pattern, Some(HolePattern::Depth { .. })) || io.rec.graphics_work();
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
         let failed = w::with_image_evaluation(&self.contents.ledger.diagnostics, FILL_RECORD_ROW, FILL_RECORD_ROW.prerequisite,
             |evaluation| take_recording(evaluation, &*io.rec, cmd),
             || take_recording(&mut Evaluation::<SealOff>::off(), &*io.rec, cmd));
+        let failed = failed.or_else(|| (!graphics).then_some(name::IMAGE_DEPTH_CLEAR_QUEUE));
         self.contents.ledger.diagnostics.what_if(|v| v.check(w::FILL_RECORD, 0, Outcome::Exact(failed.is_none()), Some(p.base), failed));
         if let Some(why) = failed {
             return Err(why);

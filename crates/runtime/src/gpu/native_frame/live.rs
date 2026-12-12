@@ -1374,7 +1374,25 @@ impl Recorder for SpineRecorder {
         if self.graphics_queue || self.side.is_some() {
             return true;
         }
-        if self.side_scope == 0 || !self.side_ok || !aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+        if !aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+            return false;
+        }
+        self.graphics_work()
+    }
+
+    /// Graphics-only work (a depth or stencil clear, a multisample depth or stencil copy, a render pass) is offered on a graphics queue, while a
+    /// side batch is open, and on a queue whose device offers graphics side batches (`side_ok`). Opens nothing.
+    fn graphics_work_offered(&self) -> bool {
+        self.graphics_queue || self.side.is_some() || self.side_ok
+    }
+
+    /// Graphics-only work can be recorded now: a graphics queue or an open side batch, or (inside a scope, on a device that offers them) a side
+    /// batch opened by this call. The scope is the caller's: outside one the answer stays the queue's own.
+    fn graphics_work(&mut self) -> bool {
+        if self.graphics_queue || self.side.is_some() {
+            return true;
+        }
+        if self.side_scope == 0 || !self.side_ok {
             return false;
         }
         self.open_side()
@@ -8502,5 +8520,85 @@ mod tests {
         p.side_scope_begin();
         assert!(p.graphics_for(DEPTH) && p.graphics_for(STENCIL));
         assert_eq!(p.side_scope_end(), Ok(()));
+        // The graphics-only work of the second pass (piece fixlive8b): the same default, and nothing opens.
+        assert!(p.graphics_work_offered());
+        assert!(p.graphics_work());
+    }
+
+    // ---- graphics-only work (clears, multisample depth copies, render passes) of a compute queue: piece fixlive8b ----
+
+    #[test]
+    fn side2_graphics_work_opens_one_side_batch_inside_a_scope_for_every_kind_of_work() {
+        let (fake, spine, slot, log, mut rec) = side_rig(true);
+        assert!(rec.graphics_work_offered(), "a made-up device report that offers side batches");
+        // Outside a scope the answer stays the queue's own: no batch opens.
+        assert!(!rec.graphics_work());
+        assert!(fake.sides.lock().is_empty());
+        let first = rec.cmd();
+        // Two producers (a clear, then a pass) in one scope share one side batch; the colour work between them goes into it too.
+        let outcome = crate::gpu::native_frame::issue::seam::graphics_scoped(&mut rec, |rec| {
+            assert!(rec.graphics_work());
+            let image = vk::Image::from_raw(0x7300);
+            rec.image_use(image, DEPTH, Use::TransferDst);
+            let cb = rec.cmd();
+            assert_ne!(cb, first, "the commands go into the side batch's command buffer");
+            assert!(rec.graphics_work(), "a second producer of the scope joins it");
+            rec.image_use(vk::Image::from_raw(0x7301), vk::ImageAspectFlags::COLOR, Use::Color);
+            assert_eq!(rec.cmd(), cb);
+            Ok(cb)
+        });
+        let cb = outcome.unwrap();
+        let sides = fake.sides.lock().clone();
+        assert_eq!(sides.len(), 1, "one batch split for the whole scope");
+        assert_eq!(sides[0], (slot, 1, 1, cb.as_raw()));
+        let on_side = log.lock().iter().filter(|(c, _)| *c == cb.as_raw()).count();
+        assert!(on_side > 0);
+        let next = rec.cmd();
+        assert_ne!(next, cb);
+        spine.flush(slot).unwrap();
+        let submits: Vec<u64> = fake.submits.lock().iter().filter(|s| s.0 == slot).map(|s| s.1).collect();
+        assert_eq!(submits, [1, 2], "the batch before and the batch after the side batch");
+    }
+
+    #[test]
+    fn side2_a_scope_with_no_graphics_work_changes_nothing() {
+        let (fake, spine, slot, _log, mut rec) = side_rig(true);
+        let first = rec.cmd();
+        // A scope whose work is a colour copy or nothing at all: no batch closes early, nothing is queued.
+        let r = crate::gpu::native_frame::issue::seam::graphics_scoped(&mut rec, |rec| {
+            rec.image_use(vk::Image::from_raw(0x7310), vk::ImageAspectFlags::COLOR, Use::TransferDst);
+            Ok(rec.cmd())
+        });
+        assert_eq!(r.unwrap(), first, "still the batch the work began in");
+        let r: Result<(), &'static str> = crate::gpu::native_frame::issue::seam::graphics_scoped(&mut rec, |_| Err("refused_before_recording"));
+        assert_eq!(r, Err("refused_before_recording"), "the work's refusal comes back unchanged");
+        assert!(fake.sides.lock().is_empty());
+        spine.flush(slot).unwrap();
+        let submits: Vec<u64> = fake.submits.lock().iter().filter(|s| s.0 == slot).map(|s| s.1).collect();
+        assert_eq!(submits, [1]);
+    }
+
+    #[test]
+    fn side2_graphics_work_where_the_device_offers_no_side_batch_keeps_the_refusal() {
+        let (fake, _spine, _slot, _log, mut rec) = side_rig(false);
+        assert!(!rec.graphics_work_offered(), "a made-up device report whose main family lacks GRAPHICS: the named refusal stays");
+        rec.side_scope_begin();
+        assert!(!rec.graphics_work());
+        rec.side_scope_end().unwrap();
+        assert!(fake.sides.lock().is_empty());
+    }
+
+    #[test]
+    fn side2_a_graphics_queue_records_graphics_work_itself() {
+        let (fake, spine, _slot, log, _rec) = side_rig(true);
+        let host = Arc::new(SparseHost::new());
+        let arena = Arc::new(LiveArena::new(host, Arc::new(OneWindow), spine.clone()));
+        let leaf = Arc::new(RenderLeaf::new(Box::new(|_| {})));
+        let mut rec = SpineRecorder::new(spine.clone(), 0, arena, Box::new(LogOps(log.clone(), fake.clone())), leaf);
+        assert!(rec.graphics_work_offered() && rec.graphics_work());
+        rec.side_scope_begin();
+        assert!(rec.graphics_work());
+        rec.side_scope_end().unwrap();
+        assert!(fake.sides.lock().is_empty());
     }
 }

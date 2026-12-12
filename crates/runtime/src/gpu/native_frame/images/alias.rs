@@ -302,6 +302,8 @@ pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut E
     apply_alias_pending(&mut Evaluation::<Off>::off(), e)
 }
 
+#[path = "alias/creation.rs"]
+mod creation;
 #[path = "alias/handoff.rs"]
 mod handoff;
 #[path = "alias/partial.rs"]
@@ -403,6 +405,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn alias_write(&mut self, base: u64, extent: Extent, ran: bool, whole: bool) {
         let canon = self.canon(base);
+        // A write of the surface (or its refusal) ends what the engine knew of its metadata: the console may compress it again (ALIAS-12).
+        self.meta_reset_image(canon);
         let extent = if canon == base { extent } else { None };
         let key = (canon, extent);
         // A repeat is skipped only when the homes table says it is a repeat of this frame's last write with nothing put since:

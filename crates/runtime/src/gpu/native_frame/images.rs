@@ -66,6 +66,7 @@ pub(crate) use ledger::alias::fiximgc_witnesses as fiximgc_alias_witnesses;
 #[cfg(test)]
 pub(crate) use ledger::fiximgc_witnesses as fiximgc_ledger_witnesses;
 pub mod stagingretire;
+mod stagingpool;
 mod target_spec;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};
@@ -834,6 +835,8 @@ struct Staging {
     /// The queue slot whose call recorded the work that reads it (`ledger.slot`): a live engine ties it to that queue's timeline
     /// (`stagingretire`).
     slot: usize,
+    /// A buffer of the staging list (`stagingpool`), with its GPU address: it goes back to the list when freed, not to the device.
+    pooled: Option<u64>,
 }
 
 /// The seam's [`ImageStore`] on the Vulkan device.
@@ -1365,13 +1368,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for s in self.transfers.staging.drain(..) {
             bytes += s.bytes;
             n += 1;
-            // A buffer held by a store that made no device object is a made-up handle: nothing to destroy.
-            if let Some(c) = device {
-                super::faultnames::forget(s.buffer);
-                unsafe {
-                    c.device.destroy_buffer(s.buffer, None);
-                    c.device.free_memory(s.memory, None);
-                }
+            // A buffer held by a store that made no device object is a made-up handle: nothing to destroy or give back.
+            if device.is_some() {
+                stagingretire::release(stagingretire::Held { buffer: s.buffer, memory: s.memory, bytes: s.bytes, pooled: s.pooled });
             }
         }
         self.transfers.staging_bytes = 0;
@@ -1380,11 +1379,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A buffer the recorded work reads or writes: held until a submit has completed.
     fn hold(&mut self, kind: super::memstat::Kind, buffer: vk::Buffer, memory: vk::DeviceMemory, bytes: u64) {
+        self.hold_as(kind, buffer, memory, bytes, None);
+    }
+
+    /// A buffer of the staging list (`stagingpool::take`): held until a submit has completed, then given back to the list.
+    fn hold_pooled(&mut self, kind: super::memstat::Kind, b: stagingpool::Buf) {
+        self.hold_as(kind, b.buffer, b.memory, b.size, Some(b.addr));
+    }
+
+    fn hold_as(&mut self, kind: super::memstat::Kind, buffer: vk::Buffer, memory: vk::DeviceMemory, bytes: u64, pooled: Option<u64>) {
         super::memstat::held(kind, bytes);
         // (Named in a device fault report: `faultnames`; forgotten where the buffer is destroyed.)
         super::faultnames::note_held(buffer, bytes, kind.name(), self.contents.ledger.slot);
         self.transfers.staging_bytes += bytes;
-        self.transfers.staging.push(Staging { buffer, memory, bytes, slot: self.contents.ledger.slot });
+        self.transfers.staging.push(Staging { buffer, memory, bytes, slot: self.contents.ledger.slot, pooled });
     }
 
     /// A device buffer of at least `bytes` for a copy that goes through a buffer (a depth plane to a colour image and back: the
@@ -1502,6 +1510,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.shadow_parked(r.base, end);
         self.fills_subtract(r.base, end);
         self.refills.meta.subtract(r.base, end);
+        // A write over a surface's metadata ends what the engine knew of it (`images/metastate.rs`, ALIAS-12).
+        self.meta_reset_over(r.base, end);
     }
 }
 
@@ -2022,6 +2032,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
         self.refills.fills.clear();
         self.refills.meta = metaclear::Pending::default();
+        self.meta_reset_all();
         self.invalidate_unknown_depth_writes();
         self.invalidate_unknown_color_writes();
         self.drop_all_lends();
@@ -2053,6 +2064,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.refills.meta.add(r.base, r.base.saturating_add(r.len), word);
+        // A whole fill of a compressed surface's metadata with an uncompressed word makes its data bytes plain (`images/metastate.rs`, ALIAS-12).
+        self.meta_fill_state(r, word);
     }
 
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {

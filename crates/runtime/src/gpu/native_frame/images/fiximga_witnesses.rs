@@ -946,6 +946,15 @@ fn refill_inputs(images: &mut NativeImages<Diagnostics>) {
         varied(&images.contents.ledger.diagnostics, CELL_COMPRESSION_ROW, class, "native guest compression state of the marked surface");
         assert_eq!(plan(images, full, layer).err(), compressed.then_some(name::IMAGE_GUEST_BYTES_COMPRESSED));
     }
+    // ALIAS-12: a compressed surface whose every wanted cell is owed by an alias debt alone (no buffer write marked it) is refilled, plain bytes.
+    {
+        let wanted: Vec<(u32, u32)> = images.refills.refill.stale[&base].cells().iter().copied().collect();
+        images.refills.refill.stale.get_mut(&base).unwrap().alias_only.extend(wanted);
+        varied(&images.contents.ledger.diagnostics, CELL_COMPRESSION_ROW, "compression_on_alias_owed", "native guest compression state of a surface owed by an alias debt alone");
+        assert!(plan(images, full, layer).unwrap().is_some());
+        images.refills.refill.stale.get_mut(&base).unwrap().alias_only.clear();
+        images.active.surfaces.get_mut(&base).unwrap().dcc = false;
+    }
     hold_refill_surface(images, color(), 1);
     premise(&images.contents.ledger.diagnostics, CELL_LAYOUT_ROW);
     assert!(plan(images, full, layer).unwrap().is_some());

@@ -1787,6 +1787,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A colour target's DCC metadata clear is applied after materialization (`color_clear_job_with` below): its pending
         // fill gives the target's first contents, so the contents question asks no producer under it. WhatIf only.
         let colour_clear = (WHAT_IF && target.compressed).then(|| dcc_bind(regs, slot, &target));
+        // The surface does not keep where its DCC lies: the engine's knowledge of its metadata (`metastate.rs`, ALIAS-12) learns it here.
+        if target.compressed {
+            let meta = dcc_bind(regs, slot, &target);
+            if let Ok(size) = meta.size {
+                self.meta_note_dcc(target.base, meta.base, size);
+            }
+        }
         let (surface, _) = match self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false, shadow.as_deref_mut(), slot as u8, colour_clear) {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_bind.contents_refused", Err(why)),
@@ -2437,7 +2444,12 @@ pub(super) fn target_desc(t: &TargetSpec, depth: bool) -> Result<SurfaceDesc, &'
         format_table::color(t.format).filter(|c| !c.compressed()).map(|c| c.block.bytes)
     };
     let format = bytes.and_then(layout_format).ok_or(name::TARGET_FORMAT)?;
-    Ok(SurfaceDesc { sw_mode: t.sw_mode, format, width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None })
+    // A linear colour target (COLOR_SW_MODE 0) has no pitch register on gfx10 (ALIAS-10): its row pitch is the natural one of its MIP0_WIDTH
+    // (`linearpitch::natural_pitch`, Mesa ac_descriptors.c `ac_init_cb_surface`: a custom pitch is set "in MIP0_WIDTH" and is a multiple of
+    // 256 B, which the same alignment leaves). A linear depth target keeps `detile_linear_pitch_missing`: no local source defines a gfx10
+    // linear Z surface (the layout names the gap).
+    let linear_pitch = (t.sw_mode == 0 && !depth).then(|| bytes.map(|b| super::tsharp::natural_pitch(b.trailing_zeros(), t.width))).flatten();
+    Ok(SurfaceDesc { sw_mode: t.sw_mode, format, width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch })
 }
 
 /// The bytes a surface's array slices cover: `slices` times the size of the padded mip chain. The slice XOR
@@ -2809,6 +2821,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // (the AskedShape `stencil` flag is for a texture read of a stencil format); a held depth-and-stencil image of
         // another shape stays with the checks below, which refuse it by name.
         let shape = AskedShape { family, stencil: false, plane_of_held: false, write: true };
+        // A written image of another shape is written back to the arena before it is parked, so the new shape is made from its bytes (ALIAS-14 e).
+        self.reshape_sync(io, t.base, &shape);
         let mut off = Evaluation::off();
         let reshape = if WHAT_IF && let Some(visit) = &mut shadow {
             let generation = self.active.surfaces.get(&t.base).map_or(0, |entry| entry.image.as_raw());

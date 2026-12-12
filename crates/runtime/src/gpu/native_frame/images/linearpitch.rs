@@ -77,10 +77,30 @@ pub(super) fn reads_pitch_msb_word(word3: u32) -> bool {
     (word3 >> 20) & 0x1f == 0 && word3 >> 28 == 9
 }
 
+/// The natural row pitch in elements of a linear surface of `width` elements of `1 << elem_log2` bytes: addrlib
+/// `Gfx10Lib::HwlComputeSurfaceInfoLinear` for `ADDR_SW_LINEAR` (rule 3): `PowTwoAlign(width, 256 / elementBytes)`. One place for the
+/// colour target (`target_spec::target_desc`: the CB has no pitch register on gfx10, Mesa `ac_init_cb_surface` puts a custom pitch "in
+/// MIP0_WIDTH" as a multiple of 256 B, which this alignment leaves) and the linear T# arrays (ALIAS-10).
+pub(in crate::gpu::native_frame::images) fn natural_pitch(elem_log2: u32, width: u32) -> u32 {
+    width.max(1).next_multiple_of(ALIGN_BYTES >> elem_log2.min(8))
+}
+
 /// The row pitch in elements of a linear 2D T# (see the module text), or None where this rule gives none (not a linear 2D T#, or a
-/// format it does not cover; the layout then refuses as before).
+/// format it does not cover; the layout then refuses as before). A linear 1D, 1D ARRAY, 2D ARRAY or CUBE T# (types 8, 11, 12, 13) takes
+/// the natural pitch (rule 3): Mesa's custom pitch is "for 1D and 2D non-array", and an array's DEPTH field is its last slice (RDNA2 ISA
+/// Table 45), never a pitch; a 1D T# whose pitch bits are set is refused before this point (they are unread gaps, `unread_field`), so
+/// its code is 0 here. A plain format only: a block format of these types keeps no pitch.
 pub(super) fn linear_pitch(t: &Tsharp) -> Result<Option<u32>, &'static str> {
-    if t.sw_mode != 0 || t.ty != 9 {
+    if t.sw_mode != 0 {
+        return Ok(None);
+    }
+    if matches!(t.ty, 8 | 11 | 12 | 13) {
+        return Ok(match detile::format_elem(t.format) {
+            Ok((elem_log2, false)) => Some(natural_pitch(elem_log2, t.width)),
+            _ => None,
+        });
+    }
+    if t.ty != 9 {
         return Ok(None);
     }
     linear_pitch_fields(t.format, t.width, t.raw[4])

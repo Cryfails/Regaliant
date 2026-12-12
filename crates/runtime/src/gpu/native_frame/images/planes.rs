@@ -1182,6 +1182,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     Err(why) => {
                         let line = format!("{head} not cleared ({why})");
                         self.fill_line(line);
+                        // An uncompressed word is no clear but it says the data bytes are plain texels (`images/metastate.rs`, ALIAS-12).
+                        if why == metaclear::name::DCC_UNCOMPRESSED && slices.is_none() {
+                            self.meta_set_plain(t.base, lo, lo.saturating_add(size));
+                        }
                         self.meta_unresolved(t.base, why);
                         return;
                     }
@@ -1203,6 +1207,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.format) {
                     Ok(c2) => c2,
                     Err(why) => {
+                        // An uncompressed word is no clear but it says the data bytes are plain texels (`images/metastate.rs`, ALIAS-12).
+                        if slices.is_none() && crate::gpu::native_frame::images::refill::metastate::htile_uncompressed(f.word, !tile_stencil_disabled) {
+                            self.meta_set_plain(t.base, lo, lo.saturating_add(size));
+                        }
                         let line = format!("{head} not cleared ({why})");
                         self.fill_line(line);
                         self.meta_unresolved(t.base, why);
@@ -1351,6 +1359,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn after_meta_clear(&mut self, base: u64, cleared: Option<(u32, u32)>) {
         let Some(e) = self.active.surfaces.get_mut(&base) else { return };
         let range = e.range.filter(|_| e.made != Made::Depth);
+        // The bytes a buffer, CP, DMA or fill write owed the cleared layers are no debt: a reader sees the clear (`images/metastate.rs`, ALIAS-12).
+        let (levels, layers) = (e.levels, e.layers);
         match cleared {
             Some((0, 0)) => {
                 e.filled = (0, e.levels.saturating_sub(1));
@@ -1371,6 +1381,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if let Some((b, l)) = range {
             self.fills_subtract(b, b + l);
+        }
+        match cleared {
+            Some((0, 0)) => {
+                self.refill_cleared(base, 0, levels.saturating_sub(1), (0, layers));
+                self.meta_set_cleared(base);
+            }
+            Some(part) => {
+                self.refill_cleared(base, 0, levels.saturating_sub(1), part);
+                self.meta_reset_image(base);
+            }
+            None => {}
         }
     }
 

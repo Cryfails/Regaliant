@@ -20,6 +20,7 @@ pub fn lod_counter(raw: &[u32; 8]) -> Option<u8> {
 // The row pitch of a linear (SW_MODE 0) 2D T# (a file beside this one; declared here so no other file takes a `mod` line).
 #[path = "linearpitch.rs"]
 mod linearpitch;
+pub(super) use linearpitch::natural_pitch;
 // Shared native format facts and the sampled-image offer policy.
 #[path = "vkformat.rs"]
 pub mod vkformat;
@@ -1741,7 +1742,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let family = family_of_spec(&s);
         let plane_of_held = self.facts(t.base).is_some_and(|f| reads_depth_plane(&f, &s));
         let stencil = vkformat::image_aspects(s.format).contains(vk::ImageAspectFlags::STENCIL);
-        let unproven = self.reshape(t.base, &AskedShape { family, stencil, plane_of_held, write })?;
+        let ask = AskedShape { family, stencil, plane_of_held, write };
+        // A written image of another shape is written back to the arena before it is parked, so the new shape is made from its bytes (ALIAS-14 e).
+        self.reshape_sync(io, t.base, &ask);
+        let unproven = self.reshape(t.base, &ask)?;
         let same = self.active.surfaces.get(&t.base).is_some_and(|e| {
             if plane_of_held {
                 e.levels >= s.levels && (e.layers >= s.layers || e.made == Made::Depth)
@@ -1786,6 +1790,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A DCC texture's metadata fills (one rule, `texture_dcc_clear`, with addrlib's extent `texture_dcc_meta`): a shader write
         // through the T# can change the DCC state, so a later sample cannot use a fill from before it (the fill is dropped); an
         // image already made with this T#'s shape is cleared by the whole fill that followed it. Cost: only when a fill is held.
+        // The place of its metadata is the engine's knowledge of the surface's metadata state (`metastate.rs`, ALIAS-12): a T# without DCC has none
+        // (`texture_dcc_meta` answers at its first test). Cost: one extent and one map insert per DCC texture bind, a comparison otherwise.
+        if let Ok((lo, size)) = texture_dcc_meta(&s) {
+            self.meta_note_dcc(t.base, lo, size);
+        }
         if s.dcc && !self.refills.meta.is_empty() {
             if write {
                 if let Some((first, end)) = texture_dcc_write_void(&t.raw, Some(&s)) {

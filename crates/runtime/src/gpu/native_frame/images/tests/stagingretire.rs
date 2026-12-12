@@ -67,7 +67,7 @@ fn book(fake: &Arc<Fake>, budget: u64) -> (Arc<StagingBook>, Arc<Mutex<Vec<u64>>
 }
 
 fn held(bytes: u64) -> Held {
-    Held { buffer: vk::Buffer::null(), memory: vk::DeviceMemory::null(), bytes }
+    Held { buffer: vk::Buffer::null(), memory: vk::DeviceMemory::null(), bytes, pooled: None }
 }
 
 fn pop(r: &mut Retire<u32>, done: [u64; 8]) -> Vec<u32> {

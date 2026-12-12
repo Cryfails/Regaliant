@@ -163,7 +163,7 @@ fn fault_names_are_wired_to_every_native_owner_and_every_free() {
         assert!(arena.contains(want), "arena.rs: {want}");
     }
     let images = src("src/gpu/native_frame/images.rs");
-    for want in ["faultnames::note_held(buffer, bytes, kind.name()", "faultnames::note_scratch(buffer, size)", "faultnames::forget(s.buffer)", "faultnames::forget(buffer)"] {
+    for want in ["faultnames::note_held(buffer, bytes, kind.name()", "faultnames::note_scratch(buffer, size)", "faultnames::forget(buffer)"] {
         assert!(images.contains(want), "images.rs: {want}");
     }
     let retire = src("src/gpu/native_frame/images/stagingretire.rs");

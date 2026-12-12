@@ -59,6 +59,8 @@ pub(super) mod refill_overwrite;
 pub(super) mod refill_slots;
 #[path = "dccflag.rs"]
 pub(super) mod dccflag;
+#[path = "metastate.rs"]
+pub(super) mod metastate;
 
 #[derive(Default)]
 pub(super) struct RefillState {
@@ -72,6 +74,8 @@ pub(super) struct RefillState {
     /// Metadata (DCC, HTILE) ranges a proven fill wrote that no target has bound yet (`metaclear.rs`). A clear still
     /// pending at a frame's end carries over to the next frame.
     pub(super) meta: metaclear::Pending,
+    /// What the engine knows of its compressed surfaces' metadata: plain or fast-cleared (`images/metastate.rs`, ALIAS-12).
+    pub(super) meta_states: metastate::MetaStates,
     /// What the device offers the transfers between images (`TransferCaps`); None: asked of the device at the first decision. Set by tests
     /// with a made-up device report.
     pub(super) transfer_caps: Option<TransferCaps>,
@@ -144,6 +148,22 @@ impl Record {
         }
     }
 
+    /// Whether every cell of `want` (a non-empty list) is owed by an alias debt alone: no buffer, CP, DMA or fill write marked it, so its bytes
+    /// are the writer's plain image written back and the partner's own plain image, never compressed words (ALIAS-12, `decide_guest_compression`).
+    pub(super) fn alias_plain(&self, want: &[(u32, u32)]) -> bool {
+        !self.all && !want.is_empty() && want.iter().all(|c| self.alias_only.contains(c))
+    }
+
+    /// Whether the record owes every cell of the image (a write whose cells the layout does not give).
+    pub(super) fn owes_every_cell(&self) -> bool {
+        self.all
+    }
+
+    #[cfg(test)]
+    pub(super) fn all_for_test(&mut self) {
+        self.all = true;
+    }
+
     /// Whether an alias span meets `[a, b)`.
     pub(super) fn alias_meets_span(&self, a: u64, b: u64) -> bool {
         let i = self.alias.partition_point(|s| s.1 <= a);
@@ -166,6 +186,11 @@ impl Record {
     #[cfg(test)]
     pub(super) fn all(&self) -> bool {
         self.all
+    }
+
+    #[cfg(test)]
+    pub(super) fn alias_only(&self) -> &BTreeSet<(u32, u32)> {
+        &self.alias_only
     }
 
     #[cfg(test)]
@@ -199,6 +224,19 @@ pub(super) struct Refill {
     /// This frame's writes of part of a cell that kept today's mark (`alias_part_write_over_unproven`, ALIAS-11): a cell of the writer did not
     /// hold the memory's newest bytes before the write, so the partner cannot be given the cell whole.
     pub(super) alias_part_unproven: u64,
+    /// This frame's cells of a DCC or HTILE partner owed the writer's plain bytes (`alias_compressed_partner_as_plain`, ALIAS-12: the engine keeps
+    /// no compression, so the plain bytes are the best-evidence answer, G391), and partners whose layout, range or layer stride is not known so
+    /// that today's mark stays (`alias_partner_layout_refused`, ALIAS-10).
+    pub(super) alias_compressed_plain: u64,
+    pub(super) alias_layout_refused: u64,
+    /// This frame's same-base reshapes of a written image (`images/alias/creation.rs`, ALIAS-14 e): shapes whose old layers were written back to the
+    /// arena so the new image is made from them (`alias_reshape_synced`), and those whose write-back refused so the new image is unproven as before
+    /// (`alias_reshape_unsynced`).
+    pub(super) alias_reshape: [u64; 2],
+    /// The base whose old shape `reshape_sync` just wrote back whole: the creation that follows takes no unproven mark (taken by it).
+    pub(super) reshape_synced: Option<u64>,
+    /// The refusal name of the last write-back a reshape could not make (`alias_reshape_unsynced`).
+    pub(super) reshape_why: Option<&'static str>,
     /// The image whose refill the layer syncs of `refill_run` serve (set around them): the sync writes back only the bytes of the other surfaces
     /// that this image is owed from them (`alias_spans_into`).
     pub(super) sync_for: Option<u64>,
@@ -223,10 +261,12 @@ impl Refill {
     #[cfg(test)]
     pub(super) fn assert_cold(&self) {
         let Self { stale, index: Index { epoch: index_epoch, spans, reach },
-            counts, alias_counts, alias_part_unproven, sync_for, watch, stencil, epoch, slots, armed, skip } = self;
+            counts, alias_counts, alias_part_unproven, alias_compressed_plain, alias_layout_refused, alias_reshape, reshape_synced, reshape_why, sync_for, watch, stencil, epoch, slots, armed, skip } = self;
         assert_eq!(*alias_counts, [0; 3]);
         assert_eq!(*alias_part_unproven, 0);
-        assert!(sync_for.is_none());
+        assert_eq!((*alias_compressed_plain, *alias_layout_refused), (0, 0));
+        assert!(sync_for.is_none() && reshape_synced.is_none());
+        assert_eq!(*alias_reshape, [0; 2]);
         assert_eq!((stale.capacity(), spans.capacity(), reach.capacity()), (0, 0, 0));
         assert_eq!(*counts, [0; 5]);
         assert!(index_epoch.is_none() && watch.is_none() && slots.get().is_none() && stencil.is_empty());
@@ -249,6 +289,10 @@ impl Refill {
         self.counts = [0; 5];
         self.alias_counts = [0; 3];
         self.alias_part_unproven = 0;
+        self.alias_compressed_plain = 0;
+        self.alias_layout_refused = 0;
+        self.alias_reshape = [0; 2];
+        self.reshape_why = None;
         self.watch = None;
     }
 
@@ -263,6 +307,15 @@ impl Refill {
         }
         if self.alias_part_unproven != 0 {
             line.push_str(&format!("; alias_part_write_over_unproven: {}", self.alias_part_unproven));
+        }
+        if self.alias_compressed_plain != 0 {
+            line.push_str(&format!("; alias_compressed_partner_as_plain: {}", self.alias_compressed_plain));
+        }
+        if self.alias_layout_refused != 0 {
+            line.push_str(&format!("; alias_partner_layout_refused: {}", self.alias_layout_refused));
+        }
+        if self.alias_reshape != [0; 2] {
+            line.push_str(&format!("; alias_reshape_synced: {}; alias_reshape_unsynced: {} ({})", self.alias_reshape[0], self.alias_reshape[1], self.reshape_why.unwrap_or("-")));
         }
         line
     }
@@ -580,18 +633,28 @@ pub(super) const CELL_COMPRESSION_ROW: rdna::seal::RowKey<'static> = rdna::seal:
     part: "5", prerequisite: "surface guest compression state", ..w::HOST_STAGING_ROW
 };
 
+/// A compressed surface (DCC or HTILE, `Entry::compressed`) is refilled only when every cell wanted is owed by an alias debt alone
+/// (`alias_plain`, ALIAS-12). An alias debt is not game bytes: the bytes it owes are the writer's plain image written back to the arena
+/// (`sync_to_arena_of`) and the partner's own plain image outside the writer's spans (`guestsync.rs`, the compressed-as-plain rule), so there
+/// is no compressed word of unknown provenance in them. Vulkan, "Memory Aliasing" (resources, `VK_IMAGE_LAYOUT_UNDEFINED` after a write
+/// through another alias): the contents of the other alias are undefined, so no result is defined that keeps the surface's compressed state;
+/// RADV puts DCC to DCC_UNCOMPRESSED (or a clear code) on that transition (`radv_cmd_buffer.c`, "Fully expanded mode"). The engine keeps no
+/// compression, so the plain bytes are the best-evidence answer (G391), counted `alias_compressed_partner_as_plain`. A compressed cell the
+/// arena also owes from a buffer, CP, DMA or fill write may hold compressed words and stays refused.
 #[inline(always)]
-fn decide_guest_compression<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, surface: &Entry) -> bool {
+fn decide_guest_compression<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, surface: &Entry, alias_plain: bool) -> bool {
     if !surface.compressed() {
         rdna::decide!(P, evaluation, "image.seal.refill.guest.compression.plain", true)
+    } else if alias_plain {
+        rdna::decide!(P, evaluation, "image.seal.refill.guest.compression.alias_plain", true)
     } else {
         rdna::decide!(P, evaluation, "image.seal.refill.guest.compression.compressed", false)
     }
 }
 
 #[inline(always)]
-pub(super) fn take_guest_compression<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, surface: &Entry) -> bool {
-    let result = decide_guest_compression(evaluation, surface);
+pub(super) fn take_guest_compression<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, surface: &Entry, alias_plain: bool) -> bool {
+    let result = decide_guest_compression(evaluation, surface, alias_plain);
     rdna::consume_decision!(P, evaluation, "image.seal.refill.guest.compression.consume", result)
 }
 
@@ -865,6 +928,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for base in bases {
             let Some(e) = self.active.surfaces.get(&base) else { continue };
             let compressed = e.compressed();
+            // A fast-cleared surface shows its clear whatever its data bytes hold: the write is not owed to it (`metastate.rs`, ALIAS-12).
+            if compressed && self.meta_cleared(base) {
+                continue;
+            }
             let cells = e.cells_meeting(&[(r.base, end)]);
             if cells.as_ref().is_some_and(|c| c.is_empty()) {
                 continue;
@@ -1233,7 +1300,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 research(evidence, name, None);
             }
         }
-        if after(RULE_COMPRESSED) && !take_guest_compression(&mut off(), e) {
+        if after(RULE_COMPRESSED) && !take_guest_compression(&mut off(), e, e.compressed() && (rec.alias_plain(&want) || self.meta_plain_of(base, e))) {
             research(evidence, name::IMAGE_GUEST_BYTES_COMPRESSED, None);
         }
         let layout = take_layout(&mut off(), e);
@@ -1326,8 +1393,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // are of unknown provenance and the DCC encoding is not public. The read direction (the image's bytes to a buffer reader) is given as plain
         // bytes (`guestsync.rs`, `image_guest_bytes_compressed_as_plain`).
         if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_COMPRESSION_ROW, CELL_COMPRESSION_ROW.prerequisite,
-            |evaluation| take_guest_compression(evaluation, e),
-            || take_guest_compression(&mut Evaluation::<SealOff>::off(), e)) {
+            |evaluation| take_guest_compression(evaluation, e, e.compressed() && (rec.alias_plain(&want) || self.meta_plain_of(base, e))),
+            || take_guest_compression(&mut Evaluation::<SealOff>::off(), e, e.compressed() && (rec.alias_plain(&want) || self.meta_plain_of(base, e)))) {
             ask.stopped(RULE_COMPRESSED, StopAt::Plan);
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.compressed", Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
         }
@@ -1521,13 +1588,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     at += super::gpudetile::slot_bytes(w[7]);
                 }
             }
-            let staged = c.device_buffer_addressed(at, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+            // A buffer of the staging list (`images/stagingpool.rs`): the detile kernel's output and the copy's source, given back when the batch is done.
+            let staged = super::stagingpool::take(c, at).map_err(|e| {
                 crate::warn!("native images: refill staging {at} bytes: {e}");
                 name::IMAGE_UPLOAD
             });
             self.observe_image_result(ImageStage::RefillStaging, &staged, || None);
-            let (buffer, memory, addr) = staged?;
-            self.hold(super::memstat::Kind::Upload, buffer, memory, at);
+            let pooled = staged?;
+            let (buffer, addr) = (pooled.buffer, pooled.addr);
+            self.hold_pooled(super::memstat::Kind::Upload, pooled);
             let mut jobs = Vec::new();
             let mut regions = Vec::new();
             for l in &device {
@@ -1724,9 +1793,42 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 /// Debts of bytes another surface's write left under an image (`images/alias/handoff.rs`): kept in the image's `Record`, served by the refill.
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The record of `base` when it is of the image the store holds there (the rule of `refill_view_owed`).
-    fn alias_record(&self, base: u64) -> Option<&Record> {
+    pub(in crate::gpu::native_frame::images) fn alias_record(&self, base: u64) -> Option<&Record> {
         let (rec, e) = (self.refills.refill.stale.get(&base)?, self.active.surfaces.get(&base)?);
         (rec.image == e.image.as_raw() || rec.grown != self.contents.grown).then_some(rec)
+    }
+
+    /// Whether the cells `cells` of the partner at `b` would all be owed by an alias debt alone once owed (ALIAS-12): the partner has no record,
+    /// or the record is not "every cell" and none of `cells` is already owed by a buffer, CP, DMA or fill write (a cell in `rec.cells` that is not
+    /// `alias_only`). A cell the arena also owes may hold compressed words of unknown provenance. Cost: one lookup and one set test per cell.
+    pub(super) fn alias_plain_cells(&self, b: u64, cells: &BTreeSet<(u32, u32)>) -> bool {
+        // A surface whose metadata says uncompressed holds plain data bytes whatever else owes the cell (`metastate.rs`, ALIAS-12).
+        if self.meta_plain(b) {
+            return true;
+        }
+        match self.alias_record(b) {
+            None => true,
+            Some(rec) => !rec.all && cells.iter().all(|c| !rec.cells.contains(c) || rec.alias_only.contains(c)),
+        }
+    }
+
+    /// The cells `cells` of the image at `base` (made just now over bytes the arena holds the newest of) are owed the arena's bytes, as the
+    /// cells of any image are after a buffer, CP, DMA or fill write over them (`refill_mark`, for this image only): served at the next use, a
+    /// compressed image only where its metadata says plain (`decide_guest_compression`). Cost: one record lookup.
+    pub(super) fn refill_mark_cells(&mut self, base: u64, cells: &BTreeSet<(u32, u32)>) {
+        let Some(e) = self.active.surfaces.get(&base) else { return };
+        let (image, grown) = (e.image.as_raw(), self.contents.grown);
+        let rec = self.refills.refill.stale.entry(base).or_insert_with(|| Record::new(image, grown));
+        if rec.image != image {
+            *rec = Record::new(image, grown);
+        }
+        self.refills.refill.counts[0] += cells.len() as u64;
+        // A cell the arena holds newer bytes of is owed by that write too, not by an alias debt alone.
+        rec.alias_only.retain(|k| !cells.contains(k));
+        if !rec.all {
+            rec.cells.extend(cells.iter().copied());
+        }
+        self.refills.refill.epoch += 1;
     }
 
     /// The surface at `writer` wrote `spans` (cell by cell, whole cells) over the partner at `b`, whose `cells` meet them: those cells are

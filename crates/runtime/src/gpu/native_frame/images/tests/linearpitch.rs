@@ -139,16 +139,29 @@ fn more_than_one_level_refuses_detile_linear_levels() {
 }
 
 #[test]
-fn a_linear_array_cube_or_volume_gets_no_pitch_and_refuses_by_name() {
-    // The depth field of these types counts layers: it is no pitch, and PITCH_MSB is an unread bit (PITCH_MSB is for 1D, 2D and 2D-MSAA).
-    let array = t_sharp(22, (256, 256), 0, 13, 3, 0);
-    let s = texture_spec(&array).unwrap();
-    assert_eq!((s.dim, s.layers, s.desc.linear_pitch), (Dim::D2Array, 4, None));
-    assert_eq!(s.layout.unwrap_err().name(), "detile_linear_pitch_missing");
-    let cube = t_sharp(22, (256, 256), 0, 11, 5, 0);
-    let s = texture_spec(&cube).unwrap();
-    assert_eq!((s.dim, s.desc.linear_pitch), (Dim::Cube, None));
-    assert_eq!(s.layout.unwrap_err().name(), "detile_linear_pitch_missing");
+fn a_linear_array_or_cube_takes_the_natural_pitch_and_a_volume_refuses_by_name() {
+    // The depth field of these types counts layers: it is no pitch (ALIAS-10: the natural pitch, addrlib `HwlComputeSurfaceInfoLinear`), and
+    // PITCH_MSB is an unread bit (PITCH_MSB is for 1D, 2D and 2D-MSAA).
+    for (fmt, bytes) in [(1u32, 1u32), (14, 2), (22, 4), (64, 8), (77, 16)] {
+        for width in [1u32, 5, 100, 256, 300] {
+            let want = width.next_multiple_of(256 / bytes);
+            let array = t_sharp(fmt, (width, 8), 0, 13, 3, 0);
+            let s = texture_spec(&array).unwrap();
+            assert_eq!((s.dim, s.layers, s.desc.linear_pitch), (Dim::D2Array, 4, Some(want)), "array fmt {fmt} width {width}");
+            let l = s.layout.as_ref().unwrap();
+            assert!(l.linear);
+            assert_eq!((l.mips[0].pitch, l.slice_size), (want, u64::from(want) * 8 * u64::from(bytes)));
+            let cube = t_sharp(fmt, (width, width), 0, 11, 5, 0);
+            let s = texture_spec(&cube).unwrap();
+            assert_eq!((s.dim, s.desc.linear_pitch), (Dim::Cube, Some(want)), "cube fmt {fmt} width {width}");
+            assert!(s.layout.is_ok());
+        }
+    }
+    // Must change nothing: a block format of an array keeps no pitch (it refuses as before), a tiled array has none, a 2D T# is as before.
+    let block = texture_spec(&t_sharp(169, (256, 256), 0, 13, 3, 0)).unwrap();
+    assert_eq!(block.desc.linear_pitch, None);
+    assert_eq!(texture_spec(&t_sharp(22, (256, 256), 9, 13, 3, 0)).unwrap().desc.linear_pitch, None);
+    assert_eq!(texture_spec(&GAME_LINEAR).unwrap().desc.linear_pitch, Some(1024));
     assert_eq!(texture_spec(&t_sharp(22, (64, 64), 0, 10, 7, 0)).unwrap_err(), name::TEXTURE_3D_MODE);
     for ty in [13u32, 11, 10, 12, 14, 15, 8] {
         let mut w = t_sharp(22, (256, 256), 0, ty, 5, 0);

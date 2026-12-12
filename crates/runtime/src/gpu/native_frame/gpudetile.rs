@@ -11,7 +11,9 @@
 //! The address rule is the XOR-linear full-coordinate rule of `detile.rs` as data (`NativeLayout::device_words`): no tables to
 //! upload, the push constants carry the pattern's masks. Cost per image made over written memory: one dispatch per (mip, layer) of the
 //! view, about the image's bytes read and written once, two global barriers around the dispatches, and a device-local staging buffer
-//! the size of the image's bytes, held until the frame's fence.
+//! the size of the image's bytes (class size), taken from the staging list (`images/stagingpool.rs`: no Vulkan allocation when one of the class
+//! is idle) and given back to it when the frame's fence has passed. An element of 4, 8 or 16 bytes is one invocation (its address is worked out
+//! once for its dwords); on a 4090 at 3840 x 2160 RGBA16F the two kernels of a handoff take 0.35 ms (`the_handoff_stages_on_the_device`).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
@@ -45,6 +47,13 @@ impl Job {
     /// Output dwords of the dispatch.
     pub fn count(&self) -> u32 {
         self.words[7]
+    }
+
+    /// Invocations of the dispatch: an element of 4, 8 or 16 bytes is one invocation (its 1, 2 or 4 dwords, the address worked out once), an
+    /// element of 1 or 2 bytes shares its dword with others and is one invocation a dword (`rdna::kernels::detile_native`).
+    pub fn invocations(&self) -> u32 {
+        let elem_log2 = (self.words[6] >> 24) & 7;
+        self.words[7].div_ceil(1 << elem_log2.saturating_sub(2))
     }
 }
 
@@ -162,11 +171,14 @@ fn record_dir(cb: vk::CommandBuffer, jobs: &[Job], tile: bool) -> Result<(), &'s
         c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
         for j in jobs {
             let pc = j.push_constants();
-            let bytes: Vec<u8> = pc.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut bytes = [0u8; 4 * PC_WORDS];
+            for (dst, w) in bytes.chunks_exact_mut(4).zip(pc) {
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
             c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-            let groups = u64::from(j.count()).div_ceil(u64::from(rdna::kernels::DETILE_NATIVE_LOCAL_SIZE)).max(1);
+            let groups = u64::from(j.invocations()).div_ceil(u64::from(rdna::kernels::DETILE_NATIVE_LOCAL_SIZE)).max(1);
             let gx = groups.min(65535) as u32;
-            let gy = u64::from(j.count()).div_ceil(u64::from(rdna::kernels::DETILE_NATIVE_ROW)).max(1) as u32;
+            let gy = u64::from(j.invocations()).div_ceil(u64::from(rdna::kernels::DETILE_NATIVE_ROW)).max(1) as u32;
             c.device.cmd_dispatch(cb, gx, gy, 1);
         }
         c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
@@ -259,6 +271,48 @@ mod tests {
                 assert_eq!(u64::from(emulate(&words, el)), layout.offset_3d(x, y, z), "{e}: {x},{y},{z}");
             }
         }
+    }
+
+    /// The dispatch of a job is one invocation an element of 4, 8 or 16 bytes (its dwords) and one a dword for the 1 and 2 byte elements: for
+    /// every layout the upload path decodes and a volume of each element size, every (mip, layer), `invocations` is `ceil(count / n)` with n the
+    /// element's dwords (1 for the smaller elements), the invocations cover every output dword and a wide element's dwords are whole elements.
+    #[test]
+    fn a_job_is_one_invocation_an_element_of_four_bytes_or_more() {
+        let mut all: Vec<(String, NativeLayout, u32)> = layouts();
+        for (e, fmt) in FMT_BY_LOG2.iter().enumerate() {
+            let d = SurfaceDesc { sw_mode: 9, format: *fmt, width: 37, height: 21, levels: 1, slices: 13, linear_pitch: None };
+            all.push((format!("volume {}B", 1 << e), NativeLayout::for_game_3d(&d).unwrap(), 1));
+        }
+        let (mut checked, mut wide) = (0u32, 0u32);
+        for (name, layout, slices) in all {
+            let n = (1u32 << layout.elem_log2) / 4;
+            let mips = if layout.thick.is_some() { 1 } else { layout.mips.len() };
+            for z in 0..slices {
+                for mip in 0..mips {
+                    let words = layout.device_words(mip, z, 0, layout.slice_size).expect("words");
+                    let job = Job { src: 0, dst: 0, words };
+                    let per = n.max(1);
+                    assert_eq!(job.invocations(), job.count().div_ceil(per), "{name} mip {mip} layer {z}");
+                    assert!(u64::from(job.invocations()) * u64::from(per) >= u64::from(job.count()), "{name}: the invocations cover the output");
+                    if n >= 1 {
+                        assert_eq!(job.count() % per, 0, "{name} mip {mip} layer {z}: a wide element's dwords are whole elements");
+                        wide += 1;
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 300 && wide > 100, "checked {checked}, wide {wide}");
+        // A 1 and a 2 byte element keep one invocation a dword (the words say it in bits 24..26 of the shifts word).
+        let mut w = [0u32; 28];
+        w[7] = 1000;
+        for (e, want) in [(0u32, 1000u32), (1, 1000), (2, 1000), (3, 500), (4, 250)] {
+            w[6] = e << 24;
+            assert_eq!(Job { src: 0, dst: 0, words: w }.invocations(), want, "elem_log2 {e}");
+        }
+        w[7] = 1001;
+        w[6] = 3 << 24;
+        assert_eq!(Job { src: 0, dst: 0, words: w }.invocations(), 501, "an odd count is covered");
     }
 
     #[test]
@@ -536,6 +590,82 @@ mod tests {
         }
         assert!(compared > 500_000, "compared {compared}");
     }
+    /// Needs a device: `lane_test.sh <lane> the_handoff_stages_on_the_device --include-ignored`. Where the GPU time of one handoff of a
+    /// patterned RGBA16F surface (guest format 71, swizzle mode 27) goes at 1920 x 1080 and 3840 x 2160: the device-local arena's cell, the
+    /// four commands of a handoff each between two `vkCmdWriteTimestamp`s: the write-back's `vkCmdCopyImageToBuffer`, the tile kernel,
+    /// the detile kernel and the refill's `vkCmdCopyBufferToImage`. Warm means of rounds 1.. (round 0 is cold). Prints the device name.
+    #[test]
+    #[ignore]
+    fn the_handoff_stages_on_the_device() {
+        use super::super::issue::seam::{Recorder, Use};
+        crate::gpu::vk::init().unwrap();
+        let c = ctx();
+        assert!(available() && tile_available());
+        eprintln!("handoff_stages: device {:?}, timestampPeriod {} ns", c.device_name, c.limits.timestamp_period);
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        for (w, h) in [(1920u32, 1080u32), (3840, 2160)] {
+            let layout = NativeLayout::new_evidence(&SurfaceDesc { sw_mode: 27, format: 71, width: w, height: h, levels: 1, slices: 1, linear_pitch: None }, super::super::detile::GAME_PIPES).expect("layout");
+            let words = layout.device_words(0, 0, 0, layout.slice_size).expect("words");
+            let tight = slot_bytes(words[7]);
+            let (arena, _) = c.device_buffer(layout.slice_size + 64, usage).unwrap();
+            let (stage_a, _, addr_a) = c.device_buffer_addressed(tight, usage).unwrap();
+            let (stage_b, _, addr_b) = c.device_buffer_addressed(tight, usage).unwrap();
+            let arena_addr = c.buffer_address(arena);
+            let ci = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R16G16B16A16_SFLOAT)
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            let image = unsafe { c.device.create_image(&ci, None) }.unwrap();
+            let _memory = {
+                let m = c.alloc(unsafe { c.device.get_image_memory_requirements(image) }, vk::MemoryPropertyFlags::DEVICE_LOCAL).unwrap();
+                unsafe { c.device.bind_image_memory(image, m, 0) }.unwrap();
+                m
+            };
+            let written = std::sync::Arc::new(super::super::issue::arena::Written::default());
+            let mut rec = super::super::issue::barrier::VkRecorder::new(vec![], written).unwrap();
+            let pool = unsafe { c.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(5), None) }.unwrap();
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+            let mut stages = vec![[0f64; 4]; 0];
+            for _round in 0..6 {
+                let stamp = |cb: vk::CommandBuffer, i: u32| unsafe { c.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::ALL_COMMANDS, pool, i) };
+                let cb = rec.cmd();
+                unsafe { c.device.cmd_reset_query_pool(cb, pool, 0, 5) };
+                rec.image_use(image, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
+                let cb = rec.cmd();
+                stamp(cb, 0);
+                unsafe { c.device.cmd_copy_image_to_buffer(cb, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, stage_a, &region) };
+                stamp(cb, 1);
+                record_tile(cb, &[Job { src: addr_a, dst: arena_addr, words }]).unwrap();
+                stamp(cb, 2);
+                record(cb, &[Job { src: arena_addr, dst: addr_b, words }]).unwrap();
+                stamp(cb, 3);
+                rec.image_use(image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
+                let cb = rec.cmd();
+                unsafe { c.device.cmd_copy_buffer_to_image(cb, stage_b, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region) };
+                stamp(cb, 4);
+                rec.submit_wait().unwrap();
+                let mut t = [0u64; 5];
+                unsafe { c.device.get_query_pool_results(pool, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.unwrap();
+                let us = |a: u64, b: u64| (b - a) as f64 * f64::from(c.limits.timestamp_period) / 1000.0;
+                stages.push([us(t[0], t[1]), us(t[1], t[2]), us(t[2], t[3]), us(t[3], t[4])]);
+            }
+            let warm = |i: usize| stages[1..].iter().map(|s| s[i]).sum::<f64>() / (stages.len() - 1) as f64;
+            eprintln!(
+                "handoff_stages: {w}x{h} RGBA16F mode 27, one {} MB cell, warm mean us: copy_image_to_buffer {:.0}, tile kernel {:.0}, detile kernel {:.0}, copy_buffer_to_image {:.0}; total {:.0}",
+                layout.slice_size >> 20, warm(0), warm(1), warm(2), warm(3), warm(0) + warm(1) + warm(2) + warm(3)
+            );
+            unsafe { c.device.destroy_query_pool(pool, None) };
+        }
+    }
+
     /// Needs a device: `cargo test ... recorders_made_and_dropped -- --ignored`. Threads that each make a recorder, run one submission and
     /// drop it (what every device test does) beside each other: nothing is lost and every thread reads what its own work wrote. A drop
     /// that waits for the whole device while another thread submits breaks Vulkan's rule that a queue is used by one thread at a time

@@ -1431,6 +1431,14 @@ fn last_level_past_the_chain_clamps_and_backwards_ranges_stay_named() {
         w[5] = max_mip << 4;
         texture_spec_view(&w, false, ImageUses::default(), storage)
     };
+    // The census row of the clamp (bit 7) counts exactly the T#s the clamp changes.
+    let notes = |base: u32, last: u32, max_mip: u32| {
+        let mut w = good();
+        w[3] = (w[3] & !(0xff << 12)) | (base << 12) | (last << 16);
+        w[5] = max_mip << 4;
+        inert_notes(&w) >> 7 & 1
+    };
+    assert_eq!((notes(0, 5, 3), notes(0, 3, 3), notes(0, 2, 3), notes(0, 5, 0), notes(4, 5, 3)), (1, 0, 0, 0, 0));
     for last in 3..7 {
         let s = r(0, last, 3, false).unwrap();
         assert_eq!((s.levels, s.base_level, s.view_levels, s.t.last_level), (4, 0, 4, 3), "last {last}");

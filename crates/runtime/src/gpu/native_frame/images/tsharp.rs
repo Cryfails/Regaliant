@@ -114,6 +114,9 @@ pub(super) fn inert_notes(words: &[u32; 8]) -> u16 {
     }
     let ty = words[3] >> 28;
     bits |= u16::from(words[5] & array_pitch_inert(ty) != 0) << 6;
+    // A LAST_LEVEL past a named chain (MAX_MIP) with the BASE_LEVEL inside it: the view ends at MAX_MIP (R8a, `clamped_last_level`).
+    let (base, last, max_mip) = ((words[3] >> 12) & 0xf, (words[3] >> 16) & 0xf, (words[5] >> 4) & 0xf);
+    bits |= u16::from(clamped_last_level(base, last, max_mip) != last) << 7;
     // A 1D T# is a height-1 image: its HEIGHT field is not read (R6).
     bits |= u16::from(matches!(ty, 8 | 12) && (words[2] >> 14) & 0x3fff != 0) << 8;
     bits

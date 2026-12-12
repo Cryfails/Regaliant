@@ -55,6 +55,9 @@ pub mod refusal {
     pub const RECT_GEOMETRY: &str = "rect_list_geometry_unoffered";
     /// A rect-list draw whose vertex stage is a batched one: its batch varying is not in the parameter mask the geometry stage passes.
     pub const RECT_BATCHED: &str = "rect_list_vs_batched";
+    /// A rect-list draw whose vertex stage writes the layer or the viewport index, with no free location left for the varying that carries it
+    /// to the geometry stage (all 32 are the stage's parameters).
+    pub const RECT_VS_OUT: &str = "rect_list_vs_output_unpassed";
 }
 
 /// What a draw's pixel stage keeps so a second form can be made of it: its program and its translation (spec, plan, output).
@@ -141,17 +144,31 @@ pub struct FormRequest<'a> {
 pub struct RectRequest<'a> {
     pub vertex: &'a FormSource,
     pub ps_in_mask: u32,
+    /// The barycentric geometry stage's inputs when the pixel stage reads per vertex values on a device without fragment barycentrics
+    /// (`Output::bary_gs`): the rect form's geometry stage then also makes them (`rectgs::bary_gs_with`).
+    pub bary: Option<&'a translate::gs::BaryIo>,
+    /// The vertex a rectangle's layer and viewport index come from is the last of its three (PA_SU_SC_MODE_CNTL.PROVOKING_VTX_LAST), not the first.
+    pub provoking_last: bool,
     pub base: &'a Arc<GraphicsProgram>,
 }
 
-/// The identity of a rect form: the raw handles of the program's vertex object and pixel object (0 for none). The geometry stage is a function of
-/// the vertex translation and the pixel input mask, and both are fixed by the objects.
-pub type RectKey = (u64, u64);
+/// What the rect builder is given besides the vertex stage and the program (`RectRequest`, owned for the worker).
+#[derive(Clone, Debug)]
+pub struct RectParams {
+    pub ps_in_mask: u32,
+    pub bary: Option<translate::gs::BaryIo>,
+    pub provoking_last: bool,
+}
+
+/// The identity of a rect form: the raw handles of the program's vertex object and pixel object (0 for none), and whether the provoking vertex is the last.
+/// The geometry stage is a function of the vertex translation, the pixel input mask and the pixel stage's barycentric inputs, and all three are fixed by
+/// the objects; the provoking vertex is the one draw state the geometry stage depends on.
+pub type RectKey = (u64, u64, bool);
 
 impl RectRequest<'_> {
     pub fn key(&self) -> RectKey {
         use ash::vk::Handle;
-        (self.base.vertex.as_raw(), self.base.pixel.map_or(0, |p| p.as_raw()))
+        (self.base.vertex.as_raw(), self.base.pixel.map_or(0, |p| p.as_raw()), self.provoking_last)
     }
 }
 
@@ -184,7 +201,7 @@ struct Job {
 struct RectJob {
     key: RectKey,
     vertex: FormSource,
-    ps_in_mask: u32,
+    params: RectParams,
     base: Arc<GraphicsProgram>,
 }
 
@@ -195,7 +212,7 @@ enum Work {
 }
 
 /// How a rect form is made from a request (the worker calls it). The Vulkan one is [`build_rect`]; a test passes its own.
-pub type RectBuilder = dyn Fn(&FormSource, u32, &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> + Send + Sync;
+pub type RectBuilder = dyn Fn(&FormSource, &RectParams, &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> + Send + Sync;
 
 struct Shared {
     forms: Mutex<HashMap<FormKey, State>>,
@@ -239,7 +256,7 @@ impl FormService {
                     // A builder that panics refuses its form by name; a replay waiting on it must not wait for ever.
                     let made = match &work {
                         Work::Pixel(job) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder(&job.key, &job.src, &job.base))).unwrap_or(Err(refusal::PANICKED)),
-                        Work::Rect(job) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rect_builder(&job.vertex, job.ps_in_mask, &job.base))).unwrap_or(Err(refusal::PANICKED)),
+                        Work::Rect(job) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rect_builder(&job.vertex, &job.params, &job.base))).unwrap_or(Err(refusal::PANICKED)),
                     };
                     let state = match made {
                         Ok(p) => {
@@ -330,7 +347,8 @@ impl FormService {
                 return Form::Refused(refusal::BUDGET);
             }
             rects.insert(key, State::Pending);
-            let job = Work::Rect(RectJob { key, vertex: req.vertex.clone(), ps_in_mask: req.ps_in_mask, base: Arc::clone(req.base) });
+            let params = RectParams { ps_in_mask: req.ps_in_mask, bary: req.bary.cloned(), provoking_last: req.provoking_last };
+            let job = Work::Rect(RectJob { key, vertex: req.vertex.clone(), params, base: Arc::clone(req.base) });
             let sent = self.tx.lock().as_ref().is_some_and(|tx| tx.send(job).is_ok());
             if !sent {
                 rects.insert(key, State::Refused(refusal::CREATE));
@@ -397,7 +415,8 @@ pub fn build(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Re
 /// stored program's vertex module made again as a vertex object that may be followed by the geometry stage. The program returned is the one it was
 /// made from with those two objects in place; its pixel object is the same one. Logs `form_ready rect` with the create time (once per key, on the
 /// worker). Cost on the device: one geometry invocation per rectangle that emits four vertices.
-pub fn build_rect(vs: &FormSource, ps_in_mask: u32, base: &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> {
+pub fn build_rect(vs: &FormSource, params: &RectParams, base: &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> {
+    let ps_in_mask = params.ps_in_mask;
     let objects = base.objects.ok_or(refusal::NO_SOURCE)?;
     let c = crate::gpu::vk::ctx();
     let d = c.direct.as_ref().ok_or(refusal::CREATE)?;
@@ -410,13 +429,26 @@ pub fn build_rect(vs: &FormSource, ps_in_mask: u32, base: &Arc<GraphicsProgram>)
         return Err(refusal::RECT_BATCHED);
     }
     let start = Instant::now();
-    let geometry = translate::gs::rect_list_gs(out.param_mask, out.param_mask | ps_in_mask, vs.tr.spec.clip_planes);
+    // The vertex stage's layer and viewport index (PA_CL_VS_OUT_CNTL USE_VTX_RENDER_TARGET_INDX and USE_VTX_VIEWPORT_INDX): a geometry stage cannot read a
+    // vertex stage's `Layer` or `ViewportIndex` built-in, so the vertex module writes each as a flat varying at a free location and the geometry stage
+    // writes the built-in from it (`rectgs::builtins_to_varyings`, `RectPass`). One extra output of the vertex stage per value, nothing else.
+    let layout = translate::posexport::Layout::of(vs.tr.spec.vs_out.unwrap_or(0));
+    let wanted = super::rectgs::RectPass::at_free_locations(out.param_mask, layout.layer(), layout.viewport(), params.provoking_last).ok_or(refusal::RECT_VS_OUT)?;
+    let (vertex_module, pass) = if wanted.any() {
+        super::rectgs::builtins_to_varyings(&out.spirv, &wanted).map_err(|_| refusal::TRANSLATE)?
+    } else {
+        (out.spirv.clone(), wanted)
+    };
+    let geometry = match params.bary.as_ref() {
+        Some(io) => super::rectgs::bary_gs_with(out.param_mask, ps_in_mask, io, false, vs.tr.spec.clip_planes, Some(&pass)),
+        None => super::rectgs::rect_list_gs_with(out.param_mask, out.param_mask | ps_in_mask, vs.tr.spec.clip_planes, &pass),
+    };
     crate::gpu::spirv_code::float_check(&geometry)?;
     let geometry_words = crate::gpu::spirv_code::module_code_for_objects(&geometry);
     if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&geometry_words)) {
         return Err(missing.detail());
     }
-    let vertex_words = crate::gpu::spirv_code::module_code_for_objects(&out.spirv);
+    let vertex_words = crate::gpu::spirv_code::module_code_for_objects(&vertex_module);
     let subgroup = c.wants_subgroup32(ash::vk::ShaderStageFlags::VERTEX).then_some(32);
     let (vertex, gs) = unsafe { d.create_rect_form(&objects.interface(), &vertex_words, subgroup, &geometry_words, base.pixel.is_some()) }.map_err(|_| refusal::CREATE)?;
     let mut p = (**base).clone();

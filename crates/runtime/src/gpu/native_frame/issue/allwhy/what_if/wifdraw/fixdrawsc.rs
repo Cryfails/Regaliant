@@ -217,7 +217,7 @@ static VGT_INDX_OFFSET_NO_GATE: std::sync::OnceLock<bool> = std::sync::OnceLock:
 
 /// GE_INDX_OFFSET (uconfig 0x30928, 32 bits: `INDX_OFFSET` 31:0) is the draw's index offset and the recorder takes every value as Vulkan's `vertexOffset`
 /// (`draw.rs` `index_offset_of`), so its zero-only rule (part 48 of `draw.vgt.field`) is gone: no value of the register moves the gate, and the what-if
-/// records the parts around it (47 and 49) and none for 48. The only draws it refuses are the ones whose offset cannot be added (`ge_indx_offset_indirect`).
+/// records the parts around it (47 and 49) and none for 48. No draw refuses it (an indirect draw's args job adds it to every record, `rdna::kernels::ARGS_ADD_VERTEX`; the named stop `ge_indx_offset_indirect` is gone).
 fn ge_indx_offset_has_no_draw_gate() -> bool {
     const INDX_OFFSET: u32 = 0x30928;
     let base = native_regs(decompress_regs());

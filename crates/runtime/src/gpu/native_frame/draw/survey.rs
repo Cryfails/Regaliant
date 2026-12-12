@@ -1605,7 +1605,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let pixel = production(shadow.as_deref_mut(), STAGE_BIND, 2, None,
             program_binding_check::<true>(program, ProgramBinding::Pixel(pair)));
         observe_result(pixel, evidence);
-        match resolver_jobs(pair, issue) {
+        match resolver_jobs(pair, issue, c.regs) {
             Ok(jobs) => {
                 if let Some(visit) = &mut shadow {
                     production(Some(visit), DRAW_RESOLVE_JOBS, 0, Some(jobs as u64), resolver_jobs_fit_check::<true>(jobs));

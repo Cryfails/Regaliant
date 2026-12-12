@@ -3654,6 +3654,33 @@ pub static ARGS_INDEX_APPEND_FIRST: u32 = 32;
 pub static ARGS_INDEX_GENERATE: u32 = 64;
 /// The most output indices one index-form job makes (the job is one invocation that loops over them).
 pub static ARGS_INDEX_PER_JOB: u32 = 256;
+/// The rebase of the index form (dword [`ARGS_INDEX_DELTA`], the index form's otherwise unused index-elements dword): every output that is not the
+/// restart index is the element minus this (wrapping, 32 bits). With it a 32-bit range whose compare value `C` is not all ones is exact: the
+/// element equal to `C` becomes 0xFFFFFFFF (Vulkan's restart) and every other element maps to a different non-restart value, because
+/// `element - (C + 1)` is 0xFFFFFFFF only for `C`; the draw adds `C + 1` back with its `vertexOffset` (Vulkan: `vertexOffset` is "the value added to
+/// the vertex index before indexing into the vertex buffer", a 32-bit two's complement sum).
+pub static ARGS_INDEX_DELTA: u32 = ARGS_INDEX_ELEMS;
+/// The walking index form (one job, one invocation, `count` output slots): the source elements (dword [`ARGS_INDEX_SRC_ELEMS`] of them, `src_stride`
+/// bytes apart) are read in order and written compacted, so a restart can change what comes after it. Flag [`ARGS_INDEX_WALK_LOOP`]: a line loop
+/// with the primitive restart: each restart-delimited segment of two or more elements is followed by its own first element (the closing line)
+/// and every restart element stays a restart (0xFFFFFFFF), the rest of the slots are restarts (a strip ends at a restart and a trailing restart
+/// draws nothing). Flag [`ARGS_INDEX_WALK_RECT`]: a rectangle list with the primitive restart: a restart ends the current rectangle, so only
+/// the complete groups of three elements of a segment are written and every other slot is a group of three zeros (a rectangle with three equal
+/// corners has no area). The compare value is dword [`ARGS_INDEX_RESET`] (a restart element is one equal to it), the rebase [`ARGS_INDEX_DELTA`].
+pub static ARGS_INDEX_WALK_LOOP: u32 = 128;
+pub static ARGS_INDEX_WALK_RECT: u32 = 256;
+/// Flag of the record forms (`ARGS_FORM_DRAW`, `ARGS_FORM_INDEXED`, `ARGS_FORM_IDS`): dword [`ARGS_ADD_VALUE`] (the group limit y, unused by the draw forms) is added
+/// to every output record's vertex word (the first vertex of a draw, the vertex offset of an indexed one), 32 bit wrapping. The record's own vertex word
+/// is still checked as before (it is the packet's word that reaches no shader).
+pub static ARGS_ADD_VERTEX: u32 = 512;
+pub static ARGS_ADD_VALUE: u32 = ARGS_LIMITS + 1;
+/// Flag of the record forms `ARGS_FORM_DRAW` and `ARGS_FORM_INDEXED`: the closing lines of an indirect line loop. Each source record (count, instances,
+/// first, ..) makes ONE output record of the indexed form that draws the line from the record's last index to its first (`indexCount` 2, `firstIndex`
+/// 2 * the record's ordinal, `vertexOffset` the value of [`ARGS_ADD_VERTEX`]), and two 32-bit indices at the dst + 20 * `count` + 8 * ordinal
+/// (`pair`: the last index of the record, then the first). An indexed record's indices are read from the bound range (its base address is the job's
+/// local dwords 0 and 1 [`ARGS_LOCAL`], its element width in bytes dword 2); a record of a draw that is not indexed has the vertex numbers themselves.
+/// A record of fewer than two indices (or one the draw's own record checks refuse) draws no instance.
+pub static ARGS_CLOSE_LOOP: u32 = 1024;
 /// Flags: the record's vertex word (first vertex, or the vertex offset of an indexed record) and its first instance word reach no
 /// shader (the packet's location for it is 0), so a nonzero one is refused; the dispatch's sizes are threads; the count word.
 pub static ARGS_ZERO_VERTEX: u32 = 1;
@@ -4282,6 +4309,49 @@ fn index_form_output_maps_only_the_compare_value_and_widens_every_other_element(
     }
 }
 
+/// The 32-bit custom compare (`ARGS_INDEX_DELTA`): with the rebase `C + 1` the element equal to the compare value `C` is the restart index, every other
+/// element (the all-ones one included) is a different non-restart value, and the draw's vertex offset `C + 1` gives back the element exactly (the sum
+/// wraps in 32 bits like Vulkan's `vertexOffset`).
+#[test]
+fn index_form_rebase_keeps_every_32_bit_element_exact_and_makes_only_the_compare_value_a_restart() {
+    for compare in [0u32, 1, 0x1234_5678, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFD, 0xFFFF_FFFE] {
+        let delta = compare.wrapping_add(1);
+        for element in [0u32, 1, 2, compare.wrapping_sub(1), compare, compare.wrapping_add(1), 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFE, u32::MAX] {
+            let out = index_form_output_rebased(element, 0, 4, true, compare, None, delta);
+            if element == compare {
+                assert_eq!(out, u32::MAX, "compare {compare:#x}");
+            } else {
+                assert_ne!(out, u32::MAX, "compare {compare:#x} element {element:#x}");
+                assert_eq!(out.wrapping_add(delta), element, "compare {compare:#x} element {element:#x}");
+            }
+        }
+    }
+    // Must change nothing: no rebase is the plain form.
+    for element in [0u32, 5, u32::MAX] {
+        assert_eq!(index_form_output_rebased(element, 0, 4, true, 9, None, 0), index_form_output(element, 0, 4, true, 9, None));
+    }
+}
+
+/// The walking forms on the CPU: a line loop closes every restart-delimited segment of two or more elements on its own first element (the last one
+/// too), a segment of one element has no line, a restart stays a restart and the rest is padding; a rectangle list keeps the complete groups of
+/// three of a segment and drops the incomplete one at a restart.
+#[test]
+fn index_walk_closes_each_loop_segment_and_keeps_only_complete_rectangles() {
+    let r: u32 = 0xFF;
+    let m = u32::MAX;
+    // 5 6 7 | 8 | 9 10 -> (5 6 7 5) r (8) r (9 10 9)
+    assert_eq!(index_walk_cpu(&[5, 6, 7, r, 8, r, 9, 10], r, 0, 13, true), vec![5, 6, 7, 5, m, 8, m, 9, 10, 9, m, m, m]);
+    // Two elements make the shortest loop; a lone element and an empty segment make nothing but the restart.
+    assert_eq!(index_walk_cpu(&[1, 2], r, 0, 3, true), vec![1, 2, 1]);
+    assert_eq!(index_walk_cpu(&[r, r, 3, r], r, 0, 6, true), vec![m, m, 3, m, m, m]);
+    // The rebase applies to every element and the closing one.
+    assert_eq!(index_walk_cpu(&[10, 11, 12], r, 10, 4, true), vec![0, 1, 2, 0]);
+    // Rectangles: 1 2 3 4 | 5 6 7 8 9 -> (1 2 3) (5 6 7), padded with zero groups; nothing of an incomplete one.
+    assert_eq!(index_walk_cpu(&[1, 2, 3, 4, r, 5, 6, 7, 8, 9], r, 0, 9, false), vec![1, 2, 3, 5, 6, 7, 0, 0, 0]);
+    assert_eq!(index_walk_cpu(&[1, 2, r, 3, 4, 5], r, 0, 6, false), vec![3, 4, 5, 0, 0, 0]);
+    assert_eq!(index_walk_cpu(&[1, 2, 3], r, 0, 3, false), vec![1, 2, 3]);
+}
+
 #[test]
 fn draw_argument_selection_retains_each_count_boundary() {
     for count in [0, 1, 20, u32::MAX] {
@@ -4306,6 +4376,11 @@ pub fn desc_resolve_probe() -> Vec<u32> {
 /// 32-bit word that holds the element, `addr_low` the low bits of the element's byte address, `width` its width in bytes (1, 2 or 4), `restart` and
 /// `reset` the compare, `generated` the ordinal of a generated index (no source).
 pub fn index_form_output(word: u32, addr_low: u32, width: u32, restart: bool, reset: u32, generated: Option<u32>) -> u32 {
+    index_form_output_rebased(word, addr_low, width, restart, reset, generated, 0)
+}
+
+/// [`index_form_output`] with the rebase: an output that is not the restart index is the element minus `delta` (wrapping).
+pub fn index_form_output_rebased(word: u32, addr_low: u32, width: u32, restart: bool, reset: u32, generated: Option<u32>, delta: u32) -> u32 {
     let raw = match generated {
         Some(ordinal) => ordinal,
         None => {
@@ -4317,7 +4392,7 @@ pub fn index_form_output(word: u32, addr_low: u32, width: u32, restart: bool, re
             (word >> ((addr_low & 3) * 8)) & mask
         }
     };
-    if restart && raw == reset { u32::MAX } else { raw }
+    if restart && raw == reset { u32::MAX } else { raw.wrapping_sub(delta) }
 }
 
 /// One output of the index form (`ARGS_FORM_INDEX`): `i` is the output's place in the job, `d` its address, `s` the address of source element `i`
@@ -4339,7 +4414,12 @@ fn index_record(k: &mut K, job: Word, flags: Word, src: Word, sstride: Word, s: 
     let closing = k.and(append, at_end)?;
     k.if_else(
         generate,
-        |k| k.put32(scratch, ordinal),
+        |k| {
+            // A generated closing output (a line loop of a draw that is not indexed) is vertex 0 again; every other one is its own ordinal.
+            let z = k.c(0);
+            let g = k.b.select(k.u32t, None, closing, z, ordinal)?;
+            k.put32(scratch, g)
+        },
         |k| {
             // The closing output reads element 0: the base is `src` less the first ordinal's bytes (the job's `src` is element `first`).
             let first64 = k.b.u_convert(k.u64t, None, first)?;
@@ -4369,8 +4449,186 @@ fn index_record(k: &mut K, job: Word, flags: Word, src: Word, sstride: Word, s: 
     let same = k.eq(v, reset)?;
     let hit = k.and(restart, same)?;
     let ones = k.c(u32::MAX);
-    let out = k.b.select(k.u32t, None, hit, ones, v)?;
+    // The rebase (`ARGS_INDEX_DELTA`): 0 for an 8 or 16-bit range, the compare value plus one for a 32-bit custom compare.
+    let delta = k.ld_at(job, 4 * u64::from(ARGS_INDEX_DELTA))?;
+    let moved = k.b.i_sub(k.u32t, None, v, delta)?;
+    let out = k.b.select(k.u32t, None, hit, ones, moved)?;
     k.st(d, out)
+}
+
+/// The element at byte address `from` (a 64-bit value) of width `sstride` (1, 2 or 4), zero extended: the word that holds it, shifted and masked.
+fn index_element(k: &mut K, from: Word, sstride: Word) -> Rr<Word> {
+    let not3 = k.k64(!3u64);
+    let word_at = k.b.bitwise_and(k.u64t, None, from, not3)?;
+    let word = k.ld(word_at)?;
+    let low = k.lo(from)?;
+    let low = k.mask(low, 3)?;
+    let eight = k.c(8);
+    let shift = k.b.i_mul(k.u32t, None, low, eight)?;
+    let raw = k.b.shift_right_logical(k.u32t, None, word, shift)?;
+    let (one, two) = (k.c(1), k.c(2));
+    let (m8, m16, m32) = (k.c(0xFF), k.c(0xFFFF), k.c(u32::MAX));
+    let is1 = k.eq(sstride, one)?;
+    let is2 = k.eq(sstride, two)?;
+    let wide = k.b.select(k.u32t, None, is2, m16, m32)?;
+    let mask = k.b.select(k.u32t, None, is1, m8, wide)?;
+    k.b.bitwise_and(k.u32t, None, raw, mask)
+}
+
+/// One output slot of the walking index form: `value` goes to slot `w` of the block when the slot is inside the job's `count` slots (a slot past it is
+/// never written), and the write position moves on.
+fn walk_put(k: &mut K, blk: Word, count: Word, v_w: Word, value: Word) -> Rr<()> {
+    let w = k.get32(v_w)?;
+    let fits = k.b.u_less_than(k.bool_, None, w, count)?;
+    k.if_(fits, |k| {
+        let a = k.dw(blk, w)?;
+        k.st(a, value)
+    })?;
+    let one = k.c(1);
+    let next = k.add(w, one)?;
+    k.put32(v_w, next)
+}
+
+/// The walking index form (`ARGS_INDEX_WALK_LOOP`, `ARGS_INDEX_WALK_RECT`): one invocation reads the source elements in order and writes the output
+/// compacted, `count` slots (the rest of them padded). Every step reads one element and writes at most three words; the slots written never pass `count`.
+/// `vars`: six function variables (write position, elements in the segment, the segment's first output, the two pending corners of a group, the source
+/// ordinal). The line loop of a restart-delimited segment of two or more elements ends with the segment's first output again; the rectangle list drops
+/// the incomplete group at a restart. See [`index_walk_cpu`] for the same arithmetic on the CPU.
+#[allow(clippy::too_many_arguments)]
+fn index_walk(k: &mut K, job: Word, flags: Word, src: Word, sstride: Word, blk: Word, count: Word, vars: [Word; 6]) -> Rr<()> {
+    let [v_w, v_seg, v_first, v_p0, v_p1, v_i] = vars;
+    let zero = k.c(0);
+    let one = k.c(1);
+    let two = k.c(2);
+    let three = k.c(3);
+    let ones = k.c(u32::MAX);
+    let reset = k.ld_at(job, 4 * u64::from(ARGS_INDEX_RESET))?;
+    let n = k.ld_at(job, 4 * u64::from(ARGS_INDEX_SRC_ELEMS))?;
+    let delta = k.ld_at(job, 4 * u64::from(ARGS_INDEX_DELTA))?;
+    let f_loop = k.mask(flags, ARGS_INDEX_WALK_LOOP)?;
+    let is_loop = k.ne(f_loop, zero)?;
+    for v in vars {
+        k.put32(v, zero)?;
+    }
+    k.while_(
+        |k| {
+            let i = k.get32(v_i)?;
+            k.b.u_less_than(k.bool_, None, i, n)
+        },
+        |k| {
+            let i = k.get32(v_i)?;
+            let i64_ = k.b.u_convert(k.u64t, None, i)?;
+            let ss = k.b.u_convert(k.u64t, None, sstride)?;
+            let off = k.b.i_mul(k.u64t, None, i64_, ss)?;
+            let from = k.b.i_add(k.u64t, None, src, off)?;
+            let e = index_element(k, from, sstride)?;
+            let hit = k.eq(e, reset)?;
+            k.if_else(
+                hit,
+                |k| {
+                    k.if_(is_loop, |k| {
+                        let seg = k.get32(v_seg)?;
+                        let long = k.b.u_greater_than_equal(k.bool_, None, seg, two)?;
+                        k.if_(long, |k| {
+                            let f = k.get32(v_first)?;
+                            walk_put(k, blk, count, v_w, f)
+                        })?;
+                        walk_put(k, blk, count, v_w, ones)
+                    })?;
+                    k.put32(v_seg, zero)
+                },
+                |k| {
+                    let m = k.b.i_sub(k.u32t, None, e, delta)?;
+                    let seg = k.get32(v_seg)?;
+                    k.if_else(
+                        is_loop,
+                        |k| {
+                            walk_put(k, blk, count, v_w, m)?;
+                            let first_of_segment = k.eq(seg, zero)?;
+                            k.if_(first_of_segment, |k| k.put32(v_first, m))
+                        },
+                        |k| {
+                            let phase = k.b.u_mod(k.u32t, None, seg, three)?;
+                            let is0 = k.eq(phase, zero)?;
+                            let is1 = k.eq(phase, one)?;
+                            k.if_else(is0, |k| k.put32(v_p0, m), |k| {
+                                k.if_else(is1, |k| k.put32(v_p1, m), |k| {
+                                    let p0 = k.get32(v_p0)?;
+                                    let p1 = k.get32(v_p1)?;
+                                    walk_put(k, blk, count, v_w, p0)?;
+                                    walk_put(k, blk, count, v_w, p1)?;
+                                    walk_put(k, blk, count, v_w, m)
+                                })
+                            })
+                        },
+                    )?;
+                    let next = k.add(seg, one)?;
+                    k.put32(v_seg, next)
+                },
+            )?;
+            k.bump(v_i)
+        },
+    )?;
+    // The last segment of a loop that no restart ended closes on its own first output too.
+    k.if_(is_loop, |k| {
+        let seg = k.get32(v_seg)?;
+        let long = k.b.u_greater_than_equal(k.bool_, None, seg, two)?;
+        k.if_(long, |k| {
+            let f = k.get32(v_first)?;
+            walk_put(k, blk, count, v_w, f)
+        })
+    })?;
+    // The slots after the last output: restarts for the loop (a strip ends at a restart and a trailing restart draws nothing), zeros for the
+    // rectangle list (a group of three equal corners has no area).
+    k.while_(
+        |k| {
+            let w = k.get32(v_w)?;
+            k.b.u_less_than(k.bool_, None, w, count)
+        },
+        |k| {
+            let pad = k.b.select(k.u32t, None, is_loop, ones, zero)?;
+            walk_put(k, blk, count, v_w, pad)
+        },
+    )
+}
+
+/// What [`index_walk`] writes, on the CPU, for the tests: `elems` are the source elements (already zero extended), `reset` the compare value,
+/// `delta` the rebase, `slots` the output length, `lines` true for a line loop and false for a rectangle list.
+pub fn index_walk_cpu(elems: &[u32], reset: u32, delta: u32, slots: usize, lines: bool) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let (mut seg, mut first, mut p0, mut p1) = (0u32, 0u32, 0u32, 0u32);
+    for &e in elems {
+        if e == reset {
+            if lines {
+                if seg >= 2 {
+                    out.push(first);
+                }
+                out.push(u32::MAX);
+            }
+            seg = 0;
+        } else {
+            let m = e.wrapping_sub(delta);
+            if lines {
+                out.push(m);
+                if seg == 0 {
+                    first = m;
+                }
+            } else {
+                match seg % 3 {
+                    0 => p0 = m,
+                    1 => p1 = m,
+                    _ => out.extend([p0, p1, m]),
+                }
+            }
+            seg += 1;
+        }
+    }
+    if lines && seg >= 2 {
+        out.push(first);
+    }
+    out.resize(slots.max(out.len()), if lines { u32::MAX } else { 0 });
+    out.truncate(slots);
+    out
 }
 
 /// The args job's body (one invocation, the records of one command in a loop): copies each record to the engine ring and refuses,
@@ -4384,7 +4642,7 @@ fn index_record(k: &mut K, job: Word, flags: Word, src: Word, sstride: Word, s: 
 /// The first failing record's code is the invocation's failure (the caller appends one HOLE entry); every failing record is zeroed.
 /// With a count word the records copied are the first `min(count word, count)` and that number is written to the ring.
 fn args_body(
-    k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word, probe: Option<(Word, Word, [u32; 2])>,
+    k: &mut K, job: Word, blk: Word, ai_v: Word, an_v: Word, w4v: Word, walk: [Word; 6], probe: Option<(Word, Word, [u32; 2])>,
 ) -> Rr<()> {
     let zero = k.c(0);
     let one = k.c(1);
@@ -4426,6 +4684,20 @@ fn args_body(
         let c = k.c(ARGS_FORM_INDEXED);
         k.eq(form, c)?
     };
+    // The vertex word every output record adds (`ARGS_ADD_VERTEX`): GE_INDX_OFFSET and the rebase of a 32-bit custom compare; 0 without the flag.
+    let f_add = k.mask(flags, ARGS_ADD_VERTEX)?;
+    let add_on = k.ne(f_add, zero)?;
+    let add_v = k.ld_at(job, 4 * u64::from(ARGS_ADD_VALUE))?;
+    let add_amt = k.b.select(k.u32t, None, add_on, add_v, zero)?;
+    let f_close = k.mask(flags, ARGS_CLOSE_LOOP)?;
+    let close = k.ne(f_close, zero)?;
+    // The walking index forms are one invocation over their own slots: the record loop below then has nothing to do.
+    let f_walk = k.mask(flags, ARGS_INDEX_WALK_LOOP | ARGS_INDEX_WALK_RECT)?;
+    let walking = k.ne(f_walk, zero)?;
+    k.if_(walking, |k| {
+        index_walk(k, job, flags, src, sstride, blk, count, walk)?;
+        k.put32(an_v, zero)
+    })?;
     k.put32(ai_v, zero)?;
     k.while_(
         |k| {
@@ -4505,7 +4777,7 @@ fn args_body(
                             // firstInstance).
                             let id = k.ld_at(s, 0)?;
                             let index_count = k.ld_at(job, 4 * u64::from(ARGS_IDS_INDEX_COUNT))?;
-                            for (j, v) in [index_count, one, zero, zero, id].into_iter().enumerate() {
+                            for (j, v) in [index_count, one, zero, add_amt, id].into_iter().enumerate() {
                                 let a = k.at(d, 4 * j as u64)?;
                                 k.st(a, v)?;
                             }
@@ -4539,14 +4811,80 @@ fn args_body(
                         k.if_(ok, |k| k.b.store(k.g_fail, code, None, []))
                     })?;
                     let inst = k.b.select(k.u32t, None, bad, zero, w1)?;
-                    for (j, v) in [w0, inst, w2, w3].into_iter().enumerate() {
-                        let a = k.at(d, 4 * j as u64)?;
-                        k.st(a, v)?;
-                    }
-                    k.if_(is_indexed, |k| {
-                        let a = k.at(d, 16)?;
-                        k.st(a, w4)
-                    })
+                    // The vertex word of the output: an indexed record's vertex offset (word 3) or a draw's first vertex (word 2) plus `add_amt`.
+                    let w2a = k.add(w2, add_amt)?;
+                    let w3a = k.add(w3, add_amt)?;
+                    let o2 = k.b.select(k.u32t, None, is_indexed, w2, w2a)?;
+                    let o3 = k.b.select(k.u32t, None, is_indexed, w3a, w3)?;
+                    k.if_else(
+                        close,
+                        |k| {
+                            // The closing line of an indirect line loop (`ARGS_CLOSE_LOOP`): an indexed record of the two indices (last, first) of this record.
+                            let two = k.c(2);
+                            let more = k.b.u_greater_than(k.bool_, None, w0, one)?;
+                            let fine = k.b.logical_not(k.bool_, None, bad)?;
+                            let live = k.and(more, fine)?;
+                            let inst2 = k.b.select(k.u32t, None, live, w1, zero)?;
+                            let first_index = k.b.i_mul(k.u32t, None, i, two)?;
+                            for (j, v) in [two, inst2, first_index, add_amt, inst_word].into_iter().enumerate() {
+                                let a = k.at(d, 4 * j as u64)?;
+                                k.st(a, v)?;
+                            }
+                            let rec64 = k.b.u_convert(k.u64t, None, count)?;
+                            let twenty = k.k64(20);
+                            let eight = k.k64(8);
+                            let past_records = k.b.i_mul(k.u64t, None, rec64, twenty)?;
+                            let pair_base = k.b.i_add(k.u64t, None, blk, past_records)?;
+                            let pair_off = k.b.i_mul(k.u64t, None, i64_, eight)?;
+                            let pair = k.b.i_add(k.u64t, None, pair_base, pair_off)?;
+                            let (p0, p1) = (k.at(pair, 0)?, k.at(pair, 4)?);
+                            k.if_else(
+                                live,
+                                |k| {
+                                    let one_ = k.c(1);
+                                    let last = k.add(w2, w0)?;
+                                    let last = k.b.i_sub(k.u32t, None, last, one_)?;
+                                    k.if_else(
+                                        is_indexed,
+                                        |k| {
+                                            let (bl, bh) = (k.ld_at(job, 4 * u64::from(ARGS_LOCAL))?, k.ld_at(job, 4 * u64::from(ARGS_LOCAL) + 4)?);
+                                            let base = k.join(bl, bh)?;
+                                            let width = k.ld_at(job, 4 * (u64::from(ARGS_LOCAL) + 2))?;
+                                            let w64 = k.b.u_convert(k.u64t, None, width)?;
+                                            let f64_ = k.b.u_convert(k.u64t, None, w2)?;
+                                            let l64 = k.b.u_convert(k.u64t, None, last)?;
+                                            let fo = k.b.i_mul(k.u64t, None, f64_, w64)?;
+                                            let lo_ = k.b.i_mul(k.u64t, None, l64, w64)?;
+                                            let fa = k.b.i_add(k.u64t, None, base, fo)?;
+                                            let la = k.b.i_add(k.u64t, None, base, lo_)?;
+                                            let vf = index_element(k, fa, width)?;
+                                            let vl = index_element(k, la, width)?;
+                                            k.st(p0, vl)?;
+                                            k.st(p1, vf)
+                                        },
+                                        |k| {
+                                            k.st(p0, last)?;
+                                            k.st(p1, w2)
+                                        },
+                                    )
+                                },
+                                |k| {
+                                    k.st(p0, zero)?;
+                                    k.st(p1, zero)
+                                },
+                            )
+                        },
+                        |k| {
+                            for (j, v) in [w0, inst, o2, o3].into_iter().enumerate() {
+                                let a = k.at(d, 4 * j as u64)?;
+                                k.st(a, v)?;
+                            }
+                            k.if_(is_indexed, |k| {
+                                let a = k.at(d, 16)?;
+                                k.st(a, w4)
+                            })
+                        },
+                    )
                         },
                     )
                     })
@@ -5048,6 +5386,7 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
     let (kv, kv2, size_v, lim_v, stride_v, slot_v, bind_v, i_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
     let (entry_v, found_v) = (k.var64(z64)?, k.var64(z64)?);
     let (ai_v, an_v, w4_v) = (k.var32(zero)?, k.var32(zero)?, k.var32(zero)?);
+    let walk_v = [k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?, k.var32(zero)?];
     // The address entry's range kind (`translate::ADDR_RANGE_UNCHECKED`): 1 for a V# that does not check the byte offset.
     let kind_v = k.var32(zero)?;
     let g = k.b.load(v3, None, gid_v, None, [])?;
@@ -5187,7 +5526,7 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
         let args_kind = k.c(JOB_ARGS);
         let is_args = k.eq(kind, args_kind)?;
         let args_probe = probe.zip(texture_bits).map(|((record, enabled), bits)| (record, enabled, [bits[7], bits[8]]));
-        k.if_(is_args, |k| args_body(k, job, blk, ai_v, an_v, w4_v, args_probe))?;
+        k.if_(is_args, |k| args_body(k, job, blk, ai_v, an_v, w4_v, walk_v, args_probe))?;
         // ---- a buffer
         let ok = k.clean()?;
         let do_buf = k.and(is_buf, ok)?;

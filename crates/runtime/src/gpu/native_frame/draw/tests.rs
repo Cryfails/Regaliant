@@ -149,7 +149,10 @@ impl DrawDevice for FakeDev {
                     // (The ids form carries the draw's index count in its first limit.)
                     let ids = if a.form == rdna::kernels::ARGS_FORM_IDS { format!(" ids_index_count={}", a.limits[0]) }
                         else if a.form == rdna::kernels::ARGS_FORM_INDEX { format!(" index_limits={:?}", a.limits) } else { String::new() };
-                    self.log.borrow_mut().push(format!("job Args form={} count={} flags={} src_stride={} index_elems={} guest={:#x} count_src={:#x} dst={}+{:#x}{ids}", a.form, a.count, a.flags, a.src_stride, a.index_elems, a.guest, a.count_src, j.block.0.as_raw(), j.block.1))
+                    // (A job that adds the draw's vertex offset to its records, and one that closes a line loop, say so: the other jobs print as before.)
+                    let add = if a.flags & rdna::kernels::ARGS_ADD_VERTEX != 0 { format!(" add={}", a.limits[1] as i32) } else { String::new() };
+                    let close = if a.flags & rdna::kernels::ARGS_CLOSE_LOOP != 0 { format!(" close_index={:#x} width {}", u64::from(a.local[0]) | u64::from(a.local[1]) << 32, a.local[2]) } else { String::new() };
+                    self.log.borrow_mut().push(format!("job Args form={} count={} flags={} src_stride={} index_elems={} guest={:#x} count_src={:#x} dst={}+{:#x}{ids}{add}{close}", a.form, a.count, a.flags, a.src_stride, a.index_elems, a.guest, a.count_src, j.block.0.as_raw(), j.block.1))
                 }
                 None => self.log.borrow_mut().push(format!("job {:?} out={} expect={}", j.kind, j.out, j.expect)),
             }
@@ -4276,13 +4279,8 @@ fn offset_2_refuses_what_it_cannot_prove_by_name() {
     let mut regs = index_regs(1);
     set(&mut regs, 0x28408, 4);
     go(&regs, 64, 0, 6, refusal::INDEX_OFFSET_UNSUPPORTED);
-    // Restart on a strip with a compare value that is not all ones of the index width: the 16-bit range is rewritten (`indexform`, see
-    // `a_custom_reset_index_is_rewritten_by_the_device_and_the_draw_binds_the_32_bit_range`); over 32-bit indices it stops by name.
-    let mut regs = index_regs(1);
-    regs.set(Space::Uc, 0x242, 6);
-    set(&mut regs, 0x28A94, 1);
-    set(&mut regs, 0x2840C, 0xFFFF_FFFE);
-    go(&regs, 64, 0, 6, refusal::RESTART_INDEX_CUSTOM_32BIT);
+    // Restart on a strip with a compare value that is not all ones of the index width: the range is rewritten (`indexform`, see
+    // `a_custom_reset_index_is_rewritten_by_the_device_and_the_draw_binds_the_32_bit_range`), the 32-bit one too.
     // A save hole under the index range, and a range outside the arena.
     let mut r = indexed_rig();
     r.arena.inner.save_holes.push((GuestRange { base: INDEX_AT, len: 0x10 }, "cpu_write_during_frame".into()));
@@ -4726,9 +4724,9 @@ fn restart_width_masked_all_ones_is_the_vulkan_restart_and_match_all_bits_turns_
                 set(&mut regs, 0x28A94, en);
                 set(&mut regs, 0x2840C, word);
                 let admitted = en & 1 == 0 || if en & 2 == 0 { word & ones == ones } else { word >= ones };
-                // A custom compare value is rewritten at 8 and 16 bits (`indexform`) and stops by name at 32.
-                let want = if admitted || ones != u32::MAX { Verdict::Done } else { Verdict::Skip(refusal::RESTART_INDEX_CUSTOM_32BIT) };
-                assert_eq!(r.offset2(&regs, 64, 0, 6), want, "type {ty} restart word {en:#x} compare {word:#x}");
+                // A custom compare value is rewritten at every width (`indexform`): no compare value of any width stops the draw.
+                let _ = admitted;
+                assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done, "type {ty} restart word {en:#x} compare {word:#x}");
             }
         }
     }
@@ -4797,9 +4795,10 @@ fn a_custom_reset_index_is_rewritten_by_the_device_and_the_draw_binds_the_32_bit
 }
 
 /// A line loop (type 18) is drawn as the line strip over its indices and the first one again: one more index than the draw has, made by the same
-/// device job; fewer than two indices draw nothing; the restart on it, a draw that is not indexed and an indirect draw stop by name.
+/// device job; fewer than two indices draw nothing; a restart on it closes every segment on its own first index (one walking job); a draw that is not
+/// indexed has its indices generated on the device; an indirect draw has one closing line per record from a second args job. Nothing refuses.
 #[test]
-fn a_line_loop_draws_its_indices_and_the_first_again_and_stops_by_name_where_it_cannot() {
+fn a_line_loop_draws_its_indices_and_the_first_again_in_every_draw_form() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     for ty in [0u32, 1] {
         for n in [2u32, 3, 5] {
@@ -4818,42 +4817,106 @@ fn a_line_loop_draws_its_indices_and_the_first_again_and_stops_by_name_where_it_
         let mut r = indexed_rig();
         let mut regs = index_regs(ty);
         regs.set(Space::Uc, 0x242, 18);
-            set(&mut regs, 0x28A08, 8);
+        set(&mut regs, 0x28A08, 8);
         assert_eq!(r.offset2(&regs, 64, 0, 1), Verdict::Done);
         r.close();
         let log = r.take();
         assert!(!log.iter().any(|l| l.starts_with("job Args") || l.starts_with("draw")), "{log:#?}");
-        // The restart on a line loop.
+        // The restart on a line loop: one walking job over the slots (n + n / 2), the compare value of the register, and the draw's strip has the restart.
         let mut r = indexed_rig();
         let mut regs = index_regs(ty);
         regs.set(Space::Uc, 0x242, 18);
-            set(&mut regs, 0x28A08, 8);
+        set(&mut regs, 0x28A08, 8);
         set(&mut regs, 0x28A94, 1);
         set(&mut regs, 0x2840C, 0x1234_5678);
-        assert_eq!(r.offset2(&regs, 64, 0, 4), Verdict::Skip(refusal::LINE_LOOP_RESTART));
+        assert_eq!(r.offset2(&regs, 64, 0, 4), Verdict::Done);
+        r.close();
+        let log = r.take();
+        let compare = if ty == 0 { 0x5678u32 } else { 0x1234_5678 };
+        // (RESTART 16 + WALK_LOOP 128; a 32-bit compare value is rebased by the compare plus one.)
+        let want = format!("job Args form=4 count=6 flags=144 src_stride={} index_elems={}", if ty == 0 { 2 } else { 4 }, if ty == 0 { 0 } else { compare + 1 });
+        assert!(log.iter().any(|l| l.starts_with(&want) && l.ends_with(&format!("index_limits=[{compare}, 4, 0]"))), "{want} in {log:#?}");
+        assert!(log.contains(&"draw_indexed cb1 6".to_string()) || log.iter().any(|l| l.starts_with("draw_offset cb1 indexed 6")), "{log:#?}");
     }
-    // A draw that is not indexed and an indirect one.
+    // A draw that is not indexed: its indices are generated (ordinals 0 .. n-1 and 0 again, flags GENERATE 64 + APPEND_FIRST 32), drawn indexed.
     let mut regs = regs_with(0x10d0980000);
     regs.set(Space::Uc, 0x242, 18);
-            set(&mut regs, 0x28A08, 8);
-    assert_eq!(indexed_rig().auto(&regs), Verdict::Skip(refusal::LINE_LOOP_AUTO));
+    set(&mut regs, 0x28A08, 8);
+    let mut r = indexed_rig();
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("job Args form=4 count=4 flags=96 src_stride=4") && l.ends_with("index_limits=[0, 3, 0]")), "{log:#?}");
+    assert!(log.contains(&"draw_indexed cb1 4".to_string()), "{log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("draw cb1")), "{log:#?}");
+    // ... with GE_INDX_OFFSET as the vertex offset the hardware counts from.
+    regs.set(Space::Uc, 0x24A, 5);
+    let mut r = indexed_rig();
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.contains(&"draw_offset cb1 indexed 4 offset 5".to_string()), "{log:#?}");
+    // An indirect draw: the records' own strips, then one closing line per record from the second args job (ARGS_CLOSE_LOOP 1024, the bound index
+    // range's address and width in its local words) drawn from its own pairs of indices.
     let mut r = indexed_rig();
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
     let mut regs = index_regs(1);
     regs.set(Space::Uc, 0x242, 18);
-            set(&mut regs, 0x28A08, 8);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::LINE_LOOP_INDIRECT));
-    // Over the cap.
+    set(&mut regs, 0x28A08, 8);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("job Args form=1 count=1 flags=1027 src_stride=20") && l.contains(" close_index=0x") && l.ends_with(" width 4")), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("job Args form=1 count=1 flags=3 src_stride=20")), "{log:#?}");
+    let strips = log.iter().position(|l| l == "draw_indexed_indirect cb1 700 0x10 1 20").unwrap_or_else(|| panic!("strips in {log:#?}"));
+    let pairs = log.iter().position(|l| l.starts_with("bind_index cb1 700") && l.contains("UINT32") && l.ends_with("size 8")).unwrap_or_else(|| panic!("pairs in {log:#?}"));
+    let closes = log.iter().rposition(|l| l.starts_with("draw_indexed_indirect cb1 700")).unwrap();
+    assert!(strips < pairs && pairs < closes, "{log:#?}");
+    // A draw that is not indexed has the vertex numbers themselves (no index range).
     let mut r = indexed_rig();
-    let mut regs = index_regs(0);
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 0]);
+    let mut regs = regs_with(0x10d0980000);
     regs.set(Space::Uc, 0x242, 18);
-            set(&mut regs, 0x28A08, 8);
-    assert_eq!(r.offset2(&regs, u32::MAX, 0, 1 << 20), Verdict::Skip(refusal::INDEX_REWRITE_OVER_CAP));
+    set(&mut regs, 0x28A08, 8);
+    assert_eq!(r.array_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("job Args form=0 count=1") && l.contains(" close_index=0x0 width 0")), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("draw_indirect cb1 700")), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("draw_indexed_indirect cb1 700")), "{log:#?}");
+    // The restart on an indirect indexed line loop is the one named stop (`line_loop_indirect_with_restart`); the same registers on a draw that is
+    // not indexed restart nothing.
+    let mut r = indexed_rig();
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
+    let mut regs = index_regs(1);
+    regs.set(Space::Uc, 0x242, 18);
+    set(&mut regs, 0x28A08, 8);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, u32::MAX);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::LINE_LOOP_INDIRECT_RESTART));
+    // Must change nothing: a strip (not a loop) draws no closing records.
+    let mut r = indexed_rig();
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
+    assert_eq!(r.indexed_indirect(&index_regs(1), 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "job Args"), 1, "{log:#?}");
+    assert_eq!(count(&log, "draw_indexed_indirect"), 1, "{log:#?}");
+}
+
+/// A range of any length is rewritten (the cap is gone): a draw of 70000 indices makes jobs that grow with it (`indexform`), one job's count above
+/// 256, and the draw's index count is the output's.
+#[test]
+fn a_rewrite_over_a_million_indices_is_made_by_fewer_larger_jobs_and_stops_nothing() {
+    let r = indexform::IndexRewrite::parallel(u32::MAX / 8, 2, None, true, 0);
+    assert!(r.jobs() as u32 <= indexform::MAX_JOBS);
+    assert!(u64::from(r.per_job()) * r.jobs() as u64 >= u64::from(r.out_elems()));
+    assert_eq!(r.ring_bytes(), 4 * u64::from(u32::MAX / 8 + 1));
 }
 
 /// GE_INDX_OFFSET (uconfig 0x30928) is the draw's index offset: Vulkan's `vertexOffset` for an indexed draw and `firstVertex` for a draw that is not
 /// (`index_offset_of`), every 32-bit value taken as the same bits; 0 records the calls the draw made before the register was read (nothing added).
-/// An indirect draw (records carry their own base vertex) stops by name.
+/// An indirect draw and an ids-table draw take it through their args job (`ARGS_ADD_VERTEX`, the value in the job's second limit).
 #[test]
 fn ge_indx_offset_is_the_vertex_offset_or_first_vertex() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -4885,11 +4948,14 @@ fn ge_indx_offset_is_the_vertex_offset_or_first_vertex() {
         } else {
             assert!(log.contains(&format!("draw_offset cb1 auto 3 offset {}", v as i32)), "{log:#?}");
         }
-        // Indirect: zero is as before, any other value stops by name before anything is recorded.
+        // Indirect: the offset is added to every record by the args job (flag 512, the value in limit y); zero is as before (flags 3, no value).
         let mut r = indexed_rig();
         put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
-        let want = if v == 0 { Verdict::Done } else { Verdict::Skip(refusal::GE_INDX_OFFSET_INDIRECT) };
-        assert_eq!(r.indexed_indirect(&regs_with_offset(1, v), 0x40), want, "indirect {v:#x}");
+        assert_eq!(r.indexed_indirect(&regs_with_offset(1, v), 0x40), Verdict::Done, "indirect {v:#x}");
+        r.close();
+        let log = r.take();
+        let job = if v == 0 { "job Args form=1 count=1 flags=3 src_stride=20".to_string() } else { "job Args form=1 count=1 flags=515 src_stride=20".to_string() };
+        assert!(log.iter().any(|l| l.starts_with(&job) && (v == 0 || l.ends_with(&format!(" add={}", v as i32)))), "{job} in {log:#?}");
     }
 }
 
@@ -8785,10 +8851,58 @@ fn rect_list_draws_through_the_geometry_form_and_stops_by_name_without_geometry_
     assert_eq!(ASKED_RECTS.with(|a| *a.borrow()), 0);
 }
 
-/// The stops that come before a rect form, each by its own name: the primitive restart on an indexed draw, a vertex stage that writes `Layer` or
-/// `ViewportIndex` (PA_CL_VS_OUT_CNTL bits 18 and 19), and a device without the geometry stage; a plain draw with the geometry stage offered passes.
+/// A rectangle list with the primitive restart on is drawn through the walking index form: a restart ends the current rectangle, so only the complete
+/// groups of three of each segment are drawn (7 elements: two rectangles, 6 slots, one job). The rect form is asked for as before, and the restart off
+/// is the plain range (must change nothing: no job).
 #[test]
-fn rect_list_stops_by_name_for_restart_layer_viewport_and_missing_geometry_stage() {
+fn a_rect_list_with_the_restart_on_draws_its_complete_rectangles_through_the_walking_form() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for ty in [17u32, 7] {
+        let mut regs = index_regs(0);
+        regs.set(Space::Uc, 0x242, ty);
+        set(&mut regs, 0x28A6C, if ty == 7 { 3 } else { 4 });
+        set(&mut regs, 0x28A94, 1);
+        set(&mut regs, 0x2840C, 0xFFFF);
+        let mut r = indexed_rig();
+        script_rect(&mut r);
+        r.msaa.set(Some(Capabilities { geometry_shader: true, ..Default::default() }));
+        assert_eq!(r.offset2(&regs, 64, 0, 7), Verdict::Done, "type {ty}");
+        r.close();
+        let log = r.take();
+        // (RESTART 16 + WALK_RECT 256.)
+        assert!(log.iter().any(|l| l.starts_with("job Args form=4 count=6 flags=272 src_stride=2") && l.ends_with("index_limits=[65535, 7, 0]")), "type {ty}: {log:#?}");
+        assert!(log.contains(&"draw_indexed cb1 6".to_string()), "type {ty}: {log:#?}");
+        assert!(log.iter().any(|l| l == "shaders 66 Some(12) geometry 88"), "type {ty}: {log:#?}");
+        assert_eq!(ASKED_RECTS.with(|a| *a.borrow()), 1);
+        // The restart off: the range as it is.
+        set(&mut regs, 0x28A94, 0);
+        let mut r = indexed_rig();
+        script_rect(&mut r);
+        r.msaa.set(Some(Capabilities { geometry_shader: true, ..Default::default() }));
+        assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done, "type {ty}");
+        r.close();
+        let log = r.take();
+        assert_eq!(count(&log, "job Args"), 0, "type {ty}: {log:#?}");
+        assert!(log.contains(&"draw_indexed cb1 6".to_string()), "type {ty}: {log:#?}");
+    }
+    // An indirect indexed packet with the restart on is the one named stop (the records' places are the game's, the compaction would move them).
+    let mut regs = index_regs(0);
+    regs.set(Space::Uc, 0x242, 17);
+    set(&mut regs, 0x28A6C, 4);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0xFFFF);
+    let mut r = indexed_rig();
+    script_rect(&mut r);
+    r.msaa.set(Some(Capabilities { geometry_shader: true, ..Default::default() }));
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::RECT_LIST_INDIRECT_RESTART));
+}
+
+/// What comes before a rect form: the primitive restart on an indexed draw (made into complete rectangles by the walking index form), a vertex stage that
+/// writes `Layer` or `ViewportIndex` (PA_CL_VS_OUT_CNTL bits 18 and 19, passed by the rect form's geometry stage) and a pixel stage fed by the barycentric
+/// geometry stage (made by the same geometry stage) stop nothing; only a device without the geometry stage does, by its own name.
+#[test]
+fn rect_list_restart_layer_and_viewport_no_longer_stop_and_a_missing_geometry_stage_does() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let mut plain = index_regs(0);
     plain.set(Space::Uc, 0x242, 17);
@@ -8797,14 +8911,14 @@ fn rect_list_stops_by_name_for_restart_layer_viewport_and_missing_geometry_stage
     let mut restart = plain.clone();
     set(&mut restart, 0x28A94, 1);
     set(&mut restart, 0x2840C, 0xFFFF);
-    assert_eq!(rect_list_admitted(&restart, true, true), Err(refusal::RECT_LIST_RESTART));
-    // The same registers on a draw with no indices restart nothing.
+    assert_eq!(rect_list_admitted(&restart, true, true), Ok(()));
     assert_eq!(rect_list_admitted(&restart, false, true), Ok(()));
     for bit in [18u32, 19] {
         let mut out = plain.clone();
         // The misc vector (bit 21) carries the layer and the viewport index.
         set(&mut out, 0x2881C, 1 << 21 | 1 << bit);
-        assert_eq!(rect_list_admitted(&out, true, true), Err(refusal::RECT_LIST_VS_OUT), "PA_CL_VS_OUT_CNTL bit {bit}");
+        assert_eq!(rect_list_admitted(&out, true, true), Ok(()), "PA_CL_VS_OUT_CNTL bit {bit}");
+        assert_eq!(rect_list_admitted(&out, true, false), Err(refusal::RECT_LIST_GEOMETRY), "PA_CL_VS_OUT_CNTL bit {bit}");
     }
     assert!(is_rect_list(&plain));
     assert!(!is_rect_list(&index_regs(0)));

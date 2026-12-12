@@ -554,7 +554,9 @@ fn decide_job_encoding<P: EvaluationPolicy>(
         r[k(rdna::kernels::ARGS_GUEST) + 1] = (a.guest >> 32) as u32;
         for j in 0..3 {
             r[k(rdna::kernels::ARGS_LIMITS) + j] = a.limits[j];
-            r[k(rdna::kernels::ARGS_LOCAL) + j] = a.local[j].max(1);
+            // The local size of a dispatch divides, so it is at least 1; the closing lines of a line loop (`ARGS_CLOSE_LOOP`) carry their index range's
+            // address and width there as they are.
+            r[k(rdna::kernels::ARGS_LOCAL) + j] = if a.flags & rdna::kernels::ARGS_CLOSE_LOOP != 0 { a.local[j] } else { a.local[j].max(1) };
         }
         r[k(rdna::kernels::ARGS_COUNT_DST)] = a.count_dst as u32;
         r[k(rdna::kernels::ARGS_COUNT_DST) + 1] = (a.count_dst >> 32) as u32;
@@ -860,9 +862,28 @@ impl Resolver {
     /// A replay recorder selects this form for its whole lifetime. The
     /// frame-owned argument ranges are immutable after the resolver writes.
     pub(super) fn args_alloc_for<const READBACK: bool>(&mut self, bytes: u64) -> Result<(vk::Buffer, u64, u64), &'static str> {
+        // A range of more than half the ring (an index rewrite of a very long draw, `draw::indexform`) is not put in it: it gets a buffer of its own, sized to
+        // it, freed with the frame like a replaced run table (`reset`). No cap on the draw's length except what the device can allocate
+        // (`indirect_args_ring_full` names a refused allocation).
+        if bytes > ARGS_RING_BYTES / 2 {
+            let c = ctx();
+            let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
+            if READBACK {
+                usage |= vk::BufferUsageFlags::TRANSFER_SRC;
+            }
+            let (b, m, a) = c.device_buffer_addressed(bytes, usage).map_err(|_| refusal::ARGS_RING_FULL)?;
+            if a == 0 {
+                free((b, m, 0));
+                return Err(refusal::RESOLVER_UNAVAILABLE);
+            }
+            self.retired.push((b, m, a));
+            return Ok((b, 0, a));
+        }
         if self.args.is_none() {
             let c = ctx();
-            let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            // INDEX_BUFFER: the ranges the index forms write (`draw::indexform`) are bound as index buffers (Vulkan, vkCmdBindIndexBuffer:
+            // "buffer must have been created with the VK_BUFFER_USAGE_INDEX_BUFFER_BIT flag").
+            let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER;
             // Vulkan VUID-vkCmdCopyBuffer-srcBuffer-00118: srcBuffer "must
             // have been created with VK_BUFFER_USAGE_TRANSFER_SRC_BIT".
             if READBACK {

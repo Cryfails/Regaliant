@@ -1411,6 +1411,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             TransferCaps {
                 // The multisample kernels exist on this device (`msaaimg::available` asks the context: never called without one).
                 msaa_kernels: ctx.is_some() && super::msaaimg::available(),
+                // What the device lists for the multisample routes (asked once; nothing without a device).
+                msaa_route: if ctx.is_some() { super::msaaroute::device_caps() } else { Default::default() },
                 ..TransferCaps::of_device(ctx.and_then(|c| c.direct.as_ref()).is_some_and(|d| d.capabilities.depth_range_unrestricted))
             }
         })

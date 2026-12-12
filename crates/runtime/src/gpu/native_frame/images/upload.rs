@@ -703,6 +703,8 @@ pub(in crate::gpu::native_frame::images) struct TransferCaps {
     /// needs `shaderStorageImageMultisample`) is then refilled one fragment plane at a time and stored (`refill_msaa`). Not offered: a
     /// multisampled cell keeps `IMAGE_MSAA_COPY`.
     pub(in crate::gpu::native_frame::images) msaa_kernels: bool,
+    /// What the device gives the multisample routes (`msaaroute`): the depth copy of maintenance8 and the sample counts of the scratch images, as reported.
+    pub(in crate::gpu::native_frame::images) msaa_route: crate::gpu::native_frame::images::msaaroute::MsaaCaps,
 }
 
 impl TransferCaps {
@@ -710,7 +712,7 @@ impl TransferCaps {
     /// keyed to a card, a vendor or a driver: only the report. `VK_KHR_maintenance8` is not enabled by the device, so it is not offered
     /// (the fallback is the buffer route of `ViaArena`).
     pub(in crate::gpu::native_frame::images) fn of_device(depth_range_unrestricted: bool) -> TransferCaps {
-        TransferCaps { maintenance8: false, depth_range_unrestricted, msaa_kernels: false }
+        TransferCaps { maintenance8: false, depth_range_unrestricted, msaa_kernels: false, msaa_route: crate::gpu::native_frame::images::msaaroute::MsaaCaps::default() }
     }
 }
 

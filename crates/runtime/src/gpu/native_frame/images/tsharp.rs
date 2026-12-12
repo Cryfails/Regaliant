@@ -2029,7 +2029,9 @@ fn view_format_declared(e: &Entry, key: &ViewKey, format: vk::Format) -> bool {
     if format == e.format {
         return true;
     }
-    let storage = e.msaa_storage && key.purpose == Purpose::Storage
+    // The unsigned integer view of the multisample kernels: a storage view of an image made with the storage use, or a colour attachment or sampled view
+    // of one made for the attachment route (`msaaroute`).
+    let storage = ((e.msaa_storage && key.purpose == Purpose::Storage) || (e.msaa_attach && matches!(key.purpose, Purpose::Color | Purpose::Sampled)))
         && msaaimg::storage_key(e.format, e.layers).is_ok_and(|k| k.format == key.format);
     if storage {
         format_table::view_compatible(e.format, format)

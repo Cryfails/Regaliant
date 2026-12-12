@@ -58,7 +58,7 @@ pub(in crate::gpu::native_frame::images) fn writer_gives_bytes(e: &Entry, caps: 
         && (!layout.repack || layout.elem_log2 == 2)
         && u64::from(plane_bytes) == 1u64 << layout.elem_log2
         && !(layout.thick.is_some() && layout.mips.iter().any(|m| m.tail.is_some()))
-        && msaaimg::store_refusal_of(e.samples, e.format, e.msaa_storage && caps.msaa_kernels).is_none()
+        && msaaroute::refusal(e, caps, msaaroute::Move::ToGuest).is_none()
         && (aspect != vk::ImageAspectFlags::DEPTH || e.checked_plane(DsPlane::Depth, e.image, (0, e.levels), (0, e.layers)).is_ok())
 }
 
@@ -71,9 +71,9 @@ pub(in crate::gpu::native_frame::images) fn partner_takes_bytes(p: &Entry, cells
     if p.compressed() {
         return false;
     }
-    // A multisampled partner is refilled by the multisample store kernel where the device offers it (ALIAS-12M); a depth one, or one without the
-    // storage use or the kernels, keeps today's mark.
-    if msaaimg::store_refusal_of(p.samples, p.format, p.msaa_storage && caps.msaa_kernels).is_some() {
+    // A multisampled partner is refilled by the route the device offers it (`msaaroute`: the fused kernels, the attachment pass, a depth plane through a
+    // scratch and a copy); one the report gives no route, or a D32 plane without `VK_EXT_depth_range_unrestricted`, keeps today's mark.
+    if msaaroute::refusal(p, caps, msaaroute::Move::ToImage).is_some() {
         return false;
     }
     if cells.iter().any(|c| in_device_runs(&p.device_value, c.1)) {

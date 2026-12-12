@@ -605,6 +605,15 @@ pub(in crate::gpu::native_frame::images) struct UintScratch {
 }
 
 impl UintScratch {
+    /// A scratch image made elsewhere (`msaaattach`, the multisample depth route): its one view, which `free` destroys with the image.
+    pub(in crate::gpu::native_frame::images) fn of(image: vk::Image, bytes: u64, view: vk::ImageView, extent: vk::Extent3D) -> Self {
+        UintScratch { image, bytes, view, extent }
+    }
+
+    pub(in crate::gpu::native_frame::images) fn view(&self) -> vk::ImageView {
+        self.view
+    }
+
     pub(in crate::gpu::native_frame::images) fn free(self, placer: &memplace::SharedPlacer) {
         let c = ctx();
         unsafe {

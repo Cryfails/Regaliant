@@ -382,10 +382,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if layout.thick.is_some() && layout.mips.iter().any(|m| m.tail.is_some()) {
             return Verdict::Refuse(name::IMAGE_GUEST_VOLUME_TAIL);
         }
-        // A multisampled image is read back by the engine's own kernel (`msaaimg`): it needs the storage use the image was made with and a device that
-        // enables multisampled storage images (Vulkan: `vkCmdCopyImageToBuffer` takes only a one-sample image). Cost: one comparison for a one-sample image.
-        if e.samples > 1 && !(e.msaa_storage && msaa_available()) {
-            return Verdict::Refuse(name::IMAGE_MSAA_STORAGE);
+        // A multisampled image is read back by the engine's own kernels (`msaaroute`: Vulkan's `vkCmdCopyImageToBuffer` takes only a one-sample image): by the
+        // storage use the image was made with, or the attachment route's fetch, or (a depth plane) a scratch and a copy where the device reports them.
+        // The kernels are asked only where the image's own route needs them (an observer's stand-in creates no pipeline). Cost: one comparison for a
+        // one-sample image; a few for a multisampled one.
+        if e.samples > 1 {
+            let colour = !vkformat::is_depth_stencil(e.format);
+            let caps = TransferCaps {
+                msaa_kernels: e.msaa_storage && msaa_available(),
+                msaa_route: if colour && e.msaa_storage { Default::default() } else { msaaroute::device_caps() },
+                ..TransferCaps::default()
+            };
+            if let Some(why) = msaaroute::refusal(e, caps, msaaroute::Move::ToGuest) {
+                return Verdict::Refuse(why);
+            }
         }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
         if let Some((n, level, _)) = self.unproven_view(base, base, 0, e.levels.saturating_sub(1), (layer, 1)) {
@@ -701,22 +711,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             plane: vk::ImageAspectFlags,
             /// The layers given in part only (newer buffer writes hold the rest) of a compressed surface.
             merged: u64,
-            /// The fragment count and the plane stride of a multisampled image (its layers are read by `msaaimg`'s kernel, one region a layer, the
-            /// words in part-major, sample-minor order), and the storage view the kernel binds.
-            msaa: Option<(u32, u64, vk::ImageView, u32)>,
+            /// The fragment count of a multisampled image (its layers are read by the fused kernels of `msaaimg` by its route, `msaamove`: one dispatch per
+            /// part and sample, one region a layer, the words in part-major, sample-minor order).
+            msaa: Option<u32>,
             /// Per layer: the arena range, its buffer, and per mip the region and the kernel's words.
             /// (A layer whose bytes a newer buffer write holds in places is given in the parts the image owns: one set of words per part.)
             layers: Vec<(GuestRange, BufRef, Vec<(Region, Vec<[u32; 28]>)>)>,
         }
         let mut copies: Vec<ToSync> = Vec::new();
         let mut staged = 0u64;
-        // The storage views the multisampled images' kernel binds (made once each).
-        let mut ms_views: HashMap<u64, vk::ImageView> = HashMap::new();
-        for (base, _) in &plan {
-            if self.active.surfaces[base].samples > 1 {
-                ms_views.insert(*base, self.msaa_storage_view(*base)?);
-            }
-        }
         for (base, owed) in &plan {
             let e = &self.active.surfaces[base];
             let (lo, ss, _) = geometry(e).expect("a surface with a layer owed has a geometry");
@@ -749,16 +752,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 merged += u64::from(!theirs.is_empty() && e.compressed());
                 let mut each = Vec::new();
                 if let Some(ms) = layout.msaa.as_deref() {
-                    // One region a layer: the fragment planes, `plane_stride` apart; the words of every part and sample, part-major.
-                    let stride = msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2);
+                    // One region a layer, no staging (the fused kernel writes the guest bytes from the image in place); the words of every part
+                    // and sample, part-major.
                     let mut words: Vec<[u32; 28]> = Vec::new();
                     for &(lo, hi) in &mine {
-                        for s in 0..ms.frags {
-                            words.push(ms.plane_words(s, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?);
-                        }
+                        words.push(ms.plane_words_all(l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?);
                     }
-                    each.push((Region { mip: 0, layer: l, buffer_offset: staged, width: ms.width, height: ms.height, depth: ms.frags }, words));
-                    staged += stride * u64::from(ms.frags);
+                    each.push((Region { mip: 0, layer: l, buffer_offset: 0, width: ms.width, height: ms.height, depth: ms.frags }, words));
                     layers.push((range, buf, each));
                     continue;
                 }
@@ -772,40 +772,49 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 layers.push((range, buf, each));
             }
-            let msaa = layout.msaa.as_deref().map(|ms| (ms.frags, msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2), ms_views[base], ms.elem_log2));
+            let msaa = layout.msaa.as_deref().map(|ms| ms.frags);
             copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, merged, msaa, layers });
         }
         let c = ctx();
-        let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
-            crate::warn!("native images: guest sync staging {staged} bytes: {e}");
-            name::IMAGE_UPLOAD
-        })?;
-        self.hold(super::super::memstat::Kind::Upload, staging, memory, staged);
+        // The multisampled layers are written in place by the fused kernel and stage nothing: a plan of them alone allocates no staging.
+        let (staging, addr) = if staged == 0 {
+            (vk::Buffer::null(), 0)
+        } else {
+            let (staging, memory, addr) = c.device_buffer_addressed(staged, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST).map_err(|e| {
+                crate::warn!("native images: guest sync staging {staged} bytes: {e}");
+                name::IMAGE_UPLOAD
+            })?;
+            self.hold(super::super::memstat::Kind::Upload, staging, memory, staged);
+            (staging, addr)
+        };
         // The image's earlier writes are made visible to the copy and the image is moved to the layout the copy reads in
         // (`image_use`); the arena ranges are declared written before the kernel writes them, so earlier readers and writers of the guest
         // memory are ordered before it and later readers after it (`buffer_use`), as every writing command declares its ranges.
         let mut jobs = Vec::new();
         for cp in &copies {
-            // (A multisampled image is read by a storage-image kernel: `GENERAL`, not a transfer source.)
-            io.rec.image_use(cp.image, cp.aspect, if cp.msaa.is_some() { Use::Write } else { Use::TransferSrc });
+            // (A multisampled image is moved to the layout its route needs where it is read, `msaamove`.)
+            if cp.msaa.is_none() {
+                io.rec.image_use(cp.image, cp.aspect, Use::TransferSrc);
+            }
             for (_, buf, _) in &cp.layers {
                 io.rec.buffer_use(*buf, Use::Write);
             }
         }
-        let mut loads: Vec<msaaimg::Job> = Vec::new();
+        let mut msaa_loads = false;
         for cp in &copies {
-            if let Some((frags, stride, view, elem_log2)) = cp.msaa {
-                // The fragment planes of each layer written to the staging, `stride` bytes apart; then each plane scattered into the guest
-                // layout by `tile_native` with the plane's words (`MsaaLayout::plane_words`).
+            if cp.msaa.is_some() {
+                // One fused dispatch per (part, sample) of each layer: the sample read from the image and scattered into the guest layout in place
+                // (`rdna::kernels::msaa_guest_load`, the words of `MsaaLayout::plane_words`; bytes outside the part are never written), by the image's
+                // route (`msaamove::msaa_load_layers`: a storage view, a fetch of the attachment route, or a depth plane through a scratch and a copy).
+                let mut items = Vec::new();
                 for (_, buf, each) in &cp.layers {
                     let dst = c.buffer_address(buf.buffer).wrapping_add(buf.offset);
                     for (r, ws) in each {
-                        loads.push(msaaimg::Job { view, addr: addr + r.buffer_offset, width: r.width, height: r.height, frags, elem_log2, layer: r.layer, stride });
-                        for (i, w) in ws.iter().enumerate() {
-                            jobs.push(super::super::gpudetile::Job { src: addr + r.buffer_offset + (i as u64 % u64::from(frags)) * stride, dst, words: *w });
-                        }
+                        items.push(msaamove::LoadItem { layer: r.layer, dst, words: ws.clone() });
                     }
                 }
+                self.msaa_load_layers(io, cp.base, &items)?;
+                msaa_loads = true;
                 continue;
             }
             // Vulkan, vkCmdCopyImageToBuffer: the rows of each mip and layer are written tightly packed (`bufferRowLength` and
@@ -831,18 +840,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         }
-        msaaimg::record(io.rec.cmd(), &loads, true)?;
         super::super::gpudetile::record_tile(io.rec.cmd(), &jobs)?;
-        if D::WHAT_IF && !jobs.is_empty() && io.rec.failed().is_none()
+        if D::WHAT_IF && (!jobs.is_empty() || msaa_loads) && io.rec.failed().is_none()
             && let Some(mut log) = io.rec.writer_log().and_then(|w| w.recorded(None))
         {
             let source = log.prefix();
             for cp in &copies {
                 let Ok(layout) = &self.active.surfaces[&cp.base].layout else { continue };
-                let samples = cp.msaa.map_or(1, |(samples, ..)| samples);
                 for &(range, _, ref regions) in &cp.layers {
                     for (region, words) in regions {
-                        for clip in words.iter().step_by(samples as usize) {
+                        for clip in words.iter() {
                             if !log.active() { break; }
                             // These are tile_native's exact destination clips,
                             // including partial-byte lanes at the edges.
@@ -1012,6 +1019,7 @@ mod tests {
             depth_contents: None,
             samples: 1,
             msaa_storage: false,
+            msaa_attach: false,
             locations: false,
         }
     }

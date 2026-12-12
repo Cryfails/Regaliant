@@ -64,6 +64,7 @@ fn entry(base: u64, raw: u64) -> Entry {
         dcc: false,
         samples: 1,
         msaa_storage: false,
+        msaa_attach: false,
         locations: false,
         sparse: None,
         touched: 0,

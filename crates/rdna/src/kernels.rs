@@ -1781,6 +1781,46 @@ mod tests {
         }
     }
 
+    /// The four fused multisample kernels parse, declare exactly the capabilities their route needs (the storage multisample ones only for the
+    /// two storage kernels, no sample-rate shading anywhere: the sample is chosen by the sample mask, not by `SampleId`), and the compute ones are
+    /// 8 by 8 groups.
+    #[test]
+    fn msaa_guest_kernels_declare_their_capabilities() {
+        use rspirv::spirv::Capability as C;
+        use super::{ExecutionMode, ExecutionModel, Operand};
+        let caps = |w: &[u32]| -> Vec<C> {
+            assert_eq!(w[0], 0x0723_0203);
+            let m = rspirv::dr::load_words(w).expect("the kernel parses");
+            m.capabilities.iter().map(|i| match i.operands[0] { Operand::Capability(c) => c, ref o => panic!("{o:?}") }).collect()
+        };
+        let (store, load, fetch, frag) = (super::msaa_guest_store(), super::msaa_guest_load(), super::msaa_guest_fetch(), super::msaa_guest_fragment());
+        for (name, w, storage_ms, int8, read_wf, write_wf) in [("store", &store, true, false, false, true), ("load", &load, true, true, true, false), ("fetch", &fetch, false, true, false, false), ("fragment", &frag, false, false, false, false)] {
+            let c = caps(w);
+            assert_eq!(c.contains(&C::StorageImageMultisample) && c.contains(&C::ImageMSArray), storage_ms, "{name}");
+            assert_eq!(c.contains(&C::Int8) && c.contains(&C::StorageBuffer8BitAccess), int8, "{name}");
+            assert_eq!(c.contains(&C::StorageImageReadWithoutFormat), read_wf, "{name}");
+            assert_eq!(c.contains(&C::StorageImageWriteWithoutFormat), write_wf, "{name}");
+            assert!(!c.contains(&C::SampleRateShading) && !c.contains(&C::SampleRateShading), "{name}: the sample is chosen by the sample mask");
+            assert!(c.contains(&C::PhysicalStorageBufferAddresses) && c.contains(&C::Int64), "{name}");
+        }
+        let model = |w: &[u32]| rspirv::dr::load_words(w).unwrap().entry_points[0].operands[0].clone();
+        assert_eq!(model(&frag), Operand::ExecutionModel(ExecutionModel::Fragment));
+        for w in [&store, &load, &fetch] {
+            let m = rspirv::dr::load_words(w).unwrap();
+            assert_eq!(m.entry_points[0].operands[0], Operand::ExecutionModel(ExecutionModel::GLCompute));
+            let mode = &m.execution_modes[0];
+            assert_eq!(mode.operands[1], Operand::ExecutionMode(ExecutionMode::LocalSize));
+            assert_eq!((mode.operands[2].clone(), mode.operands[3].clone()), (Operand::LiteralBit32(8), Operand::LiteralBit32(8)));
+        }
+        assert_eq!((super::MSAA_GUEST_PC_WORDS, super::MSAA_GUEST_LOCAL), (32, [8, 8]));
+        if let Ok(dir) = std::env::var("RDNA_KERNEL_DUMP") {
+            for (name, w) in [("msaa_guest_store", &store), ("msaa_guest_load", &load), ("msaa_guest_fetch", &fetch), ("msaa_guest_fragment", &frag)] {
+                let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), bytes).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn detile_kernel_assembles() {
         let w = super::detile();
@@ -5844,6 +5884,440 @@ fn build_msaa_image(load: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     b.end_function()?;
     b.entry_point(ExecutionModel::GLCompute, f, "main", [gid]);
     b.execution_mode(f, ExecutionMode::LocalSize, [MSAA_IMAGE_LOCAL_SIZE, 1, 1]);
+    Ok(finish(b))
+}
+
+/// Push-constant dwords of [`msaa_guest_store`], [`msaa_guest_load`], [`msaa_guest_fetch`] and [`msaa_guest_fragment`] (128 bytes, the guaranteed limit).
+pub static MSAA_GUEST_PC_WORDS: usize = 32;
+/// Workgroup size of the fused multisample kernels: one invocation an element of the plane, 8 by 8 (a block of the guest layout is a square or a
+/// two to one rectangle of elements, so a group reads and writes a compact part of the guest bytes).
+pub static MSAA_GUEST_LOCAL: [u32; 2] = [8, 8];
+
+/// What a fused multisample kernel does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestKind {
+    /// The guest's bytes into one sample of a storage image (`OpImageWrite` with the `Sample` operand).
+    Store,
+    /// One sample of a storage image (`OpImageRead`) into the guest's bytes.
+    Load,
+    /// One sample of a sampled image (`OpImageFetch`) into the guest's bytes: the read for a device whose multisampled image has no storage use.
+    Fetch,
+    /// The guest's bytes into the sample selected by the sample mask of a colour attachment of unsigned integer format (a fragment shader).
+    Fragment,
+}
+
+/// The fused multisample handoff, guest memory to a sample of a Vulkan image: one pass between the guest's swizzled bytes and a sample of an
+/// image, where [`msaa_image_store`] and [`msaa_image_load`] need the guest bytes detiled into planes first (`detile_native` per sample) and tiled
+/// again after (`tile_native`), four trips over the bytes instead of one. One invocation is one element (x, y) of one array layer, every sample of it
+/// (the fragment kernel: the one sample its draw selects), and the address of its bytes is the guest layout's rule in `detile_native`'s arithmetic: block `((y >> lh) * pitch + (x >> lw))
+/// << block_log2`, plus the XOR over address bits i of the parity of `(x | y << 16) & mask_i`, XOR the slice word (the pattern's slice and sample
+/// terms, `MsaaLayout::plane_words`): AMD addrlib `ComputeOffsetFromSwizzlePattern`, the address of a multisampled surface is XOR-linear in the
+/// coordinates, the sample and the slice. x and y are the invocation's own coordinates (no divide): the group is 8 by 8 elements.
+///
+/// The image is bound through the unsigned integer view of the element's size (R8, R16, R32, R32G32 or R32G32B32A32 UINT), so the element's bytes are
+/// the texel and nothing is converted: the texel is the element as up to four dwords (an element of 1 or 2 bytes in the low bits of the first).
+/// Bytes of the guest layer outside [lo, hi) read as zero in [`msaa_guest_store`] and are never written by the load kernels (the window of a
+/// cell). A 4-byte element with the rotate bit of the shifts word (`DETILE_NATIVE_ROTATE`) is rotated as `detile_native` and `tile_native` do.
+///
+/// Push constants: {guest address of the layer's byte 0 (low, high), then 28 plane words (`MsaaLayout::plane_words_all` for the compute kernels, `plane_words` of
+/// the sample for the fragment kernel: 0, 3 and 4 the address bits samples 1, 2 and 4 XOR in, 1 width, 2 height, 5 pitch in blocks, 6 shifts, 7 sample count,
+/// 8 slice word, 9 lo, 10 hi, 11 unused, 12..28 masks), array layer, sample (fragment kernel only)}. Descriptor set 0, binding 0: the storage image
+/// (store, load) or the sampled image (fetch). Dispatch (ceil(width / 8), ceil(height / 8), 1) per layer: every sample of the element in one invocation.
+pub fn msaa_guest_store() -> Vec<u32> {
+    build_msaa_guest(GuestKind::Store).expect("multisample guest store kernel")
+}
+
+/// The inverse of [`msaa_guest_store`] (`OpImageRead` with the `Sample` operand on the storage image, bytes stored to the guest layer as
+/// `tile_native` does: a whole aligned dword inside [lo, hi) as a dword, every other byte inside [lo, hi) by itself). The same push constants.
+pub fn msaa_guest_load() -> Vec<u32> {
+    build_msaa_guest(GuestKind::Load).expect("multisample guest load kernel")
+}
+
+/// [`msaa_guest_load`] over a sampled multisampled image (`OpImageFetch` with the `Sample` operand), for an image made without a storage use.
+pub fn msaa_guest_fetch() -> Vec<u32> {
+    build_msaa_guest(GuestKind::Fetch).expect("multisample guest fetch kernel")
+}
+
+/// [`msaa_guest_store`] as a fragment shader for a device without `shaderStorageImageMultisample`: drawn over the image's render area with
+/// `pSampleMask` = one sample and an unsigned integer colour attachment, it writes the element at `gl_FragCoord` to location 0 (Vulkan, Sample Mask
+/// Test: a fragment's coverage is ANDed with the mask; integer outputs are written unconverted). The array layer is the attachment view's.
+pub fn msaa_guest_fragment() -> Vec<u32> {
+    build_msaa_guest(GuestKind::Fragment).expect("multisample guest fragment kernel")
+}
+
+fn build_msaa_guest(kind: GuestKind) -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::spirv::{Dim, ImageFormat, ImageOperands};
+    let lit = Operand::LiteralBit32;
+    let writes_guest = matches!(kind, GuestKind::Load | GuestKind::Fetch);
+    let fragment = kind == GuestKind::Fragment;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    match kind {
+        GuestKind::Store => {
+            b.capability(Capability::StorageImageMultisample);
+            b.capability(Capability::ImageMSArray);
+            b.capability(Capability::StorageImageWriteWithoutFormat);
+        }
+        GuestKind::Load => {
+            b.capability(Capability::StorageImageMultisample);
+            b.capability(Capability::ImageMSArray);
+            b.capability(Capability::StorageImageReadWithoutFormat);
+        }
+        GuestKind::Fetch | GuestKind::Fragment => {}
+    }
+    if writes_guest {
+        b.capability(Capability::Int8);
+        b.capability(Capability::StorageBuffer8BitAccess);
+        b.extension("SPV_KHR_8bit_storage");
+    }
+    b.memory_model(spirv::AddressingModel::PhysicalStorageBuffer64, spirv::MemoryModel::GLSL450);
+    let void = b.type_void();
+    let bool_ = b.type_bool();
+    let u32t = b.type_int(32, 0);
+    let i32t = b.type_int(32, 1);
+    let u64t = b.type_int(64, 0);
+    let v3u = b.type_vector(u32t, 3);
+    let v3i = b.type_vector(i32t, 3);
+    let v4u = b.type_vector(u32t, 4);
+    let p_dev = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, u32t);
+    let (u8t, p_dev8) = if writes_guest {
+        let t = b.type_int(8, 0);
+        (t, b.type_pointer(None, StorageClass::PhysicalStorageBuffer, t))
+    } else {
+        (0, 0)
+    };
+    let p_fn = b.type_pointer(None, StorageClass::Function, u32t);
+    let pc = b.type_struct(vec![u32t; MSAA_GUEST_PC_WORDS]);
+    b.decorate(pc, Decoration::Block, []);
+    for i in 0..MSAA_GUEST_PC_WORDS as u32 {
+        b.member_decorate(pc, i, Decoration::Offset, [lit(4 * i)]);
+    }
+    let p_pc = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let p_pcu = b.type_pointer(None, StorageClass::PushConstant, u32t);
+    let pcv = global(&mut b, p_pc, StorageClass::PushConstant);
+    let mut interface = Vec::new();
+    // The invocation's element: the global invocation, or the fragment's coordinates.
+    let (gid, frag_coord, out_v) = if fragment {
+        let f32t = b.type_float(32, None);
+        let v4f = b.type_vector(f32t, 4);
+        let p_in = b.type_pointer(None, StorageClass::Input, v4f);
+        let coord = global(&mut b, p_in, StorageClass::Input);
+        b.decorate(coord, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::FragCoord)]);
+        let p_out = b.type_pointer(None, StorageClass::Output, v4u);
+        let out = global(&mut b, p_out, StorageClass::Output);
+        b.decorate(out, Decoration::Location, [lit(0)]);
+        interface.push(coord);
+        interface.push(out);
+        (0, Some((coord, v4f, f32t)), Some(out))
+    } else {
+        let p_in = b.type_pointer(None, StorageClass::Input, v3u);
+        let gid = global(&mut b, p_in, StorageClass::Input);
+        b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+        interface.push(gid);
+        (gid, None, None)
+    };
+    let (image, img) = match kind {
+        GuestKind::Fragment => (0, 0),
+        _ => {
+            let sampled = if kind == GuestKind::Fetch { 1 } else { 2 };
+            let img = b.type_image(u32t, Dim::Dim2D, 0, 1, 1, sampled, ImageFormat::Unknown, None);
+            let p_img = b.type_pointer(None, StorageClass::UniformConstant, img);
+            let image = global(&mut b, p_img, StorageClass::UniformConstant);
+            b.decorate(image, Decoration::DescriptorSet, [lit(0)]);
+            b.decorate(image, Decoration::Binding, [lit(0)]);
+            (image, img)
+        }
+    };
+    let k: Vec<Word> = (0..=32).map(|i| b.constant_bit32(u32t, i)).collect();
+    let k_ff = b.constant_bit32(u32t, 0xFF);
+    let k_ffff = b.constant_bit32(u32t, 0xFFFF);
+    let k_all = b.constant_bit32(u32t, 0xFFFF_FFFF);
+    let k_not3 = b.constant_bit32(u32t, !3);
+    let k32_64 = b.constant_bit64(u64t, 32);
+    let fty = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fty)?;
+    b.begin_block(None)?;
+    let mut pcw = Vec::with_capacity(MSAA_GUEST_PC_WORDS);
+    for i in 0..MSAA_GUEST_PC_WORDS {
+        let p = b.access_chain(p_pcu, None, pcv, [k[i]])?;
+        pcw.push(b.load(u32t, None, p, None, [])?);
+    }
+    let (w, h, pitch, shifts, zxor, lo_b, hi_b, layer, sample) = (pcw[3], pcw[4], pcw[7], pcw[8], pcw[10], pcw[11], pcw[12], pcw[30], pcw[31]);
+    let lo64 = b.u_convert(u64t, None, pcw[0])?;
+    let hi64 = b.u_convert(u64t, None, pcw[1])?;
+    let hi64 = b.shift_left_logical(u64t, None, hi64, k32_64)?;
+    let base = b.bitwise_or(u64t, None, lo64, hi64)?;
+    let (x, y) = if let Some((coord, v4f, f32t)) = frag_coord {
+        let c = b.load(v4f, None, coord, None, [])?;
+        let fx = b.composite_extract(f32t, None, c, [0])?;
+        let fy = b.composite_extract(f32t, None, c, [1])?;
+        (b.convert_f_to_u(u32t, None, fx)?, b.convert_f_to_u(u32t, None, fy)?)
+    } else {
+        let g = b.load(v3u, None, gid, None, [])?;
+        (b.composite_extract(u32t, None, g, [0])?, b.composite_extract(u32t, None, g, [1])?)
+    };
+    let in_x = b.u_less_than(bool_, None, x, w)?;
+    let in_y = b.u_less_than(bool_, None, y, h)?;
+    let inside = b.logical_and(bool_, None, in_x, in_y)?;
+    let (l_body, l_end) = (b.id(), b.id());
+    b.selection_merge(l_end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, l_body, l_end, [])?;
+    b.begin_block(Some(l_body))?;
+    // The shifts word: block_log2 (8 bits), lw << 8, lh << 16, elem_log2 << 24, rotate << 30.
+    let bl = b.bitwise_and(u32t, None, shifts, k_ff)?;
+    let s8 = b.shift_right_logical(u32t, None, shifts, k[8])?;
+    let lw = b.bitwise_and(u32t, None, s8, k_ff)?;
+    let s16 = b.shift_right_logical(u32t, None, shifts, k[16])?;
+    let lh = b.bitwise_and(u32t, None, s16, k_ff)?;
+    let s24 = b.shift_right_logical(u32t, None, shifts, k[24])?;
+    let elog = b.bitwise_and(u32t, None, s24, k[7])?;
+    let rot_sh = b.shift_right_logical(u32t, None, shifts, k[30])?;
+    let rot_bit = b.bitwise_and(u32t, None, rot_sh, k[1])?;
+    let rot_on = b.i_not_equal(bool_, None, rot_bit, k[0])?;
+    // The element's byte offset in the guest layer.
+    let by = b.shift_right_logical(u32t, None, y, lh)?;
+    let bx = b.shift_right_logical(u32t, None, x, lw)?;
+    let r = b.i_mul(u32t, None, by, pitch)?;
+    let blk = b.i_add(u32t, None, r, bx)?;
+    let blk = b.shift_left_logical(u32t, None, blk, bl)?;
+    let y16 = b.shift_left_logical(u32t, None, y, k[16])?;
+    let xy = b.bitwise_or(u32t, None, x, y16)?;
+    let mut inner = k[0];
+    for i in 0..16 {
+        let a = b.bitwise_and(u32t, None, pcw[14 + i], xy)?;
+        let c = b.bit_count(u32t, None, a)?;
+        let p = b.bitwise_and(u32t, None, c, k[1])?;
+        let p = b.shift_left_logical(u32t, None, p, k[i])?;
+        inner = b.bitwise_or(u32t, None, inner, p)?;
+    }
+    let inner = b.bitwise_xor(u32t, None, inner, zxor)?;
+    let off0 = b.i_add(u32t, None, blk, inner)?;
+    let at_guest = |b: &mut Builder, byte: Word| -> Result<Word, rspirv::dr::Error> {
+        let b64 = b.u_convert(u64t, None, byte)?;
+        b.i_add(u64t, None, base, b64)
+    };
+    // The dword at byte `d` (a multiple of 4) of the layer with the bytes outside [lo, hi) zero (a dword wholly outside is not read).
+    let masked_word = |b: &mut Builder, d: Word| -> Result<Word, rspirv::dr::Error> {
+        let lo_gt = b.u_greater_than(bool_, None, lo_b, d)?;
+        let b0 = b.select(u32t, None, lo_gt, lo_b, d)?;
+        let d4 = b.i_add(u32t, None, d, k[4])?;
+        let hi_lt = b.u_less_than(bool_, None, hi_b, d4)?;
+        let b1 = b.select(u32t, None, hi_lt, hi_b, d4)?;
+        let some = b.u_less_than(bool_, None, b0, b1)?;
+        let span = b.i_sub(u32t, None, b1, b0)?;
+        let n = b.shift_left_logical(u32t, None, span, k[3])?;
+        let n = b.select(u32t, None, some, n, k[8])?;
+        let sh_down = b.i_sub(u32t, None, k[32], n)?;
+        let m = b.shift_right_logical(u32t, None, k_all, sh_down)?;
+        let from = b.i_sub(u32t, None, b0, d)?;
+        let from = b.select(u32t, None, some, from, k[0])?;
+        let sh_up = b.shift_left_logical(u32t, None, from, k[3])?;
+        let m = b.shift_left_logical(u32t, None, m, sh_up)?;
+        let res = b.variable(p_fn, None, StorageClass::Function, None);
+        b.store(res, k[0], None, [])?;
+        let (l_t, l_m) = (b.id(), b.id());
+        b.selection_merge(l_m, SelectionControl::NONE)?;
+        b.branch_conditional(some, l_t, l_m, [])?;
+        b.begin_block(Some(l_t))?;
+        let a = at_guest(b, d)?;
+        let p = b.convert_u_to_ptr(p_dev, None, a)?;
+        let v = b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        let v = b.bitwise_and(u32t, None, v, m)?;
+        b.store(res, v, None, [])?;
+        b.branch(l_m)?;
+        b.begin_block(Some(l_m))?;
+        b.load(u32t, None, res, None, [])
+    };
+    let wide = |b: &mut Builder, bytes: u32| -> Result<Word, rspirv::dr::Error> { b.u_greater_than_equal(bool_, None, elog, k[bytes as usize]) };
+    let coord = {
+        let xi = b.bitcast(i32t, None, x)?;
+        let yi = b.bitcast(i32t, None, y)?;
+        let li = b.bitcast(i32t, None, layer)?;
+        b.composite_construct(v3i, None, [xi, yi, li])?
+    };
+    // The compute kernels serve every sample of the element in this one invocation (words 0, 3 and 4 of the plane words hold the address bits the sample index
+    // XORs in, one word per bit of the index, and word 7 the sample count: the address of a multisampled surface is XOR-linear in the sample index), so the
+    // address, the window and the setup are paid once and the fragments of an element, which lie together in the guest, are moved together. The fragment
+    // kernel serves the one sample its draw's sample mask selects, with that sample's own slice word.
+    let nsamp: usize = if fragment { 1 } else { 8 };
+    let (frags_w, sample_cols) = (pcw[9], [pcw[2], pcw[5], pcw[6]]);
+    let sample_arg = sample;
+    for si in 0..nsamp {
+        let guard = if si == 0 { None } else { Some(b.u_less_than(bool_, None, k[si], frags_w)?) };
+        let (l_s, l_s_end) = (b.id(), b.id());
+        if let Some(g) = guard {
+            b.selection_merge(l_s_end, SelectionControl::NONE)?;
+            b.branch_conditional(g, l_s, l_s_end, [])?;
+            b.begin_block(Some(l_s))?;
+        }
+        let mut off = off0;
+        for (j, c) in sample_cols.iter().enumerate() {
+            if !fragment && si >> j & 1 == 1 {
+                off = b.bitwise_xor(u32t, None, off, *c)?;
+            }
+        }
+        let sample = if fragment { sample_arg } else { k[si] };
+    if !writes_guest {
+        // The element as up to four dwords; an element of 1 or 2 bytes is picked out of the dword it lies in.
+        let d0 = b.bitwise_and(u32t, None, off, k_not3)?;
+        let w0 = masked_word(&mut b, d0)?;
+        let low2 = b.bitwise_and(u32t, None, off, k[3])?;
+        let sh = b.shift_left_logical(u32t, None, low2, k[3])?;
+        let part = b.shift_right_logical(u32t, None, w0, sh)?;
+        let byte = b.bitwise_and(u32t, None, part, k_ff)?;
+        let half = b.bitwise_and(u32t, None, part, k_ffff)?;
+        let is1 = b.i_equal(bool_, None, elog, k[0])?;
+        let is2 = b.i_equal(bool_, None, elog, k[1])?;
+        let v0 = b.select(u32t, None, is2, half, w0)?;
+        let v0 = b.select(u32t, None, is1, byte, v0)?;
+        // The repacked 10_10_10_2 texel into the Vulkan image's order: rotate right by two.
+        let v0 = {
+            let a = b.shift_right_logical(u32t, None, v0, k[2])?;
+            let c = b.shift_left_logical(u32t, None, v0, k[30])?;
+            let rotated = b.bitwise_or(u32t, None, a, c)?;
+            b.select(u32t, None, rot_on, rotated, v0)?
+        };
+        let vars = [b.variable(p_fn, None, StorageClass::Function, None), b.variable(p_fn, None, StorageClass::Function, None), b.variable(p_fn, None, StorageClass::Function, None)];
+        for v in vars {
+            b.store(v, k[0], None, [])?;
+        }
+        for (j, needs) in [(1u32, 3u32), (2, 4), (3, 4)] {
+            let cond = wide(&mut b, needs)?;
+            let (l_a, l_a_end) = (b.id(), b.id());
+            b.selection_merge(l_a_end, SelectionControl::NONE)?;
+            b.branch_conditional(cond, l_a, l_a_end, [])?;
+            b.begin_block(Some(l_a))?;
+            let c = b.constant_bit32(u32t, 4 * j);
+            let d = b.i_add(u32t, None, off, c)?;
+            let v = masked_word(&mut b, d)?;
+            b.store(vars[j as usize - 1], v, None, [])?;
+            b.branch(l_a_end)?;
+            b.begin_block(Some(l_a_end))?;
+        }
+        let v1 = b.load(u32t, None, vars[0], None, [])?;
+        let v2 = b.load(u32t, None, vars[1], None, [])?;
+        let v3 = b.load(u32t, None, vars[2], None, [])?;
+        let texel = b.composite_construct(v4u, None, [v0, v1, v2, v3])?;
+        if let Some(out) = out_v {
+            b.store(out, texel, None, [])?;
+        } else {
+            let img_v = b.load(img, None, image, None, [])?;
+            b.image_write(img_v, coord, texel, Some(ImageOperands::SAMPLE), [Operand::IdRef(sample)])?;
+        }
+    } else {
+        let img_v = b.load(img, None, image, None, [])?;
+        let texel = if kind == GuestKind::Fetch {
+            b.image_fetch(v4u, None, img_v, coord, Some(ImageOperands::SAMPLE), [Operand::IdRef(sample)])?
+        } else {
+            b.image_read(v4u, None, img_v, coord, Some(ImageOperands::SAMPLE), [Operand::IdRef(sample)])?
+        };
+        let in_range = |b: &mut Builder, a: Word| -> Result<Word, rspirv::dr::Error> {
+            let g = b.u_greater_than_equal(bool_, None, a, lo_b)?;
+            let l = b.u_less_than(bool_, None, a, hi_b)?;
+            b.logical_and(bool_, None, g, l)
+        };
+        // One byte `val` (low 8 bits) of the layer at byte `a`, when `cond`.
+        let store_byte = |b: &mut Builder, a: Word, val: Word, cond: Word| -> Result<(), rspirv::dr::Error> {
+            let (l_t, l_m) = (b.id(), b.id());
+            b.selection_merge(l_m, SelectionControl::NONE)?;
+            b.branch_conditional(cond, l_t, l_m, [])?;
+            b.begin_block(Some(l_t))?;
+            let at = at_guest(b, a)?;
+            let p = b.convert_u_to_ptr(p_dev8, None, at)?;
+            let v8 = b.u_convert(u8t, None, val)?;
+            b.store(p, v8, Some(spirv::MemoryAccess::ALIGNED), [lit(1)])?;
+            b.branch(l_m)?;
+            b.begin_block(Some(l_m))?;
+            Ok(())
+        };
+        let v0_raw = b.composite_extract(u32t, None, texel, [0])?;
+        // The Vulkan image's 10_10_10_2 texel back into the guest's order: rotate left by two.
+        let v0 = {
+            let a = b.shift_left_logical(u32t, None, v0_raw, k[2])?;
+            let c = b.shift_right_logical(u32t, None, v0_raw, k[30])?;
+            let rotated = b.bitwise_or(u32t, None, a, c)?;
+            b.select(u32t, None, rot_on, rotated, v0_raw)?
+        };
+        let is_wide = wide(&mut b, 2)?;
+        let (l_wide, l_narrow, l_join) = (b.id(), b.id(), b.id());
+        b.selection_merge(l_join, SelectionControl::NONE)?;
+        b.branch_conditional(is_wide, l_wide, l_narrow, [])?;
+        b.begin_block(Some(l_wide))?;
+        {
+            // 4, 8 or 16 bytes: dword j goes to `off + 4 j` (a whole aligned dword inside [lo, hi) as a dword, else byte by byte).
+            for (j, needs) in [(0u32, 2u32), (1, 3), (2, 4), (3, 4)] {
+                let cond = if j == 0 { is_wide } else { wide(&mut b, needs)? };
+                let (l_a, l_a_end) = (b.id(), b.id());
+                b.selection_merge(l_a_end, SelectionControl::NONE)?;
+                b.branch_conditional(cond, l_a, l_a_end, [])?;
+                b.begin_block(Some(l_a))?;
+                let val = if j == 0 { v0 } else { b.composite_extract(u32t, None, texel, [j])? };
+                let c = b.constant_bit32(u32t, 4 * j);
+                let a = b.i_add(u32t, None, off, c)?;
+                let low2 = b.bitwise_and(u32t, None, a, k[3])?;
+                let aligned = b.i_equal(bool_, None, low2, k[0])?;
+                let end = b.i_add(u32t, None, a, k[4])?;
+                let g = b.u_greater_than_equal(bool_, None, a, lo_b)?;
+                let l = b.u_less_than_equal(bool_, None, end, hi_b)?;
+                let inside_words = b.logical_and(bool_, None, g, l)?;
+                let whole = b.logical_and(bool_, None, aligned, inside_words)?;
+                let (l_fast, l_slow, l_done) = (b.id(), b.id(), b.id());
+                b.selection_merge(l_done, SelectionControl::NONE)?;
+                b.branch_conditional(whole, l_fast, l_slow, [])?;
+                b.begin_block(Some(l_fast))?;
+                let at = at_guest(&mut b, a)?;
+                let p = b.convert_u_to_ptr(p_dev, None, at)?;
+                b.store(p, val, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+                b.branch(l_done)?;
+                b.begin_block(Some(l_slow))?;
+                for bi in 0..4 {
+                    let ab = b.i_add(u32t, None, a, k[bi])?;
+                    let cond = in_range(&mut b, ab)?;
+                    let byte = b.shift_right_logical(u32t, None, val, k[8 * bi])?;
+                    store_byte(&mut b, ab, byte, cond)?;
+                }
+                b.branch(l_done)?;
+                b.begin_block(Some(l_done))?;
+                b.branch(l_a_end)?;
+                b.begin_block(Some(l_a_end))?;
+            }
+        }
+        b.branch(l_join)?;
+        b.begin_block(Some(l_narrow))?;
+        {
+            // 1 or 2 bytes: byte stores (two elements of a dword are written by different invocations).
+            let c0 = in_range(&mut b, off)?;
+            store_byte(&mut b, off, v0, c0)?;
+            let two = b.i_equal(bool_, None, elog, k[1])?;
+            let a1 = b.i_add(u32t, None, off, k[1])?;
+            let c1 = in_range(&mut b, a1)?;
+            let c1 = b.logical_and(bool_, None, c1, two)?;
+            let hi8 = b.shift_right_logical(u32t, None, v0, k[8])?;
+            store_byte(&mut b, a1, hi8, c1)?;
+        }
+        b.branch(l_join)?;
+        b.begin_block(Some(l_join))?;
+    }
+        if guard.is_some() {
+            b.branch(l_s_end)?;
+            b.begin_block(Some(l_s_end))?;
+        }
+    }
+    b.branch(l_end)?;
+    b.begin_block(Some(l_end))?;
+    b.ret()?;
+    b.end_function()?;
+    if fragment {
+        b.entry_point(ExecutionModel::Fragment, f, "main", interface);
+        b.execution_mode(f, ExecutionMode::OriginUpperLeft, []);
+    } else {
+        b.entry_point(ExecutionModel::GLCompute, f, "main", interface);
+        b.execution_mode(f, ExecutionMode::LocalSize, [MSAA_GUEST_LOCAL[0], MSAA_GUEST_LOCAL[1], 1]);
+    }
     Ok(finish(b))
 }
 

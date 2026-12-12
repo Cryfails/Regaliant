@@ -61,6 +61,7 @@ pub(super) mod refill_slots;
 pub(super) mod dccflag;
 #[path = "refill_msaa.rs"]
 mod refill_msaa;
+pub(super) use refill_msaa::msaa_window;
 
 #[derive(Default)]
 pub(super) struct RefillState {
@@ -437,7 +438,16 @@ pub(super) fn take_copy_samples<P: EvaluationPolicy>(evaluation: &mut Evaluation
 /// made with a storage use and the kernels exist (`msaaimg::store_refusal_of`: a depth image has no storage format and a colour image
 /// without the use has no kernel route, each named there). False for a one-sample image (its plan is the buffer-to-image copy).
 pub(super) fn msaa_refill_served(e: &Entry, caps: TransferCaps) -> bool {
-    e.samples > 1 && msaaimg::store_refusal_of(e.samples, e.format, e.msaa_storage && caps.msaa_kernels).is_none()
+    e.samples > 1 && msaaroute::refusal(e, caps, msaaroute::Move::ToImage).is_none()
+}
+
+/// The name a refused multisample refill of `e` stops at: the device fact that refuses a D32 plane (`image_refill_depth_range`, `msaaroute`), else the plan's
+/// `image_msaa_copy_unserved` as before.
+pub(super) fn msaa_copy_refusal(e: Option<&Entry>, caps: TransferCaps) -> &'static str {
+    match e.and_then(|e| msaaroute::refusal(e, caps, msaaroute::Move::ToImage)) {
+        Some(why) if why == IMAGE_REFILL_DEPTH_RANGE => why,
+        _ => name::IMAGE_MSAA_COPY,
+    }
 }
 
 pub(super) const CELL_SAMPLE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
@@ -1163,7 +1173,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // The multisample gate precedes the exception, so it is still decidable.
             let (samples, storage) = self.active.surfaces.get(&base).map_or((1, false), |entry| (entry.samples, msaa_refill_served(entry, caps)));
             if !take_copy_samples(&mut Evaluation::<SealOff>::off(), samples, storage) {
-                evidence.failure(name::IMAGE_MSAA_COPY);
+                evidence.failure(msaa_copy_refusal(self.active.surfaces.get(&base), caps));
             }
             return;
         }
@@ -1310,7 +1320,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             |evaluation| take_copy_samples(evaluation, e.samples, msaa_refill_served(e, caps)),
             || take_copy_samples(&mut Evaluation::<SealOff>::off(), e.samples, msaa_refill_served(e, caps))) {
             ask.stopped(RULE_MULTISAMPLE, StopAt::Plan);
-            return rdna::decide!(P, evaluation, "draw.target.refill_plan.multisample", Err(name::IMAGE_MSAA_COPY));
+            return rdna::decide!(P, evaluation, "draw.target.refill_plan.multisample", Err(msaa_copy_refusal(Some(e), caps)));
         }
         // The cells a dispatch is proven to overwrite whole need no bytes of the arena (`refill_overwrite.rs`).
         if !self.refills.refill.skip.is_empty() {

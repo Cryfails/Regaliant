@@ -58,6 +58,9 @@ pub(super) mod depth_layout;
 mod evict;
 mod guestsync;
 mod ledger;
+mod msaaattach;
+mod msaamove;
+mod msaaroute;
 mod refill;
 mod samplercap;
 pub mod sparse;
@@ -741,6 +744,9 @@ struct Entry {
     samples: u32,
     /// A multisampled colour image made with the storage use (the engine's kernels can write and read its fragments); false for a plain image.
     msaa_storage: bool,
+    /// A multisampled colour image made for the attachment route (`msaaroute`): `MUTABLE_FORMAT` and a colour attachment use, no storage use, on a device without
+    /// `shaderStorageImageMultisample` (or one that lists no count with it); its integer views are written by a sample-masked draw and read by a fetch.
+    msaa_attach: bool,
     /// A multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`): it can be rendered under custom locations.
     locations: bool,
 }

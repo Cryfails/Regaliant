@@ -99,6 +99,37 @@ fn msaa_depth_partner_unchanged() {
     }
 }
 
+/// ALIAS-12D (fixm6alias4m): a multisampled depth image is served as the made-up device report allows (`msaaroute`): a plane copied bitwise with the colour scratch,
+/// a D32 plane refilled only with the depth-range extension, no route for a stencil-carrying format; without the copy it keeps today's mark.
+#[test]
+fn msaa_depth_partner_follows_the_report() {
+    use crate::gpu::native_frame::images::msaaroute::{Counts, MsaaCaps};
+    let counts = [vk::SampleCountFlags::TYPE_2 | vk::SampleCountFlags::TYPE_4 | vk::SampleCountFlags::TYPE_8; 5] as Counts;
+    let report = |copy: bool, range: bool| TransferCaps {
+        depth_range_unrestricted: range,
+        msaa_kernels: true,
+        msaa_route: MsaaCaps { depth_color_copy: copy, attachment_kernels: false, scratch_storage: counts, scratch_attach: Counts::default() },
+        ..TransferCaps::default()
+    };
+    let cells = BTreeSet::from([(0u32, 0u32)]);
+    for (format, layout_mode) in [(vk::Format::D32_SFLOAT, 56u16), (vk::Format::D16_UNORM, 56)] {
+        let mut d = entry(A, layout_of(27, layout_mode, 128, 128, 1, 1), format, Made::Depth, 1, 2);
+        d.samples = 4;
+        let wide = format == vk::Format::D32_SFLOAT;
+        // No depth copy in the report: today's mark, writer too.
+        assert!(!partner_takes_bytes(&d, &cells, report(false, true)), "{format:?} without the copy");
+        assert!(!writer_gives_bytes(&d, report(false, true)), "{format:?} without the copy");
+        // The copy, and the range for a D32 partner.
+        assert_eq!(msaa_refusal_of(&d, report(true, true), msaaroute::Move::ToImage), None, "{format:?}");
+        assert_eq!(msaa_refusal_of(&d, report(true, false), msaaroute::Move::ToImage), wide.then_some(IMAGE_REFILL_DEPTH_RANGE), "{format:?} partner without the range");
+        assert_eq!(msaa_refusal_of(&d, report(true, false), msaaroute::Move::ToGuest), None, "{format:?} writer without the range is served");
+    }
+}
+
+fn msaa_refusal_of(e: &Entry, caps: TransferCaps, mv: msaaroute::Move) -> Option<&'static str> {
+    msaaroute::refusal(e, caps, mv)
+}
+
 /// A repacked 10_10_10_2 image is owed and gives bytes both ways (the kernels' rotate bit is the device twin of the CPU's `repack_texel`): plain to
 /// repacked, repacked to plain, repacked to repacked. The transfer decision itself (`transfer_between`) still names the repack, so every
 /// other caller keeps its refusal (`image_repack_transfer`).
@@ -133,7 +164,7 @@ fn refused_transfer_follows_the_report() {
     let colour = entry(A, layout.clone(), vk::Format::R32_SFLOAT, Made::Color, 1, 2);
     let depth = entry(A, layout.clone(), vk::Format::D32_SFLOAT, Made::Depth, 1, 2);
     for (maintenance8, range) in [(false, false), (true, false), (false, true), (true, true)] {
-        let c = TransferCaps { maintenance8, depth_range_unrestricted: range, msaa_kernels: false };
+        let c = TransferCaps { maintenance8, depth_range_unrestricted: range, msaa_kernels: false, ..TransferCaps::default() };
         let want = match (maintenance8, range) {
             (_, false) => Transfer::Refuse(IMAGE_REFILL_DEPTH_RANGE),
             (false, true) => Transfer::ViaArena,
@@ -148,7 +179,7 @@ fn refused_transfer_follows_the_report() {
     let (plain, packed) = (entry(A, layout_of(27, 56, 64, 64, 1, 1), RGBA8.1, Made::Color, 1, 1), entry(A, layout_of(27, 44, 64, 64, 1, 1), PACKED.1, Made::Color, 1, 1));
     let mut ms = entry(A, layout_of(27, 56, 64, 64, 1, 1), RGBA8.1, Made::Color, 1, 1);
     ms.samples = 4;
-    for c in [TransferCaps::default(), TransferCaps { maintenance8: true, depth_range_unrestricted: true, msaa_kernels: true }] {
+    for c in [TransferCaps::default(), TransferCaps { maintenance8: true, depth_range_unrestricted: true, msaa_kernels: true, ..TransferCaps::default() }] {
         for (a, b) in [(&plain, &plain), (&ms, &plain), (&plain, &ms), (&ms, &ms), (&plain, &packed), (&packed, &plain)] {
             assert!(!matches!(handoff_transfer(a, b, c), Transfer::Refuse(_)), "{c:?}");
         }

@@ -788,6 +788,7 @@ pub(crate) mod tests {
             depth_contents: None,
             samples: 1,
             msaa_storage: false,
+            msaa_attach: false,
             locations: false,
             alias_holes: AliasHoles::default(),
         }

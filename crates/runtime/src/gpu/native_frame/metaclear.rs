@@ -70,6 +70,21 @@ pub mod name {
     pub const DCC_UNCOMPRESSED: &str = "target_dcc";
     /// An HTILE word that is not the fast-clear word of the depth clear register.
     pub const HTILE_WORD: &str = "target_htile";
+    /// A CMASK fill word whose nibbles differ (neighbouring tiles of the plane in different states: which pixels each is for needs the CMASK's own
+    /// address equation, the `GFX10_CMASK_*` pattern tables of addrlib, which the engine does not carry), or the clear registers' fast clear word
+    /// beside DCC (illegal with DCC, Mesa `ac_descriptors.h`). Every code that has a meaning is taken (see [`cmask_state`], [`fmask_map`]).
+    pub const CMASK_FMASK_FILL_UNMODELED: &str = "target_cmask_fmask_fill_unmodeled";
+    /// A metadata layout addrlib itself refuses (`ADDR_INVALIDPARAMS`), so no source gives the plane's bytes: a CMASK or FMASK swizzle mode that is not
+    /// in `Gfx10ZSwModeMask` (`ADDR_SW_64KB_Z_X`, `ADDR_SW_VAR_Z_X`), `ADDR_SW_VAR_Z_X` on the console's library (`m_blockVarSizeLog2` is set only
+    /// with RB+, `HwlInitGlobalParams`; the console's pipe input is `NonRbPlus`, `detile::GAME_PIPES`, read from the game binary), a resource that is not
+    /// 2D, or a CMASK that is not pipe aligned (`HwlComputeCmaskInfo`). The input names no layout the card holds.
+    pub const META_LAYOUT_INVALID: &str = "target_meta_layout_invalid";
+    /// A CMASK nibble no source gives a meaning for: the fast clear state with an FMASK code (`CMASK_CLR00_F1`, `_F2`, `_FX`), the two clear states
+    /// the PAL register enum names and no AMD driver writes (`CMASK_CLR01_*`, `CMASK_CLR10_*`), and an "FMASK uncompressed" code of another sample count.
+    pub const CMASK_CODE_UNNAMED: &str = "target_cmask_code_unnamed";
+    /// An FMASK sample index no source defines: a 2 sample element with bits set above the two 1-bit indices, or an index of an 8 sample element
+    /// above 7 (Mesa `ac_descriptors.h`: "8x MSAA stores 8 4-bit sample indices (only using range [0, 7])", "2x MSAA stores 2 1-bit sample indices").
+    pub const FMASK_CODE_UNNAMED: &str = "target_fmask_code_unnamed";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -124,6 +139,121 @@ fn mip_dim(v: u32, i: u32) -> u32 {
     ((u64::from(v.max(1)) + (1u64 << i) - 1) >> i) as u32
 }
 
+/// `GetMetaBlkSize` for the CMASK of a 2D thin `ADDR_SW_64KB_Z_X` surface, pipe aligned, as `Gfx10Lib::HwlComputeCmaskInfo` asks it
+/// (`Gfx10DataFmask`, `elemLog2` 0, `numSamplesLog2` 0): the block's size log2 and its width and height in pixels. addrlib gfx10 (the lines
+/// are the ones `meta_block` takes for colour and depth, with these inputs):
+/// - `GetMetaElementSizeLog2(Gfx10DataFmask)` = -1 (a CMASK element is a nibble), `GetMetaCacheSizeLog2(Gfx10DataFmask)` = 8;
+/// - `compBlkSizeLog2 = 6 + numSamplesLog2 + elemLog2` = 6 for a data type that is not colour (`GetCompressedBlockSizeLog2` gives the
+///   fmask and depth block 3 by 3 bits), `GetBlk256SizeLog2` (thin, Z order, 1 byte an element) 8;
+/// - `GetMetaOverlapLog2` = `Max(numPipesLog2 - Max(6, 8), 0)` = 0 with 16 pipes; `metablkSizeLog2 = cache + overlap + pipes` = 12, no
+///   less than `pipeInterleaveLog2 + numPipesLog2` = 12 (the fmask type has no depth floor);
+/// - `metablkBitsLog2 = 12 + 6 - 0 - 0 - (-1)` = 19, split with the width taking the odd bit: 1024 by 512 pixels in 4096 bytes (a nibble
+///   for each 8 by 8 pixels).
+fn cmask_block() -> (u32, u32, u32) {
+    let (meta_elem, cache, comp, elem_log2) = (-1i32, 8i32, 6i32, 0i32);
+    let blk256 = 8i32;
+    let overlap = (PIPES_LOG2 as i32 - comp.max(blk256)).max(0);
+    let size_log2 = (cache + overlap + PIPES_LOG2 as i32).max(PIPE_INTERLEAVE_LOG2 as i32 + PIPES_LOG2 as i32);
+    let bits = size_log2 + comp - elem_log2 - meta_elem;
+    (size_log2 as u32, 1 << ((bits >> 1) + (bits & 1)), 1 << (bits >> 1))
+}
+
+/// The log2 of the block of the FMASK's swizzle mode. Gfx10 admits Z order for FMASK only (`ValidateSwModeParams`: `fmask &&
+/// (swizzleMask & Gfx10ZSwModeMask) == 0` is invalid); the one Z order mode this tree proves is `ADDR_SW_64KB_Z_X` (24, `GetBlockSizeLog2`
+/// 16, the mode `HwlComputeCmaskInfo` asks for too). Any other value (the 256 KiB `ADDR_SW_VAR_Z_X`, whose size is the console's own
+/// `m_blockVarSizeLog2`) is `EXTENT_UNPROVEN`.
+fn fmask_block_log2(sw_mode: u32) -> Option<u32> {
+    (sw_mode == SW_64KB_Z_X).then_some(16)
+}
+
+/// How a metadata plane is cut into blocks (addrlib gfx10 `HwlComputeCmaskInfo`, `HwlComputeDccInfo`): `block_w` by `block_h` pixels in `block_bytes`
+/// bytes each, `blocks_x` by `blocks_y` blocks in a slice (`pitch = PowTwoAlign(unalignedWidth, metaBlk.w)`, likewise the height). The blocks of a slice
+/// are laid row by row, `blkIndex = yb * pitchInBlock + xb` (`HwlComputeCmaskAddrFromCoord` and `HwlComputeDccAddrFromCoord`), and the slices follow
+/// each other, `sliceSize = metaBlkNumPerSlice * metaBlkSize` apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetaGeometry {
+    pub block_bytes: u64,
+    pub block_w: u32,
+    pub block_h: u32,
+    pub blocks_x: u64,
+    pub blocks_y: u64,
+}
+
+impl MetaGeometry {
+    /// `sliceSize`: the bytes of one array slice's metadata.
+    pub fn slice_bytes(&self) -> u64 {
+        self.blocks_x * self.blocks_y * self.block_bytes
+    }
+}
+
+/// The geometry of a colour target's CMASK (`Gfx10Lib::HwlComputeCmaskInfo`, one mip level), from the picture's size. addrlib returns
+/// `ADDR_INVALIDPARAMS` for a resource that is not 2D, a CMASK that is not pipe aligned, or a swizzle mode outside `Gfx10ZSwModeMask` (`ADDR_SW_64KB_Z_X`
+/// and `ADDR_SW_VAR_Z_X`); `ADDR_SW_VAR_Z_X` is valid only when `m_blockVarSizeLog2` is set (`HwlInitGlobalParams`, RB+ only: `m_pipesLog2 + 14`), and the
+/// console's pipe input is `NonRbPlus` (`detile::GAME_PIPES`, read from the game binary), so it is invalid here too. All of those are
+/// `META_LAYOUT_INVALID`. Linear metadata (`CMASK_IS_LINEAR`, `META_LINEAR`, `CMASK_ADDR_TYPE` 1) has no input in `HwlComputeCmaskInfo`: no source gives its
+/// bytes, `EXTENT_UNPROVEN`, as does an empty picture.
+pub fn cmask_geometry(width: u32, height: u32, sw_mode: u32, pipe_aligned: bool, resource_type: u32, meta_linear: bool) -> Result<MetaGeometry, &'static str> {
+    if width == 0 || height == 0 || meta_linear {
+        return Err(name::EXTENT_UNPROVEN);
+    }
+    if sw_mode != SW_64KB_Z_X || !pipe_aligned || resource_type != RSRC_2D {
+        return Err(name::META_LAYOUT_INVALID);
+    }
+    let (size_log2, w, h) = cmask_block();
+    Ok(MetaGeometry { block_bytes: 1u64 << size_log2, block_w: w, block_h: h, blocks_x: align_pow2(width, w) / w as u64, blocks_y: align_pow2(height, h) / h as u64 })
+}
+
+/// The bytes of a colour target's CMASK (`Gfx10Lib::HwlComputeCmaskInfo`, one mip level): `cmaskBytes = sliceSize * numSlices` over the blocks of
+/// [`cmask_geometry`] (which names every layout addrlib has no size for).
+pub fn cmask_size(width: u32, height: u32, layers: u32, sw_mode: u32, pipe_aligned: bool, resource_type: u32, meta_linear: bool) -> Result<u64, &'static str> {
+    cmask_geometry(width, height, sw_mode, pipe_aligned, resource_type, meta_linear).map(|g| g.slice_bytes() * layers.max(1) as u64)
+}
+
+/// `Lib::GetFmaskBpp` (addrlib2.h) for `samples` equal to `fragments` (a colour target whose NUM_SAMPLES and NUM_FRAGMENTS differ is
+/// refused as EQAA before any FMASK is sized): `QLog2(frag)`, 3 made 4, times `sample`, no less than 8.
+pub fn fmask_bpp(samples: u32, fragments: u32) -> u32 {
+    let (sample, frag) = (samples.max(1), if fragments == 0 { samples.max(1) } else { fragments });
+    let mut bpp = frag.next_power_of_two().trailing_zeros();
+    if sample > frag {
+        bpp += 1;
+    }
+    if bpp == 3 {
+        bpp = 4;
+    }
+    (bpp * sample).max(8)
+}
+
+/// The bytes of a colour target's FMASK (`Lib::ComputeFmaskInfo`, addrlib2.cpp): a one sample, one fragment 2D surface of
+/// `GetFmaskBpp(samples, fragments)` bits a texel in the FMASK swizzle mode (`CB_COLORn_ATTRIB3.FMASK_SW_MODE`), `numSlices` of them. Its
+/// block is `Lib::ComputeThinBlockDimension`: `log2NumEle = log2BlkSize - log2EleBytes`, the width `1 << ((log2NumEle + 1) / 2)` (one sample
+/// makes the width the larger side) and the height the rest; the pitch and height are the picture's rounded up to the block
+/// (`Gfx10Lib::ComputeSurfaceInfoMacroTiled`: `sliceSize = pitch * height * bytesPerElement`, `surfSize = sliceSize * numSlices`).
+/// A swizzle mode that is not 64KB_Z_X (addrlib gfx10 `ValidateSwModeParams`: an FMASK must be in `Gfx10ZSwModeMask`; `ADDR_SW_VAR_Z_X` is invalid on the
+/// console's non RB+ library) or a resource that is not 2D is `META_LAYOUT_INVALID`; a linear metadata flag or an empty picture is `EXTENT_UNPROVEN`.
+pub fn fmask_size(width: u32, height: u32, layers: u32, samples: u32, fragments: u32, sw_mode: u32, resource_type: u32, meta_linear: bool) -> Result<u64, &'static str> {
+    fmask_geometry(width, height, samples, fragments, sw_mode, resource_type, meta_linear).map(|g| g.slice_bytes() * layers.max(1) as u64)
+}
+
+/// The geometry of a colour target's FMASK (`Lib::ComputeFmaskInfo`, [`MetaGeometry`]): the thin block of [`fmask_size`], 64 KiB of `GetFmaskBpp / 8`
+/// byte elements, one element a pixel, the blocks of a slice laid row by row (`Gfx10Lib::ComputeSurfaceAddrFromCoordMacroTiled`:
+/// `blkIdx = yb * pitchInBlock + xb`, the slice `sliceSize` bytes in). The refusals are [`fmask_size`]'s.
+pub fn fmask_geometry(width: u32, height: u32, samples: u32, fragments: u32, sw_mode: u32, resource_type: u32, meta_linear: bool) -> Result<MetaGeometry, &'static str> {
+    if width == 0 || height == 0 || meta_linear {
+        return Err(name::EXTENT_UNPROVEN);
+    }
+    // Every other swizzle mode is outside `Gfx10ZSwModeMask` (and `ADDR_SW_VAR_Z_X` is invalid on the console's non RB+ library): `META_LAYOUT_INVALID`.
+    let Some(block_log2) = fmask_block_log2(sw_mode) else { return Err(name::META_LAYOUT_INVALID) };
+    if resource_type != RSRC_2D {
+        return Err(name::META_LAYOUT_INVALID);
+    }
+    let bpp = fmask_bpp(samples, fragments);
+    let ele_log2 = (bpp >> 3).trailing_zeros();
+    let num_ele_log2 = block_log2 - ele_log2;
+    let log2_width = (num_ele_log2 + 1) / 2;
+    let (w, h) = (1u32 << log2_width, 1u32 << (num_ele_log2 - log2_width));
+    Ok(MetaGeometry { block_bytes: 1u64 << block_log2, block_w: w, block_h: h, blocks_x: align_pow2(width, w) / w as u64, blocks_y: align_pow2(height, h) / h as u64 })
+}
+
 fn align_pow2(v: u32, a: u32) -> u64 {
     ((v as u64) + a as u64 - 1) & !(a as u64 - 1)
 }
@@ -132,6 +262,15 @@ fn align_pow2(v: u32, a: u32) -> u64 {
 /// Only the 64KB_R_X swizzle and 2D resources are shown (the sizes the game's own oracle covers).
 pub fn dcc_size(width: u32, height: u32, layers: u32, bytes: u32, sw_mode: u32, pipe_aligned: bool, resource_type: u32, meta_linear: bool) -> Result<u64, &'static str> {
     dcc_size_chain(width, height, layers, bytes, sw_mode, pipe_aligned, resource_type, meta_linear, 1, 1)
+}
+
+/// The geometry of a colour target's DCC at one mip level (`HwlComputeDccInfo`, see [`MetaGeometry`]): the shapes [`dcc_size`] sizes, `bytes` per texel.
+pub fn dcc_geometry(width: u32, height: u32, bytes: u32, sw_mode: u32, pipe_aligned: bool, resource_type: u32, meta_linear: bool) -> Result<MetaGeometry, &'static str> {
+    if sw_mode != SW_64KB_R_X || resource_type != RSRC_2D || meta_linear || !bytes.is_power_of_two() || bytes > 16 || width == 0 || height == 0 {
+        return Err(name::EXTENT_UNPROVEN);
+    }
+    let (size_log2, w, h) = meta_block(true, bytes.trailing_zeros(), pipe_aligned);
+    Ok(MetaGeometry { block_bytes: 1u64 << size_log2, block_w: w, block_h: h, blocks_x: align_pow2(width, w) / w as u64, blocks_y: align_pow2(height, h) / h as u64 })
 }
 
 /// [`dcc_size`] for a chain of `levels` mip levels (`HwlComputeDccInfo` with `numMipLevels` above 1): the mips that are
@@ -195,6 +334,55 @@ pub fn htile_size_chain(width: u32, height: u32, layers: u32, sw_mode: u32, pipe
 }
 
 // ---------------------------------------------------------------------------------------------
+// The pixels of metadata blocks
+// ---------------------------------------------------------------------------------------------
+
+/// A rectangle of one array slice, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AreaRect {
+    pub layer: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// The most rectangles one partial fill is turned into: the cap is a named hole (`FILL_PARTIAL`), never a silent drop.
+pub const AREA_RECT_CAP: usize = 512;
+
+/// The pixels the metadata bytes `lo..hi` (offsets from the plane's base) hold the state of, when they are whole metadata blocks: a block is
+/// `block_w` by `block_h` pixels of one slice (addrlib: `xb = x / metaBlkWidth`, `yb = y / metaBlkHeight`, `blkIndex = yb * pitchInBlock + xb`, slice
+/// `sliceSize * slice` bytes in), so a fill of whole blocks changes exactly those rectangles, as one rectangle for each run of neighbours in a block row,
+/// clipped to the picture. A byte range that starts or ends inside a block changes some tiles of it, and which ones only the metadata's address equation
+/// says: that, a range past the plane and more than [`AREA_RECT_CAP`] rectangles are `FILL_PARTIAL`. Cost: one pass over the blocks of the range.
+pub fn blocks_area(g: &MetaGeometry, layers: u32, width: u32, height: u32, lo: u64, hi: u64) -> Result<Vec<AreaRect>, &'static str> {
+    let per_slice = g.blocks_x * g.blocks_y;
+    let total = per_slice * g.block_bytes * layers.max(1) as u64;
+    if lo >= hi || hi > total || lo % g.block_bytes != 0 || hi % g.block_bytes != 0 {
+        return Err(name::FILL_PARTIAL);
+    }
+    let mut out: Vec<AreaRect> = Vec::new();
+    for b in lo / g.block_bytes..hi / g.block_bytes {
+        let (layer, index) = ((b / per_slice) as u32, b % per_slice);
+        let (bx, by) = (index % g.blocks_x, index / g.blocks_x);
+        let (x, y) = ((bx * g.block_w as u64) as u32, (by * g.block_h as u64) as u32);
+        let (w, h) = ((g.block_w).min(width.saturating_sub(x)), (g.block_h).min(height.saturating_sub(y)));
+        if w == 0 || h == 0 {
+            continue;
+        }
+        if let Some(last) = out.last_mut().filter(|r| r.layer == layer && r.y == y && r.h == h && r.x + r.w == x) {
+            last.w += w;
+            continue;
+        }
+        if out.len() == AREA_RECT_CAP {
+            return Err(name::FILL_PARTIAL);
+        }
+        out.push(AreaRect { layer, x, y, w, h });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
 // DCC clear codes
 // ---------------------------------------------------------------------------------------------
 
@@ -228,6 +416,93 @@ pub fn dcc_code(word: u32) -> Result<DccCode, &'static str> {
         0x10 => Err(name::DCC_COMP_TO_SINGLE),
         0xFF => Err(name::DCC_UNCOMPRESSED),
         _ => Err(name::DCC_CODE_UNKNOWN),
+    }
+}
+
+/// The state a CMASK fill word puts the plane's tiles in. AMD's drivers write one 4 bit code in every nibble of the word
+/// (Mesa `ac_descriptors.h`, `DUPL_4BITS_IN_DWORD`): the code is `fmask | color << 2`, the FMASK's compression code and the colour
+/// state (`CMASK_MSAA_CODE(fmask, color)`). PAL's register enum `CmaskCode` (`gfx9_plus_merged_enum.h`, gfx9 and later) names the same 16 codes
+/// `CMASK_CLR<color>_F<fmask>` (`F0`, `F1`, `F2`, `FX` for 0 to 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmaskState {
+    /// `CMASK_MSAA_FMASK_CLEAR_0_COLOR_CLEAR_REG` (0x0), and `CMASK_NOAA_COLOR_CLEAR_REG` for one sample: the tiles are fast cleared, and their colour is in
+    /// CB_COLORn_CLEAR_WORD0/1. This is the clear.
+    ColorClearReg,
+    /// `CMASK_MSAA_FMASK_CLEAR_0_COLOR_EXPANDED` (0xC): the colour is in the colour data (decided by DCC when it is on) and the FMASK reads sample 0 for
+    /// every logical sample ("FMASK fast clear": Mesa `ac_descriptors.h`, "cleared to 0: All logical samples map to physical sample 0"). Mesa
+    /// `radv_get_cmask_fast_clear_value` writes it beside the DCC clear of an image that has both: the colour is uniform there, so sample 0 is every sample.
+    Fmask0ColorExpanded,
+    /// `CMASK_2x/4x/8xMSAA_FMASK_UNCOMPRESSED_COLOR_EXPANDED` (0xD, 0xE, 0xF) and, for one sample, `CMASK_NOAA_COLOR_EXPANDED` (0xF, `samples` 1): the
+    /// colour is in the colour data and the FMASK image is read as stored (the layout transition that initialises or expands the plane, Mesa
+    /// `radv_init_color_image_metadata`; "Uncompressed doesn't mean expanded ... FMASK compression only affects bandwidth, not stored values"). The
+    /// engine's image holds the colours as they are in memory: the fill changes none. `samples` is the count the code is for.
+    Uncompressed { samples: u32 },
+}
+
+/// The state a CMASK fill word means for a target of `samples` samples (Mesa `ac_descriptors.h` CMASK codes, PAL `CmaskCode`). A word whose nibbles
+/// differ puts neighbouring tiles in different states, which only the CMASK address equation can place (`CMASK_FMASK_FILL_UNMODELED`). The one sample
+/// codes `CMASK_NOAA_*` are Mesa's gfx6-9 driver states; they are the codes `CLR00_F0` and `CLR11_FX` of the register enum, which the register database
+/// carries for gfx10 too (best evidence, G391), so one sample takes 0x0 and 0xF. A code no source gives a meaning for is `CMASK_CODE_UNNAMED`.
+pub fn cmask_state(word: u32, samples: u32) -> Result<CmaskState, &'static str> {
+    let nibble = word & 0xF;
+    if word != nibble * 0x1111_1111 {
+        return Err(name::CMASK_FMASK_FILL_UNMODELED);
+    }
+    match (nibble, samples) {
+        (0x0, _) => Ok(CmaskState::ColorClearReg),
+        (0xF, 0 | 1) => Ok(CmaskState::Uncompressed { samples: 1 }),
+        (0xC, 2..) => Ok(CmaskState::Fmask0ColorExpanded),
+        (0xD, 2) | (0xE, 4) | (0xF, 8) => Ok(CmaskState::Uncompressed { samples }),
+        _ => Err(name::CMASK_CODE_UNNAMED),
+    }
+}
+
+/// What an FMASK element maps: logical sample `i` reads physical sample `(nibbles >> 4 * i) & 0xF` (Mesa `ac_descriptors.h`: the FMASK holds sample indices
+/// "that map logical samples to physical samples"; "FMASK value 0 means all logical samples map to physical sample 0").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleMap {
+    pub samples: u32,
+    pub nibbles: u32,
+}
+
+impl SampleMap {
+    /// Logical sample `i`'s physical sample.
+    pub fn physical(&self, i: u32) -> u32 {
+        (self.nibbles >> (4 * i)) & 0xF
+    }
+
+    /// Every logical sample reads its own physical sample ("0x76543210, 0x3210, and 0x10 are identity mappings for 8 samples, 4 samples, and 2 samples").
+    /// On the engine's image, which keeps every sample as it is, the fill changes none.
+    pub fn is_identity(&self) -> bool {
+        (0..self.samples).all(|i| self.physical(i) == i)
+    }
+
+    /// Every logical sample reads physical sample 0 (CMASK "FMASK cleared to 0", and FMASK value 0).
+    pub fn zero(samples: u32) -> SampleMap {
+        SampleMap { samples, nibbles: 0 }
+    }
+}
+
+/// The map an FMASK fill word puts in the elements it fills, for a target of `samples` (2, 4 or 8) samples and as many fragments (Mesa
+/// `ac_descriptors.h`: "8x MSAA stores 8 4-bit sample indices (only using range [0, 7]) in FMASK that map logical samples to physical samples, 4x MSAA stores
+/// 4 2-bit sample indices (range [0, 3]), and 2x MSAA stores 2 1-bit sample indices"; the expanded values `FMASK_2xMSAA_EXPANDED` 0x02 and
+/// `FMASK_4xMSAA_EXPANDED` 0xE4 are bytes, `FMASK_8xMSAA_EXPANDED` is a dword). The element is `GetFmaskBpp / 8` bytes (`fmask_bpp`): 8 samples fill whole
+/// dwords, so every pixel has the word's map; 2 and 4 samples are a byte each and a fill writes the dword's four bytes in turn, so the bytes of one word
+/// are four pixels' elements, and which pixels they are is the FMASK's address equation (the `GFX10_FMASK_*` pattern tables of addrlib, which the engine
+/// does not carry): a word of four equal bytes is one map for every pixel, a word whose bytes differ is `CMASK_FMASK_FILL_UNMODELED`. An index no source
+/// defines is `FMASK_CODE_UNNAMED`; a sample count with no FMASK is `EXTENT_UNPROVEN`.
+pub fn fmask_map(word: u32, samples: u32) -> Result<SampleMap, &'static str> {
+    let byte = word & 0xFF;
+    let uniform = word == byte * 0x0101_0101;
+    let expand = |bits: u32, count: u32, v: u32| (0..count).fold(0u32, |acc, i| acc | (((v >> (bits * i)) & ((1 << bits) - 1)) << (4 * i)));
+    match samples {
+        2 | 4 if !uniform => Err(name::CMASK_FMASK_FILL_UNMODELED),
+        2 if byte > 3 => Err(name::FMASK_CODE_UNNAMED),
+        2 => Ok(SampleMap { samples, nibbles: expand(1, 2, byte) }),
+        4 => Ok(SampleMap { samples, nibbles: expand(2, 4, byte) }),
+        8 if (0..8).any(|i| (word >> (4 * i)) & 0xF > 7) => Err(name::FMASK_CODE_UNNAMED),
+        8 => Ok(SampleMap { samples, nibbles: word }),
+        _ => Err(name::EXTENT_UNPROVEN),
     }
 }
 
@@ -664,6 +939,27 @@ impl Pending {
         if end >= hi { Found::Whole(MetaFill { hi: end, ..first }) } else { Found::Partial(first) }
     }
 
+    /// The pending fills inside `lo..hi`, clipped to it and in address order; fills that follow each other with no gap and carry one word are one piece
+    /// (as in [`Pending::find`]). A piece's `index` is its first fill's. Cost: one binary search and a pass over the fills inside the range.
+    pub fn runs(&self, lo: u64, hi: u64) -> Vec<MetaFill> {
+        let mut out: Vec<MetaFill> = Vec::new();
+        if lo >= hi {
+            return out;
+        }
+        let at = self.fills.partition_point(|f| f.hi <= lo);
+        for f in &self.fills[at..] {
+            if f.lo >= hi {
+                break;
+            }
+            let piece = MetaFill { lo: f.lo.max(lo), hi: f.hi.min(hi), ..*f };
+            match out.last_mut() {
+                Some(last) if last.hi == piece.lo && last.word == piece.word => last.hi = piece.hi,
+                _ => out.push(piece),
+            }
+        }
+        out
+    }
+
     /// A target took the metadata `lo..hi`: no later target takes it again.
     pub fn take(&mut self, lo: u64, hi: u64) {
         self.subtract(lo, hi);
@@ -700,6 +996,204 @@ mod tests {
         ] {
             assert_eq!(r, Err(name::EXTENT_UNPROVEN));
         }
+    }
+
+    /// covcb2m2: CMASK sizes, worked by hand from `HwlComputeCmaskInfo` with the block of `cmask_block` (1024 by 512 pixels in 4096 bytes: a nibble for
+    /// each 8 by 8 pixels): pitch and height aligned up to the block, one block of `1 << 12` bytes each, times the slices. No game oracle exists (the game
+    /// writes zero words), so each value is the formula's.
+    #[test]
+    fn covcb2m2_cmask_size_is_addrlibs() {
+        assert_eq!(cmask_block(), (12, 1024, 512));
+        // 128x64: one block. 1024x512: one block. 1025x512 and 1024x513: two. 1920x1080: 2x3 blocks. 3840x2160: 4x5 blocks.
+        for (w, h, layers, want) in [(128, 64, 1, 0x1000u64), (1024, 512, 1, 0x1000), (1025, 512, 1, 0x2000), (1024, 513, 1, 0x2000),
+            (1920, 1080, 1, 0x6000), (3840, 2160, 1, 0x14000), (1920, 1080, 3, 0x12000), (1, 1, 0, 0x1000)] {
+            assert_eq!(cmask_size(w, h, layers, 24, true, 1, false), Ok(want), "{w}x{h} x{layers}");
+        }
+        // addrlib `HwlComputeCmaskInfo`: not 2D, not pipe aligned, or a swizzle mode outside `Gfx10ZSwModeMask` (every mode but 64KB_Z_X, and VAR_Z_X, which
+        // the console's non RB+ library has no block size for) is `ADDR_INVALIDPARAMS`.
+        for r in [cmask_size(128, 64, 1, 24, true, 2, false), cmask_size(128, 64, 1, 24, false, 1, false), cmask_size(128, 64, 1, 27, true, 1, false),
+            cmask_size(128, 64, 1, 28, true, 1, false)] {
+            assert_eq!(r, Err(name::META_LAYOUT_INVALID));
+        }
+        // Every swizzle mode the field can hold (5 bits) other than 64KB_Z_X is invalid.
+        for sw in (0..32u32).filter(|&sw| sw != SW_64KB_Z_X) {
+            assert_eq!(cmask_size(128, 64, 1, sw, true, 1, false), Err(name::META_LAYOUT_INVALID), "mode {sw}");
+        }
+        // Linear metadata has no input in addrlib's size function; an empty picture has no blocks.
+        for r in [cmask_size(128, 64, 1, 24, true, 1, true), cmask_size(0, 64, 1, 24, true, 1, false), cmask_size(128, 0, 1, 24, true, 1, false)] {
+            assert_eq!(r, Err(name::EXTENT_UNPROVEN));
+        }
+    }
+
+    /// covcb2m3: the geometry the size is made of, and the pixels of whole blocks (`blocks_area`): 1024x512 pixel blocks in rows, slices in turn.
+    #[test]
+    fn covcb2m3_blocks_area_is_addrlibs_block_grid() {
+        let g = cmask_geometry(3840, 2160, 24, true, 1, false).unwrap();
+        assert_eq!((g.block_bytes, g.block_w, g.block_h, g.blocks_x, g.blocks_y, g.slice_bytes()), (0x1000, 1024, 512, 4, 5, 0x14000));
+        // Block 5 (row 1, column 1): one rectangle.
+        assert_eq!(blocks_area(&g, 1, 3840, 2160, 5 * 0x1000, 6 * 0x1000), Ok(vec![AreaRect { layer: 0, x: 1024, y: 512, w: 1024, h: 512 }]));
+        // Blocks 2..6: the end of row 0 (columns 2 and 3) and the start of row 1 (columns 0 and 1): two rectangles.
+        assert_eq!(blocks_area(&g, 1, 3840, 2160, 2 * 0x1000, 6 * 0x1000), Ok(vec![
+            AreaRect { layer: 0, x: 2048, y: 0, w: 1792, h: 512 }, AreaRect { layer: 0, x: 0, y: 512, w: 2048, h: 512 }]), "the last column is clipped to the picture");
+        // The last block row is clipped to the height (2160 = 4 * 512 + 112); the second slice starts 0x14000 bytes in.
+        assert_eq!(blocks_area(&g, 2, 3840, 2160, 0x14000 + 16 * 0x1000, 0x14000 + 20 * 0x1000), Ok(vec![AreaRect { layer: 1, x: 0, y: 2048, w: 3840, h: 112 }]));
+        // A run across the slice boundary is one rectangle for each slice.
+        let across = blocks_area(&g, 2, 3840, 2160, 19 * 0x1000, 21 * 0x1000).unwrap();
+        assert_eq!(across.iter().map(|r| (r.layer, r.x, r.y)).collect::<Vec<_>>(), [(0, 3072, 2048), (1, 0, 0)]);
+        // Not whole blocks, outside the plane, and empty are the named partial hole.
+        for (lo, hi) in [(0x800u64, 0x1000u64), (0, 0x1800), (0, 0x29000), (0x1000, 0x1000), (0x2000, 0x1000)] {
+            assert_eq!(blocks_area(&g, 2, 3840, 2160, lo, hi), Err(name::FILL_PARTIAL), "{lo:#x}..{hi:#x}");
+        }
+        // More rectangles than the cap are named, never dropped: one slice of a tall array, every other block is a rectangle of its own.
+        let tall = cmask_geometry(1024, 512, 24, true, 1, false).unwrap();
+        assert_eq!(blocks_area(&tall, 1000, 1024, 512, 0, 1000 * 0x1000).map(|r| r.len()), Err(name::FILL_PARTIAL));
+        assert_eq!(blocks_area(&tall, 1000, 1024, 512, 0, AREA_RECT_CAP as u64 * 0x1000).map(|r| r.len()), Ok(AREA_RECT_CAP));
+    }
+
+    /// covcb2m3: the pieces of the pending fills inside a range: clipped, in order, neighbours with one word joined, others apart.
+    #[test]
+    fn covcb2m3_pending_runs_are_clipped_joined_and_ordered() {
+        let mut p = Pending::default();
+        p.add(0x100, 0x200, 7);
+        p.add(0x200, 0x300, 7);
+        p.add(0x300, 0x400, 9);
+        p.add(0x500, 0x600, 9);
+        let at = |f: &MetaFill| (f.lo, f.hi, f.word);
+        assert_eq!(p.runs(0, 0x1000).iter().map(at).collect::<Vec<_>>(), [(0x100, 0x300, 7), (0x300, 0x400, 9), (0x500, 0x600, 9)]);
+        assert_eq!(p.runs(0x180, 0x580).iter().map(at).collect::<Vec<_>>(), [(0x180, 0x300, 7), (0x300, 0x400, 9), (0x500, 0x580, 9)]);
+        assert!(p.runs(0x400, 0x500).is_empty());
+        assert!(p.runs(0x600, 0x600).is_empty());
+        assert_eq!(p.runs(0, 0x1000)[0].index, 0);
+    }
+
+    /// covcb2m3: the DCC geometry is the one `dcc_size` multiplies out, and every FMASK identity word is the one Mesa names.
+    #[test]
+    fn covcb2m3_dcc_geometry_and_fmask_identity_words() {
+        for (w, h, bytes) in [(3840u32, 2160u32, 8u32), (1920, 1080, 4), (128, 64, 1), (4096, 4096, 16)] {
+            let g = dcc_geometry(w, h, bytes, 27, true, 1, false).unwrap();
+            assert_eq!(g.slice_bytes(), dcc_size(w, h, 1, bytes, 27, true, 1, false).unwrap(), "{w}x{h} {bytes}");
+        }
+        assert_eq!(dcc_geometry(128, 64, 4, 24, true, 1, false), Err(name::EXTENT_UNPROVEN));
+        for (samples, word) in [(2u32, 0x0202_0202u32), (4, 0xE4E4_E4E4), (8, 0x7654_3210)] {
+            assert!(fmask_map(word, samples).unwrap().is_identity(), "{samples}x");
+        }
+    }
+
+    /// covcb2m3: every FMASK fill word is a map of the sample count's own index width (2: two 1-bit, 4: four 2-bit, 8: eight 4-bit indices), the same
+    /// for every pixel when the word is one element (8 samples) or four equal bytes (2 and 4); the identity words are Mesa's; the rest are named.
+    #[test]
+    fn covcb2m3_fmask_map_every_word() {
+        let phys = |m: SampleMap| (0..m.samples).map(|i| m.physical(i)).collect::<Vec<_>>();
+        // 2 samples: byte b, sample i reads bit i. Every byte 0..=3 is a map; identity is 0x02 (sample 1 reads 1).
+        for (b, want) in [(0u32, [0u32, 0]), (1, [1, 0]), (2, [0, 1]), (3, [1, 1])] {
+            let m = fmask_map(b * 0x0101_0101, 2).unwrap();
+            assert_eq!((phys(m), m.is_identity()), (want.to_vec(), b == 2), "2x byte {b:#x}");
+        }
+        // Bits above the two indices are no source's.
+        for b in [4u32, 0x10, 0x80, 0xFF] {
+            assert_eq!(fmask_map(b * 0x0101_0101, 2), Err(name::FMASK_CODE_UNNAMED), "2x byte {b:#x}");
+        }
+        // 4 samples: byte b, sample i reads bits 2i..2i+1; every byte is a map; 0xE4 is the identity, 0 reads sample 0 everywhere, 0x1B reverses.
+        for b in 0..=255u32 {
+            let m = fmask_map(b * 0x0101_0101, 4).unwrap();
+            assert_eq!(phys(m), (0..4).map(|i| (b >> (2 * i)) & 3).collect::<Vec<_>>(), "4x byte {b:#x}");
+            assert_eq!(m.is_identity(), b == 0xE4);
+        }
+        assert_eq!(phys(fmask_map(0x1B1B_1B1B, 4).unwrap()), [3, 2, 1, 0]);
+        // 8 samples: the dword is the element; indices 0..=7; 0x76543210 is the identity, 0 reads sample 0 everywhere.
+        assert!(fmask_map(0x7654_3210, 8).unwrap().is_identity());
+        assert_eq!(phys(fmask_map(0x0123_4567, 8).unwrap()), [7, 6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(phys(fmask_map(0, 8).unwrap()), [0; 8]);
+        assert_eq!(fmask_map(0x7654_3218, 8), Err(name::FMASK_CODE_UNNAMED));
+        assert_eq!(fmask_map(0xF654_3210, 8), Err(name::FMASK_CODE_UNNAMED));
+        // 2 and 4 samples: four bytes of one dword are four pixels' elements, placed by the address equation: named.
+        for word in [0x0000_0002u32, 0x0202_0200, 0xE4E4_E4E5, 0x00E4_0000] {
+            for samples in [2u32, 4] {
+                assert_eq!(fmask_map(word, samples), Err(name::CMASK_FMASK_FILL_UNMODELED), "{word:#x} {samples}x");
+            }
+        }
+        // A target with no FMASK.
+        for samples in [0u32, 1, 3, 16] {
+            assert_eq!(fmask_map(0, samples), Err(name::EXTENT_UNPROVEN));
+        }
+        assert!(SampleMap::zero(4).physical(3) == 0 && !SampleMap::zero(4).is_identity());
+    }
+
+    /// covcb2m3: the FMASK's blocks are the thin blocks `fmask_size` multiplies out: 256x256 pixels at 8 bits (2 and 4 samples), 128x128 at 32 bits (8).
+    #[test]
+    fn covcb2m3_fmask_geometry_is_the_thin_block() {
+        for (w, h, samples, bw, bh, bytes_each) in [(1920u32, 1080u32, 4u32, 256u32, 256u32, 1u64), (1920, 1080, 2, 256, 256, 1), (1920, 1080, 8, 128, 128, 4)] {
+            let g = fmask_geometry(w, h, samples, samples, 24, 1, false).unwrap();
+            assert_eq!((g.block_w, g.block_h, g.block_bytes), (bw, bh, 0x10000), "{samples}x");
+            assert_eq!(g.slice_bytes(), fmask_size(w, h, 1, samples, samples, 24, 1, false).unwrap());
+            assert_eq!(u64::from(g.block_w) * u64::from(g.block_h) * bytes_each, g.block_bytes, "one element a pixel");
+        }
+    }
+
+    /// covcb2m2: FMASK sizes, worked by hand from `GetFmaskBpp` and `ComputeThinBlockDimension` (the 64 KiB block of 1, 2 or 4 bytes a texel is
+    /// 256x256, 256x128, 128x128 texels).
+    #[test]
+    fn covcb2m2_fmask_size_is_addrlibs() {
+        // GetFmaskBpp(sample, frag): 2x and 4x are 8 bits (Max(8, QLog2(frag) * sample) = 2 and 8), 8x is QLog2 3 made 4, times 8 = 32.
+        assert_eq!([2, 4, 8].map(|s| fmask_bpp(s, s)), [8, 8, 32]);
+        assert_eq!(fmask_bpp(1, 1), 8);
+        // 2x and 4x: 1 byte, 256x256 blocks. 128x64: one block of 64 KiB. 1920x1080: 8x5 blocks.
+        for samples in [2u32, 4] {
+            assert_eq!(fmask_size(128, 64, 1, samples, samples, 24, 1, false), Ok(0x10000), "{samples}x");
+            assert_eq!(fmask_size(1920, 1080, 1, samples, samples, 24, 1, false), Ok(0x280000), "{samples}x");
+            assert_eq!(fmask_size(1920, 1080, 2, samples, samples, 24, 1, false), Ok(0x500000), "{samples}x slices");
+        }
+        // 8x: 4 bytes, 128x128 blocks: 1920x1080 is 15x9 blocks of 64 KiB.
+        assert_eq!(fmask_size(1920, 1080, 1, 8, 8, 24, 1, false), Ok(15 * 9 * 0x10000));
+        assert_eq!(fmask_size(128, 128, 1, 8, 8, 24, 1, false), Ok(0x10000));
+        assert_eq!(fmask_size(129, 128, 1, 8, 8, 24, 1, false), Ok(0x20000));
+        // Not Z order 64KB_Z_X (only it and VAR_Z_X are in `Gfx10ZSwModeMask`, and VAR_Z_X has no size on the console's non RB+ library), or not 2D: addrlib
+        // refuses the layout.
+        for r in [fmask_size(128, 64, 1, 4, 4, 27, 1, false), fmask_size(128, 64, 1, 4, 4, 28, 1, false), fmask_size(128, 64, 1, 4, 4, 0, 1, false),
+            fmask_size(128, 64, 1, 4, 4, 24, 2, false)] {
+            assert_eq!(r, Err(name::META_LAYOUT_INVALID));
+        }
+        for sw in (0..32u32).filter(|&sw| sw != SW_64KB_Z_X) {
+            assert_eq!(fmask_size(128, 64, 1, 4, 4, sw, 1, false), Err(name::META_LAYOUT_INVALID), "mode {sw}");
+        }
+        // Linear metadata has no input in addrlib's size function; an empty picture has no texels.
+        for r in [fmask_size(128, 64, 1, 4, 4, 24, 1, true), fmask_size(0, 64, 1, 4, 4, 24, 1, false)] {
+            assert_eq!(r, Err(name::EXTENT_UNPROVEN));
+        }
+    }
+
+    /// covcb2m2, covcb2m3: every CMASK fill word. The words AMD's drivers write (Mesa `ac_descriptors.h`: one 4 bit code `fmask | color << 2` in every
+    /// nibble) are their states for the sample count they are for; the one sample codes are `CLR00_F0` and `CLR11_FX` of the register enum; every other
+    /// nibble is no source's and is named; a word whose nibbles differ puts tiles in different states.
+    #[test]
+    fn covcb2m2_cmask_state_every_word() {
+        let nibbles = |n: u32| n * 0x1111_1111;
+        for samples in [2u32, 4, 8] {
+            assert_eq!(cmask_state(nibbles(0x0), samples), Ok(CmaskState::ColorClearReg));
+            assert_eq!(cmask_state(nibbles(0xC), samples), Ok(CmaskState::Fmask0ColorExpanded));
+            for (code, count) in [(0xDu32, 2u32), (0xE, 4), (0xF, 8)] {
+                let want = if count == samples { Ok(CmaskState::Uncompressed { samples }) } else { Err(name::CMASK_CODE_UNNAMED) };
+                assert_eq!(cmask_state(nibbles(code), samples), want, "code {code:#x} for {samples}x");
+            }
+            // The other codes (0x1 to 0xB): the clear states that no driver writes (CLR01, CLR10) and the fast clear with an FMASK code: named.
+            for code in 1u32..=0xB {
+                assert_eq!(cmask_state(nibbles(code), samples), Err(name::CMASK_CODE_UNNAMED), "code {code:#x}");
+            }
+        }
+        // Words whose nibbles differ.
+        for word in [0x0000_0001u32, 0x1000_0000, 0xCCCC_CCCD, 0xFFFF_FFFE, 0x0F0F_0F0F, 0x8000_0000] {
+            for samples in [1u32, 4] {
+                assert_eq!(cmask_state(word, samples), Err(name::CMASK_FMASK_FILL_UNMODELED), "{word:#x} {samples}x");
+            }
+        }
+        // One sample (CMASK_NOAA_COLOR_CLEAR_REG 0x0, CMASK_NOAA_COLOR_EXPANDED 0xF); the MSAA codes and every other nibble mean nothing there.
+        assert_eq!(cmask_state(0, 1), Ok(CmaskState::ColorClearReg));
+        assert_eq!(cmask_state(0xFFFF_FFFF, 1), Ok(CmaskState::Uncompressed { samples: 1 }));
+        for code in 1u32..=0xE {
+            assert_eq!(cmask_state(nibbles(code), 1), Err(name::CMASK_CODE_UNNAMED), "code {code:#x} on 1 sample");
+        }
+        // The expanded and uncompressed states leave the colours alone, the clear is the clear, and the FMASK-zero state is not either.
+        assert!(matches!(cmask_state(nibbles(0xC), 4), Ok(CmaskState::Fmask0ColorExpanded)));
     }
 
     #[test]

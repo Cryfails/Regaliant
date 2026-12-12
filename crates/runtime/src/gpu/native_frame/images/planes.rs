@@ -10,6 +10,22 @@ pub(in crate::gpu::native_frame::images) const PLANE_IMPORT_ROW: rdna::seal::Row
     part: "0|1", prerequisite: "target and source plane applicability", ..wi::HOST_STAGING_ROW
 };
 
+/// One piece of a plane's pending fill whose map is no identity: the pixels of the blocks it holds (`rects`) are gathered through `map` (`samplemap.rs`).
+pub(in crate::gpu::native_frame::images) struct SampleGather {
+    pub fill: metaclear::MetaFill,
+    pub plane: &'static str,
+    pub map: metaclear::SampleMap,
+    pub rects: Vec<metaclear::AreaRect>,
+}
+
+/// The plane of a colour target's metadata a pending fill is judged over (`meta_aux_pending`).
+#[derive(Clone, Copy)]
+enum AuxPlane {
+    /// The CMASK of a target that has DCC; `beside_dcc`: the DCC's own fill is pending too.
+    Cmask { beside_dcc: bool },
+    Fmask,
+}
+
 struct ImportDecision {
     arm: &'static str,
     result: Result<(), &'static str>,
@@ -1119,7 +1135,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// some or all of the image's tiles to a state native has no value for, so the contents the image holds (made from the
     /// save, or carried from an earlier frame) are no longer what the game's image holds. The image is named `why` for
     /// the draws that read it, unless its metadata start hole already names it.
-    fn meta_unresolved(&mut self, base: u64, why: &'static str) {
+    pub(in crate::gpu::native_frame::images) fn meta_unresolved(&mut self, base: u64, why: &'static str) {
         let Some(e) = self.active.surfaces.get_mut(&base) else { return };
         if e.pending.iter().any(|n| n == name::TARGET_HTILE || n == name::TARGET_DCC || n == why) {
             return;
@@ -1129,12 +1145,135 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.contents.ledger.log_removal(base, format!("meta_unresolved {why}: created_holes now true"));
     }
 
+    /// A colour target bound with CMASK or FMASK planes present (`colorproof::aux_planes`): a fill proven earlier over a plane is a fast
+    /// clear or a re-init of the card's tile and fragment state. The extents are addrlib's (`metaclear::cmask_size`, `fmask_size`), so a
+    /// fill is looked up over the plane's own bytes and a fill above or below it (a DCC fill, say) is kept. The fast clear of a target with
+    /// no DCC is the CMASK's colour clear to the clear registers and is taken by the clear job (`color_clear_meta`, `plan_color_clear`: AMD's
+    /// drivers write the all zero word for it, Mesa `radv_get_cmask_fast_clear_value`); this takes the fills of every other plane or state:
+    /// - the CMASK of a target with DCC (its fast clear is the DCC's, written `CMASK_MSAA_FMASK_CLEAR_0_COLOR_EXPANDED` beside it, and the clear
+    ///   registers' word with DCC is illegal, Mesa `ac_descriptors.h`): the "expanded" and "FMASK uncompressed" codes leave the colours as they
+    ///   are in memory, no change; "FMASK cleared to 0" (every logical sample reads physical sample 0) is no change when the DCC's own fill is pending
+    ///   beside it (the DCC clear makes every sample the one colour), else the samples are gathered from sample 0 over the pixels of the blocks the
+    ///   fill holds (`samplemap.rs`); any other code is named (`metaclear::cmask_state`);
+    /// - every FMASK fill: the identity map of the sample count means each sample holds its own colour, no change; any other map
+    ///   (`metaclear::fmask_map`) gathers the samples through it over the pixels of the blocks the fill holds (`samplemap.rs`).
+    /// The names: `target_cmask_fmask_fill_unmodeled`, `target_cmask_code_unnamed`, `target_fmask_code_unnamed`, `target_meta_fill_partial` for a fill that
+    /// starts or ends inside a block, and the extent's own name for a plane whose extent is not proven (a fill of it is taken from the base on and names the
+    /// image). The gathers are returned: the caller records them (`record_sample_gathers`). A plane no fill reaches, or no pending fill, changes nothing.
+    /// Cost: two ordered-list lookups per bound slot with a plane, only when a fill is pending; no device work here.
+    pub(in crate::gpu::native_frame::images) fn meta_aux_pending(&mut self, regs: &Regs, slot: u32, t: &TargetSpec) -> Vec<SampleGather> {
+        let [cmask, fmask] = colorproof::aux_planes(regs, slot);
+        let mut gathers = Vec::new();
+        if let Some(base) = cmask.filter(|base| *base != 0).filter(|_| dcc_on(regs, slot)) {
+            let (lo, hi) = dcc_bind(regs, slot, t).void_range();
+            let beside_dcc = self.refills.meta.find(lo, hi) != metaclear::Found::None;
+            let geometry = cmask_geometry_of(regs, slot, t);
+            self.aux_plane_fill(t, AuxPlane::Cmask { beside_dcc }, base, cmask_bind(regs, slot, t).size, geometry, &mut gathers);
+        }
+        if let Some(base) = fmask.filter(|base| *base != 0) {
+            let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+            let geometry = if t.samples < 2 { Err(metaclear::name::EXTENT_UNPROVEN) } else {
+                metaclear::fmask_geometry(t.width, t.height, t.samples, t.samples, (a3 >> 19) & 0x1F, (a3 >> 24) & 3, a3 & (1 << 13) != 0)
+            };
+            self.aux_plane_fill(t, AuxPlane::Fmask, base, fmask_extent(regs, slot, t).1, geometry, &mut gathers);
+        }
+        gathers
+    }
+
+    /// One plane's pending fills (`meta_aux_pending`): each piece judged by its word, all taken, each piece that changes the image either gathered (pushed to
+    /// `gathers`) or named.
+    #[allow(clippy::too_many_arguments)]
+    fn aux_plane_fill(&mut self, t: &TargetSpec, plane: AuxPlane, base: u64, size: Result<u64, &'static str>, geometry: Result<metaclear::MetaGeometry, &'static str>,
+        gathers: &mut Vec<SampleGather>) {
+        let what = if matches!(plane, AuxPlane::Fmask) { "fmask" } else { "cmask" };
+        let (lo, hi) = (base, size.map_or(u64::MAX, |size| base.saturating_add(size)));
+        let pieces = self.refills.meta.runs(lo, hi);
+        let Some(first) = pieces.first().copied() else { return };
+        self.refills.meta.take(lo, hi);
+        if let Some(watch) = &mut self.refills.refill.watch {
+            watch.push(RefillUse::ColorMeta { lo: first.lo, hi: pieces.last().map_or(first.hi, |p| p.hi) });
+        }
+        // A plane with no proven extent: the fill is taken from the base on and names the image; its words are not read.
+        if let Err(why) = size {
+            self.fill_line(format!("meta fill #{} {what} {base:#x} word {:#010x}: target {:#x} {:?} not cleared ({why})", first.index, first.word, t.base, t.format));
+            self.meta_unresolved(t.base, why);
+            return;
+        }
+        for f in pieces {
+            // Unchanged, or the map the samples are gathered through.
+            let verdict: Result<Result<&str, metaclear::SampleMap>, &'static str> = match plane {
+                AuxPlane::Fmask => metaclear::fmask_map(f.word, t.samples).map(|m| if m.is_identity() { Ok("identity map") } else { Err(m) }),
+                AuxPlane::Cmask { beside_dcc } => match metaclear::cmask_state(f.word, t.samples) {
+                    Ok(metaclear::CmaskState::Uncompressed { .. }) => Ok(Ok("colours expanded")),
+                    Ok(metaclear::CmaskState::Fmask0ColorExpanded) if beside_dcc => Ok(Ok("FMASK reads sample 0, colour from the DCC clear")),
+                    Ok(metaclear::CmaskState::Fmask0ColorExpanded) => Ok(Err(metaclear::SampleMap::zero(t.samples))),
+                    // The clear registers' fast clear is illegal beside DCC (Mesa `ac_descriptors.h`): no source gives it a result.
+                    Ok(metaclear::CmaskState::ColorClearReg) => Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED),
+                    Err(why) => Err(why),
+                },
+            };
+            let verdict = match verdict {
+                Ok(Err(map)) => geometry.and_then(|g| metaclear::blocks_area(&g, t.layers, t.width, t.height, f.lo - base, f.hi - base)).map(|rects| Err((map, rects))),
+                Ok(Ok(means)) => Ok(Ok(means)),
+                Err(why) => Err(why),
+            };
+            match verdict {
+                Ok(Ok(means)) => self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged ({means})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
+                Ok(Err((map, rects))) => gathers.push(SampleGather { fill: f, plane: what, map, rects }),
+                Err(why) => {
+                    self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} not cleared ({why})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format));
+                    self.meta_unresolved(t.base, why);
+                }
+            }
+        }
+    }
+
+    /// The pieces of a CMASK plane's pending fills (a target with no DCC) that are no clear of the colour: the states that leave the colours as they are
+    /// (`CmaskState::Uncompressed`) are taken, no change, and "FMASK cleared to 0" (`Fmask0ColorExpanded`, no clear beside it) is taken and returned as
+    /// the gather of every sample from sample 0. The pieces left are the clear job's (`plan_color_clear`) or a named hole. A piece the plane's blocks cannot
+    /// place (it starts or ends inside a block) is named. Cost: one ordered-list lookup, only when a fill is pending; no device work here.
+    pub(in crate::gpu::native_frame::images) fn meta_cmask_unchanged(&mut self, regs: &Regs, slot: u32, t: &TargetSpec, m: &MetaBind) -> Vec<SampleGather> {
+        let mut gathers = Vec::new();
+        let MetaKind::Cmask { samples, .. } = m.kind else { return gathers };
+        let (lo, hi) = m.void_range();
+        for f in self.refills.meta.runs(lo, hi) {
+            let state = metaclear::cmask_state(f.word, samples);
+            let gather = matches!(state, Ok(metaclear::CmaskState::Fmask0ColorExpanded));
+            if !gather && !matches!(state, Ok(metaclear::CmaskState::Uncompressed { .. })) {
+                continue;
+            }
+            // The geometry the blocks are placed with; a piece it cannot place keeps its name and the image is named.
+            let placed = if gather {
+                cmask_geometry_of(regs, slot, t).and_then(|g| metaclear::blocks_area(&g, t.layers, t.width, t.height, f.lo - m.base, f.hi - m.base))
+            } else {
+                Ok(Vec::new())
+            };
+            self.refills.meta.take(f.lo, f.hi);
+            if let Some(watch) = &mut self.refills.refill.watch {
+                watch.push(RefillUse::ColorMeta { lo: f.lo, hi: f.hi });
+            }
+            match placed {
+                Ok(_) if !gather => self.fill_line(format!("meta fill #{} cmask {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged (colours expanded)", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
+                Ok(rects) => gathers.push(SampleGather { fill: f, plane: "cmask", map: metaclear::SampleMap::zero(t.samples), rects }),
+                Err(why) => {
+                    self.fill_line(format!("meta fill #{} cmask {:#x}+{:#x} word {:#010x}: target {:#x} {:?} not cleared ({why})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format));
+                    self.meta_unresolved(t.base, why);
+                }
+            }
+        }
+        gathers
+    }
+
     /// A target bound its DCC or HTILE: a fill of exactly that metadata, proven earlier and not yet taken by a target,
     /// is a clear of the whole image to the value its word means (`metaclear.rs`), recorded before the draw as a Vulkan
     /// clear of this image. The target's start hole for the metadata is gone and the surface counts as written. Any
     /// refusal is a line of the frame's text and leaves the surface as it was.
     pub(in crate::gpu::native_frame::images) fn meta_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind) {
-        let what = if matches!(m.kind, MetaKind::Dcc { .. }) { "dcc" } else { "htile" };
+        let what = match m.kind {
+            MetaKind::Dcc { .. } => "dcc",
+            MetaKind::Cmask { .. } => "cmask",
+            MetaKind::Htile { .. } => "htile",
+        };
         let Ok(size) = m.size else {
             // An unbounded metadata write can spoil later pending fills. Its base still bounds it from below.
             let found = self.refills.meta.find(m.base, u64::MAX);
@@ -1202,6 +1341,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let line = format!("{head} cleared to {bits:08x?}{}", slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
                 self.after_meta_clear(t.base, Some(slices.unwrap_or((0, 0))));
                 self.fill_line(line);
+            }
+            // A colour target's CMASK is cleared through its clear job (`plan_color_clear`), never through this depth path; a fill that
+            // arrives here is named, not guessed.
+            MetaKind::Cmask { .. } => {
+                self.fill_line(format!("{head} not cleared ({})", metaclear::name::CMASK_FMASK_FILL_UNMODELED));
+                self.meta_unresolved(t.base, metaclear::name::CMASK_FMASK_FILL_UNMODELED);
             }
             MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } => {
                 let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.format) {

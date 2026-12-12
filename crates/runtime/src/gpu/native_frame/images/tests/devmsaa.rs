@@ -238,6 +238,32 @@ fn one(samples: u32, bytes: u32) -> bool {
     });
     want[0] = second;
     compare(&output2.read(), &want, samples, bytes, stride, plane, region, "second store of layer 0");
+    // The sample gather (`rdna::kernels::msaa_sample_gather`): layer 0's rectangle through the reversed map, layer 1's through the all zero map ("FMASK cleared
+    // to 0"); every pixel outside the rectangles and every other layer's keeps its samples.
+    // The gather needs only the multisampled storage feature the store and load kernels above ran on: it is available wherever they are.
+    assert!(msaaimg::gather_available(), "the sample gather pipeline is not made on a device that ran the store and load kernels");
+    let reversed: u32 = (0..samples).map(|i| (samples - 1 - i) << (4 * i)).sum();
+    let cases = [(0u32, reversed, (5u32, 3u32, 20u32, 10u32)), (1, 0, (0, 0, W, H))];
+    let gather_jobs: Vec<msaaimg::GatherJob> = cases.iter().map(|&(layer, map, (x, y, w, h))| msaaimg::GatherJob { x, y, width: w, height: h, layer, frags: samples, map }).collect();
+    let output3 = Buf::new(region * LAYERS as usize, SENTINEL);
+    run(&img, false, |cb| {
+        msaaimg::record_gather(cb, img.view, &gather_jobs).expect("gather");
+        msaaimg::record(cb, &jobs(&img, samples, elem_log2, &[0, 1], |l| output3.addr + l as u64 * region as u64), true).expect("load");
+    });
+    let old = want.clone();
+    for &(layer, map, (rx, ry, rw, rh)) in &cases {
+        for y in ry..ry + rh {
+            for x in rx..rx + rw {
+                for s in 0..samples {
+                    let from = (map >> (4 * s)) & 0xF;
+                    let at = (y * W + x) as usize * bytes as usize;
+                    let (dst, src) = (s as usize * stride + at, from as usize * stride + at);
+                    want[layer as usize][dst..dst + bytes as usize].copy_from_slice(&old[layer as usize][src..src + bytes as usize]);
+                }
+            }
+        }
+    }
+    compare(&output3.read(), &want, samples, bytes, stride, plane, region, "sample gather");
     true
 }
 

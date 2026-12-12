@@ -311,6 +311,115 @@ fn pipe_of(load: bool) -> Result<&'static Pipe, &'static str> {
         })
 }
 
+/// The sample gather's pipeline ([`rdna::kernels::msaa_sample_gather`]): made once. It needs multisampled storage images and nothing else of the store and load kernels
+/// (no buffer address); a device without the feature is `image_msaa_storage_unsupported`.
+fn gather_pipe() -> Result<&'static Pipe, &'static str> {
+    static GATHER: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    GATHER
+        .get_or_init(|| {
+            let c = ctx();
+            if !c.storage_image_multisample {
+                return Err("no multisampled storage images".to_string());
+            }
+            unsafe {
+                let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+                let set = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&binding), None).map_err(vk_lost("vkCreateDescriptorSetLayout")).map_err(|e| format!("msaa gather set layout: {e}"))?;
+                let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::MSAA_GATHER_PC_WORDS as u32 }];
+                let sets = [set];
+                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("msaa gather layout: {e}"))?;
+                let code = rdna::kernels::msaa_sample_gather();
+                let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("msaa gather module: {e}"))?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+                let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("msaa gather pipeline: {e}"));
+                c.device.destroy_shader_module(module, None);
+                Ok(Pipe { pipeline: pipeline?[0], layout })
+            }
+        })
+        .as_ref()
+        .map_err(|e| {
+            crate::warn!("native_frame: the multisampled sample gather kernel is unavailable: {e}");
+            name::IMAGE_MSAA_STORAGE
+        })
+}
+
+/// One gather dispatch: the rectangle (`x`, `y`, `width`, `height`) of array layer `layer` of the image view (`view`, the unsigned integer view of the whole
+/// array), `frags` samples a pixel, each logical sample given the physical sample its nibble of `map` names (`metaclear::SampleMap::nibbles`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct GatherJob {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub layer: u32,
+    pub frags: u32,
+    pub map: u32,
+}
+
+impl GatherJob {
+    /// The kernel's push constants (`rdna::kernels::msaa_sample_gather`).
+    pub fn push_constants(&self) -> [u32; 8] {
+        [self.x, self.y, self.width, self.height, self.layer, self.frags, self.map, self.count()]
+    }
+
+    /// Pixels (invocations) in the dispatch.
+    pub fn count(&self) -> u32 {
+        self.width * self.height
+    }
+}
+
+/// Whether the sample gather can run on this device (multisampled storage images, the pipeline).
+pub(in crate::gpu::native_frame::images) fn gather_available() -> bool {
+    gather_pipe().is_ok()
+}
+
+/// Records the gathers of `jobs` into `cb` over the multisampled image's storage view `view` (in `GENERAL`, the caller's `image_use` of `Use::Write`): a
+/// global barrier before and one after, one dispatch a job, as [`record`]'s. Cost: no work for no jobs; per job one descriptor push, one push constant
+/// block and one dispatch of one invocation a pixel of the rectangle, each reading and writing every sample of its pixel.
+pub(in crate::gpu::native_frame::images) fn record_gather(cb: vk::CommandBuffer, view: vk::ImageView, jobs: &[GatherJob]) -> Result<(), &'static str> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let pipe = gather_pipe()?;
+    let c = ctx();
+    let before = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+    let between = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+    let after = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    unsafe {
+        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        let info = [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+        let write = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&info)];
+        c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &write);
+        for (i, j) in jobs.iter().enumerate() {
+            // A job may read pixels an earlier job of the list wrote (the same pixel gathered twice is a gather of a gather): the order is the list's.
+            if i > 0 {
+                c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&between));
+            }
+            let bytes: Vec<u8> = j.push_constants().iter().flat_map(|w| w.to_le_bytes()).collect();
+            c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            let n = u64::from(j.count());
+            let gx = n.div_ceil(u64::from(rdna::kernels::MSAA_IMAGE_LOCAL_SIZE)).clamp(1, 65535) as u32;
+            let gy = n.div_ceil(u64::from(rdna::kernels::MSAA_IMAGE_ROW)).max(1) as u32;
+            c.device.cmd_dispatch(cb, gx, gy, 1);
+        }
+        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+    }
+    Ok(())
+}
+
 /// Whether the engine's multisampled image kernels can run on this device (buffer addresses, multisampled storage images, the two pipelines).
 pub(in crate::gpu::native_frame::images) fn available() -> bool {
     pipe_of(false).is_ok() && pipe_of(true).is_ok()
@@ -611,6 +720,15 @@ mod tests {
         assert_eq!(sync_refusal(4, false, true), None);
         assert_eq!(sync_refusal(4, false, false), Some(name::IMAGE_MSAA_STORAGE));
         assert_eq!(sync_refusal(4, true, true), Some(name::IMAGE_MSAA_DEPTH));
+    }
+
+    /// The gather pushes the kernel's words: the rectangle, the layer, the fragments, the map, and the pixel count.
+    #[test]
+    fn the_gather_job_pushes_what_the_kernel_reads() {
+        let j = GatherJob { x: 256, y: 512, width: 100, height: 7, layer: 2, frags: 4, map: 0xE4 };
+        assert_eq!(j.push_constants(), [256, 512, 100, 7, 2, 4, 0xE4, 700]);
+        assert_eq!(rdna::kernels::MSAA_GATHER_PC_WORDS, j.push_constants().len());
+        assert!(rdna::kernels::MSAA_GATHER_PC_WORDS <= rdna::kernels::MSAA_IMAGE_PC_WORDS);
     }
 
     /// The push constants and the dispatch size are the kernel's (`rdna::kernels::msaa_image_store`): fragments = planes x pixels.

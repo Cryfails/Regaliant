@@ -35,6 +35,9 @@ pub const BLEND_BYPASS_WRITES_SOURCE: &str = "blend_bypass_writes_source";
 pub const ATTACHLESS_DB_CONTROL_INERT: &str = "attachless_db_control_inert";
 pub const PS_INVOKE_DISABLED: &str = "ps_invoke_disabled";
 pub const PS_INVOKE_DISABLED_DEPTH_ONLY: &str = "ps_invoke_disabled_depth_only";
+/// A written slot with DCC_ENABLE and a lossy precision (CB_COLORn_DCC_CONTROL LOSSY_RGB_PRECISION bits 13:10 or LOSSY_ALPHA_PRECISION bits 17:14,
+/// Mesa `gfx103.json`) that is not zero: the card's lossy encoder is a storage artifact, the native image stores exact colour (covcb2m).
+pub const DCC_LOSSY_EXACT: &str = "target_dcc_lossy_exact";
 
 /// DB_RENDER_CONTROL bits 0 to 3 and 7 to 12: the clears, copies and DECOMPRESS_ENABLE (bits 4 to 6 were never counted as effects).
 pub const DB_EFFECT_BITS: u32 = 0x1F8F;
@@ -82,6 +85,8 @@ pub struct Rows {
     pub ps_off: u64,
     /// PS_INVOKE_DISABLE with a plane bound.
     pub ps_depth_only: u64,
+    /// Written slots with DCC_ENABLE and a non-zero lossy precision (`DCC_LOSSY_EXACT`).
+    pub dcc_lossy: u64,
 }
 
 /// The census rows of a recorded draw over its decoded targets. Per draw: at most 8 slot reads of INFO and BLEND_CONTROL and two reads of
@@ -97,6 +102,10 @@ pub fn rows_of(regs: &Regs, t: &Targets, sel: ColorSelect) -> Rows {
         if sel.mask(i) != 0 && ctx(regs, 0x28780 + 4 * i as u32) & (1 << 30) != 0 && slot_bypasses_blend(info) {
             r.bypass += 1;
         }
+        // The lossy precisions are read for a written slot with DCC_ENABLE only (one more register read for the rare DCC slot).
+        if sel.mask(i) != 0 && info & (1 << 28) != 0 && ctx(regs, 0x28C78 + 0x3C * i as u32) & (0xFF << 10) != 0 {
+            r.dcc_lossy += 1;
+        }
     }
     let db = ctx(regs, 0x28000);
     if plane_bound(regs) {
@@ -110,18 +119,18 @@ pub fn rows_of(regs: &Regs, t: &Targets, sel: ColorSelect) -> Rows {
 
 /// The recorded draws' target state rows for one frame of replay.
 #[derive(Default)]
-pub struct Tally([u64; 6]);
+pub struct Tally([u64; 7]);
 
 impl Tally {
     pub fn add(&mut self, r: Rows) {
-        for (count, n) in self.0.iter_mut().zip([r.simple_float[0], r.simple_float[1], r.bypass, r.db_inert, r.ps_off, r.ps_depth_only]) {
+        for (count, n) in self.0.iter_mut().zip([r.simple_float[0], r.simple_float[1], r.bypass, r.db_inert, r.ps_off, r.ps_depth_only, r.dcc_lossy]) {
             *count += n;
         }
     }
 
     /// Every row, including those with zero occurrences, then reset for the next frame.
     pub fn take(&mut self) -> impl Iterator<Item = (&'static str, u64)> {
-        [SIMPLE_FLOAT_0, SIMPLE_FLOAT_1, BLEND_BYPASS_WRITES_SOURCE, ATTACHLESS_DB_CONTROL_INERT, PS_INVOKE_DISABLED, PS_INVOKE_DISABLED_DEPTH_ONLY]
+        [SIMPLE_FLOAT_0, SIMPLE_FLOAT_1, BLEND_BYPASS_WRITES_SOURCE, ATTACHLESS_DB_CONTROL_INERT, PS_INVOKE_DISABLED, PS_INVOKE_DISABLED_DEPTH_ONLY, DCC_LOSSY_EXACT]
             .into_iter().zip(std::mem::take(&mut self.0))
     }
 }
@@ -236,7 +245,7 @@ mod tests {
         set(&mut r, 0x28000, PS_INVOKE_DISABLE);
         let (t, _) = targets::decode(&r, sel(&r)).expect("PS_INVOKE_DISABLE with no plane");
         assert!(ps_invoke_disabled(&r));
-        assert_eq!(rows_of(&r, &t, sel(&r)), Rows { simple_float: [1, 0], bypass: 0, db_inert: 0, ps_off: 1, ps_depth_only: 0 });
+        assert_eq!(rows_of(&r, &t, sel(&r)), Rows { simple_float: [1, 0], bypass: 0, db_inert: 0, ps_off: 1, ps_depth_only: 0, dcc_lossy: 0 });
         // Bits above 13 have no field: refused, with and without a colour slot (the attachless form has its own name).
         let mut r = one_slot(0, 7, 0);
         set(&mut r, 0x28000, 1 << 14);
@@ -324,15 +333,34 @@ mod tests {
         assert!(!ps_depth_only(&r) && !ps_invoke_disabled(&r));
     }
 
+    /// covcb2m, rows ctx-1036 and ctx-1037: every precision of each field counts once per written DCC slot when it is not zero, and nothing
+    /// without DCC_ENABLE, with both zero, or on a slot the draw does not write.
+    #[test]
+    fn covcb2m_dcc_lossy_census_counts_only_a_written_dcc_slot_with_a_precision() {
+        for dcc in [0u32, 1] {
+            for rgb in 0..16u32 {
+                for alpha in 0..16u32 {
+                    let mut r = one_slot(dcc << 28, 7, 0);
+                    set(&mut r, 0x28C94, 0x20_0000);
+                    set(&mut r, 0x28C78, (rgb << 10) | (alpha << 14));
+                    let Ok((t, _)) = targets::decode(&r, sel(&r)) else { panic!("dcc {dcc} rgb {rgb} alpha {alpha}: decode refused") };
+                    let want = u64::from(dcc == 1 && (rgb | alpha) != 0);
+                    assert_eq!(rows_of(&r, &t, sel(&r)).dcc_lossy, want, "dcc {dcc} rgb {rgb} alpha {alpha}");
+                    assert_eq!(rows_of(&r, &t, ColorSelect::of(&r, 0)).dcc_lossy, 0, "slot not written");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_tally_adds_only_what_a_draw_has_and_starts_again() {
         let mut t = Tally::default();
         assert!(t.take().all(|(_, n)| n == 0));
-        t.add(Rows { simple_float: [2, 3], bypass: 1, db_inert: 0, ps_off: 0, ps_depth_only: 2 });
-        t.add(Rows { simple_float: [0, 1], bypass: 0, db_inert: 1, ps_off: 1, ps_depth_only: 1 });
+        t.add(Rows { simple_float: [2, 3], bypass: 1, db_inert: 0, ps_off: 0, ps_depth_only: 2, dcc_lossy: 1 });
+        t.add(Rows { simple_float: [0, 1], bypass: 0, db_inert: 1, ps_off: 1, ps_depth_only: 1, dcc_lossy: 0 });
         assert_eq!(
             t.take().collect::<Vec<_>>(),
-            vec![(SIMPLE_FLOAT_0, 2), (SIMPLE_FLOAT_1, 4), (BLEND_BYPASS_WRITES_SOURCE, 1), (ATTACHLESS_DB_CONTROL_INERT, 1), (PS_INVOKE_DISABLED, 1), (PS_INVOKE_DISABLED_DEPTH_ONLY, 3)]
+            vec![(SIMPLE_FLOAT_0, 2), (SIMPLE_FLOAT_1, 4), (BLEND_BYPASS_WRITES_SOURCE, 1), (ATTACHLESS_DB_CONTROL_INERT, 1), (PS_INVOKE_DISABLED, 1), (PS_INVOKE_DISABLED_DEPTH_ONLY, 3), (DCC_LOSSY_EXACT, 1)]
         );
         assert!(t.take().all(|(_, n)| n == 0));
     }

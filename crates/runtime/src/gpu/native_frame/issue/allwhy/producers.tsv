@@ -3451,7 +3451,6 @@
 1	native_frame/images.rs	<module>	name	TARGET_MIP_CHAIN_PAST_EXTENT="target_mip_chain_past_extent"
 1	native_frame/images.rs	<module>	name	TARGET_MIP_OUTSIDE_CHAIN="target_mip_outside_chain"
 1	native_frame/images.rs	<module>	name	TARGET_MSAA_EQAA="target_eqaa_unmodeled"
-1	native_frame/images.rs	<module>	name	TARGET_MSAA_METADATA="target_cmask_fmask_unmodeled"
 1	native_frame/images.rs	<module>	name	TARGET_STENCIL="target_stencil"
 1	native_frame/images.rs	<module>	name	TARGET_STENCIL_LAYOUT_CHANGED="target_stencil_layout_changed"
 1	native_frame/images.rs	<module>	name	TARGET_STENCIL_STORAGE_CHANGED="target_stencil_storage_changed"
@@ -3544,6 +3543,8 @@
 1	native_frame/images/attachment.rs	holes	hole	new(hole::IMAGE_CONTENTS_UNPROVEN,surface.base)
 1	native_frame/images/attachment.rs	unproven_view	propagation	=self.active.surfaces.get(&image)?
 1	native_frame/images/colorproof.rs	<module>	name	TARGET_BASE_UNPROVEN_COLOUR="target_base_unproven:colour"
+1	native_frame/images/colorproof.rs	<module>	name	TARGET_BASE_UNPROVEN_CMASK="target_base_unproven:cmask"
+1	native_frame/images/colorproof.rs	<module>	name	TARGET_BASE_UNPROVEN_FMASK="target_base_unproven:fmask"
 1	native_frame/images/colorproof.rs	<module>	name	TARGET_BASE_UNPROVEN_DCC="target_base_unproven:dcc"
 1	native_frame/images/colorproof.rs	decide	optional	Some(name)
 1	native_frame/images/colorproof.rs	decide	return	Err(TARGET_BASE_UNPROVEN_COLOUR)
@@ -4156,7 +4157,6 @@
 1	native_frame/images/target_spec.rs	color_target_spec	return	Err(name::TARGET_ENDIAN)
 1	native_frame/images/target_spec.rs	color_target_spec	return	Err(name::TARGET_FORMAT)
 1	native_frame/images/target_spec.rs	color_target_spec	return	Err(name::TARGET_MSAA_EQAA)
-1	native_frame/images/target_spec.rs	color_target_spec	return	Err(name::TARGET_MSAA_METADATA)
 1	native_frame/images/target_spec.rs	color_target_spec	return	Err(name::TARGET_UNBOUND)
 1	native_frame/images/target_spec.rs	color_target_spec	return	ok_or(name::TARGET_UNBOUND)
 1	native_frame/images/target_spec.rs	color_target_view	return	Err(name::TARGET_VIEW)
@@ -4824,6 +4824,8 @@
 1	native_frame/memstat.rs	<module>	name	KINDS=["upload","plane_copy","plane_export","plane_import","retired_images"]
 1	native_frame/metaclear.rs	<module>	name	CLEAR_INEXACT="target_clear_inexact"
 1	native_frame/metaclear.rs	<module>	name	CLEAR_WORD_UNPROVEN="target_clear_word_unproven"
+1	native_frame/metaclear.rs	<module>	name	CMASK_CODE_UNNAMED="target_cmask_code_unnamed"
+1	native_frame/metaclear.rs	<module>	name	CMASK_FMASK_FILL_UNMODELED="target_cmask_fmask_fill_unmodeled"
 1	native_frame/metaclear.rs	<module>	name	COLOR_LAYOUTS=["8","16","8_8","32","16_16","10_11_11","11_11_10","10_10_10_2","2_10_10_10","8_8_8_8","32_32","16_16_16_16","32_32_32_32","5_6_5","1_5_5_5","5_5_5_1","4_4_4_4","8_24","24_8","X24_8_32","5_9_9_9",]
 1	native_frame/metaclear.rs	<module>	name	DCC_ALPHA_UNPROVEN="target_dcc_alpha_unproven"
 1	native_frame/metaclear.rs	<module>	name	DCC_CODE_UNKNOWN="target_dcc_code_unknown"
@@ -4832,7 +4834,9 @@
 1	native_frame/metaclear.rs	<module>	name	DCC_UNCOMPRESSED="target_dcc"
 1	native_frame/metaclear.rs	<module>	name	EXTENT_UNPROVEN="target_meta_extent_unproven"
 1	native_frame/metaclear.rs	<module>	name	FILL_PARTIAL="target_meta_fill_partial"
+1	native_frame/metaclear.rs	<module>	name	FMASK_CODE_UNNAMED="target_fmask_code_unnamed"
 1	native_frame/metaclear.rs	<module>	name	HTILE_WORD="target_htile"
+1	native_frame/metaclear.rs	<module>	name	META_LAYOUT_INVALID="target_meta_layout_invalid"
 1	native_frame/metaclear.rs	<module>	name	NO_ONE_LAYOUTS=["5_9_9_9","8_24","24_8","X24_8_32"]
 1	native_frame/metaclear.rs	<module>	name	TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN="texture_dcc_alpha_layout_unproven"
 1	native_frame/metaclear.rs	<module>	name	TEXTURE_DCC_ALPHA_UNPROVEN="texture_dcc_alpha_unproven"
@@ -5970,9 +5974,7 @@
 1	native_frame/targets.rs	<module>	name	SX_BLEND_OPT_UNMODELED="sx_blend_opt_unmodeled"
 1	native_frame/targets.rs	<module>	name	SX_DOWNCONVERT_UNSUPPORTED="sx_downconvert_unsupported"
 1	native_frame/targets.rs	<module>	name	TARGET_BLEND_OPT_FORCED="target_blend_opt_forced"
-1	native_frame/targets.rs	<module>	name	TARGET_CMASK_FMASK_UNMODELED="target_cmask_fmask_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_COLOR_KILL_UNMODELED="target_color_kill_unmodeled"
-1	native_frame/targets.rs	<module>	name	TARGET_DCC_LOSSY_UNMODELED="target_dcc_lossy_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_EQAA_UNMODELED="target_eqaa_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_LINEAR_GENERAL_UNMODELED="target_linear_general_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_NBC_TILING_UNMODELED="target_nbc_tiling_unmodeled"
@@ -6032,8 +6034,6 @@
 1	native_frame/targets.rs	ps_draw_of	return	ok_or(refusal::PIXEL_WRITES_MEMORY_UNKNOWN)
 1	native_frame/targets.rs	resolve	return	Err(refusal::PS_OVERLAP_ORDER_UNOFFERED)
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::SX_BLEND_OPT_UNMODELED)?
-1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_CMASK_FMASK_UNMODELED)?
-1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_DCC_LOSSY_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_LINEAR_GENERAL_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_NBC_TILING_UNMODELED)?
 1	native_frame/targets.rs	slot_fields_into	propagation	!=0{refuse(refusal::TARGET_PITCH_SLICE_UNMODELED)?

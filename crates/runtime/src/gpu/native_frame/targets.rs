@@ -77,9 +77,6 @@ pub mod refusal {
     pub const DEPTH_WRITE_BASE_DIFFERS: &str = "depth_write_base_differs";
     /// A bound depth or stencil plane marked PARTIALLY_RESIDENT (DB_Z_INFO bit 12, DB_STENCIL_INFO bit 12).
     pub const TARGET_PARTIALLY_RESIDENT: &str = "target_partially_resident";
-    /// A written slot whose CB_COLORn_INFO FAST_CLEAR (bit 13) or COMPRESSION (bit 14) is set, or whose CMASK or FMASK base is not
-    /// zero: surface contents that live partly in colour-clear and fragment-mask metadata the native image does not carry.
-    pub const TARGET_CMASK_FMASK_UNMODELED: &str = "target_cmask_fmask_unmodeled";
     /// A written slot whose CB_COLORn_INFO LINEAR_GENERAL (bit 7) is set.
     pub const TARGET_LINEAR_GENERAL_UNMODELED: &str = "target_linear_general_unmodeled";
     /// A written slot whose CB_COLORn_ATTRIB3 RESOURCE_TYPE is 3 (the values 0, 1 and 2 are the image rule's).
@@ -104,9 +101,6 @@ pub mod refusal {
     pub const TARGET_BLEND_OPT_FORCED: &str = "target_blend_opt_forced";
     /// CB_COLORn_INFO.NBC_TILING (bit 31) on a written slot: a tiling variant of the surface, the layout the image rule reads from the swizzle mode.
     pub const TARGET_NBC_TILING_UNMODELED: &str = "target_nbc_tiling_unmodeled";
-    /// CB_COLORn_INFO.DCC_ENABLE with CB_COLORn_DCC_CONTROL.LOSSY_RGB_PRECISION or LOSSY_ALPHA_PRECISION not zero: lossy colour compression
-    /// changes the stored colours.
-    pub const TARGET_DCC_LOSSY_UNMODELED: &str = "target_dcc_lossy_unmodeled";
     /// CB_COLORn_PITCH.TILE_MAX or CB_COLORn_SLICE.TILE_MAX not zero on a written slot: a pitch or slice the native image (width and height from
     /// CB_COLORn_ATTRIB2, layout from the swizzle mode) does not take.
     pub const TARGET_PITCH_SLICE_UNMODELED: &str = "target_pitch_slice_unmodeled";
@@ -331,14 +325,12 @@ fn slot_fields_into(regs: &Regs, n: u32, log2: Option<u32>, mut refuse: impl FnM
         refuse(name)?;
     }
     // FORCE_DST_ALPHA_1 (bit 17) is the blend's rule: `drawstate::forced_dst_alpha_equation` (the draw's state), not a refusal of the slot.
-    if info & (3 << 13) != 0
-        || ctx(regs, 0x28C7C + 0x3C * n) != 0
-        || ctx(regs, 0x28C84 + 0x3C * n) != 0
-        || ctx(regs, 0x28E60 + 4 * n) & 0xFF != 0
-        || ctx(regs, 0x28E80 + 4 * n) & 0xFF != 0
-    {
-        refuse(refusal::TARGET_CMASK_FMASK_UNMODELED)?;
-    }
+    // FAST_CLEAR (bit 13), COMPRESSION (bit 14) and the CMASK and FMASK base words (CB_COLORn_CMASK, _FMASK, their _BASE_EXT low bytes) are no refusal
+    // (covcb2m): they say where the card keeps the colour target's samples, not what the samples are, and the native image holds the samples. The guest
+    // bytes of such a target are the console's compressed storage (`images::target_spec`: `TargetSpec::compressed`, the start hole `target_dcc`), a
+    // base word is read only for a plane its flag names (`images::colorproof::aux_planes`), and a metadata fill over a plane is named at the bind
+    // (`planes::meta_aux_pending`). Sources: Mesa `ac_descriptors.c` and PAL `gfx9ColorTargetView.cpp` set the flags for plain images; Vulkan, Resources:
+    // the arrangement of an optimal-tiling image is implementation-dependent. Rows ctx-1007, 1008, 1043, 1045, 1051, 1052.
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
     if (a3 >> 24) & 3 == 3 {
         refuse(refusal::TARGET_RESOURCE_TYPE_UNMODELED)?;
@@ -362,10 +354,11 @@ fn slot_fields_into(regs: &Regs, n: u32, log2: Option<u32>, mut refuse: impl FnM
     if info >> 31 != 0 {
         refuse(refusal::TARGET_NBC_TILING_UNMODELED)?;
     }
-    // DCC_ENABLE with a lossy precision: CB_COLORn_DCC_CONTROL LOSSY_RGB_PRECISION bits 13:10, LOSSY_ALPHA_PRECISION bits 17:14.
-    if info & (1 << 28) != 0 && ctx(regs, 0x28C78 + 0x3C * n) & (0xFF << 10) != 0 {
-        refuse(refusal::TARGET_DCC_LOSSY_UNMODELED)?;
-    }
+    // DCC_ENABLE with a lossy precision (CB_COLORn_DCC_CONTROL LOSSY_RGB_PRECISION bits 13:10, LOSSY_ALPHA_PRECISION bits 17:14, Mesa `gfx103.json`) is no
+    // refusal (covcb2m, rows ctx-1036 and ctx-1037, every value 0 to 15 of each): the lossy encoder is a storage artifact of the card's DCC and AMD's
+    // drivers never program it (Mesa `ac_descriptors.c` builds the gfx10 cb_dcc_control without it); a Vulkan image holds exactly the colour written
+    // (Vulkan, Fragment Operations / format conversion), so the native image stores exact colour, as it does for DCC off. Imitating the encoder is
+    // not native. The census line is `target_dcc_lossy_exact` (`images::note_dcc_lossy`).
     // CB_COLORn_PITCH.TILE_MAX bits 10:0 and CB_COLORn_SLICE.TILE_MAX bits 21:0.
     if ctx(regs, 0x28C64 + 0x3C * n) & 0x7FF != 0 || ctx(regs, 0x28C68 + 0x3C * n) & 0x3F_FFFF != 0 {
         refuse(refusal::TARGET_PITCH_SLICE_UNMODELED)?;
@@ -2118,7 +2111,7 @@ pub(in crate::gpu) enum Disp {
 /// A field's own reason is its Mesa name with its group's (`Field::why`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Why {
-    CacheControl, Reserved, Occlusion, DepthAccel, HtileEncoding, DccMetadata, MetaAbsent, PrtGated, VrsGated, CoverageGated, ShaderZOrderHint,
+    CacheControl, Reserved, Occlusion, DepthAccel, HtileEncoding, DccMetadata, DccLossy, MetaAbsent, PrtGated, VrsGated, CoverageGated, ShaderZOrderHint,
     DownconvertGated, SxOptDisable, Dfsm, DualQuad, SResults, Preload, PopsGated, MsaaGated, ResourceLevel, Legacy, FetchSize,
 }
 
@@ -2131,7 +2124,8 @@ impl Why {
             Why::DepthAccel => "forces or disables a depth-block accelerator or its tile state (HiZ, HiStencil, fast Z or stencil, tile summaries, z range, compression state, quad launch): the depth and stencil tests give the same fragments with an accelerator on or off, and Vulkan states no accelerator",
             Why::HtileEncoding => "a parameter of the depth plane's HTILE or compression state (z range precision, express clear, iteration, decompress count, read size, cache use): native keeps no HTILE (its contents are the image rule's `target_htile` hole)",
             Why::DccMetadata => "a parameter of how the card encodes DCC metadata (block sizes, constant encoding, overwrite combiner, transform): native keeps no DCC (a DCC target's frame-start contents are the image rule's `target_dcc` hole), and the lossy precisions that change stored colours are refused by name",
-            Why::MetaAbsent => "describes a CMASK or FMASK surface: a written slot's CMASK and FMASK bases, FAST_CLEAR and COMPRESSION are refused unless zero (`target_cmask_fmask_unmodeled`), so no such surface exists for the field to describe",
+            Why::DccLossy => "the precision of the card's lossy DCC encoder (LOSSY_RGB_PRECISION, LOSSY_ALPHA_PRECISION): a storage artifact of the card's compressed colour that a Vulkan image does not have, so the native image stores exact colour for every value 0 to 15 (census `target_dcc_lossy_exact`); AMD's drivers never program the fields",
+            Why::MetaAbsent => "describes the layout of a CMASK or FMASK plane (tile size, pipe alignment, swizzle mode, bank height): native keeps no such plane (its samples are the image's own planes, `msaaimg.rs`), so no draw depends on the value; the plane's base and extent (`cmask_bind`, `fmask_extent`) only bound a pending metadata fill (`planes::meta_aux_pending`); the fields that make the extent are applied rows",
             Why::PrtGated => "what a partially resident plane returns for a missing page: a plane marked PARTIALLY_RESIDENT is refused (`target_partially_resident`), so no page is missing",
             Why::VrsGated => "a shading rate used only when the override combiner is not PASSTHRU: that is refused (`vrs_unsupported`)",
             Why::CoverageGated => "a parameter of coverage output, used only with COVERAGE_OUT_ENABLE, which is refused with a colour slot written (`coverage_out_unsupported`)",
@@ -2158,7 +2152,8 @@ impl Why {
             Why::DepthAccel => "Mesa gfx103.json types DB_RENDER_OVERRIDE and DB_RENDER_OVERRIDE2 (enums ForceControl FORCE_OFF/FORCE_ENABLE/FORCE_DISABLE, ZLimitSumm, DbPSLControl; FORCE_*, DISABLE_*, PRESERVE_*); Vulkan, Fragment Operations (fragops.txt): the operations \"adhere to rasterization order\"",
             Why::HtileEncoding => "Mesa gfx103.json types DB_Z_INFO, DB_STENCIL_INFO, DB_HTILE_SURFACE (TILE_SURFACE_ENABLE, ZRANGE_PRECISION, ALLOW_EXPCLEAR, ITERATE_*, DECOMPRESS_ON_N_ZPLANES, READ_SIZE, FULL_CACHE, DST_OUTSIDE_ZERO_TO_ONE); the image rule's target_htile hole (images.rs)",
             Why::DccMetadata => "Mesa gfx103.json types CB_DCC_CONTROL and CB_COLOR0_DCC_CONTROL (enums CB_COLOR_DCC_CONTROL__MAX_UNCOMPRESSED_BLOCK_SIZE, __MIN_COMPRESSED_BLOCK_SIZE); the image rule's target_dcc hole (images.rs)",
-            Why::MetaAbsent => "Mesa gfx103.json types CB_COLOR0_INFO, CB_COLOR0_ATTRIB, CB_COLOR0_ATTRIB3, CB_COLOR0_PITCH, CB_COLOR0_CMASK_SLICE (CMASK_*, FMASK_* names); slot_fields' TARGET_CMASK_FMASK_UNMODELED gate",
+            Why::DccLossy => "Mesa gfx103.json CB_COLOR0_DCC_CONTROL LOSSY_RGB_PRECISION (bits 13:10) and LOSSY_ALPHA_PRECISION (bits 17:14); Mesa ac_descriptors.c (the gfx10 cb_dcc_control is built without them); Vulkan, format conversion rules (the value written is the value held)",
+            Why::MetaAbsent => "Mesa gfx103.json types CB_COLOR0_INFO, CB_COLOR0_ATTRIB, CB_COLOR0_ATTRIB3, CB_COLOR0_PITCH, CB_COLOR0_CMASK_SLICE (CMASK_*, FMASK_* names); Vulkan, Resources: the arrangement of an optimal-tiling image is implementation-dependent",
             Why::PrtGated => "Mesa gfx103.json DB_Z_INFO.FAULT_BEHAVIOR (enum DbPRTFaultBehavior FAULT_ZERO/ONE/FAIL/PASS) with PARTIALLY_RESIDENT; draw_fields' TARGET_PARTIALLY_RESIDENT gate",
             Why::VrsGated => "Mesa gfx103.json type DB_VRS_OVERRIDE_CNTL (VRS_OVERRIDE_RATE_X, _Y beside the combiner modes); draw_fields' VRS_UNSUPPORTED gate",
             Why::CoverageGated => "Mesa gfx103.json type CB_COVERAGE_OUT_CONTROL (COVERAGE_OUT_ENABLE, _MRT, _CHANNEL, _SAMPLES); draw_fields' COVERAGE_OUT_UNSUPPORTED gate",
@@ -2438,18 +2433,18 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1004", reg: "CB_COLORn_INFO", name: "LINEAR_GENERAL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 7, hi: 7, disp: Disp::Refused(refusal::TARGET_LINEAR_GENERAL_UNMODELED) },
     Field { id: "ctx-1005", reg: "CB_COLORn_INFO", name: "NUMBER_TYPE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 8, hi: 10, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
     Field { id: "ctx-1006", reg: "CB_COLORn_INFO", name: "COMP_SWAP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 11, hi: 12, disp: Disp::Refused(refusal::COLOR_FORMAT_UNMAPPED) },
-    Field { id: "ctx-1007", reg: "CB_COLORn_INFO", name: "FAST_CLEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 13, hi: 13, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
-    Field { id: "ctx-1008", reg: "CB_COLORn_INFO", name: "COMPRESSION", addr: 0x28C70, count: 8, stride: 0x3C, lo: 14, hi: 14, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1007", reg: "CB_COLORn_INFO", name: "FAST_CLEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 13, hi: 13, disp: Disp::Applied("images::target_spec compressed (the start hole target_dcc) and the colour bind's CMASK/FMASK plane check (planes::meta_aux_pending; a fill that maps samples to other samples is gathered by images::samplemap); the samples are the native image's") },
+    Field { id: "ctx-1008", reg: "CB_COLORn_INFO", name: "COMPRESSION", addr: 0x28C70, count: 8, stride: 0x3C, lo: 14, hi: 14, disp: Disp::Applied("images::target_spec compressed (the start hole target_dcc), colorproof::aux_planes (the FMASK plane) and planes::meta_aux_pending (a fill that maps samples to other samples is gathered by images::samplemap); the samples are the native image\'s") },
     Field { id: "ctx-1009", reg: "CB_COLORn_INFO", name: "BLEND_CLAMP", addr: 0x28C70, count: 8, stride: 0x3C, lo: 15, hi: 15, disp: Disp::Applied("targets.rs conversion_holes (named holes blend_clamp_off_vulkan_clamps and blend_clamp_on_vulkan_does_not_clamp; the draw is made)") },
     Field { id: "ctx-1010", reg: "CB_COLORn_INFO", name: "BLEND_BYPASS", addr: 0x28C70, count: 8, stride: 0x3C, lo: 16, hi: 16, disp: Disp::Applied("draw.rs state_of_faces (the slot is drawn with blend off; targetstate::slot_bypasses_blend, census blend_bypass_writes_source)") },
     Field { id: "ctx-1011", reg: "CB_COLORn_INFO", name: "SIMPLE_FLOAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Applied("targetstate::rows_of (both values taken, no Vulkan word; census target_simple_float:<v>)") },
     Field { id: "ctx-1012", reg: "CB_COLORn_INFO", name: "ROUND_MODE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Applied("targets.rs conversion_holes (named hole round_mode_off_format_rule; the draw is made)") },
-    Field { id: "ctx-1013", reg: "CB_COLORn_INFO", name: "CMASK_IS_LINEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1013", reg: "CB_COLORn_INFO", name: "CMASK_IS_LINEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Applied("images::target_spec::cmask_bind (CMASK_IS_LINEAR: a linear CMASK has no extent any source gives, `target_meta_extent_unproven`)") },
     Field { id: "ctx-1014", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DONT_RD_DST", addr: 0x28C70, count: 8, stride: 0x3C, lo: 20, hi: 22, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
     Field { id: "ctx-1015", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DISCARD_PIXEL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 23, hi: 25, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
     Field { id: "ctx-1016", reg: "CB_COLORn_INFO", name: "FMASK_COMPRESSION_DISABLE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 26, hi: 26, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1017", reg: "CB_COLORn_INFO", name: "FMASK_COMPRESS_1FRAG_ONLY", addr: 0x28C70, count: 8, stride: 0x3C, lo: 27, hi: 27, disp: Disp::Inert(Why::MetaAbsent) },
-    Field { id: "ctx-1019", reg: "CB_COLORn_INFO", name: "CMASK_ADDR_TYPE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 29, hi: 30, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1019", reg: "CB_COLORn_INFO", name: "CMASK_ADDR_TYPE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 29, hi: 30, disp: Disp::Applied("images::target_spec::cmask_bind (CMASK_ADDR_TYPE: 0 tiled and 2 compatible share addrlib HwlComputeCmaskInfo extent, 1 linear is `target_meta_extent_unproven`)") },
     Field { id: "ctx-1020", reg: "CB_COLORn_INFO", name: "NBC_TILING", addr: 0x28C70, count: 8, stride: 0x3C, lo: 31, hi: 31, disp: Disp::Refused(refusal::TARGET_NBC_TILING_UNMODELED) },
     Field { id: "ctx-1021", reg: "CB_COLORn_ATTRIB", name: "TILE_MODE_INDEX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 0, hi: 4, disp: Disp::Inert(Why::Legacy) },
     Field { id: "ctx-1022", reg: "CB_COLORn_ATTRIB", name: "FMASK_TILE_MODE_INDEX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 5, hi: 9, disp: Disp::Inert(Why::MetaAbsent) },
@@ -2466,22 +2461,22 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1033", reg: "CB_COLORn_DCC_CONTROL", name: "MAX_COMPRESSED_BLOCK_SIZE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 5, hi: 6, disp: Disp::Inert(Why::DccMetadata) },
     Field { id: "ctx-1034", reg: "CB_COLORn_DCC_CONTROL", name: "COLOR_TRANSFORM", addr: 0x28C78, count: 8, stride: 0x3C, lo: 7, hi: 8, disp: Disp::Inert(Why::DccMetadata) },
     Field { id: "ctx-1035", reg: "CB_COLORn_DCC_CONTROL", name: "INDEPENDENT_64B_BLOCKS", addr: 0x28C78, count: 8, stride: 0x3C, lo: 9, hi: 9, disp: Disp::Inert(Why::DccMetadata) },
-    Field { id: "ctx-1036", reg: "CB_COLORn_DCC_CONTROL", name: "LOSSY_RGB_PRECISION", addr: 0x28C78, count: 8, stride: 0x3C, lo: 10, hi: 13, disp: Disp::Refused(refusal::TARGET_DCC_LOSSY_UNMODELED) },
-    Field { id: "ctx-1037", reg: "CB_COLORn_DCC_CONTROL", name: "LOSSY_ALPHA_PRECISION", addr: 0x28C78, count: 8, stride: 0x3C, lo: 14, hi: 17, disp: Disp::Refused(refusal::TARGET_DCC_LOSSY_UNMODELED) },
+    Field { id: "ctx-1036", reg: "CB_COLORn_DCC_CONTROL", name: "LOSSY_RGB_PRECISION", addr: 0x28C78, count: 8, stride: 0x3C, lo: 10, hi: 13, disp: Disp::Inert(Why::DccLossy) },
+    Field { id: "ctx-1037", reg: "CB_COLORn_DCC_CONTROL", name: "LOSSY_ALPHA_PRECISION", addr: 0x28C78, count: 8, stride: 0x3C, lo: 14, hi: 17, disp: Disp::Inert(Why::DccLossy) },
     Field { id: "ctx-1038", reg: "CB_COLORn_DCC_CONTROL", name: "DISABLE_CONSTANT_ENCODE_REG", addr: 0x28C78, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Inert(Why::DccMetadata) },
     Field { id: "ctx-1039", reg: "CB_COLORn_DCC_CONTROL", name: "ENABLE_CONSTANT_ENCODE_REG_WRITE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::DccMetadata) },
     Field { id: "ctx-1040", reg: "CB_COLORn_DCC_CONTROL", name: "INDEPENDENT_128B_BLOCKS", addr: 0x28C78, count: 8, stride: 0x3C, lo: 20, hi: 20, disp: Disp::Inert(Why::DccMetadata) },
     Field { id: "ctx-1041", reg: "CB_COLORn_DCC_CONTROL", name: "SKIP_LOW_COMP_RATIO", addr: 0x28C78, count: 8, stride: 0x3C, lo: 21, hi: 21, disp: Disp::Inert(Why::DccMetadata) },
     Field { id: "ctx-1042", reg: "CB_COLORn_DCC_CONTROL", name: "DCC_COMPRESS_DISABLE", addr: 0x28C78, count: 8, stride: 0x3C, lo: 22, hi: 22, disp: Disp::Inert(Why::DccMetadata) },
-    Field { id: "ctx-1043", reg: "CB_COLORn_CMASK", name: "CMASK_BASE", addr: 0x28C7C, count: 8, stride: 0x3C, lo: 0, hi: 31, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1043", reg: "CB_COLORn_CMASK", name: "CMASK_BASE", addr: 0x28C7C, count: 8, stride: 0x3C, lo: 0, hi: 31, disp: Disp::Applied("images::colorproof::aux_planes (read only for a plane its flag names; zero is target_base_unproven) and planes::meta_aux_pending") },
     Field { id: "ctx-1044", reg: "CB_COLORn_CMASK_SLICE", name: "TILE_MAX", addr: 0x28C80, count: 8, stride: 0x3C, lo: 0, hi: 13, disp: Disp::Inert(Why::MetaAbsent) },
-    Field { id: "ctx-1045", reg: "CB_COLORn_FMASK", name: "FMASK_BASE", addr: 0x28C84, count: 8, stride: 0x3C, lo: 0, hi: 31, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
+    Field { id: "ctx-1045", reg: "CB_COLORn_FMASK", name: "FMASK_BASE", addr: 0x28C84, count: 8, stride: 0x3C, lo: 0, hi: 31, disp: Disp::Applied("images::colorproof::aux_planes (read only for a plane its flag names; zero is target_base_unproven) and planes::meta_aux_pending") },
     Field { id: "ctx-1046", reg: "CB_COLORn_FMASK_SLICE", name: "TILE_MAX", addr: 0x28C88, count: 8, stride: 0x3C, lo: 0, hi: 21, disp: Disp::Inert(Why::MetaAbsent) },
-    Field { id: "ctx-1051", reg: "CB_COLORn_CMASK_BASE_EXT", name: "BASE_ADDR_HI", addr: 0x28E60, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
-    Field { id: "ctx-1052", reg: "CB_COLORn_FMASK_BASE_EXT", name: "BASE_ADDR_HI", addr: 0x28E80, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Refused(refusal::TARGET_CMASK_FMASK_UNMODELED) },
-    Field { id: "ctx-1060", reg: "CB_COLORn_ATTRIB3", name: "FMASK_SW_MODE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 19, hi: 23, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1051", reg: "CB_COLORn_CMASK_BASE_EXT", name: "BASE_ADDR_HI", addr: 0x28E60, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Applied("images::colorproof::aux_planes (the base extension, read with its plane)") },
+    Field { id: "ctx-1052", reg: "CB_COLORn_FMASK_BASE_EXT", name: "BASE_ADDR_HI", addr: 0x28E80, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Applied("images::colorproof::aux_planes (the base extension, read with its plane)") },
+    Field { id: "ctx-1060", reg: "CB_COLORn_ATTRIB3", name: "FMASK_SW_MODE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 19, hi: 23, disp: Disp::Applied("images::target_spec::fmask_extent (FMASK_SW_MODE: the swizzle mode of metaclear::fmask_size; every mode but 64KB_Z_X is outside addrlib Gfx10ZSwModeMask or has no block size on the console's non RB+ library: `target_meta_layout_invalid`)") },
     Field { id: "ctx-1061", reg: "CB_COLORn_ATTRIB3", name: "RESOURCE_TYPE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 24, hi: 25, disp: Disp::Refused(refusal::TARGET_RESOURCE_TYPE_UNMODELED) },
-    Field { id: "ctx-1062", reg: "CB_COLORn_ATTRIB3", name: "CMASK_PIPE_ALIGNED", addr: 0x28EE0, count: 8, stride: 0x4, lo: 26, hi: 26, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1062", reg: "CB_COLORn_ATTRIB3", name: "CMASK_PIPE_ALIGNED", addr: 0x28EE0, count: 8, stride: 0x4, lo: 26, hi: 26, disp: Disp::Applied("images::target_spec::cmask_bind (CMASK_PIPE_ALIGNED: addrlib HwlComputeCmaskInfo needs a pipe aligned CMASK, metaclear::cmask_size; clear is `target_meta_layout_invalid`)") },
     Field { id: "ctx-1063", reg: "CB_COLORn_ATTRIB3", name: "RESOURCE_LEVEL", addr: 0x28EE0, count: 8, stride: 0x4, lo: 27, hi: 29, disp: Disp::Inert(Why::ResourceLevel) },
     Field { id: "ctx-1065", reg: "CB_COLORn_ATTRIB3", name: "VRS_RATE_HINT_ENABLE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 31, hi: 31, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
 ];
@@ -3255,7 +3250,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (20, 83, 190)
+            (30, 75, 188)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -3307,8 +3302,8 @@ mod tests {
                 exercised += 1;
             }
         }
-        // 45 rows by one value each, the instanced ones on all eight slots.
-        assert!(exercised >= 190, "{exercised}");
+        // The rows by one value each, the instanced ones on all eight slots (covcb2m: the CMASK, FMASK and lossy rows are applied or inert now).
+        assert!(exercised >= 165, "{exercised}");
     }
 
     #[test]
@@ -3442,7 +3437,7 @@ mod tests {
             let values: Vec<u32> = if bits <= 8 { (0..1u32 << bits).collect() } else { vec![0, 1, 1u32 << (bits - 1), if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 }] };
             for k in 0..f.count {
                 for &v in &values {
-                    // A DCC encoding field is read beside DCC_ENABLE too (the lossy precisions are refused there, by name, and are no inert row).
+                    // A DCC encoding field is read beside DCC_ENABLE too (the lossy precisions are inert rows now, covcb2m).
                     for (start, expect) in [(&base, &want), (&dcc, &want_dcc)] {
                         let mut r = start.clone();
                         put_field(&mut r, f, k, v);
@@ -3452,7 +3447,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 37, "inert colour-block rows");
+        assert_eq!(rows, 35, "inert colour-block rows (37 and the two lossy precisions, covcb2m, less the four plane extent rows covcb2m2 applies)");
         assert!(checks > 1000, "{checks}");
     }
 
@@ -3662,13 +3657,11 @@ mod tests {
         // The enable alone is the alpha to coverage rule's.
         set(&mut r, 0x2880C, 0);
         assert!(decode(&r, all_sel(&r)).is_ok());
-        // Lossy DCC: the precision words with DCC_ENABLE refuse, without it they are not read; a slot not written is not read.
+        // Lossy DCC (covcb2m): the precision words are taken with and without DCC_ENABLE (`covcb2m_dcc_lossy_every_precision`).
         let mut r = all_targets();
         set(&mut r, 0x28C78 + 0x3C * 2, 0xF << 14);
-        assert!(decode(&r, all_sel(&r)).is_ok());
         or_bits(&mut r, 0x28C70 + 0x3C * 2, (1 << 28));
-        assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_DCC_LOSSY_UNMODELED));
-        assert!(decode(&r, ColorSelect::of(&r, 0xFB)).is_ok());
+        assert!(decode(&r, all_sel(&r)).is_ok());
         // SX_BLEND_OPT_EPSILON: slot n's nibble, nothing for another slot's.
         let mut r = all_targets();
         set(&mut r, 0x28758, 0xF << 12);
@@ -3712,13 +3705,82 @@ mod tests {
         assert_eq!(decode(&r, all_sel(&r)).unwrap().0.colors[0].unwrap().slices, (0, 5));
     }
 
-    /// FMASK, CMASK and multisampled surfaces have no native image (the image store holds single-sample images with no fragment-mask metadata, so a
-    /// buffer reader never meets one's guest bytes as an image's): every value of each field that makes a written slot or the depth plane one is
-    /// refused by its name, on every slot, and the zero values change nothing. Values (Mesa `gfx103.json`): CB_COLORn_ATTRIB NUM_SAMPLES 3 bits and
-    /// NUM_FRAGMENTS 2 bits, DB_Z_INFO NUM_SAMPLES 2 bits, PA_SC_AA_CONFIG MSAA_NUM_SAMPLES 3 bits (`msaa_unsupported`); CB_COLORn_INFO
-    /// FAST_CLEAR and COMPRESSION, the CMASK and FMASK bases and their high bytes (`target_cmask_fmask_unmodeled`).
+    /// covcb2m, rows ctx-1007, 1008, 1043, 1045, 1051, 1052 (CB_COLORn_INFO FAST_CLEAR and COMPRESSION, the CMASK and FMASK base words and their
+    /// extensions): every slot, both flags, five base words and four extension bytes decode, and the decoded colours are the flags-off decode's
+    /// (nothing in the state changes: the flags say where the card keeps the samples, not what they are). A slot the draw does not write is not read.
     #[test]
-    fn fmask_cmask_and_msaa_fields_refuse_by_their_names_on_every_slot() {
+    fn covcb2m_cmask_fmask_words_every_value() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let plain = all_targets();
+        let want = decode(&plain, all_sel(&plain)).unwrap();
+        for n in 0..8u32 {
+            for flags in 0..4u32 {
+                for base in [0u32, 1, 0x10_0000, 0x8000_0000, 0xFFFF_FFFF] {
+                    for ext in [0u32, 1, 0x80, 0xFF] {
+                        let mut r = all_targets();
+                        or_bits(&mut r, 0x28C70 + 0x3C * n, flags << 13);
+                        for (word, ext_word) in [(0x28C7C + 0x3C * n, 0x28E60 + 4 * n), (0x28C84 + 0x3C * n, 0x28E80 + 4 * n)] {
+                            or_bits(&mut r, word, base);
+                            or_bits(&mut r, ext_word, ext);
+                        }
+                        let got = decode(&r, all_sel(&r)).unwrap_or_else(|e| panic!("slot {n} flags {flags} base {base:#x} ext {ext:#x}: {e}"));
+                        assert_eq!(got.0.colors, want.0.colors, "slot {n} flags {flags} base {base:#x} ext {ext:#x}");
+                        assert!(decode(&r, ColorSelect::of(&r, 0xFF & !(1 << n))).is_ok(), "slot {n}: unwritten");
+                    }
+                }
+            }
+        }
+    }
+
+    /// covcb2m2: the four rows that make a CMASK or FMASK plane's extent (CMASK_IS_LINEAR, CMASK_ADDR_TYPE, FMASK_SW_MODE, CMASK_PIPE_ALIGNED) are
+    /// applied, and with every value of each on every slot the decode is the flags-off decode (the extent bounds a metadata fill; it is not read by the
+    /// decode).
+    #[test]
+    fn covcb2m2_extent_rows_are_applied_and_change_nothing_in_the_decode() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        for id in ["ctx-1013", "ctx-1019", "ctx-1060", "ctx-1062"] {
+            let f = FIELDS.iter().find(|f| f.id == id).unwrap();
+            assert!(matches!(f.disp, Disp::Applied(_)), "{id}");
+            for k in 0..f.count {
+                for v in 0..(1u32 << (f.hi - f.lo + 1)) {
+                    let mut r = all_targets();
+                    put_field(&mut r, f, k, v);
+                    assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{id} instance {k} value {v}");
+                }
+            }
+        }
+    }
+
+    /// covcb2m, rows ctx-1036 and ctx-1037 (DCC_CONTROL LOSSY_RGB_PRECISION bits 13:10 and LOSSY_ALPHA_PRECISION bits 17:14): every value 0 to 15 of
+    /// each, with and without DCC_ENABLE, on every slot, decodes to the precision-0 state (the native image stores exact colour).
+    #[test]
+    fn covcb2m_dcc_lossy_every_precision() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        for n in 0..8u32 {
+            for dcc in [0u32, 1] {
+                let mut zero = all_targets();
+                or_bits(&mut zero, 0x28C70 + 0x3C * n, dcc << 28);
+                let want = decode(&zero, all_sel(&zero)).unwrap();
+                for rgb in 0..16u32 {
+                    for alpha in 0..16u32 {
+                        let mut r = zero.clone();
+                        or_bits(&mut r, 0x28C78 + 0x3C * n, (rgb << 10) | (alpha << 14));
+                        let got = decode(&r, all_sel(&r)).unwrap_or_else(|e| panic!("slot {n} dcc {dcc} rgb {rgb} alpha {alpha}: {e}"));
+                        assert_eq!(got.0.colors, want.0.colors, "slot {n} dcc {dcc} rgb {rgb} alpha {alpha}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Multisampled surfaces: every value of each field that makes a written slot or the depth plane one is refused by its name where the engine
+    /// does not run it, on every slot, and the zero values change nothing. Values (Mesa `gfx103.json`): CB_COLORn_ATTRIB NUM_SAMPLES 3 bits and
+    /// NUM_FRAGMENTS 2 bits, DB_Z_INFO NUM_SAMPLES 2 bits, PA_SC_AA_CONFIG MSAA_NUM_SAMPLES 3 bits (`msaa_unsupported`). The CMASK and FMASK
+    /// words are `covcb2m_cmask_fmask_words_every_value`'s.
+    #[test]
+    fn msaa_fields_refuse_by_their_names_on_every_slot() {
         let base = all_targets();
         assert!(decode(&base, all_sel(&base)).is_ok(), "zero values change nothing");
         for n in 0..8u32 {
@@ -3738,26 +3800,6 @@ mod tests {
                 let mut r = all_targets();
                 or_bits(&mut r, attrib, (v << 12) | (v << 15));
                 assert_eq!(decode(&r, all_sel(&r)), Err(crate::gpu::native_frame::msaa::refusal::TARGET_SAMPLES_DIFFER), "slot {n} NUM_SAMPLES and NUM_FRAGMENTS {v}");
-            }
-            // The fast-clear and compression flags, the CMASK and FMASK bases and their high bytes (any non-zero value of a byte).
-            for (what, a, bits) in [
-                ("FAST_CLEAR", info, 1u32 << 13),
-                ("COMPRESSION", info, 1 << 14),
-                ("CMASK_BASE", 0x28C7C + 0x3C * n, 1),
-                ("CMASK_BASE high", 0x28C7C + 0x3C * n, 0x8000_0000),
-                ("FMASK_BASE", 0x28C84 + 0x3C * n, 1),
-                ("FMASK_BASE high", 0x28C84 + 0x3C * n, 0x8000_0000),
-                ("CMASK_BASE_EXT", 0x28E60 + 4 * n, 1),
-                ("CMASK_BASE_EXT top bit of the byte", 0x28E60 + 4 * n, 0x80),
-                ("FMASK_BASE_EXT", 0x28E80 + 4 * n, 1),
-                ("FMASK_BASE_EXT top bit of the byte", 0x28E80 + 4 * n, 0x80),
-            ] {
-                let mut r = all_targets();
-                or_bits(&mut r, a, bits);
-                assert_eq!(decode(&r, all_sel(&r)), Err(refusal::TARGET_CMASK_FMASK_UNMODELED), "slot {n} {what}");
-                // A slot the draw does not write: the field changes nothing.
-                let others: u32 = 0xFF & !(1 << n);
-                assert!(decode(&r, ColorSelect::of(&r, others)).is_ok(), "slot {n} {what}: unwritten");
             }
             // The joined reserved-bit gate checks the bits above the address byte on a written slot.
             for (addr, name) in [

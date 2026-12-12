@@ -606,7 +606,7 @@ images/target_spec.rs::target_requirement	draw.depth.view_mip	DB_DEPTH_VIEW.MIPI
 images/target_spec.rs::target_requirement	draw.depth.max_mip	DB_Z_INFO.MAXMIP	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
 images/target_spec.rs::target_requirement	draw.depth.slice_order	DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
 images/target_spec.rs::target_requirement	draw.color.sample_fragment_match	CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
-images/target_spec.rs::target_requirement	draw.color.multisample_metadata	CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments	V	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	visit
+images/target_spec.rs::target_requirement	draw.color.multisample_metadata	CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments	E	AMD Mesa gfx103.json and AGC register provenance	slot or depth part 8	RETIRED
 images/attachment.rs::holes	draw.attachment.incarnation_present	real Surface and first layer/count/rectangle	P/V	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	slot/area/layer	visit
 images/attachment.rs::holes	draw.attachment.surface_identity	real Surface and first layer/count/rectangle	P/V	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	slot/area/layer	visit
 images/attachment.rs::holes	draw.attachment.extent_nonzero	real Surface and first layer/count/rectangle	P/V	Vulkan VkAttachmentLoadOp and ordered native attachment ledger	slot/area/layer	visit

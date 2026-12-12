@@ -435,6 +435,11 @@ fn stage_resource_and_translation_fixtures(batch: &mut WitnessBatch, at: At) {
         // decode of this stage, which can name a lane, accepts it.)
         assert!(result.is_ok(), "{typ}: {:?}", result.err());
     }
+    // (The refused edge of the row: a descriptor missing its fourth word is refused by the decode whatever its fields say.)
+    let short = [0x8000, 4 << 16, 8];
+    let result = trial(batch, Run::Fixture, at, RESOURCES, "bound_descriptors", RESOURCE_INPUT,
+        |eval| adopt_resources(eval, &stages, &guest, &plan, &short, 0, &mut (), &mut Vec::new(), |_, _| (None, true)).0);
+    assert!(result.is_err());
     let before = batch.events().count();
     // (A descriptor missing its fourth word is refused by the decode whatever its fields say.)
     let refused_user = [0x8000, 4 << 16, 8];

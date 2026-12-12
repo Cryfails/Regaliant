@@ -394,7 +394,25 @@ fn decode(id: u16, bits: u128) -> [u32; 4] {
             Num::Uint => raw,
             Num::Sint => (((raw << (32 - w)) as i32) >> (32 - w)) as u32,
             Num::Unorm => (raw as f32 / ((1u64 << w) - 1) as f32).to_bits(),
+            Num::Snorm => {
+                let sv = ((raw << (32 - w)) as i32) >> (32 - w);
+                (sv as f32 / ((1u32 << (w - 1)) - 1) as f32).max(-1.0).to_bits()
+            }
+            Num::Uscaled => (raw as f32).to_bits(),
+            Num::Sscaled => ((((raw << (32 - w)) as i32) >> (32 - w)) as f32).to_bits(),
             Num::Float if w == 32 => raw,
+            // The unsigned 11-bit and 10-bit floats (Khronos Data Format Specification, "Unsigned 11-bit floating-point numbers" and
+            // "Unsigned 10-bit floating-point numbers": 5 exponent bits, 6 or 5 mantissa bits, no sign).
+            Num::Float if w == 10 || w == 11 => {
+                let mbits = w - 5;
+                let (e, m) = (raw >> mbits, raw & ((1 << mbits) - 1));
+                match e {
+                    0 => (2f32.powi(-14) * (m as f32 / (1u32 << mbits) as f32)).to_bits(),
+                    31 if m == 0 => f32::INFINITY.to_bits(),
+                    31 => f32::NAN.to_bits(),
+                    _ => (2f32.powi(e as i32 - 15) * (1.0 + m as f32 / (1u32 << mbits) as f32)).to_bits(),
+                }
+            }
             _ => panic!("the test does not use this number format"),
         };
     }
@@ -554,8 +572,11 @@ fn check_load(c: &gvk::Ctx, case: Case, l: &Limits, supports: &dyn Fn(vk::Format
         let regs: Vec<u32> = (0..4).map(|k| u32::from_le_bytes(got[at + 4 * k..at + 4 * k + 4].try_into().unwrap())).collect();
         // (A normalized value is an integer over the maximum: the card's division may differ from the CPU's in the last bit.)
         let unorm = format::gfx10(case.id).is_some_and(|f| f.num == Num::Unorm);
+        // (Every other float-valued format is exact but for the card's division by the maximum, or an unsigned small float's NaN payload.)
+        let float_valued = format::gfx10(case.id).is_some_and(|f| !matches!(f.num, Num::Uint | Num::Sint));
         for k in 0..4 {
-            let same = regs[k] == want[k] || (unorm && (f32::from_bits(regs[k]) - f32::from_bits(want[k])).abs() <= 1e-6);
+            let (g, w) = (f32::from_bits(regs[k]), f32::from_bits(want[k]));
+            let same = regs[k] == want[k] || (unorm && (g - w).abs() <= 1e-6) || (float_valued && ((g.is_nan() && w.is_nan()) || (g - w).abs() <= 1e-6 * w.abs().max(1e-3)));
             assert!(same, "load: format {} stride {} offset {} base {} lane {lane} component {k}: {:?} against {:?}", case.id, case.stride, case.offset, case.base, regs, want);
         }
     }
@@ -822,6 +843,30 @@ fn what_a_view_cannot_serve_reads_and_writes_the_cpu_bytes() {
     // A stride and an offset that are not the element's, with a card that offers the view of the format: the raw route says why.
     check_load(c, Case::new(60, 6, 0, 0, 20), &l, &all, Some(refusal::TEXEL_STRIDE_NOT_ELEMENT));
     check_load(c, Case::new(60, 8, 2, 0, 16), &l, &all, Some(refusal::TEXEL_OFFSET_NOT_ELEMENT));
+}
+
+/// covdesc2v2 (COVDESC-0039 and 0040): every packed 10/11-bit format Vulkan has no texel buffer format of (10_11_11 of the six integer number
+/// formats, ids 30 to 35; 11_11_10, 37 to 43; 10_10_10_2, 44 to 49: ISA Table 47) is unpacked by the translated program on the card, the raw route
+/// of its layout (`fmtplan::RawPacked`), whatever the device offers (a made-up report each: one that offers every texel format, one that offers none).
+/// Every lane's four registers are the CPU's decode of the element's bits; a store of the integer and normalized formats writes only its own bytes.
+#[test]
+fn a_packed_format_with_no_vulkan_texel_format_is_unpacked_by_the_raw_route_on_the_device() {
+    let _g = crate::mem::test_state::DEVICE.lock();
+    let Some(c) = device() else { return };
+    let l = Limits::GUARANTEED;
+    let all = |_: vk::Format, _: vk::FormatFeatureFlags| true;
+    let cards: [&dyn Fn(vk::Format, vk::FormatFeatureFlags) -> bool; 2] = [&all, &no_view];
+    for id in (30u16..=35).chain(37..=49) {
+        for card in cards {
+            // (An element per record, and a stride that is not the element's at a byte that is not a dword boundary.)
+            check_load(c, Case::new(id, 4, 0, 0, 24), &l, card, None);
+            check_load(c, Case::new(id, 6, 2, 4, 20), &l, card, None);
+            if format::gfx10(id).is_some_and(|f| matches!(f.num, Num::Uint | Num::Sint | Num::Unorm)) {
+                check_store(c, Case::new(id, 4, 0, 0, 24), &l, card, None);
+                check_store(c, Case::new(id, 6, 2, 4, 20), &l, card, None);
+            }
+        }
+    }
 }
 
 /// A vertex attribute load the card's vertex input unit cannot serve, pulled by device address (vertex pulling, `vtxin`): the translated

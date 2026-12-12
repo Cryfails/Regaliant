@@ -5835,11 +5835,17 @@ pub fn ring_name_function<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
             let c27 = is(tr, rg::CODE_GLOBAL_OUT_OF_EXTENT)?;
             let c28 = is(tr, rg::CODE_BUFFER_UNCHECKED_OUT_OF_EXTENT)?;
             let res = e(tr.b.logical_or(bt, None, c27, c28))?;
-            // (The three executed-undecided codes are a resource's too, one bit each: one refusal per resource and command.)
-            let (u30, u31, u32c) = (is(tr, rg::CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED)?, is(tr, rg::CODE_BUFFER_WORDS_UNMAPPED_EXECUTED)?, is(tr, rg::CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED)?);
-            let res = e(tr.b.logical_or(bt, None, res, u30))?;
-            let res = e(tr.b.logical_or(bt, None, res, u31))?;
-            let res = e(tr.b.logical_or(bt, None, res, u32c))?;
+            // (The three executed-undecided codes are a resource's too, one bit each: one refusal per resource and command. Only a translation
+            // with the buffer ring can append them (`name_undecided`): any other translation, a global ring's or an image table's alone, is the
+            // function it was, so the translation WhatIf Off keeps is the base build's.)
+            let res = if super::buffer_ring(tr.plan, tr.spec) {
+                let (u30, u31, u32c) = (is(tr, rg::CODE_BUFFER_TYPE_NOT_BUFFER_EXECUTED)?, is(tr, rg::CODE_BUFFER_WORDS_UNMAPPED_EXECUTED)?, is(tr, rg::CODE_BUFFER_FORMAT_UNSUPPORTED_EXECUTED)?);
+                let res = e(tr.b.logical_or(bt, None, res, u30))?;
+                let res = e(tr.b.logical_or(bt, None, res, u31))?;
+                e(tr.b.logical_or(bt, None, res, u32c))?
+            } else {
+                res
+            };
             let c2 = is(tr, rg::CODE_IMAGE_TABLE_INDEX_OUT_OF_RANGE)?;
             let c40 = is(tr, rg::CODE_IMAGE_SLICE_OUT_OF_RANGE)?;
             let c3 = is(tr, rg::CODE_IMAGE_TABLE_ENTRY)?;

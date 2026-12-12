@@ -345,7 +345,9 @@ fn partial_pixel_domains_reach_each_native_guard_in_order() {
 
 pub(super) fn descriptor_refusal_blocks_the_scalar_read() {
     // The native plan needs a V# at TABLE and a separate scalar word at
-    // TABLE+16. Only the descriptor is reached when its TYPE is refused.
+    // TABLE+16. A V# whose TYPE no source gives a result (RDNA2 ISA Table 37: 0 for a buffer) is no longer refused at decode when a lane of
+    // the stage can name it (covdesc2v2, COVDESC-0045, "decide only what executes"): the stage is decoded with the V# undecided, so the
+    // scalar word and the pixel stage are read as for any V#, and the vector access that runs names the refusal (`fmtbuf::executed_only`).
     const WORDS: [u32; 9] = [0xf4080104, 0xfa000000, 0xf4000204, 0xfa000010, 0xbf8cc07f, 0xe0301000, 0x80010100, 0x7e040208, END_PGM];
     const TABLE: u64 = VS + 0x80;
     let mut arena = Reads::programs(&WORDS, &[END_PGM]);
@@ -364,10 +366,7 @@ pub(super) fn descriptor_refusal_blocks_the_scalar_read() {
             match path {
                 "replay" => {
                     let scope = replay(&stages, &regs, &arena);
-                    assert!(saw(&scope, Check::Resources, 0, Outcome::Exact(!refuses)));
-                    if refuses {
-                        assert_eq!(scope.shader_test_rows(AT, Check::StagePayload).count(), 0);
-                    }
+                    assert!(saw(&scope, Check::Resources, 0, Outcome::Exact(true)));
                 }
                 "range_research" => {
                     let mut scope = Scope::default();
@@ -378,16 +377,17 @@ pub(super) fn descriptor_refusal_blocks_the_scalar_read() {
                 }
                 "native" => {
                     let result = stages.prepare_stages(&regs, &memory(&arena));
-                    if refuses {
-                        assert_eq!(result.err(), Some(refusal::STAGE_PREPARE_FAILED));
-                    }
+                    let (_, vs, ps) = result.as_ref().ok().expect("the stage is decoded: the V# is undecided, not refused");
+                    let undecided = [vs, ps].into_iter().flatten().flat_map(|stage| stage.resources.iter())
+                        .find_map(|r| match r { Resolved::Buffer(v) => crate::gpu::native_frame::fmtbuf::deferred_name(v), _ => None });
+                    assert_eq!(undecided, refuses.then_some("buffer_type_not_buffer"));
                 }
                 _ => unreachable!(),
             }
             let reads = arena.native.borrow();
             assert!(reads.iter().any(|range| range.base == TABLE), "{path}: {reads:?}");
-            assert_eq!(reads.iter().any(|range| range.base == TABLE + 16), !refuses, "{path}: {reads:?}");
-            assert_eq!(reads.iter().any(|range| range.base == PS), !refuses, "{path}: {reads:?}");
+            assert!(reads.iter().any(|range| range.base == TABLE + 16), "{path}: {reads:?}");
+            assert!(reads.iter().any(|range| range.base == PS), "{path}: {reads:?}");
         }
     }
 }

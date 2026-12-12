@@ -49,6 +49,7 @@ mod guest;
 mod ranges;
 pub mod ptrext;
 pub mod hostlife;
+pub mod faultnames;
 pub mod imagelife;
 pub mod flipstats;
 pub mod gamestamp;
@@ -1032,6 +1033,8 @@ mod compute_tests;
 mod cp4_tests;
 #[cfg(test)]
 mod hostlife_tests;
+#[cfg(test)]
+mod faultnames_tests;
 #[cfg(test)]
 mod pm4_min_tests;
 #[cfg(test)]

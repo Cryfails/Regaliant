@@ -202,6 +202,7 @@ pub struct Held {
 /// Destroys a held buffer and frees its memory (`memstat` counts it freed). The caller knows no queue reads it any more.
 pub fn destroy(h: Held) {
     let c = crate::gpu::vk::ctx();
+    super::super::faultnames::forget(h.buffer);
     unsafe {
         c.device.destroy_buffer(h.buffer, None);
         c.device.free_memory(h.memory, None);

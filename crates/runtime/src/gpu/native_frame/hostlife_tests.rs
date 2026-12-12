@@ -11,17 +11,28 @@ struct Rec {
     kept: Mutex<Vec<String>>,
     logs: Mutex<Vec<String>>,
     ends: Mutex<Vec<(u32, String, Duration)>>,
+    /// How many times the device's fault report was asked for, and the order of the sink's calls.
+    faults: Mutex<u32>,
+    order: Mutex<Vec<&'static str>>,
 }
 
 impl Sink for Rec {
     fn keep_run(&self, reason: &str) {
         self.kept.lock().push(reason.to_string());
+        self.order.lock().push("keep");
     }
     fn log(&self, line: &str) {
         self.logs.lock().push(line.to_string());
+        self.order.lock().push("log");
     }
     fn end(&self, code: u32, reason: &str, after: Duration) {
         self.ends.lock().push((code, reason.to_string(), after));
+        self.order.lock().push("end");
+    }
+    fn fault_report(&self) -> Vec<String> {
+        *self.faults.lock() += 1;
+        self.order.lock().push("fault");
+        vec!["device fault: 'made up' (1 address infos, 0 vendor infos)".to_string(), "address info 0: WRITE_INVALID_EXT at 0x1000: outside every engine allocation".to_string()]
     }
 }
 
@@ -74,15 +85,21 @@ fn hostlife_first_device_lost_ends_once_later_reports_do_nothing() {
     assert!(lost.load(Ordering::SeqCst), "the process flag is set");
     assert!(!free_allowed_by(&lost), "every free path reads it");
     assert_eq!(*sink.kept.lock(), vec!["the GPU device was lost".to_string()], "the run directory is kept");
-    assert_eq!(sink.logs.lock().len(), 1, "logged once");
+    // The loss line, then the device's fault report lines (the made-up sink's two), all before the end.
+    assert_eq!(sink.logs.lock().len(), 3, "logged once: the loss line and the report's two lines");
     assert!(sink.logs.lock()[0].contains("vkQueueSubmit2"));
+    assert_eq!(sink.logs.lock()[1], "hostlife: device fault: device fault: 'made up' (1 address infos, 0 vendor infos)");
+    assert!(sink.logs.lock()[2].contains("WRITE_INVALID_EXT at 0x1000") && sink.logs.lock()[2].contains("outside every engine allocation"));
+    assert_eq!(*sink.faults.lock(), 1, "the report is read once");
+    assert_eq!(*sink.order.lock(), vec!["keep", "log", "fault", "log", "log", "end"], "the report is logged before the game ends");
     assert_eq!(*sink.ends.lock(), vec![(crate::EXIT_DEVICE_LOST, "the GPU device was lost".to_string(), Duration::from_secs(3))]);
     // A second and third report change nothing.
     assert!(!report_device_lost(&lost, &sink, "vkWaitSemaphores"));
     assert!(!report_device_lost(&lost, &sink, "vkGetSemaphoreCounterValue"));
     assert_eq!(sink.ends.lock().len(), 1);
     assert_eq!(sink.kept.lock().len(), 1);
-    assert_eq!(sink.logs.lock().len(), 1);
+    assert_eq!(sink.logs.lock().len(), 3);
+    assert_eq!(*sink.faults.lock(), 1, "later reports do not read the device's report again");
     assert!(!free_allowed_by(&lost));
 }
 
@@ -112,8 +129,35 @@ fn hostlife_working_device_calls_nothing() {
     assert!(gate_by(Some("1"), false));
     assert!(free_allowed_by(&lost));
     assert!(sink.kept.lock().is_empty() && sink.logs.lock().is_empty() && sink.ends.lock().is_empty());
+    assert_eq!(*sink.faults.lock(), 0, "a working device never asks for the fault report");
     assert!(!lost.load(Ordering::SeqCst));
     assert!(free_allowed(), "the process flag is clear in a test build");
+}
+
+#[test]
+fn hostlife_device_without_the_extension_logs_the_named_fallback_on_loss() {
+    // A sink whose device does not offer VK_EXT_device_fault (`faultnames::fault_lines(None, ..)`): the fallback line is the report.
+    struct NoExt(Rec);
+    impl Sink for NoExt {
+        fn keep_run(&self, r: &str) {
+            self.0.keep_run(r)
+        }
+        fn log(&self, l: &str) {
+            self.0.log(l)
+        }
+        fn end(&self, c: u32, r: &str, a: Duration) {
+            self.0.end(c, r, a)
+        }
+        fn fault_report(&self) -> Vec<String> {
+            super::faultnames::fault_lines(None, &|_, _, _| Vec::new())
+        }
+    }
+    let lost = AtomicBool::new(false);
+    let sink = NoExt(Rec::default());
+    assert!(report_device_lost(&lost, &sink, "vkQueueSubmit2"));
+    assert_eq!(sink.0.logs.lock().len(), 2);
+    assert_eq!(sink.0.logs.lock()[1], "hostlife: device fault: (no VK_EXT_device_fault)");
+    assert_eq!(sink.0.ends.lock().len(), 1, "the game still ends");
 }
 
 #[test]
@@ -149,7 +193,7 @@ fn hostlife_barrier_submit_device_lost_sets_the_flag_and_ends_once() {
     assert_eq!(sink.ends.lock().len(), 1);
     assert_eq!(sink.ends.lock()[0].0, crate::EXIT_DEVICE_LOST);
     assert_eq!(sink.kept.lock().len(), 1);
-    assert_eq!(sink.logs.lock().len(), 1);
+    assert_eq!(sink.logs.lock().len(), 3);
 }
 
 #[test]
@@ -173,7 +217,7 @@ fn hostlife_two_paths_reporting_give_one_exit() {
     assert!(!report_device_lost(&lost, &sink, "spine"), "a third path adds nothing");
     assert_eq!(sink.ends.lock().len(), 1);
     assert_eq!(sink.kept.lock().len(), 1);
-    assert_eq!(sink.logs.lock().len(), 1);
+    assert_eq!(sink.logs.lock().len(), 3);
 }
 
 #[test]

@@ -73,6 +73,7 @@ pub mod fmtplan;
 pub mod preflight;
 pub mod gs;
 mod mem;
+mod psinput;
 pub mod lodfeed;
 pub mod emission_seal;
 pub mod sgframe;
@@ -5093,6 +5094,12 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     if !emit::CYL_WRAP.native_guard_case(0, &mut emission, || emission_seal::domain::wrap_class(spec),
         |evaluation| emission_seal::cyl_wrap(evaluation, spec)) && !H::SHADOW {
         return Err(CYL_WRAP_UNOFFERED.to_string());
+    }
+    // The layout VGPRs of the pixel stage the translation has no value for (`psinput`): refused by name only where the program names one.
+    if spec.stage == Stage::Fragment && !H::SHADOW {
+        if let Some(name) = psinput::layout_refusal(code, spec)? {
+            return Err(name.to_string());
+        }
     }
     let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
     let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };

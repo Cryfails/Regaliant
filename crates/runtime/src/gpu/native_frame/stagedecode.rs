@@ -311,25 +311,25 @@ mod src {
     pub const ROTATE: &str = "Mesa main radv_shader_graphics.c radv_ps_input_type_bits: ROTATE_PC_PTR with OFFSET bit 5 and FLAT_SHADE is \"Rotate parameter cache contents to strict vertex order\", the order of Vulkan's PerVertexKHR (Vulkan spec, Interfaces, PerVertexKHR) which the passthrough form reads (value 1, `PsWords::passthrough` 2); value 0 reads the order the game's own per-vertex programs were checked on (the same input, `PsWords::passthrough` 1; best evidence); a word that is not a passthrough input does not depend on it (RDNA 2 ISA 3.12 lists the complete state of a pixel wave and ROTATE_PC_PTR is not in it; the interpolation P0 + I * P10 + J * P20 does not depend on the order of vertices): taken, counted";
     pub const CYL: &str = "PAL SpiPsInputCntl writes CYL_WRAP (gfx10) from the pipeline's cylWrap word, PAL pipeline metadata cylWrap: \"Cylindrical wrap control\" (4 bits, bit c wraps channel c: best evidence, the field's width and name); RADV never sets it; a wrapped channel is interpolated the shorter way round [0, 1] from the per-vertex values (VK_KHR_fragment_shader_barycentric, `rdna::translate::mem::cyl_wrap_vertex`), without that feature the refusal is cyl_wrap_unoffered";
     pub const PTSPRITE: &str = "RADV radv_shader_graphics.c radv_ps_inputs (local copy r6c): the point coordinate input (VARYING_SLOT_PNTC) has PT_SPRITE_TEX and OFFSET 0x20; radeonsi si_state_shaders.cpp ORs PT_SPRITE_TEX into the word of a sprite texture coordinate and keeps its OFFSET; PAL SpiPsInputCntl writes it from a flag. The word is the point coordinate of a point: each channel by SPI_INTERP_CONTROL_0 (`PsWords::sprite`, translation PointCoord, Vulkan Interfaces: PointCoord, normalized to the size of the point with its origin in the upper left corner of the point, defined for point primitives), taken for a parameter or a constant input of a draw whose VGT_PRIMITIVE_TYPE is POINTLIST with PNT_SPRITE_ENA 1; refused by name otherwise (ps_point_coord_not_point, ps_point_sprite_disabled, ps_point_sprite_form for a passthrough input)";
-    pub const DUP: &str = "Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name DUP (bit 18) and nothing else says what it does: PAL SpiPsInputCntl and RADV 23.1.0 never write it (RADV writes the whole word), so 0 is the value a conformant driver sends and no source defines 1";
+    pub const DUP: &str = "Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name DUP (bit 18) and nothing else says what it does: PAL SpiPsInputCntl and RADV 23.1.0 never write it (RADV writes the whole word), so 0 is the value a conformant driver sends and no source defines 1 AMD register PDF attempt (covspips2, 2026-12-12): SI_3D_registers.pdf from developer.amd.com answered 404 and the amd.com archive path timed out, so no AMD register guide was read for this field.";
     pub const UNWRITTEN: &str = "Mesa gfx103.json names the field; neither RADV 23.1.0 (radv_pipeline_graphics.c) nor PAL (SpiPsInputCntl) sets it: RADV writes the whole word, so 0 is the value a conformant driver sends and no source defines another";
-    pub const FP16: &str = "RADV radv_ps_input_type_bits (Mesa main radv_shader_graphics.c, local copy r6c) sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input and ATTR1_VALID as well for the high half (\"must be set even if only the high 16 bits are used\"); PAL SpiPsInputCntl writes them from flags; RDNA 2 ISA 12.12 V_INTERP_P1LL_F16 (D.f32 = P10.f16 * S0.f32 + P0.f16, attr_word picking the half of each LDS dword) shows the parameter cache holds the two halves the vertex stage exported packed, and the engine's vertex stage has no packed (compressed) parameter export, so there is no value for the pixel side to read: refused here until that export form exists (an open mechanism of the vertex side, not a PC limit)";
+    pub const FP16: &str = "RADV radv_ps_input_type_bits (Mesa main radv_shader_graphics.c, local copy r6c) sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input and ATTR1_VALID as well for the high half (\"must be set even if only the high 16 bits are used\"); PAL SpiPsInputCntl writes them from flags; RDNA 2 ISA 12.12 V_INTERP_P1LL_F16 (D.f32 = P10.f16 * S0.f32 + P0.f16, attr_word picking the half of each LDS dword) shows the parameter cache holds the two halves the vertex stage exported packed, and the engine's vertex stage has no packed (compressed) parameter export, so there is no value for the pixel side to read: refused here until that export form exists (an open mechanism of the vertex side, not a PC limit) The PC way is known (covspips2 plan R1): the vertex stage's 32-bit parameter dword travels bit-exact through the per-vertex route the passthrough form uses, and the pixel stage unpacks the half and applies the ISA's 16-bit interpolation formulas in f32 (RDNA 2 ISA V_INTERP_P1LL_F16 / P1LV_F16 / P2_F16, 16-bit interpolation SRC0 = {attr_word, attr_chan, attr}); its pixel-side translation of the three 16-bit interpolation instructions and their VGPR sizing is not built in this pass, so every FP16, ATTR0_VALID and ATTR1_VALID value stays refused by name rather than half done";
     pub const ATTR1: &str = "PAL SpiPsInputCntl writes ATTR1_VALID from a flag and RADV (radv_ps_input_type_bits) sets it only with FP16_INTERP_MODE and ATTR0_VALID for a high-half 16-bit input; it belongs to the packed 16-bit form (see FP16) and is refused with it";
     pub const ATTR1_BLOCK: &str = "Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h name DUP (bit 18, refused for value 1 by its own row), USE_DEFAULT_ATTR1 (20), DEFAULT_VAL_ATTR1 (22:21) and PT_SPRITE_TEX_ATTR1 (23) beside ATTR0_VALID (24) and ATTR1_VALID (25) and FP16_INTERP_MODE (19); PAL SpiPsInputCntl writes none of them and RADV 23.1.0 sets only the ATTR*_VALID and FP16 bits for a 16-bit input; the _ATTR1 fields belong to the second 16-bit attribute, which exists only with ATTR1_VALID and FP16_INTERP_MODE set, and both stay refused here (`Rule::Only(&[0])`, rows ctx-0307 and ctx-0312), so every interpolant word the decode takes has the block inert";
     pub const VSOUT_COUNT: &str = "RADV radv_emit_hw_ngg: VS_EXPORT_COUNT = param exports - 1 and PRIM_EXPORT_COUNT = per-primitive exports, both counted from the program's own exports, which the translation reads from its exp instructions";
-    pub const HALFPACK: &str = "PAL SpiVsOutConfig sets VS_HALF_PACK when the export count passes a driver setting; RADV 23.1.0 never sets it; half-packed exports have no form in the translation";
+    pub const HALFPACK: &str = "PAL SpiVsOutConfig (pal-gfx9AbiToPipelineRegisters.h, local copy r6c) sets VS_HALF_PACK from a device setting alone: \"If the number of VS output semantics exceeds the half-pack threshold, then enable VS half-pack mode\", the same code object either way; RADV 23.1.0 never sets it. It changes how the parameter cache stores the vertex stage's exports, not what the program exports, and the pixel stage's 32-bit input forms read the same values, so it is taken and counted (`reg_field_no_effect`); the 16-bit input forms (FP16_INTERP_MODE) stay refused with their own row";
     pub const NOPC: &str = "RADV radv_emit_hw_ngg: NO_PC_EXPORT = the program has no parameter and no per-primitive exports; PAL SpiVsOutConfig writes it from a flag; both values follow the program's own exports";
     pub const ENA: &str = "RADV radv_compute_spi_ps_input (radv_shader_graphics.c) builds ENA from the inputs the program reads and radv_emit_ps_state (radv_cmd_buffer.c) clears the ENA bits of \"the initialized PS VGPRs that the shader doesn't use\" per draw, leaving SPI_PS_INPUT_ADDR, the layout, as it is; the translation lays the pixel VGPRs out by SPI_PS_INPUT_ADDR and gives every laid-out VGPR its value, so an ENA bit that is off for a laid-out VGPR changes only what a program that does not read it could see: ENA must be a subset of ADDR (an ENA bit outside the layout names a VGPR with no place)";
-    pub const ADDR: &str = "RADV radv_compute_spi_ps_input (radv_shader_graphics.c) sets PERSP_PULL_MODEL (reads_barycentric_model), ANCILLARY (sample id, shading rate, layer, fully covered) and POS_FIXED_PT (reads_pixel_coord) from the inputs read and never LINE_STIPPLE_TEX; the translation fills these VGPRs with zero, a value no source read gives, except ANCILLARY of a per-sample draw (`pixel_spec`: the sample id in bits 11:8, LLPC BuiltInSampleId); the packing of POS_FIXED_PT and the I/W, J/W, 1/W of PULL_MODEL are the NIR/ACO lowerings of load_pixel_coord and load_barycentric_model, which were not readable in this round (gitlab.freedesktop.org answers automated clients with an access wall, the GitHub mirror paths 404), so these four bits stay refused";
+    pub const ADDR: &str = "RADV radv_compute_spi_ps_input (radv_shader_graphics.c, local copy r6c) sets PERSP_PULL_MODEL (reads_barycentric_model), ANCILLARY (sample id, shading rate, layer, fully covered) and POS_FIXED_PT (reads_pixel_coord) from the inputs read, and LINE_STIPPLE_TEX only as the dummy that \"uses the least number of initialized VGPRs\"; PAL SpiPsInputAddr writes them from pipeline flags. A layout bit lays out VGPRs; a program that never names one cannot read the value the hardware started it with (`rdna::vgprs::names_vgpr`), so every value of the four bits is taken here and the translation (`rdna::translate::psinput`) refuses by name only a program that names the VGPR: ps_pull_model_order_unread (the I/W, J/W, 1/W order is the NIR/LLPC lowering of load_barycentric_model, not readable: gitlab.freedesktop.org answers automated clients with an access wall, the GitHub paths 404), ps_pos_fixed_pt_packing_unread (load_pixel_coord, same wall), ps_line_stipple_tex_read (Vulkan gives stippling to the rasterizer and no shader-visible stipple coordinate; computing the hardware's counter would imitate AMD hardware: not native) and ps_ancillary_read outside a per-sample stage (only the sample id has a source: LLPC BuiltInSampleId, `pixel_spec`)";
     pub const INTERP_FLAT: &str = "RADV si_cmd_buffer.c si_emit_graphics writes FLAT_SHADE_ENA 1 once for every command buffer and PAL SpiInterpControl0 writes (shadeMode == Flat), 0 otherwise: a Vulkan interpolant is flat or smooth by its own FLAT_SHADE bit (SPI_PS_INPUT_CNTL, RADV offset_to_ps_input) under either value";
     pub const SPRITE: &str = "RADV si_cmd_buffer.c si_emit_graphics writes PNT_SPRITE_ENA 1, OVRD_X S, OVRD_Y T, OVRD_Z 0, OVRD_W 1, TOP_1 0; PAL SpiInterpControl0 (pal-gfx9AbiToPipelineRegisters.h) writes the enable and the four overrides from the pipeline metadata and PNT_SPRITE_TOP_1 only when the enable is set, as (pointCoordOrigin != UpperLeft); Mesa gfx103.json enum SPI_PNT_SPRITE_OVERRIDE 0 SEL_0, 1 SEL_1, 2 SEL_S, 3 SEL_T, 4 SEL_NONE: the fields override the channels of an input word with PT_SPRITE_TEX (SPI_PS_INPUT_CNTL) and of no other, so a draw with no such word does not depend on any value of them (taken, every value); with one they are read into `PsWords::sprite` (0.0, 1.0, PointCoord.x, PointCoord.y or 1 - PointCoord.y with TOP_1, the input's own value for SEL_NONE); a code past 4 is refused ps_point_sprite_override, the enable clear ps_point_sprite_disabled";
     pub const NUMINTERP: &str = "RADV radv_emit_fragment_shader: NUM_INTERP = the program's input count; Mesa gfx103.json NUM_INTERP[5:0]; the interpolant words are SPI_PS_INPUT_CNTL_0..31, so a count above 32 is no count";
-    pub const PARAMGEN: &str = "Mesa gfx10.json names SPI_PS_IN_CONTROL bit 6 PARAM_GEN and Mesa gfx103.json, the PS5's generation, has no field there (its bits are NUM_INTERP 0..5, OFFCHIP_PARAM_EN 7, LATE_PC_DEALLOC 8, NUM_PRIM_INTERP 9..13, BC_OPTIMIZE_DISABLE 14, PS_W32_EN 15); RADV radv_shader_graphics.c writes PARAM_GEN only as a GFX11 workaround and never on gfx10.3: bit 6 is no field of this hardware, so 0 is the value a conformant driver sends and no source defines 1";
-    pub const OFFCHIP: &str = "PAL SpiPsInControl writes OFFCHIP_PARAM_EN from a pipeline flag; RADV never sets it; parameters read off chip have no form";
+    pub const PARAMGEN: &str = "Mesa gfx10.json names SPI_PS_IN_CONTROL bit 6 PARAM_GEN and Mesa gfx103.json, the PS5's generation, has no field there (its bits are NUM_INTERP 0..5, OFFCHIP_PARAM_EN 7, LATE_PC_DEALLOC 8, NUM_PRIM_INTERP 9..13, BC_OPTIMIZE_DISABLE 14, PS_W32_EN 15); Linux gc_10_3_0_sh_mask.h agrees; RADV radv_shader_graphics.c writes PARAM_GEN only as a GFX11 workaround and never on gfx10.3: bit 6 is no field of this hardware, so it changes nothing the program sees and is taken and counted (`reg_field_no_effect`)";
+    pub const OFFCHIP: &str = "PAL SpiPsInControl writes OFFCHIP_PARAM_EN from a pipeline flag; RADV never sets it; parameters read off chip have no form AMD register PDF attempt (covspips2, 2026-12-12): SI_3D_registers.pdf from developer.amd.com answered 404 and the amd.com archive path timed out, so no AMD register guide was read for this field.";
     pub const LATEPC: &str = "RDNA 2 ISA 3.12 Initial Wave State lists the complete state of a pixel wave and LATE_PC_DEALLOC is not in it; PAL SpiPsInControl writes it from a pipeline flag and RADV never sets it; Mesa gfx103.json names it and gives it no other meaning; it paces when the parameter cache is freed, so no value a program reads depends on it";
-    pub const NUMPRIM: &str = "RADV radv_emit_ps_inputs / radv_cmd_buffer.c (local copy r6c, GFX10_3): NUM_INTERP and NUM_PRIM_INTERP separately contain the number of per-vertex and per-primitive PS input attributes, per-primitive ones listed after the per-vertex ones (mesh shaders); no source says which interpolant words are the per-primitive ones, and the engine has no mesh stage that exports per-primitive parameters (open): refused";
-    pub const BCOPT: &str = "PAL SpiPsInControl writes BC_OPTIMIZE_DISABLE from a pipeline flag; RADV never sets it; RDNA 2 ISA 3.12.2 lists the pixel SGPR {bc_optimize, prim_mask[14:0], lds_offset[15:0]} and no text read defines what bc_optimize does beyond its name, and the translation initialises no prim_mask SGPR: no value is taken on a guess, 1 is refused";
-    pub const CNTLS: &str = "Mesa gfx103.json names PERSP_CENTER_CNTL, PERSP_CENTROID_CNTL, LINEAR_CENTER_CNTL and LINEAR_CENTROID_CNTL (SPI_BARYC_CNTL bits 0, 4, 8, 12); RADV radv_emit_rasterization_samples writes 0 in them; Mesa radeonsi commit 5edcb682 (\"The centroid / center interpolation related bits have different meanings as of SI\") stopped setting them; their meaning has not been read: no public text read defines them. Sources read for it, none giving a meaning: Mesa gfx10.json and gfx103.json (names and bit positions only), Linux amdgpu gc_10_3_0_sh_mask.h and gc_10_3_0_offset.h (names only), Mesa ac_shadowed_regs.c, RADV radv_cmd_buffer.c and radv_shader_graphics.c, radeonsi si_state_shaders.cpp, PAL gfx9AbiToPipelineRegisters.h (SpiBarycCntl sets only POS_FLOAT_LOCATION and FRONT_FACE_ALL_BITS), PAL gfx9GraphicsPipeline.cpp, the RDNA 2 ISA text (no mention), Linux radeon evergreend.h (the older SPI_PS_IN_CONTROL_0 centroid bits only: POSITION_CENTROID, BARYC_SAMPLE_CNTL), Mesa r600 evergreen_state.c (SPI_INTERP_CONTROL_0 only) and PAL gfx9GraphicsPipeline.cpp on the web (first 100000 characters; no mention); the AMD register guides are PDFs and not read (a download the owner has not allowed): the refusal says so, it is not a PS5 unknown";
+    pub const NUMPRIM: &str = "RADV radv_emit_ps_inputs / radv_cmd_buffer.c (local copy r6c, GFX10_3): NUM_INTERP and NUM_PRIM_INTERP separately contain the number of per-vertex and per-primitive PS input attributes, per-primitive ones listed after the per-vertex ones (mesh shaders); no source says which interpolant words are the per-primitive ones, and the engine has no mesh stage that exports per-primitive parameters (open): refused Per-primitive words are filled by the NGG stage's primitive threads (radv_cmd_buffer.c, local copy r6c); the engine's vertex stage runs per vertex, so a provoking-vertex flat copy would be a stand-in, not the PS5's value. The native route is the NGG program translated as a VK_EXT_mesh_shader stage with PerPrimitiveEXT outputs: a new vertex-side mechanism, open for the lead.";
+    pub const BCOPT: &str = "PAL SpiPsInControl (pal-gfx9AbiToPipelineRegisters.h, local copy r6c) writes BC_OPTIMIZE_DISABLE from a pipeline flag and RADV never sets it; RDNA 2 ISA 3.12.2 lists the pixel SGPR {bc_optimize, prim_mask[14:0], lds_offset[15:0]} and radeonsi si_state_shaders.cpp (r6c, bc_optimize_for_persp / bc_optimize_for_linear) shows the bit means the prolog may take the center I/J for the centroid I/J; the translation gives every centroid pair the center's values (`mem::stage_inputs`) and initialises the prim_mask SGPR to zero, so both values give the program the same values: taken and counted (`reg_field_no_effect`)";
+    pub const CNTLS: &str = "Mesa gfx103.json names PERSP_CENTER_CNTL, PERSP_CENTROID_CNTL, LINEAR_CENTER_CNTL and LINEAR_CENTROID_CNTL (SPI_BARYC_CNTL bits 0, 4, 8, 12); RADV radv_emit_rasterization_samples writes 0 in them; Mesa radeonsi commit 5edcb682 (\"The centroid / center interpolation related bits have different meanings as of SI\") stopped setting them; their meaning has not been read: no public text read defines them. Sources read for it, none giving a meaning: Mesa gfx10.json and gfx103.json (names and bit positions only), Linux amdgpu gc_10_3_0_sh_mask.h and gc_10_3_0_offset.h (names only), Mesa ac_shadowed_regs.c, RADV radv_cmd_buffer.c and radv_shader_graphics.c, radeonsi si_state_shaders.cpp, PAL gfx9AbiToPipelineRegisters.h (SpiBarycCntl sets only POS_FLOAT_LOCATION and FRONT_FACE_ALL_BITS), PAL gfx9GraphicsPipeline.cpp, the RDNA 2 ISA text (no mention), Linux radeon evergreend.h (the older SPI_PS_IN_CONTROL_0 centroid bits only: POSITION_CENTROID, BARYC_SAMPLE_CNTL), Mesa r600 evergreen_state.c (SPI_INTERP_CONTROL_0 only) and PAL gfx9GraphicsPipeline.cpp on the web (first 100000 characters; no mention); the AMD register guides are PDFs and not read (a download the owner has not allowed): the refusal says so, it is not a PS5 unknown AMD register PDF attempt (covspips2, 2026-12-12): SI_3D_registers.pdf from developer.amd.com answered 404 and the amd.com archive path timed out, so no AMD register guide was read for this field.";
     pub const ULC: &str = "Mesa radeonsi si_shader_ps (23.1, si_state_shaders.cpp) writes SPI_BARYC_CNTL POS_FLOAT_ULC(info->base.fs.pixel_center_integer): 1 puts the upper-left corner of the pixel in the position VGPRs (GLSL pixel_center_integer: FragCoord.xy a half pixel below Vulkan's pixel-center FragCoord), 0 the center; RADV never sets it";
     pub const POSLOC: &str = "RADV radv_emit_rasterization_samples (radv_cmd_buffer.c): POS_FLOAT_LOCATION 2 when the pixel shader runs per sample, else 0; Mesa gfx103.json names the field and has no enum of its values (read in this round), PAL writes it from pipeline metadata: no text defines value 0 for a per-sample draw or 2 for another, so the position at the sample is the value of a per-sample draw (`pixel_spec`, one sample count: Vulkan FragCoord under sample shading, \"reflect the location of one of the samples corresponding to the shader invocation\") and 0 the value of every other draw; 1, 3 and the other pairings are refused";
     pub const FFALL: &str = "Value 0, the float sign: Mesa (main, src/amd/common/nir/ac_nir_lower_intrinsics_to_args.c) lowers load_front_face to a float compare `0 < VGPR` (nir_fgt_imm) and load_front_face_fsign to the VGPR itself, and RADV (radv_emit_rast_samples_state) writes FRONT_FACE_ALL_BITS(0): +1.0 front, -1.0 back, the form the translation builds from FrontFacing. Value 1 (the game's own, and RADV 23.1.0's): the name says every bit of the VGPR is the facing, so all ones for a front face and zero for a back face, a form an integer nonzero test reads (older Mesa read value 1 so: the previous commits switching radv and radeonsi to value 0, hashes aee0c7274 and 43fca7ff, whose pages could not be fetched in this round). The game's own pixel programs read it that way: of the 32 distinct pixel programs of the three saved stores that name the front face VGPR in their input address and use it in code, 31 test it first with v_cmp_lg_u32 0, v (integer not equal zero) and none with a float compare (v_cmp_*_f32); the one other first mention is an SDWA v_max_f32 operand the disassembler cannot place, not a front face test. Each value gets its own form (PsWords::front_all_bits), counted by value (ps_front_face_bits:<v>)";
@@ -410,7 +410,7 @@ static FIELDS: &[Fld] = &[
     Fld { row: "ctx-0321", sp: Sp::Ctx, addr: 0x28694, lo: 24, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::FP16, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0322", sp: Sp::Ctx, addr: 0x28694, lo: 25, w: 1, inst: 12, stride: 4, def: Def::List(&[0, 1]), src: src::ATTR1, rule: Rule::Only(&[0]), refusal: "ps_input_control_bits" },
     Fld { row: "ctx-0323", sp: Sp::Ctx, addr: 0x286C4, lo: 1, w: 5, inst: 1, stride: 0, def: Def::All, src: src::VSOUT_COUNT, rule: Rule::Any, refusal: "" },
-    Fld { row: "ctx-0324", sp: Sp::Ctx, addr: 0x286C4, lo: 6, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::HALFPACK, rule: Rule::Only(&[0]), refusal: "spi_vs_out_config" },
+    Fld { row: "ctx-0324", sp: Sp::Ctx, addr: 0x286C4, lo: 6, w: 1, inst: 1, stride: 0, def: Def::All, src: src::HALFPACK, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0325", sp: Sp::Ctx, addr: 0x286C4, lo: 7, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::NOPC, rule: Rule::Only(&[0, 1]), refusal: "spi_vs_out_config" },
     Fld { row: "ctx-0326", sp: Sp::Ctx, addr: 0x286C4, lo: 8, w: 5, inst: 1, stride: 0, def: Def::All, src: src::VSOUT_COUNT, rule: Rule::Any, refusal: "" },
     Fld { row: "ctx-0327", sp: Sp::Ctx, addr: 0x286CC, lo: 0, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
@@ -429,10 +429,10 @@ static FIELDS: &[Fld] = &[
     Fld { row: "ctx-0340", sp: Sp::Ctx, addr: 0x286CC, lo: 13, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
     Fld { row: "ctx-0341", sp: Sp::Ctx, addr: 0x286CC, lo: 14, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
     Fld { row: "ctx-0342", sp: Sp::Ctx, addr: 0x286CC, lo: 15, w: 1, inst: 1, stride: 0, def: Def::All, src: src::ENA, rule: Rule::FollowAddr, refusal: "ps_input_ena" },
-    Fld { row: "ctx-0346", sp: Sp::Ctx, addr: 0x286D0, lo: 3, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
-    Fld { row: "ctx-0350", sp: Sp::Ctx, addr: 0x286D0, lo: 7, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
-    Fld { row: "ctx-0356", sp: Sp::Ctx, addr: 0x286D0, lo: 13, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
-    Fld { row: "ctx-0358", sp: Sp::Ctx, addr: 0x286D0, lo: 15, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Only(&[0]), refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0346", sp: Sp::Ctx, addr: 0x286D0, lo: 3, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Words, refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0350", sp: Sp::Ctx, addr: 0x286D0, lo: 7, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Words, refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0356", sp: Sp::Ctx, addr: 0x286D0, lo: 13, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Words, refusal: "ps_input_addr_bit" },
+    Fld { row: "ctx-0358", sp: Sp::Ctx, addr: 0x286D0, lo: 15, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::ADDR, rule: Rule::Words, refusal: "ps_input_addr_bit" },
     Fld { row: "ctx-0359", sp: Sp::Ctx, addr: 0x286D4, lo: 0, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::INTERP_FLAT, rule: Rule::Only(&[1, 0]), refusal: "ps_interp_control" },
     Fld { row: "ctx-0360", sp: Sp::Ctx, addr: 0x286D4, lo: 1, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::SPRITE, rule: Rule::Words, refusal: "ps_interp_control" },
     Fld { row: "ctx-0361", sp: Sp::Ctx, addr: 0x286D4, lo: 2, w: 3, inst: 1, stride: 0, def: Def::List(&[0, 1, 2, 3, 4]), src: src::SPRITE, rule: Rule::Words, refusal: "ps_interp_control" },
@@ -444,8 +444,8 @@ static FIELDS: &[Fld] = &[
     Fld { row: "ctx-0367", sp: Sp::Ctx, addr: 0x286D8, lo: 7, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::OFFCHIP, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
     Fld { row: "ctx-0368", sp: Sp::Ctx, addr: 0x286D8, lo: 8, w: 1, inst: 1, stride: 0, def: Def::All, src: src::LATEPC, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0369", sp: Sp::Ctx, addr: 0x286D8, lo: 9, w: 5, inst: 1, stride: 0, def: Def::All, src: src::NUMPRIM, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
-    Fld { row: "ctx-0370", sp: Sp::Ctx, addr: 0x286D8, lo: 14, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::BCOPT, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
-    Fld { row: "ctx-1091", sp: Sp::Ctx, addr: 0x286D8, lo: 6, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::PARAMGEN, rule: Rule::Only(&[0]), refusal: "ps_in_control_bits" },
+    Fld { row: "ctx-0370", sp: Sp::Ctx, addr: 0x286D8, lo: 14, w: 1, inst: 1, stride: 0, def: Def::All, src: src::BCOPT, rule: Rule::Counted, refusal: "" },
+    Fld { row: "ctx-1091", sp: Sp::Ctx, addr: 0x286D8, lo: 6, w: 1, inst: 1, stride: 0, def: Def::All, src: src::PARAMGEN, rule: Rule::Counted, refusal: "" },
     Fld { row: "ctx-0372", sp: Sp::Ctx, addr: 0x286E0, lo: 0, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::CNTLS, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl_meaning_not_read" },
     Fld { row: "ctx-0373", sp: Sp::Ctx, addr: 0x286E0, lo: 4, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::CNTLS, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl_meaning_not_read" },
     Fld { row: "ctx-0374", sp: Sp::Ctx, addr: 0x286E0, lo: 8, w: 1, inst: 1, stride: 0, def: Def::List(&[0, 1]), src: src::CNTLS, rule: Rule::Only(&[0]), refusal: "ps_baryc_cntl_meaning_not_read" },
@@ -677,6 +677,9 @@ const COUNTED_NAMES: &[(&str, &str)] = &[
     ("ctx-0320", "SPI_PS_INPUT_CNTL.DEFAULT_VAL_ATTR1"),
     ("ctx-0310", "SPI_PS_INPUT_CNTL.PT_SPRITE_TEX_ATTR1"),
     ("ctx-0368", "SPI_PS_IN_CONTROL.LATE_PC_DEALLOC"),
+    ("ctx-0324", "SPI_VS_OUT_CONFIG.VS_HALF_PACK"),
+    ("ctx-0370", "SPI_PS_IN_CONTROL.BC_OPTIMIZE_DISABLE"),
+    ("ctx-1091", "SPI_PS_IN_CONTROL.PARAM_GEN"),
     ("sh-0009", "SPI_SHADER_PGM_RSRC1_PS.CU_GROUP_DISABLE"),
     ("sh-0107", "SPI_SHADER_PGM_RSRC1_GS.CU_GROUP_ENABLE"),
 ];
@@ -685,7 +688,7 @@ const COUNTED_NAMES: &[(&str, &str)] = &[
 /// 22:21, PT_SPRITE_TEX_ATTR1 23: the `Counted` fields of the interpolant words), and of an SPI_PS_IN_CONTROL word (LATE_PC_DEALLOC 8). The store
 /// builder that makes a record from a draw's registers (`direct::store::fromsave`) drops them, so a record never depends on them.
 pub(crate) const PS_INPUT_CNTL_NO_EFFECT: u32 = (1 << 11) | (1 << 20) | (3 << 21) | (1 << 23);
-pub(crate) const PS_IN_CONTROL_NO_EFFECT: u32 = 1 << 8;
+pub(crate) const PS_IN_CONTROL_NO_EFFECT: u32 = (1 << 6) | (1 << 8) | (1 << 14);
 
 /// The `Counted` fields of the registers in force that hold a nonzero value the decode takes without reading it, by name, each once (the replay
 /// census's rows `reg_field_no_effect:<name>`). An interpolant word counts only inside NUM_INTERP, the words the decode reads. Census only:
@@ -6008,7 +6011,7 @@ mod r8_tests {
                             assert_eq!(pixel(&lane, &regs).err(), (x != 0).then_some("ps_input_ena"), "{note}: ENA alone");
                             // The same bit in the layout word too: taken unless the layout does not take that bit (3, 7, 13, 15).
                             ctx_addr_write(&mut regs, 0x286D0, f.lo, x);
-                            let layout_refuses = x != 0 && FIELDS.iter().any(|a| a.refusal == "ps_input_addr_bit" && a.lo == f.lo);
+                            let layout_refuses = x != 0 && FIELDS.iter().any(|a| a.refusal == "ps_input_addr_bit" && a.lo == f.lo && matches!(a.rule, Rule::Only(_)));
                             assert_eq!(pixel(&lane, &regs).err(), layout_refuses.then_some("ps_input_addr_bit"), "{note}: ENA and ADDR");
                         }
                         _ => {
@@ -6023,6 +6026,13 @@ mod r8_tests {
                                 // wrapped channel changes the outcome (no per-vertex values to interpolate from: refused by the device's name).
                                 if f.row == "ctx-0304" {
                                     assert_eq!(got.err(), (x != 0).then_some(translate::CYL_WRAP_UNOFFERED), "{note}");
+                                } else if f.refusal == "ps_input_addr_bit" {
+                                    // A layout bit (3, 7, 13, 15) is taken at every value: only the layout word of the spec changes (the translation refuses
+                                    // by name a program that names the VGPR: `rdna::translate::psinput`).
+                                    let spec = got.unwrap_or_else(|e| panic!("{note}: refused {e}"));
+                                    let mut expect = want.clone();
+                                    expect.ps_input_addr |= x << f.lo;
+                                    assert_eq!(spec, expect, "{note}: a taken layout bit changes only the layout word");
                                 } else if f.row == "ctx-0305" {
                                     // PT_SPRITE_TEX is a point sprite word: the baseline's PNT_SPRITE_ENA is clear (`covspips_point_sprite_*` take it apart).
                                     assert_eq!(got.err(), (x != 0).then_some("ps_point_sprite_disabled"), "{note}");
@@ -6112,7 +6122,7 @@ mod r8_tests {
         assert_eq!(union(SPI_PS_IN_CONTROL, 4), PS_IN_CONTROL_NO_EFFECT);
         for f in FIELDS.iter().filter(|f| matches!(f.rule, Rule::Counted)) {
             assert!(matches!(f.def, Def::All) && f.refusal.is_empty(), "{}: takes every value", f.row);
-            assert!(f.src.contains("ISA 3.12") || f.src == src::ATTR1_BLOCK, "{}: {}", f.row, f.src);
+            assert!(f.src.contains("ISA 3.12") || f.src == src::ATTR1_BLOCK || f.src == src::HALFPACK || f.src == src::PARAMGEN, "{}: {}", f.row, f.src);
         }
     }
 
@@ -6263,7 +6273,8 @@ mod r8_tests {
         let one = pixel(&lane, &sample_draw(0, false, 0, 0)).unwrap();
         assert_eq!(one.sample_mode, SampleMode::Single);
         assert_eq!(pixel(&lane, &sample_draw(0, false, 2, 0)).err(), Some("ps_baryc_cntl"));
-        assert_eq!(pixel(&lane, &sample_draw(0, false, 0, anc)).err(), Some("ps_input_addr_bit"));
+        // ANCILLARY is a layout bit now taken at decode (covspips2): the translation refuses a program that names it (`ps_ancillary_read`).
+        assert_eq!(pixel(&lane, &sample_draw(0, false, 0, anc)).unwrap().ps_input_addr & anc, anc);
         let mut stale = sample_draw(0, false, 0, 0);
         stale.ctx[((0x28804 - 0x28000) / 4) as usize] |= 3 << 4;
         assert_eq!(pixel(&lane, &stale).unwrap(), one);
@@ -6271,7 +6282,7 @@ mod r8_tests {
             // A multisampled draw with no coverage input: the same stage as the one-sample draw's, so the same key.
             let plain = pixel(&lane, &sample_draw(l, false, 0, 0)).unwrap();
             assert_eq!(plain, one, "{} samples", 1 << l);
-            assert_eq!(pixel(&lane, &sample_draw(l, false, 0, anc)).err(), Some("ps_input_addr_bit"));
+            assert_eq!(pixel(&lane, &sample_draw(l, false, 0, anc)).unwrap().ps_input_addr & anc, anc);
             assert_eq!(pixel(&lane, &sample_draw(l, false, 2, 0)).err(), Some("ps_baryc_cntl"));
             // SAMPLE_COVERAGE: Multi, and nothing else of the spec changes.
             let multi = pixel(&lane, &sample_draw(l, false, 0, cov)).unwrap();
@@ -6287,8 +6298,8 @@ mod r8_tests {
                 assert_eq!(pixel(&lane, &sample_draw(l, true, pos, anc)).err(), Some("ps_per_sample_pos_float_location"), "{} samples pos {pos}", 1 << l);
             }
             assert_eq!(pixel(&lane, &sample_draw(l, true, 2, cov)).err(), Some("ps_per_sample_coverage"));
-            // Every other pinned bit of those two words stays pinned for a per-sample draw: ANCILLARY is free, PERSP_PULL_MODEL (bit 15) is not.
-            assert_eq!(pixel(&lane, &sample_draw(l, true, 2, 1 << 15)).err(), Some("ps_input_addr_bit"));
+            // POS_FIXED_PT (bit 15) is a taken layout bit too (covspips2); the pinned fields of the two words stay pinned (POS_FLOAT_LOCATION above).
+            assert_eq!(pixel(&lane, &sample_draw(l, true, 2, 1 << 15)).unwrap().ps_input_addr & (1 << 15), 1 << 15);
         }
     }
 
@@ -6314,13 +6325,13 @@ mod r8_tests {
     /// SPI_PS_INPUT_ENA (ctx-0327 to 0342): the enabled inputs are a subset of the laid-out ones (RADV clears the ENA bits of the VGPRs the program
     /// does not use and leaves the layout, SPI_PS_INPUT_ADDR, alone). A layout bit with its enable off is taken (the layout is what the translation
     /// lays out by); an enable bit outside the layout is refused `ps_input_ena`; the layout bits the translation has no value for (3, 7, 13, 15)
-    /// stay refused `ps_input_addr_bit`. Must change nothing: ENA equal to ADDR, as the saves send, is taken as before.
+    /// are taken here too (covspips2: the translation refuses a program that names their VGPRs). Must change nothing: ENA equal to ADDR, as the saves send, is taken as before.
     #[test]
     fn covspips_input_enable_is_a_subset_of_the_layout() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let lane = lane();
         let base = iface_baseline();
-        let pinned = |bit: u8| matches!(bit, 3 | 7 | 13 | 15);
+        let pinned = |_bit: u8| false;
         let want = pixel(&lane, &base).expect("the baseline draw prepares");
         for bit in 0..16u8 {
             // The layout word has the bit, the enable word does not.
@@ -6636,12 +6647,12 @@ mod r8_tests {
         let lane = lane();
         let mut base = iface_baseline();
         all_interpolants(&mut base);
-        for row in ["ctx-0303", "ctx-0368", "sh-0009", "sh-0107"] {
+        for row in ["ctx-0303", "ctx-0368", "sh-0009", "sh-0107", "ctx-0324", "ctx-0370", "ctx-1091"] {
             let f = FIELDS.iter().find(|f| f.row == row).unwrap();
             iface_write(&mut base, f, 0, 1);
         }
         assert!(pixel(&lane, &base).is_ok() && vertex(&lane, &base).is_ok());
-        for (row, name, ngg) in [("sh-0018", "ps_rsrc_bits", false), ("sh-0116", "ngg_rsrc_bits", true), ("ctx-0367", "ps_in_control_bits", false), ("ctx-0370", "ps_in_control_bits", false), ("sh-0013", "ps_rsrc_bits", false), ("sh-0111", "ngg_rsrc_bits", true)] {
+        for (row, name, ngg) in [("sh-0018", "ps_rsrc_bits", false), ("sh-0116", "ngg_rsrc_bits", true), ("ctx-0367", "ps_in_control_bits", false), ("sh-0013", "ps_rsrc_bits", false), ("sh-0111", "ngg_rsrc_bits", true)] {
             let f = FIELDS.iter().find(|f| f.row == row).unwrap();
             let mut regs = base.clone();
             iface_write(&mut regs, f, 0, 1);
@@ -6653,6 +6664,50 @@ mod r8_tests {
             let mut regs = base.clone();
             regs.ctx[at] |= 1 << bit;
             assert_eq!(vertex(&lane, &regs).err(), Some(LEGACY_STAGE_ENABLED), "stage bit {bit}");
+        }
+    }
+
+    /// covspips2 R3 (rows COVSPIPS-0020, 0054, 0062): VS_HALF_PACK, BC_OPTIMIZE_DISABLE and PARAM_GEN take both values and are counted by name
+    /// (`counted_nonzero`), the other bits of their words still refuse as before. Must change nothing: the baseline counts none of the three.
+    #[test]
+    fn covspips2_counted_fields_with_no_program_visible_effect_are_taken_and_counted() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let lane = lane();
+        let mut base = iface_baseline();
+        all_interpolants(&mut base);
+        let want = pixel(&lane, &base).unwrap();
+        let want_vertex = vertex(&lane, &base).unwrap();
+        assert!(counted_nonzero(&base).iter().all(|n| !n.contains("VS_HALF_PACK") && !n.contains("BC_OPTIMIZE") && !n.contains("PARAM_GEN")));
+        for (row, name, vertex_side) in [("ctx-0324", "SPI_VS_OUT_CONFIG.VS_HALF_PACK", true), ("ctx-0370", "SPI_PS_IN_CONTROL.BC_OPTIMIZE_DISABLE", false), ("ctx-1091", "SPI_PS_IN_CONTROL.PARAM_GEN", false)] {
+            let f = FIELDS.iter().find(|f| f.row == row).unwrap();
+            assert!(matches!(f.rule, Rule::Counted) && f.refusal.is_empty(), "{row}");
+            for x in 0..2 {
+                let mut regs = base.clone();
+                iface_write(&mut regs, f, 0, x);
+                assert_eq!(pixel(&lane, &regs).unwrap(), want, "{row} {x}: the pixel stage is the same");
+                assert_eq!(vertex(&lane, &regs).unwrap(), want_vertex, "{row} {x}: the vertex stage is the same");
+                assert_eq!(counted_nonzero(&regs).contains(&name), x == 1, "{row} {x}");
+                let _ = vertex_side;
+            }
+        }
+    }
+
+    /// covspips2 R2 (rows COVSPIPS-0039, 0040, 0041, 0042): the layout bits PERSP_PULL_MODEL (3), LINE_STIPPLE_TEX (7), ANCILLARY (13) and
+    /// POS_FIXED_PT (15) are taken at decode, alone and with the enable bit, and the spec carries them in its layout word; a layout bit with no enable
+    /// bit is the same. Must change nothing: the layout bits the translation has values for give the spec they gave.
+    #[test]
+    fn covspips2_layout_vgpr_bits_are_taken_at_decode_and_carried_in_the_layout_word() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let lane = lane();
+        let base = iface_baseline();
+        let want = pixel(&lane, &base).unwrap();
+        for bit in [3u8, 7, 13, 15] {
+            let mut regs = base.clone();
+            ctx_addr_write(&mut regs, 0x286D0, bit, 1);
+            let spec = pixel(&lane, &regs).unwrap();
+            assert_eq!(spec.ps_input_addr, want.ps_input_addr | 1 << bit, "ADDR bit {bit}");
+            ctx_addr_write(&mut regs, 0x286CC, bit, 1);
+            assert_eq!(pixel(&lane, &regs).unwrap(), spec, "ENA and ADDR bit {bit}");
         }
     }
 

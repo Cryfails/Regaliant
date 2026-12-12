@@ -22343,7 +22343,10 @@ impl Lister {
             self.ex.disp_writes.extend_from_slice(&t.wb);
         }
         self.ex.label_next(d.prog.hash);
-        let r = self.ex.dispatch(pipe, &rec, d.groups);
+        // (A failed dispatch's error names its program: the rare indirect arguments outside the
+        // mirror on the compute queues, 2026-12-12, the title's addresses' low bits near
+        // 0x817xxxx in all three.)
+        let r = self.ex.dispatch(pipe, &rec, d.groups).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
         self.img.probe_after(&mut self.ex);
@@ -23518,7 +23521,7 @@ impl Lister {
             }
         }
         self.ex.label_next(d.prog.hash);
-        let r = self.ex.dispatch(pipe, &rec, d.groups);
+        let r = self.ex.dispatch(pipe, &rec, d.groups).map_err(|e| format!("{e} (program {:016x}, groups {:?})", d.prog.hash, d.groups));
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
         self.img.probe_after(&mut self.ex);

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - A new renderer made for PC graphics cards draws the game. The old one translated the PS5's
   graphics commands one by one. The new one takes what the game already knows about each frame
@@ -19,10 +19,12 @@
 - Fog, smoke and particles no longer flicker with an upscaler (issue #54).
 - Bright lights such as embers and sunlit windows no longer flash into large coloured glows for
   a few frames.
-- When files are missing from the game folder, the game says so instead of crashing (issues #56
-  and #57).
+- When the game closes because files are missing from the game folder, it names them (issues
+  #56 and #57).
 - When Windows runs out of memory, the game says so instead of closing without a message
   (issue #5).
+- When Windows does not let the launcher change its folder, it says so before downloading an
+  update or the DLSS file. Before, the update failed with error 5 after the whole download.
 
 ## 0.1.10
 

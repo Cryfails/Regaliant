@@ -2895,6 +2895,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.unrun_target_write(regs, color_slot)
     }
 
+    fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
+        self.shared.lock_images().0.target_meta_written(regs, slot)
+    }
+
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);

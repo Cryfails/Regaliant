@@ -9104,6 +9104,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 Some(color_pass::Read { surface, layers: (first, tgt.layered.unwrap_or(1)), samples: tgt.raster.samples })
             });
             cx.images.record_color_stores(&writes[..group.colors.len()], end, *at);
+            // ALIAS-08: a recorded draw with DCC on writes its compression words over its DCC range.
+            for (i, w) in writes[..group.colors.len()].iter().enumerate() {
+                if w.is_some() {
+                    cx.images.target_meta_written(regs, i as u32);
+                }
+            }
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             let layers = super::images::depth_target_spec(regs).map_or((0, 1), |t| (t.slice, t.slice_count));

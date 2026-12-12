@@ -37,6 +37,11 @@ pub(in crate::gpu::native_frame::images) struct Overlaps {
     pub(in crate::gpu::native_frame::images) overlap: HashMap<u64, Vec<u64>>,
     /// The surface and extent a write was last reported for (consecutive writes of one extent of one surface report once).
     pub(in crate::gpu::native_frame::images) alias_last: (u64, Extent),
+    /// The DCC range each colour target's recorded draws write (target base to `[lo, hi)`), by `target_meta_written` (`alias/meta.rs`, ALIAS-08):
+    /// the bytes of a colour target's compression words are no backing of its Entry (they change every frame), so they are kept here.
+    pub(in crate::gpu::native_frame::images) color_meta: HashMap<u64, (u64, u64)>,
+    /// Per colour slot, the (target, lo, hi, surface epoch) of the DCC write last put, so a repeat of it is one comparison.
+    pub(in crate::gpu::native_frame::images) color_meta_last: [Option<(u64, u64, u64, u64)>; 8],
 }
 
 /// Guest byte spans `[start, end)`, sorted and disjoint.
@@ -306,6 +311,8 @@ pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut E
 mod handoff;
 #[path = "alias/partial.rs"]
 mod partial;
+#[path = "alias/meta.rs"]
+mod meta;
 
 #[cfg(test)]
 #[path = "alias/fiximgc_witnesses.rs"]
@@ -403,15 +410,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn alias_write(&mut self, base: u64, extent: Extent, ran: bool, whole: bool) {
         let canon = self.canon(base);
+        // A write through the depth image's stencil plane (the plane's own T# base, `canon != base`) names the plane's layers, not the depth
+        // image's cells: ALIAS-09, a partner is marked by the plane's bytes of those layers (`put_homes`), not the whole image.
+        let plane_layers = if canon == base { None } else { extent.map(|(_, _, layers)| layers) };
         let extent = if canon == base { extent } else { None };
-        let key = (canon, extent);
+        let key = (canon, if canon == base { extent } else { plane_layers.map(|l| (u32::MAX, u32::MAX, l)) });
         // A repeat is skipped only when the homes table says it is a repeat of this frame's last write with nothing put since:
         // `alias_last` outlives the frame, and the first write of a frame by the surface that wrote last in the one before
         // was skipped though the partners made since hold the save's bytes (COVERAGE mem-0016).
         if std::mem::replace(&mut self.aliases.alias_last, key) == key && self.contents.ledger.homes.is_repeat(key) {
             return;
         }
-        let Some((spans, exact)) = self.put_homes(canon, extent, canon != base) else {
+        let Some((spans, exact)) = self.put_homes(canon, extent, canon != base, plane_layers) else {
             // The surface's layout gives no bytes: the write reached bytes nobody can place (COVERAGE mem-0014).
             self.contents.ledger.homes.set_last(key);
             self.unplaced_write(canon);
@@ -419,6 +429,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         self.contents.ledger.homes.set_last(key);
         self.shadow_parked_by(canon, &spans);
+        self.dcc_overwritten(canon, &spans);
         let Some(partners) = self.aliases.overlap.get(&canon).cloned() else { return };
         // The bytes the write reached, cell by cell, when the extent names them (a handoff gives a partner these and no others).
         let exact = (ran && exact && canon == base).then(|| spans.clone());
@@ -438,7 +449,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // writer's image is the one whose bytes the memory then holds, whole cell by whole cell).
         let exact = exact.filter(|_| whole || self.writer_cells_hold_memory(canon, extent));
         for b in partners {
-            if let Some(spans) = &exact && self.alias_handoff(canon, b, spans) {
+            if let Some(spans) = exact.as_deref().or(match &reach { Reach::Spans(s) => Some(s.as_slice()), Reach::Unknown => None }) {
+                self.count_htile_varying(b, spans);
+            }
+            if let Some(spans) = &exact && let Some(rest) = self.alias_handoff(canon, b, spans) {
+                if !rest.is_empty() {
+                    self.take_from_partner(b, Marks::Cells(rest));
+                }
                 continue;
             }
             let Some(p) = self.active.surfaces.get(&b) else { continue };
@@ -452,7 +469,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(in crate::gpu::native_frame::images) fn alias_depth_dependencies(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags) {
         let Some(layout) = self.active.surfaces.get(&base).and_then(|e| e.depth_layout) else { return };
-        for r in layout.written_dependencies(layers, aspects).into_iter().flatten() {
+        // `written_dependencies` is [the stencil plane, the HTILE words]: ALIAS-13 counts the HTILE words (index 1) a partner is met by.
+        for (index, r) in layout.written_dependencies(layers, aspects).into_iter().enumerate().filter_map(|(i, r)| r.map(|r| (i, r))) {
             let end = r.base + r.len;
             self.contents.ledger.homes.put(r.base, end, Home::Unknown(name::IMAGE_GUEST_DEPTH_UNSERVED), crate::gpu::native_frame::images::issue::arena::write_stamp());
             self.shadow_parked(r.base, end);
@@ -462,6 +480,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 for partner in partners {
                     if let Some(e) = self.active.surfaces.get(&partner) {
                         let marks = e.cells_meeting(&[(r.base, end)]).map_or(Marks::Whole, Marks::Cells);
+                        // ALIAS-13: the bytes are the DB's compression words (a native engine does not make them, and a colour or other depth image
+                        // over them is unproven by them): the mark is today's, counted. The native answer for the target is the cover proof (fixm6a1).
+                        if index == 1 && !matches!(&marks, Marks::Cells(c) if c.is_empty()) {
+                            self.refills.refill.alias3.htile_by_db += 1;
+                        }
                         self.take_from_partner(partner, marks);
                     }
                 }
@@ -523,7 +546,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// whole range as one piece. None: the surface's layout gives no bytes (no range or layer stride), so the write has no span to
     /// put (`unplaced_write`). Returns the spans put (sorted, may touch). Cost: one map cut and insert per cell, one per write of a
     /// surface not written just before.
-    fn put_homes(&mut self, canon: u64, extent: Extent, plane: bool) -> Option<(Spans, bool)> {
+    fn put_homes(&mut self, canon: u64, extent: Extent, plane: bool, plane_layers: Option<(u32, u32)>) -> Option<(Spans, bool)> {
         let stamp = crate::gpu::native_frame::images::issue::arena::write_stamp();
         let Some(e) = self.active.surfaces.get(&canon) else { return Some((Vec::new(), false)) };
         // Whether the spans are the bytes of the cells the extent names, one span per cell.
@@ -574,7 +597,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             _ => {
                 // A stencil plane's write (the canon is the depth image) lies in the plane's memory; any other write that names no
                 // level reached the surface's range.
-                let (a, b) = if plane { e.stencil.map_or((lo, lo + len), |(sb, sl)| (sb, sb + sl)) } else { (lo, lo + len) };
+                // With the layers it names, a plain or tiled stencil plane's write reaches those layers' bytes only (`PlaneLayout::layers_range`); a
+                // write that names none, or layers the plane does not have, reaches the whole plane as before.
+                let (a, b) = if plane {
+                    let layers = plane_layers.and_then(|(first, count)| e.depth_layout?.stencil?.layers_range(first, count.max(1)));
+                    layers.map(|r| (r.base, r.base + r.len)).unwrap_or_else(|| e.stencil.map_or((lo, lo + len), |(sb, sl)| (sb, sb + sl)))
+                } else {
+                    (lo, lo + len)
+                };
                 whole(&mut self.contents.ledger.homes, a, b);
                 spans.push((a, b));
             }

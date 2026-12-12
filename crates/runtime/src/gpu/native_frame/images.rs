@@ -327,6 +327,9 @@ pub mod name {
     /// (`IMAGE_GUEST_DEPTH_PLANE_SERVED`). The stencil plane's newest bytes are not proven: no write of the stencil aspect is recorded apart from
     /// the depth image's (`WriteLedger` has no planes).
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
+    /// A recorded colour draw's compression words (its DCC range) lie over bytes the engine cannot give: the bytes the console's colour
+    /// compressor wrote are not texels of any image (ALIAS-08, `alias/meta.rs`).
+    pub const IMAGE_GUEST_DCC_UNSERVED: &str = "image_guest_dcc_unserved";
     /// A volume of several levels whose chain has a mip in the tail: the device detiler's volume form has no room for a tail mip's coordinates
     /// (`NativeLayout::device_words`), so the memory is not put in the image's order on the device; the CPU detiler lays the mip out.
     pub const IMAGE_GUEST_VOLUME_TAIL: &str = "image_guest_volume_tail_unserved";
@@ -1927,6 +1930,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.refills.voided.remove(r.base, r.base.saturating_add(r.len));
         self.void_memory(r, true);
         self.homes_memory_written(r);
+        self.count_dcc_buffer_write(r);
         // The cells of the images over those bytes hold older ones: refilled from the arena where they are read or written next.
         self.refill_mark(r);
     }
@@ -1950,6 +1954,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         if let Some((first, end)) = texture_dcc_write_void(tsharp, spec.as_ref()) {
             self.refills.meta.take(first, end);
         }
+    }
+
+    fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
+        self.color_meta_written(regs, slot);
     }
 
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {

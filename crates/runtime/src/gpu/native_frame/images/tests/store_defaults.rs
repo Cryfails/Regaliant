@@ -68,8 +68,9 @@ fn assert_store<D: ImageDiagnostics>(
     assert!(session_written.is_empty());
     assert_eq!(session_written_ranges.len(), 0);
     ledger.assert_cold();
-    let alias::Overlaps { overlap, alias_last } = aliases;
+    let alias::Overlaps { overlap, alias_last, color_meta, color_meta_last } = aliases;
     assert_eq!(overlap.capacity(), 0);
+    assert!(color_meta.is_empty() && color_meta_last.iter().all(Option::is_none));
     assert_eq!(*alias_last, (0, None));
 
     let evict::Retirement { graveyard, doomed, flight, life, live_retire, reaps, evict } = retirement;

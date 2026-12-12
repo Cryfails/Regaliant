@@ -197,6 +197,8 @@ pub(super) struct Refill {
     /// This frame's writes of part of a cell that kept today's mark (`alias_part_write_over_unproven`, ALIAS-11): a cell of the writer did not
     /// hold the memory's newest bytes before the write, so the partner cannot be given the cell whole.
     pub(super) alias_part_unproven: u64,
+    /// This frame's counts of the third pass of shared-memory handoffs (`images/alias/meta.rs`): the metadata bytes a write meets.
+    pub(super) alias3: Alias3,
     /// The image whose refill the layer syncs of `refill_run` serve (set around them): the sync writes back only the bytes of the other surfaces
     /// that this image is owed from them (`alias_spans_into`).
     pub(super) sync_for: Option<u64>,
@@ -217,13 +219,50 @@ pub(super) struct Refill {
     pub(super) skip: Vec<(u64, u32, u32)>,
 }
 
+/// The counted lines of the third pass of shared-memory handoffs, none silent (`images/alias/meta.rs`): a write that meets the metadata
+/// bytes (HTILE words, DCC words) or the stencil plane of another surface. Each is a named line of the frame's census, 0 when nothing met.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Alias3 {
+    /// `alias_htile_words_by_db`: a depth target's own write (its clear or draw) reached HTILE words of a colour or depth partner (ALIAS-13).
+    pub(super) htile_by_db: u64,
+    /// `alias_htile_words_varying`: a write of another surface met HTILE words of a depth partner, so its layer is unproven (ALIAS-07).
+    pub(super) htile_varying: u64,
+    /// `alias_dcc_bytes_over_partner`: a colour target's DCC range met a partner's bytes (ALIAS-08).
+    pub(super) dcc_over_partner: u64,
+    /// `alias_dcc_extent_unproven`: a colour target with DCC whose DCC range is not proven (ALIAS-08).
+    pub(super) dcc_extent_unproven: u64,
+    /// `alias_metadata_written`: an image write reached a colour target's DCC words (ALIAS-08).
+    pub(super) metadata_written: u64,
+    /// `alias_dcc_buffer_write`: a buffer write reached a colour target's DCC words (ALIAS-08).
+    pub(super) dcc_buffer_write: u64,
+    /// `alias_stencil_plane_kept`: a write of another surface met the stencil plane of a depth partner; the layer keeps today's mark (the stencil
+    /// aspect handoff, `vkCmdCopyImageToBuffer` and `vkCmdCopyBufferToImage` with aspect STENCIL, is not built: ALIAS-09).
+    pub(super) stencil_plane_kept: u64,
+}
+
+impl Alias3 {
+    pub(super) fn push_line(&self, line: &mut String) {
+        for (name, n) in [
+            ("alias_htile_words_by_db", self.htile_by_db), ("alias_htile_words_varying", self.htile_varying),
+            ("alias_dcc_bytes_over_partner", self.dcc_over_partner), ("alias_dcc_extent_unproven", self.dcc_extent_unproven),
+            ("alias_metadata_written", self.metadata_written), ("alias_dcc_buffer_write", self.dcc_buffer_write),
+            ("alias_stencil_plane_kept", self.stencil_plane_kept),
+        ] {
+            if n != 0 {
+                line.push_str(&format!("; {name}: {n}"));
+            }
+        }
+    }
+}
+
 impl Refill {
     #[cfg(test)]
     pub(super) fn assert_cold(&self) {
         let Self { stale, index: Index { epoch: index_epoch, spans, reach },
-            counts, alias_counts, alias_part_unproven, sync_for, watch, stencil, epoch, slots, armed, skip } = self;
+            counts, alias_counts, alias_part_unproven, alias3, sync_for, watch, stencil, epoch, slots, armed, skip } = self;
         assert_eq!(*alias_counts, [0; 3]);
         assert_eq!(*alias_part_unproven, 0);
+        assert_eq!(*alias3, Alias3::default());
         assert!(sync_for.is_none());
         assert_eq!((stale.capacity(), spans.capacity(), reach.capacity()), (0, 0, 0));
         assert_eq!(*counts, [0; 5]);
@@ -247,6 +286,7 @@ impl Refill {
         self.counts = [0; 5];
         self.alias_counts = [0; 3];
         self.alias_part_unproven = 0;
+        self.alias3 = Alias3::default();
         self.watch = None;
     }
 
@@ -262,6 +302,7 @@ impl Refill {
         if self.alias_part_unproven != 0 {
             line.push_str(&format!("; alias_part_write_over_unproven: {}", self.alias_part_unproven));
         }
+        self.alias3.push_line(&mut line);
         line
     }
 }

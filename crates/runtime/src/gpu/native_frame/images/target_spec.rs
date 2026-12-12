@@ -2377,6 +2377,13 @@ pub fn color_meta_write_void(regs: &Regs, slot: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// The guest base of colour slot `slot`'s image (CB_COLORn_BASE and CB_COLORn_BASE_EXT: `color_target_spec`'s base), whether or not the rest of
+/// its spec is proven.
+pub fn color_image_base(regs: &Regs, slot: u32) -> u64 {
+    let [lo, hi, ..] = color_view_inputs(slot);
+    ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, hi) as u64 & 0xFF) << 40)
+}
+
 /// The HTILE range a draw's write through the depth and stencil target can change, None when the target has no HTILE
 /// (DB_Z_INFO TILE_SURFACE_ENABLE, bit 29). As `color_meta_write_void`, a target whose spec the registers do not prove voids
 /// from its HTILE base on.

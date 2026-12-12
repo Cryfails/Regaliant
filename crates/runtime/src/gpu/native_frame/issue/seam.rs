@@ -1922,6 +1922,11 @@ pub trait ImageStore {
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
         let _ = (regs, color_slot);
     }
+    /// A recorded draw wrote colour slot `slot`'s target: with DCC on, its compression words are written over the DCC range its registers name
+    /// (`images::color_meta_write_void`), bytes of other surfaces that share them are no longer what those surfaces held (ALIAS-08). Nothing by default.
+    fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
+        let _ = (regs, slot);
+    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so

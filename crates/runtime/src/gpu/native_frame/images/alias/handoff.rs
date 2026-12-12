@@ -18,8 +18,17 @@
 //!   value and are left out (ALIAS-12), its resident cells are owed;
 //! - the partner's cells can be refilled (`partner_takes_bytes`: the checks of `refill_plan_with` that depend on the image alone, with the
 //!   device's own report for depth ranges, `TransferCaps`) and the transfer between the two shapes is not refused (`transfer_between`);
-//! - every cell the write meets lies on the partner's plane bytes (a write that also meets a depth image's HTILE or stencil plane keeps
-//!   today's mark: those bytes are not texels).
+//! - the cells the write meets on the partner's plane bytes, less the layers whose HTILE words or stencil plane it also meets, are owed
+//!   (ALIAS-07, third pass); those layers keep today's mark, because their bytes are the console's depth-compression words or the
+//!   stencil plane, not texels (AMD's HTILE text, Mesa `radv_image.c` `radv_get_htile_initial_value`: a word is a compression code, and
+//!   AMD publishes no meaning for an arbitrary word; per-tile decode is not what a native engine does, so the layer stays unproven until the
+//!   depth's own clear or write). `alias_htile_words_varying` counts each partner write that meets HTILE words.
+//! Not built here (named, counted `alias_stencil_plane_kept`): the stencil ASPECT handoff, a colour or compute write over a depth image's plain
+//! stencil plane and a stencil write over a colour partner. They need `vkCmdCopyImageToBuffer` and `vkCmdCopyBufferToImage` with aspect STENCIL
+//! (Vulkan, "Depth/Stencil Aspect Copies": the stencil aspect of D16_UNORM_S8_UINT and D32_SFLOAT_S8_UINT copies as S8_UINT) beside the depth plane
+//! route of `sync_to_arena_of` and `refill_run`, which are depth-plane and cell keyed; until then the layer keeps today's mark.
+//! A write that reaches a depth image's HTILE words as a constant word the shader provably exports (psfillproof) and the expanded initial
+//! word (`htile_expanded`, Mesa `radv_get_htile_initial_value`, whose text the lane could not read) are not routed either: the layer is unproven.
 //! A writer that did not run (refused or skipped), a stencil plane, an unknown extent, and a partner without a layout are `alias_write_extent`
 //! as before: the cells are unproven and the cascade names the refused writer.
 //!
@@ -77,16 +86,26 @@ pub(in crate::gpu::native_frame::images) fn partner_takes_bytes(p: &Entry, cells
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// ALIAS-07 and ALIAS-09: counts one write of the surface at `canon` that met the HTILE words of the depth partner at `b` (`spans`: the bytes the write
+    /// reached). The partner's layer whose words were written is unproven, by the mark `alias_handoff` leaves it. Cost: one range test per span.
+    pub(in crate::gpu::native_frame::images) fn count_htile_varying(&mut self, b: u64, spans: &[(u64, u64)]) {
+        let Some(p) = self.active.surfaces.get(&b).filter(|p| p.depth_layout.is_some()) else { return };
+        let (htile, stencil) = (htile_layers_met(p, spans).is_some_and(|l| !l.is_empty()), !stencil_layers_met(p, spans).is_empty());
+        self.refills.refill.alias3.htile_varying += u64::from(htile);
+        self.refills.refill.alias3.stencil_plane_kept += u64::from(stencil);
+    }
+
     /// The recorded write of the surface at `canon` reached exactly `spans` (cell by cell, each cell written whole): decides whether the partner
-    /// at `b` is owed those bytes from the writer's image instead of being unproven by them, and if so records the debt. True: the partner's
-    /// cells are owed (served by `refill_run` after the writer's bytes were written back) and the old mark must not be made. False: the caller
-    /// makes today's mark. See the module text. Cost: see the module text.
-    pub(in crate::gpu::native_frame::images) fn alias_handoff(&mut self, canon: u64, b: u64, spans: &[(u64, u64)]) -> bool {
+    /// at `b` is owed those bytes from the writer's image instead of being unproven by them, and if so records the debt. `Some(rest)`: the
+    /// partner's cells (the plane's, less the layers whose HTILE or stencil bytes the write also met) are owed (served by `refill_run` after the
+    /// writer's bytes were written back) and the caller makes today's mark of `rest` only (the cells it still meets: empty for a plain partner).
+    /// `None`: the caller makes today's mark of every cell. See the module text. Cost: see the module text.
+    pub(in crate::gpu::native_frame::images) fn alias_handoff(&mut self, canon: u64, b: u64, spans: &[(u64, u64)]) -> Option<BTreeSet<(u32, u32)>> {
         let caps = self.transfer_caps();
-        let (Some(w), Some(p)) = (self.active.surfaces.get(&canon), self.active.surfaces.get(&b)) else { return false };
-        let Some((lo, len)) = p.range else { return false };
+        let (Some(w), Some(p)) = (self.active.surfaces.get(&canon), self.active.surfaces.get(&b)) else { return None };
+        let (lo, len) = p.range?;
         if !writer_gives_bytes(w) {
-            return false;
+            return None;
         }
         // The bytes of the write that lie on the partner's plane, and the cells of the partner they meet: the same cells the old mark
         // would make, none of them reached through an HTILE or stencil plane range.
@@ -94,39 +113,76 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let (a, e) = (a.max(lo), e.min(lo.saturating_add(len)));
             (a < e).then_some((a, e))
         }).collect();
-        let Some(mut all) = p.cells_meeting(spans) else { return false };
-        let Some(mut cells) = p.cells_meeting(&on_plane) else { return false };
+        let mut all = p.cells_meeting(spans)?;
+        let mut cells = p.cells_meeting(&on_plane)?;
+        // A plain partner's cells all lie on its plane bytes. A depth partner's may also be reached through its HTILE words or its stencil
+        // plane (`cells_meeting`): the layers those bytes belong to are not texels, so they are not owed (ALIAS-07, ALIAS-09 for the stencil).
+        let blocked: BTreeSet<u32> = htile_layers_met(p, spans).unwrap_or_default().into_iter().chain(stencil_layers_met(p, spans)).collect();
+        if p.depth_layout.is_none() && cells != all {
+            return None;
+        }
         // ALIAS-12, device-value partner (a sparse image's non-resident layers): a write through another alias cannot change what a
         // non-resident layer reads (Vulkan, `residencyNonResidentStrict`: "as if the resource was populated with 0", the write is discarded), so those
         // cells are neither owed nor marked (`take_from_partner`'s rule); the resident cells get the handoff, over the bytes of those cells only.
-        let on_plane = if p.device_value.is_empty() {
-            on_plane
-        } else {
+        if !p.device_value.is_empty() {
             all.retain(|c| !in_device_runs(&p.device_value, c.1));
             cells.retain(|c| !in_device_runs(&p.device_value, c.1));
-            let mut spans: Spans = cells.iter().filter_map(|&(l, y)| p.cell_span(l, y)).flat_map(|(ca, cz)| {
-                on_plane.iter().filter_map(move |&(a, z)| {
-                    let (a, z) = (a.max(ca), z.min(cz));
-                    (a < z).then_some((a, z))
-                })
-            }).collect();
-            spans.sort_unstable();
-            let mut merged: Spans = Vec::with_capacity(spans.len());
-            for (a, z) in spans {
-                match merged.last_mut() {
-                    Some(last) if last.1 >= a => last.1 = last.1.max(z),
-                    _ => merged.push((a, z)),
-                }
-            }
-            merged
-        };
-        if cells.is_empty() || cells != all || !partner_takes_bytes(p, &cells, caps) {
-            return false;
+        }
+        let plane_cells = cells.len();
+        cells.retain(|c| !blocked.contains(&c.1));
+        if cells.is_empty() || !partner_takes_bytes(p, &cells, caps) {
+            return None;
         }
         if matches!(transfer_between(&family_of(w), &family_of(p), caps), Transfer::Refuse(_)) {
-            return false;
+            return None;
         }
+        let on_plane = if p.device_value.is_empty() && cells.len() == plane_cells { on_plane } else { spans_of_cells(p, &cells, &on_plane) };
+        let rest: BTreeSet<(u32, u32)> = all.difference(&cells).copied().collect();
         self.alias_owe(canon, b, &on_plane, cells);
-        true
+        Some(rest)
     }
+}
+
+/// The layers of the depth partner `p` whose HTILE words `spans` meet (None: `p` has no HTILE).
+fn htile_layers_met(p: &Entry, spans: &[(u64, u64)]) -> Option<BTreeSet<u32>> {
+    let proof = p.depth_layout?;
+    let mut layers = BTreeSet::new();
+    for &(a, z) in spans {
+        if let Some((first, end)) = proof.metadata_layers_meeting(GuestRange { base: a, len: z.saturating_sub(a) }) {
+            layers.extend(first..end);
+        }
+    }
+    Some(layers)
+}
+
+/// The layers of the depth partner `p` whose stencil plane `spans` meet.
+fn stencil_layers_met(p: &Entry, spans: &[(u64, u64)]) -> BTreeSet<u32> {
+    let mut layers = BTreeSet::new();
+    if let Some(s) = p.depth_layout.and_then(|d| d.stencil) {
+        for &(a, z) in spans {
+            if let Some((first, end)) = s.layers_meeting(GuestRange { base: a, len: z.saturating_sub(a) }) {
+                layers.extend(first..end);
+            }
+        }
+    }
+    layers
+}
+
+/// The bytes of `on_plane` that lie in the cells `cells` of `p` (merged, sorted).
+fn spans_of_cells(p: &Entry, cells: &BTreeSet<(u32, u32)>, on_plane: &[(u64, u64)]) -> Spans {
+    let mut spans: Spans = cells.iter().filter_map(|&(l, y)| p.cell_span(l, y)).flat_map(|(ca, cz)| {
+        on_plane.iter().filter_map(move |&(a, z)| {
+            let (a, z) = (a.max(ca), z.min(cz));
+            (a < z).then_some((a, z))
+        })
+    }).collect();
+    spans.sort_unstable();
+    let mut merged: Spans = Vec::with_capacity(spans.len());
+    for (a, z) in spans {
+        match merged.last_mut() {
+            Some(last) if last.1 >= a => last.1 = last.1.max(z),
+            _ => merged.push((a, z)),
+        }
+    }
+    merged
 }

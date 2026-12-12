@@ -8,6 +8,7 @@ mod depthslice4;
 pub(super) mod depthslice7;
 mod depthslice8;
 mod fixm5depth;
+mod fixm5cube;
 mod tsharp;
 mod target_spec;
 pub(super) mod planes;

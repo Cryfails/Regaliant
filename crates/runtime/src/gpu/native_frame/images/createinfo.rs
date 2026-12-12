@@ -354,7 +354,7 @@ pub(super) const FORWARD_MSAA_ROW: rdna::seal::RowKey<'static> = rdna::seal::Row
 };
 
 #[inline(always)]
-pub(super) fn create_msaa_spec(diag: &impl ImageDiagnostics, req: &Request, shape: &msaaimg::Shape) -> CreateSpec {
+pub(in crate::gpu::native_frame::images) fn create_msaa_spec(diag: &impl ImageDiagnostics, req: &Request, shape: &msaaimg::Shape) -> CreateSpec {
     w::with_image_evaluation(diag, FORWARD_MSAA_ROW, FORWARD_MSAA_ROW.prerequisite,
         |evaluation| take_msaa_spec(evaluation, req, shape.usage, shape.flags, shape.offer.flag),
         || decide_msaa(req, shape.usage, shape.flags, shape.offer.flag))

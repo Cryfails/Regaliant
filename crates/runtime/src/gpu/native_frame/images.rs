@@ -422,6 +422,18 @@ pub mod name {
     /// A sampled depth view names more layers than the device's `maxImageArrayLayers` (VkPhysicalDeviceLimits, read from the
     /// device's report): the depth image cannot grow to them.
     pub const DEPTH_LAYERS_OVER_DEVICE_LIMIT: &str = "depth_layers_over_device_limit";
+    /// A CUBE or CUBE_ARRAY view of a held depth image whose shape cannot be a cube (VkImageCreateInfo valid usage for
+    /// `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`: "extent.width and extent.height must be equal, arrayLayers must be greater than
+    /// or equal to 6"; VkImageViewCreateInfo: a cube array view's layerCount is a multiple of 6): a non-square image or a
+    /// view whose layers are not whole cubes.
+    pub const TEXTURE_DEPTH_CUBE_SHAPE: &str = "texture_depth_cube_shape";
+    /// A CUBE or CUBE_ARRAY view of a multisampled depth image: VUID-VkImageCreateInfo-samples-02257 gives a multisampled image
+    /// no `CUBE_COMPATIBLE`, so no cube view of it exists.
+    pub const TEXTURE_DEPTH_CUBE_MSAA: &str = "texture_depth_cube_multisampled";
+    /// A fill line, not a refusal: a square depth image of six layers or more made without `CUBE_COMPATIBLE` because the device
+    /// does not offer the format and usage with it (`vkGetPhysicalDeviceImageFormatProperties`). A cube view of it later is
+    /// refused `image_cube_compatible_unsupported`.
+    pub const DEPTH_CUBE_NOT_OFFERED: &str = "depth_cube_not_offered";
     /// A compressed view (T# COMPRESSION_EN) of a depth plane names metadata (META_DATA_ADDRESS, META_PIPE_ALIGNED) other than
     /// the HTILE the depth target bound: another allocation.
     pub const TEXTURE_DEPTH_METADATA_BASE: &str = "texture_depth_metadata_base_differs";
@@ -1442,7 +1454,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if plane_of_held {
             let proof = if write {
                 e.check_texture_plane(DsPlane::Depth, &s, true).and_then(|()| self.check_htile_store(t.base, e))
-            } else if matches!(s.dim, Dim::Cube | Dim::CubeArray) {
+            } else if matches!(s.dim, Dim::Cube | Dim::CubeArray) && e.made != Made::Depth {
                 Err(name::SURFACE_ALIAS)
             } else {
                 self.check_sampled_depth(e, &s)

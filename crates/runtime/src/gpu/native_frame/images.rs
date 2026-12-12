@@ -118,6 +118,7 @@ use super::dccextent;
 use super::{bindless, compute, detile, file_host, gpudetile, imagelife, issue, memstat, savefmt, targets};
 
 use depth_layout::{DepthContents, DepthLayout, DsPlane};
+use depth_formats::DepthConv;
 use alias::{in_device_runs, AliasHoles, CreatedHoles, Extent, Reach};
 use cover::Cover;
 use createinfo::*;
@@ -2608,7 +2609,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                         return Err("probe_held_image_depth_plane_unproved");
                     }
                     self.check_sampled_depth(entry, spec)?;
-                    if entry.depth_layout.is_some_and(|layout| arena.gpu_written(layout.depth.range())) {
+                    if entry.depth_layout.is_some_and(|layout| layout.depth.is_some_and(|z| arena.gpu_written(z.range()))) {
                         return Err(name::IMAGE_PLANE_BUFFER_WRITE);
                     }
                 } else {

@@ -35,3 +35,4 @@ T	wifdraw	images/target_spec.rs::observe_target_bind	draw.target.unattempted_dev
 # Retired branches of live rows (covdbz3): by a branch proof, not a row retirement (the row's other branches stay witnessed).
 # wifdraw draw.depth.bind_format.unmapped_depth: branch proof covdbz3_depth_only_unmapped_unreachable (images/depth_format_proof.rs), retired_by covdbz3: Z_24 alone now maps (X8_D24_UNORM_PACK32); (Z_INVALID, no stencil) is unbound and never asked.
 # wifdraw draw.depth.form.format_unmapped (both scenarios): branch proof covdbz3_depth_form_unmapped_unreachable (images/depth_format_proof.rs), retired_by covdbz3: every bound pair maps now.
+# wifdraw draw.depth.bind_format.unmapped_combined: branch proof covdbz4_stencil_only_unmapped_combined_unreachable (images/depth_format_proof.rs), retired_by covdbz4: the stencil alone (DB_Z_INFO.FORMAT 0 with stencil) now maps as S8_UINT; every bound pair maps.

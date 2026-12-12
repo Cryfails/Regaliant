@@ -59,9 +59,9 @@ fn depthslice7_sample_sources() {
                 let regs = target_regs(code, z, stencil, 24);
                 let result = depth_target_spec(&regs);
                 if !matches!((z, stencil), (1, false) | (3, _)) {
-                    // Every other pair with a depth format maps (covdbz2, covdbz3); the stencil-only and the unbound pair are named.
-                    if z == 0 {
-                        assert_eq!(result.err(), Some(if stencil { name::TARGET_ZS_FORMAT } else { name::TARGET_UNBOUND }));
+                    // Every other pair with a depth format maps (covdbz2, covdbz3, the stencil alone covdbz4); the unbound pair is named.
+                    if z == 0 && !stencil {
+                        assert_eq!(result.err(), Some(name::TARGET_UNBOUND));
                     } else {
                         assert!(result.is_ok(), "z {z} stencil {stencil}");
                     }

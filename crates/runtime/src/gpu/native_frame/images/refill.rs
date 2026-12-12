@@ -711,6 +711,11 @@ impl RefillAsk for ObservedAsk<'_> {
     }
 }
 
+/// The refusal of a refill of an image the device holds in another format than the guest's depth (`DepthLayout::conv`): the packing refusal.
+fn held_refusal(e: &Entry) -> Option<&'static str> {
+    e.depth_layout.is_some_and(|d| d.conv != DepthConv::Exact).then_some(IMAGE_REFILL_DEPTH_PACKING)
+}
+
 /// The refusal for refilling a cell of an image of `format`, whose layout's element is `1 << elem_log2` bytes, on a device that
 /// offers `caps`: Vulkan, "Copying Data Between Buffers and Images": "If any region accesses a depth aspect in dstImage and the
 /// VK_EXT_depth_range_unrestricted extension is not enabled, values copied from srcBuffer outside of the range [0,1] will be written as
@@ -1117,7 +1122,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if after(RULE_STRIDE) && !stride {
                 research(evidence, name::IMAGE_MEMORY_WRITE_NOT_APPLIED, None);
             }
-            if after(RULE_DEPTH_FORMAT) && let Some(name) = take_depth_format(&mut off(), e.format, layout.elem_log2, caps) {
+            if after(RULE_DEPTH_FORMAT) && let Some(name) = take_depth_format(&mut off(), e.format, layout.elem_log2, caps).or_else(|| held_refusal(e)) {
                 research(evidence, name, None);
             }
             if after(RULE_COLOR_FORMAT) && !take_color_format(&mut off(), e.format, layout.elem_log2) {
@@ -1217,6 +1222,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let depth_check = with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_DEPTH_FORMAT_ROW, CELL_DEPTH_FORMAT_ROW.prerequisite,
             |evaluation| take_depth_format(evaluation, e.format, layout.elem_log2, caps),
             || take_depth_format(&mut Evaluation::<SealOff>::off(), e.format, layout.elem_log2, caps));
+        // An image held in a format other than the guest's has no guest bytes to copy in as they are (`depth_held_conversion_unserved`: the
+        // refill names the packing refusal a 24 bit guest has always had).
+        let depth_check = depth_check.or_else(|| held_refusal(e));
         if let Some(n) = depth_check {
             ask.stopped(RULE_DEPTH_FORMAT, StopAt::Plan);
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.depth_range", Err(n));

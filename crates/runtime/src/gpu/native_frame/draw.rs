@@ -1972,7 +1972,7 @@ fn decode_draw_faces<const OBSERVE: bool>(input: FaceInput<'_>, mut shadow: Opti
     use super::drawstate as ds;
     let (regs, tgt, facts, sel, indexed, pair) = input;
     let mode = targets::ctx(regs, 0x28814);
-    if ds::faces_differ(regs, mode, tgt.depth.map(|d| d.format)) {
+    if ds::faces_differ(regs, mode, tgt.depth.and_then(|d| d.bias_format())) {
         let front = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, Some(ds::FRONT_FACES_ONLY), shadow.as_deref_mut())?;
         let back = state_of_faces_inner::<false, OBSERVE>(regs, tgt, facts, sel, indexed, Some(ds::BACK_FACES_ONLY), shadow.as_deref_mut())?;
         if [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|io| io.is_inert()) && ds::faces_commute(&front) {
@@ -2025,7 +2025,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
     // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
-    let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
+    let range_free = t.depth.is_none_or(|d| !d.has_depth || matches!(d.guest, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
     let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
     let viewport = state_viewport::<SEAL>(ctx(regs, 0x28818), console, range_free, negative_one, 0, shadow.as_deref_mut())?;
     let (rects, vport) = targets::scissor_words(regs);
@@ -2100,9 +2100,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     let (bias_on, bias, _, bias_unit) = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.depth_bias", 0, None))
     {
-        ds::admit_depth_bias(&mut evaluation, regs, mode, false, t.depth.map(|d| d.format))
+        ds::admit_depth_bias(&mut evaluation, regs, mode, false, t.depth.and_then(|d| d.bias_format()))
     } else {
-        ds::depth_bias(regs, mode, false, t.depth.map(|d| d.format))
+        ds::depth_bias(regs, mode, false, t.depth.and_then(|d| d.bias_format()))
     }?;
     let raster = RasterFacts {
         cull: match (mode & 1 != 0, mode & 2 != 0) {
@@ -7537,7 +7537,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
                 // The depth bias of the two faces, when Vulkan's one state is the front face's (`drawstate::depth_bias`): not a hole
                 // when the draw was made once for each face (`Recorded::Split`).
-                if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.map(|d| d.format)).is_ok_and(|b| b.2) {
+                if recorded != Recorded::Split && super::drawstate::depth_bias(regs, targets::ctx(regs, 0x28814), false, tgt.depth.and_then(|d| d.bias_format())).is_ok_and(|b| b.2) {
                     notes.push(super::drawstate::refusal::DEPTH_BIAS_FACES);
                 }
                 // The colour write conversion bits against the card's own Vulkan conversion (`targets::conversion_holes`): drawn, with the named hole.

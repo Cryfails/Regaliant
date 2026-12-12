@@ -206,6 +206,11 @@ fn guest_plane(e: &Entry) -> Option<(vk::ImageAspectFlags, u32)> {
     if !e.aspect.contains(vk::ImageAspectFlags::DEPTH) {
         return None;
     }
+    // An image held in another format than the guest's (`DepthLayout::conv`: a 24 bit unorm in a float, a stencil-only surface in a combined
+    // format) is not the guest's bytes: no guest plane (`image_guest_depth_unserved`, the name a 24 bit guest has always had).
+    if e.depth_layout.is_some_and(|d| !d.guest_bytes_are_texels()) {
+        return None;
+    }
     match e.format {
         vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT => Some((vk::ImageAspectFlags::DEPTH, 2)),
         vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => Some((vk::ImageAspectFlags::DEPTH, 4)),
@@ -1147,7 +1152,7 @@ mod tests {
             let t = TargetSpec {
                 base: BASE, format, width: 64, height: 64, layers: 2, slice: 0, slice_count: 2,
                 sw_mode: 24, compressed: htile, stencil, stencil_base: if stencil { BASE + 0x40000 } else { 0 },
-                stencil_sw_mode: if stencil { 24 } else { 0 }, stencil_tiled: htile && stencil, samples: 1,
+                stencil_sw_mode: if stencil { 24 } else { 0 }, stencil_tiled: htile && stencil, samples: 1, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
             };
             let stencil_range = stencil.then(|| stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap());
             let meta = htile.then(|| MetaBind {

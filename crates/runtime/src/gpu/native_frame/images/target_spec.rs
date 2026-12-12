@@ -141,9 +141,24 @@ pub struct TargetSpec {
     pub stencil_sw_mode: u32,
     /// Samples per pixel: 1, or 2, 4 or 8 (CB_COLORn_ATTRIB NUM_SAMPLES and NUM_FRAGMENTS, or DB_Z_INFO NUM_SAMPLES: each the log2 of the count).
     pub samples: u32,
+    /// Depth only (covdbz4): how the guest depth or stencil is held in `format`, which is the Vulkan format the device holds it as
+    /// (`depth_formats::held_with`): `Exact` when `format` is the guest's own format. `Exact` for a colour target.
+    pub conv: DepthConv,
 }
 
 impl TargetSpec {
+    /// Whether the guest surface has a depth plane: false only for a stencil-only guest (DB_Z_INFO.FORMAT 0 with stencil, `S8_UINT`), held as
+    /// `S8_UINT` or as a combined format whose depth aspect is unused. A stencil-only target's `base` is its stencil plane's, `sw_mode` is the
+    /// stencil plane's own.
+    pub fn has_depth(&self) -> bool {
+        self.format != vk::Format::S8_UINT && self.conv != DepthConv::StencilInCombined
+    }
+
+    /// The guest depth format of a depth target (`format` itself unless the device holds it in another).
+    pub fn guest_format(&self) -> vk::Format {
+        depth_formats::guest_of(self.format, self.conv)
+    }
+
     pub(super) fn stencil_fill(&self, fills: &[(u64, u64, u8)], plane: Option<GuestRange>, image_layers: u32) -> Option<u8> {
         if !self.stencil || self.layers != image_layers || self.stencil_base == 0 || self.stencil_base == self.base {
             return None;
@@ -680,9 +695,10 @@ fn depth_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
 ) -> Result<vk::Format, &'static str> {
     match format_table::depth_target_pc(format, stencil) {
         // The formats a target's planes are laid out for: the depth plane is a 2 or 4 byte element (D16, D24 as a 32-bit word, D32) and the
-        // stencil plane is its own memory. S8_UINT alone (DB_Z_INFO.FORMAT 0 with stencil) has no depth plane and stays refused.
+        // stencil plane is its own memory. S8_UINT alone (DB_Z_INFO.FORMAT 0 with stencil, covdbz4) has no depth plane: its one plane is the stencil's
+        // and it maps (`depth_formats::held_with` holds it as S8_UINT or in a combined format).
         Ok(f @ (vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT | vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D24_UNORM_S8_UINT
-            | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => {
+            | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT | vk::Format::S8_UINT)) => {
             rdna::decide!(P, evaluation, "draw.depth.bind_format.mapped", Ok(f))
         }
         _ if stencil => rdna::decide!(P, evaluation, "draw.depth.bind_format.unmapped_combined", Err(name::TARGET_ZS_FORMAT)),
@@ -794,7 +810,7 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
         .filter(|o| o.0 == base)
         .map(|(_, _, view, layers)| (color_view_slices(view).1 + 1).max(layers))
         .max().unwrap_or(1).max(last + 1).max(a3_layers);
-    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags };
+    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags, conv: DepthConv::Exact };
     // The colour plane's base and the slot's planes (colour, CMASK, FMASK, DCC) are proven as the depth target's are (`colorproof.rs`).
     if OBSERVE {
         colorproof::observe_overlaps(regs, slot, checks, base, compressed, Some(&spec))?;
@@ -826,8 +842,19 @@ fn depth_target_spec_checked<const OBSERVE: bool>(regs: &Regs, checks: &mut Targ
     let base = if zinfo & 3 != 0 { ((ctx_reg(regs, 0x28048) as u64) << 8) | ((ctx_reg(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
     let size = ctx_reg(regs, 0x2801C);
     let slices = depth_target_view_checked(ctx_reg(regs, 0x28008), zinfo, checks)?;
-    let sw_mode = (zinfo >> 4) & 0x1F;
     let stencil_sw_mode = (sinfo >> 4) & 0x1F;
+    // A stencil-only guest has no depth plane: its one plane is the stencil's and the surface's swizzle mode is the stencil's (the DB_Z_INFO
+    // swizzle field of an unbound depth plane names no surface; addrlib `HwlComputeHtileInfo` takes the ds surface's own swizzle).
+    let sw_mode = if zfmt != 0 { (zinfo >> 4) & 0x1F } else { stencil_sw_mode };
+    // The format the device holds the guest as (`depth_formats::held`): the guest's own where it offers it. A guest no device format holds keeps
+    // the guest format, and the bind stops by name (`depth_format_unoffered`, `materialize_target`).
+    let (format, conv) = match format {
+        Some(guest) => {
+            let held = depth_formats::held(guest).unwrap_or(depth_formats::Held { format: guest, conv: DepthConv::Exact });
+            (Some(held.format), held.conv)
+        }
+        None => (None, DepthConv::Exact),
+    };
     if OBSERVE {
         depthproof::observe_bases(checks, (zfmt != 0).then_some((base, sw_mode)), stencil.then_some((stencil_base, stencil_sw_mode)))?;
     }
@@ -860,6 +887,7 @@ fn depth_target_spec_checked<const OBSERVE: bool>(regs: &Regs, checks: &mut Targ
         stencil_sw_mode: if stencil { stencil_sw_mode } else { 0 },
         // DB_Z_INFO NUM_SAMPLES (bits 3:2, Mesa gfx103.json `DB_Z_INFO`): the log2 of the sample count.
         samples: 1 << ((zinfo >> 2) & 3),
+        conv,
     };
     // Rows L1-im1-0299, 0314 and 0327: every bound plane has a base (non-zero, on its swizzle block), and the planes and the HTILE are
     // disjoint memory (`depthproof.rs`).
@@ -937,7 +965,7 @@ impl MetaBind {
         let size = self.size.ok()?;
         let (metaclear::Found::Whole(fill), slices) = super::planes::find_fill(pending, self.base, size, target.layers, target.slice, target.slice_count) else { return None };
         let MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } = self.kind else { return None };
-        let value = metaclear::htile_clear(fill.word, depth_bits, stencil_clear, tile_stencil_disabled, target.format).ok()?;
+        let value = metaclear::htile_clear(fill.word, depth_bits, stencil_clear, tile_stencil_disabled, target.guest_format()).ok()?;
         Some((fill, slices.unwrap_or((0, target.layers)), value))
     }
 
@@ -2482,8 +2510,12 @@ pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
 
 /// The surface description a target's layout is made from (the one `NativeImages::target` uses).
 pub(super) fn target_desc(t: &TargetSpec, depth: bool) -> Result<SurfaceDesc, &'static str> {
+    // A stencil-only guest's one plane is the stencil's: one byte a texel, its own swizzle mode (`stencil_desc`).
+    if depth && !t.has_depth() {
+        return Ok(stencil_desc(t));
+    }
     let bytes = if depth {
-        format_table::target_depth_bytes(t.format)
+        format_table::target_depth_bytes(t.guest_format())
     } else {
         format_table::color(t.format).filter(|c| !c.compressed()).map(|c| c.block.bytes)
     };
@@ -2673,7 +2705,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let end = first.saturating_add(t.slice_count).min(e.layers);
         // The planes the target binds are its format's aspects (DB_Z_INFO.FORMAT and DB_STENCIL_INFO.FORMAT make
         // `t.format`, `depth_target_spec`); a colour target binds the held image's one colour aspect.
-        let bound = super::vkformat::image_aspects(t.format);
+        // (A guest the device holds in another format binds the guest's planes: a stencil-only one has no depth plane though its held
+        // combined format has a depth aspect.)
+        let bound = if t.stencil || t.has_depth() && t.conv != DepthConv::Exact { super::vkformat::image_aspects(t.guest_format()) } else { super::vkformat::image_aspects(t.format) };
         let mut planes: Vec<(&'static str, vk::ImageAspectFlags)> = Vec::with_capacity(2);
         if bound.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
             if bound.contains(vk::ImageAspectFlags::DEPTH) {
@@ -2796,7 +2830,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let depth = made == Made::Depth;
         // The depth format the device is asked to hold (covdbz2): an optional one it does not offer is a named stop before any image is touched.
         if depth {
-            depth_formats::held(t.format)?;
+            depth_formats::held(t.guest_format())?;
         }
         let mut depth_layout = depth.then(|| target_depth_layout::<false>(&t, meta.as_ref(), Ok(stencil), None)).transpose()?;
         if let Some(asked) = depth_layout {
@@ -2997,7 +3031,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return rdna::decide!(P, evaluation, "draw.target.initial_contents.import_refused", Err(why));
         }
         // The stencil plane of a depth image is the image's stencil aspect: the T# at its base reads through it.
-        if depth && t.stencil {
+        // (A stencil-only target's stencil plane is the surface itself: its base is the image's base, nothing to alias.)
+        if depth && t.stencil && t.has_depth() {
             self.depth_bindings.stencil_of.insert(t.stencil_base, t.base);
         }
         let clear = meta.filter(|_| !self.refills.meta.is_empty()).and_then(|m| {

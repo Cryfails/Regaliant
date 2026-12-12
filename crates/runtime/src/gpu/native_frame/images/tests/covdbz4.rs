@@ -1,0 +1,235 @@
+// covdbz4: the fourth pass of the depth and stencil surface coverage: a stencil-only guest (S8_UINT), a guest depth held in another format
+// (a 24-bit or 16-bit unorm in D32_SFLOAT), the fault values of a partially resident plane, and the shading rates. Sources: Vulkan Formats
+// (mandatory format support, depth and stencil formats), Copies Table 1 (depth/stencil aspect copy), Fundamentals (fixed-point conversions),
+// Mesa `gfx103.json` and `ac_descriptors.c` (the fields).
+use super::*;
+use super::covdbz::db;
+use super::depthslice4::attachment;
+use depth_formats::{convert, f32_to_unorm, held_with, unorm_to_f32, DepthConv, DepthOffer, Held, Way, DEPTH_FORMAT_UNOFFERED};
+use vk::Format as F;
+
+/// Rows COVDBZ-0002: the format a guest depth is held as under made-up device reports: every guest of the 2 bit field (with and without
+/// stencil, 7 guests) under every format offered, none offered, and each format missing. The expected table is written out here, not derived.
+#[test]
+fn covdbz4_held_every_guest_with_made_up_offers() {
+    let guests = [F::D16_UNORM, F::D16_UNORM_S8_UINT, F::X8_D24_UNORM_PACK32, F::D24_UNORM_S8_UINT, F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT, F::S8_UINT];
+    let missing = |f: fn(&mut DepthOffer)| { let mut o = DepthOffer::ALL; f(&mut o); o };
+    let offers = [
+        ("all", DepthOffer::ALL),
+        ("none", DepthOffer::NONE),
+        ("no d16s8", missing(|o| o.d16_s8 = false)),
+        ("no x8d24", missing(|o| o.x8_d24 = false)),
+        ("no d24s8", missing(|o| o.d24_s8 = false)),
+        ("no s8", missing(|o| o.s8 = false)),
+        ("no d32", missing(|o| o.d32 = false)),
+        ("no d32s8", missing(|o| o.d32_s8 = false)),
+        ("only d24s8", DepthOffer { d24_s8: true, ..DepthOffer::NONE }),
+        ("only d16s8", DepthOffer { d16_s8: true, ..DepthOffer::NONE }),
+        ("only d32s8", DepthOffer { d32_s8: true, ..DepthOffer::NONE }),
+        ("only d32", DepthOffer { d32: true, ..DepthOffer::NONE }),
+        ("no d16s8 and no d32s8", DepthOffer { d16_s8: false, d32_s8: false, ..DepthOffer::ALL }),
+    ];
+    let exact = |f| Ok(Held { format: f, conv: DepthConv::Exact });
+    let conv = |f, c| Ok(Held { format: f, conv: c });
+    let mut cases = 0;
+    for (label, o) in offers {
+        for g in guests {
+            let want = match g {
+                // The formats the engine always made are the guest format whatever the report says (the creation's own feature check decides).
+                F::D16_UNORM | F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => exact(g),
+                F::D16_UNORM_S8_UINT if o.d16_s8 => exact(g),
+                F::D16_UNORM_S8_UINT if o.d32_s8 => conv(F::D32_SFLOAT_S8_UINT, DepthConv::Unorm16InF32),
+                F::X8_D24_UNORM_PACK32 if o.x8_d24 => exact(g),
+                F::X8_D24_UNORM_PACK32 if o.d32 => conv(F::D32_SFLOAT, DepthConv::Unorm24InF32),
+                F::D24_UNORM_S8_UINT if o.d24_s8 => exact(g),
+                F::D24_UNORM_S8_UINT if o.d32_s8 => conv(F::D32_SFLOAT_S8_UINT, DepthConv::Unorm24InF32),
+                F::S8_UINT if o.s8 => exact(g),
+                F::S8_UINT if o.d16_s8 => conv(F::D16_UNORM_S8_UINT, DepthConv::StencilInCombined),
+                F::S8_UINT if o.d24_s8 => conv(F::D24_UNORM_S8_UINT, DepthConv::StencilInCombined),
+                F::S8_UINT if o.d32_s8 => conv(F::D32_SFLOAT_S8_UINT, DepthConv::StencilInCombined),
+                _ => Err(DEPTH_FORMAT_UNOFFERED),
+            };
+            assert_eq!(held_with(g, &o), want, "{label}: {g:?}");
+            // Whatever the device holds the guest as, the held format has the aspects the guest's planes need (a stencil needs a stencil aspect).
+            if let Ok(h) = held_with(g, &o) {
+                let need = format_table::aspects(g).unwrap();
+                assert!(format_table::aspects(h.format).unwrap().contains(need) || g == F::S8_UINT && format_table::aspects(h.format).unwrap().contains(vk::ImageAspectFlags::STENCIL), "{label}: {g:?}");
+                assert_eq!(depth_formats::guest_of(h.format, h.conv), g, "{label}: {g:?}");
+            }
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 13 * 7);
+    // The named fallbacks and prices.
+    assert_eq!(DepthConv::Unorm24InF32.unorm_bits(), Some(24));
+    assert_eq!(DepthConv::Unorm16InF32.unorm_bits(), Some(16));
+    assert_eq!(DepthConv::Exact.unorm_bits(), None);
+    assert_eq!(DepthConv::StencilInCombined.unorm_bits(), None);
+    // A made-up process device report reaches the target decode: Z_24 on a device without X8_D24 is held as D32_SFLOAT.
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let regs = db(2, false, false);
+    let none = depth_formats::with_made_up_offer(DepthOffer::NONE, || depth_target_spec(&regs).unwrap());
+    assert_eq!((none.format, none.conv), (F::X8_D24_UNORM_PACK32, DepthConv::Exact), "no holder: the guest format stays and the bind stops by name");
+    let wider = depth_formats::with_made_up_offer(DepthOffer { d32: true, ..DepthOffer::NONE }, || depth_target_spec(&regs).unwrap());
+    assert_eq!((wider.format, wider.conv, wider.guest_format()), (F::D32_SFLOAT, DepthConv::Unorm24InF32, F::X8_D24_UNORM_PACK32));
+    assert_eq!(target_desc(&wider, true).unwrap(), target_desc(&none, true).unwrap(), "the guest's layout is the guest element's, whatever the held format is");
+    let offered = depth_formats::with_made_up_offer(DepthOffer::ALL, || depth_target_spec(&regs).unwrap());
+    assert_eq!((offered.format, offered.conv), (F::X8_D24_UNORM_PACK32, DepthConv::Exact));
+    // D16 with stencil on a device that offers D32S8 only holds the 16-bit guest in it: the layout still has 2 byte elements.
+    let regs = db(1, true, false);
+    let d16 = depth_formats::with_made_up_offer(DepthOffer { d32_s8: true, ..DepthOffer::NONE }, || depth_target_spec(&regs).unwrap());
+    assert_eq!((d16.format, d16.conv), (F::D32_SFLOAT_S8_UINT, DepthConv::Unorm16InF32));
+    let layout_of = |offer| depth_formats::with_made_up_offer(offer, || target_desc(&depth_target_spec(&regs).unwrap(), true).unwrap());
+    assert_eq!(layout_of(DepthOffer { d32_s8: true, ..DepthOffer::NONE }), layout_of(DepthOffer::ALL), "the guest's layout does not depend on the held format");
+    assert_eq!(format_table::target_depth_bytes(d16.guest_format()), Some(2));
+    assert_eq!(format_table::target_depth_bytes(d16.format), Some(4));
+}
+
+fn attachment_with(regs: &Regs, offer: DepthOffer) -> Result<(TargetSpec, DepthLayout), &'static str> {
+    depth_formats::with_made_up_offer(offer, || attachment(regs))
+}
+
+/// Vulkan, Fundamentals, fixed-point conversion: a 24-bit unorm c is the float c / (2^24 - 1); the float returns to c. Every value, and the
+/// float is the correctly rounded one (the f64 quotient rounded once to f32).
+#[test]
+fn covdbz4_unorm24_in_f32_round_trip_every_value() {
+    let n = (1u32 << 24) - 1;
+    let mut prev = -1.0f32;
+    for c in 0..=n {
+        let f = unorm_to_f32(c, 24);
+        assert_eq!(f, (f64::from(c) / f64::from(n)) as f32, "c {c}");
+        assert_eq!(f32_to_unorm(f, 24), c, "c {c}");
+        assert!(f > prev, "monotonic at {c}");
+        prev = f;
+    }
+    assert_eq!(unorm_to_f32(0, 24), 0.0);
+    assert_eq!(unorm_to_f32(n, 24), 1.0);
+}
+
+#[test]
+fn covdbz4_unorm16_in_f32_round_trip_every_value() {
+    let n = (1u32 << 16) - 1;
+    for c in 0..=n {
+        let f = unorm_to_f32(c, 16);
+        assert_eq!(f, (f64::from(c) / f64::from(n)) as f32, "c {c}");
+        assert_eq!(f32_to_unorm(f, 16), c, "c {c}");
+    }
+}
+
+/// The float to unorm direction at its edges: below 0, NaN, above 1, the denormals, exact halves (rounded up), the largest float below 1.
+#[test]
+fn covdbz4_f32_to_unorm_edges() {
+    for bits in [16u32, 24] {
+        let n = (1u32 << bits) - 1;
+        for f in [0.0f32, -0.0, -1.0, f32::NEG_INFINITY, f32::NAN, f32::from_bits(1), f32::MIN_POSITIVE / 2.0, 1e-30] {
+            assert_eq!(f32_to_unorm(f, bits), 0, "{f} {bits}");
+        }
+        for f in [1.0f32, 1.5, 100.0, f32::INFINITY, f32::MAX] {
+            assert_eq!(f32_to_unorm(f, bits), n, "{f} {bits}");
+        }
+        // The largest float below 1 is 1 - 2^-24: times n it is within half a unit of n - 1 (24 bits) or of n (16 bits).
+        let below = f64::from(f32::from_bits(1.0f32.to_bits() - 1)) * f64::from(n);
+        assert_eq!(f32_to_unorm(f32::from_bits(1.0f32.to_bits() - 1), bits), below.round() as u32, "bits {bits}");
+        // Just above the midpoint of c and c + 1 rounds up, just below it down (the exact midpoint is not a float).
+        for c in [0u32, 1, 2, 7, 100, 1000] {
+            assert_eq!(f32_to_unorm(((f64::from(c) + 0.5001) / f64::from(n)) as f32, bits), c + 1, "c {c} bits {bits}: above the midpoint rounds up");
+            assert_eq!(f32_to_unorm(((f64::from(c) + 0.4999) / f64::from(n)) as f32, bits), c, "c {c} bits {bits}");
+        }
+        // The exact midpoint of two floats' worth: 0.5 * n is a half only for odd n times 2^-1, so the tie rule is shown on integers:
+        // 2^-24 of 2^23 + ... is covered by the exhaustive round trips; here the boundary values of the table.
+        assert_eq!(f32_to_unorm(0.5, bits), (n + 1) / 2, "0.5 * n = {} rounds up", f64::from(n) / 2.0);
+    }
+}
+
+/// The guest transfer conversion of whole buffers: 24-bit guests are 4 byte words in the guest (the top byte 0 on the way back: Vulkan
+/// Formats names those 8 bits unused), 16-bit guests 2 byte words; an `Exact` or stencil-in-combined image is not touched.
+#[test]
+fn covdbz4_convert_bytes_both_ways() {
+    let words: Vec<u32> = vec![0, 1, 0x00_80_00_00, 0x00FF_FFFF, 0x12_34_56, 0x00_00_FF_FF];
+    let guest24: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let held = convert(DepthConv::Unorm24InF32, Way::ToHeld, &guest24);
+    assert_eq!(held.len(), guest24.len());
+    for (i, w) in words.iter().enumerate() {
+        assert_eq!(f32::from_le_bytes(held[i * 4..i * 4 + 4].try_into().unwrap()), unorm_to_f32(*w, 24));
+    }
+    assert_eq!(convert(DepthConv::Unorm24InF32, Way::ToGuest, &held), guest24);
+    // A guest word with garbage in the top byte is held as its 24 bits and comes back with the byte 0.
+    let dirty: Vec<u8> = 0xAB12_3456u32.to_le_bytes().to_vec();
+    assert_eq!(convert(DepthConv::Unorm24InF32, Way::ToGuest, &convert(DepthConv::Unorm24InF32, Way::ToHeld, &dirty)), 0x0012_3456u32.to_le_bytes().to_vec());
+    let guest16: Vec<u8> = [0u16, 1, 0x8000, 0xFFFF, 0x1234].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let held16 = convert(DepthConv::Unorm16InF32, Way::ToHeld, &guest16);
+    assert_eq!(held16.len(), guest16.len() * 2);
+    assert_eq!(convert(DepthConv::Unorm16InF32, Way::ToGuest, &held16), guest16);
+    for conv in [DepthConv::Exact, DepthConv::StencilInCombined] {
+        for way in [Way::ToHeld, Way::ToGuest] {
+            assert_eq!(convert(conv, way, &guest24), guest24, "{conv:?} {way:?}");
+        }
+    }
+}
+
+/// Rows COVDBZ-0002, stencil alone: DB_Z_INFO.FORMAT 0 with DB_STENCIL_INFO.FORMAT 1 is a target with no depth plane. Held as S8_UINT where the
+/// device offers it, else in the first combined format it offers with its depth aspect unused; the layout has the stencil plane only, with its own
+/// extent, and the HTILE hangs on it; no depth extent is asked.
+#[test]
+fn covdbz4_stencil_only_binds_stencil_alone() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let all = [
+        ("s8", DepthOffer::ALL, F::S8_UINT, DepthConv::Exact),
+        ("d16s8", DepthOffer { s8: false, ..DepthOffer::ALL }, F::D16_UNORM_S8_UINT, DepthConv::StencilInCombined),
+        ("d24s8", DepthOffer { s8: false, d16_s8: false, ..DepthOffer::ALL }, F::D24_UNORM_S8_UINT, DepthConv::StencilInCombined),
+        ("d32s8", DepthOffer { d32_s8: true, ..DepthOffer::NONE }, F::D32_SFLOAT_S8_UINT, DepthConv::StencilInCombined),
+    ];
+    for htile in [false, true] {
+        for stencil_plain in [false, true] {
+            // (HTILE over a plain stencil and no depth plane covers no plane: not a surface a game makes.)
+            if htile && stencil_plain {
+                continue;
+            }
+            let mut regs = db(0, true, htile);
+            set(&mut regs, 0x28044, 1 | (24 << 4) | (u32::from(stencil_plain) << 29));
+            for (label, offer, held, conv) in all {
+                let (t, layout) = attachment_with(&regs, offer).unwrap_or_else(|e| panic!("{label} htile {htile}: {e}"));
+                assert_eq!((t.format, t.conv, t.has_depth(), t.stencil, t.guest_format()), (held, conv, false, true, F::S8_UINT), "{label}");
+                // The surface's plane is the stencil's: its base and its own swizzle mode.
+                assert_eq!((t.base, t.stencil_base, t.sw_mode, t.stencil_sw_mode), (super::covdbz::STENCIL_BASE_OF_DB, super::covdbz::STENCIL_BASE_OF_DB, 24, 24), "{label}");
+                assert!(layout.depth.is_none() && layout.stencil.is_some(), "{label}: no depth plane");
+                let s = layout.stencil.unwrap();
+                assert_eq!(s.range().len, stencil_bytes(&t, ctx_reg(&regs, 0x28044), t.stencil_base).unwrap().len, "{label}");
+                assert_eq!(layout.anchor(), s);
+                // The HTILE hangs on the stencil plane when the stencil is tiled.
+                let tiled = htile && !stencil_plain;
+                assert_eq!(t.stencil_tiled, tiled, "{label}");
+                if htile {
+                    assert_eq!(layout.htile_plane().is_some(), tiled, "{label}");
+                    assert_eq!(layout.htile_range().is_some(), tiled, "{label}");
+                }
+                assert!(layout.plane(DsPlane::Depth).is_err() && layout.plane(DsPlane::Stencil).is_ok());
+                // The rebind of a stencil-only layout to itself is the same surface; to a combined layout it is not.
+                assert_eq!(layout.check_rebind(layout), Ok(()));
+                let combined = attachment_with(&db(3, true, htile), DepthOffer::ALL).unwrap().1;
+                assert!(layout.check_rebind(combined).is_err() && combined.check_rebind(layout).is_err(), "{label}");
+            }
+        }
+    }
+    // Without stencil the same registers are not bound at all; and no offer holds a stencil: the bind stops by name before an image exists.
+    assert_eq!(depth_target_spec(&db(0, false, false)), Err(name::TARGET_UNBOUND));
+    let none = depth_formats::with_made_up_offer(DepthOffer::NONE, || depth_target_spec(&db(0, true, false)).unwrap());
+    assert_eq!((none.format, none.conv), (F::S8_UINT, DepthConv::Exact));
+    assert_eq!(depth_formats::with_made_up_offer(DepthOffer::NONE, || depth_formats::held(none.guest_format())), Err(DEPTH_FORMAT_UNOFFERED));
+}
+
+/// Must change nothing: with the offers the games' devices make (every format offered) the three formats the engine always made and the
+/// Z_24 guests decode to the guest format with `Exact`, as before this pass.
+#[test]
+fn covdbz4_exact_holds_change_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for (z, stencil, want) in [
+        (1, false, F::D16_UNORM), (1, true, F::D16_UNORM_S8_UINT), (2, false, F::X8_D24_UNORM_PACK32), (2, true, F::D24_UNORM_S8_UINT),
+        (3, false, F::D32_SFLOAT), (3, true, F::D32_SFLOAT_S8_UINT),
+    ] {
+        for offer in [DepthOffer::ALL, DepthOffer::NONE] {
+            let t = depth_formats::with_made_up_offer(offer, || depth_target_spec(&db(z, stencil, false)).unwrap());
+            assert_eq!((t.format, t.conv, t.has_depth()), (want, DepthConv::Exact, true), "z {z} stencil {stencil} offer {offer:?}");
+        }
+    }
+}

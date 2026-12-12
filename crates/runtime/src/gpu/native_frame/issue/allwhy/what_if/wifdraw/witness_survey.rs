@@ -422,6 +422,7 @@ fn state_leaves(record: Record<'_>) {
         width: color.width,
         height: color.height,
         format: vk::Format::D16_UNORM_S8_UINT,
+        guest: vk::Format::D16_UNORM_S8_UINT,
         has_depth: true,
         has_stencil: true,
         slices: (0, 0),

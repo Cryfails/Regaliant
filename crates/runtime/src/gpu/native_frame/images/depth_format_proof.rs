@@ -7,7 +7,7 @@
 //! Retired the way earlier rows were (the catalogue's `retired.tsv`, owner: "You can retire them but make them known somewhere"):
 //! a branch of a live row closes by a branch proof, and `catalogue/retired.tsv` names it in a comment. Retired by covdbz3.
 
-use super::name;
+use ash::vk;
 use super::target_spec::depth_pair_decision;
 use crate::seal_audit::{BranchProof, valid_branch_proof};
 use rdna::seal::RowKey;
@@ -36,8 +36,6 @@ fn walk() -> Result<u32, String> {
                     }
                 }
                 Some(Ok(_)) => mapped += 1,
-                // With stencil the refusal is the combined one; the depth-only refusal names TARGET_FORMAT.
-                Some(Err(why)) if stencil && why == name::TARGET_ZS_FORMAT => {}
                 Some(Err(why)) => return Err(format!("({format}, {stencil}) reached a format refusal: {why}")),
             }
         }
@@ -53,10 +51,67 @@ fn prove(premises: &str) -> bool {
 fn covdbz3_depth_only_unmapped_unreachable() {
     assert!(!EXCLUSION.is_empty());
     let mapped = walk().unwrap_or_else(|why| panic!("{why}"));
-    // Z_16, Z_24, Z_32 alone and each with stencil.
-    assert_eq!(mapped, 6);
+    // Z_16, Z_24, Z_32 alone and each with stencil, and (covdbz4) the stencil alone as S8_UINT.
+    assert_eq!(mapped, 7);
     assert!(prove(PREMISES));
     assert!(!prove("any pair"));
+}
+
+// ---- draw.depth.bind_format.unmapped_combined (covdbz4: the stencil alone maps as S8_UINT) ----
+
+const COMBINED_PREMISES: &str = "DB_Z_INFO.FORMAT is a 2 bit field and every bound (format, stencil) pair maps (format_table::depth_target_pc), \
+    the stencil alone (FORMAT 0 with stencil) as S8_UINT";
+const COMBINED_EXCLUSION: &str = "the combined-format refusal was the stencil arm of the bind's format predicate, reached by the one pair with stencil the table did not \
+    map: DB_Z_INFO.FORMAT 0 (Z_INVALID) with DB_STENCIL_INFO.FORMAT 1. That pair is S8_UINT now (the target has the stencil plane alone, \
+    `DepthLayout.depth` None; the device holds it as S8_UINT or in a combined format with the depth aspect unused, `stencil_only_in_combined`). \
+    The walk runs all eight pairs through the production bind questions and fails if any pair with stencil is refused. The arm stays in the code \
+    as a guard for a wider field.";
+
+fn combined_prove(premises: &str) -> bool {
+    premises == COMBINED_PREMISES
+        && walk() == Ok(7)
+        && matches!(depth_pair_decision(0, true), Some(Ok(vk::Format::S8_UINT)))
+}
+
+#[test]
+fn covdbz4_stencil_only_unmapped_combined_unreachable() {
+    assert!(!COMBINED_EXCLUSION.is_empty());
+    assert_eq!(walk(), Ok(7));
+    assert!(combined_prove(COMBINED_PREMISES));
+    assert!(!combined_prove("any pair"));
+}
+
+/// The audit's branch proof for `draw.depth.bind_format.unmapped_combined`.
+pub(crate) fn combined_branch_proof() -> BranchProof<'static> {
+    let test_path = crate::seal_audit::branch_proof_test!(covdbz4_stencil_only_unmapped_combined_unreachable);
+    BranchProof {
+        row: ROW,
+        predicate: "draw.depth.bind_format",
+        branch: "draw.depth.bind_format.unmapped_combined",
+        source: "AMD Mesa gfx103.json and AGC register provenance",
+        premises: COMBINED_PREMISES,
+        exclusion: COMBINED_EXCLUSION,
+        test: "covdbz4_stencil_only_unmapped_combined_unreachable",
+        test_path,
+        executable: combined_prove,
+    }
+}
+
+#[test]
+fn covdbz4_combined_branch_proof_is_checked_by_name() {
+    const CROSSWALK: &str = include_str!("../issue/allwhy/catalogue/wifdraw.seal.tsv");
+    let entries = rdna::seal::registry::parse("wifdraw", CROSSWALK).unwrap();
+    let rows: Vec<_> = entries.iter().filter(|entry| entry.row == ROW).collect();
+    let want = rows.iter().copied().find(|entry| entry.binding.branch == "draw.depth.bind_format.unmapped_combined").expect("registered");
+    let proof = combined_branch_proof();
+    assert!(proof.test_path.ends_with("depth_format_proof::covdbz4_stencil_only_unmapped_combined_unreachable"), "{}", proof.test_path);
+    assert!(valid_branch_proof(&proof, &rows, want));
+    let renamed = BranchProof { test: "covdbz4_stencil_only_unmapped_combined_unreachable_x", ..combined_branch_proof() };
+    assert!(!valid_branch_proof(&renamed, &rows, want));
+    let other = rows.iter().copied().find(|entry| entry.binding.branch != want.binding.branch).unwrap();
+    assert!(!valid_branch_proof(&proof, &rows, other), "the proof closes only its own branch");
+    let failing = BranchProof { executable: |_| false, ..combined_branch_proof() };
+    assert!(!valid_branch_proof(&failing, &rows, want));
 }
 
 /// The audit's branch proof for `draw.depth.bind_format.unmapped_depth`.

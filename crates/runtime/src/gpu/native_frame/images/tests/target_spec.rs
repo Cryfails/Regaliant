@@ -31,22 +31,22 @@ fn allwhy_target_decode_keeps_independent_slot_and_plane_errors() {
     // The sibling slot is its own decision: unchanged.
     assert_eq!(observe_target_spec(&regs, Some(1), &mut Evidence::default()), Ok(sibling));
 
-    // DB_Z_INFO selects an unadmitted depth/stencil format (FORMAT 0 with stencil: S8_UINT alone, no depth plane to lay out; Z_16 with stencil is
-    // D16_UNORM_S8_UINT since covdbz2) independently of DB_DEPTH_VIEW's request and the two disabled backing addresses.
+    // Every bound DB_Z_INFO and DB_STENCIL_INFO format pair maps (S8_UINT alone since covdbz4), so the native stop is the first refused field after
+    // the format: DB_DEPTH_VIEW's request; the two disabled backing addresses are research lines after it.
     set(&mut regs, 0x28040, 2 << 16);
     set(&mut regs, 0x28044, 1);
     set(&mut regs, 0x28008, (1 << 26) | 3);
     let mut depth = Evidence::default();
-    assert_eq!(depth_target_spec(&regs), Err(name::TARGET_ZS_FORMAT));
-    assert_eq!(observe_target_spec(&regs, None, &mut depth), Err(name::TARGET_ZS_FORMAT));
-    // The depth decode stops at the format; the view and the base are research lines after it.
-    assert!(depth.contains(name::TARGET_ZS_FORMAT));
-    assert!(!depth.contains(name::TARGET_VIEW));
+    assert_eq!(depth_target_spec(&regs), Err(name::TARGET_VIEW));
+    assert_eq!(observe_target_spec(&regs, None, &mut depth), Err(name::TARGET_VIEW));
+    // The depth decode stops at the view; the base is a research line after it, and the format is no refusal.
+    assert!(depth.contains(name::TARGET_VIEW));
+    assert!(!depth.contains(name::TARGET_ZS_FORMAT));
     assert!(!depth.contains(DEPTH_BASE_UNPROVEN));
     let lines = depth.reason_lines();
-    for later in [name::TARGET_VIEW, DEPTH_BASE_UNPROVEN] {
+    for later in [DEPTH_BASE_UNPROVEN] {
         assert!(lines.iter().any(|l| l.starts_with(&format!("research {later}: depth target: "))
-            && l.ends_with(&format!("after native stop at {}", name::TARGET_ZS_FORMAT))), "{later}: {lines:#?}");
+            && l.ends_with(&format!("after native stop at {}", name::TARGET_VIEW))), "{later}: {lines:#?}");
     }
 }
 
@@ -130,12 +130,12 @@ fn fixm4tgt_target_decode_seals_only_the_native_stop() {
     let mut regs = clean_color();
     set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
     assert_eq!(check(&regs, Some(0)), Err(name::TARGET_MSAA_EQAA));
-    // Depth: the format (S8_UINT alone), then the view and the bases.
+    // Depth: the format (S8_UINT alone maps since covdbz4), then the view and the bases.
     let mut regs = Regs::new();
     set(&mut regs, 0x28040, 2 << 16);
     set(&mut regs, 0x28044, 1);
     set(&mut regs, 0x28008, (1 << 26) | 3);
-    assert_eq!(check(&regs, None), Err(name::TARGET_ZS_FORMAT));
+    assert_eq!(check(&regs, None), Err(name::TARGET_VIEW));
     // Depth: the view (MIPID) first.
     let mut regs = Regs::new();
     set(&mut regs, 0x28040, 3 | (27 << 4));
@@ -161,7 +161,7 @@ fn color_target_from_cb_registers() {
     // The slot's DCC has a base (a DCC with none is `target_base_unproven:dcc`, `colorproof.rs`), laid after the colour plane.
     set(&mut r, 0x28C94 + 0x3C * slot, 0x10ea_7f80_00u64.wrapping_shr(8) as u32);
     let t = color_target_spec(&r, slot).unwrap();
-    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 });
+    assert_eq!(t, TargetSpec { base: 0x10bf900000, format: vk::Format::R16G16B16A16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: true, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact });
     assert_eq!(color_target_spec(&r, 0).unwrap_err(), name::TARGET_UNBOUND);
     assert_eq!(color_target_spec(&r, 8).unwrap_err(), name::TARGET_UNBOUND);
     // A format with no Vulkan format; a mip; an array.
@@ -211,7 +211,7 @@ fn depth_target_with_stencil_needs_the_float_z_format() {
     set(&mut r, 0x2801C, 1919 | (1079 << 16));
     set(&mut r, 0x28044, 1);
     // Z_32_FLOAT (3) with stencil is D32S8; Z_16 (1) with stencil is D16S8 (covdbz2); Z_24 (2) with stencil is D24S8; FORMAT 0 with stencil (S8
-    // alone, no depth plane) is refused.
+    // alone, no depth plane) is S8_UINT (covdbz4).
     set(&mut r, 0x28040, 0x183);
     assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D32_SFLOAT_S8_UINT);
     set(&mut r, 0x28040, 0x181);
@@ -219,7 +219,8 @@ fn depth_target_with_stencil_needs_the_float_z_format() {
     set(&mut r, 0x28040, 0x182);
     assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D24_UNORM_S8_UINT);
     set(&mut r, 0x28040, 0x180);
-    assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_ZS_FORMAT);
+    let alone = depth_target_spec(&r).unwrap();
+    assert_eq!((alone.format, alone.has_depth(), alone.stencil), (vk::Format::S8_UINT, false, true));
     // Without stencil, Z_16 is still D16.
     set(&mut r, 0x28040, 0x181);
     set(&mut r, 0x28044, 0);
@@ -288,7 +289,7 @@ fn the_memory_a_surface_covers_counts_every_array_slice_and_names_what_it_cannot
     // A type that is no surface of either kind: the texture's own refusal.
     assert_eq!(texture_bytes(&with(3, (good()[3] & 0x0fff_ffff) | (8 << 28))), Err(name::TEXTURE_TYPE));
     // A colour target: the base and the layout of its registers' size (3840x2160 RG16F in mode 27 pads to 128x128 blocks).
-    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 };
+    let t = TargetSpec { base: 0x10d0980000, format: vk::Format::R16G16_SFLOAT, width: 3840, height: 2160, layers: 1, slice: 0, slice_count: 1, sw_mode: 27, compressed: false, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
     assert_eq!(target_bytes(&t, false), Ok(GuestRange { base: 0x10d0980000, len: 3840 * 2176 * 4 }));
     // The stencil plane: one byte a texel, its own base and mode.
     let t = TargetSpec { format: vk::Format::D32_SFLOAT_S8_UINT, ..t };

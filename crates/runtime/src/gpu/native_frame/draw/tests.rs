@@ -2794,8 +2794,8 @@ fn depthslice_view_refusals_keep_the_binds_format_precedence() {
     set(&mut color, 0x28C70, info | 1);
     set(&mut color, 0x28C6C, 1 << 26);
     assert_eq!(targets::decode(&color, sel(&color)), Err(TARGET_ENDIAN));
-    // Stencil alone (Z_INVALID with stencil) keeps the format refusal; Z_16 with stencil is D16_UNORM_S8_UINT (covdbz2), so only the view is left.
-    for (zfmt, want) in [(0, TARGET_ZS_FORMAT), (1, TARGET_VIEW)] {
+    // Stencil alone (Z_INVALID with stencil) is S8_UINT (covdbz4) and Z_16 with stencil is D16_UNORM_S8_UINT (covdbz2), so only the view is left.
+    for (zfmt, want) in [(0, TARGET_VIEW), (1, TARGET_VIEW)] {
         let mut ds = regs_with_depth(0x10d0980000, zctl(1) | 1, true);
         set(&mut ds, 0x28040, zfmt);
         set(&mut ds, 0x28008, 1 << 26);

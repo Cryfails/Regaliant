@@ -12,6 +12,7 @@ mod depthslice8;
 mod fixm5depth;
 mod covdbz;
 mod covdbz3;
+mod covdbz4;
 mod tsharp;
 mod target_spec;
 pub(super) mod planes;
@@ -507,6 +508,7 @@ fn title_depth() -> TargetSpec {
         stencil_tiled: false,
         stencil_sw_mode: 24,
         samples: 1,
+        conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact,
     }
 }
 

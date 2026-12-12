@@ -249,7 +249,7 @@ mod tests {
 
     fn depth(has_depth: bool, has_stencil: bool) -> DepthTarget {
         DepthTarget {
-            base: 0x10c7880000, stencil_base: 0, width: 64, height: 64, format: vk::Format::D32_SFLOAT,
+            base: 0x10c7880000, stencil_base: 0, width: 64, height: 64, format: vk::Format::D32_SFLOAT, guest: vk::Format::D32_SFLOAT,
             has_depth, has_stencil, slices: (0, 0), sw_modes: [24, if has_stencil { 24 } else { 0 }], htile: None,
         }
     }

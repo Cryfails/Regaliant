@@ -226,7 +226,11 @@ pub struct DepthTarget {
     pub stencil_base: u64,
     pub width: u32,
     pub height: u32,
+    /// The Vulkan format the device holds the surface as (`images::depth_formats::held`): the guest's own where the device offers it, else a
+    /// wider one that holds its values (covdbz4); the depth bias unit reads this.
     pub format: vk::Format,
+    /// The guest's depth format: what the console's depth buffer is (its range and its unit), whatever `format` the device holds it as.
+    pub guest: vk::Format,
     pub has_depth: bool,
     pub has_stencil: bool,
     /// DB_DEPTH_VIEW SLICE_START and SLICE_MAX, including the high bits. VkImageSubresourceRange:
@@ -236,6 +240,14 @@ pub struct DepthTarget {
     pub sw_modes: [u8; 2],
     /// Guest metadata backing is part of the binding only while TILE_SURFACE_ENABLE is set.
     pub(in crate::gpu::native_frame) htile: Option<super::images::HtileLayout>,
+}
+
+impl DepthTarget {
+    /// The format the depth bias reads: the held format of the depth plane, or None where the surface has no depth plane (a stencil-only
+    /// guest, covdbz4: a draw with no depth attachment has nothing to bias, `drawstate::depth_bias`).
+    pub fn bias_format(&self) -> Option<vk::Format> {
+        self.has_depth.then_some(self.format)
+    }
 }
 
 /// The attachments of one draw. Equal values share a rendering instance (a pass group).
@@ -1254,6 +1266,9 @@ fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
     let Ok(format) = super::images::format_table::depth_target_pc(zfmt, stencil) else {
         return rdna::decide!(P, evaluation, "draw.depth.form.format_unmapped", Err(refusal::DEPTH_FORMAT_UNMAPPED));
     };
+    // The format the device holds the guest as (covdbz4, `depth_formats::held`): the depth bias and the range rules read the held format.
+    let guest = format;
+    let format = super::images::depth_formats::held(format).map_or(format, |held| held.format);
     let has_depth = zfmt != 0;
     let facts = ds_regs(regs, has_depth, stencil).facts();
     if facts.clear_z || facts.clear_s {
@@ -1296,6 +1311,7 @@ fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
             width: (size & 0x3FFF) + 1,
             height: ((size >> 16) & 0x3FFF) + 1,
             format,
+            guest,
             has_depth,
             has_stencil: stencil,
             slices,
@@ -2945,6 +2961,40 @@ mod tests {
         assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.depth.unwrap().format, vk::Format::X8_D24_UNORM_PACK32);
         set(&mut r, 0x28044, 1);
         assert_eq!(decode(&r, ColorSelect::of(&r, 0)).unwrap().0.depth.unwrap().format, vk::Format::D24_UNORM_S8_UINT);
+    }
+
+    /// covdbz4: the stencil alone (DB_Z_INFO.FORMAT 0 with DB_STENCIL_INFO.FORMAT 1) is a depth target with the stencil plane only: the surface's
+    /// base is the stencil plane's, the depth plane is not bound, and the depth bias has no attachment to read (nothing to bias).
+    #[test]
+    fn covdbz4_stencil_only_decodes_without_a_depth_plane() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 0);
+        set(&mut r, 0x28044, 1);
+        set(&mut r, 0x2801C, (511 << 16) | 1023);
+        set(&mut r, 0x2804C, (0x1102790000u64 >> 8) as u32);
+        set(&mut r, 0x28054, (0x1102790000u64 >> 8) as u32);
+        set(&mut r, 0x2806C, (0x1102790000u64 >> 40) as u32);
+        // Stencil test on, stencil write mask set (DB_DEPTH_CONTROL STENCIL_ENABLE bit 0); no depth test.
+        set(&mut r, 0x28800, 1);
+        let (t, facts) = decode(&r, ColorSelect::of(&r, 0)).unwrap();
+        let d = t.depth.unwrap();
+        assert_eq!((d.base, d.stencil_base, d.width, d.height), (0x1102790000, 0x1102790000, 1024, 512));
+        assert_eq!((d.format, d.guest, d.has_depth, d.has_stencil), (vk::Format::S8_UINT, vk::Format::S8_UINT, false, true));
+        assert!(!facts.z_test);
+        assert_eq!(d.bias_format(), None, "no depth plane: nothing to bias");
+        // With the depth plane bound the format is the bias's.
+        let mut both = r.clone();
+        set(&mut both, 0x28040, 3);
+        set(&mut both, 0x28048, (0x1102590000u64 >> 8) as u32);
+        set(&mut both, 0x28050, (0x1102590000u64 >> 8) as u32);
+        set(&mut both, 0x28068, (0x1102590000u64 >> 40) as u32);
+        let d = decode(&both, ColorSelect::of(&both, 0)).unwrap().0.depth.unwrap();
+        assert_eq!((d.bias_format(), d.guest), (Some(vk::Format::D32_SFLOAT_S8_UINT), vk::Format::D32_SFLOAT_S8_UINT));
+        // Under a made-up device report the held format is the one that device offers, the guest format stays the guest's.
+        use super::super::images::depth_formats::{with_made_up_offer, DepthOffer};
+        let d = with_made_up_offer(DepthOffer { d24_s8: true, ..DepthOffer::NONE }, || decode(&r, ColorSelect::of(&r, 0)).unwrap().0.depth.unwrap());
+        assert_eq!((d.format, d.guest, d.has_depth, d.bias_format()), (vk::Format::D24_UNORM_S8_UINT, vk::Format::S8_UINT, false, None));
     }
 
     #[test]

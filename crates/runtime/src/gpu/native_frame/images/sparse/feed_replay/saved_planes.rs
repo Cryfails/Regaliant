@@ -1570,9 +1570,8 @@ mod tests {
                 2 => assert_eq!(db[0].missing, Some(Residual::CommandLayout("saved_db_z24_layout"))),
                 _ => assert!(db[0].end.is_some()),
             }
-            if fmt <= 1 {
-                assert!(images::depth_target_spec(&regs).is_err());
-            }
+            // (FORMAT 0 with stencil is the stencil alone since covdbz4: a target; FORMAT 1 here is refused for another field.)
+            assert_eq!(images::depth_target_spec(&regs).is_err(), fmt == 1, "fmt {fmt}");
         }
 
         let raw = [(BASE >> 8) as u32, (BASE >> 40) as u32 | (56 << 20), (15 >> 2) | (15 << 14),

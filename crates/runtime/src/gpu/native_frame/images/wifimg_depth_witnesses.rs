@@ -23,7 +23,7 @@ fn native_predicates(witness: &mut wi::Witnesses) {
         pipe_aligned: true, kind: MetaKind::Htile {
             depth_bits: 0x3f000000, stencil_clear: 0, tile_stencil_disabled: true,
         } };
-    let meta_plane = depth_layout::DepthLayout::for_target(&target, Some(&meta), None).unwrap().depth;
+    let meta_plane = depth_layout::DepthLayout::for_target(&target, Some(&meta), None).unwrap().dz();
     diag.what_if(|v| {
         for layer in [0, 1, 2, 3, u32::MAX] {
             assert_eq!(plane.layer_range(layer).is_some(), layer < 3);

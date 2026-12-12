@@ -94,6 +94,7 @@ fn depthslice4_target_pair_swizzle_samples_and_extent_table() {
                 (2, true) => Ok(vk::Format::D24_UNORM_S8_UINT),
                 (3, false) => Ok(vk::Format::D32_SFLOAT),
                 (3, true) => Ok(vk::Format::D32_SFLOAT_S8_UINT),
+                (0, true) => Ok(vk::Format::S8_UINT),
                 _ => Err(name::TARGET_ZS_FORMAT),
             };
             assert_eq!(picked, expect);
@@ -124,7 +125,7 @@ fn depthslice4_target_pair_swizzle_samples_and_extent_table() {
     set(&mut r, 0x28008, 0xc0ff_ffff);
     let (t, d) = attachment(&r).unwrap();
     assert_eq!((t.base, t.slice, t.layers), (DEPTH | 1 << 40, 8191, 8192));
-    assert_eq!(d.depth.range().len, 8192 * d.depth.slice_stride());
+    assert_eq!(d.dz().range().len, 8192 * d.dz().slice_stride());
     set(&mut r, 0x28008, 1);
     assert_eq!(attachment(&r), Err(name::TARGET_VIEW));
 }
@@ -151,7 +152,7 @@ fn depthslice4_target_rebind_d16_control_and_depth_only_htile() {
         for stencil_plain in [false, true] {
             let valid = db(3, true, enabled, stencil_plain);
             let (_, d) = attachment(&valid).unwrap();
-            assert_eq!(d.depth.is_plain(), !enabled);
+            assert_eq!(d.dz().is_plain(), !enabled);
             assert_eq!(d.stencil.unwrap().is_plain(), !enabled || stencil_plain);
             let mut bad = valid.clone();
             set(&mut bad, 0x28ABC, 0);
@@ -219,7 +220,7 @@ fn depthslice4_growth_checks_prefix_and_all_destination_ranges() {
         let (t, d) = attachment(&db(3, stencil, htile, false)).unwrap();
         let mut images = store_for(t, d);
         let bigger = images.preflight_growth(t.base, 3, false, &rec).unwrap().unwrap();
-        assert_eq!(bigger.depth.range().len, 3 * d.depth.range().len);
+        assert_eq!(bigger.dz().range().len, 3 * d.dz().range().len);
         assert_eq!(bigger.stencil.map(|s| s.range().len), d.stencil.map(|s| 3 * s.range().len));
         assert_eq!(bigger.htile_range().map(|m| m.len), d.htile_range().map(|m| 3 * m.len));
         assert!(d.check_rebind(bigger).is_ok());
@@ -333,7 +334,7 @@ fn depthslice4_bindless_checks_second_slot_before_consuming_the_first() {
 fn depthslice4_depth_refill_cannot_consume_a_mark_for_an_unproved_view() {
     let (t, d) = attachment(&db(1, false, false, false)).unwrap();
     let mut im = store_for(t, d);
-    let r = d.depth.range();
+    let r = d.dz().range();
     im.refill_mark(r);
     let arena = empty();
     let caps = TransferCaps::default();
@@ -374,7 +375,7 @@ fn depthslice4_saved_depth_selection_fallback_ambiguity_and_restricted_range() {
     let (t, d) = attachment(&db(3, false, false, false)).unwrap();
     let mut p = target_plan(t, d);
     let record = packed(DEPTH, vk::Format::R32_SFLOAT, &0.5f32.to_le_bytes(), 2);
-    let proof = SavedDepthLayout { sw_mode: 24, bytes: 2 * d.depth.range().len, linear_pitch: None, htile: None };
+    let proof = SavedDepthLayout { sw_mode: 24, bytes: 2 * d.dz().range().len, linear_pitch: None, htile: None };
     let exact = SavedPlaneLayouts { depth: Some(proof), ..Default::default() };
     let wrong = SavedPlaneLayouts { depth: Some(SavedDepthLayout { sw_mode: 27, ..proof }), ..Default::default() };
     let mut a = Packed { records: vec![(record.clone(), wrong), (record.clone(), exact)], rewrites: Vec::new() };
@@ -402,9 +403,9 @@ fn depthslice4_saved_depth_selection_fallback_ambiguity_and_restricted_range() {
     p.layers = 2;
     p.skip_layers = 1;
     a.records = vec![(record, exact)];
-    a.rewrites.push(d.depth.range());
+    a.rewrites.push(d.dz().range());
     assert!(pick(&a, &p, DsPlane::Depth, &range, None).unwrap().is_some());
-    a.rewrites.push(GuestRange { base: DEPTH + d.depth.range().len, len: 1 });
+    a.rewrites.push(GuestRange { base: DEPTH + d.dz().range().len, len: 1 });
     assert_eq!(pick(&a, &p, DsPlane::Depth, &range, None), Ok(None));
 }
 
@@ -565,7 +566,7 @@ fn depthslice4_plane_handoff_matches_the_written_layout_and_the_destination() {
     im.refills.transfer_caps = Some(TransferCaps::default());
     im.surf_insert(DEPTH, source);
     assert_eq!(im.preflight_imports(&t, d), Ok(()));
-    im.active.surfaces.get_mut(&DEPTH).unwrap().slice = Some(d.depth.slice_stride() / 2);
+    im.active.surfaces.get_mut(&DEPTH).unwrap().slice = Some(d.dz().slice_stride() / 2);
     assert_eq!(im.preflight_imports(&t, d), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
     im.active.surfaces.clear();
 }
@@ -620,7 +621,7 @@ fn depthfix_plain_htile_view_requires_the_latest_texels_of_each_requested_layer(
             let storage = images.survey_texture(&whole, true, uses);
             let wrong_meta = images.survey_texture(&wrong_meta, false, uses);
 
-            let range = proof.depth.htile_layers((0, 1)).unwrap();
+            let range = proof.dz().htile_layers((0, 1)).unwrap();
             images.skipped_wrote(range, false, &[]);
             let skipped_full = images.survey_texture(&whole, false, uses);
             let skipped_outside_view = images.survey_texture(&last, false, uses);
@@ -767,7 +768,7 @@ fn depthslice6_saved_depth_accepts_supported_consumer_swizzles_and_leaves_explic
             };
             let p = target_plan(t, layout);
             let proof = SavedDepthLayout {
-                sw_mode: mode, bytes: layout.depth.range().len,
+                sw_mode: mode, bytes: layout.dz().range().len,
                 linear_pitch: None, htile: None,
             };
             let mut arena = Packed { records: vec![(record.clone(), legacy)], rewrites: Vec::new() };

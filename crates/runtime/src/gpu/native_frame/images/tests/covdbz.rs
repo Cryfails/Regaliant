@@ -6,6 +6,8 @@ use super::*;
 
 const DEPTH: u64 = 0x1040_0000_00;
 const STENCIL: u64 = 0x1040_8000_00;
+/// The guest base `db` gives the stencil plane (and, with no depth plane, the surface).
+pub(super) const STENCIL_BASE_OF_DB: u64 = STENCIL;
 const META: u64 = 0x1041_0000_00;
 
 /// A 64x64 depth target: `z` is DB_Z_INFO.FORMAT, `stencil` the stencil plane, `htile` TILE_SURFACE_ENABLE; both planes mode 24.
@@ -60,7 +62,12 @@ fn covdbz2_depth_format_every_pair_maps_or_is_named() {
             let spec = depth_target_spec(&db(z, stencil, false));
             match (z, stencil) {
                 (0, false) => assert_eq!(spec, Err(name::TARGET_UNBOUND)),
-                (0, true) => assert_eq!(spec, Err(name::TARGET_ZS_FORMAT)),
+                // The stencil alone (covdbz4): a target with the stencil plane only, held as S8_UINT (no device report in a unit test: the guest format).
+                (0, true) => {
+                    let t = spec.unwrap();
+                    assert_eq!((t.format, t.stencil, t.has_depth(), t.base), (F::S8_UINT, true, false, STENCIL));
+                    bound += 1;
+                }
                 _ => {
                     let t = spec.unwrap_or_else(|e| panic!("z {z} stencil {stencil}: {e}"));
                     assert_eq!((Some(t.format), t.stencil), (want, stencil));
@@ -73,7 +80,7 @@ fn covdbz2_depth_format_every_pair_maps_or_is_named() {
             }
         }
     }
-    assert_eq!(bound, 6);
+    assert_eq!(bound, 7);
 }
 
 /// Rows COVDBZ-0002: the held format under made-up device reports (every optional format offered, none, each one missing): the guest format itself
@@ -82,10 +89,11 @@ fn covdbz2_depth_format_every_pair_maps_or_is_named() {
 #[test]
 fn covdbz2_depth_format_every_pair_with_made_up_offers() {
     use vk::Format as F;
-    use depth_formats::{DepthOffer, held_with, offer_of, required, DEPTH_FORMAT_UNOFFERED};
+    use depth_formats::{DepthConv, DepthOffer, Held, held_with, offer_of, required, DEPTH_FORMAT_UNOFFERED};
     let all = [F::D16_UNORM_S8_UINT, F::X8_D24_UNORM_PACK32, F::D24_UNORM_S8_UINT];
     let report = |offered: &'static [F]| offer_of(move |f| if offered.contains(&f) { required() } else { vk::FormatFeatureFlags::empty() });
-    assert_eq!(report(&[F::D16_UNORM_S8_UINT, F::X8_D24_UNORM_PACK32, F::D24_UNORM_S8_UINT]), DepthOffer::ALL);
+    assert_eq!(report(&[F::D16_UNORM_S8_UINT, F::X8_D24_UNORM_PACK32, F::D24_UNORM_S8_UINT]), DepthOffer { s8: false, d32: false, d32_s8: false, ..DepthOffer::ALL });
+    assert_eq!(report(&[F::D16_UNORM_S8_UINT, F::X8_D24_UNORM_PACK32, F::D24_UNORM_S8_UINT, F::S8_UINT, F::D32_SFLOAT, F::D32_SFLOAT_S8_UINT]), DepthOffer::ALL);
     assert_eq!(report(&[]), DepthOffer::NONE);
     // A format with the attachment feature alone (no sampling, no transfers) is not offered.
     assert_eq!(offer_of(|_| vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT), DepthOffer::NONE);
@@ -102,10 +110,21 @@ fn covdbz2_depth_format_every_pair_with_made_up_offers() {
                     F::D16_UNORM_S8_UINT => offer.d16_s8,
                     F::X8_D24_UNORM_PACK32 => offer.x8_d24,
                     F::D24_UNORM_S8_UINT => offer.d24_s8,
+                    F::S8_UINT => offer.s8,
                     _ => true,
                 };
-                let want = if offered { Ok(guest) } else { Err(DEPTH_FORMAT_UNOFFERED) };
-                assert_eq!(held_with(guest, &offer), want, "z {z} stencil {stencil} offer {offer:?}");
+                // Offered: the guest itself. Not offered: the fallback format (covdbz4: D32_SFLOAT holds a 24 or 16 bit unorm, a price named
+                // `depth_held_wider`) where this report offers one, else the named stop (the table is `covdbz4_held_every_guest_with_made_up_offers`).
+                let got = held_with(guest, &offer);
+                if offered {
+                    assert_eq!(got, Ok(Held { format: guest, conv: DepthConv::Exact }), "z {z} stencil {stencil} offer {offer:?}");
+                } else if offer == DepthOffer::NONE {
+                    assert_eq!(got, Err(DEPTH_FORMAT_UNOFFERED), "z {z} stencil {stencil}");
+                } else {
+                    let held = got.unwrap_or_else(|e| panic!("z {z} stencil {stencil} offer {offer:?}: {e}"));
+                    assert_ne!(held.conv, DepthConv::Exact);
+                    assert_eq!(depth_formats::guest_of(held.format, held.conv), guest);
+                }
                 cases += 1;
             }
         }
@@ -113,13 +132,13 @@ fn covdbz2_depth_format_every_pair_with_made_up_offers() {
     assert_eq!(cases, 7 * 5);
     for f in all {
         assert!(held_with(f, &DepthOffer::NONE).is_err());
-        assert_eq!(held_with(f, &DepthOffer::ALL), Ok(f));
+        assert_eq!(held_with(f, &DepthOffer::ALL), Ok(Held { format: f, conv: DepthConv::Exact }));
     }
     // No device in a unit test: the process offer is empty, so the optional formats stop by name and the always-made ones pass.
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     assert_eq!(depth_formats::current(), DepthOffer::NONE);
-    assert_eq!(depth_formats::held(F::D32_SFLOAT_S8_UINT), Ok(F::D32_SFLOAT_S8_UINT));
-    assert_eq!(depth_formats::held(F::D16_UNORM), Ok(F::D16_UNORM));
+    assert_eq!(depth_formats::held(F::D32_SFLOAT_S8_UINT).map(|h| h.format), Ok(F::D32_SFLOAT_S8_UINT));
+    assert_eq!(depth_formats::held(F::D16_UNORM).map(|h| h.format), Ok(F::D16_UNORM));
     assert_eq!(depth_formats::held(F::X8_D24_UNORM_PACK32), Err(DEPTH_FORMAT_UNOFFERED));
 }
 

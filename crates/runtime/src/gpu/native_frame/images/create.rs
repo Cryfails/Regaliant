@@ -1281,10 +1281,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             None
         };
-        let depth_priority = p.depth_layout.is_some_and(|d| {
-            let range = d.depth.range();
+        // A stencil-only guest has no depth plane to take saved depth from.
+        let depth_priority = p.depth_layout.and_then(|d| d.depth).is_some_and(|z| {
+            let range = z.range();
             self.fill_over(range.base, range.base + range.len).is_none()
-        }) && saved_kind_ok(io.arena.save_hole_at(p.base),
+        }) && p.depth_layout.is_some_and(|d| d.guest_bytes_are_texels())
+            && saved_kind_ok(io.arena.save_hole_at(p.base),
             if p.made == Made::Depth { &["target_depth"] } else { &["target_contents"] });
         let saved_depth = if depth_priority {
             let result = depth_layout::select_saved_plane(io.arena, p, DsPlane::Depth, &|| self.transfer_caps(), None);
@@ -1631,7 +1633,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
             };
-        if depth && (p.samples > 1 || (start_hole.is_some() && p.depth_layout.is_some_and(|p| !p.depth.is_plain()))) {
+        if depth && p.depth_layout.is_none_or(|d| d.guest_bytes_are_texels())
+            && (p.samples > 1 || (start_hole.is_some() && p.depth_layout.is_some_and(|d| d.htile_plane().is_some_and(|p| !p.is_plain())))) {
             self.restore_saved_depth(io, p, &mut entry);
         }
         // A multisampled image's first planes go in through the engine's own kernel (`msaaimg`), once the image has its entry (its storage view).

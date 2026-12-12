@@ -180,7 +180,7 @@ pub(in crate::gpu::native_frame::images) fn depth_meets(e: &Entry, events: &[sup
 }
 
 pub(super) fn depth_runs(layout: DepthLayout, generation: u64) -> Option<Vec<BackingRun>> {
-    let ranges = [Some(layout.depth.range()), layout.stencil.map(|p| p.range()), layout.htile_range()];
+    let ranges = [layout.depth.map(|p| p.range()), layout.stencil.map(|p| p.range()), layout.htile_range()];
     let ranges: Vec<_> = ranges.into_iter().flatten().map(|r| (r.base, r.base + r.len)).collect();
     crate::mem::direct_backing_runs(generation, &ranges)
 }
@@ -1730,8 +1730,8 @@ pub(super) mod tests {
         assert_eq!(target.samples, 1);
         let bind = htile_bind(&regs, &target);
         let proof = DepthLayout::for_target(&target, Some(&bind), None).unwrap();
-        let layout = proof.depth.raw_db_layout(DsPlane::Depth, false).unwrap();
-        let (htile, _tiled_stencil) = proof.depth.raw_metadata(0).unwrap().unwrap();
+        let layout = proof.dz().raw_db_layout(DsPlane::Depth, false).unwrap();
+        let (htile, _tiled_stencil) = proof.dz().raw_metadata(0).unwrap().unwrap();
         let off = (htile.base - target.base) as usize;
         let mut arena = OneRun { base: target.base, bytes: vec![0; off + htile.len as usize], save_holes: Vec::new() };
         for word in arena.bytes[off..].chunks_exact_mut(4) { word.copy_from_slice(&0xfu32.to_le_bytes()); }
@@ -1744,7 +1744,7 @@ pub(super) mod tests {
                 arena.bytes[late..late + 4].copy_from_slice(&0x10u32.to_le_bytes());
             }
             let mut upload = Incoming::default();
-            let result = store.ingest_incoming(&arena, &mut MetadataCache::default(), &mut upload, &e, proof.depth, &layout, r, (target.width, target.height), 1, None);
+            let result = store.ingest_incoming(&arena, &mut MetadataCache::default(), &mut upload, &e, proof.dz(), &layout, r, (target.width, target.height), 1, None);
             assert!(result.is_ok());
             assert!(!upload.transfers.is_empty());
             assert_eq!(!upload.refused.is_empty(), damaged);

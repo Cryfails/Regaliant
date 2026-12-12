@@ -1022,7 +1022,8 @@ fn covcb2m3_cmask_beside_dcc_every_word() {
         (nibbles(0xD), true, Some(metaclear::name::CMASK_CODE_UNNAMED)),
         (nibbles(0x4), true, Some(metaclear::name::CMASK_CODE_UNNAMED)),
         (0, true, Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED)),
-        (0xCCCC_CCCD, true, Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED)),
+        // Nibbles that differ are placed tile by tile (covcb2m4): the nibble 0xD of 4 samples is no code, whichever tile it is on.
+        (0xCCCC_CCCD, true, Some(metaclear::name::CMASK_CODE_UNNAMED)),
     ] {
         let mut s = NativeImages::new();
         s.meta_filled(GuestRange { base: cmask, len: 0x1000 }, word);

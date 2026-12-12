@@ -148,7 +148,9 @@ fn covcb2m4_every_pattern_is_a_bijection_for_every_slice() {
         }
         for elem in 0..5 {
             let Some(els) = fmask_elements(elem, slice) else { continue };
-            assert!(els.iter().all(|t| *t != u16::MAX), "elem {elem} slice {slice}");
+            // Every element of the block is some pixel's, no two the same (the packed pixel (255, 255) is u16::MAX, so no sentinel is tested).
+            let distinct: std::collections::BTreeSet<u16> = els.iter().copied().collect();
+            assert_eq!(distinct.len(), els.len(), "elem {elem} slice {slice}");
         }
     }
     assert!(fmask_elements(5, 0).is_none() && cmask_tiles(4, 0).is_none());
@@ -182,7 +184,8 @@ fn covcb2m4_the_pipe_xor_of_a_plane() {
     assert_eq!(cmask_pipe_xor_bytes(0x15), 0x500);
     assert_eq!(fmask_pipe_bank_xor_bytes(0x5), 0x500);
     assert_eq!(fmask_pipe_bank_xor_bytes(0xC5), 0xC500);
-    assert_eq!(fmask_pipe_bank_xor_bytes(0xFFFF), 0xFF00);
+    // bankMask = ((1 << GetBankXorBits(16)) - 1) << (m_pipesLog2 + ColumnBits) = 0b11 << 6, pipeMask 0xF: 0xCF.
+    assert_eq!(fmask_pipe_bank_xor_bytes(0xFFFF), 0xCF00);
     let (byte0, _) = cmask_nibble_address(0, 16, 24, 1, 0).unwrap();
     let (byte1, pos) = cmask_nibble_address(0, 16, 24, 1, 0x5).unwrap();
     assert_eq!(byte1, byte0 ^ 0x500);
@@ -199,25 +202,33 @@ fn covcb2m4_cmask_nibbles_are_placed_where_addrlib_puts_them_for_every_sample_co
         let total = g.slice_bytes() * u64::from(layers);
         // Eight distinct nibbles: nibble k of the word is k, so a tile's nibble names which nibble of the dword it sat in.
         let word = 0x7654_3210u32;
-        let groups = metaclear::cmask_tiles_in(&g, layers, w, h, samples, 0, total, word).unwrap();
-        let mut got: BTreeMap<(u32, u32, u32), u8> = BTreeMap::new();
-        for (nibble, rects) in &groups {
-            for c in cells_of(rects, 8) {
-                assert!(got.insert(c, *nibble).is_none(), "{samples}x tile {c:?} placed twice");
-            }
-        }
+        // Eight different nibbles cannot be merged into rectangles: a run of more tiles than `TILE_RECT_CAP` is the named line, never a silent drop.
+        assert_eq!(metaclear::cmask_tiles_in(&g, layers, w, h, samples, 0, total, word).err(), Some(metaclear::name::FILL_PARTIAL), "{samples}x whole plane");
         let pattern = ref_cmask_pattern(samples);
-        let mut want = BTreeMap::new();
-        for layer in 0..layers {
-            for y in (0..h).step_by(8) {
-                for x in (0..w).step_by(8) {
-                    let (byte, pos) = ref_cmask(&pattern, &g, x, y, layer);
-                    let nibble = ((word >> (8 * (byte % 4) as u32 + pos)) & 0xF) as u8;
-                    want.insert((layer, x, y), nibble);
+        // Runs of 0x600 bytes (3072 tiles) at the plane's start, across a block edge, across a slice edge and at its end.
+        let runs = [(0u64, 0x600u64), (g.block_bytes - 0x300, g.block_bytes + 0x300), (g.blocks_x * g.block_bytes - 0x300, g.blocks_x * g.block_bytes + 0x300),
+            (g.slice_bytes() - 0x300, g.slice_bytes() + 0x300), (total - 0x600, total)];
+        for (lo, hi) in runs {
+            let groups = metaclear::cmask_tiles_in(&g, layers, w, h, samples, lo, hi, word).unwrap();
+            let mut got: BTreeMap<(u32, u32, u32), u8> = BTreeMap::new();
+            for (nibble, rects) in &groups {
+                for c in cells_of(rects, 8) {
+                    assert!(got.insert(c, *nibble).is_none(), "{samples}x tile {c:?} placed twice");
                 }
             }
+            let mut want = BTreeMap::new();
+            for layer in 0..layers {
+                for y in (0..h).step_by(8) {
+                    for x in (0..w).step_by(8) {
+                        let (byte, pos) = ref_cmask(&pattern, &g, x, y, layer);
+                        if (lo..hi).contains(&byte) {
+                            want.insert((layer, x, y), ((word >> (8 * (byte % 4) as u32 + pos)) & 0xF) as u8);
+                        }
+                    }
+                }
+            }
+            assert_eq!(got, want, "{samples}x {lo:#x}..{hi:#x}");
         }
-        assert_eq!(got, want, "{samples}x");
     }
 }
 
@@ -229,7 +240,7 @@ fn covcb2m4_a_cmask_fill_inside_a_block_covers_exactly_its_tiles() {
         let g = cmask_geometry(w, h);
         let total = g.slice_bytes() * u64::from(layers);
         // Starts 0x37c bytes into block 0 and ends 0x104 bytes into block 6 of slice 1 (dword aligned, neither at a block start).
-        for &(lo, hi) in &[(0x37Cu64, 0x1_0104u64), (0x4, 0x8), (g.slice_bytes() - 0x10, g.slice_bytes() + 0xFF8), (0x1000, 0x1004), (total - 4, total)] {
+        for &(lo, hi) in &[(0x37Cu64, 0x97Cu64), (0x4, 0x8), (g.slice_bytes() - 0x10, g.slice_bytes() + 0x5F8), (0x1000, 0x1004), (total - 4, total), (5 * 0x1000 + 0x37C, 5 * 0x1000 + 0x6F8)] {
             let word = 0xB0C0_D0E0u32;
             let groups = metaclear::cmask_tiles_in(&g, layers, w, h, samples, lo, hi, word).unwrap();
             let mut got: BTreeMap<(u32, u32, u32), u8> = BTreeMap::new();

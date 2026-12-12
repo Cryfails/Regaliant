@@ -82,6 +82,10 @@ pub mod refusal {
     /// format, `ColorTarget::swap`): Vulkan blends the colour equation in channels 0 to 2 and the alpha equation in channel 3, and a factor
     /// that reads the source or destination alpha reads channel 3, so no fixed-function blend reproduces the CB's.
     pub const BLEND_SWAP_ALPHA_MOVED: &str = "blend_target_swap_alpha_moved";
+    /// A write mask that enables some but not all of the components one 32 bit word of a packed colour target's element stores
+    /// (`format_table::packed_mask_partial`, covcb2t2r2b): the CB writes those fields and keeps the word's others, and a Vulkan colour write
+    /// mask selects whole channels, so no native way writes only some fields of a word.
+    pub const PACK_MASK_PARTIAL: &str = "target_pack_write_mask_partial";
     /// A blend on a permuted colour target (alpha kept in channel 3) whose factor reads the constant colour: the constant's channels would
     /// have to be permuted too, which the engine does not do (the blend constants are set per draw from the registers).
     pub const BLEND_SWAP_CONSTANT: &str = "blend_target_swap_constant_color";
@@ -1225,9 +1229,13 @@ pub fn forced_dst_alpha_logic(_attrib: u32, _op: vk::LogicOp, _format: vk::Forma
 /// The pixel stage's second form writes the target's channel `j` from the component the order names, and Vulkan blends channel `j` with
 /// the equation of channel `j` and the factors of its channel (SRC_COLOR and DST_COLOR, per channel), so the equations hold while alpha
 /// stays in channel 3 (the alpha factors and the alpha equation read it there) and no factor reads the constant colour.
-pub(crate) fn swap_blend(swz: u16, channels: u8, factors: [vk::BlendFactor; 4]) -> Result<(), &'static str> {
+pub(crate) fn swap_blend(swz: u32, channels: u8, factors: [vk::BlendFactor; 4]) -> Result<(), &'static str> {
     if swz == 0 {
         return Ok(());
+    }
+    // A packed target (`cbpack`) is an unsigned integer image: Vulkan defines no blend of it (the draw refuses it as `blend_format` before this).
+    if swz >> rdna::translate::cbpack::CODE_SHIFT != 0 {
+        return Err(refusal::BLEND_FORMAT);
     }
     if channels != 4 || rdna::translate::mrt_swz_source(swz, 3) != 3 {
         return Err(refusal::BLEND_SWAP_ALPHA_MOVED);

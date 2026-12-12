@@ -29,7 +29,7 @@ use super::live_draw::{self, RenderLeaf};
 use super::live_ring::LiveRings;
 use super::lr::count;
 use super::issue::arena::{DevRun, DeviceRuns};
-use super::issue::barrier::{ClearEvidence, Hazards, Held as DepthPattern, ImageIntent, ImgStep, Initialize, Steps as ImageSteps, Subresources, Unbounded, layout_of, note_layout, record_step, record_steps};
+use super::issue::barrier::{ClearEvidence, Hazards, Held as DepthPattern, ImageIntent, ImgStep, Initialize, Steps as ImageSteps, Subresources, Unbounded, note_layout, record_step, record_steps};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUse, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -134,7 +134,20 @@ pub struct Mem {
     /// repeat in a batch is found without a scan of `gpu`; every query below sees both tables.
     wide: Vec<GpuWrite>,
     cp: BTreeMap<u64, CpWord>,
+    /// Every range recorded device work wrote, kept after the batch is done (never pruned, sorted, disjoint, merged): ALIAS-07c. A pending write
+    /// (`gpu`) is dropped once its batch is done, and Vulkan "Host Access" (`VK_MEMORY_PROPERTY_HOST_COHERENT_BIT`) then shows the device's bytes to
+    /// the CPU, so a later CPU read of the range would be a read of GPU-written memory: `Arena::device_wrote` asks this record, and a read that
+    /// decides what a draw covers refuses a range in it (`cover_vs_load_device_wrote`).
+    device: Vec<(u64, u64)>,
+    /// A write that named no range happened (`note_gpu_arena`), or `device` overflowed [`DEVICE_WROTE_CAP`]: every range counts as device-written.
+    device_wide: bool,
+    /// How many times `device` overflowed (each one made `device_wide` true), for the named line.
+    device_overflow: u64,
 }
+
+/// The most ranges `Mem::device` holds. Past it the record collapses to "any word" (`device_wide`, counted in `device_overflow`): never a silent
+/// drop, never a range forgotten.
+pub const DEVICE_WROTE_CAP: usize = 4096;
 
 impl Mem {
     /// Recorded GPU work (queue `slot`, batch `value`) will write `r`.
@@ -144,6 +157,7 @@ impl Mem {
         }
         self.seq += 1;
         let (start, end) = (r.base, r.base.saturating_add(r.len));
+        self.note_device_range(start, end);
         // (The same range of the same batch again keeps one entry, newest.)
         if let Some(w) = self.gpu.iter_mut().rev().take(8).find(|w| w.slot == slot && w.value == value && w.start == start && w.end == end) {
             w.seq = self.seq;
@@ -159,11 +173,42 @@ impl Mem {
     /// One entry for each (queue, batch): a repeat in the batch only moves its stamp (a CP word noted after it still answers its own word).
     pub fn note_gpu_arena(&mut self, slot: usize, value: u64) {
         self.seq += 1;
+        self.device_wide = true;
         if let Some(w) = self.wide.iter_mut().find(|w| w.slot == slot && w.value == value) {
             w.seq = self.seq;
             return;
         }
         self.wide.push(GpuWrite { start: 0, end: u64::MAX, slot, value, seq: self.seq });
+    }
+
+    /// Adds `start..end` to the device-written record (merging neighbours); past [`DEVICE_WROTE_CAP`] ranges the record becomes "any word".
+    fn note_device_range(&mut self, start: u64, end: u64) {
+        if self.device_wide || start >= end {
+            return;
+        }
+        let at = self.device.partition_point(|&(_, e)| e < start);
+        let (mut lo, mut hi) = (start, end);
+        let mut last = at;
+        while last < self.device.len() && self.device[last].0 <= hi {
+            lo = lo.min(self.device[last].0);
+            hi = hi.max(self.device[last].1);
+            last += 1;
+        }
+        self.device.splice(at..last, [(lo, hi)]);
+        if self.device.len() > DEVICE_WROTE_CAP {
+            self.device.clear();
+            self.device_wide = true;
+            self.device_overflow += 1;
+        }
+    }
+
+    /// Whether recorded device work ever wrote a word of `start..end` (a write that named no range counts for every range).
+    pub fn device_wrote(&self, start: u64, end: u64) -> bool {
+        if self.device_wide {
+            return true;
+        }
+        let at = self.device.partition_point(|&(_, e)| e <= start);
+        self.device.get(at).is_some_and(|&(s, _)| s < end)
     }
 
     /// Every pending GPU write, ranged and arena-wide.
@@ -588,6 +633,12 @@ impl Arena for LiveArena {
         self.pruned().gpu_overlaps(r.base, r.base.saturating_add(r.len))
     }
 
+    /// ALIAS-07c: recorded device work wrote a word of `r` at any time since the arena was made, finished or not (`Mem::device`). Cost: one lock
+    /// and one binary search.
+    fn device_wrote(&self, r: GuestRange) -> bool {
+        self.mem.lock().device_wrote(r.base, r.base.saturating_add(r.len))
+    }
+
     /// The device run table of the game's windows: what a descriptor chain a shader wrote is followed through on the device
     /// (`resolve.rs`). Without it a draw or dispatch whose descriptors or arguments a shader wrote is refused (`desc_gpu_resolver_no_ring`).
     fn device_runs(&self) -> Option<DeviceRuns> {
@@ -650,6 +701,10 @@ impl Arena for QueueArena<'_> {
 
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.inner.gpu_written(r)
+    }
+
+    fn device_wrote(&self, r: GuestRange) -> bool {
+        Arena::device_wrote(self.inner, r)
     }
 
     fn device_runs(&self) -> Option<DeviceRuns> {
@@ -843,6 +898,22 @@ pub struct SpineRecorder {
     /// buffer): if a wait for another queue closes the batch between two of them, they are declared again in the new batch (`carry`).
     pending_images: Vec<ImageUse>,
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
+    /// The device offers this queue graphics side batches (`Spine::side_offered`: its family cannot record depth or stencil copies, the main family can).
+    side_ok: bool,
+    /// How many map-work scopes are open (`side_scope_begin`): a side batch opens only inside one.
+    side_scope: u32,
+    /// The graphics side batch being recorded (`submit::side`): while it is open every command goes into its command buffer.
+    side: Option<OpenSide>,
+}
+
+/// A graphics side batch being recorded (`SpineRecorder::open_side`): its command buffer and pool, the batch of the queue it follows, and the uses the
+/// command being recorded had declared before it opened (declared again in the batch after it, `carry`).
+struct OpenSide {
+    cb: vk::CommandBuffer,
+    pool: usize,
+    after: u64,
+    images: Vec<ImageUse>,
+    bufs: Vec<(BufRef, Use, bool, u8)>,
 }
 
 /// The steps every batch of a game queue starts with, run once by `Spine::open_cmd_batch` whoever opens the batch's command buffer (the live
@@ -858,6 +929,9 @@ fn begin_steps(ops: &dyn CmdOps, slot: usize, cb: vk::CommandBuffer, value: u64)
     ops.barrier_all(cb);
     ops.gpu_stamp(slot, cb, false, value);
 }
+
+/// The stop name of a wait that closed a batch while a graphics side batch was being recorded (never expected: the batch after a side batch is empty).
+pub const GRAPHICS_SIDE_SPLIT: &str = "graphics_side_split";
 
 /// Most times a carry starts over because a later use of the same command needs another wait (never expected above one or two).
 const CARRY_MAX: usize = 64;
@@ -882,6 +956,7 @@ impl SpineRecorder {
             // (The GPU timer's end stamp is the batch's last command.)
             o.gpu_stamp(slot, cb, true, 0);
         }));
+        let side_ok = spine.side_offered(slot);
         SpineRecorder {
             spine,
             slot,
@@ -897,18 +972,86 @@ impl SpineRecorder {
             leaf,
             pending_images: Vec::new(),
             pending_bufs: Vec::new(),
+            side_ok,
+            side_scope: 0,
+            side: None,
         }
+    }
+
+    /// The command buffer the recorder records into now: the graphics side batch's while one is open, else the open batch's.
+    #[inline]
+    fn current_cb(&self) -> vk::CommandBuffer {
+        self.side.as_ref().map_or(self.cb, |s| s.cb)
     }
 
     /// Ends the rendering instance open in this recorder's command buffer, if there is one (one atomic load when none).
     #[inline]
     pub fn end_rendering(&self) {
+        self.leaf.close_if(self.current_cb());
+    }
+
+    /// Opens a graphics side batch (`submit::side`): the open batch closes (its end returns the images to their home layout), a command buffer of a
+    /// graphics family's pool is taken, and every command from here to `close_side` is recorded into it. The uses the command being recorded had
+    /// declared are kept for the batch after it. False (noted for `failed`): the queue could not give one.
+    fn open_side(&mut self) -> bool {
+        // (L4: an open rendering instance ends before the batch does.)
         self.leaf.close_if(self.cb);
+        let after = match self.spine.side_split(self.slot) {
+            Ok(v) => v,
+            Err(Stop(n)) => {
+                self.failed.set(Some(n));
+                return false;
+            }
+        };
+        let (raw, pool) = match self.spine.side_cmd(self.slot) {
+            Ok(c) => c,
+            Err(Stop(n)) => {
+                self.failed.set(Some(n));
+                return false;
+            }
+        };
+        self.side = Some(OpenSide {
+            cb: vk::CommandBuffer::from_raw(raw),
+            pool,
+            after,
+            images: std::mem::take(&mut self.pending_images),
+            bufs: std::mem::take(&mut self.pending_bufs),
+        });
+        self.hazards.reset();
+        self.recording += 1;
+        true
+    }
+
+    /// Ends the graphics side batch: its images go home inside it, it is queued behind the batch it follows and the next batch waits it, and the
+    /// uses the command had declared before it are declared again in that next batch (`carry`, the rule of a wait's split).
+    fn close_side(&mut self) -> Result<(), &'static str> {
+        let Some(open) = self.side.take() else { return Ok(()) };
+        self.leaf.close_if(open.cb);
+        self.arena.life().close_batch(self.slot, open.cb);
+        let queued = self.spine.queue_side(self.slot, vk::Handle::as_raw(open.cb), open.pool, open.after);
+        self.hazards.reset();
+        self.recording += 1;
+        self.pending_images = open.images;
+        self.pending_bufs = open.bufs;
+        if let Err(Stop(n)) = queued {
+            self.pending_images.clear();
+            self.pending_bufs.clear();
+            self.failed.set(Some(n));
+            return Err(n);
+        }
+        if !self.carry() {
+            return Err(self.failed.take().unwrap_or("live_no_command_buffer"));
+        }
+        Ok(())
     }
 
     /// The open batch's command buffer. A batch's first use forgets the hazards (the batch began with a memory barrier: `begin_steps`, run by
     /// whoever opened its command buffer). None: the queue could not give one (noted for `failed`).
     fn begin(&mut self) -> Option<vk::CommandBuffer> {
+        // A graphics side batch is being recorded: the command goes into it (it sits between two batches of the queue).
+        if let Some(open) = &self.side {
+            return Some(open.cb);
+        }
         match self.spine.open_cmd_batch(self.slot) {
             Ok((raw, value, _)) => {
                 self.cb = vk::CommandBuffer::from_raw(raw);
@@ -1026,6 +1169,11 @@ impl SpineRecorder {
                     if c {
                         stats.batch_splits.fetch_add(1, Ordering::Relaxed);
                         closed = true;
+                        if self.side.is_some() {
+                            // The batch after a side batch holds nothing while the side is recorded, so a wait cannot close one with work in it.
+                            self.failed.set(Some(GRAPHICS_SIDE_SPLIT));
+                            return Err(());
+                        }
                     }
                 }
                 Err(Stop(n)) => {
@@ -1071,7 +1219,7 @@ impl SpineRecorder {
                 match self.claim_image(image, aspect, usage, intent) {
                     Ok(step) => {
                         // (Declared again in the new batch, from home: the key table is told the layout the use needs.)
-                        note_layout(image, layout_of(usage, aspect));
+                        note_layout(image, intent.layout(usage, aspect));
                         step.append(&mut steps, image, aspect);
                     }
                     Err(Refuse::Buried) => return self.refuse_buried(),
@@ -1107,8 +1255,9 @@ impl SpineRecorder {
 
     fn flush_image_steps(&mut self, steps: &mut Vec<(vk::Image, vk::ImageAspectFlags, ImgStep)>) {
         if !steps.is_empty() {
-            self.leaf.close_if(self.cb);
-            self.ops.images_move(self.cb, steps);
+            let cb = self.current_cb();
+            self.leaf.close_if(cb);
+            self.ops.images_move(cb, steps);
             steps.clear();
         }
     }
@@ -1150,7 +1299,7 @@ impl SpineRecorder {
                 Ok(step) => {
                     // The image is in the layout the use needs (a use with no step is in it already): the key table is told, whether or
                     // not a barrier was needed (the first use of an image at its home layout needs none).
-                    note_layout(image, layout_of(u, aspect));
+                    note_layout(image, intent.layout(u, aspect));
                     if let Some(steps) = batch.as_deref_mut() {
                         step.append(steps, image, aspect);
                         return true;
@@ -1271,6 +1420,28 @@ impl Recorder for SpineRecorder {
 
     fn graphics_queue(&self) -> bool {
         self.graphics_queue
+    }
+
+    /// Whether a copy of `aspect` into an image can be recorded now: on a graphics family's queue always; on any other family's, only when the
+    /// aspect is not DEPTH or STENCIL (VUID-vkCmdCopyBufferToImage-commandBuffer-07739) or a graphics side batch is open (`open_side`). Inside a map-work
+    /// scope (`side_scope_begin`) a depth or stencil aspect on such a queue opens one, when the device offers them (`Spine::side_offered`).
+    fn graphics_for(&mut self, aspect: vk::ImageAspectFlags) -> bool {
+        if self.graphics_queue || self.side.is_some() {
+            return true;
+        }
+        if self.side_scope == 0 || !self.side_ok || !aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+            return false;
+        }
+        self.open_side()
+    }
+
+    fn side_scope_begin(&mut self) {
+        self.side_scope += 1;
+    }
+
+    fn side_scope_end(&mut self) -> Result<(), &'static str> {
+        self.side_scope = self.side_scope.saturating_sub(1);
+        if self.side_scope == 0 { self.close_side() } else { Ok(()) }
     }
 
     fn image_initialize(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, init: Initialize) {
@@ -2768,7 +2939,10 @@ impl LockedImages {
     /// no fill proof of the store holds any more (`memory_write_unknown`, as the replay's `with_ctx` does after such a command). One
     /// compare of two counters when it did not; one take of the store when it did.
     pub fn void_unknown(&mut self, delta: &Unrun) {
-        if delta.unknown > 0 || delta.ranged > 0 {
+        if delta.unknown > 0 && delta.unbounded == 0 && delta.ranged == 0 {
+            // fixlive5b: every unknown cause of the call had a bounded reach (`Unrun::raise_with`): the store keeps where, not "anywhere".
+            self.shared.lock_images().0.memory_write_unknown_reach(&delta.reach);
+        } else if delta.unknown > 0 || delta.ranged > 0 {
             self.shared.lock_images().0.memory_write_unknown();
         }
     }
@@ -2842,8 +3016,8 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.set_run_all(on)
     }
 
-    fn uav_level_words(&self, tsharp: &[u32; 8], write: bool) -> Option<[u32; 8]> {
-        self.shared.lock_images().0.uav_level_words(tsharp, write)
+    fn uav_span_words(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
+        self.shared.lock_images().0.uav_span_words(tsharp, write)
     }
 
     fn register_clear_words_changed(&self, regs: &Regs) -> bool {
@@ -2957,6 +3131,10 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.depth_compare_format(_format)
     }
 
+    fn depth_plane_view(&mut self, base: u64, aspect: vk::ImageAspectFlags, layers: (u32, u32), arrayed: bool) -> Result<Surface, &'static str> {
+        self.shared.lock_images().0.depth_plane_view(base, aspect, layers, arrayed)
+    }
+
     fn written(&self, base: u64) -> Option<Surface> {
         self.shared.lock_images().0.written(base)
     }
@@ -2991,12 +3169,48 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.memory_write_unknown()
     }
 
+    fn memory_write_unknown_reach(&mut self, reach: &crate::gpu::native_frame::issue::arena::RangeSet) {
+        self.shared.lock_images().0.memory_write_unknown_reach(reach)
+    }
+
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
         self.shared.lock_images().0.unrun_texture_write(tsharp)
     }
 
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
         self.shared.lock_images().0.unrun_target_write(regs, color_slot)
+    }
+
+    fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
+        self.shared.lock_images().0.target_meta_written(regs, slot)
+    }
+
+    fn arm_color_word(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        self.shared.lock_images().0.arm_color_word(regs, slot, export, cover)
+    }
+
+    fn disarm_color_words(&mut self) {
+        self.shared.lock_images().0.disarm_color_words()
+    }
+
+    fn color_cover_why(&mut self, why: &'static str) {
+        self.shared.lock_images().0.color_cover_why(why)
+    }
+
+    fn image_word_partner(&self, base: u64) -> bool {
+        self.shared.lock_images().0.image_word_partner(base)
+    }
+
+    fn arm_image_word(&mut self, base: u64, word: u32) {
+        self.shared.lock_images().0.arm_image_word(base, word)
+    }
+
+    fn image_fill_refused(&mut self, why: &'static str) {
+        self.shared.lock_images().0.image_fill_refused(why)
+    }
+
+    fn color_word_partner(&self, regs: &Regs) -> bool {
+        self.shared.lock_images().0.color_word_partner(regs)
     }
 
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
@@ -3179,6 +3393,11 @@ impl ImageStore for LockedImages {
         Self::fetched(&mut self.fetched, r)
     }
 
+    /// The feedback loop's usage is the image's own: the store marks it (the draw lane's retry makes the image again).
+    fn want_feedback(&mut self, base: u64) -> crate::gpu::native_frame::issue::seam::FeedbackAsk {
+        self.shared.lock_images().0.want_feedback(base)
+    }
+
     /// The write's proven cover reaches the store as it is (the trait default would book `Must::Whole` for every write).
     fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: crate::gpu::native_frame::images::Must) {
         let mut g = self.shared.lock_images();
@@ -3190,6 +3409,28 @@ impl ImageStore for LockedImages {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
         g.0.mark_written_cover(base, lo, hi, layers, must)
+    }
+
+    fn stencil_db_write(&mut self, base: u64, layers: (u32, u32), compress_disabled: bool) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.stencil_db_write(base, layers, compress_disabled)
+    }
+
+    fn stencil_decompress_wanted(&self, regs: &Regs) -> bool {
+        self.shared.lock_images().0.stencil_decompress_wanted(regs)
+    }
+
+    fn stencil_decompressed(&mut self, regs: &Regs) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.stencil_decompressed(regs)
+    }
+
+    fn stencil_expand_refused(&mut self, why: &'static str) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.stencil_expand_refused(why)
     }
 
     fn survey_color_target(&self, regs: &Regs, slot: u32, layers: u32, area: super::images::CoverRect) -> Option<Vec<Hole>> {
@@ -3488,6 +3729,10 @@ impl LiveCp for LiveQueue {
         })();
         if done.is_ok() {
             self.shared.cut_fresh(&self.spine);
+            // ALIAS-07b: the DMA fill's word over a depth target's HTILE (`void_fills` reported the write first).
+            if bytes != 0 {
+                self.shared.lock_images().0.meta_filled(d, value);
+            }
         }
         done.map_err(|n| self.unrecorded(d, n))
     }
@@ -4594,9 +4839,25 @@ mod tests {
         /// Whether the made-up device has the LOD feedback buffer and kernel (`CmdOps::lod_ready`): no test touches the process's real
         /// device, whatever other tests of the process have started.
         lod_feed: AtomicBool,
+        /// Whether the made-up device offers graphics side batches (`Backend::side_offered`), and what it was given: (queue slot, value it signals, batch it follows, command buffer).
+        side: AtomicBool,
+        sides: Mutex<Vec<(usize, u64, u64, CmdId)>>,
     }
 
     impl Backend for Fake {
+        fn side_offered(&self, _slot: usize) -> bool {
+            self.side.load(Ordering::SeqCst)
+        }
+        fn side_begin_cmd(&self, _slot: usize, _pool: usize) -> Result<CmdId, BackendError> {
+            Ok(self.next.fetch_add(1, Ordering::SeqCst) + 100)
+        }
+        fn side_reset_pool(&self, _slot: usize, _pool: usize) -> Result<(), BackendError> {
+            Ok(())
+        }
+        fn side_submit(&self, slot: usize, side: &super::super::submit::Side) -> Result<(), BackendError> {
+            self.sides.lock().push((slot, side.value, side.after, side.cmd));
+            Ok(())
+        }
         fn reset_pool(&self, _slot: usize, _pool: usize) -> Result<(), BackendError> {
             Ok(())
         }
@@ -5891,6 +6152,62 @@ mod tests {
         m.prune(&|_| 9);
         assert_eq!(m.pending(), (0, 0));
         assert_eq!(m.apply(GuestRange { base: 0x10, len: 4 }, &mut [0u8; 4]), Ok(()));
+    }
+
+    /// ALIAS-07c: a range device work wrote stays in the device-written record after its batch is done (the pending table drops it, and the CPU then
+    /// sees the device's bytes: Vulkan "Host Access"); a range it never wrote stays clear; a write that names no range makes every range count; the
+    /// record is bounded (past `DEVICE_WROTE_CAP` ranges it becomes "any word", counted).
+    #[test]
+    fn live_arena_device_wrote_outlives_the_publish_and_refuses_the_cover_fetch() {
+        let mut m = Mem::default();
+        m.note_gpu(GuestRange { base: 0x1000, len: 0x100 }, 0, 4);
+        m.note_gpu(GuestRange { base: 0x1100, len: 0x100 }, 1, 9);
+        m.note_gpu(GuestRange { base: 0x4000, len: 4 }, 0, 4);
+        assert!(m.gpu_overlaps(0x1000, 0x1004) && m.device_wrote(0x1000, 0x1004));
+        // The batches are done: nothing is pending, the record stays.
+        m.prune(&|_| 100);
+        assert!(!m.gpu_overlaps(0x1000, 0x1004), "no pending write");
+        assert!(m.device_wrote(0x1000, 0x1004) && m.device_wrote(0x11ff, 0x1200) && m.device_wrote(0x4000, 0x4004));
+        assert!(m.device_wrote(0x0ff0, 0x1001), "a range that meets the first byte");
+        assert!(!m.device_wrote(0x0ff0, 0x1000) && !m.device_wrote(0x1200, 0x4000) && !m.device_wrote(0x4004, 0x5000), "the bytes the device never wrote");
+        // Adjacent and overlapping writes are one range (the record stays small).
+        assert_eq!(m.device.len(), 2);
+        // A write that names no range: every range counts, from then on.
+        let mut w = Mem::default();
+        assert!(!w.device_wrote(0, u64::MAX));
+        w.note_gpu_arena(0, 4);
+        w.prune(&|_| 100);
+        assert!(w.device_wrote(0x5000, 0x5004) && w.device_wrote(0, 4));
+        // The cap: one more range than the table holds makes the record "any word", counted, never a silent drop.
+        let mut c = Mem::default();
+        for i in 0..=DEVICE_WROTE_CAP as u64 {
+            c.note_gpu(GuestRange { base: 0x10_0000 + i * 0x100, len: 4 }, 0, 4);
+        }
+        assert_eq!(c.device_overflow, 1);
+        assert!(c.device_wrote(0x9000_0000, 0x9000_0004), "past the cap every range counts");
+    }
+
+    /// The live arena answers `Arena::device_wrote` from the record, and the strict arena's default is `gpu_written` (a replay's arena scopes
+    /// its writes to the frame): a range the arena wrote and published is `device_wrote` but not `gpu_written`.
+    #[test]
+    fn live_arena_device_wrote_answers_after_the_batch_is_done_and_the_default_is_gpu_written() {
+        let r = Rig::new(true);
+        let range = GuestRange { base: BASE + 0x2000, len: 0x40 };
+        let other = GuestRange { base: BASE + 0x6000, len: 0x40 };
+        assert!(!Arena::device_wrote(&*r.arena, range));
+        // A recorded write (the same path as `live_label_is_not_written_while_the_batch_is_not_done`), its batch closed and submitted.
+        r.queue.rec.lock().buffer_use(r.buf(BASE + 0x2000, 0x40), Use::Write);
+        assert!(Arena::device_wrote(&*r.arena, range) && Arena::gpu_written(&*r.arena, range));
+        r.spine.release(r.slot, vec![Effect::Label { addr: LABEL, value: 9, wide: false }]).unwrap();
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        r.spine.step(std::time::Instant::now());
+        assert!(Arena::gpu_written(&*r.arena, range), "the batch is not done yet");
+        // The batch completes: the pending write is dropped; the record is not.
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        assert!(!Arena::gpu_written(&*r.arena, range), "published: nothing pending");
+        assert!(Arena::device_wrote(&*r.arena, range), "but the CPU view of it is the device's");
+        assert!(!Arena::device_wrote(&*r.arena, other));
     }
 
     /// With `follow`: after the recorder's write_unbounded a CPU read of any arena word waits for the batch (the arena refuses it, a hook
@@ -7716,6 +8033,9 @@ mod tests {
         fn memory_write_unknown(&mut self) {
             self.log.lock().push("memory_write_unknown".to_string());
         }
+        fn memory_write_unknown_reach(&mut self, reach: &super::super::issue::arena::RangeSet) {
+            self.log.lock().push(format!("memory_write_unknown_reach {:?}", reach.spans().collect::<Vec<_>>()));
+        }
     }
 
     fn cmd_rig() -> (Rig, Arc<Mutex<Vec<String>>>) {
@@ -7829,6 +8149,17 @@ mod tests {
         let mut unknown = Unrun { cmd: 1, ..Unrun::default() };
         unknown.raise("some_cause");
         images.void_unknown(&unknown);
+        assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()]);
+        log.lock().clear();
+        // fixlive5b: every unknown cause of the call with a bounded reach tells the store where; one unbounded cause makes it the old unknown writer.
+        let mut reach = Unrun { cmd: 1, ..Unrun::default() };
+        reach.raise_with("bounded_cause", true);
+        reach.note_reach(BASE, BASE + 0x40);
+        images.void_unknown(&reach);
+        assert_eq!(*log.lock(), vec![format!("memory_write_unknown_reach {:?}", vec![(BASE, BASE + 0x40)])]);
+        log.lock().clear();
+        reach.raise("unbounded_cause");
+        images.void_unknown(&reach);
         assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()]);
         log.lock().clear();
         images.void_unknown(&Unrun { cmd: 1, ranged: 1, ..Unrun::default() });
@@ -8338,5 +8669,157 @@ mod tests {
             r.spine.flush(slot).unwrap();
             assert_eq!(log.lock().last().unwrap().1.locations, Some(new));
         }
+    }
+
+    // ---- graphics side batches (`submit::side`): depth and stencil map work of a compute queue ----
+
+    /// Ops of a compute queue: the pool's family has no GRAPHICS.
+    struct ComputeOps(LogOps);
+
+    impl CmdOps for ComputeOps {
+        fn graphics_queue(&self, _slot: usize) -> bool {
+            false
+        }
+        fn barrier_all(&self, cb: vk::CommandBuffer) {
+            self.0.barrier_all(cb)
+        }
+        fn barrier_cp(&self, cb: vk::CommandBuffer) {
+            self.0.barrier_cp(cb)
+        }
+        fn image_barrier(&self, cb: vk::CommandBuffer, i: vk::Image, a: vk::ImageAspectFlags, s: ImgStep) {
+            self.0.image_barrier(cb, i, a, s)
+        }
+        fn update_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, offset: u64, data: &[u8]) {
+            self.0.update_buffer(cb, b, offset, data)
+        }
+        fn copy_buffer(&self, cb: vk::CommandBuffer, s: vk::Buffer, d: vk::Buffer, so: u64, d_off: u64, n: u64) {
+            self.0.copy_buffer(cb, s, d, so, d_off, n)
+        }
+        fn fill_buffer(&self, cb: vk::CommandBuffer, b: vk::Buffer, offset: u64, size: u64, v: u32) {
+            self.0.fill_buffer(cb, b, offset, size, v)
+        }
+    }
+
+    /// A spine with a graphics queue and a compute queue (slot 1) on a made-up device that offers side batches or not, and the compute queue's recorder.
+    fn side_rig(offered: bool) -> (Arc<Fake>, Arc<Spine>, usize, Log, SpineRecorder) {
+        let fake = Arc::new(Fake::default());
+        fake.side.store(offered, Ordering::SeqCst);
+        let host = Arc::new(SparseHost::new());
+        let spine = Spine::new(fake.clone(), host.clone(), quick());
+        spine.set_live();
+        spine.attach(crate::gpu::GFX, "gfx").unwrap();
+        let slot = spine.attach(0x50, "acb0x50").unwrap();
+        let arena = Arc::new(LiveArena::new(host, Arc::new(OneWindow), spine.clone()));
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let leaf = Arc::new(RenderLeaf::new(Box::new(|_| {})));
+        let rec = SpineRecorder::new(spine.clone(), slot, arena, Box::new(ComputeOps(LogOps(log.clone(), fake.clone()))), leaf);
+        (fake, spine, slot, log, rec)
+    }
+
+    const DEPTH: vk::ImageAspectFlags = vk::ImageAspectFlags::DEPTH;
+    const STENCIL: vk::ImageAspectFlags = vk::ImageAspectFlags::STENCIL;
+
+    #[test]
+    fn side_a_compute_recorder_records_depth_and_stencil_in_a_side_batch_inside_a_scope() {
+        for aspect in [DEPTH, STENCIL, DEPTH | STENCIL] {
+            let (fake, spine, slot, log, mut rec) = side_rig(true);
+            // Outside a scope nothing opens: the answer is the queue's own.
+            assert!(!rec.graphics_for(aspect), "{aspect:?}");
+            assert!(!rec.graphics_for(vk::ImageAspectFlags::COLOR));
+            rec.side_scope_begin();
+            // A colour aspect never opens a side batch; the queue has no graphics.
+            assert!(!rec.graphics_for(vk::ImageAspectFlags::COLOR));
+            assert!(fake.sides.lock().is_empty());
+            let first = rec.cmd();
+            assert!(rec.graphics_for(aspect), "{aspect:?}");
+            // From here the commands go into the side batch's command buffer, in a new recording.
+            let image = vk::Image::from_raw(0x7100 + aspect.as_raw() as u64);
+            let recording = rec.recording();
+            rec.image_use(image, aspect, Use::TransferDst);
+            let side_cb = rec.cmd();
+            assert_ne!(side_cb, first);
+            assert_eq!(rec.cmd(), side_cb);
+            assert!(rec.graphics_for(vk::ImageAspectFlags::COLOR), "inside the side batch every aspect can be copied");
+            assert!(recording >= 1);
+            rec.side_scope_end().unwrap();
+            // The side batch is queued behind the batch that held `first`, and the next command opens the batch after it.
+            let sides = fake.sides.lock().clone();
+            assert_eq!(sides.len(), 1, "{aspect:?}");
+            assert_eq!(sides[0], (slot, 1, 1, side_cb.as_raw()));
+            let next = rec.cmd();
+            assert_ne!(next, side_cb);
+            assert_ne!(next, first);
+            // The image went to the layout the copy needs and came home inside the side batch's command buffer.
+            let on_side: Vec<String> = log.lock().iter().filter(|(c, _)| *c == side_cb.as_raw()).map(|(_, w)| w.clone()).collect();
+            assert_eq!(on_side.iter().filter(|l| l.as_str() == "image_barrier").count(), 2, "{on_side:?}");
+            spine.flush(slot).unwrap();
+            let submits: Vec<(usize, u64)> = fake.submits.lock().iter().filter(|s| s.0 == slot).map(|s| (s.0, s.1)).collect();
+            assert_eq!(submits, [(slot, 1), (slot, 2)], "the batch before and the batch after the side batch");
+        }
+    }
+
+    #[test]
+    fn side_scopes_nest_and_close_with_the_outer_one() {
+        let (fake, _spine, _slot, _log, mut rec) = side_rig(true);
+        rec.side_scope_begin();
+        rec.side_scope_begin();
+        assert!(rec.graphics_for(DEPTH));
+        let side_cb = rec.cmd();
+        rec.side_scope_end().unwrap();
+        assert!(fake.sides.lock().is_empty(), "the inner scope's end closes nothing");
+        assert_eq!(rec.cmd(), side_cb);
+        rec.side_scope_end().unwrap();
+        assert_eq!(fake.sides.lock().len(), 1);
+        // A scope with no depth or stencil work opens and queues nothing.
+        rec.side_scope_begin();
+        assert!(!rec.graphics_for(vk::ImageAspectFlags::COLOR));
+        rec.side_scope_end().unwrap();
+        assert_eq!(fake.sides.lock().len(), 1);
+    }
+
+    #[test]
+    fn side_not_offered_leaves_the_named_refusal() {
+        let (fake, _spine, _slot, _log, mut rec) = side_rig(false);
+        rec.side_scope_begin();
+        for aspect in [DEPTH, STENCIL, DEPTH | STENCIL] {
+            assert!(!rec.graphics_for(aspect), "a device with no graphics family to send it to: the refusal stays");
+        }
+        rec.side_scope_end().unwrap();
+        assert!(fake.sides.lock().is_empty());
+    }
+
+    #[test]
+    fn side_a_graphics_queue_records_it_itself_and_opens_nothing() {
+        let (fake, spine, _slot, log, _rec) = side_rig(true);
+        let slot = 0;
+        let host = Arc::new(SparseHost::new());
+        let arena = Arc::new(LiveArena::new(host, Arc::new(OneWindow), spine.clone()));
+        let leaf = Arc::new(RenderLeaf::new(Box::new(|_| {})));
+        let mut rec = SpineRecorder::new(spine.clone(), slot, arena, Box::new(LogOps(log.clone(), fake.clone())), leaf);
+        rec.side_scope_begin();
+        for aspect in [DEPTH, STENCIL, DEPTH | STENCIL, vk::ImageAspectFlags::COLOR] {
+            assert!(rec.graphics_for(aspect));
+        }
+        rec.side_scope_end().unwrap();
+        assert!(fake.sides.lock().is_empty());
+    }
+
+    #[test]
+    fn side_a_replay_style_recorder_answers_graphics_for_every_aspect() {
+        // The trait's default (replay and every recorder that is not a live compute queue): `graphics_queue`, no scope, no side batch.
+        struct Plain;
+        impl Recorder for Plain {
+            fn cmd(&mut self) -> vk::CommandBuffer { vk::CommandBuffer::null() }
+            fn buffer_use(&mut self, _b: BufRef, _u: Use) {}
+            fn image_use(&mut self, _i: vk::Image, _a: vk::ImageAspectFlags, _u: Use) {}
+            fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { unreachable!() }
+            fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { unreachable!() }
+            fn cp_fill(&mut self, _: BufRef, _: u32) -> Result<(), &'static str> { unreachable!() }
+            fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { unreachable!() }
+        }
+        let mut p = Plain;
+        p.side_scope_begin();
+        assert!(p.graphics_for(DEPTH) && p.graphics_for(STENCIL));
+        assert_eq!(p.side_scope_end(), Ok(()));
     }
 }

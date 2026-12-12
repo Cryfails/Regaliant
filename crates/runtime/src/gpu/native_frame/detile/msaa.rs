@@ -49,6 +49,11 @@ pub struct MsaaLayout {
     /// The offset of each sample index (the pattern's fourth field).
     ss: Vec<u32>,
     z_masks: [u16; 16],
+    /// The element is a 10_10_10_2 texel (`images::vkformat::is_repacked`; always a 4-byte element): the plane detile writes each 32-bit element rotated right
+    /// by two bits (`vkformat::repack_texel`) and the tile takes it back (`unpack_texel`), as the single-sample detile and tile do (`NativeLayout::repack`);
+    /// the kernels' words carry the rotate bit (`DETILE_NATIVE_ROTATE`, the device twin of the same rotation). fixm6alias5m: addrlib's address does not
+    /// depend on the element's bit order, so the rotation is the only difference to a plain 4-byte element.
+    pub repack: bool,
 }
 
 /// log2 of the block width and height in pixels of a 64 KiB multisampled surface (rule 2).
@@ -79,6 +84,11 @@ impl MsaaLayout {
         if !matches!(desc.sw_mode, 24 | 27) || desc.levels > 1 || block || desc.width == 0 || desc.height == 0 || (desc.sw_mode == 24 && elem_log2 > 2) {
             return Err(Refusal::MsaaUnmodeled);
         }
+        let repack = crate::gpu::native_frame::images::vkformat::is_repacked(desc.format);
+        // Every repacked format has a 4-byte element (`vkformat::is_repacked`: 10_10_10_2); the rotate bit has no meaning for another size.
+        if repack && elem_log2 != 2 {
+            return Err(Refusal::MsaaUnmodeled);
+        }
         let p = pattern_aa(desc.sw_mode, elem_log2, game_pipes(desc.sw_mode, elem_log2), frags_log2)?;
         let (lw, lh) = msaa_block_log2(elem_log2, frags_log2);
         let (bw, bh) = (1u32 << lw, 1u32 << lh);
@@ -103,6 +113,7 @@ impl MsaaLayout {
             ys: (0..ph).map(|y| field_offset(&p, 16, 1, y)).collect(),
             ss: (0..frags).map(|s| field_offset(&p, 16, 3, s)).collect(),
             z_masks,
+            repack,
         })
     }
 
@@ -123,6 +134,11 @@ impl MsaaLayout {
         slice as u64 * self.slice_size + blk + u64::from(self.xs[x as usize] ^ self.ys[y as usize] ^ self.ss[sample as usize] ^ self.slice_xor(slice))
     }
 
+    /// The shifts word's rotate bit for the kernels (`rdna::kernels::DETILE_NATIVE_ROTATE`) of a repacked 10_10_10_2 element, else 0.
+    fn rotate_bit(&self) -> u32 {
+        if self.repack { rdna::kernels::DETILE_NATIVE_ROTATE } else { 0 }
+    }
+
     /// The words (`NativeLayout::device_words`' layout of the 2D form) `rdna::kernels::detile_native` and `tile_native` take to move fragment
     /// plane `sample` of one array slice between its tiled bytes (`src`/`dst` at the slice's first byte; the interval `[lo, hi)` of them) and
     /// the plane's tightly packed rows. The address of a fragment is XOR-linear in x, y, the sample index and the slice index (rule 4), so the
@@ -141,7 +157,7 @@ impl MsaaLayout {
         w[1] = self.width;
         w[2] = self.height;
         w[5] = self.pitch / self.block_w;
-        w[6] = 16 | self.block_w.trailing_zeros() << 8 | self.block_h.trailing_zeros() << 16 | self.elem_log2 << 24;
+        w[6] = 16 | self.block_w.trailing_zeros() << 8 | self.block_h.trailing_zeros() << 16 | self.elem_log2 << 24 | self.rotate_bit();
         w[7] = (u64::from(self.width) * u64::from(self.height) << self.elem_log2).div_ceil(4) as u32;
         w[8] = self.ss[sample as usize] ^ self.slice_xor(slice);
         w[9] = lo as u32;
@@ -220,6 +236,9 @@ impl MsaaLayout {
                 }
             }
         }
+        if self.repack {
+            repack_elements(dst, false);
+        }
     }
 
     /// The inverse of [`MsaaLayout::detile_slice_into`] for array slice `slice` of a whole-surface buffer: `planes` into `tiled`. Err
@@ -228,6 +247,16 @@ impl MsaaLayout {
         let e = 1usize << self.elem_log2;
         let (w, h) = (self.width as usize, self.height as usize);
         assert_eq!(planes.len(), self.frags as usize * w * h * e, "tile_slice: source size");
+        // A repacked 10_10_10_2 element goes back to the guest's own bits (as `NativeLayout::tile_mip` does).
+        let unpacked;
+        let planes = if self.repack {
+            let mut v = planes.to_vec();
+            repack_elements(&mut v, true);
+            unpacked = v;
+            &unpacked[..]
+        } else {
+            planes
+        };
         let mut ok = true;
         self.walk(slice, |s, x, y, o| {
             let at = ((s * h + y) * w + x) * e;
@@ -426,5 +455,94 @@ mod tests {
         assert!(MsaaLayout::for_game(&SurfaceDesc { sw_mode: 24, ..ok }, 2).is_ok());
         assert_eq!(MsaaLayout::for_game(&SurfaceDesc { sw_mode: 24, format: 64, ..ok }, 2).unwrap_err().name(), "detile_msaa_unmodeled");
         assert!(MsaaLayout::for_game(&SurfaceDesc { format: 77, ..ok }, 8).is_ok());
+    }
+
+    /// fixm6alias5m, the rotate bit of a repacked 10_10_10_2 multisampled surface (addrlib `ComputeOffsetFromSwizzlePattern` gives the address, which does not depend on
+    /// the element's bit order; `vkformat::repack_texel` is the rotation of the single-sample detile and tile, and `DETILE_NATIVE_ROTATE` its device twin). For every
+    /// repacked format (six number kinds), mode 24 and 27, 2, 4 and 8 samples and array slices: the CPU detile gives each element rotated right by two and the CPU tile takes it
+    /// back to the guest's bytes; the words of both kernels carry the rotate bit and nothing else differs from a plain 4-byte element's; and the kernels' arithmetic
+    /// (address from the words, rotate by the bit) gives the same bytes as the CPU, both ways. Must change nothing: every other element size and a plain 4-byte format
+    /// has no rotate bit and is detiled and tiled as before.
+    #[test]
+    fn a_repacked_multisample_surface_is_rotated_by_the_cpu_and_the_kernels_alike() {
+        let rot = rdna::kernels::DETILE_NATIVE_ROTATE;
+        let rotr = |b: &[u8]| -> Vec<u8> { b.chunks_exact(4).flat_map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]).rotate_right(2).to_le_bytes()).collect() };
+        for sw in [24u32, 27] {
+            for frags in [2u32, 4, 8] {
+                for id in 44u16..=49 {
+                    let d = SurfaceDesc { sw_mode: sw, format: id, width: 37, height: 23, levels: 1, slices: 3, linear_pitch: None };
+                    let plain_d = SurfaceDesc { format: 56, ..d };
+                    let (l, plain) = (MsaaLayout::for_game(&d, frags).unwrap(), MsaaLayout::for_game(&plain_d, frags).unwrap());
+                    let why = format!("mode {sw} frags {frags} format {id}");
+                    assert!(l.repack && !plain.repack, "{why}");
+                    assert_eq!((l.elem_log2, l.slice_size, l.pitch, l.padded_height), (2, plain.slice_size, plain.pitch, plain.padded_height), "{why}: the same bytes of memory");
+                    // The words: the rotate bit is the only difference.
+                    for z in 0..3 {
+                        for s in 0..frags {
+                            let (a, b) = (l.plane_words(s, z, 0, l.slice_size).unwrap(), plain.plane_words(s, z, 0, l.slice_size).unwrap());
+                            assert_eq!(a[6], b[6] | rot, "{why} sample {s}");
+                            assert_eq!(a.iter().zip(&b).enumerate().filter(|(i, (x, y))| *i != 6 && x != y).count(), 0, "{why}");
+                            assert_eq!(b[6] & rot, 0);
+                        }
+                        let (a, b) = (l.plane_words_all(z, 0, l.slice_size).unwrap(), plain.plane_words_all(z, 0, l.slice_size).unwrap());
+                        assert_eq!(a[6], b[6] | rot, "{why} all-samples words");
+                    }
+                    let mut x = 0x9E37_79B9u32 ^ (id as u32) << 8 ^ frags;
+                    let guest: Vec<u8> = (0..l.size(3) as usize).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; (x >> 7) as u8 }).collect();
+                    let plane = (37 * 23 * 4) as usize;
+                    for z in 0..3u32 {
+                        let slice = &guest[z as usize * l.slice_size as usize..][..l.slice_size as usize];
+                        let (mut cpu, mut plain_planes) = (vec![0u8; frags as usize * plane], vec![0u8; frags as usize * plane]);
+                        l.detile_slice_into(slice, z, &mut cpu);
+                        plain.detile_slice_into(slice, z, &mut plain_planes);
+                        assert_eq!(cpu, rotr(&plain_planes), "{why} slice {z}: the CPU detile is the plain detile rotated right by two");
+                        // The CPU tile is the inverse (`tile_slice` takes the whole surface's buffer: the slice's bytes start at `slice * slice_size`).
+                        let mut back = vec![0u8; l.size(3) as usize];
+                        l.tile_slice(&cpu, z, &mut back).unwrap();
+                        let back_slice = &back[z as usize * l.slice_size as usize..][..l.slice_size as usize];
+                        let mut again = vec![0u8; frags as usize * plane];
+                        l.detile_slice_into(back_slice, z, &mut again);
+                        assert_eq!(again, cpu, "{why} slice {z}: tile then detile");
+                        let mut plain_back = vec![0u8; l.size(3) as usize];
+                        plain.tile_slice(&plain_planes, z, &mut plain_back).unwrap();
+                        assert_eq!(back, plain_back, "{why} slice {z}: the tiled guest bytes are the plain surface's");
+                        // The kernels' arithmetic from the words: the address (`kernel_offset`, the sample's bits) and the rotation by the bit.
+                        let all = l.plane_words_all(z, 0, l.slice_size).unwrap();
+                        for s in 0..frags {
+                            for y in 0..23u32 {
+                                for xx in 0..37u32 {
+                                    let off = kernel_offset(&all, xx, y) ^ (0..3).filter(|j| s >> j & 1 == 1).fold(0, |a, j| a ^ all[[0, 3, 4][j]]);
+                                    let g = u32::from_le_bytes(slice[off as usize..off as usize + 4].try_into().unwrap());
+                                    let store = if all[6] & rot != 0 { g.rotate_right(2) } else { g };
+                                    let at = ((s as usize * 23 + y as usize) * 37 + xx as usize) * 4;
+                                    assert_eq!(store.to_le_bytes(), cpu[at..at + 4], "{why} slice {z} sample {s} ({xx},{y}): the store kernel gives the CPU detile's bytes");
+                                    let load = if all[6] & rot != 0 { store.rotate_left(2) } else { store };
+                                    assert_eq!(load.to_le_bytes(), slice[off as usize..off as usize + 4], "{why}: the load kernel gives the guest's bytes");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Must change nothing: no other element size has a rotate bit, and the extents are those of the unrepacked layouts.
+        for el in 0..5usize {
+            let l = MsaaLayout::for_game(&desc(27, el, 37, 23, 1), 4).unwrap();
+            assert!(!l.repack && l.plane_words(0, 0, 0, l.slice_size).unwrap()[6] & rot == 0, "elem {el}");
+        }
+        let nl = NativeLayout::for_game_msaa(&SurfaceDesc { sw_mode: 27, format: 44, width: 37, height: 23, levels: 1, slices: 1, linear_pitch: None }, 4).unwrap();
+        assert!(nl.repack && nl.msaa.as_ref().is_some_and(|m| m.repack) && nl.device_words(0, 0, 0, nl.slice_size).is_none());
+        assert!(!NativeLayout::for_game_msaa(&desc(27, 2, 37, 23, 1), 4).unwrap().repack);
+    }
+
+    /// The address the kernels compute for the element (x, y) from `plane_words` (`images/tests/msaaguest4m.rs::kernel_offset`, restated: block, then the XOR of the
+    /// parities, then the slice word).
+    fn kernel_offset(w: &[u32; 28], x: u32, y: u32) -> u32 {
+        let (pitch, shifts, zxor) = (w[5], w[6], w[8]);
+        let (bl, lw, lh) = (shifts & 0xFF, (shifts >> 8) & 0xFF, (shifts >> 16) & 0xFF);
+        let blk = (((y >> lh).wrapping_mul(pitch)).wrapping_add(x >> lw)) << bl;
+        let xy = x | y << 16;
+        let inner = (0..16).fold(0u32, |o, i| o | ((w[12 + i] & xy).count_ones() & 1) << i);
+        blk.wrapping_add(inner ^ zxor)
     }
 }

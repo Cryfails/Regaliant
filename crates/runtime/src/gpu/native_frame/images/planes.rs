@@ -10,12 +10,29 @@ pub(in crate::gpu::native_frame::images) const PLANE_IMPORT_ROW: rdna::seal::Row
     part: "0|1", prerequisite: "target and source plane applicability", ..wi::HOST_STAGING_ROW
 };
 
-/// One piece of a plane's pending fill whose map is no identity: the pixels of the blocks it holds (`rects`) are gathered through `map` (`samplemap.rs`).
+/// One piece of a plane's pending fill whose map is no identity: the pixels of the metadata it holds (`rects`, as `step` apart: the pixels `(x + i * step, y + j * step)` of each
+/// rectangle, `step` 1 the plain rectangle, 2 one lane of the 2 by 2 pixel quads of FMASK byte elements) are gathered through `map` (`samplemap.rs`).
 pub(in crate::gpu::native_frame::images) struct SampleGather {
     pub fill: metaclear::MetaFill,
     pub plane: &'static str,
     pub map: metaclear::SampleMap,
+    pub step: u32,
     pub rects: Vec<metaclear::AreaRect>,
+}
+
+/// What a plane's fill piece did, as `aux_plane_fill` judges it: nothing to the colours (and why), or the gathers its tiles ask.
+enum PieceVerdict {
+    Unchanged(&'static str),
+    Gather(Vec<(metaclear::SampleMap, u32, Vec<metaclear::AreaRect>)>),
+}
+
+/// The words of "unchanged" for a CMASK piece: the one nibble's meaning, or the tiles that stay.
+fn cmask_unchanged_means(word: u32, samples: u32, beside_dcc: bool) -> &'static str {
+    match metaclear::cmask_state(word, samples) {
+        Ok(metaclear::CmaskState::Uncompressed { .. }) => "colours expanded",
+        Ok(metaclear::CmaskState::Fmask0ColorExpanded) if beside_dcc => "FMASK reads sample 0, colour from the DCC clear",
+        _ => "every tile stays as the colours are",
+    }
 }
 
 /// The plane of a colour target's metadata a pending fill is judged over (`meta_aux_pending`).
@@ -1030,6 +1047,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // the GPU for every other queue's recorded last use of it; the old image is then buried, and a use of it by that call after the
         // reshape is refused by name, `surface_used_after_reshape`, never sent to an image no one reads.)
         let depth_layout = self.preflight_growth(base, layers, locations, io.rec)?;
+        let feedback_remake = self.active.surfaces.get(&base).is_some_and(|e| e.feedback == Feedback::Asked);
         let Some(old) = self.surf_remove(&base) else { return Ok(()) };
         // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
@@ -1079,7 +1097,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // A larger image over a sparse one carries its units' state: the old layers' binds are what they are (`sparse::make::carry_units`).
         self.sparse.carry = self.sparse_units_of(old.sparse);
+        // A feedback remake (`Feedback::Asked`) or an image that already has the loop's usage is made with it (`build_with_target`).
+        self.active.feedback_maker = matches!(old.feedback, Feedback::Asked | Feedback::Made);
         let made = self.create(io, plan);
+        self.active.feedback_maker = false;
         self.sparse.carry = None;
         self.depth_bindings.depth_pattern = pattern;
         if let Err(e) = made {
@@ -1151,7 +1172,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.bury(old);
         self.contents.grown += 1;
         self.refill_carry_growth(base, old_image, image);
-        self.fill_line(if locations && from == to {
+        let feedback = self.active.surfaces.get(&base).map(|e| e.feedback);
+        self.fill_line(if feedback_remake && from == to {
+            format!("remake surface {base:#x}: {from} layers for the attachment feedback loop ({feedback:?}), {} MiB copied on the GPU", bytes >> 20)
+        } else if locations && from == to {
             format!("remake surface {base:#x}: {from} layers with the sample locations flag, {} MiB copied on the GPU", bytes >> 20)
         } else {
             format!("grow surface {base:#x}: {from} -> {to} layers, {} MiB copied on the GPU", bytes >> 20)
@@ -1227,27 +1251,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.meta_unresolved(t.base, why);
             return;
         }
+        // Tile by tile placement (addrlib's pattern tables) needs the plane to start at a block start (`metaclear::plane_origin_aligned`).
+        let origin_aligned = geometry.as_ref().map_or(true, |g| metaclear::plane_origin_aligned(base, g));
         for f in pieces {
-            // Unchanged, or the map the samples are gathered through.
-            let verdict: Result<Result<&str, metaclear::SampleMap>, &'static str> = match plane {
-                AuxPlane::Fmask => metaclear::fmask_map(f.word, t.samples).map(|m| if m.is_identity() { Ok("identity map") } else { Err(m) }),
-                AuxPlane::Cmask { beside_dcc } => match metaclear::cmask_state(f.word, t.samples) {
-                    Ok(metaclear::CmaskState::Uncompressed { .. }) => Ok(Ok("colours expanded")),
-                    Ok(metaclear::CmaskState::Fmask0ColorExpanded) if beside_dcc => Ok(Ok("FMASK reads sample 0, colour from the DCC clear")),
-                    Ok(metaclear::CmaskState::Fmask0ColorExpanded) => Ok(Err(metaclear::SampleMap::zero(t.samples))),
-                    // The clear registers' fast clear is illegal beside DCC (Mesa `ac_descriptors.h`): no source gives it a result.
-                    Ok(metaclear::CmaskState::ColorClearReg) => Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED),
-                    Err(why) => Err(why),
-                },
-            };
-            let verdict = match verdict {
-                Ok(Err(map)) => geometry.and_then(|g| metaclear::blocks_area(&g, t.layers, t.width, t.height, f.lo - base, f.hi - base)).map(|rects| Err((map, rects))),
-                Ok(Ok(means)) => Ok(Ok(means)),
-                Err(why) => Err(why),
+            let (rlo, rhi) = (f.lo - base, f.hi - base);
+            let verdict: Result<PieceVerdict, &'static str> = match plane {
+                // Every byte of the word is its own map (`fmask_lane_maps`), placed on its pixels by the FMASK's own swizzle pattern.
+                AuxPlane::Fmask => metaclear::fmask_gathers(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, origin_aligned).map(|gs| {
+                    if gs.is_empty() {
+                        // Every lane is the identity map, or no pixel of the picture lies on the bytes the piece covers (the block's padding).
+                        let identity = metaclear::fmask_lane_maps(f.word, t.samples).is_ok_and(|lanes| lanes.iter().all(|m| m.is_identity()));
+                        PieceVerdict::Unchanged(if identity { "identity map" } else { "no pixel of the picture" })
+                    } else {
+                        PieceVerdict::Gather(gs.into_iter().map(|g| (g.map, g.step, g.rects)).collect())
+                    }
+                }),
+                // Every nibble of the word is a tile's state (`cmask_plan`): the clear registers' fast clear is illegal beside DCC (Mesa `ac_descriptors.h`), "FMASK cleared to 0" is a
+                // gather from sample 0 without a DCC clear beside it.
+                AuxPlane::Cmask { beside_dcc } => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, beside_dcc, origin_aligned).map(|plan| {
+                    if plan.gather0.is_empty() {
+                        PieceVerdict::Unchanged(cmask_unchanged_means(f.word, t.samples, beside_dcc))
+                    } else {
+                        PieceVerdict::Gather(vec![(metaclear::SampleMap::zero(t.samples), 1, plan.gather0)])
+                    }
+                }),
             };
             match verdict {
-                Ok(Ok(means)) => self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged ({means})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
-                Ok(Err((map, rects))) => gathers.push(SampleGather { fill: f, plane: what, map, rects }),
+                Ok(PieceVerdict::Unchanged(means)) => self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged ({means})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
+                Ok(PieceVerdict::Gather(parts)) => {
+                    for (map, step, rects) in parts {
+                        gathers.push(SampleGather { fill: f, plane: what, map, step, rects });
+                    }
+                }
                 Err(why) => {
                     self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} not cleared ({why})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format));
                     self.meta_unresolved(t.base, why);
@@ -1264,25 +1299,36 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut gathers = Vec::new();
         let MetaKind::Cmask { samples, .. } = m.kind else { return gathers };
         let (lo, hi) = m.void_range();
+        let geometry = cmask_geometry_of(regs, slot, t);
+        let origin_aligned = geometry.as_ref().map_or(true, |g| metaclear::plane_origin_aligned(m.base, g));
         for f in self.refills.meta.runs(lo, hi) {
             let state = metaclear::cmask_state(f.word, samples);
-            let gather = matches!(state, Ok(metaclear::CmaskState::Fmask0ColorExpanded));
-            if !gather && !matches!(state, Ok(metaclear::CmaskState::Uncompressed { .. })) {
+            let uniform = !matches!(state, Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED));
+            // A word whose nibbles differ is judged tile by tile: the piece is taken here only when none of its tiles is a clear (the clear job takes the others).
+            let mixed = if uniform { None } else {
+                match metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - m.base, f.hi - m.base, f.word, false, origin_aligned) {
+                    Ok(plan) if plan.clear.is_empty() => Some(plan),
+                    _ => continue,
+                }
+            };
+            let gather = mixed.as_ref().map_or_else(|| matches!(state, Ok(metaclear::CmaskState::Fmask0ColorExpanded)), |p| !p.gather0.is_empty());
+            if mixed.is_none() && !gather && !matches!(state, Ok(metaclear::CmaskState::Uncompressed { .. })) {
                 continue;
             }
-            // The geometry the blocks are placed with; a piece it cannot place keeps its name and the image is named.
-            let placed = if gather {
-                cmask_geometry_of(regs, slot, t).and_then(|g| metaclear::blocks_area(&g, t.layers, t.width, t.height, f.lo - m.base, f.hi - m.base))
-            } else {
-                Ok(Vec::new())
+            // The geometry the tiles are placed with; a piece it cannot place keeps its name and the image is named.
+            let placed = match mixed {
+                Some(plan) => Ok(plan.gather0),
+                None if gather => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - m.base, f.hi - m.base, f.word, false, origin_aligned).map(|p| p.gather0),
+                None => Ok(Vec::new()),
             };
             self.refills.meta.take(f.lo, f.hi);
             if let Some(watch) = &mut self.refills.refill.watch {
                 watch.push(RefillUse::ColorMeta { lo: f.lo, hi: f.hi });
             }
             match placed {
-                Ok(_) if !gather => self.fill_line(format!("meta fill #{} cmask {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged (colours expanded)", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
-                Ok(rects) => gathers.push(SampleGather { fill: f, plane: "cmask", map: metaclear::SampleMap::zero(t.samples), rects }),
+                Ok(_) if !gather => self.fill_line(format!("meta fill #{} cmask {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged ({})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format,
+                    cmask_unchanged_means(f.word, samples, false))),
+                Ok(rects) => gathers.push(SampleGather { fill: f, plane: "cmask", map: metaclear::SampleMap::zero(t.samples), step: 1, rects }),
                 Err(why) => {
                     self.fill_line(format!("meta fill #{} cmask {:#x}+{:#x} word {:#010x}: target {:#x} {:?} not cleared ({why})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format));
                     self.meta_unresolved(t.base, why);
@@ -1326,6 +1372,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let f = match found {
             metaclear::Found::Whole(f) => f,
             metaclear::Found::Partial(f) => {
+                // ALIAS-07b: part of each layer's HTILE words filled by a known word: the tiles it names (`alias/htile_part.rs`); any other state
+                // keeps the refusal below, counted by the reason.
+                if htile && self.htile_partial(io, t, m, slices, lo, size).is_ok() {
+                    return;
+                }
                 self.fill_line(format!("meta fill #{} {what} {lo:#x}+{size:#x}: target {:#x} {:?} not cleared ({})", f.index, t.base, t.format, metaclear::name::FILL_PARTIAL));
                 self.meta_unresolved(t.base, metaclear::name::FILL_PARTIAL);
                 return;
@@ -1333,10 +1384,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             metaclear::Found::None => return,
         };
         let head = format!("meta fill #{} {what} {lo:#x}+{size:#x} word {:#010x}: target {:#x} {:?}", f.index, f.word, t.base, t.format);
-        let device = self.device();
+        // The device is only the colour clear's (a DCC word); an HTILE word is recorded through the recorder, so it asks for none (ALIAS-07b).
+        let device = matches!(m.kind, MetaKind::Dcc { .. }).then(|| self.device());
         let Some(e) = self.active.surfaces.get_mut(&t.base) else { return };
         match m.kind {
             MetaKind::Dcc { comp_swap, words, shared } => {
+                let Some(device) = device else { return };
                 if e.layers != t.layers || !e.aspect.contains(vk::ImageAspectFlags::COLOR) {
                     self.fill_line(format!("{head} not cleared ({})", metaclear::name::EXTENT_UNPROVEN));
                     self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
@@ -1379,6 +1432,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } => {
                 let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.format) {
                     Ok(c2) => c2,
+                    // ALIAS-07b: a word that is not the whole fast-clear word may still be Mesa's clear or uncompressed word for one aspect.
+                    Err(metaclear::name::HTILE_WORD) => return self.htile_by_parts(io, t, m, f, slices, &head),
                     Err(why) => {
                         // An uncompressed word is no clear but it says the data bytes are plain texels (`images/metastate.rs`, ALIAS-12).
                         if slices.is_none() && crate::gpu::native_frame::images::refill::metastate::htile_uncompressed(f.word, !tile_stencil_disabled) {
@@ -1390,34 +1445,42 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         return;
                     }
                 };
-                let clear_layers = slices.unwrap_or((0, t.layers));
-                if let Err(why) = e.check_htile_clear(m, t, clear_layers, c2) {
-                    self.meta_unresolved(t.base, why);
-                    return;
-                }
-                let slices = (clear_layers != (0, e.layers)).then_some(clear_layers);
-                // The layout without stencil results covers the depth plane only: the stencil plane is not touched.
-                let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
-                let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
-                let range = layers_range(full_range(aspect, e.levels, e.layers), slices);
-                if !io.rec.graphics_queue() {
-                    let why = name::IMAGE_DEPTH_CLEAR_QUEUE;
-                    io.holes.hole(Hole::new(why, t.base));
-                    self.fill_line(format!("{head} not cleared ({why})"));
-                    self.meta_unresolved(t.base, why);
-                    return;
-                }
-                if !Self::record_depth_clear(io, e, range, value) {
-                    return;
-                }
-                if D::WHAT_IF {
-                    writer_spans::transfer_clear(io.rec, e, range, Some((f.lo, f.hi)));
-                }
-                let (lo, hi) = m.void_range();
-                self.refills.meta.take(lo, hi);
-                self.after_htile_clear(t.base, c2, slices, f, &head);
+                self.htile_record_clear(io, t, m, f, c2, slices, &head);
             }
         }
+    }
+
+    /// Records the clear an HTILE fill asks for (`c2`) over the bound layers and takes the fill: the part of `meta_clear` every HTILE word that
+    /// names a clear shares.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::gpu::native_frame::images) fn htile_record_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill, c2: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str) {
+        let Some(e) = self.active.surfaces.get_mut(&t.base) else { return };
+        let clear_layers = slices.unwrap_or((0, t.layers));
+        if let Err(why) = e.check_htile_clear(m, t, clear_layers, c2) {
+            self.meta_unresolved(t.base, why);
+            return;
+        }
+        let slices = (clear_layers != (0, e.layers)).then_some(clear_layers);
+        // The layout without stencil results covers the depth plane only: the stencil plane is not touched.
+        let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+        let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
+        let range = layers_range(full_range(aspect, e.levels, e.layers), slices);
+        if !io.rec.graphics_queue() {
+            let why = name::IMAGE_DEPTH_CLEAR_QUEUE;
+            io.holes.hole(Hole::new(why, t.base));
+            self.fill_line(format!("{head} not cleared ({why})"));
+            self.meta_unresolved(t.base, why);
+            return;
+        }
+        if !Self::record_depth_clear(io, e, range, value) {
+            return;
+        }
+        if D::WHAT_IF {
+            writer_spans::transfer_clear(io.rec, e, range, Some((f.lo, f.hi)));
+        }
+        let (lo, hi) = m.void_range();
+        self.refills.meta.take(lo, hi);
+        self.after_htile_clear(t.base, c2, slices, f, head);
     }
 
     pub(in crate::gpu::native_frame::images) fn after_htile_clear(&mut self, base: u64, clear: metaclear::DepthClear, slices: Option<(u32, u32)>, fill: metaclear::MetaFill, head: &str) {
@@ -1646,8 +1709,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         let how = if reversed { format!("{}; {}: alpha on channel 0 of a reversed swap", name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, name::TEXTURE_DCC_CLEAR_REVERSED_SWAP) } else { name::TEXTURE_DCC_CLEAR_VIEW_FORMAT.to_string() };
                         self.fill_line(format!("{head} cleared to code {:#04x} in the T# format ({how})", f.word & 0xFF));
                     }
-                    // The value is in the T#'s stored channel order; the image's Vulkan format may hold the channels in another (`vkformat`).
-                    Some(if s.chan == vkformat::IDENTITY_CHAN { value } else { metaclear::clear_in_components(value, s.chan) })
+                    Some(dcc_value_in_image_order(s, value))
                 }
                 Err(why) => {
                     self.fill_line(format!("{head} not cleared ({why})"));
@@ -1660,6 +1722,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
     }
+}
+
+/// The clear value a DCC code means for the texture `s`, in the T#'s own format and number kind (`metaclear::dcc_clear_view`; the alpha of a mixed code on
+/// the T#'s own `Alpha is on MSB` bit), in the image's channel order. The one rule of a code's value: a proven fill (`texture_dcc_clear`) and the keys
+/// the game's memory holds (`dcckeys.rs`) both take it here.
+pub(in crate::gpu::native_frame::images) fn dcc_code_value(s: &TextureSpec, code: metaclear::DccCode) -> Result<vk::ClearColorValue, &'static str> {
+    metaclear::dcc_clear_view(code, s.t.format, s.t.raw[6] & DCC_ALPHA_ON_MSB != 0).map(|value| dcc_value_in_image_order(s, value))
+}
+
+/// The value is in the T#'s stored channel order; the image's Vulkan format may hold the channels in another (`vkformat`).
+fn dcc_value_in_image_order(s: &TextureSpec, value: vk::ClearColorValue) -> vk::ClearColorValue {
+    if s.chan == vkformat::IDENTITY_CHAN { value } else { metaclear::clear_in_components(value, s.chan) }
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {

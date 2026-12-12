@@ -47,7 +47,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Whether a use of the view `v` of a bindless slot owes a refill: a marked cell of its levels and layers, or its stencil plane marked.
     fn refill_slot_owed(&self, v: &ViewInfo) -> bool {
         if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
-            return self.active.surfaces.get(&v.base).is_none_or(|e| e.image != v.image || e.stencil.is_none_or(|(plane, _)| self.refills.refill.stencil.contains(&plane)));
+            return self.active.surfaces.get(&v.base).is_none_or(|e| e.image != v.image || e.stencil.is_none_or(|(plane, _)| self.refills.refill.stencil.contains(&plane)))
+                || self.stencil_debt(v.base);
         }
         let hi = v.levels.0.saturating_add(v.levels.1.max(1) - 1);
         self.refill_view_owed(v.base, (v.levels.0, hi), v.layers)
@@ -116,6 +117,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for v in views {
             if !seen.insert((v.image, v.base, v.levels, v.layers, v.aspect)) {
                 continue;
+            }
+            if v.aspect == vk::ImageAspectFlags::STENCIL.as_raw() {
+                // The stencil layers other surfaces' writes left (ALIAS-09b) are filled before the view is read.
+                self.stencil_refill(io, v.base)?;
             }
             let mut checked = self.refill_check_plane(io.arena, v);
             // A buffer write over a stencil plane that nothing ever wrote is the arena's to give: copied into the aspect first (`heldstencil.rs`).

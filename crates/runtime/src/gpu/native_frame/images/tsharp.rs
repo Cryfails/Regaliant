@@ -111,7 +111,7 @@ pub(super) const INERT: [(usize, u32, &str); 6] = [
 /// The census rows of one T# use: which of `INERT` hold a nonzero bit (bit i of the result is `INERT[i]`), plus bit 6 for ARRAY_PITCH bits the type does
 /// not describe (`array_pitch_inert`), bit 7 for a BASE_LEVEL, LAST_LEVEL or MAX_MIP clamped into the chain (`mip_range_clamped`, R8),
 /// bit 8 for the HEIGHT of a 1D T# (`noted_t_1d_height`, R6), bit 9 for a FORMAT id no AMD table defines (read as INVALID, R4), bit 10 for a DST_SEL of 3 (read as ONE,
-/// R5b) and bit 11 for an unbound resource (FORMAT INVALID or undefined, a stand-in image, R3). Pure.
+/// R5b) bit 11 for an unbound resource (FORMAT INVALID or undefined, a stand-in image, R3) and bit 12 for a MIN_LOD past a multi-level view (the sampler's clamp, `sampler_lod_floor`). Pure.
 pub(super) fn inert_notes(words: &[u32; 8]) -> u16 {
     let mut bits = 0u16;
     for (i, &(w, mask, _)) in INERT.iter().enumerate() {
@@ -131,6 +131,8 @@ pub(super) fn inert_notes(words: &[u32; 8]) -> u16 {
     bits |= u16::from(!format_defined(format as u16)) << 9;
     bits |= u16::from((0..4).any(|i| (words[3] >> (3 * i)) & 7 == 3)) << 10;
     bits |= u16::from(is_unbound(words)) << 11;
+    // Bit 12: a T# MIN_LOD past a multi-level view, which the sampler clamps (`sampler_lod_floor`, covdesc2t6 R1).
+    bits |= u16::from(sampler_lod_floor(words) != 0) << 12;
     bits
 }
 
@@ -345,6 +347,16 @@ pub(super) fn volume_uav_refusal(t: &Tsharp, storage: bool, sliced: bool) -> Opt
 /// can be made of it (a sliced view needs `sliceCount` of at least 1), so it is `texture_3d_slice_view_unavailable` (`volume_uav_refusal`).
 pub(super) fn volume_window(t: &Tsharp) -> (u32, u32) {
     if volume_uav(t) && t.base_array != 0 && t.base_array < t.depth { (t.base_array, t.depth - t.base_array) } else { (0, 0) }
+}
+
+/// The T# of a volume of `depth` slices at level 0 and `levels` levels that a 3D UAV T# of a level above 0 names (covdesc2t4): the volume's own depth and chain, the T#'s base level
+/// as the view's one level, the T# an SRV of the volume would be (base array 0, SRV). Pure.
+fn volume_level_words(tsharp: &[u32; 8], t: &Tsharp, depth: u32, levels: u32) -> [u32; 8] {
+    let mut w = *tsharp;
+    w[4] = (w[4] & !(0x1fff | (0x1fff << 16))) | (depth - 1);
+    w[5] = (w[5] & !(1 | (0xf << 4))) | ((levels - 1).min(15) << 4);
+    w[3] = (w[3] & !(0xf << 16)) | (t.base_level << 16);
+    w
 }
 
 // (w6 bits 31:15 and w7 are listed above and not refused: the DCC and compressed-write fields, `unread_fields`.)
@@ -757,6 +769,15 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool, 
     if past && !other && last == t.base_level * 256 {
         return Ok(0);
     }
+    // MIN_LOD past a multi-level view that the one view cannot carry: samples mixed with fetches or stores (the view carries no clamp for the fetch), or a device without
+    // the view's `minLod` (covdesc2t6 R1, owner G397). The PC way is the SAMPLER's clamp, not the view's: Vulkan's level selection `d' = max(level_base + clamp(lambda, 0, q),
+    // minLod_imageView)` takes `lambda` after the sampler's `minLod` and `maxLod` clamp (`lambda' = clamp(lambda, minLod_sampler, maxLod_sampler)`), so a sampler whose `minLod` and
+    // `maxLod` are `q` (the view's last level in view space) selects level `q` for every sample and gather, and a texel fetch ignores the sampler, so it reads the level its
+    // operand names. The view then carries none (Ok(0)) and the sampler of each (T#, S#) pair carries `sampler_lod_floor` (`SampleUses::lod_floor`; one stored program form
+    // serves every clamp, G254). An `other` use (atomics, resource info, a LOD query) reports a LOD or writes, which no source gives under the clamp: it keeps its refusals.
+    if past && sample_like && !other && !(sample_only && supported) {
+        return Ok(0);
+    }
     if !supported {
         return Err(name::TEXTURE_MIN_LOD);
     }
@@ -765,6 +786,43 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool, 
         (true, true) => Ok(last),
         (true, false) => Err(name::TEXTURE_MIN_LOD_RANGE),
     }
+}
+
+/// The minimum LOD a SAMPLER carries for the T# `raw` that a sampled view of it reads, in 1/256 of a LOD in the view's space (0.0 = BASE_LEVEL, as Vulkan's
+/// `minLod` and `maxLod` of a sampler): the view's last level, `(LAST_LEVEL - BASE_LEVEL) * 256`, when the T# MIN_LOD is past it (`view_min_lod`; RDNA2 ISA Table 45
+/// "min lod ... 4.8" is the lower clamp of the LOD a sampling instruction computes, so a MIN_LOD at or above the view's last level selects that level in both mip modes),
+/// and 0 (no clamp: the sampler is the S#'s own) for every other T#. The sampler's `minLod` and `maxLod` are both set to it (`sampler_inner_with`): Vulkan clamps
+/// the sample's LOD into `[minLod, maxLod]`, so the level selected is the last one whatever the S# range and the computed LOD are, and a one level view, a T# with
+/// MIN_LOD at or below its BASE_LEVEL (the clamp never acts: `view_min_lod`) and an MSAA type (types 14 and 15 are fetched, never filtered) keep 0. The T# MIN_LOD is
+/// counted from level 0 of the image (`view_min_lod`), so past the last level means above `LAST_LEVEL * 256`. Every T# value maps (0 to 4095). Pure.
+/// Cost: one decode and two compares per pair or table entry when a sampler is chosen for it (once per stage build of a draw, once per dispatch), nothing per draw beyond.
+pub fn sampler_lod_floor(raw: &[u32; 8]) -> u16 {
+    if matches!(raw[3] >> 28, 14 | 15) {
+        return 0;
+    }
+    let t = Tsharp::decode(raw);
+    // The view's own range (`view_range`: LAST_LEVEL and MAX_MIP taken into the chain), the same `view_levels` `view_min_lod` is given by the image store.
+    let (first, last) = view_range(&t);
+    let q = last - first;
+    if q == 0 || t.min_lod <= (t.base_level + q) * 256 {
+        return 0;
+    }
+    (q * 256) as u16
+}
+
+/// The sampler state of `spec` under the T# MIN_LOD clamp `floor` (`sampler_lod_floor`; 0 returns the spec as it is): Vulkan's sampler `minLod` and `maxLod` are both the floor, so the
+/// LOD of every sample and gather is clamped to the view's last level (Vulkan, "LOD Operation": `lambda'` is `lod_max` above `maxLod`, `lod_min` below `minLod`, with `lod_min` and `lod_max` the sampler's `minLod` and `maxLod`; then "Image Level(s) Selection":
+/// `d' = max(level_base + clamp(lambda, 0, q), minLod_imageView)`; with `lambda' = q` and `q` the view's last level index, level `q` is chosen in both mip modes; a mip filter of
+/// none, whose recipe is `[minLod, minLod + 0.25]`, still rounds to `q`). A sampler of unnormalized coordinates must have `minLod` and `maxLod` zero (VkSamplerCreateInfo valid usage for `unnormalizedCoordinates`) and
+/// its views are one level (`unnorm_verdict`), which has no floor: reached only by a caller that broke that rule, refused by name. Cost: a compare; two stores when the floor is set.
+pub(super) fn lod_floor_spec(spec: rres_sampler::SamplerSpec, floor: u16) -> Result<rres_sampler::SamplerSpec, &'static str> {
+    if floor == 0 {
+        return Ok(spec);
+    }
+    if spec.unnormalized {
+        return Err(name::TEXTURE_MIN_LOD_RANGE);
+    }
+    Ok(rres_sampler::SamplerSpec { min_lod: u32::from(floor), max_lod: u32::from(floor), ..spec })
 }
 
 /// One DST_SEL component selector (3 bits, RDNA2 ISA Table 45 DST_SEL_X/Y/Z/W): 0 is 0, 1 is 1, 4 to 7 are X, Y, Z, W. 2 is `SQ_SEL_N_BC_1` (PAL
@@ -1715,6 +1773,25 @@ pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRang
     }
 }
 
+/// The guest memory a T# covers as a command reads it (`texture_bytes`) with the volume of a 3D UAV T# of a level above 0 taken from the image store's creation record
+/// (`ImageStore::uav_span_words`): ONE rule for a dispatch's image, a draw's storage image and a skipped command's, so a draw and a dispatch of one T# name the same bytes
+/// (covdesc2t5). `write`: the T# is stored through. Where the store holds no such volume the span is the named `texture_3d_uav_depth_unknown`, never the T#'s own window geometry.
+/// Cost: three compares per image (a map lookup for the named form).
+pub fn texture_span(images: &dyn super::issue::seam::ImageStore, words: &[u32; 8], write: bool) -> Result<super::compute::GuestRange, &'static str> {
+    match images.uav_span_words(words, write)? {
+        Some(volume) => texture_bytes(&volume),
+        None => texture_bytes(words),
+    }
+}
+
+/// [`texture_span`] for the memory a skipped command's shader store may write ([`texture_write_bytes`]); `write` is always true.
+pub fn texture_write_span(images: &dyn super::issue::seam::ImageStore, words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    match images.uav_span_words(words, true)? {
+        Some(volume) => texture_write_bytes(&volume),
+        None => texture_write_bytes(words),
+    }
+}
+
 /// A 3D volume's memory (every level), from AMD's address library (`Lib::ComputeBlockDimensionForSurf`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`):
 /// a thick mode (5, 9, 17, 21, 25, 26) has the block `Block1K_3d[element]` grown evenly over width, height and depth (the odd bit to depth
 /// first, then height), a thin mode (24, 27) the 2D block with depth 1 (`detile::volume_block_log2`); the pitch and height round up to the
@@ -1904,7 +1981,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // made under the proof of non-volume views, or under one perf_mod, is not handed to a use without it (the count by name and the
         // secondary bias differ), and the S# bit `force_degamma` makes a sampler only under the proof of the sRGB views (else it is refused).
         // The Vulkan sampler of a force-degamma S# is the one of the same words with the bit clear (`sampler_states`): the view is what differs.
-        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view);
+        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view, uses.lod_floor);
         if let Some(&v) = self.sampler_cache.samplers.get(&key) {
             return Ok(v);
         }
@@ -1927,6 +2004,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.sampler_cache.last_sampler_field = r.field;
             rres_sampler::refusal_name(r)
         })?;
+        // The T# MIN_LOD past the view (`sampler_lod_floor`, covdesc2t6 R1): the sampler selects the view's last level, its `minLod` and `maxLod` both the level's index in the
+        // view's space. A spec of an unnormalized-coordinates sampler has LOD 0 to 0 by Vulkan's rule (`unnorm_verdict` proves one level views only), so it cannot hold the clamp:
+        // never reached (a one level view has no floor), and refused by name if it ever is.
+        let spec = lod_floor_spec(spec, uses.lod_floor)?;
         // A state made before (another word set, the same Vulkan sampler): no new object.
         if let Some(&v) = self.sampler_cache.sampler_states.get(&(spec, border)) {
             self.sampler_cache.samplers.insert(key, v);
@@ -2082,6 +2163,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(match key.purpose {
             Purpose::Sampled => vk::ImageUsageFlags::SAMPLED,
             Purpose::Storage => vk::ImageUsageFlags::STORAGE,
+            // An attachment view of an image made for the feedback loop has the loop's usage, which Vulkan asks of the view too
+            // (VUID-VkRenderingAttachmentInfo-imageView-10780: "imageView must have been created with a usage value including
+            // VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT, either VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or ...DEPTH_STENCIL_ATTACHMENT_BIT, and
+            // either VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT or VK_IMAGE_USAGE_SAMPLED_BIT"). Every other view is made as it was.
+            Purpose::Color if e.feedback == Feedback::Made => vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT,
             Purpose::Color => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             Purpose::Depth => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
         });
@@ -2140,12 +2226,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// T# of a level above 0 used for a store (every other T# is unchanged). Cost: three compares per 3D T#; one map lookup for the named form.
     pub(super) fn resolve_volume_uav_level(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<([u32; 8], (u32, u32))>, &'static str> {
         let t = Tsharp::decode(tsharp);
-        if !(write && volume_uav(&t) && t.base_level != 0) {
-            return Ok(None);
-        }
-        let e = self.active.surfaces.get(&t.base).filter(|e| e.volume && e.levels > t.base_level && (e.width, e.height) == (t.width, t.height) && e.depth >= 1);
-        let Some(e) = e else { return Err(name::TEXTURE_3D_UAV_DEPTH) };
-        let level_depth = (e.depth >> t.base_level).max(1);
+        let Some((depth, levels)) = self.volume_uav_record(&t, write)? else { return Ok(None) };
+        let level_depth = (depth >> t.base_level).max(1);
         if t.depth > level_depth {
             return Err(name::TEXTURE_3D_UAV_WINDOW);
         }
@@ -2154,12 +2236,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if t.base_array >= t.depth || (!whole && !sliced) {
             return Err(name::TEXTURE_3D_SLICE_VIEW);
         }
-        let mut w = *tsharp;
-        // The volume's own depth and chain, the view's one level, the T# an SRV of the volume would be (base array 0, SRV).
-        w[4] = (w[4] & !(0x1fff | (0x1fff << 16))) | (e.depth - 1);
-        w[5] = (w[5] & !(1 | (0xf << 4))) | ((e.levels - 1).min(15) << 4);
-        w[3] = (w[3] & !(0xf << 16)) | (t.base_level << 16);
-        Ok(Some((w, if whole { (0, 0) } else { (t.base_array, t.depth - t.base_array) })))
+        Ok(Some((volume_level_words(tsharp, &t, depth, levels), if whole { (0, 0) } else { (t.base_array, t.depth - t.base_array) })))
+    }
+
+    /// The creation record (depth at level 0, levels) of the volume a 3D UAV T# of a level above 0 names (covdesc2t4): None for every other T# (not a store, not a 3D UAV, level 0), the
+    /// named `texture_3d_uav_depth_unknown` where the store holds no chain image of that base and size (the fields of the T# cannot fix depth0, `resolve_volume_uav_level`). Cost: three
+    /// compares, and one map lookup for the named form.
+    fn volume_uav_record(&self, t: &Tsharp, write: bool) -> Result<Option<(u32, u32)>, &'static str> {
+        if !(write && volume_uav(t) && t.base_level != 0) {
+            return Ok(None);
+        }
+        let e = self.active.surfaces.get(&t.base).filter(|e| e.volume && e.levels > t.base_level && (e.width, e.height) == (t.width, t.height) && e.depth >= 1);
+        e.map(|e| Some((e.depth, e.levels))).ok_or(name::TEXTURE_3D_UAV_DEPTH)
+    }
+
+    /// The words the memory of a 3D UAV T# of a level above 0 is read by, everywhere a command's byte range or taint is taken (`texture_bytes`, `texture_write_bytes`: a draw's
+    /// storage image, a dispatch's, a skipped command's stores, covdesc2t5): the volume the store holds, whole (`volume_level_words`), with no check of the window of slices (the
+    /// bytes of the volume do not depend on the view, so a device without the sliced view still has its span). None for every other T#; the named `texture_3d_uav_depth_unknown`
+    /// where the store holds no such volume (the T#'s own geometry would name the wrong bytes: it holds a window of one level, not the volume). Cost: as `volume_uav_record`.
+    pub(super) fn uav_span_words(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
+        let t = Tsharp::decode(tsharp);
+        Ok(self.volume_uav_record(&t, write)?.map(|(depth, levels)| volume_level_words(tsharp, &t, depth, levels)))
     }
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
@@ -2394,6 +2491,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Metadata a whole proven fill says is uncompressed: the data bytes are plain texels, no start hole (covdesc2t3 R24, `texture_dcc_plain`).
             let dcc_plain = no_data_fill && dcc_clear.is_none() && self.texture_dcc_plain(&s);
             let dcc_saved = no_data_fill && dcc_clear.is_none() && !self.dcc_meta_touched(&s) && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
+            // fixlive5: the keys the game's own memory holds (live engine only, `dcckeys.rs`) prove the contents of a texture no fill of this engine did.
+            let keys = if self.retirement.live_retire && no_data_fill && dcc_clear.is_none() && !dcc_plain && !dcc_saved && !gpu_produced(io.arena.save_hole_at(t.base)) {
+                self.texture_dcc_from_keys(io.arena, &s)
+            } else {
+                refill::dcckeys::KeysMade::Hole
+            };
+            // fixlive5b: keys of different kinds make the plain upload first and the compose over it (`dcccompose.rs`); its scratch images are made before the texture.
+            let (keys, compose_scratches) = self.texture_dcc_compose_prepare(&s, keys);
+            let (dcc_clear, dcc_plain) = match &keys {
+                refill::dcckeys::KeysMade::Clear(value) => (Some(*value), dcc_plain),
+                refill::dcckeys::KeysMade::Plain | refill::dcckeys::KeysMade::Compose(_) => (dcc_clear, true),
+                refill::dcckeys::KeysMade::Hole => (dcc_clear, dcc_plain),
+            };
             let plan = Plan {
                 base: t.base,
                 format: twin.unwrap_or(s.format),
@@ -2423,7 +2533,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.active.store_only_maker = write && !reads;
             let made = self.create_reshaped(io, plan, unproven);
             self.active.store_only_maker = false;
-            made?;
+            if let Err(why) = made {
+                if let Some(scratches) = compose_scratches {
+                    self.dcc_compose_abandon(scratches);
+                }
+                return Err(why);
+            }
+            self.texture_dcc_keys_made(&s, &keys);
+            self.texture_dcc_compose_apply(io, t.base, &keys, compose_scratches)?;
             if D::WHAT_IF && dcc_clear.is_some() {
                 let e = &self.active.surfaces[&t.base];
                 let source = texture_dcc_meta(&s).ok().and_then(|(base, len)| Some((base, base.checked_add(len)?)));
@@ -2437,6 +2554,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // The image just made is the depth image of the T#'s bytes: it is read through its depth aspect.
                 self.count_device_value(t.base, &s, write, uses);
                 return self.depth_plane_surface(t.base, &s, min_lod);
+            }
+        }
+        // fixlive5: a store through a DCC T# changes the keys the PS5 holds and the engine keeps images plain: the game's memory no longer says what the
+        // metadata is (`dcckeys.rs`). Noted after the image decision, so the store's own creation was judged on the keys before the store.
+        if write {
+            if let Some((first, end)) = texture_dcc_write_void(&t.raw, Some(&s)) {
+                self.meta_writes_note(first, end);
             }
         }
         self.count_device_value(t.base, &s, write, uses);

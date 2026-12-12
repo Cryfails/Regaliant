@@ -89,7 +89,7 @@ pub(crate) fn picture_batches() -> Vec<WitnessBatch> {
     // an empty argument copy and cannot dereference the unused source.
     let args = Job::args(ArgsJob {
         src: device.buffer_address(buffer), guest: 0x10_0000, form: rdna::kernels::ARGS_FORM_DISPATCH,
-        count: 0, flags: 0, src_stride: 12, dst_stride: 12, index_elems: 0, count_src: 0, count_dst: 0, tail_dst: 0, partial: 0,
+        count: 0, flags: 0, src_stride: 12, dst_stride: 12, index_elems: 0, count_src: 0, count_dst: 0, tail_dst: 0, empty_last: 0,
         limits: [1; 3], local: [1; 3],
     }, (buffer, 16));
     for sequence in [vec![args.clone()], vec![good, args]] {

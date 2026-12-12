@@ -334,8 +334,9 @@ fn color_target_view_checked<const OBSERVE: bool>(view: u32, attrib: u32, attrib
     let chain = mip_chain_refusal(max_mip, log_frags, w0, h0);
     let chain_ok = checks.require_field(TargetField::ColorMaxMip { attrib2, log_frags }, chain.unwrap_or(name::TARGET_MIP_CHAIN_PAST_EXTENT), "CB_COLOR_ATTRIB2.MAX_MIP")?;
     let resource = checks.require_field(TargetField::ColorResource(attrib3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.RESOURCE_TYPE")?;
+    let sw_mode = checks.require_field(TargetField::ColorSwMode(attrib3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.COLOR_SW_MODE")?;
     let slices = checks.require_field(TargetField::ColorOrder(first, last), name::TARGET_VIEW, "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START")?;
-    Ok((mip && chain_ok && resource && slices).then_some(TargetView { first, last, mip: level, levels: max_mip + 1 }))
+    Ok((mip && chain_ok && resource && sw_mode && slices).then_some(TargetView { first, last, mip: level, levels: max_mip + 1 }))
 }
 
 /// RESOURCE_TYPE 0, 1 and 2 are the image rule's (`color_form`: a volume is a 3D image with 2D array views); 3 names no PAL image type (`ImageType` is 0, 1,
@@ -352,6 +353,15 @@ fn color_resource_supported(encoding: u32) -> bool {
 // fragment count with every flag value is taken (covcb2m, rows CB_COLORn_INFO FAST_CLEAR and COMPRESSION): there is no rule row for it. The guest
 // bytes of such a surface are the console's compressed storage: `TargetSpec::compressed` (set by these flags too) gives it the start hole
 // `target_dcc`, and a base word is read only for a plane its flag names (`colorproof::aux_planes`).
+
+/// CB_COLORn_ATTRIB3.COLOR_SW_MODE (bits 18:14, Mesa `gfx103.json` type CB_COLOR0_ATTRIB3) is a field of its own at the view: every one of its 32
+/// values names a surface layout (AMD `ADDR_SW_MODE`), so the field is named and never refused here. Which modes the guest surface has a layout
+/// for is the guest sync's refusal (`image_guest_layout_unknown`, `swizzle_mode_not_on_chip`), which stays the first stop of a mode with none
+/// (covcb2t2r2b: no target decode refusal comes before it).
+#[inline(always)]
+fn color_sw_mode_named(_value: u32) -> bool {
+    true
+}
 
 /// DB_DEPTH_VIEW.MIPID (bits 29:26) of a view word.
 #[inline(always)]
@@ -393,6 +403,7 @@ enum TargetField {
     /// CB_COLORn_ATTRIB2 (MAX_MIP with the level-0 extent) and the log2 of the fragments: the chain can be an image.
     ColorMaxMip { attrib2: u32, log_frags: u32 },
     ColorResource(u32),
+    ColorSwMode(u32),
     ColorOrder(u32, u32),
     DepthMip { level: u32, max_mip: u32 },
     /// DB_Z_INFO (MAXMIP, NUM_SAMPLES) and DB_DEPTH_SIZE_XY (the level-0 extent).
@@ -418,6 +429,7 @@ fn target_field_predicate<P: rdna::seal::EvaluationPolicy>(
             mip_chain_refusal(max_mip, log_frags, w0, h0).is_none()
         }
         TargetField::ColorResource(value) => color_resource_supported((value >> 24) & 3),
+        TargetField::ColorSwMode(value) => color_sw_mode_named(value),
         TargetField::ColorOrder(first, last) => last >= first,
         TargetField::DepthMip { level, max_mip } => level <= max_mip,
         TargetField::DepthMaxMip { zinfo, size } => {
@@ -626,6 +638,7 @@ fn target_field_partition(
                 .all(|(attrib2, class, pass)| check(TargetField::ColorMaxMip { attrib2, log_frags }, class, pass))
         }
         "CB_COLOR_ATTRIB3.RESOURCE_TYPE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x1000000, "accepted", true), (0x2000000, "accepted", true), (0x3000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorResource(word), class, pass)),
+        "CB_COLOR_ATTRIB3.COLOR_SW_MODE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x4000, "accepted", true), (27 << 14, "accepted", true), (0x7c000, "accepted", true)].into_iter().all(|(word, class, pass)| check(TargetField::ColorSwMode(word), class, pass)),
         "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorOrder(word, 0), class, pass)),
         "DB_DEPTH_VIEW.MIPID" if !regs.proven_addr(0x28008) => {
             let max_mip = target_word(regs, 0x28040).map_or(0, |word| (word >> 16) & 0xF);
@@ -658,6 +671,7 @@ pub(in crate::gpu::native_frame) fn seal_target_fields_fixture() -> rdna::seal::
         ("draw.color.view_mip", "CB_COLOR_VIEW.MIP_LEVEL", false),
         ("draw.color.max_mip", "CB_COLOR_ATTRIB2.MAX_MIP", false),
         ("draw.color.resource_type", "CB_COLOR_ATTRIB3.RESOURCE_TYPE", false),
+        ("draw.color.sw_mode", "CB_COLOR_ATTRIB3.COLOR_SW_MODE", false),
         ("draw.color.slice_order", "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START", false),
         ("draw.depth.view_mip", "DB_DEPTH_VIEW.MIPID", true),
         ("draw.depth.max_mip", "DB_Z_INFO.MAXMIP", true),
@@ -674,6 +688,33 @@ pub(in crate::gpu::native_frame) fn seal_target_fields_fixture() -> rdna::seal::
         }
     }
     scope.take_sealed()
+}
+
+const SW_MODE_PREMISES: &str = "CB_COLOR_ATTRIB3.COLOR_SW_MODE (bits 18:14) of a written colour slot, every one of its 32 encodings";
+const SW_MODE_CLASSES: &[(&str, &str)] = &[
+    ("slot0", "accepted"), ("slot1", "accepted"), ("slot2", "accepted"), ("slot3", "accepted"),
+    ("slot4", "accepted"), ("slot5", "accepted"), ("slot6", "accepted"), ("slot7", "accepted"),
+];
+
+/// covcb2t2r2b: COLOR_SW_MODE is a named field whose every encoding the decode accepts, so its row has one side only; this is its domain proof
+/// (the sealed rows, `draw.color.sw_mode`, are the `accepted` class of each slot).
+#[cfg(test)]
+pub(crate) const COLOR_SW_MODE_PROOF: crate::seal_audit::DomainProof<'static> = crate::seal_audit::DomainProof {
+    row: RowKey { family: "wifdraw", owner: "images/target_spec.rs::target_requirement", check: "draw.color.sw_mode",
+        part: "slot or depth part 8", prerequisite: "CB_COLOR_ATTRIB3.COLOR_SW_MODE" },
+    direction: crate::seal_audit::Direction::PassesForAll,
+    predicate: "draw.target.field", branch: "draw.target.field.accept",
+    source: "AMD Mesa gfx103.json and AGC register provenance",
+    premises: SW_MODE_PREMISES, classes: SW_MODE_CLASSES,
+    exclusion: "COLOR_SW_MODE is a 5 bit field and every one of its 32 values names a surface layout (AMD ADDR_SW_MODE): the decode never refuses it. A mode with no addrlib layout is refused at guest sync (`image_guest_layout_unknown`), the first stop of such a mode, so no decode refusal comes before it.",
+    test: "seal_target_fields_fixture", executable: prove_color_sw_mode,
+    earlier_stop: None, stop_inputs: &[],
+};
+
+#[cfg(test)]
+fn prove_color_sw_mode(classes: &[(&str, &str)], premises: &str) -> bool {
+    classes == SW_MODE_CLASSES && premises == SW_MODE_PREMISES
+        && (0..32u32).all(|mode| admit_target_field(&mut Evaluation::off(), TargetField::ColorSwMode(mode << 14)))
 }
 
 fn target_word(regs: &Regs, addr: u32) -> Option<u32> {
@@ -733,6 +774,10 @@ fn target_requirement(regs: &Regs, slot: Option<u32>, field: &'static str, pass:
         "CB_COLOR_ATTRIB3.RESOURCE_TYPE" => ("draw.color.resource_type", {
             let value = word(a3).map(|word| (word >> 24) & 3);
             (wifdraw::field(value, 4, color_resource_supported), value.map(u64::from))
+        }),
+        "CB_COLOR_ATTRIB3.COLOR_SW_MODE" => ("draw.color.sw_mode", {
+            let value = word(a3).map(|word| (word >> 14) & 31);
+            (wifdraw::field(value, 32, |_| true), value.map(u64::from))
         }),
         "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" => ("draw.color.slice_order", ordered(view)),
         "DB_DEPTH_VIEW.MIPID" => ("draw.depth.view_mip", (mip_level_outcome(word(0x28008).map(depth_view_level), word(0x28040).map(|word| (word >> 16) & 0xF), pass), None)),
@@ -1864,7 +1909,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     if let Some(e) = held_depth {
                         let remake = e.samples > 1 && !e.locations && locations == Some(true);
                         let missing_locations = e.samples > 1 && !e.locations && locations.is_none();
-                        if e.layers < t.layers || remake {
+                        // The bind's own remake for the attachment feedback loop (`materialize_target`): the same growth preflight, `locations` unchanged.
+                        let feedback_remake = e.feedback == Feedback::Asked;
+                        if e.layers < t.layers || remake || feedback_remake {
                             let visit = if path_proved && layout.resized(layers).is_ok() { shadow.as_deref_mut() } else { None };
                             let growth = self.target_growth::<true>(t.base, t.layers.max(e.layers), remake, rec, || locations == Some(true), visit, true);
                             if let Err(n) = growth {
@@ -2048,6 +2095,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if let Ok(size) = meta.size {
                 self.meta_note_dcc(target.base, meta.base, size);
             }
+            // The draws through the bind change the keys: the game's memory no longer holds them (`images/dcckeys.rs`).
+            let (first, end) = meta.void_range();
+            self.meta_writes_note(first, end);
         }
         let (surface, _) = match self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false, shadow.as_deref_mut(), slot as u8, colour_clear) {
             Ok(target) => target,
@@ -2229,6 +2279,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // Every logical sample reads physical sample 0, with no clear of the colour beside it: no clear, the samples are gathered from sample 0
                 // (`meta_cmask_unchanged`, `samplemap.rs`).
                 Ok(metaclear::CmaskState::Fmask0ColorExpanded) => return Ok(None),
+                // A word whose nibbles differ is a fill of tiles in different states: the pixels of the tiles each nibble is for are cleared, gathered or left
+                // as they are, as a fill of part of the plane (`partclear.rs`, addrlib's CMASK pattern table).
+                Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED) => Err(metaclear::name::FILL_PARTIAL),
                 Err(why) => Err(why),
             },
             // Both callers obtain this metadata from `color_clear_meta`.
@@ -2607,6 +2660,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         let meta = meta.filter(|_| t.compressed);
+        if let Some(m) = meta.as_ref() {
+            // The draws through the bind change the HTILE (`images/dcckeys.rs`).
+            let (first, end) = m.void_range();
+            self.meta_writes_note(first, end);
+        }
         // Inert setup has its own admission at the completed bind below. It
         // supplies no target selected for rendering and no draw-bind credit.
         let bind_visit = if INERT { None } else { shadow.as_deref_mut() };
@@ -2786,6 +2844,31 @@ pub fn color_meta_write_void(regs: &Regs, slot: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// The field that keeps colour slot `slot`'s DCC extent unproven (ALIAS-08c), None when the registers prove it: a target spec the registers
+/// do not prove is `Shape`. Counted by name (`alias_dcc_extent_unproven`). Cost: a few register reads, only for a target whose range has no end.
+pub fn dcc_unproven_field(regs: &Regs, slot: u32) -> Option<crate::gpu::native_frame::dccextent::DccField> {
+    use crate::gpu::native_frame::dccextent::{target_dcc_extent, DccField};
+    let Ok(t) = color_target_spec(regs, slot) else { return Some(DccField::Shape) };
+    let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+    let bytes = format_table::color(t.format).filter(|c| !c.compressed()).map_or(0, |c| c.block.bytes);
+    target_dcc_size(&t, bytes, a3).err()
+}
+
+/// The DCC bytes of colour target `t` (`a3` is CB_COLORn_ATTRIB3): [`target_dcc_extent_chain`] over the target's mip chain, the tail level from the
+/// target's own layout (`chain_first_tail`), or the field that keeps it unproven.
+fn target_dcc_size(t: &TargetSpec, bytes: u32, a3: u32) -> Result<u64, crate::gpu::native_frame::dccextent::DccField> {
+    use crate::gpu::native_frame::dccextent::{target_dcc_extent_chain, DccField};
+    let tail = if t.levels == 1 { 1 } else { target_desc(t, false).and_then(|d| chain_first_tail(&d)).map_err(|_| DccField::Shape)? };
+    target_dcc_extent_chain(t.width, t.height, t.layers, bytes, t.sw_mode, a3 & (1 << 30) != 0, (a3 >> 24) & 3, a3 & (1 << 13) != 0, t.levels, tail)
+}
+
+/// The guest base of colour slot `slot`'s image (CB_COLORn_BASE and CB_COLORn_BASE_EXT: `color_target_spec`'s base), whether or not the rest of
+/// its spec is proven.
+pub fn color_image_base(regs: &Regs, slot: u32) -> u64 {
+    let [lo, hi, ..] = color_view_inputs(slot);
+    ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, hi) as u64 & 0xFF) << 40)
+}
+
 /// The HTILE range a draw's write through the depth and stencil target can change, None when the target has no HTILE
 /// (DB_Z_INFO TILE_SURFACE_ENABLE, bit 29). As `color_meta_write_void`, a target whose spec the registers do not prove voids
 /// from its HTILE base on.
@@ -2807,12 +2890,11 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
     let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
     let pipe_aligned = a3 & (1 << 30) != 0;
-    // A chain (MAX_MIP above 0): `HwlComputeDccInfo` with `numMipLevels`, the tail level from the target's own layout (the texture chain's rule).
+    // ALIAS-08c: the extent is addrlib's `HwlComputeDccInfo` for either render-target-optimized X mode (4KB_R_X and 64KB_R_X), a chain (MAX_MIP above 0)
+    // with the tail level from the target's own layout (the texture chain's rule); what the registers leave unproven (VAR_R_X, another mode, a volume,
+    // META_LINEAR) is a named field (`dcc_unproven_field`), the refusal as before.
     let size = format_table::color(t.format).filter(|c| !c.compressed()).ok_or(metaclear::name::EXTENT_UNPROVEN)
-        .and_then(|c| {
-            let tail = if t.levels == 1 { Ok(1) } else { chain_first_tail(&target_desc(t, false)?) };
-            metaclear::dcc_size_chain(t.width, t.height, t.layers, c.block.bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0, t.levels, tail?)
-        });
+        .and_then(|c| target_dcc_size(t, c.block.bytes, a3).map_err(|_| metaclear::name::EXTENT_UNPROVEN));
     let image_base = |s: u32| ((ctx_reg(regs, 0x28C60 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * s) as u64 & 0xFF) << 40);
     let shared = (0..8).filter(|&o| o != slot).any(|o| {
         let oi = ctx_reg(regs, color_info_addr(o));
@@ -3236,7 +3318,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.preflight_imports_for_target::<WHAT_IF>(&t, depth_layout.expect("target proof"), shadow.as_deref_mut())?;
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {
                 let remake = self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
-                if e.layers < t.layers || remake {
+                // An image a draw asked to feed back is made again with the loop's usage bit at the bind below (`regrow`): its preflight is asked here as a growth's is.
+                let feedback_remake = e.feedback == Feedback::Asked;
+                if e.layers < t.layers || remake || feedback_remake {
                     self.target_growth::<WHAT_IF>(t.base, t.layers.max(e.layers), remake, io.rec,
                         || self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom), shadow.as_deref_mut(), false)?;
                 }
@@ -3371,7 +3455,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // A multisampled depth image rendered under custom sample locations has the flag for them (`msaaimg::create_flags`): one made without it
             // is made again, with its layers and contents (`regrow`), the first time it is so rendered.
             let remake = depth && self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
-            if e.layers < held_layers || remake {
+            // An image a draw asked to feed back (`want_feedback`), colour or depth, is made again, once, with the loop's usage bit (`regrow`).
+            let feedback_remake = e.feedback == Feedback::Asked;
+            if e.layers < held_layers || remake || feedback_remake {
                 if let Err(why) = self.regrow(io, t.base, t.layers.max(e.layers), remake) {
                     return Err(self.put_back_planes(planes, why));
                 }

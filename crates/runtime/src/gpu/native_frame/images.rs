@@ -75,6 +75,8 @@ mod samplemap;
 mod target_spec;
 #[cfg(test)]
 pub(in crate::gpu::native_frame) use target_spec::{seal_target_fields_fixture, what_if_target_extent_witnesses};
+#[cfg(test)]
+pub(crate) use target_spec::COLOR_SW_MODE_PROOF;
 mod tsharp;
 mod writer_spans;
 pub(crate) use writer_spans::ImageWrite;
@@ -128,7 +130,7 @@ use super::compute::{At, GuestRange};
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, RefillUse, Span, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FeedbackAsk, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, RefillUse, Span, Surface, Unrun, Use, hole};
 
 #[inline(always)]
 pub(super) fn texture_used_watched(images: &mut dyn ImageStore, io: &mut Io<'_>, words: &[u32; 8], write: bool,
@@ -155,6 +157,12 @@ pub use tsharp::*;
 pub use target_spec::*;
 
 pub(super) mod predicate;
+
+/// Whether the device keeps a float that only passes through a shader as it is (`shaderDenormPreserveFloat32` and `shaderSignedZeroInfNanPreserveFloat32`, the
+/// device's own report, read once): the depth copy kernel (`rdna::kernels::plane_copy`) declares the float controls only then.
+pub(in crate::gpu::native_frame) fn plane_float32_exact() -> bool {
+    depth_layout::plane_msaa::PlaneMsaaOffer::of_device().float32_exact
+}
 use planes::*;
 pub use ledger::*;
 pub use upload::*;
@@ -387,6 +395,9 @@ pub mod name {
     /// (`IMAGE_GUEST_DEPTH_PLANE_SERVED`). The stencil plane's newest bytes are not proven: no write of the stencil aspect is recorded apart from
     /// the depth image's (`WriteLedger` has no planes).
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
+    /// A recorded colour draw's compression words (its DCC range) lie over bytes the engine cannot give: the bytes the console's colour
+    /// compressor wrote are not texels of any image (ALIAS-08, `alias/meta.rs`).
+    pub const IMAGE_GUEST_DCC_UNSERVED: &str = "image_guest_dcc_unserved";
     /// A volume of several levels whose chain has a mip in the tail: the device detiler's volume form has no room for a tail mip's coordinates
     /// (`NativeLayout::device_words`), so the memory is not put in the image's order on the device; the CPU detiler lays the mip out.
     pub const IMAGE_GUEST_VOLUME_TAIL: &str = "image_guest_volume_tail_unserved";
@@ -577,6 +588,8 @@ pub mod name {
     /// A T# whose FORMAT is INVALID (0) or undefined: an unbound resource, which returns 0,0,0,0 (RDNA2 ISA, "A resource set to all zeros acts as an unbound
     /// texture"), made as a 1x1 zero stand-in image of the shader's own dimension (covdesc2t2 R3). Counted per use (defined behavior, not an inert bit).
     pub const NOTED_T_UNBOUND: &str = "noted_t_unbound_resource";
+    /// A T# whose MIN_LOD is past its multi-level view: the sampler of each (T#, S#) pair clamps to the view's last level (`tsharp::sampler_lod_floor`, covdesc2t6 R1). Counted per use.
+    pub const NOTED_T_MIN_LOD_SAMPLER_CLAMP: &str = "noted_t_min_lod_sampler_clamp";
     /// An unbound resource that a shader both stores to and loads from: the stores are dropped and the loads return zero on the console, which one scratch
     /// image cannot give (a load would read what a store wrote): refused by name (covdesc2t2 R3). The PC way is a null storage image descriptor (robustness2
     /// `nullDescriptor`: reads zero, writes discarded), which the image store has no surface for (every surface is a `VkImage` with a layout and a barrier); an integer scratch
@@ -628,9 +641,12 @@ pub mod name {
     pub const DISPATCH_PARTIAL_TAIL: &str = "dispatch_partial_tail";
     pub const DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE: &str = "dispatch_partial_count_without_enable";
     pub const DISPATCH_INDIRECT_THREAD_DIMS_TAIL: &str = "dispatch_indirect_thread_dims_tail";
+    /// A dispatch with PARTIAL_TG_EN and a count of 0 on an axis (covcomp4): the last group of that axis has no threads and the launch has one group less
+    /// on it (`PartialTail::empty_last`, best evidence `partial_count_zero_last_group_empty`). A count of the census, not a gap.
+    pub const DISPATCH_PARTIAL_EMPTY_LAST: &str = "dispatch_partial_empty_last";
     /// The launch rows, in the order `launch_counts` keeps them.
-    pub const LAUNCH_ROWS: [&str; 10] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP,
-        DISPATCH_INITIATOR_RESERVED_INERT, DISPATCH_INITIATOR_RESTORE_INERT, DISPATCH_PARTIAL_TAIL, DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE, DISPATCH_INDIRECT_THREAD_DIMS_TAIL];
+    pub const LAUNCH_ROWS: [&str; 11] = [DISPATCH_ORDER_ANY_VALID, COMPUTE_SHADER_EN_CLEAR_NOOP, DISPATCH_START_PAST_END, DISPATCH_ORDERED_APPEND_NOOP, DISPATCH_TUNNEL_NOOP,
+        DISPATCH_INITIATOR_RESERVED_INERT, DISPATCH_INITIATOR_RESTORE_INERT, DISPATCH_PARTIAL_TAIL, DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE, DISPATCH_INDIRECT_THREAD_DIMS_TAIL, DISPATCH_PARTIAL_EMPTY_LAST];
 }
 
 /// The hole a save hole kind (meta.txt) becomes: the GPU-written contents are `read_before_write`, the others
@@ -886,8 +902,26 @@ struct Entry {
     /// A multisampled colour image made for the attachment route (`msaaroute`): `MUTABLE_FORMAT` and a colour attachment use, no storage use, on a device without
     /// `shaderStorageImageMultisample` (or one that lists no count with it); its integer views are written by a sample-masked draw and read by a fetch.
     msaa_attach: bool,
+    /// Whether a draw may read the cell of this image it renders into (`draw::bind_texture`): decided by the image's own life, see [`Feedback`].
+    feedback: Feedback,
     /// A multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`): it can be rendered under custom locations.
     locations: bool,
+}
+
+/// The attachment feedback loop (VK_EXT_attachment_feedback_loop_layout) state of an image. A usage bit cannot be added to a live image, so an
+/// image a draw feeds back is made again with it (`NativeImages::regrow`), once in its life; every other image is made as it always was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Feedback {
+    /// Never asked for: made without `ATTACHMENT_FEEDBACK_LOOP`.
+    #[default]
+    No,
+    /// A draw met the image's own colour cell as its texture on a device that offers the loop (`ImageStore::want_feedback`): the next bind of
+    /// the target makes the image again with the usage bit.
+    Asked,
+    /// Made with `ATTACHMENT_FEEDBACK_LOOP` (and COLOR_ATTACHMENT, SAMPLED).
+    Made,
+    /// Made again for the loop and the device did not list the usage for its shape: the draw keeps its named refusal.
+    Unavailable,
 }
 
 /// An image of a base that another shape (format or size) of the same memory took the place of: its ledger rows, and
@@ -1602,6 +1636,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.refills.meta.subtract(r.base, end);
         // A write over a surface's metadata ends what the engine knew of it (`images/metastate.rs`, ALIAS-12).
         self.meta_reset_over(r.base, end);
+        // fixlive5: the game's memory no longer holds what a GPU command wrote there (live only, `images/dcckeys.rs`).
+        self.meta_writes_note(r.base, end);
     }
 }
 
@@ -1787,6 +1823,22 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         self.pre_draw_copy(io, tsharp, uses)
+    }
+
+    fn want_feedback(&mut self, base: u64) -> FeedbackAsk {
+        let Some(e) = self.active.surfaces.get_mut(&base) else { return FeedbackAsk::Unavailable };
+        match e.feedback {
+            Feedback::Made => FeedbackAsk::Ready,
+            // A colour image of any sample count, a volume made as a target's image among them (Vulkan names no limit of the loop for a 3D image: the per-pixel overlap of Render
+            // Pass, "Non-Overlapping Access Between Resources"; the device lists the usage for it or the remake is `Unavailable`), or a depth/stencil image of one sample (the usage is asked of the
+            // device for the shape and the count, `build_with_target`; a multisampled depth image keeps the copy route: the layout change of its
+            // image carries sample locations); the mark lives and dies with the entry.
+            Feedback::No if (e.samples == 1 || !e.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)) => {
+                e.feedback = Feedback::Asked;
+                FeedbackAsk::Remake
+            }
+            Feedback::No | Feedback::Asked | Feedback::Unavailable => FeedbackAsk::Unavailable,
+        }
     }
 
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
@@ -2054,6 +2106,20 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             || NativeImages::refill_owed(self, uses)
     }
 
+    fn depth_plane_view(&mut self, base: u64, aspect: vk::ImageAspectFlags, layers: (u32, u32), arrayed: bool) -> Result<Surface, &'static str> {
+        // The plane of the draw's own depth attachment, sampled through a single-aspect view of the same image (the view cache of the image's other views): the
+        // image's own format and the plane's aspect, identity components, the first level, the layers of the draw's rendering.
+        let e = self.active.surfaces.get(&base).ok_or(super::targets::refusal::DB_COPY_PLANE_UNREADABLE)?;
+        let (image, format, image_aspect, width, height) = (e.image, e.format, e.aspect, e.width, e.height);
+        if !(aspect == vk::ImageAspectFlags::DEPTH || aspect == vk::ImageAspectFlags::STENCIL) || !image_aspect.contains(aspect) {
+            return Err(super::targets::refusal::DB_COPY_PLANE_UNREADABLE);
+        }
+        let ty = if arrayed { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
+        let key = ViewKey { ty: ty.as_raw(), format: format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers, min_lod: 0, slices: (0, 0), purpose: Purpose::Sampled };
+        let view = self.view(base, key)?;
+        Ok(Surface { base, image, view, format, extent: vk::Extent3D { width, height, depth: 1 }, aspect, image_aspect })
+    }
+
     fn depth_planned(&self, regs: &Regs) -> bool {
         let Ok(t) = depth_target_spec(regs) else { return false };
         if t.compressed && !self.refills.meta.is_empty() {
@@ -2145,37 +2211,41 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         // A skipped draw's target write is the image's own write, not a buffer write over its memory.
         self.void_memory(r, !image);
         self.homes_skipped_wrote(r);
+        // A skipped draw's target write is the image's own: only a command that is not an image write puts words over a DCC range.
+        if !image {
+            self.count_dcc_buffer_write(r, true);
+        }
     }
 
     fn memory_written(&mut self, r: GuestRange) {
+        self.stencil_meta_memory_written(r.base, r.base.saturating_add(r.len));
         // A recorded write after a skipped one makes the bytes its own.
         self.refills.voided.remove(r.base, r.base.saturating_add(r.len));
         self.void_memory(r, true);
         self.homes_memory_written(r);
+        self.count_dcc_buffer_write(r, false);
         // The cells of the images over those bytes hold older ones: refilled from the arena where they are read or written next.
         self.refill_mark(r);
     }
 
     fn memory_write_unknown(&mut self) {
-        for e in self.active.surfaces.values_mut() {
-            e.stencil_absorbed = false;
-        }
-        self.refills.fills.clear();
-        self.refills.meta = metaclear::Pending::default();
-        self.meta_reset_all();
-        self.invalidate_unknown_depth_writes();
-        self.invalidate_unknown_color_writes();
-        self.drop_all_lends();
+        self.void_unknown_writes(None);
+    }
+
+    fn memory_write_unknown_reach(&mut self, reach: &RangeSet) {
+        self.void_unknown_writes(Some(reach));
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
-        if self.refills.meta.is_empty() {
+        // (A live engine records the write for the DCC keys of the game's memory, `images/dcckeys.rs`, whether a fill is held or not.)
+        if self.refills.meta.is_empty() && !self.retirement.live_retire {
             return;
         }
         // The decode is the lax one (the geometry the metadata size needs), as for the extent of the write itself.
         let spec = texture_spec_view(tsharp, true, ImageUses::default(), true).ok();
         if let Some((first, end)) = texture_dcc_write_void(tsharp, spec.as_ref()) {
             self.refills.meta.take(first, end);
+            self.meta_writes_note(first, end);
         }
     }
 
@@ -2183,8 +2253,42 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         NativeImages::register_clear_words_changed(self, regs)
     }
 
+    fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
+        self.color_meta_written(regs, slot);
+    }
+
+    fn arm_color_word(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        self.color_word_arm(regs, slot, export, cover);
+    }
+
+    fn disarm_color_words(&mut self) {
+        self.aliases.write_words.clear();
+        self.aliases.cover_why = None;
+    }
+
+    fn color_cover_why(&mut self, why: &'static str) {
+        self.aliases.cover_why = Some(why);
+    }
+
+    fn color_word_partner(&self, regs: &Regs) -> bool {
+        Self::color_word_partner(self, regs)
+    }
+
+    fn image_word_partner(&self, base: u64) -> bool {
+        !self.aliases.overlap.is_empty() && self.has_htile_partner(self.canon(base))
+    }
+
+    fn arm_image_word(&mut self, base: u64, word: u32) {
+        self.image_word_arm(base, word);
+    }
+
+    fn image_fill_refused(&mut self, why: &'static str) {
+        self.refills.refill.alias3.image_fill_why.note(why);
+    }
+
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
-        if self.refills.meta.is_empty() {
+        // (A live engine records the write for the DCC keys of the game's memory, `images/dcckeys.rs`, whether a fill is held or not.)
+        if self.refills.meta.is_empty() && !self.retirement.live_retire {
             return;
         }
         let range = match color_slot {
@@ -2193,17 +2297,21 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         };
         if let Some((first, end)) = range {
             self.refills.meta.take(first, end);
+            self.meta_writes_note(first, end);
         }
         // The CMASK and FMASK planes of a colour target the draw would have written (covcb2m).
         if let Some(slot) = color_slot {
             for (first, end) in color_aux_write_void(regs, slot).into_iter().flatten() {
                 self.refills.meta.take(first, end);
+                self.meta_writes_note(first, end);
             }
         }
     }
 
     fn meta_filled(&mut self, r: GuestRange, word: u32) {
         self.refills.meta.add(r.base, r.base.saturating_add(r.len), word);
+        // The fill is a GPU write of those bytes: the game's memory does not hold them (`images/dcckeys.rs`).
+        self.meta_writes_note(r.base, r.base.saturating_add(r.len));
         // A whole fill of a compressed surface's metadata with an uncompressed word makes its data bytes plain (`images/metastate.rs`, ALIAS-12).
         self.meta_fill_state(r, word);
     }
@@ -2294,6 +2402,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             (name::NOTED_T_FORMAT_UNDEFINED, self.frame_census.t_inert[9].get()),
             (name::NOTED_T_DST_SEL_RESERVED, self.frame_census.t_inert[10].get()),
             (name::NOTED_T_UNBOUND, self.frame_census.t_inert[11].get()),
+            (name::NOTED_T_MIN_LOD_SAMPLER_CLAMP, self.frame_census.t_inert[12].get()),
             (name::FLOAT_DENORM32_DEVICE_CHOICE, self.frame_census.float_left.len() as u64),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_AS_PLAIN, self.recorders.counts.plain()),
             (name::IMAGE_GUEST_BYTES_COMPRESSED_MERGED, self.recorders.counts.merged()),
@@ -2404,6 +2513,22 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must) {
         self.mark_written_cover_with(base, lo, hi, layers, must, true);
+    }
+
+    fn stencil_db_write(&mut self, base: u64, layers: (u32, u32), compress_disabled: bool) {
+        self.stencil_meta_db_write_with(base, layers, compress_disabled);
+    }
+
+    fn stencil_decompress_wanted(&self, regs: &Regs) -> bool {
+        self.stencil_meta_decompress_wanted(regs)
+    }
+
+    fn stencil_decompressed(&mut self, regs: &Regs) {
+        self.stencil_meta_decompressed(regs);
+    }
+
+    fn stencil_expand_refused(&mut self, why: &'static str) {
+        self.refills.refill.alias3.stencil_expand_why.note(why);
     }
 
     fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: Must) {
@@ -2571,8 +2696,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         }
     }
 
-    fn uav_level_words(&self, tsharp: &[u32; 8], write: bool) -> Option<[u32; 8]> {
-        self.resolve_volume_uav_level(tsharp, write).ok().flatten().map(|(words, _)| words)
+    fn uav_span_words(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
+        NativeImages::uav_span_words(self, tsharp, write)
     }
 
     fn observe_texture(&self, arena: &dyn Arena, tsharp: &[u32; 8], write: bool, uses: ImageUses, evidence: &mut super::issue::allwhy::Evidence) {
@@ -2809,7 +2934,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.sampler_cache.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view)) {
+        if self.sampler_cache.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view, uses.lod_floor)) {
             return None;
         }
         let c = ctx();
@@ -3034,7 +3159,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         });
         self.refills.fills.clear();
         self.refills.voided = RangeSet::default();
-        self.refills.meta = metaclear::Pending::default();
+        self.frame_start_meta();
         self.frame_census.fill_lines.clear();
         self.frame_census.target_lines.clear();
         self.guest_reads.syncs = [0; 3];

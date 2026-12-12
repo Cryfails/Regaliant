@@ -348,6 +348,9 @@ pub struct Job {
     pub block: (vk::Buffer, u64),
     /// An args job's parameters.
     pub args: Option<ArgsJob>,
+    /// The scanning index form's words of an args job (`rdna::kernels::ARGS_SCAN`, `ARGS_SCAN_WORDS` of them from dword `ARGS_SCAN` of the job record);
+    /// empty for every other job.
+    pub scan: Vec<u32>,
 }
 
 /// Static facts about a V# whose words are resolved by the device.
@@ -378,10 +381,11 @@ pub struct ArgsJob {
     pub count_src: u64,
     pub count_dst: u64,
     /// A dispatch with thread dimensions (flag `ARGS_TAIL_WORD`, covcomp3): the device address of the dword the job writes the last group's thread
-    /// counts to (the SGPR data block's `ring::CS_TAIL_DWORD` of the dispatch; the CPU never reads it), and with flag `ARGS_TAIL_CHECK` the counts the
-    /// registers gave (`ring::PUSH_CS_PARTIAL` layout) the remainders must equal.
+    /// counts to (the SGPR data block's `ring::CS_TAIL_DWORD` of the dispatch; the CPU never reads it).
     pub tail_dst: u64,
-    pub partial: u32,
+    /// A dispatch (covcomp4): the axes (bit `k`, X first) whose last group has no threads (PARTIAL_TG_EN with a count of 0, `PartialTail::empty_last`): the
+    /// job writes one group less on each (`ARGS_EMPTY_LAST`). 0 for every other record.
+    pub empty_last: u32,
     /// `maxComputeWorkGroupCount` and the program's local size (dispatch).
     pub limits: [u32; 3],
     pub local: [u32; 3],
@@ -389,12 +393,18 @@ pub struct ArgsJob {
 
 impl Job {
     fn with(kind: Kind, words: Vec<Src>) -> Job {
-        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (vk::Buffer::null(), 0), args: None }
+        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (vk::Buffer::null(), 0), args: None, scan: Vec::new() }
     }
 
     /// The arguments of an indirect command, copied to `dst` (a place in the engine's indirect ring).
     pub fn args(a: ArgsJob, dst: (vk::Buffer, u64)) -> Job {
         Job { block: dst, args: Some(a), ..Job::with(Kind::Args, Vec::new()) }
+    }
+
+    /// An args job of the scanning index form (`rdna::kernels::ARGS_FORM_SCAN`): `scan` are its words (`ARGS_SCAN_WORDS`).
+    pub fn args_scan(a: ArgsJob, scan: &[u32], dst: (vk::Buffer, u64)) -> Job {
+        debug_assert_eq!(scan.len(), rdna::kernels::ARGS_SCAN_WORDS as usize);
+        Job { scan: scan.to_vec(), ..Job::args(a, dst) }
     }
 
     /// A V# (4 words) of a resource: its resource info block starts at dword `out` of the command's SGPR block, its address
@@ -567,7 +577,10 @@ fn decide_job_encoding<P: EvaluationPolicy>(
         r[k(rdna::kernels::ARGS_COUNT_DST) + 1] = (a.count_dst >> 32) as u32;
         r[k(rdna::kernels::ARGS_TAIL_DST)] = a.tail_dst as u32;
         r[k(rdna::kernels::ARGS_TAIL_DST) + 1] = (a.tail_dst >> 32) as u32;
-        r[k(rdna::kernels::ARGS_PARTIAL)] = a.partial;
+        r[k(rdna::kernels::ARGS_EMPTY_LAST)] = a.empty_last;
+        for (i, w) in job.scan.iter().enumerate() {
+            r[k(rdna::kernels::ARGS_SCAN) + i] = *w;
+        }
         return rdna::decide!(P, evaluation, "image.picture.encoding.indirect", Ok(r));
     }
     for (k, w) in job.words.iter().enumerate() {
@@ -1004,6 +1017,12 @@ impl Resolver {
     ///   writes memory (its epoch moved while it was recorded, `Stamp::start` to `Stamp::now`): a chain follows pointers through
     ///   guest memory, and any write may have made one;
     /// * the job area has room.
+    /// Ends the open batch: the next record begins a batch (and so a dispatch, with its barriers) of its own, which runs after every dispatch
+    /// recorded so far. A job that reads what an earlier job of the same command wrote (the second phase of the scanning index form) is recorded so.
+    pub fn close_batch(&mut self) {
+        self.batch = None;
+    }
+
     pub fn joins(&self, cb: vk::CommandBuffer, stamp: Stamp, jobs: usize, ring: u64, runs: &DeviceRuns, uses: bool) -> bool {
         let Some(b) = &self.batch else { return false };
         let Ok(t) = super::bindless::table() else { return false };
@@ -2055,6 +2074,7 @@ pub(super) mod tests {
             buffer_proof: BufferProof::default(),
             block: (vk::Buffer::null(), 0),
             args: None,
+            scan: Vec::new(),
         };
         let r = encode(&job, 0x3_0000_1000, 5, 6).unwrap();
         assert_eq!(r.len(), 80);
@@ -2178,7 +2198,7 @@ pub(super) mod tests {
         }
         let ptr = Chain { base: ga + 0x100, ops: vec![Op::Deref64(0)] };
         let word = |off: u32, k: u32| Src::Chain(Chain { base: ptr.base, ops: vec![Op::Deref64(0), Op::Deref32(off + 4 * k)] });
-        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (block, 0), args: None };
+        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (block, 0), args: None, scan: Vec::new() };
         let jobs = vec![
             job(Kind::Buffer, (0..4).map(|k| word(0, k)).collect(), 0, 8, 0, [0; 3]),
             // A hit; a key no entry holds; a hit whose binding is not the program's; an unmapped chain; a key out of layout.
@@ -2188,7 +2208,7 @@ pub(super) mod tests {
             job(Kind::Image, (0..8).map(|k| Src::Chain(Chain { base: ga + 0x5000, ops: vec![Op::Deref32(4 * k)] })).collect(), 23, 0, 1, IMAGE_PURPOSES),
             job(Kind::Image, (0..8).map(|k| word(0x100, k)).collect(), 24, 0, 1, IMAGE_PURPOSES),
             job(Kind::Sampler, (0..4).map(|k| word(0x80, k)).collect(), 25, 0, 0, SAMPLER_PURPOSES),
-            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, buffer_proof: BufferProof::default(), block: (block, 0), args: None },
+            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, buffer_proof: BufferProof::default(), block: (block, 0), args: None, scan: Vec::new() },
             // The entries of an image table (`Job::table_entry`): a hit takes its slot; a key no entry holds and an unmapped chain are the
             // null slot with no hole (the table has entries no lane picks).
             Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| word(0x40, k)).collect(), 26, 0, 1, IMAGE_PURPOSES) },
@@ -2377,6 +2397,7 @@ pub(super) mod tests {
             buffer_proof: BufferProof::default(),
             block: (block, 0),
             args: None,
+            scan: Vec::new(),
         };
         // Each job's three words go to block dwords out..out+3 (0xEE is the sentinel the failed ones must overwrite with 0).
         let jobs = vec![
@@ -2444,16 +2465,18 @@ pub(super) mod tests {
         // Thread dimensions with the last group's counts written to the module's dword (covcomp3): 1000 threads of a group of 64 leave 40, a whole
         // number of groups leaves 0, and a registers' count that differs from the remainder launches nothing.
         put(sp, 68, &[128, 3, 1]);
-                let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 28, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, tail_dst: 0, partial: 0, limits: [65535; 3], local: [1; 3] };
+                let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 28, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, tail_dst: 0, empty_last: 0, limits: [65535; 3], local: [1; 3] };
         let jobs = vec![
             Job::args(base.clone(), (db, 0)),
-            Job::args(ArgsJob { src: sa + 160, guest: 0xB000, form: k::ARGS_FORM_DRAW, count: 5, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE | k::ARGS_COUNT_WORD, src_stride: 16, dst_stride: 16, index_elems: 0, count_src: sa + 200, count_dst: da + 256, tail_dst: 0, partial: 0, ..base.clone() }, (db, 272)),
+            Job::args(ArgsJob { src: sa + 160, guest: 0xB000, form: k::ARGS_FORM_DRAW, count: 5, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE | k::ARGS_COUNT_WORD, src_stride: 16, dst_stride: 16, index_elems: 0, count_src: sa + 200, count_dst: da + 256, tail_dst: 0, empty_last: 0, ..base.clone() }, (db, 272)),
             Job::args(ArgsJob { src: sa + 240, guest: 0xC000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS, src_stride: 12, dst_stride: 12, local: [64, 1, 1], ..base.clone() }, (db, 512)),
             Job::args(ArgsJob { src: sa + 256, guest: 0xD000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: 0, src_stride: 12, dst_stride: 12, ..base.clone() }, (db, 528)),
             Job::args(ArgsJob { src: sa + 240, guest: 0xE000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1024, ..base.clone() }, (db, 544)),
-            Job::args(ArgsJob { src: sa + 272, guest: 0xE100, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD | k::ARGS_TAIL_CHECK, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1028, partial: 0, ..base.clone() }, (db, 560)),
-            Job::args(ArgsJob { src: sa + 240, guest: 0xE200, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD | k::ARGS_TAIL_CHECK, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1032, partial: 7, ..base.clone() }, (db, 576)),
-            Job::args(ArgsJob { src: sa + 240, guest: 0xE300, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD | k::ARGS_TAIL_CHECK, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1036, partial: 40, ..base.clone() }, (db, 592)),
+            Job::args(ArgsJob { src: sa + 272, guest: 0xE100, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1028, empty_last: 0, ..base.clone() }, (db, 560)),
+            Job::args(ArgsJob { src: sa + 240, guest: 0xE200, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1032, empty_last: 0, ..base.clone() }, (db, 576)),
+            Job::args(ArgsJob { src: sa + 240, guest: 0xE300, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS | k::ARGS_TAIL_WORD, src_stride: 12, dst_stride: 12, local: [64, 1, 1], tail_dst: da + 1036, empty_last: 0, ..base.clone() }, (db, 592)),
+            // Groups of (1000, 3, 1) with the last group empty on X and Z (PARTIAL_TG_EN with those counts 0, covcomp4): one group less on each, Z never below 0.
+            Job::args(ArgsJob { src: sa + 240, guest: 0xE400, form: k::ARGS_FORM_DISPATCH, count: 1, flags: 0, src_stride: 12, dst_stride: 12, local: [64, 1, 1], empty_last: 0b101, ..base.clone() }, (db, 608)),
         ];
         let table = DeviceRuns { version: 1, runs: std::sync::Arc::new(Vec::new()) };
         drop(super::super::bindless::table().unwrap());
@@ -2475,20 +2498,21 @@ pub(super) mod tests {
         // The dispatches: ceil(1000 / 64) = 16 groups of 3 x 1; and 70000 over the limit launches none.
         assert_eq!(&d[128..131], &[16, 3, 1]);
         assert_eq!(&d[132..135], &[0, 0, 0]);
-        // The tail dwords: 1000 mod 64 = 40 (alone, and with the registers' count 40 beside it); a whole number of groups writes 0; a registers' count
-        // that is not the remainder launches nothing, writes no tail and names the hole.
+        // The tail dwords: 1000 mod 64 = 40 (alone, and with a registers' count beside it: the dimension in threads decides, covcomp4); a whole number of
+        // groups writes 0.
         assert_eq!(&d[136..139], &[16, 3, 1]);
         assert_eq!(d[256], 40);
         assert_eq!(&d[140..143], &[2, 3, 1]);
         assert_eq!(d[257], 0);
-        assert_eq!(&d[144..147], &[0, 0, 0]);
-        assert_eq!(d[258], 0);
+        assert_eq!(&d[144..147], &[16, 3, 1], "a registers' count that is not the remainder is not read");
+        assert_eq!(d[258], 40);
         assert_eq!(&d[148..151], &[16, 3, 1]);
         assert_eq!(d[259], 40);
+        assert_eq!(&d[152..155], &[999, 3, 0], "the last group of X and Z is empty: one group less on each");
         assert_eq!(d[260], 0xEEEE_EEEE, "no job writes past its own dword");
         let mut h: Vec<(u64, String)> = rec.ring().holes_after_fence().iter().map(|h| (h.addr, h.name.clone())).collect();
         h.sort();
-        assert_eq!(h, [(0xA000, "indirect_base_vertex".to_string()), (0xB000, "indirect_start_instance".to_string()), (0xD000, "indirect_groups_over_limit".to_string()), (0xE200, "indirect_partial_counts_disagree".to_string())]);
+        assert_eq!(h, [(0xA000, "indirect_base_vertex".to_string()), (0xB000, "indirect_start_instance".to_string()), (0xD000, "indirect_groups_over_limit".to_string())]);
     }
 
     /// The kernel against the CPU's rule over descriptor words swept through their fields (every combination of base, record

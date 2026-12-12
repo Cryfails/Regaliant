@@ -108,6 +108,11 @@ impl GpuCarry {
 pub struct RangeSet(BTreeMap<u64, u64>);
 
 impl RangeSet {
+    /// The disjoint ranges, lowest first.
+    pub fn spans(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.0.iter().map(|(&s, &e)| (s, e))
+    }
+
     pub fn add(&mut self, start: u64, end: u64) {
         if start >= end {
             return;

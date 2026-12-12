@@ -24,6 +24,8 @@
 
 use ash::vk;
 
+use super::metapattern;
+
 /// The refusal names of this module (the frame's holes and lines).
 pub mod name {
     /// The metadata's byte size is not proven for this target (a swizzle mode, a pipe alignment or a resource type the
@@ -70,9 +72,9 @@ pub mod name {
     pub const DCC_UNCOMPRESSED: &str = "target_dcc";
     /// An HTILE word that is not the fast-clear word of the depth clear register.
     pub const HTILE_WORD: &str = "target_htile";
-    /// A CMASK fill word whose nibbles differ (neighbouring tiles of the plane in different states: which pixels each is for needs the CMASK's own
-    /// address equation, the `GFX10_CMASK_*` pattern tables of addrlib, which the engine does not carry), or the clear registers' fast clear word
-    /// beside DCC (illegal with DCC, Mesa `ac_descriptors.h`). Every code that has a meaning is taken (see [`cmask_state`], [`fmask_map`]).
+    /// The clear registers' fast clear word beside DCC (illegal with DCC, Mesa `ac_descriptors.h`), and a fill word that is not one map for the whole
+    /// word where one is asked (`fmask_map`). A CMASK word whose nibbles differ and an FMASK word whose bytes differ are placed tile by tile and pixel by pixel
+    /// by addrlib's own pattern tables (`metapattern.rs`, [`cmask_plan`], [`fmask_gathers`]). Every code that has a meaning is taken (see [`cmask_state`], [`fmask_map`]).
     pub const CMASK_FMASK_FILL_UNMODELED: &str = "target_cmask_fmask_fill_unmodeled";
     /// A metadata layout addrlib itself refuses (`ADDR_INVALIDPARAMS`), so no source gives the plane's bytes: a CMASK or FMASK swizzle mode that is not
     /// in `Gfx10ZSwModeMask` (`ADDR_SW_64KB_Z_X`, `ADDR_SW_VAR_Z_X`), `ADDR_SW_VAR_Z_X` on the console's library (`m_blockVarSizeLog2` is set only
@@ -383,6 +385,296 @@ pub fn blocks_area(g: &MetaGeometry, layers: u32, width: u32, height: u32, lo: u
 }
 
 // ---------------------------------------------------------------------------------------------
+// Tiles of metadata bytes (addrlib's pattern tables, `metapattern.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// The most rectangles one fill piece placed tile by tile is turned into (as [`AREA_RECT_CAP`] for whole blocks): more is `FILL_PARTIAL`, a named line, never a silent drop.
+pub const TILE_RECT_CAP: usize = 4096;
+
+/// Whether the plane's first byte is the first byte of a metadata block: addrlib's block offset is taken from the block's start with no xor (`pipeXor` 0), which is what this
+/// engine's placement and `blocks_area` both take. A plane that starts inside a block (the surface's pipe xor is in the base address bits) is not placed tile by tile.
+pub fn plane_origin_aligned(base: u64, g: &MetaGeometry) -> bool {
+    base % g.block_bytes == 0
+}
+
+/// `ceil(a / b)` of the cells a picture of `extent` pixels holds from `from` with a cell of `cell` pixels.
+fn cells_in(extent: u32, from: u32, cell: u32) -> u32 {
+    extent.saturating_sub(from).div_ceil(cell)
+}
+
+/// The cells `pts` (`(layer, y, x)` of their corners) as rectangles of one array slice in pixels, `cell_w` by `cell_h` a cell, clipped to the picture: neighbours in a row are
+/// one rectangle, and rows of cells with the same extent are one rectangle. Cost: a sort and one pass over the cells.
+fn merge_cells(mut pts: Vec<(u32, u32, u32)>, cell_w: u32, cell_h: u32, width: u32, height: u32) -> Result<Vec<AreaRect>, &'static str> {
+    pts.sort_unstable();
+    pts.dedup();
+    let mut runs: Vec<AreaRect> = Vec::new();
+    for (layer, y, x) in pts {
+        let (w, h) = (cell_w.min(width - x), cell_h.min(height - y));
+        if let Some(last) = runs.last_mut().filter(|r| r.layer == layer && r.y == y && r.h == h && r.x + r.w == x) {
+            last.w += w;
+            continue;
+        }
+        runs.push(AreaRect { layer, x, y, w, h });
+    }
+    let mut out: Vec<AreaRect> = Vec::new();
+    let mut open: std::collections::HashMap<(u32, u32, u32), usize> = std::collections::HashMap::new();
+    for r in runs {
+        let key = (r.layer, r.x, r.w);
+        if let Some(&i) = open.get(&key) {
+            if out[i].y + out[i].h == r.y && out[i].h % cell_h == 0 {
+                out[i].h += r.h;
+                continue;
+            }
+        }
+        open.insert(key, out.len());
+        out.push(r);
+        if out.len() > TILE_RECT_CAP {
+            return Err(name::FILL_PARTIAL);
+        }
+    }
+    Ok(out)
+}
+
+/// The dword run `lo..hi` (offsets from the plane's origin) inside the plane: a fill writes whole dwords from the origin, whose four bytes are the word's, so a run is
+/// placed from its first dword. A run that is not whole dwords, or leaves the plane, is `FILL_PARTIAL`.
+fn dword_run_in(g: &MetaGeometry, layers: u32, lo: u64, hi: u64) -> Result<(), &'static str> {
+    let total = g.slice_bytes() * layers.max(1) as u64;
+    if lo >= hi || hi > total || lo % 4 != 0 || hi % 4 != 0 {
+        return Err(name::FILL_PARTIAL);
+    }
+    Ok(())
+}
+
+/// `fmaskElemLog2` of a CMASK of `samples` samples: `Log2(GetFmaskBpp(numSamples, numFrags) >> 3)`.
+pub fn fmask_elem_log2(samples: u32) -> u32 {
+    (fmask_bpp(samples, samples) >> 3).trailing_zeros()
+}
+
+/// The tiles of the CMASK bytes `lo..hi` (offsets from the plane's origin) filled with `word`, grouped by the nibble each holds: a nibble of the word is placed on the tile addrlib
+/// puts it on (`metapattern::cmask_nibble_address`, `GFX10_CMASK_64K_PATIDX` and `GFX10_CMASK_SW_PATTERN`), each tile is 8 by 8 pixels of one array slice, and the tiles of
+/// one nibble are merged into rectangles. Nibble `k` of the word is the low (even `k`) or high nibble of byte `k / 2` of the dword (`bitPosition = (blkOffset & 1) << 2`).
+/// Tiles of the block padding outside the picture are dropped. Cost: one pass over the nibbles of the run (and the inverse table of the block's slice class, made once).
+pub fn cmask_tiles_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32) -> Result<Vec<(u8, Vec<AreaRect>)>, &'static str> {
+    dword_run_in(g, layers, lo, hi)?;
+    let elem = fmask_elem_log2(samples);
+    let per_slice = g.blocks_x * g.blocks_y;
+    let mut by_nibble: [Vec<(u32, u32, u32)>; 16] = Default::default();
+    for b in lo / g.block_bytes..=(hi - 1) / g.block_bytes {
+        let (layer, index) = ((b / per_slice) as u32, b % per_slice);
+        let (bx, by) = ((index % g.blocks_x) as u32, (index / g.blocks_x) as u32);
+        let tiles = metapattern::cmask_tiles(elem, layer).ok_or(name::EXTENT_UNPROVEN)?;
+        let (start, end) = (lo.max(b * g.block_bytes) - b * g.block_bytes, hi.min((b + 1) * g.block_bytes) - b * g.block_bytes);
+        for jb in start..end {
+            let byte = ((word >> (8 * ((jb & 3) as u32))) & 0xFF) as u8;
+            for half in 0..2u64 {
+                let tile = tiles[((jb * 2 + half) as usize)];
+                let (tx, ty) = ((tile & 127) as u32, (tile >> 7) as u32);
+                let (x, y) = (bx * g.block_w + tx * metapattern::CMASK_TILE, by * g.block_h + ty * metapattern::CMASK_TILE);
+                if x < width && y < height {
+                    by_nibble[((byte >> (4 * half)) & 0xF) as usize].push((layer, y, x));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for (nibble, pts) in by_nibble.into_iter().enumerate() {
+        if pts.is_empty() {
+            continue;
+        }
+        let rects = merge_cells(pts, metapattern::CMASK_TILE, metapattern::CMASK_TILE, width, height)?;
+        total += rects.len();
+        if total > TILE_RECT_CAP {
+            return Err(name::FILL_PARTIAL);
+        }
+        out.push((nibble as u8, rects));
+    }
+    Ok(out)
+}
+
+/// What a CMASK fill piece does to the tiles it covers (`cmask_plan`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CmaskPlan {
+    /// Tiles in the clear registers' fast clear state (`CmaskState::ColorClearReg`): cleared to the registers' colour.
+    pub clear: Vec<AreaRect>,
+    /// Tiles whose FMASK reads sample 0 with no clear of the colour beside it (`CmaskState::Fmask0ColorExpanded`): the samples are gathered from sample 0.
+    pub gather0: Vec<AreaRect>,
+    /// Some tile is in a state that leaves the colours as they are.
+    pub unchanged: bool,
+}
+
+/// The state a CMASK nibble means (`cmask_state` of the word that has it in every nibble).
+pub fn cmask_nibble_state(nibble: u8, samples: u32) -> Result<CmaskState, &'static str> {
+    cmask_state(u32::from(nibble) * 0x1111_1111, samples)
+}
+
+/// A CMASK fill piece `lo..hi` of `word`, tile by tile (Mesa `ac_descriptors.h` states of each nibble, placed by [`cmask_tiles_in`]): which tiles are cleared to the registers' colour,
+/// which are gathered from sample 0 and whether some are left as they are. `beside_dcc`: the target has DCC, whose clear is the colour's (the registers' clear state is illegal
+/// beside DCC and stays `CMASK_FMASK_FILL_UNMODELED`; "FMASK cleared to 0" is then no gather, the colours being the DCC clear's). A nibble no source names is its own refusal (the
+/// first by value among the nibbles that sit on a tile of the picture). Whole blocks of one nibble need no placement: [`blocks_area`]. `geometry` is needed only for a piece
+/// that changes a tile; a piece whose every nibble leaves the colours alone needs none.
+#[allow(clippy::too_many_arguments)]
+pub fn cmask_plan(geometry: &Result<MetaGeometry, &'static str>, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32, beside_dcc: bool,
+    origin_aligned: bool) -> Result<CmaskPlan, &'static str> {
+    let acts = |nibble: u8| -> Result<(bool, bool, bool), &'static str> {
+        // (clear, gather0, unchanged)
+        Ok(match cmask_nibble_state(nibble, samples)? {
+            CmaskState::ColorClearReg if beside_dcc => return Err(name::CMASK_FMASK_FILL_UNMODELED),
+            CmaskState::ColorClearReg => (true, false, false),
+            CmaskState::Fmask0ColorExpanded if beside_dcc => (false, false, true),
+            CmaskState::Fmask0ColorExpanded => (false, true, false),
+            CmaskState::Uncompressed { .. } => (false, false, true),
+        })
+    };
+    let uniform = word == (word & 0xF) * 0x1111_1111;
+    let g = match geometry {
+        Ok(g) => g,
+        Err(why) => {
+            // No geometry: only a piece that touches no tile's colour can be answered, whichever tile each nibble is for.
+            let mut plan = CmaskPlan::default();
+            for k in 0..8 {
+                match acts(((word >> (4 * k)) & 0xF) as u8) {
+                    Ok((false, false, true)) => plan.unchanged = true,
+                    Ok(_) => return Err(why),
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(plan);
+        }
+    };
+    let aligned = lo % g.block_bytes == 0 && hi % g.block_bytes == 0;
+    let groups: Vec<(u8, Vec<AreaRect>)> = if uniform && aligned {
+        vec![((word & 0xF) as u8, blocks_area(g, layers, width, height, lo, hi)?)]
+    } else if origin_aligned {
+        cmask_tiles_in(g, layers, width, height, samples, lo, hi, word)?
+    } else {
+        // The plane starts inside a block: the surface's pipe xor is in the base (`plane_origin_aligned`).
+        return Err(name::FILL_PARTIAL);
+    };
+    let mut plan = CmaskPlan::default();
+    let mut total = 0usize;
+    for (nibble, rects) in groups {
+        let (clear, gather0, unchanged) = acts(nibble)?;
+        total += rects.len();
+        if total > TILE_RECT_CAP {
+            return Err(name::FILL_PARTIAL);
+        }
+        if clear {
+            plan.clear.extend(rects);
+        } else if gather0 {
+            plan.gather0.extend(rects);
+        } else if unchanged {
+            plan.unchanged = true;
+        }
+    }
+    Ok(plan)
+}
+
+/// What FMASK element `i` of a dword is (`fmask_lane_maps`): the map of the element, for each of the dword's four bytes when the element is a byte.
+pub fn fmask_lane_maps(word: u32, samples: u32) -> Result<[SampleMap; 4], &'static str> {
+    let one = |v: u32| -> Result<SampleMap, &'static str> {
+        let expand = |bits: u32, count: u32| (0..count).fold(0u32, |acc, i| acc | (((v >> (bits * i)) & ((1 << bits) - 1)) << (4 * i)));
+        match samples {
+            2 if v > 3 => Err(name::FMASK_CODE_UNNAMED),
+            2 => Ok(SampleMap { samples, nibbles: expand(1, 2) }),
+            4 => Ok(SampleMap { samples, nibbles: expand(2, 4) }),
+            _ => Err(name::EXTENT_UNPROVEN),
+        }
+    };
+    match samples {
+        2 | 4 => {
+            let mut lanes = [SampleMap::zero(samples); 4];
+            for (l, lane) in lanes.iter_mut().enumerate() {
+                *lane = one((word >> (8 * l)) & 0xFF)?;
+            }
+            Ok(lanes)
+        }
+        8 if (0..8).any(|i| (word >> (4 * i)) & 0xF > 7) => Err(name::FMASK_CODE_UNNAMED),
+        8 => Ok([SampleMap { samples, nibbles: word }; 4]),
+        _ => Err(name::EXTENT_UNPROVEN),
+    }
+}
+
+/// One gather the FMASK fill piece asks: the pixels `(x + i * step, y + j * step)` of each rectangle (`i < w`, `j < h`; `step` 1 is the plain rectangle) are gathered through `map`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneGather {
+    pub map: SampleMap,
+    pub step: u32,
+    pub rects: Vec<AreaRect>,
+}
+
+/// The pixels of the FMASK bytes `lo..hi` of a plane (offsets from its origin), each placed by the FMASK's own swizzle pattern (`metapattern::fmask_elements`): rectangles of
+/// pixels and the unit they are made of, 2 (the 2 by 2 pixel quad one dword of byte elements is) or 1 (one dword is one pixel). Padding outside the picture is dropped.
+#[allow(clippy::too_many_arguments)]
+pub fn fmask_units_in(g: &MetaGeometry, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64) -> Result<(u32, Vec<AreaRect>), &'static str> {
+    dword_run_in(g, layers, lo, hi)?;
+    let elem = fmask_elem_log2(samples);
+    let unit = if metapattern::fmask_dword_is_quad(elem) { 2 } else if elem == 2 { 1 } else { return Err(name::EXTENT_UNPROVEN) };
+    let per_slice = g.blocks_x * g.blocks_y;
+    let mut pts: Vec<(u32, u32, u32)> = Vec::new();
+    for b in lo / g.block_bytes..=(hi - 1) / g.block_bytes {
+        let (layer, index) = ((b / per_slice) as u32, b % per_slice);
+        let (bx, by) = ((index % g.blocks_x) as u32, (index / g.blocks_x) as u32);
+        let elems = metapattern::fmask_elements(elem, layer).ok_or(name::EXTENT_UNPROVEN)?;
+        let (start, end) = (lo.max(b * g.block_bytes) - b * g.block_bytes, hi.min((b + 1) * g.block_bytes) - b * g.block_bytes);
+        for jb in (start..end).step_by(4) {
+            let e = elems[(jb >> elem) as usize];
+            let (x, y) = (bx * g.block_w + (e & 0xFF) as u32, by * g.block_h + (e >> 8) as u32);
+            if x < width && y < height {
+                pts.push((layer, y, x));
+            }
+        }
+    }
+    Ok((unit, merge_cells(pts, unit, unit, width, height)?))
+}
+
+/// The gathers an FMASK fill piece `lo..hi` of `word` asks, from the maps its bytes hold (`fmask_lane_maps`): identity maps ask none. All four bytes of a dword the same map (and 8 sample
+/// elements, a dword each) is one gather over the pixels of the piece; bytes that differ are four pixels of a 2 by 2 quad, each lane its own gather of every second pixel of every second
+/// row (`step` 2) over the quads of the piece. A piece of whole blocks needs no placement ([`blocks_area`]) when its bytes agree. Cost: one pass over the dwords of the piece.
+#[allow(clippy::too_many_arguments)]
+pub fn fmask_gathers(geometry: &Result<MetaGeometry, &'static str>, layers: u32, width: u32, height: u32, samples: u32, lo: u64, hi: u64, word: u32,
+    origin_aligned: bool) -> Result<Vec<LaneGather>, &'static str> {
+    let lanes = fmask_lane_maps(word, samples)?;
+    if lanes.iter().all(|m| m.is_identity()) {
+        return Ok(Vec::new());
+    }
+    let g = geometry.as_ref().map_err(|why| *why)?;
+    let agree = lanes.iter().all(|m| *m == lanes[0]);
+    let whole = lo % g.block_bytes == 0 && hi % g.block_bytes == 0;
+    if agree && whole {
+        return Ok(vec![LaneGather { map: lanes[0], step: 1, rects: blocks_area(g, layers, width, height, lo, hi)? }]);
+    }
+    if !origin_aligned {
+        return Err(name::FILL_PARTIAL);
+    }
+    let (unit, rects) = fmask_units_in(g, layers, width, height, samples, lo, hi)?;
+    if agree {
+        return Ok(vec![LaneGather { map: lanes[0], step: 1, rects }]);
+    }
+    debug_assert_eq!(unit, 2, "bytes that differ are the lanes of a quad");
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for (l, map) in lanes.iter().enumerate() {
+        if map.is_identity() {
+            continue;
+        }
+        let (ox, oy) = ((l & 1) as u32, (l >> 1) as u32);
+        let rects: Vec<AreaRect> = rects.iter().filter_map(|r| {
+            let (w, h) = (cells_in(r.x + r.w, r.x + ox, 2), cells_in(r.y + r.h, r.y + oy, 2));
+            (w > 0 && h > 0).then_some(AreaRect { layer: r.layer, x: r.x + ox, y: r.y + oy, w, h })
+        }).collect();
+        total += rects.len();
+        if total > TILE_RECT_CAP {
+            return Err(name::FILL_PARTIAL);
+        }
+        if !rects.is_empty() {
+            out.push(LaneGather { map: *map, step: 2, rects });
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
 // DCC clear codes
 // ---------------------------------------------------------------------------------------------
 
@@ -439,8 +731,9 @@ pub enum CmaskState {
     Uncompressed { samples: u32 },
 }
 
-/// The state a CMASK fill word means for a target of `samples` samples (Mesa `ac_descriptors.h` CMASK codes, PAL `CmaskCode`). A word whose nibbles
-/// differ puts neighbouring tiles in different states, which only the CMASK address equation can place (`CMASK_FMASK_FILL_UNMODELED`). The one sample
+/// The state a CMASK fill word means for a target of `samples` samples (Mesa `ac_descriptors.h` CMASK codes, PAL `CmaskCode`) when all its nibbles are one code. A word
+/// whose nibbles differ puts neighbouring tiles in different states, which [`cmask_plan`] places tile by tile (addrlib's pattern tables); here it is `CMASK_FMASK_FILL_UNMODELED`:
+/// the word is not one state. The one sample
 /// codes `CMASK_NOAA_*` are Mesa's gfx6-9 driver states; they are the codes `CLR00_F0` and `CLR11_FX` of the register enum, which the register database
 /// carries for gfx10 too (best evidence, G391), so one sample takes 0x0 and 0xF. A code no source gives a meaning for is `CMASK_CODE_UNNAMED`.
 pub fn cmask_state(word: u32, samples: u32) -> Result<CmaskState, &'static str> {
@@ -487,10 +780,9 @@ impl SampleMap {
 /// `ac_descriptors.h`: "8x MSAA stores 8 4-bit sample indices (only using range [0, 7]) in FMASK that map logical samples to physical samples, 4x MSAA stores
 /// 4 2-bit sample indices (range [0, 3]), and 2x MSAA stores 2 1-bit sample indices"; the expanded values `FMASK_2xMSAA_EXPANDED` 0x02 and
 /// `FMASK_4xMSAA_EXPANDED` 0xE4 are bytes, `FMASK_8xMSAA_EXPANDED` is a dword). The element is `GetFmaskBpp / 8` bytes (`fmask_bpp`): 8 samples fill whole
-/// dwords, so every pixel has the word's map; 2 and 4 samples are a byte each and a fill writes the dword's four bytes in turn, so the bytes of one word
-/// are four pixels' elements, and which pixels they are is the FMASK's address equation (the `GFX10_FMASK_*` pattern tables of addrlib, which the engine
-/// does not carry): a word of four equal bytes is one map for every pixel, a word whose bytes differ is `CMASK_FMASK_FILL_UNMODELED`. An index no source
-/// defines is `FMASK_CODE_UNNAMED`; a sample count with no FMASK is `EXTENT_UNPROVEN`.
+/// dwords, so every pixel has the word's map; 2 and 4 samples are a byte each and a fill writes the dword's four bytes in turn, so the bytes of one word are
+/// four pixels' elements ([`fmask_lane_maps`], placed by [`fmask_gathers`]): this is the word as ONE map for every pixel, so a word whose bytes differ is
+/// `CMASK_FMASK_FILL_UNMODELED` here. An index no source defines is `FMASK_CODE_UNNAMED`; a sample count with no FMASK is `EXTENT_UNPROVEN`.
 pub fn fmask_map(word: u32, samples: u32) -> Result<SampleMap, &'static str> {
     let byte = word & 0xFF;
     let uniform = word == byte * 0x0101_0101;
@@ -803,7 +1095,8 @@ pub fn clear_in_components(v: vk::ClearColorValue, chan: [u8; 4]) -> vk::ClearCo
 /// `Gfx9Htile::GetClearValue`: the HTILE word of a fast depth clear to `depth` (`stencil_layout`: each HTILE holds a
 /// Z range, SMem, SR1/SR0 and ZMask; else a max Z, a min Z and ZMask). ZMask and SMem are 0 for a clear.
 pub fn htile_word(depth: f32, stencil_layout: bool) -> u32 {
-    let z_min = ((depth * 0x3FFF as f32) + 0.5) as u32;
+    // Mesa `HTILE_Z_CLEAR_REG`/`HTILE_ZS_CLEAR_REG` (ac_descriptors.h): `lroundf((depth) * 0x3FFF)`, half away from zero, the product in f32.
+    let z_min = (depth * 0x3FFF as f32).round() as u32;
     let z_max = z_min;
     if stencil_layout {
         let z_range = (z_max << 6) | 0;
@@ -811,6 +1104,111 @@ pub fn htile_word(depth: f32, stencil_layout: bool) -> u32 {
     } else {
         ((z_max & 0x3FFF) << 18) | ((z_min & 0x3FFF) << 4)
     }
+}
+
+/// radeonsi `si_clear.c`: the bits of a stencil-layout HTILE word that hold the depth (`HTILE_DEPTH_WRITEMASK`) and the stencil
+/// (`HTILE_STENCIL_WRITEMASK`: SR0, SR1 and SMEM, bits 4 to 9).
+pub const HTILE_DEPTH_WRITEMASK: u32 = 0xffff_fc0f;
+pub const HTILE_STENCIL_WRITEMASK: u32 = 0x0000_03f0;
+
+/// Mesa `HTILE_Z_UNCOMPRESSED` (zmask 0xF, minz 0, maxz 0x3FFF) and `HTILE_ZS_UNCOMPRESSED` (zmask 0xF, sr0 3, sr1 3, smem 3, zdelta 0x3F,
+/// zbase 0x3FFF), `radv_get_htile_initial_value`: the word that says "the plane's bytes are the data". `stencil_layout`: the word holds the stencil.
+pub fn htile_uncompressed(stencil_layout: bool) -> u32 {
+    if stencil_layout { 0xFFFF_F3FF } else { 0xFFFC_000F }
+}
+
+/// What one aspect of an HTILE word says (`htile_parts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The word is the fast-clear word: the aspect is the clear register's value (Mesa `HTILE_*_CLEAR_REG`: "This only clears HiZ and sets the
+    /// Z/S state to cleared. The DB register contain the full clear values").
+    Clear,
+    /// The word is the uncompressed word: the aspect's bytes in the plane are the data.
+    Plain,
+}
+
+/// An HTILE word read aspect by aspect: the depth part, the stencil part (the layout with stencil results only) and the clear values the
+/// register names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HtileParts {
+    pub depth: Part,
+    pub stencil: Option<Part>,
+    pub depth_value: f32,
+    pub stencil_value: u32,
+    /// The word is an uncompressed word (`Plain` depth) whose Z range is not [0, 1] (`zmask` 0xF with minz/maxz or zdelta/zbase set to a narrower
+    /// range): the range only steers the card's early Z test (counted `alias_htile_zrange_narrow`).
+    pub z_range_narrow: bool,
+    /// The word is an uncompressed stencil word (`smem` 3) whose SR0/SR1 stencil pretest bits are not both 3, "pretest is unknown"
+    /// (counted `alias_htile_pretest_set`).
+    pub pretest_set: bool,
+}
+
+/// The Z-only layout's fields (Mesa `ac_htile_dword.z`): zmask bits 3:0, minz bits 17:4, maxz bits 31:18.
+const Z_ZMASK: u32 = 0xF;
+/// The depth plus stencil layout's fields (`ac_htile_dword.zs`): zmask bits 3:0, sr0 5:4, sr1 7:6, smem 9:8, unused 11:10, zdelta 17:12,
+/// zbase 31:18.
+const ZS_UNUSED: u32 = 0xC00;
+
+/// Whether `word` of the layout is a compressed word: its zmask is one of 1 to 0xE (compressed Z planes), or, in the layout with stencil, its
+/// smem is 1 or 2 (compressed stencil). Mesa (`ac_descriptors.h`) only says zmask 0xF and smem 3 are "uncompressed" and zmask 0 / smem 0
+/// the "cleared" state; the planes a compressed word holds are an AMD encoding no source held defines, and decoding it would imitate the card
+/// (not native): `htile_parts` refuses it with `HTILE_WORD` and the caller counts it apart (`alias_htile_word_compressed`).
+pub fn htile_word_compressed(word: u32, stencil_layout: bool) -> bool {
+    matches!(word & Z_ZMASK, 1..=0xE) || (stencil_layout && matches!((word >> 8) & 3, 1 | 2))
+}
+
+/// Reads `word` aspect by aspect by its fields (Mesa `ac_htile_dword`, `ac_descriptors.h`; PAL `Gfx9Htile::GetInitialValue`: zmask 0xF is "no Z
+/// compression", smem 3 "no stencil compression"; a Z range and the stencil pretest bits are the card's early test state: Mesa, "Z expansion
+/// ... No change to image data. It only affects subsequent Z tests", "Stencil expansion ... No change to image data"):
+/// - depth: zmask 0xF (and, with stencil in the word, the unused bits 0) is `Plain`, whatever the Z range (`z_range_narrow` says it is not
+///   [0, 1]); the word that is the clear word of DB_DEPTH_CLEAR (zmask 0) is `Clear`; any other zmask is `HTILE_WORD`;
+/// - stencil (the layout with stencil only): smem 3 is `Plain`, whatever SR0 and SR1 (`pretest_set` says one is not 3); the word whose bits 4 to
+///   9 are 0x0F0 (SR0 3, SR1 3, SMEM 0) is `Clear`; any other smem is `HTILE_WORD`.
+/// `Clear` follows `htile_clear`'s format rules (`CLEAR_INEXACT` for a D16 depth that is not 0 or 1); `htile_clear` Ok is exactly (Clear, Clear
+/// or none) here. Cost: a few comparisons.
+pub fn htile_parts(word: u32, depth_bits: u32, stencil_clear: u32, tile_stencil_disabled: bool, format: vk::Format) -> Result<HtileParts, &'static str> {
+    let depth = f32::from_bits(depth_bits);
+    if !(0.0..=1.0).contains(&depth) {
+        return Err(name::CLEAR_INEXACT);
+    }
+    let stencil_layout = !tile_stencil_disabled;
+    if stencil_layout && format != vk::Format::D32_SFLOAT_S8_UINT {
+        return Err(name::HTILE_WORD);
+    }
+    let mask = if stencil_layout { HTILE_DEPTH_WRITEMASK } else { u32::MAX };
+    let mut z_range_narrow = false;
+    let depth_part = if word & mask == htile_word(depth, stencil_layout) & mask {
+        Part::Clear
+    } else if word & Z_ZMASK == Z_ZMASK && (!stencil_layout || word & ZS_UNUSED == 0) {
+        // The Z range: minz 0 and maxz 0x3FFF (Z only), zdelta 0x3F and zbase 0x3FFF (with stencil) are [0, 1].
+        z_range_narrow = word & mask != htile_uncompressed(stencil_layout) & mask;
+        Part::Plain
+    } else {
+        return Err(name::HTILE_WORD);
+    };
+    let mut pretest_set = false;
+    let stencil_part = if stencil_layout {
+        match (word >> 8) & 3 {
+            3 => {
+                pretest_set = word & 0xF0 != 0xF0;
+                Some(Part::Plain)
+            }
+            0 if word & HTILE_STENCIL_WRITEMASK == 0x0F0 => Some(Part::Clear),
+            _ => return Err(name::HTILE_WORD),
+        }
+    } else {
+        None
+    };
+    if depth_part == Part::Clear {
+        match format {
+            vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => {}
+            // Vulkan Fundamentals: only the endpoints of the float to normalized conversion are exact.
+            vk::Format::D16_UNORM if matches!(depth, 0.0 | 1.0) => {}
+            vk::Format::D16_UNORM => return Err(name::CLEAR_INEXACT),
+            _ => return Err(name::HTILE_WORD),
+        }
+    }
+    Ok(HtileParts { depth: depth_part, stencil: stencil_part, depth_value: depth, stencil_value: stencil_clear & 0xFF, z_range_narrow, pretest_set })
 }
 
 /// What an HTILE fill asks for: the depth, and the stencil value when the layout holds the stencil.
@@ -958,6 +1356,13 @@ impl Pending {
             }
         }
         out
+    }
+
+    /// The fills that meet `lo..hi`, sorted and disjoint, not cut to the range (ALIAS-07b, a part of each layer: `alias/htile_part.rs`).
+    pub fn runs_meeting(&self, lo: u64, hi: u64) -> &[MetaFill] {
+        let first = self.fills.partition_point(|f| f.hi <= lo);
+        let end = self.fills.partition_point(|f| f.lo < hi).max(first);
+        &self.fills[first..end]
     }
 
     /// A target took the metadata `lo..hi`: no later target takes it again.
@@ -1249,9 +1654,12 @@ mod tests {
         assert_eq!(dcc_clear(DccCode::C1110, F::A2B10G10R10_UNORM_PACK32, 0, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
     }
 
-    /// The T# FORMAT id of a Vulkan format, through the engine's own T# table (`vk_format`).
+    /// The T# FORMAT id of a Vulkan format, through the engine's own T# resolution (`vkformat::preferred`): the old table's id, else the
+    /// optional form the engine admits (2_10_10_10 SNORM 51 and SINT 55, 1_5_5_5 134, 4_4_4_4 136, which the old table leaves out). Only an id
+    /// whose stored channels run in the Vulkan format's own component order counts (the repacked 10_10_10_2 ids 44, 45, 48 and 49 do not).
     fn id(f: vk::Format) -> u16 {
-        (0u16..256).find(|i| super::super::images::format_table::base_format(*i) == Some(f)).unwrap_or_else(|| panic!("{f:?} has no T# id"))
+        use super::super::images::vkformat::{preferred, NativeFormat, IDENTITY_CHAN};
+        (0u16..256).find(|i| preferred(*i) == Ok(NativeFormat { format: f, chan: IDENTITY_CHAN })).unwrap_or_else(|| panic!("{f:?} has no T# id"))
     }
 
     /// A texture is the first user of the image: its T#'s format reads the code. Every code, every number kind, every width.
@@ -1503,7 +1911,9 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!((seen, unvalued), (43, 1));
+        // 43 pairs the old T# table names and the four covcb2t added at swap 0 (2_10_10_10 SNORM and SINT, 1_5_5_5 and 4_4_4_4 UNORM), whose T# ids
+        // (51, 55, 134, 136) are the optional forms of `vkformat`; one pair (5_9_9_9) is refused by name.
+        assert_eq!((seen, unvalued), (47, 1));
     }
 
     #[test]
@@ -1606,5 +2016,177 @@ mod tests {
         p.add(0, 0x100, 0x40404040);
         p.subtract(0x40, 0x80);
         assert_eq!(p.find(0, 0x100), Found::Partial(MetaFill { lo: 0, hi: 0x40, word: 0x40404040, index: 3 }));
+    }
+
+    // ---- ALIAS-07b: an HTILE word read aspect by aspect -------------------------------------------------------------------------------
+
+    fn parts(word: u32, stencil_layout: bool, format: vk::Format) -> Result<HtileParts, &'static str> {
+        htile_parts(word, 0.25f32.to_bits(), 0x55, !stencil_layout, format)
+    }
+
+    #[test]
+    fn htile_parts_reads_every_pair_of_aspects_in_both_layouts() {
+        let (z, zs) = (vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT);
+        // Depth only (no stencil in the word): the clear word, the uncompressed word, and anything else.
+        let clear = htile_word(0.25, false);
+        assert_eq!(parts(clear, false, z).map(|p| (p.depth, p.stencil)), Ok((Part::Clear, None)));
+        assert_eq!(parts(htile_uncompressed(false), false, z).map(|p| (p.depth, p.stencil)), Ok((Part::Plain, None)));
+        for word in [0u32, 0x1234_5678, clear ^ 0x10, htile_uncompressed(false) ^ 1] {
+            assert_eq!(parts(word, false, z).map(|_| ()), Err(name::HTILE_WORD), "word {word:#x}");
+        }
+        // Depth and stencil: the four pairs. The depth bits are the depth mask's, the stencil bits bits 4 to 9.
+        let (dc, dp) = (htile_word(0.25, true) & HTILE_DEPTH_WRITEMASK, htile_uncompressed(true) & HTILE_DEPTH_WRITEMASK);
+        let (sc, sp) = (0x0F0u32, 0x3F0u32);
+        for (d, dpart) in [(dc, Part::Clear), (dp, Part::Plain)] {
+            for (s, spart) in [(sc, Part::Clear), (sp, Part::Plain)] {
+                let p = parts(d | s, true, zs).unwrap();
+                assert_eq!((p.depth, p.stencil, p.depth_value, p.stencil_value), (dpart, Some(spart), 0.25, 0x55), "word {:#x}", d | s);
+            }
+        }
+        // A stencil nibble no rule reads, a depth part no rule reads, and the stencil layout of a format with no stencil.
+        assert_eq!(parts(dc | 0x1F0, true, zs).map(|_| ()), Err(name::HTILE_WORD));
+        assert_eq!(parts(0x1234_5678 & HTILE_DEPTH_WRITEMASK | sc, true, zs).map(|_| ()), Err(name::HTILE_WORD));
+        assert_eq!(parts(dc | sc, true, z).map(|_| ()), Err(name::HTILE_WORD));
+        // Bits 8 and 9 of the Z-only layout are minz bits (Mesa `ac_htile_dword.z`): an uncompressed word with a Z range that is not [0, 1].
+        let narrow = parts(htile_uncompressed(false) | 0x0000_0300, false, z).unwrap();
+        assert_eq!((narrow.depth, narrow.z_range_narrow), (Part::Plain, true), "minz is no longer 0: the Z range is not [0, 1]");
+    }
+
+    /// ALIAS-07b-expanded: every zmask value 0..=0xF and every smem value 0..=3 of both layouts, with the neutral and a narrow range.
+    #[test]
+    fn htile_parts_reads_every_zmask_and_smem_value() {
+        let (z, zs) = (vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT);
+        let clear_z = htile_word(0.25, false);
+        let clear_zs = htile_word(0.25, true);
+        // Z only: zmask 0xF is Plain for any minz/maxz; 0 is Clear only as the whole clear word; 1..=0xE is the refusal and `compressed`.
+        for zmask in 0..=0xFu32 {
+            for range in [0x3FFF_u32 << 18, (0x1000u32 << 18) | (0x0200 << 4), 0] {
+                let word = zmask | range;
+                let got = parts(word, false, z);
+                match zmask {
+                    0xF => {
+                        let p = got.unwrap();
+                        assert_eq!((p.depth, p.stencil), (Part::Plain, None), "word {word:#x}");
+                        assert_eq!(p.z_range_narrow, range != 0x3FFF_u32 << 18, "word {word:#x}");
+                        assert!(!htile_word_compressed(word, false));
+                    }
+                    0 if word == clear_z => assert_eq!(got.unwrap().depth, Part::Clear),
+                    _ => {
+                        assert_eq!(got.map(|_| ()), Err(name::HTILE_WORD), "word {word:#x}");
+                        assert_eq!(htile_word_compressed(word, false), (1..=0xE).contains(&zmask), "word {word:#x}");
+                    }
+                }
+            }
+        }
+        // With stencil: zmask x smem x sr, neutral and narrow Z range, the unused bits set or clear.
+        for zmask in 0..=0xFu32 {
+            for smem in 0..=3u32 {
+                for sr in [0xFu32, 0, 0x5] {
+                    for zrange in [0xFFFF_F000u32, 0x1234_5000 & 0xFFFF_F000] {
+                        let word = zmask | (sr << 4) | (smem << 8) | zrange;
+                        let got = parts(word, true, zs);
+                        let depth_clear = word & HTILE_DEPTH_WRITEMASK == clear_zs & HTILE_DEPTH_WRITEMASK;
+                        let expect_depth = match zmask {
+                            0xF => Some(Part::Plain),
+                            0 if depth_clear => Some(Part::Clear),
+                            _ => None,
+                        };
+                        let expect_stencil = match smem {
+                            3 => Some(Part::Plain),
+                            0 if sr == 0xF => Some(Part::Clear),
+                            _ => None,
+                        };
+                        match (expect_depth, expect_stencil, got) {
+                            (Some(d), Some(s), Ok(p)) => {
+                                assert_eq!((p.depth, p.stencil), (d, Some(s)), "word {word:#x}");
+                                assert_eq!(p.pretest_set, s == Part::Plain && sr != 0xF, "word {word:#x}");
+                                assert_eq!(p.z_range_narrow, d == Part::Plain && zrange != 0xFFFF_F000, "word {word:#x}");
+                            }
+                            (_, _, got) => assert_eq!(got.map(|_| ()), Err(name::HTILE_WORD), "word {word:#x}"),
+                        }
+                        assert_eq!(htile_word_compressed(word, true), (1..=0xE).contains(&zmask) || matches!(smem, 1 | 2), "word {word:#x}");
+                    }
+                }
+            }
+        }
+        // The unused bits (11:10) of the layout with stencil name nothing: a word with one set is no rule's.
+        assert_eq!(parts(htile_uncompressed(true) | 0, true, zs).map(|p| p.depth), Ok(Part::Plain));
+        assert_eq!(parts(htile_uncompressed(true) & !0x3FF | 0x3FF | 0x400, true, zs).map(|_| ()), Err(name::HTILE_WORD));
+    }
+
+    /// ALIAS-07b-expanded: where the whole word is a clear (or the uncompressed word) `htile_parts` is what it was.
+    #[test]
+    fn htile_parts_clear_unchanged_and_agrees_with_classify_tile() {
+        let (z, zs) = (vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT);
+        for stencil_layout in [false, true] {
+            let format = if stencil_layout { zs } else { z };
+            let p = parts(htile_uncompressed(stencil_layout), stencil_layout, format).unwrap();
+            assert_eq!((p.depth, p.stencil.is_some(), p.z_range_narrow, p.pretest_set), (Part::Plain, stencil_layout, false, false));
+            let c = parts(htile_word(0.25, stencil_layout), stencil_layout, format).unwrap();
+            assert_eq!((c.depth, c.stencil, c.z_range_narrow, c.pretest_set), (Part::Clear, stencil_layout.then_some(Part::Clear), false, false));
+        }
+    }
+
+    #[test]
+    fn htile_parts_and_htile_clear_agree_where_the_whole_word_is_a_clear() {
+        let zs = vk::Format::D32_SFLOAT_S8_UINT;
+        for k in 0..=64u32 {
+            let depth = k as f32 / 64.0;
+            for stencil_layout in [false, true] {
+                let format = if stencil_layout { zs } else { vk::Format::D32_SFLOAT };
+                let word = htile_word(depth, stencil_layout);
+                let whole = htile_clear(word, depth.to_bits(), 7, !stencil_layout, format);
+                let by_part = htile_parts(word, depth.to_bits(), 7, !stencil_layout, format);
+                let (w, p) = (whole.unwrap(), by_part.unwrap());
+                assert_eq!((p.depth, p.depth_value), (Part::Clear, w.depth));
+                assert_eq!(p.stencil, stencil_layout.then_some(Part::Clear));
+                assert_eq!(w.stencil, stencil_layout.then_some(7));
+            }
+        }
+        // Many words: where `htile_clear` says Ok, `htile_parts` agrees; a word that is neither is the same refusal in both.
+        let depth = 1.0f32.to_bits();
+        for word in (0..4096u32).map(|i| i.wrapping_mul(0x9E37_79B1)).chain([0, u32::MAX, htile_word(1.0, true), htile_word(1.0, false)]) {
+            for stencil_layout in [false, true] {
+                let format = if stencil_layout { zs } else { vk::Format::D32_SFLOAT };
+                if htile_clear(word, depth, 0, !stencil_layout, format).is_ok() {
+                    let p = htile_parts(word, depth, 0, !stencil_layout, format).unwrap();
+                    assert_eq!(p.depth, Part::Clear, "word {word:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn htile_parts_keeps_the_depth_range_and_d16_rules_of_htile_clear() {
+        let zs = vk::Format::D32_SFLOAT_S8_UINT;
+        for bits in [(-0.5f32).to_bits(), 1.5f32.to_bits(), f32::NAN.to_bits()] {
+            assert_eq!(htile_parts(0, bits, 0, true, vk::Format::D32_SFLOAT).map(|_| ()), Err(name::CLEAR_INEXACT));
+        }
+        // D16: only 0 and 1 are exact clears; an interior value is inexact (a plain word of it is still plain).
+        let d16 = vk::Format::D16_UNORM;
+        assert!(htile_parts(htile_word(1.0, false), 1.0f32.to_bits(), 0, true, d16).is_ok());
+        assert_eq!(htile_parts(htile_word(0.5, false), 0.5f32.to_bits(), 0, true, d16).map(|_| ()), Err(name::CLEAR_INEXACT));
+        assert_eq!(htile_parts(htile_uncompressed(false), 0.5f32.to_bits(), 0, true, d16).map(|p| p.depth), Ok(Part::Plain));
+        let _ = zs;
+    }
+
+    #[test]
+    fn the_htile_word_rounds_as_lroundf_does() {
+        // Mesa HTILE_Z_CLEAR_REG: `lroundf(depth * 0x3FFF)`, the product in f32, halves away from zero.
+        for k in 0..=0x3FFFu32 {
+            for nudge in [-1i32, 0, 1] {
+                let depth = f32::from_bits((k as f32 / 16383.0).to_bits().wrapping_add(nudge as u32));
+                if !(0.0..=1.0).contains(&depth) {
+                    continue;
+                }
+                let want = (f64::from(depth * 0x3FFF as f32)).round() as u32;
+                assert_eq!(htile_word(depth, false) >> 4 & 0x3FFF, want & 0x3FFF, "depth {depth}");
+                assert_eq!(htile_word(depth, false) >> 18, want, "max z of {depth}");
+            }
+        }
+        // The two uncompressed words and the clear words of the endpoints.
+        assert_eq!((htile_uncompressed(false), htile_uncompressed(true)), (0xFFFC_000F, 0xFFFF_F3FF));
+        assert_eq!(htile_word(1.0, true) & HTILE_STENCIL_WRITEMASK, 0x0F0);
+        assert_eq!(HTILE_DEPTH_WRITEMASK | HTILE_STENCIL_WRITEMASK, u32::MAX);
     }
 }

@@ -177,6 +177,7 @@ fn entry(base: u64, n: u64) -> Entry {
         locations: false,
         msaa_storage: false,
         msaa_attach: false,
+        feedback: Feedback::No,
         alias_holes: AliasHoles::default(),
     }
 }
@@ -1092,4 +1093,44 @@ fn a_store_that_made_a_device_object_owns_the_process_device_and_frees_as_before
     s.reap_evict(&Gate::open());
     s.stop_reaper();
     assert_eq!(super::super::evict::NO_DEVICE_FREED.load(Ordering::Relaxed), before, "a device store never counts a no-device free");
+}
+
+/// covcb2t2m4 R4: the store answers a draw that feeds a cell back by the entry's own life. A plain colour image asks for one remake (`Remake`, the mark moves to `Asked`);
+/// once made with the usage (`Made`) it is `Ready`; one that was remade and got no usage (`Unavailable`), a second ask while `Asked`, a
+/// base the store does not hold are `Unavailable` and ask for nothing (no remake per draw). A multisampled colour image, a volume and a one-sample depth/stencil image ask for the
+/// remake too; a multisampled depth image does not (the copy route stays: the layout change of its image carries sample locations).
+#[test]
+fn covcb2t2m3_want_feedback_follows_the_entrys_life() {
+    use crate::gpu::native_frame::issue::seam::{FeedbackAsk, ImageStore};
+    let mut s = store();
+    let mut put = |n: u64, f: &dyn Fn(&mut Entry)| {
+        let mut e = entry(base_of(n), n);
+        f(&mut e);
+        s.surf_insert(base_of(n), e);
+    };
+    put(1, &|_| {});
+    put(2, &|e| e.feedback = Feedback::Made);
+    put(3, &|e| e.feedback = Feedback::Unavailable);
+    put(4, &|e| e.samples = 4);
+    put(5, &|e| e.volume = true);
+    put(6, &|e| e.aspect = vk::ImageAspectFlags::DEPTH);
+    put(7, &|e| { e.aspect = vk::ImageAspectFlags::DEPTH; e.samples = 4; });
+    put(8, &|e| e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+    let ask = |s: &mut NativeImages, n: u64| s.want_feedback(base_of(n));
+    assert_eq!(ask(&mut s, 1), FeedbackAsk::Remake);
+    assert_eq!(s.active.surfaces.get(&base_of(1)).map(|e| e.feedback), Some(Feedback::Asked));
+    assert_eq!(ask(&mut s, 1), FeedbackAsk::Unavailable, "the remake is asked once");
+    assert_eq!(ask(&mut s, 2), FeedbackAsk::Ready);
+    for n in [4, 5, 6, 8] {
+        assert_eq!(ask(&mut s, n), FeedbackAsk::Remake, "{n}");
+        assert_eq!(s.active.surfaces.get(&base_of(n)).map(|e| e.feedback), Some(Feedback::Asked), "{n}");
+    }
+    for n in [3, 7, 99] {
+        assert_eq!(ask(&mut s, n), FeedbackAsk::Unavailable, "{n}");
+    }
+    for n in [3, 7] {
+        assert_eq!(s.active.surfaces.get(&base_of(n)).map(|e| e.feedback), Some(if n == 3 { Feedback::Unavailable } else { Feedback::No }), "{n}: nothing was marked");
+    }
+    // (The entries are null-handle stand-ins: the store's teardown would free them on a device the test does not have.)
+    std::mem::forget(s);
 }

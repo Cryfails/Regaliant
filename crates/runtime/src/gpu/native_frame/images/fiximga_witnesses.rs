@@ -127,7 +127,7 @@ fn placements(diag: &Diagnostics, c: &crate::gpu::vk::Ctx) {
             assert_eq!(placed.offset, 0);
             unsafe { c.device.bind_image_memory(image, placed.memory, placed.offset).map_err(vk_lost("vkBindImageMemory")) }.unwrap();
         }
-        unsafe { c.device.destroy_image(image, None) };
+        unsafe { bindless::destroy_owned_image(&c.device, image) };
         assert_eq!(placer.release(&mut device, image), placed.is_ok());
         placer.free_all(&mut device);
         assert!(placer.is_empty());
@@ -212,14 +212,14 @@ fn placement_for_creation(diag: &mut Diagnostics, c: &crate::gpu::vk::Ctx) {
     placer.free_idle(&mut device);
     assert!(placer.is_empty());
     placer.bind_on_with(c, image, diag, |_, _, _| {}).unwrap();
-    unsafe { c.device.destroy_image(image, None) };
+    unsafe { bindless::destroy_owned_image(&c.device, image) };
     assert!(placer.release_on(c, image));
     placer.free_idle(&mut device);
 
     let image = unsafe { c.device.create_image(&spec.info(), None).map_err(vk_lost("vkCreateImage")) }.unwrap();
     varied(diag, REQUIREMENTS_ROW, "valid_created_image", QUERY_PREMISES);
     placer.bind_on_with(c, image, diag, |_, _, _| {}).unwrap();
-    unsafe { c.device.destroy_image(image, None) };
+    unsafe { bindless::destroy_owned_image(&c.device, image) };
     assert!(placer.release_on(c, image));
     placer.free_idle(&mut device);
 }

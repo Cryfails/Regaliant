@@ -41,6 +41,7 @@ features! {
     shader_image_gather_extended, shader_storage_image_read_without_format, shader_storage_image_write_without_format,
     vertex_pipeline_stores_and_atomics, fragment_stores_and_atomics, multi_draw_indirect, sample_rate_shading, robust_buffer_access,
     shader_storage_image_array_dynamic_indexing, shader_cull_distance, shader_float64, shader_int16, multi_viewport,
+    shader_tessellation_and_geometry_point_size,
     shader_storage_image_multisample, shader_resource_residency, shader_resource_min_lod,
     // VkPhysicalDeviceVulkan11Features
     shader_draw_parameters,
@@ -360,6 +361,7 @@ impl Report {
                 robust_buffer_access: b(core.robust_buffer_access),
                 shader_storage_image_array_dynamic_indexing: b(core.shader_storage_image_array_dynamic_indexing),
                 shader_cull_distance: b(core.shader_cull_distance),
+                shader_tessellation_and_geometry_point_size: b(core.shader_tessellation_and_geometry_point_size),
                 shader_float64: b(core.shader_float64),
                 shader_int16: b(core.shader_int16),
                 multi_viewport: b(core.multi_viewport),
@@ -669,6 +671,7 @@ pub(in crate::gpu) fn set_shader_offer(
     f.maintenance8 &= report.extensions.contains("VK_KHR_maintenance8");
     f.shader_resource_residency = core.shader_resource_residency != 0;
     f.shader_resource_min_lod = core.shader_resource_min_lod != 0;
+    f.shader_tessellation_and_geometry_point_size = core.shader_tessellation_and_geometry_point_size != 0;
     f.shader_output_layer = f12.shader_output_layer != 0;
     f.shader_output_viewport_index = f12.shader_output_viewport_index != 0;
     f.runtime_descriptor_array = f12.runtime_descriptor_array != 0;
@@ -988,6 +991,14 @@ impl Offer {
     /// The core features the device is created with beyond the required ones, each only where the device offers it
     /// (`VkPhysicalDeviceFeatures`: `shaderClipDistance` for the vertex stage's two Z clip planes, `depthBounds`, `alphaToOne`,
     /// `wideLines` for the states the native device records, `shaderFloat16` for what the upscalers ask for).
+    /// Whether the device offers `shaderTessellationAndGeometryPointSize` (Vulkan: "specifies whether the PointSize built-in decoration is
+    /// available in tessellation control, tessellation evaluation, and geometry shaders"): the rect geometry stage reads the vertex stage's
+    /// `PointSize` as its carrier of the layer and viewport index when no varying location is free (`rectgs::RectPass::choose`). `None` offer
+    /// (no report yet, the tests): not offered.
+    pub fn geometry_point_size(&self) -> bool {
+        self.report.features.shader_tessellation_and_geometry_point_size
+    }
+
     pub fn optional_features(&self) -> OptionalFeatures {
         let f = &self.report.features;
         OptionalFeatures { shader_clip_distance: f.shader_clip_distance, depth_bounds: f.depth_bounds, alpha_to_one: f.alpha_to_one, wide_lines: f.wide_lines, shader_float16: f.shader_float16 }

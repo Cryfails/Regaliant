@@ -2856,7 +2856,8 @@ fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, 
         }
     }
     if replay {
-        let bytes = crate::gpu::native_frame::images::texture_bytes(w).ok();
+        // (One rule for a draw's storage image and a dispatch's: a 3D UAV T# of a level above 0 spans the volume the store holds, covdesc2t5.)
+        let bytes = crate::gpu::native_frame::images::texture_span(&*cx.images, w, written).ok();
         if let Some(r) = bytes.filter(|&r| cx.unrun.covers_memory(r)) {
             let roots = if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(r, false) } else { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) };
             out.push(Reason::with(hole::READ_BEFORE_WRITE, true, roots));

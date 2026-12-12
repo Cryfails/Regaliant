@@ -174,7 +174,7 @@ fn multisampled() -> bool {
     assert!(got == want, "the multisampled round trip differs at byte {:?}", got.iter().zip(&want).position(|(a, b)| a != b));
     eprintln!("devalias3m: device {}: 4-sample RGBA16F {W}x{H} layer ({} MB of planes): refill (4 plane detiles + store) {:.0} us, write back (load + 4 plane tiles) {:.0} us", device_name(), layer_bytes >> 20, us[0], us[1]);
     unsafe {
-        c.device.destroy_image_view(view, None);
+        crate::gpu::native_frame::bindless::destroy_view(&c.device, view);
         crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image);
     }
     true

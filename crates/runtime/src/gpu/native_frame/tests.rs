@@ -1157,6 +1157,22 @@ fn native_frame_selector_off_changes_nothing() {
             assert!(!code.contains(needle), "{file} uses {needle}");
         }
     }
+    // The submit spine holds no 7B clip or stamp type (the removed `NativeFacts` adapter was the last tie).
+    for (file, text) in [
+        ("submit/mod.rs", include_str!("submit/mod.rs")),
+        ("submit/binds.rs", include_str!("submit/binds.rs")),
+        ("submit/device.rs", include_str!("submit/device.rs")),
+        ("submit/family.rs", include_str!("submit/family.rs")),
+        ("submit/hostbarrier.rs", include_str!("submit/hostbarrier.rs")),
+        ("submit/pending.rs", include_str!("submit/pending.rs")),
+        ("submit/rows.rs", include_str!("submit/rows.rs")),
+        ("submit/waits.rs", include_str!("submit/waits.rs")),
+    ] {
+        let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        for needle in ["native_pass::clip", "clip::stamp", "stamp::reach", "WriteFacts", "NativeFacts"] {
+            assert!(!code.contains(needle), "{file} uses {needle}");
+        }
+    }
 }
 
 #[test]

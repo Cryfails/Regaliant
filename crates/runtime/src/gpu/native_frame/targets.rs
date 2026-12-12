@@ -123,6 +123,8 @@ pub mod refusal {
     /// No text defines it: the bit is named (never described) in Mesa `gfx103.json` and Linux `gc_10_3_0_sh_mask.h`; Mesa `ac_init_gfx10_cb_surface`
     /// (`ac_descriptors.c`), `radv_cmd_buffer.c`, PAL `gfx9ColorTargetView.cpp`, `gfx9GraphicsPipeline.cpp` and the PAL gfx10 headers never set or
     /// read it (Mesa's `nbc_view` is a mip and layer window of a block-compressed image, with no CB_COLOR_INFO bit), so the PS5's result is unknowable.
+    /// Counted in the saved captures (covcb2t2r2b): the command scan of the saved frames (coverage/cmdscan/regvals.tsv, 7 saves, 216805 draws and 9431
+    /// dispatches with a colour target in force) holds 24 distinct CB_COLOR0..7_INFO words and none has bit 31 set: the count is 0, so the refusal stays.
     pub const TARGET_NBC_TILING_UNMODELED: &str = "target_nbc_tiling_unmodeled";
     /// CB_COLORn_PITCH.TILE_MAX or CB_COLORn_SLICE.TILE_MAX not zero on a written slot: a pitch or slice the native image (width and height from
     /// CB_COLORn_ATTRIB2, layout from the swizzle mode) does not take.
@@ -152,6 +154,34 @@ pub mod refusal {
     /// DB_RENDER_OVERRIDE2.SEPARATE_HIZS_FUNC_ENABLE with a hierarchical compare function (HIZ_ZFUNC, HIS_SFUNC_FF, HIS_SFUNC_BF) that is not the draw's own
     /// (ZFUNC, STENCILFUNC, STENCILFUNC_BF) for a test that runs, with a plane bound.
     pub const DB_HIER_FUNC_SEPARATE: &str = "db_hier_func_separate";
+    /// DB_RENDER_CONTROL.DEPTH_COPY and STENCIL_COPY both set (covdbs4): radeonsi copies both planes only into its packed depth and stencil colour formats
+    /// (COLOR_8_24 and its family); no source gives the packing into any other colour format, and Vulkan has no such colour format.
+    pub const DB_COPY_BOTH_PLANES: &str = "db_copy_both_planes";
+    /// A copy of a plane the draw has no surface for (DB_Z_INFO.FORMAT or DB_STENCIL_INFO.FORMAT invalid): a copy of nothing, no source says what the colour receives.
+    pub const DB_COPY_PLANE_ABSENT: &str = "db_copy_plane_absent";
+    /// A copy of a plane the same draw writes or clears: whether the copy reads before or after the draw's own write is in no source (radeonsi's copy writes no plane),
+    /// and Vulkan leaves the read of an attachment the same draw writes undefined (Synchronization, Feedback Loops).
+    pub const DB_COPY_PLANE_WRITTEN: &str = "db_copy_plane_written";
+    /// The sample a copy reads (COPY_CENTROID, COPY_SAMPLE) against the draw's covered samples: a sample the plane has not, or a centroid or other sample while
+    /// more than one sample of the draw is covered. radeonsi's only form covers one sample (`1 << COPY_SAMPLE`) with the centroid bit set.
+    pub const DB_COPY_SAMPLE: &str = "db_copy_sample";
+    /// The colour target of a copy: not exactly colour slot 0 (the game's own export must write slot 0 and no other, and SPI_SHADER_COL_FORMAT's slot 0 must
+    /// export: radeonsi's copy program exports MRT0), blending on, a written component other than the first of a multi-component format, or a number class the
+    /// plane has no value in (a depth to an integer format, a stencil to a float format): no source gives those conversions. A draw with no pixel program has no
+    /// export: no source says the CB receives the copy without one.
+    pub const DB_COPY_TARGET: &str = "db_copy_target";
+    /// A copy draw that also needs a generated pixel-stage output (the depth offset of a line or point, `pastate::para_bias`, a `FragDepth` output): the fetch stage
+    /// would also write it, but composing that output with the copy stage is a second mechanism, and radeonsi's copy is a rectangle with no line offset.
+    pub const DB_COPY_PIXEL_OUTPUT: &str = "db_copy_pixel_output";
+    /// A copy draw whose game pixel program has an effect the replaced pixel stage would lose (a depth, stencil or sample mask export, a kill, a coverage to
+    /// mask or an alpha to mask, a memory write, or a stage that is not invoked): how a copy meets those is in no source.
+    pub const DB_COPY_PROGRAM_EFFECTS: &str = "db_copy_program_effects";
+    /// A copy draw of a layered rendering on a device without the geometry capability (the `Layer` input of a fragment stage needs it: the device's own report).
+    pub const DB_COPY_LAYERED_UNOFFERED: &str = "db_copy_layered_unoffered";
+    /// A copy draw while WhatIf is on: the copy form has no receipt in the seal.
+    pub const DB_COPY_WHAT_IF: &str = "db_copy_what_if";
+    /// The image store holds no readable view of the plane a copy draw reads (the depth image is not held, or has no such plane).
+    pub const DB_COPY_PLANE_UNREADABLE: &str = "db_copy_plane_unreadable";
     /// DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT value 3, EXPORT_RESERVED (0, 1 and 2 are the promises `ConservativeZExport` names).
     pub const CONSERVATIVE_Z_EXPORT_RESERVED: &str = "conservative_z_export_reserved";
     /// DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE (bit 11) with DB_ALPHA_TO_MASK.ALPHA_TO_MASK_ENABLE (bit 0) set: alpha to mask is enabled and
@@ -242,8 +272,9 @@ pub struct ColorTarget {
     /// How the CB's COMP_SWAP and ENDIAN permute the pixel stage's channels before they reach `format` (`format_table::ColorPlan::swz`,
     /// `rdna::translate::MrtSpec::swz`): 0 for every target whose format holds the components in their own order (the stored form of the pixel
     /// stage serves it), else the pixel stage's second form permutes its output (`forms::FormKey::swz`) and the write mask and blend are read
-    /// through the order.
-    pub swz: u16,
+    /// through the order. Bits 16 to 31 are the CB's conversion and packing of a target whose bytes no Vulkan format has (`format` is then the
+    /// unsigned integer format of the element; `rdna::translate::cbpack`).
+    pub swz: u32,
     /// CB_COLORn_ATTRIB3 swizzle mode (the surface identity, with the base).
     pub sw_mode: u32,
     /// CB_COLORn_VIEW SLICE_START and SLICE_MAX: the array layers the slot renders to (the pass identity, with the base).
@@ -925,11 +956,17 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
     let killed = depth_block::color_killed(dctl, over, || facts.z_test || facts.s_test);
     let alpha_to_mask = ctx(regs, 0x28B70);
     let invoked = |color: bool| admit_pixel_invocation(&mut rdna::seal::Evaluation::off(), shader, alpha_to_mask, facts, color);
+    // Third pass (covdbs3, row 47): DISABLE_COLOR_ON_VALIDATION stays refused with a colour slot. The sources that name the field: Mesa `gfx103.json` and AMD
+    // `gc_10_3_0_sh_mask.h` (bit 7 of DB_RENDER_OVERRIDE2, no description), radeonsi `si_state.c` (the whole page text searched in four parts: no write of the field; only
+    // `R_02800C_DB_RENDER_OVERRIDE` is reset to 0 in the preamble and `si_emit_db_render_state` writes DB_RENDER_CONTROL and DB_RENDER_OVERRIDE2's other fields),
+    // RADV `radv_cmd_buffer.c` and PAL `gfx9GraphicsPipeline.cpp` (no write). No text says what "validation" is or which colour it disables, so the PS5's result is
+    // unknowable and no PC form exists for an unknown meaning. The saved frames set it in no draw: DB_RENDER_OVERRIDE2 (0x28010) is 0 in all 56892 draws and 36084
+    // dispatches of the four saves scanned (`coverage/cmdscan-pair/regvals.tsv`), so the count of draws that set it is 0.
     if any_color && over2 & (1 << 7) != 0 {
         refuse(refusal::TARGET_COLOR_KILL_UNMODELED)?;
     }
     // DB_DFSM_CONTROL.PUNCHOUT_MODE FORCE_ON and RESERVED on a pixel stage that runs.
-    if depth_block::dfsm_punchout_forced(ctx(regs, 0x28038), ctx(regs, 0x28C44)) && invoked(any_color || killed) {
+    if depth_block::dfsm_punchout_forced(ctx(regs, 0x28038), ctx(regs, 0x28C44), depth_block::ps_allows_punchout(ctx(regs, 0x2823C), shader)) && invoked(any_color || killed) {
         refuse(refusal::DFSM_PUNCHOUT_FORCED)?;
     }
     // DB_EQAA (0x28804): the one-sample rule admits the intersection hint with the EQAA fields clear.
@@ -1375,7 +1412,10 @@ fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
     }
     // A plane the draw only bounds-tests is still bound: the depth bounds test reads the stored depth (Vulkan, Fragment Operations: it
     // is skipped only with no depth attachment), and DEPTH_BOUNDS_ENABLE is independent of Z_ENABLE (PAL `SetupDbDepthControl`).
-    if !clearing && !uses_depth_attachment::<false>(regs, has_depth, &facts, None) {
+    // A copy draw (DB_RENDER_CONTROL.DEPTH_COPY or STENCIL_COPY, covdbs4c) reads the plane it names: that plane is bound whatever the draw tests or writes (a
+    // draw that sets neither copy bit is unchanged; `copy_of_draw` names the draw whose plane is not the one bound).
+    let copying = ctx(regs, 0x28000) & 0xC != 0;
+    if !clearing && !copying && !uses_depth_attachment::<false>(regs, has_depth, &facts, None) {
         return Ok((None, facts));
     }
     // The exported test and op values reach a result only through the stencil test and its operations. With both faces
@@ -1557,6 +1597,19 @@ fn db_control(db: u32, plane_bound: bool, allowed: u32, name: &'static str) -> R
     if refused != 0 { Err(name) } else { Ok(()) }
 }
 
+/// The copy a draw with DEPTH_COPY or STENCIL_COPY and a plane bound makes (`depth_block::copy_of`), from its decoded targets and facts.
+pub(super) fn copy_of_draw(regs: &Regs, db: u32, t: &Targets, facts: &DsFacts, sel: ColorSelect) -> Result<depth_block::Copy, &'static str> {
+    let slots = t.colors.iter().flatten().count();
+    let slot0 = t.colors[0].map(|c| c.format);
+    let target = depth_block::CopyTarget { slots, slot0, write_mask: sel.mask(0), blend: ctx(regs, 0x28780) & (1 << 30) != 0 };
+    let planes = t.depth.map_or((false, false), |d| (d.has_depth, d.has_stencil));
+    // The four pixel masks of the draw (PA_SC_AA_MASK_X0Y0_X1Y0 and PA_SC_AA_MASK_X0Y1_X1Y1), 16 bits each, as `pastate::aa_masks` reads them.
+    let (w0, w1) = (ctx(regs, 0x28C38), ctx(regs, 0x28C3C));
+    let masks = [w0 & 0xFFFF, w0 >> 16, w1 & 0xFFFF, w1 >> 16];
+    let samples = (t.raster.samples, depth_block::plane_samples(ctx(regs, 0x28040)));
+    depth_block::copy_of(db, planes, (facts.z_write || facts.clear_z, facts.s_write || facts.clear_s), samples, masks, target)
+}
+
 /// The attachments of a draw and its depth and stencil decision. Errors are hole names. A draw with no colour slot and no depth or
 /// stencil plane to test or write is no refusal: it renders with no attachment (`Targets::attachless`).
 pub(in crate::gpu) fn decode(regs: &Regs, sel: ColorSelect) -> Result<(Targets, DsFacts), &'static str> {
@@ -1590,11 +1643,19 @@ pub(in crate::gpu) fn decode_with(regs: &Regs, sel: ColorSelect, modes: &Modes) 
             // DECOMPRESS_ENABLE (bit 12) pass; a clear of a bound plane was refused by name above (`DEPTH_CLEAR_UNSUPPORTED`).
             // DECOMPRESS_ENABLE is an in-place decompress of the depth surface's HTILE (radeonsi `si_blit_decompress_zs_planes_in_place`,
             // RADV `radv_expand_depth_stencil`, cited at `draw::inert`): a native depth image has no HTILE, so on a draw that has an
-            // attachment it has nothing to apply and the word is read as it was. The copies (2, 3, 7, 11:8) and PS_INVOKE_DISABLE (13)
-            // have no such source and refuse. With no plane bound every bit of 12:0 acts on no surface and PS_INVOKE_DISABLE is a
-            // rasterizer discard (`targetstate`); a bit above 13 has no field and refuses.
+            // attachment it has nothing to apply and the word is read as it was. The copies (2, 3, 7, 11:8) are `depth_block::copy_of`'s
+            // (below: a draw that sets a copy bit is admitted or refused by a db_copy_* name) and PS_INVOKE_DISABLE (13) has no such source
+            // and refuses. With no plane bound every bit of 12:0 acts on no surface and PS_INVOKE_DISABLE is a rasterizer discard
+            // (`targetstate`); a bit above 13 has no field and refuses.
             let db = ctx(regs, 0x28000);
-            db_control(db, super::targetstate::plane_bound(regs), depth_block::render_control_allowed(db, 0x1073 | super::targetstate::PS_INVOKE_DISABLE), refusal::DB_RENDER_CONTROL_UNSUPPORTED)?;
+            let mut allowed = depth_block::render_control_allowed(db, 0x1073 | super::targetstate::PS_INVOKE_DISABLE);
+            // DEPTH_COPY and STENCIL_COPY with a plane bound (covdbs4, rows 3 and 4): the copy draw `depth_block::copy_of` admits; its bits and the copy
+            // parameters pass, any other draw with a copy bit is refused by the copy's own name. One test for every other draw.
+            if db & depth_block::COPY_BITS != 0 && super::targetstate::plane_bound(regs) {
+                copy_of_draw(regs, db, &t, &facts, sel)?;
+                allowed |= depth_block::COPY_BITS | depth_block::COPY_PARAMS;
+            }
+            db_control(db, super::targetstate::plane_bound(regs), allowed, refusal::DB_RENDER_CONTROL_UNSUPPORTED)?;
         }
         // (An instance with no attachment has the rasterizer's sample count: `raster.samples`.)
         None => {
@@ -2068,7 +2129,7 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
 /// field), then the view (`color_target_view`, named by the description's refusal when that is first, as `color_slot` does).
 fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, stop: &mut NativeStop, evidence: &mut Evidence) {
     let info = ctx(regs, super::images::color_info_addr(slot));
-    if super::images::format_table::color_plan((info >> 2) & 31, (slot_info(regs, slot, info) >> 8) & 7, (info >> 11) & 3).is_err() {
+    if super::images::format_table::color_plan_endian((info >> 2) & 31, (slot_info(regs, slot, info) >> 8) & 7, (info >> 11) & 3, 0).is_err() {
         stop.refuse(evidence, refusal::COLOR_FORMAT_UNMAPPED, None);
     }
     let _ = slot_fields_into(regs, slot, log2, |name| {
@@ -2108,6 +2169,23 @@ pub(super) fn observe_resolve(regs: &Regs, evidence: &mut Evidence) {
     }
 }
 
+/// `VkAttachmentFeedbackLoopInfoEXT` (VK_KHR_unified_image_layouts with VK_EXT_attachment_feedback_loop_layout), chained to a
+/// `VkRenderingAttachmentInfo`. The `ash` this port builds with predates it, so it is declared here with the layout the Vulkan
+/// specification gives it (`sType`, `pNext`, `feedbackLoopEnable`) and the `sType` of the registry's header
+/// (`VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT = 1000527001`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AttachmentFeedbackLoopInfo {
+    s_type: vk::StructureType,
+    p_next: *const std::ffi::c_void,
+    feedback_loop_enable: vk::Bool32,
+}
+
+impl AttachmentFeedbackLoopInfo {
+    pub const ENABLED: AttachmentFeedbackLoopInfo =
+        AttachmentFeedbackLoopInfo { s_type: vk::StructureType::from_raw(1_000_527_001), p_next: std::ptr::null(), feedback_loop_enable: vk::TRUE };
+}
+
 /// The rendering attachments a begin needs: each colour slot's view (None: a hole in the instance), and the
 /// depth and stencil view with its aspects.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2119,6 +2197,16 @@ pub struct PassViews {
     /// The colour slots whose image the draws of the instance also sample or store to on other cells (`draw::Group::shared`): the attachment is
     /// in GENERAL (`ImageIntent::ColorAttachment::general`, the layout the recorder holds the image in), not COLOR_ATTACHMENT_OPTIMAL.
     pub general: [bool; 8],
+    /// The colour slots whose attachment has the feedback loop enabled (`VkAttachmentFeedbackLoopInfoEXT::feedbackLoopEnable`, `draw::Group::feedback`):
+    /// a draw of the instance reads, as a texture, the cell of the image it renders into. Such a slot is in GENERAL too (`general`).
+    pub feedback: [bool; 8],
+    /// The depth and stencil attachment has the feedback loop enabled (the draws of the instance read a plane of it on the cell they render into,
+    /// `draw::Group::depth_loop`): `VkAttachmentFeedbackLoopInfoEXT` on each of its attachment infos (the GENERAL route), or the layout alone
+    /// (`loop_optimal`).
+    pub depth_feedback: bool,
+    /// The loop is enabled by the layout (`Capabilities::feedback_loop_optimal`): a `feedback` colour slot is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+    /// (`ImageIntent::ColorLoopOptimal`), the depth form is `DepthForm::LoopOptimal`, and no info structure is chained (VUID-VkAttachmentFeedbackLoopInfoEXT-unifiedImageLayouts-10782).
+    pub loop_optimal: bool,
     /// The view each colour attachment is resolved into when the instance ends, and the resolve mode (VkRenderingAttachmentInfo::resolveImageView,
     /// `msaa::resolve_mode`: AVERAGE for the sourced noninteger form): empty for a draw, one entry for each attachment of a CB RESOLVE
     /// (`decode_resolve`).
@@ -2185,6 +2273,13 @@ pub enum DepthForm {
     StencilWritable,
     /// The stencil plane is sampled, stencil is not written, depth is: DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL.
     DepthWritable,
+    /// A plane that the group writes is sampled on other cells (levels or layers) than the group's attachment: the image is held in GENERAL, the
+    /// layout Vulkan allows both an attachment and a sampled view of disjoint subresources in (`ImageIntent::DepthGeneral`, `draw::Group::depth_general`).
+    General,
+    /// The same on a device without `unifiedImageLayouts` where a plane the group writes is read on the cell it renders into (the feedback loop,
+    /// `Capabilities::feedback_loop_optimal`): the image is held in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, the layout whose use as the attachment enables the
+    /// loop (`ImageIntent::DepthLoopOptimal`, `draw::Group::depth_loop`).
+    LoopOptimal,
 }
 
 impl DepthForm {
@@ -2205,7 +2300,7 @@ impl DepthForm {
     /// Whether a draw writing the planes `(depth, stencil)` may join a group in this form: a plane the layout holds read-only is not written.
     pub fn admits(self, writes: (bool, bool)) -> bool {
         match self {
-            DepthForm::Attachment => true,
+            DepthForm::Attachment | DepthForm::General | DepthForm::LoopOptimal => true,
             DepthForm::ReadOnly => !(writes.0 || writes.1),
             DepthForm::StencilWritable => !writes.0,
             DepthForm::DepthWritable => !writes.1,
@@ -2216,6 +2311,8 @@ impl DepthForm {
     pub fn layout(self) -> Option<vk::ImageLayout> {
         match self {
             DepthForm::Attachment => None,
+            DepthForm::General => Some(vk::ImageLayout::GENERAL),
+            DepthForm::LoopOptimal => Some(vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT),
             DepthForm::ReadOnly => Some(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
             DepthForm::StencilWritable => Some(vk::ImageLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL),
             DepthForm::DepthWritable => Some(vk::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL),
@@ -2287,7 +2384,7 @@ pub(in crate::gpu) enum Disp {
 pub(in crate::gpu) enum Why {
     CacheControl, Reserved, Occlusion, DepthAccel, HtileEncoding, DccMetadata, DccLossy, MetaAbsent, PrtGated, VrsGated, CoverageGated, ShaderZOrderHint,
     DownconvertGated, SxOptDisable, Dfsm, DualQuad, SResults, Preload, PopsGated, MsaaGated, ResourceLevel, Legacy, FetchSize,
-    CopyParams, HtileState, CentroidMode, ExecOverlap,
+    HtileState, CentroidMode, ExecOverlap,
 }
 
 impl Why {
@@ -2308,7 +2405,6 @@ impl Why {
             Why::DownconvertGated => "switches the export format mapping of a slot that has an export conversion: every conversion but 0 (NO_CONVERSION) is refused (`sx_downconvert_unsupported`)",
             Why::SxOptDisable => "turns an export-unit blend optimization off: the optimization only removes work, and its non-zero settings are refused (`sx_blend_opt_unmodeled`)",
             Why::Dfsm => "the deferred-shading bin overflow and the drain bit of the depth block's culling accelerator (the punch-out mode is its own refusal, `dfsm_punchout_forced`): the drain bit is the workaround of a hardware bug of the console's own primitive ordering (Mesa `has_pops_missed_overlap_bug`), which Vulkan's interlock does not need",
-            Why::CopyParams => "the centroid and sample a depth or stencil copy reads (DB_RENDER_CONTROL.COPY_CENTROID, COPY_SAMPLE): read only by a copy, and DEPTH_COPY and STENCIL_COPY with a plane bound are refused (`db_render_control_unsupported`), so with both copy bits clear the parameters name nothing",
             Why::HtileState => "the state or use of the depth plane's HTILE, tile summaries or compression (valid, dirty, preserve, decompress, express clear, SMEM clear): a native plane keeps no HTILE (the image rule `target_htile`), so its tile state is always \"valid and decompressed\" and the tests give the same fragments",
             Why::CentroidMode => "which sample the centroid of a multisampled pixel is computed at: a single-sample pixel has one centroid, and where the centroid of several samples lies is the card's own sample pattern, how the PC does it (owner G251 and G268: the sample pattern is the PC card's, not imitated); the Vulkan section is Rasterization, Interpolation (not in the local spec copy)",
             Why::DualQuad => "whether the pixel stage launches a pair of quads: a scheduling choice, not a value",
@@ -2348,7 +2444,6 @@ impl Why {
             Why::ResourceLevel => "RDNA2 ISA Table 45 (bit \"Resource level, Set to 1\"), PAL gfx9Device.cpp and Mesa ac_gpu_info.c as cited in images/tsharp.rs; Mesa gfx103.json CB_COLOR0_ATTRIB3.RESOURCE_LEVEL; the saves write 1 on every written slot of every draw",
             Why::Legacy => "Mesa gfx103.json CB_COLOR0_ATTRIB.TILE_MODE_INDEX beside CB_COLOR0_ATTRIB3.COLOR_SW_MODE",
             Why::FetchSize => "Mesa gfx103.json CB_COLOR0_ATTRIB.LIMIT_COLOR_FETCH_TO_256B_MAX",
-            Why::CopyParams => "Mesa gfx103.json DB_RENDER_CONTROL.COPY_CENTROID and COPY_SAMPLE beside DEPTH_COPY and STENCIL_COPY; `decode`'s DB_RENDER_CONTROL_UNSUPPORTED gate",
             Why::HtileState => "Mesa gfx103.json types DB_RENDER_CONTROL (DECOMPRESS_ENABLE), DB_RENDER_OVERRIDE (FORCE_Z_DIRTY, FORCE_STENCIL_DIRTY, FORCE_Z_VALID, FORCE_STENCIL_VALID, PRESERVE_COMPRESSION) and DB_RENDER_OVERRIDE2 (DISABLE_ZMASK_EXPCLEAR_OPTIMIZATION, DISABLE_SMEM_EXPCLEAR_OPTIMIZATION, DECOMPRESS_Z_ON_FLUSH, DISABLE_REG_SNOOP, PRESERVE_ZRANGE, PRESERVE_SRESULTS, DISABLE_FAST_PASS); radeonsi si_blit_decompress_zs_planes_in_place and RADV radv_expand_depth_stencil; the image rule's target_htile hole (images.rs)",
             Why::CentroidMode => "Mesa gfx103.json DB_RENDER_OVERRIDE2.CENTROID_COMPUTATION_MODE; the native sample rule of `msaa.rs`",
             Why::ExecOverlap => "Vulkan Fragment Operations, Fragment Shading (fragops.txt: a shader must not run only after an earlier discard and may be skipped only when a later primitive overwrites all its results); Mesa gfx103.json DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED beside PRIMITIVE_ORDERED_PIXEL_SHADER; RDNA2 ISA 3.12.2 (overlap is the POPS collision term); RADV radv_shader_graphics.c and PAL gfx9AbiToPipelineRegisters.h never set it; best evidence, G391, `exec_if_overlapped_is_a_run_anyway_bit`",
@@ -2371,10 +2466,10 @@ impl Field {
 pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0002", reg: "DB_RENDER_CONTROL", name: "DEPTH_CLEAR_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Refused(refusal::DEPTH_CLEAR_UNSUPPORTED) },
     Field { id: "ctx-0003", reg: "DB_RENDER_CONTROL", name: "STENCIL_CLEAR_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::DEPTH_CLEAR_UNSUPPORTED) },
-    Field { id: "ctx-0004", reg: "DB_RENDER_CONTROL", name: "DEPTH_COPY", addr: 0x28000, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
-    Field { id: "ctx-0005", reg: "DB_RENDER_CONTROL", name: "STENCIL_COPY", addr: 0x28000, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::DB_RENDER_CONTROL_UNSUPPORTED) },
-    Field { id: "ctx-0009", reg: "DB_RENDER_CONTROL", name: "COPY_CENTROID", addr: 0x28000, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Inert(Why::CopyParams) },
-    Field { id: "ctx-0010", reg: "DB_RENDER_CONTROL", name: "COPY_SAMPLE", addr: 0x28000, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Inert(Why::CopyParams) },
+    Field { id: "ctx-0004", reg: "DB_RENDER_CONTROL", name: "DEPTH_COPY", addr: 0x28000, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Applied("targets/depth_block.rs copy_of and draw/dbcopy.rs (the plane-fetch copy form: the pixel stage fetches the bound plane and writes it as colour, `forms_copy.rs`; every other draw with a plane bound and a copy bit is refused by a db_copy_* name)") },
+    Field { id: "ctx-0005", reg: "DB_RENDER_CONTROL", name: "STENCIL_COPY", addr: 0x28000, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Applied("targets/depth_block.rs copy_of and draw/dbcopy.rs (the plane-fetch copy form: the pixel stage fetches the bound plane and writes it as colour, `forms_copy.rs`; every other draw with a plane bound and a copy bit is refused by a db_copy_* name)") },
+    Field { id: "ctx-0009", reg: "DB_RENDER_CONTROL", name: "COPY_CENTROID", addr: 0x28000, count: 1, stride: 0x0, lo: 7, hi: 7, disp: Disp::Applied("targets/depth_block.rs copy_of and draw/dbcopy.rs (the plane-fetch copy form: the pixel stage fetches the bound plane and writes it as colour, `forms_copy.rs`; every other draw with a plane bound and a copy bit is refused by a db_copy_* name)") },
+    Field { id: "ctx-0010", reg: "DB_RENDER_CONTROL", name: "COPY_SAMPLE", addr: 0x28000, count: 1, stride: 0x0, lo: 8, hi: 11, disp: Disp::Applied("targets/depth_block.rs copy_of and draw/dbcopy.rs (the plane-fetch copy form: the pixel stage fetches the bound plane and writes it as colour, `forms_copy.rs`; every other draw with a plane bound and a copy bit is refused by a db_copy_* name)") },
     Field { id: "ctx-0011", reg: "DB_RENDER_CONTROL", name: "DECOMPRESS_ENABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Inert(Why::HtileState) },
     Field { id: "ctx-0012", reg: "DB_RENDER_CONTROL", name: "PS_INVOKE_DISABLE", addr: 0x28000, count: 1, stride: 0x0, lo: 13, hi: 13, disp: Disp::Applied("draw.rs state_of_faces (no plane bound: rasterizerDiscardEnable) and StagePair::drop_uninvoked_pixel (a plane bound: no fragment shader object, depth and stencil only); targetstate::ps_invoke_disabled, ps_depth_only") },
     Field { id: "ctx-0013", reg: "DB_COUNT_CONTROL", name: "ZPASS_INCREMENT_DISABLE", addr: 0x28004, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Occlusion) },
@@ -2744,15 +2839,45 @@ pub(in crate::gpu::native_frame) mod tests {
             set(&mut r, 0x28C70, (layout << 2) | (kind << 8) | (swap << 11));
             decode(&r, sel(&r)).map(|(t, _)| t.colors[0].map(|c| (c.format, c.swz)))
         };
-        let z = rdna::translate::mrt_swz;
+        let z = |channels: u8, swap: u8| u32::from(rdna::translate::mrt_swz(channels, swap).unwrap());
         assert_eq!(decoded(5, 7, 0), Ok(Some((vk::Format::R16G16_SFLOAT, 0))));
-        assert_eq!(decoded(5, 7, 1), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 1).unwrap()))));
-        assert_eq!(decoded(5, 7, 2), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 2).unwrap()))));
-        assert_eq!(decoded(12, 7, 3), Ok(Some((vk::Format::R16G16B16A16_SFLOAT, z(4, 3).unwrap()))));
+        assert_eq!(decoded(5, 7, 1), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 1)))));
+        assert_eq!(decoded(5, 7, 2), Ok(Some((vk::Format::R16G16_SFLOAT, z(2, 2)))));
+        assert_eq!(decoded(12, 7, 3), Ok(Some((vk::Format::R16G16B16A16_SFLOAT, z(4, 3)))));
         assert_eq!(decoded(10, 0, 1), Ok(Some((vk::Format::B8G8R8A8_UNORM, 0))));
-        assert_eq!(decoded(10, 0, 2), Ok(Some((vk::Format::R8G8B8A8_UNORM, z(4, 2).unwrap()))));
-        assert_eq!(decoded(1, 0, 3), Ok(Some((vk::Format::R8_UNORM, z(1, 3).unwrap()))));
+        assert_eq!(decoded(10, 0, 2), Ok(Some((vk::Format::R8G8B8A8_UNORM, z(4, 2)))));
+        assert_eq!(decoded(1, 0, 3), Ok(Some((vk::Format::R8_UNORM, z(1, 3)))));
         assert_eq!(decoded(1, 0, 1), Err(refusal::COLOR_FORMAT_UNMAPPED));
+    }
+
+    /// covcb2t2r2b: a colour target whose bytes no Vulkan format has decodes to the unsigned format of the element with the pack code in `swz`
+    /// (the form key's high bits); an ENDIAN no rule defines keeps the plan without it (the bind refuses it, as it always did); a depth-like layout
+    /// with a type no source gives it stays `color_format_unmapped`. Must change nothing: the plain and permuted targets decode as they did.
+    #[test]
+    fn covcb2t2r2b_packed_colour_target_is_decoded() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let decoded = |layout: u32, kind: u32, swap: u32, endian: u32| {
+            let mut r = Regs::new();
+            color0(&mut r);
+            set(&mut r, 0x28C70, (layout << 2) | (kind << 8) | (swap << 11) | endian);
+            decode(&r, sel(&r)).map(|(t, _)| t.colors[0].map(|c| (c.format, c.swz)))
+        };
+        let code = rdna::translate::cbpack::code_of;
+        assert_eq!(decoded(10, 2, 0, 0), Ok(Some((vk::Format::R32_UINT, code(10, 2, 0, 0)))));
+        assert_eq!(decoded(1, 3, 3, 0), Ok(Some((vk::Format::R8_UINT, code(1, 3, 3, 0)))));
+        assert_eq!(decoded(8, 4, 2, 0), Ok(Some((vk::Format::R32_UINT, code(8, 4, 2, 0)))));
+        assert_eq!(decoded(12, 7, 0, 3), Ok(Some((vk::Format::R32G32_UINT, code(12, 7, 0, 3)))));
+        assert_eq!(decoded(14, 4, 0, 2), Ok(Some((vk::Format::R32G32B32A32_UINT, code(14, 4, 0, 2)))));
+        // The ENDIAN no rule defines (8IN64 on 8_8_8_8): the plan without it, which the bind refuses (`target_endian_unmapped`).
+        assert_eq!(decoded(10, 0, 0, 3), Ok(Some((vk::Format::R8G8B8A8_UNORM, 0))));
+        // The depth-like layouts take UNORM and UINT (8_24, 24_8) and FLOAT (X24_8_32_FLOAT); other types stay unmapped, as do the layouts past them.
+        assert_eq!(decoded(20, 0, 0, 0), Ok(Some((vk::Format::R32_UINT, code(20, 0, 0, 0)))));
+        assert_eq!(decoded(22, 7, 0, 0), Ok(Some((vk::Format::R32G32_UINT, code(22, 7, 0, 0)))));
+        for (layout, kind) in [(20, 7), (21, 1), (22, 0), (23, 0), (24, 0), (31, 0)] {
+            assert_eq!(decoded(layout, kind, 0, 0), Err(refusal::COLOR_FORMAT_UNMAPPED), "layout {layout} type {kind}");
+        }
+        assert_eq!(decoded(5, 7, 0, 0), Ok(Some((vk::Format::R16G16_SFLOAT, 0))));
+        assert_eq!(decoded(10, 0, 2, 0), Ok(Some((vk::Format::R8G8B8A8_UNORM, u32::from(rdna::translate::mrt_swz(4, 2).unwrap())))));
     }
 
     /// fixm4tgt: the run-all geometry decode credits only the native stop (`decode_with`'s first refusal); a refusal after it (the draw's
@@ -3119,8 +3244,8 @@ pub(in crate::gpu::native_frame) mod tests {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let mut r = Regs::new();
         color0(&mut r);
-        // 16_16_16_16 with number type 2 (uscaled) is not admitted.
-        set(&mut r, 0x28C70, (12 << 2) | (2 << 8));
+        // 16_16_16_16 with number type 6 (sRGB) is not admitted (covcb2t2r2b: its USCALED is).
+        set(&mut r, 0x28C70, (12 << 2) | (6 << 8));
         assert_eq!(decode(&r, sel(&r)), Err(refusal::COLOR_FORMAT_UNMAPPED));
     }
 
@@ -3535,7 +3660,7 @@ pub(in crate::gpu::native_frame) mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (35, 76, 182)
+            (43, 69, 181)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -3590,7 +3715,9 @@ pub(in crate::gpu::native_frame) mod tests {
             }
         }
         // The rows by one value each, the instanced ones on all eight slots (covcb2m: the CMASK, FMASK and lossy rows are applied or inert now).
-        assert!(exercised >= 165, "{exercised}");
+        // 129 instances over the refused rows left outside `special`: covcb2m, covcb2b3 and covcb2t2r2a turned refused rows into applied or
+        // inert ones, covdbs2 moved twelve rows to the by-value test; fixlive4 made ctx-0510 inert. covdbs4c moved two more to applied or inert (the floor follows, as fixm9t3 did).
+        assert!(exercised >= 127, "{exercised}");
     }
 
     #[test]
@@ -3642,8 +3769,8 @@ pub(in crate::gpu::native_frame) mod tests {
             assert!(decode(&r, all_sel(&r)).is_ok(), "bit {bit} not consumed");
         }
         // ctx-1003, 1005, 1006: the colour format, number type and swap triple is the native table's. Format 31 is no format;
-        // 16_16_16_16 with USCALED (2) and 16_16 with swap 2 (STD_REV) are not admitted; RG16F (5, 7, 0) is; SWAP_ALT (1) is admitted for 8_8_8_8 UNORM only of these two.
-        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (2 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), true), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), true), ((1 << 2) | (1 << 11), false), ((16 << 2) | (3 << 11), false)] {
+        // 16_16_16_16 with sRGB (6) and 5_6_5 with swap 3 (ALT_REV) are not admitted; RG16F (5, 7, 0) is; SWAP_ALT (1) is admitted for 8_8_8_8 UNORM only of these two.
+        for (info, ok) in [((5 << 2) | (7 << 8), true), (31 << 2, false), ((12 << 2) | (6 << 8), false), ((5 << 2) | (7 << 8) | (2 << 11), true), ((10 << 2) | (1 << 11), true), ((5 << 2) | (7 << 8) | (1 << 11), true), ((1 << 2) | (1 << 11), false), ((16 << 2) | (3 << 11), false)] {
             let mut r = all_targets();
             set(&mut r, 0x28C70, info);
             let d = decode(&r, all_sel(&r));
@@ -3996,6 +4123,34 @@ pub(in crate::gpu::native_frame) mod tests {
             or_bits(&mut r, 0x2880C, 1 << 10);
             assert_eq!(decode(&r, none).is_ok(), mode == 0 || mode == 2, "mode {mode} with EXEC_ON_NOOP");
         }
+        // Third pass (covdbs3, row 61): with binning allowed or forced, FORCE_ON on a program PAL's `PsAllowsPunchout` allows (CB_SHADER_MASK set, no KILL_ENABLE, no
+        // EXEC_ON_HIER_FAIL or EXEC_ON_NOOP, Z_ORDER EARLY_Z_THEN_LATE_Z) is the plain launch the engine reads AUTO as; one it does not allow, and RESERVED, stay refused.
+        let mut checked = 0;
+        for (shader, mask, mode, refused) in [
+            (1u32 << 4, 0xFu32, 1u32, false), (1 << 4, 0xF, 3, true), (1 << 4, 0xF, 0, false), (1 << 4, 0xF, 2, false),
+            (0, 0xF, 1, true), (1 << 5, 0xF, 1, true), ((1 << 4) | (1 << 6), 0xF, 1, true), ((1 << 4) | (1 << 9), 0xF, 1, true),
+            ((1 << 4) | (1 << 10), 0xF, 1, true), (1 << 4, 0, 1, true),
+        ] {
+            for binner in [0u32, 1, 2, 3] {
+                let mut plain = all_targets();
+                set(&mut plain, 0x2880C, shader);
+                set(&mut plain, 0x2823C, mask);
+                set(&mut plain, 0x28C44, binner);
+                set(&mut plain, 0x28038, 2);
+                let want = decode(&plain, all_sel(&plain));
+                let mut r = plain.clone();
+                set(&mut r, 0x28038, mode);
+                let got = decode(&r, all_sel(&r));
+                if want.is_ok() {
+                    checked += 1;
+                    // With CB_SHADER_MASK 0 the draw has no colour target and no depth result: its pixel stage is not invoked, so there is nothing to cull
+                    // and the decode has no punch-out refusal to give (the pure rule below still names the program as not allowed).
+                    assert_eq!(got, if refused && binner < 2 && mask != 0 { Err(refusal::DFSM_PUNCHOUT_FORCED) } else { want }, "shader {shader:#x} mask {mask:#x} mode {mode} binning mode {binner}");
+                }
+                assert_eq!(depth_block::dfsm_punchout_forced(mode, binner, depth_block::ps_allows_punchout(mask, shader)), refused && binner < 2, "pure rule: shader {shader:#x} mask {mask:#x} mode {mode} binning {binner}");
+            }
+        }
+        assert!(checked >= 16, "the decode of the plain draw ran for {checked} cases");
         // The game's word (FORCE_OFF) with every other bit pattern of the register: POPS_DRAIN_PS_ON_OVERLAP and DISALLOW_OVERFLOW change nothing.
         for word in [0x2u32, 0x6, 0xA, 0xE, 0xFFFF_FFF2] {
             let mut r = all_targets();
@@ -4049,12 +4204,47 @@ pub(in crate::gpu::native_frame) mod tests {
         // SEPARATE_HIZS_FUNC_ENABLE (bit 11 of DB_RENDER_OVERRIDE2): HIZ_ZFUNC (14:12), HIS_SFUNC_FF (17:15), HIS_SFUNC_BF (20:18) against ZFUNC (6:4),
         // STENCILFUNC (10:8) and STENCILFUNC_BF (22:20). all_targets: ZFUNC LESS (1), both stencil functions NEVER (0), both tests running.
         let word = |z: u32, ff: u32, bf: u32| (1u32 << 11) | (z << 12) | (ff << 15) | (bf << 18);
-        for (over2, refused) in [(word(1, 0, 0), false), (word(2, 0, 0), true), (word(1, 3, 0), true), (word(1, 0, 7), true), (word(7, 7, 7), true), (0x1F_F000, false)] {
+        // Third pass (covdbs3): a hierarchical function that accepts every relation the per-pixel one accepts (`covers`: ALWAYS, and LESS_EQUAL beside LESS) skips nothing
+        // the per-pixel test passes, so only a function that refuses a relation the per-pixel function accepts (EQUAL beside LESS) is refused.
+        for (over2, refused) in [(word(1, 0, 0), false), (word(2, 0, 0), true), (word(1, 3, 0), false), (word(1, 0, 7), false), (word(7, 7, 7), false), (word(3, 0, 0), false), (word(0, 0, 0), true), (word(4, 0, 0), true), (0x1F_F000, false)] {
             let mut r = all_targets();
             set(&mut r, 0x28010, over2);
             // Second pass (rows 51 to 54): the plane has no tile surface, so no hierarchical test exists to have a function; with one the functions are compared.
             assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{over2:#x}");
             assert_eq!(depth_block::hier_refusal(0, over2, 0, ctx(&r, 0x28800), 3 | (1 << 29), 1, true, true), refused.then_some(refusal::DB_HIER_FUNC_SEPARATE), "tiled {over2:#x}");
+        }
+        // The relation sets, every pair: `covers(own, per_pixel)` is "own accepts at least what per_pixel accepts" (CompareFrag is the bit set less 1, equal 2, greater 4).
+        for own in 0..8u32 {
+            for per_pixel in 0..8u32 {
+                let accepts = |f: u32, rel: u32| f & rel != 0;
+                assert_eq!(depth_block::covers(own, per_pixel), [1u32, 2, 4].into_iter().all(|rel| !accepts(per_pixel, rel) || accepts(own, rel)), "own {own} per-pixel {per_pixel}");
+            }
+        }
+        // The stencil functions take the same rule: STENCILFUNC (10:8) and STENCILFUNC_BF (22:20) against HIS_SFUNC_FF and HIS_SFUNC_BF, with the depth function equal.
+        {
+            let mut r = all_targets();
+            set(&mut r, 0x28800, 1 | 2 | 4 | (1 << 4) | (1 << 7) | (3 << 8) | (1 << 20));
+            let dctl = ctx(&r, 0x28800);
+            let tiled = 3 | (1 << 29);
+            let over2 = |z: u32, ff: u32, bf: u32| (1u32 << 11) | (z << 12) | (ff << 15) | (bf << 18);
+            for (ff, bf, refused) in [(3u32, 1u32, false), (7, 7, false), (3, 3, false), (2, 1, true), (3, 2, true), (1, 1, true)] {
+                assert_eq!(depth_block::hier_refusal(0, over2(1, ff, bf), 0, dctl, tiled, 1, true, true), refused.then_some(refusal::DB_HIER_FUNC_SEPARATE), "ff {ff} bf {bf}");
+            }
+        }
+        // FORCE_HIZ_ENABLE beside a depth export (third pass): a promise against the depth function leaves the hierarchical test exact (`conservative_matches`):
+        // GREATER_THAN_Z (2) beside LESS (1) and LESS_EQUAL (3), LESS_THAN_Z (1) beside GREATER (4) and GREATER_EQUAL (6); every other pairing, and no promise, stays refused.
+        for promise in 0..4u32 {
+            for zfunc in 0..8u32 {
+                let shader = 1 | (promise << 13);
+                let dctl = 1 | 2 | (zfunc << 4);
+                let exact = matches!((promise, zfunc), (1, 4 | 6) | (2, 1 | 3));
+                assert_eq!(depth_block::conservative_matches(shader, dctl), exact, "promise {promise} zfunc {zfunc}");
+                let got = depth_block::hier_refusal(1, 0, shader, dctl, 3 | (1 << 29), 1, true, true);
+                assert_eq!(got.is_none(), exact, "FORCE_ENABLE beside the export, promise {promise} zfunc {zfunc}");
+                // A depth test that is off has no direction to promise against; a stencil export is not helped by the depth promise.
+                assert!(depth_block::hier_refusal(1, 0, shader, dctl, 3 | (1 << 29), 1, false, true).is_some());
+                assert!(depth_block::hier_refusal(1 << 2, 0, shader | 2, dctl, 3 | (1 << 29), 1, true, true).is_some(), "HiS forced beside a stencil export");
+            }
         }
         // A function of a test that does not run is read by nothing; the enable clear leaves every function alone.
         let mut r = all_targets();
@@ -5124,6 +5314,170 @@ pub(in crate::gpu::native_frame) mod tests {
         assert!(row("ctx-0510").why().contains("run-anyway"));
         assert!(row("ctx-0034").why().contains("RE_Z"));
     }
+
+    /// The register half of a depth or stencil copy (covdbs4): every value of the rule, each refusal by its name, and the order they come in.
+    #[test]
+    fn covdbs4_copy_of_every_value() {
+        use depth_block::{copy_of, Copy, CopyTarget};
+        use rdna::kernels::plane_copy::Plane;
+        let tgt = |format: vk::Format, mask: u8| CopyTarget { slots: 1, slot0: Some(format), write_mask: mask, blend: false };
+        let depth_t = tgt(vk::Format::R32_SFLOAT, 1);
+        let stencil_t = tgt(vk::Format::R8_UINT, 1);
+        let (zs, z, s, none) = ((true, true), (true, false), (false, true), (false, false));
+        // One sample: sample 0 (COPY_SAMPLE 0) or COPY_CENTROID.
+        assert_eq!(copy_of(4, z, none, (1, 1), [!0; 4], depth_t), Ok(Copy { plane: Plane::Depth, multisampled: false }));
+        assert_eq!(copy_of(8, s, none, (1, 1), [!0; 4], stencil_t), Ok(Copy { plane: Plane::Stencil, multisampled: false }));
+        assert_eq!(copy_of(4 | (3 << 8), z, none, (1, 1), [!0; 4], depth_t), Err(refusal::DB_COPY_SAMPLE));
+        assert_eq!(copy_of(4 | (3 << 8) | (1 << 7), z, none, (1, 1), [!0; 4], depth_t).map(|c| c.plane), Ok(Plane::Depth));
+        // The other plane may be written; the named one may not.
+        assert_eq!(copy_of(4, zs, (false, true), (1, 1), [!0; 4], depth_t).map(|c| c.plane), Ok(Plane::Depth));
+        assert_eq!(copy_of(8, zs, (true, false), (1, 1), [!0; 4], stencil_t).map(|c| c.plane), Ok(Plane::Stencil));
+        assert_eq!(copy_of(4, zs, (true, false), (1, 1), [!0; 4], depth_t), Err(refusal::DB_COPY_PLANE_WRITTEN));
+        assert_eq!(copy_of(8, zs, (false, true), (1, 1), [!0; 4], stencil_t), Err(refusal::DB_COPY_PLANE_WRITTEN));
+        // The plane must be bound, and exactly one bit is set.
+        assert_eq!(copy_of(4, s, none, (1, 1), [!0; 4], depth_t), Err(refusal::DB_COPY_PLANE_ABSENT));
+        assert_eq!(copy_of(8, z, none, (1, 1), [!0; 4], stencil_t), Err(refusal::DB_COPY_PLANE_ABSENT));
+        assert_eq!(copy_of(12, zs, none, (1, 1), [!0; 4], depth_t), Err(refusal::DB_COPY_BOTH_PLANES));
+        assert_eq!(copy_of(12, none, none, (1, 1), [!0; 4], depth_t), Err(refusal::DB_COPY_BOTH_PLANES), "both bits are named before the planes");
+        // More samples: the sample mask leaves one covered sample, and COPY_CENTROID is set or COPY_SAMPLE names it.
+        let ms = |db: u32, mask: u32| copy_of(db, z, none, (4, 4), [mask; 4], depth_t);
+        assert_eq!(ms(4 | (1 << 7), 1 << 2), Ok(Copy { plane: Plane::Depth, multisampled: true }));
+        assert_eq!(ms(4 | (2 << 8), 1 << 2).map(|c| c.multisampled), Ok(true));
+        assert_eq!(ms(4 | (1 << 8), 1 << 2), Err(refusal::DB_COPY_SAMPLE));
+        assert_eq!(ms(4 | (1 << 7), 0xF), Err(refusal::DB_COPY_SAMPLE), "four covered samples are no one sample");
+        assert_eq!(ms(4 | (1 << 7), 0), Err(refusal::DB_COPY_SAMPLE), "no covered sample");
+        assert_eq!(ms(4 | (1 << 7), 1 << 6).map(|c| c.multisampled), Err(refusal::DB_COPY_SAMPLE), "a bit beyond the plane's samples covers none");
+        // The colour surface: one slot, no blend, the plane's class, no sRGB, the first component only unless the format has one.
+        let g = |t: CopyTarget| copy_of(4, z, none, (1, 1), [!0; 4], t);
+        assert_eq!(g(CopyTarget { slots: 2, ..depth_t }), Err(refusal::DB_COPY_TARGET));
+        assert_eq!(g(CopyTarget { slots: 0, ..depth_t }), Err(refusal::DB_COPY_TARGET));
+        assert_eq!(g(CopyTarget { slot0: None, ..depth_t }), Err(refusal::DB_COPY_TARGET));
+        assert_eq!(g(CopyTarget { blend: true, ..depth_t }), Err(refusal::DB_COPY_TARGET));
+        assert_eq!(g(stencil_t), Err(refusal::DB_COPY_TARGET), "a depth copy into an unsigned format");
+        assert_eq!(copy_of(8, s, none, (1, 1), [!0; 4], depth_t), Err(refusal::DB_COPY_TARGET), "a stencil copy into a float format");
+        // An sRGB format is taken: the colour export goes through the format's own conversion (covdbs4c).
+        assert_eq!(g(tgt(vk::Format::R8G8B8A8_SRGB, 1)).map(|c| c.plane), Ok(Plane::Depth));
+        assert_eq!(g(CopyTarget { write_mask: 0, ..depth_t }), Err(refusal::DB_COPY_TARGET));
+        assert_eq!(g(CopyTarget { write_mask: 0xF, ..depth_t }).map(|c| c.plane), Ok(Plane::Depth), "a one component format writes its component");
+        assert_eq!(g(tgt(vk::Format::R16G16_SFLOAT, 0xF)), Err(refusal::DB_COPY_TARGET));
+        assert_eq!(g(tgt(vk::Format::R8G8B8A8_UNORM, 0xF)), Err(refusal::DB_COPY_TARGET));
+        assert_eq!(g(tgt(vk::Format::R8G8B8A8_UNORM, 3)), Err(refusal::DB_COPY_TARGET));
+        assert_eq!(g(tgt(vk::Format::R8G8B8A8_UNORM, 1)).map(|c| c.plane), Ok(Plane::Depth), "the first component of a unorm surface");
+        assert_eq!(g(tgt(vk::Format::R16_UNORM, 1)).map(|c| c.plane), Ok(Plane::Depth));
+    
+        // The four pixel masks must be one mask (radeonsi writes one for all pixels; the Vulkan sample mask is one mask): any pixel that differs is no one covered sample.
+        let masks = |m: [u32; 4]| copy_of(4 | (1 << 7), z, none, (4, 4), m, depth_t);
+        assert_eq!(masks([4, 4, 4, 4]).map(|c| c.multisampled), Ok(true));
+        for odd in 0..4 {
+            let mut m = [4u32; 4];
+            m[odd] = 8;
+            assert_eq!(masks(m), Err(refusal::DB_COPY_SAMPLE), "pixel {odd} of the quad covers another sample");
+            m[odd] = 0;
+            assert_eq!(masks(m), Err(refusal::DB_COPY_SAMPLE), "pixel {odd} of the quad covers none");
+        }
+        // Bits above the rasterizer's samples are no sample: they differ without effect.
+        assert_eq!(masks([4, 4 | 0x10, 4 | 0x20, 4 | 0x8000]).map(|c| c.multisampled), Ok(true));
+        // COPY_SAMPLE names the covered sample when COPY_CENTROID is clear: every value of the field, 0 to 15, against the covered sample 2 of four.
+        for sample in 0..16u32 {
+            let got = copy_of(4 | (sample << 8), z, none, (4, 4), [1 << 2; 4], depth_t);
+            assert_eq!(got.is_ok(), sample == 2, "COPY_SAMPLE {sample}");
+            // With COPY_CENTROID set the sample field is not read.
+            assert!(copy_of(4 | (sample << 8) | (1 << 7), z, none, (4, 4), [1 << 2; 4], depth_t).is_ok(), "COPY_CENTROID with COPY_SAMPLE {sample}");
+        }
+        // The plane's samples, not the rasterizer's: a plane of 4 under a rasterizer of 8 takes covered samples 0..3 only.
+        let eqaa = |mask: u32| copy_of(4 | (1 << 7), z, none, (8, 4), [mask; 4], depth_t);
+        assert_eq!(eqaa(1 << 2), Ok(Copy { plane: Plane::Depth, multisampled: true }));
+        assert_eq!(eqaa(1 << 6), Err(refusal::DB_COPY_SAMPLE), "sample 6 is a sample the plane has not");
+        assert_eq!(eqaa(1 << 2 | 1 << 6), Err(refusal::DB_COPY_SAMPLE), "two covered samples");
+        assert_eq!(copy_of(4 | (5 << 8), z, none, (8, 4), [1 << 2; 4], depth_t), Err(refusal::DB_COPY_SAMPLE), "COPY_SAMPLE 5 is no sample of the plane or the covered one");
+        // A one-sample plane under a multisampled rasterizer: the one value goes to every covered sample, whatever the mask.
+        for mask in [1u32, 0xF, 0xA] {
+            assert_eq!(copy_of(4 | (1 << 7), z, none, (4, 1), [mask; 4], depth_t), Ok(Copy { plane: Plane::Depth, multisampled: false }), "mask {mask:#x}");
+        }
+        assert_eq!(copy_of(4 | (3 << 8), z, none, (4, 1), [0xF; 4], depth_t), Err(refusal::DB_COPY_SAMPLE), "COPY_SAMPLE 3 of a one-sample plane");
+        // The plane's own sample count is DB_Z_INFO.NUM_SAMPLES (bits 3:2), every value.
+        for log2 in 0..4u32 {
+            assert_eq!(depth_block::plane_samples(log2 << 2 | 0x3), 1 << log2);
+        }
+        // Number classes: a stencil into a float, unorm or signed format is refused, a depth into an integer format is refused.
+        for f in [vk::Format::R32_SINT, vk::Format::R8_SINT, vk::Format::R16_UNORM, vk::Format::R32_SFLOAT, vk::Format::R8_UNORM] {
+            assert_eq!(copy_of(8, s, none, (1, 1), [!0; 4], tgt(f, 1)), Err(refusal::DB_COPY_TARGET), "stencil into {f:?}");
+        }
+        for f in [vk::Format::R32_UINT, vk::Format::R32_SINT, vk::Format::R8_UINT, vk::Format::R8_SINT, vk::Format::R16_UINT] {
+            assert_eq!(copy_of(4, z, none, (1, 1), [!0; 4], tgt(f, 1)), Err(refusal::DB_COPY_TARGET), "depth into {f:?}");
+        }
+        // Every one-component format writes its component with a full mask (the class of the plane); a format of more components takes the first only.
+        let one = [
+            vk::Format::R8_UNORM, vk::Format::R8_SNORM, vk::Format::R8_SRGB, vk::Format::R16_UNORM, vk::Format::R16_SNORM, vk::Format::R16_SFLOAT, vk::Format::R32_SFLOAT,
+        ];
+        for f in one {
+            assert!(depth_block::one_component(f), "{f:?}");
+            assert_eq!(copy_of(4, z, none, (1, 1), [!0; 4], tgt(f, 0xF)).map(|c| c.plane), Ok(Plane::Depth), "depth into {f:?}");
+        }
+        for f in [vk::Format::R8_UINT, vk::Format::R16_UINT, vk::Format::R32_UINT] {
+            assert!(depth_block::one_component(f), "{f:?}");
+            assert_eq!(copy_of(8, s, none, (1, 1), [!0; 4], tgt(f, 0xF)).map(|c| c.plane), Ok(Plane::Stencil), "stencil into {f:?}");
+        }
+        for f in [vk::Format::R8G8_UNORM, vk::Format::R16G16_UNORM, vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB, vk::Format::B8G8R8A8_UNORM, vk::Format::R32G32_SFLOAT] {
+            assert!(!depth_block::one_component(f), "{f:?}");
+            assert_eq!(copy_of(4, z, none, (1, 1), [!0; 4], tgt(f, 0xF)), Err(refusal::DB_COPY_TARGET), "all components of {f:?}");
+            assert_eq!(copy_of(4, z, none, (1, 1), [!0; 4], tgt(f, 1)).map(|c| c.plane), Ok(Plane::Depth), "first component of {f:?}");
+        }
+    }
+
+    /// A copy draw as the target decode takes it (covdbs4): one colour slot of the plane's class, the plane neither tested nor written; each way it is not is
+    /// named by the copy's own name, and with the copy bits clear nothing changes (the copy parameters are read by no copy).
+    #[test]
+    fn covdbs4_copy_targets() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let regs_of = |db: u32| {
+            let mut r = all_targets();
+            // One 32-bit float colour slot, written; depth plane only, not tested or written.
+            for a in [0x28238, 0x2823C] {
+                set(&mut r, a, 0xF);
+            }
+            set(&mut r, 0x28714, 4);
+            set(&mut r, 0x28C70, (4 << 2) | (7 << 8));
+            set(&mut r, 0x28800, 0);
+            set(&mut r, 0x28044, 0);
+            set(&mut r, 0x28000, db);
+            r
+        };
+        let go = |r: &Regs| decode(r, ColorSelect::of(r, 1));
+        // The draw without a copy bit decodes; the copy parameters alone change nothing in what it decodes to.
+        let plain = go(&regs_of(0x10));
+        assert!(plain.is_ok(), "{:?}", plain.as_ref().err());
+        assert_eq!(go(&regs_of(0x10 | COPY_PARAMS_ALL)), plain, "COPY_CENTROID and COPY_SAMPLE with no copy bit read nothing");
+        assert_eq!(go(&regs_of(0x10 | 0x1000)), plain, "DECOMPRESS_ENABLE is HTILE only");
+        // The depth copy decodes, with and without its parameters.
+        for db in [0x10 | 4, 0x10 | 4 | (1 << 7), 0x10 | 4 | COPY_PARAMS_ALL] {
+            let got = go(&regs_of(db));
+            assert!(got.is_ok(), "DB_RENDER_CONTROL {db:#x}: {:?}", got.as_ref().err());
+        }
+        // The named failures.
+        assert_eq!(go(&regs_of(0x10 | 8)), Err(refusal::DB_COPY_PLANE_ABSENT), "a stencil copy of an unbound stencil plane");
+        assert_eq!(go(&regs_of(0x10 | 12)), Err(refusal::DB_COPY_BOTH_PLANES));
+        let mut r = regs_of(0x10 | 4);
+        set(&mut r, 0x28800, 2 | 4);
+        assert_eq!(go(&r), Err(refusal::DB_COPY_PLANE_WRITTEN), "the draw writes the depth it copies");
+        let mut r = regs_of(0x10 | 4);
+        set(&mut r, 0x28780, 1 << 30);
+        assert_eq!(go(&r), Err(refusal::DB_COPY_TARGET), "blending on");
+        let mut r = regs_of(0x10 | 4);
+        set(&mut r, 0x28C70, (5 << 2) | (7 << 8));
+        assert_eq!(go(&r), Err(refusal::DB_COPY_TARGET), "a two component colour surface written in full");
+        let mut r = regs_of(0x10 | 4);
+        set(&mut r, 0x28714, 0x44);
+        set(&mut r, 0x28238, 0xFF);
+        set(&mut r, 0x2823C, 0xFF);
+        assert_eq!(decode(&r, ColorSelect::of(&r, 3)), Err(refusal::DB_COPY_TARGET), "two colour slots");
+        // A bit above 13 keeps its refusal beside a copy.
+        assert_eq!(go(&regs_of(0x10 | 4 | (1 << 14))), Err(refusal::DB_RENDER_CONTROL_UNSUPPORTED));
+    }
+
+    /// COPY_CENTROID (bit 7) with COPY_SAMPLE (bits 11:8).
+    const COPY_PARAMS_ALL: u32 = 0xF80;
+
 }
 
 #[cfg(test)]

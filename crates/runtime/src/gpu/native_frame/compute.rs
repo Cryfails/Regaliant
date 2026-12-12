@@ -944,6 +944,9 @@ pub fn launch_rule_notes(initiator: u32, tail: &PartialTail, indirect: bool, mut
     if tail.inert_count {
         note(name::DISPATCH_PARTIAL_COUNT_WITHOUT_ENABLE);
     }
+    if tail.empty_last != [false; 3] {
+        note(name::DISPATCH_PARTIAL_EMPTY_LAST);
+    }
     // An indirect launch with thread dimensions is carried (`PartialTail::indirect_dims`: the device writes the counts, covcomp3); the line counts it.
     if indirect && initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
         note(name::DISPATCH_INDIRECT_THREAD_DIMS_TAIL);
@@ -971,8 +974,9 @@ pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) 
     let d = packet.as_ref().ok()?;
     let words = [0, 1, 2].map(|k| regs.get(Space::Sh, REG_NUM_THREAD_X + k));
     let halves = (words[0] | words[1] | words[2]) >> 16 != 0;
-    // The dispatches of the saved frames: no partial half and dimensions in groups. A dimension in threads is cut into groups here (3 remainders).
-    if !halves && d.initiator & INITIATOR_USE_THREAD_DIMENSIONS == 0 {
+    // The dispatches of the saved frames: no partial half, dimensions in groups and no PARTIAL_TG_EN (PARTIAL_TG_EN with no count is a last group of 0
+    // threads on every axis, covcomp4). A dimension in threads is cut into groups here (3 remainders).
+    if !halves && d.initiator & (INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_PARTIAL_TG_EN) == 0 {
         return None;
     }
     let tail = dispatch_seal::partial_tail_of(&mut Evaluation::off(), d.initiator, words, d.groups).ok()?;
@@ -985,7 +989,10 @@ pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) 
         canonical.sh[(REG_NUM_THREAD_X as usize) + k] = word & 0xFFFF;
     }
     canonical.tail = tail;
-    Some((Ok(DispatchPacket { initiator: d.initiator & !INITIATOR_PARTIAL_TG_EN, ..*d }), canonical))
+    // An axis whose last group has no threads (PARTIAL_TG_EN with count 0) loses that group: the direct launch has one group less on it (an indirect
+    // launch's job takes it off on the device, `ARGS_EMPTY_LAST`); the groups left are whole on the axis.
+    let groups = d.groups.map(|g| std::array::from_fn(|k| if tail.empty_last[k] { g[k].saturating_sub(1) } else { g[k] }));
+    Some((Ok(DispatchPacket { initiator: d.initiator & !INITIATOR_PARTIAL_TG_EN, groups, ..*d }), canonical))
 }
 
 /// PARTIAL_TG_EN is set and the COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) are all zero. The dispatch path
@@ -1276,7 +1283,6 @@ pub mod refusal {
     /// modulo the local size, per axis) that differ from the registers' NUM_THREAD_PARTIAL counts (covcomp3): the args job launches nothing and the
     /// device names it after the fence. No source says which of the two the console takes (RADV writes both from one dimension, so they agree
     /// there), so neither is guessed (the direct form, whose dimensions the CPU knows, refuses the same case: `partial_group`).
-    pub const INDIRECT_PARTIAL_COUNTS_DISAGREE: &str = "indirect_partial_counts_disagree";
     /// An indirect dispatch with a start offset (COMPUTE_START_X/Y/Z not 0) and FORCE_START_AT_000 clear (owner G391: kept as a name, the sources read).
     /// What the packet asks is `vkCmdDispatchBase(START, args - START)` with the arguments in memory: RADV (`radv_get_dispatch_params`) and PAL
     /// (`BuildDispatchIndirectGfx`, `BuildDispatchIndirectMec`: FORCE_START_AT_000 = 1) both force the start to 0 on every indirect dispatch, and RADV says why:
@@ -3335,7 +3341,7 @@ pub(super) enum Bound {
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
     /// `border`: the border colour mapping the sampler object carries (`images::border_map`). `compare`: the row of the comparing
     /// form of the S# (`compare.rs`): the sampler has `compareEnable` and the S# DEPTH_COMPARE_FUNC as its `compareOp`.
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8>, table: crate::gpu::native_pass::rres_sampler::BorderTable },
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8>, table: super::bordertable::BorderTable, lod_floor: u16 },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]> },
@@ -4799,6 +4805,8 @@ pub struct Analysed {
     pub order: WaveOrder,
     /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
     pub fill: Result<super::fillproof::FillShape, &'static str>,
+    /// What the program stores when it fills a 2D image with one constant word (`fillproof_image.rs`, ALIAS-07c-image), or why it is not proven to.
+    pub image_fill: Result<super::fillproof_image::ImageFillShape, &'static str>,
     /// What the program stores when it copies dwords from one buffer to another by a rule of its user data (`copyproof.rs`), or
     /// why it is not proven to.
     pub copy: Result<super::copyproof::CopyShape, &'static str>,
@@ -5016,6 +5024,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let fill = super::fillproof::prove_evaluated(
             &insts, user_sgprs as u16, &mut wifcomp::ProofTrace::<false>(None), fill_trace,
         );
+        let image_fill = if plan.resources.iter().any(|r| r.kind == ResKind::Image && r.written) {
+            super::fillproof_image::prove_image(&insts, user_sgprs as u16)
+        } else {
+            Err(super::fillproof_image::why::NO_STORE)
+        };
         let copy = prove_copy(&insts, user_sgprs as u16);
         let unbounded_store = rdna::analysis::unbounded_store(&insts);
         let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
@@ -5030,7 +5043,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
         let compare_pairs = compare::compare_pairs(&insts, &plan);
         let sample_forms = compare::sample_forms(&insts, &plan);
-        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs, sample_forms }))
+        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, image_fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs, sample_forms }))
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
@@ -6076,7 +6089,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 let key = format!("{n}|{}|{:#05x}|{}|{accesses}", v.format, v.dst_sel, v.stride);
                                 let detail = format!("({n}): V# format {} dst_sel {:#05x} stride {}; accesses {accesses}", v.format, v.dst_sel, v.stride);
                                 if self.texel_log.borrow_mut().note(key, &detail) {
-                                    crate::info!("DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {}; accesses {accesses}", v.format, v.dst_sel, v.stride, v.num_records);
+                                    crate::info!("DISPATCH texel buffer refused ({n}): V# format {} dst_sel {:#05x} stride {} num_records {} swz {} tid {} is {} oob {}; accesses {accesses}", v.format, v.dst_sel, v.stride, v.num_records, v.swizzle_en(), v.add_tid, (v.raw[3] >> 21) & 3, v.oob_select);
                                 }
                                 Why::at(n, base)
                             })?;
@@ -6225,7 +6238,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             compute_decision!(trace, epoch0, SAMPLER_BINDING, make_sampler_binding(&mut *cx.images, &s, row.compare, SampleUses::default()))
                                 .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?
                         };
-                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare, perf_mod: None, table: Default::default() });
+                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare, perf_mod: None, table: Default::default(), lod_floor: 0 });
                     }
                 }
                 ResKind::ImageTable => {
@@ -6430,15 +6443,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     let mut proof = compare::with_unorm_proof(plan, &unorm_res, res, words, proof, empty_table);
                     // The border colour table of a type 3 S# that clamps to its border (TA_CS_BC_BASE_ADDR, `bordertable.rs`): read once per such S# of the dispatch.
                     if words[3] >> 30 == 3 {
-                        proof.border_table = if !crate::gpu::native_pass::rres_sampler::uses_border_axis(words) {
-                            crate::gpu::native_pass::rres_sampler::BorderTable::Unneeded
+                        proof.border_table = if !super::images::uses_border(&words) {
+                            super::bordertable::BorderTable::Unneeded
                         } else {
                             let entry = super::bordertable::base_registers(regs, super::bordertable::Table::Compute)
                                 .and_then(|b| super::bordertable::read_entry(&guest, b, words));
                             let formats: Vec<Option<vk::Format>> = plan.inst_res.values().filter(|(img, smp)| *smp == Some(res) && !empty_table(*img)).map(|(img, _)| *img)
                                 .map(|img| image_t(&bound, img).and_then(|t| super::images::vkformat::resolve(Tsharp::decode(&t).format).ok().map(|nf| nf.format))).collect();
                             let one = formats.first().copied().flatten().filter(|f| formats.iter().all(|g| *g == Some(*f)));
-                            crate::gpu::native_pass::rres_sampler::border_table_proof(entry, one, crate::gpu::vk::custom_border_offer())
+                            super::bordertable::border_table_proof(entry, one, crate::gpu::vk::custom_border_offer())
                         };
                     }
                     proof
@@ -6449,40 +6462,53 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // whose T# the device reads when the S# border is opaque black or addresses with its border (the view's format is unknown).
                 let unresolved = |t: Option<[u32; 8]>| -> Result<Option<(u16, bool)>, Why> {
                     // A custom border (type 3) whose colour the dispatch read, or that never clamps to its border, is mapped as the opaque black one is.
-                    let proven = words[3] >> 30 == 3 && (matches!(base.border_table, crate::gpu::native_pass::rres_sampler::BorderTable::Colour(_)) || !super::images::uses_border(&words));
+                    let proven = words[3] >> 30 == 3 && (matches!(base.border_table, super::bordertable::BorderTable::Colour(_)) || !super::images::uses_border(&words));
                     match t {
                         // (A DST_SEL 2 under a clamp to the border stays refused whatever the table holds: `border_check`.)
                         Some(t) if proven && super::images::has_n_bc_1(&t) && super::images::uses_border(&words) => Err(Why::at(super::images::name::TEXTURE_DST_SEL_N_BC_1_BORDER, at.packet)),
                         Some(t) if proven => Ok(super::images::border_check_proven(&words, &t)),
                         Some(t) => super::images::border_check(&words, &t).map_err(|n| Why::at(n, at.packet)),
-                        None if words[3] >> 30 == 1 || (super::images::uses_border(&words) && (words[3] >> 30 != 3 || matches!(base.border_table, crate::gpu::native_pass::rres_sampler::BorderTable::Colour(_)))) => Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)),
+                        None if words[3] >> 30 == 1 || (super::images::uses_border(&words) && (words[3] >> 30 != 3 || matches!(base.border_table, super::bordertable::BorderTable::Colour(_)))) => Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)),
                         None => Ok(None),
                     }
                 };
                 if !pairs.iter().any(|p| p.1 == res) {
                     let mut maps: Vec<Option<(u16, bool)>> = Vec::new();
+                    let mut floors: Vec<u16> = Vec::new();
                     for &(img, smp) in plan.inst_res.values() {
                         if smp != Some(res) {
                             continue;
                         }
                         let t = image_t(&bound, img);
+                        // The sampler's clamp of the T# MIN_LOD past the view (`images::sampler_lod_floor`, covdesc2t6 R1; a T# the device reads has none the CPU knows: 0).
+                        let f = t.as_ref().map_or(0, super::images::sampler_lod_floor);
+                        if !floors.contains(&f) {
+                            floors.push(f);
+                        }
                         let m = unresolved(t)?;
                         if !maps.contains(&m) {
                             maps.push(m);
                         }
                     }
+                    // One sampler object holds one clamp (the fixed layout has no pair rows): images that need different ones of this S# are `sampler_min_lod_fixed_layout`.
+                    let floor = match floors.as_slice() {
+                        [] => 0,
+                        [f] => *f,
+                        _ => return Err(Why::at(super::draw::refusal::SAMPLER_MIN_LOD_FIXED_LAYOUT, at.packet)),
+                    };
                     let map = match maps.as_slice() {
                         [] => None,
                         [m] => *m,
                         _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
                     };
-                    if map.is_some() || reads {
-                        let made = compare::sampler_of(&mut *cx.images, &words, compare, SampleUses { border_dst_sel: map, ..base }).map_err(named)?;
-                        if let Bound::Sampler { sampler, border, perf_mod, table, .. } = &mut bound[k] {
+                    if map.is_some() || reads || floor != 0 {
+                        let made = compare::sampler_of(&mut *cx.images, &words, compare, SampleUses { border_dst_sel: map, lod_floor: floor, ..base }).map_err(named)?;
+                        if let Bound::Sampler { sampler, border, perf_mod, table, lod_floor, .. } = &mut bound[k] {
                             *sampler = made;
                             *border = map;
                             *perf_mod = base.perf_mod;
                             *table = base.border_table;
+                            *lod_floor = floor;
                         }
                     }
                     continue;
@@ -6499,17 +6525,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // The pair rows of this sampler: the sampler objects made once for each distinct (mapping, perf_mod). The perf_mod is the one of
                 // the pair's own image (`rres_sampler::perf_mod_of_use`: the secondary LOD bias of the S# is scaled by the T# perf_mod), so one S#
                 // used with images of different perf_mod has an object for each.
-                let mut made: Vec<((Option<(u16, bool)>, Option<u8>), usize)> = Vec::new();
-                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, key: (Option<(u16, bool)>, Option<u8>), pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
+                let mut made: Vec<((Option<(u16, bool)>, Option<u8>, u16), usize)> = Vec::new();
+                let mut sampler_for = |images: &mut dyn super::issue::seam::ImageStore, key: (Option<(u16, bool)>, Option<u8>, u16), pair_samplers: &mut Vec<(u32, vk::Sampler, Key)>| -> Result<usize, Why> {
                     if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == key) {
                         return Ok(s);
                     }
-                    let s = compare::sampler_of(images, &words, compare, SampleUses { border_dst_sel: key.0, perf_mod: key.1, ..base }).map_err(named)?;
-                    pair_samplers.push((binding, s, Key::ssharp_full(&words, compare, key.0, key.1, base.border_table)));
+                    let s = compare::sampler_of(images, &words, compare, SampleUses { border_dst_sel: key.0, perf_mod: key.1, lod_floor: key.2, ..base }).map_err(named)?;
+                    pair_samplers.push((binding, s, Key::ssharp_full(&words, compare, key.0, key.1, base.border_table, key.2)));
                     made.push((key, pair_samplers.len() - 1));
                     Ok(pair_samplers.len() - 1)
                 };
                 let perf_of = |t: Option<&[u32; 8]>| compare::perf_mod_of_use(words, t);
+                // The sampler's clamp of the pair's own image (`images::sampler_lod_floor`, covdesc2t6 R1): one object for each image of a sampler held per pair.
+                let floor_of = |t: Option<&[u32; 8]>| t.map_or(0, super::images::sampler_lod_floor);
                 for (pk, &(img, _)) in pairs.iter().enumerate().filter(|(_, p)| p.1 == res) {
                     if empty_table(img) {
                         continue;
@@ -6534,20 +6562,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let none_map = if entries.is_some() { None } else { unresolved(None)? };
                         // (The null slot's image is read by nothing a bias scales: it takes the perf_mod of the table's first entry, as the draw's.)
                         let none_perf = entries.and_then(|e| e.first()).and_then(|(_, t, _)| perf_of(Some(t)));
-                        let none = sampler_for(&mut *cx.images, (none_map, none_perf), &mut pair_samplers)?;
+                        let none = sampler_for(&mut *cx.images, (none_map, none_perf, 0), &mut pair_samplers)?;
                         for e in 0..extent.len {
                             pair_fills.push((row.at(e), none));
                         }
                         for (e, t, _) in entries.into_iter().flatten() {
-                            let key = (unresolved(Some(*t))?, perf_of(Some(t)));
-                            if key != (none_map, none_perf) {
+                            let key = (unresolved(Some(*t))?, perf_of(Some(t)), floor_of(Some(t)));
+                            if key != (none_map, none_perf, 0) {
                                 let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                                 pair_fills.push((row.at(*e as usize), s));
                             }
                         }
                     } else {
                         let t = image_t(&bound, img);
-                        let key = (unresolved(t)?, perf_of(t.as_ref()));
+                        let key = (unresolved(t)?, perf_of(t.as_ref()), floor_of(t.as_ref()));
                         let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                         pair_fills.push((row, s));
                     }
@@ -6694,8 +6722,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Sampler { res, binding, sampler, words, border, compare, perf_mod, table } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp_full(words, *compare, *border, *perf_mod, *table)).map_err(Why::new)?;
+                    Bound::Sampler { res, binding, sampler, words, border, compare, perf_mod, table, lod_floor } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp_full(words, *compare, *border, *perf_mod, *table, *lod_floor)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
@@ -6806,13 +6834,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // A launch with a partial last group (covcomp3): the device writes the thread-dimension remainders where the module reads them
                 // (`ring::CS_TAIL_DWORD`, the address patched below once the block has its place), after the registers' counts when PARTIAL_TG_EN gave some.
                 flags: if thread_dims { rdna::kernels::ARGS_THREAD_DIMS } else { 0 }
-                    | if regs.tail.indirect_dims { rdna::kernels::ARGS_TAIL_WORD } else { 0 }
-                    | if regs.tail.indirect_dims && regs.tail.indirect_check { rdna::kernels::ARGS_TAIL_CHECK } else { 0 },
+                    | if regs.tail.indirect_dims { rdna::kernels::ARGS_TAIL_WORD } else { 0 },
                 src_stride: 12,
                 dst_stride: 12,
                 index_elems: 0,
                 count_src: 0,
-                count_dst: 0, tail_dst: 0, partial: indirect_registers_word(&regs.tail),
+                count_dst: 0, tail_dst: 0, empty_last: regs.tail.empty_last.iter().enumerate().fold(0, |m, (k, &e)| m | u32::from(e) << k),
                 limits: self.gpu.max_group_count(),
                 local,
             };
@@ -7150,6 +7177,35 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
         }
+        // ALIAS-07c-image: a program proved to store one constant word in every texel of the 2D image its T# names, launched over exactly that
+        // image, over an image that is the HTILE words of a depth partner: the word is armed for the writes reported next (`images/alias/psword.rs`,
+        // the route of a colour draw's constant export). A refusal is counted by its `image_fill_*` name. Cost: nothing for an image with no depth
+        // partner (one `is_empty` check of the overlap map); otherwise a few comparisons.
+        let mut image_word_armed = false;
+        if clean {
+            for b in &bound {
+                let Bound::Image { written: true, words, surface, .. } = b else { continue };
+                if !cx.images.image_word_partner(surface.base) {
+                    continue;
+                }
+                let proved = match &analysed.image_fill {
+                    Ok(shape) if direct => super::fillproof_image::dispatch_image_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)
+                        .and_then(|f| {
+                            let t = usize::from(shape.tsharp);
+                            if user.get(t..t + 8) == Some(&words[..8]) { Ok(f) } else { Err(super::fillproof_image::why::STORE_DESC) }
+                        }),
+                    Ok(_) => Err(super::fillproof_image::why::LAUNCH),
+                    Err(why) => Err(*why),
+                };
+                match proved {
+                    Ok(f) => {
+                        cx.images.arm_image_word(surface.base, f.word);
+                        image_word_armed = true;
+                    }
+                    Err(why) => cx.images.image_fill_refused(why),
+                }
+            }
+        }
         for b in &bound {
             if let Bound::Image { res, written: true, words, surface, .. } = b && !surface.is_null() {
                 let (level, layers) = (super::images::view_base_level(&Tsharp::decode(words)), super::images::texture_layers(words));
@@ -7188,6 +7244,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                 }
             }
+        }
+        if image_word_armed {
+            // The words armed above are for the writes of this dispatch only.
+            cx.images.disarm_color_words();
         }
         // A dispatch the dataflow proves fills memory with one word of its user data (`fillproof`: a straight-line program whose
         // only memory effect is one formatted store at the linear thread index): its bytes are exactly `filled.range`, which is
@@ -7450,6 +7510,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             Buffer(GuestRange),
             Image([u32; 8]),
             Unknown(&'static str),
+            /// A store whose base is known and whose extent no proof gives (a pointer, an unchecked V#): fixlive5b bounds its reach by the game's own mapping.
+            UnknownAt(&'static str, u64),
         }
         let mut stores: Vec<Store> = Vec::new();
         {
@@ -7463,7 +7525,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             Ok(r) => Store::Buffer(r),
                             Err(name) => Store::Unknown(name),
                         },
-                        Ok((_, None)) => Store::Unknown("dispatch_store_pointer"),
+                        Ok((base, None)) => Store::UnknownAt("dispatch_store_pointer", base),
                         Err(e) if e.verdict == refusal::DESC_NOT_PROVEN => Store::Unknown(super::draw::save_kind_name(&e.hole)),
                         Err(e) if matches!(e.verdict, refusal::DESC_GPU_WRITTEN_LOAD | refusal::DESC_GPU_GLOBAL_POINTER) => {
                             Store::Unknown(refusal::DESC_GPU_WRITTEN_STORE)
@@ -7505,7 +7567,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         {
                             Some(r) if r.len == 0 => continue,
                             Some(r) => Store::Buffer(r),
-                            None => Store::Unknown("dispatch_store_buffer_unbounded"),
+                            None => Store::UnknownAt("dispatch_store_buffer_unbounded", v.base),
                         }
                     }
                     ResKind::Global => unreachable!("global stores use the resolved pointer range"),
@@ -7516,7 +7578,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
         }
         // A flat, scratch, global-by-VGPR or GDS write has no descriptor in the plan: nothing bounds it.
-        let mut unknown = analysed.unbounded_store;
+        let mut unknown = super::issue::seam::Unknowns::default();
+        if let Some(why) = analysed.unbounded_store {
+            unknown.get_or_insert(why);
+        }
         for s in stores {
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
@@ -7525,7 +7590,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     cx.images.refused_write_levels(t.base, super::images::view_range(&t).0, super::images::view_range(&t).1, super::images::texture_layers(&w));
                     cx.images.unrun_texture_write(&w);
                     cx.unrun.taint_image(t.base, super::issue::taint::ALL);
-                    match super::images::texture_write_bytes(&w) {
+                    match super::images::texture_write_span(&*cx.images, &w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => {
                             unknown.get_or_insert(why);
@@ -7535,12 +7600,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 Store::Unknown(why) => {
                     unknown.get_or_insert(why);
                 }
+                // fixlive5b: a store through a base of unproven extent could have written only where the game's own GPU-visible mapping runs from the base (the
+                // rule a read of such a base binds by, `ptrext::pointer_extent`, G391). A live call only; a refused extent makes the cause unbounded.
+                Store::UnknownAt(why, base) => {
+                    let (arena, images) = (cx.io.arena, &*cx.images);
+                    unknown.bounded(&mut cx.unrun, why, base, || super::ptrext::pointer_extent(arena, images, base, true, None).map(|bound| bound.len));
+                }
             }
         }
         // One command, one unknown: the first thing about it that cannot be bounded.
-        if let Some(why) = unknown {
-            cx.unrun.raise(why);
-        }
+        unknown.raise_on(&mut cx.unrun);
     }
 }
 
@@ -8289,8 +8358,8 @@ fn take_image(
     }
     // A texture a skipped buffer write may have overwritten (an image a skipped command would have
     // written is the image store's: `read_before_write` by the surface's base).
-    // (A 3D UAV T# of a level above 0 spans the memory of the volume the store holds: `ImageStore::uav_level_words`, covdesc2t4.)
-    let bytes = super::images::texture_bytes(&images.uav_level_words(w, written).unwrap_or(*w)).ok();
+    // (A 3D UAV T# of a level above 0 spans the memory of the volume the store holds, as a draw's storage image does: `images::texture_span`, covdesc2t4, covdesc2t5.)
+    let bytes = super::images::texture_span(&*images, w, written).ok();
     // (The roots of a taint: the commands that wrote the image or the memory.)
     let roots = |base: u64, range: Option<GuestRange>| {
         let mut v = unrun.image_taint_roots(base).unwrap_or_default();

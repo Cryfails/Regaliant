@@ -1642,7 +1642,7 @@ fn uint_scratch_creation(batch: &mut WitnessBatch) -> WitnessBatch {
             (Ok(Some(scratch)), None) => {
                 assert_eq!(scratch.extent, extent);
                 unsafe {
-                    device.device.destroy_image_view(scratch.view, None);
+                    bindless::destroy_view(&device.device, scratch.view);
                     bindless::destroy_owned_image(&device.device, scratch.image);
                 }
                 assert!(images.active.placer.release_on(device, scratch.image));

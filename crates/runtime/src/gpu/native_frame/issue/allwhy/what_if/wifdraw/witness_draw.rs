@@ -151,7 +151,7 @@ impl NativeRig {
         self.rec.image_uses(&[ImageUse::color(surface.image, (0, 1))]);
         let cb = self.rec.cmd();
         let view = PassViews {
-            area: rect, layers: 1, colors: vec![Some((surface.view, ColorLoad::Clear([0; 4])))], general: [false; 8],
+            area: rect, layers: 1, colors: vec![Some((surface.view, ColorLoad::Clear([0; 4])))], general: [false; 8], feedback: [false; 8], depth_feedback: false, loop_optimal: false,
             resolves: Vec::new(), depth: None, depth_load: DepthLoad::default(), depth_form: DepthForm::Attachment,
         };
         self.lane.dev.begin_rendering(cb, &view);
@@ -432,7 +432,7 @@ fn writer_reads(record: &mut dyn FnMut(&Scope)) {
     pixel.written[0] = true;
     let pair = StagePair {
         vertex, pixel: Some(pixel), instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None,
-        deferred: None, key_rt: None, key_rt_indirect: None, presence: u32::MAX, pixel_off: None,
+        deferred: None, key_rt: None, key_rt_indirect: None, presence: u32::MAX, pixel_off: None, copy: false,
     };
     let vertex_items = [Item::Address { res: 0 }, Item::Image { binding: 1, res: 1 }];
     let pixel_items = [Item::StorageImage { binding: 0, res: 0 }];

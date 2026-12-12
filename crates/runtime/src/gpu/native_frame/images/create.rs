@@ -75,6 +75,9 @@ pub(super) struct ActiveImages {
     /// The image being made is made by a store-only view (a view that reads nothing): the holes of its old bytes are not holes of
     /// the storing command, only of a later read of what the store did not write (`defer_start_holes`).
     pub(super) store_only_maker: bool,
+    /// The image being made is the new image of a feedback remake (`NativeImages::regrow` with the entry's `feedback_wanted`): made with
+    /// `ATTACHMENT_FEEDBACK_LOOP` in its usage (`build_with_target`), once; read and cleared there like `store_only_maker`.
+    pub(super) feedback_maker: bool,
     pub(super) surfaces: HashMap<u64, Entry>,
     /// Where the images' device memory is (`memplace`): blocks with free lists, dedicated allocations where the device asks. The
     /// one placer of the process, shared with the worker's and the picture's images (the allocation count is the device's).
@@ -1413,6 +1416,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         };
+        // The image of a feedback remake (`regrow` of an entry whose `feedback` is `Asked`) takes ATTACHMENT_FEEDBACK_LOOP too (Vulkan,
+        // VK_EXT_attachment_feedback_loop_layout: "VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT specifies that an image can be used as a color
+        // or depth/stencil attachment with feedback loop enabled", valid with COLOR_ATTACHMENT or DEPTH_STENCIL_ATTACHMENT and SAMPLED,
+        // VUID-VkRenderingAttachmentInfo-imageView-10780): a colour image of any sample count, or a one-sample depth/stencil image, a volume made as a target's image included (a 3D image has no limit of its own in the loop's rules), where
+        // the device lists the usage for the shape and the sample count (one `vkGetPhysicalDeviceImageFormatProperties` call, once per image remade). Every other
+        // image is made as it always was. The entry's `feedback` says whether it took it.
+        let feedback_maker = std::mem::take(&mut self.active.feedback_maker);
+        let spec = {
+            let loop_offered = c.direct.as_ref().is_some_and(|d| d.capabilities.attachment_feedback_loop);
+            let usage = createinfo::feedback_usage(spec.usage, feedback_maker && (!depth || ms.is_none()), loop_offered, spec.samples, |with| unsafe {
+                c.instance.get_physical_device_image_format_properties(c.pdev, spec.format, spec.image_type, spec.tiling, with, spec.flags).ok().map(|f| f.sample_counts)
+            });
+            CreateSpec { usage, ..spec }
+        };
         // An image of a format with an sRGB twin is made viewable as the twin only when the guest image has been read through a force-degamma
         // sampler (`srgb_family`, `srgbpair.rs`); every other image is made plain, as it always was. A depth image, a multisampled one and a
         // sparse one (made below without a format list) have no twin.
@@ -1562,7 +1579,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         msaa_fills = fills;
                         (names, uploaded, device_value)
                     }),
-                    None => self.fill(io, image, p, aspect, depth, stencil, mask, route.is_dense(), start_hole, depth_priority, saved_depth, caps, &mut uploaded_cells),
+                    None => {
+                        // The fill of a new image is one map-work scope (`Recorder::side_scope_begin`): a PRT depth or stencil upload that the queue's
+                        // family cannot record goes to a graphics side batch, closed with the scope (`submit::side`).
+                        io.rec.side_scope_begin();
+                        let filled = self.fill(io, image, p, aspect, depth, stencil, mask, route.is_dense(), start_hole, depth_priority, saved_depth, caps, &mut uploaded_cells);
+                        let closed = io.rec.side_scope_end();
+                        match (filled, closed) {
+                            (Ok(f), Ok(())) => Ok(f),
+                            (Err(why), _) | (Ok(_), Err(why)) => Err(why),
+                        }
+                    }
                 }
             }
         };
@@ -1690,6 +1717,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
                 msaa_attach: ms.is_some_and(|m| m.attach),
+                feedback: if spec.usage.contains(vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT) { Feedback::Made } else if feedback_maker { Feedback::Unavailable } else { Feedback::No },
             };
         if depth && (p.samples > 1 || (start_hole.is_some() && p.depth_layout.is_some_and(|p| !p.depth.is_plain()))) {
             self.restore_saved_depth(io, p, &mut entry);
@@ -1785,7 +1813,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // prove the same queue capability for its new PRT upload.
         let check_prt_queue = depth && (mask.is_some() || dense_prt);
         let prt_queue = if check_prt_queue {
-            sparse::dense::check_map_copy_queue(aspect, io.rec.graphics_queue())
+            sparse::dense::check_map_copy_queue(aspect, io.rec.graphics_for(aspect))
         } else {
             Ok(())
         };

@@ -22,6 +22,7 @@
 pub mod boot;
 pub(crate) mod detile;
 pub(crate) mod dccextent;
+pub(crate) mod psfillproof;
 pub mod bindless;
 pub mod readinplace;
 pub mod census;
@@ -50,6 +51,7 @@ pub mod copyfresh;
 pub mod streamnote;
 pub mod copyproof;
 pub mod fillproof;
+pub mod fillproof_image;
 pub(crate) mod fixcompc;
 mod guest;
 mod bordertable;
@@ -74,6 +76,7 @@ pub(crate) mod lr;
 pub(crate) mod importrule;
 pub mod memstat;
 pub mod metaclear;
+pub mod metapattern;
 pub mod mipproof;
 pub mod coverproof;
 pub mod storeproof;
@@ -88,6 +91,7 @@ pub(crate) mod present;
 pub mod save;
 pub mod forms;
 mod rectgs;
+pub mod forms_copy;
 pub mod stagedecode;
 mod probe_seal;
 pub mod savedstore;
@@ -1056,6 +1060,8 @@ mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
 #[cfg(test)]
+mod forms_copy_device_tests;
+#[cfg(test)]
 mod cp4refuse_tests;
 #[cfg(test)]
 mod pops_validation_tests;
@@ -1065,6 +1071,8 @@ mod live_host_tests;
 mod args_zero_record_tests;
 #[cfg(test)]
 mod index_form_device_tests;
+#[cfg(test)]
+mod rect_point_size_device_tests;
 #[cfg(test)]
 mod live_window_tests;
 #[cfg(test)]

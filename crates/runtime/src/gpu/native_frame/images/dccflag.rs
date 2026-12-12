@@ -141,6 +141,7 @@ mod tests {
             samples: 1,
             msaa_storage: false,
             msaa_attach: false,
+            feedback: Feedback::No,
             locations: false,
             sparse: None,
             touched: 0,
@@ -270,6 +271,9 @@ mod tests {
         // The sRGB twin of a held image (`srgbpair.rs`) carries the entry's start-hole flag over with the rest of what the entry knows.
         ("srgbpair.rs", "metadata: e.metadata,"),
         // The sparse opaque bind's own `metadata` field (`images/sparse/bind.rs`: a bind of the image's metadata part), not the entry's flag.
+        // The sparse opaque bind's own `metadata` field read by the bind check (`images/sparse/bindcheck.rs`: the VkSparseMemoryBind METADATA flag
+        // picks the metadata entry's tail), not the entry's flag.
+        ("bindcheck.rs", "let tail = if o.metadata {"),
         ("bind.rs", "Shape::Opaque { offset, size } => op.opaque.push(OpaqueBind { resource_offset: offset, size, memory: at.map(|a| ChunkRef { chunk: a.chunk, offset: a.offset }), metadata: matches!(part, Part::Meta(_)) }),"),
     ];
 

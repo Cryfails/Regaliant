@@ -955,3 +955,87 @@ fn a_device_resolved_plain_image_table_and_bytes_past_a_comparing_table_change_n
         assert!(g.blocks[0][table_row + tr::TABLE_ROW_LEN as usize] >= 2, "{label}");
     }
 }
+
+// ---- the T# MIN_LOD clamp (covdesc2t6 R1) ---------------------------------------------------------------------------------
+
+/// A T# of image `k` that is a 61 texel wide 2D image viewed as levels 0..=3 (LAST_LEVEL 3, MAX_MIP 3) with MIN_LOD `lod` (4.8 fixed point).
+fn tsharp_lod(k: u32, lod: u32) -> [u32; 8] {
+    let mut t = tsharp(k);
+    t[1] |= lod << 8;
+    t[2] = 15;
+    t[3] |= 3 << 16;
+    t[5] = 3 << 4;
+    t
+}
+
+/// A T# MIN_LOD past a multi-level view is the sampler's clamp (`images::sampler_lod_floor`: `minLod` and `maxLod` the view's last level, `SampleUses::lod_floor`): the S# of a
+/// dispatch with one image takes it, in both layouts; a MIN_LOD within the view takes none and the sampler is made as it always was (the must-change-nothing case).
+#[test]
+fn a_t_min_lod_past_the_view_is_the_samplers_clamp_and_one_within_it_changes_nothing() {
+    let words = ssharp(2);
+    for bindless in [false, true] {
+        let prog = build(&[(0, false)]);
+        let (mut t, r) = setup(&prog, bindless, words);
+        put(&mut t.arena.bytes, DESC, &tsharp_lod(0, 0xfff));
+        let mut st = CmpStore::device();
+        assert_eq!(go(&mut t, &mut st, prog.p, &r, None), Verdict::Done, "bindless {bindless}: {:?}", t.holes.0);
+        assert_eq!(st.uses, vec![rs::SampleUses { lod_floor: 3 * 256, ..Default::default() }], "bindless {bindless}");
+        if !bindless {
+            let rows = rows(&prog, false);
+            assert_eq!(pushed_samplers(&t, &st), vec![(rows.smp[0].0, Made::Compare(words, false, None), None)]);
+        }
+        // Within the view (at its last level): no floor, the plain sampler of the S# as before.
+        for lod in [0u32, 0x180, 3 * 256] {
+            let (mut t, r) = setup(&prog, bindless, words);
+            put(&mut t.arena.bytes, DESC, &tsharp_lod(0, lod));
+            let mut st = CmpStore::device();
+            assert_eq!(go(&mut t, &mut st, prog.p, &r, None), Verdict::Done, "bindless {bindless} lod {lod:#x}: {:?}", t.holes.0);
+            assert!(st.uses.is_empty(), "bindless {bindless} lod {lod:#x}: {:?}", st.uses);
+            assert_eq!(st.made, vec![Made::Plain(words)]);
+        }
+    }
+}
+
+/// One S# with two images (a sampler held per pair in the bindless layout): each pair has the sampler object of its own image's clamp; the image within its view has the plain
+/// sampler of the S#. In the fixed layout (no pair rows, one object for the binding) images that need different clamps are the named refusal `sampler_min_lod_fixed_layout`, and
+/// images that agree take the one clamp.
+#[test]
+fn an_image_pair_takes_the_min_lod_clamp_of_each_image_and_a_fixed_layout_refuses_two() {
+    let words = ssharp(2);
+    let prog = build(&[(0, false), (1, false)]);
+    let (_, plan) = prog.plan();
+    let (imgs, smp) = prog.resources();
+    let pairs = tr::sampler_pairs(&plan);
+    let (mut t, r) = setup(&prog, true, words);
+    put(&mut t.arena.bytes, DESC, &tsharp_lod(0, 0x180));
+    put(&mut t.arena.bytes, DESC + 0x20, &tsharp_lod(1, 0xfff));
+    let mut st = CmpStore::device();
+    assert_eq!(go(&mut t, &mut st, prog.p, &r, None), Verdict::Done, "{:?}", t.holes.0);
+    // Image 0 (within its view): the plain sampler of the S#; image 1: the sampler of its floor, through the used path.
+    assert_eq!(st.uses, vec![rs::SampleUses { lod_floor: 3 * 256, ..Default::default() }]);
+    assert_eq!(st.made, vec![Made::Plain(words), Made::Compare(words, false, None)]);
+    let (plain, floored) = (vk::Sampler::from_raw(300), vk::Sampler::from_raw(301));
+    let (pi, fi) = (slot_of(&t, plain), slot_of(&t, floored));
+    assert_ne!(pi, fi);
+    let g = t.gpu.lock();
+    let row = |img: usize| tr::pair_row_offset(&plan, &pairs, pairs.iter().position(|p| *p == (img, smp)).unwrap()) as usize;
+    assert_eq!((g.blocks[0][row(imgs[0])], g.blocks[0][row(imgs[0]) + 1]), (pi, 0));
+    assert_eq!((g.blocks[0][row(imgs[1])], g.blocks[0][row(imgs[1]) + 1]), (fi, 0));
+    drop(g);
+    // The fixed layout: two clamps of one S# refuse by name; two that agree take the one, and so do two within their views (nothing changes).
+    let (mut t, r) = setup(&prog, false, words);
+    put(&mut t.arena.bytes, DESC, &tsharp_lod(0, 0x180));
+    put(&mut t.arena.bytes, DESC + 0x20, &tsharp_lod(1, 0xfff));
+    let mut st = CmpStore::device();
+    assert_eq!(go(&mut t, &mut st, prog.p, &r, None), Verdict::Skip(dref::SAMPLER_MIN_LOD_FIXED_LAYOUT));
+    let (mut t, r) = setup(&prog, false, words);
+    put(&mut t.arena.bytes, DESC, &tsharp_lod(0, 0x500));
+    put(&mut t.arena.bytes, DESC + 0x20, &tsharp_lod(1, 0xfff));
+    let mut st = CmpStore::device();
+    assert_eq!(go(&mut t, &mut st, prog.p, &r, None), Verdict::Done, "{:?}", t.holes.0);
+    assert_eq!(st.uses, vec![rs::SampleUses { lod_floor: 3 * 256, ..Default::default() }]);
+    let (mut t, r) = setup(&prog, false, words);
+    let mut st = CmpStore::device();
+    assert_eq!(go(&mut t, &mut st, prog.p, &r, None), Verdict::Done, "{:?}", t.holes.0);
+    assert!(st.uses.is_empty());
+}

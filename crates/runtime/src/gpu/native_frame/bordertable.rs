@@ -18,7 +18,10 @@ use super::guest::GuestReader;
 use super::issue::seam::Arena;
 use super::regs::{Regs, Space};
 use crate::gpu::desc::Resolved;
-use crate::gpu::native_pass::rres_sampler::{self, BorderTable};
+use crate::gpu::native_pass::rres_sampler;
+/// The shared native sampler decode's table type and proof, named here so the compute lane names no `native_pass` module
+/// (`cs_no_old_core_function_runs_in_the_lane`). `rres_sampler` is shared native code (a pure S# decode; `source_wall.rs` lists it as a shared helper).
+pub(super) use crate::gpu::native_pass::rres_sampler::{BorderTable, border_table_proof};
 
 /// Which base registers an entry is read through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

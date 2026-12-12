@@ -1,0 +1,244 @@
+//! fixlive5b: the compose of a DCC texture whose keys are of different kinds (`dcckeys.rs`, `dcckeymap.rs`), the PC way: Vulkan copies and clears only.
+//!
+//! The image is first made from the data bytes as a plain texture (every 0xFF tile is right). Then:
+//! * every tile whose key is a clear code is written as the code's colour. `vkCmdClearColorImage` clears whole subresources, so the colour is made in a
+//!   small patch image of the texture's own format (one array layer for each clear colour, at most four codes, as large as the largest clear rectangle
+//!   (one tile row high, or a whole mip tail level); the driver converts the colour to the format, the CPU does no format math) and ONE `vkCmdCopyImage` copies every clear rectangle from it
+//!   (Vulkan, Copying Data Between Images: "the formats of srcImage and dstImage must be compatible", the regions of one call do not overlap in the
+//!   destination: the rectangles are disjoint tiles);
+//! * every tile whose key is comp to single (0x10) takes the colour of its first texel over the whole tile. The tile is one DCC block (256 bytes of
+//!   texels: 8x8 of 4 byte, 8x4 of 8 byte, 4x4 of 16 byte texels), whose first texel the clear wrote (Mesa radv: the clear stores the colour at the first
+//!   pixel of each DCC block, and "the hardware gets the value from the image directly"). The copy cannot read and write one image
+//!   (the recorder has no `GENERAL` use), so the origin texels are gathered into a scratch image of the size-compatible unsigned format (Vulkan, Copying
+//!   Data Between Images, Size Compatibility: "formats with the same texel block size are compatible"), one cell of the tile's size for each tile, and the
+//!   tile is filled by doubling: scratch to image and image to scratch alternately, x then y, `2 * (log2 w + log2 h)` copy calls in all, each one call
+//!   with one region for every tile. Nothing is converted: bytes move.
+//!   Evidence (owner G391, best available, named): the local radv text (`radv_cmd_buffer.c`) says only that a comp-to-single image's value is read by the hardware "from the
+//!   image directly"; the page of radv's clear shader (`radv_meta_clear.c`, where the colour is stored in the block) could not be read here (the host's bot wall refused the
+//!   fetch, not bypassed), so the first texel of the block as the place is the best evidence, not a proven fact.
+//!
+//! Cost per texture made from keys (once, never per draw): the clear patch (`largest rectangle * texel * colours` bytes), the scratch for singles
+//! (`tiles * 256` bytes, within the depth moves' scratch budget; over it the refusal `image_map_depth_stencil_scratch_budget` names the cap and the texture stays a hole);
+//! GPU: at most four clears and one copy call, and for singles `2 * (log2 w + log2 h)` copy calls; CPU: one region per rectangle or tile (recorded, not looped over texels).
+
+use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::images::refill::dcckeymap::Rect;
+use crate::gpu::native_frame::images::refill::dcckeys::{why, Compose};
+
+/// One step of the tile fill by doubling (offsets in texels, relative to the tile's origin in the image or to the cell's origin in the scratch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct Step {
+    /// The copy goes image to scratch (else scratch to image).
+    pub to_scratch: bool,
+    pub src: (u32, u32),
+    pub dst: (u32, u32),
+    pub extent: (u32, u32),
+}
+
+/// The copy calls that fill every texel of a `w` by `h` tile (powers of two) with its first texel, bytes only. The scratch cell of a tile holds a copy of the
+/// part of the tile already filled, so the next doubling can read it (the image is never both source and destination of one call).
+pub(in crate::gpu::native_frame::images) fn single_steps(w: u32, h: u32) -> Vec<Step> {
+    let mut v = vec![Step { to_scratch: true, src: (0, 0), dst: (0, 0), extent: (1, 1) }];
+    let mut k = 1;
+    while k < w {
+        v.push(Step { to_scratch: false, src: (0, 0), dst: (k, 0), extent: (k, 1) });
+        if 2 * k < w || h > 1 {
+            v.push(Step { to_scratch: true, src: (k, 0), dst: (k, 0), extent: (k, 1) });
+        }
+        k *= 2;
+    }
+    k = 1;
+    while k < h {
+        v.push(Step { to_scratch: false, src: (0, 0), dst: (0, k), extent: (w, k) });
+        if 2 * k < h {
+            v.push(Step { to_scratch: true, src: (0, k), dst: (0, k), extent: (w, k) });
+        }
+        k *= 2;
+    }
+    v
+}
+
+/// The cells the scratch of `n` tiles of `tile` texels is cut in: `grid` cells a row (at most 256), and the scratch's extent.
+pub(in crate::gpu::native_frame::images) fn scratch_grid(n: usize, tile: (u32, u32)) -> (u32, (u32, u32)) {
+    let grid = n.clamp(1, 256) as u32;
+    let rows = (n as u32).div_ceil(grid).max(1);
+    (grid, (grid * tile.0, rows * tile.1))
+}
+
+/// The origin of tile `i`'s cell in the scratch.
+pub(in crate::gpu::native_frame::images) fn cell_origin(i: usize, grid: u32, tile: (u32, u32)) -> (u32, u32) {
+    ((i as u32 % grid) * tile.0, (i as u32 / grid) * tile.1)
+}
+
+/// One region of a copy call: the source and destination subresources (level, layer) and offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct Region {
+    pub src: (u32, u32),
+    pub src_offset: (u32, u32),
+    pub dst: (u32, u32),
+    pub dst_offset: (u32, u32),
+    pub extent: (u32, u32),
+}
+
+/// The regions of a step for every single tile (`tiles[i]` is in cell `i` of the scratch).
+pub(in crate::gpu::native_frame::images) fn step_regions(step: &Step, tiles: &[Rect], grid: u32, tile: (u32, u32)) -> Vec<Region> {
+    tiles.iter().enumerate().map(|(i, r)| {
+        let cell = cell_origin(i, grid, tile);
+        let at = |origin: (u32, u32), off: (u32, u32)| (origin.0 + off.0, origin.1 + off.1);
+        if step.to_scratch {
+            Region { src: (r.level, r.layer), src_offset: at((r.x, r.y), step.src), dst: (0, 0), dst_offset: at(cell, step.dst), extent: step.extent }
+        } else {
+            Region { src: (0, 0), src_offset: at(cell, step.src), dst: (r.level, r.layer), dst_offset: at((r.x, r.y), step.dst), extent: step.extent }
+        }
+    }).collect()
+}
+
+/// The regions of the clear copy: the rectangles of colour `i` come from layer `i` of the patch at offset 0 (every rectangle is at most the patch's size).
+pub(in crate::gpu::native_frame::images) fn clear_regions(c: &Compose) -> Vec<Region> {
+    c.clears.iter().enumerate().flat_map(|(i, (_, rects))| {
+        rects.iter().map(move |r| Region { src: (0, i as u32), src_offset: (0, 0), dst: (r.level, r.layer), dst_offset: (r.x, r.y), extent: (r.w, r.h) })
+    }).collect()
+}
+
+/// The patch's extent: wide and high enough for every clear rectangle (the tiles' rectangles are at most one tile row high; a mip tail level's is a whole level).
+pub(in crate::gpu::native_frame::images) fn patch_extent(c: &Compose) -> (u32, u32) {
+    c.clears.iter().flat_map(|(_, rects)| rects.iter()).fold((1, 1), |(w, h), r| (w.max(r.w), h.max(r.h)))
+}
+
+/// The images a compose needs, made before the texture is (so a failure leaves a hole and nothing made).
+pub(in crate::gpu::native_frame::images) struct Scratches {
+    patch: Option<depth_restore::UintScratch>,
+    single: Option<(depth_restore::UintScratch, u32)>,
+}
+
+fn usage() -> vk::ImageUsageFlags {
+    vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST
+}
+
+/// The copies the compose needs of a format: `TRANSFER_SRC` and `TRANSFER_DST` in the device's own report (`vkGetPhysicalDeviceFormatProperties`, Vulkan, Formats,
+/// "VK_FORMAT_FEATURE_TRANSFER_SRC_BIT"): a device that does not offer them for the texture's format (or the unsigned format of its texel size) leaves the
+/// texture a hole with the named reason. Nothing is keyed to a card or a driver.
+pub(in crate::gpu::native_frame::images) fn offered(format: vk::Format) -> bool {
+    vkformat::format_features(format).contains(vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST)
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Makes the patch and scratch images `c` needs for the texture `s` (module text), refusing by name when the device does not offer the copies or the scratch
+    /// budget is full. Cost: the images, once.
+    pub(in crate::gpu::native_frame::images) fn dcc_compose_prepare(&mut self, s: &TextureSpec, c: &Compose) -> Result<Scratches, &'static str> {
+        let texel = format_table::aspect_bytes(s.format, vk::ImageAspectFlags::COLOR).ok_or(why::COMPOSE_UNOFFERED)?;
+        if !c.clears.is_empty() && !offered(s.format) {
+            return Err(why::COMPOSE_UNOFFERED);
+        }
+        let uint = msaaimg::uint_format(texel).ok_or(why::COMPOSE_UNOFFERED)?;
+        if !c.singles.is_empty() && !(offered(uint) && offered(s.format)) {
+            return Err(why::COMPOSE_UNOFFERED);
+        }
+        let patch_bytes = if c.clears.is_empty() { 0 } else { let (w, h) = patch_extent(c); u64::from(w) * u64::from(h) * u64::from(texel) * c.clears.len() as u64 };
+        let (grid, single_extent) = scratch_grid(c.singles.len(), c.tile);
+        let single_bytes = if c.singles.is_empty() { 0 } else { u64::from(single_extent.0) * u64::from(single_extent.1) * u64::from(texel) };
+        self.depth_bindings.depth_moves.check_scratch_budget(patch_bytes + single_bytes)?;
+        let patch = if c.clears.is_empty() {
+            None
+        } else {
+            let (w, h) = patch_extent(c);
+            Some(self.compose_scratch(s.format, (w, h), c.clears.len() as u32)?)
+        };
+        let single = if c.singles.is_empty() {
+            None
+        } else {
+            match self.compose_scratch(uint, single_extent, 1) {
+                Ok(made) => Some((made, grid)),
+                Err(why) => {
+                    if let Some(p) = patch {
+                        self.depth_bindings.depth_moves.retire_uint(p);
+                    }
+                    return Err(why);
+                }
+            }
+        };
+        Ok(Scratches { patch, single })
+    }
+
+    /// One scratch image of `format`, `extent` and `layers`, for copies, and its array view (the owner of a `UintScratch` frees the view with the image).
+    fn compose_scratch(&mut self, format: vk::Format, extent: (u32, u32), layers: u32) -> Result<depth_restore::UintScratch, &'static str> {
+        let extent = vk::Extent3D { width: extent.0, height: extent.1, depth: 1 };
+        let spec = createinfo::CreateSpec {
+            flags: vk::ImageCreateFlags::empty(), image_type: vk::ImageType::TYPE_2D, format, extent, mip_levels: 1, array_layers: layers, samples: vk::SampleCountFlags::TYPE_1,
+            tiling: vk::ImageTiling::OPTIMAL, usage: usage(), initial_layout: vk::ImageLayout::UNDEFINED, cube_ok: false,
+        };
+        let (image, _) = self.make_image(&spec, None, &None)?;
+        let c = ctx();
+        let bytes = self.active.placer.placed_of(&[image])[0].map_or(0, |p| p.size);
+        let vi = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D_ARRAY).format(format)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: layers });
+        match unsafe { c.device.create_image_view(&vi, None) }.map_err(crate::gpu::native_frame::hostlife::vk_lost("vkCreateImageView")) {
+            Ok(view) => Ok(depth_restore::UintScratch::of(image, bytes, view, extent)),
+            Err(_) => {
+                unsafe { bindless::destroy_owned_image(&c.device, image) };
+                self.active.placer.release_on(c, image);
+                Err(name::IMAGE_CREATE)
+            }
+        }
+    }
+
+    /// Records the compose over the plain image of the texture at `base` and retires the scratch images (the frame's scratch). Cost: module text.
+    pub(in crate::gpu::native_frame::images) fn dcc_compose_record(&mut self, io: &mut Io<'_>, base: u64, c: &Compose, scratches: Scratches) -> Result<(), &'static str> {
+        let result = self.dcc_compose_calls(io, base, c, &scratches);
+        for s in [scratches.patch, scratches.single.map(|(s, _)| s)].into_iter().flatten() {
+            self.depth_bindings.depth_moves.retire_uint(s);
+        }
+        result
+    }
+
+    /// Retires scratch images that were prepared and not used (the texture was not made).
+    pub(in crate::gpu::native_frame::images) fn dcc_compose_abandon(&mut self, scratches: Scratches) {
+        for s in [scratches.patch, scratches.single.map(|(s, _)| s)].into_iter().flatten() {
+            self.depth_bindings.depth_moves.retire_uint(s);
+        }
+    }
+
+    fn dcc_compose_calls(&mut self, io: &mut Io<'_>, base: u64, c: &Compose, scratches: &Scratches) -> Result<(), &'static str> {
+        let device = self.device();
+        let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
+        let (image, aspect) = (e.image, e.aspect);
+        let sub = |(level, layer): (u32, u32)| vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level).base_array_layer(layer).layer_count(1);
+        let off = |(x, y): (u32, u32)| vk::Offset3D { x: x as i32, y: y as i32, z: 0 };
+        let copy = |r: &Region| vk::ImageCopy::default().src_subresource(sub(r.src)).src_offset(off(r.src_offset)).dst_subresource(sub(r.dst)).dst_offset(off(r.dst_offset))
+            .extent(vk::Extent3D { width: r.extent.0, height: r.extent.1, depth: 1 });
+        let ready = |cmd: vk::CommandBuffer, rec: &dyn Recorder| -> Result<(), &'static str> {
+            match rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+                Some(why) => Err(why),
+                None => Ok(()),
+            }
+        };
+        if let Some(patch) = &scratches.patch {
+            // The colours: one layer of the patch each, cleared by the device (it converts the value to the format).
+            io.rec.image_use(patch.image, vk::ImageAspectFlags::COLOR, Use::TransferDst);
+            let cmd = io.rec.cmd();
+            ready(cmd, io.rec)?;
+            for (i, (value, _)) in c.clears.iter().enumerate() {
+                let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: i as u32, layer_count: 1 };
+                unsafe { device.device.cmd_clear_color_image(cmd, patch.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, value, &[range]) };
+            }
+            io.rec.image_use(patch.image, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
+            io.rec.image_use(image, aspect, Use::TransferDst);
+            let cmd = io.rec.cmd();
+            ready(cmd, io.rec)?;
+            let regions: Vec<vk::ImageCopy> = clear_regions(c).iter().map(&copy).collect();
+            unsafe { device.device.cmd_copy_image(cmd, patch.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
+        }
+        if let Some((scratch, grid)) = &scratches.single {
+            for step in single_steps(c.tile.0, c.tile.1) {
+                let regions: Vec<vk::ImageCopy> = step_regions(&step, &c.singles, *grid, c.tile).iter().map(&copy).collect();
+                let (src, dst) = if step.to_scratch { (image, scratch.image) } else { (scratch.image, image) };
+                io.rec.image_use(src, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
+                io.rec.image_use(dst, vk::ImageAspectFlags::COLOR, Use::TransferDst);
+                let cmd = io.rec.cmd();
+                ready(cmd, io.rec)?;
+                unsafe { device.device.cmd_copy_image(cmd, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
+            }
+        }
+        Ok(())
+    }
+}

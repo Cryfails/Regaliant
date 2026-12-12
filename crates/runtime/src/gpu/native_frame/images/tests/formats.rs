@@ -26,6 +26,12 @@ fn cb_format(layout: u32, kind: u32, swap: u32) -> Option<vk::Format> {
     format_table::color_target(layout, kind, swap).ok()
 }
 
+/// The format the register decode gives a (FORMAT, NUMBER_TYPE, COMP_SWAP) with no ENDIAN: the table's, or where no Vulkan format has the bytes
+/// the unsigned format of the element's size with the CB's packing (covcb2t2r2b, `format_table::color_plan_endian`).
+fn bind_format(layout: u32, kind: u32, swap: u32) -> Option<vk::Format> {
+    format_table::color_plan_endian(layout, kind, swap, 0).map(|p| p.format).ok()
+}
+
 const MESA_GFX10_FORMAT: [(u16, &str); 160] = [
     (0, "INVALID"), (1, "8_UNORM"), (2, "8_SNORM"), (3, "8_USCALED"), (4, "8_SSCALED"),
     (5, "8_UINT"), (6, "8_SINT"), (7, "16_UNORM"), (8, "16_SNORM"), (9, "16_USCALED"),
@@ -429,7 +435,7 @@ fn comp_swap_1_is_bgra_only_on_the_three_formats_and_other_swaps_are_refused() {
             for swap in 0..4u32 {
                 set(&mut r, info, (fmt << 2) | (ntype << 8) | (swap << 11));
                 let got = color_target_spec(&r, slot).map(|t| t.format);
-                let table = cb_format(fmt, ntype, swap);
+                let table = bind_format(fmt, ntype, swap);
                 let want = if fmt == 0 {
                     Err(name::TARGET_UNBOUND)
                 } else {
@@ -652,7 +658,7 @@ fn covcb_color_triple_every_value() {
         for ntype in 0..8u32 {
             for swap in 0..4u32 {
                 set(&mut r, 0x28C70, (fmt << 2) | (ntype << 8) | (swap << 11));
-                let want = if fmt == 0 { Err(name::TARGET_UNBOUND) } else { cb_format(fmt, ntype, swap).ok_or(name::TARGET_FORMAT) };
+                let want = if fmt == 0 { Err(name::TARGET_UNBOUND) } else { bind_format(fmt, ntype, swap).ok_or(name::TARGET_FORMAT) };
                 assert_eq!(color_target_spec(&r, 0).map(|t| t.format), want, "FORMAT {fmt} NUMBER_TYPE {ntype} COMP_SWAP {swap}");
             }
         }
@@ -678,9 +684,11 @@ fn covcb_a_colour_target_needs_the_formats_attachment_feature() {
             let usage = crate::gpu::native_frame::images::createinfo::usage_by_features(features, format, false);
             assert_eq!(usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT), offered, "{format:?} {features:?}");
             assert_eq!(create::color_target_usage_offered(Made::Color, false, usage), offered, "{format:?} {features:?}");
-            // A texture is made with or without the bit; a volume never has it and is no colour target.
+            // A texture is made with or without the bit. A volume made as a colour target is asked for it like any colour target since covcb2t2r2a
+            // (19ccee6f6: a volume colour target is a TYPE_3D image rendered through 2D array views, `Request::target`): the volume flag changes nothing.
             assert!(create::color_target_usage_offered(Made::Texture, false, usage));
-            assert!(create::color_target_usage_offered(Made::Color, true, usage));
+            assert!(create::color_target_usage_offered(Made::Texture, true, usage));
+            assert_eq!(create::color_target_usage_offered(Made::Color, true, usage), offered, "{format:?} {features:?} volume");
         }
     }
     // A depth image is made for DEPTH_STENCIL_ATTACHMENT, not this usage.

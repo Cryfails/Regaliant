@@ -484,7 +484,7 @@ pub(super) fn pixel_partitions(
                 earlier_unproved = true;
                 // The reserved mask is read before OFFSET/FLAT_SHADE.
                 // Their complement is one valid control, with wrap clear.
-                for (word, class) in [(f.cntl_mask, "reserved_control_bits"), (0x520, "unsupported_offset_flat_pair"), (0, "accepted_control")] {
+                for (word, class) in [(RESERVED_CONTROL_PROBE, "reserved_control_bits"), (0x520, "unsupported_offset_flat_pair"), (0, "accepted_control")] {
                     prefix.representative(addr, word, Guard::Control(slot), class, &mut visit);
                 }
                 set_unknown(regs, &mut prefix.trial, addr, 0);

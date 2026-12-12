@@ -243,17 +243,19 @@ fn one(samples: u32, bytes: u32) -> bool {
     // The gather needs only the multisampled storage feature the store and load kernels above ran on: it is available wherever they are.
     assert!(msaaimg::gather_available(), "the sample gather pipeline is not made on a device that ran the store and load kernels");
     let reversed: u32 = (0..samples).map(|i| (samples - 1 - i) << (4 * i)).sum();
-    let cases = [(0u32, reversed, (5u32, 3u32, 20u32, 10u32)), (1, 0, (0, 0, W, H))];
-    let gather_jobs: Vec<msaaimg::GatherJob> = cases.iter().map(|&(layer, map, (x, y, w, h))| msaaimg::GatherJob { x, y, width: w, height: h, layer, frags: samples, map }).collect();
+    // Layer 1's case is one lane of the 2 by 2 quads of FMASK byte elements (covcb2m4): every second pixel of every second row (`step` 2), 15 by 8 of them from (1, 1).
+    let cases = [(0u32, reversed, (5u32, 3u32, 20u32, 10u32), 1u32), (1, 0, (1, 1, 15, 8), 2)];
+    let gather_jobs: Vec<msaaimg::GatherJob> = cases.iter().map(|&(layer, map, (x, y, w, h), step)| msaaimg::GatherJob { x, y, width: w, height: h, layer, frags: samples, map, step }).collect();
     let output3 = Buf::new(region * LAYERS as usize, SENTINEL);
     run(&img, false, |cb| {
         msaaimg::record_gather(cb, img.view, &gather_jobs).expect("gather");
         msaaimg::record(cb, &jobs(&img, samples, elem_log2, &[0, 1], |l| output3.addr + l as u64 * region as u64), true).expect("load");
     });
     let old = want.clone();
-    for &(layer, map, (rx, ry, rw, rh)) in &cases {
-        for y in ry..ry + rh {
-            for x in rx..rx + rw {
+    for &(layer, map, (rx, ry, rw, rh), step) in &cases {
+        for j in 0..rh {
+            for i in 0..rw {
+                let (x, y) = (rx + i * step, ry + j * step);
                 for s in 0..samples {
                     let from = (map >> (4 * s)) & 0xF;
                     let at = (y * W + x) as usize * bytes as usize;

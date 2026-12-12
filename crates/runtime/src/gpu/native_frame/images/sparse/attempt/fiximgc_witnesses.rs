@@ -456,6 +456,6 @@ pub(crate) fn sparse_device_batch() -> WitnessBatch {
         assert!(!props.is_empty());
         assert_eq!(props, state.probe().entries(&ask).unwrap());
     }
-    unsafe { c.device.destroy_image(image, None) };
+    unsafe { crate::gpu::native_frame::bindless::destroy_owned_image(&c.device, image) };
     batch
 }

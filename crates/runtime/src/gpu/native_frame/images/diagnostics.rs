@@ -31,7 +31,7 @@ pub(super) struct FrameCensus {
     pub(super) rl_uses: [std::cell::Cell<u64>; 2],
     /// The frame's census counts of the T# bits read and ignored (`tsharp::inert_notes`, covdesc2t; `census_names`): one count per use per row. Kept only when the
     /// census tool asked.
-    pub(super) t_inert: [std::cell::Cell<u64>; 12],
+    pub(super) t_inert: [std::cell::Cell<u64>; 13],
     /// The commands (their `set_command` sequence numbers) of this frame with at least one RESOURCE_LEVEL 0 T# use, for the census text only.
     pub(super) rl_cmds: std::cell::RefCell<BTreeSet<u64>>,
     /// The shader objects (by handle) the frame's draws and dispatches ran whose f32 denormals the device decides (`ImageStore::note_float_module`):
@@ -55,7 +55,7 @@ pub(super) struct FrameCensus {
     pub(super) bc_pitch_texels: std::cell::RefCell<BTreeSet<u64>>,
     /// The frame's census counts of the compute launch rows (`name::LAUNCH_ROWS`; `ImageStore::note_compute_launch`). Kept only when the census
     /// tool asked.
-    pub(super) launch_counts: [u64; 10],
+    pub(super) launch_counts: [u64; 11],
     /// The frame's census counts of the pixel order (`targets::ps_rows`, `ImageStore::note_ps_order`). Kept only when the census tool asked.
     pub(super) ps_order_rows: [u64; targets::ps_rows::COUNT],
 }
@@ -76,7 +76,7 @@ impl FrameCensus {
         self.arena_runs = 0;
         self.bc_pitch_texels.get_mut().clear();
         *predraw = 0;
-        self.launch_counts = [0; 10];
+        self.launch_counts = [0; 11];
         self.ps_order_rows = [0; targets::ps_rows::COUNT];
     }
 }

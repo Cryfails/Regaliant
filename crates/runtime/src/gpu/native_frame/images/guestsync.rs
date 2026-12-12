@@ -301,12 +301,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         out
     }
 
+    /// The stencil plane of the depth image whose stencil layers are being served (`Refill::sync_for` set by `alias/stencil.rs`, ALIAS-09b) when
+    /// `r` lies inside it. The sync there moves the bytes other surfaces' writes left over the plane to the arena; the plane is the served
+    /// image's own, which the fill that follows writes, so it is not an unserved auxiliary range or an uncovered image of that sync.
+    fn own_stencil_of(&self, r: GuestRange) -> Option<GuestRange> {
+        let s = self.own_stencil_plane(self.refills.refill.sync_for?)?;
+        (r.base >= s.base && r.base.saturating_add(r.len) <= s.base.saturating_add(s.len)).then_some(s)
+    }
+
     fn auxiliary_meeting(&self, r: GuestRange) -> Option<(u64, &'static str)> {
         let h = self.index();
         let first = h.aux_reach.partition_point(|&end| end <= r.base);
         let stop = r.base.saturating_add(r.len);
+        let own = self.own_stencil_of(r);
+        let exempt = self.refills.refill.aux_exempt;
         h.aux[first..].iter().take_while(|&&(a, _, _, _)| a < stop).find_map(|&(a, b, meta, owner)| {
             if b <= r.base {
+                return None;
+            }
+            // The stencil plane being given the bytes of the layers that cover it (`images/alias/stencil.rs`, `images/alias/stencil_msaa.rs`) is not a refusal of that write back.
+            if !meta && (own.is_some_and(|s| a == s.base && b == s.base.saturating_add(s.len)) || exempt == Some((a, b))) {
                 return None;
             }
             // A stencil plane no command ever wrote is the arena's (`heldstencil.rs`): a reader of its memory is given the arena's bytes.
@@ -448,9 +462,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn uncovered_hole(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
         let end = r.base.saturating_add(r.len);
         let mut from = r.base;
+        let own = self.own_stencil_of(r);
         while let Some(b) = arena.gpu_image_from(from) {
             if b >= end {
                 return None;
+            }
+            if let Some(s) = own.filter(|s| b >= s.base && b < s.base.saturating_add(s.len)) {
+                from = s.base.saturating_add(s.len);
+                continue;
             }
             if self.over(b, b + 1).is_empty() {
                 return Some(self.uncovered_name(arena, b));
@@ -746,7 +765,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // A repacked 10_10_10_2 image holds its texels rotated right by two bits (`vkformat::repack_texel`): `vkCmdCopyImageToBuffer`
             // gives them as the image holds them and the tile kernel puts them back in the guest's order (the words of `device_words` carry
             // `DETILE_NATIVE_ROTATE`, the rotate left of `unpack_texel`, which `tile_mip` applies on the CPU), so the guest bytes are the
-            // guest's own, never the rotated ones. (A repacked layout has no multisampled form: `NativeLayout::for_game_msaa`.)
+            // guest's own, never the rotated ones. (A multisampled repacked layout carries the same rotate bit in the words of `MsaaLayout::plane_words`.)
             let plane = guest_plane(e).map_or(vk::ImageAspectFlags::COLOR, |p| p.0);
             let mut merged = 0u64;
             let mut layers = Vec::new();
@@ -1047,6 +1066,7 @@ mod tests {
             samples: 1,
             msaa_storage: false,
             msaa_attach: false,
+            feedback: Feedback::No,
             locations: false,
         }
     }
@@ -1408,10 +1428,10 @@ mod tests {
             s.note_compute_launch(r);
         }
         s.note_compute_launch("some_other_row");
-        assert_eq!(name::LAUNCH_ROWS.map(|n| row(&s, n)), [Some(3), Some(1), Some(1), Some(1), Some(2), Some(0), Some(0), Some(0), Some(0), Some(0)]);
+        assert_eq!(name::LAUNCH_ROWS.map(|n| row(&s, n)), [Some(3), Some(1), Some(1), Some(1), Some(2), Some(0), Some(0), Some(0), Some(0), Some(0), Some(0)]);
         assert_eq!((name::DISPATCH_ORDERED_APPEND_NOOP, name::DISPATCH_TUNNEL_NOOP), ("dispatch_ordered_append_noop", "dispatch_tunnel_noop"));
         assert_eq!((name::DISPATCH_ORDER_ANY_VALID, name::COMPUTE_SHADER_EN_CLEAR_NOOP, name::DISPATCH_START_PAST_END), ("dispatch_order_any_valid", "compute_shader_en_clear_noop", "dispatch_start_past_end"));
-        s.frame_census.launch_counts = [0; 10]; // (`begin_frame` does this with the other counts)
+        s.frame_census.launch_counts = [0; 11]; // (`begin_frame` does this with the other counts)
         assert_eq!(row(&s, name::DISPATCH_ORDER_ANY_VALID), Some(0));
         done(s);
     }

@@ -962,8 +962,8 @@ impl Drop for ImageBinding {
     fn drop(&mut self) {
         if hostlife::free_allowed() {
             unsafe {
-                self.device.destroy_image_view(self.view, None);
-                self.device.destroy_image(self.image, None);
+                crate::gpu::native_frame::bindless::destroy_view(&self.device, self.view);
+                crate::gpu::native_frame::bindless::destroy_owned_image(&self.device, self.image);
                 self.device.free_memory(self.memory, None);
             }
         }

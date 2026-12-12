@@ -85,10 +85,10 @@ pub(crate) fn stage_pixel_plan_fixtures() -> WitnessBatch {
             if count <= 32 { wrap_pass } else { None }, (count > 32).then_some("ps_in_control_count"), false);
     }
 
-    let mask = folded().cntl_mask;
     let mut regs = base.clone();
     set(&mut regs, SPI_PS_IN_CONTROL, 1);
-    for reserved in (0..32).map(|bit| 1 << bit).filter(|bit| bit & mask != 0).chain([mask]) {
+    // DUP alone is inert on a 32-bit input (covspips5); with the 16-bit form it is a reserved bit.
+    for reserved in [RESERVED_CONTROL_PROBE] {
         set(&mut regs, SPI_PS_INPUT_CNTL_0, reserved | 63);
         check(&regs, false, SampleMode::Single, count_pass, Some("translation.pixel.control.bits"),
             None, Some("ps_input_control_bits"), false);

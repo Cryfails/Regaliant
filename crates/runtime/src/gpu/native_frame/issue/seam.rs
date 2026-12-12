@@ -402,6 +402,12 @@ pub trait Arena {
     fn gpu_written(&self, _r: GuestRange) -> bool {
         false
     }
+    /// Whether recorded device work wrote any byte of the range at any time, finished or not (ALIAS-07c): the CPU view of such a range is the
+    /// device's bytes once the work is done (Vulkan "Host Access"), so a CPU read of it must not decide what a draw covers. The default is
+    /// `gpu_written` (the strict replay's arena scopes its writes to the frame, which is all the replay holds).
+    fn device_wrote(&self, r: GuestRange) -> bool {
+        self.gpu_written(r)
+    }
     /// Whether every byte of `r` was written through a buffer by recorded device work with a stamp (`arena::write_stamp`) above
     /// `stamp`, a write of unknown extent never counting: the buffer write is then newer than a write recorded at `stamp`. The
     /// default says no (an arena that keeps no stamps).
@@ -519,6 +525,26 @@ impl ImageUse {
         }
     }
 
+    /// The depth and stencil attachment's use of an instance that also samples other cells of the image (`DepthForm::General`): GENERAL.
+    pub fn depth_general(image: vk::Image, aspect: vk::ImageAspectFlags) -> Self {
+        Self { image, aspect, usage: Use::Depth { write: true }, intent: super::barrier::ImageIntent::DepthGeneral }
+    }
+
+    /// The depth and stencil attachment's use of an instance whose draws read a plane on the cell they render into, on a device without
+    /// `unifiedImageLayouts` (`DepthForm::LoopOptimal`): ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT.
+    pub fn depth_loop_optimal(image: vk::Image, aspect: vk::ImageAspectFlags) -> Self {
+        Self { image, aspect, usage: Use::Depth { write: true }, intent: super::barrier::ImageIntent::DepthLoopOptimal }
+    }
+
+    /// This colour attachment use with its image held in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (`ImageIntent::ColorLoopOptimal`); any other use is
+    /// unchanged. Applied after [`ImageUse::shared`].
+    pub fn loop_optimal(mut self) -> Self {
+        if let super::barrier::ImageIntent::ColorAttachment { level, first, count, .. } | super::barrier::ImageIntent::ColorLoopOptimal { level, first, count } = self.intent {
+            self.intent = super::barrier::ImageIntent::ColorLoopOptimal { level, first, count };
+        }
+        self
+    }
+
     /// This use with its image held in GENERAL: a colour attachment of an image the draw also samples or stores to on other cells (levels or
     /// layers). Any other use is unchanged.
     pub fn shared(mut self) -> Self {
@@ -596,6 +622,15 @@ pub trait Recorder {
     }
     /// Replay records on the main graphics/compute family. Live uses the recording slot's family.
     fn graphics_queue(&self) -> bool { true }
+    /// Whether a copy of `aspect` into an image can be recorded now. Replay and every graphics queue: yes (`graphics_queue`). A live compute queue:
+    /// yes for a colour aspect; for DEPTH or STENCIL (VUID-vkCmdCopyBufferToImage-commandBuffer-07739: the pool's family needs GRAPHICS) only inside a
+    /// map-work scope (`side_scope_begin`) on a device that offers graphics side batches (`submit::side`): the call opens one, and every command up
+    /// to `side_scope_end` is recorded into it, ordered between the queue's batches by timeline semaphores.
+    fn graphics_for(&mut self, _aspect: vk::ImageAspectFlags) -> bool { self.graphics_queue() }
+    /// A map-work scope begins (`apply_map_work`, the fill of a new image): depth or stencil copies may use a graphics side batch until it ends.
+    fn side_scope_begin(&mut self) {}
+    /// The outermost map-work scope ends: an open graphics side batch is closed and queued. Err: it could not be (named).
+    fn side_scope_end(&mut self) -> Result<(), &'static str> { Ok(()) }
     /// Take the command buffer at an out-of-rendering boundary and invalidate
     /// any graphics state cached by the next caller of `recording`.
     fn graphics_utility_cmd(&mut self) -> vk::CommandBuffer { self.cmd() }
@@ -701,6 +736,12 @@ pub struct Unrun {
     pub run_all: bool,
     /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
     pub unknown_cmds: Vec<u64>,
+    /// fixlive5b: where the commands that raised an unknown writer with a bounded reach could have written (`Unrun::raise_with`): the guest span of the
+    /// buffer or pointer they store through, as far as the game's own GPU-visible mapping runs (`ptrext::pointer_extent`, G391). Only a live call's delta reads it.
+    pub reach: super::arena::RangeSet,
+    /// How many of `unknown` had no bounded reach (every `raise` that is not `raise_with(.., true)`): while it is zero, a live engine knows where the unknown
+    /// writers could have written.
+    pub unbounded: u64,
     /// Commands that ran and wrote guest memory the CPU cannot bound (a store through a descriptor a shader of the frame wrote,
     /// `Unrun::device_ranged`): the device holds what they wrote, the CPU view does not. Their reach is the whole arena (the
     /// arena records no protection of a mapping), so a word the CPU reads after one is followed on the device
@@ -813,12 +854,26 @@ impl Unrun {
 
     /// A skipped command whose written ranges cannot be known: any later read may see what it wrote.
     pub fn raise(&mut self, why: &'static str) {
+        self.raise_with(why, false);
+    }
+
+    /// [`Unrun::raise`] with whether the command's reach was bounded (its spans were added by `note_reach`): the same counters and causes, so a replay's
+    /// results are those of `raise`; only `unbounded` differs.
+    pub fn raise_with(&mut self, why: &'static str, bounded: bool) {
+        if !bounded {
+            self.unbounded += 1;
+        }
         self.unknown += 1;
         self.first.get_or_insert(why);
         *self.why.entry(why).or_insert(0) += 1;
         if self.unknown_cmds.len() < Self::MAX_UNKNOWN_LOG && !self.unknown_cmds.contains(&self.cmd) {
             self.unknown_cmds.push(self.cmd);
         }
+    }
+
+    /// The span `[lo, hi)` an unknown writer of a bounded reach could have written.
+    pub fn note_reach(&mut self, lo: u64, hi: u64) {
+        self.reach.add(lo, hi);
     }
 
     /// A command that ran wrote memory the CPU cannot bound. A later texture built from memory is refused (`covers_memory`); the
@@ -1090,6 +1145,61 @@ impl BookRef<'_> {
     }
 }
 
+/// The cause of the one unknown a command raises ("one command, one unknown: the first thing about it that cannot be bounded") and whether every thing about
+/// the command that could not be bounded has a bounded reach (`bounded`, which also put the span on the book at once). A cause with no known base, or whose
+/// extent no rule gives, is `get_or_insert`: the command's reach is unbounded.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Unknowns {
+    first: Option<&'static str>,
+    unbounded: bool,
+}
+
+impl Unknowns {
+    /// A cause with no bound on where it wrote.
+    pub fn get_or_insert(&mut self, why: &'static str) {
+        self.unbounded = true;
+        self.first.get_or_insert(why);
+    }
+
+    /// As `*unknown = Some(why)`: the cause is this one, unbounded.
+    pub fn set(&mut self, why: &'static str) {
+        self.unbounded = true;
+        self.first = Some(why);
+    }
+
+    /// A cause whose writes lie in `[base, base + extent)` (`extent`: the game's mapping run that holds the base, `ptrext::pointer_extent`, asked only by a live
+    /// call; a refused extent, or a replay, leaves the cause unbounded). The span goes on the book now.
+    pub fn bounded(&mut self, book: &mut UnrunBook<'_>, why: &'static str, base: u64, extent: impl FnOnce() -> Result<u64, &'static str>) {
+        if !book.is_live() {
+            return self.get_or_insert(why);
+        }
+        match extent() {
+            Ok(len) if len > 0 => {
+                book.note_reach(base, base.saturating_add(len));
+                self.first.get_or_insert(why);
+            }
+            _ => self.get_or_insert(why),
+        }
+    }
+
+    /// The first cause.
+    pub fn cause(&self) -> Option<&'static str> {
+        self.first
+    }
+
+    /// Whether the cause (if any) has a bounded reach.
+    pub fn is_bounded(&self) -> bool {
+        self.first.is_some() && !self.unbounded
+    }
+
+    /// Raises the one unknown on the book.
+    pub fn raise_on(self, book: &mut UnrunBook<'_>) {
+        if let Some(why) = self.first {
+            book.raise_with(why, !self.unbounded);
+        }
+    }
+}
+
 impl<'a> UnrunBook<'a> {
     /// The replay's book.
     pub fn replay(book: &'a mut Unrun) -> UnrunBook<'a> {
@@ -1159,6 +1269,25 @@ impl<'a> UnrunBook<'a> {
         if let Some(u) = self.local_mut() {
             u.raise(why);
         }
+    }
+
+    /// See [`Unrun::raise_with`]; nothing without a book.
+    pub fn raise_with(&mut self, why: &'static str, bounded: bool) {
+        if let Some(u) = self.local_mut() {
+            u.raise_with(why, bounded);
+        }
+    }
+
+    /// See [`Unrun::note_reach`]; nothing without a book.
+    pub fn note_reach(&mut self, lo: u64, hi: u64) {
+        if let Some(u) = self.local_mut() {
+            u.note_reach(lo, hi);
+        }
+    }
+
+    /// Whether this is a live call's book (a live engine decides what an unknown writer could have written; a replay's results are not touched by it).
+    pub fn is_live(&self) -> bool {
+        matches!(self.0, Kind::Live(..))
     }
 
     /// See [`Unrun::device_ranged`]; nothing without a book (a live engine runs every command and reads no CPU view of memory).
@@ -1754,6 +1883,14 @@ impl Span {
     }
 }
 
+/// The answer of [`ImageStore::want_feedback`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackAsk {
+    Ready,
+    Remake,
+    Unavailable,
+}
+
 pub trait ImageStore {
     fn publish_image_write(&self, _: &mut super::allwhy::writer_log::RecordedWrites<'_>, _: Surface, _: super::super::images::ImageWrite) {}
 
@@ -1762,11 +1899,11 @@ pub trait ImageStore {
     ) {}
     /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
-    /// The words a store of a 3D UAV T# of a level above 0 is made by (the plain storage view of that level of the volume the store holds, `ImageStore::texture_used` takes them
-    /// by itself), for the reader of the T#'s memory (`texture_bytes`). None for every other T#, and for a store that holds no such volume.
-    fn uav_level_words(&self, tsharp: &[u32; 8], write: bool) -> Option<[u32; 8]> {
+    /// The words the memory of a 3D UAV T# of a level above 0 is read by (the volume the store holds, whole: `images::texture_span`, one rule for a draw and a dispatch), None for every
+    /// other T#, the named `texture_3d_uav_depth_unknown` for a store that holds no such volume (covdesc2t4, covdesc2t5).
+    fn uav_span_words(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
         let _ = (tsharp, write);
-        None
+        Ok(None)
     }
     /// A texture for a program that proved which image operations use it (`images/envelope.rs`: a T# with the resource
     /// level bit clear is accepted only inside the checked envelope, and the operation is part of it). The default
@@ -1807,6 +1944,15 @@ pub trait ImageStore {
     fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         let _ = (io, tsharp, uses);
         Err("image_unresolved")
+    }
+    /// A draw reads, as a texture, the (level, layer) cell of the colour image `base` that it also renders into, on a device that offers the
+    /// attachment feedback loop (`Capabilities::attachment_feedback_loop`). A usage bit cannot be added to a live image: the answer says whether
+    /// the image has `ATTACHMENT_FEEDBACK_LOOP` ([`FeedbackAsk::Ready`]), whether the store has now marked it to be made again with the bit by the
+    /// next bind of its target ([`FeedbackAsk::Remake`], once in the image's life), or whether it cannot have it ([`FeedbackAsk::Unavailable`]: the
+    /// default, a volume, a multisampled image, a depth plane, or a shape the device does not list the usage for). Cost: one map lookup, only for such a draw.
+    fn want_feedback(&mut self, base: u64) -> FeedbackAsk {
+        let _ = base;
+        FeedbackAsk::Unavailable
     }
     /// Colour target `slot` (0 to 7) from the CB registers.
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str>;
@@ -1905,6 +2051,13 @@ pub trait ImageStore {
     fn depth_compare_format(&mut self, _format: vk::Format) -> bool {
         false
     }
+    /// A sampled view of one plane (`aspect`: DEPTH or STENCIL) of the depth image held at `base`, the first level, `layers` (first, count) as a 2D view
+    /// (or a 2D array view when `arrayed`): what a depth or stencil copy draw's pixel stage fetches (`DB_RENDER_CONTROL.DEPTH_COPY`, `STENCIL_COPY`, covdbs4).
+    /// The image is the draw's own depth attachment, held read-only for that plane while the draw runs (`DepthForm`); the view is made once and cached with the
+    /// image's other views. A store with no images refuses by name.
+    fn depth_plane_view(&mut self, _base: u64, _aspect: vk::ImageAspectFlags, _layers: (u32, u32), _arrayed: bool) -> Result<Surface, &'static str> {
+        Err(super::super::targets::refusal::DB_COPY_PLANE_UNREADABLE)
+    }
     /// The surface at `base` if a command of this frame wrote it (the final copy reads the display buffer here).
     /// Only work that was actually recorded counts (see [`ImageStore::mark_written`]).
     fn written(&self, base: u64) -> Option<Surface>;
@@ -1965,6 +2118,12 @@ pub trait ImageStore {
     }
     /// A command with no bounded write set can invalidate any pending fill.
     fn memory_write_unknown(&mut self) {}
+    /// fixlive5b: as `memory_write_unknown`, for commands that could have written only the spans `reach` holds (every unknown cause of the call had a bounded
+    /// reach, `Unrun::unbounded` is 0). A store that keeps no record of where may write takes it as an unbounded one.
+    fn memory_write_unknown_reach(&mut self, reach: &super::arena::RangeSet) {
+        let _ = reach;
+        self.memory_write_unknown();
+    }
     /// A command that was not recorded (a skipped or refused dispatch or draw) would have stored through this T#: when it
     /// has DCC, the metadata fills pending over its metadata no longer describe the image, as for a recorded store
     /// (`images::texture_dcc_write_void`). Nothing by default.
@@ -1981,6 +2140,46 @@ pub trait ImageStore {
     /// A fast-clear eliminate or DCC decompress pass (CB_COLOR_CONTROL.MODE 2 or 6) over a bound colour slot whose register clear (DCC code 0x20)
     /// was applied with CB_COLORn_CLEAR_WORD0/1 other than the registers hold now (`images::register_clear_words_changed`). False by default.
     fn register_clear_words_changed(&self, regs: &Regs) -> bool {
+        let _ = regs;
+        false
+    }
+    /// A recorded draw wrote colour slot `slot`'s target: with DCC on, its compression words are written over the DCC range its registers name
+    /// (`images::color_meta_write_void`), bytes of other surfaces that share them are no longer what those surfaces held (ALIAS-08). Nothing by default.
+    fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
+        let _ = (regs, slot);
+    }
+    /// A colour draw about to be recorded whose pixel program exports a proven constant (`psfillproof.rs`) to slot `slot`: when the registers say the
+    /// colour block stores it without conversion and `cover` is `Some(true)` (every texel of the target is written), the one word every dword of the
+    /// target's bytes then holds is armed for the writes `record_color_stores` reports next (ALIAS-07c, `images/alias/psword.rs`). `cover` None: the
+    /// draw's cover was not proven (counted). Nothing by default.
+    fn arm_color_word(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        let _ = (regs, slot, export, cover);
+    }
+    /// The draw's colour writes are reported: the armed words go. Nothing by default.
+    fn disarm_color_words(&mut self) {}
+    /// The draw being recorded has no cover proof, by the name `coverproof` refused it (`cover_vs_load`, `cover_draw_kind`, ...): counted beside
+    /// `cover_unproven` when an armed pixel constant is refused for it (ALIAS-07c). Nothing by default.
+    fn color_cover_why(&mut self, why: &'static str) {
+        let _ = why;
+    }
+    /// Whether the image at `base`, written by a dispatch, has a depth partner with HTILE words (ALIAS-07c-image: only then is the dispatch's
+    /// constant store proved). False by default.
+    fn image_word_partner(&self, base: u64) -> bool {
+        let _ = base;
+        false
+    }
+    /// A dispatch proved to store `word` in every dword of the image at `base` (`fillproof_image.rs`): armed like a colour draw's constant word
+    /// for the writes reported next, gone with `disarm_color_words`. Nothing by default.
+    fn arm_image_word(&mut self, base: u64, word: u32) {
+        let _ = (base, word);
+    }
+    /// The dispatch's constant image store over HTILE words was not proven, by the name `fillproof_image` refused it: counted. Nothing by default.
+    fn image_fill_refused(&mut self, why: &'static str) {
+        let _ = why;
+    }
+    /// Whether a colour slot the draw writes has a depth partner with HTILE words (ALIAS-07c): only then is the draw asked for its cover proof
+    /// in the live path, the same proof the strict replay makes. False by default (an image store that keeps no partners).
+    fn color_word_partner(&self, regs: &Regs) -> bool {
         let _ = regs;
         false
     }
@@ -2060,6 +2259,27 @@ pub trait ImageStore {
     }
     fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), _aspects: vk::ImageAspectFlags, must: super::super::images::Must) {
         self.mark_written_cover(base, level, level, layers, must);
+    }
+    /// ALIAS-09-tiled: a DB stencil write (or clear, `clear`) of `layers` of the depth image at `base` was reported, with DB_RENDER_CONTROL's
+    /// STENCIL_COMPRESS_DISABLE (bit 5) `compress_disabled`. A stencil plane that has HTILE keeps layers it holds expanded (stencil tiles
+    /// uncompressed) through a write the DB makes with the bit set; any other write, and a clear, leaves them unknown. Nothing by default.
+    fn stencil_db_write(&mut self, base: u64, layers: (u32, u32), compress_disabled: bool) {
+        let _ = (base, layers, compress_disabled);
+    }
+    /// Whether the depth target `regs` binds has a stencil plane with HTILE whose layers this store tracks, and some surface overlaps (ALIAS-09-tiled):
+    /// only then is an in-place decompress draw asked for its cover proof. False by default.
+    fn stencil_decompress_wanted(&self, regs: &Regs) -> bool {
+        let _ = regs;
+        false
+    }
+    /// An in-place decompress draw (DB_RENDER_CONTROL.STENCIL_COMPRESS_DISABLE, no write) proved to cover the first layer of the depth target `regs`
+    /// binds whole: that layer's stencil tiles are uncompressed, so its plane holds the logical stencil (ALIAS-09-tiled). Nothing by default.
+    fn stencil_decompressed(&mut self, regs: &Regs) {
+        let _ = regs;
+    }
+    /// The in-place decompress draw was not proved to cover its target, by the name `coverproof` gave: counted `alias_stencil_expand_cover`. Nothing by default.
+    fn stencil_expand_refused(&mut self, why: &'static str) {
+        let _ = why;
     }
     /// [`ImageStore::mark_written`] for the array layers `layers` (first, count) of the surface's base level: a target's
     /// slice range.
@@ -2543,6 +2763,16 @@ pub struct GraphicsProgram {
     /// corner (`rdna::translate::gs::rect_list_gs`), bound beside the form's own vertex object (made with the geometry stage as its next
     /// stage). None in every stored program.
     pub geometry: Option<vk::ShaderEXT>,
+    /// Set on a copy form (`forms::FormService::lookup_copy`, a depth or stencil copy draw): the pipeline layout and set layout of the plane's set 1, which the draw
+    /// binds beside the program's own set 0. None in every other program.
+    pub copy: Option<CopyBind>,
+}
+
+/// The plane set of a copy form: its extended pipeline layout (the program's set 0 and the plane's set 1, the program's push ranges) and the plane set's layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyBind {
+    pub layout: vk::PipelineLayout,
+    pub set_layout: vk::DescriptorSetLayout,
 }
 
 impl GraphicsProgram {
@@ -2639,6 +2869,13 @@ pub trait ShaderStore: ComputeStore {
     /// The rect form of a program a rect-list draw needs (`forms::build_rect`): its vertex object and a geometry object that completes each
     /// rectangle's fourth corner, made on first use in the background and kept for the session only. A store with no service refuses by name.
     fn rect_form(&self, req: &super::super::forms::RectRequest<'_>) -> super::super::forms::Form {
+        let _ = req;
+        super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE)
+    }
+    /// The copy form of a program a depth or stencil copy draw needs (`forms::build_copy`): the draw's vertex stage (and the rect geometry stage of a
+    /// rect list) made again with the plane-fetch pixel stage, all against the program's set 0 and the plane's set 1; made on first use in the background and
+    /// kept for the session only. A store with no service refuses by name.
+    fn copy_form(&self, req: &super::super::forms::CopyRequest<'_>) -> super::super::forms::Form {
         let _ = req;
         super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE)
     }

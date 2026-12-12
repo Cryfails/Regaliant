@@ -196,9 +196,11 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
     let mut added = Vec::new();
     for index in 0..count {
         // The bits the decode takes without reading (ROTATE_PC_PTR and the second-attribute block) are not part of a record.
-        let reg = ctx(SPI_PS_INPUT_CNTL_0 + index) & !PS_INPUT_CNTL_NO_EFFECT;
+        // DUP of a 32-bit input is inert too (`pixel_input_dup_inert`).
+        let no_effect = PS_INPUT_CNTL_NO_EFFECT | crate::gpu::native_frame::stagedecode::pixel_input_dup_inert(ctx(SPI_PS_INPUT_CNTL_0 + index));
+        let reg = ctx(SPI_PS_INPUT_CNTL_0 + index) & !no_effect;
         match value(SPI_PS_INPUT_CNTL_0 + index) {
-            (Some(registered), None) if registered & !PS_INPUT_CNTL_NO_EFFECT == reg => {}
+            (Some(registered), None) if registered & !no_effect == reg => {}
             (Some(_), _) => return Err("ps_input_control_differs"),
             (None, _) => {
                 if reg & !0x73f != 0 {

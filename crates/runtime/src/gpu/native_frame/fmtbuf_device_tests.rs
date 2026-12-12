@@ -464,15 +464,22 @@ struct Case {
     soff: Option<u32>,
     /// A V# in AMD's swizzled layout: the index stride code (word 3 bits 22:21), ADD_TID and OOB_SELECT (round 9). None: the linear layout.
     swz: Option<(u32, bool, u32)>,
+    /// The V#'s DST_SEL (`IDENTITY` unless a test names another).
+    dst_sel: u16,
 }
 
 impl Case {
     fn new(id: u16, stride: u32, offset: u32, base: u64, records: u32) -> Case {
-        Case { id, stride, offset, base, records, class: NumClass::Any, voff: 0, soff: None, swz: None }
+        Case { id, stride, offset, base, records, class: NumClass::Any, voff: 0, soff: None, swz: None, dst_sel: IDENTITY }
     }
 
     fn swizzled(mut self, is_code: u32, add_tid: bool, oob: u32) -> Case {
         self.swz = Some((is_code, add_tid, oob));
+        self
+    }
+
+    fn with_dst_sel(mut self, dst_sel: u16) -> Case {
+        self.dst_sel = dst_sel;
         self
     }
 
@@ -485,10 +492,10 @@ impl Case {
     fn vsharp(&self) -> Vsharp {
         // OOB_SELECT 0 (index and offset) for a V# with a stride, 3 (raw, the bytes) for a stride of 0; DST_SEL the identity.
         if let Some((is_code, add_tid, oob)) = self.swz {
-            return Vsharp::decode(&[0, self.stride << 16 | 1 << 31, self.records, u32::from(IDENTITY) | u32::from(self.id) << 12 | is_code << 21 | u32::from(add_tid) << 23 | oob << 28]);
+            return Vsharp::decode(&[0, self.stride << 16 | 1 << 31, self.records, u32::from(self.dst_sel) | u32::from(self.id) << 12 | is_code << 21 | u32::from(add_tid) << 23 | oob << 28]);
         }
         let oob = if self.stride == 0 { 3 } else { 0 };
-        Vsharp::decode(&[0, self.stride << 16, self.records, u32::from(IDENTITY) | u32::from(self.id) << 12 | oob << 28])
+        Vsharp::decode(&[0, self.stride << 16, self.records, u32::from(self.dst_sel) | u32::from(self.id) << 12 | oob << 28])
     }
 
     /// The bytes bound for the V#: its extent, or (a swizzled V#) `fmtbuf::swizzled_bytes` with no reach proof (the whole rest of the
@@ -1265,6 +1272,26 @@ fn a_swizzled_formatted_buffer_is_loaded_and_stored_at_the_swizzled_bytes() {
     }
 }
 
+/// The live title's store (`fixlive7`): BUFFER_STORE_FORMAT_XYZW over a 32_32_UINT V# (format 62) whose DST_SEL is 0x02c (X, Y, 0, 0: the
+/// ISA's identity for a two-component format, RDNA 2 ISA 8.1.4), stride 256. The store writes the format's two components and nothing
+/// else, on the linear layout and on AMD's swizzled one (the live V# is one of them), by the raw route (a card with no view).
+#[test]
+fn a_formatted_store_of_the_isa_identity_writes_the_two_components() {
+    let _g = crate::mem::test_state::DEVICE.lock();
+    let Some(c) = device() else { return };
+    let l = Limits::GUARANTEED;
+    let xy00: u16 = 4 | 5 << 3;
+    for case in [
+        Case::new(62, 256, 0, 0, 16).with_dst_sel(xy00),
+        Case::new(62, 256, 0, 0, 16).with_dst_sel(xy00).swizzled(0, false, 0),
+        Case::new(62, 256, 0, 0, 16).with_dst_sel(xy00).swizzled(0, true, 0),
+        Case::new(62, 256, 0, 0, 16).with_dst_sel(xy00).swizzled(0, false, 3),
+        Case::new(62, 256, 8, 0, 16).with_dst_sel(4 | 5 << 3 | 1 << 6 | 1 << 9),
+    ] {
+        check_store(c, case, &l, &no_view, None);
+    }
+}
+
 /// A vertex attribute of a swizzled V#, pulled by device address (`vtxin`: `SWIZZLED_ADDRESSING` is served by the raw route).
 #[test]
 fn a_vertex_attribute_of_a_swizzled_buffer_is_pulled_at_the_swizzled_bytes() {
@@ -1591,4 +1618,60 @@ fn the_marks_of_a_swizzled_store_are_the_same_in_the_counted_loop_as_in_one_body
     }
     eprintln!("swizzled marks device cases: {ran} run in both forms, {bits} bits set in all");
     assert!(ran >= 20 && bits > 0, "too few cases ran: {ran}");
+}
+
+/// covdesc2t5 (COVDESC-0003e, 0003g at device level): a draw of an unbound T# that is stored beside a load binds element 0 of the bindless array, the table's null descriptor (VK_EXT_robustness2
+/// `nullDescriptor`: "Accesses to null descriptors have well-defined behavior"; a load gives zero, a store writes nothing). The vertex stage of one real draw (32 points, rasterizer discard) stores
+/// 7s through the resource and loads it back (RDNA2 ISA 8.1.4: an unbound resource returns 0,0,0,0 and drops writes): every lane's loaded value is 0,0,0,0 in an output buffer the test
+/// filled with 0xAB, and the validation layer reports nothing for the whole draw. (The vertex stage stands for the draw: the descriptor set, the arrays, the push block and the null element are
+/// the pixel stage's.) Run alone with the layer: `VK_ADD_LAYER_PATH=<folder of VkLayer_khronos_validation.json> DS_VK_VALIDATION=1 cargo test -p dsport covdesc2t5_a_draw_reads -- --ignored`.
+/// A machine without the layer, the device or the feature fails (it never passes empty).
+#[test]
+#[ignore = "device test: needs the validation layer (VK_ADD_LAYER_PATH, DS_VK_VALIDATION=1) and a device with robustness2 nullDescriptor; run alone with --ignored"]
+fn covdesc2t5_a_draw_reads_zeros_from_and_writes_nothing_to_a_null_image_descriptor_under_the_validation_layer() {
+    use std::sync::atomic::Ordering;
+    let _g = crate::mem::test_state::DEVICE.lock();
+    if std::env::var_os("DS_VK_VALIDATION").is_none() {
+        // SAFETY: set before the first Vulkan call of this test process (the test is run alone) and before any thread reads it.
+        unsafe { std::env::set_var("DS_VK_VALIDATION", "1") };
+    }
+    gvk::init().expect("a Vulkan device");
+    assert!(gvk::VALIDATION_ON.load(Ordering::Relaxed), "the Khronos validation layer is not loaded: set VK_ADD_LAYER_PATH to the folder of VkLayer_khronos_validation.json");
+    assert!(gvk::null_descriptor(), "this device does not offer robustness2 nullDescriptor: nothing to run");
+    bindless::table().expect("the bindless table");
+    let c = gvk::ctx();
+    let mop = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap_or_else(|| panic!("no op {n}")).0 as u32;
+    let mimg = |name: &str, vdata: u32| [(0x3C << 26) | (mop(rdna::tables::MIMG, name) << 18) | (0xF << 8) | (1 << 3), vdata << 8];
+    let mut words = Vec::new();
+    // v8..v11 = 7 (v_mov_b32 with the inline constant 7), image_store them, image_load v[12:15], store those to the output buffer at the vertex id (v5).
+    for v in 8..12u32 {
+        words.push(0x7E00_0000 | v << 17 | 1 << 9 | (128 + 7));
+    }
+    words.extend(mimg("image_store", 8));
+    words.extend(mimg("image_load", 12));
+    words.extend(mubuf(op("buffer_store_dwordx4"), 5, 12, 8, 0, false, 128));
+    words.push(0xBF81_0000);
+    let code = rdna::decode_program(&words).expect("program decodes");
+    let plan = analysis::analyze(&code, 12, 0);
+    let image = plan.resources.iter().position(|r| r.kind == ResKind::Image).expect("an image resource");
+    let out = plan.resources.iter().position(|r| r.kind == ResKind::Buffer).expect("the output buffer");
+    assert!(plan.resources[image].written && plan.resources[image].read, "a store beside a load of one resource");
+    let resources = plan.resources.iter().map(|r| match r.kind {
+        ResKind::Image => ResSpec::Image { dim: tr::ImageDim::D2, class: NumClass::Float, depth: false },
+        _ => ResSpec::Buffer { format: 0, dst_sel: 0 },
+    }).collect();
+    let spec = Spec { user_sgprs: 12, ..base_spec(true, resources) };
+    let translated = tr::translate(&code, &plan, &spec).expect("the program translates");
+    assert!(translated.warnings.is_empty(), "{:?}", translated.warnings);
+    let prog = Prog { spirv: translated.spirv, plan, fmt: image, plain: out };
+    let plain = Buf::new(32 * 16);
+    plain.write(&[0xAB; 32 * 16]);
+    let data = Buf::new(4096);
+    let before = gvk::VALIDATION_ERRORS.load(Ordering::Relaxed);
+    // The bind row of the image is 0: element 0 of the array, the null descriptor (`bindless_index` of `Bound::Null`).
+    draw_vertices(c, &Run { prog: &prog, data: &data, base: 0, len: 0, plain: &plain, info: [0; 4], bind_word: 0, soff: 0, kind: 0 });
+    assert_eq!(gvk::VALIDATION_ERRORS.load(Ordering::Relaxed), before, "the draw through a null image descriptor: the validation layer reported an error");
+    let got = plain.read();
+    assert!(got.iter().all(|b| *b == 0), "every lane read 0,0,0,0 though 7s were stored through the same resource: {:?}", &got[..16]);
+    assert!(data.read().iter().all(|b| *b == 0), "the draw wrote no other memory");
 }

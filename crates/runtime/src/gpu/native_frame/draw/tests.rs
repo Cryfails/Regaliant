@@ -162,6 +162,10 @@ impl DrawDevice for FakeDev {
         }
         Ok(true)
     }
+    fn resolve_second_phase(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: super::super::resolve::Stamp, at: &At, ring: u64, runs: &super::super::issue::arena::DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        self.log.borrow_mut().push("resolve_second_phase".to_string());
+        self.resolve_loads(cb, jobs, stamp, at, ring, runs, uses)
+    }
     fn reserve(&mut self, dwords: usize, _align: u64) -> Result<BufRef, &'static str> {
         self.log.borrow_mut().push(format!("reserve {dwords}"));
         self.uploads.borrow_mut().push(Vec::new());
@@ -180,6 +184,8 @@ impl DrawDevice for FakeDev {
             DepthForm::ReadOnly => " read_only",
             DepthForm::StencilWritable => " stencil_writable",
             DepthForm::DepthWritable => " depth_writable",
+            DepthForm::General => " general",
+            DepthForm::LoopOptimal => " loop_optimal",
         };
         let layers = if v.layers > 1 { format!(" layers {}", v.layers) } else { String::new() };
         self.log.borrow_mut().push(format!("begin cb{} {}x{} colors[{}] depth {:?}{ro}{layers}", cb.as_raw(), v.area.2 - v.area.0, v.area.3 - v.area.1, colors.join(","), v.depth.map(|d| d.0.as_raw())));
@@ -190,6 +196,10 @@ impl DrawDevice for FakeDev {
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState) {
         let bias = new.depth_bias.map(f32::from_bits);
         self.log.borrow_mut().push(format!("state cb{} old {} colors {} cull {:?} bias {} {:?} polygon {:?}", cb.as_raw(), old.is_some(), new.color_count, new.cull, new.depth_bias_enable, bias, new.polygon_mode));
+        // (The attachment feedback loop's mask, of a device that offers it: what `State::visit` would record when it changes.)
+        if self.caps().attachment_feedback_loop {
+            self.log.borrow_mut().push(format!("feedback_mask cb{} {:?}", cb.as_raw(), new.feedback));
+        }
     }
     fn bind_shaders(&mut self, _cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT) {
         if geometry != vk::ShaderEXT::null() {
@@ -245,6 +255,8 @@ impl DrawDevice for FakeDev {
 struct FakeStages(Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>, Rc<Cell<Instance>>);
 
 thread_local! {
+    /// How many times the lane asked for the stages with their cover proof (`Stages::prepare_depth_cover`).
+    static COVER_PREPARED: Cell<u32> = const { Cell::new(0) };
     /// What `Stages::code_only` answers (None: the trait's default, a refusal).
     static CODE_ONLY: RefCell<Option<Result<Vec<CodeStore>, &'static str>>> = const { RefCell::new(None) };
 }
@@ -253,9 +265,13 @@ impl Stages for FakeStages {
     fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, CodeRefusal> {
         CODE_ONLY.with(|c| c.borrow().clone()).unwrap_or(Err("draw_stages_unprepared")).map_err(CodeRefusal::from)
     }
+    fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
+        COVER_PREPARED.with(|c| c.set(c.get() + 1));
+        self.prepare(regs, mem)
+    }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
-            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX, pixel_off: None }),
+            Ok((vertex, pixel)) => Ok(StagePair { vertex, pixel, instance: self.1.get(), header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX, pixel_off: None, copy: false }),
             Err(e) => Err(e),
         }
     }
@@ -332,6 +348,17 @@ impl Recorder for Rec {
             // (A colour attachment held in GENERAL because the draw also samples the image on other cells; no other use is noted.)
             if matches!(intent, super::super::issue::barrier::ImageIntent::ColorAttachment { general: true, .. }) {
                 self.log.borrow_mut().push(format!("shared image {}", image.as_raw()));
+            }
+            // (A depth attachment held in GENERAL because the draw also samples other levels or layers of the image.)
+            if matches!(intent, super::super::issue::barrier::ImageIntent::DepthGeneral) {
+                self.log.borrow_mut().push(format!("depth general image {}", image.as_raw()));
+            }
+            // (The attachments held in the feedback loop layout of a device without `unifiedImageLayouts`.)
+            if matches!(intent, super::super::issue::barrier::ImageIntent::ColorLoopOptimal { .. }) {
+                self.log.borrow_mut().push(format!("loop image {}", image.as_raw()));
+            }
+            if matches!(intent, super::super::issue::barrier::ImageIntent::DepthLoopOptimal) {
+                self.log.borrow_mut().push(format!("depth loop image {}", image.as_raw()));
             }
         }
     }
@@ -468,6 +495,15 @@ struct Imgs {
     depth_needs_binding: bool,
     /// T# words (0, 2) whose texture has this view handle (a view of its own, not the target view that shares the image).
     views: Vec<((u32, u32), u64)>,
+    /// What `ImageStore::uav_span_words` answers (covdesc2t5): the volume a 3D UAV T# of a level above 0 spans, or the named refusal.
+    uav_span: Option<Result<[u32; 8], &'static str>>,
+    /// What `ImageStore::want_feedback` answers, in order (the last answer repeats; empty: `Unavailable`).
+    feedback: Vec<seam::FeedbackAsk>,
+    feedback_asked: usize,
+    /// ALIAS-07c: what `color_word_partner` answers, the cover each `arm_color_word` was given, and the coverproof names told by `color_cover_why`.
+    word_partner: bool,
+    armed: Vec<Option<bool>>,
+    cover_why: Vec<&'static str>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -493,6 +529,15 @@ fn target_read_surface(word: u32) -> Surface {
 }
 
 impl seam::ImageStore for Imgs {
+    fn color_word_partner(&self, _regs: &Regs) -> bool {
+        self.word_partner
+    }
+    fn arm_color_word(&mut self, _regs: &Regs, _slot: u32, _export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        self.armed.push(cover);
+    }
+    fn color_cover_why(&mut self, why: &'static str) {
+        self.cover_why.push(why);
+    }
     fn survey_sampler_branch(&self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<DrawBranch> {
         self.sampler_caps.and_then(|caps| sampler_spec_check::<true>(words, compare, caps, uses).branch)
     }
@@ -506,10 +551,26 @@ impl seam::ImageStore for Imgs {
     fn note_arena_runs(&mut self, n: u32) {
         self.arena_runs += n;
     }
+    fn want_feedback(&mut self, base: u64) -> seam::FeedbackAsk {
+        self.log.borrow_mut().push(format!("want_feedback {base:#x}"));
+        let answer = self.feedback.get(self.feedback_asked).or(self.feedback.last()).copied().unwrap_or(seam::FeedbackAsk::Unavailable);
+        self.feedback_asked += 1;
+        answer
+    }
     fn guest_cut(&self, _arena: &dyn seam::Arena, base: u64) -> Option<u64> {
         self.cut.filter(|&c| c >= base)
     }
+    fn uav_span_words(&self, _tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
+        match self.uav_span {
+            Some(answer) if write => answer.map(Some),
+            _ => Ok(None),
+        }
+    }
     fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
+        // A NULL stand-in of an unbound resource names no image, as the image store answers it (covdesc2t4): nothing is made, logged or watched.
+        if let Some(null) = crate::gpu::native_frame::images::null_stand_in(t)? {
+            return Ok(null);
+        }
         self.log.borrow_mut().push(format!("texture {:#x}", t[0]));
         if let Some(w) = self.watch.as_mut() {
             w.push(seam::RefillUse::Texture { tsharp: *t, write, uses: seam::ImageUses::default() });
@@ -522,15 +583,16 @@ impl seam::ImageStore for Imgs {
         if let Some(n) = self.fail_texture {
             return Err(n);
         }
-        if self.depth_words.contains(&t[0]) {
-            return Ok(surface((t[0] as u64) << 8, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH));
-        }
-        if self.stencil_words.contains(&t[0]) {
+        let mut s = if self.depth_words.contains(&t[0]) {
+            surface((t[0] as u64) << 8, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH)
+        } else if self.stencil_words.contains(&t[0]) {
             let mut s = surface((t[0] as u64) << 8, vk::Format::D32_SFLOAT_S8_UINT, vk::ImageAspectFlags::STENCIL);
             s.image_aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-            return Ok(s);
-        }
-        let mut s = surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR);
+            s
+        } else {
+            surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR)
+        };
+        // (A view of its own for the T#, where a test made one: a plane of a depth image too.)
         if let Some((_, v)) = self.views.iter().find(|(w, _)| *w == (t[0], t[2])) {
             s.view = vk::ImageView::from_raw(*v);
         }
@@ -592,6 +654,13 @@ impl seam::ImageStore for Imgs {
     }
     fn depth_planned(&self, _: &Regs) -> bool {
         !self.depth_needs_binding
+    }
+    /// The plane view of a copy draw (covdbs4): the depth attachment's own image, the view named by the aspect and layers asked for.
+    fn depth_plane_view(&mut self, base: u64, aspect: vk::ImageAspectFlags, layers: (u32, u32), arrayed: bool) -> Result<Surface, &'static str> {
+        self.log.borrow_mut().push(format!("plane_view {base:#x} {aspect:?} {layers:?} {arrayed}"));
+        let mut s = surface(base, if aspect == vk::ImageAspectFlags::DEPTH { vk::Format::D32_SFLOAT } else { vk::Format::S8_UINT }, aspect);
+        s.view = vk::ImageView::from_raw(0x5000_0000 + aspect.as_raw() as u64);
+        Ok(s)
     }
     fn sampler(&mut self, s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
         Ok(vk::Sampler::from_raw(7000 + s[0] as u64))
@@ -715,6 +784,12 @@ thread_local! {
 }
 
 thread_local! {
+    /// The answer of the test store's `copy_form`, and the (rect, kernel) of every request it was asked.
+    static COPY_ANSWER: RefCell<Option<super::super::forms::Form>> = const { RefCell::new(None) };
+    static ASKED_COPIES: RefCell<Vec<(bool, rdna::kernels::plane_copy::CopyKernel, rdna::translate::PaForm, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
     /// The answer of the test store's `second_form`, and the keys it was asked for.
     static FORM_ANSWER: RefCell<Option<super::super::forms::Form>> = const { RefCell::new(None) };
     static ASKED_FORMS: RefCell<Vec<super::super::forms::FormKey>> = const { RefCell::new(Vec::new()) };
@@ -724,6 +799,10 @@ impl ShaderStore for Store {
     fn rect_form(&self, _req: &super::super::forms::RectRequest<'_>) -> super::super::forms::Form {
         ASKED_RECTS.with(|a| *a.borrow_mut() += 1);
         RECT_ANSWER.with(|a| a.borrow().clone()).unwrap_or(super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE))
+    }
+    fn copy_form(&self, req: &super::super::forms::CopyRequest<'_>) -> super::super::forms::Form {
+        ASKED_COPIES.with(|a| a.borrow_mut().push((req.rect, req.kernel, req.pa, req.provoking_last)));
+        COPY_ANSWER.with(|a| a.borrow().clone()).unwrap_or(super::super::forms::Form::Refused(super::super::forms::refusal::NO_SOURCE))
     }
     fn second_form(&self, req: &super::super::forms::FormRequest<'_>) -> super::super::forms::Form {
         ASKED_FORMS.with(|a| a.borrow_mut().push(req.key));
@@ -761,6 +840,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         form: None,
         generated: Default::default(),
         geometry: None,
+        copy: None,
     })
 }
 
@@ -900,7 +980,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None, writers: Default::default(), writer_calls: Cell::new(0) },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new(), uav_span: None, feedback: Vec::new(), feedback_asked: 0, word_partner: false, armed: Vec::new(), cover_why: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -1147,6 +1227,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_count: 0,
         fmt: Default::default(),
         cover: Default::default(),
+        ps_exports: None,
         writes_memory: Some(false),
         lod_feed: None,
         lod_forms: std::sync::Arc::from([]),
@@ -1694,23 +1775,23 @@ fn a_sampler_held_per_pair_takes_the_perf_mod_of_each_image() {
     let io = build(sec, vec![Some(t(5)), None, Some(t(3)), Some(t(5))]);
     assert!(io.paired(true, 3));
     assert_eq!(io.uses_of(3, false, true).unwrap().perf_mod, None, "no one value for the S# across images of 7, 0, 5 and 3");
-    assert_eq!(keys(&io, 0), vec![(None, Some(7))]);
-    assert_eq!(keys(&io, 1), vec![(None, Some(0))]);
-    assert_eq!(keys(&io, 2), vec![(None, Some(5)), (None, Some(3))], "the null slot takes the first entry's perf_mod");
+    assert_eq!(keys(&io, 0), vec![(None, Some(7), 0)]);
+    assert_eq!(keys(&io, 1), vec![(None, Some(0), 0)]);
+    assert_eq!(keys(&io, 2), vec![(None, Some(5), 0), (None, Some(3), 0)], "the null slot takes the first entry's perf_mod");
     assert_eq!(io.null_perf(3, io.table(2).unwrap()), Some(5));
     // Entries that agree: one object. A table with no entry that has a T#: the null slot has none to take (the decode refuses by name).
-    assert_eq!(keys(&build(sec, vec![Some(t(2)), None, Some(t(2))]), 2), vec![(None, Some(2))]);
-    assert_eq!(keys(&build(sec, vec![None, None]), 2), vec![(None, None)]);
+    assert_eq!(keys(&build(sec, vec![Some(t(2)), None, Some(t(2))]), 2), vec![(None, Some(2), 0)]);
+    assert_eq!(keys(&build(sec, vec![None, None]), 2), vec![(None, None, 0)]);
     // An S# without a secondary bias: no perf_mod anywhere, one key for each pair.
     let io = build(none, vec![Some(t(5)), None, Some(t(3))]);
     for p in 0..3 {
-        assert_eq!(keys(&io, p), vec![(None, None)], "pair {p}");
+        assert_eq!(keys(&io, p), vec![(None, None, 0)], "pair {p}");
     }
     // An image the device reads (no T# here) has no perf_mod to give: its sampler refuses by name where it is made.
     let mut io = build(sec, vec![Some(t(5))]);
     io.resources[1] = Resolved::Image(t(0));
     io.resources[0] = Resolved::Sampler(sec);
-    assert_eq!(keys(&io, 0), vec![(None, None)]);
+    assert_eq!(keys(&io, 0), vec![(None, None, 0)]);
 }
 
 /// `force_degamma` (S# word 0 bit 20, RDNA2 ISA Table 46: "force format to srgb if data_format allows") is read by the sampler of a stage only when
@@ -1809,7 +1890,7 @@ fn a_sampler_held_per_pair_takes_the_mapping_of_each_use() {
         for p in &io.pairs {
             assert_eq!(maps(&io, p).len(), 1, "border {border}");
         }
-        assert_eq!(io.pair_uses(&io.pairs[1]).unwrap()[0].0, (None, None));
+        assert_eq!(io.pair_uses(&io.pairs[1]).unwrap()[0].0, (None, None, 0));
     }
 }
 
@@ -2875,19 +2956,22 @@ fn depthslice_color_already_rebinds_each_changed_range() {
 fn depthslice_an_open_group_cannot_bypass_the_target_view_refusal() {
     use crate::gpu::native_frame::images::name::{TARGET_MIP_CHAIN_PAST_EXTENT, TARGET_MIP_OUTSIDE_CHAIN, TARGET_VIEW};
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
-    let check = |addr, bits, want| {
+    let check_all = |edits: &[(u32, u32)], want| {
         let mut regs = regs_with_depth(0x10d0980000, zctl(1), false);
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
         assert_eq!(r.auto(&regs), Verdict::Done);
         assert!(r.lane.is_open());
-        let saved = targets::ctx(&regs, addr);
-        set(&mut regs, addr, saved | bits);
-        assert_eq!(r.auto(&regs), Verdict::Skip(want), "{addr:#x}, bits {bits:#x}");
+        for &(addr, bits) in edits {
+            let saved = targets::ctx(&regs, addr);
+            set(&mut regs, addr, saved | bits);
+        }
+        assert_eq!(r.auto(&regs), Verdict::Skip(want), "{edits:#x?}");
         r.close();
         let log = r.take();
         assert_eq!((count(&log, "begin "), count(&log, "draw ")), (1, 1), "{log:#?}");
     };
+    let check = |addr, bits, want| check_all(&[(addr, bits)], want);
     // covcb2t2m: a level outside the chain (the chain is one level here) and a chain longer than the 3840 x 2160 extent holds (12 levels,
     // so MAX_MIP / MAXMIP 12..15) keep their own names; the slice and resource fields keep `target_view_unmodeled`.
     for (addr, shift, first, want) in [(0x28008, 26, 1, TARGET_MIP_OUTSIDE_CHAIN), (0x28C6C, 26, 1, TARGET_MIP_OUTSIDE_CHAIN),
@@ -2896,9 +2980,31 @@ fn depthslice_an_open_group_cannot_bypass_the_target_view_refusal() {
             check(addr, value << shift, want);
         }
     }
-    for (addr, bits) in [(0x28008, 1), (0x28C6C, 1), (0x28EE0, 2 << 24)] {
+    for (addr, bits) in [(0x28008, 1), (0x28C6C, 1)] {
         check(addr, bits, TARGET_VIEW);
     }
+    // RESOURCE_TYPE 2 is a volume since covcb2t2r2a (19ccee6f6): the one-slice view is accepted (`a_volume_colour_target_leaves_an_open_group`), a
+    // slice past the volume's depth (SLICE_START 1 of MIP0_DEPTH 0) keeps `target_view_unmodeled`, and RESOURCE_TYPE 3 names no image type.
+    check_all(&[(0x28EE0, 2 << 24), (0x28C6C, 1)], TARGET_VIEW);
+    check(0x28EE0, 3 << 24, crate::gpu::native_frame::targets::refusal::TARGET_RESOURCE_TYPE_UNMODELED);
+}
+
+/// Must change what it did: the volume form of the same target (RESOURCE_TYPE 2, covcb2t2r2a) is a different image view, so the open group
+/// ends and a new pass begins for it; nothing is refused.
+#[test]
+fn a_volume_colour_target_leaves_an_open_group() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut regs = regs_with_depth(0x10d0980000, zctl(1), false);
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert!(r.lane.is_open());
+    let a3 = targets::ctx(&regs, 0x28EE0);
+    set(&mut regs, 0x28EE0, a3 | (2 << 24));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!((count(&log, "begin "), count(&log, "draw ")), (2, 2), "{log:#?}");
 }
 
 #[test]
@@ -3379,7 +3485,8 @@ fn ps_invoke_disable_with_no_plane_bound_is_a_rasterizer_discard_and_with_a_plan
     set(&mut regs, 0x28040, 1);
     set(&mut regs, 0x2801C, (2159 << 16) | 3839);
     set(&mut regs, 0x28000, 1 << 2);
-    assert_eq!(state(&regs, 1).err(), Some(targets::refusal::DB_RENDER_CONTROL_UNSUPPORTED));
+    // (A copy draw of the bound plane is covdbs4's: it is no longer a DB_RENDER_CONTROL refusal, `targets::depth_block::copy_of` names what it lacks.)
+    assert_ne!(state(&regs, 1).err(), Some(targets::refusal::DB_RENDER_CONTROL_UNSUPPORTED));
     set(&mut regs, 0x28000, PS_INVOKE_DISABLE);
     assert!(!state(&regs, 1).unwrap().rasterizer_discard);
 }
@@ -3523,9 +3630,11 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
         assert_eq!(state(&r, 1).map(|s| s.topology), Ok(vk::PrimitiveTopology::TRIANGLE_LIST), "type {ty}");
     }
     expect(&|r| { r.set(Space::Uc, 0x242, 20); }, ds::refusal::PRIMITIVE_QUAD);
-    // The transform enables clear are a transform of their own (covpa2v, `pastate::vte_words`); with a window-space vertex format bit and a clear
-    // enable no Vulkan viewport is that: native names it.
-    expect(&|r| set(r, 0x28818, 0x100), ds::refusal::VIEWPORT_TRANSFORM);
+    // The transform enables clear are a transform of their own (covpa2v, `pastate::vte_words`); a window-space vertex format bit (VTX_XY_FMT) is the
+    // vertex form's position transform since covpa2v2 (ddf10eaac, `pastate::pa_form`), whose clip volume is the stage's ClipDistance: the draw state
+    // names what the device lacks (these tests hold no device, so the report offers no ClipDistance; a device that offers it takes the form,
+    // `pastate_tests::covpa2v2_*`).
+    expect(&|r| set(r, 0x28818, 0x100), crate::gpu::native_frame::pastate::form_refusal::DEVICE_CLIP);
     // The dual mode with both types points: the point size is the register's (the rig's size words are zero: a point of no size is named).
     expect(&|r| set(r, 0x28814, 1 << 3), ds::refusal::POINT_SIZE_ZERO);
     // ... and the vertex stage's own size (USE_VTX_POINT_SIZE) is the program's, whatever the size words hold (`the_vertex_stages_own_point_size_...`).
@@ -3542,7 +3651,9 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     assert!(state(&aa, 1).is_ok());
     // The clip volume: the -1..1 clip space, a user clip plane, one Z clip disabled with the clamp off.
     expect(&|r| set(r, 0x28810, 1 << 26), ds::refusal::CLIP_SPACE);
-    expect(&|r| set(r, 0x28810, (1 << 19) | 1), ds::refusal::CLIP_PLANES);
+    // A user clip plane is the vertex form's ClipDistance since covpa2v2 (ddf10eaac): the draw state asks the device for it, and the test's empty report
+    // offers none (a device that offers it takes the draw, `pastate_tests`).
+    expect(&|r| set(r, 0x28810, (1 << 19) | 1), crate::gpu::native_frame::pastate::form_refusal::DEVICE_CLIP);
     // Stream output.
     expect(&|r| set(r, 0x28B94, 1), ds::refusal::STREAMOUT);
     // The edge flag with a polygon mode other than fill (the mode word's front type, bits 5..7: 1 = lines).
@@ -3568,7 +3679,7 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
         for k in 0..6u32 {
             set(r, 0x2843C + 0x18 * 5 + 4 * k, if k == 0 { 0 } else { 0x3F80_0000 });
         }
-    }, ds::refusal::VIEWPORT_SCALE);
+    }, crate::gpu::native_frame::pastate::form_refusal::TRANSFORM_BY_VIEWPORT_INDEX);
 }
 
 #[test]
@@ -3635,7 +3746,9 @@ fn a_viewport_index_draw_sets_sixteen_viewports_and_scissors() {
     assert!(!sb.rasterizer_discard, "the other viewports still draw");
     bad.set(Space::Uc, 0x242, 2);
     set(&mut bad, 0x28A08, 8);
-    assert_eq!(state(&bad, 1).err(), Some(ds::refusal::VIEWPORT_SCALE));
+    // covpa2v2 (ddf10eaac): a zero scale of a line draw is the vertex form's position transform of viewport 0, so on a viewport the stage can pick
+    // (viewport 7) it is the named stop `vertex_transform_by_viewport_index`, not `viewport_scale_unusable`.
+    assert_eq!(state(&bad, 1).err(), Some(crate::gpu::native_frame::pastate::form_refusal::TRANSFORM_BY_VIEWPORT_INDEX));
     // The depth clamp: the viewport's own range for every programmed viewport, or the draw's one user range for all.
     let mut clamp = r.clone();
     set(&mut clamp, 0x28810, (1 << 19) | (3 << 26));
@@ -4264,16 +4377,17 @@ fn a_draw_with_any_effect_is_not_inert() {
         set(&mut regs, 0x28000, 0x60 | bit);
         assert!(!inert(&regs, &[&vs, &ps]), "DB_RENDER_CONTROL {bit:#x}");
     }
-    // A colour channel: the ordinary draw (CB_NORMAL, masks 0xF, col_format 4), and CB modes other than 0 and 1.
+    // A colour channel: the ordinary draw (CB_NORMAL, masks 0xF, col_format 4), and CB modes other than 0, 1, 2, 4, 5 and 6 (CB_DECOMPRESS 4 is the
+    // in-place metadata pass of the eliminate family since covcb2b, 12254777a: RESOLVE 3 and RESERVED 7 stay refused).
     assert!(!inert(&regs_with(0x10d0980000), &[&vs, &ps]));
     let mut regs = decompress_regs();
-    for mode in [3u32, 4, 7] {
+    for mode in [3u32, 7] {
         set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
         assert!(!inert(&regs, &[&vs, &ps]), "CB mode {mode}");
     }
     // CB_ELIMINATE_FAST_CLEAR (2) and CB_DCC_DECOMPRESS (6) rewrite how a surface is stored: the native image holds plain colours, so the draw has
     // nothing to do (the guard for a register clear expanded with other words is `eliminate_words_changed`); with an effect of its own it stays refused.
-    for mode in [2u32, 6] {
+    for mode in [2u32, 4, 6] {
         let mut regs = decompress_regs();
         set(&mut regs, 0x28808, 0x00CC0000 | (mode << 4));
         assert!(inert(&regs, &[&vs, &ps]), "CB mode {mode}");
@@ -5112,8 +5226,8 @@ fn a_line_loop_draws_its_indices_and_the_first_again_in_every_draw_form() {
     assert!(log.iter().any(|l| l.starts_with("job Args form=0 count=1") && l.contains(" close_index=0x0 width 0")), "{log:#?}");
     assert!(log.iter().any(|l| l.starts_with("draw_indirect cb1 700")), "{log:#?}");
     assert!(log.iter().any(|l| l.starts_with("draw_indexed_indirect cb1 700")), "{log:#?}");
-    // The restart on an indirect indexed line loop is the one named stop (`line_loop_indirect_with_restart`); the same registers on a draw that is
-    // not indexed restart nothing.
+    // The restart on an indirect indexed line loop: no closing job; the scanning index form over the record's range (a first phase with the draw's other
+    // jobs, a second phase as a batch of its own), each segment closed inside the rewritten range, the draw bound to the 32-bit indices the device made.
     let mut r = indexed_rig();
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
     let mut regs = index_regs(1);
@@ -5121,7 +5235,34 @@ fn a_line_loop_draws_its_indices_and_the_first_again_in_every_draw_form() {
     set(&mut regs, 0x28A08, 8);
     set(&mut regs, 0x28A94, 1);
     set(&mut regs, 0x2840C, u32::MAX);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::LINE_LOOP_INDIRECT_RESTART));
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(!log.iter().any(|l| l.contains(" close_index=")), "{log:#?}");
+    let count_flag = rdna::kernels::ARGS_SCAN_COUNT;
+    let write_flag = rdna::kernels::ARGS_SCAN_WRITE;
+    let flags_of = |l: &String| -> u32 { l.split("flags=").nth(1).and_then(|t| t.split(' ').next()).and_then(|t| t.parse().ok()).unwrap_or(0) };
+    let scans: Vec<u32> = log.iter().filter(|l| l.starts_with("job Args form=5")).map(flags_of).collect();
+    assert!(scans.iter().any(|f| f & count_flag != 0) && scans.iter().any(|f| f & write_flag != 0), "{log:#?}");
+    assert!(scans.iter().all(|f| f & rdna::kernels::ARGS_SCAN_RECORDS != 0 && f & rdna::kernels::ARGS_INDEX_WALK_LOOP != 0 && f & rdna::kernels::ARGS_INDEX_RESTART != 0), "{log:#?}");
+    let second = log.iter().position(|l| l == "resolve_second_phase").unwrap_or_else(|| panic!("second phase in {log:#?}"));
+    assert!(log[..second].iter().any(|l| l.starts_with("job Args form=1 count=1")), "the record copy is in the first batch: {log:#?}");
+    assert!(log[second..].iter().all(|l| !l.starts_with("job Args form=1")) && log[second..].iter().any(|l| l.starts_with("job Args form=5")), "{log:#?}");
+    assert_eq!(count(&log, "draw_indexed_indirect"), 1, "one indirect draw over the rewritten range: {log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("bind_index cb1") && l.contains("UINT32")), "{log:#?}");
+    // The restart on a draw that is not indexed restarts nothing: the strip and its closing line records, no scan.
+    let mut r = indexed_rig();
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 0, 0]);
+    let mut regs = regs_with(0x10d0980000);
+    regs.set(Space::Uc, 0x242, 18);
+    set(&mut regs, 0x28A08, 8);
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, u32::MAX);
+    assert_eq!(r.array_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("job Args form=0 count=1") && l.contains(" close_index=0x0 width 0")), "{log:#?}");
+    assert!(!log.iter().any(|l| l.starts_with("job Args form=5") || l == "resolve_second_phase"), "{log:#?}");
     // Must change nothing: a strip (not a loop) draws no closing records.
     let mut r = indexed_rig();
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
@@ -5816,7 +5957,11 @@ fn viewport_reads_the_transform_register_not_the_restart_index() {
     assert!(state(&regs, 1).is_ok());
     set(&mut regs, 0x28818, 0x100);
     set(&mut regs, 0x2840C, 0x3F);
-    assert_eq!(state(&regs, 1).err(), Some(ds::refusal::VIEWPORT_TRANSFORM));
+    // VTX_XY_FMT is the vertex form's window-space position since covpa2v2 (ddf10eaac): the draw asks the device for ClipDistance, which the
+    // test's empty report lacks. The register decides it whatever the reset index holds.
+    assert_eq!(state(&regs, 1).err(), Some(crate::gpu::native_frame::pastate::form_refusal::DEVICE_CLIP));
+    set(&mut regs, 0x2840C, 0);
+    assert_eq!(state(&regs, 1).err(), Some(crate::gpu::native_frame::pastate::form_refusal::DEVICE_CLIP));
 }
 
 #[test]
@@ -5900,9 +6045,11 @@ fn full_and_partial_channel_masks_require_initial_contents() {
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.start = vec![(base, "read_before_write")];
-    // The fullscreen triangle has every channel enabled. LOAD still needs initialized contents.
-    assert_eq!(r.auto(&regs_with(base)), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
-    assert!(r.passes.borrow().is_empty());
+    // The fullscreen triangle has every channel enabled and nothing that keeps an old byte: since fixm6a1 (6c4af6e48, `color_cover`) it overwrites
+    // its whole target, so the pass opens DONT_CARE (Vulkan Render Pass, Load Operations) and names no hole. The partial mask below still LOADs.
+    assert_eq!(r.auto(&regs_with(base)), Verdict::Done);
+    assert_eq!(r.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::DontCare);
+    assert!(r.holes.0.is_empty());
     // Only red written: green keeps the old value, which is read.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
@@ -6692,13 +6839,15 @@ fn a_draw_whose_test_can_discard_pixels_overwrites_nothing() {
     assert_eq!(covered.auto(&regs), Verdict::Done);
     assert_eq!(covered.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::Load);
     assert_eq!(proved_covers(&covered, cbase), [((0, 1), super::super::images::Must::Nothing)]);
-    // The same draw under ALWAYS still needs a colour producer.
+    // The same draw under ALWAYS (ZFUNC 7) drops no pixel: since fixm6a1 (6c4af6e48, `color_cover::draw_facts`, every other compare is
+    // `depth_stencil_test`) it overwrites its whole target and opens DONT_CARE, with no colour producer needed.
     let mut r = rig();
     script_textured(&mut r, 0x1000, 0x10_0100);
     r.imgs.start = vec![(cbase, "read_before_write")];
     let mut regs = depth_regs(dbase, false);
     set(&mut regs, 0x28800, zctl(7));
-    assert_eq!(r.auto(&regs), Verdict::Skip(refusal::COLOR_LOAD_UNPROVEN));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(r.passes.borrow()[0].colors[0].unwrap().1, ColorLoad::DontCare);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -7495,6 +7644,49 @@ fn a_sint_target_on_a_slot_the_stored_form_dropped_draws_through_its_second_form
         assert!(log.iter().any(|l| l == "shaders 11 Some(12)"), "{info:#x}: {log:#?}");
         assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
     }
+}
+
+/// covcb2t2r2b: a packed colour target (8_8_8_8 USCALED: no Vulkan format has its bytes) draws through the pixel stage's second form whose key
+/// carries the CB's pack code for its slot, the form writes one unsigned output; data of the class its number type does not read is
+/// `mrt_class_mismatch`; a target of a Vulkan format asks for no form (the draw as it was).
+#[test]
+fn a_packed_target_draws_through_the_form_that_packs_its_bytes() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    use super::super::forms::MrtMap;
+    use crate::gpu::native_pass::direct::store_id::MrtClass;
+    let regs = {
+        let mut regs = regs_with(0x10d0980000);
+        // CB_COLOR0_INFO: FORMAT 10 (8_8_8_8), NUMBER_TYPE 2 (USCALED).
+        set(&mut regs, 0x28C70, (10 << 2) | (2 << 8) | (1 << 18));
+        regs
+    };
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(false));
+    let map = MrtMap { split: 0, classes: [0b100, 0, 0, 0, 0, 0, 0, 0], at: [0, 1, 2, 3, 4, 5, 6, 7], count: 1, dual: false };
+    FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(79, map, [Some(MrtClass::Uint), None, None, None, None, None, None, None])));
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l == "shaders 11 Some(79)"), "the form's pixel object is bound: {log:#?}");
+    let asked = ASKED_FORMS.with(|a| a.borrow().clone());
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].classes, asked[0].dual), (0, false));
+    assert_eq!(asked[0].swz[0], rdna::translate::cbpack::code_of(10, 2, 0, 0));
+    assert_eq!(asked[0].swz[1..], [0u32; 7]);
+    // A SINT 10_10_10_2 target reads signed data; the program's slot writes float or unsigned only.
+    let mut sint = regs.clone();
+    set(&mut sint, 0x28C70, (8 << 2) | (5 << 8) | (1 << 18));
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(false));
+    assert_eq!(r.auto(&sint), Verdict::Skip("mrt_class_mismatch"));
+    assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
+    // Must change nothing: an 8_8_8_8 UNORM target (a Vulkan format) asks for no form.
+    let mut plain = regs.clone();
+    set(&mut plain, 0x28C70, (10 << 2) | (1 << 18));
+    let mut r = rig();
+    script_form(&mut r, splitting_stage(false));
+    assert_eq!(r.auto(&plain), Verdict::Done);
+    assert!(ASKED_FORMS.with(|a| a.borrow().is_empty()));
 }
 
 /// The CB_BLEND0_CONTROL of a draw whose blend is `ONE` over `SRC1_COLOR` (selector 15), enabled.
@@ -9351,37 +9543,50 @@ mod covcb2t2m2f {
     use super::*;
     use crate::gpu::native_frame::bindless::{ViewInfo, note_view};
 
-    fn info(word: u32, levels: (u32, u32), layers: (u32, u32), volume: bool) -> ViewInfo {
+    pub(super) fn info(word: u32, levels: (u32, u32), layers: (u32, u32), volume: bool) -> ViewInfo {
         ViewInfo { image: vk::Image::from_raw(u64::from(word)), base: u64::from(word) << 8, levels, layers, aspect: vk::ImageAspectFlags::COLOR.as_raw(), volume }
     }
 
     /// One draw of the rig: colour target `n` (an image of its own, so the view table the tests write never meets another test's), level
     /// `level` of a chain of `max_mip + 1` levels, slices `slices`; the T# names levels `t.0..=t.1` and the view the store made for it holds
     /// `tex_levels` and `tex_layers`; the stage's reach is `reach`. Returns the verdict, the log and the passes begun.
-    struct Case {
-        n: u64,
-        level: u32,
-        slices: (u32, u32),
-        t: (u32, u32),
-        tex_levels: (u32, u32),
-        tex_layers: (u32, u32),
-        reach: Option<LevelReach>,
-        volume: bool,
+    pub(super) struct Case {
+        pub(super) n: u64,
+        pub(super) level: u32,
+        pub(super) slices: (u32, u32),
+        pub(super) t: (u32, u32),
+        pub(super) tex_levels: (u32, u32),
+        pub(super) tex_layers: (u32, u32),
+        pub(super) reach: Option<LevelReach>,
+        pub(super) volume: bool,
+        /// The device offers the attachment feedback loop, and what `want_feedback` answers (`Imgs::feedback`).
+        pub(super) loop_on: bool,
+        /// With `loop_on`, a device without `unifiedImageLayouts` (`Capabilities::feedback_loop_optimal`): the layout route.
+        pub(super) optimal: bool,
+        pub(super) ask: Vec<seam::FeedbackAsk>,
     }
 
     impl Case {
-        fn new(n: u64, level: u32, t: (u32, u32)) -> Self {
-            Case { n, level, slices: (0, 0), t, tex_levels: (t.0, t.1 - t.0 + 1), tex_layers: (0, 1), reach: None, volume: false }
+        pub(super) fn new(n: u64, level: u32, t: (u32, u32)) -> Self {
+            Case { n, level, slices: (0, 0), t, tex_levels: (t.0, t.1 - t.0 + 1), tex_layers: (0, 1), reach: None, volume: false, loop_on: false, optimal: false, ask: Vec::new() }
         }
-        fn word(&self) -> u32 {
+        pub(super) fn word(&self) -> u32 {
             0x2000_0000 + (self.n as u32) * 0x100 // (a base on the 64 KiB block of the target's swizzle mode: `target_base_unproven:colour`)
         }
-        fn run(&self) -> (Verdict, Vec<String>, Vec<PassViews>) {
+        pub(super) fn run(&self) -> (Verdict, Vec<String>, Vec<PassViews>) {
+            self.run_n(1)
+        }
+        /// `run` with `draws` identical draws one after another (an instance a draw may join stays open between them); the verdict is the last one's.
+        pub(super) fn run_n(&self, draws: usize) -> (Verdict, Vec<String>, Vec<PassViews>) {
             let _modes = crate::gpu::offer_modes::test_scope::without_device();
             let word = self.word();
             let base = u64::from(word) << 8;
             let tex_view = 0xA000_0000 + self.n;
             let mut r = rig();
+            if self.loop_on {
+                r.msaa.set(Some(Capabilities { attachment_feedback_loop: true, feedback_loop_optimal: self.optimal, ..Default::default() }));
+            }
+            r.imgs.feedback = self.ask.clone();
             script_textured(&mut r, word, 0x10_0100);
             if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
                 ps.resources[0] = Resolved::Image(Tsharp::decode(&[word, 0, 0, 9 << 28 | 0x924 | (self.t.0 << 12) | (self.t.1 << 16), 0, 0, 0, 0]));
@@ -9397,7 +9602,11 @@ mod covcb2t2m2f {
             let mut regs = regs_with(base);
             set(&mut regs, 0x28C6C, (self.level << 26) | self.slices.0 | (self.slices.1 << 13));
             set(&mut regs, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1) | (7 << 28));
-            let verdict = r.auto(&regs);
+            r.rec.barrier.set(draws == 1);
+            let mut verdict = r.auto(&regs);
+            for _ in 1..draws {
+                verdict = r.auto(&regs);
+            }
             let passes = r.passes.borrow().clone();
             (verdict, r.take(), passes)
         }
@@ -9522,11 +9731,20 @@ mod covcb2t2m2f {
     /// R4: the image table, one entry that names levels `t.0..=t.1` of the target's image (the view the store made for it holds `view_levels`),
     /// the target rendering level 1. Returns the log of the draw.
     fn table_draw(n: u64, t: (u32, u32), view_levels: (u32, u32)) -> Vec<String> {
+        table_draw_with(n, t, view_levels, false, &[]).0
+    }
+
+    /// `table_draw` on a device that offers the attachment feedback loop (`loop_on`), whose store answers `want_feedback` as `ask` says; also the passes begun.
+    pub(super) fn table_draw_with(n: u64, t: (u32, u32), view_levels: (u32, u32), loop_on: bool, ask: &[seam::FeedbackAsk]) -> (Vec<String>, Vec<PassViews>) {
         use rdna::analysis::{Plan, ResKind, Resource};
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let word = 0x2000_0000 + (n as u32) * 0x100;
         let base = u64::from(word) << 8;
         let mut r = rig();
+        if loop_on {
+            r.msaa.set(Some(Capabilities { attachment_feedback_loop: true, ..Default::default() }));
+        }
+        r.imgs.feedback = ask.to_vec();
         r.live = true;
         r.ring = 1;
         let resource = |kind| Resource {
@@ -9563,7 +9781,8 @@ mod covcb2t2m2f {
         set(&mut regs, 0x28C6C, 1 << 26);
         set(&mut regs, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1) | (7 << 28));
         assert_eq!(r.auto(&regs), Verdict::Done, "{:?}", r.holes.0);
-        r.take()
+        let passes = r.passes.borrow().clone();
+        (r.take(), passes)
     }
 
     /// R4: a table entry on another level than the target's is bound (the instance holds the image in GENERAL); one that meets the target's
@@ -9612,10 +9831,15 @@ mod covcb2t2m2f {
         assert!(!log.contains(&format!("use image {image} Read")), "the image's one use is the write: {log:?}");
         let desc = log.iter().find(|l| l.starts_with("desc ")).unwrap();
         assert!(desc.contains("Image { binding: 4") && desc.contains("layout: GENERAL"), "{desc}");
-        // Levels 1..=2 of the image meet the stored level 1: the refusal it always was.
-        assert_eq!(storage_draw(401, (1, 2)).0, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED));
-        assert_eq!(storage_draw(402, (1, 1)).0, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED));
-        assert_eq!(storage_draw(403, (2, 3)).0, Verdict::Done);
+        // Levels 1..=2 of the image meet the stored level 1: covcb2t2m3 (R1) holds the image in GENERAL for them as well, the read and the store of
+        // one cell racing as they do on the console, with the store as the image's one use.
+        for (n, sampled) in [(401, (1, 2)), (402, (1, 1)), (403, (2, 3))] {
+            let (verdict, log) = storage_draw(n, sampled);
+            assert_eq!(verdict, Verdict::Done, "{n}: {log:?}");
+            let image = 0x3000_0000 + n * 0x100;
+            assert!(log.contains(&format!("use image {image} Write")) && !log.contains(&format!("use image {image} Read")), "{n}: {log:?}");
+            assert!(log.iter().find(|l| l.starts_with("desc ")).unwrap().contains("layout: GENERAL"), "{n}: {log:?}");
+        }
     }
 
     /// Must change nothing: an unrelated texture is read in SHADER_READ_ONLY_OPTIMAL with its Read use, the attachment is in the colour layout.
@@ -9923,7 +10147,8 @@ fn a_rect_list_with_the_restart_on_draws_its_complete_rectangles_through_the_wal
         assert_eq!(count(&log, "job Args"), 0, "type {ty}: {log:#?}");
         assert!(log.contains(&"draw_indexed cb1 6".to_string()), "type {ty}: {log:#?}");
     }
-    // An indirect indexed packet with the restart on is the one named stop (the records' places are the game's, the compaction would move them).
+    // An indirect indexed packet with the restart on: the scanning index form over the records (each record's complete rectangles, a restart ending the
+    // rectangle it is in), the geometry stage as for a direct draw, one indirect draw over the rewritten range.
     let mut regs = index_regs(0);
     regs.set(Space::Uc, 0x242, 17);
     set(&mut regs, 0x28A6C, 4);
@@ -9933,7 +10158,23 @@ fn a_rect_list_with_the_restart_on_draws_its_complete_rectangles_through_the_wal
     script_rect(&mut r);
     r.msaa.set(Some(Capabilities { geometry_shader: true, ..Default::default() }));
     put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
-    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::RECT_LIST_INDIRECT_RESTART));
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.iter().any(|l| l.starts_with("job Args form=5") && l.contains("flags=") && !l.contains("close_index")), "{log:#?}");
+    assert!(log.iter().any(|l| l == "resolve_second_phase"), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("shaders ") && l.contains("geometry")), "{log:#?}");
+    assert_eq!(count(&log, "draw_indexed_indirect"), 1, "{log:#?}");
+    // Must change nothing: the restart off over the same indirect packet is the records as they are, no scan.
+    set(&mut regs, 0x28A94, 0);
+    let mut r = indexed_rig();
+    script_rect(&mut r);
+    r.msaa.set(Some(Capabilities { geometry_shader: true, ..Default::default() }));
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
+    assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(!log.iter().any(|l| l.starts_with("job Args form=5") || l == "resolve_second_phase"), "{log:#?}");
 }
 
 /// What comes before a rect form: the primitive restart on an indexed draw (made into complete rectangles by the walking index form), a vertex stage that
@@ -9960,4 +10201,1076 @@ fn rect_list_restart_layer_and_viewport_no_longer_stop_and_a_missing_geometry_st
     }
     assert!(is_rect_list(&plain));
     assert!(!is_rect_list(&index_regs(0)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// covdesc2t5: the draw's NULL stand-in path, at draw level
+// ---------------------------------------------------------------------------------------------
+
+/// The pixel stage of one NULL stand-in form (covdesc2t4 R3c): `form` names the instructions that make an unbound T# (all zeros) a null stand-in, and the words come from
+/// `stagedecode::bound_image_words`, as the stage preparation binds them. Returns the stage, the program's bindings and the T# words.
+fn null_form_stage(form: &str, bindless: bool) -> (StageIo, Arc<GraphicsProgram>, [u32; 8]) {
+    use rdna::translate::{MimgFacts, NumClass};
+    let facts = |dims: &[u8]| MimgFacts { dims: dims.iter().copied().collect(), ..Default::default() };
+    // (facts, written, read) as the stage's resource says.
+    let (f, written, read) = match form {
+        // An atomic that returns the value the memory held: the unbound resource returns zero.
+        "returning_atomic" => (MimgFacts { atomic: Some(NumClass::Uint), atomic_returns: true, ..facts(&[1]) }, true, false),
+        // A store beside a load of one unbound resource: the load reads zero, not what the store wrote.
+        "store_beside_load" => (facts(&[1]), true, true),
+        // A depth comparison of a 3D resource: no Dref sample of a colour 3D image is valid in Vulkan.
+        "compare_3d" => (MimgFacts { compared: true, ..facts(&[2]) }, false, true),
+        other => panic!("{other}"),
+    };
+    let words = super::super::stagedecode::bound_image_words([0; 8], Some(&f), written, read);
+    assert!(super::super::images::is_null_stand_in(Tsharp::decode(&words).base), "{form}: the stage binds the NULL stand-in");
+    let compared = form == "compare_3d";
+    let mut ps;
+    let mut p;
+    if compared {
+        ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::CompareSampler(1))], vec![Resolved::Image(Tsharp::decode(&words)), Resolved::Sampler(super::super::bindless::EMPTY_TABLE_COMPARE_SAMPLER)]);
+        ps.compare_pairs.push((0, 1));
+        let named = vec![named(GfxStage::Pixel, 0, BindKind::Image)];
+        p = if bindless { bindless_program(named, vec![(GfxStage::Pixel, 0, 7), (GfxStage::Pixel, 1, 8)], vec![]) } else { program(named, true) };
+        Arc::get_mut(&mut p).unwrap().compare_samplers.push((GfxStage::Pixel, 1, 4));
+    } else {
+        ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::StorageImage(0))], vec![Resolved::Image(Tsharp::decode(&words))]);
+        ps.written = vec![true];
+        ps.read = vec![read];
+        p = if bindless { bindless_program(vec![], vec![(GfxStage::Pixel, 0, 7)], vec![]) } else { program(vec![], true) };
+        Arc::get_mut(&mut p).unwrap().storage_images = vec![(GfxStage::Pixel, 0, 3)];
+    }
+    // The tests that cannot reject nothing: a store in the pixel stage needs no early order.
+    Arc::get_mut(&mut p).unwrap().ps_early_tests = true;
+    (ps, p, words)
+}
+
+/// covdesc2t5 (COVDESC-0003e, 0003f, 0003g at draw level): a draw whose pixel stage does a returning atomic, a store beside a load, or a 3D depth compare on an unbound T# binds the null
+/// descriptor of the device (VK_EXT_robustness2 `nullDescriptor`: a load or returned value is zero, a store and an atomic write nothing). The bound slot is the null one (a null view in a
+/// push descriptor, element 0 of a bindless array), the draw declares no use of any image for it (so no barrier, no layout), keeps no ledger entry (no write marked, no cover), and the
+/// image store is not asked for a texture. A device without the feature refuses the draw by the named `texture_null_descriptor_unavailable`; a bound T# beside it still declares its use
+/// (must change nothing).
+#[test]
+fn covdesc2t5_a_draw_binds_the_null_descriptor_for_an_unbound_resource_and_declares_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    // (The stored pixel stage was built with the early tests: the draw's DEPTH_BEFORE_SHADER agrees, as `a_pixel_stage_that_stores_to_an_image_binds_it_for_writing` has it.)
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 12);
+    set(&mut regs, 0x28800, 1);
+    let is_null = |b: &u64| super::super::images::is_null_stand_in(*b);
+    for form in ["returning_atomic", "store_beside_load", "compare_3d"] {
+        for bindless in [false, true] {
+            // (A bindless comparing sampler is a slot of the real table, which needs a device: the compare form is the push one here.)
+            if bindless && form == "compare_3d" {
+                continue;
+            }
+            // A device that offers nullDescriptor.
+            crate::gpu::vk::made_up_null_descriptor(Some(true));
+            let (ps, p, _) = null_form_stage(form, bindless);
+            let mut r = rig();
+            r.live = true;
+            *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(ps))));
+            r.store = Store(Ok(p));
+            assert_eq!(r.auto(&regs), Verdict::Done, "{form} bindless {bindless}: {:?}", r.holes.0);
+            let log = r.take();
+            // No use of an image the null descriptor names, so no barrier and no layout change for it; the draw's own colour target is the only image use.
+            assert!(!log.iter().any(|l| l.starts_with("use image") && !l.ends_with(" Color")), "{form} bindless {bindless}: {log:#?}");
+            assert!(!log.iter().any(|l| l.starts_with("texture ") || l.starts_with("pre_draw_copy") || l.starts_with("target_read_copy")), "{form} bindless {bindless}: {log:#?}");
+            // No ledger entry: the draw marks no write and no cover of a null base.
+            assert!(r.imgs.writes.iter().all(|(_, b)| !is_null(b)), "{form} bindless {bindless}: {:?}", r.imgs.writes);
+            assert!(r.imgs.covers.iter().all(|(b, ..)| !is_null(b)), "{form} bindless {bindless}: {:?}", r.imgs.covers);
+            assert!(r.imgs.take_stand_ins().is_empty(), "{form} bindless {bindless}: no stand-in image is noted");
+            // The bound slot is the null one.
+            if bindless {
+                let up = r.uploads.borrow()[0].clone();
+                // (The pixel stage's block is the last upload; the bind row of resource 0 follows its 64 SGPR dwords.)
+                let row = r.uploads.borrow().last().unwrap()[64].clone();
+                assert_eq!(row, 0, "{form}: element 0 of the array, the null descriptor ({up:?})");
+                assert!(!log.iter().any(|l| l.starts_with("desc ") && (l.contains("StorageImage") || l.contains("Image {"))), "{form}: {log:#?}");
+            } else if form == "compare_3d" {
+                assert!(log.iter().any(|l| l.starts_with("desc ") && l.contains("Image { binding: 3, view: 0x0")), "{form}: {log:#?}");
+            } else {
+                assert!(log.iter().any(|l| l.starts_with("desc ") && l.contains("StorageImage { binding: 3, view: 0x0 }")), "{form}: {log:#?}");
+            }
+            // A device without the feature: the named refusal, nothing recorded.
+            crate::gpu::vk::made_up_null_descriptor(Some(false));
+            let (ps, p, _) = null_form_stage(form, bindless);
+            let mut r = rig();
+            r.live = true;
+            *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(ps))));
+            r.store = Store(Ok(p));
+            let verdict = r.auto(&regs);
+            assert!(matches!(verdict, Verdict::Skip(n) if n.contains("texture_null_descriptor_unavailable")), "{form} bindless {bindless}: {verdict:?}");
+            assert!(!r.take().iter().any(|l| l.starts_with("use image") && !l.ends_with(" Color")), "{form}");
+            crate::gpu::vk::made_up_null_descriptor(None);
+        }
+    }
+    // Must change nothing: the same stores to a bound T# declare their write and mark it (the harness sees what the null path leaves out).
+    let mut r = storing_rig(true);
+    let mut regs2 = regs_with(0x10d0980000);
+    set(&mut regs2, 0x2880C, 1 << 12);
+    set(&mut regs2, 0x28800, 1);
+    assert_eq!(r.auto(&regs2), Verdict::Done);
+    let log = r.take();
+    assert!(log.contains(&format!("use image {} Write", 0x1234)), "{log:?}");
+    assert!(r.imgs.writes.contains(&("written", 0x1234 << 8)), "{:?}", r.imgs.writes);
+}
+
+/// covdesc2t5 (COVDESC-0017): a skipped draw's store through a 3D UAV T# of a level above 0 notes the memory of the volume the image store holds (`images::texture_write_span`), not the
+/// window of one level the T# names; where the store holds no such volume the draw's stores cannot be bounded and the stage names it (`texture_3d_uav_depth_unknown`). A stored T# of
+/// any other kind is noted by its own geometry as before (must change nothing).
+#[test]
+fn covdesc2t5_a_skipped_draw_notes_the_volume_a_3d_uav_of_a_level_above_0_stores_into() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x40_0000u64;
+    // The volume as an SRV: 16x16x16, RGBA8 (format 56), five levels; and the UAV T# of its level 1 (BASE_LEVEL 1, DEPTH the last of its 8 slices, ARRAY_PITCH bit 0 = UAV).
+    let mut srv = good_t(base);
+    srv[2] = 15 | (15 << 14);
+    srv[3] = (srv[3] & 0x0fff_ffff) | (10 << 28) | (4 << 16);
+    srv[4] = 15;
+    srv[5] = 4 << 4;
+    let mut uav = srv;
+    uav[3] = (uav[3] & !((0xf << 12) | (0xf << 16))) | (1 << 12) | (1 << 16);
+    uav[4] = 7;
+    uav[5] = 1;
+    let want = super::super::images::texture_write_bytes(&srv).expect("the volume's span");
+    let own = super::super::images::texture_write_bytes(&uav).expect("the T#'s own geometry");
+    assert_ne!(own, want, "the T#'s own geometry is not the volume's span");
+    let note = |span: Option<Result<[u32; 8], &'static str>>, t: [u32; 8]| {
+        let mut r = rig();
+        r.imgs.uav_span = span;
+        let mut ps = io(0xbb, vec![], vec![Resolved::Image(Tsharp::decode(&t))]);
+        ps.written = vec![true];
+        let mut unknown = super::super::issue::seam::Unknowns::default();
+        {
+            let mut cx = Ctx::replay(Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, &mut r.imgs, &r.store, &mut r.unrun);
+            note_stage_writes(&ps, &mut cx, &mut unknown);
+        }
+        let covered = |range: GuestRange| r.unrun.images.overlaps(range.base, range.base + range.len);
+        (unknown.cause(), covered(GuestRange { base: want.base + want.len - 4, len: 4 }), covered(GuestRange { base: own.base + own.len, len: 4 }))
+    };
+    // The store holds the volume: its whole span is the skipped draw's write.
+    let (unknown, volume_end, past_window) = note(Some(Ok(srv)), uav);
+    assert_eq!((unknown, volume_end), (None, true));
+    assert_eq!(past_window, want.len > own.len, "the bytes past the T#'s own window are the volume's");
+    // The store holds none: the write cannot be bounded, by the name.
+    let (unknown, ..) = note(Some(Err(super::super::images::name::TEXTURE_3D_UAV_DEPTH)), uav);
+    assert_eq!(unknown, Some(super::super::images::name::TEXTURE_3D_UAV_DEPTH));
+    // Must change nothing: a T# the store resolves to nothing (every other T#) is noted by its own geometry.
+    let (unknown, end, _) = note(None, srv);
+    assert_eq!((unknown, end), (None, true));
+}
+
+/// covdesc2t6 R1 (COVDESC-0002b): the T# MIN_LOD past a multi-level view is the sampler's clamp (`images::sampler_lod_floor`: `minLod` and `maxLod` the view's last level, in view
+/// space), taken from each image's own T#. A sampler held per pair has one object for each floor its images need (the key's third part, `SampleUses::lod_floor`); a table's null slot
+/// has none. In the fixed layout (one object for the binding) images that need different floors of one S# are the named refusal `sampler_min_lod_fixed_layout`; images that agree take
+/// the one floor. The must-change-nothing cases: a MIN_LOD within the view (at its last level, or 0) has floor 0 and the keys the sampler always had.
+#[test]
+fn a_sampler_takes_the_t_min_lod_clamp_of_each_image_it_is_used_with() {
+    // A 2D T# of 61 texels (a chain of 6 levels) viewed as levels 0..=3 (LAST_LEVEL 3, MAX_MIP 3) with MIN_LOD `lod` (4.8 fixed point, word 1 bits 19:8).
+    let t = |lod: u32| Tsharp::decode(&[0x1000, lod << 8, 15, (9 << 28) | (3 << 16), 0, 3 << 4, 0, 0]);
+    let s = [2u32, 0, 0, 0];
+    // The fixed layout: one image, then two that agree, then two that differ.
+    let fixed = |lods: &[u32]| {
+        let mut resources: Vec<Resolved> = lods.iter().map(|&l| Resolved::Image(t(l))).collect();
+        resources.push(Resolved::Sampler(s));
+        let smp = lods.len();
+        let mut io = io(0xbb, vec![], resources);
+        io.sample_uses = (0..lods.len()).map(|i| (i, smp, true, 1)).collect();
+        io.uses_of(smp, false, false)
+    };
+    assert_eq!(fixed(&[0xfff]).unwrap().lod_floor, 3 * 256);
+    assert_eq!(fixed(&[0x301]).unwrap().lod_floor, 3 * 256, "one step past the last level");
+    assert_eq!(fixed(&[0xfff, 0x500]).unwrap().lod_floor, 3 * 256, "images that agree take the one floor");
+    assert_eq!(fixed(&[0xfff, 0]).unwrap_err(), refusal::SAMPLER_MIN_LOD_FIXED_LAYOUT);
+    assert_eq!(fixed(&[0, 0x301]).unwrap_err(), refusal::SAMPLER_MIN_LOD_FIXED_LAYOUT);
+    // Must change nothing: a MIN_LOD within the view (the view carries it) or none has no floor, one image or two.
+    for lods in [&[0u32][..], &[0x180], &[0x300], &[0, 0x300], &[0x180, 0x300, 0]] {
+        assert_eq!(fixed(lods).unwrap().lod_floor, 0, "{lods:?}");
+    }
+    // Held per pair: image 0 within the view, image 1 past it, a table of entries with and without a T#.
+    let table = vec![Some(t(0xfff)), None, Some(t(0)), Some(t(0x401))];
+    let mut io = io(0xbb, vec![], vec![Resolved::Image(t(0)), Resolved::Image(t(0xfff)), Resolved::ImageTable(table), Resolved::Sampler(s)]);
+    io.sample_uses = vec![(0, 3, true, 1), (1, 3, true, 1), (2, 3, true, 1)];
+    io.pairs = (0..3).map(|img| PairRow { img, smp: 3, at: 100 + 2 * img, table: img == 2, over_column: 1, plain: true, compare: true }).collect();
+    assert!(io.paired(true, 3));
+    assert_eq!(io.uses_of(3, false, true).unwrap().lod_floor, 0, "a sampler held per pair has no floor of its own: its pairs have");
+    let keys = |p: usize| io.pair_uses(&io.pairs[p]).unwrap().into_iter().map(|(k, u)| {
+        assert_eq!((u.perf_mod, u.border_dst_sel, u.lod_floor), (k.1, k.0, k.2), "the key is what the sampler is made under");
+        k
+    }).collect::<Vec<_>>();
+    assert_eq!(keys(0), vec![(None, None, 0)]);
+    assert_eq!(keys(1), vec![(None, None, 3 * 256)]);
+    assert_eq!(keys(2), vec![(None, None, 0), (None, None, 3 * 256)], "the null slot has no floor; entries past the view share one object");
+}
+
+// ---------------------------------------------------------------------------------------------
+// covcb2t2m3: the same cell read and written (the attachment feedback loop), and a depth mip chain sampled at another level
+// ---------------------------------------------------------------------------------------------
+
+mod covcb2t2m3 {
+    use super::covcb2t2m2f::{Case, info, table_draw_with};
+    use super::*;
+    use crate::gpu::native_frame::bindless::{ViewInfo, note_view};
+    use seam::FeedbackAsk::{Ready, Remake, Unavailable};
+
+    pub(super) fn color_case(n: u64, loop_on: bool, ask: &[seam::FeedbackAsk]) -> Case {
+        // The target renders level 1; the T# names level 1 only: the cell is read and written.
+        let mut c = Case::new(n, 1, (1, 1));
+        c.loop_on = loop_on;
+        c.ask = ask.to_vec();
+        c
+    }
+
+    pub(super) fn asked(log: &[String]) -> usize {
+        count(log, "want_feedback")
+    }
+
+    /// R3: the same cell, a device with the loop and an image that has the usage: the draw is taken, the texture is read in GENERAL, the attachment is held in
+    /// GENERAL with the loop enabled, the colour mask of the draw is set, and the image's one use is the attachment's.
+    #[test]
+    fn covcb2t2m3_colour_same_cell_runs_with_feedback() {
+        let c = color_case(500, true, &[Ready]);
+        let (verdict, log, passes) = c.run();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        let word = c.word();
+        assert_eq!((passes.len(), passes[0].general[0], passes[0].feedback[0]), (1, true, true), "{log:?}");
+        assert!(log.contains(&format!("shared image {word}")) && log.contains(&format!("use image {word} Color")), "{log:?}");
+        assert!(!log.contains(&format!("use image {word} Read")), "{log:?}");
+        assert!(log.iter().find(|l| l.starts_with("desc")).unwrap().contains("layout: GENERAL"), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("COLOR")), "{log:?}");
+        assert_eq!(asked(&log), 1);
+    }
+
+    /// R3, the named stop: a device without the loop (any of its three features missing leaves `attachment_feedback_loop` false), or an image that cannot
+    /// have the usage, keeps `texture_is_target`; the store is not even asked without the loop.
+    #[test]
+    fn covcb2t2m3_colour_same_cell_without_feature_refuses() {
+        let (verdict, log, _) = color_case(501, false, &[Ready]).run();
+        assert_eq!(verdict, Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+        assert_eq!(asked(&log), 0, "{log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("feedback_mask")), "no loop, no mask: {log:?}");
+        let (verdict, log, _) = color_case(502, true, &[Unavailable]).run();
+        assert_eq!(verdict, Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+        assert_eq!(asked(&log), 1, "{log:?}");
+    }
+
+    /// R4: an image without the usage is made again once: the first answer is `Remake` (the draw is prepared a second time, the second answer is `Ready`);
+    /// a second `Remake` is the named refusal `texture_is_target:feedback_remake`.
+    #[test]
+    fn covcb2t2m3_first_feedback_remakes_once() {
+        let (verdict, log, passes) = color_case(503, true, &[Remake, Ready]).run();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert_eq!((asked(&log), passes.len(), count(&log, "begin ")), (2, 1, 1), "{log:?}");
+        assert!(passes[0].feedback[0]);
+        let (verdict, log, passes) = color_case(504, true, &[Remake, Remake]).run();
+        assert_eq!(verdict, Verdict::Skip(refusal::FEEDBACK_REMAKE), "{log:?}");
+        assert_eq!((asked(&log), passes.len()), (2, 0));
+        assert_eq!(refusal::FEEDBACK_REMAKE, "texture_is_target:feedback_remake");
+    }
+
+    /// Must change nothing: a draw whose texture is on other cells needs no loop (the store is not asked, the mask is empty, the attachment is in GENERAL only
+    /// because the texture is beside it, as before); with the loop off no mask is recorded at all.
+    #[test]
+    fn covcb2t2m3_no_feedback_draw_state_unchanged() {
+        for loop_on in [false, true] {
+            let mut c = Case::new(505, 1, (0, 0));
+            c.loop_on = loop_on;
+            c.ask = vec![Ready];
+            let (verdict, log, passes) = c.run();
+            assert_eq!(verdict, Verdict::Done, "{log:?}");
+            assert_eq!((passes[0].general[0], passes[0].feedback[0]), (true, false), "{log:?}");
+            assert_eq!(asked(&log), 0, "{log:?}");
+            let masks: Vec<&String> = log.iter().filter(|l| l.starts_with("feedback_mask")).collect();
+            assert_eq!(masks.len(), usize::from(loop_on), "{log:?}");
+            assert!(masks.iter().all(|m| !m.contains("COLOR")), "{log:?}");
+        }
+    }
+
+    /// R3: a draw that feeds a cell back never joins an open instance: two such draws are two instances (the break records the barrier that orders the first
+    /// draw's write before the second's read), each with the loop enabled; two draws on other cells still join.
+    #[test]
+    fn covcb2t2m3_feedback_draw_never_joins() {
+        let begins = |c: Case, draws: usize| {
+            let (verdict, log, _) = c.run_n(draws);
+            assert_eq!(verdict, Verdict::Done, "{log:?}");
+            count(&log, "begin ")
+        };
+        assert_eq!(begins(color_case(506, true, &[Ready]), 2), 2);
+        let mut beside = Case::new(507, 1, (0, 0));
+        beside.loop_on = true;
+        assert_eq!(begins(beside, 2), 1);
+    }
+
+    /// R3, the image table: an entry on the target's own cell is bound (the loop) where the device offers it; the entry that meets without the loop keeps its failed null slot.
+    #[test]
+    fn covcb2t2m3_table_entry_same_cell() {
+        let (log, passes) = table_draw_with(510, (1, 1), (1, 1), true, &[Ready]);
+        assert!(passes[0].feedback[0] && passes[0].general[0], "{log:?}");
+        assert!(log.iter().any(|l| l == &format!("shared image {}", 0x2000_0000 + 510 * 0x100)), "{log:?}");
+        assert_eq!(asked(&log), 1);
+        let (log, passes) = table_draw_with(511, (1, 1), (1, 1), false, &[Ready]);
+        assert!(!passes[0].feedback[0] && !passes[0].general[0], "{log:?}");
+        assert_eq!(asked(&log), 0);
+        let (_, passes) = table_draw_with(512, (1, 1), (1, 1), true, &[Remake, Ready]);
+        assert!(passes[0].feedback[0], "the entry's remake prepares the draw again");
+    }
+
+    /// R2: a stage that stores to `store` levels of the very image the colour target (level 0) renders into, and samples level 5 of it.
+    pub(super) fn storage_on_colour(n: u64, store: (u32, u32), loop_on: bool, optimal: bool, ask: &[seam::FeedbackAsk]) -> (Verdict, Vec<String>, Vec<PassViews>) {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let word = 0x4000_0000 + (n as u32) * 0x100;
+        let mut r = rig();
+        if loop_on {
+            r.msaa.set(Some(Capabilities { attachment_feedback_loop: true, feedback_loop_optimal: optimal, ..Default::default() }));
+        }
+        r.imgs.feedback = ask.to_vec();
+        let mut p = (*program(vec![named(GfxStage::Pixel, 1, BindKind::Image), named(GfxStage::Pixel, 2, BindKind::Sampler)], true)).clone();
+        p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
+        p.ps_early_tests = true;
+        r.store = Store(Ok(Arc::new(p)));
+        let words = |w2: u32, base: u32, last: u32| Tsharp::decode(&[word, 0, w2, 9 << 28 | 0x924 | (base << 12) | (last << 16), 0, 0, 0, 0]);
+        let mut ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::StorageImage(0)), bind(4, BindingKind::Image(1)), bind(5, BindingKind::Sampler(2))],
+            vec![Resolved::Image(words(1, store.0, store.0 + store.1 - 1)), Resolved::Image(words(0, 5, 5)), Resolved::Sampler([2, 0, 0, 0])]);
+        ps.written = vec![true, false, false];
+        *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(ps))));
+        let (store_view, tex_view) = (0xE000_0000 + n * 2, 0xE000_0000 + n * 2 + 1);
+        r.imgs.views = vec![((word, 1), store_view), ((word, 0), tex_view)];
+        note_view(vk::ImageView::from_raw(store_view), info(word, store, (0, 1), false));
+        note_view(vk::ImageView::from_raw(tex_view), info(word, (5, 1), (0, 1), false));
+        // The colour target of the draw is this image's level 0 (its attachment view, `Group::colors`).
+        note_view(vk::ImageView::from_raw(u64::from(word)), info(word, (0, 1), (0, 1), false));
+        let mut regs = regs_with(u64::from(word) << 8);
+        set(&mut regs, 0x2880C, 1 << 12);
+        set(&mut regs, 0x28800, 1);
+        let verdict = r.auto(&regs);
+        let passes = r.passes.borrow().clone();
+        (verdict, r.take(), passes)
+    }
+
+    /// R2: a storage view on another level than the attachment's is held in GENERAL beside it (the attachment's use is the image's one use); on the same cell it
+    /// is the feedback loop where the device offers it, else the refusal it was.
+    #[test]
+    fn covcb2t2m3_storage_on_colour_disjoint_and_meeting() {
+        let (verdict, log, passes) = storage_on_colour(600, (1, 1), false, false, &[]);
+        let word = 0x4000_0000 + 600 * 0x100;
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert!(passes[0].general[0] && !passes[0].feedback[0], "{log:?}");
+        assert!(log.contains(&format!("use image {word} Color")) && !log.contains(&format!("use image {word} Write")), "{log:?}");
+        let (verdict, log, _) = storage_on_colour(601, (0, 1), false, false, &[Ready]);
+        assert_eq!(verdict, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED), "{log:?}");
+        assert_eq!(asked(&log), 0);
+        let (verdict, log, passes) = storage_on_colour(602, (0, 1), true, false, &[Ready]);
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        let word = 0x4000_0000 + 602 * 0x100;
+        assert!(passes[0].general[0] && passes[0].feedback[0], "{log:?}");
+        assert!(log.contains(&format!("use image {word} Color")) && !log.contains(&format!("use image {word} Write")), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("COLOR")), "{log:?}");
+        let (verdict, log, _) = storage_on_colour(603, (0, 1), true, false, &[Unavailable]);
+        assert_eq!(verdict, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED), "{log:?}");
+        let (verdict, _, passes) = storage_on_colour(604, (0, 1), true, false, &[Remake, Ready]);
+        assert_eq!((verdict, passes[0].feedback[0]), (Verdict::Done, true));
+    }
+
+    /// R2: a storage view of the depth attachment's image has no PC way (a depth image is made without STORAGE): the name stays, loop or not.
+    #[test]
+    fn covcb2t2m3_storage_on_depth_stays_refused() {
+        for loop_on in [false, true] {
+            let _modes = crate::gpu::offer_modes::test_scope::without_device();
+            let mut r = rig();
+            if loop_on {
+                r.msaa.set(Some(Capabilities { attachment_feedback_loop: true, ..Default::default() }));
+            }
+            let mut p = (*program(vec![named(GfxStage::Pixel, 1, BindKind::Image), named(GfxStage::Pixel, 2, BindKind::Sampler)], true)).clone();
+            p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
+            p.ps_early_tests = true;
+            r.store = Store(Ok(Arc::new(p)));
+            let word = DEPTH_WORD;
+            let mut ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::StorageImage(0)), bind(4, BindingKind::Image(1)), bind(5, BindingKind::Sampler(2))],
+                vec![Resolved::Image(Tsharp::decode(&[word, 0, 1, 9 << 28 | 0x924, 0, 0, 0, 0])), Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, 9 << 28 | 0x924, 0, 0, 0, 0])), Resolved::Sampler([2, 0, 0, 0])]);
+            ps.written = vec![true, false, false];
+            *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(ps))));
+            let mut regs = regs_with_depth(0x10d0980000, zctl(3), false);
+            // (The early-test bit the program's `ps_early_tests` is checked against; DB_DEPTH_CONTROL stays the depth test and write of `zctl`.)
+            set(&mut regs, 0x2880C, 1 << 12);
+            assert_eq!(r.auto(&regs), Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED));
+        }
+    }
+
+    /// R5: a depth target whose level 1 is rendered while level 0 is sampled (a Hi-Z chain), the plane written: no pre-draw copy; the depth image is held in
+    /// GENERAL for the instance, the texture is read in GENERAL by an ordinary descriptor, and the image's one use is the attachment's.
+    pub(super) const HIZ_BASE: u64 = 0x1202590000;
+    pub(super) const HIZ_WORD: u32 = (HIZ_BASE >> 8) as u32;
+
+    pub(super) fn hiz_regs(write: bool) -> Regs {
+        let mut r = regs_with_depth(0x10d0980000, if write { zctl(3) } else { 2 | (3 << 4) }, false);
+        for (addr, v) in [(0x28048, HIZ_WORD), (0x28068, (HIZ_BASE >> 40) as u32), (0x28050, HIZ_WORD), (0x28070, (HIZ_BASE >> 40) as u32)] {
+            set(&mut r, addr, v);
+        }
+        r
+    }
+
+    fn hiz_draw(n: u64, sampled_level: u32, write: bool) -> (Verdict, Vec<String>) {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = rig();
+        r.imgs.depth_words.push(HIZ_WORD);
+        script_textured(&mut r, HIZ_WORD, 0x10_0100);
+        let tex_view = 0xD000_0000 + n;
+        r.imgs.views.push(((HIZ_WORD, 0), tex_view));
+        let depth = |levels| ViewInfo { image: vk::Image::from_raw(u64::from(HIZ_WORD)), base: HIZ_BASE, levels, layers: (0, 1), aspect: vk::ImageAspectFlags::DEPTH.as_raw(), volume: false };
+        note_view(vk::ImageView::from_raw(tex_view), depth((sampled_level, 1)));
+        // (The attachment view of the depth target: level 1. Each case of this module has its own attachment view number, as the fake's is the image's.)
+        note_view(vk::ImageView::from_raw(u64::from(HIZ_WORD)), depth((1, 1)));
+        let v = r.auto(&hiz_regs(write));
+        r.close();
+        (v, r.take())
+    }
+
+    #[test]
+    fn covcb2t2m3_depth_other_level_written_general() {
+        let (verdict, log) = hiz_draw(700, 0, true);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        let id = u64::from(HIZ_WORD);
+        assert_eq!(count(&log, "pre_draw_copy"), 0, "{log:#?}");
+        assert!(log.contains(&format!("depth general image {id}")), "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("begin") && l.ends_with(" general")), "{log:#?}");
+        let desc = log.iter().find(|l| l.starts_with("desc ")).unwrap();
+        assert!(desc.contains("layout: GENERAL") && !desc.contains("DepthRead"), "{desc}");
+        assert!(log.contains(&format!("use image {id} Depth {{ write: true }}")) && !log.contains(&format!("use image {id} Read")), "{log:#?}");
+    }
+
+    /// R5, what stays on the copy route: the same cell (the view the store made for the T# holds the attachment's level): the pre-draw copy of the plane.
+    #[test]
+    fn covcb2t2m3_depth_same_cell_keeps_copy() {
+        let (verdict, log) = hiz_draw(701, 1, true);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        assert_eq!(count(&log, "pre_draw_copy"), 1, "{log:#?}");
+        assert!(!log.iter().any(|l| l.starts_with("depth general")), "{log:#?}");
+    }
+
+    /// Must change nothing: a plane the draw does not write is sampled read-only on another level, the form it has always had.
+    #[test]
+    fn covcb2t2m3_depth_plane_not_written_unchanged() {
+        let (verdict, log) = hiz_draw(702, 0, false);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        assert!(!log.iter().any(|l| l.starts_with("depth general")) && count(&log, "pre_draw_copy") == 0, "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("begin") && l.ends_with(" read_only")), "{log:#?}");
+        assert!(log.iter().find(|l| l.starts_with("desc ")).unwrap().contains("DepthRead"));
+    }
+
+    #[test]
+    fn covcb2t2m3_general_depth_form_layouts() {
+        assert_eq!(rendering_layouts(DepthForm::General).1, vk::ImageLayout::GENERAL);
+        assert_eq!(DepthForm::General.layout(), Some(vk::ImageLayout::GENERAL));
+        assert!(DepthForm::General.admits((true, true)) && DepthForm::General.admits((false, false)));
+        assert_eq!(depth_use(DepthForm::General), Use::Depth { write: true });
+    }
+}
+
+/// covcb2t2m4: the second pass of render target sampling. The attachment feedback loop of a device without `unifiedImageLayouts` (the layout route), the depth
+/// attachment feedback loop in place of the pre-draw plane copy, and the multisampled and volume images (`images/tests/evict.rs`, `createinfo.rs`).
+mod covcb2t2m4 {
+    use super::covcb2t2m2f::Case;
+    use super::covcb2t2m3::{HIZ_BASE, HIZ_WORD, asked, color_case, hiz_regs, storage_on_colour};
+    use super::*;
+    use crate::gpu::native_frame::bindless::{Purpose, ViewInfo, note_view};
+    use seam::FeedbackAsk::{Ready, Remake, Unavailable};
+
+    const LOOP_LAYOUT: vk::ImageLayout = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+
+    /// The device reports a loop without `unifiedImageLayouts` (`optimal`) or with it.
+    fn caps(optimal: bool) -> Capabilities {
+        Capabilities { attachment_feedback_loop: true, feedback_loop_optimal: optimal, ..Default::default() }
+    }
+
+    /// Row FBL-OPTIMAL-COLOUR (Vulkan, Render Pass: "The corresponding attachment is in the VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT layout"): the same
+    /// cell on a device without `unifiedImageLayouts`: the attachment and the sampled view are in the loop layout, no structure is asked for (the pass says so:
+    /// `loop_optimal`), the image's one use is the attachment's, the colour mask of the draw is set, the key purpose is the loop's own.
+    #[test]
+    fn covcb2t2m4_colour_same_cell_layout_route() {
+        let mut c = color_case(800, true, &[Ready]);
+        c.optimal = true;
+        let (verdict, log, passes) = c.run();
+        let word = c.word();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert!(passes[0].feedback[0] && passes[0].general[0] && passes[0].loop_optimal && !passes[0].depth_feedback, "{log:?}");
+        assert!(log.contains(&format!("loop image {word}")) && log.contains(&format!("use image {word} Color")), "{log:?}");
+        assert!(!log.contains(&format!("shared image {word}")) && !log.contains(&format!("use image {word} Read")), "{log:?}");
+        let desc = log.iter().find(|l| l.starts_with("desc")).unwrap();
+        assert!(desc.contains("layout: ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT"), "{desc}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("COLOR")), "{log:?}");
+        // The remake of an image without the usage: the same two answers as the GENERAL route (the draw is prepared again).
+        let mut c = color_case(801, true, &[Remake, Ready]);
+        c.optimal = true;
+        let (verdict, log, passes) = c.run();
+        assert_eq!((verdict, asked(&log), passes.len()), (Verdict::Done, 2, 1), "{log:?}");
+        let mut c = color_case(802, true, &[Remake, Remake]);
+        c.optimal = true;
+        assert_eq!(c.run().0, Verdict::Skip(refusal::FEEDBACK_REMAKE));
+    }
+
+    /// Must change nothing: with `unifiedImageLayouts` the same draw is in GENERAL with the structure's route (the pass says `loop_optimal` false); another cell of the
+    /// image on the layout route is a disjoint read, GENERAL and not the loop layout, with no store question and no mask bit.
+    #[test]
+    fn covcb2t2m4_unified_route_and_disjoint_cells_unchanged() {
+        let (verdict, log, passes) = color_case(803, true, &[Ready]).run();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert!(!passes[0].loop_optimal && passes[0].feedback[0], "{log:?}");
+        assert!(log.iter().find(|l| l.starts_with("desc")).unwrap().contains("layout: GENERAL"), "{log:?}");
+        let mut beside = Case::new(804, 1, (0, 0));
+        beside.loop_on = true;
+        beside.optimal = true;
+        beside.ask = vec![Ready];
+        let (verdict, log, passes) = beside.run();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert_eq!((passes[0].general[0], passes[0].feedback[0]), (true, false), "{log:?}");
+        assert!(log.contains(&format!("shared image {}", beside.word())) && !log.iter().any(|l| l.starts_with("loop image")), "{log:?}");
+        assert!(log.iter().find(|l| l.starts_with("desc")).unwrap().contains("layout: GENERAL"), "{log:?}");
+        assert_eq!(asked(&log), 0, "{log:?}");
+    }
+
+    /// Row FBL-OPTIMAL-STORAGE: the loop layout allows only "read-only access in a shader as a sampled image, combined image/sampler, or input attachment"
+    /// (Vulkan, Image Layouts), so on the layout route a storage view on the attachment's cell has no PC way and keeps `storage_image_aliased`, the store not asked;
+    /// a storage view on another level is GENERAL beside the attachment, as before.
+    #[test]
+    fn covcb2t2m4_storage_on_the_loop_cell_is_refused_on_the_layout_route() {
+        let (verdict, log, _) = storage_on_colour(810, (0, 1), true, true, &[Ready]);
+        assert_eq!(verdict, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED), "{log:?}");
+        assert_eq!(asked(&log), 0, "{log:?}");
+        let (verdict, log, passes) = storage_on_colour(811, (1, 1), true, true, &[Ready]);
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert!(passes[0].general[0] && !passes[0].feedback[0], "{log:?}");
+        // (And on the unified route the meeting storage view is the loop, as in covcb2t2m3.)
+        let (verdict, _, passes) = storage_on_colour(812, (0, 1), true, false, &[Ready]);
+        assert_eq!((verdict, passes[0].feedback[0]), (Verdict::Done, true));
+    }
+
+    /// A draw of the depth target `HIZ_WORD` (levels `view`: the attachment's, `sampled`: the texture's) on a device `caps`, the store answering `ask`.
+    fn hiz_loop_draw(n: u64, sampled_level: u32, write: bool, caps: Option<Capabilities>, ask: &[seam::FeedbackAsk]) -> (Verdict, Vec<String>, Vec<PassViews>) {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = rig();
+        if let Some(c) = caps {
+            r.msaa.set(Some(c));
+        }
+        r.imgs.feedback = ask.to_vec();
+        r.imgs.depth_words.push(HIZ_WORD);
+        script_textured(&mut r, HIZ_WORD, 0x10_0100);
+        let tex_view = 0xD100_0000 + n;
+        r.imgs.views.push(((HIZ_WORD, 0), tex_view));
+        let depth = |levels| ViewInfo { image: vk::Image::from_raw(u64::from(HIZ_WORD)), base: HIZ_BASE, levels, layers: (0, 1), aspect: vk::ImageAspectFlags::DEPTH.as_raw(), volume: false };
+        note_view(vk::ImageView::from_raw(tex_view), depth((sampled_level, 1)));
+        note_view(vk::ImageView::from_raw(u64::from(HIZ_WORD)), depth((1, 1)));
+        let v = r.auto(&hiz_regs(write));
+        r.close();
+        let passes = r.passes.borrow().clone();
+        (v, r.take(), passes)
+    }
+
+    /// Row DEPTH-SAME-CELL (Vulkan, Render Pass: a feedback loop attachment may be a depth-stencil attachment, enabled by `vkCmdSetAttachmentFeedbackLoopEnableEXT`
+    /// with the aspect, and by VkAttachmentFeedbackLoopInfoEXT in GENERAL): the plane the draw writes is read on the cell the attachment renders into: no pre-draw
+    /// copy, the depth image in GENERAL for the instance with the loop on its attachment, the descriptor a plain GENERAL one, the depth bit in the mask.
+    #[test]
+    fn covcb2t2m4_depth_same_cell_runs_the_feedback_loop() {
+        let (verdict, log, passes) = hiz_loop_draw(900, 1, true, Some(caps(false)), &[Ready]);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        let id = u64::from(HIZ_WORD);
+        assert_eq!((count(&log, "pre_draw_copy"), asked(&log)), (0, 1), "{log:#?}");
+        assert!(log.contains(&format!("depth general image {id}")), "{log:#?}");
+        assert!(passes[0].depth_feedback && !passes[0].loop_optimal && passes[0].depth_form == DepthForm::General, "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("begin") && l.ends_with(" general")), "{log:#?}");
+        let desc = log.iter().find(|l| l.starts_with("desc ")).unwrap();
+        assert!(desc.contains("layout: GENERAL") && !desc.contains("DepthRead"), "{desc}");
+        assert!(log.contains(&format!("use image {id} Depth {{ write: true }}")) && !log.contains(&format!("use image {id} Read")), "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("DEPTH") && !l.contains("COLOR")), "{log:#?}");
+    }
+
+    /// The same on a device without `unifiedImageLayouts`: the depth image is held in the loop layout (`DepthForm::LoopOptimal`), the descriptor names it, and the
+    /// pass says it is the layout that enables the loop.
+    #[test]
+    fn covcb2t2m4_depth_same_cell_layout_route() {
+        let (verdict, log, passes) = hiz_loop_draw(901, 1, true, Some(caps(true)), &[Ready]);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        let id = u64::from(HIZ_WORD);
+        assert_eq!(count(&log, "pre_draw_copy"), 0, "{log:#?}");
+        assert!(log.contains(&format!("depth loop image {id}")) && !log.iter().any(|l| l.starts_with("depth general")), "{log:#?}");
+        assert!(passes[0].depth_feedback && passes[0].loop_optimal && passes[0].depth_form == DepthForm::LoopOptimal, "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("begin") && l.ends_with(" loop_optimal")), "{log:#?}");
+        let desc = log.iter().find(|l| l.starts_with("desc ")).unwrap();
+        assert!(desc.contains("layout: ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT") && !desc.contains("DepthRead"), "{desc}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("DEPTH")), "{log:#?}");
+    }
+
+    /// The store's answers for the depth image: `Unavailable` (the shape has no usage, a multisampled image, a device that does not list it) keeps the copy route
+    /// with no mask bit; `Remake` prepares the draw again and a second `Remake` is `texture_is_target:feedback_remake`; a device without the loop never asks.
+    #[test]
+    fn covcb2t2m4_depth_same_cell_store_answers() {
+        let (verdict, log, passes) = hiz_loop_draw(902, 1, true, Some(caps(false)), &[Unavailable]);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        assert_eq!((count(&log, "pre_draw_copy"), asked(&log)), (1, 1), "{log:#?}");
+        assert!(!passes[0].depth_feedback && !log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("DEPTH")), "{log:#?}");
+        let (verdict, log, passes) = hiz_loop_draw(903, 1, true, Some(caps(false)), &[Remake, Ready]);
+        assert_eq!((verdict, asked(&log), passes.len(), passes[0].depth_feedback), (Verdict::Done, 2, 1, true), "{log:#?}");
+        let (verdict, log, passes) = hiz_loop_draw(904, 1, true, Some(caps(false)), &[Remake, Remake]);
+        assert_eq!((verdict, passes.len()), (Verdict::Skip(refusal::FEEDBACK_REMAKE), 0), "{log:#?}");
+        let (verdict, log, _) = hiz_loop_draw(905, 1, true, None, &[Ready]);
+        assert_eq!((verdict, count(&log, "pre_draw_copy"), asked(&log)), (Verdict::Done, 1, 0), "{log:#?}");
+    }
+
+    /// Must change nothing: a plane on another level is the GENERAL form with no loop (the store is not asked, no mask bit); a plane the draw does not write is
+    /// read read-only; on either device.
+    #[test]
+    fn covcb2t2m4_depth_other_level_and_unwritten_plane_unchanged() {
+        for optimal in [false, true] {
+            let (verdict, log, passes) = hiz_loop_draw(906, 0, true, Some(caps(optimal)), &[Ready]);
+            assert_eq!(verdict, Verdict::Done, "{log:#?}");
+            assert_eq!((asked(&log), count(&log, "pre_draw_copy")), (0, 0), "{log:#?}");
+            assert!(!passes[0].depth_feedback && passes[0].depth_form == DepthForm::General, "{log:#?}");
+            assert!(!log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("DEPTH")), "{log:#?}");
+            let (verdict, log, passes) = hiz_loop_draw(907, 1, false, Some(caps(optimal)), &[Ready]);
+            assert_eq!(verdict, Verdict::Done, "{log:#?}");
+            assert_eq!((asked(&log), count(&log, "pre_draw_copy")), (0, 0), "{log:#?}");
+            assert_eq!(passes[0].depth_form, DepthForm::ReadOnly, "{log:#?}");
+        }
+    }
+
+    /// The stencil plane of the attachment's image read while the draw writes stencil: the stencil bit of the mask, and the depth bit when the depth plane is the
+    /// one read; a T# that is neither plane (no plane answer from the store) keeps `texture_is_target:depth_written` and the store is not asked.
+    #[test]
+    fn covcb2t2m4_depth_plane_masks_and_a_view_of_both_aspects() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        for (sample_depth, regs, bit) in [
+            (true, regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false), "DEPTH"),
+            (false, regs_stencil_masks(0x80, 0x80), "STENCIL"),
+        ] {
+            let mut r = rig();
+            r.msaa.set(Some(caps(false)));
+            r.imgs.feedback = vec![Ready];
+            if sample_depth {
+                r.imgs.depth_words.push(DEPTH_WORD);
+            } else {
+                r.imgs.stencil_words.push(DEPTH_WORD);
+            }
+            script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+            assert_eq!(r.auto(&regs), Verdict::Done);
+            r.close();
+            let log = r.take();
+            assert_eq!(count(&log, "pre_draw_copy"), 0, "{bit}: {log:#?}");
+            let mask = log.iter().find(|l| l.starts_with("feedback_mask")).unwrap_or_else(|| panic!("{bit}: {log:#?}"));
+            assert!(mask.contains(bit) && !mask.contains(if sample_depth { "STENCIL" } else { "DEPTH" }) && !mask.contains("COLOR"), "{bit}: {mask}");
+        }
+        let mut r = rig();
+        r.msaa.set(Some(caps(false)));
+        r.imgs.feedback = vec![Ready];
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        let verdict = r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false));
+        r.close();
+        assert_eq!(verdict, Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+        assert_eq!(asked(&r.take()), 0);
+    }
+
+    /// The pure eligibility of the depth loop, every value of what it reads: only one plane (DEPTH or STENCIL, never both nor none), one sample, no clear
+    /// pending, the plane written.
+    #[test]
+    fn covcb2t2m4_depth_loop_shape_every_value() {
+        let (d, s) = (vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL);
+        for aspect in [d, s, d | s, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::empty()] {
+            for samples in [1u32, 2, 4, 8] {
+                for clear in [false, true] {
+                    for written in [false, true] {
+                        let expect = (aspect == d || aspect == s) && samples == 1 && !clear && written;
+                        assert_eq!(depth_loop_shape(aspect, samples, clear, written), expect, "{aspect:?} x{samples} clear {clear} written {written}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The descriptor layout and key purpose of a sampled view: not shared, the read-only ones as ever; held in GENERAL, `Sampled`; held in the loop layout, its
+    /// own purpose, with an array and an sRGB form each (one key names one layout).
+    #[test]
+    fn covcb2t2m4_sampled_layout_and_loop_purposes() {
+        let g = Some(vk::ImageLayout::GENERAL);
+        let l = Some(LOOP_LAYOUT);
+        assert_eq!(sampled_layout(false, None), (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, Purpose::SampledReadOnly));
+        assert_eq!(sampled_layout(true, None), (vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, Purpose::DepthRead));
+        for depth in [false, true] {
+            assert_eq!(sampled_layout(depth, g), (vk::ImageLayout::GENERAL, Purpose::Sampled));
+            assert_eq!(sampled_layout(depth, l), (LOOP_LAYOUT, Purpose::SampledLoop));
+        }
+        assert_eq!(Purpose::SampledLoop.array_of(), Purpose::SampledLoopArray);
+        assert_eq!(Purpose::SampledLoop.srgb_of(), Purpose::SampledLoopSrgb);
+        assert_eq!(Purpose::SampledLoop.array_of().srgb_of(), Purpose::SampledLoopArraySrgb);
+        let all = [Purpose::Sampled, Purpose::SampledReadOnly, Purpose::DepthRead, Purpose::SampledLoop, Purpose::SampledLoopArray, Purpose::SampledLoopSrgb, Purpose::SampledLoopArraySrgb];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(*a as u32, *b as u32);
+            }
+        }
+    }
+
+    /// The rendering info of a pass (`pass_attachments`): the GENERAL route chains the feedback structure on a fed-back colour slot and on both depth and stencil infos
+    /// of a fed-back depth attachment, in GENERAL; the layout route chains nothing (VUID-VkAttachmentFeedbackLoopInfoEXT-unifiedImageLayouts-10782) and names the loop
+    /// layout; a slot that is not fed back, in either route, has no chain and the layout it always had.
+    #[test]
+    fn covcb2t2m4_pass_attachments_layouts_and_chains() {
+        let colors = vec![Some((vk::ImageView::from_raw(1), ColorLoad::Load)), Some((vk::ImageView::from_raw(2), ColorLoad::Load)), None];
+        let on = targets::AttachmentFeedbackLoopInfo::ENABLED;
+        let marker: *const targets::AttachmentFeedbackLoopInfo = &on;
+        let views = |optimal: bool, depth_feedback: bool, form: DepthForm| PassViews {
+            area: (0, 0, 4, 4), layers: 1, colors: colors.clone(), general: [true, true, false, false, false, false, false, false],
+            feedback: [true, false, false, false, false, false, false, false], depth_feedback, loop_optimal: optimal, resolves: Vec::new(),
+            depth: Some((vk::ImageView::from_raw(9), true, true)), depth_load: DepthLoad::default(), depth_form: form,
+        };
+        // GENERAL route.
+        let (c, d) = pass_attachments(&views(false, true, DepthForm::General), marker);
+        assert_eq!((c[0].image_layout, c[0].p_next.cast::<targets::AttachmentFeedbackLoopInfo>()), (vk::ImageLayout::GENERAL, marker));
+        assert_eq!((c[1].image_layout, c[1].p_next.is_null()), (vk::ImageLayout::GENERAL, true), "shared, not fed back: no chain");
+        assert!(c[2].p_next.is_null());
+        let ([depth, stencil], _, _) = d.unwrap();
+        assert_eq!((depth.image_layout, stencil.image_layout), (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL));
+        assert!(depth.p_next.cast::<targets::AttachmentFeedbackLoopInfo>() == marker && stencil.p_next.cast::<targets::AttachmentFeedbackLoopInfo>() == marker);
+        // Layout route.
+        let (c, d) = pass_attachments(&views(true, true, DepthForm::LoopOptimal), marker);
+        assert_eq!((c[0].image_layout, c[0].p_next.is_null()), (LOOP_LAYOUT, true));
+        assert_eq!((c[1].image_layout, c[1].p_next.is_null()), (vk::ImageLayout::GENERAL, true), "the other cell's slot stays GENERAL");
+        let ([depth, stencil], _, _) = d.unwrap();
+        assert_eq!((depth.image_layout, stencil.image_layout), (LOOP_LAYOUT, LOOP_LAYOUT));
+        assert!(depth.p_next.is_null() && stencil.p_next.is_null());
+        // No loop anywhere: nothing chained, the layouts of before.
+        let mut v = views(false, false, DepthForm::Attachment);
+        v.feedback = [false; 8];
+        let (c, d) = pass_attachments(&v, marker);
+        assert!(c.iter().all(|a| a.p_next.is_null()));
+        let ([depth, _], _, _) = d.unwrap();
+        assert_eq!((depth.image_layout, depth.p_next.is_null()), (vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true));
+    }
+
+    /// The depth forms of the loop: the layout route's form names the loop layout and joins any draw; `rendering_layouts` and `depth_use` agree with it.
+    #[test]
+    fn covcb2t2m4_loop_depth_form_layouts() {
+        assert_eq!(rendering_layouts(DepthForm::LoopOptimal).1, LOOP_LAYOUT);
+        assert_eq!(DepthForm::LoopOptimal.layout(), Some(LOOP_LAYOUT));
+        assert!(DepthForm::LoopOptimal.admits((true, true)) && DepthForm::LoopOptimal.admits((false, false)));
+        assert_eq!(depth_use(DepthForm::LoopOptimal), Use::Depth { write: true });
+        assert_eq!(rendering_layouts(DepthForm::General).1, vk::ImageLayout::GENERAL);
+    }
+}
+
+// ---- ALIAS-07c: the cover proof of a colour draw, live and replay --------------------------------------------------------------------------
+
+/// A pixel stage that exports the constant 1 to slot 0 (`psfillproof::PsExports`).
+fn constant_export() -> Arc<crate::gpu::native_frame::psfillproof::PsExports> {
+    use crate::gpu::native_frame::psfillproof::{PsExports, SlotExport, Word};
+    let mut slots = [None; 8];
+    slots[0] = Some(SlotExport { compr: false, en: 0xF, srcs: [Some(Word::Const(1)), None, None, None] });
+    Arc::new(PsExports { slots })
+}
+
+fn cover_draw(live: bool, partner: bool, vs_cover: Option<StageCover>) -> (Verdict, Vec<Option<bool>>, Vec<&'static str>, u32) {
+    let base = 0x10d0980000;
+    let mut r = rig();
+    r.live = live;
+    r.imgs.word_partner = partner;
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+    let mut ps = ps.unwrap();
+    ps.ps_exports = Some(constant_export());
+    if let Some(c) = vs_cover {
+        vs.cover = c;
+    }
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    r.store = Store(Ok(program(named, true)));
+    let before = COVER_PREPARED.with(|c| c.get());
+    let v = r.auto(&regs_with(base));
+    let asked = COVER_PREPARED.with(|c| c.get()) - before;
+    (v, r.imgs.armed.clone(), r.imgs.cover_why.clone(), asked)
+}
+
+#[test]
+fn alias07c_live_a_full_screen_triangle_arms_the_word_in_live_and_in_replay() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for live in [true, false] {
+        let (v, armed, why, asked) = cover_draw(live, true, None);
+        assert_eq!(v, Verdict::Done, "live {live}");
+        assert_eq!(asked, 1, "live {live}: a colour slot with an HTILE partner asks the stages for their cover proof");
+        assert_eq!(armed, vec![Some(true)], "live {live}: the big triangle covers the whole target, from the draw's own state");
+        assert!(why.is_empty(), "live {live}");
+    }
+}
+
+#[test]
+fn alias07c_live_a_draw_the_proof_cannot_give_is_cover_unproven_with_its_coverproof_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    // A vertex program whose position needs a fetch the live path cannot read (`cover_vs_load`) keeps the refusal and names it.
+    let (v, armed, why, _) = cover_draw(true, true, Some(StageCover::Vertex(Err(coverproof::name::VS_LOAD))));
+    assert_eq!(v, Verdict::Done);
+    assert_eq!(armed, vec![None]);
+    assert_eq!(why, vec![coverproof::name::VS_LOAD]);
+}
+
+#[test]
+fn alias07c_live_no_htile_partner_asks_no_cover_and_changes_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    // Live, no partner: the stages are prepared without the cover proof (the draw is exactly the draw it was), so a colour draw's cover is unproven.
+    let (v, armed, _, asked) = cover_draw(true, false, None);
+    assert_eq!(v, Verdict::Done);
+    assert_eq!(asked, 0, "no partner, no cover proof asked of the stages");
+    assert_eq!(armed.len(), 1, "the arm call is still made; the store ignores a target with no partner");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Depth and stencil copies (covdbs4): DB_RENDER_CONTROL.DEPTH_COPY and STENCIL_COPY through the copy form
+// ---------------------------------------------------------------------------------------------
+
+/// The copy form the fake store answers: vertex 77, plane fetch fragment 78, the plane set's layouts 21 and 22.
+fn copy_answer(r: &Rig, plane: rdna::kernels::plane_copy::Plane, geometry: Option<u64>) -> super::super::forms::Form {
+    // The copy form keeps the stored program's vertex bindings (the copy replaces the pixel stage only).
+    let base = r.store.0.clone().expect("the rig's stored program");
+    let bind = super::super::issue::seam::CopyBind { layout: vk::PipelineLayout::from_raw(21), set_layout: vk::DescriptorSetLayout::from_raw(22) };
+    let mut p = super::super::forms_copy::copy_program(&base, plane, vk::ShaderEXT::from_raw(77), geometry.map(vk::ShaderEXT::from_raw), vk::ShaderEXT::from_raw(78), bind, false);
+    super::super::forms::Form::Ready(Arc::new(p))
+}
+
+/// The registers of a depth copy: the rig's draw, a one-component float colour slot 0, a depth plane that is neither tested nor written, DEPTH_COPY or
+/// STENCIL_COPY (`db`).
+fn copy_regs(db: u32) -> Regs {
+    let mut regs = regs_with_depth(0x10d0980000, 0, false);
+    // COLOR_32, FLOAT: the one-component colour surface the depth copy writes.
+    set(&mut regs, 0x28C70, (4 << 2) | (7 << 8) | (1 << 18));
+    set(&mut regs, 0x28000, db);
+    regs
+}
+
+/// A depth copy draw is drawn through the copy form: the form is asked for once with the plane's kernel, its vertex and fragment objects are bound in
+/// place of the stored program's, the game's pixel textures are not bound, the plane's view is set 1 of the form's extended layout, and the depth image is
+/// held read-only while it is sampled. Must change nothing: the same draw without the copy bit asks for no form, binds the stored program and sets no set 1.
+#[test]
+fn covdbs4_copy_draw_binds_kernel_and_plane_set() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    use rdna::kernels::plane_copy::{CopyKernel, Plane};
+    let run = |db: u32| {
+        let mut r = rig();
+        script_rect(&mut r);
+        ASKED_COPIES.with(|a| a.borrow_mut().clear());
+        COPY_ANSWER.with(|a| *a.borrow_mut() = Some(copy_answer(&r, Plane::Depth, None)));
+        let regs = copy_regs(db);
+        let verdict = r.auto(&regs);
+        r.close();
+        (verdict, r.take())
+    };
+    let (verdict, log) = run(0x10 | 4);
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    let kernel = CopyKernel { plane: Plane::Depth, ms: false, arrayed: false, float32_exact: super::super::images::plane_float32_exact() };
+    assert_eq!(ASKED_COPIES.with(|a| a.borrow().clone()), vec![(false, kernel, rdna::translate::PaForm::default(), false)]);
+    assert!(log.iter().any(|l| l == "shaders 77 Some(78)"), "{log:#?}");
+    assert!(log.iter().any(|l| l.starts_with("plane_view") && l.contains("DEPTH")), "{log:#?}");
+    // Set 1 of the extended layout holds the plane's view; the game's pixel textures are not bound.
+    assert_eq!(log.iter().filter(|l| l.starts_with("set 22 1 ") && l.contains("DepthRead")).count(), 1, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("desc ")).map(|l| l.matches("Image {").count()).sum::<usize>(), 0, "{log:#?}");
+    assert_eq!(count(&log, "draw"), 1, "{log:#?}");
+    // Two copy draws of the same plane are one rendering instance and bind the plane each.
+    let mut r = rig();
+    script_rect(&mut r);
+    COPY_ANSWER.with(|a| *a.borrow_mut() = Some(copy_answer(&r, Plane::Depth, None)));
+    let regs = copy_regs(0x10 | 4);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    assert_eq!(r.auto(&regs), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert_eq!(count(&log, "draw"), 2, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("set 22 1 ")).count(), 2, "{log:#?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("begin")).count(), 1, "{log:#?}");
+    // The stencil copy asks for the stencil kernel.
+    let mut r = rig();
+    script_rect(&mut r);
+    ASKED_COPIES.with(|a| a.borrow_mut().clear());
+    COPY_ANSWER.with(|a| *a.borrow_mut() = Some(copy_answer(&r, Plane::Stencil, None)));
+    let mut regs = regs_with_depth(0x10d0980000, 0, true);
+    set(&mut regs, 0x28C70, (1 << 2) | (4 << 8) | (1 << 18));
+    set(&mut regs, 0x28000, 0x10 | 8);
+    let verdict = r.auto(&regs);
+    let log = r.take();
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    assert_eq!(ASKED_COPIES.with(|a| a.borrow().clone()), vec![(false, CopyKernel { plane: Plane::Stencil, ms: false, arrayed: false, float32_exact: kernel.float32_exact }, rdna::translate::PaForm::default(), false)]);
+    assert!(log.iter().any(|l| l.starts_with("plane_view") && l.contains("STENCIL")), "{log:#?}");
+    // A form still being built holds the draw back; one the builder refused names itself. Nothing is drawn.
+    for (answer, name) in [(super::super::forms::Form::Pending, "form_pending"), (super::super::forms::Form::Refused("copy_layered_unoffered"), "copy_layered_unoffered")] {
+        let mut r = rig();
+        script_rect(&mut r);
+        COPY_ANSWER.with(|a| *a.borrow_mut() = Some(answer));
+        assert_eq!(r.auto(&copy_regs(0x10 | 4)), Verdict::Skip(name));
+        assert!(r.take().iter().all(|l| !l.starts_with("draw")));
+    }
+    // Must change nothing: the same draw without a copy bit (and with the copy parameters set) asks for no form and binds the stored program.
+    for db in [0x10u32, 0x10 | 0xF80] {
+        ASKED_COPIES.with(|a| a.borrow_mut().clear());
+        let (verdict, log) = run(db);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        assert!(ASKED_COPIES.with(|a| a.borrow().is_empty()));
+        assert!(log.iter().any(|l| l == "shaders 11 Some(12)"), "{log:#?}");
+        assert!(!log.iter().any(|l| l.starts_with("plane_view") || l.starts_with("set 22")), "{log:#?}");
+    }
+}
+
+/// A copy replaces the game's pixel stage, so the stage must have no effect but its colour: the exports and kill of DB_SHADER_CONTROL, alpha to mask, a
+/// memory write (or one not shown) and a pixel stage that is not invoked each stop the draw by name; a plain one passes. WhatIf names itself.
+#[test]
+fn covdbs4_copy_program_effects() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let pair = |_: u64| {
+        let (vertex, pixel, _) = textured(0x1000, 0x10_0100);
+        StagePair { vertex, pixel, instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX, pixel_off: None, copy: false }
+    };
+    let regs_of = |shader: u32, db: u32| {
+        let mut r = regs_with_depth(0x10d0980000, 0, false);
+        set(&mut r, 0x2880C, shader);
+        set(&mut r, 0x28000, db);
+        r
+    };
+    // A plain pixel stage passes, takes the stage out of the pair and keeps its hash for the store's key.
+    let mut p = pair(0);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0, 0x10 | 4)), Ok(()));
+    assert!(p.copy && p.pixel.is_none() && p.pixel_off == Some(0xbb));
+    // Each effect bit: Z_EXPORT 0, STENCIL_TEST_VAL 1, STENCIL_OP_VAL 2, KILL 6, COVERAGE_TO_MASK 7, MASK_EXPORT 8.
+    for bit in [0u32, 1, 2, 6, 7, 8] {
+        let mut p = pair(0);
+        assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(1 << bit, 0x10 | 4)), Err(targets::refusal::DB_COPY_PROGRAM_EFFECTS), "DB_SHADER_CONTROL bit {bit}");
+        assert!(!p.copy);
+    }
+    // A memory write, or a program whose writes are not shown.
+    for writes in [Some(true), None] {
+        let mut p = pair(0);
+        p.pixel.as_mut().unwrap().writes_memory = writes;
+        assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0, 0x10 | 4)), Err(targets::refusal::DB_COPY_PROGRAM_EFFECTS), "{writes:?}");
+    }
+    // A pixel stage that is not invoked (PS_INVOKE_DISABLE with the plane bound) leaves nothing to write the colour.
+    let mut p = pair(0);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0, PS_INVOKE_DISABLE | 4)), Err(targets::refusal::DB_COPY_PROGRAM_EFFECTS));
+    // WhatIf has no receipt for the copy form.
+    let mut p = pair(0);
+    assert_eq!(dbcopy::take_pixel::<true>(&mut p, &regs_of(0, 0x10 | 4)), Err(targets::refusal::DB_COPY_WHAT_IF));
+    // Must change nothing: a draw with no copy bit keeps its pixel stage whatever its program does, WhatIf included.
+    for shader in [0u32, 1, 1 << 6, 0x1C7] {
+        for what_if in [false, true] {
+            let mut p = pair(0);
+            let r = regs_of(shader, 0x10 | 0xF80);
+            let done = if what_if { dbcopy::take_pixel::<true>(&mut p, &r) } else { dbcopy::take_pixel::<false>(&mut p, &r) };
+            assert_eq!(done, Ok(()));
+            assert!(!p.copy && p.pixel.is_some() && p.pixel_off.is_none());
+        }
+    }
+}
+
+/// covdbs4c: the game's own export is what the copy replaces. The game's pixel stage must write colour slot 0 (its export mask and SPI_SHADER_COL_FORMAT's
+/// nibble 0) and no other written slot, as radeonsi's copy program exports MRT0 alone; a draw with no pixel program has no export at all. Each is
+/// `db_copy_target`. Must change nothing: slot 0 alone passes, and a second export whose format nibble is 0 is no written slot.
+#[test]
+fn covdbs4_copy_game_export() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let pair = |mrt_mask: u32| {
+        let (vertex, mut pixel, _) = textured(0x1000, 0x10_0100);
+        pixel.as_mut().unwrap().mrt_mask = mrt_mask;
+        StagePair { vertex, pixel, instance: Instance::NoSlot, header: None, slot_check: None, key: None, key_indirect: None, key_rt: None, key_rt_indirect: None, deferred: None, presence: u32::MAX, pixel_off: None, copy: false }
+    };
+    let regs_of = |col_format: u32| {
+        let mut r = regs_with_depth(0x10d0980000, 0, false);
+        // Every slot's channels are enabled (CB_TARGET_MASK and CB_SHADER_MASK), so the export mask and the format nibbles alone say which slots the game writes.
+        set(&mut r, 0x28238, 0xFFFF_FFFF);
+        set(&mut r, 0x2823C, 0xFFFF_FFFF);
+        set(&mut r, 0x28714, col_format);
+        set(&mut r, 0x28000, 0x10 | 4);
+        r
+    };
+    let target = Err(targets::refusal::DB_COPY_TARGET);
+    // Slot 0 alone.
+    let mut p = pair(0b1);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0x4)), Ok(()));
+    assert!(p.copy);
+    // The game exports slot 1 only, or slots 0 and 1 with both formats set: the copy would write a slot the game does not, or leave one the game writes.
+    for (mask, col) in [(0b10, 0x40u32), (0b10, 0x44), (0b11, 0x44), (0b110, 0x444)] {
+        let mut p = pair(mask);
+        assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(col)), target, "export mask {mask:#b}, SPI_SHADER_COL_FORMAT {col:#x}");
+        assert!(!p.copy);
+    }
+    // SPI_SHADER_COL_FORMAT's nibble 0 is ZERO: the game exports nothing from slot 0.
+    let mut p = pair(0b1);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0x0)), target);
+    // A second export whose format nibble is ZERO is no written slot: slot 0 alone.
+    let mut p = pair(0b11);
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0x4)), Ok(()));
+    // No pixel program at all: no export, no source says the colour block receives the copy.
+    let mut p = pair(0b1);
+    p.pixel = None;
+    assert_eq!(dbcopy::take_pixel::<false>(&mut p, &regs_of(0x4)), target);
+    assert!(!p.copy);
+    // Must change nothing: no copy bit, any export, any pixel stage.
+    for (mask, col, none) in [(0b10u32, 0x40u32, false), (0b11, 0x44, false), (0b1, 0x0, false), (0b1, 0x4, true)] {
+        let mut p = pair(mask);
+        if none {
+            p.pixel = None;
+        }
+        let mut r = regs_of(col);
+        set(&mut r, 0x28000, 0x10 | 0xF80);
+        assert_eq!(dbcopy::take_pixel::<false>(&mut p, &r), Ok(()));
+        assert!(!p.copy && p.pixel.is_some() != none && p.pixel_off.is_none());
+    }
+}
+
+/// covdbs4c: a rect-list copy asks the store's copy form with `rect` and the draw's provoking vertex (the rect geometry stage's layer and viewport index); a
+/// copy that also needs a generated pixel-stage output (the depth offset of a point or line, POLY_OFFSET_PARA_ENABLE with a depth plane) stops by name before any
+/// form is asked (`db_copy_pixel_output`). Must change nothing: the same point draw with no offset words asks the plain form.
+#[test]
+fn covdbs4_copy_rect_and_pixel_output() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    use rdna::kernels::plane_copy::{CopyKernel, Plane};
+    use rdna::translate::PaForm;
+    let kernel = CopyKernel { plane: Plane::Depth, ms: false, arrayed: false, float32_exact: super::super::images::plane_float32_exact() };
+    let run = |setup: &dyn Fn(&mut Regs)| {
+        let mut r = rig();
+        script_rect(&mut r);
+        // The geometry stage (the rect form) and the last provoking vertex (the device states `provoking_last` offers).
+        r.msaa.set(Some(Capabilities { geometry_shader: true, provoking_last: true, ..Default::default() }));
+        ASKED_COPIES.with(|a| a.borrow_mut().clear());
+        COPY_ANSWER.with(|a| *a.borrow_mut() = Some(copy_answer(&r, Plane::Depth, Some(88))));
+        let mut regs = copy_regs(0x10 | 4);
+        setup(&mut regs);
+        let verdict = r.auto(&regs);
+        (verdict, ASKED_COPIES.with(|a| a.borrow().clone()), r.take())
+    };
+    // A rect list (type 17, and type 7), the first provoking vertex and the last.
+    for ty in [17u32, 7] {
+        for last in [false, true] {
+            let (verdict, asked, log) = run(&|regs| {
+                regs.set(Space::Uc, 0x242, ty);
+                set(regs, 0x28A6C, if ty == 7 { 3 } else { 4 });
+                let mode = targets::ctx(regs, 0x28814);
+                set(regs, 0x28814, if last { mode | 1 << 19 } else { mode & !(1 << 19) });
+            });
+            assert_eq!(verdict, Verdict::Done, "type {ty} last {last}: {log:#?}");
+            assert_eq!(asked, vec![(true, kernel, PaForm::default(), last)], "type {ty} last {last}");
+        }
+    }
+    // A triangle list is no rect form.
+    let (verdict, asked, _) = run(&|_| {});
+    assert_eq!(verdict, Verdict::Done);
+    assert_eq!(asked, vec![(false, kernel, PaForm::default(), false)]);
+    // A point list with the parallel depth offset (a nonzero front scale) and a depth plane: the offset is a pixel-stage output the copy has no form of.
+    let points = |offset: bool| move |regs: &mut Regs| {
+        regs.set(Space::Uc, 0x242, 1);
+        set(regs, 0x28A6C, 0);
+        let mode = targets::ctx(regs, 0x28814);
+        set(regs, 0x28814, mode | 1 << 13);
+        // One pixel (8 by 8 eighths, limits wide): a size of zero is its own refusal.
+        set(regs, 0x28A00, 8 | (8 << 16));
+        set(regs, 0x28A04, 0xFFFF_0000);
+        if offset {
+            set(regs, 0x28B80, 1.0f32.to_bits());
+        }
+    };
+    let (verdict, asked, log) = run(&points(true));
+    assert_eq!(verdict, Verdict::Skip(targets::refusal::DB_COPY_PIXEL_OUTPUT), "{log:#?}");
+    assert!(asked.is_empty());
+    // Must change nothing: the offset words zero (the bit alone is no output).
+    let (verdict, asked, log) = run(&points(false));
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    assert_eq!(asked.len(), 1);
 }

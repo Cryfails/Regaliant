@@ -69,6 +69,8 @@ pub(super) mod dcckeymap;
 pub(super) mod dcccompose;
 #[path = "refill_msaa.rs"]
 mod refill_msaa;
+#[path = "heldlevels.rs"]
+pub(super) mod heldlevels;
 pub(super) use refill_msaa::msaa_window;
 
 #[derive(Default)]
@@ -113,11 +115,21 @@ pub(super) struct Record {
     pub(super) alias: Vec<(u64, u64, u64)>,
     /// The cells in `cells` that are owed only because of `alias` (no buffer, CP, DMA or fill write marked them).
     pub(super) alias_only: BTreeSet<(u32, u32)>,
+    /// The cells in `cells` that are owed because no write ever put the image's texels there (`heldlevels.rs`, a never-held level: the arena's bytes are
+    /// the memory's). A volume's levels past the base are served by the refill only for these (`volume_whole`).
+    pub(super) never: BTreeSet<(u32, u32)>,
 }
 
 impl Record {
     pub(super) fn new(image: u64, grown: u64) -> Record {
-        Record { image, grown, all: false, cells: BTreeSet::new(), alias: Vec::new(), alias_only: BTreeSet::new() }
+        Record { image, grown, all: false, cells: BTreeSet::new(), alias: Vec::new(), alias_only: BTreeSet::new(), never: BTreeSet::new() }
+    }
+
+    /// Whether the volume rule of the stride check (`decide_stride`: a volume's refill takes level 0 only) stands for `want`: it does unless every
+    /// cell wanted is owed only as a never-held level (`never`), which the refill gives through the thick layout's own detile (`device_layer`,
+    /// `Layout::device_words` with the mip's depth, the route the image's creation upload takes for every level of a volume). Pure.
+    pub(super) fn volume_strict(&self, volume: bool, want: &[(u32, u32)]) -> bool {
+        volume && !(!self.all && !want.is_empty() && want.iter().all(|c| self.never.contains(c)))
     }
 
     /// The alias spans every byte of `[a, b)` is cut out of (the bytes are another home's now, or the arena's).
@@ -1343,7 +1355,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let mut sliced = None;
         if let Some((layout, lo, slice)) = layout {
-            let stride = take_stride(&mut off(), slice, layout, e.volume, &want);
+            let stride = take_stride(&mut off(), slice, layout, rec.volume_strict(e.volume, &want), &want);
             if after(RULE_STRIDE) && !stride {
                 research(evidence, name::IMAGE_MEMORY_WRITE_NOT_APPLIED, None);
             }
@@ -1439,8 +1451,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.layout_missing", Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
         };
         if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, CELL_STRIDE_ROW, CELL_STRIDE_ROW.prerequisite,
-            |evaluation| take_stride(evaluation, slice, layout, e.volume, &want),
-            || take_stride(&mut Evaluation::<SealOff>::off(), slice, layout, e.volume, &want)) {
+            |evaluation| take_stride(evaluation, slice, layout, rec.volume_strict(e.volume, &want), &want),
+            || take_stride(&mut Evaluation::<SealOff>::off(), slice, layout, rec.volume_strict(e.volume, &want), &want)) {
             ask.stopped(RULE_STRIDE, StopAt::Plan);
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.slice_invalid", Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
         }

@@ -35,6 +35,8 @@ mod covcb2t2m;
 mod covcb2t2r;
 mod covcb2t2r2a;
 pub(super) mod refill;
+mod fixlive6;
+mod fixlive6b;
 #[path = "../../issue/allwhy/what_if/wifdraw/witness_targets.rs"]
 pub(in crate::gpu::native_frame) mod witness_targets;
 mod fills;

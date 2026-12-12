@@ -90,8 +90,26 @@ pub enum Fetch {
     SampleLz(usize),
     /// A gather (`image_gather4*`): the view's base level.
     Gather,
+    /// A plain load (`image_load`, `image_load_pck`, `image_load_pck_sgn`): the view's base level (RDNA2 ISA, MIMG opcode table: "Load
+    /// element from largest miplevel in resource view"; only the `_mip` forms take a user-specified level). Vulkan `OpImageFetch`/`OpImageRead` with
+    /// no Lod operand read level 0 of the view, `level_base` (Image Level(s) Selection).
+    Base,
     /// Anything else (a load, a store, an atomic, a sampling instruction with no sampler, an unnamed opcode): the whole view.
     Whole,
+}
+
+/// The fetch one image instruction makes, by its name and the sampler resource it names (None: it fetches no texel, `image_get_resinfo` and
+/// `image_get_lod`). Pure.
+pub fn fetch_of(name: &str, sampler: Option<usize>) -> Option<Fetch> {
+    Some(match name {
+        "image_get_resinfo" | "image_get_lod" => return None,
+        n if n.starts_with("image_gather4") => Fetch::Gather,
+        // A plain load reads the view's base level (RDNA2 ISA MIMG opcode table: "Load element from largest miplevel in resource view"; the
+        // `_mip` forms take a user-specified level and stay the whole view).
+        "image_load" | "image_load_pck" | "image_load_pck_sgn" => Fetch::Base,
+        n if n.starts_with("image_sample") => sampler.map_or(Fetch::Whole, if n.split('_').skip(2).any(|m| m == "lz") { Fetch::SampleLz } else { Fetch::Sample }),
+        _ => Fetch::Whole,
+    })
 }
 
 /// The texel fetches of every image resource of a program, by resource index (`image_get_resinfo` and `image_get_lod` fetch no texel).
@@ -100,12 +118,7 @@ pub fn fetches(insts: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Vec<Vec<Fet
     for i in insts {
         let Some(&(img, smp)) = plan.inst_res.get(&i.pc) else { continue };
         let Some(slot) = out.get_mut(img) else { continue };
-        let f = match i.name() {
-            Some("image_get_resinfo" | "image_get_lod") => continue,
-            Some(n) if n.starts_with("image_gather4") => Fetch::Gather,
-            Some(n) if n.starts_with("image_sample") => smp.map_or(Fetch::Whole, if n.split('_').skip(2).any(|m| m == "lz") { Fetch::SampleLz } else { Fetch::Sample }),
-            _ => Fetch::Whole,
-        };
+        let Some(f) = i.name().and_then(|n| fetch_of(n, smp)).or_else(|| i.name().is_none().then_some(Fetch::Whole)) else { continue };
         if !slot.contains(&f) {
             slot.push(f);
         }
@@ -125,6 +138,7 @@ pub fn reach_of_fetches(fetches: &[Fetch], sampler: impl Fn(usize) -> Option<[u3
     fetches.iter().fold(LevelReach::default(), |acc, f| {
         acc.merge_use(match *f {
             Fetch::Gather => LevelReach::GATHER,
+            Fetch::Base => LevelReach::BASE,
             Fetch::Whole => LevelReach::WHOLE,
             // (The reach of a force-degamma S# is the reach of its words: the sRGB view it asks for reads the same levels. A draw or a dispatch
             // whose images are not all viewed that way refuses the sampler by name where it makes it, `StageIo::uses_of`.)

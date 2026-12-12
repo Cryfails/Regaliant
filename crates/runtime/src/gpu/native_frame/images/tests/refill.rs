@@ -107,6 +107,11 @@ impl Arn {
     pub(in crate::gpu::native_frame::images) fn new(base: u64, len: usize) -> Arn {
         Arn { w: Arc::new(Written::default()), run: OneRun { base, bytes: vec![0; len], save_holes: Vec::new() } }
     }
+    /// The same arena with `r` a hole of the save (`why` names it).
+    pub(in crate::gpu::native_frame::images) fn with_save_hole(mut self, r: GuestRange, why: &str) -> Arn {
+        self.run.save_holes.push((r, why.to_string()));
+        self
+    }
     pub(in crate::gpu::native_frame::images) fn record_device_write(&self, range: GuestRange) {
         self.w.add(range.base, range.base + range.len);
     }

@@ -30,6 +30,7 @@
 //! the frame's fence: about 3 times the layers' bytes moved (image read, rows written and read, guest bytes written).
 
 use super::*;
+use super::refill::heldlevels;
 
 #[path = "fresh.rs"]
 pub(super) mod fresh;
@@ -397,15 +398,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return Verdict::Refuse(why);
             }
         }
+        // A level nothing ever wrote into the image is not the image's (`heldlevels.rs`): its bytes are the memory's, the arena holds them, and
+        // the sync below does not copy it. It is no reason to refuse the layer; a layer none of whose levels the image holds is the arena's.
+        let never = self.never_held_mask(base, e);
+        let levels = e.levels.saturating_sub(1);
+        if never != 0 && (0..=levels).all(|l| heldlevels::in_mask(never, l)) {
+            return Verdict::Arena;
+        }
         // Contents the image holds must be proven (a command that ran wrote them, or the save does), as for any read of them.
-        if let Some((n, level, _)) = self.unproven_view(base, base, 0, e.levels.saturating_sub(1), (layer, 1)) {
-            let unfilled = !(e.filled.0..=e.filled.1).contains(&level)
-                && !e.holes_for_plane(DsPlane::Depth, (layer, 1)).at(level, layer);
-            return Verdict::Refuse(if n == hole::IMAGE_CONTENTS_UNPROVEN && unfilled { name::TEXTURE_VIEW_UNFILLED } else { n });
+        let runs = if never == 0 { vec![(0, levels)] } else { heldlevels::runs_without(0, levels, |l| heldlevels::in_mask(never, l)) };
+        for (first, last) in runs {
+            if let Some((n, level, _)) = self.unproven_view(base, base, first, last, (layer, 1)) {
+                let unfilled = !(e.filled.0..=e.filled.1).contains(&level)
+                    && !e.holes_for_plane(DsPlane::Depth, (layer, 1)).at(level, layer);
+                return Verdict::Refuse(if n == hole::IMAGE_CONTENTS_UNPROVEN && unfilled { name::TEXTURE_VIEW_UNFILLED } else { n });
+            }
         }
         // A level no upload and no command filled holds nothing of the memory's: it is not synced, and so the memory is not the image's.
         let mips = layout.mips.len();
-        if mips > e.levels as usize || (0..mips as u32).any(|l| !(l >= e.filled.0 && l <= e.filled.1 || self.contents.ledger.level_recorded(base, l, (layer, 1)))) {
+        if mips > e.levels as usize || (0..mips as u32).any(|l| !heldlevels::in_mask(never, l) && !(l >= e.filled.0 && l <= e.filled.1 || self.contents.ledger.level_recorded(base, l, (layer, 1)))) {
             return Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED);
         }
         Verdict::Image
@@ -762,7 +773,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     layers.push((range, buf, each));
                     continue;
                 }
+                // A level nothing ever wrote into the image is the memory's already (`heldlevels.rs`): it is not copied back.
+                let never = self.never_held_mask(*base, e);
                 for mip in 0..mips {
+                    if heldlevels::in_mask(never, mip as u32) {
+                        continue;
+                    }
                     let m = &layout.mips[mip];
                     let words: Vec<[u32; 28]> = mine.iter().map(|&(lo, hi)| layout.device_words(mip, l, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect::<Result<_, _>>()?;
                     let depth = layout.thick.as_ref().map_or(1, |t| t.mip_depth[mip]);
@@ -1510,9 +1526,13 @@ mod tests {
         s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_FORMAT); 2]);
         done(s);
-        // Only some levels written, the rest never filled: the memory is partly the image's and partly nobody's.
+        // Only some levels written, the rest never filled and never written (fixlive6): the memory of those levels is the arena's, the image's own
+        // level is given, and the layer is the image's (`heldlevels.rs`).
         let (mut s, a, ss) = store(|e| e.filled = (0, 0));
         s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        // A level a writer attempted and nothing proved is the memory's of nobody (it may hold some of the writer's texels): refused as it was.
+        s.contents.ledger.attempted.insert((BASE, 1));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED); 2]);
         done(s);
         // Made with holes and written in part: the unwritten part is the hole pattern, not bytes.

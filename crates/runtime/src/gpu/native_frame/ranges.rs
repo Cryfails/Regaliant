@@ -308,7 +308,8 @@ pub(super) fn observe_scalar_span(words: [Option<u32>; 4], watch: impl Watch) {
     // field independently increases base or length. The extrema detect
     // uniform classes; otherwise there is one count cut per base/stride.
     if !watch.enabled() { return; }
-    let linear = linear_field_outcome(words[1], words[3]);
+    // ISA 7.2.1: a scalar read ignores SWIZZLE_ENABLE and ADD_TID, so every encoding passes the layout rule.
+    let linear = RangeOutcome::Exact(true);
     watch.record(R::BufferScalar, 0, linear, None, None);
     if !may_admit_descriptor(words[3]) || matches!(linear, RangeOutcome::Exact(false)) {
         return;
@@ -588,7 +589,8 @@ fn observe_target_descriptor(words: [Option<u32>; 4], scalar: bool, watch: impl 
     let input = if scalar { "descriptor_words_are_available_and_admit_scalar_linear_check" }
         else { "descriptor_source_supplies_all_four_dwords" };
     watch.under_proof(input, || {
-        let linear = linear_field_outcome(words[1], words[3]);
+        // (A scalar target ignores the layout bits, ISA 7.2.1: every encoding passes.)
+        let linear = if scalar { RangeOutcome::Exact(true) } else { linear_field_outcome(words[1], words[3]) };
         partition(watch, R::TargetLinear, TARGET_LINEAR, linear, "four_swizzle_and_add_tid_bit_pairs_cover_every_word_encoding");
         if matches!(linear, RangeOutcome::Exact(false)) || !may_admit_descriptor(words[3]) {
             return;
@@ -867,7 +869,8 @@ impl<'a> RecordedBindings<'a> {
             // ISA §7.2.1 and §8.1.5. Only a checked, linear V# supplies a contiguous declaration here.
             let range = if scalar {
                 super::guest::scalar_vsharp_range_with_linearity(&v, watch, |v| {
-                    seal_range!(watch, "range.target.linear", slot, v, check_target_linear)
+                    seal_range!(watch, "range.target.linear", slot, v, check_target_linear);
+                    true
                 }, |linear| {
                     route(watch, R::TargetLinear, TARGET_LINEAR, linear);
                 }).ok()

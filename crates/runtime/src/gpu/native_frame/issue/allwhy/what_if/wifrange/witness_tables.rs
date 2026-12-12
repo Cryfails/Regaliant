@@ -1455,12 +1455,7 @@ impl Swizzle {
         reach: Option<(u32, u32, u32)>,
     ) -> Result<Option<u64>, &'static str> {
         use crate::gpu::native_frame::fmtbuf::refusal;
-        if self.swizzled && self.stride % ELEMENT_BYTES != 0 {
-            return Err(refusal::SWIZZLED_STRIDE);
-        }
-        if !self.swizzled && self.select == 3 {
-            return Err(refusal::ADD_TID_RAW_UNITS);
-        }
+        // (Every stride follows the 8.1.5 formula as written, and NumRecords of a linear ADD_TID V# under select 3 is in bytes, Table 33.)
         if count == 0 || (self.select == 0 && self.stride == 0) {
             return Ok(Some(0));
         }
@@ -1483,14 +1478,14 @@ impl Swizzle {
             (1 | 2, None) => Ok(None),
             (3, Some((index, vector, scalar))) => {
                 let end = self.end(index, vector, scalar);
-                let in_isa_bounds = if self.stride == 0 {
-                    vector + scalar <= count
-                } else {
+                // Table 35 select 3: a swizzled strided V# checks the index against NumRecords and the offset plus payload against the
+                // stride, any other V# the offset plus payload against NumRecords (bytes, reduced by the SGPR offset).
+                let in_isa_bounds = if self.swizzled && self.stride != 0 {
                     index < count && vector <= self.stride
+                } else {
+                    vector + scalar <= count
                 };
-                // Keep the engine's conservative intersection with the
-                // GFX10 bound documented at fmtbuf::swizzled_bytes.
-                if in_isa_bounds && end <= count {
+                if in_isa_bounds {
                     Ok(Some(end))
                 } else {
                     Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)

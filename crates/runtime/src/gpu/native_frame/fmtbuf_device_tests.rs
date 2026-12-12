@@ -1149,7 +1149,7 @@ fn a_swizzled_buffer_is_accessed_at_the_byte_the_swizzle_formula_names() {
     assert!(served >= 100, "too few cases were served: {served}; refused {refused:?}");
     // What may be refused is only the bound the program's own address math does not decide (OOB_SELECT 3).
     for why in refused.keys() {
-        assert!(matches!(*why, refusal::SWIZZLED_BOUNDS_UNDECIDED | refusal::ADD_TID_RAW_UNITS), "{why}");
+        assert!(matches!(*why, refusal::SWIZZLED_BOUNDS_UNDECIDED), "{why}");
     }
 }
 

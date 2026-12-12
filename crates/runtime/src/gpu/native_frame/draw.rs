@@ -352,7 +352,7 @@ pub struct StageIo {
     /// the bytes are the first plus the second times the V#'s stride); None where the analysis proves none.
     pub reach: Vec<Option<(u32, u32)>>,
     /// Per resource: what the stage's accesses prove for a swizzled V# (`fmtbuf::SwzUse`: the reach apart in its VGPR offset and SGPR offset, and
-    /// whether a scalar memory read touches it), and whether the stage runs 64-lane waves (ADD_TID's thread id: `fmtbuf::refusal::ADD_TID_WAVE64`).
+    /// whether a scalar memory read touches it), and whether the stage runs 64-lane waves (ADD_TID's thread id: `fmtbuf::swizzled_bytes` takes 64 lanes).
     pub swz_use: Vec<super::fmtbuf::SwzUse>,
     pub wave64: bool,
     /// A vertex stage translated with `Spec::vertex_input_limit`: it declares input variables below that Location only, and reads each
@@ -2674,30 +2674,26 @@ impl StageIo {
 
     fn buffer_with(&self, res: usize, watch: impl RangeWatch) -> Result<(GuestRange, u32, u32), &'static str> {
         // A V# in AMD's swizzled layout (ADD_TID_ENABLE or SWIZZLE_ENABLE; RDNA 2 ISA, 8.1, Tables 33 and 37, "Swizzled Buffer Addressing") has
-        // another address formula than the linear one every translated access of the stage computes (`buffer_addr`), and scalar memory reads
-        // do not support it at all ("Scalar memory read does not support swizzled buffers"): no access form of it is served but the one that
-        // names it, so a swizzled V# is refused here by name, whatever the form, never read as a linear one.
-        // (Round 9: a swizzled V# is served where the stage reads its buffers by address, whose translation has the swizzled side of every buffer
-        // access, `rdna::translate::mem::swz_branch`: its bound is `fmtbuf::swizzled_bytes`. Where the stage reads through bindings there is no such
-        // side, and a scalar read does not support the layout.)
+        // another address formula than the linear one every translated access of the stage computes (`buffer_addr`). A vector access of it is
+        // served where the stage reads its buffers by address, whose translation has the swizzled side of every buffer access
+        // (`rdna::translate::mem::swz_branch`): its bound is `fmtbuf::swizzled_bytes`; a stage with no address block names
+        // `buffer_swizzled_addressing` (a native bindless compute stage with a buffer always has one, `specialization_spec`).
+        // A scalar memory read of it is a linear read: "Buffer constant fields used: base_address, stride, num_records. Other fields are ignored.
+        // Scalar memory read does not support swizzled buffers. Stride is used only for memory address bounds checking" (RDNA2 ISA 7.2.1), so
+        // it binds `ranges::scalar_span` whatever SWIZZLE_ENABLE and ADD_TID say. A native plan keeps the scalar and the vector reads of one V#
+        // as two resources (`Plan::resource` with `native_table_offsets`), each bound by its own rule (`scalar_reads_of_a_swizzled_v_sharp_are_linear`).
         let swz_size = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) if super::fmtbuf::swizzled(v) => {
+            Some(Resolved::Buffer(v)) if super::fmtbuf::swizzled(v) && !self.swz_use.get(res).is_some_and(|u| u.scalar) => {
                 if !self.addressing.on {
                     return Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING);
                 }
                 let u = self.swz_use.get(res).copied().unwrap_or_default();
-                if u.scalar {
-                    return Err(super::fmtbuf::refusal::SWIZZLED_SCALAR);
-                }
-                if v.add_tid && self.wave64 {
-                    return Err(super::fmtbuf::refusal::ADD_TID_WAVE64);
-                }
                 Some(super::fmtbuf::swizzled_bytes(v, u.reach, self.lanes())?)
             }
             _ => None,
         };
         let (base, size, stride, limit, kind) = match self.resources.get(res) {
-            Some(Resolved::Buffer(v)) if self.swz_use.get(res).is_some_and(|u| u.scalar) => {
+            Some(Resolved::Buffer(v)) if swz_size.is_none() && self.swz_use.get(res).is_some_and(|u| u.scalar) => {
                 let range = super::ranges::scalar_span(v);
                 (range.base, Some(range.len), 0, u32::MAX, rdna::analysis::ResKind::Buffer)
             }

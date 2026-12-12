@@ -410,7 +410,7 @@ rules! {
     VsharpUntainted => ("guest.vsharp.no_substitution", "image_table_extent_unknown", MEMORY),
     BufferType => ("descriptor.vsharp.type", "buffer_type_not_buffer", VSHARP),
     BufferBits => ("descriptor.vsharp.unmapped_bits", "buffer_words_unmapped", VSHARP),
-    BufferScalar => ("descriptor.vsharp.scalar_linear", "buffer_swizzled_scalar", VSHARP),
+    BufferScalar => ("descriptor.vsharp.scalar_linear", "-", VSHARP),
     BufferAddressed => ("descriptor.vsharp.swizzled_addressed", "buffer_swizzled_addressing", VSHARP),
     BufferRange => ("descriptor.vsharp.byte_extent", "buffer_unbounded", VSHARP),
     BufferFormat => ("descriptor.vsharp.format", "buffer_format_unsupported", VSHARP),

@@ -2238,21 +2238,24 @@ fn decide_buffer_range<P: rdna::seal::EvaluationPolicy, Q: rdna::seal::Evaluatio
         return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.fields_refused", Err(reason));
     }
     let linear = !super::fmtbuf::swizzled(v);
+    // A scalar memory read is linear whatever the layout bits say: "Buffer constant fields used: base_address, stride, num_records. Other
+    // fields are ignored. Scalar memory read does not support swizzled buffers. Stride is used only for memory address bounds checking"
+    // (RDNA2 ISA 7.2.1). A swizzled V# read by scalar loads binds `scalar_span`, the same bytes as a linear one.
     if watch.enabled() {
         if res.scalar {
-            watch.exact(R::BufferScalar, linear, Some(u64::from(v.raw[1])));
+            watch.exact(R::BufferScalar, true, Some(u64::from(v.raw[1])));
         }
-        if !linear {
+        if !linear && !res.scalar {
             watch.under_predicate("compute.rs::buffer_range", || {
                 watch.exact(R::BufferAddressed, addressed, None);
             });
         }
     }
+    if res.scalar {
+        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.linear_scalar",
+            Ok(Some(super::ranges::scalar_span(v).len)));
+    }
     if linear {
-        if res.scalar {
-            return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.linear_scalar",
-                Ok(Some(super::ranges::scalar_span(v).len)));
-        }
         return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.linear_vector",
             Ok(super::ranges::linear_bytes_with(v, || super::ranges::vector_access_with(res, watch), watch)));
     }
@@ -2265,22 +2268,18 @@ fn decide_buffer_range<P: rdna::seal::EvaluationPolicy, Q: rdna::seal::Evaluatio
         return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.addressing_refused",
             Err(super::fmtbuf::refusal::SWIZZLED_ADDRESSING));
     }
-    if res.scalar {
-        return rdna::decide!(P, evaluation, "wifcomp.vsharp.range.scalar_refused",
-            Err(super::fmtbuf::refusal::SWIZZLED_SCALAR));
-    }
     let result = super::fmtbuf::swizzled_bytes_evaluated(v, super::fmtbuf::SwzUse::of(res).reach,
         if wave64 { 64 } else { 32 }, ranges);
     if watch.enabled() {
         watch.under_predicate("compute.rs::buffer_range", || {
             watch.result(R::BufferRange, &result);
             decisive_table_visit(watch, R::BufferRange, 0, "swizzled_bytes_result", result.is_ok(), None);
-            // AMD RDNA2 ISA Tables 35, 37 and Â§8.1.5. The native byte
-            // extent requires agreement with the GFX10 Mesa bound for
-            // select 3; swizzled_bytes is the production check for both.
+            // AMD RDNA2 ISA Tables 33, 35 and 37, section 8.1.5. The native byte
+            // extent for select 3 is the ISA's rule alone (the program's reach
+            // proven inside it); swizzled_bytes is the production check.
             watch.record(R::BufferRange, 1, RangeOutcome::Relation {
                 domain: "Table 37 stride[14],records[32],SWIZZLE_ENABLE,ADD_TID,OOB_SELECT[2],INDEX_STRIDE[2]; shader reach or absent; wave32/64",
-                passes_if: "(!swizzle || stride % 4 == 0) && !(!swizzle && add_tid && oob == 3) && (records == 0 || oob != 3 || (reach_present && isa_bound && mesa_bound))",
+                passes_if: "records == 0 || oob != 3 || (reach_present && isa_bound)",
             }, None, None);
         });
     }

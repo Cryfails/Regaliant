@@ -187,8 +187,9 @@ fn guest_pointer_forms(batch: &mut WitnessBatch) {
             "all Table 37 cache swizzle, swizzle enable and ADD_TID bits", "valid scalar V# before the span check",
             u64::from(control),
         ));
-        let actual = guest::scalar_vsharp_range_evaluated(&v, (), |selected| assert_eq!(selected, linear), &mut evaluation);
-        assert_eq!(actual.is_ok(), linear);
+        // (A scalar read ignores the layout bits, ISA 7.2.1: valid scalar V#s pass whatever they say; the decision still names the layout.)
+        let actual = guest::scalar_vsharp_range_evaluated(&v, (), |selected| assert!(selected), &mut evaluation);
+        assert!(actual.is_ok());
         assert_eq!(actual.map_err(|why| why.verdict), guest::scalar_vsharp_range(&v).map_err(|why| why.verdict));
     }
 
@@ -568,8 +569,6 @@ fn swizzled_extent(batch: &mut WitnessBatch) {
     let mut res = resource();
     for (wave, wave64) in [false, true].into_iter().enumerate() {
         for (i, (class, swizzle, add_tid, stride, records, mode, reach, expected)) in [
-            ("unaligned-stride", true, false, 6, 4, 0, None, Err(refusal::SWIZZLED_STRIDE)),
-            ("add-tid-raw", false, true, 16, 8, 3, Some(4), Err(refusal::ADD_TID_RAW_UNITS)),
             ("no-records", true, false, 4, 0, 3, None, Ok(Some(0))),
             ("zero-structured-stride", true, false, 0, 1, 0, None, Ok(Some(0))),
             ("structured-reach", true, false, 4, 1, 0, Some(4), Ok(Some(4))),
@@ -577,14 +576,14 @@ fn swizzled_extent(batch: &mut WitnessBatch) {
             ("index-without-reach", true, false, 4, 1, 2, None, Ok(None)),
             ("raw-without-reach", true, false, 4, 4, 3, None, Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)),
             ("raw-bounds-agree", true, false, 4, 4, 3, Some(4), Ok(Some(4))),
-            ("raw-bounds-refuse", true, false, 4, 3, 3, Some(4), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)),
+            ("raw-bounds-refuse", true, true, 4, 3, 3, Some(4), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED)),
         ].into_iter().enumerate() {
             res.proven_extent = reach;
             let v = Vsharp::decode(&[0x1000, (u32::from(swizzle) << 31) | (stride << 16), records,
                 (mode << 28) | (u32::from(add_tid) << 23)]);
             let mut evaluation = Evaluation::<On>::begin(batch, || varied(
                 "descriptor.vsharp.byte_extent", class, "RDNA2 Table 35 bounds routes and Table 37 swizzle fields",
-                "native vector address route and command-local reach", (10 * wave + i) as u64,
+                "native vector address route and command-local reach", (8 * wave + i) as u64,
             ));
             assert_eq!(compute::buffer_range_ranges(&v, &res, true, wave64, (), &mut evaluation), expected, "{class}");
             assert_eq!(compute::buffer_range(&v, &res, true, wave64), expected, "{class}");

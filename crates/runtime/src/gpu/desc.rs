@@ -75,6 +75,22 @@ pub const V_TYPE_NOT_BUFFER: &str = "buffer_type_not_buffer";
 /// The refusal of a V# with a bit set in `V_UNMAPPED_WORD3` (`Vsharp::unmapped_field`).
 pub const V_WORDS_UNMAPPED: &str = "buffer_words_unmapped";
 
+/// The DST_SEL a V# selects, each 3-bit component with the values 2 and 3 read as 1 (the constant one). BEST EVIDENCE (owner G391, no text
+/// defines them): RDNA2 ISA 8.1.8 Table 37 lists "0=0, 1=1, 4=R, 5=G, 6=B, 7=A"; AMD's own register enum (PAL `gfx9_plus_merged_enum.h`
+/// `SQ_SEL_XYZW01`) names the two values `SQ_SEL_N_BC_1 = 2` (the "1" of the border colour family, a buffer access has no border colour)
+/// and `SQ_SEL_RESERVED_1 = 3`; both end in 1 and both have the low bit of SEL_1 set, so both read as the constant 1 (named
+/// `dst_sel_2_3_read_one`). `Vsharp::raw` keeps the words as the game wrote them. Cost: three mask tests per V# decoded.
+pub const fn effective_dst_sel(dst_sel: u16) -> u16 {
+    let mut out = 0u16;
+    let mut i = 0;
+    while i < 4 {
+        let s = (dst_sel >> (3 * i)) & 7;
+        out |= (if s == 2 || s == 3 { 1 } else { s }) << (3 * i);
+        i += 1;
+    }
+    out
+}
+
 /// Buffer descriptor (4 dwords).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Vsharp {
@@ -98,7 +114,7 @@ impl Vsharp {
             base: buffer_address(w[0], w[1]),
             stride: bits(w[1], 16, 14),
             num_records: w[2],
-            dst_sel: bits(w[3], 0, 12) as u16,
+            dst_sel: effective_dst_sel(bits(w[3], 0, 12) as u16),
             format: bits(w[3], 12, 7) as u8,
             add_tid: bits(w[3], 23, 1) != 0,
             oob_select: bits(w[3], 28, 2) as u8,

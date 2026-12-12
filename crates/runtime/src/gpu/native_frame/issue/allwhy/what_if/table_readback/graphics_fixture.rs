@@ -372,6 +372,7 @@ fn record_with_index(
                         device.cmd_draw_indirect_count(cb, buffer, offset, buffer, at, count, stride),
                     DrawCall::Indirect { buffer, offset, count, stride, .. } =>
                         device.cmd_draw_indirect(cb, buffer, offset, count, stride),
+                    DrawCall::Mesh { .. } => unreachable!("the fixture's draws are vertex draws"),
                 }
             }
             device.cmd_end_rendering(cb);

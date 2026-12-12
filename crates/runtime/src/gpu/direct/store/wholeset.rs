@@ -111,14 +111,22 @@ pub(super) struct ObjectView {
 /// The pair id of VGT_GS_OUT_PRIM_TYPE (0x28A6C) in an object's context pairs: `(address - 0x28000) / 4`.
 const GS_OUT_PRIM_PAIR: u32 = 0x29B;
 
-/// The output class of a geometry object: its header's VGT_GS_OUT_PRIM_TYPE pair (exactly one), or the name of why it has none.
+/// The output class of a geometry object: its VGT_GS_OUT_PRIM_TYPE pair, exactly one, in the object's context pairs or in its specials block (the 0x30 bytes at the
+/// pointer of 0x28: six pairs, the game's two geometry programs hold it there as their fifth: `0x29B = 2`, TRISTRIP), or the name of why it has none.
 fn mesh_out(object: &[u8]) -> Result<rdna::translate::MeshOut, &'static str> {
+    let missing = rdna::translate::meshgs::OUT_PRIM_MISSING;
     let cx = usize::from(object[0x5b]);
-    let at = section(object, 0x18, 8 * cx).map_err(|_| rdna::translate::meshgs::OUT_PRIM_MISSING)?;
-    let mut found = object[at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(GS_OUT_PRIM_PAIR)).map(|p| rd32(p, 4).unwrap());
-    match (found.next(), found.next()) {
-        (Some(v), None) => rdna::translate::meshgs::out_of(v),
-        _ => Err(rdna::translate::meshgs::OUT_PRIM_MISSING),
+    let mut found = Vec::new();
+    for (field, len) in [(0x18, 8 * cx), (0x28, 0x30)] {
+        if len == 0 {
+            continue;
+        }
+        let at = section(object, field, len).map_err(|_| missing)?;
+        found.extend(object[at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(GS_OUT_PRIM_PAIR)).filter_map(|p| rd32(p, 4)));
+    }
+    match found[..] {
+        [value] => rdna::translate::meshgs::out_of(value),
+        _ => Err(missing),
     }
 }
 
@@ -1335,6 +1343,57 @@ mod tests {
         assert_eq!(compute_capture(&raw(BUNDLE_COMPUTE, &end[..6], compute_object(6))).err(), Some("code_size"));
         assert_eq!(Stage::from_raw(&raw(BUNDLE_VERTEX, &[], vertex_object(0, 2))).err(), Some("object_registration"));
         assert!(rdna::decode_native_program(&[]).map_or(true, |insts| insts.is_empty()), "a program with no instruction is what `code_empty` names");
+    }
+
+    /// Row COVVGT-0010 on the file side: a vertex bundle's object of stage 6 is the geometry stage (the merged ES+GS program), a stage of the set whose
+    /// output class is its own VGT_GS_OUT_PRIM_TYPE pair (the specials block holds it in the game's two programs), whose spec carries the LDS size of
+    /// its RSRC2_GS in the compute layout (`meshgs::cs_rsrc2_of`), and which has no start-instance slot and no room for the draw words past 22 user SGPRs.
+    /// Stage 2 is as it was (no output class).
+    #[test]
+    fn a_geometry_object_is_a_stage_of_the_set_with_the_output_class_its_header_names() {
+        use rdna::translate::MeshOut;
+        let end = 0xBF81_0000u32.to_le_bytes().repeat(2);
+        let raw = |object: Vec<u8>| RawStage { kind: BUNDLE_VERTEX, code: end.clone(), object };
+        let put = |o: &mut Vec<u8>, at: usize, v: u32| o[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // RSRC2_GS: 2 user SGPRs (bits 5:1) and 19 units of LDS (bits 26:19); the specials' fifth pair (offset 0x20 of the block at 0x80) is the class.
+        let object = |class: Option<u32>| {
+            let mut o = vertex_object(8, 6);
+            put(&mut o, 0x7c, 4 | 19 << 19);
+            if let Some(v) = class {
+                put(&mut o, 0xa0, 0x29B);
+                put(&mut o, 0xa4, v);
+            }
+            o
+        };
+        let view = |o: Vec<u8>| ObjectView::parse(BUNDLE_VERTEX, &o, &end);
+        // No class in the header: named, as the object of the stage 2 has none to name.
+        assert_eq!(view(object(None)).err(), Some(rdna::translate::meshgs::OUT_PRIM_MISSING));
+        let triangles = view(object(Some(2))).ok().expect("a geometry object with its class");
+        assert_eq!(triangles.mesh, Some(MeshOut::Triangles));
+        assert_eq!((triangles.user_sgprs, triangles.trap_present), (2, rdna::translate::meshgs::cs_rsrc2_of(4 | 19 << 19)));
+        assert_eq!(rdna::translate::meshgs::lds_dwords(triangles.trap_present), 19 * 128);
+        assert_eq!(view(object(Some(0))).ok().map(|v| v.mesh), Some(Some(MeshOut::Points)));
+        assert_eq!(view(object(Some(1))).ok().map(|v| v.mesh), Some(Some(MeshOut::Lines)));
+        assert_eq!(view(object(Some(3))).err(), Some(rdna::translate::meshgs::OUT_PRIM_RECT));
+        assert_eq!(view(object(Some(7))).err(), Some(rdna::translate::meshgs::OUT_PRIM_RESERVED));
+        // Two pairs for the class are no answer.
+        let mut twice = object(Some(2));
+        put(&mut twice, 0xa8, 0x29B);
+        put(&mut twice, 0xac, 2);
+        assert_eq!(view(twice).err(), Some(rdna::translate::meshgs::OUT_PRIM_MISSING));
+        // The draw words go after the stage's user words in its 32-dword user area: 23 user SGPRs leave 9 dwords.
+        let mut full = object(Some(2));
+        put(&mut full, 0x7c, 23 << 1);
+        assert_eq!(view(full).err(), Some(rdna::translate::meshgs::USER_WORDS_OVER_RECORD));
+        let mut fits = object(Some(2));
+        put(&mut fits, 0x7c, 22 << 1);
+        assert!(view(fits).is_ok());
+        // The stage 2 object has no class, whatever its specials hold, and is read as before.
+        let mut vertex = vertex_object(8, 2);
+        put(&mut vertex, 0xa0, 0x29B);
+        put(&mut vertex, 0xa4, 2);
+        assert_eq!(view(vertex).ok().map(|v| v.mesh), Some(None));
+        assert!(Stage::from_raw(&raw(object(Some(2)))).is_ok());
     }
 
     /// Row miss-0002 (a vertex program of the executable's own code): the executable's vertex objects, placed by the game's own data

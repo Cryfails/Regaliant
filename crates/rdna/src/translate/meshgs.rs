@@ -635,6 +635,7 @@ pub(super) fn place_entry<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
 mod tests {
     use super::super::tests::cs_spec;
     use super::super::{translate, Output, Spec, Stage, MeshOut};
+    use super::{cs_rsrc2_of, lds_dwords, out_of, OUT_PRIM_RECT, OUT_PRIM_RESERVED};
 
     /// `s_sendmsg 9`, `exp pos0 v0..v3 done`, `exp prim v0`, `exp param0 v0..v3`, `s_endpgm`.
     const SENDMSG9: u32 = 0xBF90_0009;

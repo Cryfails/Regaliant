@@ -122,6 +122,10 @@ fn covvgt3g_translates_and_creates_the_games_gs_programs() {
     };
     let mut built = 0u32;
     for raw in &raws {
+        let ctx: Vec<String> = pairs(&raw.object, 0x5b, 0x18).iter().map(|(r, v)| format!("{:#x}={v:#x}", 0x28000 + 4 * r)).collect();
+        println!("COVVGT3G object context pairs: {}", ctx.join(" "));
+        let sh: Vec<String> = pairs(&raw.object, 0x5c, 0x20).iter().map(|(r, v)| format!("{r:#x}={v:#x}")).collect();
+        println!("COVVGT3G object sh pairs: {}", sh.join(" "));
         let stage = Arc::new(Stage::from_raw(raw).unwrap_or_else(|why| panic!("a geometry object is a stage of the set: {why}")));
         let out = stage.view.mesh.expect("a geometry object has its output class");
         let entry = Entry::of(stage.clone());

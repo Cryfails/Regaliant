@@ -192,7 +192,7 @@ impl StageRecord {
         Ok(key)
     }
 
-    fn validate(&self, expected: Stage) -> Result<(), String> {
+    fn validate(&self, expected: impl Fn(Stage) -> bool) -> Result<(), String> {
         if !(0x1e..=MAX_HEADER_BYTES).contains(&self.header.len())
             || self.code.is_empty() || self.code.len() > MAX_CODE_WORDS
             || self.spec.len() > MAX_SPEC_BYTES
@@ -203,7 +203,7 @@ impl StageRecord {
         if hash_words(&self.code) != self.code_hash {
             return Err("stored code does not match its hash".into());
         }
-        if self.key_spec()?.stage != expected {
+        if !expected(self.key_spec()?.stage) {
             return Err("wrong shader stage".into());
         }
         Ok(())
@@ -324,9 +324,10 @@ impl Program {
     }
 
     fn validate(&self) -> Result<(), String> {
-        self.vs.validate(Stage::Vertex)?;
+        // The first stage is the vertex stage, or the geometry stage's mesh form (`Stage::MeshGs`).
+        self.vs.validate(|stage| matches!(stage, Stage::Vertex | Stage::MeshGs(_)))?;
         if let Some(ps) = &self.ps {
-            ps.validate(Stage::Fragment)?;
+            ps.validate(|stage| stage == Stage::Fragment)?;
         }
         let push = ash::vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw();
         if self.flags != if self.push { push } else { 0 } || self.bindings.len() > MAX_BINDINGS {

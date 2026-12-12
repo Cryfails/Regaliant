@@ -221,6 +221,7 @@ fn depth_target_with_stencil_needs_the_float_z_format() {
     set(&mut r, 0x28040, 0x180);
     assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_ZS_FORMAT);
     // Without stencil, Z_16 is still D16.
+    set(&mut r, 0x28040, 0x181);
     set(&mut r, 0x28044, 0);
     assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D16_UNORM);
 }

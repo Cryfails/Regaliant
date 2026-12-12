@@ -1072,6 +1072,8 @@ mod args_zero_record_tests;
 #[cfg(test)]
 mod index_form_device_tests;
 #[cfg(test)]
+mod rect_point_size_device_tests;
+#[cfg(test)]
 mod live_window_tests;
 #[cfg(test)]
 mod fixedbuf_tests;

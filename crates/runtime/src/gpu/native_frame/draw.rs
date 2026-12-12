@@ -101,16 +101,11 @@ pub mod refusal {
     pub const PRIMITIVE_UNSUPPORTED: &str = "primitive_unsupported";
     /// A rect list needs the geometry stage the store pair does not carry.
     pub const RECT_LIST: &str = "rect_list_unsupported";
-    /// A line loop of an indirect indexed draw with the primitive restart on: each record's index range would need its restart-delimited segments found on
-    /// the device (the walking index form is sized when the draw is recorded, and the record's count is written by the GPU), unwritten.
-    pub const LINE_LOOP_INDIRECT_RESTART: &str = "line_loop_indirect_with_restart";
-    /// A rect-list draw of an indirect indexed packet with the primitive restart on: the walking index form compacts the bound range, and an indirect
-    /// record's first index and count (written by the GPU) name places of the range as the game wrote it, so the compacted range cannot serve them; a
-    /// device-side walk of each record's range is unwritten.
-    pub const RECT_LIST_INDIRECT_RESTART: &str = "rect_list_indirect_with_restart";
-    /// A walking index form (a line loop or a rectangle list with the primitive restart) over more source elements than one invocation walks
-    /// (`indexform::MAX_WALK_ELEMS`). A parallel rewrite has no cap (`index_rewrite_over_cap` is gone: its jobs grow with the range).
-    pub const INDEX_WALK_OVER_CAP: &str = "index_walk_over_cap";
+    /// A scanning index form (a line loop or a rectangle list with the primitive restart, over a long range or over the records of an indirect draw)
+    /// whose rewritten indices would take more than `indexform::MAX_SCAN_OUT_ELEMS` (2^28, 1 GiB of the args ring): an indirect draw's records are written
+    /// by the GPU, so each gets an output region for its longest possible range (the whole bound range), `count` regions in all. No length of one range
+    /// is a cap: the scan has none.
+    pub const INDEX_SCAN_OVER_BUDGET: &str = "index_scan_over_budget";
     /// The source range of an index rewrite has no device address.
     pub const INDEX_REWRITE_SOURCE: &str = "index_rewrite_source_unmapped";
     /// An index rewrite under WhatIf (the table probes bind their own index ranges and know no rewrite).
@@ -1295,6 +1290,13 @@ pub trait DrawDevice {
         Err(resolve::refusal::RESOLVER_UNAVAILABLE)
     }
 
+    /// Records the resolve of jobs that read what the jobs of the same draw (recorded just before by `resolve_loads`) wrote: the open batch is ended, so they
+    /// are a batch of their own, dispatched after it with the barriers between (the scanning index form's second phase). Outside a rendering instance.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_second_phase(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _uses: bool) -> Result<bool, &'static str> {
+        Err(resolve::refusal::RESOLVER_UNAVAILABLE)
+    }
+
     fn resolve_picture_loads(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: resolve::Stamp, _at: &At, _ring: u64, _runs: &super::issue::arena::DeviceRuns, _picture_ring: u64, _evidence: Option<resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay draw device")
     }
@@ -1643,6 +1645,11 @@ impl DrawDevice for VkDraw {
     }
 
     fn resolve_loads(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        self.resolver.record(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, uses)
+    }
+
+    fn resolve_second_phase(&mut self, cb: vk::CommandBuffer, jobs: &[Job], stamp: resolve::Stamp, at: &At, ring: u64, runs: &super::issue::arena::DeviceRuns, uses: bool) -> Result<bool, &'static str> {
+        self.resolver.close_batch();
         self.resolver.record(cb, jobs, stamp, at.seq as u32, at.queue, ring, runs, uses)
     }
 
@@ -7553,19 +7560,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     fn plan_indirect<const OBSERVE: bool>(&mut self, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, mut shadow: Option<&mut DrawVisit<'_>>) -> Result<Option<Issue>, Skip> {
         let regs = c.regs;
         // A line loop's vertex count is in the records, which the CPU does not read: its closing lines are made on the device from the records
-        // (`rdna::kernels::ARGS_CLOSE_LOOP`, `loop_close_start`). Under WhatIf the table probes know no such records (named), and with the primitive
-        // restart on the segments of a record's range would have to be found on the device (named: `line_loop_indirect_with_restart`).
+        // (`rdna::kernels::ARGS_CLOSE_LOOP`, `loop_close_start`). Under WhatIf the table probes know no such records (named). With the primitive restart
+        // on (an indexed draw) the segments of each record's range are found on the device instead: the scanning index form over the records
+        // (`indexform::plan_indirect`), which closes each segment on its own first index inside the rewritten range.
         let closes = indexform::is_line_loop(regs);
-        if closes {
-            if W::ENABLED {
-                return Err(Skip::of(refusal::INDEX_REWRITE_WHAT_IF));
-            }
-            let width = super::drawstate::index_width_of(regs.get(Space::Uc, 0x243));
-            if super::drawstate::restart_mode(targets::ctx(regs, 0x28A94), targets::ctx(regs, 0x2840C), width) != super::drawstate::Restart::Off
-                && super::regs::regvalid::indexed_geometry(c.opcode)
-            {
-                return Err(Skip::of(refusal::LINE_LOOP_INDIRECT_RESTART));
-            }
+        if closes && W::ENABLED {
+            return Err(Skip::of(refusal::INDEX_REWRITE_WHAT_IF));
         }
         let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
         let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
@@ -7660,12 +7660,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             restart_index_ok(regs, width)?;
             // A custom reset index rewrites the whole bound range (the records' own first index and count stay valid: the elements keep their places).
-            // A line loop's range is not rewritten: its closing lines are separate records (`loop_closes`).
-            if !closes {
-                rewrite = indexform::plan(regs, width, c.index_count, W::ENABLED)?.flatten();
-            }
-            if rewrite.as_ref().is_some_and(|w| w.walks()) {
-                return Err(Skip::of(refusal::RECT_LIST_INDIRECT_RESTART));
+            // A line loop without the restart is not rewritten: its closing lines are separate records (`loop_closes`). The walking forms (a restart line
+            // loop or rectangle list) are the scanning form over the records: each record's range gets an output region of its own and the device writes
+            // the record's index count and first index (`indexform::plan_indirect`).
+            let restarts = super::drawstate::restart_mode(targets::ctx(regs, 0x28A94), targets::ctx(regs, 0x2840C), width) != super::drawstate::Restart::Off;
+            if !closes || restarts {
+                rewrite = indexform::plan_indirect(regs, width, c.index_count, count, W::ENABLED)?;
+                if closes && !rewrite.is_some_and(|r| r.scans()) {
+                    // (A restart that no index can match: the loop without one, closed by the args job.)
+                    rewrite = None;
+                }
             }
         }
         let sub = cx.io.arena.submission(c.queue, c.submit);
@@ -9837,6 +9841,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The records of an indirect draw: copied into the engine's ring, where the draw reads them (below).
         let mut indirect_at: Option<(vk::Buffer, u64, u64)> = None;
         let mut diagnostic_args = None;
+        // The records of an indirect draw whose index range is the scanning form's (`indexform::ScanRecords`).
+        let mut scan_records: Option<indexform::ScanRecords> = None;
         if let Issue::Indirect { indexed, args, count, stride, index, start_loc, count_word, .. } = issue {
             let slotted = indirect_slot(pair, *start_loc)?;
             let record = record_bytes(*indexed);
@@ -9892,6 +9898,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         wifdraw::indirect::Sources { records: args.buf, count: count_word.as_ref().map(|p| (p.range.base, p.buf)) }));
                 }
             }
+            if issue.rewrite().is_some_and(|r| r.is_record_scan()) {
+                // The scanning index form reads the same records on the device and writes each output record's index count and first index (words 0 and 2).
+                scan_records = Some(indexform::ScanRecords {
+                    src: src(args)?,
+                    src_stride: *stride,
+                    dst: addr + 16,
+                    dst_stride: record as u32,
+                    count_word: match count_word {
+                        Some(p) => src(p)?,
+                        None => 0,
+                    },
+                    bound_elems: index_elems,
+                    flags: a.flags & (rdna::kernels::ARGS_ZERO_VERTEX | rdna::kernels::ARGS_ZERO_INSTANCE | rdna::kernels::ARGS_COUNT_WORD),
+                });
+            }
             if closes {
                 // The same records and count word, read again: the output records are `ARGS_CLOSE_LOOP`'s (20 bytes each, the indexed form), and the
                 // job's local dwords carry the bound index range's address and width (0 for a draw that is not indexed).
@@ -9944,6 +9965,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The index range the draw binds, rewritten on the device (`indexform`: a custom reset index at 8 or 16 bits, a line loop): the source
         // range's elements made 32-bit in the engine's ring, `ceil(n / 256)` jobs of the same resolver batch. One ring range of 4 bytes an index.
         let mut rewritten: Option<BufRef> = None;
+        // The scanning index form's second phase: jobs that read what the first phase's wrote, so a batch of their own, recorded after the draw's others.
+        let mut second_phase: Vec<Job> = Vec::new();
         if let Some(r) = issue.rewrite() {
             // The source range (none for a generated one: the device makes the indices from their ordinals).
             let source = match issue {
@@ -9962,8 +9985,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
                 None => 0,
             };
-            let (buffer, offset, _) = self.dev.args_alloc(r.ring_bytes())?;
-            jobs.extend(indexform::jobs(r, address, source.map_or(0, |p| p.range.base), (buffer, offset)));
+            let (buffer, offset, out_addr) = self.dev.args_alloc(r.ring_bytes())?;
+            if r.scans() {
+                // The scanning form: the block summaries (their own ring place), the first phase's jobs with the draw's others, the second phase's recorded
+                // as a batch of its own after the first (`second_phase`).
+                let (_, _, summary) = self.dev.args_alloc(r.scan_summary_bytes())?;
+                let place = indexform::ScanPlace { src: address, guest: source.map_or(0, |p| p.range.base), summary, out: (buffer, offset), out_addr, records: scan_records };
+                if r.is_record_scan() != scan_records.is_some() {
+                    return Err(refusal::INDEX_REWRITE_SOURCE);
+                }
+                jobs.extend(indexform::scan_jobs(r, &place, false));
+                second_phase = indexform::scan_jobs(r, &place, true);
+            } else {
+                jobs.extend(indexform::jobs(r, address, source.map_or(0, |p| p.range.base), (buffer, offset)));
+            }
             rewritten = Some(BufRef { buffer, offset, len: r.ring_bytes() });
         }
         if job_count != 0 {
@@ -9990,6 +10025,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // A dispatch cannot be recorded inside a rendering instance (Vulkan, vkCmdDispatch): if this resolve cannot join the
             // open batch (a key or layout changed while the draw was prepared, say) the instance pauses and goes on after it.
             let joins_resolver = !(P::ENABLED && picture_limit.is_some())
+                && second_phase.is_empty()
                 && self.dev.resolve_joins(cb, stamp, jobs.len(), cx.ring, &runs, uses);
             if !joins_resolver && self.pause_group() {
                 // This draw initially joined an open instance. Its attachments
@@ -10041,6 +10077,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 })?;
             } else {
                 self.dev.resolve_loads(cb, &jobs, stamp, at, cx.ring, &runs, uses)?;
+            }
+            if !second_phase.is_empty() {
+                // The scanning form's second phase: a batch after the first phase's barrier, outside a rendering instance (the draw paused its group above:
+                // `joins_resolver` is false for it).
+                self.dev.resolve_second_phase(cb, &second_phase, stamp, at, cx.ring, &runs, uses)?;
             }
             if OBSERVE {
                 evidence.as_deref_mut().expect("run-all evidence").evaluated("draw_recording:device_resolve_record");
@@ -11296,10 +11337,11 @@ impl DrawCall {
 }
 
 /// Whether an indirect draw is a line loop whose closing lines are separate records (`rdna::kernels::ARGS_CLOSE_LOOP`): the strip over each record's
-/// range is the draw's own records, and each record's last and first index make one more line.
+/// range is the draw's own records, and each record's last and first index make one more line. Not with the primitive restart on over an indexed range:
+/// the scanning form (`indexform`) closes every segment of each record's range inside the rewritten range itself.
 #[inline]
 fn loop_closes(issue: &Issue, regs: &Regs) -> bool {
-    matches!(issue, Issue::Indirect { .. }) && indexform::is_line_loop(regs)
+    matches!(issue, Issue::Indirect { rewrite, .. } if !rewrite.is_some_and(|r| r.scans())) && indexform::is_line_loop(regs)
 }
 
 /// Where the closing lines' region starts in an indirect draw's ring allocation (16 bytes aligned, after the draw's own count word and records):

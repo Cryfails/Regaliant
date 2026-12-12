@@ -348,6 +348,9 @@ pub struct Job {
     pub block: (vk::Buffer, u64),
     /// An args job's parameters.
     pub args: Option<ArgsJob>,
+    /// The scanning index form's words of an args job (`rdna::kernels::ARGS_SCAN`, `ARGS_SCAN_WORDS` of them from dword `ARGS_SCAN` of the job record);
+    /// empty for every other job.
+    pub scan: Vec<u32>,
 }
 
 /// Static facts about a V# whose words are resolved by the device.
@@ -390,12 +393,18 @@ pub struct ArgsJob {
 
 impl Job {
     fn with(kind: Kind, words: Vec<Src>) -> Job {
-        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (vk::Buffer::null(), 0), args: None }
+        Job { kind, words, out: 0, out2: 0, expect: 0, purposes: [0; 3], flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (vk::Buffer::null(), 0), args: None, scan: Vec::new() }
     }
 
     /// The arguments of an indirect command, copied to `dst` (a place in the engine's indirect ring).
     pub fn args(a: ArgsJob, dst: (vk::Buffer, u64)) -> Job {
         Job { block: dst, args: Some(a), ..Job::with(Kind::Args, Vec::new()) }
+    }
+
+    /// An args job of the scanning index form (`rdna::kernels::ARGS_FORM_SCAN`): `scan` are its words (`ARGS_SCAN_WORDS`).
+    pub fn args_scan(a: ArgsJob, scan: &[u32], dst: (vk::Buffer, u64)) -> Job {
+        debug_assert_eq!(scan.len(), rdna::kernels::ARGS_SCAN_WORDS as usize);
+        Job { scan: scan.to_vec(), ..Job::args(a, dst) }
     }
 
     /// A V# (4 words) of a resource: its resource info block starts at dword `out` of the command's SGPR block, its address
@@ -569,6 +578,9 @@ fn decide_job_encoding<P: EvaluationPolicy>(
         r[k(rdna::kernels::ARGS_TAIL_DST)] = a.tail_dst as u32;
         r[k(rdna::kernels::ARGS_TAIL_DST) + 1] = (a.tail_dst >> 32) as u32;
         r[k(rdna::kernels::ARGS_EMPTY_LAST)] = a.empty_last;
+        for (i, w) in job.scan.iter().enumerate() {
+            r[k(rdna::kernels::ARGS_SCAN) + i] = *w;
+        }
         return rdna::decide!(P, evaluation, "image.picture.encoding.indirect", Ok(r));
     }
     for (k, w) in job.words.iter().enumerate() {
@@ -1005,6 +1017,12 @@ impl Resolver {
     ///   writes memory (its epoch moved while it was recorded, `Stamp::start` to `Stamp::now`): a chain follows pointers through
     ///   guest memory, and any write may have made one;
     /// * the job area has room.
+    /// Ends the open batch: the next record begins a batch (and so a dispatch, with its barriers) of its own, which runs after every dispatch
+    /// recorded so far. A job that reads what an earlier job of the same command wrote (the second phase of the scanning index form) is recorded so.
+    pub fn close_batch(&mut self) {
+        self.batch = None;
+    }
+
     pub fn joins(&self, cb: vk::CommandBuffer, stamp: Stamp, jobs: usize, ring: u64, runs: &DeviceRuns, uses: bool) -> bool {
         let Some(b) = &self.batch else { return false };
         let Ok(t) = super::bindless::table() else { return false };
@@ -2056,6 +2074,7 @@ pub(super) mod tests {
             buffer_proof: BufferProof::default(),
             block: (vk::Buffer::null(), 0),
             args: None,
+            scan: Vec::new(),
         };
         let r = encode(&job, 0x3_0000_1000, 5, 6).unwrap();
         assert_eq!(r.len(), 80);
@@ -2179,7 +2198,7 @@ pub(super) mod tests {
         }
         let ptr = Chain { base: ga + 0x100, ops: vec![Op::Deref64(0)] };
         let word = |off: u32, k: u32| Src::Chain(Chain { base: ptr.base, ops: vec![Op::Deref64(0), Op::Deref32(off + 4 * k)] });
-        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (block, 0), args: None };
+        let job = |kind, words: Vec<Src>, out, out2, expect, purposes| Job { kind, words, out, out2, expect, purposes, flags: 0, load_off: 0, buffer_proof: BufferProof::default(), block: (block, 0), args: None, scan: Vec::new() };
         let jobs = vec![
             job(Kind::Buffer, (0..4).map(|k| word(0, k)).collect(), 0, 8, 0, [0; 3]),
             // A hit; a key no entry holds; a hit whose binding is not the program's; an unmapped chain; a key out of layout.
@@ -2189,7 +2208,7 @@ pub(super) mod tests {
             job(Kind::Image, (0..8).map(|k| Src::Chain(Chain { base: ga + 0x5000, ops: vec![Op::Deref32(4 * k)] })).collect(), 23, 0, 1, IMAGE_PURPOSES),
             job(Kind::Image, (0..8).map(|k| word(0x100, k)).collect(), 24, 0, 1, IMAGE_PURPOSES),
             job(Kind::Sampler, (0..4).map(|k| word(0x80, k)).collect(), 25, 0, 0, SAMPLER_PURPOSES),
-            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, buffer_proof: BufferProof::default(), block: (block, 0), args: None },
+            Job { kind: Kind::Load, words: vec![Src::Chain(ptr.clone())], out: 30, out2: 3, expect: 0, purposes: [0; 3], flags: 0, load_off: 0x2C0, buffer_proof: BufferProof::default(), block: (block, 0), args: None, scan: Vec::new() },
             // The entries of an image table (`Job::table_entry`): a hit takes its slot; a key no entry holds and an unmapped chain are the
             // null slot with no hole (the table has entries no lane picks).
             Job { flags: rdna::kernels::JOB_FLAG_TABLE_ENTRY, ..job(Kind::Image, (0..8).map(|k| word(0x40, k)).collect(), 26, 0, 1, IMAGE_PURPOSES) },
@@ -2378,6 +2397,7 @@ pub(super) mod tests {
             buffer_proof: BufferProof::default(),
             block: (block, 0),
             args: None,
+            scan: Vec::new(),
         };
         // Each job's three words go to block dwords out..out+3 (0xEE is the sentinel the failed ones must overwrite with 0).
         let jobs = vec![

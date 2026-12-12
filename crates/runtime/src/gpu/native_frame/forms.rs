@@ -774,8 +774,13 @@ pub(crate) fn rect_stages(vs: &FormSource, vertex_module: &[u32], params: &RectP
     let out = &vs.tr.out;
     let ps_in_mask = params.ps_in_mask;
     let layout = translate::posexport::Layout::of(vs.tr.spec.vs_out.unwrap_or(0));
-    let wanted = super::rectgs::RectPass::at_free_locations(out.param_mask, layout.layer(), layout.viewport(), params.provoking_last).ok_or(refusal::RECT_VS_OUT)?;
-    let (vertex_module, pass) = if wanted.any() {
+    // With all 32 locations taken by parameters the two values are packed into the vertex stage's `PointSize`, which a geometry stage may read where the device
+    // offers `shaderTessellationAndGeometryPointSize` (`rectgs::builtins_to_point_size`, covvgt4a). A named stop only when neither fits.
+    let point_size = crate::gpu::offer::shader_current().is_some_and(|offer| offer.geometry_point_size());
+    let wanted = super::rectgs::RectPass::choose(out.param_mask, layout.layer(), layout.viewport(), params.provoking_last, point_size).ok_or(refusal::RECT_VS_OUT)?;
+    let (vertex_module, pass) = if wanted.is_packed() {
+        super::rectgs::builtins_to_point_size(vertex_module, &wanted).map_err(|_| refusal::TRANSLATE)?
+    } else if wanted.any() {
         super::rectgs::builtins_to_varyings(vertex_module, &wanted).map_err(|_| refusal::TRANSLATE)?
     } else {
         (vertex_module.to_vec(), wanted)

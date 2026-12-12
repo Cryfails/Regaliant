@@ -1065,8 +1065,6 @@ pub static DRAW_SH: &[Ent] = &[
     Ent { addr: 0xb0a4, gate: Gate::PsUser(29), name: "register_unwritten:SPI_SHADER_USER_DATA_PS_29" },
     Ent { addr: 0xb0a8, gate: Gate::PsUser(30), name: "register_unwritten:SPI_SHADER_USER_DATA_PS_30" },
     Ent { addr: 0xb0ac, gate: Gate::PsUser(31), name: "register_unwritten:SPI_SHADER_USER_DATA_PS_31" },
-    Ent { addr: 0xb214, gate: Gate::Always, name: "register_unwritten:SPI_SHADER_PGM_HI_ES_GS" },
-    Ent { addr: 0xb224, gate: Gate::Always, name: "register_unwritten:SPI_SHADER_PGM_HI_GS" },
     Ent { addr: 0xb228, gate: Gate::Always, name: "register_unwritten:SPI_SHADER_PGM_RSRC1_GS" },
     Ent { addr: 0xb22c, gate: Gate::Always, name: "register_unwritten:SPI_SHADER_PGM_RSRC2_GS" },
     Ent { addr: 0xb230, gate: Gate::GsUser(0), name: "register_unwritten:SPI_SHADER_USER_DATA_GS_0" },

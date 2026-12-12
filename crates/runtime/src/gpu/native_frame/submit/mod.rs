@@ -439,6 +439,9 @@ pub struct Spine {
     shader_writes: OnceLock<Box<dyn Fn(u64, u64) -> Vec<(usize, u64)> + Send + Sync>>,
     /// Called with (queue slot, command buffer) as a batch that has a command buffer closes, before the buffer is ended (`set_batch_end`).
     batch_end: OnceLock<Box<dyn Fn(usize, CmdId) + Send + Sync>>,
+    /// Called with (queue slot, command buffer, the batch's timeline value) by whichever call begins a batch's command buffer (`open_cmd_new`:
+    /// the live engine's recorder, or a same-queue wait's barrier), under the queue's lock, before anything is recorded in it (`set_batch_begin`).
+    batch_begin: OnceLock<Box<dyn Fn(usize, CmdId, u64) + Send + Sync>>,
     /// What a live engine's book says of the word at (addr, len): a refused or skipped writer noted over it and the unknown
     /// writers raised since the last flip (`set_word_book`). Read by a waiting reader every `Cfg::scan`; it must not take the
     /// engine's world lock.
@@ -485,6 +488,7 @@ impl Spine {
             wait_ns: std::array::from_fn(|_| AtomicU64::new(0)),
             shader_writes: OnceLock::new(),
             batch_end: OnceLock::new(),
+            batch_begin: OnceLock::new(),
             word_book: OnceLock::new(),
             binds: Mutex::new(binds::BindState::default()),
             bind_form: Mutex::new(()),
@@ -529,6 +533,15 @@ impl Spine {
     /// lock with the batch's command buffer, which is still open for recording; it must not call the spine. The first one set stays.
     pub fn set_batch_end(&self, f: Box<dyn Fn(usize, CmdId) + Send + Sync>) {
         let _ = self.batch_end.set(f);
+    }
+
+    /// The live engine's first steps of every batch that gets a command buffer, whoever opens it (`open_cmd_new`, so also a same-queue wait's
+    /// barrier, which opens a batch before any recorder does): the begin barrier, the GPU timer's begin stamp and the game's GPU stamp block
+    /// (`live::begin_steps`), so no batch starts without them. Called under the queue's lock with the fresh command buffer and the batch's
+    /// timeline value (`open_value`, which the hook must not ask: it must not call the spine), before a command is recorded in it. The first
+    /// one set stays.
+    pub fn set_batch_begin(&self, f: Box<dyn Fn(usize, CmdId, u64) + Send + Sync>) {
+        let _ = self.batch_begin.set(f);
     }
 
     /// Work recorded on `slot` from now on waits on the device for batch `value` of queue `writer` (a timeline wait recorded in the
@@ -1301,13 +1314,19 @@ impl Spine {
     /// [`Spine::open_cmd`], and whether the command buffer was begun by this call (a batch's first call). A pool's
     /// buffer handles come back after a reset, so a handle seen twice does not mean one batch.
     pub fn open_cmd_new(&self, slot: usize) -> Result<(CmdId, bool), Stop> {
+        self.open_cmd_batch(slot).map(|(c, _, fresh)| (c, fresh))
+    }
+
+    /// [`Spine::open_cmd_new`], and the open batch's timeline value (`open_value`: another number for each batch that has a command buffer,
+    /// so a recorder knows a batch is new even when a same-queue wait began it, and a pooled buffer keeps its handle across batches).
+    pub fn open_cmd_batch(&self, slot: usize) -> Result<(CmdId, u64, bool), Stop> {
         let start = Instant::now();
         let mut flushed = false;
         loop {
             let mut q = self.q(slot);
             self.check(&q)?;
             if let Some(c) = q.open.cmd {
-                return Ok((c, false));
+                return Ok((c, q.last_value + 1, false));
             }
             let done = q.done;
             if let Some(p) = (0..RING).find(|&p| !q.ring[p].held && q.ring[p].last_value <= done) {
@@ -1318,7 +1337,10 @@ impl Spine {
                 q.ring[p] = RingSlot { used: true, held: true, last_value: 0 };
                 q.open.cmd = Some(c);
                 q.open.pool = Some(p);
-                return Ok((c, true));
+                if let Some(f) = self.batch_begin.get() {
+                    f(slot, c, q.last_value + 1);
+                }
+                return Ok((c, q.last_value + 1, true));
             }
             if !flushed {
                 // Closed batches hold pools until they are submitted and done: submit them first.
@@ -1596,8 +1618,12 @@ impl Spine {
         if writer.value > waited || later_effect {
             if writer.slot == slot {
                 drop(q);
-                let cmd = self.open_cmd(slot)?;
-                self.backend.wait_barrier(cmd);
+                let (cmd, _, fresh) = self.open_cmd_batch(slot)?;
+                // (A batch this call began already starts with the begin barrier when a live engine set the hook: the same scopes as the
+                // wait's barrier, with nothing recorded between them, so a second one would order nothing more.)
+                if !(fresh && self.batch_begin.get().is_some()) {
+                    self.backend.wait_barrier(cmd);
+                }
                 q = self.q(slot);
                 q.waited_effect = effect;
                 self.pend_waited_effect(slot, effect);

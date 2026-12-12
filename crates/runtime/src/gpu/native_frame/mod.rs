@@ -996,7 +996,13 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
     match installed {
         Ok(true) => crate::info!("native_frame[{name}]: live consumers installed"),
         Ok(false) => {}
-        Err(e) => crate::error!("native_frame[{name}]: live consumers not installed: {e}"),
+        Err(e) => {
+            crate::error!("native_frame[{name}]: live consumers not installed: {e}");
+            // (A game's boot with no engine would skip every command and end in the game's own heap fault minutes later: it ends here, named.)
+            if boot::install_failure_stops(live::game_host()) {
+                boot::stop_boot(&e);
+            }
+        }
     }
     loop {
         super::prio::apply();

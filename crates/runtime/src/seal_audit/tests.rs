@@ -1477,6 +1477,6 @@ fn fixm4gap_retired_kind_closes_only_an_unregistered_prescribed_kind() {
     assert!(retired::kind_retired(kinds[0].key, InputKind::Tainted).is_some());
     assert!(retired::kind_retired(kinds[0].key, InputKind::Device).is_none());
     assert!(kinds[0].retired_by.contains("efe1ff57d"));
-    // Must change nothing: the row retirements of the file are the same rows as before.
-    assert_eq!(retired::rows().len(), 22);
+    // Must change nothing: the row retirements of the file are the same rows as before, and the two of the ES_GS and GS program high words (fixlive3).
+    assert_eq!(retired::rows().len(), 24);
 }

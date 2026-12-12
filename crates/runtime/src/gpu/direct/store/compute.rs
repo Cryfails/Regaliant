@@ -1142,6 +1142,11 @@ impl Facts {
     /// fields the dispatch checks, layout and resource facts. The raw header bytes are in the record id and
     /// nowhere else a lookup reads: a saved header holds relocated words (the shared store's `K` hashes them), so
     /// one program recorded by two captures has two ids. A difference in any field read here stays ambiguous.
+    /// The record's DISPATCH_MODIFIER is not one of them: the lowering copies it into the record and reads nothing else of it
+    /// (the wave size it holds, CS_W32_EN, is already in `ComputeId::spec` and in the compared spec text), and a dispatch
+    /// reads its own DISPATCH_INITIATOR from its packet (PAL `gfx9_plus_merged_f32_mec_pm4_packets.h` DISPATCH_DIRECT
+    /// dispatch_initiator; USE_THREAD_DIMENSIONS is bit 5, CS_W32_EN bit 15). Two records that differ only there hold byte-equal
+    /// SPIR-V, so they are one program and one stored form (`Facts::modifier` stays as the record's own field).
     fn same_program(&self, other: &Facts) -> bool {
         self.rsrc1 == other.rsrc1 && self.same_translation(other)
     }
@@ -1149,7 +1154,7 @@ impl Facts {
     // WhatIf candidates have already been filtered on the RSRC1 fields read by the translator.
     fn same_translation(&self, other: &Facts) -> bool {
         self.vgprs == other.vgprs && self.rsrc2 == other.rsrc2 && self.local_size == other.local_size
-            && self.bindings == other.bindings && self.modifier == other.modifier
+            && self.bindings == other.bindings
             && self.from_registers == other.from_registers && self.push == other.push && self.sgpr_pc == other.sgpr_pc
             && self.layout == other.layout && self.watchdog == other.watchdog
             && self.resources == other.resources && self.spec == other.spec && self.spirv_hash == other.spirv_hash && self.addresses == other.addresses
@@ -2345,6 +2350,67 @@ mod tests {
         let other = lower(&loop_capture(), true, Some(&[buffer(20, 4), buffer(21, 4)])).ok().unwrap();
         index.insert(&other.program, &other.resources).unwrap();
         assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+    }
+
+    /// The header of the store's program 2776764af68d6ac0 as its two records hold it (both records have the same header).
+    const MODIFIER_PAIR_HEADER: &str = "30010000f0000000000000000e0000000000000000000000300000000a000c020000000000000d020000000000002a020000c00000282a0200005b2e3894\
+        1202000041002c4013020000900000002802000000000000070200004000000008020000010000000902000001000000";
+
+    fn modifier_pair_header() -> Vec<u8> {
+        (0..MODIFIER_PAIR_HEADER.len()).step_by(2).map(|i| u8::from_str_radix(&MODIFIER_PAIR_HEADER[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn one_program_under_two_dispatch_modifiers_is_one_program() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // The game's object of this program was recorded with DISPATCH_MODIFIER 0x1 and with 0x21 (USE_THREAD_DIMENSIONS, bit 5): two
+        // record ids, the same header, code and SPIR-V. The wave size (CS_W32_EN, bit 15) is the same in both.
+        let (a, b) = (ComputeCapture::new(modifier_pair_header(), &EBOOT_CODE, 0x1).unwrap(), ComputeCapture::new(modifier_pair_header(), &EBOOT_CODE, 0x21).unwrap());
+        assert_eq!(a.code_hash, 0x2776764af68d6ac0);
+        assert_ne!(a.id(), b.id());
+        let facts = [buffer(75, 4012)];
+        let (a, b) = (lower(&a, true, Some(&facts)).ok().unwrap(), lower(&b, true, Some(&facts)).ok().unwrap());
+        assert_ne!(a.program.id(), b.program.id());
+        assert_eq!(a.program.cs.spirv_hash, b.program.cs.spirv_hash);
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        index.insert(&b.program, &b.resources).unwrap();
+        let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        assert_eq!(index.by_id.get(&id).map(|v| v.len()), Some(2));
+        // The lookup by id, the lookup by the dispatch's resource specs and the lookup by the dispatch's header each answer one program
+        // (the first record in insertion order, as for every program under several record ids).
+        assert_eq!(index.facts(&id).unwrap().program_id, a.program.id());
+        let spec = a.program.cs.key_spec().unwrap().resources[0];
+        assert_eq!(index.facts_for(&id, &[Some(spec)], false).unwrap().program_id, a.program.id());
+        assert_eq!(index.facts_for(&id, &[None], false).unwrap().program_id, a.program.id());
+        let header = DispatchHeader { rsrc2: a.program.regs().unwrap().rsrc2, local: [64, 1, 1] };
+        assert_eq!(index.facts_by_header(&id, &header).unwrap().program_id, a.program.id());
+        let rsrc1 = a.program.regs().unwrap().rsrc1;
+        assert_eq!(index.facts_for_dispatch(&id, &header, rsrc1, None).unwrap().program_id, a.program.id());
+        // Both records keep their own modifier as a field.
+        let mods: Vec<u32> = index.by_id[&id].iter().map(|f| f.modifier).collect();
+        assert_eq!(mods, vec![0x1, 0x21]);
+    }
+
+    #[test]
+    fn two_dispatch_modifiers_with_another_resource_fact_stay_ambiguous() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // Must change nothing: the modifier is not the only difference, so the lookup still refuses by name.
+        let facts = [buffer(75, 4012)];
+        let a = lower(&ComputeCapture::new(modifier_pair_header(), &EBOOT_CODE, 0x1).unwrap(), true, Some(&facts)).ok().unwrap();
+        let b = lower(&ComputeCapture::new(modifier_pair_header(), &EBOOT_CODE, 0x21).unwrap(), true, Some(&facts)).ok().unwrap();
+        let id = ComputeId { cs: std::num::NonZeroU64::new(a.program.cs.code_hash).unwrap(), spec: contract::ComputeSpec { wave64: true } };
+        let mut other = a.resources.clone();
+        other[0].writes = !other[0].writes;
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        index.insert(&b.program, &other).unwrap();
+        assert_eq!(index.facts(&id).err(), Some(lookup::STORE_SPEC_AMBIGUOUS));
+        // The same pair with equal resource facts is one program.
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        index.insert(&b.program, &b.resources).unwrap();
+        assert!(index.facts(&id).is_ok());
     }
 
     #[test]

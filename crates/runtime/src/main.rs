@@ -2195,6 +2195,9 @@ pub const EXIT_NO_GPU: u32 = 11;
 /// The live engine refused a CPU read of GPU output (`gpu::native_frame::live::refuse_cpu_read`): the STOP line and the heap watch's report
 /// are in the log and `crash.txt`; the game was handed no value.
 pub const EXIT_LIVE_STOP: u32 = 0xD503;
+/// A native live boot whose engine could not be built (the store did not load): it ends at boot with the named reason, before the game runs
+/// (`gpu::native_frame::boot::stop_boot`: the STOP line and `crash.txt` name the store root).
+pub const EXIT_LIVE_BOOT: u32 = 0xD504;
 
 /// Whether this run has no window (`--headless`): no message boxes then.
 pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

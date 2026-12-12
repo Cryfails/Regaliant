@@ -224,9 +224,14 @@ pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
     crate::seal_audit::retired::proofs("wifdraw", |test| match test {
         "vgt_census_has_no_draw_consumer" => Some((|| *std::sync::OnceLock::get_or_init(&VGT_NO_CONSUMER, vgt_census_has_no_draw_consumer)) as fn() -> bool),
         "multisample_metadata_has_no_refusal" => Some((|| *std::sync::OnceLock::get_or_init(&MSAA_METADATA_NO_REFUSAL, multisample_metadata_has_no_refusal)) as fn() -> bool),
+        "es_gs_pgm_hi_words_have_no_draw_consumer" => {
+            Some((|| *std::sync::OnceLock::get_or_init(&ES_GS_HI_NO_CONSUMER, crate::gpu::native_frame::stagedecode::r8_tests::es_gs_pgm_hi_words_have_no_draw_consumer)) as fn() -> bool)
+        }
         _ => None,
     })
 }
+
+static ES_GS_HI_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 static VGT_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static MSAA_METADATA_NO_REFUSAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

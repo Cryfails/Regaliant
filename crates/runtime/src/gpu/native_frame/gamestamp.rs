@@ -209,7 +209,10 @@ impl Book {
         Ok(())
     }
 
-    /// A batch of queue `slot` begins. With the host reset (`Report::host_reset`) nothing is booked or reset here: the batch's first stamp
+    /// A batch of queue `slot` begins: called once by the spine for every command buffer it begins (`Spine::set_batch_begin`: the live
+    /// recorder's first command, and a same-queue wait's barrier too, which can open a batch before any recorder does), so a block never
+    /// outlives its batch and a stamp of a later batch never joins an earlier batch's block (that batch may be done and its block read).
+    /// With the host reset (`Report::host_reset`) nothing is booked or reset here: the batch's first stamp
     /// books its block (`take`), so a batch without stamps costs nothing. Otherwise: the first query of the batch's block, to reset in its
     /// command buffer, or None (the queue is not measured, or its next block still holds unread stamps: the batch's stamps are refused by
     /// name). The open block is used again when it has no stamps.
@@ -296,14 +299,18 @@ impl Book {
             self.totals.unavailable += 1;
             return Err(name::UNAVAILABLE);
         }
-        if blk.vals.is_none() {
+        // (The cached values cover the stamps booked when they were read. A stamp booked into the block after that read, whose own batch is
+        // done now (`i` is past the cache), is read again: Vulkan vkGetQueryPoolResults may read a query any number of times, and each query it
+        // returns was reset and written by a batch that is done. A block holds one batch's stamps (`begin`), so this is the safety net, not the
+        // normal path; and no index below can run past the cache.)
+        if blk.vals.as_ref().is_none_or(|v| v.len() <= i as usize) {
             let mut buf = vec![[0u64; 2]; blk.used as usize];
             let ok = read(first_query(slot, b), &mut buf);
             self.totals.reads += 1;
             blk.vals = Some(buf.iter().map(|q| (ok && q[1] != 0).then_some(q[0])).collect());
         }
         blk.taken += 1;
-        let Some(raw) = blk.vals.as_ref().and_then(|v| v[i as usize]) else {
+        let Some(raw) = blk.vals.as_ref().and_then(|v| v.get(i as usize).copied().flatten()) else {
             self.totals.unavailable += 1;
             return Err(name::UNAVAILABLE);
         };
@@ -876,5 +883,90 @@ mod tests {
         assert!(va != 0 && vb >= va, "{va} {vb}");
         assert!(vt != 0, "the top-of-pipe stamp is read too");
         assert_eq!(crate::gpu::vk::VALIDATION_ERRORS.load(Ordering::Relaxed), errors_before, "the validation layer reported an error (run with DS_VK_VALIDATION=1)");
+    }
+
+    /// The failing case of the first native tour (4 of 4 windows, `index out of bounds: the len is 1 but the index is 1`): stamp 0 is booked and
+    /// read (its batch is done), stamp 1 is booked into the same block (no `begin` between: a same-queue wait had opened the later batch's buffer),
+    /// and read when its own batch is done. The block is read again for it, so stamp 1 has its own value, never a panic.
+    #[test]
+    fn gamestamp_a_stamp_booked_after_the_block_was_read_is_read_again() {
+        let mut b = Book::new(lazy_report(64));
+        let mut f = Fake::default();
+        b.begin(0);
+        let (at0, q0, _) = b.take(0).unwrap();
+        f.q.insert(q0, 1_000);
+        assert_eq!(value(&mut b, &mut f, at0), Ok(100));
+        assert_eq!(f.reads, 1);
+        // (No begin: the old gap. The stamp joins the block.)
+        let (at1, q1, reset) = b.take(0).unwrap();
+        assert_eq!(reset, None);
+        assert_eq!(q1, q0 + 1);
+        f.q.insert(q1, 2_000);
+        assert_eq!(value(&mut b, &mut f, at1), Ok(200));
+        assert_eq!(f.reads, 2, "read again for the later stamp (vkGetQueryPoolResults may read a query again)");
+        assert_eq!(b.totals.unavailable, 0);
+        assert_eq!((b.totals.recorded, b.totals.written, b.totals.reads), (2, 2, 2));
+    }
+
+    /// The later stamp's own query is not written when its read comes: the named unavailable, never an index past the cached list.
+    #[test]
+    fn gamestamp_a_late_stamp_not_written_is_unavailable_not_a_panic() {
+        let mut b = Book::new(lazy_report(64));
+        let mut f = Fake::default();
+        b.begin(0);
+        let (at0, q0, _) = b.take(0).unwrap();
+        f.q.insert(q0, 50);
+        assert_eq!(value(&mut b, &mut f, at0), Ok(5));
+        let (at1, _, _) = b.take(0).unwrap();
+        assert_eq!(value(&mut b, &mut f, at1), Err(name::UNAVAILABLE));
+        // (A booking whose index is past the block altogether: the same name.)
+        assert_eq!(value(&mut b, &mut f, pack(0, 0, 200)), Err(name::UNAVAILABLE));
+        assert_eq!(b.totals.unavailable, 2);
+    }
+
+    /// Two batches of one queue: each batch's `begin` closes the earlier block, so a later stamp opens a new block and the earlier block is not
+    /// read again. Blocks read across two batches give each stamp its own value.
+    #[test]
+    fn gamestamp_each_batch_has_its_own_block_read_once() {
+        for report in [lazy_report(64), report(64)] {
+            let mut b = Book::new(report);
+            let mut f = Fake::default();
+            let mut blocks = Vec::new();
+            for batch in 0..2u64 {
+                b.begin(0);
+                let mut ats = Vec::new();
+                for k in 0..3u64 {
+                    let (at, q, _) = b.take(0).unwrap();
+                    f.q.insert(q, (batch * 10 + k + 1) * 100);
+                    ats.push(at);
+                }
+                blocks.push(unpack(ats[0]).1);
+                let got: Vec<_> = ats.iter().map(|at| value(&mut b, &mut f, *at)).collect();
+                let want: Vec<_> = (0..3u64).map(|k| Ok((batch * 10 + k + 1) * 10)).collect();
+                assert_eq!(got, want);
+            }
+            assert_ne!(blocks[0], blocks[1], "the second batch's stamps are in another block");
+            assert_eq!(f.reads, 2, "one read per block");
+            assert_eq!(b.totals.unavailable, 0);
+        }
+    }
+
+    /// Must change nothing: a block booked fully before its first read is read once, as before.
+    #[test]
+    fn gamestamp_a_block_booked_fully_before_its_read_is_read_once() {
+        let mut b = Book::new(lazy_report(64));
+        let mut f = Fake::default();
+        b.begin(0);
+        let mut ats = Vec::new();
+        for k in 0..5u64 {
+            let (at, q, _) = b.take(0).unwrap();
+            f.q.insert(q, (k + 1) * 100);
+            ats.push(at);
+        }
+        for (k, at) in ats.iter().enumerate() {
+            assert_eq!(value(&mut b, &mut f, *at), Ok((k as u64 + 1) * 10));
+        }
+        assert_eq!(f.reads, 1);
+        assert_eq!(b.totals.unavailable, 0);
     }
 }

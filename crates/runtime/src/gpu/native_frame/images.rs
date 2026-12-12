@@ -1078,6 +1078,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // partner over them is owed them. A write of part of a cell leaves the rest of its bytes to whoever held them: today's mark.
         if handoff && must == Must::Whole {
             self.alias_wrote(base, Some((lo, hi, layers)));
+        } else if handoff {
+            // A part of the cells (ALIAS-11): handed over whole where each cell held the memory's newest bytes before the write.
+            self.alias_wrote_part(base, Some((lo, hi, layers)));
         } else {
             self.alias_write_extent(base, Some((lo, hi, layers)));
         }
@@ -1897,8 +1900,14 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn mark_written(&mut self, base: u64) {
         self.stand.epoch += 1;
-        self.alias_write_extent(base, None);
         let layers = self.whole_layers(base);
+        // The write names no level: its extent is the whole surface, handled as a write of part of its cells (ALIAS-11; `mark_written` has
+        // no production caller, the seam default and the live path's tests reach it). A surface not held keeps the unknown extent.
+        let last = self.active.surfaces.get(&self.canon(base)).map(|e| e.levels.saturating_sub(1));
+        match last {
+            Some(last) if self.canon(base) == base => self.alias_wrote_part(base, Some((0, last, layers))),
+            _ => self.alias_write_extent(base, None),
+        }
         self.contents.ledger.record_command_write(base, 0, 0, layers, Must::Whole);
         // A write through the surface leaves a proven fill of its memory standing only around it.
         self.fills_subtract_written(base, None);

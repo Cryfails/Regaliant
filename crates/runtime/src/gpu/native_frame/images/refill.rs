@@ -194,6 +194,9 @@ pub(super) struct Refill {
     /// This frame's alias handoffs (`images/alias/handoff.rs`): cells owed the bytes another surface's write left, cells served from the
     /// writer's bytes, cells that kept today's mark (unproven) instead because the writer or the image changed first.
     pub(super) alias_counts: [u64; 3],
+    /// This frame's writes of part of a cell that kept today's mark (`alias_part_write_over_unproven`, ALIAS-11): a cell of the writer did not
+    /// hold the memory's newest bytes before the write, so the partner cannot be given the cell whole.
+    pub(super) alias_part_unproven: u64,
     /// The image whose refill the layer syncs of `refill_run` serve (set around them): the sync writes back only the bytes of the other surfaces
     /// that this image is owed from them (`alias_spans_into`).
     pub(super) sync_for: Option<u64>,
@@ -218,8 +221,9 @@ impl Refill {
     #[cfg(test)]
     pub(super) fn assert_cold(&self) {
         let Self { stale, index: Index { epoch: index_epoch, spans, reach },
-            counts, alias_counts, sync_for, watch, stencil, epoch, slots, armed, skip } = self;
+            counts, alias_counts, alias_part_unproven, sync_for, watch, stencil, epoch, slots, armed, skip } = self;
         assert_eq!(*alias_counts, [0; 3]);
+        assert_eq!(*alias_part_unproven, 0);
         assert!(sync_for.is_none());
         assert_eq!((stale.capacity(), spans.capacity(), reach.capacity()), (0, 0, 0));
         assert_eq!(*counts, [0; 5]);
@@ -242,6 +246,7 @@ impl Refill {
     pub(super) fn new_frame(&mut self) {
         self.counts = [0; 5];
         self.alias_counts = [0; 3];
+        self.alias_part_unproven = 0;
         self.watch = None;
     }
 
@@ -253,6 +258,9 @@ impl Refill {
         );
         if self.alias_counts != [0; 3] {
             line.push_str(&format!("; alias handoffs: {} cells owed, {} served from the writer's bytes, {} kept as unproven", self.alias_counts[0], self.alias_counts[1], self.alias_counts[2]));
+        }
+        if self.alias_part_unproven != 0 {
+            line.push_str(&format!("; alias_part_write_over_unproven: {}", self.alias_part_unproven));
         }
         line
     }

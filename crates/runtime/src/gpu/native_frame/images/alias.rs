@@ -304,6 +304,8 @@ pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut E
 
 #[path = "alias/handoff.rs"]
 mod handoff;
+#[path = "alias/partial.rs"]
+mod partial;
 
 #[cfg(test)]
 #[path = "alias/fiximgc_witnesses.rs"]
@@ -379,7 +381,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// of a stencil plane's write, of a write that names no level and of any surface whose layout does not give its
     /// bytes is unknown: the whole partner image, as before. Cost: see the module text.
     pub(in crate::gpu::native_frame::images) fn alias_write_extent(&mut self, base: u64, extent: Extent) {
-        self.alias_write(base, extent, false);
+        self.alias_write(base, extent, false, false);
     }
 
     /// A write of the surface at `base` that was recorded (a draw, clear, copy or dispatch that ran): the bytes it reached are in the
@@ -387,10 +389,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// keeps today's mark where it does not. Cost: see the module text; per partner of a distinct write a few comparisons and one
     /// record insert.
     pub(in crate::gpu::native_frame::images) fn alias_wrote(&mut self, base: u64, extent: Extent) {
-        self.alias_write(base, extent, true);
+        self.alias_write(base, extent, true, true);
     }
 
-    fn alias_write(&mut self, base: u64, extent: Extent, ran: bool) {
+    /// A write of the surface at `base` that ran and wrote only part of the cells it names (a rectangle, a store of unproven extent, a
+    /// surface-wide write whose cells are not told apart): ALIAS-11. A partner is owed the cells whole when each of those cells held the
+    /// memory's newest bytes just before the write (`writer_cells_hold_memory`, `images/alias/partial.rs`), because then the cell of the
+    /// writer's image equals the memory after the write; any other cell keeps today's mark. Cost: `alias_wrote`'s, plus one ledger lookup
+    /// and one owed lookup per cell named, only while the surface has partners.
+    pub(in crate::gpu::native_frame::images) fn alias_wrote_part(&mut self, base: u64, extent: Extent) {
+        self.alias_write(base, extent, true, false);
+    }
+
+    fn alias_write(&mut self, base: u64, extent: Extent, ran: bool, whole: bool) {
         let canon = self.canon(base);
         let extent = if canon == base { extent } else { None };
         let key = (canon, extent);
@@ -421,8 +432,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A write of this surface that reaches bytes it is owed (the refill before the write did not run): those cells keep today's mark.
         if self.refills.refill.stale.get(&canon).is_some_and(|r| !r.alias.is_empty()) {
             // A recorded write of whole cells (`exact`) overwrites every byte of them: the debts over them are simply paid.
-            self.alias_own_debt(canon, &reach, exact.is_some());
+            self.alias_own_debt(canon, &reach, exact.is_some() && whole);
         }
+        // A write of part of its cells hands them over only when each held the memory's newest bytes before it (Vulkan, Memory Aliasing: the
+        // writer's image is the one whose bytes the memory then holds, whole cell by whole cell).
+        let exact = exact.filter(|_| whole || self.writer_cells_hold_memory(canon, extent));
         for b in partners {
             if let Some(spans) = &exact && self.alias_handoff(canon, b, spans) {
                 continue;
@@ -532,10 +546,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             }
                         }
                     }
-                } else if let Reach::Spans(reach) = e.reach(extent) {
-                    for (a, b) in reach {
+                } else {
+                    // Past the cell limit the homes table gets the merged spans, not one piece a cell; the handoff still gets every cell's
+                    // span (one pass over the cells, the order `cells_meeting` already pays), so a big write is exact too (ALIAS-11).
+                    exact = true;
+                    let mut cells: Vec<(u64, u64)> = Vec::new();
+                    for y in first..last {
+                        for l in l0..=l1 {
+                            match e.cell_span(l, y) {
+                                Some(c) => cells.push(c),
+                                None => exact = false,
+                            }
+                        }
+                    }
+                    cells.sort_unstable();
+                    for (a, b) in cells {
+                        match spans.last_mut() {
+                            Some(last) if last.1 >= a => last.1 = last.1.max(b),
+                            _ => spans.push((a, b)),
+                        }
+                    }
+                    for &(a, b) in &spans {
                         whole(&mut self.contents.ledger.homes, a, b);
-                        spans.push((a, b));
                     }
                 }
             }
@@ -1088,8 +1120,8 @@ pub(crate) mod tests {
     #[test]
     fn an_unknown_extent_unproves_the_whole_partner() {
         let (mut s, a, b) = pair();
-        // A write that names no level.
-        s.mark_written(a);
+        // A write that names no level (the old rule: `mark_written` itself is a write of the whole surface's extent, `alias_wrote_part`).
+        s.alias_write_extent(a, None);
         for (l, y) in [(0, 0), (1, 0), (3, 0), (0, 1), (2, 1)] {
             assert_eq!(unproven(&s, b, l, y), Some((hole::IMAGE_CONTENTS_UNPROVEN, l)), "level {l} layer {y}");
         }

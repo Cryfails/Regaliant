@@ -235,18 +235,79 @@ fn unknown_layout_partner_refused_writer_and_part_cell_writes_are_unchanged() {
     assert_eq!(unproven(&s, p, 1), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
     assert_eq!(unproven(&s, p, 2), None, "{ss:#x}: a layer the write did not reach");
     done(s);
-    // A write of part of a cell (a rectangle) leaves the rest of the cell's bytes to whoever held them: today's mark.
+    // A write of part of a cell over a writer cell no proof holds (a created hole) keeps today's mark: ALIAS-11 owes the cell whole only
+    // when the cell held the memory's newest bytes before the write (`partial.rs`).
     let (mut s, w, p, _) = pair(TransferCaps::default());
+    s.active.surfaces.get_mut(&w).unwrap().created_holes = true;
     s.mark_written_cover(w, 0, 0, (0, 3), Must::Nothing);
     assert!(s.refills.refill.record(p).is_none());
     assert_eq!(unproven(&s, p, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+    assert_eq!(s.refills.refill.alias_part_unproven, 1);
+    assert!(s.refills.refill.line().contains("alias_part_write_over_unproven: 1"));
     done(s);
-    // A write whose extent is not known (the whole surface, level not named) is not exact either.
-    let (mut s, w, p, _) = pair(TransferCaps::default());
+}
+
+#[test]
+fn part_cell_and_unknown_extent_writes_are_owed_when_the_writer_cell_holds_the_memory() {
+    // ALIAS-11, every Must that is not Whole: the partner is owed the writer's whole cells (the writer's layers 1 and 2 are the partner's
+    // layers 0 and 1), exactly as a whole write owes them, and keeps its proof.
+    for must in [Must::Nothing, Must::Rect { rect: (0, 0, 8, 8), extent: (128, 128) }] {
+        let (mut s, w, p, ss) = pair(TransferCaps::default());
+        s.mark_written_cover(w, 0, 0, (0, 3), must);
+        assert_eq!(marked(&s, p), vec![(0, 0), (0, 1)], "{must:?}");
+        assert_eq!(s.refills.refill.record(p).unwrap().alias(), &[(p, p + 2 * ss, w)], "{must:?}");
+        assert_eq!(s.refills.refill.alias_counts, [2, 0, 0]);
+        assert_eq!(s.refills.refill.alias_part_unproven, 0);
+        assert!(s.active.surfaces[&p].alias_holes.is_empty() && !s.active.surfaces[&p].created_holes);
+        assert_eq!(unproven(&s, p, 0), None);
+        assert_eq!(unproven(&s, p, 1), None);
+        done(s);
+    }
+    // A write that names no level (`mark_written`): the whole surface is its extent, handled as a write of part of its cells.
+    let (mut s, w, p, ss) = pair(TransferCaps::default());
     ImageStore::mark_written(&mut s, w);
-    assert!(s.refills.refill.record(p).is_none());
-    assert!(s.active.surfaces[&p].created_holes);
+    assert_eq!(marked(&s, p), vec![(0, 0), (0, 1)]);
+    assert_eq!(s.refills.refill.record(p).unwrap().alias(), &[(p, p + 2 * ss, w)]);
+    assert!(!s.active.surfaces[&p].created_holes);
     done(s);
+    // One cell of the extent that held nothing proven keeps today's mark for the whole write: layer 0 of the writer was refused, and it is
+    // not on the partner, but the write names it.
+    let (mut s, w, p, _) = pair(TransferCaps::default());
+    s.refused_write_levels(w, 0, 0, (0, 1));
+    s.mark_written_cover(w, 0, 0, (0, 3), Must::Nothing);
+    assert!(s.refills.refill.record(p).is_none());
+    assert_eq!(unproven(&s, p, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+    assert_eq!(s.refills.refill.alias_part_unproven, 1);
+    done(s);
+    // A write that reaches a cell the writer is itself owed (the refill before it did not run) is given up as today.
+    let (mut s, w, p, _) = pair(TransferCaps::default());
+    s.mark_written_levels(p, 0, 0, (0, 2));
+    assert_eq!(marked(&s, w).len(), 2);
+    s.mark_written_cover(w, 0, 0, (0, 3), Must::Nothing);
+    assert_eq!(unproven(&s, w, 1), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
+    done(s);
+}
+
+#[test]
+fn a_write_of_more_cells_than_the_homes_limit_is_owed_too() {
+    // ALIAS-11: 300 layers is past `CELL_LIMIT`; the handoff still gets every cell's span (the homes table gets the merged ones).
+    let ss = rgba(128).slice_size;
+    let (w, p) = (A, A + ss);
+    for must in [Must::Whole, Must::Nothing] {
+        let mut s = NativeImages::new();
+        s.refills.transfer_caps = Some(TransferCaps::default());
+        s.surf_insert(w, entry(w, rgba(128), vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 300));
+        s.surf_insert(p, entry(p, rgba(128), vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 300));
+        s.link_overlaps(w);
+        s.link_overlaps(p);
+        s.contents.ledger.record_levels(p, 0, 0, (0, 300));
+        s.mark_written_cover(w, 0, 0, (0, 300), must);
+        assert_eq!(marked(&s, p).len(), 299, "{must:?}");
+        assert_eq!(s.refills.refill.record(p).unwrap().alias(), &[(p, p + 299 * ss, w)], "{must:?}");
+        assert!(s.active.surfaces[&p].alias_holes.is_empty());
+        assert!(s.contents.ledger.homes.pieces(p, p + 299 * ss).iter().all(|h| matches!(h.2, Home::Surface { base } if base == w)));
+        done(s);
+    }
 }
 
 #[test]
@@ -255,13 +316,38 @@ fn compressed_msaa_repack_partner_unchanged() {
         (|e: &mut Entry| e.dcc = true) as fn(&mut Entry),
         |e: &mut Entry| e.metadata = true,
         |e: &mut Entry| e.samples = 4,
-        |e: &mut Entry| e.device_value = vec![(0, 1)],
         |e: &mut Entry| if let Ok(l) = &mut e.layout { l.repack = true },
     ] {
         let (mut s, w, p, _) = pair(TransferCaps::default());
         edit(s.active.surfaces.get_mut(&p).unwrap());
         s.mark_written_levels(w, 0, 0, (0, 3));
         assert!(s.refills.refill.record(p).is_none(), "the partner keeps today's mark");
+        done(s);
+    }
+}
+
+#[test]
+fn device_value_partner_is_owed_its_resident_cells_only() {
+    // ALIAS-12, a sparse partner: the writer's layers 1 and 2 lie on the partner's layers 0 and 1. A non-resident layer keeps the device's
+    // value (nothing owed, nothing marked); a resident one is owed, over its own bytes only.
+    for (runs, cells, layers) in [
+        (vec![(0u32, 1u32)], vec![(0u32, 1u32)], Some((1u64, 2u64))),
+        (vec![(1, 2)], vec![(0, 0)], Some((0, 1))),
+        (vec![(5, 7)], vec![(0, 0), (0, 1)], Some((0, 2))),
+        (vec![(0, 2)], vec![], None),
+    ] {
+        let (mut s, w, p, ss) = pair(TransferCaps::default());
+        s.active.surfaces.get_mut(&p).unwrap().device_value = runs.clone();
+        s.mark_written_levels(w, 0, 0, (0, 3));
+        assert_eq!(marked(&s, p), cells, "{runs:?}");
+        match layers {
+            Some((a, z)) => assert_eq!(s.refills.refill.record(p).unwrap().alias(), &[(p + a * ss, p + z * ss, w)], "{runs:?}"),
+            None => assert!(s.refills.refill.record(p).is_none(), "{runs:?}"),
+        }
+        assert!(s.active.surfaces[&p].alias_holes.is_empty(), "{runs:?}");
+        for y in 0..2 {
+            assert_eq!(unproven(&s, p, y), None, "{runs:?} layer {y}");
+        }
         done(s);
     }
 }

@@ -4242,7 +4242,8 @@ fn offset_2_refuses_what_it_cannot_prove_by_name() {
         let log = r.take();
         assert!(!log.iter().any(|l| l.starts_with("draw_indexed") || l.starts_with("begin")), "{log:#?}");
     };
-    go(&index_regs(2), 64, 0, 6, refusal::INDEX_TYPE_UNSUPPORTED);
+    // 8-bit indices: a device without `indexTypeUint8` stops by its own name; the undefined encoding 3 is unsupported on every device.
+    go(&index_regs(2), 64, 0, 6, refusal::INDEX_TYPE_UINT8_UNOFFERED);
     go(&index_regs(3), 64, 0, 6, refusal::INDEX_TYPE_UNSUPPORTED);
     go(&index_regs(1), 64, 60, 6, refusal::INDEX_PAST_MAX_SIZE);
     // offset + count past 2^32 does not wrap.
@@ -4250,11 +4251,12 @@ fn offset_2_refuses_what_it_cannot_prove_by_name() {
     let mut regs = index_regs(1);
     set(&mut regs, 0x28408, 4);
     go(&regs, 64, 0, 6, refusal::INDEX_OFFSET_UNSUPPORTED);
-    // Restart on a strip needs the reset index to be all ones of the index width.
+    // Restart on a strip needs the compare value of the reset index to be all ones of the index width (the bytes above it are not compared
+    // while MATCH_ALL_BITS is clear): a value whose low 16 bits are not all ones is Vulkan's no restart index.
     let mut regs = index_regs(0);
     regs.set(Space::Uc, 0x242, 6);
     set(&mut regs, 0x28A94, 1);
-    set(&mut regs, 0x2840C, 0xFFFF_FFFF);
+    set(&mut regs, 0x2840C, 0xFFFF_FFFE);
     go(&regs, 64, 0, 6, refusal::RESTART_INDEX_UNSUPPORTED);
     // A save hole under the index range, and a range outside the arena.
     let mut r = indexed_rig();
@@ -4671,6 +4673,83 @@ fn a_restart_with_the_reset_index_of_the_width_is_the_vulkan_restart() {
     assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
 }
 
+/// Every compare word of the reset index register against the index widths: with MATCH_ALL_BITS clear the low `width` bytes are the compare
+/// value (all ones is Vulkan's restart: Mesa `radv_emit_primitive_restart`, "GFX9+: Default is same as GFX8 [only index type bits are
+/// compared], MATCH_ALL_BITS=1 selects GFX6-7 behavior"), set the whole word is (a word above all ones matches no index: no restart). Any other
+/// compare value is the named stop. A restart bit that is clear compares nothing, whatever the word.
+#[test]
+fn restart_width_masked_all_ones_is_the_vulkan_restart_and_match_all_bits_turns_it_off_or_stops_by_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = indexed_rig();
+    r.msaa.set(Some(Capabilities { index_uint8: true, ..Default::default() }));
+    let words = [0u32, 1, 0x1234, 0xFE, 0xFF, 0x100, 0xFFFE, 0xFFFF, 0x1_0000, 0x1234_FFFF, 0xFFFF_0000, 0xFFFF_FFFE, 0xFFFF_FFFF];
+    for (ty, ones) in [(0u32, 0xFFFFu32), (1, 0xFFFF_FFFF), (2, 0xFF)] {
+        for en in 0..4u32 {
+            for word in words {
+                let mut regs = index_regs(ty);
+                regs.set(Space::Uc, 0x242, 6);
+                set(&mut regs, 0x28A94, en);
+                set(&mut regs, 0x2840C, word);
+                let admitted = en & 1 == 0 || if en & 2 == 0 { word & ones == ones } else { word >= ones };
+                let want = if admitted { Verdict::Done } else { Verdict::Skip(refusal::RESTART_INDEX_UNSUPPORTED) };
+                assert_eq!(r.offset2(&regs, 64, 0, 6), want, "type {ty} restart word {en:#x} compare {word:#x}");
+            }
+        }
+    }
+    // A list on a device without the list restart: a compare value no index can match is no restart at all, so the draw needs no feature; the
+    // all-ones one is a restart and does.
+    let mut regs = index_regs(0);
+    set(&mut regs, 0x28A94, 3);
+    set(&mut regs, 0x2840C, 0x1_0000);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Done);
+    set(&mut regs, 0x2840C, 0xFFFF);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip("primitive_restart_list_unoffered"));
+    set(&mut regs, 0x28A94, 1);
+    set(&mut regs, 0x2840C, 0x1234_FFFF);
+    assert_eq!(r.offset2(&regs, 64, 0, 6), Verdict::Skip("primitive_restart_list_unoffered"));
+}
+
+/// VGT_INDEX_TYPE 2 (VGT_INDEX_8) is Vulkan's 8-bit index type where the device offers `indexTypeUint8`, and a named stop where not (made-up
+/// device reports both ways); 16 and 32-bit indices bind as before on either device.
+#[test]
+fn index_8_uses_uint8_when_offered_and_stops_by_name_when_not() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = indexed_rig();
+    assert_eq!(r.offset2(&index_regs(2), 64, 8, 6), Verdict::Skip(refusal::INDEX_TYPE_UINT8_UNOFFERED));
+    assert_eq!(r.last_hole(), refusal::INDEX_TYPE_UINT8_UNOFFERED);
+    assert_eq!(r.offset2(&index_regs(3), 64, 8, 6), Verdict::Skip(refusal::INDEX_TYPE_UNSUPPORTED));
+    for offered in [false, true] {
+        let mut r = indexed_rig();
+        r.msaa.set(Some(Capabilities { index_uint8: offered, ..Default::default() }));
+        for (ty, width, name) in [(0u32, 2u64, "UINT16"), (1, 4, "UINT32")] {
+            assert_eq!(r.offset2(&index_regs(ty), 64, 8, 6), Verdict::Done);
+            r.close();
+            let log = r.take();
+            assert!(log.contains(&format!("bind_index cb1 0 {:#x} {name} size {}", 0x1000 + 8 * width, 6 * width)), "{log:#?}");
+        }
+    }
+    let mut r = indexed_rig();
+    r.msaa.set(Some(Capabilities { index_uint8: true, ..Default::default() }));
+    assert_eq!(r.offset2(&index_regs(2), 64, 8, 6), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.contains(&"bind_index cb1 0 0x1008 UINT8_KHR size 6".to_string()), "{log:#?}");
+    assert!(log.contains(&"draw_indexed cb1 6".to_string()), "{log:#?}");
+    assert!(log.contains(&"use buffer 0x1008+0x6 Read".to_string()), "{log:#?}");
+    // The max size check counts 8-bit indices too.
+    assert_eq!(r.offset2(&index_regs(2), 64, 60, 6), Verdict::Skip(refusal::INDEX_PAST_MAX_SIZE));
+    // The indexed indirect form: the index range is the 64 one-byte elements.
+    let mut r = indexed_rig();
+    r.msaa.set(Some(Capabilities { index_uint8: true, ..Default::default() }));
+    put(&mut r, ARGS_AT + 0x40, &[300, 7, 9, 0, 0]);
+    assert_eq!(r.indexed_indirect(&index_regs(2), 0x40), Verdict::Done);
+    r.close();
+    let log = r.take();
+    assert!(log.contains(&"bind_index cb1 0 0x1000 UINT8_KHR size 64".to_string()), "{log:#?}");
+    let job = "job Args form=1 count=1 flags=3 src_stride=20 index_elems=64 guest=0x102040 count_src=0x0 dst=700+0x10";
+    assert!(log.iter().any(|l| l == job), "{job} in {log:#?}");
+}
+
 #[test]
 fn an_indexed_indirect_draw_copies_its_records_on_the_device_and_reads_none_of_its_words() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -4812,7 +4891,8 @@ fn indirect_packets_that_name_registers_or_flags_native_does_not_issue_refuse() 
     assert_eq!(r.indexed_indirect(&regs, 0x40), Verdict::Skip(refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE));
     r.indirect.set((64, true));
     // Index state Vulkan does not express, as for the direct form; 8-bit indices.
-    assert_eq!(r.indexed_indirect(&index_regs(2), 0x40), Verdict::Skip(refusal::INDEX_TYPE_UNSUPPORTED));
+    assert_eq!(r.indexed_indirect(&index_regs(2), 0x40), Verdict::Skip(refusal::INDEX_TYPE_UINT8_UNOFFERED));
+    assert_eq!(r.indexed_indirect(&index_regs(3), 0x40), Verdict::Skip(refusal::INDEX_TYPE_UNSUPPORTED));
     let mut off = index_regs(1);
     set(&mut off, 0x28408, 1);
     assert_eq!(r.indexed_indirect(&off, 0x40), Verdict::Skip(refusal::INDEX_OFFSET_UNSUPPORTED));
@@ -7216,15 +7296,16 @@ fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
     refuse(&mut r, &|x| { x.set(Space::Uc, (0x3097C - 0x30000) / 4, 1 << 8); }, "vgt_state_unproven:GE_STEREO_CNTL");
     refuse(&mut r, &|x| set(x, 0x28A6C, 0), super::vgt::OUT_PRIM_DIFFERS);
     // DRAW_INDEX_AUTO's draw initiator is the plain auto-index form: another source, or a set field, is named.
-    for (initiator, name) in [(0, "source_select"), (1, "source_select"), (2 | 0x40, "use_opaque"), (2 | 0x20, "not_eop"), (2 | 4, "major_mode")] {
+    for (initiator, name) in [(0, "source_select"), (1, "source_select"), (2 | 0x40, "use_opaque"), (2 | 4, "major_mode")] {
         let want = match name {
             "source_select" => "draw_initiator_unsupported:source_select",
             "use_opaque" => "draw_initiator_unsupported:use_opaque",
-            "not_eop" => "draw_initiator_unsupported:not_eop",
             _ => "draw_initiator_unsupported:major_mode",
         };
         assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, initiator], 1, false), Verdict::Skip(want));
     }
+    // NOT_EOP only lets the hardware merge draws into one wave: the same draw.
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2 | 0x20], 1, false), Verdict::Done);
     // A packet without its initiator word is no draw of the form.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3], 1, false), Verdict::Skip(refusal::DRAW_OPCODE_UNSUPPORTED));
 }

@@ -777,7 +777,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         };
         if c.regs.proven_addr(0x3090c) {
-            if let Ok((_, width)) = index_type_of(c.regs) {
+            if let Ok((_, width)) = index_type_of(c.regs, || false) {
                 for_width(width, visit);
             } else {
                 visit.check(INDEX_BASE_ALIGN, 0, Outcome::NotApplicable("unsupported_index_type"), base);
@@ -1038,7 +1038,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 evidence.unevaluated("draw_index_type:register_proof");
                 return None;
             }
-            match index_type_of(regs) {
+            match index_type_of(regs, || self.dev.caps().index_uint8) {
                 Ok((_, width)) => Some(width),
                 Err(name) => {
                     evidence.failure(name);
@@ -2013,7 +2013,7 @@ pub(in crate::gpu::native_frame) fn seal_packet_partition_fixtures() -> rdna::se
     assert_eq!(what_if_indirect_capacity(&mut visit, 1), Outcome::Interval { pass_through: 1 });
     assert_eq!(what_if_indirect_capacity(&mut visit, u32::MAX), Outcome::Interval { pass_through: u32::MAX });
     for width in [2, 4] {
-        assert_eq!(missing_restart_word(&mut visit, width), Outcome::MaskEqual { mask: u32::MAX, expected: restart_value(width) });
+        assert_eq!(missing_restart_word(&mut visit, width, false), Outcome::MaskEqual { mask: restart_value(width), expected: restart_value(width) });
     }
     what_if_zero(&mut visit, None);
     what_if_sgpr(&mut visit, None, false);

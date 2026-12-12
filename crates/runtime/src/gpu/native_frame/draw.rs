@@ -160,12 +160,14 @@ pub mod refusal {
     pub const DRAW_INITIATOR: &str = "draw_initiator_unsupported";
     /// VGT_INDEX_TYPE is not 16 or 32 bits.
     pub const INDEX_TYPE_UNSUPPORTED: &str = "index_type_unsupported";
+    /// The 8-bit index type (VGT_INDEX_8) on a device that does not offer `indexTypeUint8` (VK_KHR_index_type_uint8).
+    pub const INDEX_TYPE_UINT8_UNOFFERED: &str = "index_type_uint8_unoffered";
     pub const INDEX_BASE_MISALIGNED: &str = "index_base_misaligned";
     /// DRAW_INDEX_OFFSET_2: offset + count past the packet's max size.
     pub const INDEX_PAST_MAX_SIZE: &str = "index_past_max_size";
     /// VGT_INDX_OFFSET is not 0.
     pub const INDEX_OFFSET_UNSUPPORTED: &str = "vgt_state_unproven:VGT_INDX_OFFSET";
-    /// Primitive restart on a strip or fan with a reset index that is not all ones of the index width.
+    /// Primitive restart with a compare value that is neither all ones of the index width nor (MATCH_ALL_BITS) one no index of the width can equal.
     pub const RESTART_INDEX_UNSUPPORTED: &str = "restart_index_unsupported";
     /// An indirect packet names an SGPR for the base vertex, start index or start instance.
     pub const INDIRECT_SGPR_LOCS: &str = "indirect_sgpr_locs";
@@ -2085,7 +2087,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         ds::raster_registers_ms(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)
     }?;
     let dctl = ctx(regs, 0x28800);
-    let restart = indexed && ds::restart(ctx(regs, 0x28A94), true);
+    let restart = ds::restart_enabled(ctx(regs, 0x28A94), ctx(regs, 0x2840C), ds::index_width_of(regs.get(Space::Uc, 0x243)), indexed);
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
     // reject, over the planes bound (`targets::tests_can_reject`). The bounds bit is read only where a depth plane is bound.
     let rejects = targets::tests_can_reject(dctl, t);
@@ -4524,10 +4526,19 @@ fn admit_index_binding<P: rdna::seal::EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "draw.index.exact_device_binding.consume", result)
 }
 
-/// VGT_INDEX_TYPE (uconfig 0x243, bits 1:0: 0 16-bit, 1 32-bit, 2 8-bit; AMD's `VGT_INDEX_TYPE_MODE`): the Vulkan type
-/// and the index width in bytes. The 8-bit type needs an extension this lane does not use.
-fn index_type_of(regs: &Regs) -> Result<(vk::IndexType, u64), &'static str> {
-    index_type_encoding(regs.get(Space::Uc, 0x243) & 3)
+/// VGT_INDEX_TYPE (uconfig 0x243, bits 1:0: 0 16-bit, 1 32-bit, 2 8-bit; AMD's `VGT_INDEX_TYPE_MODE`, PAL `gfx9_plus_merged_enum.h`
+/// VGT_INDEX_16, VGT_INDEX_32, VGT_INDEX_8): the Vulkan type and the index width in bytes. The 8-bit type is Vulkan's `VK_INDEX_TYPE_UINT8`
+/// (VK_KHR_index_type_uint8: "indexTypeUint8 indicates that VK_INDEX_TYPE_UINT8 can be used with vkCmdBindIndexBuffer"), a device fact
+/// (`Capabilities::index_uint8`) asked only for the 8-bit encoding (`uint8`, called once): a device without it stops the draw by name
+/// (`index_type_uint8_unoffered`). The undefined encoding 3 stays `index_type_unsupported`.
+fn index_type_of(regs: &Regs, uint8: impl FnOnce() -> bool) -> Result<(vk::IndexType, u64), &'static str> {
+    let value = regs.get(Space::Uc, 0x243) & 3;
+    index_type_encoding_on(value, value == 2 && uint8())
+}
+
+#[inline(always)]
+fn index_type_encoding_on(value: u32, uint8: bool) -> Result<(vk::IndexType, u64), &'static str> {
+    admit_draw_index_type(&mut rdna::seal::Evaluation::off(), value, uint8)
 }
 
 #[inline(always)]
@@ -4535,9 +4546,10 @@ fn index_type_encoding(value: u32) -> Result<(vk::IndexType, u64), &'static str>
     index_type_predicate::<false>(value, None)
 }
 
+/// The decode of the replay's what-if, which has no device report: the 8-bit encoding is then the one a device without the feature stops.
 #[inline(always)]
 fn index_type_predicate<const REPORT: bool>(value: u32, visit: Option<&mut DrawVisit<'_>>) -> Result<(vk::IndexType, u64), &'static str> {
-    let decoded = admit_draw_index_type(&mut rdna::seal::Evaluation::off(), value);
+    let decoded = admit_draw_index_type(&mut rdna::seal::Evaluation::off(), value, false);
     if REPORT && let Some(visit) = visit {
         use allwhy::what_if::{Outcome, Rule};
         visit.scope.check(visit.at, Rule::DrawIndexType, 0, Outcome::Exact(decoded.is_ok()), Some(u64::from(value)));
@@ -4552,16 +4564,28 @@ fn draw_index_type_predicate<P: rdna::seal::EvaluationPolicy>(
     match value {
         0 => rdna::decide!(P, evaluation, "draw.index.type.uint16", Ok((vk::IndexType::UINT16, 2))),
         1 => rdna::decide!(P, evaluation, "draw.index.type.uint32", Ok((vk::IndexType::UINT32, 4))),
-        _ => rdna::decide!(P, evaluation, "draw.index.type.unsupported", Err(refusal::INDEX_TYPE_UNSUPPORTED)),
+        // One decision for both stops (the seal registry holds one site per label): the 8-bit encoding the device does not offer keeps its own name.
+        _ => rdna::decide!(P, evaluation, "draw.index.type.unsupported",
+            Err(if value == 2 { refusal::INDEX_TYPE_UINT8_UNOFFERED } else { refusal::INDEX_TYPE_UNSUPPORTED })),
     }
 }
 
 #[inline]
 fn admit_draw_index_type<P: rdna::seal::EvaluationPolicy>(
-    evaluation: &mut rdna::seal::Evaluation<'_, P>, value: u32,
+    evaluation: &mut rdna::seal::Evaluation<'_, P>, value: u32, uint8: bool,
 ) -> Result<(vk::IndexType, u64), &'static str> {
+    // The 8-bit encoding on a device that offers `indexTypeUint8` is a device fact, not a register decision: it is taken before the sealed
+    // decisions (only the engine's own `Evaluation::off()` and the what-if, which has no device report and passes `false`, reach this function).
+    if value == 2 && uint8 {
+        return Ok((vk::IndexType::UINT8_KHR, 1));
+    }
     let decoded = draw_index_type_predicate(evaluation, value);
     rdna::consume_decision!(P, evaluation, "draw.index.type.consume", decoded)
+}
+
+/// The size in bytes of one index of a Vulkan index type this lane binds (`index_type_of`).
+fn index_type_bytes(ty: vk::IndexType) -> u64 {
+    if ty == vk::IndexType::UINT32 { 4 } else if ty == vk::IndexType::UINT8_KHR { 1 } else { 2 }
 }
 
 fn index_type_partition(visit: &mut DrawVisit<'_>) -> u64 {
@@ -4570,7 +4594,7 @@ fn index_type_partition(visit: &mut DrawVisit<'_>) -> u64 {
     let mut pass = 0;
     for mode in 0..4 {
         let result = if let Some(mut evaluation) = visit.packet_range_evaluation("draw.index.type", "index_type_bits") {
-            admit_draw_index_type(&mut evaluation, mode)
+            admit_draw_index_type(&mut evaluation, mode, false)
         } else {
             index_type_encoding(mode)
         };
@@ -4732,7 +4756,8 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
         shadow.check(at, Rule::DrawIndexType, 0, Outcome::Finite { encodings: 4, pass_bits }, None);
         None
     };
-    let enabled = regs.proven_addr(0x28a94).then(|| targets::ctx(regs, 0x28a94) & 1 != 0);
+    let reset_en = regs.proven_addr(0x28a94).then(|| targets::ctx(regs, 0x28a94));
+    let enabled = reset_en.map(|word| word & 1 != 0);
     let prim = regs.proven_addr(0x30908).then(|| regs.get(Space::Uc, 0x242) & 0x3f);
     let count = match c.opcode {
         op::DRAW_INDEX_2 => c.payload.get(3).copied(),
@@ -4745,12 +4770,20 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
         return;
     }
     let sentinel = regs.proven_addr(0x2840c).then(|| targets::ctx(regs, 0x2840c));
-    let assign = |shadow: &mut allwhy::what_if::Scope, width| {
+    let assign_matching = |shadow: &mut allwhy::what_if::Scope, width, match_all| {
         if let Some(word) = sentinel {
-            restart_index_predicate::<true>(word, width, Some(&mut Visit { at, scope: shadow }));
+            restart_index_predicate::<true>(word, match_all, width, Some(&mut Visit { at, scope: shadow }));
         } else {
-            let domain = missing_restart_word(&mut Visit { at, scope: shadow }, width);
+            let domain = missing_restart_word(&mut Visit { at, scope: shadow }, width, match_all);
             shadow.check(at, Rule::DrawRestartIndex, width as u8, domain, None);
+        }
+    };
+    // The compare of the reset word depends on VGT_MULTI_PRIM_IB_RESET_EN.MATCH_ALL_BITS (bit 1): a register the replay has not proved is both.
+    let assign = |shadow: &mut allwhy::what_if::Scope, width| match reset_en {
+        Some(word) => assign_matching(shadow, width, word & 2 != 0),
+        None => {
+            shadow.guarded(at, "MATCH_ALL_BITS=0", |shadow| assign_matching(shadow, width, false));
+            shadow.guarded(at, "MATCH_ALL_BITS=1", |shadow| assign_matching(shadow, width, true));
         }
     };
     let by_width = |shadow: &mut allwhy::what_if::Scope| match width {
@@ -4774,26 +4807,28 @@ fn what_if_geometry(at: At, c: &CommandCtx<'_>, shadow: &mut allwhy::what_if::Sc
     }
 }
 
-/// Vulkan fixes the primitive restart index to all ones of the bound index width.
+/// All ones of the bound index width: the one value Vulkan restarts on.
 #[inline(always)]
 fn restart_value(width: u64) -> u32 {
     // Vulkan Primitive Restart: "the restart index is 0xFFFFFFFF,
     // 0xFFFF or 0xFF" depending on indexType.
-    if width == 2 { 0xffff } else { u32::MAX }
+    super::drawstate::index_ones(width)
 }
 
 #[inline]
-fn restart_index_predicate<const REPORT: bool>(word: u32, width: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {
-    let pass = admit_restart_word(&mut rdna::seal::Evaluation::off(), word, width);
+fn restart_index_predicate<const REPORT: bool>(word: u32, match_all: bool, width: u64, visit: Option<&mut DrawVisit<'_>>) -> bool {
+    let pass = admit_restart_word(&mut rdna::seal::Evaluation::off(), word, match_all, width);
     if REPORT && let Some(visit) = visit {
         visit.scope.check(visit.at, allwhy::what_if::Rule::DrawRestartIndex, width as u8, allwhy::what_if::Outcome::Exact(pass), Some(u64::from(word)));
     }
     pass
 }
 
+/// Whether the compare value of the restart is one Vulkan has (`drawstate::restart_mode`: all ones of the width, or a value no index of the
+/// width can equal): the `matches` arm. Any other compare value is the `differs` arm (`restart_index_unsupported`).
 #[inline]
-fn restart_word_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, width: u64) -> bool {
-    if word == restart_value(width) {
+fn restart_word_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, match_all: bool, width: u64) -> bool {
+    if super::drawstate::restart_mode(1 | (u32::from(match_all) << 1), word, width) != super::drawstate::Restart::Custom {
         rdna::decide!(P, evaluation, "draw.index.restart.matches", true)
     } else {
         rdna::decide!(P, evaluation, "draw.index.restart.differs", false)
@@ -4801,26 +4836,32 @@ fn restart_word_predicate<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna
 }
 
 #[inline]
-fn admit_restart_word<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, width: u64) -> bool {
-    let matches = restart_word_predicate(evaluation, word, width);
+fn admit_restart_word<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>, word: u32, match_all: bool, width: u64) -> bool {
+    let matches = restart_word_predicate(evaluation, word, match_all, width);
     rdna::consume_decision!(P, evaluation, "draw.index.restart.admission", matches)
 }
 
-fn missing_restart_word(visit: &mut DrawVisit<'_>, width: u64) -> allwhy::what_if::Outcome {
+/// The passing words of the reset index register when it is not proved. MATCH_ALL_BITS clear: the words whose low `width` bytes are all ones.
+/// Set: the words at or above all ones of the width (equal: Vulkan's restart; above: no index can match, restart off).
+fn missing_restart_word(visit: &mut DrawVisit<'_>, width: u64, match_all: bool) -> allwhy::what_if::Outcome {
     use allwhy::what_if::Outcome;
     let expected = restart_value(width);
-    // This compares the complete word, not just a width-sized truncation.
     let mut probe = |word, class| {
         if let Some(mut evaluation) = visit.restart_word_evaluation(width, class) {
-            admit_restart_word(&mut evaluation, word, width)
+            admit_restart_word(&mut evaluation, word, match_all, width)
         } else {
-            restart_index_predicate::<false>(word, width, None)
+            restart_index_predicate::<false>(word, match_all, width, None)
         }
     };
     let matches = probe(expected, "sentinel");
     let differs = probe(expected ^ 1, "different_word");
-    if matches && !differs {
-        Outcome::MaskEqual { mask: u32::MAX, expected }
+    if !(matches && !differs) {
+        return Outcome::Unresolved("restart_word_partition_disagrees_with_native_predicate");
+    }
+    if !match_all || expected == u32::MAX {
+        Outcome::MaskEqual { mask: expected, expected }
+    } else if restart_index_predicate::<false>(expected + 1, true, width, None) && restart_index_predicate::<false>(u32::MAX, true, width, None) {
+        Outcome::UnsignedWindow { lo: u64::from(expected), hi: u64::from(u32::MAX), max: u64::from(u32::MAX) }
     } else {
         Outcome::Unresolved("restart_word_partition_disagrees_with_native_predicate")
     }
@@ -4830,9 +4871,12 @@ fn restart_index_ok(regs: &Regs, width: u64) -> Result<(), &'static str> {
     use targets::ctx;
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
     // Vulkan's restart index is fixed (all ones of the index width) for every topology that has the restart: the strips and fans, and the lists
-    // where the device offers primitiveTopologyListRestart (`State::validate` names the device that does not).
-    if ctx(regs, 0x28A94) & 1 != 0 && matches!(prim, 1..=6) {
-        if !restart_index_predicate::<false>(ctx(regs, 0x2840C), width, None) {
+    // where the device offers primitiveTopologyListRestart (`State::validate` names the device that does not). The compare value is all ones
+    // of the width (the restart), or one no index of the width can equal under MATCH_ALL_BITS (no restart, `drawstate::restart_mode`); any
+    // other value would need the index it names rewritten, which Vulkan has no state for.
+    let reset_en = ctx(regs, 0x28A94);
+    if reset_en & 1 != 0 && matches!(prim, 1..=6) {
+        if !restart_index_predicate::<false>(ctx(regs, 0x2840C), reset_en & 2 != 0, width, None) {
             return Err(refusal::RESTART_INDEX_UNSUPPORTED);
         }
     }
@@ -6669,7 +6713,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
         let Some(&[max_size, offset, count, initiator]) = payload else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
-        let (ty, width) = index_type_of(regs)?;
+        let (ty, width) = index_type_of(regs, || self.dev.caps().index_uint8)?;
         if !range_offset_aligned(c.index_base, width) {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
         }
@@ -6697,7 +6741,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
         let Some(&[max_size, lo, hi, count, initiator]) = payload else { return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) }) };
         vgt::initiator(initiator, 0)?;
-        let (ty, width) = index_type_of(regs)?;
+        let (ty, width) = index_type_of(regs, || self.dev.caps().index_uint8)?;
         let base = u64::from(lo) | (u64::from(hi) << 32);
         if !range_offset_aligned(base, width) {
             return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
@@ -6811,7 +6855,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let mut width = 0;
         let mut ty = vk::IndexType::UINT16;
         if indexed {
-            (ty, width) = index_type_of(regs)?;
+            (ty, width) = index_type_of(regs, || caps.index_uint8)?;
             if !range_offset_aligned(c.index_base, width) {
                 return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
             }
@@ -8745,7 +8789,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 if a == 0 { Err(refusal::INDIRECT_ARGS_UNMAPPED) } else { Ok(a + p.buf.offset) }
             };
             let index_elems = match index {
-                Some((ty, p)) => (p.range.len / if *ty == vk::IndexType::UINT32 { 4 } else { 2 }).min(u64::from(u32::MAX)) as u32,
+                Some((ty, p)) => (p.range.len / index_type_bytes(*ty)).min(u64::from(u32::MAX)) as u32,
                 None => 0,
             };
             let a = resolve::ArgsJob {

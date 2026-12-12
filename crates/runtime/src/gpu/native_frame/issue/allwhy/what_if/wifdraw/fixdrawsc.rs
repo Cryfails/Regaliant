@@ -203,11 +203,40 @@ fn depth_coverage() -> rdna::seal::WitnessBatch {
 /// The VGT rows of `catalogue/retired.tsv`: the file holds each row's key and covering refusals, and
 /// this names the check that proves the census has no draw consumer.
 pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
-    crate::seal_audit::retired::proofs("wifdraw", |test| (test == "vgt_census_has_no_draw_consumer")
-        .then_some((|| *std::sync::OnceLock::get_or_init(&VGT_NO_CONSUMER, vgt_census_has_no_draw_consumer)) as fn() -> bool))
+    crate::seal_audit::retired::proofs("wifdraw", |test| match test {
+        "vgt_census_has_no_draw_consumer" => Some((|| *std::sync::OnceLock::get_or_init(&VGT_NO_CONSUMER, vgt_census_has_no_draw_consumer)) as fn() -> bool),
+        "vgt_not_eop_has_no_draw_consumer" => Some((|| *std::sync::OnceLock::get_or_init(&VGT_NOT_EOP_NO_CONSUMER, vgt_not_eop_has_no_draw_consumer)) as fn() -> bool),
+        _ => None,
+    })
 }
 
 static VGT_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static VGT_NOT_EOP_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// VGT_DRAW_INITIATOR.NOT_EOP (bit 5) only lets the hardware merge draws into one wave (Mesa `radv_cs_emit_draw_indexed_packet`), so the engine
+/// takes both values (`vgt::initiator`) and its catalogue part (3 of `draw.initiator.field`) has no decision: the word with the bit set decides as
+/// the same word without it for every single-bit variation of both draw forms, and the what-if records the other six parts and none for part 3.
+fn vgt_not_eop_has_no_draw_consumer() -> bool {
+    const NOT_EOP: u32 = 0x20;
+    let base = native_regs(decompress_regs());
+    for source in [0u32, 2] {
+        if vgt::initiator(source | NOT_EOP, source).is_err() {
+            return false;
+        }
+        for bit in (0..32).filter(|&bit| 1_u32 << bit != NOT_EOP) {
+            let word = source ^ (1 << bit);
+            if vgt::initiator(word | NOT_EOP, source) != vgt::initiator(word, source) {
+                return false;
+            }
+        }
+    }
+    [(true, NOT_EOP), (false, 2 | NOT_EOP)].into_iter().all(|(indexed, word)| {
+        let mut scope = Scope::seal_fixture();
+        vgt::what_if(AT, &base, indexed, Some(word), &mut scope);
+        let parts: Vec<u8> = test_checks(&scope, AT, "draw.initiator.field").into_iter().map(|check| check.0).collect();
+        parts == [0, 1, 2, 4, 5, 6]
+    })
+}
 
 fn vgt_census_has_no_draw_consumer() -> bool {
     let base = native_regs(decompress_regs());

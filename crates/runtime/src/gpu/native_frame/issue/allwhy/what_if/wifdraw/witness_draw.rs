@@ -237,11 +237,22 @@ fn packet_and_draw(record: &mut dyn FnMut(&Scope)) {
     }
     for width in [2, 4] {
         let sentinel = restart_value(width);
+        // MATCH_ALL_BITS clear: the low `width` bytes of the word are the compare value, so the bytes above are free.
         for word in [sentinel, 0, 0x7ad4_e649].into_iter().chain((0..32).map(|bit| sentinel ^ (1 << bit))) {
+            let passes = word & sentinel == sentinel;
             let scope = target_scope(|visit| {
-                assert_eq!(restart_index_predicate::<true>(word, width, Some(visit)), word == sentinel);
+                assert_eq!(restart_index_predicate::<true>(word, false, width, Some(visit)), passes);
             });
-            expect_report(&scope, AT, "draw.index.restart", width as u8, word == sentinel);
+            expect_report(&scope, AT, "draw.index.restart", width as u8, passes);
+            record(&scope);
+        }
+        // MATCH_ALL_BITS set: the whole word is, so only the sentinel restarts and a word above it matches no index (restart off).
+        for word in [sentinel, 0, 0x7ad4_e649, u32::MAX].into_iter().chain((0..32).map(|bit| sentinel ^ (1 << bit))) {
+            let passes = word >= sentinel;
+            let scope = target_scope(|visit| {
+                assert_eq!(restart_index_predicate::<true>(word, true, width, Some(visit)), passes);
+            });
+            expect_report(&scope, AT, "draw.index.restart", width as u8, passes);
             record(&scope);
         }
         let mut regs = index_regs(u32::from(width == 4));

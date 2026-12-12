@@ -1528,7 +1528,7 @@ impl Visit<'_> {
     pub(crate) fn vgt_output_evaluation(&mut self, scenario: &'static str, class: &'static str) -> Option<Evaluation<'_, On>> {
         let row = RowKey {
             family: "wifdraw", owner: "draw/vgt.rs::out_prim_class => draw/vgt.rs::predicate::output_primitive_check",
-            check: "draw.vgt.output_primitive", part: "0", prerequisite: "geometry and primitive in 1..=6",
+            check: "draw.vgt.output_primitive", part: "0", prerequisite: "geometry and primitive in 1..=7 or 17",
         };
         self.vgt_varied(row, scenario, class)
     }

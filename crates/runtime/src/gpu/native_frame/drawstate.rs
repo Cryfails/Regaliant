@@ -185,6 +185,71 @@ pub fn restart(reset_en: u32, indexed: bool) -> bool {
     reset_en & 1 != 0 && indexed
 }
 
+/// What a fetched index must be to restart the primitive, for the register pair `GE_MULTI_PRIM_IB_RESET_EN` / `VGT_MULTI_PRIM_IB_RESET_INDX`
+/// (context 0x28A94 and 0x2840C) at an index width of 1, 2 or 4 bytes.
+///
+/// The compare, in AMD's own words (Mesa `radv_emit_primitive_restart`, the comment above `R_02840C_VGT_MULTI_PRIM_IB_RESET_INDX`, the register
+/// definition `VGT_MULTI_PRIM_IB_RESET_EN.MATCH_ALL_BITS` bit 1 of Mesa `gfx103.json`): "GFX6-7: All 32 bits are compared. GFX8: Only index type
+/// bits are compared. GFX9+: Default is same as GFX8, MATCH_ALL_BITS=1 selects GFX6-7 behavior". The fetched index is the index type's width wide
+/// (zero extended in the all-bits compare). With `MATCH_ALL_BITS` clear the reset word's low `width` bytes are the compare value; set, the
+/// whole word is.
+///
+/// Vulkan has one restart value, all ones of the index type: "the restart index is 0xFFFFFFFF, 0xFFFF or 0xFF" (Vulkan, Fixed-Function Vertex
+/// Processing, Primitive Restart, by `indexType`). The compare value is that value (`AllOnes`: Vulkan's own restart), or it is a value no index of
+/// the width can have (`Off`: every index is a vertex, which is what Vulkan does with the restart disabled), or it is some other value (`Custom`:
+/// the index it names would have to be turned into the all-ones one first; no Vulkan state does that, so the draw stops by name).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    Off,
+    AllOnes,
+    Custom,
+}
+
+/// All ones of an index of `width` bytes (1, 2, anything else 4).
+#[inline(always)]
+pub const fn index_ones(width: u64) -> u32 {
+    match width {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        _ => u32::MAX,
+    }
+}
+
+/// `Restart` of an index of `width` bytes under the register words. RESET_EN (bit 0) clear: no compare (`Off`). Cost: two ANDs and a compare.
+#[inline]
+pub fn restart_mode(reset_en: u32, reset_index: u32, width: u64) -> Restart {
+    if reset_en & 1 == 0 {
+        return Restart::Off;
+    }
+    let ones = index_ones(width);
+    if reset_en & 2 != 0 {
+        // MATCH_ALL_BITS: the whole word against the zero extended index.
+        if reset_index == ones { Restart::AllOnes } else if reset_index > ones { Restart::Off } else { Restart::Custom }
+    } else if reset_index & ones == ones {
+        Restart::AllOnes
+    } else {
+        Restart::Custom
+    }
+}
+
+/// Whether Vulkan's primitive restart is enabled for the draw: an indexed draw whose compare value is not one no index can match. A `Custom`
+/// compare value counts as enabled (the draw is stopped by name before it is issued, `restart_index_ok`).
+#[inline]
+pub fn restart_enabled(reset_en: u32, reset_index: u32, width: u64, indexed: bool) -> bool {
+    indexed && restart_mode(reset_en, reset_index, width) != Restart::Off
+}
+
+/// The index width in bytes of a `VGT_INDEX_TYPE` word (bits 1:0: 0 16-bit, 1 32-bit, 2 8-bit; the undefined 3 reads as the 16-bit width, the draw
+/// is refused for it before it is issued).
+#[inline]
+pub const fn index_width_of(index_type: u32) -> u64 {
+    match index_type & 3 {
+        1 => 4,
+        2 => 1,
+        _ => 2,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Stencil
 // ---------------------------------------------------------------------------------------------
@@ -2118,6 +2183,30 @@ mod tests {
         for (p, n) in named {
             assert_eq!(primitive(p), Err(n), "type {p}");
         }
+    }
+    #[test]
+    fn restart_mode_is_the_compare_of_the_reset_word_at_each_index_width() {
+        // Mesa radv_emit_primitive_restart: with MATCH_ALL_BITS clear only the index type's bytes are compared, set all 32 bits are.
+        for (width, ones) in [(1u64, 0xFFu32), (2, 0xFFFF), (4, u32::MAX)] {
+            assert_eq!(index_ones(width), ones);
+            for word in [0, 1, ones - 1, ones, 0x1234_0000 | ones, 0x1234_0000 | (ones - 1), u32::MAX, u32::MAX - 1, ones.wrapping_add(1)] {
+                // RESET_EN clear: nothing is compared, MATCH_ALL_BITS or not.
+                for en in [0, 2] {
+                    assert_eq!(restart_mode(en, word, width), Restart::Off, "en {en} word {word:#x} width {width}");
+                    assert!(!restart_enabled(en, word, width, true));
+                }
+                let narrow = if word & ones == ones { Restart::AllOnes } else { Restart::Custom };
+                assert_eq!(restart_mode(1, word, width), narrow, "word {word:#x} width {width}");
+                let wide = if word == ones { Restart::AllOnes } else if word > ones { Restart::Off } else { Restart::Custom };
+                assert_eq!(restart_mode(3, word, width), wide, "match all, word {word:#x} width {width}");
+                assert_eq!(restart_enabled(1, word, width, true), true);
+                assert_eq!(restart_enabled(1, word, width, false), false);
+                assert_eq!(restart_enabled(3, word, width, true), wide != Restart::Off);
+            }
+        }
+        // The widths of the VGT_INDEX_TYPE encodings: 16-bit, 32-bit, 8-bit, and the undefined 3 (refused before the draw issues).
+        assert_eq!([0, 1, 2, 3].map(index_width_of), [2, 4, 1, 2]);
+        assert_eq!(index_width_of(1 << 14 | 1), 4);
     }
 
     #[test]

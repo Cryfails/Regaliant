@@ -1057,7 +1057,7 @@ mod tests {
     const CAPS: Capabilities = Capabilities {
         geometry_shader: true, depth_bounds: true, depth_clamp: true, depth_bias_clamp: true, depth_clip: true,
         alpha_to_one: true, logic_op: true, max_indirect_count: 64, draw_indirect_first_instance: true,
-        fill_mode_non_solid: true, wide_lines: true, legacy_vertex_attributes: false, depth_range_unrestricted: true, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], line_bresenham: false, line_rectangular: false,
+        fill_mode_non_solid: true, wide_lines: true, legacy_vertex_attributes: false, depth_range_unrestricted: true, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, list_restart: false, index_uint8: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], line_bresenham: false, line_rectangular: false,
         ..Capabilities::OFF
     };
     const INDEX_BASE: u64 = 0x4_0010_0000;

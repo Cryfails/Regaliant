@@ -1097,7 +1097,11 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             return Err(SOURCE_UNPROVEN);
         }
         if region.plane == DsPlane::Depth && !plane.is_plain() {
-            self.check_held_depth_texels(e, base, range, (region.level, 1), sub)?;
+            // `--run-all` (`stand.on`), owner G271: bytes a refused or tainted writer owes (an HTILE or a level one owes) are kept as the
+            // image holds them and the read is a taint (`remap_source_owed`); strict and live keep the refusal.
+            if self.held_depth_texels(e, base, range, (region.level, 1), sub, self.stand.on)? {
+                self.owe_read("remap_source_owed", base);
+            }
         } else {
             if region.plane == DsPlane::Stencil {
                 e.check_stencil_read(io.arena, e.image, (region.level, 1), sub)?;

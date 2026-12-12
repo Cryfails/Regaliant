@@ -84,6 +84,7 @@ pub(crate) use depth_layout::depth_restore::RestoreProof;
 #[cfg(test)]
 pub(crate) use depth_layout::depth_restore::fiximgb;
 use diagnostics::{sheet, standin};
+pub(super) use diagnostics::standin::note_stand_ins;
 pub(crate) use diagnostics::{Diagnostics as ImageDiagnostics, ImageCensusOnly, NoDiag, WithImageWhatIf, WithPictures};
 #[cfg(test)]
 pub(super) use diagnostics::WithoutCensus as ImageAllWhyOnly;

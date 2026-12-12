@@ -8125,9 +8125,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         // `--run-all`: the image store's stand-ins this draw's fetches made are reasons it is tainted.
         if run_all {
-            for (kind, addr) in cx.images.take_stand_ins() {
-                cx.unrun.taint_note(&kind, addr, &[]);
-            }
+            // (An owed read carries the roots of its writers: `images::note_stand_ins`.)
+            super::images::note_stand_ins(&mut cx.unrun, cx.images.take_stand_ins());
         }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads::<OBSERVE>(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit), shadow.as_deref_mut())?;

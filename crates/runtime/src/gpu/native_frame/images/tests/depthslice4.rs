@@ -4,7 +4,7 @@ use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRu
 use crate::gpu::native_frame::savefmt::{RegSeed, SavedDbProducer, SavedDepthLayout};
 use ash::vk::Handle;
 
-const DEPTH: u64 = 0x1030_0000_00;
+pub(super) const DEPTH: u64 = 0x1030_0000_00;
 const STENCIL: u64 = 0x1030_8000_00;
 const META: u64 = 0x1031_0000_00;
 
@@ -69,7 +69,7 @@ pub(super) fn store_for(t: TargetSpec, proof: DepthLayout) -> NativeImages {
     images
 }
 
-fn words(base: u64, format: u32, sw: u32) -> [u32; 8] {
+pub(super) fn words(base: u64, format: u32, sw: u32) -> [u32; 8] {
     let components = 4 | (5 << 3) | (6 << 6) | (7 << 9);
     [
         (base >> 8) as u32, ((base >> 40) as u32 & 0xff) | (format << 20) | (3 << 30),
@@ -77,7 +77,7 @@ fn words(base: u64, format: u32, sw: u32) -> [u32; 8] {
     ]
 }
 
-fn empty() -> OneRun {
+pub(super) fn empty() -> OneRun {
     OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() }
 }
 

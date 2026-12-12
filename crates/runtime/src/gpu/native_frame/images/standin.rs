@@ -19,11 +19,39 @@
 //!   bytes copied over in the same way.
 
 use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::issue::seam::UnrunBook;
+use crate::gpu::native_frame::issue::taint::STAND_IN;
 
 /// The plane a draw samples and writes cannot be copied (the copy goes through a buffer, which needs the same texel size on both sides).
 pub const PLANE_COPY_UNAVAILABLE: &str = "texture_is_target:depth_written:plane_copy_unavailable";
 /// Census count, never a refusal: the plane copies a draw sampled instead of the plane it also writes (`pre_draw_copy`), one per copy made.
 pub const PREDRAW_COPY: &str = "texture_is_target:predraw_copy";
+
+/// The commands a read of `addr` that a refused or tainted writer owes comes from: the stand-in note of such a read
+/// (`note_owed_read`: `stand_in:<what>_owed` and the `read_before_write` beside it) carries the roots of the surface at `addr`
+/// (`UnrunBook::image_taint_roots`, every command that wrote it tainted or refused) and of the byte there (`UnrunBook::roots`).
+/// Every other note has none. Cost: two book lookups per owed note; nothing for any other note.
+pub(in crate::gpu::native_frame) fn owed_note_roots(unrun: &UnrunBook<'_>, kind: &str, addr: u64) -> Vec<u64> {
+    let owed = kind == hole::READ_BEFORE_WRITE || kind.strip_prefix(STAND_IN).is_some_and(|what| what.ends_with("_owed"));
+    if !owed {
+        return Vec::new();
+    }
+    let mut roots = unrun.image_taint_roots(addr).unwrap_or_default();
+    roots.extend(unrun.roots(GuestRange { base: addr, len: 1 }));
+    roots.sort_unstable();
+    roots.dedup();
+    roots
+}
+
+/// `--run-all`: the image store's stand-in notes of the command being decided become its taint reasons, in the order the store made
+/// them (the draw's and the dispatch's one rule). An owed read carries its writers' roots (`owed_note_roots`), so a command that reads
+/// what a tainted writer owes is tainted by that writer.
+pub(in crate::gpu::native_frame) fn note_stand_ins(unrun: &mut UnrunBook<'_>, notes: Vec<(String, u64)>) {
+    for (kind, addr) in notes {
+        let roots = owed_note_roots(unrun, &kind, addr);
+        unrun.taint_note(&kind, addr, &roots);
+    }
+}
 
 /// The state of the stand-ins: off unless `--run-all`.
 #[derive(Default)]
@@ -320,6 +348,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(surface)
     }
 
+    /// The proof of a strict plane copy's source. `--run-all` (`stand.on`), owner G271: bytes a refused or tainted writer owes
+    /// (`read_before_write`: the plane's texels or HTILE, or a level the ledger names) are no refusal; the copy reads the plane as
+    /// the image holds it and the read is a taint (`owe_read`, `pre_draw_copy_owed`) once every other check has passed. Strict and live
+    /// (`stand.on` unset) get the same refusals as before. Cost: the checks it already made; one push per owed read.
     pub(in crate::gpu::native_frame::images) fn preflight_side_plane(&self, arena: &dyn Arena, s: &TextureSpec) -> Result<(Img, (vk::ImageAspectFlags, u32)), &'static str> {
         let owner = self.canon(s.t.base);
         let e = self.active.surfaces.get(&owner).ok_or(PLANE_COPY_UNAVAILABLE)?;
@@ -327,8 +359,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if e.samples != 1 {
             return Err(name::IMAGE_MSAA_COPY);
         }
+        let owed_ok = self.stand.on;
+        let mut owed = false;
         if which == DsPlane::Depth {
-            self.check_sampled_depth(e, s)?;
+            owed |= self.check_sampled_depth_owed(e, s, owed_ok)?;
         } else {
             e.check_texture_plane(which, s, false)?;
         }
@@ -341,19 +375,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             && ((s.base_level, s.view_levels) != levels || (s.base_layer, s.view_layers) != layers)
         {
             let range = backing.check(which, backing, levels, layers)?;
-            self.check_held_depth_texels(e, owner, range, levels, layers)?;
+            owed |= self.held_depth_texels(e, owner, range, levels, layers, owed_ok)?;
         }
         if which == DsPlane::Stencil {
             e.check_stencil_read(arena, e.image, (0, s.levels), (0, s.layers))?;
         } else if e.depth_layout.is_some_and(|d| arena.gpu_written(d.depth.range())) {
             return Err(name::IMAGE_PLANE_BUFFER_WRITE);
         }
-        if let Some((why, _)) = self.contents.ledger.unproven_of(owner, s.t.base, 0, s.levels - 1, (0, s.layers), e.holes_for_plane(which, (0, s.layers)), e.incomplete) {
-            return Err(why);
+        match self.contents.ledger.unproven_of(owner, s.t.base, 0, s.levels - 1, (0, s.layers), e.holes_for_plane(which, (0, s.layers)), e.incomplete) {
+            Some((hole::READ_BEFORE_WRITE, _)) if owed_ok => owed = true,
+            Some((why, _)) => return Err(why),
+            None => {}
         }
         let src_plane = plane(e.format, which == DsPlane::Stencil);
         if src_plane.1 == 0 || src_plane.1 != plane(s.format, false).1 {
             return Err(PLANE_COPY_UNAVAILABLE);
+        }
+        if owed {
+            self.owe_read("pre_draw_copy_owed", s.t.base);
         }
         Ok((Img::of(e), src_plane))
     }

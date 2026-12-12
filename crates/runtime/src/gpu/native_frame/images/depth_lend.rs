@@ -13,20 +13,42 @@
 //! texels and no metadata; the guest's HTILE is the HTILE the export saw (`check_htile_store` proved no fill or refill was owed).
 //! A fill of the HTILE made after the store is still applied after the import by `meta_clear`, in the console's order.
 //!
-//! A lend is used only while nothing the engine recorded wrote the HTILE bytes since (the write-homes stamp of its range is
-//! unchanged within the frame, and no skipped writer is over it), the colour image that took the plane is still the image at the
-//! base (same `VkImage`, same layer count), and the new bind's layout matches the lent image's (`DepthLayout::check_rebind`: the
-//! whole `Htile`: base, stride, pipe alignment, stencil flag). Any other case leaves the lend unused, and the earlier route runs and
-//! refuses by its own name. Only HTILE-backed depth images are lent: a plain plane's import already works and is left as it was.
-//! Cost: with no lend, one `is_empty` per depth bind and per frame start. With one, a map lookup and a range lookup per bind; no
-//! GPU work of its own (the copies are the export's and the import's, which exist today).
+//! A lend is used only while nothing wrote the HTILE bytes since, in EVERY frame it is carried (`carry_lends`, at each frame
+//! start, before the ledger of the frame that ended goes): the write homes of the frame that ended hold no write over the HTILE
+//! newer than the lend's stamp (a lend carried from an earlier frame: none at all), no skipped writer is over it, the frame-start
+//! facts name no unknown writer, no refused or skipped command range over it and no changed 64 KiB block of the save under it
+//! (a CPU or DMA write); the same checks run again at the bind inside a frame (`lend_matches`). The colour image that took the
+//! plane must still be the image at the base (same `VkImage`, same layer count and one level, one sample), and the new bind's
+//! layout must match the lent image's (`DepthLayout::check_rebind`: the whole `Htile`: base, stride, pipe alignment, stencil
+//! flag). Any other case leaves the lend unused, and the earlier route runs and refuses by its own name.
+//!
+//! Which planes are lent. The export (`depth_plane_to_colour`) takes a depth image of one level and one sample, any layer count,
+//! D16, D32 and D32S8 (the stencil plane, of one layer and not HTILE-tiled, goes to its own 8-bit colour image; the lent image
+//! keeps its stencil aspect and the bind copies the 8-bit bytes back into it). Of those, the HTILE-backed images are lent. A plain
+//! plane (no HTILE) is NOT lent, on purpose: it has no metadata the colour image cannot hold, so `PlaneLayout::colour_source`
+//! proves its storage again (`is_plain`) and the bind makes its image from the colour bytes as before: keeping a second image for
+//! it would cost memory for no result. Levels over one and sample counts over one stay the export's own refusals
+//! (`surface_alias_mismatch`, `image_msaa_copy`): Vulkan spec, `vkCmdCopyImageToBuffer`, VUID-vkCmdCopyImageToBuffer-srcImage-00188
+//! says the source image must have a sample count of `VK_SAMPLE_COUNT_1_BIT`, and the plane goes through a buffer.
+//!
+//! Cost per frame. CPU: with no lend, one `is_empty` per depth bind, per frame start and per retire. With one: per bind a map
+//! lookup, a homes walk of the HTILE range and a layout compare; per frame start one homes walk, one range-set lookup and one
+//! block lookup per lend. GPU: none of its own (the copies are the export's and the import's, which exist today).
+//! Memory. A lend keeps the depth image the export would have buried: width x height x layers x texel bytes of the depth aspect
+//! (8 MiB for 1920x1080 D32 one layer; 1024x1024x80 D32 is 320 MiB), plus 1 byte a texel for a stencil aspect, plus its HTILE
+//! (nothing: the metadata is guest memory, not an image). It is freed at the earliest point the engine can prove the lend dead:
+//! the bind takes it back (it is the surface's image again, nothing extra is kept), the colour image of the plane is retired
+//! (`drop_lend_of_colour`, from `retire`, at once, not at the next frame start), a write over the HTILE or an unknown writer is
+//! recorded at the next frame start (`carry_lends`) or a bind that finds it dead (`lend_matches` false then the sweep), and the
+//! game gives its memory back (`drop_lends_meeting`). A buried image is freed by the graveyard when no call that used it runs.
 use crate::gpu::native_frame::images::*;
 
 /// A depth image lent to the colour image `colour` that holds its plane.
 pub(in crate::gpu::native_frame::images) struct Lent {
     depth: Entry,
     colour: vk::Image,
-    frame: u64,
+    /// The newest write stamp over the HTILE range at the lend (or at the frame start that carried it: none), the baseline
+    /// every later bind and carry compares against in the frame of the ledger it was read from.
     htile_stamp: Option<u64>,
 }
 
@@ -34,7 +56,7 @@ pub(in crate::gpu::native_frame::images) struct Lent {
 #[derive(Default)]
 pub(in crate::gpu::native_frame::images) struct Lends {
     lent: HashMap<u64, Lent>,
-    taken: HashMap<u64, (vk::Image, u64, Option<u64>)>,
+    taken: HashMap<u64, (vk::Image, Option<u64>)>,
 }
 
 impl Lends {
@@ -68,7 +90,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let htile_stamp = self.contents.ledger.homes.newest_stamp(htile.base, htile.base.saturating_add(htile.len));
-        let lent = Lent { depth: old, colour, frame: self.contents.frame_no, htile_stamp };
+        let lent = Lent { depth: old, colour, htile_stamp };
         self.depth_bindings.lent.taken.remove(&base);
         if let Some(previous) = self.depth_bindings.lent.lent.insert(base, lent) {
             self.bury(previous.depth);
@@ -101,16 +123,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if homes.has_skipped_writer(meta.base, end) {
             return false;
         }
-        // The write homes are of one frame: within it, any recorded write over the HTILE bytes since the lend changes the stamp. A
-        // lend of an earlier frame is carried by `touch` as every carried depth image is.
-        !(l.frame == self.contents.frame_no && homes.newest_stamp(meta.base, end) != l.htile_stamp)
+        // The write homes are of one frame, and `carry_lends` gives each carried lend the baseline of the frame it enters (no
+        // write yet), so in every frame any recorded write over the HTILE bytes since the baseline changes the stamp.
+        homes.newest_stamp(meta.base, end) == l.htile_stamp
     }
 
     /// The bind takes the lent image at `base` back as the image of the store (the colour image `colour` was taken out for the
     /// import). Cost: one map remove and one index refresh.
     pub(in crate::gpu::native_frame::images) fn restore_lent(&mut self, base: u64) -> bool {
         let Some(l) = self.depth_bindings.lent.lent.remove(&base) else { return false };
-        self.depth_bindings.lent.taken.insert(base, (l.colour, l.frame, l.htile_stamp));
+        self.depth_bindings.lent.taken.insert(base, (l.colour, l.htile_stamp));
         self.surf_insert(base, l.depth);
         self.link_overlaps(base);
         true
@@ -118,9 +140,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A bind that took the lent image back did not finish: the image is lent again (the colour image goes back into the store).
     pub(in crate::gpu::native_frame::images) fn relend(&mut self, base: u64) -> bool {
-        let Some((colour, frame, htile_stamp)) = self.depth_bindings.lent.taken.remove(&base) else { return false };
+        let Some((colour, htile_stamp)) = self.depth_bindings.lent.taken.remove(&base) else { return false };
         let Some(depth) = self.surf_remove(&base) else { return false };
-        self.depth_bindings.lent.lent.insert(base, Lent { depth, colour, frame, htile_stamp });
+        self.depth_bindings.lent.lent.insert(base, Lent { depth, colour, htile_stamp });
         true
     }
 
@@ -140,6 +162,51 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let gone: Vec<u64> = self.depth_bindings.lent.lent.iter()
             .filter(|(b, l)| self.active.surfaces.get(b).is_none_or(|e| e.image != l.colour)).map(|(b, _)| *b).collect();
         self.drop_lends(&gone);
+    }
+
+    /// Each frame start (`begin_frame`, before the frame that ended loses its write homes): a lend is carried into the new frame
+    /// only if no writer met its HTILE bytes in the frame that ended or in the gap before this frame (see the module text). The
+    /// survivors take the new frame's baseline (no write over the HTILE yet). One `is_empty` with no lend.
+    pub(in crate::gpu::native_frame::images) fn carry_lends(&mut self, f: &FrameStart) {
+        self.sweep_lends();
+        if self.depth_bindings.lent.is_empty() {
+            return;
+        }
+        let homes = &self.contents.ledger.homes;
+        let dead: Vec<u64> = self.depth_bindings.lent.lent.iter().filter(|(_, l)| {
+            let Some(meta) = l.depth.depth_layout.and_then(|d| d.htile_range()) else { return true };
+            let end = meta.base.saturating_add(meta.len);
+            f.prev.unknown_writer
+                || f.prev.ranges.overlaps(meta.base, end)
+                || ledger::meets_block(&f.changed, meta.base, meta.len)
+                || homes.has_skipped_writer(meta.base, end)
+                || homes.newest_stamp(meta.base, end) != l.htile_stamp
+        }).map(|(b, _)| *b).collect();
+        self.drop_lends(&dead);
+        for l in self.depth_bindings.lent.lent.values_mut() {
+            l.htile_stamp = None;
+        }
+    }
+
+    /// The colour image `image` that held the plane at `base` is retired: the lent depth image can never be taken back, so it is
+    /// buried now (the earliest proven point), not at the next frame start. One `is_empty` with no lend.
+    pub(in crate::gpu::native_frame::images) fn drop_lend_of_colour(&mut self, base: u64, image: vk::Image) {
+        if self.depth_bindings.lent.is_empty() {
+            return;
+        }
+        if self.depth_bindings.lent.lent.get(&base).is_some_and(|l| l.colour == image) {
+            self.drop_lends(&[base]);
+        }
+    }
+
+    /// The bytes of the depth aspects (and stencil) the lent images keep: the memory cost of the lends, for the report and the tests.
+    pub(in crate::gpu::native_frame::images) fn lent_bytes(&self) -> u64 {
+        self.depth_bindings.lent.lent.values().map(|l| {
+            let d = &l.depth;
+            let texel = |a| format_table::aspect_bytes(d.format, a).map_or(0, u64::from);
+            let per = texel(vk::ImageAspectFlags::DEPTH) + if d.aspect.contains(vk::ImageAspectFlags::STENCIL) { texel(vk::ImageAspectFlags::STENCIL) } else { 0 };
+            u64::from(d.width) * u64::from(d.height) * u64::from(d.layers) * per
+        }).sum()
     }
 
     /// Buries the lent images at `bases`.

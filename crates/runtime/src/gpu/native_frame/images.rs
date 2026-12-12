@@ -2719,7 +2719,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.frame_census.touches = [0; 3];
         self.frame_census.touches_native = [0; 3];
         self.refills.refill.new_frame();
-        self.sweep_lends();
+        self.carry_lends(f);
         self.refill_prune();
         // The uploads of the frame that ended completed with its final submit.
         self.release_staging();

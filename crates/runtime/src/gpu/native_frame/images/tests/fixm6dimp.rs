@@ -2,8 +2,13 @@
 // (`depth_lend.rs`): the export lends the HTILE-backed depth image, the bind takes it back. The reproduction (a written colour image
 // at an HTILE-backed depth base, no lend) refuses by name `target_depth_storage_changed` (`PlaneLayout::colour_source`); with the lend
 // the preflight passes, and every field of the HTILE (`Htile`), the layers, a writer of the HTILE bytes and the device's
-// depth-range offer keep their own refusals. The copies themselves are `views.rs` (`the_depth_plane_copy_round_trips_*`).
+// depth-range offer keep their own refusals. The copies themselves are `views.rs` (`the_depth_plane_copy_round_trips_*`,
+// `a_lent_htile_depth_*`: the device halves, restore then read back, layers and D32S8). The store of these tests holds fake
+// image handles, so it is never dropped (its `Drop` would destroy them on the device).
 use super::*;
+use crate::gpu::native_frame::issue::seam::FrameStart;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use crate::gpu::native_frame::images::ledger::homes::Home;
 use ash::vk::Handle as _;
 
@@ -18,7 +23,8 @@ fn db(z: u32, stencil: bool, htile: bool, meta: u64, pipe_aligned: bool) -> Regs
     let mut r = Regs::new();
     set(&mut r, 0x2801C, (63 << 16) | 63);
     set(&mut r, 0x28040, z | (24 << 4) | (u32::from(htile) << 29));
-    set(&mut r, 0x28044, u32::from(stencil) | (24 << 4));
+    // TILE_STENCIL_DISABLE (bit 29) set with a stencil plane: the plane is its own memory, the only stencil plane the export takes.
+    set(&mut r, 0x28044, u32::from(stencil) | (24 << 4) | (u32::from(stencil) << 29));
     set(&mut r, 0x28ABC, u32::from(pipe_aligned) << 18);
     for (low, high, base) in [
         (0x28048, 0x28068, DEPTH), (0x28050, 0x28070, DEPTH),
@@ -60,11 +66,21 @@ fn colour_entry(t: &TargetSpec, code: u32) -> Entry {
     e
 }
 
+/// A store that is never dropped (fake image handles).
+struct Store(ManuallyDrop<NativeImages>);
+impl Deref for Store {
+    type Target = NativeImages;
+    fn deref(&self) -> &NativeImages { &self.0 }
+}
+impl DerefMut for Store {
+    fn deref_mut(&mut self) -> &mut NativeImages { &mut self.0 }
+}
+
 /// A store whose depth image was exported to the colour image of the T# (`depth_plane_to_colour`): the depth image is lent when
 /// `lend`, buried as the earlier route did when not.
-fn exported(t: TargetSpec, proof: DepthLayout, code: u32, lend: bool) -> NativeImages {
-    let mut im = NativeImages::new();
-    im.refills.transfer_caps = Some(TransferCaps::default());
+fn exported(t: TargetSpec, proof: DepthLayout, code: u32, lend: bool) -> Store {
+    let mut im = Store(ManuallyDrop::new(NativeImages::new()));
+    im.refills.transfer_caps = Some(TransferCaps::of_device(true));
     let depth = depth_entry(t, proof);
     im.surf_insert(DEPTH, colour_entry(&t, code));
     if lend {
@@ -107,13 +123,16 @@ fn fixm6dimp_a_plain_depth_plane_is_not_lent_and_changes_nothing() {
     }
 }
 
-/// -06: a bind whose HTILE base, pipe alignment or stencil flag differs from the lent image's is a real storage change: refused by
+/// -06: a bind whose HTILE base or stencil flag differs from the lent image's is a real storage change: refused by
 /// the earlier route's name. -05: a colour image of another layer count is not the lent image's plane.
 #[test]
 fn fixm6dimp_a_bind_with_another_htile_or_layer_count_does_not_take_the_lend() {
     let (t, proof) = attachment(&db(3, false, true, META, true));
     let im = exported(t, proof, 22, true);
-    for (what, other) in [("base", db(3, false, true, META + 0x10000, true)), ("pipe alignment", db(3, false, true, META, false))] {
+    // (A bind with the other pipe alignment has no proof to compare: its HTILE extent is unproven, `htile_stride`.)
+    let mut no_stencil_tiles = db(3, false, true, META, true);
+    set(&mut no_stencil_tiles, 0x28044, (24 << 4) | (1 << 29));
+    for (what, other) in [("base", db(3, false, true, META + 0x10000, true)), ("stencil flag", no_stencil_tiles)] {
         let (t2, p2) = attachment(&other);
         assert_ne!(p2, proof, "{what} differs");
         assert_eq!(im.preflight_imports(&t2, p2), Err(name::TARGET_DEPTH_STORAGE_CHANGED), "{what}");
@@ -127,8 +146,8 @@ fn fixm6dimp_a_bind_with_another_htile_or_layer_count_does_not_take_the_lend() {
 }
 
 /// -08: a recorded write or a skipped writer over the HTILE bytes since the lend drops it (the earlier refusal stands); a metadata
-/// fill held in `refills.meta` does not (`meta_clear` applies it after the import). The stamp is of one frame: the next frame's
-/// carry is `touch`'s.
+/// fill held in `refills.meta` does not (`meta_clear` applies it after the import). A write recorded BEFORE the lend in the frame
+/// is the lend's baseline, not a change.
 #[test]
 fn fixm6dimp_a_writer_of_the_htile_after_the_lend_drops_it_but_a_held_fill_does_not() {
     let (t, proof) = attachment(&db(3, false, true, META, true));
@@ -140,12 +159,124 @@ fn fixm6dimp_a_writer_of_the_htile_after_the_lend_drops_it_but_a_held_fill_does_
     let mut wrote = exported(t, proof, 22, true);
     wrote.contents.ledger.homes.put(meta.base, end, Home::Arena, 1 << 40);
     assert_eq!(wrote.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED), "a recorded write over the HTILE");
-    wrote.contents.frame_no += 1;
-    assert_eq!(wrote.preflight_imports(&t, proof), Ok(()), "a later frame: the stamp is of the frame that wrote it");
     let mut skipped = exported(t, proof, 22, true);
     skipped.contents.ledger.homes.put(meta.base, end, Home::Unknown(hole::READ_BEFORE_WRITE), 1 << 40);
-    skipped.contents.frame_no += 1;
-    assert_eq!(skipped.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED), "a skipped writer, in any frame");
+    assert_eq!(skipped.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED), "a skipped writer");
+    // A write put before the lend is its baseline; a later write over the same bytes changes the stamp.
+    let mut before = Store(ManuallyDrop::new(NativeImages::new()));
+    before.refills.transfer_caps = Some(TransferCaps::of_device(true));
+    before.contents.ledger.homes.put(meta.base, end, Home::Arena, 5);
+    before.surf_insert(DEPTH, colour_entry(&t, 22));
+    before.lend_depth(DEPTH, depth_entry(t, proof));
+    assert_eq!(before.preflight_imports(&t, proof), Ok(()), "a write before the lend is the baseline");
+    before.contents.ledger.homes.put(meta.base, meta.base + 0x100, Home::Arena, 9);
+    assert_eq!(before.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED), "a write after it");
+}
+
+fn frame(prev: PrevWrites, changed: &[u64], frame: usize) -> FrameStart {
+    FrameStart { frame, changed: Arc::new(changed.iter().copied().collect()), prev, memory: Arc::default() }
+}
+
+/// -13 (the NARROW point 2): the HTILE stamp is checked at EVERY frame start a lend is carried through, not only in the lend's frame.
+/// A write recorded in the frame that ended, a skipped writer, an unknown writer of the frame, a refused command's range over the
+/// HTILE and a changed save block under it each drop the lend; a clean frame carries it with a fresh baseline, and a write in the
+/// frame it was carried into drops it for the binds of that frame. Must change nothing: a clean carry keeps the lend and its memory.
+#[test]
+fn fixm6dimp_every_frame_a_lend_is_carried_through_is_checked() {
+    let (t, proof) = attachment(&db(3, false, true, META, true));
+    let meta = htile_of(proof);
+    let end = meta.base + meta.len;
+    let clean = || frame(PrevWrites::default(), &[], 1);
+    // A clean frame: carried, again and again; the bytes of the lend stay.
+    let mut im = exported(t, proof, 22, true);
+    for n in 1..=3 {
+        im.carry_lends(&clean());
+        assert_eq!((im.depth_bindings.lent.len(), im.retirement.graveyard.len()), (1, 0), "clean frame {n}");
+        assert_eq!(im.preflight_imports(&t, proof), Ok(()), "clean frame {n}");
+    }
+    assert_eq!(im.lent_bytes(), 64 * 64 * 4);
+    // A write in the frame it was carried into: the binds of that frame refuse, the next frame start buries it.
+    im.contents.ledger.homes.put(meta.base, meta.base + 0x40, Home::Arena, 7);
+    assert_eq!(im.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED), "a write in a carried frame");
+    im.carry_lends(&clean());
+    assert_eq!((im.depth_bindings.lent.len(), im.retirement.graveyard.len(), im.lent_bytes()), (0, 1, 0), "buried at the frame start");
+    // The same write in the lend's own frame is dropped at its frame start too (it was never carried clean).
+    let mut same = exported(t, proof, 22, true);
+    same.contents.ledger.homes.put(meta.base, end, Home::Arena, 1 << 40);
+    same.carry_lends(&clean());
+    assert_eq!(same.depth_bindings.lent.len(), 0);
+    let mut skipped = exported(t, proof, 22, true);
+    skipped.contents.ledger.homes.put(meta.base, end, Home::Unknown(hole::READ_BEFORE_WRITE), 1 << 40);
+    skipped.carry_lends(&clean());
+    assert_eq!(skipped.depth_bindings.lent.len(), 0, "a skipped writer");
+    let mut unknown = exported(t, proof, 22, true);
+    unknown.carry_lends(&frame(PrevWrites { unknown_writer: true, ..PrevWrites::default() }, &[], 1));
+    assert_eq!(unknown.depth_bindings.lent.len(), 0, "an unknown writer of the frame");
+    let mut ranges = RangeSet::default();
+    ranges.add(meta.base + 0x10, meta.base + 0x20);
+    let mut refused = exported(t, proof, 22, true);
+    refused.carry_lends(&frame(PrevWrites { ranges: Arc::new(ranges), ..PrevWrites::default() }, &[], 1));
+    assert_eq!(refused.depth_bindings.lent.len(), 0, "a refused command's range over the HTILE");
+    let mut elsewhere = RangeSet::default();
+    elsewhere.add(meta.base + meta.len + 0x10_0000, meta.base + meta.len + 0x10_1000);
+    let mut apart = exported(t, proof, 22, true);
+    apart.carry_lends(&frame(PrevWrites { ranges: Arc::new(elsewhere), ..PrevWrites::default() }, &[], 1));
+    assert_eq!(apart.depth_bindings.lent.len(), 1, "a range elsewhere changes nothing");
+    let mut changed = exported(t, proof, 22, true);
+    changed.carry_lends(&frame(PrevWrites::default(), &[meta.base & !0xffff], 1));
+    assert_eq!(changed.depth_bindings.lent.len(), 0, "a changed save block under the HTILE");
+    let mut far = exported(t, proof, 22, true);
+    far.carry_lends(&frame(PrevWrites::default(), &[(meta.base + meta.len + 0x100_0000) & !0xffff], 1));
+    assert_eq!(far.depth_bindings.lent.len(), 1, "a changed block elsewhere changes nothing");
+}
+
+/// -14 (the NARROW point 4): the memory of a lend and its earliest free. The bytes a lend keeps are the depth aspect (plus one byte a
+/// texel of a stencil aspect) of every layer; the colour image of the plane retired frees the lend at once; a plain plane keeps
+/// nothing.
+#[test]
+fn fixm6dimp_the_memory_of_a_lend_is_counted_and_freed_when_the_colour_image_goes() {
+    for (z, stencil, layers, code, want) in [(3, false, 1u32, 22, 64 * 64 * 4), (1, false, 1, 7, 64 * 64 * 2), (3, true, 1, 22, 64 * 64 * 5), (3, false, 4, 22, 64 * 64 * 4 * 4)] {
+        let (t1, p1) = attachment(&db(z, stencil, true, META, true));
+        let (t, proof) = if layers == 1 { (t1, p1) } else { (TargetSpec { layers, ..t1 }, p1.resized(layers).expect("room for the layers")) };
+        let mut im = exported(t, proof, code, true);
+        assert_eq!(im.lent_bytes(), want, "z {z} stencil {stencil} layers {layers}");
+        let colour_image = im.active.surfaces[&DEPTH].image;
+        // Another image's retire at another base, and the right base with another image, free nothing.
+        im.drop_lend_of_colour(DEPTH + 0x1000, colour_image);
+        im.drop_lend_of_colour(DEPTH, vk::Image::from_raw(0x99));
+        assert_eq!(im.depth_bindings.lent.len(), 1);
+        im.retire(DEPTH);
+        assert_eq!((im.depth_bindings.lent.len(), im.lent_bytes()), (0, 0), "the colour image is retired: the lend goes with it");
+        assert_eq!(im.retirement.graveyard.len(), 2, "the colour image and the lent depth image, both for the recorder");
+    }
+    let (t, proof) = attachment(&db(3, false, false, META, true));
+    let plain = exported(t, proof, 22, true);
+    assert_eq!(plain.lent_bytes(), 0, "a plain plane keeps no second image");
+}
+
+/// -15: every plane kind the export takes reaches the preflight the same way: D32, D16 and D32S8 (untiled stencil plane with its own
+/// 8-bit colour image written), one layer and several. The lent depth plane passes; the stencil plane, plain, passes by its own proof;
+/// the same stores with no lend refuse by name (the HTILE-backed depth plane).
+#[test]
+fn fixm6dimp_every_plane_kind_the_export_takes_is_lent_back() {
+    for (z, stencil, layers, code) in [(3, false, 1u32, 22), (1, false, 1, 7), (3, true, 1, 22), (3, false, 2, 22), (3, false, 8, 22), (1, false, 3, 7)] {
+        let (t1, p1) = attachment(&db(z, stencil, true, META, true));
+        let (t, proof) = if layers == 1 { (t1, p1) } else { (TargetSpec { layers, ..t1 }, p1.resized(layers).expect("room for the layers")) };
+        let mut with = exported(t, proof, code, true);
+        let mut without = exported(t, proof, code, false);
+        if stencil {
+            let splane = proof.plane(DsPlane::Stencil).expect("a stencil plane");
+            assert!(splane.is_plain(), "the exported stencil plane is not HTILE-tiled");
+            for im in [&mut with, &mut without] {
+                let mut s = refill::entry(splane.range().base, splane.remap_reference_layout().unwrap(), vk::Format::R8_UINT, Made::Texture, 1, 1);
+                s.native_made = true;
+                im.surf_insert(splane.range().base, s);
+                im.depth_bindings.stencil_of.insert(t.stencil_base, t.base);
+            }
+        }
+        assert_eq!(with.preflight_imports(&t, proof), Ok(()), "z {z} stencil {stencil} layers {layers}: lent back");
+        assert_eq!(without.preflight_imports(&t, proof), Err(name::TARGET_DEPTH_STORAGE_CHANGED), "z {z} stencil {stencil} layers {layers}: no lend");
+    }
 }
 
 /// -09: the device's depth-range offer (made-up reports): D32 without `VK_EXT_depth_range_unrestricted` keeps its own refusal, D16

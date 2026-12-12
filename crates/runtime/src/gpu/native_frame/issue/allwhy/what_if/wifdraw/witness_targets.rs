@@ -377,6 +377,7 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         // Fixture entries have no owned Vulkan handles.
+        drop(self.0.depth_bindings.lent.entries());
         self.0.active.surfaces.clear();
         self.0.contents.parked.clear();
         self.0.retirement.graveyard.clear();

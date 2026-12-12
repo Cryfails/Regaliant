@@ -379,9 +379,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The depth image this plane was exported from is still lent, and its HTILE and layout are what this bind names: the plane
         // goes back into that image (`depth_lend.rs`), so no storage is proved again.
         let lent = which == DsPlane::Depth && self.lend_matches(t, proof, base, e);
-        match if lent { Ok(()) } else { plane.colour_source(which, base, e) } {
-            Ok(()) => rdna::decide!(P, evaluation, "image.depth.import.written_compatible",
-                ImportDecision::pass(if lent { "written_plane_lent_back" } else { "written_plane_layout_proved" })),
+        if lent {
+            return rdna::decide!(P, evaluation, "image.depth.import.written_plane_lent_back", ImportDecision::pass("written_plane_lent_back"));
+        }
+        match plane.colour_source(which, base, e) {
+            Ok(()) => rdna::decide!(P, evaluation, "image.depth.import.written_compatible", ImportDecision::pass("written_plane_layout_proved")),
             Err(why) => rdna::decide!(P, evaluation, "image.depth.import.written_incompatible", ImportDecision::refuse(why, why)),
         }
     }

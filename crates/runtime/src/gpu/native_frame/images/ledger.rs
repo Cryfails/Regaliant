@@ -1573,6 +1573,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(old) = self.surf_remove(&base) {
             if old.aspect == vk::ImageAspectFlags::COLOR {
                 self.contents.ledger.discard_cover(base);
+                // The colour image of a lent depth plane is gone: the lent depth image can never be taken back.
+                self.drop_lend_of_colour(base, old.image);
             }
             // The surface's views take their table slots (and keys) out: a slot is handed out again only after the
             // fence of the last frame that used it (`bindless::Slots`).

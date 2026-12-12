@@ -420,16 +420,12 @@ fn mode_cases(trials: &mut Trials) {
         }
     }
     // RDNA2 ISA Table 4. Group by first unrepresentable Vulkan control
-    // in the production order: round, denorm, IEEE, and then FP16_OVFL.
+    // in the production order: round, then denorm (IEEE_MODE and FP16_OVFL have translation rules and pass: `floatmode`).
     for word in 0..1u32 << 11 {
         let class = if [word & 3, word >> 2 & 3].iter().any(|bits| matches!(bits, 1 | 2)) {
             "directed-rounding"
         } else if [word >> 4 & 3, word >> 6 & 3].iter().any(|bits| matches!(bits, 1 | 2)) {
             "partial-denorm"
-        } else if word & 1 << 9 != 0 {
-            "ieee"
-        } else if word & 1 << 10 != 0 {
-            "fp16-overflow"
         } else {
             "expressible"
         };

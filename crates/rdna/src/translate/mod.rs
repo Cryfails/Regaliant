@@ -658,6 +658,21 @@ pub const RSRC2_TRAP_PRESENT: u32 = 1 << 6;
 pub const RSRC2_LOAD_COLLISION_WAVEID: u32 = 1 << 25;
 /// Bit 26 of SPI_SHADER_PGM_RSRC2_PS (LOAD_INTRAWAVE_COLLISION, `sh-0024`): one more SGPR, `{16'b0, Intra-Wave Quad Overlap[15:0]}` (same table).
 pub const RSRC2_LOAD_INTRAWAVE_COLLISION: u32 = 1 << 26;
+/// OC_LDS_EN of SPI_SHADER_PGM_RSRC2_GS (`sh-0123`, register bit 18) as the NGG stage's spec carries it, [`Spec::cs_rsrc2`] bit 31: SGPR 4 of the stage holds the
+/// off-chip LDS base (RDNA 2 ISA 3.12.2, Geometry Shader table: SGPR 4 "Off-chip LDS base [31:0]", enabled by SPI_SHADER_PGM_RSRC2_GS.oc_lds_en; the user data
+/// follow at SGPR 8 whatever the enables are, so no other register moves). The register's own bit 18 is not used: it lies in the LDS_SIZE field the compute
+/// reading of the same word (`mem::lds_dwords`) takes, and bit 31 is read by nothing. The engine runs no stage that writes an off-chip LDS (the tessellation
+/// stages of a draw are refused by the stage gate), so a program that reads SGPR 4 is refused [`NGG_OFFCHIP_LDS_BASE_READ`]; one that does not is translated as
+/// it is with the bit clear.
+pub const RSRC2_NGG_OC_LDS_EN: u32 = 1 << 31;
+/// The part of an NGG stage's SPI_SHADER_PGM_RSRC2 its spec carries ([`Spec::cs_rsrc2`] of a vertex stage holds this and nothing else): TRAP_PRESENT as it is
+/// and OC_LDS_EN as [`RSRC2_NGG_OC_LDS_EN`].
+pub const fn ngg_rsrc2_bits(rsrc2: u32) -> u32 {
+    (rsrc2 & RSRC2_TRAP_PRESENT) | ((rsrc2 >> 18) & 1) << 31
+}
+/// The refusal of an NGG stage with OC_LDS_EN whose program reads SGPR 4 (the off-chip LDS base).
+pub const NGG_OFFCHIP_LDS_BASE_READ: &str = "ngg_offchip_lds_base_read";
+
 /// The bits of a pixel stage's SPI_SHADER_PGM_RSRC2 the translation reads: [`Spec::cs_rsrc2`] of a pixel stage holds these and nothing else.
 pub const RSRC2_PS_BITS: u32 = RSRC2_TRAP_PRESENT | RSRC2_LOAD_COLLISION_WAVEID | RSRC2_LOAD_INTRAWAVE_COLLISION;
 
@@ -2823,6 +2838,11 @@ impl<'a, H: EmissionHook> T<'a, H> {
     pub fn sreg(&mut self, idx: u32) -> R<Word> {
         if idx == crate::OP_NULL as u32 || idx >= 128 {
             return Ok(self.u(0));
+        }
+        // An NGG stage with OC_LDS_EN has the off-chip LDS base in SGPR 4 (`RSRC2_NGG_OC_LDS_EN`): no stage of this engine writes an off-chip LDS, so a read of it
+        // is refused by name. (A stage with the bit clear, every stage of the saves, takes one compare of a stage and a bit per scalar read at translation.)
+        if idx == 4 && self.spec.stage == Stage::Vertex && self.spec.cs_rsrc2 & RSRC2_NGG_OC_LDS_EN != 0 {
+            self.warn(format!("{:#x}: {NGG_OFFCHIP_LDS_BASE_READ}: SGPR 4 holds the off-chip LDS base", self.cur_pc));
         }
         let p = self.sreg_ptr(idx)?;
         e(self.b.load(self.t.u32, None, p, None, []))

@@ -31,7 +31,8 @@ const NGG_FLOAT: [&str; 4] = ["sh-0108", "sh-0109", "sh-0110", "sh-0113"];
 
 /// Rows 0010 to 0014 and 0108 to 0113: every one of the 2048 values of (FLOAT_MODE, DX10_CLAMP, IEEE_MODE, FP16_OVFL) in both stages is decided by
 /// `FloatMode`: where it has no refusal the stage is taken and `Spec::float_mode` is `FloatMode::from_rsrc1`, and nothing else of the spec moves; where it
-/// has one the stage is refused, by the name of the field that holds the value Vulkan has no mode for.
+/// has one (FP_ROUND 1 or 2 and FP_DENORM 1 or 2, which no program of the game's files sets: covspish2 census) the stage is refused by the name of the FLOAT_MODE
+/// field. IEEE_MODE and FP16_OVFL take both values (the translation has a rule for each, `rdna` `floatmode`), in every combination.
 #[test]
 fn covspish_float_fields_every_value_decide_by_float_mode() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -45,6 +46,9 @@ fn covspish_float_fields_every_value_decide_by_float_mode() {
         let [dx, mode, ovfl, ieee] = if ngg { NGG_FLOAT } else { PS_FLOAT };
         let rsrc1 = if ngg { GS_RSRC1 } else { PS_RSRC1 };
         let (kind, want) = if ngg { (StageKind::Vertex, &want_vs) } else { (StageKind::Fragment, &want_ps) };
+        for row in [ovfl, ieee] {
+            assert!(matches!(field(row).rule, Rule::Any) && field(row).refusal.is_empty(), "{row} takes both values");
+        }
         for m in 0..256u32 {
             for d in 0..2 {
                 for i in 0..2 {
@@ -66,16 +70,9 @@ fn covspish_float_fields_every_value_decide_by_float_mode() {
                                 taken += 1;
                             }
                             Some(why) => {
-                                // The pins come first (FP16_OVFL, IEEE_MODE), then the FLOAT_MODE choice.
                                 let name = got.err().unwrap_or_else(|| panic!("{note}: taken, FloatMode refuses {why}"));
-                                let expect = if o == 1 { field(ovfl).refusal } else if i == 1 { field(ieee).refusal } else { field(mode).refusal };
-                                assert_eq!(name, expect, "{note}");
-                                let by_field = match why {
-                                    floatmode::refusal::FP16_OVFL_1 => o == 1,
-                                    floatmode::refusal::IEEE_MODE_1 => i == 1,
-                                    _ => matches!(why, floatmode::refusal::ROUND_DIRECTED | floatmode::refusal::DENORM_PARTIAL),
-                                };
-                                assert!(by_field, "{note}: {why}");
+                                assert_eq!(name, field(mode).refusal, "{note}");
+                                assert!(matches!(why, floatmode::refusal::ROUND_DIRECTED | floatmode::refusal::DENORM_PARTIAL), "{note}: {why}");
                                 refused += 1;
                             }
                         }
@@ -84,8 +81,8 @@ fn covspish_float_fields_every_value_decide_by_float_mode() {
             }
         }
     }
-    // 16 FLOAT_MODE values x 2 DX10_CLAMP, in both stages; every other of the 2048 per stage is refused.
-    assert_eq!((taken, refused), (2 * 32, 2 * (2048 - 32)));
+    // 16 FLOAT_MODE values x 2 DX10_CLAMP x 2 IEEE_MODE x 2 FP16_OVFL, in both stages; every other of the 2048 per stage is refused.
+    assert_eq!((taken, refused), (2 * 128, 2 * (2048 - 128)));
 }
 
 /// A refusal of the float mode stops the draw: the stage is not prepared and the detail is the field's name, not a translator warning only (a module
@@ -95,8 +92,8 @@ fn covspish_float_fields_every_value_decide_by_float_mode() {
 fn covspish_float_refusal_stops_the_draw_and_the_device_report_names_the_unoffered_mode() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let lane = lane();
-    for (row, value, name, ngg) in [("sh-0011", 0x01, "ps_float_mode", false), ("sh-0014", 1, "ps_ieee_mode_1", false), ("sh-0012", 1, "ps_fp16_ovfl_1", false),
-                                    ("sh-0109", 0x30 | 0x04, "ngg_float_mode", true), ("sh-0113", 1, "ngg_ieee_mode_1", true), ("sh-0110", 1, "ngg_fp16_ovfl_1", true)] {
+    for (row, value, name, ngg) in [("sh-0011", 0x01, "ps_float_mode", false), ("sh-0011", 0x20, "ps_float_mode", false), ("sh-0109", 0x30 | 0x04, "ngg_float_mode", true),
+                                    ("sh-0109", 0x80, "ngg_float_mode", true)] {
         let mut regs = iface_baseline();
         set(&mut regs, row, value);
         let got = if ngg { vertex(&lane, &regs) } else { pixel(&lane, &regs) };
@@ -307,15 +304,17 @@ fn covspish_lds_sizes_and_vgpr_component_counts_every_value() {
     }
 }
 
-/// Rows 0023 (LOAD_PROVOKING_VTX), 0026 and 0049 (PRIV), 0033 and 0057 (SCRATCH_EN), 0036 (WAVE_CNT_EN) and 0056 (OC_LDS_EN): the value 1 stays refused by the
-/// field's name (the extra SGPRs and the privilege mode have no translation form or no source), and 0 is taken: the values the saves write.
+/// Rows 0023 (LOAD_PROVOKING_VTX), 0026 and 0049 (PRIV), 0033 and 0057 (SCRATCH_EN) and 0036 (WAVE_CNT_EN): the value 1 stays refused by the field's name (the
+/// extra SGPRs, the scratch memory and the privilege mode have no translation form or no source), and 0 is taken: the values the saves write. No program of the
+/// game's files sets any of them (covspish2 census over every graphics program of the bundles: PS 8973 programs and NGG 1275, each count 0). OC_LDS_EN (row 0056)
+/// is no longer in the list: one program sets it.
 #[test]
 fn covspish_priv_provoke_wavecnt_scratch_oclds_refuse_by_name_and_zero_is_taken() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
     let lane = lane();
     let base = iface_baseline();
     for (row, name, ngg) in [("sh-0015", "ps_rsrc_bits", false), ("sh-0018", "ps_rsrc_bits", false), ("sh-0025", "ps_rsrc_bits", false), ("sh-0030", "ps_rsrc_bits", false),
-                             ("sh-0116", "ngg_rsrc_bits", true), ("sh-0123", "ngg_rsrc_bits", true), ("sh-0124", "ngg_rsrc_bits", true)] {
+                             ("sh-0116", "ngg_rsrc_bits", true), ("sh-0124", "ngg_rsrc_bits", true)] {
         for x in 0..2 {
             let mut regs = base.clone();
             set(&mut regs, row, x);
@@ -346,4 +345,30 @@ fn covspish_game_specs_keep_their_float_mode_allocation_and_words() {
         assert!(words.contains(" m1c0"), "{words}");
         assert_eq!(Spec::from_words(&words), Some(spec), "{words}");
     }
+}
+
+/// Row 0056 (OC_LDS_EN of the NGG stage, SPI_SHADER_PGM_RSRC2_GS [18]; one program of the game's files sets it, the tessellation test's domain shader): both values
+/// are taken and the bit is kept in the stage's spec (`RSRC2_NGG_OC_LDS_EN` of `Spec::cs_rsrc2`, with TRAP_PRESENT and nothing else of the word), so the
+/// translation can tell the SGPR 4 it adds (RDNA 2 ISA 3.12.2). The spec of a stage with the bit clear is the baseline's, as before.
+#[test]
+fn covspish_oc_lds_en_both_values_taken_and_kept_in_the_spec() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let lane = lane();
+    let base = iface_baseline();
+    let want = vertex(&lane, &base).unwrap();
+    assert_eq!(want.cs_rsrc2, 0);
+    assert!(matches!(field("sh-0123").rule, Rule::Any));
+    for x in 0..2u32 {
+        let mut regs = base.clone();
+        set(&mut regs, "sh-0123", x);
+        let spec = vertex(&lane, &regs).unwrap_or_else(|e| panic!("OC_LDS_EN {x}: {e}"));
+        assert_eq!(spec.cs_rsrc2, x * rdna::translate::RSRC2_NGG_OC_LDS_EN, "{x}");
+        assert_eq!(&Spec { cs_rsrc2: 0, ..spec }, &want, "OC_LDS_EN {x}: nothing else moves");
+        // With a trap handler too: both bits kept, nothing else of the word.
+        set(&mut regs, "sh-0126", 1);
+        let spec = vertex(&lane, &regs).unwrap();
+        assert_eq!(spec.cs_rsrc2, x * rdna::translate::RSRC2_NGG_OC_LDS_EN | rdna::translate::RSRC2_TRAP_PRESENT);
+    }
+    // The pixel stage has no such bit in its spec: its word is the trap and collision bits only.
+    assert_eq!(pixel(&lane, &base).unwrap().cs_rsrc2 & rdna::translate::RSRC2_NGG_OC_LDS_EN, 0);
 }

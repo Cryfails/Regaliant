@@ -54,10 +54,6 @@ pub mod refusal {
     pub const ROUND_DIRECTED: &str = "float_round_directed";
     /// FP_DENORM 1 or 2 in either field: no Vulkan mode flushes only the input or only the output.
     pub const DENORM_PARTIAL: &str = "float_denorm_partial";
-    /// IEEE_MODE 1: the quieting of signaling NaNs by arithmetic has no definition in Vulkan.
-    pub const IEEE_MODE_1: &str = "ieee_mode_1";
-    /// FP16_OVFL 1: an overflowed f16 result clamped to the largest finite value has no Vulkan mode.
-    pub const FP16_OVFL_1: &str = "fp16_ovfl_1";
     /// f32 denormals preserved (FP_DENORM 3) with an instruction that flushes whatever the mode says (v_mad_f32, v_rcp_f32, v_rsq_f32).
     pub const FLUSH_OP_IN_PRESERVE: &str = "float_flush_op_in_preserve_mode";
     /// The census row `clamp_with_out_denorm` (a count, never a refusal): the instructions with the CLAMP bit whose result's output denormals are
@@ -188,10 +184,6 @@ impl FloatMode {
             Some(refusal::ROUND_DIRECTED)
         } else if matches!(self.denorm32(), 1 | 2) || matches!(self.denorm16_64(), 1 | 2) {
             Some(refusal::DENORM_PARTIAL)
-        } else if self.ieee {
-            Some(refusal::IEEE_MODE_1)
-        } else if self.fp16_ovfl {
-            Some(refusal::FP16_OVFL_1)
         } else {
             None
         }
@@ -326,6 +318,25 @@ pub(crate) fn f_to_half<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> 
     e(tr.b.bitcast(tr.t.u32, None, h2))
 }
 
+/// The largest finite f16 magnitude (IEEE 754 binary16: 65504).
+const MAX_FP16: f32 = 65504.0;
+
+/// The value an f32 result becomes before its conversion to f16 under the program's FP16_OVFL (RDNA 2 ISA 3.5 Table 4, MODE[23]: "If set, an overflowed FP16
+/// result is clamped to +/- MAX_FP16, regardless of round mode, while still preserving true INF values"). A finite input is clamped to +/-65504 (a value
+/// inside the range converts as it would, one past it, which the conversion would round to infinity or to 65504 by its mode, becomes 65504); an
+/// infinity or a NaN is as it was (tested as bits, which a driver cannot fold). With FP16_OVFL 0 the value is as it was and no instruction is added.
+/// Cost with 1: one clamp, a bit test and a select per f16 result of the module.
+pub(crate) fn fp16_overflow_clamp<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> {
+    if !tr.spec.float_mode.is_some_and(|fm| fm.fp16_ovfl) {
+        return Ok(x);
+    }
+    let hi = tr.f(MAX_FP16);
+    let lo = tr.f(-MAX_FP16);
+    let c = tr.glsl3(tr.t.f32, spirv::GlslStd450Op::FClamp, x, lo, hi)?;
+    let nonfinite = super::alu::nonfinite_bits(tr, x)?;
+    e(tr.b.select(tr.t.f32, None, nonfinite, x, c))
+}
+
 /// An f32 result with the output modifier, CLAMP and the mode's rules (RDNA 2 ISA 6.2.2, 3.5): OMOD applies only where the result's output
 /// denormals are disabled (FP_DENORM 0) and IEEE_MODE is 0; then -0 is flushed to +0 (an integer test of the bits, which no driver folds).
 /// CLAMP is the range [0, 1] with DX10_CLAMP's NaN rule, applied whatever the output-denormal mode (RDNA 2 ISA 6.5; LLVM ignores only OMOD under
@@ -333,7 +344,9 @@ pub(crate) fn f_to_half<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> 
 pub(crate) fn f32_result<H: EmissionHook>(tr: &mut T<'_, H>, fm: FloatMode, omod: u32, clamp: bool, x: Word) -> R<Word> {
     let mut x = x;
     let flushed = !fm.out_denorm32();
+    // "Output modifiers are ignored if the IEEE mode bit is set to 1" (RDNA 2 ISA 6.2.2): with IEEE_MODE 1 the OMOD field has no effect (CLAMP still does).
     let k = match omod {
+        _ if fm.ieee => None,
         1 => Some(2.0),
         2 => Some(4.0),
         3 => Some(0.5),
@@ -652,6 +665,11 @@ mod tests {
         vec![(0x35 << 26) | (op(VOP3, name) << 16) | 3 | u32::from(clamp) << 15, 257 | 258 << 9 | TWO << 18, END]
     }
 
+    /// A VOP2 op in its VOP3 form (the VOP3 opcode is 0x100 + the VOP2 opcode), `v_min_f32 v3, v1, v2`.
+    fn vop2_as_vop3(name: &str) -> Vec<u32> {
+        vec![(0x35 << 26) | ((0x100 + op(crate::tables::VOP2, name)) << 16) | 3, 257 | 258 << 9, END]
+    }
+
     fn vop1(name: &str) -> Vec<u32> {
         vec![(0x3F << 25) | (3 << 17) | (op(VOP1, name) << 9) | 257, END]
     }
@@ -802,14 +820,89 @@ mod tests {
             (with(0xE0), refusal::DENORM_PARTIAL),
             (with(0x40), refusal::DENORM_PARTIAL),
             (with(0x80), refusal::DENORM_PARTIAL),
-            (FloatMode { ieee: true, ..GAME }, refusal::IEEE_MODE_1),
-            (FloatMode { fp16_ovfl: true, ..GAME }, refusal::FP16_OVFL_1),
         ] {
             assert!(has_warning(&p, fm, name), "{fm:?} gives {name}");
+        }
+        // IEEE_MODE 1 and FP16_OVFL 1 have rules (below): no refusal in either value, in every combination with the float modes the translation takes.
+        for (ieee, ovfl) in [(true, false), (false, true), (true, true)] {
+            for mode in [0xC0u8, 0x00, 0xF3, 0xFF] {
+                let fm = FloatMode { ieee, fp16_ovfl: ovfl, ..with(mode) };
+                assert_eq!(fm.refusal(), None, "{fm:?}");
+                assert!(make(&p, Some(fm)).1.is_empty(), "{fm:?}");
+            }
         }
         for fm in [GAME, with(0xF0), with(0xF3), with(0x00)] {
             assert!(make(&p, Some(fm)).1.is_empty(), "{fm:?}");
         }
+    }
+
+    /// IEEE_MODE 1 (RDNA 2 ISA 3.5, V_MIN_F32 and V_MAX_F32 in 12.7, 6.2.2): `v_min_f32`, `v_max_f32` and the two three-operand forms add the signaling NaN rule
+    /// (a test of each operand's bits and a select of its quieted bits, two quiet-bit ORs per step), and the game's IEEE_MODE 0 adds nothing; the OMOD field is
+    /// ignored (no multiply, no -0 rule) where the game's mode applies it, and CLAMP still applies. A program with no float mode is as it was.
+    #[test]
+    fn ieee_mode_quiets_signaling_nans_in_min_max_and_ignores_omod() {
+        let ieee = FloatMode { ieee: true, ..GAME };
+        for (name, steps) in [("v_min_f32", 1usize), ("v_max_f32", 1), ("v_min3_f32", 2), ("v_max3_f32", 2), ("v_med3_f32", 2)] {
+            let code = if name.contains("3_") { vop3(name, false) } else { vop2_as_vop3(name) };
+            let (base, w) = make(&code, Some(GAME));
+            assert!(w.is_empty(), "{name}: {w:?}");
+            let (on, w) = make(&code, Some(ieee));
+            assert!(w.is_empty(), "{name}: {w:?}");
+            let (b, o) = (module(&base), module(&on));
+            assert_eq!(count(&b, Op::BitwiseOr), 0, "{name}: IEEE_MODE 0 adds no quieting");
+            // Each step quiets both operands: two ORs of the quiet bit, two selects of the result.
+            assert_eq!(count(&o, Op::BitwiseOr), 2 * steps + if name == "v_med3_f32" { 0 } else { 0 }, "{name}");
+            assert!(count(&o, Op::Select) >= count(&b, Op::Select) + 2 * steps, "{name}");
+            let (none, _) = make(&code, None);
+            assert_eq!(count(&module(&none), Op::BitwiseOr), 0, "{name}: no float mode, as before");
+        }
+        // OMOD under IEEE_MODE 1 is ignored; CLAMP still applies.
+        let ops = |fm: FloatMode, omod: u32, clamp: bool| {
+            let (words, w) = make(&fma(omod, clamp), Some(fm));
+            assert!(w.is_empty(), "{w:?}");
+            let m = module(&words);
+            (count(&m, Op::FMul), count(&m, Op::IEqual), ext_count(&m, spirv::GlslStd450Op::NClamp))
+        };
+        assert_eq!(ops(GAME, 1, false), (1, 1, 0), "IEEE_MODE 0: applied");
+        assert_eq!(ops(ieee, 1, false), (0, 0, 0), "IEEE_MODE 1: ignored");
+        assert_eq!(ops(ieee, 2, false), (0, 0, 0));
+        assert_eq!(ops(ieee, 3, false), (0, 0, 0));
+        assert_eq!(ops(ieee, 1, true), (0, 0, 1), "CLAMP applies");
+    }
+
+    /// FP16_OVFL 1 (RDNA 2 ISA 3.5 Table 4, MODE[23]): the f16 result of `v_cvt_f16_f32` and of the mixed fma is clamped to +/-65504 before its conversion when the
+    /// value is finite (a clamp, a bit test and a select); FP16_OVFL 0 adds nothing; f32 results and an image's d16 store conversion (a memory format
+    /// conversion, no ALU result) are untouched.
+    #[test]
+    fn fp16_ovfl_clamps_a_finite_f16_result_before_its_conversion() {
+        let on = FloatMode { fp16_ovfl: true, ..GAME };
+        let (base, w) = make(&vop1("v_cvt_f16_f32"), Some(GAME));
+        assert!(w.is_empty(), "{w:?}");
+        let (ovfl, w) = make(&vop1("v_cvt_f16_f32"), Some(on));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(ext_count(&module(&base), spirv::GlslStd450Op::FClamp), 0);
+        assert_eq!(ext_count(&module(&ovfl), spirv::GlslStd450Op::FClamp), 1);
+        assert!(count(&module(&ovfl), Op::Select) > count(&module(&base), Op::Select));
+        let stored = |words: &[u32]| {
+            let m = module(words);
+            m.types_global_values
+                .iter()
+                .filter(|i| i.class.opcode == Op::Constant)
+                .filter_map(|i| match i.operands.first() {
+                    Some(O::LiteralBit32(v)) => Some(*v),
+                    _ => None,
+                })
+                .collect::<Vec<u32>>()
+        };
+        let bits = |x: f32| x.to_bits();
+        assert!(stored(&ovfl).contains(&bits(65504.0)) && stored(&ovfl).contains(&bits(-65504.0)));
+        assert!(!stored(&base).contains(&bits(65504.0)));
+        // An f32 result is not an f16 result.
+        let (f32only, _) = make(&fma(0, false), Some(on));
+        assert_eq!(ext_count(&module(&f32only), spirv::GlslStd450Op::FClamp), 0);
+        // No float mode: as before.
+        let (none, _) = make(&vop1("v_cvt_f16_f32"), None);
+        assert_eq!(ext_count(&module(&none), spirv::GlslStd450Op::FClamp), 0);
     }
 
     /// One value class, OMOD: under f32 denorm 0 the multiply and the -0 rule (an integer equality and a select) are there; under f32 denorm 3

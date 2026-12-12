@@ -5,7 +5,7 @@
 use super::floatmode::{getreg_mode, FloatMode, HwReg, EXCP_EN_MASK, HWREG_MODE};
 use super::tests::cs_spec;
 use super::*;
-use crate::tables::{Table, VOP1};
+use crate::tables::{Table, SOP1, VOP1};
 use crate::vgprs::Allocation;
 use std::hash::{Hash, Hasher};
 
@@ -163,4 +163,33 @@ fn covspish_shared_vgprs_are_taken_unless_the_program_names_one() {
     let relative = vec![(0x3F << 25) | (3 << 17) | (op(VOP1, "v_movrels_b32") << 9) | 257, END];
     assert!(build(&relative, true, 0).is_ok());
     assert_eq!(build(&relative, true, 1).err().as_deref(), Some(SHARED_VGPR_ACCESS));
+}
+
+/// An NGG stage with OC_LDS_EN (`RSRC2_NGG_OC_LDS_EN`): SGPR 4 holds the off-chip LDS base (RDNA 2 ISA 3.12.2, Geometry Shader table), which no stage of the engine
+/// writes, so a program that reads SGPR 4 is refused `ngg_offchip_lds_base_read`; a program that reads any other SGPR, the same program with the bit clear, and a
+/// stage that is not the NGG stage are translated as they were (the same module).
+#[test]
+fn covspish_oc_lds_en_refuses_a_read_of_sgpr_4_and_nothing_else() {
+    let translated = |words: &[u32], stage: Stage, rsrc2: u32| {
+        let code = crate::decode_program(words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut s = cs_spec([1, 1, 1]);
+        s.stage = stage;
+        s.cs_rsrc2 = rsrc2;
+        translate(&code, &plan, &s).unwrap()
+    };
+    // `s_mov_b32 s5, s<src>`.
+    let mov = |src: u32| vec![0xBE80_0000 | 5 << 16 | op(SOP1, "s_mov_b32") << 8 | src, END];
+    let (read4, read6) = (mov(4), mov(6));
+    let refused = |o: &Output| o.warnings.iter().any(|w| w.contains(NGG_OFFCHIP_LDS_BASE_READ));
+    assert!(refused(&translated(&read4, Stage::Vertex, RSRC2_NGG_OC_LDS_EN)));
+    assert!(refused(&translated(&read4, Stage::Vertex, RSRC2_NGG_OC_LDS_EN | RSRC2_TRAP_PRESENT)));
+    // Not the register, not the bit, not the stage.
+    let ok6 = translated(&read6, Stage::Vertex, RSRC2_NGG_OC_LDS_EN);
+    assert!(!refused(&ok6) && ok6.warnings.is_empty(), "{:?}", ok6.warnings);
+    assert_eq!(ok6.spirv, translated(&read6, Stage::Vertex, 0).spirv, "a program that does not read SGPR 4 is the same module");
+    assert!(!refused(&translated(&read4, Stage::Vertex, 0)));
+    assert!(!refused(&translated(&read4, Stage::Vertex, RSRC2_TRAP_PRESENT)));
+    assert!(!refused(&translated(&read4, Stage::Fragment, RSRC2_NGG_OC_LDS_EN)));
+    assert!(!refused(&translated(&read4, Stage::Compute, RSRC2_NGG_OC_LDS_EN)));
 }

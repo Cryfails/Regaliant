@@ -24,12 +24,13 @@ const PS_INPUT_VGPRS: [u32; 16] = [2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 
 /// amount of bits to shift": `Gfx9LdsDwGranularity = 128`, `Gfx9LdsDwGranularityShift = 7`. The field is bits 23:15 (Mesa
 /// `gfx103.json`, COMPUTE_PGM_RSRC2.LDS_SIZE).
 pub const LDS_UNIT_DWORDS: u32 = 128;
-/// The most workgroup memory a translation declares: 12288 dwords (48 KiB). The RDNA 2 ISA guide (section 2.3.1) lets "a single
-/// workgroup ... allocate up to 64kB of LDS space", and Vulkan's `maxComputeSharedMemorySize` is a device limit (the least it may
-/// report is 16 KiB), so what a device takes is checked where the pipeline is made; this bound is the one the store's compute path
-/// refuses above too (`store/compute.rs` `MAX_LDS_DWORDS`), 96 field units. A larger LDS_SIZE is the named refusal
-/// `lds_size_over_limit` (the translation keeps the old clamp so the old path is unchanged; the warning refuses the program).
-pub const LDS_MAX_DWORDS: u32 = 12_288;
+/// The most workgroup memory a translation declares: 16384 dwords (64 KiB), 128 field units. The RDNA 2 ISA guide (section 2.3.1) lets "a
+/// single workgroup ... allocate up to 64kB of LDS space", so no workgroup of the console has a larger LDS_SIZE and a field above it
+/// names an LDS no wave can have. Vulkan's `maxComputeSharedMemorySize` is a device limit (the least it may report is 16 KiB), so what a
+/// device takes is checked where the pipeline is made (`store/compute.rs` `device_workgroup_fits`, with the device's own figure); this bound is
+/// the one the store's compute path refuses above too (`store/compute.rs` `MAX_LDS_DWORDS`). A larger LDS_SIZE is the named refusal
+/// `lds_size_over_limit` (the warning refuses the program; the module clamps).
+pub const LDS_MAX_DWORDS: u32 = 16_384;
 
 pub(super) fn lds_dwords(rsrc2: u32) -> u32 {
     bits(rsrc2, 15, 9) * LDS_UNIT_DWORDS

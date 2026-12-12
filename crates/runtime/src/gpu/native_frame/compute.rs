@@ -226,7 +226,7 @@ impl Field {
 
 const SRC_NAME: &str = "Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no meaning; the RDNA2 ISA and the PAL PM4 headers do not mention it";
 const SRC_WAVES: &str = "RDNA2 ISA 3.12 Initial Wave State (3.12.1 Table 6, 3.12.2 Compute Shader SGPR order, the three VGPRs) lists the complete state a launched compute wave starts with and none of this field is in it; the field only sizes, places, paces or traces waves (a launch limit, a priority, a request-control weight, a trace enable), so no result of a dispatch that runs reads it; Mesa src/amd/registers/gfx103.json and Linux gc_10_3_0_sh_mask.h name the field and give it no other meaning; the same fields of the pixel and NGG stages are already `Rule::Any` (stagedecode.rs src::SIZING)";
-const SRC_SCRATCH_SIZE: &str = "RDNA2 ISA 3.12.2 Compute Shader: the scratch offset SGPR is built only with COMPUTE_PGM_RSRC2.scratch_en, and sh-0234 keeps SCRATCH_EN at 0 (`FieldRule::Unmodeled(0)`), so the scratch ring's size and base (TMPRING_SIZE, DISPATCH_SCRATCH_BASE_HI) are read by no wave of a dispatch that runs; ISA 3.12 lists no other use";
+const SRC_SCRATCH_SIZE: &str = "RDNA2 ISA 3.12.2 Compute Shader: the scratch offset SGPR is built only with COMPUTE_PGM_RSRC2.scratch_en, and sh-0234 passes SCRATCH_EN 1 only for a program that names no scratch offset or private segment (`FieldRule::ProgramUse`), so the scratch ring's size and base (TMPRING_SIZE, DISPATCH_SCRATCH_BASE_HI) are read by no wave of a dispatch that runs; ISA 3.12 lists no other use";
 const SRC_EXCP: &str = "RDNA2 ISA 3.12.1 Table 6 (EXCP_EN initialised from the stage's RSRC2 excp_en) and 3.5 Table 4 (EXCP_EN: 'Enabled means if the exception occurs and TRAP_EN==1, a trap is taken'), 3.10 (STATUS.TRAP_EN: 'When one [a trap handler] is not present, traps are not taken ... If trap_en == 0, all traps and exceptions are ignored, and s_trap is converted by hardware to NOP'); COMPUTE_PGM_RSRC2.TRAP_PRESENT (bit 6, rdna translate RSRC2_TRAP_PRESENT; Mesa radv_postprocess_config sets it when a trap handler shader exists) is the trap handler's presence, so with it clear no value of EXCP_EN is observable; with it set a nonzero EXCP_EN can take a trap, which nothing here models, and stays refused";
 const SRC_MODE: &str = "RDNA2 ISA 3.5 Table 4 (MODE register: FP_ROUND, FP_DENORM, DX10_CLAMP, IEEE, FP16_OVFL) and 3.12.1 Table 6 (round and denorm modes, dx10_clamp initialised from the stage RSRC1); Mesa gfx103.json for the fields' bits; the translation is made from the program's own header RSRC1 (translate/floatmode.rs, Spec::float_mode), so the dispatch's fields must equal the program's (Program rule)";
 const SRC_TUNNEL: &str = "COMPUTE_DISPATCH_TUNNEL (SH 0x27D, byte 0xB9F4: OFF_DELAY bits 9:0, IMMEDIATE bit 10; Mesa gfx103.json and Linux gc_10_3_0_sh_mask.h give the bits) is command state (Mesa ac_shadowed_regs.c Gfx10CsShShadowRange holds 0xB9F4) that tunnels a queue's dispatch waves ahead of the other queues, a scheduling control for the order the card runs waves of different queues in. The engine orders work across queues only by the game's own sync packets (a release, a wait, an event), and Vulkan gives no other cross-queue order; the PC way to say how urgent a queue is is the queue priority given at queue creation (VkDeviceQueueCreateInfo.pQueuePriorities), never a value per dispatch. So no value of either field reaches what a dispatch computes or writes, and the console's own default (0x4FF: OFF_DELAY 0xFF, IMMEDIATE 1, hle/libs/agc_defaults.rs, register type 0xBE7DCD73) is in force on every queue the game never wrote it on";
@@ -962,8 +962,46 @@ pub fn shader_en_clear_noop(initiator: u32) -> bool {
     !dispatch_seal::execute_shader(&mut Evaluation::off(), initiator)
 }
 
+/// A dispatch whose COMPUTE_NUM_THREAD_X/Y/Z hold a NUM_THREAD_PARTIAL ([31:16]) that makes no partial group is the whole-group dispatch,
+/// and is handed on as that: the partial halves cleared on those axes and PARTIAL_TG_EN dropped where every axis is whole. Sources: Mesa
+/// gfx103.json (COMPUTE_NUM_THREAD_X: NUM_THREAD_FULL [15:0], NUM_THREAD_PARTIAL [31:16]; COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN [1]) and
+/// RADV `radv_get_dispatch_params` and `radv_emit_dispatch_packets` (mesa-radv_cmd_buffer.c lines 15724-15848): NUM_THREAD_PARTIAL starts at 0
+/// (`memset`, a launch that is not `unaligned`); an `unaligned` launch writes, per axis, the thread count of the last group, which is the block
+/// size when the dimension is a multiple of it ("If aligned, these should be an entire block size, not 0"), and sets PARTIAL_TG_EN only
+/// "if (num_thread_partial[0] != cs_block_size[0] || ...)", so a last group of the full block size runs with the bit clear. So:
+/// * PARTIAL_TG_EN clear: an axis whose partial count is 0 or its own full count is a whole-group axis (both are what RADV writes with the
+///   bit clear); any other value on a clear bit has no source and stays as it was (refused `partial_group`).
+/// * PARTIAL_TG_EN set: the last group of an axis has `count` threads, so when every axis' count equals its full count no group is partial: the
+///   launch is the whole-group one with the bit dropped. A count of 0 on one axis (RADV writes 1..block), all counts 0 (`partial_tg_en_without_counts`)
+///   and a count between 1 and the full count (a real partial group: the PS5's last group on that axis has `count` threads; the PC way, invocations
+///   past the count starting with EXEC 0, needs the count and the last group's id per dispatch in every compute module, which no stored form has) stay as they were.
+/// * USE_THREAD_DIMENSIONS set: the dimensions are in threads, no source says what a nonzero NUM_THREAD_PARTIAL means with it, unchanged.
+/// Cost per dispatch: three register reads, two ors and one compare; a copy of the register file only for a dispatch that carries a partial count.
+pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) -> Option<(Result<DispatchPacket, &'static str>, Regs)> {
+    let d = packet.as_ref().ok()?;
+    let words = [0, 1, 2].map(|k| regs.get(Space::Sh, REG_NUM_THREAD_X + k));
+    if (words[0] | words[1] | words[2]) >> 16 == 0 || d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0 {
+        return None;
+    }
+    let whole = |w: u32| w >> 16 == w & 0xFFFF;
+    let en = d.initiator & INITIATOR_PARTIAL_TG_EN != 0;
+    let axes: [bool; 3] = words.map(|w| if en { whole(w) } else { w >> 16 == 0 || whole(w) });
+    if en && !axes.iter().all(|&a| a) || !en && !axes.iter().any(|&a| a) {
+        return None;
+    }
+    let mut canonical = regs.clone();
+    for (k, &whole_axis) in axes.iter().enumerate() {
+        if whole_axis {
+            // Written in the file itself: the register keeps its proof bit (a clone, so the reader's own file is untouched).
+            canonical.sh[(REG_NUM_THREAD_X as usize) + k] = words[k] & 0xFFFF;
+        }
+    }
+    let initiator = if en { d.initiator & !INITIATOR_PARTIAL_TG_EN } else { d.initiator };
+    Some((Ok(DispatchPacket { initiator, ..*d }), canonical))
+}
+
 /// PARTIAL_TG_EN is set and the COMPUTE_NUM_THREAD_PARTIAL fields (the high halves of COMPUTE_NUM_THREAD_X/Y/Z) are all zero. The dispatch path
-/// refuses a nonzero partial field (`PARTIAL_GROUP`) before this is asked.
+/// refuses a nonzero partial field (`PARTIAL_GROUP`) before this is asked (`whole_launch` has already taken the counts that make no partial group).
 pub fn partial_tg_en_without_counts(initiator: u32, regs: &Regs) -> bool {
     !dispatch_seal::check_partial_enable(&mut Evaluation::off(), initiator, regs)
 }

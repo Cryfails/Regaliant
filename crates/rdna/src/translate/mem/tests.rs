@@ -118,8 +118,8 @@ fn workgroup_arrays(spirv: &[u32]) -> Vec<u32> {
 const S_ENDPGM: u32 = 0xBF81_0000;
 
 /// sh-0233, COMPUTE_PGM_RSRC2.LDS_SIZE (bits 23:15): units of 128 dwords (PAL `Gfx9LdsDwGranularity`); 0 declares no workgroup
-/// memory, 1 to 96 declare units * 128 dwords and say nothing, 97 to 511 are the named refusal `lds_size_over_limit` (the module keeps
-/// the clamp to 12288 dwords). A field of 0 changes nothing: no workgroup memory, no warning.
+/// memory, 1 to 128 declare units * 128 dwords (up to 16384 dwords, 64 kB: RDNA 2 ISA 2.3.1 "up to 64kB") and say nothing, 129 to 511 are the named
+/// refusal `lds_size_over_limit` (the module keeps the clamp to 16384 dwords). A field of 0 changes nothing: no workgroup memory, no warning.
 #[test]
 fn lds_size_units_and_the_over_limit_refusal() {
     let run = |units: u32| {
@@ -130,14 +130,14 @@ fn lds_size_units_and_the_over_limit_refusal() {
     };
     let (a, w) = run(0);
     assert!(a.is_empty() && w.is_empty(), "{a:?} {w:?}");
-    for units in [1u32, 2, 17, 95, 96] {
+    for units in [1u32, 2, 17, 95, 96, 97, 100, 127, 128] {
         let (a, w) = run(units);
         assert_eq!(a, vec![units * 128], "units {units}");
         assert!(w.is_empty(), "units {units}: {w:?}");
     }
-    for units in [97u32, 128, 129, 511] {
+    for units in [129u32, 130, 255, 511] {
         let (a, w) = run(units);
-        assert_eq!(a, vec![12288], "units {units}");
+        assert_eq!(a, vec![16384], "units {units}");
         assert!(w.iter().any(|x| x.contains("lds_size_over_limit")), "units {units}: {w:?}");
     }
 }

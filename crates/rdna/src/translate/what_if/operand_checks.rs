@@ -99,7 +99,9 @@ mod tests {
             (1, true),
             (95, true),
             (96, true),
-            (97, false),
+            (97, true),
+            (128, true),
+            (129, false),
             (511, false),
         ] {
             spec.cs_rsrc2 = field << 15;

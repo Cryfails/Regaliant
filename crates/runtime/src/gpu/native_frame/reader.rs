@@ -2833,9 +2833,15 @@ impl<D: ReplayDiagnostics> Reader<D> {
         } else {
             decide_dispatch_packet(&mut Evaluation::off(), indirect, predicated, n, p, self.bases_unknown, self.dispatch_indirect_base)
         };
+        // A NUM_THREAD_PARTIAL that makes no partial group is the whole-group dispatch (`compute::whole_launch`: the sources and the cases);
+        // the hook and the consumer both see that launch.
+        let (packet, regs) = match super::compute::whole_launch(&packet, &self.regs) {
+            Some((packet, canonical)) => (packet, std::borrow::Cow::Owned(canonical)),
+            None => (packet, std::borrow::Cow::Borrowed(&self.regs)),
+        };
         if D::ENABLED {
             if let Some(hook) = self.hook.as_mut() {
-                hook.replay_dispatch_packet(at, opcode, &self.regs, &packet);
+                hook.replay_dispatch_packet(at, opcode, &regs, &packet);
             }
         }
         // The compute registers the dispatch applies must have been written (`regvalid`): else the dispatch is refused by the register's name.
@@ -2848,7 +2854,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
         } else {
             consume_dispatch_packet(&mut Evaluation::off(), packet)
         };
-        cs.dispatch(&*self.host, &at, packet, super::compute::program_address(&self.regs), &self.regs, indirect)
+        cs.dispatch(&*self.host, &at, packet, super::compute::program_address(&self.regs), &regs, indirect)
     }
 
     /// Lane S: a draw or dispatch was decoded and not run (nothing runs yet): `complete_writes` stays below this submission.

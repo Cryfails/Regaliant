@@ -1005,6 +1005,112 @@ fn cs_program_use_rules_priv_fwd_scratch_shared() {
     assert_eq!(program_use_refusal(&regs(), &p), None);
 }
 
+/// Rows COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN and COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL (`whole_launch`): a partial count that
+/// makes no partial group is the whole-group dispatch; every other value is left to the consumer, which refuses it as before.
+#[test]
+fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
+    let launch = |packet: DispatchPacket, r: &Regs| {
+        let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+        let v = c.consumer.dispatch(&at(), &packet, PROG, r);
+        let rec = format!("{:?}", c.recorded.lock());
+        (v, rec)
+    };
+    let clean = launch(direct_packet([3, 2, 1], 0), &regs());
+    assert_eq!(clean.0, Verdict::Done);
+    let en = INITIATOR_PARTIAL_TG_EN;
+    // The saved frames' words (no partial count anywhere): untouched, no copy of the register file.
+    assert!(whole_launch(&Ok(direct_packet([3, 2, 1], 0)), &regs()).is_none());
+    assert!(whole_launch(&Ok(direct_packet([3, 2, 1], en)), &regs()).is_none(), "PARTIAL_TG_EN with no count is the consumer's `partial_tg_en_without_counts`");
+    assert!(whole_launch(&Err(refusal::PACKET_SHORT), &regs()).is_none());
+    // PARTIAL_TG_EN clear: per axis a count of 0 or the axis' own full count is whole; any other count has no source and stays refused.
+    for axis in 0..3usize {
+        let full = LOCAL[axis];
+        for count in [0u32, full, 1, full + 1, 0x7FFF, 0xFFFF] {
+            let mut r = regs();
+            r.set(Space::Sh, REG_NUM_THREAD_X + axis as u32, full | (count << 16));
+            let packet = direct_packet([3, 2, 1], 0);
+            let got = whole_launch(&Ok(packet), &r);
+            let whole = count == 0 || count == full;
+            if count == 0 || !whole {
+                assert!(got.is_none(), "axis {axis} count {count:#x}");
+            }
+            if !whole {
+                assert_eq!(launch(packet, &r).0, Verdict::Skip(refusal::PARTIAL_GROUP), "axis {axis} count {count:#x}: the consumer is unchanged");
+            } else if count != 0 {
+                let (p, canonical) = got.unwrap_or_else(|| panic!("axis {axis} count {count:#x}"));
+                assert_eq!(p.unwrap(), packet, "no initiator bit moves with the bit clear");
+                assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full);
+                assert_eq!(r.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full | (count << 16), "the reader's own registers are not touched");
+                assert_eq!(launch(p.unwrap(), &canonical), clean, "axis {axis} count {count:#x}: the clean dispatch's launch");
+            }
+        }
+    }
+    // PARTIAL_TG_EN set: whole only when every axis' count is its full count; the bit is dropped from the launch.
+    let mut all = regs();
+    for k in 0..3 {
+        all.set(Space::Sh, REG_NUM_THREAD_X + k, LOCAL[k as usize] | (LOCAL[k as usize] << 16));
+    }
+    let (p, canonical) = whole_launch(&Ok(direct_packet([3, 2, 1], en)), &all).expect("every axis full");
+    assert_eq!(p.unwrap(), direct_packet([3, 2, 1], 0));
+    for k in 0..3 {
+        assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + k), LOCAL[k as usize]);
+    }
+    assert_eq!(launch(p.unwrap(), &canonical), clean);
+    // A raw dispatch with the bit set and the counts is the consumer's `partial_group`, as before.
+    assert_eq!(launch(direct_packet([3, 2, 1], en), &all).0, Verdict::Skip(refusal::PARTIAL_GROUP));
+    for axis in 0..3u32 {
+        // One axis short of its full count (a real partial group), one axis with count 0 (RADV writes 1..block): not whole.
+        for count in [0u32, 1, LOCAL[axis as usize] + 1] {
+            if count == LOCAL[axis as usize] {
+                continue;
+            }
+            let mut r = all.clone();
+            r.set(Space::Sh, REG_NUM_THREAD_X + axis, LOCAL[axis as usize] | (count << 16));
+            assert!(whole_launch(&Ok(direct_packet([3, 2, 1], en)), &r).is_none(), "axis {axis} count {count}");
+        }
+    }
+    // With USE_THREAD_DIMENSIONS the dimensions are threads and no source gives a count's meaning: unchanged.
+    assert!(whole_launch(&Ok(direct_packet([3, 2, 1], INITIATOR_USE_THREAD_DIMENSIONS)), &all).is_none());
+    assert!(whole_launch(&Ok(direct_packet([3, 2, 1], en | INITIATOR_USE_THREAD_DIMENSIONS)), &all).is_none());
+}
+
+/// Rows sh-0231 EXCP_EN, sh-0232 EXCP_EN_MSB: the header compare ignores the exception enables only where no trap handler is present
+/// (RDNA2 ISA 3.10; `rsrc2_matches_header`), and every other bit, and both words with a trap handler, are compared whole.
+#[test]
+fn cs_rsrc2_header_compare_ignores_exception_enables_only_without_a_trap_handler() {
+    let trap = rdna::translate::RSRC2_TRAP_PRESENT;
+    for excp in [0u32, 1 << 24, 0x7F << 24, 3 << 13, (0x7F << 24) | (3 << 13), RSRC2_EXCP_BITS] {
+        // The saved frames' header (no trap handler): any exception enables in force.
+        assert!(rsrc2_matches_header(RSRC2 | excp, RSRC2), "{excp:#x}");
+        assert!(rsrc2_matches_header(RSRC2, RSRC2 | excp), "{excp:#x}");
+        // Another field still differs (user SGPRs, LDS size), and so does the trap bit alone.
+        assert!(!rsrc2_matches_header((RSRC2 ^ 2) | excp, RSRC2), "{excp:#x}");
+        assert!(!rsrc2_matches_header(RSRC2 | (1 << 15) | excp, RSRC2), "{excp:#x}");
+        assert!(!rsrc2_matches_header(RSRC2 | trap | excp, RSRC2), "{excp:#x}");
+        // A header with a trap handler: the whole word.
+        assert_eq!(rsrc2_matches_header(RSRC2 | trap | excp, RSRC2 | trap), excp == 0, "{excp:#x}");
+        // The consumer: the program runs under the different exception enables, and under a trap handler's differing ones it does not.
+        let mut r = regs();
+        r.set(Space::Sh, REG_RSRC2, RSRC2 | excp);
+        let mut c = consumer(Some(program(vec![])), Box::new(Resolves), 0);
+        assert_eq!(c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r), Verdict::Done, "{excp:#x}");
+        let mut r = regs();
+        r.set(Space::Sh, REG_RSRC2, RSRC2 | trap | excp);
+        let mut p = program(vec![]);
+        p.rsrc2 = RSRC2 | trap;
+        let mut c = consumer(Some(p), Box::new(Resolves), 0);
+        let got = c.consumer.dispatch(&at(), &direct_packet([1, 1, 1], 0), PROG, &r);
+        if excp == 0 {
+            assert_eq!(got, Verdict::Done);
+        } else {
+            assert_eq!(got, Verdict::Skip(refusal::REGS_DIFFER_HEADER), "{excp:#x}");
+        }
+    }
+    // Every bit of the mask is an exception enable: nothing the translation reads (user SGPRs 5:1, group ids 9:7, TG size 10, TIDIG 12:11,
+    // LDS 23:15, trap 6) is inside it.
+    assert_eq!(RSRC2_EXCP_BITS & ((0x1F << 1) | (7 << 7) | (1 << 10) | (3 << 11) | (0x1FF << 15) | rdna::translate::RSRC2_TRAP_PRESENT | 1), 0);
+}
+
 /// Rows sh-0230 WGP_MODE, sh-0225 MEM_ORDERED: both values pass with the same recorded launch.
 #[test]
 fn cs_wgp_mode_and_mem_ordered_take_both_values_with_one_launch() {

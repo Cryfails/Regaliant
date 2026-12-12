@@ -1467,7 +1467,9 @@ pub enum Kind {
     /// * PA_CL_VTE_CNTL.PERFCOUNTER_REF: a performance counter reference;
     /// * the fields `pastate` reads itself (the covpa2v pass), each with its own rule and census name: PA_SU_VTX_CNTL.PIX_CENTER (the half pixel of the
     ///   viewport, `pastate::geometry`), PA_CL_CLIP_CNTL.DIS_CLIP_ERR_DETECT (error detection, no effect on the picture), VTE_VPORT_PROVOKE_DISABLE and
-    ///   DX_LINEAR_ATTR_CLIP_ENA (`pastate::clip_notes`);
+    ///   DX_LINEAR_ATTR_CLIP_ENA (`pastate::clip_notes`); and the fields of the second forms (the covpa2v2 pass, `pastate::pa_form`): PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA
+    ///   (the programmable near plane is the vertex form's `prog_near`, with its plane at PA_CL_PROG_NEAR_CLIP_Z) and PA_CL_VTE_CNTL.VTX_W0_FMT (the w format
+    ///   of the window-space position transform: the draw's own W0_FMT is read where the transform is made);
     /// * PA_SC_SHADER_CONTROL.LOAD_COLLISION_WAVEID and LOAD_INTRAWAVE_COLLISION deliver separate inputs. An admitted native POPS
     ///   wait checks the live wave producer enable at draw admission. The shader proof consumes no quad overlap data.
     Free,
@@ -1617,7 +1619,7 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Free, Need::Always, "ctx-0525", "PA_CL_CLIP_CNTL.DIS_CLIP_ERR_DETECT", 0x28810, 1, 0x0, 20, 1),
     f!(Kind::Gated, Need::Always, "ctx-0526", "PA_CL_CLIP_CNTL.VTX_KILL_OR", 0x28810, 1, 0x0, 21, 1),
     f!(Kind::Free, Need::Always, "ctx-0529", "PA_CL_CLIP_CNTL.VTE_VPORT_PROVOKE_DISABLE", 0x28810, 1, 0x0, 25, 1),
-    f!(Kind::Is(0), Need::Always, "ctx-0532", "PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA", 0x28810, 1, 0x0, 28, 1),
+    f!(Kind::Free, Need::Always, "ctx-0532", "PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA", 0x28810, 1, 0x0, 28, 1),
     // PA_SU_SC_MODE_CNTL
     f!(Kind::Is(0), Need::Always, "ctx-0541", "PA_SU_SC_MODE_CNTL.POLY_OFFSET_PARA_ENABLE", 0x28814, 1, 0x0, 13, 1),
     f!(Kind::Is(0), Need::Always, "ctx-0545", "PA_SU_SC_MODE_CNTL.MULTI_PRIM_IB_ENA", 0x28814, 1, 0x0, 21, 1),
@@ -1625,7 +1627,7 @@ pub static FIELDS: &[Field] = &[
     f!(Kind::Is(0), Need::Always, "ctx-0547", "PA_SU_SC_MODE_CNTL.NEW_QUAD_DECOMPOSITION", 0x28814, 1, 0x0, 23, 1),
     f!(Kind::Free, Need::Always, "ctx-0548", "PA_SU_SC_MODE_CNTL.KEEP_TOGETHER_ENABLE", 0x28814, 1, 0x0, 24, 1),
     // PA_CL_VTE_CNTL
-    f!(Kind::Is(1), Need::Always, "ctx-0557", "PA_CL_VTE_CNTL.VTX_W0_FMT", 0x28818, 1, 0x0, 10, 1),
+    f!(Kind::Free, Need::Always, "ctx-0557", "PA_CL_VTE_CNTL.VTX_W0_FMT", 0x28818, 1, 0x0, 10, 1),
     f!(Kind::Free, Need::Always, "ctx-0558", "PA_CL_VTE_CNTL.PERFCOUNTER_REF", 0x28818, 1, 0x0, 11, 1),
     // PA_CL_VS_OUT_CNTL
     f!(Kind::Gated, Need::Always, "ctx-0576", "PA_CL_VS_OUT_CNTL.USE_VTX_EDGE_FLAG", 0x2881C, 1, 0x0, 17, 1),
@@ -2835,7 +2837,8 @@ mod tests {
         }
         let mut r = raster_baseline();
         set(&mut r, 0x28810, (1 << 19) | (1 << 28));
-        assert_eq!(raster_registers(&r, false, false), Err("raster_state:PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA"));
+        // ZCLIP_PROG_NEAR_ENA is `pastate`'s (the vertex form's programmable near plane): the register table no longer refuses it.
+        assert_eq!(raster_registers(&r, false, false), Ok(()));
         // The kill flag word through its vertex stage output; the shading rate output is kept under PASSTHRU, and any other combiner mode is the table's.
         assert_eq!(ok(0, 0, 1 << 20, 0, 0xFFFF, false), Err(refusal::VS_OUT_KILL));
         assert_eq!(ok(0, 0, 1 << 28, 0, 0xFFFF, false), Ok(()));

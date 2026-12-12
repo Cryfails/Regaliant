@@ -382,7 +382,7 @@ pub struct StageIo {
     pub mrt_classes: [u8; 8],
     pub mrt_at: [u32; 8],
     pub mrt_count: u32,
-    /// A pixel stage: what a second form of it is made from (`forms`).
+    /// What a second form of the stage is made from (`forms`): a pixel stage's colour and interpolation forms, a vertex stage's rasterizer-state forms.
     pub form: Option<super::forms::FormSource>,
     /// What the stage's formatted buffers are to the card's own units (`rdna::translate::fmtplan`): its vertex input attributes
     /// and texel buffer accesses.
@@ -2052,6 +2052,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         ds::polygon_mode(mode, false)
     }?;
     let lines = matches!(topology, vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP) || polygon == vk::PolygonMode::LINE;
+    // PA_SU_SC_MODE_CNTL.PERSP_CORR_DIS (bit 20) is the pixel form's linear interpolation (`pastate::persp_off`, `forms`) where a perspective barycentric input is
+    // enabled, and does nothing a program can read where none is: the sealed assembly check sees the word without it.
+    let assembly_mode = super::pastate::mode_for_form(mode, rdna::translate::PaForm { persp_off: true, ..Default::default() });
     let point_size = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.point_size", 0, None))
     {
@@ -2062,9 +2065,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.assembly", 0, None))
     {
-        ds::admit_assembly(&mut evaluation, mode, 0, ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
+        ds::admit_assembly(&mut evaluation, assembly_mode, 0, ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
     } else {
-        ds::assembly(mode, 0, ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
+        ds::assembly(assembly_mode, 0, ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
     }?;
     // The clip rectangles, the line stipple and the conservative mode (`pastate`): each its Vulkan state or a named refusal; the clip rectangles' scissor
     // intersection applies to every scissor of the draw (below). Cost: three compares for a draw that uses none of them.
@@ -2133,18 +2136,23 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     // The clip word with CLIP_DISABLE as what it does (`pastate::clip_normal`) and the clamp range ordered, NaN bounds replaced by the attachment's own
     // limits and cut to a fixed-point format's [0, 1] (`pastate::clamp_words`); the sealed predicates see the state left after those rules.
     let clip_n = super::pastate::clip_normal(ctx(regs, 0x28810), polygon == vk::PolygonMode::FILL);
+    // The second forms the draw's rasterizer state needs (`pastate::pa_form`, covpa2v2): user clip planes, the programmable near plane and the position transform are the
+    // vertex stage's form, the linear interpolation the pixel stage's. The sealed predicates see the clip word left after the form took its part (`clip_for_form`).
+    let mut form = super::pastate::pa_form(regs, clip_n, &geometry, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, || crate::gpu::vk::try_ctx().map_or_else(Default::default, |c| c.vs_out.clone()))?;
+    form.persp_off = super::pastate::persp_off(regs);
+    let clip_f = super::pastate::clip_for_form(clip_n, form);
     let [zmin, zmax] = super::pastate::clamp_words(ctx(regs, 0x282D0), ctx(regs, 0x282D4), fixed_point);
     let (mut depth_clamp, depth_clip, discard) =
         if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.clip_volume", 0, None))
         {
-            ds::admit_clip_volume(&mut evaluation, clip_n, ctx(regs, 0x2800C), zmin, zmax, [viewport[4], viewport[5]])
+            ds::admit_clip_volume(&mut evaluation, clip_f, ctx(regs, 0x2800C), zmin, zmax, [viewport[4], viewport[5]])
         } else {
-            ds::clip_volume(clip_n, ctx(regs, 0x2800C), zmin, zmax, [viewport[4], viewport[5]])
+            ds::clip_volume(clip_f, ctx(regs, 0x2800C), zmin, zmax, [viewport[4], viewport[5]])
         }?;
     // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); a viewport depth range outside
     // [0, 1] on a fixed-point depth attachment is clamped to the range cut to [0, 1] (`pastate::fixed_point_range`).
-    let mut clamp_range = ds::clamp_range(clip_n, zmin, zmax, [viewport[4], viewport[5]]);
+    let mut clamp_range = ds::clamp_range(clip_f, zmin, zmax, [viewport[4], viewport[5]]);
     if let Some(range) = super::pastate::fixed_point_range(ctx(regs, 0x2800C), zmin, zmax, [viewport[4], viewport[5]], fixed_point)? {
         depth_clamp = true;
         clamp_range = Some(range);
@@ -2174,6 +2182,10 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                 continue;
             }
             let g = super::pastate::geometry(regs, n, area, || super::pastate::plain_triangles(regs));
+            // The vertex form's position transform is one transform for the draw: a viewport the stage can pick that is not viewport 0's is a named stop.
+            if g.xform != geometry.xform {
+                return Err(super::pastate::form_refusal::TRANSFORM_BY_VIEWPORT_INDEX);
+            }
             let v = state_viewport::<SEAL>(g.vte, g.words, true, negative_one, n as usize, shadow.as_deref_mut())?;
             // A viewport no sample can lie in (`pastate::geometry`): a primitive the vertex stage sends to it draws nothing, an empty scissor.
             if g.discard.is_some() {
@@ -2184,7 +2196,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
             if fixed_point && super::pastate::depth_outside_unit([v[4], v[5]]) && !depth_clamp && clamp_range.is_none() {
                 return Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
             }
-            let clip = clip_n;
+            let clip = clip_f;
             let [zmin, zmax] = super::pastate::clamp_words(ctx(regs, 0x282D0 + 8 * n), ctx(regs, 0x282D4 + 8 * n), fixed_point);
             let fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
                 visit.exact_guard_evaluation("draw.state.viewport_clamp", 0, Some(VIEWPORT_CLASSES[n as usize]))
@@ -2264,6 +2276,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
     state.extra = extra;
     state.pa = pa.emit;
+    state.pa.form = form;
     if pa.scissor.is_some() {
         state.scissor = super::pastate::clip_scissor(state.scissor, pa.scissor);
         for (_, rect) in &mut state.extra {
@@ -2275,9 +2288,14 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     }
     // The guard band below the viewport (`pastate::guard_band`) as a scissor of the band, for every viewport.
     if band != super::pastate::Band::default() {
+        // With the position transform the Vulkan viewport is the render area: the band is the console's viewport's (`Xform::words`).
+        let console = geometry.xform.map(|x| {
+            let [xs, xo, ys, yo, ..] = x.words.map(f32::from_bits);
+            super::pastate::shifted([xo - xs, yo - ys, 2.0 * xs, 2.0 * ys, 0.0, 0.0].map(f32::to_bits), geometry.shift)
+        });
         let at = |rect: vk::Rect2D, v: &Viewport| {
             let (x0, y0, x1, y1) = super::pastate::band_scissor(
-                (rect.offset.x, rect.offset.y, rect.offset.x + rect.extent.width as i32, rect.offset.y + rect.extent.height as i32), v.0, band);
+                (rect.offset.x, rect.offset.y, rect.offset.x + rect.extent.width as i32, rect.offset.y + rect.extent.height as i32), console.unwrap_or(v.0), band);
             vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }
         };
         state.scissor = at(state.scissor, &state.viewport);
@@ -7576,6 +7594,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     notes.push(name);
                 }
                 super::pastate::clip_notes(targets::ctx(regs, 0x28810), targets::ctx(regs, super::pastate::SPI_PS_INPUT_ENA), targets::ctx(regs, 0x2881C), &mut notes);
+                // What the second forms of the rasterizer state serve, and the bits they leave inert or best-evidence (`pastate::form_notes`, covpa2v2).
+                if let Some(a) = tgt.area() {
+                    super::pastate::form_notes(regs, a, &mut notes);
+                }
                 // A viewport slot never programmed, which a primitive's index can still name: the draw gives it an empty scissor (`state_of_faces`).
                 if (1..viewports).any(|n| super::drawstate::viewport_unprogrammed(super::drawstate::viewport_words(regs, n))) {
                     notes.push(super::drawstate::refusal::VS_OUT_VIEWPORT_SLOT);
@@ -7618,19 +7640,50 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     fn second_form<const OBSERVE: bool>(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey,
         tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
-        let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
-        let need = form_need(p, tgt, state, sel)?;
-        #[cfg(feature = "form-probe")]
-        let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
-        let Some((classes, dual)) = need else { return Ok(None) };
+        // The pixel stage's colour and dual-source forms (`form_need`), as before covpa2v2; the rasterizer-state forms of the draw (`state.pa.form`) ride on the same key.
+        let pa = state.pa.form;
+        let need = match pair.pixel.as_ref() {
+            Some(p) => {
+                let need = form_need(p, tgt, state, sel)?;
+                #[cfg(feature = "form-probe")]
+                let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
+                need
+            }
+            None => None,
+        };
+        let pa = rdna::translate::PaForm { persp_off: pa.persp_off && pair.pixel.is_some(), ..pa };
+        if need.is_none() && pa == rdna::translate::PaForm::default() {
+            return Ok(None);
+        }
+        let (classes, dual) = need.unwrap_or((0, false));
         if dual {
             self.dev.dual_source_ok()?;
         }
-        let Some(src) = p.form.as_ref() else {
-            return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else { refusal::MRT_CLASS_MISMATCH });
+        // The stage each part is made from: the pixel stage for the colour forms and the linear interpolation, the vertex stage for the rest. A stage that cannot be
+        // given a form (no source: a store without forms) refuses by the name the draw had before forms existed.
+        let pixel_part = need.is_some() || pa.persp_off;
+        let vertex = if pa.vertex_part() {
+            match pair.vertex.form.as_ref().filter(|_| pair.vertex.clip_info.is_some()) {
+                Some(v) => Some(v),
+                None => return Err(super::pastate::unserved(pa)),
+            }
+        } else {
+            None
         };
-        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual };
-        match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
+        let src = if pixel_part {
+            match pair.pixel.as_ref().and_then(|p| p.form.as_ref()) {
+                Some(src) => src,
+                None if need.is_none() => return Err(super::drawstate::refusal::PERSP_CORR_OFF),
+                None => return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else { refusal::MRT_CLASS_MISMATCH }),
+            }
+        } else {
+            vertex.ok_or(refusal::MRT_CLASS_MISMATCH)?
+        };
+        let key = FormKey {
+            vertex: key.vertex, pixel: pair.pixel.as_ref().map_or(0, |p| p.code_hash), instance_slot: key.instance_slot, shared: key.key,
+            rt: key.rt.and_then(Result::ok), classes, dual, pa,
+        };
+        match cx.shaders.second_form(&FormRequest { key, src, base: program, vertex, stored: None }) {
             forms::Form::Ready(f) => Ok(Some(f)),
             stopped @ (forms::Form::Pending | forms::Form::Refused(_)) => {
                 let name = match stopped {
@@ -8288,7 +8341,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
                 // Bits 0..1 the clip planes, bits 16..31 the point size (`Spec::clip_planes`); a split draw's faces have one size between them.
                 let point = std::iter::once(&state).chain(back.as_ref()).map(|s| s.point_size).find(|&p| p != POINT_SIZE_ONE).unwrap_or(POINT_SIZE_ONE);
-                data[at] = super::drawstate::clip_plane_bits(super::pastate::clip_normal(targets::ctx(regs, 0x28810), true)) | u32::from(point) << 16;
+                let clip_n = super::pastate::clip_normal(targets::ctx(regs, 0x28810), true);
+                let form = state.pa.form;
+                // A draw served by the near plane or the position transform of the vertex form takes its Z planes from the raw position (`pastate::form_plane_bits`); the
+                // vertex form block follows the clip control dword and the LOD feedback address (`rdna::translate::vertex_form_info_offset`).
+                data[at] = if si == 0 && (form.prog_near || form.xform) { super::pastate::form_plane_bits(clip_n) } else { super::drawstate::clip_plane_bits(clip_n) } | u32::from(point) << 16;
+                if si == 0 && form.vertex_part() {
+                    let area = tgt.area().ok_or(targets::refusal::TARGET_SIZE)?;
+                    let g = super::pastate::geometry(regs, 0, area, || super::pastate::plain_triangles(regs));
+                    let block = super::pastate::vertex_block(regs, form, clip_n, area, &g, super::drawstate::clip_negative_one(targets::ctx(regs, 0x28810)));
+                    let from = at + 3;
+                    if data.len() < from + block.len() {
+                        data.resize(from + block.len(), 0);
+                    }
+                    data[from..from + block.len()].copy_from_slice(&block);
+                }
             }
             // The presence word of a pixel stage (`StagePair::presence`): in the same place, after the same blocks.
             if let Some(at) = io.presence_at {

@@ -184,7 +184,15 @@ impl Device {
         unsafe { self.create_stage(interface, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::empty(), vk::ShaderCodeTypeEXT::SPIRV, bytes, required_subgroup_size) }
     }
 
-    /// Destroys a shader object `create_fragment_form` made (at teardown of the service that holds it).
+    /// A vertex shader object from SPIR-V `words`, created against `interface` like the stored program's own vertex object, with the same next stage (`next_stage`: the
+    /// fragment stage when the program has one): a second form of its vertex stage (`native_frame::forms`, `covpa2v2`). Unlinked, so it binds beside the stored pixel object.
+    /// Like `create_fragment_form`, safe to call from the form worker while the frame thread records.
+    pub(crate) unsafe fn create_vertex_form(&self, interface: &Interface<'_>, words: &[u32], next_stage: vk::ShaderStageFlags, required_subgroup_size: Option<u32>) -> Result<vk::ShaderEXT, vk::Result> {
+        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) };
+        unsafe { self.create_stage(interface, vk::ShaderStageFlags::VERTEX, next_stage, vk::ShaderCodeTypeEXT::SPIRV, bytes, required_subgroup_size) }
+    }
+
+    /// Destroys a shader object `create_fragment_form` or `create_vertex_form` made (at teardown of the service that holds it).
     pub(crate) unsafe fn destroy_form(&self, shader: vk::ShaderEXT) {
         unsafe { self.shaders.destroy_shader(shader, None) };
     }

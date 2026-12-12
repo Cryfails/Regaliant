@@ -146,6 +146,8 @@ pub struct PaEmit {
     pub discard: Option<DiscardRects>,
     pub stipple: Option<LineStipple>,
     pub conservative: Conservative,
+    /// The second forms of the program the draw is served by (`covpa2v2`, `forms`): not a Vulkan state, the shader forms the draw's rasterizer state is made of.
+    pub form: rdna::translate::PaForm,
 }
 
 /// Full graphics state for the enabled device features. Empty vertex input
@@ -1297,7 +1299,7 @@ mod pa_tests {
         use ShaderState as S;
         let full = caps(true, true, 4, true, true);
         let off = plain();
-        let on = State { pa: PaEmit { stipple: Some(stipple()), discard: Some(discard(2, true)), conservative: Conservative::Over }, ..plain() };
+        let on = State { pa: PaEmit { stipple: Some(stipple()), discard: Some(discard(2, true)), conservative: Conservative::Over, form: Default::default() }, ..plain() };
         let has = |v: &[ShaderState], f: fn(&ShaderState) -> bool| v.iter().any(f);
         let first = found(&off, None, full);
         assert!(has(&first, |c| matches!(c, S::LineStippleEnable(0))));

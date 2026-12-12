@@ -3713,7 +3713,12 @@ fn covpa2v_the_second_pass_reaches_the_draws_state() {
     let mut zero_lines = base.clone();
     set(&mut zero_lines, 0x2843C, 0f32.to_bits());
     zero_lines.set(Space::Uc, 0x242, 2);
-    assert_eq!(state(&zero_lines, 1).err(), Some(ds::refusal::VIEWPORT_SCALE));
+    // covpa2v2: the zero scale of a line list is the vertex form's position transform on the render area (no longer `viewport_scale_unusable`); the rig's own line width
+    // (zero) is the draw's other, unrelated refusal.
+    match state(&zero_lines, 1) {
+        Ok(s) => assert!(s.pa.form.xform),
+        Err(name) => assert_ne!(name, ds::refusal::VIEWPORT_SCALE),
+    }
     // The guard band below one: the scissor of the band around the viewport's centre (1920, 1080), half width 0.5 * 1920 = 960.
     let mut band = base.clone();
     set(&mut band, 0x28BF0, 0.5f32.to_bits());

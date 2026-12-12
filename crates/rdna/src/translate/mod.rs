@@ -1032,6 +1032,64 @@ pub struct Spec {
     /// no layout is known and such an export is the named refusal `export_pos_channels_undefined`. A program that exports nothing after POS0
     /// has None (`posexport::spec_word`), so its translation is the same for every word. Part of the spec's words and hash only when set.
     pub vs_out: Option<u32>,
+    /// The rasterizer-state forms of a stage (`PaForm`): the user clip planes, the programmable near plane, the window-space position
+    /// transform and the linear interpolation of the second forms (`covpa2v2`). Default: none, the stored form. Part of the spec's words
+    /// and hash only when not the default, so the stored form's bytes, keys and golden are as they were.
+    pub pa_form: PaForm,
+}
+
+/// The rasterizer-state forms a second form of a stage has (`Spec::pa_form`; Vulkan fixes each of them in the shader: a `ClipDistance` or
+/// `CullDistance` output, a position rewrite, an interpolation decoration). The vertex stage's four fields read their per-draw values from the
+/// SGPR data's vertex form block ([`vertex_form_info_offset`]); the pixel stage's one is a decoration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PaForm {
+    /// Vertex: the user clip planes declared (bits 0..5, one output element each, in plane order); bit 7: they cull (`CullDistance`) instead of
+    /// clipping (`ClipDistance`).
+    pub ucp: u8,
+    /// Vertex: the programmable near plane (PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA): the near distance is `a * z + b * w` from the block.
+    pub prog_near: bool,
+    /// Vertex: the position is rewritten from the console's transform (window-space formats, a mirrored x, a scale the Vulkan viewport cannot hold).
+    pub xform: bool,
+    /// Vertex: with `xform`, the clip planes x = +-w and y = +-w of the console's own clip volume are four more clip distances (the position is
+    /// no longer the viewport's own clip space).
+    pub xy_clip: bool,
+    /// Pixel: every perspective barycentric input is the linear one and every interpolated input is `NoPerspective`.
+    pub persp_off: bool,
+}
+
+impl PaForm {
+    /// The planes the vertex form declares, and whether they cull.
+    pub fn ucp_planes(self) -> u32 {
+        u32::from(self.ucp & 0x3F).count_ones()
+    }
+
+    pub fn ucp_culls(self) -> bool {
+        self.ucp & 0x80 != 0
+    }
+
+    /// Whether the vertex stage's translation changes.
+    pub fn vertex_part(self) -> bool {
+        self.ucp & 0x3F != 0 || self.prog_near || self.xform || self.xy_clip
+    }
+
+    /// The `ClipDistance` elements the form adds after the stage's own: the user planes (unless they cull) and the four x, y planes.
+    pub fn clip_elements(self) -> u32 {
+        (if self.ucp_culls() { 0 } else { self.ucp_planes() }) + if self.xy_clip { 4 } else { 0 }
+    }
+
+    /// The `CullDistance` elements the form adds after the stage's own.
+    pub fn cull_elements(self) -> u32 {
+        if self.ucp_culls() { self.ucp_planes() } else { 0 }
+    }
+
+    /// The form as one word (the spec's words), and back.
+    pub fn bits(self) -> u32 {
+        u32::from(self.ucp) | u32::from(self.prog_near) << 8 | u32::from(self.xform) << 9 | u32::from(self.xy_clip) << 10 | u32::from(self.persp_off) << 11
+    }
+
+    pub fn from_bits(w: u32) -> Option<PaForm> {
+        (w >> 12 == 0 && w & 0x40 == 0).then(|| PaForm { ucp: w as u8, prog_near: w >> 8 & 1 != 0, xform: w >> 9 & 1 != 0, xy_clip: w >> 10 & 1 != 0, persp_off: w >> 11 & 1 != 0 })
+    }
 }
 
 /// The execution mode a pixel stage declares for its depth and stencil tests beyond `Spec::early_tests` (`Spec::tests_declare`).
@@ -1278,6 +1336,10 @@ impl std::hash::Hash for Spec {
         if let Some(w) = self.vs_out {
             0x5653_4F54u32.hash(state);
             w.hash(state);
+        }
+        if self.pa_form != PaForm::default() {
+            0x5041_464Du32.hash(state);
+            self.pa_form.hash(state);
         }
         if self.sample_mode != SampleMode::Single {
             0x5341_4D50u32.hash(state);
@@ -2320,6 +2382,26 @@ pub fn presence_info_offset(plan: &Plan, bindless: bool) -> u32 {
 /// The dwords of a pixel stage's SGPR data with its presence word.
 pub fn ps_data_dwords(plan: &Plan, bindless: bool) -> u32 {
     presence_info_offset(plan, bindless) + 1
+}
+
+/// The dwords of the vertex form block (`Spec::pa_form`'s vertex part): the per-draw values the second form reads.
+/// +0..23 the user clip planes' X, Y, Z, W (PA_CL_UCP_0..5, f32), +24 the control (bits 0..5 the planes that clip or cull now, bit 6 the
+/// x and y planes of the console's clip volume), +25 and +26 the near plane's z and w factors (f32), +27 PA_CL_VTE_CNTL, +28..33 the console's
+/// viewport 0 words (XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET, f32), +34..39 the Vulkan viewport the form converts to (1 / scale and
+/// offset of x, y, z, f32).
+pub const VERTEX_FORM_DWORDS: u32 = 40;
+pub const VF_PLANES: u32 = 0;
+pub const VF_CONTROL: u32 = 24;
+pub const VF_NEAR_A: u32 = 25;
+pub const VF_NEAR_B: u32 = 26;
+pub const VF_VTE: u32 = 27;
+pub const VF_VIEWPORT: u32 = 28;
+pub const VF_TARGET: u32 = 34;
+
+/// Dword offset of the vertex form block of a vertex stage translated with a `Spec::pa_form` that has a vertex part: after the clip control
+/// dword and the two dwords the LOD feedback address takes (`lod_feed_offset`), in the plain and the fixed layout alike.
+pub fn vertex_form_info_offset(plan: &Plan, bindless: bool) -> u32 {
+    clip_info_offset(plan, bindless) + 3
 }
 
 /// The dwords of a stage's SGPR data with its clip control (`Spec::clip_planes`) when it has one.
@@ -5238,9 +5320,12 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     }
     // SGPR data buffer (binding base + 0).
     let presence = spec.stage == Stage::Fragment && spec.ps_inputs.iter().any(|i| i.by_presence().is_some());
-    let sgpr_dwords = clip_data_dwords(plan, spec.bindless, spec.clip_planes) + u32::from(presence);
+    let stored_dwords = clip_data_dwords(plan, spec.bindless, spec.clip_planes) + u32::from(presence);
+    // A vertex stage with a vertex form block has the block after the clip control: the data is that much longer, and the stage keeps the
+    // kind of buffer (uniform or storage) its stored form has.
+    let sgpr_dwords = if spec.stage == Stage::Vertex && spec.pa_form.vertex_part() { stored_dwords.max(vertex_form_info_offset(plan, spec.bindless) + VERTEX_FORM_DWORDS) } else { stored_dwords };
     let window = !spec.bindless && spec.sgpr_ubo == 3 && spec.batched && spec.stage == Stage::Compute;
-    let ubo = window || (!spec.bindless && spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && sgpr_dwords <= SGPR_UBO_MAX_DWORDS);
+    let ubo = window || (!spec.bindless && spec.sgpr_ubo & 1 == 1 && !spec.batched && spec.sgpr_pc.is_none() && stored_dwords <= SGPR_UBO_MAX_DWORDS);
     if spec.bindless {
         // The fixed layout: no descriptor, the data is at the address the push constants hold (listed with no binding slot, as an
         // address-form buffer is).
@@ -7679,6 +7764,7 @@ impl Spec {
             pops_interlock,
             ps_words,
             vs_out,
+            pa_form,
         } = self;
         let flags = [
             *wave64,
@@ -7814,6 +7900,10 @@ impl Spec {
         }
         if let Some(v) = vs_out {
             w.push(format!("v{v:x}"));
+        }
+        // The rasterizer-state forms (`PaForm`): one token only for a form that is not the default, so the stored form's words are as they were.
+        if *pa_form != PaForm::default() {
+            w.push(format!("j{:x}", pa_form.bits()));
         }
         w.join(" ")
     }
@@ -8031,6 +8121,14 @@ impl Spec {
             vs_out = Some(u32::from_str_radix(w, 16).ok()?);
             rest = t.next();
         }
+        let mut pa_form = PaForm::default();
+        if let Some(w) = rest.and_then(|w| w.strip_prefix('j')) {
+            pa_form = PaForm::from_bits(u32::from_str_radix(w, 16).ok()?)?;
+            if pa_form == PaForm::default() {
+                return None;
+            }
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -8101,9 +8199,13 @@ impl Spec {
             pops_interlock: f(38),
             ps_words,
             vs_out,
+            pa_form,
         })
     }
 }
+
+#[cfg(test)]
+mod pa_form_tests;
 
 #[cfg(test)]
 mod pad_tests;
@@ -8751,6 +8853,7 @@ mod tests {
             pops_interlock: false,
             ps_words: PsWords::default(),
             vs_out: None,
+            pa_form: Default::default(),
         }
     }
 

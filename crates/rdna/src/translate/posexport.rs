@@ -373,7 +373,8 @@ const SEEN_VIEWPORT: u32 = 1 << 10;
 pub(super) fn clip_var<H: EmissionHook>(tr: &mut T<'_, H>) -> (Word, u32) {
     let planes = if tr.spec.clip_planes { 2 } else { 0 };
     let own = tr.spec.vs_out.map_or(0, |w| Layout::of(w).counts().0);
-    let len = planes + own;
+    // The vertex form's user planes and x, y planes follow the stage's own (`PaForm::clip_elements`).
+    let len = planes + own + tr.spec.pa_form.clip_elements();
     if let Some(v) = tr.clip_var {
         return (v, len);
     }
@@ -383,6 +384,23 @@ pub(super) fn clip_var<H: EmissionHook>(tr: &mut T<'_, H>) -> (Word, u32) {
     tr.b.capability(spirv::Capability::ClipDistance);
     let v = tr.output(arr, Some(BuiltIn::ClipDistance), None);
     tr.clip_var = Some(v);
+    (v, len)
+}
+
+/// The stage's `CullDistance` variable and its length: the stage's own cull distances in slot order, then the vertex form's user planes when
+/// they cull (`PaForm::cull_elements`). One variable per entry point.
+pub(super) fn cull_var<H: EmissionHook>(tr: &mut T<'_, H>) -> (Word, u32) {
+    let own = tr.spec.vs_out.map_or(0, |w| Layout::of(w).counts().1);
+    let len = own + tr.spec.pa_form.cull_elements();
+    if let Some(v) = tr.cull_var {
+        return (v, len);
+    }
+    let f = tr.t.f32;
+    let n = tr.u(len);
+    let arr = tr.b.type_array(f, n);
+    tr.b.capability(spirv::Capability::CullDistance);
+    let v = tr.output(arr, Some(BuiltIn::CullDistance), None);
+    tr.cull_var = Some(v);
     (v, len)
 }
 
@@ -519,18 +537,7 @@ pub(super) fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, w: u32, val
                 let (var, at) = match (clip, cull) {
                     (Some(i), _) => (clip_var(tr).0, i),
                     (None, Some(j)) => {
-                        let var = match tr.cull_var {
-                            Some(v) => v,
-                            None => {
-                                let n = tr.u(l.counts().1);
-                                let arr = tr.b.type_array(f, n);
-                                tr.b.capability(spirv::Capability::CullDistance);
-                                let v = tr.output(arr, Some(BuiltIn::CullDistance), None);
-                                tr.cull_var = Some(v);
-                                v
-                            }
-                        };
-                        (var, j)
+                        (cull_var(tr).0, j)
                     }
                     (None, None) => unreachable!("skipped above"),
                 };

@@ -516,7 +516,9 @@ fn covpa2v_degenerate_scales_draw_nothing_or_stay_named() {
             // The viewport is the render area: an ordinary viewport for every other rule.
             assert_eq!(got, Ok([0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0].map(f32::to_bits)), "word {word} = {value}");
         } else if value == 0.0 && (word == 0 || word == 2) {
-            assert_eq!(got, Err(ds::refusal::VIEWPORT_SCALE), "word {word} = {value} not plain");
+            // covpa2v2: a zero scale of a primitive with a length is the vertex form's transform (the window coordinate is the same at every vertex), on the render area.
+            assert!(g.xform.is_some(), "word {word} = {value} not plain: the transform");
+            assert_eq!(got, Ok([0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0].map(f32::to_bits)), "word {word} = {value} not plain");
         } else {
             assert_eq!(got, ds::viewport(0x3F, w.map(f32::to_bits), true, false), "word {word} = {value}: the viewport as before");
             assert!(got.is_ok());
@@ -721,4 +723,179 @@ fn covpa2v_clip_bits_are_free_and_counted() {
     assert!(notes(1 << 25, 0x2, 0).is_empty(), "no viewport index: every vertex uses viewport 0");
     assert_eq!(notes(1 << 25 | 1 << 24, 0x2, 1 << 19 | 1 << 21), [pastate::note::VTE_VIEWPORT_PER_VERTEX]);
     assert!(notes(1 << 24, 0x2, 1 << 19 | 1 << 21).is_empty(), "the bit clear: the default provoking vertex's index");
+}
+
+// ---------------------------------------------------------------------------------------------
+// covpa2v2: the second forms of the rasterizer state.
+// ---------------------------------------------------------------------------------------------
+
+fn rig_area() -> (u32, u32) {
+    (1920, 1080)
+}
+
+fn rig_regs(vte: u32, clip: u32) -> Regs {
+    let mut r = baseline();
+    set(&mut r, 0x28818, vte);
+    set(&mut r, 0x28810, clip);
+    put_viewport(&mut r, 0, [960.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+    for k in 0..24 {
+        set(&mut r, 0x285BC + 4 * k, (k as f32 + 1.0).to_bits());
+    }
+    set(&mut r, 0x2861C, 0.25f32.to_bits());
+    r
+}
+
+fn rig_form(r: &Regs, offer: Offer) -> Result<PaForm, &'static str> {
+    let clip_n = pastate::clip_normal(r.ctx[(0x28810 - 0x28000) as usize / 4], true);
+    let g = pastate::geometry(r, 0, rig_area(), || true);
+    pastate::pa_form(r, clip_n, &g, false, || offer)
+}
+
+fn full_offer() -> Offer {
+    Offer { clip_distance: true, cull_distance: true, max_clip: 8, max_cull: 8, max_combined: 8, ..Offer::default() }
+}
+
+use super::pastate::PaForm;
+use rdna::translate::posexport::Offer;
+
+/// Rows COVPA-0013..0018 and 0024: each user plane enable alone, the cull-only bit, CLIP_DISABLE, a device with too few distances (the draw's own enables are then the planes
+/// declared, else a named stop), and the draw with none of them (must change nothing: the default form).
+#[test]
+fn covpa2v2_user_planes_every_enable_bit_cull_only_and_clip_disable() {
+    for k in 0..6u32 {
+        let r = rig_regs(0x43F, 0x0408_0000 | 1 << k);
+        let f = rig_form(&r, full_offer()).unwrap();
+        assert_eq!(f.ucp, 0x3F, "plane {k}: one form serves every enable");
+        assert!(!f.prog_near && !f.xform && !f.persp_off);
+        // Eight clip distances in all: the two Z planes and six user planes fit exactly.
+        let tight = Offer { max_clip: 8, max_combined: 8, ..full_offer() };
+        assert_eq!(rig_form(&r, tight).unwrap().ucp, 0x3F);
+        // Six: the draw's own enable (one plane) is declared instead.
+        let small = Offer { max_clip: 6, max_combined: 6, ..full_offer() };
+        assert_eq!(rig_form(&r, small).unwrap().ucp, 1 << k, "plane {k}: the draw's own enable");
+        // None fits: the device's named stop.
+        let none = Offer { max_clip: 2, max_combined: 2, ..full_offer() };
+        assert_eq!(rig_form(&r, none), Err(pastate::form_refusal::DEVICE_MAX_CLIP));
+        let off = Offer { clip_distance: false, ..full_offer() };
+        assert_eq!(rig_form(&r, off), Err(pastate::form_refusal::DEVICE_CLIP));
+    }
+    // The cull-only bit: the planes are cull distances.
+    let r = rig_regs(0x43F, 0x0408_0000 | 1 << 17 | 1);
+    assert_eq!(rig_form(&r, full_offer()).unwrap().ucp, 0xBF);
+    assert_eq!(rig_form(&r, Offer { cull_distance: false, ..full_offer() }), Err(pastate::form_refusal::DEVICE_CULL));
+    // CLIP_DISABLE (bit 16): the clipper is off, so no user plane clips (`clip_normal`).
+    let r = rig_regs(0x43F, 0x0408_0000 | 1 << 16 | 0x3F);
+    assert_eq!(rig_form(&r, full_offer()).unwrap().ucp, 0);
+    // Must change nothing: none of the states is the default form, which the translator keeps byte for byte.
+    let r = rig_regs(0x43F, 0x0408_0000);
+    assert_eq!(rig_form(&r, full_offer()), Ok(PaForm::default()));
+    assert_eq!(rig_form(&r, Offer::default()), Ok(PaForm::default()), "a device with nothing: no form, no stop");
+}
+
+/// Row COVPA-0024: ZCLIP_PROG_NEAR_ENA (bit 28) with the near plane on is the programmable near plane; with ZCLIP_NEAR_DISABLE (bit 26) it is not; the plane's distance is not a number: named.
+#[test]
+fn covpa2v2_prog_near_every_combination() {
+    for (clip, want) in [(0x0008_0000u32 | 1 << 28, true), (0x0008_0000 | 1 << 28 | 1 << 26, false), (0x0008_0000 | 1 << 27 | 1 << 28, true), (0x0008_0000, false)] {
+        let f = rig_form(&rig_regs(0x43F, clip), full_offer()).unwrap();
+        assert_eq!(f.prog_near, want, "clip {clip:#x}");
+    }
+    let mut r = rig_regs(0x43F, 0x0008_0000 | 1 << 28);
+    set(&mut r, 0x2861C, f32::NAN.to_bits());
+    assert_eq!(rig_form(&r, full_offer()), Err(pastate::form_refusal::PROG_NEAR_NOT_FINITE));
+    // The sealed clip word the draw hands the predicates: Vulkan's depth clip off, the clamp on, the programmable enable cleared.
+    let kept = pastate::clip_for_form(0x0008_0000 | 1 << 28, PaForm { prog_near: true, ..PaForm::default() });
+    assert_eq!(kept & (3 << 26), 3 << 26);
+    assert_eq!(kept & (1 << 28), 0);
+    // Without a form: untouched.
+    assert_eq!(pastate::clip_for_form(0x0408_0000, PaForm::default()), 0x0408_0000);
+}
+
+/// Rows COVPA-0039..0041: VTX_XY_FMT (bit 8), VTX_Z_FMT (bit 9) and VTX_W0_FMT (bit 10) in every combination. The words RADV writes (0x43F) change nothing; every other
+/// combination of the format bits is the position transform on the render area.
+#[test]
+fn covpa2v2_vertex_formats_every_combination() {
+    for fmt in 0..8u32 {
+        let vte = 0x3F | (fmt & 1) << 8 | (fmt >> 1 & 1) << 9 | (fmt >> 2 & 1) << 10;
+        let r = rig_regs(vte, 0x0408_0000);
+        let g = pastate::geometry(&r, 0, rig_area(), || true);
+        let plain = vte & 0x300 == 0 && vte & 0x400 != 0;
+        assert_eq!(g.xform.is_some(), !plain, "vte {vte:#x}");
+        let f = rig_form(&r, full_offer()).unwrap();
+        assert_eq!(f.xform, !plain);
+        assert_eq!(f.xy_clip, vte & 0x100 != 0, "xy planes only for the window-space xy format");
+        if !plain {
+            // The viewport the transform hands Vulkan is the render area, depth 0 to 1.
+            assert_eq!(g.words.map(f32::from_bits), [960.0, 960.0, 540.0, 540.0, 1.0, 0.0], "vte {vte:#x}");
+        }
+    }
+    // Must change nothing: RADV's word.
+    let r = rig_regs(0x43F, 0x0408_0000);
+    assert_eq!(rig_form(&r, full_offer()), Ok(PaForm::default()));
+    // CLIP_DISABLE: no x and y planes.
+    let r = rig_regs(0x73F, 0x0408_0000 | 1 << 16);
+    assert!(!rig_form(&r, full_offer()).unwrap().xy_clip);
+}
+
+/// Rows COVPA-0007 and 0009: a mirrored x and a zero scale of a primitive with a length are the transform; a zero scale of a plain triangle still draws nothing.
+#[test]
+fn covpa2v2_mirror_and_zero_scale_take_the_transform() {
+    let mut r = rig_regs(0x43F, 0x0408_0000);
+    put_viewport(&mut r, 0, [-960.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+    assert!(pastate::geometry(&r, 0, rig_area(), || true).xform.is_some(), "negative XSCALE");
+    put_viewport(&mut r, 0, [0.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+    let g = pastate::geometry(&r, 0, rig_area(), || true);
+    assert!(g.xform.is_none() && g.discard.is_some(), "a plain triangle with a zero scale draws nothing");
+    let g = pastate::geometry(&r, 0, rig_area(), || false);
+    assert!(g.xform.is_some() && g.discard.is_none(), "a line or point with a zero scale takes the transform");
+}
+
+/// Row COVPA-0029: PERSP_CORR_DIS with a perspective barycentric input; the sealed assembly check sees the word without the bit.
+#[test]
+fn covpa2v2_persp_off_needs_the_linear_form() {
+    let mut r = baseline();
+    set(&mut r, 0x28814, 1 << 20);
+    set(&mut r, 0x286CC, 0x2);
+    assert!(pastate::persp_off(&r));
+    set(&mut r, 0x286CC, 0x10);
+    assert!(!pastate::persp_off(&r), "a linear barycentric input only: the bit reads nothing");
+    set(&mut r, 0x28814, 0);
+    set(&mut r, 0x286CC, 0x2);
+    assert!(!pastate::persp_off(&r), "bit clear: nothing");
+    let served = PaForm { persp_off: true, ..PaForm::default() };
+    assert_eq!(pastate::mode_for_form(1 << 20 | 5, served), 5);
+    assert_eq!(pastate::mode_for_form(1 << 20 | 5, PaForm::default()), 1 << 20 | 5);
+}
+
+/// The block the draw writes is the layout the translator reads (`rdna::translate::VF_*`).
+#[test]
+fn covpa2v2_block_layout_is_the_translators() {
+    use rdna::translate::{VERTEX_FORM_DWORDS, VF_CONTROL, VF_NEAR_A, VF_NEAR_B, VF_PLANES, VF_TARGET, VF_VIEWPORT, VF_VTE};
+    let r = rig_regs(0x73F, 0x0008_0000 | 1 << 2 | 1 << 28);
+    let form = rig_form(&r, full_offer()).unwrap();
+    let g = pastate::geometry(&r, 0, rig_area(), || true);
+    let clip_n = pastate::clip_normal(0x0008_0000 | 1 << 2 | 1 << 28, true);
+    let b = pastate::vertex_block(&r, form, clip_n, rig_area(), &g, false);
+    assert_eq!(b.len() as u32, VERTEX_FORM_DWORDS);
+    assert_eq!(f32::from_bits(b[VF_PLANES as usize + 4 * 2]), 9.0, "plane 2's first word");
+    assert_eq!(b[VF_CONTROL as usize], 1 << 2 | 1 << 6, "plane 2 acts; the xy planes");
+    assert_eq!((f32::from_bits(b[VF_NEAR_A as usize]), f32::from_bits(b[VF_NEAR_B as usize])), (1.0, -0.25));
+    assert_eq!(b[VF_VTE as usize], 0x73F);
+    assert_eq!(f32::from_bits(b[VF_VIEWPORT as usize]), 960.0);
+    assert_eq!(f32::from_bits(b[VF_TARGET as usize]), 2.0 / 1920.0);
+    // A draw with no form writes a zero block (the layout's size is the translator's).
+    let zero = pastate::vertex_block(&r, PaForm::default(), clip_n, rig_area(), &pastate::geometry(&rig_regs(0x43F, 0), 0, rig_area(), || true), false);
+    assert_eq!(zero[VF_VTE as usize], 0);
+}
+
+/// The draw with none of the new state asks for no form and notes nothing.
+#[test]
+fn covpa2v2_no_new_state_no_form() {
+    let r = rig_regs(0x43F, 0x0408_0000);
+    assert_eq!(rig_form(&r, full_offer()), Ok(PaForm::default()));
+    let mut n = Vec::new();
+    pastate::form_notes(&r, rig_area(), &mut n);
+    assert!(n.is_empty(), "{n:?}");
+    let r = rig_regs(0x43F, 0x0408_0000 | 1);
+    pastate::form_notes(&r, rig_area(), &mut n);
+    assert!(n.is_empty() || n == [pastate::form_note::UCP_WITH_OWN_CLIP]);
 }

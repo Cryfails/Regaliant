@@ -54,6 +54,7 @@ pub(crate) use fixm3b1_attachments::{AttachmentRig as Fixm3b1AttachmentRig, carr
 pub(crate) use fixm3b1_attachments::{absent_span_input as fixm3b1b_absent_span_input, other_cell_input as fixm3b1b_other_cell_input,
     attachment_view as fixm3b1b_attachment_view};
 mod diagnostics;
+pub(crate) mod depth_formats;
 pub(super) mod depth_layout;
 mod evict;
 mod guestsync;

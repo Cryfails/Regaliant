@@ -671,8 +671,11 @@ fn admit_color_target_format<P: rdna::seal::EvaluationPolicy>(
 fn depth_target_format_predicate<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, format: u32, stencil: bool,
 ) -> Result<vk::Format, &'static str> {
-    match format_table::depth_target(format, stencil) {
-        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => {
+    match format_table::depth_target_pc(format, stencil) {
+        // The formats a target's planes are laid out for: the depth plane is a 2 or 4 byte element (D16, D24 as a 32-bit word, D32) and the
+        // stencil plane is its own memory. S8_UINT alone (DB_Z_INFO.FORMAT 0 with stencil) has no depth plane and stays refused.
+        Ok(f @ (vk::Format::D16_UNORM | vk::Format::D16_UNORM_S8_UINT | vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT)) => {
             rdna::decide!(P, evaluation, "draw.depth.bind_format.mapped", Ok(f))
         }
         _ if stencil => rdna::decide!(P, evaluation, "draw.depth.bind_format.unmapped_combined", Err(name::TARGET_ZS_FORMAT)),
@@ -2432,7 +2435,7 @@ pub(super) fn htile_bind(regs: &Regs, t: &TargetSpec) -> MetaBind {
 /// The surface description a target's layout is made from (the one `NativeImages::target` uses).
 pub(super) fn target_desc(t: &TargetSpec, depth: bool) -> Result<SurfaceDesc, &'static str> {
     let bytes = if depth {
-        format_table::guest_depth_bytes(t.format)
+        format_table::target_depth_bytes(t.format)
     } else {
         format_table::color(t.format).filter(|c| !c.compressed()).map(|c| c.block.bytes)
     };
@@ -2743,6 +2746,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     ) -> Result<CompletedDepthBind, &'static str> {
         const ALIAS: DrawRule = DrawRule::new("draw.target.reshape_alias", "-", TARGET_VK);
         let depth = made == Made::Depth;
+        // The depth format the device is asked to hold (covdbz2): an optional one it does not offer is a named stop before any image is touched.
+        if depth {
+            depth_formats::held(t.format)?;
+        }
         let mut depth_layout = depth.then(|| target_depth_layout::<false>(&t, meta.as_ref(), Ok(stencil), None)).transpose()?;
         if let Some(asked) = depth_layout {
             if let Some(e) = self.active.surfaces.get(&t.base).filter(|e| e.made == Made::Depth) {

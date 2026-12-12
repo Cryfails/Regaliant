@@ -373,7 +373,7 @@ pub(crate) fn depth_attachment_forms() -> WitnessBatch {
             let mut regs = depth_regs(stencil, false);
             write(&mut regs, 0x28040, z | (24 << 4));
             write(&mut regs, 0x28800, if z == 0 { 1 } else { 2 });
-            let expected = if z == 2 { Err(refusal::DEPTH_FORMAT_UNMAPPED) } else { Ok(z != 0 || stencil) };
+            let expected = if z == 2 && !stencil { Err(refusal::DEPTH_FORMAT_UNMAPPED) } else { Ok(z != 0 || stencil) };
             check(&regs, expected, "depth_and_stencil_format");
         }
     }

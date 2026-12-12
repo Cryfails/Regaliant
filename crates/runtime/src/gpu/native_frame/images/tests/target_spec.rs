@@ -31,9 +31,9 @@ fn allwhy_target_decode_keeps_independent_slot_and_plane_errors() {
     // The sibling slot is its own decision: unchanged.
     assert_eq!(observe_target_spec(&regs, Some(1), &mut Evidence::default()), Ok(sibling));
 
-    // DB_Z_INFO selects an unadmitted depth/stencil format independently of
-    // DB_DEPTH_VIEW's request and the two disabled backing addresses.
-    set(&mut regs, 0x28040, 1 | (2 << 16));
+    // DB_Z_INFO selects an unadmitted depth/stencil format (FORMAT 0 with stencil: S8_UINT alone, no depth plane to lay out; Z_16 with stencil is
+    // D16_UNORM_S8_UINT since covdbz2) independently of DB_DEPTH_VIEW's request and the two disabled backing addresses.
+    set(&mut regs, 0x28040, 2 << 16);
     set(&mut regs, 0x28044, 1);
     set(&mut regs, 0x28008, (1 << 26) | 3);
     let mut depth = Evidence::default();
@@ -130,9 +130,9 @@ fn fixm4tgt_target_decode_seals_only_the_native_stop() {
     let mut regs = clean_color();
     set(&mut regs, 0x28C74, (2 << 12) | (1 << 15));
     assert_eq!(check(&regs, Some(0)), Err(name::TARGET_MSAA_EQAA));
-    // Depth: the format, then the view and the bases.
+    // Depth: the format (S8_UINT alone), then the view and the bases.
     let mut regs = Regs::new();
-    set(&mut regs, 0x28040, 1 | (2 << 16));
+    set(&mut regs, 0x28040, 2 << 16);
     set(&mut regs, 0x28044, 1);
     set(&mut regs, 0x28008, (1 << 26) | 3);
     assert_eq!(check(&regs, None), Err(name::TARGET_ZS_FORMAT));
@@ -210,10 +210,15 @@ fn depth_target_with_stencil_needs_the_float_z_format() {
     set(&mut r, 0x2804C, 0x10c9_8600);
     set(&mut r, 0x2801C, 1919 | (1079 << 16));
     set(&mut r, 0x28044, 1);
-    // Z_32_FLOAT (3) with stencil is D32S8; Z_16 (1) with stencil is refused.
+    // Z_32_FLOAT (3) with stencil is D32S8; Z_16 (1) with stencil is D16S8 (covdbz2); Z_24 (2) with stencil is D24S8; FORMAT 0 with stencil (S8
+    // alone, no depth plane) is refused.
     set(&mut r, 0x28040, 0x183);
     assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D32_SFLOAT_S8_UINT);
     set(&mut r, 0x28040, 0x181);
+    assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D16_UNORM_S8_UINT);
+    set(&mut r, 0x28040, 0x182);
+    assert_eq!(depth_target_spec(&r).unwrap().format, vk::Format::D24_UNORM_S8_UINT);
+    set(&mut r, 0x28040, 0x180);
     assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_ZS_FORMAT);
     // Without stencil, Z_16 is still D16.
     set(&mut r, 0x28044, 0);

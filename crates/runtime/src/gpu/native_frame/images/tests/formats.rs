@@ -479,8 +479,8 @@ fn the_depth_stencil_and_compressed_predicates_cover_every_vulkan_format_the_tab
         (2, 0, Err(name::TARGET_FORMAT)),
         (3, 0, Ok((vk::Format::D32_SFLOAT, false))),
         (0, 1, Err(name::TARGET_ZS_FORMAT)),
-        (1, 1, Err(name::TARGET_ZS_FORMAT)),
-        (2, 1, Err(name::TARGET_ZS_FORMAT)),
+        (1, 1, Ok((vk::Format::D16_UNORM_S8_UINT, true))),
+        (2, 1, Ok((vk::Format::D24_UNORM_S8_UINT, true))),
         (3, 1, Ok((vk::Format::D32_SFLOAT_S8_UINT, true))),
     ] {
         let mut r = Regs::new();

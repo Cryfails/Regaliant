@@ -5938,7 +5938,6 @@
 1	native_frame/targets.rs	<module>	name	CONSERVATIVE_Z_EXPORT_RESERVED="conservative_z_export_reserved"
 1	native_frame/targets.rs	<module>	name	COVERAGE_OUT_UNSUPPORTED="coverage_out_unsupported"
 1	native_frame/targets.rs	<module>	name	DB_RENDER_CONTROL_UNSUPPORTED="db_render_control_unsupported"
-1	native_frame/targets.rs	<module>	name	DB_RESERVED_FIELD_SET="db_reserved_field_set"
 1	native_frame/targets.rs	<module>	name	DB_SHADER_ORDER_UNMODELED="db_shader_order_unmodeled"
 1	native_frame/targets.rs	<module>	name	DB_SRESULTS_COMPARE_UNMODELED="db_sresults_compare_unmodeled"
 1	native_frame/targets.rs	<module>	name	DEPTH_CLEAR_UNSUPPORTED="depth_clear_unsupported"
@@ -5965,7 +5964,7 @@
 1	native_frame/targets.rs	<module>	name	TARGET_FORCE_DST_ALPHA_UNSUPPORTED="target_force_dst_alpha_unsupported"
 1	native_frame/targets.rs	<module>	name	TARGET_LINEAR_GENERAL_UNMODELED="target_linear_general_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_NBC_TILING_UNMODELED="target_nbc_tiling_unmodeled"
-1	native_frame/targets.rs	<module>	name	TARGET_PARTIALLY_RESIDENT="target_partially_resident"
+1	native_frame/targets.rs	<module>	name	TARGET_PRT_FAULT_UNMODELED="target_prt_fault_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_PITCH_SLICE_UNMODELED="target_pitch_slice_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_RESOURCE_TYPE_UNMODELED="target_resource_type_unmodeled"
 1	native_frame/targets.rs	<module>	name	TARGET_SIZE="target_size"
@@ -6010,7 +6009,7 @@
 1	native_frame/targets.rs	draw_fields_into	propagation	0x2806C)){refuse(refusal::DEPTH_WRITE_BASE_DIFFERS)?
 1	native_frame/targets.rs	draw_fields_into	propagation	=0){refuse(refusal::SX_DOWNCONVERT_UNSUPPORTED)?
 1	native_frame/targets.rs	draw_fields_into	propagation	=0){refuse(refusal::TARGET_COLOR_KILL_UNMODELED)?
-1	native_frame/targets.rs	draw_fields_into	propagation	=0){refuse(refusal::TARGET_PARTIALLY_RESIDENT)?
+1	native_frame/targets.rs	draw_fields_into	propagation	=0){refuse(refusal::TARGET_PRT_FAULT_UNMODELED)?
 1	native_frame/targets.rs	draw_fields_into	propagation	==3{refuse(refusal::CONSERVATIVE_Z_EXPORT_RESERVED)?
 1	native_frame/targets.rs	draw_fields_into	propagation	=pops_request(shader){refuse(name)?
 1	native_frame/targets.rs	draw_fields_into	propagation	regs,0x28804)){refuse(name)?

@@ -32,43 +32,116 @@ fn with_bits(r: &mut Regs, addr: u32, lo: u32, hi: u32, v: u32) {
     set(r, addr, w);
 }
 
-/// Rows COVDBZ-0002: DB_Z_INFO.FORMAT (ZFormat 0 Z_INVALID, 1 Z_16, 2 Z_24, 3 Z_32_FLOAT) with DB_STENCIL_INFO.FORMAT (0, 1 STENCIL_8): every pair
-/// of the two fields maps to its Vulkan format or is refused by its name. The table maps every pair but Z_24; the image bind admits D16, D32
-/// and D32 with stencil (the saves' pair 3 with 1), and names the others. Z_24: no AMD text in the coverage sources gives its element layout.
+/// Rows COVDBZ-0002 (covdbz2): DB_Z_INFO.FORMAT (ZFormat 0 Z_INVALID, 1 Z_16, 2 Z_24, 3 Z_32_FLOAT) with DB_STENCIL_INFO.FORMAT (0, 1 STENCIL_8): every
+/// pair of the two fields maps to its Vulkan format. The native table (`depth_target_pc`) maps Z_24 with stencil as D24_UNORM_S8_UINT (the old table
+/// keeps its refusal); the image bind admits every pair but two, both open: the stencil-only one (S8_UINT has no depth plane to lay out: named
+/// `target_depth_stencil_format_unmapped`) and Z_24 alone (named `target_format_unmapped`: the sealed row `unmapped_depth` would lose its only witness).
 #[test]
-fn covdbz_depth_format_every_pair_maps_or_is_named() {
+fn covdbz2_depth_format_every_pair_maps_or_is_named() {
     use vk::Format as F;
+    let mut bound = 0;
     for z in 0..4u32 {
         for stencil in [false, true] {
-            let table = format_table::depth_target(z, stencil);
-            let want_table = match (z, stencil) {
+            let want = match (z, stencil) {
                 (0, false) => None,
                 (0, true) => Some(F::S8_UINT),
                 (1, false) => Some(F::D16_UNORM),
                 (1, true) => Some(F::D16_UNORM_S8_UINT),
-                (2, _) => None,
+                (2, false) => None,
+                (2, true) => Some(F::D24_UNORM_S8_UINT),
                 (3, false) => Some(F::D32_SFLOAT),
                 (3, true) => Some(F::D32_SFLOAT_S8_UINT),
                 _ => unreachable!(),
             };
-            assert_eq!(table.ok(), want_table, "table z {z} stencil {stencil}");
+            assert_eq!(format_table::depth_target_pc(z, stencil).ok(), want, "native table z {z} stencil {stencil}");
+            // The old table (the direct path reads it) keeps its meaning: Z_24 stays unmapped.
+            assert_eq!(format_table::depth_target(z, stencil).ok(), if z == 2 { None } else { want }, "old table z {z} stencil {stencil}");
             let spec = depth_target_spec(&db(z, stencil, false));
             match (z, stencil) {
                 (0, false) => assert_eq!(spec, Err(name::TARGET_UNBOUND)),
-                (1, false) | (3, false) | (3, true) => {
-                    let t = spec.unwrap_or_else(|e| panic!("z {z} stencil {stencil}: {e}"));
-                    assert_eq!((Some(t.format), t.stencil), (want_table, stencil));
-                    assert_eq!(t.base, DEPTH);
-                }
+                (0, true) => assert_eq!(spec, Err(name::TARGET_ZS_FORMAT)),
                 (2, false) => assert_eq!(spec, Err(name::TARGET_FORMAT)),
-                _ => assert_eq!(spec, Err(name::TARGET_ZS_FORMAT), "z {z} stencil {stencil}"),
+                _ => {
+                    let t = spec.unwrap_or_else(|e| panic!("z {z} stencil {stencil}: {e}"));
+                    assert_eq!((Some(t.format), t.stencil), (want, stencil));
+                    assert_eq!(t.base, DEPTH);
+                    // The guest depth element: 2 bytes for Z_16, 4 for Z_24 (one word) and Z_32_FLOAT.
+                    assert_eq!(format_table::target_depth_bytes(t.format), Some(if z == 1 { 2 } else { 4 }));
+                    assert!(target_desc(&t, true).is_ok(), "z {z} stencil {stencil}");
+                    bound += 1;
+                }
             }
         }
     }
-    // A stencil-only surface binds at the stencil base (DB_Z_INFO.FORMAT 0 has no depth base).
-    let mut r = db(0, true, false);
-    set(&mut r, 0x28048, 0);
-    assert_eq!(depth_target_spec(&r), Err(name::TARGET_ZS_FORMAT));
+    assert_eq!(bound, 5);
+}
+
+/// Rows COVDBZ-0002: the held format under made-up device reports (every optional format offered, none, each one missing): the guest format itself
+/// where offered, else `depth_format_unoffered`; the formats the engine always made are never refused here. A report is built from the features
+/// of each format (`offer_of`), so a format with attachment but no sampled feature is not offered.
+#[test]
+fn covdbz2_depth_format_every_pair_with_made_up_offers() {
+    use vk::Format as F;
+    use depth_formats::{DepthOffer, held_with, offer_of, required, DEPTH_FORMAT_UNOFFERED};
+    let all = [F::D16_UNORM_S8_UINT, F::X8_D24_UNORM_PACK32, F::D24_UNORM_S8_UINT];
+    let report = |offered: &'static [F]| offer_of(move |f| if offered.contains(&f) { required() } else { vk::FormatFeatureFlags::empty() });
+    assert_eq!(report(&[F::D16_UNORM_S8_UINT, F::X8_D24_UNORM_PACK32, F::D24_UNORM_S8_UINT]), DepthOffer::ALL);
+    assert_eq!(report(&[]), DepthOffer::NONE);
+    // A format with the attachment feature alone (no sampling, no transfers) is not offered.
+    assert_eq!(offer_of(|_| vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT), DepthOffer::NONE);
+    let offers = [
+        DepthOffer::ALL, DepthOffer::NONE,
+        DepthOffer { d16_s8: false, ..DepthOffer::ALL }, DepthOffer { x8_d24: false, ..DepthOffer::ALL }, DepthOffer { d24_s8: false, ..DepthOffer::ALL },
+    ];
+    let mut cases = 0;
+    for z in 0..4u32 {
+        for stencil in [false, true] {
+            let Ok(guest) = format_table::depth_target_pc(z, stencil) else { continue };
+            for offer in offers {
+                let offered = match guest {
+                    F::D16_UNORM_S8_UINT => offer.d16_s8,
+                    F::X8_D24_UNORM_PACK32 => offer.x8_d24,
+                    F::D24_UNORM_S8_UINT => offer.d24_s8,
+                    _ => true,
+                };
+                let want = if offered { Ok(guest) } else { Err(DEPTH_FORMAT_UNOFFERED) };
+                assert_eq!(held_with(guest, &offer), want, "z {z} stencil {stencil} offer {offer:?}");
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 6 * 5);
+    for f in all {
+        assert!(held_with(f, &DepthOffer::NONE).is_err());
+        assert_eq!(held_with(f, &DepthOffer::ALL), Ok(f));
+    }
+    // No device in a unit test: the process offer is empty, so the optional formats stop by name and the always-made ones pass.
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    assert_eq!(depth_formats::current(), DepthOffer::NONE);
+    assert_eq!(depth_formats::held(F::D32_SFLOAT_S8_UINT), Ok(F::D32_SFLOAT_S8_UINT));
+    assert_eq!(depth_formats::held(F::D16_UNORM), Ok(F::D16_UNORM));
+    assert_eq!(depth_formats::held(F::X8_D24_UNORM_PACK32), Err(DEPTH_FORMAT_UNOFFERED));
+}
+
+/// Rows COVDBZ-0002, Z_24: the guest word is one 32-bit element (depth unorm in bits 23:0), which Vulkan's depth aspect copy of X8_D24_UNORM_PACK32
+/// and of D24_UNORM_S8_UINT moves as 4 bytes (Copies, Table 1); the stencil aspect of the combined one is 1 byte. The guest transfer sites
+/// (`guest_depth_bytes`) keep a 24-bit packing unserved, as before.
+#[test]
+fn covdbz2_z24_word_copies_as_x8_d24() {
+    use vk::Format as F;
+    use vk::ImageAspectFlags as A;
+    assert_eq!(format_table::aspect_bytes(F::X8_D24_UNORM_PACK32, A::DEPTH), Some(4));
+    assert_eq!(format_table::aspect_bytes(F::D24_UNORM_S8_UINT, A::DEPTH), Some(4));
+    assert_eq!(format_table::aspect_bytes(F::D24_UNORM_S8_UINT, A::STENCIL), Some(1));
+    assert_eq!(format_table::aspect_bytes(F::X8_D24_UNORM_PACK32, A::STENCIL), None);
+    assert_eq!(format_table::target_depth_bytes(F::X8_D24_UNORM_PACK32), Some(4));
+    assert_eq!(format_table::target_depth_bytes(F::D24_UNORM_S8_UINT), Some(4));
+    assert_eq!(format_table::guest_depth_bytes(F::X8_D24_UNORM_PACK32), None);
+    assert_eq!(format_table::guest_depth_bytes(F::D24_UNORM_S8_UINT), None);
+    // A Z_24 target lays its depth plane out as a 4-byte element, the size of a Z_32_FLOAT plane.
+    let z24 = depth_target_spec(&db(2, true, false)).unwrap();
+    let z32 = depth_target_spec(&db(3, true, false)).unwrap();
+    assert_eq!(extent_bytes(&target_desc(&z24, true).unwrap()), extent_bytes(&target_desc(&z32, true).unwrap()));
 }
 
 /// Rows COVDBZ-0004 and 0015: SW_MODE 0..31 of the depth plane and of the stencil plane (AMD addrlib `AddrSwizzleMode`): the layout is built for

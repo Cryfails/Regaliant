@@ -10,12 +10,29 @@ pub(in crate::gpu::native_frame::images) const PLANE_IMPORT_ROW: rdna::seal::Row
     part: "0|1", prerequisite: "target and source plane applicability", ..wi::HOST_STAGING_ROW
 };
 
-/// One piece of a plane's pending fill whose map is no identity: the pixels of the blocks it holds (`rects`) are gathered through `map` (`samplemap.rs`).
+/// One piece of a plane's pending fill whose map is no identity: the pixels of the metadata it holds (`rects`, as `step` apart: the pixels `(x + i * step, y + j * step)` of each
+/// rectangle, `step` 1 the plain rectangle, 2 one lane of the 2 by 2 pixel quads of FMASK byte elements) are gathered through `map` (`samplemap.rs`).
 pub(in crate::gpu::native_frame::images) struct SampleGather {
     pub fill: metaclear::MetaFill,
     pub plane: &'static str,
     pub map: metaclear::SampleMap,
+    pub step: u32,
     pub rects: Vec<metaclear::AreaRect>,
+}
+
+/// What a plane's fill piece did, as `aux_plane_fill` judges it: nothing to the colours (and why), or the gathers its tiles ask.
+enum PieceVerdict {
+    Unchanged(&'static str),
+    Gather(Vec<(metaclear::SampleMap, u32, Vec<metaclear::AreaRect>)>),
+}
+
+/// The words of "unchanged" for a CMASK piece: the one nibble's meaning, or the tiles that stay.
+fn cmask_unchanged_means(word: u32, samples: u32, beside_dcc: bool) -> &'static str {
+    match metaclear::cmask_state(word, samples) {
+        Ok(metaclear::CmaskState::Uncompressed { .. }) => "colours expanded",
+        Ok(metaclear::CmaskState::Fmask0ColorExpanded) if beside_dcc => "FMASK reads sample 0, colour from the DCC clear",
+        _ => "every tile stays as the colours are",
+    }
 }
 
 /// The plane of a colour target's metadata a pending fill is judged over (`meta_aux_pending`).
@@ -1232,27 +1249,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.meta_unresolved(t.base, why);
             return;
         }
+        // Tile by tile placement (addrlib's pattern tables) needs the plane to start at a block start (`metaclear::plane_origin_aligned`).
+        let origin_aligned = geometry.as_ref().map_or(true, |g| metaclear::plane_origin_aligned(base, g));
         for f in pieces {
-            // Unchanged, or the map the samples are gathered through.
-            let verdict: Result<Result<&str, metaclear::SampleMap>, &'static str> = match plane {
-                AuxPlane::Fmask => metaclear::fmask_map(f.word, t.samples).map(|m| if m.is_identity() { Ok("identity map") } else { Err(m) }),
-                AuxPlane::Cmask { beside_dcc } => match metaclear::cmask_state(f.word, t.samples) {
-                    Ok(metaclear::CmaskState::Uncompressed { .. }) => Ok(Ok("colours expanded")),
-                    Ok(metaclear::CmaskState::Fmask0ColorExpanded) if beside_dcc => Ok(Ok("FMASK reads sample 0, colour from the DCC clear")),
-                    Ok(metaclear::CmaskState::Fmask0ColorExpanded) => Ok(Err(metaclear::SampleMap::zero(t.samples))),
-                    // The clear registers' fast clear is illegal beside DCC (Mesa `ac_descriptors.h`): no source gives it a result.
-                    Ok(metaclear::CmaskState::ColorClearReg) => Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED),
-                    Err(why) => Err(why),
-                },
-            };
-            let verdict = match verdict {
-                Ok(Err(map)) => geometry.and_then(|g| metaclear::blocks_area(&g, t.layers, t.width, t.height, f.lo - base, f.hi - base)).map(|rects| Err((map, rects))),
-                Ok(Ok(means)) => Ok(Ok(means)),
-                Err(why) => Err(why),
+            let (rlo, rhi) = (f.lo - base, f.hi - base);
+            let verdict: Result<PieceVerdict, &'static str> = match plane {
+                // Every byte of the word is its own map (`fmask_lane_maps`), placed on its pixels by the FMASK's own swizzle pattern.
+                AuxPlane::Fmask => metaclear::fmask_gathers(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, origin_aligned).map(|gs| {
+                    if gs.is_empty() {
+                        // Every lane is the identity map, or no pixel of the picture lies on the bytes the piece covers (the block's padding).
+                        let identity = metaclear::fmask_lane_maps(f.word, t.samples).is_ok_and(|lanes| lanes.iter().all(|m| m.is_identity()));
+                        PieceVerdict::Unchanged(if identity { "identity map" } else { "no pixel of the picture" })
+                    } else {
+                        PieceVerdict::Gather(gs.into_iter().map(|g| (g.map, g.step, g.rects)).collect())
+                    }
+                }),
+                // Every nibble of the word is a tile's state (`cmask_plan`): the clear registers' fast clear is illegal beside DCC (Mesa `ac_descriptors.h`), "FMASK cleared to 0" is a
+                // gather from sample 0 without a DCC clear beside it.
+                AuxPlane::Cmask { beside_dcc } => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, t.samples, rlo, rhi, f.word, beside_dcc, origin_aligned).map(|plan| {
+                    if plan.gather0.is_empty() {
+                        PieceVerdict::Unchanged(cmask_unchanged_means(f.word, t.samples, beside_dcc))
+                    } else {
+                        PieceVerdict::Gather(vec![(metaclear::SampleMap::zero(t.samples), 1, plan.gather0)])
+                    }
+                }),
             };
             match verdict {
-                Ok(Ok(means)) => self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged ({means})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
-                Ok(Err((map, rects))) => gathers.push(SampleGather { fill: f, plane: what, map, rects }),
+                Ok(PieceVerdict::Unchanged(means)) => self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged ({means})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
+                Ok(PieceVerdict::Gather(parts)) => {
+                    for (map, step, rects) in parts {
+                        gathers.push(SampleGather { fill: f, plane: what, map, step, rects });
+                    }
+                }
                 Err(why) => {
                     self.fill_line(format!("meta fill #{} {what} {:#x}+{:#x} word {:#010x}: target {:#x} {:?} not cleared ({why})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format));
                     self.meta_unresolved(t.base, why);
@@ -1269,25 +1297,36 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut gathers = Vec::new();
         let MetaKind::Cmask { samples, .. } = m.kind else { return gathers };
         let (lo, hi) = m.void_range();
+        let geometry = cmask_geometry_of(regs, slot, t);
+        let origin_aligned = geometry.as_ref().map_or(true, |g| metaclear::plane_origin_aligned(m.base, g));
         for f in self.refills.meta.runs(lo, hi) {
             let state = metaclear::cmask_state(f.word, samples);
-            let gather = matches!(state, Ok(metaclear::CmaskState::Fmask0ColorExpanded));
-            if !gather && !matches!(state, Ok(metaclear::CmaskState::Uncompressed { .. })) {
+            let uniform = !matches!(state, Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED));
+            // A word whose nibbles differ is judged tile by tile: the piece is taken here only when none of its tiles is a clear (the clear job takes the others).
+            let mixed = if uniform { None } else {
+                match metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - m.base, f.hi - m.base, f.word, false, origin_aligned) {
+                    Ok(plan) if plan.clear.is_empty() => Some(plan),
+                    _ => continue,
+                }
+            };
+            let gather = mixed.as_ref().map_or_else(|| matches!(state, Ok(metaclear::CmaskState::Fmask0ColorExpanded)), |p| !p.gather0.is_empty());
+            if mixed.is_none() && !gather && !matches!(state, Ok(metaclear::CmaskState::Uncompressed { .. })) {
                 continue;
             }
-            // The geometry the blocks are placed with; a piece it cannot place keeps its name and the image is named.
-            let placed = if gather {
-                cmask_geometry_of(regs, slot, t).and_then(|g| metaclear::blocks_area(&g, t.layers, t.width, t.height, f.lo - m.base, f.hi - m.base))
-            } else {
-                Ok(Vec::new())
+            // The geometry the tiles are placed with; a piece it cannot place keeps its name and the image is named.
+            let placed = match mixed {
+                Some(plan) => Ok(plan.gather0),
+                None if gather => metaclear::cmask_plan(&geometry, t.layers, t.width, t.height, samples, f.lo - m.base, f.hi - m.base, f.word, false, origin_aligned).map(|p| p.gather0),
+                None => Ok(Vec::new()),
             };
             self.refills.meta.take(f.lo, f.hi);
             if let Some(watch) = &mut self.refills.refill.watch {
                 watch.push(RefillUse::ColorMeta { lo: f.lo, hi: f.hi });
             }
             match placed {
-                Ok(_) if !gather => self.fill_line(format!("meta fill #{} cmask {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged (colours expanded)", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format)),
-                Ok(rects) => gathers.push(SampleGather { fill: f, plane: "cmask", map: metaclear::SampleMap::zero(t.samples), rects }),
+                Ok(_) if !gather => self.fill_line(format!("meta fill #{} cmask {:#x}+{:#x} word {:#010x}: target {:#x} {:?} unchanged ({})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format,
+                    cmask_unchanged_means(f.word, samples, false))),
+                Ok(rects) => gathers.push(SampleGather { fill: f, plane: "cmask", map: metaclear::SampleMap::zero(t.samples), step: 1, rects }),
                 Err(why) => {
                     self.fill_line(format!("meta fill #{} cmask {:#x}+{:#x} word {:#010x}: target {:#x} {:?} not cleared ({why})", f.index, f.lo, f.hi - f.lo, f.word, t.base, t.format));
                     self.meta_unresolved(t.base, why);

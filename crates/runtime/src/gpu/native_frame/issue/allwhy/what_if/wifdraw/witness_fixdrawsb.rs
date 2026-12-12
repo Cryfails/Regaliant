@@ -1302,7 +1302,8 @@ fn covcb2m3_partial_cmask_fill_takes_the_pixel_area_route() {
     let cases: [(&[(u64, u64, u32)], Option<&str>); 5] = [
         (&[(0, 0x1000, 0)], Some(super::super::super::target_spec::COLOR_CLEAR_CHANGED)),
         (&[(0x1000, 0x1000, 0)], Some(super::super::super::target_spec::COLOR_CLEAR_CHANGED)),
-        (&[(0, 0x800, 0)], Some(metaclear::name::FILL_PARTIAL)),
+        // Half a block clears the tiles its bytes hold (covcb2m4, addrlib's CMASK pattern table): the route is entered. (A run that is no whole dwords is named in `partclear.rs`'s own test.)
+        (&[(0, 0x800, 0)], Some(super::super::super::target_spec::COLOR_CLEAR_CHANGED)),
         (&[(0, 0x1000, nibbles(0xC))], Some(metaclear::name::CMASK_CODE_UNNAMED)),
         (&[(0, 0x1000, nibbles(0xF)), (0x1000, 0x1000, nibbles(0xF))], None),
     ];
@@ -1355,8 +1356,10 @@ fn covcb2m3_sample_maps_are_gathered_in_live_play_and_the_strict_replay() {
         ("fmask", &[(0, 0x10000, 0xE4E4_E4E4)], None),
         ("fmask", &[(0, 0x10000, 0)], Some(crate::gpu::native_frame::images::name::IMAGE_MSAA_STORAGE)),
         ("fmask", &[(0, 0x10000, 0x1B1B_1B1B)], Some(crate::gpu::native_frame::images::name::IMAGE_MSAA_STORAGE)),
-        ("fmask", &[(0, 0x10000, 0xE4E4_E4E5)], Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED)),
-        ("fmask", &[(0, 0x8000, 0xE4E4_E4E4), (0x8000, 0x8000, 0)], Some(metaclear::name::FILL_PARTIAL)),
+        // Bytes that differ (covcb2m4): each lane's pixels are placed by the FMASK's own pattern and gathered, so the route ends where the others end.
+        ("fmask", &[(0, 0x10000, 0xE4E4_E4E5)], Some(crate::gpu::native_frame::images::name::IMAGE_MSAA_STORAGE)),
+        // Half a block holds the pixels its bytes lie on (covcb2m4): the second half is a gather, so the route ends where the others end.
+        ("fmask", &[(0, 0x8000, 0xE4E4_E4E4), (0x8000, 0x8000, 0)], Some(crate::gpu::native_frame::images::name::IMAGE_MSAA_STORAGE)),
         ("cmask", &[(0, 0x1000, nibbles(0xC))], Some(crate::gpu::native_frame::images::name::IMAGE_MSAA_STORAGE)),
         ("cmask", &[(0, 0x1000, nibbles(0xE))], None),
         ("cmask", &[(0, 0x1000, nibbles(0x4))], Some(metaclear::name::CMASK_CODE_UNNAMED)),

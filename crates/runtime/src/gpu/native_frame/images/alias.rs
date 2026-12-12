@@ -1102,10 +1102,10 @@ pub(crate) mod tests {
             assert!(job(&images, &regs, samples).unwrap().is_none(), "{word:#x} {samples}x");
         }
         // FMASK cleared to 0 with no clear beside it is no clear (the bind gathers the samples from sample 0, `meta_cmask_unchanged`); every code no source gives a
-        // meaning for; tiles in different states: named, whatever the count.
+        // meaning for: named, whatever the count. Tiles in different states are placed tile by tile (covcb2m4, `partclear.rs`): the whole clear job leaves them as a fill of tiles.
         for (word, samples, why) in [(0xDDDD_DDDDu32, 4u32, metaclear::name::CMASK_CODE_UNNAMED),
             (0xEEEE_EEEE, 2, metaclear::name::CMASK_CODE_UNNAMED), (0xFFFF_FFFF, 4, metaclear::name::CMASK_CODE_UNNAMED), (0x1111_1111, 4, metaclear::name::CMASK_CODE_UNNAMED),
-            (0xCCCC_CCCC, 1, metaclear::name::CMASK_CODE_UNNAMED), (0x0000_0001, 4, metaclear::name::CMASK_FMASK_FILL_UNMODELED)] {
+            (0xCCCC_CCCC, 1, metaclear::name::CMASK_CODE_UNNAMED), (0x0000_0001, 4, metaclear::name::FILL_PARTIAL)] {
             images.refills.meta.add(lo + 0x100, lo + 0x200, word);
             assert_eq!(job(&images, &regs, samples).err(), Some(why), "{word:#x} {samples}x");
         }

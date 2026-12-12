@@ -7008,6 +7008,81 @@ static SYNC_UPS: AtomicBool = AtomicBool::new(false);
 /// The executor thread's host thread id (the guest profiler samples it with `DS_PROFILE_EXEC=1`).
 pub static EXEC_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_SENT_V: AtomicU64 = AtomicU64::new(0);
+/// Diagnosis of the waits only their hold passed (`Run::hold_why`): when the order side last took
+/// a submission (`hitch::now_us`), and how long the queue it runs had been blocked.
+static LAST_TAKE_US: AtomicU64 = AtomicU64::new(0);
+/// `DS_NATIVE_HOLD_MS=<n>` (diagnosis): how long a queue waits on a label its own CP writes set
+/// before that value passes the wait though guest memory holds another (default 100, 0 never).
+fn hold_ms() -> Option<u64> {
+    static V: OnceLock<Option<u64>> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("DS_NATIVE_HOLD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(100),
+    })
+}
+static FRONT_BLOCKED_US: AtomicU64 = AtomicU64::new(0);
+/// The (queue, label) pairs whose wait blocked a second or more, logged once each (diagnosis).
+static STUCK_SAID: OnceLock<parking_lot::Mutex<HashSet<(u32, u64)>>> = OnceLock::new();
+/// Alone mode's last resort (`Run::stuck_pass`): how long a wait blocks, with no queue able to go
+/// on, the GPU done with all it was given and the rest of the frame held up behind it, before it
+/// passes with a warning. `DS_NATIVE_STUCK_MS=<n>` (0 never); 2 s by default. The release checks'
+/// walk froze on 2026-12-12 (run -162319): a compute queue waited for a label to hold 1 that held
+/// its own 9 and then the title's 0, never 1; the graphics queue went on only by `hold_ms`, a flip
+/// every 2.5 s for a minute. In 25 runs before, no queue with work was blocked 300 ms while every
+/// other queue was blocked or empty, loads and reloads included.
+fn stuck_after() -> Option<Duration> {
+    static V: OnceLock<Option<Duration>> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("DS_NATIVE_STUCK_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(Duration::from_millis(n)),
+        None => Some(Duration::from_secs(2)),
+    })
+}
+/// Waits `Run::stuck_pass` passed (the run's summary, the release checks).
+pub static STUCK_PASSES: AtomicU64 = AtomicU64::new(0);
+/// While `Run::stuck_pass` runs a wait (its pass is not counted as the hold's).
+static STUCK_PASSING: AtomicBool = AtomicBool::new(false);
+/// When a wait last passed by `hold_ms` alone, and when the order side last ran ops (`hitch::now_us`).
+static LAST_HELD_PASS_US: AtomicU64 = AtomicU64::new(0);
+static LAST_STEP_US: AtomicU64 = AtomicU64::new(0);
+/// The mark of the last point `Run::stuck_pass` forced (one at a time).
+static STUCK_POINT_M: AtomicU64 = AtomicU64::new(0);
+/// `DS_NATIVE_STUCK_TEST=<flip>[,<queue>]` (a test of `Run::stuck_pass`): from that executor flip
+/// on, the first wait met on that queue (by default any but the graphics queue) is held unmet until
+/// the last resort passes it, as the walk's frozen wait was.
+fn stuck_test(q: u32, addr: u64, flips: u64) -> bool {
+    static CFG: OnceLock<Option<(u64, Option<u32>)>> = OnceLock::new();
+    let Some((at, want)) = *CFG.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_STUCK_TEST").ok()?;
+        let mut it = v.split(',');
+        let at = it.next()?.trim().parse().ok()?;
+        let want = it.next().and_then(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
+        Some((at, want))
+    }) else {
+        return false;
+    };
+    if STUCK_TEST_DONE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let mut t = STUCK_TEST_TARGET.lock();
+    match *t {
+        Some(x) => x == (q, addr),
+        None if flips >= at && want.map_or(q != 0xffff_ffff, |w| w == q) => {
+            *t = Some((q, addr));
+            crate::info!("native exec: the stuck test (DS_NATIVE_STUCK_TEST): queue {q:#x}'s wait on {addr:#x} held unmet from executor flip {flips}");
+            true
+        }
+        None => false,
+    }
+}
+static STUCK_TEST_DONE: AtomicBool = AtomicBool::new(false);
+static STUCK_TEST_TARGET: parking_lot::Mutex<Option<(u32, u64)>> = parking_lot::Mutex::new(None);
+/// Whether the stuck test holds queue `q`'s wait on `addr` (`Run::force` leaves it: the frozen
+/// walk's wait was one guest memory never met, the third test's was met and forced every 2 s).
+fn stuck_test_holds(q: u32, addr: u64) -> bool {
+    !STUCK_TEST_DONE.load(Ordering::Relaxed) && *STUCK_TEST_TARGET.lock() == Some((q, addr))
+}
 static GUEST_V_DONE: AtomicU64 = AtomicU64::new(0);
 /// The order side's marks (`Run::next_mark`): the last the guest thread has passed a point after
 /// (the lister's `m_seen` sent with the point), all the work the lister ran before that item done
@@ -14543,6 +14618,7 @@ impl Run {
     }
 
     fn take(&mut self, s: Sub) {
+        LAST_TAKE_US.store(crate::gpu::hitch::now_us(), Ordering::Relaxed);
         if self.lost.is_some() {
             return;
         }
@@ -14758,6 +14834,9 @@ impl Run {
     /// seen by then: NATIVE-DESIGN.md 7d).
     fn passes(&self, q: u32, o: &Op) -> bool {
         let Op::Wait { addr, wide, func, reference, mask, epoch, walk, sub } = *o else { return true };
+        if stuck_test(q, addr, self.flips) {
+            return false;
+        }
         let ok = |v: u64| compare(func, v & mask, reference & mask);
         // (Alone mode: guest memory is the truth: the title's writes, the executor's effects once
         // its GPU passed them, the labels its shaders wrote read back from its mirror; and the
@@ -14779,7 +14858,7 @@ impl Run {
             let done = GUEST_M_DONE.load(Ordering::Acquire);
             let due = |a: u64| self.label_due.get(&a).copied().unwrap_or(0);
             let delivered = done >= due(addr) && (!wide || done >= due(addr + 4));
-            let held = self.blocked.get(&q).is_some_and(|t| t.elapsed() > Duration::from_millis(100));
+            let held = hold_ms().is_some_and(|ms| self.blocked.get(&q).is_some_and(|t| t.elapsed() > Duration::from_millis(ms)));
             return walk.is_some_and(ok) || (own.is_some_and(ok) && (!delivered || held)) || guest_value(addr, wide).is_some_and(ok);
         }
         // (Every frame drawn, beside main: a wait main's command processor has gone past (it has
@@ -14871,6 +14950,15 @@ impl Run {
 
     /// Runs every queue until each waits or is empty.
     fn step(&mut self) -> bool {
+        let any = self.step_ops();
+        // (When ops last ran, for `stuck_pass`.)
+        if any {
+            LAST_STEP_US.store(crate::gpu::hitch::now_us(), Ordering::Relaxed);
+        }
+        any
+    }
+
+    fn step_ops(&mut self) -> bool {
         if continuous() {
             return self.step_in_order();
         }
@@ -14947,6 +15035,15 @@ impl Run {
                         // -095008. And each read waits for the GPU to be idle: ~4,000-5,400 a run.)
                         if self.label_due.contains_key(&addr) || (wide && self.label_due.contains_key(&(addr + 4))) {
                             self.stats.mirror_own_skips += 1;
+                            // (Diagnosis: a wait on such a label blocked a second or more, once a
+                            // label and queue: the mirror's value of it and its page's state.)
+                            if self.blocked.get(&q).is_some_and(|t| t.elapsed() >= Duration::from_secs(1)) && STUCK_SAID.get_or_init(Default::default).lock().insert((q, addr)) {
+                                let n = if wide { 8 } else { 4 };
+                                let mut b = [0u8; 8];
+                                let (read, bound) = { let mut lx = self.k.sync(); let r = lx.ex.read(addr, &mut b[..n]).is_ok(); (r, lx.ex.mirror.is_bound(addr)) };
+                                let mirror = if read { format!("{:#x}", u64::from_le_bytes(b)) } else { "unreadable".to_string() };
+                                crate::info!("native exec: alone mode: queue {q:#x} blocked {:.1} s at flip {} on {addr:#x} (function {func}, reference {reference:#x}, mask {mask:#x}): guest memory's {:x?}, the executor's own {:x?} (fresh {}), due at mark {:?} with marks done {}, the mirror's {mirror} (its page bound {bound}); {}", self.blocked.get(&q).map_or(0.0, |t| t.elapsed().as_secs_f64()), self.flips, guest_value(addr, wide), self.wait_value(addr, wide), self.is_fresh(addr, wide), self.label_due.get(&addr), GUEST_M_DONE.load(Ordering::Acquire), self.hold_why(addr));
+                            }
                             continue;
                         }
                         // (And with exact write-backs, only once the queue has waited 500 ms: a
@@ -14991,7 +15088,7 @@ impl Run {
                             .iter()
                             .filter_map(|&(_, q)| {
                                 self.queues.get(&q).and_then(|v| v.front()).map(|o| match o {
-                                    Op::Wait { addr, wide, func, reference, mask, .. } => format!("queue {q:#x}: a wait at {addr:#x} (func {func}, reference {reference:#x}, mask {mask:#x}; guest now {:x?}, the executor's {:x?})", guest_value(*addr, *wide), self.wait_value(*addr, *wide)),
+                                    Op::Wait { addr, wide, func, reference, mask, .. } => format!("queue {q:#x}: a wait at {addr:#x} (func {func}, reference {reference:#x}, mask {mask:#x}; guest now {:x?}, the executor's {:x?}; {})", guest_value(*addr, *wide), self.wait_value(*addr, *wide), self.hold_why(*addr)),
                                     _ => format!("queue {q:#x}: op kind {}", OP_KINDS[op_kind(o)]),
                                 })
                             })
@@ -15021,6 +15118,29 @@ impl Run {
 
     /// A queue whose first op cannot run yet: noted once, with the kind of
     /// wait it is.
+    /// Diagnosis of a wait only its hold passed, or of the queues all blocked: the label's CP
+    /// writes queued and not yet run (their queue, the ops before them there, what that queue
+    /// waits on first), the queues that wrote it so far, the time since the last submission came
+    /// in, the marks given and those the guest thread has passed, the ops queued.
+    fn hold_why(&self, addr: u64) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(set) = self.pending_writes.get(&addr) {
+            for &(s, wq) in set.iter().take(4) {
+                let ahead = self.seqs.get(&wq).map_or(0, |v| v.iter().take_while(|&&x| x < s).count());
+                let front = match self.queues.get(&wq).and_then(|v| v.front()) {
+                    Some(&Op::Wait { addr: a, wide, func, reference, .. }) => format!("a wait at {a:#x} (function {func}, reference {reference:#x}; guest {:x?}, own {:x?})", guest_value(a, wide), self.wait_value(a, wide)),
+                    Some(o) => OP_KINDS[op_kind(o)].to_string(),
+                    None => "nothing".to_string(),
+                };
+                parts.push(format!("queue {wq:#x}'s, {ahead} ops in, its front {front}"));
+            }
+        }
+        let writers = self.writers.get(&addr).map_or_else(|| "none".to_string(), |v| format!("{v:x?}"));
+        let since = crate::gpu::hitch::now_us().saturating_sub(LAST_TAKE_US.load(Ordering::Relaxed));
+        let queued: usize = self.queues.values().map(|v| v.len()).sum();
+        format!("its CP writes queued: [{}]; written so far by queues {writers}; the last submission taken {:.1} ms ago; marks given {}, done {}; {queued} ops queued, {} full stops", parts.join("; "), since as f64 / 1e3, self.mk, GUEST_M_DONE.load(Ordering::Acquire), self.stats.full_stops)
+    }
+
     fn note_blocked(&mut self, q: u32) {
         if self.blocked.contains_key(&q) {
             return;
@@ -15715,7 +15835,8 @@ impl Run {
 
     /// Runs a queue's first op, which `passes` let through.
     fn run_front(&mut self, q: u32) {
-        self.blocked.remove(&q);
+        let bt = self.blocked.remove(&q);
+        FRONT_BLOCKED_US.store(bt.map_or(0, |t| t.elapsed().as_micros() as u64), Ordering::Relaxed);
         if let Some(&Op::Wait { addr, wide, func, reference, mask, walk, epoch, .. }) = self.queues.get(&q).and_then(|v| v.front()) {
             if wb_turn_on() && super::shadow::reset_seen(addr) {
                 self.flag_pass_note(q, addr, wide, walk, epoch);
@@ -15811,6 +15932,9 @@ impl Run {
         for q in ids {
             let Some(Op::Wait { addr, wide, func, reference, mask, .. }) = self.queues.get(&q).and_then(|v| v.front()) else { continue };
             let (addr, wide, func, reference, mask) = (*addr, *wide, *func, *reference, *mask);
+            if stuck_test_holds(q, addr) {
+                continue;
+            }
             let g = guest_value(addr, wide);
             if g.is_some_and(|v| compare(func, v & mask, reference & mask)) {
                 self.queues.get_mut(&q).unwrap().pop_front();
@@ -15826,7 +15950,108 @@ impl Run {
                 any = true;
             }
         }
+        if !any && alone() {
+            if let Some(after) = stuck_after() {
+                any = self.stuck_pass(after);
+            }
+        }
         any
+    }
+
+    /// Whether a CP write another queue has queued would meet queue `q`'s wait: its value there
+    /// meets the compare (a write of a wide label's half alone counts as one that would).
+    fn fed(&self, q: u32, addr: u64, wide: bool, func: u32, reference: u64, mask: u64) -> bool {
+        let ok = |v: u64| compare(func, v & mask, reference & mask);
+        let meets = |a: u64| {
+            self.pending_writes.get(&a).is_some_and(|set| {
+                set.iter().filter(|&&(_, wq)| wq != q).any(|&(seq, wq)| {
+                    let (Some(seqs), Some(ops)) = (self.seqs.get(&wq), self.queues.get(&wq)) else { return true };
+                    let Ok(i) = seqs.binary_search(&seq) else { return true };
+                    match ops.get(i) {
+                        Some(Op::Write { addr: wa, data, .. }) if *wa <= addr => {
+                            let k = ((addr - wa) / 4) as usize;
+                            let v = if wide { data.get(k).zip(data.get(k + 1)).map(|(&l, &h)| l as u64 | (h as u64) << 32) } else { data.get(k).map(|&l| l as u64) };
+                            v.is_none_or(ok)
+                        }
+                        _ => true,
+                    }
+                })
+            })
+        };
+        meets(addr) || (wide && meets(addr + 4))
+    }
+
+    /// Alone mode's last resort (`stuck_after`): a wait passes unmet once it has blocked `after` or
+    /// more while every queue with work is blocked, the GPU has done all it was given with its
+    /// effects in guest memory, and the rest of the frame is held up behind it (a wait passed by
+    /// `hold_ms` alone since it blocked, or no op run for `after`). Only the root: a wait no other
+    /// queue has a CP write queued for that would meet it (`fed`: the waits behind such a write meet
+    /// it once its queue goes on). The first test passed the compute queues' waits for the frame
+    /// counter that the graphics queue's queued write was to set, 2 frames early, and the title
+    /// faulted 15 s later (run -181535); the second, with any queued write to the label counted,
+    /// passed nothing while the graphics queue always had the next frames' counts queued (-182149).
+    /// With no root (a cycle), the longest blocked once no op has run for twice `after`. A warning
+    /// with what it waited on and why, counted in `STUCK_PASSES` (the release checks).
+    fn stuck_pass(&mut self, after: Duration) -> bool {
+        if !self.queues.iter().all(|(q, v)| v.is_empty() || self.blocked.contains_key(q)) {
+            return false;
+        }
+        let waits: Vec<(u32, Instant, bool)> = self
+            .blocked
+            .iter()
+            .filter_map(|(&q, &t)| match self.queues.get(&q).and_then(|v| v.front()) {
+                Some(&Op::Wait { addr, wide, func, reference, mask, .. }) => Some((q, t, !self.fed(q, addr, wide, func, reference, mask))),
+                _ => None,
+            })
+            .collect();
+        let still = Duration::from_micros(crate::gpu::hitch::now_us().saturating_sub(LAST_STEP_US.load(Ordering::Relaxed)));
+        let root = waits.iter().filter(|w| w.2).min_by_key(|w| w.1).copied();
+        let Some((q, since, is_root)) = root.or_else(|| waits.iter().min_by_key(|w| w.1).copied().filter(|_| still >= 2 * after)) else {
+            return false;
+        };
+        let blocked = since.elapsed();
+        if blocked < after {
+            return false;
+        }
+        // (The guest thread past a point after all the work given: one forced if none is on its way,
+        // then waited for.)
+        let done = GUEST_M_DONE.load(Ordering::Acquire);
+        if done < self.mk {
+            if STUCK_POINT_M.load(Ordering::Relaxed) <= done {
+                let _ = self.guest_point(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None }, None, true);
+                self.stats.forced_points += 1;
+                STUCK_POINT_M.store(self.mk, Ordering::Relaxed);
+            }
+            return false;
+        }
+        let now = crate::gpu::hitch::now_us();
+        let block_us = now.saturating_sub(blocked.as_micros() as u64);
+        let held = LAST_HELD_PASS_US.load(Ordering::Relaxed) > block_us;
+        if !held && still < after {
+            return false;
+        }
+        let Some(&Op::Wait { addr, wide, func, reference, mask, walk, .. }) = self.queues.get(&q).and_then(|v| v.front()) else { return false };
+        let n = STUCK_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 40 {
+            let why = self.hold_why(addr);
+            crate::warn!(
+                "native exec: alone mode: queue {q:#x}'s wait on {addr:#x} (function {func}, reference {reference:#x}, mask {mask:#x}) passes unmet after {:.1} s at flip {} (pass {n} of the last resort; {}), no queue able to go on and the GPU done with all it was given ({}): guest memory's {:x?}, the walk's {walk:x?}, the executor's own {:x?} (fresh {}); {why}",
+                blocked.as_secs_f64(),
+                self.flips,
+                if is_root { "no other queue has a CP write queued that would meet it" } else { "each blocked wait has one: the longest blocked" },
+                if held { "the rest of the frame going on only by the hold" } else { "no op run meanwhile" },
+                guest_value(addr, wide),
+                self.wait_value(addr, wide),
+                self.is_fresh(addr, wide)
+            );
+        }
+        STUCK_PASSING.store(true, Ordering::Relaxed);
+        self.run_front(q);
+        STUCK_PASSING.store(false, Ordering::Relaxed);
+        if *STUCK_TEST_TARGET.lock() == Some((q, addr)) {
+            STUCK_TEST_DONE.store(true, Ordering::Relaxed);
+        }
+        true
     }
 
     /// Alone mode: a command processor effect (`GuestOp`). A flip's slot is reserved now (the open
@@ -18528,14 +18753,17 @@ impl Run {
                     } else if walk_ok {
                         self.stats.waits_walk_only += 1;
                         Some("the walk's value")
+                    } else if STUCK_PASSING.load(Ordering::Relaxed) {
+                        None
                     } else {
                         self.stats.waits_held_only += 1;
+                        LAST_HELD_PASS_US.store(crate::gpu::hitch::now_us(), Ordering::Relaxed);
                         Some("its own value held past 100 ms")
                     };
                     if let Some(why) = why {
                         static N: AtomicU64 = AtomicU64::new(0);
-                        if N.fetch_add(1, Ordering::Relaxed) < 40 {
-                            crate::info!("native exec: alone mode: queue {q:#x}'s wait on {addr:#x} at flip {} passed on {why} only (reference {reference:#x}, function {func}; the walk's {walk:x?}, own {own:x?} delivered {delivered}, guest memory's {:x?}; blocked {:.1} ms)", self.flips, guest_value(addr, wide), self.blocked.get(&q).map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3));
+                        if N.fetch_add(1, Ordering::Relaxed) < 120 {
+                            crate::info!("native exec: alone mode: queue {q:#x}'s wait on {addr:#x} at flip {} passed on {why} only (reference {reference:#x}, function {func}; the walk's {walk:x?}, own {own:x?} delivered {delivered} at mark {:?}, guest memory's {:x?}; blocked {:.1} ms; {})", self.flips, self.label_due.get(&addr), guest_value(addr, wide), FRONT_BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3, self.hold_why(addr));
                         }
                     }
                 }

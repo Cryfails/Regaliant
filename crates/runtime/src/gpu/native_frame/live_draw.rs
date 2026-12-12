@@ -616,7 +616,7 @@ mod tests {
     fn the_leaf_ends_an_instance_once_whoever_asks() {
         let mut r = rig();
         let cb = vk::CommandBuffer::from_raw(5);
-        let views = PassViews { area: (0, 0, 4, 4), layers: 1, colors: vec![], general: [false; 8], resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment };
+        let views = PassViews { area: (0, 0, 4, 4), layers: 1, colors: vec![], general: [false; 8], feedback: [false; 8], resolves: vec![], depth: None, depth_load: Default::default(), depth_form: super::super::targets::DepthForm::Attachment };
         let first = At { queue: 0, submit: 2, packet: 0, seq: 3 };
         let store = Arc::new(super::super::draw::color_pass::End::new(first, 7));
         r.dev.begin_tracked_rendering(cb, &views, Some(&store));

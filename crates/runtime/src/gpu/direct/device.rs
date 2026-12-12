@@ -75,6 +75,15 @@ pub(crate) struct Capabilities {
     /// supported. If this feature is not enabled, the sampleShadingEnable member of the VkPipelineMultisampleStateCreateInfo structure must be
     /// set to VK_FALSE"; a module that declares SampleRateShading, as one reading SampleId does, needs it): a pixel stage that runs for every sample.
     pub sample_rate_shading: bool,
+    /// A draw may read and write one (level, layer) cell of a colour attachment (an attachment feedback loop): all three of
+    /// VK_EXT_attachment_feedback_loop_layout's `attachmentFeedbackLoopLayout` (the image usage bit, and a non-NONE aspect mask for
+    /// `vkCmdSetAttachmentFeedbackLoopEnableEXT`, VUID-vkCmdSetAttachmentFeedbackLoopEnableEXT-attachmentFeedbackLoopLayout-08864),
+    /// VK_EXT_attachment_feedback_loop_dynamic_state's `attachmentFeedbackLoopDynamicState` (the command itself, which a draw with shader
+    /// objects needs: VUID-vkCmdSetAttachmentFeedbackLoopEnableEXT-attachmentFeedbackLoopDynamicState-08862) and VK_KHR_unified_image_layouts'
+    /// `unifiedImageLayouts` (VkAttachmentFeedbackLoopInfoEXT's `feedbackLoopEnable` may be TRUE only with it,
+    /// VUID-VkAttachmentFeedbackLoopInfoEXT-unifiedImageLayouts-10782: the attachment stays in GENERAL, the layout a storage view also
+    /// names), enabled, with the command loaded. Any one missing: false, and a draw that reads what it renders keeps its named refusal.
+    pub attachment_feedback_loop: bool,
 }
 
 impl Capabilities {
@@ -87,7 +96,7 @@ impl Capabilities {
     pub const OFF: Capabilities = Capabilities {
         geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
-        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
+        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false, attachment_feedback_loop: false,
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
         standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
         sample_location_grids: [[0; 2]; 5], sample_location_range: [0.0; 2], sample_location_bits: 0, variable_sample_locations: false,
@@ -161,6 +170,48 @@ unsafe impl vk::TaggedStructure for LegacyVertexAttributesFeatures {
 unsafe impl vk::ExtendsDeviceCreateInfo for LegacyVertexAttributesFeatures {}
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for LegacyVertexAttributesFeatures {}
 
+/// `VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR` (VK_KHR_unified_image_layouts). The `ash` this port builds with predates the extension, so the
+/// structure is declared here with the layout and `sType` the Vulkan registry gives it
+/// (`VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR = 1000527000`: the registry numbers VK_KHR_unified_image_layouts
+/// as extension 528, and an enum of extension n is 1000000000 + (n - 1) * 1000 + its offset, 0 for the first; the members are the reference page's). Members: `unifiedImageLayouts`, then
+/// `unifiedImageLayoutsVideo` (a video feature, never asked for: left FALSE).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct UnifiedImageLayoutsFeatures {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    unified_image_layouts: vk::Bool32,
+    unified_image_layouts_video: vk::Bool32,
+}
+
+impl Default for UnifiedImageLayoutsFeatures {
+    fn default() -> Self {
+        Self { s_type: <Self as vk::TaggedStructure>::STRUCTURE_TYPE, p_next: std::ptr::null_mut(), unified_image_layouts: vk::FALSE, unified_image_layouts_video: vk::FALSE }
+    }
+}
+
+// SAFETY: `#[repr(C)]` with `s_type` and `p_next` first, `s_type` the registry value; it extends the device create info and the features
+// query as the extension's specification says.
+unsafe impl vk::TaggedStructure for UnifiedImageLayoutsFeatures {
+    const STRUCTURE_TYPE: vk::StructureType = vk::StructureType::from_raw(1_000_527_000);
+}
+unsafe impl vk::ExtendsDeviceCreateInfo for UnifiedImageLayoutsFeatures {}
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for UnifiedImageLayoutsFeatures {}
+unsafe impl Send for UnifiedImageLayoutsFeatures {}
+unsafe impl Sync for UnifiedImageLayoutsFeatures {}
+
+const UNIFIED_IMAGE_LAYOUTS: &CStr = c"VK_KHR_unified_image_layouts";
+const FEEDBACK_LOOP_LAYOUT: &CStr = c"VK_EXT_attachment_feedback_loop_layout";
+const FEEDBACK_LOOP_DYNAMIC_STATE: &CStr = c"VK_EXT_attachment_feedback_loop_dynamic_state";
+
+/// `vkCmdSetAttachmentFeedbackLoopEnableEXT(commandBuffer, aspectMask)`, loaded when the device enables the extension.
+pub(in crate::gpu) type SetFeedbackLoopEnable = unsafe extern "system" fn(vk::CommandBuffer, vk::ImageAspectFlags);
+static FEEDBACK_LOOP_ENABLE: std::sync::OnceLock<SetFeedbackLoopEnable> = std::sync::OnceLock::new();
+
+pub(in crate::gpu) fn set_feedback_loop_enable() -> Option<SetFeedbackLoopEnable> {
+    FEEDBACK_LOOP_ENABLE.get().copied()
+}
+
 const LEGACY_VERTEX_ATTRIBUTES: &CStr = c"VK_EXT_legacy_vertex_attributes";
 const LINE_RASTERIZATION_EXT: &CStr = c"VK_EXT_line_rasterization";
 const LINE_RASTERIZATION_KHR: &CStr = c"VK_KHR_line_rasterization";
@@ -188,6 +239,9 @@ pub(in crate::gpu) struct Report {
     pub list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
     pub bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
     pub line: vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>,
+    pub feedback_layout: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>,
+    pub feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>,
+    pub unified: UnifiedImageLayoutsFeatures,
     /// VK_EXT_sample_locations' properties (counts, grid, precision, range): asked only where the extension and its dynamic state are, else zero.
     pub locs: vk::PhysicalDeviceSampleLocationsPropertiesEXT<'static>,
     pub loc_grids: [[u32; 2]; 5],
@@ -210,6 +264,9 @@ pub(in crate::gpu) struct Enable {
     clamp_control: DepthClampControlFeatures,
     list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
     bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
+    feedback_layout: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>,
+    feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>,
+    unified: UnifiedImageLayoutsFeatures,
     has_eds3: bool,
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
     /// (`FragStencilRefEXT`, `rdna::translate::mem::mrtz`).
@@ -250,6 +307,9 @@ impl Enable {
         let mut clamp_control = DepthClampControlFeatures::new(false);
         let mut list_restart = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
         let mut bias_control = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
+        let mut feedback_layout = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default();
+        let mut feedback_dynamic = vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default();
+        let mut unified = UnifiedImageLayoutsFeatures::default();
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         {
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut object);
@@ -290,6 +350,16 @@ impl Enable {
             if has(c"VK_EXT_depth_bias_control") {
                 features = features.push_next(&mut bias_control);
             }
+            // (Each feature only where its extension is offered; the attachment feedback loop is usable only with all three.)
+            if has(FEEDBACK_LOOP_LAYOUT) {
+                features = features.push_next(&mut feedback_layout);
+            }
+            if has(FEEDBACK_LOOP_DYNAMIC_STATE) {
+                features = features.push_next(&mut feedback_dynamic);
+            }
+            if has(UNIFIED_IMAGE_LAYOUTS) {
+                features = features.push_next(&mut unified);
+            }
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
         }
         // VK_EXT_sample_locations: its properties (counts, grid, precision, range), asked only where the extension and its dynamic state are.
@@ -308,7 +378,7 @@ impl Enable {
                 }
             }
         }
-        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids })
+        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, feedback_layout, feedback_dynamic, unified, locs, loc_grids })
     }
 
     /// What the device enables, from what it reports: the queried feature structures (`Report`), the names of the extensions it offers
@@ -320,7 +390,7 @@ impl Enable {
         limits: &vk::PhysicalDeviceLimits,
         report: Report,
     ) -> Option<Self> {
-        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids } = report;
+        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, feedback_layout, feedback_dynamic, unified, locs, loc_grids } = report;
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         if object.shader_object == vk::FALSE {
@@ -365,6 +435,10 @@ impl Enable {
             large_points: core.large_points != vk::FALSE,
             point_size_range: limits.point_size_range,
             sample_rate_shading: core.sample_rate_shading != vk::FALSE,
+            attachment_feedback_loop: has(FEEDBACK_LOOP_LAYOUT) && has(FEEDBACK_LOOP_DYNAMIC_STATE) && has(UNIFIED_IMAGE_LAYOUTS)
+                && feedback_layout.attachment_feedback_loop_layout != vk::FALSE
+                && feedback_dynamic.attachment_feedback_loop_dynamic_state != vk::FALSE
+                && unified.unified_image_layouts != vk::FALSE,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -405,6 +479,9 @@ impl Enable {
                 .depth_bias_control(capabilities.depth_bias_float)
                 .float_representation(capabilities.depth_bias_float)
                 .depth_bias_exact(capabilities.depth_bias_float),
+            feedback_layout: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default().attachment_feedback_loop_layout(capabilities.attachment_feedback_loop),
+            feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default().attachment_feedback_loop_dynamic_state(capabilities.attachment_feedback_loop),
+            unified: UnifiedImageLayoutsFeatures { unified_image_layouts: vk::Bool32::from(capabilities.attachment_feedback_loop), ..Default::default() },
             capabilities,
             has_eds3,
             stencil_export: has(c"VK_EXT_shader_stencil_export"),
@@ -429,6 +506,9 @@ impl Enable {
             (self.capabilities.sample_locations, ext::sample_locations::NAME),
             (self.capabilities.list_restart, c"VK_EXT_primitive_topology_list_restart"),
             (self.capabilities.depth_bias_float, c"VK_EXT_depth_bias_control"),
+            (self.capabilities.attachment_feedback_loop, FEEDBACK_LOOP_LAYOUT),
+            (self.capabilities.attachment_feedback_loop, FEEDBACK_LOOP_DYNAMIC_STATE),
+            (self.capabilities.attachment_feedback_loop, UNIFIED_IMAGE_LAYOUTS),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -480,6 +560,11 @@ impl Enable {
         if self.capabilities.depth_bias_float {
             info = info.push_next(&mut self.bias_control);
         }
+        if self.capabilities.attachment_feedback_loop {
+            info = info.push_next(&mut self.feedback_layout);
+            info = info.push_next(&mut self.feedback_dynamic);
+            info = info.push_next(&mut self.unified);
+        }
         info
     }
 
@@ -523,6 +608,17 @@ impl Enable {
                     let _ = DEPTH_BIAS2.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), SetDepthBias2>(f) });
                 }
             }
+            if features.capabilities.attachment_feedback_loop {
+                // SAFETY: the name is the extension's command and the device enabled it; the signature is the specification's. A device that
+                // does not give the command offers no feedback loop.
+                let f = unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdSetAttachmentFeedbackLoopEnableEXT".as_ptr()) };
+                match f {
+                    Some(f) => {
+                        let _ = FEEDBACK_LOOP_ENABLE.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), SetFeedbackLoopEnable>(f) });
+                    }
+                    None => features.capabilities.attachment_feedback_loop = false,
+                }
+            }
             let shaders = ext::shader_object::Device::new(instance, device);
             crate::gpu::vk::defer::register_shader_objects(&shaders);
             Device { shaders, capabilities: features.capabilities, cache: Default::default(), store: None }
@@ -558,6 +654,9 @@ impl Report {
             list_restart: Default::default(),
             bias_control: Default::default(),
             line: Default::default(),
+            feedback_layout: Default::default(),
+            feedback_dynamic: Default::default(),
+            unified: Default::default(),
             locs: Default::default(),
             loc_grids: [[0; 2]; 5],
         };
@@ -573,6 +672,9 @@ impl Report {
         on(&mut report.list_restart);
         on(&mut report.bias_control);
         on(&mut report.line);
+        on(&mut report.feedback_layout);
+        on(&mut report.feedback_dynamic);
+        on(&mut report.unified);
         // The properties of a device that offers sixteenths-precise locations over the whole unit square, any count, a grid of two.
         report.locs.sample_location_sub_pixel_bits = 4;
         report.locs.sample_location_coordinate_range = [0.0, 0.9375];
@@ -644,8 +746,9 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        // (The shader object device's twelve, with the line rasterization features of a device that offers a line mode.)
-        assert_eq!(t.len(), 13);
+        // (The shader object device's twelve, with the line rasterization features of a device that offers a line mode, and the three
+        // structures of the attachment feedback loop.)
+        assert_eq!(t.len(), 16);
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
     }
@@ -660,7 +763,7 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        assert_eq!(t.len(), 11);
+        assert_eq!(t.len(), 14);
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
         // Reported off while offered: the same.
@@ -692,5 +795,39 @@ mod tests {
         let enable = Enable::from_report(|n| n == ext::shader_object::NAME, &on, &limits, Report::all_on()).expect("shader objects offered");
         assert!(enable.capabilities.sample_rate_shading);
         assert!(!Capabilities::OFF.sample_rate_shading);
+    }
+
+    /// covcb2t2m3 (G372): `Capabilities::attachment_feedback_loop` is the three features together, each of them reported and its extension offered. Made-up reports: each
+    /// feature alone, each pair, all, none, and all three reported with one extension not offered. Only all three, offered and reported, turns it on, and then the
+    /// device chain holds the three structures and the three extension names; otherwise none of them.
+    #[test]
+    fn covcb2t2m3_feedback_caps_from_made_up_reports() {
+        let limits = vk::PhysicalDeviceLimits::default();
+        let core = core();
+        let names = [c"VK_EXT_attachment_feedback_loop_layout", c"VK_EXT_attachment_feedback_loop_dynamic_state", c"VK_KHR_unified_image_layouts"];
+        for reported in 0..8u32 {
+            let mut report = Report::all_on();
+            report.feedback_layout = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default().attachment_feedback_loop_layout(reported & 1 != 0);
+            report.feedback_dynamic = vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default().attachment_feedback_loop_dynamic_state(reported & 2 != 0);
+            report.unified = UnifiedImageLayoutsFeatures { unified_image_layouts: vk::Bool32::from(reported & 4 != 0), ..Default::default() };
+            let mut enable = Enable::from_report(|_| true, &core, &limits, report).expect("shader objects offered");
+            assert_eq!(enable.capabilities.attachment_feedback_loop, reported == 7, "reported {reported:03b}");
+            let listed: Vec<_> = enable.names().filter(|n| names.contains(n)).collect();
+            assert_eq!(listed.len(), if reported == 7 { 3 } else { 0 }, "reported {reported:03b}");
+            let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
+            let t = types(&info);
+            assert_eq!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT.as_raw()), reported == 7);
+            assert_eq!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT.as_raw()), reported == 7);
+            assert_eq!(t.contains(&1_000_527_000), reported == 7, "the unified image layouts structure");
+        }
+        // An extension that is not offered keeps its feature off whatever the report says.
+        for missing in names {
+            let enable = Enable::from_report(|n| n != missing, &core, &limits, Report::all_on()).expect("shader objects offered");
+            assert!(!enable.capabilities.attachment_feedback_loop, "{missing:?}");
+        }
+        let all = Enable::from_report(|_| true, &core, &limits, Report::all_on()).expect("shader objects offered");
+        assert!(all.capabilities.attachment_feedback_loop);
+        assert!(!Capabilities::OFF.attachment_feedback_loop);
+        assert!(!Capabilities::default().attachment_feedback_loop);
     }
 }

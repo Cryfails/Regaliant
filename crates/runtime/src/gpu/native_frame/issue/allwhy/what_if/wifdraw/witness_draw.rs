@@ -151,7 +151,7 @@ impl NativeRig {
         self.rec.image_uses(&[ImageUse::color(surface.image, (0, 1))]);
         let cb = self.rec.cmd();
         let view = PassViews {
-            area: rect, layers: 1, colors: vec![Some((surface.view, ColorLoad::Clear([0; 4])))], general: [false; 8],
+            area: rect, layers: 1, colors: vec![Some((surface.view, ColorLoad::Clear([0; 4])))], general: [false; 8], feedback: [false; 8],
             resolves: Vec::new(), depth: None, depth_load: DepthLoad::default(), depth_form: DepthForm::Attachment,
         };
         self.lane.dev.begin_rendering(cb, &view);

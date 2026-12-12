@@ -122,7 +122,7 @@ use super::compute::{At, GuestRange};
 use super::detile::{NativeLayout, Refusal, SurfaceDesc};
 use super::metaclear;
 use super::issue::arena::RangeSet;
-use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, RefillUse, Span, Surface, Unrun, Use, hole};
+use super::issue::seam::{Arena, Area, BufRef, CompareFacts, DumpFacts, FeedbackAsk, FrameStart, Hole, ImageStore, ImageUses, Io, PrevWrites, Recorder, RefillUse, Span, Surface, Unrun, Use, hole};
 
 #[inline(always)]
 pub(super) fn texture_used_watched(images: &mut dyn ImageStore, io: &mut Io<'_>, words: &[u32; 8], write: bool,
@@ -749,8 +749,26 @@ struct Entry {
     samples: u32,
     /// A multisampled colour image made with the storage use (the engine's kernels can write and read its fragments); false for a plain image.
     msaa_storage: bool,
+    /// Whether a draw may read the cell of this image it renders into (`draw::bind_texture`): decided by the image's own life, see [`Feedback`].
+    feedback: Feedback,
     /// A multisampled depth image made with `SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT` (`msaaimg::create_flags`): it can be rendered under custom locations.
     locations: bool,
+}
+
+/// The attachment feedback loop (VK_EXT_attachment_feedback_loop_layout) state of an image. A usage bit cannot be added to a live image, so an
+/// image a draw feeds back is made again with it (`NativeImages::regrow`), once in its life; every other image is made as it always was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum Feedback {
+    /// Never asked for: made without `ATTACHMENT_FEEDBACK_LOOP`.
+    #[default]
+    No,
+    /// A draw met the image's own colour cell as its texture on a device that offers the loop (`ImageStore::want_feedback`): the next bind of
+    /// the target makes the image again with the usage bit.
+    Asked,
+    /// Made with `ATTACHMENT_FEEDBACK_LOOP` (and COLOR_ATTACHMENT, SAMPLED).
+    Made,
+    /// Made again for the loop and the device did not list the usage for its shape: the draw keeps its named refusal.
+    Unavailable,
 }
 
 /// An image of a base that another shape (format or size) of the same memory took the place of: its ledger rows, and
@@ -1550,6 +1568,19 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn texture_pre_draw_copy(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], uses: ImageUses) -> Result<Surface, &'static str> {
         self.pre_draw_copy(io, tsharp, uses)
+    }
+
+    fn want_feedback(&mut self, base: u64) -> FeedbackAsk {
+        let Some(e) = self.active.surfaces.get_mut(&base) else { return FeedbackAsk::Unavailable };
+        match e.feedback {
+            Feedback::Made => FeedbackAsk::Ready,
+            // One sample and no volume: the usage is a plain colour image's (`build_with_target`); the mark lives and dies with the entry.
+            Feedback::No if e.samples == 1 && !e.volume && e.aspect == vk::ImageAspectFlags::COLOR => {
+                e.feedback = Feedback::Asked;
+                FeedbackAsk::Remake
+            }
+            Feedback::No | Feedback::Asked | Feedback::Unavailable => FeedbackAsk::Unavailable,
+        }
     }
 
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {

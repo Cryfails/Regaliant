@@ -783,6 +783,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // the GPU for every other queue's recorded last use of it; the old image is then buried, and a use of it by that call after the
         // reshape is refused by name, `surface_used_after_reshape`, never sent to an image no one reads.)
         let depth_layout = self.preflight_growth(base, layers, locations, io.rec)?;
+        let feedback_remake = self.active.surfaces.get(&base).is_some_and(|e| e.feedback == Feedback::Asked);
         let Some(old) = self.surf_remove(&base) else { return Ok(()) };
         // The copied layers hold what the old image held, so their ledger stays what it was: a clear `create` makes of
         // the new image records every layer, the copied ones too, and would drop a refused writer of one of them.
@@ -831,7 +832,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // A larger image over a sparse one carries its units' state: the old layers' binds are what they are (`sparse::make::carry_units`).
         self.sparse.carry = self.sparse_units_of(old.sparse);
+        // A feedback remake (`Feedback::Asked`) or an image that already has the loop's usage is made with it (`build_with_target`).
+        self.active.feedback_maker = matches!(old.feedback, Feedback::Asked | Feedback::Made);
         let made = self.create(io, plan);
+        self.active.feedback_maker = false;
         self.sparse.carry = None;
         self.depth_bindings.depth_pattern = pattern;
         if let Err(e) = made {
@@ -902,7 +906,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.bury(old);
         self.contents.grown += 1;
         self.refill_carry_growth(base, old_image, image);
-        self.fill_line(if locations && from == to {
+        let feedback = self.active.surfaces.get(&base).map(|e| e.feedback);
+        self.fill_line(if feedback_remake && from == to {
+            format!("remake surface {base:#x}: {from} layers for the attachment feedback loop ({feedback:?}), {} MiB copied on the GPU", bytes >> 20)
+        } else if locations && from == to {
             format!("remake surface {base:#x}: {from} layers with the sample locations flag, {} MiB copied on the GPU", bytes >> 20)
         } else {
             format!("grow surface {base:#x}: {from} -> {to} layers, {} MiB copied on the GPU", bytes >> 20)

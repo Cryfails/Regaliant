@@ -175,6 +175,7 @@ fn entry(base: u64, n: u64) -> Entry {
         samples: 1,
         locations: false,
         msaa_storage: false,
+        feedback: Feedback::No,
         alias_holes: AliasHoles::default(),
     }
 }
@@ -1028,4 +1029,37 @@ fn a_waiting_sparse_image_does_not_hold_the_plain_images_behind_it() {
     assert_eq!(s.reap_with(&Gate::open(), &Rep::one(0, 40 * GIB)).sent, 1);
     assert_eq!(recv(&rx).1, vec![7]);
     finish(s, &dev);
+}
+
+/// covcb2t2m3 R4: the store answers a draw that feeds a cell back by the entry's own life. A plain colour image asks for one remake (`Remake`, the mark moves to `Asked`);
+/// once made with the usage (`Made`) it is `Ready`; one that was remade and got no usage (`Unavailable`), a second ask while `Asked`, a multisampled image, a volume,
+/// a depth image and a base the store does not hold are `Unavailable` and ask for nothing (no remake per draw).
+#[test]
+fn covcb2t2m3_want_feedback_follows_the_entrys_life() {
+    use crate::gpu::native_frame::issue::seam::{FeedbackAsk, ImageStore};
+    let mut s = store();
+    let mut put = |n: u64, f: &dyn Fn(&mut Entry)| {
+        let mut e = entry(base_of(n), n);
+        f(&mut e);
+        s.surf_insert(base_of(n), e);
+    };
+    put(1, &|_| {});
+    put(2, &|e| e.feedback = Feedback::Made);
+    put(3, &|e| e.feedback = Feedback::Unavailable);
+    put(4, &|e| e.samples = 4);
+    put(5, &|e| e.volume = true);
+    put(6, &|e| e.aspect = vk::ImageAspectFlags::DEPTH);
+    let ask = |s: &mut NativeImages, n: u64| s.want_feedback(base_of(n));
+    assert_eq!(ask(&mut s, 1), FeedbackAsk::Remake);
+    assert_eq!(s.active.surfaces.get(&base_of(1)).map(|e| e.feedback), Some(Feedback::Asked));
+    assert_eq!(ask(&mut s, 1), FeedbackAsk::Unavailable, "the remake is asked once");
+    assert_eq!(ask(&mut s, 2), FeedbackAsk::Ready);
+    for n in [3, 4, 5, 6, 99] {
+        assert_eq!(ask(&mut s, n), FeedbackAsk::Unavailable, "{n}");
+    }
+    for n in [3, 4, 5, 6] {
+        assert_eq!(s.active.surfaces.get(&base_of(n)).map(|e| e.feedback), Some(if n == 3 { Feedback::Unavailable } else { Feedback::No }), "{n}: nothing was marked");
+    }
+    // (The entries are null-handle stand-ins: the store's teardown would free them on a device the test does not have.)
+    std::mem::forget(s);
 }

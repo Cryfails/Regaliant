@@ -75,6 +75,9 @@ pub(super) struct ActiveImages {
     /// The image being made is made by a store-only view (a view that reads nothing): the holes of its old bytes are not holes of
     /// the storing command, only of a later read of what the store did not write (`defer_start_holes`).
     pub(super) store_only_maker: bool,
+    /// The image being made is the new image of a feedback remake (`NativeImages::regrow` with the entry's `feedback_wanted`): made with
+    /// `ATTACHMENT_FEEDBACK_LOOP` in its usage (`build_with_target`), once; read and cleared there like `store_only_maker`.
+    pub(super) feedback_maker: bool,
     pub(super) surfaces: HashMap<u64, Entry>,
     /// Where the images' device memory is (`memplace`): blocks with free lists, dedicated allocations where the device asks. The
     /// one placer of the process, shared with the worker's and the picture's images (the allocation count is the device's).
@@ -1380,6 +1383,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         };
+        // The image of a feedback remake (`regrow` of an entry whose `feedback_wanted` is set) takes ATTACHMENT_FEEDBACK_LOOP too (Vulkan,
+        // VK_EXT_attachment_feedback_loop_layout: "VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT specifies that an image can be used as a color
+        // or depth/stencil attachment with feedback loop enabled", valid with COLOR_ATTACHMENT and SAMPLED, VUID-VkRenderingAttachmentInfo-imageView-10780):
+        // a one-sample colour image that is no volume, where the device lists the usage for the shape (one `vkGetPhysicalDeviceImageFormatProperties`
+        // call, once per image remade). Every other image is made as it always was. The entry's `feedback` says whether it took it.
+        let feedback_maker = std::mem::take(&mut self.active.feedback_maker);
+        let spec = {
+            let loop_offered = c.direct.as_ref().is_some_and(|d| d.capabilities.attachment_feedback_loop);
+            let usage = createinfo::feedback_usage(spec.usage, feedback_maker && ms.is_none() && !depth && !p.volume, loop_offered, |with| unsafe {
+                c.instance.get_physical_device_image_format_properties(c.pdev, spec.format, spec.image_type, spec.tiling, with, spec.flags).is_ok()
+            });
+            CreateSpec { usage, ..spec }
+        };
         // An image of a format with an sRGB twin is made viewable as the twin only when the guest image has been read through a force-degamma
         // sampler (`srgb_family`, `srgbpair.rs`); every other image is made plain, as it always was. A depth image, a multisampled one and a
         // sparse one (made below without a format list) have no twin.
@@ -1648,6 +1664,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 samples: p.samples,
                 locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
+                feedback: if spec.usage.contains(vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT) { Feedback::Made } else if feedback_maker { Feedback::Unavailable } else { Feedback::No },
             };
         if depth && (p.samples > 1 || (start_hole.is_some() && p.depth_layout.is_some_and(|p| !p.depth.is_plain()))) {
             self.restore_saved_depth(io, p, &mut entry);

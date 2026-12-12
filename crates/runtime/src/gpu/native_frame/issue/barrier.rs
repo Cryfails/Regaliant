@@ -343,10 +343,22 @@ pub enum ImageIntent {
     /// The attachment's one level, first layer and layer count (`ImageUse::color_level`). `general`: the draw also samples (or stores to) other
     /// cells of the image, so the image is held in GENERAL, the layout both uses may name (`ImageUse::shared`, `draw::Group::shared`).
     ColorAttachment { level: u32, first: u32, count: u32, general: bool },
+    /// The depth and stencil attachment of an instance whose draws also sample other levels or layers of the image than the one rendered: the
+    /// image is held in GENERAL (Vulkan, Resource Creation, "Image layout is per-image subresource": GENERAL supports every kind of device
+    /// access, and a subresource other than the attachment's is no overlap, Render Pass, "Non-Overlapping Access Between Resources"). The step
+    /// before it is never dropped for being the same layout: the pass before wrote a level this one may read (`DepthForm::General`).
+    DepthGeneral,
 }
 
 impl ImageIntent {
     pub fn step(self, state: Option<ImgState>, u: Use, aspect: vk::ImageAspectFlags) -> (Option<ImgStep>, ImgState) {
+        if let Self::DepthGeneral = self {
+            let st = state.unwrap_or(ImgState { layout: vk::ImageLayout::UNDEFINED, last: None });
+            let after = ImgState { layout: vk::ImageLayout::GENERAL, last: Some(u) };
+            let step = (st.layout != vk::ImageLayout::GENERAL || st.last.is_some())
+                .then_some(ImgStep { old: st.layout, new: vk::ImageLayout::GENERAL, after_write: st.last.is_some_and(writes), locations: None, range: Subresources::WHOLE });
+            return (step, after);
+        }
         let layout = match self {
             Self::ColorAttachment { general: true, .. } => vk::ImageLayout::GENERAL,
             _ => layout_of(u, aspect),
@@ -364,7 +376,7 @@ impl ImageIntent {
     pub fn initialization(self) -> Option<Initialize> {
         match self {
             Self::Initialize(init) => Some(init),
-            Self::Preserve | Self::AttachmentClear | Self::ColorAttachment { .. } => None,
+            Self::Preserve | Self::AttachmentClear | Self::ColorAttachment { .. } | Self::DepthGeneral => None,
         }
     }
 }
@@ -2091,6 +2103,26 @@ mod tests {
         // Storage write then colour target: a layout change that waits.
         let (s, _) = image_step(Some(st), Use::Color, C);
         assert_eq!(s.map(|x| x.after_write), Some(true));
+    }
+
+    /// covcb2t2m3 R5: a depth attachment held in GENERAL (`ImageIntent::DepthGeneral`, another level of it is sampled): the first use changes the layout, a pass
+    /// after a pass in the same layout still waits for the level the earlier one wrote (the plain depth-only rule would drop it), and the next use of another
+    /// kind changes the layout back and waits. A plain depth image is unchanged (above).
+    #[test]
+    fn covcb2t2m3_a_general_depth_pass_after_a_general_depth_pass_keeps_its_step() {
+        const D: vk::ImageAspectFlags = vk::ImageAspectFlags::DEPTH;
+        let write = Use::Depth { write: true };
+        let g = vk::ImageLayout::GENERAL;
+        let (first, st) = ImageIntent::DepthGeneral.step(None, write, D);
+        assert_eq!(first, Some(ImgStep { old: vk::ImageLayout::UNDEFINED, new: g, after_write: false, locations: None, range: Subresources::WHOLE }));
+        assert_eq!(st, ImgState { layout: g, last: Some(write) });
+        let (second, st) = ImageIntent::DepthGeneral.step(Some(st), write, D);
+        assert_eq!(second, Some(ImgStep { old: g, new: g, after_write: true, locations: None, range: Subresources::WHOLE }), "the same layout is no reason to drop it");
+        let (back, _) = ImageIntent::Preserve.step(Some(st), write, D);
+        assert_eq!(back.map(|x| (x.old, x.new, x.after_write)), Some((g, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true)));
+        // A plain depth pass after a plain depth pass is dropped, as before.
+        let (_, d) = ImageIntent::Preserve.step(None, write, D);
+        assert!(ImageIntent::Preserve.step(Some(d), write, D).0.is_none());
     }
 
     #[test]

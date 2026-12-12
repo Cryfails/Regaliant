@@ -3075,6 +3075,11 @@ impl ImageStore for LockedImages {
         Self::fetched(&mut self.fetched, r)
     }
 
+    /// The feedback loop's usage is the image's own: the store marks it (the draw lane's retry makes the image again).
+    fn want_feedback(&mut self, base: u64) -> crate::gpu::native_frame::issue::seam::FeedbackAsk {
+        self.shared.lock_images().0.want_feedback(base)
+    }
+
     /// The write's proven cover reaches the store as it is (the trait default would book `Must::Whole` for every write).
     fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: crate::gpu::native_frame::images::Must) {
         let mut g = self.shared.lock_images();

@@ -3074,7 +3074,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // A multisampled depth image rendered under custom sample locations has the flag for them (`msaaimg::create_flags`): one made without it
             // is made again, with its layers and contents (`regrow`), the first time it is so rendered.
             let remake = depth && self.depth_bindings.depth_pattern.is_some_and(|(_, custom)| custom) && e.samples > 1 && !e.locations;
-            if e.layers < t.layers || remake {
+            // A colour image a draw asked to feed back (`want_feedback`) is made again, once, with the loop's usage bit (`regrow`).
+            let feedback_remake = !depth && e.feedback == Feedback::Asked;
+            if e.layers < t.layers || remake || feedback_remake {
                 if let Err(why) = self.regrow(io, t.base, t.layers.max(e.layers), remake) {
                     return Err(self.put_back_planes(planes, why));
                 }

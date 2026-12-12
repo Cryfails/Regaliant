@@ -196,6 +196,7 @@ pub(in crate::gpu::native_frame::images) fn entry(base: u64, layout: NativeLayou
         samples: 1,
         locations: false,
         msaa_storage: false,
+        feedback: Feedback::No,
     }
 }
 

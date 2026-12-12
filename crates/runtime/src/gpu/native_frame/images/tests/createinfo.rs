@@ -393,3 +393,22 @@ fn the_start_is_the_upload_or_the_pattern_never_a_zero_stand_in() {
         }
     }
 }
+
+/// covcb2t2m3 R4: the usage an image is made with for the attachment feedback loop. Only a wanted remake, on a device that offers the loop, of an image with both
+/// COLOR_ATTACHMENT and SAMPLED, whose usage the device lists, gets ATTACHMENT_FEEDBACK_LOOP (VUID-VkRenderingAttachmentInfo-imageView-10780); the format query is
+/// not asked in any other case; every other request is made with its usage as before.
+#[test]
+fn covcb2t2m3_feedback_usage_is_added_only_for_a_wanted_offered_listed_image() {
+    let both = U::COLOR_ATTACHMENT | U::SAMPLED | U::TRANSFER_SRC;
+    let plus = both | U::ATTACHMENT_FEEDBACK_LOOP_EXT;
+    let asked = Cell::new(0);
+    let list = |yes: bool| { let asked = &asked; move |_: U| { asked.set(asked.get() + 1); yes } };
+    assert_eq!(feedback_usage(both, true, true, list(true)), plus);
+    assert_eq!(asked.get(), 1);
+    assert_eq!(feedback_usage(both, true, true, list(false)), both, "the device does not list it: the image stays as it was");
+    for (usage, wanted, offered) in [(both, false, true), (both, true, false), (U::SAMPLED, true, true), (U::COLOR_ATTACHMENT, true, true), (both, false, false)] {
+        asked.set(0);
+        assert_eq!(feedback_usage(usage, wanted, offered, list(true)), usage);
+        assert_eq!(asked.get(), 0, "no query when nothing changes");
+    }
+}

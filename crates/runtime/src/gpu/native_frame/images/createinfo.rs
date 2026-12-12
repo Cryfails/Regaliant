@@ -130,6 +130,18 @@ pub(in crate::gpu::native_frame::images) fn usage_by_features(features: vk::Form
     if volume { u & !vk::ImageUsageFlags::COLOR_ATTACHMENT } else { u }
 }
 
+/// The usage of an image made for the attachment feedback loop: `usage` with ATTACHMENT_FEEDBACK_LOOP when `wanted` (a feedback remake of a one-sample
+/// colour image that is no volume), the device offers the loop (`Capabilities::attachment_feedback_loop`), the usage has COLOR_ATTACHMENT and SAMPLED
+/// (Vulkan, VUID-VkRenderingAttachmentInfo-imageView-10780: the loop's usage with COLOR_ATTACHMENT, and SAMPLED or INPUT_ATTACHMENT), and the device lists
+/// the usage for the shape (`listed`, one `vkGetPhysicalDeviceImageFormatProperties` call, asked only then). Else `usage` itself: every other image is made as before.
+pub(in crate::gpu::native_frame::images) fn feedback_usage(usage: vk::ImageUsageFlags, wanted: bool, loop_offered: bool, listed: impl FnOnce(vk::ImageUsageFlags) -> bool) -> vk::ImageUsageFlags {
+    if !wanted || !loop_offered || !usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED) {
+        return usage;
+    }
+    let with = usage | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+    if listed(with) { with } else { usage }
+}
+
 /// The create info of a request on a device that offers `features` for the format and, for a cube compatible shape, whatever
 /// `cube_limits(usage)` answers (asked only for such a shape, and only after the usage is known). A cube T# whose image the device
 /// cannot make cube compatible is refused by name (`image_cube_compatible_unsupported`); a square array that only could be read as a

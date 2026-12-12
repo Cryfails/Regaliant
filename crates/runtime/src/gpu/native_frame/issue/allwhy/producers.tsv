@@ -6013,7 +6013,6 @@
 1	native_frame/targets.rs	draw_fields_into	propagation	==3{refuse(refusal::CONSERVATIVE_Z_EXPORT_RESERVED)?
 1	native_frame/targets.rs	draw_fields_into	propagation	=pops_request(shader){refuse(name)?
 1	native_frame/targets.rs	draw_fields_into	propagation	regs,0x28804)){refuse(name)?
-1	native_frame/targets.rs	pops_checks	propagation	!=0{refuse(refusal::DB_SHADER_ORDER_UNMODELED)?
 1	native_frame/targets.rs	pops_checks	propagation	7>4{refuse(refusal::POPS_OVERLAP_SAMPLES_RESERVED)?
 1	native_frame/targets.rs	pops_delivery	return	Err(rdna::translate::pops::INPUT_UNAVAILABLE)
 1	native_frame/targets.rs	pops_form	propagation	&'staticstr>{pops_request(shader)?

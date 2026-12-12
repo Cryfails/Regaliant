@@ -210,9 +210,14 @@ pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
         "es_gs_pgm_hi_words_have_no_draw_consumer" => {
             Some((|| *std::sync::OnceLock::get_or_init(&ES_GS_HI_NO_CONSUMER, crate::gpu::native_frame::stagedecode::r8_tests::es_gs_pgm_hi_words_have_no_draw_consumer)) as fn() -> bool)
         }
+        "exec_if_overlapped_has_no_draw_consumer" => {
+            Some((|| *std::sync::OnceLock::get_or_init(&EXEC_OVERLAP_NO_CONSUMER, crate::gpu::native_frame::targets::tests::exec_if_overlapped_has_no_draw_consumer)) as fn() -> bool)
+        }
         _ => None,
     })
 }
+
+static EXEC_OVERLAP_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 static ES_GS_HI_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 

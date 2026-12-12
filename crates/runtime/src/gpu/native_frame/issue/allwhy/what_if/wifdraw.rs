@@ -812,12 +812,11 @@ impl Visit<'_> {
     pub(crate) fn pops_field_evaluation(&mut self, rule: DrawRule, class: &'static str) -> Option<Evaluation<'_, On>> {
         let prerequisite = match rule.id() {
             "draw.pops.overlap_samples" => "ordered pixel shader enabled",
-            "draw.pops.exec_if_overlapped" => "DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED",
             _ => return None,
         };
         let row = RowKey { family: "wifdraw", owner: "targets.rs::pops_checks", check: rule.id(), part: "0", prerequisite };
         self.evaluation(row, "unknown_shader_control_field", class, Provenance::Varied {
-            domain: "DB_SHADER_CONTROL: three sample bits or one execution bit",
+            domain: "DB_SHADER_CONTROL: three sample bits",
             representative: class, preserved: "the enabled ordered path when required",
         }, 0, "pixel_order")
     }

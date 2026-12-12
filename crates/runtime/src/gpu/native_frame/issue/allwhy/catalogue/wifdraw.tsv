@@ -637,7 +637,7 @@ images/target_spec.rs::bind_color_with	draw.target.color_bind_and_refill	color t
 images/target_spec.rs::bind_depth_with	draw.target.depth_bind_and_refill	depth target description, stencil_backing, initial_contents and refill_result	E	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	route/occurrence	visit
 images/target_spec.rs::target_with_clear	draw.target.initial_contents	target materialization and view success; reshape_alias, saved_compressed_color, create_or_restore, import_planes, view_creation	T/E	AMD AddrLib AddrSwizzleMode and Gfx10Lib::HwlComputeSurfaceInfo	route/occurrence	visit
 targets.rs::pops_checks	draw.pops.overlap_samples	ordered pixel shader enabled	V	AMD gfx103 DB_SHADER_CONTROL.OVERLAP_SAMPLE_COUNT	0	visit
-targets.rs::pops_checks	draw.pops.exec_if_overlapped	DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED	V	AMD gfx103 DB_SHADER_CONTROL and RDNA2 ISA 3.12.2	0	visit
+targets.rs::pops_checks	draw.pops.exec_if_overlapped	DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED	V	AMD gfx103 DB_SHADER_CONTROL and RDNA2 ISA 3.12.2	0	RETIRED
 targets.rs::PopsRequest::resolve	draw.pops.interlock_offer	geometry route needs fragment ordering	E	Vulkan Fragment Operations / Interlocked Operations	0	visit
 draw.rs::draw_checked	draw.depth.overwrite_coverage	untainted replay draw and unconditional bound plane write	P	Vulkan rasterization, captured vertex positions and native depth contents	8	visit
 draw.rs::prepare_group	draw.target.native_binding	actual colour or depth bind result	G	actual native attachment API result	slot or 8	visit

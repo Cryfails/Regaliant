@@ -1103,7 +1103,10 @@ fn pops_stale_store_records_are_checked_before_loading_modules() {
                 Ok(())
             };
             assert_eq!(check_stored_pops(ordered, module, interlock), expected);
-            assert_eq!(check_stored_pops(1 << 17, module, interlock), Err(Poison::PixelOrder(ps::DB_SHADER_ORDER_UNMODELED)));
+            // EXEC_IF_OVERLAPPED is a run-anyway bit: the stored form is the word's without it.
+            assert_eq!(check_stored_pops(1 << 17, module, interlock), check_stored_pops(0, module, interlock));
+            assert_eq!(check_stored_pops((1 << 17) | ordered, module, interlock), expected);
+            assert_eq!(check_stored_pops(0x20600, module, interlock), check_stored_pops(0x600, module, interlock));
         }
         assert_eq!(check_stored_pops(0, false, interlock), Ok(()));
     }

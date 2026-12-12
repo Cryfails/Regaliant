@@ -551,13 +551,6 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
             let scope = target_scope(|visit| targets::what_if_pops(&regs, Some(1), || offered, visit));
             let at = AT;
             expect_report(&scope, at, "draw.pops.overlap_samples", 0, samples <= 4);
-            expect_report(
-                &scope,
-                at,
-                "draw.pops.exec_if_overlapped",
-                0,
-                !execute_overlap,
-            );
             expect_report(&scope, at, "draw.pops.interlock_offer", 0, offered);
             record(&scope);
         }

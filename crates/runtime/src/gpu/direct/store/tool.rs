@@ -1716,8 +1716,9 @@ mod tests {
                 (1 << 16, if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
                 ((1 << 16) | (4 << 20), if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
                 ((1 << 16) | (5 << 20), Err(ps::POPS_OVERLAP_SAMPLES_RESERVED)),
-                (1 << 17, Err(ps::DB_SHADER_ORDER_UNMODELED)),
-                ((1 << 17) | (1 << 16), Err(ps::DB_SHADER_ORDER_UNMODELED)),
+                (1 << 17, Ok(false)),
+                (0x20600, Ok(false)),
+                ((1 << 17) | (1 << 16), if modes.pixel_interlock { Ok(true) } else { Err(ps::PS_OVERLAP_ORDER_UNOFFERED) }),
                 ((1 << 17) | (1 << 16) | (7 << 20), Err(ps::POPS_OVERLAP_SAMPLES_RESERVED)),
             ] {
                 let mut regs = iface_baseline();

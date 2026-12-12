@@ -85,12 +85,13 @@ fn fixlive6_plain_load_reaches_base_level() {
     assert_eq!(fetch_of("image_sample_c_lz", Some(3)), Some(Fetch::SampleLz(3)));
     assert_eq!(fetch_of("image_sample", None), Some(Fetch::Whole));
     assert_eq!(fetch_of("image_gather4_lz", Some(1)), Some(Fetch::Gather));
-    // The base level of the view, raised by the view's minimum LOD as a sample's is; mixed with a whole-view use it is the whole view.
+    // The base level of the view; a view minimum LOD adds the level it names (Vulkan does not say whether it raises a fetch, so both are kept);
+    // mixed with a whole-view use it is the whole view.
     let none = |_: usize| None;
     let base = reach_of_fetches(&[Fetch::Base], none);
     assert_eq!(base.levels(0, 8, 0), (0, 0));
     assert_eq!(base.levels(2, 8, 0), (2, 2));
-    assert_eq!(base.levels(2, 8, 5 * 256), (5, 5));
+    assert_eq!(base.levels(2, 8, 5 * 256), (2, 5));
     assert_eq!(reach_of_fetches(&[Fetch::Base, Fetch::Whole], none).levels(0, 8, 0), (0, 8));
     assert_eq!(reach_of_fetches(&[Fetch::Base, Fetch::Gather], none).levels(1, 8, 0), (1, 1));
 }

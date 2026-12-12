@@ -76,22 +76,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Whether `level` of the held colour texture `e` (at `base`) holds nothing of the memory: no upload put texels there (`filled`), no cover
     /// proves it, and no command ever attempted, recorded or had refused a write of it while the surface lived. Pure; cost: see the module text.
     pub(in crate::gpu::native_frame::images) fn level_never_held(&self, base: u64, e: &Entry, level: u32) -> bool {
-        // (A surface the engine cannot read the memory's bytes of as plain texels, or whose earlier frames may have been written by a writer
-        // of unknown extent, is never asked.)
-        if e.made != Made::Texture || e.aspect != vk::ImageAspectFlags::COLOR || e.samples != 1 || e.volume || e.stencil.is_some()
-            || e.compressed() || e.incomplete || e.sparse.is_some() || level >= e.levels || level >= 32
-        {
-            return false;
-        }
-        if (e.filled.0..=e.filled.1).contains(&level) {
-            return false;
-        }
-        self.written_level_mask(base) & level_bit(level) == 0
+        Self::asked(e) && Self::never_by(e, level, self.written_level_mask(base))
     }
 
-    /// The mask of the levels of `e` that are never held (`level_never_held`); 0 for a surface that is never asked.
+    /// A surface the engine can read the memory's bytes of as plain texels and that no writer of unknown extent may have reached: the only kind
+    /// ever asked (a compressed, multisampled, volume, depth, stencil, target, sparse or carried-incomplete surface keeps today's answers).
+    fn asked(e: &Entry) -> bool {
+        e.made == Made::Texture && e.aspect == vk::ImageAspectFlags::COLOR && e.samples == 1 && !e.volume && e.stencil.is_none()
+            && !e.compressed() && !e.incomplete && e.sparse.is_none()
+    }
+
+    fn never_by(e: &Entry, level: u32, written: u32) -> bool {
+        level < e.levels && level < 32 && !(e.filled.0..=e.filled.1).contains(&level) && written & level_bit(level) == 0
+    }
+
+    /// The mask of the levels of `e` that are never held (`level_never_held`); 0 for a surface that is never asked. Cost: one `written_level_mask`.
     pub(in crate::gpu::native_frame::images) fn never_held_mask(&self, base: u64, e: &Entry) -> u32 {
-        (0..e.levels.min(32)).filter(|&l| self.level_never_held(base, e, l)).fold(0, |m, l| m | level_bit(l))
+        if !Self::asked(e) {
+            return 0;
+        }
+        let written = self.written_level_mask(base);
+        (0..e.levels.min(32)).filter(|&l| Self::never_by(e, l, written)).fold(0, |m, l| m | level_bit(l))
     }
 
     /// Whether a view of the levels `levels` and `layers` of the surface at `base` meets a level that is never held and every other level it

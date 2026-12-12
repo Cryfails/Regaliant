@@ -1362,9 +1362,12 @@ mod tests {
         assert_eq!(dcc_clear(DccCode::C1110, F::A2B10G10R10_UNORM_PACK32, 0, None).err().unwrap(), name::DCC_ALPHA_UNPROVEN);
     }
 
-    /// The T# FORMAT id of a Vulkan format, through the engine's own T# table (`vk_format`).
+    /// The T# FORMAT id of a Vulkan format, through the engine's own T# resolution (`vkformat::preferred`): the old table's id, else the
+    /// optional form the engine admits (2_10_10_10 SNORM 51 and SINT 55, 1_5_5_5 134, 4_4_4_4 136, which the old table leaves out). Only an id
+    /// whose stored channels run in the Vulkan format's own component order counts (the repacked 10_10_10_2 ids 44, 45, 48 and 49 do not).
     fn id(f: vk::Format) -> u16 {
-        (0u16..256).find(|i| super::super::images::format_table::base_format(*i) == Some(f)).unwrap_or_else(|| panic!("{f:?} has no T# id"))
+        use super::super::images::vkformat::{preferred, NativeFormat, IDENTITY_CHAN};
+        (0u16..256).find(|i| preferred(*i) == Ok(NativeFormat { format: f, chan: IDENTITY_CHAN })).unwrap_or_else(|| panic!("{f:?} has no T# id"))
     }
 
     /// A texture is the first user of the image: its T#'s format reads the code. Every code, every number kind, every width.
@@ -1616,7 +1619,9 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!((seen, unvalued), (43, 1));
+        // 43 pairs the old T# table names and the four covcb2t added at swap 0 (2_10_10_10 SNORM and SINT, 1_5_5_5 and 4_4_4_4 UNORM), whose T# ids
+        // (51, 55, 134, 136) are the optional forms of `vkformat`; one pair (5_9_9_9) is refused by name.
+        assert_eq!((seen, unvalued), (47, 1));
     }
 
     #[test]

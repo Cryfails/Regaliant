@@ -159,17 +159,24 @@ fn ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRange] {
     super::layout::push_ranges(sgpr_pc)
 }
 
+/// The stage of a program's first slot: the vertex stage, or for a domain program (OC_LDS_EN) its one stored form, the tessellation evaluation stage
+/// (`wholeset::build_program`).
+fn first_stage(program: &Program) -> StageFlags {
+    if program.vs.key_spec().is_ok_and(|spec| spec.stage == rdna::translate::Stage::TessEval) { StageFlags::TESSELLATION_EVALUATION } else { StageFlags::VERTEX }
+}
+
 fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjects, vk::Result> {
     let mut slots = std::collections::BTreeSet::new();
     let mut total = 0u32;
     let mut bindings = Vec::with_capacity(program.bindings.len());
+    let first = first_stage(program);
     for b in &program.bindings {
         let kind = vk::DescriptorType::from_raw(b.kind as i32);
         let stages = StageFlags::from_raw(b.stages);
         if b.count == 0 || !slots.insert(b.slot)
             || !matches!(kind, vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER
                 | vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::STORAGE_IMAGE | vk::DescriptorType::SAMPLER)
-            || !(stages == StageFlags::VERTEX || (stages == StageFlags::FRAGMENT && program.ps.is_some()))
+            || !(stages == first || (stages == StageFlags::FRAGMENT && program.ps.is_some()))
         {
             return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
         }
@@ -269,8 +276,10 @@ impl Headers {
         };
         let ps = program.ps.as_ref();
         let next = if ps.is_some() { StageFlags::FRAGMENT } else { StageFlags::empty() };
+        // The first stage slot of a domain program (OC_LDS_EN) holds its one stored form, the tessellation evaluation stage (`wholeset::build_program`).
+        let first = first_stage(program);
         Self {
-            vs: header(StageFlags::VERTEX, next, modules.vs_hash, PsFacts::default()),
+            vs: header(first, next, modules.vs_hash, PsFacts::default()),
             fs: modules.fs.map(|(hash, facts)| header(StageFlags::FRAGMENT, StageFlags::empty(), hash, facts)),
         }
     }

@@ -1162,6 +1162,11 @@ pub trait Stages {
 
     /// The draw's two stages from its registers; `mem` is what the lane reads guest words and the frame's surfaces from.
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str>;
+    /// A tessellation draw's stages (`tess::route` gave `form`): the domain program as the stored tessellation evaluation form in the vertex slot of the
+    /// pair, and the hull pass. `max_invocations` is the device's `maxComputeWorkGroupInvocations`. A source of stages that has none refuses by name.
+    fn prepare_tess(&mut self, _regs: &Regs, _mem: &StageMem<'_>, _form: &tess_form::TessForm, _max_invocations: u32) -> Result<(StagePair, super::stagedecode::HullStage), &'static str> {
+        Err("tess_stages_unavailable")
+    }
     /// Prepare stages with cached depth and stencil evidence for saved replay.
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare(regs, mem)
@@ -1286,6 +1291,25 @@ pub trait DrawDevice {
     fn buffer_format_supports(&self, _format: vk::Format, _features: vk::FormatFeatureFlags) -> bool {
         true
     }
+    /// The engine's tessellation rings of this device (`tess::EngineRings`): made at the first call, its device address. Each draw device has its own (a live
+    /// engine's frames in flight never share one); a device that cannot make them, or has no tessellation, refuses by name.
+    fn tess_rings(&mut self) -> Result<u64, &'static str> {
+        Err(tess::DEVICE_UNSUPPORTED)
+    }
+    /// A shader object of the engine's own for a tessellation draw (`tess::ObjectKind`), made from SPIR-V `words` (the caller keeps the handle and asks once for
+    /// each kind and words). `wave64`: the hull pass's wave size (its compute object's subgroup size). Owned by the device.
+    fn tess_object(&mut self, _kind: tess::ObjectKind, _words: &[u32], _wave64: bool) -> Result<vk::ShaderEXT, &'static str> {
+        Err(tess::DEVICE_UNSUPPORTED)
+    }
+    /// Binds a tessellation draw's stages: the generated first stage, the pixel stage, the generated control stage and the game's domain program.
+    fn bind_tess_shaders(&mut self, _cb: vk::CommandBuffer, _vertex: vk::ShaderEXT, _pixel: Option<vk::ShaderEXT>, _control: vk::ShaderEXT, _evaluation: vk::ShaderEXT) {}
+    /// The dynamic state only a tessellation draw sets: the patch size (1: the generated first stage makes one control point a patch), and the domain origin
+    /// (the pipeline default, upper left), and the patch list topology.
+    fn tess_state(&mut self, _cb: vk::CommandBuffer) {}
+    /// Dispatches the hull pass (`shader`, a compute object) over `groups` thread groups, with the bindless table bound at the compute bind point.
+    fn hull_dispatch(&mut self, _cb: vk::CommandBuffer, _shader: vk::ShaderEXT, _layout: vk::PipelineLayout, _groups: u32) {}
+    /// A barrier of a tessellation draw's chunk (`tess::record_barrier`).
+    fn tess_barrier(&mut self, _cb: vk::CommandBuffer, _barrier: tess::Barrier) {}
     /// The device address of the zero page (what a read outside a resource's range loads from; `tr::ADDR_HEADER_DWORDS`): made once.
     fn zero_page(&mut self) -> Result<u64, &'static str> {
         Err(refusal::BUFFER_UNRESOLVED)
@@ -1499,6 +1523,21 @@ pub struct VkDraw {
     watchdog: Option<vk::Buffer>,
     /// The zero page (`ZERO_PAGE_BYTES` of zeros in host-visible, addressable memory), made at the first stage that reads by address.
     zero: Option<(vk::Buffer, u64)>,
+    /// The engine's tessellation rings and the shader objects made for tessellation draws, made at the first tessellation draw (`tess_rings`, `tess_object`).
+    tess: Option<tess::EngineRings>,
+    tess_objects: Vec<vk::ShaderEXT>,
+}
+
+impl Drop for VkDraw {
+    /// The tessellation objects and rings die with the device that holds them (before the logical device: a draw device is dropped with its lane).
+    fn drop(&mut self) {
+        let c = crate::gpu::vk::ctx();
+        if let Some(direct) = c.direct.as_ref() {
+            for shader in self.tess_objects.drain(..) {
+                unsafe { direct.destroy_form(shader) };
+            }
+        }
+    }
 }
 
 /// Bytes of the zero page: a stage's reads outside a resource's range land in it (`rdna::translate::ADDR_HEADER_DWORDS`).
@@ -1511,7 +1550,7 @@ impl VkDraw {
             return Err("the shader-object device is not up (direct::device::enable_tool before vk::init)".into());
         }
         let (ring, _mem, mapped) = c.host_buffer(RING_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None, zero: None })
+        Ok(VkDraw { ring, mapped, used: 0, sets: Default::default(), resolver: resolve::Resolver::new(), #[cfg(feature = "loop-watchdog")] watchdog: None, zero: None, tess: None, tess_objects: Vec::new() })
     }
 }
 
@@ -1757,6 +1796,59 @@ impl DrawDevice for VkDraw {
         let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
         let (stages, shaders, len) = direct.capabilities.bind_list(vertex, pixel.unwrap_or_default(), geometry, (vk::ShaderEXT::null(), vk::ShaderEXT::null()));
         unsafe { crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &stages[..len], &shaders[..len]) };
+    }
+
+    fn tess_rings(&mut self) -> Result<u64, &'static str> {
+        if self.tess.is_none() {
+            self.tess = Some(tess::EngineRings::make()?);
+        }
+        Ok(self.tess.as_ref().map_or(0, |r| r.address))
+    }
+
+    fn tess_object(&mut self, kind: tess::ObjectKind, words: &[u32], wave64: bool) -> Result<vk::ShaderEXT, &'static str> {
+        use vk::ShaderStageFlags as S;
+        let c = crate::gpu::vk::ctx();
+        let direct = c.direct.as_ref().ok_or(tess::DEVICE_UNSUPPORTED)?;
+        let layouts = [super::bindless::set_layout().map_err(|_| tess::DEVICE_UNSUPPORTED)?];
+        let interface = crate::gpu::native_pass::direct::shaders::Interface { set_layouts: &layouts, push_ranges: &super::bindless::PUSH_RANGE, layout_generation: 0 };
+        let (stage, next, subgroup) = match kind {
+            tess::ObjectKind::Vertex => (S::VERTEX, S::TESSELLATION_CONTROL, None),
+            tess::ObjectKind::Control => (S::TESSELLATION_CONTROL, S::TESSELLATION_EVALUATION, None),
+            tess::ObjectKind::Hull => (S::COMPUTE, S::empty(), (!wave64 && c.wants_subgroup32(S::COMPUTE)).then_some(32)),
+        };
+        let shader = unsafe { direct.create_words_stage(&interface, stage, next, words, subgroup) }.map_err(|_| tess::OBJECT_UNAVAILABLE)?;
+        self.tess_objects.push(shader);
+        Ok(shader)
+    }
+
+    fn bind_tess_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, control: vk::ShaderEXT, evaluation: vk::ShaderEXT) {
+        let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
+        let (stages, shaders, len) = direct.capabilities.bind_list(vertex, pixel.unwrap_or_default(), vk::ShaderEXT::null(), (control, evaluation));
+        unsafe { crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &stages[..len], &shaders[..len]) };
+    }
+
+    fn tess_state(&mut self, cb: vk::CommandBuffer) {
+        let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
+        use crate::gpu::vk::defer::{shader_state, ShaderState};
+        unsafe {
+            crate::gpu::vk::ctx().device.cmd_set_primitive_topology(cb, vk::PrimitiveTopology::PATCH_LIST);
+            shader_state(cb, direct.shaders.fp(), ShaderState::PatchControlPoints(1));
+            shader_state(cb, direct.shaders.fp(), ShaderState::TessellationDomainOrigin(vk::TessellationDomainOrigin::UPPER_LEFT));
+        }
+    }
+
+    fn hull_dispatch(&mut self, cb: vk::CommandBuffer, shader: vk::ShaderEXT, layout: vk::PipelineLayout, groups: u32) {
+        let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
+        let Ok(table) = super::bindless::table() else { return };
+        unsafe {
+            crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[shader]);
+            crate::gpu::vk::ctx().device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[table.set], &[]);
+            crate::gpu::vk::ctx().device.cmd_dispatch(cb, groups, 1, 1);
+        }
+    }
+
+    fn tess_barrier(&mut self, cb: vk::CommandBuffer, barrier: tess::Barrier) {
+        unsafe { tess::record_barrier(cb, barrier) };
     }
 
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
@@ -4378,6 +4470,18 @@ pub struct DrawLane<C: allwhy::Census = super::images::NoDiag, P: PicturePolicy 
     stood: Vec<taint::StandIn>,
     /// This frame's draws that did not join the open group only because a use of it owed a refill (the group ended before the copy).
     refill_breaks: u64,
+    /// The tessellation draws' objects, ring flag and the step of the draw being recorded (`tess::TessLane`): idle for every other draw.
+    tess: tess::TessLane,
+}
+
+/// `DrawLane::pause_group` over the two fields it needs, so a sink that holds both can pause the group (`tess::LaneSink`).
+fn pause_group_of(dev: &mut dyn DrawDevice, group: &mut Option<Group>) -> bool {
+    if let Some(g) = group.as_mut().filter(|g| g.rendering) {
+        dev.end_tracked_rendering(g.cb, g.color_end.take().as_ref());
+        g.rendering = false;
+        return true;
+    }
+    false
 }
 
 /// The loop watchdog's slots of the frame: the buffer is zeroed once, at the first draw that needs one, and each
@@ -6932,7 +7036,7 @@ impl DrawLane {
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C, P, W> {
     fn with_census(dev: Box<dyn DrawDevice>, stages: Box<dyn Stages>) -> Self {
-        Self { picture_policy: std::marker::PhantomData, census: Default::default(), dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0 }
+        Self { picture_policy: std::marker::PhantomData, census: Default::default(), dev, stages, group: None, last: None, #[cfg(feature = "loop-watchdog")] wd: WatchdogBook::default(), stored: Vec::new(), named: BTreeSet::new(), wrote: reads::Wrote::default(), bindless_in: None, at_rec: None, vin: None, stood: Vec::new(), refill_breaks: 0, tess: tess::TessLane::default() }
     }
 
     /// The saved-frame consumer uses the session's census policy through stage preparation.
@@ -7011,12 +7115,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// Ends the rendering instance of the open group and keeps the group (its targets and declared uses): `open_group` begins
     /// the instance again.
     fn pause_group(&mut self) -> bool {
-        if let Some(g) = self.group.as_mut().filter(|g| g.rendering) {
-            self.dev.end_tracked_rendering(g.cb, g.color_end.take().as_ref());
-            g.rendering = false;
-            return true;
-        }
-        false
+        pause_group_of(&mut *self.dev, &mut self.group)
     }
 
     #[inline]
@@ -7574,7 +7673,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             return Ok(drawn);
         }
         // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
-        vgt::gate(c.regs, proof.indexed())?;
+        // A WhatIf survey keeps the gate (its refusals are the survey's rows); the engine's own draws take the route: the vertex form (this code, as it was) or
+        // the tessellation set (`tess::route`), which stops at `tess_form::admit` unless the draw has both halves of the front end.
+        let tess_form = if WHAT_IF {
+            vgt::gate(c.regs, proof.indexed())?;
+            None
+        } else {
+            match tess::route(c.regs, proof.indexed(), Some(&tess_form::TessDevice::of(&self.dev.caps())))? {
+                tess::Route::Vertex => None,
+                tess::Route::Tess(form) => {
+                    let indirect = !matches!(c.opcode, op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDEX_2);
+                    tess_form::admit(super::stagedecode::ls_addr(c.regs), super::stagedecode::hull_addr(c.regs), indirect)?;
+                    Some(form)
+                }
+            }
+        };
+        self.tess.pending = None;
         let pops = targets::pops_request(targets::ctx(c.regs, targets::DB_SHADER_CONTROL))?
             .resolve_with::<OBSERVE>(|| self.dev.pixel_interlock(), shadow.as_deref_mut())?;
         let planned = match c.opcode {
@@ -7614,7 +7728,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
         let depth_cover = cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0;
         let mut translation_stop = None;
-        let stages = watch.with_native_capture(|capture| {
+        let stages = if let Some(form) = &tess_form {
+            // The tessellation set: the domain program and the hull pass (`Stages::prepare_tess`); no what-if, range or cover form of it.
+            let max = self.dev.caps().compute_group_max;
+            self.stages.prepare_tess(regs, &mem, form, max).map(|(pair, hull)| {
+                self.tess.pending = Some((*form, hull));
+                pair
+            })
+        } else {
+            watch.with_native_capture(|capture| {
             if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
                 self.stages.prepare_what_if(regs, &mem, depth_cover, visit, &mut translation_stop, capture)
             } else if let Some(capture) = capture {
@@ -7624,7 +7746,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             } else {
                 self.stages.prepare(regs, &mem)
             }
-        });
+            })
+        };
         let stages = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(draw_stage_evaluation) {
             admit_draw_stage(&mut evaluation, stages)
         } else {
@@ -7983,9 +8106,82 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
     }
 
+    /// A tessellation draw's plan: its patches over the engine's rings (`tess::plan`), the engine's rings (made at the first one), and how the first stage reads
+    /// its ids. `Ok(None)`: the draw makes no patch. Refused by name when the draw is not one the generated stages take: an indirect or generated issue, an index
+    /// rewrite or an ids table, a first instance, a count that is not whole patches. Cost: about ten integer operations and one address lookup.
+    fn tess_step(&mut self, c: &CommandCtx<'_>, pair: &StagePair, issue: &Issue, form: tess_form::TessForm, hull: super::stagedecode::HullStage) -> Result<Option<tess::TessStep>, &'static str> {
+        use super::hull::Ids;
+        let (count, ids) = match issue {
+            Issue::Auto(n) => (*n, Ids::Direct { first_vertex: index_offset_of(c.regs) as u32 }),
+            Issue::Indexed { ty, index, count, ids: None, rewrite: None } => {
+                let address = self.dev.buffer_address(index.buf.buffer);
+                if address == 0 {
+                    return Err(tess::ISSUE_UNSUPPORTED);
+                }
+                let kind = if *ty == vk::IndexType::UINT32 { rdna::translate::tess::INDEX_U32 } else if *ty == vk::IndexType::UINT8_KHR { rdna::translate::tess::INDEX_U8 } else { rdna::translate::tess::INDEX_U16 };
+                (*count, Ids::Indexed { address: address + index.buf.offset, kind, vertex_offset: index_offset_of(c.regs) as u32 })
+            }
+            _ => return Err(tess::ISSUE_UNSUPPORTED),
+        };
+        let shape = tess::Shape { count, instances: c.num_instances, first_instance: first_instance_of(issue, pair) };
+        let Some(plan) = tess::plan(&form, hull.pass.rings, shape)? else { return Ok(None) };
+        let ring = self.dev.tess_rings()?;
+        Ok(Some(tess::TessStep {
+            form, pass: hull.pass, user_words: hull.user_words, plan, ids, instances: c.num_instances.max(1), ring,
+            chunk: tess::Chunk { index: 0, first: 0, patches: 0 }, hull_sgpr: 0, block: 0,
+            vs: vk::ShaderEXT::null(), tcs: vk::ShaderEXT::null(), hull_object: vk::ShaderEXT::null(),
+        }))
+    }
+
+    /// The shader object of `kind` the device made for `key` (made from `words()` at the first ask: the cache is the lane's, the object the device's).
+    fn tess_object(&mut self, kind: tess::ObjectKind, key: u64, wave64: bool, words: impl FnOnce() -> Vec<u32>) -> Result<vk::ShaderEXT, &'static str> {
+        if let Some(&object) = self.tess.objects.get(&(kind, key)) {
+            return Ok(object);
+        }
+        let object = self.dev.tess_object(kind, &words(), wave64)?;
+        self.tess.objects.insert((kind, key), object);
+        Ok(object)
+    }
+
+    /// What a tessellation chunk needs before its draw records: the engine's shader objects (once for the draw's programs), then the steps of `tess::pre_chunk`
+    /// (the rendering instance ends, the barrier of earlier reads of the rings, the chunk's words, the hull pass, the barrier of its writes).
+    fn tess_pre(&mut self, cb: vk::CommandBuffer, at: &At, ring: u64, program: &GraphicsProgram) -> Result<(), &'static str> {
+        let (modes, patches, pass) = match self.tess.step.as_ref() {
+            Some(step) => (step.form.modes, step.form.config.patches, step.pass.clone()),
+            None => return Err(tess::DEVICE_UNSUPPORTED),
+        };
+        let vs = self.tess_object(tess::ObjectKind::Vertex, 0, false, || rdna::translate::tess::tess_vs(tr::push_sgpr_addr_offset(tr::Stage::Vertex)))?;
+        let tcs_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (modes, patches).hash(&mut h);
+            h.finish()
+        };
+        let tcs = self.tess_object(tess::ObjectKind::Control, tcs_key, false, || rdna::translate::tess::tess_tcs(modes, patches))?;
+        let hull_object = self.tess_object(tess::ObjectKind::Hull, pass.key, pass.hull.spec.wave64, || pass.spirv.clone())?;
+        let step = self.tess.step.as_mut().expect("the tessellation step");
+        (step.vs, step.tcs, step.hull_object) = (vs, tcs, hull_object);
+        let chunk = step.chunk;
+        let mut sink = tess::LaneSink {
+            dev: &mut *self.dev, group: &mut self.group, cb, step, layout: program.pipeline_layout, hull: hull_object, seq: at.seq as u32, queue: at.queue, ring,
+        };
+        tess::pre_chunk(&mut sink, &mut self.tess.ring_read, chunk)
+    }
+
+    /// The generated first stage's block of a tessellation chunk (`tess::draw_block`), in frame memory: its device address is what the chunk's draw pushes as
+    /// the first stage's SGPR data. `domain_sgpr` is the device address of the domain program's SGPR data (the block carries it to the evaluation stage).
+    fn tess_draw_block(&mut self, domain_sgpr: u64) -> Result<u64, &'static str> {
+        let step = self.tess.step.as_mut().ok_or(tess::DEVICE_UNSUPPORTED)?;
+        let words = tess::draw_block(&step.form, step.plan.rings, step.ring, (0, domain_sgpr), step.chunk.first, step.plan.per_instance_word(step.instances));
+        let align = self.dev.min_storage_alignment().max(16);
+        let at = self.dev.upload(&words, align)?;
+        step.block = self.dev.address_of(at.buffer)? + at.offset;
+        Ok(step.block)
+    }
+
     fn issue<const OBSERVE: bool, const WHAT_IF: bool>(
         &mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>, pair: &StagePair,
-        issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof, evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
+        issue: Issue, pops: targets::PopsForm, proof: super::regs::regvalid::DrawProof, mut evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
     ) -> Result<Drawn, Skip> {
         let regs = c.regs;
         let indexed = issue.indexed();
@@ -8082,7 +8278,34 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             (pair, &program)
         };
-        let recorded = self.draw_checked::<OBSERVE, WHAT_IF>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow.as_deref_mut(), watch);
+        // A tessellation draw records once for each chunk of its patches (`tess::pre_chunk` before each draw, in `draw_checked`); every other draw, once.
+        let tess_step = match self.tess.pending.take() {
+            Some((form, hull)) => match self.tess_step(c, pair, &issue, form, hull) {
+                Ok(Some(step)) => Some(step),
+                Ok(None) => return Ok(Drawn::default()),
+                Err(name) => return Err(Skip::of(name)),
+            },
+            None => None,
+        };
+        let recorded = match tess_step {
+            None => self.draw_checked::<OBSERVE, WHAT_IF>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence, shadow.as_deref_mut(), watch),
+            Some(step) => {
+                let chunks: Vec<(u32, u32)> = step.plan.chunks().collect();
+                self.tess.step = Some(step);
+                let mut result = Ok(Recorded::Nothing);
+                for (index, (first, patches)) in chunks.into_iter().enumerate() {
+                    if let Some(step) = self.tess.step.as_mut() {
+                        step.chunk = tess::Chunk { index: index as u32, first, patches };
+                    }
+                    result = self.draw_checked::<OBSERVE, WHAT_IF>(at, c, cx, pair, program, &key, &tgt, &facts, sel, &issue, pops, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                self.tess.step = None;
+                result
+            }
+        };
         if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
             let receipt = std::mem::take(&mut visit.scope.translation_draw);
             if let Err(name) = recorded && !receipt.bound {
@@ -8361,7 +8584,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The recorder's write epoch before this command declares anything: a batch of resolves is joined only if nothing wrote
         // memory since its last command (`resolve::Resolver::joins`).
         let epoch0 = cx.io.rec.write_epoch();
-        let regs = c.regs;
+        // A tessellation chunk (`issue` set its step): the state is decoded with the patch list as the triangle list (the primitive type only names the topology;
+        // `tess_state` sets the patch list and the patch size after the state), every other register as the game wrote it.
+        let tess = self.tess.step.is_some();
+        let tess_regs;
+        let regs = if tess {
+            let mut swapped = c.regs.clone();
+            swapped.set(Space::Uc, 0x242, (c.regs.get(Space::Uc, 0x242) & !0x3F) | 4);
+            tess_regs = swapped;
+            &tess_regs
+        } else {
+            c.regs
+        };
         let caps = self.dev.caps();
         // DB_SHADER_CONTROL.MASK_EXPORT_ENABLE is the program's own mask export (`drawstate::mask_export`).
         super::drawstate::mask_export(targets::ctx(regs, 0x2880C), pair.pixel.as_ref().is_some_and(|p| p.writes_sample_mask))?;
@@ -9751,13 +9985,27 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 resolve::note_proofs::<OBSERVE>(cx, at, &jobs, evidence.as_deref());
             }
         }
+        // A tessellation chunk: the hull pass and its barriers come first, outside a rendering instance (`tess_pre`); the chunk's draw is then recorded below as any
+        // draw is, with its own bind, state, push block and patch draw. Two faces would run the hull passes twice: refused by name.
+        if tess {
+            if back.is_some() || !program.bindless {
+                return Err(if back.is_some() { tess::TWO_FACED } else { tess::NOT_BINDLESS });
+            }
+            self.tess_pre(cb, at, cx.ring, program)?;
+        }
         // State, shaders, descriptors, the draw.
         let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
         let had_state = old.is_some();
         self.dev.set_state(cb, old, &state);
         self.last = Some((cb, state));
+        if tess {
+            // The patch list, the patch size and the domain origin: dynamic state the state cache does not hold, so the next draw emits its whole state.
+            self.dev.tess_state(cb);
+            self.last = None;
+        }
         let split = back.is_some();
         let pixel = pair.bound_pixel(program);
+
         let mut table_recording = if WHAT_IF && let (Some(probes), Some(visit)) = (table_probes, &mut shadow) {
             let mut first_launch = resolver_launches;
             let mut launches = Vec::new();
@@ -9814,7 +10062,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             None
         };
-        self.dev.bind_shaders(cb, program.vertex, pixel, program.geometry.unwrap_or_default());
+        if tess {
+            let step = self.tess.step.as_ref().expect("the tessellation step");
+            self.dev.bind_tess_shaders(cb, step.vs, pixel, step.tcs, program.vertex);
+        } else {
+            self.dev.bind_shaders(cb, program.vertex, pixel, program.geometry.unwrap_or_default());
+        }
         if OBSERVE && let Some(visit) = &mut shadow {
             visit.scope.translation_draw.bound = true;
             allwhy::what_if::translation_seal::adopted_graphics(
@@ -9853,7 +10106,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             if WHAT_IF && let Some(recording) = &mut table_recording {
                 recording.gate = gate;
             } else {
-                self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, at.queue, cx.ring, gate, sgpr_addrs);
+                // A tessellation chunk: the first stage of the draw is the engine's generated one, whose data is the chunk's block; the domain program's own data
+                // is what the block names.
+                let pushed = if tess { [self.tess_draw_block(sgpr_addrs[0])?, sgpr_addrs[1]] } else { sgpr_addrs };
+                self.dev.push_bindless_constants(cb, program.pipeline_layout, [0, 0], at.seq as u32, at.queue, cx.ring, gate, pushed);
             }
         } else {
             // A plain program with more descriptors than a push set holds (an image table is no part of this form) has an
@@ -9889,7 +10145,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             (Issue::Indirect { index: Some((ty, p)), .. }, None) => Some((p.buf, *ty)),
             _ => None,
         };
-        if let Some(bind) = index {
+        if let Some(bind) = index.filter(|_| !tess) {
             let g = self.group.as_mut().expect("a group is open");
             if g.index != Some(bind) {
                 g.index = Some(bind);
@@ -9897,8 +10153,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         let first = first_instance_of(issue, pair);
-        self.record_draw::<WHAT_IF>(cb, c, issue, first, indirect_at,
-            table_recording.as_mut(), shadow.as_deref_mut());
+        if tess {
+            // One patch a vertex of the generated first stage (`patchControlPoints` 1): the chunk's patches, one instance (the instances are in the patch ids).
+            let patches = self.tess.step.as_ref().map_or(0, |step| step.chunk.patches);
+            self.dev.draw(cb, patches, 1);
+        } else {
+            self.record_draw::<WHAT_IF>(cb, c, issue, first, indirect_at,
+                table_recording.as_mut(), shadow.as_deref_mut());
+        }
         if OBSERVE {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("draw_recording:state_and_descriptor_record");
         }

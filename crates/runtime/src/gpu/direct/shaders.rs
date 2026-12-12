@@ -192,6 +192,16 @@ impl Device {
         unsafe { self.create_stage(interface, vk::ShaderStageFlags::VERTEX, next_stage, vk::ShaderCodeTypeEXT::SPIRV, bytes, required_subgroup_size) }
     }
 
+    /// A shader object of `stage` from SPIR-V `words` against `interface` (the engine's own stages of a tessellation draw: the generated first and control
+    /// stages and the hull pass, `native_frame::draw::tess`), with `next_stage` the stage that may be bound after it. Unlinked, like every stage object here.
+    /// Made once for each (words, stage) by the caller, never per draw.
+    pub(crate) unsafe fn create_words_stage(
+        &self, interface: &Interface<'_>, stage: vk::ShaderStageFlags, next_stage: vk::ShaderStageFlags, words: &[u32], required_subgroup_size: Option<u32>,
+    ) -> Result<vk::ShaderEXT, vk::Result> {
+        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) };
+        unsafe { self.create_stage(interface, stage, next_stage, vk::ShaderCodeTypeEXT::SPIRV, bytes, required_subgroup_size) }
+    }
+
     /// Destroys a shader object `create_fragment_form` or `create_vertex_form` made (at teardown of the service that holds it).
     pub(crate) unsafe fn destroy_form(&self, shader: vk::ShaderEXT) {
         unsafe { self.shaders.destroy_shader(shader, None) };

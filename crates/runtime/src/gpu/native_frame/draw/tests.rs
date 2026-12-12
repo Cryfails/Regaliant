@@ -7407,7 +7407,7 @@ fn a_draw_binds_the_geometry_stage_empty_when_the_device_has_it() {
 /// the call is as it was (`graphics_binds`' stages and shaders). The bind the draw records is `Capabilities::bind_list` (one rule for the walk and the lane).
 #[test]
 fn graphics_binds_add_empty_tess_stages_only_where_enabled() {
-    use crate::gpu::direct::device::Capabilities;
+    use crate::gpu::native_pass::direct::device::Capabilities;
     let (vs, ps) = (vk::ShaderEXT::from_raw(1), vk::ShaderEXT::from_raw(2));
     let (tcs, tes) = (vk::ShaderEXT::from_raw(3), vk::ShaderEXT::from_raw(4));
     let null = vk::ShaderEXT::null();

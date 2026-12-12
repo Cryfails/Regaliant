@@ -181,7 +181,11 @@ impl<C: Census, W: Watch, L: FnMut(&Code, &Plan, &Spec, bool) -> Result<translat
     }
 
     #[inline]
-    fn lower(&mut self, code: &Code, plan: &Arc<Plan>, spec: Spec, facts: &Self::Facts) -> Result<Self::Lowered, Refuse> {
+    fn lower(&mut self, code: &Code, plan: &Arc<Plan>, mut spec: Spec, facts: &Self::Facts) -> Result<Self::Lowered, Refuse> {
+        // A tessellation draw's domain program is stored as the tessellation evaluation stage only (`file_tess_eval_spec`): the vertex form with the stage changed.
+        if self.stages.tess_domain {
+            spec.stage = StageKind::TessEval;
+        }
         translation_input!(Lowered, translation_decision!(PostTranslation,
             self.stages.translation_with(code, plan, spec, facts.stood.is_empty(), self.lower), Result::is_ok), |_| {
                 Some(translation_checks::Input::Premise(translation_checks::LOWERING_PREMISE))

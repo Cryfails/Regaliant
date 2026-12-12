@@ -334,6 +334,25 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT) {
         self.seg().bind_shaders(cb, vertex, pixel, geometry)
     }
+    fn tess_rings(&mut self) -> Result<u64, &'static str> {
+        self.seg().tess_rings()
+    }
+    fn tess_object(&mut self, kind: super::draw::tess::ObjectKind, words: &[u32], wave64: bool) -> Result<vk::ShaderEXT, &'static str> {
+        self.seg().tess_object(kind, words, wave64)
+    }
+    fn bind_tess_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, control: vk::ShaderEXT, evaluation: vk::ShaderEXT) {
+        self.seg().bind_tess_shaders(cb, vertex, pixel, control, evaluation)
+    }
+    fn tess_state(&mut self, cb: vk::CommandBuffer) {
+        self.seg().tess_state(cb)
+    }
+    fn hull_dispatch(&mut self, cb: vk::CommandBuffer, shader: vk::ShaderEXT, layout: vk::PipelineLayout, groups: u32) {
+        self.touch();
+        self.seg().hull_dispatch(cb, shader, layout, groups)
+    }
+    fn tess_barrier(&mut self, cb: vk::CommandBuffer, barrier: super::draw::tess::Barrier) {
+        self.seg().tess_barrier(cb, barrier)
+    }
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
         self.seg().push_descriptors(cb, layout, writes)
     }

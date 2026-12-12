@@ -218,6 +218,10 @@ const NGG_USER_BASE: u16 = 8;
 /// `mmVGT_SHADER_STAGES_EN` 0x02d5; `VGT_SHADER_STAGES_EN__GS_W32_EN_MASK` 0x00400000 (bit 22): the NGG stage runs
 /// as wave32; clear means wave64.
 const VGT_SHADER_STAGES_EN: u32 = ctx_addr(0x02d5);
+/// The bit of a plan's cache key that marks a tessellation domain program's plan (no user base has it).
+const TESS_PLAN_KEY: u16 = 0x8000;
+/// `VGT_SHADER_STAGES_EN` LS_EN (bits 1:0) and HS_EN (bit 2): the stage enables a tessellation draw has on (`draw::vgt::tess_gate`).
+const TESS_STAGE_BITS: u32 = 0b111;
 /// `mmPA_CL_VS_OUT_CNTL` 0x0207 (`gfx103.json`): which outputs the vertex stage exports after POS0 and in which vector
 /// (`rdna::translate::posexport`).
 const PA_CL_VS_OUT_CNTL: u32 = ctx_addr(0x0207);
@@ -1610,6 +1614,24 @@ impl StageView for NativeStage {
     }
 }
 
+/// A hull pass of the engine, made once for its programs and registers (`NativeStages::hull_stage`): the merged first stage and hull program joined, its
+/// plan, its translation and the ring sizes the programs' proven reach gives (`rdna::translate::tess::ring_plan`). The draw's own words (the HS user data)
+/// are not part of it.
+pub struct HullPass {
+    pub hull: super::hull::Hull,
+    pub plan: Arc<Plan>,
+    pub spirv: Vec<u32>,
+    pub rings: rdna::translate::tess::RingPlan,
+    /// What the pass is a function of (the programs' hashes, the resource words, the geometry, the wave size and the device's group limit).
+    pub key: u64,
+}
+
+/// A tessellation draw's hull pass and the HS user data words of this draw.
+pub struct HullStage {
+    pub pass: Arc<HullPass>,
+    pub user_words: Vec<u32>,
+}
+
 /// A dispatch's program and the descriptors its plan names (`NativeStages::dispatch_stage`).
 pub struct DispatchStage {
     pub code: Arc<Code>,
@@ -2137,6 +2159,11 @@ pub struct NativeStages<C: Census = super::images::NoDiag> {
     /// Programs by content hash (decoding is kept across frames: the hash proves the words).
     decoded: HashMap<u64, Arc<Code>>,
     plans: HashMap<(u64, u16, u16), Result<Arc<Planned>, &'static str>>,
+    /// A tessellation draw's domain program is being prepared (`prepare_tess_stages`): its plan takes the tessellation evaluation stage's seeds and its translation
+    /// is the stored tessellation evaluation form (`file_tess_eval_spec`). False for every other draw: the vertex path is byte for byte as it was.
+    tess_domain: bool,
+    /// The hull passes made so far, by everything they are a function of (`hull_stage`): a pass is translated once for its programs and registers.
+    hull_passes: HashMap<u64, Arc<HullPass>>,
     translations: HashMap<(u64, u64), Vec<Arc<Translated>>>,
     /// A stage's whole-game form (`rt_form`) by its translation's key: a function of the stage's code and spec alone.
     rt_forms: HashMap<u64, Result<Option<Arc<Translated>>, &'static str>>,
@@ -2780,6 +2807,8 @@ impl<C: Census> NativeStages<C> {
             code: HashMap::new(),
             decoded: HashMap::new(),
             plans: HashMap::new(),
+            tess_domain: false,
+            hull_passes: HashMap::new(),
             translations: HashMap::new(),
             rt_forms: HashMap::new(),
             attachment_cover: None,
@@ -2947,11 +2976,13 @@ impl<C: Census> NativeStages<C> {
         &mut self, code: &Code, user_sgprs: u16, user_base: u16,
         evaluation: &mut rdna::seal::Evaluation<'_, P>,
     ) -> Result<Arc<Planned>, Refuse> {
-        let key = (code.hash, user_sgprs, user_base);
+        // A domain program's plan is its own (the engine's off-chip ring: `stage_seeds(TessEval)`): its cache key carries a bit no user base has.
+        let tess = self.tess_domain;
+        let key = (code.hash, user_sgprs, user_base | if tess { TESS_PLAN_KEY } else { 0 });
         let planned = match self.cached_plan(key) {
             Some(found) => found.clone(),
             None => {
-                let made = Self::make_plan(code, user_sgprs, user_base);
+                let made = if tess { Self::make_plan_seeded(code, user_sgprs, user_base, &translate::stage_seeds(StageKind::TessEval)) } else { Self::make_plan(code, user_sgprs, user_base) };
                 self.plans.insert(key, made.clone());
                 made
             }
@@ -3005,6 +3036,12 @@ impl<C: Census> NativeStages<C> {
 
     fn make_plan(code: &Code, user_sgprs: u16, user_base: u16) -> Result<Arc<Planned>, &'static str> {
         Self::make_plan_checked(code, user_sgprs, user_base).0
+    }
+
+    /// `make_plan` under the seeds of the stage's form (`translate::stage_seeds`).
+    fn make_plan_seeded(code: &Code, user_sgprs: u16, user_base: u16, seeds: &rdna::analysis::Seeds) -> Result<Arc<Planned>, &'static str> {
+        let plan = Arc::new(rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, seeds));
+        Self::finish_plan_checked(code, user_base, plan).0
     }
 
     fn make_plan_checked(code: &Code, user_sgprs: u16, user_base: u16) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
@@ -3439,6 +3476,78 @@ impl<C: Census> NativeStages<C> {
             return Err(failed("desc_gpu_written"));
         }
         Ok(DispatchStage { code, plan: planned.plan.clone(), resources: facts.resources.clone(), reads: facts.reads.clone() })
+    }
+
+    /// A tessellation draw's stages: the domain program as the vertex slot's stage, prepared as the stored tessellation evaluation form (the vertex path with
+    /// the LS and HS enables of `VGT_SHADER_STAGES_EN` read as off, which the route's gate has already proved, and the stage changed at the translation), and
+    /// the hull pass (`hull_stage`). `max_invocations` is the device's `maxComputeWorkGroupInvocations`. A vertex-only draw never comes here.
+    pub fn prepare_tess_stages(&mut self, regs: &Regs, mem: &StageMem<'_>, form: &super::draw::tess_form::TessForm, max_invocations: u32) -> Result<(StagePair, HullStage), &'static str> {
+        self.last_error = None;
+        self.last_addr = None;
+        let hull = match self.hull_stage(regs, mem, form, max_invocations) {
+            Ok(h) => h,
+            Err(r) => {
+                self.last_error = Some(r.detail);
+                self.last_addr = r.addr;
+                return Err(r.name);
+            }
+        };
+        let mut domain = regs.clone();
+        let stages = targets::ctx(regs, VGT_SHADER_STAGES_EN);
+        domain.write_by_addr(VGT_SHADER_STAGES_EN, stages & !TESS_STAGE_BITS);
+        self.tess_domain = true;
+        let made = self.prepare_stages_with(&domain, mem, (), lower_checked_stage);
+        self.tess_domain = false;
+        let (pair, ..) = made?;
+        Ok((pair, hull))
+    }
+
+    /// The hull pass of a tessellation draw: the draw's LS and HS programs (registered objects, read through the arena like every stage) joined
+    /// (`hull::hull_of`), planned under the pass's seeds and translated as the engine's compute form, once for the pair of programs, their resource words,
+    /// the geometry and the wave size. The pass binds no resource: one the plan names is `tess_hull_resource_unsupported`. The rings' sizes come from the
+    /// plan's proven reach (`tess::ring_reaches`, `tess::ring_plan`), never from the game's ring registers. Cost: the first draw of a pair decodes, joins,
+    /// plans and translates; the next draws of the pair read the HS user words and one hash.
+    pub fn hull_stage(&mut self, regs: &Regs, mem: &StageMem<'_>, form: &super::draw::tess_form::TessForm, max_invocations: u32) -> Result<HullStage, Refuse> {
+        let (ls_at, hs_at) = (ls_addr(regs), hull_addr(regs));
+        let ls = self.program(mem, ls_at)?;
+        let hs = self.program(mem, hs_at)?;
+        let (rsrc1, rsrc2) = hull_resources(regs);
+        let user_words = hull_user(regs).to_vec();
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (ls.hash, hs.hash, rsrc1, rsrc2, form.config.patches, form.config.input_cp, form.config.output_cp, form.hull_wave32, max_invocations).hash(&mut h);
+            h.finish()
+        };
+        if let Some(pass) = self.hull_passes.get(&key) {
+            if pass.hull.user as usize != user_words.len() {
+                return Err(failed(super::hull::refusal::USER_WORDS));
+            }
+            return Ok(HullStage { pass: pass.clone(), user_words });
+        }
+        let input = super::hull::HullIn { ls: &ls.words, hs: &hs.words, hs_rsrc1: rsrc1, hs_rsrc2: rsrc2, config: form.config, wave32: form.hull_wave32 };
+        let hull = super::hull::hull_of(&self.device, max_invocations, &input).map_err(failed)?;
+        if hull.user as usize != user_words.len() {
+            return Err(failed(super::hull::refusal::USER_WORDS));
+        }
+        let insts = rdna::decode_native_program(&hull.code).map_err(|_| failed("tess_hull_undecodable"))?;
+        let plan = Arc::new(rdna::analysis::analyze_native(&insts, hull.spec.user_sgprs, hull.spec.user_base, &translate::spec_seeds(&hull.spec)));
+        if !plan.errors.is_empty() {
+            return Err(failed("tess_hull_plan_errors"));
+        }
+        if !super::hull::buffers_only(&plan) || !plan.resources.is_empty() {
+            return Err(failed(super::hull::refusal::RESOURCE));
+        }
+        let [oc, tf] = translate::tess::ring_reaches(&plan).map_err(failed)?;
+        let rings = translate::tess::ring_plan(form.config, form.modes.domain, oc, tf).map_err(failed)?;
+        let code = Self::decode_words(hull.code.clone(), content_hash(&hull.code)).map_err(failed)?;
+        let spirv = match lower_checked_stage(&code, &plan, &hull.spec, true)? {
+            Ok(out) => out.spirv,
+            Err(_) => return Err(failed("translate_failed")),
+        };
+        let pass = Arc::new(HullPass { hull, plan, spirv, rings, key });
+        self.hull_passes.insert(key, pass.clone());
+        Ok(HullStage { pass, user_words })
     }
 
     /// Capture the MIMG form even when only run-all can execute with an empty table.
@@ -4216,6 +4325,8 @@ impl<C: Census> NativeStages<C> {
         let (vs_addr, ps_addr) = stage_prepare::addresses(regs);
         let (Registered { instance, header: vs_header, slot_check }, Registered { header: ps_header, .. }) =
             stage_prepare::register_pair(vs_addr, ps_addr, |_, addr| register(&*self.objects, addr))?;
+        // A domain program has no start-instance form (a tessellation draw's instances are drawn in one pass).
+        let instance = if self.tess_domain { Instance::NoSlot } else { instance };
         let fail = |this: &mut Self, r: Refuse| {
             this.last_error = Some(r.detail);
             this.last_addr = r.addr;
@@ -4341,6 +4452,10 @@ impl<C: Census> Stages for NativeStages<C> {
 
     fn prepare(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         self.prepare_stages(regs, mem).map(|(pair, ..)| pair)
+    }
+
+    fn prepare_tess(&mut self, regs: &Regs, mem: &StageMem<'_>, form: &super::draw::tess_form::TessForm, max_invocations: u32) -> Result<(StagePair, HullStage), &'static str> {
+        self.prepare_tess_stages(regs, mem, form, max_invocations)
     }
 
     fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {

@@ -27,6 +27,8 @@ pub(crate) struct Capabilities {
     pub tessellation: bool,
     pub tess_max_level: u32,
     pub tess_max_patch: u32,
+    /// `maxComputeWorkGroupInvocations`: the most invocations of a thread group (the hull pass of a tessellation draw runs a group of whole patches).
+    pub compute_group_max: u32,
     pub depth_bounds: bool,
     pub depth_clamp: bool,
     pub depth_clip: bool,
@@ -159,7 +161,7 @@ impl Capabilities {
 
     /// A device report that offers nothing optional and has no multisample counts: the base of the made-up reports of the tests (`..Capabilities::OFF`).
     pub const OFF: Capabilities = Capabilities {
-        geometry_shader: false, tessellation: false, tess_max_level: 0, tess_max_patch: 0, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
+        geometry_shader: false, tessellation: false, tess_max_level: 0, tess_max_patch: 0, compute_group_max: 0, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
         depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, index_uint8: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
         line_stipple_rectangular: false, line_stipple_bresenham: false, max_discard_rectangles: 0, conservative_over: false, conservative_under: false,
@@ -478,6 +480,7 @@ impl Enable {
             tessellation: core.tessellation_shader != vk::FALSE,
             tess_max_level: if core.tessellation_shader != vk::FALSE { limits.max_tessellation_generation_level } else { 0 },
             tess_max_patch: if core.tessellation_shader != vk::FALSE { limits.max_tessellation_patch_size } else { 0 },
+            compute_group_max: limits.max_compute_work_group_invocations,
             depth_bounds: core.depth_bounds != vk::FALSE,
             depth_clamp: core.depth_clamp != vk::FALSE,
             depth_clip: clip.depth_clip_enable != vk::FALSE,

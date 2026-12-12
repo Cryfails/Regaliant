@@ -64,6 +64,11 @@ pub struct TessDevice {
 }
 
 impl TessDevice {
+    /// The device's own report (`Capabilities`: the enabled feature and the two limits), never a card's name (G372).
+    pub(crate) fn of(caps: &crate::gpu::native_pass::direct::device::Capabilities) -> TessDevice {
+        TessDevice { tessellation_shader: caps.tessellation, max_tessellation_generation_level: caps.tess_max_level, max_tessellation_patch_size: caps.tess_max_patch }
+    }
+
     /// The named stop for a device that cannot run the form: no tessellation shader, a maximum level above the device's, or a patch size above it.
     pub fn check(&self, form: &TessForm) -> Result<(), &'static str> {
         if !self.tessellation_shader {

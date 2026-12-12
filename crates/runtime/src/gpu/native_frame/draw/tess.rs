@@ -46,6 +46,10 @@ pub(in crate::gpu::native_frame) fn route(regs: &super::super::regs::Regs, index
     }
 }
 
+/// A device that cannot run a tessellation draw (no shader objects, or a test device with none).
+pub const DEVICE_UNSUPPORTED: &str = "tess_device_unsupported";
+/// The device refused to make one of the engine's tessellation shader objects (a module it does not offer, or an out of memory).
+pub const OBJECT_UNAVAILABLE: &str = "tess_object_unavailable";
 /// The engine's rings could not be made (no device address, or the device ran out of memory).
 pub const RING_ALLOC_FAILED: &str = "tess_ring_alloc_failed";
 
@@ -246,6 +250,130 @@ pub fn record<S: Sink>(sink: &mut S, plan: &DrawPlan) -> Result<Recorded, &'stat
         done.chunks += 1;
     }
     Ok(done)
+}
+
+// ---- the lane's own recording --------------------------------------------------------------------------------------------------------
+
+/// The shader objects the engine makes for a tessellation draw (`DrawDevice::tess_object`): the generated first stage (next stage the control stage), the
+/// generated control stage (next stage the game's domain program) and the hull pass (a compute object).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectKind {
+    Vertex,
+    Control,
+    Hull,
+}
+
+/// A draw of the tessellation set that has a direct count and no index rewrite or ids table: the one thing the generated stages can take.
+pub const ISSUE_UNSUPPORTED: &str = "tess_draw_issue_unsupported";
+/// A tessellation draw whose two faces have different state (`drawstate::faces_differ`): each face is a draw of its own and the hull passes would run twice.
+pub const TWO_FACED: &str = "tess_two_faced_state";
+/// A tessellation draw of a program that is not the bindless form (the engine's generated stages read the fixed bindless interface).
+pub const NOT_BINDLESS: &str = "tess_program_not_bindless";
+/// A tessellation draw in a WhatIf survey: the survey keeps the gate's refusal (`vgt::gate`), the route is for the engine's own draws.
+pub const WHAT_IF: &str = "tess_what_if_unavailable";
+
+/// What one tessellation draw carries from its stage preparation to its chunks.
+pub struct TessStep {
+    pub form: TessForm,
+    pub pass: std::sync::Arc<super::super::stagedecode::HullPass>,
+    pub user_words: Vec<u32>,
+    pub plan: DrawPlan,
+    /// How the first stage reads its ids (`hull::Ids`).
+    pub ids: super::super::hull::Ids,
+    /// The instances of the draw (the patch id restarts per instance).
+    pub instances: u32,
+    /// The engine's rings (`EngineRings::address`).
+    pub ring: u64,
+    /// The chunk being recorded, the device addresses its uploads gave (`LaneSink::upload`), the generated first stage's draw block.
+    pub chunk: Chunk,
+    pub hull_sgpr: u64,
+    pub block: u64,
+    /// The engine's shader objects of the draw (`DrawDevice::tess_object`): the generated first and control stages and the hull pass, made at the first chunk.
+    pub vs: ash::vk::ShaderEXT,
+    pub tcs: ash::vk::ShaderEXT,
+    pub hull_object: ash::vk::ShaderEXT,
+}
+
+/// What a lane keeps for tessellation draws: the shader objects it asked the device for (by kind and what they are a function of), whether a draw since
+/// the last hull pass has read the rings, and the draw's step while its chunks record. Empty and idle for every other draw.
+#[derive(Default)]
+pub struct TessLane {
+    pub objects: std::collections::HashMap<(ObjectKind, u64), ash::vk::ShaderEXT>,
+    pub ring_read: bool,
+    pub step: Option<TessStep>,
+    /// The form and hull pass the draw's stage preparation made (`run`), taken by `issue`.
+    pub pending: Option<(TessForm, super::super::stagedecode::HullStage)>,
+}
+
+/// What `pre_chunk` records before a chunk's draw, in order (the same steps `record` takes, in the lane's own sequence: the draw is the lane's own draw
+/// and the rings' write-after-read barrier is recorded at the next hull pass, which is the first command that needs it): the open rendering instance
+/// ends, the barrier of the earlier chunk's reads (when a draw has read the rings since), the upload, the hull pass and the barrier that makes its
+/// writes visible to the draw. `ring_read` is the lane's flag: set here, for the draw that follows. Cost: as `record`'s per-chunk steps without the draw.
+pub fn pre_chunk<S: Sink>(sink: &mut S, ring_read: &mut bool, chunk: Chunk) -> Result<(), &'static str> {
+    sink.end_rendering();
+    if std::mem::take(ring_read) {
+        sink.barrier(Barrier::DrawToHull);
+    }
+    sink.upload(chunk)?;
+    sink.hull(chunk)?;
+    sink.barrier(Barrier::HullToDraw);
+    *ring_read = true;
+    Ok(())
+}
+
+/// The lane's `Sink` for the steps before a draw (`pre_chunk`): the device calls, the frame memory for the chunk's words, the hull pass's own push block.
+/// Its `draw` records nothing: the chunk's draw is the lane's own draw (`draw_checked`), recorded right after, with the state, the stages and the targets of
+/// every other draw.
+pub struct LaneSink<'a> {
+    pub dev: &'a mut dyn super::DrawDevice,
+    pub group: &'a mut Option<super::Group>,
+    pub cb: ash::vk::CommandBuffer,
+    pub step: &'a mut TessStep,
+    pub layout: ash::vk::PipelineLayout,
+    pub hull: ash::vk::ShaderEXT,
+    /// The draw's sequence number, queue and the refusal ring of the lane (`push_bindless_constants`).
+    pub seq: u32,
+    pub queue: u32,
+    pub ring: u64,
+}
+
+impl Sink for LaneSink<'_> {
+    fn end_rendering(&mut self) {
+        super::pause_group_of(&mut *self.dev, self.group);
+    }
+
+    fn upload(&mut self, chunk: Chunk) -> Result<(), &'static str> {
+        use super::super::hull;
+        let step = &mut *self.step;
+        let align = self.dev.min_storage_alignment().max(16);
+        let per_instance = step.plan.per_instance_word(step.instances);
+        let ext = hull::ext_block(step.ring, step.ids);
+        let ext_at = self.dev.upload(&ext, align)?;
+        let ext_addr = self.dev.address_of(ext_at.buffer)? + ext_at.offset;
+        let block = hull::hull_block(step.plan.rings, step.form.config, hull::Chunk { first: chunk.first, patches: chunk.patches, per_instance }, ext_addr);
+        let data = hull::sgpr_data(&step.pass.plan, step.pass.hull.user, &step.user_words, &block)?;
+        let sgpr_at = self.dev.upload(&data, align)?;
+        step.hull_sgpr = self.dev.address_of(sgpr_at.buffer)? + sgpr_at.offset;
+        step.chunk = chunk;
+        Ok(())
+    }
+
+    fn hull(&mut self, chunk: Chunk) -> Result<(), &'static str> {
+        use super::super::hull;
+        // The hull pass's push block: the lane's own (sequence, queue, refusal ring, gate 0) with the SGPR data's address in the first stage slot.
+        self.dev.push_bindless_constants(self.cb, self.layout, [0, 0], self.seq, self.queue, self.ring, 0, [self.step.hull_sgpr, 0]);
+        let groups = hull::groups(self.step.form.config, hull::Chunk { first: chunk.first, patches: chunk.patches, per_instance: 0 });
+        self.dev.hull_dispatch(self.cb, self.hull, self.layout, groups);
+        Ok(())
+    }
+
+    fn barrier(&mut self, barrier: Barrier) {
+        self.dev.tess_barrier(self.cb, barrier);
+    }
+
+    fn draw(&mut self, _chunk: Chunk) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

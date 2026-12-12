@@ -773,3 +773,134 @@ fn covdesc2t3_the_stand_in_kinds_are_ordinary_zero_images_on_the_device() {
     assert!(!is_unbound_base(held.base));
     rig.flush(&mut store);
 }
+
+/// covdesc2t4 R3c (COVDESC-0003e, 0003f, 0003g): a NULL stand-in names no image. The image store answers its T# with no image and no view (a Vulkan null descriptor: reads return zero,
+/// stores and atomics are discarded), makes no image, enters nothing in the ledger, and refuses it by name where the device does not report `nullDescriptor` (a made-up device report).
+/// A scratch stand-in and a bound T# still make their images (must change nothing).
+#[test]
+fn covdesc2t4_a_null_stand_in_is_no_image_and_needs_the_device_feature() {
+    use crate::gpu::native_frame::images::name;
+    let what = "covdesc2t4_a_null_stand_in_is_no_image_and_needs_the_device_feature";
+    let Some(mut rig) = rig(what) else { return };
+    if !rgba8_usable(what) {
+        return;
+    }
+    let mut store = NativeImages::new();
+    let mut sink = Sink;
+    let sample = ImageUses { sample: true, ..Default::default() };
+    let stored = ImageUses { store: true, fetch: true, ..Default::default() };
+    let atomic = ImageUses { other: true, ..Default::default() };
+    for (kind, format) in [(StandIn::Colour, vk::Format::R8G8B8A8_UNORM), (StandIn::Depth, vk::Format::R32_SFLOAT), (StandIn::Uint, vk::Format::R32_UINT), (StandIn::Sint, vk::Format::R32_SINT)] {
+        for ty in [9u32, 10, 13, 14] {
+            let t = unbound_null_words_of(kind, ty, 1);
+            for (write, uses) in [(false, sample), (true, stored), (true, atomic)] {
+                // A device without the feature: the named refusal, nothing made.
+                crate::gpu::vk::made_up_null_descriptor(Some(false));
+                assert_eq!(store.texture_used(&mut rig.io(&mut sink), &t, write, uses), Err(name::TEXTURE_NULL_DESCRIPTOR), "{kind:?} {ty}");
+                // A device with it: no image, no view, the T#'s base and format, no ledger or surface entry.
+                crate::gpu::vk::made_up_null_descriptor(Some(true));
+                next_command(&mut store);
+                let got = store.texture_used(&mut rig.io(&mut sink), &t, write, uses).unwrap_or_else(|e| panic!("{kind:?} {ty}: {e}"));
+                assert!(got.is_null() && is_null_stand_in(got.base), "{kind:?} {ty}");
+                assert_eq!((got.image, got.view, got.format), (vk::Image::null(), vk::ImageView::null(), format), "{kind:?} {ty}");
+                assert!(!store.active.surfaces.contains_key(&got.base), "{kind:?} {ty}: the store holds no image of it");
+            }
+        }
+    }
+    crate::gpu::vk::made_up_null_descriptor(None);
+    assert!(store.active.surfaces.is_empty(), "nothing was made for any null stand-in");
+    // A T# that is no stand-in is its own spec's error as before (the words are checked once the base says it is a null stand-in: a bad TYPE is no stand-in at all).
+    // Must change nothing: the scratch stand-in and a bound T# make ordinary images; neither is null.
+    next_command(&mut store);
+    let scratch = store.texture_used(&mut rig.io(&mut sink), &unbound_words(9, 1, true), true, ImageUses { store: true, ..Default::default() }).unwrap_or_else(|e| panic!("scratch: {e}"));
+    assert!(!scratch.is_null() && scratch.image != vk::Image::null());
+    next_command(&mut store);
+    let normal = t_sharp(A, 3, 0, 2, SWAPPED_DST);
+    let held = store.texture_used(&mut rig.io(&mut sink), &normal, false, sample).unwrap_or_else(|e| panic!("bound: {e}"));
+    assert!(!held.is_null() && held.view != vk::ImageView::null());
+    rig.flush(&mut store);
+}
+
+/// covdesc2t4 R7c (COVDESC-0017): a 3D UAV T# of a level above 0 is the plain storage view of that level of the volume the store already made (its creation record fixes depth0),
+/// over the window of slices BASE_ARRAY..=DEPTH of that level (RDNA2 ISA Table 45, Mesa `ac_descriptors.c`: DEPTH is the last slice of the bound level). With no such record, a record
+/// of another size or of one level, or a window deeper than the level, it stays named; level 0 and every SRV are unchanged.
+#[test]
+fn covdesc2t4_a_3d_uav_of_a_level_above_0_is_that_level_of_the_volume_the_store_made() {
+    use crate::gpu::native_frame::images::name;
+    let what = "covdesc2t4_a_3d_uav_of_a_level_above_0_is_that_level_of_the_volume_the_store_made";
+    let Some(mut rig) = rig(what) else { return };
+    if !rgba8_usable(what) {
+        return;
+    }
+    let mut store = NativeImages::new();
+    let mut sink = Sink;
+    let sample = ImageUses { sample: true, ..Default::default() };
+    let stored = ImageUses { store: true, ..Default::default() };
+    // The volume as an SRV: 16x16x16 RGBA8, five levels (MAX_MIP 4), every level in the view.
+    let mut srv = volume_of(A, (16, 16, 16), 56);
+    srv[5] = 4 << 4;
+    srv[3] |= 4 << 16;
+    // The UAV T# of level `level`: the T#'s DEPTH is the last slice of the bound level, BASE_ARRAY its first; WIDTH and HEIGHT stay the volume's.
+    let uav = |level: u32, base_array: u32, last_slice: u32| {
+        let mut w = srv;
+        w[3] = (w[3] & !((0xf << 12) | (0xf << 16))) | (level << 12) | (level << 16);
+        w[4] = last_slice | (base_array << 16);
+        w[5] |= 1;
+        w
+    };
+    // No volume made yet: the depth stays unknown, by the name it had.
+    assert_eq!(store.texture_used(&mut rig.io(&mut sink), &uav(1, 0, 7), true, stored), Err(name::TEXTURE_3D_UAV_DEPTH));
+    assert_eq!(store.resolve_volume_uav_level(&uav(1, 0, 7), true), Err(name::TEXTURE_3D_UAV_DEPTH));
+    // Must change nothing, level 0 and a sampled use: no resolution at all.
+    for (w, write) in [(uav(0, 0, 15), true), (uav(1, 0, 7), false), (srv, true), (srv, false)] {
+        assert_eq!(store.resolve_volume_uav_level(&w, write), Ok(None));
+    }
+    let made = match store.texture_used(&mut rig.io(&mut sink), &srv, false, sample) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{what} skipped: the device does not make the 3D RGBA8 chain ({e})");
+            return;
+        }
+    };
+    assert_eq!((store.active.surfaces[&A].depth, store.active.surfaces[&A].levels, store.active.surfaces[&A].volume), (16, 5, true));
+    next_command(&mut store);
+    // Level 1 of the volume is 8 slices deep: the whole level is the plain storage view of that one level of the same image.
+    let whole = store.texture_used(&mut rig.io(&mut sink), &uav(1, 0, 7), true, stored).unwrap_or_else(|e| panic!("level 1: {e}"));
+    assert_eq!(whole.image, made.image, "the volume's own image");
+    let key = *store.active.surfaces[&A].views.iter().find(|(_, v)| **v == whole.view).map(|(k, _)| k).expect("the level's view");
+    assert_eq!((key.ty, key.levels, key.slices, key.purpose), (vk::ImageViewType::TYPE_3D.as_raw(), (1, 1), (0, 0), Purpose::Storage));
+    assert_eq!(store.active.surfaces[&A].levels, 5, "the volume keeps its chain");
+    // The words the store reads memory by: the whole volume, not the window.
+    let words = crate::gpu::native_frame::issue::seam::ImageStore::uav_level_words(&store, &uav(1, 0, 7), true).expect("resolved");
+    assert_eq!(crate::gpu::native_frame::images::texture_bytes(&words), crate::gpu::native_frame::images::texture_bytes(&srv));
+    // Level 4 (1 slice), level 2 (4 slices, a whole window and its last slice alone): the window is relative to that level.
+    for (level, depth) in [(2u32, 4u32), (3, 2), (4, 1)] {
+        assert_eq!(store.resolve_volume_uav_level(&uav(level, 0, depth - 1), true).map(|r| r.map(|r| r.1)), Ok(Some((0, 0))), "level {level}");
+    }
+    // A shorter window and one from a later slice are sliced views of the level, a device feature; without it the use is named.
+    for offered in [false, true] {
+        crate::gpu::vk::made_up_sliced_view_of_3d(Some(offered));
+        for (first, last, want) in [(0u32, 5u32, (0u32, 6u32)), (2, 7, (2, 6)), (7, 7, (7, 1))] {
+            let r = store.resolve_volume_uav_level(&uav(1, first, last), true).map(|r| r.map(|r| r.1));
+            if offered { assert_eq!(r, Ok(Some(want)), "window {first}..={last}"); } else { assert_eq!(r, Err(name::TEXTURE_3D_SLICE_VIEW), "window {first}..={last}"); }
+        }
+        // An empty window (BASE_ARRAY past DEPTH) has no slice; a window deeper than the level (DEPTH 8 of a level of 8 slices) is the T# and the image disagreeing.
+        assert_eq!(store.resolve_volume_uav_level(&uav(1, 4, 3), true), Err(name::TEXTURE_3D_SLICE_VIEW));
+        assert_eq!(store.resolve_volume_uav_level(&uav(1, 0, 8), true), Err(name::TEXTURE_3D_UAV_WINDOW));
+    }
+    crate::gpu::vk::made_up_sliced_view_of_3d(None);
+    // A T# of another size than the volume made, and a level the volume does not have: the depth stays unknown.
+    let mut other = uav(1, 0, 7);
+    other[2] = (other[2] & !0x3fff) | 7;
+    assert_eq!(store.resolve_volume_uav_level(&other, true), Err(name::TEXTURE_3D_UAV_DEPTH));
+    assert_eq!(store.resolve_volume_uav_level(&uav(5, 0, 0), true), Err(name::TEXTURE_3D_UAV_DEPTH));
+    // The one-level image a UAV of level 0 makes is no chain: a level above 0 of its base stays unknown.
+    let mut single = volume_of(B, (16, 16, 4), 56);
+    single[5] = 1;
+    store.texture_used(&mut rig.io(&mut sink), &single, true, stored).unwrap_or_else(|e| panic!("level 0 UAV: {e}"));
+    assert_eq!(store.active.surfaces[&B].levels, 1);
+    let mut above = single;
+    above[3] |= (1 << 12) | (1 << 16);
+    assert_eq!(store.resolve_volume_uav_level(&above, true), Err(name::TEXTURE_3D_UAV_DEPTH));
+    rig.flush(&mut store);
+}

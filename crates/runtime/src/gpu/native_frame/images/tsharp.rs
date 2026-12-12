@@ -151,6 +151,9 @@ pub(in crate::gpu::native_frame) const UNBOUND_BASE: u64 = 0x7e00_0000_0000;
 const UNBOUND_SLOT: u64 = 0x10_0000;
 /// 16 TYPE values for each of the four kinds of stand-in (`StandIn`), a read slot and a scratch slot for each.
 const UNBOUND_SLOTS: u64 = 128;
+/// After them, the NULL stand-ins (covdesc2t4): 16 TYPE values for each of the four kinds, one slot each. A null stand-in names no image: its T# is the words of
+/// the spec and the key of the use, and the image store answers it with no image and no view (a Vulkan null descriptor, `ImageStore::null_stand_in`).
+const NULL_SLOTS: u64 = 64;
 
 /// What an unbound resource is bound as (covdesc2t3 R3b). Every kind is a 1x1 image whose four selects are the constant 0 (RDNA2 ISA, "A resource set to all zeros acts
 /// as an unbound texture or buffer (return 0,0,0,0)"), so every read gives 0,0,0,0 whatever the image holds, and a store lands in the kind's scratch slot, which no
@@ -181,6 +184,14 @@ impl StandIn {
 
     /// The kind whose stand-in holds `base`, or None for any other address.
     pub(in crate::gpu::native_frame) fn of_base(base: u64) -> Option<StandIn> {
+        if is_null_stand_in(base) {
+            return Some(match (base - UNBOUND_BASE) / UNBOUND_SLOT - UNBOUND_SLOTS {
+                0..=15 => StandIn::Colour,
+                16..=31 => StandIn::Depth,
+                32..=47 => StandIn::Uint,
+                _ => StandIn::Sint,
+            });
+        }
         if !is_unbound_base(base) {
             return None;
         }
@@ -212,6 +223,35 @@ pub(in crate::gpu::native_frame) fn is_unbound_scratch(base: u64) -> bool {
     is_unbound_base(base) && (base - UNBOUND_BASE) / UNBOUND_SLOT & 1 == 1
 }
 
+/// Whether `base` is one of the NULL stand-ins of unbound resources (`unbound_null_words_of`): a T# of such a base is bound as a Vulkan null descriptor, never as an image
+/// (no surface, no layout, no barrier, no ledger entry).
+pub(in crate::gpu::native_frame) fn is_null_stand_in(base: u64) -> bool {
+    base >= UNBOUND_BASE + UNBOUND_SLOT * UNBOUND_SLOTS && base < UNBOUND_BASE + UNBOUND_SLOT * (UNBOUND_SLOTS + NULL_SLOTS)
+}
+
+/// The surface a NULL stand-in T# is bound as (covdesc2t4): no image and no view, only the T#'s base (the mark `Surface::is_null`), Vulkan format and one texel of extent. None for any
+/// other T#. The device must offer robustness2 `nullDescriptor` (`crate::gpu::vk::null_descriptor`); without it the use is the named refusal `texture_null_descriptor_unavailable`
+/// (G372: the device's reported feature, a named stop when absent). Cost: one range test per image use; a compare and a format lookup for a null one; no device work.
+pub(in crate::gpu::native_frame) fn null_stand_in(tsharp: &[u32; 8]) -> Result<Option<Surface>, &'static str> {
+    let t = Tsharp::decode(tsharp);
+    if !is_null_stand_in(t.base) {
+        return Ok(None);
+    }
+    if !crate::gpu::vk::null_descriptor() {
+        return Err(name::TEXTURE_NULL_DESCRIPTOR);
+    }
+    let s = texture_spec(tsharp)?;
+    Ok(Some(Surface {
+        base: t.base,
+        image: vk::Image::null(),
+        view: vk::ImageView::null(),
+        format: s.format,
+        extent: vk::Extent3D { width: 1, height: 1, depth: 1 },
+        aspect: vk::ImageAspectFlags::COLOR,
+        image_aspect: vk::ImageAspectFlags::COLOR,
+    }))
+}
+
 /// The T# of the colour stand-in of an unbound resource: [`unbound_words_of`] for `StandIn::Colour`.
 pub(in crate::gpu::native_frame) fn unbound_words(ty: u32, depth: u32, written: bool) -> [u32; 8] {
     unbound_words_of(StandIn::Colour, ty, depth, written)
@@ -222,7 +262,19 @@ pub(in crate::gpu::native_frame) fn unbound_words(ty: u32, depth: u32, written: 
 /// 0,0,0,0 whatever the image holds, as an unbound resource returns. A store lands in the scratch slot, never in the one a read uses. A multisampled TYPE (14, 15) is the
 /// one of 8 samples (LAST_LEVEL and MAX_MIP the log2, `msaaimg::samples_of_tsharp`): every sample index 0..8 reads zero. Pure.
 pub(in crate::gpu::native_frame) fn unbound_words_of(kind: StandIn, ty: u32, depth: u32, written: bool) -> [u32; 8] {
-    let slot = (kind as u64 * 16 + u64::from(ty)) * 2 + u64::from(written);
+    stand_in_words(kind, ty, depth, (kind as u64 * 16 + u64::from(ty)) * 2 + u64::from(written))
+}
+
+/// The T# of the NULL stand-in of an unbound resource (covdesc2t4): the words of [`unbound_words_of`] of `kind`, `ty` and `depth` (so the spec, the number class and the
+/// translation are the stand-in's), at a base of the null range (`is_null_stand_in`). The device binds no image for it but a robustness2 null descriptor (Vulkan,
+/// VK_EXT_robustness2 `nullDescriptor`: (Vulkan VK_EXT_robustness2: accesses to null descriptors are well defined; a load gives zero, a store and an atomic write nothing)), which is what the ISA says an
+/// unbound resource does (RDNA2 ISA 8.1.4: an invalid T# returns zeros and writes nothing), for every use: a store beside a load, a returning atomic, a comparison of any
+/// dimension. Pure.
+pub(in crate::gpu::native_frame) fn unbound_null_words_of(kind: StandIn, ty: u32, depth: u32) -> [u32; 8] {
+    stand_in_words(kind, ty, depth, UNBOUND_SLOTS + kind as u64 * 16 + u64::from(ty))
+}
+
+fn stand_in_words(kind: StandIn, ty: u32, depth: u32, slot: u64) -> [u32; 8] {
     let base = UNBOUND_BASE + slot * UNBOUND_SLOT;
     // A 1x1 resource of one level, RESOURCE_LEVEL set (w2 bit 31), in the 64 KiB S swizzle mode (9) (a 1D T# takes only the modes of its mask,
     // `one_d_swizzle_mode`, and a multisampled one the Z_X of `MsaaLayout::for_game`: 64 KiB Z_X, 24).
@@ -1980,9 +2032,42 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
+    /// A 3D UAV T# of a level above 0 (covdesc2t4, COVDESC-0017): the T#'s words as the plain storage view of that level of the volume the engine already made, and the
+    /// slice window of the view. RDNA2 ISA Table 45 bits 163:160 and Mesa `ac_descriptors.c` ("In UAV mode, BASE_ARRAY is the first slice and DEPTH is the last slice of the bound
+    /// level"): the T# gives the window of slices of the one bound level (so `DEPTH + 1` is at most that level's depth) and no field gives the volume's depth at level 0 (the depth of
+    /// a level is `max(1, depth0 >> level)`: 2^level values of depth0 give one level depth, and the byte offset of the level depends on every lower level's depth). The image
+    /// store's own record of the volume at this base (its creation extent: a chain image of the T#'s width and height with the level) fixes it: depth0 is the record's, the view is
+    /// level `BASE_LEVEL` of it, and the window is `BASE_ARRAY..=DEPTH` of that level (None, the whole level, when it is exactly its slices; else a sliced view, a device feature:
+    /// `texture_3d_slice_view_unavailable` without it, Vulkan `VkImageViewSlicedCreateInfoEXT`: the window must lie inside the level). Where the store holds no such record
+    /// the use stays `texture_3d_uav_depth_unknown`: the fields cannot fix depth0 (above), and a one-level image the same T# made at level 0 is not a chain. Ok(None): not a 3D UAV
+    /// T# of a level above 0 used for a store (every other T# is unchanged). Cost: three compares per 3D T#; one map lookup for the named form.
+    pub(super) fn resolve_volume_uav_level(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<([u32; 8], (u32, u32))>, &'static str> {
+        let t = Tsharp::decode(tsharp);
+        if !(write && volume_uav(&t) && t.base_level != 0) {
+            return Ok(None);
+        }
+        let e = self.active.surfaces.get(&t.base).filter(|e| e.volume && e.levels > t.base_level && (e.width, e.height) == (t.width, t.height) && e.depth >= 1);
+        let Some(e) = e else { return Err(name::TEXTURE_3D_UAV_DEPTH) };
+        let level_depth = (e.depth >> t.base_level).max(1);
+        if t.depth > level_depth {
+            return Err(name::TEXTURE_3D_UAV_WINDOW);
+        }
+        let sliced = crate::gpu::vk::image_sliced_view_of_3d();
+        let whole = t.base_array == 0 && t.depth == level_depth;
+        if t.base_array >= t.depth || (!whole && !sliced) {
+            return Err(name::TEXTURE_3D_SLICE_VIEW);
+        }
+        let mut w = *tsharp;
+        // The volume's own depth and chain, the view's one level, the T# an SRV of the volume would be (base array 0, SRV).
+        w[4] = (w[4] & !(0x1fff | (0x1fff << 16))) | (e.depth - 1);
+        w[5] = (w[5] & !(1 | (0xf << 4))) | ((e.levels - 1).min(15) << 4);
+        w[3] = (w[3] & !(0xf << 16)) | (t.base_level << 16);
+        Ok(Some((w, if whole { (0, 0) } else { (t.base_array, t.depth - t.base_array) })))
+    }
+
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
-    pub(super) fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>) -> Result<Surface, &'static str> {
-        match self.texture_surface_of(io, tsharp, write, uses, checked) {
+    pub(super) fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>) -> Result<Surface, &'static str> {
+        match self.texture_surface_of(io, tsharp, write, uses, checked, window) {
             // `--run-all`: a reader of memory another description of it made or a buffer wrote gets an image of its own description
             // made from the arena's bytes (`side_texture`); a strict run keeps the refusal.
             // (A force-degamma use is refused: the made image has no sRGB view, `texture_force_degamma_no_view_format`.)
@@ -1994,16 +2079,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>) -> Result<Surface, &'static str> {
+    fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>) -> Result<Surface, &'static str> {
         // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
         let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
         let declared = uses;
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
-        let s = match checked {
+        let mut s = match checked {
             Some(s) => s,
             None => self.spec_face(tsharp, uses, write)?,
         };
+        // The slice window of a 3D UAV T# of a level above 0 (`resolve_volume_uav_level`): the view is the window of that level's slices.
+        if let Some(window) = window {
+            s.slices = window;
+        }
         // A storage view keeps the identity mapping (`name::TEXTURE_STORAGE_CHANNEL_ORDER`): a format whose stored channels sit in other
         // components has no storage view that reads or writes them in the shader's order.
         if let Some(why) = storage_view_refusal(&s, write) {

@@ -1187,19 +1187,24 @@ pub struct Refuse {
     pub addr: Option<u64>,
 }
 
-/// The words an image resource is bound by (covdesc2t2 R3, R4; covdesc2t3 R3b): the T#'s own, or, for an unbound resource (FORMAT INVALID or in no AMD table:
-/// `images::is_unbound`), the T# of its 1x1 zero stand-in image of the dimension the code's MIMG instructions name (`images::unbound_words_of`; the lowest DIM when the code
+/// The words an image resource is bound by (covdesc2t2 R3, R4; covdesc2t3 R3b; covdesc2t4): the T#'s own, or, for an unbound resource (FORMAT INVALID or in no AMD table:
+/// `images::is_unbound`), the T# of its stand-in of the dimension the code's MIMG instructions name (`images::unbound_words_of`; the lowest DIM when the code
 /// names several; the T#'s own TYPE when no MIMG instruction names one: such a resource is read by nothing, so any image of its own dimension is as good, and a TYPE that is no
-/// image dimension is the 2D one), so that every reader of the words (spec, class, byte ranges, view) sees one ordinary T#. RDNA2 ISA: "A resource set to all zeros acts as an
-/// unbound texture or buffer (return 0,0,0,0)" and a store to it is dropped (the stand-in a store lands in is never read). The kind of the stand-in follows the code:
+/// image dimension is the 2D one), so that every reader of the words (spec, class, byte ranges, view) sees one ordinary T#. RDNA2 ISA 8.1.4: "A resource set to all zeros acts as an
+/// unbound texture or buffer (return 0,0,0,0)" and a store to it is dropped. `read` is whether the code loads or samples the resource (`Resource::read`; an atomic is a write). The
+/// kind of the stand-in follows the code:
 /// * a multisampled DIM (6, 7) is the 8-sample stand-in, every sample index reading zero;
-/// * a depth-comparison sample (`compared`; the 2D, 1D, cube and array dimensions a depth twin serves) is the depth stand-in (`StandIn::Depth`): the compare result goes through
-///   the view's selects of the constant 0, so it is 0,0,0,0 as the unbound read is (a 3D or multisampled compare has no depth image and keeps its words and their refusal);
+/// * a depth-comparison sample (`compared`) of a 2D, 1D, cube or array dimension is the depth stand-in (`StandIn::Depth`): the compare result goes through the view's selects of the
+///   constant 0, so it is 0,0,0,0 as the unbound read is. A 3D or multisampled one has no depth image (Vulkan: `OpImageSampleDref*` needs a depth format, and a sampled image of a
+///   multisampled `OpTypeImage` takes no `OpImageSample*`), so it is the NULL stand-in (below), whose sampled read returns zero;
 /// * an atomic that returns no value (MIMG GLC clear, ISA "GLC means return pre-op value for atomics") is the integer stand-in of its number class in the scratch slot: it writes
-///   nothing a read sees. An atomic that returns the value keeps its words and their refusal (the scratch holds what earlier atomics wrote, the unbound resource returns zero).
+///   nothing a read sees;
+/// * the NULL stand-in (`images::unbound_null_words_of`, bound as a robustness2 null descriptor: VK_EXT_robustness2 makes access to one well defined, a load
+///   gives zero, a store and an atomic write nothing) is every use a scratch image cannot give: an atomic that returns the value (the unbound resource returns zero, the scratch what earlier atomics
+///   wrote), a resource a store goes to beside a load of it (the load reads zero, not what the store wrote), and the compare of a 3D or multisampled resource above.
 /// Cost: one shift and a range test per image resource at preparation; nothing else for a bound T#.
-pub(super) fn bound_image_words(w: [u32; 8], facts: Option<&translate::MimgFacts>, written: bool) -> [u32; 8] {
-    use super::images::{StandIn, unbound_words_of};
+pub(super) fn bound_image_words(w: [u32; 8], facts: Option<&translate::MimgFacts>, written: bool, read: bool) -> [u32; 8] {
+    use super::images::{StandIn, unbound_null_words_of, unbound_words_of};
     if !super::images::is_unbound(&w) {
         return w;
     }
@@ -1219,18 +1224,26 @@ pub(super) fn bound_image_words(w: [u32; 8], facts: Option<&translate::MimgFacts
         },
     };
     let msaa = matches!(ty, 14 | 15);
-    let Some(f) = facts else { return unbound_words_of(StandIn::Colour, ty, depth, written) };
+    // A store beside a load (or a sample) of one unbound resource: the load reads zero whatever the store wrote, which the scratch image cannot give.
+    let store_and_load = written && read;
+    let Some(f) = facts else {
+        return if store_and_load { unbound_null_words_of(StandIn::Colour, ty, depth) } else { unbound_words_of(StandIn::Colour, ty, depth, written) };
+    };
     if let Some(class) = f.atomic {
-        if f.atomic_returns || msaa {
-            return w;
+        let kind = if class == NumClass::Sint { StandIn::Sint } else { StandIn::Uint };
+        if f.atomic_returns || msaa || store_and_load {
+            return unbound_null_words_of(kind, ty, depth);
         }
-        return unbound_words_of(if class == NumClass::Sint { StandIn::Sint } else { StandIn::Uint }, ty, depth, true);
+        return unbound_words_of(kind, ty, depth, true);
     }
     if f.compared {
         if matches!(ty, 10 | 14 | 15) {
-            return w;
+            return unbound_null_words_of(StandIn::Depth, ty, depth);
         }
         return unbound_words_of(StandIn::Depth, ty, depth, written);
+    }
+    if store_and_load {
+        return unbound_null_words_of(StandIn::Colour, ty, depth);
     }
     unbound_words_of(StandIn::Colour, ty, depth, written)
 }
@@ -3441,7 +3454,7 @@ impl<C: Census> NativeStages<C> {
                     ResKind::Global => unreachable!("global resolved above"),
                     ResKind::Image => {
                         let facts = planned.images.iter().find(|(res, _)| *res == i).map(|(_, facts)| facts);
-                        let t = Tsharp::decode(&bound_image_words(w, facts, res.written));
+                        let t = Tsharp::decode(&bound_image_words(w, facts, res.written, res.read));
                         let dim = ImageDim::from_type(t.ty, t.depth).ok_or(failed(image_type_name(t.ty)))?;
                         if OBSERVE {
                             if let Some((_, facts)) = planned.images.iter().find(|(res, _)| *res == i).filter(|(_, facts)| !facts.dims.is_empty()) {
@@ -6462,7 +6475,7 @@ mod r8_tests {
             for unbound in [[0u32; 8], [0x0010_0000, 0, 15 | (1 << 31), 0, 0, 0, 0, 0], [0x0010_0000, 200 << 20, 15, (9 << 28) | 0x1234, 3, 0, 0, 0]] {
                 let f = facts(&[dim]);
                 for written in [false, true] {
-                    let got = bound_image_words(unbound, Some(&f), written);
+                    let got = bound_image_words(unbound, Some(&f), written, false);
                     assert_eq!(got, super::super::images::unbound_words(ty, depth, written), "dim {dim}");
                     let t = Tsharp::decode(&got);
                     let mut shape = ImageDim::from_type(t.ty, t.depth).unwrap();
@@ -6473,22 +6486,14 @@ mod r8_tests {
             }
         }
         // The lowest DIM names it when the code names several (a 2D T# is read as plain and as array alike).
-        assert_eq!(Tsharp::decode(&bound_image_words([0; 8], Some(&facts(&[5, 1])), false)).ty, 9);
+        assert_eq!(Tsharp::decode(&bound_image_words([0; 8], Some(&facts(&[5, 1])), false, false)).ty, 9);
         // Must change nothing: a bound T# is its own words, with and without facts, written or not.
         for f in [None, Some(facts(&[1])), Some(facts(&[]))] {
             for written in [false, true] {
-                assert_eq!(bound_image_words(bound, f.as_ref(), written), bound);
+                assert_eq!(bound_image_words(bound, f.as_ref(), written, false), bound);
             }
         }
-        // The forms the stand-in models since covdesc2t3 (R3b) are the ones of their own kind below; the forms it does not model keep the unbound words (and their refusal):
-        // an atomic that returns the value, a 3D or multisampled compare, a multisampled atomic.
-        let returning = translate::MimgFacts { atomic: Some(NumClass::Uint), atomic_returns: true, ..facts(&[1]) };
-        let compared3d = translate::MimgFacts { compared: true, ..facts(&[2]) };
-        let compared_msaa = translate::MimgFacts { compared: true, ..facts(&[6]) };
-        let atomic_msaa = translate::MimgFacts { atomic: Some(NumClass::Uint), ..facts(&[6]) };
-        for f in [&returning, &compared3d, &compared_msaa, &atomic_msaa] {
-            assert_eq!(bound_image_words([0; 8], Some(f), false), [0; 8], "{f:?}");
-        }
+        // The forms a scratch image cannot give since covdesc2t4 are the NULL stand-ins (`covdesc2t4_the_null_stand_in_is_every_use_a_scratch_image_cannot_give`).
     }
 
     /// covdesc2t3 R3b (COVDESC-0003, 0046): the kind of the stand-in follows the code. A non-returning atomic is the integer stand-in of its class (R32 UINT or SINT) in the scratch slot,
@@ -6502,7 +6507,7 @@ mod r8_tests {
             for (class, kind) in [(NumClass::Uint, StandIn::Uint), (NumClass::Sint, StandIn::Sint)] {
                 for written in [false, true] {
                     let f = translate::MimgFacts { atomic: Some(class), ..facts(&[dim]) };
-                    let got = bound_image_words([0; 8], Some(&f), written);
+                    let got = bound_image_words([0; 8], Some(&f), written, false);
                     assert_eq!(got, unbound_words_of(kind, ty, depth, true), "atomic dim {dim}");
                     assert!(super::super::images::is_unbound_scratch(Tsharp::decode(&got).base));
                     assert_eq!(Tsharp::decode(&got).format, if kind == StandIn::Uint { 20 } else { 21 });
@@ -6510,17 +6515,17 @@ mod r8_tests {
             }
             if dim != 2 {
                 let f = translate::MimgFacts { compared: true, ..facts(&[dim]) };
-                assert_eq!(bound_image_words([0; 8], Some(&f), false), unbound_words_of(StandIn::Depth, ty, depth, false), "compare dim {dim}");
+                assert_eq!(bound_image_words([0; 8], Some(&f), false, false), unbound_words_of(StandIn::Depth, ty, depth, false), "compare dim {dim}");
                 assert_eq!(Tsharp::decode(&unbound_words_of(StandIn::Depth, ty, depth, false)).format, 22);
             }
         }
         // A signed min or max makes the whole resource the signed class (`mimg_facts`).
         let mixed = translate::MimgFacts { atomic: Some(NumClass::Sint), ..facts(&[1]) };
-        assert_eq!(Tsharp::decode(&bound_image_words([0; 8], Some(&mixed), false)).format, 21);
+        assert_eq!(Tsharp::decode(&bound_image_words([0; 8], Some(&mixed), false, false)).format, 21);
         // The multisampled dimensions (6 plain, 7 array): the 8-sample stand-in, a read and (named later, `texture_msaa_store`) a scratch.
         for (dim, ty) in [(6u8, 14u32), (7, 15)] {
             for written in [false, true] {
-                let got = bound_image_words([0; 8], Some(&facts(&[dim])), written);
+                let got = bound_image_words([0; 8], Some(&facts(&[dim])), written, false);
                 assert_eq!(got, unbound_words_of(StandIn::Colour, ty, 1, written), "dim {dim}");
                 let t = Tsharp::decode(&got);
                 assert_eq!((t.ty, t.base_level, t.last_level, t.max_mip, t.sw_mode), (ty, 0, 3, 3, 24));
@@ -6530,15 +6535,15 @@ mod r8_tests {
         for (ty, want, depth) in [(8u32, 8u32, 1u32), (9, 9, 1), (10, 10, 1), (11, 11, 6), (12, 12, 1), (13, 13, 1), (14, 14, 1), (15, 15, 1), (0, 9, 1), (3, 9, 1), (7, 9, 1)] {
             for f in [None, Some(facts(&[]))] {
                 let w = [0, 0, 0, ty << 28, 0, 0, 0, 0];
-                assert_eq!(bound_image_words(w, f.as_ref(), false), unbound_words_of(StandIn::Colour, want, depth, false), "type {ty}");
+                assert_eq!(bound_image_words(w, f.as_ref(), false, false), unbound_words_of(StandIn::Colour, want, depth, false), "type {ty}");
             }
         }
         // The code's DIM wins over the T#'s own TYPE.
-        assert_eq!(bound_image_words([0, 0, 0, 10 << 28, 0, 0, 0, 0], Some(&facts(&[1])), false), unbound_words_of(StandIn::Colour, 9, 1, false));
+        assert_eq!(bound_image_words([0, 0, 0, 10 << 28, 0, 0, 0, 0], Some(&facts(&[1])), false, false), unbound_words_of(StandIn::Colour, 9, 1, false));
         // Must change nothing: a bound T# is its own words for every kind of facts.
         let bound = [0x0010_0000u32, 56 << 20, 15 | (1 << 31), 9 << 28, 0, 0, 0, 0];
         for f in [translate::MimgFacts { atomic: Some(NumClass::Uint), ..facts(&[1]) }, translate::MimgFacts { compared: true, ..facts(&[1]) }, facts(&[6]), facts(&[])] {
-            assert_eq!(bound_image_words(bound, Some(&f), true), bound);
+            assert_eq!(bound_image_words(bound, Some(&f), true, false), bound);
         }
         // Every kind has its own slots: no two (kind, TYPE, written) share a base, none is unbound itself.
         let mut bases = std::collections::BTreeSet::new();
@@ -6555,6 +6560,80 @@ mod r8_tests {
         }
         assert_eq!(bases.len(), 64);
         assert_eq!(StandIn::of_base(0x10_0000_0000), None);
+    }
+
+    /// covdesc2t4 R3c (COVDESC-0003e, 0003f, 0003g): the forms a scratch or depth-twin image cannot give are the NULL stand-ins (robustness2 null descriptor: reads return zero, stores and
+    /// atomics are discarded). A returning atomic (any dimension, the integer kind of its class), a multisampled atomic, an atomic beside a load, a store beside a load or a sample, and
+    /// a depth comparison of a 3D or multisampled DIM are null; the forms of covdesc2t3 (a non-returning atomic, a store alone, a load alone, a 2D-like compare) keep their stand-ins; a bound
+    /// T# is its own words (must change nothing).
+    #[test]
+    fn covdesc2t4_the_null_stand_in_is_every_use_a_scratch_image_cannot_give() {
+        use super::super::images::{StandIn, is_null_stand_in, is_unbound, is_unbound_scratch, unbound_null_words_of, unbound_words_of};
+        let facts = |dims: &[u8]| translate::MimgFacts { dims: dims.iter().copied().collect(), ..Default::default() };
+        let dims = [(0u8, 8u32, 1u32), (1, 9, 1), (2, 10, 1), (3, 11, 6), (4, 12, 1), (5, 13, 1), (6, 14, 1), (7, 15, 1)];
+        for (dim, ty, depth) in dims {
+            let msaa = dim >= 6;
+            for (class, kind) in [(NumClass::Uint, StandIn::Uint), (NumClass::Sint, StandIn::Sint)] {
+                for (written, read) in [(false, false), (true, false), (true, true), (false, true)] {
+                    // A returning atomic: the unbound resource returns zero, the scratch what earlier atomics wrote.
+                    let f = translate::MimgFacts { atomic: Some(class), atomic_returns: true, ..facts(&[dim]) };
+                    assert_eq!(bound_image_words([0; 8], Some(&f), written, read), unbound_null_words_of(kind, ty, depth), "returning atomic dim {dim}");
+                    // A non-returning atomic keeps its scratch unless the resource is loaded too, or is multisampled (no scratch of it).
+                    let f = translate::MimgFacts { atomic: Some(class), ..facts(&[dim]) };
+                    let got = bound_image_words([0; 8], Some(&f), written, read);
+                    if msaa || (written && read) {
+                        assert_eq!(got, unbound_null_words_of(kind, ty, depth), "atomic dim {dim} {written} {read}");
+                    } else {
+                        assert_eq!(got, unbound_words_of(kind, ty, depth, true), "atomic dim {dim} {written} {read}");
+                    }
+                }
+            }
+            // A depth comparison: the depth twin where there is one, else the null stand-in (Vulkan: no depth image of a 3D or multisampled one).
+            let f = translate::MimgFacts { compared: true, ..facts(&[dim]) };
+            for (written, read) in [(false, true), (false, false), (true, true)] {
+                let got = bound_image_words([0; 8], Some(&f), written, read);
+                if matches!(dim, 2 | 6 | 7) {
+                    assert_eq!(got, unbound_null_words_of(StandIn::Depth, ty, depth), "compare dim {dim}");
+                    assert!(is_null_stand_in(Tsharp::decode(&got).base));
+                } else {
+                    assert_eq!(got, unbound_words_of(StandIn::Depth, ty, depth, written), "compare dim {dim}");
+                }
+            }
+            // A store beside a load: the load reads zero whatever the store wrote. A store alone and a load alone keep their images.
+            let f = facts(&[dim]);
+            assert_eq!(bound_image_words([0; 8], Some(&f), true, true), unbound_null_words_of(StandIn::Colour, ty, depth), "store and load dim {dim}");
+            assert_eq!(bound_image_words([0; 8], Some(&f), true, false), unbound_words_of(StandIn::Colour, ty, depth, true), "store dim {dim}");
+            assert_eq!(bound_image_words([0; 8], Some(&f), false, true), unbound_words_of(StandIn::Colour, ty, depth, false), "load dim {dim}");
+            // No MIMG facts at all (nothing names the resource): the store beside a load is null as well.
+            let w = [0, 0, 0, ty << 28, 0, 0, 0, 0];
+            assert_eq!(bound_image_words(w, None, true, true), unbound_null_words_of(StandIn::Colour, ty, if ty == 11 { 6 } else { 1 }));
+        }
+        // The null stand-in is an ordinary T# of its kind (so the spec, the class and the translation are the kind's), at a base of its own range, never itself unbound.
+        let mut bases = std::collections::BTreeSet::new();
+        for kind in [StandIn::Colour, StandIn::Depth, StandIn::Uint, StandIn::Sint] {
+            for ty in 8..16u32 {
+                let w = unbound_null_words_of(kind, ty, 1);
+                let t = Tsharp::decode(&w);
+                assert!(!is_unbound(&w) && is_null_stand_in(t.base) && !is_unbound_scratch(t.base) && !super::super::images::is_unbound_base(t.base));
+                assert_eq!(StandIn::of_base(t.base), Some(kind));
+                assert_eq!(t.format, Tsharp::decode(&unbound_words_of(kind, ty, 1, false)).format);
+                assert!(bases.insert(t.base), "{kind:?} {ty}");
+                // The words of the scratch twin differ in the base alone.
+                let twin = unbound_words_of(kind, ty, 1, false);
+                assert_eq!(w[2..], twin[2..]);
+            }
+        }
+        assert_eq!(bases.len(), 32);
+        assert!(!is_null_stand_in(0x10_0000_0000));
+        // Must change nothing: a bound T# is its own words for every kind of facts, written or read.
+        let bound = [0x0010_0000u32, 56 << 20, 15 | (1 << 31), 9 << 28, 0, 0, 0, 0];
+        let returning = translate::MimgFacts { atomic: Some(NumClass::Uint), atomic_returns: true, ..facts(&[1]) };
+        let compared = translate::MimgFacts { compared: true, ..facts(&[2]) };
+        for f in [&returning, &compared] {
+            for (written, read) in [(false, false), (true, true), (true, false)] {
+                assert_eq!(bound_image_words(bound, Some(f), written, read), bound);
+            }
+        }
     }
 
     /// desc-0079: every (T# dimension, MIMG DIM) pair is agreed where the instruction's DIM names the T#'s dimension (the 2D T# read as the

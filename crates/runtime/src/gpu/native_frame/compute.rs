@@ -5027,7 +5027,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 return Ok(Some(buffer_spec(res.formatted, &Vsharp::decode(&w))));
             }
             // (An unbound T# is its zero stand-in's, as the bind below takes it: `stagedecode::bound_image_words`, covdesc2t2 R3.)
-            let t = Tsharp::decode(&super::stagedecode::bound_image_words(w, analysed.mimg.get(&i), res.written));
+            let t = Tsharp::decode(&super::stagedecode::bound_image_words(w, analysed.mimg.get(&i), res.written, res.read));
             image_spec(&t).map(Some).map_err(|n| Why::named(refusal::SPEC_DIFFERS, n, t.base))
         }).collect::<Result<Vec<_>, Why>>()?;
         Ok((specs, addresses))
@@ -5906,7 +5906,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
                 ResKind::Image => {
                     // An unbound T# (FORMAT INVALID or in no AMD table) is bound as its zero stand-in image (covdesc2t2 R3, R4).
-                    let w = super::stagedecode::bound_image_words(w, analysed.mimg.get(&i), res.written);
+                    let w = super::stagedecode::bound_image_words(w, analysed.mimg.get(&i), res.written, res.read);
                     let t = Tsharp::decode(&w);
                     let lod_form = analysed.lod_forms.get(i).copied().unwrap_or_default();
                     let info = super::lodfeed::compute_image_info(&t, &lod_form, &lod, &mut |why| self.gpu.lod_note(why, lod_at));
@@ -5950,7 +5950,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             // The view of level `level`: the T# with its base level there (the store's one-level storage view).
                             let mut wk = w;
                             wk[3] = (wk[3] & !(0xf << 12)) | (level << 12);
-                            if levels.contains(&(level - t.base_level)) {
+                            if levels.contains(&(level - t.base_level)) && !super::images::is_null_stand_in(t.base) {
                                 overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &wk, level - t.base_level, &ovw, i, Some(&mut *trace));
                             }
                             surfaces.push(take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &wk, true, false, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?);
@@ -5978,7 +5978,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                 super::images::describe_read(&t, uses, { let view = super::images::view_range(&t); uses.reach.levels(view.0, view.1, t.min_lod) }, &smps)
                             });
                         }
-                        overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
+                        if !super::images::is_null_stand_in(t.base) {
+                            overwrite::arm_with(&mut *cx.images, res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
+                        }
                         let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, &w, res.written, res.read, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut taints, watch)?;
                         bound.push(Bound::Image { res: i, binding: slot.binding, surface, written: res.written, words: w });
                     }
@@ -6382,13 +6384,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         cx.io.rec.buffer_use(buf, if *written { Use::Write } else { Use::Read });
                     }
                 }
+                // A NULL stand-in has no image: no use is declared for it (covdesc2t4).
+                Bound::Image { surface, .. } if surface.is_null() => {}
                 Bound::Image { surface, written, .. } => match images.iter_mut().find(|(s, _)| s.image == surface.image) {
                     Some(e) => e.1 |= *written,
                     None => images.push((*surface, *written)),
                 },
                 // A storage image's per-level views are written.
                 Bound::Mips { surfaces, .. } => {
-                    for surface in surfaces {
+                    for surface in surfaces.iter().filter(|s| !s.is_null()) {
                         match images.iter_mut().find(|(s, _)| s.image == surface.image) {
                             Some(e) => e.1 = true,
                             None => images.push((*surface, true)),
@@ -6397,7 +6401,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
                 // A table's entries are read; an entry's image that another binding writes is declared as a write.
                 Bound::Table { entries, .. } => {
-                    for (_, _, surface) in entries {
+                    for (_, _, surface) in entries.iter().filter(|(_, _, s)| !s.is_null()) {
                         if !images.iter().any(|(s, _)| s.image == surface.image) {
                             images.push((*surface, false));
                         }
@@ -6433,7 +6437,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             for b in &bound {
                 match b {
                     Bound::Image { res, binding, surface, written, words } => {
-                        let slot = if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words, srgb_res[*res]) }.map_err(Why::new)?;
+                        // A NULL stand-in is element 0 of the array, the table's null descriptor (reads 0, stores and atomics are discarded; covdesc2t4).
+                        let slot = if surface.is_null() { Ok(super::bindless::Slot { binding: *binding, index: 0 }) }
+                            else if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words, srgb_res[*res]) }.map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
@@ -6506,7 +6512,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     Bound::Mips { res, binding, surfaces, words, .. } => {
                         let at_mips = (tr::mip_block_offset(plan) + tr::MIP_VIEWS * tr::mip_slot(plan, *res)) as usize;
                         let views: Vec<vk::ImageView> = surfaces.iter().map(|s| s.view).collect();
-                        let row = mip_block_row(words, &views, *binding, &mut |view, key| self.gpu.slot_storage(view, *binding, key)).map_err(Why::new)?;
+                        // (A NULL stand-in's levels are all the null slot, 0: covdesc2t4.)
+                        let row = if surfaces.iter().all(Surface::is_null) { [0; tr::MIP_VIEWS as usize] }
+                            else { mip_block_row(words, &views, *binding, &mut |view, key| self.gpu.slot_storage(view, *binding, key)).map_err(Why::new)? };
                         block[at_mips..at_mips + row.len()].copy_from_slice(&row);
                     }
                     Bound::Buffer { .. } => {}
@@ -6882,7 +6890,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
         }
         for b in &bound {
-            if let Bound::Image { res, written: true, words, surface, .. } = b {
+            if let Bound::Image { res, written: true, words, surface, .. } = b && !surface.is_null() {
                 let (level, layers) = (super::images::view_base_level(&Tsharp::decode(words)), super::images::texture_layers(words));
                 // The level and layers are recorded as touched; the texels the stores are proven to overwrite (`storeproof.rs`,
                 // for a direct launch of whole groups) are the ones the write proves.
@@ -6897,7 +6905,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     overwrite::done_with(&mut *cx.images, &plan.resources[*res], analysed.stores.get(*res), surface.base, level, words, 0, &ovw, *res, Some(&mut *trace));
                 }
             }
-            if let Bound::Mips { res, words, surfaces, levels, .. } = b {
+            if let Bound::Mips { res, words, surfaces, levels, .. } = b && !surfaces[0].is_null() {
                 // The levels the stores are proven to name that the T# has (a level past its last is not written: the
                 // translation guards each mip store by it). The texels of them the stores overwrite are the rectangles
                 // `storeproof.rs` proves for a direct launch of whole groups, at the level each store names.
@@ -7989,6 +7997,10 @@ fn take_image(
     let t = Tsharp::decode(w);
     let surface = super::images::texture_used_watched(images, io, w, written, uses, watch)
         .map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+    // A NULL stand-in of an unbound resource names no image: it has no contents to prove, no growth, no writer and no reader (covdesc2t4).
+    if surface.is_null() {
+        return Ok(surface);
+    }
     // This read made a surface's image larger (more layers than an earlier bind named): a handle an earlier
     // binding of this dispatch holds on that base is the image that was replaced.
     if images.grown() != *grown {
@@ -7999,7 +8011,8 @@ fn take_image(
     }
     // A texture a skipped buffer write may have overwritten (an image a skipped command would have
     // written is the image store's: `read_before_write` by the surface's base).
-    let bytes = super::images::texture_bytes(w).ok();
+    // (A 3D UAV T# of a level above 0 spans the memory of the volume the store holds: `ImageStore::uav_level_words`, covdesc2t4.)
+    let bytes = super::images::texture_bytes(&images.uav_level_words(w, written).unwrap_or(*w)).ok();
     // (The roots of a taint: the commands that wrote the image or the memory.)
     let roots = |base: u64, range: Option<GuestRange>| {
         let mut v = unrun.image_taint_roots(base).unwrap_or_default();

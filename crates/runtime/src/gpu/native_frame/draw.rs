@@ -3245,6 +3245,8 @@ enum Bound {
     Sampled(vk::ImageView, vk::ImageLayout, super::bindless::Key),
     Storage(vk::ImageView, super::bindless::Key),
     Sampler(vk::Sampler, super::bindless::Key),
+    /// The null descriptor, element 0 of the array: a NULL stand-in of an unbound resource (`images::null_stand_in`).
+    Null,
 }
 
 /// The table index of resource `res` of `stage`: the slot of its view or sampler, which must be in the array the stored
@@ -3287,6 +3289,8 @@ fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: 
         Bound::Sampled(view, layout, key) => table.sampled(view, layout, binding, Some(key))?,
         Bound::Storage(view, key) => table.storage(view, binding, Some(key))?,
         Bound::Sampler(sampler, key) => table.sampler(sampler, Some(key))?,
+        // A NULL stand-in of an unbound resource is element 0 of the array, the table's null descriptor (covdesc2t4).
+        Bound::Null => super::bindless::Slot { binding, index: 0 },
     };
     if slot.binding != binding {
         return Err(super::bindless::BINDING_DIFFERS);
@@ -3664,6 +3668,11 @@ fn bind_texture(
     }
     let uses = with_degamma_scope(uses, pair, v_items, p_items, t, array);
     let s = super::images::texture_used_watched(&mut *cx.images, &mut cx.io, &t, false, uses, watch)?;
+    // A NULL stand-in of an unbound resource names no image: it is no target, no alias and no growth (covdesc2t4).
+    if s.is_null() {
+        g.textures.push(((t, array), s));
+        return Ok(());
+    }
     // This read made the image of a surface larger (a read of more layers than a bind named): a handle an earlier fetch of
     // this draw holds on that base is the image that was replaced.
     if cx.images.grown() != *grown {
@@ -8446,7 +8455,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
                         let purpose = if io.image_uses_of(res).srgb_view() { purpose.srgb_of() } else { purpose };
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, if s.is_null() { Bound::Null } else { Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)) }, Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
                             stage_writes.push(if depth { DescWrite::DepthRead { binding, view: s.view } } else { DescWrite::Image { binding, view: s.view, layout } });
                         }
@@ -8486,7 +8495,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let (_, s) = group.storage.iter().find(|(k, _)| *k == (t, array)).ok_or(refusal::BINDING_MISMATCH)?;
                         let purpose = if array && group.storage.iter().any(|(k, _)| *k == (t, false)) { super::bindless::Purpose::StorageArray } else { super::bindless::Purpose::Storage };
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, if s.is_null() { Bound::Null } else { Bound::Storage(s.view, super::bindless::Key::tsharp(&t, purpose)) }, Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
                             stage_writes.push(DescWrite::StorageImage { binding, view: s.view });
                         }
@@ -9143,7 +9152,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             if let Item::StorageImage { res, .. } = *item {
                 if let Some(io) = pair.pixel.as_ref() {
                     let t = io.storage_texture(res)?;
-                    if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)) {
+                    if let Some((_, s)) = group.storage.iter().find(|(k, _)| *k == (t, io.image_uses_of(res).array_form)).filter(|(_, s)| !s.is_null()) {
                         let level = super::images::view_base_level(&Tsharp::decode(&t));
                         cx.images.mark_written_cover(s.base, level, level, super::images::texture_layers(&t), super::images::Must::Nothing);
                     }
@@ -9325,7 +9334,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     }
                     let forms = ImageUses { array_form: u.array_form, plain_form: u.plain_form, ..ImageUses::default() };
                     let s = super::images::texture_used_watched(&mut *cx.images, &mut cx.io, &t, true, forms, watch)?;
-                    if g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
+                    if !s.is_null() && g.colors.iter().flatten().chain(g.depth.iter()).any(|a| a.image == s.image) {
                         return Err(refusal::STORAGE_IMAGE_ALIASED);
                     }
                     g.storage.push(((t, u.array_form), s));
@@ -9479,6 +9488,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
                 let t = io.texture(img)?;
                 let (_, surface) = g.textures.iter().find(|(k, _)| *k == (t, io.image_uses_of(img).array_form)).ok_or(refusal::COMPARE_SAMPLER)?;
+                // (A NULL stand-in of an unbound resource: its Dref reads the null descriptor, zero; there is no view to check, covdesc2t4.)
+                if surface.is_null() {
+                    continue;
+                }
                 if !compare_view_type(t[3] >> 28) {
                     return Err(refusal::COMPARE_SAMPLER_NOT_DEPTH);
                 }
@@ -9492,7 +9505,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     return Err(refusal::COMPARE_SAMPLER_FORMAT);
                 }
                 // (An opaque black border under another DST_SEL is the sampler's own border mapping: `StageIo::uses_of`.)
-                if (t[3] & 7) != 4 {
+                // (The stand-in of an unbound resource has the constant 0 for every select by its own rule: covdesc2t3 R3b.)
+                if (t[3] & 7) != 4 && !super::images::is_unbound_base(Tsharp::decode(&t).base) {
                     return Err(refusal::COMPARE_SAMPLER_SWIZZLE);
                 }
             }
@@ -9533,14 +9547,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     UseKey::Texture(t) => {
                         // A depth-read texture is the depth attachment's image: its one use is the `Use::Depth` below, which
                         // already leaves it in DEPTH_STENCIL_READ_ONLY_OPTIMAL; a `Use::Read` would add a conflicting change.
-                        for (_, s) in g.textures.iter().filter(|(k, _)| k.0 == t).filter(|_| !g.depth_read.contains(&t)) {
+                        for (_, s) in g.textures.iter().filter(|(k, s)| k.0 == t && !s.is_null()).filter(|_| !g.depth_read.contains(&t)) {
                             image_uses.push(ImageUse::new(s.image, s.image_aspect, Use::Read));
                         }
                     }
                     // The draw's own ranges are in `uses`.
                     UseKey::Index { .. } | UseKey::Args { .. } => {}
                     UseKey::StorageTexture(t) => {
-                        for (_, s) in g.storage.iter().filter(|(k, _)| k.0 == t) {
+                        for (_, s) in g.storage.iter().filter(|(k, s)| k.0 == t && !s.is_null()) {
                             image_uses.push(ImageUse::new(s.image, s.image_aspect, Use::Write));
                         }
                     }

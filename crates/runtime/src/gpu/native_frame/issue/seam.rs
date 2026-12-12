@@ -1352,6 +1352,14 @@ pub struct Surface {
     pub image_aspect: vk::ImageAspectFlags,
 }
 
+impl Surface {
+    /// Whether this is the NULL stand-in of an unbound resource (covdesc2t4, `images::null_stand_in`): no image and no view, bound as a robustness2 null descriptor (reads
+    /// zero, stores and atomics discarded). It takes no use, barrier or layout, and no ledger entry.
+    pub fn is_null(&self) -> bool {
+        crate::gpu::native_frame::images::is_null_stand_in(self.base)
+    }
+}
+
 /// The resident image and aspect selected by a private replay probe.
 #[derive(Clone, Copy)]
 pub struct ProbeImageSource {
@@ -1712,6 +1720,12 @@ pub trait ImageStore {
     ) {}
     /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
+    /// The words a store of a 3D UAV T# of a level above 0 is made by (the plain storage view of that level of the volume the store holds, `ImageStore::texture_used` takes them
+    /// by itself), for the reader of the T#'s memory (`texture_bytes`). None for every other T#, and for a store that holds no such volume.
+    fn uav_level_words(&self, tsharp: &[u32; 8], write: bool) -> Option<[u32; 8]> {
+        let _ = (tsharp, write);
+        None
+    }
     /// A texture for a program that proved which image operations use it (`images/envelope.rs`: a T# with the resource
     /// level bit clear is accepted only inside the checked envelope, and the operation is part of it). The default
     /// ignores the proof, so a store that does not take it keeps its own rule.

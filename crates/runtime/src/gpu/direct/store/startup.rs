@@ -1103,10 +1103,13 @@ fn pops_stale_store_records_are_checked_before_loading_modules() {
                 Ok(())
             };
             assert_eq!(check_stored_pops(ordered, module, interlock), expected);
-            // Second pass (covdbs2, row 81): EXEC_IF_OVERLAPPED (bit 17) beside the ordered shader is the ordered form, and alone it names nothing.
+            // EXEC_IF_OVERLAPPED (bit 17) is a run-anyway bit: beside the ordered shader it is the ordered form, alone it names nothing (covdbs2 row 81, fixlive4).
             assert_eq!(check_stored_pops(1 << 17, module, interlock), check_stored_pops(0, module, interlock));
             assert_eq!(check_stored_pops((1 << 17) | ordered, module, interlock), check_stored_pops(ordered, module, interlock));
+            assert_eq!(check_stored_pops((1 << 17) | ordered, module, interlock), expected);
             assert_eq!(check_stored_pops(ordered | (7 << 20), module, interlock), check_stored_pops(ordered, module, interlock));
+            assert_eq!(check_stored_pops(0x20600, module, interlock), check_stored_pops(0x600, module, interlock));
+
         }
         assert_eq!(check_stored_pops(0, false, interlock), Ok(()));
     }

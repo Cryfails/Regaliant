@@ -565,13 +565,6 @@ fn targets_and_device_offer(record: &mut dyn FnMut(&Scope)) {
             let scope = target_scope(|visit| targets::what_if_pops(&regs, Some(1), || offered, visit));
             let at = AT;
             expect_report(&scope, at, "draw.pops.overlap_samples", 0, true);
-            expect_report(
-                &scope,
-                at,
-                "draw.pops.exec_if_overlapped",
-                0,
-                true,
-            );
             expect_report(&scope, at, "draw.pops.interlock_offer", 0, offered);
             record(&scope);
         }
@@ -943,24 +936,15 @@ const POPS_SAMPLES_CLASSES: &[(&str, &str)] = &[
     ("unknown_shader_control_field", "samples_3"), ("unknown_shader_control_field", "samples_4"), ("unknown_shader_control_field", "samples_5"),
     ("unknown_shader_control_field", "samples_6"), ("unknown_shader_control_field", "samples_7"),
 ];
-const POPS_EXEC_CLASSES: &[(&str, &str)] = &[
-    ("unknown_shader_control_field", "exec_bit_clear"), ("unknown_shader_control_field", "exec_ordered_only"),
-    ("unknown_shader_control_field", "exec_overlap_only"), ("unknown_shader_control_field", "exec_bit_set"),
-];
 const POPS_SAMPLES_PREMISES: &str = "a draw with PRIMITIVE_ORDERED_PIXEL_SHADER set and an unknown three-bit POPS_OVERLAP_NUM_SAMPLES";
-const POPS_EXEC_PREMISES: &str = "a draw with an unknown EXEC_IF_OVERLAPPED and PRIMITIVE_ORDERED_PIXEL_SHADER pair";
 
 fn prove_pops_samples(classes: &[(&str, &str)], premises: &str) -> bool {
     classes == POPS_SAMPLES_CLASSES && premises == POPS_SAMPLES_PREMISES && targets::every_overlap_sample_encoding_is_admitted()
 }
 
-fn prove_pops_exec(classes: &[(&str, &str)], premises: &str) -> bool {
-    classes == POPS_EXEC_CLASSES && premises == POPS_EXEC_PREMISES && targets::every_overlap_execution_encoding_is_admitted()
-}
-
-/// Covdbs2 rows 81 and 82: every encoding of EXEC_IF_OVERLAPPED beside the ordered shader and of POPS_OVERLAP_NUM_SAMPLES is the one ordered pixel
-/// interlock form, so the two predicates have no refusing branch: their rows are one-sided, closed by these domain proofs.
-pub(crate) fn pops_domains() -> [crate::seal_audit::DomainProof<'static>; 2] {
+/// Covdbs2 row 82: every encoding of POPS_OVERLAP_NUM_SAMPLES is the one ordered pixel interlock form, so the predicate has no refusing branch: its row
+/// is one-sided, closed by this domain proof. The row of EXEC_IF_OVERLAPPED is retired (fixlive4), not proved.
+pub(crate) fn pops_domains() -> [crate::seal_audit::DomainProof<'static>; 1] {
     use crate::seal_audit::{Direction, DomainProof};
     [
         DomainProof {
@@ -969,13 +953,6 @@ pub(crate) fn pops_domains() -> [crate::seal_audit::DomainProof<'static>; 2] {
             source: "AMD gfx103 DB_SHADER_CONTROL.OVERLAP_SAMPLE_COUNT", premises: POPS_SAMPLES_PREMISES, classes: POPS_SAMPLES_CLASSES,
             exclusion: "POPS_OVERLAP_NUM_SAMPLES is a three-bit field (gfx103.json); each of its eight encodings is admitted: the pixel interlock orders every overlap of a pixel whatever the sample granularity (Vulkan, Fragment Operations, Interlocked Operations)",
             test: "seal_pops_fixtures", executable: prove_pops_samples, earlier_stop: None, stop_inputs: &[],
-        },
-        DomainProof {
-            row: rdna::seal::RowKey { family: "wifdraw", owner: "targets.rs::pops_checks", check: "draw.pops.exec_if_overlapped", part: "0", prerequisite: "DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED" },
-            direction: Direction::PassesForAll, predicate: "draw.pops.execution", branch: "draw.pops.execution.accept",
-            source: "AMD gfx103 DB_SHADER_CONTROL and RDNA2 ISA 3.12.2", premises: POPS_EXEC_PREMISES, classes: POPS_EXEC_CLASSES,
-            exclusion: "EXEC_IF_OVERLAPPED picks when an overlapped wave launches (RDNA2 ISA 3.12.2); the ordered sections stay in primitive order either way, which PixelInterlockOrderedEXT gives: each of the four encodings of the pair is admitted",
-            test: "seal_pops_fixtures", executable: prove_pops_exec, earlier_stop: None, stop_inputs: &[],
         },
     ]
 }

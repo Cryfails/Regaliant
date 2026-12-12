@@ -30,6 +30,7 @@ wifdraw	regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:SPI
 wifdraw	regvalid.rs::observe_entry/visit_geometry_entries	register_unwritten:SPI_SHADER_PGM_HI_GS	0	geometry route and Gate::Always	legacy_stage_enabled	es_gs_pgm_hi_words_have_no_draw_consumer	fixlive3
 wifdraw	draw/vgt.rs::observe/what_if => draw/vgt.rs::predicate::changed_bits	draw.initiator.field	3	"packet geometry and INITIATOR_FIELDS 0x20, ""draw_initiator_unsupported:not_eop"""	draw_initiator_unsupported	vgt_not_eop_has_no_draw_consumer	covvgt
 wifdraw	draw/vgt.rs::observe/what_if => draw/vgt.rs::predicate::changed_bits	draw.vgt.field	48	"selected geometry and ZERO_UC 0x30928, 0xFFFFFFFF, ""vgt_state_unproven:GE_INDX_OFFSET"""	ge_indx_offset_indirect	ge_indx_offset_has_no_draw_gate	covvgt2a
+wifdraw	targets.rs::pops_checks	draw.pops.exec_if_overlapped	0	DB_SHADER_CONTROL.EXEC_IF_OVERLAPPED	pops_overlap_samples_reserved, ps_overlap_order_unoffered	exec_if_overlapped_has_no_draw_consumer	fixlive4
 wiftrans	crates/rdna/src/analysis.rs::fetched_bits	site.aeac9a67430f.1	0	reached native branch and predicate operands	texture_is_target:predraw_copy, texture_is_target:depth_written:plane_copy_unavailable	seal_audit::tests::retired_fetched_bits_has_no_production_consumer	fixtrwave4
 # Retired prescribed input KINDS of live rows (fixm4gap). The row stays live and its other kinds are judged as usual.
 # A retired kind is not registered in the crosswalk and has no witness; its test proves why it cannot occur.

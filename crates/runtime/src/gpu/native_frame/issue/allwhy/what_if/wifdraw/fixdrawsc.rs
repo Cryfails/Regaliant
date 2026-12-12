@@ -229,9 +229,14 @@ pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
         }
         "ge_indx_offset_has_no_draw_gate" => Some((|| *std::sync::OnceLock::get_or_init(&VGT_INDX_OFFSET_NO_GATE, ge_indx_offset_has_no_draw_gate)) as fn() -> bool),
         "vgt_not_eop_has_no_draw_consumer" => Some((|| *std::sync::OnceLock::get_or_init(&VGT_NOT_EOP_NO_CONSUMER, vgt_not_eop_has_no_draw_consumer)) as fn() -> bool),
+        "exec_if_overlapped_has_no_draw_consumer" => {
+            Some((|| *std::sync::OnceLock::get_or_init(&EXEC_OVERLAP_NO_CONSUMER, crate::gpu::native_frame::targets::tests::exec_if_overlapped_has_no_draw_consumer)) as fn() -> bool)
+        }
         _ => None,
     })
 }
+
+static EXEC_OVERLAP_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 static ES_GS_HI_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 

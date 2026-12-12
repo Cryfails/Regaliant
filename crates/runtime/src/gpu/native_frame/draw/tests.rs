@@ -2371,35 +2371,43 @@ fn primitive_ordered_pixel_shading_records_only_with_the_offered_ordered_module(
     }
 }
 
+/// EXEC_IF_OVERLAPPED (bit 17) is a run-anyway bit (`exec_if_overlapped_is_a_run_anyway_bit`): the draw is built as the word without it, for
+/// every pixel consumer, order bit and fixed resolve, on a device that offers the interlock and on one that does not.
 #[test]
-fn exec_if_overlapped_beside_the_ordered_shader_is_the_ordered_form() {
-    // Covdbs2 row 81: EXEC_IF_OVERLAPPED (bit 17) beside PRIMITIVE_ORDERED_PIXEL_SHADER (bit 16) picks when an overlapped wave launches, not the order
-    // of the ordered sections: the draw is the one the ordered shader alone gives, with or without a pixel consumer and with a fixed resolve.
-    for pixel_consumer in [false, true] {
-        for fixed_resolve in [false, true] {
-            let run = |shader: u32| {
-                let mut r = storing_rig(false);
-                r.live = true;
-                r.pixel_interlock.set(pops_report(true, true).pixel_interlock);
-                let mut regs = regs_with(0x10d0980000);
-                if !pixel_consumer {
-                    set(&mut regs, 0x28238, 0);
-                    // The preparation failure would otherwise reach code-only inert recovery.
-                    *r.script.borrow_mut() = Some(Err("no_stage_for_inert_draw"));
-                    CODE_ONLY.with(|code| *code.borrow_mut() = Some(Ok(Vec::new())));
+fn exec_if_overlapped_is_drawn_as_the_word_without_it() {
+    for (interlock, ordered_unoffered) in [(true, false), (false, true)] {
+        for pixel_consumer in [false, true] {
+            for order in [0, 1 << 16] {
+                for fixed_resolve in [false, true] {
+                    let run = |word: u32| {
+                        let mut r = storing_rig(false);
+                        r.live = true;
+                        r.pixel_interlock.set(pops_report(interlock, interlock).pixel_interlock);
+                        let mut regs = regs_with(0x10d0980000);
+                        if !pixel_consumer {
+                            set(&mut regs, 0x28238, 0);
+                            // The preparation failure would otherwise reach code-only inert recovery.
+                            *r.script.borrow_mut() = Some(Err("no_stage_for_inert_draw"));
+                            CODE_ONLY.with(|code| *code.borrow_mut() = Some(Ok(Vec::new())));
+                        }
+                        if fixed_resolve {
+                            set(&mut regs, 0x28808, 0x00CC0000 | (targets::CB_MODE_RESOLVE << 4));
+                        }
+                        set(&mut regs, 0x2880C, word);
+                        let verdict = r.auto(&regs);
+                        CODE_ONLY.with(|code| *code.borrow_mut() = None);
+                        (verdict, r.take())
+                    };
+                    let with = run((1 << 17) | order);
+                    let without = run(order);
+                    assert_eq!(with, without, "interlock {interlock}, consumer {pixel_consumer}, order {order:#x}, resolve {fixed_resolve}");
+                    // The word no longer carries the old name; a device without the interlock still stops an ordered draw by its own name.
+                    assert_ne!(with.0, Verdict::Skip(targets::refusal::DB_SHADER_ORDER_UNMODELED));
+                    if ordered_unoffered && order != 0 && pixel_consumer && !fixed_resolve {
+                        assert_eq!(with.0, Verdict::Skip(targets::refusal::PS_OVERLAP_ORDER_UNOFFERED));
+                    }
                 }
-                if fixed_resolve {
-                    set(&mut regs, 0x28808, 0x00CC0000 | (targets::CB_MODE_RESOLVE << 4));
-                }
-                set(&mut regs, 0x2880C, shader);
-                let verdict = r.auto(&regs);
-                CODE_ONLY.with(|code| *code.borrow_mut() = None);
-                (verdict, r.take())
-            };
-            let alone = run(1 << 16);
-            let with_exec = run((1 << 17) | (1 << 16));
-            assert_ne!(with_exec.0, Verdict::Skip(targets::refusal::DB_SHADER_ORDER_UNMODELED));
-            assert_eq!(with_exec, alone, "consumer {pixel_consumer} resolve {fixed_resolve}");
+            }
         }
     }
 }

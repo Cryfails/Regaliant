@@ -8063,13 +8063,14 @@ fn a_tessellation_draw_takes_the_route_and_each_step_keeps_its_name() {
     // A report with a level limit under the program's maximum.
     r.msaa.set(Some(offers(16)));
     assert_eq!(draw(&mut r, &tess), Verdict::Skip(LEVEL_OVER_DEVICE));
-    // A report that offers it: the game's own draw has no first stage; with it, no hull program; with both, the stage preparation (the fixture has none).
+    // A report that offers it: no hull program; the game's own draw (a hull program and no first stage); with both, the stage preparation (the fixture has none).
     r.msaa.set(Some(offers(64)));
-    assert_eq!(draw(&mut r, &tess), Verdict::Skip(LS_PROGRAM_UNREGISTERED));
-    let mut with_ls = tess.clone();
+    assert_eq!(draw(&mut r, &tess), Verdict::Skip(HS_PROGRAM_MISSING));
+    let mut with_hs = tess.clone();
+    with_hs.set(Space::Sh, 264, 0x20);
+    assert_eq!(draw(&mut r, &with_hs), Verdict::Skip(LS_PROGRAM_UNREGISTERED));
+    let mut with_ls = with_hs.clone();
     with_ls.set(Space::Sh, 328, 0x10);
-    assert_eq!(draw(&mut r, &with_ls), Verdict::Skip(HS_PROGRAM_MISSING));
-    with_ls.set(Space::Sh, 264, 0x20);
     assert_eq!(draw(&mut r, &with_ls), Verdict::Skip("tess_stages_unavailable"));
     // An indirect draw of the set: the count is on the GPU.
     let indirect = r.draw(&with_ls, op::DRAW_INDIRECT, &[0, 0, 0, 0], 1, false);

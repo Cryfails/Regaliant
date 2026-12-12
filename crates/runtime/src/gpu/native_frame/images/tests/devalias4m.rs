@@ -425,13 +425,13 @@ fn repacked_msaa_after() {
     let store = guest_jobs(view, src.addr, &repacked, plain.slice_size);
     let held = guest_jobs(view, as_held.addr, &plain, plain.slice_size);
     let load = guest_jobs(view, back.addr, &repacked, plain.slice_size);
-    let us = timed_best(3, |cb, stamp| {
+    let us = timed_best(2, |cb, stamp| {
         to_general(cb, image);
         msaaimg::record_guest(cb, &store, msaaimg::Dir::Store).expect("fused store, repacked");
         stamp(cb, 1);
         msaaimg::record_guest(cb, &held, msaaimg::Dir::Load).expect("plain load of the held texels");
         msaaimg::record_guest(cb, &load, msaaimg::Dir::Load).expect("fused load, repacked");
-        stamp(cb, 3);
+        stamp(cb, 2);
     });
     // The texels the image holds are the CPU detile's planes of the repacked layout (rotated right by two bits), element by element.
     let n = samples as usize * W as usize * H as usize * 4;

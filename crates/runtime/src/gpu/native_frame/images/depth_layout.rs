@@ -1281,6 +1281,12 @@ pub(super) fn htile_stride(t: &TargetSpec, pipe_aligned: bool) -> Result<u64, &'
     if !matches!(t.samples, 1 | 2 | 4 | 8) || t.layers == 0 {
         return Err(metaclear::name::EXTENT_UNPROVEN);
     }
+    // The HTILE of a depth chain: `HwlComputeHtileInfo` with `numMipLevels` above 1 (`metaclear::htile_size_chain`), the tail level from the target's
+    // own layout (the texture chain's rule).
+    if t.levels != 1 {
+        let tail = super::target_spec::target_desc(t, true).and_then(|d| super::target_spec::chain_first_tail(&d))?;
+        return metaclear::htile_size_chain(t.width, t.height, 1, t.sw_mode, pipe_aligned, t.levels, tail);
+    }
     metaclear::htile_size(t.width, t.height, 1, t.sw_mode, pipe_aligned)
 }
 

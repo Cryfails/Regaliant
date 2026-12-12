@@ -17,6 +17,8 @@ const DIAGNOSTIC: DrawRule = DrawRule::new("draw.color_pass.diagnostic_load", "-
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_frame) struct Read {
     pub surface: Surface,
+    /// The level of the surface's image the draw renders to (CB_COLORn_VIEW.MIP_LEVEL): `surface.extent` is that level's.
+    pub level: u32,
     pub layers: (u32, u32),
     pub samples: u32,
 }
@@ -35,7 +37,7 @@ fn attachment_use<P: rdna::seal::EvaluationPolicy>(
 ) -> Option<ImageUse> {
     let (surface, target) = surface.zip(target)?;
     rdna::decide!(P, evaluation, "draw.color_pass.attachment_use.declared",
-        Some(ImageUse::color(surface.image, (target.slices.0, layers))))
+        Some(ImageUse::color_level(surface.image, target.mip, (target.slices.0, layers))))
 }
 
 #[inline]
@@ -179,7 +181,7 @@ impl Plan {
             if OBSERVE && clear.is_none() {
                 let evidence = evidence.as_deref_mut().expect("run-all evidence");
                 for layer in read.layers.0..read.layers.0.saturating_add(read.layers.1) {
-                    cx.images.observe_attachment_history(&read.surface, layer, area, evidence);
+                    cx.images.observe_attachment_history(&read.surface, read.level, layer, area, evidence);
                 }
                 if unknown {
                     evidence.dependency(refusal::UNRUN_WRITER_READ, cx.unrun.unknown_roots());
@@ -464,7 +466,7 @@ fn what_if_loads(cx: &Ctx<'_>, loads: &[Option<Read>], area: CoverRect, holes: &
             visit.check(LOAD, part, Outcome::NotApplicable("attachment_clear_or_unbound"), None);
             continue;
         };
-        cx.images.what_if_color_attachment(&read.surface, read.layers, area, part, visit);
+        cx.images.what_if_color_attachment(&read.surface, read.level, read.layers, area, part, visit);
         let proved = color_load_proved::<true>(holes, part, Some(read.surface.base), Some(visit));
         if !proved && holes.iter().all(|hole| hole.name == super::hole::READ_BEFORE_WRITE) {
             what_if_missing_color_writer(holes, part, read.surface.base, visit);

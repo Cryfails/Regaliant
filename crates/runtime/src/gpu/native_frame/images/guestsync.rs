@@ -1147,7 +1147,7 @@ mod tests {
             let t = TargetSpec {
                 base: BASE, format, width: 64, height: 64, layers: 2, slice: 0, slice_count: 2,
                 sw_mode: 24, compressed: htile, stencil, stencil_base: if stencil { BASE + 0x40000 } else { 0 },
-                stencil_sw_mode: if stencil { 24 } else { 0 }, stencil_tiled: htile && stencil, samples: 1,
+                stencil_sw_mode: if stencil { 24 } else { 0 }, stencil_tiled: htile && stencil, samples: 1, mip: 0, levels: 1,
             };
             let stencil_range = stencil.then(|| stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap());
             let meta = htile.then(|| MetaBind {

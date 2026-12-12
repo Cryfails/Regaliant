@@ -2795,14 +2795,14 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.finish_color_clears(clears, end);
     }
 
-    fn refuse_color_area(&mut self, base: u64, layers: (u32, u32), area: super::images::CoverRect) {
-        self.shared.lock_images().0.refuse_color_area(base, layers, area);
+    fn refuse_color_area(&mut self, base: u64, level: u32, layers: (u32, u32), area: super::images::CoverRect) {
+        self.shared.lock_images().0.refuse_color_area(base, level, layers, area);
     }
 
-    fn record_color_resolve(&mut self, surface: Surface, layer: u32, at: At) {
+    fn record_color_resolve(&mut self, surface: Surface, level: u32, layer: u32, at: At) {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
-        g.0.record_color_resolve(surface, layer, at);
+        g.0.record_color_resolve(surface, level, layer, at);
     }
 
     fn record_color_stores(&mut self, writes: &[Option<super::draw::color_pass::Read>], end: &Arc<super::draw::color_pass::End>, at: At) {
@@ -3076,10 +3076,10 @@ impl ImageStore for LockedImages {
     }
 
     /// The write's proven cover reaches the store as it is (the trait default would book `Must::Whole` for every write).
-    fn mark_depth_cover(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: crate::gpu::native_frame::images::Must) {
+    fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: crate::gpu::native_frame::images::Must) {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
-        g.0.mark_depth_cover(base, layers, aspects, must);
+        g.0.mark_depth_cover(base, level, layers, aspects, must);
     }
 
     fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: crate::gpu::native_frame::images::Must) {
@@ -6584,7 +6584,7 @@ mod tests {
         }
         fn refill_watch_end(&mut self) -> Vec<super::super::issue::seam::RefillUse> {
             self.log.lock().push("watch_end".to_string());
-            vec![super::super::issue::seam::RefillUse::Slots { epoch: 7 }, super::super::issue::seam::RefillUse::Target { base: 0x90, layers: (1, 2) }]
+            vec![super::super::issue::seam::RefillUse::Slots { epoch: 7 }, super::super::issue::seam::RefillUse::Target { base: 0x90, level: 0, layers: (1, 2) }]
         }
         fn refill_owed(&self, uses: &[super::super::issue::seam::RefillUse]) -> bool {
             self.log.lock().push(format!("refill_owed {}", uses.len()));
@@ -6730,7 +6730,7 @@ mod tests {
             let (mut a, log, _r) = rec_locked_with(RecStore { owed_answer: owed, slots_refuse, note_caller: true, ..RecStore::default() });
             a.refill_watch_begin();
             let uses = a.refill_watch_end();
-            assert_eq!(uses, vec![RefillUse::Slots { epoch: 7 }, RefillUse::Target { base: 0x90, layers: (1, 2) }], "the store's list comes back whole");
+            assert_eq!(uses, vec![RefillUse::Slots { epoch: 7 }, RefillUse::Target { base: 0x90, level: 0, layers: (1, 2) }], "the store's list comes back whole");
             assert_eq!(a.refill_owed(&uses), owed, "the store's answer is the engine's");
             assert_eq!(a.refill_owed(&[]), owed);
             let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };

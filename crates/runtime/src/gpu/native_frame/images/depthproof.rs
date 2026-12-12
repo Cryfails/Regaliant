@@ -298,7 +298,13 @@ fn spans_of(t: &TargetSpec, htile: u64, pipe_aligned: bool) -> [Option<(u64, u64
     // The stencil plane's mode is its own (DB_STENCIL_INFO bits 8:4); `stencil_bytes` reads it from the register word's shape.
     let stencil = if t.stencil { stencil_bytes(t, (t.stencil_sw_mode << 4) | 1, t.stencil_base).ok().and_then(end) } else { None };
     let htile = if t.compressed {
-        metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned).ok().map(|size| (htile, htile.saturating_add(size)))
+        // A chain's HTILE holds every level (`htile_stride`, one slice); one level is the plain size.
+        let size = if t.levels > 1 {
+            depth_layout::htile_stride(t, pipe_aligned).ok().and_then(|stride| stride.checked_mul(u64::from(t.layers)))
+        } else {
+            metaclear::htile_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned).ok()
+        };
+        size.map(|size| (htile, htile.saturating_add(size)))
     } else {
         None
     };

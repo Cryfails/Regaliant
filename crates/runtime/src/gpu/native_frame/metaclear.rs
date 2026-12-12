@@ -155,12 +155,31 @@ pub fn dcc_size_chain(width: u32, height: u32, layers: u32, bytes: u32, sw_mode:
 
 /// The bytes of a depth target's HTILE (`HwlComputeHtileInfo`, one mip level). Only the 64KB_Z_X swizzle, pipe aligned.
 pub fn htile_size(width: u32, height: u32, layers: u32, sw_mode: u32, pipe_aligned: bool) -> Result<u64, &'static str> {
-    if sw_mode != SW_64KB_Z_X || !pipe_aligned || width == 0 || height == 0 {
+    htile_size_chain(width, height, layers, sw_mode, pipe_aligned, 1, 1)
+}
+
+/// [`htile_size`] for a chain of `levels` mip levels: AMD AddrLib `Gfx10Lib::HwlComputeHtileInfo` with `numMipLevels` above 1 (read as web text from
+/// the AMD addrlib source in GPUOpen-Drivers/pal, `gfx10addrlib.cpp`): `offset` starts at one meta block when a mip tail exists (`firstMipIdInTail`
+/// below `numMipLevels`) and at 0 when it does not; each mip before the tail, from the last down to mip 0, takes its meta blocks
+/// (`PowTwoAlign` of the mip's size to the meta block, times the block size) and the slice size is the final offset; `htileBytes` is the slice size times
+/// `numSlices`. The same shape as [`dcc_size_chain`] with the HTILE meta block. `first_mip_in_tail` is `levels` when there is no tail.
+pub fn htile_size_chain(width: u32, height: u32, layers: u32, sw_mode: u32, pipe_aligned: bool, levels: u32, first_mip_in_tail: u32) -> Result<u64, &'static str> {
+    if sw_mode != SW_64KB_Z_X || !pipe_aligned || width == 0 || height == 0 || levels == 0 || levels > 16 || first_mip_in_tail > levels {
         return Err(name::EXTENT_UNPROVEN);
     }
     let (size_log2, w, h) = meta_block(false, 0, true);
-    let blocks = (align_pow2(width, w) / w as u64) * (align_pow2(height, h) / h as u64);
-    Ok(blocks * (1u64 << size_log2) * layers.max(1) as u64)
+    let block = 1u64 << size_log2;
+    let blocks = |mw: u32, mh: u32| (align_pow2(mw, w) / w as u64) * (align_pow2(mh, h) / h as u64);
+    let slice = if levels == 1 {
+        blocks(width, height) * block
+    } else {
+        let mut offset = if first_mip_in_tail == levels { 0 } else { block };
+        for i in (0..first_mip_in_tail).rev() {
+            offset += blocks((width >> i).max(1), (height >> i).max(1)) * block;
+        }
+        offset
+    };
+    Ok(slice * layers.max(1) as u64)
 }
 
 // ---------------------------------------------------------------------------------------------

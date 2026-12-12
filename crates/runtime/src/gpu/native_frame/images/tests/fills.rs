@@ -268,10 +268,11 @@ fn view_fill_gives_the_tail_block_for_a_base_in_the_tail_and_none_for_3d_and_bad
 }
 
 /// DB_Z_INFO.MAXMIP (bits 19:16, Mesa gfx103.json; `DB_Z_INFO__MAXMIP_MASK` 0x000F0000 in gc_10_3_0_sh_mask.h) is the levels minus one of
-/// the depth surface: only one level (0) is modelled, every other value is the refusal `target_view_unmodeled`.
+/// the depth surface (covcb2t2m R1): MAXMIP + 1 levels, every one the image holds; a chain longer than the extent holds is
+/// `target_mip_chain_past_extent` and one with more than a sample `target_mip_chain_msaa`.
 #[test]
-fn depth_maxmip_above_zero_is_target_view_unmodeled() {
-    assert_eq!(name::TARGET_VIEW, "target_view_unmodeled");
+fn depth_maxmip_above_zero_is_a_chain_or_a_named_refusal() {
+    assert_eq!(name::TARGET_MIP_CHAIN_PAST_EXTENT, "target_mip_chain_past_extent");
     let mut r = Regs::new();
     // D32 float, swizzle mode 24, HTILE on, 1920x1080.
     set(&mut r, 0x28048, 0x10d2_9600);
@@ -280,7 +281,8 @@ fn depth_maxmip_above_zero_is_target_view_unmodeled() {
     set(&mut r, 0x28040, zinfo);
     let one = depth_target_spec(&r).unwrap();
     assert_eq!((one.format, one.width, one.height, one.sw_mode, one.layers), (vk::Format::D32_SFLOAT, 1920, 1080, 24, 1));
-    // Every MAXMIP from 1 to 15 is refused, for every depth format (D16, D32, D32 with stencil), and no other bit of the word moves it.
+    // MAXMIP 1 to 10 is a chain of that many levels plus one (1920 x 1080 has 11), 11 to 15 is past the extent; for every depth format (D16,
+    // D32, D32 with stencil), and no other bit of the word moves it.
     for (z, s) in [(0x183u32, 0u32), (0x181, 0), (0x183, 1)] {
         // The planes are proven (`depthproof.rs`: a base is non-zero and on its swizzle block): a stencil plane (DB_STENCIL_INFO bit 0)
         // is bound at its own base register (DB_STENCIL_WRITE_BASE) in its own mode (bits 8:4), 64 KiB aligned and 32 MiB past the
@@ -289,7 +291,13 @@ fn depth_maxmip_above_zero_is_target_view_unmodeled() {
         set(&mut r, 0x2804C, 0x10d2_9600 + 0x2_0000);
         for maxmip in 1..16u32 {
             set(&mut r, 0x28040, z | (maxmip << 16));
-            assert_eq!(depth_target_spec(&r).unwrap_err(), name::TARGET_VIEW, "z {z:#x} stencil {s} maxmip {maxmip}");
+            let got = depth_target_spec(&r);
+            if maxmip <= 10 {
+                let t = got.unwrap_or_else(|why| panic!("z {z:#x} stencil {s} maxmip {maxmip}: {why}"));
+                assert_eq!((t.levels, t.mip, t.width, t.height), (maxmip + 1, 0, 1920, 1080), "z {z:#x} stencil {s} maxmip {maxmip}");
+            } else {
+                assert_eq!(got.unwrap_err(), name::TARGET_MIP_CHAIN_PAST_EXTENT, "z {z:#x} stencil {s} maxmip {maxmip}");
+            }
         }
         set(&mut r, 0x28040, z);
         assert!(depth_target_spec(&r).is_ok(), "z {z:#x} stencil {s} maxmip 0");

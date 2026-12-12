@@ -32,7 +32,7 @@ impl Case {
     }
 
     fn read(&self) -> color_pass::Read {
-        color_pass::Read { surface: self.rig.surface, layers: (0, 1), samples: 1 }
+        color_pass::Read { surface: self.rig.surface, level: 0, layers: (0, 1), samples: 1 }
     }
 
     /// One colour pass opening with `view` held for the command; the adopted load of slot 0.

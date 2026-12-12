@@ -275,7 +275,7 @@ fn reported_cube_limits(info: vk::ImageFormatProperties) -> createinfo::CubeLimi
     }
 }
 
-fn format_extent_fits(req: &Request, info: vk::ImageFormatProperties) -> bool {
+pub(super) fn format_extent_fits(req: &Request, info: vk::ImageFormatProperties) -> bool {
     // VkImageFormatProperties: "maxExtent are the maximum image dimensions".
     req.width <= info.max_extent.width && req.height <= info.max_extent.height && req.depth <= info.max_extent.depth
         && req.layers <= info.max_array_layers && req.levels <= info.max_mip_levels
@@ -391,7 +391,7 @@ fn create_extent<const MARK: bool>(diag: &impl ImageDiagnostics, req: &Request, 
     fits.unwrap_or_else(|| adopt_create_extent::<MARK, _>(&mut Evaluation::<SealOff>::off(), req, offer, cube, target))
 }
 
-fn surveyed_image_extent(req: &Request, cube: bool, general: Option<bool>, offer: Option<Option<vk::ImageFormatProperties>>) -> ExtentCheck {
+pub(super) fn surveyed_image_extent(req: &Request, cube: bool, general: Option<bool>, offer: Option<Option<vk::ImageFormatProperties>>) -> ExtentCheck {
     match (general, offer) {
         (Some(false), _) => ExtentCheck::OverLimit,
         (_, Some(None)) if !cube => ExtentCheck::FormatUnsupported,

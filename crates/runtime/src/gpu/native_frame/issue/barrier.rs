@@ -240,8 +240,9 @@ pub struct ImgState {
 }
 
 /// Layouts are still tracked for the whole image. While a colour image stays
-/// in its attachment layout, only the mip-zero layers used by earlier passes
-/// can conflict with another attachment pass. The usual single interval is inline.
+/// in its attachment layout, only the (level, layer) cells used by earlier passes
+/// can conflict with another attachment pass: a range is keyed `level << 14 | layer`, so two levels
+/// never intersect (a layer end is at most 8192, below `1 << 14`). The usual single interval is inline.
 pub struct TrackedImage {
     pub state: ImgState,
     color_layers: Option<ColorLayers>,
@@ -282,14 +283,15 @@ impl TrackedImage {
 
     pub fn use_as(&mut self, u: Use, aspect: vk::ImageAspectFlags, intent: ImageIntent) -> Option<ImgStep> {
         let (mut step, after) = intent.step(Some(self.state), u, aspect);
-        if let ImageIntent::ColorAttachment { first, count } = intent {
-            let layers = (first, first + count);
+        if let ImageIntent::ColorAttachment { level, first, count } = intent {
+            let key = level << 14;
+            let layers = (key | first, key | (first + count));
             if self.state.last == Some(Use::Color) {
                 // An unbounded declaration covers the whole image. With exact
                 // ranges, order just the conflicting attachment subresources.
                 if self.color_layers.as_mut().is_none_or(|prior| prior.add(layers)) {
                     if let Some(s) = step.as_mut().filter(|s| s.old == s.new) {
-                        s.range = Subresources { mip: 0, levels: 1, layer: first, layers: count };
+                        s.range = Subresources { mip: level, levels: 1, layer: first, layers: count };
                     }
                 } else {
                     step = None;
@@ -334,7 +336,8 @@ pub enum ImageIntent {
     Preserve,
     Initialize(Initialize),
     AttachmentClear,
-    ColorAttachment { first: u32, count: u32 },
+    /// The attachment's one level, first layer and layer count (`ImageUse::color_level`).
+    ColorAttachment { level: u32, first: u32, count: u32 },
 }
 
 impl ImageIntent {
@@ -2098,7 +2101,7 @@ mod tests {
         use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
         const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
         let mut image = TrackedImage::new(ImgState { layout: L::UNDEFINED, last: None });
-        let attachment = |first, count| ImageIntent::ColorAttachment { first, count };
+        let attachment = |first, count| ImageIntent::ColorAttachment { level: 0, first, count };
         let first = image.use_as(Use::Color, C, attachment(4, 2)).unwrap();
         assert_eq!((first.old, first.range, first.after_write), (L::UNDEFINED, Subresources::WHOLE, false));
         assert!(image.use_as(Use::Color, C, attachment(0, 2)).is_none(), "disjoint pass");
@@ -2132,6 +2135,26 @@ mod tests {
         }
         image.use_as(Use::Read, C, ImageIntent::Preserve).unwrap();
         assert!(image.use_as(Use::Read, C, ImageIntent::Preserve).is_none());
+    }
+
+    /// covcb2t2m R6/R7: the attachments of two levels of one chain are disjoint subresources (no step between them); a second pass over the
+    /// same (level, layer) is ordered, and its step names that level.
+    #[test]
+    fn covcb2t2m_barrier_levels_disjoint() {
+        use vk::ImageLayout as L;
+        const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+        let mut image = TrackedImage::new(ImgState { layout: L::UNDEFINED, last: None });
+        let at = |level, first, count| ImageIntent::ColorAttachment { level, first, count };
+        image.use_as(Use::Color, C, at(0, 0, 1)).unwrap();
+        assert!(image.use_as(Use::Color, C, at(1, 0, 1)).is_none(), "level 1 layer 0 is no part of level 0 layer 0");
+        assert!(image.use_as(Use::Color, C, at(2, 0, 1)).is_none(), "level 2 layer 0 is no part of the other two");
+        let step = image.use_as(Use::Color, C, at(1, 0, 1)).expect("a prior pass stored level 1");
+        assert_eq!(step.range, Subresources { mip: 1, levels: 1, layer: 0, layers: 1 });
+        let step = image.use_as(Use::Color, C, at(0, 0, 1)).expect("a prior pass stored level 0");
+        assert_eq!(step.range, Subresources { mip: 0, levels: 1, layer: 0, layers: 1 });
+        // A level 0 pass of a layer past the first never meets a level 1 pass of the layer index it shares the number with.
+        assert!(image.use_as(Use::Color, C, at(0, 1, 1)).is_none());
+        assert!(image.use_as(Use::Color, C, at(1, 1, 1)).is_none());
     }
 
     #[test]

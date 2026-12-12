@@ -3441,6 +3441,9 @@
 1	native_frame/images.rs	<module>	name	TARGET_ENDIAN="target_endian_unmapped"
 1	native_frame/images.rs	<module>	name	TARGET_FORMAT="target_format_unmapped"
 1	native_frame/images.rs	<module>	name	TARGET_HTILE="target_htile"
+1	native_frame/images.rs	<module>	name	TARGET_MIP_CHAIN_MSAA="target_mip_chain_msaa"
+1	native_frame/images.rs	<module>	name	TARGET_MIP_CHAIN_PAST_EXTENT="target_mip_chain_past_extent"
+1	native_frame/images.rs	<module>	name	TARGET_MIP_OUTSIDE_CHAIN="target_mip_outside_chain"
 1	native_frame/images.rs	<module>	name	TARGET_MSAA_EQAA="target_eqaa_unmodeled"
 1	native_frame/images.rs	<module>	name	TARGET_MSAA_METADATA="target_cmask_fmask_unmodeled"
 1	native_frame/images.rs	<module>	name	TARGET_STENCIL="target_stencil"
@@ -4845,7 +4848,7 @@
 1	native_frame/metaclear.rs	dcc_size_chain	return	Err(name::EXTENT_UNPROVEN)
 2	native_frame/metaclear.rs	htile_clear	return	Err(name::CLEAR_INEXACT)
 3	native_frame/metaclear.rs	htile_clear	return	Err(name::HTILE_WORD)
-1	native_frame/metaclear.rs	htile_size	return	Err(name::EXTENT_UNPROVEN)
+1	native_frame/metaclear.rs	htile_size_chain	return	Err(name::EXTENT_UNPROVEN)
 1	native_frame/metaclear.rs	mixed_alpha_channel	return	Err(name::TEXTURE_DCC_ALPHA_LAYOUT_UNPROVEN)
 1	native_frame/metaclear.rs	mixed_alpha_channel	return	Err(name::TEXTURE_DCC_ALPHA_UNPROVEN)
 1	native_frame/metaclear.rs	narrow_channel	propagation	);letfirst=at.next()?

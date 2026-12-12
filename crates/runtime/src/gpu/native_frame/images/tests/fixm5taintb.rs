@@ -26,7 +26,7 @@ fn rig() -> (NativeImages, TargetSpec, DepthLayout, TextureSpec, GuestRange) {
     let (t, proof) = attachment(&regs).unwrap();
     let mut images = store_for(t, proof);
     images.unprove_shared(t.base);
-    images.mark_depth_cover(t.base, (0, 2), vk::ImageAspectFlags::DEPTH, Must::Whole);
+    images.mark_depth_cover(t.base, 0, (0, 2), vk::ImageAspectFlags::DEPTH, Must::Whole);
     let spec = texture_spec(&tsharp(24)).unwrap();
     let htile = proof.depth.htile_layers((0, 1)).unwrap();
     (images, t, proof, spec, htile)

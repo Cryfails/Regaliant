@@ -380,7 +380,7 @@ fn color_load_plans() -> rdna::seal::WitnessBatch {
         let regs = small_color(slot);
         let surface = rig.bind_color(&regs, slot);
         let mut reads = [None; 8];
-        reads[slot as usize] = Some(color_pass::Read { surface, layers: (0, 1), samples: 1 });
+        reads[slot as usize] = Some(color_pass::Read { surface, level: 0, layers: (0, 1), samples: 1 });
         for (clear, unknown, covered) in [
             (true, false, false), (true, true, false),
             (false, false, false), (false, true, false),
@@ -391,7 +391,7 @@ fn color_load_plans() -> rdna::seal::WitnessBatch {
             if covered {
                 rig.clear(surface, AREA, 1);
             } else {
-                rig.imgs.refuse_color_area(surface.base, (0, 1), AREA);
+                rig.imgs.refuse_color_area(surface.base, 0, (0, 1), AREA);
             }
             if unknown { rig.unrun.raise("register_unwritten:CB_COLOR_CONTROL"); }
             let mut clears = [None; 8];
@@ -525,7 +525,7 @@ fn resolve_fixture_bindings(rig: &mut NativeRig, regs: &Regs) -> Result<(color_p
     let destination = bind_resolve_destination::<false>(&mut cx, regs, None);
     let ((source, _), destination) = admit_resolve_views::<false>(source, destination, None)?;
     Ok((color_pass::Read {
-        surface: source, layers: (pair.source.slices.0, 1), samples: pair.samples,
+        surface: source, level: pair.source.mip, layers: (pair.source.slices.0, 1), samples: pair.samples,
     }, destination))
 }
 
@@ -575,8 +575,8 @@ fn resolve() -> Vec<rdna::seal::WitnessBatch> {
 
     // A refused writer invalidates the previously cleared source. The
     // begin-pass consumer must refuse its LOAD before Vulkan records a pass.
-    rig.imgs.refuse_color_area(src.base, (0, 1), area);
-    let loads = [Some(color_pass::Read { surface: src, layers: (0, 1), samples: pair.samples })];
+    rig.imgs.refuse_color_area(src.base, 0, (0, 1), area);
+    let loads = [Some(color_pass::Read { surface: src, level: 0, layers: (0, 1), samples: pair.samples })];
     let mut scope = Scope::seal_fixture();
     let mut visit = DrawVisit { at: AT, scope: &mut scope };
     assert!(matches!(begin_resolve_pass::<true>(&mut rig.imgs, &loads, area, &[],
@@ -841,7 +841,7 @@ fn load_writer_plans() -> Vec<rdna::seal::WitnessBatch> {
     let mut rig = NativeRig::new();
     let src = rig.bind_color(&regs, 0);
     rig.clear(src, area, pair.samples);
-    let loads = [Some(color_pass::Read { surface: src, layers: (0, 1), samples: pair.samples })];
+    let loads = [Some(color_pass::Read { surface: src, level: 0, layers: (0, 1), samples: pair.samples })];
     let at = At { seq: 3, ..AT };
     let mut batches = Vec::new();
     for writers in 0..=2 {
@@ -895,13 +895,13 @@ fn fixdrawsc3_resolve_source_domain() -> bool {
     let src = rig.bind_color(&regs, 0);
     let dst = rig.bind_color(&regs, 1);
     rig.clear(src, area, pair.samples);
-    let read = color_pass::Read { surface: src, layers: (0, 1), samples: pair.samples };
+    let read = color_pass::Read { surface: src, level: 0, layers: (0, 1), samples: pair.samples };
     rig.unrun.run_all = true;
     let Some(source) = distinct_resolve_source::<false>(read, dst, None) else { return false };
     let mut proved = true;
     for (clear, want) in [(None, ColorLoad::Load), (Some([0; 4]), ColorLoad::Clear([0; 4])), (None, ColorLoad::Diagnostic)] {
         if want == ColorLoad::Diagnostic {
-            rig.imgs.refuse_color_area(src.base, (0, 1), area);
+            rig.imgs.refuse_color_area(src.base, 0, (0, 1), area);
         }
         let plan = resolve_source_load::<false>(&mut rig.context(), &mut BTreeSet::new(), source, clear, area, None, None);
         proved &= plan.is_ok_and(|plan| plan.colors[0].unwrap().1 == want);

@@ -159,7 +159,7 @@ impl NativeRig {
         let size = (surface.extent.width, surface.extent.height);
         let must = if rect == (0, 0, size.0, size.1) { Must::Whole } else { Must::Rect { rect, extent: size } };
         self.imgs.mark_written_cover(surface.base, 0, 0, (0, 1), must);
-        assert!(self.imgs.color_pass_holes(&[Some(color_pass::Read { surface, layers: (0, 1), samples })], rect)[0].is_empty());
+        assert!(self.imgs.color_pass_holes(&[Some(color_pass::Read { surface, level: 0, layers: (0, 1), samples })], rect)[0].is_empty());
     }
 
     fn bind_color(&mut self, regs: &Regs, slot: u32) -> Surface {
@@ -753,8 +753,8 @@ fn resolve_recording(record: &mut dyn FnMut(&Scope)) {
 
     // Keep the same bound image and view, but let an unrecorded writer cut
     // the source's ordered coverage between load planning and pass begin.
-    rig.imgs.refuse_color_area(src.base, (0, 1), area);
-    let loads = [Some(color_pass::Read { surface: src, layers: (0, 1), samples: pair.samples })];
+    rig.imgs.refuse_color_area(src.base, 0, (0, 1), area);
+    let loads = [Some(color_pass::Read { surface: src, level: 0, layers: (0, 1), samples: pair.samples })];
     let scope = target_scope(|visit| {
         let result = begin_resolve_pass::<true>(&mut rig.imgs, &loads, area, &[],
             &mut |_| panic!("unproved LOAD reached Vulkan"), Some(visit));
@@ -857,10 +857,10 @@ fn colour_pass_and_bindings(record: &mut dyn FnMut(&Scope)) {
         }
 
         let mut reads = [None; 8];
-        reads[slot as usize] = Some(color_pass::Read { surface, layers: (0, 1), samples: 1 });
+        reads[slot as usize] = Some(color_pass::Read { surface, level: 0, layers: (0, 1), samples: 1 });
         rig.unrun = Unrun::default();
         rig.unrun.run_all = true;
-        rig.imgs.refuse_color_area(surface.base, (0, 1), AREA);
+        rig.imgs.refuse_color_area(surface.base, 0, (0, 1), AREA);
         named.clear();
         for (coverage, unknown, expect_area, diagnostic, dedup) in [
             (None, false, needed, true, Some(true)),

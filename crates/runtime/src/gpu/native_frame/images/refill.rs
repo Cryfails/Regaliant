@@ -1540,17 +1540,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The target bound at `base` over `layers` (first slice, count) is used: noted for the draw lane's group while it watches, and its
     /// cells served first (`refill_view`).
     pub(super) fn refill_for_target(&mut self, io: &mut Io<'_>, base: u64, layers: (u32, u32)) -> Result<(), &'static str> {
-        self.refill_for_draw_target(&mut Evaluation::off(), io, base, layers, None)
+        self.refill_for_draw_target(&mut Evaluation::off(), io, base, 0, layers, None)
     }
 
     #[inline(always)]
     pub(super) fn refill_for_draw_target<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>,
-        io: &mut Io<'_>, base: u64, layers: (u32, u32), target: Option<(u8, &mut Visit<'_>)>,
+        io: &mut Io<'_>, base: u64, level: u32, layers: (u32, u32), target: Option<(u8, &mut Visit<'_>)>,
     ) -> Result<(), &'static str> {
         if let Some(w) = self.refills.refill.watch.as_mut() {
-            w.push(RefillUse::Target { base, layers });
+            w.push(RefillUse::Target { base, level, layers });
         }
-        let result = self.refill_view_for_draw(evaluation, io, base, (0, 0), layers, target);
+        let result = self.refill_view_for_draw(evaluation, io, base, (level, level), layers, target);
         rdna::consume_decision!(P, evaluation, "draw.target.refill_result.consume", result)
     }
 
@@ -1609,7 +1609,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Some(TextureUse::Plane(base)) => self.refills.refill.stencil.contains(&base),
                 None => false,
             },
-            RefillUse::Target { base, layers } => self.refill_view_owed(base, (0, 0), layers)
+            RefillUse::Target { base, level, layers } => self.refill_view_owed(base, (level, level), layers)
                 || self.active.surfaces.get(&base).and_then(|e| e.stencil).is_some_and(|(plane, _)| self.refills.refill.stencil.contains(&plane)),
             RefillUse::Slots { epoch } => self.refill_slots_owed(epoch),
         })

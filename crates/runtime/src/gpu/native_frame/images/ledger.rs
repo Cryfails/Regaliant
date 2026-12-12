@@ -930,11 +930,11 @@ impl<D: ImageDiagnostics> Ledger<D> {
         self.cover.extend(kept);
     }
 
-    pub(super) fn refuse_color_area(&mut self, base: u64, layers: (u32, u32), rect: CoverRect, extent: (u32, u32)) {
-        self.note_span(Span { base, lo: 0, hi: 0, first: layers.0, count: layers.1 }, false);
-        self.attempted.insert((base, 0));
+    pub(super) fn refuse_color_area(&mut self, base: u64, level: u32, layers: (u32, u32), rect: CoverRect, extent: (u32, u32)) {
+        self.note_span(Span { base, lo: level, hi: level, first: layers.0, count: layers.1 }, false);
+        self.attempted.insert((base, level));
         for y in layer_span(layers) {
-            let key = (base, 0, y);
+            let key = (base, level, y);
             if let Some(cover) = self.cover.remove(&key).and_then(|cover| cover.subtract(rect, extent)) {
                 self.cover.insert(key, cover);
             }
@@ -946,9 +946,9 @@ impl<D: ImageDiagnostics> Ledger<D> {
         }
     }
 
-    pub(super) fn color_store(&mut self, base: u64, layers: (u32, u32), end: &Arc<super::super::draw::color_pass::End>, last: compute::At) {
+    pub(super) fn color_store(&mut self, base: u64, level: u32, layers: (u32, u32), end: &Arc<super::super::draw::color_pass::End>, last: compute::At) {
         for layer in layer_span(layers) {
-            let writer = self.color_stores.entry((base, 0, layer)).or_insert_with(|| ColorStore::Raster { end: end.clone(), last });
+            let writer = self.color_stores.entry((base, level, layer)).or_insert_with(|| ColorStore::Raster { end: end.clone(), last });
             if let ColorStore::Raster { end: held, last: recent } = writer
                 && Arc::ptr_eq(held, end)
             {

@@ -12,8 +12,8 @@ pub(super) fn possible_work(issue: &Issue, instances: u32) -> bool {
 
 /// The diagnostic LOAD really clears the area, but its stand-in value cannot
 /// establish a guest producer for an image read or the dependent resolve.
-pub(super) fn diagnostic_clear(log: &mut RecordedWrites<'_>, images: &dyn ImageStore, surface: Surface, layers: (u32, u32), area: CoverRect) {
-    let mut write = ImageWrite::new(surface.aspect, 0, layers, Strength::May);
+pub(super) fn diagnostic_clear(log: &mut RecordedWrites<'_>, images: &dyn ImageStore, surface: Surface, level: u32, layers: (u32, u32), area: CoverRect) {
+    let mut write = ImageWrite::new(surface.aspect, level, layers, Strength::May);
     write.area = Some(area);
     images.publish_image_write(log, surface, write);
 }
@@ -71,7 +71,7 @@ pub(super) fn attachments(
     for (i, entry) in group.colors.iter().enumerate() {
         let mask = colors.mask(i);
         if let (Some(surface), Some(target)) = (entry.filter(|s| color_enabled(mask, s)), targets.colors[i]) {
-            let mut write = ImageWrite::new(surface.aspect, 0, (target.slices.0, layer_count), Strength::May);
+            let mut write = ImageWrite::new(surface.aspect, target.mip, (target.slices.0, layer_count), Strength::May);
             write.area = Some(area);
             write.channels = Some((surface.format, mask));
             images.publish_image_write(log, surface, write);
@@ -84,7 +84,7 @@ pub(super) fn attachments(
         (vk::ImageAspectFlags::STENCIL, facts.s_write || facts.clear_s, !facts.clear_s && overwrites.is_some_and(|o| o.stencil)),
     ] {
         if !writes { continue; }
-        let mut write = ImageWrite::new(aspect, 0, (target.slice, layer_count), Strength::May);
+        let mut write = ImageWrite::new(aspect, target.mip, (target.slice, layer_count), Strength::May);
         write.area = Some(area);
         images.publish_image_write(log, surface, write);
         if proves && !tainted && log.unconditionally_launched() && let Some(rect) = covered {

@@ -527,7 +527,7 @@ impl seam::ImageStore for Imgs {
         let base = ((targets::ctx(regs, 0x28C60 + 0x3C * slot) as u64) << 8) | ((targets::ctx(regs, 0x28E40 + 4 * slot) as u64 & 0xFF) << 40);
         self.log.borrow_mut().push(format!("color_target {slot} {base:#x}"));
         if let Some(w) = self.watch.as_mut() {
-            w.push(seam::RefillUse::Target { base, layers: (0, 1) });
+            w.push(seam::RefillUse::Target { base, level: 0, layers: (0, 1) });
         }
         if let Some(i) = self.owed_targets.iter().position(|b| *b == base) {
             self.owed_targets.remove(i);
@@ -2759,9 +2759,9 @@ fn depthslice_color_already_rebinds_each_changed_range() {
 
 #[test]
 fn depthslice_an_open_group_cannot_bypass_the_target_view_refusal() {
-    use crate::gpu::native_frame::images::name::TARGET_VIEW;
+    use crate::gpu::native_frame::images::name::{TARGET_MIP_CHAIN_PAST_EXTENT, TARGET_MIP_OUTSIDE_CHAIN, TARGET_VIEW};
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
-    let check = |addr, bits| {
+    let check = |addr, bits, want| {
         let mut regs = regs_with_depth(0x10d0980000, zctl(1), false);
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
@@ -2769,18 +2769,21 @@ fn depthslice_an_open_group_cannot_bypass_the_target_view_refusal() {
         assert!(r.lane.is_open());
         let saved = targets::ctx(&regs, addr);
         set(&mut regs, addr, saved | bits);
-        assert_eq!(r.auto(&regs), Verdict::Skip(TARGET_VIEW), "{addr:#x}, bits {bits:#x}");
+        assert_eq!(r.auto(&regs), Verdict::Skip(want), "{addr:#x}, bits {bits:#x}");
         r.close();
         let log = r.take();
         assert_eq!((count(&log, "begin "), count(&log, "draw ")), (1, 1), "{log:#?}");
     };
-    for (addr, shift) in [(0x28008, 26), (0x28C6C, 26), (0x28040, 16), (0x28EC0, 28)] {
-        for value in 1..=15 {
-            check(addr, value << shift);
+    // covcb2t2m: a level outside the chain (the chain is one level here) and a chain longer than the 3840 x 2160 extent holds (12 levels,
+    // so MAX_MIP / MAXMIP 12..15) keep their own names; the slice and resource fields keep `target_view_unmodeled`.
+    for (addr, shift, first, want) in [(0x28008, 26, 1, TARGET_MIP_OUTSIDE_CHAIN), (0x28C6C, 26, 1, TARGET_MIP_OUTSIDE_CHAIN),
+        (0x28040, 16, 12, TARGET_MIP_CHAIN_PAST_EXTENT), (0x28EC0, 28, 12, TARGET_MIP_CHAIN_PAST_EXTENT)] {
+        for value in first..=15 {
+            check(addr, value << shift, want);
         }
     }
     for (addr, bits) in [(0x28008, 1), (0x28C6C, 1), (0x28EE0, 2 << 24)] {
-        check(addr, bits);
+        check(addr, bits, TARGET_VIEW);
     }
 }
 
@@ -5664,7 +5667,7 @@ fn colorload_plans_all_mrt_locations_before_admitting_a_pass() {
         let area = (0, 0, 4, 4);
         let requests: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| (i != 2).then(|| {
             let surface = surface(0x10000 + i as u64 * 0x10000, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR);
-            color_pass::Read { surface, layers: (0, 1), samples: 1 }
+            color_pass::Read { surface, level: 0, layers: (0, 1), samples: 1 }
         }));
         let bad = requests[7].unwrap().surface.base;
         r.imgs.start.push((bad, hole::IMAGE_CONTENTS_UNPROVEN));
@@ -5700,7 +5703,7 @@ fn what_if_color_load_assumption_matches_the_same_cells_after_a_real_producer() 
     let area = (0, 0, 4, 4);
     let base = 0x10_0000;
     let requests = [Some(color_pass::Read {
-        surface: surface(base, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR), layers: (0, 1), samples: 1,
+        surface: surface(base, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR), level: 0, layers: (0, 1), samples: 1,
     })];
     let run = |produced: Option<super::super::images::CoverRect>, shadow: bool| {
         let mut r = rig();

@@ -141,15 +141,47 @@ pub struct TargetSpec {
     pub stencil_sw_mode: u32,
     /// Samples per pixel: 1, or 2, 4 or 8 (CB_COLORn_ATTRIB NUM_SAMPLES and NUM_FRAGMENTS, or DB_Z_INFO NUM_SAMPLES: each the log2 of the count).
     pub samples: u32,
+    /// The level the draw renders to (CB_COLORn_VIEW.MIP_LEVEL or DB_DEPTH_VIEW.MIPID): the view's one level of the image's chain.
+    pub mip: u32,
+    /// The levels of the image's chain (CB_COLORn_ATTRIB2.MAX_MIP + 1 or DB_Z_INFO.MAXMIP + 1). `width` and `height` are level 0's.
+    pub levels: u32,
 }
 
 impl TargetSpec {
+    /// The extent of the level the draw renders to: Vulkan "Conventional Images", level n is `max(floor(extent / 2^n), 1)` per axis.
+    pub fn level_extent(&self) -> (u32, u32) {
+        mip_extent(self.width, self.height, self.mip)
+    }
+
     pub(super) fn stencil_fill(&self, fills: &[(u64, u64, u8)], plane: Option<GuestRange>, image_layers: u32) -> Option<u8> {
         if !self.stencil || self.layers != image_layers || self.stencil_base == 0 || self.stencil_base == self.base {
             return None;
         }
         let r = plane.filter(|r| r.base == self.stencil_base)?;
         stencil_plane_fill(fills, (r.base, r.len), self.stencil_tiled)
+    }
+}
+
+/// The extent of level `level` of a chain whose level 0 is `w0` by `h0`: Vulkan "Conventional Images" (resources, image extents):
+/// `max(floor(extent / 2^level), 1)` per axis. Two shifts and two maxima.
+pub(in crate::gpu::native_frame) fn mip_extent(w0: u32, h0: u32, level: u32) -> (u32, u32) {
+    ((w0 >> level.min(31)).max(1), (h0 >> level.min(31)).max(1))
+}
+
+/// Why a mip chain of `max_mip + 1` levels cannot be the image of a target (None: it can). Pure, on the words of the registers.
+/// - More than one sample (`log_samples` > 0) with a chain: AMD AddrLib `ValidateNonSwModeParams` rejects msaa with mipmap, and Vulkan
+///   VUID-VkImageCreateInfo-samples-02257 "mipLevels must be equal to 1" (`target_mip_chain_msaa`).
+/// - A chain longer than `floor(log2(max(w0, h0))) + 1`: VUID-VkImageCreateInfo-mipLevels-00958 and the chain length of Vulkan
+///   "Conventional Images" (`target_mip_chain_past_extent`).
+pub(in crate::gpu::native_frame) fn mip_chain_refusal(max_mip: u32, log_samples: u32, w0: u32, h0: u32) -> Option<&'static str> {
+    if max_mip == 0 {
+        None
+    } else if log_samples != 0 {
+        Some(name::TARGET_MIP_CHAIN_MSAA)
+    } else if max_mip + 1 > w0.max(h0).max(1).ilog2() + 1 {
+        Some(name::TARGET_MIP_CHAIN_PAST_EXTENT)
+    } else {
+        None
     }
 }
 
@@ -166,20 +198,53 @@ pub(in crate::gpu::native_frame) fn depth_view_slices(view: u32) -> (u32, u32) {
     ((view & 0x7FF) | (((view >> 11) & 3) << 11), ((view >> 13) & 0x7FF) | (((view >> 30) & 3) << 11))
 }
 
-/// Validate the view at draw decode as well as at bind, since a draw can reuse an open rendering instance.
-pub(in crate::gpu::native_frame) fn color_target_view(view: u32, attrib2: u32, attrib3: u32) -> Result<(u32, u32), &'static str> {
-    color_target_view_checked(view, attrib2, attrib3, &mut TargetChecks::<false>::default())?.ok_or(name::TARGET_VIEW)
+/// What the view registers of a target name: the slice interval, the level it renders to and the levels of the image's chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) struct TargetView {
+    pub first: u32,
+    pub last: u32,
+    pub mip: u32,
+    pub levels: u32,
 }
 
-fn color_target_view_checked<const OBSERVE: bool>(view: u32, attrib2: u32, attrib3: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<Option<(u32, u32)>, &'static str> {
+impl TargetView {
+    pub(in crate::gpu::native_frame) fn slices(self) -> (u32, u32) {
+        (self.first, self.last)
+    }
+}
+
+/// CB_COLORn_VIEW.MIP_LEVEL (bits 29:26) of a view word.
+#[inline(always)]
+fn color_view_level(view: u32) -> u32 {
+    (view >> 26) & 0xF
+}
+
+/// CB_COLORn_ATTRIB2: MIP0_HEIGHT bits 13:0, MIP0_WIDTH bits 27:14 (both minus one), MAX_MIP bits 31:28 (AMD gfx103.json).
+#[inline(always)]
+fn color_chain_words(attrib2: u32) -> (u32, u32, u32) {
+    (attrib2 >> 28, ((attrib2 >> 14) & 0x3FFF) + 1, (attrib2 & 0x3FFF) + 1)
+}
+
+/// Validate the view at draw decode as well as at bind, since a draw can reuse an open rendering instance. `attrib` is CB_COLORn_ATTRIB
+/// (NUM_FRAGMENTS, bits 16:15, the log2 of the image's samples: the chain rule needs it).
+pub(in crate::gpu::native_frame) fn color_target_view(view: u32, attrib: u32, attrib2: u32, attrib3: u32) -> Result<TargetView, &'static str> {
+    color_target_view_checked(view, attrib, attrib2, attrib3, &mut TargetChecks::<false>::default())?.ok_or(name::TARGET_VIEW)
+}
+
+fn color_target_view_checked<const OBSERVE: bool>(view: u32, attrib: u32, attrib2: u32, attrib3: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<Option<TargetView>, &'static str> {
     let (first, last) = color_view_slices(view);
     // AMD gc_10_3_0_sh_mask.h: CB_COLORn_VIEW.MIP_LEVEL (29:26), CB_COLORn_ATTRIB2.MAX_MIP (31:28)
-    // and CB_COLORn_ATTRIB3.RESOURCE_TYPE (25:24).
-    let mip = checks.require_field(TargetField::ColorMip(view), name::TARGET_VIEW, "CB_COLOR_VIEW.MIP_LEVEL")?;
-    let max_mip = checks.require_field(TargetField::ColorMaxMip(attrib2), name::TARGET_VIEW, "CB_COLOR_ATTRIB2.MAX_MIP")?;
+    // and CB_COLORn_ATTRIB3.RESOURCE_TYPE (25:24). PAL InitCommonImageView: MAX_MIP = mipLevels - 1 and MIP_LEVEL = the view's base level;
+    // Mesa ac_init_gfx10_cb_surface: MIP_LEVEL_GFX10(base_level), MAX_MIP(num_levels - 1). The image holds every level and the draw binds
+    // a one-level view of the level MIP_LEVEL names (VUID-VkRenderingAttachmentInfo-imageView-12486: a single mip level).
+    let (level, (max_mip, w0, h0)) = (color_view_level(view), color_chain_words(attrib2));
+    let (_, log_frags) = color_sample_fields(attrib);
+    let mip = checks.require_field(TargetField::ColorMip { level, max_mip }, name::TARGET_MIP_OUTSIDE_CHAIN, "CB_COLOR_VIEW.MIP_LEVEL")?;
+    let chain = mip_chain_refusal(max_mip, log_frags, w0, h0);
+    let chain_ok = checks.require_field(TargetField::ColorMaxMip { attrib2, log_frags }, chain.unwrap_or(name::TARGET_MIP_CHAIN_PAST_EXTENT), "CB_COLOR_ATTRIB2.MAX_MIP")?;
     let resource = checks.require_field(TargetField::ColorResource(attrib3), name::TARGET_VIEW, "CB_COLOR_ATTRIB3.RESOURCE_TYPE")?;
     let slices = checks.require_field(TargetField::ColorOrder(first, last), name::TARGET_VIEW, "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START")?;
-    Ok((mip && max_mip && resource && slices).then_some((first, last)))
+    Ok((mip && chain_ok && resource && slices).then_some(TargetView { first, last, mip: level, levels: max_mip + 1 }))
 }
 
 #[inline(always)]
@@ -192,28 +257,50 @@ fn color_sample_metadata_supported(fragments: u32, flags: u32) -> bool {
     fragments == 0 || flags == 0
 }
 
-pub(in crate::gpu::native_frame) fn depth_target_view(view: u32, zinfo: u32) -> Result<(u32, u32), &'static str> {
-    depth_target_view_checked(view, zinfo, &mut TargetChecks::<false>::default())?.ok_or(name::TARGET_VIEW)
+/// DB_DEPTH_VIEW.MIPID (bits 29:26) of a view word.
+#[inline(always)]
+fn depth_view_level(view: u32) -> u32 {
+    (view >> 26) & 0xF
 }
 
-fn depth_target_view_checked<const OBSERVE: bool>(view: u32, zinfo: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<Option<(u32, u32)>, &'static str> {
+/// DB_Z_INFO.MAXMIP (bits 19:16), NUM_SAMPLES (bits 3:2) and DB_DEPTH_SIZE_XY X_MAX (13:0), Y_MAX (29:16) (AMD gfx103.json): the chain's
+/// MAXMIP, the log2 of the samples and level 0's extent.
+#[inline(always)]
+fn depth_chain_words(zinfo: u32, size: u32) -> (u32, u32, u32, u32) {
+    ((zinfo >> 16) & 0xF, (zinfo >> 2) & 3, (size & 0x3FFF) + 1, ((size >> 16) & 0x3FFF) + 1)
+}
+
+pub(in crate::gpu::native_frame) fn depth_target_view(view: u32, zinfo: u32, size: u32) -> Result<TargetView, &'static str> {
+    depth_target_view_checked(view, zinfo, size, &mut TargetChecks::<false>::default())?.ok_or(name::TARGET_VIEW)
+}
+
+fn depth_target_view_checked<const OBSERVE: bool>(view: u32, zinfo: u32, size: u32, checks: &mut TargetChecks<OBSERVE>) -> Result<Option<TargetView>, &'static str> {
     let (first, last) = depth_view_slices(view);
-    // AMD gc_10_3_0_sh_mask.h: DB_DEPTH_VIEW.MIPID (bits 29:26) and DB_Z_INFO.MAXMIP (bits 19:16).
-    let mip = checks.require_field(TargetField::DepthMip(view), name::TARGET_VIEW, "DB_DEPTH_VIEW.MIPID")?;
-    let max_mip = checks.require_field(TargetField::DepthMaxMip(zinfo), name::TARGET_VIEW, "DB_Z_INFO.MAXMIP")?;
+    // AMD gc_10_3_0_sh_mask.h: DB_DEPTH_VIEW.MIPID (bits 29:26) and DB_Z_INFO.MAXMIP (bits 19:16). Mesa ac_init_gfx9_ds_surface:
+    // MIPID_GFX9(level), MAXMIP(num_levels - 1) and X_MAX/Y_MAX(width - 1) of the surface. DB_STENCIL_INFO has no MAXMIP (gfx103.json):
+    // the stencil plane takes DB_Z_INFO.MAXMIP and DB_DEPTH_VIEW.MIPID. Best evidence for the extent (owner G391): the DB finds level
+    // MIPID by the addrlib chain rule, which takes level 0's dimensions and the level count (`detile.rs` ComputeSurfaceInfoMacroTiled).
+    let (max_mip, log_samples, w0, h0) = depth_chain_words(zinfo, size);
+    let level = depth_view_level(view);
+    let mip = checks.require_field(TargetField::DepthMip { level, max_mip }, name::TARGET_MIP_OUTSIDE_CHAIN, "DB_DEPTH_VIEW.MIPID")?;
+    let chain = mip_chain_refusal(max_mip, log_samples, w0, h0);
+    let chain_ok = checks.require_field(TargetField::DepthMaxMip { zinfo, size }, chain.unwrap_or(name::TARGET_MIP_CHAIN_PAST_EXTENT), "DB_Z_INFO.MAXMIP")?;
     let slices = checks.require_field(TargetField::DepthOrder(first, last), name::TARGET_VIEW, "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START")?;
-    Ok((mip && max_mip && slices).then_some((first, last)))
+    Ok((mip && chain_ok && slices).then_some(TargetView { first, last, mip: level, levels: max_mip + 1 }))
 }
 
 #[derive(Clone, Copy)]
 enum TargetField {
     ColorEndian(u32),
-    ColorMip(u32),
-    ColorMaxMip(u32),
+    /// MIP_LEVEL and the chain's MAX_MIP: the level is in the chain.
+    ColorMip { level: u32, max_mip: u32 },
+    /// CB_COLORn_ATTRIB2 (MAX_MIP with the level-0 extent) and the log2 of the fragments: the chain can be an image.
+    ColorMaxMip { attrib2: u32, log_frags: u32 },
     ColorResource(u32),
     ColorOrder(u32, u32),
-    DepthMip(u32),
-    DepthMaxMip(u32),
+    DepthMip { level: u32, max_mip: u32 },
+    /// DB_Z_INFO (MAXMIP, NUM_SAMPLES) and DB_DEPTH_SIZE_XY (the level-0 extent).
+    DepthMaxMip { zinfo: u32, size: u32 },
     DepthOrder(u32, u32),
     SampleMatch(u32, u32),
     SampleMetadata(u32, u32),
@@ -225,12 +312,18 @@ fn target_field_predicate<P: rdna::seal::EvaluationPolicy>(
 ) -> bool {
     let supported = match field {
         TargetField::ColorEndian(value) => value & 3 == 0,
-        TargetField::ColorMip(value) => value & 0x3c00_0000 == 0,
-        TargetField::ColorMaxMip(value) => value >> 28 == 0,
+        TargetField::ColorMip { level, max_mip } => level <= max_mip,
+        TargetField::ColorMaxMip { attrib2, log_frags } => {
+            let (max_mip, w0, h0) = color_chain_words(attrib2);
+            mip_chain_refusal(max_mip, log_frags, w0, h0).is_none()
+        }
         TargetField::ColorResource(value) => color_resource_supported((value >> 24) & 3),
         TargetField::ColorOrder(first, last) => last >= first,
-        TargetField::DepthMip(value) => value & 0x3c00_0000 == 0,
-        TargetField::DepthMaxMip(value) => value & 0xf_0000 == 0,
+        TargetField::DepthMip { level, max_mip } => level <= max_mip,
+        TargetField::DepthMaxMip { zinfo, size } => {
+            let (max_mip, log_samples, w0, h0) = depth_chain_words(zinfo, size);
+            mip_chain_refusal(max_mip, log_samples, w0, h0).is_none()
+        }
         TargetField::DepthOrder(first, last) => last >= first,
         TargetField::SampleMatch(samples, fragments) => samples == fragments,
         TargetField::SampleMetadata(fragments, flags) => color_sample_metadata_supported(fragments, flags),
@@ -408,12 +501,32 @@ fn target_field_partition(
     // target_requirement. These representatives change only the absent input.
     let agrees = match field {
         "CB_COLOR_INFO.ENDIAN" if !regs.proven_addr(info) => [(0x0, "accepted", true), (0x1, "refused", false), (0x2, "refused", false), (0x3, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorEndian(word), class, pass)),
-        "CB_COLOR_VIEW.MIP_LEVEL" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x4000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorMip(word), class, pass)),
-        "CB_COLOR_ATTRIB2.MAX_MIP" if !regs.proven_addr(a2) => [(0x0, "accepted", true), (0x10000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorMaxMip(word), class, pass)),
+        // The level and the chain are joint (`level <= max_mip`): the representatives take the proven operand's value, else 0.
+        "CB_COLOR_VIEW.MIP_LEVEL" if !regs.proven_addr(view) => {
+            let max_mip = target_word(regs, a2).map_or(0, |word| word >> 28);
+            [(0, "accepted", true), (max_mip + 1, "refused", false)].into_iter().filter(|(level, ..)| *level <= 15)
+                .all(|(level, class, pass)| check(TargetField::ColorMip { level, max_mip }, class, pass))
+        }
+        // The chain is joint with the extent and the fragments in the same and the attribute words: word 0 is one level of 1x1, and
+        // MAX_MIP 15 is 16 levels, past the extent of every image (the width and height fields are 14 bits).
+        "CB_COLOR_ATTRIB2.MAX_MIP" if !regs.proven_addr(a2) => {
+            let log_frags = target_word(regs, attr).map_or(0, |word| color_sample_fields(word).1);
+            [(0x0, "accepted", true), (0xF000_0000, "refused", false)].into_iter()
+                .all(|(attrib2, class, pass)| check(TargetField::ColorMaxMip { attrib2, log_frags }, class, pass))
+        }
         "CB_COLOR_ATTRIB3.RESOURCE_TYPE" if !regs.proven_addr(a3) => [(0x0, "accepted", true), (0x1000000, "accepted", true), (0x2000000, "refused", false), (0x3000000, "accepted", true)].into_iter().all(|(word, class, pass)| check(TargetField::ColorResource(word), class, pass)),
         "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(view) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::ColorOrder(word, 0), class, pass)),
-        "DB_DEPTH_VIEW.MIPID" if !regs.proven_addr(0x28008) => [(0x0, "accepted", true), (0x4000000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthMip(word), class, pass)),
-        "DB_Z_INFO.MAXMIP" if !regs.proven_addr(0x28040) => [(0x0, "accepted", true), (0x10000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthMaxMip(word), class, pass)),
+        "DB_DEPTH_VIEW.MIPID" if !regs.proven_addr(0x28008) => {
+            let max_mip = target_word(regs, 0x28040).map_or(0, |word| (word >> 16) & 0xF);
+            [(0, "accepted", true), (max_mip + 1, "refused", false)].into_iter().filter(|(level, ..)| *level <= 15)
+                .all(|(level, class, pass)| check(TargetField::DepthMip { level, max_mip }, class, pass))
+        }
+        "DB_Z_INFO.MAXMIP" if !regs.proven_addr(0x28040) => {
+            // MAXMIP 15 is 16 levels: past the extent of every depth image (X_MAX is 14 bits, so 15 levels at most).
+            let size = target_word(regs, 0x2801C).unwrap_or(0);
+            [(0x0, "accepted", true), (0xF_0000, "refused", false)].into_iter()
+                .all(|(zinfo, class, pass)| check(TargetField::DepthMaxMip { zinfo, size }, class, pass))
+        }
         "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START" if !regs.proven_addr(0x28008) => [(0x0, "accepted", true), (0x1, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::DepthOrder(word, 0), class, pass)),
         "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS" if !regs.proven_addr(attr) => [(0x0, "accepted", true), (0x1f000, "refused", false)].into_iter().all(|(word, class, pass)| check(TargetField::SampleMatch((word >> 12) & 7, (word >> 15) & 3), class, pass)),
         "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments" => {
@@ -472,6 +585,16 @@ fn target_word(regs: &Regs, addr: u32) -> Option<u32> {
     regs.proven_addr(addr).then(|| ctx_reg(regs, addr))
 }
 
+/// The level of a view against the chain of its image: the two words are joint (`level <= max_mip`), each 4 bits.
+fn mip_level_outcome(level: Option<u32>, max_mip: Option<u32>, pass: bool) -> Outcome {
+    match (level, max_mip) {
+        (Some(_), Some(_)) => Outcome::Exact(pass),
+        (Some(level), None) => wifdraw::field(None, 16, |max_mip| level <= max_mip),
+        (None, Some(max_mip)) => wifdraw::field(None, 16, |level| level <= max_mip),
+        (None, None) => Outcome::Relation { domain: "MIP_LEVEL and MAX_MIP, 4 bits each", passes_if: "MIP_LEVEL <= MAX_MIP" },
+    }
+}
+
 /// Zero-mask partitions are exhaustive because the gates read no unmasked
 /// bit. Endpoint order partitions the two independently decoded 13-bit fields
 /// into last >= first and last < first. The sample partition covers all 8 x 4
@@ -496,15 +619,39 @@ fn target_requirement(regs: &Regs, slot: Option<u32>, field: &'static str, pass:
     };
     let (id, (outcome, value)) = match field {
         "CB_COLOR_INFO.ENDIAN" => ("draw.color.endian", known(info, 3, 0)),
-        "CB_COLOR_VIEW.MIP_LEVEL" => ("draw.color.view_mip", known(view, 0x3c00_0000, 0)),
-        "CB_COLOR_ATTRIB2.MAX_MIP" => ("draw.color.max_mip", known(a2, 0xf000_0000, 0)),
+        "CB_COLOR_VIEW.MIP_LEVEL" => ("draw.color.view_mip", (mip_level_outcome(word(view).map(color_view_level), word(a2).map(|word| word >> 28), pass), None)),
+        "CB_COLOR_ATTRIB2.MAX_MIP" => ("draw.color.max_mip", {
+            let outcome = match (word(a2), word(attr).map(|word| color_sample_fields(word).1)) {
+                (Some(attrib2), _) if attrib2 >> 28 == 0 => Outcome::Exact(true),
+                (Some(_), Some(_)) => Outcome::Exact(pass),
+                (Some(attrib2), None) => wifdraw::field(None, 4, |log_frags| {
+                    let (max_mip, w0, h0) = color_chain_words(attrib2);
+                    mip_chain_refusal(max_mip, log_frags, w0, h0).is_none()
+                }),
+                (None, _) => Outcome::Relation {
+                    domain: "MAX_MIP, MIP0_WIDTH, MIP0_HEIGHT and NUM_FRAGMENTS",
+                    passes_if: "MAX_MIP == 0 or (NUM_FRAGMENTS == 0 and MAX_MIP <= floor(log2(max(MIP0_WIDTH, MIP0_HEIGHT))))",
+                },
+            };
+            (outcome, None)
+        }),
         "CB_COLOR_ATTRIB3.RESOURCE_TYPE" => ("draw.color.resource_type", {
             let value = word(a3).map(|word| (word >> 24) & 3);
             (wifdraw::field(value, 4, color_resource_supported), value.map(u64::from))
         }),
         "CB_COLOR_VIEW.SLICE_MAX precedes SLICE_START" => ("draw.color.slice_order", ordered(view)),
-        "DB_DEPTH_VIEW.MIPID" => ("draw.depth.view_mip", known(0x28008, 0x3c00_0000, 0)),
-        "DB_Z_INFO.MAXMIP" => ("draw.depth.max_mip", known(0x28040, 0xf_0000, 0)),
+        "DB_DEPTH_VIEW.MIPID" => ("draw.depth.view_mip", (mip_level_outcome(word(0x28008).map(depth_view_level), word(0x28040).map(|word| (word >> 16) & 0xF), pass), None)),
+        "DB_Z_INFO.MAXMIP" => ("draw.depth.max_mip", {
+            let outcome = match (word(0x28040), word(0x2801C)) {
+                (Some(zinfo), _) if (zinfo >> 16) & 0xF == 0 => Outcome::Exact(true),
+                (Some(_), Some(_)) => Outcome::Exact(pass),
+                _ => Outcome::Relation {
+                    domain: "MAXMIP, NUM_SAMPLES, X_MAX and Y_MAX",
+                    passes_if: "MAXMIP == 0 or (NUM_SAMPLES == 0 and MAXMIP <= floor(log2(max(X_MAX + 1, Y_MAX + 1))))",
+                },
+            };
+            (outcome, None)
+        }),
         "DB_DEPTH_VIEW.SLICE_MAX precedes SLICE_START" => ("draw.depth.slice_order", ordered(0x28008)),
         "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS" => ("draw.color.sample_fragment_match", {
             let value = word(attr);
@@ -590,16 +737,16 @@ mod view_tests {
     fn depthslice_view_decodes_each_endpoint_including_the_high_bits() {
         for slice in 0..=0x1FFF {
             let depth_end = ((slice & 0x7FF) << 13) | ((slice >> 11) << 30);
-            assert_eq!(depth_target_view(depth_end, 0), Ok((0, slice)));
-            assert_eq!(depth_target_view(depth_end | slice, 0), Ok((slice, slice)));
+            assert_eq!(depth_target_view(depth_end, 0, 0).map(TargetView::slices), Ok((0, slice)));
+            assert_eq!(depth_target_view(depth_end | slice, 0, 0).map(TargetView::slices), Ok((slice, slice)));
             let color_end = slice << 13;
-            assert_eq!(color_target_view(color_end, 0, 0), Ok((0, slice)));
-            assert_eq!(color_target_view(color_end | slice, 0, 0), Ok((slice, slice)));
+            assert_eq!(color_target_view(color_end, 0, 0, 0).map(TargetView::slices), Ok((0, slice)));
+            assert_eq!(color_target_view(color_end | slice, 0, 0, 0).map(TargetView::slices), Ok((slice, slice)));
         }
         for flags in 0..=3 {
             // Depth read-only state and the unused high color bits do not select another view.
-            assert_eq!(depth_target_view(flags << 24, 0), Ok((0, 0)));
-            assert_eq!(color_target_view(flags << 30, 0, 0), Ok((0, 0)));
+            assert_eq!(depth_target_view(flags << 24, 0, 0).map(TargetView::slices), Ok((0, 0)));
+            assert_eq!(color_target_view(flags << 30, 0, 0, 0).map(TargetView::slices), Ok((0, 0)));
         }
     }
 }
@@ -755,7 +902,7 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     let r = |o: u32| ctx_reg(regs, 0x28C60 + 0x3C * slot + o);
     let a2 = ctx_reg(regs, 0x28EC0 + 4 * slot);
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
-    let slices = color_target_view_checked(view, a2, a3, checks)?;
+    let view_fields = color_target_view_checked(view, r(0x14), a2, a3, checks)?;
     // The image must hold every slice any slot on this base views.
     // CB_COLORn_ATTRIB (0x28C74 + 0x3C n) NUM_SAMPLES bits 14:12 and NUM_FRAGMENTS bits 16:15 (AMD's gfx10.3 register database, `CB_COLOR0_ATTRIB`): each
     // the log2 of its count. One fragment per sample is plain multisampling (`MsaaLayout`: one plane per sample); more samples than fragments is EQAA,
@@ -768,7 +915,7 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
     if OBSERVE {
         colorproof::observe_bases(regs, slot, checks, base, sw_mode, compressed)?;
     }
-    let (Some(format), Some((first, last)), true) = (format, slices, plain_msaa) else {
+    let (Some(format), Some(TargetView { first, last, mip, levels }), true) = (format, view_fields, plain_msaa) else {
         if OBSERVE {
             colorproof::observe_overlaps(regs, slot, checks, base, compressed, None)?;
             checks.blocked("color_plane_spans", "mapped format, valid view and plain multisampling");
@@ -781,7 +928,7 @@ fn color_target_spec_checked<const OBSERVE: bool>(regs: &Regs, slot: u32, checks
         .filter(|o| o.0 == base)
         .map(|(_, _, view, layers)| (color_view_slices(view).1 + 1).max(layers))
         .max().unwrap_or(1).max(last + 1).max(a3_layers);
-    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags };
+    let spec = TargetSpec { base, format, width: ((a2 >> 14) & 0x3FFF) + 1, height: (a2 & 0x3FFF) + 1, layers, slice: first, slice_count: last - first + 1, sw_mode, compressed, stencil: false, stencil_base: 0, stencil_tiled: false, stencil_sw_mode: 0, samples: 1 << log_frags, mip, levels };
     // The colour plane's base and the slot's planes (colour, CMASK, FMASK, DCC) are proven as the depth target's are (`colorproof.rs`).
     if OBSERVE {
         colorproof::observe_overlaps(regs, slot, checks, base, compressed, Some(&spec))?;
@@ -812,13 +959,13 @@ fn depth_target_spec_checked<const OBSERVE: bool>(regs: &Regs, checks: &mut Targ
     let stencil_base = ((ctx_reg(regs, 0x2804C) as u64) << 8) | ((ctx_reg(regs, 0x2806C) as u64 & 0xFF) << 40);
     let base = if zinfo & 3 != 0 { ((ctx_reg(regs, 0x28048) as u64) << 8) | ((ctx_reg(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
     let size = ctx_reg(regs, 0x2801C);
-    let slices = depth_target_view_checked(ctx_reg(regs, 0x28008), zinfo, checks)?;
+    let view_fields = depth_target_view_checked(ctx_reg(regs, 0x28008), zinfo, size, checks)?;
     let sw_mode = (zinfo >> 4) & 0x1F;
     let stencil_sw_mode = (sinfo >> 4) & 0x1F;
     if OBSERVE {
         depthproof::observe_bases(checks, (zfmt != 0).then_some((base, sw_mode)), stencil.then_some((stencil_base, stencil_sw_mode)))?;
     }
-    let (Some(format), Some((slice, slice_max))) = (format, slices) else {
+    let (Some(format), Some(TargetView { first: slice, last: slice_max, mip, levels })) = (format, view_fields) else {
         if OBSERVE {
             checks.blocked("depth_plane_spans", "mapped depth format and valid view");
             checks.blocked("image_bind", "valid DB target description");
@@ -847,6 +994,8 @@ fn depth_target_spec_checked<const OBSERVE: bool>(regs: &Regs, checks: &mut Targ
         stencil_sw_mode: if stencil { stencil_sw_mode } else { 0 },
         // DB_Z_INFO NUM_SAMPLES (bits 3:2, Mesa gfx103.json `DB_Z_INFO`): the log2 of the sample count.
         samples: 1 << ((zinfo >> 2) & 3),
+        mip,
+        levels,
     };
     // Rows L1-im1-0299, 0314 and 0327: every bound plane has a base (non-zero, on its swizzle block), and the planes and the HTILE are
     // disjoint memory (`depthproof.rs`).
@@ -1031,7 +1180,7 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                 let mut checks = TargetChecks::what_if(regs, Some(slot), visit);
                 let r = |addr| ctx_reg(regs, addr);
                 checks.record_what_if(false, name::TARGET_ENDIAN, "CB_COLOR_INFO.ENDIAN");
-                let _ = color_target_view_checked(r(0x28c6c + 0x3c * slot), r(0x28ec0 + 4 * slot), r(0x28ee0 + 4 * slot), &mut checks);
+                let _ = color_target_view_checked(r(0x28c6c + 0x3c * slot), r(0x28c74 + 0x3c * slot), r(0x28ec0 + 4 * slot), r(0x28ee0 + 4 * slot), &mut checks);
                 let (log_samples, log_frags) = color_sample_fields(r(0x28c74 + 0x3c * slot));
                 checks.record_what_if(log_samples == log_frags, name::TARGET_MSAA_EQAA, "CB_COLOR_ATTRIB.NUM_SAMPLES differs from NUM_FRAGMENTS");
                 checks.record_what_if(false, name::TARGET_MSAA_METADATA, "CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments");
@@ -1102,7 +1251,7 @@ pub(in crate::gpu::native_frame) fn what_if_target_spec(regs: &Regs, slot: Optio
                             evaluate(visit);
                         }
                     }
-                    let _ = depth_target_view_checked(ctx_reg(regs, 0x28008), ctx_reg(regs, 0x28040), &mut TargetChecks::what_if(regs, None, visit));
+                    let _ = depth_target_view_checked(ctx_reg(regs, 0x28008), ctx_reg(regs, 0x28040), ctx_reg(regs, 0x2801C), &mut TargetChecks::what_if(regs, None, visit));
                     depthproof::what_if_planes(regs, visit);
                 }
             }
@@ -1633,7 +1782,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if held.is_none() {
             let work = super::super::issue::allwhy::ImageWork::Target(slot);
-            let req = Request { format: t.format, volume: false, cube: false, width: t.width, height: t.height, depth: 1, levels: 1, layers: t.layers };
+            let req = Request { format: t.format, volume: false, cube: false, width: t.width, height: t.height, depth: 1, levels: t.levels, layers: t.layers };
             if let Some(visit) = &mut shadow {
                 if stop.at().is_none() {
                     what_if_target_extent(&req, crate::gpu::offer::current(), t.samples, part, t.base, visit);
@@ -1657,7 +1806,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             visit.check(CREATE, part, Outcome::NotApplicable("held_incarnation_available_at_preflight"), Some(t.base));
         }
         // The target's refill is the bind's last step (`target_refill` after `target_with_clear`).
-        stop.nested(evidence, |evidence| self.observe_refill_view_with(arena, t.base, (0, 0), layers, false, evidence, shadow.as_deref_mut().map(|visit| (visit, part))));
+        stop.nested(evidence, |evidence| self.observe_refill_view_with(arena, t.base, (t.mip, t.mip), layers, false, evidence, shadow.as_deref_mut().map(|visit| (visit, part))));
     }
 
 }
@@ -1670,7 +1819,7 @@ impl DepthClearJob {
     pub(super) fn region(&self) -> ImageRegion {
         let mut aspects = vk::ImageAspectFlags::DEPTH;
         if self.value.stencil.is_some() { aspects |= vk::ImageAspectFlags::STENCIL; }
-        ImageRegion { base: self.target.base, image: self.image, aspect: aspects.as_raw(), levels: (0, 1),
+        ImageRegion { base: self.target.base, image: self.image, aspect: aspects.as_raw(), levels: (self.target.mip, 1),
             layers: self.slices, rect: None, samples: None }
     }
 }
@@ -1698,8 +1847,9 @@ impl ColorClearJob {
     }
 
     fn region(&self) -> ImageRegion {
+        // The DCC fill clears the metadata of every level of its layers (`dcc_size_chain`): the region is the whole chain.
         ImageRegion { base: self.target.base, image: self.image, aspect: vk::ImageAspectFlags::COLOR.as_raw(),
-            levels: (0, 1), layers: self.layers, rect: None, samples: None }
+            levels: (0, self.target.levels), layers: self.layers, rect: None, samples: None }
     }
 }
 
@@ -1820,8 +1970,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     if let Some(why) = io.rec.failed() {
                         return Err(why);
                     }
+                    // The DCC fill clears every level of the chain (`dcc_size_chain`); a loadOp CLEAR of the one bound level would clear only
+                    // that level, so a chain is cleared by the transfer below, whole (`e.levels`).
+                    let begin = begin.filter(|_| target.levels == 1);
                     let full = (0, 0, target.width, target.height);
-                    let refill_owed = || self.refill_view_owed(target.base, (0, 0), clear.layers);
+                    let refill_owed = || self.refill_view_owed(target.base, (target.mip, target.mip), clear.layers);
                     const DEFER: DrawRule = DrawRule::new("draw.target.color_clear_deferred", "-", TARGET_VK);
                     let defer = if WHAT_IF && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
                         visit.exact_guard_evaluation(DEFER.id(), 0, COLOR_CLEAR_SLOTS.get(slot as usize).copied())
@@ -1871,7 +2024,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else if WHAT_IF && let Some(visit) = &mut shadow {
             visit.check(CLEAR_JOB, slot as u8, Outcome::NotApplicable("color_target_uncompressed"), Some(target.base));
         }
-        if let Err(why) = self.target_refill::<WHAT_IF>(io, surface.base, layers, slot as u8, shadow) {
+        if let Err(why) = self.target_refill::<WHAT_IF>(io, surface.base, target.mip, layers, slot as u8, shadow) {
             return rdna::decide!(P, evaluation, "draw.target.color_bind.refill_refused", Err(why));
         }
         if D::ENABLED {
@@ -1969,7 +2122,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if (e.format, e.width, e.height, e.samples) != (t.format, t.width, t.height, t.samples) {
             return None;
         }
-        let surface = e.last?;
+        let last = e.last?;
+        // The surface of the draw's own level: its extent is that level's (the last bound surface may be another level's).
+        let (width, height) = t.level_extent();
+        let surface = Surface { extent: vk::Extent3D { width, height, depth: 1 }, ..last };
         if t.compressed && !self.refills.meta.is_empty() {
             match self.color_clear_job(regs, slot, t, e.image, dcc_bind(regs, slot, &t)) {
                 Ok(Some(job)) if t.slice.checked_add(layers)? <= job.layers.0.checked_add(job.layers.1)? && t.slice >= job.layers.0 => {
@@ -1979,7 +2135,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Err(why) => return Some(vec![Hole::new(why, t.base)]),
             }
         }
-        Some(super::attachment::holes(self, &surface, (t.slice, layers), area))
+        Some(super::attachment::holes_at(self, &surface, t.mip, (t.slice, layers), area))
     }
 
     pub(super) fn validate_color_clears(&self, clears: &[ColorClearJob]) -> Result<(), &'static str> {
@@ -2315,7 +2471,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         self.note_compression(surface.base, t.compressed);
         let bind_visit = if INERT { None } else { shadow.as_deref_mut() };
-        let refill = self.target_refill::<WHAT_IF>(io, surface.base, (t.slice, t.slice_count.max(1)), 8, bind_visit);
+        let refill = self.target_refill::<WHAT_IF>(io, surface.base, t.mip, (t.slice, t.slice_count.max(1)), 8, bind_visit);
         if WHAT_IF && INERT && let Some(mut evaluation) = shadow.as_deref_mut().and_then(Visit::completed_depth_evaluation) {
             return admit_completed_depth(&mut evaluation, (surface, clear), refill);
         }
@@ -2423,8 +2579,12 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
     let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
     let pipe_aligned = a3 & (1 << 30) != 0;
+    // A chain (MAX_MIP above 0): `HwlComputeDccInfo` with `numMipLevels`, the tail level from the target's own layout (the texture chain's rule).
     let size = format_table::color(t.format).filter(|c| !c.compressed()).ok_or(metaclear::name::EXTENT_UNPROVEN)
-        .and_then(|c| metaclear::dcc_size(t.width, t.height, t.layers, c.block.bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0));
+        .and_then(|c| {
+            let tail = if t.levels == 1 { Ok(1) } else { chain_first_tail(&target_desc(t, false)?) };
+            metaclear::dcc_size_chain(t.width, t.height, t.layers, c.block.bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0, t.levels, tail?)
+        });
     let image_base = |s: u32| ((ctx_reg(regs, 0x28C60 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * s) as u64 & 0xFF) << 40);
     let shared = (0..8).filter(|&o| o != slot).any(|o| {
         let oi = ctx_reg(regs, color_info_addr(o));
@@ -2462,7 +2622,31 @@ pub(super) fn target_desc(t: &TargetSpec, depth: bool) -> Result<SurfaceDesc, &'
         format_table::color(t.format).filter(|c| !c.compressed()).map(|c| c.block.bytes)
     };
     let format = bytes.and_then(layout_format).ok_or(name::TARGET_FORMAT)?;
-    Ok(SurfaceDesc { sw_mode: t.sw_mode, format, width: t.width, height: t.height, levels: 1, slices: t.layers, linear_pitch: None })
+    Ok(SurfaceDesc { sw_mode: t.sw_mode, format, width: t.width, height: t.height, levels: t.levels, slices: t.layers, linear_pitch: None })
+}
+
+/// The first mip level of a chain that lies in the mip tail (addrlib `firstMipIdInTail`): `levels` when there is none. The same rule
+/// as the texture chain's (`dcc_tail`); made once per description on each thread and kept (at most [`EXTENT_MEMO_MAX`], then it starts
+/// over): a draw of a chain target asks at every bind.
+pub(super) fn chain_first_tail(desc: &SurfaceDesc) -> Result<u32, &'static str> {
+    type Key = (u32, u16, u32, u32, u32, Option<u32>);
+    thread_local! {
+        static TAIL: std::cell::RefCell<std::collections::HashMap<Key, Result<u32, &'static str>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key: Key = (desc.sw_mode, desc.format, desc.width, desc.height, desc.levels, desc.linear_pitch);
+    TAIL.with(|m| {
+        if let Some(&hit) = m.borrow().get(&key) {
+            return hit;
+        }
+        let made = NativeLayout::for_game(&SurfaceDesc { slices: 1, ..*desc }).map_err(|r| r.name())
+            .map(|l| l.mips.iter().position(|m| m.tail.is_some()).map_or(desc.levels, |i| i as u32));
+        let mut m = m.borrow_mut();
+        if m.len() >= EXTENT_MEMO_MAX {
+            m.clear();
+        }
+        m.insert(key, made);
+        made
+    })
 }
 
 /// The bytes a surface's array slices cover: `slices` times the size of the padded mip chain. The slice XOR
@@ -2528,7 +2712,7 @@ pub fn stencil_bytes(t: &TargetSpec, sinfo: u32, base: u64) -> Result<super::com
 pub(super) fn stencil_desc(t: &TargetSpec) -> SurfaceDesc {
     SurfaceDesc {
         sw_mode: t.stencil_sw_mode, format: 1, width: t.width, height: t.height,
-        levels: 1, slices: t.layers, linear_pitch: None,
+        levels: t.levels, slices: t.layers, linear_pitch: None,
     }
 }
 
@@ -2580,19 +2764,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     #[inline(always)]
-    pub(super) fn target_refill<const MARK: bool>(&mut self, io: &mut Io<'_>, base: u64, layers: (u32, u32), part: u8, shadow: Option<&mut Visit<'_>>)
+    pub(super) fn target_refill<const MARK: bool>(&mut self, io: &mut Io<'_>, base: u64, level: u32, layers: (u32, u32), part: u8, shadow: Option<&mut Visit<'_>>)
         -> Result<(), &'static str> {
         if MARK && let Some(visit) = shadow {
             let generation = self.active.surfaces.get(&base).map_or(0, |entry| entry.image.as_raw());
             let result = visit.with_target_evaluation(REFILL_RESULT_ROW, "target_refill", target_slot(part),
                 Provenance::Exact { facts: "actual target image, selected subresources, refill plan and recording" },
                 generation, 0, (self, io),
-                |evaluation, visit, (images, io)| images.refill_for_draw_target(evaluation, io, base, layers, Some((part, visit))),
-                |_, (images, io)| images.refill_for_draw_target(&mut Evaluation::off(), io, base, layers, None));
+                |evaluation, visit, (images, io)| images.refill_for_draw_target(evaluation, io, base, level, layers, Some((part, visit))),
+                |_, (images, io)| images.refill_for_draw_target(&mut Evaluation::off(), io, base, level, layers, None));
             visit.named(REFILL, part, Outcome::Exact(result.is_ok()), Some(base), result.err().unwrap_or("-"));
             return result;
         }
-        self.refill_for_draw_target(&mut Evaluation::off(), io, base, layers, None)
+        self.refill_for_draw_target(&mut Evaluation::off(), io, base, level, layers, None)
     }
 
     #[inline(always)]
@@ -2667,14 +2851,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         .or_else(|| e.stencil.map(|(base, len)| GuestRange { base, len }))
                         .and_then(|r| Some((r.base, r.base.checked_add(r.len)?)))
                 } else {
-                    e.cell_span(0, layer).or_else(|| e.range.and_then(|(base, len)| Some((base, base.checked_add(len)?))))
+                    e.cell_span(t.mip, layer).or_else(|| e.range.and_then(|(base, len)| Some((base, base.checked_add(len)?))))
                 };
                 let held = e.aspect.contains(aspect);
                 let Some((start, stop)) = span.filter(|(start, stop)| held && start < stop) else {
                     cells.clear();
                     break;
                 };
-                let version = super::writer_spans::resource(e.image, aspect, 0, layer, Home::Resident);
+                let version = super::writer_spans::resource(e.image, aspect, t.mip, layer, Home::Resident);
                 // The layout gives one span for every layer (the fallback, a plane with no per-layer range): one question for
                 // that span, not one per layer, which could never read as one contiguous operand
                 // (`attach_t::attachment_writer`). `writer_spans::resident` publishes such a plane's whole span under each
@@ -2820,7 +3004,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         }
-        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: None, levels: 1, sw_mode: t.sw_mode, repack: false, samples: t.samples };
+        let family = Family { format: t.format, width: t.width, height: t.height, volume_depth: None, levels: t.levels, sw_mode: t.sw_mode, repack: false, samples: t.samples };
         // The planes the bind covers were taken above. A bind of a depth-and-stencil format is a shape like any other here
         // (the AskedShape `stencil` flag is for a texture read of a stencil format); a held depth-and-stencil image of
         // another shape stays with the checks below, which refuse it by name.
@@ -2930,7 +3114,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 format: t.format,
                 width: t.width,
                 height: t.height,
-                levels: 1,
+                levels: t.levels,
                 layers,
                 sw_mode: t.sw_mode,
                 cube: false,
@@ -2988,14 +3172,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let ty = if t.slice_count == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY };
         let view = match self.target_view::<WHAT_IF>(
             t.base,
-            ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers: (t.slice, t.slice_count), min_lod: 0, purpose: if depth { Purpose::Depth } else { Purpose::Color } },
+            ViewKey { ty: ty.as_raw(), format: t.format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (t.mip, 1), layers: (t.slice, t.slice_count), min_lod: 0, purpose: if depth { Purpose::Depth } else { Purpose::Color } },
             shadow, part,
         ) {
             Ok(view) => view,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.initial_contents.view_refused", Err(why)),
         };
         let image = self.active.surfaces[&t.base].image;
-        let surface = self.remember(Surface { base: t.base, image, view, format: t.format, extent: vk::Extent3D { width: t.width, height: t.height, depth: 1 }, aspect, image_aspect: aspect }, true);
+        let surface = self.remember(Surface { base: t.base, image, view, format: t.format, extent: { let (width, height) = t.level_extent(); vk::Extent3D { width, height, depth: 1 } }, aspect, image_aspect: aspect }, true);
         rdna::decide!(P, evaluation, "draw.target.initial_contents.ready", Ok((surface, clear)))
     }
 

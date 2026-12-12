@@ -207,6 +207,9 @@ pub struct ColorTarget {
     pub sw_mode: u32,
     /// CB_COLORn_VIEW SLICE_START and SLICE_MAX: the array layers the slot renders to (the pass identity, with the base).
     pub slices: (u32, u32),
+    /// CB_COLORn_VIEW.MIP_LEVEL: the level of the image's chain the slot renders to. `width` and `height` are that level's extent
+    /// (the render area, Vulkan "Conventional Images"), so two slots of one base at different levels are two subresources.
+    pub mip: u32,
 }
 
 /// The depth and stencil attachment.
@@ -223,6 +226,8 @@ pub struct DepthTarget {
     /// DB_DEPTH_VIEW SLICE_START and SLICE_MAX, including the high bits. VkImageSubresourceRange:
     /// "baseArrayLayer is the first array layer accessible to the view."
     pub slices: (u32, u32),
+    /// DB_DEPTH_VIEW.MIPID: the level of the image's chain the draw renders to; `width` and `height` are that level's extent.
+    pub mip: u32,
     /// The guest layout of each bound plane (AMD gc_10_3_0_sh_mask.h: DB_Z_INFO and DB_STENCIL_INFO SW_MODE).
     pub sw_modes: [u8; 2],
     /// Guest metadata backing is part of the binding only while TILE_SURFACE_ENABLE is set.
@@ -888,9 +893,11 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
     let a2 = ctx(regs, 0x28EC0 + 4 * n);
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
     let (width, height) = color_extent(a2);
-    let slices = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * n), a2, a3)
+    let view = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * n), ctx(regs, 0x28C74 + 0x3C * n), a2, a3)
         // On refusal, keep the bind's precedence for a slot with more than one invalid field.
         .or_else(|why| Err(super::images::color_target_spec(regs, n).err().unwrap_or(why)))?;
+    // MIP0_WIDTH and MIP0_HEIGHT are level 0 of the chain (PAL gfx9ColorTargetView.cpp: the base extent): the render area is the level's.
+    let (width, height) = super::images::mip_extent(width, height, view.mip);
     Ok(Some(ColorTarget {
         slot: n as u8,
         base: ((ctx(regs, 0x28C60 + 0x3C * n) as u64) << 8) | ((ctx(regs, 0x28E40 + 4 * n) as u64 & 0xFF) << 40),
@@ -898,7 +905,8 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
         height,
         format,
         sw_mode: (a3 >> 14) & 0x1F,
-        slices,
+        slices: view.slices(),
+        mip: view.mip,
     }))
 }
 
@@ -1112,7 +1120,8 @@ fn colors_alias(colors: &[Option<ColorTarget>; MAX_COLOR]) -> bool {
         for j in i + 1..MAX_COLOR {
             if let (Some(a), Some(b)) = (colors[i], colors[j]) {
                 let layers_of_one_array = (a.format, a.width, a.height, a.sw_mode) == (b.format, b.width, b.height, b.sw_mode) && (a.slices.1 < b.slices.0 || b.slices.1 < a.slices.0);
-                if a.base == b.base && !layers_of_one_array {
+                // Two levels of one chain are two subresources: they never alias (Vulkan image subresources are (level, layer)).
+                if a.base == b.base && a.mip == b.mip && !layers_of_one_array {
                     return true;
                 }
             }
@@ -1198,8 +1207,8 @@ fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
     let size = ctx(regs, 0x2801C);
     let stencil_base = ((ctx(regs, 0x2804C) as u64) << 8) | ((ctx(regs, 0x2806C) as u64 & 0xFF) << 40);
     let base = if has_depth { ((ctx(regs, 0x28048) as u64) << 8) | ((ctx(regs, 0x28068) as u64 & 0xFF) << 40) } else { stencil_base };
-    let slices = match super::images::depth_target_view(ctx(regs, 0x28008), zinfo) {
-        Ok(slices) => slices,
+    let view = match super::images::depth_target_view(ctx(regs, 0x28008), zinfo, size) {
+        Ok(view) => view,
         Err(why) => return rdna::decide!(P, evaluation, "draw.depth.form.view_unproved",
             Err(super::images::depth_target_spec(regs).err().unwrap_or(why))),
     };
@@ -1207,12 +1216,14 @@ fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal
         Some(DepthTarget {
             base,
             stencil_base: if stencil { stencil_base } else { 0 },
-            width: (size & 0x3FFF) + 1,
-            height: ((size >> 16) & 0x3FFF) + 1,
+            // X_MAX and Y_MAX are level 0 of the chain (Mesa ac_init_gfx9_ds_surface): the render area is the level's.
+            width: super::images::mip_extent((size & 0x3FFF) + 1, ((size >> 16) & 0x3FFF) + 1, view.mip).0,
+            height: super::images::mip_extent((size & 0x3FFF) + 1, ((size >> 16) & 0x3FFF) + 1, view.mip).1,
             format,
             has_depth,
             has_stencil: stencil,
-            slices,
+            slices: view.slices(),
+            mip: view.mip,
             sw_modes: [((zinfo >> 4) & 0x1F) as u8, if stencil { ((sinfo >> 4) & 0x1F) as u8 } else { 0 }],
             htile: super::images::depth_htile_enabled(zinfo).then(|| super::images::htile_layout(regs, sinfo)),
         }),
@@ -1897,7 +1908,7 @@ fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, stop: &mut Nati
         evidence.unevaluated(format!("color_slot_samples:{slot}:raster_samples"));
     }
     let (a2, a3) = (ctx(regs, 0x28EC0 + 4 * slot), ctx(regs, 0x28EE0 + 4 * slot));
-    if let Err(why) = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * slot), a2, a3) {
+    if let Err(why) = super::images::color_target_view(ctx(regs, 0x28C6C + 0x3C * slot), ctx(regs, 0x28C74 + 0x3C * slot), a2, a3) {
         stop.refuse(evidence, super::images::color_target_spec(regs, slot).err().unwrap_or(why), None);
     }
 }

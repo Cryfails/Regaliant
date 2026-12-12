@@ -1792,7 +1792,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             for (why, plane) in [(reads.depth, reads::Plane::Depth), (reads.stencil, reads::Plane::Stencil)] {
                 if why.is_some() && plane == reads::Plane::Depth {
                     for layer in layers.0..layers.0.saturating_add(layers.1) {
-                        cx.images.observe_attachment_history(surface, layer, rect_to_taint(rect), evidence);
+                        cx.images.observe_attachment_history(surface, group.targets.depth.map_or(0, |target| target.mip), layer, rect_to_taint(rect), evidence);
                     }
                 }
                 if why.is_none() || self.wrote.covers(surface.base, plane, reads::view_word(regs, plane, 0), rect) {

@@ -1393,7 +1393,6 @@ mod tests {
 
     use super::*;
 
-    const SELS: [u16; 6] = [0, 1, 4, 5, 6, 7];
 
     /// Every unified format value under every swizzle value maps to one Vulkan format or to a named refusal; nothing is guessed.
     #[test]
@@ -1412,7 +1411,8 @@ mod tests {
                                     assert_eq!(m.bytes, f.bytes(), "format {id}");
                                     assert_eq!(m.comps as usize, f.components(), "format {id}");
                                     assert!(!f.block && f.num != Num::Srgb, "format {id}");
-                                    assert!([x, y, z, w].iter().all(|s| SELS.contains(s)), "format {id} swizzle {dst:#x}");
+                                    // (The selects 2 and 3 read as 1, `dst_sel_2_3_read_one`: every select value maps.)
+                                    assert!([x, y, z, w].iter().all(|s| *s < 8), "format {id} swizzle {dst:#x}");
                                     assert_eq!(m.class, class_of(id).unwrap(), "format {id}");
                                     assert!(m.align.is_power_of_two() && m.bytes % m.align == 0, "format {id}");
                                 }
@@ -1675,6 +1675,75 @@ mod tests {
         assert_eq!(swizzled_bytes(&sw3, Some(SwzReach { voffset: 20, ..ok3 }), 32), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
         // ADD_TID with no swizzle under select 0: the linear address with the thread id in the index.
         assert_eq!(swizzled_bytes(&v(16, 8, false, true, 0, 0), None, 32), Ok(Some(7 * 16 + 31)));
+    }
+
+    /// covdesc2v R1 (COVDESC-0032): a swizzled V# of ANY stride (not only a multiple of 4) follows RDNA2 ISA 8.1.5 as written
+    /// (`swizzled_stride_formula_as_written`): the last dword of the access lies at `sgpr_offset + (index_msb * stride + offset_msb * 4) *
+    /// IS + index_lsb * 4`, four bytes long. Checked against a second copy of the formula for strides 0 to 67, the four index strides and
+    /// reaches on and off the group edges.
+    #[test]
+    fn swizzled_stride_every_value_follows_the_8_1_5_formula() {
+        for stride in 0..=67u32 {
+            for code in 0..4u32 {
+                let is = 8u32 << code;
+                for (index, voff, soff) in [(0u32, 4u32, 0u32), (1, 4, 8), (is - 1, 8, 0), (is, 12, 4), (3 * is + 5, 16, 64), (7, 3, 0)] {
+                    // OOB_SELECT 2 checks no offset and no index limit: the bytes are the program's reach.
+                    let v = crate::gpu::desc::Vsharp::decode(&[0x1000, 1 << 31 | stride << 16, 1000, 2 << 28 | code << 21]);
+                    let got = swizzled_bytes(&v, Some(SwzReach { index, voffset: voff, soffset: soff }), 32);
+                    let off = 4 * ((voff - 1) / 4);
+                    let addr = u64::from(soff) + (u64::from(index / is) * u64::from(stride) + u64::from(off / 4) * 4) * u64::from(is) + u64::from(index % is) * 4;
+                    assert_eq!(got, Ok(Some(addr + 4)), "stride {stride} index stride {is} index {index} offset {voff} sgpr {soff}");
+                }
+            }
+        }
+    }
+
+    /// covdesc2v R2 and R3 (COVDESC-0042): ADD_TID adds `thread_id[5:0]` to the index (8.1.5), so a 64-lane wave reaches lane 63 and a
+    /// 32-lane one lane 31, with no refusal for the wave size; without SWIZZLE_ENABLE under select 3 NumRecords counts bytes (Table 33,
+    /// `add_tid_raw_records_are_bytes`).
+    #[test]
+    fn add_tid_wave64_lane_is_the_guest_lane_in_every_frame() {
+        let sw = crate::gpu::desc::Vsharp::decode(&[0x1000, 1 << 31 | 16 << 16, 1000, 2 << 28 | 1 << 23]);
+        let lin = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16, 1000, 2 << 28 | 1 << 23]);
+        let r = SwzReach { index: 2, voffset: 4, soffset: 0 };
+        for wave in [32u32, 64] {
+            let last = u64::from(2 + wave - 1);
+            // Swizzled, IS 8: (last / 8 * 16 + 0) * 8 + (last % 8) * 4 + 4.
+            assert_eq!(swizzled_bytes(&sw, Some(r), wave), Ok(Some((last / 8 * 16) * 8 + (last % 8) * 4 + 4)), "wave {wave}");
+            // Linear: stride * index + the offset bytes.
+            assert_eq!(swizzled_bytes(&lin, Some(r), wave), Ok(Some(last * 16 + 4)), "wave {wave}");
+        }
+        // Raw units: select 3, ADD_TID, no swizzle, 8 records of 16 bytes: NumRecords is 8 BYTES, so an offset of 4 passes and 12 does not.
+        let raw = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16, 8, 3 << 28 | 1 << 23]);
+        assert_eq!(swizzled_bytes(&raw, Some(SwzReach { index: 0, voffset: 8, soffset: 0 }), 32), Ok(Some(31 * 16 + 8)));
+        assert_eq!(swizzled_bytes(&raw, Some(SwzReach { index: 0, voffset: 12, soffset: 0 }), 32), Err(refusal::SWIZZLED_BOUNDS_UNDECIDED));
+        // Must change nothing: a V# in the linear layout has no swizzled bytes asked for, and its kind word is 0.
+        let plain = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16, 8, 3 << 28]);
+        assert!(!swizzled(&plain) && swizzle_kind(&plain) == 0);
+    }
+
+    /// covdesc2v R5 (COVDESC-0035): a scalar memory read of a V# whose SWIZZLE_ENABLE, CACHE_SWIZZLE or ADD_TID is set is a linear read
+    /// (RDNA2 ISA 7.2.1: "Other fields are ignored"), bound by the scalar span whatever the layout bits say, in a stage with or without an
+    /// address block; a vector read of the same V# still needs the address block.
+    #[test]
+    fn scalar_reads_of_a_swizzled_v_sharp_are_linear() {
+        use crate::gpu::native_frame::compute;
+        let res = |scalar: bool| rdna::analysis::Resource {
+            kind: rdna::analysis::ResKind::Buffer, dwords: vec![], written: false, read: true, formatted: false, atomic: false, table: None,
+            extent: None, proven_extent: None, proven_index: 0, proven_voffset: 4, proven_soffset: 0, scalar,
+        };
+        let linear = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16, 20, 3 << 28]);
+        let want = compute::buffer_range(&linear, &res(true), false, false);
+        assert_eq!(want, Ok(Some(20 * 16)));
+        for (sw, cache, tid) in [(1u32, 0u32, 0u32), (0, 1, 0), (0, 0, 1), (1, 1, 1)] {
+            let v = crate::gpu::desc::Vsharp::decode(&[0x1000, 16 << 16 | sw << 31 | cache << 30, 20, 3 << 28 | tid << 23]);
+            for wave64 in [false, true] {
+                assert_eq!(compute::buffer_range(&v, &res(true), false, wave64), want, "sw {sw} cache {cache} tid {tid}");
+            }
+            if sw == 1 || tid == 1 {
+                assert_eq!(compute::buffer_range(&v, &res(false), false, false), Err(refusal::SWIZZLED_ADDRESSING));
+            }
+        }
     }
 
     #[test]

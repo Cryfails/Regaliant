@@ -183,7 +183,7 @@ fn guest_checks(watch: impl Watch) {
     for (user, valid) in [
         ([0x100, 0, 32, 3 << 28], true),
         ([0xffff_fff0, 0xffff, 32, 3 << 28], false),
-        ([0x100, 1 << 31, 32, 3 << 28], false),
+        ([0x100, 1 << 31, 32, 3 << 28], true),
     ] {
         assert_eq!(guest.scalar_binding(&words, &user, 0).is_ok(), valid);
     }

@@ -292,7 +292,7 @@ fn wifrange_scalar_target_linearity_rejects_a_precheck() {
     let checks = &scope.checks[&at];
     assert!(checks.iter().any(|check| check.rule == Rule::Range(R::TargetLinear)
         && matches!(check.predicate, Some(PredicateVisit::Partition { id: TARGET_LINEAR, .. }))
-        && check.outcome == Outcome::Finite { encodings: 4, pass_bits: 1 }));
+        && check.outcome == Outcome::Exact(true)));
     let rejection = audit_row(&scope, R::TargetLinear);
     assert_eq!(rejection.len(), 1);
     assert!(rejection[0].contains("diagnostic probes cannot supply"));

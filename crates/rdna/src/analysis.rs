@@ -475,7 +475,6 @@ fn ring_access(st: &State, ins: &Inst, plan: &mut Plan) {
             *r = (*r).max(reach);
         }
         None => {
-            eprintln!("RINGDEBUG unproven pc {} vaddr v{} offen {}", ins.pc, ins.buf_vaddr(), ins.buf_offen());
             plan.ring_unproven[usize::from(ring)] = true
         }
     }
@@ -1390,7 +1389,8 @@ fn step<const REPLAY: bool>(
         let mut sr = [None; 3];
         if matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc) {
             for (i, r) in sr.iter_mut().enumerate() {
-                if let Some(op) = lanes::operand_code(ins, i).filter(|&op| op < crate::OP_VGPR0) {
+                // (An SDWA instruction's scalar source is named by its SDWA word: `operand_code_selected`, the code `Lanes::alu_range` reads it by.)
+                if let Some(op) = lanes::operand_code_selected(ins, i).map(|(op, _)| op).filter(|&op| op < crate::OP_VGPR0) {
                     *r = operand_range(st, ins, op);
                 }
             }

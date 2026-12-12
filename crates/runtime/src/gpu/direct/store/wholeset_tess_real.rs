@@ -60,31 +60,7 @@ fn covvgt3t_real_tess_programs_translate() {
     assert_eq!((domain.len() > 0, hull.len() > 0), (true, true), "the game ships both halves of its tessellation set");
     let device = crate::gpu::native_frame::stagedecode::DeviceFacts::default();
 
-    // The domain program as a tessellation evaluation stage (the one form of the program: the vertex form's spec with the stage changed).
-    let mut translated = 0;
-    for raw in &domain {
-        let view = ObjectView::parse(BUNDLE_VERTEX, &raw.object, &raw.code).expect("the object parses as a vertex object");
-        let ws = words(&raw.code);
-        let insts = rdna::decode_native_program(&ws).expect("decodes");
-        let mut spec = crate::gpu::native_frame::stagedecode::file_tess_eval_spec(&device, view.user_sgprs, view.trap_present, false);
-        spec.bindless = true;
-        spec.sgpr_pc = Some(rdna::translate::sgpr_pc_offset(TStage::TessEval));
-        let plan = rdna::analysis::analyze_native(&insts, spec.user_sgprs, spec.user_base, &Default::default());
-        let result = translate_for_stage(&insts, &plan, &spec, SgFrame::Exact32, 32, false);
-        match &result {
-            Ok(out) => {
-                translated += 1;
-                let m = rspirv::dr::load_words(&out.spirv).expect("the module parses");
-                let model = m.entry_points[0].operands[0].clone();
-                println!("COVVGT3T domain program: translated, {} words, entry {model:?}, user_sgprs {}, resources {}", out.spirv.len(), spec.user_sgprs, plan.resources.len());
-            }
-            Err(why) => println!("COVVGT3T domain program: refused {why}"),
-        }
-        // The vertex form of the same program (the stored form today) translates as it did.
-        let mut vertex = spec.clone();
-        vertex.stage = TStage::Vertex;
-        println!("COVVGT3T domain program as vertex: {}", translate_for_stage(&insts, &plan, &vertex, SgFrame::Exact32, 32, false).map(|o| format!("{} words", o.spirv.len())).unwrap_or_else(|e| format!("refused {e}")));
-    }
+    // (The domain program as the evaluation stage is proven in `covvgt4t_real_tess_set_draws_its_triangle`, through `build_program` with the store's own resource specs.)
 
     // The hull program joined with a made-up first stage that does nothing and jumps to s[6:7] (the game ships no first stage, `covvgt3t` plan section 0).
     let mut hulled = 0;
@@ -115,7 +91,7 @@ fn covvgt3t_real_tess_programs_translate() {
             Err(why) => println!("COVVGT3T hull program: refused {why}; user {user}, rsrc1 {rsrc1:#x}, rsrc2 {rsrc2:#x}, resources {}, errors {:?}", plan.resources.len(), plan.errors),
         }
     }
-    println!("COVVGT3T translated: domain {translated} of {}, hull {hulled} of {}", domain.len(), hull.len());
+    println!("COVVGT3T translated: hull {hulled} of {}", hull.len());
 }
 
 /// The second pass (`covvgt4t`): the game's whole tessellation set through the route's own admission and builders. It proves (1) the game ships no first

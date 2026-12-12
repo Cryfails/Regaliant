@@ -445,7 +445,7 @@ pub(crate) fn operand_code(ins: &Inst, i: usize) -> Option<u16> {
 /// `operand_code` for an SDWA instruction that selects a byte or a word of a source (RDNA2 ISA, 13.3.7 SDWA: SRC0_SEL [18:16] and SRC1_SEL [26:24]:
 /// 0 to 3 BYTE_0 to BYTE_3, 4 WORD_0, 5 WORD_1, 6 DWORD; "SEXT" [19] and [27] sign-extend the selection, so it is not followed): the operand's code and
 /// the select. The destination select, the clamp and the output modifier must be as `operand_code` asks, and no source has a modifier.
-fn operand_code_selected(ins: &Inst, i: usize) -> Option<(u16, u32)> {
+pub(crate) fn operand_code_selected(ins: &Inst, i: usize) -> Option<(u16, u32)> {
     let Ext::Sdwa(d) = ins.ext else { return operand_code(ins, i).map(|op| (op, 6)) };
     if !matches!(ins.enc, Enc::Vop1 | Enc::Vop2 | Enc::Vopc) {
         return None;
@@ -482,6 +482,35 @@ fn select_range((lo, hi): (u32, u32), sel: u32) -> (u32, u32) {
     } else {
         (0, mask)
     }
+}
+
+/// The VGPR dwords an LDS (DS) instruction writes from `vdst` (RDNA 2 ISA, section 12.12 and 13.9, DS: `DS_WRITE_*` is `DS[ADDR] = DATA` with no result, `DS_READ2_B32`
+/// and `DS_READ2ST64_B32` return two dwords and the `_B64` forms four, `DS_READ_B64`, `_B96` and `_B128` two, three and four, every other read one, an atomic
+/// with a return (`_RTN_`) one dword or, for a 64-bit type, two, `DS_WRXCHG2*_RTN` two dwords or, for `_B64`, four). Any other instruction is taken to write
+/// four, which leaves no fact about a register it could write.
+fn ds_dst_dwords(name: &str) -> u16 {
+    if name.starts_with("ds_write") {
+        return 0;
+    }
+    if name.contains("wrxchg2") {
+        return if name.ends_with("b64") { 4 } else { 2 };
+    }
+    if name.starts_with("ds_read2") {
+        return if name.ends_with("b64") { 4 } else { 2 };
+    }
+    match name {
+        "ds_read_b64" => return 2,
+        "ds_read_b96" => return 3,
+        "ds_read_b128" => return 4,
+        _ => {}
+    }
+    if name.starts_with("ds_read") {
+        return 1;
+    }
+    if name.contains("_rtn_") {
+        return if name.ends_with("64") { 2 } else { 1 };
+    }
+    4
 }
 
 fn next_mask(hi: u32) -> u32 {
@@ -1260,7 +1289,13 @@ impl Lanes {
                 }
                 self.valu(ins, name, sr);
             }
-            Enc::Ds => self.drop_regs(ins.vdst(), 4),
+            // (The VGPRs an LDS instruction writes: `ds_dst_dwords`; a write instruction writes none, so a value kept across `ds_write_b128` stays.)
+            Enc::Ds => {
+                let n = ds_dst_dwords(name);
+                if n > 0 {
+                    self.drop_regs(ins.vdst(), n);
+                }
+            }
             Enc::Mubuf | Enc::Mtbuf => {
                 if !name.contains("_store") {
                     // The components named, and the status dword of tfe (MUBUF and MTBUF word 1 bit 23, "TFE [55]").
@@ -1703,6 +1738,46 @@ mod tests {
         assert_eq!(reach_after(&[set]), Some(16));
     }
 
+    /// Rows COVVGT-0007, 0008 (the game's hull program reads LDS between the registers it computes): an LDS instruction drops the VGPRs it writes and no
+    /// others (RDNA 2 ISA, DS). With `v1 = 0` known, the global load at `v1` reaches 16 bytes after a write (`ds_write_b128` has no result) and after a read
+    /// whose result registers are v2.. (`ds_read2_b32` v2 writes v2 and v3), and none after a read that writes v1 (`ds_read2_b32` v0 writes v0 and v1,
+    /// `ds_read_b128` v0 writes v0 to v3, `ds_add_rtn_u64` v1 writes v1 and v2). An instruction of a name not listed writes four, as it did.
+    #[test]
+    fn an_lds_instruction_drops_the_registers_it_writes_and_no_others() {
+        let set = vop1("v_mov_b32", 1, 128);
+        let ds = |name: &str, vdst: u32| [0xD800_0000 | tab_op(crate::tables::DS, name) << 18, 10 | vdst << 24];
+        let after = |name: &str, vdst: u32| {
+            let d = ds(name, vdst);
+            reach_after(&[set, d[0], d[1]])
+        };
+        assert_eq!(after("ds_write_b128", 0), Some(16));
+        assert_eq!(after("ds_write2_b32", 0), Some(16));
+        assert_eq!(after("ds_read2_b32", 2), Some(16));
+        assert_eq!(after("ds_read2_b32", 0), None);
+        assert_eq!(after("ds_read_b32", 2), Some(16));
+        assert_eq!(after("ds_read_b32", 1), None);
+        assert_eq!(after("ds_read_b64", 2), Some(16));
+        assert_eq!(after("ds_read_b96", 2), Some(16));
+        assert_eq!(after("ds_read_b128", 2), Some(16));
+        assert_eq!(after("ds_read_b128", 0), None);
+        assert_eq!(after("ds_read2_b64", 2), Some(16));
+        assert_eq!(after("ds_read2_b64", 0), None);
+        assert_eq!(after("ds_add_rtn_u64", 2), Some(16));
+        assert_eq!(after("ds_add_rtn_u64", 1), None);
+        assert_eq!(after("ds_add_rtn_u32", 1), None);
+        assert_eq!(after("ds_wrxchg2_rtn_b64", 2), Some(16));
+        assert_eq!(after("ds_wrxchg2_rtn_b64", 0), None);
+        // (Not listed: four registers, as before.)
+        assert_eq!(after("ds_add_u32", 0), None);
+        for (name, want) in [
+            ("ds_write_b32", 0), ("ds_write_addtid_b32", 0), ("ds_read2_b32", 2), ("ds_read2st64_b32", 2), ("ds_read2_b64", 4), ("ds_read2st64_b64", 4),
+            ("ds_read_b64", 2), ("ds_read_b96", 3), ("ds_read_b128", 4), ("ds_read_u8", 1), ("ds_read_u16_d16_hi", 1), ("ds_read_addtid_b32", 1),
+            ("ds_add_rtn_u32", 1), ("ds_cmpst_rtn_b64", 2), ("ds_wrxchg2_rtn_b32", 2), ("ds_wrxchg2st64_rtn_b64", 4), ("ds_swizzle_b32", 4), ("ds_add_u32", 4),
+        ] {
+            assert_eq!(ds_dst_dwords(name), want, "{name}");
+        }
+    }
+
     /// VOP3 `v_add_u32 v1, 4, v1` (a VOP2 op in the VOP3 encoding: opcode 0x100 + the VOP2 opcode; RDNA 2 ISA 13.3): `w0` flag bits are added.
     fn vop3_add(w0_flags: u32, w1_flags: u32) -> [u32; 2] {
         [0xd500_0000 | (0x100 + tab_op(crate::tables::VOP2, "v_add_u32")) << 16 | 1 | w0_flags, 132 | 257 << 9 | w1_flags]
@@ -1724,16 +1799,22 @@ mod tests {
         assert_eq!(with(vop3_add(0, 1 << 29)), None, "neg of src0");
         assert_eq!(with(vop3_add(0, 1 << 27)), None, "omod");
         assert_eq!(with(vop3_add(1 << 11, 0)), None, "opsel");
-        // v_mov_b32 v1, v2 (v2 = 0) as SDWA with src0_sel WORD_0 (4): a sub-dword select; and as DPP quad_perm identity (dpp_ctrl 0xe4).
+        // v_mov_b32 v1, v2 (v2 = 0) as SDWA with src0_sel WORD_0 (4): a sub-dword select is followed (zero-extended, `select_range`: the word of a value below 2^16 is
+        // the value), so the load reaches 16 bytes; with SEXT (bit 19) the select is sign-extended and not followed; and as DPP quad_perm identity (dpp_ctrl 0xe4).
         let set2 = vop1("v_mov_b32", 2, 128);
         let mov = vop1("v_mov_b32", 1, 0xf9);
         let sdwa = [mov, 2 | 6 << 8 | 4 << 16];
+        let sdwa_sext = [mov, 2 | 6 << 8 | 4 << 16 | 1 << 19];
         let dpp = [vop1("v_mov_b32", 1, 0xfa), 2 | 0xe4 << 8 | 0xf << 24 | 0xf << 28];
-        for w in [sdwa, dpp] {
+        for (w, want) in [(sdwa, Some(16)), (sdwa_sext, None), (dpp, None)] {
             let mut body = vec![set, set2];
             body.extend_from_slice(&w);
-            assert_eq!(reach_after(&body), None, "{w:x?}");
+            assert_eq!(reach_after(&body), want, "{w:x?}");
         }
+        // v_mul_u32_u24 v1, 48, v2 as SDWA with the inline constant 48 as its scalar source (S0, bit 23, with SRC0 = 128 + 48) and the byte 0 of v2 as the
+        // other (SRC1_SEL 0): the scalar side's range of the constant is read through the SDWA dword, so the product of 48 and the byte of 0 is 0.
+        let mul = [tab_op(crate::tables::VOP2, "v_mul_u32_u24") << 25 | 1 << 17 | 2 << 9 | 0xf9, (128 + 48) | 6 << 8 | 6 << 16 | 1 << 23];
+        assert_eq!(reach_after(&[set, set2, mul[0], mul[1]]), Some(16));
     }
 
     /// Row proof-0035: the value range of a VALU result is followed only for the listed integer ops (`alu_range`): `v_add_u32` of 0 and 4 is 4

@@ -55,6 +55,8 @@ impl Drop for Buf {
 }
 
 fn device() -> Option<&'static gvk::Ctx> {
+    // (One device for every test of the process, whichever runs first: the shader-object device the draw path uses.)
+    crate::gpu::native_pass::direct::device::enable_tool();
     if let Err(e) = gvk::init() {
         eprintln!("hull device test skipped: no Vulkan device ({e})");
         return None;

@@ -1779,7 +1779,17 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             }
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             o.consumed = device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None).map_err(|e| format!("the timeline: {e}"))?;
-            own_swapchain(&mut o)
+            // (A minimized window has no size: the presenter opens without its swapchain and
+            // makes it once the window is back, as after a minimize in play. Exclusive fullscreen
+            // minimizes the window when the player switches away, so an Alt+Tab in the boot's
+            // first seconds ended the game here: 2026-12-12, the release checks' walk.)
+            match own_swapchain(&mut o) {
+                Err(e) if e == MINIMIZED => {
+                    crate::info!("native present: the window is minimized: its swapchain is made once the window is back");
+                    Ok(())
+                }
+                r => r,
+            }
         })();
         if let Err(e) = r {
             own_free(o);
@@ -2060,7 +2070,12 @@ unsafe fn own_fg_switch(o: &mut Own, on: bool) -> Result<(), String> {
             }
         }
         let r = super::framegen::set_loaded(on);
-        own_swapchain(o)?;
+        // (The window minimized: frame generation's swapchain is made once it is back, by the
+        // present's own check, and the switch itself has not failed.)
+        match own_swapchain(o) {
+            Err(e) if e != MINIMIZED => return Err(e),
+            _ => {}
+        }
         r
     }
 }

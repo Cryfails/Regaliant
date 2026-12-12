@@ -940,6 +940,26 @@ pub fn create(title: &str, width: u32, height: u32) -> Result<&'static Window, S
             } else {
                 ShowWindow(hwnd, SW_SHOW);
             }
+            // (`DS_WINDOW_MIN_TEST=<ms>`, a test: the window minimized from the start without
+            // activation and given back after <ms>, behind the others with `DS_WINDOW_BEHIND=1`,
+            // as a player's Alt+Tab in exclusive fullscreen leaves it in the boot.)
+            if let Some(ms) = std::env::var("DS_WINDOW_MIN_TEST").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+                ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+                crate::info!("window: minimized for the test (DS_WINDOW_MIN_TEST), given back after {ms} ms");
+                let h = hwnd as isize;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    let hwnd = h as HWND;
+                    // SAFETY: the game's window, alive for the process's life.
+                    unsafe {
+                        ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                        if BEHIND.load(Ordering::Relaxed) {
+                            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                        }
+                    }
+                    crate::info!("window: given back after the test's minimize (DS_WINDOW_MIN_TEST)");
+                });
+            }
             // No screen saver or display sleep while the game runs (a controller alone moves
             // no mouse and presses no key Windows sees).
             windows_sys::Win32::System::Power::SetThreadExecutionState(

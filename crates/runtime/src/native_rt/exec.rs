@@ -3097,6 +3097,15 @@ fn general_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_GENERAL_FORCE=1` (a test): every dispatch and draw that has a general form served by
+/// it for good, its variant never made, so a fault of the general forms shows wherever they run
+/// (2026-12-12 night: a black area at an effect's first use, its programs served by their
+/// general forms while their variants were made).
+fn general_force() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL_FORCE").ok().as_deref() == Some("1"))
+}
+
 /// `DS_NATIVE_BATCH_LATER=0`: a program made batched waits for its batched pipeline at its next
 /// dispatch, as before 2026-12-05 night. On by default: that pipeline made on a worker, the
 /// dispatches made alone meanwhile (`Exec::dispatch`).
@@ -23612,17 +23621,17 @@ impl Lister {
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, its program's
         // general form used meanwhile (made here at its miss if new), the variant begun in the
         // background if no one began it, and taken at a later dispatch once done.)
-        if general_on() && !apart && !self.pipes.contains_key(&key) {
+        if general_on() && !apart && (general_force() || !self.pipes.contains_key(&key)) {
             let gclasses = general_of(d.prog, &classes);
             if gclasses != classes {
                 let k = PreKey::Cs(key);
-                let done = self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
+                let done = !general_force() && self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
                 if !done {
                     if self.prebuild.is_none() && prebuild_on() {
                         self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
                     }
                     let spec = self.pipe_spec(&d, &classes, batched);
-                    if let Some(pb) = self.prebuild.as_mut() {
+                    if let Some(pb) = self.prebuild.as_mut().filter(|_| !general_force()) {
                         if !pb.inflight.contains(&k) && pb.begin(k, 3) {
                             let _ = pb.tx_prep.send((k, PreJob::Cs(d.prog, spec)));
                         }
@@ -24051,16 +24060,16 @@ impl Lister {
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, the pair's general
         // form used meanwhile (made here at its miss if new), the variant begun in the background
         // if no one began it, and taken at a later draw once done.)
-        if !self.gfx.contains_key(&key) && prebuild_gfx_on() {
+        if (general_force() || !self.gfx.contains_key(&key)) && prebuild_gfx_on() {
             if let Some((gkey, gv, gp)) = self.gfx_general_of(&d, &vclasses, &pclasses) {
                 let k = PreKey::Gfx(key);
-                let done = self.prebuild.as_ref().is_some_and(|x| x.done.0.lock().contains_key(&k));
+                let done = !general_force() && self.prebuild.as_ref().is_some_and(|x| x.done.0.lock().contains_key(&k));
                 if !done {
                     if self.prebuild.is_none() && prebuild_on() {
                         self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
                     }
                     let (vspec, pspec) = self.gfx_specs(&d, &vclasses, &pclasses);
-                    if let Some(pb) = self.prebuild.as_mut() {
+                    if let Some(pb) = self.prebuild.as_mut().filter(|_| !general_force()) {
                         if !pb.inflight.contains(&k) && pb.begin(k, 3) {
                             let job = GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc };
                             let _ = pb.tx_prep.send((k, PreJob::Gfx(Box::new(job))));

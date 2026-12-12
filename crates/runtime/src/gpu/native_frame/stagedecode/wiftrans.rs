@@ -588,7 +588,7 @@ fn interpolant(regs: &Regs, barycentric: bool, at: At, slot: u8, scope: &mut Sco
         }
     }
     if let Some(word) = word {
-        let bits = field_seal::native_field(Field::InputBits(word, mask));
+        let bits = field_seal::native_field(Field::InputBits(word & !pixel_input_dup_inert(word), mask));
         let offset = field_seal::native_field(Field::InputOffset(word));
         record_site(scope, at, Check::InputBits, sites::PIXEL_CONTROL, slot, Outcome::Exact(bits),
             Some(word.into()), "ps_input_control_bits");
@@ -922,7 +922,7 @@ pub(super) mod tests {
                 lane.pixel_spec_impl::<false>(&regs, mode).is_ok(),
                 wrap == 0
             );
-            let reserved = folded().cntl_mask & folded().cntl_mask.wrapping_neg();
+            let reserved = RESERVED_CONTROL_PROBE;
             regs.set(Space::Ctx, ctx(SPI_PS_INPUT_CNTL_0), wrap << 13 | reserved);
             assert_eq!(probe(&regs, sites::PIXEL_CONTROL), Outcome::Exact(false));
             assert_eq!(
@@ -1022,7 +1022,7 @@ pub(super) mod tests {
     #[test]
     fn surveyed_wrap_reports_without_sealing_any_branch() {
         let mask = folded().cntl_mask;
-        let reserved_bit = mask & mask.wrapping_neg();
+        let reserved_bit = RESERVED_CONTROL_PROBE;
         for offset in 0..64 {
             for flat in 0..2 {
                 for wrap in 0..16 {
@@ -1351,7 +1351,7 @@ pub(super) mod tests {
         pixel(&regs);
         regs.unprove_addr(SPI_PS_IN_CONTROL);
         pixel(&regs);
-        for control in [0, folded().cntl_mask, 0x20 | 1 << 10, 1 << 13] {
+        for control in [0, RESERVED_CONTROL_PROBE, 0x20 | 1 << 10, 1 << 13] {
             let mut regs = baseline.clone();
             regs.set(Space::Ctx, ctx(SPI_PS_IN_CONTROL), 32);
             regs.set(Space::Ctx, ctx(SPI_PS_INPUT_CNTL_0) + 31, control);

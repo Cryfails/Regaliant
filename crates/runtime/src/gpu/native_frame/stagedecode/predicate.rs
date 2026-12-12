@@ -190,7 +190,7 @@ pub(super) fn survey_barycentric(barycentric: bool) -> StagePredicateVisit {
 
 #[inline]
 pub(super) fn survey_wrap(word: u32, reserved: u32) -> Option<bool> {
-    let word = (native_field(Field::InputBits(word, reserved)) && native_field(Field::InputOffset(word))).then_some(word)?;
+    let word = (native_field(Field::InputBits(word & !super::pixel_input_dup_inert(word), reserved)) && native_field(Field::InputOffset(word))).then_some(word)?;
     Some(input_wrap(false, super::pixel_input_wrap(word) != 0).passes())
 }
 

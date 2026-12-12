@@ -421,3 +421,20 @@ fn covcb2t2m3_feedback_usage_is_added_only_for_a_wanted_offered_listed_image() {
         assert_eq!(asked.get(), 0, "no query when nothing changes");
     }
 }
+
+/// covcb2t2m4c row FBL-VOLUME-COLOUR: Vulkan names no limit of the feedback loop for a 3D image (the overlap is per pixel, Render Pass, "Non-Overlapping Access
+/// Between Resources"; the usage is valid with COLOR_ATTACHMENT and SAMPLED, VUID-VkRenderingAttachmentInfo-imageView-10780), so a volume made as a colour target's
+/// image (`usage_by_features` with `volume` false: it has COLOR_ATTACHMENT) takes the loop's usage where the device lists it for the shape; a volume a texture
+/// made (no COLOR_ATTACHMENT) and a device that does not list it keep the usage they had (must change nothing).
+#[test]
+fn covcb2t2m4c_a_volume_target_takes_the_feedback_usage_where_listed() {
+    let features = vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE;
+    let one = vk::SampleCountFlags::TYPE_1;
+    let target = usage_by_features(features, F::R8G8B8A8_UNORM, false);
+    let texture = usage_by_features(features, F::R8G8B8A8_UNORM, true);
+    assert!(target.contains(U::COLOR_ATTACHMENT) && !texture.contains(U::COLOR_ATTACHMENT));
+    assert_eq!(feedback_usage(target, true, true, one, |_| Some(one)), target | U::ATTACHMENT_FEEDBACK_LOOP_EXT);
+    assert_eq!(feedback_usage(target, true, true, one, |_| None), target, "the device does not list the usage for the 3D shape");
+    assert_eq!(feedback_usage(texture, true, true, one, |_| panic!("no attachment usage: nothing to ask")), texture);
+    assert_eq!(feedback_usage(target, true, false, one, |_| panic!("no loop on the device: nothing to ask")), target);
+}

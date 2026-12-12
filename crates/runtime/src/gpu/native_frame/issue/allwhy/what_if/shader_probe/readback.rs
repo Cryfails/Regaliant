@@ -1059,7 +1059,7 @@ mod tests {
                 addr: [sampler::Addr::Repeat; 3], mag_linear: false, min_linear: false,
                 mip: sampler::Mip::Point, aniso: 0, lod_bias: 0, min_lod: 0, max_lod: 256,
                 border: sampler::Border::TransparentBlack, compare: false, compare_func: 0,
-                non_seamless_cube: false, reduction: sampler::Reduction::Average,
+                non_seamless_cube: false, reduction: sampler::Reduction::Average, unnormalized: false,
             },
             border: None,
         };

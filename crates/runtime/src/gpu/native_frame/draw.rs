@@ -331,6 +331,9 @@ pub struct StageIo {
     pub batched: bool,
     /// Every sampling instruction: (image res, sampler res, plain image_sample*, MIMG dim).
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
+    /// The same instructions by the class the S# proofs read (`images::minmax::SampleForms`: sample, gather, other, offsets, dim): (image res,
+    /// sampler res, the use). Empty for a stage made without the scan: every use is then read from `sample_uses` (plain = sample, else other).
+    pub sample_forms: Vec<(usize, usize, super::images::minmax::SampleForms)>,
     /// Per plan resource: the image operations the stage applies to it (`images::image_uses`).
     pub image_uses: Vec<ImageUses>,
     /// The stage's own code, asked whether it names the instance-id VGPR (`FetchProof::names_instance_id`, a multi-instanced draw with an ids table).
@@ -497,6 +500,7 @@ impl StageIo {
             addressing: Addressing::default(),
             batched: false,
             sample_uses: Vec::new(),
+            sample_forms: Vec::new(),
             image_uses: Vec::new(),
             fetch: FetchProof::default(),
             compare_pairs: Vec::new(),
@@ -543,6 +547,13 @@ impl StageIo {
             (r, _) => r,
         }).collect();
         let mut compare_pairs = Vec::new();
+        let sample_forms: Vec<_> = tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
+            let smp = smp?;
+            let ins = insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &insts[k]);
+            let mut forms = super::images::minmax::SampleForms::default();
+            forms.add(ins.and_then(|i| i.name()), ins.map_or(u32::MAX, |i| i.mimg_dim()));
+            Some((img, smp, forms))
+        }).collect();
         let mut sample_uses: Vec<_> = tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
             let smp = smp?;
             let ins = insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &insts[k]);
@@ -589,6 +600,7 @@ impl StageIo {
             },
             batched: tr.out.batched,
             sample_uses,
+            sample_forms,
             image_uses,
             fetch: FetchProof::default(),
             // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
@@ -2945,6 +2957,27 @@ impl StageIo {
         self.sampler_use::<false>(kind).value
     }
 
+    /// How the stage's instructions use sampler resource `smp` (`SampleForms`), over the images that are not empty tables (the uses `single_sampler_uses`
+    /// reads). A stage made without the scan (`sample_forms` empty) takes each use of `sample_uses` as a sample when plain and as another use otherwise.
+    /// Cost: a pass over the stage's sample uses, once per stage build of an S# with a bit that needs it.
+    fn forms_of(&self, smp: usize) -> super::images::minmax::SampleForms {
+        let mut forms = super::images::minmax::SampleForms::default();
+        if self.sample_forms.is_empty() {
+            for &(_, _, plain, dim) in self.sample_uses.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0)) {
+                forms.add(plain.then_some("image_sample"), dim);
+            }
+        } else {
+            for (_, _, f) in self.sample_forms.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0)) {
+                forms.sample |= f.sample;
+                forms.gather |= f.gather;
+                forms.other |= f.other;
+                forms.offset |= f.offset;
+                forms.dims |= f.dims;
+            }
+        }
+        forms
+    }
+
     fn single_sampler_uses(&self, smp: usize, bindless: bool) -> Result<SampleUses, &'static str> {
         let mut any = false;
         let uses = || self.sample_uses.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0));
@@ -3006,19 +3039,20 @@ impl StageIo {
         // A min or max FILTER_MODE (RDNA2 ISA Table 46: "1 = min, 2 = max") needs the device's `samplerFilterMinmax` and, of every image the S# samples, a
         // format with `SAMPLED_IMAGE_FILTER_MINMAX` (`images::minmax::minmax_proof`); SKIP_DEGAMMA ("disabled degamma (sRGBLinear) conversion") needs every
         // image to be a non-sRGB view (`no_srgb_proof`). Cost: a bit test of the S#; for an S# with either bit, one pass over its images, once per stage build.
-        let (minmax, no_srgb_views) = match self.resources.get(smp) {
-            Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::filter_mode(*s) != 0 || crate::gpu::native_pass::rres_sampler::skip_degamma(*s) => {
+        let (minmax, no_srgb_views, unnorm) = match self.resources.get(smp) {
+            Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::filter_mode(*s) != 0 || crate::gpu::native_pass::rres_sampler::skip_degamma(*s)
+                || crate::gpu::native_pass::rres_sampler::force_unnormalized(*s) => {
                 let ts = self.sampled_with(smp);
-                let all_plain = uses().next().is_some() && uses().all(|&(_, _, plain, _)| plain);
+                let forms = self.forms_of(smp);
                 let minmax = match crate::gpu::vk::try_ctx().map(crate::gpu::native_pass::rres_sampler::native_caps) {
-                    Some(caps) => super::images::minmax::minmax_proof(*s, caps, super::images::minmax::MinmaxDevice::of_process(), all_plain, ts.iter().map(|t| t.as_ref())),
+                    Some(caps) => super::images::minmax::minmax_proof(*s, caps, super::images::minmax::MinmaxDevice::of_process(), forms, ts.iter().map(|t| t.as_ref())),
                     None => Default::default(),
                 };
-                (minmax, super::images::minmax::no_srgb_proof(*s, ts.iter().map(|t| t.as_ref())))
+                (minmax, super::images::minmax::no_srgb_proof(*s, ts.iter().map(|t| t.as_ref())), super::images::minmax::unnorm_proof(*s, forms, ts.iter().map(|t| t.as_ref())))
             }
             _ => Default::default(),
         };
-        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod, degamma_view, minmax, no_srgb_views })
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod, degamma_view, minmax, no_srgb_views, unnorm })
     }
 
     /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the sampler object it names (`PairKey`: the

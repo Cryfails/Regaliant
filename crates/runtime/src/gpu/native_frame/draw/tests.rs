@@ -1073,6 +1073,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         addressing: Default::default(),
         batched: false,
         sample_uses: Vec::new(),
+        sample_forms: Vec::new(),
         image_uses: Vec::new(),
         compare_pairs: Vec::new(),
         pairs: Vec::new(),

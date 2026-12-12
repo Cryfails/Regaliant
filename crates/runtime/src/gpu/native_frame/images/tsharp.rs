@@ -1478,7 +1478,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // made under the proof of non-volume views, or under one perf_mod, is not handed to a use without it (the count by name and the
         // secondary bias differ), and the S# bit `force_degamma` makes a sampler only under the proof of the sRGB views (else it is refused).
         // The Vulkan sampler of a force-degamma S# is the one of the same words with the bit clear (`sampler_states`): the view is what differs.
-        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views);
+        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm);
         if let Some(&v) = self.sampler_cache.samplers.get(&key) {
             return Ok(v);
         }

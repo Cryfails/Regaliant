@@ -2516,7 +2516,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.sampler_cache.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views)) {
+        if self.sampler_cache.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm)) {
             return None;
         }
         let c = ctx();

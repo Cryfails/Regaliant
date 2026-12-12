@@ -741,7 +741,8 @@ fn samplers(driver: &mut Driver) {
                 sampler::decode_for_with(words, false, caps, uses, watch)
             });
             assert_eq!(result, sampler::decode_for(words, false, caps, uses));
-            assert_eq!(result.is_ok(), paired || secondary == 0);
+            // (A secondary bias with no known perf_mod is scaled by `DEFAULT_PERF_MOD` now, counted: the pair never refuses.)
+            assert!(result.is_ok());
         }
     }
     for bias in [-8192i32, -513, -512, -1, 0, 1, 512, 513, 8191] {

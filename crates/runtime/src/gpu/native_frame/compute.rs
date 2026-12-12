@@ -4615,6 +4615,9 @@ pub struct Analysed {
     lod_feed_slot: std::sync::OnceLock<super::lodfeed::FeedSlot>,
     /// The (image, sampler) resource pairs of the program's depth-comparing samples (`compare::compare_pairs`), ascending.
     pub compare_pairs: Vec<(usize, usize)>,
+    /// How the program's sampling instructions use each sampler (`compare::sample_forms`), for the proofs of a min or max FILTER_MODE and of
+    /// FORCE_UNNORMALIZED.
+    pub sample_forms: Vec<(usize, usize, super::images::minmax::SampleForms)>,
 }
 
 /// The most jobs of one command (one for each of its resources and loads).
@@ -4817,7 +4820,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
         let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
         let compare_pairs = compare::compare_pairs(&insts, &plan);
-        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs }))
+        let sample_forms = compare::sample_forms(&insts, &plan);
+        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs, sample_forms }))
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
@@ -6183,7 +6187,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 let reads = compare::reads_uses(words);
                 let paired = pairs.iter().any(|p| p.1 == res);
                 let base = if reads {
-                    let uses = compare::sampler_uses(plan, &analysed.mimg, &bound, res, words, empty_table);
+                    let uses = compare::sampler_uses(plan, &analysed.mimg, &analysed.sample_forms, &bound, res, words, empty_table);
                     compare::sampler_row_proof_with(plan, &bound, &srgb_res, res, words, paired, uses, empty_table, compare, trace).map_err(named)?
                 } else {
                     SampleUses::default()

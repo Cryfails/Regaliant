@@ -95,7 +95,7 @@ fn covunk_every_write_form_through_the_reader_keeps_and_names() {
     }
     // A pair table with an entry past the file writes nothing and counts nothing, whatever the row address in it holds.
     let mut rig = fresh();
-    rig.host.put(TABLE, &[0xDB, 7, 0x10_000, 9]);
+    rig.host.put(TABLE, &[0xDB, 7, 0x2000, 9]);
     rig.run(&pkt(op::LOAD_CONTEXT_REG_INDEX, &[lo(TABLE), hi(TABLE), 2]));
     assert_eq!((rig.reader.reg(Space::Ctx, 0xDB), rig.reader.regs.proven_addr(0x2836C)), (0, false));
     assert!(census(&rig).is_empty());

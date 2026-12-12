@@ -1696,13 +1696,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             reasons.push(name::SURFACE_ALIAS);
         }
         let layers = (s.base_layer, s.view_layers);
-        if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.contents.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.contents.ledger.refused.contains(&(t.base, l, y)))) {
-            reasons.push(refusal);
-            if !OBSERVE { return reasons; }
+        // Only the levels a fetch of the program reaches; a level of them nothing ever wrote into the image is the arena's and the act serves it
+        // (`serve_never_held`, fixlive6), so the survey names neither check for it.
+        let (lo, hi) = tsharp::read_levels(&s.t, uses, write);
+        let served = reads && self.serves_never_held(t.base, (lo, hi), layers);
+        if !served {
+            if let Some(refusal) = view_levels_check(e.filled, lo, hi, write, reads, |l| self.contents.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.contents.ledger.refused.contains(&(t.base, l, y)))) {
+                reasons.push(refusal);
+                if !OBSERVE { return reasons; }
+            }
         }
         if reads {
-            let hi = if write { t.base_level } else { t.last_level };
-            if let Some((why, _, _)) = self.unproven_view(t.base, t.base, t.base_level, hi, layers) {
+            let runs = if served { refill::heldlevels::runs_without(lo, hi, |l| self.level_never_held(t.base, e, l)) } else { vec![(lo, hi)] };
+            if let Some((why, _, _)) = runs.into_iter().find_map(|(a, b)| self.unproven_view(t.base, t.base, a, b, layers)) {
                 reasons.push(why);
             }
         }
@@ -1837,7 +1843,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         // A read of a texture a store-only view made names its deferred holes when it reaches what no recorded write covers.
         if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && self.active.surfaces.get(&image).is_some_and(|e| !e.deferred.is_empty()) {
             let t = Tsharp::decode(tsharp);
-            let (lo, hi) = if write { (t.base_level, t.base_level) } else { (t.base_level, t.last_level) };
+            let (lo, hi) = tsharp::read_levels(&t, uses, write);
             self.name_deferred_holes(io, image, s.base, lo, hi, texture_layers(tsharp));
         }
         // Replay inspects the shader's actual reach and preserves its reason roots.
@@ -1846,8 +1852,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             && (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default()))
         {
             let v = Tsharp::decode(tsharp);
-            let hi = if write { v.base_level } else { v.last_level };
-            if let Some((why, _, _)) = self.unproven_view(image, s.base, v.base_level, hi, texture_layers(tsharp)) {
+            let (lo, hi) = tsharp::read_levels(&v, uses, write);
+            if let Some((why, _, _)) = self.unproven_view(image, s.base, lo, hi, texture_layers(tsharp)) {
                 return Err(why);
             }
         }

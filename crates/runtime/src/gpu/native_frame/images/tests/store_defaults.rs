@@ -67,7 +67,8 @@ fn assert_store<D: ImageDiagnostics>(
     assert!(lent.is_empty());
     assert_eq!(stencil_of.capacity(), 0);
     depth_moves.assert_cold();
-    let ledger::Contents { parked, grown, ledger, frame_no, session_written, session_written_ranges } = contents;
+    let ledger::Contents { parked, grown, ledger, frame_no, session_written, session_written_ranges, written_levels } = contents;
+    assert!(written_levels.is_empty());
     assert_eq!((parked.capacity(), *grown, *frame_no), (0, 0, 0));
     assert!(session_written.is_empty());
     assert_eq!(session_written_ranges.len(), 0);

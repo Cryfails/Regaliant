@@ -683,6 +683,16 @@ pub fn view_levels_check(filled: (u32, u32), base: u32, last: u32, write: bool, 
     unfilled().next().map(|_| if unfilled().any(&refused) { hole::READ_BEFORE_WRITE } else { name::TEXTURE_VIEW_UNFILLED })
 }
 
+/// The levels (first, last) of a view of the T# `t` that a read through it can reach, for [`view_levels_check`] and the contents check of the same
+/// view (`fixlive6`): the levels a fetch of the program can reach (`LevelReach::levels`: a sample's sampler LOD range, a `_lz` sample's bias, a gather's
+/// and a plain load's base level, the view's minimum LOD raising both ends), not every level of the view's chain. A storage view that reads is its base
+/// level only (`write`). A reach that is not known or is the whole view keeps `base_level..=last_level`. Vulkan, "Image Level(s) Selection": the level
+/// a sample or fetch reads is `d'` from the LOD clamped by the sampler and the view, so the other levels of the chain are not accessed; the
+/// draw and dispatch checks of a read use the same reach (`draw.rs`, `compute.rs`). Cost: a few integer operations per T# use.
+pub fn read_levels(t: &Tsharp, uses: ImageUses, write: bool) -> (u32, u32) {
+    uses.reach.levels(t.base_level, if write { t.base_level } else { t.last_level }, t.min_lod)
+}
+
 /// [`levels_filled`] where a level outside the uploaded interval also counts when `written` says a command that ran
 /// wrote it this frame (the write ledger's record).
 pub fn levels_filled_or_written(filled: (u32, u32), base: u32, last: u32, written: impl Fn(u32) -> bool) -> bool {
@@ -2354,7 +2364,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Only the creating T#'s view interval was filled: a view of other levels would read the hole pattern as data.
             // A level a command that ran wrote this frame holds data too (the ledger is the one record of that).
             let layers = (s.base_layer, s.view_layers);
-            if let Some(refusal) = view_levels_check(e.filled, s.t.base_level, s.t.last_level, write, reads, |l| self.contents.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| self.contents.ledger.refused.contains(&(t.base, l, y)))) {
+            // Only the levels a fetch of the program reaches (`read_levels`); a level of them that nothing ever wrote into the image is the
+            // arena's, and is served before the command (`serve_never_held`, fixlive6); else the view stays refused as it was.
+            let levels = read_levels(&s.t, uses, write);
+            let check = |me: &Self, e: &Entry| view_levels_check(e.filled, levels.0, levels.1, write, reads, |l| me.contents.ledger.level_recorded(t.base, l, layers), |l| layer_span(layers).any(|y| me.contents.ledger.refused.contains(&(t.base, l, y))));
+            let mut refusal = check(self, e);
+            if refusal == Some(name::TEXTURE_VIEW_UNFILLED) && reads && self.serve_never_held(io, t.base, levels, layers)? {
+                refusal = self.active.surfaces.get(&t.base).and_then(|e| check(self, e));
+            }
+            if let Some(refusal) = refusal {
                 self.unfilled_view_or_taint(t.base, refusal)?;
             }
         } else {

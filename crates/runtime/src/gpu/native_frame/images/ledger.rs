@@ -25,6 +25,9 @@ pub(super) struct Contents<D: ImageDiagnostics> {
     pub(super) session_written: BTreeSet<u64>,
     /// The guest memory of those surfaces: another surface that shares it holds what they wrote.
     pub(super) session_written_ranges: RangeSet,
+    /// The levels (bit per level; 32 or more is all) of each surface base that a command attempted, recorded or had refused in an earlier frame
+    /// of the surface's life: what `refill::heldlevels` calls written. Only added to while a surface holds the base.
+    pub(super) written_levels: HashMap<u64, u32>,
 }
 
 /// [`NativeImages::two_homes`] on the other surfaces' (base, memory range), the ledger's recorded writes and the stamp of each
@@ -1641,6 +1644,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(super) fn begin_write_frame(&mut self, f: &FrameStart) {
+        // The frame's rows are about to expire: the levels they name are written for the life of the surface (`heldlevels.rs`).
+        self.fold_written_levels();
         for (base, e) in self.active.surfaces.iter_mut() {
             // The frame's fills end with it: the stencil aspect no longer holds a fill's byte as a proof.
             e.stencil_fill = None;

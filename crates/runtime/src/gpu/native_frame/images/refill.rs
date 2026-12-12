@@ -63,6 +63,8 @@ pub(super) mod dccflag;
 pub(super) mod metastate;
 #[path = "refill_msaa.rs"]
 mod refill_msaa;
+#[path = "heldlevels.rs"]
+pub(super) mod heldlevels;
 pub(super) use refill_msaa::msaa_window;
 
 #[derive(Default)]

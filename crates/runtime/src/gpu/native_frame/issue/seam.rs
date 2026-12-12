@@ -1514,6 +1514,8 @@ impl LevelReach {
     pub const WHOLE: LevelReach = LevelReach { known: true, whole: true, gather: false, lo: 0, hi: 0 };
     /// A gather reads the view's base level only.
     pub const GATHER: LevelReach = LevelReach { known: true, whole: false, gather: true, lo: 0, hi: 0 };
+    /// A plain load reads the view's base level, and (unlike a gather) the view's minimum LOD raises it as for a sample.
+    pub const BASE: LevelReach = LevelReach { known: true, whole: false, gather: false, lo: 0, hi: 0 };
 
     /// The reach of a fetch through a sampler whose Vulkan object clamps LOD to `min_lod..=max_lod` (1/256, `rres_sampler::lod_interval`)
     /// and whose `mipmapMode` is `linear` (`SamplerMipmapMode::LINEAR`). Nearest takes the lowest level the preferred rounding gives

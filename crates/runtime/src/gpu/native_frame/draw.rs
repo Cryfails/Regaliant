@@ -1855,7 +1855,7 @@ mod state_predicate {
         line_mode(word: u32, lines: bool) -> vk::LineRasterizationModeEXT => { ds::line_mode(word, lines) }
         line_width(word: u32, lines: bool) -> u32 => { ds::line_width(word, lines) }
         shader_control(word: u32) -> () => { ds::shader_control(word) }
-        raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -> () => { ds::raster_registers_ms(regs, lines, points, msaa) }
+        raster_registers_ms(regs: &Regs, lines: bool, points: bool, msaa: bool) -> () => { ds::raster_registers_handled(regs, lines, points, msaa, ds::Handled::PASS_TWO) }
         depth_bounds(dctl: u32, min: u32, max: u32) -> (bool, [u32; 2]) => { ds::depth_bounds(dctl, min, max) }
         depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> (bool, Option<[u32; 3]>, bool, BiasUnit) => { ds::depth_bias(regs, mode, rect, depth) }
         stencil(dctl: u32, sctl: u32, refm: u32, refm_bf: u32, s_test: bool, z_test: bool) -> [StencilWords; 2] => { ds::stencil(dctl, sctl, refm, refm_bf, s_test, z_test) }
@@ -2022,14 +2022,19 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     } else {
         state_predicate::topology::<false>(prim).value
     }?;
-    let console = [0x2843C, 0x28440, 0x28444, 0x28448, 0x2844C, 0x28450].map(|a| ctx(regs, a));
     // PA_CL_VTE_CNTL (0x28818); 0x2840C is the primitive restart index.
-    // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`).
+    // The depth range outside [0, 1] needs a depth attachment that is not fixed-point (`drawstate::viewport`); a fixed-point one takes it with the
+    // depth clamp (`pastate::fixed_point_range`), so the viewport predicate is asked for the range of a float attachment.
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
+    let fixed_point = !range_free;
     let negative_one = ds::clip_negative_one(ctx(regs, 0x28810));
-    let viewport = state_viewport::<SEAL>(ctx(regs, 0x28818), console, range_free, negative_one, 0, shadow.as_deref_mut())?;
+    // The transform enables, the zero and non-finite scales, the half pixel and the vertex window offset (`pastate::geometry`, covpa2v).
+    let geometry = super::pastate::geometry(regs, 0, area, || super::pastate::plain_triangles(regs));
+    let viewport_raw = state_viewport::<SEAL>(geometry.vte, geometry.words, true, negative_one, 0, shadow.as_deref_mut())?;
+    let viewport = super::pastate::shifted(viewport_raw, geometry.shift);
+    let window_offset = super::pastate::window_offset(regs);
     let (rects, vport) = targets::scissor_words(regs);
-    let s = scissor_of(rects, vport, area);
+    let s = super::pastate::window_scissor(rects, vport, area, window_offset);
     let scissor = vk::Rect2D {
         offset: vk::Offset2D { x: s.0, y: s.1 },
         extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
@@ -2057,9 +2062,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.assembly", 0, None))
     {
-        ds::admit_assembly(&mut evaluation, mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
+        ds::admit_assembly(&mut evaluation, mode, 0, ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
     } else {
-        ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
+        ds::assembly(mode, 0, ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
     }?;
     // The clip rectangles, the line stipple and the conservative mode (`pastate`): each its Vulkan state or a named refusal; the clip rectangles' scissor
     // intersection applies to every scissor of the draw (below). Cost: three compares for a draw that uses none of them.
@@ -2084,10 +2089,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.raster_registers", 0, None))
     {
-        ds::admit_raster_registers_ms(&mut evaluation, regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)
+        ds::admit_raster_registers_ms(&mut evaluation, regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1, ds::Handled::PASS_TWO)
     } else {
-        ds::raster_registers_ms(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1)
+        ds::raster_registers_handled(regs, lines, topology == vk::PrimitiveTopology::POINT_LIST || polygon == vk::PolygonMode::POINT, t.raster.samples > 1, ds::Handled::PASS_TWO)
     }?;
+    // The window offset and the guard band, which the call above leaves to `pastate` (covpa2v): the bands below one are a scissor of the viewport's
+    // centre (`pastate::band_scissor`), each other band a named refusal, at the place the table's own check was.
+    let band = super::pastate::guard_band(regs, t.raster.samples > 1)?;
     let dctl = ctx(regs, 0x28800);
     let restart = indexed && ds::restart(ctx(regs, 0x28A94), true);
     // Whether the depth test can fail for the stencil operation that runs on a depth failure: from the one rule of the tests that can
@@ -2122,17 +2130,25 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         bias_on,
         bias,
     };
-    let (depth_clamp, depth_clip, discard) =
+    // The clip word with CLIP_DISABLE as what it does (`pastate::clip_normal`) and the clamp range ordered, NaN bounds replaced by the attachment's own
+    // limits and cut to a fixed-point format's [0, 1] (`pastate::clamp_words`); the sealed predicates see the state left after those rules.
+    let clip_n = super::pastate::clip_normal(ctx(regs, 0x28810), polygon == vk::PolygonMode::FILL);
+    let [zmin, zmax] = super::pastate::clamp_words(ctx(regs, 0x282D0), ctx(regs, 0x282D4), fixed_point);
+    let (mut depth_clamp, depth_clip, discard) =
         if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.clip_volume", 0, None))
         {
-            ds::admit_clip_volume(&mut evaluation, super::pastate::clip_word(ctx(regs, 0x28810), polygon == vk::PolygonMode::FILL), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+            ds::admit_clip_volume(&mut evaluation, clip_n, ctx(regs, 0x2800C), zmin, zmax, [viewport[4], viewport[5]])
         } else {
-            ds::clip_volume(super::pastate::clip_word(ctx(regs, 0x28810), polygon == vk::PolygonMode::FILL), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+            ds::clip_volume(clip_n, ctx(regs, 0x2800C), zmin, zmax, [viewport[4], viewport[5]])
         }?;
-    // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
-    // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
-    let clamp_range = ds::clamp_range(ctx(regs, 0x28810), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]]);
+    // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); a viewport depth range outside
+    // [0, 1] on a fixed-point depth attachment is clamped to the range cut to [0, 1] (`pastate::fixed_point_range`).
+    let mut clamp_range = ds::clamp_range(clip_n, zmin, zmax, [viewport[4], viewport[5]]);
+    if let Some(range) = super::pastate::fixed_point_range(ctx(regs, 0x2800C), zmin, zmax, [viewport[4], viewport[5]], fixed_point)? {
+        depth_clamp = true;
+        clamp_range = Some(range);
+    }
     let fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.clamp_range", 0, None))
     {
@@ -2157,10 +2173,19 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                 extra.push((Viewport(viewport), vk::Rect2D::default()));
                 continue;
             }
-            let v = state_viewport::<SEAL>(ctx(regs, 0x28818), words, range_free, negative_one, n as usize, shadow.as_deref_mut())?;
-            let clip = ctx(regs, 0x28810);
-            let zmin = ctx(regs, 0x282D0 + 8 * n);
-            let zmax = ctx(regs, 0x282D4 + 8 * n);
+            let g = super::pastate::geometry(regs, n, area, || super::pastate::plain_triangles(regs));
+            let v = state_viewport::<SEAL>(g.vte, g.words, true, negative_one, n as usize, shadow.as_deref_mut())?;
+            // A viewport no sample can lie in (`pastate::geometry`): a primitive the vertex stage sends to it draws nothing, an empty scissor.
+            if g.discard.is_some() {
+                extra.push((Viewport(viewport), vk::Rect2D::default()));
+                continue;
+            }
+            // (A viewport depth range outside [0, 1] on a fixed-point attachment needs the clamp viewport 0 already has: `fixed_point_range`.)
+            if fixed_point && super::pastate::depth_outside_unit([v[4], v[5]]) && !depth_clamp && clamp_range.is_none() {
+                return Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
+            }
+            let clip = clip_n;
+            let [zmin, zmax] = super::pastate::clamp_words(ctx(regs, 0x282D0 + 8 * n), ctx(regs, 0x282D4 + 8 * n), fixed_point);
             let fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
                 visit.exact_guard_evaluation("draw.state.viewport_clamp", 0, Some(VIEWPORT_CLASSES[n as usize]))
             }) {
@@ -2172,9 +2197,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                 return Err(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
             }
             let (rects, vport) = targets::scissor_words_at(regs, n);
-            let s = scissor_of(rects, vport, area);
+            let s = super::pastate::window_scissor(rects, vport, area, window_offset);
             extra.push((
-                Viewport(v),
+                Viewport(super::pastate::shifted(v, g.shift)),
                 vk::Rect2D { offset: vk::Offset2D { x: s.0, y: s.1 }, extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 } },
             ));
         }
@@ -2219,7 +2244,10 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     };
     // PS_INVOKE_DISABLE (DB_RENDER_CONTROL bit 13) with no depth or stencil plane bound: the pixel stage is never invoked, so nothing is
     // written: `rasterizerDiscardEnable` (`targetstate`; `targets::decode` refused the word with a plane bound). Census `ps_invoke_disabled`.
-    let discard = discard || super::targetstate::ps_invoke_disabled(regs);
+    // A viewport 0 that no sample can lie in (`pastate::geometry`: a non-finite or zero scale): nothing is rasterized; a draw whose vertex stage picks the
+    // viewport (`vs_out_viewports`) still draws through the others, so its viewport 0 gets an empty scissor instead (below).
+    let by_index = ds::vs_out_viewports(ctx(regs, 0x2881C));
+    let discard = discard || super::targetstate::ps_invoke_disabled(regs) || (geometry.discard.is_some() && !by_index);
     let emission = RasterEmission {
         discard,
         polygon,
@@ -2240,6 +2268,21 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         state.scissor = super::pastate::clip_scissor(state.scissor, pa.scissor);
         for (_, rect) in &mut state.extra {
             *rect = super::pastate::clip_scissor(*rect, pa.scissor);
+        }
+    }
+    if geometry.discard.is_some() && by_index {
+        state.scissor.extent = vk::Extent2D { width: 0, height: 0 };
+    }
+    // The guard band below the viewport (`pastate::guard_band`) as a scissor of the band, for every viewport.
+    if band != super::pastate::Band::default() {
+        let at = |rect: vk::Rect2D, v: &Viewport| {
+            let (x0, y0, x1, y1) = super::pastate::band_scissor(
+                (rect.offset.x, rect.offset.y, rect.offset.x + rect.extent.width as i32, rect.offset.y + rect.extent.height as i32), v.0, band);
+            vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } }
+        };
+        state.scissor = at(state.scissor, &state.viewport);
+        for (v, rect) in &mut state.extra {
+            *rect = at(*rect, v);
         }
     }
     state.clip_negative_one = negative_one;
@@ -7519,7 +7562,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     C::record(&self.census, |out| out.targets.add(super::targetstate::rows_of(regs, &tgt, sel)));
                 }
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
-                if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
+                if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(super::pastate::clip_normal(targets::ctx(regs, 0x28810), true)) {
                     notes.push(super::drawstate::refusal::CLIP_PLANES_DIFFER);
                 }
                 // The scissor reaches outside the viewport: the console's guard band may keep geometry Vulkan's clip volume removes there.
@@ -7528,6 +7571,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 if tgt.area().is_some_and(|a| (0..viewports).any(|n| super::drawstate::scissor_beyond_viewport_n(regs, a, n))) {
                     notes.push(super::drawstate::refusal::SCISSOR_BEYOND_VIEWPORT);
                 }
+                // The second pass of the rasterizer state (`pastate`, covpa2v): a viewport nothing can lie in, and the clip bits that only need a census line.
+                if let Some(name) = tgt.area().and_then(|a| super::pastate::geometry(regs, 0, a, || super::pastate::plain_triangles(regs)).discard) {
+                    notes.push(name);
+                }
+                super::pastate::clip_notes(targets::ctx(regs, 0x28810), targets::ctx(regs, super::pastate::SPI_PS_INPUT_ENA), targets::ctx(regs, 0x2881C), &mut notes);
                 // A viewport slot never programmed, which a primitive's index can still name: the draw gives it an empty scissor (`state_of_faces`).
                 if (1..viewports).any(|n| super::drawstate::viewport_unprogrammed(super::drawstate::viewport_words(regs, n))) {
                     notes.push(super::drawstate::refusal::VS_OUT_VIEWPORT_SLOT);
@@ -8240,7 +8288,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
                 // Bits 0..1 the clip planes, bits 16..31 the point size (`Spec::clip_planes`); a split draw's faces have one size between them.
                 let point = std::iter::once(&state).chain(back.as_ref()).map(|s| s.point_size).find(|&p| p != POINT_SIZE_ONE).unwrap_or(POINT_SIZE_ONE);
-                data[at] = super::drawstate::clip_plane_bits(targets::ctx(regs, 0x28810)) | u32::from(point) << 16;
+                data[at] = super::drawstate::clip_plane_bits(super::pastate::clip_normal(targets::ctx(regs, 0x28810), true)) | u32::from(point) << 16;
             }
             // The presence word of a pixel stage (`StagePair::presence`): in the same place, after the same blocks.
             if let Some(at) = io.presence_at {

@@ -2599,7 +2599,7 @@ pub(super) fn observe_draw_state(
     }
     let rule = state_rule("draw.state.assembly");
     let assembly = state_predicate::assembly::<true>(
-        mode, ctx(regs, 0x28200), ctx(regs, 0x2881c), ctx(regs, 0x28b94), super::super::pastate::unmodeled_rule(ctx(regs, 0x2820c)), lines.unwrap_or(false),
+        mode, 0, ctx(regs, 0x2881c), ctx(regs, 0x28b94), super::super::pastate::unmodeled_rule(ctx(regs, 0x2820c)), lines.unwrap_or(false),
     );
     if let Some(visit) = &mut shadow {
         if assembly.value.is_err() || lines.is_some() {
@@ -2609,7 +2609,7 @@ pub(super) fn observe_draw_state(
         }
     }
     // The refusal report also retains independent reasons beyond the first.
-    let _ = ds::assembly_checks(mode, ctx(regs, 0x28200), ctx(regs, 0x2881c), ctx(regs, 0x28b94), super::super::pastate::unmodeled_rule(ctx(regs, 0x2820c)), lines.unwrap_or(false), |name| {
+    let _ = ds::assembly_checks(mode, 0, ctx(regs, 0x2881c), ctx(regs, 0x28b94), super::super::pastate::unmodeled_rule(ctx(regs, 0x2820c)), lines.unwrap_or(false), |name| {
         evidence.failure(name);
         Ok(())
     });
@@ -2631,7 +2631,11 @@ pub(super) fn observe_draw_state(
         evidence.unevaluated("line_width_and_mode:topology_or_polygon_mode");
     }
     record!("draw.state.shader_control", 0, state_predicate::shader_control::<true>(ctx(regs, 0x2880c)));
-    ds::observe_raster(regs, lines, points, t.raster.samples > 1, evidence);
+    ds::observe_raster(regs, lines, points, t.raster.samples > 1, ds::Handled::PASS_TWO, evidence);
+    // The guard band is `pastate`'s (covpa2v): its named refusals, where the table's own check was.
+    if let Err(name) = super::super::pastate::guard_band(regs, t.raster.samples > 1) {
+        evidence.failure(name);
+    }
     if let Some(visit) = &mut shadow {
         match lines.zip(points) {
             Some((lines, points)) => {
@@ -2649,18 +2653,29 @@ pub(super) fn observe_draw_state(
     record!("draw.state.sample_mask", 0, state_predicate::sample_mask::<true>(ctx(regs, 0x28c38), ctx(regs, 0x28c3c)));
     record!("draw.state.alpha_to_coverage", 0, state_predicate::alpha_to_coverage::<true>(ctx(regs, 0x28b70)));
 
-    let clip = ctx(regs, 0x28810);
+    use super::super::pastate as pa;
+    // The state the sealed predicates see after the second pass's rules (`pastate`, covpa2v), as the draw path hands it (`state_of_faces_inner`).
+    let area = t.area().unwrap_or((0, 0));
     let range_free = t.depth.is_none_or(|d| matches!(d.format, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT));
-    let view = |n| state_predicate::viewport::<true>(ctx(regs, 0x28818), ds::viewport_words(regs, n), range_free, ds::clip_negative_one(clip));
-    let (low, high) = (ctx(regs, 0x282d0), ctx(regs, 0x282d4));
+    let fixed_point = !range_free;
+    let clip = pa::clip_normal(ctx(regs, 0x28810), polygon.is_none_or(|p| p == vk::PolygonMode::FILL));
+    let view = |n| {
+        let g = pa::geometry(regs, n, area, || pa::plain_triangles(regs));
+        state_predicate::viewport::<true>(g.vte, g.words, true, ds::clip_negative_one(ctx(regs, 0x28810)))
+    };
+    let [low, high] = pa::clamp_words(ctx(regs, 0x282d0), ctx(regs, 0x282d4), fixed_point);
     let viewport = production(shadow.as_deref_mut(), state_rule("draw.state.viewport"), 0, None, view(0));
     let clamp = match viewport {
         Ok(v) => {
             let depth = [v[4], v[5]];
-            record!("draw.state.clip_volume", 0, state_predicate::clip_volume::<true>(
-                // (An unproved polygon mode claims no boundary edge flag failure: `pastate::clip_word`.)
-                super::super::pastate::clip_word(clip, polygon.is_none_or(|p| p == vk::PolygonMode::FILL)), ctx(regs, 0x2800c), low, high, depth));
-            let clamp = ds::clamp_range(clip, low, high, depth);
+            // (An unproved polygon mode claims no boundary edge flag failure: `pastate::clip_word`.)
+            record!("draw.state.clip_volume", 0, state_predicate::clip_volume::<true>(clip, ctx(regs, 0x2800c), low, high, depth));
+            let mut clamp = ds::clamp_range(clip, low, high, depth);
+            match pa::fixed_point_range(ctx(regs, 0x2800c), low, high, depth, fixed_point) {
+                Ok(Some(range)) => clamp = Some(range),
+                Ok(None) => {}
+                Err(name) => evidence.failure(name),
+            }
             let fits = production(shadow.as_deref_mut(), state_rule("draw.state.clamp_range"), 0, None,
                 clamp_range_fits_check::<true>(range_free, clamp));
             if !fits {
@@ -2694,9 +2709,12 @@ pub(super) fn observe_draw_state(
             }
             match (viewport, clamp) {
                 (Ok(v), Some(clamp)) => {
+                    let [zmin, zmax] = pa::clamp_words(ctx(regs, 0x282d0 + 8 * n), ctx(regs, 0x282d4 + 8 * n), fixed_point);
                     let matches = production(shadow.as_deref_mut(), rule, n as u8, None,
-                        state_predicate::viewport_clamp::<true>(clip, ctx(regs, 0x282d0 + 8 * n), ctx(regs, 0x282d4 + 8 * n), [v[4], v[5]], clamp));
-                    if !matches {
+                        state_predicate::viewport_clamp::<true>(clip, zmin, zmax, [v[4], v[5]], clamp));
+                    // (A viewport depth range outside [0, 1] on a fixed-point attachment needs the clamp viewport 0 has: `state_of_faces_inner`.)
+                    let needs = fixed_point && pa::depth_outside_unit([v[4], v[5]]) && clip & (3 << 26) == 0 && clamp.is_none();
+                    if !matches || needs {
                         evidence.failure(ds::refusal::VS_OUT_VIEWPORT_CLAMP);
                         evidence.detail(ds::refusal::VS_OUT_VIEWPORT_CLAMP, format!("viewport:{n}"));
                     }

@@ -297,3 +297,274 @@ pub fn decide(regs: &Regs, topology: vk::PrimitiveTopology, polygon: vk::Polygon
     let conservative = conservative(regs)?;
     Ok(PaDecision { emit: PaEmit { discard: clip.discard, stipple, conservative }, scissor: clip.scissor })
 }
+
+// ---------------------------------------------------------------------------------------------
+// The second pass (`covpa2v`): window offset, the transform enables, the pixel centre, degenerate scales, the depth clamp range, the guard
+// band and the clip bits that need a note. Every function is pure and a handful of bit and f32 operations; the sealed predicates of
+// `drawstate` (`admit_viewport`, `admit_clip_volume`, `admit_assembly`, `admit_raster_registers_ms`) keep every branch and are handed the
+// state left after these rules took their part, so the draw path and the survey (`draw/survey.rs`) both ask these functions.
+// ---------------------------------------------------------------------------------------------
+
+/// Census names of this pass (a drawn draw whose state has a result the Vulkan state does not carry exactly, or a state that does nothing).
+pub mod note {
+    /// A viewport transform word of x or y that is not a finite number: no window coordinate of x or y is a number, so no sample is covered. Best
+    /// evidence (no source gives the rasterizer's result for a non-finite window position): the draw rasterizes nothing (`rasterizerDiscardEnable`).
+    pub const VIEWPORT_NOT_FINITE: &str = "viewport_xy_not_finite_draws_nothing";
+    /// An x or y viewport scale of zero with triangles in the fill polygon mode and no conservative overestimate: every vertex of a primitive has the same
+    /// window x (or y), so every triangle has zero area and covers no sample: the draw rasterizes nothing.
+    pub const VIEWPORT_SCALE_ZERO: &str = "viewport_scale_zero_draws_nothing";
+    /// PA_CL_CLIP_CNTL.DIS_CLIP_ERR_DETECT (bit 20) set: an error detection of the clipper, no effect on the picture (the brief's inert class).
+    pub const CLIP_ERROR_DETECT: &str = "clip_error_detect_disabled";
+    /// PA_CL_CLIP_CNTL.CLIP_DISABLE (bit 16) set: the clipper is off. The depth clip is off (`depthClipEnable`), the depth clamped, the x and y planes are
+    /// the viewport's. A vertex with w <= 0 has no defined picture: named, not proved.
+    pub const CLIP_DISABLED_W: &str = "clip_disabled_w_unchecked";
+    /// PA_CL_CLIP_CNTL.VTE_VPORT_PROVOKE_DISABLE (bit 25) set on a vertex stage that writes the viewport index: drawn with Vulkan's rule, the provoking
+    /// vertex's index for the primitive (exact when the vertices of a primitive agree; by the field's name).
+    pub const VTE_VIEWPORT_PER_VERTEX: &str = "vte_viewport_per_vertex";
+    /// PA_CL_CLIP_CNTL.DX_LINEAR_ATTR_CLIP_ENA clear with a linear (noperspective) pixel input: Vulkan's clipping adjusts the parameter of a noperspective
+    /// output to vary linearly in framebuffer space (the same as the bit set); a vertex the clipper makes takes that value: identical on every primitive no
+    /// plane clips.
+    pub const LINEAR_ATTR_CLIP_SPACE: &str = "linear_attr_clip_space_t";
+    /// A guard band factor that is not a number.
+    pub const GUARD_BAND_NAN: &str = "guard_band_not_a_number";
+    /// A discard band (PA_CL_GB_*_DISC_ADJ) inside the clip band or the viewport: whole primitives are discarded by a window rectangle, which Vulkan has no state for.
+    pub const GUARD_BAND_DISCARD: &str = "guard_band_discard_inside_clip";
+    /// A clip band below the viewport on a multisampled draw: a scissor is per pixel, the band per sample.
+    pub const GUARD_BAND_MULTISAMPLE: &str = "guard_band_below_one_multisample";
+    /// A viewport depth range outside [0, 1] on a fixed-point depth attachment with DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP: no clamp keeps the depth
+    /// in the format's range, and no driver shows the unclamped conversion.
+    pub const DEPTH_UNCLAMPED_FIXED: &str = "viewport_depth_unclamped_fixed_point";
+}
+
+const VTE_CNTL: u32 = 0x28818;
+const MODE_CNTL: u32 = 0x28814;
+const PIX_CENTER: u32 = 0x28BE4;
+
+/// The window offset, PA_SC_WINDOW_OFFSET (X in bits 0..15, Y in bits 16..31; two 16-bit fields in `gfx103.json`, taken as signed: a window may lie left of
+/// or above the screen origin, best evidence (G391) as no enumeration is given). The offset from window to screen coordinates.
+pub fn window_offset(regs: &Regs) -> (i32, i32) {
+    let word = ctx(regs, WINDOW_OFFSET);
+    (i32::from(word as u16 as i16), i32::from((word >> 16) as u16 as i16))
+}
+
+/// The vertex positions' share of the window offset (PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE, bit 16): the offset itself, else none.
+pub fn vertex_offset(regs: &Regs) -> (i32, i32) {
+    if ctx(regs, MODE_CNTL) & (1 << 16) != 0 { window_offset(regs) } else { (0, 0) }
+}
+
+/// `part::scissor_of` with the window offset: the window scissor, the generic scissor and the viewport scissor whose TL word has WINDOW_OFFSET_DISABLE
+/// (bit 31) clear are moved by the offset before the intersection (the register database, `gfx103.json` PA_SC_WINDOW_SCISSOR_TL; RADV writes the bit set
+/// on every viewport scissor, `radv_emit_viewport`, the reading that the bit is the rectangle's opt-out); the screen scissor (screen coordinates) never.
+/// The result is clipped to the render area (no pixel exists outside it). With a zero offset it is `scissor_of`, word for word. Cost: `scissor_of`'s.
+pub fn window_scissor(rects: [(u32, u32); 4], vport: bool, area: (u32, u32), offset: (i32, i32)) -> (i32, i32, i32, i32) {
+    let mut s = (0i32, 0i32, area.0 as i32, area.1 as i32);
+    let bits = [0xFFFF, 0x7FFF, 0x7FFF, 0x7FFF];
+    for (i, &(a, b)) in rects.iter().enumerate() {
+        if i == 3 && !vport {
+            continue;
+        }
+        let bits = bits[i];
+        let (dx, dy) = if i > 0 && a >> 31 == 0 { offset } else { (0, 0) };
+        let (x0, y0) = ((a & bits) as i32 + dx, ((a >> 16) & bits) as i32 + dy);
+        let (x1, y1) = ((b & bits) as i32 + dx, ((b >> 16) & bits) as i32 + dy);
+        if x1 > x0 && y1 > y0 {
+            s = (s.0.max(x0), s.1.max(y0), s.2.min(x1), s.3.min(y1));
+        }
+    }
+    s
+}
+
+/// The viewport transform words and enable bits as one Vulkan viewport: per axis the console computes window = n * S + O with S the scale when its
+/// enable (PA_CL_VTE_CNTL VPORT_*_SCALE_ENA, bits 0, 2, 4) is set and 1 else, and O the offset when its enable (bits 1, 3, 5) is set and 0 else
+/// (`gfx103.json` field names; radeonsi clears the six only for window-space positions, `si_state_shaders.cpp`). That is another transform of the same
+/// kind, so the disabled words are replaced (1 and 0) and all six enables are reported set: exact, CPU only. The vertex formats (VTX_XY_FMT bit 8 and
+/// VTX_Z_FMT bit 9: positions that are window coordinates already) are not this rule's: the word is returned as it is, so `viewport` refuses it as before.
+/// The words are in register order XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET. Cost: six bit tests.
+pub fn vte_words(vte: u32, mut words: [u32; 6]) -> (u32, [u32; 6]) {
+    if vte & 0x300 != 0 || vte & 0x3F == 0x3F {
+        return (vte, words);
+    }
+    for (k, w) in words.iter_mut().enumerate() {
+        if vte & (1 << k) == 0 {
+            *w = (if k % 2 == 0 { 1.0f32 } else { 0.0 }).to_bits();
+        }
+    }
+    (vte | 0x3F, words)
+}
+
+/// Whether the draw is triangles in the fill polygon mode with no conservative overestimate: the only draws whose primitives have no area when a window
+/// coordinate is the same at every vertex. From the registers (the primitive type 4, 5, 6 of VGT_PRIMITIVE_TYPE, PA_SU_SC_MODE_CNTL's polygon mode, the
+/// conservative word).
+pub fn plain_triangles(regs: &Regs) -> bool {
+    let prim = regs.get(super::regs::Space::Uc, 0x242) & 0x3F;
+    matches!(prim, 4..=6)
+        && super::drawstate::polygon_mode(ctx(regs, MODE_CNTL), false) == Ok(vk::PolygonMode::FILL)
+        && matches!(conservative(regs), Ok(Conservative::Off))
+}
+
+/// What a viewport's transform words become for the sealed `viewport` predicate, and what is added to the Vulkan viewport afterwards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Geometry {
+    /// The transform enables and words to hand `drawstate::admit_viewport`.
+    pub vte: u32,
+    pub words: [u32; 6],
+    /// The census name of a draw that rasterizes nothing (`rasterizerDiscardEnable`), with the viewport made the render area.
+    pub discard: Option<&'static str>,
+    /// Added to the Vulkan viewport's x and y: the half pixel of PA_SU_VTX_CNTL.PIX_CENTER clear (D3D's centres at integers: the geometry moves half a
+    /// pixel for Vulkan's centres at +0.5; Gallium `p_state.h` `half_pixel_center`, radeonsi `S_028BE4_PIX_CENTER(half_pixel_center)`) and the vertex
+    /// window offset.
+    pub shift: (f32, f32),
+}
+
+/// `Geometry` of viewport `n` of a draw on a render `area`. `plain` asks `plain_triangles` (only a zero scale reads it). A non-finite x or y scale or offset, or a zero x or y scale of a
+/// plain triangle draw, leaves the draw nothing to rasterize (`note::VIEWPORT_NOT_FINITE`, `note::VIEWPORT_SCALE_ZERO`): the viewport becomes the render
+/// area so every other rule sees an ordinary viewport. Any other zero scale (lines, points, other polygon modes, conservative) stays `viewport`'s refusal.
+/// Cost: the six words, three loads and about thirty operations; no allocation.
+pub fn geometry(regs: &Regs, n: u32, area: (u32, u32), plain: impl FnOnce() -> bool) -> Geometry {
+    let (vte, mut words) = vte_words(ctx(regs, VTE_CNTL), super::drawstate::viewport_words(regs, n));
+    let [xs, xo, ys, yo, ..] = words.map(f32::from_bits);
+    let mut discard = None;
+    if !(xs.is_finite() && xo.is_finite() && ys.is_finite() && yo.is_finite()) && vte & 0x3F == 0x3F {
+        discard = Some(note::VIEWPORT_NOT_FINITE);
+    } else if (xs == 0.0 || ys == 0.0) && vte & 0x3F == 0x3F && plain() {
+        discard = Some(note::VIEWPORT_SCALE_ZERO);
+    }
+    if discard.is_some() {
+        let (w, h) = (area.0 as f32 / 2.0, area.1 as f32 / 2.0);
+        words[..4].copy_from_slice(&[w, w, h, h].map(f32::to_bits));
+    }
+    let half = if ctx(regs, PIX_CENTER) & 1 == 0 { 0.5 } else { 0.0 };
+    let (ox, oy) = vertex_offset(regs);
+    Geometry { vte, words, discard, shift: (half + ox as f32, half + oy as f32) }
+}
+
+/// The Vulkan viewport (x, y, width, height, min depth, max depth as f32 bits) with `shift` added to x and y; the words as they are for no shift.
+pub fn shifted(v: [u32; 6], shift: (f32, f32)) -> [u32; 6] {
+    if shift == (0.0, 0.0) {
+        return v;
+    }
+    let mut v = v;
+    v[0] = (f32::from_bits(v[0]) + shift.0).to_bits();
+    v[1] = (f32::from_bits(v[1]) + shift.1).to_bits();
+    v
+}
+
+/// PA_CL_CLIP_CNTL as the sealed `clip_volume` and `viewport_clamp` predicates read it: the boundary edge flag of a fill draw cleared (`clip_word`), and
+/// CLIP_DISABLE (bit 16) turned into what it does in Vulkan: the clipper off is no depth clip and a depth clamp (both Z clip disables set, bits 26 and 27),
+/// user planes and the programmable near plane doing nothing (UCP_ENA, bits 0..5, cleared). X and Y: Vulkan's clip removes only what lies outside the
+/// viewport rectangle (`scissor_wider_than_viewport` names the rest), `note::CLIP_DISABLED_W` the vertices with w <= 0. Source: radeonsi sets CLIP_DISABLE
+/// with window-space positions only, whose Gallium meaning is no clipping (`si_emit_clip_regs`, `S_028810_CLIP_DISABLE(window_space)`). Cost: two bit tests.
+pub fn clip_normal(clip: u32, fill: bool) -> u32 {
+    let clip = clip_word(clip, fill);
+    if clip & (1 << 16) == 0 { clip } else { (clip & !(1 << 16 | 0x3F)) | 3 << 26 }
+}
+
+/// The depth clamp range words (PA_SC_VPORT_ZMIN_n, ZMAX_n, f32 bits) as the clamp is: the hardware clamps depth to [min, max] (RADV writes `MIN2` then `MAX2`
+/// of the range, `radv_get_viewport_zmin_zmax`), so a reversed pair is taken ordered (best evidence, named); a NaN bound clamps nothing on its side
+/// (IEEE 754-2008 `minNum`/`maxNum`, the rule the RDNA2 ISA names for float min and max), replaced by the attachment's own limit (0 or 1 for a fixed-point
+/// attachment, -MAX or MAX for a float one); on a fixed-point attachment the range is cut to [0, 1] (the stored value cannot leave it). Cost: a few compares.
+pub fn clamp_words(zmin: u32, zmax: u32, fixed_point: bool) -> [u32; 2] {
+    let (lo_limit, hi_limit) = if fixed_point { (0.0, 1.0) } else { (-f32::MAX, f32::MAX) };
+    let (a, b) = (f32::from_bits(zmin), f32::from_bits(zmax));
+    let a = if a.is_nan() { lo_limit } else { a };
+    let b = if b.is_nan() { hi_limit } else { b };
+    let (mut lo, mut hi) = (a.min(b), a.max(b));
+    if fixed_point {
+        (lo, hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
+    }
+    [lo.to_bits(), hi.to_bits()]
+}
+
+/// Whether a Vulkan viewport's depth range (min, max as f32 bits) lies outside [0, 1] (Vulkan needs VK_EXT_depth_range_unrestricted for it).
+pub fn depth_outside_unit(depth: [u32; 2]) -> bool {
+    depth.iter().any(|&b| !(0.0..=1.0).contains(&f32::from_bits(b)))
+}
+
+/// A viewport depth range outside [0, 1] on a fixed-point depth attachment (`fixed_point`): the console clamps depth to the clamp range (ZMIN..ZMAX, cut
+/// to the format's [0, 1]) then stores it in the format, so the PC form is Vulkan's depth clamp to that range with the depth clip the clip bits give
+/// (VK_EXT_depth_range_unrestricted for the viewport, VK_EXT_depth_clamp_control for the range, VK_EXT_depth_clip_enable for the clip with a clamp; each a
+/// device offer that `State::validate` names). Returns the clamp range (cut to [0, 1], f32 bits) the draw takes; refused as `note::DEPTH_UNCLAMPED_FIXED`
+/// with DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP (bit 16): no source shows the unclamped conversion. `None` when the rule does not apply.
+pub fn fixed_point_range(render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2], fixed_point: bool) -> Result<Option<[u32; 2]>, &'static str> {
+    if !fixed_point || !depth_outside_unit(depth) {
+        return Ok(None);
+    }
+    if render_override & (1 << 16) != 0 {
+        return Err(note::DEPTH_UNCLAMPED_FIXED);
+    }
+    Ok(Some(clamp_words(zmin, zmax, true)))
+}
+
+/// The clip bands of a draw (PA_CL_GB_{VERT,HORZ}_CLIP_ADJ factors below 1), x then y: `None` for a factor of at least 1 (the viewport's whole extent: no
+/// geometry the viewport shows is cut). `Some(g)`: the clipper's planes are x = +-g w (and y), a window rectangle around the viewport's centre with half
+/// size g |scale|; clipping a primitive to an axis-aligned window rectangle keeps the pixels a scissor of that rectangle keeps (`band_scissor`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Band {
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+}
+
+/// PA_CL_GB_VERT_CLIP_ADJ (0x28BE8), VERT_DISC_ADJ (0x28BEC), HORZ_CLIP_ADJ (0x28BF0), HORZ_DISC_ADJ (0x28BF4), f32.
+const GB_VERT_CLIP: u32 = 0x28BE8;
+
+/// The guard band of a draw (`multisample`: more than one sample). A clip factor of at least 1 (infinity included) is no band; one below 1 is a `Band` (a
+/// negative one is refused as `drawstate::refusal::GUARD_BAND`: no window rectangle has a negative size); a discard factor below the smaller of its clip
+/// factor and 1 discards whole primitives by a window rectangle (`note::GUARD_BAND_DISCARD`); a factor that is not a number is `note::GUARD_BAND_NAN`; a
+/// band below 1 on a multisampled draw is `note::GUARD_BAND_MULTISAMPLE`. Cost: four loads and eight compares.
+pub fn guard_band(regs: &Regs, multisample: bool) -> Result<Band, &'static str> {
+    let [vc, vd, hc, hd] = [0u32, 4, 8, 12].map(|d| f32::from_bits(ctx(regs, GB_VERT_CLIP + d)));
+    if [vc, vd, hc, hd].iter().any(|v| v.is_nan()) {
+        return Err(note::GUARD_BAND_NAN);
+    }
+    if [vc, vd, hc, hd].iter().any(|&v| v < 0.0) {
+        return Err(super::drawstate::refusal::GUARD_BAND);
+    }
+    if vd < vc.min(1.0) || hd < hc.min(1.0) {
+        return Err(note::GUARD_BAND_DISCARD);
+    }
+    let below = |g: f32| (g < 1.0).then_some(g);
+    let band = Band { x: below(hc), y: below(vc) };
+    if multisample && (band.x.is_some() || band.y.is_some()) {
+        return Err(note::GUARD_BAND_MULTISAMPLE);
+    }
+    Ok(band)
+}
+
+/// The scissor `(x0, y0, x1, y1)` intersected with the band rectangle of the Vulkan viewport `viewport` (x, y, width, height as f32 bits): the centre of the
+/// viewport plus or minus g times half its size, in whole pixels by the pixel centres inside it: a centre exactly on the near edge is covered and one on the
+/// far edge is not (the top-left rule of Vulkan's rasterization, for the edge the clipper makes; best evidence, named), so `ceil(edge - 0.5)` for both edges.
+/// No band: the scissor as it is.
+pub fn band_scissor(scissor: (i32, i32, i32, i32), viewport: [u32; 6], band: Band) -> (i32, i32, i32, i32) {
+    let [x, y, w, h] = [viewport[0], viewport[1], viewport[2], viewport[3]].map(f32::from_bits);
+    let edges = |origin: f32, size: f32, g: f32| {
+        let (c, half) = (origin + size / 2.0, g * size.abs() / 2.0);
+        (((c - half) - 0.5).ceil() as i32, ((c + half) - 0.5).ceil() as i32)
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = scissor;
+    if let Some(g) = band.x {
+        let (lo, hi) = edges(x, w, g);
+        (x0, x1) = (x0.max(lo), x1.min(hi));
+    }
+    if let Some(g) = band.y {
+        let (lo, hi) = edges(y, h, g);
+        (y0, y1) = (y0.max(lo), y1.min(hi));
+    }
+    (x0, y0, x1, y1)
+}
+
+/// The census names of the clip and rasterizer bits this pass reads for a draw (`clip` PA_CL_CLIP_CNTL, `spi_input` SPI_PS_INPUT_ENA, `vs_out`
+/// PA_CL_VS_OUT_CNTL): pushed for a drawn draw. Cost: five bit tests.
+pub fn clip_notes(clip: u32, spi_input: u32, vs_out: u32, notes: &mut Vec<&'static str>) {
+    if clip & (1 << 20) != 0 {
+        notes.push(note::CLIP_ERROR_DETECT);
+    }
+    if clip & (1 << 16) != 0 {
+        notes.push(note::CLIP_DISABLED_W);
+    }
+    if clip & (1 << 25) != 0 && super::drawstate::vs_out_viewports(vs_out) {
+        notes.push(note::VTE_VIEWPORT_PER_VERTEX);
+    }
+    if clip & (1 << 24) == 0 && linear_inputs(spi_input) {
+        notes.push(note::LINEAR_ATTR_CLIP_SPACE);
+    }
+}

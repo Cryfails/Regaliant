@@ -152,6 +152,12 @@ pub(crate) fn vertex_user(regs: &Regs) -> &[u32] {
     stage_user(regs, GS_USER_DATA, user_count(sh(regs, GS_RSRC2)))
 }
 
+/// The 32 user-data words the pixel stage's registers hold (`psfillproof::PsExports::words` reads only those the program's proof names, below its
+/// `user_sgprs`).
+pub(crate) fn pixel_user(regs: &Regs) -> &[u32] {
+    stage_user(regs, PS_USER_DATA, 32)
+}
+
 fn stage_user(regs: &Regs, base: u32, count: u16) -> &[u32] {
     &regs.sh[base as usize..base as usize + usize::from(count)]
 }

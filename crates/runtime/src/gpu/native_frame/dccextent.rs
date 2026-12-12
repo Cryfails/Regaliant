@@ -91,6 +91,64 @@ pub fn dcc_extent(width: u32, height: u32, slices: u32, bytes: u32, sw_mode: u32
     Ok(slice * u64::from(slices))
 }
 
+/// `ADDR_RSRC_TEX_2D` (addrtypes.h; CB_COLORn_ATTRIB3.RESOURCE_TYPE 1) and `ADDR_RSRC_TEX_3D` (2).
+const RSRC_2D: u32 = 1;
+const RSRC_3D: u32 = 2;
+/// `ADDR_SW_64KB_R_X_VAR`'s sibling: `ADDR_SW_VAR_R_X` (addrtypes.h).
+pub const SW_VAR_R_X: u32 = 31;
+
+/// What of a colour target's DCC the registers leave unproven (ALIAS-08c): the field the extent needs and the T#/CB registers do not carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DccField {
+    /// `SW_VAR_R_X`: the block's size is `m_blockVarSizeLog2`, a chip value no register carries.
+    VarRX,
+    /// A swizzle mode that is not a render-target-optimized X mode: addrlib asserts `IsRtOptSwizzle` for DCC.
+    OtherMode,
+    /// CB_COLORn_ATTRIB3.RESOURCE_TYPE 3D: a thick resource has its own block rule.
+    Volume,
+    /// CB_COLORn_ATTRIB3.RESOURCE_TYPE other than 2D or 3D (a 1D target).
+    ResourceType,
+    /// CB_COLORn_ATTRIB3.META_LINEAR: a linear metadata layout.
+    MetaLinear,
+    /// An element size addrlib has no DCC for, or an empty extent.
+    Shape,
+}
+
+impl DccField {
+    pub const COUNT: usize = 6;
+    pub const ALL: [DccField; Self::COUNT] = [Self::VarRX, Self::OtherMode, Self::Volume, Self::ResourceType, Self::MetaLinear, Self::Shape];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::VarRX => "sw_var_r_x",
+            Self::OtherMode => "sw_mode_not_rt_opt",
+            Self::Volume => "resource_3d",
+            Self::ResourceType => "resource_type",
+            Self::MetaLinear => "meta_linear",
+            Self::Shape => "shape",
+        }
+    }
+}
+
+/// The DCC bytes of a colour target (`HwlComputeDccInfo`, one level) from the registers' fields: [`dcc_extent`] when the resource is 2D and
+/// the metadata is not linear, else the field that keeps it unproven.
+#[allow(clippy::too_many_arguments)]
+pub fn target_dcc_extent(width: u32, height: u32, slices: u32, bytes: u32, sw_mode: u32, pipe_aligned: bool, resource_type: u32, meta_linear: bool) -> Result<u64, DccField> {
+    if meta_linear {
+        return Err(DccField::MetaLinear);
+    }
+    match resource_type {
+        RSRC_2D => {}
+        RSRC_3D => return Err(DccField::Volume),
+        _ => return Err(DccField::ResourceType),
+    }
+    match sw_mode {
+        SW_VAR_R_X => return Err(DccField::VarRX),
+        SW_4KB_R_X | SW_64KB_R_X => {}
+        _ => return Err(DccField::OtherMode),
+    }
+    dcc_extent(width, height, slices, bytes, sw_mode, pipe_aligned, 1, 1).map_err(|_| DccField::Shape)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +202,44 @@ mod tests {
         ] {
             assert_eq!(r, Err(name::EXTENT_UNPROVEN));
         }
+    }
+
+    // ---- ALIAS-08c: the extent of a colour target's DCC from the registers' fields -------------------------------------------------------
+
+    #[test]
+    fn a_2d_target_of_a_render_target_x_mode_is_sized_by_the_library() {
+        // 64KB_R_X (27): the same size `metaclear::dcc_size` gave for every element size and both pipe alignments.
+        for bytes in [1u32, 2, 4, 8, 16] {
+            for aligned in [false, true] {
+                let want = crate::gpu::native_frame::metaclear::dcc_size(1920, 1080, 3, bytes, 27, aligned, 1, false).unwrap();
+                assert_eq!(target_dcc_extent(1920, 1080, 3, bytes, 27, aligned, 1, false), Ok(want), "{bytes} bytes, aligned {aligned}");
+            }
+        }
+        // 4KB_R_X (23): a size, which the 64 KiB-only function refused.
+        for bytes in [1u32, 2, 4, 8, 16] {
+            for aligned in [false, true] {
+                let n = target_dcc_extent(1920, 1080, 1, bytes, 23, aligned, 1, false).unwrap();
+                assert!(n > 0 && n % 0x1000 == 0, "{bytes} bytes, aligned {aligned}: {n:#x}");
+            }
+        }
+        assert_eq!(target_dcc_extent(3840, 2160, 1, 8, 27, true, 1, false), Ok(0x48000), "the game's own fill");
+    }
+
+    #[test]
+    fn what_the_registers_leave_unproven_is_named_by_field() {
+        assert_eq!(target_dcc_extent(256, 256, 1, 8, SW_VAR_R_X, true, 1, false), Err(DccField::VarRX));
+        assert_eq!(target_dcc_extent(256, 256, 1, 8, 27, true, 2, false), Err(DccField::Volume));
+        assert_eq!(target_dcc_extent(256, 256, 1, 8, 27, true, 0, false), Err(DccField::ResourceType));
+        assert_eq!(target_dcc_extent(256, 256, 1, 8, 27, true, 3, false), Err(DccField::ResourceType));
+        assert_eq!(target_dcc_extent(256, 256, 1, 8, 27, true, 1, true), Err(DccField::MetaLinear));
+        for mode in [0u32, 1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 28, 29, 30] {
+            assert_eq!(target_dcc_extent(256, 256, 1, 8, mode, true, 1, false), Err(DccField::OtherMode), "mode {mode}");
+        }
+        assert_eq!(target_dcc_extent(256, 256, 1, 3, 27, true, 1, false), Err(DccField::Shape));
+        assert_eq!(target_dcc_extent(0, 256, 1, 8, 27, true, 1, false), Err(DccField::Shape));
+        // Every field has its own counter slot and name.
+        let names: std::collections::BTreeSet<_> = DccField::ALL.iter().map(|f| f.name()).collect();
+        assert_eq!(names.len(), DccField::COUNT);
+        assert!(DccField::ALL.iter().enumerate().all(|(i, f)| *f as usize == i));
     }
 }

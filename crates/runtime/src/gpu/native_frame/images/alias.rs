@@ -42,6 +42,13 @@ pub(in crate::gpu::native_frame::images) struct Overlaps {
     pub(in crate::gpu::native_frame::images) color_meta: HashMap<u64, (u64, u64)>,
     /// Per colour slot, the (target, lo, hi, surface epoch) of the DCC write last put, so a repeat of it is one comparison.
     pub(in crate::gpu::native_frame::images) color_meta_last: [Option<(u64, u64, u64, u64)>; 8],
+    /// The layers of a depth partner (by its base) marked by nothing but the HTILE words a write put over them, while the image held proven contents
+    /// and no command had written it (`alias/htile.rs`, ALIAS-07b): an uncompressed word over them leaves the plane bytes standing. Any other
+    /// mark of the partner forgets the entry (`apply_marks`).
+    pub(in crate::gpu::native_frame::images) htile_owed: HashMap<u64, BTreeSet<u32>>,
+    /// The colour targets (by base) a draw being recorded writes one constant word into every dword of (`alias/psword.rs`, ALIAS-07c), armed by
+    /// `arm_color_word` and gone when the draw's writes are reported.
+    pub(in crate::gpu::native_frame::images) write_words: Vec<(u64, u32)>,
 }
 
 /// Guest byte spans `[start, end)`, sorted and disjoint.
@@ -73,6 +80,11 @@ impl AliasHoles {
     /// The number of marked subresources.
     pub(in crate::gpu::native_frame::images) fn len(&self) -> usize {
         self.cells.len()
+    }
+
+    /// Whether a mark lies on a (level, layer) of `layer`.
+    pub(in crate::gpu::native_frame::images) fn has_layer(&self, layer: u32) -> bool {
+        self.cells.iter().any(|c| c.1 == layer)
     }
 
     /// A write that overwrote every byte of `layers` took their marks away.
@@ -313,6 +325,24 @@ mod handoff;
 mod partial;
 #[path = "alias/meta.rs"]
 mod meta;
+#[path = "alias/htile.rs"]
+mod htile;
+#[path = "alias/stencil.rs"]
+pub(in crate::gpu::native_frame::images) mod stencil;
+#[path = "alias/psword.rs"]
+mod psword;
+#[path = "alias/htile_part.rs"]
+mod htile_part;
+
+/// The names `alias_htile_partial_<why>` counts (`alias/htile_part.rs`).
+pub(in crate::gpu::native_frame::images) fn htile_partial_refusals() -> &'static [&'static str; 8] {
+    &htile_part::REFUSALS
+}
+
+/// The names `alias_htile_word_not_proven_<name>` counts (`alias/psword.rs`).
+pub(in crate::gpu::native_frame::images) fn ps_word_refusals() -> &'static [&'static str; 8] {
+    &psword::REFUSALS
+}
 
 #[cfg(test)]
 #[path = "alias/fiximgc_witnesses.rs"]
@@ -449,14 +479,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // writer's image is the one whose bytes the memory then holds, whole cell by whole cell).
         let exact = exact.filter(|_| whole || self.writer_cells_hold_memory(canon, extent));
         for b in partners {
-            if let Some(spans) = exact.as_deref().or(match &reach { Reach::Spans(s) => Some(s.as_slice()), Reach::Unknown => None }) {
+            let reached = exact.as_deref().or(match &reach { Reach::Spans(s) => Some(s.as_slice()), Reach::Unknown => None });
+            let mut htile_only = BTreeSet::new();
+            if let Some(spans) = reached {
                 self.count_htile_varying(b, spans);
+                self.htile_word_owed(canon, b, spans);
+                htile_only = self.htile_only_layers(b, spans);
             }
             if let Some(spans) = &exact && let Some(rest) = self.alias_handoff(canon, b, spans) {
                 if !rest.is_empty() {
                     self.take_from_partner(b, Marks::Cells(rest));
                 }
+                self.htile_owed_add(b, htile_only);
                 continue;
+            }
+            // Today's mark of everything the write met, the stencil plane too: counted.
+            if let Some(spans) = reached {
+                self.count_stencil_kept(b, spans);
             }
             let Some(p) = self.active.surfaces.get(&b) else { continue };
             let marks = match &reach {
@@ -464,6 +503,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Reach::Spans(spans) => p.cells_meeting(spans).map_or(Marks::Whole, Marks::Cells),
             };
             self.take_from_partner(b, marks);
+            self.htile_owed_add(b, htile_only);
         }
     }
 
@@ -476,6 +516,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.shadow_parked(r.base, end);
             self.fills_subtract(r.base, end);
             self.refills.meta.subtract(r.base, end);
+            // The DB's words (the stencil plane's bytes or the HTILE words) over a colour target's DCC words (ALIAS-08b).
+            self.dcc_overwritten(base, &[(r.base, end)]);
             if let Some(partners) = self.aliases.overlap.get(&base).cloned() {
                 for partner in partners {
                     if let Some(e) = self.active.surfaces.get(&partner) {
@@ -484,6 +526,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         // over them is unproven by them): the mark is today's, counted. The native answer for the target is the cover proof (fixm6a1).
                         if index == 1 && !matches!(&marks, Marks::Cells(c) if c.is_empty()) {
                             self.refills.refill.alias3.htile_by_db += 1;
+                        }
+                        // ALIAS-09a: the stencil plane's bytes over a colour partner are owed it by the stencil aspect copy (`alias/stencil.rs`).
+                        if index == 0 && self.stencil_owe(base, partner, r.base, end) {
+                            continue;
                         }
                         self.take_from_partner(partner, marks);
                     }
@@ -651,6 +697,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// contents) are unproven (a read of one is `image_contents_unproven`) until a write of their own is recorded. It is not a
     /// same-base shape change, so its own base's reshape rule still sees the image as it was.
     pub(in crate::gpu::native_frame::images) fn apply_marks(&mut self, base: u64, marks: Marks) {
+        // Any mark of the partner: the HTILE words are no longer the only reason a layer is unproven (`alias/htile.rs`).
+        self.aliases.htile_owed.remove(&base);
         match marks {
             Marks::Whole => self.unprove_shared(base),
             Marks::Cells(cells) => {

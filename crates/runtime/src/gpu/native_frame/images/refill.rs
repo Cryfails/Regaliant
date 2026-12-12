@@ -156,6 +156,12 @@ impl Record {
         e.cell_span(level, layer).is_none_or(|(a, b)| self.alias_meets_span(a, b))
     }
 
+    /// Whether an alias span lies on the stencil plane `plane` (the record's own image's: bytes a write of another surface left there, owed
+    /// through the stencil aspect handoff, `alias/stencil.rs`): such a span is a debt with no cell.
+    pub(super) fn owes_stencil(&self, plane: Option<GuestRange>) -> bool {
+        plane.is_some_and(|r| self.alias.iter().any(|&(a, z, _)| a >= r.base && z <= r.base + r.len))
+    }
+
     #[cfg(test)]
     pub(super) fn cells(&self) -> &BTreeSet<(u32, u32)> {
         &self.cells
@@ -231,25 +237,95 @@ pub(super) struct Alias3 {
     pub(super) dcc_over_partner: u64,
     /// `alias_dcc_extent_unproven`: a colour target with DCC whose DCC range is not proven (ALIAS-08).
     pub(super) dcc_extent_unproven: u64,
+    /// `alias_dcc_extent_unproven_<field>`: the same count by the field the registers leave unproven (`dccextent::DccField`, ALIAS-08c).
+    pub(super) dcc_extent_by_field: [u64; crate::gpu::native_frame::dccextent::DccField::COUNT],
     /// `alias_metadata_written`: an image write reached a colour target's DCC words (ALIAS-08).
     pub(super) metadata_written: u64,
     /// `alias_dcc_buffer_write`: a buffer write reached a colour target's DCC words (ALIAS-08).
     pub(super) dcc_buffer_write: u64,
+    /// `alias_dcc_skipped_write`: a skipped command would have written a colour target's DCC words (ALIAS-08b).
+    pub(super) dcc_skipped_write: u64,
+    /// `alias_dcc_unknown_write`: a write of unknown extent unproved a colour target that holds DCC words (ALIAS-08b).
+    pub(super) dcc_unknown_write: u64,
     /// `alias_stencil_plane_kept`: a write of another surface met the stencil plane of a depth partner; the layer keeps today's mark (the stencil
     /// aspect handoff, `vkCmdCopyImageToBuffer` and `vkCmdCopyBufferToImage` with aspect STENCIL, is not built: ALIAS-09).
     pub(super) stencil_plane_kept: u64,
+    /// `alias_stencil_owed`: a stencil write or a write over a plain stencil plane left bytes owed through the stencil aspect handoff (ALIAS-09).
+    pub(super) stencil_owed: u64,
+    /// `alias_stencil_written_back`: layers of a stencil aspect written to the arena (`vkCmdCopyImageToBuffer`, aspect STENCIL, ALIAS-09a).
+    pub(super) stencil_written_back: u64,
+    /// `alias_stencil_filled`: layers of a stencil aspect filled from the arena (`vkCmdCopyBufferToImage`, aspect STENCIL, ALIAS-09b).
+    pub(super) stencil_filled: u64,
+    /// `alias_stencil_part_layer`: a write covered part of a plain stencil layer only; the layer keeps today's mark (ALIAS-09b).
+    pub(super) stencil_part_layer: u64,
+    /// `alias_htile_word_lifted`: an uncompressed word over a layer only the words had marked left its plane standing (ALIAS-07b).
+    pub(super) htile_plain_lifted: u64,
+    /// `alias_htile_word_part_cleared`: a word that is the clear word for one aspect only cleared that aspect (ALIAS-07b).
+    pub(super) htile_part_cleared: u64,
+    /// `alias_htile_word_owed`: a write left a known constant word over HTILE words (a colour draw's, `psfillproof`; a CP or DMA fill's).
+    pub(super) htile_word_owed: u64,
+    /// `alias_htile_word_other`: an HTILE word no rule reads, by value: the first 8 distinct values and their counts, and the count of the rest.
+    pub(super) htile_other: [(u32, u64); 8],
+    pub(super) htile_other_more: u64,
+    /// `alias_htile_word_not_proven_<why>`: a colour draw's constant word was not armed (`alias/psword.rs::REFUSALS`).
+    pub(super) ps_word_refused: [u64; 8],
+    /// `alias_htile_partial_rects`: rectangles of tiles cleared where a fill reached part of each layer's HTILE words (ALIAS-07b, `alias/htile_part.rs`).
+    pub(super) htile_partial_rects: u64,
+    /// `alias_htile_partial_<why>`: a partial HTILE fill that kept `fill_partial`, by the reason (`alias/htile_part.rs::REFUSALS`).
+    pub(super) htile_partial_refused: [u64; 8],
 }
 
 impl Alias3 {
+    /// One HTILE word no rule reads (ALIAS-07b): counted by value.
+    pub(super) fn note_other_word(&mut self, word: u32) {
+        if let Some(slot) = self.htile_other.iter_mut().find(|s| s.1 != 0 && s.0 == word) {
+            slot.1 += 1;
+        } else if let Some(slot) = self.htile_other.iter_mut().find(|s| s.1 == 0) {
+            *slot = (word, 1);
+        } else {
+            self.htile_other_more += 1;
+        }
+    }
+
     pub(super) fn push_line(&self, line: &mut String) {
         for (name, n) in [
             ("alias_htile_words_by_db", self.htile_by_db), ("alias_htile_words_varying", self.htile_varying),
             ("alias_dcc_bytes_over_partner", self.dcc_over_partner), ("alias_dcc_extent_unproven", self.dcc_extent_unproven),
             ("alias_metadata_written", self.metadata_written), ("alias_dcc_buffer_write", self.dcc_buffer_write),
-            ("alias_stencil_plane_kept", self.stencil_plane_kept),
+            ("alias_dcc_skipped_write", self.dcc_skipped_write), ("alias_dcc_unknown_write", self.dcc_unknown_write),
+            ("alias_stencil_plane_kept", self.stencil_plane_kept), ("alias_stencil_owed", self.stencil_owed),
+            ("alias_stencil_written_back", self.stencil_written_back), ("alias_stencil_filled", self.stencil_filled),
+            ("alias_stencil_part_layer", self.stencil_part_layer),
+            ("alias_htile_word_lifted", self.htile_plain_lifted), ("alias_htile_word_part_cleared", self.htile_part_cleared),
+            ("alias_htile_word_owed", self.htile_word_owed),
         ] {
             if n != 0 {
                 line.push_str(&format!("; {name}: {n}"));
+            }
+        }
+        for (word, n) in self.htile_other.iter().filter(|s| s.1 != 0) {
+            line.push_str(&format!("; alias_htile_word_other {word:#010x}: {n}"));
+        }
+        for (why, n) in super::alias::ps_word_refusals().iter().zip(self.ps_word_refused) {
+            if n != 0 {
+                line.push_str(&format!("; alias_htile_word_not_proven_{why}: {n}"));
+            }
+        }
+        for (why, n) in super::alias::htile_partial_refusals().iter().zip(self.htile_partial_refused) {
+            if n != 0 {
+                line.push_str(&format!("; alias_htile_partial_{why}: {n}"));
+            }
+        }
+        if self.htile_partial_rects != 0 {
+            line.push_str(&format!("; alias_htile_partial_rects: {}", self.htile_partial_rects));
+        }
+        if self.htile_other_more != 0 {
+            line.push_str(&format!("; alias_htile_word_other +{} more", self.htile_other_more));
+        }
+        for f in crate::gpu::native_frame::dccextent::DccField::ALL {
+            let n = self.dcc_extent_by_field[f as usize];
+            if n != 0 {
+                line.push_str(&format!("; alias_dcc_extent_unproven_{}: {n}", f.name()));
             }
         }
     }
@@ -973,13 +1049,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             _ => Vec::new(),
         };
+        let plane = self.own_stencil_plane(base);
         let Some(rec) = self.refills.refill.stale.get_mut(&base) else { return };
         rec.cells.retain(|&(l, y)| !(l >= lo && l <= hi && y >= layers.0 && y < layers.0.saturating_add(layers.1.max(1))));
         rec.alias_only.retain(|c| rec.cells.contains(c));
         for (a, b) in spans {
             rec.alias_subtract(a, b);
         }
-        if rec.cells.is_empty() {
+        if rec.cells.is_empty() && !rec.owes_stencil(plane) {
             self.refills.refill.stale.remove(&base);
         }
     }
@@ -1081,6 +1158,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if self.refills.refill.is_idle() || !self.refill_current(base) {
             return Ok(());
         }
+        // The stencil layers other surfaces' writes left (ALIAS-09b) are filled before the image is used.
+        self.stencil_refill(io, base)?;
         let caps = self.transfer_caps();
         let Some(plan) = self.refill_plan_at(io.arena, base, levels, layers, caps, &super::gpudetile::available, write, Some(&*io.rec))? else { return Ok(()) };
         self.refill_run(io, base, plan)
@@ -1093,8 +1172,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if self.refills.refill.is_idle() || !self.refill_current(base) {
             return rdna::decide!(P, evaluation, "draw.target.refill_result.current", Ok(()));
         }
+        // The stencil layers other surfaces' writes left (ALIAS-09b) are filled before the target is used; a refusal is the plan's.
+        let stencil = self.stencil_refill(io, base);
         let caps = self.transfer_caps();
-        let plan = if let Some((part, visit)) = target {
+        let plan = if let Err(why) = stencil {
+            Err(why)
+        } else if let Some((part, visit)) = target {
             let generation = self.active.surfaces.get(&base).map_or(0, |entry| entry.image.as_raw());
             if let Some(mut plan_evaluation) = visit.resource_evaluation(
                 TARGET_PLAN_ROW, "adopted_target_refill", super::target_spec::target_slot(part),
@@ -1424,7 +1507,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             };
             // A cell over bytes another surface's write left holds its newest bytes in that surface's image, not in the arena
             // (`images/alias/handoff.rs`): the layer is synced first whatever the arena's stamps say, so the writer's bytes are written back.
-            if !newer || rec.alias_meets(e, level, layer) {
+            // (A span on a depth image's stencil plane is not synced: the plane is written to the arena by the stencil aspect copy at the start of
+            // `refill_run`, `alias/stencil.rs`, ALIAS-09a.)
+            if !newer || self.alias_meets_syncable(rec, e, level, layer) {
                 sync_layers.insert(layer);
             }
             let route = if SEAL && recorder.is_some() {
@@ -1500,6 +1585,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// of the others, one layout use of the image and one buffer-to-image copy per source buffer. Nothing is recorded before every cell's
     /// source is known to be readable, so a refusal leaves no half-served image.
     pub(super) fn refill_run(&mut self, io: &mut Io<'_>, base: u64, plan: Plan) -> Result<(), &'static str> {
+        // The stencil planes whose bytes the cells are owed are written to the arena first (ALIAS-09a, `alias/stencil.rs`).
+        if self.refills.refill.stale.get(&base).is_some_and(|r| !r.alias.is_empty()) {
+            let spans: Vec<(u64, u64)> = self.active.surfaces.get(&base).map(|e| plan.cells.iter().filter_map(|c| e.cell_span(c.level, c.layer)).collect()).unwrap_or_default();
+            self.stencil_serve_sources(io, base, &spans)?;
+        }
         for r in &plan.sync {
             self.refills.refill.sync_for = Some(base);
             let synced = self.sync_to_arena_of(io, *r);
@@ -1640,6 +1730,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 .filter_map(|c| e.cell_span(c.level, c.layer)).collect(),
             _ => Vec::new(),
         };
+        let plane = self.own_stencil_plane(base);
         if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
             if all {
                 rec.all = false;
@@ -1652,7 +1743,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             for &(a, b) in &served {
                 rec.alias_subtract(a, b);
             }
-            if rec.cells.is_empty() {
+            if rec.cells.is_empty() && !rec.owes_stencil(plane) {
                 self.refills.refill.stale.remove(&base);
             }
         }
@@ -1715,6 +1806,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.refill_view_for_use(io, base, levels, layers, write)
             }
             Some(TextureUse::Plane(base)) => {
+                if let Some(depth) = self.depth_bindings.stencil_of.get(&base).copied() {
+                    self.stencil_refill(io, depth)?;
+                }
                 let e = self.depth_bindings.stencil_of.get(&base).and_then(|d| self.active.surfaces.get(d)).ok_or(name::TARGET_STENCIL_LAYOUT_CHANGED)?;
                 e.check_stencil_read(io.arena, e.image, (0, 1), (0, 1))?;
                 self.refills.refill.stencil.remove(&base);
@@ -1762,6 +1856,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 /// Debts of bytes another surface's write left under an image (`images/alias/handoff.rs`): kept in the image's `Record`, served by the refill.
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Whether an alias span that is not a stencil plane's meets the cell: the layer's writers must be written back to the arena first.
+    pub(super) fn alias_meets_syncable(&self, rec: &Record, e: &Entry, level: u32, layer: u32) -> bool {
+        if rec.alias.is_empty() {
+            return false;
+        }
+        let Some((a, z)) = e.cell_span(level, layer) else { return true };
+        rec.alias.iter().any(|&(s, t, w)| s < z && a < t && !self.is_stencil_span(w, s, t))
+    }
+
+    /// The guest range of the stencil plane of the depth image at `base` (None: no depth image or no stencil plane).
+    pub(super) fn own_stencil_plane(&self, base: u64) -> Option<GuestRange> {
+        self.active.surfaces.get(&base).and_then(|e| e.depth_layout).and_then(|d| d.stencil).map(|s| s.range())
+    }
+
+    /// The record of `base` is dropped when it owes nothing: no cell and no stencil layer of its own plane (`alias/stencil.rs`).
+    pub(super) fn prune_record(&mut self, base: u64) {
+        let plane = self.own_stencil_plane(base);
+        if self.refills.refill.stale.get(&base).is_some_and(|r| r.cells.is_empty() && !r.all && !r.owes_stencil(plane)) {
+            self.refills.refill.stale.remove(&base);
+        }
+    }
+
     /// The record of `base` when it is of the image the store holds there (the rule of `refill_view_owed`).
     fn alias_record(&self, base: u64) -> Option<&Record> {
         let (rec, e) = (self.refills.refill.stale.get(&base)?, self.active.surfaces.get(&base)?);
@@ -1810,6 +1926,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let cells = self.active.surfaces.get(&base).map(|e| e.cells_meeting(spans));
+        let plane = self.own_stencil_plane(base);
         if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
             for &(a, b) in spans {
                 rec.alias_subtract(a, b);
@@ -1829,7 +1946,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     }
                 }
             }
-            if rec.cells.is_empty() && !rec.all {
+            if rec.cells.is_empty() && !rec.all && !rec.owes_stencil(plane) {
                 self.refills.refill.stale.remove(&base);
             }
         }
@@ -1882,6 +1999,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         let cells = self.active.surfaces.get(&canon).and_then(|e| e.cells_meeting(&spans));
+        let plane = self.own_stencil_plane(canon);
         if let Some(rec) = self.refills.refill.stale.get_mut(&canon) {
             for &(a, b) in &spans {
                 rec.alias_subtract(a, b);
@@ -1891,7 +2009,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 rec.alias_only.remove(&k);
                 rec.cells.remove(&k);
             }
-            if rec.cells.is_empty() && !rec.all {
+            if rec.cells.is_empty() && !rec.all && !rec.owes_stencil(plane) {
                 self.refills.refill.stale.remove(&canon);
             }
         }

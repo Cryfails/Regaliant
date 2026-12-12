@@ -299,11 +299,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         out
     }
 
+    /// The stencil plane of the depth image whose stencil layers are being served (`Refill::sync_for` set by `alias/stencil.rs`, ALIAS-09b) when
+    /// `r` lies inside it. The sync there moves the bytes other surfaces' writes left over the plane to the arena; the plane is the served
+    /// image's own, which the fill that follows writes, so it is not an unserved auxiliary range or an uncovered image of that sync.
+    fn own_stencil_of(&self, r: GuestRange) -> Option<GuestRange> {
+        let s = self.own_stencil_plane(self.refills.refill.sync_for?)?;
+        (r.base >= s.base && r.base.saturating_add(r.len) <= s.base.saturating_add(s.len)).then_some(s)
+    }
+
     fn auxiliary_meeting(&self, r: GuestRange) -> Option<(u64, &'static str)> {
         let h = self.index();
         let first = h.aux_reach.partition_point(|&end| end <= r.base);
         let stop = r.base.saturating_add(r.len);
+        let own = self.own_stencil_of(r);
         h.aux[first..].iter().take_while(|&&(a, _, _)| a < stop).find_map(|&(a, b, meta)| {
+            if !meta && own.is_some_and(|s| a == s.base && b == s.base.saturating_add(s.len)) {
+                return None;
+            }
             (b > r.base).then_some((a.max(r.base), if meta { name::IMAGE_GUEST_BYTES_COMPRESSED } else { name::IMAGE_GUEST_DEPTH_UNSERVED }))
         })
     }
@@ -419,9 +431,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn uncovered_hole(&self, arena: &dyn Arena, r: GuestRange) -> Option<&'static str> {
         let end = r.base.saturating_add(r.len);
         let mut from = r.base;
+        let own = self.own_stencil_of(r);
         while let Some(b) = arena.gpu_image_from(from) {
             if b >= end {
                 return None;
+            }
+            if let Some(s) = own.filter(|s| b >= s.base && b < s.base.saturating_add(s.len)) {
+                from = s.base.saturating_add(s.len);
+                continue;
             }
             if self.over(b, b + 1).is_empty() {
                 return Some(self.uncovered_name(arena, b));

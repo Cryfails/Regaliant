@@ -1927,6 +1927,15 @@ pub trait ImageStore {
     fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
         let _ = (regs, slot);
     }
+    /// A colour draw about to be recorded whose pixel program exports a proven constant (`psfillproof.rs`) to slot `slot`: when the registers say the
+    /// colour block stores it without conversion and `cover` is `Some(true)` (every texel of the target is written), the one word every dword of the
+    /// target's bytes then holds is armed for the writes `record_color_stores` reports next (ALIAS-07c, `images/alias/psword.rs`). `cover` None: the
+    /// draw's cover was not proven (counted). Nothing by default.
+    fn arm_color_word(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        let _ = (regs, slot, export, cover);
+    }
+    /// The draw's colour writes are reported: the armed words go. Nothing by default.
+    fn disarm_color_words(&mut self) {}
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so

@@ -1096,6 +1096,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_count: 0,
         fmt: Default::default(),
         cover: Default::default(),
+        ps_exports: None,
         writes_memory: Some(false),
         lod_feed: None,
         lod_forms: std::sync::Arc::from([]),

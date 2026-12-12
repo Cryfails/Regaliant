@@ -14,7 +14,9 @@
 //! - `target_meta_written` (the `ImageStore` hook; draw.rs, one call per colour slot a recorded draw wrote) puts the range;
 //! - an image write of another surface over a target's DCC words takes that target whole (its next read decodes the new words:
 //!   `dcc_overwritten`, `alias_metadata_written`);
-//! - a buffer, CP or DMA write over them is counted only (`alias_dcc_buffer_write`): a compute DCC fast clear is one, and metaclear handles it;
+//! - a buffer, CP, DMA or fill write over them takes that target whole and is counted (`alias_dcc_buffer_write`; a skipped writer
+//!   `alias_dcc_skipped_write`, a write of unknown extent `alias_dcc_unknown_write`): a compute DCC fast clear is one, and `metaclear` clears the
+//!   target to the value its code names at the next bind, which lifts the mark;
 //! - an unproven extent (the spec the registers name is refused) has no range to put: counted `alias_dcc_extent_unproven`, no mark;
 //! - CMASK and FMASK: a multisampled target with them is refused at its bind (`target_msaa_metadata`), so its draws never run and write nothing.
 //!
@@ -38,7 +40,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return;
         }
         match color_meta_write_void(regs, slot) {
-            Some((lo, hi)) => self.alias_color_meta_written(slot, base, (lo, hi)),
+            Some((lo, hi)) => {
+                if hi == u64::MAX && let Some(field) = dcc_unproven_field(regs, slot) {
+                    self.refills.refill.alias3.dcc_extent_by_field[field as usize] += 1;
+                }
+                self.alias_color_meta_written(slot, base, (lo, hi))
+            }
             None => {
                 self.aliases.color_meta.remove(&base);
                 self.aliases.color_meta_last[slot as usize] = None;
@@ -66,6 +73,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.contents.ledger.homes.put(lo, hi, Home::Unknown(name::IMAGE_GUEST_DCC_UNSERVED), crate::gpu::native_frame::images::issue::arena::write_stamp());
         self.shadow_parked(lo, hi);
         self.fills_subtract(lo, hi);
+        // Another colour target's DCC words under these (the two ranges meet): its next read decodes the new words (ALIAS-08b).
+        self.dcc_overwritten(base, &[(lo, hi)]);
         // The bind's `meta_clear` already took this target's own fill: `refills.meta` is not touched.
         let own = self.canon(base);
         for b in self.refill_over(lo, hi) {
@@ -98,12 +107,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    /// A buffer, CP, DMA or fill write of `r` reached a colour target's DCC words: counted, not marked (a compute DCC fast clear is such a
-    /// write; `metaclear` handles the ones it proves). Cost: one pass over `color_meta`.
-    pub(in crate::gpu::native_frame::images) fn count_dcc_buffer_write(&mut self, r: GuestRange) {
+    /// A buffer, CP, DMA or fill write of `r` reached colour targets' DCC words (ALIAS-08b, fourth pass): each target whose DCC range it meets
+    /// is unproven whole (`take_from_partner`, Vulkan "Memory Aliasing": a write through one alias leaves the contents of another undefined
+    /// where they share bytes; the words are the colour compressor's, so the target's next read would decode the new ones), and the write is
+    /// counted. A compute DCC fast clear is such a write: the fill is a pending one (`refills.meta`) and the target's next bind clears it to the
+    /// value its code names (`meta_clear`, `after_meta_clear` lifts the marks), so a proven fill still ends proven. `skipped`: the writer did
+    /// not run (`ImageStore::skipped_wrote`), counted `alias_dcc_skipped_write`. Cost: one pass over `color_meta` (one entry per DCC target,
+    /// a few) and one mark per hit.
+    pub(in crate::gpu::native_frame::images) fn count_dcc_buffer_write(&mut self, r: GuestRange, skipped: bool) {
         let end = r.base.saturating_add(r.len);
-        if self.aliases.color_meta.iter().any(|(w, &(lo, hi))| r.base < hi && lo < end && self.active.surfaces.contains_key(w)) {
-            self.refills.refill.alias3.dcc_buffer_write += 1;
+        if self.aliases.color_meta.is_empty() || r.len == 0 {
+            return;
+        }
+        let hit: Vec<u64> = self.aliases.color_meta.iter()
+            .filter(|&(w, &(lo, hi))| r.base < hi && lo < end && self.active.surfaces.contains_key(w))
+            .map(|(w, _)| *w).collect();
+        for w in hit {
+            if skipped {
+                self.refills.refill.alias3.dcc_skipped_write += 1;
+            } else {
+                self.refills.refill.alias3.dcc_buffer_write += 1;
+            }
+            self.take_from_partner(w, Marks::Whole);
+        }
+    }
+
+    /// A write of unknown extent (`ImageStore::memory_write_unknown`) may have reached any DCC words: every colour target that holds a DCC
+    /// range is unproven whole and counted `alias_dcc_unknown_write`. Cost: one mark per DCC target.
+    pub(in crate::gpu::native_frame::images) fn dcc_unknown_write(&mut self) {
+        let all: Vec<u64> = self.aliases.color_meta.keys().copied().filter(|w| self.active.surfaces.contains_key(w)).collect();
+        for w in all {
+            self.refills.refill.alias3.dcc_unknown_write += 1;
+            self.take_from_partner(w, Marks::Whole);
         }
     }
 }

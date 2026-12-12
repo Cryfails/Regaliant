@@ -2899,6 +2899,14 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.target_meta_written(regs, slot)
     }
 
+    fn arm_color_word(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        self.shared.lock_images().0.arm_color_word(regs, slot, export, cover)
+    }
+
+    fn disarm_color_words(&mut self) {
+        self.shared.lock_images().0.disarm_color_words()
+    }
+
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
@@ -3388,6 +3396,10 @@ impl LiveCp for LiveQueue {
         })();
         if done.is_ok() {
             self.shared.cut_fresh(&self.spine);
+            // ALIAS-07b: the DMA fill's word over a depth target's HTILE (`void_fills` reported the write first).
+            if bytes != 0 {
+                self.shared.lock_images().0.meta_filled(d, value);
+            }
         }
         done.map_err(|n| self.unrecorded(d, n))
     }

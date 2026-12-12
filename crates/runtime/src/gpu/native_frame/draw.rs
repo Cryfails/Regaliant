@@ -389,6 +389,8 @@ pub struct StageIo {
     pub fmt: std::sync::Arc<rdna::translate::fmtplan::FormatPlan>,
     /// Strict replay's position or unconditional pixel export evidence. Ordinary stage preparation leaves it deferred.
     pub cover: StageCover,
+    /// A pixel stage's constant colour exports (`psfillproof.rs`, made once with the stage), None for another stage or a program the proof refuses.
+    pub ps_exports: Option<std::sync::Arc<super::psfillproof::PsExports>>,
     /// The stage's program writes memory (`rdna::translate::writes_memory`, made once with the program: `stagedecode::Code`): the order of
     /// the depth and stencil tests against a pixel program matters only to one that does (`targets::ps_order`). None: not known (a stage
     /// known only by its analysis, `of_plan`).
@@ -521,6 +523,7 @@ impl StageIo {
             form: None,
             fmt: Default::default(),
             cover: StageCover::Deferred,
+            ps_exports: None,
             writes_memory: None,
             lod_feed: None,
             lod_forms: std::sync::Arc::from([]),
@@ -630,6 +633,7 @@ impl StageIo {
             form: None,
             fmt: tr.format_plan(insts),
             cover: StageCover::Deferred,
+            ps_exports: (tr.spec.stage == tr::Stage::Fragment).then(|| super::psfillproof::prove(insts, tr.spec.user_sgprs).ok().map(std::sync::Arc::new)).flatten(),
             writes_memory: Some(writes_memory),
             lod_feed,
             lod_forms: if tr.plan.resources.iter().any(|r| matches!(r.kind, rdna::analysis::ResKind::Image | rdna::analysis::ResKind::ImageTable)) {
@@ -8179,6 +8183,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
         check_unrun_reads::<OBSERVE>(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit), shadow.as_deref_mut())?;
         let proved = if replay && run_all && !cx.unrun.tainted_now() { prove(cx, &self.census, shadow.as_deref_mut()) } else { proved };
+        // ALIAS-07c: whether the draw is proved to write every texel of its colour targets (`images/alias/psword.rs`), asked only of a pixel program
+        // whose exports `psfillproof` proved constant. Cost: nothing for another program; for one, `cover_of` (a few vertices) in strict replay and a
+        // constant refusal otherwise (the live stages carry no pixel cover).
+        let color_cover: Option<bool> = pair.pixel.as_ref().filter(|p| p.ps_exports.is_some()).and_then(|_| {
+            if tgt.depth.is_some() || tgt.layered.is_some() || !state.extra.is_empty() {
+                return Some(false);
+            }
+            let area = tgt.area()?;
+            cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), None).ok()
+                .map(|r| r.0 <= 0 && r.1 <= 0 && r.2 >= i64::from(area.0) && r.3 >= i64::from(area.1))
+        });
         if OBSERVE && let Some(visit) = &mut shadow {
             use allwhy::what_if::Outcome;
             if cx.unrun.tainted_now() {
@@ -9103,7 +9118,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 let first = tgt.colors[i]?.slices.0;
                 Some(color_pass::Read { surface, layers: (first, tgt.layered.unwrap_or(1)), samples: tgt.raster.samples })
             });
+            // ALIAS-07c: a pixel program that exports a proven constant to a slot whose target has an HTILE partner: the one word every dword of
+            // the target's bytes then holds is armed for the writes reported next (`images/alias/psword.rs`). The target's cover is proved by the
+            // draw's geometry (strict replay only: the live path has no pixel cover, and counts it); no depth or stencil target may drop a pixel.
+            if let Some(exports) = pair.pixel.as_ref().and_then(|io| io.ps_exports.as_deref()) {
+                for (i, w) in writes[..group.colors.len()].iter().enumerate() {
+                    let (Some(_), Some((compr, en, words))) = (w, exports.words(i, super::stagedecode::pixel_user(regs))) else { continue };
+                    cx.images.arm_color_word(regs, i as u32, (compr, en, words), color_cover);
+                }
+            }
             cx.images.record_color_stores(&writes[..group.colors.len()], end, *at);
+            cx.images.disarm_color_words();
             // ALIAS-08: a recorded draw with DCC on writes its compression words over its DCC range.
             for (i, w) in writes[..group.colors.len()].iter().enumerate() {
                 if w.is_some() {

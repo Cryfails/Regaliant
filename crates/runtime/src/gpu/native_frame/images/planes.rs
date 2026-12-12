@@ -914,7 +914,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// some or all of the image's tiles to a state native has no value for, so the contents the image holds (made from the
     /// save, or carried from an earlier frame) are no longer what the game's image holds. The image is named `why` for
     /// the draws that read it, unless its metadata start hole already names it.
-    fn meta_unresolved(&mut self, base: u64, why: &'static str) {
+    pub(in crate::gpu::native_frame::images) fn meta_unresolved(&mut self, base: u64, why: &'static str) {
         let Some(e) = self.active.surfaces.get_mut(&base) else { return };
         if e.pending.iter().any(|n| n == name::TARGET_HTILE || n == name::TARGET_DCC || n == why) {
             return;
@@ -954,6 +954,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let f = match found {
             metaclear::Found::Whole(f) => f,
             metaclear::Found::Partial(f) => {
+                // ALIAS-07b: part of each layer's HTILE words filled by a known word: the tiles it names (`alias/htile_part.rs`); any other state
+                // keeps the refusal below, counted by the reason.
+                if htile && self.htile_partial(io, t, m, slices, lo, size).is_ok() {
+                    return;
+                }
                 self.fill_line(format!("meta fill #{} {what} {lo:#x}+{size:#x}: target {:#x} {:?} not cleared ({})", f.index, t.base, t.format, metaclear::name::FILL_PARTIAL));
                 self.meta_unresolved(t.base, metaclear::name::FILL_PARTIAL);
                 return;
@@ -996,6 +1001,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } => {
                 let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.format) {
                     Ok(c2) => c2,
+                    // ALIAS-07b: a word that is not the whole fast-clear word may still be Mesa's clear or uncompressed word for one aspect.
+                    Err(metaclear::name::HTILE_WORD) => return self.htile_by_parts(io, t, m, f, slices, &head),
                     Err(why) => {
                         let line = format!("{head} not cleared ({why})");
                         self.fill_line(line);
@@ -1003,34 +1010,42 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         return;
                     }
                 };
-                let clear_layers = slices.unwrap_or((0, t.layers));
-                if let Err(why) = e.check_htile_clear(m, t, clear_layers, c2) {
-                    self.meta_unresolved(t.base, why);
-                    return;
-                }
-                let slices = (clear_layers != (0, e.layers)).then_some(clear_layers);
-                // The layout without stencil results covers the depth plane only: the stencil plane is not touched.
-                let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
-                let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
-                let range = layers_range(full_range(aspect, e.levels, e.layers), slices);
-                if !io.rec.graphics_queue() {
-                    let why = name::IMAGE_DEPTH_CLEAR_QUEUE;
-                    io.holes.hole(Hole::new(why, t.base));
-                    self.fill_line(format!("{head} not cleared ({why})"));
-                    self.meta_unresolved(t.base, why);
-                    return;
-                }
-                if !Self::record_depth_clear(io, e, range, value) {
-                    return;
-                }
-                if D::WHAT_IF {
-                    writer_spans::transfer_clear(io.rec, e, range, Some((f.lo, f.hi)));
-                }
-                let (lo, hi) = m.void_range();
-                self.refills.meta.take(lo, hi);
-                self.after_htile_clear(t.base, c2, slices, f, &head);
+                self.htile_record_clear(io, t, m, f, c2, slices, &head);
             }
         }
+    }
+
+    /// Records the clear an HTILE fill asks for (`c2`) over the bound layers and takes the fill: the part of `meta_clear` every HTILE word that
+    /// names a clear shares.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::gpu::native_frame::images) fn htile_record_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill, c2: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str) {
+        let Some(e) = self.active.surfaces.get_mut(&t.base) else { return };
+        let clear_layers = slices.unwrap_or((0, t.layers));
+        if let Err(why) = e.check_htile_clear(m, t, clear_layers, c2) {
+            self.meta_unresolved(t.base, why);
+            return;
+        }
+        let slices = (clear_layers != (0, e.layers)).then_some(clear_layers);
+        // The layout without stencil results covers the depth plane only: the stencil plane is not touched.
+        let aspect = if c2.stencil.is_some() { vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::DEPTH };
+        let value = vk::ClearDepthStencilValue { depth: c2.depth, stencil: c2.stencil.unwrap_or(0) };
+        let range = layers_range(full_range(aspect, e.levels, e.layers), slices);
+        if !io.rec.graphics_queue() {
+            let why = name::IMAGE_DEPTH_CLEAR_QUEUE;
+            io.holes.hole(Hole::new(why, t.base));
+            self.fill_line(format!("{head} not cleared ({why})"));
+            self.meta_unresolved(t.base, why);
+            return;
+        }
+        if !Self::record_depth_clear(io, e, range, value) {
+            return;
+        }
+        if D::WHAT_IF {
+            writer_spans::transfer_clear(io.rec, e, range, Some((f.lo, f.hi)));
+        }
+        let (lo, hi) = m.void_range();
+        self.refills.meta.take(lo, hi);
+        self.after_htile_clear(t.base, c2, slices, f, head);
     }
 
     pub(in crate::gpu::native_frame::images) fn after_htile_clear(&mut self, base: u64, clear: metaclear::DepthClear, slices: Option<(u32, u32)>, fill: metaclear::MetaFill, head: &str) {

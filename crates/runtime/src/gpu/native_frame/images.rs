@@ -1923,6 +1923,10 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         // A skipped draw's target write is the image's own write, not a buffer write over its memory.
         self.void_memory(r, !image);
         self.homes_skipped_wrote(r);
+        // A skipped draw's target write is the image's own: only a command that is not an image write puts words over a DCC range.
+        if !image {
+            self.count_dcc_buffer_write(r, true);
+        }
     }
 
     fn memory_written(&mut self, r: GuestRange) {
@@ -1930,7 +1934,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.refills.voided.remove(r.base, r.base.saturating_add(r.len));
         self.void_memory(r, true);
         self.homes_memory_written(r);
-        self.count_dcc_buffer_write(r);
+        self.count_dcc_buffer_write(r, false);
         // The cells of the images over those bytes hold older ones: refilled from the arena where they are read or written next.
         self.refill_mark(r);
     }
@@ -1943,6 +1947,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.refills.meta = metaclear::Pending::default();
         self.invalidate_unknown_depth_writes();
         self.invalidate_unknown_color_writes();
+        self.dcc_unknown_write();
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
@@ -1958,6 +1963,14 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
         self.color_meta_written(regs, slot);
+    }
+
+    fn arm_color_word(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        self.color_word_arm(regs, slot, export, cover);
+    }
+
+    fn disarm_color_words(&mut self) {
+        self.aliases.write_words.clear();
     }
 
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {

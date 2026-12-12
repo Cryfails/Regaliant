@@ -4,13 +4,13 @@
 use super::*;
 use super::refill::{entry, layout_of};
 
-const DEPTH: u64 = 0x1040_0000_00;
-const STENCIL: u64 = 0x1040_8000_00;
-const META: u64 = 0x1041_0000_00;
-const W: u64 = 0x3000_0000;
+pub(super) const DEPTH: u64 = 0x1040_0000_00;
+pub(super) const STENCIL: u64 = 0x1040_8000_00;
+pub(super) const META: u64 = 0x1041_0000_00;
+pub(super) const W: u64 = 0x3000_0000;
 
 /// A 64x64 depth target (3 = Z_32_FLOAT) of one slice, with a stencil plane and HTILE when asked (`fixm5depth`'s registers).
-fn db(stencil: bool, htile: bool) -> Regs {
+pub(super) fn db(stencil: bool, htile: bool) -> Regs {
     let mut r = Regs::new();
     set(&mut r, 0x2801C, (63 << 16) | 63);
     set(&mut r, 0x28040, 3 | (24 << 4) | (u32::from(htile) << 29));
@@ -28,7 +28,7 @@ fn db(stencil: bool, htile: bool) -> Regs {
 }
 
 /// The depth surface at `DEPTH` of `layers` layers (HTILE and a stencil plane when asked), its target spec and its layout.
-fn depth(layers: u32, stencil: bool, htile: bool) -> (Entry, DepthLayout) {
+pub(super) fn depth(layers: u32, stencil: bool, htile: bool) -> (Entry, DepthLayout) {
     let r = db(stencil, htile);
     let t = depth_target_spec(&r).unwrap();
     let meta = t.compressed.then(|| htile_bind(&r, &t));
@@ -45,13 +45,13 @@ fn depth(layers: u32, stencil: bool, htile: bool) -> (Entry, DepthLayout) {
     (e, proof)
 }
 
-fn rgba32(layers: u32, base: u64) -> Entry {
+pub(super) fn rgba32(layers: u32, base: u64) -> Entry {
     let e = depth(1, false, false).0;
     entry(base, e.layout.as_ref().unwrap().clone(), vk::Format::R32_SFLOAT, Made::Color, 1, layers)
 }
 
 /// A store: the depth surface `layers` layers deep, a colour writer of the same slice shape at `W`, every depth layer recorded.
-fn store(layers: u32, stencil: bool, htile: bool) -> (NativeImages, DepthLayout) {
+pub(super) fn store(layers: u32, stencil: bool, htile: bool) -> (NativeImages, DepthLayout) {
     let (d, proof) = depth(layers, stencil, htile);
     let mut s = NativeImages::new();
     s.refills.transfer_caps = Some(TransferCaps::of_device(true));
@@ -62,24 +62,24 @@ fn store(layers: u32, stencil: bool, htile: bool) -> (NativeImages, DepthLayout)
     (s, proof)
 }
 
-fn marked(s: &NativeImages, base: u64) -> Vec<(u32, u32)> {
+pub(super) fn marked(s: &NativeImages, base: u64) -> Vec<(u32, u32)> {
     s.refills.refill.record(base).map(|r| r.cells().iter().copied().collect()).unwrap_or_default()
 }
 
-fn layer_unproven(s: &NativeImages, base: u64, layer: u32) -> bool {
+pub(super) fn layer_unproven(s: &NativeImages, base: u64, layer: u32) -> bool {
     s.unproven_contents(base, 0, 0, (layer, 1)).is_some()
 }
 
-fn done(mut s: NativeImages) {
+pub(super) fn done(mut s: NativeImages) {
     s.active.surfaces.clear();
 }
 
-fn plane(proof: DepthLayout, layer: u32) -> (u64, u64) {
+pub(super) fn plane(proof: DepthLayout, layer: u32) -> (u64, u64) {
     let r = proof.depth.layers_range(layer, 1).unwrap();
     (r.base, r.base + r.len)
 }
 
-fn htile(proof: DepthLayout, layer: u32) -> (u64, u64) {
+pub(super) fn htile(proof: DepthLayout, layer: u32) -> (u64, u64) {
     let r = proof.depth.htile_layers((layer, 1)).unwrap();
     (r.base, r.base + r.len)
 }
@@ -116,7 +116,9 @@ fn alias13_a_stencil_only_write_of_a_plain_stencil_plane_reaches_no_htile_words(
     s.contents.ledger.record_levels(sten.base, 0, 0, (0, 1));
     s.alias_depth_dependencies(DEPTH, (0, 1), vk::ImageAspectFlags::STENCIL);
     assert_eq!(s.refills.refill.alias3.htile_by_db, 0, "the stencil plane is not an HTILE word");
-    assert!(layer_unproven(&s, sten.base, 0), "the stencil plane's mark is unchanged");
+    // Fourth pass (ALIAS-09a): a plain stencil plane's colour partner is owed the plane's bytes, not marked (`alias_handoff4`).
+    assert!(!layer_unproven(&s, sten.base, 0), "the partner is owed the plane, not marked");
+    assert_eq!(s.refills.refill.alias3.stencil_owed, 1);
     done(s);
 }
 
@@ -219,14 +221,15 @@ fn alias09_a_write_through_the_stencil_plane_marks_the_layers_it_names_not_the_w
 }
 
 #[test]
-fn alias09_a_colour_write_over_a_stencil_plane_keeps_the_depth_layer_marked_and_counts_it() {
+fn alias09_a_colour_write_over_part_of_a_stencil_layer_keeps_the_depth_layer_marked_and_counts_it() {
+    // The fourth pass owes a plain stencil layer a write covers whole (`alias_handoff4`); a write over part of it keeps today's mark.
     let (mut s, proof) = store(1, true, false);
     let sten = proof.stencil.unwrap().range();
     s.surf_insert(sten.base, rgba32(1, sten.base));
     s.link_overlaps(sten.base);
-    let spans = [(sten.base, sten.base + sten.len)];
-    assert_eq!(s.alias_handoff(sten.base, DEPTH, &spans), None, "nothing on the depth plane: today's mark");
-    s.count_htile_varying(DEPTH, &spans);
+    let spans = [(sten.base, sten.base + sten.len / 2)];
+    assert_eq!(s.alias_handoff(sten.base, DEPTH, &spans), None, "nothing on the depth plane and part of the layer: today's mark");
+    s.count_stencil_kept(DEPTH, &spans);
     assert_eq!(s.refills.refill.alias3.stencil_plane_kept, 1);
     assert!(s.refills.refill.line().contains("alias_stencil_plane_kept: 1"));
     done(s);
@@ -234,13 +237,13 @@ fn alias09_a_colour_write_over_a_stencil_plane_keeps_the_depth_layer_marked_and_
 
 // ---- ALIAS-08: a colour target's DCC words -------------------------------------------------------------------------------------------------
 
-const TARGET: u64 = 0x10bf_9000_00;
-const DCC_LO: u64 = 0x10ea_7f80_00;
-const DCC_HI: u64 = DCC_LO + 0x48000;
-const SLOT: u32 = 1;
+pub(super) const TARGET: u64 = 0x10bf_9000_00;
+pub(super) const DCC_LO: u64 = 0x10ea_7f80_00;
+pub(super) const DCC_HI: u64 = DCC_LO + 0x48000;
+pub(super) const SLOT: u32 = 1;
 
 /// The colour slot of `tests/target_spec.rs`: 3840x2160 at `TARGET`, DCC over `DCC_LO..DCC_HI`.
-fn dcc_regs() -> Regs {
+pub(super) fn dcc_regs() -> Regs {
     let mut r = Regs::new();
     set(&mut r, 0x28C60 + 0x3C * SLOT, (TARGET >> 8) as u32);
     set(&mut r, 0x28C70 + 0x3C * SLOT, (12 << 2) | (7 << 8) | (1 << 28));
@@ -250,12 +253,12 @@ fn dcc_regs() -> Regs {
     r
 }
 
-fn rgba(w: u32) -> NativeLayout {
+pub(super) fn rgba(w: u32) -> NativeLayout {
     layout_of(27, 56, w, w, 1, 1)
 }
 
 /// The target (one surface of the slot's base) and a colour partner over a part of its DCC range, the partner's one layer recorded.
-fn dcc_store() -> NativeImages {
+pub(super) fn dcc_store() -> NativeImages {
     let mut s = NativeImages::new();
     s.refills.transfer_caps = Some(TransferCaps::of_device(true));
     s.surf_insert(TARGET, entry(TARGET, rgba(128), vk::Format::R8G8B8A8_UNORM, Made::Color, 1, 1));
@@ -339,13 +342,14 @@ fn alias08_another_surfaces_write_over_a_targets_dcc_words_unproves_the_target()
 }
 
 #[test]
-fn alias08_a_buffer_write_over_dcc_words_is_counted_not_marked() {
+fn alias08_a_buffer_write_over_dcc_words_is_counted_and_marks_the_target() {
+    // Fourth pass (ALIAS-08b): the words are the colour compressor's, so the target's next read would decode the new ones.
     let mut s = dcc_store();
     ImageStore::target_meta_written(&mut s, &dcc_regs(), SLOT);
     s.contents.ledger.record_levels(TARGET, 0, 0, (0, 1));
     ImageStore::memory_written(&mut s, GuestRange { base: DCC_LO + 0x100, len: 0x100 });
     assert_eq!(s.refills.refill.alias3.dcc_buffer_write, 1);
-    assert!(!layer_unproven(&s, TARGET, 0), "a compute DCC fast clear is such a write: metaclear owns it");
+    assert!(layer_unproven(&s, TARGET, 0), "the target's words changed under it");
     // A buffer write elsewhere counts nothing.
     ImageStore::memory_written(&mut s, GuestRange { base: DCC_HI + 0x1000, len: 0x100 });
     assert_eq!(s.refills.refill.alias3.dcc_buffer_write, 1);

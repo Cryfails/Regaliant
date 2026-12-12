@@ -437,29 +437,29 @@ fn a_dispatch_proves_non_volume_views_and_the_perf_mod_of_the_images_a_sampler_s
     let sec = [0u32, 0, 1 << 14, 0];
     let bound = vec![image(0, t_of(9, 7)), image(1, t_of(9, 7)), image(2, t_of(9, 3))];
     // Sampler 5: both images 2D, perf_mod 7 on both. Without a secondary bias the perf_mod is not asked for.
-    assert_eq!(sampler_uses(&plan, &mimg, &bound, 5, plain, |_| false), SampleUses { non_volume: true, ..Default::default() });
-    assert_eq!(sampler_uses(&plan, &mimg, &bound, 5, sec, |_| false), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
+    assert_eq!(sampler_uses(&plan, &mimg, &[], &bound, 5, plain, |_| false), SampleUses { non_volume: true, ..Default::default() });
+    assert_eq!(sampler_uses(&plan, &mimg, &[], &bound, 5, sec, |_| false), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
     // Sampler 6: its image has a 3D instruction (dim 2): not a proof, though the T# is 2D; the perf_mod is its own.
-    assert_eq!(sampler_uses(&plan, &mimg, &bound, 6, sec, |_| false), SampleUses { non_volume: false, perf_mod: Some(3), ..Default::default() });
+    assert_eq!(sampler_uses(&plan, &mimg, &[], &bound, 6, sec, |_| false), SampleUses { non_volume: false, perf_mod: Some(3), ..Default::default() });
     // A 3D T# (type 10) on one of the images: no proof.
     let bound3 = vec![image(0, t_of(9, 7)), image(1, t_of(10, 7)), image(2, t_of(9, 3))];
-    assert!(!sampler_uses(&plan, &mimg, &bound3, 5, plain, |_| false).non_volume);
+    assert!(!sampler_uses(&plan, &mimg, &[], &bound3, 5, plain, |_| false).non_volume);
     // Two perf_mods: none known (a fixed layout holds one sampler object).
     let mixed = vec![image(0, t_of(9, 7)), image(1, t_of(9, 5)), image(2, t_of(9, 3))];
-    assert_eq!(sampler_uses(&plan, &mimg, &mixed, 5, sec, |_| false), SampleUses { non_volume: true, perf_mod: None, ..Default::default() });
+    assert_eq!(sampler_uses(&plan, &mimg, &[], &mixed, 5, sec, |_| false), SampleUses { non_volume: true, perf_mod: None, ..Default::default() });
     // An image the CPU does not hold (not bound: a T# a shader wrote): no proof, no perf_mod.
     let unbound = vec![image(0, t_of(9, 7))];
-    assert_eq!(sampler_uses(&plan, &mimg, &unbound, 5, sec, |_| false), SampleUses::default());
+    assert_eq!(sampler_uses(&plan, &mimg, &[], &unbound, 5, sec, |_| false), SampleUses::default());
     // A sampler with no use at all proves nothing.
-    assert_eq!(sampler_uses(&plan, &mimg, &bound, 9, sec, |_| false), SampleUses::default());
+    assert_eq!(sampler_uses(&plan, &mimg, &[], &bound, 9, sec, |_| false), SampleUses::default());
     // An image table: every entry counts; an empty one proves nothing.
     let mut tplan = Plan::default();
     tplan.inst_res.insert(0, (0, Some(5)));
     let tmimg: BTreeMap<usize, tr::MimgFacts> = [(0, mimg_dims(&[1]))].into_iter().collect();
-    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(13, 7)])], 5, sec, |_| false), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
-    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(10, 7)])], 5, sec, |_| false).non_volume, false);
-    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[t_of(9, 7), t_of(9, 1)])], 5, sec, |_| false).perf_mod, None);
-    assert_eq!(sampler_uses(&tplan, &tmimg, &[table(0, &[])], 5, sec, |_| false), SampleUses::default());
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[], &[table(0, &[t_of(9, 7), t_of(13, 7)])], 5, sec, |_| false), SampleUses { non_volume: true, perf_mod: Some(7), ..Default::default() });
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[], &[table(0, &[t_of(9, 7), t_of(10, 7)])], 5, sec, |_| false).non_volume, false);
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[], &[table(0, &[t_of(9, 7), t_of(9, 1)])], 5, sec, |_| false).perf_mod, None);
+    assert_eq!(sampler_uses(&tplan, &tmimg, &[], &[table(0, &[])], 5, sec, |_| false), SampleUses::default());
     // An image whose instructions name no dimension proves nothing.
-    assert!(!sampler_uses(&tplan, &BTreeMap::new(), &[image(0, t_of(9, 7))], 5, plain, |_| false).non_volume);
+    assert!(!sampler_uses(&tplan, &BTreeMap::new(), &[], &[image(0, t_of(9, 7))], 5, plain, |_| false).non_volume);
 }

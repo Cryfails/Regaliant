@@ -329,8 +329,14 @@ pub struct StageIo {
     /// The stage reads its buffers and global bases by device address (`Spec::addresses`).
     pub addressing: Addressing,
     pub batched: bool,
+    /// The border colour table entries of the stage's type 3 S# that clamp to their border, by sampler resource: the four words read at the table the draw's
+    /// TA_BC_BASE_ADDR names, or why they were not (`bordertable.rs`). Empty for a stage with no such S#, and for one made without the registers.
+    pub border_tables: Vec<(usize, Result<[u32; 4], crate::gpu::native_pass::rres_sampler::BorderTable>)>,
     /// Every sampling instruction: (image res, sampler res, plain image_sample*, MIMG dim).
     pub sample_uses: Vec<(usize, usize, bool, u32)>,
+    /// The same instructions by the class the S# proofs read (`images::minmax::SampleForms`: sample, gather, other, offsets, dim): (image res,
+    /// sampler res, the use). Empty for a stage made without the scan: every use is then read from `sample_uses` (plain = sample, else other).
+    pub sample_forms: Vec<(usize, usize, super::images::minmax::SampleForms)>,
     /// Per plan resource: the image operations the stage applies to it (`images::image_uses`).
     pub image_uses: Vec<ImageUses>,
     /// The stage's own code, asked whether it names the instance-id VGPR (`FetchProof::names_instance_id`, a multi-instanced draw with an ids table).
@@ -496,7 +502,9 @@ impl StageIo {
             address_mode: marks,
             addressing: Addressing::default(),
             batched: false,
+            border_tables: Vec::new(),
             sample_uses: Vec::new(),
+            sample_forms: Vec::new(),
             image_uses: Vec::new(),
             fetch: FetchProof::default(),
             compare_pairs: Vec::new(),
@@ -543,6 +551,13 @@ impl StageIo {
             (r, _) => r,
         }).collect();
         let mut compare_pairs = Vec::new();
+        let sample_forms: Vec<_> = tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
+            let smp = smp?;
+            let ins = insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &insts[k]);
+            let mut forms = super::images::minmax::SampleForms::default();
+            forms.add(ins.and_then(|i| i.name()), ins.map_or(u32::MAX, |i| i.mimg_dim()));
+            Some((img, smp, forms))
+        }).collect();
         let mut sample_uses: Vec<_> = tr.plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
             let smp = smp?;
             let ins = insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &insts[k]);
@@ -588,7 +603,9 @@ impl StageIo {
                 Addressing::default()
             },
             batched: tr.out.batched,
+            border_tables: Vec::new(),
             sample_uses,
+            sample_forms,
             image_uses,
             fetch: FetchProof::default(),
             // (The stage is decoded in the plain form; the pairs are the plan's, used by a bindless program.)
@@ -2965,12 +2982,47 @@ impl StageIo {
             // A sampler the device reads (the resolver binds it): its border is unknown, so a DST_SEL 2 (`SQ_SEL_N_BC_1`, 1 except a border texel) cannot be proven.
             return if t.is_some_and(super::images::has_n_bc_1) { Err(super::images::name::TEXTURE_DST_SEL_N_BC_1_BORDER) } else { Ok(None) };
         };
+        // A custom border (type 3) whose colour the stage read (`border_table_of`: `BorderTable::Colour`) is mapped and classed as the opaque black one is; one
+        // whose colour is not proven keeps the named refusal of its mapping (the sampler's own decode names the table).
+        let proven = matches!(self.border_table_of(smp, s), crate::gpu::native_pass::rres_sampler::BorderTable::Colour(_));
         match t {
+            Some(t) if s[3] >> 30 == 3 && !proven && super::images::uses_border(s) => super::images::border_check(s, t),
+            // (A DST_SEL 2 under a clamp to the border stays refused whatever the table holds: `border_check`.)
+            Some(t) if s[3] >> 30 == 3 && super::images::has_n_bc_1(t) && super::images::uses_border(s) => Err(super::images::name::TEXTURE_DST_SEL_N_BC_1_BORDER),
+            Some(t) if s[3] >> 30 == 3 && !super::images::uses_border(s) => Ok(super::images::border_check_proven(s, t)),
+            Some(t) if s[3] >> 30 == 3 => Ok(super::images::border_check_proven(s, t)),
             Some(t) => super::images::border_check(s, t),
             // (An S# that addresses with its border and is not the custom one needs the integer class of its view too: its format is as unknown.)
-            None if s[3] >> 30 == 1 || (super::images::uses_border(s) && s[3] >> 30 != 3) => Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
+            None if s[3] >> 30 == 1 || (super::images::uses_border(s) && (s[3] >> 30 != 3 || proven)) => Err(refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED),
             None => Ok(None),
         }
+    }
+
+    /// What the stage proves of the border colour table entry of sampler resource `smp` with S# words `s` (`SampleUses::border_table`): nothing for an
+    /// S# whose border colour type is not 3 (`Unproven`, the default, so every other sampler is unchanged), `Unneeded` for one that never clamps to its border, else
+    /// what the reader found (`border_tables`, `bordertable.rs`) with the one view format of the images the S# samples and the device's report
+    /// (`rres_sampler::border_table_proof`). Cost: for a type 3 S# one scan of its sample uses; nothing for any other.
+    fn border_table_of(&self, smp: usize, s: &[u32; 4]) -> crate::gpu::native_pass::rres_sampler::BorderTable {
+        use crate::gpu::native_pass::rres_sampler::{BorderTable, border_table_proof, uses_border_axis};
+        if s[3] >> 30 != 3 {
+            return BorderTable::Unproven;
+        }
+        if !uses_border_axis(*s) {
+            return BorderTable::Unneeded;
+        }
+        let Some((_, entry)) = self.border_tables.iter().find(|(r, _)| *r == smp) else { return BorderTable::Unproven };
+        let mut format = None;
+        let mut one = true;
+        for t in self.sampled_with(smp) {
+            let f = t.and_then(|t| super::images::vkformat::resolve(Tsharp::decode(&t).format).ok().map(|nf| nf.format));
+            match (f, format) {
+                (None, _) => one = false,
+                (Some(f), None) => format = Some(f),
+                (Some(f), Some(g)) if f != g => one = false,
+                _ => {}
+            }
+        }
+        border_table_proof(*entry, format.filter(|_| one), crate::gpu::vk::custom_border_offer())
     }
 
     /// Every image use of sampler resource `smp` as the T#s the stage resolved (None: a use whose T# the device reads).
@@ -3066,6 +3118,27 @@ impl StageIo {
         self.sampler_use::<false>(kind).value
     }
 
+    /// How the stage's instructions use sampler resource `smp` (`SampleForms`), over the images that are not empty tables (the uses `single_sampler_uses`
+    /// reads). A stage made without the scan (`sample_forms` empty) takes each use of `sample_uses` as a sample when plain and as another use otherwise.
+    /// Cost: a pass over the stage's sample uses, once per stage build of an S# with a bit that needs it.
+    fn forms_of(&self, smp: usize) -> super::images::minmax::SampleForms {
+        let mut forms = super::images::minmax::SampleForms::default();
+        if self.sample_forms.is_empty() {
+            for &(_, _, plain, dim) in self.sample_uses.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0)) {
+                forms.add(plain.then_some("image_sample"), dim);
+            }
+        } else {
+            for (_, _, f) in self.sample_forms.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0)) {
+                forms.sample |= f.sample;
+                forms.gather |= f.gather;
+                forms.other |= f.other;
+                forms.offset |= f.offset;
+                forms.dims |= f.dims;
+            }
+        }
+        forms
+    }
+
     fn single_sampler_uses(&self, smp: usize, bindless: bool) -> Result<SampleUses, &'static str> {
         let mut any = false;
         let uses = || self.sample_uses.iter().filter(|u| u.1 == smp && !self.empty_image_table(u.0));
@@ -3115,7 +3188,7 @@ impl StageIo {
         // an image that is also read another way is `texture_force_degamma_mixed_uses`. (Whether the T# formats have an sRGB twin is the image
         // store's: `texture_force_degamma_no_srgb_pair`.) Cost: a bit test of the S#; for a force-degamma S#, one pass over its sample uses.
         let degamma_view = match self.resources.get(smp) {
-            Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::force_degamma(*s) => {
+            Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::force_degamma(*s) && !crate::gpu::native_pass::rres_sampler::skip_degamma(*s) => {
                 let mut imgs = uses().map(|u| u.0).peekable();
                 if imgs.peek().is_none() || !imgs.all(|i| self.image_uses_of(i).srgb_view()) {
                     return Err(super::images::name::TEXTURE_DEGAMMA_MIXED);
@@ -3124,7 +3197,36 @@ impl StageIo {
             }
             _ => false,
         };
-        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod, degamma_view })
+        // A min or max FILTER_MODE (RDNA2 ISA Table 46: "1 = min, 2 = max") needs the device's `samplerFilterMinmax` and, of every image the S# samples, a
+        // format with `SAMPLED_IMAGE_FILTER_MINMAX` (`images::minmax::minmax_proof`); SKIP_DEGAMMA ("disabled degamma (sRGBLinear) conversion") needs every
+        // image to be a non-sRGB view (`no_srgb_proof`). Cost: a bit test of the S#; for an S# with either bit, one pass over its images, once per stage build.
+        let (minmax, no_srgb_views, unnorm) = match self.resources.get(smp) {
+            Some(Resolved::Sampler(s)) if crate::gpu::native_pass::rres_sampler::filter_mode(*s) != 0 || crate::gpu::native_pass::rres_sampler::skip_degamma(*s)
+                || crate::gpu::native_pass::rres_sampler::force_unnormalized(*s) => {
+                let ts = self.sampled_with(smp);
+                let forms = self.forms_of(smp);
+                let minmax = match crate::gpu::vk::try_ctx().map(crate::gpu::native_pass::rres_sampler::native_caps) {
+                    Some(caps) => super::images::minmax::minmax_proof(*s, caps, super::images::minmax::MinmaxDevice::of_process(), forms, ts.iter().map(|t| t.as_ref())),
+                    None => Default::default(),
+                };
+                (minmax, super::images::minmax::no_srgb_proof(*s, ts.iter().map(|t| t.as_ref())), super::images::minmax::unnorm_proof(*s, forms, ts.iter().map(|t| t.as_ref())))
+            }
+            _ => Default::default(),
+        };
+        // `skip_degamma` ("disabled degamma (sRGBLinear) conversion"): the sampler is read as the UNORM view of every image it samples, which holds only when each of
+        // those image resources is read through skip-degamma samplers alone (`ImageUses::unorm_view`); else the bit keeps its refusal unless the images are not sRGB
+        // (`no_srgb_views`). Cost: a bit test of the S#; for a skip-degamma S#, one pass over its sample uses.
+        let (unorm_view, border_table) = match self.resources.get(smp) {
+            Some(Resolved::Sampler(s)) => {
+                let unorm = crate::gpu::native_pass::rres_sampler::skip_degamma(*s) && {
+                    let mut imgs = uses().map(|u| u.0).peekable();
+                    imgs.peek().is_some() && imgs.all(|i| self.image_uses_of(i).unorm_view())
+                };
+                (unorm, self.border_table_of(smp, s))
+            }
+            _ => Default::default(),
+        };
+        Ok(crate::gpu::native_pass::rres_sampler::SampleUses { plain_2d_only: any && ok, border_dst_sel, non_volume, perf_mod, degamma_view, minmax, no_srgb_views, unnorm, border_table, unorm_view })
     }
 
     /// The sampler uses of one pair row, each as the (S# words, uses) key of `group.samplers` and the sampler object it names (`PairKey`: the
@@ -3662,6 +3764,9 @@ fn degamma_uses(insts: &[rdna::Inst], plan: &rdna::analysis::Plan, resources: &[
         let (degamma, mixed) = super::images::degamma_of_fetches(&f, sampler);
         slot.degamma = degamma;
         slot.no_degamma = mixed;
+        let (skip, no_skip) = super::images::skip_of_fetches(&f, sampler);
+        slot.skip = skip;
+        slot.no_skip = no_skip;
     }
 }
 
@@ -3914,7 +4019,7 @@ fn cells_meet(read: super::bindless::ViewInfo, (lo, hi): (u32, u32), written: su
 /// stages (`bind_texture`), so a binding that is not read through force-degamma samplers alone (`ImageUses::degamma`) beside one that is makes
 /// the view `no_degamma`, which the image store refuses by name (`texture_force_degamma_mixed_uses`). Unchanged when no use is force-degamma.
 fn with_degamma_scope(mut uses: ImageUses, pair: &StagePair, v_items: &[Item], p_items: &[Item], t: [u32; 8], array: bool) -> ImageUses {
-    if !uses.degamma {
+    if !uses.degamma && !uses.skip {
         return uses;
     }
     for (o, its) in [(Some(&pair.vertex), v_items), (pair.pixel.as_ref(), p_items)] {
@@ -3926,8 +4031,14 @@ fn with_degamma_scope(mut uses: ImageUses, pair: &StagePair, v_items: &[Item], p
                 _ => continue,
             };
             let u = o.image_uses_of(res);
-            if u.array_form == array && !u.srgb_view() {
-                uses.no_degamma = true;
+            if u.array_form == array {
+                // (The same scope for the UNORM view of a skip-degamma use: a binding of the T# read any other way makes the view `no_skip`.)
+                if uses.degamma && !u.srgb_view() {
+                    uses.no_degamma = true;
+                }
+                if uses.skip && !u.unorm_view() {
+                    uses.no_skip = true;
+                }
             }
         }
     }
@@ -8750,7 +8861,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         // The array form of a T# the draw also reads as a plain image: a key of its own.
                         let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t, false)) { purpose.array_of() } else { purpose };
                         // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
-                        let purpose = if io.image_uses_of(res).srgb_view() { purpose.srgb_of() } else { purpose };
+                        let purpose = io.image_uses_of(res).view_purpose(purpose);
                         if program.bindless {
                             data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampled(s.view, layout, super::bindless::Key::tsharp(&t, purpose)), Some(super::compute::image_num_class(Tsharp::decode(&t).format)?.code()))?;
                         } else {
@@ -8766,7 +8877,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let s = (words, io.uses_of(res, false, program.bindless)?);
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, false)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&s.0, false, s.1.border_dst_sel, s.1.perf_mod)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_full(&s.0, false, s.1.border_dst_sel, s.1.perf_mod, s.1.border_table)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -8780,7 +8891,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let (_, smp) = group.samplers.iter().find(|(k, _)| *k == (s, true)).ok_or(refusal::BINDING_MISMATCH)?;
                         if program.bindless {
                             // The comparing sampler's index is the bind row's second dword (`Translator::sampler_value`).
-                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_perf(&s.0, true, s.1.border_dst_sel, s.1.perf_mod)), None)?;
+                            data[bind_at + tr::BIND_INFO_DWORDS as usize * res + 1] = bindless_index(program, stage, res, Bound::Sampler(*smp, super::bindless::Key::ssharp_full(&s.0, true, s.1.border_dst_sel, s.1.perf_mod, s.1.border_table)), None)?;
                         } else {
                             stage_writes.push(DescWrite::Sampler { binding, sampler: *smp });
                         }
@@ -8828,7 +8939,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                                 let (layout, purpose) = sampled_layout(depth, group.shared.contains(&s.image));
                                 let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t.raw, false)) { purpose.array_of() } else { purpose };
-                                let purpose = if uses.srgb_view() { purpose.srgb_of() } else { purpose };
+                                let purpose = uses.view_purpose(purpose);
                                 known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
                             } else {
                                 failed.push((k as u32, group.table_failed.iter().find(|(k, _)| *k == t.raw).map_or("texture_unresolved", |f| f.1).to_string(), t.base));
@@ -8880,7 +8991,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         let mut slot_of = |key: PairKey| -> Result<u32, &'static str> {
                             let (_, u) = uses.iter().find(|(m, _)| *m == key).ok_or(refusal::BINDING_MISMATCH)?;
                             let (_, smp) = group.samplers.iter().find(|(k, _)| *k == ((words, *u), compare)).ok_or(refusal::BINDING_MISMATCH)?;
-                            let key = super::bindless::Key::ssharp_perf(&words, compare, key.0, u.perf_mod);
+                            let key = super::bindless::Key::ssharp_full(&words, compare, key.0, u.perf_mod, u.border_table);
                             if p.table {
                                 let binding = bindless_binding_of(&program.bindless_slots, stage, p.smp, None).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
                                 self.dev.table_sampler_slot(binding, *smp, key)

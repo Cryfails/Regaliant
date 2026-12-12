@@ -70,6 +70,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
     let mut local_read = vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::default();
     let mut nonseamless = vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT::default();
     let mut bc = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default();
+    let mut custom_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
     let mut stats = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
     let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
     all_on(&mut f11);
@@ -88,6 +89,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
     all_on(&mut local_read);
     all_on(&mut nonseamless);
     all_on(&mut bc);
+    all_on(&mut custom_border);
     all_on(&mut stats);
     all_on(&mut m5);
     let mut m8 = maintenance8::Features::new(true);
@@ -116,6 +118,7 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
             local_read: Some(&mut local_read),
             nonseamless: Some(&mut nonseamless),
             bc_swizzle: Some(&mut bc),
+            custom_border: Some(&mut custom_border),
             stats: Some(&mut stats),
             m5: Some(&mut m5),
             m8: Some(&mut m8),
@@ -134,9 +137,9 @@ fn every_structure(with: impl FnOnce(&mut vk::DeviceCreateInfo<'_>, Vec<i32>)) {
 fn device_digest_states_every_structure_device_creation_chains() {
     every_structure(|dci, t| {
         // 3 core versions, mutable descriptor, robustness2, present id and wait, barycentric, maximal reconvergence and uniform control flow,
-        // early/late fragment tests, pixel interlock, fault, min lod, sliced view of 3D, local read, non-seamless cube map, border colour swizzle, executable properties, maintenance5 (21 with the two
+        // early/late fragment tests, pixel interlock, fault, min lod, sliced view of 3D, local read, non-seamless cube map, border colour swizzle, custom border colour, executable properties, maintenance5 (21 with the two
         // pipeline binaries structures) and the 13 of the shader-object device (with the line rasterization features). A structure added to device creation changes this number.
-        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 9 + 2 + 13, "chain: {t:?}");
+        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 9 + 1 + 2 + 13, "chain: {t:?}");
         // The two structures this piece found unsized: the list restart and depth bias control features.
         assert!(t.contains(&vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceDepthBiasControlFeaturesEXT::STRUCTURE_TYPE.as_raw()));

@@ -38,6 +38,11 @@ use super::direct::plan::{Kind, LoweredResource, Src};
 pub(in crate::gpu::native_pass) const ADDR_MODE: &str = "rres_sampler_addr_mode";
 /// Border colour type 3 (the border colour table): no table is read.
 pub(in crate::gpu::native_pass) const BORDER_TABLE: &str = "rres_sampler_border_table";
+/// Border colour type 3 with a clamp-to-border axis whose colour table entry the caller did not prove (`SampleUses::border_table`). The refusal's field names
+/// why: `border_color_type` (no proof from the caller), `border_table_device`, `border_table_base`, `border_table_unread`, `border_table_device_selected`,
+/// `border_table_format_mixed`, `border_table_device_limit`.
+pub(in crate::gpu::native_pass) const BORDER_TABLE_FIELDS: [&str; 7] = ["border_color_type", "border_table_device", "border_table_base",
+    "border_table_unread", "border_table_device_selected", "border_table_format_mixed", "border_table_device_limit"];
 /// A nonzero S# bit that the decode does not map, or a value it cannot map exactly. The row names the field.
 pub(in crate::gpu::native_pass) const BITS_UNMAPPED: &str = "rres_sampler_bits_unmapped";
 /// The words are valid, and the frozen map holds no sampler for them.
@@ -89,12 +94,84 @@ pub(in crate::gpu::native_pass) const RULE_HINT_ANISO_OVERRIDE: &str = "sampler_
 /// type: Opaque-black, transparent-black, white, use border color ptr", so the pointer is used with type 3 only). With type 3 the
 /// border table refusal (`BORDER_TABLE`) stands, whatever the pointer holds.
 pub(in crate::gpu::native_pass) const RULE_BORDER_PTR_UNUSED: &str = "sampler_border_ptr_unused";
+/// Border colour type 3 (PAL `SQ_TEX_BORDER_COLOR_REGISTER`, the colour is read from the border colour table through `border_color_ptr`) with the colour
+/// proven by the caller (`BorderTable::Colour`): the Vulkan sampler takes it as a custom border colour (`VK_BORDER_COLOR_FLOAT_CUSTOM_EXT` or
+/// `_INT_CUSTOM_EXT`, `VkSamplerCustomBorderColorCreateInfoEXT`). Counted once per distinct S#.
+pub(in crate::gpu::native_pass) const RULE_BORDER_TABLE_COLOUR: &str = "sampler_border_table_colour";
+/// Border colour type 3 on an S# no axis of which addresses with its border (clamp modes 0 to 3; the colour is read only by clamp to border, the
+/// modes 4, 5 and 7 refuse by name): the table is not read and the border is the sampler default (`Border::TransparentBlack`), which no texel reads.
+pub(in crate::gpu::native_pass) const RULE_BORDER_TABLE_UNUSED: &str = "sampler_border_table_unused";
 /// `lod_bias_sec` nonzero with the perf_mod of every T# the sampler is used with the same and known: the secondary bias, scaled by the
 /// T#'s `perf_mod` (`lod_bias_sec_scaled`), is added to the LOD bias of the Vulkan sampler (`mipLodBias`).
 pub(in crate::gpu::native_pass) const RULE_LOD_BIAS_SEC_FOLDED: &str = "sampler_lod_bias_sec_folded";
 /// `force_degamma` (S# word 0 bit 20) set and the caller proved that every image it samples is viewed through the sRGB twin of its format
 /// (`SampleUses::degamma_view`): the sampler is the sampler of the same words with the bit clear, and the sRGB view does the conversion.
 pub(in crate::gpu::native_pass) const RULE_FORCE_DEGAMMA_SRGB_VIEW: &str = "sampler_force_degamma_srgb_view";
+/// S# FILTER_MODE 1 (min) or 2 (max) over a footprint that is one texel (both xy filters point-class, no anisotropy in effect, mip filter none or
+/// point): the minimum or maximum of one texel is that texel, so the sampler is the weighted-average sampler of the same words and needs no
+/// reduction feature. RDNA2 ISA Table 46: "0 = Blend (lerp); 1 = min, 2 = max."
+pub(in crate::gpu::native_pass) const RULE_FILTER_MODE_POINT_IDENTITY: &str = "sampler_filter_mode_point_identity";
+/// FILTER_MODE 1 or 2 over a footprint of more than one texel, chained as `VkSamplerReductionModeCreateInfo` MIN or MAX (Vulkan 1.2 core): the
+/// caller proved `samplerFilterMinmax` and, for every image the S# samples, `SAMPLED_IMAGE_FILTER_MINMAX` (`SampleUses::minmax`).
+pub(in crate::gpu::native_pass) const RULE_FILTER_MODE_MIN: &str = "sampler_filter_mode_min";
+pub(in crate::gpu::native_pass) const RULE_FILTER_MODE_MAX: &str = "sampler_filter_mode_max";
+/// FILTER_MODE 1 or 2 over a footprint of more than one texel on a sampler every use of which is a gather: the sampler is the weighted-average
+/// sampler of the same words (`Minmax::GatherOnly`). RDNA2 ISA MIMG opcodes: "gather 4 single component elements (2x2)": the four texels come
+/// back one by one, so the blend (lerp, min or max of FILTER_MODE) has nothing to combine; Vulkan, Texel Gathering, agrees ("a vector derived
+/// from 4 texels"), the reduction mode being Texel Filtering state. Owner G391: best evidence, the ISA names no filter-mode effect on gather4.
+pub(in crate::gpu::native_pass) const RULE_FILTER_MODE_GATHER_ONLY: &str = "sampler_filter_mode_gather_only";
+/// S# FORCE_UNNORMALIZED (word 0 bit 15; RDNA2 ISA Table 46: "Force address cords to be unorm: 0 = address coordinates are normalized, in [0,1);
+/// 1 = address coordinates are unnormalized:[0,dim)") on a sampler whose every use is proved to be a plain 1D or 2D single-level view
+/// (`SampleUses::unnorm`): the Vulkan sampler has `unnormalizedCoordinates` (Vulkan, VkSamplerCreateInfo: "When unnormalizedCoordinates is
+/// VK_TRUE, the range of the image coordinates used to lookup the texel is in the range of zero to" the image's dimension). Its limits (the
+/// VUIDs `VkSamplerCreateInfo-unnormalizedCoordinates-01072` to `-01077` and the image and function requirements under the member) are kept by
+/// the decode: both filters the mag filter, the mip mode nearest, minLod and maxLod 0, U and V clamp to edge or to border, no anisotropy, no
+/// compare; and by the proof: a 1D or 2D view of one layer and one level, no projection, no offsets.
+pub(in crate::gpu::native_pass) const RULE_FORCE_UNNORMALIZED: &str = "sampler_force_unnormalized";
+/// An S# with FORCE_UNNORMALIZED whose own state had to be made legal for the Vulkan sampler (`RULE_FORCE_UNNORMALIZED` fires too): the min
+/// filter differing from the mag filter (the mag filter wins: lod 0 is magnification, Vulkan "Texel Filtering"; owner G391, best evidence, no
+/// text says which the card takes for unnormalized coordinates), a mip filter or LOD range (the view has the one level, so neither selects
+/// anything), or anisotropy (VUID-01076: off).
+pub(in crate::gpu::native_pass) const RULE_UNNORMALIZED_STATE_LEGALISED: &str = "sampler_unnormalized_state_legalised";
+/// MIP_FILTER 3: PAL `SQ_TEX_MIP_FILTER_POINT_ANISO_ADJ` (`gfx9_plus_merged_enum.h`; Mesa `sid.h` and `gfx10-rsrc.json` name no value): the
+/// point mip filter with the card's own anisotropic LOD adjustment. The adjust is how the card's anisotropic filter picks its LOD (RDNA2 ISA
+/// Table 46 `aniso bias`, `aniso threshold`), which Vulkan leaves to the device as it does for the `HINTS`: the sampler is the point mip filter
+/// sampler of the same words (owner G354 and G391).
+pub(in crate::gpu::native_pass) const RULE_MIP_FILTER_3_POINT_ANISO_ADJ: &str = "sampler_mip_filter_3_point_aniso_adj";
+/// `lod_bias_sec` nonzero with no known `perf_mod` (a T# the CPU does not hold, or images of different `perf_mod` on one sampler object): the
+/// perf_mod every driver writes (`DEFAULT_PERF_MOD`).
+pub(in crate::gpu::native_pass) const RULE_LOD_BIAS_SEC_DEFAULT_PERF_MOD: &str = "sampler_lod_bias_sec_default_perf_mod";
+/// The T# `perf_mod` of a T# the CPU does not hold, or of images that disagree: 4. Mesa writes `PERF_MOD(4)` into every T# it makes (`ac_descriptors.c`:
+/// `S_00A014_PERF_MOD_GFX10(4)`, `S_008F18_PERF_MOD(4)`), so 4 is the value the hardware's own drivers give a T# that asks for no tuning (owner G391:
+/// best evidence, the ISA says only "scaled by T#.perf_modulation"). The scale is `lod_bias_sec_scaled`.
+pub(in crate::gpu::native_pass) const DEFAULT_PERF_MOD: u8 = 4;
+/// FILTER_MODE 3: no AMD text defines it (RDNA2 ISA Table 46 names 0, 1 and 2; Mesa `gfx10-rsrc.json` and PAL `sq_img_samp_t` name the 2-bit
+/// field and no value 3, and no driver writes it). Owner G391 (best evidence, no console): the field's base value 0, blend, as `RULE_Z_FILTER_AS_XY` does for z 3.
+pub(in crate::gpu::native_pass) const RULE_FILTER_MODE_3_AS_BLEND: &str = "sampler_filter_mode_3_as_blend";
+/// MAX_LOD below MIN_LOD with a mip filter: both bounds are the MAX_LOD (`lod_range_fold`). Best evidence (G391; the RDNA2 ISA gives the
+/// fields, u4.8, and no clamp order): the clamp every shading language defines, min(max(lod, MIN_LOD), MAX_LOD), in which MAX_LOD wins for every
+/// lod. Vulkan leaves minLod above maxLod invalid (VUID-VkSamplerCreateInfo-maxLod-01973: "maxLod must be greater than or equal to minLod"), so
+/// the sampler carries the winner as both bounds.
+pub(in crate::gpu::native_pass) const RULE_LOD_RANGE_INVERTED: &str = "sampler_lod_range_inverted";
+/// The sum of the S# LOD biases (s6.8 primary, -32.0 to +31.996, plus the folded secondary, -2.0 to +1.9375) is beyond `maxSamplerLodBias`:
+/// the sampler carries the device limit with the sum's sign. VUID-VkSamplerCreateInfo-mipLodBias-01069: "The absolute value of mipLodBias must
+/// be less than or equal to VkPhysicalDeviceLimits::maxSamplerLodBias"; the Vulkan LOD operation clamps the sampler bias plus the shader bias to
+/// that limit, so a shader-side bias could not carry more. The device's own behaviour for the sum (Vulkan 1.0 requires a limit of at least 2.0).
+pub(in crate::gpu::native_pass) const RULE_LOD_BIAS_DEVICE_MAX: &str = "sampler_lod_bias_device_max";
+/// MAX_ANISO_RATIO 5 to 7: RDNA2 ISA Table 46 names 0 (1:1) to 4 (16:1) and no driver writes more (PAL `GetAnisoRatio`). Best evidence (G391):
+/// the largest defined ratio, 16:1, then `aniso_rule` as for 4 (the device maximum applies).
+pub(in crate::gpu::native_pass) const RULE_ANISO_RATIO_UNDEFINED_AS_16: &str = "sampler_aniso_ratio_undefined_as_16";
+/// `skip_degamma` (word 0 bit 31, "disabled degamma (sRGBLinear) conversion", RDNA2 ISA Table 46) with every image the S# samples a resolved
+/// T# whose format is not sRGB encoded (`SampleUses::no_srgb_views`): there is no conversion to disable, so the bit changes nothing.
+pub(in crate::gpu::native_pass) const RULE_SKIP_DEGAMMA_NO_SRGB_VIEW: &str = "sampler_skip_degamma_no_srgb_view";
+/// `skip_degamma` (S# word 0 bit 31, RDNA2 ISA Table 46: "disabled degamma (sRGBLinear) conversion") on sRGB images, with the caller's proof that
+/// every image the S# samples is viewed through the UNORM couple of its sRGB format (`SampleUses::unorm_view`): the texels are the stored bytes
+/// without the sRGB curve, which Vulkan gives a UNORM view of the same image (a mutable-format image with a format list holding both formats). The
+/// sampler is the sampler of the same words with the bit clear.
+pub(in crate::gpu::native_pass) const RULE_SKIP_DEGAMMA_UNORM_VIEW: &str = "sampler_skip_degamma_unorm_view";
+/// `skip_degamma` and `force_degamma` both set: RDNA2 ISA Table 46 says force makes the format sRGB ("force format to srgb if data_format allows") and skip
+/// disables that conversion, so the bytes are read raw: the UNORM view, as for skip alone. Owner G391: best evidence from the two texts, no console.
+pub(in crate::gpu::native_pass) const RULE_SKIP_DEGAMMA_OVER_FORCE: &str = "sampler_skip_degamma_over_force_degamma";
 /// The startup list holds more distinct samplers than the cap.
 pub(in crate::gpu::native_pass) const CAP: &str = "rres_sampler_cap";
 
@@ -112,7 +189,7 @@ fn refuse<T>(name: &'static str, field: &'static str) -> Result<T, SamplerRefusa
 /// Every field name `decode` can refuse under `BITS_UNMAPPED`, with the refusal name that carries the field:
 /// `rres_sampler_bits_unmapped:<field>`. The names are static strings so a hole row says which S# field refused.
 /// A field not listed keeps the plain `BITS_UNMAPPED` name (never silently another name).
-const BITS_UNMAPPED_NAMED: [(&str, &str); 11] = [
+const BITS_UNMAPPED_NAMED: [(&str, &str); 16] = [
     ("force_unnormalized", "rres_sampler_bits_unmapped:force_unnormalized"),
     ("force_degamma", "rres_sampler_bits_unmapped:force_degamma"),
     ("disable_cube_wrap", "rres_sampler_bits_unmapped:disable_cube_wrap"),
@@ -124,6 +201,13 @@ const BITS_UNMAPPED_NAMED: [(&str, &str); 11] = [
     ("max_aniso_ratio", "rres_sampler_bits_unmapped:max_aniso_ratio"),
     ("lod_bias", "rres_sampler_bits_unmapped:lod_bias"),
     ("max_lod_below_min", "rres_sampler_bits_unmapped:max_lod_below_min"),
+    // The three reasons a min or max filter mode (S# FILTER_MODE 1 or 2 with a footprint of more than one texel) refuses (`filter_verdict`).
+    ("filter_mode_device", "rres_sampler_bits_unmapped:filter_mode_device"),
+    ("filter_mode_compare", "rres_sampler_bits_unmapped:filter_mode_compare"),
+    ("filter_mode_views", "rres_sampler_bits_unmapped:filter_mode_views"),
+    // The two reasons FORCE_UNNORMALIZED refuses beside the views the caller did not prove (`unnorm_verdict`; the views keep the field's own name).
+    ("force_unnormalized_compare", "rres_sampler_bits_unmapped:force_unnormalized_compare"),
+    ("force_unnormalized_address", "rres_sampler_bits_unmapped:force_unnormalized_address"),
 ];
 
 
@@ -173,12 +257,55 @@ pub(in crate::gpu) enum Mip {
     Linear,
 }
 
-/// Border colour type, from s3[30:32): 0 transparent black, 1 opaque black, 2 opaque white. 3 refuses.
+/// Border colour type, from s3[30:32): 0 transparent black, 1 opaque black, 2 opaque white, 3 the border colour table (PAL
+/// `SQ_TEX_BORDER_COLOR_REGISTER`; `SamplerSpec::table` holds the colour the caller read).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::gpu) enum Border {
     TransparentBlack,
     OpaqueBlack,
     OpaqueWhite,
+    Table,
+}
+
+/// The colour of a border colour table entry and the format of the views it is used with, as a `VkSamplerCustomBorderColorCreateInfoEXT` states
+/// them: the four raw 32-bit words (`VkClearColorValue`, float bits for a float view, int or uint bits for an integer view) and the raw
+/// `VkFormat` (0, `VK_FORMAT_UNDEFINED`, where the device enables `customBorderColorWithoutFormat`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::gpu) struct TableColour {
+    pub rgba: [u32; 4],
+    pub format: i32,
+}
+
+/// What the caller proved of the border colour table for an S# of border colour type 3 (`SampleUses::border_table`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::gpu) enum BorderTable {
+    /// Nothing proved (every caller that reads no table): type 3 refuses `border_color_type`, as before.
+    #[default]
+    Unproven,
+    /// No axis of the S# addresses with its border, so the table is not read (`RULE_BORDER_TABLE_UNUSED`).
+    Unneeded,
+    /// The device does not enable `customBorderColors` (`border_table_device`: a named device stop, owner G372).
+    NoDevice,
+    /// The base registers (TA_BC_BASE_ADDR and its HI, or TA_CS_BC_BASE_ADDR for a dispatch) carry no write proof for this command (`border_table_base`).
+    NoBase,
+    /// The entry is not in guest memory the reader holds, or a command of the frame wrote it (`border_table_unread`).
+    Unread,
+    /// The S# is one a shader of the frame wrote: the CPU cannot read the colour a device-resolved S# selects (`border_table_device_selected`).
+    DeviceSelected,
+    /// The images of the S# have different view formats and the device needs the format for a custom colour (`border_table_format_mixed`).
+    FormatMixed,
+    /// The entry was read: its four words and the view format (UNDEFINED where the device allows it).
+    Colour(TableColour),
+}
+
+/// The texel reduction of a sampler, from the S# FILTER_MODE (word 0 bits 30:29). RDNA2 ISA Table 46: "0 = Blend (lerp); 1 = min, 2 = max."
+/// Vulkan: `VkSamplerReductionModeCreateInfo` (core 1.2) `WEIGHTED_AVERAGE`, `MIN`, `MAX`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::gpu) enum Reduction {
+    #[default]
+    Average,
+    Min,
+    Max,
 }
 
 /// The decoded S#: only the game's words, in whole units (lod values in 1/256).
@@ -203,6 +330,14 @@ pub(in crate::gpu) struct SamplerSpec {
     /// clamp according to clamp_x and clamp_y fields", RDNA2 ISA Table 46). Vulkan filters cube maps seamlessly always, unless
     /// the sampler has `VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT` (VK_EXT_non_seamless_cube_map), which is that request.
     pub non_seamless_cube: bool,
+    /// The texel reduction (S# FILTER_MODE): `Average` unless the S# asks for min or max over a footprint of more than one texel and the
+    /// caller proved the device and every view can do it (`filter_verdict`).
+    pub reduction: Reduction,
+    /// S# FORCE_UNNORMALIZED taken as `unnormalizedCoordinates` (`unnorm_verdict` proved the views). The other fields are then the legal state of
+    /// such a sampler: mip filter point, LOD 0 to 0, no anisotropy, min filter as the mag filter, U and V clamp.
+    pub unnormalized: bool,
+    /// The custom border colour of `Border::Table` (zeros for every other border).
+    pub table: TableColour,
 }
 
 /// Fields the decode does not read and cannot map. Any nonzero bit refuses `rres_sampler_bits_unmapped` with the field's
@@ -213,7 +348,8 @@ pub(in crate::gpu) struct SamplerSpec {
 /// border type 3 only).
 const UNMAPPED: [&[(u32, &str)]; 4] = [
     &[
-        // VkSamplerCreateInfo::unnormalizedCoordinates: has shader-side limits nobody has proved here.
+        // VkSamplerCreateInfo::unnormalizedCoordinates, read under `unnorm_verdict` (the caller's proof of the views, the compare flag and the
+        // address modes). The refusal field is the verdict's (`force_unnormalized_compare`, `force_unnormalized` for the views, `force_unnormalized_address`).
         (1 << 15, "force_unnormalized"),
         // RDNA2 ISA Table 46: "force format to srgb if data_format allows": the sampled texels of an 8-bit UNORM view are read as its sRGB twin.
         // Vulkan has no sampler state for it: the route is an sRGB view of the image (`VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and a format list,
@@ -223,14 +359,24 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
         // VK_EXT_non_seamless_cube_map is not enabled.
         // Taken when the device has VK_EXT_non_seamless_cube_map (`SamplerCaps::non_seamless`, `decode_for`).
         (1 << 28, "disable_cube_wrap"),
-        // VkSamplerReductionMode: the key has no image format to prove FILTER_MINMAX.
+        // VkSamplerReductionMode: read under `filter_verdict` (the caller's proof of the device and the views). The refusal field is the
+        // verdict's (`filter_mode_device`, `filter_mode_compare`, `filter_mode_views`).
         (0x3 << 29, "filter_mode"),
         (1 << 31, "skip_degamma"),
     ],
     &[],
     &[],
-    &[(0x3_ffff << 12, "s3_reserved")],
+    // Word 3 bits 12 to 29: no AMD text defines them (see `S3_RESERVED`): inert, counted, not refused.
+    &[],
 ];
+
+/// S# word 3 bits 29:12, no field: RDNA2 ISA Table 46 lists only bits 107:96 (border color ptr) and 127:126 (border color type) of word 3, and
+/// the gfx10 register (Mesa `gfx10-rsrc.json` SQ_IMG_SAMP_WORD3: BORDER_COLOR_PTR 0..11, BORDER_COLOR_TYPE 30..31; PAL `sq_img_samp_t`) names
+/// nothing between. A bit no AMD text defines changes no result that a source shows, so it is inert and counted by name (owner G397;
+/// the covunk precedent).
+pub(in crate::gpu::native_pass) const S3_RESERVED: u32 = 0x3_ffff << 12;
+/// The census name of a nonzero `S3_RESERVED`.
+pub(in crate::gpu::native_pass) const RULE_S3_RESERVED_INERT: &str = "sampler_undefined_bits:s3_reserved";
 
 /// The S# hint fields the card's own filter decides (owner G354). Each is how the hardware filters or tunes, not what the game asks
 /// for, and a Vulkan sampler has no state for it, so the card's own Vulkan sampler does it the PC way: `decode` ignores the value, and
@@ -264,6 +410,11 @@ fn border_type(s: [u32; 4]) -> u32 {
     field(s[3], 30, 2)
 }
 
+/// Whether the S# addresses with its border colour on any axis (a clamp mode of 4 to 7: RDNA2 ISA Table 46; the same test as `images::uses_border`).
+pub(in crate::gpu) fn uses_border_axis(s: [u32; 4]) -> bool {
+    (0..3).any(|axis| (s[0] >> (3 * axis)) & 4 != 0)
+}
+
 /// The S# `lod_bias_sec` field (word 2 bits 19:14), s2.4 signed fixed point (RDNA2 ISA Table 46: "bias added to computed LOD, scaled by
 /// T#.perf_modulation. s2.4"), in sixteenths. Pure.
 pub(in crate::gpu) fn lod_bias_sec_raw(s: [u32; 4]) -> i32 {
@@ -281,6 +432,109 @@ pub(in crate::gpu) fn force_degamma(s: [u32; 4]) -> bool {
 /// `degamma_view`). A caller that makes the sampler before it knows its images may do so for every other S#. Pure.
 pub(in crate::gpu) fn reads_uses(s: [u32; 4]) -> bool {
     (field(s[2], 24, 2) != 0 && !z_filter_is_xy_request(s)) || lod_bias_sec_raw(s) != 0 || force_degamma(s)
+        || (border_type(s) == 3 && uses_border_axis(s))
+        || matches!(filter_mode(s), 1 | 2) || skip_degamma(s) || force_unnormalized(s)
+}
+
+/// The S# `filter_mode` field (word 0 bits 30:29; RDNA2 ISA Table 46: "0 = Blend (lerp); 1 = min, 2 = max."; Mesa `gfx10-rsrc.json`
+/// SQ_IMG_SAMP_WORD0 FILTER_MODE). Pure.
+pub(in crate::gpu) fn filter_mode(s: [u32; 4]) -> u32 {
+    field(s[0], 29, 2)
+}
+
+/// The S# `skip_degamma` bit (word 0 bit 31, RDNA2 ISA Table 46: "disabled degamma (sRGBLinear) conversion"). Pure.
+pub(in crate::gpu) fn skip_degamma(s: [u32; 4]) -> bool {
+    s[0] & (1 << 31) != 0
+}
+
+/// The S# `force_unnormalized` bit (word 0 bit 15, RDNA2 ISA Table 46: "Force address cords to be unorm: 0 = address coordinates are normalized,
+/// in [0,1); 1 = address coordinates are unnormalized:[0,dim)"; Mesa `gfx10-rsrc.json` SQ_IMG_SAMP_WORD0 FORCE_UNNORMALIZED). Pure.
+pub(in crate::gpu) fn force_unnormalized(s: [u32; 4]) -> bool {
+    s[0] & (1 << 15) != 0
+}
+
+/// The refusal field of a FORCE_UNNORMALIZED the sampler cannot carry, or None (the bit is clear, or the Vulkan sampler takes it). In this order:
+/// the sampler compares depth (`force_unnormalized_compare`; VUID-VkSamplerCreateInfo-unnormalizedCoordinates-01077: compareEnable must be
+/// VK_FALSE: no PC way), the views or uses the caller did not prove (the field's own name, `force_unnormalized`: Vulkan wants a 1D or 2D view of one layer
+/// and one level, and no projection or offsets), CLAMP_X or CLAMP_Y that is not clamp-to-edge (2) or clamp-to-border (6) (`force_unnormalized_address`;
+/// VUID-01075; CLAMP_Y is not read for 1D views). Pure.
+fn unnorm_verdict(s: [u32; 4], compare: bool, unnorm: Unnorm) -> Option<&'static str> {
+    if !force_unnormalized(s) {
+        None
+    } else if compare {
+        Some("force_unnormalized_compare")
+    } else if unnorm == Unnorm::Unproven {
+        Some("force_unnormalized")
+    } else if !matches!(field(s[0], 0, 3), 2 | 6) || (unnorm != Unnorm::ViewsOneD && !matches!(field(s[0], 3, 3), 2 | 6)) {
+        Some("force_unnormalized_address")
+    } else {
+        None
+    }
+}
+
+/// Whether the S# samples one texel per fetch under this device: both xy filters point-class (bit 0 clear, aniso classes included: their bit 0
+/// gives the Vulkan filter), no anisotropy in effect (`aniso_rule`), and a mip filter of none or point (one level). The z filter cannot add a
+/// texel: z 1 is point, and a z 2 beside point xy filters takes the xy filters (`RULE_Z_FILTER_AS_XY`). Pure.
+fn one_texel_footprint(s: [u32; 4], caps: SamplerCaps) -> bool {
+    let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
+    mag & 1 == 0 && min & 1 == 0 && matches!(field(s[2], 26, 2), 0 | 1) && aniso_rule(s, caps).0 == 0
+}
+
+/// The words of a FORCE_UNNORMALIZED S# in the state its Vulkan sampler has (`decode_for_with`): the min filter is the mag filter, no mip filter,
+/// no anisotropy ratio. Only the fields the footprint reads. Pure.
+fn unnorm_legal_words(mut s: [u32; 4]) -> [u32; 4] {
+    s[0] &= !(7 << 9);
+    s[2] = (s[2] & !(3 << 22) & !(3 << 26)) | (field(s[2], 20, 2) << 22);
+    s
+}
+
+/// The reduction the S# asks for that a Vulkan sampler must carry. FILTER_MODE 0 and 3 (`RULE_FILTER_MODE_3_AS_BLEND`) are the weighted
+/// average; 1 and 2 over a one-texel footprint are the average too (`RULE_FILTER_MODE_POINT_IDENTITY`: the min or max of one texel is the
+/// texel); 1 and 2 otherwise are `Min` and `Max`. Pure: the words and the device's anisotropy offer.
+pub(in crate::gpu) fn reduction_of(s: [u32; 4], caps: SamplerCaps) -> Reduction {
+    // A FORCE_UNNORMALIZED sampler is made in its legal state (`unnorm_legal_words`), so its footprint is the legal state's.
+    let s = if force_unnormalized(s) { unnorm_legal_words(s) } else { s };
+    match filter_mode(s) {
+        1 if !one_texel_footprint(s, caps) => Reduction::Min,
+        2 if !one_texel_footprint(s, caps) => Reduction::Max,
+        _ => Reduction::Average,
+    }
+}
+
+/// `reduction_of` under what the caller proved of the uses: an S# whose every use is a gather (`Minmax::GatherOnly`) is the average (nothing to
+/// reduce: `RULE_FILTER_MODE_GATHER_ONLY`). Pure.
+pub(in crate::gpu) fn reduction_for(s: [u32; 4], caps: SamplerCaps, uses: SampleUses) -> Reduction {
+    if uses.minmax == Minmax::GatherOnly { Reduction::Average } else { reduction_of(s, caps) }
+}
+
+/// The refusal field of a min or max reduction the caller did not prove, or None when the sampler can carry the reduction (or needs none). In
+/// this order: the device does not offer `samplerFilterMinmax` (`filter_mode_device`; VUID-VkSamplerCreateInfo-pNext-06726: with the feature not
+/// enabled the reduction mode must be VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE), the sampler compares depth (`filter_mode_compare`;
+/// VUID-VkSamplerCreateInfo-compareEnable-01423: with compareEnable the reductionMode must be WEIGHTED_AVERAGE: no PC way), a view or use
+/// the caller did not prove (`filter_mode_views`; formats.txt "VkImage can be used as a sampled image with a min or max VkSamplerReductionMode").
+fn filter_verdict(s: [u32; 4], compare: bool, caps: SamplerCaps, uses: SampleUses) -> Option<&'static str> {
+    if reduction_for(s, caps, uses) == Reduction::Average {
+        None
+    } else if uses.minmax == Minmax::NoDevice {
+        Some("filter_mode_device")
+    } else if compare {
+        Some("filter_mode_compare")
+    } else if uses.minmax != Minmax::Views {
+        Some("filter_mode_views")
+    } else {
+        None
+    }
+}
+
+/// The `VkSamplerReductionModeCreateInfo` of a spec, to chain with `push_next` when `Some` (core Vulkan 1.2; the device feature
+/// `samplerFilterMinmax` was proved when the spec was decoded). None for the weighted average: the create info stays as it always was.
+pub(in crate::gpu) fn reduction_info(spec: &SamplerSpec) -> Option<vk::SamplerReductionModeCreateInfo<'static>> {
+    let mode = match spec.reduction {
+        Reduction::Average => return None,
+        Reduction::Min => vk::SamplerReductionMode::MIN,
+        Reduction::Max => vk::SamplerReductionMode::MAX,
+    };
+    Some(vk::SamplerReductionModeCreateInfo::default().reduction_mode(mode))
 }
 
 /// The T# `perf_mod` a sampler of this S# is scaled by for one image: `Some(perf_mod)` when the S# has a secondary LOD bias and the image's
@@ -442,6 +696,52 @@ pub(in crate::gpu) struct SampleUses {
     /// decode then takes `force_degamma` (word 0 bit 20) as that view and makes the sampler of the words with the bit clear. False for every
     /// caller that has no such views: the decode keeps its refusal of the bit (`rres_sampler_bits_unmapped:force_degamma`).
     pub degamma_view: bool,
+    /// What the caller proved for a min or max filter mode (`filter_verdict`): the device offers the reduction and every image the S# samples
+    /// is viewed in a format that offers it. Read only for an S# whose FILTER_MODE is 1 or 2 over a footprint of more than one texel.
+    pub minmax: Minmax,
+    /// Every image the S# samples is a resolved T# whose format is not sRGB encoded, so the S# `skip_degamma` bit (word 0 bit 31, "disabled
+    /// degamma (sRGBLinear) conversion", RDNA2 ISA Table 46) has no conversion to disable. False for every caller that has no such proof.
+    pub no_srgb_views: bool,
+    /// What the caller proved for FORCE_UNNORMALIZED (`unnorm_verdict`).
+    pub unnorm: Unnorm,
+    /// What the caller proved of the border colour table, read for an S# of border colour type 3 only (`BorderTable`).
+    pub border_table: BorderTable,
+    /// Every image the S# samples is viewed as the UNORM couple of its sRGB format (the caller made the views, `ImageUses::unorm_view`): the decode then
+    /// takes `skip_degamma` (word 0 bit 31) as that view, and makes the sampler of the words with the bit clear. False for every caller without such
+    /// views: the bit keeps its refusal (`rres_sampler_bits_unmapped:skip_degamma`) unless `no_srgb_views` proves it inert.
+    pub unorm_view: bool,
+}
+
+/// What a caller proved for a min or max reduction (`SampleUses::minmax`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::gpu) enum Minmax {
+    /// Nothing proved: a min or max mode refuses `filter_mode_views`.
+    #[default]
+    Unproven,
+    /// The device does not offer `samplerFilterMinmax` (`vk::sampler_filter_minmax`): refuses `filter_mode_device`.
+    NoDevice,
+    /// The device offers it and every image the sampler samples is a plain sampled view whose format has `SAMPLED_IMAGE_FILTER_MINMAX` and
+    /// whose component mapping the device allows, and every use is a plain `image_sample` (or a gather, which the reduction does not touch)
+    /// (`minmax_views_proof`).
+    Views,
+    /// Every use of the sampler is a gather (`image_gather4*`, no compare). A gather returns the four texels of the footprint, none weighted, so
+    /// a reduction has nothing to combine: the sampler is the weighted-average sampler of the same words, and the device and the view formats
+    /// need not offer the reduction (`RULE_FILTER_MODE_GATHER_ONLY`; Vulkan, Texel Gathering: "SPIR-V instructions with Gather in the name
+    /// return a vector derived from 4 texels in the base level of the image view", and the reduction text is in Texel Filtering only).
+    GatherOnly,
+}
+
+/// What a caller proved for S# FORCE_UNNORMALIZED (`SampleUses::unnorm`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::gpu) enum Unnorm {
+    /// Nothing proved: the bit refuses `force_unnormalized`.
+    #[default]
+    Unproven,
+    /// Every use is a plain `image_sample*` or gather without offsets (no projection exists in the MIMG set) of a 1D or 2D T# of one layer and
+    /// one level that the CPU holds, with a MIMG dim of 1D or 2D (`images::minmax::unnorm_proof`).
+    Views,
+    /// `Views`, and every T# is 1D (type 8): the V coordinate selects nothing, so CLAMP_Y is not read.
+    ViewsOneD,
 }
 
 /// Whether the z filter is the same request as the xy filters, so it maps exactly: PAL documents it as used for volume texture filtering,
@@ -497,7 +797,7 @@ pub(in crate::gpu::native_pass) struct UnreadField {
 
 /// Names every nonzero field of a 4-word S# that the decode refuses, in the order `decode` checks them: the unread
 /// fields in word order then field order,
-/// then `max_aniso_ratio` (word 0, the ratio bits) when the ratio is above 4. Pure: it reads only the game's
+/// (a ratio above 4 and the word 3 reserved bits are read now, as named rules). Pure: it reads only the game's
 /// words. `decode` refuses on the first of these; this lists all of them, so a capture of real S# words says which
 /// fields to decode next.
 ///
@@ -511,17 +811,14 @@ pub(in crate::gpu::native_pass) fn unread_fields(s: [u32; 4]) -> Vec<UnreadField
             }
         }
     }
-    // The ratio refuses by the words alone only when it is above 4 (the ISA defines 0 to 4). Every other ratio maps under
-    // `aniso_rule`. (`lod_bias_sec` refuses by the uses, not the words, so it is not listed.)
-    let ratio = field(s[0], 9, 3);
-    if ratio > 4 {
-        out.push(UnreadField { word: 0, name: "max_aniso_ratio", bits: s[0] & (0x7 << 9) });
-    }
+    // (`lod_bias_sec` refuses by the uses, not the words, so it is not listed.)
+    // (`max_aniso_ratio` above 4 is taken as 16:1 now, `RULE_ANISO_RATIO_UNDEFINED_AS_16`; FILTER_MODE 3 is the blend, so it is not listed.)
+    out.retain(|f| !(f.name == "filter_mode" && f.bits >> 29 == 3));
     out
 }
 
 /// The anisotropy of a ratio and the rules that fired: (`maxAnisotropy` or 0 for off, the rules). Pure, from the words and the device
-/// report; never refuses (the ratio above 4 is refused before). Ratio r in 1..=4 asks 2^r. With an aniso-class min filter (2 or 3)
+/// report; never refuses (a ratio above 4 is taken as 4, `RULE_ANISO_RATIO_UNDEFINED_AS_16`). Ratio r in 1..=4 asks 2^r. With an aniso-class min filter (2 or 3)
 /// anisotropy is on (min only: `RULE_ANISO_MIN_ONLY`; the mag filter keeps its own class); with no aniso-class min filter the ratio
 /// is inert (`RULE_ANISO_RATIO_INERT`, or `RULE_ANISO_MAG_ONLY_INERT` when the mag filter is aniso-class). On, the device decides: no
 /// `samplerAnisotropy` is the plain filter (`RULE_ANISO_UNAVAILABLE`), a request above `maxSamplerAnisotropy` is the limit
@@ -529,9 +826,11 @@ pub(in crate::gpu::native_pass) fn unread_fields(s: [u32; 4]) -> Vec<UnreadField
 fn aniso_rule(s: [u32; 4], caps: SamplerCaps) -> (u8, [Option<&'static str>; 2]) {
     let ratio = field(s[0], 9, 3);
     let (mag_class, min_class) = (field(s[2], 20, 2) >= 2, field(s[2], 22, 2) >= 2);
-    if ratio == 0 || ratio > 4 {
+    if ratio == 0 {
         return (0, [None, None]);
     }
+    // Ratio 5 to 7 is not defined (RDNA2 ISA Table 46: 0 to 4): taken as the largest defined ratio, 16:1 (`RULE_ANISO_RATIO_UNDEFINED_AS_16`).
+    let ratio = ratio.min(4);
     if !min_class {
         return (0, [Some(if mag_class { RULE_ANISO_MAG_ONLY_INERT } else { RULE_ANISO_RATIO_INERT }), None]);
     }
@@ -561,13 +860,84 @@ pub(in crate::gpu::native_pass) fn rule_notes(s: [u32; 4], caps: SamplerCaps, us
     if border_type(s) != 3 && field(s[3], 0, 12) != 0 {
         out.push(RULE_BORDER_PTR_UNUSED);
     }
+    if border_type(s) == 3 {
+        match uses.border_table {
+            BorderTable::Unproven => {}
+            _ if !uses_border_axis(s) => out.push(RULE_BORDER_TABLE_UNUSED),
+            BorderTable::Colour(_) => out.push(RULE_BORDER_TABLE_COLOUR),
+            _ => {}
+        }
+    }
     if lod_bias_sec_raw(s) != 0 && uses.perf_mod.is_some() {
         out.push(RULE_LOD_BIAS_SEC_FOLDED);
     }
     if force_degamma(s) && uses.degamma_view {
         out.push(RULE_FORCE_DEGAMMA_SRGB_VIEW);
     }
+    match filter_mode(s) {
+        3 => out.push(RULE_FILTER_MODE_3_AS_BLEND),
+        1 | 2 => match (reduction_of(s, caps), uses.minmax) {
+            (Reduction::Average, _) => out.push(RULE_FILTER_MODE_POINT_IDENTITY),
+            (_, Minmax::GatherOnly) => out.push(RULE_FILTER_MODE_GATHER_ONLY),
+            (Reduction::Min, Minmax::Views) => out.push(RULE_FILTER_MODE_MIN),
+            (Reduction::Max, Minmax::Views) => out.push(RULE_FILTER_MODE_MAX),
+            _ => {}
+        },
+        _ => {}
+    }
+    if skip_degamma(s) && uses.no_srgb_views {
+        out.push(RULE_SKIP_DEGAMMA_NO_SRGB_VIEW);
+    } else if skip_degamma(s) && uses.unorm_view {
+        out.push(RULE_SKIP_DEGAMMA_UNORM_VIEW);
+        if force_degamma(s) {
+            out.push(RULE_SKIP_DEGAMMA_OVER_FORCE);
+        }
+    }
+    if field(s[0], 9, 3) > 4 {
+        out.push(RULE_ANISO_RATIO_UNDEFINED_AS_16);
+    }
+    if field(s[2], 26, 2) == 3 {
+        out.push(RULE_MIP_FILTER_3_POINT_ANISO_ADJ);
+    }
+    if force_unnormalized(s) && uses.unnorm != Unnorm::Unproven {
+        out.push(RULE_FORCE_UNNORMALIZED);
+        if unnorm_state_legalised(s) {
+            out.push(RULE_UNNORMALIZED_STATE_LEGALISED);
+        }
+    }
+    if lod_bias_sec_raw(s) != 0 && uses.perf_mod.is_none() {
+        out.push(RULE_LOD_BIAS_SEC_DEFAULT_PERF_MOD);
+    }
+    if s[3] & S3_RESERVED != 0 {
+        out.push(RULE_S3_RESERVED_INERT);
+    }
+    if let Some(sum) = bias_sum(s, uses) {
+        if bias_exceeds_offer(sum, caps.max_lod_bias) {
+            out.push(RULE_LOD_BIAS_DEVICE_MAX);
+        }
+    }
+    if !lod_order_valid(mip_of(s), field(s[1], 0, 12), field(s[1], 12, 12)) {
+        out.push(RULE_LOD_RANGE_INVERTED);
+    }
     out
+}
+
+/// Whether the S# state of a FORCE_UNNORMALIZED sampler is not one Vulkan allows and the decode makes legal (`RULE_UNNORMALIZED_STATE_LEGALISED`):
+/// the min filter is not the mag filter (by bit 0), a mip filter other than none (or a nonzero MIN_LOD, or a MAX_LOD above 0, that the single
+/// level makes inert), or anisotropy asked (a ratio with an aniso-class min filter). Pure.
+fn unnorm_state_legalised(s: [u32; 4]) -> bool {
+    let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
+    (mag & 1) != (min & 1) || field(s[2], 26, 2) != 0 || field(s[1], 0, 12) != 0 || field(s[1], 12, 12) != 0 || (field(s[0], 9, 3) != 0 && min >= 2)
+}
+
+/// The mip filter of the S# when it is one the decode maps (`Mip::None` for the one that refuses, so the range rule does not fire beside a refusal).
+fn mip_of(s: [u32; 4]) -> Mip {
+    mip_of_field(field(s[2], 26, 2)).unwrap_or(Mip::None)
+}
+
+/// The sum of the S# primary and secondary LOD biases in 1/256 LOD, None when the secondary bias is not proven (the decode refuses it).
+fn bias_sum(s: [u32; 4], uses: SampleUses) -> Option<i32> {
+    Some(primary_bias(s[2]) + secondary_bias_or_default(lod_bias_sec_raw(s), uses.perf_mod))
 }
 
 fn field(v: u32, lo: u32, n: u32) -> u32 {
@@ -647,15 +1017,15 @@ fn check_sampler_ratio<P: EvaluationPolicy>(input: u32, evaluation: &mut Evaluat
 }
 
 #[inline(always)]
-fn decide_sampler_bits<P: EvaluationPolicy>(input: (bool, &str, bool, bool), evaluation: &mut Evaluation<'_, P>) -> bool {
-    match sampler_flag_allowed(input.0, input.1, input.2, input.3) {
+fn decide_sampler_bits<P: EvaluationPolicy>(input: (bool, &str, FlagOffer), evaluation: &mut Evaluation<'_, P>) -> bool {
+    match sampler_flag_allowed(input.0, input.1, input.2) {
         true => rdna::decide!(P, evaluation, "descriptor.ssharp.unmapped_bits.valid", true),
         false => rdna::decide!(P, evaluation, "descriptor.ssharp.unmapped_bits.invalid", false),
     }
 }
 
 #[inline(always)]
-fn check_sampler_bits<P: EvaluationPolicy>(input: (bool, &str, bool, bool), evaluation: &mut Evaluation<'_, P>) -> bool {
+fn check_sampler_bits<P: EvaluationPolicy>(input: (bool, &str, FlagOffer), evaluation: &mut Evaluation<'_, P>) -> bool {
     let result = decide_sampler_bits(input, evaluation);
     rdna::consume_decision!(P, evaluation, "descriptor.ssharp.unmapped_bits.use", result)
 }
@@ -727,10 +1097,20 @@ pub(in crate::gpu) fn decode_for_with(
     s: [u32; 4], compare: bool, caps: SamplerCaps, uses: SampleUses, watch: impl Watch,
 ) -> Result<SamplerSpec, SamplerRefusal> {
     census_note(s, &rule_notes(s, caps, uses));
+    let offer = FlagOffer {
+        non_seamless: caps.non_seamless, degamma_view: uses.degamma_view, no_srgb_views: uses.no_srgb_views, unorm_view: uses.unorm_view,
+        filter_refusal: filter_verdict(s, compare, caps, uses),
+        unnorm_refusal: unnorm_verdict(s, compare, uses.unnorm),
+    };
     for (index, (word, table)) in s.iter().zip(UNMAPPED.iter()).enumerate() {
         for &(mask, name) in *table {
-            if !seal_range!(watch, "descriptor.ssharp.unmapped_bits", 32 * index + mask.trailing_zeros() as usize, (word & mask != 0, name, caps.non_seamless, uses.degamma_view), check_sampler_bits) {
-                return refuse(BITS_UNMAPPED, name);
+            if !seal_range!(watch, "descriptor.ssharp.unmapped_bits", 32 * index + mask.trailing_zeros() as usize, (word & mask != 0, name, offer), check_sampler_bits) {
+                // The min or max reduction names why it refuses (`filter_verdict`).
+                return refuse(BITS_UNMAPPED, match name {
+                    "filter_mode" => offer.filter_refusal.unwrap_or(name),
+                    "force_unnormalized" => offer.unnorm_refusal.unwrap_or(name),
+                    _ => name,
+                });
             }
         }
     }
@@ -740,21 +1120,45 @@ pub(in crate::gpu) fn decode_for_with(
         descriptor_branch!(SamplerAddress, mode.is_some());
         mode.ok_or(SamplerRefusal { name: ADDR_MODE, field: axis })
     };
-    let addr = [addr(0, "clamp_x")?, addr(3, "clamp_y")?, addr(6, "clamp_z")?];
+    let unnormalized = force_unnormalized(s);
+    let mut addr = [addr(0, "clamp_x")?, addr(3, "clamp_y")?, addr(6, "clamp_z")?];
+    // A 1D view has no V axis: the CLAMP_Y of an unnormalized sampler selects nothing and Vulkan wants clamp to edge (VUID-01075).
+    if unnormalized && uses.unnorm == Unnorm::ViewsOneD {
+        addr[1] = Addr::ClampEdge;
+    }
     let border = seal_range!(watch, "descriptor.ssharp.border", 0, border_type(s), check_sampler_border);
     #[cfg(test)]
     descriptor_branch!(SamplerBorder, border.is_some());
-    let Some(border) = border else { return refuse(BORDER_TABLE, "border_color_type") };
+    let mut table = TableColour::default();
+    let border = match border {
+        Some(border) => border,
+        // Type 3: PAL `SQ_TEX_BORDER_COLOR_REGISTER`. The colour is read by clamp to border only (the other modes never return the border, and
+        // the half-border and mirror-once modes refused above), so an S# with no such axis needs no table (`RULE_BORDER_TABLE_UNUSED`); else
+        // the caller's proof of the entry decides (`BorderTable`), and every case it did not prove is a named refusal.
+        None if border_type(s) == 3 && uses.border_table != BorderTable::Unproven && !uses_border_axis(s) => Border::TransparentBlack,
+        None if border_type(s) == 3 => match uses.border_table {
+            BorderTable::Colour(colour) => {
+                table = colour;
+                Border::Table
+            }
+            BorderTable::NoDevice => return refuse(BORDER_TABLE, "border_table_device"),
+            BorderTable::NoBase => return refuse(BORDER_TABLE, "border_table_base"),
+            BorderTable::Unread => return refuse(BORDER_TABLE, "border_table_unread"),
+            BorderTable::DeviceSelected => return refuse(BORDER_TABLE, "border_table_device_selected"),
+            BorderTable::FormatMixed => return refuse(BORDER_TABLE, "border_table_format_mixed"),
+            BorderTable::Unproven | BorderTable::Unneeded => return refuse(BORDER_TABLE, "border_color_type"),
+        },
+        None => return refuse(BORDER_TABLE, "border_color_type"),
+    };
     let mip = seal_range!(watch, "descriptor.ssharp.mip", 0, field(s[2], 26, 2), check_sampler_mip);
     #[cfg(test)]
     descriptor_branch!(SamplerMip, mip.is_some());
-    let Some(mip) = mip else { return refuse(BITS_UNMAPPED, "mip_filter") };
+    let Some(mip) = mip.or_else(|| mip_of_field(field(s[2], 26, 2))) else { return refuse(BITS_UNMAPPED, "mip_filter") };
     let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
     let ratio = field(s[0], 9, 3);
-    if !seal_range!(watch, "descriptor.ssharp.anisotropy", 0, ratio, check_sampler_ratio) {
-        return refuse(BITS_UNMAPPED, "max_aniso_ratio");
-    }
-    // Ratio 0 is 1:1 (anisotropy off). A ratio 1..4 is `aniso_rule`: it never refuses (a named, counted rule).
+    // A ratio above 4 is not defined (the decision is false): it is taken as 16:1 (`RULE_ANISO_RATIO_UNDEFINED_AS_16`), not refused.
+    let _defined = seal_range!(watch, "descriptor.ssharp.anisotropy", 0, ratio, check_sampler_ratio);
+    // Ratio 0 is 1:1 (anisotropy off). A ratio 1..4 (5 to 7 as 4) is `aniso_rule`: it never refuses (a named, counted rule).
     let aniso = seal_range!(watch, "descriptor.ssharp.anisotropy_offer", 0, (s, caps), check_sampler_offer);
     #[cfg(test)]
     if ratio > 0 { descriptor_branch!(SamplerAnisoOffer, aniso != 0); }
@@ -763,30 +1167,64 @@ pub(in crate::gpu) fn decode_for_with(
     let sec_bias = seal_range!(watch, "descriptor.ssharp.pair", 0, (sec, uses.perf_mod), check_sampler_pair);
     #[cfg(test)]
     descriptor_branch!(SamplerPair, sec_bias.is_some());
-    let Some(sec_bias) = sec_bias else {
-        return refuse(BITS_UNMAPPED, "lod_bias_sec");
-    };
-    let lod_bias = primary_bias(s[2]) + sec_bias;
+    // A secondary bias with no known perf_mod is scaled by the perf_mod the drivers write (`DEFAULT_PERF_MOD`, counted), not refused.
+    let sec_bias = sec_bias.unwrap_or_else(|| lod_bias_sec_scaled(sec, DEFAULT_PERF_MOD));
+    let mut lod_bias = primary_bias(s[2]) + sec_bias;
+    // A sum beyond the device's `maxSamplerLodBias` is the limit with the sum's sign (`RULE_LOD_BIAS_DEVICE_MAX`), not a refusal.
     if !descriptor_branch!(SamplerBias, seal_range!(watch, "descriptor.ssharp.lod_bias", 0, (lod_bias, caps.max_lod_bias), check_sampler_bias)) {
-        return refuse(BITS_UNMAPPED, "lod_bias");
+        let limit = lod_bias_limit_256(caps.max_lod_bias);
+        lod_bias = lod_bias.clamp(-limit, limit);
     }
-    let (min_lod, max_lod) = (field(s[1], 0, 12), field(s[1], 12, 12));
+    let (mut min_lod, max_lod) = (field(s[1], 0, 12), field(s[1], 12, 12));
+    // A MAX_LOD below MIN_LOD with a mip filter: both bounds are MAX_LOD (`RULE_LOD_RANGE_INVERTED`), not a refusal.
     if !descriptor_branch!(SamplerLod, seal_range!(watch, "descriptor.ssharp.lod_range", 0, (mip, min_lod, max_lod), check_sampler_lod)) {
-        return refuse(BITS_UNMAPPED, "max_lod_below_min");
+        min_lod = max_lod;
+    }
+    let (mut mag, mut min, mut mip, mut aniso, mut min_lod, mut max_lod) = (mag, min, mip, aniso, min_lod, max_lod);
+    if unnormalized {
+        // The legal Vulkan state of an unnormalized sampler (`RULE_UNNORMALIZED_STATE_LEGALISED`; VUID-01072 to -01076): the one level of the view
+        // (proved) leaves no mip to select, so the mip mode is nearest and LOD 0 to 0; the min filter is the mag filter; no anisotropy.
+        (min, mip, aniso, min_lod, max_lod) = (mag, Mip::Point, 0, 0, 0);
+        mag &= 1;
+        min &= 1;
     }
     Ok(SamplerSpec {
         addr, mag_linear: mag & 1 != 0, min_linear: min & 1 != 0, mip, aniso, lod_bias, min_lod, max_lod, border,
+        unnormalized, table,
         compare, compare_func: field(s[0], 12, 3) as u8, non_seamless_cube: caps.non_seamless && field(s[0], 28, 1) == 1,
+        reduction: reduction_for(s, caps, uses),
     })
 }
 
 #[inline]
-fn sampler_flag_allowed(set: bool, name: &str, non_seamless: bool, degamma_view: bool) -> bool {
-    descriptor_branch!(SamplerBits, permits_flag(name, non_seamless, degamma_view) || !set)
+fn sampler_flag_allowed(set: bool, name: &str, offer: FlagOffer) -> bool {
+    descriptor_branch!(SamplerBits, permits_flag(name, offer) || !set)
 }
 
-fn permits_flag(name: &str, non_seamless: bool, degamma_view: bool) -> bool {
-    (name == "disable_cube_wrap" && non_seamless) || (name == "force_degamma" && degamma_view)
+/// What lets a set S# flag of `UNMAPPED` through (`decode_for`): the device and the caller's proofs. Copy, so the seal site takes it by value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FlagOffer {
+    non_seamless: bool,
+    degamma_view: bool,
+    no_srgb_views: bool,
+    /// The caller's UNORM views of the sRGB images (`SampleUses::unorm_view`): `skip_degamma` is read as that view, and `force_degamma` beside it is
+    /// overridden by it (`RULE_SKIP_DEGAMMA_OVER_FORCE`).
+    unorm_view: bool,
+    /// The refusal field of a min or max reduction that is not proven (`filter_verdict`); None: the FILTER_MODE field is read.
+    filter_refusal: Option<&'static str>,
+    /// The refusal field of a FORCE_UNNORMALIZED that is not proven (`unnorm_verdict`); None: the bit is read.
+    unnorm_refusal: Option<&'static str>,
+}
+
+fn permits_flag(name: &str, offer: FlagOffer) -> bool {
+    match name {
+        "disable_cube_wrap" => offer.non_seamless,
+        "force_degamma" => offer.degamma_view || offer.unorm_view,
+        "filter_mode" => offer.filter_refusal.is_none(),
+        "force_unnormalized" => offer.unnorm_refusal.is_none(),
+        "skip_degamma" => offer.no_srgb_views || offer.unorm_view,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -813,9 +1251,11 @@ pub(in crate::gpu) fn witness_unmapped_flags() {
                     for value in values {
                         let mut raw = [0; 4];
                         raw[index] = value;
+                        // (FILTER_MODE over these all-zero filter words is a one-texel footprint: every value is the average.)
                         let allowed = value == 0 || match name {
                             "force_degamma" => degamma,
                             "disable_cube_wrap" => cube,
+                            "filter_mode" => true,
                             _ => false,
                         };
                         let result = decode_for(raw, false, caps, uses);
@@ -827,6 +1267,23 @@ pub(in crate::gpu) fn witness_unmapped_flags() {
                 }
             }
         }
+    }
+}
+
+/// The AMD name of an S# clamp mode (PAL `SQ_TEX_CLAMP`, `gfx9_plus_merged_enum.h`; RDNA2 ISA Table 46 names the same eight): the name a refusal of
+/// mode 4, 5 or 7 carries. Vulkan's `VkSamplerAddressMode` has no state for them (half border: clamp to the edge up to half a texel past it, then
+/// the border; mirror once with a border colour: `MIRROR_CLAMP_TO_BORDER` is not a core or KHR mode), and a copy of the card's addressing in the
+/// shader is not native, so they stay refused (`ADDR_MODE`, field `clamp_x`, `clamp_y` or `clamp_z`).
+pub(in crate::gpu) fn clamp_mode_name(value: u32) -> &'static str {
+    match value & 7 {
+        0 => "SQ_TEX_WRAP",
+        1 => "SQ_TEX_MIRROR",
+        2 => "SQ_TEX_CLAMP_LAST_TEXEL",
+        3 => "SQ_TEX_MIRROR_ONCE_LAST_TEXEL",
+        4 => "SQ_TEX_CLAMP_HALF_BORDER",
+        5 => "SQ_TEX_MIRROR_ONCE_HALF_BORDER",
+        6 => "SQ_TEX_CLAMP_BORDER",
+        _ => "SQ_TEX_MIRROR_ONCE_BORDER",
     }
 }
 
@@ -859,15 +1316,33 @@ fn mip_mode(value: u32) -> Option<Mip> {
     }
 }
 
+/// The mip filter of the S# word: the defined values 0 to 2 (`mip_mode`) and value 3, PAL `SQ_TEX_MIP_FILTER_POINT_ANISO_ADJ`
+/// (`RULE_MIP_FILTER_3_POINT_ANISO_ADJ`), the point mip filter. (`mip_mode` keeps its decision, value 3 undefined in the ISA, as the ratio does.)
+fn mip_of_field(value: u32) -> Option<Mip> {
+    mip_mode(value).or((value == 3).then_some(Mip::Point))
+}
+
 fn ratio_valid(ratio: u32) -> bool { descriptor_branch!(SamplerRatio, ratio <= 4) }
 
 fn secondary_bias(sec: i32, perf_mod: Option<u8>) -> Option<i32> {
     if sec == 0 { Some(0) } else { perf_mod.map(|k| lod_bias_sec_scaled(sec, k)) }
 }
 
+/// The secondary bias of the S# in 1/256 LOD under what is known of its images: scaled by their `perf_mod`, or by `DEFAULT_PERF_MOD` where none is
+/// known (`RULE_LOD_BIAS_SEC_DEFAULT_PERF_MOD`). Pure.
+fn secondary_bias_or_default(sec: i32, perf_mod: Option<u8>) -> i32 {
+    secondary_bias(sec, perf_mod).unwrap_or_else(|| lod_bias_sec_scaled(sec, DEFAULT_PERF_MOD))
+}
+
 fn primary_bias(word: u32) -> i32 { ((field(word, 0, 14) << 18) as i32) >> 18 }
 
-fn bias_exceeds_offer(bias: i32, offer: f32) -> bool { (bias as f32 / 256.0).abs() > offer }
+fn bias_exceeds_offer(bias: i32, offer: f32) -> bool { bias.unsigned_abs() > lod_bias_limit_256(offer) as u32 }
+
+/// The device's `maxSamplerLodBias` in 1/256 LOD, rounded down (`mipLodBias` is made in 1/256 steps, so the result never exceeds the limit):
+/// 0 for a limit that is negative or NaN (a made-up report; Vulkan requires at least 2.0).
+fn lod_bias_limit_256(limit: f32) -> i32 {
+    if limit >= 0.0 { (limit * 256.0).floor() as i32 } else { 0 }
+}
 
 fn lod_order_valid(mip: Mip, min: u32, max: u32) -> bool { mip == Mip::None || max >= min }
 
@@ -920,11 +1395,27 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
         for &(mask, name) in entries {
             let non_seamless = caps.map(|caps| caps.non_seamless);
             let degamma = uses.map(|u| u.degamma_view);
+            // The reduction verdict needs the words, the device and the caller's proof (`filter_verdict`); skip_degamma needs the proof.
+            let filter_refusal = match (words[0], words[2], caps, uses) {
+                (Some(w0), Some(w2), Some(caps), Some(uses)) => filter_verdict([w0, 0, w2, 0], false, caps, uses),
+                _ => None,
+            };
+            let offer = FlagOffer {
+                non_seamless: non_seamless.unwrap_or(false), degamma_view: degamma.unwrap_or(false),
+                no_srgb_views: uses.is_some_and(|u| u.no_srgb_views), unorm_view: uses.is_some_and(|u| u.unorm_view), filter_refusal,
+                // FORCE_UNNORMALIZED needs the words (the address modes, the compare flag of the recipe row is not known here: false) and the proof.
+                unnorm_refusal: match (words[0], uses) {
+                    (Some(w0), Some(uses)) => unnorm_verdict([w0, 0, 0, 0], false, uses.unnorm),
+                    _ => None,
+                },
+            };
             let outcome = if word.is_some_and(|word| word & mask == 0) {
                 O::Exact(true)
-            } else if (name == "disable_cube_wrap" && non_seamless.is_none()) || (name == "force_degamma" && degamma.is_none()) {
+            } else if (name == "disable_cube_wrap" && non_seamless.is_none()) || (name == "force_degamma" && degamma.is_none())
+                || ((name == "skip_degamma" || name == "force_unnormalized") && uses.is_none())
+                || (name == "filter_mode" && (words[0].is_none() || words[2].is_none() || caps.is_none() || uses.is_none())) {
                 O::Unresolved("sampler_flag_applicability_unproved")
-            } else if sampler_flag_allowed(true, name, non_seamless.unwrap_or(false), degamma.unwrap_or(false)) {
+            } else if sampler_flag_allowed(true, name, offer) {
                 O::NotApplicable("sampler_flag_has_native_equivalent")
             } else {
                 word.map_or(O::MaskEqual { mask, expected: 0 }, |_| O::Exact(false))
@@ -981,8 +1472,6 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
     watch.predicate("rres_sampler::lod_order_valid").record(R::SamplerLod, 0, lod, words[1].map(u64::from), Some(BITS_UNMAPPED));
     match (ratio, words[0], words[2], caps) {
         (Some(0), _, _, _) => watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_anisotropy_disabled"), None, None),
-        (Some(ratio), _, _, _) if !ratio_valid(ratio) =>
-            watch.predicate("rres_sampler::aniso_rule").record(R::SamplerAnisoOffer, 0, O::NotApplicable("sampler_ratio_reserved"), None, None),
         (Some(_), Some(w0), Some(w2), Some(caps)) => {
             // VkSamplerCreateInfo-anisotropyEnable-01070 and
             // VkSamplerCreateInfo-anisotropyEnable-01071.
@@ -1074,8 +1563,57 @@ pub(in crate::gpu) fn create_info(spec: &SamplerSpec) -> vk::SamplerCreateInfo<'
             Border::TransparentBlack => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
             Border::OpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
             Border::OpaqueWhite => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            Border::Table => vk::BorderColor::FLOAT_CUSTOM_EXT,
         })
-        .unnormalized_coordinates(false)
+        .unnormalized_coordinates(spec.unnormalized)
+}
+
+/// The `VkSamplerCustomBorderColorCreateInfoEXT` of a spec whose border is the colour table's, to chain with `push_next` when `Some`; None for every
+/// other border (the create info stays as it always was). Vulkan, VkSamplerCustomBorderColorCreateInfoEXT: `customBorderColor` is "a
+/// VkClearColorValue representing the desired custom sampler border color", `format` "the format of the sampled image view(s). This field may be
+/// VK_FORMAT_UNDEFINED if the customBorderColorWithoutFormat feature is enabled" (VUID-...-format-04014: not UNDEFINED without that feature). The
+/// device feature `customBorderColors` was proved when the spec was decoded (`BorderTable::Colour`). The colour's words are the entry's: float
+/// bits for `FLOAT_CUSTOM_EXT` and int bits for `INT_CUSTOM_EXT` (the caller picks the class, `images::tsharp::sampler_inner`).
+pub(in crate::gpu) fn custom_border_info(spec: &SamplerSpec) -> Option<vk::SamplerCustomBorderColorCreateInfoEXT<'static>> {
+    if spec.border != Border::Table {
+        return None;
+    }
+    Some(vk::SamplerCustomBorderColorCreateInfoEXT::default()
+        .custom_border_color(vk::ClearColorValue { uint32: spec.table.rgba })
+        .format(vk::Format::from_raw(spec.table.format)))
+}
+
+/// The proof a caller gives for the colour table entry of an S# of border colour type 3 that clamps to its border. `entry` is what the reader
+/// found (the four words of the entry, or the name of why it could not read them: `NoBase`, `Unread`), `view_format` the one Vulkan format every
+/// image of the S# is viewed in (None: the images differ, or none is known), `offer` the device's report (`vk::custom_border_offer`). Pure, so a test
+/// states any made-up device. The format is UNDEFINED where the device enables `customBorderColorWithoutFormat` (a colour that fits every view), else the
+/// views' own. Cost: a few compares, once per sampler use of a type 3 S#.
+pub(in crate::gpu) fn border_table_proof(
+    entry: Result<[u32; 4], BorderTable>, view_format: Option<vk::Format>, offer: crate::gpu::vk::CustomBorderOffer,
+) -> BorderTable {
+    if !offer.offered {
+        return BorderTable::NoDevice;
+    }
+    let rgba = match entry {
+        Ok(rgba) => rgba,
+        Err(why) => return why,
+    };
+    if offer.without_format {
+        return BorderTable::Colour(TableColour { rgba, format: vk::Format::UNDEFINED.as_raw() });
+    }
+    match view_format {
+        Some(format) if format != vk::Format::UNDEFINED => BorderTable::Colour(TableColour { rgba, format: format.as_raw() }),
+        _ => BorderTable::FormatMixed,
+    }
+}
+
+/// The byte address of the border colour table entry of an S# (type 3): the base registers' value and the S# `border_color_ptr` (word 3 bits 11:0).
+/// PAL `gfx9BorderColorPalette.cpp`: "TA_BC_BASE_ADDR/TA_CS_BC_BASE_ADDR require 256 byte alignment" and the address is "written in shifted
+/// 256-bit-aligned form" (`Get256BAddrLo` into TA_BC_BASE_ADDR, `Get256BAddrHi` into the HI register, whose ADDRESS field is bits 7:0: Mesa
+/// `gfx103.json`), and `borderColorPalette.cpp`: "Each border color palette entry consists of a 4-component RGBA float vector" (`EntrySize = 4 *
+/// sizeof(float)`), so entry `n` is 16 bytes at `n * 16`. `lo` and `hi` are the two registers as the game wrote them. Pure.
+pub(in crate::gpu) fn border_entry_address(lo: u32, hi: u32, s: [u32; 4]) -> u64 {
+    ((u64::from(hi & 0xff) << 32 | u64::from(lo)) << 8) + u64::from(field(s[3], 0, 12)) * 16
 }
 
 /// The exact key of one engine sampler: the game's 4 words and the recipe's compare flag. Nothing else.
@@ -1311,8 +1849,11 @@ mod tests {
             }
         }
         // The reserved ratios keep their own name; ratio 0 keeps anisotropy off with any filter pair, with no rule.
+        // (A ratio of 5 to 7 is not defined by the ISA: it is taken as 16:1 and counted, `RULE_ANISO_RATIO_UNDEFINED_AS_16`.)
         for ratio in 5..=7u32 {
-            assert_eq!(refusal(decode([ratio << 9, 0, (3 << 22) | (3 << 20), 0], false, CAPS)), (BITS_UNMAPPED, "max_aniso_ratio"));
+            let words = [ratio << 9, 0, (3 << 22) | (3 << 20), 0];
+            assert_eq!(decode(words, false, CAPS).unwrap(), decode([4 << 9, 0, (3 << 22) | (3 << 20), 0], false, CAPS).unwrap());
+            assert_eq!(rule_notes(words, CAPS, SampleUses::default()), [RULE_ANISO_RATIO_UNDEFINED_AS_16]);
         }
         for s2 in [(1 << 22) | (1 << 20), (3 << 22) | (3 << 20), (3 << 22), (3 << 20), 0] {
             let ci = create_info(&decode([0, 0, s2, 0], false, CAPS).unwrap());
@@ -1475,6 +2016,106 @@ mod tests {
         }
     }
 
+    /// Border colour type 3 (PAL `SQ_TEX_BORDER_COLOR_REGISTER`) with a clamp-to-border axis and the entry proved: the sampler takes the table's colour,
+    /// bit for bit, as a custom border (the card's own addressing; no shader copy). The format is the view's own, or UNDEFINED where the device allows it.
+    #[test]
+    fn rres_sampler_border_table_takes_the_table_colour_under_the_proof() {
+        let words = with(with(plain(), 0, 6 | (6 << 3) | (6 << 6)), 3, 3 << 30);
+        let rgba = [0x3f80_0000, 0x3f00_0000, 0x0000_0001, 0xdead_beef];
+        let any = TableColour { rgba, format: vk::Format::UNDEFINED.as_raw() };
+        let spec = decode_for(words, false, CAPS, SampleUses { border_table: BorderTable::Colour(any), ..Default::default() }).unwrap();
+        assert_eq!(spec.border, Border::Table);
+        assert_eq!(spec.table, any);
+        assert_eq!(create_info(&spec).border_color, vk::BorderColor::FLOAT_CUSTOM_EXT);
+        let info = custom_border_info(&spec).unwrap();
+        assert_eq!(unsafe { info.custom_border_color.uint32 }, rgba);
+        assert_eq!(info.format, vk::Format::UNDEFINED);
+        let own = TableColour { rgba, format: vk::Format::R8G8B8A8_UNORM.as_raw() };
+        let spec = decode_for(words, false, CAPS, SampleUses { border_table: BorderTable::Colour(own), ..Default::default() }).unwrap();
+        assert_eq!(custom_border_info(&spec).unwrap().format, vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(rule_notes(words, CAPS, SampleUses { border_table: BorderTable::Colour(own), ..Default::default() }), [RULE_BORDER_TABLE_COLOUR]);
+        // Two entries are two samplers; the same entry in two S# is the same colour.
+        let other = TableColour { rgba: [1, 2, 3, 4], ..own };
+        let spec2 = decode_for(words, false, CAPS, SampleUses { border_table: BorderTable::Colour(other), ..Default::default() }).unwrap();
+        assert_ne!(spec, spec2);
+        // Must change nothing: every other border has no custom chain.
+        for kind in 0..3u32 {
+            let spec = decode(with(words, 3, kind << 30), false, CAPS).unwrap();
+            assert!(custom_border_info(&spec).is_none());
+        }
+        // No clamp-to-border axis: the table is never read (inert, counted) once the caller says so; unproven, it refuses as before.
+        let wrap = with(plain(), 3, 3 << 30);
+        let unneeded = SampleUses { border_table: BorderTable::Unneeded, ..Default::default() };
+        assert_eq!(decode_for(wrap, false, CAPS, unneeded).unwrap().border, Border::TransparentBlack);
+        assert_eq!(rule_notes(wrap, CAPS, unneeded), [RULE_BORDER_TABLE_UNUSED]);
+        assert_eq!(refusal(decode(wrap, false, CAPS)), (BORDER_TABLE, "border_color_type"));
+    }
+
+    /// Every way the table's colour is not proven is a named refusal of its own field (never a default colour).
+    #[test]
+    fn rres_sampler_border_table_proof_failures_refuse_by_name() {
+        let words = with(with(plain(), 0, 6), 3, 3 << 30);
+        for (table, field) in [
+            (BorderTable::Unproven, "border_color_type"),
+            (BorderTable::NoDevice, "border_table_device"),
+            (BorderTable::NoBase, "border_table_base"),
+            (BorderTable::Unread, "border_table_unread"),
+            (BorderTable::DeviceSelected, "border_table_device_selected"),
+            (BorderTable::FormatMixed, "border_table_format_mixed"),
+        ] {
+            assert_eq!(refusal(decode_for(words, false, CAPS, SampleUses { border_table: table, ..Default::default() })), (BORDER_TABLE, field));
+            assert!(BORDER_TABLE_FIELDS.contains(&field));
+        }
+    }
+
+    /// The made-up device report decides the route (G372): no card, vendor or driver key, only the reported feature.
+    #[test]
+    fn custom_border_route_follows_the_made_up_device_report() {
+        use crate::gpu::vk::CustomBorderOffer;
+        let entry = Ok([1, 2, 3, 4]);
+        let rgba = [1, 2, 3, 4];
+        let offer = |offered, without_format| CustomBorderOffer { offered, without_format, max_samplers: 8 };
+        let fmt = Some(vk::Format::R16G16B16A16_SFLOAT);
+        // Absent: a named device stop, whatever the entry is.
+        assert_eq!(border_table_proof(entry, fmt, offer(false, false)), BorderTable::NoDevice);
+        assert_eq!(border_table_proof(entry, fmt, offer(false, true)), BorderTable::NoDevice);
+        // Offered with the format-free feature: UNDEFINED, also where the views differ or are unknown.
+        let free = BorderTable::Colour(TableColour { rgba, format: vk::Format::UNDEFINED.as_raw() });
+        assert_eq!(border_table_proof(entry, fmt, offer(true, true)), free);
+        assert_eq!(border_table_proof(entry, None, offer(true, true)), free);
+        // Offered without it: the view's own format, and a mixed or unknown set of views is named.
+        assert_eq!(border_table_proof(entry, fmt, offer(true, false)), BorderTable::Colour(TableColour { rgba, format: vk::Format::R16G16B16A16_SFLOAT.as_raw() }));
+        assert_eq!(border_table_proof(entry, None, offer(true, false)), BorderTable::FormatMixed);
+        // An entry that was not read keeps its name.
+        assert_eq!(border_table_proof(Err(BorderTable::NoBase), fmt, offer(true, true)), BorderTable::NoBase);
+        assert_eq!(border_table_proof(Err(BorderTable::Unread), fmt, offer(true, false)), BorderTable::Unread);
+        // The report a test sets is what `custom_border_offer` gives.
+        {
+            let _g = crate::mem::test_state::device_report::set_custom_border(true, false, 3);
+            let o = crate::gpu::vk::custom_border_offer();
+            assert_eq!((o.offered, o.without_format, o.max_samplers), (true, false, 3));
+        }
+        {
+            let _g = crate::mem::test_state::device_report::set_custom_border(false, false, 0);
+            assert!(!crate::gpu::vk::custom_border_offer().offered);
+        }
+    }
+
+    /// PAL `gfx9BorderColorPalette.cpp` ("256 byte alignment", `Get256BAddrLo/Hi`) and `borderColorPalette.cpp` (a 16 byte RGBA float entry): the base is the
+    /// two registers in 256 byte units (HI.ADDRESS is 8 bits), the entry is `ptr * 16` from it.
+    #[test]
+    fn border_entry_address_follows_the_256_byte_base_and_16_byte_entries() {
+        let s = |ptr: u32| [0, 0, 0, (3 << 30) | ptr];
+        assert_eq!(border_entry_address(0x10, 0, s(0)), 0x1000);
+        assert_eq!(border_entry_address(0x10, 0, s(5)), 0x1000 + 5 * 16);
+        assert_eq!(border_entry_address(0x10, 0, s(0xfff)), 0x1000 + 0xfff * 16);
+        // The HI register carries address bits 39:32 of the base in 256 byte units.
+        assert_eq!(border_entry_address(0, 1, s(0)), 1 << 40);
+        assert_eq!(border_entry_address(0, 0x1ff, s(0)), 0xff << 40);
+        // The type bits above the ptr do not move it.
+        assert_eq!(border_entry_address(1, 0, [0, 0, 0, 7]), 0x100 + 7 * 16);
+    }
+
     #[test]
     fn rres_sampler_disable_cube_wrap_maps_to_the_non_seamless_flag_where_the_device_has_it() {
         let words = with(plain(), 0, plain()[0] | (1 << 28));
@@ -1491,12 +2132,11 @@ mod tests {
 
     #[test]
     fn rres_sampler_bits_unmapped_names_every_unread_field() {
-        let cases: [(usize, u32, &str); 9] = [
+        let cases: [(usize, u32, &str); 5] = [
             (0, 1 << 15, "force_unnormalized"), (0, 1 << 20, "force_degamma"),
-            (0, 1 << 28, "disable_cube_wrap"), (0, 1 << 29, "filter_mode"), (0, 1 << 31, "skip_degamma"),
-            (3, 1 << 12, "s3_reserved"), (3, 1 << 29, "s3_reserved"),
-            // The secondary LOD bias refuses when no perf_mod is known (`SampleUses::perf_mod`).
-            (2, 1 << 14, "lod_bias_sec"), (2, 1 << 19, "lod_bias_sec"),
+            // (FILTER_MODE 1 over `plain()`'s linear footprint is a min reduction no caller proved.)
+            (0, 1 << 28, "disable_cube_wrap"), (0, 1 << 29, "filter_mode_views"), (0, 1 << 31, "skip_degamma"),
+            // (The secondary LOD bias with no perf_mod known is scaled by `DEFAULT_PERF_MOD`, counted: it no longer refuses.)
         ];
         for (word, bit, name) in cases {
             let words = with(plain(), word, plain()[word] | bit);
@@ -1591,7 +2231,7 @@ mod tests {
         // Several unread fields at once, across words: all named, in word then field order, with their own bits.
         let words = [(1 << 15) | (1 << 31), 0xa << 28, (3 << 24) | (1 << 29) | (1 << 31) | (2 << 22), 0x123 | (1 << 20) | (1 << 14)];
         let got = unread_fields(words);
-        let want = [(0, "force_unnormalized", 1 << 15), (0, "skip_degamma", 1 << 31), (3, "s3_reserved", (1 << 20) | (1 << 14))];
+        let want = [(0, "force_unnormalized", 1 << 15), (0, "skip_degamma", 1 << 31)];
         assert_eq!(got.iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(), want);
         // `decode` refuses with the first name of the list.
         assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, got[0].name));
@@ -1601,11 +2241,14 @@ mod tests {
         // Every mask in the table is named by itself, so no unread bit is missed.
         for (word, table) in UNMAPPED.iter().enumerate() {
             for &(mask, name) in *table {
+                // (FILTER_MODE 3 is the blend, so it is not listed; 1 and 2 are.)
+                let mask = if name == "filter_mode" { 1 << 29 } else { mask };
                 let mut s = [0; 4];
                 s[word] |= mask;
                 assert_eq!(unread_fields(s), vec![UnreadField { word, name, bits: mask }], "{name}");
             }
         }
+        assert!(unread_fields([3 << 29, 0, 0, 0]).is_empty());
         // No PC_FILTER or hint mask overlaps an unread mask, and no two of them overlap.
         for &(word, mask, name, _) in &PC_FILTER {
             assert!(UNMAPPED[word].iter().all(|&(m, _)| m & mask == 0), "{name}");
@@ -1615,14 +2258,12 @@ mod tests {
             assert!(UNMAPPED[h.0].iter().all(|&(m, _)| m & h.1 == 0), "{}", h.2);
             assert!(HINTS.iter().filter(|o| o.0 == h.0).all(|o| o.2 == h.2 || o.1 & h.1 == 0), "{}", h.2);
         }
-        // A ratio above 4 (not defined by the ISA) is listed last, after the unread fields, as `decode` checks it; ratios 0 to 4 are
-        // read whatever the filters (`aniso_rule`) and are never listed.
+        // A ratio above 4 (not defined by the ISA) is read as 16:1 (`aniso_rule`), so it is never listed; nor is any ratio 0 to 4.
         let words = [(5 << 9) | (1 << 15), 0, 0, 0];
-        assert_eq!(unread_fields(words).iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(),
-            [(0, "force_unnormalized", 1 << 15), (0, "max_aniso_ratio", 5 << 9)]);
+        assert_eq!(unread_fields(words).iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(), [(0, "force_unnormalized", 1 << 15)]);
         assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, "force_unnormalized"));
-        assert_eq!(refusal(decode(with(words, 0, 5 << 9), false, CAPS)), (BITS_UNMAPPED, "max_aniso_ratio"));
-        for ratio in 0..=4u32 {
+        assert!(decode(with(words, 0, 5 << 9), false, CAPS).is_ok());
+        for ratio in 0..=7u32 {
             for (mag, min) in [(0u32, 0u32), (1, 1), (2, 0), (0, 2), (3, 3)] {
                 assert!(unread_fields([ratio << 9, 0, (min << 22) | (mag << 20), 0]).is_empty(), "{ratio} {mag} {min}");
             }
@@ -1712,7 +2353,9 @@ mod tests {
     fn rres_sampler_b_fields_still_refuse_by_name() {
         for (word, table) in UNMAPPED.iter().enumerate() {
             for &(mask, name) in *table {
-                assert_eq!(refusal(decode(with(plain(), word, plain()[word] | mask), false, CAPS)), (BITS_UNMAPPED, name), "{name}");
+                // FILTER_MODE 1 over the linear footprint of `plain()` is a min reduction that no caller proved: `filter_mode_views`.
+                let (mask, field) = if name == "filter_mode" { (1 << 29, "filter_mode_views") } else { (mask, name) };
+                assert_eq!(refusal(decode(with(plain(), word, plain()[word] | mask), false, CAPS)), (BITS_UNMAPPED, field), "{name}");
             }
         }
         let both = (3 << 22) | (3 << 20);
@@ -1862,10 +2505,12 @@ mod tests {
             assert_eq!(refusal(decode(words, false, CAPS)), (BORDER_TABLE, "border_color_type"), "ptr {ptr:#x}");
             assert!(!rule_notes(words, CAPS, SampleUses::default()).contains(&RULE_BORDER_PTR_UNUSED), "ptr {ptr:#x}");
         }
-        // The reserved bits beside the pointer still refuse, with any type.
-        for ty in 0..4u32 {
-            assert_eq!(refusal(decode(with(plain(), 3, (ty << 30) | (1 << 12)), false, CAPS)), (BITS_UNMAPPED, "s3_reserved"), "type {ty}");
+        // The undefined bits beside the pointer are inert and counted with types 0 to 2; type 3 still refuses by its own name.
+        for ty in 0..3u32 {
+            assert!(decode(with(plain(), 3, (ty << 30) | (1 << 12)), false, CAPS).is_ok(), "type {ty}");
+            assert!(rule_notes(with(plain(), 3, (ty << 30) | (1 << 12)), CAPS, SampleUses::default()).contains(&RULE_S3_RESERVED_INERT), "type {ty}");
         }
+        assert_eq!(refusal(decode(with(plain(), 3, (3 << 30) | (1 << 12)), false, CAPS)), (BORDER_TABLE, "border_color_type"));
     }
 
     /// `lod_bias_sec` (word 2 bits 19:14, s2.4) is added to the LOD bias, scaled by the T# perf_mod of every image the sampler is used with
@@ -1889,13 +2534,19 @@ mod tests {
                     assert_eq!(got, bias + exact.round() as i32, "sec {sec} bias {bias} k {k}");
                     assert_eq!(rule_notes(words, CAPS, uses(k)).contains(&RULE_LOD_BIAS_SEC_FOLDED), sec != 0, "sec {sec} k {k}");
                 }
-                // No perf_mod known: the name stays, for every nonzero value; zero never needs it.
+                // No perf_mod known (an unheld T#, or images of different perf_mod on one sampler object): scaled by the perf_mod the drivers write
+                // (`DEFAULT_PERF_MOD`), counted by name; zero never needs it. The sampler is the one of that perf_mod.
                 let words = s(sec, bias);
                 if sec == 0 {
                     assert_eq!(decode(words, false, CAPS).unwrap().lod_bias, bias);
+                    assert!(!rule_notes(words, CAPS, SampleUses::default()).contains(&RULE_LOD_BIAS_SEC_DEFAULT_PERF_MOD));
                 } else {
-                    assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, "lod_bias_sec"), "sec {sec}");
-                    assert_eq!(refusal(decode_for(words, false, CAPS, SampleUses::default())), (BITS_UNMAPPED, "lod_bias_sec"));
+                    assert_eq!(decode(words, false, CAPS), decode_for(words, false, CAPS, uses(DEFAULT_PERF_MOD)), "sec {sec}");
+                    assert_eq!(decode_for(words, false, CAPS, SampleUses::default()).unwrap().lod_bias, bias + lod_bias_sec_scaled(raw, DEFAULT_PERF_MOD), "sec {sec}");
+                    let notes = rule_notes(words, CAPS, SampleUses::default());
+                    assert!(notes.contains(&RULE_LOD_BIAS_SEC_DEFAULT_PERF_MOD) && !notes.contains(&RULE_LOD_BIAS_SEC_FOLDED), "sec {sec}");
+                    // With a known perf_mod the default rule does not fire.
+                    assert!(!rule_notes(words, CAPS, uses(3)).contains(&RULE_LOD_BIAS_SEC_DEFAULT_PERF_MOD));
                 }
             }
         }
@@ -1906,8 +2557,8 @@ mod tests {
         // The sum is held to the device's limit, on both signs.
         let tight = SamplerCaps { max_lod_bias: 1.0, ..CAPS };
         assert!(decode_for(s(0x10, 0), false, tight, uses(7)).is_ok());
-        assert_eq!(refusal(decode_for(s(0x10, 1), false, tight, uses(7))), (BITS_UNMAPPED, "lod_bias"));
-        assert_eq!(refusal(decode_for(s(0x30, -256), false, tight, uses(7))), (BITS_UNMAPPED, "lod_bias"));
+        assert_eq!(decode_for(s(0x10, 1), false, tight, uses(7)).unwrap().lod_bias, 256);
+        assert_eq!(decode_for(s(0x30, -256), false, tight, uses(7)).unwrap().lod_bias, -256);
         // The perf_mod of the T#s: one value for all uses, else none.
         let t = |k: u32| { let mut t = [0u32; 8]; t[5] = k << 20; t };
         assert_eq!((t_perf_mod(&t(7)), t_perf_mod(&t(0)), t_perf_mod(&[0xffff_ffff; 8])), (7, 0, 7));
@@ -1926,30 +2577,39 @@ mod tests {
     /// filter and as unused: `rres_sampler_hint_fields_decode_as_zero_and_are_counted_by_name`); desc-0116 MIP_FILTER 3 refuses.
     #[test]
     fn rres_sampler_every_undefined_or_unmapped_value_of_a_field_refuses_by_its_name() {
+        // Ratio 5 to 7 is the ratio 4 sampler, counted (owner G397, best evidence G391).
         for ratio in 5..8u32 {
             for s2 in [0, (3 << 22) | (3 << 20), (1 << 22) | (1 << 20)] {
-                assert_eq!(refusal(decode([ratio << 9, 0, s2, 0], false, CAPS)), (BITS_UNMAPPED, "max_aniso_ratio"), "ratio {ratio}");
+                assert_eq!(decode([ratio << 9, 0, s2, 0], false, CAPS), decode([4 << 9, 0, s2, 0], false, CAPS), "ratio {ratio}");
             }
         }
-        for mode in 1..4u32 {
-            assert_eq!(refusal(decode(with(plain(), 0, plain()[0] | (mode << 29)), false, CAPS)), (BITS_UNMAPPED, "filter_mode"), "mode {mode}");
+        // FILTER_MODE 1 and 2 over a footprint of more than one texel need the caller's proof; 3 is the blend.
+        for mode in 1..3u32 {
+            assert_eq!(refusal(decode(with(plain(), 0, plain()[0] | (mode << 29)), false, CAPS)), (BITS_UNMAPPED, "filter_mode_views"), "mode {mode}");
         }
+        assert_eq!(decode(with(plain(), 0, plain()[0] | (3 << 29)), false, CAPS), decode(plain(), false, CAPS));
         for v in 1..16u32 {
             assert!(decode(with(plain(), 1, plain()[1] | (v << 28)), false, CAPS).is_ok(), "perf_z {v}");
         }
         for bit in 0..12 {
             assert!(decode(with(plain(), 3, 1 << bit), false, CAPS).is_ok(), "bit {bit}");
         }
+        // The word 3 bits no AMD text defines (12 to 29) are inert and counted (`RULE_S3_RESERVED_INERT`).
         for bit in 12..30 {
-            assert_eq!(refusal(decode(with(plain(), 3, 1 << bit), false, CAPS)), (BITS_UNMAPPED, "s3_reserved"), "bit {bit}");
+            assert_eq!(decode(with(plain(), 3, 1 << bit), false, CAPS), decode(plain(), false, CAPS), "bit {bit}");
+            assert_eq!(rule_notes(with(plain(), 3, 1 << bit), CAPS, SampleUses::default()), [RULE_S3_RESERVED_INERT], "bit {bit}");
         }
-        assert_eq!(refusal(decode(with(plain(), 2, (3 << 26) | (1 << 22) | (1 << 20)), false, CAPS)), (BITS_UNMAPPED, "mip_filter"));
-        // The lod bias bound is the device's: a bias at the limit maps, one step past it refuses, on both signs (desc-0108).
+        // MIP_FILTER 3 (PAL `SQ_TEX_MIP_FILTER_POINT_ANISO_ADJ`) is the point mip filter, counted.
+        let three = decode(with(plain(), 2, (3 << 26) | (1 << 22) | (1 << 20)), false, CAPS).unwrap();
+        assert_eq!(three, decode(with(plain(), 2, (1 << 26) | (1 << 22) | (1 << 20)), false, CAPS).unwrap());
+        // The lod bias bound is the device's: a bias at the limit maps as it is, one step past it is the limit, on both signs (desc-0108).
         let limit = SamplerCaps { max_lod_bias: 2.0, ..CAPS };
         for bias in [512i32, -512] {
-            assert!(decode(with(plain(), 2, plain()[2] | (bias as u32 & 0x3fff)), false, limit).is_ok(), "{bias}");
+            assert_eq!(decode(with(plain(), 2, plain()[2] | (bias as u32 & 0x3fff)), false, limit).unwrap().lod_bias, bias);
             let past = bias + bias.signum();
-            assert_eq!(refusal(decode(with(plain(), 2, plain()[2] | (past as u32 & 0x3fff)), false, limit)), (BITS_UNMAPPED, "lod_bias"), "{past}");
+            let words = with(plain(), 2, plain()[2] | (past as u32 & 0x3fff));
+            assert_eq!(decode(words, false, limit).unwrap().lod_bias, bias, "{past}");
+            assert_eq!(rule_notes(words, limit, SampleUses::default()), [RULE_LOD_BIAS_DEVICE_MAX], "{past}");
         }
     }
 
@@ -1998,24 +2658,27 @@ mod tests {
     #[test]
     fn rres_sampler_ratio_refusal_is_counted_as_bits_unmapped() {
         let (store, _) = SamplerStore::build([(plain(), false)], CAPS, 4, &mut |_| Ok(vk::Sampler::from_raw(9))).unwrap();
-        assert_eq!(refusal(store.get(with(plain(), 0, 5 << 9), false)), (BITS_UNMAPPED, "max_aniso_ratio"));
-        assert_eq!(refusal(store.get(with(plain(), 0, 7 << 9), true)), (BITS_UNMAPPED, "max_aniso_ratio"));
+        // A ratio above 4 decodes now (as 16:1): a miss in the store is `rres_sampler_unlisted`, not a ratio refusal.
+        assert_eq!(refusal(store.get(with(plain(), 0, 5 << 9), false)), (UNLISTED, "words"));
+        assert_eq!(refusal(store.get(with(plain(), 0, 7 << 9), true)), (UNLISTED, "words"));
         assert_eq!(refusal(store.get(with(plain(), 0, 2 << 9), false)), (UNLISTED, "words"));
-        assert_eq!(store.refused().map(|(_, n)| n), [0, 0, 2, 1]);
+        assert_eq!(refusal(store.get(with(plain(), 0, 1 << 15), false)), (BITS_UNMAPPED, "force_unnormalized"));
+        assert_eq!(store.refused().map(|(_, n)| n), [0, 0, 1, 3]);
     }
 
     #[test]
     fn rres_sampler_values_it_cannot_map_refuse_as_bits_unmapped() {
-        assert_eq!(refusal(decode(with(plain(), 2, (3 << 26) | (1 << 22)), false, CAPS)), (BITS_UNMAPPED, "mip_filter"));
-        assert_eq!(refusal(decode(with(plain(), 0, 5 << 9), false, CAPS)), (BITS_UNMAPPED, "max_aniso_ratio"));
+        assert_eq!(decode(with(plain(), 2, (3 << 26) | (1 << 22)), false, CAPS).unwrap().mip, Mip::Point);
+        assert_eq!(decode(with(plain(), 0, 5 << 9), false, CAPS), decode(with(plain(), 0, 4 << 9), false, CAPS));
         // Ratio 16 over a device that takes 8 is the device's 8, counted (`sampler_aniso_device_max`).
         let small = SamplerCaps { max_anisotropy: 8.0, ..CAPS };
         assert_eq!(decode([4 << 9, 0, 3 << 22, 0], false, small).unwrap().aniso, 8);
-        // A bias of -20 (the old core clamped it to -15).
+        // A bias of -20 over a device limit of 15 is -15 (`RULE_LOD_BIAS_DEVICE_MAX`): the device's own clamp of the sum.
         let words = with(plain(), 2, plain()[2] | ((-20i32 * 256) as u32 & 0x3fff));
-        assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, "lod_bias"));
-        // Max lod under min lod (the old core raised it to min lod).
-        assert_eq!(refusal(decode([0, 512 | (256 << 12), (2 << 26) | (1 << 22) | (1 << 20), 0], false, CAPS)), (BITS_UNMAPPED, "max_lod_below_min"));
+        assert_eq!(decode(words, false, CAPS).unwrap().lod_bias, -15 * 256);
+        // Max lod under min lod with a mip filter: both bounds are the max lod (`RULE_LOD_RANGE_INVERTED`).
+        let inverted = decode([0, 512 | (256 << 12), (2 << 26) | (1 << 22) | (1 << 20), 0], false, CAPS).unwrap();
+        assert_eq!((inverted.min_lod, inverted.max_lod, lod_interval(&inverted)), (256, 256, (256, 256)));
         // With mip filter none the max lod word is not used.
         assert!(decode([0, 512 | (256 << 12), (1 << 22) | (1 << 20), 0], false, CAPS).is_ok());
     }
@@ -2127,7 +2790,7 @@ mod tests {
         assert!(rule_notes(clear, CAPS, proof).is_empty());
         assert_eq!(decode_for(clear, false, CAPS, proof).unwrap(), decode(clear, false, CAPS).unwrap());
         // Every other unread field still refuses beside it, in the order of the table: the proof reads the one bit only.
-        for (word, bit, name) in [(0usize, 1u32 << 15, "force_unnormalized"), (0, 1 << 28, "disable_cube_wrap"), (0, 1 << 29, "filter_mode"), (0, 1 << 31, "skip_degamma"), (3, 1 << 12, "s3_reserved")] {
+        for (word, bit, name) in [(0usize, 1u32 << 15, "force_unnormalized"), (0, 1 << 28, "disable_cube_wrap"), (0, 1 << 29, "filter_mode_views"), (0, 1 << 31, "skip_degamma")] {
             let words = with(set, word, set[word] | bit);
             assert_eq!(refusal(decode_for(words, false, CAPS, proof)), (BITS_UNMAPPED, name), "word {word} bit {bit:#x}");
         }
@@ -2157,5 +2820,355 @@ mod tests {
         assert_eq!((full.lod_bias, none.lod_bias), (256, 0));
         // A field that has no bias is never read for the proof of a perf_mod: the plain S# is one spec for every image.
         assert_eq!(decode_for(plain(), false, CAPS, SampleUses { perf_mod: Some(3), ..Default::default() }).unwrap(), decode(plain(), false, CAPS).unwrap());
+    }
+
+    // ---- covdesc2s: FILTER_MODE, LOD clamp order, LOD bias past the device limit, undefined bits ----
+
+    /// A point-filtered sampler with the given mip filter and S# words, for the one-texel footprint.
+    fn point(mode: u32, mip: u32) -> [u32; 4] { [mode << 29, 0, mip << 26, 0] }
+
+    /// FILTER_MODE 0 changes nothing: the spec is the weighted average, `reduction_info` is none, the create info has no chain, for every
+    /// S# the saves hold (the real Spot words) and for `plain()` (must-change-nothing case, row 0028).
+    #[test]
+    fn rres_sampler_filter_mode_zero_changes_nothing() {
+        for words in REAL_SPOT_WORDS.iter().map(|w| w.0).chain([plain(), [0; 4]]) {
+            for compare in [false, true] {
+                let spec = decode(words, compare, CAPS).unwrap();
+                assert_eq!(spec.reduction, Reduction::Average, "{words:08x?}");
+                assert!(reduction_info(&spec).is_none());
+                assert!(create_info(&spec).p_next.is_null());
+                assert!(rule_notes(words, CAPS, SampleUses::default()).iter().all(|r| !r.starts_with("sampler_filter_mode")));
+            }
+        }
+    }
+
+    /// FILTER_MODE 1 and 2 over a one-texel footprint (both xy filters point-class, no anisotropy in effect, mip none or point) is the
+    /// weighted-average sampler of the same words, counted, with no proof and no device feature; every other footprint is a min or max
+    /// reduction that needs the proof (RDNA2 ISA Table 46: "0 = Blend (lerp); 1 = min, 2 = max").
+    #[test]
+    fn rres_sampler_filter_mode_over_one_texel_is_the_average_and_counted() {
+        for mode in 1..=2u32 {
+            for mag in 0..4u32 {
+                for min in 0..4u32 {
+                    for mip in 0..3u32 {
+                        for ratio in 0..=4u32 {
+                            let words = [(mode << 29) | (ratio << 9), 0, (mag << 20) | (min << 22) | (mip << 26), 0];
+                            let aniso_on = aniso_rule(words, CAPS).0 != 0;
+                            let one_texel = mag & 1 == 0 && min & 1 == 0 && mip < 2 && !aniso_on;
+                            let why = format!("mode {mode} mag {mag} min {min} mip {mip} ratio {ratio}");
+                            assert_eq!(reduction_of(words, CAPS) == Reduction::Average, one_texel, "{why}");
+                            let got = decode(words, false, CAPS);
+                            if one_texel {
+                                let spec = got.unwrap();
+                                assert_eq!(spec, decode(with(words, 0, words[0] & !(3 << 29)), false, CAPS).unwrap(), "{why}");
+                                assert!(reduction_info(&spec).is_none());
+                                assert!(rule_notes(words, CAPS, SampleUses::default()).contains(&RULE_FILTER_MODE_POINT_IDENTITY), "{why}");
+                            } else {
+                                assert_eq!(refusal(got), (BITS_UNMAPPED, "filter_mode_views"), "{why}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A min or max reduction over more than one texel: the sampler carries `VkSamplerReductionModeCreateInfo` only under the caller's proof
+    /// (`Minmax::Views`) without a depth compare; otherwise the refusal field names why (device, compare, views).
+    #[test]
+    fn rres_sampler_filter_mode_min_and_max_follow_the_proof() {
+        for (mode, want_mode, rule) in [(1u32, vk::SamplerReductionMode::MIN, RULE_FILTER_MODE_MIN), (2, vk::SamplerReductionMode::MAX, RULE_FILTER_MODE_MAX)] {
+            let words = with(plain(), 0, mode << 29);
+            for minmax in [Minmax::Unproven, Minmax::NoDevice, Minmax::Views, Minmax::GatherOnly] {
+                for compare in [false, true] {
+                    let uses = SampleUses { minmax, ..Default::default() };
+                    let got = decode_for(words, compare, CAPS, uses);
+                    let field = match (minmax, compare) {
+                        (Minmax::NoDevice, _) => Some("filter_mode_device"),
+                        (_, true) if minmax != Minmax::GatherOnly => Some("filter_mode_compare"),
+                        (Minmax::Unproven, false) => Some("filter_mode_views"),
+                        (Minmax::Views, false) => None,
+                        (Minmax::GatherOnly, _) => None,
+                        (_, true) => unreachable!(),
+                    };
+                    match field {
+                        Some(field) => assert_eq!(refusal(got), (BITS_UNMAPPED, field), "mode {mode} {minmax:?} compare {compare}"),
+                        None if minmax == Minmax::GatherOnly => {
+                            // Every use a gather: the sampler is the average sampler of the same words (no reduction chained), counted by name.
+                            let spec = got.unwrap();
+                            assert_eq!((spec.reduction, reduction_info(&spec).is_none()), (Reduction::Average, true));
+                            assert!(rule_notes(words, CAPS, uses).contains(&RULE_FILTER_MODE_GATHER_ONLY));
+                        }
+                        None => {
+                            let spec = got.unwrap();
+                            let info = reduction_info(&spec).unwrap();
+                            assert_eq!(info.reduction_mode, want_mode);
+                            assert_eq!(spec.reduction, if mode == 1 { Reduction::Min } else { Reduction::Max });
+                            assert!(rule_notes(words, CAPS, uses).contains(&rule));
+                            // The rest of the sampler is the sampler of the average.
+                            let plain_spec = decode(plain(), false, CAPS).unwrap();
+                            assert_eq!(SamplerSpec { reduction: Reduction::Average, ..spec }, plain_spec);
+                        }
+                    }
+                }
+            }
+        }
+        // The refusal names are counted under the field list (`refusal_name`).
+        for f in ["filter_mode_device", "filter_mode_compare", "filter_mode_views"] {
+            assert_eq!(refusal_name(SamplerRefusal { name: BITS_UNMAPPED, field: f }), format!("{BITS_UNMAPPED}:{f}"));
+        }
+        // An aniso-class min filter in effect is a footprint of more than one texel; with the anisotropy switched off by the device it is not.
+        let aniso = [(1 << 29) | (2 << 9), 0, 2 << 22, 0];
+        assert_eq!(reduction_of(aniso, CAPS), Reduction::Min);
+        assert_eq!(reduction_of(aniso, SamplerCaps { anisotropy: false, ..CAPS }), Reduction::Average);
+    }
+
+    /// FILTER_MODE 3 is not defined by any AMD text: the blend, counted, whatever else the S# says (owner G391).
+    #[test]
+    fn rres_sampler_filter_mode_three_is_the_blend_and_counted() {
+        for words in [plain(), point(0, 0), [0, 0, (3 << 22) | (3 << 20) | (2 << 26), 0]] {
+            let three = with(words, 0, words[0] | (3 << 29));
+            assert_eq!(decode(three, false, CAPS), decode(words, false, CAPS));
+            assert_eq!(decode(three, true, CAPS), decode(words, true, CAPS));
+            assert_eq!(rule_notes(three, CAPS, SampleUses::default()), [RULE_FILTER_MODE_3_AS_BLEND]);
+        }
+    }
+
+    /// MAX_LOD below MIN_LOD with a mip filter: the clamp min(max(lod, MIN_LOD), MAX_LOD), so both bounds are MAX_LOD (best evidence, G391);
+    /// ordered ranges and mip filter none are unchanged; the interval agrees; counted (row 0029).
+    #[test]
+    fn rres_sampler_inverted_lod_range_folds_to_the_max_lod() {
+        for mip in 0..3u32 {
+            for (min, max) in [(512u32, 256u32), (4095, 4094), (1, 0), (0, 0), (0, 4095), (4095, 4095), (256, 256)] {
+                let words = [0, min | (max << 12), mip << 26, 0];
+                let spec = decode(words, false, CAPS).unwrap();
+                let inverted = mip != 0 && max < min;
+                if inverted {
+                    assert_eq!((spec.min_lod, spec.max_lod), (max, max), "mip {mip} {min} {max}");
+                    assert_eq!(lod_interval(&spec), (max, max));
+                    let ci = create_info(&spec);
+                    assert_eq!((ci.min_lod, ci.max_lod), (max as f32 / 256.0, max as f32 / 256.0));
+                    assert!(ci.max_lod >= ci.min_lod, "VUID-VkSamplerCreateInfo-maxLod-01973");
+                    assert!(rule_notes(words, CAPS, SampleUses::default()).contains(&RULE_LOD_RANGE_INVERTED));
+                } else {
+                    assert_eq!((spec.min_lod, spec.max_lod), (min, max), "mip {mip} {min} {max}");
+                    assert!(!rule_notes(words, CAPS, SampleUses::default()).contains(&RULE_LOD_RANGE_INVERTED));
+                }
+                // Mip filter none keeps the `min + 0.25` recipe.
+                if mip == 0 {
+                    assert_eq!(lod_interval(&spec), (min, min + 64));
+                }
+            }
+        }
+        // The rule is counted once per distinct S#.
+        let mut c = FilterCensus::default();
+        let words = [0, 512 | (256 << 12), 2 << 26, 0];
+        c.note_rules(words, &rule_notes(words, CAPS, SampleUses::default()));
+        c.note_rules(words, &rule_notes(words, CAPS, SampleUses::default()));
+        assert!(c.take_line().ends_with(&format!("; rules {RULE_LOD_RANGE_INVERTED}=1")));
+    }
+
+    /// LOD bias past the device limit: the sum (s6.8 primary, -32.0 to +31.996, with the secondary bias at perf_mod 7) is the limit with its
+    /// sign, never above `maxSamplerLodBias` (VUID-VkSamplerCreateInfo-mipLodBias-01069), unchanged at and inside the limit, for every limit
+    /// the made-up reports give including a negative or NaN one (row 0030).
+    #[test]
+    fn rres_sampler_lod_bias_is_held_to_the_device_limit() {
+        let all = SampleUses { perf_mod: Some(7), ..Default::default() };
+        for limit in [2.0f32, 15.996, 16.0, 0.0, f32::NAN, -1.0, 1000.0] {
+            let caps = SamplerCaps { max_lod_bias: limit, ..CAPS };
+            let l = lod_bias_limit_256(limit);
+            assert!(l >= 0 && (l as f32) / 256.0 <= limit.max(0.0) || limit.is_nan() && l == 0, "limit {limit}");
+            for (primary, sec) in [(-8192i32, 0i32), (-513, 0), (-512, 0), (0, 0), (512, 0), (513, 0), (8191, 0), (8191, 31), (-8192, -32), (0, 31), (0, -32)] {
+                let words = [0, 0, (primary as u32 & 0x3fff) | ((sec as u32 & 0x3f) << 14), 0];
+                let sum = primary + lod_bias_sec_scaled(sec, 7);
+                let spec = decode_for(words, false, caps, all).unwrap();
+                let want = sum.clamp(-l, l);
+                assert_eq!(spec.lod_bias, want, "limit {limit} primary {primary} sec {sec}");
+                assert!(create_info(&spec).mip_lod_bias.abs() <= limit.max(0.0) || limit.is_nan() && spec.lod_bias == 0);
+                assert_eq!(rule_notes(words, caps, all).contains(&RULE_LOD_BIAS_DEVICE_MAX), sum.abs() > l, "limit {limit} sum {sum}");
+                if sum.abs() <= l {
+                    assert_eq!(spec.lod_bias, sum);
+                }
+            }
+        }
+    }
+
+    /// S# word 3 bits 29:12 have no AMD definition: every bit is inert and counted, none changes the spec.
+    #[test]
+    fn rres_sampler_s3_undefined_bits_are_inert_and_counted() {
+        for bit in 12..30u32 {
+            let words = with(plain(), 3, 1 << bit);
+            assert_eq!(decode(words, false, CAPS), decode(plain(), false, CAPS));
+            assert_eq!(rule_notes(words, CAPS, SampleUses::default()), [RULE_S3_RESERVED_INERT]);
+        }
+        assert!(rule_notes(plain(), CAPS, SampleUses::default()).is_empty());
+        assert_eq!(rule_notes(with(plain(), 3, S3_RESERVED), CAPS, SampleUses::default()), [RULE_S3_RESERVED_INERT]);
+    }
+
+    /// SKIP_DEGAMMA with every image a non-sRGB view has no conversion to disable: inert and counted; without the proof, or beside
+    /// force_degamma without its view proof, it refuses by name as before.
+    #[test]
+    fn rres_sampler_skip_degamma_is_inert_without_an_srgb_view() {
+        let set = with(plain(), 0, plain()[0] | (1 << 31));
+        let proof = SampleUses { no_srgb_views: true, ..Default::default() };
+        assert_eq!(refusal(decode(set, false, CAPS)), (BITS_UNMAPPED, "skip_degamma"));
+        assert_eq!(decode_for(set, false, CAPS, proof).unwrap(), decode(plain(), false, CAPS).unwrap());
+        assert_eq!(rule_notes(set, CAPS, proof), [RULE_SKIP_DEGAMMA_NO_SRGB_VIEW]);
+        assert!(rule_notes(plain(), CAPS, proof).is_empty());
+        // With force_degamma: refused without its own proof, taken with it.
+        let both = with(set, 0, set[0] | (1 << 20));
+        assert_eq!(refusal(decode_for(both, false, CAPS, proof)), (BITS_UNMAPPED, "force_degamma"));
+        let full = SampleUses { degamma_view: true, ..proof };
+        assert!(decode_for(both, false, CAPS, full).is_ok());
+        assert!(reads_uses(set) && reads_uses(with(plain(), 0, 1 << 29)) && !reads_uses(plain()));
+    }
+
+    /// SKIP_DEGAMMA with every image the UNORM view of its sRGB image (`SampleUses::unorm_view`): the plain sampler of the same words, rule counted. Beside
+    /// force_degamma the UNORM view wins (skip disables the conversion; G391 best evidence), also counted. Without the proof nothing changes.
+    #[test]
+    fn rres_sampler_skip_degamma_takes_the_unorm_view_and_is_counted() {
+        let set = with(plain(), 0, plain()[0] | (1 << 31));
+        let view = SampleUses { unorm_view: true, ..Default::default() };
+        assert_eq!(decode_for(set, false, CAPS, view).unwrap(), decode(plain(), false, CAPS).unwrap());
+        assert_eq!(rule_notes(set, CAPS, view), [RULE_SKIP_DEGAMMA_UNORM_VIEW]);
+        assert_eq!(refusal(decode(set, false, CAPS)), (BITS_UNMAPPED, "skip_degamma"));
+        let both = with(set, 0, set[0] | (1 << 20));
+        assert_eq!(decode_for(both, false, CAPS, view).unwrap(), decode(plain(), false, CAPS).unwrap());
+        assert_eq!(rule_notes(both, CAPS, view), [RULE_SKIP_DEGAMMA_UNORM_VIEW, RULE_SKIP_DEGAMMA_OVER_FORCE]);
+        // Must change nothing: an S# without the bit counts and decodes as before, with or without the proof.
+        assert!(rule_notes(plain(), CAPS, view).is_empty());
+        assert_eq!(decode_for(plain(), false, CAPS, view).unwrap(), decode(plain(), false, CAPS).unwrap());
+    }
+
+    /// MIP_FILTER 3: PAL `SQ_TEX_MIP_FILTER_POINT_ANISO_ADJ` (`gfx9_plus_merged_enum.h`; the ISA table 46 and Mesa name the field only): the point mip
+    /// filter with the card's own aniso LOD adjust, so the sampler is the point-mip sampler of the same words, counted (covdesc2s2). The other
+    /// mip values are unchanged.
+    #[test]
+    fn rres_sampler_mip_filter_three_is_the_point_mip_filter_and_counted() {
+        for words in [plain(), point(0, 3)] {
+            let three = with(words, 2, (words[2] & !(3 << 26)) | (3 << 26));
+            let one = with(words, 2, (words[2] & !(3 << 26)) | (1 << 26));
+            assert_eq!(decode(three, false, CAPS).unwrap(), decode(one, false, CAPS).unwrap());
+            assert_eq!(decode(three, false, CAPS).unwrap().mip, Mip::Point);
+            assert_eq!(rule_notes(three, CAPS, SampleUses::default()).contains(&RULE_MIP_FILTER_3_POINT_ANISO_ADJ), true);
+            assert!(!rule_notes(one, CAPS, SampleUses::default()).contains(&RULE_MIP_FILTER_3_POINT_ANISO_ADJ));
+        }
+        // Mips none, point and linear keep their maps.
+        for (value, mip) in [(0, Mip::None), (1, Mip::Point), (2, Mip::Linear)] {
+            assert_eq!(decode(with(plain(), 2, (plain()[2] & !(3 << 26)) | (value << 26)), false, CAPS).unwrap().mip, mip);
+        }
+    }
+
+    /// The PAL names of the clamp modes a refusal of 4, 5 or 7 carries (`clamp_mode_name`), and the three still refuse as before.
+    #[test]
+    fn rres_sampler_clamp_modes_without_a_vulkan_state_refuse_with_the_pal_name() {
+        let names = ["SQ_TEX_WRAP", "SQ_TEX_MIRROR", "SQ_TEX_CLAMP_LAST_TEXEL", "SQ_TEX_MIRROR_ONCE_LAST_TEXEL", "SQ_TEX_CLAMP_HALF_BORDER", "SQ_TEX_MIRROR_ONCE_HALF_BORDER", "SQ_TEX_CLAMP_BORDER", "SQ_TEX_MIRROR_ONCE_BORDER"];
+        for (v, name) in names.iter().enumerate() {
+            assert_eq!(clamp_mode_name(v as u32), *name);
+            let words = [v as u32, 0, 0, 0];
+            match v {
+                4 | 5 | 7 => assert_eq!(refusal(decode(words, false, CAPS)), (ADDR_MODE, "clamp_x"), "{name}"),
+                _ => assert!(decode(words, false, CAPS).is_ok(), "{name}"),
+            }
+        }
+    }
+
+    /// S# FORCE_UNNORMALIZED (covdesc2s2): `unnormalizedCoordinates` under the caller's proof of the views, in the legal Vulkan state (VUID-01072 to
+    /// -01077): U and V clamp to edge (2) or border (6), no compare, filters equal (the mag filter), mip nearest, LOD 0 to 0, no anisotropy. Without the
+    /// proof, with a comparison or with another address mode it refuses by name, in that order. The must-change-nothing case: the bit clear gives the
+    /// sampler it always gave, whatever the proof.
+    #[test]
+    fn rres_sampler_force_unnormalized_is_vulkan_unnormalized_coordinates_under_the_proof() {
+        let unnorm = |clamp_x: u32, clamp_y: u32| [clamp_x | (clamp_y << 3) | (1 << 15), 0, 0, 0];
+        let ci = |w: [u32; 4], uses: SampleUses| create_info(&decode_for(w, false, CAPS, uses).unwrap());
+        let views = SampleUses { unnorm: Unnorm::Views, ..Default::default() };
+        let one_d = SampleUses { unnorm: Unnorm::ViewsOneD, ..Default::default() };
+        // No proof: the field's own name, whatever the address modes.
+        assert_eq!(refusal(decode(unnorm(2, 2), false, CAPS)), (BITS_UNMAPPED, "force_unnormalized"));
+        assert_eq!(refusal_name(decode(unnorm(2, 2), false, CAPS).unwrap_err()), "rres_sampler_bits_unmapped:force_unnormalized");
+        // A comparison has no Vulkan way (VUID-01077), proof or not.
+        for uses in [SampleUses::default(), views] {
+            assert_eq!(refusal(decode_for(unnorm(2, 2), true, CAPS, uses)), (BITS_UNMAPPED, "force_unnormalized_compare"));
+        }
+        // Address modes: only clamp to edge (2) and to border (6) for U and V (VUID-01075); W is not read; V is not read of a 1D view.
+        for mode in 0..8u32 {
+            let ok = matches!(mode, 2 | 6);
+            let got = decode_for(unnorm(mode, 2), false, CAPS, views);
+            assert_eq!(got.is_ok(), ok, "clamp_x {mode}");
+            if !ok {
+                assert_eq!(refusal(got), (BITS_UNMAPPED, "force_unnormalized_address"));
+            }
+            assert_eq!(decode_for(unnorm(2, mode), false, CAPS, views).is_ok(), ok, "clamp_y {mode}");
+            // (A mode with no Vulkan address mode at all, 4, 5 and 7, refuses as an address mode whatever the view: the V axis is decoded first.)
+            assert_eq!(decode_for(unnorm(2, mode), false, CAPS, one_d).is_ok(), address_mode(mode, true).is_some(), "clamp_y {mode} of a 1D view");
+            assert_eq!(decode_for(unnorm(mode, 2), false, CAPS, one_d).is_ok(), ok, "clamp_x {mode} of a 1D view");
+            let mut w = unnorm(2, 2);
+            w[0] |= mode << 6;
+            // (W is not read by unnormalized coordinates, but a mode with no Vulkan address mode refuses as an address mode on any axis.)
+            assert_eq!(decode_for(w, false, CAPS, views).is_ok(), address_mode(mode, true).is_some(), "clamp_z {mode}");
+        }
+        // The Vulkan state: bilinear mag, point min, linear mips over a LOD range, aniso 8:1 on an aniso min filter.
+        let s = [(3 << 9) | (6 << 0) | (6 << 3) | (1 << 15), 77 | (900 << 12), (1 << 20) | (3 << 22) | (2 << 26), 0];
+        let c = ci(s, views);
+        assert_eq!((c.unnormalized_coordinates, c.min_filter, c.mag_filter, c.mipmap_mode), (vk::TRUE, vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::NEAREST));
+        assert_eq!((c.min_lod, c.max_lod, c.anisotropy_enable, c.compare_enable), (0.0, 0.0, vk::FALSE, vk::FALSE));
+        assert_eq!((c.address_mode_u, c.address_mode_v), (vk::SamplerAddressMode::CLAMP_TO_BORDER, vk::SamplerAddressMode::CLAMP_TO_BORDER));
+        // A point mag filter wins the same way, with the min filter linear.
+        let c = ci([1 << 15 | 2 | 2 << 3, 0, (1 << 22) | (0 << 20), 0], views);
+        assert_eq!((c.min_filter, c.mag_filter), (vk::Filter::NEAREST, vk::Filter::NEAREST));
+        // A 1D view takes clamp to edge for V whatever CLAMP_Y says.
+        assert_eq!(ci(unnorm(2, 1), one_d).address_mode_v, vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        assert_eq!(ci(unnorm(2, 6), one_d).address_mode_v, vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        assert_eq!(ci(unnorm(2, 6), views).address_mode_v, vk::SamplerAddressMode::CLAMP_TO_BORDER);
+        // Counted: the bit with the proof, and the state that had to be made legal (not for an already legal state).
+        assert_eq!(rule_notes(s, CAPS, views).iter().filter(|r| [RULE_FORCE_UNNORMALIZED, RULE_UNNORMALIZED_STATE_LEGALISED].contains(r)).count(), 2);
+        let legal = unnorm(2, 2);
+        assert!(rule_notes(legal, CAPS, views).contains(&RULE_FORCE_UNNORMALIZED) && !rule_notes(legal, CAPS, views).contains(&RULE_UNNORMALIZED_STATE_LEGALISED));
+        assert!(!rule_notes(legal, CAPS, SampleUses::default()).contains(&RULE_FORCE_UNNORMALIZED));
+        // The bit clear: nothing changes, whatever the proof says.
+        let clear = plain();
+        for uses in [SampleUses::default(), views, one_d] {
+            assert_eq!(decode_for(clear, false, CAPS, uses).unwrap(), decode(clear, false, CAPS).unwrap());
+            assert!(!decode_for(clear, false, CAPS, uses).unwrap().unnormalized);
+        }
+        assert_eq!(create_info(&decode(clear, false, CAPS).unwrap()).unnormalized_coordinates, vk::FALSE);
+        assert!(reads_uses(unnorm(2, 2)));
+    }
+
+    /// FORCE_UNNORMALIZED with a min or max reduction: the footprint is the legal state's (one texel for a point mag filter), so a point sampler is the
+    /// average and a bilinear one is the reduction, under the same proof as any other sampler.
+    #[test]
+    fn rres_sampler_force_unnormalized_footprint_is_the_legal_states() {
+        let views = SampleUses { unnorm: Unnorm::Views, ..Default::default() };
+        // Mag point, min bilinear, mip linear: legal state is mag point, mip point: one texel: the min of one texel is that texel.
+        let w = [(1 << 29) | (1 << 15) | 2 | (2 << 3), 0, (1 << 22) | (2 << 26), 0];
+        assert_eq!(reduction_of(w, CAPS), Reduction::Average);
+        assert!(decode_for(w, false, CAPS, views).is_ok());
+        // Mag bilinear: two by two texels: a reduction that needs its own proof.
+        let b = [(1 << 29) | (1 << 15) | 2 | (2 << 3), 0, 1 << 20, 0];
+        assert_eq!(reduction_of(b, CAPS), Reduction::Min);
+        assert_eq!(refusal(decode_for(b, false, CAPS, views)), (BITS_UNMAPPED, "filter_mode_views"));
+        assert_eq!(decode_for(b, false, CAPS, SampleUses { minmax: Minmax::Views, ..views }).unwrap().reduction, Reduction::Min);
+    }
+
+    /// T# MIN_LOD above S# MAX_LOD (covdesc2s2): the view's minimum LOD is applied after the sampler's clamp (Vulkan "Image Level(s) Selection":
+    /// d' = max(level_base + clamp(lambda, 0, q), minLod_imageView)), and AMD's driver stack writes the two fields as Vulkan states them (PAL
+    /// `BuildImageSrd`, xgl image view min LOD), so the same two values give the PS5's order. The sampler is the sampler of its own words (a MAX_LOD of
+    /// 0 stays 0, no fold with the T#), the view carries the T# MIN_LOD raw (`view_min_lod`), and the reach is the view's floor.
+    #[test]
+    fn rres_sampler_max_lod_below_the_view_min_lod_keeps_both_fields_as_stated() {
+        // MAX_LOD 0, MIN_LOD 0, linear mips.
+        let s = [0, 0, (2 << 26) | (1 << 22) | (1 << 20), 0];
+        let spec = decode(s, false, CAPS).unwrap();
+        assert_eq!(lod_interval(&spec), (0, 0));
+        // The T# MIN_LOD 2.0 (512): the view's own field passes through unchanged.
+        let mut t = [0u32; 8];
+        t[1] = 512 << 8;
+        t[3] = 9 << 28 | 3 << 16;
+        let tsharp = crate::gpu::desc::Tsharp::decode(&t);
+        assert_eq!(tsharp.min_lod, 512);
+        assert_eq!(crate::gpu::native_frame::images::view_min_lod(&tsharp, 4, false, true), Ok(512));
+        // The reach: the sampler clamps to level 0, the view's floor lifts it to level 2.
+        assert_eq!(crate::gpu::native_frame::issue::seam::LevelReach::of_sampler(0, 0, true).levels(0, 3, 512), (2, 2));
     }
 }

@@ -28,6 +28,7 @@
 use super::*;
 use crate::gpu::native_frame::draw::{compare_view_type, refusal as draw_refusal};
 use crate::gpu::native_pass::rres_sampler;
+use super::super::images::minmax::SampleForms;
 pub(super) use crate::gpu::native_pass::rres_sampler::SampleUses;
 use std::collections::HashMap;
 
@@ -53,6 +54,20 @@ pub(super) fn pairs_of<S>(inst_res: &HashMap<u32, (usize, Option<usize>), S>, na
     pairs.sort_unstable();
     pairs.dedup();
     pairs
+}
+
+/// The instruction scan of a decoded program for the proofs of the S# bits: one entry per sampling instruction, (image res, sampler res, how it
+/// uses the sampler `SampleForms`). Made once per program with the analysis; the same classification `draw::StageIo::build` makes.
+pub(super) fn sample_forms(insts: &[rdna::Inst], plan: &Plan) -> Vec<(usize, usize, SampleForms)> {
+    let mut out: Vec<_> = plan.inst_res.iter().filter_map(|(pc, &(img, smp))| {
+        let smp = smp?;
+        let ins = insts.binary_search_by_key(pc, |i| i.pc).ok().map(|k| &insts[k]);
+        let mut forms = SampleForms::default();
+        forms.add(ins.and_then(|i| i.name()), ins.map_or(u32::MAX, |i| i.mimg_dim()));
+        Some((img, smp, forms))
+    }).collect();
+    out.sort_by_key(|&(img, smp, _)| (img, smp));
+    out
 }
 
 /// [`pairs_of`] over a decoded program (the form `draw::StageIo::build` uses: the plan's `inst_res` and the instruction's name).
@@ -115,7 +130,9 @@ pub(super) fn reads_uses(words: [u32; 4]) -> bool {
 /// instructions names the 3D dimension (the MIMG dim of `analysed.mimg`, 2 is 3D): the same proof `draw.rs` `StageIo::uses_of` makes. The
 /// perf_mod is asked only when the S# has a secondary LOD bias (`lod_bias_sec_raw`). Cost: a pass over the program's sample instructions
 /// and the bound images once per dispatch, and only for an S# that `rres_sampler::reads_uses`.
-pub(super) fn sampler_uses(plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, bound: &[Bound], res: usize, words: [u32; 4], empty_table: impl Fn(usize) -> bool) -> SampleUses {
+pub(super) fn sampler_uses(
+    plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, forms: &[(usize, usize, SampleForms)], bound: &[Bound], res: usize, words: [u32; 4], empty_table: impl Fn(usize) -> bool,
+) -> SampleUses {
     let mut imgs: Vec<usize> = plan.inst_res.values().filter(|(img, smp)| *smp == Some(res) && !empty_table(*img)).map(|(img, _)| *img).collect();
     imgs.sort_unstable();
     imgs.dedup();
@@ -142,7 +159,25 @@ pub(super) fn sampler_uses(plan: &Plan, mimg: &BTreeMap<usize, tr::MimgFacts>, b
     } else {
         None
     };
-    SampleUses { non_volume, perf_mod, ..Default::default() }
+    // A min or max FILTER_MODE and SKIP_DEGAMMA (RDNA2 ISA Table 46) are proved against the S#'s images as `draw.rs` `single_sampler_uses` does, only for an
+    // S# with either. A dispatch does not know that every use is a plain `image_sample`, so a min or max reduction stays unproved here
+    // (`filter_mode_views`) unless the device lacks the feature (`filter_mode_device`): a named follow-on, not a silent stand-in.
+    let (minmax, no_srgb_views, unnorm) = if rres_sampler::filter_mode(words) != 0 || rres_sampler::skip_degamma(words) || rres_sampler::force_unnormalized(words) {
+        let all: Vec<Option<[u32; 8]>> = imgs.iter().flat_map(|&img| ts_of(img)).collect();
+        // How the program's instructions use the sampler: the translator's instruction scan (`sample_forms`), over the same image resources.
+        let mut uses = SampleForms::default();
+        for (_, _, f) in forms.iter().filter(|(img, smp, _)| *smp == res && !empty_table(*img)) {
+            (uses.sample, uses.gather, uses.other, uses.offset, uses.dims) = (uses.sample | f.sample, uses.gather | f.gather, uses.other | f.other, uses.offset | f.offset, uses.dims | f.dims);
+        }
+        let minmax = match crate::gpu::vk::try_ctx().map(rres_sampler::native_caps) {
+            Some(caps) => super::super::images::minmax::minmax_proof(words, caps, super::super::images::minmax::MinmaxDevice::of_process(), uses, all.iter().map(|t| t.as_ref())),
+            None => Default::default(),
+        };
+        (minmax, super::super::images::minmax::no_srgb_proof(words, all.iter().map(|t| t.as_ref())), super::super::images::minmax::unnorm_proof(words, uses, all.iter().map(|t| t.as_ref())))
+    } else {
+        Default::default()
+    };
+    SampleUses { non_volume, perf_mod, minmax, no_srgb_views, unnorm, ..Default::default() }
 }
 
 /// The perf_mod an image's T# gives the secondary LOD bias of the S# `words` (`rres_sampler::perf_mod_of_use`). Cost: a few word tests.
@@ -168,13 +203,24 @@ pub(super) fn sampler_row_proof(plan: &Plan, bound: &[Bound], srgb: &[bool], res
             })
         });
     }
-    if rres_sampler::force_degamma(words) {
+    if rres_sampler::force_degamma(words) && !rres_sampler::skip_degamma(words) {
         if imgs().next().is_none() || !imgs().all(|i| srgb.get(i).copied().unwrap_or(false)) {
             return Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED);
         }
         base.degamma_view = true;
     }
     Ok(base)
+}
+
+/// `proof` with `unorm_view` when the S# has `skip_degamma` (RDNA2 ISA Table 46: "disabled degamma (sRGBLinear) conversion") and every image resource it samples is
+/// viewed as the UNORM couple of its format (`unorm`: `ImageUses::unorm_view` of each image resource); else the proof is unchanged (the bit then refuses
+/// `skip_degamma` unless the images are not sRGB, `no_srgb_views`). Cost: a pass over the program's sample instructions for a skip-degamma S# only.
+pub(super) fn with_unorm_proof(plan: &Plan, unorm: &[bool], res: usize, words: [u32; 4], mut proof: SampleUses, empty_table: impl Fn(usize) -> bool) -> SampleUses {
+    if rres_sampler::skip_degamma(words) {
+        let imgs = || plan.inst_res.values().filter(|(img, smp)| *smp == Some(res) && !empty_table(*img)).map(|(img, _)| *img);
+        proof.unorm_view = imgs().next().is_some() && imgs().all(|i| unorm.get(i).copied().unwrap_or(false));
+    }
+    proof
 }
 
 /// Observe the native decision after its image operands are available.

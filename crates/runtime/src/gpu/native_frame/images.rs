@@ -146,7 +146,7 @@ use ash::vk;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-pub use envelope::{Fetch, degamma_of_fetches, describe_read, fetches, image_uses, is_compare_sample, reach_of_fetches};
+pub use envelope::{Fetch, degamma_of_fetches, skip_of_fetches, describe_read, fetches, image_uses, is_compare_sample, reach_of_fetches};
 pub use sheet::hook as sheet_hook;
 pub use tsharp::*;
 pub use target_spec::*;
@@ -267,6 +267,14 @@ pub mod name {
     /// A force-degamma S# (RDNA2 ISA Table 46: "force format to srgb if data_format allows") with a T# whose Vulkan format has no sRGB twin
     /// (the engine's table `tsharp::srgb_twin`): no source says what the hardware does with it, so no view is made.
     pub const TEXTURE_DEGAMMA_NO_PAIR: &str = "texture_force_degamma_no_srgb_pair";
+    /// An image of an sRGB format sampled through a skip-degamma S# (S# word 0 bit 31) is also read some other way (a sampler without the bit, a gather, a
+    /// load or a store, or another binding of the T# in the draw): one view is the UNORM couple of the format or it is not.
+    pub const TEXTURE_SKIP_DEGAMMA_MIXED: &str = "texture_skip_degamma_mixed_uses";
+    /// A skip-degamma S# (RDNA2 ISA Table 46: "disabled degamma (sRGBLinear) conversion") with an sRGB T# whose Vulkan format has no UNORM couple (the
+    /// engine's table `srgbpair::unorm_couple_of`, the reverse of `tsharp::srgb_twin`).
+    pub const TEXTURE_SKIP_DEGAMMA_NO_PAIR: &str = "texture_skip_degamma_no_pair";
+    /// A skip-degamma use of an sRGB image no UNORM view can be made of (a copy of a target, a stand-in, a device without image format lists).
+    pub const TEXTURE_SKIP_DEGAMMA_NO_VIEW_FORMAT: &str = "texture_skip_degamma_no_view_format";
     /// A force-degamma S# with a T# whose format has an sRGB twin, on an image that was not made viewable as it: the device offers no image
     /// format lists (`vk::image_format_list`), or no image of the format, usage and size could be made with one, or the image is a volume,
     /// or it was made by a path that has no list (a copy or a stand-in).
@@ -1339,6 +1347,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let n = bases.len() as u64;
         for b in bases {
             self.srgb_views.srgb_family.remove(&b);
+            self.srgb_views.unorm_family.remove(&b);
             self.retire(b);
         }
         self.drop_lends_meeting(&meets);
@@ -1352,6 +1361,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let parked_bases: Vec<u64> = self.contents.parked.iter().filter(|(_, v)| v.iter().any(|p| p.e.backing_ranges().any(|r| meets(Some(r))))).map(|(b, _)| *b).collect();
         for b in parked_bases {
             self.srgb_views.srgb_family.remove(&b);
+            self.srgb_views.unorm_family.remove(&b);
             let Some(list) = self.contents.parked.remove(&b) else { continue };
             let (go, keep): (Vec<Parked<D>>, Vec<Parked<D>>) = list.into_iter().partition(|p| p.e.backing_ranges().any(|r| meets(Some(r))));
             if !keep.is_empty() {
@@ -1603,6 +1613,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if !tsharp::is_srgb_format(s.format) && tsharp::srgb_twin(s.format).is_none() {
                 if !OBSERVE { return vec![name::TEXTURE_DEGAMMA_NO_PAIR]; }
                 reasons.push(name::TEXTURE_DEGAMMA_NO_PAIR);
+            }
+        }
+        // (The skip-degamma checks `texture_surface_of` makes: one view, and a UNORM couple of the sRGB format.)
+        if uses.skip && tsharp::is_srgb_format(s.format) {
+            if !tsharp::skip_uses_allowed(uses, write) {
+                if !OBSERVE { return vec![name::TEXTURE_SKIP_DEGAMMA_MIXED]; }
+                reasons.push(name::TEXTURE_SKIP_DEGAMMA_MIXED);
+            }
+            if srgbpair::unorm_couple_of(s.format).is_none() {
+                if !OBSERVE { return vec![name::TEXTURE_SKIP_DEGAMMA_NO_PAIR]; }
+                reasons.push(name::TEXTURE_SKIP_DEGAMMA_NO_PAIR);
             }
         }
         if !OBSERVE && self.census_on() && linear_bc_custom_pitch(t) {
@@ -2719,7 +2740,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn survey_sampler_compare(&self, ssharp: &[u32; 4], compare: bool, uses: rres_sampler::SampleUses) -> Option<&'static str> {
-        if self.sampler_cache.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view)) {
+        if self.sampler_cache.samplers.contains_key(&(*ssharp, compare, uses.border_dst_sel, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view)) {
             return None;
         }
         let c = ctx();

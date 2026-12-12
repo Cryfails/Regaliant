@@ -3948,7 +3948,17 @@ impl<C: Census> NativeStages<C> {
             (None, None)
         };
         let presence = if ps.is_some() { self.book.presence(&*self.objects, vs_header, ps_header) } else { u32::MAX };
-        let pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence, pixel_off: None };
+        let mut pair = StagePair { vertex: vs.io(), pixel: ps.as_ref().map(NativeStage::io), instance, header: vs_header.map(|h| h.0), slot_check, key, key_indirect, key_rt, key_rt_indirect, deferred: None, presence, pixel_off: None };
+        // The border colour table entries of the stages' type 3 S# (`bordertable.rs`): read per draw, only for a stage that has one; the ranges read join
+        // the stage's reads, which the draw checks against skipped writers like every descriptor word.
+        let (tables, reads) = super::bordertable::read_tables(regs, mem.arena, mem.sub, &vs.resources, super::bordertable::Table::Graphics);
+        pair.vertex.border_tables = tables;
+        pair.vertex.reads.extend(reads);
+        if let (Some(io), Some(stage)) = (pair.pixel.as_mut(), ps.as_ref()) {
+            let (tables, reads) = super::bordertable::read_tables(regs, mem.arena, mem.sub, &stage.resources, super::bordertable::Table::Graphics);
+            io.border_tables = tables;
+            io.reads.extend(reads);
+        }
         Ok((pair, Some(vs), ps))
     }
 }

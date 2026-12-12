@@ -1457,6 +1457,11 @@ pub struct ImageUses {
     /// without the bit, a gather, a load, a store, a sampler the stage cannot read). One view cannot be both: the image store refuses it by
     /// name (`texture_force_degamma_mixed_uses`). False when `degamma` is false.
     pub no_degamma: bool,
+    /// Some sampling use of the resource goes through a sampler whose S# has `skip_degamma` (word 0 bit 31, RDNA2 ISA Table 46: "disabled degamma
+    /// (sRGBLinear) conversion"): of an sRGB T# the resource's view is then the UNORM couple of its format (`unorm_view`). False when no use does.
+    pub skip: bool,
+    /// With `skip`: some use of the resource is not such a sampling use (`texture_skip_degamma_mixed_uses`). False when `skip` is false.
+    pub no_skip: bool,
     /// Some texel fetch of the resource has TFE or LWE set (MIMG dword 0 bits 16 and 17; `images/envelope.rs` `image_uses`): counted under the suffix
     /// `:tfe` of `prt_nonresident_device_value` when it reads a non-resident layer.
     pub prt_tfe: bool,
@@ -1562,10 +1567,29 @@ impl ImageUses {
         self.degamma && !self.no_degamma
     }
 
+    /// Every use of the resource is a sample through a skip-degamma sampler: of an sRGB T# its view is the UNORM couple of its format (the stored bytes
+    /// without the sRGB curve).
+    pub fn unorm_view(&self) -> bool {
+        self.skip && !self.no_skip
+    }
+
+    /// The bindless key purpose of the view this resource is read through: the sRGB twin's (`srgb_view`), the UNORM couple's (`unorm_view`), or the plain one.
+    pub fn view_purpose(&self, plain: crate::gpu::native_frame::bindless::Purpose) -> crate::gpu::native_frame::bindless::Purpose {
+        if self.unorm_view() {
+            plain.unorm_of()
+        } else if self.srgb_view() {
+            plain.srgb_of()
+        } else {
+            plain
+        }
+    }
+
     pub fn merge(self, o: ImageUses) -> ImageUses {
         ImageUses {
             degamma: self.degamma || o.degamma,
             no_degamma: self.no_degamma || o.no_degamma,
+            skip: self.skip || o.skip,
+            no_skip: self.no_skip || o.no_skip,
             sample: self.sample || o.sample,
             gather: self.gather || o.gather,
             fetch: self.fetch || o.fetch,

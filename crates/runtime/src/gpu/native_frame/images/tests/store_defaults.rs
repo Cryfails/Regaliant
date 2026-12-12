@@ -57,7 +57,8 @@ fn assert_store<D: ImageDiagnostics>(
     let samplercap::SamplerCache { last_sampler_field, samplers, sampler_states, compare_formats } = sampler_cache;
     assert_eq!(*last_sampler_field, "");
     assert_eq!((samplers.capacity(), sampler_states.capacity(), compare_formats.capacity()), (0, 0, 0));
-    let srgbpair::ViewFamily { srgb_limits, srgb_family, srgb_remade } = srgb_views;
+    let srgbpair::ViewFamily { srgb_limits, srgb_family, unorm_family, srgb_remade } = srgb_views;
+    assert!(unorm_family.is_empty());
     assert_eq!((srgb_limits.capacity(), *srgb_remade), (0, 0));
     assert!(srgb_family.is_empty());
 

@@ -245,6 +245,26 @@ pub(crate) mod device_report {
     thread_local! {
         static BORDER_FROM_IMAGE: Cell<Option<bool>> = const { Cell::new(None) };
         static IMAGE_FORMAT_LIST: Cell<Option<bool>> = const { Cell::new(None) };
+        static CUSTOM_BORDER: Cell<Option<(bool, bool, u32)>> = const { Cell::new(None) };
+    }
+
+    /// The made-up custom border colour report (`vk::custom_border_offer`): (offered, without format, max samplers), if this thread set one.
+    pub(crate) fn custom_border() -> Option<(bool, bool, u32)> {
+        CUSTOM_BORDER.with(Cell::get)
+    }
+
+    pub(crate) struct CustomBorderGuard(Option<(bool, bool, u32)>);
+
+    /// This thread's device reports the custom border colour feature as `offered`, with or without `customBorderColorWithoutFormat`, and
+    /// `max_samplers` as `maxCustomBorderColorSamplers`, until the guard drops.
+    pub(crate) fn set_custom_border(offered: bool, without_format: bool, max_samplers: u32) -> CustomBorderGuard {
+        CustomBorderGuard(CUSTOM_BORDER.with(|c| c.replace(Some((offered, without_format, max_samplers)))))
+    }
+
+    impl Drop for CustomBorderGuard {
+        fn drop(&mut self) {
+            CUSTOM_BORDER.with(|c| c.set(self.0));
+        }
     }
 
     /// The made-up "image format lists are offered" report (`vk::image_format_list`), if this thread set one.

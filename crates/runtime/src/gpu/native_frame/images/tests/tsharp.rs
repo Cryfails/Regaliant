@@ -706,9 +706,13 @@ fn a_border_mapping_is_the_views_own_and_only_for_an_opaque_black_border() {
     assert_eq!(border_map(&s(1), &t(0xfac, 0)), None);
     assert_eq!(border_map(&s(1), &t(0x1a4, 0)), Some((0x1a4, false)));
     assert_ne!(border_map(&s(1), &t(0x1a4, 0)), border_map(&s(1), &t(0x5a4, 0)));
-    for border in [0, 2, 3] {
+    for border in [0, 2] {
         assert_eq!(border_map(&s(border), &t(0x1a4, 0)), None, "border {border}");
     }
+    // The custom border (type 3) is the colour of the border colour table where an axis clamps to its border (S# word 0 = 5 here): it takes the view's own
+    // mapping as the opaque black one does (covdesc2s3); with no such axis the colour is never read and nothing is mapped.
+    assert_eq!(border_map(&s(3), &t(0x1a4, 0)), Some((0x1a4, false)));
+    assert_eq!(border_map(&[0, 0, 0, 3 << 30], &t(0x1a4, 0)), None);
 }
 
 /// A device that offers `borderColorSwizzleFromImage` (the report is made up true): the implementation reads the view's own mapping, so an
@@ -758,6 +762,11 @@ fn an_integer_view_takes_the_int_border_class_and_a_custom_border_under_a_remapp
     assert_eq!(border_check(&s(3, 6), &t(0xfac, r8_uint)), Err(name::SAMPLER_BORDER_CUSTOM_MAPPED));
     assert_eq!(border_check(&s(3, 6), &t(0xfac, r8_unorm)), Ok(None));
     assert_eq!(border_check(&s(1, 6), &t(0x1a4, r8_unorm)), Ok(Some((0x1a4, false))));
+    // Custom border whose table entry the caller proved (`BorderTable::Colour`): the view's own mapping and class, as for the opaque black one.
+    assert_eq!(border_check_proven(&s(3, 6), &t(0x1a4, r8_unorm)), Some((0x1a4, false)));
+    assert_eq!(border_check_proven(&s(3, 6), &t(0xfac, r8_uint)), Some((0xfac | BORDER_INT, false)));
+    assert_eq!(border_check_proven(&s(3, 6), &t(0xfac, r8_unorm)), None);
+    assert_eq!(border_check_proven(&s(3, 2), &t(0x1a4, r8_unorm)), None, "no clamp-to-border axis: the colour is never read");
     assert!(uses_border(&s(0, 6)) && !uses_border(&s(0, 2)) && uses_border(&[2 << 3 | 6 << 6, 0, 0, 0]));
 }
 

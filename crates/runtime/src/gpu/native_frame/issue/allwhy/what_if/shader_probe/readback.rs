@@ -339,7 +339,7 @@ fn sampler_for(c: &device::Ctx, index: usize, words: [u32; 4], code: &[Inst], pl
     let caps = sampler::SamplerCaps { mirror_once: device::mirror_clamp(), max_lod_bias: c.limits.max_sampler_lod_bias,
         max_anisotropy: c.limits.max_sampler_anisotropy, anisotropy: device::sampler_anisotropy(), non_seamless: device::non_seamless_cube() };
     let uses = sampler::SampleUses { plain_2d_only, border_dst_sel: border, non_volume,
-        perf_mod: sampler::common_perf_mod(paired), degamma_view: false };
+        perf_mod: sampler::common_perf_mod(paired), degamma_view: false, ..Default::default() };
     let spec = sampler::decode_for(words, compare == Some(true), caps, uses).map_err(sampler::refusal_name)?;
     Ok(Sampler { spec, border })
 }
@@ -1024,6 +1024,8 @@ impl SamplerBinding {
                 sampler::Border::TransparentBlack => vk::BorderColor::INT_TRANSPARENT_BLACK,
                 sampler::Border::OpaqueBlack => vk::BorderColor::INT_OPAQUE_BLACK,
                 sampler::Border::OpaqueWhite => vk::BorderColor::INT_OPAQUE_WHITE,
+                // (The probe decodes with no border table proof, so a custom border never reaches it; the class is the integer one if it did.)
+                sampler::Border::Table => vk::BorderColor::INT_CUSTOM_EXT,
             };
         }
         let mut mapping;
@@ -1057,7 +1059,8 @@ mod tests {
                 addr: [sampler::Addr::Repeat; 3], mag_linear: false, min_linear: false,
                 mip: sampler::Mip::Point, aniso: 0, lod_bias: 0, min_lod: 0, max_lod: 256,
                 border: sampler::Border::TransparentBlack, compare: false, compare_func: 0,
-                non_seamless_cube: false,
+                non_seamless_cube: false, reduction: sampler::Reduction::Average, unnormalized: false,
+                table: Default::default(),
             },
             border: None,
         };

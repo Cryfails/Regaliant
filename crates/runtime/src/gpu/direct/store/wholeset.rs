@@ -1537,3 +1537,5 @@ mod wholeset_push_tests;
 #[cfg(test)]
 #[path = "wholeset_pa_census.rs"]
 mod pa_census;
+#[path = "wholeset_sampler_census.rs"]
+mod wholeset_sampler_census;

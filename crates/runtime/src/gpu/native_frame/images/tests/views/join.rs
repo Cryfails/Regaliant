@@ -592,7 +592,7 @@ fn a_force_degamma_use_reads_the_image_through_its_srgb_twin() {
     let sample = ImageUses { sample: true, ..Default::default() };
     let degamma = ImageUses { degamma: true, ..sample };
     let usage = NativeImages::<NoDiag>::usage_of(vk::Format::R8G8B8A8_UNORM, false);
-    if store.srgb_pair_for(vk::Format::R8G8B8A8_UNORM, usage, false, false, (256, 256, 1, 1)).is_none() {
+    if store.srgb_pair_for(vk::Format::R8G8B8A8_UNORM, usage, false, false, (256, 256, 1, 1), false).is_none() {
         eprintln!("{what} skipped: the device makes no RGBA8 image viewable as its sRGB twin ({:?})", store.srgb_views.srgb_limits);
         return;
     }

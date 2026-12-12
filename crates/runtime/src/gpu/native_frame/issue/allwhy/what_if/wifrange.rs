@@ -201,7 +201,9 @@ mod tests {
             for raw in [[3, 0, 0, 0], [1 << 28, 0, 0, 0], [0, 0, 17, 0], [0, 0, (1 << 14) - 17, 0]] {
                 let mut scope = Scope::default();
                 observe_native_fields_with_caps(raw.map(Some), Some(SampleUses::default()), Some(caps), &Capture::new(at(), &mut scope, 0));
-                assert_eq!(decode_for(raw, false, caps, SampleUses::default()).is_ok(), offer);
+                // The address and the flag decode only where the device offers them; a bias past the limit is the limit (decoded either way).
+                let decoded = decode_for(raw, false, caps, SampleUses::default());
+                if raw[0] != 0 { assert_eq!(decoded.is_ok(), offer); } else { assert!(decoded.is_ok()); }
                 let test = if raw[0] == 3 { RangeRule::SamplerAddress } else if raw[0] != 0 { RangeRule::SamplerBits } else { RangeRule::SamplerBias };
                 if matches!(test, RangeRule::SamplerBits) {
                     let found = scope.checks[&at()].iter().find(|c| c.rule == Rule::Range(test) && c.value == Some(1 << 28)).unwrap();

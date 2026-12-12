@@ -899,14 +899,16 @@ pub(super) mod tests {
                 let input = targets::ctx(&regs, SPI_PS_INPUT_ADDR) | cover << 14;
                 regs.set(Space::Ctx, ctx(SPI_PS_INPUT_ADDR), input);
                 regs.set(Space::Ctx, ctx(SPI_PS_INPUT_ENA), input);
-                assert_eq!(probe(&regs, sites::PIXEL_POS), Outcome::Exact(pos == 2));
+                // POS_FLOAT_LOCATION 0 (the pixel centre, `PsWords::pos_center`) and 2 (the sample's position) are taken at a per-sample stage
+                // (covspips3, `fixtrreadc` the same); 1 and 3 name no Vulkan state.
+                assert_eq!(probe(&regs, sites::PIXEL_POS), Outcome::Exact(pos == 0 || pos == 2));
                 assert_eq!(
                     probe(&regs, sites::PIXEL_COVERAGE),
                     Outcome::Exact(cover == 0)
                 );
                 assert_eq!(
                     lane.pixel_spec_impl::<false>(&regs, mode).is_ok(),
-                    pos == 2 && cover == 0
+                    (pos == 0 || pos == 2) && cover == 0
                 );
             }
         }

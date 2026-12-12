@@ -140,6 +140,7 @@ mod tests {
             dcc: false,
             samples: 1,
             msaa_storage: false,
+            msaa_attach: false,
             locations: false,
             sparse: None,
             touched: 0,

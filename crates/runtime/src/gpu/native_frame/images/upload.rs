@@ -545,10 +545,8 @@ pub(in crate::gpu::native_frame::images) fn device_layer(arena: &dyn Arena, base
         Some(v) => (v.lo, v.hi, v.base_level as usize..v.last_level as usize + 1),
         None => (0, layout.slice_size, 0..layout.mips.len()),
     };
-    // The detile kernel moves bytes and never converts: a 10_10_10_2 layer has no pass here that rotates its texels.
-    if layout.repack {
-        return Err(name::IMAGE_REPACK_DEVICE);
-    }
+    // A 10_10_10_2 layer (`layout.repack`) has the kernel's rotate bit in its words (`device_words`: `DETILE_NATIVE_ROTATE`, the device twin of
+    // the CPU's `repack_texel`), so the same pass serves it; a repacked layout the words cannot take is `IMAGE_GPU_WRITTEN_RANGE` below.
     let range = GuestRange { base: base + layer as u64 * layout.slice_size + lo, len: hi - lo };
     if arena.non_resident(range) {
         return Err(name::IMAGE_GPU_WRITTEN_NONRESIDENT);
@@ -700,6 +698,13 @@ pub(in crate::gpu::native_frame::images) const IMAGE_REFILL_DEPTH_PACKING: &str 
 pub(in crate::gpu::native_frame::images) struct TransferCaps {
     pub(in crate::gpu::native_frame::images) maintenance8: bool,
     pub(in crate::gpu::native_frame::images) depth_range_unrestricted: bool,
+    /// The engine's multisample store and load kernels exist (`msaaimg::available`, built on this device): a multisampled colour image that
+    /// was made with `STORAGE` usage (`Entry::msaa_storage`, "VUID-VkImageCreateInfo-usage-00968": a storage image of more than one sample
+    /// needs `shaderStorageImageMultisample`) is then refilled one fragment plane at a time and stored (`refill_msaa`). Not offered: a
+    /// multisampled cell keeps `IMAGE_MSAA_COPY`.
+    pub(in crate::gpu::native_frame::images) msaa_kernels: bool,
+    /// What the device gives the multisample routes (`msaaroute`): the depth copy of maintenance8 and the sample counts of the scratch images, as reported.
+    pub(in crate::gpu::native_frame::images) msaa_route: crate::gpu::native_frame::images::msaaroute::MsaaCaps,
 }
 
 impl TransferCaps {
@@ -707,7 +712,7 @@ impl TransferCaps {
     /// keyed to a card, a vendor or a driver: only the report. `VK_KHR_maintenance8` is not enabled by the device, so it is not offered
     /// (the fallback is the buffer route of `ViaArena`).
     pub(in crate::gpu::native_frame::images) fn of_device(depth_range_unrestricted: bool) -> TransferCaps {
-        TransferCaps { maintenance8: false, depth_range_unrestricted }
+        TransferCaps { maintenance8: false, depth_range_unrestricted, msaa_kernels: false, msaa_route: crate::gpu::native_frame::images::msaaroute::MsaaCaps::default() }
     }
 }
 
@@ -773,6 +778,15 @@ pub(in crate::gpu::native_frame::images) fn size_compatible(a: vk::Format, b: vk
 /// leaves the copied values undefined (`IMAGE_REFILL_DEPTH_RANGE`) or no packing is defined (`IMAGE_REFILL_DEPTH_PACKING`). Cost: a few
 /// comparisons, once per stale cell read.
 pub(in crate::gpu::native_frame::images) fn transfer_between(src: &Family, dst: &Family, caps: TransferCaps) -> Transfer {
+    // Vulkan, `vkCmdCopyImage`: "If any region accesses a depth aspect in dstImage and the VK_EXT_depth_range_unrestricted extension is not
+    // enabled, values copied from srcImage outside of the range [0,1] will be written as poison to the destination image." A colour image
+    // (`R32_*`, size-compatible with a 32-bit depth aspect by maintenance8) holds any bits: its copy into a 32-bit depth image is the same
+    // refusal the buffer route has. A depth source holds only [0,1] in a depth image of a device without the extension, so its copy stays Direct.
+    if !caps.depth_range_unrestricted && !vkformat::is_depth_stencil(src.format) && vkformat::is_depth_stencil(dst.format)
+        && depth_aspect_texel(dst.format) == Some(4) && same_addressing(src, dst) && size_compatible(src.format, dst.format, caps)
+    {
+        return Transfer::Refuse(IMAGE_REFILL_DEPTH_RANGE);
+    }
     if same_addressing(src, dst) && size_compatible(src.format, dst.format, caps) {
         return Transfer::Direct;
     }

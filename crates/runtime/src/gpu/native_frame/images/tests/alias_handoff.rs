@@ -320,10 +320,11 @@ fn a_write_of_more_cells_than_the_homes_limit_is_owed_too() {
 }
 
 #[test]
-fn msaa_repack_partner_unchanged() {
+fn msaa_without_kernels_partner_unchanged() {
     for edit in [
+        // A multisampled partner of a device without the kernels (`TransferCaps::default()`): today's mark (ALIAS-12M: with them it is owed).
         (|e: &mut Entry| e.samples = 4) as fn(&mut Entry),
-        |e: &mut Entry| if let Ok(l) = &mut e.layout { l.repack = true },
+        // (A repacked 10_10_10_2 partner is owed, ALIAS-12R: `repacked_partner_and_writer_are_owed_both_ways`.)
     ] {
         let (mut s, w, p, _) = pair(TransferCaps::default());
         edit(s.active.surfaces.get_mut(&p).unwrap());

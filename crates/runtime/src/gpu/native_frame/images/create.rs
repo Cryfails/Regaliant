@@ -471,7 +471,17 @@ fn create_msaa_shape(
     diag: &impl ImageDiagnostics, samples: u32, depth: bool, locations: bool, attach: bool, storage: bool, uint: bool,
     counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags,
 ) -> Result<msaaimg::Shape, &'static str> {
-    let shape = msaaimg::shape_with_offer(samples, depth, locations, attach, storage, uint, counts, |samples, depth, report| {
+    create_msaa_shape_routed(diag, samples, depth, locations, attach, storage, uint, false, counts)
+}
+
+/// [`create_msaa_shape`] on a device that may offer the attachment route (`msaaroute::attachment_offered`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn create_msaa_shape_routed(
+    diag: &impl ImageDiagnostics, samples: u32, depth: bool, locations: bool, attach: bool, storage: bool, uint: bool, attachment_route: bool,
+    counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags,
+) -> Result<msaaimg::Shape, &'static str> {
+    let shape = msaaimg::shape_with_offer(samples, depth, locations, attach, storage, uint, attachment_route, counts, |samples, depth, report| {
         w::with_image_evaluation(diag, MSAA_CACHE_ROW, MSAA_CACHE_ROW.prerequisite,
             |evaluation| msaaimg::take_sample_offer(evaluation, samples, depth, report),
             || msaaimg::offer(samples, depth, report))
@@ -1120,8 +1130,8 @@ fn msaa_source_layout<'a, D: ImageDiagnostics>(diag: &D, p: &'a Plan, layout: &'
             |evaluation| take_contents_offer(evaluation, contents),
             || take_contents_offer(&mut Evaluation::<SealOff>::off(), contents));
     let source = contents.and_then(|()| w::with_image_evaluation(diag, MSAA_UTILITY_ROW, MSAA_UTILITY_ROW.prerequisite,
-            |evaluation| take_msaa_utility(evaluation, layout, msaaimg::available),
-            || take_msaa_utility(&mut Evaluation::<SealOff>::off(), layout, msaaimg::available)));
+            |evaluation| take_msaa_utility(evaluation, layout, msaaroute::contents_kernels),
+            || take_msaa_utility(&mut Evaluation::<SealOff>::off(), layout, msaaroute::contents_kernels)));
     diag.what_if(|v| wi::assumed(v, CreateProof(()), wi::MSAA_START_HOLE, 0, "msaa_source_bytes_proven",
         source.is_ok(), Some(p.base), source.as_ref().err().copied()));
     source
@@ -1326,8 +1336,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.contents.ledger.diagnostics.record(|out| { out.format_features.insert(p.format.as_raw(), features); });
             let attach = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) && !is_compressed(p.format);
             let uint = format_table::color(p.format).filter(|f| !f.compressed()).and_then(|f| msaaimg::uint_format(f.block.bytes)).is_some();
-            let shape = create_msaa_shape(&self.contents.ledger.diagnostics, p.samples, depth, p.locations, attach,
-                c.storage_image_multisample, uint, |u, f| msaaimg::sample_counts(p.format, u, f));
+            // The attachment route (`msaaroute`): offered for a colour element of this size when the device lists the count for integer attachments.
+            let attachment_route = !depth && format_table::color(p.format).is_some_and(|f| msaaroute::attachment_offered(p.samples, f.block.bytes.trailing_zeros()));
+            let shape = create_msaa_shape_routed(&self.contents.ledger.diagnostics, p.samples, depth, p.locations, attach,
+                c.storage_image_multisample, uint, attachment_route, |u, f| msaaimg::sample_counts(p.format, u, f));
             self.contents.ledger.diagnostics.what_if(|v| v.result(w::CREATE_MSAA, 0, &shape, Some(u64::from(p.samples))));
             Some(shape?)
         } else {
@@ -1676,6 +1688,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 samples: p.samples,
                 locations: ms.is_some() && p.locations,
                 msaa_storage: ms.is_some_and(|m| m.usage.contains(vk::ImageUsageFlags::STORAGE)),
+                msaa_attach: ms.is_some_and(|m| m.attach),
             };
         if depth && (p.samples > 1 || (start_hole.is_some() && p.depth_layout.is_some_and(|p| !p.depth.is_plain()))) {
             self.restore_saved_depth(io, p, &mut entry);
@@ -2125,7 +2138,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             unsafe { std::ptr::copy_nonoverlapping(staging.as_ptr(), ptr, staging.len()) };
                             self.hold(super::memstat::Kind::Upload, buffer, memory, staging.len() as u64);
                             let addr = c.buffer_address(buffer);
-                            fills.extend(regions.iter().map(|r| msaaimg::Fill { layer: r.layer, addr: addr + r.buffer_offset }));
+                            fills.extend(msaaimg::fills_of(&regions, addr));
                         }
                         fills.extend(device.into_iter().flatten());
                     }
@@ -2215,46 +2228,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn device_layers_msaa(&mut self, io: &mut Io<'_>, p: &Plan, layout: &NativeLayout, ms: &detile::MsaaLayout, done: &mut BTreeSet<u32>, names: &mut BTreeSet<String>) -> Result<Option<Vec<msaaimg::Fill>>, &'static str> {
-        let mut layers: Vec<(u32, BufRef, Vec<[u32; 28]>)> = Vec::new();
+        let mut layers: Vec<(u32, BufRef, GuestRange)> = Vec::new();
         for layer in (p.skip_layers..p.layers).filter(|l| !done.contains(l)) {
             let start = p.base + layer as u64 * layout.slice_size;
             let range = GuestRange { base: start, len: layout.slice_size };
             if !io.arena.gpu_written(range) {
                 continue;
             }
-            if !super::gpudetile::available() {
-                names.insert(name::IMAGE_GPU_DETILE_UNAVAILABLE.to_string());
-                continue;
-            }
             let input = self.msaa_device_input(io, p, ms, range, layer);
             match input {
-                Ok((src, words)) => layers.push((layer, src, words)),
+                Ok((src, _words)) => layers.push((layer, src, range)),
                 Err(why) => { names.insert(why.to_string()); }
             }
         }
         if layers.is_empty() {
             return Ok(None);
         }
+        // The fused kernel (`rdna::kernels::msaa_guest_store`, ALIAS-12K) reads the guest layer in place and writes each sample of the image: no staging
+        // and no detile pass, one dispatch per (layer, sample) once the image has its entry (`record_msaa_store`).
         let c = self.device();
-        let stride = msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2);
-        let total = stride * u64::from(ms.frags) * layers.len() as u64;
-        let (buffer, memory, addr) = c.device_buffer_addressed(total, vk::BufferUsageFlags::STORAGE_BUFFER).map_err(|e| {
-            crate::warn!("native images: device staging {total} bytes: {e}");
-            name::IMAGE_UPLOAD
-        })?;
-        self.hold(super::memstat::Kind::Upload, buffer, memory, total);
-        let (mut jobs, mut fills) = (Vec::new(), Vec::new());
-        for (i, (layer, src, words)) in layers.iter().enumerate() {
+        let mut fills = Vec::new();
+        for (layer, src, range) in &layers {
             io.rec.buffer_use(*src, Use::Read);
-            let from = c.buffer_address(src.buffer).wrapping_add(src.offset);
-            let at = addr + i as u64 * stride * u64::from(ms.frags);
-            for (s, w) in words.iter().enumerate() {
-                jobs.push(super::gpudetile::Job { src: from, dst: at + s as u64 * stride, words: *w });
-            }
-            fills.push(msaaimg::Fill { layer: *layer, addr: at });
+            fills.push(msaaimg::Fill::guest(*layer, c.buffer_address(src.buffer).wrapping_add(src.offset), 0, range.len));
             done.insert(*layer);
         }
-        super::gpudetile::record(io.rec.cmd(), &jobs)?;
         Ok(Some(fills))
     }
 

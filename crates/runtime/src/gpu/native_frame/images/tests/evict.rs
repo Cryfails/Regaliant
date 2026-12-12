@@ -175,6 +175,7 @@ fn entry(base: u64, n: u64) -> Entry {
         samples: 1,
         locations: false,
         msaa_storage: false,
+        msaa_attach: false,
         alias_holes: AliasHoles::default(),
     }
 }

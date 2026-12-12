@@ -136,7 +136,7 @@ impl Arena for Arn {
     }
 }
 
-pub(super) fn layout_of(sw_mode: u32, format: u16, width: u32, height: u32, levels: u32, slices: u32) -> NativeLayout {
+pub(in crate::gpu::native_frame::images) fn layout_of(sw_mode: u32, format: u16, width: u32, height: u32, levels: u32, slices: u32) -> NativeLayout {
     NativeLayout::new_evidence(&SurfaceDesc { sw_mode, format, width, height, levels, slices, linear_pitch: (sw_mode == 0).then(|| width.next_multiple_of(64)) }, GAME_PIPES).expect("layout")
 }
 
@@ -196,6 +196,7 @@ pub(in crate::gpu::native_frame::images) fn entry(base: u64, layout: NativeLayou
         samples: 1,
         locations: false,
         msaa_storage: false,
+        msaa_attach: false,
     }
 }
 

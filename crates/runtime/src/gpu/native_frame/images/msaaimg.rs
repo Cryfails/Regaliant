@@ -193,27 +193,53 @@ pub(in crate::gpu::native_frame::images) struct Shape {
     pub usage: vk::ImageUsageFlags,
     pub flags: vk::ImageCreateFlags,
     pub offer: Offer,
+    /// The image is made for the attachment route (`msaaroute`): a colour attachment use and `MUTABLE_FORMAT`, no storage use.
+    pub attach: bool,
 }
 
 /// The shape of a multisampled image of `samples` fragments, from what the device reports. The storage use (the contents) is tried first where the
 /// device enables `shaderStorageImageMultisample` and the format has an integer view of its size; a device that lists the count only without it makes
 /// the image without it, and its contents are `image_msaa_storage_unsupported`. `counts(usage, flags)` is the device's list for a shape.
 pub(in crate::gpu::native_frame::images) fn shape(samples: u32, depth: bool, locations: bool, color_attachment: bool, storage_feature: bool, uint_view: bool, counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags) -> Result<Shape, &'static str> {
-    shape_with_offer(samples, depth, locations, color_attachment, storage_feature, uint_view, counts, offer)
+    shape_with_offer(samples, depth, locations, color_attachment, storage_feature, uint_view, false, counts, offer)
+}
+
+/// [`shape`] for a device that may offer the attachment route (`attachment_route`: `msaaroute::attachment_offered`): a colour image whose storage shape the
+/// device does not list is tried as an attachment image next (`MUTABLE_FORMAT`, a colour attachment use, no storage use), and only then plain. A device that
+/// lists the storage shape keeps today's shape exactly.
+pub(in crate::gpu::native_frame::images) fn shape_routed(samples: u32, depth: bool, locations: bool, color_attachment: bool, storage_feature: bool, uint_view: bool, attachment_route: bool, counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags) -> Result<Shape, &'static str> {
+    shape_with_offer(samples, depth, locations, color_attachment, storage_feature, uint_view, attachment_route, counts, offer)
 }
 
 #[inline(always)]
 pub(in crate::gpu::native_frame::images) fn shape_with_offer(samples: u32, depth: bool, locations: bool,
-    color_attachment: bool, storage_feature: bool, uint_view: bool,
+    color_attachment: bool, storage_feature: bool, uint_view: bool, attachment_route: bool,
     counts: impl Fn(vk::ImageUsageFlags, vk::ImageCreateFlags) -> vk::SampleCountFlags,
     offered: impl Fn(u32, bool, &MsaaReport) -> Result<Offer, &'static str>,
 ) -> Result<Shape, &'static str> {
-    let tries: &[bool] = if !depth && storage_feature && uint_view { &[true, false] } else { &[false] };
+    // The shapes tried in order: storage use, attachment route (a colour attachment use and the mutable format, `msaaroute`), plain.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Try { Storage, Attach, Plain }
+    let mut tries: Vec<Try> = Vec::with_capacity(3);
+    if !depth && storage_feature && uint_view {
+        tries.push(Try::Storage);
+    }
+    if !depth && attachment_route && uint_view && color_attachment {
+        tries.push(Try::Attach);
+    }
+    tries.push(Try::Plain);
     let mut why = name::IMAGE_MSAA_SAMPLES;
-    for &storage in tries {
-        let (usage, flags) = (usage_ms(depth, color_attachment, storage), create_flags(depth, storage, locations));
-        match offered(samples, depth, &MsaaReport { counts: counts(usage, flags), storage: storage && storage_feature }) {
-            Ok(offer) => return Ok(Shape { usage, flags, offer }),
+    for t in tries {
+        let storage = t == Try::Storage;
+        let attach = t == Try::Attach;
+        let (usage, flags) = if attach {
+            (usage_ms(false, true, false), vk::ImageCreateFlags::MUTABLE_FORMAT)
+        } else {
+            (usage_ms(depth, color_attachment, storage), create_flags(depth, storage, locations))
+        };
+        // `storage` of the report: the shape has a way to move the contents (a storage use, or the attachment route).
+        match offered(samples, depth, &MsaaReport { counts: counts(usage, flags), storage: (storage && storage_feature) || attach }) {
+            Ok(offer) => return Ok(Shape { usage, flags, offer, attach }),
             // The device lists the count for the shape without the locations flag only: the named fallback, a refusal of the draw.
             Err(_) if depth && locations => why = name::IMAGE_DEPTH_LOCATIONS,
             Err(e) => why = e,
@@ -422,7 +448,7 @@ pub(in crate::gpu::native_frame::images) fn record_gather(cb: vk::CommandBuffer,
 
 /// Whether the engine's multisampled image kernels can run on this device (buffer addresses, multisampled storage images, the two pipelines).
 pub(in crate::gpu::native_frame::images) fn available() -> bool {
-    pipe_of(false).is_ok() && pipe_of(true).is_ok()
+    pipe_of(false).is_ok() && pipe_of(true).is_ok() && guest_available(Dir::Store) && guest_available(Dir::Load)
 }
 
 /// Records the dispatches of `jobs` into `cb`: the image (its views in `GENERAL`, the caller's `image_use` of `Use::Write`) written from the planes
@@ -462,6 +488,132 @@ pub(in crate::gpu::native_frame::images) fn record(cb: vk::CommandBuffer, jobs: 
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------
+// The fused guest kernels (ALIAS-12K): the guest's swizzled bytes and a sample of the image in one pass
+// ---------------------------------------------------------------------------------------------
+
+/// Which way a fused guest dispatch moves the bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::gpu::native_frame::images) enum Dir {
+    /// Guest bytes into the image (`msaa_guest_store`, a storage image).
+    Store,
+    /// The image into the guest bytes (`msaa_guest_load`, a storage image).
+    Load,
+    /// The image into the guest bytes through a sampled image (`msaa_guest_fetch`): an image made without a storage use.
+    Fetch,
+}
+
+/// One fused dispatch: sample `sample` of array layer `layer` of the image view (`view`), against the guest layer whose byte 0 is at `addr` on the
+/// device, over the layer's bytes `[lo, hi)` of `words` (`MsaaLayout::plane_words` of that sample, layer and interval).
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu::native_frame::images) struct GuestJob {
+    pub view: vk::ImageView,
+    pub addr: u64,
+    pub words: [u32; 28],
+    pub layer: u32,
+    pub sample: u32,
+}
+
+impl GuestJob {
+    /// The kernel's push constants (`rdna::kernels::msaa_guest_store`): the address, the layout's 28 words, the layer, the sample.
+    pub fn push_constants(&self) -> [u32; 32] {
+        let mut pc = [0u32; 32];
+        pc[0] = self.addr as u32;
+        pc[1] = (self.addr >> 32) as u32;
+        pc[2..30].copy_from_slice(&self.words);
+        pc[30] = self.layer;
+        pc[31] = self.sample;
+        pc
+    }
+
+    /// The groups of the dispatch: the plane in 8 by 8 elements.
+    pub fn groups(&self) -> (u32, u32) {
+        (self.words[1].div_ceil(rdna::kernels::MSAA_GUEST_LOCAL[0]), self.words[2].div_ceil(rdna::kernels::MSAA_GUEST_LOCAL[1]))
+    }
+}
+
+fn guest_pipe_of(dir: Dir) -> Result<&'static Pipe, &'static str> {
+    static STORE: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    static LOAD: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    static FETCH: OnceLock<Result<Pipe, String>> = OnceLock::new();
+    (match dir { Dir::Store => &STORE, Dir::Load => &LOAD, Dir::Fetch => &FETCH })
+        .get_or_init(|| {
+            let c = ctx();
+            // Vulkan VUID-VkImageCreateInfo-usage-00968: a storage image of more than one sample needs `shaderStorageImageMultisample`; the fetch
+            // kernel binds a sampled image and needs no such feature.
+            if !c.device_addresses || (dir != Dir::Fetch && !c.storage_image_multisample) {
+                return Err("no buffer device addresses or no multisampled storage images".to_string());
+            }
+            unsafe {
+                let ty = if dir == Dir::Fetch { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE };
+                let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+                let set = c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&binding), None).map_err(vk_lost("vkCreateDescriptorSetLayout")).map_err(|e| format!("msaa guest set layout: {e}"))?;
+                let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::MSAA_GUEST_PC_WORDS as u32 }];
+                let sets = [set];
+                let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&ranges), None).map_err(vk_lost("vkCreatePipelineLayout")).map_err(|e| format!("msaa guest layout: {e}"))?;
+                let code = match dir { Dir::Store => rdna::kernels::msaa_guest_store(), Dir::Load => rdna::kernels::msaa_guest_load(), Dir::Fetch => rdna::kernels::msaa_guest_fetch() };
+                let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("msaa guest module: {e}"))?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+                // The engine's own fixed pipeline, made once, as the device detiler's.
+                let pipeline = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec).map_err(|(_, e)| format!("msaa guest pipeline: {e}"));
+                c.device.destroy_shader_module(module, None);
+                Ok(Pipe { pipeline: pipeline?[0], layout })
+            }
+        })
+        .as_ref()
+        .map_err(|e| {
+            crate::warn!("native_frame: the multisampled guest {dir:?} kernel is unavailable: {e}");
+            name::IMAGE_MSAA_STORAGE
+        })
+}
+
+/// Whether the fused kernel of `dir` can run on this device.
+pub(in crate::gpu::native_frame::images) fn guest_available(dir: Dir) -> bool {
+    guest_pipe_of(dir).is_ok()
+}
+
+/// Records the fused dispatches of `jobs` into `cb`, one dispatch per (layer, sample): the image's views in `GENERAL` (the caller's `image_use` of
+/// `Use::Write`; a fetch's sampled view in `GENERAL` too), one global barrier before and one after the list, as `record`. Cost: per job one push
+/// descriptor, one push-constant block and one dispatch of `ceil(w / 8) * ceil(h / 8)` groups.
+pub(in crate::gpu::native_frame::images) fn record_guest(cb: vk::CommandBuffer, jobs: &[GuestJob], dir: Dir) -> Result<(), &'static str> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let pipe = guest_pipe_of(dir)?;
+    let c = ctx();
+    let before = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::SHADER_SAMPLED_READ)];
+    let after = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    let ty = if dir == Dir::Fetch { vk::DescriptorType::SAMPLED_IMAGE } else { vk::DescriptorType::STORAGE_IMAGE };
+    unsafe {
+        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        let mut bound = vk::ImageView::null();
+        for j in jobs {
+            if j.view != bound {
+                let info = [vk::DescriptorImageInfo::default().image_view(j.view).image_layout(vk::ImageLayout::GENERAL)];
+                let write = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(ty).image_info(&info)];
+                c.push_descriptors(cb, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &write);
+                bound = j.view;
+            }
+            let bytes: Vec<u8> = j.push_constants().iter().flat_map(|w| w.to_le_bytes()).collect();
+            c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            let (gx, gy) = j.groups();
+            c.device.cmd_dispatch(cb, gx.max(1), gy.max(1), 1);
+        }
+        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+    }
+    Ok(())
+}
+
 /// The key of the unsigned integer storage view of the whole array of a multisampled colour image: what the kernels bind.
 pub(in crate::gpu::native_frame::images) fn storage_key(format: vk::Format, layers: u32) -> Result<ViewKey, &'static str> {
     let view_format = format_table::color(format).filter(|f| !f.compressed())
@@ -483,17 +635,32 @@ pub(in crate::gpu::native_frame::images) fn storage_key(format: vk::Format, laye
 pub(in crate::gpu::native_frame::images) struct Fill {
     pub layer: u32,
     pub addr: u64,
+    /// `None`: `addr` is the first of the layer's fragment planes (the two-pass route). `Some((lo, hi))`: `addr` is the guest layer's byte 0 on the
+    /// device and the fused kernel reads the guest bytes `[lo, hi)` of it (`msaa_guest_store`): one pass, no planes.
+    pub window: Option<(u64, u64)>,
+}
+
+impl Fill {
+    /// The fragment planes of `layer` at `addr`.
+    pub fn planes(layer: u32, addr: u64) -> Fill {
+        Fill { layer, addr, window: None }
+    }
+
+    /// The guest bytes `[lo, hi)` of `layer` whose byte 0 is at `addr`.
+    pub fn guest(layer: u32, addr: u64, lo: u64, hi: u64) -> Fill {
+        Fill { layer, addr, window: Some((lo, hi)) }
+    }
 }
 
 /// The planes of `regions` (each one `detile_slice_msaa` region: one layer's fragment planes at `buffer_offset` of the staging buffer at `addr`) as the
 /// kernel's fills. Pure.
 pub(in crate::gpu::native_frame::images) fn fills_of(regions: &[Region], addr: u64) -> Vec<Fill> {
-    regions.iter().map(|r| Fill { layer: r.layer, addr: addr + r.buffer_offset }).collect()
+    regions.iter().map(|r| Fill::planes(r.layer, addr + r.buffer_offset)).collect()
 }
 
 /// The fills that write zero bytes in every plane of `layers`, all reading the one zero buffer at `addr` (the planes read the same zeros). Pure.
 pub(in crate::gpu::native_frame::images) fn zero_fills_of(layers: &[u32], addr: u64) -> Vec<Fill> {
-    layers.iter().map(|&layer| Fill { layer, addr }).collect()
+    layers.iter().map(|&layer| Fill::planes(layer, addr)).collect()
 }
 
 /// The bytes the kernel reads for one layer's planes: `frags` planes `plane_stride` apart. The size of a zero buffer that serves every layer of the image.
@@ -579,42 +746,30 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(c.buffer_address(buffer))
     }
 
-    /// Writes the planes at `fills` into the layers of the multisampled image already held at `base` (the store kernel, one dispatch a layer, as the
-    /// creation's first contents): the image is moved to the layout a storage write needs and the dispatches follow the copies recorded before them.
-    /// Cost: one storage view the first time (made once), one dispatch a fill, two barriers.
-    pub(in crate::gpu::native_frame::images) fn msaa_store_layers(&mut self, io: &mut Io<'_>, base: u64, fills: &[Fill]) -> Result<(), &'static str> {
-        if fills.is_empty() {
-            return Ok(());
-        }
-        let (image, aspect, ms) = {
-            let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
-            let ms = e.layout.as_ref().ok().and_then(|l| l.msaa.as_deref()).ok_or(name::IMAGE_MSAA_STORAGE)?;
-            (e.image, e.aspect, (ms.width, ms.height, ms.frags, ms.elem_log2))
-        };
-        let view = self.msaa_storage_view(base)?;
-        io.rec.image_use(image, aspect, Use::Write);
-        let stride = plane_stride(ms.0, ms.1, ms.3);
-        let jobs: Vec<Job> = fills.iter().map(|f| Job { view, addr: f.addr, width: ms.0, height: ms.1, frags: ms.2, elem_log2: ms.3, layer: f.layer, stride }).collect();
-        record(io.rec.cmd(), &jobs, false)
-    }
-
     /// The storage view of the multisampled image held at `base` (made once): what the sync's load kernel binds.
     pub(in crate::gpu::native_frame::images) fn msaa_storage_view(&mut self, base: u64) -> Result<vk::ImageView, &'static str> {
         let e = self.active.surfaces.get_mut(&base).ok_or(name::IMAGE_CREATE)?;
         let key = storage_key(e.format, e.layers)?;
         Self::view_recorded(e, base, key, &mut self.contents.ledger.diagnostics)
     }
+}
 
-    /// The first contents of a multisampled colour image just made: one `msaa_image_store` dispatch per layer from the planes at `fills`. The image
-    /// is moved to the layout a storage write needs (`Use::Write`), which orders it after the pattern clear recorded before.
-    pub(in crate::gpu::native_frame::images) fn record_msaa_store(&mut self, io: &mut Io<'_>, e: &mut Entry, base: u64, ms: &detile::MsaaLayout, fills: &[Fill]) -> Result<(), &'static str> {
-        let key = storage_key(e.format, e.layers)?;
-        let view = Self::view_recorded(e, base, key, &mut self.contents.ledger.diagnostics)?;
-        io.rec.image_use(e.image, e.aspect, Use::Write);
-        let stride = plane_stride(ms.width, ms.height, ms.elem_log2);
-        let jobs: Vec<Job> = fills.iter().map(|f| Job { view, addr: f.addr, width: ms.width, height: ms.height, frags: ms.frags, elem_log2: ms.elem_log2, layer: f.layer, stride }).collect();
-        record(io.rec.cmd(), &jobs, false)
+/// The dispatches of `fills` over the image view `view`: the plane fills' one-pass-per-layer jobs and the guest fills' one job per (layer, sample)
+/// (`MsaaLayout::plane_words` of the fill's interval; None, a layer past 4 GiB or an interval outside it, is `image_gpu_written_range`). Pure.
+pub(in crate::gpu::native_frame::images) fn store_jobs(view: vk::ImageView, ms: &detile::MsaaLayout, fills: &[Fill]) -> Result<(Vec<Job>, Vec<GuestJob>), &'static str> {
+    let stride = plane_stride(ms.width, ms.height, ms.elem_log2);
+    let (mut planes, mut guest) = (Vec::new(), Vec::new());
+    for f in fills {
+        match f.window {
+            None => planes.push(Job { view, addr: f.addr, width: ms.width, height: ms.height, frags: ms.frags, elem_log2: ms.elem_log2, layer: f.layer, stride }),
+            Some((lo, hi)) => {
+                // One job a layer: the fused kernel moves every sample of an element in one invocation (`MsaaLayout::plane_words_all`).
+                let words = ms.plane_words_all(f.layer, lo, hi).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)?;
+                guest.push(GuestJob { view, addr: f.addr, words, layer: f.layer, sample: 0 });
+            }
+        }
     }
+    Ok((planes, guest))
 }
 
 #[cfg(test)]

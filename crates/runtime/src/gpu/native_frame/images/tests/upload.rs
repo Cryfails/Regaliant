@@ -424,7 +424,7 @@ fn view_tsharp_fmt(levels: u32, base: u32, last: u32, layers: u32, fmt: u32) -> 
 /// direct linear copy (both move bytes and never convert), each by name; a 2_10_10_10 texture of the same element size (T# 50) does all of
 /// those as before.
 #[test]
-fn a_10_10_10_2_texture_uploads_its_texels_rotated_and_takes_no_pass_that_would_move_them_unrotated() {
+fn a_10_10_10_2_texture_uploads_its_texels_rotated_and_the_device_pass_rotates_them_too() {
     use crate::gpu::native_frame::detile::Pipes;
     use crate::gpu::native_frame::issue::seam::fakes::OneRun;
     use crate::gpu::native_frame::images::vkformat::made_up_device;
@@ -469,7 +469,15 @@ fn a_10_10_10_2_texture_uploads_its_texels_rotated_and_takes_no_pass_that_would_
     let (plain, packed) = (sw27(50), sw27(44));
     let gpu = |l: &NativeLayout| GpuWritten(OneRun { base, bytes: vec![0; 2 * l.slice_size as usize], save_holes: Vec::new() });
     assert!(device_layer(&gpu(&plain), base, &plain, None, 1).is_ok());
-    assert_eq!(device_layer(&gpu(&packed), base, &packed, None, 1).unwrap_err(), name::IMAGE_REPACK_DEVICE);
+    // A repacked layer is served by the same pass: its words carry the kernel's rotate bit (the device twin of the CPU's `repack_texel`) and
+    // differ from the plain layer's in that bit only.
+    let (pd, ld) = (device_layer(&gpu(&packed), base, &packed, None, 1).unwrap(), device_layer(&gpu(&plain), base, &plain, None, 1).unwrap());
+    let rot = rdna::kernels::DETILE_NATIVE_ROTATE;
+    assert_eq!(pd.mips.len(), ld.mips.len());
+    for ((_, pw), (_, lw)) in pd.mips.iter().zip(&ld.mips) {
+        assert_eq!(pw[6], lw[6] | rot);
+        assert_eq!(lw[6] & rot, 0);
+    }
     let lin = |fmt: u16| NativeLayout::new(&SurfaceDesc { sw_mode: 0, format: fmt, width: 100, height: 10, levels: 1, slices: 1, linear_pitch: Some(128) }, pipes).unwrap();
     let (plain, packed) = (lin(50), lin(44));
     let none = BTreeSet::new();

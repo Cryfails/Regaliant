@@ -931,11 +931,14 @@ impl NativeLayout {
         if self.msaa.is_some() {
             return None;
         }
-        // The kernels move bytes and never convert: a repacked layout has no words (`image_repack_device_unmapped`).
+        // A repacked layout (10_10_10_2) is the 4-byte element the kernels rotate by two bits (`DETILE_NATIVE_ROTATE`, the device twin of
+        // `repack_texel`, which the CPU detile applies): a fixed bit-order conversion of the game's own element into the Vulkan format the
+        // engine chose, not a decompression. Every repacked format has 4-byte elements; any other size has no words.
         // (The kernels' dispatch reads the element size from the words: elements of 1 to 16 bytes, `rdna::kernels::detile_native`.)
-        if self.repack || self.slice_size >= 1 << 32 || hi > self.slice_size || lo > hi || self.elem_log2 > 4 {
+        if (self.repack && self.elem_log2 != 2) || self.slice_size >= 1 << 32 || hi > self.slice_size || lo > hi || self.elem_log2 > 4 {
             return None;
         }
+        let rotate = if self.repack { rdna::kernels::DETILE_NATIVE_ROTATE } else { 0 };
         let m = self.mips.get(mip)?;
         let mut w = [0u32; 28];
         // (The dword numbers are the kernel's push constants minus 4.)
@@ -946,7 +949,7 @@ impl NativeLayout {
         if self.linear {
             w[0] = m.offset as u32;
             w[5] = m.pitch;
-            w[6] = self.elem_log2 | self.elem_log2 << 24;
+            w[6] = self.elem_log2 | self.elem_log2 << 24 | rotate;
             w[7] = ((m.width as u64 * m.height as u64 * (1u64 << self.elem_log2)).div_ceil(4)) as u32;
             return Some(w);
         }
@@ -976,7 +979,7 @@ impl NativeLayout {
             w[3] = depth;
             w[4] = t.block_d.trailing_zeros();
             w[5] = mp.pitch / self.block_w;
-            w[6] = shifts | rdna::kernels::DETILE_NATIVE_THICK;
+            w[6] = shifts | rdna::kernels::DETILE_NATIVE_THICK | rotate;
             w[7] = bytes.div_ceil(4) as u32;
             w[11] = u32::try_from(t.chain_slice * t.block_d as u64).ok()?;
             return Some(w);
@@ -990,7 +993,7 @@ impl NativeLayout {
         w[3] = tx;
         w[4] = ty;
         w[5] = (m.pitch / self.block_w).max(1);
-        w[6] = shifts;
+        w[6] = shifts | rotate;
         w[7] = (m.width as u64 * m.height as u64 * (1u64 << self.elem_log2)).div_ceil(4) as u32;
         w[8] = self.slice_xor(z);
         Some(w)
@@ -1552,7 +1555,7 @@ mod tests {
 
     /// A 10_10_10_2 surface (T# 44 to 49: the 2-bit channel in the least significant bits, no Vulkan format) is detiled with each 32-bit
     /// element rotated right by two bits into the `A2B10G10R10` form, in every layout the upload takes (linear, tiled with mip tails, a
-    /// thick volume); `tile_mip` takes it back to the guest's bytes; the device kernels have no words for it. Every other layout of the
+    /// thick volume); `tile_mip` takes it back to the guest's bytes; the device kernels' words carry the rotate bit for it. Every other layout of the
     /// same element size (2_10_10_10 and R8G8B8A8, which Vulkan formats hold as they lie) detiles exactly as before.
     #[test]
     fn a_10_10_10_2_surface_is_detiled_rotated_and_tiled_back_as_the_guest_holds_it() {
@@ -1588,9 +1591,14 @@ mod tests {
                 plain.tile_mip(l, i, 0, &mut want).unwrap();
                 assert_eq!(back, want, "sw {sw} mip {i} round trip");
             }
-            // The kernels move bytes and never convert: no words for the repacked layout, words for the plain one.
-            assert!(packed.device_words(0, 0, 0, packed.slice_size).is_none(), "sw {sw}");
-            assert!(plain.device_words(0, 0, 0, plain.slice_size).is_some(), "sw {sw}");
+            // The kernels' words: the repacked layout carries the rotate bit (the device twin of the rotation above), the plain one does not.
+            let rot_bit = rdna::kernels::DETILE_NATIVE_ROTATE;
+            let (pw, lw) = (packed.device_words(0, 0, 0, packed.slice_size).expect("repacked words"), plain.device_words(0, 0, 0, plain.slice_size).expect("plain words"));
+            assert_eq!(pw[6] & rot_bit, rot_bit, "sw {sw}");
+            assert_eq!(lw[6] & rot_bit, 0, "sw {sw}");
+            assert_eq!(pw[6] & !rot_bit, lw[6], "sw {sw}: the rotate bit is the only difference");
+            assert_eq!(&pw[..6], &lw[..6]);
+            assert_eq!(&pw[7..], &lw[7..]);
         }
         // A thick volume (64 KiB S, one level).
         let vol = |fmt: u16| NativeLayout::for_game_3d(&SurfaceDesc { sw_mode: 9, format: fmt, width: 20, height: 12, levels: 1, slices: 5, linear_pitch: None }).unwrap();
@@ -1602,7 +1610,9 @@ mod tests {
         plain.detile_volume_into(&guest, &mut a);
         packed.detile_volume_into(&guest, &mut b);
         assert_eq!(b, rot(&a));
-        assert!(packed.device_words(0, 0, 0, packed.slice_size).is_none());
+        let (pw, lw) = (packed.device_words(0, 0, 0, packed.slice_size).unwrap(), plain.device_words(0, 0, 0, plain.slice_size).unwrap());
+        assert_eq!(pw[6], lw[6] | rdna::kernels::DETILE_NATIVE_ROTATE);
+        assert_eq!(lw[6] & rdna::kernels::DETILE_NATIVE_ROTATE, 0);
     }
 
     #[test]

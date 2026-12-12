@@ -61,6 +61,9 @@ pub(super) mod refill_slots;
 pub(super) mod dccflag;
 #[path = "metastate.rs"]
 pub(super) mod metastate;
+#[path = "refill_msaa.rs"]
+mod refill_msaa;
+pub(super) use refill_msaa::msaa_window;
 
 #[derive(Default)]
 pub(super) struct RefillState {
@@ -466,18 +469,40 @@ pub(super) const REFILL_SAMPLE_ROW: rdna::seal::RowKey<'static> = rdna::seal::Ro
 };
 
 #[inline(always)]
-fn decide_copy_samples<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, samples: u32) -> bool {
+fn decide_copy_samples<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, samples: u32, storage: bool) -> bool {
     if samples <= 1 {
         rdna::decide!(P, evaluation, "image.seal.refill.copy.samples.single", true)
+    } else if storage {
+        // Vulkan, `vkCmdCopyBufferToImage`: the image must have one sample, so the fragment planes of a multisampled colour image are stored by the
+        // engine's own kernel (`msaa_image_store`, `OpImageWrite` with the `Sample` operand) into the image's storage view, which the image has
+        // where the device offers `shaderStorageImageMultisample` (VUID-VkImageCreateInfo-usage-00968) and the kernels were made
+        // (`refill_msaa.rs`).
+        rdna::decide!(P, evaluation, "image.seal.refill.copy.samples.multisample_storage", true)
     } else {
         rdna::decide!(P, evaluation, "image.seal.refill.copy.samples.multisample", false)
     }
 }
 
 #[inline(always)]
-pub(super) fn take_copy_samples<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, samples: u32) -> bool {
-    let result = decide_copy_samples(evaluation, samples);
+pub(super) fn take_copy_samples<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, samples: u32, storage: bool) -> bool {
+    let result = decide_copy_samples(evaluation, samples, storage);
     rdna::consume_decision!(P, evaluation, "image.seal.refill.copy.samples.consume", result)
+}
+
+/// Whether a refill of the multisampled image of `e` is given by the multisample store kernel for a device that offers `caps`: the image was
+/// made with a storage use and the kernels exist (`msaaimg::store_refusal_of`: a depth image has no storage format and a colour image
+/// without the use has no kernel route, each named there). False for a one-sample image (its plan is the buffer-to-image copy).
+pub(super) fn msaa_refill_served(e: &Entry, caps: TransferCaps) -> bool {
+    e.samples > 1 && msaaroute::refusal(e, caps, msaaroute::Move::ToImage).is_none()
+}
+
+/// The name a refused multisample refill of `e` stops at: the device fact that refuses a D32 plane (`image_refill_depth_range`, `msaaroute`), else the plan's
+/// `image_msaa_copy_unserved` as before.
+pub(super) fn msaa_copy_refusal(e: Option<&Entry>, caps: TransferCaps) -> &'static str {
+    match e.and_then(|e| msaaroute::refusal(e, caps, msaaroute::Move::ToImage)) {
+        Some(why) if why == IMAGE_REFILL_DEPTH_RANGE => why,
+        _ => name::IMAGE_MSAA_COPY,
+    }
 }
 
 pub(super) const CELL_SAMPLE_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
@@ -1211,16 +1236,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             return;
         }
+        let caps = self.transfer_caps();
         if write && self.refill_view_owed(base, levels, layers) {
             // The store proof that arms the overwrite exceptions may not have run for this binding.
             // The multisample gate precedes the exception, so it is still decidable.
-            let samples = self.active.surfaces.get(&base).map_or(1, |entry| entry.samples);
-            if !take_copy_samples(&mut Evaluation::<SealOff>::off(), samples) {
-                evidence.failure(name::IMAGE_MSAA_COPY);
+            let (samples, storage) = self.active.surfaces.get(&base).map_or((1, false), |entry| (entry.samples, msaa_refill_served(entry, caps)));
+            if !take_copy_samples(&mut Evaluation::<SealOff>::off(), samples, storage) {
+                evidence.failure(msaa_copy_refusal(self.active.surfaces.get(&base), caps));
             }
             return;
         }
-        let caps = self.transfer_caps();
         // The one native plan (it stops at its first refusal, as live does); the device offer and the layer syncs are its observed answers
         // (no device work). The rules after a stop are the research pass's (`refill_research`): no effect on the result.
         let mut ask = ObservedAsk { evidence, offer: std::cell::OnceCell::new(), stop: None, pending: false };
@@ -1361,10 +1386,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Vulkan vkCmdCopyBufferToImage requires a one-sample image.
         let sample_row = if SEAL && D::WHAT_IF && write { REFILL_SAMPLE_ROW } else { CELL_SAMPLE_ROW };
         if !with_refill_evaluation::<SEAL, _, _>(&self.contents.ledger.diagnostics, sample_row, sample_row.prerequisite,
-            |evaluation| take_copy_samples(evaluation, e.samples),
-            || take_copy_samples(&mut Evaluation::<SealOff>::off(), e.samples)) {
+            |evaluation| take_copy_samples(evaluation, e.samples, msaa_refill_served(e, caps)),
+            || take_copy_samples(&mut Evaluation::<SealOff>::off(), e.samples, msaa_refill_served(e, caps))) {
             ask.stopped(RULE_MULTISAMPLE, StopAt::Plan);
-            return rdna::decide!(P, evaluation, "draw.target.refill_plan.multisample", Err(name::IMAGE_MSAA_COPY));
+            return rdna::decide!(P, evaluation, "draw.target.refill_plan.multisample", Err(msaa_copy_refusal(Some(e), caps)));
         }
         // The cells a dispatch is proven to overwrite whole need no bytes of the arena (`refill_overwrite.rs`).
         if !self.refills.refill.skip.is_empty() {
@@ -1536,6 +1561,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             synced?;
             self.refills.refill.counts[3] += 1;
         }
+        // A multisampled colour image: its fragment planes are stored by the multisample kernel, not copied (`refill_msaa.rs`).
+        if self.active.surfaces.get(&base).is_some_and(|e| e.samples > 1) {
+            let bytes = self.refill_msaa_sources(io, base, &plan)?;
+            return self.refill_served(io, base, plan, bytes);
+        }
         // The sources, as the arena stands now (a sync may have made a cell device-written).
         let mut device: Vec<DeviceLayer> = Vec::new();
         let (mut staging, mut cpu_regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
@@ -1648,6 +1678,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 .collect();
             unsafe { c.device.cmd_copy_buffer_to_image(cmd, buffer, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
         }
+        self.refill_served(io, base, plan, bytes)
+    }
+
+    /// What follows a served plan, shared by every route (the copies, the multisample store): the cells are initialised and their producer is
+    /// the transfer, the counts and the epoch move, and the cells (and the bytes another surface's write left in them) are no longer owed.
+    /// `bytes`: the staged bytes of the copy route, counted in `counts[2]`.
+    fn refill_served(&mut self, io: &mut Io<'_>, base: u64, plan: Plan, bytes: u64) -> Result<(), &'static str> {
+        let aspect = self.active.surfaces.get(&base).map_or(vk::ImageAspectFlags::COLOR, |e| e.aspect);
         if aspect == vk::ImageAspectFlags::COLOR {
             for cell in &plan.cells {
                 self.contents.ledger.initialize_cell((base, cell.level, cell.layer));

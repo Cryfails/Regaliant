@@ -268,7 +268,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn creation_piece_holds(&self, base: u64, me: &Entry, caps: TransferCaps, w: u64, home: Home, span: (u64, u64), cells: &BTreeSet<(u32, u32)>, earlier: bool) -> bool {
         let Some(writer) = self.active.surfaces.get(&w) else { return false };
         let linked = self.aliases.overlap.get(&base).is_some_and(|v| v.contains(&w));
-        if !linked || cells.is_empty() || !writer_gives_bytes(writer) || !partner_takes_bytes(me, cells, caps) {
+        if !linked || cells.is_empty() || !writer_gives_bytes(writer, caps) || !partner_takes_bytes(me, cells, caps) {
             return false;
         }
         if earlier && !writer.native_made {

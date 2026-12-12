@@ -149,6 +149,31 @@ impl MsaaLayout {
         Some(w)
     }
 
+    /// The words of the fused kernels that move every sample of an element in one invocation (`rdna::kernels::msaa_guest_store`, `msaa_guest_load`): the words
+    /// of [`MsaaLayout::plane_words`] for sample 0 (the slice word is the slice's alone), with words 0, 3 and 4 the address bits the sample index bits 0, 1 and 2
+    /// XOR in and word 7 the fragment count. The address of a fragment is XOR-linear in the sample index (rule 4, `ss`), which is checked here for every
+    /// sample, and the sample bits lie inside the 64 KiB block (`ss[s] < 1 << 16`), so the sample's offset is the sample 0 offset XOR its bits. None where
+    /// `plane_words` is None, or where the table is not XOR-linear.
+    pub fn plane_words_all(&self, slice: u32, lo: u64, hi: u64) -> Option<[u32; 28]> {
+        let mut w = self.plane_words(0, slice, lo, hi)?;
+        let zx = self.slice_xor(slice);
+        // Sample 0 contributes nothing of its own (the slice word is the slice's alone).
+        if self.ss[0] != 0 || self.frags > 8 {
+            return None;
+        }
+        w[8] = zx;
+        let col = |j: usize| self.ss.get(1 << j).copied().unwrap_or(0);
+        let cols = [col(0), col(1), col(2)];
+        for (s, &bits) in self.ss.iter().enumerate() {
+            let want = (0..3).filter(|j| s >> j & 1 == 1).fold(0, |a, j| a ^ cols[j]);
+            if bits != want || bits >= 1 << 16 {
+                return None;
+            }
+        }
+        (w[0], w[3], w[4], w[7]) = (cols[0], cols[1], cols[2], self.frags);
+        Some(w)
+    }
+
     /// Calls `f(sample, x, y, byte_offset)` for every fragment of array slice `slice` (sample-major, then row order) until it returns false.
     fn walk(&self, slice: u32, mut f: impl FnMut(usize, usize, usize, usize) -> bool) {
         let zx = self.slice_xor(slice);

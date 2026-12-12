@@ -305,7 +305,7 @@ pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut E
 #[path = "alias/creation.rs"]
 mod creation;
 #[path = "alias/handoff.rs"]
-mod handoff;
+pub(in crate::gpu::native_frame::images) mod handoff;
 #[path = "alias/partial.rs"]
 mod partial;
 
@@ -792,6 +792,7 @@ pub(crate) mod tests {
             depth_contents: None,
             samples: 1,
             msaa_storage: false,
+            msaa_attach: false,
             locations: false,
             alias_holes: AliasHoles::default(),
         }

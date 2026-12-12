@@ -350,8 +350,8 @@ fn the_dense_route_writes_only_the_layers_a_change_met_and_through_the_kernel() 
         assert_eq!(region_planes(ms, &staging, &regions[0]), tight_planes(ms, &zeroed, 2, ss));
         // The kernel's fills: the staged layer at its offset, the zero layers all at the one zero buffer.
         let fills = msaaimg::fills_of(&regions, 0x7000_0000);
-        assert_eq!(fills, vec![msaaimg::Fill { layer: 2, addr: 0x7000_0000 + regions[0].buffer_offset }]);
-        assert_eq!(msaaimg::zero_fills_of(&[1], 0x9000_0000), vec![msaaimg::Fill { layer: 1, addr: 0x9000_0000 }]);
+        assert_eq!(fills, vec![msaaimg::Fill::planes(2, 0x7000_0000 + regions[0].buffer_offset)]);
+        assert_eq!(msaaimg::zero_fills_of(&[1], 0x9000_0000), vec![msaaimg::Fill::planes(1, 0x9000_0000)]);
         assert!(msaaimg::zero_fills_of(&[], 0x9000_0000).is_empty());
         // The zero buffer holds every plane of a layer, `plane_stride` apart.
         assert_eq!(msaaimg::layer_bytes(ms), msaaimg::plane_stride(ms.width, ms.height, ms.elem_log2) * u64::from(frags));

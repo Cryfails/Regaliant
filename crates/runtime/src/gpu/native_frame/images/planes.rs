@@ -924,23 +924,45 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.contents.ledger.log_removal(base, format!("meta_unresolved {why}: created_holes now true"));
     }
 
-    /// A colour target bound with CMASK or FMASK planes present (`colorproof::aux_planes`): a fill proven earlier over a plane's first byte
-    /// is a fast clear or re-init of the card's tile and fragment state, which changed the samples. Neither plane's extent is proven (no addrlib
-    /// CMASK or FMASK size in the sources of this tree) and no source in the tree maps the words the game would write to a clear value, so
-    /// the value is not made up: that fill is taken (no later target takes it again) and the image is named `target_meta_extent_unproven`
-    /// for the draws that read it, as an unproven DCC extent is (`meta_clear`). A plane no fill reaches, flags off, or no pending fill
-    /// changes nothing. Cost: two ordered-list lookups per bound slot with a plane, only when a fill is pending.
+    /// A colour target bound with CMASK or FMASK planes present (`colorproof::aux_planes`): a fill proven earlier over a plane is a fast
+    /// clear or a re-init of the card's tile and fragment state. The extents are addrlib's (`metaclear::cmask_size`, `fmask_size`), so a
+    /// fill is looked up over the plane's own bytes and a fill above or below it (a DCC fill, say) is kept. The fast clear of a target with
+    /// no DCC is the CMASK's colour clear to the clear registers and is taken by the clear job (`color_clear_meta`, `plan_color_clear`: AMD's
+    /// drivers write the all zero word for it, Mesa `radv_get_cmask_fast_clear_value`); this takes the fills of every other plane or state and
+    /// names each, because the card's samples changed in a way native holds no value for:
+    /// - the CMASK of a target with DCC (its fast clear is the DCC's, written `CMASK_MSAA_FMASK_CLEAR_0_COLOR_EXPANDED` beside it; DCC and
+    ///   an MSAA CMASK extent are not both proven in one mode, so the DCC clear job refuses first and this names the CMASK half);
+    /// - every FMASK fill (an FMASK is only written by the layout transitions that initialise or expand it, Mesa `radv_init_fmask`): the
+    ///   samples are the colour memory's bytes under a state native does not keep, as for a DCC code 0xFF.
+    /// The names: `target_cmask_fmask_fill_unmodeled`, `target_meta_fill_partial` for a fill that holds part of the plane, and the extent's own
+    /// name for a plane whose extent is not proven. A plane no fill reaches, or no pending fill, changes nothing. Cost: two ordered-list
+    /// lookups per bound slot with a plane, only when a fill is pending; no device work.
     pub(in crate::gpu::native_frame::images) fn meta_aux_pending(&mut self, regs: &Regs, slot: u32, t: &TargetSpec) {
-        for (what, base) in ["cmask", "fmask"].into_iter().zip(colorproof::aux_planes(regs, slot)) {
-            let Some(base) = base.filter(|base| *base != 0) else { continue };
-            let (metaclear::Found::Whole(f) | metaclear::Found::Partial(f)) = self.refills.meta.find(base, base.saturating_add(1)) else { continue };
-            self.refills.meta.take(f.lo, f.hi);
-            if let Some(watch) = &mut self.refills.refill.watch {
-                watch.push(RefillUse::ColorMeta { lo: f.lo, hi: f.hi });
-            }
-            self.fill_line(format!("meta fill #{} {what} {base:#x}: target {:#x} {:?} not cleared ({})", f.index, t.base, t.format, metaclear::name::EXTENT_UNPROVEN));
-            self.meta_unresolved(t.base, metaclear::name::EXTENT_UNPROVEN);
+        let [cmask, fmask] = colorproof::aux_planes(regs, slot);
+        if let Some(base) = cmask.filter(|base| *base != 0).filter(|_| dcc_on(regs, slot)) {
+            self.aux_plane_fill(t, "cmask", base, cmask_bind(regs, slot, t).size);
         }
+        if let Some(base) = fmask.filter(|base| *base != 0) {
+            self.aux_plane_fill(t, "fmask", base, fmask_extent(regs, slot, t).1);
+        }
+    }
+
+    /// One plane's pending fill (`meta_aux_pending`): taken, with the hole it names.
+    fn aux_plane_fill(&mut self, t: &TargetSpec, what: &str, base: u64, size: Result<u64, &'static str>) {
+        let (found, why) = match size {
+            Ok(size) => {
+                let (found, _) = find_fill(&self.refills.meta, base, size, t.layers, t.slice, t.slice_count);
+                (found, if matches!(found, metaclear::Found::Partial(_)) { metaclear::name::FILL_PARTIAL } else { metaclear::name::CMASK_FMASK_FILL_UNMODELED })
+            }
+            Err(why) => (self.refills.meta.find(base, u64::MAX), why),
+        };
+        let (metaclear::Found::Whole(f) | metaclear::Found::Partial(f)) = found else { return };
+        self.refills.meta.take(base, size.map_or(u64::MAX, |size| base.saturating_add(size)));
+        if let Some(watch) = &mut self.refills.refill.watch {
+            watch.push(RefillUse::ColorMeta { lo: f.lo, hi: f.hi });
+        }
+        self.fill_line(format!("meta fill #{} {what} {base:#x} word {:#010x}: target {:#x} {:?} not cleared ({why})", f.index, f.word, t.base, t.format));
+        self.meta_unresolved(t.base, why);
     }
 
     /// A target bound its DCC or HTILE: a fill of exactly that metadata, proven earlier and not yet taken by a target,
@@ -948,7 +970,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// clear of this image. The target's start hole for the metadata is gone and the surface counts as written. Any
     /// refusal is a line of the frame's text and leaves the surface as it was.
     pub(in crate::gpu::native_frame::images) fn meta_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind) {
-        let what = if matches!(m.kind, MetaKind::Dcc { .. }) { "dcc" } else { "htile" };
+        let what = match m.kind {
+            MetaKind::Dcc { .. } => "dcc",
+            MetaKind::Cmask { .. } => "cmask",
+            MetaKind::Htile { .. } => "htile",
+        };
         let Ok(size) = m.size else {
             // An unbounded metadata write can spoil later pending fills. Its base still bounds it from below.
             let found = self.refills.meta.find(m.base, u64::MAX);
@@ -1011,6 +1037,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let line = format!("{head} cleared to {bits:08x?}{}", slices.map_or(String::new(), |s| format!(" (slices {}..{})", s.0, s.0 + s.1)));
                 self.after_meta_clear(t.base, Some(slices.unwrap_or((0, 0))));
                 self.fill_line(line);
+            }
+            // A colour target's CMASK is cleared through its clear job (`plan_color_clear`), never through this depth path; a fill that
+            // arrives here is named, not guessed.
+            MetaKind::Cmask { .. } => {
+                self.fill_line(format!("{head} not cleared ({})", metaclear::name::CMASK_FMASK_FILL_UNMODELED));
+                self.meta_unresolved(t.base, metaclear::name::CMASK_FMASK_FILL_UNMODELED);
             }
             MetaKind::Htile { depth_bits, stencil_clear, tile_stencil_disabled } => {
                 let c2 = match metaclear::htile_clear(f.word, depth_bits, stencil_clear, tile_stencil_disabled, t.format) {

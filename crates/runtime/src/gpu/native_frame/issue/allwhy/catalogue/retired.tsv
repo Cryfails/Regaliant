@@ -25,6 +25,7 @@ wifdraw	draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_1_CNTL	-	replay census onl
 wifdraw	draw/vgt.rs::no_effect_nonzero	VGT_GROUP_VECT_1_FMT_CNTL	-	replay census only	primitive_unsupported	vgt_census_has_no_draw_consumer	fixdrawsc2
 wifdraw	draw/vgt.rs::no_effect_nonzero	VGT_IMMED_DATA	-	replay census only	draw_initiator_unsupported, draw_opcode_unsupported	vgt_census_has_no_draw_consumer	fixdrawsc2
 wifdraw	draw/vgt.rs::no_effect_nonzero	VGT_OUTPUT_PATH_CNTL	-	replay census only	primitive_unsupported	vgt_census_has_no_draw_consumer	fixdrawsc2
+wifdraw	images/target_spec.rs::target_requirement	draw.color.multisample_metadata	slot or depth part 8	CB_COLOR_INFO.FAST_CLEAR or COMPRESSION with multisample fragments	target_cmask_fmask_fill_unmodeled, target_meta_extent_unproven, target_base_unproven:cmask, target_base_unproven:fmask	multisample_metadata_has_no_refusal	covcb2m2
 wiftrans	crates/rdna/src/analysis.rs::fetched_bits	site.aeac9a67430f.1	0	reached native branch and predicate operands	texture_is_target:predraw_copy, texture_is_target:depth_written:plane_copy_unavailable	seal_audit::tests::retired_fetched_bits_has_no_production_consumer	fixtrwave4
 # Retired prescribed input KINDS of live rows (fixm4gap). The row stays live and its other kinds are judged as usual.
 # A retired kind is not registered in the crosswalk and has no witness; its test proves why it cannot occur.

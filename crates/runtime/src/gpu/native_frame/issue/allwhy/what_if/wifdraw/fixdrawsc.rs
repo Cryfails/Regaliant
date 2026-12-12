@@ -203,11 +203,41 @@ fn depth_coverage() -> rdna::seal::WitnessBatch {
 /// The VGT rows of `catalogue/retired.tsv`: the file holds each row's key and covering refusals, and
 /// this names the check that proves the census has no draw consumer.
 pub(crate) fn retirements() -> Vec<RetiredProof<'static>> {
-    crate::seal_audit::retired::proofs("wifdraw", |test| (test == "vgt_census_has_no_draw_consumer")
-        .then_some((|| *std::sync::OnceLock::get_or_init(&VGT_NO_CONSUMER, vgt_census_has_no_draw_consumer)) as fn() -> bool))
+    crate::seal_audit::retired::proofs("wifdraw", |test| match test {
+        "vgt_census_has_no_draw_consumer" => Some((|| *std::sync::OnceLock::get_or_init(&VGT_NO_CONSUMER, vgt_census_has_no_draw_consumer)) as fn() -> bool),
+        "multisample_metadata_has_no_refusal" => Some((|| *std::sync::OnceLock::get_or_init(&MSAA_METADATA_NO_REFUSAL, multisample_metadata_has_no_refusal)) as fn() -> bool),
+        _ => None,
+    })
 }
 
 static VGT_NO_CONSUMER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static MSAA_METADATA_NO_REFUSAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The retired row `draw.color.multisample_metadata` (CB_COLORn_INFO FAST_CLEAR or COMPRESSION with multisample fragments, once a refusal) has no
+/// decision consumer: on every colour slot, every fragment count and every value of the two flags, the target is described exactly as it is with
+/// both flags clear, apart from `compressed` (the guest bytes are the console's compressed storage, so the frame-start contents are a named
+/// hole). What a flag does to the card's samples is carried by the planes' own rules (`target_cmask_fmask_fill_unmodeled`,
+/// `target_meta_extent_unproven`, `target_base_unproven:cmask|fmask`), which the retirement names.
+fn multisample_metadata_has_no_refusal() -> bool {
+    (0..8u32).all(|slot| (0..4u32).all(|log2| {
+        let regs = |flags: u32| {
+            let mut r = Regs::new();
+            set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000);
+            set(&mut r, 0x28C70 + 0x3C * slot, (10 << 2) | (flags << 13));
+            set(&mut r, 0x28C74 + 0x3C * slot, (log2 << 12) | (log2 << 15));
+            set(&mut r, 0x28EC0 + 4 * slot, (127 << 14) | 63);
+            set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
+            set(&mut r, 0x28C7C + 0x3C * slot, 0x2000_0000);
+            set(&mut r, 0x28C84 + 0x3C * slot, 0x2100_0000);
+            r
+        };
+        let plain = color_target_spec(&regs(0), slot);
+        (0..4u32).all(|flags| match (&plain, color_target_spec(&regs(flags), slot)) {
+            (Ok(plain), Ok(with)) => crate::gpu::native_frame::images::TargetSpec { compressed: plain.compressed || flags != 0, ..*plain } == with,
+            _ => false,
+        })
+    }))
+}
 
 fn vgt_census_has_no_draw_consumer() -> bool {
     let base = native_regs(decompress_regs());

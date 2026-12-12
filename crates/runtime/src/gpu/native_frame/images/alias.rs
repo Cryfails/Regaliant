@@ -970,6 +970,56 @@ pub(crate) mod tests {
         done(std::mem::ManuallyDrop::into_inner(images));
     }
 
+    /// covcb2m2 (fast clears through CMASK): the CMASK plane of a multisampled colour target with no DCC is the clearing metadata. The all zero word
+    /// (`CMASK_MSAA_FMASK_CLEAR_0_COLOR_CLEAR_REG`) over the bound slice's bytes is a clear to the colour in CB_COLORn_CLEAR_WORD0/1 (the words are recorded
+    /// like DCC code 0x20's, so an eliminate pass over other words is told); every other word is the named hole, with nothing taken by a rejected plan; a fill
+    /// that holds part of the slice is partial; a one sample target's CMASK has no state native knows.
+    #[test]
+    fn covcb2m2_cmask_fast_clear_is_a_register_clear() {
+        use crate::gpu::native_frame::images::target_spec::{MetaBind, MetaKind};
+        let (mut images, surface, _) = colorload_fixture();
+        let lo = A + 0x1000_0000;
+        let target = |samples| TargetSpec { base: A, format: vk::Format::R8G8B8A8_UINT, width: 512, height: 512, layers: 4,
+            slice: 1, slice_count: 1, sw_mode: 24, compressed: true, stencil: false, stencil_base: 0,
+            stencil_tiled: false, stencil_sw_mode: 0, samples };
+        let meta = |samples| MetaBind { base: lo, size: Ok(0x400), pipe_aligned: true,
+            kind: MetaKind::Cmask { comp_swap: 0, words: [0x0403_0201, 0], samples } };
+        let mut regs = Regs::unwritten();
+        for (slot, format) in [(0u32, 10u32)] {
+            assert!(regs.write_by_addr(0x28C60 + 0x3C * slot, (A >> 8) as u32));
+            assert!(regs.write_by_addr(0x28E40 + 4 * slot, ((A >> 40) & 0xFF) as u32));
+            assert!(regs.write_by_addr(0x28C70 + 0x3C * slot, format << 2));
+            assert!(regs.write_by_addr(0x28C8C + 0x3C * slot, 0x0403_0201));
+            assert!(regs.write_by_addr(0x28C90 + 0x3C * slot, 0));
+        }
+        let job = |images: &NativeImages, regs: &Regs, samples: u32| images.color_clear_job(regs, 0, target(samples), surface.image, meta(samples));
+        assert!(job(&images, &regs, 4).unwrap().is_none(), "no pending fill");
+        // The same fill on one sample is no state native knows; so is every code that is not the clear's, for every sample count (a plan
+        // takes nothing, the fill stays pending).
+        images.refills.meta.add(lo + 0x100, lo + 0x200, 0);
+        assert_eq!(job(&images, &regs, 1).err(), Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED));
+        for (word, samples) in [(0xCCCC_CCCCu32, 4u32), (0xDDDD_DDDD, 2), (0xEEEE_EEEE, 4), (0xFFFF_FFFF, 8), (0x1111_1111, 4), (0x0000_0001, 4), (0xDDDD_DDDD, 4)] {
+            images.refills.meta.add(lo + 0x100, lo + 0x200, word);
+            assert_eq!(job(&images, &regs, samples).err(), Some(metaclear::name::CMASK_FMASK_FILL_UNMODELED), "{word:#x} {samples}x");
+        }
+        // The all zero word over slice 1's CMASK bytes: a register clear of that slice.
+        images.refills.meta.add(lo + 0x100, lo + 0x200, 0);
+        let clear = job(&images, &regs, 4).unwrap().unwrap();
+        assert_eq!(clear.bits(), [1, 2, 3, 4]);
+        assert_eq!(images.validate_color_clears(&[clear]), Ok(()));
+        // The words in force at the fill are recorded; an eliminate pass over other words is told.
+        images.take_color_clear(&clear);
+        images.complete_color_clear(clear, None);
+        assert!(!images.register_clear_words_changed(&regs));
+        let mut changed = regs.clone();
+        assert!(changed.write_by_addr(0x28C8C, 0x0403_0202));
+        assert!(images.register_clear_words_changed(&changed));
+        // A fill that holds part of the slice: partial.
+        images.refills.meta.add(lo + 0x100, lo + 0x180, 0);
+        assert_eq!(job(&images, &regs, 4).err(), Some(metaclear::name::FILL_PARTIAL));
+        done(std::mem::ManuallyDrop::into_inner(images));
+    }
+
     #[test]
     fn allwhy_clear_claim_reports_both_failed_jobs_without_taking_other_fills() {
         use crate::gpu::native_frame::issue::allwhy::{ImageResult, ImageStage};

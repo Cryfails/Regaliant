@@ -887,7 +887,7 @@ impl MetaBind {
                 // htile_bind supplies a size only for non-VRS metadata.
                 vrs_encoding: if self.size.is_ok() { 0 } else { u8::MAX },
             }),
-            MetaKind::Dcc { .. } => None,
+            MetaKind::Dcc { .. } | MetaKind::Cmask { .. } => None,
         }
     }
 
@@ -918,6 +918,15 @@ pub(super) enum MetaKind {
         words: [u32; 2],
         /// Another colour slot of the same draw sits on the same DCC base with another image.
         shared: bool,
+    },
+    /// The CMASK plane of a multisampled colour target (`cmask_bind`): its fill word is a state of the card's tile map
+    /// (`metaclear::cmask_state`), and the fast clear colour is the clear registers' (`words`, as for DCC code 0x20).
+    Cmask {
+        comp_swap: u32,
+        /// CB_COLORn_CLEAR_WORD0/1.
+        words: [u32; 2],
+        /// The target's sample count.
+        samples: u32,
     },
     Htile {
         /// DB_DEPTH_CLEAR (an f32's bits) and DB_STENCIL_CLEAR.
@@ -1758,8 +1767,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         // A colour target's DCC metadata clear is applied after materialization (`color_clear_job_with` below): its pending
         // fill gives the target's first contents, so the contents question asks no producer under it. WhatIf only.
-        let dcc = dcc_on(regs, slot);
-        let colour_clear = (WHAT_IF && dcc).then(|| dcc_bind(regs, slot, &target));
+        let clearing = color_clear_meta(regs, slot, &target);
+        let colour_clear = clearing.filter(|_| WHAT_IF);
         let (surface, _) = match self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false, shadow.as_deref_mut(), slot as u8, colour_clear) {
             Ok(target) => target,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_bind.contents_refused", Err(why)),
@@ -1767,12 +1776,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let layers = (target.slice, target.slice_count.max(1));
         self.note_compression(surface.base, target.compressed);
         let mut deferred = None;
-        // CMASK and FMASK planes (FAST_CLEAR or COMPRESSION without DCC): a pending fill that reaches one changed the card's samples.
+        // CMASK and FMASK planes (FAST_CLEAR or COMPRESSION): a pending fill that reaches one changed the card's samples. The CMASK of a
+        // target with no DCC is the clearing plane below (`color_clear_meta`); the planes this takes are the ones no clear job covers.
         if !self.refills.meta.is_empty() {
             self.meta_aux_pending(regs, slot, &target);
         }
-        if dcc {
-            let meta = dcc_bind(regs, slot, &target);
+        if let Some(meta) = clearing {
             if let Some(watch) = &mut self.refills.refill.watch {
                 let (lo, hi) = meta.void_range();
                 watch.push(RefillUse::ColorMeta { lo, hi });
@@ -1906,16 +1915,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // replaces a partial result with a proven whole slice run.
             metaclear::Found::None => return Ok(None),
         };
-        let MetaKind::Dcc { comp_swap, words, shared } = meta.kind else {
-            // Both callers obtain this metadata directly from dcc_bind.
-            return Err(metaclear::name::EXTENT_UNPROVEN);
+        // The fill word's meaning: DCC's byte table (`metaclear::dcc_code`), or the CMASK plane's tile-map nibble (`metaclear::cmask_state`),
+        // where only the clear registers' fast clear is a clear and every other state is a named hole.
+        let coded = match meta.kind {
+            MetaKind::Dcc { comp_swap, words, shared } => {
+                if shared {
+                    return rdna::decide!(P, evaluation, "draw.target.color_clear_job.shared", Err(metaclear::name::DCC_SHARED_UNRESOLVED));
+                }
+                // The format table and AMD's DCC byte table are applied by dcc_clear.
+                metaclear::dcc_code(fill.word).map(|code| (comp_swap, words, code))
+            }
+            MetaKind::Cmask { comp_swap, words, samples } => match metaclear::cmask_state(fill.word, samples) {
+                Ok(metaclear::CmaskState::ColorClearReg) => Ok((comp_swap, words, metaclear::DccCode::Register)),
+                Ok(_) => Err(metaclear::name::CMASK_FMASK_FILL_UNMODELED),
+                Err(why) => Err(why),
+            },
+            // Both callers obtain this metadata from `color_clear_meta`.
+            MetaKind::Htile { .. } => return Err(metaclear::name::EXTENT_UNPROVEN),
         };
-        if shared {
-            return rdna::decide!(P, evaluation, "draw.target.color_clear_job.shared", Err(metaclear::name::DCC_SHARED_UNRESOLVED));
-        }
-        // The format table and AMD's DCC byte table are applied by dcc_clear.
-        let code = match metaclear::dcc_code(fill.word) {
-            Ok(code) => code,
+        let (comp_swap, words, code) = match coded {
+            Ok(coded) => coded,
             Err(why) => return rdna::decide!(P, evaluation, "draw.target.color_clear_job.code", Err(why)),
         };
         let word0 = 0x28C8C + 0x3C * slot;
@@ -1948,8 +1967,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return None;
         }
         let surface = e.last?;
-        if dcc_on(regs, slot) && !self.refills.meta.is_empty() {
-            match self.color_clear_job(regs, slot, t, e.image, dcc_bind(regs, slot, &t)) {
+        if let Some(meta) = color_clear_meta(regs, slot, &t).filter(|_| !self.refills.meta.is_empty()) {
+            match self.color_clear_job(regs, slot, t, e.image, meta) {
                 Ok(Some(job)) if t.slice.checked_add(layers)? <= job.layers.0.checked_add(job.layers.1)? && t.slice >= job.layers.0 => {
                     return Some(Vec::new());
                 }
@@ -2370,14 +2389,59 @@ pub(super) fn dcc_on(regs: &Regs, slot: u32) -> bool {
     ctx_reg(regs, color_info_addr(slot)) & (1 << 28) != 0
 }
 
-/// The guest ranges a draw's write through colour slot `slot` can change in its CMASK and FMASK planes (`colorproof::aux_planes`): from the
-/// plane's base on as far as any fill goes, as their size is not proven (no addrlib extent in the sources of this tree). Cost: a few register
-/// reads, only when a fill is pending.
+/// The guest ranges a draw's write through colour slot `slot` can change in its CMASK and FMASK planes (`colorproof::aux_planes`): each
+/// plane's own extent (`cmask_bind`, `fmask_extent`: addrlib `HwlComputeCmaskInfo`, `ComputeFmaskInfo`), so a fill above or below a plane
+/// (a DCC fill, say) is kept. A plane whose extent is not proven, or a slot whose spec the registers do not prove, voids from its base on
+/// as far as any fill goes. Cost: a few register reads and two size sums, only when a fill is pending.
 pub fn color_aux_write_void(regs: &Regs, slot: u32) -> [Option<(u64, u64)>; 2] {
     if (ctx_reg(regs, color_info_addr(slot)) >> 2) & 0x1F == 0 {
         return [None, None];
     }
-    colorproof::aux_planes(regs, slot).map(|plane| plane.filter(|base| *base != 0).map(|base| (base, u64::MAX)))
+    let planes = colorproof::aux_planes(regs, slot);
+    let spec = color_target_spec(regs, slot).ok();
+    let range = |base: u64, size: Option<Result<u64, &'static str>>| (base, size.and_then(Result::ok).map_or(u64::MAX, |size| base.saturating_add(size)));
+    [
+        planes[0].filter(|base| *base != 0).map(|base| range(base, spec.as_ref().map(|t| cmask_bind(regs, slot, t).size))),
+        planes[1].filter(|base| *base != 0).map(|base| range(base, spec.as_ref().map(|t| fmask_extent(regs, slot, t).1))),
+    ]
+}
+
+/// The metadata of colour slot `slot` whose pending fill is a fast clear of the image: its DCC, or (with no DCC) its CMASK plane
+/// (`aux_planes`, a nonzero base). None for a target with neither. One of the two at a time: AMD's drivers fast clear through DCC when
+/// the image has it (Mesa `radv_get_cmask_fast_clear_value`).
+pub(super) fn color_clear_meta(regs: &Regs, slot: u32, t: &TargetSpec) -> Option<MetaBind> {
+    if dcc_on(regs, slot) {
+        return Some(dcc_bind(regs, slot, t));
+    }
+    colorproof::aux_planes(regs, slot)[0].filter(|base| *base != 0).map(|_| cmask_bind(regs, slot, t))
+}
+
+/// Colour slot `slot`'s CMASK plane (CB_COLORn_CMASK and CB_COLORn_CMASK_BASE_EXT, CB_COLORn_ATTRIB3's CMASK_PIPE_ALIGNED, META_LINEAR and
+/// RESOURCE_TYPE, CB_COLORn_INFO's CMASK_IS_LINEAR and CMASK_ADDR_TYPE; Mesa `gfx103.json`). Its size is addrlib's (`metaclear::cmask_size`).
+/// CMASK_ADDR_TYPE 0 (tiled) and 2 (compatible, Mesa `ac_descriptors.c` sets it for TC compatible CMASK) are one extent: `HwlComputeCmaskInfo`
+/// has no input for the address type; 1 (linear) is a layout no source sizes, as is CMASK_IS_LINEAR.
+pub(super) fn cmask_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
+    let base = colorproof::aux_base(regs, 0x28C7C + 0x3C * slot, 0x28E60 + 4 * slot);
+    let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+    let info = ctx_reg(regs, color_info_addr(slot));
+    let pipe_aligned = a3 & (1 << 26) != 0;
+    let linear = a3 & (1 << 13) != 0 || info & (1 << 19) != 0 || (info >> 29) & 3 == 1;
+    let size = metaclear::cmask_size(t.width, t.height, t.layers, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, linear);
+    let words = [ctx_reg(regs, 0x28C8C + 0x3C * slot), ctx_reg(regs, 0x28C90 + 0x3C * slot)];
+    MetaBind { base, size, pipe_aligned, kind: MetaKind::Cmask { comp_swap: (info >> 11) & 3, words, samples: t.samples } }
+}
+
+/// Colour slot `slot`'s FMASK plane: its base and byte size (addrlib `ComputeFmaskInfo`, `metaclear::fmask_size`, in the FMASK_SW_MODE of
+/// CB_COLORn_ATTRIB3). An FMASK is only for a multisampled target: a target of one sample has none to size.
+pub(super) fn fmask_extent(regs: &Regs, slot: u32, t: &TargetSpec) -> (u64, Result<u64, &'static str>) {
+    let base = colorproof::aux_base(regs, 0x28C84 + 0x3C * slot, 0x28E80 + 4 * slot);
+    let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+    let size = if t.samples < 2 {
+        Err(metaclear::name::EXTENT_UNPROVEN)
+    } else {
+        metaclear::fmask_size(t.width, t.height, t.layers, t.samples, t.samples, (a3 >> 19) & 0x1F, (a3 >> 24) & 3, a3 & (1 << 13) != 0)
+    };
+    (base, size)
 }
 
 /// The DCC metadata range a draw's write through colour slot `slot` can change, None when the slot binds no target or its

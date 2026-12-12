@@ -698,31 +698,119 @@ fn covcb2m_unrun_draw_voids_cmask_fmask_fills() {
     assert_eq!(color_aux_write_void(&z, slot), [None, None]);
 }
 
-/// covcb2m: a colour bind with a CMASK or FMASK plane takes the pending fill that holds the plane's first byte (its extent is not proven, so the image is
-/// named `target_meta_extent_unproven` where it is held); flags off (the words are not read), a fill elsewhere and no pending fill change nothing.
+/// A multisampled colour slot with CMASK and FMASK planes, the shape `covcb2m2`'s tests use: 4 samples, 128x64, 64KB_Z_X colour and FMASK, CMASK pipe
+/// aligned, 2D, `flags` in INFO (13: FAST_CLEAR, 14: COMPRESSION). CMASK is 1 block of 4096 bytes, FMASK (8 bits a texel, 256x256 block) 0x10000.
+fn msaa_aux_regs(slot: u32, flags: u32, cmask: u64, fmask: u64) -> Regs {
+    let mut r = Regs::new();
+    set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000);
+    set(&mut r, 0x28C70 + 0x3C * slot, (10 << 2) | (flags << 13));
+    set(&mut r, 0x28C74 + 0x3C * slot, (2 << 12) | (2 << 15));
+    set(&mut r, 0x28EC0 + 4 * slot, (127 << 14) | 63);
+    set(&mut r, 0x28EE0 + 4 * slot, (24 << 14) | (24 << 19) | (1 << 24) | (1 << 26));
+    set(&mut r, 0x28C7C + 0x3C * slot, (cmask >> 8) as u32);
+    set(&mut r, 0x28E60 + 4 * slot, (cmask >> 40) as u32);
+    set(&mut r, 0x28C84 + 0x3C * slot, (fmask >> 8) as u32);
+    set(&mut r, 0x28E80 + 4 * slot, (fmask >> 40) as u32);
+    r
+}
+
+/// covcb2m2 (plane extents, addrlib `HwlComputeCmaskInfo` and `ComputeFmaskInfo`): a draw's write through a slot with planes voids each plane's own
+/// bytes, so a fill just past a plane (a DCC fill above it, say) is kept; a plane whose extent is not proven voids from its base on. Flags off: nothing.
 #[test]
-fn covcb2m_pending_fill_on_a_plane() {
+fn covcb2m2_unrun_draw_void_is_bounded_to_the_plane() {
+    let slot = 3u32;
+    let (cmask, fmask) = (0x40_0000_0000u64, 0x41_0000_0000u64);
+    for (flags, want) in [(0u32, [None, None]), (1, [Some((cmask, cmask + 0x1000)), None]),
+        (2, [Some((cmask, cmask + 0x1000)), Some((fmask, fmask + 0x10000))]), (3, [Some((cmask, cmask + 0x1000)), Some((fmask, fmask + 0x10000))])] {
+        let r = msaa_aux_regs(slot, flags, cmask, fmask);
+        assert_eq!(color_aux_write_void(&r, slot), want, "flags {flags}");
+        let mut s = NativeImages::new();
+        s.meta_filled(GuestRange { base: cmask, len: 0x1000 }, 1);
+        s.meta_filled(GuestRange { base: cmask + 0x1000, len: 0x100 }, 2);
+        s.meta_filled(GuestRange { base: fmask, len: 0x10000 }, 3);
+        s.meta_filled(GuestRange { base: fmask + 0x10000, len: 0x100 }, 4);
+        ImageStore::unrun_target_write(&mut s, &r, Some(slot));
+        let gone = |lo: u64, len: u64| s.refills.meta.find(lo, lo + len) == metaclear::Found::None;
+        assert_eq!(gone(cmask, 0x1000), want[0].is_some(), "flags {flags} cmask fill");
+        assert_eq!(gone(fmask, 0x10000), want[1].is_some(), "flags {flags} fmask fill");
+        assert!(!gone(cmask + 0x1000, 0x100), "flags {flags}: a fill past the CMASK stays");
+        assert!(!gone(fmask + 0x10000, 0x100), "flags {flags}: a fill past the FMASK stays");
+    }
+    // A mode addrlib's size rules do not cover (a 64KB_R_X colour with 4 samples has no Z order CMASK) voids from the base on.
+    let mut r = msaa_aux_regs(slot, 3, cmask, fmask);
+    set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (24 << 19) | (1 << 24) | (1 << 26));
+    assert_eq!(color_aux_write_void(&r, slot), [Some((cmask, u64::MAX)), Some((fmask, fmask + 0x10000))]);
+    // A linear CMASK (CMASK_IS_LINEAR, CMASK_ADDR_TYPE 1) or an unpipe-aligned one is not sized either; CMASK_ADDR_TYPE 0 and 2 are one extent.
+    for (bits, sized) in [(1u32 << 19, false), (1 << 29, false), (2 << 29, true), (0, true)] {
+        let mut r = msaa_aux_regs(slot, 3, cmask, fmask);
+        or_bits(&mut r, 0x28C70 + 0x3C * slot, bits);
+        assert_eq!(color_aux_write_void(&r, slot)[0], Some((cmask, if sized { cmask + 0x1000 } else { u64::MAX })), "INFO bits {bits:#x}");
+    }
+    let mut r = msaa_aux_regs(slot, 3, cmask, fmask);
+    set(&mut r, 0x28EE0 + 4 * slot, (24 << 14) | (24 << 19) | (1 << 24));
+    assert_eq!(color_aux_write_void(&r, slot)[0], Some((cmask, u64::MAX)));
+}
+
+fn or_bits(r: &mut Regs, addr: u32, bits: u32) {
+    let word = ctx_reg(r, addr);
+    set(r, addr, word | bits);
+}
+
+/// covcb2m2: a colour bind with a CMASK or FMASK plane and a pending fill. The FMASK fill (any word) is taken whole and names the image
+/// `target_cmask_fmask_fill_unmodeled`; a fill that holds part of the plane `target_meta_fill_partial`; a plane whose extent is not proven the
+/// extent's name; the CMASK of a target with no DCC is the clear job's (`color_clear_meta`), not taken here; flags off (the words are not read), a fill past
+/// the plane and no pending fill change nothing.
+#[test]
+fn covcb2m2_pending_fill_on_a_plane() {
     let slot = 2u32;
     let (cmask, fmask, other) = (0x40_0000_0000u64, 0x41_0000_0000u64, 0x1000u64);
     for flags in 0u32..4 {
-        let mut r = Regs::new();
-        set(&mut r, 0x28C60 + 0x3C * slot, 0x10bf_9000);
-        set(&mut r, 0x28C70 + 0x3C * slot, (10 << 2) | (flags << 13));
-        set(&mut r, 0x28EC0 + 4 * slot, (127 << 14) | 63);
-        set(&mut r, 0x28EE0 + 4 * slot, 27 << 14);
-        set(&mut r, 0x28C7C + 0x3C * slot, (cmask >> 8) as u32);
-        set(&mut r, 0x28E60 + 4 * slot, (cmask >> 40) as u32);
-        set(&mut r, 0x28C84 + 0x3C * slot, (fmask >> 8) as u32);
-        set(&mut r, 0x28E80 + 4 * slot, (fmask >> 40) as u32);
+        let r = msaa_aux_regs(slot, flags, cmask, fmask);
         let t = color_target_spec(&r, slot).unwrap();
         let mut s = NativeImages::new();
-        s.meta_filled(GuestRange { base: cmask, len: 0x100 }, 1);
-        s.meta_filled(GuestRange { base: fmask, len: 0x100 }, 2);
+        s.meta_filled(GuestRange { base: cmask, len: 0x1000 }, 0xDDDD_DDDD);
+        s.meta_filled(GuestRange { base: fmask, len: 0x10000 }, 0x7654_3210);
+        s.meta_filled(GuestRange { base: fmask + 0x10000, len: 0x100 }, 7);
         s.meta_filled(GuestRange { base: other, len: 0x100 }, 3);
         s.meta_aux_pending(&r, slot, &t);
-        let gone = |base: u64| s.refills.meta.find(base, base + 0x100) == metaclear::Found::None;
-        assert_eq!(gone(cmask), flags != 0, "flags {flags} cmask fill");
-        assert_eq!(gone(fmask), flags & 2 != 0, "flags {flags} fmask fill");
-        assert!(!gone(other), "flags {flags}: a fill no plane holds stays");
+        let gone = |base: u64, len: u64| s.refills.meta.find(base, base + len) == metaclear::Found::None;
+        assert!(!gone(cmask, 0x1000), "flags {flags}: the CMASK of a target with no DCC is the clear job's");
+        assert_eq!(gone(fmask, 0x10000), flags & 2 != 0, "flags {flags} fmask fill");
+        assert!(!gone(fmask + 0x10000, 0x100), "flags {flags}: a fill past the FMASK stays");
+        assert!(!gone(other, 0x100), "flags {flags}: a fill no plane holds stays");
     }
+    // A fill that holds part of the plane is partial; the plane's extent is what a fill is looked up over.
+    let r = msaa_aux_regs(slot, 2, cmask, fmask);
+    let t = color_target_spec(&r, slot).unwrap();
+    let mut s = NativeImages::new();
+    s.meta_filled(GuestRange { base: fmask, len: 0x8000 }, 0x7654_3210);
+    s.meta_aux_pending(&r, slot, &t);
+    assert_eq!(s.refills.meta.find(fmask, fmask + 0x10000), metaclear::Found::None);
+    // Nothing pending: nothing happens (and nothing panics on a bound slot of one sample, whose FMASK has no extent).
+    let mut one = msaa_aux_regs(slot, 2, cmask, fmask);
+    set(&mut one, 0x28C74 + 0x3C * slot, 0);
+    set(&mut one, 0x28EE0 + 4 * slot, (27 << 14) | (24 << 19) | (1 << 24) | (1 << 26));
+    let t = color_target_spec(&one, slot).unwrap();
+    let mut s = NativeImages::new();
+    s.meta_aux_pending(&one, slot, &t);
+    s.meta_filled(GuestRange { base: fmask, len: 0x100 }, 1);
+    s.meta_aux_pending(&one, slot, &t);
+    assert_eq!(s.refills.meta.find(fmask, fmask + 0x100), metaclear::Found::None, "an unproven extent takes the fill from the base on");
+}
+
+/// covcb2m2: the planes' proven extents are what the overlap rule compares: a DCC base inside the CMASK's bytes overlaps it, one just past it does not,
+/// and a plane that is not sized only has its base compared.
+#[test]
+fn covcb2m2_plane_extents_decide_overlap() {
+    let slot = 5u32;
+    let colour = 0x10bf_9000u64;
+    let mut r = msaa_aux_regs(slot, 2, 0x4000_0000, 0x5000_0000);
+    let t = color_target_spec(&r, slot).unwrap();
+    assert_eq!(colorproof::proven(&r, slot, &t), Ok(()));
+    // The FMASK 0x1000 bytes into the CMASK's 0x1000 would not overlap; 0x800 into it does (a plane with no size would not see it).
+    set(&mut r, 0x28C84 + 0x3C * slot, ((0x4000_0000u64 + 0x800) >> 8) as u32);
+    assert_eq!(colorproof::proven(&r, slot, &t), Err("target_ranges_overlap:cmask+fmask"));
+    set(&mut r, 0x28C84 + 0x3C * slot, ((0x4000_0000u64 + 0x1000) >> 8) as u32);
+    assert_eq!(colorproof::proven(&r, slot, &t), Ok(()));
+    let _ = colour;
 }

@@ -2101,7 +2101,7 @@ impl Why {
             Why::HtileEncoding => "a parameter of the depth plane's HTILE or compression state (z range precision, express clear, iteration, decompress count, read size, cache use): native keeps no HTILE (its contents are the image rule's `target_htile` hole)",
             Why::DccMetadata => "a parameter of how the card encodes DCC metadata (block sizes, constant encoding, overwrite combiner, transform): native keeps no DCC (a DCC target's frame-start contents are the image rule's `target_dcc` hole), and the lossy precisions that change stored colours are refused by name",
             Why::DccLossy => "the precision of the card's lossy DCC encoder (LOSSY_RGB_PRECISION, LOSSY_ALPHA_PRECISION): a storage artifact of the card's compressed colour that a Vulkan image does not have, so the native image stores exact colour for every value 0 to 15 (census `target_dcc_lossy_exact`); AMD's drivers never program the fields",
-            Why::MetaAbsent => "describes the layout of a CMASK or FMASK plane (tile size, pipe alignment, swizzle mode, bank height): native keeps no such plane (its samples are the image's own planes, `msaaimg.rs`), so no draw depends on the value; the plane's base only bounds a pending metadata fill (`planes::meta_aux_pending`)",
+            Why::MetaAbsent => "describes the layout of a CMASK or FMASK plane (tile size, pipe alignment, swizzle mode, bank height): native keeps no such plane (its samples are the image's own planes, `msaaimg.rs`), so no draw depends on the value; the plane's base and extent (`cmask_bind`, `fmask_extent`) only bound a pending metadata fill (`planes::meta_aux_pending`); the fields that make the extent are applied rows",
             Why::PrtGated => "what a partially resident plane returns for a missing page: a plane marked PARTIALLY_RESIDENT is refused (`target_partially_resident`), so no page is missing",
             Why::VrsGated => "a shading rate used only when the override combiner is not PASSTHRU: that is refused (`vrs_unsupported`)",
             Why::CoverageGated => "a parameter of coverage output, used only with COVERAGE_OUT_ENABLE, which is refused with a colour slot written (`coverage_out_unsupported`)",
@@ -2415,12 +2415,12 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1010", reg: "CB_COLORn_INFO", name: "BLEND_BYPASS", addr: 0x28C70, count: 8, stride: 0x3C, lo: 16, hi: 16, disp: Disp::Applied("draw.rs state_of_faces (the slot is drawn with blend off; targetstate::slot_bypasses_blend, census blend_bypass_writes_source)") },
     Field { id: "ctx-1011", reg: "CB_COLORn_INFO", name: "SIMPLE_FLOAT", addr: 0x28C70, count: 8, stride: 0x3C, lo: 17, hi: 17, disp: Disp::Applied("targetstate::rows_of (both values taken, no Vulkan word; census target_simple_float:<v>)") },
     Field { id: "ctx-1012", reg: "CB_COLORn_INFO", name: "ROUND_MODE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 18, hi: 18, disp: Disp::Applied("targets.rs conversion_holes (named hole round_mode_off_format_rule; the draw is made)") },
-    Field { id: "ctx-1013", reg: "CB_COLORn_INFO", name: "CMASK_IS_LINEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1013", reg: "CB_COLORn_INFO", name: "CMASK_IS_LINEAR", addr: 0x28C70, count: 8, stride: 0x3C, lo: 19, hi: 19, disp: Disp::Applied("images::target_spec::cmask_bind (CMASK_IS_LINEAR: a linear CMASK has no extent any source gives, `target_meta_extent_unproven`)") },
     Field { id: "ctx-1014", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DONT_RD_DST", addr: 0x28C70, count: 8, stride: 0x3C, lo: 20, hi: 22, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
     Field { id: "ctx-1015", reg: "CB_COLORn_INFO", name: "BLEND_OPT_DISCARD_PIXEL", addr: 0x28C70, count: 8, stride: 0x3C, lo: 23, hi: 25, disp: Disp::Refused(refusal::TARGET_BLEND_OPT_FORCED) },
     Field { id: "ctx-1016", reg: "CB_COLORn_INFO", name: "FMASK_COMPRESSION_DISABLE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 26, hi: 26, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1017", reg: "CB_COLORn_INFO", name: "FMASK_COMPRESS_1FRAG_ONLY", addr: 0x28C70, count: 8, stride: 0x3C, lo: 27, hi: 27, disp: Disp::Inert(Why::MetaAbsent) },
-    Field { id: "ctx-1019", reg: "CB_COLORn_INFO", name: "CMASK_ADDR_TYPE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 29, hi: 30, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1019", reg: "CB_COLORn_INFO", name: "CMASK_ADDR_TYPE", addr: 0x28C70, count: 8, stride: 0x3C, lo: 29, hi: 30, disp: Disp::Applied("images::target_spec::cmask_bind (CMASK_ADDR_TYPE: 0 tiled and 2 compatible share addrlib HwlComputeCmaskInfo extent, 1 linear is `target_meta_extent_unproven`)") },
     Field { id: "ctx-1020", reg: "CB_COLORn_INFO", name: "NBC_TILING", addr: 0x28C70, count: 8, stride: 0x3C, lo: 31, hi: 31, disp: Disp::Refused(refusal::TARGET_NBC_TILING_UNMODELED) },
     Field { id: "ctx-1021", reg: "CB_COLORn_ATTRIB", name: "TILE_MODE_INDEX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 0, hi: 4, disp: Disp::Inert(Why::Legacy) },
     Field { id: "ctx-1022", reg: "CB_COLORn_ATTRIB", name: "FMASK_TILE_MODE_INDEX", addr: 0x28C74, count: 8, stride: 0x3C, lo: 5, hi: 9, disp: Disp::Inert(Why::MetaAbsent) },
@@ -2450,9 +2450,9 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-1046", reg: "CB_COLORn_FMASK_SLICE", name: "TILE_MAX", addr: 0x28C88, count: 8, stride: 0x3C, lo: 0, hi: 21, disp: Disp::Inert(Why::MetaAbsent) },
     Field { id: "ctx-1051", reg: "CB_COLORn_CMASK_BASE_EXT", name: "BASE_ADDR_HI", addr: 0x28E60, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Applied("images::colorproof::aux_planes (the base extension, read with its plane)") },
     Field { id: "ctx-1052", reg: "CB_COLORn_FMASK_BASE_EXT", name: "BASE_ADDR_HI", addr: 0x28E80, count: 8, stride: 0x4, lo: 0, hi: 7, disp: Disp::Applied("images::colorproof::aux_planes (the base extension, read with its plane)") },
-    Field { id: "ctx-1060", reg: "CB_COLORn_ATTRIB3", name: "FMASK_SW_MODE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 19, hi: 23, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1060", reg: "CB_COLORn_ATTRIB3", name: "FMASK_SW_MODE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 19, hi: 23, disp: Disp::Applied("images::target_spec::fmask_extent (FMASK_SW_MODE: the swizzle mode of metaclear::fmask_size)") },
     Field { id: "ctx-1061", reg: "CB_COLORn_ATTRIB3", name: "RESOURCE_TYPE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 24, hi: 25, disp: Disp::Refused(refusal::TARGET_RESOURCE_TYPE_UNMODELED) },
-    Field { id: "ctx-1062", reg: "CB_COLORn_ATTRIB3", name: "CMASK_PIPE_ALIGNED", addr: 0x28EE0, count: 8, stride: 0x4, lo: 26, hi: 26, disp: Disp::Inert(Why::MetaAbsent) },
+    Field { id: "ctx-1062", reg: "CB_COLORn_ATTRIB3", name: "CMASK_PIPE_ALIGNED", addr: 0x28EE0, count: 8, stride: 0x4, lo: 26, hi: 26, disp: Disp::Applied("images::target_spec::cmask_bind (CMASK_PIPE_ALIGNED: addrlib HwlComputeCmaskInfo needs a pipe aligned CMASK, metaclear::cmask_size)") },
     Field { id: "ctx-1063", reg: "CB_COLORn_ATTRIB3", name: "RESOURCE_LEVEL", addr: 0x28EE0, count: 8, stride: 0x4, lo: 27, hi: 29, disp: Disp::Inert(Why::ResourceLevel) },
     Field { id: "ctx-1065", reg: "CB_COLORn_ATTRIB3", name: "VRS_RATE_HINT_ENABLE", addr: 0x28EE0, count: 8, stride: 0x4, lo: 31, hi: 31, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
 ];
@@ -3209,7 +3209,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (26, 75, 192)
+            (30, 75, 188)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -3406,7 +3406,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 39, "inert colour-block rows (37 and the two lossy precisions, covcb2m)");
+        assert_eq!(rows, 35, "inert colour-block rows (37 and the two lossy precisions, covcb2m, less the four plane extent rows covcb2m2 applies)");
         assert!(checks > 1000, "{checks}");
     }
 
@@ -3686,6 +3686,27 @@ mod tests {
                         assert_eq!(got.0.colors, want.0.colors, "slot {n} flags {flags} base {base:#x} ext {ext:#x}");
                         assert!(decode(&r, ColorSelect::of(&r, 0xFF & !(1 << n))).is_ok(), "slot {n}: unwritten");
                     }
+                }
+            }
+        }
+    }
+
+    /// covcb2m2: the four rows that make a CMASK or FMASK plane's extent (CMASK_IS_LINEAR, CMASK_ADDR_TYPE, FMASK_SW_MODE, CMASK_PIPE_ALIGNED) are
+    /// applied, and with every value of each on every slot the decode is the flags-off decode (the extent bounds a metadata fill; it is not read by the
+    /// decode).
+    #[test]
+    fn covcb2m2_extent_rows_are_applied_and_change_nothing_in_the_decode() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let base = all_targets();
+        let want = decode(&base, all_sel(&base)).unwrap();
+        for id in ["ctx-1013", "ctx-1019", "ctx-1060", "ctx-1062"] {
+            let f = FIELDS.iter().find(|f| f.id == id).unwrap();
+            assert!(matches!(f.disp, Disp::Applied(_)), "{id}");
+            for k in 0..f.count {
+                for v in 0..(1u32 << (f.hi - f.lo + 1)) {
+                    let mut r = all_targets();
+                    put_field(&mut r, f, k, v);
+                    assert_eq!(decode(&r, all_sel(&r)), Ok(want), "{id} instance {k} value {v}");
                 }
             }
         }

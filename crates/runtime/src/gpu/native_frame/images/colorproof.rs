@@ -12,11 +12,14 @@
 //!   this tree and the game's own DCC bases are on 4 KiB only (`cmdscan/regvals.tsv`), so no alignment is asserted: no value is made up.
 //! - CMASK and FMASK: a plane is present when the slot's CB_COLORn_INFO says so (`aux_planes`: FAST_CLEAR or COMPRESSION for CMASK,
 //!   COMPRESSION for FMASK); a base word with its flag clear is not read. A present plane with a zero base has no address
-//!   (`target_base_unproven:cmask`, `:fmask`). Neither their alignment nor their size is in the sources of this tree, so neither rule is
-//!   asserted for them (their size is unproven: `metaclear::name::EXTENT_UNPROVEN` where a pending fill reaches them, `planes::meta_aux_pending`).
+//!   (`target_base_unproven:cmask`, `:fmask`). Their sizes are addrlib's (`metaclear::cmask_size`, `fmask_size`: `HwlComputeCmaskInfo`,
+//!   `ComputeFmaskInfo`), so each plane's range is its base to its size, and a mode those functions do not cover leaves the plane with a
+//!   base and no size (`metaclear::name::EXTENT_UNPROVEN` where a pending fill reaches it, `planes::meta_aux_pending`). Their base
+//!   alignment is not asserted: addrlib's `baseAlign` is the metadata block (`pOut->baseAlign = metaBlkSize`), and no source here
+//!   says the console's driver keeps to it.
 //! - Disjoint planes: the byte ranges (colour: the proven layout, `target_bytes`; DCC: `metaclear::dcc_size`) are laid separately by the
 //!   driver; two that overlap mean a base or a size is wrong (the same rule as `depthproof::ranges_overlap`, half open). A plane whose
-//!   size is not proven (CMASK and FMASK always, DCC and colour in a mode the layout does not prove) still has its base: a base that
+//!   size is not proven (a plane in a mode its size rule does not cover) still has its base: a base that
 //!   lies inside another plane's proven range overlaps it (every plane holds at least one byte), and two planes on one base overlap.
 //!   Nothing else is said about a plane without a size.
 //!
@@ -154,8 +157,8 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
     let dcc = compressed.then(|| color_dcc_base(regs, slot)).filter(|base| *base != 0).map(|base| {
         (base, spec.and_then(|t| dcc_bind(regs, slot, t).size.ok()).map(|size| base.saturating_add(size)))
     });
-    let aux = |base| (base != 0).then_some((base, None));
-    let spans = [colour, aux(cmask), aux(fmask), dcc];
+    let aux = |base: u64, size: Option<u64>| (base != 0).then_some((base, size.map(|size| base.saturating_add(size))));
+    let spans = [colour, aux(cmask, spec.and_then(|t| cmask_bind(regs, slot, t).size.ok())), aux(fmask, spec.and_then(|t| fmask_extent(regs, slot, t).1.ok())), dcc];
     let mut first_overlap = None;
     let prior_pass = checks.first.is_none();
     if OBSERVE && let Some((_, at, scope)) = &mut checks.shadow {
@@ -168,10 +171,12 @@ pub(super) fn observe_overlaps<const OBSERVE: bool>(regs: &Regs, slot: u32, chec
             let addr = color_info_addr(slot);
             proved(addr) && ((ctx_reg(regs, addr) >> 2) & 31 == 0 || color_view_inputs(slot).into_iter().all(proved))
         });
+        let operands_of_spec = [lo, hi, view, attrib3, 0x28ec0 + 4 * slot, 0x28c74 + 0x3c * slot].into_iter().all(proved) && views;
         let operands = [
             [lo, hi, view, attrib3, 0x28ec0 + 4 * slot, 0x28c74 + 0x3c * slot].into_iter().all(proved) && views && spec.is_some(),
-            [color_info_addr(slot), 0x28c7c + 0x3c * slot, 0x28e60 + 4 * slot].into_iter().all(proved),
-            [color_info_addr(slot), 0x28c84 + 0x3c * slot, 0x28e80 + 4 * slot].into_iter().all(proved),
+            // The planes' extents come from the spec and ATTRIB3 (the colour operands) and the INFO bits.
+            [color_info_addr(slot), 0x28c7c + 0x3c * slot, 0x28e60 + 4 * slot].into_iter().all(proved) && spec.is_none_or(|_| operands_of_spec),
+            [color_info_addr(slot), 0x28c84 + 0x3c * slot, 0x28e80 + 4 * slot].into_iter().all(proved) && spec.is_none_or(|_| operands_of_spec),
             !compressed || ([dcc_lo, dcc_hi, attrib3].into_iter().all(proved) && views && spec.is_some()),
         ];
         for i in 0..spans.len() {
@@ -244,9 +249,9 @@ pub(in crate::gpu::native_frame::images) fn aux_base(regs: &Regs, lo: u32, ext: 
     ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, ext) as u64 & 0xFF) << 40)
 }
 
-/// Everything the answer depends on besides the spec: the CMASK, FMASK and DCC bases and CB_COLORn_ATTRIB3 (the DCC size's PIPE_ALIGNED,
-/// RESOURCE_TYPE and META_LINEAR).
-type Key = (TargetSpec, Option<u64>, Option<u64>, Option<u64>, u32);
+/// Everything the answer depends on besides the spec: the CMASK, FMASK and DCC bases, CB_COLORn_ATTRIB3 (the sizes' PIPE_ALIGNED,
+/// RESOURCE_TYPE, META_LINEAR and FMASK_SW_MODE) and CB_COLORn_INFO (CMASK_IS_LINEAR, CMASK_ADDR_TYPE).
+type Key = (TargetSpec, Option<u64>, Option<u64>, Option<u64>, u32, u32);
 
 thread_local! {
     /// The last question asked of each colour slot and its answer.
@@ -270,9 +275,11 @@ fn decide(regs: &Regs, slot: u32, t: &TargetSpec, cmask: Option<u64>, fmask: Opt
     }
     let end = |b: u64, len: u64| Some(b.saturating_add(len));
     let colour = (t.base, target_bytes(t, false).ok().and_then(|r| end(r.base, r.len)));
-    let aux = |b: u64| if b == 0 { None } else { Some((b, None)) };
+    let aux = |b: u64, size: Result<u64, &'static str>| if b == 0 { None } else { Some((b, size.ok().and_then(|s| end(b, s)))) };
     let dcc = dcc.map(|d| (d.base, d.size.ok().and_then(|s| end(d.base, s))));
-    match first_overlap(&[Some(colour), cmask.and_then(aux), fmask.and_then(aux), dcc]) {
+    let cmask = cmask.and_then(|b| aux(b, cmask_bind(regs, slot, t).size));
+    let fmask = fmask.and_then(|b| aux(b, fmask_extent(regs, slot, t).1));
+    match first_overlap(&[Some(colour), cmask, fmask, dcc]) {
         Some(name) => Err(name),
         None => Ok(()),
     }
@@ -280,10 +287,10 @@ fn decide(regs: &Regs, slot: u32, t: &TargetSpec, cmask: Option<u64>, fmask: Opt
 
 /// The colour slot `slot`'s planes are bases the layout can lay and are disjoint memory (rows of the colour plane rules, see the module
 /// text). `t` is the slot's spec as `color_target_spec` made it from `regs`.
-pub(super) fn proven(regs: &Regs, slot: u32, t: &TargetSpec) -> Result<(), &'static str> {
+pub(in crate::gpu::native_frame::images) fn proven(regs: &Regs, slot: u32, t: &TargetSpec) -> Result<(), &'static str> {
     let [cmask, fmask] = aux_planes(regs, slot);
     let dcc = dcc_on(regs, slot).then(|| color_dcc_base(regs, slot));
-    let key = (*t, cmask, fmask, dcc, ctx_reg(regs, 0x28EE0 + 4 * slot));
+    let key = (*t, cmask, fmask, dcc, ctx_reg(regs, 0x28EE0 + 4 * slot), ctx_reg(regs, color_info_addr(slot)));
     let at = (slot & 7) as usize;
     if let Some(answer) = LAST.with(|last| last.borrow()[at].filter(|(k, _)| *k == key).map(|(_, a)| a)) {
         return answer;

@@ -294,6 +294,19 @@ pub struct TessStep {
     pub hull_object: ash::vk::ShaderEXT,
 }
 
+impl TessStep {
+    /// The generated first stage's block of the chunk in `self.chunk` (`draw_block`), uploaded to frame memory: its device address is what the chunk's draw
+    /// pushes as the first stage's SGPR data (`self.block`). `domain_sgpr` is the device address of the domain program's SGPR data, which the block carries to
+    /// the evaluation stage. Cost: one 64-byte upload.
+    pub fn upload_block(&mut self, dev: &mut dyn super::DrawDevice, domain_sgpr: u64) -> Result<u64, &'static str> {
+        let words = draw_block(&self.form, self.plan.rings, self.ring, (0, domain_sgpr), self.chunk.first, self.plan.per_instance_word(self.instances));
+        let align = dev.min_storage_alignment().max(16);
+        let at = dev.upload(&words, align)?;
+        self.block = dev.address_of(at.buffer)? + at.offset;
+        Ok(self.block)
+    }
+}
+
 /// What a lane keeps for tessellation draws: the shader objects it asked the device for (by kind and what they are a function of), whether a draw since
 /// the last hull pass has read the rings, and the draw's step while its chunks record. Empty and idle for every other draw.
 #[derive(Default)]
@@ -326,7 +339,8 @@ pub fn pre_chunk<S: Sink>(sink: &mut S, ring_read: &mut bool, chunk: Chunk) -> R
 /// every other draw.
 pub struct LaneSink<'a> {
     pub dev: &'a mut dyn super::DrawDevice,
-    pub group: &'a mut Option<super::Group>,
+    /// Ends the open rendering instance, if one is open (the lane's `pause_group`: the group stays, the next draw resumes it).
+    pub end: &'a mut dyn FnMut(&mut dyn super::DrawDevice),
     pub cb: ash::vk::CommandBuffer,
     pub step: &'a mut TessStep,
     pub layout: ash::vk::PipelineLayout,
@@ -339,7 +353,7 @@ pub struct LaneSink<'a> {
 
 impl Sink for LaneSink<'_> {
     fn end_rendering(&mut self) {
-        super::pause_group_of(&mut *self.dev, self.group);
+        (self.end)(&mut *self.dev);
     }
 
     fn upload(&mut self, chunk: Chunk) -> Result<(), &'static str> {
@@ -417,6 +431,44 @@ mod tests {
             self.0.push(format!("draw {} {}", c.index, c.patches));
             Ok(())
         }
+    }
+
+    /// Rows COVVGT-0007, 0008, 0012: what the lane records before each chunk's draw (`pre_chunk`): the rendering instance ends, the barrier of the earlier draw's
+    /// reads of the rings comes only when a draw has read them since (the first chunk of the first draw has none, every later one has it, whichever draw it
+    /// belongs to), then the upload, the hull pass and the barrier of its writes; no draw (the lane records its own). Made-up chunks, a recording sink.
+    #[test]
+    fn the_lane_records_each_chunk_in_the_same_order_as_the_route() {
+        let mut log = Log::default();
+        let mut ring_read = false;
+        for index in 0..3 {
+            pre_chunk(&mut log, &mut ring_read, Chunk { index, first: index * 255, patches: 255 }).unwrap();
+            assert!(ring_read, "the draw that follows reads the rings");
+        }
+        let first = vec!["end".to_string(), "upload 0".into(), "hull 0 0+255".into(), "barrier HullToDraw".into()];
+        let later = |i: u32| vec!["end".to_string(), "barrier DrawToHull".into(), format!("upload {i}"), format!("hull {i} {}+255", i * 255), "barrier HullToDraw".into()];
+        assert_eq!(log.0, [first, later(1), later(2)].concat());
+        // A draw that is not a tessellation draw leaves the flag as it was: the next chunk of the next tessellation draw still orders after the last read.
+        let mut log = Log::default();
+        pre_chunk(&mut log, &mut ring_read, Chunk { index: 0, first: 0, patches: 85 }).unwrap();
+        assert_eq!(log.0[1], "barrier DrawToHull");
+        // A failing step stops the order and names itself; the draw is not recorded.
+        struct Fails;
+        impl Sink for Fails {
+            fn end_rendering(&mut self) {}
+            fn upload(&mut self, _: Chunk) -> Result<(), &'static str> {
+                Err("fixture_upload_failed")
+            }
+            fn hull(&mut self, _: Chunk) -> Result<(), &'static str> {
+                unreachable!("no hull pass after a failed upload")
+            }
+            fn barrier(&mut self, _: Barrier) {}
+            fn draw(&mut self, _: Chunk) -> Result<(), &'static str> {
+                unreachable!("the lane's sink records no draw")
+            }
+        }
+        let mut read = false;
+        assert_eq!(pre_chunk(&mut Fails, &mut read, Chunk { index: 0, first: 0, patches: 1 }), Err("fixture_upload_failed"));
+        assert!(!read, "a failed chunk read nothing");
     }
 
     /// Rows COVVGT-0007, 0008, 0012: the chunks of a draw record in order, each hull pass between the end of the earlier rendering instance and its own

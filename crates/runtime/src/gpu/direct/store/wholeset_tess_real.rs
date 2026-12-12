@@ -200,7 +200,7 @@ fn covvgt4t_real_tess_set_draws_its_triangle() {
     }
     println!("COVVGT4T tess set: domain stored {stored}, hull passes translated {planned} of {}", hulls.len());
 
-    // (4) The draw: the game's hull and domain programs with a test first stage, through `tess::record` on the device. The first stage is a TEST INPUT only
+    // (4) The draw: the game's hull and domain programs with a test first stage, through the lane's shipping recording on the device (`run_shipping_route`). The first stage is a TEST INPUT only
     // (the game ships none): it writes three control points, one per vertex id, into the LDS where the hull program reads them (`rel_patch * 48 + cp * 16`).
     use crate::gpu::native_frame::tess_draw_device_tests as gpu;
     let Some(c) = gpu::device() else { return };
@@ -241,7 +241,7 @@ fn covvgt4t_real_tess_set_draws_its_triangle() {
         hull: &pass, hull_spirv: &hull_out.spirv, hull_plan: &hull_plan, hull_user: &vec![0u32; pass.user as usize], tes_spirv: &tes_out.spirv, tes_sgpr: &tes_sgpr, form, rings,
         count: config.input_cp, instances: 1,
     };
-    let (rgba, log) = gpu::run_route(c, &route).expect("the route draws");
+    let (rgba, log) = gpu::run_shipping_route(c, &route).expect("the route draws");
     println!("COVVGT4T draw log: {log:?}");
     let want = gpu::reference(c, [[-0.8, -0.8, 0.0, 1.0], [0.0, -0.4, 0.0, 1.0], [0.8, 0.8, 0.0, 1.0]]);
     let (got_px, want_px) = (gpu::covered(&rgba), gpu::covered(&want));

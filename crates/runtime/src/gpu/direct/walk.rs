@@ -1048,7 +1048,8 @@ mod part_tests {
                 | ShaderState::DepthClipNegativeOneToOne(_) | ShaderState::ProvokingVertex(_) | ShaderState::DepthClampRange(_) | ShaderState::LineRasterizationMode(_)
                 | ShaderState::SampleLocationsEnable(_) | ShaderState::SampleLocations { .. } | ShaderState::DepthBiasFloat(_)
                 | ShaderState::LineStippleEnable(_) | ShaderState::LineStipple { .. } | ShaderState::DiscardEnable(_) | ShaderState::DiscardMode(_)
-                | ShaderState::DiscardRectangles { .. } | ShaderState::ConservativeMode(_) | ShaderState::ExtraOverestimation(_) => false,
+                | ShaderState::DiscardRectangles { .. } | ShaderState::ConservativeMode(_) | ShaderState::ExtraOverestimation(_)
+                | ShaderState::PatchControlPoints(_) | ShaderState::TessellationDomainOrigin(_) => false,
             },
         }
     }

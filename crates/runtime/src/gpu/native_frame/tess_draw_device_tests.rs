@@ -1,11 +1,11 @@
-//! A tessellated draw on the device through the route's own order (rows COVVGT-0007, COVVGT-0008, COVVGT-0012): `draw::tess::record` over a sink that runs
-//! the hull pass as a compute dispatch (`hull.rs`), orders its writes before the generated vertex and control stages and the game's domain program, and
-//! draws the patches through the card's tessellator into a small target. `run_route` is the shared body of the ignored real-program test
+//! A tessellated draw on the device through the draw lane's own recording (rows COVVGT-0007, COVVGT-0008, COVVGT-0012): `draw::tess::pre_chunk` over the lane's
+//! sink and `VkDraw`'s shader objects run the hull pass as a compute dispatch (`hull.rs`), order its writes before the generated vertex and control stages
+//! and the game's domain program, and draw the patches through the card's tessellator into a small target. `run_shipping_route` is the shared body of the ignored real-program test
 //! (`direct::store::wholeset_tess_real`); `reference` draws the same triangle with a plain vertex stage for the pixel comparison. A machine with no Vulkan
 //! device skips by name. Run in a process of its own.
 
 use super::bindless;
-use super::draw::tess::{self, Barrier, Chunk, DrawPlan, Sink};
+use super::draw::tess::{self, Chunk};
 use super::draw::tess_form::TessForm;
 use super::hull::{self, Hull, Ids};
 use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
@@ -66,6 +66,8 @@ fn bytes_of(words: &[u32]) -> Vec<u8> {
 }
 
 pub(crate) fn device() -> Option<&'static gvk::Ctx> {
+    // (The shader-object device is the draw path's; it is asked for before the context exists.)
+    crate::gpu::native_pass::direct::device::enable_tool();
     if let Err(e) = gvk::init() {
         eprintln!("tess draw device test skipped: no Vulkan device ({e})");
         return None;
@@ -77,6 +79,10 @@ pub(crate) fn device() -> Option<&'static gvk::Ctx> {
     let c = gvk::ctx();
     if unsafe { c.instance.get_physical_device_features(c.pdev) }.tessellation_shader == 0 {
         eprintln!("tess draw device test skipped: the device does not offer tessellationShader");
+        return None;
+    }
+    if !c.direct.as_ref().is_some_and(|d| d.capabilities.tessellation) {
+        eprintln!("tess draw device test skipped: the shader-object device does not enable tessellation");
         return None;
     }
     Some(gvk::ctx())
@@ -230,6 +236,17 @@ impl Target {
             c.device.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachment));
         }
     }
+
+    /// Only the rendering instance (the state commands are the caller's: a shader-object draw sets its own viewport and scissor with their counts).
+    unsafe fn begin_rendering(&self, c: &gvk::Ctx, cb: vk::CommandBuffer) {
+        let attachment = [vk::RenderingAttachmentInfo::default()
+            .image_view(self.view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: WIDTH, height: HEIGHT } };
+        unsafe { c.device.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachment)) };
+    }
 }
 
 impl Drop for Target {
@@ -340,164 +357,105 @@ pub(crate) struct RouteIn<'a> {
     pub instances: u32,
 }
 
-/// The sink of the route on a real device: every step of `tess::record` recorded into one command buffer.
-struct GpuSink<'a> {
-    c: &'static gvk::Ctx,
-    cb: vk::CommandBuffer,
-    input: &'a RouteIn<'a>,
-    target: &'a Target,
-    rings: &'a HostBuf,
-    holes: &'a HostBuf,
-    tes_sgpr: &'a HostBuf,
-    layout: vk::PipelineLayout,
-    hull_pipe: vk::Pipeline,
-    draw_pipe: vk::Pipeline,
-    plan: &'a DrawPlan,
-    /// What each chunk's upload made (kept alive until the submit): the hull's SGPR data and its extension block, the draw's block.
-    kept: Vec<HostBuf>,
-    hull_sgpr: u64,
-    block: u64,
-    rendering: bool,
-    log: Vec<String>,
-}
-
-impl Sink for GpuSink<'_> {
-    fn end_rendering(&mut self) {
-        if self.rendering {
-            unsafe { self.c.device.cmd_end_rendering(self.cb) };
-            self.rendering = false;
-            self.log.push("end".into());
-        }
-    }
-
-    fn upload(&mut self, chunk: Chunk) -> Result<(), &'static str> {
-        let input = self.input;
-        let per_instance = self.plan.per_instance_word(self.input_instances());
-        let hull_chunk = hull::Chunk { first: chunk.first, patches: chunk.patches, per_instance };
-        let ext = HostBuf::new(64);
-        ext.write(&bytes_of(&hull::ext_block(self.rings.addr, Ids::Direct { first_vertex: 0 })));
-        let block = hull::hull_block(input.rings, input.form.config, hull_chunk, ext.addr);
-        let data = hull::sgpr_data(input.hull_plan, input.hull.user, input.hull_user, &block)?;
-        let sgpr = HostBuf::new(data.len() * 4);
-        sgpr.write(&bytes_of(&data));
-        let draw = tess::draw_block(&input.form, input.rings, self.rings.addr, (0, self.tes_sgpr.addr), chunk.first, per_instance);
-        let dblock = HostBuf::new(64);
-        dblock.write(&bytes_of(&draw));
-        self.hull_sgpr = sgpr.addr;
-        self.block = dblock.addr;
-        self.kept.extend([ext, sgpr, dblock]);
-        self.log.push(format!("upload {}", chunk.index));
-        Ok(())
-    }
-
-    fn hull(&mut self, chunk: Chunk) -> Result<(), &'static str> {
-        let table = bindless::table().expect("table");
-        let groups = hull::groups(self.input.form.config, hull::Chunk { first: chunk.first, patches: chunk.patches, per_instance: 0 });
-        let push = hull::push_bytes(self.holes.addr, self.hull_sgpr);
-        unsafe {
-            self.c.device.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, self.hull_pipe);
-            self.c.device.cmd_bind_descriptor_sets(self.cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[table.set], &[]);
-            self.c.device.cmd_push_constants(self.cb, self.layout, bindless::PUSH_RANGE[0].stage_flags, 0, &push);
-            self.c.device.cmd_dispatch(self.cb, groups, 1, 1);
-        }
-        self.log.push(format!("hull {} {}", chunk.index, groups));
-        Ok(())
-    }
-
-    fn barrier(&mut self, barrier: Barrier) {
-        unsafe { tess::record_barrier(self.cb, barrier) };
-        self.log.push(format!("barrier {barrier:?}"));
-    }
-
-    fn draw(&mut self, chunk: Chunk) -> Result<(), &'static str> {
-        let table = bindless::table().expect("table");
-        // The generated vertex stage reads the draw's block by the address in the push constant at the vertex stage's SGPR slot (`bindless::PUSH_RANGE`, byte 24).
-        let mut push = [0u8; bindless::PUSH_BYTES as usize];
-        push[24..32].copy_from_slice(&self.block.to_le_bytes());
-        unsafe {
-            self.target.begin(self.c, self.cb);
-            self.rendering = true;
-            self.c.device.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::GRAPHICS, self.draw_pipe);
-            self.c.device.cmd_bind_descriptor_sets(self.cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[table.set], &[]);
-            self.c.device.cmd_push_constants(self.cb, self.layout, bindless::PUSH_RANGE[0].stage_flags, 0, &push);
-            self.c.device.cmd_draw(self.cb, chunk.patches, 1, 0, 0);
-        }
-        self.log.push(format!("draw {} {}", chunk.index, chunk.patches));
-        Ok(())
-    }
-}
-
-impl GpuSink<'_> {
-    fn input_instances(&self) -> u32 {
-        self.input.instances
-    }
-}
-
-/// Runs the route: the plan of the draw, `tess::record` over a device sink, the readback. The RGBA bytes of the target and the sink's log (the order
-/// the steps recorded in). `Err` is the refusal's name from the plan or a step.
-pub(crate) fn run_route(c: &'static gvk::Ctx, input: &RouteIn<'_>) -> Result<(Vec<u8>, Vec<String>), &'static str> {
+/// Runs the route through the code the draw lane ships: the engine's rings and shader objects from `VkDraw` (`tess_rings`, `tess_object`), the steps before
+/// each chunk from `tess::pre_chunk` over the lane's own sink (`tess::LaneSink`: the chunk's upload, the hull dispatch, the barriers), the chunk's block from
+/// `TessStep::upload_block`, and the lane's draw calls (`bind_tess_shaders`, `tess_state`, `draw`) under the whole state the lane sets (`set_state`). The
+/// domain program and the pixel stage are shader objects made as the store makes them (`create_words_stage`). The RGBA bytes of the target and the log of
+/// the order the steps recorded in. `Err` is the refusal's name from the plan or a step.
+pub(crate) fn run_shipping_route(c: &'static gvk::Ctx, input: &RouteIn<'_>) -> Result<(Vec<u8>, Vec<String>), &'static str> {
+    use super::draw::tess::{LaneSink, ObjectKind, TessStep};
+    use super::draw::{DrawDevice, VkDraw};
+    use super::stagedecode::HullPass;
+    use crate::gpu::native_pass::direct::shaders::Interface;
+    use std::sync::Arc;
     let plan = tess::plan(&input.form, input.rings, tess::Shape { count: input.count, instances: input.instances, first_instance: 0 })?.expect("a draw with patches");
+    let chunks: Vec<(u32, u32)> = plan.chunks().collect();
     let target = Target::new(c);
-    // The engine's rings, made as the engine makes them (a host-visible buffer here, so that the test can read them).
-    let rings = HostBuf::new(rt::RING_BYTES as usize);
     let holes = HostBuf::new(1 << 16);
     let tes_sgpr = HostBuf::new(input.tes_sgpr.len().max(16) * 4);
     tes_sgpr.write(&bytes_of(input.tes_sgpr));
+    let mut dev = VkDraw::new().map_err(|_| "tess_device_unsupported")?;
+    let direct = c.direct.as_ref().ok_or("tess_device_unsupported")?;
+    let ring = dev.tess_rings()?;
+    let hull_object = dev.tess_object(ObjectKind::Hull, input.hull_spirv, input.hull.spec.wave64)?;
+    let vs = dev.tess_object(ObjectKind::Vertex, &rt::tess_vs(rdna::translate::push_sgpr_addr_offset(rdna::translate::Stage::Vertex)), false)?;
+    let tcs = dev.tess_object(ObjectKind::Control, &rt::tess_tcs(input.form.modes, input.form.config.patches), false)?;
     let table = bindless::table().expect("table");
-    let mut result = Err("not recorded");
-    unsafe {
-        let hull_module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(input.hull_spirv), None, Site::Test).expect("hull module");
-        let tes_module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(input.tes_spirv), None, Site::Test).expect("tes module");
-        let vs_module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&rt::tess_vs(24)), None, Site::Test).expect("generated vertex module");
-        let tcs_module = c
-            .device
-            .work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&rt::tess_tcs(input.form.modes, input.form.config.patches)), None, Site::Test)
-            .expect("generated control module");
-        let fs_module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&flat_fragment()), None, Site::Test).expect("fragment module");
-        let layouts = [table.layout];
-        let layout = c
-            .device
-            .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&bindless::PUSH_RANGE), None)
-            .expect("pipeline layout");
-        let mut sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(if input.hull.spec.wave64 { 64 } else { 32 });
-        let mut cs = stage(c, hull_module, vk::ShaderStageFlags::COMPUTE);
-        if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) && !input.hull.spec.wave64 {
-            cs = cs.push_next(&mut sg);
-        }
-        let hull_pipe = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(cs).layout(layout)], None, Site::Test).map_err(|(_, e)| e).expect("hull pipeline")[0];
-        let stages = [
-            stage(c, vs_module, vk::ShaderStageFlags::VERTEX),
-            stage(c, tcs_module, vk::ShaderStageFlags::TESSELLATION_CONTROL),
-            stage(c, tes_module, vk::ShaderStageFlags::TESSELLATION_EVALUATION),
-            stage(c, fs_module, vk::ShaderStageFlags::FRAGMENT),
-        ];
-        let draw_pipe = graphics_pipeline(c, layout, &stages, vk::PrimitiveTopology::PATCH_LIST, Some(1));
-        let mut log = Vec::new();
-        submit(c, |cb| {
-            target.clear(c, cb);
-            let mut sink = GpuSink {
-                c, cb, input, target: &target, rings: &rings, holes: &holes, tes_sgpr: &tes_sgpr, layout, hull_pipe, draw_pipe, plan: &plan, kept: Vec::new(),
-                hull_sgpr: 0, block: 0, rendering: false, log: Vec::new(),
+    let layouts = [bindless::set_layout().expect("set layout")];
+    let interface = Interface { set_layouts: &layouts, push_ranges: &bindless::PUSH_RANGE, layout_generation: 0 };
+    let (tes, fs) = unsafe {
+        (
+            direct.create_words_stage(&interface, vk::ShaderStageFlags::TESSELLATION_EVALUATION, vk::ShaderStageFlags::FRAGMENT, input.tes_spirv, None).expect("the domain stage object"),
+            direct.create_words_stage(&interface, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::empty(), &flat_fragment(), None).expect("the pixel stage object"),
+        )
+    };
+    let layout = unsafe {
+        let set_layouts = [table.layout];
+        c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&bindless::PUSH_RANGE), None).expect("pipeline layout")
+    };
+    let hull = Hull { code: input.hull.code.clone(), spec: input.hull.spec.clone(), user: input.hull.user, threads: input.hull.threads, local: input.hull.local };
+    let pass = Arc::new(HullPass { hull, plan: Arc::new(input.hull_plan.clone()), spirv: input.hull_spirv.to_vec(), rings: input.rings, key: 0 });
+    let mut step = TessStep {
+        form: input.form, pass, user_words: input.hull_user.to_vec(), plan, ids: Ids::Direct { first_vertex: 0 }, instances: input.instances, ring,
+        chunk: Chunk { index: 0, first: 0, patches: 0 }, hull_sgpr: 0, block: 0, vs, tcs, hull_object,
+    };
+    let mut state = crate::gpu::native_pass::direct::part::EmitState::default();
+    state.samples = vk::SampleCountFlags::TYPE_1;
+    state.colors[0].write_mask = vk::ColorComponentFlags::RGBA;
+    state.viewport = vk::Viewport { x: 0.0, y: 0.0, width: WIDTH as f32, height: HEIGHT as f32, min_depth: 0.0, max_depth: 1.0 }.into();
+    state.scissor = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: WIDTH, height: HEIGHT } };
+    let mut result: Result<(), &'static str> = Ok(());
+    let mut log = Vec::new();
+    submit(c, |cb| {
+        target.clear(c, cb);
+        let (mut rendering, mut ring_read) = (false, false);
+        for (index, (first, patches)) in chunks.iter().copied().enumerate() {
+            let chunk = Chunk { index: index as u32, first, patches };
+            step.chunk = chunk;
+            let mut ended = 0;
+            let mut end = |_: &mut dyn DrawDevice| {
+                if rendering {
+                    unsafe { c.device.cmd_end_rendering(cb) };
+                    rendering = false;
+                    ended += 1;
+                }
             };
-            result = tess::record(&mut sink, &plan).map(|_| ());
-            sink.end_rendering();
-            log = std::mem::take(&mut sink.log);
-            target.copy_out(c, cb);
-            // (The kept buffers drop at the end of this closure: the queue is idle only after the submit, so leak them to the process end.)
-            std::mem::forget(std::mem::take(&mut sink.kept));
-        });
-        c.device.destroy_pipeline(draw_pipe, None);
-        c.device.destroy_pipeline(hull_pipe, None);
+            let mut sink = LaneSink { dev: &mut dev, end: &mut end, cb, step: &mut step, layout, hull: hull_object, seq: 0, queue: 0, ring: holes.addr };
+            let before = tess::pre_chunk(&mut sink, &mut ring_read, chunk);
+            log.push(format!("pre {index} ended {ended} barrier-read {ring_read}"));
+            if let Err(why) = before {
+                result = Err(why);
+                return;
+            }
+            // The chunk's draw, in the lane's order: the bindless table, the whole state, the patch state, the instance, the push block with the chunk's block, the stages.
+            dev.bind_bindless_set(cb, layout);
+            dev.set_state(cb, None, &state);
+            dev.tess_state(cb);
+            unsafe { target.begin_rendering(c, cb) };
+            rendering = true;
+            let block = match step.upload_block(&mut dev, tes_sgpr.addr) {
+                Ok(block) => block,
+                Err(why) => {
+                    result = Err(why);
+                    return;
+                }
+            };
+            dev.push_bindless_constants(cb, layout, [0, 0], 0, 0, holes.addr, 0, [block, 0]);
+            dev.bind_tess_shaders(cb, vs, Some(fs), tcs, tes);
+            dev.draw(cb, patches, 1);
+            log.push(format!("draw {index} {patches}"));
+        }
+        if rendering {
+            unsafe { c.device.cmd_end_rendering(cb) };
+        }
+        target.copy_out(c, cb);
+    });
+    unsafe {
         c.device.destroy_pipeline_layout(layout, None);
-        for m in [hull_module, tes_module, vs_module, tcs_module, fs_module] {
-            c.device.destroy_shader_module(m, None);
-        }
-        let _ = holes;
-        match result {
-            Ok(()) => Ok((target.read.words().iter().flat_map(|w| w.to_le_bytes()).collect(), log)),
-            Err(why) => Err(why),
-        }
+        direct.destroy_form(tes);
+        direct.destroy_form(fs);
     }
+    result.map(|()| (target.read.words().iter().flat_map(|w| w.to_le_bytes()).collect(), log))
 }
 
 /// How many pixels of an RGBA target are the flat colour (red channel 255).

@@ -8162,8 +8162,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let step = self.tess.step.as_mut().expect("the tessellation step");
         (step.vs, step.tcs, step.hull_object) = (vs, tcs, hull_object);
         let chunk = step.chunk;
+        let group = &mut self.group;
+        let mut end = |dev: &mut dyn DrawDevice| {
+            pause_group_of(dev, group);
+        };
         let mut sink = tess::LaneSink {
-            dev: &mut *self.dev, group: &mut self.group, cb, step, layout: program.pipeline_layout, hull: hull_object, seq: at.seq as u32, queue: at.queue, ring,
+            dev: &mut *self.dev, end: &mut end, cb, step, layout: program.pipeline_layout, hull: hull_object, seq: at.seq as u32, queue: at.queue, ring,
         };
         tess::pre_chunk(&mut sink, &mut self.tess.ring_read, chunk)
     }
@@ -8172,11 +8176,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// the first stage's SGPR data. `domain_sgpr` is the device address of the domain program's SGPR data (the block carries it to the evaluation stage).
     fn tess_draw_block(&mut self, domain_sgpr: u64) -> Result<u64, &'static str> {
         let step = self.tess.step.as_mut().ok_or(tess::DEVICE_UNSUPPORTED)?;
-        let words = tess::draw_block(&step.form, step.plan.rings, step.ring, (0, domain_sgpr), step.chunk.first, step.plan.per_instance_word(step.instances));
-        let align = self.dev.min_storage_alignment().max(16);
-        let at = self.dev.upload(&words, align)?;
-        step.block = self.dev.address_of(at.buffer)? + at.offset;
-        Ok(step.block)
+        step.upload_block(&mut *self.dev, domain_sgpr)
     }
 
     fn issue<const OBSERVE: bool, const WHAT_IF: bool>(

@@ -8039,6 +8039,46 @@ fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3], 1, false), Verdict::Skip(refusal::DRAW_OPCODE_UNSUPPORTED));
 }
 
+/// Rows COVVGT-0007 (LS_EN), 0008 (HS_EN), 0012 (DYNAMIC_HS): a draw of the tessellation set takes the route in the lane, and each step before the stages has its
+/// own name. The device's report decides (`TessDevice::of`): none offered, a level limit under the hull program's, then the draw's own halves (the game ships
+/// no first stage), then the stage preparation (the fixture's stages offer none). The vertex draw is the same under the same device.
+#[test]
+fn a_tessellation_draw_takes_the_route_and_each_step_keeps_its_name() {
+    use super::tess_form::{HS_PROGRAM_MISSING, LEVEL_OVER_DEVICE, LS_PROGRAM_UNREGISTERED, STAGE_NOT_OFFERED};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    let regs = regs_with(0x10d0980000);
+    // The registers of the game's hull program (`hs_main`: TF_PARAM 0x40069, LS_HS_CONFIG 0xC355, tess levels 1 to 64), the stage word of the set with
+    // passthrough, a patch list and OUTPRIM_TYPE TRISTRIP.
+    let mut tess = regs.clone();
+    for (a, v) in [(0x28B54, 0x0200_2000 | 1 | 1 << 2 | 1 << 3 | 1 << 8), (0x28B6C, 0x40069), (0x28B58, 0xC355), (0x28A18, 64f32.to_bits()), (0x28A1C, 1f32.to_bits()), (0x28A6C, 2)] {
+        set(&mut tess, a, v);
+    }
+    tess.set(Space::Uc, 0x242, 9);
+    let draw = |r: &mut Rig, regs: &Regs| r.draw(regs, op::DRAW_INDEX_AUTO, &[9, 2], 1, false);
+    let offers = |level| Capabilities { tessellation: true, tess_max_level: level, tess_max_patch: 32, compute_group_max: 1024, ..Default::default() };
+    // A device that reports no tessellation shader: the stage is not offered, by name.
+    assert_eq!(draw(&mut r, &tess), Verdict::Skip(STAGE_NOT_OFFERED));
+    // A report with a level limit under the program's maximum.
+    r.msaa.set(Some(offers(16)));
+    assert_eq!(draw(&mut r, &tess), Verdict::Skip(LEVEL_OVER_DEVICE));
+    // A report that offers it: the game's own draw has no first stage; with it, no hull program; with both, the stage preparation (the fixture has none).
+    r.msaa.set(Some(offers(64)));
+    assert_eq!(draw(&mut r, &tess), Verdict::Skip(LS_PROGRAM_UNREGISTERED));
+    let mut with_ls = tess.clone();
+    with_ls.set(Space::Sh, 328, 0x10);
+    assert_eq!(draw(&mut r, &with_ls), Verdict::Skip(HS_PROGRAM_MISSING));
+    with_ls.set(Space::Sh, 264, 0x20);
+    assert_eq!(draw(&mut r, &with_ls), Verdict::Skip("tess_stages_unavailable"));
+    // An indirect draw of the set: the count is on the GPU.
+    let indirect = r.draw(&with_ls, op::DRAW_INDIRECT, &[0, 0, 0, 0], 1, false);
+    assert!(matches!(indirect, Verdict::Skip(_)), "{indirect:?}");
+    // The vertex draw under the same report: drawn, and nothing of the tessellation route recorded.
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, false), Verdict::Done);
+    assert!(!r.log.borrow().iter().any(|l| l.contains("hull") || l.contains("tess")), "{:?}", r.log.borrow());
+}
+
 mod refill;
 
 fn check_draw_lod_address(kind: tr::Stage) {

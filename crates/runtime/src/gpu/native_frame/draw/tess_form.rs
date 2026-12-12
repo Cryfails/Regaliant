@@ -197,6 +197,29 @@ mod tests {
         assert_eq!(admit(0x1000, 0x2000, true), Err(DRAW_COUNT_ON_GPU));
     }
 
+    /// Rows COVVGT-0007, 0008, 0012 under any device (G372): the device's facts enter only as what its report says, with a named refusal for each report
+    /// that is too small, tested against reports made up here (no card, driver or vendor is named anywhere).
+    #[test]
+    fn tess_device_of_made_up_reports() {
+        use crate::gpu::native_pass::direct::device::Capabilities;
+        let form = TessForm {
+            modes: rdna::translate::tess::TesModes { domain: rdna::translate::tess::Domain::Triangles, spacing: rdna::translate::tess::Spacing::FractionalOdd, output: rdna::translate::tess::Output::TrianglesCcw },
+            config: rdna::translate::tess::LsHsConfig { patches: 85, input_cp: 3, output_cp: 3 },
+            hos_min: 1.0,
+            hos_max: 64.0,
+            hull_wave32: false,
+        };
+        let report = |tessellation, tess_max_level, tess_max_patch| TessDevice::of(&Capabilities { tessellation, tess_max_level, tess_max_patch, ..Default::default() });
+        // A report with no tessellation shader, a smaller level limit, a smaller patch limit: each its own name; a report that offers all: the form.
+        assert_eq!(report(false, 0, 0).check(&form), Err(STAGE_NOT_OFFERED));
+        assert_eq!(report(true, 16, 32).check(&form), Err(LEVEL_OVER_DEVICE));
+        assert_eq!(report(true, 64, 2).check(&form), Err(PATCH_OVER_DEVICE));
+        assert_eq!(report(true, 64, 3).check(&form), Ok(()));
+        assert_eq!(report(true, 1024, 4096).check(&form), Ok(()));
+        // The limits are the report's: a form with a lower level is accepted by the report that refused the higher one.
+        assert_eq!(report(true, 16, 32).check(&TessForm { hos_max: 16.0, ..form }), Ok(()));
+    }
+
     #[test]
     fn hull_chunks_fit_the_games_rings() {
         let all = |t, p, g| chunks(t, p, g).collect::<Vec<_>>();

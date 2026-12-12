@@ -30,7 +30,7 @@ fn wr(p: *mut u32, at: usize, w: &[u32]) {
 }
 
 fn base(src: u64, form: u32, count: u32, flags: u32, src_stride: u32, dst_stride: u32) -> ArgsJob {
-    ArgsJob { src, guest: 0xA000, form, count, flags, src_stride, dst_stride, index_elems: 0, count_src: 0, count_dst: 0, tail_dst: 0, partial: 0, limits: [0; 3], local: [1; 3] }
+    ArgsJob { src, guest: 0xA000, form, count, flags, src_stride, dst_stride, index_elems: 0, count_src: 0, count_dst: 0, tail_dst: 0, empty_last: 0, limits: [0; 3], local: [1; 3] }
 }
 
 #[test]

@@ -75,6 +75,9 @@ pub(crate) struct Capabilities {
     /// supported. If this feature is not enabled, the sampleShadingEnable member of the VkPipelineMultisampleStateCreateInfo structure must be
     /// set to VK_FALSE"; a module that declares SampleRateShading, as one reading SampleId does, needs it): a pixel stage that runs for every sample.
     pub sample_rate_shading: bool,
+    /// VK_KHR_fragment_shading_rate as enabled (covdbz4): the pipeline rate command, the attachment, the limits and the sizes shaded at. Off
+    /// (`FsrCaps::OFF`) where the extension or the features are not offered: every draw then shades at full rate, a named fallback.
+    pub fsr: crate::gpu::offer::FsrCaps,
 }
 
 impl Capabilities {
@@ -88,6 +91,7 @@ impl Capabilities {
         geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
         depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
+        fsr: crate::gpu::offer::FsrCaps::OFF,
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
         standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
         sample_location_grids: [[0; 2]; 5], sample_location_range: [0.0; 2], sample_location_bits: 0, variable_sample_locations: false,
@@ -191,6 +195,8 @@ pub(in crate::gpu) struct Report {
     /// VK_EXT_sample_locations' properties (counts, grid, precision, range): asked only where the extension and its dynamic state are, else zero.
     pub locs: vk::PhysicalDeviceSampleLocationsPropertiesEXT<'static>,
     pub loc_grids: [[u32; 2]; 5],
+    /// What the device report says of fragment shading rates (`FsrCaps::of`; `FsrCaps::OFF` where the extension is not offered).
+    pub fsr: crate::gpu::offer::FsrCaps,
 }
 
 /// Feature structures are kept alive through vkCreateDevice.
@@ -210,6 +216,9 @@ pub(in crate::gpu) struct Enable {
     clamp_control: DepthClampControlFeatures,
     list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
     bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
+    /// VkPhysicalDeviceFragmentShadingRateFeaturesKHR as enabled: the pipeline and attachment rates where the report offers them, never the
+    /// primitive rate.
+    fsr_features: vk::PhysicalDeviceFragmentShadingRateFeaturesKHR<'static>,
     has_eds3: bool,
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
     /// (`FragStencilRefEXT`, `rdna::translate::mem::mrtz`).
@@ -308,7 +317,9 @@ impl Enable {
                 }
             }
         }
-        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids })
+        // The shading rates the device reports (read once with the rest of the report, `offer::Report::query`).
+        let fsr = crate::gpu::offer::current().map_or(crate::gpu::offer::FsrCaps::OFF, |o| crate::gpu::offer::FsrCaps::of(&o.report));
+        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, fsr })
     }
 
     /// What the device enables, from what it reports: the queried feature structures (`Report`), the names of the extensions it offers
@@ -320,7 +331,9 @@ impl Enable {
         limits: &vk::PhysicalDeviceLimits,
         report: Report,
     ) -> Option<Self> {
-        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids } = report;
+        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, fsr } = report;
+        // Fragment shading rates: the extension named by the device and the features the report holds, as enabled.
+        let fsr = if has(c"VK_KHR_fragment_shading_rate") { fsr } else { crate::gpu::offer::FsrCaps::OFF };
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         if object.shader_object == vk::FALSE {
@@ -365,6 +378,7 @@ impl Enable {
             large_points: core.large_points != vk::FALSE,
             point_size_range: limits.point_size_range,
             sample_rate_shading: core.sample_rate_shading != vk::FALSE,
+            fsr,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -405,10 +419,18 @@ impl Enable {
                 .depth_bias_control(capabilities.depth_bias_float)
                 .float_representation(capabilities.depth_bias_float)
                 .depth_bias_exact(capabilities.depth_bias_float),
+            fsr_features: vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default()
+                .pipeline_fragment_shading_rate(capabilities.fsr.pipeline)
+                .attachment_fragment_shading_rate(capabilities.fsr.attachment),
             capabilities,
             has_eds3,
             stencil_export: has(c"VK_EXT_shader_stencil_export"),
         })
+    }
+
+    /// The shading rate features as enabled by the device creation chain.
+    pub(in crate::gpu) fn fsr(&self) -> crate::gpu::offer::FsrCaps {
+        self.capabilities.fsr
     }
 
     fn names(&self) -> impl Iterator<Item = &'static CStr> {
@@ -429,6 +451,7 @@ impl Enable {
             (self.capabilities.sample_locations, ext::sample_locations::NAME),
             (self.capabilities.list_restart, c"VK_EXT_primitive_topology_list_restart"),
             (self.capabilities.depth_bias_float, c"VK_EXT_depth_bias_control"),
+            (self.capabilities.fsr.pipeline || self.capabilities.fsr.attachment, ash::khr::fragment_shading_rate::NAME),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -479,6 +502,9 @@ impl Enable {
         }
         if self.capabilities.depth_bias_float {
             info = info.push_next(&mut self.bias_control);
+        }
+        if self.capabilities.fsr.pipeline || self.capabilities.fsr.attachment {
+            info = info.push_next(&mut self.fsr_features);
         }
         info
     }
@@ -560,6 +586,7 @@ impl Report {
             line: Default::default(),
             locs: Default::default(),
             loc_grids: [[0; 2]; 5],
+            fsr: crate::gpu::offer::FsrCaps::of(&crate::gpu::offer::Report::everything()),
         };
         on(&mut report.object);
         on(&mut report.eds1);
@@ -644,8 +671,9 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        // (The shader object device's twelve, with the line rasterization features of a device that offers a line mode.)
-        assert_eq!(t.len(), 13);
+        // (The shader object device's twelve, with the line rasterization features of a device that offers a line mode, and the
+        // fragment shading rate features of a device that offers them.)
+        assert_eq!(t.len(), 14);
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
     }
@@ -660,7 +688,8 @@ mod tests {
         let core = core();
         let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
         let t = types(&info);
-        assert_eq!(t.len(), 11);
+        // (The fragment shading rate features are chained: the extension is offered by this report.)
+        assert_eq!(t.len(), 12);
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT.as_raw()));
         assert!(!t.contains(&vk::StructureType::PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT.as_raw()));
         // Reported off while offered: the same.

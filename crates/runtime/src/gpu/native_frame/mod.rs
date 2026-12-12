@@ -91,6 +91,7 @@ pub mod submit;
 pub mod wordbook;
 pub mod targets;
 pub mod msaa;
+pub(crate) mod shading_rate;
 pub mod targetstate;
 pub mod trace;
 pub(crate) mod worker;

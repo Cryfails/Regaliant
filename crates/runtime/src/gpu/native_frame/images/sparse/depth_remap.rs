@@ -1904,6 +1904,40 @@ fn htile_offset(width: u32, samples: u32, layer: u32, x: u32, y: u32) -> Option<
     usize::try_from(block.checked_mul(BLOCK_BYTES)?.checked_add(byte)?).ok()
 }
 
+/// The words `gpudetile::Job` gathers the HTILE dwords of one array slice with, in tight rows of one dword a tile (covdbz4, the shading rate
+/// attachment of a pass): the kernel's address is the same XOR-linear rule `htile_offset` is, in tile units (a tile is the 8 x 8 pixels one HTILE
+/// dword covers, so a pattern mask of the table is its pixel mask shifted right by 3, and the block is 128 x 64 tiles of 4 bytes, 32 KiB).
+/// `src` is byte 0 of the slice (the base plus `layer` slices), and the layer index enters only through the slice word (the parity of
+/// `layer & zm` of each table row, as `htile_offset`). None for a sample count the table does not have. Words: [src_off, w, h, tx, ty,
+/// pitch_blocks, shifts (block_log2 15, lw 7, lh 6, elem_log2 2), count, slice word, lo, hi, slab, masks x | y << 16 of address bits 0 to 15].
+pub(in crate::gpu::native_frame::images) fn htile_rate_gather(width: u32, height: u32, samples: u32, layer: u32) -> Option<[u32; 28]> {
+    let table = match samples {
+        1 | 2 | 4 => &HTILE_1_2_4,
+        8 => &HTILE_8,
+        _ => return None,
+    };
+    let (tw, th) = (width.div_ceil(TILE_WIDTH), height.div_ceil(TILE_WIDTH));
+    if tw == 0 || th == 0 {
+        return None;
+    }
+    let pitch = width.div_ceil(BLOCK_WIDTH);
+    let bytes = u64::from(pitch) * u64::from(height.div_ceil(BLOCK_HEIGHT)) * BLOCK_BYTES;
+    let mut words = [0u32; 28];
+    words[1] = tw;
+    words[2] = th;
+    words[5] = pitch;
+    // Elements of 4 bytes (log2 2) in blocks of 2^15 bytes: 128 x 64 tiles.
+    words[6] = 15 | 7 << 8 | 6 << 16 | 2 << 24;
+    words[7] = tw.checked_mul(th)?;
+    words[10] = u32::try_from(bytes).ok()?;
+    for (bit, &(xm, ym, zm)) in table.iter().enumerate() {
+        let at = bit + 2;
+        words[8] |= ((layer & zm).count_ones() & 1) << at;
+        words[12 + at] = (xm >> 3) | ((ym >> 3) << 16);
+    }
+    Some(words)
+}
+
 fn expanded(word: u32, plane: DsPlane, tiled_stencil: bool) -> bool {
     // AMD PAL Gfx9Htile::GetInitialValue: ZMask=0xf means "No Z
     // compression", SMem=0x3 "No stencil compression" in the Z/S layout.
@@ -2015,4 +2049,48 @@ fn prove_expanded(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    /// The kernel's address arithmetic for a thin layout (the one `gpudetile` tests as `emulate`), on the words `htile_rate_gather` gives.
+    fn gathered(w: &[u32; 28], el: u32) -> u64 {
+        let (src_off, ww, pitch, shifts, zxor) = (w[0], w[1], w[5], w[6], w[8]);
+        let (bl, lw, lh) = (shifts & 0xff, (shifts >> 8) & 0xff, (shifts >> 16) & 0xff);
+        let (x, y) = (el % ww, el / ww);
+        let mut inner = 0u32;
+        for i in 0..16 {
+            let m = w[12 + i];
+            inner |= (((x & (m & 0xffff)).count_ones() + (y & (m >> 16)).count_ones()) & 1) << i;
+        }
+        u64::from(src_off) + ((u64::from(y >> lh) * u64::from(pitch) + u64::from(x >> lw)) << bl) + u64::from(inner ^ zxor)
+    }
+
+    /// The gather words reproduce `htile_offset` for every tile, in every table (1, 2, 4 and 8 samples) and slice index of a few extents, among
+    /// them sizes that are not a whole block and a width of more than one block row.
+    #[test]
+    fn covdbz4_the_htile_gather_words_reproduce_the_htile_offset_of_every_tile() {
+        let mut checked = 0u64;
+        for (width, height) in [(64u32, 64u32), (130, 77), (1032, 100), (1920, 1080), (2048, 600), (7, 5)] {
+            for samples in [1u32, 2, 4, 8] {
+                for layer in [0u32, 1, 3, 6, 15] {
+                    let w = htile_rate_gather(width, height, samples, layer).expect("words");
+                    let (tw, th) = (w[1], w[2]);
+                    assert_eq!(w[7], tw * th);
+                    for el in 0..tw * th {
+                        let (x, y) = (el % tw, el / tw);
+                        let want = htile_offset(width, samples, layer, x * TILE_WIDTH, y * TILE_WIDTH).expect("offset") as u64;
+                        assert_eq!(gathered(&w, el), want, "{width}x{height} samples {samples} layer {layer} tile {x},{y}");
+                        assert!(gathered(&w, el) < u64::from(w[10]), "inside the slice bytes");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+        assert!(htile_rate_gather(64, 64, 3, 0).is_none());
+        assert!(htile_rate_gather(0, 64, 1, 0).is_none());
+    }
 }

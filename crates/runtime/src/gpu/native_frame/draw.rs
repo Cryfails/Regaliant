@@ -2233,6 +2233,8 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     state.extra = extra;
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
+    // The draw's fragment shading rate (covdbz4; full rate for every draw whose enable and combiner are clear, the saves' words).
+    state.fsr = super::shading_rate::fsr_of(regs, false);
     state.line_mode = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.line_mode", 0, Some(if lines { "lines" } else { "non_line" })))
     {

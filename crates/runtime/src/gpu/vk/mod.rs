@@ -367,6 +367,34 @@ pub fn local_read() -> Option<&'static ash::khr::dynamic_rendering_local_read::D
     LOCAL_READ.get()
 }
 
+/// VK_KHR_fragment_shading_rate as enabled (covdbz4): its command and what the device offers of it (`offer::FsrCaps`). Set at device creation
+/// when `pipelineFragmentShadingRate` is enabled; absent otherwise, and then no command of it is ever recorded.
+static FSR: std::sync::OnceLock<(ash::khr::fragment_shading_rate::Device, crate::gpu::offer::FsrCaps)> = std::sync::OnceLock::new();
+
+/// The fragment shading rate command, when the device enabled `pipelineFragmentShadingRate`.
+pub fn fsr() -> Option<&'static (ash::khr::fragment_shading_rate::Device, crate::gpu::offer::FsrCaps)> {
+    FSR.get()
+}
+
+/// Records `vkCmdSetFragmentShadingRateKHR(size, ops)` into `cb` (a command buffer that is being recorded, not a deferred one: the deferred
+/// recorder calls this when it plays its list). Nothing is recorded where the device has no pipeline rate.
+///
+/// Vulkan, VUID-vkCmdDraw-pipelineFragmentShadingRate-09238: with `pipelineFragmentShadingRate` enabled and no pipeline bound (shader
+/// objects), the rate must have been set in the command buffer before a draw; `fsr_default` sets it at the start of every command buffer.
+pub(in crate::gpu) unsafe fn fsr_record(cb: vk::CommandBuffer, size: [u32; 2], ops: [vk::FragmentShadingRateCombinerOpKHR; 2]) {
+    if let Some((device, _)) = FSR.get() {
+        let size = vk::Extent2D { width: size[0], height: size[1] };
+        unsafe { (device.fp().cmd_set_fragment_shading_rate_khr)(cb, &size, &ops) };
+    }
+}
+
+/// The rate every command buffer starts with: 1x1 with the combiners KEEP, KEEP, which is full rate (Vulkan, Primitive Order, Fragment
+/// Shading Rates: `combine(A, B) = A` twice leaves the pipeline rate A, here 1x1). Cost: one call per command buffer, only on a device that
+/// enabled the feature.
+pub(in crate::gpu) unsafe fn fsr_default(cb: vk::CommandBuffer) {
+    unsafe { fsr_record(cb, [1, 1], [vk::FragmentShadingRateCombinerOpKHR::KEEP; 2]) };
+}
+
 /// Whether a sampler may turn seamless cube filtering off (`VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT`, feature
 /// `nonSeamlessCubeMap` enabled).
 pub fn non_seamless_cube() -> bool {
@@ -692,6 +720,7 @@ unsafe fn device_digest(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
             vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static> => stippled_smooth_lines,
             vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static> => primitive_topology_patch_list_restart,
             vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static> => depth_bias_exact,
+            vk::PhysicalDeviceFragmentShadingRateFeaturesKHR<'static> => attachment_fragment_shading_rate,
         ).or_else(|| match s.as_raw() {
             // These local declarations each have one VkBool32 after the common header.
             1_000_582_000 => Some(BOOL),
@@ -1552,6 +1581,10 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         // Its command functions go through deferred recording's (`defer`).
         if has_local_read {
             let _ = LOCAL_READ.set(ash::khr::dynamic_rendering_local_read::Device::new(&instance, &device));
+        }
+        // The shading rate command, where `direct::Enable` enabled the pipeline rate (its feature structure is in the creation chain).
+        if let Some(caps) = direct_features.as_ref().map(direct::Enable::fsr).filter(|c| c.pipeline) {
+            let _ = FSR.set((ash::khr::fragment_shading_rate::Device::new(&instance, &device), caps));
         }
         let device = defer::install(device);
         init_stage(4);

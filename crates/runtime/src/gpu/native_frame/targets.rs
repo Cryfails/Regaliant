@@ -950,8 +950,8 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
         // that a draw with no VRS attachment has rates expected to be 1x1 (min and replace of 1x1 give 1x1, max and keep give the draw's own
         // rate). The HTILE gives a rate only with HTILE on (DB_Z_INFO.TILE_SURFACE_ENABLE, bit 29; a stencil plane alone is
         // taken as possibly tiled) and an encoding of 1 (2BIT) or 2 (4BIT); a draw without one has H = 1x1, and the engine's draw rate A is
-        // 1x1 for every draw (GE_VRS_RATE is read nowhere, a named gap of the lead), so every combiner of 1 to 4 gives 1x1, the rate the draw
-        // runs at (best evidence, owner G391). A draw that does have an HTILE rate with a combiner other than PASSTHRU stays `vrs_unsupported`
+        // 1x1 when VGT_DRAW_PAYLOAD_CNTL.EN_VRS_RATE is clear and GE_VRS_RATE's otherwise (covdbz4: `shading_rate.rs`, the pipeline rate of the device
+        // with the combiner folded in: MIN and OVERRIDE give 1x1, MAX, SATURATE and PASSTHRU the draw's own rate; best evidence, owner G391). A draw that does have an HTILE rate with a combiner other than PASSTHRU stays `vrs_unsupported`
         // (the rate attachment is not built); encoding 3 there is `vrs_htile_encoding_reserved`.
         let encoding = (ctx(regs, 0x28ABC) >> 19) & 3;
         if combiner != 0 && encoding != 0 && ((z_bound && zinfo & (1 << 29) != 0) || (s_bound && !z_bound)) {

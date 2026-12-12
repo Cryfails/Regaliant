@@ -34,6 +34,8 @@ pub(in crate::gpu) enum ShaderState {
     BlendEnable(u32, vk::Bool32),
     BlendEquation(u32, vk::ColorBlendEquationEXT),
     ColorWriteMask(u32, vk::ColorComponentFlags),
+    /// `vkCmdSetFragmentShadingRateKHR`: the fragment size and the two combiner ops (VK_KHR_fragment_shading_rate).
+    FragmentShadingRate([u32; 2], [vk::FragmentShadingRateCombinerOpKHR; 2]),
 }
 
 impl ShaderState {
@@ -97,6 +99,7 @@ impl ShaderState {
                 Self::BlendEnable(slot, enable) => (f.cmd_set_color_blend_enable_ext)(cb, slot, 1, &enable),
                 Self::BlendEquation(slot, equation) => (f.cmd_set_color_blend_equation_ext)(cb, slot, 1, &equation),
                 Self::ColorWriteMask(slot, mask) => (f.cmd_set_color_write_mask_ext)(cb, slot, 1, &mask),
+                Self::FragmentShadingRate(size, ops) => crate::gpu::vk::fsr_record(cb, size, ops),
             }
         }
     }

@@ -42,6 +42,105 @@ impl BlendSlot {
     }
 }
 
+/// The fragment shading rate of a draw (covdbz4): the draw's own rate A (`GE_VRS_RATE` when `VGT_DRAW_PAYLOAD_CNTL.EN_VRS_RATE`, else 1x1), the
+/// HTILE rate combiner (`PA_CL_VRS_CNTL.HTILE_RATE_COMBINER_MODE`, a `VkFragmentShadingRateCombinerOpKHR` value) and whether the draw has an
+/// HTILE rate (a shading rate attachment of the pass). The default is full rate: 1x1 with no combiner, what every draw is without the extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct Fsr {
+    /// log2 of the draw's rate: 0 is 1, 1 is 2, 2 is 4, 3 is 8 (the game's 2-bit code, `GE_VRS_RATE.RATE_X` and `RATE_Y`).
+    pub log2: [u8; 2],
+    /// The HTILE rate combiner, 0 to 4 (PASSTHRU/KEEP, OVERRIDE/REPLACE, MIN, MAX, SATURATE/MUL).
+    pub op: u8,
+    /// The draw has an HTILE rate the pass's attachment holds: the combiner then reads it. Without one the HTILE rate is 1x1.
+    pub htile: bool,
+}
+
+/// The census of the shading rates the device could not give (named fallbacks, owner G375 b): draws and passes counted once each.
+pub(crate) static FSR_FULL_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static FSR_CLAMPED_FINER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static FSR_HTILE_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static FSR_MUL_NOT_STRICT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The census row of the shading-rate fallbacks: `vrs_rate_full=n vrs_rate_clamped_finer=n vrs_htile_rate_full=n vrs_htile_mul_not_strict=n`.
+pub(crate) fn fsr_row() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!(
+        " vrs_rate_full={} vrs_rate_clamped_finer={} vrs_htile_rate_full={} vrs_htile_mul_not_strict={}",
+        FSR_FULL_RATE.load(Relaxed), FSR_CLAMPED_FINER.load(Relaxed), FSR_HTILE_FULL.load(Relaxed), FSR_MUL_NOT_STRICT.load(Relaxed)
+    )
+}
+
+/// One stage of the combiner chain on log2 rates (Vulkan, Primitive Order and Fragment Shading Rates: `combine(A, B)` is A for KEEP, B for
+/// REPLACE, the componentwise min for MIN and max for MAX, and the product (the sum of the log2s, at most 4x) for MUL).
+pub(crate) fn combine_log2(op: u8, a: [u8; 2], b: [u8; 2]) -> [u8; 2] {
+    let per = |a: u8, b: u8| match op {
+        0 => a,
+        1 => b,
+        2 => a.min(b),
+        3 => a.max(b),
+        _ => (a + b).min(2),
+    };
+    [per(a[0], b[0]), per(a[1], b[1])]
+}
+
+/// The attachment texel size (a square of 8, 16 or 32) a device takes a shading rate attachment of, from its limits: the smallest that is
+/// within [min, max] on both sides (Vulkan, VkPhysicalDeviceFragmentShadingRatePropertiesKHR `minFragmentShadingRateAttachmentTexelSize`,
+/// `maxFragmentShadingRateAttachmentTexelSize`); None where none is. The HTILE rate is per 8x8 pixels (one HTILE dword), so a larger texel
+/// holds the finest rate of the dwords it covers (`vrs_htile_texel_widened`).
+pub(crate) fn attachment_texel(caps: &crate::gpu::offer::FsrCaps) -> Option<u32> {
+    let l = caps.limits;
+    caps.attachment
+        .then(|| [8u32, 16, 32].into_iter().find(|&t| t >= l.min_attachment_texel_size[0].max(l.min_attachment_texel_size[1]) && t <= l.max_attachment_texel_size[0].min(l.max_attachment_texel_size[1])))
+        .flatten()
+}
+
+impl Fsr {
+    /// The attachment is usable for the combiner: the device offers it with a texel size, and the non-trivial ops where the op needs them.
+    pub(crate) fn attachment_ok(&self, caps: &crate::gpu::offer::FsrCaps) -> bool {
+        attachment_texel(caps).is_some() && (self.op <= 1 || caps.limits.non_trivial_combiner_ops)
+    }
+
+    /// What the device is told for this draw (`vkCmdSetFragmentShadingRateKHR`): None where it has no pipeline rate (every draw shades at
+    /// full rate, named `vrs_rate_full` when the game asked for more), else the fragment size and the two combiner ops.
+    ///
+    /// Combiner 0 of Vulkan (pipeline with primitive) is KEEP: the game's vertex and primitive combiners are PASSTHRU (rows ctx-0640 and
+    /// 0641) and its stages export no rate. Combiner 1 (with the attachment) is the game's HTILE combiner where the draw has an HTILE rate
+    /// and the pass holds the attachment. A draw without an HTILE rate has H = 1x1 (RADV `radv_emit_fragment_shading_rate`: "the VRS rates
+    /// are expected to be 1x1" with no attachment), so the combiner is folded into the size here and the ops are KEEP. A size the device does
+    /// not shade at is the nearest finer one (`vrs_rate_clamped_finer`).
+    pub(crate) fn resolve(&self, caps: &crate::gpu::offer::FsrCaps) -> Option<([u32; 2], [vk::FragmentShadingRateCombinerOpKHR; 2])> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let keep = vk::FragmentShadingRateCombinerOpKHR::KEEP;
+        let a = [1u32 << self.log2[0], 1u32 << self.log2[1]];
+        if !caps.pipeline {
+            if a != [1, 1] || (self.htile && self.op != 0) {
+                FSR_FULL_RATE.fetch_add(1, Relaxed);
+            }
+            return None;
+        }
+        let (log2, op) = if self.htile && self.op != 0 {
+            if !self.attachment_ok(caps) {
+                FSR_HTILE_FULL.fetch_add(1, Relaxed);
+                return Some(([1, 1], [keep; 2]));
+            }
+            if self.op == 4 && !caps.limits.strict_multiply_combiner {
+                FSR_MUL_NOT_STRICT.fetch_add(1, Relaxed);
+            }
+            (self.log2, vk::FragmentShadingRateCombinerOpKHR::from_raw(i32::from(self.op)))
+        } else if self.htile {
+            (self.log2, keep)
+        } else {
+            (combine_log2(self.op, self.log2, [0, 0]), keep)
+        };
+        let want = [1u32 << log2[0], 1u32 << log2[1]];
+        let size = caps.nearest_not_coarser(want);
+        if size != want {
+            FSR_CLAMPED_FINER.fetch_add(1, Relaxed);
+        }
+        Some((size, [keep, op]))
+    }
+}
+
 /// The unit r of a draw's depth bias as the registers give it (PA_SU_POLY_OFFSET_DB_FMT_CNTL), against Vulkan's own r for the bound depth
 /// attachment (Vulkan, Depth Bias Computation: the bias is `m * depthBiasSlopeFactor + r * depthBiasConstantFactor`, r the "minimum resolvable
 /// difference" of the format). `resolve` makes the constant factor and the representation that give the same bias.
@@ -164,6 +263,8 @@ pub(crate) struct State {
     pub line_mode: vk::LineRasterizationModeEXT,
     /// The depth clamp range when it is not the viewport's (PA_SC_VPORT_ZMIN_0 and ZMAX_0 as f32 bits).
     pub clamp_range: Option<[u32; 2]>,
+    /// The draw's fragment shading rate (`Fsr`); full rate for every draw that sets nothing.
+    pub fsr: Fsr,
     pub stencil_test: bool,
     /// Front, then back.
     pub stencil: [StencilFace; 2],
@@ -244,7 +345,7 @@ impl State {
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: state.depth_test, depth_write: state.depth_write, depth_compare: state.depth_compare,
             depth_bounds_test: fixed.depth_bounds_test, depth_bounds: state.depth_bounds,
-            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
+            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, fsr: Fsr::default(),
             stencil_test: state.stencil_test, stencil: state.stencil,
             samples: state.samples, sample_locations: Locations::Standard, depth_attached: false, sample_mask: fixed.sample_mask,
             alpha_to_coverage: fixed.alpha_to_coverage, alpha_to_one: fixed.alpha_to_one,
@@ -269,7 +370,7 @@ impl State {
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: ds.z_test, depth_write: ds.z_write, depth_compare: raster.zop,
             depth_bounds_test: seven.depth_bounds_test, depth_bounds: seven.depth_bounds,
-            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
+            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, fsr: Fsr::default(),
             stencil_test: ds.s_test,
             stencil: raster.stencil.map(|face| StencilFace {
                 ops: face.ops, compare_mask: face.compare_mask, write_mask: face.write_mask, reference: face.reference,
@@ -546,6 +647,12 @@ impl State {
         if caps.depth_clamp_control {
             change!(clamp_range => C::Extension(S::DepthClampRange(self.clamp_range)));
         }
+        // Fragment shading rate (VK_KHR_fragment_shading_rate, covdbz4). A command buffer begins at full rate (`vk::fsr_default`, 1x1 with both
+        // combiners KEEP, which a device that enabled the pipeline rate needs set before any draw), so a draw whose rate is that of the one before
+        // it (or full rate with no draw before) records nothing: every draw of the saved frames, whose registers hold no rate, adds no command.
+        if self.fsr != old.map_or(Fsr::default(), |p| p.fsr) && let Some((size, ops)) = self.fsr.resolve(&caps.fsr) {
+            change!(false, C::Extension(S::FragmentShadingRate(size, ops)));
+        }
         change!(stencil_test => C::StencilTest(self.stencil_test));
         for (i, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().enumerate() {
             let s = self.stencil[i];
@@ -656,7 +763,7 @@ mod line_mode_tests {
             topology: vk::PrimitiveTopology::LINE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::COUNTER_CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
-            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None,
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None, fsr: Fsr::default(),
             stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2], alpha_to_coverage: false,
             alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
@@ -742,7 +849,7 @@ mod ms_tests {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
-            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, stencil_test: false, stencil: [face(), face()],
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, fsr: Fsr::default(), stencil_test: false, stencil: [face(), face()],
             samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2],
             alpha_to_coverage: false, alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 1, blend_constants: None, logic_enable: false, logic_op: None,
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
@@ -1116,5 +1223,118 @@ mod tests {
         d16.bias_unit = BiasUnit::Constant { exp: -24, bits: 16 };
         assert_eq!(d16.validate(caps(), shaders()), Ok(()));
         assert_eq!(commands(&d16, None, caps()), ["bias [1.0, 0.0, 0.0]"]);
+    }
+
+    /// The shading-rate commands a state records (the size and the two ops), in order.
+    fn rates(state: &State, old: Option<&State>, caps: Capabilities) -> Vec<([u32; 2], [i32; 2])> {
+        let mut out = Vec::new();
+        state.visit(old, caps, |c| {
+            if let Command::Extension(ShaderState::FragmentShadingRate(size, ops)) = c {
+                out.push((size, [ops[0].as_raw(), ops[1].as_raw()]));
+            }
+        });
+        out
+    }
+
+    fn with_rate(fsr: Fsr) -> State {
+        State { fsr, ..plain() }
+    }
+
+    fn fsr_caps(report: &crate::gpu::offer::Report) -> Capabilities {
+        Capabilities { fsr: crate::gpu::offer::FsrCaps::of(report), ..caps() }
+    }
+
+    /// covdbz4, the draw's own rate (GE_VRS_RATE) and the HTILE combiner on made-up device reports. A draw that sets no rate records nothing on any
+    /// device (the command buffer begins at full rate); a rate is set once and again only when it changes; a size the device does not shade at is
+    /// the nearest finer one; a device without the pipeline rate records nothing at all and shades every draw at full rate.
+    #[test]
+    fn covdbz4_the_draws_rate_is_set_once_per_change_on_every_device() {
+        const KEEP: i32 = 0;
+        let everything = crate::gpu::offer::Report::everything();
+        let on = fsr_caps(&everything);
+        let none = with_rate(Fsr::default());
+        // Must change nothing: the default rate, first draw or later, on a device that has the pipeline rate and on one that does not.
+        assert!(rates(&none, None, on).is_empty());
+        assert!(rates(&none, Some(&none), on).is_empty());
+        assert!(rates(&none, None, caps()).is_empty());
+        // 2x2 is set at its first draw and not again; back to full rate is a command, as the draw before it was not full.
+        let two = with_rate(Fsr { log2: [1, 1], ..Fsr::default() });
+        assert_eq!(rates(&two, None, on), [([2, 2], [KEEP, KEEP])]);
+        assert!(rates(&two, Some(&two), on).is_empty());
+        assert_eq!(rates(&none, Some(&two), on), [([1, 1], [KEEP, KEEP])]);
+        // Every code of both fields on the device that offers every size to 4: the size the game's code names (1 << code, 8 held at 4).
+        for x in 0..4u8 {
+            for y in 0..4u8 {
+                let s = with_rate(Fsr { log2: [x, y], ..Fsr::default() });
+                let asked = [1u32 << x, 1u32 << y];
+                let want = on.fsr.nearest_not_coarser(asked);
+                assert!(on.fsr.shades_at(want) && want[0] <= asked[0] && want[1] <= asked[1], "codes {x} {y}: {want:?}");
+                if (x, y) == (0, 0) {
+                    assert!(rates(&s, None, on).is_empty());
+                } else {
+                    assert_eq!(rates(&s, None, on), [(want, [KEEP, KEEP])], "rate codes {x} {y}");
+                }
+            }
+        }
+        // A device that shades only at 1x1, 1x2, 2x1 and 2x2: 4x4 is the 2x2 (not coarser than asked), 4x1 the 2x1.
+        let mut small = crate::gpu::offer::Report::everything();
+        small.fragment_shading_rates.retain(|r| r.size[0] <= 2 && r.size[1] <= 2);
+        let small = fsr_caps(&small);
+        let four = with_rate(Fsr { log2: [2, 2], ..Fsr::default() });
+        assert_eq!(rates(&four, None, small), [([2, 2], [KEEP, KEEP])]);
+        assert_eq!(rates(&with_rate(Fsr { log2: [2, 0], ..Fsr::default() }), None, small), [([2, 1], [KEEP, KEEP])]);
+        // A device that lists 1x1 alone shades full rate whatever is asked.
+        let mut one = crate::gpu::offer::Report::everything();
+        one.fragment_shading_rates.retain(|r| r.size == [1, 1]);
+        assert_eq!(rates(&four, None, fsr_caps(&one)), [([1, 1], [KEEP, KEEP])]);
+        // Without the extension in the report: nothing recorded (and the draw is counted as shaded at full rate).
+        let mut absent = crate::gpu::offer::Report::everything();
+        absent.extensions.remove("VK_KHR_fragment_shading_rate");
+        assert!(rates(&four, None, fsr_caps(&absent)).is_empty());
+        // The attachment is not offered, the pipeline rate is: the pass's attachment is not built, the HTILE combiner leaves the draw's rate whole.
+        let mut no_att = crate::gpu::offer::Report::everything();
+        no_att.features.attachment_fragment_shading_rate = false;
+        let htile_max = with_rate(Fsr { log2: [1, 1], op: 3, htile: true });
+        assert_eq!(rates(&htile_max, None, fsr_caps(&no_att)), [([1, 1], [KEEP, KEEP])]);
+    }
+
+    /// covdbz4, the HTILE rate combiner: the Vulkan op of the attachment stage is the register's value, the draw's own rate is the pipeline size; a
+    /// draw with no HTILE rate has H = 1x1, folded into the size (MIN and REPLACE give 1x1, MAX and KEEP the draw's own rate, MUL the draw's rate).
+    #[test]
+    fn covdbz4_every_htile_combiner_with_and_without_a_rate() {
+        let on = fsr_caps(&crate::gpu::offer::Report::everything());
+        for op in 0..=4u8 {
+            for (x, y) in [(0u8, 0u8), (1, 0), (0, 1), (1, 1), (2, 2)] {
+                let a = [1u32 << x, 1u32 << y];
+                // With an HTILE rate on a device that holds the attachment: the op is Vulkan's op of that value, the size the draw's.
+                let s = with_rate(Fsr { log2: [x, y], op, htile: true });
+                let got = rates(&s, None, on);
+                if op == 0 && (x, y) == (0, 0) {
+                    // (The draw decode never sets `htile` with the combiner at KEEP: `shading_rate::fsr_of`.)
+                    assert_eq!(got, [([1, 1], [0, 0])]);
+                } else {
+                    assert_eq!(got, [(a, [0, i32::from(op)])], "op {op} A {a:?} with an HTILE rate");
+                }
+                // Without: the fold of the op with 1x1, ops KEEP.
+                let s = with_rate(Fsr { log2: [x, y], op, htile: false });
+                let folded = match op {
+                    1 | 2 => [1, 1],
+                    _ => a,
+                };
+                let got = rates(&s, None, on);
+                if folded == [1, 1] {
+                    assert!(got.is_empty() || got == [([1, 1], [0, 0])]);
+                } else {
+                    assert_eq!(got, [(folded, [0, 0])], "op {op} A {a:?} without an HTILE rate");
+                }
+            }
+        }
+        // Combiner values above 1 need the device's non-trivial ops; a device without them gets the draw at full rate.
+        let mut trivial = crate::gpu::offer::Report::everything();
+        trivial.limits.fsr.non_trivial_combiner_ops = false;
+        let s = with_rate(Fsr { log2: [1, 1], op: 2, htile: true });
+        assert_eq!(rates(&s, None, fsr_caps(&trivial)), [([1, 1], [0, 0])]);
+        let s = with_rate(Fsr { log2: [1, 1], op: 1, htile: true });
+        assert_eq!(rates(&s, None, fsr_caps(&trivial)), [([2, 2], [0, 1])]);
     }
 }

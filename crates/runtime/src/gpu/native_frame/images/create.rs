@@ -1383,16 +1383,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         };
-        // The image of a feedback remake (`regrow` of an entry whose `feedback_wanted` is set) takes ATTACHMENT_FEEDBACK_LOOP too (Vulkan,
+        // The image of a feedback remake (`regrow` of an entry whose `feedback` is `Asked`) takes ATTACHMENT_FEEDBACK_LOOP too (Vulkan,
         // VK_EXT_attachment_feedback_loop_layout: "VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT specifies that an image can be used as a color
-        // or depth/stencil attachment with feedback loop enabled", valid with COLOR_ATTACHMENT and SAMPLED, VUID-VkRenderingAttachmentInfo-imageView-10780):
-        // a one-sample colour image that is no volume, where the device lists the usage for the shape (one `vkGetPhysicalDeviceImageFormatProperties`
-        // call, once per image remade). Every other image is made as it always was. The entry's `feedback` says whether it took it.
+        // or depth/stencil attachment with feedback loop enabled", valid with COLOR_ATTACHMENT or DEPTH_STENCIL_ATTACHMENT and SAMPLED,
+        // VUID-VkRenderingAttachmentInfo-imageView-10780): a colour image of any sample count, or a one-sample depth/stencil image, that is no volume, where
+        // the device lists the usage for the shape and the sample count (one `vkGetPhysicalDeviceImageFormatProperties` call, once per image remade). Every other
+        // image is made as it always was. The entry's `feedback` says whether it took it.
         let feedback_maker = std::mem::take(&mut self.active.feedback_maker);
         let spec = {
             let loop_offered = c.direct.as_ref().is_some_and(|d| d.capabilities.attachment_feedback_loop);
-            let usage = createinfo::feedback_usage(spec.usage, feedback_maker && ms.is_none() && !depth && !p.volume, loop_offered, |with| unsafe {
-                c.instance.get_physical_device_image_format_properties(c.pdev, spec.format, spec.image_type, spec.tiling, with, spec.flags).is_ok()
+            let usage = createinfo::feedback_usage(spec.usage, feedback_maker && !p.volume && (!depth || ms.is_none()), loop_offered, spec.samples, |with| unsafe {
+                c.instance.get_physical_device_image_format_properties(c.pdev, spec.format, spec.image_type, spec.tiling, with, spec.flags).ok().map(|f| f.sample_counts)
             });
             CreateSpec { usage, ..spec }
         };

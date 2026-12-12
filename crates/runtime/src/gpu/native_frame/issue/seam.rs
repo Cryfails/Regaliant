@@ -524,6 +524,21 @@ impl ImageUse {
         Self { image, aspect, usage: Use::Depth { write: true }, intent: super::barrier::ImageIntent::DepthGeneral }
     }
 
+    /// The depth and stencil attachment's use of an instance whose draws read a plane on the cell they render into, on a device without
+    /// `unifiedImageLayouts` (`DepthForm::LoopOptimal`): ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT.
+    pub fn depth_loop_optimal(image: vk::Image, aspect: vk::ImageAspectFlags) -> Self {
+        Self { image, aspect, usage: Use::Depth { write: true }, intent: super::barrier::ImageIntent::DepthLoopOptimal }
+    }
+
+    /// This colour attachment use with its image held in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (`ImageIntent::ColorLoopOptimal`); any other use is
+    /// unchanged. Applied after [`ImageUse::shared`].
+    pub fn loop_optimal(mut self) -> Self {
+        if let super::barrier::ImageIntent::ColorAttachment { level, first, count, .. } | super::barrier::ImageIntent::ColorLoopOptimal { level, first, count } = self.intent {
+            self.intent = super::barrier::ImageIntent::ColorLoopOptimal { level, first, count };
+        }
+        self
+    }
+
     /// This use with its image held in GENERAL: a colour attachment of an image the draw also samples or stores to on other cells (levels or
     /// layers). Any other use is unchanged.
     pub fn shared(mut self) -> Self {

@@ -75,15 +75,23 @@ pub(crate) struct Capabilities {
     /// supported. If this feature is not enabled, the sampleShadingEnable member of the VkPipelineMultisampleStateCreateInfo structure must be
     /// set to VK_FALSE"; a module that declares SampleRateShading, as one reading SampleId does, needs it): a pixel stage that runs for every sample.
     pub sample_rate_shading: bool,
-    /// A draw may read and write one (level, layer) cell of a colour attachment (an attachment feedback loop): all three of
-    /// VK_EXT_attachment_feedback_loop_layout's `attachmentFeedbackLoopLayout` (the image usage bit, and a non-NONE aspect mask for
-    /// `vkCmdSetAttachmentFeedbackLoopEnableEXT`, VUID-vkCmdSetAttachmentFeedbackLoopEnableEXT-attachmentFeedbackLoopLayout-08864),
-    /// VK_EXT_attachment_feedback_loop_dynamic_state's `attachmentFeedbackLoopDynamicState` (the command itself, which a draw with shader
-    /// objects needs: VUID-vkCmdSetAttachmentFeedbackLoopEnableEXT-attachmentFeedbackLoopDynamicState-08862) and VK_KHR_unified_image_layouts'
-    /// `unifiedImageLayouts` (VkAttachmentFeedbackLoopInfoEXT's `feedbackLoopEnable` may be TRUE only with it,
-    /// VUID-VkAttachmentFeedbackLoopInfoEXT-unifiedImageLayouts-10782: the attachment stays in GENERAL, the layout a storage view also
-    /// names), enabled, with the command loaded. Any one missing: false, and a draw that reads what it renders keeps its named refusal.
+    /// A draw may read and write one (level, layer) cell of an attachment, colour or depth/stencil (an attachment feedback loop): both of
+    /// VK_EXT_attachment_feedback_loop_layout's `attachmentFeedbackLoopLayout` (the image usage bit, the `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL` layout and a
+    /// non-NONE aspect mask for `vkCmdSetAttachmentFeedbackLoopEnableEXT`, VUID-vkCmdSetAttachmentFeedbackLoopEnableEXT-attachmentFeedbackLoopLayout-08864) and
+    /// VK_EXT_attachment_feedback_loop_dynamic_state's `attachmentFeedbackLoopDynamicState` (the command itself, which a draw with shader objects
+    /// needs: VUID-vkCmdSetAttachmentFeedbackLoopEnableEXT-attachmentFeedbackLoopDynamicState-08862), enabled, with the command loaded. Either one
+    /// missing: false, and a draw that reads what it renders keeps its named refusal. How the loop is enabled for an attachment is
+    /// [`Capabilities::feedback_loop_optimal`].
     pub attachment_feedback_loop: bool,
+    /// The loop is enabled by the layout, not by `VkAttachmentFeedbackLoopInfoEXT` (only meaningful with `attachment_feedback_loop`): the device does not
+    /// report VK_KHR_unified_image_layouts' `unifiedImageLayouts`, and "VkAttachmentFeedbackLoopInfoEXT::feedbackLoopEnable ... must be VK_FALSE" without
+    /// it (VUID-VkAttachmentFeedbackLoopInfoEXT-unifiedImageLayouts-10782). Vulkan, Render Pass, "Non-Overlapping Access Between Resources": "Feedback loop
+    /// is enabled for an attachment if ... The corresponding attachment is in the VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT layout". The
+    /// attachment, and the sampled views of its image the draws of the instance read, are then in that layout (Resource Creation, image layouts:
+    /// "must only be used as either a color attachment or depth/stencil attachment and/or read-only access in a shader as a sampled image ... or input
+    /// attachment"), which no storage view names (a storage view of a loop image is refused there). With `unifiedImageLayouts` (false here) the image
+    /// stays in GENERAL and the info structure turns the loop on.
+    pub feedback_loop_optimal: bool,
 }
 
 impl Capabilities {
@@ -96,7 +104,7 @@ impl Capabilities {
     pub const OFF: Capabilities = Capabilities {
         geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
-        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false, attachment_feedback_loop: false,
+        depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false, attachment_feedback_loop: false, feedback_loop_optimal: false,
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
         standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
         sample_location_grids: [[0; 2]; 5], sample_location_range: [0.0; 2], sample_location_bits: 0, variable_sample_locations: false,
@@ -396,6 +404,12 @@ impl Enable {
         if object.shader_object == vk::FALSE {
             return None;
         }
+        // The attachment feedback loop (see `Capabilities::attachment_feedback_loop`): the layout and dynamic state extensions with their features;
+        // `unified_on` (VK_KHR_unified_image_layouts offered and `unifiedImageLayouts` reported) picks the GENERAL route, else the layout route.
+        let loop_offered = has(FEEDBACK_LOOP_LAYOUT) && has(FEEDBACK_LOOP_DYNAMIC_STATE)
+            && feedback_layout.attachment_feedback_loop_layout != vk::FALSE
+            && feedback_dynamic.attachment_feedback_loop_dynamic_state != vk::FALSE;
+        let unified_on = loop_offered && has(UNIFIED_IMAGE_LAYOUTS) && unified.unified_image_layouts != vk::FALSE;
         let has_locs = has(ext::sample_locations::NAME) && has_eds3 && eds3.extended_dynamic_state3_sample_locations_enable != vk::FALSE;
         let capabilities = Capabilities {
             color_sample_counts: limits.framebuffer_color_sample_counts,
@@ -435,10 +449,8 @@ impl Enable {
             large_points: core.large_points != vk::FALSE,
             point_size_range: limits.point_size_range,
             sample_rate_shading: core.sample_rate_shading != vk::FALSE,
-            attachment_feedback_loop: has(FEEDBACK_LOOP_LAYOUT) && has(FEEDBACK_LOOP_DYNAMIC_STATE) && has(UNIFIED_IMAGE_LAYOUTS)
-                && feedback_layout.attachment_feedback_loop_layout != vk::FALSE
-                && feedback_dynamic.attachment_feedback_loop_dynamic_state != vk::FALSE
-                && unified.unified_image_layouts != vk::FALSE,
+            attachment_feedback_loop: loop_offered,
+            feedback_loop_optimal: loop_offered && !unified_on,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -481,7 +493,7 @@ impl Enable {
                 .depth_bias_exact(capabilities.depth_bias_float),
             feedback_layout: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default().attachment_feedback_loop_layout(capabilities.attachment_feedback_loop),
             feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default().attachment_feedback_loop_dynamic_state(capabilities.attachment_feedback_loop),
-            unified: UnifiedImageLayoutsFeatures { unified_image_layouts: vk::Bool32::from(capabilities.attachment_feedback_loop), ..Default::default() },
+            unified: UnifiedImageLayoutsFeatures { unified_image_layouts: vk::Bool32::from(unified_on), ..Default::default() },
             capabilities,
             has_eds3,
             stencil_export: has(c"VK_EXT_shader_stencil_export"),
@@ -508,7 +520,7 @@ impl Enable {
             (self.capabilities.depth_bias_float, c"VK_EXT_depth_bias_control"),
             (self.capabilities.attachment_feedback_loop, FEEDBACK_LOOP_LAYOUT),
             (self.capabilities.attachment_feedback_loop, FEEDBACK_LOOP_DYNAMIC_STATE),
-            (self.capabilities.attachment_feedback_loop, UNIFIED_IMAGE_LAYOUTS),
+            (self.capabilities.attachment_feedback_loop && !self.capabilities.feedback_loop_optimal, UNIFIED_IMAGE_LAYOUTS),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -563,7 +575,10 @@ impl Enable {
         if self.capabilities.attachment_feedback_loop {
             info = info.push_next(&mut self.feedback_layout);
             info = info.push_next(&mut self.feedback_dynamic);
-            info = info.push_next(&mut self.unified);
+            // (The unified image layouts feature only where the loop uses it: the GENERAL route.)
+            if !self.capabilities.feedback_loop_optimal {
+                info = info.push_next(&mut self.unified);
+            }
         }
         info
     }
@@ -616,7 +631,10 @@ impl Enable {
                     Some(f) => {
                         let _ = FEEDBACK_LOOP_ENABLE.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), SetFeedbackLoopEnable>(f) });
                     }
-                    None => features.capabilities.attachment_feedback_loop = false,
+                    None => {
+                        features.capabilities.attachment_feedback_loop = false;
+                        features.capabilities.feedback_loop_optimal = false;
+                    }
                 }
             }
             let shaders = ext::shader_object::Device::new(instance, device);
@@ -797,9 +815,10 @@ mod tests {
         assert!(!Capabilities::OFF.sample_rate_shading);
     }
 
-    /// covcb2t2m3 (G372): `Capabilities::attachment_feedback_loop` is the three features together, each of them reported and its extension offered. Made-up reports: each
-    /// feature alone, each pair, all, none, and all three reported with one extension not offered. Only all three, offered and reported, turns it on, and then the
-    /// device chain holds the three structures and the three extension names; otherwise none of them.
+    /// covcb2t2m4 (G372): `Capabilities::attachment_feedback_loop` is the layout feature and the dynamic state feature together, each reported and its extension
+    /// offered; `feedback_loop_optimal` is the loop without `unifiedImageLayouts` (the layout route). Made-up reports: every combination of the three features,
+    /// and each of the three extensions not offered while all three are reported. The loop is on only with both of its features offered and reported; the unified
+    /// image layouts feature then picks the GENERAL route (the third structure and extension name in the device chain), its absence the layout route (neither).
     #[test]
     fn covcb2t2m3_feedback_caps_from_made_up_reports() {
         let limits = vk::PhysicalDeviceLimits::default();
@@ -811,23 +830,29 @@ mod tests {
             report.feedback_dynamic = vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default().attachment_feedback_loop_dynamic_state(reported & 2 != 0);
             report.unified = UnifiedImageLayoutsFeatures { unified_image_layouts: vk::Bool32::from(reported & 4 != 0), ..Default::default() };
             let mut enable = Enable::from_report(|_| true, &core, &limits, report).expect("shader objects offered");
-            assert_eq!(enable.capabilities.attachment_feedback_loop, reported == 7, "reported {reported:03b}");
+            let on = reported & 3 == 3;
+            let unified = on && reported & 4 != 0;
+            assert_eq!(enable.capabilities.attachment_feedback_loop, on, "reported {reported:03b}");
+            assert_eq!(enable.capabilities.feedback_loop_optimal, on && !unified, "reported {reported:03b}");
             let listed: Vec<_> = enable.names().filter(|n| names.contains(n)).collect();
-            assert_eq!(listed.len(), if reported == 7 { 3 } else { 0 }, "reported {reported:03b}");
+            assert_eq!(listed.len(), if unified { 3 } else if on { 2 } else { 0 }, "reported {reported:03b}");
+            assert_eq!(listed.contains(&names[2]), unified, "reported {reported:03b}");
             let info = enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core));
             let t = types(&info);
-            assert_eq!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT.as_raw()), reported == 7);
-            assert_eq!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT.as_raw()), reported == 7);
-            assert_eq!(t.contains(&1_000_527_000), reported == 7, "the unified image layouts structure");
+            assert_eq!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT.as_raw()), on);
+            assert_eq!(t.contains(&vk::StructureType::PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT.as_raw()), on);
+            assert_eq!(t.contains(&1_000_527_000), unified, "the unified image layouts structure");
         }
-        // An extension that is not offered keeps its feature off whatever the report says.
-        for missing in names {
+        // An extension that is not offered keeps its feature off whatever the report says: the loop's two, the loop; the unified one, the GENERAL route.
+        for (missing, loop_on) in [(names[0], false), (names[1], false), (names[2], true)] {
             let enable = Enable::from_report(|n| n != missing, &core, &limits, Report::all_on()).expect("shader objects offered");
-            assert!(!enable.capabilities.attachment_feedback_loop, "{missing:?}");
+            assert_eq!(enable.capabilities.attachment_feedback_loop, loop_on, "{missing:?}");
+            assert_eq!(enable.capabilities.feedback_loop_optimal, loop_on, "{missing:?}: the layout route");
         }
         let all = Enable::from_report(|_| true, &core, &limits, Report::all_on()).expect("shader objects offered");
         assert!(all.capabilities.attachment_feedback_loop);
-        assert!(!Capabilities::OFF.attachment_feedback_loop);
-        assert!(!Capabilities::default().attachment_feedback_loop);
+        assert!(!all.capabilities.feedback_loop_optimal, "unifiedImageLayouts reported: the GENERAL route");
+        assert!(!Capabilities::OFF.attachment_feedback_loop && !Capabilities::OFF.feedback_loop_optimal);
+        assert!(!Capabilities::default().attachment_feedback_loop && !Capabilities::default().feedback_loop_optimal);
     }
 }

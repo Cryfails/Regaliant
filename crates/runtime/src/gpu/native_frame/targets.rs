@@ -1968,6 +1968,13 @@ pub struct PassViews {
     /// The colour slots whose attachment has the feedback loop enabled (`VkAttachmentFeedbackLoopInfoEXT::feedbackLoopEnable`, `draw::Group::feedback`):
     /// a draw of the instance reads, as a texture, the cell of the image it renders into. Such a slot is in GENERAL too (`general`).
     pub feedback: [bool; 8],
+    /// The depth and stencil attachment has the feedback loop enabled (the draws of the instance read a plane of it on the cell they render into,
+    /// `draw::Group::depth_loop`): `VkAttachmentFeedbackLoopInfoEXT` on each of its attachment infos (the GENERAL route), or the layout alone
+    /// (`loop_optimal`).
+    pub depth_feedback: bool,
+    /// The loop is enabled by the layout (`Capabilities::feedback_loop_optimal`): a `feedback` colour slot is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+    /// (`ImageIntent::ColorLoopOptimal`), the depth form is `DepthForm::LoopOptimal`, and no info structure is chained (VUID-VkAttachmentFeedbackLoopInfoEXT-unifiedImageLayouts-10782).
+    pub loop_optimal: bool,
     /// The view each colour attachment is resolved into when the instance ends, and the resolve mode (VkRenderingAttachmentInfo::resolveImageView,
     /// `msaa::resolve_mode`: AVERAGE for the sourced noninteger form): empty for a draw, one entry for each attachment of a CB RESOLVE
     /// (`decode_resolve`).
@@ -2031,6 +2038,10 @@ pub enum DepthForm {
     /// A plane that the group writes is sampled on other cells (levels or layers) than the group's attachment: the image is held in GENERAL, the
     /// layout Vulkan allows both an attachment and a sampled view of disjoint subresources in (`ImageIntent::DepthGeneral`, `draw::Group::depth_general`).
     General,
+    /// The same on a device without `unifiedImageLayouts` where a plane the group writes is read on the cell it renders into (the feedback loop,
+    /// `Capabilities::feedback_loop_optimal`): the image is held in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, the layout whose use as the attachment enables the
+    /// loop (`ImageIntent::DepthLoopOptimal`, `draw::Group::depth_loop`).
+    LoopOptimal,
 }
 
 impl DepthForm {
@@ -2051,7 +2062,7 @@ impl DepthForm {
     /// Whether a draw writing the planes `(depth, stencil)` may join a group in this form: a plane the layout holds read-only is not written.
     pub fn admits(self, writes: (bool, bool)) -> bool {
         match self {
-            DepthForm::Attachment | DepthForm::General => true,
+            DepthForm::Attachment | DepthForm::General | DepthForm::LoopOptimal => true,
             DepthForm::ReadOnly => !(writes.0 || writes.1),
             DepthForm::StencilWritable => !writes.0,
             DepthForm::DepthWritable => !writes.1,
@@ -2063,6 +2074,7 @@ impl DepthForm {
         match self {
             DepthForm::Attachment => None,
             DepthForm::General => Some(vk::ImageLayout::GENERAL),
+            DepthForm::LoopOptimal => Some(vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT),
             DepthForm::ReadOnly => Some(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
             DepthForm::StencilWritable => Some(vk::ImageLayout::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL),
             DepthForm::DepthWritable => Some(vk::ImageLayout::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL),

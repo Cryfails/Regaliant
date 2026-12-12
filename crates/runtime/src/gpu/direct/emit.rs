@@ -1175,4 +1175,25 @@ mod feedback_tests {
         assert_eq!(color.validate(Capabilities::OFF, shaders), Err("state_feature_disabled"));
         assert_eq!(color.validate(on, shaders), Ok(()));
     }
+    /// covcb2t2m4: the mask carries the planes of a depth attachment as well (DEPTH, STENCIL, both, with COLOR): each value is recorded on a change by the same command, on
+    /// a device with the loop whichever way it enables it (`feedback_loop_optimal` is the layout route, the command is the same), and refused where the device has none.
+    #[test]
+    fn covcb2t2m4_the_mask_holds_depth_and_stencil_planes_on_either_route() {
+        use vk::ImageAspectFlags as A;
+        let shaders = GraphicsShaders { vertex: <vk::ShaderEXT as ash::vk::Handle>::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() };
+        for optimal in [false, true] {
+            let on = Capabilities { attachment_feedback_loop: true, feedback_loop_optimal: optimal, ..Capabilities::OFF };
+            let none = state(A::empty());
+            let mut prior = none.clone();
+            for m in [A::DEPTH, A::STENCIL, A::DEPTH | A::STENCIL, A::COLOR | A::DEPTH | A::STENCIL, A::COLOR, A::empty()] {
+                let next = state(m);
+                assert_eq!(masks(&next, Some(&prior), on), [m], "{m:?} (optimal {optimal})");
+                assert!(masks(&next, Some(&next), on).is_empty());
+                assert_eq!(next.validate(on, shaders), Ok(()));
+                assert_eq!(next.validate(Capabilities::OFF, shaders), if m.is_empty() { Ok(()) } else { Err("state_feature_disabled") }, "{m:?}");
+                prior = next;
+            }
+        }
+    }
+
 }

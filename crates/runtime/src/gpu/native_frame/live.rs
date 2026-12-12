@@ -29,7 +29,7 @@ use super::live_draw::{self, RenderLeaf};
 use super::live_ring::LiveRings;
 use super::lr::count;
 use super::issue::arena::{DevRun, DeviceRuns};
-use super::issue::barrier::{ClearEvidence, Hazards, Held as DepthPattern, ImageIntent, ImgStep, Initialize, Steps as ImageSteps, Subresources, Unbounded, layout_of, note_layout, record_step, record_steps};
+use super::issue::barrier::{ClearEvidence, Hazards, Held as DepthPattern, ImageIntent, ImgStep, Initialize, Steps as ImageSteps, Subresources, Unbounded, note_layout, record_step, record_steps};
 use super::issue::seam::{Arena, BufRef, CompareFacts, Ctx, DispatchConsumer, DumpFacts, FrameStart, Hole, HoleSink, ImageStore, ImageUse, ImageUses, Io, LiveBook, Recorder, ShaderStore, Span, Surface, Unrun, UnrunBook, Use, hole};
 use super::lockstat::{self, Counts, Flight, InCall};
 use super::reader::{CommandCtx, CommandHook, Reader};
@@ -1047,7 +1047,7 @@ impl SpineRecorder {
                 match self.claim_image(image, aspect, usage, intent) {
                     Ok(step) => {
                         // (Declared again in the new batch, from home: the key table is told the layout the use needs.)
-                        note_layout(image, layout_of(usage, aspect));
+                        note_layout(image, intent.layout(usage, aspect));
                         step.append(&mut steps, image, aspect);
                     }
                     Err(Refuse::Buried) => return self.refuse_buried(),
@@ -1126,7 +1126,7 @@ impl SpineRecorder {
                 Ok(step) => {
                     // The image is in the layout the use needs (a use with no step is in it already): the key table is told, whether or
                     // not a barrier was needed (the first use of an image at its home layout needs none).
-                    note_layout(image, layout_of(u, aspect));
+                    note_layout(image, intent.layout(u, aspect));
                     if let Some(steps) = batch.as_deref_mut() {
                         step.append(steps, image, aspect);
                         return true;

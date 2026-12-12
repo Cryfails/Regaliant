@@ -283,7 +283,13 @@ impl TrackedImage {
 
     pub fn use_as(&mut self, u: Use, aspect: vk::ImageAspectFlags, intent: ImageIntent) -> Option<ImgStep> {
         let (mut step, after) = intent.step(Some(self.state), u, aspect);
-        if let ImageIntent::ColorAttachment { level, first, count, general } = intent {
+        // (A colour attachment held in the feedback loop layout is a shared one too: the same ordering rule below.)
+        let attached = match intent {
+            ImageIntent::ColorAttachment { level, first, count, general } => Some((level, first, count, general)),
+            ImageIntent::ColorLoopOptimal { level, first, count } => Some((level, first, count, true)),
+            _ => None,
+        };
+        if let Some((level, first, count, general)) = attached {
             let key = level << 14;
             let layers = (key | first, key | (first + count));
             // A step that changes the layout orders every subresource of the image (its range is the whole image), and a pass whose image is
@@ -348,21 +354,36 @@ pub enum ImageIntent {
     /// access, and a subresource other than the attachment's is no overlap, Render Pass, "Non-Overlapping Access Between Resources"). The step
     /// before it is never dropped for being the same layout: the pass before wrote a level this one may read (`DepthForm::General`).
     DepthGeneral,
+    /// A colour attachment of an image the draws of the instance read on the cell they render into, on a device without `unifiedImageLayouts`
+    /// (`Capabilities::feedback_loop_optimal`): the image is held in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, the layout whose use as the attachment enables the
+    /// feedback loop (Vulkan, Render Pass, "Non-Overlapping Access Between Resources"). The ordering is that of `ColorAttachment { general: true }`.
+    ColorLoopOptimal { level: u32, first: u32, count: u32 },
+    /// The depth and stencil attachment of an instance whose draws read a plane on the cell they render into, on such a device: the image is held in
+    /// ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT. Ordered as `DepthGeneral` is.
+    DepthLoopOptimal,
 }
 
 impl ImageIntent {
+    /// The layout the use `u` of an image with these aspects is made in under this intent: `layout_of(u, aspect)`, or the layout the image is held in for
+    /// the instance (GENERAL, or ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT).
+    pub fn layout(self, u: Use, aspect: vk::ImageAspectFlags) -> vk::ImageLayout {
+        match self {
+            Self::ColorAttachment { general: true, .. } | Self::DepthGeneral => vk::ImageLayout::GENERAL,
+            Self::ColorLoopOptimal { .. } | Self::DepthLoopOptimal => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+            _ => layout_of(u, aspect),
+        }
+    }
+
     pub fn step(self, state: Option<ImgState>, u: Use, aspect: vk::ImageAspectFlags) -> (Option<ImgStep>, ImgState) {
-        if let Self::DepthGeneral = self {
+        if let Self::DepthGeneral | Self::DepthLoopOptimal = self {
+            let held = if let Self::DepthGeneral = self { vk::ImageLayout::GENERAL } else { vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT };
             let st = state.unwrap_or(ImgState { layout: vk::ImageLayout::UNDEFINED, last: None });
-            let after = ImgState { layout: vk::ImageLayout::GENERAL, last: Some(u) };
-            let step = (st.layout != vk::ImageLayout::GENERAL || st.last.is_some())
-                .then_some(ImgStep { old: st.layout, new: vk::ImageLayout::GENERAL, after_write: st.last.is_some_and(writes), locations: None, range: Subresources::WHOLE });
+            let after = ImgState { layout: held, last: Some(u) };
+            let step = (st.layout != held || st.last.is_some())
+                .then_some(ImgStep { old: st.layout, new: held, after_write: st.last.is_some_and(writes), locations: None, range: Subresources::WHOLE });
             return (step, after);
         }
-        let layout = match self {
-            Self::ColorAttachment { general: true, .. } => vk::ImageLayout::GENERAL,
-            _ => layout_of(u, aspect),
-        };
+        let layout = self.layout(u, aspect);
         let (step, after) = image_step_in(state, u, layout);
         // A new render instance clearing an attachment must be ordered after earlier writes
         // even when the attachment stays in the same layout.
@@ -376,7 +397,7 @@ impl ImageIntent {
     pub fn initialization(self) -> Option<Initialize> {
         match self {
             Self::Initialize(init) => Some(init),
-            Self::Preserve | Self::AttachmentClear | Self::ColorAttachment { .. } | Self::DepthGeneral => None,
+            Self::Preserve | Self::AttachmentClear | Self::ColorAttachment { .. } | Self::DepthGeneral | Self::ColorLoopOptimal { .. } | Self::DepthLoopOptimal => None,
         }
     }
 }
@@ -2222,6 +2243,52 @@ mod tests {
         // A non-colour intent never takes the shared layout.
         let (step, after) = ImageIntent::Preserve.step(None, Use::Read, C);
         assert_eq!((step.unwrap().new, after.layout), (L::SHADER_READ_ONLY_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL));
+    }
+
+    /// covcb2t2m4: the attachments of the feedback loop on a device without `unifiedImageLayouts` are held in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (Vulkan, Render Pass: "The
+    /// corresponding attachment is in the ... layout" enables the loop). The colour pass is ordered as a shared one is (never dropped), the depth pass as the
+    /// GENERAL depth pass is; `layout` names the held layout of every intent, which the key table is told; any other intent is unchanged.
+    #[test]
+    fn covcb2t2m4_loop_optimal_intents_hold_the_loop_layout() {
+        use ash::vk::Handle;
+        use vk::ImageLayout as L;
+        const C: vk::ImageAspectFlags = vk::ImageAspectFlags::COLOR;
+        const D: vk::ImageAspectFlags = vk::ImageAspectFlags::DEPTH;
+        const LOOP: L = L::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        let lp = |level| ImageIntent::ColorLoopOptimal { level, first: 0, count: 1 };
+        let mut image = TrackedImage::new(ImgState { layout: L::UNDEFINED, last: None });
+        let first = image.use_as(Use::Color, C, lp(1)).unwrap();
+        assert_eq!((first.old, first.new), (L::UNDEFINED, LOOP));
+        // The same pass again: the cells restart and the step is kept (the pass before wrote the cell the next reads), the layout the same.
+        let second = image.use_as(Use::Color, C, lp(1)).expect("never dropped");
+        assert_eq!((second.old, second.new, second.after_write), (LOOP, LOOP, true));
+        // A plain colour pass after it changes the layout back after the write; a read of the image goes to the read layout.
+        let back = image.use_as(Use::Color, C, ImageIntent::ColorAttachment { level: 2, first: 0, count: 1, general: false }).unwrap();
+        assert_eq!((back.old, back.new, back.after_write), (LOOP, L::COLOR_ATTACHMENT_OPTIMAL, true));
+        // Depth: the first use changes the layout, the same layout again keeps its step, the plain depth intent changes it back and waits.
+        let write = Use::Depth { write: true };
+        let (first, st) = ImageIntent::DepthLoopOptimal.step(None, write, D);
+        assert_eq!(first, Some(ImgStep { old: L::UNDEFINED, new: LOOP, after_write: false, locations: None, range: Subresources::WHOLE }));
+        assert_eq!(st, ImgState { layout: LOOP, last: Some(write) });
+        let (second, st) = ImageIntent::DepthLoopOptimal.step(Some(st), write, D);
+        assert_eq!(second, Some(ImgStep { old: LOOP, new: LOOP, after_write: true, locations: None, range: Subresources::WHOLE }));
+        let (back, _) = ImageIntent::Preserve.step(Some(st), write, D);
+        assert_eq!(back.map(|x| (x.old, x.new, x.after_write)), Some((LOOP, L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true)));
+        // `layout` of every intent: the held layouts, else `layout_of`.
+        assert_eq!(lp(0).layout(Use::Color, C), LOOP);
+        assert_eq!(ImageIntent::DepthLoopOptimal.layout(write, D), LOOP);
+        assert_eq!(ImageIntent::DepthGeneral.layout(write, D), L::GENERAL);
+        assert_eq!(ImageIntent::ColorAttachment { level: 0, first: 0, count: 1, general: true }.layout(Use::Color, C), L::GENERAL);
+        assert_eq!(ImageIntent::ColorAttachment { level: 0, first: 0, count: 1, general: false }.layout(Use::Color, C), L::COLOR_ATTACHMENT_OPTIMAL);
+        assert_eq!(ImageIntent::Preserve.layout(Use::Read, C), L::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(ImageIntent::AttachmentClear.layout(write, D), L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        // The recorder's use of a colour attachment, made loop-optimal by `ImageUse::loop_optimal` after `shared`, and nothing else.
+        let img = vk::Image::from_raw(7);
+        let u = super::super::seam::ImageUse::color_level(img, 1, (0, 1));
+        assert!(matches!(u.shared().loop_optimal().intent, ImageIntent::ColorLoopOptimal { level: 1, first: 0, count: 1 }));
+        assert!(matches!(u.loop_optimal().intent, ImageIntent::ColorLoopOptimal { .. }), "a plain colour use takes it too");
+        assert!(matches!(super::super::seam::ImageUse::new(img, C, Use::Read).loop_optimal().intent, ImageIntent::Preserve), "any other use is unchanged");
+        assert!(matches!(super::super::seam::ImageUse::depth_loop_optimal(img, D).intent, ImageIntent::DepthLoopOptimal));
     }
 
     /// covcb2t2m R6/R7: the attachments of two levels of one chain are disjoint subresources (no step between them); a second pass over the

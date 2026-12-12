@@ -261,6 +261,13 @@ pub enum Purpose {
     SampledReadOnlySrgb = 12,
     SampledArraySrgb = 13,
     SampledReadOnlyArraySrgb = 14,
+    /// A sampled view in `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT`: the layout a view of the image of an attachment with the feedback loop enabled is read in on a
+    /// device without `unifiedImageLayouts` (`Capabilities::feedback_loop_optimal`); a purpose of its own, as every layout has one, with its array and
+    /// sRGB forms ([`Purpose::array_of`], [`Purpose::srgb_of`]).
+    SampledLoop = 15,
+    SampledLoopArray = 16,
+    SampledLoopSrgb = 17,
+    SampledLoopArraySrgb = 18,
 }
 
 impl Purpose {
@@ -272,6 +279,7 @@ impl Purpose {
             Purpose::Storage => Purpose::StorageArray,
             Purpose::DepthRead => Purpose::DepthReadArray,
             Purpose::SampledReadOnly => Purpose::SampledReadOnlyArray,
+            Purpose::SampledLoop => Purpose::SampledLoopArray,
             other => other,
         }
     }
@@ -286,6 +294,8 @@ impl Purpose {
             Purpose::SampledReadOnly => Purpose::SampledReadOnlySrgb,
             Purpose::SampledArray => Purpose::SampledArraySrgb,
             Purpose::SampledReadOnlyArray => Purpose::SampledReadOnlyArraySrgb,
+            Purpose::SampledLoop => Purpose::SampledLoopSrgb,
+            Purpose::SampledLoopArray => Purpose::SampledLoopArraySrgb,
             other => other,
         }
     }

@@ -25,12 +25,15 @@ pub(in crate::gpu::native_frame) struct Read {
 
 /// The colour attachment uses of an image the draw also samples or stores to on other cells (`Group::shared`) hold the image in GENERAL
 /// (`ImageUse::shared`): the one use of that image in the batch, so its sampled view in GENERAL and its attachment agree.
-pub(super) fn share(uses: &mut [ImageUse], shared: &[ash::vk::Image]) {
+///
+/// `looped` are the images among them whose draws read the cell the attachment renders into on a device without `unifiedImageLayouts`
+/// (`Capabilities::feedback_loop_optimal`): their one use holds the image in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT instead (`ImageUse::loop_optimal`).
+pub(super) fn share(uses: &mut [ImageUse], shared: &[ash::vk::Image], looped: &[ash::vk::Image]) {
     if shared.is_empty() {
         return;
     }
     for u in uses.iter_mut().filter(|u| u.usage == super::Use::Color && shared.contains(&u.image)) {
-        *u = u.shared();
+        *u = if looped.contains(&u.image) { u.shared().loop_optimal() } else { u.shared() };
     }
 }
 

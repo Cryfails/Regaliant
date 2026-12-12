@@ -1536,31 +1536,11 @@ impl DrawDevice for VkDraw {
     }
 
     fn begin_rendering(&mut self, cb: vk::CommandBuffer, views: &PassViews) {
-        // The layouts are the recorder's own for these uses (`rendering_layouts`): one source for the barriers and this info.
-        let (color_layout, depth_layout) = rendering_layouts(views.depth_form);
-        // A slot whose image the draws of the instance also read on the cell they render into has the feedback loop enabled
-        // (VkAttachmentFeedbackLoopInfoEXT, chained to its attachment info; the layout stays GENERAL, which a storage view names too). The
+        // A slot whose image the draws of the instance also read on the cell they render into has the feedback loop enabled (`pass_attachments`). The
         // structure is one constant: the chains point at it.
         let feedback = targets::AttachmentFeedbackLoopInfo::ENABLED;
-        let colors: Vec<vk::RenderingAttachmentInfo> = views
-            .colors
-            .iter()
-            .enumerate()
-            .map(|(i, slot)| match *slot {
-                Some((view, load)) => {
-                    // A slot whose image is also sampled on other cells is held in GENERAL (the recorder's layout for that use).
-                    let layout = if views.general.get(i).copied().unwrap_or(false) { vk::ImageLayout::GENERAL } else { color_layout };
-                    let mut info = load.attachment(view, layout, views.resolves.get(i).copied().flatten());
-                    if views.feedback.get(i).copied().unwrap_or(false) {
-                        info.p_next = (&feedback as *const targets::AttachmentFeedbackLoopInfo).cast();
-                    }
-                    info
-                }
-                None => targets::attachment(None, color_layout),
-            })
-            .collect();
+        let (colors, depth) = pass_attachments(views, &feedback);
         let (x0, y0, x1, y1) = views.area;
-        let depth = views.depth.map(|(v, d, s)| (targets::depth_attachments(v, depth_layout, views.depth_load), d, s));
         let mut ri = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 }, extent: vk::Extent2D { width: x1 - x0, height: y1 - y0 } })
             // One layer, or the slice count every attachment view has when the vertex stage writes `Layer` (`Targets::layered`: Vulkan's layer
@@ -3264,9 +3244,15 @@ fn table_entry_contents<const OBSERVE: bool>(
 /// GENERAL (`Purpose::Sampled`, the key a dispatch's sampled view of an image it also writes has), as Vulkan lets every kind of access name it
 /// (Image Layouts: GENERAL "supports all types of device access"); a read of the same cells is refused before (`texture_is_target`,
 /// `storage_image_aliased`).
-fn sampled_layout(depth: bool, shared: bool) -> (vk::ImageLayout, super::bindless::Purpose) {
+///
+/// `held` is the layout the instance holds a shared image in (`Group::held_layout`): GENERAL, or on a device without `unifiedImageLayouts` an image whose
+/// attachment has the feedback loop enabled, ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ("read-only access in a shader as a sampled image", Vulkan, Image
+/// Layouts), whose key purpose is `Purpose::SampledLoop`.
+fn sampled_layout(depth: bool, held: Option<vk::ImageLayout>) -> (vk::ImageLayout, super::bindless::Purpose) {
     use super::bindless::Purpose;
-    if shared {
+    if held == Some(vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+        (vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, Purpose::SampledLoop)
+    } else if held.is_some() {
         (vk::ImageLayout::GENERAL, Purpose::Sampled)
     } else if depth {
         (vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, Purpose::DepthRead)
@@ -3729,6 +3715,8 @@ fn bind_texture(
         Err(refusal::TEXTURE_IS_TARGET)
     } else if g.depth.iter().any(|a| a.image == s.image) && depth_general_route(g, facts, &s, &t, reach) {
         Ok(None)
+    } else if g.depth.iter().any(|a| a.image == s.image) && depth_loop_route(cx, g, facts, &s, t, reach, loop_on)? {
+        Ok(None)
     } else if g.depth.iter().any(|a| a.image == s.image) {
         sample_own_depth(g, facts, t, s.aspect).and_then(|copy| {
             if !copy {
@@ -3773,7 +3761,14 @@ fn bind_texture(
 /// have it keeps the named refusal `texture_is_target`. What the draw reads of the cells its own earlier fragments wrote is a race, as on the console
 /// (G391 best evidence: the read sees memory from before the draw unless an earlier draw wrote it; RDNA2 ISA 11.2.1: exports go to the colour block's
 /// own path, Table 38: "For stores the L0 cache is always Miss-Evict" and a read can hit older data). Cost: one map lookup per such texture.
+///
+/// On a device that enables the loop by the layout (`Group::loop_optimal`) the image is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, which Vulkan allows only
+/// "as either a color attachment or depth/stencil attachment and/or read-only access in a shader as a sampled image, combined image/sampler, or input
+/// attachment" (Image Layouts): no storage view of the image shares the instance, so a texture of an image the draw also stores to keeps the named refusal.
 fn feedback_route(cx: &mut Ctx<'_>, g: &mut Group, s: &Surface, t: [u32; 8]) -> Result<bool, &'static str> {
+    if g.loop_optimal && g.storage.iter().any(|(_, w)| w.image == s.image) {
+        return Ok(false);
+    }
     match cx.images.want_feedback(s.base) {
         super::issue::seam::FeedbackAsk::Ready => {
             if !g.feedback.contains(&s.image) {
@@ -3879,6 +3874,54 @@ fn sampled_plane_written(aspect: vk::ImageAspectFlags, facts: &DsFacts) -> bool 
     } else {
         z || s
     }
+}
+
+/// Whether a read of the depth target's own plane on the attachment's cell can be the feedback loop, by what the draw and the view say (the device and the
+/// image are asked after): the view is one plane (a view of both aspects cannot be a descriptor, VUID-VkDescriptorImageInfo-imageView-01976, and keeps
+/// `own_plane`'s refusal), the image has one sample (a multisampled depth image keeps the copy route: its layout change carries sample locations), no clear of
+/// the attachment is pending, and the draw writes the plane (a plane it does not write is read read-only, `sample_own_depth`).
+fn depth_loop_shape(aspect: vk::ImageAspectFlags, samples: u32, clear_pending: bool, plane_written: bool) -> bool {
+    (aspect == vk::ImageAspectFlags::DEPTH || aspect == vk::ImageAspectFlags::STENCIL) && samples == 1 && !clear_pending && plane_written
+}
+
+/// A texture of the draw's own depth target on the cell (level, layer) the attachment renders into, while the plane it reads is written by the draw: the depth
+/// attachment feedback loop, in place of the pre-draw copy of the plane (`sample_own_depth`) where the device offers the loop
+/// (`Capabilities::attachment_feedback_loop`) and the image has, or is made again with, the loop's usage bit (`ImageStore::want_feedback`, asked of the
+/// depth image: `FEEDBACK_REMAKE` the first time).
+/// Source: Vulkan, Render Pass, "Non-Overlapping Access Between Resources": the overlap of a feedback loop attachment "is defined to occur at a per-pixel
+/// granularity"; for "a depth-stencil attachment" the bound pipeline, or with shader objects the dynamic state, must enable it:
+/// `vkCmdSetAttachmentFeedbackLoopEnableEXT` with an `aspectMask` that "includes all aspects which require feedback loop" (here the plane read: DEPTH or
+/// STENCIL, `Group::feedback_aspects`); the loop is on for the attachment by `VkAttachmentFeedbackLoopInfoEXT` in GENERAL (`unifiedImageLayouts`,
+/// VUID-VkAttachmentFeedbackLoopInfoEXT-unifiedImageLayouts-10782) or by the layout ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (`DepthForm::LoopOptimal`), and the
+/// view needs the image's usage bit with DEPTH_STENCIL_ATTACHMENT and SAMPLED (VUID-VkRenderingAttachmentInfo-imageView-10780). What a fragment reads of
+/// the cell is a race with the earlier fragments' depth writes, as on the console (G391 best evidence: RDNA2 ISA 11.2.1, the depth block's own path; the
+/// read sees what was stored before). The view reads one plane (a descriptor of a view with both depth and stencil aspects is invalid,
+/// VUID-VkDescriptorImageInfo-imageView-01976, the number the brief names; the descriptor chapter is not among the local copies of the specification): a T# that
+/// is neither plane keeps `texture_is_target:depth_written` (`own_plane`). Taken only for one sample (the layout change of a multisampled image carries
+/// sample locations: the copy route stays there), no clear of the attachment pending (`AttachmentClear` orders it), and no read-only reader of the plane
+/// in the group (one image, one layout). A draw that reads such a T# begins an instance of its own (`Group::feedback_t`). Cost: two view lookups and one
+/// store lookup per texture of the depth image; per such draw one instance break, and `vkCmdSetAttachmentFeedbackLoopEnableEXT` where the mask changes;
+/// the whole-plane copy is not made.
+fn depth_loop_route(cx: &mut Ctx<'_>, g: &mut Group, facts: &DsFacts, s: &Surface, t: [u32; 8], reach: LevelReach, loop_on: bool) -> Result<bool, &'static str> {
+    let Some(d) = g.depth else { return Ok(false) };
+    let wanted = g.depth_general || g.depth_read.is_empty();
+    if !loop_on || !wanted || !depth_loop_shape(s.aspect, g.targets.raster.samples, g.depth_clear.is_some(), sampled_plane_written(s.aspect, facts))
+        || !sampled_meets_written(s, &t, reach, &d)
+    {
+        return Ok(false);
+    }
+    match cx.images.want_feedback(d.base) {
+        super::issue::seam::FeedbackAsk::Ready => {}
+        super::issue::seam::FeedbackAsk::Remake => return Err(refusal::FEEDBACK_REMAKE),
+        super::issue::seam::FeedbackAsk::Unavailable => return Ok(false),
+    }
+    g.depth_loop |= s.aspect;
+    g.depth_general = true;
+    g.feedback_t.push(t);
+    if !g.shared.contains(&s.image) {
+        g.shared.push(s.image);
+    }
+    Ok(true)
 }
 
 /// A texture of the draw's own depth target on other levels or layers than the attachment renders into, while a plane the draw writes is sampled: the
@@ -3997,6 +4040,12 @@ struct Group {
     /// A plane the instance's first draw writes is sampled on other levels or layers than it renders into (`depth_general_route`): the depth image is
     /// held in GENERAL for the instance (`DepthForm::General`), replacing the pre-draw plane copy for that read.
     depth_general: bool,
+    /// The device enables the loop by the layout alone (`Capabilities::feedback_loop_optimal`): an image of `feedback`, and the depth image when `depth_loop`
+    /// is not empty, is held in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT for the instance, every sampled view of it in that layout (`Group::held_layout`).
+    loop_optimal: bool,
+    /// The planes of the depth image the draws of the instance read on the cell the attachment renders into while the draw writes them (the depth feedback
+    /// loop, `depth_loop_route`): empty, DEPTH, STENCIL or both. The depth attachment has the loop enabled (`PassViews::depth_feedback`).
+    depth_loop: vk::ImageAspectFlags,
     /// The T#s of the textures that are such a read: a later draw that reads one begins an instance of its own, so the barrier before it orders
     /// every earlier draw's write to the cell (Vulkan leaves the overlap of draws of one instance a race, Render Pass, feedback loops).
     feedback_t: Vec<[u32; 8]>,
@@ -4013,6 +4062,32 @@ struct Group {
     /// The image uses (textures, storage views, targets) the group's resolve asked the image store to serve: a draw that would join the
     /// group asks the store whether a write since left one of them owed (`ImageStore::refill_owed`).
     refill: Vec<RefillUse>,
+}
+
+impl Group {
+    /// The layout this instance holds `image` in when a texture or storage view of it is read beside an attachment (`Group::shared`): None when the image is
+    /// not shared; GENERAL, or ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT for an image whose attachment has the loop enabled on a device that enables it by the
+    /// layout (`Group::loop_optimal`). One layout per image: the barrier, the attachment info and every descriptor of the instance name this one.
+    fn held_layout(&self, image: vk::Image) -> Option<vk::ImageLayout> {
+        if !self.shared.contains(&image) {
+            return None;
+        }
+        let looped = self.feedback.contains(&image) || (!self.depth_loop.is_empty() && self.depth.is_some_and(|d| d.image == image));
+        Some(if self.loop_optimal && looped { vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT } else { vk::ImageLayout::GENERAL })
+    }
+
+    /// The images of `feedback` that are held in the feedback loop layout (empty on the GENERAL route).
+    fn looped_images(&self) -> &[vk::Image] {
+        if self.loop_optimal { &self.feedback } else { &[] }
+    }
+
+    /// `vkCmdSetAttachmentFeedbackLoopEnableEXT`'s mask for the draws of this instance: COLOR when a colour attachment is fed back, and the planes of the
+    /// depth attachment that are (Vulkan: "only attachments with the aspects specified in aspectMask can be accessed as non-attachments by subsequent drawing
+    /// commands"; the mask must include every aspect that needs the loop).
+    fn feedback_aspects(&self) -> vk::ImageAspectFlags {
+        let color = if self.feedback.is_empty() { vk::ImageAspectFlags::empty() } else { vk::ImageAspectFlags::COLOR };
+        color | self.depth_loop
+    }
 }
 
 /// The draw consumer.
@@ -7421,6 +7496,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             colors: plan.colors,
             general: [false; 8],
             feedback: [false; 8],
+            depth_feedback: false,
+            loop_optimal: false,
             resolves: vec![Some((dst.view, pair.mode))],
             depth: None,
             depth_load: DepthLoad::default(),
@@ -8625,7 +8702,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         // `layout_of`), as the draw's own read-only depth target is: the descriptor names that layout.
                         let depth_image = s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
                         let depth = group.depth_read.contains(&t) || depth_image;
-                        let (layout, purpose) = sampled_layout(depth, group.shared.contains(&s.image));
+                        let (layout, purpose) = sampled_layout(depth, group.held_layout(s.image));
                         // The array form of a T# the draw also reads as a plain image: a key of its own.
                         let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t, false)) { purpose.array_of() } else { purpose };
                         // The sRGB view of a force-degamma use is a view of its own, so a key of its own (`Purpose::srgb_of`).
@@ -8705,7 +8782,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                                 failed.push((k as u32, name.to_string(), t.base));
                             } else if let Some((_, s)) = group.textures.iter().find(|(k, _)| *k == (t.raw, array)) {
                                 let depth = group.depth_read.contains(&t.raw) || s.image_aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
-                                let (layout, purpose) = sampled_layout(depth, group.shared.contains(&s.image));
+                                let (layout, purpose) = sampled_layout(depth, group.held_layout(s.image));
                                 let purpose = if array && group.textures.iter().any(|(k, _)| *k == (t.raw, false)) { purpose.array_of() } else { purpose };
                                 let purpose = if uses.srgb_view() { purpose.srgb_of() } else { purpose };
                                 known.push(super::bindless::TableEntry { index: k as u32, words: t.raw, view: s.view, layout, purpose, base: t.base });
@@ -9029,7 +9106,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 // now have a STORE to order before the resumed instance's LOAD.
                 let group = self.group.as_ref().expect("a paused group");
                 let mut attachments: Vec<_> = color_pass::attachment_uses(&group.colors, &group.targets).collect();
-                color_pass::share(&mut attachments, &group.shared);
+                color_pass::share(&mut attachments, &group.shared, group.looped_images());
                 if !attachments.is_empty() {
                     cx.io.rec.image_uses(&attachments);
                     let current = cx.io.rec.cmd();
@@ -9106,11 +9183,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // subsequent drawing commands), else empty. Set on a device that offers the loop, by the state diff: the first draw of a command buffer, then
         // only a change.
         let mut state = state;
+        let mask = self.group.as_ref().map_or(vk::ImageAspectFlags::empty(), Group::feedback_aspects);
         let back = back.map(|mut b| {
-            b.feedback = if self.group.as_ref().is_some_and(|g| !g.feedback.is_empty()) { vk::ImageAspectFlags::COLOR } else { vk::ImageAspectFlags::empty() };
+            b.feedback = mask;
             b
         });
-        state.feedback = if self.group.as_ref().is_some_and(|g| !g.feedback.is_empty()) { vk::ImageAspectFlags::COLOR } else { vk::ImageAspectFlags::empty() };
+        state.feedback = mask;
         let old = self.last.as_ref().filter(|(lcb, _)| *lcb == cb).map(|(_, s)| s);
         let had_state = old.is_some();
         self.dev.set_state(cb, old, &state);
@@ -9505,7 +9583,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             (None, None)
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), shared: Vec::new(), feedback: Vec::new(), feedback_t: Vec::new(), depth_general: false, depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
+        let mut g = Group { cb, rec: rec0, rendering: false, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), shared: Vec::new(), feedback: Vec::new(), loop_optimal: loop_on && self.dev.caps().feedback_loop_optimal, depth_loop: vk::ImageAspectFlags::empty(), feedback_t: Vec::new(), depth_general: false, depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new() };
         // The images a stage stores to first: they are made for writing, and may be no target and no sampled texture.
         for (stage, io, items) in [("vertex", Some(&pair.vertex), v_items), ("pixel", pair.pixel.as_ref(), p_items)] {
             let Some(io) = io else { continue };
@@ -9534,7 +9612,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                         if storage_meets_attachment(&s, a) { meets = true } else { beside = true }
                     }
                     if meets {
-                        if !loop_on {
+                        // The layout route holds the image in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, which no storage view names (`feedback_route`).
+                        if !loop_on || g.loop_optimal {
                             return Err(refusal::STORAGE_IMAGE_ALIASED);
                         }
                         if !feedback_route(cx, &mut g, &s, t)? {
@@ -9650,6 +9729,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                                 // A plane of the draw's own depth target: sampled while read-only, as a plain binding of it is, or from a copy
                                 // taken before the draw when the draw writes it and the proof holds (`own_plane`).
                                 if g.depth.iter().any(|a| a.image == s.image) && depth_general_route(&mut g, facts, &s, &t, uses.reach) {
+                                    return Ok(s);
+                                }
+                                if g.depth.iter().any(|a| a.image == s.image) && depth_loop_route(cx, &mut g, facts, &s, t, uses.reach, loop_on)? {
                                     return Ok(s);
                                 }
                                 if g.depth.iter().any(|a| a.image == s.image) && sample_own_depth(&mut g, facts, t, s.aspect)? {
@@ -9802,9 +9884,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             } else {
                 image_uses.extend(color_pass::attachment_uses(&g.colors, tgt));
             }
-            color_pass::share(&mut image_uses, &g.shared);
+            color_pass::share(&mut image_uses, &g.shared, g.looped_images());
             cx.io.rec.image_uses(&image_uses);
-            g.form = if g.depth_general { DepthForm::General } else { DepthForm::of(g.depth_sampled, ds_writes(facts)) };
+            g.form = if !g.depth_loop.is_empty() && g.loop_optimal {
+                DepthForm::LoopOptimal
+            } else if g.depth_general {
+                DepthForm::General
+            } else {
+                DepthForm::of(g.depth_sampled, ds_writes(facts))
+            };
             if let Some(d) = &g.depth {
                 // The use of the whole rendering instance, not of this draw alone: later draws join the instance with their own
                 // depth and stencil writes (the pass's targets are equal, its writes are not part of that), and the instance has
@@ -9817,6 +9905,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     cx.io.rec.depth_attachment_clear(d.image, d.image_aspect, depth_use(g.form));
                 } else if g.form == DepthForm::General {
                     cx.io.rec.image_uses(&[ImageUse::depth_general(d.image, d.image_aspect)]);
+                } else if g.form == DepthForm::LoopOptimal {
+                    cx.io.rec.image_uses(&[ImageUse::depth_loop_optimal(d.image, d.image_aspect)]);
                 } else {
                     cx.io.rec.image_use(d.image, d.image_aspect, depth_use(g.form));
                 }
@@ -9871,6 +9961,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             colors,
             general: std::array::from_fn(|i| g.colors.get(i).copied().flatten().is_some_and(|s| g.shared.contains(&s.image))),
             feedback: std::array::from_fn(|i| g.colors.get(i).copied().flatten().is_some_and(|s| g.feedback.contains(&s.image))),
+            depth_feedback: !g.depth_loop.is_empty(),
+            loop_optimal: g.loop_optimal,
             resolves: Vec::new(),
             depth: match (&g.depth, tgt.depth) {
                 (Some(s), Some(d)) => Some((s.view, d.has_depth, d.has_stencil)),
@@ -9944,11 +10036,56 @@ fn graphics_binds(vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_
 /// read-only attachment, or the split form where the other plane is written. The recorder's layout for it is the layout of the attachment.
 fn depth_use(form: DepthForm) -> Use {
     match form {
-        DepthForm::Attachment | DepthForm::General => Use::Depth { write: true },
+        DepthForm::Attachment | DepthForm::General | DepthForm::LoopOptimal => Use::Depth { write: true },
         DepthForm::ReadOnly => Use::Depth { write: false },
         DepthForm::StencilWritable => Use::DepthSplit { depth_writes: false },
         DepthForm::DepthWritable => Use::DepthSplit { depth_writes: true },
     }
+}
+
+/// The colour and depth/stencil attachment infos of a rendering instance, with the feedback loop of the draws that read what they render:
+/// - a colour slot (`PassViews::feedback`) is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT on a device that enables the loop by the layout
+///   (`PassViews::loop_optimal`), else in GENERAL with `VkAttachmentFeedbackLoopInfoEXT` chained to its info ("Feedback loop is enabled for an attachment
+///   if ... the corresponding attachment is in the VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT layout [or] VkAttachmentFeedbackLoopInfoEXT::
+///   feedbackLoopEnable is VK_TRUE", Vulkan, Render Pass; the structure may be enabled only with `unifiedImageLayouts`,
+///   VUID-VkAttachmentFeedbackLoopInfoEXT-unifiedImageLayouts-10782, so the layout route never chains it);
+/// - the depth and stencil attachment of an instance that reads a plane on the cell it renders into (`PassViews::depth_feedback`) the same way, the
+///   structure on both infos of the one view, the layout `DepthForm::LoopOptimal`'s on the layout route.
+/// `feedback` is the structure the chains point at; it must outlive the begin.
+fn pass_attachments(views: &PassViews, feedback: *const targets::AttachmentFeedbackLoopInfo) -> (Vec<vk::RenderingAttachmentInfo<'static>>, Option<([vk::RenderingAttachmentInfo<'static>; 2], bool, bool)>) {
+    // The layouts are the recorder's own for these uses (`rendering_layouts`): one source for the barriers and this info.
+    let (color_layout, depth_layout) = rendering_layouts(views.depth_form);
+    let colors: Vec<vk::RenderingAttachmentInfo> = views
+        .colors
+        .iter()
+        .enumerate()
+        .map(|(i, slot)| match *slot {
+            Some((view, load)) => {
+                // A slot whose image is also sampled on other cells is held in GENERAL (the recorder's layout for that use); one whose draws read
+                // the cell it renders into is in the feedback loop layout on a device without `unifiedImageLayouts` (`ImageIntent::ColorLoopOptimal`).
+                let fed = views.feedback.get(i).copied().unwrap_or(false);
+                let layout = if fed && views.loop_optimal {
+                    vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+                } else if views.general.get(i).copied().unwrap_or(false) {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    color_layout
+                };
+                let mut info = load.attachment(view, layout, views.resolves.get(i).copied().flatten());
+                if fed && !views.loop_optimal {
+                    info.p_next = feedback.cast();
+                }
+                info
+            }
+            None => targets::attachment(None, color_layout),
+        })
+        .collect();
+    let mut depth = views.depth.map(|(v, d, s)| (targets::depth_attachments(v, depth_layout, views.depth_load), d, s));
+    if views.depth_feedback && !views.loop_optimal && let Some(([d, s], _, _)) = depth.as_mut() {
+        d.p_next = feedback.cast();
+        s.p_next = feedback.cast();
+    }
+    (colors, depth)
 }
 
 /// The layouts of a rendering instance's colour and depth attachments, read from the recorder's `layout_of` for the uses the
@@ -9958,8 +10095,11 @@ fn rendering_layouts(form: DepthForm) -> (vk::ImageLayout, vk::ImageLayout) {
     use super::issue::barrier::layout_of;
     (
         layout_of(Use::Color, vk::ImageAspectFlags::COLOR),
-        // (`ImageIntent::DepthGeneral` holds the image in GENERAL; `layout_of` is by use alone.)
-        if form == DepthForm::General { vk::ImageLayout::GENERAL } else { layout_of(depth_use(form), vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) },
+        // (`ImageIntent::DepthGeneral` holds the image in GENERAL, `DepthLoopOptimal` in the feedback loop layout; `layout_of` is by use alone.)
+        match form.layout() {
+            Some(l) if matches!(form, DepthForm::General | DepthForm::LoopOptimal) => l,
+            _ => layout_of(depth_use(form), vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL),
+        },
     )
 }
 

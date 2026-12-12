@@ -721,12 +721,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let e = &self.active.surfaces[base];
             let (lo, ss, _) = geometry(e).expect("a surface with a layer owed has a geometry");
             let Ok(layout) = &e.layout else { continue };
-            // The write back moves bytes (the tile kernel never converts) and a repacked 10_10_10_2 image holds its texels rotated: no
-            // native route writes such an image (a storage view of it is `texture_storage_channel_order_unproven`, a copy to or from one that
-            // is not repacked is `image_repack_transfer`), so a layer owed here is refused by name, never written back unrotated.
-            if layout.repack {
-                return Err(name::IMAGE_REPACK_TRANSFER);
-            }
+            // A repacked 10_10_10_2 image holds its texels rotated right by two bits (`vkformat::repack_texel`): `vkCmdCopyImageToBuffer`
+            // gives them as the image holds them and the tile kernel puts them back in the guest's order (the words of `device_words` carry
+            // `DETILE_NATIVE_ROTATE`, the rotate left of `unpack_texel`, which `tile_mip` applies on the CPU), so the guest bytes are the
+            // guest's own, never the rotated ones. (A repacked layout has no multisampled form: `NativeLayout::for_game_msaa`.)
             let plane = guest_plane(e).map_or(vk::ImageAspectFlags::COLOR, |p| p.0);
             let mut merged = 0u64;
             let mut layers = Vec::new();

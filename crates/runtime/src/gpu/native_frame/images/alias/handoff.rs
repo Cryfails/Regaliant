@@ -13,11 +13,21 @@
 //!   of unproven extent, a write that names no level: `Must::Rect`, `Must::Nothing`, ALIAS-11), when each cell held the memory's newest
 //!   bytes before the write (`writer_cells_hold_memory`, `alias/partial.rs`), so the whole cell of the writer's image is the memory's after it;
 //! - the writer's layers can be written back (`writer_gives_bytes`: the static checks of `layer_verdict_with`);
-//! - the partner is held with a layout, a range and a layer stride, is not DCC or HTILE compressed (its bytes would be decoded by the
-//!   console's compressor, which a native engine does not do) and has one sample; a sparse partner's non-resident layers keep the device's
-//!   value and are left out (ALIAS-12), its resident cells are owed;
+//! - the partner is held with a layout, a range and a layer stride and is not DCC or HTILE compressed (its bytes would be decoded by the
+//!   console's compressor, which a native engine does not do); a sparse partner's non-resident layers keep the device's value and are left
+//!   out (ALIAS-12), its resident cells are owed;
+//! - a multisampled colour side (writer or partner, ALIAS-12M) is moved by the engine's multisample kernels: the sample count of either side only
+//!   decides which kernel moves the bytes (the writer is written back by `msaa_image_load` and the tile kernel, the partner is refilled by
+//!   the plane detile and `msaa_image_store`, `refill_msaa.rs`), where the device offers them (`Entry::msaa_storage`, `TransferCaps::msaa_kernels`);
+//!   without them, and for a multisampled depth image (a depth format is no storage format: `depth_restore`'s per-sample attachment route is
+//!   its native answer, a separate piece), today's mark;
+//! - a repacked 10_10_10_2 side (ALIAS-12R) is moved by the same kernels with their rotate bit (`DETILE_NATIVE_ROTATE`, the device twin of
+//!   `repack_texel`), in both directions;
 //! - the partner's cells can be refilled (`partner_takes_bytes`: the checks of `refill_plan_with` that depend on the image alone, with the
-//!   device's own report for depth ranges, `TransferCaps`) and the transfer between the two shapes is not refused (`transfer_between`);
+//!   device's own report for depth ranges, `TransferCaps`) and the transfer between the two shapes is not refused (`handoff_transfer`: what
+//!   is left of `transfer_between`'s refusals once the sample counts and the repack are the kernels' business, ALIAS-12T: a 32-bit depth
+//!   partner on a device without `VK_EXT_depth_range_unrestricted`, `image_refill_depth_range`, and a depth packing no buffer copy defines,
+//!   `image_refill_depth_packing`; both are the device's named fallback);
 //! - every cell the write meets lies on the partner's plane bytes (a write that also meets a depth image's HTILE or stencil plane keeps
 //!   today's mark: those bytes are not texels).
 //! A writer that did not run (refused or skipped), a stencil plane, an unknown extent, and a partner without a layout are `alias_write_extent`
@@ -32,22 +42,23 @@ use crate::gpu::native_frame::images::*;
 use rdna::seal::{Evaluation, Off};
 use super::{Spans, in_device_runs};
 use super::super::guestsync::{geometry, guest_plane};
-use super::super::ledger::family_of;
+use super::super::ledger::{Family, family_of};
 use super::super::upload::{Transfer, TransferCaps, transfer_between};
 use super::super::refill::{take_color_format, take_depth_format, take_depth_plane, take_layout, take_reach, take_stride};
 
 /// Whether the engine can give the guest bytes of the image of `e` (`guestsync::layer_verdict_with` and `sync_to_arena_of`, the checks
 /// that depend on the image alone; the dynamic ones, unproven contents and two homes, refuse by their own names where the layer is
 /// written back).
-pub(in crate::gpu::native_frame::images) fn writer_gives_bytes(e: &Entry) -> bool {
+pub(in crate::gpu::native_frame::images) fn writer_gives_bytes(e: &Entry, caps: TransferCaps) -> bool {
     let Some((_, slice, _)) = geometry(e) else { return false };
     let Some((aspect, plane_bytes)) = guest_plane(e) else { return false };
     let Ok(layout) = &e.layout else { return false };
     slice > 0
-        && !layout.repack
+        // A repacked layout's elements are 4 bytes (`vkformat::is_repacked`): the kernels' rotate bit is for a 32-bit element.
+        && (!layout.repack || layout.elem_log2 == 2)
         && u64::from(plane_bytes) == 1u64 << layout.elem_log2
         && !(layout.thick.is_some() && layout.mips.iter().any(|m| m.tail.is_some()))
-        && (e.samples == 1 || e.msaa_storage)
+        && msaaimg::store_refusal_of(e.samples, e.format, e.msaa_storage && caps.msaa_kernels).is_none()
         && (aspect != vk::ImageAspectFlags::DEPTH || e.checked_plane(DsPlane::Depth, e.image, (0, e.levels), (0, e.layers)).is_ok())
 }
 
@@ -57,10 +68,21 @@ pub(in crate::gpu::native_frame::images) fn writer_gives_bytes(e: &Entry) -> boo
 pub(in crate::gpu::native_frame::images) fn partner_takes_bytes(p: &Entry, cells: &BTreeSet<(u32, u32)>, caps: TransferCaps) -> bool {
     let off = || Evaluation::<Off>::off();
     // A sparse partner's non-resident layers are not in `cells` (`alias_handoff` leaves them out, they keep the device's value): only resident cells are asked.
-    if p.compressed() || p.samples > 1 || cells.iter().any(|c| in_device_runs(&p.device_value, c.1)) {
+    if p.compressed() {
+        return false;
+    }
+    // A multisampled partner is refilled by the multisample store kernel where the device offers it (ALIAS-12M); a depth one, or one without the
+    // storage use or the kernels, keeps today's mark.
+    if msaaimg::store_refusal_of(p.samples, p.format, p.msaa_storage && caps.msaa_kernels).is_some() {
+        return false;
+    }
+    if cells.iter().any(|c| in_device_runs(&p.device_value, c.1)) {
         return false;
     }
     let Some((layout, lo, slice)) = take_layout(&mut off(), p) else { return false };
+    if layout.repack && layout.elem_log2 != 2 {
+        return false;
+    }
     let want: Vec<(u32, u32)> = cells.iter().map(|&(l, y)| (l, y)).collect();
     if !take_stride(&mut off(), slice, layout, p.volume, &want) {
         return false;
@@ -76,6 +98,16 @@ pub(in crate::gpu::native_frame::images) fn partner_takes_bytes(p: &Entry, cells
     cells.iter().all(|&(level, layer)| take_reach(&mut off(), p, level, layer, lo + u64::from(layer) * slice, slice).is_some())
 }
 
+/// The transfer between the two shapes of a handoff, once the sample counts and the repack are the kernels' business (`writer_gives_bytes` and
+/// `partner_takes_bytes` checked that each side's kernels exist): `transfer_between` of the two families as one-sample, not repacked images. What
+/// it refuses is then only what no kernel changes: `image_refill_depth_range` (a 32-bit depth partner on a device without
+/// `VK_EXT_depth_range_unrestricted`: Vulkan, "Copying Data Between Buffers and Images", the copied values outside [0,1] "will be written as
+/// poison", and the engine does not read GPU memory to prove them) and `image_refill_depth_packing`. Pure; a few comparisons.
+pub(in crate::gpu::native_frame::images) fn handoff_transfer(w: &Entry, p: &Entry, caps: TransferCaps) -> Transfer {
+    let one = |e: &Entry| Family { samples: 1, repack: false, ..family_of(e) };
+    transfer_between(&one(w), &one(p), caps)
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The recorded write of the surface at `canon` reached exactly `spans` (cell by cell, each cell written whole): decides whether the partner
     /// at `b` is owed those bytes from the writer's image instead of being unproven by them, and if so records the debt. True: the partner's
@@ -85,7 +117,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let caps = self.transfer_caps();
         let (Some(w), Some(p)) = (self.active.surfaces.get(&canon), self.active.surfaces.get(&b)) else { return false };
         let Some((lo, len)) = p.range else { return false };
-        if !writer_gives_bytes(w) {
+        if !writer_gives_bytes(w, caps) {
             return false;
         }
         // The bytes of the write that lie on the partner's plane, and the cells of the partner they meet: the same cells the old mark
@@ -123,7 +155,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if cells.is_empty() || cells != all || !partner_takes_bytes(p, &cells, caps) {
             return false;
         }
-        if matches!(transfer_between(&family_of(w), &family_of(p), caps), Transfer::Refuse(_)) {
+        if matches!(handoff_transfer(w, p, caps), Transfer::Refuse(_)) {
             return false;
         }
         self.alias_owe(canon, b, &on_plane, cells);

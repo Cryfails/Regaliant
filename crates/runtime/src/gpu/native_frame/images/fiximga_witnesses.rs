@@ -886,13 +886,20 @@ fn refill_inputs(images: &mut NativeImages<Diagnostics>) {
         assert_eq!(plan(images, levels, layers).unwrap().is_some(), owed);
     }
 
-    for (samples, class) in [(1, "single_sample"), (2, "multisample"), (4, "multisample"), (8, "multisample")] {
-        images.active.surfaces.get_mut(&base).unwrap().samples = samples;
-        varied(&images.contents.ledger.diagnostics, REFILL_SAMPLE_ROW, class, "Vulkan one-sample copy and native 2, 4 and 8 sample images");
+    // A multisampled image is refilled by the engine's store kernel where the image has the storage use and the device made the kernels
+    // (`TransferCaps::msaa_kernels`); otherwise by none (`image_msaa_copy_unserved`). The last case, 8 samples without storage, is what follows.
+    let kernels = TransferCaps { msaa_kernels: true, ..caps };
+    for (samples, storage, class) in [(1, false, "single_sample"), (2, true, "multisample_storage"), (4, true, "multisample_storage"),
+        (8, true, "multisample_storage"), (2, false, "multisample"), (4, false, "multisample"), (8, false, "multisample")] {
+        let surface = images.active.surfaces.get_mut(&base).unwrap();
+        (surface.samples, surface.msaa_storage) = (samples, storage);
+        let caps = if storage { kernels } else { caps };
+        let refused = (samples > 1 && !storage).then_some(name::IMAGE_MSAA_COPY);
+        varied(&images.contents.ledger.diagnostics, REFILL_SAMPLE_ROW, class, "Vulkan one-sample copy and native 2, 4 and 8 sample images, with and without the storage use");
         let result = images.refill_plan_for_use(&arena, base, full, layer, caps, &|| false, true);
-        assert_eq!(result.err(), (samples > 1).then_some(name::IMAGE_MSAA_COPY));
-        varied(&images.contents.ledger.diagnostics, CELL_SAMPLE_ROW, class, "Vulkan one-sample copy and native 2, 4 and 8 sample images");
-        assert_eq!(plan(images, full, layer).err(), (samples > 1).then_some(name::IMAGE_MSAA_COPY));
+        assert_eq!(result.err(), refused);
+        varied(&images.contents.ledger.diagnostics, CELL_SAMPLE_ROW, class, "Vulkan one-sample copy and native 2, 4 and 8 sample images, with and without the storage use");
+        assert_eq!(images.refill_plan(&arena, base, full, layer, caps, &|| panic!("CPU arena has no device-write cell")).err(), refused);
     }
     premise(&images.contents.ledger.diagnostics, REFILL_PLAN_ROW);
     assert_eq!(plan(images, full, layer).unwrap_err(), name::IMAGE_MSAA_COPY);

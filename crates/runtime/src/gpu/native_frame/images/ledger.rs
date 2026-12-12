@@ -1406,7 +1406,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// report a test gave (no device opened: the extension is not offered, the named fallback). `VK_EXT_depth_range_unrestricted` as the device enabled it; `VK_KHR_maintenance8` is not enabled, so a depth
     /// cell is never copied to a colour cell directly (the buffer route is used). Cost: one field read.
     pub(super) fn transfer_caps(&self) -> TransferCaps {
-        self.refills.transfer_caps.unwrap_or_else(|| TransferCaps::of_device(crate::gpu::vk::try_ctx().and_then(|c| c.direct.as_ref()).is_some_and(|d| d.capabilities.depth_range_unrestricted)))
+        self.refills.transfer_caps.unwrap_or_else(|| {
+            let ctx = crate::gpu::vk::try_ctx();
+            TransferCaps {
+                // The multisample kernels exist on this device (`msaaimg::available` asks the context: never called without one).
+                msaa_kernels: ctx.is_some() && super::msaaimg::available(),
+                ..TransferCaps::of_device(ctx.and_then(|c| c.direct.as_ref()).is_some_and(|d| d.capabilities.depth_range_unrestricted))
+            }
+        })
     }
 
     /// The family and parked facts [`reshape_of`] decides on for `base`; None when no image is held there.

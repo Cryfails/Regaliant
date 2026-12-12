@@ -198,6 +198,7 @@ mod tests {
     }
 
     const FMT_BY_LOG2: [u16; 5] = [1, 14, 56, 64, 77];
+    const FMT_REPACKED: [u16; 2] = [44, 48];
     const FMT_BC8: u16 = 170;
     const FMT_BC16: u16 = 182;
 
@@ -212,6 +213,9 @@ mod tests {
         let mut formats: Vec<(String, u16)> = FMT_BY_LOG2.iter().enumerate().map(|(e, f)| (format!("{}B", 1 << e), *f)).collect();
         formats.push(("BC1".into(), FMT_BC8));
         formats.push(("BC7".into(), FMT_BC16));
+        // The repacked 10_10_10_2 texels (two of the six number kinds): 4-byte elements the kernels rotate by two bits (`DETILE_NATIVE_ROTATE`).
+        formats.push(("R10A2 unorm".into(), FMT_REPACKED[0]));
+        formats.push(("R10A2 uint".into(), FMT_REPACKED[1]));
         for (name, fmt) in formats {
             for (sw, w, h, lv, sl) in [(0u32, 100u32, 70u32, 1u32, 2u32), (1, 70, 40, 1, 1), (2, 70, 40, 3, 1), (5, 130, 77, 5, 1), (6, 90, 50, 4, 3), (9, 130, 77, 6, 1), (10, 130, 77, 6, 3), (24, 257, 129, 5, 2), (27, 300, 200, 7, 3), (27, 64, 64, 1, 4), (27, 17, 9, 5, 2)] {
                 let d = desc(sw, fmt, w, h, lv, sl);
@@ -297,6 +301,10 @@ mod tests {
             let d = SurfaceDesc { sw_mode: 9, format: *fmt, width: 37, height: 21, levels: 1, slices: 13, linear_pitch: None };
             all.push((format!("volume {}B", 1 << e), NativeLayout::for_game_3d(&d).unwrap(), 1));
         }
+        for fmt in FMT_REPACKED {
+            let d = SurfaceDesc { sw_mode: 9, format: fmt, width: 37, height: 21, levels: 1, slices: 13, linear_pitch: None };
+            all.push((format!("volume repacked {fmt}"), NativeLayout::for_game_3d(&d).unwrap(), 1));
+        }
         let mut compared = 0u64;
         for (name, layout, slices) in all {
             for (lo, hi) in [(0, layout.slice_size), (layout.slice_size / 3 + 1, layout.slice_size * 2 / 3 + 3)] {
@@ -362,6 +370,8 @@ mod tests {
         };
         for o in 0..count {
             let tv = u32::from_le_bytes(tight[4 * o as usize..4 * o as usize + 4].try_into().unwrap());
+            // The repack bit: the tight dword is the Vulkan image's texel, the guest's is rotated left by two (`unpack_texel`).
+            let tv = if shifts >> 30 & 1 != 0 { tv.rotate_left(2) } else { tv };
             if e >= 2 {
                 let q = e - 2;
                 let (el, kb) = (o >> q, (o & ((1 << q) - 1)) << 2);
@@ -407,6 +417,10 @@ mod tests {
         for (e, fmt) in FMT_BY_LOG2.iter().enumerate() {
             let d = SurfaceDesc { sw_mode: 9, format: *fmt, width: 37, height: 21, levels: 1, slices: 13, linear_pitch: None };
             all.push((format!("volume {}B", 1 << e), NativeLayout::for_game_3d(&d).unwrap(), 1));
+        }
+        for fmt in FMT_REPACKED {
+            let d = SurfaceDesc { sw_mode: 9, format: fmt, width: 37, height: 21, levels: 1, slices: 13, linear_pitch: None };
+            all.push((format!("volume repacked {fmt}"), NativeLayout::for_game_3d(&d).unwrap(), 1));
         }
         for (name, layout, slices) in all {
             layouts_n += 1;
@@ -476,6 +490,10 @@ mod tests {
         for (e, fmt) in [1u16, 14, 56, 64, 77].iter().enumerate() {
             let d = SurfaceDesc { sw_mode: 9, format: *fmt, width: 37, height: 21, levels: 1, slices: 13, linear_pitch: None };
             all.push((format!("volume {}B", 1 << e), NativeLayout::for_game_3d(&d).unwrap(), 1));
+        }
+        for fmt in FMT_REPACKED {
+            let d = SurfaceDesc { sw_mode: 9, format: fmt, width: 37, height: 21, levels: 1, slices: 13, linear_pitch: None };
+            all.push((format!("volume repacked {fmt}"), NativeLayout::for_game_3d(&d).unwrap(), 1));
         }
         let mut compared = 0u64;
         for (name, layout, slices) in all {

@@ -2355,6 +2355,12 @@ pub static DETILE_NATIVE_PC_WORDS: usize = 32;
 pub static DETILE_NATIVE_ROW: u32 = 65535 * 64;
 /// Bit of the shifts word that makes the layout a thick 3D volume.
 pub static DETILE_NATIVE_THICK: u32 = 1 << 31;
+/// Bit of the shifts word that makes a 4-byte element the repacked 10_10_10_2 texel (`detile_native` rotates each output dword right by two
+/// bits, `tile_native` rotates each tight dword left by two bits before it stores it). This is `vkformat::repack_texel` and `unpack_texel`
+/// (the CPU detile and tile apply the same rotation): Vulkan formats.txt, `VK_FORMAT_A2B10G10R10_UNORM_PACK32` holds A in bits 30-31, and
+/// the guest layout keeps its 2-bit channel in bits 0-1. Bit 30 is free (the shifts word uses bits 0-26 and 31). Only a layout whose
+/// elements are 4 bytes may set it. (A `static`, never a `const`: see above.)
+pub static DETILE_NATIVE_ROTATE: u32 = 1 << 30;
 
 /// The engine's own device detiler: one (mip, layer) of a surface laid out in the console's address order (linear, a thin
 /// patterned mode with mip tails and slice XOR, or a thick 3D volume), read from guest memory as the device holds it (a buffer
@@ -2371,7 +2377,7 @@ pub static DETILE_NATIVE_THICK: u32 = 1 << 31;
 ///
 /// Push constants: {src (low, high): the address of byte 0 of the layer, dst (low, high): the output, src_off: the mip's byte
 /// offset in the layer, w, h: the mip's size in elements, tx | depth, ty | log2 block depth: the mip tail's coordinates (a volume: its
-/// depth and its block depth's log2), pitch_blocks, block_log2 | lw << 8 | lh << 16 | elem_log2 << 24 | THICK << 31, count: output
+/// depth and its block depth's log2), pitch_blocks, block_log2 | lw << 8 | lh << 16 | elem_log2 << 24 | ROTATE << 30 | THICK << 31, count: output
 /// dwords, slice word (the pattern's slice bits XORed into every offset), lo, hi, slab_bytes, then per address bit i < 16 one mask
 /// word: x | y << 16 (a volume: x | y << 8 | z << 16)}. `src` is a multiple of 4.
 pub fn detile_native() -> Vec<u32> {
@@ -2474,6 +2480,10 @@ fn build_native(tile: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     let e = b.bitwise_and(u32t, None, s24, k[7])?;
     let thick_bit = b.shift_right_logical(u32t, None, shifts, k[31])?;
     let thick = b.i_not_equal(bool_, None, thick_bit, k[0])?;
+    // The repack bit (bit 30 of the shifts word): the element's 10_10_10_2 rotation, applied to the dword the kernel moves.
+    let rot_sh = b.shift_right_logical(u32t, None, shifts, k[30])?;
+    let rot_bit = b.bitwise_and(u32t, None, rot_sh, k[1])?;
+    let rot_on = b.i_not_equal(bool_, None, rot_bit, k[0])?;
     // The elements of the part: w * h (* depth of a volume).
     let depth = b.select(u32t, None, thick, tx, k[1])?;
     let wh = b.i_mul(u32t, None, w, h)?;
@@ -2586,7 +2596,14 @@ fn build_native(tile: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
         let o4 = b.shift_left_logical(u64t, None, o64, k2_64)?;
         let at = b.i_add(u64t, None, src, o4)?;
         let p = b.convert_u_to_ptr(p_dev, None, at)?;
-        let tv = b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        let tv_raw = b.load(u32t, None, p, Some(spirv::MemoryAccess::ALIGNED), [lit(4)])?;
+        // The repacked texel goes back to the guest's order: rotate left by two (`vkformat::unpack_texel`).
+        let tv = {
+            let hi = b.shift_left_logical(u32t, None, tv_raw, k[2])?;
+            let lo = b.shift_right_logical(u32t, None, tv_raw, k[30])?;
+            let rotated = b.bitwise_or(u32t, None, hi, lo)?;
+            b.select(u32t, None, rot_on, rotated, tv_raw)?
+        };
         // One byte `val` (low 8 bits) of the layer at byte `off`, when `cond`.
         let store_byte = |b: &mut Builder, off: Word, val: Word, cond: Word| -> Result<(), rspirv::dr::Error> {
             let (l_t, l_m) = (b.id(), b.id());
@@ -2744,6 +2761,13 @@ fn build_native(tile: bool) -> Result<Vec<u32>, rspirv::dr::Error> {
     b.branch(l_join)?;
     b.begin_block(Some(l_join))?;
     let v = b.load(u32t, None, out, None, [])?;
+    // The guest's 10_10_10_2 texel into the Vulkan image's order: rotate right by two (`vkformat::repack_texel`).
+    let v = {
+        let lo = b.shift_right_logical(u32t, None, v, k[2])?;
+        let hi = b.shift_left_logical(u32t, None, v, k[30])?;
+        let rotated = b.bitwise_or(u32t, None, lo, hi)?;
+        b.select(u32t, None, rot_on, rotated, v)?
+    };
     let o64 = b.u_convert(u64t, None, o)?;
     let o4 = b.shift_left_logical(u64t, None, o64, k2_64)?;
     let at = b.i_add(u64t, None, dst, o4)?;

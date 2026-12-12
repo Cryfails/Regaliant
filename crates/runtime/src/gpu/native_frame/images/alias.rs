@@ -303,7 +303,7 @@ pub(super) fn mark_alias_pending<D: ImageDiagnostics>(diagnostics: &D, e: &mut E
 }
 
 #[path = "alias/handoff.rs"]
-mod handoff;
+pub(in crate::gpu::native_frame::images) mod handoff;
 #[path = "alias/partial.rs"]
 mod partial;
 

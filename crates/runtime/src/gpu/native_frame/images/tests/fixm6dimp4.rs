@@ -864,3 +864,31 @@ fn fixm6dev_stencil_copy_probe() {
     assert_eq!(gvk::VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed), errors, "the validation layer reported an error");
     eprintln!("PROBE-RESULT clean on device '{}': {ran} sample counts, every byte compared", d.name);
 }
+
+/// fixm6dev: the probe above, each run in a fresh child process of this test binary (a fresh device each time), three plain runs and one with the Khronos
+/// validation layer (`DS_VK_VALIDATION=1`). It prints each child's `PROBE-RESULT`, `DEVICE-RUN` and validation lines and fails when any run lost the device.
+/// Ignored: run by name with `--include-ignored --nocapture`. Research only.
+#[test]
+#[ignore = "research probe of the stencil copy: four child processes, run by name"]
+fn fixm6dev_probe_in_fresh_processes() {
+    let probe = concat!(module_path!(), "::fixm6dev_stencil_copy_probe");
+    let (_, probe) = probe.split_once("::").expect("test path");
+    let mut lost = 0;
+    for (run, validation) in [(1, false), (2, false), (3, false), (4, true)] {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", probe, "--nocapture", "--test-threads=1", "--include-ignored"]);
+        if validation {
+            cmd.env("DS_VK_VALIDATION", "1");
+        }
+        let out = cmd.output().expect("the probe child starts");
+        let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        eprintln!("PROBE-CHILD {run} validation={validation} exit={:?}", out.status.code());
+        for l in text.lines().filter(|l| l.contains("PROBE-RESULT") || l.contains("DEVICE-RUN") || l.contains("skipped") || l.contains("VUID") || l.contains("alidation") || l.contains("test result") || l.contains("panicked")) {
+            eprintln!("PROBE-CHILD {run}: {l}");
+        }
+        if !out.status.success() {
+            lost += 1;
+        }
+    }
+    assert_eq!(lost, 0, "{lost} of 4 probe runs failed (lost device or an error)");
+}

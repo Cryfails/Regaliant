@@ -1339,6 +1339,85 @@ fn covcb2m3_partial_cmask_fill_takes_the_pixel_area_route() {
     }
 }
 
+/// fixlive8c: the pixel clears of a partial CMASK fill are graphics-only work (a render pass and `vkCmdClearAttachments`: VUID-vkCmdBeginRendering-commandBuffer-cmdpool,
+/// VUID-vkCmdClearAttachments-commandBuffer-cmdpool). Made-up device reports: a graphics queue (the clear reaches the recorder, which hands out no command buffer here,
+/// so the old name stays), a live compute queue that offers a graphics side batch (the same, with one side batch opened and closed), and one that offers none (the new
+/// name `color_attachment_clear_graphics_queue`, nothing opened). A fill that leaves the colours as they are records nothing and begins no scope, at every report.
+#[test]
+fn fixlive8c_partial_cmask_clear_follows_the_queue_offer() {
+    use crate::gpu::native_frame::metaclear;
+    use crate::gpu::native_frame::issue::seam::{BufRef, Recorder, Use};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Report { Graphics, Side, None }
+    struct Queue { report: Report, scopes: u32, begun: u32, opened: u32, ended: u32, open: bool }
+    impl Recorder for Queue {
+        fn cmd(&mut self) -> vk::CommandBuffer { vk::CommandBuffer::null() }
+        fn buffer_use(&mut self, _: BufRef, _: Use) {}
+        fn image_use(&mut self, _: vk::Image, _: vk::ImageAspectFlags, _: Use) {}
+        fn cp_write(&mut self, _: BufRef, _: &[u32]) -> Result<(), &'static str> { Ok(()) }
+        fn cp_copy(&mut self, _: BufRef, _: BufRef) -> Result<(), &'static str> { Ok(()) }
+        fn cp_fill(&mut self, _: BufRef, _: u32) -> Result<(), &'static str> { Ok(()) }
+        fn read_back(&mut self, _: BufRef, _: &mut [u8]) -> Result<(), &'static str> { Err("no_device") }
+        fn graphics_queue(&self) -> bool { self.report == Report::Graphics }
+        fn graphics_work_offered(&self) -> bool { self.report != Report::None }
+        fn graphics_work(&mut self) -> bool {
+            if self.report == Report::Graphics || self.open { return true }
+            if self.report == Report::Side && self.scopes > 0 { self.open = true; self.opened += 1; return true }
+            false
+        }
+        fn side_scope_begin(&mut self) { self.scopes += 1; self.begun += 1 }
+        fn side_scope_end(&mut self) -> Result<(), &'static str> {
+            self.scopes -= 1;
+            if self.scopes == 0 && std::mem::take(&mut self.open) { self.ended += 1 }
+            Ok(())
+        }
+    }
+    const CMASK: u64 = 0x60_0000;
+    let arena = OneRun { base: CMASK, bytes: vec![0; 0x2000], save_holes: Vec::new() };
+    let mut regs = color_regs();
+    write(&mut regs, 0x28ec0, (2047 << 14) | 511);
+    write(&mut regs, 0x28c70, (10 << 2) | (1 << 13));
+    write(&mut regs, 0x28ee0, (24 << 14) | (1 << 24) | (1 << 26));
+    write(&mut regs, 0x28c7c, (CMASK >> 8) as u32);
+    write(&mut regs, 0x28c8c, 0x0403_0201);
+    let target = color_target_spec(&regs, 0).unwrap();
+    let nibbles = |n: u32| n * 0x1111_1111;
+    // (the fills as (offset, length, word), whether a clear is recorded)
+    let cases: [(&[(u64, u64, u32)], bool); 2] = [
+        (&[(0, 0x1000, 0)], true),
+        (&[(0, 0x1000, nibbles(0xF)), (0x1000, 0x1000, nibbles(0xF))], false),
+    ];
+    for (fills, clears) in cases {
+        for report in [Report::Graphics, Report::Side, Report::None] {
+            let mut rig = Rig::new();
+            let mut entry = color_entry(target);
+            cached_view(&mut entry, target);
+            rig.0.surf_insert(COLOR, entry);
+            for &(at, len, word) in fills {
+                rig.0.refills.meta.add(CMASK + at, CMASK + at + len, word);
+            }
+            let mut rec = Queue { report, scopes: 0, begun: 0, opened: 0, ended: 0, open: false };
+            let mut holes = HoleList::default();
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            let case = format!("{fills:?} {report:?}");
+            rig.0.bind_color(&mut io, &regs, 0, Some((FULL, 1))).unwrap_or_else(|why| panic!("{case}: {why}"));
+            assert_eq!(rig.0.refills.meta.find(CMASK, CMASK + 0x2000), metaclear::Found::None, "{case}: the fill is taken");
+            let pending = &rig.0.active.surfaces[&COLOR].pending;
+            let has = |n: &str| pending.iter().any(|p| p == n);
+            let (old, new) = (super::super::super::target_spec::COLOR_CLEAR_CHANGED, super::super::super::target_spec::COLOR_CLEAR_QUEUE);
+            let side = u32::from(report == Report::Side);
+            if clears {
+                assert_eq!((has(old), has(new)), (report != Report::None, report == Report::None), "{case}: {pending:?}");
+                assert_eq!((rec.begun, rec.opened, rec.ended), (u32::from(report != Report::None), side, side), "{case}");
+            } else {
+                assert!(!has(old) && !has(new), "{case}: {pending:?}");
+                assert_eq!((rec.begun, rec.opened, rec.ended), (0, 0, 0), "{case}: nothing recorded, no scope");
+            }
+            assert_eq!(rec.scopes, 0, "{case}");
+        }
+    }
+}
+
 /// covcb2m3: a fill that maps samples to other samples is a gather of the samples (`samplemap.rs`), in live play and in the strict replay. The FMASK plane's
 /// identity map and the CMASK's "colours expanded" code change nothing and name nothing; any other map, and CMASK "FMASK cleared to 0" with no clear beside it,
 /// take the gather route (the fixture's image has no storage use, so the route ends in the device's own name, `image_msaa_storage_unsupported`, and the

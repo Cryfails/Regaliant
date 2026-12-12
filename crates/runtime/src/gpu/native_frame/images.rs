@@ -53,6 +53,7 @@ pub(crate) use fixm3b1_attachments::{AttachmentRig as Fixm3b1AttachmentRig, carr
 #[cfg(test)]
 pub(crate) use fixm3b1_attachments::{absent_span_input as fixm3b1b_absent_span_input, other_cell_input as fixm3b1b_other_cell_input,
     attachment_view as fixm3b1b_attachment_view};
+mod depthcopy;
 mod diagnostics;
 pub(super) mod depth_layout;
 mod evict;
@@ -438,6 +439,14 @@ pub mod name {
     /// signed or normalised value is not proven exact (`plane_msaa.rs`); the maintenance8 copy is.
     pub const IMAGE_MSAA_PLANE_CONVERSION: &str = "image_msaa_plane_conversion_unproven";
     pub const IMAGE_MSAA_STENCIL_CLEAR_QUEUE: &str = "image_msaa_stencil_clear_queue";
+    /// Graphics-only work of a multisample move on a live compute queue whose device offers no graphics side batch (`Recorder::graphics_work_offered`): the
+    /// sample-masked attachment pass (a render pass: VUID-vkCmdBeginRendering-commandBuffer-cmdpool) and the copy between a depth plane's scratch and the depth
+    /// aspect of a multisample image (VUID-vkCmdCopyImage-commandBuffer-12449) need a pool that supports GRAPHICS (`msaamove.rs`).
+    pub const IMAGE_MSAA_MOVE_QUEUE: &str = "image_msaa_move_graphics_queue";
+    /// A copy between a buffer and a depth or stencil plane of a one-sample image (VUID-vkCmdCopyBufferToImage-commandBuffer-07739,
+    /// VUID-vkCmdCopyImageToBuffer-commandBuffer-10216: the pool needs GRAPHICS) on a live compute queue whose device offers no graphics side batch
+    /// (`Recorder::graphics_work_offered`): the plane regrow's buffer copies, the refill and the write back of a depth image (`depthcopy.rs`).
+    pub const IMAGE_PLANE_BUFFER_QUEUE: &str = "image_depth_plane_buffer_copy_graphics_queue";
     pub const IMAGE_STENCIL_CLEAR_QUEUE: &str = "image_stencil_clear_queue";
     pub const IMAGE_DEPTH_CLEAR_QUEUE: &str = "image_depth_clear_queue";
     /// A PRT depth/stencil upload needs the graphics capability of its recording family.

@@ -276,6 +276,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// destination's, so the planes need the same texel size). Levels and layers both hold, over the part of each level
     /// both have. False: nothing was copied (the texel sizes differ, or no plane can be copied).
     fn copy_plane(&mut self, io: &mut Io<'_>, src: Img, src_plane: (vk::ImageAspectFlags, u32), dst: Img, dst_plane: (vk::ImageAspectFlags, u32)) -> bool {
+        depthcopy::scoped(io, |io| Ok(self.copy_plane_in(io, src, src_plane, dst, dst_plane))).unwrap_or(false)
+    }
+
+    fn copy_plane_in(&mut self, io: &mut Io<'_>, src: Img, src_plane: (vk::ImageAspectFlags, u32), dst: Img, dst_plane: (vk::ImageAspectFlags, u32)) -> bool {
         let bytes = u64::from(src_plane.1);
         // A multisampled image takes no buffer copy (Vulkan: `vkCmdCopyImageToBuffer` and `vkCmdCopyBufferToImage` need a one-sample image).
         if bytes == 0 || src_plane.1 != dst_plane.1 || src.samples > 1 || dst.samples > 1 {
@@ -298,8 +302,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if at == 0 {
             return false;
         }
+        // A depth or stencil plane's buffer copy is graphics-only work (VUID-vkCmdCopyBufferToImage-commandBuffer-07739, VUID-vkCmdCopyImageToBuffer-commandBuffer-10216):
+        // where a live compute queue's device offers no side batch nothing is copied (the caller's named arena fallback).
+        let plane_copy = depthcopy::is_plane(src_plane.0) || depthcopy::is_plane(dst_plane.0);
+        if plane_copy && depthcopy::gate(&*io.rec).is_err() {
+            return false;
+        }
         let c = self.device();
         let Ok(buffer) = self.scratch_for(io, at) else { return false };
+        if plane_copy && depthcopy::open(&mut *io.rec).is_err() {
+            return false;
+        }
         io.rec.image_use(src.image, src.aspect, Use::TransferSrc);
         io.rec.image_use(dst.image, dst.aspect, Use::TransferDst);
         let cmd = io.rec.cmd();

@@ -1553,6 +1553,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// of the others, one layout use of the image and one buffer-to-image copy per source buffer. Nothing is recorded before every cell's
     /// source is known to be readable, so a refusal leaves no half-served image.
     pub(super) fn refill_run(&mut self, io: &mut Io<'_>, base: u64, plan: Plan) -> Result<(), &'static str> {
+        depthcopy::scoped(io, |io| self.refill_run_in(io, base, plan))
+    }
+
+    fn refill_run_in(&mut self, io: &mut Io<'_>, base: u64, plan: Plan) -> Result<(), &'static str> {
         for r in &plan.sync {
             self.refills.refill.sync_for = Some(base);
             let synced = self.sync_to_arena_of(io, *r);
@@ -1608,6 +1612,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             (e.image, e.aspect, copy_aspect)
         };
+        // The copies into a depth or stencil plane are graphics-only work (VUID-vkCmdCopyBufferToImage-commandBuffer-07739): the offer before anything is recorded,
+        // the side batch right before the image is used.
+        if depthcopy::is_plane(copy_aspect) {
+            depthcopy::gate(&*io.rec)?;
+        }
         let c = self.device();
         let (mut device_stage, mut bytes) = (None, 0u64);
         if !device.is_empty() {
@@ -1660,6 +1669,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             host_stage = Some((buffer, cpu_regions));
         }
         // The image is written by the copies below: one use, after the kernel's barrier (`super::gpudetile::record`).
+        if depthcopy::is_plane(copy_aspect) {
+            depthcopy::open(&mut *io.rec)?;
+        }
         io.rec.image_use(image, aspect, Use::TransferDst);
         let cmd = io.rec.cmd();
         if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {

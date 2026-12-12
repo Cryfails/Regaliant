@@ -2002,6 +2002,9 @@ fn admit_saved_target_color<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_,
 }
 
 pub(super) const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_before_recording";
+/// A partial metadata fill's clear (a render pass and `vkCmdClearAttachments`: VUID-vkCmdBeginRendering-commandBuffer-cmdpool, VUID-vkCmdClearAttachments-commandBuffer-cmdpool)
+/// on a live compute queue whose device offers no graphics side batch (`Recorder::graphics_work_offered`): the fill stays the named hole.
+pub(super) const COLOR_CLEAR_QUEUE: &str = "color_attachment_clear_graphics_queue";
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn bind_color(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {

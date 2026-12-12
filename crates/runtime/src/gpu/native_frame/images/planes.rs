@@ -776,6 +776,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The copy of [`NativeImages::depth_plane_to_colour`]: the `aspect` (depth or stencil) of `old` into the colour image now held
     /// at `base`.
     fn export_plane(&mut self, io: &mut Io<'_>, old: &mut Entry, base: u64, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
+        depthcopy::scoped(io, |io| self.export_plane_in(io, old, base, aspect))
+    }
+
+    fn export_plane_in(&mut self, io: &mut Io<'_>, old: &mut Entry, base: u64, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
         let Some(new) = self.active.surfaces.get(&base) else { return Err(name::IMAGE_CREATE) };
         // The plane goes through a buffer: Vulkan's buffer copies take a one-sample image only. A multisampled plane moves sample for
         // sample instead (`plane_msaa.rs`).
@@ -796,11 +800,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // One region per level; every layer of the plane, the stencil plane's too (one stencil layer per depth layer).
         let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);
+        // The copy of the depth or stencil plane into the buffer is graphics-only work (VUID-vkCmdCopyImageToBuffer-commandBuffer-10216, and the copy back
+        // VUID-vkCmdCopyBufferToImage-commandBuffer-07739): the offer first, the side batch right before the first use of the images.
+        depthcopy::gate(&*io.rec)?;
         let c = self.device();
         let buffer = self.scratch_for(io, bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
             name::IMAGE_UPLOAD
         })?;
+        depthcopy::open(&mut *io.rec)?;
         io.rec.image_use(old.image, old.aspect, Use::TransferSrc);
         io.rec.image_use(new_image, new_aspect, Use::TransferDst);
         let regions = |aspect_mask| -> Vec<vk::BufferImageCopy> { spans.iter().map(|&(level, offset, extent)| vk::BufferImageCopy::default()
@@ -819,6 +827,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     fn import_plane(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &mut Entry) -> Result<(), &'static str> {
+        depthcopy::scoped(io, |io| self.import_plane_in(io, t, plane, old))
+    }
+
+    fn import_plane_in(&mut self, io: &mut Io<'_>, t: &TargetSpec, plane: PlaneOf, old: &mut Entry) -> Result<(), &'static str> {
         let aspect = match plane {
             PlaneOf::Depth => vk::ImageAspectFlags::DEPTH,
             PlaneOf::Stencil => vk::ImageAspectFlags::STENCIL,
@@ -842,10 +854,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (new_image, new_aspect) = (new.image, new.aspect);
         let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);
         let c = self.device();
+        depthcopy::gate(&*io.rec)?;
         let buffer = self.scratch_for(io, bytes).map_err(|e| {
             crate::warn!("native images: plane copy buffer {bytes} bytes: {e}");
             name::IMAGE_UPLOAD
         })?;
+        depthcopy::open(&mut *io.rec)?;
         io.rec.image_use(old.image, vk::ImageAspectFlags::COLOR, Use::TransferSrc);
         io.rec.image_use(new_image, new_aspect, Use::TransferDst);
         let regions = |aspect_mask| -> Vec<vk::BufferImageCopy> { spans.iter().map(|&(level, offset, extent)| vk::BufferImageCopy::default()

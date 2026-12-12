@@ -251,3 +251,183 @@ fn side2_every_graphics_only_site_asks_the_offer_and_opens_its_own_batch() {
     assert_eq!(restore.matches("graphics_scoped(rec, |rec|").count(), 3, "clear regions twice, the draws once");
     assert!(restore.contains("io.rec.side_scope_begin();\n        self.restore_saved_depth_in(io, p, e);"));
 }
+
+// ---- third pass (piece fixlive8c): the graphics-only commands the second pass listed (FL8B-11) ----
+//
+// The sample-masked attachment pass of a multisample move (vkCmdBeginRendering: VUID-vkCmdBeginRendering-commandBuffer-cmdpool), the copy between a depth
+// plane's scratch and the depth aspect of a multisample image (VUID-vkCmdCopyImage-commandBuffer-12449) and the clears of a partial metadata fill
+// (vkCmdClearAttachments: VUID-vkCmdClearAttachments-commandBuffer-cmdpool, inside a render pass: VUID-vkCmdBeginRendering-commandBuffer-cmdpool): the pool
+// "must support VK_QUEUE_GRAPHICS_BIT operations". Each site asks `graphics_work_offered` first (a named refusal where the device offers none) and opens the
+// side batch with `graphics_work` inside its own scope right before it records.
+
+#[test]
+fn side3_the_msaa_move_sites_follow_the_offer_and_open_one_scope_each() {
+    use crate::gpu::native_frame::images::msaamove::{attach_pass, copy_layer, queue_gate};
+    use crate::gpu::native_frame::issue::seam::graphics_scoped;
+    let unapplied = crate::gpu::native_frame::images::name::IMAGE_MEMORY_WRITE_NOT_APPLIED;
+    let refused = crate::gpu::native_frame::images::name::IMAGE_MSAA_MOVE_QUEUE;
+    let color = vk::ImageAspectFlags::COLOR;
+    for offer in [Offer::Graphics, Offer::Side, Offer::None] {
+        // The gate: every device report but "none" passes; it records nothing and opens nothing.
+        let rec = SideRecorder::new(offer);
+        assert_eq!(queue_gate(&rec), if offer == Offer::None { Err(refused) } else { Ok(()) }, "{offer:?}");
+        assert_eq!((rec.begun, rec.opened), (0, 0), "{offer:?}: the gate opens nothing");
+        // The recorder hands out no command buffer (a made-up device report): an offered site ends in the old name, a refused one in the new name.
+        let (want, batches) = match offer {
+            Offer::Graphics => (unapplied, 0),
+            Offer::Side => (unapplied, 1),
+            Offer::None => (refused, 0),
+        };
+        let mut rec = SideRecorder::new(offer);
+        let r = graphics_scoped(&mut rec, |rec| attach_pass(rec, vk::Image::null(), color, &[]));
+        assert_eq!(r, Err(want), "attachment pass, {offer:?}");
+        assert_eq!((rec.begun, rec.opened, rec.ended, rec.scopes), (1, batches, batches, 0), "attachment pass, {offer:?}");
+        for to_depth in [true, false] {
+            let mut rec = SideRecorder::new(offer);
+            let r = graphics_scoped(&mut rec, |rec| copy_layer(rec, vk::Image::null(), vk::Image::null(), vk::ImageAspectFlags::DEPTH, 0, (8, 8), to_depth));
+            assert_eq!(r, Err(want), "depth copy to_depth {to_depth}, {offer:?}");
+            assert_eq!((rec.begun, rec.opened, rec.ended, rec.scopes), (1, batches, batches, 0), "depth copy to_depth {to_depth}, {offer:?}");
+            assert!(!rec.side_open);
+        }
+        // The scope is the caller's: the attachment pass and the copy of one layer in one scope share one side batch.
+        let mut rec = SideRecorder::new(offer);
+        let r = graphics_scoped(&mut rec, |rec| {
+            let first = attach_pass(rec, vk::Image::null(), color, &[]);
+            let second = copy_layer(rec, vk::Image::null(), vk::Image::null(), vk::ImageAspectFlags::DEPTH, 0, (8, 8), true);
+            assert_eq!(first, Err(want));
+            second
+        });
+        assert_eq!(r, Err(want));
+        assert_eq!((rec.opened, rec.ended), (batches, batches), "{offer:?}: one batch for both");
+    }
+    // Outside a scope a compute queue cannot open one: the work refuses by its new name and nothing is opened.
+    for site in 0..2 {
+        let mut rec = SideRecorder::new(Offer::Side);
+        let r = if site == 0 { attach_pass(&mut rec, vk::Image::null(), color, &[]) }
+            else { copy_layer(&mut rec, vk::Image::null(), vk::Image::null(), vk::ImageAspectFlags::DEPTH, 0, (8, 8), true) };
+        assert_eq!(r, Err(refused), "site {site}");
+        assert_eq!(rec.opened, 0);
+    }
+}
+
+#[test]
+fn side3_the_partial_fill_clears_follow_the_offer_and_open_one_scope() {
+    use crate::gpu::native_frame::images::partclear::record_partial_clears;
+    use crate::gpu::native_frame::issue::seam::graphics_scoped;
+    let unapplied = crate::gpu::native_frame::images::target_spec::COLOR_CLEAR_CHANGED;
+    let refused = crate::gpu::native_frame::images::target_spec::COLOR_CLEAR_QUEUE;
+    for offer in [Offer::Graphics, Offer::Side, Offer::None] {
+        let (want, batches) = match offer {
+            Offer::Graphics => (unapplied, 0),
+            Offer::Side => (unapplied, 1),
+            Offer::None => (refused, 0),
+        };
+        let mut rec = SideRecorder::new(offer);
+        let r = graphics_scoped(&mut rec, |rec| record_partial_clears(rec, vk::Image::null(), vk::ImageAspectFlags::COLOR, (8, 8), &[], &[]));
+        assert_eq!(r, Err(want), "{offer:?}");
+        assert_eq!((rec.begun, rec.opened, rec.ended, rec.scopes), (1, batches, batches, 0), "{offer:?}");
+        assert!(!rec.side_open);
+    }
+}
+
+/// Every command of these sites is recorded through the helper that opens the batch, and every caller asks the offer first.
+#[test]
+fn side3_the_unguarded_sites_are_all_routed() {
+    let mv = include_str!("../msaamove.rs").replace("\r\n", "\n");
+    let part = include_str!("../partclear.rs").replace("\r\n", "\n");
+    let attach = include_str!("../msaaattach.rs").replace("\r\n", "\n");
+    // msaamove: one `graphics_utility_cmd` (the attachment pass, in `attach_pass`) and one `cmd_copy_image` (`copy_layer`), both asking `graphics_work` first.
+    assert_eq!(mv.matches("graphics_utility_cmd()").count(), 1);
+    assert_eq!(mv.matches("cmd_copy_image(").count(), 1);
+    assert_eq!(mv.matches("let graphics = rec.graphics_work();").count(), 2);
+    assert_eq!(mv.matches("msaaattach::record_store(").count(), 1, "only `attach_pass` records the pass");
+    // The gates: the colour image's attachment arm, the depth plane's store, the depth plane's load.
+    assert_eq!(mv.matches("queue_gate(&*io.rec)?;").count(), 3);
+    // Every route to the pass and the copy is inside a scope: the colour store, the depth store (storage and attachment ways, the planes copy), the load.
+    assert_eq!(mv.matches("graphics_scoped(&mut *io.rec, |rec|").count(), 5);
+    // partclear: the clears are recorded by `record_partial_clears` only, behind the gate and a scope.
+    assert_eq!(part.matches("graphics_utility_cmd()").count(), 1);
+    assert_eq!(part.matches("cmd_clear_attachments(").count(), 1);
+    assert_eq!(part.matches("io.rec.graphics_work_offered()").count(), 1);
+    assert_eq!(part.matches("graphics_scoped(&mut *io.rec, |rec| record_partial_clears(").count(), 1);
+    assert!(!part.contains("io.rec.graphics_utility_cmd()"));
+    // msaaattach records into the buffer its caller gives it and opens nothing itself: its only caller is `attach_pass`.
+    assert!(attach.contains("record_store(cb: vk::CommandBuffer"));
+    assert!(!attach.contains("graphics_utility_cmd") && !attach.contains(".cmd()"));
+}
+
+/// A depth or stencil plane's buffer copy (VUID-vkCmdCopyBufferToImage-commandBuffer-07739, VUID-vkCmdCopyImageToBuffer-commandBuffer-10216): the plane regrow's
+/// export and import, the stand-in's plane copy, the refill and the write back of a depth image. Each wraps its function in `depthcopy::scoped`, asks `gate`
+/// before it records and `open` right before its first use of an image.
+#[test]
+fn side3_the_depth_plane_buffer_copies_follow_the_offer() {
+    use crate::gpu::native_frame::images::depthcopy::{QUEUE, gate, is_plane, open, scoped};
+    use crate::gpu::native_frame::issue::seam::{Hole, HoleSink, fakes::OneRun};
+    struct Sink;
+    impl HoleSink for Sink {
+        fn hole(&mut self, _h: Hole) {}
+    }
+    assert!(is_plane(vk::ImageAspectFlags::DEPTH) && is_plane(vk::ImageAspectFlags::STENCIL));
+    assert!(!is_plane(vk::ImageAspectFlags::COLOR), "a colour copy needs no graphics pool");
+    let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+    for offer in [Offer::Graphics, Offer::Side, Offer::None] {
+        let rec = SideRecorder::new(offer);
+        assert_eq!(gate(&rec), if offer == Offer::None { Err(QUEUE) } else { Ok(()) }, "{offer:?}");
+        assert_eq!(QUEUE, "image_depth_plane_buffer_copy_graphics_queue");
+        // `open` outside a scope: a graphics queue yes; a compute queue has no scope to open one in.
+        let mut rec = SideRecorder::new(offer);
+        assert_eq!(open(&mut rec), if offer == Offer::Graphics { Ok(()) } else { Err(QUEUE) }, "{offer:?}");
+        assert_eq!(rec.opened, 0);
+        // Inside a scope the copy opens one batch, on a compute queue that offers it; two copies of the scope share it; it closes with the scope.
+        let mut rec = SideRecorder::new(offer);
+        let mut holes = Sink;
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let r = scoped(&mut io, |io| {
+            let first = open(&mut *io.rec);
+            let second = open(&mut *io.rec);
+            assert_eq!(first, second);
+            first
+        });
+        assert_eq!(r, if offer == Offer::None { Err(QUEUE) } else { Ok(()) }, "{offer:?}");
+        let want = u32::from(offer == Offer::Side);
+        assert_eq!((rec.begun, rec.opened, rec.ended, rec.scopes), (1, want, want, 0), "{offer:?}");
+        assert!(!rec.side_open);
+        // A call that copies nothing (a colour plane, a refusal before the copy) opens no batch at any report.
+        let mut rec = SideRecorder::new(offer);
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        assert_eq!(scoped(&mut io, |_| Ok(7)), Ok(7));
+        assert_eq!((rec.begun, rec.opened, rec.ended), (1, 0, 0), "{offer:?}");
+        let mut rec = SideRecorder::new(offer);
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        assert_eq!(scoped(&mut io, |_| Err::<(), _>("before_the_copy")), Err("before_the_copy"));
+        assert_eq!((rec.opened, rec.ended, rec.scopes), (0, 0, 0), "{offer:?}");
+    }
+}
+
+/// Each site routes through the helpers, and none of the buffer copies of a depth or stencil plane is left outside them.
+#[test]
+fn side3_every_depth_plane_buffer_copy_site_is_routed() {
+    let planes = include_str!("../planes.rs").replace("\r\n", "\n");
+    let standin = include_str!("../standin.rs").replace("\r\n", "\n");
+    let refill = include_str!("../refill.rs").replace("\r\n", "\n");
+    let sync = include_str!("../guestsync.rs").replace("\r\n", "\n");
+    // planes: the export's and the import's copies (two gates, two opens, two scopes), standin: one each, refill: one scope, a gate and an open, guestsync likewise.
+    assert_eq!(planes.matches("depthcopy::gate(&*io.rec)?;").count(), 2);
+    assert_eq!(planes.matches("depthcopy::open(&mut *io.rec)?;").count(), 2);
+    assert_eq!(planes.matches("depthcopy::scoped(io, |io| self.").count(), 2);
+    assert_eq!(standin.matches("depthcopy::gate(&*io.rec).is_err()").count(), 1);
+    assert_eq!(standin.matches("depthcopy::open(&mut *io.rec).is_err()").count(), 1);
+    assert_eq!(standin.matches("depthcopy::scoped(io, |io| Ok(self.copy_plane_in(").count(), 1);
+    assert_eq!(refill.matches("depthcopy::scoped(io, |io| self.refill_run_in(").count(), 1);
+    assert_eq!(refill.matches("depthcopy::gate(&*io.rec)?;").count(), 1);
+    assert_eq!(refill.matches("depthcopy::open(&mut *io.rec)?;").count(), 1);
+    assert_eq!(sync.matches("depthcopy::scoped(io, |io| self.sync_to_arena_in(").count(), 1);
+    assert_eq!(sync.matches("depthcopy::gate(&*io.rec)?;").count(), 1);
+    assert_eq!(sync.matches("depthcopy::open(&mut *io.rec)?;").count(), 1);
+    // The gate of each comes before the first command of its function, the open before its first image use.
+    let before = |text: &str, first: &str, second: &str| text.find(first).unwrap() < text.find(second).unwrap();
+    assert!(before(&planes, "depthcopy::gate(&*io.rec)?;", "io.rec.image_use(old.image, old.aspect, Use::TransferSrc);"));
+    assert!(before(&planes, "depthcopy::open(&mut *io.rec)?;", "io.rec.image_use(old.image, old.aspect, Use::TransferSrc);"));
+    assert!(before(&refill, "depthcopy::open(&mut *io.rec)?;", "io.rec.image_use(image, aspect, Use::TransferDst);"));
+    assert!(before(&sync, "depthcopy::open(&mut *io.rec)?;", "io.rec.image_use(cp.image, cp.aspect, Use::TransferSrc);"));
+}

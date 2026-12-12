@@ -14,7 +14,8 @@
 //! [`metaclear::AREA_RECT_CAP`] rectangles), and one rendering instance with the rectangles' clears for each array slice the fill reaches.
 
 use super::*;
-use super::target_spec::{COLOR_CLEAR_CHANGED, MetaBind, target_fill_placement, MetaKind, TargetSpec, cmask_geometry_of, dcc_geometry_of, proven_clear_words};
+use crate::gpu::native_frame::issue::seam::graphics_scoped;
+use super::target_spec::{COLOR_CLEAR_CHANGED, COLOR_CLEAR_QUEUE, MetaBind, target_fill_placement, MetaKind, TargetSpec, cmask_geometry_of, dcc_geometry_of, proven_clear_words};
 
 /// One piece of a partial fill, decided.
 pub(super) struct PartialPiece {
@@ -108,6 +109,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // The views and the command first: nothing is changed unless every instance can be recorded.
         let mut views = Vec::new();
+        let (image, aspect);
         {
             let e = self.active.surfaces.get_mut(&t.base).expect("held colour target");
             for piece in &plan {
@@ -123,41 +125,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     views.push((r.layer, Self::view_in(e, t.base, key)?));
                 }
             }
-            io.rec.image_use(e.image, e.aspect, Use::Color);
-        }
-        let cmd = io.rec.graphics_utility_cmd();
-        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(COLOR_CLEAR_CHANGED)) {
-            return Err(why);
+            (image, aspect) = (e.image, e.aspect);
         }
         let (width, height) = {
             let e = &self.active.surfaces[&t.base];
             (e.width, e.height)
         };
-        let d = &ctx().device;
-        for piece in &plan {
-            let Some(clear) = &piece.clear else { continue };
-            let mut at = 0;
-            while at < clear.rects.len() {
-                let layer = clear.rects[at].layer;
-                let end = clear.rects[at..].iter().position(|r| r.layer != layer).map_or(clear.rects.len(), |n| at + n);
-                let view = views.iter().find(|(l, _)| *l == layer).map(|(_, v)| *v).expect("a view was made for each layer");
-                let attachment = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
-                let info = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } })
-                    .layer_count(1).color_attachments(&attachment);
-                let clear_attachment = [vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: vk::ClearValue { color: clear.value } }];
-                let rects: Vec<vk::ClearRect> = clear.rects[at..end].iter().map(|r| vk::ClearRect {
-                    rect: vk::Rect2D { offset: vk::Offset2D { x: r.x as i32, y: r.y as i32 }, extent: vk::Extent2D { width: r.w, height: r.h } },
-                    base_array_layer: 0, layer_count: 1 }).collect();
-                // Vulkan Clear Commands: vkCmdClearAttachments clears all samples in the named rectangle; LOAD and STORE keep the rest of the image.
-                unsafe {
-                    d.cmd_begin_rendering(cmd, &info);
-                    d.cmd_clear_attachments(cmd, &clear_attachment, &rects);
-                    d.cmd_end_rendering(cmd);
-                }
-                at = end;
-            }
+        // A render pass and vkCmdClearAttachments need a pool that supports VK_QUEUE_GRAPHICS_BIT (VUID-vkCmdBeginRendering-commandBuffer-cmdpool,
+        // VUID-vkCmdClearAttachments-commandBuffer-cmdpool): a graphics queue records them as before; a live compute queue records them in a graphics side
+        // batch (`graphics_scoped`, one batch split per fill); where the device offers none, the named refusal (`color_attachment_clear_graphics_queue`).
+        if !io.rec.graphics_work_offered() {
+            return Err(COLOR_CLEAR_QUEUE);
         }
+        graphics_scoped(&mut *io.rec, |rec| record_partial_clears(rec, image, aspect, (width, height), &plan, &views))?;
         // The ledger and the frame's text: each rectangle is written, each piece named.
         for piece in plan {
             let f = piece.fill;
@@ -187,6 +167,44 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         Ok(())
     }
+}
+
+/// The partial fill's clears of `plan`, recorded inside the caller's `graphics_scoped` scope: `graphics_work` opens the side batch of a live compute queue
+/// before the image is used (nothing of the fill was recorded before it). A graphics queue and a replay recorder: the same calls, in the same order.
+/// Cost: one rendering instance and one `vkCmdClearAttachments` per layer run of each clearing piece; on a live compute queue one batch split for the fill.
+pub(in crate::gpu::native_frame::images) fn record_partial_clears(rec: &mut dyn Recorder, image: vk::Image, aspect: vk::ImageAspectFlags, (width, height): (u32, u32), plan: &[PartialPiece], views: &[(u32, vk::ImageView)]) -> Result<(), &'static str> {
+    let graphics = rec.graphics_work();
+    rec.image_use(image, aspect, Use::Color);
+    let cmd = rec.graphics_utility_cmd();
+    if let Some(why) = rec.failed().or_else(|| (!graphics).then_some(COLOR_CLEAR_QUEUE)).or_else(|| (cmd == vk::CommandBuffer::null()).then_some(COLOR_CLEAR_CHANGED)) {
+        return Err(why);
+    }
+    let d = &ctx().device;
+    for piece in plan {
+        let Some(clear) = &piece.clear else { continue };
+        let mut at = 0;
+        while at < clear.rects.len() {
+            let layer = clear.rects[at].layer;
+            let end = clear.rects[at..].iter().position(|r| r.layer != layer).map_or(clear.rects.len(), |n| at + n);
+            let view = views.iter().find(|(l, _)| *l == layer).map(|(_, v)| *v).expect("a view was made for each layer");
+            let attachment = [vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+            let info = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width, height } })
+                .layer_count(1).color_attachments(&attachment);
+            let clear_attachment = [vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: vk::ClearValue { color: clear.value } }];
+            let rects: Vec<vk::ClearRect> = clear.rects[at..end].iter().map(|r| vk::ClearRect {
+                rect: vk::Rect2D { offset: vk::Offset2D { x: r.x as i32, y: r.y as i32 }, extent: vk::Extent2D { width: r.w, height: r.h } },
+                base_array_layer: 0, layer_count: 1 }).collect();
+            // Vulkan Clear Commands: vkCmdClearAttachments clears all samples in the named rectangle; LOAD and STORE keep the rest of the image.
+            unsafe {
+                d.cmd_begin_rendering(cmd, &info);
+                d.cmd_clear_attachments(cmd, &clear_attachment, &rects);
+                d.cmd_end_rendering(cmd);
+            }
+            at = end;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

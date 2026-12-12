@@ -693,6 +693,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// See [`ImageStore::sync_to_arena`].
     pub(super) fn sync_to_arena_of(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
+        depthcopy::scoped(io, |io| self.sync_to_arena_in(io, r))
+    }
+
+    fn sync_to_arena_in(&mut self, io: &mut Io<'_>, r: GuestRange) -> Result<u32, &'static str> {
         let plan = self.guest_sync_check::<true, false>(io.arena, r).value?;
         if plan.is_empty() {
             return Ok(0);
@@ -775,6 +779,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let msaa = layout.msaa.as_deref().map(|ms| ms.frags);
             copies.push(ToSync { image: e.image, aspect: e.aspect, base: *base, first_layer: owed.first() == Some(&0), plane, merged, msaa, layers });
         }
+        // A depth or stencil plane read into the staging buffer is graphics-only work (VUID-vkCmdCopyImageToBuffer-commandBuffer-10216: the pool needs GRAPHICS): the
+        // offer before anything is recorded (a multisampled image's layers go by `msaamove`, which asks it itself).
+        let plane_copy = copies.iter().any(|cp| cp.msaa.is_none() && depthcopy::is_plane(cp.plane));
+        if plane_copy {
+            depthcopy::gate(&*io.rec)?;
+        }
         let c = self.device();
         // The multisampled layers are written in place by the fused kernel and stage nothing: a plan of them alone allocates no staging. Any other layer's
         // staging is a buffer of the staging list (`images/stagingpool.rs`): the write-back's copy target and tile kernel source, given back when the batch is done.
@@ -793,6 +803,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // (`image_use`); the arena ranges are declared written before the kernel writes them, so earlier readers and writers of the guest
         // memory are ordered before it and later readers after it (`buffer_use`), as every writing command declares its ranges.
         let mut jobs = Vec::new();
+        if plane_copy {
+            depthcopy::open(&mut *io.rec)?;
+        }
         for cp in &copies {
             // (A multisampled image is moved to the layout its route needs where it is read, `msaamove`.)
             if cp.msaa.is_none() {

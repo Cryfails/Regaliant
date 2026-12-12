@@ -156,6 +156,7 @@ fn stage_index(s: Stage) -> usize {
         Stage::Vertex => 0,
         Stage::Fragment => 1,
         Stage::Compute => 2,
+        Stage::MeshGs(_) => 0,
     }
 }
 

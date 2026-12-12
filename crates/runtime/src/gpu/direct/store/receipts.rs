@@ -189,6 +189,7 @@ fn stage_name(stage: Stage) -> &'static str {
         Stage::Vertex => "vs",
         Stage::Fragment => "fs",
         Stage::Compute => "cs",
+        Stage::MeshGs(_) => "gs",
     }
 }
 

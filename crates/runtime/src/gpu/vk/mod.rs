@@ -814,6 +814,9 @@ unsafe fn device_digest(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
             vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static> => stippled_smooth_lines,
             vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static> => primitive_topology_patch_list_restart,
             vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static> => depth_bias_exact,
+            vk::PhysicalDeviceIndexTypeUint8FeaturesKHR<'static> => index_type_uint8,
+            // The geometry set's mesh stage (`offer_mesh`): a device that enables it has another digest than one that does not (a store never moves between them).
+            vk::PhysicalDeviceMeshShaderFeaturesEXT<'static> => mesh_shader_queries,
         ).or_else(|| match s.as_raw() {
             // These local declarations each have one VkBool32 after the common header.
             1_000_582_000 => Some(BOOL),

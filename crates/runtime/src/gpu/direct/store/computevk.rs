@@ -99,7 +99,7 @@ pub(crate) fn replay_table_shader(
     let (words, seal, sites) = table_probe_words(code, spec)?;
     let stage = vk::ShaderStageFlags::COMPUTE;
     let layouts = [crate::gpu::native_frame::bindless::set_layout().map_err(|_| "table_probe_layout_unavailable")?];
-    let interface = Interface { set_layouts: &layouts, push_ranges: &crate::gpu::native_frame::bindless::PUSH_RANGE, layout_generation: 0 };
+    let interface = Interface { set_layouts: &layouts, push_ranges: crate::gpu::native_frame::bindless::push_range(), layout_generation: 0 };
     let required = required_lanes();
     let full = full_group(spec.cs_local_size, required) || spec.lane_pad;
     if full && required == 0 {
@@ -144,6 +144,7 @@ fn table_probe_stage(stage: rdna::translate::Stage) -> vk::ShaderStageFlags {
         Stage::Vertex => vk::ShaderStageFlags::VERTEX,
         Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+        Stage::MeshGs(_) => vk::ShaderStageFlags::MESH_EXT,
     }
 }
 
@@ -200,7 +201,7 @@ pub(crate) fn table_probe_words_for_draw(
         match spec.stage {
             rdna::translate::Stage::Vertex => limits.max_vertex_output_components,
             rdna::translate::Stage::Fragment => limits.max_fragment_input_components,
-            rdna::translate::Stage::Compute => 0,
+            rdna::translate::Stage::Compute | rdna::translate::Stage::MeshGs(_) => 0,
         }
     } else {
         0
@@ -305,7 +306,7 @@ fn layouts(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Result<(vk::Descrip
     let own = [set_layout];
     let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(if bindless { &both[..1] } else { &own })
-        .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] });
+        .push_constant_ranges(if bindless { crate::gpu::native_frame::bindless::push_range() } else { &[] });
     match unsafe { c.device.create_pipeline_layout(&info, None).map_err(vk_lost("vkCreatePipelineLayout")) } {
         Ok(layout) => Ok((set_layout, layout)),
         Err(e) => {
@@ -334,7 +335,7 @@ fn create(c: &runtime_vk::Ctx, d: &Device, program: &ComputeProgram, code_type: 
     let both = [table, set_layout];
     let interface = Interface {
         set_layouts: if bindless { &both[..1] } else { &both[1..] },
-        push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] },
+        push_ranges: if bindless { crate::gpu::native_frame::bindless::push_range() } else { &[] },
         layout_generation: 0,
     };
     let whole = whole_subgroups_for(program, required_lanes());
@@ -416,7 +417,7 @@ fn driver_input(c: &runtime_vk::Ctx, program: &ComputeProgram) -> Option<Vec<u8>
             bindings: program.bindings.iter().map(|b| (b.slot, b.kind as i32, b.count, b.stages, None)).collect(),
         }]
     };
-    let push: &[vk::PushConstantRange] = if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { &[] };
+    let push: &[vk::PushConstantRange] = if bindless { crate::gpu::native_frame::bindless::push_range() } else { &[] };
     super::reuse::dri(c, &super::reuse::StageInput {
         stage: vk::ShaderStageFlags::COMPUTE.as_raw(), next_stage: 0, full,
         subgroup: if full { Some(required_lanes()) } else { c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE).then_some(32) }, sets: &sets, push,

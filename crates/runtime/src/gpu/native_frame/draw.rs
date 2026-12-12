@@ -437,6 +437,21 @@ pub struct StageIo {
     /// The program has an export with no enabled channel to a colour target or MRTZ (`rdna::translate::exports_no_write`): the strict
     /// translation lowers it as a no-write export and the draw counts `export_enable_empty_color_no_write`.
     pub export_no_write: bool,
+    /// The stage is the mesh form of a geometry stage (`rdna::translate::Stage::MeshGs`): what the draw's launch and the device's mesh limits need of it.
+    pub mesh: Option<MeshStage>,
+}
+
+/// What a draw needs of the mesh form of a geometry stage besides its shader object (`StageIo::mesh`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshStage {
+    /// The class of primitive the program emits.
+    pub out: tr::MeshOut,
+    /// The stage's user words: the draw's words (`rdna::translate::meshgs::WORDS`) follow them in the SGPR data.
+    pub user_sgprs: u16,
+    /// Workgroup memory the program declares (dwords).
+    pub lds_dwords: u32,
+    /// Parameter exports the program makes (`Output::params`).
+    pub params: u32,
 }
 
 /// What the stage's own code says of the instance id (`StageIo::fetch`): whether it names the instance-id VGPR, made on the first ask and
@@ -562,6 +577,7 @@ impl StageIo {
             table_layouts: Default::default(),
             mrtz_alpha: false,
             export_no_write: false,
+            mesh: None,
         }
     }
 
@@ -685,6 +701,10 @@ impl StageIo {
             table_layouts: Default::default(),
             mrtz_alpha: tr::mrtz_alpha(insts),
             export_no_write: false,
+            mesh: match tr.spec.stage {
+                tr::Stage::MeshGs(out) => Some(MeshStage { out, user_sgprs: tr.spec.user_sgprs, lds_dwords: tr::meshgs::lds_dwords(tr.spec.cs_rsrc2), params: tr.out.params }),
+                _ => None,
+            },
         }
     }
 }
@@ -1332,6 +1352,11 @@ pub trait DrawDevice {
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState);
     /// Binds the draw's stages; `geometry` is the rect form's geometry object (null for every other draw: the slot is bound empty).
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT);
+    /// The mesh form of a geometry-set draw (`vgt_gs`): `mesh` is the shader object of the mesh stage, the vertex stage (and the geometry stage) are bound
+    /// empty, the pixel stage as `bind_shaders`. A device without the mesh stage records nothing (a draw never gets here without `caps().mesh`).
+    fn bind_mesh_shaders(&mut self, _cb: vk::CommandBuffer, _mesh: vk::ShaderEXT, _pixel: Option<vk::ShaderEXT>) {}
+    /// One mesh draw (`vkCmdDrawMeshTasksEXT(groups, instances, 1)`): the workgroups of the draw in x, its instances in y.
+    fn draw_mesh(&mut self, _cb: vk::CommandBuffer, _groups: u32, _instances: u32) {}
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]);
     /// The same writes for a program whose set layout is not a push layout (more descriptors than `maxPushDescriptors`
     /// guarantees, an image table's 64 images): written into a set allocated for the draw and bound. Refused by name when no
@@ -1755,8 +1780,19 @@ impl DrawDevice for VkDraw {
 
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT) {
         let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
-        let (stages, shaders, len) = graphics_binds(vertex, pixel, direct.capabilities.geometry_shader, geometry);
+        let (stages, shaders, len) = graphics_binds(vertex, pixel, direct.capabilities.geometry_shader, geometry, direct.capabilities.mesh.offered());
         unsafe { crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &stages[..len], &shaders[..len]) };
+    }
+
+    fn bind_mesh_shaders(&mut self, cb: vk::CommandBuffer, mesh: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
+        let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
+        let (stages, shaders, len) = mesh_binds(mesh, pixel, direct.capabilities.geometry_shader);
+        unsafe { crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &stages[..len], &shaders[..len]) };
+    }
+
+    fn draw_mesh(&mut self, cb: vk::CommandBuffer, groups: u32, instances: u32) {
+        let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
+        unsafe { crate::gpu::vk::defer::shader_state(cb, direct.shaders.fp(), crate::gpu::vk::defer::ShaderState::DrawMesh([groups, instances, 1])) };
     }
 
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
@@ -1795,14 +1831,14 @@ impl DrawDevice for VkDraw {
         bytes[32..40].copy_from_slice(&sgpr[1].to_le_bytes());
         bytes[40..48].copy_from_slice(&gate.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
-        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
+        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, super::bindless::push_range()[0].stage_flags, 0, &bytes) };
     }
 
     fn push_sgpr_bases(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, bases: [u32; 2]) {
         let mut bytes = [0u8; 8];
         bytes[..4].copy_from_slice(&bases[0].to_le_bytes());
         bytes[4..].copy_from_slice(&bases[1].to_le_bytes());
-        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &bytes) };
+        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT | crate::gpu::offer_mesh::graphics_stages(), 0, &bytes) };
     }
 
     fn draw(&mut self, cb: vk::CommandBuffer, vertices: u32, instances: u32) {
@@ -2183,6 +2219,8 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     // (Every decoded `Targets` has an area: its attachments', or the scissors' for a draw with none. A default value has none.)
     let area = t.area().ok_or(targets::refusal::TARGET_SIZE)?;
     let prim = regs.get(Space::Uc, 0x242) & 0x3F;
+    // A geometry draw (GS_EN, bit 5 of VGT_SHADER_STAGES_EN) rasterizes the geometry shader's output class (`vgt_gs::raster_prim`); one AND for every other draw.
+    let prim = if ctx(regs, 0x28B54) & 0x20 != 0 { vgt_gs::raster_prim(ctx(regs, 0x28A6C), prim) } else { prim };
     let topology = if SEAL && regs.proven_addr(0x30908) && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.topology", 0, None))
     {
@@ -4433,6 +4471,13 @@ struct Drawn {
 struct Place {
     range: GuestRange,
     buf: BufRef,
+}
+
+/// The mesh form's launch of a geometry draw (`Draw::mesh_launch`): the words after the stage's user words, and the groups and instances launched.
+struct MeshLaunch {
+    words: [u32; rdna::translate::meshgs::WORDS as usize],
+    groups: u32,
+    instances: u32,
 }
 
 /// What `draw_checked` recorded for a draw.
@@ -7574,6 +7619,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             return Ok(drawn);
         }
         // The hardware stages and input assembly the registers describe (`vgt`): refused by name when not the form the engine draws.
+        // A geometry word (an NGG GS program) gives the shader the translator builds as a mesh stage (`rdna::translate::meshgs`): the stage
+        // preparation makes it from the stage word (`stagedecode`), and the draw binds it as a mesh shader and launches it (`mesh_draw`).
         vgt::gate(c.regs, proof.indexed())?;
         let pops = targets::pops_request(targets::ctx(c.regs, targets::DB_SHADER_CONTROL))?
             .resolve_with::<OBSERVE>(|| self.dev.pixel_interlock(), shadow.as_deref_mut())?;
@@ -8442,10 +8489,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
             None => program,
         };
+        // The geometry set: the mesh form's launch and the draw's words (`mesh_launch`), refused by name where the device or the draw has none. A draw of
+        // any other stage pays one `Option` test.
+        let mesh = match pair.vertex.mesh {
+            None => None,
+            Some(m) => Some(self.mesh_launch(regs, c, pair, issue, &state, back.as_ref(), tgt, m, caps)?),
+        };
         // A rect-list draw (types 7 and 17) is drawn through the program's rect form: its vertex object and the geometry object that adds the
         // fourth corner (`rect_form`). One hash lookup per rect draw; nothing for any other draw.
         let rect_formed: Arc<GraphicsProgram>;
-        let program: &GraphicsProgram = if is_rect_list(regs) {
+        let program: &GraphicsProgram = if is_rect_list(regs) && pair.vertex.mesh.is_none() {
             if WHAT_IF {
                 return Err(refusal::RECT_LIST_WHAT_IF);
             }
@@ -8809,7 +8862,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             self.dev.resolve_joins(cb, stamp, job_count, cx.ring, runs, cx.unrun.records_uses())
         });
         let mut resolver_launches = 0;
-        let mut table_probes = if WHAT_IF && cx.unrun.run_all()
+        // (A mesh draw has no table probe: the probe shaders are vertex and fragment stages.)
+        let mut table_probes = if WHAT_IF && cx.unrun.run_all() && mesh.is_none()
             && let Some(visit) = &mut shadow
         {
             let multi_record = match issue {
@@ -8985,6 +9039,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let Some(io) = io else { continue };
             watch.stage(if si == 0 { "vertex" } else { "pixel" });
             let mut data = io.sgpr_data.clone();
+            // The mesh form's draw words follow the stage's user words (`rdna::translate::meshgs::word`).
+            if si == 0 && let (Some(m), Some(launch)) = (io.mesh, &mesh) {
+                let at = usize::from(m.user_sgprs);
+                if data.len() < at + launch.words.len() {
+                    data.resize(at + launch.words.len(), 0);
+                }
+                data[at..at + launch.words.len()].copy_from_slice(&launch.words);
+            }
             let mut sgpr_item = None;
             let mut stage_writes: Vec<DescWrite> = Vec::new();
             // `stagedecode::sgpr_block` ends at `tr::bind_info_offset`. Keep space through the translator's fixed layout
@@ -9814,7 +9876,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             None
         };
-        self.dev.bind_shaders(cb, program.vertex, pixel, program.geometry.unwrap_or_default());
+        if mesh.is_some() {
+            // The stored shader object of a geometry program is its mesh form: bound as the mesh stage, the vertex and geometry stages empty.
+            self.dev.bind_mesh_shaders(cb, program.vertex, pixel);
+        } else {
+            self.dev.bind_shaders(cb, program.vertex, pixel, program.geometry.unwrap_or_default());
+        }
         if OBSERVE && let Some(visit) = &mut shadow {
             visit.scope.translation_draw.bound = true;
             allwhy::what_if::translation_seal::adopted_graphics(
@@ -9897,7 +9964,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         let first = first_instance_of(issue, pair);
-        self.record_draw::<WHAT_IF>(cb, c, issue, first, indirect_at,
+        let launch = mesh.as_ref().map(|m| (m.groups, m.instances));
+        self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at,
             table_recording.as_mut(), shadow.as_deref_mut());
         if OBSERVE {
             evidence.as_deref_mut().expect("run-all evidence").evaluated("draw_recording:state_and_descriptor_record");
@@ -9909,7 +9977,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let (_, front) = self.last.take().expect("the front face's state was just set");
             self.dev.set_state(cb, Some(&front), &back);
             self.last = Some((cb, back));
-            self.record_draw::<WHAT_IF>(cb, c, issue, first, indirect_at,
+            self.record_draw::<WHAT_IF>(cb, c, issue, first, launch, indirect_at,
                 table_recording.as_mut(), shadow.as_deref_mut());
         }
         let group = self.group.as_mut().expect("a group is open");
@@ -10019,10 +10087,74 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         Ok(if split { Recorded::Split } else { Recorded::Drawn })
     }
 
+    /// The geometry set's launch (`rdna::translate::meshgs`): the group size P from the draw's subgroup registers (`vgt_gs::prims_per_group`), the
+    /// device's own limits (`MeshOffer::stop`, `fits`), the input primitives of the draw and the words the shader reads (`vgt_gs::draw_words`, written after the
+    /// stage's user words in its SGPR data). Each stop is a named refusal; nothing is dropped. Cost: about 10 bit operations and 6 min or divisions, one
+    /// device address for an indexed draw, no allocation; a draw with no geometry stage never gets here.
+    #[allow(clippy::too_many_arguments)]
+    fn mesh_launch(&mut self, regs: &Regs, c: &CommandCtx<'_>, pair: &StagePair, issue: &Issue, state: &EmitState, back: Option<&EmitState>,
+        tgt: &Targets, m: MeshStage, caps: Capabilities,
+    ) -> Result<MeshLaunch, &'static str> {
+        use super::draw::vgt_gs::{self as gs};
+        let lanes = if pair.vertex.wave64 { 64 } else { 32 };
+        // The forms the mesh route has no draw for.
+        if state.polygon_mode != vk::PolygonMode::FILL || back.is_some_and(|b| b.polygon_mode != vk::PolygonMode::FILL) {
+            return Err(gs::POLYGON_MODE);
+        }
+        let restart = super::drawstate::restart(targets::ctx(regs, 0x28A94), issue.indexed());
+        let input = gs::input(regs.get(Space::Uc, 0x242) & 0x3F, restart)?;
+        // GE_INDX_OFFSET is added to every vertex index (`index_offset_of`): the base vertex of an indexed draw, the first vertex of one with no index buffer.
+        let offset = index_offset_of(regs) as u32;
+        let (vertices, index) = match issue {
+            Issue::Auto(v) => (*v, None),
+            // The primitive types that need a rewritten index range (restart, line loop) are refused by `gs::input` above; a rewrite that reaches here is named.
+            Issue::Generated { .. } | Issue::Indexed { rewrite: Some(_), .. } => return Err(gs::INDEX_REWRITE),
+            Issue::Indexed { ids: Some(_), .. } => return Err(gs::INSTANCE_IDS),
+            Issue::Indexed { ty, index, count, .. } => {
+                use rdna::translate::meshgs::word::{KIND_U16, KIND_U32, KIND_U8};
+                let kind = match *ty {
+                    vk::IndexType::UINT16 => KIND_U16,
+                    vk::IndexType::UINT32 => KIND_U32,
+                    vk::IndexType::UINT8_EXT => KIND_U8,
+                    _ => return Err(gs::INDEX_ADDRESS),
+                };
+                let address = self.dev.address_of(index.buf.buffer)?.checked_add(index.buf.offset).ok_or(gs::INDEX_ADDRESS)?;
+                (*count, Some(gs::IndexSource { address, kind, first: 0, base_vertex: offset, count: *count }))
+            }
+            Issue::Indirect { .. } => return Err(gs::INDIRECT_DRAW),
+        };
+        let per_group = gs::prims_per_group(lanes, input.corners, gs::Sizing::of(regs))?;
+        let (groups, instances) = gs::launch(input, per_group, vertices, c.num_instances)?;
+        // The device's mesh limits against what the program declares: every stop names the fact the device lacks (`offer_mesh`). The component counts
+        // are an upper bound (4 position, 1 point size, 8 clip and cull, 4 per parameter).
+        let need = crate::gpu::offer_mesh::MeshNeed {
+            lanes,
+            shared_bytes: m.lds_dwords * 4,
+            out_vertices: lanes,
+            out_primitives: lanes,
+            components_per_vertex: 13 + 4 * m.params,
+            components_per_primitive: 4,
+            layers: tgt.layered.unwrap_or(1),
+        };
+        if let Some(name) = caps.mesh.stop(&need) {
+            return Err(name);
+        }
+        if !caps.mesh.fits(groups, instances) {
+            return Err(crate::gpu::offer_mesh::GROUP_COUNT);
+        }
+        let words = gs::draw_words(input, per_group, state.provoking_last, vertices, offset, index, first_instance_of(issue, pair));
+        Ok(MeshLaunch { words, groups, instances })
+    }
+
     fn record_draw<const WHAT_IF: bool>(&mut self, cb: vk::CommandBuffer, c: &CommandCtx<'_>, issue: &Issue,
-        first: u32, indirect_at: Option<(vk::Buffer, u64, u64)>, mut table: Option<&mut GraphicsTableRecording>,
+        first: u32, mesh: Option<(u32, u32)>, indirect_at: Option<(vk::Buffer, u64, u64)>, mut table: Option<&mut GraphicsTableRecording>,
         mut visit: Option<&mut DrawVisit<'_>>,
     ) {
+        // The geometry set's mesh form: one launch of the draw's groups and instances (`mesh_launch`), no draw call of the issue's own.
+        if let Some((groups, instances)) = mesh {
+            DrawCall::Mesh { groups, instances }.record(&mut *self.dev, cb);
+            return;
+        }
         let limit = indexed_batch_limit(&*self.dev, issue);
         let closes = !WHAT_IF && loop_closes(issue, c.regs);
         if closes && let Issue::Indirect { index: Some((ty, p)), .. } = issue {
@@ -10610,12 +10742,31 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 /// rule holds for vkCmdDrawIndexed, vkCmdDrawIndirect and the other draw commands). The device enables geometryShader whenever the
 /// card has it (`Capabilities::geometry_shader`), so the stage is bound, empty (these programs have no geometry stage), in the
 /// same call as the other two: one more list word per bind, no extra command.
-fn graphics_binds(vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_shader: bool, geometry: vk::ShaderEXT) -> ([vk::ShaderStageFlags; 3], [vk::ShaderEXT; 3], usize) {
-    (
-        [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::GEOMETRY],
-        [vertex, pixel.unwrap_or_default(), geometry],
-        2 + usize::from(geometry_shader),
-    )
+///
+/// With the mesh stage enabled (`mesh_shader`, `Capabilities::mesh`), VUID-vkCmdDraw-None-08689 and the stages' rule for the mesh stage: the stage is
+/// bound null (a vertex draw is not a mesh draw), in the same call. `geometry` is the rect form's geometry object (null for every other draw).
+fn graphics_binds(vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_shader: bool, geometry: vk::ShaderEXT, mesh_shader: bool) -> ([vk::ShaderStageFlags; 4], [vk::ShaderEXT; 4], usize) {
+    binds_of(vertex, geometry, vk::ShaderEXT::null(), pixel, geometry_shader, mesh_shader)
+}
+
+/// The binds of a mesh draw (`vkCmdDrawMeshTasksEXT`): the mesh object, the vertex and geometry stages null, the pixel stage as for any draw.
+fn mesh_binds(mesh: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_shader: bool) -> ([vk::ShaderStageFlags; 4], [vk::ShaderEXT; 4], usize) {
+    binds_of(vk::ShaderEXT::null(), vk::ShaderEXT::null(), mesh, pixel, geometry_shader, true)
+}
+
+fn binds_of(vertex: vk::ShaderEXT, geometry: vk::ShaderEXT, mesh: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_shader: bool, mesh_shader: bool) -> ([vk::ShaderStageFlags; 4], [vk::ShaderEXT; 4], usize) {
+    let mut stages = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::GEOMETRY, vk::ShaderStageFlags::GEOMETRY];
+    let mut shaders = [vertex, pixel.unwrap_or_default(), geometry, vk::ShaderEXT::null()];
+    let mut len = 2;
+    if geometry_shader {
+        len += 1;
+    }
+    if mesh_shader {
+        stages[len] = vk::ShaderStageFlags::MESH_EXT;
+        shaders[len] = mesh;
+        len += 1;
+    }
+    (stages, shaders, len)
 }
 
 /// How a rendering instance uses its depth target, by its form (`DepthForm`): a plain attachment is a writable one, since the draws that
@@ -10805,6 +10956,8 @@ struct GraphicsTableProbe {
 pub(super) enum DrawCall {
     /// `offset`: GE_INDX_OFFSET (`index_offset_of`), added to every vertex index: Vulkan's `vertexOffset` (indexed) or `firstVertex` (not indexed).
     Direct { indexed: bool, vertices: u32, instances: u32, first: u32, offset: i32 },
+    /// `vkCmdDrawMeshTasksEXT(groups, instances, 1)`: the geometry set's mesh form (`mesh_launch`).
+    Mesh { groups: u32, instances: u32 },
     Indirect { indexed: bool, buffer: vk::Buffer, offset: u64, count: u32, stride: u32, count_offset: Option<u64> },
 }
 
@@ -10813,6 +10966,8 @@ impl DrawCall {
         use table_readback::Arguments;
         match self {
             Self::Direct { vertices, instances, .. } => Arguments::Draw { vertices, instances },
+            // (A mesh draw has no table probe: `draw_checked` makes none, `record_draw` never asks.)
+            Self::Mesh { groups, instances } => Arguments::Draw { vertices: groups, instances },
             Self::Indirect { buffer, offset, count, stride, count_offset, .. } =>
                 Arguments::DrawIndirect { buffer, offset, max_draws: count, stride, count_offset },
         }
@@ -10820,6 +10975,7 @@ impl DrawCall {
 
     pub(super) fn record(self, dev: &mut dyn DrawDevice, cb: vk::CommandBuffer) {
         match self {
+            Self::Mesh { groups, instances } => dev.draw_mesh(cb, groups, instances),
             // Offset 0 is the draws as they were recorded before the register was read (the same calls, nothing added).
             Self::Direct { indexed, vertices, instances, first, offset: 0 } => match (indexed, first) {
                 (true, 0) => dev.draw_indexed(cb, vertices, instances),
@@ -12249,6 +12405,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
 pub mod reads;
 pub(in crate::gpu::native_frame) mod vgt;
+pub(in crate::gpu::native_frame) mod vgt_gs;
 pub(in crate::gpu::native_frame) mod survey;
 mod survey_seal;
 #[cfg(test)]

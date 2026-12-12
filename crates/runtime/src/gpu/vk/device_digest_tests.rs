@@ -138,8 +138,8 @@ fn device_digest_states_every_structure_device_creation_chains() {
     every_structure(|dci, t| {
         // 3 core versions, mutable descriptor, robustness2, present id and wait, barycentric, maximal reconvergence and uniform control flow,
         // early/late fragment tests, pixel interlock, fault, min lod, sliced view of 3D, local read, non-seamless cube map, border colour swizzle, custom border colour, executable properties, maintenance5 (21 with the two
-        // pipeline binaries structures) and the 13 of the shader-object device (with the line rasterization features). A structure added to device creation changes this number.
-        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 9 + 1 + 2 + 13, "chain: {t:?}");
+        // pipeline binaries structures) and the 14 of the shader-object device (with the line rasterization features and the mesh shader features). A structure added to device creation changes this number.
+        assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 9 + 1 + 2 + 14, "chain: {t:?}");
         // The two structures this piece found unsized: the list restart and depth bias control features.
         assert!(t.contains(&vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceDepthBiasControlFeaturesEXT::STRUCTURE_TYPE.as_raw()));

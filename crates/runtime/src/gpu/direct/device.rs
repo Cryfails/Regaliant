@@ -1,6 +1,7 @@
 //! Device features for the native shader-object device.
 
 use ash::{ext, vk};
+use crate::gpu::offer_mesh::MeshOffer;
 use std::ffi::{CStr, c_char};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -97,6 +98,10 @@ pub(crate) struct Capabilities {
     pub conservative_degenerate_triangles: bool,
     pub conservative_degenerate_lines: bool,
     pub conservative_point_and_line: bool,
+    /// What the device offers of the mesh stage (`VK_EXT_mesh_shader`, `offer_mesh`), as the device was created with it: `offered()` is true when the extension
+    /// and the `meshShader` feature are enabled, and then every graphics bind names the mesh stage (null for a draw that is not a mesh draw). The geometry
+    /// set of a draw runs as a mesh shader (`native_frame::draw::vgt_gs`).
+    pub mesh: MeshOffer,
 }
 
 impl Capabilities {
@@ -126,7 +131,7 @@ impl Capabilities {
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
         depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, index_uint8: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
         line_stipple_rectangular: false, line_stipple_bresenham: false, max_discard_rectangles: 0, conservative_over: false, conservative_under: false,
-        conservative_degenerate_triangles: false, conservative_degenerate_lines: false, conservative_point_and_line: false,
+        conservative_degenerate_triangles: false, conservative_degenerate_lines: false, conservative_point_and_line: false, mesh: MeshOffer::NONE,
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
         standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
         sample_location_grids: [[0; 2]; 5], sample_location_range: [0.0; 2], sample_location_bits: 0, variable_sample_locations: false,
@@ -181,6 +186,13 @@ pub(in crate::gpu) fn set_line_stipple() -> Option<vk::PFN_vkCmdSetLineStippleKH
 
 pub(in crate::gpu) fn set_depth_clamp_range() -> Option<SetDepthClampRange> {
     CLAMP_RANGE.get().copied()
+}
+
+static DRAW_MESH_TASKS: std::sync::OnceLock<vk::PFN_vkCmdDrawMeshTasksEXT> = std::sync::OnceLock::new();
+
+/// `vkCmdDrawMeshTasksEXT`, loaded when the device enables VK_EXT_mesh_shader.
+pub(in crate::gpu) fn draw_mesh_tasks() -> Option<vk::PFN_vkCmdDrawMeshTasksEXT> {
+    DRAW_MESH_TASKS.get().copied()
 }
 
 /// `vkCmdSetDepthBias2EXT(commandBuffer, pDepthBiasInfo)`, loaded when the device enables VK_EXT_depth_bias_control.
@@ -257,6 +269,8 @@ pub(in crate::gpu) struct Report {
     pub conservative_degenerate_triangles: bool,
     pub conservative_degenerate_lines: bool,
     pub conservative_point_and_line: bool,
+    /// What the device reports of the mesh stage (`offer_mesh`, read with the device report): None offered is `MeshOffer::NONE`.
+    pub mesh: MeshOffer,
 }
 
 /// Feature structures are kept alive through vkCreateDevice.
@@ -280,6 +294,8 @@ pub(in crate::gpu) struct Enable {
     index_uint8_name: &'static CStr,
     bias_control: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
     has_eds3: bool,
+    /// `meshShader` (and nothing of the task stage): the geometry set's mesh form.
+    mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
     /// VK_EXT_shader_stencil_export (no feature structure): a pixel shader's export to the Z target writes the stencil reference
     /// (`FragStencilRefEXT`, `rdna::translate::mem::mrtz`).
     stencil_export: bool,
@@ -402,7 +418,9 @@ impl Enable {
             conservative_degenerate_lines = props.degenerate_lines_rasterized != vk::FALSE;
             conservative_point_and_line = props.conservative_point_and_line_rasterization != vk::FALSE;
         }
-        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line })
+        // (The mesh facts are the report's own, read once with it: `offer_mesh::MeshOffer::query`.)
+        let mesh = crate::gpu::offer::current().map_or(MeshOffer::NONE, |o| o.report.mesh);
+        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line, mesh })
     }
 
     /// What the device enables, from what it reports: the queried feature structures (`Report`), the names of the extensions it offers
@@ -414,7 +432,7 @@ impl Enable {
         limits: &vk::PhysicalDeviceLimits,
         report: Report,
     ) -> Option<Self> {
-        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line } = report;
+        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, index_uint8, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line, mesh } = report;
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         if object.shader_object == vk::FALSE {
@@ -473,6 +491,8 @@ impl Enable {
             conservative_degenerate_triangles: conservative_over && conservative_degenerate_triangles,
             conservative_degenerate_lines: conservative_over && conservative_degenerate_lines,
             conservative_point_and_line: conservative_over && conservative_point_and_line,
+            // The mesh stage is enabled where the device offers its extension and feature (and the extension's name is among the names asked for).
+            mesh: if mesh.offered() && has(c"VK_EXT_mesh_shader") { mesh } else { MeshOffer::NONE },
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -520,6 +540,7 @@ impl Enable {
                 .depth_bias_control(capabilities.depth_bias_float)
                 .float_representation(capabilities.depth_bias_float)
                 .depth_bias_exact(capabilities.depth_bias_float),
+            mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(capabilities.mesh.offered()),
             capabilities,
             has_eds3,
             stencil_export: has(c"VK_EXT_shader_stencil_export"),
@@ -549,6 +570,7 @@ impl Enable {
             (self.capabilities.list_restart, c"VK_EXT_primitive_topology_list_restart"),
             (self.capabilities.index_uint8, self.index_uint8_name),
             (self.capabilities.depth_bias_float, c"VK_EXT_depth_bias_control"),
+            (self.capabilities.mesh.offered(), c"VK_EXT_mesh_shader"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -602,6 +624,9 @@ impl Enable {
         }
         if self.capabilities.depth_bias_float {
             info = info.push_next(&mut self.bias_control);
+        }
+        if self.capabilities.mesh.offered() {
+            info = info.push_next(&mut self.mesh);
         }
         info
     }
@@ -673,6 +698,18 @@ impl Enable {
                     }
                 }
             }
+            if features.capabilities.mesh.offered() {
+                // SAFETY: the name is the extension's command and the device enabled it; the signature is the specification's. A device that does not
+                // give the command offers no mesh draws.
+                let f = unsafe { instance.get_device_proc_addr(device.handle(), c"vkCmdDrawMeshTasksEXT".as_ptr()) };
+                match f {
+                    Some(f) => {
+                        let _ = DRAW_MESH_TASKS.set(unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkCmdDrawMeshTasksEXT>(f) });
+                        crate::gpu::offer_mesh::set_enabled(true);
+                    }
+                    None => features.capabilities.mesh = MeshOffer::NONE,
+                }
+            }
             let shaders = ext::shader_object::Device::new(instance, device);
             crate::gpu::vk::defer::register_shader_objects(&shaders);
             Device { shaders, capabilities: features.capabilities, cache: Default::default(), store: None }
@@ -716,6 +753,7 @@ impl Report {
             conservative_degenerate_triangles: true,
             conservative_degenerate_lines: true,
             conservative_point_and_line: true,
+            mesh: MeshOffer::NONE,
         };
         on(&mut report.object);
         on(&mut report.eds1);
@@ -851,6 +889,35 @@ mod tests {
         let mut none = Report::all_on();
         none.object = Default::default();
         assert!(Enable::from_report(|_| true, &core, &limits, none).is_none());
+    }
+
+    /// The mesh stage (the geometry set's route) is enabled from the device's own report, never from a card name (made-up reports): offered, it is
+    /// named and chained as one more feature structure; not offered, reported off, or offered without its extension name, nothing changes (the chain is
+    /// the one it was, the extension is not named, the capability is the empty offer).
+    #[test]
+    fn mesh_route_follows_the_device_report_and_a_device_without_it_chains_nothing_new() {
+        let limits = vk::PhysicalDeviceLimits::default();
+        let core = core();
+        let plain = |report: Report| {
+            let mut enable = Enable::from_report(|_| true, &core, &limits, report).expect("shader objects offered");
+            let named = enable.names().any(|n| n == c"VK_EXT_mesh_shader");
+            let chained = types(&enable.chain(vk::DeviceCreateInfo::default().enabled_features(&core))).len();
+            (enable.capabilities.mesh.offered(), named, chained)
+        };
+        let base = plain(Report::all_on());
+        assert_eq!(base, (false, false, base.2));
+        let mut on = Report::all_on();
+        on.mesh = MeshOffer::everything();
+        assert_eq!(plain(on), (true, true, base.2 + 1));
+        // The feature reported off while the extension is there: the empty offer, no structure.
+        let mut off = Report::all_on();
+        off.mesh = MeshOffer { mesh_shader: false, ..MeshOffer::everything() };
+        assert_eq!(plain(off), (false, false, base.2));
+        // Offered by the report but the extension's name is not among the device's: not enabled.
+        let mut unnamed = Report::all_on();
+        unnamed.mesh = MeshOffer::everything();
+        let mut enable = Enable::from_report(|n| n != c"VK_EXT_mesh_shader", &core, &limits, unnamed).expect("shader objects offered");
+        assert!(!enable.capabilities.mesh.offered() && !enable.names().any(|n| n == c"VK_EXT_mesh_shader"));
     }
 
     /// `Capabilities::index_uint8` is the device's own `indexTypeUint8` report under either extension name (made-up reports): offered under the KHR

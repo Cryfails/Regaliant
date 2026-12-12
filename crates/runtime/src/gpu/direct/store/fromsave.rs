@@ -403,7 +403,7 @@ fn record_of(
         controls = controls_from_registers(record, ctx)?;
     }
     let push = push_fits(&[vs.prepared.output()].into_iter().chain(ps.map(|ps| ps.prepared.output())).collect::<Vec<_>>());
-    let (flags, sgpr_pc, bindings) = super::layout::layout_out((vs.prepared.output(), vs.prepared.spec().bindless), ps.map(|ps| (ps.prepared.output(), ps.prepared.spec().bindless)), push);
+    let (flags, sgpr_pc, bindings) = super::layout::layout_out_for(vs.prepared.spec().stage, (vs.prepared.output(), vs.prepared.spec().bindless), ps.map(|ps| (ps.prepared.output(), ps.prepared.spec().bindless)), push);
     let program = Program {
         vs: vs_record, ps: ps_record, push, sgpr_pc, flags, bindings,
         store_ids: NativeTags::from([NativeTag::Unformed(Unformed::SavedFrame)]),

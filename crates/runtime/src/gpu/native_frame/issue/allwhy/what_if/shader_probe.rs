@@ -1183,6 +1183,8 @@ fn stage_part(stage: Stage) -> u8 {
         Stage::Vertex => 0,
         Stage::Fragment => 1,
         Stage::Compute => COMPUTE,
+        // (A geometry program's mesh form is never probed: the probe refuses it before it is built.)
+        Stage::MeshGs(_) => 0,
     }
 }
 
@@ -1602,6 +1604,7 @@ fn prepare(mut job: Job, samplers: &mut readback::SamplerCache) -> Result<Prepar
         Stage::Compute => (vk::ShaderStageFlags::COMPUTE, vk::QueueFlags::COMPUTE),
         Stage::Vertex => (vk::ShaderStageFlags::VERTEX, vk::QueueFlags::GRAPHICS),
         Stage::Fragment => (vk::ShaderStageFlags::FRAGMENT, vk::QueueFlags::GRAPHICS),
+        Stage::MeshGs(_) => (vk::ShaderStageFlags::MESH_EXT, vk::QueueFlags::GRAPHICS),
     };
     let storage = if job.graphics.is_none() { 1 + job.plan.resources.len() as u32 } else { 1 };
     let storage_bytes = if storage == 2 { result_bytes.max(INPUT_BYTES) } else { result_bytes };
@@ -1765,6 +1768,7 @@ impl Prepared {
             Stage::Compute => vk::ShaderStageFlags::COMPUTE,
             Stage::Vertex => vk::ShaderStageFlags::VERTEX,
             Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
+            Stage::MeshGs(_) => vk::ShaderStageFlags::MESH_EXT,
         };
         let descriptors = slots.iter().map(|&(slot, kind)| {
             let buffer = |ty, buffer: &Buffer, range| Descriptor::Buffer(ty, vk::DescriptorBufferInfo::default().buffer(buffer.handle()).range(range));
@@ -2136,7 +2140,7 @@ impl Batch {
                     Stage::Compute => {
                         cost.compute_invocations += job.groups.into_iter().product::<u32>() * job.local_invocations
                     }
-                    Stage::Vertex => cost.vertices += 3 * job.draw.instances,
+                    Stage::Vertex | Stage::MeshGs(_) => cost.vertices += 3 * job.draw.instances,
                     Stage::Fragment => {
                         cost.vertices += 3 * job.draw.instances;
                         cost.covered_pixels +=
@@ -3399,6 +3403,7 @@ mod tests {
                     ids.sort_unstable();
                     assert_eq!(ids, [[0, 0, 0], [1, 0, 0], [2, 0, 0]]);
                 }
+                Stage::MeshGs(_) => unreachable!("a probe job is never a mesh form"),
                 Stage::Fragment => {
                     let mut per_pixel = [[0; 3]; 2];
                     for row in rows {

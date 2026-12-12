@@ -78,6 +78,28 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
     vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw() | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
 
+/// The stages the bindless set is visible to on this device: `STAGES`, and the mesh stage where the device enables it (the geometry set's mesh
+/// form reads the table as the vertex stage does, `offer_mesh`).
+fn stages() -> vk::ShaderStageFlags {
+    STAGES | crate::gpu::offer_mesh::graphics_stages()
+}
+
+/// `PUSH_RANGE` with the mesh stage, the one range of a device that enables it.
+static PUSH_RANGE_MESH: [vk::PushConstantRange; 1] = [vk::PushConstantRange {
+    stage_flags: vk::ShaderStageFlags::from_raw(PUSH_RANGE[0].stage_flags.as_raw() | vk::ShaderStageFlags::MESH_EXT.as_raw()),
+    offset: 0,
+    size: PUSH_BYTES,
+}];
+
+/// The fixed push range of this device's layouts: `PUSH_RANGE` where the device does not enable the mesh stage (nothing changes there), else the
+/// same range visible to the mesh stage too. Every layout, shader object and `vkCmdPushConstants` of the fixed layout takes it from here, so the
+/// stage flags of a push and of the range it writes are one value.
+pub fn push_range() -> &'static [vk::PushConstantRange; 1] {
+    if crate::gpu::offer_mesh::is_enabled() { &PUSH_RANGE_MESH } else { &PUSH_RANGE_BASE }
+}
+
+static PUSH_RANGE_BASE: [vk::PushConstantRange; 1] = PUSH_RANGE;
+
 /// What kind of descriptor a binding of the table holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArrayKind {
@@ -1489,7 +1511,7 @@ fn table_bindings(sizes: &[u32]) -> Vec<(u32, vk::DescriptorType, u32)> {
 /// each binding as (binding, descriptor type, count, stage flags, binding flags). Pure data: no device, no table.
 pub fn layout_shape() -> (u32, Vec<(u32, i32, u32, u32, u32)>) {
     let bindings = table_bindings(&layout_sizes()).into_iter()
-        .map(|(b, ty, n)| (b, ty.as_raw(), n, STAGES.as_raw(), TABLE_BINDING_FLAGS.as_raw()))
+        .map(|(b, ty, n)| (b, ty.as_raw(), n, stages().as_raw(), TABLE_BINDING_FLAGS.as_raw()))
         .collect();
     (TABLE_LAYOUT_FLAGS.as_raw(), bindings)
 }
@@ -1580,7 +1602,7 @@ impl Table {
         unsafe {
             let flags = TABLE_BINDING_FLAGS;
             let bindings: Vec<_> = table_bindings(&array_sizes).into_iter()
-                .map(|(b, ty, n)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(STAGES))
+                .map(|(b, ty, n)| vk::DescriptorSetLayoutBinding::default().binding(b).descriptor_type(ty).descriptor_count(n).stage_flags(stages()))
                 .collect();
             let binding_flags = vec![flags; bindings.len()];
             let mut bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);

@@ -2466,6 +2466,7 @@ fn armed_census(stage: Stage, reads: &[(u64, u64)], res: usize) {
         Stage::Vertex => 0,
         Stage::Fragment => 1,
         Stage::Compute => 2,
+        Stage::MeshGs(_) => 0,
     };
     for (k, &(a, n)) in reads.iter().enumerate() {
         let c = &ARMED_CENSUS[st][if k < res { 0 } else { 1 }];

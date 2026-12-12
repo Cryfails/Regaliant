@@ -94,6 +94,8 @@ impl SavedImages {
                 (ES_PGM_LO, GS_RSRC2, GS_USER_DATA, NGG_USER_BASE)
             }
             StageKind::Fragment => (PS_PGM_LO, PS_RSRC2, PS_USER_DATA, 0),
+            // (A saved frame's stage roles are vertex, pixel and compute: the geometry program's mesh form is not one of them.)
+            StageKind::MeshGs(_) => return Err(SavedImageGap::StageSelect),
             StageKind::Compute => (compute::REG_PGM_LO, compute::REG_RSRC2, compute::REG_USER_DATA, 0),
         };
         let sh_word = |reg| regs.proven(Space::Sh, reg).then(|| sh(regs, reg))

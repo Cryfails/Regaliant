@@ -172,6 +172,13 @@ pub(crate) fn compute_addr(regs: &Regs) -> u64 {
 /// section 3.12.2 "SGPR Initialization", Geometry Shader (ES+GS): SGPR 0 to 7 are fixed, then the user data registers.
 /// The pixel stage's user data starts at s0 (same section, Pixel Shader).
 const NGG_USER_BASE: u16 = 8;
+/// A flag on the user base of a stage plan's key: the plan of a geometry stage's mesh form (`Spec::stage` is `MeshGs`). Never a real SGPR number.
+const MESH_PLAN: u16 = 0x8000;
+
+/// The user base a stage's plan is made with (and keyed by): the stage's own, with `MESH_PLAN` for the mesh form of the geometry stage.
+fn plan_base(spec: &Spec) -> u16 {
+    if matches!(spec.stage, StageKind::MeshGs(_)) { spec.user_base | MESH_PLAN } else { spec.user_base }
+}
 
 /// `mmVGT_SHADER_STAGES_EN` 0x02d5; `VGT_SHADER_STAGES_EN__GS_W32_EN_MASK` 0x00400000 (bit 22): the NGG stage runs
 /// as wave32; clear means wave64.
@@ -402,6 +409,10 @@ const SPI_VS_OUT_CONFIG: u32 = ctx_addr(0x01b1);
 /// slot) and the reserved 3 stay a stage the lane does not run.
 const VGT_STAGES_LEGACY: u32 = 0xEF;
 const VGT_STAGES_PRIMGEN_EN: u32 = 1 << 13;
+/// VGT_SHADER_STAGES_EN.GS_EN (bit 5, Mesa `gfx103.json`).
+const VGT_STAGES_GS_EN: u32 = 1 << 5;
+/// VGT_GS_OUT_PRIM_TYPE (context 0x28A6C).
+const VGT_GS_OUT_PRIM_TYPE: u32 = ctx_addr(0x029b);
 /// The refusal of a draw whose VGT_SHADER_STAGES_EN names a stage the draw lane does not run, or has no NGG.
 const LEGACY_STAGE_ENABLED: &str = "legacy_stage_enabled";
 
@@ -680,6 +691,9 @@ struct Folded {
     pixel_choices: Vec<Choice>,
     vertex: Vec<Pin>,
     vertex_choices: Vec<Choice>,
+    /// The same for the geometry set's mesh form (`GEOMETRY_FREE` rows left out).
+    geometry: Vec<Pin>,
+    geometry_choices: Vec<Choice>,
     /// The SPI_PS_INPUT_CNTL bits no field takes beyond OFFSET: every interpolant's word.
     cntl_mask: u32,
 }
@@ -727,6 +741,12 @@ pub(super) fn counted_nonzero(regs: &Regs) -> Vec<&'static str> {
     out
 }
 
+/// The rows of the NGG stage's registers that the geometry stage's mesh form takes under a looser rule than the vertex form. None now: since the vertex form takes
+/// every SPI_SHADER_PGM_RSRC2_GS.LDS_SIZE value (`sh-0122` is `Rule::Any`: no program the engine runs as a vertex stage reads LDS), the one row the mesh form
+/// freed (the workgroup memory the merged ES+GS program declares for its ES-to-GS exchange, which the mesh shader declares as shared memory, `meshgs`) is
+/// free in both. The list stays for a row the two forms would rule differently.
+const GEOMETRY_FREE: &[&str] = &[];
+
 /// Whether a field is checked by the vertex stage's decode (the NGG stage's registers and the vertex-side SPI registers).
 fn vertex_side(f: &Fld) -> bool {
     f.refusal.starts_with("ngg_") || f.sp == Sp::Ctx && matches!(f.addr, 0x286C4 | 0x28708 | 0x2870C)
@@ -767,18 +787,28 @@ fn folded() -> &'static Folded {
                 continue;
             }
             let vertex = vertex_side(f);
+            let geometry = vertex && !GEOMETRY_FREE.contains(&f.row);
             if values.len() == 1 {
-                let (pins, sp, addr) = if vertex { (&mut out.vertex, f.sp, f.addr) } else { (&mut out.pixel, f.sp, f.addr) };
-                match pins.iter_mut().find(|p| p.sp == sp && p.addr == addr && p.refusal == f.refusal) {
-                    Some(p) => {
-                        p.mask |= mask << f.lo;
-                        p.want |= values[0] << f.lo;
+                let mut put = |pins: &mut Vec<Pin>| {
+                    let (sp, addr) = (f.sp, f.addr);
+                    match pins.iter_mut().find(|p| p.sp == sp && p.addr == addr && p.refusal == f.refusal) {
+                        Some(p) => {
+                            p.mask |= mask << f.lo;
+                            p.want |= values[0] << f.lo;
+                        }
+                        None => pins.push(Pin { sp, addr, mask: mask << f.lo, want: values[0] << f.lo, refusal: f.refusal }),
                     }
-                    None => pins.push(Pin { sp, addr, mask: mask << f.lo, want: values[0] << f.lo, refusal: f.refusal }),
+                };
+                put(if vertex { &mut out.vertex } else { &mut out.pixel });
+                if geometry {
+                    put(&mut out.geometry);
                 }
             } else {
-                let c = Choice { sp: f.sp, addr: f.addr, lo: f.lo, mask, values, refusal: f.refusal };
-                if vertex { out.vertex_choices.push(c) } else { out.pixel_choices.push(c) }
+                let choice = || Choice { sp: f.sp, addr: f.addr, lo: f.lo, mask, values, refusal: f.refusal };
+                if vertex { out.vertex_choices.push(choice()) } else { out.pixel_choices.push(choice()) }
+                if geometry {
+                    out.geometry_choices.push(choice());
+                }
             }
         }
         out
@@ -2235,6 +2265,20 @@ pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, trap_prese
     spec
 }
 
+/// The spec of a geometry stage of the game's own shader file (the mesh form, `Stage::MeshGs`), as `mesh_spec` makes it from the registers: the engine's
+/// options and the device as a draw's stage has them, the stage's own user data count, its RSRC2 bits (`translate::meshgs::cs_rsrc2_of`), wave size and output
+/// class. The caller sets the float mode, the VGPR allocation and the resources, as for a vertex stage.
+pub(crate) fn file_mesh_spec(device: &DeviceFacts, out: translate::MeshOut, user_sgprs: u16, cs_rsrc2: u32, wave64: bool, instance_slot: Option<u16>) -> Spec {
+    let mut spec = common_spec_of(device, StageKind::MeshGs(out));
+    spec.user_sgprs = user_sgprs;
+    spec.cs_rsrc2 = cs_rsrc2;
+    spec.user_base = NGG_USER_BASE;
+    spec.wave64 = wave64;
+    // The vertex stage's rule: the start instance goes to user SGPR `NGG_USER_BASE + slot` (the mesh stage writes the draw's first instance there).
+    spec.base_instance_sgpr = instance_slot.map(|k| NGG_USER_BASE + k);
+    spec
+}
+
 /// The spec of a pixel stage of the game's own shader file, as `pixel_spec` makes it from the registers: SPI_SHADER_COL_FORMAT
 /// (`export_formats`, four bits a slot) and the render target class of each slot (`classes`, the canonical form: a typed
 /// export format names its own, the 32-bit ones the render target's), the interpolants, the early test bit.
@@ -2957,8 +3001,12 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn make_plan_checked(code: &Code, user_sgprs: u16, user_base: u16) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
+        // The geometry stage's mesh form (`plan_base`): its user data starts where the NGG stage's does, and it has no vertex input unit, so no load is
+        // a vertex attribute (every access is a texel buffer element, the compute form of `fmtplan`).
+        let mesh = user_base & MESH_PLAN != 0;
+        let user_base = user_base & !MESH_PLAN;
         let plan = Arc::new(rdna::analysis::analyze_native(&code.insts, user_sgprs, user_base, &Default::default()));
-        Self::finish_plan_checked(code, user_base, plan)
+        Self::finish_plan_checked(code, if mesh { MESH_PLAN } else { user_base }, plan)
     }
 
     fn finish_plan_checked(code: &Code, user_base: u16, plan: Arc<Plan>) -> (Result<Arc<Planned>, &'static str>, StagePredicateVisit) {
@@ -3011,6 +3059,12 @@ impl<C: Census> NativeStages<C> {
     }
 
     fn vertex_spec_impl(&self, regs: &Regs, base_instance: Option<u16>) -> Result<Spec, Refuse> {
+        // The geometry set (GS_EN, bit 5, in the stage word): its stage is the mesh form of the merged ES+GS program. One AND for every other draw.
+        if targets::ctx(regs, VGT_SHADER_STAGES_EN) & VGT_STAGES_GS_EN != 0 {
+            if let Ok(super::draw::vgt::StageSet::Geometry) = super::draw::vgt::stage_set(targets::ctx(regs, VGT_SHADER_STAGES_EN)) {
+                return self.mesh_spec(regs, base_instance);
+            }
+        }
         let mut state = ();
         let mut evaluation = rdna::seal::Evaluation::<rdna::seal::Off>::begin(&mut state, || unreachable!());
         self.adopt_vertex_registers(regs, base_instance, &mut evaluation, vertex_legacy_stages, native_pixel_interface)
@@ -3050,6 +3104,37 @@ impl<C: Census> NativeStages<C> {
         spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64).with_shared(rsrc2));
         spec.base_instance_sgpr = base_instance.map(|k| NGG_USER_BASE + k);
         rdna::decide!(P, evaluation, "translation.stage.registers.vertex.accept", Ok(spec))
+    }
+
+    /// The geometry set's stage spec (`Stage::MeshGs`, `rdna::translate::meshgs`): the NGG ES+GS program as one mesh-shader workgroup of one wave. The
+    /// registers of the NGG stage are the vertex form's (`GEOMETRY_FREE`), but SPI_SHADER_PGM_RSRC2_GS.LDS_SIZE is carried: the program's declared exchange memory,
+    /// bits 26:19 in units of 128 dwords, the compute layout's unit (Mesa `ac_shader_encode_lds_size`, `S_00B22C_LDS_SIZE`); and the output primitive class
+    /// is `VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE`. The draw's words go after the stage's user words in its SGPR data, so the user words and the draw's words
+    /// must fit the record's user area. The start instance is the draw word FIRST_INSTANCE, written to the base-instance user SGPR when the program names a slot
+    /// (`base_instance`, as the vertex stage); an indirect draw is refused in the draw (`ngg_gs_indirect_draw`).
+    fn mesh_spec(&self, regs: &Regs, base_instance: Option<u16>) -> Result<Spec, Refuse> {
+        let stages = targets::ctx(regs, VGT_SHADER_STAGES_EN);
+        let f = folded();
+        if let Some(d) = native_pixel_interface(regs, &f.geometry, &f.geometry_choices, &[]) {
+            return Err(failed(d));
+        }
+        let out = translate::meshgs::out_of(targets::ctx(regs, VGT_GS_OUT_PRIM_TYPE)).map_err(failed)?;
+        let rsrc2 = sh(regs, GS_RSRC2);
+        let user_sgprs = user_count(rsrc2);
+        if u32::from(user_sgprs) + translate::meshgs::WORDS > translate::SGPR_DATA_USER {
+            return Err(failed(translate::meshgs::USER_WORDS_OVER_RECORD));
+        }
+        // The game file's object makes this spec by the same function (`file_mesh_spec`): one stored form per program.
+        let wave64 = (stages >> 22) & 1 == 0;
+        let mut spec = file_mesh_spec(&self.device, out, user_sgprs, translate::meshgs::cs_rsrc2_of(rsrc2), wave64, base_instance);
+        // The vertex stage's register rules (`check_vertex_registers`): EXCP_EN of RSRC2 with a trap handler is refused by name, the float mode takes EXCP_EN and
+        // the VGPR allocation SHARED_VGPR_CNT, as the game file's object gives them (`wholeset`).
+        if let Some(d) = excp_trap_refusal(rsrc2, GS_EXCP_SHIFT) {
+            return Err(failed(d));
+        }
+        spec.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, sh(regs, GS_RSRC1)).with_excp(rsrc2 >> GS_EXCP_SHIFT));
+        spec.vgprs = Some(rdna::vgprs::Allocation::of_field(sh(regs, GS_RSRC1), spec.wave64).with_shared(rsrc2));
+        Ok(spec)
     }
 
     /// The pixel stage's spec from the registers. A pixel input or an MRT the registers give in a form the cited
@@ -5124,6 +5209,74 @@ mod tests {
         regs.sh[GS_USER_DATA as usize] = table as u32;
         regs.sh[GS_USER_DATA as usize + 1] = (table >> 32) as u32;
         regs
+    }
+
+    /// The geometry set (round covvgt3g): a stage word with GS_EN gives the mesh form's spec, the one the game file's geometry object gives
+    /// (`file_mesh_spec`: one stored form per program), made from the same bits (`meshgs::cs_rsrc2_of`); the exchange memory the NGG stage of a vertex
+    /// draw must not have (`ngg_rsrc_bits`) is the program's own here; every other register rule is the vertex stage's.
+    #[test]
+    fn a_geometry_stage_word_gives_the_mesh_spec_the_game_file_gives_its_object() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let registry = Arc::new(registered());
+        let stages = lane(&registry);
+        let ctx_at = |regs: &mut Regs, addr: u32, v: u32| regs.ctx[((addr - 0x28000) / 4) as usize] = v;
+        let mut regs = draw_regs(TABLE);
+        // The vertex form of the registers takes the exchange memory of the NGG stage as it is (`sh-0122` is any value) and carries none of it.
+        let vertex_word = targets::ctx(&regs, VGT_SHADER_STAGES_EN);
+        let mut with_lds = regs.clone();
+        with_lds.sh[GS_RSRC2 as usize] |= 19 << 19;
+        assert_eq!(translate::meshgs::lds_dwords(stages.vertex_spec(&with_lds, None).expect("any LDS_SIZE").cs_rsrc2), 0);
+        // The geometry set: ES_STAGE_REAL, GS_EN, PRIMGEN_EN, wave32 (GS_W32_EN, bit 22), and the registers of a program with 19 units of exchange memory.
+        ctx_at(&mut regs, VGT_SHADER_STAGES_EN, 0x10 | 0x20 | 0x2000 | 1 << 22);
+        ctx_at(&mut regs, VGT_GS_OUT_PRIM_TYPE, 2);
+        regs.sh[GS_RSRC2 as usize] |= 0x40 | 19 << 19;
+        let spec = stages.vertex_spec(&regs, None).expect("the geometry set's stage");
+        assert_eq!(spec.stage, StageKind::MeshGs(translate::MeshOut::Triangles));
+        assert!(!spec.wave64 && spec.user_sgprs == 2 && spec.user_base == NGG_USER_BASE);
+        assert_eq!(translate::meshgs::lds_dwords(spec.cs_rsrc2), 19 * 128);
+        // The game file's object gives the same spec from the fields it holds (its RSRC2 value, wave size, output class).
+        let rsrc2 = sh(&regs, GS_RSRC2);
+        let rsrc1 = sh(&regs, GS_RSRC1);
+        let mut file = file_mesh_spec(&DeviceFacts::default(), translate::MeshOut::Triangles, user_count(rsrc2), translate::meshgs::cs_rsrc2_of(rsrc2), false, None);
+        file.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, rsrc1).with_excp(rsrc2 >> GS_EXCP_SHIFT));
+        file.vgprs = Some(rdna::vgprs::Allocation::of_field(rsrc1, false).with_shared(rsrc2));
+        assert_eq!(file.to_words(), spec.to_words());
+        // EXCP_EN and SHARED_VGPR_CNT are the spec's too (the vertex stage's rule), and a trap handler with an exception enabled is refused by name.
+        let mut shared = regs.clone();
+        shared.sh[GS_RSRC2 as usize] = (shared.sh[GS_RSRC2 as usize] & !translate::RSRC2_TRAP_PRESENT) | 3 << 28 | 1 << GS_EXCP_SHIFT;
+        let spec_shared = stages.vertex_spec(&shared, None).expect("shared VGPRs and EXCP_EN, no trap handler");
+        assert_ne!(spec_shared.to_words(), spec.to_words());
+        let mut file_shared = file_mesh_spec(&DeviceFacts::default(), translate::MeshOut::Triangles, user_count(sh(&shared, GS_RSRC2)), translate::meshgs::cs_rsrc2_of(sh(&shared, GS_RSRC2)), false, None);
+        file_shared.float_mode = Some(translate::floatmode::FloatMode::from_rsrc1(StageKind::Vertex, rsrc1).with_excp(sh(&shared, GS_RSRC2) >> GS_EXCP_SHIFT));
+        file_shared.vgprs = Some(rdna::vgprs::Allocation::of_field(rsrc1, false).with_shared(sh(&shared, GS_RSRC2)));
+        assert_eq!(file_shared.to_words(), spec_shared.to_words());
+        let mut trapped = shared.clone();
+        trapped.sh[GS_RSRC2 as usize] |= translate::RSRC2_TRAP_PRESENT;
+        assert_eq!(stages.vertex_spec(&trapped, None).unwrap_err().detail, EXCP_WITH_TRAP_HANDLER);
+        // The base-instance form (5.1, `mesh_spec_takes_the_base_instance_slot`): the slot is the spec's, as the vertex stage's.
+        let slotted = stages.vertex_spec(&regs, Some(3)).expect("a slot");
+        assert_eq!(slotted.base_instance_sgpr, Some(NGG_USER_BASE + 3));
+        assert_eq!(spec.base_instance_sgpr, None);
+        let file_slotted = file_mesh_spec(&DeviceFacts::default(), translate::MeshOut::Triangles, user_count(rsrc2), translate::meshgs::cs_rsrc2_of(rsrc2), false, Some(3));
+        assert_eq!(file_slotted.base_instance_sgpr, slotted.base_instance_sgpr);
+        // Wave64 is the stage word's own bit; the output class is the register's, the two rectangle classes and the reserved values are named.
+        let mut wave64 = regs.clone();
+        ctx_at(&mut wave64, VGT_SHADER_STAGES_EN, 0x10 | 0x20 | 0x2000);
+        assert!(stages.vertex_spec(&wave64, None).unwrap().wave64);
+        for (value, want) in [(0, Ok(translate::MeshOut::Points)), (1, Ok(translate::MeshOut::Lines)), (3, Err("ngg_gs_out_prim_unsupported:rect")), (9, Err("ngg_gs_out_prim_unsupported:reserved"))] {
+            let mut r = regs.clone();
+            ctx_at(&mut r, VGT_GS_OUT_PRIM_TYPE, value);
+            let got = stages.vertex_spec(&r, None).map(|s| s.stage).map_err(|e| e.detail);
+            assert_eq!(got, want.map(StageKind::MeshGs), "OUTPRIM_TYPE {value}");
+        }
+        // The draw's words and the user words must fit the 32 dwords of the user area (24 + 10 do not).
+        let mut over = regs.clone();
+        over.sh[GS_RSRC2 as usize] = (over.sh[GS_RSRC2 as usize] & !(0x1F << 1)) | 24 << 1;
+        assert_eq!(stages.vertex_spec(&over, None).unwrap_err().detail, "ngg_gs_user_words_over_record");
+        // Any other stage word with GS_EN (ES_EN 0 with GS_EN and passthrough) is not the geometry set: the vertex stage's legacy refusal, as before.
+        let mut legacy = regs.clone();
+        ctx_at(&mut legacy, VGT_SHADER_STAGES_EN, vertex_word | 0x20);
+        assert_eq!(stages.vertex_spec(&legacy, None).unwrap_err().detail, LEGACY_STAGE_ENABLED);
     }
 
     #[test]

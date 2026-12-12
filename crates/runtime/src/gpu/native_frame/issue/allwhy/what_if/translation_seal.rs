@@ -386,6 +386,7 @@ fn capture_lowering(
         translate::Stage::Vertex => vk::ShaderStageFlags::VERTEX,
         translate::Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         translate::Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+        translate::Stage::MeshGs(_) => vk::ShaderStageFlags::MESH_EXT,
     };
     let offer = modes.digest_bits();
     let frame = modes.frame(flags);

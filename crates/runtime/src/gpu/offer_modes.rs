@@ -400,6 +400,7 @@ fn stage_flags(stage: rdna::translate::Stage) -> vk::ShaderStageFlags {
         Stage::Vertex => vk::ShaderStageFlags::VERTEX,
         Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+        Stage::MeshGs(_) => vk::ShaderStageFlags::MESH_EXT,
     }
 }
 

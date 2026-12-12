@@ -327,6 +327,7 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 }
             }
         }
+        Stage::MeshGs(_) => super::meshgs::inputs(tr)?,
         Stage::Compute => {
             let identity = tr.identity;
             let lid = if identity { None } else { Some(tr.input(tr.t.v3u, Some(BuiltIn::LocalInvocationId), None)) };
@@ -7863,15 +7864,23 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             }
         }
         ExportTarget::Depth => mrtz(tr, ins, &vals, act)?,
-        ExportTarget::NoData => {} // null; NGG primitive export
+        // null; NGG primitive export (the mesh form takes the primitive's indices and its null flag)
+        ExportTarget::NoData => {
+            if tgt == 20 && matches!(tr.spec.stage, Stage::MeshGs(_)) {
+                super::meshgs::primitive_export(tr, vals[0])?;
+            }
+        }
         ExportTarget::Position => {
             let var = match tr.out_pos {
                 Some(v) => v,
                 None => {
                     let v = tr.output(tr.t.v4f, Some(BuiltIn::Position), None);
                     // Passes that test depth EQUAL against a prepass need
-                    // bit-identical positions from separately built pipelines.
-                    tr.b.decorate(v, spirv::Decoration::Invariant, []);
+                    // bit-identical positions from separately built pipelines
+                    // (the mesh form's block member carries the decoration).
+                    if !matches!(tr.spec.stage, Stage::MeshGs(_)) {
+                        tr.b.decorate(v, spirv::Decoration::Invariant, []);
+                    }
                     tr.out_pos = Some(v);
                     v
                 }

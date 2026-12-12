@@ -20,8 +20,25 @@ const SGPR_PC_RANGES: [vk::PushConstantRange; 1] = [vk::PushConstantRange {
     size: SGPR_PC_BYTES,
 }];
 
+/// `SGPR_PC_RANGES` with the mesh stage, the range of a device that enables it (`offer_mesh::graphics_stages`: a mesh shader's push block must lie in a range
+/// that names its stage, and a push names the stages of the range exactly, Vulkan `vkCmdPushConstants`).
+const SGPR_PC_RANGES_MESH: [vk::PushConstantRange; 1] = [vk::PushConstantRange {
+    stage_flags: vk::ShaderStageFlags::from_raw(SGPR_PC_RANGES[0].stage_flags.as_raw() | vk::ShaderStageFlags::MESH_EXT.as_raw()),
+    offset: 0,
+    size: SGPR_PC_BYTES,
+}];
+
 pub(super) fn push_ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRange] {
-    if sgpr_pc { &SGPR_PC_RANGES } else { &[] }
+    push_ranges_of(sgpr_pc, crate::gpu::offer_mesh::is_enabled())
+}
+
+/// `push_ranges` for a device that does (`mesh`) or does not enable the mesh stage: without it the bytes and flags are exactly the earlier ones.
+pub(super) fn push_ranges_of(sgpr_pc: bool, mesh: bool) -> &'static [vk::PushConstantRange] {
+    match (sgpr_pc, mesh) {
+        (false, _) => &[],
+        (true, false) => &SGPR_PC_RANGES,
+        (true, true) => &SGPR_PC_RANGES_MESH,
+    }
 }
 
 /// The push constant range of a compute program whose SGPR data offset is a push constant
@@ -71,7 +88,7 @@ fn descriptor(kind: BindingKind, bindless: bool) -> Option<(vk::DescriptorType, 
 /// the push constants, and the descriptor bindings (the vertex stage's first, then the pixel
 /// stage's, each in the translation's order, with their stage flags).
 pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u32, bool, Vec<Binding>) {
-    layout_out((&vs.out, vs.spec.bindless), ps.map(|p| (&p.out, p.spec.bindless)), push)
+    layout_out_for(vs.spec.stage, (&vs.out, vs.spec.bindless), ps.map(|p| (&p.out, p.spec.bindless)), push)
 }
 
 /// The one layout every bindless program has (the fixed layout): the bindless set 0 and the one push range
@@ -84,11 +101,18 @@ pub(crate) fn native_layout() -> (u32, bool, Vec<Binding>) {
 
 /// `layout` over the translations' outputs alone (what the layout is made of), each with its `Spec::bindless`.
 pub(crate) fn layout_out(vs: (&tr::Output, bool), ps: Option<(&tr::Output, bool)>, push: bool) -> (u32, bool, Vec<Binding>) {
+    layout_out_for(tr::Stage::Vertex, vs, ps, push)
+}
+
+/// `layout_out` for a first stage of kind `first`: the geometry set's mesh form (`Stage::MeshGs`) names its own stage on its bindings (`MESH_EXT`), every other
+/// first stage is the vertex stage (the flags every earlier layout has).
+pub(crate) fn layout_out_for(first: tr::Stage, vs: (&tr::Output, bool), ps: Option<(&tr::Output, bool)>, push: bool) -> (u32, bool, Vec<Binding>) {
     if vs.1 && ps.is_none_or(|p| p.1) {
         return native_layout();
     }
     let mut bindings = Vec::new();
-    for (stage, flags) in [(Some(vs), vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)] {
+    let first_flags = if matches!(first, tr::Stage::MeshGs(_)) { vk::ShaderStageFlags::MESH_EXT } else { vk::ShaderStageFlags::VERTEX };
+    for (stage, flags) in [(Some(vs), first_flags), (ps, vk::ShaderStageFlags::FRAGMENT)] {
         for b in stage.into_iter().flat_map(|(t, _)| &t.bindings) {
             if let Some((kind, count)) = descriptor(b.kind, stage.is_some_and(|(_, bindless)| bindless)) {
                 bindings.push(Binding { slot: b.binding, kind: kind.as_raw() as u32, count, stages: flags.as_raw() });
@@ -232,6 +256,25 @@ mod tests {
             Binding { slot: 0, kind: vk::DescriptorType::SAMPLED_IMAGE.as_raw() as u32, count: tr::IMAGE_TABLE_LEN, stages: f },
             Binding { slot: 5, kind: vk::DescriptorType::STORAGE_IMAGE.as_raw() as u32, count: tr::MIP_VIEWS, stages: f },
         ]);
+    }
+
+    /// The push range of the non-bindless layouts names the mesh stage only where the device enables it (a push names the stages of its range exactly, Vulkan
+    /// `vkCmdPushConstants`; `VkDraw::push_sgpr_bases` takes `offer_mesh::graphics_stages`): without it the flags and bytes are exactly the earlier ones.
+    #[test]
+    fn mesh_push_ranges_follow_the_offer() {
+        let key = |r: &[vk::PushConstantRange]| r.iter().map(|r| (r.stage_flags.as_raw(), r.offset, r.size)).collect::<Vec<_>>();
+        let (v, f, m) = (vk::ShaderStageFlags::VERTEX.as_raw(), vk::ShaderStageFlags::FRAGMENT.as_raw(), vk::ShaderStageFlags::MESH_EXT.as_raw());
+        assert!(push_ranges_of(false, false).is_empty() && push_ranges_of(false, true).is_empty());
+        assert_eq!(key(push_ranges_of(true, false)), vec![(v | f, 0, SGPR_PC_BYTES)]);
+        assert_eq!(key(push_ranges_of(true, true)), vec![(v | f | m, 0, SGPR_PC_BYTES)]);
+        assert_eq!(key(push_ranges_of(true, false)), key(exec::sgpr_pc_ranges(vk::ShaderStageFlags::VERTEX, true)), "off: the exec range");
+        // The stage a push of this device names is the range's: no mesh bit while the device has not enabled the stage.
+        assert_eq!(crate::gpu::offer_mesh::graphics_stages(), vk::ShaderStageFlags::empty());
+        // A geometry program's bindings name the mesh stage, any other first stage the vertex stage.
+        let vs = stage(false, &[(7, BindingKind::SgprData)], None);
+        let (_, _, plain) = layout_out_for(tr::Stage::Vertex, (&vs.out, false), None, false);
+        let (_, _, mesh) = layout_out_for(tr::Stage::MeshGs(tr::MeshOut::Triangles), (&vs.out, false), None, false);
+        assert_eq!((plain[0].stages, mesh[0].stages), (v, m));
     }
 
     #[test]

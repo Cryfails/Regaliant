@@ -49,7 +49,7 @@ fn blocks_of(u: &[(Part, Residency)], r: Residency) -> BTreeSet<(u32, u32, u32)>
 }
 
 fn geom_of(l: &NativeLayout, f: &FormatSparse) -> ImageGeom {
-    ImageGeom { levels: LevelGeom::of(l), mip_levels: 1, array_layers: 1, aspect: 1, fs: *f, block_bytes: 0x1_0000, memory_type: 0, compressed: false, block_mode: units::block_mode(l, f), extra: units::Aspects::default() }
+    ImageGeom { levels: LevelGeom::of(l), mip_levels: 1, array_layers: 1, aspect: 1, fs: *f, block_bytes: 0x1_0000, memory_type: 0, compressed: false, block_mode: units::block_mode(l, f), extra: units::Aspects::default(), vk: crate::gpu::native_frame::images::sparse::bindcheck::VkFacts::for_levels(&LevelGeom::of(l)) }
 }
 
 /// Which z slices in `0..depth` lie in a bind of the op; no bind may lie past the volume.

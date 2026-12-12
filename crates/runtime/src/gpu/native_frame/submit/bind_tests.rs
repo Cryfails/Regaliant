@@ -110,7 +110,7 @@ fn block(level: u32, mem: Option<u64>) -> BlockBind {
 }
 
 fn op(image: u64, level: u32, mem: Option<u64>) -> ImageBindOp {
-    ImageBindOp { image, blocks: vec![block(level, mem)], opaque: vec![], ordered: false }
+    ImageBindOp { image, blocks: vec![block(level, mem)], opaque: vec![], ordered: false, about: None }
 }
 
 fn waits_of(pairs: &[(usize, u64)]) -> WaitValues {

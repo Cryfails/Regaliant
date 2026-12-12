@@ -287,6 +287,21 @@ pub mod name {
     pub const PRT_SPARSE_SINGLE_MIPTAIL: &str = "prt_sparse_single_miptail";
     /// A map or unmap edge cuts a residency unit (a sparse image block, or a level's or layer's mip tail): Vulkan binds whole blocks and whole tails only; dense route for the image.
     pub const PRT_BIND_GRANULARITY: &str = "prt_bind_granularity";
+    /// A sparse bind names a subresource the image has not (`VkSparseImageMemoryBind`: "subresource must be a valid image subresource for image"): a
+    /// level or layer past the create info, a level in the mip tail, a region past the level's edge, an aspect no requirements entry names (`sparse::bindcheck`); dense route.
+    pub const PRT_BIND_OUTSIDE_SUBRESOURCE: &str = "prt_bind_outside_subresource";
+    /// An opaque sparse bind that is not exactly one requirements entry's mip tail inside `VkMemoryRequirements::size`, or a metadata range without
+    /// `VK_SPARSE_MEMORY_BIND_METADATA_BIT` (`sparse::bindcheck`); dense route.
+    pub const PRT_BIND_TAIL_RANGE: &str = "prt_bind_tail_range";
+    /// A sparse bind's memory range is past its chunk, off `VkMemoryRequirements::alignment`, or the sparse images outgrow `sparseAddressSpaceSize` (`sparse::bindcheck`); dense route.
+    pub const PRT_BIND_MEMORY_RANGE: &str = "prt_bind_memory_range";
+    /// A sparse bind's memory is of a type not in the image's `VkMemoryRequirements::memoryTypeBits` (`sparse::bindcheck`); dense route.
+    pub const PRT_BIND_MEMORY_TYPE: &str = "prt_bind_memory_type";
+    /// A sparse bind's memory range meets a range already bound and the device has not enabled `sparseResidencyAliased` (`sparse::bindcheck`); dense route.
+    pub const PRT_BIND_ALIAS: &str = "prt_bind_alias";
+    /// Stop, not a fallback: a `vkQueueBindSparse` batch's timeline values break `VkTimelineSemaphoreSubmitInfo`'s rules (counts, a signal not above the
+    /// current value, a value past `maxTimelineSemaphoreValueDifference`): the spine's own ordering, not a bind's content (`sparse::bindcheck::check_timeline`).
+    pub const PRT_BIND_TIMELINE: &str = "prt_bind_timeline";
     /// The engine's sparse page pool cannot grow (device memory refused): dense route for the image.
     pub const PRT_PAGE_POOL_FULL: &str = "prt_page_pool_full";
     /// Note, not a fallback: an image whose first byte lies in a PRT aperture has no guest layout (its own refusal names why), so its span cannot be asked of the

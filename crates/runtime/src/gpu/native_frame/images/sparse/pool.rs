@@ -226,6 +226,11 @@ impl Pools {
     pub fn chunks(&self) -> u32 {
         self.next_chunk
     }
+
+    /// The size and memory type of chunk `chunk` (`bindcheck::check_memory`); None for a chunk the pool never made.
+    pub fn chunk_facts(&self, chunk: u32) -> Option<super::bindcheck::ChunkFacts> {
+        self.chunk_type.get(chunk as usize).map(|&t| super::bindcheck::ChunkFacts { size: CHUNK, memory_type: t })
+    }
 }
 
 #[cfg(test)]

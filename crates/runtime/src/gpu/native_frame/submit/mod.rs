@@ -844,6 +844,7 @@ impl Spine {
             return Err(Stop(name::STOP_SHUTDOWN));
         }
         if let Err(e) = self.backend.bind_sparse(&batch) {
+            binds::log_refused_batch_once(&batch);
             return Err(self.fail_stop(e, "vkQueueBindSparse"));
         }
         self.bind_submitted_a.store(batch.value, Ordering::SeqCst);

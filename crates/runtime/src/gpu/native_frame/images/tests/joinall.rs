@@ -70,7 +70,7 @@ fn a_depth_and_stencil_image_a_volume_and_a_plain_image_share_one_binder_and_one
     let st = StencilIn { layout: &sl, base: STENCIL_BASE, split: asp.stencil.as_ref().map(|p| &p.fs) };
     let ds_units = units::units_of_planes(&dl, DEPTH_BASE, DS_LAYERS, 1, &[], &dfs, Some(st), asp.meta.as_ref()).unwrap();
     let extra = Aspects { stencil: asp.stencil.map(|p| PlaneGeom { aspect: p.aspect.as_raw(), fs: p.fs, levels: LevelGeom::of(&sl), block_mode: units::block_mode(&sl, &p.fs) }), meta: asp.meta };
-    let ds_geom = ImageGeom { levels: LevelGeom::of(&dl), mip_levels: 1, array_layers: DS_LAYERS, aspect: asp.primary.aspect.as_raw(), fs: dfs, block_bytes: BLOCK, memory_type: 0, compressed: false, block_mode: units::block_mode(&dl, &dfs), extra: extra.clone() };
+    let ds_geom = ImageGeom { levels: LevelGeom::of(&dl), mip_levels: 1, array_layers: DS_LAYERS, aspect: asp.primary.aspect.as_raw(), fs: dfs, block_bytes: BLOCK, memory_type: 0, compressed: false, block_mode: units::block_mode(&dl, &dfs), extra: extra.clone(), vk: crate::gpu::native_frame::images::sparse::bindcheck::VkFacts::for_levels(&LevelGeom::of(&dl)) };
     let ds_parts = parts_of(&ds_units, &|p| units::place_of_in(p, &dfs, &ds_geom.levels, BLOCK, false, ds_geom.block_mode, &extra));
 
     // 2. Volume 64x64x32 RGBA8: the standard 32x32x16 block, 2 x 2 x 2 units.
@@ -78,14 +78,14 @@ fn a_depth_and_stencil_image_a_volume_and_a_plain_image_share_one_binder_and_one
     let vfs = FormatSparse { granularity: [32, 32, 16], flags: NONE, first_tail_lod: 1, tail_size: 0, tail_offset: 0x4000_0000, tail_stride: 0 };
     let v_units = units::units_of(&vl, VOL_BASE, 1, 1, &[], &vfs).unwrap();
     assert_eq!(v_units.len(), 8, "2 x 2 blocks in 2 slabs");
-    let v_geom = ImageGeom { levels: LevelGeom::of(&vl), mip_levels: 1, array_layers: 1, aspect: 1, fs: vfs, block_bytes: BLOCK, memory_type: 0, compressed: false, block_mode: units::block_mode(&vl, &vfs), extra: Aspects::default() };
+    let v_geom = ImageGeom { levels: LevelGeom::of(&vl), mip_levels: 1, array_layers: 1, aspect: 1, fs: vfs, block_bytes: BLOCK, memory_type: 0, compressed: false, block_mode: units::block_mode(&vl, &vfs), extra: Aspects::default(), vk: crate::gpu::native_frame::images::sparse::bindcheck::VkFacts::for_levels(&LevelGeom::of(&vl)) };
     let v_parts = parts_of(&v_units, &|p| units::place_of_in(p, &vfs, &v_geom.levels, BLOCK, false, v_geom.block_mode, &v_geom.extra));
 
     // 3. Plain 2D colour image 512x256 RGBA8, two layers of 4 x 2 blocks of 128 texels, no mip tail.
     let cl = NativeLayout::for_game(&SurfaceDesc { sw_mode: 9, format: 56, width: 512, height: 256, levels: 1, slices: 2, linear_pitch: None }).unwrap();
     let cfs = FormatSparse { granularity: [128, 128, 1], flags: NONE, first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
     let c_units = units::units_of(&cl, COLOR_BASE, 2, 1, &[], &cfs).unwrap();
-    let c_geom = ImageGeom { levels: LevelGeom::of(&cl), mip_levels: 1, array_layers: 2, aspect: 1, fs: cfs, block_bytes: BLOCK, memory_type: 0, compressed: false, block_mode: units::block_mode(&cl, &cfs), extra: Aspects::default() };
+    let c_geom = ImageGeom { levels: LevelGeom::of(&cl), mip_levels: 1, array_layers: 2, aspect: 1, fs: cfs, block_bytes: BLOCK, memory_type: 0, compressed: false, block_mode: units::block_mode(&cl, &cfs), extra: Aspects::default(), vk: crate::gpu::native_frame::images::sparse::bindcheck::VkFacts::for_levels(&LevelGeom::of(&cl)) };
     let c_parts = parts_of(&c_units, &|p| units::place_of_in(p, &cfs, &c_geom.levels, BLOCK, false, c_geom.block_mode, &c_geom.extra));
 
     // Creation: each image registers with the one binder and binds its resident parts, unordered.

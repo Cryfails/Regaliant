@@ -872,6 +872,7 @@ fn a_depth_images_metadata_aspect_is_bound_with_the_metadata_flag_on_the_device(
         compressed: false,
         block_mode: sparse::units::block_mode(&layout, &fs),
         extra: extra.clone(),
+        vk: sparse::bindcheck::VkFacts { size: mem.size, memory_type_bits: mem.memory_type_bits, address_space: c.limits.sparse_address_space_size, ..sparse::bindcheck::VkFacts::for_levels(&sparse::units::LevelGeom::of(&layout)) },
     };
     let place = |p| sparse::units::place_of_in(p, &fs, &geom.levels, mem.alignment, false, geom.block_mode, &extra);
     let parts = sparse::make::initial_parts(&units, &place);

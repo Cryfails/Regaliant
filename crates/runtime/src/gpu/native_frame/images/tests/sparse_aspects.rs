@@ -116,7 +116,7 @@ fn made(shape: Shape, spans: &[(u64, u64)]) -> Result<Img, &'static str> {
         stencil: asp.stencil.map(|p| PlaneGeom { aspect: p.aspect.as_raw(), fs: p.fs, levels: LevelGeom::of(&s), block_mode: units::block_mode(&s, &p.fs) }),
         meta: asp.meta,
     };
-    let geom = ImageGeom { levels: LevelGeom::of(&d), mip_levels: 1, array_layers: LAYERS, aspect: asp.primary.aspect.as_raw(), fs, block_bytes: BLOCK, memory_type: 0, compressed: false, block_mode: units::block_mode(&d, &fs), extra: extra.clone() };
+    let geom = ImageGeom { levels: LevelGeom::of(&d), mip_levels: 1, array_layers: LAYERS, aspect: asp.primary.aspect.as_raw(), fs, block_bytes: BLOCK, memory_type: 0, compressed: false, block_mode: units::block_mode(&d, &fs), extra: extra.clone(), vk: crate::gpu::native_frame::images::sparse::bindcheck::VkFacts::for_levels(&LevelGeom::of(&d)) };
     let place = |p| units::place_of_in(p, &fs, &geom.levels, BLOCK, false, geom.block_mode, &extra);
     let parts = make::initial_parts(&units, &place);
     let sink = Arc::new(RecSink::default());

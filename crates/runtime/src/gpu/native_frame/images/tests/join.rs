@@ -126,7 +126,7 @@ pub(super) fn small(layers: u32) -> (NativeLayout, FormatSparse) {
 }
 
 pub(super) fn geom_of(l: &NativeLayout, f: &FormatSparse, layers: u32) -> ImageGeom {
-    ImageGeom { levels: LevelGeom::of(l), mip_levels: 3, array_layers: layers, aspect: 1, fs: *f, block_bytes: 0x1_0000, memory_type: 0, compressed: false, block_mode: units::block_mode(l, f), extra: units::Aspects::default() }
+    ImageGeom { levels: LevelGeom::of(l), mip_levels: 3, array_layers: layers, aspect: 1, fs: *f, block_bytes: 0x1_0000, memory_type: 0, compressed: false, block_mode: units::block_mode(l, f), extra: units::Aspects::default(), vk: crate::gpu::native_frame::images::sparse::bindcheck::VkFacts::for_levels(&LevelGeom::of(l)) }
 }
 
 pub(super) struct Log {

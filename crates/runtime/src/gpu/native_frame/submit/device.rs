@@ -55,6 +55,9 @@ pub struct VkBackend {
     bind_sem: vk::Semaphore,
     /// The sparse page pool's device-memory chunks by chunk number (`alloc_chunk`); they live as long as the process.
     chunks: Mutex<HashMap<u32, vk::DeviceMemory>>,
+    /// `VkPhysicalDeviceTimelineSemaphoreProperties::maxTimelineSemaphoreValueDifference`, read once here: every bind batch's values are checked against
+    /// it (`bindcheck::check_timeline`).
+    max_timeline_diff: u64,
 }
 
 fn map(e: vk::Result, what: &'static str) -> BackendError {
@@ -90,7 +93,11 @@ impl VkBackend {
         let mut btci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
         let bind_sem = unsafe { ctx.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut btci), None).map_err(vk_lost("vkCreateSemaphore")) }.map_err(|e| setup(e, "bind timeline semaphore"))?;
         crate::info!("native_frame submit: {MAX_QUEUES} timelines, {RING} command pools each; compute queues on {}", if ctx.compute.is_some() { "the compute family's queue" } else { "the main queue (fallback no_compute_family)" });
-        Ok(VkBackend { ctx, sems, pools, bind_sem, chunks: Mutex::new(HashMap::new()) })
+        let mut tl = vk::PhysicalDeviceTimelineSemaphoreProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut tl);
+        unsafe { ctx.instance.get_physical_device_properties2(ctx.pdev, &mut p2) };
+        let max_timeline_diff = tl.max_timeline_semaphore_value_difference;
+        Ok(VkBackend { ctx, sems, pools, bind_sem, chunks: Mutex::new(HashMap::new()), max_timeline_diff })
     }
 
     fn on_compute(ctx: &Ctx, slot: usize) -> bool {
@@ -237,6 +244,15 @@ impl Backend for VkBackend {
         let (wait_sems, wait_vals): (Vec<vk::Semaphore>, Vec<u64>) = batch.waits.iter().enumerate().filter(|&(_, &v)| v != 0).map(|(w, &v)| (self.sems[w], v)).unzip();
         let signal = [self.bind_sem];
         let signal_vals = [batch.value];
+        // `VkTimelineSemaphoreSubmitInfo` rules before the call (`bindcheck::check_timeline`): one counter read per semaphore of the batch, per batch.
+        let mut now = Vec::with_capacity(wait_sems.len());
+        for (&sem, &v) in wait_sems.iter().zip(&wait_vals) {
+            let cur = unsafe { self.ctx.device.get_semaphore_counter_value(sem) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind wait)"))?;
+            now.push((cur, v));
+        }
+        let cur = unsafe { self.ctx.device.get_semaphore_counter_value(self.bind_sem) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind signal)"))?;
+        crate::gpu::native_frame::images::sparse::bindcheck::check_timeline(wait_sems.len(), &now, signal.len(), &[(cur, batch.value)], self.max_timeline_diff)
+            .map_err(BackendError::Failed)?;
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_vals).signal_semaphore_values(&signal_vals);
         let info = vk::BindSparseInfo::default().wait_semaphores(&wait_sems).signal_semaphores(&signal).image_binds(&image_infos).image_opaque_binds(&opaque_infos).push_next(&mut tl);
         // The queue the device report chose (`SparseOffer::queue_family`, `Ctx::with_sparse_queue`): a queue of a family with `VK_QUEUE_SPARSE_BINDING_BIT`

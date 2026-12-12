@@ -34,6 +34,7 @@ pub mod attempt;
 #[cfg(test)]
 pub(crate) use attempt::fiximgc_witnesses as fiximgc_attempt_witnesses;
 pub mod bind;
+pub mod bindcheck;
 pub mod make;
 pub mod offer;
 pub mod pool;

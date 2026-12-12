@@ -25,12 +25,18 @@
 //! `VK_SPARSE_MEMORY_BIND_METADATA_BIT` (`Part::Meta`): "All metadata must be bound prior to device use of the sparse image", so the creation's change set
 //! binds it with the rest and only the image's release unbinds it.
 //!
+//! Every bind is checked when it is queued against the Vulkan rules and the image's own facts (`bindcheck`, piece fixm5bind): a bind that breaks one is
+//! a named refusal before it reaches the spine, and the image takes the dense route. The regions are sized from the image's own levels
+//! (`bindcheck::levels_of_image`: `max(1, extent >> level)`), not from the guest layout; a guest unit outside them is `prt_bind_granularity`.
+//!
 //! Per-frame cost: none unless the game maps or unmaps inside a sparse image's span. A change set costs one walk of its units, one pool allocation per
-//! unit that becomes resident, and one `vkQueueBindSparse` for the whole gap. No CPU wait, no readback.
+//! unit that becomes resident, about 15 integer compares per bind and one search of the bound memory ranges per changed part (`bindcheck`), and one
+//! `vkQueueBindSparse` for the whole gap. No CPU wait, no readback.
 
 use ash::vk::{self, Handle};
 use std::collections::BTreeMap;
 
+use super::bindcheck::{self, Bound, VkFacts};
 use super::pool::Pools;
 use super::units::{self, LevelGeom, Place};
 use super::{BindList, FormatSparse, PageRef, Part, Residency, SparseBinds, Tail, Unit};
@@ -44,7 +50,8 @@ use std::sync::Arc;
 /// unit is `units::place_of` (the one geometry rule of the mechanism: prtb2make's), not a second one here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageGeom {
-    /// The size of each level (`LevelGeom::of(layout)`): texels, and elements (texels, or 4x4 compressed blocks, which `imageGranularity` counts in).
+    /// The size of each level: texels, and elements (texels, or 4x4 compressed blocks, which `imageGranularity` counts in). The engine fills it from
+    /// the image's own extent (`bindcheck::levels_of_image`), never the guest layout.
     pub levels: Vec<LevelGeom>,
     pub mip_levels: u32,
     pub array_layers: u32,
@@ -61,6 +68,8 @@ pub struct ImageGeom {
     pub block_mode: bool,
     /// The image's other requirements entries: the stencil aspect's own entry and the metadata aspect's tail (`units::Aspects`; both None for the image of one entry).
     pub extra: units::Aspects,
+    /// The image's own Vulkan facts (create info, `VkMemoryRequirements`, the device's limits) every bind is checked against (`bindcheck`).
+    pub vk: VkFacts,
 }
 
 /// One bind region of a unit: the texel offset and extent of a sparse block (the edge block is cut at the level's size).
@@ -186,6 +195,8 @@ impl BindSink for Arc<Spine> {
 
 struct Img {
     geom: ImageGeom,
+    /// The image's facts in one line (`bindcheck::describe`), made once when registered: what the log of a batch the driver refuses shows.
+    about: Arc<str>,
     /// The parts that hold pages now, with the pages and their bytes.
     resident: BTreeMap<Part, (PageRef, u64)>,
 }
@@ -195,18 +206,26 @@ pub struct Binder<S: BindSink> {
     sink: S,
     images: BTreeMap<u64, Img>,
     pools: Pools,
+    /// The device-memory ranges bound now, with their image (`bindcheck::Bound`): a new range is checked against them on its change set.
+    bound: Bound,
+    /// The sum of `VkMemoryRequirements::size` of the images registered (`sparseAddressSpaceSize` bounds it).
+    space_used: u64,
     /// The name of the newest refusal (`SparseBinds::queue` has no error channel; `try_queue` does).
     pub last_refusal: Option<&'static str>,
 }
 
 impl<S: BindSink> Binder<S> {
     pub fn new(sink: S) -> Binder<S> {
-        Binder { sink, images: BTreeMap::new(), pools: Pools::default(), last_refusal: None }
+        Binder { sink, images: BTreeMap::new(), pools: Pools::default(), bound: Bound::default(), space_used: 0, last_refusal: None }
     }
 
     /// Makes `image` known to the binder, nothing bound yet.
     pub fn register(&mut self, image: vk::Image, geom: ImageGeom) {
-        self.images.insert(image.as_raw(), Img { geom, resident: BTreeMap::new() });
+        let about: Arc<str> = bindcheck::describe(&geom).into();
+        self.space_used = self.space_used.saturating_add(geom.vk.size);
+        if let Some(old) = self.images.insert(image.as_raw(), Img { geom, about, resident: BTreeMap::new() }) {
+            self.space_used = self.space_used.saturating_sub(old.geom.vk.size);
+        }
     }
 
     pub fn is_registered(&self, image: vk::Image) -> bool {
@@ -295,7 +314,7 @@ impl<S: BindSink> Binder<S> {
         for (p, at) in list.0 {
             net.insert(p, at);
         }
-        let mut op = ImageBindOp { image: image.as_raw(), ordered, ..Default::default() };
+        let mut op = ImageBindOp { image: image.as_raw(), ordered, about: Some(img.about.clone()), ..Default::default() };
         // (part, new state, the pages that part held and now frees).
         let mut change: Vec<(Part, Option<(PageRef, u64)>, Option<(PageRef, u64)>)> = Vec::new();
         for (&part, &at) in &net {
@@ -319,10 +338,22 @@ impl<S: BindSink> Binder<S> {
         if op.is_empty() {
             return Ok(0);
         }
+        // The one check (`bindcheck`), before anything reaches the spine: every bind against the Vulkan rules and the image's own facts, the sum of the
+        // sparse images against `sparseAddressSpaceSize`, and the new memory ranges against the ranges bound now.
+        bindcheck::check_space(self.space_used, img.geom.vk.address_space)?;
+        let pools = &self.pools;
+        bindcheck::check_op(&img.geom, &op, &|c| pools.chunk_facts(c))?;
+        let new: Vec<(u32, u64, u64)> = change.iter().filter_map(|(_, now, _)| now.map(|(a, b)| (a.chunk, a.offset, a.offset.saturating_add(b)))).collect();
+        bindcheck::check_alias(&self.bound, &new, img.geom.vk.aliased)?;
         let value = self.sink.queue_bind(op)?;
+        let raw = image.as_raw();
         for (part, now, freed) in change {
+            if let Some((at, _)) = freed {
+                self.bound.remove(at.chunk, at.offset, raw);
+            }
             match now {
                 Some(n) => {
+                    self.bound.insert(n.0.chunk, n.0.offset, n.0.offset.saturating_add(n.1), raw);
                     img.resident.insert(part, n);
                 }
                 None => {
@@ -359,7 +390,9 @@ impl<S: BindSink> Binder<S> {
     /// The image is destroyed with the device idle: its pages return to the pool now and nothing is queued (nothing can still use them).
     pub fn forget(&mut self, image: vk::Image) {
         if let Some(img) = self.images.remove(&image.as_raw()) {
+            self.space_used = self.space_used.saturating_sub(img.geom.vk.size);
             for (_, (at, bytes)) in img.resident {
+                self.bound.remove(at.chunk, at.offset, image.as_raw());
                 self.pools.free_now(at, bytes);
             }
         }
@@ -371,7 +404,9 @@ impl<S: BindSink> Binder<S> {
         let Some(img) = self.images.get(&image.as_raw()) else { return Ok(0) };
         let all: Vec<(Part, Residency)> = img.resident.keys().map(|&p| (p, Residency::NonResident)).collect();
         let v = self.set_residency(image, &all)?;
-        self.images.remove(&image.as_raw());
+        if let Some(img) = self.images.remove(&image.as_raw()) {
+            self.space_used = self.space_used.saturating_sub(img.geom.vk.size);
+        }
         Ok(v)
     }
 }
@@ -482,6 +517,7 @@ mod tests {
             compressed: false,
             block_mode: true,
             extra: units::Aspects::default(),
+            vk: VkFacts::for_levels(&levels_of([1024, 1024], 11)),
         }
     }
     const IMG: u64 = 0x77;
@@ -677,6 +713,9 @@ mod tests {
         let rec = Rec::new(1);
         let mut b = Binder::new(&rec);
         b.register(image(), geom(false));
+        // The pool makes chunk 0 (the check knows only chunks the pool made); the caller's pages below lie in it.
+        let first = b.take_pages(image(), unit(0, 1, None)).unwrap();
+        assert_eq!(first, PageRef { chunk: 0, offset: 0 });
         let mut l = BindList::default();
         l.bind(unit(0, 2, None), PageRef { chunk: 0, offset: 7 * PAGE });
         l.bind(Part::Tail(Tail { layer: 0 }), PageRef { chunk: 0, offset: 8 * PAGE });
@@ -695,6 +734,65 @@ mod tests {
         let mut again = BindList::default();
         again.bind(unit(0, 2, None), PageRef { chunk: 0, offset: 7 * PAGE });
         assert_eq!(s.queue(image(), again), 0);
+    }
+
+    #[test]
+    fn bindcheck_a_bind_past_the_images_own_level_is_refused_before_the_spine_and_its_pages_return() {
+        // The guest layout says 1024 wide; the image was made 1000 wide: level 0's edge block reaches past the image's level, so nothing is queued.
+        let rec = Rec::new(1);
+        let mut b = Binder::new(&rec);
+        let g = ImageGeom { vk: VkFacts { extent: [1000, 1024, 1], ..geom(false).vk }, ..geom(false) };
+        b.register(image(), g);
+        assert_eq!(b.set_residency(image(), &[(unit(0, 0, None), Residency::Resident)]), Err(name::PRT_BIND_OUTSIDE_SUBRESOURCE));
+        assert_eq!((rec.ops.borrow().len(), b.resident(image()).len(), b.pools().counts(1)), (0, 0, (1024, 0)));
+        assert_eq!(b.last_refusal, Some(name::PRT_BIND_OUTSIDE_SUBRESOURCE));
+        // The same image with regions sized from its own levels (`bindcheck::levels_of_image`) binds: the edge block ends at 1000.
+        let own = ImageGeom { levels: bindcheck::levels_of_image([1000, 1024, 1], 11, false), vk: VkFacts { extent: [1000, 1024, 1], ..geom(false).vk }, ..geom(false) };
+        b.register(vk::Image::from_raw(0x79), own);
+        b.set_residency(vk::Image::from_raw(0x79), &[(unit(0, 0, None), Residency::Resident)]).unwrap();
+        let op = &rec.ops.borrow()[0];
+        assert_eq!(op.blocks.iter().map(|e| e.offset[0] + e.extent[0]).max(), Some(1000));
+        assert!(op.about.as_deref().is_some_and(|a| a.starts_with("extent [1000, 1024, 1] levels 11 layers 4")));
+    }
+
+    #[test]
+    fn bindcheck_pages_bound_to_another_image_are_alias_and_a_wrong_memory_type_is_named() {
+        let rec = Rec::new(2);
+        let mut b = Binder::new(&rec);
+        b.register(image(), geom(false));
+        b.register(vk::Image::from_raw(0x78), geom(false));
+        b.set_residency(image(), &[(unit(0, 2, None), Residency::Resident)]).unwrap();
+        let held = rec.ops.borrow()[0].blocks[0].memory.unwrap();
+        let mut l = BindList::default();
+        l.bind(unit(0, 2, None), PageRef { chunk: held.chunk, offset: held.offset });
+        assert_eq!(SparseBinds::try_queue(&mut b, vk::Image::from_raw(0x78), l), Err(name::PRT_BIND_ALIAS), "sparseResidencyAliased is not enabled");
+        // With the feature enabled the same bind is allowed.
+        let aliased = ImageGeom { vk: VkFacts { aliased: true, ..geom(false).vk }, ..geom(false) };
+        b.register(vk::Image::from_raw(0x7a), aliased);
+        let mut l = BindList::default();
+        l.bind(unit(0, 2, None), PageRef { chunk: held.chunk, offset: held.offset });
+        assert_eq!(SparseBinds::try_queue(&mut b, vk::Image::from_raw(0x7a), l), Ok(2));
+        // The pool's memory type 1 is not in an image's memoryTypeBits 0b100.
+        let other = ImageGeom { vk: VkFacts { memory_type_bits: 0b100, ..geom(false).vk }, ..geom(false) };
+        b.register(vk::Image::from_raw(0x7b), other);
+        assert_eq!(b.set_residency(vk::Image::from_raw(0x7b), &[(unit(0, 2, None), Residency::Resident)]), Err(name::PRT_BIND_MEMORY_TYPE));
+        // Once the first image unbinds, its pages are no longer bound to it.
+        let v = b.set_residency(image(), &[(unit(0, 2, None), Residency::NonResident)]).unwrap();
+        assert_eq!(v, 3);
+    }
+
+    #[test]
+    fn bindcheck_images_past_the_sparse_address_space_are_refused_and_release_returns_the_space() {
+        let rec = Rec::new(1);
+        let mut b = Binder::new(&rec);
+        let g = |size| ImageGeom { vk: VkFacts { size, address_space: 3 << 20, ..geom(false).vk }, ..geom(false) };
+        b.register(image(), g(2 << 20));
+        b.set_residency(image(), &[(unit(0, 2, None), Residency::Resident)]).unwrap();
+        b.register(vk::Image::from_raw(0x78), g(2 << 20));
+        assert_eq!(b.set_residency(vk::Image::from_raw(0x78), &[(unit(0, 2, None), Residency::Resident)]), Err(name::PRT_BIND_MEMORY_RANGE));
+        b.release(vk::Image::from_raw(0x78)).unwrap();
+        b.register(vk::Image::from_raw(0x79), g(1 << 20));
+        assert!(b.set_residency(vk::Image::from_raw(0x79), &[(unit(0, 2, None), Residency::Resident)]).is_ok(), "3 MiB of 3 MiB");
     }
 
     #[test]

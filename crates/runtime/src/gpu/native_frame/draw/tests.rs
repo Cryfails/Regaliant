@@ -3734,6 +3734,42 @@ fn covpa2v_the_second_pass_reaches_the_draws_state() {
     assert!(s.depth_clamp && !s.depth_clip);
 }
 
+/// covpa2v3, through the draw's own state: a zero viewport scale under the conservative overestimate mode is the vertex form's transform with the degenerate
+/// primitives named for the device (`PaEmit::degenerate`); the underestimate keeps `viewport_scale_unusable`; with the mode off the triangle draw draws nothing as
+/// before (must change nothing).
+#[test]
+fn covpa2v3_zero_scale_under_overestimate_reaches_the_draws_state() {
+    use crate::gpu::native_frame::pastate::{self, Degenerate};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = regs_with(0x10d0980000);
+    let with = |word: u32, prim: u32, scale: f32| {
+        let mut r = base.clone();
+        set(&mut r, 0x2843C, scale.to_bits());
+        r.set(Space::Uc, 0x242, prim);
+        set(&mut r, 0x28C4C, word);
+        if word != 0 {
+            set(&mut r, 0x28804, 4 << 24);
+            set(&mut r, 0x28BE0, 1 << 4);
+        }
+        state(&r, 1)
+    };
+    // The overrasterization amount of DB_EQAA is the conservative mode's companion word: with the mode it is served, without it the draw is refused as before.
+    let mut amount = base.clone();
+    set(&mut amount, 0x28804, 4 << 24);
+    assert_eq!(state(&amount, 1).err(), Some("target_eqaa_unmodeled"));
+    // Triangles with the overestimate: the transform, the triangles named degenerate, the draw still rasterizes.
+    let s = with(pastate::OVER_WORD, 4, 0.0).expect("the zero scale is served");
+    assert!(s.pa.form.xform && s.pa.degenerate == Degenerate::Triangles && !s.rasterizer_discard);
+    assert!(matches!(s.pa.conservative, crate::gpu::native_frame::pastate::Conservative::Over));
+    // The same state with a scale: nothing degenerate, no transform.
+    let s = with(pastate::OVER_WORD, 4, 960.0).unwrap();
+    assert!(!s.pa.form.xform && s.pa.degenerate == Degenerate::None);
+    // Underestimate: the refusal stays. Off: a triangle draw draws nothing, as before.
+    assert_eq!(with(pastate::UNDER_WORD, 4, 0.0).err(), Some(ds::refusal::VIEWPORT_SCALE));
+    let s = with(0, 4, 0.0).unwrap();
+    assert!(s.rasterizer_discard && !s.pa.form.xform && s.pa.degenerate == Degenerate::None);
+}
+
 #[test]
 fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();

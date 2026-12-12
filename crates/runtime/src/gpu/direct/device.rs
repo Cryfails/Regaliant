@@ -87,6 +87,13 @@ pub(crate) struct Capabilities {
     /// overestimate mode is offered; with `VkPhysicalDeviceConservativeRasterizationPropertiesEXT::primitiveUnderestimation` the underestimate mode too.
     pub conservative_over: bool,
     pub conservative_under: bool,
+    /// VK_EXT_conservative_rasterization's `degenerateTrianglesRasterized` and `degenerateLinesRasterized` (the primitives that collapse to zero area or
+    /// length are kept, not discarded, under the overestimate mode) and `conservativePointAndLineRasterization` (the mode applies to lines and points,
+    /// not triangles only); each false where the extension, or its dynamic state, is not offered. A draw whose zero viewport scale makes a primitive
+    /// degenerate under the overestimate mode asks for them (`State::validate`).
+    pub conservative_degenerate_triangles: bool,
+    pub conservative_degenerate_lines: bool,
+    pub conservative_point_and_line: bool,
 }
 
 impl Capabilities {
@@ -116,6 +123,7 @@ impl Capabilities {
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
         depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
         line_stipple_rectangular: false, line_stipple_bresenham: false, max_discard_rectangles: 0, conservative_over: false, conservative_under: false,
+        conservative_degenerate_triangles: false, conservative_degenerate_lines: false, conservative_point_and_line: false,
         color_sample_counts: vk::SampleCountFlags::empty(), depth_sample_counts: vk::SampleCountFlags::empty(), no_attachment_sample_counts: vk::SampleCountFlags::empty(),
         standard_sample_locations: false, sample_locations: false, sample_location_counts: vk::SampleCountFlags::empty(), sample_location_grid: [0, 0],
         sample_location_grids: [[0; 2]; 5], sample_location_range: [0.0; 2], sample_location_bits: 0, variable_sample_locations: false,
@@ -239,6 +247,10 @@ pub(in crate::gpu) struct Report {
     pub max_discard_rectangles: u32,
     /// VK_EXT_conservative_rasterization's `primitiveUnderestimation` (false where the extension, or its dynamic state, is not offered).
     pub conservative_underestimation: bool,
+    /// The same extension's `degenerateTrianglesRasterized`, `degenerateLinesRasterized` and `conservativePointAndLineRasterization` (false where it is not offered).
+    pub conservative_degenerate_triangles: bool,
+    pub conservative_degenerate_lines: bool,
+    pub conservative_point_and_line: bool,
 }
 
 /// Feature structures are kept alive through vkCreateDevice.
@@ -365,13 +377,17 @@ impl Enable {
             max_discard_rectangles = props.max_discard_rectangles;
         }
         let mut conservative_underestimation = false;
+        let (mut conservative_degenerate_triangles, mut conservative_degenerate_lines, mut conservative_point_and_line) = (false, false, false);
         if has(c"VK_EXT_conservative_rasterization") && has_eds3 {
             let mut props = vk::PhysicalDeviceConservativeRasterizationPropertiesEXT::default();
             let mut query = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
             unsafe { instance.get_physical_device_properties2(physical, &mut query) };
             conservative_underestimation = props.primitive_underestimation != vk::FALSE;
+            conservative_degenerate_triangles = props.degenerate_triangles_rasterized != vk::FALSE;
+            conservative_degenerate_lines = props.degenerate_lines_rasterized != vk::FALSE;
+            conservative_point_and_line = props.conservative_point_and_line_rasterization != vk::FALSE;
         }
-        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation })
+        Self::from_report(has, core, limits, Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line })
     }
 
     /// What the device enables, from what it reports: the queried feature structures (`Report`), the names of the extensions it offers
@@ -383,7 +399,7 @@ impl Enable {
         limits: &vk::PhysicalDeviceLimits,
         report: Report,
     ) -> Option<Self> {
-        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation } = report;
+        let Report { object, eds1, eds2, eds3, vertex, legacy_vertex, clip, clip_control, provoking, clamp_control, list_restart, bias_control, line, locs, loc_grids, max_discard_rectangles, conservative_underestimation, conservative_degenerate_triangles, conservative_degenerate_lines, conservative_point_and_line } = report;
         let has_eds3 = has(ext::extended_dynamic_state3::NAME);
         let line_name: &'static CStr = if has(LINE_RASTERIZATION_EXT) { LINE_RASTERIZATION_EXT } else { LINE_RASTERIZATION_KHR };
         if object.shader_object == vk::FALSE {
@@ -438,6 +454,9 @@ impl Enable {
             max_discard_rectangles: if has(c"VK_EXT_discard_rectangles") { max_discard_rectangles } else { 0 },
             conservative_over,
             conservative_under: conservative_over && conservative_underestimation,
+            conservative_degenerate_triangles: conservative_over && conservative_degenerate_triangles,
+            conservative_degenerate_lines: conservative_over && conservative_degenerate_lines,
+            conservative_point_and_line: conservative_over && conservative_point_and_line,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },
         };
         // Rebuild the feature structs to drop query links and any bits the emitter does not use.
@@ -669,6 +688,9 @@ impl Report {
             loc_grids: [[0; 2]; 5],
             max_discard_rectangles: 8,
             conservative_underestimation: true,
+            conservative_degenerate_triangles: true,
+            conservative_degenerate_lines: true,
+            conservative_point_and_line: true,
         };
         on(&mut report.object);
         on(&mut report.eds1);
@@ -740,6 +762,27 @@ mod tests {
         assert_eq!(caps.sample_location_grids[3], [4, 6]);
         assert_eq!(caps.sample_location_range, [0.125, 0.875]);
         assert_eq!(caps.sample_location_bits, 3);
+    }
+
+    /// The conservative rasterization properties the degenerate primitives of a zero viewport scale ask for (covpa2v3) are the device's own report, each alone, and only
+    /// where the overestimate mode itself is offered (a made-up report).
+    #[test]
+    fn covpa2v3_degenerate_conservative_properties_are_the_devices_report() {
+        let limits = vk::PhysicalDeviceLimits { max_draw_indirect_count: 8, ..Default::default() };
+        let caps = |tri: bool, lines: bool, both: bool, over: bool| {
+            let mut report = Report::all_on();
+            report.conservative_degenerate_triangles = tri;
+            report.conservative_degenerate_lines = lines;
+            report.conservative_point_and_line = both;
+            let has = |n: &CStr| over || n != c"VK_EXT_conservative_rasterization";
+            Enable::from_report(has, &core(), &limits, report).unwrap().capabilities
+        };
+        let c = caps(true, false, false, true);
+        assert!(c.conservative_over && c.conservative_degenerate_triangles && !c.conservative_degenerate_lines && !c.conservative_point_and_line);
+        let c = caps(false, true, true, true);
+        assert!(!c.conservative_degenerate_triangles && c.conservative_degenerate_lines && c.conservative_point_and_line);
+        let c = caps(true, true, true, false);
+        assert!(!c.conservative_over && !c.conservative_degenerate_triangles && !c.conservative_degenerate_lines && !c.conservative_point_and_line, "no extension, no property");
     }
 
     /// A device that offers everything enables the list restart and depth bias control structures and their extensions, and chains them.

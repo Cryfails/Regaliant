@@ -10,6 +10,7 @@
 use super::regs::Regs;
 use super::targets::ctx;
 pub(in crate::gpu) use crate::gpu::native_pass::direct::part::Conservative;
+pub(in crate::gpu) use crate::gpu::native_pass::direct::part::Degenerate;
 use crate::gpu::native_pass::direct::part::{DiscardRects, LineStipple, PaEmit};
 use ash::vk;
 
@@ -295,7 +296,7 @@ pub fn decide(regs: &Regs, topology: vk::PrimitiveTopology, polygon: vk::Polygon
     let clip = cliprect(regs)?;
     let stipple = line_stipple(regs, topology, polygon)?;
     let conservative = conservative(regs)?;
-    Ok(PaDecision { emit: PaEmit { discard: clip.discard, stipple, conservative, form: PaForm::default() }, scissor: clip.scissor })
+    Ok(PaDecision { emit: PaEmit { discard: clip.discard, stipple, conservative, form: PaForm::default(), degenerate: Degenerate::None }, scissor: clip.scissor })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -438,7 +439,7 @@ pub fn geometry(regs: &Regs, n: u32, area: (u32, u32), plain: impl FnOnce() -> b
         discard = Some(note::VIEWPORT_NOT_FINITE);
     } else if zero && is_plain {
         discard = Some(note::VIEWPORT_SCALE_ZERO);
-    } else if needs_transform(vte_raw, eff, is_plain, zero && matches!(conservative(regs), Ok(Conservative::Off))) {
+    } else if needs_transform(vte_raw, eff, is_plain, zero && matches!(conservative(regs), Ok(Conservative::Off | Conservative::Over))) {
         xform = Some(Xform { vte: vte_raw, words: eff });
     }
     let (w, h) = (area.0 as f32 / 2.0, area.1 as f32 / 2.0);
@@ -602,6 +603,8 @@ use rdna::translate::posexport::{Layout, Offer};
 pub mod form_refusal {
     /// A vertex stage that writes a viewport index with the position transform when the viewports it can use do not all give the same transform: the PC way
     /// would be a table of sixteen transforms in the block, which is not built.
+    /// Counted (covpa2v3): 0 of the game's 1275 distinct vertex programs write a viewport index (the programs' own PA_CL_VS_OUT_CNTL words: USE_VTX_VIEWPORT_INDX never set),
+    /// and 0 draws of the saved frames, so no draw can reach it.
     pub const TRANSFORM_BY_VIEWPORT_INDEX: &str = "vertex_transform_by_viewport_index";
     /// PA_CL_PROG_NEAR_CLIP_Z is not a finite number: the near plane has no position.
     pub const PROG_NEAR_NOT_FINITE: &str = "prog_near_clip_z_not_finite";
@@ -624,6 +627,9 @@ pub mod form_note {
     pub const PERSP_OFF: &str = "persp_corr_off";
     /// PERSP_CORR_DIS with PERSP_PULL_MODEL: the pull model hands the raw 1 / w terms, which no interpolation rule changes (best evidence: the field names a different input).
     pub const PERSP_PULL_MODEL: &str = "persp_pull_model_uncorrected";
+    /// A zero x or y viewport scale under the conservative overestimate mode: the primitives collapse, and Vulkan's overestimate keeps them only where the device says so
+    /// (`pastate::degenerate`; best evidence, no source gives the console's own result for a primitive of no area).
+    pub const ZERO_SCALE_OVERESTIMATE: &str = "zero_scale_conservative_overestimate";
     /// A window-space position format, a mirrored viewport or a degenerate scale served by the position transform of the vertex form.
     pub const VERTEX_TRANSFORM: &str = "vertex_transform_form";
     /// The position transform of a draw with VTX_XY_FMT 1 and the clipper on: the planes x = +-w, y = +-w apply to the position as exported (best evidence: PA_CL_VTE_CNTL is the stage after the clipper).
@@ -662,11 +668,36 @@ pub fn effective_words(vte: u32, mut words: [u32; 6]) -> [u32; 6] {
 
 /// Whether a viewport's transform needs the position transform of the vertex form: a window-space format (VTX_XY_FMT bit 8 or VTX_Z_FMT bit 9 set) or VTX_W0_FMT
 /// clear (W0 holds 1/w), a mirrored x (negative XSCALE: Vulkan allows only a negative height), or a zero scale of a primitive that has a length (lines, points, the
-/// line and point polygon modes): the window coordinate is then the same at every vertex, which no Vulkan viewport holds. `finite`: every word is a number.
-pub fn needs_transform(vte: u32, eff: [u32; 6], plain: bool, conservative_off: bool) -> bool {
+/// line and point polygon modes, and, under the conservative overestimate mode, triangles in the fill mode as well: their primitives then touch pixels, `degenerate`): the
+/// window coordinate is then the same at every vertex, which no Vulkan viewport holds. `plain`: a zero scale of triangles that cover nothing (`plain_triangles`); `zero_served`:
+/// the conservative mode is off or the overestimate (the underestimate keeps `viewport`'s refusal).
+pub fn needs_transform(vte: u32, eff: [u32; 6], plain: bool, zero_served: bool) -> bool {
     let [xs, _, ys, ..] = eff.map(f32::from_bits);
     let formats = vte & 0x300 != 0 || vte & 0x400 == 0;
-    formats || xs < 0.0 || ((xs == 0.0 || ys == 0.0) && !plain && conservative_off)
+    formats || xs < 0.0 || ((xs == 0.0 || ys == 0.0) && !plain && zero_served)
+}
+
+/// The degenerate primitives of a zero x or y viewport scale under the conservative overestimate mode (covpa2v3). Every vertex then has one window coordinate along that
+/// axis, so a fill triangle is a segment (no area) and a line of the line mode, or a line, a segment of one point's length at most. Vulkan's overestimate covers every
+/// pixel a primitive touches, but a primitive that collapses is kept only where the device says so (`VkPhysicalDeviceConservativeRasterizationPropertiesEXT`:
+/// `degenerateTrianglesRasterized`, `degenerateLinesRasterized`; the mode applies to lines only with `conservativePointAndLineRasterization`); a point has no extent to lose.
+/// Best evidence (G391, named; no source says what the console's conservative rasterizer does with a primitive of no area): the overestimate covers what the primitive
+/// touches. `Triangles` for a fill triangle draw (or any triangle draw's fill), `Lines` for lines and the line polygon mode, `None` for everything else (no zero scale, no
+/// overestimate, points). Cost: a few compares per draw that has a position transform; none for the rest.
+pub fn degenerate(g: &Geometry, conservative: Conservative, topology: vk::PrimitiveTopology, polygon: vk::PolygonMode) -> Degenerate {
+    let Some(x) = g.xform else { return Degenerate::None };
+    let [xs, _, ys, ..] = x.words.map(f32::from_bits);
+    if conservative != Conservative::Over || (xs != 0.0 && ys != 0.0) {
+        return Degenerate::None;
+    }
+    use vk::PrimitiveTopology as T;
+    match topology {
+        T::POINT_LIST => Degenerate::None,
+        T::LINE_LIST | T::LINE_STRIP | T::LINE_LIST_WITH_ADJACENCY | T::LINE_STRIP_WITH_ADJACENCY => Degenerate::Lines,
+        _ if polygon == vk::PolygonMode::FILL => Degenerate::Triangles,
+        _ if polygon == vk::PolygonMode::LINE => Degenerate::Lines,
+        _ => Degenerate::None,
+    }
 }
 
 /// The draw's second-form decision: the form of the program it needs (default: the stored form), or the first refusal by name. `clip_n` is `clip_normal`'s word; `g` the
@@ -837,6 +868,10 @@ pub fn form_notes(regs: &Regs, area: (u32, u32), notes: &mut Vec<&'static str>) 
     }
     if let Some(x) = g.xform {
         notes.push(form_note::VERTEX_TRANSFORM);
+        let [xs, _, ys, ..] = x.words.map(f32::from_bits);
+        if (xs == 0.0 || ys == 0.0) && matches!(conservative(regs), Ok(Conservative::Over)) {
+            notes.push(form_note::ZERO_SCALE_OVERESTIMATE);
+        }
         if x.vte & 0x100 != 0 && ctx(regs, 0x28810) & (1 << 16) == 0 {
             notes.push(form_note::XY_CLIP);
         }

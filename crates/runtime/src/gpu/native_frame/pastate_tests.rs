@@ -508,6 +508,8 @@ fn covpa2v_degenerate_scales_draw_nothing_or_stay_named() {
         w[word] = value;
         let mut r = Regs::new();
         set(&mut r, 0x28818, 0x3F);
+        // DX_CLIP_SPACE_DEF: the 0 to 1 depth range the viewport predicate is handed (`ds::viewport(.., false)` below); the transform's own viewport is the render area with it.
+        set(&mut r, 0x28810, 1 << 19);
         put_viewport(&mut r, 0, w);
         let g = pastate::geometry(&r, 0, area, || plain);
         assert_eq!(g.discard, want, "word {word} = {value} plain {plain}");
@@ -515,8 +517,8 @@ fn covpa2v_degenerate_scales_draw_nothing_or_stay_named() {
         if want.is_some() {
             // The viewport is the render area: an ordinary viewport for every other rule.
             assert_eq!(got, Ok([0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0].map(f32::to_bits)), "word {word} = {value}");
-        } else if value == 0.0 && (word == 0 || word == 2) {
-            // covpa2v2: a zero scale of a primitive with a length is the vertex form's transform (the window coordinate is the same at every vertex), on the render area.
+        } else if (value == 0.0 && (word == 0 || word == 2)) || (word == 0 && value < 0.0) {
+            // covpa2v2: a zero scale of a primitive with a length is the vertex form's transform (the window coordinate is the same at every vertex), on the render area; so is a mirrored x.
             assert!(g.xform.is_some(), "word {word} = {value} not plain: the transform");
             assert_eq!(got, Ok([0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0].map(f32::to_bits)), "word {word} = {value} not plain");
         } else {
@@ -847,6 +849,66 @@ fn covpa2v2_mirror_and_zero_scale_take_the_transform() {
     assert!(g.xform.is_none() && g.discard.is_some(), "a plain triangle with a zero scale draws nothing");
     let g = pastate::geometry(&r, 0, rig_area(), || false);
     assert!(g.xform.is_some() && g.discard.is_none(), "a line or point with a zero scale takes the transform");
+}
+
+/// Rows COVPA-0007 and 0009 under the conservative overestimate mode (covpa2v3): the zero x or y scale of any primitive is the vertex form's transform on the render area
+/// (no more `viewport_scale_unusable`), with the degenerate primitives named for the device (`pastate::degenerate`); the underestimate keeps the refusal; with the mode off
+/// nothing changes (a plain triangle draws nothing, a line takes the transform with no degenerate request).
+#[test]
+fn covpa2v3_zero_scale_under_overestimate_is_the_transform_with_a_device_request() {
+    let mut over = rig_regs(0x43F, 0x0408_0000);
+    set(&mut over, 0x28C4C, pastate::OVER_WORD);
+    set(&mut over, 0x28804, 4 << 24);
+    set(&mut over, 0x28BE0, 1 << 4);
+    let mut under = rig_regs(0x43F, 0x0408_0000);
+    set(&mut under, 0x28C4C, pastate::UNDER_WORD);
+    set(&mut under, 0x28804, 4 << 24);
+    set(&mut under, 0x28BE0, 1 << 4);
+    let off = rig_regs(0x43F, 0x0408_0000);
+    for (word, label) in [(0usize, "x"), (2, "y")] {
+        let mut w = [-960.0f32, 960.0, -540.0, 540.0, 0.5, 0.5];
+        w[0] = 960.0;
+        w[word] = 0.0;
+        let area = rig_area();
+        for r in [&over, &under, &off] {
+            let mut r = r.clone();
+            put_viewport(&mut r, 0, w);
+            r.set(Space::Uc, 0x242, 4);
+            set(&mut r, 0x28814, 0);
+            let kind = pastate::conservative(&r);
+            let g = pastate::geometry(&r, 0, area, || pastate::plain_triangles(&r));
+            match kind {
+                Ok(pastate::Conservative::Over) => {
+                    assert!(g.xform.is_some() && g.discard.is_none(), "{label}: overestimate takes the transform");
+                    let tri = |topology, polygon| pastate::degenerate(&g, pastate::Conservative::Over, topology, polygon);
+                    use ash::vk::{PolygonMode as P, PrimitiveTopology as T};
+                    assert_eq!(tri(T::TRIANGLE_LIST, P::FILL), pastate::Degenerate::Triangles);
+                    assert_eq!(tri(T::TRIANGLE_STRIP, P::FILL), pastate::Degenerate::Triangles);
+                    assert_eq!(tri(T::TRIANGLE_LIST, P::LINE), pastate::Degenerate::Lines);
+                    assert_eq!(tri(T::TRIANGLE_LIST, P::POINT), pastate::Degenerate::None);
+                    assert_eq!(tri(T::LINE_LIST, P::FILL), pastate::Degenerate::Lines);
+                    assert_eq!(tri(T::LINE_STRIP, P::FILL), pastate::Degenerate::Lines);
+                    assert_eq!(tri(T::POINT_LIST, P::FILL), pastate::Degenerate::None);
+                    assert_eq!(pastate::degenerate(&g, pastate::Conservative::Off, T::TRIANGLE_LIST, P::FILL), pastate::Degenerate::None, "no overestimate");
+                    assert_eq!(pastate::degenerate(&g, pastate::Conservative::Under, T::TRIANGLE_LIST, P::FILL), pastate::Degenerate::None, "underestimate");
+                }
+                Ok(pastate::Conservative::Under) => {
+                    assert!(g.xform.is_none() && g.discard.is_none(), "{label}: the underestimate keeps the viewport's refusal");
+                }
+                _ => assert!(g.xform.is_none() && g.discard.is_some(), "{label}: a plain triangle with the mode off draws nothing"),
+            }
+        }
+        // A nonzero scale asks nothing, whatever the mode.
+        let mut r = over.clone();
+        put_viewport(&mut r, 0, [960.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+        let g = pastate::geometry(&r, 0, area, || false);
+        assert_eq!(pastate::degenerate(&g, pastate::Conservative::Over, ash::vk::PrimitiveTopology::TRIANGLE_LIST, ash::vk::PolygonMode::FILL), pastate::Degenerate::None);
+        // A mirrored x under the overestimate: the transform, but no degenerate primitive.
+        put_viewport(&mut r, 0, [-960.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+        let g = pastate::geometry(&r, 0, area, || false);
+        assert!(g.xform.is_some());
+        assert_eq!(pastate::degenerate(&g, pastate::Conservative::Over, ash::vk::PrimitiveTopology::TRIANGLE_LIST, ash::vk::PolygonMode::FILL), pastate::Degenerate::None);
+    }
 }
 
 /// Row COVPA-0029: PERSP_CORR_DIS with a perspective barycentric input; the sealed assembly check sees the word without the bit.

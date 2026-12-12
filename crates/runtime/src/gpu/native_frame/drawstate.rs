@@ -124,6 +124,10 @@ pub mod refusal {
     /// specifies that polygon vertices are drawn as points" (primsrast.adoc, Polygon Mode), every edge and every vertex, so a flag that is
     /// clear on some vertex has no Vulkan state (no shader can skip an edge of a primitive the rasterizer made); named, not drawn.
     pub const VS_OUT_EDGE_FLAG: &str = "vs_out_edge_flag_non_fill";
+    /// The vertex stage's kill flag output (PA_CL_VS_OUT_CNTL.USE_VTX_KILL_FLAG, bit 20): a named refusal, counted (covpa2v3): 0 of the game's 1275 distinct vertex programs
+    /// set it (the whole-game census of the programs' own PA_CL_VS_OUT_CNTL words), and 0 draws of the saved frames; and no local source (AMD's register database, the RDNA 2
+    /// ISA text, PAL, the Mesa radeonsi and RADV export code) says which channel of which position export carries the flag (Mesa never writes it), so the PC way (a
+    /// `CullDistance` from the flag) has no channel to read.
     pub const VS_OUT_KILL: &str = "vs_out_unsupported:kill_flag";
     /// The vertex stage's shading rate output (PA_CL_VS_OUT_CNTL.USE_VTX_VRS_RATE, bit 28) is not a refusal: the rate it exports reaches the
     /// draw only through PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE, which `FIELDS` holds at PASSTHRU (`raster_state:PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE`

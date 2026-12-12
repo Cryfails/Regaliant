@@ -2277,6 +2277,8 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     state.extra = extra;
     state.pa = pa.emit;
     state.pa.form = form;
+    // A zero scale under the overestimate mode: the primitives that collapse, for the device's answer (`pastate::degenerate`, `State::validate`).
+    state.pa.degenerate = super::pastate::degenerate(&geometry, state.pa.conservative, topology, polygon);
     if pa.scissor.is_some() {
         state.scissor = super::pastate::clip_scissor(state.scissor, pa.scissor);
         for (_, rect) in &mut state.extra {

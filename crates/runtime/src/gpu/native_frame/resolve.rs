@@ -377,6 +377,11 @@ pub struct ArgsJob {
     /// The device address of the count word (flag `ARGS_COUNT_WORD`), and where the job writes the count it uses.
     pub count_src: u64,
     pub count_dst: u64,
+    /// A dispatch with thread dimensions (flag `ARGS_TAIL_WORD`, covcomp3): the device address of the dword the job writes the last group's thread
+    /// counts to (the SGPR data block's `ring::CS_TAIL_DWORD` of the dispatch; the CPU never reads it), and with flag `ARGS_TAIL_CHECK` the counts the
+    /// registers gave (`ring::PUSH_CS_PARTIAL` layout) the remainders must equal.
+    pub tail_dst: u64,
+    pub partial: u32,
     /// `maxComputeWorkGroupCount` and the program's local size (dispatch).
     pub limits: [u32; 3],
     pub local: [u32; 3],
@@ -558,6 +563,9 @@ fn decide_job_encoding<P: EvaluationPolicy>(
         }
         r[k(rdna::kernels::ARGS_COUNT_DST)] = a.count_dst as u32;
         r[k(rdna::kernels::ARGS_COUNT_DST) + 1] = (a.count_dst >> 32) as u32;
+        r[k(rdna::kernels::ARGS_TAIL_DST)] = a.tail_dst as u32;
+        r[k(rdna::kernels::ARGS_TAIL_DST) + 1] = (a.tail_dst >> 32) as u32;
+        r[k(rdna::kernels::ARGS_PARTIAL)] = a.partial;
         return rdna::decide!(P, evaluation, "image.picture.encoding.indirect", Ok(r));
     }
     for (k, w) in job.words.iter().enumerate() {
@@ -2290,10 +2298,10 @@ pub(super) mod tests {
         put(sp, 50, &[2]);
         put(sp, 60, &[1000, 3, 1]);
         put(sp, 64, &[70000, 1, 1]);
-        let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 28, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, limits: [65535; 3], local: [1; 3] };
+        let base = ArgsJob { src: sa, guest: 0xA000, form: k::ARGS_FORM_INDEXED, count: 4, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE, src_stride: 28, dst_stride: 20, index_elems: 64, count_src: 0, count_dst: 0, tail_dst: 0, partial: 0, limits: [65535; 3], local: [1; 3] };
         let jobs = vec![
             Job::args(base.clone(), (db, 0)),
-            Job::args(ArgsJob { src: sa + 160, guest: 0xB000, form: k::ARGS_FORM_DRAW, count: 5, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE | k::ARGS_COUNT_WORD, src_stride: 16, dst_stride: 16, index_elems: 0, count_src: sa + 200, count_dst: da + 256, ..base.clone() }, (db, 272)),
+            Job::args(ArgsJob { src: sa + 160, guest: 0xB000, form: k::ARGS_FORM_DRAW, count: 5, flags: k::ARGS_ZERO_VERTEX | k::ARGS_ZERO_INSTANCE | k::ARGS_COUNT_WORD, src_stride: 16, dst_stride: 16, index_elems: 0, count_src: sa + 200, count_dst: da + 256, tail_dst: 0, partial: 0, ..base.clone() }, (db, 272)),
             Job::args(ArgsJob { src: sa + 240, guest: 0xC000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: k::ARGS_THREAD_DIMS, src_stride: 12, dst_stride: 12, local: [64, 1, 1], ..base.clone() }, (db, 512)),
             Job::args(ArgsJob { src: sa + 256, guest: 0xD000, form: k::ARGS_FORM_DISPATCH, count: 1, flags: 0, src_stride: 12, dst_stride: 12, ..base.clone() }, (db, 528)),
         ];

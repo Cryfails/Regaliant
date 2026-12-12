@@ -1069,7 +1069,7 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
             let (p, canonical) = got.unwrap_or_else(|| panic!("axis {axis} count {count:#x}"));
             assert_eq!(p.unwrap(), packet, "no initiator bit moves with the bit clear");
             assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full);
-            assert_eq!(canonical.tail, PartialTail { counts: [0; 3], inert_count: count != full }, "axis {axis} count {count:#x}");
+            assert_eq!(canonical.tail, PartialTail { counts: [0; 3], inert_count: count != full, ..Default::default() }, "axis {axis} count {count:#x}");
             assert_eq!(r.get(Space::Sh, REG_NUM_THREAD_X + axis as u32), full | (count << 16), "the reader's own registers are not touched");
             assert_eq!(launch(p.unwrap(), &canonical), clean, "axis {axis} count {count:#x}: the clean dispatch's launch");
         }
@@ -1101,7 +1101,7 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
                 let (p, canonical) = got.unwrap_or_else(|| panic!("axis {axis} count {count}"));
                 let mut counts = [0u32; 3];
                 counts[axis as usize] = if count == full { 0 } else { count };
-                assert_eq!(canonical.tail, PartialTail { counts, inert_count: false }, "axis {axis} count {count}");
+                assert_eq!(canonical.tail, PartialTail { counts, ..Default::default() }, "axis {axis} count {count}");
                 assert_eq!(p.unwrap().initiator & en, 0);
                 assert_eq!(canonical.get(Space::Sh, REG_NUM_THREAD_X + axis), full, "the halves are cleared");
                 if counts != [0; 3] {
@@ -1120,7 +1120,7 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
             None => assert_eq!(rest, 0, "dim {dim}: a whole last group needs no copy"),
             Some((p, canonical)) => {
                 assert_ne!(rest, 0, "dim {dim}");
-                assert_eq!(canonical.tail, PartialTail { counts: [rest, 0, 0], inert_count: false }, "dim {dim}");
+                assert_eq!(canonical.tail, PartialTail { counts: [rest, 0, 0], ..Default::default() }, "dim {dim}");
                 assert_eq!(p.unwrap().initiator & thread, thread, "the dimensions stay in threads for `direct_launch`");
             }
         }
@@ -3332,7 +3332,7 @@ pub(super) mod seam_consumer {
         // The arguments are declared as an indirect read; the launch is from the ring (the fake's buffer 51), where the args job
         // writes them: the job names the arena place by its device address, 12-byte records, no thread dimensions.
         assert_eq!(t.rec.log, vec!["buffer 0x2000+0x40 Read".to_string(), "buffer 0x3000+0xc Indirect".to_string()]);
-        assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 0 });
+        assert_eq!(t.gpu.lock().runs[0].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 0, word: 0 });
         let job = t.gpu.lock().resolved.iter().flatten().find(|j| j.kind == Kind::Args).cloned().expect("an args job");
         let a = job.args.clone().unwrap();
         assert_eq!((a.form, a.count, a.flags, a.src_stride, a.dst_stride, a.guest, a.limits), (rdna::kernels::ARGS_FORM_DISPATCH, 1, 0, 12, 12, ARGS, [65535; 3]));
@@ -3340,7 +3340,7 @@ pub(super) mod seam_consumer {
         // Thread dimensions: the job turns them into groups (the program's local size is the divisor); no CPU read of the words.
         let d = DispatchPacket { initiator: INITIATOR_USE_THREAD_DIMENSIONS | INITIATOR_COMPUTE_SHADER_EN, ..indirect };
         assert_eq!(t.dispatch(&d, p, &regs_for(READER_AT, TABLE)), Verdict::Done);
-        assert_eq!(t.gpu.lock().runs[1].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 16 });
+        assert_eq!(t.gpu.lock().runs[1].1, Launch::Indirect { buffer: vk::Buffer::from_raw(51), offset: 16, word: 0 });
         let flags: Vec<u32> = t.gpu.lock().resolved.iter().flatten().filter_map(|j| j.args.as_ref().map(|a| a.flags)).collect();
         assert_eq!(flags, vec![0, rdna::kernels::ARGS_THREAD_DIMS]);
         // A start offset cannot be an indirect dispatch (Vulkan has no indirect vkCmdDispatchBase): refused by name, nothing read.

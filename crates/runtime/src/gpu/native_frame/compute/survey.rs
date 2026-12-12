@@ -2734,6 +2734,11 @@ fn observe_register_fields(regs: &Regs, prog: Option<&CsProgram>, initiator: u32
         if let Some((name, _)) = program_use_refusal(regs, prog) {
             out.push(Reason::own(name));
         }
+        // A partial last group (`Regs::tail`, set by `whole_launch` on the reader's canonical registers) runs only a program whose stored module takes
+        // the partial-group word (`partial_tail_module_unmasked` otherwise), as `registers_refusal` decides at the dispatch.
+        if let Some((name, _)) = dispatch_seal::partial_tail_program(&mut Evaluation::off(), &regs.tail, prog) {
+            out.push(Reason::own(name));
+        }
         if let Some((name, _)) = vgpr_refusal(regs.get(Space::Sh, REG_RSRC1) & checks().vgpr_mask, prog, initiator & INITIATOR_W32 == 0) {
             out.push(Reason::own(name));
         }

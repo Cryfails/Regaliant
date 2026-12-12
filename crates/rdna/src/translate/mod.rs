@@ -73,6 +73,7 @@ pub mod fmtplan;
 pub mod preflight;
 pub mod gs;
 mod mem;
+pub mod partial_tail;
 pub mod lodfeed;
 pub mod emission_seal;
 pub mod sgframe;
@@ -2142,6 +2143,18 @@ pub mod ring {
     pub const PUSH_CS_PARTIAL: u32 = 4;
     /// The bits of one axis' count in the partial-group word.
     pub const CS_PARTIAL_BITS: u32 = 10;
+    /// Bit 30 of the partial-group word (covcomp3, an indirect launch): a count applies on an axis only in the group whose `WorkgroupId` on that axis
+    /// is the last one of the launch (`NumWorkgroups` minus one). The Vulkan spec ("Compute Shaders", `NumWorkgroups`): "the number of local workgroups
+    /// that are part of the dispatch"; an indirect launch has no base (`vkCmdDispatchIndirect`), so its last group is `NumWorkgroups - 1`. A word
+    /// without the bit applies its counts in every group of the launch (a direct sub-launch holds only last groups).
+    pub const CS_PARTIAL_BY_LAST_GROUP: u32 = 1 << 30;
+    /// Bit 31 of the partial-group word (covcomp3, an indirect launch): the counts are not in bits 0 to 29 but are the dword [`CS_TAIL_DWORD`] of the
+    /// command's SGPR data block, written on the GPU by the arguments kernel from the indirect arguments (the thread dimensions of the
+    /// `USE_THREAD_DIMENSIONS` launch are GPU-written, so the CPU never reads them). Bit 30 is set with it.
+    pub const CS_PARTIAL_FROM_BLOCK: u32 = 1 << 31;
+    /// Dword of the SGPR data block holding the counts of [`CS_PARTIAL_FROM_BLOCK`]: the last of the user dwords ([`super::SGPR_DATA_USER`] is
+    /// 32 and a compute stage has at most 16 user SGPRs).
+    pub const CS_TAIL_DWORD: u32 = 31;
     /// Byte offset of the ring's device address in the push constants.
     pub const PUSH_ADDR: u32 = 16;
 
@@ -2652,6 +2665,8 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub cs_partial: Option<Word>,
     /// `Spec::partial_tail` honoured for this module (set before `known_active`; `cs_partial` is the loaded word).
     pub cs_partial_on: bool,
+    /// The partial-group entry is in the early-exit form (`partial_tail::early_exit_ok`): an invocation with no work-item returns.
+    pub cs_early_exit: bool,
     /// [`FORMAT_RT`] buffers: [`rt_format_entry`]'s table (a private array
     /// of 128 entries, made when the spec has such a buffer), and the
     /// instruction's V# word 3 while a typed access is translated.
@@ -5217,6 +5232,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         pad_threads: if lane_identity && spec.lane_pad && partial { group_threads.next_multiple_of(lanes) as u32 } else { 0 },
         cs_partial: None,
         cs_partial_on: false,
+        cs_early_exit: false,
         complete: if wave_masks { crate::wavemask::complete_masks(code, spec.wave64) } else { Default::default() },
         own_bit: None,
         warnings: Vec::new(),
@@ -5659,12 +5675,12 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     // `Spec::partial_tail` honoured (decided here, before the entry EXEC bit is read for `known_active`; the push word is loaded below).
     tr.cs_partial_on = spec.partial_tail
         && spec.stage == Stage::Compute
+        && spec.bindless
         && !spec.batched
-        && !tr.wave_masks
-        && !tr.sg_waves
         && spec.cs_local_size.iter().map(|&x| x.max(1)).product::<u32>() > 1;
+    tr.cs_early_exit = tr.cs_partial_on && partial_tail::early_exit_ok(&tr, code, ring_writes);
     if spec.known_active && !tr.lockstep && !tr.wave_masks && !spec.lane_votes {
-        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0 && !tr.cs_partial_on);
+        tr.known_active = active::known_active(code, spec.wave64, &tr.sg, tr.pad_threads == 0 && (!tr.cs_partial_on || tr.cs_early_exit));
     }
     if tr.lockstep {
         // (Subgroup waves vote nowhere: no workgroup memory.)
@@ -6308,6 +6324,11 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         table_probe_iface::check(&module, &tr.interface, variable, storage, location, limit)?;
     }
     let spirv = module.assemble();
+    // The early-exit form of the partial-group entry leaves invocations with no work-item: the module must hold no operation that needs
+    // them (`partial_tail::early_exit_ok` keeps the program out of it; this is the check of the words).
+    if tr.cs_early_exit && tr.cs_partial.is_some() && partial_tail::convergent_ops(&spirv) {
+        return Err(partial_tail::EARLY_EXIT_CONVERGENT.into());
+    }
     // Batched translations bind the whole ring as their SGPR data (their
     // offsets come from a table): the runtime takes that from `sgpr_pc`.
     let batched = spec.batched;

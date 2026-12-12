@@ -207,3 +207,4 @@ prtpics/gpu.rs::Decoder::read_with_fence	cp.record.picture_fence	picture batch a
 compute.rs::read_watchdog	cp.record.watchdog_fence	loop-watchdog build with a nonempty readback	G	Vulkan vkWaitForFences and Recorder::read_back	native	dispatch_native_predicates
 compute.rs::whole_launch	dispatch.partial_tail	dispatch packet decoded	V	Mesa gfx103 COMPUTE_DISPATCH_INITIATOR.PARTIAL_TG_EN/USE_THREAD_DIMENSIONS and COMPUTE_NUM_THREAD_X/Y/Z.NUM_THREAD_PARTIAL; RADV radv_get_dispatch_params	native	dispatch_native_predicates
 compute.rs::registers_refusal	dispatch.partial_tail.program	dispatch selected	V	AMD RDNA2 ISA 3.12.1 Table 6 EXEC workitem valid mask; no AMD text packs a partial group into waves	native	dispatch_native_predicates
+compute.rs::program_use_refusal	dispatch.program_use	dispatch selected	V	AMD RDNA2 ISA 3.10 (TTMP, PRIV), 3.12.2 (scratch offset SGPR), 3.6.1 and 3.6.5 (shared VGPRs); LLVM AMDGPUUsage (FWD_PROGRESS)	native	dispatch_native_predicates

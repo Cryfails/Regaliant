@@ -385,7 +385,7 @@ pub(super) fn draw_indirect_versioned_fixtures() -> Vec<rdna::seal::WitnessBatch
             // The private copy binds the same source ranges as the argument job.
             src: 0, guest: BASE, form: kernels::ARGS_FORM_INDEXED,
             count: 2, flags: kernels::ARGS_ZERO_VERTEX | kernels::ARGS_ZERO_INSTANCE | kernels::ARGS_COUNT_WORD,
-            src_stride: 20, dst_stride: 20, index_elems: 5, count_src: 0, count_dst: 0,
+            src_stride: 20, dst_stride: 20, index_elems: 5, count_src: 0, count_dst: 0, tail_dst: 0, partial: 0,
             limits: [0; 3], local: [1; 3],
         };
         record(&mut visit, &rec, job, Sources { records, count: Some((BASE + 40, count)) }, writers);

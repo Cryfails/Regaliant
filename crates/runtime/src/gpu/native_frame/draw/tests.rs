@@ -3807,8 +3807,17 @@ fn fixtrem8_empty_scissor_consumes_the_selected_base_shader_receipts() {
     c.payload = &[0, 2];
     assert_eq!(r.lane.draw_what_if(&next, &c, &mut cx, &mut allwhy::Evidence::default(), scope), Verdict::Done);
     let report = CollectWithWhatIf::finish(frame, &mut totals).unwrap();
-    assert_eq!(report.matches("branch=shader.receipt.lookup.present").count(), 1, "{report}");
-    assert_eq!(report.matches("branch=shader.receipt.lookup.absent").count(), 1, "{report}");
+    // The check lines (`sealed_check=`) name each decision once; the catalogue lines (`seal_`) name the same decisions again by their own row.
+    let checks = |branch: &str| report.lines().filter(|l| !l.starts_with("seal_") && l.contains(branch)).count();
+    assert_eq!(checks("branch=shader.receipt.lookup.present"), 1, "{report}");
+    assert_eq!(checks("branch=shader.receipt.lookup.absent"), 1, "{report}");
+    // Both decisions reach the catalogue audit under the row's own provider: the row is witnessed by both branches, not an unwitnessed gap.
+    let row = "row=wiftrans | crates/runtime/src/gpu/native_frame/receipt_selection.rs::lookup | shader.receipt.lookup | part=0";
+    let events = |branch: &str| report.lines().filter(|l| l.starts_with("seal_event=prescribed provider=native_reader_or_stage") && l.contains(row) && l.contains(branch)).count();
+    assert_eq!(events("branch=shader.receipt.lookup.present"), 1, "{report}");
+    assert_eq!(events("branch=shader.receipt.lookup.absent"), 1, "{report}");
+    assert!(!report.lines().any(|l| l.starts_with("seal_gap") && l.contains(row)), "the row is no gap: {report}");
+    assert!(report.lines().any(|l| l.starts_with("seal_row=witnessed") && l.contains(row) && l.ends_with("replay_observed=2")), "{report}");
     assert!(report.contains(&format!("stage=Vertex program={vertex_hash:016x}")), "{report}");
     assert!(report.contains("stage=Fragment refusal=lowering_receipts_absent cause=fixture_fragment_receipt_absent"), "{report}");
     assert!(r.take().is_empty() && r.holes.0.is_empty());

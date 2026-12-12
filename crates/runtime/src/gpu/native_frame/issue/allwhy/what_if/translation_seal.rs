@@ -534,6 +534,11 @@ impl Selections {
     pub(super) fn fold_into(
         &self, mut audit: Option<&mut crate::seal_audit::replay::Frame<'_>>, out: &mut SelectionReport, audit_text: &mut String,
     ) {
+        // The receipt-lookup decisions are catalogue events of the row's own provider: the audit takes them with the adopted batches and stops
+        // (without this the row reports as an unwitnessed gap although both branches were evaluated).
+        if let Some(audit) = audit.as_deref_mut() {
+            audit.batch("native_reader_or_stage", &self.decisions, |_| None, audit_text);
+        }
         for (event, sequence, input) in self.decisions.events() {
             if !crate::seal_audit::admits_captured(event, input, &entries()[receipt_selection::CHECK]) {
                 if out.decision_cap.admit((input.row.check, input.class, "unregistered_receipt_lookup", event.outcome(), input.specialization),

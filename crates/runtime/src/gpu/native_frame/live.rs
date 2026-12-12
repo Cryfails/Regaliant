@@ -6677,46 +6677,71 @@ mod tests {
     fn colorload_live_image_store_forwards_attachment_proof() {
         let (tr, im) = trait_and_impl_methods();
         assert!(tr.len() > 60, "the trait was read: {}", tr.len());
+        // Every method the live store leaves to the trait default carries a reason; a new trait method that is neither forwarded nor named here fails.
+        // RUN_ALL_ONLY: reached only under run-all, WhatIf or the observation/census/picture diagnostics. The live store is `NativeImages<NoDiag>`
+        // (`NoDiag`: WHAT_IF, SAVED_REPLAY, CENSUS and Pictures all off), whose own answer to each of these equals the default's (an empty list, `None`, `false`
+        // or a no-op), so nothing the live game needs is dropped.
+        // ROUTES: the default calls the wrapper's own forwarded method (`texture_used`, `refill_overwrite`, `refill_overwritten`), which keeps the queue's
+        // caller, its arming of the overwrite marks and its map feed; a plain forward to the shared store would skip them.
+        const RUN_ALL_ONLY: &str = "run-all or WhatIf only; the live store (NoDiag) answers what the default answers";
+        const ROUTES: &str = "the default calls this wrapper's forwarded method, which keeps the queue's caller, arming and map feed";
+        const LEFT_TO_DEFAULT: &[(&str, &str)] = &[
+            ("publish_image_write", RUN_ALL_ONLY),
+            ("publish_pass_clears", RUN_ALL_ONLY),
+            ("texture_used_range", ROUTES),
+            ("color_target_what_if", RUN_ALL_ONLY),
+            ("color_pass_target_what_if", RUN_ALL_ONLY),
+            ("depth_target_what_if", RUN_ALL_ONLY),
+            ("depth_target_draw_what_if", RUN_ALL_ONLY),
+            ("sampler_compare_what_if", RUN_ALL_ONLY),
+            ("what_if_sampler_count", RUN_ALL_ONLY),
+            ("what_if_color_source", RUN_ALL_ONLY),
+            ("what_if_image_source", RUN_ALL_ONLY),
+            ("what_if_buffer_readable", RUN_ALL_ONLY),
+            ("census_names", RUN_ALL_ONLY),
+            ("note_float_module", RUN_ALL_ONLY),
+            ("note_arena_runs", RUN_ALL_ONLY),
+            ("note_scaled_store_module", RUN_ALL_ONLY),
+            ("note_compute_launch", RUN_ALL_ONLY),
+            ("note_ps_order", RUN_ALL_ONLY),
+            ("observe_texture", RUN_ALL_ONLY),
+            ("observe_target", RUN_ALL_ONLY),
+            ("observe_target_what_if", RUN_ALL_ONLY),
+            ("observe_refill_slots", RUN_ALL_ONLY),
+            ("observe_guest_sync_range", RUN_ALL_ONLY),
+            ("observe_image_frame", RUN_ALL_ONLY),
+            ("begin_range_replay", RUN_ALL_ONLY),
+            ("observe_image_command", RUN_ALL_ONLY),
+            ("finish_image_findings", RUN_ALL_ONLY),
+            ("picture_what_if_visits", RUN_ALL_ONLY),
+            ("finish_image_what_if", RUN_ALL_ONLY),
+            ("observe_image_writes", RUN_ALL_ONLY),
+            ("observed_attachment_refused", RUN_ALL_ONLY),
+            ("observe_attachment_history", RUN_ALL_ONLY),
+            ("replay_map_order_unproven", RUN_ALL_ONLY),
+            ("what_if_color_attachment", RUN_ALL_ONLY),
+            ("what_if_clear_claims", RUN_ALL_ONLY),
+            ("observed_carried_writers", RUN_ALL_ONLY),
+            ("observed_refused_writers", RUN_ALL_ONLY),
+            ("observe_image_reads", RUN_ALL_ONLY),
+            ("what_if_read_view", RUN_ALL_ONLY),
+            ("attachment_cells", RUN_ALL_ONLY),
+            ("what_if_carried_cover", RUN_ALL_ONLY),
+            ("survey_sampler_branch", RUN_ALL_ONLY),
+            ("unproven_draw_view", RUN_ALL_ONLY),
+            ("take_prt_reads", RUN_ALL_ONLY),
+            ("note_prt_resolver_reads", RUN_ALL_ONLY),
+            ("prt_picture_key", RUN_ALL_ONLY),
+            ("prt_picture_slot", RUN_ALL_ONLY),
+            ("prt_picture_facts", RUN_ALL_ONLY),
+            ("refill_overwrite_sealed", ROUTES),
+            ("refill_overwritten_sealed", ROUTES),
+            ("guest_sync_branch", RUN_ALL_ONLY),
+            ("guest_sync_sealed", RUN_ALL_ONLY),
+        ];
         let missing: Vec<&str> = tr.iter().filter(|m| !im.contains(m)).map(String::as_str).collect();
-        assert_eq!(missing, [
-            "color_target_what_if",
-            "color_pass_target_what_if",
-            "depth_target_what_if",
-            "depth_target_draw_what_if",
-            "census_names",
-            "note_float_module",
-            "note_arena_runs",
-            "note_scaled_store_module",
-            "note_compute_launch",
-            "note_ps_order",
-            "observe_texture",
-            "observe_target",
-            "observe_target_what_if",
-            "observe_refill_slots",
-            "observe_guest_sync_range",
-            "observe_image_frame",
-            "observe_image_command",
-            "finish_image_findings",
-            "picture_what_if_visits",
-            "finish_image_what_if",
-            "observe_image_writes",
-            "observed_attachment_refused",
-            "observe_attachment_history",
-            "what_if_color_attachment",
-            "what_if_clear_claims",
-            "observed_carried_writers",
-            "observed_refused_writers",
-            "observe_image_reads",
-            "what_if_read_view",
-            "what_if_carried_cover",
-            "survey_sampler_branch",
-            "take_prt_reads",
-            "note_prt_resolver_reads",
-            "prt_picture_key",
-            "prt_picture_slot",
-            "prt_picture_facts",
-            "guest_sync_branch",
-        ]);
+        let named: Vec<&str> = LEFT_TO_DEFAULT.iter().map(|(n, _)| *n).collect();
+        assert_eq!(missing, named, "forward it or give it a reason in LEFT_TO_DEFAULT (a name in only one list is the difference)");
         // Each of the eleven the live host did not forward is named: the R18 refill marks, rule P1's two, the live-engine setters and the writer book.
         for m in ["refill_watch_begin", "refill_watch_end", "refill_for_slots", "refill_owed", "refill_overwrite", "refill_overwritten", "live_caller", "set_live_life", "set_live_flight", "track_writers", "take_attempted"] {
             assert!(im.iter().any(|x| x == m), "{m} is forwarded");
@@ -6751,6 +6776,53 @@ mod tests {
         a.live_caller(2);
         let got = log.lock().clone();
         assert_eq!(got, ["set_live_flight", "set_live_life", "live_caller 2"], "{got:?}");
+    }
+
+    /// The three trait methods the live store leaves to the default (`texture_used_range`, `refill_overwrite_sealed`, `refill_overwritten_sealed`) call the
+    /// wrapper's own forwarded method, so the queue's arming and caller are kept: with a sealed evaluation the store sees exactly what the plain calls give it.
+    #[test]
+    fn live_locked_images_route_the_sealed_and_range_defaults_through_the_wrapper() {
+        use rdna::seal::{Evaluation, Input, Occurrence, On, Provenance, RowKey, Run, WitnessBatch};
+        let t = [0x40u32, 0, 0, 0, 0, 0, 0, 0];
+        let rects = || vec![(0u32, (0u32, 0u32, 64u32, 64u32)), (1, (0, 0, 64, 64))];
+        let input = || Input {
+            row: RowKey { family: "fixm6t", owner: "live.rs::tests", check: "live.sealed.route", part: "0", prerequisite: "a recorded store" },
+            scenario: "fixture",
+            class: "route",
+            occurrence: Occurrence { command: 0, version: 0, generation: 0 },
+            run: Run::Fixture,
+            provenance: Provenance::Exact { facts: "test store" },
+            device_offer: 0,
+            specialization: "live wrapper route",
+        };
+        let arena = super::super::issue::seam::fakes::OneRun { base: 0x1000, bytes: vec![0; 16], save_holes: Vec::new() };
+        let run = |sealed: bool| -> Vec<String> {
+            let (mut rec, mut holes) = (super::super::issue::seam::fakes::NoteRecorder::default(), super::super::issue::seam::fakes::HoleList::default());
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            let (mut a, log, _r) = rec_locked_with(RecStore { owed: true, note_caller: true, ..RecStore::default() });
+            if sealed {
+                let mut batch = WitnessBatch::default();
+                let mut ev = Evaluation::<On>::begin(&mut batch, input);
+                a.refill_overwrite_sealed(&t, &rects, &mut ev);
+                let _ = a.texture_used_range(&mut io, &t, true, ImageUses::default(), input());
+                a.refill_overwrite_sealed(&t, &rects, &mut ev);
+                a.refill_overwritten_sealed(0x40, 1, &rects, &mut ev);
+            } else {
+                a.refill_overwrite(&t, &rects);
+                let _ = a.texture_used(&mut io, &t, true, ImageUses::default());
+                a.refill_overwrite(&t, &rects);
+                a.refill_overwritten(0x40, 1, &rects);
+            }
+            let got: Vec<String> = log.lock().iter().filter(|l| l.starts_with("bind") || l.starts_with("overwrit")).cloned().collect();
+            got
+        };
+        let both = format!("{:?}", rects());
+        // The bind re-arms the queue's own marks (one more store call, as in the plain pair below), then binds with them.
+        let want = ["overwrite 0x40".to_string(), "overwrite 0x40".to_string(), "overwrite 0x40".to_string(), format!("bind 0x40 armed={both}"), "overwrite 0x40".to_string(), "overwrite 0x40".to_string(), format!("overwritten 0x40 1 {both}")];
+        let sealed = run(true);
+        assert_eq!(sealed, want, "{sealed:?}");
+        // Must change nothing: the plain calls give the store the identical record.
+        assert_eq!(run(false), sealed);
     }
 
     /// Rule P1 on the live host (`refill_overwrite`, `refill_overwritten`): the arming reaches the bind of this queue's own dispatch and nobody

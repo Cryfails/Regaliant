@@ -5938,6 +5938,7 @@
 1	native_frame/targets.rs	<module>	name	CONSERVATIVE_Z_EXPORT_RESERVED="conservative_z_export_reserved"
 1	native_frame/targets.rs	<module>	name	COVERAGE_OUT_UNSUPPORTED="coverage_out_unsupported"
 1	native_frame/targets.rs	<module>	name	DB_RENDER_CONTROL_UNSUPPORTED="db_render_control_unsupported"
+1	native_frame/targets.rs	<module>	name	DB_RESERVED_FIELD_SET="db_reserved_field_set"
 1	native_frame/targets.rs	<module>	name	DB_SHADER_ORDER_UNMODELED="db_shader_order_unmodeled"
 1	native_frame/targets.rs	<module>	name	DB_SRESULTS_COMPARE_UNMODELED="db_sresults_compare_unmodeled"
 1	native_frame/targets.rs	<module>	name	DEPTH_CLEAR_UNSUPPORTED="depth_clear_unsupported"

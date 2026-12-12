@@ -74,6 +74,10 @@ pub mod refusal {
     pub const DEPTH_WRITE_BASE_DIFFERS: &str = "depth_write_base_differs";
     /// A bound depth or stencil plane marked PARTIALLY_RESIDENT (DB_Z_INFO bit 12, DB_STENCIL_INFO bit 12).
     pub const TARGET_PARTIALLY_RESIDENT: &str = "target_partially_resident";
+    /// A bound depth or stencil plane whose DB_Z_INFO or DB_STENCIL_INFO RESERVED_FIELD_1 (bits 15:13), or whose DB_HTILE_SURFACE
+    /// RESERVED_FIELD_1 to 6 (bits 0, 2, 3, 9:4, 15:10, 17), is not zero: Mesa `gfx10.json` and `gfx103.json` name those bits RESERVED_FIELD_n and
+    /// define no value for them, so no value of one has a meaning to give the draw.
+    pub const DB_RESERVED_FIELD_SET: &str = "db_reserved_field_set";
     /// A written slot whose CB_COLORn_INFO FAST_CLEAR (bit 13) or COMPRESSION (bit 14) is set, or whose CMASK or FMASK base is not
     /// zero: surface contents that live partly in colour-clear and fragment-mask metadata the native image does not carry.
     pub const TARGET_CMASK_FMASK_UNMODELED: &str = "target_cmask_fmask_unmodeled";
@@ -859,8 +863,16 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
     if z_bound || s_bound {
         // DB_Z_INFO NUM_SAMPLES (bits 3:2, a log2) of a bound depth plane is the rasterizer's, whether or not the draw attaches it (with a
         // one-sample rasterizer: the refusal of every count above one it always was).
-        if let Some(log2) = log2.filter(|_| z_bound) {
+        // Mesa `ac_init_gfx9_ds_surface` writes NUM_SAMPLES (log2 of the sample count) into DB_Z_INFO of every depth or stencil surface,
+        // a stencil-only one included (the stencil plane has no sample field of its own), so it is the rasterizer's for either plane.
+        if let Some(log2) = log2.filter(|_| z_bound || s_bound) {
             if let Err(name) = super::msaa::plane_samples(zinfo, log2) { refuse(name)?; }
+        }
+        // The fields Mesa `gfx10.json` and `gfx103.json` name RESERVED_FIELD_n define no value but 0: DB_Z_INFO and DB_STENCIL_INFO
+        // 15:13 (mask 0xE000), DB_HTILE_SURFACE 0, 2, 3, 9:4, 15:10 and 17 (mask 0x2FFFD; bit 1 FULL_CACHE, 16 DST_OUTSIDE_ZERO_TO_ONE, 18
+        // PIPE_ALIGNED and 20:19 VRS_HTILE_ENCODING have names). Linux `gc_10_3_0_sh_mask.h` masks agree.
+        if ((zinfo | sinfo) & 0xE000) | (ctx(regs, 0x28ABC) & 0x2_FFFD) != 0 {
+            refuse(refusal::DB_RESERVED_FIELD_SET)?;
         }
         if (z_bound && zinfo & (1 << 12) != 0) || (s_bound && sinfo & (1 << 12) != 0) {
             refuse(refusal::TARGET_PARTIALLY_RESIDENT)?;
@@ -2138,10 +2150,10 @@ impl Why {
             Why::Reserved => "Mesa gfx103.json field names RESERVED_FIELD_n, FIELD_n of DB_RESERVED_REG_1 to 3 and the *_RESERVED fields",
             Why::Occlusion => "Mesa gfx103.json type DB_COUNT_CONTROL (ZPASS_INCREMENT_DISABLE, PERFECT_ZPASS_COUNTS, SAMPLE_RATE, ZPASS/ZFAIL/SFAIL/DBFAIL_ENABLE, SLICE_EVEN/ODD_ENABLE)",
             Why::DepthAccel => "Mesa gfx103.json types DB_RENDER_OVERRIDE and DB_RENDER_OVERRIDE2 (enums ForceControl FORCE_OFF/FORCE_ENABLE/FORCE_DISABLE, ZLimitSumm, DbPSLControl; FORCE_*, DISABLE_*, PRESERVE_*); Vulkan, Fragment Operations (fragops.txt): the operations \"adhere to rasterization order\"",
-            Why::HtileEncoding => "Mesa gfx103.json types DB_Z_INFO, DB_STENCIL_INFO, DB_HTILE_SURFACE (TILE_SURFACE_ENABLE, ZRANGE_PRECISION, ALLOW_EXPCLEAR, ITERATE_*, DECOMPRESS_ON_N_ZPLANES, READ_SIZE, FULL_CACHE, DST_OUTSIDE_ZERO_TO_ONE); the image rule's target_htile hole (images.rs)",
+            Why::HtileEncoding => "Mesa gfx103.json types DB_Z_INFO, DB_STENCIL_INFO, DB_HTILE_SURFACE (TILE_SURFACE_ENABLE, ZRANGE_PRECISION, ALLOW_EXPCLEAR, ITERATE_*, DECOMPRESS_ON_N_ZPLANES, READ_SIZE, FULL_CACHE, DST_OUTSIDE_ZERO_TO_ONE); the image rule's target_htile hole (images.rs); Mesa ac_descriptors.c (ac_init_gfx9_ds_surface, ac_set_mutable_ds_surface_fields, ac_get_decompress_on_z_planes) writes ALLOW_EXPCLEAR only with HTILE, FULL_CACHE 1 with every HTILE, DECOMPRESS_ON_N_ZPLANES as the count of compressed Z planes (\"0 = full compression. N = only compress up to N-1 Z planes\"), ITERATE_FLUSH and ITERATE_256 only for TC-compatible HTILE and ZRANGE_PRECISION as a choice of the HTILE word's range encoding; the reads native makes of HTILE (metaclear.rs, a fast-clear word with zdelta 0) are the same for both ZRANGE_PRECISION values; READ_SIZE and DST_OUTSIDE_ZERO_TO_ONE are written by no driver text in the coverage sources and name no Vulkan state, so they stay inert with the group",
             Why::DccMetadata => "Mesa gfx103.json types CB_DCC_CONTROL and CB_COLOR0_DCC_CONTROL (enums CB_COLOR_DCC_CONTROL__MAX_UNCOMPRESSED_BLOCK_SIZE, __MIN_COMPRESSED_BLOCK_SIZE); the image rule's target_dcc hole (images.rs)",
             Why::MetaAbsent => "Mesa gfx103.json types CB_COLOR0_INFO, CB_COLOR0_ATTRIB, CB_COLOR0_ATTRIB3, CB_COLOR0_PITCH, CB_COLOR0_CMASK_SLICE (CMASK_*, FMASK_* names); slot_fields' TARGET_CMASK_FMASK_UNMODELED gate",
-            Why::PrtGated => "Mesa gfx103.json DB_Z_INFO.FAULT_BEHAVIOR (enum DbPRTFaultBehavior FAULT_ZERO/ONE/FAIL/PASS) with PARTIALLY_RESIDENT; draw_fields' TARGET_PARTIALLY_RESIDENT gate",
+            Why::PrtGated => "Mesa gfx103.json DB_Z_INFO.FAULT_BEHAVIOR (enum DbPRTFaultBehavior FAULT_ZERO/ONE/FAIL/PASS, typed so in PAL gfx9_plus_merged_enum.h, whose text gives the four names and no result) with PARTIALLY_RESIDENT; draw_fields' TARGET_PARTIALLY_RESIDENT gate",
             Why::VrsGated => "Mesa gfx103.json type DB_VRS_OVERRIDE_CNTL (VRS_OVERRIDE_RATE_X, _Y beside the combiner modes); draw_fields' VRS_UNSUPPORTED gate",
             Why::CoverageGated => "Mesa gfx103.json type CB_COVERAGE_OUT_CONTROL (COVERAGE_OUT_ENABLE, _MRT, _CHANNEL, _SAMPLES); draw_fields' COVERAGE_OUT_UNSUPPORTED gate",
             Why::ShaderZOrderHint => "PAL gfx9GraphicsPipeline.cpp (coverage public r6c): \"On recommendation from h/ware team FORCE_SHADER_Z_ORDER will be set whenever Re-Z is being used\", dbRenderOverride.bits.FORCE_SHADER_Z_ORDER = (Z_ORDER == RE_Z); Mesa gfx103.json DB_RENDER_OVERRIDE.FORCE_SHADER_Z_ORDER",
@@ -2248,7 +2260,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0097", reg: "DB_Z_INFO", name: "FAULT_BEHAVIOR", addr: 0x28040, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Inert(Why::PrtGated) },
     Field { id: "ctx-0098", reg: "DB_Z_INFO", name: "ITERATE_FLUSH", addr: 0x28040, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0099", reg: "DB_Z_INFO", name: "PARTIALLY_RESIDENT", addr: 0x28040, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::TARGET_PARTIALLY_RESIDENT) },
-    Field { id: "ctx-0100", reg: "DB_Z_INFO", name: "RESERVED_FIELD_1", addr: 0x28040, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0100", reg: "DB_Z_INFO", name: "RESERVED_FIELD_1", addr: 0x28040, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Refused(refusal::DB_RESERVED_FIELD_SET) },
     Field { id: "ctx-0102", reg: "DB_Z_INFO", name: "ITERATE_256", addr: 0x28040, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0103", reg: "DB_Z_INFO", name: "DECOMPRESS_ON_N_ZPLANES", addr: 0x28040, count: 1, stride: 0x0, lo: 23, hi: 26, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0104", reg: "DB_Z_INFO", name: "ALLOW_EXPCLEAR", addr: 0x28040, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::HtileEncoding) },
@@ -2257,7 +2269,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0110", reg: "DB_STENCIL_INFO", name: "FAULT_BEHAVIOR", addr: 0x28044, count: 1, stride: 0x0, lo: 9, hi: 10, disp: Disp::Inert(Why::PrtGated) },
     Field { id: "ctx-0111", reg: "DB_STENCIL_INFO", name: "ITERATE_FLUSH", addr: 0x28044, count: 1, stride: 0x0, lo: 11, hi: 11, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0112", reg: "DB_STENCIL_INFO", name: "PARTIALLY_RESIDENT", addr: 0x28044, count: 1, stride: 0x0, lo: 12, hi: 12, disp: Disp::Refused(refusal::TARGET_PARTIALLY_RESIDENT) },
-    Field { id: "ctx-0113", reg: "DB_STENCIL_INFO", name: "RESERVED_FIELD_1", addr: 0x28044, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0113", reg: "DB_STENCIL_INFO", name: "RESERVED_FIELD_1", addr: 0x28044, count: 1, stride: 0x0, lo: 13, hi: 15, disp: Disp::Refused(refusal::DB_RESERVED_FIELD_SET) },
     Field { id: "ctx-0114", reg: "DB_STENCIL_INFO", name: "ITERATE_256", addr: 0x28044, count: 1, stride: 0x0, lo: 20, hi: 20, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0115", reg: "DB_STENCIL_INFO", name: "ALLOW_EXPCLEAR", addr: 0x28044, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Inert(Why::HtileEncoding) },
     Field { id: "ctx-0119", reg: "DB_Z_WRITE_BASE", name: "BASE_ADDR", addr: 0x28050, count: 1, stride: 0x0, lo: 0, hi: 31, disp: Disp::Refused(refusal::DEPTH_WRITE_BASE_DIFFERS) },
@@ -2390,14 +2402,14 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0510", reg: "DB_SHADER_CONTROL", name: "EXEC_IF_OVERLAPPED", addr: 0x2880C, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Refused(refusal::DB_SHADER_ORDER_UNMODELED) },
     Field { id: "ctx-0511", reg: "DB_SHADER_CONTROL", name: "POPS_OVERLAP_NUM_SAMPLES", addr: 0x2880C, count: 1, stride: 0x0, lo: 20, hi: 22, disp: Disp::Inert(Why::PopsGated) },
     Field { id: "ctx-0512", reg: "DB_SHADER_CONTROL", name: "PRE_SHADER_DEPTH_COVERAGE_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 23, hi: 23, disp: Disp::Refused(refusal::POST_DEPTH_COVERAGE_UNSUPPORTED) },
-    Field { id: "ctx-0776", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_1", addr: 0x28ABC, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0776", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_1", addr: 0x28ABC, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Refused(refusal::DB_RESERVED_FIELD_SET) },
     Field { id: "ctx-0777", reg: "DB_HTILE_SURFACE", name: "FULL_CACHE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::HtileEncoding) },
-    Field { id: "ctx-0778", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_2", addr: 0x28ABC, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Inert(Why::Reserved) },
-    Field { id: "ctx-0779", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_3", addr: 0x28ABC, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Inert(Why::Reserved) },
-    Field { id: "ctx-0780", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_4", addr: 0x28ABC, count: 1, stride: 0x0, lo: 4, hi: 9, disp: Disp::Inert(Why::Reserved) },
-    Field { id: "ctx-0781", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_5", addr: 0x28ABC, count: 1, stride: 0x0, lo: 10, hi: 15, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0778", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_2", addr: 0x28ABC, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::DB_RESERVED_FIELD_SET) },
+    Field { id: "ctx-0779", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_3", addr: 0x28ABC, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Refused(refusal::DB_RESERVED_FIELD_SET) },
+    Field { id: "ctx-0780", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_4", addr: 0x28ABC, count: 1, stride: 0x0, lo: 4, hi: 9, disp: Disp::Refused(refusal::DB_RESERVED_FIELD_SET) },
+    Field { id: "ctx-0781", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_5", addr: 0x28ABC, count: 1, stride: 0x0, lo: 10, hi: 15, disp: Disp::Refused(refusal::DB_RESERVED_FIELD_SET) },
     Field { id: "ctx-0782", reg: "DB_HTILE_SURFACE", name: "DST_OUTSIDE_ZERO_TO_ONE", addr: 0x28ABC, count: 1, stride: 0x0, lo: 16, hi: 16, disp: Disp::Inert(Why::HtileEncoding) },
-    Field { id: "ctx-0783", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_6", addr: 0x28ABC, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Inert(Why::Reserved) },
+    Field { id: "ctx-0783", reg: "DB_HTILE_SURFACE", name: "RESERVED_FIELD_6", addr: 0x28ABC, count: 1, stride: 0x0, lo: 17, hi: 17, disp: Disp::Refused(refusal::DB_RESERVED_FIELD_SET) },
     Field { id: "ctx-0785", reg: "DB_HTILE_SURFACE", name: "VRS_HTILE_ENCODING", addr: 0x28ABC, count: 1, stride: 0x0, lo: 19, hi: 20, disp: Disp::Refused(refusal::VRS_UNSUPPORTED) },
     Field { id: "ctx-0786", reg: "DB_SRESULTS_COMPARE_STATE0", name: "COMPAREFUNC0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 0, hi: 2, disp: Disp::Inert(Why::SResults) },
     Field { id: "ctx-0787", reg: "DB_SRESULTS_COMPARE_STATE0", name: "COMPAREVALUE0", addr: 0x28AC0, count: 1, stride: 0x0, lo: 4, hi: 11, disp: Disp::Inert(Why::SResults) },
@@ -3220,7 +3232,7 @@ mod tests {
         let count = |pred: fn(&Disp) -> bool| FIELDS.iter().filter(|f| pred(&f.disp)).count();
         assert_eq!(
             (count(|d| matches!(d, Disp::Applied(_))), count(|d| matches!(d, Disp::Refused(_))), count(|d| matches!(d, Disp::Inert(_)))),
-            (18, 85, 190)
+            (18, 93, 182)
         );
         // Every row has a Mesa name and a stated reason; an inert group has a reason and a source, an owner question has its text.
         for f in FIELDS {
@@ -4214,5 +4226,215 @@ fn allwhy_observes_pops_fields_and_the_injected_offer_only_for_geometry() {
         let mut evidence = Evidence::default();
         observe_pops(ordered, Some(resolve), || offered, &mut evidence);
         assert!(!evidence.contains(refusal::PS_OVERLAP_ORDER_UNOFFERED));
+    }
+}
+
+/// covdbz: the depth and stencil surface fields (DB_Z_INFO, DB_STENCIL_INFO, DB_HTILE_SURFACE, the write bases), every value of each.
+/// Sources: Mesa `gfx10.json` and `gfx103.json` (fields), Linux `gc_10_3_0_sh_mask.h` (masks), Mesa `ac_descriptors.c` (what a driver writes).
+#[cfg(test)]
+mod covdbz_tests {
+    use super::*;
+    use crate::gpu::native_frame::regs::Space;
+
+    fn set(r: &mut Regs, a: u32, v: u32) {
+        r.set(Space::Ctx, (a - 0x28000) / 4, v);
+    }
+
+    /// The depth draw of the saves: DB_Z_INFO 0xA0000183 (32_FLOAT, mode 24, HTILE), DB_STENCIL_INFO 0x20000181, DB_HTILE_SURFACE 0x40000,
+    /// depth and stencil both written, the write bases equal to the read bases.
+    fn game() -> Regs {
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 0xA000_0183);
+        set(&mut r, 0x28044, 0x2000_0181);
+        set(&mut r, 0x28ABC, 0x0004_0000);
+        set(&mut r, 0x2801C, (127 << 16) | 255);
+        for (read, write, hi_read, hi_write, base) in [(0x28048, 0x28050, 0x28068, 0x28070, 0x1102_5900u32), (0x2804C, 0x28054, 0x2806C, 0x28074, 0x1102_7900)] {
+            set(&mut r, read, base);
+            set(&mut r, write, base);
+            set(&mut r, hi_read, 0);
+            set(&mut r, hi_write, 0);
+        }
+        set(&mut r, 0x28014, 0x1103_0000);
+        set(&mut r, 0x28800, 1 | 2 | 4 | (1 << 4));
+        set(&mut r, 0x2842C, 3 << 4);
+        set(&mut r, 0x28430, 0xFF << 16);
+        r
+    }
+
+    fn bits(r: &mut Regs, a: u32, lo: u32, hi: u32, v: u32) {
+        let mask = if hi - lo == 31 { u32::MAX } else { ((1u32 << (hi - lo + 1)) - 1) << lo };
+        let w = (ctx(r, a) & !mask) | ((v << lo) & mask);
+        set(r, a, w);
+    }
+
+    fn facts_of(r: &Regs) -> DsFacts {
+        ds_regs(r, ctx(r, 0x28040) & 3 != 0, ctx(r, 0x28044) & 1 != 0).facts()
+    }
+
+    /// The draw-level field gates (`draw_fields`) of a draw with no colour slot, under a rasterizer of 2^`log2` samples.
+    fn gates(r: &Regs, log2: u32) -> Result<(), &'static str> {
+        draw_fields(r, &[None; MAX_COLOR], &facts_of(r), log2)
+    }
+
+    /// Z only: no stencil plane. Stencil only: DB_Z_INFO.FORMAT 0.
+    fn z_only() -> Regs {
+        let mut r = game();
+        set(&mut r, 0x28044, 0);
+        r
+    }
+
+    fn stencil_only() -> Regs {
+        let mut r = game();
+        let z = ctx(&r, 0x28040) & !3;
+        set(&mut r, 0x28040, z);
+        r
+    }
+
+    #[test]
+    fn covdbz_game_words_pass_the_gates() {
+        let r = game();
+        let f = facts_of(&r);
+        assert!(f.z_write && f.s_write);
+        assert_eq!(gates(&r, 0), Ok(()));
+        assert!(decode(&r, ColorSelect::of(&r, 0)).is_ok());
+    }
+
+    /// Rows COVDBZ-0008, 0019, 0026, 0028 to 0031, 0033: the reserved fields. 0 passes; every other value refuses by name for a bound plane.
+    #[test]
+    fn covdbz_reserved_fields_zero_passes_every_other_value_refuses() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // (register, lo, hi): DB_Z_INFO and DB_STENCIL_INFO 15:13; DB_HTILE_SURFACE 0, 2, 3, 9:4, 15:10, 17.
+        let fields = [(0x28040u32, 13u32, 15u32), (0x28044, 13, 15), (0x28ABC, 0, 0), (0x28ABC, 2, 2), (0x28ABC, 3, 3), (0x28ABC, 4, 9), (0x28ABC, 10, 15), (0x28ABC, 17, 17)];
+        let mut cases = 0;
+        for (name, base) in [("both", game()), ("z only", z_only()), ("stencil only", stencil_only())] {
+            for &(addr, lo, hi) in &fields {
+                for v in 0..(1u32 << (hi - lo + 1)) {
+                    let mut r = base.clone();
+                    bits(&mut r, addr, lo, hi, v);
+                    let want = if v == 0 { Ok(()) } else { Err(refusal::DB_RESERVED_FIELD_SET) };
+                    assert_eq!(gates(&r, 0), want, "{name} {addr:#x} {lo}:{hi} value {v}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 456, "{cases}");
+        // No plane bound: nothing is read.
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 0xE000);
+        set(&mut r, 0x28ABC, 0x2FFFD);
+        assert_eq!(gates(&r, 0), Ok(()));
+        // The named neighbours are not reserved: FULL_CACHE (1), DST_OUTSIDE_ZERO_TO_ONE (16), PIPE_ALIGNED (18) pass.
+        let mut r = game();
+        set(&mut r, 0x28ABC, (1 << 1) | (1 << 16) | (1 << 18));
+        assert_eq!(gates(&r, 0), Ok(()));
+        // The rows are refused rows of the table.
+        for id in ["ctx-0100", "ctx-0113", "ctx-0776", "ctx-0778", "ctx-0779", "ctx-0780", "ctx-0781", "ctx-0783"] {
+            let f = FIELDS.iter().find(|f| f.id == id).unwrap();
+            assert!(matches!(f.disp, Disp::Refused(refusal::DB_RESERVED_FIELD_SET)), "{id}");
+        }
+    }
+
+    /// Rows 0003: DB_Z_INFO.NUM_SAMPLES (a log2) is the rasterizer's for a bound depth plane and, as Mesa writes it for every depth or stencil
+    /// surface, for a stencil-only one; every pair of the two 2-bit values passes when equal and names TARGET_SAMPLES_DIFFER otherwise.
+    #[test]
+    fn covdbz_num_samples_every_value_matches_the_rasterizer_or_is_named() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        for (name, base) in [("z only", z_only()), ("both", game()), ("stencil only", stencil_only())] {
+            for ns in 0..4u32 {
+                for log2 in 0..4u32 {
+                    let mut r = base.clone();
+                    bits(&mut r, 0x28040, 2, 3, ns);
+                    let want = if ns == log2 { Ok(()) } else { Err(super::super::msaa::refusal::TARGET_SAMPLES_DIFFER) };
+                    assert_eq!(gates(&r, log2), want, "{name} samples {ns} rasterizer {log2}");
+                }
+            }
+        }
+        // No plane bound: the field reads nothing.
+        let mut r = Regs::new();
+        set(&mut r, 0x28040, 3 << 2);
+        assert_eq!(gates(&r, 0), Ok(()));
+    }
+
+    /// Rows 0007 and 0018: PARTIALLY_RESIDENT 0 passes, 1 refuses for a bound plane and is not read for an unbound one.
+    #[test]
+    fn covdbz_partially_resident_refuses_on_either_plane() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        for (addr, base) in [(0x28040u32, game()), (0x28044, game()), (0x28040, z_only()), (0x28044, stencil_only())] {
+            let mut r = base;
+            assert_eq!(gates(&r, 0), Ok(()));
+            bits(&mut r, addr, 12, 12, 1);
+            assert_eq!(gates(&r, 0), Err(refusal::TARGET_PARTIALLY_RESIDENT), "{addr:#x}");
+        }
+        // The word of an unbound plane is not read: stencil bit 12 with no stencil plane, depth bit 12 with FORMAT 0.
+        let mut r = z_only();
+        set(&mut r, 0x28044, 1 << 12);
+        assert_eq!(gates(&r, 0), Ok(()));
+        let mut r = stencil_only();
+        let z = ctx(&r, 0x28040) | (1 << 12);
+        set(&mut r, 0x28040, z);
+        assert_eq!(gates(&r, 0), Ok(()));
+    }
+
+    /// Rows 0022 to 0025: a write base equal to the read base passes; a differing one refuses for a plane the draw writes and is not read for a
+    /// plane it does not write (Z_READ_ONLY, STENCIL_READ_ONLY of DB_DEPTH_VIEW).
+    #[test]
+    fn covdbz_write_bases_equal_differ_with_and_without_writes() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // (write register, view bit that makes the plane read only)
+        for (addr, read_only) in [(0x28050u32, 1u32 << 24), (0x28054, 1 << 25), (0x28070, 1 << 24), (0x28074, 1 << 25)] {
+            for v in [0u32, 1, 0x100, 0x55, 0xFF] {
+                let mut r = game();
+                assert_eq!(gates(&r, 0), Ok(()));
+                let was = ctx(&r, addr);
+                set(&mut r, addr, v);
+                let differs = v != was;
+                // The HI words carry bits 7:0 only.
+                let differs = if addr >= 0x28070 { (v & 0xFF) != (was & 0xFF) } else { differs };
+                let want = if differs { Err(refusal::DEPTH_WRITE_BASE_DIFFERS) } else { Ok(()) };
+                assert_eq!(gates(&r, 0), want, "{addr:#x} value {v:#x} written");
+                set(&mut r, 0x28008, read_only);
+                let f = facts_of(&r);
+                assert!(!(if addr == 0x28050 || addr == 0x28070 { f.z_write } else { f.s_write }));
+                assert_eq!(gates(&r, 0), Ok(()), "{addr:#x} value {v:#x} read only");
+            }
+        }
+    }
+
+    /// Row 0034: VRS_HTILE_ENCODING 0 passes; 1 and 2 (the two names) and 3 (no name) refuse.
+    #[test]
+    fn covdbz_vrs_htile_encoding_zero_passes_others_refuse() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        for v in 0..4u32 {
+            let mut r = game();
+            bits(&mut r, 0x28ABC, 19, 20, v);
+            assert_eq!(gates(&r, 0), if v == 0 { Ok(()) } else { Err(refusal::VRS_UNSUPPORTED) }, "value {v}");
+        }
+    }
+
+    /// Rows 0005, 0006, 0010 to 0014, 0016, 0017, 0020, 0021, 0027, 0032: the fields that parameterise the card's own HTILE and compression
+    /// (Mesa `ac_set_mutable_ds_surface_fields`): every value of each, set in the game's own words, changes nothing in the decode.
+    #[test]
+    fn covdbz_htile_and_fault_fields_change_nothing_with_the_games_words() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let base = game();
+        let want = decode(&base, ColorSelect::of(&base, 0)).unwrap();
+        let fields = [
+            // DB_Z_INFO
+            (0x28040u32, 9u32, 10u32), (0x28040, 11, 11), (0x28040, 20, 20), (0x28040, 23, 26), (0x28040, 27, 27), (0x28040, 28, 28), (0x28040, 31, 31),
+            // DB_STENCIL_INFO
+            (0x28044, 9, 10), (0x28044, 11, 11), (0x28044, 20, 20), (0x28044, 27, 27),
+            // DB_HTILE_SURFACE FULL_CACHE and DST_OUTSIDE_ZERO_TO_ONE
+            (0x28ABC, 1, 1), (0x28ABC, 16, 16),
+        ];
+        let mut cases = 0;
+        for (addr, lo, hi) in fields {
+            for v in 0..(1u32 << (hi - lo + 1)) {
+                let mut r = base.clone();
+                bits(&mut r, addr, lo, hi, v);
+                assert_eq!(decode(&r, ColorSelect::of(&r, 0)), Ok(want), "{addr:#x} {lo}:{hi} value {v}");
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 44, "{cases}");
     }
 }

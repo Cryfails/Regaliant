@@ -1,0 +1,155 @@
+// covdbz: the depth and stencil surface registers at the target decode (`depth_target_spec`, `htile_bind`, the layout rules), every
+// value of each field. Sources: Mesa `gfx10.json` and `gfx103.json` (the fields), Linux `gc_10_3_0_sh_mask.h` (the masks), AMD addrlib
+// `addrtypes.h` (swizzle mode names), Mesa `ac_descriptors.c` (`ac_init_gfx9_ds_surface`, `ac_set_mutable_ds_surface_fields`: what a driver
+// writes into each field).
+use super::*;
+
+const DEPTH: u64 = 0x1040_0000_00;
+const STENCIL: u64 = 0x1040_8000_00;
+const META: u64 = 0x1041_0000_00;
+
+/// A 64x64 depth target: `z` is DB_Z_INFO.FORMAT, `stencil` the stencil plane, `htile` TILE_SURFACE_ENABLE; both planes mode 24.
+fn db(z: u32, stencil: bool, htile: bool) -> Regs {
+    let mut r = Regs::new();
+    set(&mut r, 0x2801C, (63 << 16) | 63);
+    set(&mut r, 0x28040, z | (24 << 4) | (u32::from(htile) << 29));
+    set(&mut r, 0x28044, u32::from(stencil) | (24 << 4));
+    set(&mut r, 0x28ABC, 1 << 18);
+    for (low, high, base) in [
+        (0x28048, 0x28068, DEPTH), (0x28050, 0x28070, DEPTH),
+        (0x2804C, 0x2806C, STENCIL), (0x28054, 0x28074, STENCIL),
+        (0x28014, 0x28078, META),
+    ] {
+        set(&mut r, low, (base >> 8) as u32);
+        set(&mut r, high, (base >> 40) as u32);
+    }
+    r
+}
+
+fn with_bits(r: &mut Regs, addr: u32, lo: u32, hi: u32, v: u32) {
+    let mask = if hi - lo == 31 { u32::MAX } else { ((1u32 << (hi - lo + 1)) - 1) << lo };
+    let w = (ctx_reg(r, addr) & !mask) | ((v << lo) & mask);
+    set(r, addr, w);
+}
+
+/// Rows COVDBZ-0002: DB_Z_INFO.FORMAT (ZFormat 0 Z_INVALID, 1 Z_16, 2 Z_24, 3 Z_32_FLOAT) with DB_STENCIL_INFO.FORMAT (0, 1 STENCIL_8): every pair
+/// of the two fields maps to its Vulkan format or is refused by its name. The table maps every pair but Z_24; the image bind admits D16, D32
+/// and D32 with stencil (the saves' pair 3 with 1), and names the others. Z_24: no AMD text in the coverage sources gives its element layout.
+#[test]
+fn covdbz_depth_format_every_pair_maps_or_is_named() {
+    use vk::Format as F;
+    for z in 0..4u32 {
+        for stencil in [false, true] {
+            let table = format_table::depth_target(z, stencil);
+            let want_table = match (z, stencil) {
+                (0, false) => None,
+                (0, true) => Some(F::S8_UINT),
+                (1, false) => Some(F::D16_UNORM),
+                (1, true) => Some(F::D16_UNORM_S8_UINT),
+                (2, _) => None,
+                (3, false) => Some(F::D32_SFLOAT),
+                (3, true) => Some(F::D32_SFLOAT_S8_UINT),
+                _ => unreachable!(),
+            };
+            assert_eq!(table.ok(), want_table, "table z {z} stencil {stencil}");
+            let spec = depth_target_spec(&db(z, stencil, false));
+            match (z, stencil) {
+                (0, false) => assert_eq!(spec, Err(name::TARGET_UNBOUND)),
+                (1, false) | (3, false) | (3, true) => {
+                    let t = spec.unwrap_or_else(|e| panic!("z {z} stencil {stencil}: {e}"));
+                    assert_eq!((Some(t.format), t.stencil), (want_table, stencil));
+                    assert_eq!(t.base, DEPTH);
+                }
+                (2, false) => assert_eq!(spec, Err(name::TARGET_FORMAT)),
+                _ => assert_eq!(spec, Err(name::TARGET_ZS_FORMAT), "z {z} stencil {stencil}"),
+            }
+        }
+    }
+    // A stencil-only surface binds at the stencil base (DB_Z_INFO.FORMAT 0 has no depth base).
+    let mut r = db(0, true, false);
+    set(&mut r, 0x28048, 0);
+    assert_eq!(depth_target_spec(&r), Err(name::TARGET_ZS_FORMAT));
+}
+
+/// Rows COVDBZ-0004 and 0015: SW_MODE 0..31 of the depth plane and of the stencil plane (AMD addrlib `AddrSwizzleMode`): the layout is built for
+/// the 14 modes with a pattern table, and every other value (linear without a pitch, 3, 4, 7, 8, 11 to 16, 19, 20, 23, 28 to 31) is refused
+/// by the layout rule's own name. The depth plane's size is the 4-byte element's, the stencil plane's the 1-byte element's.
+#[test]
+fn covdbz_depth_sw_mode_every_value_on_both_planes() {
+    const MAPPED: [u32; 14] = [1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 27];
+    let mut laid_out = 0;
+    for sw in 0..32u32 {
+        let mapped = MAPPED.contains(&sw);
+        // The depth plane: mode `sw`, stencil plane at the saves' mode 24.
+        let mut r = db(3, true, false);
+        with_bits(&mut r, 0x28040, 4, 8, sw);
+        let z = depth_target_spec(&r).and_then(|t| {
+            assert_eq!(t.sw_mode, sw);
+            extent_bytes(&target_desc(&t, true)?)
+        });
+        assert_eq!(z.is_ok(), mapped, "depth plane mode {sw}: {z:?}");
+        // The stencil plane: mode `sw`, depth plane at mode 24.
+        let mut r = db(3, true, false);
+        with_bits(&mut r, 0x28044, 4, 8, sw);
+        let sinfo = ctx_reg(&r, 0x28044);
+        let s = depth_target_spec(&r).and_then(|t| {
+            assert_eq!(t.stencil_sw_mode, sw);
+            stencil_bytes(&t, sinfo, t.stencil_base).map(|range| range.len)
+        });
+        assert_eq!(s.is_ok(), mapped, "stencil plane mode {sw}: {s:?}");
+        if let (Ok(z), Ok(s)) = (z, s) {
+            assert!(z > 0 && s > 0 && z >= s, "mode {sw}: depth {z} stencil {s}");
+            laid_out += 1;
+        }
+    }
+    assert_eq!(laid_out, MAPPED.len());
+}
+
+/// Rows COVDBZ-0001 and 0009: DB_DEPTH_VIEW.MIPID (bits 29:26) and DB_Z_INFO.MAXMIP (bits 19:16), every value of each. MIPID 0 with MAXMIP 0 is
+/// the one-level target of the saves; every other pair is named `target_view_unmodeled` (open work: the target image holds one level, so a
+/// chain and a level view are not built yet), and the slice fields beside them are read the same.
+#[test]
+fn covdbz_depth_mip_every_maxmip_and_mipid() {
+    let base = depth_target_spec(&db(3, true, false)).unwrap();
+    assert_eq!((base.layers, base.slice, base.slice_count), (1, 0, 1));
+    for maxmip in 0..16u32 {
+        for mipid in 0..16u32 {
+            let mut r = db(3, true, false);
+            with_bits(&mut r, 0x28040, 16, 19, maxmip);
+            set(&mut r, 0x28008, mipid << 26);
+            let want = if maxmip == 0 && mipid == 0 { Ok(base) } else { Err(name::TARGET_VIEW) };
+            assert_eq!(depth_target_spec(&r), want, "maxmip {maxmip} mipid {mipid}");
+            assert_eq!(depth_target_view(ctx_reg(&r, 0x28008), ctx_reg(&r, 0x28040)).is_ok(), maxmip == 0 && mipid == 0);
+        }
+    }
+}
+
+/// Rows COVDBZ-0005, 0006, 0010 to 0014, 0016, 0017, 0020, 0021, 0027, 0032: the parameters of the card's own compression and HTILE state
+/// (Mesa `ac_set_mutable_ds_surface_fields`): every value of each, beside the game's HTILE target, changes neither the target description
+/// nor the HTILE binding (base, size, alignment).
+#[test]
+fn covdbz_htile_fields_change_nothing_in_the_spec_and_the_bind() {
+    let base = db(3, true, true);
+    let t = depth_target_spec(&base).unwrap();
+    assert!(t.compressed && t.stencil_tiled);
+    let bind = htile_bind(&base, &t);
+    let want = (bind.base, bind.size, bind.pipe_aligned);
+    assert_eq!(bind.base, META);
+    let fields = [
+        (0x28040u32, 9u32, 10u32), (0x28040, 11, 11), (0x28040, 20, 20), (0x28040, 23, 26), (0x28040, 27, 27), (0x28040, 28, 28), (0x28040, 31, 31),
+        (0x28044, 9, 10), (0x28044, 11, 11), (0x28044, 20, 20), (0x28044, 27, 27),
+        (0x28ABC, 1, 1), (0x28ABC, 16, 16),
+    ];
+    let mut cases = 0;
+    for (addr, lo, hi) in fields {
+        for v in 0..(1u32 << (hi - lo + 1)) {
+            let mut r = base.clone();
+            with_bits(&mut r, addr, lo, hi, v);
+            assert_eq!(depth_target_spec(&r), Ok(t), "{addr:#x} {lo}:{hi} value {v}");
+            let b = htile_bind(&r, &t);
+            assert_eq!((b.base, b.size, b.pipe_aligned), want, "{addr:#x} {lo}:{hi} value {v}");
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 44, "{cases}");
+}

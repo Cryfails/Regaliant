@@ -10,6 +10,7 @@ mod fixm5taintb;
 pub(super) mod depthslice7;
 mod depthslice8;
 mod fixm5depth;
+mod covdbz;
 mod tsharp;
 mod target_spec;
 pub(super) mod planes;

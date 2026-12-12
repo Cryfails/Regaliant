@@ -2048,6 +2048,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if let Ok(size) = meta.size {
                 self.meta_note_dcc(target.base, meta.base, size);
             }
+            // The draws through the bind change the keys: the game's memory no longer holds them (`images/dcckeys.rs`).
+            let (first, end) = meta.void_range();
+            self.meta_writes_note(first, end);
         }
         let (surface, _) = match self.target_with_clear::<WHAT_IF>(io, target, Made::Color, None, None, false, shadow.as_deref_mut(), slot as u8, colour_clear) {
             Ok(target) => target,
@@ -2607,6 +2610,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         let meta = meta.filter(|_| t.compressed);
+        if let Some(m) = meta.as_ref() {
+            // The draws through the bind change the HTILE (`images/dcckeys.rs`).
+            let (first, end) = m.void_range();
+            self.meta_writes_note(first, end);
+        }
         // Inert setup has its own admission at the completed bind below. It
         // supplies no target selected for rendering and no draw-bind credit.
         let bind_visit = if INERT { None } else { shadow.as_deref_mut() };

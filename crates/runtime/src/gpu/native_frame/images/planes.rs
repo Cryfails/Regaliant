@@ -1642,8 +1642,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         let how = if reversed { format!("{}; {}: alpha on channel 0 of a reversed swap", name::TEXTURE_DCC_CLEAR_VIEW_FORMAT, name::TEXTURE_DCC_CLEAR_REVERSED_SWAP) } else { name::TEXTURE_DCC_CLEAR_VIEW_FORMAT.to_string() };
                         self.fill_line(format!("{head} cleared to code {:#04x} in the T# format ({how})", f.word & 0xFF));
                     }
-                    // The value is in the T#'s stored channel order; the image's Vulkan format may hold the channels in another (`vkformat`).
-                    Some(if s.chan == vkformat::IDENTITY_CHAN { value } else { metaclear::clear_in_components(value, s.chan) })
+                    Some(dcc_value_in_image_order(s, value))
                 }
                 Err(why) => {
                     self.fill_line(format!("{head} not cleared ({why})"));
@@ -1656,6 +1655,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
     }
+}
+
+/// The clear value a DCC code means for the texture `s`, in the T#'s own format and number kind (`metaclear::dcc_clear_view`; the alpha of a mixed code on
+/// the T#'s own `Alpha is on MSB` bit), in the image's channel order. The one rule of a code's value: a proven fill (`texture_dcc_clear`) and the keys
+/// the game's memory holds (`dcckeys.rs`) both take it here.
+pub(in crate::gpu::native_frame::images) fn dcc_code_value(s: &TextureSpec, code: metaclear::DccCode) -> Result<vk::ClearColorValue, &'static str> {
+    metaclear::dcc_clear_view(code, s.t.format, s.t.raw[6] & DCC_ALPHA_ON_MSB != 0).map(|value| dcc_value_in_image_order(s, value))
+}
+
+/// The value is in the T#'s stored channel order; the image's Vulkan format may hold the channels in another (`vkformat`).
+fn dcc_value_in_image_order(s: &TextureSpec, value: vk::ClearColorValue) -> vk::ClearColorValue {
+    if s.chan == vkformat::IDENTITY_CHAN { value } else { metaclear::clear_in_components(value, s.chan) }
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {

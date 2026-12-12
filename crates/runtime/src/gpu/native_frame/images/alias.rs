@@ -462,6 +462,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.shadow_parked(r.base, end);
             self.fills_subtract(r.base, end);
             self.refills.meta.subtract(r.base, end);
+            self.meta_writes_note(r.base, end);
             if let Some(partners) = self.aliases.overlap.get(&base).cloned() {
                 for partner in partners {
                     if let Some(e) = self.active.surfaces.get(&partner) {

@@ -120,6 +120,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
+    /// The state of the compressed surface at `base` over the metadata `[lo, hi)`, from the keys its image was made from (`dcckeys.rs`). Only for a
+    /// surface the store holds that is compressed.
+    pub(in crate::gpu::native_frame::images) fn meta_set_state(&mut self, base: u64, lo: u64, hi: u64, state: MetaState) {
+        if let Some(e) = self.active.surfaces.get(&base).filter(|e| e.compressed()) {
+            self.refills.meta_states.state.insert(base, (e.image.as_raw(), lo, hi, state));
+        }
+    }
+
     /// The fast clear the metadata asked for was applied to the whole of the image at `base` (`after_meta_clear`). The span is the one the
     /// surface's metadata has; one nobody saw leaves no state.
     pub(in crate::gpu::native_frame::images) fn meta_set_cleared(&mut self, base: u64) {

@@ -88,6 +88,13 @@ fn timed(steps: usize, body: impl FnOnce(vk::CommandBuffer, &dyn Fn(vk::CommandB
 const REPS: usize = 9;
 fn timed_best(steps: usize, body: impl Fn(vk::CommandBuffer, &dyn Fn(vk::CommandBuffer, u32))) -> Vec<f64> {
     let runs: Vec<Vec<f64>> = (0..REPS).map(|_| timed(steps, &body)).collect();
+    // The median of the same runs, step by step, is printed beside the fastest (the line of the result that follows gives the fastest).
+    let median: Vec<String> = (0..steps).map(|i| {
+        let mut v: Vec<f64> = runs.iter().map(|r| r[i]).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        format!("{:.0}", v[v.len() / 2])
+    }).collect();
+    eprintln!("devalias4m (median of {REPS}): per step, us: {}", median.join(", "));
     (0..steps).map(|i| runs.iter().map(|r| r[i]).fold(f64::MAX, f64::min)).collect()
 }
 
@@ -397,6 +404,116 @@ fn depth_after() {
         device_name(), us[0], us[1], us[2], us[3]);
 }
 
+/// fixm6alias5m, the rotate bit of a repacked 10_10_10_2 multisampled surface on the device: the fused store with the repacked layout's words (the rotate bit) puts into the
+/// image what the CPU detile of that layout puts into its planes (read back through the plain layout's load: the texels as the image holds them), and the fused load with
+/// the same words takes them back to the guest's own bytes.
+fn repacked_msaa_after() {
+    let samples = 4u32;
+    let Some((image, view, _shape)) = ms_image(vk::Format::A2B10G10R10_UNORM_PACK32, samples) else { return };
+    if !msaaimg::guest_available(msaaimg::Dir::Store) || !msaaimg::guest_available(msaaimg::Dir::Load) {
+        eprintln!("devalias4m (fastest of {REPS}): gpu_cost_not_measured: the fused kernels are unavailable on this device; skipped");
+        return;
+    }
+    let d = SurfaceDesc { sw_mode: 27, format: 44, width: W, height: H, levels: 1, slices: 1, linear_pitch: None };
+    let repacked = MsaaLayout::for_game(&d, samples).expect("repacked msaa layout");
+    let plain = MsaaLayout::for_game(&SurfaceDesc { format: 56, ..d }, samples).expect("plain msaa layout");
+    assert!(repacked.repack && !plain.repack);
+    let ss = plain.slice_size as usize;
+    let guest = pattern(ss, 21);
+    let (src, as_held, back) = (dev(ss + 64), dev(ss + 64), dev(ss + 64));
+    src.fill(&guest);
+    let store = guest_jobs(view, src.addr, &repacked, plain.slice_size);
+    let held = guest_jobs(view, as_held.addr, &plain, plain.slice_size);
+    let load = guest_jobs(view, back.addr, &repacked, plain.slice_size);
+    let us = timed_best(2, |cb, stamp| {
+        to_general(cb, image);
+        msaaimg::record_guest(cb, &store, msaaimg::Dir::Store).expect("fused store, repacked");
+        stamp(cb, 1);
+        msaaimg::record_guest(cb, &held, msaaimg::Dir::Load).expect("plain load of the held texels");
+        msaaimg::record_guest(cb, &load, msaaimg::Dir::Load).expect("fused load, repacked");
+        stamp(cb, 2);
+    });
+    // The texels the image holds are the CPU detile's planes of the repacked layout (rotated right by two bits), element by element.
+    let n = samples as usize * W as usize * H as usize * 4;
+    let (mut cpu, mut held_planes) = (vec![0u8; n], vec![0u8; n]);
+    repacked.detile_slice_into(&guest, 0, &mut cpu);
+    plain.detile_slice_into(&as_held.read()[..ss], 0, &mut held_planes);
+    if cpu != held_planes {
+        eprintln!("devalias4m: MISMATCH repacked: the image holds different texels from the CPU detile's, first at byte {:?}", cpu.iter().zip(&held_planes).position(|(a, b)| a != b));
+        MISMATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    compare(&repacked, &guest, &back.read()[..ss], "repacked round trip");
+    eprintln!("devalias4m (fastest of {REPS}): device {}: AFTER 4-sample 10_10_10_2 {W}x{H} layer, fused kernels with the rotate bit: refill {:.0} us, plain read back plus write back {:.0} us, bytes identical to the CPU detile", device_name(), us[0], us[1]);
+}
+
+/// fixm6alias5m, the stencil aspect of a multisampled depth-stencil image: the guest's stencil bytes (one byte an element, the stencil plane's own layout) into an
+/// `R8_UINT` scratch by the fused store, `vkCmdCopyImage` colour to the STENCIL aspect (VK_KHR_maintenance8), the copy back and the fused load: the guest bytes come back identical.
+fn stencil_after() {
+    let c = ctx();
+    let samples = 4u32;
+    if !crate::gpu::offer::shader_current().is_some_and(|o| o.report.depth_color_copy()) {
+        eprintln!("devalias4m (fastest of {REPS}): gpu_cost_not_measured: stencil route: depth_color_copy (the device does not report the bitwise depth/colour copy)");
+        return;
+    }
+    let d = SurfaceDesc { sw_mode: 27, format: 1, width: W, height: H, levels: 1, slices: 1, linear_pitch: None };
+    let Ok(l) = NativeLayout::for_game_msaa(&d, samples) else {
+        eprintln!("devalias4m (fastest of {REPS}): gpu_cost_not_measured: stencil route: no multisample layout for the stencil test surface");
+        return;
+    };
+    let ms = l.msaa.as_deref().expect("msaa");
+    let ss = l.slice_size as usize;
+    let copies = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+    let (uflags, dflags) = (vk::ImageUsageFlags::STORAGE | copies, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | copies);
+    let (cs, ds) = (msaaimg::sample_counts(vk::Format::R8_UINT, uflags, vk::ImageCreateFlags::empty()), msaaimg::sample_counts(vk::Format::D32_SFLOAT_S8_UINT, dflags, vk::ImageCreateFlags::empty()));
+    let Some(flag) = msaaimg::count_flag(samples).filter(|f| cs.contains(*f) && ds.contains(*f)) else {
+        eprintln!("devalias4m (fastest of {REPS}): gpu_cost_not_measured: stencil route: the device lists no {samples}-sample R8_UINT storage or D32S8 image");
+        return;
+    };
+    let make = |format: vk::Format, usage: vk::ImageUsageFlags| unsafe {
+        let ci = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(vk::Extent3D { width: W, height: H, depth: 1 })
+            .mip_levels(1).array_layers(1).samples(flag).tiling(vk::ImageTiling::OPTIMAL).usage(usage).initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = c.device.create_image(&ci, None).expect("image");
+        let req = c.device.get_image_memory_requirements(image);
+        let ty = c.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL).expect("device-local memory");
+        let mem = c.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).expect("memory");
+        c.device.bind_image_memory(image, mem, 0).expect("bind");
+        image
+    };
+    let (scratch, image) = (make(vk::Format::R8_UINT, uflags), make(vk::Format::D32_SFLOAT_S8_UINT, dflags));
+    let view = unsafe {
+        c.device.create_image_view(&vk::ImageViewCreateInfo::default().image(scratch).view_type(vk::ImageViewType::TYPE_2D_ARRAY).format(vk::Format::R8_UINT)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }), None).expect("view")
+    };
+    let guest = pattern(ss, 31);
+    let (src, back) = (dev(ss + 64), dev(ss + 64));
+    src.fill(&guest);
+    let store = guest_jobs(view, src.addr, ms, l.slice_size);
+    let load = guest_jobs(view, back.addr, ms, l.slice_size);
+    let region = |sa: vk::ImageAspectFlags, da: vk::ImageAspectFlags| vk::ImageCopy::default()
+        .src_subresource(vk::ImageSubresourceLayers::default().aspect_mask(sa).layer_count(1)).dst_subresource(vk::ImageSubresourceLayers::default().aspect_mask(da).layer_count(1))
+        .extent(vk::Extent3D { width: W, height: H, depth: 1 });
+    let (col, st, both) = (vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::STENCIL, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+    let us = timed_best(4, |cb, stamp| {
+        barrier(cb, scratch, col, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+        msaaimg::record_guest(cb, &store, msaaimg::Dir::Store).expect("fused store");
+        stamp(cb, 1);
+        barrier(cb, scratch, col, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        barrier(cb, image, both, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        unsafe { c.device.cmd_copy_image(cb, scratch, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region(col, st)]) };
+        stamp(cb, 2);
+        barrier(cb, image, both, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        barrier(cb, scratch, col, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        unsafe { c.device.cmd_copy_image(cb, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, scratch, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region(st, col)]) };
+        stamp(cb, 3);
+        barrier(cb, scratch, col, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+        msaaimg::record_guest(cb, &load, msaaimg::Dir::Load).expect("fused load");
+        stamp(cb, 4);
+    });
+    compare(ms, &guest, &back.read()[..ss], "stencil");
+    eprintln!("devalias4m (fastest of {REPS}): device {}: AFTER 4-sample D32S8 stencil {W}x{H} layer, stencil route: refill = fused store {:.0} us + copy to stencil {:.0} us; write back = copy from stencil {:.0} us + fused load {:.0} us, bytes identical",
+        device_name(), us[0], us[1], us[2], us[3]);
+}
+
 #[test]
 #[ignore = "needs the device"]
 fn the_handoff_cost_on_device_local_guest_memory_before_and_after() {
@@ -409,6 +526,8 @@ fn the_handoff_cost_on_device_local_guest_memory_before_and_after() {
         multisampled_after();
         attachment_after();
         depth_after();
+        repacked_msaa_after();
+        stencil_after();
     }
     ctx().wait_idle();
     assert!(!MISMATCH.load(std::sync::atomic::Ordering::Relaxed), "a multisampled round trip came back different (see the MISMATCH lines)");

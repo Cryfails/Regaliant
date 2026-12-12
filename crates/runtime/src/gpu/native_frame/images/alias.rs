@@ -308,6 +308,8 @@ mod creation;
 pub(in crate::gpu::native_frame::images) mod handoff;
 #[path = "alias/partial.rs"]
 mod partial;
+#[path = "alias/stencil.rs"]
+pub(in crate::gpu::native_frame::images) mod stencil;
 
 #[cfg(test)]
 #[path = "alias/fiximgc_witnesses.rs"]

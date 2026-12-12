@@ -304,8 +304,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let h = self.index();
         let first = h.aux_reach.partition_point(|&end| end <= r.base);
         let stop = r.base.saturating_add(r.len);
+        let exempt = self.refills.refill.aux_exempt;
         h.aux[first..].iter().take_while(|&&(a, _, _)| a < stop).find_map(|&(a, b, meta)| {
-            (b > r.base).then_some((a.max(r.base), if meta { name::IMAGE_GUEST_BYTES_COMPRESSED } else { name::IMAGE_GUEST_DEPTH_UNSERVED }))
+            // The stencil plane being given the bytes of the layers that cover it (`images/alias/stencil.rs`) is not a refusal of that write back.
+            (b > r.base && !(!meta && exempt == Some((a, b)))).then_some((a.max(r.base), if meta { name::IMAGE_GUEST_BYTES_COMPRESSED } else { name::IMAGE_GUEST_DEPTH_UNSERVED }))
         })
     }
 
@@ -738,7 +740,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // A repacked 10_10_10_2 image holds its texels rotated right by two bits (`vkformat::repack_texel`): `vkCmdCopyImageToBuffer`
             // gives them as the image holds them and the tile kernel puts them back in the guest's order (the words of `device_words` carry
             // `DETILE_NATIVE_ROTATE`, the rotate left of `unpack_texel`, which `tile_mip` applies on the CPU), so the guest bytes are the
-            // guest's own, never the rotated ones. (A repacked layout has no multisampled form: `NativeLayout::for_game_msaa`.)
+            // guest's own, never the rotated ones. (A multisampled repacked layout carries the same rotate bit in the words of `MsaaLayout::plane_words`.)
             let plane = guest_plane(e).map_or(vk::ImageAspectFlags::COLOR, |p| p.0);
             let mut merged = 0u64;
             let mut layers = Vec::new();

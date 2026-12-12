@@ -582,14 +582,10 @@ impl NativeLayout {
     /// other layout's. Its texels are not read by the single-sample detilers; `NativeLayout::msaa` is the layout to use. Refusals: those of
     /// `MsaaLayout::for_game`.
     pub fn for_game_msaa(desc: &SurfaceDesc, frags: u32) -> Result<NativeLayout, Refusal> {
-        // A repacked 10_10_10_2 element (`NativeLayout::repack`) is rotated by the single-sample detile and tile; the fragment-plane detile has no
-        // such step, so a multisampled surface of that element is not modelled (named, never laid out unrotated).
-        if super::images::vkformat::is_repacked(desc.format) {
-            return Err(Refusal::MsaaUnmodeled);
-        }
+        // A repacked 10_10_10_2 element (`NativeLayout::repack`) is rotated by the plane detile and tile too (`MsaaLayout::repack`, fixm6alias5m).
         let m = MsaaLayout::for_game(desc, frags)?;
         let mip = MipLayout { width: m.width, height: m.height, texel_w: m.width, texel_h: m.height, pitch: m.pitch, padded_height: m.padded_height, offset: 0, tail: None };
-        Ok(NativeLayout { sw: m.sw, elem_log2: m.elem_log2, block_w: m.block_w, block_h: m.block_h, block_log2: 16, linear: false, slice_size: m.slice_size, mips: vec![mip], xs: Vec::new(), ys: Vec::new(), z_masks: [0; 16], thick: None, msaa: Some(Box::new(m)), repack: false })
+        Ok(NativeLayout { sw: m.sw, elem_log2: m.elem_log2, block_w: m.block_w, block_h: m.block_h, block_log2: 16, linear: false, slice_size: m.slice_size, mips: vec![mip], xs: Vec::new(), ys: Vec::new(), z_masks: [0; 16], thick: None, repack: m.repack, msaa: Some(Box::new(m)) })
     }
 
     /// The layout of a volume (3D resource) of one or more levels, a plain element of 1 to 16 bytes, in a mode of `volume_tables` (5, 9, 17, 21,

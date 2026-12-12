@@ -125,6 +125,13 @@ fn global_claim_cap() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GLOBAL_CLAIM_CAP").ok().as_deref() != Some("0"))
 }
 
+/// The mirror's pages given back unbound only after the work before them (`Exec::mirror_release`);
+/// `DS_NATIVE_TRIM_AFTER_WORK=0`: with the next bind as it comes, as before 2026-12-12.
+pub fn trim_after_work() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TRIM_AFTER_WORK").ok().as_deref() != Some("0"))
+}
+
 /// Exact write-backs: a marked module (`Spec::write_marks`) of more blocks than this is made
 /// unmarked instead, the runtime writing its stores back by range. (The NVIDIA driver took over
 /// 90 s on every marked form of a 299-instruction program, 16,000-37,000 blocks, against 1.8 s
@@ -2508,11 +2515,24 @@ impl Exec {
     /// Mirror pages (indices from its base) given back: unbound with the next submission's binds
     /// (no work since reads them: the caller's to ensure), the blocks they emptied freed once
     /// the GPU has passed it. The pages unbound.
-    pub fn mirror_release(&mut self, pages: &[u64]) -> u64 {
+    /// (`trim_after_work`: the work recorded so far submitted first, and the bind that unbinds
+    /// them made to wait for every lane's work submitted before it, `bind_after_work`. A bind is
+    /// unordered against the work submitted before it, and work recorded before the give-back
+    /// went out in one submission with the work after it, so behind the bind: a page given back
+    /// was unbound under work that could still read it, NATIVE-FINDINGS.md 2026-12-12.)
+    pub fn mirror_release(&mut self, pages: &[u64]) -> Result<u64, String> {
+        let (base, page) = (self.mirror.base, self.mirror.page);
+        let after = trim_after_work() && submit_thread_on() && pages.iter().any(|&p| self.mirror.is_bound(base + p * page));
+        if after {
+            self.flush()?;
+        }
         let before = self.mirror.pages;
         let freed = self.mirror.unclaim(pages);
         self.retire_mem_pending.extend(freed);
-        before - self.mirror.pages
+        if after && self.mirror.pages < before {
+            self.bind_after_work = true;
+        }
+        Ok(before - self.mirror.pages)
     }
 
     /// Under video memory's pressure (NATIVE-DESIGN.md 11): the mirror's emptiest blocks emptied

@@ -5025,6 +5025,24 @@ impl std::hash::Hasher for KeyHasher {
     }
 }
 
+/// `DS_NATIVE_WALK_WORDS`: the watched buffers' bytes at the walk, by base: the walk's flip and
+/// the bytes (`walk_words_check`).
+static WALK_COPY: parking_lot::Mutex<Vec<(u64, u64, Vec<u8>)>> = parking_lot::Mutex::new(Vec::new());
+
+/// `DS_NATIVE_WALK_WORDS=<program>:<resource>:<target base>` (diagnosis, `Front`'s draws).
+fn walk_words_cfg() -> Option<&'static (u64, u32, u64)> {
+    static V: OnceLock<Option<(u64, u32, u64)>> = OnceLock::new();
+    V.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_WALK_WORDS").ok()?;
+        let mut it = v.split(':');
+        let p = u64::from_str_radix(it.next()?.trim(), 16).ok()?;
+        let r = it.next()?.trim().parse().ok()?;
+        let t = u64::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+        Some((p, r, t))
+    })
+    .as_ref()
+}
+
 fn patch_from_guest(rec: &mut RecRef, loads: &[(u32, u64, u32)], prog: u64) -> u64 {
     // (`DS_NATIVE_ALONE_GUEST_WORDS=0`, diagnosis: the walk's words kept.)
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -12294,6 +12312,34 @@ impl Front {
             mem.extend(plan.depth.iter().map(|(d, _)| (d.key.base, 0, true)));
             gc_note(self.queue, "draw", draw_prog, &mem);
         }
+        // (`DS_NATIVE_WALK_WORDS=<program>:<resource>:<target base>` (diagnosis): a draw of that
+        // stage program into that colour target keeps that buffer resource's bytes as guest memory
+        // holds them at the walk, for the draw's execution to compare (`walk_words_check`): the
+        // warp's black first frame, its interface quad's colours, 2026-12-12.)
+        if let Some(&(wp, wr, wt)) = walk_words_cfg() {
+            if plan.colors.iter().flatten().any(|c| c.key.base == wt) {
+                for (st, &ranges) in stages.iter().zip(&stage_ranges) {
+                    if st.prog.hash != wp {
+                        continue;
+                    }
+                    for &(_, base, size) in ranges.iter().filter(|x| x.0 == wr as usize) {
+                        let n = size.min(64 << 10) as usize;
+                        if n == 0 || !readable(base, n as u64) {
+                            continue;
+                        }
+                        let mut b = vec![0u8; n];
+                        unsafe { std::ptr::copy_nonoverlapping(base as *const u8, b.as_mut_ptr(), n) };
+                        let mut g = WALK_COPY.lock();
+                        let flips = self.flips;
+                        g.retain(|e| e.1 + 16 > flips && e.0 != base);
+                        g.push((base, flips, b));
+                        if xdump.is_none() {
+                            xdump = Some((flips, vec![("walkwords".to_string(), base, n as u64)]));
+                        }
+                    }
+                }
+            }
+        }
         // (The stages' records with their user words and sources into the op as they are,
         // `RecRef`: moved apart, ~3% of the walk in heavy views, run -005705.)
         drop(stage_ranges);
@@ -18619,9 +18665,11 @@ impl Run {
                     crate::info!("native exec: trim log: {} of the mirror's blocks given back at flip {} (the first {:#x})", gs.len(), self.flips, gs.first().map_or(0, |&g| SPAN_BASE + (g * per << 12)));
                     self.trim_gone_note(&gs, per);
                 }
-                self.k.go(move |l| {
-                    let n = l.ex.mirror_release(&gs);
-                    MIRROR_UNBOUND.fetch_add(n, Ordering::Relaxed);
+                self.k.go(move |l| match l.ex.mirror_release(&gs) {
+                    Ok(n) => {
+                        MIRROR_UNBOUND.fetch_add(n, Ordering::Relaxed);
+                    }
+                    Err(e) => crate::warn!("native exec: the mirror's give-back: the work before it not submitted: {e}"),
                 });
                 Ok(())
             }
@@ -18640,6 +18688,23 @@ impl Run {
                     self.flip_events();
                 }
                 note_flip_counts(self.flips, self.lsnap.draws, self.lsnap.dispatches);
+                // (`DS_NATIVE_FRAME_LISTS`: the frame's list ends with the buffer it flips and the
+                // images there, the warp's black first frame, 2026-12-12.)
+                if let (Some((lo, hi, _)), Some(a)) = (super::images::flip_probe_cfg(), buffer) {
+                    let now = flip_counts(self.flips).map_or(0, |c| c.1);
+                    let before = flip_counts(self.flips - 1).map_or(0, |c| c.1);
+                    let rise = now.saturating_sub(before);
+                    if before > 0 && rise >= *lo && rise <= *hi {
+                        let lx = self.k.sync();
+                        lx.img.flip_probe(&mut lx.ex, a, self.flips, rise);
+                    }
+                }
+                if super::images::frame_lists().is_some() {
+                    let lx = self.k.sync();
+                    let d = buffer.map_or_else(|| "none".to_string(), |a| format!("{a:#x}: {}", lx.img.display_desc(a)));
+                    let tf = lx.img.title_flip;
+                    lx.img.note_frame_op(|| format!("flip of buffer {d} (title flip {tf})"));
+                }
                 if AB_SLOW_FLIP.load(Ordering::Relaxed) == 1 {
                     static US: OnceLock<u64> = OnceLock::new();
                     let us = *US.get_or_init(|| std::env::var("DS_NATIVE_SLOW_FLIP_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500));
@@ -23497,6 +23562,50 @@ impl Lister {
 
     /// (`d` in its box: moved out of it, ~1.4% of the executor's thread at the level load went to
     /// copying the op, run -215126.)
+    /// `DS_NATIVE_WALK_WORDS`: a watched draw right before it runs: its buffer's bytes as the walk
+    /// read them (walk flip `wf`) against guest memory now and the mirror the GPU reads (a wait for
+    /// the GPU), the draws where either differs logged (2,000 lines at most), a count every 600.
+    fn walk_words_mirror(&mut self, base: u64, len: u64, wf: u64) {
+        static SAME: AtomicU64 = AtomicU64::new(0);
+        static DIFF: AtomicU64 = AtomicU64::new(0);
+        static LINES: AtomicU64 = AtomicU64::new(0);
+        let Some(was) = WALK_COPY.lock().iter().rev().find(|e| e.0 == base && e.1 == wf).map(|e| e.2.clone()) else { return };
+        let n = (len as usize).min(was.len());
+        if n < 4 || !readable(base, n as u64) {
+            return;
+        }
+        let mut now = vec![0u8; n];
+        unsafe { std::ptr::copy_nonoverlapping(base as *const u8, now.as_mut_ptr(), n) };
+        let mut gpu = vec![0u8; n];
+        let mirror = if self.ex.mirror.contains(base, n as u64) { self.ex.read(base, &mut gpu).map_err(|e| e.to_string()) } else { Err("not in the mirror".to_string()) };
+        let w = |b: &[u8], k: usize| u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]]);
+        let diff = |x: &[u8]| -> Option<(usize, usize)> {
+            let first = (0..n / 4).find(|&k| w(x, k) != w(&was, k))?;
+            Some((first, (0..n / 4).filter(|&k| w(x, k) != w(&was, k)).count()))
+        };
+        let dg = diff(&now);
+        let dm = match &mirror {
+            Ok(()) => diff(&gpu),
+            Err(_) => None,
+        };
+        if dg.is_none() && dm.is_none() && mirror.is_ok() {
+            SAME.fetch_add(1, Ordering::Relaxed);
+        } else {
+            DIFF.fetch_add(1, Ordering::Relaxed);
+            if LINES.fetch_add(1, Ordering::Relaxed) < 2000 {
+                let say = |d: Option<(usize, usize)>, x: &[u8]| d.map_or("as at the walk".to_string(), |(k, c)| format!("{c} dwords differ, the first at {:#x} (walk {:08x}, here {:08x})", 4 * k, w(&was, k), w(x, k)));
+                let m = match &mirror {
+                    Ok(()) => say(dm, &gpu),
+                    Err(e) => format!("not read ({e})"),
+                };
+                crate::info!("native exec: walk words: the buffer {base:#x}+{n:#x} of walk flip {wf} at executor flip {}: guest memory {}; the mirror {m}", self.flips, say(dg, &now));
+            }
+        }
+        if (SAME.load(Ordering::Relaxed) + DIFF.load(Ordering::Relaxed)) % 600 == 0 {
+            crate::info!("native exec: walk words: {} draws as at the walk, {} not", SAME.load(Ordering::Relaxed), DIFF.load(Ordering::Relaxed));
+        }
+    }
+
     fn draw(&mut self, d: &mut DrawOp, unl: &[Vec<u32>; 2]) -> Result<(), String> {
         // (A draw is the graphics queue's: one asked for on lane 1 finished on lane 0,
         // `Exec::gfx_lane`; none since the draws' queue is their own, the lanes' report counts them.)
@@ -23566,6 +23675,10 @@ impl Lister {
         if let (Some((n, list)), Some(dir)) = (d.xdump.as_ref(), crate::run_dir()) {
             let dir = dir.join("draws");
             for (name, a, len) in list {
+                if name == "walkwords" {
+                    self.walk_words_mirror(*a, *len, *n);
+                    continue;
+                }
                 if *len == 0 || *len > (64 << 20) || !self.ex.mirror.contains(*a, *len) {
                     continue;
                 }

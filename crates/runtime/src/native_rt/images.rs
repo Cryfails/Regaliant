@@ -319,6 +319,72 @@ const PER_FRAME_WRITES: u32 = 8;
 /// of places left long ago do not keep the newest out.
 const PAGED_MAX: u64 = 512 << 20;
 
+/// `DS_NATIVE_FLIP_PROBE=<lo>-<hi>[+<base>...]` (diagnosis): at a flip whose frame has `lo` to
+/// `hi` dispatches more than the frame before (the lister's), the centre 64x64 texels of the
+/// flipped buffer's image and of the images at those bases read back (a wait for the GPU) and
+/// logged with their largest colour and alpha and their NaNs (`Reg::flip_probe`): the warp's black
+/// first frame, its inputs and output at its flip (2026-12-12).
+pub(super) fn flip_probe_cfg() -> Option<&'static (u64, u64, Vec<u64>)> {
+    static V: std::sync::OnceLock<Option<(u64, u64, Vec<u64>)>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_FLIP_PROBE").ok()?;
+        let mut it = v.split('+');
+        let (a, b) = it.next()?.split_once('-')?;
+        let bases = it.filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect();
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?, bases))
+    })
+    .as_ref()
+}
+
+/// A probed box's largest colour channel and alpha, its NaNs and infinities, and its mean colour
+/// (`Reg::flip_probe`).
+fn texel_stats(format: vk::Format, data: &[u8]) -> String {
+    let half = |c: &[u8]| crate::gpu::images::half_to_f32(u16::from_le_bytes([c[0], c[1]]));
+    let (mut rgb, mut a, mut bad, mut sum, mut n) = (0f32, 0f32, 0u32, 0f64, 0u64);
+    let mut add = |c: [f32; 3], al: f32| {
+        for x in c {
+            if x.is_finite() {
+                rgb = rgb.max(x.abs());
+                sum += x as f64;
+                n += 1;
+            } else {
+                bad += 1;
+            }
+        }
+        if al.is_finite() {
+            a = a.max(al.abs());
+        } else {
+            bad += 1;
+        }
+    };
+    match format {
+        vk::Format::R16G16B16A16_SFLOAT => data.chunks_exact(8).for_each(|c| add([half(&c[0..]), half(&c[2..]), half(&c[4..])], half(&c[6..]))),
+        vk::Format::A2B10G10R10_UNORM_PACK32 => data.chunks_exact(4).for_each(|c| {
+            let x = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            add([(x & 0x3FF) as f32 / 1023.0, ((x >> 10) & 0x3FF) as f32 / 1023.0, ((x >> 20) & 0x3FF) as f32 / 1023.0], (x >> 30) as f32 / 3.0)
+        }),
+        f => {
+            let (max, _, b, mean) = probe_stats(f, data);
+            return format!("max {max:.4} nan/inf {b} mean {mean:.4}");
+        }
+    }
+    format!("colour max {rgb:.4} alpha max {a:.4} nan/inf {bad} mean {:.4}", if n == 0 { 0.0 } else { sum / n as f64 })
+}
+
+/// `DS_NATIVE_FRAME_LISTS=<lo>-<hi>` (diagnosis): every frame's dispatches and draws listed as a
+/// dumped frame's are (`Reg::note_frame_op`), and a frame the next of which has `lo` to `hi`
+/// dispatches fewer (the lister's, as the bursts' rows) written to the run's `list-<flip>.txt`,
+/// the next one's beside it. A level's warp transition's first frame comes before ~200-370 fewer,
+/// and was black in 2 of 15 (2026-12-12).
+pub(super) fn frame_lists() -> Option<(u64, u64)> {
+    static V: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_FRAME_LISTS").ok()?;
+        let (a, b) = v.split_once('-')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    })
+}
+
 #[derive(Default)]
 pub struct Reg {
     /// Slabs `evict_slabs` gave up on, and the flip until which they are not drained again.
@@ -480,6 +546,9 @@ pub struct Reg {
     /// `native dumpframe`: the dumped frame's dispatches and draws in order (`note_frame_op`),
     /// written beside its images as `programs.txt`.
     frame_progs: Vec<String>,
+    /// `DS_NATIVE_FRAME_LISTS` (diagnosis): the frame before's list and its dispatches
+    /// (`frame_lists`).
+    frame_prev: (Vec<String>, u64),
     /// `native dumpframe`: the pixel program of the draw whose targets are being made
     /// (`target_view`), the writer a dumped frame's `images.txt` names for them (0: none).
     pub frame_draw_ps: u64,
@@ -1216,7 +1285,7 @@ impl Reg {
 
     /// A dispatch or draw of the frame being dumped (`native dumpframe`), for its `programs.txt`.
     pub fn note_frame_op(&mut self, line: impl FnOnce() -> String) {
-        if self.frame_touched.is_some() && self.frame_progs.len() < 200_000 {
+        if (self.frame_touched.is_some() || frame_lists().is_some()) && self.frame_progs.len() < 200_000 {
             self.frame_progs.push(line());
         }
     }
@@ -4406,6 +4475,49 @@ impl Reg {
         }
     }
 
+    /// `DS_NATIVE_FLIP_PROBE`: the centre 64x64 texels of the image of the flipped buffer `buffer`
+    /// and of the images at the switch's bases read back now (a wait for the GPU) and logged.
+    pub fn flip_probe(&mut self, ex: &mut Exec, buffer: u64, flip: u64, rise: u64) {
+        let Some((_, _, bases)) = flip_probe_cfg() else { return };
+        let mut keys: Vec<ImageKey> = self.images.keys().filter(|k| (k.base == buffer || bases.contains(&k.base)) && !k.ty3d && !block_format(k.format)).copied().collect();
+        keys.sort_by_key(|k| (k.base != buffer, k.base, k.format.as_raw(), k.width, k.height));
+        let boxes: Vec<(u32, u32, u32, u32)> = keys
+            .iter()
+            .map(|k| {
+                let (w, h) = (k.width.clamp(1, 64), k.height.clamp(1, 64));
+                ((k.width - w) / 2, (k.height - h) / 2, w, h)
+            })
+            .collect();
+        let reqs: Vec<(&NImage, u32, u32, u32, u32, u32, u32, u32)> = keys.iter().zip(&boxes).map(|(k, b)| (&self.images[k].n, 0, 0, b.0, b.1, b.2, b.3, unit_of(k.format))).collect();
+        match ex.read_boxes(&reqs) {
+            Ok(vals) => {
+                let parts: Vec<String> = keys.iter().zip(&vals).map(|(k, v)| format!("{:#x} {:?} {}x{}: {}", k.base, k.format, k.width, k.height, texel_stats(k.format, v))).collect();
+                crate::info!("native exec: flip probe at flip {flip} (dispatches +{rise}): {}", parts.join("; "));
+            }
+            Err(e) => crate::info!("native exec: flip probe at flip {flip}: not read ({e})"),
+        }
+    }
+
+    /// The images at the display buffer `base`, each with its Vulkan image and the title flips it
+    /// was made and last bound at (`DS_NATIVE_FRAME_LISTS`' line at each flip).
+    pub fn display_desc(&self, base: u64) -> String {
+        let mut v: Vec<String> = self
+            .images
+            .iter()
+            .filter(|(k, _)| k.base == base && !k.ty3d)
+            .map(|(k, i)| {
+                use ash::vk::Handle;
+                format!("{}x{} {:?} image {:#x} made at {} bound at {}", k.width, k.height, k.format, i.n.image.as_raw(), i.first, i.last)
+            })
+            .collect();
+        v.sort();
+        if v.is_empty() {
+            "no image".into()
+        } else {
+            v.join("; ")
+        }
+    }
+
     /// The executor's image of the display buffer at `base` (the largest 2D one there).
     pub fn display_image(&self, base: u64) -> Option<&::native::exec::NImage> {
         let key = self.images.keys().filter(|k| k.base == base && !k.ty3d).max_by_key(|k| k.width as u64 * k.height as u64)?;
@@ -4736,6 +4848,19 @@ impl Reg {
     }
 
     pub fn frame_dump_tick(&mut self, ex: &mut Exec, flip: u64) {
+        if let Some((lo, hi)) = frame_lists().filter(|_| self.frame_touched.is_none()) {
+            let cur = std::mem::take(&mut self.frame_progs);
+            let now = super::exec::flip_counts(flip).map_or(0, |c| c.1);
+            let before = flip.checked_sub(1).and_then(super::exec::flip_counts).map_or(0, |c| c.1);
+            if now > 0 && before >= now + lo && before <= now + hi {
+                if let Some(dir) = crate::run_dir() {
+                    let _ = std::fs::write(dir.join(format!("list-{}.txt", flip - 1)), self.frame_prev.0.join("\n") + "\n");
+                    let _ = std::fs::write(dir.join(format!("list-{flip}-after.txt")), cur.join("\n") + "\n");
+                    crate::info!("native exec: frame lists: flip {}'s {} ops written, its dispatches {before} and the next flip's {now}", flip - 1, self.frame_prev.0.len());
+                }
+            }
+            self.frame_prev = (cur, now);
+        }
         if let Some((order, by)) = self.frame_touched.take() {
             let Some(dir) = crate::run_dir() else { return };
             let dir = dir.join(format!("frame-{flip}"));

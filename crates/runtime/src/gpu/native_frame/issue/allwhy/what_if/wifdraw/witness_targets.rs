@@ -125,8 +125,10 @@ fn color_registers(record: &mut dyn FnMut(&Scope)) {
                 write(&mut regs, 0x28c70, format << 2 | number << 8 | swap << 11);
                 let scope = emit(&regs, record);
                 assert_verdict(&scope, "draw.target.bound", format != 0);
-                if (format, number, swap) == (10, 0, 0) || (format, number, swap) == (10, 3, 0) {
-                    assert_verdict(&scope, "draw.color.bind_format", number == 0);
+                // 8_8_8_8 UNORM is a Vulkan format; 32 bit USCALED has no conversion in the sources (covcb2t2r2b: 8_8_8_8 SSCALED is the
+                // unsigned element with the CB's conversion, so it binds).
+                if (format, number, swap) == (10, 0, 0) || (format, number, swap) == (10, 3, 0) || (format, number, swap) == (4, 2, 0) {
+                    assert_verdict(&scope, "draw.color.bind_format", format == 10);
                 }
             }
         }

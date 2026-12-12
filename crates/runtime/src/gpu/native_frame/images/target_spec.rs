@@ -487,6 +487,33 @@ pub(in crate::gpu::native_frame) fn seal_target_fields_fixture() -> rdna::seal::
     scope.take_sealed()
 }
 
+const SW_MODE_PREMISES: &str = "CB_COLOR_ATTRIB3.COLOR_SW_MODE (bits 18:14) of a written colour slot, every one of its 32 encodings";
+const SW_MODE_CLASSES: &[(&str, &str)] = &[
+    ("slot0", "accepted"), ("slot1", "accepted"), ("slot2", "accepted"), ("slot3", "accepted"),
+    ("slot4", "accepted"), ("slot5", "accepted"), ("slot6", "accepted"), ("slot7", "accepted"),
+];
+
+/// covcb2t2r2b: COLOR_SW_MODE is a named field whose every encoding the decode accepts, so its row has one side only; this is its domain proof
+/// (the sealed rows, `draw.color.sw_mode`, are the `accepted` class of each slot).
+#[cfg(test)]
+pub(crate) const COLOR_SW_MODE_PROOF: crate::seal_audit::DomainProof<'static> = crate::seal_audit::DomainProof {
+    row: RowKey { family: "wifdraw", owner: "images/target_spec.rs::target_requirement", check: "draw.color.sw_mode",
+        part: "slot or depth part 8", prerequisite: "CB_COLOR_ATTRIB3.COLOR_SW_MODE" },
+    direction: crate::seal_audit::Direction::PassesForAll,
+    predicate: "draw.target.field", branch: "draw.target.field.accept",
+    source: "AMD Mesa gfx103.json and AGC register provenance",
+    premises: SW_MODE_PREMISES, classes: SW_MODE_CLASSES,
+    exclusion: "COLOR_SW_MODE is a 5 bit field and every one of its 32 values names a surface layout (AMD ADDR_SW_MODE): the decode never refuses it. A mode with no addrlib layout is refused at guest sync (`image_guest_layout_unknown`), the first stop of such a mode, so no decode refusal comes before it.",
+    test: "seal_target_fields_fixture", executable: prove_color_sw_mode,
+    earlier_stop: None, stop_inputs: &[],
+};
+
+#[cfg(test)]
+fn prove_color_sw_mode(classes: &[(&str, &str)], premises: &str) -> bool {
+    classes == SW_MODE_CLASSES && premises == SW_MODE_PREMISES
+        && (0..32u32).all(|mode| admit_target_field(&mut Evaluation::off(), TargetField::ColorSwMode(mode << 14)))
+}
+
 fn target_word(regs: &Regs, addr: u32) -> Option<u32> {
     regs.proven_addr(addr).then(|| ctx_reg(regs, addr))
 }

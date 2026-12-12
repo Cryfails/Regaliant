@@ -41,11 +41,12 @@ pub enum Num {
     Float,
 }
 
-/// One component's field of the element: the exported component it stores (0 R .. 3 A), the 32 bit word of the element it lies in, its
-/// shift in that word and its width.
+/// One component's field of the element: the exported component it stores (0 R .. 3 A), its number type (the plan's, except the stencil
+/// field of X24_8_32_FLOAT, an unsigned integer), the 32 bit word of the element it lies in, its shift in that word and its width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field {
     pub comp: u8,
+    pub num: Num,
     pub word: u8,
     pub shift: u8,
     pub width: u8,
@@ -100,6 +101,11 @@ fn widths(layout: u32) -> Option<&'static [u8]> {
         17 => &[5, 5, 5, 1],
         18 => &[1, 5, 5, 5],
         19 => &[4, 4, 4, 4],
+        // The depth-like formats (Mesa ColorFormat names list from the most significant): 8_24 holds the 8 bit field on top of the 24 bit one,
+        // 24_8 the 24 bit field on top of the 8 bit one, X24_8_32_FLOAT 24 unused bits and the 8 bit field on top of a 32 bit float (8 bytes).
+        20 => &[24, 8],
+        21 => &[8, 24],
+        22 => &[32, 8],
         _ => return None,
     })
 }
@@ -136,16 +142,24 @@ pub fn plan_of(swz: u32) -> Option<Plan> {
 pub fn plan(layout: u32, ntype: u32, swap: u32, endian: u32) -> Result<Plan, &'static str> {
     let w = widths(layout).ok_or("color format has no field layout in the sources")?;
     let num = num_of(ntype).ok_or("number type is sRGB or past its field: no field packs it")?;
+    // The depth-like formats: 8_24 and 24_8 take the normalized and the unsigned type, X24_8_32_FLOAT the float type (its name), as nothing in
+    // the sources gives them another (G391: the best evidence is the format's name, and `ac_init_cb_surface` rounding them to nearest, truncating X24_8_32_FLOAT).
+    let depth_like = matches!(layout, 20..=22);
+    if depth_like && (if layout == 22 { num != Num::Float } else { !matches!(num, Num::Unorm | Num::Uint) }) {
+        return Err("depth-like color format: no number type the sources give it");
+    }
     let count = w.len() as u8;
     let bits: u32 = w.iter().map(|&x| u32::from(x)).sum();
     let bytes = (bits.div_ceil(8) as u8).next_power_of_two();
     // Which number types a field width has a conversion for.
     let fits = |f: u8| match num {
-        Num::Unorm | Num::Uscaled | Num::Uint => f <= 16 || (num == Num::Uint && f <= 32),
+        Num::Unorm | Num::Uscaled | Num::Uint => f <= 16 || (depth_like && f <= 24) || (num == Num::Uint && f <= 32),
         Num::Snorm | Num::Sscaled => (2..=16).contains(&f),
         Num::Sint => (2..=32).contains(&f),
         Num::Float => matches!(f, 10 | 11 | 16 | 32),
     };
+    // X24_8_32_FLOAT: the 32 bit field is the float, its 8 bit field an unsigned integer.
+    let fits = |f: u8| if layout == 22 { f == 32 || f == 8 } else { fits(f) };
     if !w.iter().all(|&f| fits(f)) {
         return Err("number type has no conversion for a field of this width");
     }
@@ -164,10 +178,11 @@ pub fn plan(layout: u32, ntype: u32, swap: u32, endian: u32) -> Result<Plan, &'s
     if unit > bytes {
         return Err("endian unit spans more than one element");
     }
-    let mut fields = [Field { comp: 0, word: 0, shift: 0, width: 0 }; 4];
+    let mut fields = [Field { comp: 0, num, word: 0, shift: 0, width: 0 }; 4];
     let mut at = 0u32;
     for (j, &width) in w.iter().enumerate() {
-        fields[j] = Field { comp: order[j], word: (at / 32) as u8, shift: (at % 32) as u8, width };
+        let num = if layout == 22 && j == 1 { Num::Uint } else { num };
+        fields[j] = Field { comp: order[j], num, word: (at / 32) as u8, shift: (at % 32) as u8, width };
         at += u32::from(width);
     }
     Ok(Plan { bytes, num, count, fields, unit })
@@ -296,7 +311,7 @@ pub fn pack<O: Ops>(o: &mut O, plan: &Plan, comps: [O::V; 4]) -> R<[O::V; 4]> {
     let mut words = [zero; 4];
     let mut started = [false; 4];
     for f in &plan.fields[..usize::from(plan.count)] {
-        let v = field(o, comps[usize::from(f.comp)], plan.num, f.width)?;
+        let v = field(o, comps[usize::from(f.comp)], f.num, f.width)?;
         let v = if f.shift == 0 { v } else { o.shl(v, u32::from(f.shift))? };
         let w = usize::from(f.word);
         words[w] = if started[w] { o.or(words[w], v)? } else { v };
@@ -544,7 +559,10 @@ mod tests {
         }
         assert!(admitted > 100, "{admitted}");
         // sRGB, the 24 bit layouts and the shared exponent layout, and a width the number type has no conversion for.
-        assert!(plan(10, 6, 0, 0).is_err() && plan(20, 0, 0, 0).is_err() && plan(21, 0, 0, 0).is_err() && plan(22, 7, 0, 0).is_err() && plan(24, 7, 0, 0).is_err());
+        assert!(plan(10, 6, 0, 0).is_err() && plan(24, 7, 0, 0).is_err());
+        // The depth-like formats take only the types their names and the texture formats give them (UNORM and UINT; FLOAT for X24_8_32_FLOAT).
+        assert!(plan(20, 0, 0, 0).is_ok() && plan(20, 4, 0, 0).is_ok() && plan(21, 0, 0, 0).is_ok() && plan(22, 7, 0, 0).is_ok());
+        assert!(plan(20, 1, 0, 0).is_err() && plan(20, 7, 0, 0).is_err() && plan(21, 2, 0, 0).is_err() && plan(22, 0, 0, 0).is_err() && plan(22, 4, 0, 0).is_err());
         assert!(plan(4, 0, 0, 0).is_err(), "no 32 bit normalized conversion");
         assert!(plan(7, 0, 0, 0).is_err() && plan(6, 4, 0, 0).is_err(), "10 and 11 bit fields are float");
         assert!(plan(18, 1, 0, 0).is_err() && plan(18, 5, 0, 0).is_err(), "a one bit field has no signed type");
@@ -666,6 +684,30 @@ mod tests {
         // 32_32_32_32 under 8IN64: each pair of words exchanges and reverses.
         let w = run(14, 4, 0, 3, [0x0102_0304, 0x0506_0708, 0x090A_0B0C, 0x0D0E_0F10]);
         assert_eq!(w, [0x0807_0605, 0x0403_0201, 0x100F_0E0D, 0x0C0B_0A09]);
+    }
+
+    /// covcb2t2r2b step 5: the depth-like formats. 8_24 is the 8 bit field on top of the 24 bit one (R in the 24 bit field, G in the 8 bit field),
+    /// 24_8 the reverse; X24_8_32_FLOAT is the float bits in the low word and the unsigned 8 bit field in the second word, 24 bits unused.
+    #[test]
+    fn the_depth_like_formats_pack_their_two_fields() {
+        // 8_24 UNORM: 1.0 and 0.5 are 0xFFFFFF and round(127.5)=128 (nearest, half away from zero); a value past 1 clamps, a NaN is 0.
+        assert_eq!(run(20, 0, 0, 0, [f(1.0), f(0.5), 0, 0])[0], 0x80_FFFFFF);
+        assert_eq!(run(20, 0, 0, 0, [f(7.0), f(-1.0), 0, 0])[0], 0x00_FFFFFF);
+        assert_eq!(run(20, 0, 0, 0, [f(f32::NAN), f(1.0), 0, 0])[0], 0xFF_000000);
+        assert_eq!(run(20, 0, 0, 0, [f(0.5), 0, 0, 0])[0] & 0xFFFFFF, 0x800000, "round(8388607.5) is 8388608");
+        // 24_8 UINT: the 8 bit field at the bottom takes R, the 24 bit field on top takes G; both clamp to their range.
+        assert_eq!(run(21, 4, 0, 0, [0x12, 0x345678, 0, 0])[0], 0x345678 << 8 | 0x12);
+        assert_eq!(run(21, 4, 0, 0, [0x1FF, 0xFFFF_FFFF, 0, 0])[0], 0xFFFF_FFFF);
+        // 8_24 UINT with the swapped order: G in the 24 bit field, R in the 8 bit field.
+        assert_eq!(run(20, 4, 2, 0, [0xAB, 0x123456, 0, 0])[0], 0xAB << 24 | 0x123456);
+        // X24_8_32_FLOAT: the float bits unchanged, the stencil as an unsigned byte (clamped), nothing above it.
+        let w = run(22, 7, 0, 0, [f(0.25), 0x7F, 0, 0]);
+        assert_eq!([w[0], w[1]], [f(0.25), 0x7F]);
+        assert_eq!(run(22, 7, 0, 0, [f(-3.5), 0x1234, 0, 0])[1], 0xFF);
+        // 8IN32 reverses each word, 8IN64 the whole element.
+        assert_eq!(run(20, 4, 0, 2, [0x020304, 0x01, 0, 0])[0], 0x0403_0201);
+        let w = run(22, 7, 0, 3, [0x0102_0304, 0x05, 0, 0]);
+        assert_eq!([w[0], w[1]], [0x0500_0000, 0x0403_0201]);
     }
 
     /// The half float reference: rounds toward zero, saturates at the largest finite value, keeps a NaN and an infinity.

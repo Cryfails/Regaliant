@@ -120,6 +120,8 @@ pub mod refusal {
     /// No text defines it: the bit is named (never described) in Mesa `gfx103.json` and Linux `gc_10_3_0_sh_mask.h`; Mesa `ac_init_gfx10_cb_surface`
     /// (`ac_descriptors.c`), `radv_cmd_buffer.c`, PAL `gfx9ColorTargetView.cpp`, `gfx9GraphicsPipeline.cpp` and the PAL gfx10 headers never set or
     /// read it (Mesa's `nbc_view` is a mip and layer window of a block-compressed image, with no CB_COLOR_INFO bit), so the PS5's result is unknowable.
+    /// Counted in the saved captures (covcb2t2r2b): the command scan of the saved frames (coverage/cmdscan/regvals.tsv, 7 saves, 216805 draws and 9431
+    /// dispatches with a colour target in force) holds 24 distinct CB_COLOR0..7_INFO words and none has bit 31 set: the count is 0, so the refusal stays.
     pub const TARGET_NBC_TILING_UNMODELED: &str = "target_nbc_tiling_unmodeled";
     /// CB_COLORn_INFO.DCC_ENABLE with CB_COLORn_DCC_CONTROL.LOSSY_RGB_PRECISION or LOSSY_ALPHA_PRECISION not zero: lossy colour compression
     /// changes the stored colours.
@@ -2583,8 +2585,8 @@ mod tests {
     }
 
     /// covcb2t2r2b: a colour target whose bytes no Vulkan format has decodes to the unsigned format of the element with the pack code in `swz`
-    /// (the form key's high bits); an ENDIAN no rule defines keeps the plan without it (the bind refuses it, as it always did); the 24 bit layouts
-    /// stay `color_format_unmapped`. Must change nothing: the plain and permuted targets decode as they did.
+    /// (the form key's high bits); an ENDIAN no rule defines keeps the plan without it (the bind refuses it, as it always did); a depth-like layout
+    /// with a type no source gives it stays `color_format_unmapped`. Must change nothing: the plain and permuted targets decode as they did.
     #[test]
     fn covcb2t2r2b_packed_colour_target_is_decoded() {
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -2602,8 +2604,11 @@ mod tests {
         assert_eq!(decoded(14, 4, 0, 2), Ok(Some((vk::Format::R32G32B32A32_UINT, code(14, 4, 0, 2)))));
         // The ENDIAN no rule defines (8IN64 on 8_8_8_8): the plan without it, which the bind refuses (`target_endian_unmapped`).
         assert_eq!(decoded(10, 0, 0, 3), Ok(Some((vk::Format::R8G8B8A8_UNORM, 0))));
-        for layout in [20, 21, 22] {
-            assert_eq!(decoded(layout, 0, 0, 0), Err(refusal::COLOR_FORMAT_UNMAPPED), "layout {layout}");
+        // The depth-like layouts take UNORM and UINT (8_24, 24_8) and FLOAT (X24_8_32_FLOAT); other types stay unmapped, as do the layouts past them.
+        assert_eq!(decoded(20, 0, 0, 0), Ok(Some((vk::Format::R32_UINT, code(20, 0, 0, 0)))));
+        assert_eq!(decoded(22, 7, 0, 0), Ok(Some((vk::Format::R32G32_UINT, code(22, 7, 0, 0)))));
+        for (layout, kind) in [(20, 7), (21, 1), (22, 0), (23, 0), (24, 0), (31, 0)] {
+            assert_eq!(decoded(layout, kind, 0, 0), Err(refusal::COLOR_FORMAT_UNMAPPED), "layout {layout} type {kind}");
         }
         assert_eq!(decoded(5, 7, 0, 0), Ok(Some((vk::Format::R16G16_SFLOAT, 0))));
         assert_eq!(decoded(10, 0, 2, 0), Ok(Some((vk::Format::R8G8B8A8_UNORM, u32::from(rdna::translate::mrt_swz(4, 2).unwrap())))));

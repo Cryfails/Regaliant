@@ -24,7 +24,8 @@ fn packed(l: u32, k: u32, s: u32, e: u32, bytes: u8) -> Result<ColorPlan, &'stat
 
 /// COVCB-0025: the scaled types (USCALED 2, SSCALED 3) of every layout whose fields have a conversion are the unsigned format of the element with
 /// the CB's float to integer conversion; no plain Vulkan format of them exists. A 32 bit field has no scaled conversion and the 24 bit layouts
-/// (8_24, 24_8, X24_8_32_FLOAT) have no source for their packing: named stops, for every number type, swap and endian.
+/// (8_24, 24_8, X24_8_32_FLOAT) take only the types their names give them (`depth_like_formats_are_the_unsigned_format_of_the_element`): a scaled
+/// type on them stays a named stop, for every swap and endian.
 #[test]
 fn scaled_types_are_the_unsigned_format_of_the_element() {
     let mut taken = 0;
@@ -50,8 +51,13 @@ fn scaled_types_are_the_unsigned_format_of_the_element() {
     for ntype in 0..8u32 {
         for swap in 0..4u32 {
             for endian in 0..4u32 {
-                for layout in [20u32, 21, 22, 24, 13, 15, 23, 25, 31] {
+                for layout in [24u32, 13, 15, 23, 25, 31] {
                     assert!(plan(layout, ntype, swap, endian).is_err() || (layout == 24 && ntype == 7 && swap == 0 && endian == 0), "({layout},{ntype},{swap},{endian})");
+                }
+                for layout in [20u32, 21, 22] {
+                    if matches!(ntype, 2 | 3) {
+                        assert!(plan(layout, ntype, swap, endian).is_err(), "({layout},{ntype},{swap},{endian})");
+                    }
                 }
             }
         }
@@ -70,6 +76,34 @@ fn scaled_types_are_the_unsigned_format_of_the_element() {
             }
         }
     }
+}
+
+/// COVCB-0025: the depth-like colour formats 8_24, 24_8 and X24_8_32_FLOAT: the unsigned element of their size (4, 4 and 8 bytes) with the CB's
+/// conversion (G391, best evidence: the field order of the format names, UNORM and UINT as the matching texture formats 8_24_UNORM, 8_24_UINT,
+/// 24_8_UNORM and 24_8_UINT name, FLOAT for X24_8_32_FLOAT); every other number type, and sRGB, stay named stops; ENDIAN composes as on any element.
+#[test]
+fn depth_like_formats_are_the_unsigned_format_of_the_element() {
+    for (layout, bytes, types) in [(20u32, 4u8, [0u32, 4]), (21, 4, [0, 4]), (22, 8, [7, 7])] {
+        for ntype in 0..8u32 {
+            for swap in 0..4u32 {
+                for endian in 0..4u32 {
+                    let got = plan(layout, ntype, swap, endian);
+                    let defined = types.contains(&ntype) && swap < 4 && cbpack::plan(layout, ntype, swap, endian).is_ok();
+                    if defined {
+                        assert_eq!(got, packed(layout, ntype, swap, endian, bytes), "({layout},{ntype},{swap},{endian})");
+                    } else {
+                        assert!(got.is_err(), "({layout},{ntype},{swap},{endian})");
+                    }
+                    assert!(format_table::color_plan(layout, ntype, swap).is_err(), "the plain table has no depth-like colour format");
+                }
+            }
+        }
+    }
+    // The orders of two channels: STD, ALT, STD_REV and ALT_REV are all Mesa orders for two fields; they are defined for each.
+    assert!(plan(20, 0, 0, 0).is_ok() && plan(20, 0, 2, 0).is_ok() && plan(21, 4, 3, 0).is_ok() && plan(22, 7, 1, 0).is_ok());
+    // Must change nothing: the plain and packed targets of the other layouts are as before.
+    assert_eq!(plan(10, 0, 0, 0), Ok(ColorPlan { format: F::R8G8B8A8_UNORM, swz: 0 }));
+    assert_eq!(plan(12, 7, 0, 0), Ok(ColorPlan { format: F::R16G16B16A16_SFLOAT, swz: 0 }));
 }
 
 /// COVCB-0023: the packed orders no Vulkan format has (reversed 10_10_10_2 and 11_11_10, the other orders of 2_10_10_10, 10_11_11, 1_5_5_5 and
@@ -161,7 +195,7 @@ fn a_packed_targets_write_mask_is_read_by_word() {
     assert_eq!(format_table::stored_write_mask(0b0101, 0, 4), 0b0101);
 }
 
-/// Through the register decode (`color_target_spec`): the packed format is the image's format; the 24 bit layouts stay `target_format_unmapped`.
+/// Through the register decode (`color_target_spec`): the packed format is the image's format; a depth-like layout with a type no source gives it stays `target_format_unmapped`.
 #[test]
 fn the_register_decode_takes_the_packed_format() {
     let mut r = Regs::new();
@@ -172,7 +206,8 @@ fn the_register_decode_takes_the_packed_format() {
     for (word, want) in [
         (info(10, 2, 0, 0), Ok(F::R32_UINT)), (info(1, 3, 0, 0), Ok(F::R8_UINT)), (info(12, 2, 2, 0), Ok(F::R32G32_UINT)), (info(8, 0, 2, 0), Ok(F::R32_UINT)),
         (info(7, 7, 0, 0), Ok(F::R32_UINT)), (info(12, 7, 0, 3), Ok(F::R32G32_UINT)), (info(14, 4, 0, 3), Ok(F::R32G32B32A32_UINT)), (info(2, 7, 0, 1), Ok(F::R16_UINT)),
-        (info(20, 0, 0, 0), Err(name::TARGET_FORMAT)), (info(21, 4, 0, 0), Err(name::TARGET_FORMAT)), (info(22, 7, 0, 0), Err(name::TARGET_FORMAT)),
+        (info(20, 0, 0, 0), Ok(F::R32_UINT)), (info(21, 4, 0, 0), Ok(F::R32_UINT)), (info(22, 7, 0, 0), Ok(F::R32G32_UINT)),
+        (info(20, 7, 0, 0), Err(name::TARGET_FORMAT)), (info(22, 0, 0, 0), Err(name::TARGET_FORMAT)), (info(21, 2, 0, 0), Err(name::TARGET_FORMAT)),
         (info(4, 2, 0, 0), Err(name::TARGET_FORMAT)), (info(10, 0, 0, 3), Err(name::TARGET_ENDIAN)),
         // Must change nothing.
         (info(10, 0, 0, 0), Ok(F::R8G8B8A8_UNORM)), (info(5, 7, 0, 0), Ok(F::R16G16_SFLOAT)), (info(9, 0, 0, 0), Ok(F::A2B10G10R10_UNORM_PACK32)),

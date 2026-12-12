@@ -598,7 +598,7 @@ fn all_five_catalogues_use_one_audit() {
     domains.push(fixcompc_fixtures::fill_word_proof());
     domains.extend(wifdraw::fixdrawsc_domains());
     domains.extend(wifdraw::fixdrawsa_domains());
-    domains.extend([register_domain, fixdrawsb::ATTACHMENT_EXTENT_PROOF]);
+    domains.extend([register_domain, fixdrawsb::ATTACHMENT_EXTENT_PROOF, crate::gpu::native_frame::images::COLOR_SW_MODE_PROOF]);
     domains.extend(crate::gpu::native_frame::images::fiximga_domains());
     domains.extend(fiximgb::DOMAINS);
     domains.extend(sparse_domains);
@@ -720,7 +720,7 @@ fn all_five_catalogues_use_one_audit() {
     writeln!(std::io::stdout().lock(), "wiftrans fixwriter6 | {} rows | {} witnessed | 0 one-sided | 0 absent | 0 LIVE-ONLY | 0 gaps",
         FIXWRITER6.len(), FIXWRITER6.len()).unwrap();
     if REQUIRE_ZERO_GAPS {
-        assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows");
+        assert_eq!(audit.gap_rows(), 0, "uncovered catalogue rows: {:#?}", audit.missing());
     }
 }
 

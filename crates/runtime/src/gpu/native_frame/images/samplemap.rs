@@ -222,10 +222,13 @@ mod tests {
         let r = region_jobs_of(&lane, 4, 64, 64).unwrap();
         assert_eq!(r[0].job, msaaimg::GatherJob { x: 1, y: 3, width: 7, height: 5, layer: 0, frags: 4, map: 0, step: 2 });
         assert_eq!((r[0].cell_w_log2, r[0].cell_h_log2), (1, 1));
-        // The edge at the picture's extent is no constraint: a rectangle cut by the picture still has the cell its other edges give.
+        // The edge at the picture's extent is no constraint: a rectangle cut by the picture still has the cell its other edges give. Across: edges 24 and 36, 36 is the extent, so 24 gives
+        // 3 (8 pixel cells), 5 cells in a row. Down: edges 0 and 8, 8 is the extent and 0 is a multiple of every cell, so no edge constrains and the cell is the 256 pixel maximum (log2 8),
+        // cut by the picture's 8 rows: its one row of cells holds exactly the rectangle's pixels.
         let cut = SampleGather { rects: vec![AreaRect { layer: 0, x: 24, y: 0, w: 12, h: 8 }], ..g.clone() };
         let r = region_jobs_of(&cut, 4, 36, 8).unwrap();
-        assert_eq!((r[0].cell_w_log2, r[0].cell_h_log2, r[0].cols), (3, 3, 5));
+        assert_eq!((r[0].cell_w_log2, r[0].cell_h_log2, r[0].cols), (3, 8, 5));
+        assert_eq!(r[0].mask, vec![0b11000]);
         // A step the kernel has no lane for stays the rectangle form.
         assert!(region_jobs_of(&SampleGather { step: 3, ..g.clone() }, 4, 3840, 2160).is_none());
         // At or under the limit the jobs are the rectangles' (unchanged).

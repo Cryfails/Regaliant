@@ -1660,3 +1660,5 @@ mod pa_census;
 mod wholeset_sampler_census;
 #[path = "wholeset_vgt2a_census.rs"]
 mod wholeset_vgt2a_census;
+#[path = "wholeset_msaa_census.rs"]
+mod msaa_census;

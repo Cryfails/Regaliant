@@ -124,12 +124,16 @@ fn image_checks(watch: impl Watch) {
     good_samples[5] = 2 << 4;
     let mut bad_samples = good_samples;
     bad_samples[5] = 3 << 4;
+    // A storage use of a multisampled T# whose format has no multisampled storage form (74 is a 12-byte texel).
+    let mut no_storage_form = texture_words(14, 74, 16, 16);
+    no_storage_form[3] |= 2 << 16;
+    no_storage_form[5] = 2 << 4;
     let good_use = ImageUses { plain_form: true, ..Default::default() };
     let bad_use = ImageUses { array_form: true, ..good_use };
     for (words, uses, storage) in [
         (offered, good_use, false), (offered, ImageUses { plain_form: true, array_form: true, ..good_use }, false), (no_base, good_use, false), (bad_bits, good_use, false),
         (bad_pitch, good_use, false), (bad_component, good_use, false), (bad_mips, good_use, false),
-        (good_samples, good_use, false), (bad_samples, good_use, false), (good_samples, good_use, true),
+        (good_samples, good_use, false), (bad_samples, good_use, false), (good_samples, good_use, true), (no_storage_form, good_use, true),
         (good_volume, good_use, false), (bad_volume_mode, good_use, false), (bad_volume_format, good_use, false),
         (offered, bad_use, false),
     ] {

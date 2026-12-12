@@ -1435,6 +1435,8 @@ mod tests {
         let mut seen = BTreeSet::<u64>::new();
         let mut stats = BTreeMap::<String, u64>::new();
         let (started, cap_secs) = (std::time::Instant::now(), std::env::var("DS_COVCOMP3_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1100));
+        let stride = std::env::var("DS_COVCOMP3_STRIDE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
+        let seen_multi = std::cell::RefCell::new(0u64);
         let offer = crate::gpu::offer_modes::current().lod_offer();
         let ops = |spirv: &[u32], wanted: &[u32]| {
             let (mut i, mut n) = (5, 0u64);
@@ -1456,7 +1458,14 @@ mod tests {
                 return;
             }
             let mut bump = |k: &str, n: u64| *stats.entry(k.to_string()).or_default() += n;
-            // A time cap (named in the output, never silent): the debug build translates slowly; past it a program is only counted.
+            // A stride sample (named in the output, never silent): the debug build translates a module in seconds, so `DS_COVCOMP3_STRIDE` = k
+            // translates every k-th program of the census; the others are only counted.
+            *seen_multi.borrow_mut() += 1;
+            if (*seen_multi.borrow() - 1) % stride != 0 {
+                bump("not_translated_by_the_stride_sample", 1);
+                return;
+            }
+            // A time cap (named in the output, never silent): past it a program is only counted.
             if started.elapsed().as_secs() > cap_secs {
                 bump("not_translated_after_the_time_cap", 1);
                 return;
@@ -1470,9 +1479,13 @@ mod tests {
                 for (key, yes) in [("mode_wave_masks", off_t.1.out.wave_masks), ("mode_sg_waves", off_t.1.out.sg_waves), ("mode_lockstep", off_t.1.out.lockstep)] {
                     if yes { bump(key, 1); }
                 }
-                let Ok(on_t) = on_t else {
-                    bump("with_word_translation_refused", 1);
-                    return Ok(off_t);
+                let on_t = match on_t {
+                    Ok(t) => t,
+                    Err(e) => {
+                        bump("with_word_translation_refused", 1);
+                        bump(&format!("with_word_refused_by:{}:{}", e.name, e.detail.chars().take(80).collect::<String>()), 1);
+                        return Ok(off_t);
+                    }
                 };
                 if !on_t.1.out.partial_tail { bump("word_declined", 1); }
                 if ops(&on_t.1.out.spirv, &[253]) > ops(&off_t.1.out.spirv, &[253]) { bump("early_exit_form_modules", 1); }

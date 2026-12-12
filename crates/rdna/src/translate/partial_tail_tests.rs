@@ -257,3 +257,24 @@ fn a_write_to_a_trap_temporary_is_dropped_and_a_write_to_another_register_is_not
     assert!(ttmp0 >= none);
     assert!(sz(105) > ttmp0, "the register below the range is writable");
 }
+
+/// A module with the refusal ring (an unchecked buffer V#) holds subgroup reductions of the ring function (`OpGroupNonUniformBitwiseOr`, 360, and
+/// elect, 333): they combine the invocations that reach them, so the module still takes the early-exit form (measured: opcode 360 is in nearly every
+/// bindless module of the game that has an unchecked buffer; the post-check named it a convergent operation and refused every such module).
+#[test]
+fn a_module_with_the_refusal_ring_takes_the_early_exit_form() {
+    let words = vec![0xBE87_03FF, 0x1000_5004, 0xBE86_0390, 0xBE84_0380, 0xBE85_0380, (0x38 << 26) | (12 << 18) | (1 << 12), 1 | 1 << 16 | 0x80 << 24, 0xBF8C_0F70, 0xBF81_0000];
+    let code = crate::decode_program(&words).unwrap();
+    let plan = crate::analysis::analyze(&code, 2, 0);
+    let build = |flag: bool| {
+        let mut s = spec([64, 1, 1], flag);
+        s.addresses = true;
+        s.resources = vec![ResSpec::Buffer { format: 0, dst_sel: 0xFAC }];
+        translate(&code, &plan, &s).expect("the tail word does not refuse a module with the refusal ring")
+    };
+    let (off, on) = (build(false), build(true));
+    assert!(on.partial_tail);
+    assert!(count(&on.spirv, 360) > 0, "the ring function's reduction is in the module");
+    assert_eq!(count(&on.spirv, OP_RETURN), count(&off.spirv, OP_RETURN) + 1, "one OpReturn: the invocation with no work-item leaves");
+    assert!(!super::partial_tail::convergent_ops(&on.spirv));
+}

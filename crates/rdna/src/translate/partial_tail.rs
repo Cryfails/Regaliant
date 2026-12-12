@@ -74,7 +74,7 @@ pub fn first_lanes(n: u32, wave64: bool) -> (u32, u32) {
 /// Whether the module may be built in the early-exit form (see the module documentation): no instruction of the program needs another
 /// invocation of the group (no workgroup barrier, LDS access, lane read or lane-layout instruction, cross-lane operation or mask read as a value) and
 /// the translation uses no subgroup operation of its own for it (no lockstep, wave-mask or subgroup-wave mode, no wave-aggregated append, vote,
-/// election or atomic-result read, no probe; the refusal ring's one function is an atomic compare-exchange, no subgroup operation). Vulkan (SPIR-V `OpControlBarrier`): a barrier must be executed by all
+/// election or atomic-result read, no probe; the refusal ring's one function has subgroup reductions of its own, see `convergent_ops`). Vulkan (SPIR-V `OpControlBarrier`): a barrier must be executed by all
 /// invocations of the workgroup, which is why an invocation may leave early only where the module has none; the output is checked again at the end
 /// of the build (`convergent_ops`).
 pub(super) fn early_exit_ok<H: EmissionHook>(tr: &T<'_, H>, code: &[Inst]) -> bool {
@@ -109,19 +109,28 @@ fn implicit_derivative(i: &Inst, name: &str) -> bool {
     i.enc == Enc::Mimg && (name.starts_with("image_sample") && !name.contains("_l") && !name.contains("_d") || name == "image_get_lod")
 }
 
-/// Whether a module's words hold an operation that needs the other invocations of the workgroup or subgroup: `OpControlBarrier` (224), the
-/// `OpGroupNonUniform*` family (333 to 366) and the `SPV_KHR_shader_ballot` operations (4421, 4422). An early-exit module holding one is a
-/// translation fault ([`EARLY_EXIT_CONVERGENT`]).
+/// Whether a module's words hold an operation that needs the other invocations of the workgroup or subgroup: `OpControlBarrier` (224: Vulkan,
+/// SPIR-V "Control Barrier": all invocations of the workgroup must execute it) and the `SPV_KHR_shader_ballot` operations (4421, 4422). An early-exit
+/// module holding one is a translation fault ([`EARLY_EXIT_CONVERGENT`]). The `OpGroupNonUniform*` operations are not in the list: the program's own
+/// lane operations are kept out of the early-exit form by name (`early_exit_ok`), and the ones the translation adds itself (the refusal ring's
+/// gate reductions, the sample statistics' reductions) are `NonUniform` operations, which combine the invocations that reach them, as they do
+/// under any divergence, so an invocation that left changes nothing for the ones that remain (a measured case: the ring function's
+/// `OpGroupNonUniformBitwiseOr`, opcode 360, is in nearly every module of the game with unchecked buffers).
 pub fn convergent_ops(spirv: &[u32]) -> bool {
+    first_convergent_op(spirv).is_some()
+}
+
+/// The opcode of the first operation [`convergent_ops`] names, if any.
+pub fn first_convergent_op(spirv: &[u32]) -> Option<u32> {
     let mut i = 5;
     while i < spirv.len() {
         let (op, wc) = (spirv[i] & 0xFFFF, ((spirv[i] >> 16) as usize).max(1));
-        if op == 224 || (333..=366).contains(&op) || op == 4421 || op == 4422 {
-            return true;
+        if op == 224 || op == 4421 || op == 4422 {
+            return Some(op);
         }
         i += wc;
     }
-    false
+    None
 }
 
 /// The named fault of an early-exit module with a convergent operation (a bug of `early_exit_ok`, never a game's program).

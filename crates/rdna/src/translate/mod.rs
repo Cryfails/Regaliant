@@ -6327,8 +6327,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     let spirv = module.assemble();
     // The early-exit form of the partial-group entry leaves invocations with no work-item: the module must hold no operation that needs
     // them (`partial_tail::early_exit_ok` keeps the program out of it; this is the check of the words).
-    if tr.cs_early_exit && tr.cs_partial.is_some() && partial_tail::convergent_ops(&spirv) {
-        return Err(partial_tail::EARLY_EXIT_CONVERGENT.into());
+    if let Some(op) = partial_tail::first_convergent_op(&spirv).filter(|_| tr.cs_early_exit && tr.cs_partial.is_some()) {
+        return Err(format!("{}:op{op}", partial_tail::EARLY_EXIT_CONVERGENT));
     }
     // Batched translations bind the whole ring as their SGPR data (their
     // offsets come from a table): the runtime takes that from `sgpr_pc`.

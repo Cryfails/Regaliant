@@ -12,9 +12,13 @@ pub(crate) fn digest(words: &[u32]) -> (usize, u64) {
     (words.len(), hash)
 }
 
-/// (words, FNV-1a) of `desc_resolve()` and `desc_resolve_pictures()` at 4d6d99df.
-const BASE_PLAIN: (usize, u64) = (0x1e5d, 0x593d35beebf2aabe);
-const BASE_PICTURES: (usize, u64) = (0x1f7a, 0x6e6bbdcbca99b047);
+/// (words, FNV-1a) of `desc_resolve()` and `desc_resolve_pictures()`. Measured at 4d6d99df: 0x1e5d / 0x593d35beebf2aabe and 0x1f7a /
+/// 0x6e6bbdcbca99b047. Moved at the cycle 1 merge (fixm9) to the merged tree's values, because every lane merged in changed the resolver kernel on
+/// purpose (the resolver's own `Off` code, not a probe form): covdesc (FORMAT 0 and undecided V# are unbound records, swizzled and ADD_TID V#
+/// bytes, scalar reads ignore TYPE and swizzle bits), covcomp2 and covcomp3 (the tail group counts word of a dispatch record), covvgt2a and
+/// covvgt3a (the index forms: custom reset index, line loop, rect list walk, GE_INDX_OFFSET add). The values below are the merged tree's.
+const BASE_PLAIN: (usize, u64) = (0x27be, 0x77f09c1aea304e8c);
+const BASE_PICTURES: (usize, u64) = (0x28db, 0x6940f7eab51bbb0d);
 
 #[test]
 fn whatif_off_resolver_kernels_equal_the_base_build() {

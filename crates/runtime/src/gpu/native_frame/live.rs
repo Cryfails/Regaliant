@@ -2770,6 +2770,14 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.set_run_all(on)
     }
 
+    fn uav_level_words(&self, tsharp: &[u32; 8], write: bool) -> Option<[u32; 8]> {
+        self.shared.lock_images().0.uav_level_words(tsharp, write)
+    }
+
+    fn register_clear_words_changed(&self, regs: &Regs) -> bool {
+        self.shared.lock_images().0.register_clear_words_changed(regs)
+    }
+
     fn take_stand_ins(&mut self) -> Vec<(String, u64)> {
         self.shared.lock_images().0.take_stand_ins()
     }

@@ -683,14 +683,14 @@ fn secondary_sampler_bias_and_lod_order_match_the_native_gate_at_partition_edges
         }
     }
     // For each MIN_LOD the comparisons divide the MAX_LOD encodings at MIN_LOD.
-    // MIP_FILTER=0 bypasses the ordering gate, while 3 is a reserved selector.
+    // MIP_FILTER=0 bypasses the ordering gate; 3 is the point mip filter (PAL SQ_TEX_MIP_FILTER_POINT_ANISO_ADJ, `RULE_MIP_FILTER_3_POINT_ANISO_ADJ`).
     for mip in 0..=3 {
         for min in 0..=4095u32 {
             for max in [0, min.saturating_sub(1), min, (min + 1).min(4095), 4095] {
                 let raw = [0, min | (max << 12), mip << 26, 0];
                 let spec = sampler::decode_for(raw, false, caps, SampleUses::default());
-                // The mip selector 3 is a refusal; an inverted range with a mip filter folds to the max (`sampler_lod_range_inverted`).
-                assert_eq!(spec.is_ok(), mip != 3);
+                // Every mip selector decodes (3 as the point filter); an inverted range with a mip filter folds to the max (`sampler_lod_range_inverted`).
+                assert!(spec.is_ok(), "mip {mip} min {min} max {max}");
                 if mip == 1 || mip == 2 {
                     let s = spec.unwrap();
                     assert_eq!((s.min_lod, s.max_lod), if max >= min { (min, max) } else { (max, max) });

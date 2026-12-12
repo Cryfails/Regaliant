@@ -42,6 +42,10 @@ stats! {
     batches,
     /// Of them: with no recorded commands.
     empty_batches,
+    /// Graphics-family side batches of this queue (`side`): depth/stencil map work the queue's family cannot record, submitted between two of its batches.
+    side_batches,
+    /// Batches closed early to open a side batch (a split the side needed).
+    side_splits,
     /// vkQueueSubmit2 calls (one per flush that held closed batches).
     vk_submits,
     /// Flushes a waiter on another queue asked for.
@@ -155,8 +159,8 @@ pub fn render(base: &[QueueSnapshot], now: &[QueueSnapshot], flips: u64) -> Vec<
         let g = q.gauges;
         submits += s.vk_submits;
         out.push(format!(
-            "NFRAME SUBMIT queue={} batches={} empty_batches={} vk_submits={} request_flushes={} batches_per_flip={:.2} vk_submits_per_flip={:.2}",
-            q.queue, s.batches, s.empty_batches, s.vk_submits, s.request_flushes, per(s.batches), per(s.vk_submits)
+            "NFRAME SUBMIT queue={} batches={} empty_batches={} vk_submits={} request_flushes={} batches_per_flip={:.2} vk_submits_per_flip={:.2} side_batches={} side_splits={}",
+            q.queue, s.batches, s.empty_batches, s.vk_submits, s.request_flushes, per(s.batches), per(s.vk_submits), s.side_batches, s.side_splits
         ));
         out.push(format!(
             "NFRAME LABEL queue={} label_writes={} eop={} timestamps={} label_before_complete={} label_value_backstep={} data_at_once={} data_deferred={} copy_past_effect={} history_full={} latency_us_p50={} latency_us_p95={}",

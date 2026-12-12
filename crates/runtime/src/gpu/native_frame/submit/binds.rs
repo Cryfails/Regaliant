@@ -99,6 +99,9 @@ impl ImageBindOp {
 pub struct BindBatch {
     pub value: u64,
     pub waits: super::WaitValues,
+    /// Waits `side_waits[w]` on game queue `w`'s side timeline (`side`): the graphics side batches submitted when the bind was queued. All 0 when no queue
+    /// has a side batch (the waits are then those of a build without them).
+    pub side_waits: super::WaitValues,
     pub images: Vec<ImageBindOp>,
 }
 
@@ -160,7 +163,7 @@ mod tests {
 
     #[test]
     fn a_later_bind_of_a_range_replaces_the_earlier_one_in_a_merged_batch() {
-        let mut b = BindBatch { value: 3, waits: [0; super::super::MAX_QUEUES], images: vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, Some(0)), blk(0, 128, Some(0x10000))], opaque: vec![], ordered: false, about: None }] };
+        let mut b = BindBatch { value: 3, waits: [0; super::super::MAX_QUEUES], side_waits: [0; super::super::MAX_QUEUES], images: vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, Some(0)), blk(0, 128, Some(0x10000))], opaque: vec![], ordered: false, about: None }] };
         b.merge(vec![ImageBindOp { image: 7, blocks: vec![blk(0, 0, None)], opaque: vec![OpaqueBind { resource_offset: 0x40000, size: 0x10000, memory: None, metadata: false }], ordered: false, about: None }]);
         assert_eq!(b.images.len(), 1);
         let i = &b.images[0];
@@ -172,14 +175,14 @@ mod tests {
 
     #[test]
     fn another_image_is_added_and_an_empty_op_is_dropped() {
-        let mut b = BindBatch { value: 1, waits: [0; super::super::MAX_QUEUES], images: vec![] };
+        let mut b = BindBatch { value: 1, waits: [0; super::super::MAX_QUEUES], side_waits: [0; super::super::MAX_QUEUES], images: vec![] };
         b.merge(vec![ImageBindOp { image: 1, blocks: vec![blk(0, 0, Some(0))], opaque: vec![], ordered: false, about: None }, ImageBindOp { image: 2, ..Default::default() }, ImageBindOp { image: 3, blocks: vec![blk(1, 0, Some(0))], opaque: vec![], ordered: false, about: None }]);
         assert_eq!(b.images.iter().map(|i| i.image).collect::<Vec<_>>(), vec![1, 3]);
     }
 
     #[test]
     fn bindcheck_a_refused_batch_is_described_bind_by_bind_with_each_images_facts() {
-        let mut b = BindBatch { value: 4, waits: [0; super::super::MAX_QUEUES], images: vec![] };
+        let mut b = BindBatch { value: 4, waits: [0; super::super::MAX_QUEUES], side_waits: [0; super::super::MAX_QUEUES], images: vec![] };
         b.merge(vec![ImageBindOp { image: 0x10, blocks: vec![blk(1, 64, Some(0x20000))], opaque: vec![OpaqueBind { resource_offset: 0x40000, size: 0x10000, memory: None, metadata: true }], ordered: false, about: Some("extent [320, 180, 1]".into()) }]);
         b.merge(vec![ImageBindOp { image: 0x10, blocks: vec![blk(2, 0, None)], opaque: vec![], ordered: true, about: None }]);
         let d = describe_batch(&b);

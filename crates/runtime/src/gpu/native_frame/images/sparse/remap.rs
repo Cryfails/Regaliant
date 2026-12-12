@@ -228,7 +228,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Takes the work the change feed left and applies it (`dense_apply`, `sparse_remap`). Nothing waits: one relaxed atomic load. Called with the
     /// recorder of the fetch that follows the game's map change.
+    ///
+    /// The whole call is one map-work scope (`Recorder::side_scope_begin`): a depth or stencil copy that the recorder's queue family cannot record
+    /// goes to a graphics side batch the recorder opens (`submit::side`), ordered between the queue's batches; the side batch closes with the scope.
     pub(in crate::gpu::native_frame::images) fn apply_map_work(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
+        io.rec.side_scope_begin();
+        let applied = self.apply_map_work_scoped(io);
+        let closed = io.rec.side_scope_end();
+        applied.and(closed)
+    }
+
+    fn apply_map_work_scoped(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
         use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
         let pending = self.sparse.pending.clone();
         let work = w::with_image_evaluation(&self.contents.ledger.diagnostics, MAP_WORK_ROW,
@@ -370,7 +380,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 continue;
             }
-            let graphics = io.rec.graphics_queue();
+            let graphics = io.rec.graphics_for(aspect);
             let copies = w::with_image_evaluation(&self.contents.ledger.diagnostics, REMAP_QUEUE_ROW,
                 REMAP_QUEUE_ROW.prerequisite, |evaluation| upload.copies_with(evaluation, aspect, graphics),
                 || upload.copies(aspect, graphics));

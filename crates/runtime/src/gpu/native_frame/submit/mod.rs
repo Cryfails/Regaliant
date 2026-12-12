@@ -29,6 +29,7 @@ pub mod device;
 pub mod family;
 pub mod pending;
 pub mod rows;
+pub mod side;
 pub mod waits;
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,8 @@ mod pending_tests;
 mod wide_wait_tests;
 #[cfg(test)]
 mod shutdown_tests;
+#[cfg(test)]
+mod side_tests;
 
 use super::effects::{Host, compare};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -133,7 +136,28 @@ pub struct SubmitItem {
     /// The sparse bind (`binds`) this batch waits on the bind timeline, None for every batch when no sparse image binds (the waits are then
     /// byte-identical to a build without sparse binds).
     pub bind_wait: Option<u64>,
+    /// The graphics side batch (`side`) this batch waits on the slot's side timeline, None for every batch that follows no side batch (the waits are
+    /// then byte-identical to a build without side batches).
+    pub side_wait: Option<u64>,
 }
+
+/// One graphics-family side batch of a game queue (`side`): depth or stencil map work the queue's own family cannot record. It runs after the
+/// queue's batch `after` and before the batch that waits its `value` on the slot's side timeline.
+#[derive(Clone, Copy, Debug)]
+pub struct Side {
+    pub cmd: CmdId,
+    /// The side ring's pool the command buffer came from.
+    pub pool: usize,
+    /// The value it signals on the slot's side timeline.
+    pub value: u64,
+    /// The slot's batch value it waits (0: none).
+    pub after: u64,
+    pub waits: WaitValues,
+    pub bind_wait: Option<u64>,
+}
+
+/// The refusal a backend with no side batches answers.
+pub const SIDE_UNAVAILABLE: &str = "graphics_side_unavailable";
 
 pub type WaitValues = [u64; MAX_QUEUES];
 
@@ -166,6 +190,28 @@ pub trait Backend: Send + Sync {
     /// Allocates device-local chunk `chunk` of `bytes` bytes of memory type `type_index` for the sparse page pool. False: the device refused.
     fn alloc_chunk(&self, _type_index: u32, _chunk: u32, _bytes: u64) -> bool {
         false
+    }
+    /// Whether `slot` has graphics side batches (`side`): its own family cannot record depth or stencil copies and the device has a graphics family
+    /// to send them to. False on a backend with none.
+    fn side_offered(&self, _slot: usize) -> bool {
+        false
+    }
+    /// Resets a pool of `slot`'s side ring (its last side batch has completed).
+    fn side_reset_pool(&self, _slot: usize, _pool: usize) -> Result<(), BackendError> {
+        Err(BackendError::Failed(SIDE_UNAVAILABLE))
+    }
+    /// A command buffer of a pool of `slot`'s side ring, begun.
+    fn side_begin_cmd(&self, _slot: usize, _pool: usize) -> Result<CmdId, BackendError> {
+        Err(BackendError::Failed(SIDE_UNAVAILABLE))
+    }
+    /// Ends the side batch's command buffer and submits it: it waits `slot`'s timeline at `after`, the other queues' values in `waits` and the bind
+    /// timeline, and signals `slot`'s side timeline with `value`.
+    fn side_submit(&self, _slot: usize, _side: &Side) -> Result<(), BackendError> {
+        Err(BackendError::Failed(SIDE_UNAVAILABLE))
+    }
+    /// The slot's side timeline now.
+    fn side_value(&self, _slot: usize) -> Result<u64, BackendError> {
+        Ok(0)
     }
 }
 
@@ -248,11 +294,14 @@ struct Batch {
     waits: WaitValues,
     /// Waits this sparse bind value on the bind timeline (`Spine::queue_bind`), once.
     bind_wait: Option<u64>,
+    /// Waits this value on the slot's side timeline (`side::queue_side`): the batch follows a graphics side batch and counts as work, so it is
+    /// closed and signalled even when nothing else is recorded in it (the staging the side batch reads is released through this batch's value).
+    side_wait: Option<u64>,
 }
 
 impl Batch {
     fn has_work(&self) -> bool {
-        self.cmd.is_some() || !self.effects.is_empty()
+        self.cmd.is_some() || !self.effects.is_empty() || self.side_wait.is_some()
     }
 
     fn push_effect(&mut self, e: Effect, rseq: u64) {
@@ -297,6 +346,13 @@ struct Q {
     /// the wait, so an entry stays until its writer is done, whether or not this queue has submitted since.
     cpu_waits: Vec<BatchPoint>,
     ring: [RingSlot; RING],
+    /// The graphics side batches (`side`): queued, not yet submitted, in value order.
+    sides: VecDeque<Side>,
+    /// The side ring: the pools of the family the side batches record in.
+    side_ring: [RingSlot; RING],
+    /// The newest side value given out, and the newest submitted.
+    side_last: u64,
+    side_submitted: u64,
     /// (game submission index, last batch value at its end), in order, until the value is done.
     subs: VecDeque<(u64, u64)>,
     pending_subs: VecDeque<(u64, u64)>,
@@ -324,6 +380,10 @@ impl Q {
             waited_effect: 0,
             cpu_waits: Vec::new(),
             ring: [RingSlot::default(); RING],
+            sides: VecDeque::new(),
+            side_ring: [RingSlot::default(); RING],
+            side_last: 0,
+            side_submitted: 0,
             subs: VecDeque::new(),
             pending_subs: VecDeque::new(),
             stopped: false,
@@ -711,11 +771,27 @@ impl Spine {
         v
     }
 
-    /// Submits the ready prefix in one device call, in value order. Returns whether it made progress.
+    /// Submits what is ready: the closed batches' ready prefix in one device call, in value order, and the graphics side batches that follow
+    /// a submitted batch (`side`), until neither moves (a side batch waits a submitted batch and the next batch waits the side batch). Returns
+    /// whether it made progress.
     fn submit_closed(&self, slot: usize, q: &mut Q) -> Result<bool, Stop> {
+        let mut any = false;
+        loop {
+            let batches = self.submit_batches(slot, q)?;
+            let sides = self.submit_sides(slot, q)?;
+            if !(batches || sides) {
+                return Ok(any);
+            }
+            any = true;
+        }
+    }
+
+    /// The closed batches' ready prefix, in one device call. Returns whether it made progress.
+    fn submit_batches(&self, slot: usize, q: &mut Q) -> Result<bool, Stop> {
         if q.closed.is_empty() {
             return Ok(false);
         }
+        let side_done = q.side_submitted;
         // A batch that waits a sparse bind submits the open bind batch first (its waits are all submitted values, so this never blocks).
         if let Some(need) = q.closed.iter().filter_map(|b| b.bind_wait).max() {
             if self.bind_submitted_a.load(Ordering::SeqCst) < need {
@@ -724,6 +800,7 @@ impl Spine {
         }
         let ready = |b: &&Batch| {
             b.bind_wait.is_none_or(|v| self.bind_submitted_a.load(Ordering::SeqCst) >= v)
+                && b.side_wait.is_none_or(|u| side_done >= u)
                 && b.waits.iter().enumerate().all(|(w, &v)| v == 0 || self.submitted_a[w].load(Ordering::SeqCst) >= v)
         };
         let mut n = q.closed.iter().take_while(ready).count();
@@ -733,10 +810,10 @@ impl Spine {
             self.blocked.fetch_or(1 << slot, Ordering::SeqCst);
             n = q.closed.iter().take_while(ready).count();
         }
-        if n == q.closed.len() {
+        if n == q.closed.len() && q.sides.is_empty() {
             self.blocked.fetch_and(!(1 << slot), Ordering::SeqCst);
         }
-        let items: Vec<SubmitItem> = q.closed.iter().take(n).map(|b| SubmitItem { value: b.value, cmd: b.cmd, waits: b.waits, bind_wait: b.bind_wait }).collect();
+        let items: Vec<SubmitItem> = q.closed.iter().take(n).map(|b| SubmitItem { value: b.value, cmd: b.cmd, waits: b.waits, bind_wait: b.bind_wait, side_wait: b.side_wait }).collect();
         let Some(last) = items.last() else { return Ok(false) };
         if let Err(e) = self.backend.submit(slot, &items) {
             let s = self.fail_stop(e, "vkQueueSubmit2");
@@ -792,17 +869,23 @@ impl Spine {
         }
         let value = self.binds.lock().last + 1;
         let mut waits = [0u64; MAX_QUEUES];
+        let mut side_waits = [0u64; MAX_QUEUES];
         for (slot, w) in waits.iter_mut().enumerate() {
             let mut q = self.q(slot);
             self.check(&q)?;
             // Under the queue's lock `submitted` is exact: every batch past it is in `closed` or `open` and waits this bind.
             *w = q.submitted;
+            // (A graphics side batch (`side`) is a batch of the queue too: the bind waits the ones submitted, the ones not submitted wait the bind.)
+            side_waits[slot] = q.side_submitted;
             q.open.bind_wait = Some(value);
             for b in q.closed.iter_mut() {
                 b.bind_wait = Some(value);
             }
+            for sd in q.sides.iter_mut() {
+                sd.bind_wait = Some(value);
+            }
         }
-        let mut batch = binds::BindBatch { value, waits, images: Vec::new() };
+        let mut batch = binds::BindBatch { value, waits, side_waits, images: Vec::new() };
         batch.merge(images);
         let mut b = self.binds.lock();
         b.last = value;
@@ -823,7 +906,7 @@ impl Spine {
             if q.open.has_work() {
                 self.close_open(slot, &mut q);
             }
-            if !q.closed.is_empty() {
+            if !q.closed.is_empty() || !q.sides.is_empty() {
                 self.submit_closed(slot, &mut q)?;
             }
         }
@@ -1268,7 +1351,7 @@ impl Spine {
     /// submitted batch whose value is not done yet.
     pub fn holds_work(&self, slot: usize) -> bool {
         let q = self.q(slot);
-        q.open.cmd.is_some() || q.last_value > self.done_a[slot].load(Ordering::Acquire)
+        q.open.cmd.is_some() || q.open.side_wait.is_some() || !q.sides.is_empty() || q.last_value > self.done_a[slot].load(Ordering::Acquire)
     }
 
     /// Asks the queue's reader to submit what it holds at its next packet boundary (as another queue's waiter does), and

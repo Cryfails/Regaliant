@@ -2064,7 +2064,8 @@ fn survey_predicates(watch: &DecisionWatch<'_, '_>, partitions: &mut Partitions)
             }],
             ..Default::default()
         });
-        let v = Vsharp::decode(&[WORDS as u32, 1 << 16, 32, 3 << 28]);
+        // A bound format (the own format of the access): FORMAT 0 is an unbound V# and takes the null route (covdesc R1).
+        let v = Vsharp::decode(&[WORDS as u32, 1 << 16, 32, 3 << 28 | 1 << 12]);
         for (features, addressed) in [(true, false), (false, true), (false, false)] {
             let placed = compute.place(&arena, range(WORDS, 32), false).unwrap();
             let supports = |_: vk::Format, _: vk::FormatFeatureFlags| features;

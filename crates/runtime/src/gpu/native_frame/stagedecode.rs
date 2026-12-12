@@ -4691,7 +4691,7 @@ mod tests {
     }
 
     fn vsharp(base: u64, bytes: u32) -> [u32; 4] {
-        [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, 3 << 28]
+        [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, 3 << 28 | 4 << 12]
     }
 
     fn registered() -> object_fixture::ShaderFixture<super::super::images::NoDiag> {

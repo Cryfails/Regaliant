@@ -1460,7 +1460,7 @@ pub(super) mod seam_consumer {
 
     /// A V# of a raw buffer (no stride, bytes counted, no range check swizzle).
     fn vsharp(base: u64, bytes: u32) -> [u32; 4] {
-        [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, 3 << 28]
+        [base as u32, (base >> 32) as u32 & 0xFFFF, bytes, 3 << 28 | 4 << 12]
     }
 
     fn memory(holes: Vec<(GuestRange, String)>) -> OneRun {
@@ -2385,7 +2385,7 @@ pub(super) mod seam_consumer {
                 regs.set(Space::Sh, REG_RSRC2, rsrc2);
                 if let Some(oob) = oob {
                     let mut v = vsharp(base, 16);
-                    v[3] = oob << 28;
+                    v[3] = oob << 28 | 4 << 12; // a bound format: FORMAT 0 is an unbound V# (covdesc R1)
                     for (i, word) in v.into_iter().enumerate() {
                         regs.set(Space::Sh, REG_USER_DATA + 4 + i as u32, word);
                     }
@@ -3991,7 +3991,7 @@ pub(super) mod seam_consumer {
         let guest = Guest { arena: &arena, stale: &stale, unrun: None, blanket: false, log: None, sub: None, lax: None, watch: () };
         let user = |oob: u32, alias, len| {
             let mut target = vsharp(TABLE + 32, len);
-            target[3] = oob << 28;
+            target[3] = oob << 28 | 4 << 12;
             vsharp(TABLE, 256).into_iter().chain(target).chain(vsharp(alias, 128)).collect::<Vec<_>>()
         };
         let resolve = |plan: &Plan, user: &[u32]| RecordedBindings::new(plan).global_range(&guest, &plan.resources[0], user, 0, None);
@@ -4141,7 +4141,7 @@ pub(super) mod seam_consumer {
             t.ring = 0xA000_0000;
             let (mut r, _) = image_regs(&words);
             let mut v = vsharp(BUFFER, 256);
-            v[3] = oob << 28;
+            v[3] = oob << 28 | 4 << 12; // a bound format: FORMAT 0 is an unbound V# (covdesc R1)
             for (i, w) in v.iter().enumerate() {
                 r.set(Space::Sh, REG_USER_DATA + 8 + i as u32, *w);
             }
@@ -4201,7 +4201,7 @@ pub(super) mod seam_consumer {
             let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
             r.set(Space::Sh, REG_RSRC2, rsrc2);
             let mut v = vsharp(BUFFER, 16);
-            v[3] = oob << 28;
+            v[3] = oob << 28 | 4 << 12; // a bound format: FORMAT 0 is an unbound V# (covdesc R1)
             for (i, w) in v.iter().enumerate() {
                 r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
             }
@@ -4241,7 +4241,7 @@ pub(super) mod seam_consumer {
             let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
             r.set(Space::Sh, REG_RSRC2, rsrc2);
             let mut v = vsharp(BUFFER, 16);
-            v[3] = oob << 28;
+            v[3] = oob << 28 | 4 << 12; // a bound format: FORMAT 0 is an unbound V# (covdesc R1)
             for (i, w) in v.iter().enumerate() {
                 r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
             }
@@ -4275,7 +4275,7 @@ pub(super) mod seam_consumer {
                 r.set(Space::Sh, REG_RSRC2, rsrc2);
                 let mut v = vsharp(BUFFER, 16);
                 v[1] |= 16 << 16;
-                v[3] = 1 << 28;
+                v[3] = 1 << 28 | 4 << 12;
                 for (i, w) in v.iter().enumerate() {
                     r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
                 }
@@ -4304,7 +4304,7 @@ pub(super) mod seam_consumer {
             let mut r = regs_for(MEM + 0x800, TABLE + 0x200);
             r.set(Space::Sh, REG_RSRC2, rsrc2);
             let mut v = vsharp(BUFFER, 16);
-            v[3] = oob << 28;
+            v[3] = oob << 28 | 4 << 12; // a bound format: FORMAT 0 is an unbound V# (covdesc R1)
             for (i, w) in v.iter().enumerate() {
                 r.set(Space::Sh, REG_USER_DATA + 4 + i as u32, *w);
             }

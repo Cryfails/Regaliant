@@ -1447,6 +1447,9 @@ pub(super) mod seam_consumer {
     #[path = "../../readinplace_dispatch_tests.rs"]
     mod readinplace_dispatch_tests;
 
+    #[path = "../../covunk_dispatch_tests.rs"]
+    mod covunk_dispatch_tests;
+
     fn hash_of(words: &[u32]) -> u64 {
         content_hash(&words[..program_extent(words).unwrap()])
     }

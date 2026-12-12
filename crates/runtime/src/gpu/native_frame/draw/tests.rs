@@ -23,6 +23,8 @@ pub(in crate::gpu::native_frame) mod witness_draw;
 pub(crate) mod witness_fixdrawsa;
 #[path = "witness_fixm3b3.rs"]
 pub(crate) mod witness_fixm3b3;
+#[path = "covunk_tests.rs"]
+mod covunk_tests;
 
 type Log = Rc<RefCell<Vec<String>>>;
 

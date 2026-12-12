@@ -718,6 +718,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         mrt: [None; 8],
         objects: None,
         form: None,
+        generated: Default::default(),
     })
 }
 

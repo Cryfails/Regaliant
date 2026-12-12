@@ -24,17 +24,9 @@ pub mod refusal {
     pub const LINE_STIPPLE_UNSOURCED: &str = "line_stipple_unsourced";
     /// A conservative rasterization word that is neither the off form nor one of the two words RADV writes for Vulkan's overestimate and underestimate.
     pub const CONSERVATIVE_WORD: &str = "conservative_word_unsourced";
-    /// POLY_OFFSET_PARA_ENABLE set on a draw of line or point primitives with the front and back offset words different: a line or point has no face, and no
-    /// source says which pair the hardware takes (RADV writes none; radeonsi writes the one pair to both).
-    pub const DEPTH_BIAS_PARA_WORDS: &str = "depth_bias_para_words_differ";
     /// A line or point depth offset (a form that writes `FragDepth`) for a program the game orders early against its stores (DEPTH_BEFORE_SHADER, or an
     /// early Z_ORDER with EXEC_ON_HIER_FAIL clear): Vulkan applies a written depth after the early tests, which would test the unbiased depth.
     pub const DEPTH_BIAS_EARLY_TESTS: &str = "depth_bias_line_point_early_tests";
-    /// A line or point depth offset on a draw with no pixel stage: no fragment shader to write `FragDepth` in.
-    pub const DEPTH_BIAS_NO_PIXEL_STAGE: &str = "depth_bias_line_point_no_pixel_stage";
-    /// Per-pixel AA masks (PA_SC_AA_MASK words that differ between the pixels of a quad) on a draw with no pixel stage: no fragment shader to write the
-    /// `SampleMask` output in.
-    pub const AA_MASK_NO_PIXEL_STAGE: &str = "aa_mask_no_pixel_stage";
     /// PA_SC_BINNER_CNTL_0.BIN_MAPPING_MODE (bits 30:29) of 3: the register database (`gfx103.json`) names 0 NONE, 1 RTA_INDEX and 2 POPS only.
     pub const BINNER_MAPPING_UNDEFINED: &str = "binner_mapping_undefined";
 }
@@ -56,8 +48,9 @@ const POLY_OFFSET_CLAMP: u32 = 0x28B7C;
 /// point primitives (a line or point topology; every polygon mode of a triangle topology takes Vulkan's polygon bias, RADV `radv_emit_raster_state` writes
 /// the front and back enables from `depthBiasEnable` for every mode), has a depth plane to bias, and has a nonzero offset or scale word.
 /// Then the offset is `LineBias` in the pixel form (`rdna::translate::psout`): Vulkan's depth bias is a polygon's (primsrast, Depth Bias), so a
-/// line or point gets none from the draw state. The words are the front pair (a primitive with no face; the back pair must be the same,
-/// `depth_bias_para_words_differ`), the scale as the factor (RADV writes the slope factor times 16, `radv_emit_depth_bias_state`), the clamp word, and the
+/// line or point gets none from the draw state. The words are the front pair, even where the back pair differs (a primitive with no face: Vulkan, interfaces, built-in `FrontFacing`, is non-zero for a fragment of a non-polygon primitive, so
+/// a point or a line is front facing; RADV writes the same pair to both faces, `radv_cmd_buffer.c` S_028814 POLY_OFFSET_FRONT_ENABLE and BACK_ENABLE
+/// from the one `depth_bias.enable`; best evidence, named in the report), the scale as the factor (RADV writes the slope factor times 16, `radv_emit_depth_bias_state`), the clamp word, and the
 /// unit PA_SU_POLY_OFFSET_DB_FMT_CNTL names (NEG_NUM_DB_BITS bits 0..7, DB_IS_FLOAT_FMT bit 8; bits above are `depth_bias_format_reserved_bits`).
 /// Cost: one bit test; the topology compare and up to eight loads only with the bit set.
 pub fn para_bias(regs: &Regs, topology: vk::PrimitiveTopology, depth: bool) -> Result<Option<LineBias>, &'static str> {
@@ -66,13 +59,15 @@ pub fn para_bias(regs: &Regs, topology: vk::PrimitiveTopology, depth: bool) -> R
     }
     use vk::PrimitiveTopology as T;
     let line_or_point = matches!(topology, T::POINT_LIST | T::LINE_LIST | T::LINE_STRIP | T::LINE_LIST_WITH_ADJACENCY | T::LINE_STRIP_WITH_ADJACENCY);
-    let [front_scale, front_offset, back_scale, back_offset] = POLY_OFFSET_WORDS.map(|a| ctx(regs, a));
-    if !line_or_point || (front_scale == 0 && front_offset == 0 && back_scale == 0 && back_offset == 0) {
+    if !line_or_point {
         return Ok(None);
     }
-    if (front_scale, front_offset) != (back_scale, back_offset) {
-        return Err(refusal::DEPTH_BIAS_PARA_WORDS);
+    // The back pair (POLY_OFFSET_WORDS[2..]) is the polygons' back faces': a point or line is front facing and never takes it.
+    let [front_scale, front_offset] = [POLY_OFFSET_WORDS[0], POLY_OFFSET_WORDS[1]].map(|a| ctx(regs, a));
+    if front_scale == 0 && front_offset == 0 {
+        return Ok(None);
     }
+    // A line or a point has no face and the front and back words may differ: the front pair is the one a faceless primitive takes (the rule below).
     let fmt = ctx(regs, POLY_OFFSET_FMT);
     if fmt >> 9 != 0 {
         return Err(super::drawstate::refusal::DEPTH_BIAS_FORMAT);

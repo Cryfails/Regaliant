@@ -129,6 +129,11 @@ pub mod refusal {
     /// draw only through PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE, which `FIELDS` holds at PASSTHRU (`raster_state:PA_CL_VRS_CNTL.VERTEX_RATE_COMBINER_MODE`
     /// for any other value), so with the bit set the export changes nothing (test `pastate_tests::covpa_vrs_rate_is_kept_under_passthru`).
     pub const CLIPRECT_RULE: &str = "cliprect_rule_unmodeled";
+    /// PA_CL_VS_OUT_CNTL.USE_VTX_LINE_WIDTH (bit 27) on a line draw: the vertex program's own line width. The census of the game's own shader files
+    /// (`direct::store::wholeset::pa_census`, test `covpa2r3_census_of_vs_out_line_width`, 6430 bundles read) finds 1275 distinct vertex-stage programs that
+    /// hold the register (1273 object stage 2, 2 object stage 6), with the bit set in none: 1274 hold 0 and one holds 0x01240000. The saves' draws set it
+    /// in none (`coverage/cmdscan` regvals: PA_CL_VS_OUT_CNTL 0 and 0x01240000 only). No source names the export channel of the width on gfx10.3, and no
+    /// program of the game reaches it: the count is zero, so the refusal stays, named; a live boot shows any hit.
     pub const VS_OUT_LINE_WIDTH: &str = "vs_out_unsupported:line_width";
     /// PA_SU_POINT_SIZE with HEIGHT and WIDTH apart: Vulkan's points are square.
     pub const POINT_SIZE_RECT: &str = "point_size_not_square";

@@ -413,8 +413,8 @@ fn covpa2r_saved_words_change_nothing() {
 
 /// POLY_OFFSET_PARA_ENABLE (row COVPA-0028): 0 and 1 x every primitive kind x polygon mode x depth plane x offset words (none, scale, offset, differing
 /// front and back, clamp alone) x the unit word (fixed, float, reserved bits). A line or point draw with the bit, a depth plane and a nonzero pair gets the
-/// offset as `LineBias` (the form's); every other draw gets none (must change nothing); words that differ between front and back, and reserved unit
-/// bits, are named.
+/// offset as `LineBias` (the form's), from the front pair even where the back pair differs (a faceless primitive is front facing); every other draw gets none
+/// (must change nothing); reserved unit bits are named.
 #[test]
 fn covpa2r2_para_bias() {
     use vk::PrimitiveTopology as T;
@@ -426,7 +426,8 @@ fn covpa2r2_para_bias() {
                     for (fmt, neg, float_fmt) in fmts {
                         // (front scale, front offset, back scale, back offset, clamp)
                         for words in [(0u32, 0u32, 0u32, 0u32, 0u32), (32f32.to_bits(), 0, 32f32.to_bits(), 0, 0), (0, 2f32.to_bits(), 0, 2f32.to_bits(), 0),
-                            (32f32.to_bits(), 3f32.to_bits(), 32f32.to_bits(), 3f32.to_bits(), 0.5f32.to_bits()), (32f32.to_bits(), 0, 0, 0, 0), (0, 0, 0, 0, 1f32.to_bits())] {
+                            (32f32.to_bits(), 3f32.to_bits(), 32f32.to_bits(), 3f32.to_bits(), 0.5f32.to_bits()), (32f32.to_bits(), 0, 0, 0, 0), (0, 0, 0, 0, 1f32.to_bits()),
+                            (0, 0, 32f32.to_bits(), 3f32.to_bits(), 0), (32f32.to_bits(), 3f32.to_bits(), 64f32.to_bits(), 7f32.to_bits(), 0)] {
                             let mut r = baseline();
                             set(&mut r, 0x28814, para << 13);
                             for (a, w) in [0x28B80u32, 0x28B84, 0x28B88, 0x28B8C, 0x28B7C].into_iter().zip([words.0, words.1, words.2, words.3, words.4]) {
@@ -434,27 +435,19 @@ fn covpa2r2_para_bias() {
                             }
                             set(&mut r, 0x28B78, fmt);
                             let line_or_point = !matches!(t, T::TRIANGLE_LIST | T::TRIANGLE_STRIP | T::TRIANGLE_FAN);
-                            let nonzero = words.0 != 0 || words.1 != 0 || words.2 != 0 || words.3 != 0;
-                            let differ = (words.0, words.1) != (words.2, words.3);
+                            // A line or point takes the front pair (a faceless primitive is front facing): the back pair alone is no offset.
+                            let nonzero = words.0 != 0 || words.1 != 0;
                             let got = pastate::para_bias(&r, t, depth);
                             let ctx = format!("para {para} {t:?} {polygon:?} depth {depth} fmt {fmt:#x} words {words:?}");
                             if para == 1 && depth && line_or_point && nonzero {
-                                if differ {
-                                    assert_eq!(got, Err(pastate::refusal::DEPTH_BIAS_PARA_WORDS), "{ctx}");
-                                } else {
-                                    let b = got.unwrap().unwrap_or_else(|| panic!("{ctx}"));
-                                    assert_eq!((b.offset, b.scale, b.clamp, b.neg, b.float_fmt), (words.1, (f32::from_bits(words.0) / 16.0).to_bits(), words.4, neg, float_fmt), "{ctx}");
-                                }
+                                let b = got.unwrap().unwrap_or_else(|| panic!("{ctx}"));
+                                assert_eq!((b.offset, b.scale, b.clamp, b.neg, b.float_fmt), (words.1, (f32::from_bits(words.0) / 16.0).to_bits(), words.4, neg, float_fmt), "{ctx}");
                             } else {
                                 assert_eq!(got, Ok(None), "{ctx}");
                             }
                             // `decide` carries the same offset (and no refusal for a state that has one).
                             let d = pastate::decide(&r, t, polygon, depth);
-                            if para == 1 && depth && line_or_point && nonzero && differ {
-                                assert_eq!(d.map(|d| d.bias), Err(pastate::refusal::DEPTH_BIAS_PARA_WORDS), "{ctx}");
-                            } else {
-                                assert_eq!(d.map(|d| d.bias).unwrap(), got.unwrap(), "{ctx}");
-                            }
+                            assert_eq!(d.map(|d| d.bias).unwrap(), got.unwrap(), "{ctx}");
                         }
                     }
                 }
@@ -468,6 +461,59 @@ fn covpa2r2_para_bias() {
     set(&mut r, 0x28B8C, 1f32.to_bits());
     set(&mut r, 0x28B78, 1 << 9);
     assert_eq!(pastate::para_bias(&r, vk::PrimitiveTopology::LINE_LIST, true), Err(ds::refusal::DEPTH_BIAS_FORMAT));
+}
+
+/// What a draw with no pixel stage needs (`draw::ps_out_need_no_pixel`, the generated minimal pixel stage of `forms`): per-pixel AA masks as a `SampleMask`
+/// output (row COVPA-0096 to 0098), the line and point depth offset as a `FragDepth` output (row COVPA-0028), both, or nothing (the draw keeps the game's
+/// pair with no pixel stage and no form). Every sample count, every primitive kind, with and without a depth plane, and the front and back words that differ.
+#[test]
+fn covpa2r3_a_draw_with_no_pixel_stage_gets_the_forms_outputs() {
+    use vk::PrimitiveTopology as T;
+    let need = super::draw::ps_out_need_no_pixel;
+    // Must change nothing: the console's words (all-ones masks, no offset enable) need no form, for every topology, sample count and depth plane.
+    for t in [T::TRIANGLE_LIST, T::LINE_LIST, T::POINT_LIST, T::LINE_STRIP] {
+        for samples in [1u32, 2, 4, 8] {
+            for depth in [false, true] {
+                assert!(need(&baseline(), samples, t, depth).unwrap().is_default(), "{t:?} {samples} {depth}");
+            }
+        }
+    }
+    // Masks that differ between the pixels of a quad (in a bit of the draw's samples): the output form with the four masks; a differing bit past the samples: none.
+    for samples in [2u32, 4] {
+        let mut r = baseline();
+        set(&mut r, 0x28C38, 0x0003_0001);
+        set(&mut r, 0x28C3C, 0x0001_0003);
+        let out = need(&r, samples, T::TRIANGLE_LIST, true).unwrap();
+        let a = out.aa.unwrap_or_else(|| panic!("{samples} samples: the masks differ"));
+        assert!(a.out && !a.cover && out.bias.is_none());
+        let keep = (1u32 << samples) - 1;
+        assert_eq!(a.masks, [1 & keep, 3 & keep, 3 & keep, 1 & keep].map(|m| m as u16));
+    }
+    let mut r = baseline();
+    set(&mut r, 0x28C38, 0x00F0_00F0);
+    set(&mut r, 0x28C3C, 0x0000_00F0);
+    assert!(need(&r, 1, T::TRIANGLE_LIST, true).unwrap().is_default(), "the masks differ only in bits past the one sample");
+    // The offset of a line or point draw with a depth plane: from the front pair, also where the back pair differs; none for a triangle draw or no depth plane.
+    let mut r = baseline();
+    set(&mut r, 0x28814, 1 << 13);
+    for (a, w) in [(0x28B80u32, 32f32), (0x28B84, 3f32), (0x28B88, 64f32), (0x28B8C, 7f32)] {
+        set(&mut r, a, w.to_bits());
+    }
+    set(&mut r, 0x28B78, 0xE8);
+    for t in [T::POINT_LIST, T::LINE_LIST, T::LINE_STRIP, T::LINE_LIST_WITH_ADJACENCY] {
+        let b = need(&r, 1, t, true).unwrap().bias.unwrap_or_else(|| panic!("{t:?}: the offset"));
+        assert_eq!((b.offset, b.scale), (3f32.to_bits(), 2f32.to_bits()), "{t:?}: the front pair");
+        assert!(need(&r, 1, t, false).unwrap().bias.is_none(), "{t:?}: no depth plane");
+    }
+    for t in [T::TRIANGLE_LIST, T::TRIANGLE_STRIP] {
+        assert!(need(&r, 1, t, true).unwrap().is_default(), "{t:?}: polygons take Vulkan's bias");
+    }
+    // Both at once, and the named stop of a reserved unit word.
+    set(&mut r, 0x28C38, 0x0003_0001);
+    let out = need(&r, 4, T::LINE_LIST, true).unwrap();
+    assert!(out.aa.is_some() && out.bias.is_some());
+    set(&mut r, 0x28B78, 1 << 9);
+    assert_eq!(need(&r, 4, T::LINE_LIST, true), Err(ds::refusal::DEPTH_BIAS_FORMAT));
 }
 
 /// The offset a program takes (`bias_for_program`): a program that exports depth has none; one ordered early against its stores is named; the rest take it.

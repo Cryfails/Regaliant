@@ -17,12 +17,19 @@
 //! frame thread: one worker thread translates and creates, the frame only looks the key up (one hash lookup per draw that needs a
 //! form; a draw served by the stored form pays nothing).
 //!
+//! A third kind needs no pixel program of the game's: a draw with no pixel stage (or one whose pixel stage the game never invokes) that needs a
+//! pixel-stage output Vulkan fixes in the fragment shader (`rdna::translate::psout`: the per-pixel AA masks as a `SampleMask` output, the depth
+//! offset of line and point primitives as a `FragDepth` output). The form is a generated minimal pixel stage (the translation of a program that
+//! only ends, with the output forms of the key: no bindings, no inputs, no colour output) next to the stored vertex object, which is made again
+//! with `nextStage` FRAGMENT where the stored one was made for a program with no fragment stage (`FormKey::generated`; its source is the
+//! vertex stage's). The form owns the objects it made (`GraphicsProgram::generated`).
+//!
 //! While a form is not ready: a replay (strict, `--run-all`) waits for it, so its pictures are exact; live play holds the draw back and
 //! names it `form_pending` until the form is ready, then draws it (play never stalls; the frame lacks that one draw's pixels meanwhile).
 //! At most [`BUDGET`] forms a session; the next draw that needs a new one is refused `second_form_budget`, never dropped silently.
 
 use super::issue::allwhy::what_if::translation_seal::{self, Adopted};
-use super::issue::seam::GraphicsProgram;
+use super::issue::seam::{Generated, GraphicsProgram};
 use super::stagedecode::Code;
 use crate::gpu::shaders::Translated;
 use parking_lot::{Condvar, Mutex};
@@ -82,6 +89,9 @@ pub struct FormKey {
     /// The pixel stage's output forms Vulkan fixes in the shader (`rdna::translate::psout`): the per-pixel AA masks (a `SampleMask` output, or the
     /// covered-samples input) and the depth offset of line and point primitives (a `FragDepth` output). The default is the stored form's.
     pub out: translate::psout::PsOut,
+    /// A generated minimal pixel stage (`build_generated`): the draw has no pixel stage to make a form of. `pixel` is then the code hash of the pixel
+    /// stage the draw never invokes, or 0; the key's source is the vertex stage's.
+    pub generated: bool,
 }
 
 impl FormKey {
@@ -277,6 +287,10 @@ impl Drop for FormService {
                     if let Some(shader) = p.pixel {
                         unsafe { d.destroy_form(shader) };
                     }
+                    // The vertex object a generated form made again is the form's own.
+                    if p.generated == Generated::PixelAndVertex {
+                        unsafe { d.destroy_form(p.vertex) };
+                    }
                 }
             }
         }
@@ -332,10 +346,108 @@ impl FormOrigins {
     }
 }
 
+/// The device's check of a translated module and the words its shader object is made from: the float modes the module needs (`float_check`, whether
+/// the module leaves its f32 denormals to the device) and the declarations the device does not offer.
+fn module_words(out: &translate::Output) -> Result<(std::borrow::Cow<'_, [u32]>, bool), &'static str> {
+    let left = crate::gpu::spirv_code::float_check(&out.spirv)?;
+    let words = crate::gpu::spirv_code::module_code_for_objects(&out.spirv);
+    if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&words)) {
+        return Err(missing.detail());
+    }
+    Ok((words, left))
+}
+
+/// The translation of the generated minimal pixel stage of a key, before the layout check (`translate_generated_pixel`): a program that only ends
+/// (`s_endpgm`), in a fragment spec with the key's output forms. It has no resource, no input and no colour export.
+fn generated_pixel_raw(out: translate::psout::PsOut) -> Result<translate::Output, &'static str> {
+    let insts = rdna::decode_program(&[0xBF81_0000]).map_err(|_| refusal::TRANSLATE)?;
+    let plan = rdna::analysis::analyze(&insts, 0, 0);
+    let mut spec = super::stagedecode::common_spec_of(&super::stagedecode::DeviceFacts::of_device(), translate::Stage::Fragment);
+    spec.ps_out = out;
+    crate::gpu::offer_modes::translate_stage(&insts, &plan, &spec).map_err(|_| refusal::TRANSLATE)
+}
+
+/// What the layout check of a generated pixel stage finds wrong (`None`: it binds as nothing). The SGPR data of the stage (listed in every translation, read by no
+/// instruction of a program that only ends) is no resource of the draw; any other binding, a colour export, a warning or a push-constant offset would
+/// need what the draw has no pixel stage to bind.
+fn generated_layout_fault(out: &translate::Output) -> Option<String> {
+    let resources = out.bindings.iter().filter(|b| !matches!(b.kind, translate::BindingKind::SgprData | translate::BindingKind::SgprUniform)).count();
+    (resources != 0 || out.mrt_mask != 0 || !out.warnings.is_empty() || out.sgpr_pc.is_some())
+        .then(|| format!("bindings {:?} mrt_mask {:#x} warnings {:?} sgpr_pc {:?}", out.bindings, out.mrt_mask, out.warnings, out.sgpr_pc))
+}
+
+/// The translation of the generated minimal pixel stage of a key (`FormKey::generated`): `generated_pixel_raw`, bound as nothing.
+pub fn translate_generated_pixel(out: translate::psout::PsOut) -> Result<translate::Output, &'static str> {
+    let t = generated_pixel_raw(out)?;
+    if generated_layout_fault(&t).is_some() {
+        return Err(refusal::LAYOUT_DIFFERS);
+    }
+    Ok(t)
+}
+
+/// The vertex stage translated again as the stored one is (the same spec over the same plan), for the vertex object a generated form makes with
+/// `nextStage` FRAGMENT. It must bind as the stored program does, as a pixel form must (`translate_form`).
+pub fn translate_generated_vertex(src: &FormSource) -> Result<translate::Output, &'static str> {
+    let out = crate::gpu::offer_modes::translate_stage(&src.code.insts, &src.tr.plan, &src.tr.spec).map_err(|_| refusal::TRANSLATE)?;
+    if out.warnings != src.tr.out.warnings {
+        return Err(refusal::TRANSLATE);
+    }
+    if format!("{:?}", out.bindings) != format!("{:?}", src.tr.out.bindings) || out.sgpr_pc != src.tr.out.sgpr_pc {
+        return Err(refusal::LAYOUT_DIFFERS);
+    }
+    Ok(out)
+}
+
+/// The generated form (`FormKey::generated`, `src` the vertex stage's source): the minimal pixel stage of `translate_generated_pixel`, created next to
+/// the stored vertex object, or next to a vertex object made again with `nextStage` FRAGMENT where the stored one has no fragment stage to follow it
+/// (`PreparedObjects::shaders.fragment` null). Once per key, on the worker.
+fn build_generated(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> {
+    let objects = base.objects.ok_or(refusal::NO_SOURCE)?;
+    if key.out.is_default() {
+        return Err(refusal::NO_SOURCE);
+    }
+    let start = Instant::now();
+    let pixel = translate_generated_pixel(key.out)?;
+    let vertex = (objects.shaders.fragment == ash::vk::ShaderEXT::null()).then(|| translate_generated_vertex(src)).transpose()?;
+    let translate_us = start.elapsed().as_micros();
+    let c = crate::gpu::vk::ctx();
+    let d = c.direct.as_ref().ok_or(refusal::CREATE)?;
+    let (pixel_words, pixel_left) = module_words(&pixel)?;
+    let vertex_words = vertex.as_ref().map(module_words).transpose()?;
+    let start = Instant::now();
+    let frag = unsafe { d.create_fragment_form(&objects.interface(), &pixel_words, c.wants_subgroup32(ash::vk::ShaderStageFlags::FRAGMENT).then_some(32)) }
+        .map_err(|_| refusal::CREATE)?;
+    let mut p = (**base).clone();
+    p.pixel = Some(frag);
+    p.generated = Generated::Pixel;
+    p.denorm32_left[1] = pixel_left;
+    p.form = None;
+    if let Some((words, left)) = vertex_words {
+        match unsafe { d.create_vertex_form(&objects.interface(), &words, c.wants_subgroup32(ash::vk::ShaderStageFlags::VERTEX).then_some(32)) } {
+            Ok(v) => {
+                p.vertex = v;
+                p.generated = Generated::PixelAndVertex;
+                p.denorm32_left[0] = left;
+            }
+            Err(_) => {
+                unsafe { d.destroy_form(frag) };
+                return Err(refusal::CREATE);
+            }
+        }
+    }
+    let create_us = start.elapsed().as_micros();
+    eprintln!("form_ready generated pixel={:#x} vertex_again={} aa_out={} line_bias={} translate_ms={:.2} create_ms={:.2}", key.pixel, vertex.is_some(),
+        key.out.aa.is_some_and(|a| a.out), key.out.bias.is_some(), translate_us as f64 / 1000.0, create_us as f64 / 1000.0);
+    Ok(Arc::new(p))
+}
+
 fn build_with(
     key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>,
     translate: impl FnOnce(&FormKey, &FormSource) -> Result<(translate::Spec, translate::Output), &'static str>,
 ) -> Result<Arc<GraphicsProgram>, &'static str> {
+    if key.generated {
+        return build_generated(key, src, base);
+    }
     let objects = base.objects.ok_or(refusal::NO_SOURCE)?;
     let start = Instant::now();
     let (spec, out) = translate(key, src)?;
@@ -446,7 +558,7 @@ pub mod probe {
         if mode & 2 != 0 && p.mrt_mask & 3 == 3 && tgt.colors[0].is_some() {
             if let Some(src) = p.form.as_ref() {
                 let typed = if p.mrt_split & 1 != 0 { class_of(0).map_or(0, |c| FormKey::pack([(0, c as u8)])) } else { 0 };
-                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true, out: Default::default() };
+                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true, out: Default::default(), generated: false };
                 match store.second_form(&FormRequest { key: fk, src, base }) {
                     Form::Ready(_) => {
                         BUILT_DUAL.fetch_add(1, Ordering::Relaxed);
@@ -488,7 +600,7 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn key(n: u64) -> FormKey {
-        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false, out: Default::default() }
+        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false, out: Default::default(), generated: false }
     }
 
     pub(crate) fn base() -> Arc<GraphicsProgram> {
@@ -514,6 +626,7 @@ pub(crate) mod tests {
             mrt: [None; 8],
             objects: None,
             form: None,
+            generated: Default::default(),
         })
     }
 
@@ -542,6 +655,56 @@ pub(crate) mod tests {
 
     fn source() -> FormSource {
         exporting([MrtSpec::default(); 8])
+    }
+
+    /// The SPIR-V words of a module after the header, as (opcode, operands).
+    fn spirv_instructions(spirv: &[u32]) -> Vec<(u32, Vec<u32>)> {
+        let (mut out, mut i) = (Vec::new(), 5);
+        while i < spirv.len() {
+            let (op, n) = (spirv[i] & 0xFFFF, (spirv[i] >> 16) as usize);
+            out.push((op, spirv[i + 1..i + n].to_vec()));
+            i += n.max(1);
+        }
+        out
+    }
+
+    /// The generated minimal pixel stage (`translate_generated_pixel`, `FormKey::generated`) of every output form: no binding, no input, no colour output;
+    /// the `SampleMask` built-in for the per-pixel AA masks, `FragDepth` (DepthReplacing, no early tests) for the line and point depth offset, both for both;
+    /// a generated key differs from the same key of a program's form; the default form has no key of its own (`build_generated` refuses it).
+    #[test]
+    fn the_generated_pixel_stage_has_only_the_outputs_of_its_forms() {
+        use translate::psout::{AaMasks, LineBias, PsOut};
+        const SAMPLE_MASK: u32 = 20;
+        const FRAG_DEPTH: u32 = 22;
+        let aa = AaMasks { masks: [1, 3, 3, 1], out: true, cover: false };
+        let bias = LineBias { offset: 2f32.to_bits(), scale: 0.5f32.to_bits(), clamp: 0, neg: -24, float_fmt: false };
+        for (out, mask, depth) in [
+            (PsOut { aa: Some(aa), bias: None }, true, false),
+            (PsOut { aa: None, bias: Some(bias) }, false, true),
+            (PsOut { aa: Some(aa), bias: Some(LineBias { float_fmt: true, neg: -23, ..bias }) }, true, true),
+            (PsOut::default(), false, false),
+        ] {
+            let raw = generated_pixel_raw(out).unwrap_or_else(|e| panic!("{out:?}: {e}"));
+            assert_eq!(generated_layout_fault(&raw), None, "{out:?}");
+            let t = translate_generated_pixel(out).unwrap_or_else(|e| panic!("{out:?}: {e}"));
+            let ins = spirv_instructions(&t.spirv);
+            let builtins: Vec<u32> = ins.iter().filter(|(op, a)| *op == 71 && a[1] == 11).map(|(_, a)| a[2]).collect();
+            assert_eq!(builtins.contains(&SAMPLE_MASK), mask, "{out:?}");
+            assert_eq!(builtins.contains(&FRAG_DEPTH), depth, "{out:?}");
+            // No colour output Location (OpDecorate Location, decoration 30), no early tests (ExecutionMode 9).
+            assert!(!ins.iter().any(|(op, a)| *op == 71 && a[1] == 30), "{out:?}: no colour output");
+            assert!(!ins.iter().any(|(op, a)| *op == 16 && a[1] == 9), "{out:?}: no early tests");
+            assert_eq!(ins.iter().any(|(op, a)| *op == 16 && a[1] == 12), depth, "{out:?}: DepthReplacing");
+        }
+        // Two keys of one program that differ in the generated flag or in a value of the forms are two forms.
+        let (a, b) = (FormKey { generated: true, ..key(0) }, key(0));
+        assert_ne!(a, b);
+        let c = FormKey { out: PsOut { aa: Some(aa), bias: None }, ..a };
+        let d = FormKey { out: PsOut { aa: Some(AaMasks { masks: [1, 3, 3, 3], ..aa }), bias: None }, ..a };
+        assert!(c != a && c != d);
+        // The default key has no form to make; a program with no stored objects (a unit test's) has no vertex object to put it next to.
+        let (src, base) = (source(), base());
+        assert_eq!(build_with(&a, &src, &base, |_, _| unreachable!()).err(), Some(refusal::NO_SOURCE));
     }
 
     #[test]

@@ -712,6 +712,10 @@ impl StagePair {
 
     /// The fragment shader object the draw binds: the stored program's, unless the draw never invokes its pixel stage.
     pub(super) fn bound_pixel(&self, program: &GraphicsProgram) -> Option<vk::ShaderEXT> {
+        // A second form's own generated pixel stage (`forms::build_generated`) is bound though the game's pair has none.
+        if program.generated != super::issue::seam::Generated::No {
+            return program.pixel;
+        }
         self.pixel.as_ref().and(program.pixel)
     }
 
@@ -902,6 +906,15 @@ fn ps_out_need(regs: &Regs, p: &StageIo, tgt: &Targets, state: &EmitState) -> Re
     } else {
         None
     };
+    Ok(rdna::translate::psout::PsOut { aa, bias })
+}
+
+/// The output forms a draw with no pixel stage needs (`ps_out_need` without a program): the per-pixel AA masks as a `SampleMask` output, and the line and
+/// point depth offset as a `FragDepth` output, which a generated minimal pixel stage writes (`forms::build_generated`). No program of the game's has
+/// an order of tests to keep, a depth export to replace or a coverage input to narrow. Per draw: the register tests of the two rules.
+pub(super) fn ps_out_need_no_pixel(regs: &Regs, samples: u32, topology: vk::PrimitiveTopology, depth: bool) -> Result<rdna::translate::psout::PsOut, &'static str> {
+    let aa = super::pastate::aa_masks(regs, samples, false);
+    let bias = super::pastate::para_bias(regs, topology, depth)?;
     Ok(rdna::translate::psout::PsOut { aa, bias })
 }
 
@@ -3404,7 +3417,7 @@ fn program_binding_predicate<P: rdna::seal::EvaluationPolicy>(
 ) -> Result<(), &'static str> {
     match binding {
         ProgramBinding::Pixel(pair) => {
-            if program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some()) {
+            if program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some() || program.generated != super::issue::seam::Generated::No) {
                 rdna::decide!(P, evaluation, "draw.program.stage_bindings.pixel_matches", Ok(()))
             } else {
                 rdna::decide!(P, evaluation, "draw.program.stage_bindings.pixel_differs", Err(refusal::STORE_BINDINGS_DIFFER))
@@ -7596,15 +7609,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, regs: &Regs, shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
         let Some(p) = pair.pixel.as_ref() else {
-            // Per-pixel AA masks need the pixel stage's `SampleMask` output (`pastate::aa_masks`), a line or point depth offset its `FragDepth` output.
-            if super::pastate::aa_masks_differ(regs, tgt.raster.samples) {
-                return Err(super::pastate::refusal::AA_MASK_NO_PIXEL_STAGE);
+            // Per-pixel AA masks need the pixel stage's `SampleMask` output (`pastate::aa_masks`), a line or point depth offset its `FragDepth` output:
+            // a draw with no pixel stage gets a generated minimal one (`forms::build_generated`), made of the vertex stage's source. A draw that needs
+            // neither has no form (two register tests).
+            let out = ps_out_need_no_pixel(regs, tgt.raster.samples, state.topology, tgt.depth.is_some())?;
+            if out.is_default() {
+                return Ok(None);
             }
-            return if super::pastate::para_bias(regs, state.topology, tgt.depth.is_some())?.is_some() {
-                Err(super::pastate::refusal::DEPTH_BIAS_NO_PIXEL_STAGE)
-            } else {
-                Ok(None)
-            };
+            let Some(src) = pair.vertex.form.as_ref() else { return Err(forms::refusal::NO_SOURCE) };
+            let key = FormKey { vertex: key.vertex, pixel: pair.pixel_off.unwrap_or(0), instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: 0, dual: false, out, generated: true };
+            return self.form_of::<OBSERVE>(cx, src, program, key, shadow, at);
         };
         let need = form_need(p, tgt, state, sel)?;
         #[cfg(feature = "form-probe")]
@@ -7620,7 +7634,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let Some(src) = p.form.as_ref() else {
             return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else if need.is_none() { forms::refusal::NO_SOURCE } else { refusal::MRT_CLASS_MISMATCH });
         };
-        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual, out };
+        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual, out, generated: false };
+        self.form_of::<OBSERVE>(cx, src, program, key, shadow, at)
+    }
+
+    /// The form of `key` from the store's service: ready, or the named stop (`form_pending` while it is built in live play, its refusal otherwise).
+    fn form_of<const OBSERVE: bool>(&self, cx: &Ctx<'_>, src: &forms::FormSource, program: &Arc<GraphicsProgram>, key: FormKey,
+        shadow: Option<&mut DrawVisit<'_>>, at: &At,
+    ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
         match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
             forms::Form::Ready(f) => Ok(Some(f)),
             stopped @ (forms::Form::Pending | forms::Form::Refused(_)) => {

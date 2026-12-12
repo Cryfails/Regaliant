@@ -184,6 +184,14 @@ impl Device {
         unsafe { self.create_stage(interface, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::empty(), vk::ShaderCodeTypeEXT::SPIRV, bytes, required_subgroup_size) }
     }
 
+    /// A vertex object for a second form (`native_frame::forms`) that gives a program with no fragment stage a generated one: the stored vertex object of
+    /// such a program was made with `nextStage` empty, and Vulkan (`VkShaderCreateInfoEXT`, `nextStage`: the stages that can be used as a logically next bound
+    /// stage when drawing with the shader bound) has the vertex stage name the fragment stage it may be drawn with. Created against the same layouts and ranges.
+    pub(crate) unsafe fn create_vertex_form(&self, interface: &Interface<'_>, words: &[u32], required_subgroup_size: Option<u32>) -> Result<vk::ShaderEXT, vk::Result> {
+        let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words)) };
+        unsafe { self.create_stage(interface, vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderCodeTypeEXT::SPIRV, bytes, required_subgroup_size) }
+    }
+
     /// Destroys a shader object `create_fragment_form` made (at teardown of the service that holds it).
     pub(crate) unsafe fn destroy_form(&self, shader: vk::ShaderEXT) {
         unsafe { self.shaders.destroy_shader(shader, None) };

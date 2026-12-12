@@ -1526,9 +1526,13 @@ mod tests {
         s.contents.ledger.record_levels(BASE, 0, 2, (0, 2));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::IMAGE_GUEST_FORMAT); 2]);
         done(s);
-        // Only some levels written, the rest never filled: the memory is partly the image's and partly nobody's.
+        // Only some levels written, the rest never filled and never written (fixlive6): the memory of those levels is the arena's, the image's own
+        // level is given, and the layer is the image's (`heldlevels.rs`).
         let (mut s, a, ss) = store(|e| e.filled = (0, 0));
         s.contents.ledger.record_levels(BASE, 0, 0, (0, 2));
+        assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Image; 2]);
+        // A level a writer attempted and nothing proved is the memory's of nobody (it may hold some of the writer's texels): refused as it was.
+        s.contents.ledger.attempted.insert((BASE, 1));
         assert_eq!(verdicts(&s, &a, ss), vec![Verdict::Refuse(name::TEXTURE_VIEW_UNFILLED); 2]);
         done(s);
         // Made with holes and written in part: the unwritten part is the hole pattern, not bytes.

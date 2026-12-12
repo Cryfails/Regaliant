@@ -294,3 +294,25 @@ fn fixlive6_nothing_changes_for_a_whole_chain() {
     assert!(s.refills.refill.is_idle());
     done(s);
 }
+
+#[test]
+fn fixlive6_pyramid_chain_follow_on() {
+    // Two passes over a chain: the first reads level 0 and stores level 1, the second reads level 1.
+    let check = |s: &NativeImages, l: u32| view_levels_check(entry_of(s).filled, l, l, false, true, |lv| s.contents.ledger.level_recorded(BASE, lv, (0, 2)), |lv| s.contents.ledger.refused.contains(&(BASE, lv, 0)));
+    let (mut s, _a) = store((0, 0));
+    // Before the first pass stored it, level 1 is unproven (texture_view_unfilled) and is the arena's.
+    assert_eq!(check(&s, 1), Some(name::TEXTURE_VIEW_UNFILLED));
+    assert!(s.serves_never_held(BASE, (1, 1), (0, 2)));
+    // The first pass ran and recorded its store: the second pass's read of level 1 needs nothing.
+    s.contents.ledger.record_levels(BASE, 1, 1, (0, 2));
+    assert_eq!(check(&s, 1), None);
+    assert!(!s.serves_never_held(BASE, (1, 1), (0, 2)));
+    // The first pass was refused instead: the second pass names read_before_write, and nothing is served over the refused writer.
+    let (mut r, ra) = store((0, 0));
+    r.contents.ledger.refuse_levels(BASE, 1, 1, (0, 2));
+    assert_eq!(check(&r, 1), Some(hole::READ_BEFORE_WRITE));
+    assert!(!r.serves_never_held(BASE, (1, 1), (0, 2)));
+    assert!(r.never_held_cells(&ra, BASE, (1, 1), (0, 2)).is_none());
+    done(s);
+    done(r);
+}

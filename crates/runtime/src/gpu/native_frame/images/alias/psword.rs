@@ -10,8 +10,9 @@
 //! (`alias_htile_word_not_proven`): DCC on (the plane bytes are compression blocks, not texels), blending, a raster operation other than COPY
 //! (ROP3 0xCC), a CB mode other than NORMAL, a colour mask or shader mask that leaves a stored channel out, a down-convert, more than one
 //! sample, a depth or stencil target bound (its tests may drop pixels), the format of the colour block not exact for the constant
-//! (`psfillproof::texel`), a cover the draw's geometry proof does not give (strict replay proves it, the live path has no pixel cover: counted
-//! `cover_unproven`), a word not one value for every dword.
+//! (`psfillproof::texel`), a cover the draw's geometry proof does not give (the proof is `coverproof::must_rect` from the draw's own recorded
+//! state, in the live path and the strict replay alike, from the vertex bytes the game's CPU wrote and nothing a device wrote; a draw it cannot prove
+//! is counted `cover_unproven`, with the coverproof refusal's name beside it: `Alias3::ps_cover_why`), a word not one value for every dword.
 //!
 //! Cost: per draw, only for a colour slot whose target has a depth partner with HTILE (one map lookup, no allocation otherwise): a few register
 //! reads and `texel`. Nothing on the GPU.
@@ -29,6 +30,39 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.refills.refill.alias3.ps_word_refused[why] += 1;
     }
 
+    /// Whether the colour image at `base` overlaps a depth image whose HTILE words the plane has (a partner `htile_word_owed` can reach).
+    pub(in crate::gpu::native_frame::images) fn has_htile_partner(&self, base: u64) -> bool {
+        self.aliases.overlap.get(&base).is_some_and(|partners| {
+            partners.iter().any(|b| self.active.surfaces.get(b).is_some_and(|p| p.depth_layout.is_some_and(|d| d.htile_range().is_some())))
+        })
+    }
+
+    /// `ImageStore::color_word_partner`: whether any colour slot the draw writes (CB_COLORn_INFO.FORMAT nonzero, a nonzero CB_TARGET_MASK nibble)
+    /// has an HTILE partner, so the live draw is asked for its cover proof (`draw.rs`, `coverproof.rs`). Cost: one `is_empty` check of the overlap map
+    /// when no surface overlaps another; otherwise at most 8 register reads and 8 map lookups.
+    pub(in crate::gpu::native_frame::images) fn color_word_partner(&self, regs: &Regs) -> bool {
+        if self.aliases.overlap.is_empty() {
+            return false;
+        }
+        let target = ctx_reg(regs, 0x28238);
+        (0..8u32).any(|slot| {
+            (ctx_reg(regs, 0x28C70 + 0x3C * slot) >> 2) & 0x1F != 0 && (target >> (4 * slot)) & 0xF != 0 && self.has_htile_partner(color_image_base(regs, slot))
+        })
+    }
+
+    /// `ImageStore::arm_image_word` (ALIAS-07c-image): a compute dispatch proved to store `word` in every dword of the image at `base`
+    /// (`fillproof_image.rs`: the launch is exactly the image, the T# a plain 2D level 0 view, the format 32 bit components), armed like a colour
+    /// draw's constant word. The image is the one `htile_word_owed` then reads (`layout_padding` and the extent rule apply). Cost: one `retain`
+    /// and one push of a one entry vector.
+    pub(in crate::gpu::native_frame::images) fn image_word_arm(&mut self, base: u64, word: u32) {
+        let base = self.canon(base);
+        if !self.has_htile_partner(base) {
+            return;
+        }
+        self.aliases.write_words.retain(|w| w.0 != base);
+        self.aliases.write_words.push((base, word));
+    }
+
     /// `ImageStore::arm_color_word`. Cost: see the module text.
     pub(in crate::gpu::native_frame::images) fn color_word_arm(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
         if slot >= 8 {
@@ -36,10 +70,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let base = color_image_base(regs, slot);
         let Some(e) = self.active.surfaces.get(&base) else { return };
-        let partner = self.aliases.overlap.get(&base).is_some_and(|partners| {
-            partners.iter().any(|b| self.active.surfaces.get(b).is_some_and(|p| p.depth_layout.is_some_and(|d| d.htile_range().is_some())))
-        });
-        if !partner {
+        if !self.has_htile_partner(base) {
             return;
         }
         let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
@@ -64,6 +95,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return self.ps_word_refused(3);
         }
         if cover != Some(true) {
+            if let Some(why) = self.aliases.cover_why.take() {
+                self.refills.refill.alias3.ps_cover_why.note(why);
+            }
             return self.ps_word_refused(4);
         }
         let cb = ps::CbSlot { ex_format: (ctx_reg(regs, 0x28714) >> (4 * slot)) & 0xF, format: (info >> 2) & 0x1F, number: (info >> 8) & 7, comp_swap: (info >> 11) & 3 };

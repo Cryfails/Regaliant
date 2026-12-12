@@ -172,7 +172,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 Err(_) => {
                     if let Some(word) = other.get() {
-                        self.count_htile_word_other(word);
+                        self.count_htile_word_other(word, false);
                         return Err(why::WORD);
                     }
                     return Err(why::LAYOUT);

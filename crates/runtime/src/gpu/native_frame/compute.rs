@@ -4590,6 +4590,8 @@ pub struct Analysed {
     pub order: WaveOrder,
     /// What the program stores when it fills memory with its user data (`fillproof.rs`), or why it is not proven to.
     pub fill: Result<super::fillproof::FillShape, &'static str>,
+    /// What the program stores when it fills a 2D image with one constant word (`fillproof_image.rs`, ALIAS-07c-image), or why it is not proven to.
+    pub image_fill: Result<super::fillproof_image::ImageFillShape, &'static str>,
     /// What the program stores when it copies dwords from one buffer to another by a rule of its user data (`copyproof.rs`), or
     /// why it is not proven to.
     pub copy: Result<super::copyproof::CopyShape, &'static str>,
@@ -4804,6 +4806,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let fill = super::fillproof::prove_evaluated(
             &insts, user_sgprs as u16, &mut wifcomp::ProofTrace::<false>(None), fill_trace,
         );
+        let image_fill = if plan.resources.iter().any(|r| r.kind == ResKind::Image && r.written) {
+            super::fillproof_image::prove_image(&insts, user_sgprs as u16)
+        } else {
+            Err(super::fillproof_image::why::NO_STORE)
+        };
         let copy = prove_copy(&insts, user_sgprs as u16);
         let unbounded_store = rdna::analysis::unbounded_store(&insts);
         let store_levels = plan.resources.iter().enumerate().map(|(i, r)| {
@@ -4817,7 +4824,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let class_agnostic = rdna::translate::class_agnostic_images(&insts, &plan);
         let lod_forms = super::lodfeed::forms_by_resource(&insts, &plan, rdna::translate::Stage::Compute);
         let compare_pairs = compare::compare_pairs(&insts, &plan);
-        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs }))
+        Ok(Arc::new(Analysed { plan, image_uses, fetches, order, fill, image_fill, copy, unbounded_store, store_levels, stores, fmt, mimg, class_agnostic, lod_forms, lod_feed_slot: std::sync::OnceLock::new(), compare_pairs }))
     }
 
     pub(super) fn place(&self, arena: &dyn Arena, range: GuestRange, storage: bool) -> Result<Placed, Why> {
@@ -6867,6 +6874,35 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
         }
+        // ALIAS-07c-image: a program proved to store one constant word in every texel of the 2D image its T# names, launched over exactly that
+        // image, over an image that is the HTILE words of a depth partner: the word is armed for the writes reported next (`images/alias/psword.rs`,
+        // the route of a colour draw's constant export). A refusal is counted by its `image_fill_*` name. Cost: nothing for an image with no depth
+        // partner (one `is_empty` check of the overlap map); otherwise a few comparisons.
+        let mut image_word_armed = false;
+        if clean {
+            for b in &bound {
+                let Bound::Image { written: true, words, surface, .. } = b else { continue };
+                if !cx.images.image_word_partner(surface.base) {
+                    continue;
+                }
+                let proved = match &analysed.image_fill {
+                    Ok(shape) if direct => super::fillproof_image::dispatch_image_fill(shape, &user, prog.rsrc2, groups, local, whole_groups)
+                        .and_then(|f| {
+                            let t = usize::from(shape.tsharp);
+                            if user.get(t..t + 8) == Some(&words[..8]) { Ok(f) } else { Err(super::fillproof_image::why::STORE_DESC) }
+                        }),
+                    Ok(_) => Err(super::fillproof_image::why::LAUNCH),
+                    Err(why) => Err(*why),
+                };
+                match proved {
+                    Ok(f) => {
+                        cx.images.arm_image_word(surface.base, f.word);
+                        image_word_armed = true;
+                    }
+                    Err(why) => cx.images.image_fill_refused(why),
+                }
+            }
+        }
         for b in &bound {
             if let Bound::Image { res, written: true, words, surface, .. } = b {
                 let (level, layers) = (Tsharp::decode(words).base_level, super::images::texture_layers(words));
@@ -6905,6 +6941,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                 }
             }
+        }
+        if image_word_armed {
+            // The words armed above are for the writes of this dispatch only.
+            cx.images.disarm_color_words();
         }
         // A dispatch the dataflow proves fills memory with one word of its user data (`fillproof`: a straight-line program whose
         // only memory effect is one formatted store at the linear thread index): its bytes are exactly `filled.range`, which is

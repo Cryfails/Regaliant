@@ -7,6 +7,7 @@ mod dense;
 mod alias_handoff;
 mod alias_handoff3;
 mod alias_handoff4;
+mod alias_handoff5;
 mod depthslice4;
 mod fixm5taint;
 mod fixm5taintb;

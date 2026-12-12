@@ -108,8 +108,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// A word no rule reads: counted by its value (at most 8 values are named, the rest one line).
-    pub(in crate::gpu::native_frame::images) fn count_htile_word_other(&mut self, word: u32) {
+    pub(in crate::gpu::native_frame::images) fn count_htile_word_other(&mut self, word: u32, stencil_layout: bool) {
         self.refills.refill.alias3.note_other_word(word);
+        // A compressed word (zmask 1 to 0xE, smem 1 or 2): the planes it holds are an AMD encoding no held source defines (ALIAS-07b-expanded).
+        if metaclear::htile_word_compressed(word, stencil_layout) {
+            self.refills.refill.alias3.htile_word_compressed += 1;
+        }
     }
 
     /// The pending fill `f` of the HTILE words of the depth target `t` is not the whole fast-clear word (`htile_clear` said `HTILE_WORD`): read it
@@ -117,10 +121,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// plane standing (`lift_htile_marks`), any other word is the refusal it was, counted by value. Cost: see the module text.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::gpu::native_frame::images) fn htile_by_parts(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill, slices: Option<(u32, u32)>, head: &str) {
+        let stencil_layout = matches!(m.kind, MetaKind::Htile { tile_stencil_disabled: false, .. });
         let refuse = |this: &mut Self, why: &'static str| {
             if why == metaclear::name::HTILE_WORD {
-                this.count_htile_word_other(f.word);
+                this.count_htile_word_other(f.word, stencil_layout);
             }
+            // A word no rule reads: what the DB reads of the stencil plane there is not known (`alias/stencil_meta.rs`).
+            this.stencil_meta_read(t.base, slices.unwrap_or((0, t.layers)), false);
             this.fill_line(format!("{head} not cleared ({why})"));
             this.meta_unresolved(t.base, why);
         };
@@ -129,6 +136,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Ok(parts) => parts,
             Err(why) => return refuse(self, why),
         };
+        // ALIAS-07b-expanded: the Z range and the stencil pretest bits of an uncompressed word steer only the card's early tests (Mesa
+        // `ac_descriptors.h`: "No change to image data. It only affects subsequent Z tests"); the plane's bytes are the data, and a range or
+        // pretest that is not the neutral one is counted.
+        if parts.depth == metaclear::Part::Plain && parts.z_range_narrow {
+            self.refills.refill.alias3.htile_zrange_narrow += 1;
+        }
+        if parts.stencil == Some(metaclear::Part::Plain) && parts.pretest_set {
+            self.refills.refill.alias3.htile_pretest_set += 1;
+        }
         let clear_layers = slices.unwrap_or((0, t.layers));
         let stencil_clear = (parts.stencil == Some(metaclear::Part::Clear)).then_some(parts.stencil_value);
         match (parts.depth, parts.stencil) {
@@ -136,12 +152,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // The whole fast-clear word (`htile_clear` read it as the refusal only through its format rules).
                 let c2 = metaclear::DepthClear { depth: parts.depth_value, stencil: stencil_clear };
                 self.htile_record_clear(io, t, m, f, c2, slices, head);
+                // The stencil is cleared (smem 0): the DB reads DB_STENCIL_CLEAR, the plane's bytes are not what it reads.
+                self.stencil_meta_read(t.base, clear_layers, false);
             }
             (metaclear::Part::Clear, Some(metaclear::Part::Plain)) => {
                 // The depth is cleared, the stencil plane's bytes stand (its own proof, `after_htile_clear`).
                 let c2 = metaclear::DepthClear { depth: parts.depth_value, stencil: None };
                 self.refills.refill.alias3.htile_part_cleared += 1;
                 self.htile_record_clear(io, t, m, f, c2, slices, head);
+                // smem 3: the stencil plane's bytes are what the DB reads (ALIAS-09-tiled).
+                self.stencil_meta_read(t.base, clear_layers, true);
             }
             (metaclear::Part::Plain, stencil) => {
                 // The plane bytes stand; a stencil clear part is the stencil plane's own clear of the whole image.
@@ -160,6 +180,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if let Some(byte) = stencil_clear {
                     self.clear_stencil_plane(io, t.base, byte as u8);
                     self.refills.refill.alias3.htile_part_cleared += 1;
+                }
+                match stencil {
+                    Some(metaclear::Part::Plain) => self.stencil_meta_read(t.base, clear_layers, true),
+                    Some(metaclear::Part::Clear) => self.stencil_meta_read(t.base, clear_layers, false),
+                    None => {}
                 }
                 let (lo, hi) = m.void_range();
                 self.refills.meta.take(lo, hi);

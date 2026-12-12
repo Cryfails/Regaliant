@@ -429,7 +429,8 @@ impl VsPos {
 // ---------------------------------------------------------------------------------------------
 
 /// The memory a typed fetch reads: the bytes the save holds, where no command of the frame wrote them. Only a strict replay has
-/// one ([`SaveBytes`]); a live draw gives none, so a fetch is `cover_vs_load` there.
+/// one ([`SaveBytes`]): a strict replay's, and a live colour draw's with an HTILE partner (ALIAS-07c: the live arena refuses a byte a GPU write is
+/// pending on, and `gpu_written` bytes, so nothing is read back from the device). A draw with no such memory has a fetch that is `cover_vs_load`.
 pub trait FetchMem {
     /// `out.len()` bytes at guest address `addr`, or the refusal (`cover_vs_load`: the save does not hold them as the game had them).
     fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), &'static str>;

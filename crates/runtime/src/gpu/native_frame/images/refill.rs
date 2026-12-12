@@ -273,6 +273,64 @@ pub(super) struct Alias3 {
     pub(super) htile_partial_rects: u64,
     /// `alias_htile_partial_<why>`: a partial HTILE fill that kept `fill_partial`, by the reason (`alias/htile_part.rs::REFUSALS`).
     pub(super) htile_partial_refused: [u64; 8],
+    /// `alias_htile_word_cover_unproven <name>`: the coverproof refusal behind a `cover_unproven` count: the first 8 distinct names and their counts,
+    /// and the count of the rest (ALIAS-07c).
+    pub(super) ps_cover_why: Named8,
+    /// `alias_image_fill_refused <name>`: a compute dispatch's constant image store over HTILE words that `fillproof_image` did not prove, by
+    /// the refusal name (ALIAS-07c-image).
+    pub(super) image_fill_why: Named8,
+    /// `alias_htile_word_compressed`: an HTILE word with zmask 1 to 0xE or smem 1 or 2 (compressed planes no held source defines), also counted by
+    /// value in `alias_htile_word_other` (ALIAS-07b-expanded).
+    pub(super) htile_word_compressed: u64,
+    /// `alias_htile_zrange_narrow`: an uncompressed word whose Z range is not [0, 1] was read as the plane's own bytes (ALIAS-07b-expanded).
+    pub(super) htile_zrange_narrow: u64,
+    /// `alias_htile_pretest_set`: an uncompressed stencil word whose SR0/SR1 pretest bits are not 3 was read as the plane's own bytes.
+    pub(super) htile_pretest_set: u64,
+    /// `alias_stencil_htile_state`: a write met a stencil plane that has HTILE whose layers are not known expanded (a clear, compressed or unread state): the
+    /// layer keeps today's mark (ALIAS-09-tiled).
+    pub(super) stencil_htile_state: u64,
+    /// `alias_stencil_part_served`: layers a write covered in part only, owed the write's bytes beside the depth's own (ALIAS-09-part).
+    pub(super) stencil_part_served: u64,
+    /// `alias_stencil_part_filled`: of those, layers filled at a use (the depth's own bytes to the arena beside the part first).
+    pub(super) stencil_part_filled: u64,
+}
+
+/// Counts by name: the first 8 distinct names and their counts, and the count of the rest (never a silent drop).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Named8 {
+    slots: [(&'static str, u64); 8],
+    more: u64,
+}
+
+impl Named8 {
+    pub(super) fn note(&mut self, name: &'static str) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.1 != 0 && s.0 == name) {
+            slot.1 += 1;
+        } else if let Some(slot) = self.slots.iter_mut().find(|s| s.1 == 0) {
+            *slot = (name, 1);
+        } else {
+            self.more += 1;
+        }
+    }
+
+    fn push(&self, line: &mut String, label: &str) {
+        for (name, n) in self.slots.iter().filter(|s| s.1 != 0) {
+            line.push_str(&format!("; {label} {name}: {n}"));
+        }
+        if self.more != 0 {
+            line.push_str(&format!("; {label} +{} more", self.more));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn get(&self, name: &str) -> u64 {
+        self.slots.iter().find(|s| s.1 != 0 && s.0 == name).map_or(0, |s| s.1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn total(&self) -> u64 {
+        self.slots.iter().map(|s| s.1).sum::<u64>() + self.more
+    }
 }
 
 impl Alias3 {
@@ -298,6 +356,9 @@ impl Alias3 {
             ("alias_stencil_part_layer", self.stencil_part_layer),
             ("alias_htile_word_lifted", self.htile_plain_lifted), ("alias_htile_word_part_cleared", self.htile_part_cleared),
             ("alias_htile_word_owed", self.htile_word_owed),
+            ("alias_htile_word_compressed", self.htile_word_compressed), ("alias_htile_zrange_narrow", self.htile_zrange_narrow),
+            ("alias_htile_pretest_set", self.htile_pretest_set), ("alias_stencil_htile_state", self.stencil_htile_state),
+            ("alias_stencil_part_served", self.stencil_part_served), ("alias_stencil_part_filled", self.stencil_part_filled),
         ] {
             if n != 0 {
                 line.push_str(&format!("; {name}: {n}"));
@@ -311,6 +372,8 @@ impl Alias3 {
                 line.push_str(&format!("; alias_htile_word_not_proven_{why}: {n}"));
             }
         }
+        self.ps_cover_why.push(line, "alias_htile_word_cover_unproven");
+        self.image_fill_why.push(line, "alias_image_fill_refused");
         for (why, n) in super::alias::htile_partial_refusals().iter().zip(self.htile_partial_refused) {
             if n != 0 {
                 line.push_str(&format!("; alias_htile_partial_{why}: {n}"));

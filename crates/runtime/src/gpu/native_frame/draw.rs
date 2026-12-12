@@ -7011,7 +7011,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         self.stored.clear();
         let run_all = cx.unrun.run_all();
         let mem = StageMem { arena: cx.io.arena, images: &*cx.images, sub: cx.io.arena.submission(at.queue, at.submit), shaders: Some(cx.shaders) };
-        let depth_cover = cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0;
+        // The cover proof (`coverproof.rs`) is attached to the stages for an auto draw of at most six vertices when the strict replay may overwrite
+        // a depth or stencil plane with it, or (live and replay alike, ALIAS-07c) when a colour slot it writes has a depth partner with HTILE
+        // words (`color_word_partner`: one `is_empty` check of the overlap map while no surface overlaps another). The attach is cached per program.
+        let depth_cover = (cx.unrun.records_uses() && matches!(&issue, Issue::Auto(3..=6)) && targets::ctx(regs, 0x28800) & 3 != 0)
+            || (matches!(&issue, Issue::Auto(3..=6)) && cx.images.color_word_partner(regs));
         let mut translation_stop = None;
         let stages = watch.with_native_capture(|capture| {
             if OBSERVE && let Some(visit) = shadow.as_deref_mut() {
@@ -8184,16 +8188,32 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         check_unrun_reads::<OBSERVE>(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit), shadow.as_deref_mut())?;
         let proved = if replay && run_all && !cx.unrun.tainted_now() { prove(cx, &self.census, shadow.as_deref_mut()) } else { proved };
         // ALIAS-07c: whether the draw is proved to write every texel of its colour targets (`images/alias/psword.rs`), asked only of a pixel program
-        // whose exports `psfillproof` proved constant. Cost: nothing for another program; for one, `cover_of` (a few vertices) in strict replay and a
-        // constant refusal otherwise (the live stages carry no pixel cover).
+        // whose exports `psfillproof` proved constant. The proof is `cover_of` (`coverproof::must_rect`) from the draw's own recorded state: its
+        // scissor, viewport and primitives (a rect list, a full-screen triangle or a quad) read from the vertex bytes the draw binds, as the draw is
+        // recorded, in the live path and the strict replay alike. The vertex bytes are read through `SaveBytes`: a range device work wrote, a
+        // pending GPU write, a skipped writer or a newer image refuses (`cover_vs_load`), so no byte a GPU wrote is read by the CPU. A draw the
+        // proof cannot give is `cover_unproven` with its coverproof name (`ImageStore::color_cover_why`). Cost: nothing for another program; for
+        // one, a few vertices.
+        let mut cover_why: Option<&'static str> = None;
         let color_cover: Option<bool> = pair.pixel.as_ref().filter(|p| p.ps_exports.is_some()).and_then(|_| {
             if tgt.depth.is_some() || tgt.layered.is_some() || !state.extra.is_empty() {
                 return Some(false);
             }
             let area = tgt.area()?;
-            cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), None).ok()
-                .map(|r| r.0 <= 0 && r.1 <= 0 && r.2 >= i64::from(area.0) && r.3 >= i64::from(area.1))
+            let (arena, images, unrun) = (cx.io.arena, &*cx.images, &cx.unrun);
+            let (unrun_has, image_newer) = (|r: GuestRange| unrun.covers(r), |r: GuestRange| images.guest_sync_owed(arena, r));
+            let save = coverproof::SaveBytes { arena, unrun: &unrun_has, image_newer: &image_newer };
+            match cover_of(pair, regs, issue, c.num_instances, &state, tgt, back.is_some(), Some(&save)) {
+                Ok(r) => Some(r.0 <= 0 && r.1 <= 0 && r.2 >= i64::from(area.0) && r.3 >= i64::from(area.1)),
+                Err(why) => {
+                    cover_why = Some(why);
+                    None
+                }
+            }
         });
+        if let Some(why) = cover_why {
+            cx.images.color_cover_why(why);
+        }
         if OBSERVE && let Some(visit) = &mut shadow {
             use allwhy::what_if::Outcome;
             if cx.unrun.tainted_now() {
@@ -9120,7 +9140,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             });
             // ALIAS-07c: a pixel program that exports a proven constant to a slot whose target has an HTILE partner: the one word every dword of
             // the target's bytes then holds is armed for the writes reported next (`images/alias/psword.rs`). The target's cover is proved by the
-            // draw's geometry (strict replay only: the live path has no pixel cover, and counts it); no depth or stencil target may drop a pixel.
+            // draw's own geometry (`color_cover`, live and strict replay); no depth or stencil target may drop a pixel.
             if let Some(exports) = pair.pixel.as_ref().and_then(|io| io.ps_exports.as_deref()) {
                 for (i, w) in writes[..group.colors.len()].iter().enumerate() {
                     let (Some(_), Some((compr, en, words))) = (w, exports.words(i, super::stagedecode::pixel_user(regs))) else { continue };

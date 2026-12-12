@@ -45,6 +45,7 @@ pub mod copyfresh;
 pub mod streamnote;
 pub mod copyproof;
 pub mod fillproof;
+pub mod fillproof_image;
 pub(crate) mod fixcompc;
 mod guest;
 mod ranges;

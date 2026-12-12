@@ -198,8 +198,8 @@ fn alias08c_both_render_target_x_modes_have_an_extent_and_the_fields_the_registe
         ("sw_var_r_x", (31u32 << 14) | (1 << 24) | (1 << 30)),
         ("sw_mode_not_rt_opt", (9 << 14) | (1 << 24) | (1 << 30)),
         ("resource_3d", (27 << 14) | (2 << 24) | (1 << 30)),
-        ("resource_type", (27 << 14) | (0 << 24) | (1 << 30)),
-        ("meta_linear", (27 << 14) | (1 << 24) | (1 << 30) | (1 << 13)),
+        ("resource_type", (27 << 14) | (3 << 24) | (1 << 30)),
+        ("dcc_meta_linear_with_dcc", (27 << 14) | (1 << 24) | (1 << 30) | (1 << 13)),
     ];
     for (field, a3) in open {
         let mut s = dcc_store();
@@ -458,16 +458,20 @@ fn alias09b_a_write_that_covers_a_stencil_layer_whole_owes_the_layer_and_does_no
 
 #[test]
 fn alias09b_a_write_of_part_of_a_layer_a_tiled_plane_or_a_hole_keeps_todays_mark() {
-    // Part of the layer: the writer's 16 KiB cell starts in the middle of the only 4 KiB layer.
+    // Part of the layer (the writer's 16 KiB cell starts in the middle of the only 4 KiB layer): from ALIAS-09-part it is served in three steps, owed the
+    // bytes the write put on the layer (`alias09_part_*` in `alias_handoff5`); a layer with no proven contents keeps today's mark, and so does a layer with
+    // another writer's debt on it.
     let (mut s, proof) = store(1, true, false);
     let l0 = proof.stencil.unwrap().layers_range(0, 1).unwrap();
     let at = l0.base + l0.len / 2;
+    s.unprove_shared(DEPTH);
     s.surf_insert(at, rgba32(1, at));
     s.link_overlaps(at);
     s.mark_written_levels(at, 0, 0, (0, 1));
     assert!(layer_unproven(&s, DEPTH, 0));
     assert!(s.refills.refill.record(DEPTH).is_none());
     assert_eq!(s.refills.refill.alias3.stencil_owed, 0);
+    assert_eq!(s.refills.refill.alias3.stencil_part_served, 0);
     assert_eq!(s.refills.refill.alias3.stencil_plane_kept, 1);
     assert_eq!(s.refills.refill.alias3.stencil_part_layer, 1);
     assert!(s.refills.refill.line().contains("alias_stencil_part_layer: 1"));

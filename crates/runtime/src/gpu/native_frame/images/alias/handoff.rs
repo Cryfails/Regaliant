@@ -104,10 +104,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn count_stencil_kept(&mut self, b: u64, spans: &[(u64, u64)]) {
         let Some(p) = self.active.surfaces.get(&b).filter(|p| p.depth_layout.is_some()) else { return };
         let met = stencil_layers_met(p, spans);
-        // A plain plane whose met layers the write does not cover whole: a part of a layer.
-        let part = plain_stencil(p).is_some() && self.stencil_cover_layers(p, spans) != met;
+        // A plain plane whose met layers the write does not cover whole: a part of a layer. A plane with HTILE whose met layers are not known expanded:
+        // `alias_stencil_htile_state` (ALIAS-09-tiled).
+        let whole = self.stencil_cover_layers(b, p, spans);
+        let part = plain_stencil(p).is_some() && whole != met;
+        let tiled = p.depth_layout.and_then(|d| d.stencil).is_some_and(|s| !s.is_plain());
+        let unknown = tiled && met.iter().any(|&y| !self.stencil_expanded(b, y..y + 1));
         self.refills.refill.alias3.stencil_plane_kept += u64::from(!met.is_empty());
         self.refills.refill.alias3.stencil_part_layer += u64::from(part);
+        self.refills.refill.alias3.stencil_htile_state += u64::from(unknown);
     }
 
     /// The recorded write of the surface at `canon` reached exactly `spans` (cell by cell, each cell written whole): decides whether the partner
@@ -136,9 +141,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let htile_blocked = htile_layers_met(p, spans).unwrap_or_default();
         let stencil_met = stencil_layers_met(p, spans);
         // ALIAS-12, device-value partner (a sparse image's non-resident layers): those cells are neither owed nor marked; no stencil debt for it.
-        let mut stencil_owed = if p.device_value.is_empty() { self.stencil_cover_layers(p, spans) } else { BTreeSet::new() };
+        let mut stencil_owed = if p.device_value.is_empty() { self.stencil_cover_layers(b, p, spans) } else { BTreeSet::new() };
         stencil_owed.retain(|y| !htile_blocked.contains(y));
-        let blocked: BTreeSet<u32> = htile_blocked.iter().copied().chain(stencil_met.iter().copied().filter(|y| !stencil_owed.contains(y))).collect();
+        // ALIAS-09-part: the layers the write meets in part only are owed its bytes too, served in three steps at a use of the depth image (`stencil_refill`).
+        let mut stencil_parts = if p.device_value.is_empty() { self.stencil_part_layers(b, p, spans, &stencil_owed) } else { Vec::new() };
+        stencil_parts.retain(|(y, _)| !htile_blocked.contains(y));
+        let part_layers: BTreeSet<u32> = stencil_parts.iter().map(|(y, _)| *y).collect();
+        let blocked: BTreeSet<u32> = htile_blocked.iter().copied().chain(stencil_met.iter().copied().filter(|y| !stencil_owed.contains(y) && !part_layers.contains(y))).collect();
         if p.depth_layout.is_none() && cells != all {
             return None;
         }
@@ -153,22 +162,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         cells.retain(|c| !blocked.contains(&c.1));
         let owes_depth = !cells.is_empty() && partner_takes_bytes(p, &cells, caps)
             && !matches!(transfer_between(&family_of(w), &family_of(p), caps), Transfer::Refuse(_));
-        if !owes_depth && stencil_owed.is_empty() {
+        if !owes_depth && stencil_owed.is_empty() && stencil_parts.is_empty() {
             return None;
         }
         // The stencil layers the write met and did not owe keep today's mark, counted (a part of a plain layer: `alias_stencil_part_layer`).
-        let kept = stencil_met.iter().any(|y| !stencil_owed.contains(y));
+        let kept = stencil_met.iter().any(|y| !stencil_owed.contains(y) && !part_layers.contains(y));
         self.refills.refill.alias3.stencil_plane_kept += u64::from(kept);
         self.refills.refill.alias3.stencil_part_layer += u64::from(kept && plain_stencil(p).is_some());
+        let tiled = p.depth_layout.and_then(|d| d.stencil).is_some_and(|s| !s.is_plain());
+        self.refills.refill.alias3.stencil_htile_state += u64::from(tiled && stencil_met.iter().any(|&y| !self.stencil_expanded(b, y..y + 1)));
         let mut rest: BTreeSet<(u32, u32)> = if owes_depth { all.difference(&cells).copied().collect() } else { all };
         // A cell whose only reach was the stencil layers now owed is owed through them: it is not marked.
-        rest.retain(|c| !(stencil_owed.contains(&c.1) && !blocked.contains(&c.1) && !(owes_depth && cells.contains(c))));
+        rest.retain(|c| !((stencil_owed.contains(&c.1) || part_layers.contains(&c.1)) && !blocked.contains(&c.1) && !(owes_depth && cells.contains(c))));
         if owes_depth {
             let on_plane = if p.device_value.is_empty() && cells.len() == plane_cells { on_plane } else { spans_of_cells(p, &cells, &on_plane) };
             self.alias_owe(canon, b, &on_plane, cells);
         }
         if !stencil_owed.is_empty() {
             self.stencil_owe_layers(canon, b, &stencil_owed);
+        }
+        if !stencil_parts.is_empty() {
+            self.stencil_owe_parts(canon, b, &stencil_parts);
         }
         Some(rest)
     }

@@ -49,6 +49,11 @@ pub(in crate::gpu::native_frame::images) struct Overlaps {
     /// The colour targets (by base) a draw being recorded writes one constant word into every dword of (`alias/psword.rs`, ALIAS-07c), armed by
     /// `arm_color_word` and gone when the draw's writes are reported.
     pub(in crate::gpu::native_frame::images) write_words: Vec<(u64, u32)>,
+    /// The coverproof name of why the draw being recorded has no cover proof (`ImageStore::color_cover_why`), taken by the `cover_unproven` count
+    /// and gone with `disarm_color_words`.
+    pub(in crate::gpu::native_frame::images) cover_why: Option<&'static str>,
+    /// The layers of a depth image (by base) whose stencil plane has HTILE and is known expanded (smem 3 read at a bind, no write since), `alias/stencil_meta.rs`.
+    pub(in crate::gpu::native_frame::images) stencil_expanded: HashMap<u64, BTreeSet<u32>>,
 }
 
 /// Guest byte spans `[start, end)`, sorted and disjoint.
@@ -331,6 +336,8 @@ mod htile;
 pub(in crate::gpu::native_frame::images) mod stencil;
 #[path = "alias/psword.rs"]
 mod psword;
+#[path = "alias/stencil_meta.rs"]
+mod stencil_meta;
 #[path = "alias/htile_part.rs"]
 mod htile_part;
 
@@ -699,6 +706,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn apply_marks(&mut self, base: u64, marks: Marks) {
         // Any mark of the partner: the HTILE words are no longer the only reason a layer is unproven (`alias/htile.rs`).
         self.aliases.htile_owed.remove(&base);
+        // The layers a mark names are no longer known expanded (ALIAS-09-tiled): another surface's write reached their bytes and kept today's mark.
+        match &marks {
+            Marks::Whole => self.stencil_meta_forget(Some(base)),
+            Marks::Cells(cells) => self.stencil_meta_forget_layers(base, cells.iter().map(|c| c.1)),
+        }
         match marks {
             Marks::Whole => self.unprove_shared(base),
             Marks::Cells(cells) => {

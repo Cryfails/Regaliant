@@ -1936,6 +1936,32 @@ pub trait ImageStore {
     }
     /// The draw's colour writes are reported: the armed words go. Nothing by default.
     fn disarm_color_words(&mut self) {}
+    /// The draw being recorded has no cover proof, by the name `coverproof` refused it (`cover_vs_load`, `cover_draw_kind`, ...): counted beside
+    /// `cover_unproven` when an armed pixel constant is refused for it (ALIAS-07c). Nothing by default.
+    fn color_cover_why(&mut self, why: &'static str) {
+        let _ = why;
+    }
+    /// Whether the image at `base`, written by a dispatch, has a depth partner with HTILE words (ALIAS-07c-image: only then is the dispatch's
+    /// constant store proved). False by default.
+    fn image_word_partner(&self, base: u64) -> bool {
+        let _ = base;
+        false
+    }
+    /// A dispatch proved to store `word` in every dword of the image at `base` (`fillproof_image.rs`): armed like a colour draw's constant word
+    /// for the writes reported next, gone with `disarm_color_words`. Nothing by default.
+    fn arm_image_word(&mut self, base: u64, word: u32) {
+        let _ = (base, word);
+    }
+    /// The dispatch's constant image store over HTILE words was not proven, by the name `fillproof_image` refused it: counted. Nothing by default.
+    fn image_fill_refused(&mut self, why: &'static str) {
+        let _ = why;
+    }
+    /// Whether a colour slot the draw writes has a depth partner with HTILE words (ALIAS-07c): only then is the draw asked for its cover proof
+    /// in the live path, the same proof the strict replay makes. False by default (an image store that keeps no partners).
+    fn color_word_partner(&self, regs: &Regs) -> bool {
+        let _ = regs;
+        false
+    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so

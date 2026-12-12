@@ -1930,6 +1930,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn memory_written(&mut self, r: GuestRange) {
+        self.stencil_meta_memory_written(r.base, r.base.saturating_add(r.len));
         // A recorded write after a skipped one makes the bytes its own.
         self.refills.voided.remove(r.base, r.base.saturating_add(r.len));
         self.void_memory(r, true);
@@ -1940,6 +1941,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn memory_write_unknown(&mut self) {
+        self.stencil_meta_forget(None);
         for e in self.active.surfaces.values_mut() {
             e.stencil_absorbed = false;
         }
@@ -1971,6 +1973,27 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn disarm_color_words(&mut self) {
         self.aliases.write_words.clear();
+        self.aliases.cover_why = None;
+    }
+
+    fn color_cover_why(&mut self, why: &'static str) {
+        self.aliases.cover_why = Some(why);
+    }
+
+    fn color_word_partner(&self, regs: &Regs) -> bool {
+        Self::color_word_partner(self, regs)
+    }
+
+    fn image_word_partner(&self, base: u64) -> bool {
+        !self.aliases.overlap.is_empty() && self.has_htile_partner(self.canon(base))
+    }
+
+    fn arm_image_word(&mut self, base: u64, word: u32) {
+        self.image_word_arm(base, word);
+    }
+
+    fn image_fill_refused(&mut self, why: &'static str) {
+        self.refills.refill.alias3.image_fill_why.note(why);
     }
 
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
@@ -2172,6 +2195,9 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn mark_depth_cover(&mut self, base: u64, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: Must) {
+        if aspects.contains(vk::ImageAspectFlags::STENCIL) {
+            self.stencil_meta_db_write(base, layers);
+        }
         self.alias_depth_dependencies(base, layers, aspects);
         if aspects.contains(vk::ImageAspectFlags::DEPTH) {
             self.mark_written_cover(base, 0, 0, layers, must);

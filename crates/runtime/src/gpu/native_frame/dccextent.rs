@@ -91,7 +91,8 @@ pub fn dcc_extent(width: u32, height: u32, slices: u32, bytes: u32, sw_mode: u32
     Ok(slice * u64::from(slices))
 }
 
-/// `ADDR_RSRC_TEX_2D` (addrtypes.h; CB_COLORn_ATTRIB3.RESOURCE_TYPE 1) and `ADDR_RSRC_TEX_3D` (2).
+/// `ADDR_RSRC_TEX_1D` (addrtypes.h; CB_COLORn_ATTRIB3.RESOURCE_TYPE 0), `ADDR_RSRC_TEX_2D` (1) and `ADDR_RSRC_TEX_3D` (2).
+const RSRC_1D: u32 = 0;
 const RSRC_2D: u32 = 1;
 const RSRC_3D: u32 = 2;
 /// `ADDR_SW_64KB_R_X_VAR`'s sibling: `ADDR_SW_VAR_R_X` (addrtypes.h).
@@ -104,11 +105,14 @@ pub enum DccField {
     VarRX,
     /// A swizzle mode that is not a render-target-optimized X mode: addrlib asserts `IsRtOptSwizzle` for DCC.
     OtherMode,
-    /// CB_COLORn_ATTRIB3.RESOURCE_TYPE 3D: a thick resource has its own block rule.
+    /// CB_COLORn_ATTRIB3.RESOURCE_TYPE 3D in a mode `Gfx10Rsrc3dSwModeMask` does not hold with a render-target-optimized X block (4KB_R_X): the
+    /// library has no 3D resource of that mode.
     Volume,
-    /// CB_COLORn_ATTRIB3.RESOURCE_TYPE other than 2D or 3D (a 1D target).
+    /// CB_COLORn_ATTRIB3.RESOURCE_TYPE 3, which is no `AddrResourceType` (`ADDR_RSRC_TEX_1D` 0, `_2D` 1, `_3D` 2).
     ResourceType,
-    /// CB_COLORn_ATTRIB3.META_LINEAR: a linear metadata layout.
+    /// CB_COLORn_ATTRIB3.META_LINEAR with DCC enabled: PAL (`gfx9ColorTargetView.cpp`, `META_LINEAR = IsSubResourceLinear`: "no meta-data, but should
+    /// be set for linear surfaces") gives a linear surface no metadata, and `HwlComputeDccInfo` refuses a linear swizzle mode
+    /// (`ADDR_INVALIDPARAMS`): a target that has both has no source for what its DCC words are.
     MetaLinear,
     /// An element size addrlib has no DCC for, or an empty extent.
     Shape,
@@ -123,21 +127,29 @@ impl DccField {
             Self::OtherMode => "sw_mode_not_rt_opt",
             Self::Volume => "resource_3d",
             Self::ResourceType => "resource_type",
-            Self::MetaLinear => "meta_linear",
+            Self::MetaLinear => "dcc_meta_linear_with_dcc",
             Self::Shape => "shape",
         }
     }
 }
 
-/// The DCC bytes of a colour target (`HwlComputeDccInfo`, one level) from the registers' fields: [`dcc_extent`] when the resource is 2D and
-/// the metadata is not linear, else the field that keeps it unproven.
+/// The DCC bytes of a colour target (`HwlComputeDccInfo`, one level) from the registers' fields: [`dcc_extent`] when the metadata is not linear
+/// and the resource is one `HwlComputeDccInfo` sizes, else the field that keeps it unproven.
+///
+/// - 1D (`ADDR_RSRC_TEX_1D`) and 2D: `Gfx10Rsrc1dSwModeMask` holds the Linear, R and Z modes (`gfx10addrlib.h`), and `HwlComputeDccInfo` has no code
+///   for the resource type but the thick compress block: a thin resource takes `Block256_2d`, so a 1D target is the 2D rule with one row.
+/// - 3D: a resource is thick only in a standard or display mode (`HwlIsThick`: "3D and standard or display"); the render-target-optimized X mode
+///   is thin, so a 3D target of `64KB_R_X` (in `Gfx10Rsrc3dSwModeMask`) has `metaBlk.d` 1 and `dccRamSize = dccRamSliceSize * depth`: the 2D rule
+///   with `slices` the depth (CB_COLORn_ATTRIB3.MIP0_DEPTH + 1). `4KB_R_X` is not in the 3D mask. (`color_target_spec` still refuses a 3D target, so
+///   this is the extent the library gives, not a target the engine binds.)
 #[allow(clippy::too_many_arguments)]
 pub fn target_dcc_extent(width: u32, height: u32, slices: u32, bytes: u32, sw_mode: u32, pipe_aligned: bool, resource_type: u32, meta_linear: bool) -> Result<u64, DccField> {
     if meta_linear {
         return Err(DccField::MetaLinear);
     }
     match resource_type {
-        RSRC_2D => {}
+        RSRC_1D | RSRC_2D => {}
+        RSRC_3D if sw_mode == SW_64KB_R_X => {}
         RSRC_3D => return Err(DccField::Volume),
         _ => return Err(DccField::ResourceType),
     }
@@ -225,11 +237,27 @@ mod tests {
         assert_eq!(target_dcc_extent(3840, 2160, 1, 8, 27, true, 1, false), Ok(0x48000), "the game's own fill");
     }
 
+    /// ALIAS-08c: a 1D target is the thin rule of one row; a 3D target of 64KB_R_X is thin (`HwlIsThick` is false for it), so its depth is the slice count.
+    #[test]
+    fn one_d_and_volume_targets_of_the_thin_mode_follow_the_library() {
+        for bytes in [1u32, 2, 4, 8, 16] {
+            for aligned in [false, true] {
+                // 1D: width x 1 (height 1 aligned up to the block's height).
+                let one_d = target_dcc_extent(4096, 1, 1, bytes, 27, aligned, 0, false);
+                assert_eq!(one_d, dcc_extent(4096, 1, 1, bytes, 27, aligned, 1, 1).map_err(|_| DccField::Shape), "1D {bytes} {aligned}");
+                assert!(one_d.is_ok() && one_d.unwrap() > 0);
+                // 3D 64KB_R_X: the array rule with the depth as the slices (metaBlk.d is 1 for a thin block).
+                let vol = target_dcc_extent(256, 256, 5, bytes, 27, aligned, 2, false);
+                assert_eq!(vol, target_dcc_extent(256, 256, 5, bytes, 27, aligned, 1, false), "3D {bytes} {aligned}");
+                assert_eq!(vol.unwrap(), 5 * target_dcc_extent(256, 256, 1, bytes, 27, aligned, 1, false).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn what_the_registers_leave_unproven_is_named_by_field() {
         assert_eq!(target_dcc_extent(256, 256, 1, 8, SW_VAR_R_X, true, 1, false), Err(DccField::VarRX));
-        assert_eq!(target_dcc_extent(256, 256, 1, 8, 27, true, 2, false), Err(DccField::Volume));
-        assert_eq!(target_dcc_extent(256, 256, 1, 8, 27, true, 0, false), Err(DccField::ResourceType));
+        assert_eq!(target_dcc_extent(256, 256, 1, 8, 23, true, 2, false), Err(DccField::Volume), "4KB_R_X is not in the 3D mode mask");
         assert_eq!(target_dcc_extent(256, 256, 1, 8, 27, true, 3, false), Err(DccField::ResourceType));
         assert_eq!(target_dcc_extent(256, 256, 1, 8, 27, true, 1, true), Err(DccField::MetaLinear));
         for mode in [0u32, 1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 24, 25, 26, 28, 29, 30] {

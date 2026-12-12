@@ -2907,6 +2907,26 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.disarm_color_words()
     }
 
+    fn color_cover_why(&mut self, why: &'static str) {
+        self.shared.lock_images().0.color_cover_why(why)
+    }
+
+    fn image_word_partner(&self, base: u64) -> bool {
+        self.shared.lock_images().0.image_word_partner(base)
+    }
+
+    fn arm_image_word(&mut self, base: u64, word: u32) {
+        self.shared.lock_images().0.arm_image_word(base, word)
+    }
+
+    fn image_fill_refused(&mut self, why: &'static str) {
+        self.shared.lock_images().0.image_fill_refused(why)
+    }
+
+    fn color_word_partner(&self, regs: &Regs) -> bool {
+        self.shared.lock_images().0.color_word_partner(regs)
+    }
+
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);

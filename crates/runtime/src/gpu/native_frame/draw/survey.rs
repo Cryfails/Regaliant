@@ -2599,7 +2599,7 @@ pub(super) fn observe_draw_state(
     }
     let rule = state_rule("draw.state.assembly");
     let assembly = state_predicate::assembly::<true>(
-        mode, ctx(regs, 0x28200), ctx(regs, 0x2881c), ctx(regs, 0x28b94), ctx(regs, 0x2820c), lines.unwrap_or(false),
+        mode, ctx(regs, 0x28200), ctx(regs, 0x2881c), ctx(regs, 0x28b94), super::super::pastate::unmodeled_rule(ctx(regs, 0x2820c)), lines.unwrap_or(false),
     );
     if let Some(visit) = &mut shadow {
         if assembly.value.is_err() || lines.is_some() {
@@ -2609,10 +2609,16 @@ pub(super) fn observe_draw_state(
         }
     }
     // The refusal report also retains independent reasons beyond the first.
-    let _ = ds::assembly_checks(mode, ctx(regs, 0x28200), ctx(regs, 0x2881c), ctx(regs, 0x28b94), ctx(regs, 0x2820c), lines.unwrap_or(false), |name| {
+    let _ = ds::assembly_checks(mode, ctx(regs, 0x28200), ctx(regs, 0x2881c), ctx(regs, 0x28b94), super::super::pastate::unmodeled_rule(ctx(regs, 0x2820c)), lines.unwrap_or(false), |name| {
         evidence.failure(name);
         Ok(())
     });
+    // The clip rectangles, the line stipple and the conservative mode (`pastate::decide`): each reason it names, where the topology and polygon mode are proved.
+    if let Some((ty, polygon)) = topology.zip(polygon) {
+        if let Err(name) = super::super::pastate::decide(regs, ty, polygon, t.depth.is_some()) {
+            evidence.failure(name);
+        }
+    }
     if let Some(lines) = lines {
         record!("draw.state.line_mode", 0, state_predicate::line_mode::<true>(ctx(regs, 0x28bdc), lines));
         record!("draw.state.line_width", 0, state_predicate::line_width::<true>(ctx(regs, 0x28a08), lines));
@@ -2640,7 +2646,7 @@ pub(super) fn observe_draw_state(
     record!("draw.state.depth_bias", 0, state_predicate::depth_bias::<true>(regs, mode, false, t.depth.map(|d| d.format)));
     let stencil_dctl = (dctl & !8) | (u32::from(targets::tests_can_reject(dctl, t).bounds) << 3);
     record!("draw.state.stencil", 0, state_predicate::stencil::<true>(stencil_dctl, targets::stencil_control(regs), facts.refm, facts.refm_bf, facts.s_test, facts.z_test));
-    record!("draw.state.sample_mask", 0, state_predicate::sample_mask::<true>(ctx(regs, 0x28c38), ctx(regs, 0x28c3c)));
+    record!("draw.state.sample_mask", 0, state_predicate::sample_mask::<true>(ctx(regs, 0x28c38), ctx(regs, 0x28c3c), t.raster.samples));
     record!("draw.state.alpha_to_coverage", 0, state_predicate::alpha_to_coverage::<true>(ctx(regs, 0x28b70)));
 
     let clip = ctx(regs, 0x28810);
@@ -2651,7 +2657,9 @@ pub(super) fn observe_draw_state(
     let clamp = match viewport {
         Ok(v) => {
             let depth = [v[4], v[5]];
-            record!("draw.state.clip_volume", 0, state_predicate::clip_volume::<true>(clip, ctx(regs, 0x2800c), low, high, depth));
+            record!("draw.state.clip_volume", 0, state_predicate::clip_volume::<true>(
+                // (An unproved polygon mode claims no boundary edge flag failure: `pastate::clip_word`.)
+                super::super::pastate::clip_word(clip, polygon.is_none_or(|p| p == vk::PolygonMode::FILL)), ctx(regs, 0x2800c), low, high, depth));
             let clamp = ds::clamp_range(clip, low, high, depth);
             let fits = production(shadow.as_deref_mut(), state_rule("draw.state.clamp_range"), 0, None,
                 clamp_range_fits_check::<true>(range_free, clamp));

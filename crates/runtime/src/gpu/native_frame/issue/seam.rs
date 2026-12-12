@@ -2409,6 +2409,20 @@ pub enum GfxStage {
     Pixel,
 }
 
+/// What a second form (`forms`) made of a program's stages that the stored program has not: the generated minimal pixel stage of a draw whose
+/// game binds no pixel program (or never invokes it) and that needs a pixel-stage output (`rdna::translate::psout`), and the vertex object made
+/// again with `nextStage` FRAGMENT where the stored vertex object was made for a program with no fragment stage. The form owns the objects it made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Generated {
+    /// Every stage is the stored program's.
+    #[default]
+    No,
+    /// The fragment object is the form's own.
+    Pixel,
+    /// The fragment and the vertex object are the form's own.
+    PixelAndVertex,
+}
+
 /// What the store holds for a pair: shader objects plus what the draw must bind.
 #[derive(Clone, Debug)]
 pub struct GraphicsProgram {
@@ -2461,6 +2475,8 @@ pub struct GraphicsProgram {
     /// Set on a second form (`forms::FormService`): the form's colour outputs, which the draw maps its attachments by instead of
     /// the stage's stored form's (`StageIo::mrt_*`).
     pub form: Option<super::super::forms::MrtMap>,
+    /// Set on a second form that holds a generated pixel stage (`forms::build_generated`): the draw binds `pixel` though its stage pair has no pixel stage.
+    pub generated: Generated,
 }
 
 impl GraphicsProgram {
@@ -2485,6 +2501,7 @@ impl GraphicsProgram {
         p.denorm32_left[1] = false;
         p.mrt = [None; 8];
         p.form = None;
+        p.generated = Generated::No;
         p
     }
 }

@@ -1533,3 +1533,7 @@ mod tests {
 #[cfg(test)]
 #[path = "wholeset_push_tests.rs"]
 mod wholeset_push_tests;
+
+#[cfg(test)]
+#[path = "wholeset_pa_census.rs"]
+mod pa_census;

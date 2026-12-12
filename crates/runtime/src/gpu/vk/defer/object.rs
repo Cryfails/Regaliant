@@ -29,6 +29,17 @@ pub(in crate::gpu) enum ShaderState {
     SampleLocationsEnable(vk::Bool32),
     SampleLocations { samples: vk::SampleCountFlags, grid2: bool, packed: [u8; 32] },
     AlphaToOne(vk::Bool32),
+    /// The line stipple enable (VK_EXT_line_rasterization with the extended dynamic state 3 command) and the stipple (`vkCmdSetLineStippleEXT`).
+    LineStippleEnable(vk::Bool32),
+    LineStipple { factor: u32, pattern: u16 },
+    /// VK_EXT_discard_rectangles (version 2): the enable, the mode, and the first `count` of `total` rectangles (the others of the device's list are
+    /// set empty).
+    DiscardEnable(vk::Bool32),
+    DiscardMode(vk::DiscardRectangleModeEXT),
+    DiscardRectangles { count: u8, total: u8, rects: [vk::Rect2D; 4] },
+    /// VK_EXT_conservative_rasterization with the extended dynamic state 3 commands: the mode, and the extra primitive overestimation size (f32 bits).
+    ConservativeMode(vk::ConservativeRasterizationModeEXT),
+    ExtraOverestimation(u32),
     LogicOpEnable(vk::Bool32),
     LogicOp(vk::LogicOp),
     BlendEnable(u32, vk::Bool32),
@@ -92,6 +103,32 @@ impl ShaderState {
                     }
                 }
                 Self::AlphaToOne(enable) => (f.cmd_set_alpha_to_one_enable_ext)(cb, enable),
+                Self::LineStippleEnable(enable) => (f.cmd_set_line_stipple_enable_ext)(cb, enable),
+                Self::LineStipple { factor, pattern } => {
+                    if let Some(set) = crate::gpu::native_pass::direct::device::set_line_stipple() {
+                        set(cb, factor, pattern);
+                    }
+                }
+                Self::DiscardEnable(enable) => {
+                    if let Some((_, set, _)) = crate::gpu::native_pass::direct::device::set_discard_rectangles() {
+                        set(cb, enable);
+                    }
+                }
+                Self::DiscardMode(mode) => {
+                    if let Some((_, _, set)) = crate::gpu::native_pass::direct::device::set_discard_rectangles() {
+                        set(cb, mode);
+                    }
+                }
+                Self::DiscardRectangles { count, total, rects } => {
+                    if let Some((set, _, _)) = crate::gpu::native_pass::direct::device::set_discard_rectangles() {
+                        // (Rectangles past `count` are empty: they contain no fragment, so they change neither mode's result.)
+                        let mut all = [vk::Rect2D::default(); 16];
+                        all[..usize::from(count).min(4)].copy_from_slice(&rects[..usize::from(count).min(4)]);
+                        set(cb, 0, u32::from(total.min(16)), all.as_ptr());
+                    }
+                }
+                Self::ConservativeMode(mode) => (f.cmd_set_conservative_rasterization_mode_ext)(cb, mode),
+                Self::ExtraOverestimation(size) => (f.cmd_set_extra_primitive_overestimation_size_ext)(cb, f32::from_bits(size)),
                 Self::LogicOpEnable(enable) => (f.cmd_set_logic_op_enable_ext)(cb, enable),
                 Self::LogicOp(op) => (f.cmd_set_logic_op_ext)(cb, op),
                 Self::BlendEnable(slot, enable) => (f.cmd_set_color_blend_enable_ext)(cb, slot, 1, &enable),

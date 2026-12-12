@@ -113,6 +113,41 @@ impl BiasUnit {
     }
 }
 
+/// The discard rectangles of a draw (VK_EXT_discard_rectangles): the Vulkan form of the console's clip rectangle test
+/// (`native_frame::pastate::cliprect`). `rects[..count]` are the rectangles, every other one of the device's `maxDiscardRectangles` is set empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscardRects {
+    /// `VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT` (a fragment inside a rectangle is discarded), else inclusive (one outside every rectangle is).
+    pub exclusive: bool,
+    pub count: u8,
+    pub rects: [vk::Rect2D; 4],
+}
+
+/// A stippled line (VK_EXT_line_rasterization: `vkCmdSetLineStippleEXT`): the repeat factor (1..256) and the 16-bit pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineStipple {
+    pub factor: u32,
+    pub pattern: u16,
+}
+
+/// The conservative rasterization mode of a draw (VK_EXT_conservative_rasterization).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Conservative {
+    #[default]
+    Off,
+    Over,
+    Under,
+}
+
+/// The state the part covpa adds (`native_frame::pastate`): the clip rectangles, the line stipple and the conservative rasterization mode, each `None` or
+/// `Off` for every draw of the saved frames. A device without the extension refuses a draw that asks for one (`State::validate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PaEmit {
+    pub discard: Option<DiscardRects>,
+    pub stipple: Option<LineStipple>,
+    pub conservative: Conservative,
+}
+
 /// Full graphics state for the enabled device features. Empty vertex input
 /// describes shader pulling. Colors include interior holes in the rendering
 /// instance, and float fields use f32::to_bits.
@@ -164,6 +199,8 @@ pub(crate) struct State {
     pub line_mode: vk::LineRasterizationModeEXT,
     /// The depth clamp range when it is not the viewport's (PA_SC_VPORT_ZMIN_0 and ZMAX_0 as f32 bits).
     pub clamp_range: Option<[u32; 2]>,
+    /// The clip rectangles, the line stipple and the conservative rasterization mode of the draw.
+    pub pa: PaEmit,
     pub stencil_test: bool,
     /// Front, then back.
     pub stencil: [StencilFace; 2],
@@ -244,7 +281,7 @@ impl State {
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: state.depth_test, depth_write: state.depth_write, depth_compare: state.depth_compare,
             depth_bounds_test: fixed.depth_bounds_test, depth_bounds: state.depth_bounds,
-            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
+            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(),
             stencil_test: state.stencil_test, stencil: state.stencil,
             samples: state.samples, sample_locations: Locations::Standard, depth_attached: false, sample_mask: fixed.sample_mask,
             alpha_to_coverage: fixed.alpha_to_coverage, alpha_to_one: fixed.alpha_to_one,
@@ -269,7 +306,7 @@ impl State {
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: ds.z_test, depth_write: ds.z_write, depth_compare: raster.zop,
             depth_bounds_test: seven.depth_bounds_test, depth_bounds: seven.depth_bounds,
-            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None,
+            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(),
             stencil_test: ds.s_test,
             stencil: raster.stencil.map(|face| StencilFace {
                 ops: face.ops, compare_mask: face.compare_mask, write_mask: face.write_mask, reference: face.reference,
@@ -394,7 +431,8 @@ impl State {
         // A count the device offers for no attachment of the draw (`framebufferColorSampleCounts`, `framebufferDepthSampleCounts`,
         // `framebufferNoAttachmentsSampleCounts`, each for the attachments the draw has: a stricter test than the union of the colour and depth lists) is
         // refused `sample_count_not_offered` from the capability table, which also checks the sample locations; one sample is always offered.
-        if valid_samples && self.samples != vk::SampleCountFlags::TYPE_1 {
+        // (One sample at the game's own location, `msaa::one_sample`, is VK_EXT_sample_locations state too.)
+        if valid_samples && (self.samples != vk::SampleCountFlags::TYPE_1 || matches!(self.sample_locations, msaa::Locations::Custom { .. })) {
             if let Err(name) = self.validate_samples(caps) { refuse(name)?; }
         }
         // Without independentBlend every attachment's blend state is the same (Vulkan valid usage of the colour blend state); the
@@ -425,6 +463,22 @@ impl State {
             || (self.line_mode == vk::LineRasterizationModeEXT::RECTANGULAR && !caps.line_rectangular)
         {
             refuse("line_rasterization_mode_unavailable")?;
+        }
+        // The covpa state (`pastate`): each is a named stop on a device that does not offer it, from the device's report.
+        if let Some(d) = self.pa.discard && u32::from(d.count) > caps.max_discard_rectangles {
+            refuse("cliprect_device:discard_rectangles")?;
+        }
+        if self.pa.stipple.is_some() && !caps.stipple_offered(self.line_mode) {
+            refuse(match self.line_mode {
+                vk::LineRasterizationModeEXT::BRESENHAM => "line_stipple_device:bresenham",
+                vk::LineRasterizationModeEXT::RECTANGULAR => "line_stipple_device:rectangular",
+                _ => "line_stipple_device:default",
+            })?;
+        }
+        match self.pa.conservative {
+            Conservative::Over if !caps.conservative_over => refuse("conservative_device:overestimate")?,
+            Conservative::Under if !caps.conservative_under => refuse("conservative_device:underestimate")?,
+            _ => {}
         }
         if shader.vertex == vk::ShaderEXT::null() || (!caps.geometry_shader && shader.geometry != vk::ShaderEXT::null()) {
             refuse("shader_stage_unavailable")?;
@@ -546,6 +600,32 @@ impl State {
         if caps.depth_clamp_control {
             change!(clamp_range => C::Extension(S::DepthClampRange(self.clamp_range)));
         }
+        // Stippled lines: the enable is set where the draw's differs from the last (the first draw of a command buffer sets it); the pattern only while on.
+        if caps.line_stipple_rectangular || caps.line_stipple_bresenham {
+            change!(old.is_some_and(|p| p.pa.stipple.is_some() == self.pa.stipple.is_some()), C::Extension(S::LineStippleEnable(self.pa.stipple.is_some().into())));
+            if let Some(stipple) = self.pa.stipple {
+                change!(old.is_some_and(|p| p.pa.stipple == self.pa.stipple), C::Extension(S::LineStipple { factor: stipple.factor, pattern: stipple.pattern }));
+            }
+        }
+        // Discard rectangles: the enable the same way; the mode and the rectangles (the device's whole list, the rest empty) only while on.
+        if caps.max_discard_rectangles > 0 {
+            change!(old.is_some_and(|p| p.pa.discard.is_some() == self.pa.discard.is_some()), C::Extension(S::DiscardEnable(self.pa.discard.is_some().into())));
+            if let Some(d) = self.pa.discard {
+                change!(old.is_some_and(|p| p.pa.discard.is_some_and(|q| q.exclusive == d.exclusive)),
+                    C::Extension(S::DiscardMode(if d.exclusive { vk::DiscardRectangleModeEXT::EXCLUSIVE } else { vk::DiscardRectangleModeEXT::INCLUSIVE })));
+                change!(old.is_some_and(|p| p.pa.discard.is_some_and(|q| q.count == d.count && q.rects == d.rects)),
+                    C::Extension(S::DiscardRectangles { count: d.count, total: caps.max_discard_rectangles.min(16) as u8, rects: d.rects }));
+            }
+        }
+        // Conservative rasterization: the mode, and the extra overestimation size (0, the console's overestimate is the exact one) once per command buffer.
+        if caps.conservative_over {
+            change!(old.is_some_and(|p| p.pa.conservative == self.pa.conservative), C::Extension(S::ConservativeMode(match self.pa.conservative {
+                Conservative::Off => vk::ConservativeRasterizationModeEXT::DISABLED,
+                Conservative::Over => vk::ConservativeRasterizationModeEXT::OVERESTIMATE,
+                Conservative::Under => vk::ConservativeRasterizationModeEXT::UNDERESTIMATE,
+            })));
+            change!(old.is_some(), C::Extension(S::ExtraOverestimation(0)));
+        }
         change!(stencil_test => C::StencilTest(self.stencil_test));
         for (i, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().enumerate() {
             let s = self.stencil[i];
@@ -656,7 +736,7 @@ mod line_mode_tests {
             topology: vk::PrimitiveTopology::LINE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::COUNTER_CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
-            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None,
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None, pa: PaEmit::default(),
             stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2], alpha_to_coverage: false,
             alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
@@ -742,7 +822,7 @@ mod ms_tests {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
-            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, stencil_test: false, stencil: [face(), face()],
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), stencil_test: false, stencil: [face(), face()],
             samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2],
             alpha_to_coverage: false, alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 1, blend_constants: None, logic_enable: false, logic_op: None,
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
@@ -918,6 +998,33 @@ mod ms_tests {
         // A device that lists no 16-sample locations refuses the state by name, as for any count.
         let eight = report(ALL, ALL, ALL, false, Some((vk::SampleCountFlags::from_raw(0b1111), 1)));
         assert_eq!(one.validate(eight, shaders()), Err("standard_sample_locations_not_offered"));
+    }
+
+    /// covpa2r: one sample at the game's own location (`msaa::one_sample`) is VK_EXT_sample_locations state with the count 1: the device must list TYPE_1
+    /// in its sample location report and a grid that fits; a standard one-sample state is unchanged on any device.
+    #[test]
+    fn covpa2r_one_sample_location_needs_the_device_to_list_one_sample() {
+        let mut s = base();
+        s.sample_locations = custom(false);
+        let two_up = vk::SampleCountFlags::from_raw(0b1_1110);
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, None), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((two_up, 1))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 0))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 1))), shaders()), Ok(()));
+        let (v, _) = commands(&s, None, report(ALL, ALL, ALL, true, Some((ALL, 1))));
+        assert_eq!(locs_commands(&v), (1, 1));
+        let set = v.iter().find_map(|c| match c { Command::Extension(ShaderState::SampleLocations { samples, grid2, packed }) => Some((*samples, *grid2, *packed)), _ => None }).unwrap();
+        assert_eq!((set.0, set.1, set.2[0]), (vk::SampleCountFlags::TYPE_1, false, 0x13));
+        s.sample_locations = custom(true);
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 1))), shaders()), Err("sample_locations_not_offered"));
+        assert_eq!(s.validate(report(ALL, ALL, ALL, true, Some((ALL, 2))), shaders()), Ok(()));
+        // Must change nothing: the standard one-sample state is valid and records no location command on a device with and without the extension.
+        s.sample_locations = Locations::Standard;
+        for caps in [report(ALL, ALL, ALL, true, None), report(ALL, ALL, ALL, false, Some((ALL, 1)))] {
+            assert_eq!(s.validate(caps, shaders()), Ok(()));
+            let (v, _) = commands(&s, None, caps);
+            assert_eq!(locs_commands(&v).1, 0);
+        }
     }
 
     #[test]
@@ -1116,5 +1223,138 @@ mod tests {
         d16.bias_unit = BiasUnit::Constant { exp: -24, bits: 16 };
         assert_eq!(d16.validate(caps(), shaders()), Ok(()));
         assert_eq!(commands(&d16, None, caps()), ["bias [1.0, 0.0, 0.0]"]);
+    }
+}
+
+#[cfg(test)]
+mod pa_tests {
+    use super::*;
+    use vk::LineRasterizationModeEXT as M;
+
+    fn plain() -> State {
+        State {
+            viewport: Viewport::from(vk::Viewport { x: 0.0, y: 0.0, width: 64.0, height: 64.0, min_depth: 0.0, max_depth: 1.0 }),
+            scissor: vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 64, height: 64 } },
+            topology: vk::PrimitiveTopology::LINE_LIST,
+            line_width: 1f32.to_bits(),
+            point_size: POINT_SIZE_ONE,
+            point_limits: (0, u16::MAX),
+            samples: vk::SampleCountFlags::TYPE_1,
+            ..State::default()
+        }
+    }
+
+    fn shaders() -> GraphicsShaders {
+        GraphicsShaders { vertex: <vk::ShaderEXT as ash::vk::Handle>::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() }
+    }
+
+    /// A made-up device report: only the fields of the covpa states differ from `OFF`.
+    fn caps(rect: bool, bres: bool, discard: u32, over: bool, under: bool) -> Capabilities {
+        Capabilities {
+            depth_clip: true, max_indirect_count: 1, line_bresenham: bres, line_rectangular: rect,
+            line_stipple_rectangular: rect, line_stipple_bresenham: bres, max_discard_rectangles: discard,
+            conservative_over: over, conservative_under: under,
+            ..Capabilities::OFF
+        }
+    }
+
+    fn stipple() -> LineStipple {
+        LineStipple { factor: 3, pattern: 0xAAAA }
+    }
+
+    fn discard(count: u8, exclusive: bool) -> DiscardRects {
+        let mut rects = [vk::Rect2D::default(); 4];
+        for (i, r) in rects.iter_mut().enumerate().take(count as usize) {
+            *r = vk::Rect2D { offset: vk::Offset2D { x: i as i32, y: 0 }, extent: vk::Extent2D { width: 4, height: 4 } };
+        }
+        DiscardRects { exclusive, count, rects }
+    }
+
+    fn found(new: &State, old: Option<&State>, caps: Capabilities) -> Vec<ShaderState> {
+        let mut out = Vec::new();
+        new.visit(old, caps, |c| {
+            if let Command::Extension(e) = c {
+                out.push(e);
+            }
+        });
+        out
+    }
+
+    /// Row 77: a stippled line asks of the device the stippled feature of its line mode (DEFAULT both, as `strictLines` decides which applies), by name.
+    #[test]
+    fn a_stippled_line_needs_the_devices_stippled_mode() {
+        // (line modes offered: bresenham, rectangular; stippled modes offered: bresenham, rectangular)
+        let c = |lb: bool, lr: bool, sb: bool, sr: bool| Capabilities {
+            depth_clip: true, max_indirect_count: 1, line_bresenham: lb, line_rectangular: lr, line_stipple_bresenham: sb, line_stipple_rectangular: sr,
+            ..Capabilities::OFF
+        };
+        let with = |mode: M, c: Capabilities| State { line_mode: mode, pa: PaEmit { stipple: Some(stipple()), ..PaEmit::default() }, ..plain() }.validate(c, shaders());
+        assert_eq!(with(M::DEFAULT, c(true, true, true, true)), Ok(()));
+        assert_eq!(with(M::DEFAULT, c(true, true, false, true)), Err("line_stipple_device:default"));
+        assert_eq!(with(M::DEFAULT, c(true, true, true, false)), Err("line_stipple_device:default"));
+        assert_eq!(with(M::DEFAULT, c(false, false, false, false)), Err("line_stipple_device:default"));
+        assert_eq!(with(M::BRESENHAM, c(true, false, true, false)), Ok(()));
+        assert_eq!(with(M::BRESENHAM, c(true, false, false, true)), Err("line_stipple_device:bresenham"));
+        assert_eq!(with(M::RECTANGULAR, c(false, true, false, true)), Ok(()));
+        assert_eq!(with(M::RECTANGULAR, c(false, true, true, false)), Err("line_stipple_device:rectangular"));
+        // Must change nothing: no stipple validates on every device as before.
+        assert_eq!(plain().validate(c(false, false, false, false), shaders()), Ok(()));
+        assert_eq!(plain().validate(c(true, true, true, true), shaders()), Ok(()));
+    }
+
+    /// Rows 2 and 102..108: discard rectangles and the conservative modes are named stops on a device that does not report them.
+    #[test]
+    fn discard_rectangles_and_conservative_modes_need_the_device() {
+        let rects = |n: u8, c: Capabilities| State { pa: PaEmit { discard: Some(discard(n, false)), ..PaEmit::default() }, ..plain() }.validate(c, shaders());
+        assert_eq!(rects(2, caps(false, false, 4, false, false)), Ok(()));
+        assert_eq!(rects(4, caps(false, false, 4, false, false)), Ok(()));
+        assert_eq!(rects(2, caps(false, false, 1, false, false)), Err("cliprect_device:discard_rectangles"));
+        assert_eq!(rects(1, caps(false, false, 0, false, false)), Err("cliprect_device:discard_rectangles"));
+        let mode = |m: Conservative, c: Capabilities| State { pa: PaEmit { conservative: m, ..PaEmit::default() }, ..plain() }.validate(c, shaders());
+        assert_eq!(mode(Conservative::Over, caps(false, false, 0, true, false)), Ok(()));
+        assert_eq!(mode(Conservative::Over, caps(false, false, 0, false, false)), Err("conservative_device:overestimate"));
+        assert_eq!(mode(Conservative::Under, caps(false, false, 0, true, false)), Err("conservative_device:underestimate"));
+        assert_eq!(mode(Conservative::Under, caps(false, false, 0, true, true)), Ok(()));
+        assert_eq!(mode(Conservative::Off, caps(false, false, 0, false, false)), Ok(()));
+    }
+
+    /// The commands: the enables at the first draw and when they change; the pattern, the rectangles and the mode only when on and changed; none on a
+    /// device without the extension; a state that uses none records exactly what it did before (plus the enables of an extension the device has).
+    #[test]
+    fn the_covpa_states_are_dynamic_commands_when_they_change() {
+        use ShaderState as S;
+        let full = caps(true, true, 4, true, true);
+        let off = plain();
+        let on = State { pa: PaEmit { stipple: Some(stipple()), discard: Some(discard(2, true)), conservative: Conservative::Over }, ..plain() };
+        let has = |v: &[ShaderState], f: fn(&ShaderState) -> bool| v.iter().any(f);
+        let first = found(&off, None, full);
+        assert!(has(&first, |c| matches!(c, S::LineStippleEnable(0))));
+        assert!(has(&first, |c| matches!(c, S::DiscardEnable(0))));
+        assert!(has(&first, |c| matches!(c, S::ConservativeMode(vk::ConservativeRasterizationModeEXT::DISABLED))));
+        assert!(has(&first, |c| matches!(c, S::ExtraOverestimation(0))));
+        assert!(!has(&first, |c| matches!(c, S::LineStipple { .. } | S::DiscardMode(_) | S::DiscardRectangles { .. })));
+        let turned_on = found(&on, Some(&off), full);
+        assert!(has(&turned_on, |c| matches!(c, S::LineStippleEnable(1))));
+        assert!(has(&turned_on, |c| matches!(c, S::LineStipple { factor: 3, pattern: 0xAAAA })));
+        assert!(has(&turned_on, |c| matches!(c, S::DiscardEnable(1))));
+        assert!(has(&turned_on, |c| matches!(c, S::DiscardMode(vk::DiscardRectangleModeEXT::EXCLUSIVE))));
+        assert!(has(&turned_on, |c| matches!(c, S::DiscardRectangles { count: 2, total: 4, .. })));
+        assert!(has(&turned_on, |c| matches!(c, S::ConservativeMode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE))));
+        // The same state twice records nothing; going back off records the enables only.
+        assert!(found(&on, Some(&on), full).is_empty());
+        let back = found(&off, Some(&on), full);
+        assert_eq!(back.len(), 3);
+        assert!(has(&back, |c| matches!(c, S::LineStippleEnable(0))));
+        assert!(has(&back, |c| matches!(c, S::DiscardEnable(0))));
+        assert!(has(&back, |c| matches!(c, S::ConservativeMode(vk::ConservativeRasterizationModeEXT::DISABLED))));
+        // A device with none of the three extensions records none of these, whatever the state asks for.
+        let bare = caps(false, false, 0, false, false);
+        let (with_state, without) = (found(&on, None, bare), found(&off, None, bare));
+        assert_eq!(with_state.len(), without.len());
+        assert!(!has(&with_state, |c| matches!(c, S::LineStippleEnable(_) | S::LineStipple { .. } | S::DiscardEnable(_) | S::DiscardMode(_) | S::DiscardRectangles { .. } | S::ConservativeMode(_) | S::ExtraOverestimation(_))));
+        // Must change nothing: with the device's extensions on, a plain draw adds only the enables, and the rest of the commands are the same.
+        let none = |c: Capabilities| off.visit(None, c, |_| {}).recorded;
+        // (the enables of the stipple, the discard rectangles and the conservative mode, the extra overestimation size, and the line mode both line modes give)
+        assert_eq!(none(full), none(caps(false, false, 0, false, false)) + 5);
     }
 }

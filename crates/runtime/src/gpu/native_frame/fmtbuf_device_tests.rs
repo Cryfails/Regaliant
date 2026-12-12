@@ -214,6 +214,7 @@ fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
         pops_interlock: false,
         ps_words: rdna::translate::PsWords::default(),
         vs_out: None,
+        ps_out: rdna::translate::psout::PsOut::default(),
     }
 }
 

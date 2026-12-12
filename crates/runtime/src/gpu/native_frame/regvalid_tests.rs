@@ -499,6 +499,8 @@ fn cp3resid_issue_input_tables_match_their_register_proof_conditions() {
             drawstate::Need::Always => Gate::Always,
             drawstate::Need::Lines => Gate::Lines,
             drawstate::Need::Points => Gate::Points,
+            // (Read only with a linear input of the pixel stage; PA_CL_CLIP_CNTL is proven for every draw, SPI_PS_INPUT_ENA with the pixel stage.)
+            drawstate::Need::LinearInputs => Gate::Always,
         };
         for i in 0..f.count {
             has(DRAW_CTX, f.addr + i * f.stride, gate);

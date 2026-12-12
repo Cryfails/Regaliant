@@ -1987,6 +1987,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         pops_interlock: false,
         ps_words: rdna::translate::PsWords::default(),
         vs_out: None,
+        ps_out: rdna::translate::psout::PsOut::default(),
     }
 }
 
@@ -2119,6 +2120,14 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
     }
     if translate::mrt_location_count(&spec.mrt, exported) > output_location_limit() {
         return Err(refusal::MRT_UNTYPED_OVER_LOCATIONS);
+    }
+    // The output forms of the key (`rdna::translate::psout`). A depth offset writes `FragDepth`, which Vulkan applies after the early tests: the form
+    // declares none (`draw::second_form` refuses a program the game orders early).
+    spec.ps_out = key.out;
+    if key.out.bias.is_some() {
+        spec.tests_declare = translate::TestsDeclare::Nothing;
+        spec.early_tests = false;
+        spec.early_ok = false;
     }
     Ok(spec)
 }

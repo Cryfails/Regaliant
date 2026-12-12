@@ -84,6 +84,7 @@ pub use mem::{export_writes_nothing, exports_no_write, mrtz_alpha, EXPORT_ENABLE
 pub use mem::set_swz_marks_unrolled;
 pub mod native;
 pub mod posexport;
+pub mod psout;
 pub mod semantic;
 mod waveor;
 mod wlane;
@@ -1069,6 +1070,9 @@ pub struct Spec {
     /// no layout is known and such an export is the named refusal `export_pos_channels_undefined`. A program that exports nothing after POS0
     /// has None (`posexport::spec_word`), so its translation is the same for every word. Part of the spec's words and hash only when set.
     pub vs_out: Option<u32>,
+    /// The pixel stage's output forms (`psout`): per-pixel AA masks and the depth offset of line and point primitives. The default builds nothing;
+    /// part of the spec's words and hash only when not the default.
+    pub ps_out: psout::PsOut,
 }
 
 /// The execution mode a pixel stage declares for its depth and stencil tests beyond `Spec::early_tests` (`Spec::tests_declare`).
@@ -1318,6 +1322,10 @@ impl std::hash::Hash for Spec {
         if let Some(w) = self.vs_out {
             0x5653_4F54u32.hash(state);
             w.hash(state);
+        }
+        if !self.ps_out.is_default() {
+            0x5053_4F55u32.hash(state);
+            self.ps_out.hash(state);
         }
         if self.sample_mode != SampleMode::Single {
             0x5341_4D50u32.hash(state);
@@ -2556,6 +2564,8 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     /// The program has a stencil export that `Spec::stencil_dropped` left out of the module (the early-fragment-test decision takes it as present).
     pub stencil_dropped: bool,
     pub out_smask: Option<Word>,
+    /// The AA mask of the fragment's quad position (`Spec::ps_out`, `psout::aa_value`), made in the entry block.
+    pub aa_val: Option<Word>,
     /// Fragment inputs by location (vertex parameter): one variable per
     /// location, shared by the attributes that read it.
     pub in_attrs: HashMap<u32, Word>,
@@ -5178,6 +5188,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         out_stencil: None,
         stencil_dropped: false,
         out_smask: None,
+        aa_val: None,
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
         per_vertex_in: HashMap::default(),
@@ -7773,6 +7784,7 @@ impl Spec {
             pops_interlock,
             ps_words,
             vs_out,
+            ps_out,
         } = self;
         let flags = [
             *wave64,
@@ -7914,6 +7926,7 @@ impl Spec {
         if let Some(v) = vs_out {
             w.push(format!("v{v:x}"));
         }
+        w.extend(ps_out.words());
         w.join(" ")
     }
 
@@ -8139,6 +8152,11 @@ impl Spec {
             vs_out = Some(u32::from_str_radix(w, 16).ok()?);
             rest = t.next();
         }
+        let mut ps_out = psout::PsOut::default();
+        while let Some(w) = rest {
+            ps_out.read(w)?.ok()?;
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -8210,6 +8228,7 @@ impl Spec {
             pops_interlock: f(38),
             ps_words,
             vs_out,
+            ps_out,
         })
     }
 }
@@ -8221,6 +8240,8 @@ mod partial_tail_tests;
 
 #[cfg(test)]
 mod spec_bits_tests;
+#[cfg(test)]
+mod psout_tests;
 
 #[cfg(test)]
 mod spish_tests;
@@ -8866,6 +8887,7 @@ mod tests {
             pops_interlock: false,
             ps_words: PsWords::default(),
             vs_out: None,
+            ps_out: psout::PsOut::default(),
         }
     }
 

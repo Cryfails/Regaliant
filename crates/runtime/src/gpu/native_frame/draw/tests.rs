@@ -721,6 +721,7 @@ fn program(bindings: Vec<(GfxStage, CsBinding)>, pixel: bool) -> Arc<GraphicsPro
         mrt: [None; 8],
         objects: None,
         form: None,
+        generated: Default::default(),
     })
 }
 
@@ -3411,7 +3412,11 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     let mut dual = base.clone();
     set(&mut dual, 0x28814, (1 << 3) | (2 << 5) | (2 << 8));
     assert!(state(&dual, 1).is_ok());
-    expect(&|r| set(r, 0x28C38, 0xFFFF), ds::refusal::SAMPLE_MASK_PIXELS);
+    // PA_SC_AA_MASK words that differ between the pixels of a quad are not a refusal of the state (covpa2r2): the draw's Vulkan mask is all ones and the pixel
+    // stage's form writes each pixel's own.
+    let mut aa = base.clone();
+    set(&mut aa, 0x28C38, 0xFFFF);
+    assert!(state(&aa, 1).is_ok());
     // A raster op the register database does not name.
     expect(&|r| set(r, 0x28808, 0x00050010), ds::refusal::LOGIC_OP_UNNAMED);
     // The clip volume: the -1..1 clip space, a user clip plane, one Z clip disabled with the clamp off.
@@ -7159,10 +7164,11 @@ fn an_attachless_draw_still_refuses_a_test_order_it_cannot_prove_and_its_other_r
     let mut r = storing_rig(false);
     let mut regs = attachless_regs();
     set(&mut regs, 0x28BE0, 2);
-    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::MSAA_DISABLED));
+    // (MSAA_ENABLE clear is the pixel-centre rasterization, covpa2r: the draw stops at the next field, the exposed sample count.)
+    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::EXPOSED_SAMPLES));
     let mut r = storing_rig(false);
     set(&mut regs, 0x28BE0, 4);
-    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::MSAA_DISABLED));
+    assert_eq!(r.auto(&regs), Verdict::Skip(super::super::msaa::refusal::EXPOSED_SAMPLES));
     let mut r = storing_rig(false);
     set(&mut regs, 0x28BE0, 5);
     assert_eq!(r.auto(&regs), Verdict::Skip(targets::refusal::MSAA_UNSUPPORTED));
@@ -8140,11 +8146,12 @@ pub(in crate::gpu::native_frame) fn seal_decoded_draw_state_fixture() -> Vec<rdn
         let mut r = rig();
         script_textured(&mut r, 0x1000, 0x10_0100);
         let mut regs = regs_with(0x10d0980000);
-        // PA_SC_AA_MASK_X0Y0_X1Y0. A uniform mask is representable;
-        // different masks per pixel are refused by the native state decode.
-        set(&mut regs, 0x28C38, mask);
+        // A state the native decode refuses (a raster op the register database does not name) and one it takes.
+        if mask != u32::MAX {
+            set(&mut regs, 0x28808, 0x0005_0010);
+        }
         let verdict = r.draw_ids_with(&regs, op::DRAW_INDEX_AUTO, &[3, 2], 1, false, None, Some(&mut scope));
-        assert_eq!(verdict, if mask == u32::MAX { Verdict::Done } else { Verdict::Skip(ds::refusal::SAMPLE_MASK_PIXELS) });
+        assert_eq!(verdict, if mask == u32::MAX { Verdict::Done } else { Verdict::Skip(ds::refusal::LOGIC_OP_UNNAMED) });
         r.close();
     }
     let batches = scope.take_target_sealed();
@@ -8164,7 +8171,7 @@ pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::sea
     for (w0, w1, valid) in [(0, 0, true), (u32::MAX, u32::MAX, true),
         (0x8000_8000, 0x8000_8000, true), (1, 0, false), (1 << 16, 0, false), (0, 1, false), (0, 1 << 16, false)] {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.sample_mask", 0, None).unwrap();
-        assert_eq!(ds::admit_sample_mask(&mut evaluation, w0, w1).is_ok(), valid);
+        assert_eq!(ds::admit_sample_mask(&mut evaluation, w0, w1, 16).is_ok(), valid);
     }
     let valid_dither = 0x18700;
     for (word, expected) in [(0, Ok(false)), (u32::MAX & !1, Ok(false)), (valid_dither | 1, Ok(true)),
@@ -8346,7 +8353,7 @@ pub(in crate::gpu::native_frame) fn seal_raster_assembly_fixture() -> rdna::seal
         (1 << 20, 0, 0, 0, 0xffff, false, false),
         (1 << 16, 1, 0, 0, 0xffff, false, false),
         (0, 0, 1 << 20, 0, 0xffff, false, false),
-        (0, 0, 1 << 28, 0, 0xffff, false, false),
+        (0, 0, 1 << 28, 0, 0xffff, false, true),
         (0, 0, 1 << 27, 0, 0xffff, true, false),
         (0, 0, 1 << 27, 0, 0xffff, false, true),
     ] {
@@ -8361,7 +8368,7 @@ pub(in crate::gpu::native_frame) fn seal_raster_assembly_fixture() -> rdna::seal
     }
 
     let regs = regs_with(0x10d0980000);
-    for (field, bits, accepted) in [(0x28A48, targets::ctx(&regs, 0x28A48) | 1, false),
+    for (field, bits, accepted) in [(0x28848, targets::ctx(&regs, 0x28848) | 1, false),
         (0x28200, 1, false), (0x28BE8, f32::NAN.to_bits(), false),
         (0x28BE8, 3.0f32.to_bits(), true)] {
         let mut candidate = regs.clone();

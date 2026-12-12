@@ -712,6 +712,10 @@ impl StagePair {
 
     /// The fragment shader object the draw binds: the stored program's, unless the draw never invokes its pixel stage.
     pub(super) fn bound_pixel(&self, program: &GraphicsProgram) -> Option<vk::ShaderEXT> {
+        // A second form's own generated pixel stage (`forms::build_generated`) is bound though the game's pair has none.
+        if program.generated != super::issue::seam::Generated::No {
+            return program.pixel;
+        }
         self.pixel.as_ref().and(program.pixel)
     }
 
@@ -885,6 +889,33 @@ fn form_need(p: &StageIo, tgt: &Targets, state: &EmitState, sel: ColorSelect) ->
         }
     }
     Ok((classes != 0).then_some((classes, false)))
+}
+
+/// The output forms of the pixel stage a draw needs (`rdna::translate::psout`, `FormKey::out`): the per-pixel AA masks (`pastate::aa_masks`: a `SampleMask`
+/// output where the pixels of a quad differ, the covered-samples input under COVERAGE_AA_MASK_ENABLE) and the depth offset of line and point
+/// primitives (`pastate::para_bias`: a `FragDepth` output). A program that exports depth itself (DB_SHADER_CONTROL.Z_EXPORT_ENABLE, bit 0) has its own
+/// depth replace the offset one (the hardware offsets the interpolated depth the export then replaces), so that draw needs no form. A program ordered
+/// early against its stores (`targets::ps_order` `ByGame`, `EarlyAndLate`, `EarlyOnly`) is `depth_bias_line_point_early_tests`: Vulkan applies a written
+/// depth after the early tests. Per draw: the register tests of the two rules, nothing else for a draw that uses neither.
+fn ps_out_need(regs: &Regs, p: &StageIo, tgt: &Targets, state: &EmitState) -> Result<rdna::translate::psout::PsOut, &'static str> {
+    let reads_coverage = p.form.as_ref().is_some_and(|f| f.tr.spec.ps_input_addr & (1 << 14) != 0);
+    let aa = super::pastate::aa_masks(regs, tgt.raster.samples, reads_coverage);
+    let bias = super::pastate::para_bias(regs, state.topology, tgt.depth.is_some())?;
+    let bias = if bias.is_some() {
+        super::pastate::bias_for_program(bias, targets::ctx(regs, 0x2880C), p.writes_memory != Some(false), crate::gpu::offer_modes::current().early_and_late)?
+    } else {
+        None
+    };
+    Ok(rdna::translate::psout::PsOut { aa, bias })
+}
+
+/// The output forms a draw with no pixel stage needs (`ps_out_need` without a program): the per-pixel AA masks as a `SampleMask` output, and the line and
+/// point depth offset as a `FragDepth` output, which a generated minimal pixel stage writes (`forms::build_generated`). No program of the game's has
+/// an order of tests to keep, a depth export to replace or a coverage input to narrow. Per draw: the register tests of the two rules.
+pub(super) fn ps_out_need_no_pixel(regs: &Regs, samples: u32, topology: vk::PrimitiveTopology, depth: bool) -> Result<rdna::translate::psout::PsOut, &'static str> {
+    let aa = super::pastate::aa_masks(regs, samples, false);
+    let bias = super::pastate::para_bias(regs, topology, depth)?;
+    Ok(rdna::translate::psout::PsOut { aa, bias })
 }
 
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
@@ -1859,7 +1890,7 @@ mod state_predicate {
         depth_bounds(dctl: u32, min: u32, max: u32) -> (bool, [u32; 2]) => { ds::depth_bounds(dctl, min, max) }
         depth_bias(regs: &Regs, mode: u32, rect: bool, depth: Option<vk::Format>) -> (bool, Option<[u32; 3]>, bool, BiasUnit) => { ds::depth_bias(regs, mode, rect, depth) }
         stencil(dctl: u32, sctl: u32, refm: u32, refm_bf: u32, s_test: bool, z_test: bool) -> [StencilWords; 2] => { ds::stencil(dctl, sctl, refm, refm_bf, s_test, z_test) }
-        sample_mask(w0: u32, w1: u32) -> [u32; 2] => { ds::sample_mask(w0, w1) }
+        sample_mask(w0: u32, w1: u32, samples: u32) -> [u32; 2] => { ds::sample_mask_of(w0, w1, samples) }
         alpha_to_coverage(word: u32) -> bool => { ds::alpha_to_coverage(word) }
         viewport(vte: u32, console: [u32; 6], range_free: bool, negative_one: bool) -> [u32; 6] => { ds::viewport(vte, console, range_free, negative_one) }
         clip_volume(clip: u32, render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2]) -> (bool, bool, bool) => { ds::clip_volume(clip, render_override, zmin, zmax, depth) }
@@ -2034,6 +2065,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         offset: vk::Offset2D { x: s.0, y: s.1 },
         extent: vk::Extent2D { width: (s.2 - s.0).max(0) as u32, height: (s.3 - s.1).max(0) as u32 },
     };
+
     let mode = match faces {
         Some(only) => (ctx(regs, 0x28814) & !3) | only,
         None => ctx(regs, 0x28814),
@@ -2056,10 +2088,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
         .and_then(|visit| visit.exact_guard_evaluation("draw.state.assembly", 0, None))
     {
-        ds::admit_assembly(&mut evaluation, mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)
+        ds::admit_assembly(&mut evaluation, mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
     } else {
-        ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), ctx(regs, 0x2820C), lines)
+        ds::assembly(mode, ctx(regs, 0x28200), ctx(regs, 0x2881C), ctx(regs, 0x28B94), super::pastate::unmodeled_rule(ctx(regs, 0x2820C)), lines)
     }?;
+    // The clip rectangles, the line stipple and the conservative mode (`pastate`): each its Vulkan state or a named refusal; the clip rectangles' scissor
+    // intersection applies to every scissor of the draw (below). Cost: three compares for a draw that uses none of them.
+    let pa = super::pastate::decide(regs, topology, polygon, t.depth.is_some())?;
     // The vertex stage's edge flag output (`posexport`): inert in fill mode, a named refusal in any other (`drawstate::vs_out_outputs`). Its layer
     // output is the rendering's layer count (`Targets::layered`, decoded with the targets) and its viewport index output the draw's sixteen
     // viewports and scissors (`viewport_set`, below).
@@ -2122,9 +2157,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.clip_volume", 0, None))
         {
-            ds::admit_clip_volume(&mut evaluation, ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+            ds::admit_clip_volume(&mut evaluation, super::pastate::clip_word(ctx(regs, 0x28810), polygon == vk::PolygonMode::FILL), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
         } else {
-            ds::clip_volume(ctx(regs, 0x28810), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
+            ds::clip_volume(super::pastate::clip_word(ctx(regs, 0x28810), polygon == vk::PolygonMode::FILL), ctx(regs, 0x2800C), ctx(regs, 0x282D0), ctx(regs, 0x282D4), [viewport[4], viewport[5]])
         }?;
     // A clamp range that is not the viewport's is the draw's own (VK_EXT_depth_clamp_control, `drawstate::clamp_range`); outside [0, 1]
     // a fixed-point depth attachment makes the clamped depth poison, as for the viewport's range.
@@ -2191,13 +2226,16 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     } else {
         ds::logic_op(rop3)
     }?;
+    // AA masks that differ between the pixels of a quad have no Vulkan sample mask: the draw's is all ones and the pixel stage's form writes each
+    // pixel's own (`pastate::aa_masks`, `forms::FormKey::out`; `second_form` refuses a draw with no pixel stage).
+    let (aa0, aa1) = if super::pastate::aa_masks_differ(regs, t.raster.samples) { (!0, !0) } else { (ctx(regs, 0x28C38), ctx(regs, 0x28C3C)) };
     let seven = Seven {
         sample_mask: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.sample_mask", 0, None))
         {
-            ds::admit_sample_mask(&mut evaluation, ctx(regs, 0x28C38), ctx(regs, 0x28C3C))
+            ds::admit_sample_mask(&mut evaluation, aa0, aa1, t.raster.samples)
         } else {
-            ds::sample_mask(ctx(regs, 0x28C38), ctx(regs, 0x28C3C))
+            ds::sample_mask_of(aa0, aa1, t.raster.samples)
         }?,
         alpha_to_coverage: if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
             .and_then(|visit| visit.exact_guard_evaluation("draw.state.alpha_to_coverage", 0, None))
@@ -2231,6 +2269,13 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
     };
     let mut state = EmitState::from_facts(topology, viewport, scissor, &raster, facts, depth_clamp, &seven, emission);
     state.extra = extra;
+    state.pa = pa.emit;
+    if pa.scissor.is_some() {
+        state.scissor = super::pastate::clip_scissor(state.scissor, pa.scissor);
+        for (_, rect) in &mut state.extra {
+            *rect = super::pastate::clip_scissor(*rect, pa.scissor);
+        }
+    }
     state.clip_negative_one = negative_one;
     state.provoking_last = ds::provoking_last(mode);
     state.line_mode = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
@@ -3372,7 +3417,7 @@ fn program_binding_predicate<P: rdna::seal::EvaluationPolicy>(
 ) -> Result<(), &'static str> {
     match binding {
         ProgramBinding::Pixel(pair) => {
-            if program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some()) {
+            if program.pixel.is_some() == (pair.pixel.is_some() || pair.pixel_off.is_some() || program.generated != super::issue::seam::Generated::No) {
                 rdna::decide!(P, evaluation, "draw.program.stage_bindings.pixel_matches", Ok(()))
             } else {
                 rdna::decide!(P, evaluation, "draw.program.stage_bindings.pixel_differs", Err(refusal::STORE_BINDINGS_DIFFER))
@@ -7505,7 +7550,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     proof.note_defaults(regs, &mut notes);
                 }
                 if C::ENABLED {
-                    C::record(&self.census, |out| out.targets.add(super::targetstate::rows_of(regs, &tgt, sel)));
+                    C::record(&self.census, |out| {
+                        out.targets.add(super::targetstate::rows_of(regs, &tgt, sel));
+                        // The inert raster fields the draw holds set (covpa2r): one named count each, nothing for the saved words.
+                        super::pastate::census_rows(regs, tgt.raster.samples, |name| *out.cover.entry(name).or_default() += 1);
+                    });
                 }
                 // The clip volume Vulkan holds only approximately (`drawstate::clip_volume`): drawn, with the named hole.
                 if pair.vertex.clip_info.is_none() && super::drawstate::clip_approximated(targets::ctx(regs, 0x28810)) {
@@ -7557,20 +7606,42 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// before forms existed.
     #[allow(clippy::too_many_arguments)]
     fn second_form<const OBSERVE: bool>(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey,
-        tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, shadow: Option<&mut DrawVisit<'_>>,
+        tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, regs: &Regs, shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
-        let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
+        let Some(p) = pair.pixel.as_ref() else {
+            // Per-pixel AA masks need the pixel stage's `SampleMask` output (`pastate::aa_masks`), a line or point depth offset its `FragDepth` output:
+            // a draw with no pixel stage gets a generated minimal one (`forms::build_generated`), made of the vertex stage's source. A draw that needs
+            // neither has no form (two register tests).
+            let out = ps_out_need_no_pixel(regs, tgt.raster.samples, state.topology, tgt.depth.is_some())?;
+            if out.is_default() {
+                return Ok(None);
+            }
+            let Some(src) = pair.vertex.form.as_ref() else { return Err(forms::refusal::NO_SOURCE) };
+            let key = FormKey { vertex: key.vertex, pixel: pair.pixel_off.unwrap_or(0), instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: 0, dual: false, out, generated: true };
+            return self.form_of::<OBSERVE>(cx, src, program, key, shadow, at);
+        };
         let need = form_need(p, tgt, state, sel)?;
         #[cfg(feature = "form-probe")]
         let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
-        let Some((classes, dual)) = need else { return Ok(None) };
+        let out = ps_out_need(regs, p, tgt, state)?;
+        if need.is_none() && out == Default::default() {
+            return Ok(None);
+        }
+        let (classes, dual) = need.unwrap_or((0, false));
         if dual {
             self.dev.dual_source_ok()?;
         }
         let Some(src) = p.form.as_ref() else {
-            return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else { refusal::MRT_CLASS_MISMATCH });
+            return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else if need.is_none() { forms::refusal::NO_SOURCE } else { refusal::MRT_CLASS_MISMATCH });
         };
-        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual };
+        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual, out, generated: false };
+        self.form_of::<OBSERVE>(cx, src, program, key, shadow, at)
+    }
+
+    /// The form of `key` from the store's service: ready, or the named stop (`form_pending` while it is built in live play, its refusal otherwise).
+    fn form_of<const OBSERVE: bool>(&self, cx: &Ctx<'_>, src: &forms::FormSource, program: &Arc<GraphicsProgram>, key: FormKey,
+        shadow: Option<&mut DrawVisit<'_>>, at: &At,
+    ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
         match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
             forms::Form::Ready(f) => Ok(Some(f)),
             stopped @ (forms::Form::Pending | forms::Form::Refused(_)) => {
@@ -7670,7 +7741,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
         let formed: Arc<GraphicsProgram>;
-        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, shadow.as_deref_mut())? {
+        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, regs, shadow.as_deref_mut())? {
             Some(f) => {
                 if OBSERVE && let Some(visit) = &mut shadow {
                     visit.scope.translation_draw.form = Some(Arc::clone(&f));

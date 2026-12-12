@@ -6,6 +6,8 @@ use crate::seal::{Evaluation, EvaluationPolicy, Off, On};
 use crate::{bits, Enc, Ext, Inst, OP_EXEC_HI, OP_EXEC_LO, OP_VCC_LO};
 use rspirv::spirv::{self, GlslStd450Op as GLOp, Word};
 
+mod psfp16;
+
 // ---------------------------------------------------------------------------
 // Shared helpers
 
@@ -1843,6 +1845,10 @@ fn f_to_half_result<H: EmissionHook>(tr: &mut T<'_, H>, x: Word) -> R<Word> {
 pub fn vector<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let name = ins.base_name().unwrap_or("");
     let v = prep(tr, ins)?;
+    // The 16-bit parameter interpolation of VOP3 (`psfp16`).
+    if ins.enc == Enc::Vop3 && (matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16") || name.starts_with("v_interp_p2_f16")) {
+        return psfp16::interp16(tr, ins, &v, name);
+    }
     let f = tr.t.f32;
     let u = tr.t.u32;
     let i = tr.t.i32;

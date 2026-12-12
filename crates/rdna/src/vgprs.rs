@@ -265,6 +265,10 @@ fn relative_sig_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>
     }
 }
 
+/// The 16-bit interpolation forms of VOP3 (RDNA 2 ISA 10.4.3 and 12.12): SRC0 holds the attribute bit-fields (no register), SRC1 the I or J
+/// VGPR, SRC2 a VGPR for `v_interp_p1lv_f16` and `v_interp_p2_f16`, VDST one VGPR (the f32 result of p1ll and p1lv, the f16 half of p2).
+/// Sized (`interp16_sig`) except where op_sel is set where the ISA gives it no meaning: any bit of op_sel on p1ll or p1lv, and op_sel[0..2] on p2
+/// (op_sel[3] picks the half of the destination, 12.12 `V_INTERP_P2_F16`); those forms are this site's refusal.
 #[inline(always)]
 fn interp_sig_decision<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, name: &str) -> bool {
     if !matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16") {
@@ -779,6 +783,18 @@ fn vop3p_three_src(name: &str) -> bool {
     matches!(name, "v_pk_mad_i16" | "v_pk_mad_u16" | "v_pk_fma_f16" | "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16") || name.starts_with("v_dot")
 }
 
+/// The operands of the 16-bit parameter interpolation forms whose op_sel the ISA gives a meaning (12.12): VDST one VGPR, SRC1 the I/J VGPR, SRC2 a VGPR
+/// for p1lv and p2 (SRC0 holds the attribute bit-fields, no register). `None` for any other instruction and for a form with an op_sel it does not define.
+fn interp16_sig(i: &Inst, name: &str) -> Option<Sig> {
+    let opsel = i.vop3_opsel();
+    match name {
+        "v_interp_p1ll_f16" if opsel == 0 => Some(sig(Dv(1), Un, Vc(1), Un)),
+        "v_interp_p1lv_f16" if opsel == 0 => Some(sig(Dv(1), Un, Vc(1), Vc(1))),
+        "v_interp_p2_f16" if opsel & 7 == 0 => Some(sig(Dv(1), Un, Vc(1), Vc(1))),
+        _ => None,
+    }
+}
+
 fn valu_sig(i: &Inst, name: &str, visit: &mut impl Observe) -> Result<Sig, &'static str> {
     // M0-relative indexing: RDNA2 ISA 12.8, VGPR Indexing table.
     require_opcode(visit, RELATIVE_SIG, name, relative_sig_decision::<Off>, relative_sig_decision::<On>)?;
@@ -786,8 +802,11 @@ fn valu_sig(i: &Inst, name: &str, visit: &mut impl Observe) -> Result<Sig, &'sta
     if matches!(name, "v_nop" | "v_pipeflush" | "v_clrexcp") {
         return Ok(sig(Dst::None, Un, Un, Un));
     }
-    // 16-bit interpolation in VOP3 overloads SRC0 (attr bit-fields) and SRC1 (the I/J VGPR): the ISA does not give the 9-bit
-    // form of SRC1's VGPR number (10.4 "Parameter Interpolation on 16-bit data"), so it is not sized.
+    // 16-bit interpolation in VOP3 overloads SRC0 (attr bit-fields) and SRC1 (the I/J VGPR, a 9-bit VGPR operand like any VOP3 source:
+    // 10.4 "Parameter Interpolation on 16-bit data", the LLVM MC tests encode src1 0x102 as v2): sized (`interp_sig_decision`).
+    if let Some(s) = interp16_sig(i, name) {
+        return Ok(s);
+    }
     require_opcode(visit, INTERP_SIG, name, interp_sig_decision::<Off>, interp_sig_decision::<On>)?;
     let kind = (i.enc == Enc::Vop3).then(|| crate::vop3_kind(i.op));
     let is_cmp = i.enc == Enc::Vopc || kind == Some(Vop3Kind::FromVopc);

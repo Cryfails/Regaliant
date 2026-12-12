@@ -67,6 +67,7 @@ pub(super) fn fixed_batched(spec: &Spec) -> bool {
 pub(super) fn wrap_unoffered(spec: &Spec) -> bool {
     spec.stage == Stage::Fragment
         && !spec.barycentric
+        && !spec.bary_gs
         && !spec.ps_words.is_default()
         && spec.ps_words.cyl_wrap.iter().any(|&m| m != 0)
 }

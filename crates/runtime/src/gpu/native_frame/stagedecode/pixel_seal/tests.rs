@@ -100,15 +100,21 @@ pub(crate) fn stage_pixel_plan_fixtures() -> WitnessBatch {
                     for default in if offset == 32 { 0..4 } else { 0..1 } {
                         let word = offset | (flat << 10) | (wrap << 13) | (default << 8);
                         set(&mut regs, SPI_PS_INPUT_CNTL_0, word);
-                        let valid = offset < 32 || offset == 32 && flat == 0;
+                        // OFFSET and FLAT_SHADE name a form: a parameter, a constant, or the passthrough read of a parameter (OFFSET bit 5);
+                        // OFFSET 0x20 with FLAT_SHADE and a DEFAULT_VAL of 1 to 3 is the one pair no source defines.
+                        let passthrough = offset > 32 || offset == 32 && flat == 1 && default == 0;
+                        let valid = offset < 32 || offset == 32 && flat == 0 || passthrough;
                         let wrapped = valid && offset < 32 && flat == 0 && wrap != 0;
+                        let needs_vertices = wrapped || passthrough;
                         let error = if !valid { Some("ps_input_offset") }
-                            else if wrapped && !barycentric { Some(translate::CYL_WRAP_UNOFFERED) }
+                            else if needs_vertices && !barycentric {
+                                Some(if wrapped { translate::CYL_WRAP_UNOFFERED } else { translate::PASSTHROUGH_UNOFFERED })
+                            }
                             else { None };
                         check(&regs, barycentric, SampleMode::Single, count_pass,
                             if valid { control_pass } else { Some("translation.pixel.control.offset") },
-                            valid.then_some(if wrapped && !barycentric { "translation.field.input_wrap.fail" }
-                                else { "translation.field.input_wrap.pass" }), error, wrapped);
+                            valid.then_some(if needs_vertices && !barycentric { "translation.field.input_wrap.fail" }
+                                else { "translation.field.input_wrap.pass" }), error, needs_vertices && valid);
                     }
                 }
             }
@@ -116,7 +122,7 @@ pub(crate) fn stage_pixel_plan_fixtures() -> WitnessBatch {
     }
     for slot in 0..32 {
         let mut regs = base.clone();
-        set(&mut regs, SPI_PS_INPUT_CNTL_0 + 4 * slot, 63);
+        set(&mut regs, SPI_PS_INPUT_CNTL_0 + 4 * slot, 0x520);
         set(&mut regs, SPI_PS_IN_CONTROL, slot);
         check(&regs, false, SampleMode::Single, count_pass, (slot != 0).then_some(control_pass).flatten(), wrap_pass, None, false);
         set(&mut regs, SPI_PS_IN_CONTROL, slot + 1);

@@ -98,6 +98,11 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
         Stage::Fragment => {
             let fc = tr.input(tr.t.v4f, Some(BuiltIn::FragCoord), None);
             tr.frag_coord = Some(fc);
+            // A point sprite input (`PsWords::sprite`) reads the point coordinate (Vulkan: PointCoord, normalized to the size of the point with its
+            // origin in the upper left corner of the point; defined for point primitives, which the draw's decode checks).
+            if tr.spec.ps_words.sprite.iter().any(|&w| w & super::SPRITE_ON != 0 && (0..4).any(|c| matches!((w >> (3 * c)) & 7, 2 | 3))) {
+                tr.point_coord = Some(tr.input(tr.t.v2f, Some(BuiltIn::PointCoord), None));
+            }
             let ff = tr.input(tr.t.bool_, Some(BuiltIn::FrontFacing), None);
             let fcv = e(tr.b.load(tr.t.v4f, None, fc, None, []))?;
             // The AA mask of the pixel's quad position (`Spec::ps_out`, `psout`): made once here, in the entry block.
@@ -114,6 +119,7 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 let pv = e(tr.b.load(tr.t.v3f, None, p, None, []))?;
                 let lv = e(tr.b.load(tr.t.v3f, None, l, None, []))?;
                 tr.bary = Some((pv, lv));
+                tr.bary_vars = Some((p, l));
                 Some((pv, lv))
             } else if let Some(io) = tr.bary_io.clone() {
                 // From the geometry shader (`gs::bary_gs`): (1, 0, 0),
@@ -127,6 +133,7 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                 let pv = e(tr.b.vector_shuffle(tr.t.v3f, None, p4, p4, [0, 1, 2]))?;
                 let lv = e(tr.b.vector_shuffle(tr.t.v3f, None, l4, l4, [0, 1, 2]))?;
                 tr.bary = Some((pv, lv));
+                tr.bary_vars = Some((p, l));
                 Some((pv, lv))
             } else {
                 None
@@ -171,22 +178,81 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                     continue;
                 }
                 let n = PS_INPUT_VGPRS[bit];
+                // A CENTROID or SAMPLE pair the program reads (`psinput`): Vulkan's barycentrics interpolated at the pixel's centroid or at the
+                // shaded sample (GLSL_EXT_fragment_shader_barycentric, Issue 2: `interpolateAtCentroid(gl_BaryCoordEXT)`,
+                // `interpolateAtSample(gl_BaryCoordNoPerspEXT, sample)`). The other pairs, and a SAMPLE pair of a one-sample stage, are the
+                // pixel centre's.
+                let pair_at = if tr.pair_values >> bit & 1 != 0 && bary.is_some() && tr.bary_vars.is_some() {
+                    let (pvar, lvar) = tr.bary_vars.unwrap();
+                    let var = if bit < 3 && !tr.spec.pa_form.persp_off { pvar } else { lvar };
+                    let ty = if tr.spec.barycentric { tr.t.v3f } else { tr.t.v4f };
+                    match (bit & 3, sample_id) {
+                        (2, _) => {
+                            tr.b.capability(rspirv::spirv::Capability::InterpolationFunction);
+                            Some(tr.glsl1(ty, GLOp::InterpolateAtCentroid, var)?)
+                        }
+                        (0, Some(id)) => {
+                            tr.b.capability(rspirv::spirv::Capability::InterpolationFunction);
+                            let id = tr.to_i(id)?;
+                            Some(tr.glsl2(ty, GLOp::InterpolateAtSample, var, id)?)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 for k in 0..n {
                     let val = match bit {
-                        // PERSP_SAMPLE/CENTER/CENTROID and LINEAR_* (i, j):
-                        // single-sampled rendering, all at the center.
+                        // PERSP_SAMPLE/CENTER/CENTROID and LINEAR_* (i, j): the centre, unless `pair_at`.
                         0..=2 | 4..=6 if bary.is_some() => {
                             let (pv, lv) = bary.unwrap();
                             // PA_SU_SC_MODE_CNTL.PERSP_CORR_DIS (`PaForm::persp_off`): the perspective inputs are the linear weights.
-                            let src = if bit < 3 && !tr.spec.pa_form.persp_off { pv } else { lv };
+                            let src = pair_at.unwrap_or(if bit < 3 && !tr.spec.pa_form.persp_off { pv } else { lv });
                             let c = e(tr.b.composite_extract(tr.t.f32, None, src, [k + 1]))?;
                             tr.to_u(c)?
+                        }
+                        // PERSP_PULL_MODEL (`psinput`): {1/W, I/W, J/W}, 1/W Vulkan's FragCoord.w and I/W, J/W the CENTER pair's perspective
+                        // weights times it (exact: FragCoord.w = sum l_k / w_k, p_k = (l_k / w_k) / sum). Only for a program that names it.
+                        3 if bary.is_some() && tr.ps_layout.vgpr_named >> 3 & 1 != 0 => {
+                            let w = e(tr.b.composite_extract(tr.t.f32, None, fcv, [3]))?;
+                            if k == 0 {
+                                tr.to_u(w)?
+                            } else {
+                                let (pv, _) = bary.unwrap();
+                                let c = e(tr.b.composite_extract(tr.t.f32, None, pv, [k]))?;
+                                let m = e(tr.b.f_mul(tr.t.f32, None, c, w))?;
+                                tr.to_u(m)?
+                            }
+                        }
+                        // POS_FIXED_PT (`psinput`): the integer pixel position, x in the low and y in the high 16 bits.
+                        15 if tr.ps_layout.vgpr_named >> 15 & 1 != 0 => {
+                            let mut parts = [0; 2];
+                            for (c, part) in parts.iter_mut().enumerate() {
+                                let x = e(tr.b.composite_extract(tr.t.f32, None, fcv, [c as u32]))?;
+                                let fl = tr.glsl1(tr.t.f32, GLOp::Floor, x)?;
+                                *part = e(tr.b.convert_f_to_u(tr.t.u32, None, fl))?;
+                            }
+                            let k16 = tr.u(16);
+                            let hi = e(tr.b.shift_left_logical(tr.t.u32, None, parts[1], k16))?;
+                            e(tr.b.bitwise_or(tr.t.u32, None, parts[0], hi))?
                         }
                         8..=10 => {
                             let c = e(tr.b.composite_extract(tr.t.f32, None, fcv, [(bit - 8) as u32]))?;
                             // SPI_BARYC_CNTL.POS_FLOAT_ULC 1 (`Spec::ps_words`): the upper-left corner of the pixel, a half pixel
                             // before Vulkan's FragCoord, which is the pixel's center (x and y; z is the depth either way).
-                            if tr.spec.ps_words.pos_ulc && bit < 10 {
+                            if tr.spec.ps_words.pos_center && bit < 10 {
+                                // POS_FLOAT_LOCATION 0 at a per-sample stage: the pixel's centre (RADV `radv_emit_rasterization_samples`: 2 only
+                                // when the shader runs per sample, else 0), while Vulkan's FragCoord is the shaded sample's position under sample
+                                // shading: the pixel's own coordinate plus a half (its upper-left corner with POS_FLOAT_ULC 1).
+                                let fl = tr.glsl1(tr.t.f32, GLOp::Floor, c)?;
+                                if tr.spec.ps_words.pos_ulc {
+                                    tr.to_u(fl)?
+                                } else {
+                                    let half = tr.f(0.5);
+                                    let c = e(tr.b.f_add(tr.t.f32, None, fl, half))?;
+                                    tr.to_u(c)?
+                                }
+                            } else if tr.spec.ps_words.pos_ulc && bit < 10 {
                                 let half = tr.f(0.5);
                                 let c = e(tr.b.f_sub(tr.t.f32, None, c, half))?;
                                 tr.to_u(c)?
@@ -1311,8 +1377,20 @@ fn attr_input<H: EmissionHook>(tr: &mut T<'_, H>, attr: u32) -> R<Option<Word>> 
     let v = tr.input(tr.t.v4f, None, Some(loc));
     if flat {
         tr.b.decorate(v, Decoration::Flat, []);
-    } else if tr.spec.pa_form.persp_off {
+    } else if let Some(&bit) = tr.loc_pair.get(&loc) {
+        // Route A (`psinput`): every smooth interpolation of the Location reads one pair; the card interpolates it the way that pair says.
+        let (linear, centroid, sample) = super::psinput::decorations(bit, tr.spec.sample_mode);
         // PERSP_CORR_DIS (`PaForm::persp_off`): every interpolant is linear in screen space (Vulkan, interpolation decorations: NoPerspective).
+        if linear || tr.spec.pa_form.persp_off {
+            tr.b.decorate(v, Decoration::NoPerspective, []);
+        }
+        if centroid {
+            tr.b.decorate(v, Decoration::Centroid, []);
+        }
+        if sample {
+            tr.b.decorate(v, Decoration::Sample, []);
+        }
+    } else if tr.spec.pa_form.persp_off {
         tr.b.decorate(v, Decoration::NoPerspective, []);
     }
     tr.in_attrs.insert(loc, v);
@@ -1327,6 +1405,22 @@ pub fn interp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     }
     let attr = ins.intrp_attr();
     let chan = ins.intrp_chan();
+    if tr.spec.ps_words.fp16_of(attr) != 0 {
+        // A 16-bit input (`PsWords::fp16`) is read with the three 16-bit interpolation instructions (`psfp16`); a 32-bit one reads the parameter
+        // dwords as floats, and no source says what the hardware's interpolator holds there.
+        return Err(format!("ps_input_fp16_f32_read: a 32-bit interpolation of a 16-bit input at {:#x}", ins.pc));
+    }
+    // SPI_PS_INPUT_CNTL.PT_SPRITE_TEX with SPI_INTERP_CONTROL_0 (`PsWords::sprite`): the channel is overridden by 0.0, 1.0, the point
+    // coordinate's s or t (t from the bottom with PNT_SPRITE_TOP_1: 1 - t), or, for SEL_NONE, is the input's own value (read below).
+    let sprite = tr.spec.ps_words.sprite_of(attr);
+    if sprite & super::SPRITE_ON != 0 {
+        let sel = (sprite >> (3 * chan)) & 7;
+        if sel != super::SPRITE_SEL_NONE {
+            let val = sprite_channel(tr, sprite, sel, ins.pc)?;
+            let u = tr.to_u(val)?;
+            return tr.set_vreg(ins.vdst() as u32, u);
+        }
+    }
     if super::attr_location(tr.spec, attr).is_some_and(|(loc, _)| tr.per_vertex_locs.contains(&loc)) {
         return interp_per_vertex(tr, ins, attr, chan);
     }
@@ -1344,6 +1438,118 @@ pub fn interp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     let val = by_presence(tr, attr, chan, val)?;
     let u = tr.to_u(val)?;
     tr.set_vreg(ins.vdst() as u32, u)
+}
+
+/// The value of a point sprite channel overridden by `sel` (`PsWords::sprite`, `SPRITE_SEL_*`): 0.0, 1.0, the point coordinate's s or t (t from the
+/// bottom with PNT_SPRITE_TOP_1: 1 - t). Not for SEL_NONE, the input's own value.
+fn sprite_channel<H: EmissionHook>(tr: &mut T<'_, H>, sprite: u16, sel: u16, pc: u32) -> R<Word> {
+    let f = tr.t.f32;
+    Ok(match sel {
+        0 => tr.f(0.0),
+        1 => tr.f(1.0),
+        2 | 3 => {
+            let var = tr.point_coord.ok_or("point sprite input without the point coordinate")?;
+            let pcv = e(tr.b.load(tr.t.v2f, None, var, None, []))?;
+            let c = e(tr.b.composite_extract(f, None, pcv, [(sel - 2) as u32]))?;
+            if sel == 3 && sprite & super::SPRITE_TOP_1 != 0 {
+                let one = tr.f(1.0);
+                e(tr.b.f_sub(f, None, one, c))?
+            } else {
+                c
+            }
+        }
+        _ => return Err(format!("point sprite override {sel} at {pc:#x}")),
+    })
+}
+
+/// P0, P10 and P20 (f16 values widened to f32) of the `word` half (0 the low 16 bits, 1 the high) of channel `chan` of interpolant `attr`,
+/// an input of the 16-bit form (`PsWords::fp16`): what the three 16-bit interpolation instructions read from the parameter cache (RDNA 2 ISA
+/// 10.4.3 and 12.12: "attr_word selects the high or low half 16 bits of each LDS dword accessed"; V_INTERP_P1LL_F16
+/// D.f32 = P10.f16 * S0.f32 + P0.f16, V_INTERP_P2_F16 D.f16 = P20.f16 * S0.f32 + S2.f32).
+/// * a smooth parameter: the vertex stage's 32-bit varying travels bit-exact (Vulkan SPIR-V OpLoad keeps the bits, "no denormal flush"), read
+///   per vertex; each vertex's half is widened exactly, P0 is vertex 0's and P10, P20 the differences from it (the same differences the
+///   32-bit form reads, computed here in f32 over the exact halves: no f16 subtract of the SPI is imitated);
+/// * a flat parameter: the half of the provoking vertex's dword, P10 = P20 = 0;
+/// * a constant input (OFFSET 0x20): the DEFAULT_VAL vector's channel (the low half only; the high half is USE_DEFAULT_ATTR1's);
+/// * the high half with USE_DEFAULT_ATTR1: the DEFAULT_VAL_ATTR1 vector's channel, with PT_SPRITE_TEX_ATTR1 the point sprite channel (best
+///   evidence, named `attr1_by_name`: the fields' own names, which PAL and RADV never set), the low half with PT_SPRITE_TEX likewise (radeonsi:
+///   "FP16 sprite = PT_SPRITE_TEX + FP16 + ATTR0").
+/// A half the word does not mark valid, an input that is not 16-bit and an input chosen by presence for P10 and P20 give a named refusal. Cost per
+/// instruction (shader): smooth three loads, three unpacks, two subtracts; flat one load and one unpack; constants none.
+pub(super) fn fp16_params<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, attr: u32, chan: u32, word: u32) -> R<[Word; 3]> {
+    use super::{FP16_ATTR0, FP16_ATTR1, FP16_DEFAULT1, FP16_DEFAULT_VAL_SHIFT, FP16_ON, FP16_SPRITE0, FP16_SPRITE1};
+    let w = tr.spec.ps_words.fp16_of(attr);
+    if w & FP16_ON == 0 {
+        return Err(format!("ps_input_fp16_unset: a 16-bit interpolation of an input that is not FP16_INTERP_MODE at {pc:#x}"));
+    }
+    if (word == 0 && w & FP16_ATTR0 == 0) || (word == 1 && w & FP16_ATTR1 == 0) {
+        return Err(format!("ps_input_fp16_half_invalid: the half {word} of an input whose word does not mark it valid at {pc:#x}"));
+    }
+    tr.params = tr.params.max(attr + 1);
+    let zero = tr.f(0.0);
+    const CONSTANTS: [[f32; 4]; 4] = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]];
+    if word == 1 && w & FP16_DEFAULT1 != 0 {
+        let d = (w >> FP16_DEFAULT_VAL_SHIFT) & 3;
+        return Ok([tr.f(CONSTANTS[d as usize][chan as usize]), zero, zero]);
+    }
+    let sprite = tr.spec.ps_words.sprite_of(attr);
+    let sprite_half = if word == 0 { w & FP16_SPRITE0 != 0 } else { w & FP16_SPRITE1 != 0 };
+    if sprite_half && sprite & super::SPRITE_ON != 0 {
+        let sel = (sprite >> (3 * chan)) & 7;
+        if sel != super::SPRITE_SEL_NONE {
+            let val = sprite_channel(tr, sprite, sel, pc)?;
+            let h = super::alu::f_to_half(tr, val)?;
+            return Ok([super::alu::half_to_f(tr, h, false)?, zero, zero]);
+        }
+    }
+    let pi = tr.spec.ps_inputs.get(attr as usize).copied();
+    if let Some(d) = pi.and_then(|p| p.constant()) {
+        if word == 1 {
+            return Err(format!("ps_input_fp16_half_invalid: the high half of a constant input without USE_DEFAULT_ATTR1 at {pc:#x}"));
+        }
+        return Ok([tr.f(CONSTANTS[d as usize & 3][chan as usize]), zero, zero]);
+    }
+    let flat = pi.is_some_and(|p| p.flat);
+    let loc = pi.map(|p| p.param as u32).unwrap_or(attr);
+    let half = |tr: &mut T<'_, H>, raw: Word| -> R<Word> {
+        let u = tr.to_u(raw)?;
+        super::alu::half_to_f(tr, u, word == 1)
+    };
+    let params = if flat {
+        let var = attr_input(tr, attr)?.ok_or_else(|| format!("ps_input_fp16_unset: no input at {pc:#x}"))?;
+        let v = e(tr.b.load(tr.t.v4f, None, var, None, []))?;
+        let raw = e(tr.b.composite_extract(tr.t.f32, None, v, [chan]))?;
+        [half(tr, raw)?, zero, zero]
+    } else {
+        let vars = per_vertex_vars(tr, pc, loc);
+        let pf = tr.b.type_pointer(None, StorageClass::Input, tr.t.f32);
+        let mut hs = [0; 3];
+        for k in 0..3 {
+            let raw = per_vertex_raw(tr, pc, vars, pf, chan, k)?;
+            hs[k as usize] = half(tr, raw)?;
+        }
+        let (p10, p20) = (e(tr.b.f_sub(tr.t.f32, None, hs[1], hs[0]))?, e(tr.b.f_sub(tr.t.f32, None, hs[2], hs[0]))?);
+        [hs[0], p10, p20]
+    };
+    // An input chosen by presence: the constant when the vertex stage lacks its semantic (P0), no difference then (P10, P20).
+    let p0 = by_presence(tr, attr, chan, params[0])?;
+    let (p10, p20) = (presence_or_zero(tr, attr, params[1])?, presence_or_zero(tr, attr, params[2])?);
+    Ok([p0, p10, p20])
+}
+
+/// `val` when the vertex stage writes the semantic of an input chosen by presence (or for any other input), else 0.0.
+fn presence_or_zero<H: EmissionHook>(tr: &mut T<'_, H>, attr: u32, val: Word) -> R<Word> {
+    if tr.spec.ps_inputs.get(attr as usize).and_then(|p| p.by_presence()).is_none() {
+        return Ok(val);
+    }
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let word = tr.sgpr_data(super::presence_info_offset(&tr.plan, tr.spec.bindless))?;
+    let bit = tr.u(1 << attr);
+    let zero = tr.u(0);
+    let on = e(tr.b.bitwise_and(u, None, word, bit))?;
+    let present = e(tr.b.i_not_equal(bt, None, on, zero))?;
+    let z = tr.f(0.0);
+    e(tr.b.select(tr.t.f32, None, present, val, z))
 }
 
 /// The channel of an input chosen by presence (`PsInput::by_presence`): `val`, the vertex output, when the draw's vertex stage
@@ -1379,28 +1585,11 @@ fn cyl_wrap_vertex<H: EmissionHook>(tr: &mut T<'_, H>, x: Word, p0: Word) -> R<W
     e(tr.b.select(f, None, above, down, y))
 }
 
-/// Interpolation of an attribute whose location is read per vertex (see
-/// `per_vertex_locations`): v_interp_mov returns P0 = vertex 0's value and
-/// P10/P20 = vertex 1's / 2's (flat-shaded inputs keep raw values) or their
-/// differences from P0 (interpolated inputs); v_interp_p1/p2 give the
-/// interpolated value (the provoking vertex's of a flat-shaded input).
-fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, chan: u32) -> R<()> {
-    let f = tr.t.f32;
-    let pi = tr.spec.ps_inputs.get(attr as usize).copied();
-    if let Some(d) = pi.and_then(|p| p.constant()) {
-        let c = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]][d as usize & 3][chan as usize];
-        let v = tr.f(c);
-        let u = tr.to_u(v)?;
-        return tr.set_vreg(ins.vdst() as u32, u);
-    }
-    let flat = pi.is_some_and(|p| p.flat);
-    let loc = pi.map(|p| p.param as u32).unwrap_or(attr);
-    tr.params = tr.params.max(attr + 1);
-    // Each vertex's value: a per-vertex input array, or without fragment
-    // barycentrics three flat inputs the geometry shader writes
-    // (`gs::bary_gs`: vertex 0's at the location itself).
+/// The input variables of a per-vertex Location: a per-vertex input array, or without fragment barycentrics three flat inputs the geometry
+/// shader writes (`gs::bary_gs`: vertex 0's at the location itself). One set per Location, shared by every interpolation of it.
+fn per_vertex_vars<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, loc: u32) -> Result<Word, [Word; 3]> {
     let gs_at = tr.bary_io.as_ref().and_then(|io| io.per_vertex.iter().find(|(l, _)| *l == loc).map(|(_, m)| *m));
-    let vars: Result<Word, [Word; 3]> = match decisions::interp_layout(&mut tr.emission, Some(ins.pc), gs_at) {
+    match decisions::interp_layout(&mut tr.emission, Some(pc), gs_at) {
         Some(more) => Err(match tr.per_vertex_gs.get(&loc) {
             Some(&v) => v,
             None => {
@@ -1424,25 +1613,50 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
                 v
             }
         }),
+    }
+}
+
+/// Vertex `k`'s raw value of channel `chan` (f32 bits as the vertex stage wrote them) from the variables of `per_vertex_vars`.
+fn per_vertex_raw<H: EmissionHook>(tr: &mut T<'_, H>, pc: u32, vars: Result<Word, [Word; 3]>, pf: Word, chan: u32, k: u32) -> R<Word> {
+    let f = tr.t.f32;
+    let p = match decisions::interp_load(&mut tr.emission, Some(pc), vars) {
+        Ok(arr) => {
+            let kk = tr.u(k);
+            let kc = tr.u(chan);
+            e(tr.b.access_chain(pf, None, arr, [kk, kc]))?
+        }
+        Err(v) => {
+            let kc = tr.u(chan);
+            e(tr.b.access_chain(pf, None, v[k as usize], [kc]))?
+        }
     };
+    e(tr.b.load(f, None, p, None, []))
+}
+
+/// Interpolation of an attribute whose location is read per vertex (see
+/// `per_vertex_locations`): v_interp_mov returns P0 = vertex 0's value and
+/// P10/P20 = vertex 1's / 2's (flat-shaded inputs keep raw values) or their
+/// differences from P0 (interpolated inputs); v_interp_p1/p2 give the
+/// interpolated value (the provoking vertex's of a flat-shaded input).
+fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, chan: u32) -> R<()> {
+    let f = tr.t.f32;
+    let pi = tr.spec.ps_inputs.get(attr as usize).copied();
+    if let Some(d) = pi.and_then(|p| p.constant()) {
+        let c = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]][d as usize & 3][chan as usize];
+        let v = tr.f(c);
+        let u = tr.to_u(v)?;
+        return tr.set_vreg(ins.vdst() as u32, u);
+    }
+    let flat = pi.is_some_and(|p| p.flat);
+    let loc = pi.map(|p| p.param as u32).unwrap_or(attr);
+    tr.params = tr.params.max(attr + 1);
+    let vars = per_vertex_vars(tr, ins.pc, loc);
     let pf = tr.b.type_pointer(None, StorageClass::Input, f);
     // (The per-vertex array's constants in their old order: translations
     // with fragment barycentrics keep their SPIR-V, and their stored
     // pipelines their fingerprints.)
-    let raw = |tr: &mut T<'_, H>, k: u32| -> R<Word> {
-        let p = match decisions::interp_load(&mut tr.emission, Some(ins.pc), vars) {
-            Ok(arr) => {
-                let kk = tr.u(k);
-                let kc = tr.u(chan);
-                e(tr.b.access_chain(pf, None, arr, [kk, kc]))?
-            }
-            Err(v) => {
-                let kc = tr.u(chan);
-                e(tr.b.access_chain(pf, None, v[k as usize], [kc]))?
-            }
-        };
-        e(tr.b.load(f, None, p, None, []))
-    };
+    let pc = ins.pc;
+    let raw = |tr: &mut T<'_, H>, k: u32| -> R<Word> { per_vertex_raw(tr, pc, vars, pf, chan, k) };
     // SPI_PS_INPUT_CNTL.CYL_WRAP bit `chan` (`Spec::ps_words`, `cyl_wrap_vertex`): vertices 1 and 2 of a smooth channel are
     // taken the shorter way round [0, 1] from vertex 0.
     let wrap = !flat && tr.spec.ps_words.wrap_of(attr) >> chan & 1 != 0;
@@ -1454,12 +1668,37 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
         let p0 = raw(tr, 0)?;
         cyl_wrap_vertex(tr, x, p0)
     };
-    let val = if ins.base_name() == Some("v_interp_mov_f32") {
+    // SPI_PS_INPUT_CNTL OFFSET bit 5 (`PsWords::passthrough`): the parameter cache holds each vertex's raw value, so P0, P10 and P20 are the
+    // raw values of vertices 0, 1 and 2 (RADV `radv_ps_input_type_bits`; vertex order: the order of `PerVertexKHR`, the one the per-vertex
+    // inputs of every other form here are read in) and the instructions are the ISA's own (RDNA 2 ISA 10.4.2, Table 53): p1 is
+    // P10 * S + P0 and p2 is P20 * S + D with S the instruction's own VSRC VGPR, whatever it holds.
+    let passthrough = tr.spec.ps_words.passthrough_of(attr) != 0;
+    let name = ins.base_name();
+    // A smooth Location with an interpolation whose VSRC is not the perspective CENTER pair's (a different pair, or one
+    // `psinput::interp_pairs` could not prove) is the ISA's formula with the VGPR's own value in every step, over the vertex differences
+    // P10 = v1 - v0 and P20 = v2 - v0 (`T::isa_locs`). A Location whose steps are all proven to read PERSP_CENTER (ADDR bit 1) keeps the
+    // barycentric weights of the built-in below.
+    let isa = passthrough || (!flat && tr.isa_locs.contains(&loc));
+    let val = if isa && name == Some("v_interp_p1_f32") {
+        let (p0, v1) = (vert(tr, 0)?, vert(tr, 1)?);
+        let p10 = if passthrough { v1 } else { e(tr.b.f_sub(f, None, v1, p0))? };
+        let s = tr.vreg(ins.intrp_vsrc() as u32)?;
+        let s = tr.to_f(s)?;
+        tr.glsl3(f, GLOp::Fma, p10, s, p0)?
+    } else if isa && name == Some("v_interp_p2_f32") {
+        let v2 = vert(tr, 2)?;
+        let p20 = if passthrough { v2 } else { let p0 = vert(tr, 0)?; e(tr.b.f_sub(f, None, v2, p0))? };
+        let s = tr.vreg(ins.intrp_vsrc() as u32)?;
+        let s = tr.to_f(s)?;
+        let d = tr.vreg(ins.vdst() as u32)?;
+        let d = tr.to_f(d)?;
+        tr.glsl3(f, GLOp::Fma, p20, s, d)?
+    } else if name == Some("v_interp_mov_f32") {
         match ins.intrp_vsrc() & 3 {
             2 => vert(tr, 0)?,
             sel => {
                 let x = vert(tr, sel as u32 + 1)?;
-                if flat {
+                if flat || passthrough {
                     x
                 } else {
                     let p0 = vert(tr, 0)?;

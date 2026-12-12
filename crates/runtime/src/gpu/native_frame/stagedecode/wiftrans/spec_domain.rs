@@ -368,12 +368,12 @@ pub(super) fn pixel_partitions(
     if !pixel_mode_proved(regs) {
         let raster = context(regs, AA).map(|word| word & 7);
         let iter = context(regs, EQAA).map(|word| word >> 4 & 7);
-        let coverage = context(regs, SPI_PS_INPUT_ADDR).map(|word| word & (1 << 14));
+        let coverage = context(regs, SPI_PS_INPUT_ADDR).map(|word| word & super::super::super::msaa::PIXEL_MULTI_BITS);
         let mut trial = regs.clone();
         let mut seen = [false; 3];
         for aa in (0..8).filter(|&aa| raster.is_none_or(|known| known == aa)) {
             for shader in (0..8).filter(|&value| iter.is_none_or(|known| value == known)) {
-                for address in [0, 1 << 14].into_iter().filter(|&value| coverage.is_none_or(|known| value == known)) {
+                for address in [0, 1 << 14, 1, 1 << 4, 1 | 1 << 4, 1 << 14 | 1, 1 << 14 | 1 << 4, 1 << 14 | 1 | 1 << 4].into_iter().filter(|&value| coverage.is_none_or(|known| value == known)) {
                     use translate::SampleMode;
                     let mode = super::super::super::msaa::pixel_mode_fields(aa, || shader, address);
                     let (index, class) = match mode {
@@ -408,7 +408,7 @@ pub(super) fn pixel_partitions(
             continue;
         }
         if per_sample && (!prefix.guard(
-            Clause::fixed(SPI_BARYC_CNTL, 3 << 16, 2 << 16), Guard::SamplePosition, "per_sample_position", &mut visit,
+            Clause { addr: SPI_BARYC_CNTL, mask: 3 << 16, accepted: vec![0, 2 << 16] }, Guard::SamplePosition, "per_sample_position", &mut visit,
         ) || !prefix.guard(
             Clause::fixed(SPI_PS_INPUT_ADDR, 1 << 14, 0), Guard::SampleCoverage, "per_sample_coverage", &mut visit,
         )) {
@@ -484,7 +484,7 @@ pub(super) fn pixel_partitions(
                 earlier_unproved = true;
                 // The reserved mask is read before OFFSET/FLAT_SHADE.
                 // Their complement is one valid control, with wrap clear.
-                for (word, class) in [(f.cntl_mask, "reserved_control_bits"), (63, "unsupported_offset_flat_pair"), (0, "accepted_control")] {
+                for (word, class) in [(f.cntl_mask, "reserved_control_bits"), (0x520, "unsupported_offset_flat_pair"), (0, "accepted_control")] {
                     prefix.representative(addr, word, Guard::Control(slot), class, &mut visit);
                 }
                 set_unknown(regs, &mut prefix.trial, addr, 0);

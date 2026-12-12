@@ -21,7 +21,7 @@ pub(in crate::translate) fn scalar_selector_class(op: u16) -> &'static str {
 
 // gfx103 SPI_PS_INPUT_CNTL.CYL_WRAP and VK_KHR_fragment_shader_barycentric.
 pub(in crate::translate) fn wrap_class(spec: &Spec) -> &'static str {
-    match (spec.stage, spec.ps_words.cyl_wrap.iter().any(|&mask| mask != 0), spec.barycentric) {
+    match (spec.stage, spec.ps_words.cyl_wrap.iter().any(|&mask| mask != 0), spec.barycentric || spec.bary_gs) {
         (Stage::Fragment, true, false) => "wrapped-without-offer",
         (Stage::Fragment, true, true) => "wrapped-with-offer",
         (Stage::Fragment, false, _) => "pixel-without-wrap",

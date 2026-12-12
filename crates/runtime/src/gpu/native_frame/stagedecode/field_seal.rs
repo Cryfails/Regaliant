@@ -65,7 +65,7 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
         }
         Field::SampleMode(mode) => mode == SampleMode::PerSample,
         Field::SamplePosition(baryc) => {
-            if (baryc >> 16) & 3 == 2 {
+            if matches!((baryc >> 16) & 3, 0 | 2) {
                 return rdna::decide!(P, evaluation, "translation.field.sample_position.pass", true);
             }
             rdna::decide!(P, evaluation, "translation.field.sample_position.fail", false)
@@ -77,7 +77,9 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
             rdna::decide!(P, evaluation, "translation.field.sample_coverage.fail", false)
         }
         Field::InputEnable(enable, address) => {
-            if enable == address {
+            // The enabled inputs are a subset of the laid-out ones (RADV `radv_emit_ps_state` clears the ENA bits of VGPRs the program does not
+            // use and leaves SPI_PS_INPUT_ADDR, the layout, alone): an ENA bit outside ADDR names a VGPR that has no place in the layout.
+            if enable & !address == 0 {
                 return rdna::decide!(P, evaluation, "translation.field.input_enable.pass", true);
             }
             rdna::decide!(P, evaluation, "translation.field.input_enable.fail", false)
@@ -89,10 +91,9 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
             rdna::decide!(P, evaluation, "translation.field.input_count.fail", false)
         }
         Field::InputBits(word, reserved) => word & reserved == 0,
-        Field::InputOffset(control) => {
-            let offset = control & 63;
-            offset < 32 || offset == 32 && control & (1 << 10) == 0
-        }
+        // OFFSET and FLAT_SHADE name a form (`pixel_input_form`): a parameter, a DEFAULT_VAL constant, the passthrough read of a parameter;
+        // the one combination no source defines (OFFSET 0x20, FLAT_SHADE, DEFAULT_VAL 1 to 3) has none.
+        Field::InputOffset(control) => super::pixel_input_form(control).is_some(),
         Field::InputWrap { barycentric, needed } => {
             if barycentric || !needed {
                 return rdna::decide!(P, evaluation, "translation.field.input_wrap.pass", true);
@@ -237,7 +238,7 @@ impl Field<'_> {
                 ("pixel_spec_with", "site.8398f5eb52ac.1", "reader or stage operands available, or the named proof/value domain", true),
                 ("pixel_spec_with", "site.c419b43ebd47.1", "reached reader or stage decision under the named prerequisites", true),
             ]),
-            Self::InputEnable(..) => ("full-word equality versus a differing bit", &[
+            Self::InputEnable(..) => ("enable word a subset of the address word, and a bit outside it", &[
                 ("pixel_spec_with", "stage.pixel.input_enable", "applicable stage or decoded packet", true),
                 ("pixel_spec_with", "site.4d092eec2244.1", "reader or stage operands available, or the named proof/value domain", true),
                 ("pixel_spec_with", "site.0cd1bb63ccc3.1", "reached reader or stage decision under the named prerequisites", true),

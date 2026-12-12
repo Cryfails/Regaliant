@@ -722,7 +722,8 @@ fn remaining_stage_cases(f: &mut Fixtures) {
             true,
         );
     }
-    let words = [0xc802_0002, 0xc800_0000, END];
+    // v_interp_mov_f32 to v5 (not to v0, the I VGPR the p1 step reads: a written VSRC is the program's own value, `psinput::interp_pairs`), then p1.
+    let words = [0xc816_0002, 0xc800_0000, END];
     for geometry in [false, true] {
         let mut pixel = spec(Stage::Fragment);
         pixel.bary_gs = geometry;
@@ -1562,7 +1563,8 @@ fn memory_barycentric_domain(classes: &[(&str, &str)], premises: &str) -> bool {
     }
     // With no usable extension or GS layout, translate_inner clears
     // per_vertex_locs. stage_inputs sets tr.bary in both admitted layouts.
-    let words = [0xc802_0002, 0xc800_0000, END];
+    // v_interp_mov_f32 to v5 (not to v0, the I VGPR the p1 step reads: a written VSRC is the program's own value, `psinput::interp_pairs`), then p1.
+    let words = [0xc816_0002, 0xc800_0000, END];
     for (extension, geometry) in [(true, false), (false, true), (false, false)] {
         let mut pixel = spec(Stage::Fragment);
         pixel.bary_gs = geometry;

@@ -54,12 +54,9 @@ fn check_control<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, word: 
     if super::pixel_input_offset_bad(word) {
         return rdna::decide!(P, evaluation, "translation.pixel.control.offset", Err(ControlRefusal::Offset));
     }
-    let offset = word & 63;
-    rdna::decide!(P, evaluation, "translation.pixel.control.accept", Ok(PsInput {
-        param: (offset & 31) as u8,
-        flat: word & (1 << 10) != 0,
-        default: (offset == 32).then_some(((word >> 8) & 3) as u8),
-    }))
+    // `pixel_input_offset_bad` held: the word has a form.
+    let input = super::ps_input_of(word).expect("a word with an input form");
+    rdna::decide!(P, evaluation, "translation.pixel.control.accept", Ok(input))
 }
 
 #[inline(always)]

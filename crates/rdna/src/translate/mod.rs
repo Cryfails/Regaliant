@@ -73,6 +73,7 @@ pub mod fmtplan;
 pub mod preflight;
 pub mod gs;
 mod mem;
+mod psinput;
 pub mod lodfeed;
 pub mod emission_seal;
 pub mod sgframe;
@@ -99,7 +100,7 @@ use crate::{Enc, Inst};
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Operand};
 use rspirv::spirv::{self, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, StorageClass, Word};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -591,6 +592,11 @@ pub fn shared_vgprs_untouched(code: &[Inst], a: crate::vgprs::Allocation) -> boo
     matches!(crate::vgprs::vgpr_extent_bounded(code), Ok(x) if !x.relative && x.fixed <= a.allocated)
 }
 
+/// The refusal of a pixel stage that reads an interpolant in the parameter cache's passthrough form (SPI_PS_INPUT_CNTL.OFFSET bit 5 with a
+/// parameter, `PsWords::passthrough`) on a device that gives no per-vertex values: neither `fragmentShaderBarycentric` nor the geometry-stage
+/// route (`Spec::bary_gs`) with locations free for it. There is no faceted fallback: the raw value of each vertex is the input.
+pub const PASSTHROUGH_UNOFFERED: &str = "ps_input_passthrough_unoffered";
+
 /// The pixel stage's input words that change what the translation builds (SPI_BARYC_CNTL and SPI_PS_INPUT_CNTL fields), set by the
 /// runtime from the draw's registers and only where they differ from the default form. Part of the spec's words and hash only when
 /// not the default, so a stage whose words are the defaults keeps its key.
@@ -605,16 +611,82 @@ pub struct PsWords {
     /// (the game's own pixel programs: `v_cmp_lg_u32 0, v`). 0 (the default): the float sign form, +1.0 front and -1.0 back (Mesa's
     /// ACO reads it as `0.0 < v`; `load_front_face_fsign` copies it). Set by the runtime only for a program that has bit 12.
     pub front_all_bits: bool,
+    /// SPI_BARYC_CNTL.POS_FLOAT_LOCATION 0 at a per-sample stage (RADV `radv_emit_rasterization_samples`: 2 when the pixel shader runs per
+    /// sample, else 0): the position VGPRs (POS_X_FLOAT, POS_Y_FLOAT) hold the pixel's centre, not the shaded sample's position that Vulkan's
+    /// `FragCoord` has under sample shading ("the x and y components of FragCoord reflect the location of one of the samples corresponding to
+    /// the shader invocation"): `floor(FragCoord.xy) + 0.5` (`floor` alone with POS_FLOAT_ULC). Set by the runtime only for a per-sample stage
+    /// whose address has POS_X or POS_Y; POS_Z and POS_W are the sample's own values (`psinput::POS_CENTER_DEPTH_PER_SAMPLE`).
+    pub pos_center: bool,
     /// SPI_PS_INPUT_CNTL_n.CYL_WRAP (PAL "Cylindrical wrap control", 4 bits), one entry per interpolant (`Spec::ps_inputs`), or empty
     /// when no interpolant wraps. Bit `c` wraps channel `c`: the interpolation goes the shorter way round [0, 1] between the
     /// vertices' values (`mem::cyl_wrap_vertex`), which needs the per-vertex values (`Spec::barycentric`).
     pub cyl_wrap: Vec<u8>,
+    /// SPI_PS_INPUT_CNTL_n OFFSET bit 5 with a parameter (RADV `radv_ps_input_type_bits`, "Force parameter cache to be read in passthrough
+    /// mode": OFFSET 1 << 5 and FLAT_SHADE), one entry per interpolant (`Spec::ps_inputs`), or empty when none is: 0 an ordinary input, 1 the
+    /// parameter cache read as it is, 2 ROTATE_PC_PTR 1 as well ("Rotate parameter cache contents to strict vertex order", Vulkan's
+    /// `PerVertexKHR` order). The input is each vertex's raw value, not an interpolation of them: `v_interp_mov` reads the vertex the
+    /// instruction names, `v_interp_p1` is P10 * S + P0 and `v_interp_p2` P20 * S + D with P0, P10 and P20 the raw values of vertices 0, 1 and
+    /// 2 (RDNA 2 ISA 10.4.2). Needs the per-vertex values (`Spec::barycentric` or `Spec::bary_gs`).
+    pub passthrough: Vec<u8>,
+    /// SPI_PS_INPUT_CNTL_n.PT_SPRITE_TEX 1 with SPI_INTERP_CONTROL_0's point sprite fields (RADV `radv_emit_ps_inputs`: the point coordinate
+    /// input has PT_SPRITE_TEX and OFFSET 0x20), one entry per interpolant (`Spec::ps_inputs`), or empty when none is: 0 an ordinary input,
+    /// else `SPRITE_ON` with the override of each channel in 3 bits from bit 0 (PNT_SPRITE_OVRD_X, Y, Z, W: `SPRITE_SEL_0` 0.0, `SPRITE_SEL_1` 1.0,
+    /// `SPRITE_SEL_S` the point coordinate's s, `SPRITE_SEL_T` its t, `SPRITE_SEL_NONE` the input's own value; Mesa gfx103.json enum
+    /// SPI_PNT_SPRITE_OVERRIDE) and `SPRITE_TOP_1` (PNT_SPRITE_TOP_1: t counts from the bottom of the point, PAL "pointCoordOrigin !=
+    /// UpperLeft"; 0 is Vulkan's upper-left origin). Only for points: the point coordinate is defined for point primitives.
+    pub sprite: Vec<u16>,
+    /// SPI_PS_INPUT_CNTL_n.FP16_INTERP_MODE with ATTR0_VALID and ATTR1_VALID (and the second half's own defaults), one entry per interpolant
+    /// (`Spec::ps_inputs`), or empty when none is: 0 an ordinary 32-bit input, else `FP16_ON` with `FP16_ATTR0` (the low 16 bits of each
+    /// parameter dword are valid), `FP16_ATTR1` (the high 16 bits are), and with ATTR1_VALID the second half's own source:
+    /// `FP16_DEFAULT1` (USE_DEFAULT_ATTR1, the constant vector `FP16_DEFAULT_VAL_SHIFT` gives) or `FP16_SPRITE1` (PT_SPRITE_TEX_ATTR1, the
+    /// point sprite channel, `PsWords::sprite`). RADV `radv_ps_input_type_bits` sets FP16_INTERP_MODE with ATTR0_VALID for a 16-bit input and ATTR1_VALID too for
+    /// the high half; the pixel program reads the halves with the three 16-bit interpolation instructions (RDNA 2 ISA 10.4.3 and 12.12). The
+    /// parameter dword is the vertex stage's 32-bit varying, bit-exact (Vulkan SPIR-V OpLoad and OpBitcast keep bits), read per vertex.
+    pub fp16: Vec<u8>,
 }
+
+/// `PsWords::fp16`: the input is a 16-bit (FP16_INTERP_MODE) input.
+pub const FP16_ON: u8 = 1;
+/// `PsWords::fp16`: ATTR0_VALID, the low half of each parameter dword is valid.
+pub const FP16_ATTR0: u8 = 1 << 1;
+/// `PsWords::fp16`: ATTR1_VALID, the high half is valid.
+pub const FP16_ATTR1: u8 = 1 << 2;
+/// `PsWords::fp16`: USE_DEFAULT_ATTR1 with ATTR1_VALID: the high half is the constant DEFAULT_VAL_ATTR1 (`FP16_DEFAULT_VAL_SHIFT`).
+pub const FP16_DEFAULT1: u8 = 1 << 3;
+/// `PsWords::fp16`: the 2-bit DEFAULT_VAL_ATTR1 starts at this bit.
+pub const FP16_DEFAULT_VAL_SHIFT: u32 = 4;
+/// `PsWords::fp16`: PT_SPRITE_TEX_ATTR1 with ATTR1_VALID: the high half is the point sprite channel.
+pub const FP16_SPRITE1: u8 = 1 << 6;
+
+/// `PsWords::fp16`: PT_SPRITE_TEX with FP16_INTERP_MODE: the low half is the point sprite channel.
+pub const FP16_SPRITE0: u8 = 1 << 7;
+
+/// `PsWords::sprite`: the input is a point sprite coordinate.
+pub const SPRITE_ON: u16 = 1 << 15;
+/// `PsWords::sprite`: PNT_SPRITE_TOP_1.
+pub const SPRITE_TOP_1: u16 = 1 << 12;
+/// The override codes of a point sprite channel (`PsWords::sprite`, Mesa gfx103.json enum SPI_PNT_SPRITE_OVERRIDE).
+pub const SPRITE_SEL_NONE: u16 = 4;
 
 impl PsWords {
     /// The words of the default form (position at the pixel center, no wrapped channel).
     pub fn is_default(&self) -> bool {
-        !self.pos_ulc && !self.front_all_bits && self.cyl_wrap.iter().all(|&m| m == 0)
+        !self.pos_ulc && !self.front_all_bits && !self.pos_center && self.cyl_wrap.iter().all(|&m| m == 0) && self.passthrough.iter().all(|&m| m == 0) && self.sprite.iter().all(|&m| m == 0) && self.fp16.iter().all(|&m| m == 0)
+    }
+
+    /// The point sprite word of interpolant `attr` (0: an ordinary input).
+    pub fn sprite_of(&self, attr: u32) -> u16 {
+        self.sprite.get(attr as usize).copied().unwrap_or(0)
+    }
+
+    /// The passthrough form of interpolant `attr` (0: an ordinary input).
+    pub fn passthrough_of(&self, attr: u32) -> u8 {
+        self.passthrough.get(attr as usize).copied().unwrap_or(0)
+    }
+
+    /// The 16-bit form of interpolant `attr` (0: an ordinary 32-bit input).
+    pub fn fp16_of(&self, attr: u32) -> u8 {
+        self.fp16.get(attr as usize).copied().unwrap_or(0)
     }
 
     /// CYL_WRAP of interpolant `attr` (0: none).
@@ -2754,6 +2826,18 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     /// `Spec::barycentric`), and their per-vertex input arrays.
     pub per_vertex_locs: BTreeSet<u32>,
     pub per_vertex_in: HashMap<u32, Word>,
+    /// The pixel program's layout findings (`psinput::interp_pairs`): the pair each interpolation reads when proven.
+    pub ps_layout: psinput::PsLayout,
+    /// Route A (`psinput`): the pair bit of each input Location whose smooth interpolations all read one non-centre pair; its variable is
+    /// decorated NoPerspective, Centroid or Sample.
+    pub loc_pair: BTreeMap<u32, u8>,
+    /// The per-vertex Locations whose smooth interpolations are the ISA's formula with the VSRC VGPR's own value (some interpolation of
+    /// them is not proven to read PERSP_CENTER): every smooth step of such a Location is the formula, so that p1 and p2 stay consistent.
+    pub isa_locs: BTreeSet<u32>,
+    /// The ADDR bits of the CENTROID and SAMPLE pairs whose VGPR values the stage builds (read as data or by a per-vertex interpolation).
+    pub pair_values: u32,
+    /// The BaryCoordKHR and BaryCoordNoPerspKHR input variables (or the geometry-stage route's inputs) the pair values interpolate.
+    pub bary_vars: Option<(Word, Word)>,
     /// `Spec::bary_gs`: where the geometry shader puts each vertex's values
     /// and the barycentrics, and the three flat inputs of each per-vertex
     /// location.
@@ -2762,6 +2846,8 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     /// BaryCoordKHR / BaryCoordNoPerspKHR inputs (loaded at entry).
     pub bary: Option<(Word, Word)>,
     pub frag_coord: Option<Word>,
+    /// The `PointCoord` input of a pixel stage with a point sprite input (`PsWords::sprite`).
+    pub point_coord: Option<Word>,
     pub lds: Option<Word>,
     /// Register spills of stages without LDS (`spill_var`).
     pub spill: Option<Word>,
@@ -4722,10 +4808,41 @@ fn per_vertex_locations(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
         }
     }
     out.extend(kinds.into_iter().filter(|(_, (f, s))| *f && *s).map(|(l, _)| l));
-    // A wrapped channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values.
+    out.extend(wrapped_or_passthrough_locations(code, spec));
+    out.extend(fp16_smooth_locations(code, spec));
+    out
+}
+
+/// The refusal of a pixel stage that interpolates a smooth 16-bit input (`PsWords::fp16`) on a device that gives no per-vertex values: the
+/// parameter dword is the vertex stage's 32-bit varying, whose halves an interpolating input would blend as one float.
+pub const FP16_UNOFFERED: &str = "ps_input_fp16_unoffered";
+
+/// Whether `i` is one of the three 16-bit parameter interpolation instructions of VOP3 (`alu::psfp16`).
+pub(crate) fn is_interp16(i: &Inst) -> bool {
+    i.enc == Enc::Vop3 && i.base_name().is_some_and(|n| matches!(n, "v_interp_p1ll_f16" | "v_interp_p1lv_f16") || n.starts_with("v_interp_p2_f16"))
+}
+
+/// The attribute a 16-bit interpolation reads: the low six bits of SRC0 (`{attr_word, attr_chan, attr}`, RDNA 2 ISA 10.4.3).
+fn interp16_attr(i: &Inst) -> u32 {
+    u32::from(i.src(0)) & 63
+}
+
+/// The locations a 16-bit interpolation reads smooth: read per vertex (their bits travel exactly, nothing is interpolated as a float).
+fn fp16_smooth_locations(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
+    code.iter()
+        .filter(|i| is_interp16(i))
+        .filter_map(|i| attr_location(spec, interp16_attr(i)).filter(|&(_, flat)| !flat).map(|(loc, _)| loc))
+        .collect()
+}
+
+/// The locations read through an interpolant that needs the per-vertex values by its own word: a wrapped channel
+/// (`PsWords::cyl_wrap`, interpolated from the per-vertex values) and a passthrough input (`PsWords::passthrough`, the raw value of each vertex).
+fn wrapped_or_passthrough_locations(code: &[Inst], spec: &Spec) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
     for i in code.iter().filter(|i| i.enc == Enc::Vintrp) {
-        if let Some((loc, false)) = attr_location(spec, i.intrp_attr()) {
-            if spec.ps_words.wrap_of(i.intrp_attr()) != 0 {
+        if let Some((loc, flat)) = attr_location(spec, i.intrp_attr()) {
+            let attr = i.intrp_attr();
+            if !flat && spec.ps_words.wrap_of(attr) != 0 || spec.ps_words.passthrough_of(attr) != 0 {
                 out.insert(loc);
             }
         }
@@ -4742,6 +4859,11 @@ fn bary_gs_io(code: &[Inst], spec: &Spec, pv: &BTreeSet<u32>) -> Option<gs::Bary
     let mut used: u32 = if spec.batched { 1 << BATCH_VARYING } else { 0 };
     for i in code.iter().filter(|i| i.enc == Enc::Vintrp) {
         if let Some((loc, _)) = attr_location(spec, i.intrp_attr()) {
+            used |= 1u32.checked_shl(loc).unwrap_or(0);
+        }
+    }
+    for i in code.iter().filter(|i| is_interp16(i)) {
+        if let Some((loc, _)) = attr_location(spec, interp16_attr(i)) {
             used |= 1u32.checked_shl(loc).unwrap_or(0);
         }
     }
@@ -5301,15 +5423,80 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     let sampler_ty = b.type_sampler();
     let EmissionModes { sg, sg_why, lockstep, wave_masks, sg_waves, sg_waves_why } = emission_modes::<REPLAY, _>(code, spec, &mut emission);
     // A wrapped interpolant channel (`PsWords::cyl_wrap`) is interpolated from the per-vertex values, which the device offers with
-    // VK_KHR_fragment_shader_barycentric only (`Spec::barycentric`): a spec that asks for one without it is refused by name.
+    // VK_KHR_fragment_shader_barycentric (`Spec::barycentric`) or through the geometry stage (`Spec::bary_gs`): a spec that asks for one with
+    // neither is refused by name here, and one whose geometry-stage locations do not fit is refused below.
     if !emit::CYL_WRAP.native_guard_case(0, &mut emission, || emission_seal::domain::wrap_class(spec),
         |evaluation| emission_seal::cyl_wrap(evaluation, spec)) && !H::SHADOW {
         return Err(CYL_WRAP_UNOFFERED.to_string());
     }
-    let pv_locs = if (spec.barycentric || spec.bary_gs) && spec.stage == Stage::Fragment { per_vertex_locations(code, spec) } else { BTreeSet::new() };
-    let bary_io = if spec.bary_gs && !spec.barycentric && !pv_locs.is_empty() { bary_gs_io(code, spec, &pv_locs) } else { None };
+    // The layout VGPRs of the pixel stage (`psinput`): which pair each interpolation reads, and the VGPRs the translation has no value for,
+    // refused by name only where the program names one.
+    let ps_layout = if spec.stage == Stage::Fragment { psinput::interp_pairs(code, spec)? } else { psinput::PsLayout::default() };
+    if spec.stage == Stage::Fragment && !H::SHADOW {
+        if let Some(name) = psinput::layout_refusal(spec, &ps_layout) {
+            return Err(name.to_string());
+        }
+    }
+    let frag = spec.stage == Stage::Fragment;
+    // Route B (`psinput`): a Location read by interpolations of different pairs, or by an unproven VSRC, is read per vertex.
+    let classes = if frag { psinput::location_classes(code, spec, &ps_layout) } else { Default::default() };
+    let route_b: BTreeSet<u32> = classes.iter().filter(|(_, c)| psinput::route_b(c)).map(|(&l, _)| l).collect();
+    let mut pv_locs = if (spec.barycentric || spec.bary_gs) && frag { per_vertex_locations(code, spec) } else { BTreeSet::new() };
+    if spec.barycentric || spec.bary_gs {
+        pv_locs.extend(route_b.iter().copied());
+    }
+    // A pair that is not the perspective centre in a Location that needs the per-vertex values has no value without them (the old form read
+    // every pair as the centre's perspective): refused by name on a device without them.
+    if frag && !(spec.barycentric || spec.bary_gs) && !H::SHADOW {
+        let off_center = classes.iter().any(|(_, c)| psinput::route_b(c) && c.iter().any(|k| k.is_some_and(|b| b != 1)));
+        if off_center {
+            return Err(psinput::INTERP_LOCATION_UNOFFERED.to_string());
+        }
+    }
+    let wants_bary = frag && psinput::needs_barycentrics(&ps_layout);
+    let bary_io = if spec.bary_gs && !spec.barycentric && (!pv_locs.is_empty() || wants_bary) { bary_gs_io(code, spec, &pv_locs) } else { None };
     // (Too few free locations for the geometry shader: vertex 0's values.)
     let pv_locs = if spec.barycentric || bary_io.is_some() { pv_locs } else { BTreeSet::new() };
+    // The values the stage builds for the CENTROID and SAMPLE pairs: read as data, or by an interpolation of a per-vertex Location.
+    let mut pair_values = ps_layout.data & psinput::OFF_CENTER_BITS;
+    if frag {
+        for i in code.iter().filter(|i| i.enc == Enc::Vintrp && i.op <= 1) {
+            if let (Some(bit), Some((loc, false))) = (ps_layout.pair_at(i.pc), attr_location(spec, i.intrp_attr())) {
+                if pv_locs.contains(&loc) {
+                    pair_values |= (1 << bit) & psinput::OFF_CENTER_BITS;
+                }
+            }
+        }
+    }
+    let loc_pair: BTreeMap<u32, u8> =
+        classes.iter().filter(|(l, _)| !pv_locs.contains(l)).filter_map(|(&l, c)| psinput::route_a_pair(c).map(|b| (l, b))).collect();
+    let isa_locs: BTreeSet<u32> =
+        classes.iter().filter(|(l, c)| pv_locs.contains(l) && !(c.len() == 1 && c.contains(&Some(1)))).map(|(&l, _)| l).collect();
+    if frag && wants_bary && !(spec.barycentric || bary_io.is_some()) && !H::SHADOW {
+        // The pair values and the pull model interpolate Vulkan's barycentrics: a device report that offers neither route (or whose
+        // geometry-stage locations do not fit) refuses by name. A one-sample stage keeps the centre values it has always had for a pair.
+        if ps_layout.vgpr_named >> 3 & 1 != 0 {
+            return Err(psinput::PULL_MODEL_UNOFFERED.to_string());
+        }
+        if spec.sample_mode != SampleMode::Single {
+            return Err(psinput::INTERP_LOCATION_UNOFFERED.to_string());
+        }
+    }
+    // A wrapped channel or a passthrough input has no value without the per-vertex values: never the faceted fallback (vertex 0's value). The
+    // device offers them with `Spec::barycentric`, or with `Spec::bary_gs` when the geometry-stage route's locations fit (`bary_gs_io`).
+    if spec.stage == Stage::Fragment && !(spec.barycentric || bary_io.is_some()) && !H::SHADOW {
+        let needed = wrapped_or_passthrough_locations(code, spec);
+        if !needed.is_empty() {
+            let wrapped = code.iter().filter(|i| i.enc == Enc::Vintrp).any(|i| {
+                attr_location(spec, i.intrp_attr()).is_some_and(|(_, flat)| !flat) && spec.ps_words.wrap_of(i.intrp_attr()) != 0
+            });
+            return Err(if wrapped { CYL_WRAP_UNOFFERED } else { PASSTHROUGH_UNOFFERED }.to_string());
+        }
+    }
+    // A smooth 16-bit input needs the per-vertex values; never a faceted fallback.
+    if frag && !(spec.barycentric || bary_io.is_some()) && !H::SHADOW && !fp16_smooth_locations(code, spec).is_empty() {
+        return Err(FP16_UNOFFERED.to_string());
+    }
     // The threads of the group (a compute stage): the lane identity and the padding below are by it.
     let group_threads: u64 = spec.cs_local_size.iter().map(|&x| u64::from(x.max(1))).product();
     let lanes = u64::from(frame.lanes());
@@ -5373,10 +5560,16 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         in_attrs: HashMap::default(),
         per_vertex_locs: pv_locs,
         per_vertex_in: HashMap::default(),
+        ps_layout,
+        loc_pair,
+        isa_locs,
+        pair_values,
+        bary_vars: None,
         bary_io,
         per_vertex_gs: HashMap::default(),
         bary: None,
         frag_coord: None,
+        point_coord: None,
         lds: None,
         spill: None,
         gds: None,
@@ -8116,8 +8309,23 @@ impl Spec {
         }
         if !ps_words.is_default() {
             let cyl = if ps_words.cyl_wrap.iter().all(|&m| m == 0) { "-".to_string() } else { ps_words.cyl_wrap.iter().map(|m| format!("{m:x}")).collect() };
-            // The first digit is the flags: bit 0 POS_FLOAT_ULC, bit 1 FRONT_FACE_ALL_BITS (a word of an earlier form has 0 or 1).
-            w.push(format!("p{}.{cyl}", ps_words.pos_ulc as u8 | (ps_words.front_all_bits as u8) << 1));
+            // The first digit is the flags: bit 0 POS_FLOAT_ULC, bit 1 FRONT_FACE_ALL_BITS, bit 2 the pixel-centre position of a per-sample stage (a word of an earlier form has 0 to 3).
+            let flags = ps_words.pos_ulc as u8 | (ps_words.front_all_bits as u8) << 1 | (ps_words.pos_center as u8) << 2;
+            // A third field only for a passthrough interpolant (one hex digit each) and a fourth only for a point sprite one (four hex digits each):
+            // a word of an earlier form reads back as it was.
+            let pass: String = if ps_words.passthrough.iter().all(|&m| m == 0) { "-".into() } else { ps_words.passthrough.iter().map(|m| format!("{m:x}")).collect() };
+            let sprite: String = if ps_words.sprite.iter().all(|&m| m == 0) { "-".into() } else { ps_words.sprite.iter().map(|m| format!("{m:04x}")).collect() };
+            if !ps_words.fp16.iter().all(|&m| m == 0) {
+                // A fifth field only for a 16-bit interpolant (two hex digits each).
+                let fp16: String = ps_words.fp16.iter().map(|m| format!("{m:02x}")).collect();
+                w.push(format!("p{flags}.{cyl}.{pass}.{sprite}.{fp16}"));
+            } else if sprite != "-" {
+                w.push(format!("p{flags}.{cyl}.{pass}.{sprite}"));
+            } else if pass != "-" {
+                w.push(format!("p{flags}.{cyl}.{pass}"));
+            } else {
+                w.push(format!("p{flags}.{cyl}"));
+            }
         }
         // One token only for a stage that meets samples (the key of a one-sample stage is as it was): `r1` Multi, `r2` PerSample.
         match sample_mode {
@@ -8327,18 +8535,45 @@ impl Spec {
         }
         let mut ps_words = PsWords::default();
         if let Some(w) = rest.and_then(|w| w.strip_prefix('p')) {
-            let (ulc, cyl) = w.split_once('.')?;
+            let (ulc, rest_fields) = w.split_once('.')?;
+            let mut fields = rest_fields.split('.');
+            let (cyl, pass, sprite, fp16) = (fields.next()?, fields.next(), fields.next(), fields.next());
+            if fields.next().is_some() {
+                return None;
+            }
             let flags = match ulc {
                 "0" => 0,
                 "1" => 1,
                 "2" => 2,
                 "3" => 3,
+                "4" => 4,
+                "5" => 5,
+                "6" => 6,
+                "7" => 7,
                 _ => return None,
             };
             ps_words.pos_ulc = flags & 1 != 0;
             ps_words.front_all_bits = flags & 2 != 0;
+            ps_words.pos_center = flags & 4 != 0;
             if cyl != "-" {
                 ps_words.cyl_wrap = cyl.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<Vec<u8>>>()?;
+            }
+            if let Some(pass) = pass.filter(|&p| p != "-") {
+                ps_words.passthrough = pass.chars().map(|c| c.to_digit(16).filter(|&d| d <= 2).map(|d| d as u8)).collect::<Option<Vec<u8>>>()?;
+            }
+            if let Some(fp16) = fp16 {
+                let digits: Vec<char> = fp16.chars().collect();
+                if digits.len() % 2 != 0 {
+                    return None;
+                }
+                ps_words.fp16 = digits.chunks(2).map(|c| u8::from_str_radix(&c.iter().collect::<String>(), 16).ok()).collect::<Option<Vec<u8>>>()?;
+            }
+            if let Some(sprite) = sprite.filter(|&p| p != "-") {
+                let digits: Vec<char> = sprite.chars().collect();
+                if digits.len() % 4 != 0 {
+                    return None;
+                }
+                ps_words.sprite = digits.chunks(4).map(|c| u16::from_str_radix(&c.iter().collect::<String>(), 16).ok()).collect::<Option<Vec<u16>>>()?;
             }
             // Only a form that is not the default has words of its own.
             if ps_words.is_default() {
@@ -10432,7 +10667,11 @@ mod tests {
             PsWords { pos_ulc: false, cyl_wrap: vec![0xF, 0, 5], ..PsWords::default() },
             PsWords { pos_ulc: true, cyl_wrap: vec![3, 0, 0], ..PsWords::default() },
             PsWords { front_all_bits: true, ..PsWords::default() },
-            PsWords { pos_ulc: true, front_all_bits: true, cyl_wrap: vec![0, 9] },
+            PsWords { pos_ulc: true, front_all_bits: true, cyl_wrap: vec![0, 9], ..PsWords::default() },
+            PsWords { sprite: vec![0, SPRITE_ON | SPRITE_TOP_1 | 2 | 3 << 3 | 4 << 6 | 1 << 9, 0], ..PsWords::default() },
+            PsWords { sprite: vec![SPRITE_ON | 0x4 << 0], passthrough: vec![0, 2], ..PsWords::default() },
+            PsWords { passthrough: vec![0, 1, 2], ..PsWords::default() },
+            PsWords { cyl_wrap: vec![3, 0, 0], passthrough: vec![0, 2, 1], pos_ulc: true, ..PsWords::default() },
         ] {
             let mut s = plain.clone();
             s.ps_words = words.clone();
@@ -10448,6 +10687,11 @@ mod tests {
         assert_eq!(zeros.to_words(), plain.to_words());
         assert_eq!(hash(&zeros), hash(&plain));
         assert_eq!(Spec::from_words(&format!("{} p0.-", plain.to_words())), None);
+        // A passthrough field of zeros is the default, and a form past 2 names none.
+        assert_eq!(Spec::from_words(&format!("{} p0.-.00", plain.to_words())), None);
+        assert_eq!(Spec::from_words(&format!("{} p0.-.3", plain.to_words())), None);
+        assert_eq!(Spec::from_words(&format!("{} p0.-.-.0000", plain.to_words())), None);
+        assert_eq!(Spec::from_words(&format!("{} p0.-.-.800", plain.to_words())), None);
     }
 
     /// POS_FLOAT_ULC 1 (`PsWords::pos_ulc`): POS_X_FLOAT and POS_Y_FLOAT (SPI_PS_INPUT_ADDR bits 8 and 9) are FragCoord minus a half
@@ -10564,8 +10808,126 @@ mod tests {
         // Without VK_KHR_fragment_shader_barycentric: refused by name.
         spec.barycentric = false;
         assert_eq!(translate(&code, &plan, &spec).err().as_deref(), Some(CYL_WRAP_UNOFFERED));
+        // Through the geometry stage (`Spec::bary_gs`, locations free for it): taken, the per-vertex values are three flat inputs of each location.
         spec.bary_gs = true;
-        assert_eq!(translate(&code, &plan, &spec).err().as_deref(), Some(CYL_WRAP_UNOFFERED));
+        let through_gs = translate(&code, &plan, &spec).unwrap();
+        assert!(through_gs.bary_gs.is_some());
+        assert_ne!(through_gs.spirv, plain.spirv);
+        assert!(count_ops(&through_gs.spirv, spirv::Op::FOrdGreaterThan) > 0);
+        // ... and refused by name when the locations do not fit: no faceted fallback.
+        let mut crowded = ps_spec(&(0..28).map(|p| (p, p != 0)).collect::<Vec<_>>());
+        crowded.barycentric = false;
+        crowded.bary_gs = true;
+        crowded.ps_words.cyl_wrap = vec![0xF];
+        let mut crowded_code: Vec<u32> = (1..28u32).map(|a| 0xc816_0002 | a << 10).collect();
+        crowded_code.extend([0xc828_0200, 0xc829_0201, 0xbf81_0000]);
+        let crowded_code = crate::decode_program(&crowded_code).unwrap();
+        let crowded_plan = crate::analysis::analyze(&crowded_code, 0, 0);
+        assert_eq!(translate(&crowded_code, &crowded_plan, &crowded).err().as_deref(), Some(CYL_WRAP_UNOFFERED));
+    }
+
+    /// OFFSET bit 5 of SPI_PS_INPUT_CNTL (`PsWords::passthrough`, RADV "Force parameter cache to be read in passthrough mode"): the input is each
+    /// vertex's raw value. `v_interp_mov` of P10 or P20 is vertex 1's or 2's value (an interpolated input gives its difference from vertex 0),
+    /// `v_interp_p1` is P10 * S + P0 and `v_interp_p2` P20 * S + D with S the instruction's own VGPR (no barycentric weights of the
+    /// built-in), the location is read per vertex, and a device without per-vertex values refuses by name. An ordinary input is as it was.
+    #[test]
+    fn passthrough_inputs_read_each_vertexs_raw_value() {
+        // v_interp_mov_f32 v5 = P10 of attribute 0 x (vsrc 0), then the two steps of an interpolation of attribute 0 z.
+        let mov = crate::decode_program(&[0xc816_0000, 0xbf81_0000]).unwrap();
+        let steps = crate::decode_program(&[0xc828_0200, 0xc829_0201, 0xbf81_0000]).unwrap();
+        let ext = |o: &Output| count_ops(&o.spirv, spirv::Op::ExtInst);
+        for (code, differs) in [(&mov, spirv::Op::FSub), (&steps, spirv::Op::ExtInst)] {
+            let plan = crate::analysis::analyze(code, 0, 0);
+            let mut spec = ps_spec(&[(0, false)]);
+            let plain = translate(code, &plan, &spec).unwrap();
+            // The default words are the plain form (must change nothing): a zero entry is no passthrough.
+            spec.ps_words.passthrough = vec![0];
+            assert_eq!(translate(code, &plan, &spec).unwrap().spirv, plain.spirv);
+            for form in [1u8, 2] {
+                spec.ps_words.passthrough = vec![form];
+                assert_eq!(per_vertex_locations(code, &spec).into_iter().collect::<Vec<_>>(), vec![0]);
+                let raw = translate(code, &plan, &spec).unwrap();
+                assert_eq!(input_locations(&raw.spirv), vec![(0, true, false)], "location 0 is read per vertex");
+                assert_ne!(raw.spirv, plain.spirv);
+                if differs == spirv::Op::FSub {
+                    assert!(count_ops(&plain.spirv, spirv::Op::FSub) > 0 && count_ops(&raw.spirv, spirv::Op::FSub) == 0, "raw vertex 1, not P10 = v1 - v0");
+                } else {
+                    // Two fused multiply-adds (one per step), no more: the plain form is the fixed-function interpolation, none at all.
+                    assert_eq!((ext(&plain), ext(&raw)), (0, 2));
+                }
+                // The raw value of each vertex is the input on every route: through the geometry stage too, refused by name with neither.
+                let mut gs = spec.clone();
+                gs.barycentric = false;
+                gs.bary_gs = true;
+                assert!(translate(code, &plan, &gs).unwrap().bary_gs.is_some());
+                gs.bary_gs = false;
+                assert_eq!(translate(code, &plan, &gs).err().as_deref(), Some(PASSTHROUGH_UNOFFERED));
+            }
+            // Words: the passthrough form is a word of its own, read back equal, and a different key from the plain one.
+            let mut s = ps_spec(&[(0, false)]);
+            s.ps_words.passthrough = vec![2];
+            assert_eq!(Spec::from_words(&s.to_words()).unwrap().ps_words, s.ps_words);
+            assert_ne!(s.to_words(), ps_spec(&[(0, false)]).to_words());
+        }
+        // Crowded locations: no free locations for the geometry-stage route, no faceted fallback.
+        let mut codes: Vec<u32> = (1..28u32).map(|a| 0xc816_0002 | a << 10).collect();
+        codes.extend([0xc828_0200, 0xc829_0201, 0xbf81_0000]);
+        let code = crate::decode_program(&codes).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let mut crowded = ps_spec(&(0..28).map(|p| (p, p != 0)).collect::<Vec<_>>());
+        crowded.barycentric = false;
+        crowded.bary_gs = true;
+        crowded.ps_words.passthrough = vec![1];
+        assert_eq!(translate(&code, &plan, &crowded).err().as_deref(), Some(PASSTHROUGH_UNOFFERED));
+    }
+
+    /// SPI_PS_INPUT_CNTL.PT_SPRITE_TEX with SPI_INTERP_CONTROL_0 (`PsWords::sprite`): each channel is 0.0, 1.0, the point coordinate's s, its t (or
+    /// 1 - t with PNT_SPRITE_TOP_1) or, for SEL_NONE, the input's own value; PointCoord (BuiltIn 16) is declared only for a stage with a sprite
+    /// input that reads it, and the input at its location only when a channel keeps its own value. An ordinary input is as it was.
+    #[test]
+    fn point_sprite_channels_are_overridden_by_the_point_coordinate() {
+        const POINT_COORD: u32 = 16;
+        // The two steps of an interpolation of attribute 0 z (channel 2).
+        let code = crate::decode_program(&[0xc828_0200, 0xc829_0201, 0xbf81_0000]).unwrap();
+        let plan = crate::analysis::analyze(&code, 0, 0);
+        let plain_spec = ps_spec(&[(0, false)]);
+        let plain = translate(&code, &plan, &plain_spec).unwrap();
+        assert_eq!(input_locations(&plain.spirv).len(), 1);
+        assert!(!has_builtin(&plain.spirv, POINT_COORD));
+        // A zero entry is no sprite: the plain module (must change nothing).
+        let mut zero = plain_spec.clone();
+        zero.ps_words.sprite = vec![0];
+        assert_eq!(translate(&code, &plan, &zero).unwrap().spirv, plain.spirv);
+        let words = |sel: u16, top: bool| SPRITE_ON | if top { SPRITE_TOP_1 } else { 0 } | sel << 6;
+        for top in [false, true] {
+            for sel in 0..5u16 {
+                let mut spec = plain_spec.clone();
+                spec.ps_words.sprite = vec![words(sel, top)];
+                let out = translate(&code, &plan, &spec).unwrap();
+                assert_eq!(has_builtin(&out.spirv, POINT_COORD), sel == 2 || sel == 3, "sel {sel}");
+                assert_eq!(input_locations(&out.spirv).len(), usize::from(sel == SPRITE_SEL_NONE), "sel {sel}: the input's own value is read for NONE only");
+                // t counts from the bottom with TOP_1: one subtraction (1 - t) in each of the two interpolation steps, none otherwise.
+                let subs = count_ops(&out.spirv, spirv::Op::FSub);
+                assert_eq!(subs, 2 * usize::from(sel == 3 && top), "sel {sel} top {top}");
+                if sel != SPRITE_SEL_NONE {
+                    assert_ne!(out.spirv, plain.spirv);
+                }
+            }
+            // The other channels of the word are not the program's channel: channel 2 reads its own override whatever they hold.
+            let mut a = plain_spec.clone();
+            a.ps_words.sprite = vec![words(2, top) | 3 | 1 << 3];
+            let mut b = plain_spec.clone();
+            b.ps_words.sprite = vec![words(2, top)];
+            assert_eq!(translate(&code, &plan, &a).unwrap().spirv, translate(&code, &plan, &b).unwrap().spirv);
+        }
+        // SEL_NONE on every channel (the word RADV writes with the overrides off): the plain module apart from nothing.
+        let mut none = plain_spec.clone();
+        none.ps_words.sprite = vec![SPRITE_ON | 4 | 4 << 3 | 4 << 6 | 4 << 9];
+        assert_eq!(translate(&code, &plan, &none).unwrap().spirv, plain.spirv);
+        // An override code past 4 is no code.
+        let mut bad = plain_spec.clone();
+        bad.ps_words.sprite = vec![words(5, false)];
+        assert!(translate(&code, &plan, &bad).is_err());
     }
 
     /// Execution modes (OpExecutionMode operands after the entry point) of a

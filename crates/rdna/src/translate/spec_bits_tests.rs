@@ -158,7 +158,7 @@ fn with_tail(base: &Spec, which: u32) -> Spec {
     s.float_mode = (which & 4 != 0).then(|| floatmode::FloatMode::from_word(0x7ff).unwrap());
     s.vgprs = (which & 8 != 0).then_some(crate::vgprs::Allocation { encoded: 20, allocated: 32, shared: 0 });
     s.tests_declare = if which & 16 != 0 { TestsDeclare::EarlyAndLateFragmentTests } else { TestsDeclare::Nothing };
-    s.ps_words = if which & 32 != 0 { PsWords { pos_ulc: true, front_all_bits: true, cyl_wrap: vec![1, 0, 15] } } else { PsWords::default() };
+    s.ps_words = if which & 32 != 0 { PsWords { pos_ulc: true, front_all_bits: true, cyl_wrap: vec![1, 0, 15], passthrough: vec![0, 2], sprite: vec![0x8000 | 2], pos_center: true, fp16: vec![0, 0x0b] } } else { PsWords::default() };
     s.vs_out = (which & 64 != 0).then_some(0x00a5_0f3c);
     s
 }
@@ -188,7 +188,7 @@ fn every_flag_and_every_trailing_word_set_at_once_round_trip_in_one_order() {
     assert_eq!(mask_of(&words), (1u64 << FLAGS.len()) - 1);
     let tail = tail_of(&words);
     assert_eq!(tail.iter().map(|w| w.chars().next().unwrap()).collect::<Vec<_>>(), TAIL_ORDER, "{words}");
-    assert_eq!(tail, ["o1.4,2.9", "a32", "m7ff", "g20.32", "t2", "p3.10f", "va50f3c"], "{words}");
+    assert_eq!(tail, ["o1.4,2.9", "a32", "m7ff", "g20.32", "t2", "p3.10f.02.8002", "va50f3c"], "{words}");
     // Every combination of the trailing words, from the spec with every flag clear and from the one with every flag set.
     for flags in [&base, &on] {
         let (mut words_seen, mut hashes_seen) = (std::collections::HashSet::new(), std::collections::HashSet::new());

@@ -219,6 +219,7 @@ fn base_spec(vertex: bool, resources: Vec<ResSpec>) -> Spec {
         vs_out: None,
         ps_out: rdna::translate::psout::PsOut::default(),
         pa_form: Default::default(),
+        alpha_fold: None,
     }
 }
 

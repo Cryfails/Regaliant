@@ -622,6 +622,7 @@ fn all_five_catalogues_use_one_audit() {
     domains.extend(wifdraw::fixdrawsc_domains());
     domains.extend(wifdraw::fixdrawsa_domains());
     domains.extend(wifdraw::draw_pops_domains());
+    domains.push(crate::gpu::native_frame::drawstate::logic_operation_domain_proof());
     domains.extend([register_domain, fixdrawsb::ATTACHMENT_EXTENT_PROOF]);
     domains.extend(crate::gpu::native_frame::images::fiximga_domains());
     domains.extend(fiximgb::DOMAINS);

@@ -191,6 +191,7 @@ fn translate_one(shader_dir: &std::path::Path, addr: u64, u: &Use) -> Result<Out
         vs_out: None,
         ps_out: crate::translate::psout::PsOut::default(),
         pa_form: Default::default(),
+        alpha_fold: None,
         stage: u.stage,
         user_sgprs: users,
         user_base,

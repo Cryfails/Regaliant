@@ -102,7 +102,8 @@ fn blend(visit: &mut DrawVisit<'_>) {
                 let known = if bits == 3 {
                     value <= 4
                 } else {
-                    matches!(value, 0..=10 | 13..=20)
+                    // BOTH_SRC_ALPHA and BOTH_INV_SRC_ALPHA (11, 12) are a factor pair in a source field (covcb2b).
+                    matches!(value, 0..=10 | 13..=20) || (matches!(shift, 0 | 16) && matches!(value, 11 | 12))
                 };
                 assert_eq!(
                     state_predicate::admit_blend_equation(&mut evaluation, control).is_ok(),

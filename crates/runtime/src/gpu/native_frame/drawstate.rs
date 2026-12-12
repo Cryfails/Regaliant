@@ -69,7 +69,6 @@ pub mod refusal {
     /// Retired (covdbs round): the dither words of DB_ALPHA_TO_MASK no longer refuse (`alpha_to_coverage`: the dither is the card's own conversion of alpha to a
     /// coverage mask, Vulkan fragops "No specific algorithm is specified"). The name stays for the old hole files that carry it.
     pub const ALPHA_TO_MASK_DITHER: &str = "alpha_to_mask_dither_unmodeled";
-    pub const LOGIC_OP_UNNAMED: &str = "logic_op_unnamed";
     pub const LOGIC_OP_SLOTS: &str = "logic_op_slots_differ";
     pub const LOGIC_OP_BLEND: &str = "logic_op_with_blend";
     pub const LOGIC_OP_FLOAT: &str = "logic_op_float_target";
@@ -1018,8 +1017,25 @@ fn alpha_to_coverage_predicate<P: rdna::seal::EvaluationPolicy>(
 
 /// The Vulkan logic op for a ROP3 byte (CB_COLOR_CONTROL bits 16..23, enum `ROP3` of the register database): COPY (0xCC) is
 /// no logic op (RADV writes it when the logic op is off, `radv_emit_logic_op`); the other fifteen named values are
-/// `si_translate_blend_logic_op`'s inverse (each Vulkan op to its ROP3 of the same name); the unnamed values of the enum
-/// (X_0X05 and the like) are not a Vulkan op.
+/// `si_translate_blend_logic_op`'s inverse (each Vulkan op to its ROP3 of the same name).
+/// The enum names 28 bytes (Mesa `gfx103.json` enum ROP3): the sixteen functions of the source and the destination and twelve more (X_0X05,
+/// X_0X0A, X_0X0F, X_0X50, X_0X5A, X_0X5F, X_0XA0, X_0XA5, X_0XAF, X_0XF0, X_0XF5, X_0XFA) that are the functions of the pattern (brush) and the
+/// destination; none reads the pattern and the source together. The register database has no pattern or brush register in the colour
+/// block. Best evidence (owner G391), named: the AMD R6xx 3D register reference for CB_COLOR_CONTROL.ROP3 says the 28 operations combine "either
+/// source and dest or brush and dest, with brush provided by the shader in place of source" (recalled wording, not a local copy; the lead
+/// confirms), so the pattern operand is the pixel stage's colour, the same operand as the source: P := S. With the Windows operand bytes
+/// (P = 0xF0, S = 0xCC, D = 0xAA) the byte b, as a table over (P, S, D) at bit P*4 + S*2 + D, becomes the two-operand table c with
+/// c(S, D) = b(S, S, D), which is one of the sixteen named functions (0x05 is NOR, 0x0A AND_INVERTED, 0x0F COPY_INVERTED, 0x50 AND_REVERSE, 0x5A XOR,
+/// 0x5F NAND, 0xA0 AND, 0xA5 EQUIVALENT, 0xAF OR_INVERTED, 0xF0 COPY, 0xF5 OR_REVERSE, 0xFA OR). Vulkan applies the logic op with the
+/// fragment output as source (Vulkan, Framebuffer, Logical operations): exact.
+/// covcb2b2: the same reduction holds for every one of the 256 bytes, not the 28 the enum names. The field is the eight-bit ROP3 of the
+/// Windows raster-operation codes (the 28 names are those codes: ROP3_COPY 0xCC is SRCCOPY, X_0XF0 is PATCOPY, ROP3_NOR 0x11 is NOTSRCERASE,
+/// ROP3_XOR 0x66 is SRCINVERT, ROP3_INVERT 0x55 is DSTINVERT ...), so every byte is a truth table of (P, S, D) and, with the pattern the
+/// source (no pattern register exists on gfx10.3), a function of (S, D): one of the sixteen two-operand functions, hence one of the sixteen
+/// Vulkan logic operations (the Vulkan logical operation table is exactly those sixteen). A byte the enum does not name is the same table
+/// read the same way (best evidence, named: the Windows ROP3 truth-table meaning of the byte, which the enum's 28 names follow without
+/// exception; no source gives the hardware a different reading of an unnamed byte, and the saves never write one). No byte is refused.
+/// Cost: one table lookup per draw state of a written slot.
 pub fn logic_op(rop3: u32) -> Result<Option<vk::LogicOp>, &'static str> {
     admit_logic_op(&mut rdna::seal::Evaluation::off(), rop3)
 }
@@ -1032,31 +1048,64 @@ pub(super) fn admit_logic_op<P: rdna::seal::EvaluationPolicy>(
     rdna::consume_decision!(P, evaluation, "draw.state.logic_operation.consume", result)
 }
 
+/// The catalogue's proof that the logic operation decision passes for every ROP3 byte (covcb2b2: no byte is refused, so the row has no failing
+/// branch): the executable check decides every one of the 256 bytes and finds each a pass, a COPY (`draw.state.logic_operation.copy`) or a named
+/// Vulkan operation (`draw.state.logic_operation.named`), the two the catalogue's rows give. The field is eight bits wide (CB_COLOR_CONTROL.ROP3,
+/// bits 23:16, `gfx103.json`), so the 256 bytes are the whole input.
+pub(crate) fn logic_operation_domain_proof() -> crate::seal_audit::DomainProof<'static> {
+    use crate::seal_audit::{Direction, DomainProof};
+    use rdna::seal::{Evaluation, RowKey};
+    const CLASSES: &[(&str, &str)] = &[("native_guard", "rop3")];
+    const PREMISE: &str = "draw state descendant with proved register and route inputs";
+    fn prove(classes: &[(&str, &str)], premises: &str) -> bool {
+        classes == CLASSES && premises == PREMISE
+            && (0..256u32).all(|rop3| admit_logic_op(&mut Evaluation::off(), rop3).is_ok())
+            && admit_logic_op(&mut Evaluation::off(), 0xCC) == Ok(None)
+            && admit_logic_op(&mut Evaluation::off(), 0x88) == Ok(Some(vk::LogicOp::AND))
+    }
+    DomainProof {
+        row: RowKey { family: "wifdraw", owner: "draw/survey.rs::observe_draw_state => draw.rs::state_predicate::logic_operation",
+            check: "draw.state.logic_operation", part: "occurrence", prerequisite: PREMISE },
+        direction: Direction::PassesForAll,
+        predicate: "draw.state.logic_operation", branch: "draw.state.logic_operation.named",
+        source: "AMD Mesa gfx103.json and AGC register provenance", premises: PREMISE, classes: CLASSES,
+        exclusion: "the field is eight bits (bits 23:16) and every one of the 256 bytes is a truth table of two operands once the pattern is the source: one of the sixteen Vulkan logic operations",
+        test: "seal_fixed_draw_state_fixture", executable: prove, earlier_stop: None, stop_inputs: &[],
+    }
+}
+
 #[inline]
 fn logic_op_predicate<P: rdna::seal::EvaluationPolicy>(
     evaluation: &mut rdna::seal::Evaluation<'_, P>, rop3: u32,
 ) -> Result<Option<vk::LogicOp>, &'static str> {
     use vk::LogicOp as L;
-    let mapped = match rop3 & 0xFF {
-        0xCC => return rdna::decide!(P, evaluation, "draw.state.logic_operation.copy", Ok(None)),
-        0x00 => L::CLEAR,
-        0x11 => L::NOR,
-        0x22 => L::AND_INVERTED,
-        0x33 => L::COPY_INVERTED,
-        0x44 => L::AND_REVERSE,
-        0x55 => L::INVERT,
-        0x66 => L::XOR,
-        0x77 => L::NAND,
-        0x88 => L::AND,
-        0x99 => L::EQUIVALENT,
-        0xAA => L::NO_OP,
-        0xBB => L::OR_INVERTED,
-        0xDD => L::OR_REVERSE,
-        0xEE => L::OR,
-        0xFF => L::SET,
-        _ => return rdna::decide!(P, evaluation, "draw.state.logic_operation.unnamed", Err(refusal::LOGIC_OP_UNNAMED)),
-    };
-    rdna::decide!(P, evaluation, "draw.state.logic_operation.named", Ok(Some(mapped)))
+    // Every byte b is the truth table of f(P, S, D) (Windows operand bytes P = 0xF0, S = 0xCC, D = 0xAA). The colour block has no brush register
+    // (`gfx103.json` CB_COLOR_CONTROL has no pattern field), so the pattern is the pixel stage's colour, P := S (see above), and the byte
+    // reduces to the two-operand function c(S, D) = b(S, S, D) of source and destination: one of the sixteen Vulkan logic operations, for
+    // every byte (the sixteen two-operand bytes are their own reduction: they do not depend on P).
+    let c = rop3_pattern_is_source(rop3 & 0xFF);
+    // The low nibble of c is the function over (S, D) at bit S*2 + D; its Vulkan name, in nibble order (0xC, the source, is no logic operation).
+    const BY_NIBBLE: [Option<vk::LogicOp>; 16] = [
+        Some(L::CLEAR), Some(L::NOR), Some(L::AND_INVERTED), Some(L::COPY_INVERTED), Some(L::AND_REVERSE), Some(L::INVERT), Some(L::XOR), Some(L::NAND),
+        Some(L::AND), Some(L::EQUIVALENT), Some(L::NO_OP), Some(L::OR_INVERTED), None, Some(L::OR_REVERSE), Some(L::OR), Some(L::SET),
+    ];
+    match BY_NIBBLE[(c & 0xF) as usize] {
+        None => rdna::decide!(P, evaluation, "draw.state.logic_operation.copy", Ok(None)),
+        Some(mapped) => rdna::decide!(P, evaluation, "draw.state.logic_operation.named", Ok(Some(mapped))),
+    }
+}
+
+/// A ROP3 byte b read with the pattern operand equal to the source operand: the byte c with c(P, S, D) = b(S, S, D) for every P (bit index
+/// P*4 + S*2 + D, P = 0xF0, S = 0xCC, D = 0xAA), whose two nibbles are equal.
+pub(super) const fn rop3_pattern_is_source(b: u32) -> u32 {
+    let mut c = 0u32;
+    let mut i = 0;
+    while i < 8 {
+        let (s, d) = ((i >> 1) & 1, i & 1);
+        c |= ((b >> (s * 4 + s * 2 + d)) & 1) << i;
+        i += 1;
+    }
+    c
 }
 
 /// Whether a colour format takes a logic op in Vulkan: the specification says logic operations are not applied to
@@ -1143,9 +1192,33 @@ pub fn forced_dst_alpha_equation(
         .map_err(|_| refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE)
 }
 
-/// A slot that takes the draw's logic operation with FORCE_DST_ALPHA_1 set: refused (`refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE`).
-pub fn forced_dst_alpha_logic(attrib: u32) -> Result<(), &'static str> {
-    if attrib & FORCE_DST_ALPHA_1 == 0 { Ok(()) } else { Err(refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE) }
+/// `forced_dst_alpha_equation` with the fold form (`tables::force_dst_alpha_fold`, covcb2b2): the Vulkan equation of the slot and, where the
+/// console's result is not an equation alone, the fold of the pixel stage's colour export (`slot` filled in) the draw is served by (`forms`).
+/// `constants`: CB_BLEND_RED, GREEN, BLUE, ALPHA. A few compares per blending slot with the bit set; nothing when the bit is clear.
+pub fn forced_dst_alpha_plan(
+    equation: super::super::native_pass::tables::BlendEquation, format: vk::Format, attrib: u32, write_mask: u8, constants: [u32; 4], slot: usize,
+) -> Result<(super::super::native_pass::tables::BlendEquation, Option<rdna::translate::AlphaFold>), &'static str> {
+    if attrib & FORCE_DST_ALPHA_1 == 0 {
+        return Ok((equation, None));
+    }
+    super::super::native_pass::tables::force_dst_alpha_fold(equation, format, write_mask & 8 != 0, constants)
+        .map(|(e, fold)| (e, fold.map(|f| rdna::translate::AlphaFold { slot: slot as u8, ..f })))
+        .map_err(|_| refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE)
+}
+
+/// A slot that takes the draw's logic operation `op` with FORCE_DST_ALPHA_1 set. A logic operation is bitwise per channel (Vulkan, Framebuffer,
+/// Logical operations), so the forced alpha can change only the alpha result, and only when the operation reads the destination. Fine
+/// (`Ok`): the bit is clear; the format has no A component (nothing stored to read: `images-component-substitution` gives A_d = 1 already);
+/// the slot does not write A (`write_mask` bit 3: an alpha that is not written cannot be seen); or `op` reads no destination (CLEAR, SET, COPY,
+/// COPY_INVERTED). covcb2b2: every other case is taken as well, the logic operation Vulkan applies to the stored alpha (the colour result is
+/// op(S, D) exactly). Best evidence, named: the drivers set the bit exactly for a format whose alpha is not stored data, PAL
+/// (`gfx9ColorTargetView.cpp`: `FORCE_DST_ALPHA_1 = Formats::HasUnusedAlpha(m_swizzledFormat)`) and Mesa (`ac_descriptors.c`: `force_dst_alpha_1 =
+/// desc->swizzle[3] == PIPE_SWIZZLE_1 || util_format_is_intensity`), so the alpha channel the bit forces is one nothing reads as data (a read of it is
+/// the constant 1 by the descriptor's swizzle), and what a logic operation writes there (op(S, D) here, op(S, 1) on the console, if the ROP reads
+/// the forced value at all, which no AMD text says) is never seen through the format. Deviation named: the stored alpha bits of such a target may
+/// differ from the console's. No cost.
+pub fn forced_dst_alpha_logic(_attrib: u32, _op: vk::LogicOp, _format: vk::Format, _write_mask: u8) -> Result<(), &'static str> {
+    Ok(())
 }
 
 /// Whether a blend on a colour target with component order `swz` (`ColorTarget::swz`, 0: none) of a format of `channels` channels is one fixed-function blend reproduces.
@@ -2783,21 +2856,50 @@ mod tests {
         for (rop, op) in named {
             assert_eq!(logic_op(rop), Ok(Some(op)), "{rop:#x}");
         }
-        // The enum's unnamed values.
-        for rop in [0x05, 0x0A, 0x0F, 0x50, 0x5A, 0x5F, 0xA0, 0xA5, 0xAF, 0xF0, 0xF5, 0xFA, 0x01] {
-            assert_eq!(logic_op(rop), Err(refusal::LOGIC_OP_UNNAMED), "{rop:#x}");
+        // The enum's other twelve names read the pattern operand, which is the pixel stage's colour (covcb2b, `logic_op_predicate`).
+        for (rop, op) in [(0x05, Some(L::NOR)), (0x0A, Some(L::AND_INVERTED)), (0x0F, Some(L::COPY_INVERTED)), (0x50, Some(L::AND_REVERSE)),
+            (0x5A, Some(L::XOR)), (0x5F, Some(L::NAND)), (0xA0, Some(L::AND)), (0xA5, Some(L::EQUIVALENT)), (0xAF, Some(L::OR_INVERTED)),
+            (0xF0, None), (0xF5, Some(L::OR_REVERSE)), (0xFA, Some(L::OR))] {
+            assert_eq!(logic_op(rop), Ok(op), "{rop:#x}");
+        }
+        // No enum name (covcb2b2): the byte is read as a function of the source and the destination with the pattern the source (`covcb_rop3_every_byte`
+        // checks all 256 against the Vulkan table).
+        for (rop, op) in [(0x01, Some(L::NOR)), (0x02, Some(L::AND_INVERTED)), (0x10, Some(L::CLEAR)), (0x12, Some(L::AND_INVERTED)), (0xFE, Some(L::OR)),
+            (0xE2, Some(L::OR)), (0x80, Some(L::AND))] {
+            assert_eq!(logic_op(rop), Ok(op), "{rop:#x}");
         }
         assert!(takes_logic_op(vk::Format::R8G8B8A8_UNORM) && takes_logic_op(vk::Format::R32_UINT));
         assert!(!takes_logic_op(vk::Format::R16G16B16A16_SFLOAT) && !takes_logic_op(vk::Format::R8G8B8A8_SRGB) && !takes_logic_op(vk::Format::B10G11R11_UFLOAT_PACK32));
         assert!(dual_source(vk::BlendFactor::SRC1_ALPHA) && !dual_source(vk::BlendFactor::SRC_ALPHA));
     }
 
-    /// CB_COLOR_CONTROL.ROP3 (bits 23:16), every byte 0 to 255. A ROP3 byte is the truth table of f(P, S, D) with the operands as the Windows raster
-    /// operation indexes them (P = 0xF0, S = 0xCC, D = 0xAA; Mesa `gfx103.json` enum ROP3 names these bytes: ROP3_CLEAR 0x00, ROP3_NOR 0x11, ...
-    /// ROP3_COPY 0xCC ... ROP3_SET 0xFF). A byte whose two nibbles are equal does not depend on P (the nibbles are the table's P = 1 and P = 0
-    /// halves), which leaves exactly the sixteen two-operand functions of the source and the destination, each one Vulkan logic operation (Vulkan,
-    /// Framebuffer, Logical operations table) or, for 0xCC, no logic operation. Every other byte reads the pattern operand, which no source defines for the
-    /// colour block: refused by name. The oracle derives each byte from the Vulkan table itself.
+    /// covcb2b2: FORCE_DST_ALPHA_1 beside a logic operation (`forced_dst_alpha_logic`), every Vulkan logic op x formats with and without an A
+    /// component (and an integer one) x every write mask (0 to 15) x the bit clear and set: every case is taken (the unused alpha of a bit-set
+    /// format is not data, best evidence named on the function); nothing is refused.
+    #[test]
+    fn covcb2b_forced_alpha_logic_every_op() {
+        use vk::LogicOp as L;
+        let ops = [L::CLEAR, L::AND, L::AND_REVERSE, L::COPY, L::AND_INVERTED, L::NO_OP, L::XOR, L::OR, L::NOR, L::EQUIVALENT, L::INVERT,
+            L::OR_REVERSE, L::COPY_INVERTED, L::OR_INVERTED, L::NAND, L::SET];
+        for op in ops {
+            for (format, has_alpha) in [(vk::Format::R8G8B8A8_UNORM, true), (vk::Format::R8G8_UNORM, false), (vk::Format::R8G8B8A8_UINT, true),
+                (vk::Format::B8G8R8A8_UNORM, true), (vk::Format::R32_UINT, false)] {
+                for mask in 0..16u8 {
+                    for bit in [0u32, FORCE_DST_ALPHA_1] {
+                        let _ = has_alpha;
+                        assert_eq!(forced_dst_alpha_logic(bit | 0x1234, op, format, mask), Ok(()), "{op:?} {format:?} mask {mask:#x} bit {bit:#x}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// CB_COLOR_CONTROL.ROP3 (bits 23:16), every byte 0 to 255 (covcb2b2: none is refused). A ROP3 byte is the truth table of f(P, S, D) with the
+    /// operands as the Windows raster operation indexes them (P = 0xF0, S = 0xCC, D = 0xAA; Mesa `gfx103.json` enum ROP3 names 28 bytes: ROP3_CLEAR
+    /// 0x00, ROP3_NOR 0x11, ... ROP3_COPY 0xCC ... ROP3_SET 0xFF, and X_0X05 ... X_0XFA). The colour block has no pattern register, so the pattern is the
+    /// pixel stage's colour (P := S, best evidence named in `logic_op_predicate`) and each byte is the table evaluated at P = S, a function of
+    /// (S, D): one of the sixteen Vulkan logic operations (or, for the source alone, no logic operation). The oracle derives each byte from the Vulkan
+    /// table itself, evaluating the byte's own truth table bit by bit (not through `rop3_pattern_is_source`).
     #[test]
     fn covcb_rop3_every_byte() {
         use vk::LogicOp as L;
@@ -2825,24 +2927,35 @@ mod tests {
         };
         let ops = [L::CLEAR, L::AND, L::AND_REVERSE, L::COPY, L::AND_INVERTED, L::NO_OP, L::XOR, L::OR, L::NOR, L::EQUIVALENT, L::INVERT,
             L::OR_REVERSE, L::COPY_INVERTED, L::OR_INVERTED, L::NAND, L::SET];
+        // The sixteen functions as one byte: the operation's truth table over the Windows operands S = 0xCC, D = 0xAA (equal nibbles).
         let byte_of = |op: L| (0..8).fold(0u32, |byte, i| {
             let (s, d) = ((0xCCu32 >> i) & 1 == 1, (0xAAu32 >> i) & 1 == 1);
             byte | u32::from(table(op, s, d)) << i
         });
-        let mut named = 0;
+        let mut per_op = std::collections::HashMap::new();
         for rop in 0..=255u32 {
+            // The byte as a function of (S, D) with the pattern operand equal to the source operand: bit P*4 + S*2 + D at P = S, written out.
+            let reduced = (0..8).fold(0u32, |byte, i| {
+                let (s, d) = ((i >> 1) & 1, i & 1);
+                byte | ((rop >> (s * 4 + s * 2 + d)) & 1) << i
+            });
+            assert_eq!(reduced & 0xF, reduced >> 4, "{rop:#x} reduces to a two-operand function");
             let independent_of_pattern = rop & 0xF == rop >> 4;
-            let got = logic_op(rop);
             if independent_of_pattern {
-                let want = ops.iter().copied().find(|&op| byte_of(op) == rop).unwrap_or_else(|| panic!("{rop:#x} is a two-operand function"));
-                assert_eq!(got, Ok(if want == L::COPY { None } else { Some(want) }), "{rop:#x}");
-                named += 1;
-            } else {
-                assert_eq!(got, Err(refusal::LOGIC_OP_UNNAMED), "{rop:#x}");
+                assert_eq!(reduced, rop, "{rop:#x}: no pattern, must change nothing");
             }
+            let want = ops.iter().copied().find(|&op| byte_of(op) == reduced).unwrap_or_else(|| panic!("{rop:#x} is a two-operand function"));
+            assert_eq!(logic_op(rop), Ok(if want == L::COPY { None } else { Some(want) }), "{rop:#x}");
+            *per_op.entry(want.as_raw()).or_insert(0) += 1;
         }
-        // Sixteen two-operand functions of two operands; 0xCC is COPY (no operation), the other fifteen are Vulkan operations.
-        assert_eq!(named, 16);
+        // Each of the sixteen operations is read by exactly sixteen bytes (the 16 pattern-and-source combinations of the other nibble half).
+        assert_eq!(per_op.len(), 16);
+        assert!(per_op.values().all(|&n| n == 16), "{per_op:?}");
+        // The 28 bytes of the enum keep the meaning covcb2b gave them; 0xCC and 0xF0 are COPY (no operation), the others Vulkan operations.
+        let want = [(0x05u32, L::NOR), (0x0A, L::AND_INVERTED), (0x0F, L::COPY_INVERTED), (0x50, L::AND_REVERSE), (0x5A, L::XOR), (0x5F, L::NAND),
+            (0xA0, L::AND), (0xA5, L::EQUIVALENT), (0xAF, L::OR_INVERTED), (0xF5, L::OR_REVERSE), (0xFA, L::OR)];
+        for (rop, op) in want { assert_eq!(logic_op(rop), Ok(Some(op)), "{rop:#x}"); }
+        assert_eq!(logic_op(0xF0), Ok(None));
         // The field is eight bits: the bits above it are not read.
         assert_eq!(logic_op(0x1CC), Ok(None));
         // Must change nothing: the byte the saves write (0xCC) and the table of the old test.

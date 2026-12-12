@@ -1035,6 +1035,7 @@ fn store_program(dim: u32, res: rdna::translate::ImageDim) -> StoreProg {
         ps_out: rdna::translate::psout::PsOut::default(),
         pa_form: Default::default(),
         partial_tail: false,
+        alpha_fold: None,
     };
     let out = tr::translate(&code, &plan, &spec).expect("the program translates");
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);

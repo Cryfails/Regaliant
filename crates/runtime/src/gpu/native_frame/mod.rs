@@ -27,6 +27,8 @@ pub mod readinplace;
 pub mod census;
 #[cfg(test)]
 mod cmdscan;
+#[cfg(test)]
+mod fold_scan;
 pub mod draw;
 mod pm4_min;
 pub mod fmtbuf;

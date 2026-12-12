@@ -7475,6 +7475,147 @@ pub fn exports_no_write(insts: &[Inst]) -> bool {
     insts.iter().any(export_writes_nothing)
 }
 
+/// `x` as the blender reads it for an attachment of the fold's clamp (`AlphaFold::clamp`): unchanged for a floating-point attachment, else a NaN is 0
+/// (its conversion to a normalized value: `x == x` is false for it) and the value is clamped to [0, 1] (UNORM, sRGB) or [-1, 1] (SNORM). Vulkan,
+/// Framebuffer, Blending: "the components of the source and destination values and blend factors are each clamped to [0,1] or [-1,1] respectively".
+fn fold_clamp<H: EmissionHook>(tr: &mut T<'_, H>, clamp: u8, x: Word) -> R<Word> {
+    if clamp == 0 {
+        return Ok(x);
+    }
+    let f = tr.t.f32;
+    let bt = tr.t.bool_;
+    let (zero, one) = (tr.f(0.0), tr.f(1.0));
+    let ordered = e(tr.b.f_ord_equal(bt, None, x, x))?;
+    let x = e(tr.b.select(f, None, ordered, x, zero))?;
+    let lo = if clamp == 2 { tr.f(-1.0) } else { zero };
+    let below = tr.glsl2(f, GLOp::FMin, x, one)?;
+    tr.glsl2(f, GLOp::FMax, below, lo)
+}
+
+/// The colour output of a slot under `Spec::alpha_fold` (`super::AlphaFold`): `cs` (R, G, B, A, floats) becomes the output the draw blends with the alpha
+/// equation (ONE, ZERO, ADD). With A the exported alpha (clamped, a NaN 0, `fold_clamp`), A1 the alpha of the program's second export `sec` (R, G, B, A of
+/// export 1, clamped the same way), fs and fd the folded factors (`constant + slope * A + second * A1`): ADD A * fs + fd, SUBTRACT A * fs - fd,
+/// REVERSE_SUBTRACT fd - A * fs, MIN min(A, 1), MAX max(A, 1) (Vulkan, Framebuffer, Blending, the blend operations with the destination alpha 1), PASS A.
+/// R, G and B (clamped) are multiplied by the colour factor the fold takes over: `rgb_saturate` min(A, 0), the SRC_ALPHA_SATURATE factor min(A, 1 - A_d)
+/// with A_d = 1, or `rgb_mul` (A, 1 - A, the clamped second export's colour or alpha, or one minus it). The result is the carry, the colour and alpha before
+/// the fold, when `carry` (the second source of slot 0). Cost: at most a few dozen scalar operations per fold export, none for a stage with no fold.
+fn fold_alpha<H: EmissionHook>(tr: &mut T<'_, H>, fold: super::AlphaFold, slot: u32, cs: &mut [Word], sec: Option<[Word; 4]>) -> R<Option<[Word; 4]>> {
+    use super::{FoldOp, FoldRgb};
+    let f = tr.t.f32;
+    let bt = tr.t.bool_;
+    let (zero, one) = (tr.f(0.0), tr.f(1.0));
+    if fold.encodes(slot) {
+        // The sRGB transfer function (Vulkan, Textures, sRGB transfer functions) of R, G and B clamped to [0, 1] (a NaN is 0): 12.92 c up to
+        // 0.0031308, else 1.055 c^(1/2.4) - 0.055. The alpha is not encoded.
+        let (k_low, k_a, k_b, k_pow, knee) = (tr.f(12.92), tr.f(1.055), tr.f(0.055), tr.f(1.0 / 2.4), tr.f(0.0031308));
+        for c in cs.iter_mut().take(3) {
+            let ordered = e(tr.b.f_ord_equal(bt, None, *c, *c))?;
+            let x = e(tr.b.select(f, None, ordered, *c, zero))?;
+            let below = tr.glsl2(f, GLOp::FMin, x, one)?;
+            let x = tr.glsl2(f, GLOp::FMax, below, zero)?;
+            let low = e(tr.b.f_mul(f, None, x, k_low))?;
+            let powered = tr.glsl2(f, GLOp::Pow, x, k_pow)?;
+            let scaled = e(tr.b.f_mul(f, None, powered, k_a))?;
+            let high = e(tr.b.f_sub(f, None, scaled, k_b))?;
+            let is_low = e(tr.b.f_ord_less_than_equal(bt, None, x, knee))?;
+            *c = e(tr.b.select(f, None, is_low, low, high))?;
+        }
+    }
+    if !fold.folds(slot) {
+        return Ok(None);
+    }
+    let a = fold_clamp(tr, fold.clamp, cs[3])?;
+    let a1 = match sec {
+        Some(s) => Some(fold_clamp(tr, fold.clamp, s[3])?),
+        None => None,
+    };
+    // The exported colour as the blender reads it, needed by the colour factor the fold takes over and by the carry.
+    let wants_colour = fold.carry || fold.rgb_saturate || fold.rgb_mul != FoldRgb::None;
+    let mut pre = [cs[0], cs[1], cs[2]];
+    if wants_colour {
+        for c in pre.iter_mut() {
+            *c = fold_clamp(tr, fold.clamp, *c)?;
+        }
+    }
+    let carried = fold.carry.then(|| [pre[0], pre[1], pre[2], a]);
+    // The factor of R, G and B the fold applies (the blend's source colour factor the draw now has as ONE).
+    let mul: Option<[Word; 3]> = if fold.rgb_saturate {
+        let m = tr.glsl2(f, GLOp::FMin, a, zero)?;
+        Some([m, m, m])
+    } else {
+        let one_minus = |tr: &mut T<'_, H>, x: Word| e(tr.b.f_sub(tr.t.f32, None, one, x));
+        match (fold.rgb_mul, sec) {
+            (FoldRgb::None, _) => None,
+            (FoldRgb::SrcAlpha, _) => Some([a; 3]),
+            (FoldRgb::OneMinusSrcAlpha, _) => {
+                let m = one_minus(tr, a)?;
+                Some([m; 3])
+            }
+            (kind, Some(s)) => {
+                let clamped = [fold_clamp(tr, fold.clamp, s[0])?, fold_clamp(tr, fold.clamp, s[1])?, fold_clamp(tr, fold.clamp, s[2])?];
+                let a1 = a1.unwrap_or(zero);
+                match kind {
+                    FoldRgb::Src1Color => Some(clamped),
+                    FoldRgb::OneMinusSrc1Color => Some([one_minus(tr, clamped[0])?, one_minus(tr, clamped[1])?, one_minus(tr, clamped[2])?]),
+                    FoldRgb::Src1Alpha => Some([a1; 3]),
+                    _ => {
+                        let m = one_minus(tr, a1)?;
+                        Some([m; 3])
+                    }
+                }
+            }
+            (_, None) => return Err("an alpha fold that reads the second export without it".into()),
+        }
+    };
+    if let Some(mul) = mul {
+        for k in 0..3 {
+            cs[k] = e(tr.b.f_mul(f, None, pre[k], mul[k]))?;
+        }
+    }
+    let factor = |tr: &mut T<'_, H>, k: super::FoldFactor| -> R<Word> {
+        let mut v = tr.f(f32::from_bits(k.constant));
+        if k.slope << 1 != 0 {
+            let s = tr.f(f32::from_bits(k.slope));
+            let m = e(tr.b.f_mul(f, None, s, a))?;
+            v = e(tr.b.f_add(f, None, v, m))?;
+        }
+        if k.second << 1 != 0 {
+            let s = tr.f(f32::from_bits(k.second));
+            let m = e(tr.b.f_mul(f, None, s, a1.ok_or("an alpha fold that reads the second export without it")?))?;
+            v = e(tr.b.f_add(f, None, v, m))?;
+        }
+        Ok(v)
+    };
+    cs[3] = match fold.op {
+        FoldOp::Pass => cs[3],
+        FoldOp::Min => tr.glsl2(f, GLOp::FMin, a, one)?,
+        FoldOp::Max => tr.glsl2(f, GLOp::FMax, a, one)?,
+        op => {
+            let (fs, fd) = (factor(tr, fold.src)?, factor(tr, fold.dst)?);
+            let t = e(tr.b.f_mul(f, None, a, fs))?;
+            match op {
+                FoldOp::Add => e(tr.b.f_add(f, None, t, fd))?,
+                FoldOp::Subtract => e(tr.b.f_sub(f, None, t, fd))?,
+                _ => e(tr.b.f_sub(f, None, fd, t))?,
+            }
+        }
+    };
+    Ok(carried)
+}
+
+/// A private four-float variable of the fold form (`T::fold_second`, `T::fold_inputs`).
+fn fold_private<H: EmissionHook>(tr: &mut T<'_, H>) -> Word {
+    let pt = tr.b.type_pointer(None, StorageClass::Private, tr.t.v4f);
+    tr.global_var(pt, StorageClass::Private)
+}
+
+/// The four floats of a private four-float variable of the fold form.
+fn fold_load<H: EmissionHook>(tr: &mut T<'_, H>, var: Word) -> R<[Word; 4]> {
+    let v = e(tr.b.load(tr.t.v4f, None, var, None, []))?;
+    let f = tr.t.f32;
+    Ok([e(tr.b.composite_extract(f, None, v, [0]))?, e(tr.b.composite_extract(f, None, v, [1]))?, e(tr.b.composite_extract(f, None, v, [2]))?, e(tr.b.composite_extract(f, None, v, [3]))?])
+}
+
 pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     if tr.strict_pops {
         super::emit::export_fields(ins, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;
@@ -7569,7 +7710,40 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
             // The dual-source form (`mrt_dual`) declares outputs for slots 0 and 1 only: a later slot's export has no output (the draw
             // names a bound, written target of one as a refusal before it asks for the form).
             let dual = super::mrt_dual(&tr.spec.mrt);
-            let classes: &[u8] = if dual && tgt >= 2 { &[] } else { super::mrt_slot_classes(&mrt) };
+            // A fold form (`Spec::alpha_fold`) that consumes the second export itself or makes the second source (`MRT_SRC1_FOLDED`) is a dual-source
+            // layout whose slot 1 has no output of its own.
+            let folded = tr.spec.mrt[1].class == super::MRT_SRC1_FOLDED;
+            let classes: &[u8] = if dual && (tgt >= 2 || (folded && tgt >= 1)) { &[] } else { super::mrt_slot_classes(&mrt) };
+            let fold_set = tr.spec.alpha_fold;
+            let second_used = fold_set.is_some_and(|set| set.second_used());
+            // The second export of a fold form that reads it (`AlphaFold::second_used`): its colour is kept for the folds, and a fold of slot 0 that
+            // was already exported (slot 0 before slot 1) is made again with it (`fold_alpha`); one exported later reads it at its own export.
+            if second_used && tgt == 1 {
+                let mut c4: Vec<Word> = comps.clone();
+                while c4.len() < 4 {
+                    c4.push(tr.f(0.0));
+                }
+                let sec = [c4[0], c4[1], c4[2], c4[3]];
+                let var = match tr.fold_second {
+                    Some(v) => v,
+                    None => {
+                        let v = fold_private(tr);
+                        tr.fold_second = Some(v);
+                        v
+                    }
+                };
+                let both = e(tr.b.composite_construct(tr.t.v4f, None, sec))?;
+                tr.guarded(act, &mut |tr| ok(tr.b.store(var, both, None, [])))?;
+                let (input, out0) = (tr.fold_inputs.get(&0).copied(), tr.out_mrt.get(&0).map(|x| x.1));
+                if let (Some(member), Some(input), Some(out0)) = (fold_set.and_then(|set| set.get(0)), input, out0) {
+                    if member.second_used() {
+                        let mut raw = fold_load(tr, input)?;
+                        fold_alpha(tr, member, 0, &mut raw, Some(sec))?;
+                        let v = e(tr.b.composite_construct(tr.t.v4f, None, raw))?;
+                        tr.guarded(act, &mut |tr| ok(tr.b.store(out0, v, None, [])))?;
+                    }
+                }
+            }
             let multi = super::mrt_multi(&mrt);
             let base = if classes.is_empty() { 0 } else { tr.mrt_at[tgt as usize] };
             tr.mrt_mask |= 1 << tgt;
@@ -7623,6 +7797,31 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                     }
                     continue;
                 }
+                // The alpha fold form (`Spec::alpha_fold`): the slot's float output carries the alpha the console's blender gives.
+                let mut carried = None;
+                if ty == tr.t.v4f && let Some(fold) = fold_set.and_then(|set| set.get(tgt)) {
+                    let sec = if fold.second_used() {
+                        // The program's second export, if it was exported before this one (else its export makes the fold again, above).
+                        let raw = [cs[0], cs[1], cs[2], cs[3]];
+                        let var = match tr.fold_inputs.get(&tgt) {
+                            Some(&v) => v,
+                            None => {
+                                let v = fold_private(tr);
+                                tr.fold_inputs.insert(tgt, v);
+                                v
+                            }
+                        };
+                        let kept = e(tr.b.composite_construct(tr.t.v4f, None, raw))?;
+                        tr.guarded(act, &mut |tr| ok(tr.b.store(var, kept, None, [])))?;
+                        match tr.fold_second {
+                            Some(v) => Some(fold_load(tr, v)?),
+                            None => Some([tr.f(0.0); 4]),
+                        }
+                    } else {
+                        None
+                    };
+                    carried = fold_alpha(tr, fold, tgt, &mut cs, sec)?;
+                }
                 let mut v = e(tr.b.composite_construct(ty, None, cs))?;
                 if let Some(pv) = tr.probe_var {
                     let pu = e(tr.b.load(tr.t.u32, None, pv, None, []))?;
@@ -7637,6 +7836,22 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                     };
                 }
                 tr.guarded(act, &mut |tr| ok(tr.b.store(var, v, None, [])))?;
+                if let Some(carry) = carried.filter(|_| dual && tgt == 0) {
+                    // The second source of slot 0 (Location 0, Index 1; the dual form's slot 1 output): the exported colour and alpha before the fold,
+                    // which the draw's SRC1 colour factors read in place of the folded export of the first output.
+                    // `out_mrt` at slot 1 holds its variable (no other export of the form has an output there).
+                    let second = match tr.out_mrt.get(&1).copied() {
+                        Some((_, var)) => var,
+                        None => {
+                            let var = tr.output(tr.t.v4f, None, Some(base));
+                            tr.b.decorate(var, spirv::Decoration::Index, [Operand::LiteralBit32(1)]);
+                            tr.out_mrt.insert(1, (tr.t.v4f, var));
+                            var
+                        }
+                    };
+                    let both = e(tr.b.composite_construct(tr.t.v4f, None, carry))?;
+                    tr.guarded(act, &mut |tr| ok(tr.b.store(second, both, None, [])))?;
+                }
             }
         }
         ExportTarget::Depth => mrtz(tr, ins, &vals, act)?,

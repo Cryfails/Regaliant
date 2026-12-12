@@ -963,6 +963,54 @@ pub(super) fn ps_out_need_no_pixel(regs: &Regs, samples: u32, topology: vk::Prim
     Ok(rdna::translate::psout::PsOut { aa, bias })
 }
 
+/// CB_BLEND_RED, GREEN, BLUE and ALPHA (f32 bits): the blend constants.
+fn blend_constants(regs: &Regs) -> [u32; 4] {
+    [0x28414, 0x28418, 0x2841C, 0x28420].map(|a| targets::ctx(regs, a))
+}
+
+/// The folds of the pixel stage's colour exports a draw needs (covcb2b2, covcb2b3, `rdna::translate::AlphaFolds`): one for each written, blending slot
+/// with CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1 whose blend is not an equation alone (`drawstate::forced_dst_alpha_plan`), and one for each written slot that
+/// is an 8_8_8_8 UNORM attachment of a DEGAMMA_ENABLE draw beside a logic operation (`targets::degamma_logic`: the colour is sRGB encoded). None for
+/// every draw whose slots are served by the stored form. A fold that makes the second source (`AlphaFold::carry`) or reads the program's second export is
+/// Vulkan's second input of the blend of slot 0 only (the unit of Location 0): on a later slot it is `blend_dual_source_not_target0`. Per draw: a
+/// compare of at most 8 slots; for a slot with the bit set, the equation and its fold (a few compares).
+fn fold_need(regs: &Regs, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<rdna::translate::AlphaFolds>, &'static str> {
+    use rdna::translate::{AlphaFold, AlphaFolds, FoldFactor, FoldOp, FoldRgb};
+    let mut folds: [Option<AlphaFold>; 8] = [None; 8];
+    let degamma = targets::ctx(regs, 0x28808) & (1 << 3) != 0;
+    for i in 0..tgt.color_count() {
+        let Some(target) = tgt.colors[i] else { continue };
+        if sel.mask(i) == 0 {
+            continue;
+        }
+        let mut member: Option<AlphaFold> = None;
+        if state.colors[i].enable {
+            let attrib = targets::ctx(regs, 0x28C74 + 0x3C * i as u32);
+            if attrib & super::drawstate::FORCE_DST_ALPHA_1 != 0
+                && let Ok(equation) = tables::blend_equation(targets::ctx(regs, 0x28780 + 4 * i as u32))
+            {
+                let (_, fold) = super::drawstate::forced_dst_alpha_plan(equation, target.format, attrib, sel.mask(i), blend_constants(regs), i)?;
+                if let Some(f) = fold {
+                    // The second source is the blend unit of Location 0 only (the console's blender takes the program's export 1 for MRT0).
+                    if (f.carry || f.second_used()) && i != 0 {
+                        return Err(super::drawstate::refusal::BLEND_DUAL_NOT_TARGET0);
+                    }
+                    member = Some(f);
+                }
+            }
+        }
+        if degamma && targets::degamma_logic(regs, i as u32, targets::ctx(regs, 0x28C70 + 0x3C * i as u32)) {
+            let zero = FoldFactor { constant: 0, slope: 0, second: 0 };
+            member = Some(match member {
+                Some(f) => AlphaFold { srgb: 1 << i, ..f },
+                None => AlphaFold { slot: i as u8, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb: 1 << i, carry: false, rgb_mul: FoldRgb::None },
+            });
+        }
+        folds[i] = member;
+    }
+    Ok(AlphaFolds::of(folds.into_iter().flatten()))
+}
+
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
     instance_slot_for(matches!(issue, Issue::Indirect { .. }), pair)
 }
@@ -2515,7 +2563,16 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                     state_predicate::blend_equation::<false>(control).value
                 }?;
                 // FORCE_DST_ALPHA_1 (CB_COLORn_ATTRIB bit 17): the destination alpha reads 1 in the blend (`tables::force_dst_alpha_one`).
-                let e = ds::forced_dst_alpha_equation(e, slot.format, ctx(regs, 0x28C74 + 0x3C * i as u32), sel.mask(i))?;
+                // Where an equation alone is not the console's result, the draw is served by the fold form (`fold_need`, `forms`): the equation here is
+                // the one the Vulkan blend runs with it.
+                // A slot the draw writes no channel of (the program exports no such slot, or its masks are zero: the console writes nothing there, so
+                // the fold has nothing to do, covcb2b3) is no draw's to refuse for an equation it never runs: the equation is as the plan gives it where
+                // it can and the game's own where it cannot.
+                let (e, _fold) = if sel.mask(i) == 0 {
+                    ds::forced_dst_alpha_plan(e, slot.format, ctx(regs, 0x28C74 + 0x3C * i as u32), 0, blend_constants(regs), i).unwrap_or((e, None))
+                } else {
+                    ds::forced_dst_alpha_plan(e, slot.format, ctx(regs, 0x28C74 + 0x3C * i as u32), sel.mask(i), blend_constants(regs), i)?
+                };
                 // Only a format whose features say it can blend (the device's report, not the format's class alone): a slot that is not
                 // bypassed is a float, UNORM, SNORM or sRGB one, which Vulkan defines blending for.
                 let blendable = state_predicate::blend_offer::<false>(slot.format, |format| {
@@ -2542,7 +2599,7 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
         if logic.is_some() && sel.mask(i) != 0 {
             if control & (1 << 31) == 0 {
                 rop_slots.0 = true;
-                ds::forced_dst_alpha_logic(ctx(regs, 0x28C74 + 0x3C * i as u32))?;
+                ds::forced_dst_alpha_logic(ctx(regs, 0x28C74 + 0x3C * i as u32), logic.unwrap_or(vk::LogicOp::COPY), slot.format, sel.mask(i))?;
                 let logic_blend_fits = if SEAL && let Some(mut evaluation) = shadow.as_deref_mut()
                     .and_then(|visit| visit.exact_guard_evaluation("draw.state.logic_blend", 0, Some(LOGIC_BLEND_SLOTS[i])))
                 {
@@ -3443,11 +3500,16 @@ pub(in crate::gpu) fn inert(regs: &Regs, stages: &[&StageIo]) -> bool {
     inert_regs(regs) && stages.iter().all(|s| !s.address_mode && !s.written.iter().any(|&w| w))
 }
 
-/// A fast-clear eliminate or DCC decompress pass (CB_COLOR_CONTROL.MODE 2 or 6, inert by `inert_regs`) over a target whose register clear was
+/// CB_COLOR_CONTROL.MODE is one of the in-place colour passes whose result a changed register clear would show (2, 4, 6).
+pub(in crate::gpu) fn eliminate_mode(regs: &Regs) -> bool {
+    matches!((targets::ctx(regs, 0x28808) >> 4) & 7, 2 | 4 | 6)
+}
+
+/// A fast-clear eliminate, colour decompress or DCC decompress pass (CB_COLOR_CONTROL.MODE 2, 4 or 6, inert by `inert_regs`) over a target whose register clear was
 /// applied with other CB_COLORn_CLEAR_WORD0/1 than the registers hold: the card would expand it with the new words, the native image holds the
 /// colour of the fill. Refused by name (`targets::refusal::FAST_CLEAR_ELIMINATE_WORD_CHANGED`). Mode bits and a map lookup, only for such a pass.
 fn eliminate_words_changed(cx: &Ctx<'_>, regs: &Regs) -> bool {
-    matches!((targets::ctx(regs, 0x28808) >> 4) & 7, 2 | 6) && cx.images.register_clear_words_changed(regs)
+    eliminate_mode(regs) && cx.images.register_clear_words_changed(regs)
 }
 
 /// The register half of [`inert`]: nothing the draw's state can write (a colour slot, depth, stencil, a clear, streamout).
@@ -3476,8 +3538,13 @@ pub(in crate::gpu) fn inert_regs(regs: &Regs) -> bool {
         // applied as a Vulkan clear when it is filled (`metaclear`: 0x00, 0x40, 0x80, 0xC0 and the register clear 0x20 by CB_COLORn_CLEAR_WORD), so
         // the draw has nothing to do. The one case where the card's result is not the native colours is a register clear expanded with other
         // words than the fill used: `images::register_clear_words_changed`, asked where this is decided to be inert (`eliminate_words_changed`).
-        // CB_DECOMPRESS (4) has no AMD-authored description (no gfx10 driver code writes it) and CB_RESERVED (7) is reserved: both stay refused.
-        2 | 6 => {}
+        // CB_DECOMPRESS (4) is the same family (Mesa `gfx103.json` and PAL enum CBMode 2 to 6 name in-place metadata passes). Best evidence (owner
+        // G391), named: Mesa's r600 driver (evergreen) builds its colour decompress blit from V_028808_CB_DECOMPRESS for CMASK and FMASK surfaces, a
+        // pass that expands the storage of the surface in place (web text, not a local copy). The engine keeps no CMASK, FMASK or DCC (a fast clear,
+        // compression or a nonzero CMASK or FMASK base is `target_cmask_fmask_unmodeled`), so the pass rewrites nothing a native image holds; the
+        // one case where it would, a register clear expanded with other words, is `fast_clear_eliminate_word_changed` (`eliminate_words_changed`).
+        // CB_RESERVED (7) is reserved in the register database and PAL: it defines no meaning and stays refused (`cb_mode_unsupported`).
+        2 | 4 | 6 => {}
         _ => return false,
     }
     let f = targets::ds_regs(regs, ctx(0x28040) & 3 != 0, ctx(0x28044) & 1 != 0).facts();
@@ -8120,11 +8187,39 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // The rasterizer-state forms of the draw (`state.pa.form`, covpa2v2) ride on the same key as the pixel stage's colour and dual-source forms (`form_need`) and
         // its output forms (`ps_out_need`, covpa2r).
         let pa = state.pa.form;
+        // The folds of the colour exports a draw needs for FORCE_DST_ALPHA_1 and for DEGAMMA beside a logic operation (`fold_need`, covcb2b2, covcb2b3):
+        // a carry fold fills the second source itself (the program's own stored-form need is not asked), a fold that reads the program's second export
+        // is the dual-source layout of slot 0 as well. A draw with no pixel stage has none.
+        let fold = if pair.pixel.is_some() { fold_need(regs, tgt, state, sel)? } else { None };
+        let carry = fold.is_some_and(|f| f.carry());
+        let consumes = fold.is_some_and(|f| f.second_used());
         let (need, out, swz, ordered) = match pair.pixel.as_ref() {
             Some(p) => {
-                let need = form_need(p, tgt, state, sel)?;
+                let need = if carry { None } else { form_need(p, tgt, state, sel)? };
                 #[cfg(feature = "form-probe")]
                 let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
+                if consumes {
+                    // The program's export 1 is the second source: the form needs it, and no slot after it may be written.
+                    if p.mrt_mask & 3 != 3 {
+                        return Err(super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT);
+                    }
+                    for slot in 2..tgt.color_count() {
+                        if tgt.colors[slot].is_some() && p.mrt_mask >> slot & 1 != 0 && sel.mask(slot) != 0 {
+                            return Err(super::drawstate::refusal::BLEND_DUAL_OTHER_TARGET_WRITTEN);
+                        }
+                    }
+                } else if carry {
+                    // No other output Location may be written (VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239).
+                    for slot in 1..tgt.color_count() {
+                        if tgt.colors[slot].is_some() && p.mrt_mask >> slot & 1 != 0 && sel.mask(slot) != 0 {
+                            return Err(super::drawstate::refusal::BLEND_DUAL_OTHER_TARGET_WRITTEN);
+                        }
+                    }
+                }
+                if carry {
+                    // The device must offer the second source (the carry is the draw's SRC1 factor).
+                    self.dev.dual_source_ok()?;
+                }
                 // The slots whose target stores the pixel stage's components in another order (`ColorTarget::swap`) the draw writes: one pass
                 // over at most 8 slots, no allocation; a draw whose targets keep the format's own order pays nothing more.
                 let mut swz = [0u16; 8];
@@ -8153,17 +8248,28 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         };
         let generated = pair.pixel.is_none() && !out.is_default();
         let pa = rdna::translate::PaForm { persp_off: pa.persp_off && pair.pixel.is_some(), ..pa };
-        if need.is_none() && out.is_default() && pa == rdna::translate::PaForm::default() && kinds == 0 {
+        if need.is_none() && out.is_default() && pa == rdna::translate::PaForm::default() && kinds == 0 && fold.is_none() {
             return Ok(None);
         }
-        let (classes, dual) = need.unwrap_or((0, false));
+        let (mut classes, dual) = need.unwrap_or((0, false));
+        if let (Some(f), Some(p)) = (fold, pair.pixel.as_ref()) {
+            // The fold form writes each folded slot as the float output it blends (an untyped export the stored form writes in three classes
+            // is typed float) and needs the program to export the slot. In the dual-source layout (the program's own second source, a carry or a
+            // consumed second export) only slot 0 is folded: the layout has no output after it.
+            if f.slots() & !(p.mrt_mask as u8) != 0 || ((dual || carry || consumes) && f.slots() & !1 != 0) || (dual && carry) {
+                return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
+            }
+            for slot in (0..8usize).filter(|&slot| f.slots() >> slot & 1 != 0 && p.mrt_split >> slot & 1 != 0) {
+                classes = (classes & !(3 << (2 * slot))) | FormKey::pack([(slot, 0)]);
+            }
+        }
         if dual {
             self.dev.dual_source_ok()?;
         }
         // The stage each part is made from: the pixel stage for the colour forms, the output forms and the linear interpolation (the vertex stage for the generated
         // pixel stage of a draw with none), the vertex stage for the rest. A stage that cannot be given a form (no source: a store without forms) refuses by the name
         // the draw had before forms existed.
-        let pixel_part = need.is_some() || pa.persp_off || !out.is_default() || kinds != 0;
+        let pixel_part = need.is_some() || pa.persp_off || !out.is_default() || kinds != 0 || fold.is_some();
         let vertex = if pa.vertex_part() {
             match pair.vertex.form.as_ref().filter(|_| pair.vertex.clip_info.is_some()) {
                 Some(v) => Some(v),
@@ -8178,6 +8284,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             match pair.pixel.as_ref().and_then(|p| p.form.as_ref()) {
                 Some(src) => src,
                 None if need.is_none() && pa.persp_off => return Err(super::drawstate::refusal::PERSP_CORR_OFF),
+                None if fold.is_some() => return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else { super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE }),
                 None if need.is_none() => return Err(forms::refusal::NO_SOURCE),
                 None => return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else if ordered { targets::refusal::TARGET_SWAP_UNMAPPED } else { refusal::MRT_CLASS_MISMATCH }),
             }
@@ -8187,7 +8294,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let pixel = if generated { pair.pixel_off.unwrap_or(0) } else { pair.pixel.as_ref().map_or(0, |p| p.code_hash) };
         let key = FormKey {
             vertex: key.vertex, pixel, instance_slot: key.instance_slot, shared: key.key,
-            rt: key.rt.and_then(Result::ok), classes, dual, out, generated, pa, swz, kinds,
+            rt: key.rt.and_then(Result::ok), classes, dual, out, generated, pa, swz, kinds, fold,
         };
         self.form_of::<OBSERVE>(cx, src, vertex, program, key, shadow, at)
     }

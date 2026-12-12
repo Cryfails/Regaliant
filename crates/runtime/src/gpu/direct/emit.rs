@@ -216,6 +216,11 @@ pub(crate) struct State {
     pub clamp_range: Option<[u32; 2]>,
     /// The clip rectangles, the line stipple and the conservative rasterization mode of the draw.
     pub pa: PaEmit,
+    /// The attachment aspects whose draws may also read what they write (`vkCmdSetAttachmentFeedbackLoopEnableEXT`'s `aspectMask`; Vulkan,
+    /// Render Pass: "the application must specify which types of attachments that are written to during a render pass will also be accessed
+    /// as non-attachments in the render pass"): `COLOR` for a draw in an instance whose colour attachment is fed back, else empty. Recorded
+    /// only where the device offers the feedback loop (`Capabilities::attachment_feedback_loop`); the first draw of a command buffer records it.
+    pub feedback: vk::ImageAspectFlags,
     pub stencil_test: bool,
     /// Front, then back.
     pub stencil: [StencilFace; 2],
@@ -296,7 +301,7 @@ impl State {
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: state.depth_test, depth_write: state.depth_write, depth_compare: state.depth_compare,
             depth_bounds_test: fixed.depth_bounds_test, depth_bounds: state.depth_bounds,
-            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(),
+            depth_clamp: fixed.depth_clamp, depth_clip: fixed.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(),
             stencil_test: state.stencil_test, stencil: state.stencil,
             samples: state.samples, sample_locations: Locations::Standard, depth_attached: false, sample_mask: fixed.sample_mask,
             alpha_to_coverage: fixed.alpha_to_coverage, alpha_to_one: fixed.alpha_to_one,
@@ -321,7 +326,7 @@ impl State {
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX),
             depth_test: ds.z_test, depth_write: ds.z_write, depth_compare: raster.zop,
             depth_bounds_test: seven.depth_bounds_test, depth_bounds: seven.depth_bounds,
-            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(),
+            depth_clamp, depth_clip: seven.depth_clip, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(),
             stencil_test: ds.s_test,
             stencil: raster.stencil.map(|face| StencilFace {
                 ops: face.ops, compare_mask: face.compare_mask, write_mask: face.write_mask, reference: face.reference,
@@ -477,6 +482,7 @@ impl State {
             || (!caps.depth_clip_control && self.clip_negative_one)
             || (!caps.provoking_last && self.provoking_last)
             || (!caps.depth_clamp_control && self.clamp_range.is_some())
+            || (!caps.attachment_feedback_loop && !self.feedback.is_empty())
             || (!caps.alpha_to_one && self.alpha_to_one)
             || (!caps.logic_op && self.logic_enable)
             || (!caps.fill_mode_non_solid && self.polygon_mode != vk::PolygonMode::FILL)
@@ -662,6 +668,9 @@ impl State {
             })));
             change!(old.is_some(), C::Extension(S::ExtraOverestimation(0)));
         }
+        if caps.attachment_feedback_loop {
+            change!(feedback => C::Extension(S::AttachmentFeedbackLoop(self.feedback)));
+        }
         change!(stencil_test => C::StencilTest(self.stencil_test));
         for (i, face) in [vk::StencilFaceFlags::FRONT, vk::StencilFaceFlags::BACK].into_iter().enumerate() {
             let s = self.stencil[i];
@@ -772,7 +781,7 @@ mod line_mode_tests {
             topology: vk::PrimitiveTopology::LINE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::COUNTER_CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
-            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None, pa: PaEmit::default(),
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(),
             stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2], alpha_to_coverage: false,
             alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
@@ -858,7 +867,7 @@ mod ms_tests {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
             cull: vk::CullModeFlags::NONE, front: vk::FrontFace::CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
             depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
-            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), stencil_test: false, stencil: [face(), face()],
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, pa: PaEmit::default(), feedback: vk::ImageAspectFlags::empty(), stencil_test: false, stencil: [face(), face()],
             samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2],
             alpha_to_coverage: false, alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 1, blend_constants: None, logic_enable: false, logic_op: None,
             bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
@@ -1416,4 +1425,74 @@ mod pa_tests {
         // (the enables of the stipple, the discard rectangles and the conservative mode, the extra overestimation size, and the line mode both line modes give)
         assert_eq!(none(full), none(caps(false, false, 0, false, false)) + 5);
     }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    fn state(feedback: vk::ImageAspectFlags) -> State {
+        let face = StencilFace { ops: (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS), compare_mask: 0xFF, write_mask: 0xFF, reference: 0 };
+        State {
+            viewport: Viewport([0, 0, 1f32.to_bits(), 1f32.to_bits(), 0, 1f32.to_bits()]), scissor: vk::Rect2D::default(),
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST, primitive_restart: false, rasterizer_discard: false, polygon_mode: vk::PolygonMode::FILL,
+            cull: vk::CullModeFlags::NONE, front: vk::FrontFace::COUNTER_CLOCKWISE, line_width: 1f32.to_bits(), depth_bias_enable: false, depth_bias: [0; 3],
+            depth_test: false, depth_write: false, depth_compare: vk::CompareOp::ALWAYS, depth_bounds_test: false, depth_bounds: [0; 2],
+            depth_clamp: false, depth_clip: true, clip_negative_one: false, provoking_last: false, line_mode: vk::LineRasterizationModeEXT::DEFAULT, clamp_range: None, feedback,
+            stencil_test: false, stencil: [face; 2], samples: vk::SampleCountFlags::TYPE_1, sample_locations: Locations::Standard, depth_attached: false, sample_mask: [!0; 2], alpha_to_coverage: false,
+            alpha_to_one: false, colors: [BlendSlot::default(); 8], color_count: 0, blend_constants: None, logic_enable: false, logic_op: None,
+            bias_unit: BiasUnit::Format, point_size: POINT_SIZE_ONE, point_limits: (0, u16::MAX), extra: Vec::new(),
+        }
+    }
+
+    fn masks(new: &State, old: Option<&State>, caps: Capabilities) -> Vec<vk::ImageAspectFlags> {
+        let mut found = Vec::new();
+        new.visit(old, caps, |c| {
+            if let Command::Extension(ShaderState::AttachmentFeedbackLoop(m)) = c {
+                found.push(m);
+            }
+        });
+        found
+    }
+
+    /// covcb2t2m3: a device with the loop records the mask of a command buffer's first draw (the spec wants it set before a feedback draw), then only a change; a
+    /// device without it records none, whatever the draws are, and a draw that asks for the mask on such a device is a named stop.
+    #[test]
+    fn covcb2t2m3_the_feedback_mask_is_recorded_on_a_change_and_only_with_the_loop() {
+        let on = Capabilities { attachment_feedback_loop: true, ..Capabilities::OFF };
+        let (none, color) = (state(vk::ImageAspectFlags::empty()), state(vk::ImageAspectFlags::COLOR));
+        assert_eq!(masks(&none, None, on), [vk::ImageAspectFlags::empty()], "the first draw of a command buffer");
+        assert!(masks(&none, Some(&none), on).is_empty(), "no change, no command");
+        assert_eq!(masks(&color, Some(&none), on), [vk::ImageAspectFlags::COLOR]);
+        assert!(masks(&color, Some(&color), on).is_empty());
+        assert_eq!(masks(&none, Some(&color), on), [vk::ImageAspectFlags::empty()]);
+        for s in [&none, &color] {
+            assert!(masks(s, None, Capabilities::OFF).is_empty(), "a device without the loop records nothing");
+        }
+        let shaders = GraphicsShaders { vertex: <vk::ShaderEXT as ash::vk::Handle>::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() };
+        assert_eq!(none.validate(Capabilities::OFF, shaders), Ok(()));
+        assert_eq!(color.validate(Capabilities::OFF, shaders), Err("state_feature_disabled"));
+        assert_eq!(color.validate(on, shaders), Ok(()));
+    }
+    /// covcb2t2m4: the mask carries the planes of a depth attachment as well (DEPTH, STENCIL, both, with COLOR): each value is recorded on a change by the same command, on
+    /// a device with the loop whichever way it enables it (`feedback_loop_optimal` is the layout route, the command is the same), and refused where the device has none.
+    #[test]
+    fn covcb2t2m4_the_mask_holds_depth_and_stencil_planes_on_either_route() {
+        use vk::ImageAspectFlags as A;
+        let shaders = GraphicsShaders { vertex: <vk::ShaderEXT as ash::vk::Handle>::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() };
+        for optimal in [false, true] {
+            let on = Capabilities { attachment_feedback_loop: true, feedback_loop_optimal: optimal, ..Capabilities::OFF };
+            let none = state(A::empty());
+            let mut prior = none.clone();
+            for m in [A::DEPTH, A::STENCIL, A::DEPTH | A::STENCIL, A::COLOR | A::DEPTH | A::STENCIL, A::COLOR, A::empty()] {
+                let next = state(m);
+                assert_eq!(masks(&next, Some(&prior), on), [m], "{m:?} (optimal {optimal})");
+                assert!(masks(&next, Some(&next), on).is_empty());
+                assert_eq!(next.validate(on, shaders), Ok(()));
+                assert_eq!(next.validate(Capabilities::OFF, shaders), if m.is_empty() { Ok(()) } else { Err("state_feature_disabled") }, "{m:?}");
+                prior = next;
+            }
+        }
+    }
+
 }

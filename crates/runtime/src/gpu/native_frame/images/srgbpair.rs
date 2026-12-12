@@ -654,6 +654,7 @@ fn twin_of(e: &Entry, image: vk::Image, memory: vk::DeviceMemory, twin: vk::Form
         samples: e.samples,
         msaa_storage: e.msaa_storage,
         msaa_attach: e.msaa_attach,
+        feedback: e.feedback,
         locations: e.locations,
     };
     // The compression flag is kept through the one method that does it (`dccflag.rs`), as for a grown surface.

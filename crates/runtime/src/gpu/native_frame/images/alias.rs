@@ -793,6 +793,7 @@ pub(crate) mod tests {
             samples: 1,
             msaa_storage: false,
             msaa_attach: false,
+            feedback: Feedback::No,
             locations: false,
             alias_holes: AliasHoles::default(),
         }

@@ -180,6 +180,8 @@ impl DrawDevice for FakeDev {
             DepthForm::ReadOnly => " read_only",
             DepthForm::StencilWritable => " stencil_writable",
             DepthForm::DepthWritable => " depth_writable",
+            DepthForm::General => " general",
+            DepthForm::LoopOptimal => " loop_optimal",
         };
         let layers = if v.layers > 1 { format!(" layers {}", v.layers) } else { String::new() };
         self.log.borrow_mut().push(format!("begin cb{} {}x{} colors[{}] depth {:?}{ro}{layers}", cb.as_raw(), v.area.2 - v.area.0, v.area.3 - v.area.1, colors.join(","), v.depth.map(|d| d.0.as_raw())));
@@ -190,6 +192,10 @@ impl DrawDevice for FakeDev {
     fn set_state(&mut self, cb: vk::CommandBuffer, old: Option<&EmitState>, new: &EmitState) {
         let bias = new.depth_bias.map(f32::from_bits);
         self.log.borrow_mut().push(format!("state cb{} old {} colors {} cull {:?} bias {} {:?} polygon {:?}", cb.as_raw(), old.is_some(), new.color_count, new.cull, new.depth_bias_enable, bias, new.polygon_mode));
+        // (The attachment feedback loop's mask, of a device that offers it: what `State::visit` would record when it changes.)
+        if self.caps().attachment_feedback_loop {
+            self.log.borrow_mut().push(format!("feedback_mask cb{} {:?}", cb.as_raw(), new.feedback));
+        }
     }
     fn bind_shaders(&mut self, _cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT) {
         if geometry != vk::ShaderEXT::null() {
@@ -333,6 +339,17 @@ impl Recorder for Rec {
             if matches!(intent, super::super::issue::barrier::ImageIntent::ColorAttachment { general: true, .. }) {
                 self.log.borrow_mut().push(format!("shared image {}", image.as_raw()));
             }
+            // (A depth attachment held in GENERAL because the draw also samples other levels or layers of the image.)
+            if matches!(intent, super::super::issue::barrier::ImageIntent::DepthGeneral) {
+                self.log.borrow_mut().push(format!("depth general image {}", image.as_raw()));
+            }
+            // (The attachments held in the feedback loop layout of a device without `unifiedImageLayouts`.)
+            if matches!(intent, super::super::issue::barrier::ImageIntent::ColorLoopOptimal { .. }) {
+                self.log.borrow_mut().push(format!("loop image {}", image.as_raw()));
+            }
+            if matches!(intent, super::super::issue::barrier::ImageIntent::DepthLoopOptimal) {
+                self.log.borrow_mut().push(format!("depth loop image {}", image.as_raw()));
+            }
         }
     }
     fn depth_pattern_check(&self, image: vk::Image, range: Subresources, pattern: DepthPattern, evidence: ClearEvidence) -> Result<Option<f32>, &'static str> {
@@ -468,6 +485,9 @@ struct Imgs {
     depth_needs_binding: bool,
     /// T# words (0, 2) whose texture has this view handle (a view of its own, not the target view that shares the image).
     views: Vec<((u32, u32), u64)>,
+    /// What `ImageStore::want_feedback` answers, in order (the last answer repeats; empty: `Unavailable`).
+    feedback: Vec<seam::FeedbackAsk>,
+    feedback_asked: usize,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -506,6 +526,12 @@ impl seam::ImageStore for Imgs {
     fn note_arena_runs(&mut self, n: u32) {
         self.arena_runs += n;
     }
+    fn want_feedback(&mut self, base: u64) -> seam::FeedbackAsk {
+        self.log.borrow_mut().push(format!("want_feedback {base:#x}"));
+        let answer = self.feedback.get(self.feedback_asked).or(self.feedback.last()).copied().unwrap_or(seam::FeedbackAsk::Unavailable);
+        self.feedback_asked += 1;
+        answer
+    }
     fn guest_cut(&self, _arena: &dyn seam::Arena, base: u64) -> Option<u64> {
         self.cut.filter(|&c| c >= base)
     }
@@ -522,15 +548,16 @@ impl seam::ImageStore for Imgs {
         if let Some(n) = self.fail_texture {
             return Err(n);
         }
-        if self.depth_words.contains(&t[0]) {
-            return Ok(surface((t[0] as u64) << 8, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH));
-        }
-        if self.stencil_words.contains(&t[0]) {
+        let mut s = if self.depth_words.contains(&t[0]) {
+            surface((t[0] as u64) << 8, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH)
+        } else if self.stencil_words.contains(&t[0]) {
             let mut s = surface((t[0] as u64) << 8, vk::Format::D32_SFLOAT_S8_UINT, vk::ImageAspectFlags::STENCIL);
             s.image_aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
-            return Ok(s);
-        }
-        let mut s = surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR);
+            s
+        } else {
+            surface((t[0] as u64) << 8, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR)
+        };
+        // (A view of its own for the T#, where a test made one: a plane of a depth image too.)
         if let Some((_, v)) = self.views.iter().find(|(w, _)| *w == (t[0], t[2])) {
             s.view = vk::ImageView::from_raw(*v);
         }
@@ -900,7 +927,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None, writers: Default::default(), writer_calls: Cell::new(0) },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new(), feedback: Vec::new(), feedback_asked: 0 },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -9351,37 +9378,50 @@ mod covcb2t2m2f {
     use super::*;
     use crate::gpu::native_frame::bindless::{ViewInfo, note_view};
 
-    fn info(word: u32, levels: (u32, u32), layers: (u32, u32), volume: bool) -> ViewInfo {
+    pub(super) fn info(word: u32, levels: (u32, u32), layers: (u32, u32), volume: bool) -> ViewInfo {
         ViewInfo { image: vk::Image::from_raw(u64::from(word)), base: u64::from(word) << 8, levels, layers, aspect: vk::ImageAspectFlags::COLOR.as_raw(), volume }
     }
 
     /// One draw of the rig: colour target `n` (an image of its own, so the view table the tests write never meets another test's), level
     /// `level` of a chain of `max_mip + 1` levels, slices `slices`; the T# names levels `t.0..=t.1` and the view the store made for it holds
     /// `tex_levels` and `tex_layers`; the stage's reach is `reach`. Returns the verdict, the log and the passes begun.
-    struct Case {
-        n: u64,
-        level: u32,
-        slices: (u32, u32),
-        t: (u32, u32),
-        tex_levels: (u32, u32),
-        tex_layers: (u32, u32),
-        reach: Option<LevelReach>,
-        volume: bool,
+    pub(super) struct Case {
+        pub(super) n: u64,
+        pub(super) level: u32,
+        pub(super) slices: (u32, u32),
+        pub(super) t: (u32, u32),
+        pub(super) tex_levels: (u32, u32),
+        pub(super) tex_layers: (u32, u32),
+        pub(super) reach: Option<LevelReach>,
+        pub(super) volume: bool,
+        /// The device offers the attachment feedback loop, and what `want_feedback` answers (`Imgs::feedback`).
+        pub(super) loop_on: bool,
+        /// With `loop_on`, a device without `unifiedImageLayouts` (`Capabilities::feedback_loop_optimal`): the layout route.
+        pub(super) optimal: bool,
+        pub(super) ask: Vec<seam::FeedbackAsk>,
     }
 
     impl Case {
-        fn new(n: u64, level: u32, t: (u32, u32)) -> Self {
-            Case { n, level, slices: (0, 0), t, tex_levels: (t.0, t.1 - t.0 + 1), tex_layers: (0, 1), reach: None, volume: false }
+        pub(super) fn new(n: u64, level: u32, t: (u32, u32)) -> Self {
+            Case { n, level, slices: (0, 0), t, tex_levels: (t.0, t.1 - t.0 + 1), tex_layers: (0, 1), reach: None, volume: false, loop_on: false, optimal: false, ask: Vec::new() }
         }
-        fn word(&self) -> u32 {
+        pub(super) fn word(&self) -> u32 {
             0x2000_0000 + (self.n as u32) * 0x100 // (a base on the 64 KiB block of the target's swizzle mode: `target_base_unproven:colour`)
         }
-        fn run(&self) -> (Verdict, Vec<String>, Vec<PassViews>) {
+        pub(super) fn run(&self) -> (Verdict, Vec<String>, Vec<PassViews>) {
+            self.run_n(1)
+        }
+        /// `run` with `draws` identical draws one after another (an instance a draw may join stays open between them); the verdict is the last one's.
+        pub(super) fn run_n(&self, draws: usize) -> (Verdict, Vec<String>, Vec<PassViews>) {
             let _modes = crate::gpu::offer_modes::test_scope::without_device();
             let word = self.word();
             let base = u64::from(word) << 8;
             let tex_view = 0xA000_0000 + self.n;
             let mut r = rig();
+            if self.loop_on {
+                r.msaa.set(Some(Capabilities { attachment_feedback_loop: true, feedback_loop_optimal: self.optimal, ..Default::default() }));
+            }
+            r.imgs.feedback = self.ask.clone();
             script_textured(&mut r, word, 0x10_0100);
             if let Some(Ok((_, Some(ps)))) = r.script.borrow_mut().as_mut() {
                 ps.resources[0] = Resolved::Image(Tsharp::decode(&[word, 0, 0, 9 << 28 | 0x924 | (self.t.0 << 12) | (self.t.1 << 16), 0, 0, 0, 0]));
@@ -9397,7 +9437,11 @@ mod covcb2t2m2f {
             let mut regs = regs_with(base);
             set(&mut regs, 0x28C6C, (self.level << 26) | self.slices.0 | (self.slices.1 << 13));
             set(&mut regs, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1) | (7 << 28));
-            let verdict = r.auto(&regs);
+            r.rec.barrier.set(draws == 1);
+            let mut verdict = r.auto(&regs);
+            for _ in 1..draws {
+                verdict = r.auto(&regs);
+            }
             let passes = r.passes.borrow().clone();
             (verdict, r.take(), passes)
         }
@@ -9522,11 +9566,20 @@ mod covcb2t2m2f {
     /// R4: the image table, one entry that names levels `t.0..=t.1` of the target's image (the view the store made for it holds `view_levels`),
     /// the target rendering level 1. Returns the log of the draw.
     fn table_draw(n: u64, t: (u32, u32), view_levels: (u32, u32)) -> Vec<String> {
+        table_draw_with(n, t, view_levels, false, &[]).0
+    }
+
+    /// `table_draw` on a device that offers the attachment feedback loop (`loop_on`), whose store answers `want_feedback` as `ask` says; also the passes begun.
+    pub(super) fn table_draw_with(n: u64, t: (u32, u32), view_levels: (u32, u32), loop_on: bool, ask: &[seam::FeedbackAsk]) -> (Vec<String>, Vec<PassViews>) {
         use rdna::analysis::{Plan, ResKind, Resource};
         let _modes = crate::gpu::offer_modes::test_scope::without_device();
         let word = 0x2000_0000 + (n as u32) * 0x100;
         let base = u64::from(word) << 8;
         let mut r = rig();
+        if loop_on {
+            r.msaa.set(Some(Capabilities { attachment_feedback_loop: true, ..Default::default() }));
+        }
+        r.imgs.feedback = ask.to_vec();
         r.live = true;
         r.ring = 1;
         let resource = |kind| Resource {
@@ -9563,7 +9616,8 @@ mod covcb2t2m2f {
         set(&mut regs, 0x28C6C, 1 << 26);
         set(&mut regs, 0x28EC0, ((3840 - 1) << 14) | (2160 - 1) | (7 << 28));
         assert_eq!(r.auto(&regs), Verdict::Done, "{:?}", r.holes.0);
-        r.take()
+        let passes = r.passes.borrow().clone();
+        (r.take(), passes)
     }
 
     /// R4: a table entry on another level than the target's is bound (the instance holds the image in GENERAL); one that meets the target's
@@ -9612,10 +9666,15 @@ mod covcb2t2m2f {
         assert!(!log.contains(&format!("use image {image} Read")), "the image's one use is the write: {log:?}");
         let desc = log.iter().find(|l| l.starts_with("desc ")).unwrap();
         assert!(desc.contains("Image { binding: 4") && desc.contains("layout: GENERAL"), "{desc}");
-        // Levels 1..=2 of the image meet the stored level 1: the refusal it always was.
-        assert_eq!(storage_draw(401, (1, 2)).0, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED));
-        assert_eq!(storage_draw(402, (1, 1)).0, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED));
-        assert_eq!(storage_draw(403, (2, 3)).0, Verdict::Done);
+        // Levels 1..=2 of the image meet the stored level 1: covcb2t2m3 (R1) holds the image in GENERAL for them as well, the read and the store of
+        // one cell racing as they do on the console, with the store as the image's one use.
+        for (n, sampled) in [(401, (1, 2)), (402, (1, 1)), (403, (2, 3))] {
+            let (verdict, log) = storage_draw(n, sampled);
+            assert_eq!(verdict, Verdict::Done, "{n}: {log:?}");
+            let image = 0x3000_0000 + n * 0x100;
+            assert!(log.contains(&format!("use image {image} Write")) && !log.contains(&format!("use image {image} Read")), "{n}: {log:?}");
+            assert!(log.iter().find(|l| l.starts_with("desc ")).unwrap().contains("layout: GENERAL"), "{n}: {log:?}");
+        }
     }
 
     /// Must change nothing: an unrelated texture is read in SHADER_READ_ONLY_OPTIMAL with its Read use, the attachment is in the colour layout.
@@ -9960,4 +10019,556 @@ fn rect_list_restart_layer_and_viewport_no_longer_stop_and_a_missing_geometry_st
     }
     assert!(is_rect_list(&plain));
     assert!(!is_rect_list(&index_regs(0)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// covcb2t2m3: the same cell read and written (the attachment feedback loop), and a depth mip chain sampled at another level
+// ---------------------------------------------------------------------------------------------
+
+mod covcb2t2m3 {
+    use super::covcb2t2m2f::{Case, info, table_draw_with};
+    use super::*;
+    use crate::gpu::native_frame::bindless::{ViewInfo, note_view};
+    use seam::FeedbackAsk::{Ready, Remake, Unavailable};
+
+    pub(super) fn color_case(n: u64, loop_on: bool, ask: &[seam::FeedbackAsk]) -> Case {
+        // The target renders level 1; the T# names level 1 only: the cell is read and written.
+        let mut c = Case::new(n, 1, (1, 1));
+        c.loop_on = loop_on;
+        c.ask = ask.to_vec();
+        c
+    }
+
+    pub(super) fn asked(log: &[String]) -> usize {
+        count(log, "want_feedback")
+    }
+
+    /// R3: the same cell, a device with the loop and an image that has the usage: the draw is taken, the texture is read in GENERAL, the attachment is held in
+    /// GENERAL with the loop enabled, the colour mask of the draw is set, and the image's one use is the attachment's.
+    #[test]
+    fn covcb2t2m3_colour_same_cell_runs_with_feedback() {
+        let c = color_case(500, true, &[Ready]);
+        let (verdict, log, passes) = c.run();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        let word = c.word();
+        assert_eq!((passes.len(), passes[0].general[0], passes[0].feedback[0]), (1, true, true), "{log:?}");
+        assert!(log.contains(&format!("shared image {word}")) && log.contains(&format!("use image {word} Color")), "{log:?}");
+        assert!(!log.contains(&format!("use image {word} Read")), "{log:?}");
+        assert!(log.iter().find(|l| l.starts_with("desc")).unwrap().contains("layout: GENERAL"), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("COLOR")), "{log:?}");
+        assert_eq!(asked(&log), 1);
+    }
+
+    /// R3, the named stop: a device without the loop (any of its three features missing leaves `attachment_feedback_loop` false), or an image that cannot
+    /// have the usage, keeps `texture_is_target`; the store is not even asked without the loop.
+    #[test]
+    fn covcb2t2m3_colour_same_cell_without_feature_refuses() {
+        let (verdict, log, _) = color_case(501, false, &[Ready]).run();
+        assert_eq!(verdict, Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+        assert_eq!(asked(&log), 0, "{log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("feedback_mask")), "no loop, no mask: {log:?}");
+        let (verdict, log, _) = color_case(502, true, &[Unavailable]).run();
+        assert_eq!(verdict, Verdict::Skip(refusal::TEXTURE_IS_TARGET));
+        assert_eq!(asked(&log), 1, "{log:?}");
+    }
+
+    /// R4: an image without the usage is made again once: the first answer is `Remake` (the draw is prepared a second time, the second answer is `Ready`);
+    /// a second `Remake` is the named refusal `texture_is_target:feedback_remake`.
+    #[test]
+    fn covcb2t2m3_first_feedback_remakes_once() {
+        let (verdict, log, passes) = color_case(503, true, &[Remake, Ready]).run();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert_eq!((asked(&log), passes.len(), count(&log, "begin ")), (2, 1, 1), "{log:?}");
+        assert!(passes[0].feedback[0]);
+        let (verdict, log, passes) = color_case(504, true, &[Remake, Remake]).run();
+        assert_eq!(verdict, Verdict::Skip(refusal::FEEDBACK_REMAKE), "{log:?}");
+        assert_eq!((asked(&log), passes.len()), (2, 0));
+        assert_eq!(refusal::FEEDBACK_REMAKE, "texture_is_target:feedback_remake");
+    }
+
+    /// Must change nothing: a draw whose texture is on other cells needs no loop (the store is not asked, the mask is empty, the attachment is in GENERAL only
+    /// because the texture is beside it, as before); with the loop off no mask is recorded at all.
+    #[test]
+    fn covcb2t2m3_no_feedback_draw_state_unchanged() {
+        for loop_on in [false, true] {
+            let mut c = Case::new(505, 1, (0, 0));
+            c.loop_on = loop_on;
+            c.ask = vec![Ready];
+            let (verdict, log, passes) = c.run();
+            assert_eq!(verdict, Verdict::Done, "{log:?}");
+            assert_eq!((passes[0].general[0], passes[0].feedback[0]), (true, false), "{log:?}");
+            assert_eq!(asked(&log), 0, "{log:?}");
+            let masks: Vec<&String> = log.iter().filter(|l| l.starts_with("feedback_mask")).collect();
+            assert_eq!(masks.len(), usize::from(loop_on), "{log:?}");
+            assert!(masks.iter().all(|m| !m.contains("COLOR")), "{log:?}");
+        }
+    }
+
+    /// R3: a draw that feeds a cell back never joins an open instance: two such draws are two instances (the break records the barrier that orders the first
+    /// draw's write before the second's read), each with the loop enabled; two draws on other cells still join.
+    #[test]
+    fn covcb2t2m3_feedback_draw_never_joins() {
+        let begins = |c: Case, draws: usize| {
+            let (verdict, log, _) = c.run_n(draws);
+            assert_eq!(verdict, Verdict::Done, "{log:?}");
+            count(&log, "begin ")
+        };
+        assert_eq!(begins(color_case(506, true, &[Ready]), 2), 2);
+        let mut beside = Case::new(507, 1, (0, 0));
+        beside.loop_on = true;
+        assert_eq!(begins(beside, 2), 1);
+    }
+
+    /// R3, the image table: an entry on the target's own cell is bound (the loop) where the device offers it; the entry that meets without the loop keeps its failed null slot.
+    #[test]
+    fn covcb2t2m3_table_entry_same_cell() {
+        let (log, passes) = table_draw_with(510, (1, 1), (1, 1), true, &[Ready]);
+        assert!(passes[0].feedback[0] && passes[0].general[0], "{log:?}");
+        assert!(log.iter().any(|l| l == &format!("shared image {}", 0x2000_0000 + 510 * 0x100)), "{log:?}");
+        assert_eq!(asked(&log), 1);
+        let (log, passes) = table_draw_with(511, (1, 1), (1, 1), false, &[Ready]);
+        assert!(!passes[0].feedback[0] && !passes[0].general[0], "{log:?}");
+        assert_eq!(asked(&log), 0);
+        let (_, passes) = table_draw_with(512, (1, 1), (1, 1), true, &[Remake, Ready]);
+        assert!(passes[0].feedback[0], "the entry's remake prepares the draw again");
+    }
+
+    /// R2: a stage that stores to `store` levels of the very image the colour target (level 0) renders into, and samples level 5 of it.
+    pub(super) fn storage_on_colour(n: u64, store: (u32, u32), loop_on: bool, optimal: bool, ask: &[seam::FeedbackAsk]) -> (Verdict, Vec<String>, Vec<PassViews>) {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let word = 0x4000_0000 + (n as u32) * 0x100;
+        let mut r = rig();
+        if loop_on {
+            r.msaa.set(Some(Capabilities { attachment_feedback_loop: true, feedback_loop_optimal: optimal, ..Default::default() }));
+        }
+        r.imgs.feedback = ask.to_vec();
+        let mut p = (*program(vec![named(GfxStage::Pixel, 1, BindKind::Image), named(GfxStage::Pixel, 2, BindKind::Sampler)], true)).clone();
+        p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
+        p.ps_early_tests = true;
+        r.store = Store(Ok(Arc::new(p)));
+        let words = |w2: u32, base: u32, last: u32| Tsharp::decode(&[word, 0, w2, 9 << 28 | 0x924 | (base << 12) | (last << 16), 0, 0, 0, 0]);
+        let mut ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::StorageImage(0)), bind(4, BindingKind::Image(1)), bind(5, BindingKind::Sampler(2))],
+            vec![Resolved::Image(words(1, store.0, store.0 + store.1 - 1)), Resolved::Image(words(0, 5, 5)), Resolved::Sampler([2, 0, 0, 0])]);
+        ps.written = vec![true, false, false];
+        *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(ps))));
+        let (store_view, tex_view) = (0xE000_0000 + n * 2, 0xE000_0000 + n * 2 + 1);
+        r.imgs.views = vec![((word, 1), store_view), ((word, 0), tex_view)];
+        note_view(vk::ImageView::from_raw(store_view), info(word, store, (0, 1), false));
+        note_view(vk::ImageView::from_raw(tex_view), info(word, (5, 1), (0, 1), false));
+        // The colour target of the draw is this image's level 0 (its attachment view, `Group::colors`).
+        note_view(vk::ImageView::from_raw(u64::from(word)), info(word, (0, 1), (0, 1), false));
+        let mut regs = regs_with(u64::from(word) << 8);
+        set(&mut regs, 0x2880C, 1 << 12);
+        set(&mut regs, 0x28800, 1);
+        let verdict = r.auto(&regs);
+        let passes = r.passes.borrow().clone();
+        (verdict, r.take(), passes)
+    }
+
+    /// R2: a storage view on another level than the attachment's is held in GENERAL beside it (the attachment's use is the image's one use); on the same cell it
+    /// is the feedback loop where the device offers it, else the refusal it was.
+    #[test]
+    fn covcb2t2m3_storage_on_colour_disjoint_and_meeting() {
+        let (verdict, log, passes) = storage_on_colour(600, (1, 1), false, false, &[]);
+        let word = 0x4000_0000 + 600 * 0x100;
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert!(passes[0].general[0] && !passes[0].feedback[0], "{log:?}");
+        assert!(log.contains(&format!("use image {word} Color")) && !log.contains(&format!("use image {word} Write")), "{log:?}");
+        let (verdict, log, _) = storage_on_colour(601, (0, 1), false, false, &[Ready]);
+        assert_eq!(verdict, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED), "{log:?}");
+        assert_eq!(asked(&log), 0);
+        let (verdict, log, passes) = storage_on_colour(602, (0, 1), true, false, &[Ready]);
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        let word = 0x4000_0000 + 602 * 0x100;
+        assert!(passes[0].general[0] && passes[0].feedback[0], "{log:?}");
+        assert!(log.contains(&format!("use image {word} Color")) && !log.contains(&format!("use image {word} Write")), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("COLOR")), "{log:?}");
+        let (verdict, log, _) = storage_on_colour(603, (0, 1), true, false, &[Unavailable]);
+        assert_eq!(verdict, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED), "{log:?}");
+        let (verdict, _, passes) = storage_on_colour(604, (0, 1), true, false, &[Remake, Ready]);
+        assert_eq!((verdict, passes[0].feedback[0]), (Verdict::Done, true));
+    }
+
+    /// R2: a storage view of the depth attachment's image has no PC way (a depth image is made without STORAGE): the name stays, loop or not.
+    #[test]
+    fn covcb2t2m3_storage_on_depth_stays_refused() {
+        for loop_on in [false, true] {
+            let _modes = crate::gpu::offer_modes::test_scope::without_device();
+            let mut r = rig();
+            if loop_on {
+                r.msaa.set(Some(Capabilities { attachment_feedback_loop: true, ..Default::default() }));
+            }
+            let mut p = (*program(vec![named(GfxStage::Pixel, 1, BindKind::Image), named(GfxStage::Pixel, 2, BindKind::Sampler)], true)).clone();
+            p.storage_images = vec![(GfxStage::Pixel, 0, 3)];
+            p.ps_early_tests = true;
+            r.store = Store(Ok(Arc::new(p)));
+            let word = DEPTH_WORD;
+            let mut ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::StorageImage(0)), bind(4, BindingKind::Image(1)), bind(5, BindingKind::Sampler(2))],
+                vec![Resolved::Image(Tsharp::decode(&[word, 0, 1, 9 << 28 | 0x924, 0, 0, 0, 0])), Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, 9 << 28 | 0x924, 0, 0, 0, 0])), Resolved::Sampler([2, 0, 0, 0])]);
+            ps.written = vec![true, false, false];
+            *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(ps))));
+            let mut regs = regs_with_depth(0x10d0980000, zctl(3), false);
+            // (The early-test bit the program's `ps_early_tests` is checked against; DB_DEPTH_CONTROL stays the depth test and write of `zctl`.)
+            set(&mut regs, 0x2880C, 1 << 12);
+            assert_eq!(r.auto(&regs), Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED));
+        }
+    }
+
+    /// R5: a depth target whose level 1 is rendered while level 0 is sampled (a Hi-Z chain), the plane written: no pre-draw copy; the depth image is held in
+    /// GENERAL for the instance, the texture is read in GENERAL by an ordinary descriptor, and the image's one use is the attachment's.
+    pub(super) const HIZ_BASE: u64 = 0x1202590000;
+    pub(super) const HIZ_WORD: u32 = (HIZ_BASE >> 8) as u32;
+
+    pub(super) fn hiz_regs(write: bool) -> Regs {
+        let mut r = regs_with_depth(0x10d0980000, if write { zctl(3) } else { 2 | (3 << 4) }, false);
+        for (addr, v) in [(0x28048, HIZ_WORD), (0x28068, (HIZ_BASE >> 40) as u32), (0x28050, HIZ_WORD), (0x28070, (HIZ_BASE >> 40) as u32)] {
+            set(&mut r, addr, v);
+        }
+        r
+    }
+
+    fn hiz_draw(n: u64, sampled_level: u32, write: bool) -> (Verdict, Vec<String>) {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = rig();
+        r.imgs.depth_words.push(HIZ_WORD);
+        script_textured(&mut r, HIZ_WORD, 0x10_0100);
+        let tex_view = 0xD000_0000 + n;
+        r.imgs.views.push(((HIZ_WORD, 0), tex_view));
+        let depth = |levels| ViewInfo { image: vk::Image::from_raw(u64::from(HIZ_WORD)), base: HIZ_BASE, levels, layers: (0, 1), aspect: vk::ImageAspectFlags::DEPTH.as_raw(), volume: false };
+        note_view(vk::ImageView::from_raw(tex_view), depth((sampled_level, 1)));
+        // (The attachment view of the depth target: level 1. Each case of this module has its own attachment view number, as the fake's is the image's.)
+        note_view(vk::ImageView::from_raw(u64::from(HIZ_WORD)), depth((1, 1)));
+        let v = r.auto(&hiz_regs(write));
+        r.close();
+        (v, r.take())
+    }
+
+    #[test]
+    fn covcb2t2m3_depth_other_level_written_general() {
+        let (verdict, log) = hiz_draw(700, 0, true);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        let id = u64::from(HIZ_WORD);
+        assert_eq!(count(&log, "pre_draw_copy"), 0, "{log:#?}");
+        assert!(log.contains(&format!("depth general image {id}")), "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("begin") && l.ends_with(" general")), "{log:#?}");
+        let desc = log.iter().find(|l| l.starts_with("desc ")).unwrap();
+        assert!(desc.contains("layout: GENERAL") && !desc.contains("DepthRead"), "{desc}");
+        assert!(log.contains(&format!("use image {id} Depth {{ write: true }}")) && !log.contains(&format!("use image {id} Read")), "{log:#?}");
+    }
+
+    /// R5, what stays on the copy route: the same cell (the view the store made for the T# holds the attachment's level): the pre-draw copy of the plane.
+    #[test]
+    fn covcb2t2m3_depth_same_cell_keeps_copy() {
+        let (verdict, log) = hiz_draw(701, 1, true);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        assert_eq!(count(&log, "pre_draw_copy"), 1, "{log:#?}");
+        assert!(!log.iter().any(|l| l.starts_with("depth general")), "{log:#?}");
+    }
+
+    /// Must change nothing: a plane the draw does not write is sampled read-only on another level, the form it has always had.
+    #[test]
+    fn covcb2t2m3_depth_plane_not_written_unchanged() {
+        let (verdict, log) = hiz_draw(702, 0, false);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        assert!(!log.iter().any(|l| l.starts_with("depth general")) && count(&log, "pre_draw_copy") == 0, "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("begin") && l.ends_with(" read_only")), "{log:#?}");
+        assert!(log.iter().find(|l| l.starts_with("desc ")).unwrap().contains("DepthRead"));
+    }
+
+    #[test]
+    fn covcb2t2m3_general_depth_form_layouts() {
+        assert_eq!(rendering_layouts(DepthForm::General).1, vk::ImageLayout::GENERAL);
+        assert_eq!(DepthForm::General.layout(), Some(vk::ImageLayout::GENERAL));
+        assert!(DepthForm::General.admits((true, true)) && DepthForm::General.admits((false, false)));
+        assert_eq!(depth_use(DepthForm::General), Use::Depth { write: true });
+    }
+}
+
+/// covcb2t2m4: the second pass of render target sampling. The attachment feedback loop of a device without `unifiedImageLayouts` (the layout route), the depth
+/// attachment feedback loop in place of the pre-draw plane copy, and the multisampled and volume images (`images/tests/evict.rs`, `createinfo.rs`).
+mod covcb2t2m4 {
+    use super::covcb2t2m2f::Case;
+    use super::covcb2t2m3::{HIZ_BASE, HIZ_WORD, asked, color_case, hiz_regs, storage_on_colour};
+    use super::*;
+    use crate::gpu::native_frame::bindless::{Purpose, ViewInfo, note_view};
+    use seam::FeedbackAsk::{Ready, Remake, Unavailable};
+
+    const LOOP_LAYOUT: vk::ImageLayout = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+
+    /// The device reports a loop without `unifiedImageLayouts` (`optimal`) or with it.
+    fn caps(optimal: bool) -> Capabilities {
+        Capabilities { attachment_feedback_loop: true, feedback_loop_optimal: optimal, ..Default::default() }
+    }
+
+    /// Row FBL-OPTIMAL-COLOUR (Vulkan, Render Pass: "The corresponding attachment is in the VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT layout"): the same
+    /// cell on a device without `unifiedImageLayouts`: the attachment and the sampled view are in the loop layout, no structure is asked for (the pass says so:
+    /// `loop_optimal`), the image's one use is the attachment's, the colour mask of the draw is set, the key purpose is the loop's own.
+    #[test]
+    fn covcb2t2m4_colour_same_cell_layout_route() {
+        let mut c = color_case(800, true, &[Ready]);
+        c.optimal = true;
+        let (verdict, log, passes) = c.run();
+        let word = c.word();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert!(passes[0].feedback[0] && passes[0].general[0] && passes[0].loop_optimal && !passes[0].depth_feedback, "{log:?}");
+        assert!(log.contains(&format!("loop image {word}")) && log.contains(&format!("use image {word} Color")), "{log:?}");
+        assert!(!log.contains(&format!("shared image {word}")) && !log.contains(&format!("use image {word} Read")), "{log:?}");
+        let desc = log.iter().find(|l| l.starts_with("desc")).unwrap();
+        assert!(desc.contains("layout: ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT"), "{desc}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("COLOR")), "{log:?}");
+        // The remake of an image without the usage: the same two answers as the GENERAL route (the draw is prepared again).
+        let mut c = color_case(801, true, &[Remake, Ready]);
+        c.optimal = true;
+        let (verdict, log, passes) = c.run();
+        assert_eq!((verdict, asked(&log), passes.len()), (Verdict::Done, 2, 1), "{log:?}");
+        let mut c = color_case(802, true, &[Remake, Remake]);
+        c.optimal = true;
+        assert_eq!(c.run().0, Verdict::Skip(refusal::FEEDBACK_REMAKE));
+    }
+
+    /// Must change nothing: with `unifiedImageLayouts` the same draw is in GENERAL with the structure's route (the pass says `loop_optimal` false); another cell of the
+    /// image on the layout route is a disjoint read, GENERAL and not the loop layout, with no store question and no mask bit.
+    #[test]
+    fn covcb2t2m4_unified_route_and_disjoint_cells_unchanged() {
+        let (verdict, log, passes) = color_case(803, true, &[Ready]).run();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert!(!passes[0].loop_optimal && passes[0].feedback[0], "{log:?}");
+        assert!(log.iter().find(|l| l.starts_with("desc")).unwrap().contains("layout: GENERAL"), "{log:?}");
+        let mut beside = Case::new(804, 1, (0, 0));
+        beside.loop_on = true;
+        beside.optimal = true;
+        beside.ask = vec![Ready];
+        let (verdict, log, passes) = beside.run();
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert_eq!((passes[0].general[0], passes[0].feedback[0]), (true, false), "{log:?}");
+        assert!(log.contains(&format!("shared image {}", beside.word())) && !log.iter().any(|l| l.starts_with("loop image")), "{log:?}");
+        assert!(log.iter().find(|l| l.starts_with("desc")).unwrap().contains("layout: GENERAL"), "{log:?}");
+        assert_eq!(asked(&log), 0, "{log:?}");
+    }
+
+    /// Row FBL-OPTIMAL-STORAGE: the loop layout allows only "read-only access in a shader as a sampled image, combined image/sampler, or input attachment"
+    /// (Vulkan, Image Layouts), so on the layout route a storage view on the attachment's cell has no PC way and keeps `storage_image_aliased`, the store not asked;
+    /// a storage view on another level is GENERAL beside the attachment, as before.
+    #[test]
+    fn covcb2t2m4_storage_on_the_loop_cell_is_refused_on_the_layout_route() {
+        let (verdict, log, _) = storage_on_colour(810, (0, 1), true, true, &[Ready]);
+        assert_eq!(verdict, Verdict::Skip(refusal::STORAGE_IMAGE_ALIASED), "{log:?}");
+        assert_eq!(asked(&log), 0, "{log:?}");
+        let (verdict, log, passes) = storage_on_colour(811, (1, 1), true, true, &[Ready]);
+        assert_eq!(verdict, Verdict::Done, "{log:?}");
+        assert!(passes[0].general[0] && !passes[0].feedback[0], "{log:?}");
+        // (And on the unified route the meeting storage view is the loop, as in covcb2t2m3.)
+        let (verdict, _, passes) = storage_on_colour(812, (0, 1), true, false, &[Ready]);
+        assert_eq!((verdict, passes[0].feedback[0]), (Verdict::Done, true));
+    }
+
+    /// A draw of the depth target `HIZ_WORD` (levels `view`: the attachment's, `sampled`: the texture's) on a device `caps`, the store answering `ask`.
+    fn hiz_loop_draw(n: u64, sampled_level: u32, write: bool, caps: Option<Capabilities>, ask: &[seam::FeedbackAsk]) -> (Verdict, Vec<String>, Vec<PassViews>) {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let mut r = rig();
+        if let Some(c) = caps {
+            r.msaa.set(Some(c));
+        }
+        r.imgs.feedback = ask.to_vec();
+        r.imgs.depth_words.push(HIZ_WORD);
+        script_textured(&mut r, HIZ_WORD, 0x10_0100);
+        let tex_view = 0xD100_0000 + n;
+        r.imgs.views.push(((HIZ_WORD, 0), tex_view));
+        let depth = |levels| ViewInfo { image: vk::Image::from_raw(u64::from(HIZ_WORD)), base: HIZ_BASE, levels, layers: (0, 1), aspect: vk::ImageAspectFlags::DEPTH.as_raw(), volume: false };
+        note_view(vk::ImageView::from_raw(tex_view), depth((sampled_level, 1)));
+        note_view(vk::ImageView::from_raw(u64::from(HIZ_WORD)), depth((1, 1)));
+        let v = r.auto(&hiz_regs(write));
+        r.close();
+        let passes = r.passes.borrow().clone();
+        (v, r.take(), passes)
+    }
+
+    /// Row DEPTH-SAME-CELL (Vulkan, Render Pass: a feedback loop attachment may be a depth-stencil attachment, enabled by `vkCmdSetAttachmentFeedbackLoopEnableEXT`
+    /// with the aspect, and by VkAttachmentFeedbackLoopInfoEXT in GENERAL): the plane the draw writes is read on the cell the attachment renders into: no pre-draw
+    /// copy, the depth image in GENERAL for the instance with the loop on its attachment, the descriptor a plain GENERAL one, the depth bit in the mask.
+    #[test]
+    fn covcb2t2m4_depth_same_cell_runs_the_feedback_loop() {
+        let (verdict, log, passes) = hiz_loop_draw(900, 1, true, Some(caps(false)), &[Ready]);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        let id = u64::from(HIZ_WORD);
+        assert_eq!((count(&log, "pre_draw_copy"), asked(&log)), (0, 1), "{log:#?}");
+        assert!(log.contains(&format!("depth general image {id}")), "{log:#?}");
+        assert!(passes[0].depth_feedback && !passes[0].loop_optimal && passes[0].depth_form == DepthForm::General, "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("begin") && l.ends_with(" general")), "{log:#?}");
+        let desc = log.iter().find(|l| l.starts_with("desc ")).unwrap();
+        assert!(desc.contains("layout: GENERAL") && !desc.contains("DepthRead"), "{desc}");
+        assert!(log.contains(&format!("use image {id} Depth {{ write: true }}")) && !log.contains(&format!("use image {id} Read")), "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("DEPTH") && !l.contains("COLOR")), "{log:#?}");
+    }
+
+    /// The same on a device without `unifiedImageLayouts`: the depth image is held in the loop layout (`DepthForm::LoopOptimal`), the descriptor names it, and the
+    /// pass says it is the layout that enables the loop.
+    #[test]
+    fn covcb2t2m4_depth_same_cell_layout_route() {
+        let (verdict, log, passes) = hiz_loop_draw(901, 1, true, Some(caps(true)), &[Ready]);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        let id = u64::from(HIZ_WORD);
+        assert_eq!(count(&log, "pre_draw_copy"), 0, "{log:#?}");
+        assert!(log.contains(&format!("depth loop image {id}")) && !log.iter().any(|l| l.starts_with("depth general")), "{log:#?}");
+        assert!(passes[0].depth_feedback && passes[0].loop_optimal && passes[0].depth_form == DepthForm::LoopOptimal, "{log:#?}");
+        assert!(log.iter().any(|l| l.starts_with("begin") && l.ends_with(" loop_optimal")), "{log:#?}");
+        let desc = log.iter().find(|l| l.starts_with("desc ")).unwrap();
+        assert!(desc.contains("layout: ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT") && !desc.contains("DepthRead"), "{desc}");
+        assert!(log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("DEPTH")), "{log:#?}");
+    }
+
+    /// The store's answers for the depth image: `Unavailable` (the shape has no usage, a multisampled image, a device that does not list it) keeps the copy route
+    /// with no mask bit; `Remake` prepares the draw again and a second `Remake` is `texture_is_target:feedback_remake`; a device without the loop never asks.
+    #[test]
+    fn covcb2t2m4_depth_same_cell_store_answers() {
+        let (verdict, log, passes) = hiz_loop_draw(902, 1, true, Some(caps(false)), &[Unavailable]);
+        assert_eq!(verdict, Verdict::Done, "{log:#?}");
+        assert_eq!((count(&log, "pre_draw_copy"), asked(&log)), (1, 1), "{log:#?}");
+        assert!(!passes[0].depth_feedback && !log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("DEPTH")), "{log:#?}");
+        let (verdict, log, passes) = hiz_loop_draw(903, 1, true, Some(caps(false)), &[Remake, Ready]);
+        assert_eq!((verdict, asked(&log), passes.len(), passes[0].depth_feedback), (Verdict::Done, 2, 1, true), "{log:#?}");
+        let (verdict, log, passes) = hiz_loop_draw(904, 1, true, Some(caps(false)), &[Remake, Remake]);
+        assert_eq!((verdict, passes.len()), (Verdict::Skip(refusal::FEEDBACK_REMAKE), 0), "{log:#?}");
+        let (verdict, log, _) = hiz_loop_draw(905, 1, true, None, &[Ready]);
+        assert_eq!((verdict, count(&log, "pre_draw_copy"), asked(&log)), (Verdict::Done, 1, 0), "{log:#?}");
+    }
+
+    /// Must change nothing: a plane on another level is the GENERAL form with no loop (the store is not asked, no mask bit); a plane the draw does not write is
+    /// read read-only; on either device.
+    #[test]
+    fn covcb2t2m4_depth_other_level_and_unwritten_plane_unchanged() {
+        for optimal in [false, true] {
+            let (verdict, log, passes) = hiz_loop_draw(906, 0, true, Some(caps(optimal)), &[Ready]);
+            assert_eq!(verdict, Verdict::Done, "{log:#?}");
+            assert_eq!((asked(&log), count(&log, "pre_draw_copy")), (0, 0), "{log:#?}");
+            assert!(!passes[0].depth_feedback && passes[0].depth_form == DepthForm::General, "{log:#?}");
+            assert!(!log.iter().any(|l| l.starts_with("feedback_mask") && l.contains("DEPTH")), "{log:#?}");
+            let (verdict, log, passes) = hiz_loop_draw(907, 1, false, Some(caps(optimal)), &[Ready]);
+            assert_eq!(verdict, Verdict::Done, "{log:#?}");
+            assert_eq!((asked(&log), count(&log, "pre_draw_copy")), (0, 0), "{log:#?}");
+            assert_eq!(passes[0].depth_form, DepthForm::ReadOnly, "{log:#?}");
+        }
+    }
+
+    /// The stencil plane of the attachment's image read while the draw writes stencil: the stencil bit of the mask, and the depth bit when the depth plane is the
+    /// one read; a T# that is neither plane (no plane answer from the store) keeps `texture_is_target:depth_written` and the store is not asked.
+    #[test]
+    fn covcb2t2m4_depth_plane_masks_and_a_view_of_both_aspects() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        for (sample_depth, regs, bit) in [
+            (true, regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false), "DEPTH"),
+            (false, regs_stencil_masks(0x80, 0x80), "STENCIL"),
+        ] {
+            let mut r = rig();
+            r.msaa.set(Some(caps(false)));
+            r.imgs.feedback = vec![Ready];
+            if sample_depth {
+                r.imgs.depth_words.push(DEPTH_WORD);
+            } else {
+                r.imgs.stencil_words.push(DEPTH_WORD);
+            }
+            script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+            assert_eq!(r.auto(&regs), Verdict::Done);
+            r.close();
+            let log = r.take();
+            assert_eq!(count(&log, "pre_draw_copy"), 0, "{bit}: {log:#?}");
+            let mask = log.iter().find(|l| l.starts_with("feedback_mask")).unwrap_or_else(|| panic!("{bit}: {log:#?}"));
+            assert!(mask.contains(bit) && !mask.contains(if sample_depth { "STENCIL" } else { "DEPTH" }) && !mask.contains("COLOR"), "{bit}: {mask}");
+        }
+        let mut r = rig();
+        r.msaa.set(Some(caps(false)));
+        r.imgs.feedback = vec![Ready];
+        script_textured(&mut r, DEPTH_WORD, 0x10_0100);
+        let verdict = r.auto(&regs_with_depth(0x10d0980000, 2 | 4 | (3 << 4), false));
+        r.close();
+        assert_eq!(verdict, Verdict::Skip(refusal::TEXTURE_IS_TARGET_DEPTH_WRITTEN));
+        assert_eq!(asked(&r.take()), 0);
+    }
+
+    /// The pure eligibility of the depth loop, every value of what it reads: only one plane (DEPTH or STENCIL, never both nor none), one sample, no clear
+    /// pending, the plane written.
+    #[test]
+    fn covcb2t2m4_depth_loop_shape_every_value() {
+        let (d, s) = (vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL);
+        for aspect in [d, s, d | s, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::empty()] {
+            for samples in [1u32, 2, 4, 8] {
+                for clear in [false, true] {
+                    for written in [false, true] {
+                        let expect = (aspect == d || aspect == s) && samples == 1 && !clear && written;
+                        assert_eq!(depth_loop_shape(aspect, samples, clear, written), expect, "{aspect:?} x{samples} clear {clear} written {written}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The descriptor layout and key purpose of a sampled view: not shared, the read-only ones as ever; held in GENERAL, `Sampled`; held in the loop layout, its
+    /// own purpose, with an array and an sRGB form each (one key names one layout).
+    #[test]
+    fn covcb2t2m4_sampled_layout_and_loop_purposes() {
+        let g = Some(vk::ImageLayout::GENERAL);
+        let l = Some(LOOP_LAYOUT);
+        assert_eq!(sampled_layout(false, None), (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, Purpose::SampledReadOnly));
+        assert_eq!(sampled_layout(true, None), (vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL, Purpose::DepthRead));
+        for depth in [false, true] {
+            assert_eq!(sampled_layout(depth, g), (vk::ImageLayout::GENERAL, Purpose::Sampled));
+            assert_eq!(sampled_layout(depth, l), (LOOP_LAYOUT, Purpose::SampledLoop));
+        }
+        assert_eq!(Purpose::SampledLoop.array_of(), Purpose::SampledLoopArray);
+        assert_eq!(Purpose::SampledLoop.srgb_of(), Purpose::SampledLoopSrgb);
+        assert_eq!(Purpose::SampledLoop.array_of().srgb_of(), Purpose::SampledLoopArraySrgb);
+        let all = [Purpose::Sampled, Purpose::SampledReadOnly, Purpose::DepthRead, Purpose::SampledLoop, Purpose::SampledLoopArray, Purpose::SampledLoopSrgb, Purpose::SampledLoopArraySrgb];
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert_ne!(*a as u32, *b as u32);
+            }
+        }
+    }
+
+    /// The rendering info of a pass (`pass_attachments`): the GENERAL route chains the feedback structure on a fed-back colour slot and on both depth and stencil infos
+    /// of a fed-back depth attachment, in GENERAL; the layout route chains nothing (VUID-VkAttachmentFeedbackLoopInfoEXT-unifiedImageLayouts-10782) and names the loop
+    /// layout; a slot that is not fed back, in either route, has no chain and the layout it always had.
+    #[test]
+    fn covcb2t2m4_pass_attachments_layouts_and_chains() {
+        let colors = vec![Some((vk::ImageView::from_raw(1), ColorLoad::Load)), Some((vk::ImageView::from_raw(2), ColorLoad::Load)), None];
+        let on = targets::AttachmentFeedbackLoopInfo::ENABLED;
+        let marker: *const targets::AttachmentFeedbackLoopInfo = &on;
+        let views = |optimal: bool, depth_feedback: bool, form: DepthForm| PassViews {
+            area: (0, 0, 4, 4), layers: 1, colors: colors.clone(), general: [true, true, false, false, false, false, false, false],
+            feedback: [true, false, false, false, false, false, false, false], depth_feedback, loop_optimal: optimal, resolves: Vec::new(),
+            depth: Some((vk::ImageView::from_raw(9), true, true)), depth_load: DepthLoad::default(), depth_form: form,
+        };
+        // GENERAL route.
+        let (c, d) = pass_attachments(&views(false, true, DepthForm::General), marker);
+        assert_eq!((c[0].image_layout, c[0].p_next.cast::<targets::AttachmentFeedbackLoopInfo>()), (vk::ImageLayout::GENERAL, marker));
+        assert_eq!((c[1].image_layout, c[1].p_next.is_null()), (vk::ImageLayout::GENERAL, true), "shared, not fed back: no chain");
+        assert!(c[2].p_next.is_null());
+        let ([depth, stencil], _, _) = d.unwrap();
+        assert_eq!((depth.image_layout, stencil.image_layout), (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL));
+        assert!(depth.p_next.cast::<targets::AttachmentFeedbackLoopInfo>() == marker && stencil.p_next.cast::<targets::AttachmentFeedbackLoopInfo>() == marker);
+        // Layout route.
+        let (c, d) = pass_attachments(&views(true, true, DepthForm::LoopOptimal), marker);
+        assert_eq!((c[0].image_layout, c[0].p_next.is_null()), (LOOP_LAYOUT, true));
+        assert_eq!((c[1].image_layout, c[1].p_next.is_null()), (vk::ImageLayout::GENERAL, true), "the other cell's slot stays GENERAL");
+        let ([depth, stencil], _, _) = d.unwrap();
+        assert_eq!((depth.image_layout, stencil.image_layout), (LOOP_LAYOUT, LOOP_LAYOUT));
+        assert!(depth.p_next.is_null() && stencil.p_next.is_null());
+        // No loop anywhere: nothing chained, the layouts of before.
+        let mut v = views(false, false, DepthForm::Attachment);
+        v.feedback = [false; 8];
+        let (c, d) = pass_attachments(&v, marker);
+        assert!(c.iter().all(|a| a.p_next.is_null()));
+        let ([depth, _], _, _) = d.unwrap();
+        assert_eq!((depth.image_layout, depth.p_next.is_null()), (vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, true));
+    }
+
+    /// The depth forms of the loop: the layout route's form names the loop layout and joins any draw; `rendering_layouts` and `depth_use` agree with it.
+    #[test]
+    fn covcb2t2m4_loop_depth_form_layouts() {
+        assert_eq!(rendering_layouts(DepthForm::LoopOptimal).1, LOOP_LAYOUT);
+        assert_eq!(DepthForm::LoopOptimal.layout(), Some(LOOP_LAYOUT));
+        assert!(DepthForm::LoopOptimal.admits((true, true)) && DepthForm::LoopOptimal.admits((false, false)));
+        assert_eq!(depth_use(DepthForm::LoopOptimal), Use::Depth { write: true });
+        assert_eq!(rendering_layouts(DepthForm::General).1, vk::ImageLayout::GENERAL);
+    }
 }

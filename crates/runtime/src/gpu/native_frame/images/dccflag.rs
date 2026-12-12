@@ -141,6 +141,7 @@ mod tests {
             samples: 1,
             msaa_storage: false,
             msaa_attach: false,
+            feedback: Feedback::No,
             locations: false,
             sparse: None,
             touched: 0,

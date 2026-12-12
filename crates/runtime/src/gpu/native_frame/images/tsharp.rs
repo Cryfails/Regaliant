@@ -2072,6 +2072,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(match key.purpose {
             Purpose::Sampled => vk::ImageUsageFlags::SAMPLED,
             Purpose::Storage => vk::ImageUsageFlags::STORAGE,
+            // An attachment view of an image made for the feedback loop has the loop's usage, which Vulkan asks of the view too
+            // (VUID-VkRenderingAttachmentInfo-imageView-10780: "imageView must have been created with a usage value including
+            // VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT, either VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT or ...DEPTH_STENCIL_ATTACHMENT_BIT, and
+            // either VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT or VK_IMAGE_USAGE_SAMPLED_BIT"). Every other view is made as it was.
+            Purpose::Color if e.feedback == Feedback::Made => vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT,
             Purpose::Color => vk::ImageUsageFlags::COLOR_ATTACHMENT,
             Purpose::Depth => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
         });

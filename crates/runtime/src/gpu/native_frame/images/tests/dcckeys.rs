@@ -140,8 +140,9 @@ fn dcc_keys_refusals_are_named() {
     // The writer's clear registers hold the colour (0x20); comp to single (0x10).
     let (made, said) = one(0x20);
     assert!(matches!(made, KeysMade::Hole) && said == [metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD], "{said:?}");
+    // (fixlive5b: comp to single is read where the key's footprint is one tile, as for these 4 byte texels: every tile is a single; `tests/dcckeysb.rs`.)
     let (made, said) = one(0x10);
-    assert!(matches!(made, KeysMade::Hole) && said == [metaclear::name::DCC_COMP_TO_SINGLE], "{said:?}");
+    assert!(matches!(&made, KeysMade::Compose(c) if c.clears.is_empty() && c.singles.len() == 64) && said.is_empty(), "{said:?}");
     // A key that is no code and not 0xFF (every byte, and one byte among 0xFF).
     let (made, said) = one(0x37);
     assert!(matches!(made, KeysMade::Hole) && said == [metaclear::name::DCC_CODE_UNKNOWN], "{said:?}");
@@ -150,12 +151,12 @@ fn dcc_keys_refusals_are_named() {
     let mut im = live();
     assert!(matches!(im.texture_dcc_from_keys(&arena, &s), KeysMade::Hole));
     assert_eq!(im.refills.meta_writes.said.iter().map(|(_, r)| *r).collect::<Vec<_>>(), [why::BLOCK_ENCODED]);
-    // Blocks in different states: codes and uncompressed keys together.
+    // Blocks in different states: codes and uncompressed keys together are composed by tile (fixlive5b), no longer the refusal `KEYS_MIXED`.
     let mut arena = KeyArena::of(0xFF);
     arena.key = vec![0xFF, 0x00];
     let mut im = live();
-    assert!(matches!(im.texture_dcc_from_keys(&arena, &s), KeysMade::Hole));
-    assert_eq!(im.refills.meta_writes.said.iter().map(|(_, r)| *r).collect::<Vec<_>>(), [why::KEYS_MIXED]);
+    assert!(matches!(im.texture_dcc_from_keys(&arena, &s), KeysMade::Compose(_)));
+    assert!(im.refills.meta_writes.said.is_empty());
     // The extent the T# names is not proven (a T# with no `Compression Enable` has none): nothing is read, the refusal's name is the reason.
     let plain_t = texture_spec(&words_at(base, w, h, false, true)).expect("a T# with no DCC");
     assert!(texture_dcc_meta(&plain_t).is_err());

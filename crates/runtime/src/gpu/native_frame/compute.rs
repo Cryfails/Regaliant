@@ -7450,6 +7450,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             Buffer(GuestRange),
             Image([u32; 8]),
             Unknown(&'static str),
+            /// A store whose base is known and whose extent no proof gives (a pointer, an unchecked V#): fixlive5b bounds its reach by the game's own mapping.
+            UnknownAt(&'static str, u64),
         }
         let mut stores: Vec<Store> = Vec::new();
         {
@@ -7463,7 +7465,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             Ok(r) => Store::Buffer(r),
                             Err(name) => Store::Unknown(name),
                         },
-                        Ok((_, None)) => Store::Unknown("dispatch_store_pointer"),
+                        Ok((base, None)) => Store::UnknownAt("dispatch_store_pointer", base),
                         Err(e) if e.verdict == refusal::DESC_NOT_PROVEN => Store::Unknown(super::draw::save_kind_name(&e.hole)),
                         Err(e) if matches!(e.verdict, refusal::DESC_GPU_WRITTEN_LOAD | refusal::DESC_GPU_GLOBAL_POINTER) => {
                             Store::Unknown(refusal::DESC_GPU_WRITTEN_STORE)
@@ -7505,7 +7507,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         {
                             Some(r) if r.len == 0 => continue,
                             Some(r) => Store::Buffer(r),
-                            None => Store::Unknown("dispatch_store_buffer_unbounded"),
+                            None => Store::UnknownAt("dispatch_store_buffer_unbounded", v.base),
                         }
                     }
                     ResKind::Global => unreachable!("global stores use the resolved pointer range"),
@@ -7516,7 +7518,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
         }
         // A flat, scratch, global-by-VGPR or GDS write has no descriptor in the plan: nothing bounds it.
-        let mut unknown = analysed.unbounded_store;
+        let mut unknown = super::issue::seam::Unknowns::default();
+        if let Some(why) = analysed.unbounded_store {
+            unknown.get_or_insert(why);
+        }
         for s in stores {
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
@@ -7535,12 +7540,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 Store::Unknown(why) => {
                     unknown.get_or_insert(why);
                 }
+                // fixlive5b: a store through a base of unproven extent could have written only where the game's own GPU-visible mapping runs from the base (the
+                // rule a read of such a base binds by, `ptrext::pointer_extent`, G391). A live call only; a refused extent makes the cause unbounded.
+                Store::UnknownAt(why, base) => {
+                    let (arena, images) = (cx.io.arena, &*cx.images);
+                    unknown.bounded(&mut cx.unrun, why, base, || super::ptrext::pointer_extent(arena, images, base, true, None).map(|bound| bound.len));
+                }
             }
         }
         // One command, one unknown: the first thing about it that cannot be bounded.
-        if let Some(why) = unknown {
-            cx.unrun.raise(why);
-        }
+        unknown.raise_on(&mut cx.unrun);
     }
 }
 

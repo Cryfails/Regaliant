@@ -2143,16 +2143,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn memory_write_unknown(&mut self) {
-        for e in self.active.surfaces.values_mut() {
-            e.stencil_absorbed = false;
-        }
-        self.refills.fills.clear();
-        self.refills.meta = metaclear::Pending::default();
-        self.meta_reset_all();
-        self.meta_writes_unknown();
-        self.invalidate_unknown_depth_writes();
-        self.invalidate_unknown_color_writes();
-        self.drop_all_lends();
+        self.void_unknown_writes(None);
+    }
+
+    fn memory_write_unknown_reach(&mut self, reach: &RangeSet) {
+        self.void_unknown_writes(Some(reach));
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {

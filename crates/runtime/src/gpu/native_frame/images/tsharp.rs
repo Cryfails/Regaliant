@@ -2382,9 +2382,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             } else {
                 refill::dcckeys::KeysMade::Hole
             };
+            // fixlive5b: keys of different kinds make the plain upload first and the compose over it (`dcccompose.rs`); its scratch images are made before the texture.
+            let (keys, compose_scratches) = self.texture_dcc_compose_prepare(&s, keys);
             let (dcc_clear, dcc_plain) = match &keys {
                 refill::dcckeys::KeysMade::Clear(value) => (Some(*value), dcc_plain),
-                refill::dcckeys::KeysMade::Plain => (dcc_clear, true),
+                refill::dcckeys::KeysMade::Plain | refill::dcckeys::KeysMade::Compose(_) => (dcc_clear, true),
                 refill::dcckeys::KeysMade::Hole => (dcc_clear, dcc_plain),
             };
             let plan = Plan {
@@ -2416,8 +2418,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.active.store_only_maker = write && !reads;
             let made = self.create_reshaped(io, plan, unproven);
             self.active.store_only_maker = false;
-            made?;
+            if let Err(why) = made {
+                if let Some(scratches) = compose_scratches {
+                    self.dcc_compose_abandon(scratches);
+                }
+                return Err(why);
+            }
             self.texture_dcc_keys_made(&s, &keys);
+            self.texture_dcc_compose_apply(io, t.base, &keys, compose_scratches)?;
             if D::WHAT_IF && dcc_clear.is_some() {
                 let e = &self.active.surfaces[&t.base];
                 let source = texture_dcc_meta(&s).ok().and_then(|(base, len)| Some((base, base.checked_add(len)?)));

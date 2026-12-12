@@ -67,28 +67,62 @@ fn align_pow2(v: u32, a: u32) -> u64 {
     (u64::from(v) + u64::from(a) - 1) & !(u64::from(a) - 1)
 }
 
-/// `HwlComputeDccInfo`'s `dccRamSize` for a thin one-sample resource of `width` x `height` texels of `bytes` bytes,
-/// `slices` array slices and `levels` mip levels (`first_mip_in_tail` = `levels` when no mip is in the tail).
+/// Where one mip level's metadata blocks sit inside an array slice's chain: `offset` bytes from the slice's start, `pitch_blocks` blocks a row
+/// (`pitchInBlock = PowTwoAlign(mipWidth, metaBlk.w) / metaBlk.w`), as `HwlComputeDccInfo` lays them out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MipPlace {
+    pub offset: u64,
+    pub pitch_blocks: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The whole chain of one array slice's DCC (`HwlComputeDccInfo`): the meta block, one place for each mip level before the tail (index = level), and the slice size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chain {
+    pub block_log2: u32,
+    pub block_w: u32,
+    pub block_h: u32,
+    pub slice_bytes: u64,
+    pub mips: Vec<MipPlace>,
+}
+
+/// The chain of one slice. The one loop `dcc_extent` sizes by: `offset` starts at one block for the tail (when `first_mip_in_tail` is below `levels`) and
+/// each mip before the tail, from the last down to level 0, takes the next blocks, so the place of level `i` is the `offset` before its blocks are added.
 #[allow(clippy::too_many_arguments)]
-pub fn dcc_extent(width: u32, height: u32, slices: u32, bytes: u32, sw_mode: u32, pipe_aligned: bool, levels: u32, first_mip_in_tail: u32) -> Result<u64, &'static str> {
-    if !bytes.is_power_of_two() || bytes > 16 || width == 0 || height == 0 || slices == 0 || levels == 0 || levels > 16 || first_mip_in_tail > levels {
+pub fn dcc_chain(width: u32, height: u32, bytes: u32, sw_mode: u32, pipe_aligned: bool, levels: u32, first_mip_in_tail: u32) -> Result<Chain, &'static str> {
+    if !bytes.is_power_of_two() || bytes > 16 || width == 0 || height == 0 || levels == 0 || levels > 16 || first_mip_in_tail > levels {
         return Err(name::EXTENT_UNPROVEN);
     }
     let (size_log2, bw, bh) = meta_block(bytes.trailing_zeros(), sw_mode, pipe_aligned)?;
     let block = 1u64 << size_log2;
-    let blocks = |w: u32, h: u32| (align_pow2(w, bw) / u64::from(bw)) * (align_pow2(h, bh) / u64::from(bh));
-    let slice = if levels > 1 {
-        // `offset` starts at one block for the tail when there is one; the mips before the tail follow, from the last to level 0.
+    let pitch = |w: u32| align_pow2(w, bw) / u64::from(bw);
+    let blocks = |w: u32, h: u32| pitch(w) * (align_pow2(h, bh) / u64::from(bh));
+    let mut mips = vec![MipPlace { offset: 0, pitch_blocks: 0, width: 0, height: 0 }; first_mip_in_tail.max(1) as usize];
+    let slice_bytes = if levels > 1 {
         let mut offset = if first_mip_in_tail == levels { 0 } else { block };
         for i in (0..first_mip_in_tail).rev() {
-            offset += blocks(shift_ceil(width, i).max(1), shift_ceil(height, i).max(1)) * block;
+            let (w, h) = (shift_ceil(width, i).max(1), shift_ceil(height, i).max(1));
+            mips[i as usize] = MipPlace { offset, pitch_blocks: pitch(w), width: w, height: h };
+            offset += blocks(w, h) * block;
         }
         offset
     } else {
+        mips[0] = MipPlace { offset: 0, pitch_blocks: pitch(width), width, height };
         blocks(width, height) * block
     };
+    Ok(Chain { block_log2: size_log2, block_w: bw, block_h: bh, slice_bytes, mips })
+}
+
+/// `HwlComputeDccInfo`'s `dccRamSize` for a thin one-sample resource of `width` x `height` texels of `bytes` bytes,
+/// `slices` array slices and `levels` mip levels (`first_mip_in_tail` = `levels` when no mip is in the tail).
+#[allow(clippy::too_many_arguments)]
+pub fn dcc_extent(width: u32, height: u32, slices: u32, bytes: u32, sw_mode: u32, pipe_aligned: bool, levels: u32, first_mip_in_tail: u32) -> Result<u64, &'static str> {
+    if slices == 0 {
+        return Err(name::EXTENT_UNPROVEN);
+    }
     // `dccRamSize = dccRamSliceSize * (depth / metaBlk.d)`; a thin block has d = 1 and depth = numSlices.
-    Ok(slice * u64::from(slices))
+    Ok(dcc_chain(width, height, bytes, sw_mode, pipe_aligned, levels, first_mip_in_tail)?.slice_bytes * u64::from(slices))
 }
 
 #[cfg(test)]

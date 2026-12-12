@@ -1,0 +1,463 @@
+//! fixlive5b (`images/dcckeymap.rs`, `images/dcccompose.rs`, `images/dcckeys.rs`, the unknown writers' reach): the DCC keys of different kinds in one texture.
+//! Plan, pure maps and records only (no device); the made-up T# words are `tests/dcckeys.rs`'s with the format as an argument.
+
+use super::*;
+use crate::gpu::native_frame::images::refill::dcccompose::{self, Step};
+use crate::gpu::native_frame::images::refill::dcckeymap::{self, Rect, Shape};
+use crate::gpu::native_frame::images::refill::dcckeys::{why, KeysMade};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// An arena whose byte at address `a` is `pattern[a % pattern.len()]` (the metadata base of these tests is a multiple of 4096).
+struct PatternArena {
+    pattern: Vec<u8>,
+    reads: Cell<u32>,
+}
+
+impl PatternArena {
+    fn of(pattern: &[u8]) -> PatternArena {
+        PatternArena { pattern: pattern.to_vec(), reads: Cell::new(0) }
+    }
+}
+
+impl Arena for PatternArena {
+    fn locate(&self, _r: GuestRange) -> Result<BufRef, &'static str> {
+        Err(hole::ARENA_GAP)
+    }
+    fn save_hole(&self, _r: GuestRange) -> Option<&str> {
+        None
+    }
+    fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        self.reads.set(self.reads.get() + 1);
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = self.pattern[(r.base as usize + i) % self.pattern.len()];
+        }
+        Ok(())
+    }
+}
+
+/// A made-up T# of a DCC texture at `base`: `format` (the FORMAT field), `sw_mode`, pipe aligned or not, the metadata `0x10_0000` after the data.
+fn words(base: u64, width: u32, height: u32, format: u32, sw_mode: u32, pipe_aligned: bool) -> [u32; 8] {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (w, h) = (width - 1, height - 1);
+    let meta = (base + 0x10_0000) >> 8;
+    let on = DCC_ENABLE | DCC_ALPHA_ON_MSB | if pipe_aligned { DCC_PIPE_ALIGNED } else { 0 };
+    [(base >> 8) as u32, (format << 20) | ((w & 3) << 30), (w >> 2) | (h << 14), dst | (sw_mode << 20) | (9 << 28), 0, 0, on | (((meta & 0xFF) as u32) << 24), (meta >> 8) as u32]
+}
+
+fn spec(format: u32, width: u32, height: u32, sw_mode: u32, pipe_aligned: bool) -> TextureSpec {
+    texture_spec(&words(0x10_bf90_0000, width, height, format, sw_mode, pipe_aligned)).expect("a DCC T#")
+}
+
+fn live() -> NativeImages<ImageCensusOnly> {
+    let mut s = NativeImages::<ImageCensusOnly>::with_diagnostics();
+    s.retirement.live_retire = true;
+    s
+}
+
+fn said(im: &NativeImages<ImageCensusOnly>) -> Vec<&'static str> {
+    im.refills.meta_writes.said.iter().map(|(_, r)| *r).collect()
+}
+
+const FORMATS: [(u32, u32); 5] = [(1, 1), (7, 2), (56, 4), (71, 8), (77, 16)];
+
+/// R1: the place of a key. Hand values from the header's rows (4 byte elements, rows 25 pipe aligned and 2 not), and for every one of the ten rows the
+/// table is a whole 256 byte block of texels for each key: every offset below 4096, each hit by the same number of tiles, and that many tiles of texels is 256 bytes.
+#[test]
+fn dcc_key_offset_matches_the_addrlib_rows() {
+    // Row 25 `0 X3 Y4 X6 Y6 X7 Y7 X8 Y8 X3^Y3^Z3 Z2^X4^Y4 Z1^Y5^X6 Z0^X5^Y6`: nibble bit k of the entry is byte bit k - 1.
+    assert_eq!(dcckeymap::key_offset(2, true, 8, 0, 0), Some(0x101), "X3 is in entry 1 (byte bit 0) and in X3^Y3^Z3 (byte bit 8)");
+    assert_eq!(dcckeymap::key_offset(2, true, 0, 16, 0), Some(0x202), "Y4 is in entry 2 (byte bit 1) and in Z2^X4^Y4 (byte bit 9)");
+    assert_eq!(dcckeymap::key_offset(2, true, 0, 8, 0), Some(0x100), "Y3 is only in X3^Y3^Z3, byte bit 8");
+    assert_eq!(dcckeymap::key_offset(2, true, 8, 8, 0), Some(1), "X3 and Y3 cancel in X3^Y3^Z3");
+    assert_eq!(dcckeymap::key_offset(2, true, 0, 0, 1), Some(0x800), "Z0 is in Z0^X5^Y6, byte bit 11");
+    assert_eq!(dcckeymap::key_offset(2, true, 0, 0, 8), Some(0x100), "Z3 is in X3^Y3^Z3");
+    // Row 2 `0 X3 Y3 X4 Y4 ...` (4+ pipes, 4 bpe, not pipe aligned).
+    assert_eq!(dcckeymap::key_offset(2, false, 8, 0, 0), Some(1));
+    assert_eq!(dcckeymap::key_offset(2, false, 0, 8, 0), Some(2));
+    assert_eq!(dcckeymap::key_offset(2, false, 16, 0, 0), Some(4));
+    assert_eq!(dcckeymap::key_offset(5, true, 0, 0, 0), None, "no row above 16 byte elements");
+    for pa in [false, true] {
+        for (elem, (_, bytes)) in FORMATS.iter().enumerate() {
+            let (tw, th) = dcckeymap::tile_dims(elem as u32, pa).unwrap();
+            let (bw, bh, _) = {
+                let (_, w, h) = crate::gpu::native_frame::dccextent::meta_block(elem as u32, 27, pa).unwrap();
+                (w, h, 0)
+            };
+            let mut hits: BTreeMap<u32, u32> = BTreeMap::new();
+            for ty in 0..bh / th {
+                for tx in 0..bw / tw {
+                    let off = dcckeymap::key_offset(elem as u32, pa, tx * tw, ty * th, 0).unwrap();
+                    assert!(off < 4096, "row of {bytes} bytes pa {pa}: offset {off:#x}");
+                    *hits.entry(off).or_default() += 1;
+                }
+            }
+            assert_eq!(hits.len(), 4096, "{bytes} bytes pa {pa}: every key of the block is some tile's");
+            let each = hits.values().next().copied().unwrap();
+            assert!(hits.values().all(|&n| n == each), "{bytes} bytes pa {pa}: the tiles of a key are as many for every key");
+            assert_eq!(u64::from(each) * u64::from(tw) * u64::from(th) * u64::from(*bytes), 256, "{bytes} bytes pa {pa}: a key is a 256 byte block of texels");
+        }
+    }
+}
+
+/// The pipe xor of the metadata address moves the key's place inside its block; a base with no tile swizzle reads what fixlive5 read.
+#[test]
+fn dcc_key_pipe_xor_moves_the_read_and_the_bytes() {
+    assert_eq!(dcckeymap::pipe_xor(0x10_c090_0000), 0);
+    assert_eq!(dcckeymap::pipe_xor(0x10_c090_0300), 0x300);
+    assert_eq!(dcckeymap::aligned_base(0x10_c090_0300), 0x10_c090_0000);
+    let shape = Shape { width: 64, height: 64, layers: 1, levels: 1, bytes: 4, sw_mode: 27, samples: 1, pipe_aligned: true, first_tail: 1, mips: vec![(64, 64)] };
+    let tile = (3u32, 2u32);
+    let off = dcckeymap::key_offset(2, true, tile.0 * 8, tile.1 * 8, 0).unwrap();
+    let mut keys = vec![0xFFu8; 0x1000];
+    keys[off as usize] = 0x00;
+    let w = dcckeymap::walk(&shape, &keys, 0).unwrap();
+    assert_eq!(w.rects[&0x00], vec![Rect { level: 0, layer: 0, x: 24, y: 16, w: 8, h: 8 }]);
+    // The same tile with a swizzle: its key is read where the xor puts it.
+    let mut keys = vec![0xFFu8; 0x1000];
+    keys[(off ^ 0x300) as usize] = 0x40;
+    let w = dcckeymap::walk(&shape, &keys, 0x300).unwrap();
+    assert_eq!(w.rects[&0x40], vec![Rect { level: 0, layer: 0, x: 24, y: 16, w: 8, h: 8 }]);
+    // Without the xor the same bytes name another tile (or none): the read moved.
+    let w = dcckeymap::walk(&shape, &keys, 0).unwrap();
+    assert!(w.rects.get(&0x40).is_none_or(|r| r != &[Rect { level: 0, layer: 0, x: 24, y: 16, w: 8, h: 8 }]));
+}
+
+/// Every one of the 256 values of a key byte, uniform and beside 0xFF.
+#[test]
+fn dcc_keys_every_byte_value_is_classified() {
+    let s = spec(56, 64, 64, 27, true);
+    for b in 0..=255u8 {
+        // Every tile one key (the rule of fixlive5, on the tile keys).
+        let arena = PatternArena::of(&[b]);
+        let mut im = live();
+        let made = im.texture_dcc_from_keys(&arena, &s);
+        match b {
+            0xFF => assert!(matches!(made, KeysMade::Plain), "{b:#x}"),
+            0x00 | 0x40 | 0x80 | 0xC0 => assert!(matches!(made, KeysMade::Clear(_)), "{b:#x}"),
+            0x10 => assert!(matches!(&made, KeysMade::Compose(c) if c.clears.is_empty() && c.singles.len() == 64), "{b:#x}"),
+            0x20 => {
+                assert!(matches!(made, KeysMade::Hole), "{b:#x}");
+                assert_eq!(said(&im), [metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD]);
+            }
+            _ => {
+                assert!(matches!(made, KeysMade::Hole), "{b:#x}");
+                assert_eq!(said(&im), [metaclear::name::DCC_CODE_UNKNOWN], "{b:#x}");
+            }
+        }
+        // Beside 0xFF (tile columns alternate: byte bit 0 of the place is X3).
+        let arena = PatternArena::of(&[0xFF, b]);
+        let mut im = live();
+        let made = im.texture_dcc_from_keys(&arena, &s);
+        match b {
+            0xFF => assert!(matches!(made, KeysMade::Plain), "{b:#x}"),
+            0x00 | 0x40 | 0x80 | 0xC0 => assert!(matches!(&made, KeysMade::Compose(c) if c.clears.len() == 1 && c.singles.is_empty()), "{b:#x}"),
+            0x10 => assert!(matches!(&made, KeysMade::Compose(c) if c.clears.is_empty() && c.singles.len() == 32), "{b:#x}"),
+            0x20 => assert_eq!(said(&im), [metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD], "{b:#x}"),
+            _ => {
+                assert!(matches!(made, KeysMade::Hole), "{b:#x}");
+                assert_eq!(said(&im), [why::BLOCK_ENCODED], "{b:#x}");
+            }
+        }
+    }
+}
+
+/// R1: keys of different kinds compose by tile, with the same answers as the plain rules where the keys are one.
+#[test]
+fn dcc_keys_mixed_compose_regions() {
+    let s = spec(56, 64, 64, 27, true);
+    // Columns of tiles alternate data and clear 0x00: 4 runs of one tile in each of the 8 tile rows.
+    let arena = PatternArena::of(&[0xFF, 0x00]);
+    let mut im = live();
+    let KeysMade::Compose(c) = im.texture_dcc_from_keys(&arena, &s) else { panic!("compose") };
+    assert_eq!(arena.reads.get(), 1, "one read of the metadata");
+    assert_eq!(c.tile, (8, 8));
+    assert_eq!(c.clears.len(), 1);
+    let rects = &c.clears[0].1;
+    assert_eq!(rects.len(), 32);
+    assert!(rects.iter().all(|r| r.w == 8 && r.h == 8 && (r.x / 8) % 2 == 1 && r.level == 0 && r.layer == 0));
+    assert_eq!(rects.iter().map(|r| r.y).collect::<BTreeSet<_>>(), (0..8).map(|i| i * 8).collect());
+    // Two clear colours and data: 0x40 and 0x80 are other colours than 0x00; each its own entry, rectangles disjoint.
+    let arena = PatternArena::of(&[0xFF, 0x00, 0x40, 0x80]);
+    let mut im = live();
+    let KeysMade::Compose(c) = im.texture_dcc_from_keys(&arena, &s) else { panic!("compose") };
+    assert_eq!(c.clears.len(), 3);
+    let mut seen = BTreeSet::new();
+    for (_, rects) in &c.clears {
+        for r in rects {
+            assert!(seen.insert((r.x, r.y)), "tiles of two colours do not overlap");
+        }
+    }
+    let n: usize = c.clears.iter().map(|(_, r)| r.iter().map(|r| (r.w / 8) as usize).sum::<usize>()).sum();
+    assert_eq!(n, 48, "three of four tiles of the 64 are written");
+    // Data and 0x10: singles are tiles of 8x8 (one DCC block each).
+    let arena = PatternArena::of(&[0xFF, 0x10]);
+    let mut im = live();
+    let KeysMade::Compose(c) = im.texture_dcc_from_keys(&arena, &s) else { panic!("compose") };
+    assert!(c.clears.is_empty());
+    assert_eq!(c.singles.len(), 32);
+    assert!(c.singles.iter().all(|r| r.w == 8 && r.h == 8 && (r.x / 8) % 2 == 1));
+    // Must change nothing: every key 0xFF is the plain texture, every key 0x00 is the clear of fixlive5 (a tile's keys are the whole image's).
+    let mut im = live();
+    assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(&[0xFF]), &s), KeysMade::Plain));
+    let mut im = live();
+    assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(&[0x00]), &s), KeysMade::Clear(_)));
+    // The garbage in the keys no texel of the image reaches (padding of the 512 x 512 texel meta block) refuses nothing: only the 8 x 8 tiles of the image are read.
+    let mut keys = vec![0x37u8; 0x1000];
+    for ty in 0..8u32 {
+        for tx in 0..8u32 {
+            keys[dcckeymap::key_offset(2, true, tx * 8, ty * 8, 0).unwrap() as usize] = 0xFF;
+        }
+    }
+    let shape = Shape { width: 64, height: 64, layers: 1, levels: 1, bytes: 4, sw_mode: 27, samples: 1, pipe_aligned: true, first_tail: 1, mips: vec![(64, 64)] };
+    let w = dcckeymap::walk(&shape, &keys, 0).unwrap();
+    assert!(w.first_bad.is_none() && w.rects.is_empty() && w.seen.iter().filter(|&&x| x).count() == 1);
+}
+
+/// The walk places a key by level and layer: the slice stride, the level's offset in the chain and its own block pitch, all derived from `dcc_chain`.
+#[test]
+fn dcc_keys_walk_places_levels_and_layers() {
+    use crate::gpu::native_frame::dccextent::dcc_chain;
+    // 1100 x 1100 RGBA16F: three levels of 3, 2 and 1 columns of 512 texel blocks; two layers.
+    let mips = vec![(1100, 1100), (550, 550), (275, 275)];
+    let shape = Shape { width: 1100, height: 1100, layers: 2, levels: 3, bytes: 8, sw_mode: 27, samples: 1, pipe_aligned: true, first_tail: 3, mips: mips.clone() };
+    let chain = dcc_chain(1100, 1100, 8, 27, true, 3, 3).unwrap();
+    let mut keys = vec![0xFFu8; (chain.slice_bytes * 2) as usize];
+    // The key of the texel (520, 260) of level 1, layer 1: block column 1 of 2, block row 1 of 5 -> (1, 1) in 512 x 256 blocks.
+    let (x, y, z, level) = (520u32, 260u32, 1u32, 1usize);
+    let place = chain.mips[level];
+    let block = ((y / chain.block_h) as u64 * place.pitch_blocks + (x / chain.block_w) as u64) * 4096;
+    let in_block = dcckeymap::key_offset(3, true, x, y, z).unwrap();
+    let at = z as u64 * chain.slice_bytes + place.offset + block + u64::from(in_block);
+    keys[at as usize] = 0x80;
+    let w = dcckeymap::walk(&shape, &keys, 0).unwrap();
+    assert_eq!(w.rects.len(), 1);
+    assert_eq!(w.rects[&0x80], vec![Rect { level: 1, layer: 1, x: 520, y: 260, w: 8, h: 4 }], "the tile is 8 x 4 texels of 8 bytes");
+    // A level's block pitch is its own: level 2 (275 wide) has one block column, level 0 three.
+    assert_eq!([chain.mips[0].pitch_blocks, chain.mips[1].pitch_blocks, chain.mips[2].pitch_blocks], [3, 2, 1]);
+    assert!(chain.mips[0].offset > chain.mips[1].offset && chain.mips[1].offset > chain.mips[2].offset, "the smallest level first");
+    // A key array that ends before a place is the named extent refusal, not a panic.
+    assert_eq!(dcckeymap::walk(&shape, &keys[..0x1000], 0).unwrap_err(), metaclear::name::EXTENT_UNPROVEN);
+}
+
+/// R6: the mip tail's keys are addressed when one byte throughout, a named refusal otherwise; the mode and sample count have no table.
+#[test]
+fn dcc_keys_tail_uniform_or_named_and_mode_and_msaa_unaddressed() {
+    // 256 x 256 RGBA8, nine levels, first level of the tail is 4 (dccextent's oracle).
+    let mips: Vec<(u32, u32)> = (0..9).map(|i| ((256u32 >> i).max(1), (256u32 >> i).max(1))).collect();
+    let shape = Shape { width: 256, height: 256, layers: 1, levels: 9, bytes: 4, sw_mode: 27, samples: 1, pipe_aligned: true, first_tail: 4, mips };
+    let chain = crate::gpu::native_frame::dccextent::dcc_chain(256, 256, 4, 27, true, 9, 4).unwrap();
+    let len = chain.slice_bytes as usize;
+    // Every byte of the tail's block (at the slice's start) 0x00 and the levels before it 0xFF: levels 4 to 8 are the clear colour.
+    let mut keys = vec![0xFFu8; len];
+    keys[..0x1000].fill(0x00);
+    let w = dcckeymap::walk(&shape, &keys, 0).unwrap();
+    let tail: Vec<u32> = w.rects[&0x00].iter().map(|r| r.level).collect();
+    assert_eq!(tail, vec![4, 5, 6, 7, 8]);
+    assert!(w.rects[&0x00].iter().all(|r| r.x == 0 && r.y == 0 && r.w == (256u32 >> r.level).max(1)));
+    // A tail block of different bytes is not addressed.
+    let mut keys = vec![0xFFu8; len];
+    keys[..0x1000].fill(0x00);
+    keys[7] = 0x40;
+    assert_eq!(dcckeymap::walk(&shape, &keys, 0).unwrap_err(), dcckeymap::TAIL_UNADDRESSED);
+    // 0xFF throughout the tail adds no rectangle.
+    assert!(dcckeymap::walk(&shape, &vec![0xFFu8; len], 0).unwrap().rects.is_empty());
+    // Mode and samples: no table.
+    let other = Shape { sw_mode: 23, ..shape.clone() };
+    assert_eq!(dcckeymap::walk(&other, &keys, 0).unwrap_err(), dcckeymap::MODE_UNADDRESSED);
+    let msaa = Shape { samples: 4, ..shape };
+    assert_eq!(dcckeymap::walk(&msaa, &keys, 0).unwrap_err(), dcckeymap::MODE_UNADDRESSED);
+    // A texture in 4 KiB mode: keys of one byte are read as before; mixed keys are the named refusal.
+    let s = spec(56, 64, 64, 23, true);
+    let mut im = live();
+    assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(&[0x00]), &s), KeysMade::Clear(_)));
+    let mut im = live();
+    assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(&[0xFF, 0x00]), &s), KeysMade::Hole));
+    assert_eq!(said(&im), [dcckeymap::MODE_UNADDRESSED]);
+}
+
+/// R2: a comp to single key needs a footprint of one tile: 256 bytes of texels (4, 8 and 16 byte elements), else the named refusal.
+#[test]
+fn dcc_keys_single_needs_a_rectangular_footprint() {
+    for (format, bytes) in FORMATS {
+        for pa in [false, true] {
+            let s = spec(format, 64, 64, 27, pa);
+            let mut im = live();
+            let made = im.texture_dcc_from_keys(&PatternArena::of(&[0xFF, 0x10, 0x10]), &s);
+            if bytes >= 4 {
+                assert!(matches!(&made, KeysMade::Compose(c) if !c.singles.is_empty() && u64::from(c.tile.0 * c.tile.1) * u64::from(bytes) == 256), "{bytes} bytes pa {pa}");
+            } else {
+                assert!(matches!(made, KeysMade::Hole), "{bytes} bytes pa {pa}");
+                assert_eq!(said(&im), [dcckeymap::SINGLE_FOOTPRINT], "{bytes} bytes pa {pa}");
+            }
+        }
+    }
+}
+
+/// R2: the doubling copies fill every texel of a tile from its first texel, never read and write one image in one call, and write no texel twice in a call.
+#[test]
+fn dcc_keys_compose_records_clear_copy_and_doubling() {
+    for tile in [(8u32, 8u32), (8, 4), (4, 4)] {
+        let steps = dcccompose::single_steps(tile.0, tile.1);
+        assert_eq!(steps.len() as u32, 2 * (tile.0.trailing_zeros() + tile.1.trailing_zeros()), "{tile:?}: calls");
+        // Model: image texel (tile, x, y) and scratch texel (tile, x, y); None = not yet the colour.
+        let n = 5usize;
+        let tiles: Vec<Rect> = (0..n as u32).map(|i| Rect { level: 0, layer: i % 2, x: i * 8, y: 16, w: tile.0, h: tile.1 }).collect();
+        let (grid, extent) = dcccompose::scratch_grid(n, tile);
+        assert_eq!((grid, extent), (5, (5 * tile.0, tile.1)));
+        let mut image: BTreeSet<(usize, u32, u32)> = (0..n).map(|i| (i, 0, 0)).collect();
+        let mut scratch: BTreeSet<(usize, u32, u32)> = BTreeSet::new();
+        for step in &steps {
+            let regions = dcccompose::step_regions(step, &tiles, grid, tile);
+            let mut written = BTreeSet::new();
+            let mut moved: Vec<(usize, u32, u32)> = Vec::new();
+            for (i, r) in regions.iter().enumerate() {
+                let from = if step.to_scratch { &image } else { &scratch };
+                for dy in 0..r.extent.1 {
+                    for dx in 0..r.extent.0 {
+                        // The source texel in the tile's own coordinates.
+                        let (sx, sy) = if step.to_scratch { (r.src_offset.0 - tiles[i].x + dx, r.src_offset.1 - tiles[i].y + dy) } else { (r.src_offset.0 - dcccompose::cell_origin(i, grid, tile).0 + dx, r.src_offset.1 - dcccompose::cell_origin(i, grid, tile).1 + dy) };
+                        assert!(from.contains(&(i, sx, sy)), "{tile:?} step {step:?}: texel ({sx},{sy}) of tile {i} is read before it holds the colour");
+                        let (tx, ty) = if step.to_scratch { (r.dst_offset.0 - dcccompose::cell_origin(i, grid, tile).0 + dx, r.dst_offset.1 - dcccompose::cell_origin(i, grid, tile).1 + dy) } else { (r.dst_offset.0 - tiles[i].x + dx, r.dst_offset.1 - tiles[i].y + dy) };
+                        assert!(written.insert((i, tx, ty)), "{tile:?}: a texel written twice in one call");
+                        moved.push((i, tx, ty));
+                    }
+                }
+            }
+            let to = if step.to_scratch { &mut scratch } else { &mut image };
+            to.extend(moved);
+        }
+        let full: BTreeSet<(usize, u32, u32)> = (0..n).flat_map(|i| (0..tile.1).flat_map(move |y| (0..tile.0).map(move |x| (i, x, y)))).collect();
+        assert_eq!(image, full, "{tile:?}: every texel of every tile holds the first texel's colour at the end");
+    }
+    // The clear copy: rectangles of colour i come from layer i of the patch at offset 0, the patch is as large as the largest rectangle.
+    let s = spec(56, 64, 64, 27, true);
+    let mut im = live();
+    let KeysMade::Compose(c) = im.texture_dcc_from_keys(&PatternArena::of(&[0xFF, 0x00, 0x40, 0x80]), &s) else { panic!("compose") };
+    let regions = dcccompose::clear_regions(&c);
+    assert_eq!(regions.len(), c.clears.iter().map(|(_, r)| r.len()).sum::<usize>(), "one region a rectangle, one copy call for all");
+    assert!(regions.iter().all(|r| r.src_offset == (0, 0) && r.src.0 == 0 && (r.src.1 as usize) < c.clears.len() && r.extent == (8, 8)));
+    assert_eq!(dcccompose::patch_extent(&c), (8, 8), "as large as the largest rectangle");
+}
+
+/// The device report: a format that lacks a transfer feature leaves the texture a hole with the named reason, nothing made.
+#[test]
+fn dcc_keys_compose_unoffered_on_a_made_up_device() {
+    let s = spec(56, 64, 64, 27, true);
+    let mut im = live();
+    let KeysMade::Compose(c) = im.texture_dcc_from_keys(&PatternArena::of(&[0xFF, 0x00]), &s) else { panic!("compose") };
+    // A made-up device report: the colour format has everything but TRANSFER_SRC.
+    let all = vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    let report: std::collections::HashMap<vk::Format, vk::FormatFeatureFlags> = [(s.format, all)].into_iter().collect();
+    vkformat::made_up_device(Some((true, report)));
+    assert!(!dcccompose::offered(s.format));
+    assert_eq!(im.dcc_compose_prepare(&s, &c).err(), Some(why::COMPOSE_UNOFFERED));
+    let (made, scratches) = im.texture_dcc_compose_prepare(&s, KeysMade::Compose(c));
+    assert!(matches!(made, KeysMade::Hole) && scratches.is_none());
+    assert_eq!(said(&im), [why::COMPOSE_UNOFFERED]);
+    // The report that offers both: the check passes.
+    let both: std::collections::HashMap<vk::Format, vk::FormatFeatureFlags> = [(s.format, all | vk::FormatFeatureFlags::TRANSFER_SRC)].into_iter().collect();
+    vkformat::made_up_device(Some((true, both)));
+    assert!(dcccompose::offered(s.format));
+    vkformat::made_up_device(None);
+}
+
+/// R5: an unknown writer whose reach is bounded leaves the keys of metadata outside its spans readable; an unbounded one still turns the read off.
+#[test]
+fn dcc_keys_unknown_reach() {
+    let s = spec(56, 64, 64, 27, true);
+    let (lo, size) = texture_dcc_meta(&s).unwrap();
+    let mut reach = RangeSet::default();
+    reach.add(lo + size + 0x10_0000, lo + size + 0x11_0000);
+    // A reach that misses the metadata: the keys are read (and the old voids happened: the proof of fills is gone).
+    let mut im = live();
+    im.refills.meta.add(lo, lo + size, 0x4040_4040);
+    ImageStore::memory_write_unknown_reach(&mut im, &reach);
+    assert!(im.refills.meta.is_empty(), "every old void of the unknown writer stays");
+    let arena = PatternArena::of(&[0xFF]);
+    assert!(matches!(im.texture_dcc_from_keys(&arena, &s), KeysMade::Plain));
+    assert_eq!(arena.reads.get(), 1);
+    // A reach that meets the metadata: device written.
+    let mut meets = RangeSet::default();
+    meets.add(lo + 0x10, lo + 0x20);
+    let mut im = live();
+    ImageStore::memory_write_unknown_reach(&mut im, &meets);
+    let arena = PatternArena::of(&[0xFF]);
+    assert!(matches!(im.texture_dcc_from_keys(&arena, &s), KeysMade::Hole));
+    assert_eq!((arena.reads.get(), said(&im)), (0, vec![why::DEVICE_WRITTEN]));
+    // No reach: the old rule, unknown everywhere.
+    let mut im = live();
+    ImageStore::memory_write_unknown(&mut im);
+    assert!(matches!(im.texture_dcc_from_keys(&PatternArena::of(&[0xFF]), &s), KeysMade::Hole));
+    assert_eq!(said(&im), [why::WRITER_UNKNOWN]);
+    // A replay keeps nothing of either.
+    let mut im = NativeImages::<ImageCensusOnly>::with_diagnostics();
+    ImageStore::memory_write_unknown_reach(&mut im, &meets);
+    assert!(im.refills.meta_writes.is_empty());
+}
+
+/// R5: `raise_with` keeps every count of `raise` (a replay's results are the same) and only counts the unbounded ones apart; the `Unknowns` of one command.
+#[test]
+fn dcc_keys_raise_with_keeps_the_replay_counts() {
+    use crate::gpu::native_frame::issue::seam::{Unknowns, Unrun, UnrunBook};
+    let mut a = Unrun { cmd: 3, ..Unrun::default() };
+    let mut b = Unrun { cmd: 3, ..Unrun::default() };
+    for why in ["x", "y", "x"] {
+        a.raise(why);
+        b.raise_with(why, true);
+    }
+    b.note_reach(0x1000, 0x2000);
+    assert_eq!((a.unknown, &a.why, a.first, &a.unknown_cmds), (b.unknown, &b.why, b.first, &b.unknown_cmds));
+    assert_eq!((a.unbounded, b.unbounded), (3, 0));
+    assert!(b.reach.overlaps(0x1800, 0x1801) && !b.reach.overlaps(0x2000, 0x2001));
+    // One command: a bounded cause, then an unbounded one, is an unbounded command (the first cause names it).
+    let mut book = Unrun { cmd: 4, ..Unrun::default() };
+    {
+        let mut u = Unknowns::default();
+        let mut cx_book = UnrunBook::replay(&mut book);
+        u.bounded(&mut cx_book, "first", 0x1000, || Ok(0x100));
+        assert!(!u.is_bounded(), "a replay's book keeps nothing bounded: the cause is unbounded");
+        u.raise_on(&mut cx_book);
+    }
+    assert_eq!((book.unknown, book.unbounded, book.first), (1, 1, Some("first")));
+    assert!(book.reach.len() == 0);
+    // Only a live call's book notes the span.
+    let live_book = crate::gpu::native_frame::issue::seam::LiveBook::default();
+    let mut delta = Unrun { cmd: 5, ..Unrun::default() };
+    {
+        let mut cx_book = UnrunBook::live_call(&live_book, &mut delta);
+        let mut u = Unknowns::default();
+        u.bounded(&mut cx_book, "pointer", 0x4000, || Ok(0x100));
+        assert!(u.is_bounded());
+        u.bounded(&mut cx_book, "refused", 0x9000, || Err("global_base_unmapped"));
+        assert!(!u.is_bounded(), "an extent no rule gives makes the command unbounded");
+        u.raise_on(&mut cx_book);
+    }
+    assert_eq!((delta.unknown, delta.unbounded, delta.first), (1, 1, Some("pointer")));
+    assert!(delta.reach.overlaps(0x4000, 0x4100));
+    let mut delta = Unrun { cmd: 6, ..Unrun::default() };
+    {
+        let mut cx_book = UnrunBook::live_call(&live_book, &mut delta);
+        let mut u = Unknowns::default();
+        u.bounded(&mut cx_book, "pointer", 0x4000, || Ok(0x100));
+        u.raise_on(&mut cx_book);
+    }
+    assert_eq!((delta.unknown, delta.unbounded), (1, 0), "every unknown cause bounded: the live store keeps where");
+}
+
+/// The sites of fixlive5b that need a device or a draw's registers are in the source, one call each.
+#[test]
+fn dcc_keys_fixlive5b_sites_are_in_place() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame");
+    let text = |f: &str| std::fs::read_to_string(root.join(f)).expect("source");
+    let tsharp = text("images/tsharp.rs");
+    assert!(tsharp.contains("self.texture_dcc_compose_prepare(&s, keys)") && tsharp.contains("self.texture_dcc_compose_apply(io, t.base, &keys, compose_scratches)?;"));
+    let compute = text("compute.rs");
+    assert_eq!(compute.matches("Store::UnknownAt(").count(), 3, "the dispatch's pointer and unbounded V# stores, and the arm that bounds them");
+    assert!(compute.contains("unknown.raise_on(&mut cx.unrun);"));
+    let draw = text("draw.rs");
+    assert_eq!(draw.matches("unknown.bounded(&mut cx.unrun,").count(), 1, "the one site of a live skipped stage's stores (the code-only read is a replay's)");
+    assert_eq!(draw.matches("unknown.raise_on(&mut cx.unrun);").count(), 2);
+    let live = text("live.rs");
+    assert!(live.contains("memory_write_unknown_reach(&delta.reach)") && live.contains("memory_write_unknown_reach(reach)"));
+}

@@ -1,0 +1,273 @@
+//! fixlive5b: where a texel's DCC key byte is, and what each key byte says (the pure part of the mixed-key rule; the live rule is `dcckeys.rs`).
+//!
+//! Source of the place: AMD's address library, `Gfx10Lib::HwlComputeDccAddrFromCoord` (the local copy of its tables is
+//! `coverage/public/r8m/mesa-gfx10SwizzlePattern.h`, `GFX10_DCC_64K_R_X_SW_PATTERN` and `GFX10_DCC_64K_R_X_PATIDX`, AMD, SPDX-License-Identifier: MIT).
+//! A key byte of the texel (x, y) of array slice `z` of a level is at
+//! `z * sliceSize + mipOffset + blkIndex * metaBlkSize + ((blkOffset >> 1) ^ pipeXor)`, with `blkIndex = (y / metaBlkH) * pitchInBlocks + x / metaBlkW`
+//! and `blkOffset` the nibble address `sum(parity(x & xmask | y & ymask | z & zmask) << k)` of the pattern row's entry `k` (entry 0 is always 0: a key is a
+//! whole byte, which is why the address is shifted by one). The row is the one the library's `GFX10_DCC_64K_R_X_PATIDX` names for the console's
+//! inputs (16 pipes, no RB+: `metaclear::PIPES_LOG2`, the game's `NonRbPlus`): `16 pipes N bpe pa` is pattern row 23, 24, 25, 26, 27 for 1, 2, 4, 8,
+//! 16 bytes an element when the metadata is pipe aligned (T# `Meta Pipe Aligned`), `4+ pipes N bpe ua` is row 7, 6, 2, 3, 4 when it is not. Only
+//! these ten rows are copied (below, each with the line of the table it is). The meta block is 4 KiB for every element size of these modes
+//! (`dccextent::meta_block`), so the nibble address has 13 bits and entries 13 to 16 of every one of the ten rows are 0 (checked in the table).
+//!
+//! What stays unaddressed (named, never guessed): the library's table is of `ADDR_SW_64KB_R_X` only (another mode takes `GFX10_DCC_VAR_R_X_PATIDX`,
+//! which the engine does not copy), and a surface of more than one sample has no DCC pattern (`texture_dcc_keys_mode_unaddressed`); the keys of the
+//! mip tail levels (`texture_dcc_keys_tail_unaddressed`) are addressed only when the tail's one block is one byte throughout.
+//!
+//! The mips: the table has no mip input; addrlib sizes every mip with the same meta block and `HwlComputeDccInfo` gives each mip's `offset` and pitch
+//! (`dccextent::dcc_chain`), so a level before the tail is addressed with its own coordinates at its own offset (best evidence, owner G391: no source
+//! says the hardware computes it another way; named here and in the report).
+//!
+//! What a key byte says (the sources `dcckeys.rs` cites: Mesa `si_pipe.h` `DCC_CODE`, PAL `Gfx9DccClearColor`): 0xFF the data bytes are the texels;
+//! 0x00 0x40 0x80 0xC0 a fast cleared block (the colour of the code); 0x10 comp to single (the colour is in the first texel of the block's data, Mesa
+//! radv `radv_cmd_buffer.c`: "the hardware gets the value from the image directly"); 0x20 the colour is in the writer's clear registers; any other
+//! byte is a block the hardware compressed.
+//!
+//! Cost: once per DCC texture made from keys, one pass over the texture's tiles (a tile is the pixel group no entry of the row splits: 8x8, 8x4 or 4x4):
+//! three table lookups and two xors a tile (`parity` is linear over xor, so the offset of a tile is `fx[x] ^ fy[y] ^ fz[z]`); 3840x2160 RGBA16F is
+//! 259200 tiles. No GPU work, no per-frame work.
+
+use crate::gpu::native_frame::dccextent::{self, Chain};
+use std::collections::BTreeMap;
+
+/// One entry of a pattern row: the x, y and slice bits whose parity is the nibble address bit.
+type Entry = (u16, u16, u16);
+
+/// The nibble address bits 1 to 12 of one pattern row (bit 0 is 0 in all of them).
+type Row = [Entry; 12];
+
+/// `GFX10_DCC_64K_R_X_SW_PATTERN` rows 7, 6, 2, 3, 4 (`4+ pipes 1, 2, 4, 8, 16 bpe ua`) and rows 23, 24, 25, 26, 27 (`16 pipes 1, 2, 4, 8, 16 bpe pa`).
+const ROWS: [Row; 10] = [
+    // pattern row 7: X3^Y3 X4^Y4 X5 Y5 X6 Y6 X7 Y7 X8 Y8 X9 Y9
+    [(0x8, 0x8, 0x0), (0x10, 0x10, 0x0), (0x20, 0x0, 0x0), (0x0, 0x20, 0x0), (0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0), (0x100, 0x0, 0x0), (0x0, 0x100, 0x0), (0x200, 0x0, 0x0), (0x0, 0x200, 0x0)],
+    // pattern row 6: X3^Y3 X4 Y4 X5 Y5 X6 Y6 X7 Y7 X8 Y8 X9
+    [(0x8, 0x8, 0x0), (0x10, 0x0, 0x0), (0x0, 0x10, 0x0), (0x20, 0x0, 0x0), (0x0, 0x20, 0x0), (0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0), (0x100, 0x0, 0x0), (0x0, 0x100, 0x0), (0x200, 0x0, 0x0)],
+    // pattern row 2: X3 Y3 X4 Y4 X5 Y5 X6 Y6 X7 Y7 X8 Y8
+    [(0x8, 0x0, 0x0), (0x0, 0x8, 0x0), (0x10, 0x0, 0x0), (0x0, 0x10, 0x0), (0x20, 0x0, 0x0), (0x0, 0x20, 0x0), (0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0), (0x100, 0x0, 0x0), (0x0, 0x100, 0x0)],
+    // pattern row 3: Y2 X3 Y3 X4 Y4 X5 Y5 X6 Y6 X7 Y7 X8
+    [(0x0, 0x4, 0x0), (0x8, 0x0, 0x0), (0x0, 0x8, 0x0), (0x10, 0x0, 0x0), (0x0, 0x10, 0x0), (0x20, 0x0, 0x0), (0x0, 0x20, 0x0), (0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0), (0x100, 0x0, 0x0)],
+    // pattern row 4: X2 Y2 X3 Y3 X4 Y4 X5 Y5 X6 Y6 X7 Y7
+    [(0x4, 0x0, 0x0), (0x0, 0x4, 0x0), (0x8, 0x0, 0x0), (0x0, 0x8, 0x0), (0x10, 0x0, 0x0), (0x0, 0x10, 0x0), (0x20, 0x0, 0x0), (0x0, 0x20, 0x0), (0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0)],
+    // pattern row 23: X6 Y6 X7 Y7 X8 Y8 X9 Y9 X3^Y3^Z3 Z2^X4^Y4 Z1^Y5^X6 Z0^X5^Y6
+    [(0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0), (0x100, 0x0, 0x0), (0x0, 0x100, 0x0), (0x200, 0x0, 0x0), (0x0, 0x200, 0x0), (0x8, 0x8, 0x8), (0x10, 0x10, 0x4), (0x40, 0x20, 0x2), (0x20, 0x40, 0x1)],
+    // pattern row 24: Y4 X6 Y6 X7 Y7 X8 Y8 X9 X3^Y3^Z3 Z2^X4^Y4 Z1^Y5^X6 Z0^X5^Y6
+    [(0x0, 0x10, 0x0), (0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0), (0x100, 0x0, 0x0), (0x0, 0x100, 0x0), (0x200, 0x0, 0x0), (0x8, 0x8, 0x8), (0x10, 0x10, 0x4), (0x40, 0x20, 0x2), (0x20, 0x40, 0x1)],
+    // pattern row 25: X3 Y4 X6 Y6 X7 Y7 X8 Y8 X3^Y3^Z3 Z2^X4^Y4 Z1^Y5^X6 Z0^X5^Y6
+    [(0x8, 0x0, 0x0), (0x0, 0x10, 0x0), (0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0), (0x100, 0x0, 0x0), (0x0, 0x100, 0x0), (0x8, 0x8, 0x8), (0x10, 0x10, 0x4), (0x40, 0x20, 0x2), (0x20, 0x40, 0x1)],
+    // pattern row 26: Y2 X3 Y4 X6 Y6 X7 Y7 X8 X3^Y3^Z3 Z2^X4^Y4 Z1^Y5^X6 Z0^X5^Y6
+    [(0x0, 0x4, 0x0), (0x8, 0x0, 0x0), (0x0, 0x10, 0x0), (0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0), (0x100, 0x0, 0x0), (0x8, 0x8, 0x8), (0x10, 0x10, 0x4), (0x40, 0x20, 0x2), (0x20, 0x40, 0x1)],
+    // pattern row 27: X2 Y2 X3 Y4 X6 Y6 X7 Y7 X3^Y3^Z3 Z2^X4^Y4 Z1^Y5^X6 Z0^X5^Y6
+    [(0x4, 0x0, 0x0), (0x0, 0x4, 0x0), (0x8, 0x0, 0x0), (0x0, 0x10, 0x0), (0x40, 0x0, 0x0), (0x0, 0x40, 0x0), (0x80, 0x0, 0x0), (0x0, 0x80, 0x0), (0x8, 0x8, 0x8), (0x10, 0x10, 0x4), (0x40, 0x20, 0x2), (0x20, 0x40, 0x1)],
+];
+
+/// The refusal name of a mode or sample count the library's table does not cover.
+pub const MODE_UNADDRESSED: &str = "texture_dcc_keys_mode_unaddressed";
+/// The refusal name of a mip tail whose block is not one byte throughout.
+pub const TAIL_UNADDRESSED: &str = "texture_dcc_keys_tail_unaddressed";
+/// The refusal name of a comp to single key in a layout where the key's footprint is not one tile (no source gives the first texel of such a block).
+pub const SINGLE_FOOTPRINT: &str = "texture_dcc_single_footprint_unrectangular";
+
+/// The pattern row of an element size (`elem_log2` 0 to 4) and pipe alignment.
+fn row_of(elem_log2: u32, pipe_aligned: bool) -> Option<&'static Row> {
+    (elem_log2 <= 4).then(|| &ROWS[if pipe_aligned { 5 } else { 0 } + elem_log2 as usize])
+}
+
+/// The pixel group no entry of the row splits: `2^lowest x bit` by `2^lowest y bit` over every entry. Every texel of a tile has the same key.
+fn tile_of(row: &Row) -> (u32, u32) {
+    let (xs, ys) = row.iter().fold((0u16, 0u16), |(x, y), e| (x | e.0, y | e.1));
+    (1 << xs.trailing_zeros(), 1 << ys.trailing_zeros())
+}
+
+/// The parity of the entry's bits of one coordinate: bit `k - 1` of the byte offset is bit `k` of the nibble address.
+fn axis(row: &Row, coord: u32, pick: impl Fn(&Entry) -> u16) -> u16 {
+    row.iter().enumerate().fold(0u16, |acc, (i, e)| acc | ((((coord & u32::from(pick(e))).count_ones() & 1) as u16) << i))
+}
+
+/// The byte offset in the 4 KiB meta block of the texel (x, y) of slice z, before the pipe xor: `blkOffset >> 1` of `HwlComputeDccAddrFromCoord`.
+pub fn key_offset(elem_log2: u32, pipe_aligned: bool, x: u32, y: u32, z: u32) -> Option<u32> {
+    let row = row_of(elem_log2, pipe_aligned)?;
+    Some(u32::from(axis(row, x, |e| e.0) ^ axis(row, y, |e| e.1) ^ axis(row, z, |e| e.2)))
+}
+
+/// The tile (width, height) in texels of an element size and pipe alignment.
+pub fn tile_dims(elem_log2: u32, pipe_aligned: bool) -> Option<(u32, u32)> {
+    row_of(elem_log2, pipe_aligned).map(tile_of)
+}
+
+/// The pipe xor of a metadata base address: `((pipeXor & ((1 << numPipesLog2) - 1)) << pipeInterleaveLog2) & blkMask` of `HwlComputeDccAddrFromCoord`, with
+/// the pipe xor the tile swizzle Mesa ORs into the metadata address (`ac_set_mutable_tex_desc_fields`: `meta_va |= swizzle << 8`, masked by the metadata
+/// alignment), 16 pipes (bits 8 to 11) and the 4 KiB block (mask 0xFFF).
+pub fn pipe_xor(meta_base: u64) -> u32 {
+    (meta_base & 0xF00) as u32
+}
+
+/// The start of the allocation a metadata address names: the tile swizzle bits are not part of the address.
+pub fn aligned_base(meta_base: u64) -> u64 {
+    meta_base & !0xFFF
+}
+
+/// What a texture's keys are walked over.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub levels: u32,
+    /// Bytes an element.
+    pub bytes: u32,
+    pub sw_mode: u32,
+    pub samples: u32,
+    pub pipe_aligned: bool,
+    /// The first level in the mip tail (`levels` when there is none): the texel layout's, as `texture_dcc_meta` sizes the metadata by.
+    pub first_tail: u32,
+    /// The (width, height) of every level, the layout's.
+    pub mips: Vec<(u32, u32)>,
+}
+
+/// A rectangle of one level and layer, in texels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub level: u32,
+    pub layer: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// What one walk over the tiles found.
+#[derive(Debug)]
+pub struct Walked {
+    /// The tile size in texels.
+    pub tile: (u32, u32),
+    /// The key bytes some tile has.
+    pub seen: [bool; 256],
+    /// The first key that is neither data, a clear code, comp to single nor register (a block the hardware compressed): the byte and its offset in the keys.
+    pub first_bad: Option<(u8, u64)>,
+    /// The rectangles of every key byte except 0xFF (a run of tiles of one tile row with that key), in walk order.
+    pub rects: BTreeMap<u8, Vec<Rect>>,
+}
+
+/// Whether a key byte is one a source gives a meaning (data, the four clear codes, comp to single, register).
+pub fn key_known(b: u8) -> bool {
+    matches!(b, 0xFF | 0x00 | 0x40 | 0x80 | 0xC0 | 0x10 | 0x20)
+}
+
+struct Runs<'a> {
+    w: &'a mut Walked,
+    open: Option<(u8, Rect)>,
+}
+
+impl Runs<'_> {
+    fn close(&mut self) {
+        if let Some((key, r)) = self.open.take() {
+            self.w.rects.entry(key).or_default().push(r);
+        }
+    }
+
+    fn tile(&mut self, key: u8, r: Rect) {
+        if key == 0xFF {
+            return self.close();
+        }
+        if let Some((k, open)) = &mut self.open {
+            if *k == key && open.y == r.y && open.x + open.w == r.x {
+                open.w += r.w;
+                return;
+            }
+        }
+        self.close();
+        self.open = Some((key, r));
+    }
+}
+
+/// Walks every tile of every level before the tail of every layer, and the tail if it is one byte throughout (`TAIL_UNADDRESSED` otherwise). `keys` are the
+/// bytes from `aligned_base(meta_base)`, `xor` is `pipe_xor(meta_base)`. A tile outside the image is never looked at (padding keys are not read).
+/// Errors: `MODE_UNADDRESSED`, `TAIL_UNADDRESSED`, or `EXTENT_UNPROVEN` when the keys end before a place.
+pub fn walk(shape: &Shape, keys: &[u8], xor: u32) -> Result<Walked, &'static str> {
+    use crate::gpu::native_frame::metaclear::name;
+    if shape.sw_mode != dccextent::SW_64KB_R_X || shape.samples > 1 {
+        return Err(MODE_UNADDRESSED);
+    }
+    if !shape.bytes.is_power_of_two() || shape.bytes > 16 || shape.mips.len() != shape.levels as usize {
+        return Err(name::EXTENT_UNPROVEN);
+    }
+    let elem_log2 = shape.bytes.trailing_zeros();
+    let row = row_of(elem_log2, shape.pipe_aligned).ok_or(name::EXTENT_UNPROVEN)?;
+    let chain: Chain = dccextent::dcc_chain(shape.width, shape.height, shape.bytes, shape.sw_mode, shape.pipe_aligned, shape.levels, shape.first_tail)?;
+    let (tw, th) = tile_of(row);
+    let block = 1u64 << chain.block_log2;
+    let mut walked = Walked { tile: (tw, th), seen: [false; 256], first_bad: None, rects: BTreeMap::new() };
+    let key_at = |at: u64| keys.get(at as usize).copied().ok_or(name::EXTENT_UNPROVEN);
+    let xor = (xor & 0xFFF) as u16;
+    for level in 0..shape.first_tail {
+        let place = chain.mips[level as usize];
+        let (mw, mh) = shape.mips[level as usize];
+        let (tiles_x, tiles_y) = (mw.div_ceil(tw), mh.div_ceil(th));
+        let fx: Vec<u16> = (0..tiles_x).map(|t| axis(row, t * tw, |e| e.0)).collect();
+        for layer in 0..shape.layers {
+            let fz = axis(row, layer, |e| e.2);
+            let mut runs = Runs { w: &mut walked, open: None };
+            for ty in 0..tiles_y {
+                let y = ty * th;
+                let fy = axis(row, y, |e| e.1) ^ fz ^ xor;
+                let by = u64::from(y / chain.block_h) * place.pitch_blocks;
+                for tx in 0..tiles_x {
+                    let x = tx * tw;
+                    let at = u64::from(layer) * chain.slice_bytes + place.offset + (by + u64::from(x / chain.block_w)) * block + u64::from(fx[tx as usize] ^ fy);
+                    let key = key_at(at)?;
+                    runs.w.seen[key as usize] = true;
+                    if !key_known(key) && runs.w.first_bad.is_none() {
+                        runs.w.first_bad = Some((key, at));
+                    }
+                    runs.tile(key, Rect { level, layer, x, y, w: tw.min(mw - x), h: th.min(mh - y) });
+                }
+                runs.close();
+            }
+        }
+    }
+    if shape.first_tail < shape.levels {
+        // The tail's one block (at the slice's start): every byte of it, in every layer, must be one key (no source gives the key place of a tail level).
+        let block_len = block as usize;
+        let first = key_at(0)?;
+        for layer in 0..shape.layers {
+            let at = (u64::from(layer) * chain.slice_bytes) as usize;
+            let tail = keys.get(at..at + block_len).ok_or(name::EXTENT_UNPROVEN)?;
+            if tail.iter().any(|&b| b != first) {
+                return Err(TAIL_UNADDRESSED);
+            }
+        }
+        walked.seen[first as usize] = true;
+        if !key_known(first) {
+            walked.first_bad.get_or_insert((first, 0));
+        }
+        if first != 0xFF {
+            for level in shape.first_tail..shape.levels {
+                let (mw, mh) = shape.mips[level as usize];
+                for layer in 0..shape.layers {
+                    // Every tile of the level is the tail block's one key: one rectangle a layer.
+                    walked.rects.entry(first).or_default().push(Rect { level, layer, x: 0, y: 0, w: mw, h: mh });
+                }
+            }
+        }
+    }
+    Ok(walked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_are_the_ten_the_library_names() {
+        // Entry 0 of every row is 0 and the table has no bit above the 4 KiB block's 12 (entries 13 to 16 of these rows are 0 in the header).
+        assert_eq!(ROWS.len(), 10);
+        for (i, r) in ROWS.iter().enumerate() {
+            assert_eq!(r.len(), 12, "row {i}");
+        }
+        // Tile sizes: 8x8 for 1, 2 and 4 byte elements, 8x4 for 8, 4x4 for 16 (both alignments).
+        for pa in [false, true] {
+            assert_eq!([0, 1, 2, 3, 4].map(|e| tile_dims(e, pa).unwrap()), [(8, 8), (8, 8), (8, 8), (8, 4), (4, 4)], "pa {pa}");
+        }
+    }
+}

@@ -39,6 +39,7 @@ pub(super) mod refill;
 pub(in crate::gpu::native_frame) mod witness_targets;
 mod fills;
 mod dcckeys;
+mod dcckeysb;
 mod views;
 mod devmsaa;
 mod samplercap;

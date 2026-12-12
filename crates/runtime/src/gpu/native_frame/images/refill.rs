@@ -63,6 +63,10 @@ pub(super) mod dccflag;
 pub(super) mod metastate;
 #[path = "dcckeys.rs"]
 pub(super) mod dcckeys;
+#[path = "dcckeymap.rs"]
+pub(super) mod dcckeymap;
+#[path = "dcccompose.rs"]
+pub(super) mod dcccompose;
 #[path = "refill_msaa.rs"]
 mod refill_msaa;
 pub(super) use refill_msaa::msaa_window;

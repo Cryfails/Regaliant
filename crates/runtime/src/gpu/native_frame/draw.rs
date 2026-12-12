@@ -3703,13 +3703,16 @@ fn draw_table_binding(program: &GraphicsProgram, stage: GfxStage, res: usize) ->
 
 fn bindless_index(program: &GraphicsProgram, stage: GfxStage, res: usize, what: Bound, class: Option<u32>) -> Result<u32, &'static str> {
     let binding = bindless_binding_of(&program.bindless_slots, stage, res, class).ok_or(refusal::STORE_BINDINGS_DIFFER)?;
+    // A NULL stand-in of an unbound resource is element 0 of the array, the table's null descriptor: no slot is asked of the table (covdesc2t4, covdesc2t5).
+    if let Bound::Null = what {
+        return Ok(0);
+    }
     let mut table = super::bindless::table().map_err(|_| super::bindless::UNAVAILABLE)?;
     let slot = match what {
         Bound::Sampled(view, layout, key) => table.sampled(view, layout, binding, Some(key))?,
         Bound::Storage(view, key) => table.storage(view, binding, Some(key))?,
         Bound::Sampler(sampler, key) => table.sampler(sampler, Some(key))?,
-        // A NULL stand-in of an unbound resource is element 0 of the array, the table's null descriptor (covdesc2t4).
-        Bound::Null => super::bindless::Slot { binding, index: 0 },
+        Bound::Null => unreachable!("answered above"),
     };
     if slot.binding != binding {
         return Err(super::bindless::BINDING_DIFFERS);
@@ -6789,7 +6792,8 @@ fn note_stage_writes(io: &StageIo, cx: &mut Ctx<'_>, unknown: &mut Option<&'stat
                 cx.images.refused_write_levels(t.base, super::images::view_range(&t).0, super::images::view_range(&t).1, super::images::texture_layers(&t.raw));
                 cx.images.unrun_texture_write(&t.raw);
                 cx.unrun.taint_image(t.base, taint::ALL);
-                match super::images::texture_write_bytes(&t.raw) {
+                // (A 3D UAV T# of a level above 0 stores into the volume the image store holds, as a dispatch's does: `images::texture_write_span`, covdesc2t5.)
+                match super::images::texture_write_span(&*cx.images, &t.raw) {
                     Ok(r) => cx.unrun.note_image(r),
                     Err(why) => { unknown.get_or_insert(why); },
                 }
@@ -7198,7 +7202,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     let d = Tsharp::decode(&w);
                     cx.images.refused_write_levels(d.base, super::images::view_range(&d).0, super::images::view_range(&d).1, super::images::texture_layers(&w));
                     cx.images.unrun_texture_write(&w);
-                    match super::images::texture_write_bytes(&w) {
+                    match super::images::texture_write_span(&*cx.images, &w) {
                         Ok(r) => cx.unrun.note_image(r),
                         Err(why) => { unknown.get_or_insert(why); }
                     }

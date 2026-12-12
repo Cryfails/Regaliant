@@ -347,6 +347,16 @@ pub(super) fn volume_window(t: &Tsharp) -> (u32, u32) {
     if volume_uav(t) && t.base_array != 0 && t.base_array < t.depth { (t.base_array, t.depth - t.base_array) } else { (0, 0) }
 }
 
+/// The T# of a volume of `depth` slices at level 0 and `levels` levels that a 3D UAV T# of a level above 0 names (covdesc2t4): the volume's own depth and chain, the T#'s base level
+/// as the view's one level, the T# an SRV of the volume would be (base array 0, SRV). Pure.
+fn volume_level_words(tsharp: &[u32; 8], t: &Tsharp, depth: u32, levels: u32) -> [u32; 8] {
+    let mut w = *tsharp;
+    w[4] = (w[4] & !(0x1fff | (0x1fff << 16))) | (depth - 1);
+    w[5] = (w[5] & !(1 | (0xf << 4))) | ((levels - 1).min(15) << 4);
+    w[3] = (w[3] & !(0xf << 16)) | (t.base_level << 16);
+    w
+}
+
 // (w6 bits 31:15 and w7 are listed above and not refused: the DCC and compressed-write fields, `unread_fields`.)
 
 /// T# word 6 bit 21: delta colour compression on (RDNA2 ISA Table 45, "compression enable"). DCC is lossless, so a
@@ -1705,6 +1715,25 @@ pub fn texture_write_bytes(words: &[u32; 8]) -> Result<super::compute::GuestRang
     }
 }
 
+/// The guest memory a T# covers as a command reads it (`texture_bytes`) with the volume of a 3D UAV T# of a level above 0 taken from the image store's creation record
+/// (`ImageStore::uav_span_words`): ONE rule for a dispatch's image, a draw's storage image and a skipped command's, so a draw and a dispatch of one T# name the same bytes
+/// (covdesc2t5). `write`: the T# is stored through. Where the store holds no such volume the span is the named `texture_3d_uav_depth_unknown`, never the T#'s own window geometry.
+/// Cost: three compares per image (a map lookup for the named form).
+pub fn texture_span(images: &dyn super::issue::seam::ImageStore, words: &[u32; 8], write: bool) -> Result<super::compute::GuestRange, &'static str> {
+    match images.uav_span_words(words, write)? {
+        Some(volume) => texture_bytes(&volume),
+        None => texture_bytes(words),
+    }
+}
+
+/// [`texture_span`] for the memory a skipped command's shader store may write ([`texture_write_bytes`]); `write` is always true.
+pub fn texture_write_span(images: &dyn super::issue::seam::ImageStore, words: &[u32; 8]) -> Result<super::compute::GuestRange, &'static str> {
+    match images.uav_span_words(words, true)? {
+        Some(volume) => texture_write_bytes(&volume),
+        None => texture_write_bytes(words),
+    }
+}
+
 /// A 3D volume's memory (every level), from AMD's address library (`Lib::ComputeBlockDimensionForSurf`, `Gfx10Lib::ComputeSurfaceInfoMacroTiled`):
 /// a thick mode (5, 9, 17, 21, 25, 26) has the block `Block1K_3d[element]` grown evenly over width, height and depth (the odd bit to depth
 /// first, then height), a thin mode (24, 27) the 2D block with depth 1 (`detile::volume_block_log2`); the pitch and height round up to the
@@ -2130,12 +2159,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// T# of a level above 0 used for a store (every other T# is unchanged). Cost: three compares per 3D T#; one map lookup for the named form.
     pub(super) fn resolve_volume_uav_level(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<([u32; 8], (u32, u32))>, &'static str> {
         let t = Tsharp::decode(tsharp);
-        if !(write && volume_uav(&t) && t.base_level != 0) {
-            return Ok(None);
-        }
-        let e = self.active.surfaces.get(&t.base).filter(|e| e.volume && e.levels > t.base_level && (e.width, e.height) == (t.width, t.height) && e.depth >= 1);
-        let Some(e) = e else { return Err(name::TEXTURE_3D_UAV_DEPTH) };
-        let level_depth = (e.depth >> t.base_level).max(1);
+        let Some((depth, levels)) = self.volume_uav_record(&t, write)? else { return Ok(None) };
+        let level_depth = (depth >> t.base_level).max(1);
         if t.depth > level_depth {
             return Err(name::TEXTURE_3D_UAV_WINDOW);
         }
@@ -2144,12 +2169,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if t.base_array >= t.depth || (!whole && !sliced) {
             return Err(name::TEXTURE_3D_SLICE_VIEW);
         }
-        let mut w = *tsharp;
-        // The volume's own depth and chain, the view's one level, the T# an SRV of the volume would be (base array 0, SRV).
-        w[4] = (w[4] & !(0x1fff | (0x1fff << 16))) | (e.depth - 1);
-        w[5] = (w[5] & !(1 | (0xf << 4))) | ((e.levels - 1).min(15) << 4);
-        w[3] = (w[3] & !(0xf << 16)) | (t.base_level << 16);
-        Ok(Some((w, if whole { (0, 0) } else { (t.base_array, t.depth - t.base_array) })))
+        Ok(Some((volume_level_words(tsharp, &t, depth, levels), if whole { (0, 0) } else { (t.base_array, t.depth - t.base_array) })))
+    }
+
+    /// The creation record (depth at level 0, levels) of the volume a 3D UAV T# of a level above 0 names (covdesc2t4): None for every other T# (not a store, not a 3D UAV, level 0), the
+    /// named `texture_3d_uav_depth_unknown` where the store holds no chain image of that base and size (the fields of the T# cannot fix depth0, `resolve_volume_uav_level`). Cost: three
+    /// compares, and one map lookup for the named form.
+    fn volume_uav_record(&self, t: &Tsharp, write: bool) -> Result<Option<(u32, u32)>, &'static str> {
+        if !(write && volume_uav(t) && t.base_level != 0) {
+            return Ok(None);
+        }
+        let e = self.active.surfaces.get(&t.base).filter(|e| e.volume && e.levels > t.base_level && (e.width, e.height) == (t.width, t.height) && e.depth >= 1);
+        e.map(|e| Some((e.depth, e.levels))).ok_or(name::TEXTURE_3D_UAV_DEPTH)
+    }
+
+    /// The words the memory of a 3D UAV T# of a level above 0 is read by, everywhere a command's byte range or taint is taken (`texture_bytes`, `texture_write_bytes`: a draw's
+    /// storage image, a dispatch's, a skipped command's stores, covdesc2t5): the volume the store holds, whole (`volume_level_words`), with no check of the window of slices (the
+    /// bytes of the volume do not depend on the view, so a device without the sliced view still has its span). None for every other T#; the named `texture_3d_uav_depth_unknown`
+    /// where the store holds no such volume (the T#'s own geometry would name the wrong bytes: it holds a window of one level, not the volume). Cost: as `volume_uav_record`.
+    pub(super) fn uav_span_words(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
+        let t = Tsharp::decode(tsharp);
+        Ok(self.volume_uav_record(&t, write)?.map(|(depth, levels)| volume_level_words(tsharp, &t, depth, levels)))
     }
 
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].

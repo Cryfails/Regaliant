@@ -1758,11 +1758,11 @@ pub trait ImageStore {
     ) {}
     /// A texture or storage image from its 8 T# dwords (`write`: a shader stores to it).
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str>;
-    /// The words a store of a 3D UAV T# of a level above 0 is made by (the plain storage view of that level of the volume the store holds, `ImageStore::texture_used` takes them
-    /// by itself), for the reader of the T#'s memory (`texture_bytes`). None for every other T#, and for a store that holds no such volume.
-    fn uav_level_words(&self, tsharp: &[u32; 8], write: bool) -> Option<[u32; 8]> {
+    /// The words the memory of a 3D UAV T# of a level above 0 is read by (the volume the store holds, whole: `images::texture_span`, one rule for a draw and a dispatch), None for every
+    /// other T#, the named `texture_3d_uav_depth_unknown` for a store that holds no such volume (covdesc2t4, covdesc2t5).
+    fn uav_span_words(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
         let _ = (tsharp, write);
-        None
+        Ok(None)
     }
     /// A texture for a program that proved which image operations use it (`images/envelope.rs`: a T# with the resource
     /// level bit clear is accepted only inside the checked envelope, and the operation is part of it). The default

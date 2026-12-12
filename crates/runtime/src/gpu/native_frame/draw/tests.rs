@@ -468,6 +468,8 @@ struct Imgs {
     depth_needs_binding: bool,
     /// T# words (0, 2) whose texture has this view handle (a view of its own, not the target view that shares the image).
     views: Vec<((u32, u32), u64)>,
+    /// What `ImageStore::uav_span_words` answers (covdesc2t5): the volume a 3D UAV T# of a level above 0 spans, or the named refusal.
+    uav_span: Option<Result<[u32; 8], &'static str>>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -509,7 +511,17 @@ impl seam::ImageStore for Imgs {
     fn guest_cut(&self, _arena: &dyn seam::Arena, base: u64) -> Option<u64> {
         self.cut.filter(|&c| c >= base)
     }
+    fn uav_span_words(&self, _tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
+        match self.uav_span {
+            Some(answer) if write => answer.map(Some),
+            _ => Ok(None),
+        }
+    }
     fn texture(&mut self, _io: &mut Io<'_>, t: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
+        // A NULL stand-in of an unbound resource names no image, as the image store answers it (covdesc2t4): nothing is made, logged or watched.
+        if let Some(null) = crate::gpu::native_frame::images::null_stand_in(t)? {
+            return Ok(null);
+        }
         self.log.borrow_mut().push(format!("texture {:#x}", t[0]));
         if let Some(w) = self.watch.as_mut() {
             w.push(seam::RefillUse::Texture { tsharp: *t, write, uses: seam::ImageUses::default() });
@@ -900,7 +912,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None, writers: Default::default(), writer_calls: Cell::new(0) },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new(), uav_span: None },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -9960,4 +9972,162 @@ fn rect_list_restart_layer_and_viewport_no_longer_stop_and_a_missing_geometry_st
     }
     assert!(is_rect_list(&plain));
     assert!(!is_rect_list(&index_regs(0)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// covdesc2t5: the draw's NULL stand-in path, at draw level
+// ---------------------------------------------------------------------------------------------
+
+/// The pixel stage of one NULL stand-in form (covdesc2t4 R3c): `form` names the instructions that make an unbound T# (all zeros) a null stand-in, and the words come from
+/// `stagedecode::bound_image_words`, as the stage preparation binds them. Returns the stage, the program's bindings and the T# words.
+fn null_form_stage(form: &str, bindless: bool) -> (StageIo, Arc<GraphicsProgram>, [u32; 8]) {
+    use rdna::translate::{MimgFacts, NumClass};
+    let facts = |dims: &[u8]| MimgFacts { dims: dims.iter().copied().collect(), ..Default::default() };
+    // (facts, written, read) as the stage's resource says.
+    let (f, written, read) = match form {
+        // An atomic that returns the value the memory held: the unbound resource returns zero.
+        "returning_atomic" => (MimgFacts { atomic: Some(NumClass::Uint), atomic_returns: true, ..facts(&[1]) }, true, false),
+        // A store beside a load of one unbound resource: the load reads zero, not what the store wrote.
+        "store_beside_load" => (facts(&[1]), true, true),
+        // A depth comparison of a 3D resource: no Dref sample of a colour 3D image is valid in Vulkan.
+        "compare_3d" => (MimgFacts { compared: true, ..facts(&[2]) }, false, true),
+        other => panic!("{other}"),
+    };
+    let words = super::super::stagedecode::bound_image_words([0; 8], Some(&f), written, read);
+    assert!(super::super::images::is_null_stand_in(Tsharp::decode(&words).base), "{form}: the stage binds the NULL stand-in");
+    let compared = form == "compare_3d";
+    let mut ps;
+    let mut p;
+    if compared {
+        ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::Image(0)), bind(4, BindingKind::CompareSampler(1))], vec![Resolved::Image(Tsharp::decode(&words)), Resolved::Sampler(super::super::bindless::EMPTY_TABLE_COMPARE_SAMPLER)]);
+        ps.compare_pairs.push((0, 1));
+        let named = vec![named(GfxStage::Pixel, 0, BindKind::Image)];
+        p = if bindless { bindless_program(named, vec![(GfxStage::Pixel, 0, 7), (GfxStage::Pixel, 1, 8)], vec![]) } else { program(named, true) };
+        Arc::get_mut(&mut p).unwrap().compare_samplers.push((GfxStage::Pixel, 1, 4));
+    } else {
+        ps = io(0xbb, vec![bind(2, BindingKind::SgprData), bind(3, BindingKind::StorageImage(0))], vec![Resolved::Image(Tsharp::decode(&words))]);
+        ps.written = vec![true];
+        ps.read = vec![read];
+        p = if bindless { bindless_program(vec![], vec![(GfxStage::Pixel, 0, 7)], vec![]) } else { program(vec![], true) };
+        Arc::get_mut(&mut p).unwrap().storage_images = vec![(GfxStage::Pixel, 0, 3)];
+    }
+    // The tests that cannot reject nothing: a store in the pixel stage needs no early order.
+    Arc::get_mut(&mut p).unwrap().ps_early_tests = true;
+    (ps, p, words)
+}
+
+/// covdesc2t5 (COVDESC-0003e, 0003f, 0003g at draw level): a draw whose pixel stage does a returning atomic, a store beside a load, or a 3D depth compare on an unbound T# binds the null
+/// descriptor of the device (VK_EXT_robustness2 `nullDescriptor`: a load or returned value is zero, a store and an atomic write nothing). The bound slot is the null one (a null view in a
+/// push descriptor, element 0 of a bindless array), the draw declares no use of any image for it (so no barrier, no layout), keeps no ledger entry (no write marked, no cover), and the
+/// image store is not asked for a texture. A device without the feature refuses the draw by the named `texture_null_descriptor_unavailable`; a bound T# beside it still declares its use
+/// (must change nothing).
+#[test]
+fn covdesc2t5_a_draw_binds_the_null_descriptor_for_an_unbound_resource_and_declares_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    // (The stored pixel stage was built with the early tests: the draw's DEPTH_BEFORE_SHADER agrees, as `a_pixel_stage_that_stores_to_an_image_binds_it_for_writing` has it.)
+    let mut regs = regs_with(0x10d0980000);
+    set(&mut regs, 0x2880C, 1 << 12);
+    set(&mut regs, 0x28800, 1);
+    let is_null = |b: &u64| super::super::images::is_null_stand_in(*b);
+    for form in ["returning_atomic", "store_beside_load", "compare_3d"] {
+        for bindless in [false, true] {
+            // (A bindless comparing sampler is a slot of the real table, which needs a device: the compare form is the push one here.)
+            if bindless && form == "compare_3d" {
+                continue;
+            }
+            // A device that offers nullDescriptor.
+            crate::gpu::vk::made_up_null_descriptor(Some(true));
+            let (ps, p, _) = null_form_stage(form, bindless);
+            let mut r = rig();
+            r.live = true;
+            *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(ps))));
+            r.store = Store(Ok(p));
+            assert_eq!(r.auto(&regs), Verdict::Done, "{form} bindless {bindless}: {:?}", r.holes.0);
+            let log = r.take();
+            // No use of an image the null descriptor names, so no barrier and no layout change for it; the draw's own colour target is the only image use.
+            assert!(!log.iter().any(|l| l.starts_with("use image") && !l.ends_with(" Color")), "{form} bindless {bindless}: {log:#?}");
+            assert!(!log.iter().any(|l| l.starts_with("texture ") || l.starts_with("pre_draw_copy") || l.starts_with("target_read_copy")), "{form} bindless {bindless}: {log:#?}");
+            // No ledger entry: the draw marks no write and no cover of a null base.
+            assert!(r.imgs.writes.iter().all(|(_, b)| !is_null(b)), "{form} bindless {bindless}: {:?}", r.imgs.writes);
+            assert!(r.imgs.covers.iter().all(|(b, ..)| !is_null(b)), "{form} bindless {bindless}: {:?}", r.imgs.covers);
+            assert!(r.imgs.take_stand_ins().is_empty(), "{form} bindless {bindless}: no stand-in image is noted");
+            // The bound slot is the null one.
+            if bindless {
+                let up = r.uploads.borrow()[0].clone();
+                // (The pixel stage's block is the last upload; the bind row of resource 0 follows its 64 SGPR dwords.)
+                let row = r.uploads.borrow().last().unwrap()[64].clone();
+                assert_eq!(row, 0, "{form}: element 0 of the array, the null descriptor ({up:?})");
+                assert!(!log.iter().any(|l| l.starts_with("desc ") && (l.contains("StorageImage") || l.contains("Image {"))), "{form}: {log:#?}");
+            } else if form == "compare_3d" {
+                assert!(log.iter().any(|l| l.starts_with("desc ") && l.contains("Image { binding: 3, view: 0x0")), "{form}: {log:#?}");
+            } else {
+                assert!(log.iter().any(|l| l.starts_with("desc ") && l.contains("StorageImage { binding: 3, view: 0x0 }")), "{form}: {log:#?}");
+            }
+            // A device without the feature: the named refusal, nothing recorded.
+            crate::gpu::vk::made_up_null_descriptor(Some(false));
+            let (ps, p, _) = null_form_stage(form, bindless);
+            let mut r = rig();
+            r.live = true;
+            *r.script.borrow_mut() = Some(Ok((io(0xaa, vec![], vec![]), Some(ps))));
+            r.store = Store(Ok(p));
+            let verdict = r.auto(&regs);
+            assert!(matches!(verdict, Verdict::Skip(n) if n.contains("texture_null_descriptor_unavailable")), "{form} bindless {bindless}: {verdict:?}");
+            assert!(!r.take().iter().any(|l| l.starts_with("use image") && !l.ends_with(" Color")), "{form}");
+            crate::gpu::vk::made_up_null_descriptor(None);
+        }
+    }
+    // Must change nothing: the same stores to a bound T# declare their write and mark it (the harness sees what the null path leaves out).
+    let mut r = storing_rig(true);
+    let mut regs2 = regs_with(0x10d0980000);
+    set(&mut regs2, 0x2880C, 1 << 12);
+    set(&mut regs2, 0x28800, 1);
+    assert_eq!(r.auto(&regs2), Verdict::Done);
+    let log = r.take();
+    assert!(log.contains(&format!("use image {} Write", 0x1234)), "{log:?}");
+    assert!(r.imgs.writes.contains(&("written", 0x1234 << 8)), "{:?}", r.imgs.writes);
+}
+
+/// covdesc2t5 (COVDESC-0017): a skipped draw's store through a 3D UAV T# of a level above 0 notes the memory of the volume the image store holds (`images::texture_write_span`), not the
+/// window of one level the T# names; where the store holds no such volume the draw's stores cannot be bounded and the stage names it (`texture_3d_uav_depth_unknown`). A stored T# of
+/// any other kind is noted by its own geometry as before (must change nothing).
+#[test]
+fn covdesc2t5_a_skipped_draw_notes_the_volume_a_3d_uav_of_a_level_above_0_stores_into() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = 0x40_0000u64;
+    // The volume as an SRV: 16x16x16, RGBA8 (format 56), five levels; and the UAV T# of its level 1 (BASE_LEVEL 1, DEPTH the last of its 8 slices, ARRAY_PITCH bit 0 = UAV).
+    let mut srv = good_t(base);
+    srv[2] = 15 | (15 << 14);
+    srv[3] = (srv[3] & 0x0fff_ffff) | (10 << 28) | (4 << 16);
+    srv[4] = 15;
+    srv[5] = 4 << 4;
+    let mut uav = srv;
+    uav[3] = (uav[3] & !((0xf << 12) | (0xf << 16))) | (1 << 12) | (1 << 16);
+    uav[4] = 7;
+    uav[5] = 1;
+    let want = super::super::images::texture_write_bytes(&srv).expect("the volume's span");
+    let own = super::super::images::texture_write_bytes(&uav).expect("the T#'s own geometry");
+    assert_ne!(own, want, "the T#'s own geometry is not the volume's span");
+    let note = |span: Option<Result<[u32; 8], &'static str>>, t: [u32; 8]| {
+        let mut r = rig();
+        r.imgs.uav_span = span;
+        let mut ps = io(0xbb, vec![], vec![Resolved::Image(Tsharp::decode(&t))]);
+        ps.written = vec![true];
+        let mut unknown = None;
+        {
+            let mut cx = Ctx::replay(Io { arena: &r.arena, rec: &mut r.rec, holes: &mut r.holes }, &mut r.imgs, &r.store, &mut r.unrun);
+            note_stage_writes(&ps, &mut cx, &mut unknown);
+        }
+        let covered = |range: GuestRange| r.unrun.images.overlaps(range.base, range.base + range.len);
+        (unknown, covered(GuestRange { base: want.base + want.len - 4, len: 4 }), covered(GuestRange { base: own.base + own.len, len: 4 }))
+    };
+    // The store holds the volume: its whole span is the skipped draw's write.
+    let (unknown, volume_end, past_window) = note(Some(Ok(srv)), uav);
+    assert_eq!((unknown, volume_end), (None, true));
+    assert_eq!(past_window, want.len > own.len, "the bytes past the T#'s own window are the volume's");
+    // The store holds none: the write cannot be bounded, by the name.
+    let (unknown, ..) = note(Some(Err(super::super::images::name::TEXTURE_3D_UAV_DEPTH)), uav);
+    assert_eq!(unknown, Some(super::super::images::name::TEXTURE_3D_UAV_DEPTH));
+    // Must change nothing: a T# the store resolves to nothing (every other T#) is noted by its own geometry.
+    let (unknown, end, _) = note(None, srv);
+    assert_eq!((unknown, end), (None, true));
 }

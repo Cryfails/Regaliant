@@ -2770,8 +2770,8 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.set_run_all(on)
     }
 
-    fn uav_level_words(&self, tsharp: &[u32; 8], write: bool) -> Option<[u32; 8]> {
-        self.shared.lock_images().0.uav_level_words(tsharp, write)
+    fn uav_span_words(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
+        self.shared.lock_images().0.uav_span_words(tsharp, write)
     }
 
     fn register_clear_words_changed(&self, regs: &Regs) -> bool {

@@ -261,6 +261,12 @@ pub enum Purpose {
     SampledReadOnlySrgb = 12,
     SampledArraySrgb = 13,
     SampledReadOnlyArraySrgb = 14,
+    /// The UNORM view of an sRGB T# a skip-degamma S# samples (`ImageUses::unorm_view`): another view of the same image, so a key of its own
+    /// ([`Purpose::unorm_of`]). The GPU resolver asks the plain purposes only.
+    SampledUnorm = 15,
+    SampledReadOnlyUnorm = 16,
+    SampledArrayUnorm = 17,
+    SampledReadOnlyArrayUnorm = 18,
 }
 
 impl Purpose {
@@ -278,6 +284,17 @@ impl Purpose {
 }
 
 impl Purpose {
+    /// The purpose of the UNORM view of the sRGB T# in the same form and layout (`ImageUses::unorm_view`). Every other purpose has no UNORM form.
+    pub fn unorm_of(self) -> Purpose {
+        match self {
+            Purpose::Sampled => Purpose::SampledUnorm,
+            Purpose::SampledReadOnly => Purpose::SampledReadOnlyUnorm,
+            Purpose::SampledArray => Purpose::SampledArrayUnorm,
+            Purpose::SampledReadOnlyArray => Purpose::SampledReadOnlyArrayUnorm,
+            other => other,
+        }
+    }
+
     /// The purpose of the sRGB view of the T# in the same form and layout (`ImageUses::srgb_view`): a view of its own, so a key of its own
     /// (the plain and the sRGB view of one image are two slots; one key must name one). Every other purpose has no sRGB form.
     pub fn srgb_of(self) -> Purpose {
@@ -296,6 +313,20 @@ impl Purpose {
 /// it when its border colour is opaque black.
 pub fn border_word((dst, srgb): (u16, bool)) -> u32 {
     0x1_0000 | u32::from(dst) | (u32::from(srgb) << 17)
+}
+
+/// The id (from 1) of a border colour table colour and its format, interned for the process: the key word that names the colour a sampler object carries
+/// (`Key::ssharp_full`). The same colour and format are the same id. Cost: one lock and one map lookup per sampler use of a type 3 S#.
+pub(in crate::gpu) fn table_colour_id(c: crate::gpu::native_pass::rres_sampler::TableColour) -> u32 {
+    static IDS: std::sync::Mutex<Vec<crate::gpu::native_pass::rres_sampler::TableColour>> = std::sync::Mutex::new(Vec::new());
+    let mut ids = IDS.lock().unwrap();
+    match ids.iter().position(|x| *x == c) {
+        Some(i) => i as u32 + 1,
+        None => {
+            ids.push(c);
+            ids.len() as u32
+        }
+    }
 }
 
 /// An entry's key: the T# (8 dwords) or the S# (4 dwords, then zeros) and the purpose.
@@ -320,6 +351,12 @@ impl Key {
     /// bias): the same S# under two perf_mods is two sampler objects. Word 5 holds `perf_mod + 1` (0 for none, so every key without one
     /// is what it was).
     pub fn ssharp_perf(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>, perf_mod: Option<u8>) -> Key {
+        Self::ssharp_full(s, compare, border, perf_mod, crate::gpu::native_pass::rres_sampler::BorderTable::Unproven)
+    }
+
+    /// `ssharp_perf` with the border colour table proof of the S# (`SampleUses::border_table`): the same S# words under two table colours are two
+    /// sampler objects. Word 6 holds 1 + an interned id of the colour (`table_colour_id`), 0 for every S# without one, so every other key is what it was.
+    pub(in crate::gpu) fn ssharp_full(s: &[u32; 4], compare: bool, border: Option<(u16, bool)>, perf_mod: Option<u8>, table: crate::gpu::native_pass::rres_sampler::BorderTable) -> Key {
         let mut words = [0; 8];
         words[..4].copy_from_slice(s);
         if let Some(m) = border {
@@ -327,6 +364,9 @@ impl Key {
         }
         if let Some(k) = perf_mod {
             words[5] = u32::from(k) + 1;
+        }
+        if let crate::gpu::native_pass::rres_sampler::BorderTable::Colour(c) = table {
+            words[6] = table_colour_id(c);
         }
         Key { words, purpose: if compare { Purpose::CompareSampler } else { Purpose::Sampler } }
     }

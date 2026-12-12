@@ -38,6 +38,11 @@ use super::direct::plan::{Kind, LoweredResource, Src};
 pub(in crate::gpu::native_pass) const ADDR_MODE: &str = "rres_sampler_addr_mode";
 /// Border colour type 3 (the border colour table): no table is read.
 pub(in crate::gpu::native_pass) const BORDER_TABLE: &str = "rres_sampler_border_table";
+/// Border colour type 3 with a clamp-to-border axis whose colour table entry the caller did not prove (`SampleUses::border_table`). The refusal's field names
+/// why: `border_color_type` (no proof from the caller), `border_table_device`, `border_table_base`, `border_table_unread`, `border_table_device_selected`,
+/// `border_table_format_mixed`, `border_table_device_limit`.
+pub(in crate::gpu::native_pass) const BORDER_TABLE_FIELDS: [&str; 7] = ["border_color_type", "border_table_device", "border_table_base",
+    "border_table_unread", "border_table_device_selected", "border_table_format_mixed", "border_table_device_limit"];
 /// A nonzero S# bit that the decode does not map, or a value it cannot map exactly. The row names the field.
 pub(in crate::gpu::native_pass) const BITS_UNMAPPED: &str = "rres_sampler_bits_unmapped";
 /// The words are valid, and the frozen map holds no sampler for them.
@@ -89,6 +94,13 @@ pub(in crate::gpu::native_pass) const RULE_HINT_ANISO_OVERRIDE: &str = "sampler_
 /// type: Opaque-black, transparent-black, white, use border color ptr", so the pointer is used with type 3 only). With type 3 the
 /// border table refusal (`BORDER_TABLE`) stands, whatever the pointer holds.
 pub(in crate::gpu::native_pass) const RULE_BORDER_PTR_UNUSED: &str = "sampler_border_ptr_unused";
+/// Border colour type 3 (PAL `SQ_TEX_BORDER_COLOR_REGISTER`, the colour is read from the border colour table through `border_color_ptr`) with the colour
+/// proven by the caller (`BorderTable::Colour`): the Vulkan sampler takes it as a custom border colour (`VK_BORDER_COLOR_FLOAT_CUSTOM_EXT` or
+/// `_INT_CUSTOM_EXT`, `VkSamplerCustomBorderColorCreateInfoEXT`). Counted once per distinct S#.
+pub(in crate::gpu::native_pass) const RULE_BORDER_TABLE_COLOUR: &str = "sampler_border_table_colour";
+/// Border colour type 3 on an S# no axis of which addresses with its border (clamp modes 0 to 3; the colour is read only by clamp to border, the
+/// modes 4, 5 and 7 refuse by name): the table is not read and the border is the sampler default (`Border::TransparentBlack`), which no texel reads.
+pub(in crate::gpu::native_pass) const RULE_BORDER_TABLE_UNUSED: &str = "sampler_border_table_unused";
 /// `lod_bias_sec` nonzero with the perf_mod of every T# the sampler is used with the same and known: the secondary bias, scaled by the
 /// T#'s `perf_mod` (`lod_bias_sec_scaled`), is added to the LOD bias of the Vulkan sampler (`mipLodBias`).
 pub(in crate::gpu::native_pass) const RULE_LOD_BIAS_SEC_FOLDED: &str = "sampler_lod_bias_sec_folded";
@@ -152,6 +164,14 @@ pub(in crate::gpu::native_pass) const RULE_ANISO_RATIO_UNDEFINED_AS_16: &str = "
 /// `skip_degamma` (word 0 bit 31, "disabled degamma (sRGBLinear) conversion", RDNA2 ISA Table 46) with every image the S# samples a resolved
 /// T# whose format is not sRGB encoded (`SampleUses::no_srgb_views`): there is no conversion to disable, so the bit changes nothing.
 pub(in crate::gpu::native_pass) const RULE_SKIP_DEGAMMA_NO_SRGB_VIEW: &str = "sampler_skip_degamma_no_srgb_view";
+/// `skip_degamma` (S# word 0 bit 31, RDNA2 ISA Table 46: "disabled degamma (sRGBLinear) conversion") on sRGB images, with the caller's proof that
+/// every image the S# samples is viewed through the UNORM couple of its sRGB format (`SampleUses::unorm_view`): the texels are the stored bytes
+/// without the sRGB curve, which Vulkan gives a UNORM view of the same image (a mutable-format image with a format list holding both formats). The
+/// sampler is the sampler of the same words with the bit clear.
+pub(in crate::gpu::native_pass) const RULE_SKIP_DEGAMMA_UNORM_VIEW: &str = "sampler_skip_degamma_unorm_view";
+/// `skip_degamma` and `force_degamma` both set: RDNA2 ISA Table 46 says force makes the format sRGB ("force format to srgb if data_format allows") and skip
+/// disables that conversion, so the bytes are read raw: the UNORM view, as for skip alone. Owner G391: best evidence from the two texts, no console.
+pub(in crate::gpu::native_pass) const RULE_SKIP_DEGAMMA_OVER_FORCE: &str = "sampler_skip_degamma_over_force_degamma";
 /// The startup list holds more distinct samplers than the cap.
 pub(in crate::gpu::native_pass) const CAP: &str = "rres_sampler_cap";
 
@@ -237,12 +257,45 @@ pub(in crate::gpu) enum Mip {
     Linear,
 }
 
-/// Border colour type, from s3[30:32): 0 transparent black, 1 opaque black, 2 opaque white. 3 refuses.
+/// Border colour type, from s3[30:32): 0 transparent black, 1 opaque black, 2 opaque white, 3 the border colour table (PAL
+/// `SQ_TEX_BORDER_COLOR_REGISTER`; `SamplerSpec::table` holds the colour the caller read).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::gpu) enum Border {
     TransparentBlack,
     OpaqueBlack,
     OpaqueWhite,
+    Table,
+}
+
+/// The colour of a border colour table entry and the format of the views it is used with, as a `VkSamplerCustomBorderColorCreateInfoEXT` states
+/// them: the four raw 32-bit words (`VkClearColorValue`, float bits for a float view, int or uint bits for an integer view) and the raw
+/// `VkFormat` (0, `VK_FORMAT_UNDEFINED`, where the device enables `customBorderColorWithoutFormat`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::gpu) struct TableColour {
+    pub rgba: [u32; 4],
+    pub format: i32,
+}
+
+/// What the caller proved of the border colour table for an S# of border colour type 3 (`SampleUses::border_table`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::gpu) enum BorderTable {
+    /// Nothing proved (every caller that reads no table): type 3 refuses `border_color_type`, as before.
+    #[default]
+    Unproven,
+    /// No axis of the S# addresses with its border, so the table is not read (`RULE_BORDER_TABLE_UNUSED`).
+    Unneeded,
+    /// The device does not enable `customBorderColors` (`border_table_device`: a named device stop, owner G372).
+    NoDevice,
+    /// The base registers (TA_BC_BASE_ADDR and its HI, or TA_CS_BC_BASE_ADDR for a dispatch) carry no write proof for this command (`border_table_base`).
+    NoBase,
+    /// The entry is not in guest memory the reader holds, or a command of the frame wrote it (`border_table_unread`).
+    Unread,
+    /// The S# is one a shader of the frame wrote: the CPU cannot read the colour a device-resolved S# selects (`border_table_device_selected`).
+    DeviceSelected,
+    /// The images of the S# have different view formats and the device needs the format for a custom colour (`border_table_format_mixed`).
+    FormatMixed,
+    /// The entry was read: its four words and the view format (UNDEFINED where the device allows it).
+    Colour(TableColour),
 }
 
 /// The texel reduction of a sampler, from the S# FILTER_MODE (word 0 bits 30:29). RDNA2 ISA Table 46: "0 = Blend (lerp); 1 = min, 2 = max."
@@ -283,6 +336,8 @@ pub(in crate::gpu) struct SamplerSpec {
     /// S# FORCE_UNNORMALIZED taken as `unnormalizedCoordinates` (`unnorm_verdict` proved the views). The other fields are then the legal state of
     /// such a sampler: mip filter point, LOD 0 to 0, no anisotropy, min filter as the mag filter, U and V clamp.
     pub unnormalized: bool,
+    /// The custom border colour of `Border::Table` (zeros for every other border).
+    pub table: TableColour,
 }
 
 /// Fields the decode does not read and cannot map. Any nonzero bit refuses `rres_sampler_bits_unmapped` with the field's
@@ -355,6 +410,11 @@ fn border_type(s: [u32; 4]) -> u32 {
     field(s[3], 30, 2)
 }
 
+/// Whether the S# addresses with its border colour on any axis (a clamp mode of 4 to 7: RDNA2 ISA Table 46; the same test as `images::uses_border`).
+pub(in crate::gpu) fn uses_border_axis(s: [u32; 4]) -> bool {
+    (0..3).any(|axis| (s[0] >> (3 * axis)) & 4 != 0)
+}
+
 /// The S# `lod_bias_sec` field (word 2 bits 19:14), s2.4 signed fixed point (RDNA2 ISA Table 46: "bias added to computed LOD, scaled by
 /// T#.perf_modulation. s2.4"), in sixteenths. Pure.
 pub(in crate::gpu) fn lod_bias_sec_raw(s: [u32; 4]) -> i32 {
@@ -372,6 +432,7 @@ pub(in crate::gpu) fn force_degamma(s: [u32; 4]) -> bool {
 /// `degamma_view`). A caller that makes the sampler before it knows its images may do so for every other S#. Pure.
 pub(in crate::gpu) fn reads_uses(s: [u32; 4]) -> bool {
     (field(s[2], 24, 2) != 0 && !z_filter_is_xy_request(s)) || lod_bias_sec_raw(s) != 0 || force_degamma(s)
+        || (border_type(s) == 3 && uses_border_axis(s))
         || matches!(filter_mode(s), 1 | 2) || skip_degamma(s) || force_unnormalized(s)
 }
 
@@ -643,6 +704,12 @@ pub(in crate::gpu) struct SampleUses {
     pub no_srgb_views: bool,
     /// What the caller proved for FORCE_UNNORMALIZED (`unnorm_verdict`).
     pub unnorm: Unnorm,
+    /// What the caller proved of the border colour table, read for an S# of border colour type 3 only (`BorderTable`).
+    pub border_table: BorderTable,
+    /// Every image the S# samples is viewed as the UNORM couple of its sRGB format (the caller made the views, `ImageUses::unorm_view`): the decode then
+    /// takes `skip_degamma` (word 0 bit 31) as that view, and makes the sampler of the words with the bit clear. False for every caller without such
+    /// views: the bit keeps its refusal (`rres_sampler_bits_unmapped:skip_degamma`) unless `no_srgb_views` proves it inert.
+    pub unorm_view: bool,
 }
 
 /// What a caller proved for a min or max reduction (`SampleUses::minmax`).
@@ -793,6 +860,14 @@ pub(in crate::gpu::native_pass) fn rule_notes(s: [u32; 4], caps: SamplerCaps, us
     if border_type(s) != 3 && field(s[3], 0, 12) != 0 {
         out.push(RULE_BORDER_PTR_UNUSED);
     }
+    if border_type(s) == 3 {
+        match uses.border_table {
+            BorderTable::Unproven => {}
+            _ if !uses_border_axis(s) => out.push(RULE_BORDER_TABLE_UNUSED),
+            BorderTable::Colour(_) => out.push(RULE_BORDER_TABLE_COLOUR),
+            _ => {}
+        }
+    }
     if lod_bias_sec_raw(s) != 0 && uses.perf_mod.is_some() {
         out.push(RULE_LOD_BIAS_SEC_FOLDED);
     }
@@ -812,6 +887,11 @@ pub(in crate::gpu::native_pass) fn rule_notes(s: [u32; 4], caps: SamplerCaps, us
     }
     if skip_degamma(s) && uses.no_srgb_views {
         out.push(RULE_SKIP_DEGAMMA_NO_SRGB_VIEW);
+    } else if skip_degamma(s) && uses.unorm_view {
+        out.push(RULE_SKIP_DEGAMMA_UNORM_VIEW);
+        if force_degamma(s) {
+            out.push(RULE_SKIP_DEGAMMA_OVER_FORCE);
+        }
     }
     if field(s[0], 9, 3) > 4 {
         out.push(RULE_ANISO_RATIO_UNDEFINED_AS_16);
@@ -1018,7 +1098,7 @@ pub(in crate::gpu) fn decode_for_with(
 ) -> Result<SamplerSpec, SamplerRefusal> {
     census_note(s, &rule_notes(s, caps, uses));
     let offer = FlagOffer {
-        non_seamless: caps.non_seamless, degamma_view: uses.degamma_view, no_srgb_views: uses.no_srgb_views,
+        non_seamless: caps.non_seamless, degamma_view: uses.degamma_view, no_srgb_views: uses.no_srgb_views, unorm_view: uses.unorm_view,
         filter_refusal: filter_verdict(s, compare, caps, uses),
         unnorm_refusal: unnorm_verdict(s, compare, uses.unnorm),
     };
@@ -1049,7 +1129,27 @@ pub(in crate::gpu) fn decode_for_with(
     let border = seal_range!(watch, "descriptor.ssharp.border", 0, border_type(s), check_sampler_border);
     #[cfg(test)]
     descriptor_branch!(SamplerBorder, border.is_some());
-    let Some(border) = border else { return refuse(BORDER_TABLE, "border_color_type") };
+    let mut table = TableColour::default();
+    let border = match border {
+        Some(border) => border,
+        // Type 3: PAL `SQ_TEX_BORDER_COLOR_REGISTER`. The colour is read by clamp to border only (the other modes never return the border, and
+        // the half-border and mirror-once modes refused above), so an S# with no such axis needs no table (`RULE_BORDER_TABLE_UNUSED`); else
+        // the caller's proof of the entry decides (`BorderTable`), and every case it did not prove is a named refusal.
+        None if border_type(s) == 3 && uses.border_table != BorderTable::Unproven && !uses_border_axis(s) => Border::TransparentBlack,
+        None if border_type(s) == 3 => match uses.border_table {
+            BorderTable::Colour(colour) => {
+                table = colour;
+                Border::Table
+            }
+            BorderTable::NoDevice => return refuse(BORDER_TABLE, "border_table_device"),
+            BorderTable::NoBase => return refuse(BORDER_TABLE, "border_table_base"),
+            BorderTable::Unread => return refuse(BORDER_TABLE, "border_table_unread"),
+            BorderTable::DeviceSelected => return refuse(BORDER_TABLE, "border_table_device_selected"),
+            BorderTable::FormatMixed => return refuse(BORDER_TABLE, "border_table_format_mixed"),
+            BorderTable::Unproven | BorderTable::Unneeded => return refuse(BORDER_TABLE, "border_color_type"),
+        },
+        None => return refuse(BORDER_TABLE, "border_color_type"),
+    };
     let mip = seal_range!(watch, "descriptor.ssharp.mip", 0, field(s[2], 26, 2), check_sampler_mip);
     #[cfg(test)]
     descriptor_branch!(SamplerMip, mip.is_some());
@@ -1090,7 +1190,7 @@ pub(in crate::gpu) fn decode_for_with(
     }
     Ok(SamplerSpec {
         addr, mag_linear: mag & 1 != 0, min_linear: min & 1 != 0, mip, aniso, lod_bias, min_lod, max_lod, border,
-        unnormalized,
+        unnormalized, table,
         compare, compare_func: field(s[0], 12, 3) as u8, non_seamless_cube: caps.non_seamless && field(s[0], 28, 1) == 1,
         reduction: reduction_for(s, caps, uses),
     })
@@ -1107,6 +1207,9 @@ struct FlagOffer {
     non_seamless: bool,
     degamma_view: bool,
     no_srgb_views: bool,
+    /// The caller's UNORM views of the sRGB images (`SampleUses::unorm_view`): `skip_degamma` is read as that view, and `force_degamma` beside it is
+    /// overridden by it (`RULE_SKIP_DEGAMMA_OVER_FORCE`).
+    unorm_view: bool,
     /// The refusal field of a min or max reduction that is not proven (`filter_verdict`); None: the FILTER_MODE field is read.
     filter_refusal: Option<&'static str>,
     /// The refusal field of a FORCE_UNNORMALIZED that is not proven (`unnorm_verdict`); None: the bit is read.
@@ -1116,10 +1219,10 @@ struct FlagOffer {
 fn permits_flag(name: &str, offer: FlagOffer) -> bool {
     match name {
         "disable_cube_wrap" => offer.non_seamless,
-        "force_degamma" => offer.degamma_view,
+        "force_degamma" => offer.degamma_view || offer.unorm_view,
         "filter_mode" => offer.filter_refusal.is_none(),
         "force_unnormalized" => offer.unnorm_refusal.is_none(),
-        "skip_degamma" => offer.no_srgb_views,
+        "skip_degamma" => offer.no_srgb_views || offer.unorm_view,
         _ => false,
     }
 }
@@ -1299,7 +1402,7 @@ pub(in crate::gpu) fn observe_native_fields_with_caps(
             };
             let offer = FlagOffer {
                 non_seamless: non_seamless.unwrap_or(false), degamma_view: degamma.unwrap_or(false),
-                no_srgb_views: uses.is_some_and(|u| u.no_srgb_views), filter_refusal,
+                no_srgb_views: uses.is_some_and(|u| u.no_srgb_views), unorm_view: uses.is_some_and(|u| u.unorm_view), filter_refusal,
                 // FORCE_UNNORMALIZED needs the words (the address modes, the compare flag of the recipe row is not known here: false) and the proof.
                 unnorm_refusal: match (words[0], uses) {
                     (Some(w0), Some(uses)) => unnorm_verdict([w0, 0, 0, 0], false, uses.unnorm),
@@ -1460,8 +1563,57 @@ pub(in crate::gpu) fn create_info(spec: &SamplerSpec) -> vk::SamplerCreateInfo<'
             Border::TransparentBlack => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
             Border::OpaqueBlack => vk::BorderColor::FLOAT_OPAQUE_BLACK,
             Border::OpaqueWhite => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            Border::Table => vk::BorderColor::FLOAT_CUSTOM_EXT,
         })
         .unnormalized_coordinates(spec.unnormalized)
+}
+
+/// The `VkSamplerCustomBorderColorCreateInfoEXT` of a spec whose border is the colour table's, to chain with `push_next` when `Some`; None for every
+/// other border (the create info stays as it always was). Vulkan, VkSamplerCustomBorderColorCreateInfoEXT: `customBorderColor` is "a
+/// VkClearColorValue representing the desired custom sampler border color", `format` "the format of the sampled image view(s). This field may be
+/// VK_FORMAT_UNDEFINED if the customBorderColorWithoutFormat feature is enabled" (VUID-...-format-04014: not UNDEFINED without that feature). The
+/// device feature `customBorderColors` was proved when the spec was decoded (`BorderTable::Colour`). The colour's words are the entry's: float
+/// bits for `FLOAT_CUSTOM_EXT` and int bits for `INT_CUSTOM_EXT` (the caller picks the class, `images::tsharp::sampler_inner`).
+pub(in crate::gpu) fn custom_border_info(spec: &SamplerSpec) -> Option<vk::SamplerCustomBorderColorCreateInfoEXT<'static>> {
+    if spec.border != Border::Table {
+        return None;
+    }
+    Some(vk::SamplerCustomBorderColorCreateInfoEXT::default()
+        .custom_border_color(vk::ClearColorValue { uint32: spec.table.rgba })
+        .format(vk::Format::from_raw(spec.table.format)))
+}
+
+/// The proof a caller gives for the colour table entry of an S# of border colour type 3 that clamps to its border. `entry` is what the reader
+/// found (the four words of the entry, or the name of why it could not read them: `NoBase`, `Unread`), `view_format` the one Vulkan format every
+/// image of the S# is viewed in (None: the images differ, or none is known), `offer` the device's report (`vk::custom_border_offer`). Pure, so a test
+/// states any made-up device. The format is UNDEFINED where the device enables `customBorderColorWithoutFormat` (a colour that fits every view), else the
+/// views' own. Cost: a few compares, once per sampler use of a type 3 S#.
+pub(in crate::gpu) fn border_table_proof(
+    entry: Result<[u32; 4], BorderTable>, view_format: Option<vk::Format>, offer: crate::gpu::vk::CustomBorderOffer,
+) -> BorderTable {
+    if !offer.offered {
+        return BorderTable::NoDevice;
+    }
+    let rgba = match entry {
+        Ok(rgba) => rgba,
+        Err(why) => return why,
+    };
+    if offer.without_format {
+        return BorderTable::Colour(TableColour { rgba, format: vk::Format::UNDEFINED.as_raw() });
+    }
+    match view_format {
+        Some(format) if format != vk::Format::UNDEFINED => BorderTable::Colour(TableColour { rgba, format: format.as_raw() }),
+        _ => BorderTable::FormatMixed,
+    }
+}
+
+/// The byte address of the border colour table entry of an S# (type 3): the base registers' value and the S# `border_color_ptr` (word 3 bits 11:0).
+/// PAL `gfx9BorderColorPalette.cpp`: "TA_BC_BASE_ADDR/TA_CS_BC_BASE_ADDR require 256 byte alignment" and the address is "written in shifted
+/// 256-bit-aligned form" (`Get256BAddrLo` into TA_BC_BASE_ADDR, `Get256BAddrHi` into the HI register, whose ADDRESS field is bits 7:0: Mesa
+/// `gfx103.json`), and `borderColorPalette.cpp`: "Each border color palette entry consists of a 4-component RGBA float vector" (`EntrySize = 4 *
+/// sizeof(float)`), so entry `n` is 16 bytes at `n * 16`. `lo` and `hi` are the two registers as the game wrote them. Pure.
+pub(in crate::gpu) fn border_entry_address(lo: u32, hi: u32, s: [u32; 4]) -> u64 {
+    ((u64::from(hi & 0xff) << 32 | u64::from(lo)) << 8) + u64::from(field(s[3], 0, 12)) * 16
 }
 
 /// The exact key of one engine sampler: the game's 4 words and the recipe's compare flag. Nothing else.
@@ -1862,6 +2014,106 @@ mod tests {
         for kind in 0..3u32 {
             assert!(decode(with(plain(), 3, kind << 30), false, CAPS).is_ok());
         }
+    }
+
+    /// Border colour type 3 (PAL `SQ_TEX_BORDER_COLOR_REGISTER`) with a clamp-to-border axis and the entry proved: the sampler takes the table's colour,
+    /// bit for bit, as a custom border (the card's own addressing; no shader copy). The format is the view's own, or UNDEFINED where the device allows it.
+    #[test]
+    fn rres_sampler_border_table_takes_the_table_colour_under_the_proof() {
+        let words = with(with(plain(), 0, 6 | (6 << 3) | (6 << 6)), 3, 3 << 30);
+        let rgba = [0x3f80_0000, 0x3f00_0000, 0x0000_0001, 0xdead_beef];
+        let any = TableColour { rgba, format: vk::Format::UNDEFINED.as_raw() };
+        let spec = decode_for(words, false, CAPS, SampleUses { border_table: BorderTable::Colour(any), ..Default::default() }).unwrap();
+        assert_eq!(spec.border, Border::Table);
+        assert_eq!(spec.table, any);
+        assert_eq!(create_info(&spec).border_color, vk::BorderColor::FLOAT_CUSTOM_EXT);
+        let info = custom_border_info(&spec).unwrap();
+        assert_eq!(unsafe { info.custom_border_color.uint32 }, rgba);
+        assert_eq!(info.format, vk::Format::UNDEFINED);
+        let own = TableColour { rgba, format: vk::Format::R8G8B8A8_UNORM.as_raw() };
+        let spec = decode_for(words, false, CAPS, SampleUses { border_table: BorderTable::Colour(own), ..Default::default() }).unwrap();
+        assert_eq!(custom_border_info(&spec).unwrap().format, vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(rule_notes(words, CAPS, SampleUses { border_table: BorderTable::Colour(own), ..Default::default() }), [RULE_BORDER_TABLE_COLOUR]);
+        // Two entries are two samplers; the same entry in two S# is the same colour.
+        let other = TableColour { rgba: [1, 2, 3, 4], ..own };
+        let spec2 = decode_for(words, false, CAPS, SampleUses { border_table: BorderTable::Colour(other), ..Default::default() }).unwrap();
+        assert_ne!(spec, spec2);
+        // Must change nothing: every other border has no custom chain.
+        for kind in 0..3u32 {
+            let spec = decode(with(words, 3, kind << 30), false, CAPS).unwrap();
+            assert!(custom_border_info(&spec).is_none());
+        }
+        // No clamp-to-border axis: the table is never read (inert, counted) once the caller says so; unproven, it refuses as before.
+        let wrap = with(plain(), 3, 3 << 30);
+        let unneeded = SampleUses { border_table: BorderTable::Unneeded, ..Default::default() };
+        assert_eq!(decode_for(wrap, false, CAPS, unneeded).unwrap().border, Border::TransparentBlack);
+        assert_eq!(rule_notes(wrap, CAPS, unneeded), [RULE_BORDER_TABLE_UNUSED]);
+        assert_eq!(refusal(decode(wrap, false, CAPS)), (BORDER_TABLE, "border_color_type"));
+    }
+
+    /// Every way the table's colour is not proven is a named refusal of its own field (never a default colour).
+    #[test]
+    fn rres_sampler_border_table_proof_failures_refuse_by_name() {
+        let words = with(with(plain(), 0, 6), 3, 3 << 30);
+        for (table, field) in [
+            (BorderTable::Unproven, "border_color_type"),
+            (BorderTable::NoDevice, "border_table_device"),
+            (BorderTable::NoBase, "border_table_base"),
+            (BorderTable::Unread, "border_table_unread"),
+            (BorderTable::DeviceSelected, "border_table_device_selected"),
+            (BorderTable::FormatMixed, "border_table_format_mixed"),
+        ] {
+            assert_eq!(refusal(decode_for(words, false, CAPS, SampleUses { border_table: table, ..Default::default() })), (BORDER_TABLE, field));
+            assert!(BORDER_TABLE_FIELDS.contains(&field));
+        }
+    }
+
+    /// The made-up device report decides the route (G372): no card, vendor or driver key, only the reported feature.
+    #[test]
+    fn custom_border_route_follows_the_made_up_device_report() {
+        use crate::gpu::vk::CustomBorderOffer;
+        let entry = Ok([1, 2, 3, 4]);
+        let rgba = [1, 2, 3, 4];
+        let offer = |offered, without_format| CustomBorderOffer { offered, without_format, max_samplers: 8 };
+        let fmt = Some(vk::Format::R16G16B16A16_SFLOAT);
+        // Absent: a named device stop, whatever the entry is.
+        assert_eq!(border_table_proof(entry, fmt, offer(false, false)), BorderTable::NoDevice);
+        assert_eq!(border_table_proof(entry, fmt, offer(false, true)), BorderTable::NoDevice);
+        // Offered with the format-free feature: UNDEFINED, also where the views differ or are unknown.
+        let free = BorderTable::Colour(TableColour { rgba, format: vk::Format::UNDEFINED.as_raw() });
+        assert_eq!(border_table_proof(entry, fmt, offer(true, true)), free);
+        assert_eq!(border_table_proof(entry, None, offer(true, true)), free);
+        // Offered without it: the view's own format, and a mixed or unknown set of views is named.
+        assert_eq!(border_table_proof(entry, fmt, offer(true, false)), BorderTable::Colour(TableColour { rgba, format: vk::Format::R16G16B16A16_SFLOAT.as_raw() }));
+        assert_eq!(border_table_proof(entry, None, offer(true, false)), BorderTable::FormatMixed);
+        // An entry that was not read keeps its name.
+        assert_eq!(border_table_proof(Err(BorderTable::NoBase), fmt, offer(true, true)), BorderTable::NoBase);
+        assert_eq!(border_table_proof(Err(BorderTable::Unread), fmt, offer(true, false)), BorderTable::Unread);
+        // The report a test sets is what `custom_border_offer` gives.
+        {
+            let _g = crate::mem::test_state::device_report::set_custom_border(true, false, 3);
+            let o = crate::gpu::vk::custom_border_offer();
+            assert_eq!((o.offered, o.without_format, o.max_samplers), (true, false, 3));
+        }
+        {
+            let _g = crate::mem::test_state::device_report::set_custom_border(false, false, 0);
+            assert!(!crate::gpu::vk::custom_border_offer().offered);
+        }
+    }
+
+    /// PAL `gfx9BorderColorPalette.cpp` ("256 byte alignment", `Get256BAddrLo/Hi`) and `borderColorPalette.cpp` (a 16 byte RGBA float entry): the base is the
+    /// two registers in 256 byte units (HI.ADDRESS is 8 bits), the entry is `ptr * 16` from it.
+    #[test]
+    fn border_entry_address_follows_the_256_byte_base_and_16_byte_entries() {
+        let s = |ptr: u32| [0, 0, 0, (3 << 30) | ptr];
+        assert_eq!(border_entry_address(0x10, 0, s(0)), 0x1000);
+        assert_eq!(border_entry_address(0x10, 0, s(5)), 0x1000 + 5 * 16);
+        assert_eq!(border_entry_address(0x10, 0, s(0xfff)), 0x1000 + 0xfff * 16);
+        // The HI register carries address bits 39:32 of the base in 256 byte units.
+        assert_eq!(border_entry_address(0, 1, s(0)), 1 << 40);
+        assert_eq!(border_entry_address(0, 0x1ff, s(0)), 0xff << 40);
+        // The type bits above the ptr do not move it.
+        assert_eq!(border_entry_address(1, 0, [0, 0, 0, 7]), 0x100 + 7 * 16);
     }
 
     #[test]
@@ -2769,6 +3021,23 @@ mod tests {
         let full = SampleUses { degamma_view: true, ..proof };
         assert!(decode_for(both, false, CAPS, full).is_ok());
         assert!(reads_uses(set) && reads_uses(with(plain(), 0, 1 << 29)) && !reads_uses(plain()));
+    }
+
+    /// SKIP_DEGAMMA with every image the UNORM view of its sRGB image (`SampleUses::unorm_view`): the plain sampler of the same words, rule counted. Beside
+    /// force_degamma the UNORM view wins (skip disables the conversion; G391 best evidence), also counted. Without the proof nothing changes.
+    #[test]
+    fn rres_sampler_skip_degamma_takes_the_unorm_view_and_is_counted() {
+        let set = with(plain(), 0, plain()[0] | (1 << 31));
+        let view = SampleUses { unorm_view: true, ..Default::default() };
+        assert_eq!(decode_for(set, false, CAPS, view).unwrap(), decode(plain(), false, CAPS).unwrap());
+        assert_eq!(rule_notes(set, CAPS, view), [RULE_SKIP_DEGAMMA_UNORM_VIEW]);
+        assert_eq!(refusal(decode(set, false, CAPS)), (BITS_UNMAPPED, "skip_degamma"));
+        let both = with(set, 0, set[0] | (1 << 20));
+        assert_eq!(decode_for(both, false, CAPS, view).unwrap(), decode(plain(), false, CAPS).unwrap());
+        assert_eq!(rule_notes(both, CAPS, view), [RULE_SKIP_DEGAMMA_UNORM_VIEW, RULE_SKIP_DEGAMMA_OVER_FORCE]);
+        // Must change nothing: an S# without the bit counts and decodes as before, with or without the proof.
+        assert!(rule_notes(plain(), CAPS, view).is_empty());
+        assert_eq!(decode_for(plain(), false, CAPS, view).unwrap(), decode(plain(), false, CAPS).unwrap());
     }
 
     /// MIP_FILTER 3: PAL `SQ_TEX_MIP_FILTER_POINT_ANISO_ADJ` (`gfx9_plus_merged_enum.h`; the ISA table 46 and Mesa name the field only): the point mip

@@ -299,6 +299,13 @@ static FILTER_MINMAX_MAPPING: std::sync::atomic::AtomicBool = std::sync::atomic:
 static BORDER_COLOR_SWIZZLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `borderColorSwizzleFromImage` is also enabled: the implementation takes the mapping from the image view, none is given.
 static BORDER_COLOR_SWIZZLE_FROM_IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device has `VK_EXT_custom_border_color` with its `customBorderColors` feature enabled: a sampler may take a border colour of its own
+/// (`VK_BORDER_COLOR_FLOAT_CUSTOM_EXT`, `VkSamplerCustomBorderColorCreateInfoEXT`; the S# border colour table, `rres_sampler::BorderTable`).
+static CUSTOM_BORDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `customBorderColorWithoutFormat` is also enabled: the custom colour needs no view format (`VK_FORMAT_UNDEFINED`).
+static CUSTOM_BORDER_NO_FORMAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `VkPhysicalDeviceCustomBorderColorPropertiesEXT::maxCustomBorderColorSamplers`: how many samplers with a custom border colour may live at once.
+static MAX_CUSTOM_BORDER_SAMPLERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The device has `VK_KHR_dynamic_rendering_local_read` with its feature enabled: a colour attachment may be mapped to a
 /// fragment output Location other than its index (`vkCmdSetRenderingAttachmentLocations`).
 static LOCAL_READ: std::sync::OnceLock<ash::khr::dynamic_rendering_local_read::Device> = std::sync::OnceLock::new();
@@ -402,6 +409,30 @@ pub fn border_color_swizzle_from_image() -> bool {
     BORDER_COLOR_SWIZZLE_FROM_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// What the device offers for a sampler border colour of its own (`VK_EXT_custom_border_color`), as its report says: the `customBorderColors`
+/// feature enabled, `customBorderColorWithoutFormat`, and `maxCustomBorderColorSamplers`. Nothing is read of the card's name (owner G372).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CustomBorderOffer {
+    pub offered: bool,
+    pub without_format: bool,
+    pub max_samplers: u32,
+}
+
+/// The device's custom border colour report (`CustomBorderOffer`). All off with `offered` false when the extension or feature is absent.
+pub fn custom_border_offer() -> CustomBorderOffer {
+    // (Tests only: a made-up device report of the calling thread, so no test depends on which device another test opened.)
+    #[cfg(test)]
+    if let Some((offered, without_format, max_samplers)) = crate::mem::test_state::device_report::custom_border() {
+        return CustomBorderOffer { offered, without_format: offered && without_format, max_samplers };
+    }
+    let offered = CUSTOM_BORDER.load(std::sync::atomic::Ordering::Relaxed);
+    CustomBorderOffer {
+        offered,
+        without_format: offered && CUSTOM_BORDER_NO_FORMAT.load(std::sync::atomic::Ordering::Relaxed),
+        max_samplers: MAX_CUSTOM_BORDER_SAMPLERS.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 pub fn ctx() -> &'static Ctx {
     CTX.get().expect("Vulkan not initialized")
 }
@@ -499,6 +530,7 @@ struct CreateChain<'a> {
     local_read: Option<&'a mut vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>>,
     nonseamless: Option<&'a mut vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static>>,
     bc_swizzle: Option<&'a mut vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>>,
+    custom_border: Option<&'a mut vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>>,
     stats: Option<&'a mut vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static>>,
     m5: Option<&'a mut vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>>,
     m8: Option<&'a mut maintenance8::Features>,
@@ -545,6 +577,9 @@ fn link_create_chain<'a>(mut dci: vk::DeviceCreateInfo<'a>, c: CreateChain<'a>) 
         dci = dci.push_next(x);
     }
     if let Some(x) = c.bc_swizzle {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.custom_border {
         dci = dci.push_next(x);
     }
     if let Some(x) = c.stats {
@@ -690,6 +725,7 @@ unsafe fn device_digest(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
             vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static> => dynamic_rendering_local_read,
             vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static> => non_seamless_cube_map,
             vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static> => border_color_swizzle_from_image,
+            vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static> => custom_border_color_without_format,
             vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR<'static> => pipeline_executable_info,
             vk::PhysicalDeviceMaintenance5FeaturesKHR<'static> => maintenance5,
             maintenance8::Features => maintenance8,
@@ -1061,10 +1097,34 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             (ok && bc.border_color_swizzle != 0, ok && bc.border_color_swizzle != 0 && bc.border_color_swizzle_from_image != 0)
         };
         let mut bc_swizzle_f = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default().border_color_swizzle(true).border_color_swizzle_from_image(bc_from_image);
-        if has_bc_swizzle {
+        // Custom border colour (a sampler's border colour from the S# border colour table): where the card offers the extension and the
+        // `customBorderColors` feature (and, for a colour with no view format, `customBorderColorWithoutFormat`); the named stop
+        // `border_table_device` where it does not. The properties give the number of such samplers that may live at once.
+        let (has_custom_border, custom_no_format, custom_max) = {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has_ext = exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::custom_border_color::NAME);
+            let mut cb = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+            let mut cp = vk::PhysicalDeviceCustomBorderColorPropertiesEXT::default();
+            if has_ext {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut cb);
+                instance.get_physical_device_features2(pdev, &mut f2);
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut cp);
+                instance.get_physical_device_properties2(pdev, &mut p2);
+            }
+            let on = has_ext && cb.custom_border_colors != 0;
+            (on, on && cb.custom_border_color_without_format != 0, if on { cp.max_custom_border_color_samplers } else { 0 })
+        };
+        let mut custom_border_f = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default()
+            .custom_border_colors(true).custom_border_color_without_format(custom_no_format);
+        if has_bc_swizzle || has_custom_border {
             dexts.push(ash::ext::custom_border_color::NAME.as_ptr());
+        }
+        if has_bc_swizzle {
             dexts.push(ash::ext::border_color_swizzle::NAME.as_ptr());
         }
+        CUSTOM_BORDER.store(has_custom_border, std::sync::atomic::Ordering::Relaxed);
+        CUSTOM_BORDER_NO_FORMAT.store(custom_no_format, std::sync::atomic::Ordering::Relaxed);
+        MAX_CUSTOM_BORDER_SAMPLERS.store(custom_max, std::sync::atomic::Ordering::Relaxed);
         BORDER_COLOR_SWIZZLE.store(has_bc_swizzle, std::sync::atomic::Ordering::Relaxed);
         BORDER_COLOR_SWIZZLE_FROM_IMAGE.store(bc_from_image, std::sync::atomic::Ordering::Relaxed);
         // Attachment location remap (an untyped colour output is written at the Location of the target's class).
@@ -1556,6 +1616,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
                 local_read: has_local_read.then_some(&mut local_read_f),
                 nonseamless: has_nonseamless.then_some(&mut nonseamless_f),
                 bc_swizzle: has_bc_swizzle.then_some(&mut bc_swizzle_f),
+                custom_border: has_custom_border.then_some(&mut custom_border_f),
                 stats: has_stats.then_some(&mut stats_f),
                 m5: has_m5.then_some(&mut m5),
                 m8: has_m8.then_some(&mut m8),

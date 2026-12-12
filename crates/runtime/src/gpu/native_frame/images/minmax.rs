@@ -108,13 +108,14 @@ pub fn minmax_proof<'a>(
         return Minmax::Unproven;
     }
     let degamma = rs::force_degamma(s);
+    let skip = rs::skip_degamma(s);
     let mut any = false;
     for t in ts {
         let Some(t) = t else { return Minmax::Unproven };
         any = true;
         let tsharp = Tsharp::decode(t);
         let Ok(nf) = vkformat::resolve(tsharp.format) else { return Minmax::Unproven };
-        let Some(formats) = view_formats(nf.format, degamma) else { return Minmax::Unproven };
+        let Some(formats) = view_formats(nf.format, degamma, skip) else { return Minmax::Unproven };
         if !formats.iter().all(|&f| vkformat::format_features(f).contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_MINMAX)) {
             return Minmax::Unproven;
         }
@@ -131,8 +132,16 @@ pub fn minmax_proof<'a>(
 /// for a format with neither, and for a depth plane, which the image store refuses by name); a depth T# is read through the plane of the
 /// depth image, whichever format of its family the held image has (`depth_family`), and the T#'s own colour format when the held image is a colour
 /// one; every other T# through its own format.
-fn view_formats(format: vk::Format, degamma: bool) -> Option<Vec<vk::Format>> {
+fn view_formats(format: vk::Format, degamma: bool, skip: bool) -> Option<Vec<vk::Format>> {
     let family = vkformat::depth_family(format);
+    // A skip-degamma S# reads an sRGB format through its UNORM couple (`srgbpair::unorm_couple_of`); a format that is not sRGB is its own view. With force_degamma
+    // beside it the bytes are read raw too (`RULE_SKIP_DEGAMMA_OVER_FORCE`).
+    if skip {
+        if !family.is_empty() {
+            return None;
+        }
+        return if super::is_srgb_format(format) { super::srgbpair::unorm_couple_of(format).map(|f| vec![f]) } else { Some(vec![format]) };
+    }
     if degamma {
         if !family.is_empty() {
             return None;

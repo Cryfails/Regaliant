@@ -238,6 +238,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
         }
         let s = self.spec_face(tsharp, uses, false)?;
+        // (Nor a UNORM view of an sRGB format: a skip-degamma use of a copy is refused the same way.)
+        if uses.skip && is_srgb_format(s.format) {
+            return Err(name::TEXTURE_SKIP_DEGAMMA_NO_VIEW_FORMAT);
+        }
         self.side_texture(io, &s, "texture_is_target")
     }
 
@@ -254,6 +258,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT);
         }
         let s = texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, false)?;
+        if uses.skip && is_srgb_format(s.format) {
+            return Err(name::TEXTURE_SKIP_DEGAMMA_NO_VIEW_FORMAT);
+        }
         let (surface, copied) = self.side_image(io, &s, true)?;
         if !copied {
             return Err(PLANE_COPY_UNAVAILABLE);

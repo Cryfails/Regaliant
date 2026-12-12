@@ -1054,6 +1054,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
     let n = resources.len();
     StageIo {
         code_hash,
+        border_tables: Vec::new(),
         fetch: Default::default(),
         bindings,
         resources,
@@ -1543,6 +1544,50 @@ fn sampler_uses_prove_non_volume_when_every_use_is() {
     assert!(table_io(&[Some(9), None, Some(13)]).uses_of(1, false, true).unwrap().non_volume);
     assert!(!table_io(&[Some(9), Some(10)]).uses_of(1, false, true).unwrap().non_volume);
     assert!(!table_io(&[None, None]).uses_of(1, false, true).unwrap().non_volume);
+}
+
+/// `border_table` (the colour of a type 3 S#, PAL `SQ_TEX_BORDER_COLOR_REGISTER`): nothing for any S# that is not type 3 (so every other sampler keeps its memo
+/// entry), `Unneeded` for a type 3 S# that never clamps to its border, else what the stage read of the table entry (`StageIo::border_tables`) joined with the
+/// views' one format and the made-up device report; an entry the reader did not give is `Unproven` (the decode then refuses `border_color_type`).
+#[test]
+fn sampler_uses_carry_the_border_table_only_for_a_type_3_sampler_that_clamps_to_its_border() {
+    use crate::gpu::native_pass::rres_sampler::{BorderTable, TableColour};
+    let rgba = [0x3f80_0000, 0, 0, 0x3f80_0000];
+    let stage = |sampler: [u32; 4], entry: Option<Result<[u32; 4], BorderTable>>| {
+        let mut s = uses_io(9, vec![(0, 1, true, 1)]);
+        // (The identity DST_SEL: the border colour needs no component mapping, so no device swizzle report enters.)
+        s.resources[0] = Resolved::Image(Tsharp::decode(&[0x1000, 0, 0, (9 << 28) | 0xfac, 0, 0, 0, 0]));
+        s.resources[1] = Resolved::Sampler(sampler);
+        s.border_tables = entry.map(|e| vec![(1, e)]).unwrap_or_default();
+        s
+    };
+    let table = |s: &StageIo| s.uses_of(1, false, true).unwrap().border_table;
+    let clamp = [6 | (6 << 3) | (6 << 6), 0, 0, 3 << 30];
+    let wrap = [0, 0, 0, 3 << 30];
+    // Every other border: nothing proved and nothing asked (must change nothing).
+    for kind in 0..3u32 {
+        assert_eq!(table(&stage([6, 0, 0, kind << 30], None)), BorderTable::Unproven);
+    }
+    assert_eq!(table(&stage(wrap, None)), BorderTable::Unneeded);
+    // No entry from the reader: unproven.
+    assert_eq!(table(&stage(clamp, None)), BorderTable::Unproven);
+    // The made-up device decides the rest: absent, offered without a format, offered with the view format (the T# above is format 0, which has none).
+    {
+        let _g = crate::mem::test_state::device_report::set_custom_border(false, false, 0);
+        assert_eq!(table(&stage(clamp, Some(Ok(rgba)))), BorderTable::NoDevice);
+    }
+    {
+        let _g = crate::mem::test_state::device_report::set_custom_border(true, true, 4);
+        assert_eq!(table(&stage(clamp, Some(Ok(rgba)))), BorderTable::Colour(TableColour { rgba, format: ash::vk::Format::UNDEFINED.as_raw() }));
+        assert_eq!(table(&stage(clamp, Some(Err(BorderTable::NoBase)))), BorderTable::NoBase);
+        assert_eq!(table(&stage(clamp, Some(Err(BorderTable::Unread)))), BorderTable::Unread);
+        // The mapping of the border (`border_for`) follows the proof: a proven custom border is mapped as the opaque black one is.
+        assert!(stage(clamp, Some(Ok(rgba))).uses_of(1, false, true).is_ok());
+    }
+    {
+        let _g = crate::mem::test_state::device_report::set_custom_border(true, false, 4);
+        assert_eq!(table(&stage(clamp, Some(Ok(rgba)))), BorderTable::FormatMixed, "no format-free feature and no known view format");
+    }
 }
 
 /// `perf_mod` (the scale of the S# secondary LOD bias, RDNA2 ISA Table 46 "lod bias sec ... scaled by T#.perf_modulation"; T# word 5 bits

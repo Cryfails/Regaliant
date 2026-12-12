@@ -10,7 +10,7 @@
 //! view is asked for.
 
 use super::*;
-use srgbpair::{HeldView, PairBranch, held_view_format};
+use srgbpair::{HeldView, PairBranch, Want, held_view_format, held_view_format_for, unorm_couple_of};
 use crate::gpu::native_frame::bindless::Purpose as KeyPurpose;
 use vk::Format as F;
 
@@ -109,7 +109,7 @@ fn a_device_without_image_format_lists_makes_no_srgb_pair() {
         // The store asks the device first: with no lists it asks the driver nothing and gives no pair, whatever the shape.
         let mut store = NativeImages::new();
         for (unorm, _) in PAIRS {
-            assert_eq!(store.srgb_pair_for(unorm, vk::ImageUsageFlags::SAMPLED, false, false, (16, 16, 1, 1)), None, "{unorm:?}");
+            assert_eq!(store.srgb_pair_for(unorm, vk::ImageUsageFlags::SAMPLED, false, false, (16, 16, 1, 1), false), None, "{unorm:?}");
         }
         assert!(store.srgb_views.srgb_limits.is_empty(), "no driver call without lists");
     }
@@ -220,8 +220,105 @@ fn only_a_guest_image_a_force_degamma_sampler_read_is_made_viewable_as_its_twin(
     let _none = crate::mem::test_state::device_report::set_image_format_list(false);
     store.srgb_views.srgb_family.insert(0x1000);
     for (unorm, _) in PAIRS {
-        assert_eq!(store.srgb_pair_for(unorm, vk::ImageUsageFlags::SAMPLED, false, false, (16, 16, 1, 1)), None, "{unorm:?}");
+        assert_eq!(store.srgb_pair_for(unorm, vk::ImageUsageFlags::SAMPLED, false, false, (16, 16, 1, 1), false), None, "{unorm:?}");
     }
     assert!(store.srgb_views.srgb_limits.is_empty(), "no driver call without lists");
     assert_eq!(store.srgb_views.srgb_remade, 0);
+}
+
+/// `skip_degamma` (S# word 0 bit 31, RDNA2 ISA Table 46: "disabled degamma (sRGBLinear) conversion") reads an sRGB image through the UNORM couple of its
+/// format: the reverse of the twin table, and only for a format that is sRGB (covdesc2s3).
+#[test]
+fn the_unorm_couple_of_every_srgb_format_is_the_reverse_of_the_twin() {
+    for (unorm, srgb) in PAIRS {
+        assert_eq!(unorm_couple_of(srgb), Some(unorm), "{srgb:?}");
+        assert_eq!(unorm_couple_of(unorm), None, "a UNORM format needs no couple: {unorm:?}");
+        assert_eq!(srgbpair::couple_of(srgb, Want::Unorm), Some(unorm));
+        assert_eq!(srgbpair::couple_of(unorm, Want::Srgb), Some(srgb));
+        // The creation condition of an image read through skip views: an sRGB format with the couple declared in its list.
+        assert_eq!(srgbpair::couple_of(srgb, Want::Srgb), None);
+    }
+    for f in NO_PAIR {
+        assert_eq!(unorm_couple_of(f), None, "{f:?}");
+    }
+}
+
+/// The view a skip-degamma use asks: the UNORM couple the image was made with, the image's own format when the T# is not sRGB (the bit has nothing to
+/// disable), or a remake that declares it; each failure is named.
+#[test]
+fn the_skip_degamma_view_is_the_couple_the_image_was_made_with_or_a_named_refusal() {
+    let view = |requested, image, pair| {
+        held_view_format_for(Want::Unorm, requested, Some((image, pair)),
+            |_| Err((PairBranch::NoFormatList, name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT)), ())
+    };
+    for (unorm, srgb) in PAIRS {
+        assert_eq!(view(srgb, srgb, Some(unorm)), Ok(HeldView::Existing(unorm)));
+        assert_eq!(view(srgb, srgb, None), Err(name::TEXTURE_DEGAMMA_NO_VIEW_FORMAT));
+        assert_eq!(view(srgb, unorm, None), Ok(HeldView::Existing(unorm)));
+        assert_eq!(view(unorm, unorm, None), Ok(HeldView::Existing(unorm)), "not sRGB: the plain view");
+    }
+    for f in NO_PAIR {
+        assert_eq!(view(f, f, None), Ok(HeldView::Existing(f)), "a format that is not sRGB is its own view: {f:?}");
+    }
+    // A remake that declares the couple, for an sRGB image that has none.
+    let remake = held_view_format_for(Want::Unorm, F::R8G8B8A8_SRGB, Some((F::R8G8B8A8_SRGB, None)),
+        |view| { assert_eq!(view, F::R8G8B8A8_UNORM); Ok(vk::ImageUsageFlags::SAMPLED) }, ());
+    assert_eq!(remake, Ok(HeldView::Remake { format: F::R8G8B8A8_UNORM, usage: vk::ImageUsageFlags::SAMPLED }));
+    // Must change nothing: the force-degamma decision is the same function it was.
+    for (unorm, srgb) in PAIRS {
+        assert_eq!(held_view_format_for(Want::Srgb, unorm, Some((unorm, Some(srgb))), |_| unreachable!(), ()), Ok(HeldView::Existing(srgb)));
+    }
+}
+
+/// The flags of `ImageUses` for `skip_degamma`: a sample through a skip sampler is a skip use, any other fetch beside it makes the view mixed
+/// (`no_skip`); a force-degamma sampler without the skip bit is not a skip use, and a sampler with both bits is a skip use alone.
+#[test]
+fn the_skip_flags_of_the_uses_of_an_image_by_what_samples_it() {
+    use crate::gpu::native_frame::images::Fetch::{Gather, Sample, SampleLz, Whole};
+    let skip = [1 << 31, 0, 0, 0];
+    let both = [(1 << 31) | (1 << 20), 0, 0, 0];
+    let force = [1 << 20, 0, 0, 0];
+    let sampler = |s: usize| match s {
+        0 => Some(skip),
+        1 => Some(both),
+        2 => Some(force),
+        3 => Some([0; 4]),
+        _ => None,
+    };
+    assert_eq!(skip_of_fetches(&[], sampler), (false, false));
+    assert_eq!(skip_of_fetches(&[Sample(0), SampleLz(1)], sampler), (true, false));
+    assert_eq!(skip_of_fetches(&[Sample(2)], sampler), (false, false));
+    assert_eq!(skip_of_fetches(&[Sample(3), Gather], sampler), (false, false), "must change nothing: no skip sampler");
+    for other in [Sample(2), Sample(3), Sample(9), Gather, Whole] {
+        assert_eq!(skip_of_fetches(&[Sample(0), other], sampler), (true, true), "{other:?}");
+    }
+    // A sampler with both bits is not a degamma use (the skip wins), and a force-only sampler still is.
+    assert_eq!(degamma_of_fetches(&[Sample(1)], sampler), (false, false));
+    assert_eq!(degamma_of_fetches(&[Sample(2)], sampler), (true, false));
+    let a = ImageUses { sample: true, skip: true, ..Default::default() };
+    assert!(a.unorm_view() && !a.srgb_view() && !ImageUses::default().unorm_view());
+    assert!(!a.merge(ImageUses { no_skip: true, ..a }).unorm_view());
+    assert_eq!(a.view_purpose(KeyPurpose::Sampled), KeyPurpose::SampledUnorm);
+    assert_eq!(ImageUses::default().view_purpose(KeyPurpose::Sampled), KeyPurpose::Sampled, "must change nothing");
+}
+
+/// The key purposes of the UNORM views: one of their own for each sampled purpose, so one image read through two views holds two keys.
+#[test]
+fn the_unorm_view_has_a_key_purpose_of_its_own() {
+    let all = [
+        (KeyPurpose::Sampled, KeyPurpose::SampledUnorm),
+        (KeyPurpose::SampledReadOnly, KeyPurpose::SampledReadOnlyUnorm),
+        (KeyPurpose::SampledArray, KeyPurpose::SampledArrayUnorm),
+        (KeyPurpose::SampledReadOnlyArray, KeyPurpose::SampledReadOnlyArrayUnorm),
+    ];
+    for (plain, unorm) in all {
+        assert_eq!(plain.unorm_of(), unorm);
+        assert_ne!(plain as u8, unorm as u8);
+        assert_ne!(plain.srgb_of() as u8, unorm as u8);
+        assert!(!crate::gpu::native_frame::resolve::IMAGE_PURPOSES.contains(&(unorm as u8)));
+    }
+    assert_eq!(KeyPurpose::SampledReadOnly.array_of().unorm_of(), KeyPurpose::SampledReadOnlyArrayUnorm);
+    for other in [KeyPurpose::Storage, KeyPurpose::DepthRead, KeyPurpose::Sampler, KeyPurpose::SampledUnorm] {
+        assert_eq!(other.unorm_of(), other);
+    }
 }

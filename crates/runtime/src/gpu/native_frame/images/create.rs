@@ -188,7 +188,7 @@ fn create_info_stand_ins(v: &mut w::Visits, format: vk::Format, twin: Option<vk:
     // VUID-VkImageCreateInfo-pNext-06722 constrains the formats in the list to the base compatibility class.
     wi::partition(v, CreateProof(()), wi::MUTABLE_FORMAT_LIST, 0, "native_srgb_pair",
         "base_and_compatible_srgb_twin", "no_twin||incompatible_candidate",
-        twin.is_some() && tsharp::srgb_twin(format) == twin, twin.map(|f| f.as_raw() as u64));
+        twin.is_some() && (tsharp::srgb_twin(format) == twin || srgbpair::unorm_couple_of(format) == twin), twin.map(|f| f.as_raw() as u64));
     // VUID-VkImageCreateInfo-sharingMode-00942: "queueFamilyIndexCount must be greater than 1".
     // VUID-VkImageCreateInfo-sharingMode-01420 also requires unique, reported family indices.
     let concurrent = sharing.is_some_and(|f| f.len() > 1 && f.iter().enumerate()
@@ -1365,7 +1365,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // An image of a format with an sRGB twin is made viewable as the twin only when the guest image has been read through a force-degamma
         // sampler (`srgb_family`, `srgbpair.rs`); every other image is made plain, as it always was. A depth image, a multisampled one and a
         // sparse one (made below without a format list) have no twin.
-        let srgb_pair = if depth || ms.is_some() || !self.srgb_views.srgb_family.contains(&p.base) { None } else { self.srgb_pair_for(p.format, spec.usage, cube_ok, p.volume, (p.width, p.height, p.layers, p.levels)) };
+        let srgb_pair = if depth || ms.is_some() || !(self.srgb_views.srgb_family.contains(&p.base) || self.srgb_views.unorm_family.contains(&p.base)) { None } else { self.srgb_pair_for(p.format, spec.usage, cube_ok, p.volume, (p.width, p.height, p.layers, p.levels), self.srgb_views.unorm_family.contains(&p.base)) };
         // The live engine runs its compute queues on a family of their own where the device has one: an image used by queues of more than one
         // family is `CONCURRENT` over exactly those families (`imagelife::sharing_families`); the replay's one queue keeps `EXCLUSIVE`.
         let sharing = self.sharing_for_new_image();
@@ -2288,7 +2288,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(super) fn observe_create_request(&self, req: &Request, samples: u32, locations: bool, wants_twin: bool, work: super::super::issue::allwhy::ImageWork,
         evidence: &mut super::super::issue::allwhy::Evidence) {
         let twin = if D::WHAT_IF && wants_twin && samples == 1 && !req.volume && crate::gpu::vk::image_format_list() {
-            tsharp::srgb_twin(req.format)
+            tsharp::srgb_twin(req.format).or_else(|| srgbpair::unorm_couple_of(req.format))
         } else { None };
         self.observe_create_request_with(req, samples, locations, twin, work, evidence, crate::gpu::offer::current(),
             || ctx().storage_image_multisample,

@@ -3126,7 +3126,7 @@ pub(super) enum Bound {
     Mips { res: usize, binding: u32, surfaces: Vec<Surface>, levels: Vec<u32>, words: [u32; 8] },
     /// `border`: the border colour mapping the sampler object carries (`images::border_map`). `compare`: the row of the comparing
     /// form of the S# (`compare.rs`): the sampler has `compareEnable` and the S# DEPTH_COMPARE_FUNC as its `compareOp`.
-    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8> },
+    Sampler { res: usize, binding: u32, sampler: vk::Sampler, words: [u32; 4], border: Option<(u16, bool)>, compare: bool, perf_mod: Option<u8>, table: crate::gpu::native_pass::rres_sampler::BorderTable },
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]> },
@@ -5544,6 +5544,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // The image resources whose view is the sRGB twin of the format (`ImageUses::srgb_view`, a force-degamma S# reads them alone): the
         // key purpose of their views (`Purpose::srgb_of`) and the proof a force-degamma sampler needs (`sampler_uses`).
         let mut srgb_res = vec![false; plan.resources.len()];
+        // The image resources whose view is the UNORM couple of an sRGB format (`ImageUses::unorm_view`, a skip-degamma S# reads them alone).
+        let mut unorm_res = vec![false; plan.resources.len()];
         // The sampler resources the device reads that have pair rows (`sampler_pairs`).
         // The pair rows of the samplers the device reads: (the job's place in `jobs`, the S# resource, the image resource, the pair).
         let mut gpu_pair_jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -5933,7 +5935,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                     uses.reach = dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
                     (uses.degamma, uses.no_degamma) = dispatch_degamma(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
+                    (uses.skip, uses.no_skip) = dispatch_skip(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
                     srgb_res[i] = uses.srgb_view();
+                    unorm_res[i] = uses.unorm_view();
                     if slot.mips {
                         // A storage image the program stores to at levels its stores name: one view per level from the T#'s base.
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
@@ -5999,7 +6003,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             compute_decision!(trace, epoch0, SAMPLER_BINDING, make_sampler_binding(&mut *cx.images, &s, row.compare, SampleUses::default()))
                                 .map_err(|n| Why::named(refusal::SAMPLER_UNRESOLVED, n, at.packet))?
                         };
-                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare, perf_mod: None });
+                        bound.push(Bound::Sampler { res: i, binding: row.binding, sampler, words: s, border: None, compare: row.compare, perf_mod: None, table: Default::default() });
                     }
                 }
                 ResKind::ImageTable => {
@@ -6041,8 +6045,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                     };
                     let (degamma, no_degamma) = dispatch_degamma(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
-                    let uses = super::issue::seam::ImageUses { reach: dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None }), degamma, no_degamma, ..analysed.image_uses.get(i).copied().unwrap_or_default() };
+                    let (skip, no_skip) = dispatch_skip(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
+                    let uses = super::issue::seam::ImageUses { reach: dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None }), degamma, no_degamma, skip, no_skip, ..analysed.image_uses.get(i).copied().unwrap_or_default() };
                     srgb_res[i] = uses.srgb_view();
+                    unorm_res[i] = uses.unorm_view();
                     let mut entries = Vec::new();
                     let mut failed: Vec<(u32, String, u64)> = Vec::new();
                     let table_form = analysed.lod_forms.get(i).copied().unwrap_or_default();
@@ -6188,16 +6194,34 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 let paired = pairs.iter().any(|p| p.1 == res);
                 let base = if reads {
                     let uses = compare::sampler_uses(plan, &analysed.mimg, &analysed.sample_forms, &bound, res, words, empty_table);
-                    compare::sampler_row_proof_with(plan, &bound, &srgb_res, res, words, paired, uses, empty_table, compare, trace).map_err(named)?
+                    let proof = compare::sampler_row_proof_with(plan, &bound, &srgb_res, res, words, paired, uses, empty_table, compare, trace).map_err(named)?;
+                    let mut proof = compare::with_unorm_proof(plan, &unorm_res, res, words, proof, empty_table);
+                    // The border colour table of a type 3 S# that clamps to its border (TA_CS_BC_BASE_ADDR, `bordertable.rs`): read once per such S# of the dispatch.
+                    if words[3] >> 30 == 3 {
+                        proof.border_table = if !crate::gpu::native_pass::rres_sampler::uses_border_axis(words) {
+                            crate::gpu::native_pass::rres_sampler::BorderTable::Unneeded
+                        } else {
+                            let entry = super::bordertable::base_registers(regs, super::bordertable::Table::Compute)
+                                .and_then(|b| super::bordertable::read_entry(&guest, b, words));
+                            let formats: Vec<Option<vk::Format>> = plan.inst_res.values().filter(|(img, smp)| *smp == Some(res) && !empty_table(*img)).map(|(img, _)| *img)
+                                .map(|img| image_t(&bound, img).and_then(|t| super::images::vkformat::resolve(Tsharp::decode(&t).format).ok().map(|nf| nf.format))).collect();
+                            let one = formats.first().copied().flatten().filter(|f| formats.iter().all(|g| *g == Some(*f)));
+                            crate::gpu::native_pass::rres_sampler::border_table_proof(entry, one, crate::gpu::vk::custom_border_offer())
+                        };
+                    }
+                    proof
                 } else {
                     SampleUses::default()
                 };
                 // The mapping an S# needs with a view: the named refusal for a custom border under a view that remaps it, and for a view
                 // whose T# the device reads when the S# border is opaque black or addresses with its border (the view's format is unknown).
                 let unresolved = |t: Option<[u32; 8]>| -> Result<Option<(u16, bool)>, Why> {
+                    // A custom border (type 3) whose colour the dispatch read, or that never clamps to its border, is mapped as the opaque black one is.
+                    let proven = words[3] >> 30 == 3 && (matches!(base.border_table, crate::gpu::native_pass::rres_sampler::BorderTable::Colour(_)) || !super::images::uses_border(&words));
                     match t {
+                        Some(t) if proven => Ok(super::images::border_check_proven(&words, &t)),
                         Some(t) => super::images::border_check(&words, &t).map_err(|n| Why::at(n, at.packet)),
-                        None if words[3] >> 30 == 1 || (super::images::uses_border(&words) && words[3] >> 30 != 3) => Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)),
+                        None if words[3] >> 30 == 1 || (super::images::uses_border(&words) && (words[3] >> 30 != 3 || matches!(base.border_table, crate::gpu::native_pass::rres_sampler::BorderTable::Colour(_)))) => Err(Why::at(super::draw::refusal::SAMPLER_BORDER_MAP_GPU_RESOLVED, at.packet)),
                         None => Ok(None),
                     }
                 };
@@ -6220,10 +6244,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     };
                     if map.is_some() || reads {
                         let made = compare::sampler_of(&mut *cx.images, &words, compare, SampleUses { border_dst_sel: map, ..base }).map_err(named)?;
-                        if let Bound::Sampler { sampler, border, perf_mod, .. } = &mut bound[k] {
+                        if let Bound::Sampler { sampler, border, perf_mod, table, .. } = &mut bound[k] {
                             *sampler = made;
                             *border = map;
                             *perf_mod = base.perf_mod;
+                            *table = base.border_table;
                         }
                     }
                     continue;
@@ -6231,9 +6256,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // The bind row of a sampler held per pair: made here when its decode reads the proof (above, otherwise).
                 if reads {
                     let made = compare::sampler_of(&mut *cx.images, &words, compare, base).map_err(named)?;
-                    if let Bound::Sampler { sampler, perf_mod, .. } = &mut bound[k] {
+                    if let Bound::Sampler { sampler, perf_mod, table, .. } = &mut bound[k] {
                         *sampler = made;
                         *perf_mod = base.perf_mod;
+                        *table = base.border_table;
                     }
                 }
                 // The pair rows of this sampler: the sampler objects made once for each distinct (mapping, perf_mod). The perf_mod is the one of
@@ -6245,7 +6271,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         return Ok(s);
                     }
                     let s = compare::sampler_of(images, &words, compare, SampleUses { border_dst_sel: key.0, perf_mod: key.1, ..base }).map_err(named)?;
-                    pair_samplers.push((binding, s, Key::ssharp_perf(&words, compare, key.0, key.1)));
+                    pair_samplers.push((binding, s, Key::ssharp_full(&words, compare, key.0, key.1, base.border_table)));
                     made.push((key, pair_samplers.len() - 1));
                     Ok(pair_samplers.len() - 1)
                 };
@@ -6416,22 +6442,22 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 block[at_dword] = pair_slots[s];
             }
             let write_of = |image: vk::Image| images.iter().any(|(s, w)| s.image == image && *w);
-            let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8], srgb: bool| {
+            let sampled = |gpu: &mut dyn CsGpu, surface: &Surface, binding: u32, words: &[u32; 8], srgb: bool, unorm: bool| {
                 let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
-                // The sRGB view of a force-degamma use is a view of its own, so a key of its own.
-                gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, if srgb { purpose.srgb_of() } else { purpose }))
+                // The sRGB view of a force-degamma use and the UNORM view of a skip-degamma use are views of their own, so keys of their own.
+                gpu.slot_sampled(surface.view, layout, binding, Key::tsharp(words, if unorm { purpose.unorm_of() } else if srgb { purpose.srgb_of() } else { purpose }))
             };
             for b in &bound {
                 match b {
                     Bound::Image { res, binding, surface, written, words } => {
-                        let slot = if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words, srgb_res[*res]) }.map_err(Why::new)?;
+                        let slot = if *written { self.gpu.slot_storage(surface.view, *binding, Key::tsharp(words, Purpose::Storage)) } else { sampled(&mut *self.gpu, surface, *binding, words, srgb_res[*res], unorm_res[*res]) }.map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
                         block[bind_at + tr::BIND_INFO_DWORDS as usize * res] = slot.index;
                     }
-                    Bound::Sampler { res, binding, sampler, words, border, compare, perf_mod } => {
-                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp_perf(words, *compare, *border, *perf_mod)).map_err(Why::new)?;
+                    Bound::Sampler { res, binding, sampler, words, border, compare, perf_mod, table } => {
+                        let slot = self.gpu.slot_sampler(*sampler, Key::ssharp_full(words, *compare, *border, *perf_mod, *table)).map_err(Why::new)?;
                         if slot.binding != *binding {
                             return Err(Why::new(super::bindless::BINDING_DIFFERS));
                         }
@@ -6445,7 +6471,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             .iter()
                             .map(|(k, words, surface)| {
                                 let (layout, purpose) = if write_of(surface.image) { (LAYOUT_WRITE, Purpose::Sampled) } else { (LAYOUT_READ, Purpose::SampledReadOnly) };
-                                super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose: if srgb_res[*res] { purpose.srgb_of() } else { purpose }, base: surface.base }
+                                super::bindless::TableEntry { index: *k, words: *words, view: surface.view, layout, purpose: if unorm_res[*res] { purpose.unorm_of() } else if srgb_res[*res] { purpose.srgb_of() } else { purpose }, base: surface.base }
                             })
                             .collect();
                         let (indices, slot_failed) = match classed {
@@ -8043,6 +8069,20 @@ fn take_image(
 pub(super) fn dispatch_degamma(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> (bool, bool) {
     let Some(fetches) = fetches else { return (false, false) };
     super::images::degamma_of_fetches(fetches, |j| {
+        let r = plan.resources.get(j).filter(|r| r.kind == ResKind::Sampler)?;
+        let mut w = [0u32; 4];
+        for (k, p) in r.dwords.iter().take(4).enumerate() {
+            w[k] = word(p)?;
+        }
+        Some(w)
+    })
+}
+
+/// The `skip_degamma` flags of `ImageUses` (`skip`, `no_skip`) of an image resource of the program, from its fetches and the S# words the dispatch reads
+/// (`images::skip_of_fetches`), as `dispatch_degamma` is for `force_degamma`.
+pub(super) fn dispatch_skip(fetches: Option<&Vec<super::images::Fetch>>, plan: &Plan, word: impl Fn(&rdna::analysis::Prov) -> Option<u32>) -> (bool, bool) {
+    let Some(fetches) = fetches else { return (false, false) };
+    super::images::skip_of_fetches(fetches, |j| {
         let r = plan.resources.get(j).filter(|r| r.kind == ResKind::Sampler)?;
         let mut w = [0u32; 4];
         for (k, p) in r.dwords.iter().take(4).enumerate() {

@@ -68,6 +68,33 @@ fn pair_candidate(format: vk::Format, volume: bool, lists: bool) -> Option<vk::F
     srgb_pair_of(format, lists, !volume)
 }
 
+/// The view a sampler asks of an image: the sRGB twin (a force-degamma S#) or the UNORM couple of an sRGB format (a skip-degamma S#: the stored bytes
+/// without the sRGB curve, RDNA2 ISA Table 46 "disabled degamma (sRGBLinear) conversion").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) enum Want {
+    Srgb,
+    Unorm,
+}
+
+/// The format a mutable-format image of `format` is declared viewable as: the sRGB twin of a UNORM format (`Want::Srgb`) or the UNORM couple of an sRGB
+/// format (`Want::Unorm`). One function for the creation of the image (`create.rs`) and the decision of the view.
+pub(in crate::gpu::native_frame) fn couple_of(format: vk::Format, want: Want) -> Option<vk::Format> {
+    match want {
+        Want::Srgb => srgb_twin(format),
+        Want::Unorm => unorm_couple_of(format),
+    }
+}
+
+/// The UNORM format of the same texel layout as an sRGB format (the reverse of `srgb_twin`); None for a format that is not sRGB or has no couple.
+pub(in crate::gpu::native_frame) fn unorm_couple_of(format: vk::Format) -> Option<vk::Format> {
+    if is_srgb_format(format) { linear_format_of(format) } else { None }
+}
+
+/// `pair_candidate` for an image read through UNORM views of its sRGB format (`NativeImages::unorm_family`).
+fn unorm_pair_candidate(format: vk::Format, volume: bool, lists: bool) -> Option<vk::Format> {
+    unorm_couple_of(format).filter(|_| lists && !volume)
+}
+
 fn pair_fits((width, height, layers, levels): PairShape, (extent, max_layers, mips): PairLimits) -> bool {
     width <= extent && height <= extent && layers <= max_layers && levels <= mips
 }
@@ -160,13 +187,29 @@ pub(in crate::gpu::native_frame) fn held_view_format(
     plan_remake: impl FnOnce(vk::Format) -> Result<vk::ImageUsageFlags, PairRefusal>,
     watch: impl Watch,
 ) -> Result<HeldView, &'static str> {
-    held_view_decision(requested, held, |view, _| plan_remake(view), watch, &mut Evaluation::off())
+    held_view_decision(Want::Srgb, requested, held, |view, _| plan_remake(view), watch, &mut Evaluation::off())
+}
+
+/// `held_view_format` for the view `want` (`Want::Srgb` is `held_view_format`).
+pub(in crate::gpu::native_frame) fn held_view_format_for(
+    want: Want,
+    requested: vk::Format,
+    held: Option<(vk::Format, Option<vk::Format>)>,
+    plan_remake: impl FnOnce(vk::Format) -> Result<vk::ImageUsageFlags, PairRefusal>,
+    watch: impl Watch,
+) -> Result<HeldView, &'static str> {
+    held_view_decision(want, requested, held, |view, _| plan_remake(view), watch, &mut Evaluation::off())
 }
 
 type HeldViewResult = Result<HeldView, &'static str>;
 
+/// The decision of the held view of `want` (`Want::Srgb`: the sRGB twin of a force-degamma use). With `Want::Unorm` the view is the UNORM couple of an sRGB format (`unorm_couple_of`), and a format that
+/// is not sRGB is its own view (the S# bit has nothing to disable); every later step (own format, declared in the image's format list, a remake that
+/// declares the couple) is the one of the sRGB twin, the formats swapped. Vulkan VUID-VkImageViewCreateInfo-pNext-01585: the view format must be in the
+/// image's format list; VkImageCreateInfo-pNext-06722: each listed format compatible with the image's.
 #[inline(always)]
 pub(in crate::gpu::native_frame) fn held_view_decision<P: EvaluationPolicy>(
+    want: Want,
     requested: vk::Format,
     held: Option<(vk::Format, Option<vk::Format>)>,
     plan_remake: impl FnOnce(vk::Format, &mut Evaluation<'_, P>) -> Result<vk::ImageUsageFlags, PairRefusal>,
@@ -192,12 +235,15 @@ pub(in crate::gpu::native_frame) fn held_view_decision<P: EvaluationPolicy>(
         return decide(B::NoHeldImage, Err("srgb_pair_image_incarnation_unavailable"));
     };
     // RDNA2 ISA Table 46: "force format to srgb if data_format allows".
-    let view = if is_srgb_format(requested) {
-        requested
-    } else if let Some(twin) = srgb_twin(requested) {
-        twin
-    } else {
-        let result = decide(B::NoSrgbFormat, Err(name::TEXTURE_DEGAMMA_NO_PAIR));
+    let view = match want {
+        Want::Unorm if !is_srgb_format(requested) => Some(requested),
+        Want::Unorm => unorm_couple_of(requested),
+        Want::Srgb if is_srgb_format(requested) => Some(requested),
+        Want::Srgb => srgb_twin(requested),
+    };
+    let Some(view) = view else {
+        let why = if want == Want::Unorm { name::TEXTURE_SKIP_DEGAMMA_NO_PAIR } else { name::TEXTURE_DEGAMMA_NO_PAIR };
+        let result = decide(B::NoSrgbFormat, Err(why));
         return rdna::decide!(P, evaluation, "descriptor.srgb_pair.no_twin", result);
     };
 
@@ -379,7 +425,7 @@ pub(in crate::gpu::native_frame) fn observe_unheld_view_domain(
     remake("held_eligible_plain_linear_image_fits_limits_and_has_no_bound_writer", plain, fitting);
 }
 
-fn linear_format_of(srgb: vk::Format) -> Option<vk::Format> {
+pub(super) fn linear_format_of(srgb: vk::Format) -> Option<vk::Format> {
     use vk::Format as F;
     // The linear formats of the native twin map. Resolve the actual mapping
     // through `srgb_twin`, which also supplies the live decision.
@@ -397,6 +443,9 @@ pub(in crate::gpu::native_frame::images) struct ViewFamily {
     /// twin of its format (`srgbpair.rs`), so a re-creation (a grown image, a new shape of the memory, an evicted image made again) keeps it.
     /// Every other image is made plain. Cleared for a base the guest gave back (`retire_gone`).
     pub(in crate::gpu::native_frame::images) srgb_family: BTreeSet<u64>,
+    /// The guest images (by base) a skip-degamma sampler has read as sRGB: every image the store makes of such a base whose format is sRGB is made viewable as
+    /// its UNORM couple (`unorm_pair_candidate`), so a re-creation keeps it. Cleared with `srgb_family`.
+    pub(in crate::gpu::native_frame::images) unorm_family: BTreeSet<u64>,
     /// Images made again viewable as their sRGB twin (`srgb_remake`), for the tests: each is once per image.
     pub(in crate::gpu::native_frame::images) srgb_remade: u64,
 }
@@ -411,9 +460,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Decide a mutable-format pair from the exact Vulkan offer. Properties
     /// are queried once per format, usage and cube-compatible flag.
     pub(in crate::gpu::native_frame::images) fn srgb_pair_for(&mut self, format: vk::Format, usage: vk::ImageUsageFlags,
-        cube_ok: bool, volume: bool, shape: PairShape,
+        cube_ok: bool, volume: bool, shape: PairShape, unorm: bool,
     ) -> Option<vk::Format> {
-        let twin = pair_candidate(format, volume, crate::gpu::vk::image_format_list())?;
+        let lists = crate::gpu::vk::image_format_list();
+        let twin = pair_candidate(format, volume, lists).or_else(|| unorm.then(|| unorm_pair_candidate(format, volume, lists)).flatten())?;
         self.cached_pair_offer(format, twin, usage, cube_ok).ok().flatten()
             .filter(|&limits| pair_fits(shape, limits)).map(|_| twin)
     }
@@ -428,6 +478,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[inline]
     pub(super) fn degamma_held_view(&mut self, io: &mut Io<'_>, base: u64, requested: vk::Format) -> Result<vk::Format, &'static str> {
+        self.couple_held_view(io, base, requested, Want::Srgb)
+    }
+
+    /// The view of the image at `base` a skip-degamma sampler reads: the UNORM couple of the sRGB format (`Want::Unorm`).
+    pub(super) fn unorm_held_view(&mut self, io: &mut Io<'_>, base: u64, requested: vk::Format) -> Result<vk::Format, &'static str> {
+        self.couple_held_view(io, base, requested, Want::Unorm)
+    }
+
+    fn couple_held_view(&mut self, io: &mut Io<'_>, base: u64, requested: vk::Format, want: Want) -> Result<vk::Format, &'static str> {
         use rdna::seal::{Input, Occurrence, On, Provenance, Run};
         let entry = self.active.surfaces.get(&base);
         let offers = &mut self.srgb_views.srgb_limits;
@@ -445,9 +504,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 device_offer: recording.device_offer,
                 specialization: "force-degamma image view",
             });
-            select_held_view::<D, On>(Some(entry), requested, writer, offers, &mut evaluation)
+            select_held_view::<D, On>(want, Some(entry), requested, writer, offers, &mut evaluation)
         } else {
-            select_held_view::<D, rdna::seal::Off>(entry, requested, writer, offers, &mut Evaluation::off())
+            select_held_view::<D, rdna::seal::Off>(want, entry, requested, writer, offers, &mut Evaluation::off())
         };
         match view? {
             HeldView::Existing(format) => Ok(format),
@@ -510,7 +569,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             .collect();
         let cmd = io.rec.cmd();
         unsafe { c.device.cmd_copy_image(cmd, old_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions) };
-        self.srgb_views.srgb_family.insert(base);
+        // (The remake declares the couple of the format: an sRGB image made again as UNORM-viewable belongs to the UNORM family, a UNORM one to the sRGB family.)
+        if is_srgb_format(format) { self.srgb_views.unorm_family.insert(base); } else { self.srgb_views.srgb_family.insert(base); }
         // The new image takes the base's place; the old one is retired (a use of it from now on is refused by name when live).
         self.contents.ledger.diagnostics.record(|out| out.copy_initial_contents(old_image, image, &new.deferred));
         if let Some(gone) = self.surf_insert(base, new) {
@@ -524,11 +584,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 #[inline(always)]
 fn select_held_view<D: ImageDiagnostics, P: EvaluationPolicy>(
-    entry: Option<&Entry>, requested: vk::Format, writer: impl FnOnce() -> (u64, u64), offers: &mut PairOffers,
+    want: Want, entry: Option<&Entry>, requested: vk::Format, writer: impl FnOnce() -> (u64, u64), offers: &mut PairOffers,
     evaluation: &mut Evaluation<'_, P>,
 ) -> HeldViewResult {
     let held = entry.map(|entry| (entry.format, entry.srgb_pair));
-    let view = held_view_decision(requested, held, |twin, evaluation| {
+    let view = held_view_decision(want, requested, held, |twin, evaluation| {
         let entry = entry.expect("a remake requires a held image");
         let held = HeldSrgbImage::of(entry, entry.bound_writer == Some(writer()));
         plan_held_remake_evaluated(held, || Some(crate::gpu::vk::image_format_list()), |format, cube| {

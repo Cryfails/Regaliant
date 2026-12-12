@@ -46,6 +46,7 @@ pub mod copyproof;
 pub mod fillproof;
 pub(crate) mod fixcompc;
 mod guest;
+mod bordertable;
 mod ranges;
 pub mod ptrext;
 pub mod hostlife;

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 pub(super) struct SamplerCache {
     /// The field the last refused sampler named (`rres_sampler`'s refusal has a name and a field).
     pub(super) last_sampler_field: &'static str,
-    pub(super) samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool, Option<u8>, bool, crate::gpu::native_pass::rres_sampler::Minmax, bool, crate::gpu::native_pass::rres_sampler::Unnorm), vk::Sampler>,
+    pub(super) samplers: HashMap<([u32; 4], bool, Option<(u16, bool)>, bool, Option<u8>, bool, crate::gpu::native_pass::rres_sampler::Minmax, bool, crate::gpu::native_pass::rres_sampler::Unnorm, crate::gpu::native_pass::rres_sampler::BorderTable, bool), vk::Sampler>,
     /// One VkSampler for each distinct Vulkan state (`rres_sampler::SamplerSpec`, which `create_info` is a function of), shared by every S# word
     /// set that decodes to it: `samplers` maps words to these, `sampler_states` owns them.
     pub(super) sampler_states: HashMap<(rres_sampler::SamplerSpec, Option<(u16, bool)>), vk::Sampler>,
@@ -27,4 +27,11 @@ pub(super) struct SamplerCache {
 /// `maxSamplerAllocationCount`: the state would be object number `made + 1`, which the limit does not allow once `made >= limit`.
 pub(super) fn sampler_allocation_refusal(made: usize, limit: u32) -> Option<&'static str> {
     (made as u64 >= u64::from(limit)).then_some(name::SAMPLER_ALLOCATION_LIMIT)
+}
+
+/// The refusal for a new sampler state with a custom border colour when `alive` such samplers exist and the device reports `limit` as
+/// `maxCustomBorderColorSamplers` (Vulkan, VkPhysicalDeviceCustomBorderColorPropertiesEXT: "the maximum number of samplers with custom border
+/// colors which can simultaneously exist on a device"). The state would be number `alive + 1`.
+pub(super) fn custom_border_refusal(alive: usize, limit: u32) -> Option<&'static str> {
+    (alive as u64 >= u64::from(limit)).then_some(name::SAMPLER_ALLOCATION_LIMIT)
 }

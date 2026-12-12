@@ -491,14 +491,17 @@ pub fn view_format_is_int(t: &[u32; 8]) -> bool {
 ///   image view whose format is not an integer one, and one whose `borderColor` is a float type used with a view that is not a float one,
 ///   return poison; "Border Replacement" gives the INT and FLOAT forms of each colour (`VK_BORDER_COLOR_INT_OPAQUE_BLACK`: [0, 0, 0, 1]).
 ///   A view of an integer format therefore takes the INT form of the border it states (transparent black, opaque black, opaque white).
-/// A custom border (type 3) is never mapped here: `border_check` names it.
+/// A custom border (type 3) takes the same mapping and class as the opaque black one where it clamps to the border: the colour is the table's (`rres_sampler::BorderTable`),
+/// and `border_check` names the use whose table the caller did not prove.
 pub fn border_map(s: &[u32; 4], t: &[u32; 8]) -> Option<(u16, bool)> {
     const IDENTITY_DST_SEL: u16 = 0xfac;
     let ty = s[3] >> 30;
+    // A custom border (type 3) is the colour of the border colour table where the S# clamps to its border (`uses_border`); otherwise the colour is never read.
+    let custom = ty == 3 && uses_border(s);
     // The view's own components (a format whose Vulkan components run in another order than the T#'s channels: `vkformat`).
-    let dst = if ty == 1 { vkformat::view_dst_sel(&Tsharp::decode(t)) } else { (t[3] & 0xfff) as u16 };
-    let int = ty != 3 && uses_border(s) && view_format_is_int(t);
-    let swizzle = ty == 1 && dst != IDENTITY_DST_SEL && !crate::gpu::vk::border_color_swizzle_from_image();
+    let dst = if ty == 1 || custom { vkformat::view_dst_sel(&Tsharp::decode(t)) } else { (t[3] & 0xfff) as u16 };
+    let int = (ty != 3 || custom) && uses_border(s) && view_format_is_int(t);
+    let swizzle = (ty == 1 || custom) && dst != IDENTITY_DST_SEL && !crate::gpu::vk::border_color_swizzle_from_image();
     match (swizzle, int) {
         (false, false) => None,
         (true, _) => Some((dst | if int { BORDER_INT } else { 0 }, view_format_is_srgb(t))),
@@ -520,15 +523,21 @@ pub fn uses_border(s: &[u32; 4]) -> bool {
     (0..3).any(|axis| (s[0] >> (3 * axis)) & 4 != 0)
 }
 
-/// [`border_map`], or the named refusal `sampler_border_custom_mapped` for an S# whose border colour is the custom one (BORDER_COLOR_TYPE 3: the
-/// colour comes from the border colour table the reader does not capture, TA_BC_BASE_ADDR) used with a view whose DST_SEL is not the identity
-/// or whose format is an integer one: the view would remap or reclass a colour nothing here knows. (Every S# of type 3 is refused when its
-/// sampler object is made, `rres_sampler_border_table`; this names it at the use, in graphics, compute and image tables alike.)
+/// [`border_map`], or the named refusal `sampler_border_custom_mapped` for an S# whose border colour is the custom one (BORDER_COLOR_TYPE 3, read from the
+/// border colour table: TA_BC_BASE_ADDR) used with a view whose DST_SEL is not the identity or whose format is an integer one, when the caller has no proof
+/// of the table's colour (`border_check_proven` is the same without the refusal): the view would remap or reclass a colour nothing here knows. (An S# of type 3 whose
+/// colour is not proven is refused when its sampler object is made, `rres_sampler_border_table`; this names it at the use, in graphics, compute and image tables alike.)
 pub fn border_check(s: &[u32; 4], t: &[u32; 8]) -> Result<Option<(u16, bool)>, &'static str> {
     if s[3] >> 30 == 3 && ((t[3] & 0xfff) as u16 != 0xfac || view_format_is_int(t)) {
         return Err(name::SAMPLER_BORDER_CUSTOM_MAPPED);
     }
     Ok(border_map(s, t))
+}
+
+/// [`border_check`] for an S# whose border colour table entry the caller proved (`BorderTable::Colour`) or that needs none (no clamp-to-border axis): the
+/// mapping and class of the view are `border_map`'s.
+pub fn border_check_proven(s: &[u32; 4], t: &[u32; 8]) -> Option<(u16, bool)> {
+    border_map(s, t)
 }
 
 /// The view's component mapping from the T#'s DST_SEL (x, y, z, w in 3 bits each).
@@ -861,6 +870,11 @@ pub(in crate::gpu::native_frame) fn observe_texture_fields_in(
 
 pub(super) fn degamma_uses_allowed(uses: ImageUses, storage: bool) -> bool {
     !uses.no_degamma && !storage
+}
+
+/// Whether every use of an image a skip-degamma S# samples can share the one UNORM view of it (`ImageUses::unorm_view`): no other use, no store.
+pub(super) fn skip_uses_allowed(uses: ImageUses, storage: bool) -> bool {
+    !uses.no_skip && !storage
 }
 
 fn texture_forms_allowed(uses: ImageUses) -> bool { descriptor_branch!(ImageForms, !(uses.array_form && uses.plain_form)) }
@@ -1478,7 +1492,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // made under the proof of non-volume views, or under one perf_mod, is not handed to a use without it (the count by name and the
         // secondary bias differ), and the S# bit `force_degamma` makes a sampler only under the proof of the sRGB views (else it is refused).
         // The Vulkan sampler of a force-degamma S# is the one of the same words with the bit clear (`sampler_states`): the view is what differs.
-        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm);
+        let key = (*s, compare, border, uses.non_volume, uses.perf_mod, uses.degamma_view, uses.minmax, uses.no_srgb_views, uses.unnorm, uses.border_table, uses.unorm_view);
         if let Some(&v) = self.sampler_cache.samplers.get(&key) {
             return Ok(v);
         }
@@ -1511,6 +1525,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(why) = super::samplercap::sampler_allocation_refusal(self.sampler_cache.sampler_states.len(), c.limits.max_sampler_allocation_count) {
             return Err(why);
         }
+        // Vulkan, VkPhysicalDeviceCustomBorderColorPropertiesEXT::maxCustomBorderColorSamplers: how many samplers with a custom border colour may exist at once.
+        if spec.border == rres_sampler::Border::Table {
+            let alive = self.sampler_cache.sampler_states.keys().filter(|(s, _)| s.border == rres_sampler::Border::Table).count();
+            if let Some(why) = super::samplercap::custom_border_refusal(alive, crate::gpu::vk::custom_border_offer().max_samplers) {
+                self.sampler_cache.last_sampler_field = "border_table_device_limit";
+                return Err(why);
+            }
+        }
         let mut ci = rres_sampler::create_info(&spec);
         let (dst, srgb, int) = match border {
             Some((d, srgb)) => (d & 0xfff, srgb, d & BORDER_INT != 0),
@@ -1523,13 +1545,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 rres_sampler::Border::TransparentBlack => vk::BorderColor::INT_TRANSPARENT_BLACK,
                 rres_sampler::Border::OpaqueBlack => vk::BorderColor::INT_OPAQUE_BLACK,
                 rres_sampler::Border::OpaqueWhite => vk::BorderColor::INT_OPAQUE_WHITE,
+                rres_sampler::Border::Table => vk::BorderColor::INT_CUSTOM_EXT,
             });
         }
         // The border colour's remapping from the T# DST_SEL (`StageIo::uses_of`): the view's own components (Vulkan,
         // VkSamplerBorderColorComponentMappingCreateInfoEXT: "a remapping from components of the border color to components of the vector
         // returned by shader image instructions"; `srgb`: the sampler is combined with an image view of an sRGB encoded format).
         let mut mapping;
-        let ci = if spec.border == rres_sampler::Border::OpaqueBlack && dst != 0xfac {
+        let ci = if matches!(spec.border, rres_sampler::Border::OpaqueBlack | rres_sampler::Border::Table) && dst != 0xfac {
             if !crate::gpu::vk::border_color_swizzle() {
                 return Err(name::BORDER_SWIZZLE_UNSUPPORTED);
             }
@@ -1538,6 +1561,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             ci.push_next(&mut mapping)
         } else {
             ci
+        };
+        // The custom border colour of a type 3 S# (`rres_sampler::custom_border_info`, `VK_EXT_custom_border_color`): the colour read from the table.
+        let mut custom = rres_sampler::custom_border_info(&spec);
+        let ci = match custom.as_mut() {
+            Some(c) => ci.push_next(c),
+            None => ci,
         };
         // A min or max reduction of the S# FILTER_MODE (`rres_sampler::reduction_info`, core Vulkan 1.2): chained after the border mapping.
         // The decode made the spec only under the caller's proof of `samplerFilterMinmax` and of the views' format feature.
@@ -1728,6 +1757,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.srgb_views.srgb_family.insert(t.base);
             }
         }
+        // A skip-degamma S# reads an sRGB T# through the UNORM couple of its format (RDNA2 ISA Table 46: "disabled degamma (sRGBLinear) conversion": the
+        // stored bytes without the sRGB curve): one view for every use of the image, a format with a couple. A T# whose format is not sRGB has nothing to disable
+        // (the sampler's `no_srgb_views` proof), so its view is the plain one.
+        if uses.skip && is_srgb_format(s.format) {
+            if !skip_uses_allowed(uses, write) {
+                return Err(name::TEXTURE_SKIP_DEGAMMA_MIXED);
+            }
+            if srgbpair::unorm_couple_of(s.format).is_none() {
+                return Err(name::TEXTURE_SKIP_DEGAMMA_NO_PAIR);
+            }
+            // From now on every image made of this guest image is viewable as the UNORM couple (`unorm_family`), as for the sRGB twin above.
+            self.srgb_views.unorm_family.insert(t.base);
+        }
         // The view's minimum LOD (the T# MIN_LOD field): a clamp on the sampled view, or a named refusal.
         let min_lod = view_min_lod(t, s.view_levels, write, crate::gpu::vk::image_view_min_lod())?;
         // The stencil plane of a depth image: the T# at its base reads the image's stencil aspect.
@@ -1917,6 +1959,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // The sRGB view of a force-degamma sampler: the twin of the T#'s format, which the image must have been declared with.
         let view_format = if uses.degamma {
             self.degamma_held_view(io, t.base, s.format)?
+        } else if uses.skip && is_srgb_format(s.format) {
+            // The UNORM couple of a skip-degamma use (the same image, declared with it).
+            self.unorm_held_view(io, t.base, s.format)?
         } else {
             s.format
         };

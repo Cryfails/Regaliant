@@ -128,7 +128,7 @@ pub fn reach_of_fetches(fetches: &[Fetch], sampler: impl Fn(usize) -> Option<[u3
             Fetch::Whole => LevelReach::WHOLE,
             // (The reach of a force-degamma S# is the reach of its words: the sRGB view it asks for reads the same levels. A draw or a dispatch
             // whose images are not all viewed that way refuses the sampler by name where it makes it, `StageIo::uses_of`.)
-            Fetch::Sample(s) | Fetch::SampleLz(s) => match sampler(s).and_then(|w| rs::decode_for(w, false, caps, rs::SampleUses { degamma_view: true, ..Default::default() }).ok()) {
+            Fetch::Sample(s) | Fetch::SampleLz(s) => match sampler(s).and_then(|w| rs::decode_for(w, false, caps, rs::SampleUses { degamma_view: true, unorm_view: true, ..Default::default() }).ok()) {
                 Some(spec) => {
                     let (lo, hi) = rs::lod_interval(&spec);
                     let linear = spec.mip == rs::Mip::Linear;
@@ -158,11 +158,26 @@ pub fn degamma_of_fetches(fetches: &[Fetch], sampler: impl Fn(usize) -> Option<[
     let (mut degamma, mut other) = (false, false);
     for f in fetches {
         match *f {
-            Fetch::Sample(s) | Fetch::SampleLz(s) if sampler(s).is_some_and(crate::gpu::native_pass::rres_sampler::force_degamma) => degamma = true,
+            // (A sampler with skip_degamma beside force_degamma reads the stored bytes: it is a skip use, `skip_of_fetches`.)
+            Fetch::Sample(s) | Fetch::SampleLz(s) if sampler(s).is_some_and(|w| crate::gpu::native_pass::rres_sampler::force_degamma(w) && !crate::gpu::native_pass::rres_sampler::skip_degamma(w)) => degamma = true,
             _ => other = true,
         }
     }
     (degamma, degamma && other)
+}
+
+/// The two flags of `ImageUses` about `skip_degamma` (S# word 0 bit 31, RDNA2 ISA Table 46: "disabled degamma (sRGBLinear) conversion") for one image
+/// resource: `(skip, no_skip)`, as `degamma_of_fetches` is for `force_degamma`: a sampling fetch through a sampler whose S# has the bit is a skip use; any
+/// other fetch (a sampler without the bit, an unknown sampler, a gather, a load, a store, an atomic) is not. `no_skip` is set only with a skip use. Pure.
+pub fn skip_of_fetches(fetches: &[Fetch], sampler: impl Fn(usize) -> Option<[u32; 4]>) -> (bool, bool) {
+    let (mut skip, mut other) = (false, false);
+    for f in fetches {
+        match *f {
+            Fetch::Sample(s) | Fetch::SampleLz(s) if sampler(s).is_some_and(crate::gpu::native_pass::rres_sampler::skip_degamma) => skip = true,
+            _ => other = true,
+        }
+    }
+    (skip, skip && other)
 }
 
 /// Replay test tool (`--dump-image`): the S# fields that decide the levels a fetch reaches, read straight from the words (RDNA2 / Mesa

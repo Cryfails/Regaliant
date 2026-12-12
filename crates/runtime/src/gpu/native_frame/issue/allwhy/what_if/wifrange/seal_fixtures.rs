@@ -645,7 +645,7 @@ fn srgb(batch: &mut WitnessBatch) {
             }, seq,
         ));
         seq += 1;
-        let verdict = srgbpair::held_view_decision(requested, Some(held_formats), |view, evaluation| {
+        let verdict = srgbpair::held_view_decision(srgbpair::Want::Srgb, requested, Some(held_formats), |view, evaluation| {
             assert_eq!(view, twin);
             srgbpair::plan_held_remake_evaluated(image, || Some(list), |_, _| (offer, usage), evaluation)
         }, (), &mut evaluation);

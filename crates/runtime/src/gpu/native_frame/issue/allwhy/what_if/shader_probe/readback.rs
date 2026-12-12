@@ -1026,6 +1026,8 @@ impl SamplerBinding {
                 sampler::Border::TransparentBlack => vk::BorderColor::INT_TRANSPARENT_BLACK,
                 sampler::Border::OpaqueBlack => vk::BorderColor::INT_OPAQUE_BLACK,
                 sampler::Border::OpaqueWhite => vk::BorderColor::INT_OPAQUE_WHITE,
+                // (The probe decodes with no border table proof, so a custom border never reaches it; the class is the integer one if it did.)
+                sampler::Border::Table => vk::BorderColor::INT_CUSTOM_EXT,
             };
         }
         let mut mapping;
@@ -1060,6 +1062,7 @@ mod tests {
                 mip: sampler::Mip::Point, aniso: 0, lod_bias: 0, min_lod: 0, max_lod: 256,
                 border: sampler::Border::TransparentBlack, compare: false, compare_func: 0,
                 non_seamless_cube: false, reduction: sampler::Reduction::Average, unnormalized: false,
+                table: Default::default(),
             },
             border: None,
         };

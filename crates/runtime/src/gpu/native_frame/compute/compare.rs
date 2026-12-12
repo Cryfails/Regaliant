@@ -203,13 +203,24 @@ pub(super) fn sampler_row_proof(plan: &Plan, bound: &[Bound], srgb: &[bool], res
             })
         });
     }
-    if rres_sampler::force_degamma(words) {
+    if rres_sampler::force_degamma(words) && !rres_sampler::skip_degamma(words) {
         if imgs().next().is_none() || !imgs().all(|i| srgb.get(i).copied().unwrap_or(false)) {
             return Err(crate::gpu::native_frame::images::name::TEXTURE_DEGAMMA_MIXED);
         }
         base.degamma_view = true;
     }
     Ok(base)
+}
+
+/// `proof` with `unorm_view` when the S# has `skip_degamma` (RDNA2 ISA Table 46: "disabled degamma (sRGBLinear) conversion") and every image resource it samples is
+/// viewed as the UNORM couple of its format (`unorm`: `ImageUses::unorm_view` of each image resource); else the proof is unchanged (the bit then refuses
+/// `skip_degamma` unless the images are not sRGB, `no_srgb_views`). Cost: a pass over the program's sample instructions for a skip-degamma S# only.
+pub(super) fn with_unorm_proof(plan: &Plan, unorm: &[bool], res: usize, words: [u32; 4], mut proof: SampleUses, empty_table: impl Fn(usize) -> bool) -> SampleUses {
+    if rres_sampler::skip_degamma(words) {
+        let imgs = || plan.inst_res.values().filter(|(img, smp)| *smp == Some(res) && !empty_table(*img)).map(|(img, _)| *img);
+        proof.unorm_view = imgs().next().is_some() && imgs().all(|i| unorm.get(i).copied().unwrap_or(false));
+    }
+    proof
 }
 
 /// Observe the native decision after its image operands are available.

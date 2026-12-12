@@ -401,7 +401,9 @@ fn depth_after() {
 #[ignore = "needs the device"]
 fn the_handoff_cost_on_device_local_guest_memory_before_and_after() {
     init().unwrap();
-    for _ in 0..2 {
+    for round in 0..2 {
+        // The video memory the whole machine holds (other lanes' work counts against this device's budget): a figure far above the first round's is contention, not the kernels.
+        eprintln!("devalias4m: round {round}: {}", ctx().heap_report());
         repacked_before();
         multisampled_before();
         multisampled_after();

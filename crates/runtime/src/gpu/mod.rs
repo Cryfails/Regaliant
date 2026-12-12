@@ -3559,6 +3559,7 @@ pub(crate) fn imports_may_cover(base: u64, len: u64) -> bool {
 }
 pub mod offer;
 pub mod offer_modes;
+pub mod offer_mesh;
 pub mod pcache;
 pub mod storero;
 pub mod reconv;

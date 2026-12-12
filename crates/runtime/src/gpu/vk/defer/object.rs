@@ -34,6 +34,9 @@ pub(in crate::gpu) enum ShaderState {
     BlendEnable(u32, vk::Bool32),
     BlendEquation(u32, vk::ColorBlendEquationEXT),
     ColorWriteMask(u32, vk::ColorComponentFlags),
+    /// `vkCmdDrawMeshTasksEXT(x, y, z)` (VK_EXT_mesh_shader, the geometry set's mesh form): a draw, not a state, but a command the ordinary device shims do
+    /// not hold, recorded through the same list.
+    DrawMesh([u32; 3]),
 }
 
 impl ShaderState {
@@ -97,6 +100,11 @@ impl ShaderState {
                 Self::BlendEnable(slot, enable) => (f.cmd_set_color_blend_enable_ext)(cb, slot, 1, &enable),
                 Self::BlendEquation(slot, equation) => (f.cmd_set_color_blend_equation_ext)(cb, slot, 1, &equation),
                 Self::ColorWriteMask(slot, mask) => (f.cmd_set_color_write_mask_ext)(cb, slot, 1, &mask),
+                Self::DrawMesh(groups) => {
+                    if let Some(draw) = crate::gpu::native_pass::direct::device::draw_mesh_tasks() {
+                        draw(cb, groups[0], groups[1], groups[2]);
+                    }
+                }
             }
         }
     }

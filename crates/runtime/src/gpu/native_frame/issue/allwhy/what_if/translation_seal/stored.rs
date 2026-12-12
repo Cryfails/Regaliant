@@ -60,6 +60,7 @@ fn stage_number(stage: translate::Stage) -> u64 {
         translate::Stage::Vertex => 0,
         translate::Stage::Fragment => 1,
         translate::Stage::Compute => 2,
+        stage @ translate::Stage::MeshGs(_) => 3 + u64::from(stage.index()),
     }
 }
 

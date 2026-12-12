@@ -72,6 +72,7 @@ pub(crate) fn translate_emission(
         Stage::Vertex => ash::vk::ShaderStageFlags::VERTEX,
         Stage::Fragment => ash::vk::ShaderStageFlags::FRAGMENT,
         Stage::Compute => ash::vk::ShaderStageFlags::COMPUTE,
+        Stage::MeshGs(_) => ash::vk::ShaderStageFlags::MESH_EXT,
     };
     let modes = crate::gpu::offer_modes::current();
     what_if::emission(code, plan, spec, modes.frame(flags), modes.stage_lanes(flags), modes.pops_memory_model, visit)
@@ -242,6 +243,7 @@ fn cached_emission(
                 Stage::Vertex => ash::vk::ShaderStageFlags::VERTEX,
                 Stage::Fragment => ash::vk::ShaderStageFlags::FRAGMENT,
                 Stage::Compute => ash::vk::ShaderStageFlags::COMPUTE,
+                Stage::MeshGs(_) => ash::vk::ShaderStageFlags::MESH_EXT,
             };
             what_if::emission_inputs_with_builder(insts, inputs, modes.frame(stage), modes.stage_lanes(stage), |row| rows.push(row));
         }
@@ -350,6 +352,8 @@ pub(crate) fn pops_instructions(
         Stage::Vertex => 0,
         Stage::Fragment => 1,
         Stage::Compute => 2,
+        // (The POPS instruction rows are the fragment stage's: a geometry program has none.)
+        Stage::MeshGs(_) => 0,
     };
     let rows = Arc::clone(program.pops_instructions[family].get_or_insert_with(|| {
         let mut rows = Vec::new();
@@ -664,6 +668,7 @@ pub(crate) fn replay_translation(
         Stage::Vertex => vk::ShaderStageFlags::VERTEX,
         Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+        Stage::MeshGs(_) => vk::ShaderStageFlags::MESH_EXT,
     };
     let modes = offer_modes::current();
     what_if::translate_for_replay(code, plan, spec, modes.frame(stage), modes.stage_lanes(stage), modes.pops_memory_model)

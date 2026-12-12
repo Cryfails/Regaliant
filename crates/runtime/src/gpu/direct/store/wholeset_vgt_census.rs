@@ -90,3 +90,58 @@ fn covvgt2g_census_of_pre_raster_stages() {
         println!("COVVGT2G OC_LDS_EN object_stage={stage_byte} on={on} distinct_objects={n}");
     }
 }
+
+/// Round covvgt3g, the geometry stage: every geometry program the game's files hold (object stage 6 under a vertex bundle: two, `gs_main` and
+/// `gsmainscenetocuberender`) is read as a stage of the set (`ObjectView::parse`: its output class from its own VGT_GS_OUT_PRIM_TYPE pair), has the
+/// mesh form's spec (`file_mesh_spec`), is built as a canonical record with a layout, translates to a SPIR-V module with the mesh execution model and
+/// the MeshShadingEXT capability, and the module loads back. Runs by hand (`DS_R4_GAME` names the game folder); one run.
+#[test]
+#[ignore = "reads the game's files, named by DS_R4_GAME"]
+fn covvgt3g_translates_and_creates_the_games_gs_programs() {
+    use rspirv::spirv::{Capability, ExecutionModel};
+    let game = PathBuf::from(std::env::var("DS_R4_GAME").expect("DS_R4_GAME"));
+    let mut seen = BTreeSet::<Vec<u8>>::new();
+    let mut raws = Vec::new();
+    walk(&game, &mut |_, bytes| {
+        let Ok(stages) = read_bundle(bytes) else { return };
+        for raw in stages {
+            if raw.kind == BUNDLE_VERTEX && raw.object.get(0x5a) == Some(&6) && seen.insert(raw.object.clone()) {
+                raws.push(raw);
+            }
+        }
+    });
+    println!("COVVGT3G geometry objects={}", raws.len());
+    assert!(!raws.is_empty(), "the game holds geometry programs");
+    // A made-up device report that offers the position outputs the geometry programs write (nothing keyed to a card).
+    let device = crate::gpu::native_frame::stagedecode::DeviceFacts {
+        vs_out: rdna::translate::posexport::Offer {
+            clip_distance: true, cull_distance: true, output_layer: true, output_viewport_index: true, viewport_index_layer_ext: true, multi_viewport: true,
+            max_clip: 8, max_cull: 8, max_combined: 8, max_viewports: 16, max_framebuffer_layers: 2048,
+        },
+        ..Default::default()
+    };
+    let mut built = 0u32;
+    for raw in &raws {
+        let stage = Arc::new(Stage::from_raw(raw).unwrap_or_else(|why| panic!("a geometry object is a stage of the set: {why}")));
+        let out = stage.view.mesh.expect("a geometry object has its output class");
+        let entry = Entry::of(stage.clone());
+        println!("COVVGT3G program code_hash={:016x} words={} out={out:?} user_sgprs={} refusal={:?}", stage.code_hash, stage.code.len(), stage.view.user_sgprs, entry.refusal());
+        assert_eq!(entry.forms, vec![None], "one form");
+        assert!(entry.refusal().is_none(), "the geometry program has its resource variants: {:?}", entry.refusal());
+        let resources = entry.resources.as_ref().unwrap();
+        let (program, named) = build_program(&device, crate::gpu::native_frame::stagedecode::push_fits, &entry, None, &resources[0], None, None)
+            .unwrap_or_else(|why| panic!("the geometry program is built: {why}"));
+        println!("COVVGT3G built code_hash={:016x} named={named:?} push={} spirv_hash={:016x}", stage.code_hash, program.push, program.vs.spirv_hash);
+        assert!(named.is_none(), "the translation refuses it: {named:?}");
+        assert!(matches!(program.vs.key_spec().unwrap().stage, rdna::translate::Stage::MeshGs(o) if o == out));
+        assert_ne!(program.vs.spirv_hash, 0);
+        // The module: the mesh execution model, the MeshShadingEXT capability, and it parses.
+        let spec = program.vs.key_spec().unwrap();
+        let translated = crate::gpu::shaders::translate_native_code_unkept(&stage.code, stage.code_hash, spec).expect("the module");
+        let module = rspirv::dr::load_words(&translated.out.spirv).expect("the module loads");
+        assert!(module.capabilities.iter().any(|c| c.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::Capability(Capability::MeshShadingEXT)))), "MeshShadingEXT");
+        assert!(module.entry_points.iter().any(|e| e.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::ExecutionModel(ExecutionModel::MeshEXT)))), "MeshEXT entry point");
+        built += 1;
+    }
+    println!("COVVGT3G geometry programs translated and loaded={built}");
+}

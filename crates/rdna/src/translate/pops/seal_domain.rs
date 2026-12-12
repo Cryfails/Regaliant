@@ -22,7 +22,7 @@ pub fn stage_class(stage: Stage) -> &'static str {
     match stage {
         Stage::Vertex => "vertex",
         Stage::Fragment => "fragment",
-        Stage::Compute => "compute",
+        Stage::Compute | Stage::MeshGs(_) => "compute",
     }
 }
 
@@ -32,8 +32,8 @@ pub fn exit_class(stage: Stage, poll: bool) -> &'static str {
         (Stage::Vertex, true) => "vertex-poll",
         (Stage::Fragment, false) => "fragment-ordinary",
         (Stage::Fragment, true) => "fragment-poll",
-        (Stage::Compute, false) => "compute-ordinary",
-        (Stage::Compute, true) => "compute-poll",
+        (Stage::Compute | Stage::MeshGs(_), false) => "compute-ordinary",
+        (Stage::Compute | Stage::MeshGs(_), true) => "compute-poll",
     }
 }
 

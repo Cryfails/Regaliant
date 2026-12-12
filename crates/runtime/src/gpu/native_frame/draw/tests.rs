@@ -187,6 +187,12 @@ impl DrawDevice for FakeDev {
     fn bind_shaders(&mut self, _cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
         self.log.borrow_mut().push(format!("shaders {} {:?}", vertex.as_raw(), pixel.map(|p| p.as_raw())));
     }
+    fn bind_mesh_shaders(&mut self, _cb: vk::CommandBuffer, mesh: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
+        self.log.borrow_mut().push(format!("mesh_shaders {} {:?}", mesh.as_raw(), pixel.map(|p| p.as_raw())));
+    }
+    fn draw_mesh(&mut self, cb: vk::CommandBuffer, groups: u32, instances: u32) {
+        self.log.borrow_mut().push(format!("draw_mesh cb{} {groups} x{instances}", cb.as_raw()));
+    }
     fn push_descriptors(&mut self, _cb: vk::CommandBuffer, _layout: vk::PipelineLayout, writes: &[DescWrite]) {
         self.log.borrow_mut().push(format!("desc {writes:?}"));
     }
@@ -1102,6 +1108,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         table_layouts: Default::default(),
         mrtz_alpha: false,
         export_no_write: false,
+        mesh: None,
     }
 }
 
@@ -6906,12 +6913,37 @@ mod vertex_pulling {
 #[test]
 fn a_draw_binds_the_geometry_stage_empty_when_the_device_has_it() {
     let (vs, ps) = (vk::ShaderEXT::from_raw(1), vk::ShaderEXT::from_raw(2));
-    let (stages, shaders, len) = graphics_binds(vs, Some(ps), true);
+    let (stages, shaders, len) = graphics_binds(vs, Some(ps), true, false);
     assert_eq!(len, 3);
     assert_eq!(&stages[..len], &[vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::GEOMETRY]);
     assert_eq!(&shaders[..len], &[vs, ps, vk::ShaderEXT::null()]);
-    let (_, shaders, len) = graphics_binds(vs, None, false);
+    let (_, shaders, len) = graphics_binds(vs, None, false, false);
     assert_eq!((len, shaders[1]), (2, vk::ShaderEXT::null()));
+}
+
+/// A device that enables the mesh stage binds it too (null) for a draw that is not a mesh draw, and a mesh draw binds the mesh object with the vertex
+/// and geometry stages empty; a device without the mesh stage binds exactly what it did (`vertex_binds_unchanged_without_mesh`).
+#[test]
+fn the_mesh_stage_is_bound_empty_for_a_vertex_draw_and_by_object_for_a_mesh_draw() {
+    use vk::ShaderStageFlags as S;
+    let (vs, ps, ms) = (vk::ShaderEXT::from_raw(1), vk::ShaderEXT::from_raw(2), vk::ShaderEXT::from_raw(3));
+    let null = vk::ShaderEXT::null();
+    // A vertex draw.
+    for (geometry, want_stages, want_shaders) in [
+        (true, vec![S::VERTEX, S::FRAGMENT, S::GEOMETRY, S::MESH_EXT], vec![vs, ps, null, null]),
+        (false, vec![S::VERTEX, S::FRAGMENT, S::MESH_EXT], vec![vs, ps, null]),
+    ] {
+        let (stages, shaders, len) = graphics_binds(vs, Some(ps), geometry, true);
+        assert_eq!((&stages[..len], &shaders[..len]), (&want_stages[..], &want_shaders[..]), "geometry {geometry}");
+    }
+    // A mesh draw: the vertex stage (and the geometry stage) null, the mesh stage the object.
+    let (stages, shaders, len) = mesh_binds(ms, Some(ps), true);
+    assert_eq!((&stages[..len], &shaders[..len]), (&[S::VERTEX, S::FRAGMENT, S::GEOMETRY, S::MESH_EXT][..], &[null, ps, null, ms][..]));
+    let (stages, shaders, len) = mesh_binds(ms, None, false);
+    assert_eq!((&stages[..len], &shaders[..len]), (&[S::VERTEX, S::FRAGMENT, S::MESH_EXT][..], &[null, null, ms][..]));
+    // Without the mesh stage the lists are the vertex draw's of before.
+    let (stages, shaders, len) = graphics_binds(vs, Some(ps), false, false);
+    assert_eq!((&stages[..len], &shaders[..len]), (&[S::VERTEX, S::FRAGMENT][..], &[vs, ps][..]));
 }
 
 /// VUID-vkCmdBeginRendering-pRenderingInfo-09592 (and 09588, 09590): the rendering info's layouts are the recorder's own for the
@@ -7308,6 +7340,79 @@ fn a_draw_under_stage_registers_the_engine_has_no_form_for_refuses_by_name() {
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3, 2 | 0x20], 1, false), Verdict::Done);
     // A packet without its initiator word is no draw of the form.
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[3], 1, false), Verdict::Skip(refusal::DRAW_OPCODE_UNSUPPORTED));
+}
+
+/// The geometry set (round covvgt3g): a draw whose stage word is an NGG ES+GS program (ES_STAGE_REAL, GS_EN, primitive generation, no passthrough) takes the
+/// mesh form of its stage: the shader object is bound as the mesh stage, the draw words go after the stage's user words in its SGPR data, and the draw is one
+/// `vkCmdDrawMeshTasksEXT` of the groups of input primitives and the instances. The device's own limits stop it by name; the draw forms the mesh route has no
+/// form for are named. A draw of the vertex stage is the same as before (`the_mesh_stage_is_bound_empty_for_a_vertex_draw_and_by_object_for_a_mesh_draw`).
+#[test]
+fn a_geometry_set_draw_is_one_mesh_launch_of_its_groups_and_every_stop_is_named() {
+    use crate::gpu::offer_mesh::MeshOffer;
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let mut r = rig();
+    script_textured(&mut r, 0x1000, 0x10_0100);
+    // The first stage is the mesh form of a program with no user words, 2432 dwords of exchange memory and 8 parameter exports.
+    if let Some(Ok((vs, _))) = r.script.borrow_mut().as_mut() {
+        vs.mesh = Some(MeshStage { out: tr::MeshOut::Triangles, user_sgprs: 0, lds_dwords: 2432, params: 8 });
+        vs.sgpr_data.resize(vs.sgpr_data.len().max(32), 0);
+    }
+    let mut regs = regs_with(0x10d0980000);
+    // ES_STAGE_REAL (bits 4:3 = 2), GS_EN and PRIMGEN_EN, no passthrough (radv's geometry set); gs_main's subgroup sizing: VGT_GS_MAX_VERT_OUT 12,
+    // GE_NGG_SUBGRP_CNTL PRIM_AMP_FACTOR 10, VGT_GS_ONCHIP_CNTL ES_VERTS 24 and GS_PRIMS 21, GE_MAX_OUTPUT_PER_SUBGROUP 252; triangle list in, strips out.
+    set(&mut regs, 0x28B54, 0x10 | 0x20 | 0x2000);
+    set(&mut regs, 0x28A6C, 2);
+    set(&mut regs, 0x28B38, 12);
+    set(&mut regs, 0x28B4C, 10);
+    set(&mut regs, 0x28A44, 24 | 21 << 11);
+    set(&mut regs, 0x287FC, 252);
+    let msaa = r.msaa.clone();
+    let device = move |mesh: MeshOffer| msaa.set(Some(Capabilities { mesh, ..Default::default() }));
+    // The device that offers the mesh stage: P = min(21, 24/3, 32/3, 32/12, 32/10, 252/12) = 2 at 32 lanes, so 300 vertices (100 triangles) are 50 groups.
+    device(MeshOffer::everything());
+    r.take();
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[300, 2], 1, false), Verdict::Done);
+    let log = r.take();
+    assert_eq!(count(&log, "mesh_shaders"), 1, "{log:?}");
+    assert_eq!(count(&log, "shaders "), 0, "a mesh draw binds no vertex shader: {log:?}");
+    assert!(log.iter().any(|l| l.starts_with("draw_mesh") && l.ends_with(" 50 x1")), "{log:?}");
+    assert_eq!(count(&log, "draw cb"), 0, "{log:?}");
+    // The draw words follow the stage's user words (none): the 32-dword user area's first ten dwords. 100 primitives, 2 a group, K 3, plain list stride 3.
+    let words = r.uploads.borrow().iter().find(|u| u.len() >= 10 && u[0] == 100).cloned().expect("the stage's data with the draw words");
+    assert_eq!((words[0], words[1], words[2] & 0xF, words[2] >> 8 & 0xF), (100, 2, 3, 3), "primitives, P, vertex stride and corners: {words:?}");
+    // Two instances are the launch's second dimension.
+    r.take();
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[300, 2], 2, false), Verdict::Done);
+    assert!(r.take().iter().any(|l| l.starts_with("draw_mesh") && l.ends_with(" 50 x2")));
+    // Each stop is a name: a device with no mesh stage, a group count past the device's, adjacency the closed forms have no strip for, restart, a
+    // sizing that has no group, a polygon mode that is not fill.
+    device(MeshOffer::NONE);
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[300, 2], 1, false), Verdict::Skip("ngg_gs_mesh_extension_not_offered"));
+    device(MeshOffer { max_work_group_count: [49, 65535, 65535], ..MeshOffer::everything() });
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[300, 2], 1, false), Verdict::Skip("ngg_gs_mesh_group_count"));
+    device(MeshOffer { max_shared_memory_size: 1024, ..MeshOffer::everything() });
+    assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[300, 2], 1, false), Verdict::Skip("ngg_gs_mesh_shared_memory"));
+    device(MeshOffer::everything());
+    let mut stripadj = regs.clone();
+    stripadj.set(Space::Uc, 0x242, 0x0D);
+    assert_eq!(r.draw(&stripadj, op::DRAW_INDEX_AUTO, &[300, 2], 1, false), Verdict::Skip("ngg_gs_input_topology:tristrip_adj"));
+    let mut huge = regs.clone();
+    set(&mut huge, 0x28B38, 40);
+    assert_eq!(r.draw(&huge, op::DRAW_INDEX_AUTO, &[300, 2], 1, false), Verdict::Skip("ngg_gs_subgroup_over_one_wave"));
+    let mut sizeless = regs.clone();
+    set(&mut sizeless, 0x28A44, 0);
+    assert_eq!(r.draw(&sizeless, op::DRAW_INDEX_AUTO, &[300, 2], 1, false), Verdict::Skip("ngg_gs_subgroup_sizing_zero"));
+    // A vertex draw on the same device is not a mesh draw.
+    let mut vertex = regs.clone();
+    set(&mut vertex, 0x28B54, 0x0200_2000);
+    set(&mut vertex, 0x28A6C, 2);
+    r.take();
+    if let Some(Ok((vs, _))) = r.script.borrow_mut().as_mut() {
+        vs.mesh = None;
+    }
+    assert_eq!(r.draw(&vertex, op::DRAW_INDEX_AUTO, &[3, 2], 1, false), Verdict::Done);
+    let log = r.take();
+    assert_eq!((count(&log, "shaders "), count(&log, "mesh_shaders"), count(&log, "draw_mesh")), (1, 0, 0), "{log:?}");
 }
 
 mod refill;

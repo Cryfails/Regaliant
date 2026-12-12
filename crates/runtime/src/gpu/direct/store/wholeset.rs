@@ -103,6 +103,23 @@ pub(super) struct ObjectView {
     pub float_mode: rdna::translate::floatmode::FloatMode,
     /// The stage's own VGPR allocation, the VGPRS field of the same RSRC1 pair (`rdna::translate::Spec::vgprs`).
     pub vgprs: u8,
+    /// A geometry stage (object stage 6, `Stage::MeshGs`): the class of primitive it emits (`VGT_GS_OUT_PRIM_TYPE` of its header). `trap_present` then holds
+    /// the bits of its spec's `cs_rsrc2` (`rdna::translate::meshgs::cs_rsrc2_of`: the trap bit and the LDS size).
+    pub mesh: Option<rdna::translate::MeshOut>,
+}
+
+/// The pair id of VGT_GS_OUT_PRIM_TYPE (0x28A6C) in an object's context pairs: `(address - 0x28000) / 4`.
+const GS_OUT_PRIM_PAIR: u32 = 0x29B;
+
+/// The output class of a geometry object: its header's VGT_GS_OUT_PRIM_TYPE pair (exactly one), or the name of why it has none.
+fn mesh_out(object: &[u8]) -> Result<rdna::translate::MeshOut, &'static str> {
+    let cx = usize::from(object[0x5b]);
+    let at = section(object, 0x18, 8 * cx).map_err(|_| rdna::translate::meshgs::OUT_PRIM_MISSING)?;
+    let mut found = object[at].chunks_exact(8).filter(|p| rd32(p, 0) == Some(GS_OUT_PRIM_PAIR)).map(|p| rd32(p, 4).unwrap());
+    match (found.next(), found.next()) {
+        (Some(v), None) => rdna::translate::meshgs::out_of(v),
+        _ => Err(rdna::translate::meshgs::OUT_PRIM_MISSING),
+    }
 }
 
 /// `SPI_SHADER_PGM_RSRC2_{GS,PS}__USER_SGPR_MASK` 0x3E (bits 5:1) and `__USER_SGPR_MSB_MASK` 0x08000000 (bit 27), as
@@ -126,16 +143,18 @@ fn section(object: &[u8], field: usize, len: usize) -> Result<std::ops::Range<us
 }
 
 impl ObjectView {
-    /// `kind` is the bundle's stage number (1 pixel, 2 vertex); the object's own stage byte must agree.
+    /// `kind` is the bundle's stage number (1 pixel, 2 vertex); the object's own stage byte must agree (a vertex bundle holds the vertex stage's object, 2, and
+    /// the geometry stage's, 6: the merged NGG ES+GS program, whose mesh form is `Stage::MeshGs`).
     pub(super) fn parse(kind: u32, object: &[u8], code: &[u8]) -> Result<Self, &'static str> {
-        let want = match kind {
-            BUNDLE_PIXEL => 1u8,
-            BUNDLE_VERTEX => 2,
+        let want: &[u8] = match kind {
+            BUNDLE_PIXEL => &[1],
+            BUNDLE_VERTEX => &[2, 6],
             _ => return Err("stage_not_graphics"),
         };
-        if object.len() < 0x60 || object[0x5a] != want {
+        if object.len() < 0x60 || !want.contains(&object[0x5a]) {
             return Err("object_stage_kind");
         }
+        let geometry = object[0x5a] == 6;
         if rd32(object, 0x40) != Some(object.len() as u32) || rd32(object, 0x44) != Some(code.len() as u32) {
             return Err("object_sizes");
         }
@@ -169,7 +188,17 @@ impl ObjectView {
             (Some(v), None) => (rdna::translate::floatmode::FloatMode::from_rsrc1(stage, v), (v & rdna::vgprs::FIELD_MASK) as u8),
             _ => return Err(rdna::translate::floatmode::refusal::HEADER_MISSING),
         };
-        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & if kind == BUNDLE_VERTEX { rdna::translate::RSRC2_TRAP_PRESENT } else { rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs })
+        if geometry {
+            // The mesh form's draw words follow the user words in the stage's SGPR data (the user area is `SGPR_DATA_USER` dwords), and a geometry stage has no
+            // start-instance slot (the draw gives its first instance as a draw word).
+            let user_sgprs = user_count(value);
+            if u32::from(user_sgprs) + rdna::translate::meshgs::WORDS > rdna::translate::SGPR_DATA_USER {
+                return Err(rdna::translate::meshgs::USER_WORDS_OVER_RECORD);
+            }
+            let out = mesh_out(object)?;
+            return Ok(Self { header, registered, user_sgprs, trap_present: rdna::translate::meshgs::cs_rsrc2_of(value), float_mode, vgprs, mesh: Some(out) });
+        }
+        Ok(Self { header, registered, user_sgprs: user_count(value), trap_present: value & if kind == BUNDLE_VERTEX { rdna::translate::RSRC2_TRAP_PRESENT } else { rdna::translate::RSRC2_PS_BITS }, float_mode, vgprs, mesh: None })
     }
 
     pub(super) fn vertex(&self) -> Option<VertexInputs> {
@@ -197,7 +226,7 @@ pub(super) fn file_header(object: &[u8], program_lo: u32) -> Result<Vec<u8>, &'s
     // pointer 0x38), inside the header's declared extent.
     let (count, field) = match object[0x5a] {
         1 => (rd32(object, 0x50).ok_or("object_header")? as usize, 0x30),
-        2 => (usize::from(u16::from_le_bytes([object[0x56], object[0x57]])), 0x38),
+        2 | 6 => (usize::from(u16::from_le_bytes([object[0x56], object[0x57]])), 0x38),
         _ => return Ok(bytes),
     };
     if count != 0 {
@@ -569,6 +598,12 @@ pub(super) struct Facts {
 }
 
 pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
+    facts_with(code, user_sgprs, user_base, user_base == 8)
+}
+
+/// `facts_of` with the stage's form named: `vertex` is a vertex stage (its loads by the hardware vertex or instance id are vertex input attributes); a
+/// geometry stage's mesh form has user data from SGPR 8 as a vertex stage has and no vertex input unit (`Stage::MeshGs`).
+pub(super) fn facts_with(code: &[u32], user_sgprs: u16, user_base: u16, vertex: bool) -> Facts {
     let Ok(insts) = rdna::decode_native_program(code) else {
         return Facts { plan_error: Some("code_undecodable".into()), ..Facts::default() };
     };
@@ -579,14 +614,14 @@ pub(super) fn facts_of(code: &[u32], user_sgprs: u16, user_base: u16) -> Facts {
     let mut f = Facts { kinds: plan.resources.iter().map(|r| r.kind).collect(), ..Facts::default() };
     let formats = crate::gpu::desc::format_resources(&insts, &plan);
     if formats != 0 {
-        match rdna::translate::fmtplan::format_plan(&insts, &plan, user_base == 8) {
+        match rdna::translate::fmtplan::format_plan(&insts, &plan, vertex) {
             Err(why) => f.fmt_refusal = Some(why),
             Ok(p) => {
-                f.fmt_index_other = user_base == 8 && !p.texels.is_empty();
+                f.fmt_index_other = vertex && !p.texels.is_empty();
                 f.fmt_locations = p.attrs.iter().map(rdna::translate::fmtplan::AttrFetch::span).sum();
             }
         }
-        if user_base == 8 {
+        if vertex {
             use rdna::translate::export_class as ec;
             // (The same fetches `fmtplan` makes attributes of: a load by the unchanged vertex or instance id, no unpack of its own.)
             f.fmt_unknown = ec::fetch_accesses(&insts, true)
@@ -827,10 +862,11 @@ pub(super) struct Entry {
 impl Entry {
     pub(super) fn of(stage: Arc<Stage>) -> Self {
         let (base, vertex) = match stage.kind { BUNDLE_VERTEX => (8, true), _ => (0, false) };
-        let facts = facts_of(&stage.code, stage.view.user_sgprs, base);
+        let mesh = stage.view.mesh.is_some();
+        let facts = facts_with(&stage.code, stage.view.user_sgprs, base, vertex && !mesh);
         // One form: the base-instance one when the object names a start-instance slot (the draw passes the first instance), else the
-        // plain one.
-        let forms = vec![stage.view.vertex().and_then(|v| v.instance_location).filter(|_| vertex)];
+        // plain one. A geometry stage has the plain one only (its draw words carry the first instance).
+        let forms = vec![stage.view.vertex().and_then(|v| v.instance_location).filter(|_| vertex && !mesh)];
         let resources = if facts.plan_error.is_none() { resource_variants(&facts) } else { None };
         Self { stage, facts, forms, resources }
     }
@@ -875,12 +911,17 @@ pub(super) fn build_program(
     vs_resources: &[ResSpec], ps: Option<(&Entry, &MrtClasses, &[ResSpec])>,
     receipts: Option<&mut super::receipts::GraphicsBatch>,
 ) -> Result<(super::Program, Option<&'static str>), &'static str> {
-    use crate::gpu::native_frame::stagedecode::{file_pixel_spec, file_vertex_spec};
+    use crate::gpu::native_frame::stagedecode::{file_mesh_spec, file_pixel_spec, file_vertex_spec};
     use super::super::bindings::ResourceWriteBits;
     use super::super::store_id::Unformed;
     use super::{NativeTag, NativeTags, Program, StageRecord};
     let vertex = vs.stage.view.vertex().ok_or("object_stage_kind")?;
-    let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
+    // A geometry stage's spec is the mesh form's, made by the function the draw's registers make theirs by (one stored form per program).
+    let mut vspec = match (vs.stage.view.mesh, form) {
+        (Some(out), None) => file_mesh_spec(device, out, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64),
+        (Some(_), Some(_)) => return Err("ngg_gs_instance_form"),
+        (None, _) => file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form),
+    };
     vspec.float_mode = Some(vs.stage.view.float_mode);
     vspec.vgprs = Some(rdna::vgprs::Allocation::of_field(u32::from(vs.stage.view.vgprs), vspec.wave64));
     vspec.clip_planes = true;

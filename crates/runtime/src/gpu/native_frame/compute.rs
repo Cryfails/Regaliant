@@ -7909,13 +7909,13 @@ impl CsGpu for VkGpu {
         bytes[24..32].copy_from_slice(&sgpr.to_le_bytes());
         bytes[40..48].copy_from_slice(&gate.to_le_bytes());
         // Every stage of the range (Vulkan, vkCmdPushConstants: stageFlags names all stages of each range the bytes meet).
-        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::PUSH_RANGE[0].stage_flags, 0, &bytes) };
+        unsafe { crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout, super::bindless::push_range()[0].stage_flags, 0, &bytes) };
     }
 
     fn push_table_probe(&mut self, cb: vk::CommandBuffer, object: &ComputeObject, address: u64) {
         unsafe {
             crate::gpu::vk::ctx().device.cmd_push_constants(cb, object.pipeline_layout,
-                super::bindless::PUSH_RANGE[0].stage_flags, 32, &address.to_le_bytes());
+                super::bindless::push_range()[0].stage_flags, 32, &address.to_le_bytes());
         }
     }
 

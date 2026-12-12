@@ -1386,7 +1386,7 @@ pub(in crate::translate) fn operand<H: EmissionHook>(
         let stage_index = match stage {
             Stage::Vertex => 0,
             Stage::Fragment => 1,
-            Stage::Compute => 2,
+            Stage::Compute | Stage::MeshGs(_) => 2,
         };
         let rules = [
             (POPS_OPERAND, OperandForm::PopsDenied),

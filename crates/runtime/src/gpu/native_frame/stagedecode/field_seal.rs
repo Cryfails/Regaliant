@@ -160,7 +160,8 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
             rdna::decide!(P, evaluation, "translation.field.user_block.fail", false)
         }
         Field::StageVertex(kind) => {
-            if kind == super::StageKind::Vertex {
+            // (The mesh form of a geometry stage is a vertex-side stage: its spec comes from the vertex registers, `meshgs_spec`.)
+            if matches!(kind, super::StageKind::Vertex | super::StageKind::MeshGs(_)) {
                 return rdna::decide!(P, evaluation, "translation.field.stage_vertex.pass", true);
             }
             rdna::decide!(P, evaluation, "translation.field.stage_vertex.fail", false)
@@ -172,7 +173,7 @@ fn check_field<P: EvaluationPolicy>(evaluation: &mut Evaluation<'_, P>, field: F
             rdna::decide!(P, evaluation, "translation.field.stage_fragment.fail", false)
         }
         Field::FinishVertex(kind) => {
-            if kind == super::StageKind::Vertex {
+            if matches!(kind, super::StageKind::Vertex | super::StageKind::MeshGs(_)) {
                 return rdna::decide!(P, evaluation, "translation.field.finish_vertex.pass", true);
             }
             rdna::decide!(P, evaluation, "translation.field.finish_vertex.fail", false)

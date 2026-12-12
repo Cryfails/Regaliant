@@ -122,6 +122,8 @@ pub struct Report {
     pub shader_binary_uuid: Option<[u8; 16]>,
     /// VK_MSFT_layered_driver's `underlyingAPI` (raw; 0 is none): None where the extension is not offered.
     pub layered_underlying_api: Option<i32>,
+    /// The mesh stage's features and limits (`offer_mesh`): all zero where `VK_EXT_mesh_shader` is not offered.
+    pub mesh: super::offer_mesh::MeshOffer,
 }
 
 /// VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV (0x100, the Vulkan registry); the `ash` this port builds with has no constant for it.
@@ -196,6 +198,7 @@ impl Report {
             pipeline_cache_uuid: [0xaa; 16],
             shader_binary_uuid: Some([0xaa; 16]),
             layered_underlying_api: None,
+            mesh: Default::default(),
         }
     }
 
@@ -240,6 +243,7 @@ impl Report {
             pipeline_cache_uuid: [0; 16],
             shader_binary_uuid: None,
             layered_underlying_api: None,
+            mesh: Default::default(),
         }
     }
 
@@ -435,6 +439,7 @@ impl Report {
                 required_subgroup_size_stages: p13.required_subgroup_size_stages,
             };
             let shader_binary_uuid = has("VK_EXT_shader_object").then_some(object.shader_binary_uuid);
+            let mesh = super::offer_mesh::MeshOffer::query(instance, pdev, &extensions, &p13, p11.subgroup_size, b(f13.subgroup_size_control));
             let layered_underlying_api = has("VK_MSFT_layered_driver").then_some(layered.underlying_api.as_raw());
             Report {
                 name,
@@ -447,6 +452,7 @@ impl Report {
                 pipeline_cache_uuid: props.pipeline_cache_uuid,
                 shader_binary_uuid,
                 layered_underlying_api,
+                mesh,
             }
         }
     }
@@ -534,6 +540,8 @@ const RULES: &[Rule] = &[
     (C::ShaderViewportIndex as u32, "ShaderViewportIndex", |r| r.features.shader_output_viewport_index),
     (C::ShaderLayer as u32, "ShaderLayer", |r| r.features.shader_output_layer),
     (C::ShaderViewportIndexLayerEXT as u32, "ShaderViewportIndexLayerEXT", |r| has_ext(r, "VK_EXT_shader_viewport_index_layer")),
+    // The mesh form of a geometry stage (`offer_mesh`, round covvgt3g): the capability needs the extension and its `meshShader` feature.
+    (C::MeshShadingEXT as u32, "MeshShadingEXT", |r| r.mesh.extension && r.mesh.mesh_shader),
     (C::FragmentShaderPixelInterlockEXT as u32, "FragmentShaderPixelInterlockEXT", |r| r.features.fragment_shader_pixel_interlock && has_ext(r, "VK_EXT_fragment_shader_interlock")),
     (C::SparseResidency as u32, "SparseResidency", |r| r.features.shader_resource_residency),
     (C::MinLod as u32, "MinLod", |r| r.features.shader_resource_min_lod),
@@ -612,6 +620,7 @@ fn stage_of(model: u32) -> Option<vk::ShaderStageFlags> {
         m if m == M::Geometry as u32 => vk::ShaderStageFlags::GEOMETRY,
         m if m == M::Fragment as u32 => vk::ShaderStageFlags::FRAGMENT,
         m if m == M::GLCompute as u32 => vk::ShaderStageFlags::COMPUTE,
+        m if m == M::MeshEXT as u32 => vk::ShaderStageFlags::MESH_EXT,
         _ => return None,
     })
 }

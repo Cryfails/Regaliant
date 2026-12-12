@@ -63,7 +63,7 @@ pub(super) fn observed(
             occurrence: Occurrence { command: at.cmd(), version: at.submit, generation: at.packet },
             run, provenance: Provenance::Exact { facts: "emitted SPIR-V, native analysis and enabled Vulkan offer" },
             device_offer: offer.finish(),
-            specialization: match stage { StageKind::Vertex => "vertex", StageKind::Fragment => "fragment", StageKind::Compute => "compute" },
+            specialization: match stage { StageKind::Vertex => "vertex", StageKind::Fragment => "fragment", StageKind::Compute => "compute", StageKind::MeshGs(_) => "mesh_gs" },
         }
     });
     adopt_offer(&mut evaluation, spirv, stage, plan, Some(shader), || Some(physical))

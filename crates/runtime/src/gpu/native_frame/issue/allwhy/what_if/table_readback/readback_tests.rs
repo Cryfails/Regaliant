@@ -61,7 +61,7 @@ fn suppressed_shader(kind: Shader, offered: fn() -> bool) {
     // The device offer is read after the capture made the device.
     let offered = offered();
     let mut actual: Vec<_> = snapshot.lookup_gaps.iter().filter(|gap| gap.0 == kind.seq).copied().collect();
-    let key = |&(seq, launch, stage, _): &(u64, u64, Stage, &str)| (seq, launch, stage as u8);
+    let key = |&(seq, launch, stage, _): &(u64, u64, Stage, &str)| (seq, launch, stage.index());
     if !offered {
         // The made-up device does not offer this launch form, so the capture
         // records none of it: nothing is silenced and nothing is invented.

@@ -1259,7 +1259,7 @@ impl Scan {
             match input {
                 Ok(t) => {
                     let geometries = self.textures.entry(t.raw).or_insert_with(|| texture(&t)).clone();
-                    self.observe(at, Role::Texture { stage: stage as u8, binding, slot }, geometries);
+                    self.observe(at, Role::Texture { stage: stage.index(), binding, slot }, geometries);
                 }
                 Err(gap) => note(&mut self.gaps, Residual::ShaderInput(gap)),
             }

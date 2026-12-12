@@ -102,6 +102,11 @@ pub(in crate::gpu) fn create_flags(stage: vk::ShaderStageFlags, full: bool) -> v
     if stage == vk::ShaderStageFlags::COMPUTE {
         flags |= vk::ShaderCreateFlagsEXT::DISPATCH_BASE;
     }
+    // VK_EXT_mesh_shader with shader objects: a mesh shader launched with no task shader bound is created with NO_TASK_SHADER (the geometry set's mesh
+    // form has no task stage, `native_frame::draw::vgt_gs`).
+    if stage == vk::ShaderStageFlags::MESH_EXT {
+        flags |= vk::ShaderCreateFlagsEXT::NO_TASK_SHADER;
+    }
     flags
 }
 

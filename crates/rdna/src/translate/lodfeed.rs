@@ -334,7 +334,7 @@ pub fn stage_kind(stage: Stage) -> usize {
     match stage {
         Stage::Vertex => 0,
         Stage::Fragment => 1,
-        Stage::Compute => 2,
+        Stage::Compute | Stage::MeshGs(_) => 2,
     }
 }
 

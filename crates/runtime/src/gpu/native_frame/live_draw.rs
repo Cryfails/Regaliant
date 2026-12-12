@@ -334,6 +334,12 @@ impl<S: Segment> DrawDevice for LiveDrawDev<S> {
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
         self.seg().bind_shaders(cb, vertex, pixel)
     }
+    fn bind_mesh_shaders(&mut self, cb: vk::CommandBuffer, mesh: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>) {
+        self.seg().bind_mesh_shaders(cb, mesh, pixel)
+    }
+    fn draw_mesh(&mut self, cb: vk::CommandBuffer, groups: u32, instances: u32) {
+        self.seg().draw_mesh(cb, groups, instances)
+    }
     fn push_descriptors(&mut self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, writes: &[DescWrite]) {
         self.seg().push_descriptors(cb, layout, writes)
     }

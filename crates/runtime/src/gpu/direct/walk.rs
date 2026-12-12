@@ -195,9 +195,16 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
 
     fn bind(&mut self, shaders: GraphicsShaders) {
         use vk::ShaderStageFlags as Stage;
-        let stages = [Stage::VERTEX, Stage::FRAGMENT, Stage::GEOMETRY];
-        let handles = [shaders.vertex, shaders.fragment, shaders.geometry];
-        let len = 2 + usize::from(self.direct.capabilities.geometry_shader);
+        let caps = self.direct.capabilities;
+        let mut stages = [Stage::VERTEX, Stage::FRAGMENT, Stage::GEOMETRY, Stage::MESH_EXT];
+        let mut handles = [shaders.vertex, shaders.fragment, shaders.geometry, vk::ShaderEXT::null()];
+        let mut len = 2 + usize::from(caps.geometry_shader);
+        // The mesh stage, where the device enables it, is bound empty (this walker draws no mesh): the stage after the ones it binds.
+        if caps.mesh.offered() {
+            stages[len] = Stage::MESH_EXT;
+            handles[len] = vk::ShaderEXT::null();
+            len += 1;
+        }
         unsafe {
             defer::bind_shaders(self.cb, self.direct.shaders.fp(), &stages[..len], &handles[..len]);
         }
@@ -422,7 +429,7 @@ impl PartRecorder {
     pub(in crate::gpu::native_pass) fn budget(&self, out: &mut Vec<RunBudget>) {
         out.clear();
         let caps = self.emitter.caps;
-        let slots = 2 + usize::from(caps.geometry_shader);
+        let slots = 2 + usize::from(caps.geometry_shader) + usize::from(caps.mesh.offered());
         let mut previous = None;
         for part in &self.runs {
             let bindings = super::plan::run_words(slots, part.run.descriptors.items().len(), part.run.push);
@@ -1048,7 +1055,7 @@ mod part_tests {
                 | ShaderState::AlphaToOne(_) | ShaderState::LogicOpEnable(_) | ShaderState::LogicOp(_)
                 | ShaderState::BlendEnable(..) | ShaderState::BlendEquation(..) | ShaderState::ColorWriteMask(..)
                 | ShaderState::DepthClipNegativeOneToOne(_) | ShaderState::ProvokingVertex(_) | ShaderState::DepthClampRange(_) | ShaderState::LineRasterizationMode(_)
-                | ShaderState::SampleLocationsEnable(_) | ShaderState::SampleLocations { .. } | ShaderState::DepthBiasFloat(_) => false,
+                | ShaderState::SampleLocationsEnable(_) | ShaderState::SampleLocations { .. } | ShaderState::DepthBiasFloat(_) | ShaderState::DrawMesh(_) => false,
             },
         }
     }

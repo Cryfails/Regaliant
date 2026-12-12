@@ -344,6 +344,7 @@ fn sopp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
         // (The mode registers: a value equal to the program's launch mode is a no-op, another is refused by name, `floatmode::mode_sop`; a
         // program without a float mode keeps them no-ops.)
         "s_round_mode" | "s_denorm_mode" => super::floatmode::mode_sop(tr, ins.pc, name, ins.simm16()),
+        "s_sendmsg" if matches!(tr.spec.stage, Stage::MeshGs(_)) && ins.simm16() & !0xF == 0 && ins.simm16() & 0xF == 9 => super::meshgs::alloc_request(tr)?,
         "s_sendmsg" | "s_sendmsghalt" => {
             let operands = (tr.spec.stage, name == "s_sendmsghalt", ins.simm16());
             let route = tr.sealed_lowering("site.8d4738075c6a.1", Some(ins.pc), operands,
@@ -362,7 +363,7 @@ fn sopp<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, name: &str) -> R<()> {
             }
         }
         "s_barrier" => {
-            if tr.spec.stage == Stage::Compute {
+            if tr.spec.stage.is_group() {
                 let wg = tr.u(spirv::Scope::Workgroup as u32);
                 let sem = tr.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY | spirv::MemorySemantics::UNIFORM_MEMORY).bits());
                 ok(tr.b.control_barrier(wg, wg, sem))?;

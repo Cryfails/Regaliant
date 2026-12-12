@@ -327,7 +327,7 @@ fn pair_tags(
     device: &DeviceFacts, vs_idx: usize, vs: &Entry, ps: Option<(usize, &Entry)>, mrt: &[MrtClasses],
 ) -> Vec<(usize, String)> {
     use super::{Program, StageRecord};
-    use crate::gpu::native_frame::stagedecode::{file_pixel_spec, file_vertex_spec};
+    use crate::gpu::native_frame::stagedecode::{file_mesh_spec, file_pixel_spec, file_vertex_spec};
     let mut out: Vec<(usize, String)> = Vec::new();
     let none: Vec<Vec<rdna::translate::ResSpec>> = vec![Vec::new()];
     let zero: Vec<MrtClasses> = vec![[0u8; 8]];
@@ -341,7 +341,11 @@ fn pair_tags(
         for vr in vres {
             for classes in mrt {
                 for pr in pres {
-                    let mut vspec = file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form);
+                    let mut vspec = match (vs.stage.view.mesh, form) {
+                        (Some(out), None) => file_mesh_spec(device, out, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64),
+                        (Some(_), Some(_)) => continue,
+                        (None, _) => file_vertex_spec(device, vs.stage.view.user_sgprs, vs.stage.view.trap_present, vertex.wave64, form),
+                    };
                     vspec.clip_planes = true;
                     vspec.resources = vr.to_vec();
                     let record = |stage: &wholeset::Stage, spec: &rdna::translate::Spec| StageRecord {

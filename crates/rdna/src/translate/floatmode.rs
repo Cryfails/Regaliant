@@ -114,7 +114,7 @@ impl FloatMode {
         let ovfl = match stage {
             Stage::Compute => 26,
             Stage::Fragment => 29,
-            Stage::Vertex => 31,
+            Stage::Vertex | Stage::MeshGs(_) => 31,
         };
         FloatMode { mode: ((rsrc1 >> 12) & 0xFF) as u8, dx10_clamp: rsrc1 >> 21 & 1 != 0, ieee: rsrc1 >> 23 & 1 != 0, fp16_ovfl: rsrc1 >> ovfl & 1 != 0 }
     }

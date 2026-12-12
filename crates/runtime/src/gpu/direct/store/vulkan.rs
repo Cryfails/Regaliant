@@ -117,7 +117,7 @@ impl PreparedObjects {
     pub(crate) fn interface<'a>(&'a self) -> Interface<'a> {
         Interface {
             set_layouts: if self.bindless { &self.layouts[..1] } else { &self.layouts[1..] },
-            push_ranges: if self.bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(self.sgpr_pc) },
+            push_ranges: if self.bindless { crate::gpu::native_frame::bindless::push_range() } else { ranges(self.sgpr_pc) },
             layout_generation: self.layout_generation,
         }
     }
@@ -169,7 +169,7 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
         if b.count == 0 || !slots.insert(b.slot)
             || !matches!(kind, vk::DescriptorType::STORAGE_BUFFER | vk::DescriptorType::UNIFORM_BUFFER
                 | vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::STORAGE_IMAGE | vk::DescriptorType::SAMPLER)
-            || !(stages == StageFlags::VERTEX || (stages == StageFlags::FRAGMENT && program.ps.is_some()))
+            || !(stages == StageFlags::VERTEX || stages == StageFlags::MESH_EXT || (stages == StageFlags::FRAGMENT && program.ps.is_some()))
         {
             return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
         }
@@ -199,7 +199,7 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     let own = [set_layout];
     let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(if bindless { &both[..1] } else { &own })
-        .push_constant_ranges(if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) });
+        .push_constant_ranges(if bindless { crate::gpu::native_frame::bindless::push_range() } else { ranges(program.sgpr_pc) });
     let pipeline_layout = match unsafe { c.device.create_pipeline_layout(&info, None).map_err(vk_lost("vkCreatePipelineLayout")) } {
         Ok(layout) => layout,
         Err(e) => {
@@ -231,7 +231,7 @@ fn set_shapes(program: &Program) -> Vec<super::reuse::SetShape> {
 /// stage fields are `headers`', the layouts and push ranges are those of `create_layout`.
 pub(super) fn driver_inputs(c: &runtime_vk::Ctx, program: &Program, headers: Headers) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let sets = set_shapes(program);
-    let push: &[vk::PushConstantRange] = if program.bindless() { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) };
+    let push: &[vk::PushConstantRange] = if program.bindless() { crate::gpu::native_frame::bindless::push_range() } else { ranges(program.sgpr_pc) };
     let one = |head: BinaryHeader| super::reuse::dri(c, &super::reuse::StageInput {
         stage: head.stage, next_stage: head.next_stage, full: false,
         subgroup: (head.subgroup_size != 0).then_some(head.subgroup_size), sets: &sets, push,
@@ -269,8 +269,10 @@ impl Headers {
         };
         let ps = program.ps.as_ref();
         let next = if ps.is_some() { StageFlags::FRAGMENT } else { StageFlags::empty() };
+        // The first stage of a geometry program is its mesh form (`Stage::MeshGs`, the spec of the record): a mesh shader object, no vertex stage.
+        let first = if program.vs.key_spec().is_ok_and(|spec| matches!(spec.stage, rdna::translate::Stage::MeshGs(_))) { StageFlags::MESH_EXT } else { StageFlags::VERTEX };
         Self {
-            vs: header(StageFlags::VERTEX, next, modules.vs_hash, PsFacts::default()),
+            vs: header(first, next, modules.vs_hash, PsFacts::default()),
             fs: modules.fs.map(|(hash, facts)| header(StageFlags::FRAGMENT, StageFlags::empty(), hash, facts)),
         }
     }
@@ -285,7 +287,7 @@ fn create_objects<'a>(
     let (layouts, bindless) = (objects.prepared.layouts, objects.prepared.bindless);
     let interface = Interface {
         set_layouts: if bindless { &layouts[..1] } else { &layouts[1..] },
-        push_ranges: if bindless { &crate::gpu::native_frame::bindless::PUSH_RANGE } else { ranges(program.sgpr_pc) },
+        push_ranges: if bindless { crate::gpu::native_frame::bindless::push_range() } else { ranges(program.sgpr_pc) },
         layout_generation: 0,
     };
     let create = |head: BinaryHeader, bytes| unsafe {

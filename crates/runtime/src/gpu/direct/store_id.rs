@@ -169,8 +169,10 @@ impl RegisteredStage {
             }
             read(address, dst)
         };
+        // Stage 2 is the vertex stage's object, 6 the geometry stage's (ES+GS merged, the same header layout: its VGT_SHADER_STAGES_EN pair, wave size and
+        // start-instance modifier; the geometry stage has no start-instance slot, which `wholeset` checks).
         let (inputs, ps_shader_control) = match prefix[0x5a] {
-            2 => {
+            2 | 6 => {
                 let mut specials = [0; 0x30];
                 if prefix[0x58..0x5a] != [0x30, 0]
                     || section(0x28, &mut specials).is_none()

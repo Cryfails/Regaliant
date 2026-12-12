@@ -73,6 +73,7 @@ pub mod fmtplan;
 pub mod preflight;
 pub mod gs;
 mod mem;
+pub mod meshgs;
 pub mod lodfeed;
 pub mod emission_seal;
 pub mod sgframe;
@@ -108,6 +109,51 @@ pub enum Stage {
     Vertex,
     Fragment,
     Compute,
+    /// NGG primitive shader with a geometry stage (ES+GS, `VGT_SHADER_STAGES_EN.GS_EN`) run as one Vulkan mesh shader workgroup of one wave
+    /// (`meshgs`): its exports are the mesh outputs, its allocation request the mesh output counts. Appended after `Compute` so the stages
+    /// that exist keep their identity.
+    MeshGs(MeshOut),
+}
+
+/// The primitive class a geometry program emits (`VGT_GS_OUT_PRIM_TYPE.OUTPRIM_TYPE` 0, 1 and 2): the mesh shader's output primitive mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MeshOut {
+    Points,
+    Lines,
+    Triangles,
+}
+
+impl MeshOut {
+    /// The vertex indices of one output primitive.
+    pub const fn indices(self) -> u32 {
+        match self {
+            MeshOut::Points => 1,
+            MeshOut::Lines => 2,
+            MeshOut::Triangles => 3,
+        }
+    }
+}
+
+impl Stage {
+    /// A stage that runs as a workgroup of invocations with workgroup memory and barriers: compute and the mesh form of the geometry stage.
+    #[inline]
+    pub const fn is_group(self) -> bool {
+        matches!(self, Stage::Compute | Stage::MeshGs(_))
+    }
+
+    /// A small number of the stage that is the same one the enum's discriminant gave before the mesh form had a payload (Vertex 0, Fragment 1,
+    /// Compute 2); the mesh forms follow (3 points, 4 lines, 5 triangles).
+    #[inline]
+    pub const fn index(self) -> u8 {
+        match self {
+            Stage::Vertex => 0,
+            Stage::Fragment => 1,
+            Stage::Compute => 2,
+            Stage::MeshGs(MeshOut::Points) => 3,
+            Stage::MeshGs(MeshOut::Lines) => 4,
+            Stage::MeshGs(MeshOut::Triangles) => 5,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1117,7 +1163,7 @@ pub const VARYING_LOCATIONS: u32 = 31;
 pub fn sgpr_pc_offset(stage: Stage) -> u32 {
     match stage {
         Stage::Fragment => 4,
-        Stage::Vertex | Stage::Compute => 0,
+        Stage::Vertex | Stage::Compute | Stage::MeshGs(_) => 0,
     }
 }
 
@@ -2533,6 +2579,10 @@ pub(crate) struct T<'a, H: EmissionHook = NoEmissionVisits> {
     pub lane_id: Option<Word>,
     /// LocalInvocationIndex (compute).
     pub local_index: Option<Word>,
+    /// The mesh form of a geometry stage (`meshgs`): its outputs, scratch and the entry-block instructions queued for it.
+    pub(super) mesh: Option<meshgs::State>,
+    /// `Function` variables the mesh form needs, placed with the entry block's variables when the function is complete.
+    pub(super) mesh_cells: Vec<rspirv::dr::Instruction>,
     /// Workgroup array for wave64 lane exchanges (created on first use).
     pub xchg: Option<Word>,
     /// Workgroup array for wave64 first-lane reads: values, then flags.
@@ -3529,7 +3579,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
     /// their registers. Reported for compute (a warning is a refusal in the native store).
     pub fn exchange_site(&mut self, ins: &Inst, what: &str) {
         self.frame_site(ins.pc, what);
-        if self.spec.stage == Stage::Compute && !emit::LANE_EXCHANGE.native_guard(ins.pc, &mut self.emission, |evaluation| emission_seal::lane_exchange(evaluation, &self.uniformity, ins.pc)) {
+        if self.spec.stage.is_group() && !emit::LANE_EXCHANGE.native_guard(ins.pc, &mut self.emission, |evaluation| emission_seal::lane_exchange(evaluation, &self.uniformity, ins.pc)) {
             self.warn(format!("{:#x}: {what} in divergent code reads lanes that may not be executing it", ins.pc));
         }
     }
@@ -3584,7 +3634,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
         let wave: u32 = if self.spec.wave64 { 64 } else { 32 };
         let Some(li) = self.local_index else { return Ok(r) };
-        if self.spec.stage != Stage::Compute || self.sg_waves || threads % wave == 0 || ins.const_lane_op().is_some() {
+        if !self.spec.stage.is_group() || self.sg_waves || threads % wave == 0 || ins.const_lane_op().is_some() {
             return Ok(r);
         }
         let u = self.t.u32;
@@ -3610,7 +3660,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
             let src = self.in_window(k, l)?;
             return Ok(self.lane_fetch(v, src)?.0);
         }
-        let exchange = !self.sg_waves && self.spec.wave64 && self.spec.stage == Stage::Compute && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some();
+        let exchange = !self.sg_waves && self.spec.wave64 && self.spec.stage.is_group() && self.uniformity.is_uniform(ins.pc) && self.local_index.is_some();
         if exchange {
             self.lds_state = 0;
         }
@@ -3710,7 +3760,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
         let first = e(self.b.select(u, None, any, lsb, z))?;
         let (val, _) = self.lane_fetch(v, first)?;
         let threads: u32 = self.spec.cs_local_size.iter().map(|&x| x.max(1)).product();
-        let compute = self.spec.stage == Stage::Compute;
+        let compute = self.spec.stage.is_group();
         if !self.spec.wave64 || (compute && threads <= 32) {
             self.first_lane.push((ins.pc, FirstLane::OneSubgroup));
             return Ok(val);
@@ -3793,6 +3843,9 @@ impl<'a, H: EmissionHook> T<'a, H> {
     }
 
     fn output(&mut self, ty: Word, builtin: Option<BuiltIn>, location: Option<u32>) -> Word {
+        if matches!(self.spec.stage, Stage::MeshGs(_)) {
+            return meshgs::output(self, ty, builtin, location);
+        }
         let pt = self.b.type_pointer(None, StorageClass::Output, ty);
         let v = self.global_var(pt, StorageClass::Output);
         if let Some(bi) = builtin {
@@ -3826,7 +3879,7 @@ impl<'a, H: EmissionHook> T<'a, H> {
     /// hardware lanes are: a barrier before a read that follows writes, or a
     /// write that follows any access, since the last barrier.
     pub fn lds_order(&mut self, pc: u32, write: bool) -> R<()> {
-        if self.spec.stage != Stage::Compute {
+        if !self.spec.stage.is_group() {
             return Ok(());
         }
         if !emit::LDS_ORDER.native_guard(pc, &mut self.emission, |evaluation| emission_seal::lds_order(evaluation, &self.uniformity, pc)) {
@@ -4055,7 +4108,7 @@ fn lane0_elections_for(code: &[Inst], stage: Stage, wave64: bool, local: [u32; 3
     let mut out = HashMap::default();
     let wave = if wave64 { 64 } else { 32 };
     let [sx, sy, sz] = local.map(|x| x.max(1));
-    if stage != Stage::Compute || sx * sy * sz != wave {
+    if !stage.is_group() || sx * sy * sz != wave {
         return out;
     }
     // Writes of VGPR v anywhere in the program (pcs).
@@ -4603,6 +4656,9 @@ fn pops_begin<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
 /// Ends it on every path that leaves the entry function: before each return and before the kill of an inactive lane's valid-mask export
 /// (`mem::export`), so the second instruction too runs exactly once whatever the path. One instruction per such path.
 pub(crate) fn pops_end<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
+    if matches!(tr.spec.stage, Stage::MeshGs(_)) {
+        meshgs::epilogue(tr)?;
+    }
     if tr.spec.stage == Stage::Fragment && tr.spec.pops_interlock && tr.pops_region.is_none() {
         ok(tr.b.end_invocation_interlock_ext())?;
     }
@@ -4962,7 +5018,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     let lowered = pops_region.map(|r| r.body(code));
     let code = lowered.as_deref().unwrap_or(code);
     let mut b = Builder::new();
-    b.set_version(1, 3);
+    // The mesh form needs SPIR-V 1.4 (SPV_EXT_mesh_shader; VK_EXT_mesh_shader requires VK_KHR_spirv_1_4).
+    b.set_version(1, if matches!(spec.stage, Stage::MeshGs(_)) { 4 } else { 3 });
     b.capability(Capability::Shader);
     b.capability(Capability::ImageQuery);
     b.capability(Capability::StorageImageWriteWithoutFormat);
@@ -5123,6 +5180,8 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         marks: None,
         lane_id: None,
         local_index: None,
+        mesh: None,
+        mesh_cells: Vec::new(),
         xchg: None,
         xchg_first: None,
         uniformity: crate::uniform::analyze(code),
@@ -6124,6 +6183,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
     }
     ok(tr.b.end_function())?;
     tr.place_sgpr_hoist()?;
+    meshgs::place_entry(&mut tr)?;
     if H::SHADOW {
         emit::shadow_partial_subgroup(tr.identity_unproven, tr.uses_subgroup_ops(), &mut tr.emission);
         if spec.bindless {
@@ -6140,8 +6200,13 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
         Stage::Vertex => ExecutionModel::Vertex,
         Stage::Fragment => ExecutionModel::Fragment,
         Stage::Compute => ExecutionModel::GLCompute,
+        Stage::MeshGs(_) => ExecutionModel::MeshEXT,
     };
-    let iface = tr.interface.clone();
+    let mut iface = tr.interface.clone();
+    if let Stage::MeshGs(_) = spec.stage {
+        // SPIR-V 1.4: the interface lists every global variable the entry point uses, of any storage class but Function.
+        iface = meshgs::interface(&tr, iface);
+    }
     tr.b.entry_point(model, func, "main", iface);
     floatmode::declare(&mut tr, func);
     // Hardware rounds every float multiply and add (v_mad_f32 / v_mac_f32
@@ -6220,6 +6285,7 @@ fn translate_inner<const TABLE_PROBE: bool, const PRIVATE_PROBE: bool, const REP
             };
             tr.b.execution_mode(func, ExecutionMode::LocalSize, size);
         }
+        Stage::MeshGs(out) => meshgs::execution_modes(&mut tr, func, out),
         Stage::Vertex => {}
     }
     // A group that is not a whole number of 32-lane subgroups, with no padding (`Spec::lane_pad`): Vulkan does not say which invocations
@@ -6339,7 +6405,7 @@ fn lockstep_mode<const REPLAY: bool>(spec: &Spec, code: &[Inst], sg_ballots: &cr
     // LDS (the title's batch culling stores one compare ballot per 32 items);
     // the ballots of appends done per subgroup do not count.
     // (`DS_MASK_VALUES=0`: not for such programs, diagnosis.)
-    let mask_values = spec.stage == Stage::Compute
+    let mask_values = spec.stage.is_group()
         && one_wave
         && !uses_lds
         && (REPLAY || std::env::var("DS_MASK_VALUES").ok().as_deref() != Some("0"))
@@ -6347,8 +6413,8 @@ fn lockstep_mode<const REPLAY: bool>(spec: &Spec, code: &[Inst], sg_ballots: &cr
     // A single wave whose cross-lane operations sit in code its invocations
     // may not all run (since 2026-11-02, when the mask analysis stopped
     // reading unused source fields: such programs left lockstep then).
-    let divergent_lanes = spec.stage == Stage::Compute && one_wave && !uses_lds && !mask_values && !divergent_lane_ops(code).is_empty();
-    let lockstep = spec.stage == Stage::Compute
+    let divergent_lanes = spec.stage.is_group() && one_wave && !uses_lds && !mask_values && !divergent_lane_ops(code).is_empty();
+    let lockstep = spec.stage.is_group()
         && (uses_lds || mask_values || divergent_lanes)
         && (one_wave || !wave_scalars)
         && (REPLAY || std::env::var("DS_LOCKSTEP").ok().as_deref() != Some("0"))
@@ -6570,7 +6636,7 @@ fn branch_cond<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, before: &[Inst]) 
 /// uniform blocks with an instruction that may place a workgroup barrier
 /// (s_barrier, an LDS access, a wave64 v_readlane / v_readfirstlane).
 fn sync_starts<H: EmissionHook>(tr: &T<'_, H>, code: &[Inst]) -> Vec<u32> {
-    if tr.spec.stage != Stage::Compute || tr.lockstep {
+    if !tr.spec.stage.is_group() || tr.lockstep {
         return Vec::new();
     }
     let starts: Vec<u32> = block_starts(code).into_iter().collect();
@@ -7380,6 +7446,8 @@ fn reserve_private_probe_slot<H: EmissionHook>(tr: &mut T<'_, H>, probe: Private
                     let (vertex, instance) = tr.vertex_ids.unwrap();
                     [Ok(vertex), Ok(instance), Ok(z)]
                 }
+                // (The private probe is an experiment of the plain stages; the mesh form of a geometry stage never runs it.)
+                Stage::MeshGs(_) => [Ok(z), Ok(z), Ok(z)],
                 Stage::Fragment => {
                     let coord = tr.frag_coord.unwrap();
                     let coord = e(tr.b.load(tr.t.v4f, None, coord, None, []))?;
@@ -7729,6 +7797,9 @@ impl Spec {
                 Stage::Vertex => "v",
                 Stage::Fragment => "f",
                 Stage::Compute => "c",
+                Stage::MeshGs(MeshOut::Points) => "g0",
+                Stage::MeshGs(MeshOut::Lines) => "g1",
+                Stage::MeshGs(MeshOut::Triangles) => "g2",
             }
             .into(),
             user_sgprs.to_string(),
@@ -7827,6 +7898,9 @@ impl Spec {
             "v" => Stage::Vertex,
             "f" => Stage::Fragment,
             "c" => Stage::Compute,
+            "g0" => Stage::MeshGs(MeshOut::Points),
+            "g1" => Stage::MeshGs(MeshOut::Lines),
+            "g2" => Stage::MeshGs(MeshOut::Triangles),
             _ => return None,
         };
         let user_sgprs: u16 = t.next()?.parse().ok()?;

@@ -161,11 +161,23 @@ mod predicate {
 }
 
 /// Whether the draw's registers describe what the engine draws (its refusal name when not). Pure, allocation-free.
-pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
-    if predicate::changed(ctx(regs, 0x28B54), STAGE_MASK, STAGE_OK) != 0 {
-        return Err(refused_stage(ctx(regs, 0x28B54)));
+///
+/// Returns the stage set the draw runs: `Vertex` on the fast path (one compare of the stage word, as before), `Geometry` for the word of an NGG geometry
+/// shader (`StageSet::Geometry`, round covvgt3g). Every other set keeps the refusal name it had.
+pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<StageSet, &'static str> {
+    let word = ctx(regs, 0x28B54);
+    let mut set = StageSet::Vertex;
+    if predicate::changed(word, STAGE_MASK, STAGE_OK) != 0 {
+        match stage_set(word) {
+            Ok(StageSet::Geometry) => set = StageSet::Geometry,
+            _ => return Err(refused_stage(word)),
+        }
     }
-    if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3F) {
+    if set == StageSet::Geometry {
+        // The geometry shader sets its own output class (stream 0; the other streams are zero by VGT_STRMOUT_CONFIG): the class of the draw's
+        // input primitive is not asked (`vgt_gs::out_prim`).
+        super::vgt_gs::out_prim(ctx(regs, 0x28A6C))?;
+    } else if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3F) {
         if !predicate::output_primitive(ctx(regs, 0x28A6C), class) {
             return Err(OUT_PRIM_DIFFERS);
         }
@@ -186,7 +198,7 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
     if left != 0 {
         return Err(state_name(regs, unsupported_restart != 0));
     }
-    Ok(())
+    Ok(set)
 }
 
 /// The pre-raster stage set a `VGT_SHADER_STAGES_EN` word describes, by the words AMD's own Vulkan driver programs for each set on gfx10.3 with
@@ -196,7 +208,7 @@ pub(super) fn gate(regs: &Regs, indexed: bool) -> Result<(), &'static str> {
 /// tessellation and geometry sets (tessellation: hull work run by the engine plus a Vulkan tessellation evaluation stage; geometry: a Vulkan mesh
 /// shader) land as the match arms of `refused_stage`, which today refuses every set but `Vertex` under the same name `stage_name` always gave.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum StageSet {
+pub(in crate::gpu::native_frame) enum StageSet {
     /// The merged NGG vertex stage in passthrough: the form every saved draw has.
     Vertex,
     /// ES_STAGE_REAL with GS_EN (radv, NGG geometry shader).
@@ -213,7 +225,7 @@ const SET_FIELDS: u32 = 0x0000_0003 | 0x0000_0004 | 0x0000_0018 | 0x0000_0020 | 
 
 /// The set `word` names, or the refusal name of its first failing rule. Fast path: the one compare of `gate` gives `Vertex`; the rest runs for a
 /// draw that is refused anyway.
-pub(super) fn stage_set(word: u32) -> Result<StageSet, &'static str> {
+pub(in crate::gpu::native_frame) fn stage_set(word: u32) -> Result<StageSet, &'static str> {
     if predicate::changed(word, STAGE_MASK, STAGE_OK) == 0 {
         return Ok(StageSet::Vertex);
     }
@@ -259,10 +271,22 @@ pub(super) fn observe(regs: &Regs, indexed: bool, evidence: &mut super::allwhy::
             evidence.failure(name);
         }
     };
+    // A geometry word (`StageSet::Geometry`) is drawn: the two rules it differs in (GS_EN on, PRIMGEN_PASSTHRU_EN off) are not failures of it, and
+    // its output class is its own (`vgt_gs::out_prim`), not the input primitive's.
+    let geometry = regs.proven_addr(0x28b54) && matches!(stage_set(ctx(regs, 0x28b54)), Ok(StageSet::Geometry));
     for &(mask, want, name) in STAGE_RULES {
+        if geometry && (name == "vgt_stage_unsupported:gs_en" || name == "vgt_stage_unsupported:primgen_passthru_off") {
+            continue;
+        }
         check(0x28b54, name, &|word| word & mask != want);
     }
-    if regs.proven_addr(0x30908) {
+    if geometry {
+        if !regs.proven_addr(0x28a6c) {
+            evidence.unevaluated(super::vgt_gs::OUT_PRIM_RECT);
+        } else if let Err(name) = super::vgt_gs::out_prim(ctx(regs, 0x28a6c)) {
+            evidence.failure(name);
+        }
+    } else if regs.proven_addr(0x30908) {
         if let Some(class) = out_prim_class(regs.get(Space::Uc, 0x242) & 0x3f) {
             check(0x28a6c, OUT_PRIM_DIFFERS, &|word| !predicate::output_primitive(word, class));
         }
@@ -527,7 +551,7 @@ pub(in crate::gpu::native_frame) fn what_if_vgt_witnesses(record: &mut dyn FnMut
         what_if(at, regs, true, Some(word), &mut scope);
         record(&scope);
     };
-    assert_eq!(gate(&regs, true), Ok(()));
+    assert_eq!(gate(&regs, true), Ok(StageSet::Vertex));
     assert_eq!(initiator(0, 0), Ok(()));
     evaluate(&regs, 0, record);
     for &(mask, reason) in INITIATOR_FIELDS.iter().filter(|field| field.0 != NOT_EOP) {
@@ -718,8 +742,9 @@ mod tests {
         (u32::MAX >> (31 - (hi - lo))) << lo
     }
 
+    /// The vertex-set gate (every test but the geometry ones draws the vertex set): a draw that passes passes as `Vertex`.
     fn gate(r: &Regs) -> Result<(), &'static str> {
-        super::gate(r, false)
+        super::gate(r, false).map(|set| assert_eq!(set, StageSet::Vertex))
     }
 
     fn zero_name_of(space: Space, a: u32) -> &'static str {
@@ -807,7 +832,7 @@ mod tests {
                         let mut r = saved();
                         for indexed in [false, true] {
                             put(&mut r, space, a, want);
-                            assert_eq!(super::gate(&r, indexed), Ok(()), "{row}");
+                            assert_eq!(super::gate(&r, indexed).map(|_| ()), Ok(()), "{row}");
                             for v in (0..32).map(|bit| want ^ (1 << bit)).chain([!want, 0x10]) {
                                 put(&mut r, space, a, v);
                                 assert_eq!(super::gate(&r, indexed), Err(name), "{row} value {v:#x}");
@@ -978,7 +1003,7 @@ mod tests {
         set(&mut cleared, 0x28B54, stages | 1 << 25);
         cleared.set(Space::Uc, 0x242, 4);
         assert_eq!(gate(&cleared), Ok(()));
-        assert_eq!(super::gate(&cleared, true), Ok(()));
+        assert_eq!(super::gate(&cleared, true).map(|_| ()), Ok(()));
     }
 
     #[test]
@@ -1127,12 +1152,13 @@ mod tests {
             assert_eq!(stage_set(word), Ok(want), "{word:#x}");
             let mut r = saved();
             set(&mut r, 0x28B54, word);
-            if want == StageSet::Vertex {
-                assert_eq!(gate(&r), Ok(()), "{word:#x}");
-            } else {
-                // Same refusal as before the sets were named (the first failing rule of the word).
-                assert_eq!(gate(&r), Err(stage_name(word)), "{word:#x}");
-                assert!(gate(&r).unwrap_err().starts_with("vgt_stage_unsupported:"), "{word:#x}");
+            match want {
+                StageSet::Vertex | StageSet::Geometry => assert_eq!(super::gate(&r, false), Ok(want), "{word:#x}"),
+                _ => {
+                    // Same refusal as before the sets were named (the first failing rule of the word).
+                    assert_eq!(gate(&r), Err(stage_name(word)), "{word:#x}");
+                    assert!(gate(&r).unwrap_err().starts_with("vgt_stage_unsupported:"), "{word:#x}");
+                }
             }
         }
         assert_eq!(stage_name(primgen | es_real | gs_on), "vgt_stage_unsupported:gs_en");
@@ -1217,8 +1243,8 @@ mod tests {
             r
         };
         for v in 0..4 {
-            assert_eq!(super::gate(&at(v), true), Ok(()), "word {v}");
-            assert_eq!(super::gate(&at(v), false), Ok(()), "word {v} without an index to compare");
+            assert_eq!(super::gate(&at(v), true).map(|_| ()), Ok(()), "word {v}");
+            assert_eq!(super::gate(&at(v), false).map(|_| ()), Ok(()), "word {v} without an index to compare");
         }
         for bit in 2..32 {
             assert_eq!(super::gate(&at(1 | 1 << bit), true), Err("vgt_state_unproven:VGT_MULTI_PRIM_IB_RESET_EN"), "bit {bit}");
@@ -1241,6 +1267,47 @@ mod tests {
                 }), "bit {bit}");
             }
         }
+    }
+
+    #[test]
+    fn a_geometry_word_takes_its_own_output_class_and_keeps_instancing_refused() {
+        // Rows COVVGT-0010 (GS_EN), 0021 to 0023 (VGT_GS_INSTANCE_CNT) and the geometry stage set: the word of an NGG geometry shader is a drawn set;
+        // its output class is OUTPRIM_TYPE itself (points, lines, triangles), the rectangle classes and the reserved values keep a name each, and
+        // GS instancing (every bit of VGT_GS_INSTANCE_CNT) is refused by its own name whatever the stage set.
+        use super::super::vgt_gs::{OUT_PRIM_RECT, OUT_PRIM_RESERVED};
+        let (es_real, gs_on, primgen) = (2u32 << 3, 1u32 << 5, 1u32 << 13);
+        let word = primgen | es_real | gs_on;
+        let mut geometry = saved();
+        set(&mut geometry, 0x28B54, word);
+        for outprim in 0u32..64 {
+            let mut r = geometry.clone();
+            set(&mut r, 0x28A6C, outprim);
+            let want = match outprim {
+                0..=2 => Ok(StageSet::Geometry),
+                3 | 4 => Err(OUT_PRIM_RECT),
+                _ => Err(OUT_PRIM_RESERVED),
+            };
+            assert_eq!(super::gate(&r, false), want, "OUTPRIM_TYPE {outprim}");
+            assert_eq!(super::gate(&r, true), want, "OUTPRIM_TYPE {outprim} indexed");
+        }
+        for bit in 0..32 {
+            let mut r = geometry.clone();
+            set(&mut r, 0x28B90, 1 << bit);
+            assert_eq!(super::gate(&r, false), Err("vgt_state_unproven:VGT_GS_INSTANCE_CNT"), "instance bit {bit}");
+            let mut v = saved();
+            set(&mut v, 0x28B90, 1 << bit);
+            assert_eq!(gate(&v), Err("vgt_state_unproven:VGT_GS_INSTANCE_CNT"), "vertex set, instance bit {bit}");
+        }
+        // The zero fields of the vertex set stay zero fields of the geometry set (a tessellation register, a stream-out register).
+        for (addr, name) in [(0x28A14u32, "vgt_state_unproven:VGT_HOS_CNTL"), (0x28B58, "vgt_state_unproven:VGT_LS_HS_CONFIG")] {
+            let mut r = geometry.clone();
+            set(&mut r, addr, 1);
+            assert_eq!(super::gate(&r, false), Err(name));
+        }
+        // The vertex set is unchanged: a vertex word with a rectangle class is not a geometry output and keeps its own rule (class of the input primitive).
+        assert_eq!(super::gate(&saved(), false), Ok(StageSet::Vertex));
+        // The mesh route's own refusals are distinct from every vgt name.
+        assert!(!super::super::vgt_gs::INSTANCE_IDS.starts_with("vgt_"));
     }
 }
 

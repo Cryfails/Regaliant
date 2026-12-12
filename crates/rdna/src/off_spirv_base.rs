@@ -18,9 +18,10 @@ pub(crate) fn digest(words: &[u32]) -> (usize, u64) {
 /// unbound V#, and the lanes of rounds 5 to 8), covdesc2v2 0x1fee (undecided V# bound as an unbound record the lane names, swizzled and ADD_TID V#
 /// bytes by the ISA formula, scalar reads ignore TYPE and swizzle bits), covcomp3 0x20d2 (the dispatch record's tail group counts word), covvgt3a
 /// 0x27be (the index forms of a draw record: custom reset index, line loop, rect list walk, the GE_INDX_OFFSET add); the other lanes of the merge
-/// leave the resolver kernel as it was.
-const BASE_PLAIN: (usize, u64) = (0x27be, 0x77f09c1aea304e8c);
-const BASE_PICTURES: (usize, u64) = (0x28db, 0x6940f7eab51bbb0d);
+/// leave the resolver kernel as it was. Moved to the cycle 2 merge's values (fixm10): the two lanes that change the resolver's own `Off` code are covcomp4c (the job's
+/// empty-last-group axes word, the dispatch tail rule) and covvgt4ac (the scanning index job); plain 0x343d, pictures 0x355a.
+const BASE_PLAIN: (usize, u64) = (0x343d, 0x94dd4ec9a455fadf);
+const BASE_PICTURES: (usize, u64) = (0x355a, 0xc67f2050626517dd);
 
 #[test]
 fn whatif_off_resolver_kernels_equal_the_base_build() {

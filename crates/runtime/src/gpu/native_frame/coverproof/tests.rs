@@ -970,6 +970,43 @@ impl crate::gpu::native_frame::issue::seam::Arena for Held {
     }
 }
 
+/// An arena whose bytes were written by device work that is finished: `gpu_written` (pending) says no, `device_wrote` (ever) says yes (the live arena
+/// after a publish, ALIAS-07c).
+struct Finished(Held);
+impl crate::gpu::native_frame::issue::seam::Arena for Finished {
+    fn locate(&self, r: crate::gpu::native_frame::compute::GuestRange) -> Result<crate::gpu::native_frame::issue::seam::BufRef, &'static str> {
+        crate::gpu::native_frame::issue::seam::Arena::locate(&self.0, r)
+    }
+    fn read(&self, r: crate::gpu::native_frame::compute::GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+        crate::gpu::native_frame::issue::seam::Arena::read(&self.0, r, out)
+    }
+    fn save_hole(&self, r: crate::gpu::native_frame::compute::GuestRange) -> Option<&str> {
+        crate::gpu::native_frame::issue::seam::Arena::save_hole(&self.0, r)
+    }
+    fn device_wrote(&self, _r: crate::gpu::native_frame::compute::GuestRange) -> bool {
+        true
+    }
+}
+
+/// ALIAS-07c-live: a range device work wrote and published is never read by the CPU for a cover (`cover_vs_load_device_wrote`); the strict
+/// replay's arena (`device_wrote` is the default, `gpu_written`) answers as before, and an arena nothing wrote is read as before.
+#[test]
+fn a_fetch_over_bytes_finished_device_work_wrote_is_cover_vs_load_device_wrote() {
+    use crate::gpu::native_frame::compute::GuestRange;
+    let mut bytes = vec![0u8; 64];
+    bytes[16..20].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    let none = |_r: GuestRange| false;
+    let mut out = [0u8; 4];
+    let finished = Finished(Held { bytes: bytes.clone(), hole: false, gpu: false });
+    assert_eq!(SaveBytes { arena: &finished, unrun: &none, image_newer: &none }.read(16, &mut out), Err(name::VS_LOAD_DEVICE_WROTE));
+    // Strict: the default `device_wrote` is `gpu_written`, so the answer (and its name) is the one before.
+    let strict = Held { bytes: bytes.clone(), hole: false, gpu: true };
+    assert_eq!(SaveBytes { arena: &strict, unrun: &none, image_newer: &none }.read(16, &mut out), Err(name::VS_LOAD));
+    let plain = Held { bytes, hole: false, gpu: false };
+    assert_eq!(SaveBytes { arena: &plain, unrun: &none, image_newer: &none }.read(16, &mut out), Ok(()));
+    assert_eq!(u32::from_le_bytes(out), 0x1234_5678, "nothing wrote it: read as before");
+}
+
 #[test]
 fn the_save_bytes_are_given_only_where_nothing_wrote_or_may_have_written_them() {
     use crate::gpu::native_frame::compute::GuestRange;

@@ -402,6 +402,12 @@ pub trait Arena {
     fn gpu_written(&self, _r: GuestRange) -> bool {
         false
     }
+    /// Whether recorded device work wrote any byte of the range at any time, finished or not (ALIAS-07c): the CPU view of such a range is the
+    /// device's bytes once the work is done (Vulkan "Host Access"), so a CPU read of it must not decide what a draw covers. The default is
+    /// `gpu_written` (the strict replay's arena scopes its writes to the frame, which is all the replay holds).
+    fn device_wrote(&self, r: GuestRange) -> bool {
+        self.gpu_written(r)
+    }
     /// Whether every byte of `r` was written through a buffer by recorded device work with a stamp (`arena::write_stamp`) above
     /// `stamp`, a write of unknown extent never counting: the buffer write is then newer than a write recorded at `stamp`. The
     /// default says no (an arena that keeps no stamps).
@@ -1980,6 +1986,46 @@ pub trait ImageStore {
         let _ = regs;
         false
     }
+    /// A recorded draw wrote colour slot `slot`'s target: with DCC on, its compression words are written over the DCC range its registers name
+    /// (`images::color_meta_write_void`), bytes of other surfaces that share them are no longer what those surfaces held (ALIAS-08). Nothing by default.
+    fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
+        let _ = (regs, slot);
+    }
+    /// A colour draw about to be recorded whose pixel program exports a proven constant (`psfillproof.rs`) to slot `slot`: when the registers say the
+    /// colour block stores it without conversion and `cover` is `Some(true)` (every texel of the target is written), the one word every dword of the
+    /// target's bytes then holds is armed for the writes `record_color_stores` reports next (ALIAS-07c, `images/alias/psword.rs`). `cover` None: the
+    /// draw's cover was not proven (counted). Nothing by default.
+    fn arm_color_word(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        let _ = (regs, slot, export, cover);
+    }
+    /// The draw's colour writes are reported: the armed words go. Nothing by default.
+    fn disarm_color_words(&mut self) {}
+    /// The draw being recorded has no cover proof, by the name `coverproof` refused it (`cover_vs_load`, `cover_draw_kind`, ...): counted beside
+    /// `cover_unproven` when an armed pixel constant is refused for it (ALIAS-07c). Nothing by default.
+    fn color_cover_why(&mut self, why: &'static str) {
+        let _ = why;
+    }
+    /// Whether the image at `base`, written by a dispatch, has a depth partner with HTILE words (ALIAS-07c-image: only then is the dispatch's
+    /// constant store proved). False by default.
+    fn image_word_partner(&self, base: u64) -> bool {
+        let _ = base;
+        false
+    }
+    /// A dispatch proved to store `word` in every dword of the image at `base` (`fillproof_image.rs`): armed like a colour draw's constant word
+    /// for the writes reported next, gone with `disarm_color_words`. Nothing by default.
+    fn arm_image_word(&mut self, base: u64, word: u32) {
+        let _ = (base, word);
+    }
+    /// The dispatch's constant image store over HTILE words was not proven, by the name `fillproof_image` refused it: counted. Nothing by default.
+    fn image_fill_refused(&mut self, why: &'static str) {
+        let _ = why;
+    }
+    /// Whether a colour slot the draw writes has a depth partner with HTILE words (ALIAS-07c): only then is the draw asked for its cover proof
+    /// in the live path, the same proof the strict replay makes. False by default (an image store that keeps no partners).
+    fn color_word_partner(&self, regs: &Regs) -> bool {
+        let _ = regs;
+        false
+    }
     /// A recorded dispatch is proven to have stored `byte` in every byte of the guest range `r`
     /// (`native_frame/fillproof.rs`). A surface this frame has used whose whole extent lies in `r` is cleared to what
     /// the byte means in its format and counts as written; a surface made later in the frame from memory still so
@@ -2056,6 +2102,27 @@ pub trait ImageStore {
     }
     fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), _aspects: vk::ImageAspectFlags, must: super::super::images::Must) {
         self.mark_written_cover(base, level, level, layers, must);
+    }
+    /// ALIAS-09-tiled: a DB stencil write (or clear, `clear`) of `layers` of the depth image at `base` was reported, with DB_RENDER_CONTROL's
+    /// STENCIL_COMPRESS_DISABLE (bit 5) `compress_disabled`. A stencil plane that has HTILE keeps layers it holds expanded (stencil tiles
+    /// uncompressed) through a write the DB makes with the bit set; any other write, and a clear, leaves them unknown. Nothing by default.
+    fn stencil_db_write(&mut self, base: u64, layers: (u32, u32), compress_disabled: bool) {
+        let _ = (base, layers, compress_disabled);
+    }
+    /// Whether the depth target `regs` binds has a stencil plane with HTILE whose layers this store tracks, and some surface overlaps (ALIAS-09-tiled):
+    /// only then is an in-place decompress draw asked for its cover proof. False by default.
+    fn stencil_decompress_wanted(&self, regs: &Regs) -> bool {
+        let _ = regs;
+        false
+    }
+    /// An in-place decompress draw (DB_RENDER_CONTROL.STENCIL_COMPRESS_DISABLE, no write) proved to cover the first layer of the depth target `regs`
+    /// binds whole: that layer's stencil tiles are uncompressed, so its plane holds the logical stencil (ALIAS-09-tiled). Nothing by default.
+    fn stencil_decompressed(&mut self, regs: &Regs) {
+        let _ = regs;
+    }
+    /// The in-place decompress draw was not proved to cover its target, by the name `coverproof` gave: counted `alias_stencil_expand_cover`. Nothing by default.
+    fn stencil_expand_refused(&mut self, why: &'static str) {
+        let _ = why;
     }
     /// [`ImageStore::mark_written`] for the array layers `layers` (first, count) of the surface's base level: a target's
     /// slice range.

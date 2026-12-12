@@ -556,7 +556,7 @@ fn the_handoff_path_costs() {
     let n = 2000;
     let t = std::time::Instant::now();
     for _ in 0..n {
-        assert!(s.alias_handoff(w, p, &spans));
+        assert!(s.alias_handoff(w, p, &spans).is_some_and(|rest| rest.is_empty()));
     }
     let per = t.elapsed() / n;
     eprintln!("alias_handoff, 72 cells over 80 layers: {per:?} a call");

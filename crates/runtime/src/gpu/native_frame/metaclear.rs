@@ -803,7 +803,8 @@ pub fn clear_in_components(v: vk::ClearColorValue, chan: [u8; 4]) -> vk::ClearCo
 /// `Gfx9Htile::GetClearValue`: the HTILE word of a fast depth clear to `depth` (`stencil_layout`: each HTILE holds a
 /// Z range, SMem, SR1/SR0 and ZMask; else a max Z, a min Z and ZMask). ZMask and SMem are 0 for a clear.
 pub fn htile_word(depth: f32, stencil_layout: bool) -> u32 {
-    let z_min = ((depth * 0x3FFF as f32) + 0.5) as u32;
+    // Mesa `HTILE_Z_CLEAR_REG`/`HTILE_ZS_CLEAR_REG` (ac_descriptors.h): `lroundf((depth) * 0x3FFF)`, half away from zero, the product in f32.
+    let z_min = (depth * 0x3FFF as f32).round() as u32;
     let z_max = z_min;
     if stencil_layout {
         let z_range = (z_max << 6) | 0;
@@ -811,6 +812,111 @@ pub fn htile_word(depth: f32, stencil_layout: bool) -> u32 {
     } else {
         ((z_max & 0x3FFF) << 18) | ((z_min & 0x3FFF) << 4)
     }
+}
+
+/// radeonsi `si_clear.c`: the bits of a stencil-layout HTILE word that hold the depth (`HTILE_DEPTH_WRITEMASK`) and the stencil
+/// (`HTILE_STENCIL_WRITEMASK`: SR0, SR1 and SMEM, bits 4 to 9).
+pub const HTILE_DEPTH_WRITEMASK: u32 = 0xffff_fc0f;
+pub const HTILE_STENCIL_WRITEMASK: u32 = 0x0000_03f0;
+
+/// Mesa `HTILE_Z_UNCOMPRESSED` (zmask 0xF, minz 0, maxz 0x3FFF) and `HTILE_ZS_UNCOMPRESSED` (zmask 0xF, sr0 3, sr1 3, smem 3, zdelta 0x3F,
+/// zbase 0x3FFF), `radv_get_htile_initial_value`: the word that says "the plane's bytes are the data". `stencil_layout`: the word holds the stencil.
+pub fn htile_uncompressed(stencil_layout: bool) -> u32 {
+    if stencil_layout { 0xFFFF_F3FF } else { 0xFFFC_000F }
+}
+
+/// What one aspect of an HTILE word says (`htile_parts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The word is the fast-clear word: the aspect is the clear register's value (Mesa `HTILE_*_CLEAR_REG`: "This only clears HiZ and sets the
+    /// Z/S state to cleared. The DB register contain the full clear values").
+    Clear,
+    /// The word is the uncompressed word: the aspect's bytes in the plane are the data.
+    Plain,
+}
+
+/// An HTILE word read aspect by aspect: the depth part, the stencil part (the layout with stencil results only) and the clear values the
+/// register names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HtileParts {
+    pub depth: Part,
+    pub stencil: Option<Part>,
+    pub depth_value: f32,
+    pub stencil_value: u32,
+    /// The word is an uncompressed word (`Plain` depth) whose Z range is not [0, 1] (`zmask` 0xF with minz/maxz or zdelta/zbase set to a narrower
+    /// range): the range only steers the card's early Z test (counted `alias_htile_zrange_narrow`).
+    pub z_range_narrow: bool,
+    /// The word is an uncompressed stencil word (`smem` 3) whose SR0/SR1 stencil pretest bits are not both 3, "pretest is unknown"
+    /// (counted `alias_htile_pretest_set`).
+    pub pretest_set: bool,
+}
+
+/// The Z-only layout's fields (Mesa `ac_htile_dword.z`): zmask bits 3:0, minz bits 17:4, maxz bits 31:18.
+const Z_ZMASK: u32 = 0xF;
+/// The depth plus stencil layout's fields (`ac_htile_dword.zs`): zmask bits 3:0, sr0 5:4, sr1 7:6, smem 9:8, unused 11:10, zdelta 17:12,
+/// zbase 31:18.
+const ZS_UNUSED: u32 = 0xC00;
+
+/// Whether `word` of the layout is a compressed word: its zmask is one of 1 to 0xE (compressed Z planes), or, in the layout with stencil, its
+/// smem is 1 or 2 (compressed stencil). Mesa (`ac_descriptors.h`) only says zmask 0xF and smem 3 are "uncompressed" and zmask 0 / smem 0
+/// the "cleared" state; the planes a compressed word holds are an AMD encoding no source held defines, and decoding it would imitate the card
+/// (not native): `htile_parts` refuses it with `HTILE_WORD` and the caller counts it apart (`alias_htile_word_compressed`).
+pub fn htile_word_compressed(word: u32, stencil_layout: bool) -> bool {
+    matches!(word & Z_ZMASK, 1..=0xE) || (stencil_layout && matches!((word >> 8) & 3, 1 | 2))
+}
+
+/// Reads `word` aspect by aspect by its fields (Mesa `ac_htile_dword`, `ac_descriptors.h`; PAL `Gfx9Htile::GetInitialValue`: zmask 0xF is "no Z
+/// compression", smem 3 "no stencil compression"; a Z range and the stencil pretest bits are the card's early test state: Mesa, "Z expansion
+/// ... No change to image data. It only affects subsequent Z tests", "Stencil expansion ... No change to image data"):
+/// - depth: zmask 0xF (and, with stencil in the word, the unused bits 0) is `Plain`, whatever the Z range (`z_range_narrow` says it is not
+///   [0, 1]); the word that is the clear word of DB_DEPTH_CLEAR (zmask 0) is `Clear`; any other zmask is `HTILE_WORD`;
+/// - stencil (the layout with stencil only): smem 3 is `Plain`, whatever SR0 and SR1 (`pretest_set` says one is not 3); the word whose bits 4 to
+///   9 are 0x0F0 (SR0 3, SR1 3, SMEM 0) is `Clear`; any other smem is `HTILE_WORD`.
+/// `Clear` follows `htile_clear`'s format rules (`CLEAR_INEXACT` for a D16 depth that is not 0 or 1); `htile_clear` Ok is exactly (Clear, Clear
+/// or none) here. Cost: a few comparisons.
+pub fn htile_parts(word: u32, depth_bits: u32, stencil_clear: u32, tile_stencil_disabled: bool, format: vk::Format) -> Result<HtileParts, &'static str> {
+    let depth = f32::from_bits(depth_bits);
+    if !(0.0..=1.0).contains(&depth) {
+        return Err(name::CLEAR_INEXACT);
+    }
+    let stencil_layout = !tile_stencil_disabled;
+    if stencil_layout && format != vk::Format::D32_SFLOAT_S8_UINT {
+        return Err(name::HTILE_WORD);
+    }
+    let mask = if stencil_layout { HTILE_DEPTH_WRITEMASK } else { u32::MAX };
+    let mut z_range_narrow = false;
+    let depth_part = if word & mask == htile_word(depth, stencil_layout) & mask {
+        Part::Clear
+    } else if word & Z_ZMASK == Z_ZMASK && (!stencil_layout || word & ZS_UNUSED == 0) {
+        // The Z range: minz 0 and maxz 0x3FFF (Z only), zdelta 0x3F and zbase 0x3FFF (with stencil) are [0, 1].
+        z_range_narrow = word & mask != htile_uncompressed(stencil_layout) & mask;
+        Part::Plain
+    } else {
+        return Err(name::HTILE_WORD);
+    };
+    let mut pretest_set = false;
+    let stencil_part = if stencil_layout {
+        match (word >> 8) & 3 {
+            3 => {
+                pretest_set = word & 0xF0 != 0xF0;
+                Some(Part::Plain)
+            }
+            0 if word & HTILE_STENCIL_WRITEMASK == 0x0F0 => Some(Part::Clear),
+            _ => return Err(name::HTILE_WORD),
+        }
+    } else {
+        None
+    };
+    if depth_part == Part::Clear {
+        match format {
+            vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT => {}
+            // Vulkan Fundamentals: only the endpoints of the float to normalized conversion are exact.
+            vk::Format::D16_UNORM if matches!(depth, 0.0 | 1.0) => {}
+            vk::Format::D16_UNORM => return Err(name::CLEAR_INEXACT),
+            _ => return Err(name::HTILE_WORD),
+        }
+    }
+    Ok(HtileParts { depth: depth_part, stencil: stencil_part, depth_value: depth, stencil_value: stencil_clear & 0xFF, z_range_narrow, pretest_set })
 }
 
 /// What an HTILE fill asks for: the depth, and the stencil value when the layout holds the stencil.
@@ -958,6 +1064,13 @@ impl Pending {
             }
         }
         out
+    }
+
+    /// The fills that meet `lo..hi`, sorted and disjoint, not cut to the range (ALIAS-07b, a part of each layer: `alias/htile_part.rs`).
+    pub fn runs_meeting(&self, lo: u64, hi: u64) -> &[MetaFill] {
+        let first = self.fills.partition_point(|f| f.hi <= lo);
+        let end = self.fills.partition_point(|f| f.lo < hi).max(first);
+        &self.fills[first..end]
     }
 
     /// A target took the metadata `lo..hi`: no later target takes it again.
@@ -1606,5 +1719,177 @@ mod tests {
         p.add(0, 0x100, 0x40404040);
         p.subtract(0x40, 0x80);
         assert_eq!(p.find(0, 0x100), Found::Partial(MetaFill { lo: 0, hi: 0x40, word: 0x40404040, index: 3 }));
+    }
+
+    // ---- ALIAS-07b: an HTILE word read aspect by aspect -------------------------------------------------------------------------------
+
+    fn parts(word: u32, stencil_layout: bool, format: vk::Format) -> Result<HtileParts, &'static str> {
+        htile_parts(word, 0.25f32.to_bits(), 0x55, !stencil_layout, format)
+    }
+
+    #[test]
+    fn htile_parts_reads_every_pair_of_aspects_in_both_layouts() {
+        let (z, zs) = (vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT);
+        // Depth only (no stencil in the word): the clear word, the uncompressed word, and anything else.
+        let clear = htile_word(0.25, false);
+        assert_eq!(parts(clear, false, z).map(|p| (p.depth, p.stencil)), Ok((Part::Clear, None)));
+        assert_eq!(parts(htile_uncompressed(false), false, z).map(|p| (p.depth, p.stencil)), Ok((Part::Plain, None)));
+        for word in [0u32, 0x1234_5678, clear ^ 0x10, htile_uncompressed(false) ^ 1] {
+            assert_eq!(parts(word, false, z).map(|_| ()), Err(name::HTILE_WORD), "word {word:#x}");
+        }
+        // Depth and stencil: the four pairs. The depth bits are the depth mask's, the stencil bits bits 4 to 9.
+        let (dc, dp) = (htile_word(0.25, true) & HTILE_DEPTH_WRITEMASK, htile_uncompressed(true) & HTILE_DEPTH_WRITEMASK);
+        let (sc, sp) = (0x0F0u32, 0x3F0u32);
+        for (d, dpart) in [(dc, Part::Clear), (dp, Part::Plain)] {
+            for (s, spart) in [(sc, Part::Clear), (sp, Part::Plain)] {
+                let p = parts(d | s, true, zs).unwrap();
+                assert_eq!((p.depth, p.stencil, p.depth_value, p.stencil_value), (dpart, Some(spart), 0.25, 0x55), "word {:#x}", d | s);
+            }
+        }
+        // A stencil nibble no rule reads, a depth part no rule reads, and the stencil layout of a format with no stencil.
+        assert_eq!(parts(dc | 0x1F0, true, zs).map(|_| ()), Err(name::HTILE_WORD));
+        assert_eq!(parts(0x1234_5678 & HTILE_DEPTH_WRITEMASK | sc, true, zs).map(|_| ()), Err(name::HTILE_WORD));
+        assert_eq!(parts(dc | sc, true, z).map(|_| ()), Err(name::HTILE_WORD));
+        // Bits 8 and 9 of the Z-only layout are minz bits (Mesa `ac_htile_dword.z`): an uncompressed word with a Z range that is not [0, 1].
+        let narrow = parts(htile_uncompressed(false) | 0x0000_0300, false, z).unwrap();
+        assert_eq!((narrow.depth, narrow.z_range_narrow), (Part::Plain, true), "minz is no longer 0: the Z range is not [0, 1]");
+    }
+
+    /// ALIAS-07b-expanded: every zmask value 0..=0xF and every smem value 0..=3 of both layouts, with the neutral and a narrow range.
+    #[test]
+    fn htile_parts_reads_every_zmask_and_smem_value() {
+        let (z, zs) = (vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT);
+        let clear_z = htile_word(0.25, false);
+        let clear_zs = htile_word(0.25, true);
+        // Z only: zmask 0xF is Plain for any minz/maxz; 0 is Clear only as the whole clear word; 1..=0xE is the refusal and `compressed`.
+        for zmask in 0..=0xFu32 {
+            for range in [0x3FFF_u32 << 18, (0x1000u32 << 18) | (0x0200 << 4), 0] {
+                let word = zmask | range;
+                let got = parts(word, false, z);
+                match zmask {
+                    0xF => {
+                        let p = got.unwrap();
+                        assert_eq!((p.depth, p.stencil), (Part::Plain, None), "word {word:#x}");
+                        assert_eq!(p.z_range_narrow, range != 0x3FFF_u32 << 18, "word {word:#x}");
+                        assert!(!htile_word_compressed(word, false));
+                    }
+                    0 if word == clear_z => assert_eq!(got.unwrap().depth, Part::Clear),
+                    _ => {
+                        assert_eq!(got.map(|_| ()), Err(name::HTILE_WORD), "word {word:#x}");
+                        assert_eq!(htile_word_compressed(word, false), (1..=0xE).contains(&zmask), "word {word:#x}");
+                    }
+                }
+            }
+        }
+        // With stencil: zmask x smem x sr, neutral and narrow Z range, the unused bits set or clear.
+        for zmask in 0..=0xFu32 {
+            for smem in 0..=3u32 {
+                for sr in [0xFu32, 0, 0x5] {
+                    for zrange in [0xFFFF_F000u32, 0x1234_5000 & 0xFFFF_F000] {
+                        let word = zmask | (sr << 4) | (smem << 8) | zrange;
+                        let got = parts(word, true, zs);
+                        let depth_clear = word & HTILE_DEPTH_WRITEMASK == clear_zs & HTILE_DEPTH_WRITEMASK;
+                        let expect_depth = match zmask {
+                            0xF => Some(Part::Plain),
+                            0 if depth_clear => Some(Part::Clear),
+                            _ => None,
+                        };
+                        let expect_stencil = match smem {
+                            3 => Some(Part::Plain),
+                            0 if sr == 0xF => Some(Part::Clear),
+                            _ => None,
+                        };
+                        match (expect_depth, expect_stencil, got) {
+                            (Some(d), Some(s), Ok(p)) => {
+                                assert_eq!((p.depth, p.stencil), (d, Some(s)), "word {word:#x}");
+                                assert_eq!(p.pretest_set, s == Part::Plain && sr != 0xF, "word {word:#x}");
+                                assert_eq!(p.z_range_narrow, d == Part::Plain && zrange != 0xFFFF_F000, "word {word:#x}");
+                            }
+                            (_, _, got) => assert_eq!(got.map(|_| ()), Err(name::HTILE_WORD), "word {word:#x}"),
+                        }
+                        assert_eq!(htile_word_compressed(word, true), (1..=0xE).contains(&zmask) || matches!(smem, 1 | 2), "word {word:#x}");
+                    }
+                }
+            }
+        }
+        // The unused bits (11:10) of the layout with stencil name nothing: a word with one set is no rule's.
+        assert_eq!(parts(htile_uncompressed(true) | 0, true, zs).map(|p| p.depth), Ok(Part::Plain));
+        assert_eq!(parts(htile_uncompressed(true) & !0x3FF | 0x3FF | 0x400, true, zs).map(|_| ()), Err(name::HTILE_WORD));
+    }
+
+    /// ALIAS-07b-expanded: where the whole word is a clear (or the uncompressed word) `htile_parts` is what it was.
+    #[test]
+    fn htile_parts_clear_unchanged_and_agrees_with_classify_tile() {
+        let (z, zs) = (vk::Format::D32_SFLOAT, vk::Format::D32_SFLOAT_S8_UINT);
+        for stencil_layout in [false, true] {
+            let format = if stencil_layout { zs } else { z };
+            let p = parts(htile_uncompressed(stencil_layout), stencil_layout, format).unwrap();
+            assert_eq!((p.depth, p.stencil.is_some(), p.z_range_narrow, p.pretest_set), (Part::Plain, stencil_layout, false, false));
+            let c = parts(htile_word(0.25, stencil_layout), stencil_layout, format).unwrap();
+            assert_eq!((c.depth, c.stencil, c.z_range_narrow, c.pretest_set), (Part::Clear, stencil_layout.then_some(Part::Clear), false, false));
+        }
+    }
+
+    #[test]
+    fn htile_parts_and_htile_clear_agree_where_the_whole_word_is_a_clear() {
+        let zs = vk::Format::D32_SFLOAT_S8_UINT;
+        for k in 0..=64u32 {
+            let depth = k as f32 / 64.0;
+            for stencil_layout in [false, true] {
+                let format = if stencil_layout { zs } else { vk::Format::D32_SFLOAT };
+                let word = htile_word(depth, stencil_layout);
+                let whole = htile_clear(word, depth.to_bits(), 7, !stencil_layout, format);
+                let by_part = htile_parts(word, depth.to_bits(), 7, !stencil_layout, format);
+                let (w, p) = (whole.unwrap(), by_part.unwrap());
+                assert_eq!((p.depth, p.depth_value), (Part::Clear, w.depth));
+                assert_eq!(p.stencil, stencil_layout.then_some(Part::Clear));
+                assert_eq!(w.stencil, stencil_layout.then_some(7));
+            }
+        }
+        // Many words: where `htile_clear` says Ok, `htile_parts` agrees; a word that is neither is the same refusal in both.
+        let depth = 1.0f32.to_bits();
+        for word in (0..4096u32).map(|i| i.wrapping_mul(0x9E37_79B1)).chain([0, u32::MAX, htile_word(1.0, true), htile_word(1.0, false)]) {
+            for stencil_layout in [false, true] {
+                let format = if stencil_layout { zs } else { vk::Format::D32_SFLOAT };
+                if htile_clear(word, depth, 0, !stencil_layout, format).is_ok() {
+                    let p = htile_parts(word, depth, 0, !stencil_layout, format).unwrap();
+                    assert_eq!(p.depth, Part::Clear, "word {word:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn htile_parts_keeps_the_depth_range_and_d16_rules_of_htile_clear() {
+        let zs = vk::Format::D32_SFLOAT_S8_UINT;
+        for bits in [(-0.5f32).to_bits(), 1.5f32.to_bits(), f32::NAN.to_bits()] {
+            assert_eq!(htile_parts(0, bits, 0, true, vk::Format::D32_SFLOAT).map(|_| ()), Err(name::CLEAR_INEXACT));
+        }
+        // D16: only 0 and 1 are exact clears; an interior value is inexact (a plain word of it is still plain).
+        let d16 = vk::Format::D16_UNORM;
+        assert!(htile_parts(htile_word(1.0, false), 1.0f32.to_bits(), 0, true, d16).is_ok());
+        assert_eq!(htile_parts(htile_word(0.5, false), 0.5f32.to_bits(), 0, true, d16).map(|_| ()), Err(name::CLEAR_INEXACT));
+        assert_eq!(htile_parts(htile_uncompressed(false), 0.5f32.to_bits(), 0, true, d16).map(|p| p.depth), Ok(Part::Plain));
+        let _ = zs;
+    }
+
+    #[test]
+    fn the_htile_word_rounds_as_lroundf_does() {
+        // Mesa HTILE_Z_CLEAR_REG: `lroundf(depth * 0x3FFF)`, the product in f32, halves away from zero.
+        for k in 0..=0x3FFFu32 {
+            for nudge in [-1i32, 0, 1] {
+                let depth = f32::from_bits((k as f32 / 16383.0).to_bits().wrapping_add(nudge as u32));
+                if !(0.0..=1.0).contains(&depth) {
+                    continue;
+                }
+                let want = (f64::from(depth * 0x3FFF as f32)).round() as u32;
+                assert_eq!(htile_word(depth, false) >> 4 & 0x3FFF, want & 0x3FFF, "depth {depth}");
+                assert_eq!(htile_word(depth, false) >> 18, want, "max z of {depth}");
+            }
+        }
+        // The two uncompressed words and the clear words of the endpoints.
+        assert_eq!((htile_uncompressed(false), htile_uncompressed(true)), (0xFFFC_000F, 0xFFFF_F3FF));
+        assert_eq!(htile_word(1.0, true) & HTILE_STENCIL_WRITEMASK, 0x0F0);
+        assert_eq!(HTILE_DEPTH_WRITEMASK | HTILE_STENCIL_WRITEMASK, u32::MAX);
     }
 }

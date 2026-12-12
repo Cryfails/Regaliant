@@ -379,6 +379,12 @@ impl PlaneLayout {
         self.htile.is_none()
     }
 
+    /// The guest bytes of layers `first..first + count` of this plane (None: past its layers or no stride).
+    pub(super) fn layers_range(self, first: u32, count: u32) -> Option<GuestRange> {
+        (first.checked_add(count)? <= self.layers).then_some(())?;
+        checked_range(self.base, self.stride, first, count)
+    }
+
     #[inline(always)]
     pub(super) fn layer_range(self, layer: u32) -> Option<GuestRange> {
         self.take_layer_range(&mut Evaluation::<SealOff>::off(), layer)

@@ -1887,7 +1887,7 @@ const HTILE_8: [(u32, u32, u32); 13] = [
 ];
 
 /// Return the metadata word offset relative to the start of this array slice.
-fn htile_offset(width: u32, samples: u32, layer: u32, x: u32, y: u32) -> Option<usize> {
+pub(in crate::gpu::native_frame::images) fn htile_offset(width: u32, samples: u32, layer: u32, x: u32, y: u32) -> Option<usize> {
     let table = match samples {
         1 | 2 | 4 => &HTILE_1_2_4,
         8 => &HTILE_8,

@@ -134,7 +134,20 @@ pub struct Mem {
     /// repeat in a batch is found without a scan of `gpu`; every query below sees both tables.
     wide: Vec<GpuWrite>,
     cp: BTreeMap<u64, CpWord>,
+    /// Every range recorded device work wrote, kept after the batch is done (never pruned, sorted, disjoint, merged): ALIAS-07c. A pending write
+    /// (`gpu`) is dropped once its batch is done, and Vulkan "Host Access" (`VK_MEMORY_PROPERTY_HOST_COHERENT_BIT`) then shows the device's bytes to
+    /// the CPU, so a later CPU read of the range would be a read of GPU-written memory: `Arena::device_wrote` asks this record, and a read that
+    /// decides what a draw covers refuses a range in it (`cover_vs_load_device_wrote`).
+    device: Vec<(u64, u64)>,
+    /// A write that named no range happened (`note_gpu_arena`), or `device` overflowed [`DEVICE_WROTE_CAP`]: every range counts as device-written.
+    device_wide: bool,
+    /// How many times `device` overflowed (each one made `device_wide` true), for the named line.
+    device_overflow: u64,
 }
+
+/// The most ranges `Mem::device` holds. Past it the record collapses to "any word" (`device_wide`, counted in `device_overflow`): never a silent
+/// drop, never a range forgotten.
+pub const DEVICE_WROTE_CAP: usize = 4096;
 
 impl Mem {
     /// Recorded GPU work (queue `slot`, batch `value`) will write `r`.
@@ -144,6 +157,7 @@ impl Mem {
         }
         self.seq += 1;
         let (start, end) = (r.base, r.base.saturating_add(r.len));
+        self.note_device_range(start, end);
         // (The same range of the same batch again keeps one entry, newest.)
         if let Some(w) = self.gpu.iter_mut().rev().take(8).find(|w| w.slot == slot && w.value == value && w.start == start && w.end == end) {
             w.seq = self.seq;
@@ -159,11 +173,42 @@ impl Mem {
     /// One entry for each (queue, batch): a repeat in the batch only moves its stamp (a CP word noted after it still answers its own word).
     pub fn note_gpu_arena(&mut self, slot: usize, value: u64) {
         self.seq += 1;
+        self.device_wide = true;
         if let Some(w) = self.wide.iter_mut().find(|w| w.slot == slot && w.value == value) {
             w.seq = self.seq;
             return;
         }
         self.wide.push(GpuWrite { start: 0, end: u64::MAX, slot, value, seq: self.seq });
+    }
+
+    /// Adds `start..end` to the device-written record (merging neighbours); past [`DEVICE_WROTE_CAP`] ranges the record becomes "any word".
+    fn note_device_range(&mut self, start: u64, end: u64) {
+        if self.device_wide || start >= end {
+            return;
+        }
+        let at = self.device.partition_point(|&(_, e)| e < start);
+        let (mut lo, mut hi) = (start, end);
+        let mut last = at;
+        while last < self.device.len() && self.device[last].0 <= hi {
+            lo = lo.min(self.device[last].0);
+            hi = hi.max(self.device[last].1);
+            last += 1;
+        }
+        self.device.splice(at..last, [(lo, hi)]);
+        if self.device.len() > DEVICE_WROTE_CAP {
+            self.device.clear();
+            self.device_wide = true;
+            self.device_overflow += 1;
+        }
+    }
+
+    /// Whether recorded device work ever wrote a word of `start..end` (a write that named no range counts for every range).
+    pub fn device_wrote(&self, start: u64, end: u64) -> bool {
+        if self.device_wide {
+            return true;
+        }
+        let at = self.device.partition_point(|&(_, e)| e <= start);
+        self.device.get(at).is_some_and(|&(s, _)| s < end)
     }
 
     /// Every pending GPU write, ranged and arena-wide.
@@ -588,6 +633,12 @@ impl Arena for LiveArena {
         self.pruned().gpu_overlaps(r.base, r.base.saturating_add(r.len))
     }
 
+    /// ALIAS-07c: recorded device work wrote a word of `r` at any time since the arena was made, finished or not (`Mem::device`). Cost: one lock
+    /// and one binary search.
+    fn device_wrote(&self, r: GuestRange) -> bool {
+        self.mem.lock().device_wrote(r.base, r.base.saturating_add(r.len))
+    }
+
     /// The device run table of the game's windows: what a descriptor chain a shader wrote is followed through on the device
     /// (`resolve.rs`). Without it a draw or dispatch whose descriptors or arguments a shader wrote is refused (`desc_gpu_resolver_no_ring`).
     fn device_runs(&self) -> Option<DeviceRuns> {
@@ -650,6 +701,10 @@ impl Arena for QueueArena<'_> {
 
     fn gpu_written(&self, r: GuestRange) -> bool {
         self.inner.gpu_written(r)
+    }
+
+    fn device_wrote(&self, r: GuestRange) -> bool {
+        Arena::device_wrote(self.inner, r)
     }
 
     fn device_runs(&self) -> Option<DeviceRuns> {
@@ -2927,6 +2982,38 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.unrun_target_write(regs, color_slot)
     }
 
+    fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
+        self.shared.lock_images().0.target_meta_written(regs, slot)
+    }
+
+    fn arm_color_word(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        self.shared.lock_images().0.arm_color_word(regs, slot, export, cover)
+    }
+
+    fn disarm_color_words(&mut self) {
+        self.shared.lock_images().0.disarm_color_words()
+    }
+
+    fn color_cover_why(&mut self, why: &'static str) {
+        self.shared.lock_images().0.color_cover_why(why)
+    }
+
+    fn image_word_partner(&self, base: u64) -> bool {
+        self.shared.lock_images().0.image_word_partner(base)
+    }
+
+    fn arm_image_word(&mut self, base: u64, word: u32) {
+        self.shared.lock_images().0.arm_image_word(base, word)
+    }
+
+    fn image_fill_refused(&mut self, why: &'static str) {
+        self.shared.lock_images().0.image_fill_refused(why)
+    }
+
+    fn color_word_partner(&self, regs: &Regs) -> bool {
+        self.shared.lock_images().0.color_word_partner(regs)
+    }
+
     fn memory_filled(&mut self, io: &mut Io<'_>, r: GuestRange, byte: u8) {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
@@ -3118,6 +3205,28 @@ impl ImageStore for LockedImages {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
         g.0.mark_written_cover(base, lo, hi, layers, must)
+    }
+
+    fn stencil_db_write(&mut self, base: u64, layers: (u32, u32), compress_disabled: bool) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.stencil_db_write(base, layers, compress_disabled)
+    }
+
+    fn stencil_decompress_wanted(&self, regs: &Regs) -> bool {
+        self.shared.lock_images().0.stencil_decompress_wanted(regs)
+    }
+
+    fn stencil_decompressed(&mut self, regs: &Regs) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.stencil_decompressed(regs)
+    }
+
+    fn stencil_expand_refused(&mut self, why: &'static str) {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.stencil_expand_refused(why)
     }
 
     fn survey_color_target(&self, regs: &Regs, slot: u32, layers: u32, area: super::images::CoverRect) -> Option<Vec<Hole>> {
@@ -3416,6 +3525,10 @@ impl LiveCp for LiveQueue {
         })();
         if done.is_ok() {
             self.shared.cut_fresh(&self.spine);
+            // ALIAS-07b: the DMA fill's word over a depth target's HTILE (`void_fills` reported the write first).
+            if bytes != 0 {
+                self.shared.lock_images().0.meta_filled(d, value);
+            }
         }
         done.map_err(|n| self.unrecorded(d, n))
     }
@@ -5771,6 +5884,62 @@ mod tests {
         m.prune(&|_| 9);
         assert_eq!(m.pending(), (0, 0));
         assert_eq!(m.apply(GuestRange { base: 0x10, len: 4 }, &mut [0u8; 4]), Ok(()));
+    }
+
+    /// ALIAS-07c: a range device work wrote stays in the device-written record after its batch is done (the pending table drops it, and the CPU then
+    /// sees the device's bytes: Vulkan "Host Access"); a range it never wrote stays clear; a write that names no range makes every range count; the
+    /// record is bounded (past `DEVICE_WROTE_CAP` ranges it becomes "any word", counted).
+    #[test]
+    fn live_arena_device_wrote_outlives_the_publish_and_refuses_the_cover_fetch() {
+        let mut m = Mem::default();
+        m.note_gpu(GuestRange { base: 0x1000, len: 0x100 }, 0, 4);
+        m.note_gpu(GuestRange { base: 0x1100, len: 0x100 }, 1, 9);
+        m.note_gpu(GuestRange { base: 0x4000, len: 4 }, 0, 4);
+        assert!(m.gpu_overlaps(0x1000, 0x1004) && m.device_wrote(0x1000, 0x1004));
+        // The batches are done: nothing is pending, the record stays.
+        m.prune(&|_| 100);
+        assert!(!m.gpu_overlaps(0x1000, 0x1004), "no pending write");
+        assert!(m.device_wrote(0x1000, 0x1004) && m.device_wrote(0x11ff, 0x1200) && m.device_wrote(0x4000, 0x4004));
+        assert!(m.device_wrote(0x0ff0, 0x1001), "a range that meets the first byte");
+        assert!(!m.device_wrote(0x0ff0, 0x1000) && !m.device_wrote(0x1200, 0x4000) && !m.device_wrote(0x4004, 0x5000), "the bytes the device never wrote");
+        // Adjacent and overlapping writes are one range (the record stays small).
+        assert_eq!(m.device.len(), 2);
+        // A write that names no range: every range counts, from then on.
+        let mut w = Mem::default();
+        assert!(!w.device_wrote(0, u64::MAX));
+        w.note_gpu_arena(0, 4);
+        w.prune(&|_| 100);
+        assert!(w.device_wrote(0x5000, 0x5004) && w.device_wrote(0, 4));
+        // The cap: one more range than the table holds makes the record "any word", counted, never a silent drop.
+        let mut c = Mem::default();
+        for i in 0..=DEVICE_WROTE_CAP as u64 {
+            c.note_gpu(GuestRange { base: 0x10_0000 + i * 0x100, len: 4 }, 0, 4);
+        }
+        assert_eq!(c.device_overflow, 1);
+        assert!(c.device_wrote(0x9000_0000, 0x9000_0004), "past the cap every range counts");
+    }
+
+    /// The live arena answers `Arena::device_wrote` from the record, and the strict arena's default is `gpu_written` (a replay's arena scopes
+    /// its writes to the frame): a range the arena wrote and published is `device_wrote` but not `gpu_written`.
+    #[test]
+    fn live_arena_device_wrote_answers_after_the_batch_is_done_and_the_default_is_gpu_written() {
+        let r = Rig::new(true);
+        let range = GuestRange { base: BASE + 0x2000, len: 0x40 };
+        let other = GuestRange { base: BASE + 0x6000, len: 0x40 };
+        assert!(!Arena::device_wrote(&*r.arena, range));
+        // A recorded write (the same path as `live_label_is_not_written_while_the_batch_is_not_done`), its batch closed and submitted.
+        r.queue.rec.lock().buffer_use(r.buf(BASE + 0x2000, 0x40), Use::Write);
+        assert!(Arena::device_wrote(&*r.arena, range) && Arena::gpu_written(&*r.arena, range));
+        r.spine.release(r.slot, vec![Effect::Label { addr: LABEL, value: 9, wide: false }]).unwrap();
+        r.spine.end_submission(r.slot, 1, true).unwrap();
+        r.spine.step(std::time::Instant::now());
+        assert!(Arena::gpu_written(&*r.arena, range), "the batch is not done yet");
+        // The batch completes: the pending write is dropped; the record is not.
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        assert!(!Arena::gpu_written(&*r.arena, range), "published: nothing pending");
+        assert!(Arena::device_wrote(&*r.arena, range), "but the CPU view of it is the device's");
+        assert!(!Arena::device_wrote(&*r.arena, other));
     }
 
     /// With `follow`: after the recorder's write_unbounded a CPU read of any arena word waits for the batch (the arena refuses it, a hook

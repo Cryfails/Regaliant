@@ -245,6 +245,8 @@ impl DrawDevice for FakeDev {
 struct FakeStages(Rc<RefCell<Option<Result<(StageIo, Option<StageIo>), &'static str>>>>, Rc<Cell<Instance>>);
 
 thread_local! {
+    /// How many times the lane asked for the stages with their cover proof (`Stages::prepare_depth_cover`).
+    static COVER_PREPARED: Cell<u32> = const { Cell::new(0) };
     /// What `Stages::code_only` answers (None: the trait's default, a refusal).
     static CODE_ONLY: RefCell<Option<Result<Vec<CodeStore>, &'static str>>> = const { RefCell::new(None) };
 }
@@ -252,6 +254,10 @@ thread_local! {
 impl Stages for FakeStages {
     fn code_only(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<Vec<CodeStore>, CodeRefusal> {
         CODE_ONLY.with(|c| c.borrow().clone()).unwrap_or(Err("draw_stages_unprepared")).map_err(CodeRefusal::from)
+    }
+    fn prepare_depth_cover(&mut self, regs: &Regs, mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
+        COVER_PREPARED.with(|c| c.set(c.get() + 1));
+        self.prepare(regs, mem)
     }
     fn prepare(&mut self, _regs: &Regs, _mem: &StageMem<'_>) -> Result<StagePair, &'static str> {
         match self.0.borrow().clone().expect("a stage script") {
@@ -468,6 +474,10 @@ struct Imgs {
     depth_needs_binding: bool,
     /// T# words (0, 2) whose texture has this view handle (a view of its own, not the target view that shares the image).
     views: Vec<((u32, u32), u64)>,
+    /// ALIAS-07c: what `color_word_partner` answers, the cover each `arm_color_word` was given, and the coverproof names told by `color_cover_why`.
+    word_partner: bool,
+    armed: Vec<Option<bool>>,
+    cover_why: Vec<&'static str>,
 }
 
 /// The image handle of a pre-draw copy is this plus the T#'s word 0.
@@ -493,6 +503,15 @@ fn target_read_surface(word: u32) -> Surface {
 }
 
 impl seam::ImageStore for Imgs {
+    fn color_word_partner(&self, _regs: &Regs) -> bool {
+        self.word_partner
+    }
+    fn arm_color_word(&mut self, _regs: &Regs, _slot: u32, _export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        self.armed.push(cover);
+    }
+    fn color_cover_why(&mut self, why: &'static str) {
+        self.cover_why.push(why);
+    }
     fn survey_sampler_branch(&self, words: &[u32; 4], compare: bool, uses: crate::gpu::native_pass::rres_sampler::SampleUses) -> Option<DrawBranch> {
         self.sampler_caps.and_then(|caps| sampler_spec_check::<true>(words, compare, caps, uses).branch)
     }
@@ -900,7 +919,7 @@ fn rig_with_writer<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Poli
         arena: Spy { inner: OneRun { base: 0x10_0000, bytes: vec![0; 0x4000], save_holes: Vec::new() }, reads: Default::default(), gpu_written: Vec::new(), stamp: Cell::new(1), rewrites: Default::default(), vers: Vec::new() },
         rec: Rec { cb, recording: Rc::new(Cell::new(1)), splits: splits.clone(), log: log.clone(), pending: Vec::new(), barrier: barrier.clone(), readback: None, depth: Default::default(), unavailable_image: None, refused_image_use: false, invalidate_load: None, writers: Default::default(), writer_calls: Cell::new(0) },
         holes: HoleList::default(),
-        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new() },
+        imgs: Imgs { log, fail_texture: None, fail_pre_draw_copy: None, stand_ins: Vec::new(), depth_words: Vec::new(), stencil_words: Vec::new(), writes: Vec::new(), covers: Vec::new(), initialized: Vec::new(), start: Vec::new(), unproven: Vec::new(), watch: None, owed_words: Vec::new(), owed_targets: Vec::new(), owed_slots: false, fail_slots: None, arena_runs: 0, cut: None, sampler_caps: None, unavailable_targets: Vec::new(), expired_load: None, depth_needs_binding: false, views: Vec::new(), word_partner: false, armed: Vec::new(), cover_why: Vec::new() },
         store: Store(Ok(program(vec![], true))),
         unrun: Unrun::default(),
         live: false,
@@ -1147,6 +1166,7 @@ fn io(code_hash: u64, bindings: Vec<tr::Binding>, resources: Vec<Resolved>) -> S
         mrt_count: 0,
         fmt: Default::default(),
         cover: Default::default(),
+        ps_exports: None,
         writes_memory: Some(false),
         lod_feed: None,
         lod_forms: std::sync::Arc::from([]),
@@ -9960,4 +9980,65 @@ fn rect_list_restart_layer_and_viewport_no_longer_stop_and_a_missing_geometry_st
     }
     assert!(is_rect_list(&plain));
     assert!(!is_rect_list(&index_regs(0)));
+}
+
+// ---- ALIAS-07c: the cover proof of a colour draw, live and replay --------------------------------------------------------------------------
+
+/// A pixel stage that exports the constant 1 to slot 0 (`psfillproof::PsExports`).
+fn constant_export() -> Arc<crate::gpu::native_frame::psfillproof::PsExports> {
+    use crate::gpu::native_frame::psfillproof::{PsExports, SlotExport, Word};
+    let mut slots = [None; 8];
+    slots[0] = Some(SlotExport { compr: false, en: 0xF, srcs: [Some(Word::Const(1)), None, None, None] });
+    Arc::new(PsExports { slots })
+}
+
+fn cover_draw(live: bool, partner: bool, vs_cover: Option<StageCover>) -> (Verdict, Vec<Option<bool>>, Vec<&'static str>, u32) {
+    let base = 0x10d0980000;
+    let mut r = rig();
+    r.live = live;
+    r.imgs.word_partner = partner;
+    let (mut vs, ps, named) = textured(0x1000, 0x10_0100);
+    let mut ps = ps.unwrap();
+    ps.ps_exports = Some(constant_export());
+    if let Some(c) = vs_cover {
+        vs.cover = c;
+    }
+    *r.script.borrow_mut() = Some(Ok((vs, Some(ps))));
+    r.store = Store(Ok(program(named, true)));
+    let before = COVER_PREPARED.with(|c| c.get());
+    let v = r.auto(&regs_with(base));
+    let asked = COVER_PREPARED.with(|c| c.get()) - before;
+    (v, r.imgs.armed.clone(), r.imgs.cover_why.clone(), asked)
+}
+
+#[test]
+fn alias07c_live_a_full_screen_triangle_arms_the_word_in_live_and_in_replay() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    for live in [true, false] {
+        let (v, armed, why, asked) = cover_draw(live, true, None);
+        assert_eq!(v, Verdict::Done, "live {live}");
+        assert_eq!(asked, 1, "live {live}: a colour slot with an HTILE partner asks the stages for their cover proof");
+        assert_eq!(armed, vec![Some(true)], "live {live}: the big triangle covers the whole target, from the draw's own state");
+        assert!(why.is_empty(), "live {live}");
+    }
+}
+
+#[test]
+fn alias07c_live_a_draw_the_proof_cannot_give_is_cover_unproven_with_its_coverproof_name() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    // A vertex program whose position needs a fetch the live path cannot read (`cover_vs_load`) keeps the refusal and names it.
+    let (v, armed, why, _) = cover_draw(true, true, Some(StageCover::Vertex(Err(coverproof::name::VS_LOAD))));
+    assert_eq!(v, Verdict::Done);
+    assert_eq!(armed, vec![None]);
+    assert_eq!(why, vec![coverproof::name::VS_LOAD]);
+}
+
+#[test]
+fn alias07c_live_no_htile_partner_asks_no_cover_and_changes_nothing() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    // Live, no partner: the stages are prepared without the cover proof (the draw is exactly the draw it was), so a colour draw's cover is unproven.
+    let (v, armed, _, asked) = cover_draw(true, false, None);
+    assert_eq!(v, Verdict::Done);
+    assert_eq!(asked, 0, "no partner, no cover proof asked of the stages");
+    assert_eq!(armed.len(), 1, "the arm call is still made; the store ignores a target with no partner");
 }

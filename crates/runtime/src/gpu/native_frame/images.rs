@@ -387,6 +387,9 @@ pub mod name {
     /// (`IMAGE_GUEST_DEPTH_PLANE_SERVED`). The stencil plane's newest bytes are not proven: no write of the stencil aspect is recorded apart from
     /// the depth image's (`WriteLedger` has no planes).
     pub const IMAGE_GUEST_DEPTH_UNSERVED: &str = "image_guest_depth_unserved";
+    /// A recorded colour draw's compression words (its DCC range) lie over bytes the engine cannot give: the bytes the console's colour
+    /// compressor wrote are not texels of any image (ALIAS-08, `alias/meta.rs`).
+    pub const IMAGE_GUEST_DCC_UNSERVED: &str = "image_guest_dcc_unserved";
     /// A volume of several levels whose chain has a mip in the tail: the device detiler's volume form has no room for a tail mip's coordinates
     /// (`NativeLayout::device_words`), so the memory is not put in the image's order on the device; the CPU detiler lays the mip out.
     pub const IMAGE_GUEST_VOLUME_TAIL: &str = "image_guest_volume_tail_unserved";
@@ -2129,18 +2132,25 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         // A skipped draw's target write is the image's own write, not a buffer write over its memory.
         self.void_memory(r, !image);
         self.homes_skipped_wrote(r);
+        // A skipped draw's target write is the image's own: only a command that is not an image write puts words over a DCC range.
+        if !image {
+            self.count_dcc_buffer_write(r, true);
+        }
     }
 
     fn memory_written(&mut self, r: GuestRange) {
+        self.stencil_meta_memory_written(r.base, r.base.saturating_add(r.len));
         // A recorded write after a skipped one makes the bytes its own.
         self.refills.voided.remove(r.base, r.base.saturating_add(r.len));
         self.void_memory(r, true);
         self.homes_memory_written(r);
+        self.count_dcc_buffer_write(r, false);
         // The cells of the images over those bytes hold older ones: refilled from the arena where they are read or written next.
         self.refill_mark(r);
     }
 
     fn memory_write_unknown(&mut self) {
+        self.stencil_meta_forget(None);
         for e in self.active.surfaces.values_mut() {
             e.stencil_absorbed = false;
         }
@@ -2150,6 +2160,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.invalidate_unknown_depth_writes();
         self.invalidate_unknown_color_writes();
         self.drop_all_lends();
+        self.dcc_unknown_write();
     }
 
     fn unrun_texture_write(&mut self, tsharp: &[u32; 8]) {
@@ -2165,6 +2176,39 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn register_clear_words_changed(&self, regs: &Regs) -> bool {
         NativeImages::register_clear_words_changed(self, regs)
+    }
+
+    fn target_meta_written(&mut self, regs: &Regs, slot: u32) {
+        self.color_meta_written(regs, slot);
+    }
+
+    fn arm_color_word(&mut self, regs: &Regs, slot: u32, export: (bool, u8, [u32; 4]), cover: Option<bool>) {
+        self.color_word_arm(regs, slot, export, cover);
+    }
+
+    fn disarm_color_words(&mut self) {
+        self.aliases.write_words.clear();
+        self.aliases.cover_why = None;
+    }
+
+    fn color_cover_why(&mut self, why: &'static str) {
+        self.aliases.cover_why = Some(why);
+    }
+
+    fn color_word_partner(&self, regs: &Regs) -> bool {
+        Self::color_word_partner(self, regs)
+    }
+
+    fn image_word_partner(&self, base: u64) -> bool {
+        !self.aliases.overlap.is_empty() && self.has_htile_partner(self.canon(base))
+    }
+
+    fn arm_image_word(&mut self, base: u64, word: u32) {
+        self.image_word_arm(base, word);
+    }
+
+    fn image_fill_refused(&mut self, why: &'static str) {
+        self.refills.refill.alias3.image_fill_why.note(why);
     }
 
     fn unrun_target_write(&mut self, regs: &Regs, color_slot: Option<u32>) {
@@ -2388,6 +2432,22 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn mark_written_cover(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must) {
         self.mark_written_cover_with(base, lo, hi, layers, must, true);
+    }
+
+    fn stencil_db_write(&mut self, base: u64, layers: (u32, u32), compress_disabled: bool) {
+        self.stencil_meta_db_write_with(base, layers, compress_disabled);
+    }
+
+    fn stencil_decompress_wanted(&self, regs: &Regs) -> bool {
+        self.stencil_meta_decompress_wanted(regs)
+    }
+
+    fn stencil_decompressed(&mut self, regs: &Regs) {
+        self.stencil_meta_decompressed(regs);
+    }
+
+    fn stencil_expand_refused(&mut self, why: &'static str) {
+        self.refills.refill.alias3.stencil_expand_why.note(why);
     }
 
     fn mark_depth_cover(&mut self, base: u64, level: u32, layers: (u32, u32), aspects: vk::ImageAspectFlags, must: Must) {

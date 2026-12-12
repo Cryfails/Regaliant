@@ -2786,6 +2786,31 @@ pub fn color_meta_write_void(regs: &Regs, slot: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// The field that keeps colour slot `slot`'s DCC extent unproven (ALIAS-08c), None when the registers prove it: a target spec the registers
+/// do not prove is `Shape`. Counted by name (`alias_dcc_extent_unproven`). Cost: a few register reads, only for a target whose range has no end.
+pub fn dcc_unproven_field(regs: &Regs, slot: u32) -> Option<crate::gpu::native_frame::dccextent::DccField> {
+    use crate::gpu::native_frame::dccextent::{target_dcc_extent, DccField};
+    let Ok(t) = color_target_spec(regs, slot) else { return Some(DccField::Shape) };
+    let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
+    let bytes = format_table::color(t.format).filter(|c| !c.compressed()).map_or(0, |c| c.block.bytes);
+    target_dcc_size(&t, bytes, a3).err()
+}
+
+/// The DCC bytes of colour target `t` (`a3` is CB_COLORn_ATTRIB3): [`target_dcc_extent_chain`] over the target's mip chain, the tail level from the
+/// target's own layout (`chain_first_tail`), or the field that keeps it unproven.
+fn target_dcc_size(t: &TargetSpec, bytes: u32, a3: u32) -> Result<u64, crate::gpu::native_frame::dccextent::DccField> {
+    use crate::gpu::native_frame::dccextent::{target_dcc_extent_chain, DccField};
+    let tail = if t.levels == 1 { 1 } else { target_desc(t, false).and_then(|d| chain_first_tail(&d)).map_err(|_| DccField::Shape)? };
+    target_dcc_extent_chain(t.width, t.height, t.layers, bytes, t.sw_mode, a3 & (1 << 30) != 0, (a3 >> 24) & 3, a3 & (1 << 13) != 0, t.levels, tail)
+}
+
+/// The guest base of colour slot `slot`'s image (CB_COLORn_BASE and CB_COLORn_BASE_EXT: `color_target_spec`'s base), whether or not the rest of
+/// its spec is proven.
+pub fn color_image_base(regs: &Regs, slot: u32) -> u64 {
+    let [lo, hi, ..] = color_view_inputs(slot);
+    ((ctx_reg(regs, lo) as u64) << 8) | ((ctx_reg(regs, hi) as u64 & 0xFF) << 40)
+}
+
 /// The HTILE range a draw's write through the depth and stencil target can change, None when the target has no HTILE
 /// (DB_Z_INFO TILE_SURFACE_ENABLE, bit 29). As `color_meta_write_void`, a target whose spec the registers do not prove voids
 /// from its HTILE base on.
@@ -2807,12 +2832,11 @@ pub(super) fn dcc_bind(regs: &Regs, slot: u32, t: &TargetSpec) -> MetaBind {
     let a3 = ctx_reg(regs, 0x28EE0 + 4 * slot);
     let info = ctx_reg(regs, 0x28C70 + 0x3C * slot);
     let pipe_aligned = a3 & (1 << 30) != 0;
-    // A chain (MAX_MIP above 0): `HwlComputeDccInfo` with `numMipLevels`, the tail level from the target's own layout (the texture chain's rule).
+    // ALIAS-08c: the extent is addrlib's `HwlComputeDccInfo` for either render-target-optimized X mode (4KB_R_X and 64KB_R_X), a chain (MAX_MIP above 0)
+    // with the tail level from the target's own layout (the texture chain's rule); what the registers leave unproven (VAR_R_X, another mode, a volume,
+    // META_LINEAR) is a named field (`dcc_unproven_field`), the refusal as before.
     let size = format_table::color(t.format).filter(|c| !c.compressed()).ok_or(metaclear::name::EXTENT_UNPROVEN)
-        .and_then(|c| {
-            let tail = if t.levels == 1 { Ok(1) } else { chain_first_tail(&target_desc(t, false)?) };
-            metaclear::dcc_size_chain(t.width, t.height, t.layers, c.block.bytes, t.sw_mode, pipe_aligned, (a3 >> 24) & 3, a3 & (1 << 13) != 0, t.levels, tail?)
-        });
+        .and_then(|c| target_dcc_size(t, c.block.bytes, a3).map_err(|_| metaclear::name::EXTENT_UNPROVEN));
     let image_base = |s: u32| ((ctx_reg(regs, 0x28C60 + 0x3C * s) as u64) << 8) | ((ctx_reg(regs, 0x28E40 + 4 * s) as u64 & 0xFF) << 40);
     let shared = (0..8).filter(|&o| o != slot).any(|o| {
         let oi = ctx_reg(regs, color_info_addr(o));

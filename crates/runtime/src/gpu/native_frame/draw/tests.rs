@@ -3413,8 +3413,6 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     set(&mut dual, 0x28814, (1 << 3) | (2 << 5) | (2 << 8));
     assert!(state(&dual, 1).is_ok());
     expect(&|r| set(r, 0x28C38, 0xFFFF), ds::refusal::SAMPLE_MASK_PIXELS);
-    // A raster op the register database does not name.
-    expect(&|r| set(r, 0x28808, 0x00050010), ds::refusal::LOGIC_OP_UNNAMED);
     // The clip volume: the -1..1 clip space, a user clip plane, one Z clip disabled with the clamp off.
     expect(&|r| set(r, 0x28810, 1 << 26), ds::refusal::CLIP_SPACE);
     expect(&|r| set(r, 0x28810, (1 << 19) | 1), ds::refusal::CLIP_PLANES);
@@ -6965,6 +6963,68 @@ fn a_blend_that_reads_the_second_source_draws_through_the_dual_source_form() {
     assert_eq!((asked.len(), asked[0].dual, asked[0].class_of(0)), (1, true, Some(0)));
 }
 
+/// covcb2b2: a draw whose FORCE_DST_ALPHA_1 alpha equation is not a Vulkan equation alone (here ONE over ONE_MINUS_SRC_ALPHA, ADD, beside a colour
+/// equation that reads no source alpha) asks the store for the alpha fold form of the program with the fold the equation gives (`fold_need`), the
+/// slot typed float; with the bit clear, or an equation Vulkan serves, the stored form serves it and no form is asked for.
+#[test]
+fn a_forced_alpha_equation_no_equation_serves_draws_through_the_fold_form() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    use super::super::forms::{FormKey, MrtMap};
+    use crate::gpu::native_pass::direct::store_id::MrtClass;
+    use rdna::translate::{AlphaFold, FoldFactor, FoldOp};
+    let rgba = (10 << 2) | (1 << 15);
+    // ENABLE (bit 30), SEPARATE_ALPHA_BLEND (bit 29); colour ONE / ZERO / ADD; alpha ONE / ONE_MINUS_SRC_ALPHA (5) / ADD.
+    let over_alpha = (1 << 30) | (1 << 29) | 1 | (1 << 16) | (5 << 24);
+    let run = |attrib: u32, control: u32, mask: u32, rop3: u32, degamma: bool| {
+        let mut r = rig();
+        script_form(&mut r, splitting_stage(false));
+        let mut regs = regs_with(0x10d0980000);
+        set(&mut regs, 0x28C70, rgba);
+        set(&mut regs, 0x28C74, attrib);
+        set(&mut regs, 0x28780, control);
+        set(&mut regs, 0x28808, 0x0000_0010 | (rop3 << 16) | (u32::from(degamma) << 3));
+        set(&mut regs, 0x28238, mask);
+        set(&mut regs, 0x2823C, mask);
+        let map = MrtMap { split: 0, classes: [0b001, 0, 0, 0, 0, 0, 0, 0], at: [0, 1, 2, 3, 4, 5, 6, 7], count: 1, dual: false };
+        FORM_ANSWER.with(|a| *a.borrow_mut() = Some(a_form(79, map, [Some(MrtClass::Float), None, None, None, None, None, None, None])));
+        let verdict = r.auto(&regs);
+        r.close();
+        (verdict, r.take(), ASKED_FORMS.with(|a| a.borrow().clone()))
+    };
+    let one = FoldFactor { constant: 1f32.to_bits(), slope: 0 };
+    let one_minus_a = FoldFactor { constant: 1f32.to_bits(), slope: (-1f32).to_bits() };
+    let (verdict, log, asked) = run(1 << 17, over_alpha, 0xF, 0xCC, false);
+    assert_eq!(verdict, Verdict::Done, "{log:#?}");
+    assert!(log.iter().any(|l| l == "shaders 11 Some(79)"), "the fold form's pixel object is bound: {log:#?}");
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].classes, asked[0].dual, asked[0].pixel), (FormKey::pack([(0, 0)]), false, 0xbb));
+    assert_eq!(asked[0].fold, Some(AlphaFold { slot: 0, clamp: 1, op: FoldOp::Add, src: one, dst: one_minus_a, rgb_saturate: false, srgb: 0 }));
+    // Must change nothing: the bit clear, the alpha not written, or no blend asks for no fold and draws with the stored objects.
+    for (attrib, control, mask) in [(0, over_alpha, 0xF), (1 << 17, over_alpha, 0x7), (1 << 17, 0, 0xF)] {
+        let (verdict, log, asked) = run(attrib, control, mask, 0xCC, false);
+        assert_eq!(verdict, Verdict::Done, "{attrib:#x} {control:#x} {mask:#x}");
+        assert!(log.iter().any(|l| l == "shaders 11 Some(12)"), "{attrib:#x} {control:#x} {mask:#x}: {log:#?}");
+        assert!(asked.iter().all(|k| k.fold.is_none()), "{attrib:#x} {control:#x} {mask:#x}: {asked:?}");
+    }
+    // A colour factor that reads the source alpha beside an alpha fold: refused by name, no form asked for.
+    let reads_alpha = (1 << 30) | (1 << 29) | 4 | (5 << 8) | (1 << 16) | (5 << 24);
+    let (verdict, _, asked) = run(1 << 17, reads_alpha, 0xF, 0xCC, false);
+    assert_eq!(verdict, Verdict::Skip(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
+    assert!(asked.is_empty());
+    // DEGAMMA_ENABLE beside a logic operation (AND 0x88): the UNORM attachment, an sRGB-encoding pixel stage (the fold form's `srgb` mask).
+    // (The rig's device offers no logic operation: the draw stops at the device's feature check, after the form was asked for.)
+    let (verdict, log, asked) = run(0, 0, 0xF, 0x88, true);
+    assert!(matches!(verdict, Verdict::Done | Verdict::Skip("state_feature_disabled")), "{verdict:?} {log:#?}");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].fold.map(|f| (f.srgb, f.op, f.rgb_saturate)), Some((1, FoldOp::Pass, false)));
+    // The bit with no logic operation (COPY: an sRGB attachment, no form), the logic operation without the bit, and DISABLE_ROP3 on the slot.
+    for (control, rop3, degamma) in [(0, 0xCC, true), (0, 0x88, false), (1 << 31, 0x88, true)] {
+        let (_, log, asked) = run(0, control, 0xF, rop3, degamma);
+        assert!(asked.is_empty(), "{control:#x} {rop3:#x} {degamma}: {asked:?}");
+        let _ = log;
+    }
+}
+
 /// Binds `n` colour targets: slot 0's registers copied to the slots after it, each with a base of its own, every slot drawn to.
 fn bind_slots(regs: &mut Regs, n: u32) {
     for slot in 1..n {
@@ -8198,8 +8258,8 @@ pub(in crate::gpu::native_frame) fn seal_fixed_draw_state_fixture() -> rdna::sea
     for rop3 in 0..256 {
         let mut evaluation = visit.exact_guard_evaluation("draw.state.logic_operation", 0, None).unwrap();
         let op = ds::admit_logic_op(&mut evaluation, rop3);
-        // The sixteen two-operand bytes (equal nibbles) and the twelve pattern-and-destination bytes of the enum (covcb2b).
-        assert_eq!(op.is_ok(), rop3 >> 4 == rop3 & 15 || [0x05, 0x0A, 0x0F, 0x50, 0x5A, 0x5F, 0xA0, 0xA5, 0xAF, 0xF0, 0xF5, 0xFA].contains(&rop3));
+        // Every byte (covcb2b2): the two-operand bytes, the pattern-and-destination ones and the rest, none refused.
+        assert!(op.is_ok(), "{rop3:#x}");
         if rop3 == 0xCC { assert_eq!(op, Ok(None)); }
     }
     for class in LOGIC_BLEND_SLOTS {
@@ -8550,8 +8610,12 @@ fn covcb_force_dst_alpha_through_the_draw_state() {
     let saturate = (1 << 30) | 10 | (1 << 8);
     // (Alpha not written here: the alpha equation of this word adds the stored alpha, the case above.)
     assert_eq!(run(rgba, 1 << 17, saturate, 0x7, 0xCC).unwrap().colors[0].color.0, B::ZERO);
-    assert_eq!(run((12 << 2) | (7 << 8), 1 << 17, saturate, 0x7, 0xCC).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
-    assert_eq!(run(rgba, 1 << 17, saturate, 0xF, 0xCC).err(), Some(ds::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE));
+    // covcb2b2: on a float attachment the factor is min(A, 0) of the exported alpha: the pixel stage's colour times it (the fold form) with the colour
+    // factor ONE; the alpha equation of the word (ADD, SATURATE and ONE) folds too where alpha is written (UNORM: SATURATE as an alpha factor is ONE).
+    let float_sat = run((12 << 2) | (7 << 8), 1 << 17, saturate, 0x7, 0xCC).unwrap();
+    assert_eq!(float_sat.colors[0].color.0, B::ONE);
+    let folded = run(rgba, 1 << 17, saturate, 0xF, 0xCC).unwrap();
+    assert_eq!((folded.colors[0].color.0, folded.colors[0].alpha), (B::ZERO, (B::ONE, B::ZERO, vk::BlendOp::ADD)));
     // A logic operation (ROP3 AND 0x88) on a slot with the bit: refused by name; DISABLE_ROP3 (bit 31 of the blend word) keeps the slot out of it; the
     // bit clear is the logic draw it was.
     assert!(run(rgba, 0, 0, 0xF, 0x88).is_ok());

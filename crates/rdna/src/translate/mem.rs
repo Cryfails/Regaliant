@@ -6837,6 +6837,87 @@ pub fn exports_no_write(insts: &[Inst]) -> bool {
     insts.iter().any(export_writes_nothing)
 }
 
+/// The colour output of a slot under `Spec::alpha_fold` (`super::AlphaFold`): `cs` (R, G, B, A, floats) becomes the output the draw blends with
+/// the alpha equation (ONE, ZERO, ADD). With A the exported alpha (clamped when `fold.clamp`, a NaN 0), fs and fd the folded factors
+/// (`constant + slope * A`): ADD A * fs + fd, SUBTRACT A * fs - fd, REVERSE_SUBTRACT fd - A * fs, MIN min(A, 1), MAX max(A, 1) (Vulkan,
+/// Framebuffer, Blending, the blend operations with the destination alpha 1), PASS A. `rgb_saturate`: R, G and B (clamped like A) are multiplied
+/// by min(A, 0), the SRC_ALPHA_SATURATE factor min(A, 1 - A_d) with A_d = 1. Cost: at most a dozen scalar operations per fold export.
+fn fold_alpha<H: EmissionHook>(tr: &mut T<'_, H>, fold: super::AlphaFold, slot: u32, cs: &mut [Word]) -> R<()> {
+    use super::FoldOp;
+    let f = tr.t.f32;
+    let bt = tr.t.bool_;
+    let (zero, one) = (tr.f(0.0), tr.f(1.0));
+    if fold.encodes(slot) {
+        // The sRGB transfer function (Vulkan, Textures, sRGB transfer functions) of R, G and B clamped to [0, 1] (a NaN is 0): 12.92 c up to
+        // 0.0031308, else 1.055 c^(1/2.4) - 0.055. The alpha is not encoded.
+        let (k_low, k_a, k_b, k_pow, knee) = (tr.f(12.92), tr.f(1.055), tr.f(0.055), tr.f(1.0 / 2.4), tr.f(0.0031308));
+        for c in cs.iter_mut().take(3) {
+            let ordered = e(tr.b.f_ord_equal(bt, None, *c, *c))?;
+            let x = e(tr.b.select(f, None, ordered, *c, zero))?;
+            let below = tr.glsl2(f, GLOp::FMin, x, one)?;
+            let x = tr.glsl2(f, GLOp::FMax, below, zero)?;
+            let low = e(tr.b.f_mul(f, None, x, k_low))?;
+            let powered = tr.glsl2(f, GLOp::Pow, x, k_pow)?;
+            let scaled = e(tr.b.f_mul(f, None, powered, k_a))?;
+            let high = e(tr.b.f_sub(f, None, scaled, k_b))?;
+            let is_low = e(tr.b.f_ord_less_than_equal(bt, None, x, knee))?;
+            *c = e(tr.b.select(f, None, is_low, low, high))?;
+        }
+    }
+    if !fold.folds(slot) {
+        return Ok(());
+    }
+    let raw = cs[3];
+    let a = if fold.clamp != 0 {
+        // A NaN converts to 0 in a normalized attachment: `x == x` is false for it.
+        let ordered = e(tr.b.f_ord_equal(bt, None, raw, raw))?;
+        let x = e(tr.b.select(f, None, ordered, raw, zero))?;
+        let lo = if fold.clamp == 2 { tr.f(-1.0) } else { zero };
+        let below = tr.glsl2(f, GLOp::FMin, x, one)?;
+        tr.glsl2(f, GLOp::FMax, below, lo)?
+    } else {
+        raw
+    };
+    if fold.rgb_saturate {
+        let m = tr.glsl2(f, GLOp::FMin, a, zero)?;
+        for c in cs.iter_mut().take(3) {
+            // The blender clamps the source colour to the attachment's range before it multiplies it by a factor.
+            if fold.clamp != 0 {
+                let ordered = e(tr.b.f_ord_equal(bt, None, *c, *c))?;
+                let x = e(tr.b.select(f, None, ordered, *c, zero))?;
+                let lo = tr.f(-1.0);
+                let below = tr.glsl2(f, GLOp::FMin, x, one)?;
+                *c = tr.glsl2(f, GLOp::FMax, below, lo)?;
+            }
+            *c = e(tr.b.f_mul(f, None, *c, m))?;
+        }
+    }
+    let factor = |tr: &mut T<'_, H>, k: super::FoldFactor| -> R<Word> {
+        let c = tr.f(f32::from_bits(k.constant));
+        if k.slope << 1 == 0 {
+            return Ok(c);
+        }
+        let s = tr.f(f32::from_bits(k.slope));
+        let m = e(tr.b.f_mul(f, None, s, a))?;
+        e(tr.b.f_add(f, None, c, m))
+    };
+    cs[3] = match fold.op {
+        FoldOp::Pass => raw,
+        FoldOp::Min => tr.glsl2(f, GLOp::FMin, a, one)?,
+        FoldOp::Max => tr.glsl2(f, GLOp::FMax, a, one)?,
+        op => {
+            let (fs, fd) = (factor(tr, fold.src)?, factor(tr, fold.dst)?);
+            let t = e(tr.b.f_mul(f, None, a, fs))?;
+            match op {
+                FoldOp::Add => e(tr.b.f_add(f, None, t, fd))?,
+                FoldOp::Subtract => e(tr.b.f_sub(f, None, t, fd))?,
+                _ => e(tr.b.f_sub(f, None, fd, t))?,
+            }
+        }
+    };
+    Ok(())
+}
+
 pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
     if tr.strict_pops {
         super::emit::export_fields(ins, &mut tr.emission).map_err(|why| format!("{why} at {:#x}", ins.pc))?;
@@ -6963,6 +7044,10 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 }
                 while cs.len() < 4 {
                     cs.push(if ty == tr.t.v4f { tr.f(0.0) } else if ty == tr.t.v4i { tr.i(0) } else { tr.u(0) });
+                }
+                // The alpha fold form (`Spec::alpha_fold`): the slot's float output carries the alpha the console's blender gives.
+                if ty == tr.t.v4f && let Some(fold) = tr.spec.alpha_fold.filter(|fold| fold.folds(tgt) || fold.encodes(tgt)) {
+                    fold_alpha(tr, fold, tgt, &mut cs)?;
                 }
                 let mut v = e(tr.b.composite_construct(ty, None, cs))?;
                 if let Some(pv) = tr.probe_var {

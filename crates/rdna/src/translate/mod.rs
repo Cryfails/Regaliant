@@ -356,6 +356,101 @@ pub fn mrt_dual(mrt: &[MrtSpec; 8]) -> bool {
     mrt[1].class == MRT_SRC1
 }
 
+/// The alpha blend operation of an [`AlphaFold`] (Vulkan, Framebuffer, Blending: the blend operations table).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FoldOp {
+    /// The alpha is not changed (a fold of the colour factor alone).
+    Pass,
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max,
+}
+
+/// A blend factor of an [`AlphaFold`] as the value it has for the fold's alpha channel once the destination alpha reads 1: the f32 bits of
+/// `constant + slope * A` where A is the source alpha the blend sees (`AlphaFold::clamp`). ZERO is (0, 0), ONE (1, 0), SRC_ALPHA or SRC_COLOR
+/// (as an alpha factor) (0, 1), ONE_MINUS_SRC_ALPHA (1, -1), a blend constant c (c, 0), one minus it (1 - c, 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FoldFactor {
+    pub constant: u32,
+    pub slope: u32,
+}
+
+/// A pixel stage's colour export folded for CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1 (`Spec::alpha_fold`, a session-only second form of a pixel
+/// stage: never stored). The console's blender reads the destination alpha as 1; a Vulkan attachment holds the stored alpha, which no
+/// factor pair turns into 1 for an alpha equation that adds, subtracts or compares the destination (Vulkan, Framebuffer, Blending). The
+/// form writes the alpha the console's alpha equation gives with A_d = 1, op(A * fs, 1 * fd) (MIN: min(A, 1), MAX: max(A, 1)), as the
+/// exported alpha of colour slot `slot` and the draw blends the alpha with (ONE, ZERO, ADD), which writes it unchanged. A is the exported
+/// alpha, clamped first when `clamp` is 1 (to [0, 1]: an UNORM or sRGB attachment) or 2 (to [-1, 1]: an SNORM one); Vulkan, Framebuffer,
+/// Blending: "the components of the source and destination values and blend factors are each clamped to [0,1] or [-1,1] respectively for an
+/// unsigned normalized or signed normalized color attachment"; a NaN is 0 (its conversion to a normalized value); 0 leaves the alpha as it is
+/// (a floating-point attachment). `rgb_saturate`: the colour factor SRC_ALPHA_SATURATE, min(A, 1 - A_d) = min(A, 0), multiplies the exported
+/// colour (the draw's colour factor is then ONE). The draw's other factors that read the source alpha
+/// are not served by this form (the exported alpha is no longer the source alpha): the draw refuses them by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AlphaFold {
+    pub slot: u8,
+    pub clamp: u8,
+    pub op: FoldOp,
+    pub src: FoldFactor,
+    pub dst: FoldFactor,
+    pub rgb_saturate: bool,
+    /// Colour slots (a bit each) whose exported R, G and B are encoded with the sRGB transfer function (clamped to [0, 1] first) before they are
+    /// written: the UNORM attachment of a draw whose CB_COLOR_CONTROL.DEGAMMA_ENABLE treats it as sRGB beside a logic operation (Vulkan applies no
+    /// logic operation to an sRGB attachment; the console converts the colour to sRGB before the ROP). Independent of `slot` and `op`.
+    pub srgb: u8,
+}
+
+impl AlphaFold {
+    /// Whether the fold changes the alpha or the colour of slot `slot` by a factor (not only the sRGB encoding of its colour).
+    pub fn folds(&self, slot: u32) -> bool {
+        u32::from(self.slot) == slot && (self.op != FoldOp::Pass || self.rgb_saturate)
+    }
+
+    /// The colour slots (a bit each) the fold changes the export of.
+    pub fn slots(&self) -> u8 {
+        self.srgb | if self.folds(u32::from(self.slot)) { 1 << self.slot } else { 0 }
+    }
+
+    /// Whether the exported colour of `slot` is sRGB encoded.
+    pub fn encodes(&self, slot: u32) -> bool {
+        slot < 8 && self.srgb >> slot & 1 != 0
+    }
+
+    /// The form's words (`Spec::to_words`): `x<slot>.<flags>.<op>.<src.constant>.<src.slope>.<dst.constant>.<dst.slope>.<srgb>` in hex, flags bits 0
+    /// and 1 the clamp, bit 2 rgb_saturate, op 0 to 5 in the order of [`FoldOp`].
+    pub fn words(&self) -> String {
+        let op = match self.op {
+            FoldOp::Pass => 0,
+            FoldOp::Add => 1,
+            FoldOp::Subtract => 2,
+            FoldOp::ReverseSubtract => 3,
+            FoldOp::Min => 4,
+            FoldOp::Max => 5,
+        };
+        format!("x{:x}.{:x}.{op:x}.{:x}.{:x}.{:x}.{:x}.{:x}", self.slot, self.clamp | u8::from(self.rgb_saturate) << 2, self.src.constant, self.src.slope, self.dst.constant, self.dst.slope, self.srgb)
+    }
+
+    /// The fold of `words` (the token `x...` of `Spec::to_words`), None if it is not one.
+    pub fn from_words(w: &str) -> Option<AlphaFold> {
+        let n = w.strip_prefix('x')?.split('.').map(|v| u32::from_str_radix(v, 16).ok()).collect::<Option<Vec<u32>>>()?;
+        if n.len() != 8 || n[0] > 7 || n[1] > 6 || n[1] & 3 == 3 || n[7] > 0xFF {
+            return None;
+        }
+        let op = match n[2] {
+            0 => FoldOp::Pass,
+            1 => FoldOp::Add,
+            2 => FoldOp::Subtract,
+            3 => FoldOp::ReverseSubtract,
+            4 => FoldOp::Min,
+            5 => FoldOp::Max,
+            _ => return None,
+        };
+        Some(AlphaFold { slot: n[0] as u8, clamp: (n[1] & 3) as u8, op, src: FoldFactor { constant: n[3], slope: n[4] }, dst: FoldFactor { constant: n[5], slope: n[6] }, rgb_saturate: n[1] & 4 != 0, srgb: n[7] as u8 })
+    }
+}
+
 /// The export formats (SPI_SHADER_COL_FORMAT) that name no number type: the 32-bit ones (1, 2, 3, 9).
 pub fn mrt_untyped(export_format: u8) -> bool {
     matches!(export_format, 1 | 2 | 3 | 9)
@@ -1032,6 +1127,9 @@ pub struct Spec {
     /// no layout is known and such an export is the named refusal `export_pos_channels_undefined`. A program that exports nothing after POS0
     /// has None (`posexport::spec_word`), so its translation is the same for every word. Part of the spec's words and hash only when set.
     pub vs_out: Option<u32>,
+    /// Pixel stage: the colour export of one slot folded for FORCE_DST_ALPHA_1 (`AlphaFold`; a session-only second form). None for every stored
+    /// form. Part of the spec's words and hash only when set.
+    pub alpha_fold: Option<AlphaFold>,
 }
 
 /// The execution mode a pixel stage declares for its depth and stencil tests beyond `Spec::early_tests` (`Spec::tests_declare`).
@@ -1287,6 +1385,10 @@ impl std::hash::Hash for Spec {
             0x4F55_544Cu32.hash(state);
             t.hash(state);
             tag.hash(state);
+        }
+        if let Some(f) = self.alpha_fold {
+            0x464F_4C44u32.hash(state);
+            f.hash(state);
         }
     }
 }
@@ -7679,6 +7781,7 @@ impl Spec {
             pops_interlock,
             ps_words,
             vs_out,
+            alpha_fold,
         } = self;
         let flags = [
             *wave64,
@@ -7814,6 +7917,9 @@ impl Spec {
         }
         if let Some(v) = vs_out {
             w.push(format!("v{v:x}"));
+        }
+        if let Some(fold) = alpha_fold {
+            w.push(fold.words());
         }
         w.join(" ")
     }
@@ -8031,6 +8137,11 @@ impl Spec {
             vs_out = Some(u32::from_str_radix(w, 16).ok()?);
             rest = t.next();
         }
+        let mut alpha_fold = None;
+        if let Some(w) = rest.filter(|w| w.starts_with('x')) {
+            alpha_fold = Some(AlphaFold::from_words(w)?);
+            rest = t.next();
+        }
         if rest.is_some() {
             return None;
         }
@@ -8101,6 +8212,7 @@ impl Spec {
             pops_interlock: f(38),
             ps_words,
             vs_out,
+            alpha_fold,
         })
     }
 }
@@ -8751,6 +8863,7 @@ mod tests {
             pops_interlock: false,
             ps_words: PsWords::default(),
             vs_out: None,
+            alpha_fold: None,
         }
     }
 
@@ -11040,6 +11153,184 @@ mod tests {
         // A dual-source form of a program that exports slots 0 and 1 only.
         assert_eq!(mrt_location_count(&mrt, 0b10), 1);
         assert_eq!(mrt_location_count(&mrt, 0b100), 0);
+    }
+
+    /// The alpha of the exported colour of slot 0 (R, G, B, A moved into v0 to v3 as floats) after `Spec::alpha_fold`, read off the module's
+    /// own SPIR-V by evaluating its scalar float operations (constants, bitcasts, register variables, multiplies, adds, subtracts, selects,
+    /// ordered equality, GLSL FMin and FMax and the output vector's construction), as the lane that runs it sees it.
+    fn fold_export_of(fold: Option<AlphaFold>, rgba: [f32; 4]) -> [f32; 4] {
+        use rspirv::dr::Operand as O;
+        use rspirv::spirv::Op;
+        use std::collections::HashMap;
+        let op = |n: &str| crate::tables::VOP1.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        let mut words = Vec::new();
+        for (d, v) in rgba.iter().enumerate() {
+            words.extend([(0x3F << 25) | ((d as u32) << 17) | (op("v_mov_b32") << 9) | 255, v.to_bits()]);
+        }
+        words.extend([0xF800_0000 | 0xF, 0x0302_0100, 0xBF81_0000]);
+        let code = crate::decode_program(&words).unwrap();
+        let plan = crate::analysis::analyze(&code, 2, 0);
+        let mut spec = ps_spec(&[]);
+        spec.known_active = true;
+        spec.mrt[0] = MrtSpec { export_format: 9, class: 0 };
+        spec.alpha_fold = fold;
+        let out = translate(&code, &plan, &spec).unwrap();
+        let m = rspirv::dr::load_words(&out.spirv).expect("a module");
+        let id = |o: &O| match o {
+            O::IdRef(i) => *i,
+            other => panic!("{other:?}"),
+        };
+        // A value is one scalar or a vector; a pointer is a variable and an access path.
+        #[derive(Clone, Debug)]
+        enum Val {
+            S(u32),
+            V(Vec<u32>),
+        }
+        let mut val: HashMap<Word, Val> = HashMap::new();
+        let mut ptr: HashMap<Word, (Word, Vec<u32>)> = HashMap::new();
+        let mut mem: HashMap<(Word, Vec<u32>), Val> = HashMap::new();
+        let mut stored_to_output: Option<Val> = None;
+        let outputs: Vec<Word> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Variable && matches!(i.operands.first(), Some(O::StorageClass(spirv::StorageClass::Output)))).filter_map(|i| i.result_id).collect();
+        let body = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter());
+        for ins in m.types_global_values.iter().chain(body) {
+            let scalar = |val: &HashMap<Word, Val>, o: &O| match val.get(&id(o)) {
+                Some(Val::S(v)) => Some(*v),
+                _ => None,
+            };
+            let Some(r) = ins.result_id else {
+                if ins.class.opcode == Op::Store {
+                    let target = id(&ins.operands[0]);
+                    if let (Some(k), Some(v)) = (ptr.get(&target), val.get(&id(&ins.operands[1]))) {
+                        mem.insert(k.clone(), v.clone());
+                        if outputs.contains(&k.0) {
+                            stored_to_output = Some(v.clone());
+                        }
+                    }
+                }
+                continue;
+            };
+            let f = |val: &HashMap<Word, Val>, o: &O| scalar(val, o).map(f32::from_bits);
+            let v = match ins.class.opcode {
+                Op::Constant => match ins.operands.first() {
+                    Some(O::LiteralBit32(v)) => Some(Val::S(*v)),
+                    _ => None,
+                },
+                Op::ConstantTrue => Some(Val::S(1)),
+                Op::ConstantFalse => Some(Val::S(0)),
+                Op::Variable => {
+                    ptr.insert(r, (r, Vec::new()));
+                    None
+                }
+                Op::AccessChain => {
+                    let (base, mut path) = ptr.get(&id(&ins.operands[0])).cloned().unwrap_or((id(&ins.operands[0]), Vec::new()));
+                    for o in &ins.operands[1..] {
+                        path.push(scalar(&val, o).unwrap_or(u32::MAX));
+                    }
+                    ptr.insert(r, (base, path));
+                    None
+                }
+                Op::Load => ptr.get(&id(&ins.operands[0])).and_then(|k| mem.get(k).cloned()),
+                Op::Bitcast => val.get(&id(&ins.operands[0])).cloned(),
+                Op::FMul => Some(Val::S((f(&val, &ins.operands[0]).unwrap() * f(&val, &ins.operands[1]).unwrap()).to_bits())),
+                Op::FAdd => Some(Val::S((f(&val, &ins.operands[0]).unwrap() + f(&val, &ins.operands[1]).unwrap()).to_bits())),
+                Op::FSub => Some(Val::S((f(&val, &ins.operands[0]).unwrap() - f(&val, &ins.operands[1]).unwrap()).to_bits())),
+                Op::FOrdEqual => Some(Val::S(u32::from(f(&val, &ins.operands[0]).unwrap() == f(&val, &ins.operands[1]).unwrap()))),
+                Op::FOrdLessThanEqual => Some(Val::S(u32::from(f(&val, &ins.operands[0]).unwrap() <= f(&val, &ins.operands[1]).unwrap()))),
+                Op::Select => match scalar(&val, &ins.operands[0]) {
+                    Some(0) => val.get(&id(&ins.operands[2])).cloned(),
+                    _ => val.get(&id(&ins.operands[1])).cloned(),
+                },
+                // GLSL.std.450 Pow is 26, FMin 37 and FMax 40.
+                Op::ExtInst if matches!(ins.operands.get(1), Some(O::LiteralExtInstInteger(26 | 37 | 40))) => {
+                    let (a, b) = (f(&val, &ins.operands[2]).unwrap(), f(&val, &ins.operands[3]).unwrap());
+                    Some(Val::S(match ins.operands[1] {
+                        O::LiteralExtInstInteger(37) => a.min(b),
+                        O::LiteralExtInstInteger(40) => a.max(b),
+                        _ => a.powf(b),
+                    }.to_bits()))
+                }
+                Op::CompositeConstruct => Some(Val::V(ins.operands.iter().filter_map(|o| scalar(&val, o)).collect())),
+                _ => None,
+            };
+            if let Some(v) = v {
+                val.insert(r, v);
+            }
+        }
+        let Some(Val::V(v)) = stored_to_output else { panic!("no colour output stored") };
+        assert_eq!(v.len(), 4);
+        [f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2]), f32::from_bits(v[3])]
+    }
+
+    /// covcb2b2: the alpha fold form (`Spec::alpha_fold`) of a pixel stage: with no fold the export is the program's colour; with a fold of each
+    /// operation the exported alpha is the value the operation gives with the destination alpha read as 1 (and the colour is the program's, or
+    /// the program's colour times min(A, 0) for `rgb_saturate`). The fold is part of the spec's hash and words, and absent from both when None.
+    #[test]
+    fn the_alpha_fold_form_exports_the_alpha_the_console_blender_gives() {
+        use std::hash::{Hash, Hasher};
+        let one = FoldFactor { constant: 1f32.to_bits(), slope: 0 };
+        let zero = FoldFactor { constant: 0, slope: 0 };
+        let src_a = FoldFactor { constant: 0, slope: 1f32.to_bits() };
+        let inv_src_a = FoldFactor { constant: 1f32.to_bits(), slope: (-1f32).to_bits() };
+        let fold = |clamp, op, src, dst, rgb_saturate| Some(AlphaFold { slot: 0, clamp, op, src, dst, rgb_saturate, srgb: 0 });
+        let rgba = [0.25, 0.5, 0.75, 0.4];
+        // No fold: the program's colour, exactly.
+        assert_eq!(fold_export_of(None, rgba), rgba);
+        for a in [0.0f32, 0.4, 1.0, 1.5, -0.5] {
+            let c = [0.25, 0.5, 0.75, a];
+            let unit = a.clamp(0.0, 1.0);
+            // ADD: A * ONE + (1 - A) (the alpha equation ONE, ONE_MINUS_SRC_ALPHA).
+            assert_eq!(fold_export_of(fold(1, FoldOp::Add, one, inv_src_a, false), c)[3], unit * 1.0 + (1.0 + -1.0 * unit));
+            assert_eq!(fold_export_of(fold(0, FoldOp::Add, one, inv_src_a, false), c)[3], a * 1.0 + (1.0 + -1.0 * a));
+            assert_eq!(fold_export_of(fold(1, FoldOp::Subtract, src_a, one, false), c)[3], unit * unit - 1.0);
+            assert_eq!(fold_export_of(fold(1, FoldOp::ReverseSubtract, src_a, one, false), c)[3], 1.0 - unit * unit);
+            assert_eq!(fold_export_of(fold(2, FoldOp::Min, zero, zero, false), c)[3], a.clamp(-1.0, 1.0).min(1.0));
+            assert_eq!(fold_export_of(fold(0, FoldOp::Max, zero, zero, false), c)[3], a.max(1.0));
+            assert_eq!(fold_export_of(fold(1, FoldOp::Max, zero, zero, false), c)[3], 1.0);
+            // PASS leaves the alpha; the colour is untouched by every fold but the saturate one.
+            assert_eq!(fold_export_of(fold(0, FoldOp::Pass, zero, zero, false), c), c);
+            assert_eq!(fold_export_of(fold(1, FoldOp::Add, one, one, false), c)[..3], c[..3]);
+            // rgb_saturate: the colour (clamped like the alpha) times min(A, 0); the alpha is left (PASS).
+            let sat = fold_export_of(fold(2, FoldOp::Pass, zero, zero, true), [1.5, -0.5, 0.25, a]);
+            let m = a.clamp(-1.0, 1.0).min(0.0);
+            assert_eq!(sat, [1.0 * m, -0.5 * m, 0.25 * m, a]);
+        }
+        // The sRGB encoding of the colour of the slots the mask names (Vulkan, Textures, sRGB transfer functions), the alpha and the other slots as they were.
+        let encode = |c: f32| {
+            let c = c.clamp(0.0, 1.0);
+            if c <= 0.0031308 { c * 12.92 } else { c.powf(1.0 / 2.4) * 1.055 - 0.055 }
+        };
+        let enc = Some(AlphaFold { slot: 0, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb: 1 });
+        for c in [[0.0f32, 0.002, 0.0031308, 0.5], [0.25, 0.75, 1.0, 0.3], [1.5, -0.25, 0.04, 1.0]] {
+            let got = fold_export_of(enc, c);
+            for k in 0..3 {
+                assert!((got[k] - encode(c[k])).abs() < 1e-6, "{c:?} -> {got:?}");
+            }
+            assert_eq!(got[3], c[3]);
+            // Another slot's mask does not encode slot 0.
+            assert_eq!(fold_export_of(enc.map(|f| AlphaFold { srgb: 2, ..f }), c), c);
+        }
+        // A NaN alpha is 0 in a normalized attachment.
+        assert_eq!(fold_export_of(fold(1, FoldOp::Add, one, zero, false), [0.0, 0.0, 0.0, f32::NAN])[3], 0.0 * 1.0 + 0.0);
+        // The words round-trip, and a stored form's words and hash are as they were (no token, no extra hash).
+        let mut spec = ps_spec(&[]);
+        let plain_words = spec.to_words();
+        assert!(!plain_words.contains(" x"));
+        assert_eq!(Spec::from_words(&plain_words).unwrap(), spec);
+        let plain_hash = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec.hash(&mut h);
+            h.finish()
+        };
+        for f in [fold(1, FoldOp::Add, one, inv_src_a, false), fold(0, FoldOp::Min, zero, zero, true), fold(2, FoldOp::ReverseSubtract, src_a, one, false), fold(0, FoldOp::Pass, zero, zero, true)] {
+            spec.alpha_fold = f;
+            let words = spec.to_words();
+            assert_eq!(Spec::from_words(&words).unwrap(), spec, "{words}");
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            spec.hash(&mut h);
+            assert_ne!(h.finish(), plain_hash);
+        }
+        assert!(Spec::from_words(&format!("{plain_words} x0.7.0.0.0.0.0.0")).is_none(), "a clamp of 3 is no clamp");
+        assert!(Spec::from_words(&format!("{plain_words} x9.0.0.0.0.0.0.0")).is_none(), "a slot after 7 is no slot");
     }
 
     /// The counting kernel (cs 0x10088aa500) sums the class masks with DPP

@@ -2809,7 +2809,6 @@
 1	native_frame/drawstate.rs	<module>	name	LOGIC_OP_BLEND="logic_op_with_blend"
 1	native_frame/drawstate.rs	<module>	name	LOGIC_OP_FLOAT="logic_op_float_target"
 1	native_frame/drawstate.rs	<module>	name	LOGIC_OP_SLOTS="logic_op_slots_differ"
-1	native_frame/drawstate.rs	<module>	name	LOGIC_OP_UNNAMED="logic_op_unnamed"
 1	native_frame/drawstate.rs	<module>	name	MRTZ_ALPHA_IGNORED="mrtz_alpha_ignored"
 1	native_frame/drawstate.rs	<module>	name	PERSP_CORR_OFF="perspective_correction_disabled"
 1	native_frame/drawstate.rs	<module>	name	POINT_SIZE_LIMITS="point_size_limits_inverted"
@@ -2880,7 +2879,6 @@
 1	native_frame/drawstate.rs	guard_band	return	Err(refusal::GUARD_BAND)
 1	native_frame/drawstate.rs	line_mode	return	Err(refusal::LINE_MODE_COMBINED)
 1	native_frame/drawstate.rs	line_width	return	Err(refusal::LINE_WIDTH_ZERO)
-1	native_frame/drawstate.rs	logic_op	return	Err(refusal::LOGIC_OP_UNNAMED)
 1	native_frame/drawstate.rs	mask_export	return	Err(refusal::PS_MASK_EXPORT)
 1	native_frame/drawstate.rs	observed_blend_offer	propagation	|i|BLEND_OFFER.get(i))?
 1	native_frame/drawstate.rs	points	return	Err(refusal::POINT_SIZE_LIMITS)

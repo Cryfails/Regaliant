@@ -79,6 +79,8 @@ pub struct FormKey {
     pub rt: Option<u64>,
     pub classes: u16,
     pub dual: bool,
+    /// The fold of the colour export of one slot for FORCE_DST_ALPHA_1 (`rdna::translate::AlphaFold`; covcb2b2), None for the stored form's.
+    pub fold: Option<translate::AlphaFold>,
 }
 
 impl FormKey {
@@ -439,7 +441,7 @@ pub mod probe {
         if mode & 2 != 0 && p.mrt_mask & 3 == 3 && tgt.colors[0].is_some() {
             if let Some(src) = p.form.as_ref() {
                 let typed = if p.mrt_split & 1 != 0 { class_of(0).map_or(0, |c| FormKey::pack([(0, c as u8)])) } else { 0 };
-                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true };
+                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true, fold: None };
                 match store.second_form(&FormRequest { key: fk, src, base }) {
                     Form::Ready(_) => {
                         BUILT_DUAL.fetch_add(1, Ordering::Relaxed);
@@ -481,7 +483,7 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn key(n: u64) -> FormKey {
-        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false }
+        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false, fold: None }
     }
 
     pub(crate) fn base() -> Arc<GraphicsProgram> {
@@ -643,5 +645,37 @@ pub(crate) mod tests {
         let mut ints = mrt;
         ints[1] = MrtSpec { export_format: 7, class: 2 };
         assert_eq!(translate_form(&dual, &exporting(ints)).err(), Some(super::super::drawstate::refusal::BLEND_DUAL_NO_SECOND_EXPORT));
+    }
+
+    /// covcb2b2: a fold in the key (`translate::AlphaFold`) gives a form whose translation carries it (`Spec::alpha_fold`) on a slot the program
+    /// exports as float; the same key with another fold is another form; a fold on a slot the program does not export, with the dual-source form,
+    /// or on a slot the key leaves integer is `force_dst_alpha_unexpressible`. A key with no fold is the form it was.
+    #[test]
+    fn a_fold_in_the_key_is_the_stored_translation_with_the_fold() {
+        use translate::{AlphaFold, FoldFactor, FoldOp};
+        let fu = MrtSpec { export_format: 1, class: translate::MRT_FLOAT_UINT };
+        let mut mrt = [MrtSpec::default(); 8];
+        mrt[0] = fu;
+        mrt[2] = fu;
+        let src = exporting(mrt);
+        let zero = FoldFactor { constant: 0, slope: 0 };
+        let fold = AlphaFold { slot: 0, clamp: 1, op: FoldOp::Add, src: zero, dst: zero, rgb_saturate: false, srgb: 0 };
+        let with = FormKey { classes: FormKey::pack([(0, 0)]), fold: Some(fold), ..key(1) };
+        let (spec, _) = translate_form(&with, &src).unwrap();
+        assert_eq!(spec.alpha_fold, Some(fold));
+        assert_eq!(spec.mrt[0].class, 0);
+        let (plain, _) = translate_form(&FormKey { fold: None, ..with }, &src).unwrap();
+        assert_eq!(plain.alpha_fold, None);
+        assert_ne!(with, FormKey { fold: Some(AlphaFold { clamp: 2, ..fold }), ..with });
+        let refused = super::super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE;
+        // Slot 5 is not exported; the dual-source form has no fold; a slot the key does not type is no one float output.
+        assert_eq!(translate_form(&FormKey { fold: Some(AlphaFold { slot: 5, ..fold }), ..with }, &src).err(), Some(refused));
+        assert!(translate_form(&FormKey { dual: true, ..with }, &src).is_err());
+        // The slot left untyped by the key stays the stored split class: not one float output (the draw types every folded slot).
+        assert_eq!(translate_form(&FormKey { classes: 0, ..with }, &src).err(), Some(refused));
+        // The colour of a slot (the sRGB encoding of a DEGAMMA draw with a logic operation) is a fold as well.
+        let enc = AlphaFold { op: FoldOp::Pass, srgb: 0b101, ..fold };
+        let (spec, _) = translate_form(&FormKey { classes: FormKey::pack([(0, 0), (2, 0)]), fold: Some(enc), ..with }, &src).unwrap();
+        assert_eq!(spec.alpha_fold, Some(enc));
     }
 }

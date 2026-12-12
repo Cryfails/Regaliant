@@ -1959,6 +1959,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         pops_interlock: false,
         ps_words: rdna::translate::PsWords::default(),
         vs_out: None,
+        alpha_fold: None,
     }
 }
 
@@ -2088,6 +2089,17 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
             return Err(refusal::MRT_CLASS_MISMATCH);
         }
         spec.mrt[1].class = translate::MRT_SRC1;
+    }
+    if let Some(fold) = key.fold {
+        // The fold form (covcb2b2): every slot it changes is exported and a float output (a typed untyped export, or a typed float export format);
+        // the dual form has no fold.
+        let slots = fold.slots();
+        if key.dual || slots == 0 || u32::from(slots) & !exported != 0 || fold.slot > 7
+            || (0..8usize).any(|n| slots >> n & 1 != 0 && (!translate::mrt_slot_classes(&spec.mrt[n]).contains(&0) || translate::mrt_multi(&spec.mrt[n])))
+        {
+            return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
+        }
+        spec.alpha_fold = Some(fold);
     }
     if translate::mrt_location_count(&spec.mrt, exported) > output_location_limit() {
         return Err(refusal::MRT_UNTYPED_OVER_LOCATIONS);

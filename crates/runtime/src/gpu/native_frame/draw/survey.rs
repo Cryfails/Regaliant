@@ -2714,7 +2714,8 @@ pub(super) fn observe_draw_state(
                 state_predicate::blend_equation::<true>(control));
             if equation.is_err() { evidence.failure(refusal::BLEND_UNSUPPORTED); }
             if let Ok(e) = &equation {
-                if let Err(name) = ds::forced_dst_alpha_equation(*e, slot.format, ctx(regs, 0x28c74 + 0x3c * i as u32), sel.mask(i)) {
+                let constants = [0x28414, 0x28418, 0x2841C, 0x28420].map(|a| ctx(regs, a));
+                if let Err(name) = ds::forced_dst_alpha_plan(*e, slot.format, ctx(regs, 0x28c74 + 0x3c * i as u32), sel.mask(i), constants, i) {
                     evidence.failure(name);
                 }
             }

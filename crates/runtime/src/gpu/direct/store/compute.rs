@@ -392,6 +392,7 @@ pub(crate) fn native_spec(regs: &ComputeRegs, wave64: bool, resources: Vec<ResSp
         pops_interlock: false,
         ps_words: rdna::translate::PsWords::default(),
         vs_out: None,
+        alpha_fold: None,
         mark_twice: false,
         touch_twice: false,
         part_twice: false,

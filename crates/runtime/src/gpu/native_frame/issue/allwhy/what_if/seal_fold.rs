@@ -283,7 +283,7 @@ impl Scope {
         let rows: Vec<_> = registry.rows().collect();
         let mut live_only = super::wifcomp::live_only_proofs(&rows);
         live_only.extend(crate::gpu::native_frame::reader::replay_live_only_proofs());
-        let domains = [crate::gpu::native_frame::stagedecode::census_domain_proof()];
+        let domains = [crate::gpu::native_frame::stagedecode::census_domain_proof(), crate::gpu::native_frame::drawstate::logic_operation_domain_proof()];
         let live_only_branches = [crate::gpu::native_frame::images::DEVICE_VIEW_LIVE_ONLY];
         let proofs = seal_audit::Proofs { live_only: &live_only, domains: &domains, live_only_branches: &live_only_branches,
             ..seal_audit::Proofs::default() };
@@ -485,7 +485,7 @@ mod tests {
         let rows: Vec<_> = registry.rows().collect();
         let mut live_only = super::super::wifcomp::live_only_proofs(&rows);
         live_only.extend(crate::gpu::native_frame::reader::replay_live_only_proofs());
-        let domains = [crate::gpu::native_frame::stagedecode::census_domain_proof()];
+        let domains = [crate::gpu::native_frame::stagedecode::census_domain_proof(), crate::gpu::native_frame::drawstate::logic_operation_domain_proof()];
         let live_only_branches = [crate::gpu::native_frame::images::DEVICE_VIEW_LIVE_ONLY];
         let proofs = seal_audit::Proofs { live_only: &live_only, domains: &domains, live_only_branches: &live_only_branches,
             ..seal_audit::Proofs::default() };

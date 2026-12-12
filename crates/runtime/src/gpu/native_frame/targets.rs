@@ -887,9 +887,30 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
 /// attachment (`format_table::color_target`): Vulkan, Fragment Operations, Blending: "If the color attachment uses sRGB encoding, the R, G, and
 /// B destination color values ... are linearized prior to their use in blending" and the result is encoded on the write, which is "treated as
 /// an SRGB format" exactly. (The sRGB view of other formats is wider than the text and is not taken.) A logic op on the sRGB slot is
-/// `drawstate::takes_logic_op`'s refusal. Cost: two compares per written slot at state decode.
+/// UNORM view with an sRGB-encoding pixel stage (`degamma_logic`, `slot_info`). Cost: two compares per written slot at state decode.
 pub(in crate::gpu) fn degamma_info(color_control: u32, info: u32) -> u32 {
     if color_control & (1 << 3) != 0 && (info >> 2) & 31 == 10 && (info >> 8) & 7 == 0 { info | (6 << 8) } else { info }
+}
+
+/// The slot `n` of CB_COLOR_CONTROL.DEGAMMA_ENABLE beside a logic operation it takes (covcb2b2): an 8_8_8_8 UNORM slot, the bit set, a ROP3 that is a
+/// logic operation (`drawstate::logic_op` Some), and the slot's CB_BLENDn_CONTROL.DISABLE_ROP3 (bit 31) clear. Vulkan applies no logic operation to
+/// an sRGB attachment (Vulkan, Framebuffer, Logical operations), so the slot is a UNORM attachment of the same image (`slot_info` leaves its
+/// NUMBER_TYPE) and the draw's pixel stage writes the colour sRGB encoded (`rdna::translate::AlphaFold::srgb`; the console converts the
+/// colour to sRGB before the ROP: best evidence, named: the register's text "treated as an SRGB format ... affects both normal draw and
+/// resolve", and the ROP operates on the stored bits of the format). Cost: a few compares and one table lookup per written slot at state decode.
+pub(in crate::gpu) fn degamma_logic(regs: &Regs, n: u32, info: u32) -> bool {
+    let control = ctx(regs, 0x28808);
+    control & (1 << 3) != 0
+        && (info >> 2) & 31 == 10
+        && (info >> 8) & 7 == 0
+        && ctx(regs, 0x28780 + 4 * n) & (1 << 31) == 0
+        && matches!(super::drawstate::logic_op((control >> 16) & 0xFF), Ok(Some(_)))
+}
+
+/// `degamma_info` for slot `n` of the draw: the word with the number type the slot is decoded with (`degamma_logic`: UNORM, not sRGB, where the
+/// slot takes a logic operation).
+pub(in crate::gpu) fn slot_info(regs: &Regs, n: u32, info: u32) -> u32 {
+    if degamma_logic(regs, n, info) { info } else { degamma_info(ctx(regs, 0x28808), info) }
 }
 
 /// Whether the two BLEND_OPT hints of slot `n` (`info` is its CB_COLORn_INFO) are consistent with the blend the draw makes: the equation of
@@ -905,9 +926,14 @@ fn blend_opt_consistent(regs: &Regs, n: u32, info: u32) -> bool {
         let Ok(mut e) = tables::blend_equation(control) else { return true };
         let attrib = ctx(regs, 0x28C74 + 0x3C * n);
         if attrib & super::drawstate::FORCE_DST_ALPHA_1 != 0 {
-            let Ok(format) = tables::color_format((info >> 2) & 31, (degamma_info(ctx(regs, 0x28808), info) >> 8) & 7, (info >> 11) & 3) else { return true };
-            let Ok(forced) = super::drawstate::forced_dst_alpha_equation(e, format, attrib, mask) else { return true };
-            e = forced;
+            let Ok(format) = tables::color_format((info >> 2) & 31, (slot_info(regs, n, info) >> 8) & 7, (info >> 11) & 3) else { return true };
+            let constants = [0x28414, 0x28418, 0x2841C, 0x28420].map(|a| ctx(regs, a));
+            // A fold of the pixel stage's export (covcb2b2, `forced_dst_alpha_plan`) is not judged against a hint: refused as not consistent.
+            match super::drawstate::forced_dst_alpha_plan(e, format, attrib, mask, constants, n as usize) {
+                Ok((forced, None)) => e = forced,
+                Ok((_, Some(_))) => return false,
+                Err(_) => return true,
+            }
         }
         eq = Some(e);
     }
@@ -925,7 +951,7 @@ fn color_slot(regs: &Regs, n: u32, log2: u32) -> Result<Option<ColorTarget>, &'s
     if fmt == 0 {
         return Ok(None);
     }
-    let format = tables::color_format(fmt, (degamma_info(ctx(regs, 0x28808), info) >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
+    let format = tables::color_format(fmt, (slot_info(regs, n, info) >> 8) & 7, (info >> 11) & 3).map_err(|_| refusal::COLOR_FORMAT_UNMAPPED)?;
     slot_fields(regs, n, log2)?;
     let a2 = ctx(regs, 0x28EC0 + 4 * n);
     let a3 = ctx(regs, 0x28EE0 + 4 * n);
@@ -1383,7 +1409,7 @@ pub fn conversion_holes(regs: &Regs, t: &Targets, out: &mut Vec<&'static str>) {
         let n = c.slot as u32;
         let info = ctx(regs, 0x28C70 + 0x3C * n);
         // NUMBER_UNORM 0, NUMBER_SNORM 1, NUMBER_SRGB 6.
-        let norm = matches!((degamma_info(ctx(regs, 0x28808), info) >> 8) & 7, 0 | 1 | 6);
+        let norm = matches!((slot_info(regs, n, info) >> 8) & 7, 0 | 1 | 6);
         // ROUND_MODE 1 is ROUND_TRUNCATE: the rule is truncate for every format that is not normalized.
         if (info & (1 << 18) != 0) == norm {
             out.push(refusal::ROUND_MODE_OFF);
@@ -1928,7 +1954,7 @@ pub(super) fn observe_geometry(regs: &Regs, select: Option<ColorSelect>, modes: 
 /// field), then the view (`color_target_view`, named by the description's refusal when that is first, as `color_slot` does).
 fn observe_color_slot(regs: &Regs, slot: u32, log2: Option<u32>, stop: &mut NativeStop, evidence: &mut Evidence) {
     let info = ctx(regs, super::images::color_info_addr(slot));
-    if tables::color_format((info >> 2) & 31, (degamma_info(ctx(regs, 0x28808), info) >> 8) & 7, (info >> 11) & 3).is_err() {
+    if tables::color_format((info >> 2) & 31, (slot_info(regs, slot, info) >> 8) & 7, (info >> 11) & 3).is_err() {
         stop.refuse(evidence, refusal::COLOR_FORMAT_UNMAPPED, None);
     }
     let _ = slot_fields_into(regs, slot, log2, |name| {
@@ -2412,7 +2438,7 @@ pub(in crate::gpu) const FIELDS: &[Field] = &[
     Field { id: "ctx-0490", reg: "DB_EQAA", name: "ENABLE_POSTZ_OVERRASTERIZATION", addr: 0x28804, count: 1, stride: 0x0, lo: 27, hi: 27, disp: Disp::Refused(refusal::TARGET_EQAA_UNMODELED) },
     Field { id: "ctx-0491", reg: "CB_COLOR_CONTROL", name: "DISABLE_DUAL_QUAD", addr: 0x28808, count: 1, stride: 0x0, lo: 0, hi: 0, disp: Disp::Inert(Why::DualQuad) },
     Field { id: "ctx-0492", reg: "CB_COLOR_CONTROL", name: "ENABLE_1FRAG_PS_INVOKE", addr: 0x28808, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Inert(Why::MsaaGated) },
-    Field { id: "ctx-0493", reg: "CB_COLOR_CONTROL", name: "DEGAMMA_ENABLE", addr: 0x28808, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Applied("targets::degamma_info (FORMAT COLOR_8_8_8_8 with NUMBER_UNORM is decoded as NUMBER_SRGB: color_slot, conversion_holes, images::target_spec)") },
+    Field { id: "ctx-0493", reg: "CB_COLOR_CONTROL", name: "DEGAMMA_ENABLE", addr: 0x28808, count: 1, stride: 0x0, lo: 3, hi: 3, disp: Disp::Applied("targets::slot_info (FORMAT COLOR_8_8_8_8 with NUMBER_UNORM is decoded as NUMBER_SRGB, or stays UNORM with an sRGB-encoding pixel stage beside a logic operation: color_slot, conversion_holes, images::target_spec, draw::fold_need)") },
     Field { id: "ctx-0494", reg: "CB_COLOR_CONTROL", name: "MODE", addr: 0x28808, count: 1, stride: 0x0, lo: 4, hi: 6, disp: Disp::Refused(refusal::CB_MODE_UNSUPPORTED) },
     Field { id: "ctx-0497", reg: "DB_SHADER_CONTROL", name: "STENCIL_TEST_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 1, hi: 1, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
     Field { id: "ctx-0498", reg: "DB_SHADER_CONTROL", name: "STENCIL_OP_VAL_EXPORT_ENABLE", addr: 0x2880C, count: 1, stride: 0x0, lo: 2, hi: 2, disp: Disp::Refused(refusal::STENCIL_EXPORT_UNSUPPORTED) },
@@ -3497,6 +3523,53 @@ mod tests {
         let mut r = all_targets();
         or_bits(&mut r, 0x28808, 1 << 3);
         assert_eq!(decode(&r, all_sel(&r)), decode(&all_targets(), all_sel(&r)));
+    }
+
+    /// covcb2b2: DEGAMMA_ENABLE beside a logic operation (`degamma_logic`, `slot_info`): the 8_8_8_8 UNORM slot stays UNORM (Vulkan applies no
+    /// logic operation to an sRGB attachment; the pixel stage encodes, `draw::fold_need`) for every ROP3 byte that is a logic operation (0 to 255,
+    /// the byte that reduces to COPY not), with DISABLE_ROP3 clear; with DISABLE_ROP3 set, a COPY, the bit clear or any other format it is the base
+    /// decode (`covcb2b_degamma_every_format`).
+    #[test]
+    fn covcb2b2_degamma_beside_a_logic_operation_keeps_the_unorm_view() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let format_of = |regs: &Regs| color_slot(regs, 0, 0).map(|c| c.map(|c| c.format));
+        let (mut logic, mut copy) = (0, 0);
+        for rop3 in 0..=255u32 {
+            let is_logic = matches!(crate::gpu::native_frame::drawstate::logic_op(rop3), Ok(Some(_)));
+            for swap in 0..2u32 {
+                for disable in [false, true] {
+                    let mut r = all_targets();
+                    set(&mut r, 0x28C70, (10 << 2) | (swap << 11));
+                    set(&mut r, 0x28808, 0x10 | (1 << 3) | (rop3 << 16));
+                    if disable {
+                        set(&mut r, 0x28780, 1 << 31);
+                    }
+                    let unorm = if swap == 0 { vk::Format::R8G8B8A8_UNORM } else { vk::Format::B8G8R8A8_UNORM };
+                    let srgb = if swap == 0 { vk::Format::R8G8B8A8_SRGB } else { vk::Format::B8G8R8A8_SRGB };
+                    let taken = is_logic && !disable;
+                    assert_eq!(format_of(&r), Ok(Some(if taken { unorm } else { srgb })), "rop3 {rop3:#x} swap {swap} disable {disable}");
+                    assert_eq!(degamma_logic(&r, 0, (10 << 2) | (swap << 11)), taken);
+                    // The bit clear: the UNORM word whatever the operation.
+                    let mut off = r.clone();
+                    set(&mut off, 0x28808, 0x10 | (rop3 << 16));
+                    assert_eq!(format_of(&off), Ok(Some(unorm)));
+                    assert!(!degamma_logic(&off, 0, (10 << 2) | (swap << 11)));
+                    logic += usize::from(taken);
+                    copy += usize::from(!taken);
+                }
+            }
+        }
+        assert_eq!((logic, copy), (240 * 2, 16 * 2 * 2 + 240 * 2), "240 bytes are logic operations (256 less the 16 that reduce to COPY)");
+        // Any other FORMAT / NUMBER_TYPE is the base decode, logic operation or not.
+        for (fmt, ntype) in [(10u32, 6u32), (10, 1), (4, 0), (1, 0), (9, 0)] {
+            let info = (fmt << 2) | (ntype << 8);
+            let mut r = all_targets();
+            set(&mut r, 0x28C70, info);
+            let mut on = r.clone();
+            set(&mut on, 0x28808, 0x10 | (1 << 3) | (0x88 << 16));
+            assert_eq!(format_of(&on), format_of(&r), "FORMAT {fmt} NUMBER_TYPE {ntype}");
+            assert!(!degamma_logic(&on, 0, info));
+        }
     }
 
     /// covcb2b: BLEND_OPT_DONT_RD_DST and BLEND_OPT_DISCARD_PIXEL through the slot decode (`blend_opt_consistent`): 0 and 1 change nothing whatever the

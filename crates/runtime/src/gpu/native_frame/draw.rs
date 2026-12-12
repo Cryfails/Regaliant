@@ -887,6 +887,53 @@ fn form_need(p: &StageIo, tgt: &Targets, state: &EmitState, sel: ColorSelect) ->
     Ok((classes != 0).then_some((classes, false)))
 }
 
+/// CB_BLEND_RED, GREEN, BLUE and ALPHA (f32 bits): the blend constants.
+fn blend_constants(regs: &Regs) -> [u32; 4] {
+    [0x28414, 0x28418, 0x2841C, 0x28420].map(|a| targets::ctx(regs, a))
+}
+
+/// The fold of the pixel stage's colour export a draw needs (covcb2b2, `rdna::translate::AlphaFold`): the first blending, written slot with
+/// CB_COLORn_ATTRIB.FORCE_DST_ALPHA_1 whose blend is not an equation alone (`drawstate::forced_dst_alpha_plan`), and the written slots that are an
+/// 8_8_8_8 UNORM attachment of a DEGAMMA_ENABLE draw beside a logic operation (`targets::degamma_logic`: the colour is sRGB encoded). None for every
+/// draw whose slots are served by the stored form. A second slot with an alpha fold is `force_dst_alpha_unexpressible` (one a draw). Per draw: a
+/// compare of at most 8 slots; for a slot with the bit set, the equation and its fold (a few compares).
+fn fold_need(regs: &Regs, tgt: &Targets, state: &EmitState, sel: ColorSelect) -> Result<Option<rdna::translate::AlphaFold>, &'static str> {
+    use rdna::translate::{AlphaFold, FoldFactor, FoldOp};
+    let mut found: Option<AlphaFold> = None;
+    let mut srgb = 0u8;
+    let degamma = targets::ctx(regs, 0x28808) & (1 << 3) != 0;
+    for i in 0..tgt.color_count() {
+        let Some(target) = tgt.colors[i] else { continue };
+        if sel.mask(i) == 0 {
+            continue;
+        }
+        if degamma && targets::degamma_logic(regs, i as u32, targets::ctx(regs, 0x28C70 + 0x3C * i as u32)) {
+            srgb |= 1 << i;
+        }
+        if !state.colors[i].enable {
+            continue;
+        }
+        let attrib = targets::ctx(regs, 0x28C74 + 0x3C * i as u32);
+        if attrib & super::drawstate::FORCE_DST_ALPHA_1 == 0 {
+            continue;
+        }
+        let Ok(equation) = tables::blend_equation(targets::ctx(regs, 0x28780 + 4 * i as u32)) else { continue };
+        let (_, fold) = super::drawstate::forced_dst_alpha_plan(equation, target.format, attrib, sel.mask(i), blend_constants(regs), i)?;
+        if fold.is_some() {
+            if found.is_some() {
+                return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
+            }
+            found = fold;
+        }
+    }
+    let zero = FoldFactor { constant: 0, slope: 0 };
+    Ok(match (found, srgb) {
+        (None, 0) => None,
+        (Some(fold), srgb) => Some(AlphaFold { srgb, ..fold }),
+        (None, srgb) => Some(AlphaFold { slot: 0, clamp: 0, op: FoldOp::Pass, src: zero, dst: zero, rgb_saturate: false, srgb }),
+    })
+}
+
 fn instance_slot_of(issue: &Issue, pair: &StagePair) -> Result<Option<u8>, &'static str> {
     instance_slot_for(matches!(issue, Issue::Indirect { .. }), pair)
 }
@@ -2278,7 +2325,9 @@ fn state_of_faces_inner<const OBSERVE: bool, const SEAL: bool>(
                     state_predicate::blend_equation::<false>(control).value
                 }?;
                 // FORCE_DST_ALPHA_1 (CB_COLORn_ATTRIB bit 17): the destination alpha reads 1 in the blend (`tables::force_dst_alpha_one`).
-                let e = ds::forced_dst_alpha_equation(e, slot.format, ctx(regs, 0x28C74 + 0x3C * i as u32), sel.mask(i))?;
+                // Where an equation alone is not the console's result, the draw is served by the fold form (`fold_need`, `forms`): the equation here is
+                // the one the Vulkan blend runs with it.
+                let (e, _fold) = ds::forced_dst_alpha_plan(e, slot.format, ctx(regs, 0x28C74 + 0x3C * i as u32), sel.mask(i), blend_constants(regs), i)?;
                 // Only a format whose features say it can blend (the device's report, not the format's class alone): a slot that is not
                 // bypassed is a float, UNORM, SNORM or sRGB one, which Vulkan defines blending for.
                 let blendable = state_predicate::blend_offer::<false>(slot.format, |format| {
@@ -7592,20 +7641,34 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     /// before forms existed.
     #[allow(clippy::too_many_arguments)]
     fn second_form<const OBSERVE: bool>(&self, cx: &Ctx<'_>, pair: &StagePair, program: &Arc<GraphicsProgram>, key: &GraphicsKey,
-        tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, shadow: Option<&mut DrawVisit<'_>>,
+        regs: &Regs, tgt: &Targets, state: &EmitState, sel: ColorSelect, at: &At, shadow: Option<&mut DrawVisit<'_>>,
     ) -> Result<Option<Arc<GraphicsProgram>>, &'static str> {
         let Some(p) = pair.pixel.as_ref() else { return Ok(None) };
         let need = form_need(p, tgt, state, sel)?;
         #[cfg(feature = "form-probe")]
         let need = forms::probe::apply(need, p, tgt, key, program, cx.shaders);
-        let Some((classes, dual)) = need else { return Ok(None) };
+        let fold = fold_need(regs, tgt, state, sel)?;
+        let (mut classes, dual) = match (need, fold) {
+            (None, None) => return Ok(None),
+            (need, _) => need.unwrap_or((0, false)),
+        };
+        if let Some(f) = fold {
+            // The fold form writes each folded slot as the float output it blends (an untyped export the stored form writes in three classes
+            // is typed float), needs the program to export the slot, and is not the dual-source form.
+            if dual || f.slots() & !(p.mrt_mask as u8) != 0 {
+                return Err(super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE);
+            }
+            for slot in (0..8usize).filter(|&slot| f.slots() >> slot & 1 != 0 && p.mrt_split >> slot & 1 != 0) {
+                classes = (classes & !(3 << (2 * slot))) | FormKey::pack([(slot, 0)]);
+            }
+        }
         if dual {
             self.dev.dual_source_ok()?;
         }
         let Some(src) = p.form.as_ref() else {
-            return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else { refusal::MRT_CLASS_MISMATCH });
+            return Err(if dual { super::drawstate::refusal::BLEND_DUAL_SOURCE } else if fold.is_some() { super::drawstate::refusal::FORCE_DST_ALPHA_UNEXPRESSIBLE } else { refusal::MRT_CLASS_MISMATCH });
         };
-        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual };
+        let key = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes, dual, fold };
         match cx.shaders.second_form(&FormRequest { key, src, base: program }) {
             forms::Form::Ready(f) => Ok(Some(f)),
             stopped @ (forms::Form::Pending | forms::Form::Refused(_)) => {
@@ -7705,7 +7768,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // A draw the stored form cannot serve (a target of a class the stored form dropped from a slot, or a blend that reads the
         // second source) gets a second form of the program (`forms`): one hash lookup per such draw, nothing for the others.
         let formed: Arc<GraphicsProgram>;
-        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, tgt, &state, sel, at, shadow.as_deref_mut())? {
+        let program: &GraphicsProgram = match self.second_form::<OBSERVE>(cx, pair, program, key, regs, tgt, &state, sel, at, shadow.as_deref_mut())? {
             Some(f) => {
                 if OBSERVE && let Some(visit) = &mut shadow {
                     visit.scope.translation_draw.form = Some(Arc::clone(&f));

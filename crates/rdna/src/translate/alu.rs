@@ -338,7 +338,7 @@ fn sendmsg_name(simm16: u16) -> &'static str {
 /// stage as a Vulkan vertex shader (`Stage::Vertex`), where the pipeline's own outputs need no such request: nothing is emitted. In any
 /// other stage the message has no meaning here and is refused.
 fn sendmsg_gs_alloc_req(stage: Stage, simm16: u16) -> bool {
-    stage == Stage::Vertex && simm16 & !0xF == 0 && simm16 & 0xF == 9
+    matches!(stage, Stage::Vertex | Stage::TessEval) && simm16 & !0xF == 0 && simm16 & 0xF == 9
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

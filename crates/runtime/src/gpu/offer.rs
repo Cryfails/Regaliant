@@ -36,7 +36,7 @@ macro_rules! features {
 
 features! {
     // VkPhysicalDeviceFeatures
-    geometry_shader, independent_blend, dual_src_blend, logic_op, fill_mode_non_solid, depth_clamp, depth_bias_clamp, depth_bounds,
+    geometry_shader, tessellation_shader, independent_blend, dual_src_blend, logic_op, fill_mode_non_solid, depth_clamp, depth_bias_clamp, depth_bounds,
     alpha_to_one, wide_lines, sampler_anisotropy, texture_compression_bc, image_cube_array, shader_int64, shader_clip_distance,
     shader_image_gather_extended, shader_storage_image_read_without_format, shader_storage_image_write_without_format,
     vertex_pipeline_stores_and_atomics, fragment_stores_and_atomics, multi_draw_indirect, sample_rate_shading, robust_buffer_access,
@@ -336,6 +336,7 @@ impl Report {
             let b = |x: vk::Bool32| x != 0;
             let features = Features {
                 geometry_shader: b(core.geometry_shader),
+                tessellation_shader: b(core.tessellation_shader),
                 independent_blend: b(core.independent_blend),
                 dual_src_blend: b(core.dual_src_blend),
                 logic_op: b(core.logic_op),
@@ -547,6 +548,7 @@ const RULES: &[Rule] = &[
     (C::RoundingModeRTE as u32, "RoundingModeRTE", |r| r.limits.shader_float_controls[3] != 0),
     (C::RoundingModeRTZ as u32, "RoundingModeRTZ", |r| r.limits.shader_float_controls[4] != 0),
     (C::Geometry as u32, "Geometry", |r| r.features.geometry_shader),
+    (C::Tessellation as u32, "Tessellation", |r| r.features.tessellation_shader),
     (C::DrawParameters as u32, "DrawParameters", |r| r.features.shader_draw_parameters),
     (C::Int64 as u32, "Int64", |r| r.features.shader_int64),
     (C::Int8 as u32, "Int8", |r| r.features.shader_int8),

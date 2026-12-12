@@ -78,7 +78,8 @@ impl SavedImages {
         // (RDNA2 ISA 3.12.2 and AMD gc_10_3_0 register headers).
         let mut legacy = None;
         let (pgm, rsrc2, data, base) = match stage {
-            StageKind::Vertex => {
+            // (A tessellation evaluation stage is the same NGG ES program of the draw's registers.)
+            StageKind::Vertex | StageKind::TessEval => {
                 // AMD gfx103.json VGT_SHADER_STAGES_EN selects the guest
                 // register bank. Inactive ES/GS registers can hold old words.
                 if !regs.proven_addr(VGT_SHADER_STAGES_EN) {

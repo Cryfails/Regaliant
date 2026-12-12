@@ -163,6 +163,48 @@ pub(crate) fn pixel_addr(regs: &Regs) -> u64 {
     program_addr(sh(regs, PS_PGM_LO), sh(regs, PS_PGM_HI))
 }
 
+/// The tessellation set's first and hull stage registers (`gfx103.json` `register_mappings`, SH space from byte 0xB000, a dword index each):
+/// `SPI_SHADER_USER_DATA_ADDR_LO_HS` 0xB408 and `_HI_HS` 0xB40C (the front-end wave's s0 and s1, AMD RDNA 2 ISA 3.12.2 "Front End Shader (LS+HS)"),
+/// `SPI_SHADER_PGM_LO_HS` 0xB420 and `_HI_HS` 0xB424 (the HS program), `SPI_SHADER_PGM_RSRC1_HS` 0xB428, `SPI_SHADER_PGM_RSRC2_HS` 0xB42C and
+/// `SPI_SHADER_USER_DATA_HS_0` 0xB430 (its user data), `SPI_SHADER_PGM_LO_LS` 0xB520 and `_HI_LS` 0xB524 (the LS program, the front end's first half).
+const HS_ADDR_LO: u32 = (0xB408 - 0xB000) / 4;
+const HS_PGM_LO: u32 = (0xB420 - 0xB000) / 4;
+const HS_RSRC1: u32 = (0xB428 - 0xB000) / 4;
+const HS_RSRC2: u32 = (0xB42C - 0xB000) / 4;
+const HS_USER_DATA: u32 = (0xB430 - 0xB000) / 4;
+const LS_PGM_LO: u32 = (0xB520 - 0xB000) / 4;
+
+/// The address of the draw's LS program (the first half of the front-end stage, `SPI_SHADER_PGM_LO_LS`/`HI_LS`), 0 when none is set.
+#[allow(dead_code)]
+pub(crate) fn ls_addr(regs: &Regs) -> u64 {
+    program_addr(sh(regs, LS_PGM_LO), sh(regs, LS_PGM_LO + 1))
+}
+
+/// The address of the draw's HS program (`SPI_SHADER_PGM_LO_HS`/`HI_HS`), 0 when none is set.
+#[allow(dead_code)]
+pub(crate) fn hull_addr(regs: &Regs) -> u64 {
+    program_addr(sh(regs, HS_PGM_LO), sh(regs, HS_PGM_LO + 1))
+}
+
+/// The HS stage's user data, as many words as its `SPI_SHADER_PGM_RSRC2_HS` names (USER_SGPR bits 5:1 and USER_SGPR_MSB bit 27, the same fields as the
+/// other stages' `user_count`), and its resources word (the hull pass's LDS and trap bits are the translation's `rdna::translate::tess`).
+#[allow(dead_code)]
+pub(crate) fn hull_user(regs: &Regs) -> &[u32] {
+    stage_user(regs, HS_USER_DATA, user_count(sh(regs, HS_RSRC2)))
+}
+
+/// `SPI_SHADER_PGM_RSRC2_HS` and `SPI_SHADER_PGM_RSRC1_HS` as the registers hold them.
+#[allow(dead_code)]
+pub(crate) fn hull_resources(regs: &Regs) -> (u32, u32) {
+    (sh(regs, HS_RSRC1), sh(regs, HS_RSRC2))
+}
+
+/// The front-end wave's s0 and s1: the HS user data address (`SPI_SHADER_USER_DATA_ADDR_LO_HS` and `_HI_HS`, bits 47:32 of the high word).
+#[allow(dead_code)]
+pub(crate) fn hull_user_data_address(regs: &Regs) -> u64 {
+    u64::from(sh(regs, HS_ADDR_LO)) | u64::from(sh(regs, HS_ADDR_LO + 1) & 0xFFFF) << 32
+}
+
 /// The address of the dispatch's compute program from the registers (`COMPUTE_PGM_LO`/`HI`), 0 when none is set.
 pub(crate) fn compute_addr(regs: &Regs) -> u64 {
     program_addr(sh(regs, compute::REG_PGM_LO), sh(regs, compute::REG_PGM_LO + 1))
@@ -2232,6 +2274,15 @@ pub(crate) fn file_vertex_spec(device: &DeviceFacts, user_sgprs: u16, trap_prese
     spec.user_base = NGG_USER_BASE;
     spec.wave64 = wave64;
     spec.base_instance_sgpr = instance_slot.map(|k| NGG_USER_BASE + u16::from(k));
+    spec
+}
+
+/// The spec of the game's domain program (the NGG passthrough form of a tessellation evaluation shader, `OC_LDS_EN` 1) as a Vulkan tessellation
+/// evaluation stage: the vertex stage's one form with the stage changed (`rdna::translate::tess`): the same registers (the ES program, the GS resources
+/// and user data), no start instance (a tessellation draw has no instance slot: the patches of every instance are drawn in one pass).
+pub(crate) fn file_tess_eval_spec(device: &DeviceFacts, user_sgprs: u16, trap_present: u32, wave64: bool) -> Spec {
+    let mut spec = file_vertex_spec(device, user_sgprs, trap_present, wave64, None);
+    spec.stage = StageKind::TessEval;
     spec
 }
 
@@ -4547,6 +4598,34 @@ mod tests {
         let linear = key(PaForm { persp_off: true, ..PaForm::default() });
         let spec = second_form_spec(&pixel, &[], &linear).unwrap();
         assert_eq!(spec.pa_form, PaForm { persp_off: true, ..PaForm::default() });
+    }
+
+    /// The tessellation set's registers: the LS and HS programs, the HS resources and user data and the user data address, at the pairs `gfx103.json` gives
+    /// (the values are hs_main's: PGM_LO_HS and PGM_HI_HS are patched by the registration, RSRC2_HS 0x200084 has 2 user data words).
+    #[test]
+    fn ls_and_hull_registers_are_read_from_their_pairs() {
+        use super::super::regs::Space;
+        let mut r = Regs::new();
+        for (idx, v) in [(0x108u32, 0x1234_5678u32), (0x109, 0x1FF), (0x148, 0xABCD), (0x149, 0x7), (0x10A, 0x312C_0081), (0x10B, 0x20_0084), (0x10C, 0xAAAA), (0x10D, 0xBBBB), (0x10E, 0xCCCC),
+            (0x102, 0x8000_0010), (0x103, 0xFFFF_1234)] {
+            r.set(Space::Sh, idx, v);
+        }
+        // MEM_BASE is the low 8 bits of the high word, the address is shifted left by 8.
+        assert_eq!(hull_addr(&r), (0x1234_5678u64 | 0xFF << 32) << 8);
+        assert_eq!(ls_addr(&r), (0xABCDu64 | 0x7 << 32) << 8);
+        assert_eq!(hull_resources(&r), (0x312C_0081, 0x20_0084));
+        assert_eq!(hull_user(&r), &[0xAAAA, 0xBBBB], "USER_SGPR 2 words, not the next register");
+        assert_eq!(hull_user_data_address(&r), 0x8000_0010u64 | 0x1234 << 32);
+        // The vertex form's registers are no part of it, and a program of the pairs left alone is 0.
+        let mut none = Regs::new();
+        none.set(Space::Sh, 0x108, 0);
+        assert_eq!((ls_addr(&none), hull_addr(&none)), (0, 0));
+        assert_eq!(hull_user(&none).len(), 0);
+        let (device, trap) = (DeviceFacts::default(), 0);
+        let tes = file_tess_eval_spec(&device, 4, trap, true);
+        let vertex = file_vertex_spec(&device, 4, trap, true, None);
+        assert_eq!(tes.stage, StageKind::TessEval);
+        assert_eq!(Spec { stage: StageKind::Vertex, ..tes }, vertex, "the one form of the domain program is the vertex form with the stage changed");
     }
 
     #[test]

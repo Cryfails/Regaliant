@@ -32,6 +32,7 @@ mod fold_scan;
 pub mod draw;
 mod pm4_min;
 pub mod fmtbuf;
+pub mod hull;
 pub mod vtxin;
 pub mod drawstate;
 pub mod pastate;
@@ -1055,6 +1056,10 @@ mod pm4_min_tests;
 mod source_wall;
 #[cfg(test)]
 mod fmtbuf_device_tests;
+#[cfg(test)]
+mod hull_device_tests;
+#[cfg(test)]
+pub(crate) mod tess_draw_device_tests;
 #[cfg(test)]
 mod cp4refuse_tests;
 #[cfg(test)]

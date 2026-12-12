@@ -14,10 +14,19 @@ pub(in crate::gpu) fn tool_enabled() -> bool {
     TOOL.load(Ordering::Relaxed)
 }
 
+/// The most stages one graphics bind names: vertex, fragment, geometry, tessellation control and evaluation (`Capabilities::bind_slots`).
+pub(crate) const MAX_BIND_SLOTS: usize = 5;
+
 /// The Vulkan rules use enabled features, which can differ from support.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Capabilities {
     pub geometry_shader: bool,
+    /// The core feature `tessellationShader`, enabled where the device reports it (`vk/mod.rs`), with the two limits a tessellation draw is checked against
+    /// (`maxTessellationGenerationLevel`, `maxTessellationPatchSize`; 0 where the feature is off). With it enabled every draw binds the control and
+    /// evaluation stages (null for a draw that is not a tessellation draw; VUID-vkCmdDraw-None-08688 and -08689).
+    pub tessellation: bool,
+    pub tess_max_level: u32,
+    pub tess_max_patch: u32,
     pub depth_bounds: bool,
     pub depth_clamp: bool,
     pub depth_clip: bool,
@@ -100,6 +109,34 @@ pub(crate) struct Capabilities {
 }
 
 impl Capabilities {
+    /// The shader stages one graphics bind names: vertex and fragment, the geometry slot where the device enables geometryShader, and the control and
+    /// evaluation slots where it enables tessellationShader (VUID-vkCmdDraw-None-08687, -08688 and -08689: each enabled feature's stages are bound, null
+    /// allowed). At most `MAX_BIND_SLOTS`.
+    pub const fn bind_slots(&self) -> usize {
+        2 + self.geometry_shader as usize + 2 * self.tessellation as usize
+    }
+
+    /// The stage flags and shader handles of one graphics bind, in the order vertex, fragment, geometry (if enabled), tessellation control and evaluation
+    /// (if enabled): the control and evaluation handles the caller gives (null for every draw that is not a tessellation draw). Cost: five stores and
+    /// two branches per bind; the count is `bind_slots`.
+    pub fn bind_list(
+        &self, vertex: vk::ShaderEXT, fragment: vk::ShaderEXT, geometry: vk::ShaderEXT, tess: (vk::ShaderEXT, vk::ShaderEXT),
+    ) -> ([vk::ShaderStageFlags; MAX_BIND_SLOTS], [vk::ShaderEXT; MAX_BIND_SLOTS], usize) {
+        let mut stages = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::empty(), vk::ShaderStageFlags::empty(), vk::ShaderStageFlags::empty()];
+        let mut handles = [vertex, fragment, vk::ShaderEXT::null(), vk::ShaderEXT::null(), vk::ShaderEXT::null()];
+        let mut len = 2;
+        if self.geometry_shader {
+            (stages[len], handles[len]) = (vk::ShaderStageFlags::GEOMETRY, geometry);
+            len += 1;
+        }
+        if self.tessellation {
+            (stages[len], handles[len]) = (vk::ShaderStageFlags::TESSELLATION_CONTROL, tess.0);
+            (stages[len + 1], handles[len + 1]) = (vk::ShaderStageFlags::TESSELLATION_EVALUATION, tess.1);
+            len += 2;
+        }
+        (stages, handles, len)
+    }
+
     /// Whether the device sets the line rasterization mode as dynamic state (one of the two modes beyond `DEFAULT` is offered).
     pub const fn line_modes(&self) -> bool {
         self.line_bresenham || self.line_rectangular
@@ -122,7 +159,7 @@ impl Capabilities {
 
     /// A device report that offers nothing optional and has no multisample counts: the base of the made-up reports of the tests (`..Capabilities::OFF`).
     pub const OFF: Capabilities = Capabilities {
-        geometry_shader: false, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
+        geometry_shader: false, tessellation: false, tess_max_level: 0, tess_max_patch: 0, depth_bounds: false, depth_clamp: false, depth_bias_clamp: false, depth_clip: false, alpha_to_one: false, logic_op: false,
         max_indirect_count: 1, draw_indirect_first_instance: false, fill_mode_non_solid: false, wide_lines: false, legacy_vertex_attributes: false,
         depth_range_unrestricted: false, depth_clip_control: false, provoking_last: false, depth_clamp_control: false, line_bresenham: false, line_rectangular: false, list_restart: false, index_uint8: false, depth_bias_float: false, large_points: false, point_size_range: [1.0, 1.0], sample_rate_shading: false,
         line_stipple_rectangular: false, line_stipple_bresenham: false, max_discard_rectangles: 0, conservative_over: false, conservative_under: false,
@@ -438,6 +475,9 @@ impl Enable {
             sample_location_bits: locs.sample_location_sub_pixel_bits,
             variable_sample_locations: locs.variable_sample_locations != vk::FALSE,
             geometry_shader: core.geometry_shader != vk::FALSE,
+            tessellation: core.tessellation_shader != vk::FALSE,
+            tess_max_level: if core.tessellation_shader != vk::FALSE { limits.max_tessellation_generation_level } else { 0 },
+            tess_max_patch: if core.tessellation_shader != vk::FALSE { limits.max_tessellation_patch_size } else { 0 },
             depth_bounds: core.depth_bounds != vk::FALSE,
             depth_clamp: core.depth_clamp != vk::FALSE,
             depth_clip: clip.depth_clip_enable != vk::FALSE,
@@ -768,6 +808,60 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Rows COVVGT-0007, 0008, 0012: the device facts of the tessellation route come from the reported feature and limits only (made-up reports, no card):
+    /// `tessellationShader` on gives the feature and both limits; off gives no feature and limits of 0 (a limit of a feature the device lacks is not read).
+    #[test]
+    fn tess_device_facts_from_made_up_reports() {
+        for (feature, level, patch) in [(true, 64, 32), (true, 16, 3), (true, 0, 1), (false, 64, 32), (false, 0, 0)] {
+            let mut f = core();
+            f.tessellation_shader = vk::Bool32::from(feature);
+            let limits = vk::PhysicalDeviceLimits { max_tessellation_generation_level: level, max_tessellation_patch_size: patch, ..Default::default() };
+            let caps = Enable::from_report(|_| true, &f, &limits, Report::all_on()).unwrap().capabilities;
+            let want = if feature { (true, level, patch) } else { (false, 0, 0) };
+            assert_eq!((caps.tessellation, caps.tess_max_level, caps.tess_max_patch), want, "feature {feature}, limits {level} and {patch}");
+        }
+        // A device that offers nothing optional reports none (`Capabilities::OFF`), and one that is made up from `Default` too.
+        assert_eq!((Capabilities::OFF.tessellation, Capabilities::OFF.tess_max_level, Capabilities::OFF.tess_max_patch), (false, 0, 0));
+        assert!(!Capabilities::default().tessellation);
+    }
+
+    /// VUID-vkCmdDraw-None-08687, -08688 and -08689: the stages one bind names are the enabled features' stages, in one order, and the control and
+    /// evaluation handles are the caller's (null for every draw that is not a tessellation draw). With tessellation off the list is the old one.
+    #[test]
+    fn every_graphics_bind_adds_null_tess_stages_only_where_enabled() {
+        use vk::ShaderStageFlags as S;
+        let h = |n| <vk::ShaderEXT as ash::vk::Handle>::from_raw(n);
+        let (vs, fs, gs, tcs, tes) = (h(1), h(2), h(3), h(4), h(5));
+        let null = vk::ShaderEXT::null();
+        for geometry in [false, true] {
+            for tessellation in [false, true] {
+                let caps = Capabilities { geometry_shader: geometry, tessellation, ..Capabilities::OFF };
+                let (stages, handles, len) = caps.bind_list(vs, fs, gs, (null, null));
+                assert_eq!(len, caps.bind_slots());
+                assert_eq!(len, 2 + usize::from(geometry) + 2 * usize::from(tessellation));
+                let mut want_stages = vec![S::VERTEX, S::FRAGMENT];
+                let mut want_handles = vec![vs, fs];
+                if geometry {
+                    want_stages.push(S::GEOMETRY);
+                    want_handles.push(gs);
+                }
+                if tessellation {
+                    want_stages.extend([S::TESSELLATION_CONTROL, S::TESSELLATION_EVALUATION]);
+                    want_handles.extend([null, null]);
+                }
+                assert_eq!((&stages[..len], &handles[..len]), (&want_stages[..], &want_handles[..]), "geometry {geometry}, tessellation {tessellation}");
+                // A tessellation draw's own stages take the two slots.
+                let (_, handles, len) = caps.bind_list(vs, fs, gs, (tcs, tes));
+                if tessellation {
+                    assert_eq!(&handles[len - 2..len], &[tcs, tes]);
+                } else {
+                    assert!(!handles[..len].contains(&tcs) && !handles[..len].contains(&tes), "a device without tessellationShader binds neither");
+                }
+            }
+        }
+        assert!(MAX_BIND_SLOTS >= Capabilities { geometry_shader: true, tessellation: true, ..Capabilities::OFF }.bind_slots());
     }
 
     #[test]

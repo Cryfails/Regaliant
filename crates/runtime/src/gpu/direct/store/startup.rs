@@ -794,7 +794,7 @@ impl NativeStore {
         let exact = |ready: &Ready| match stage {
             rdna::translate::Stage::Vertex => Some((ready.prepared.shaders.vertex, ready.vs_key)),
             rdna::translate::Stage::Fragment => ready.ps_key.map(|key| (ready.prepared.shaders.fragment, key)),
-            rdna::translate::Stage::Compute => None,
+            rdna::translate::Stage::Compute | rdna::translate::Stage::TessEval => None,
         }.is_some_and(|(handle, key)| handle == shader && key.code_hash == code_hash);
         let ready = if let Some(keys) = keys {
             keys.into_iter().flatten().filter_map(|key| self.programs.get(&key)).find(|ready| exact(ready))
@@ -804,7 +804,7 @@ impl NativeStore {
         match stage {
             rdna::translate::Stage::Vertex => Some(&ready.vs_spec),
             rdna::translate::Stage::Fragment => ready.ps_spec.as_ref(),
-            rdna::translate::Stage::Compute => None,
+            rdna::translate::Stage::Compute | rdna::translate::Stage::TessEval => None,
         }
     }
 

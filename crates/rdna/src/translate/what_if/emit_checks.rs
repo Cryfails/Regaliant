@@ -1384,7 +1384,7 @@ pub(in crate::translate) fn operand<H: EmissionHook>(
     if H::ACTIVE {
         static DOMAINS: [OnceLock<[Projection; 2]>; 6] = [const { OnceLock::new() }; 6];
         let stage_index = match stage {
-            Stage::Vertex => 0,
+            Stage::Vertex | Stage::TessEval => 0,
             Stage::Fragment => 1,
             Stage::Compute => 2,
         };

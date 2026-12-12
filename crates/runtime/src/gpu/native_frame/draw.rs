@@ -1755,7 +1755,7 @@ impl DrawDevice for VkDraw {
 
     fn bind_shaders(&mut self, cb: vk::CommandBuffer, vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry: vk::ShaderEXT) {
         let Some(direct) = crate::gpu::vk::ctx().direct.as_ref() else { return };
-        let (stages, shaders, len) = graphics_binds(vertex, pixel, direct.capabilities.geometry_shader, geometry);
+        let (stages, shaders, len) = direct.capabilities.bind_list(vertex, pixel.unwrap_or_default(), geometry, (vk::ShaderEXT::null(), vk::ShaderEXT::null()));
         unsafe { crate::gpu::vk::defer::bind_shaders(cb, direct.shaders.fp(), &stages[..len], &shaders[..len]) };
     }
 
@@ -10609,7 +10609,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 /// VK_SHADER_STAGE_GEOMETRY_BIT stage or VK_NULL_HANDLE ..." (every draw needs the stage bound, VK_NULL_HANDLE allowed; the same
 /// rule holds for vkCmdDrawIndexed, vkCmdDrawIndirect and the other draw commands). The device enables geometryShader whenever the
 /// card has it (`Capabilities::geometry_shader`), so the stage is bound, empty (these programs have no geometry stage), in the
-/// same call as the other two: one more list word per bind, no extra command.
+/// same call as the other two: one more list word per bind, no extra command. (The test's reference for `Capabilities::bind_list`, the bind the draw records.)
+#[cfg(test)]
 fn graphics_binds(vertex: vk::ShaderEXT, pixel: Option<vk::ShaderEXT>, geometry_shader: bool, geometry: vk::ShaderEXT) -> ([vk::ShaderStageFlags; 3], [vk::ShaderEXT; 3], usize) {
     (
         [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::GEOMETRY],
@@ -12249,6 +12250,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
 
 pub mod reads;
 pub(in crate::gpu::native_frame) mod vgt;
+pub(crate) mod tess_form;
+pub(in crate::gpu::native_frame) mod tess;
 pub(in crate::gpu::native_frame) mod survey;
 mod survey_seal;
 #[cfg(test)]

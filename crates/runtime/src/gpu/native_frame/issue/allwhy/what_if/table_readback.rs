@@ -1019,6 +1019,7 @@ impl Drop for Probe {
 fn probe_stage(stage: Stage) -> vk::PipelineStageFlags2 {
     match stage {
         Stage::Vertex => vk::PipelineStageFlags2::VERTEX_SHADER,
+        Stage::TessEval => vk::PipelineStageFlags2::TESSELLATION_EVALUATION_SHADER,
         Stage::Fragment => vk::PipelineStageFlags2::FRAGMENT_SHADER,
         Stage::Compute => vk::PipelineStageFlags2::COMPUTE_SHADER,
     }
@@ -1057,7 +1058,7 @@ impl FencedSelection {
         let run = if fixture { Run::Fixture } else { Run::Replay { capture } };
         let (scenario, specialization) = match stage {
             Stage::Compute => ("native", "compute"),
-            Stage::Vertex => ("graphics-vertex", "vertex"),
+            Stage::Vertex | Stage::TessEval => ("graphics-vertex", "vertex"),
             Stage::Fragment => ("graphics-pixel", "pixel"),
         };
         let compute = stage == Stage::Compute;

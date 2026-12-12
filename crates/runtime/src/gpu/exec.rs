@@ -18210,6 +18210,7 @@ fn replay_census(p: &Prepared, deferred: bool) {
         rdna::translate::Stage::Vertex => 0u8,
         rdna::translate::Stage::Fragment => 1,
         rdna::translate::Stage::Compute => 2,
+        rdna::translate::Stage::TessEval => 3,
     };
     let fnv = |h: u64, x: u64| (h ^ x).wrapping_mul(0x100_0000_01b3);
     let mut hu = fnv(0xcbf2_9ce4_8422_2325, p.addr);

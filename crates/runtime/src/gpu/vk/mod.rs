@@ -1436,6 +1436,8 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         {
             let missing: Vec<&str> = [
                 (core.geometry_shader, "geometryShader"),
+                // (tessellationShader is no entry here: a device without it reports `Capabilities::tessellation` off and a tessellated draw is stopped by name
+                // at the draw, `tess_stage_not_offered`; the features below enable it where reported.)
                 (core.independent_blend, "independentBlend"),
                 (core.dual_src_blend, "dualSrcBlend"),
                 (core.logic_op, "logicOp"),
@@ -1472,6 +1474,9 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             .draw_indirect_first_instance(first_instance)
             .robust_buffer_access(true)
             .geometry_shader(core.geometry_shader != 0)
+            // Enabled where the device reports it: the tessellation set's control and evaluation stages (`Capabilities::tessellation`); a device
+            // without it refuses a tessellation draw by name (`tess_stage_not_offered`).
+            .tessellation_shader(core.tessellation_shader != 0)
             .independent_blend(core.independent_blend != 0)
             .dual_src_blend(core.dual_src_blend != 0)
             .logic_op(core.logic_op != 0)

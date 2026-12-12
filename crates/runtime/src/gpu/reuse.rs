@@ -153,7 +153,7 @@ fn tick() {
 
 fn stage_index(s: Stage) -> usize {
     match s {
-        Stage::Vertex => 0,
+        Stage::Vertex | Stage::TessEval => 0,
         Stage::Fragment => 1,
         Stage::Compute => 2,
     }

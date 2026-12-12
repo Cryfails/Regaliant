@@ -332,7 +332,8 @@ impl LodOffer {
 /// Index of a stage kind in [`LodOffer`]'s arrays.
 pub fn stage_kind(stage: Stage) -> usize {
     match stage {
-        Stage::Vertex => 0,
+        // A tessellation evaluation stage has the vertex stage's offers: its subgroup operations are refused by name (`tess::TESS_EVAL_SUBGROUP`).
+        Stage::Vertex | Stage::TessEval => 0,
         Stage::Fragment => 1,
         Stage::Compute => 2,
     }

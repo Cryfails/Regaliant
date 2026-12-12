@@ -193,6 +193,12 @@ impl StageRecord {
     }
 
     fn validate(&self, expected: Stage) -> Result<(), String> {
+        self.validate_stage(&[expected])
+    }
+
+    /// `validate` for a slot that holds one of several stages: the first stage slot of a program is the vertex stage or, for a domain
+    /// program (OC_LDS_EN), its tessellation evaluation form (the stored form is one per program, `wholeset::build_program`).
+    fn validate_stage(&self, expected: &[Stage]) -> Result<(), String> {
         if !(0x1e..=MAX_HEADER_BYTES).contains(&self.header.len())
             || self.code.is_empty() || self.code.len() > MAX_CODE_WORDS
             || self.spec.len() > MAX_SPEC_BYTES
@@ -203,7 +209,7 @@ impl StageRecord {
         if hash_words(&self.code) != self.code_hash {
             return Err("stored code does not match its hash".into());
         }
-        if self.key_spec()?.stage != expected {
+        if !expected.contains(&self.key_spec()?.stage) {
             return Err("wrong shader stage".into());
         }
         Ok(())
@@ -324,7 +330,7 @@ impl Program {
     }
 
     fn validate(&self) -> Result<(), String> {
-        self.vs.validate(Stage::Vertex)?;
+        self.vs.validate_stage(&[Stage::Vertex, Stage::TessEval])?;
         if let Some(ps) = &self.ps {
             ps.validate(Stage::Fragment)?;
         }

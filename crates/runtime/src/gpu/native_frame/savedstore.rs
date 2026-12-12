@@ -713,7 +713,7 @@ impl ShaderStore for SavedStore {
         let shader = match stage {
             Stage::Vertex => program.vertex,
             Stage::Fragment => program.pixel.ok_or(MISSING)?,
-            Stage::Compute => return Err(MISSING),
+            Stage::Compute | Stage::TessEval => return Err(MISSING),
         };
         if stage == Stage::Fragment && program.form.is_some() {
             let source = form.filter(|source| source.code.hash == code.hash).ok_or(MISSING)?;

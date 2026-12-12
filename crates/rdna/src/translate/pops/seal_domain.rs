@@ -20,7 +20,7 @@ pub fn message_class(inst: &Inst) -> &'static str {
 
 pub fn stage_class(stage: Stage) -> &'static str {
     match stage {
-        Stage::Vertex => "vertex",
+        Stage::Vertex | Stage::TessEval => "vertex",
         Stage::Fragment => "fragment",
         Stage::Compute => "compute",
     }
@@ -28,8 +28,8 @@ pub fn stage_class(stage: Stage) -> &'static str {
 
 pub fn exit_class(stage: Stage, poll: bool) -> &'static str {
     match (stage, poll) {
-        (Stage::Vertex, false) => "vertex-ordinary",
-        (Stage::Vertex, true) => "vertex-poll",
+        (Stage::Vertex | Stage::TessEval, false) => "vertex-ordinary",
+        (Stage::Vertex | Stage::TessEval, true) => "vertex-poll",
         (Stage::Fragment, false) => "fragment-ordinary",
         (Stage::Fragment, true) => "fragment-poll",
         (Stage::Compute, false) => "compute-ordinary",

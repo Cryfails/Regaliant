@@ -60,6 +60,7 @@ fn stage_number(stage: translate::Stage) -> u64 {
         translate::Stage::Vertex => 0,
         translate::Stage::Fragment => 1,
         translate::Stage::Compute => 2,
+        translate::Stage::TessEval => 3,
     }
 }
 

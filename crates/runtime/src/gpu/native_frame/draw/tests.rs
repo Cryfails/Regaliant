@@ -7403,6 +7403,32 @@ fn a_draw_binds_the_geometry_stage_empty_when_the_device_has_it() {
     assert_eq!((len, shaders[1]), (2, vk::ShaderEXT::null()));
 }
 
+/// With tessellationShader enabled a draw binds the control and evaluation stages too, null for every draw that is not a tessellation draw; with it off
+/// the call is as it was (`graphics_binds`' stages and shaders). The bind the draw records is `Capabilities::bind_list` (one rule for the walk and the lane).
+#[test]
+fn graphics_binds_add_empty_tess_stages_only_where_enabled() {
+    use crate::gpu::direct::device::Capabilities;
+    let (vs, ps) = (vk::ShaderEXT::from_raw(1), vk::ShaderEXT::from_raw(2));
+    let (tcs, tes) = (vk::ShaderEXT::from_raw(3), vk::ShaderEXT::from_raw(4));
+    let null = vk::ShaderEXT::null();
+    for geometry in [false, true] {
+        for pixel in [Some(ps), None] {
+            let (old_stages, old_shaders, old_len) = graphics_binds(vs, pixel, geometry, null);
+            let off = Capabilities { geometry_shader: geometry, tessellation: false, ..Capabilities::OFF };
+            let (stages, shaders, len) = off.bind_list(vs, pixel.unwrap_or_default(), null, (null, null));
+            assert_eq!((&stages[..len], &shaders[..len]), (&old_stages[..old_len], &old_shaders[..old_len]), "tessellation off is the old call");
+            let on = Capabilities { geometry_shader: geometry, tessellation: true, ..Capabilities::OFF };
+            let (stages, shaders, len) = on.bind_list(vs, pixel.unwrap_or_default(), null, (null, null));
+            assert_eq!(len, old_len + 2);
+            assert_eq!(&stages[old_len..len], &[vk::ShaderStageFlags::TESSELLATION_CONTROL, vk::ShaderStageFlags::TESSELLATION_EVALUATION]);
+            assert_eq!(&stages[..old_len], &old_stages[..old_len]);
+            assert_eq!(&shaders[old_len..len], &[null, null], "every draw that is not a tessellation draw binds them empty");
+            let (_, shaders, len) = on.bind_list(vs, pixel.unwrap_or_default(), null, (tcs, tes));
+            assert_eq!(&shaders[len - 2..len], &[tcs, tes]);
+        }
+    }
+}
+
 /// VUID-vkCmdBeginRendering-pRenderingInfo-09592 (and 09588, 09590): the rendering info's layouts are the recorder's own for the
 /// uses the instance declares, never another value.
 #[test]

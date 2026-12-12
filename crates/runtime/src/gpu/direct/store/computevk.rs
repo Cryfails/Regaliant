@@ -144,6 +144,7 @@ fn table_probe_stage(stage: rdna::translate::Stage) -> vk::ShaderStageFlags {
         Stage::Vertex => vk::ShaderStageFlags::VERTEX,
         Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
         Stage::Compute => vk::ShaderStageFlags::COMPUTE,
+        Stage::TessEval => vk::ShaderStageFlags::TESSELLATION_EVALUATION,
     }
 }
 
@@ -201,6 +202,7 @@ pub(crate) fn table_probe_words_for_draw(
             rdna::translate::Stage::Vertex => limits.max_vertex_output_components,
             rdna::translate::Stage::Fragment => limits.max_fragment_input_components,
             rdna::translate::Stage::Compute => 0,
+            rdna::translate::Stage::TessEval => limits.max_tessellation_evaluation_output_components,
         }
     } else {
         0

@@ -27,13 +27,19 @@
 //! While a form is not ready: a replay (strict, `--run-all`) waits for it, so its pictures are exact; live play holds the draw back and
 //! names it `form_pending` until the form is ready, then draws it (play never stalls; the frame lacks that one draw's pixels meanwhile).
 //! At most [`BUDGET`] forms a session; the next draw that needs a new one is refused `second_form_budget`, never dropped silently.
+//!
+//! The vertex kind (`covpa2v2`): a draw whose rasterizer state Vulkan fixes in the vertex shader (user clip planes as `ClipDistance` or `CullDistance`
+//! outputs, the programmable near plane, the position transform of the window-space vertex formats, a mirrored x or a degenerate scale) is served by a
+//! second form of the program's vertex stage, `FormKey::pa`'s vertex fields: the translator's `Spec::pa_form`, created next to the stored pixel object the same way
+//! (`create_vertex_form`), the per-draw values in the vertex form block of the stage's SGPR data (`pastate::vertex_block`). A key with both kinds has both
+//! objects; the pixel stage's own kind (the linear interpolation of PERSP_CORR_DIS) is `FormKey::pa`'s `persp_off`.
 
 use super::issue::allwhy::what_if::translation_seal::{self, Adopted};
 use super::issue::seam::{Generated, GraphicsProgram};
 use super::stagedecode::Code;
 use crate::gpu::shaders::Translated;
 use parking_lot::{Condvar, Mutex};
-use rdna::translate::{self, MrtSpec};
+use rdna::translate::{self, MrtSpec, PaForm};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -66,6 +72,9 @@ pub mod refusal {
 pub struct FormSource {
     pub code: Arc<Code>,
     pub tr: Arc<Translated>,
+    /// The exact specialization the store keeps for the stage (the stored program's own layout: the fixed layout of a bindless store), where the store knows it
+    /// (`FormRequest::stored`, asked once for a key a vertex or linear form needs). None: the decode's spec (`tr.spec`).
+    pub stored: Option<Arc<translate::Spec>>,
 }
 
 impl std::fmt::Debug for FormSource {
@@ -77,7 +86,7 @@ impl std::fmt::Debug for FormSource {
 /// A second form: the stored program's key and what the draw needs different. `classes` holds two bits per colour slot: 0 the stored
 /// form's, else the target class plus one (1 float, 2 signed, 3 unsigned) the slot is written as. `dual`: the dual-source form
 /// (the slot 0 class is the target's, slot 1 is the second source).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FormKey {
     pub vertex: u64,
     pub pixel: u64,
@@ -92,9 +101,24 @@ pub struct FormKey {
     /// A generated minimal pixel stage (`build_generated`): the draw has no pixel stage to make a form of. `pixel` is then the code hash of the pixel
     /// stage the draw never invokes, or 0; the key's source is the vertex stage's.
     pub generated: bool,
+    /// The rasterizer-state forms (`covpa2v2`, `rdna::translate::PaForm`): the vertex stage's user clip planes, programmable near plane and position transform, and
+    /// the pixel stage's linear interpolation. Default: none.
+    pub pa: PaForm,
 }
 
 impl FormKey {
+    /// Whether the key has a form of the vertex stage.
+    pub fn vertex_part(&self) -> bool {
+        self.pa.vertex_part()
+    }
+
+    /// Whether the key has a form of the pixel stage: the linear interpolation, or any other field of the key (the colour classes, the dual-source form, and every
+    /// field another kind adds) that is not the vertex part or the identity of the program.
+    pub fn pixel_part(&self) -> bool {
+        let identity = FormKey { vertex: self.vertex, pixel: self.pixel, instance_slot: self.instance_slot, shared: self.shared, rt: self.rt, ..FormKey::default() };
+        self.pa.persp_off || FormKey { pa: PaForm::default(), ..*self } != identity
+    }
+
     /// The class (0 float, 1 signed, 2 unsigned) the key gives slot `n`, None where it keeps the stored form's.
     pub fn class_of(&self, n: usize) -> Option<u8> {
         match self.classes >> (2 * n) & 3 {
@@ -140,8 +164,13 @@ impl MrtMap {
 /// What a draw asks the store for.
 pub struct FormRequest<'a> {
     pub key: FormKey,
+    /// The pixel stage's source; for a draw with no pixel stage, the vertex stage's.
     pub src: &'a FormSource,
     pub base: &'a Arc<GraphicsProgram>,
+    /// The vertex stage's source, for a key with a vertex part (`FormKey::vertex_part`).
+    pub vertex: Option<&'a FormSource>,
+    /// The store's exact specialization of a stage and a program's code hash (`FormSource::stored`), asked once for the key's first request.
+    pub stored: Option<&'a (dyn Fn(translate::Stage, u64) -> Option<translate::Spec> + Sync)>,
 }
 
 /// The answer.
@@ -163,9 +192,14 @@ enum State {
 /// How a form is made from a request (the service's worker calls it). The Vulkan one is [`build`]; a test passes its own.
 pub type Builder = dyn Fn(&FormKey, &FormSource, &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> + Send + Sync;
 
+/// How the vertex part of a form is made: the base program with its vertex object replaced by the form's (the worker calls it before the pixel builder,
+/// which then takes the result as its base). The Vulkan one is [`build_vertex`].
+pub type VertexBuilder = Builder;
+
 struct Job {
     key: FormKey,
     src: FormSource,
+    vertex: Option<FormSource>,
     base: Arc<GraphicsProgram>,
 }
 
@@ -189,6 +223,11 @@ pub struct FormService {
 impl FormService {
     /// A service whose forms are made by `builder`.
     pub fn with_builder(builder: Arc<Builder>, waits: bool) -> FormService {
+        Self::with_builders(builder, Arc::new(build_vertex), waits)
+    }
+
+    /// A service whose pixel forms are made by `builder` and whose vertex forms by `vertex_builder`.
+    pub fn with_builders(builder: Arc<Builder>, vertex_builder: Arc<VertexBuilder>, waits: bool) -> FormService {
         let shared = Arc::new(Shared { forms: Mutex::new(HashMap::new()), done: Condvar::new(), waits: AtomicBool::new(waits), built: AtomicU64::new(0), refused: AtomicU64::new(0), held: AtomicU64::new(0) });
         let (tx, rx) = channel::<Job>();
         let s = Arc::clone(&shared);
@@ -198,7 +237,7 @@ impl FormService {
                 super::flipstats::register_thread(super::flipstats::ROLE_FORMS);
                 while let Ok(job) = rx.recv() {
                     // A builder that panics refuses its form by name; a replay waiting on it must not wait for ever.
-                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder(&job.key, &job.src, &job.base))).unwrap_or(Err(refusal::PANICKED));
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&*builder, &*vertex_builder, &job))).unwrap_or(Err(refusal::PANICKED));
                     let state = match made {
                         Ok(p) => {
                             s.built.fetch_add(1, Ordering::Relaxed);
@@ -231,7 +270,15 @@ impl FormService {
     /// adopted, when WhatIf builds its private marker variant.
     pub(super) fn replay_form_key(&self, shader: ash::vk::ShaderEXT) -> Option<FormKey> {
         self.shared.forms.lock().iter().find_map(|(key, state)| match state {
-            State::Ready(program) if program.pixel == Some(shader) => Some(*key),
+            State::Ready(program) if key.pixel_part() && program.pixel == Some(shader) => Some(*key),
+            _ => None,
+        })
+    }
+
+    /// The key of the vertex form whose object is `shader`.
+    pub(super) fn replay_vertex_form_key(&self, shader: ash::vk::ShaderEXT) -> Option<FormKey> {
+        self.shared.forms.lock().iter().find_map(|(key, state)| match state {
+            State::Ready(program) if key.vertex_part() && program.vertex == shader => Some(*key),
             _ => None,
         })
     }
@@ -247,7 +294,21 @@ impl FormService {
                 return Form::Refused(refusal::BUDGET);
             }
             forms.insert(req.key, State::Pending);
-            let job = Job { key: req.key, src: req.src.clone(), base: Arc::clone(req.base) };
+            // The store's exact specializations, asked once, for the first request of a key that needs them (a vertex form, the linear interpolation).
+            let with_stored = |source: &FormSource, stage: translate::Stage| {
+                let mut source = source.clone();
+                if source.stored.is_none() && (req.key.vertex_part() || req.key.pa.persp_off) {
+                    source.stored = req.stored.and_then(|f| f(stage, source.code.hash)).map(Arc::new);
+                }
+                source
+            };
+            let pixel_stage = if req.key.pixel_part() && !req.key.generated { translate::Stage::Fragment } else { translate::Stage::Vertex };
+            let job = Job {
+                key: req.key,
+                src: with_stored(req.src, pixel_stage),
+                vertex: req.vertex.map(|v| with_stored(v, translate::Stage::Vertex)),
+                base: Arc::clone(req.base),
+            };
             let sent = self.tx.lock().as_ref().is_some_and(|tx| tx.send(job).is_ok());
             if !sent {
                 // The worker is gone (the service is shutting down): nothing will build it.
@@ -282,10 +343,15 @@ impl Drop for FormService {
         }
         let forms = std::mem::take(&mut *self.shared.forms.lock());
         if let Some(d) = crate::gpu::vk::try_ctx().and_then(|c| c.direct.as_ref()) {
-            for (_, state) in forms {
+            for (key, state) in forms {
                 if let State::Ready(p) = state {
-                    if let Some(shader) = p.pixel {
-                        unsafe { d.destroy_form(shader) };
+                    if key.pixel_part() {
+                        if let Some(shader) = p.pixel {
+                            unsafe { d.destroy_form(shader) };
+                        }
+                    }
+                    if key.vertex_part() {
+                        unsafe { d.destroy_form(p.vertex) };
                     }
                     // The vertex object a generated form made again is the form's own.
                     if p.generated == Generated::PixelAndVertex {
@@ -295,6 +361,82 @@ impl Drop for FormService {
             }
         }
     }
+}
+
+/// One form of a job: the vertex part first (the base program with the form's vertex object), then the pixel part over it. A pixel part that fails
+/// destroys the vertex object it was to sit beside.
+fn make(builder: &Builder, vertex_builder: &VertexBuilder, job: &Job) -> Result<Arc<GraphicsProgram>, &'static str> {
+    let mut base = Arc::clone(&job.base);
+    if job.key.vertex_part() {
+        let source = job.vertex.as_ref().ok_or(refusal::NO_SOURCE)?;
+        base = vertex_builder(&job.key, source, &base)?;
+    }
+    if !job.key.pixel_part() {
+        return Ok(base);
+    }
+    match builder(&job.key, &job.src, &base) {
+        Ok(p) => Ok(p),
+        Err(name) => {
+            if job.key.vertex_part() && base.vertex != job.base.vertex {
+                if let Some(d) = crate::gpu::vk::try_ctx().and_then(|c| c.direct.as_ref()) {
+                    unsafe { d.destroy_form(base.vertex) };
+                }
+            }
+            Err(name)
+        }
+    }
+}
+
+/// The vertex form's spec and translation: the stage's stored spec (the store's exact specialization where it knows it, else the decode's) with the key's vertex form
+/// (`stagedecode::second_vertex_spec`), over the decode's plan. It must bind as the stage does without the form: the same descriptor bindings, push constants, no warning
+/// the stage lacks (`second_form_layout_differs`).
+pub fn translate_vertex_form(key: &FormKey, src: &FormSource) -> Result<(translate::Spec, translate::Output), &'static str> {
+    translate_vertex_form_with(key, src, &super::stagedecode::DeviceFacts::of_device().vs_out, |spec| crate::gpu::offer_modes::translate_stage(&src.code.insts, &src.tr.plan, spec))
+}
+
+pub(crate) fn translate_vertex_form_with(
+    key: &FormKey, src: &FormSource, offer: &translate::posexport::Offer,
+    lower: impl Fn(&translate::Spec) -> translate::R<translate::Output>,
+) -> Result<(translate::Spec, translate::Output), &'static str> {
+    let stored = src.stored.as_deref().unwrap_or(&src.tr.spec);
+    let spec = super::stagedecode::second_vertex_spec(stored, key, offer)?;
+    let out = lower(&spec).map_err(|_| refusal::TRANSLATE)?;
+    let base = lower(stored).map_err(|_| refusal::TRANSLATE)?;
+    if out.warnings != base.warnings {
+        return Err(refusal::TRANSLATE);
+    }
+    if format!("{:?}", out.bindings) != format!("{:?}", base.bindings) || out.sgpr_pc != base.sgpr_pc {
+        return Err(refusal::LAYOUT_DIFFERS);
+    }
+    Ok((spec, out))
+}
+
+/// The Vulkan vertex builder: translate the program's vertex stage in the form's spec, check it binds as the stored one does, create the vertex object against the
+/// stored program's layouts, and return the stored program with its vertex object replaced. Logs `vertex_form_ready` with the times (once per key, on the worker).
+pub fn build_vertex(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>) -> Result<Arc<GraphicsProgram>, &'static str> {
+    let objects = base.objects.ok_or(refusal::NO_SOURCE)?;
+    let start = Instant::now();
+    let (_spec, out) = translate_vertex_form(key, src)?;
+    let translate_us = start.elapsed().as_micros();
+    let c = crate::gpu::vk::ctx();
+    let d = c.direct.as_ref().ok_or(refusal::CREATE)?;
+    let left = crate::gpu::spirv_code::float_check(&out.spirv)?;
+    let words = crate::gpu::spirv_code::module_code_for_objects(&out.spirv);
+    if let Some(missing) = crate::gpu::offer::shader_current().and_then(|offer| offer.module_missing(&words)) {
+        return Err(missing.detail());
+    }
+    let start = Instant::now();
+    let subgroup = c.wants_subgroup32(ash::vk::ShaderStageFlags::VERTEX).then_some(32);
+    // The stored vertex object's next stage is the pixel object the program has, so the form's is the same (a generated form's pixel stage is the next stage of a
+    // program that has none: `build_generated` then keeps this vertex object instead of making another).
+    let next = if base.pixel.is_some() || key.generated { ash::vk::ShaderStageFlags::FRAGMENT } else { ash::vk::ShaderStageFlags::empty() };
+    let shader = unsafe { d.create_vertex_form(&objects.interface(), &words, next, subgroup) }.map_err(|_| refusal::CREATE)?;
+    let create_us = start.elapsed().as_micros();
+    let mut p = (**base).clone();
+    p.vertex = shader;
+    p.denorm32_left[0] = left;
+    eprintln!("vertex_form_ready vertex={:#x} form={:#06x} translate_ms={:.2} create_ms={:.2}", key.vertex, key.pa.bits(), translate_us as f64 / 1000.0, create_us as f64 / 1000.0);
+    Ok(Arc::new(p))
 }
 
 /// The Vulkan builder: translate the program's pixel stage in the form's spec, check it binds as the stored program does, create the
@@ -408,7 +550,8 @@ fn build_generated(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>)
     }
     let start = Instant::now();
     let pixel = translate_generated_pixel(key.out)?;
-    let vertex = (objects.shaders.fragment == ash::vk::ShaderEXT::null()).then(|| translate_generated_vertex(src)).transpose()?;
+    // A key with a vertex form (`FormKey::vertex_part`) has its vertex object already, made with `nextStage` FRAGMENT (`build_vertex`).
+    let vertex = (objects.shaders.fragment == ash::vk::ShaderEXT::null() && !key.vertex_part()).then(|| translate_generated_vertex(src)).transpose()?;
     let translate_us = start.elapsed().as_micros();
     let c = crate::gpu::vk::ctx();
     let d = c.direct.as_ref().ok_or(refusal::CREATE)?;
@@ -423,7 +566,7 @@ fn build_generated(key: &FormKey, src: &FormSource, base: &Arc<GraphicsProgram>)
     p.denorm32_left[1] = pixel_left;
     p.form = None;
     if let Some((words, left)) = vertex_words {
-        match unsafe { d.create_vertex_form(&objects.interface(), &words, c.wants_subgroup32(ash::vk::ShaderStageFlags::VERTEX).then_some(32)) } {
+        match unsafe { d.create_vertex_form(&objects.interface(), &words, ash::vk::ShaderStageFlags::FRAGMENT, c.wants_subgroup32(ash::vk::ShaderStageFlags::VERTEX).then_some(32)) } {
             Ok(v) => {
                 p.vertex = v;
                 p.generated = Generated::PixelAndVertex;
@@ -493,12 +636,23 @@ fn translate_form_with(
     key: &FormKey, src: &FormSource,
     lower: impl FnOnce(&translate::Spec) -> translate::R<translate::Output>,
 ) -> Result<(translate::Spec, translate::Output), &'static str> {
-    let spec = super::stagedecode::second_form_spec(&src.tr.spec, &src.code.insts, key)?;
+    // A key with the linear interpolation is made over the store's exact spec for the stage where the store knows it (the stored program's own layout), and must bind as
+    // that spec does without it; every other key as it always was, over the decode's spec and translation.
+    let stored = src.stored.as_deref().filter(|_| key.pa.persp_off);
+    let spec = super::stagedecode::second_form_spec(stored.unwrap_or(&src.tr.spec), &src.code.insts, key)?;
     let out = lower(&spec).map_err(|_| refusal::TRANSLATE)?;
-    if out.warnings != src.tr.out.warnings {
+    let own;
+    let base = match stored {
+        Some(stored) => {
+            own = crate::gpu::offer_modes::translate_stage(&src.code.insts, &src.tr.plan, stored).map_err(|_| refusal::TRANSLATE)?;
+            &own
+        }
+        None => &src.tr.out,
+    };
+    if out.warnings != base.warnings {
         return Err(refusal::TRANSLATE);
     }
-    if format!("{:?}", out.bindings) != format!("{:?}", src.tr.out.bindings) || out.sgpr_pc != src.tr.out.sgpr_pc || out.mrt_mask != src.tr.out.mrt_mask {
+    if format!("{:?}", out.bindings) != format!("{:?}", base.bindings) || out.sgpr_pc != base.sgpr_pc || out.mrt_mask != base.mrt_mask {
         return Err(refusal::LAYOUT_DIFFERS);
     }
     Ok((spec, out))
@@ -558,8 +712,8 @@ pub mod probe {
         if mode & 2 != 0 && p.mrt_mask & 3 == 3 && tgt.colors[0].is_some() {
             if let Some(src) = p.form.as_ref() {
                 let typed = if p.mrt_split & 1 != 0 { class_of(0).map_or(0, |c| FormKey::pack([(0, c as u8)])) } else { 0 };
-                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true, out: Default::default(), generated: false };
-                match store.second_form(&FormRequest { key: fk, src, base }) {
+                let fk = FormKey { vertex: key.vertex, pixel: p.code_hash, instance_slot: key.instance_slot, shared: key.key, rt: key.rt.and_then(Result::ok), classes: typed, dual: true, out: Default::default(), generated: false, pa: PaForm::default() };
+                match store.second_form(&FormRequest { key: fk, src, base, vertex: None, stored: None }) {
                     Form::Ready(_) => {
                         BUILT_DUAL.fetch_add(1, Ordering::Relaxed);
                     }
@@ -600,7 +754,7 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     fn key(n: u64) -> FormKey {
-        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false, out: Default::default(), generated: false }
+        FormKey { vertex: 1, pixel: n, instance_slot: None, shared: None, rt: None, classes: FormKey::pack([(0, 1)]), dual: false, out: Default::default(), generated: false, pa: PaForm::default() }
     }
 
     pub(crate) fn base() -> Arc<GraphicsProgram> {
@@ -650,7 +804,7 @@ pub(crate) mod tests {
         spec.mrt = mrt;
         let out = translate::translate(&insts, &plan, &spec).unwrap();
         let tr = Arc::new(super::super::stagedecode::translated(&insts, out, &plan, 0, 0, spec));
-        FormSource { code: Arc::new(Code { hash: 7, writes_memory: translate::writes_memory(&insts), words, insts, mrtz_alpha: false, export_no_write: false }), tr }
+        FormSource { code: Arc::new(Code { hash: 7, writes_memory: translate::writes_memory(&insts), words, insts, mrtz_alpha: false, export_no_write: false }), tr, stored: None }
     }
 
     fn source() -> FormSource {
@@ -735,7 +889,7 @@ pub(crate) mod tests {
         });
         let svc = FormService::with_builder(builder, false);
         let (src, base) = (source(), base());
-        let req = |n| FormRequest { key: key(n), src: &src, base: &base };
+        let req = |n| FormRequest { key: key(n), src: &src, base: &base, vertex: None, stored: None };
         assert!(matches!(svc.lookup(&req(1)), Form::Pending));
         assert!(matches!(svc.lookup(&req(1)), Form::Pending));
         *gate.0.lock() = true;
@@ -753,13 +907,71 @@ pub(crate) mod tests {
         assert_eq!((made, refused, held), (2, 0, 2));
     }
 
+    /// The two kinds of a key (`covpa2v2`): the vertex fields never make a pixel part, the colour classes and the linear interpolation never make a vertex part, and a key
+    /// with neither is the identity of the program.
+    #[test]
+    fn covpa2v2_pixel_part_ignores_vertex_fields() {
+        let plain = FormKey { classes: 0, ..key(1) };
+        assert!(!plain.pixel_part() && !plain.vertex_part());
+        let vertex = FormKey { pa: PaForm { ucp: 0x3F, prog_near: true, xform: true, xy_clip: true, ..PaForm::default() }, ..plain };
+        assert!(vertex.vertex_part() && !vertex.pixel_part());
+        let linear = FormKey { pa: PaForm { persp_off: true, ..PaForm::default() }, ..plain };
+        assert!(linear.pixel_part() && !linear.vertex_part());
+        assert!(key(1).pixel_part() && !key(1).vertex_part(), "the colour classes");
+        assert!(FormKey { dual: true, ..plain }.pixel_part());
+        // The vertex bits are part of the key's identity.
+        assert_ne!(plain, vertex);
+        assert_ne!(vertex, FormKey { pa: PaForm { ucp: 0x3E, ..vertex.pa }, ..vertex });
+    }
+
+    /// A key with a vertex part builds its vertex object with the vertex builder and leaves the pixel object of the stored program; a key with both builds the vertex object
+    /// first and hands the pixel builder the program that has it; a key with only a pixel part never calls the vertex builder.
+    #[test]
+    fn covpa2v2_vertex_part_builds_beside_the_stored_pixel_object() {
+        let vertex_built = Arc::new(AtomicUsize::new(0));
+        let pixel_built = Arc::new(AtomicUsize::new(0));
+        let (vb, pb) = (Arc::clone(&vertex_built), Arc::clone(&pixel_built));
+        let vertex_builder: Arc<VertexBuilder> = Arc::new(move |_k, _s, base| {
+            vb.fetch_add(1, Ordering::SeqCst);
+            let mut p = (**base).clone();
+            p.vertex = vk::ShaderEXT::from_raw(77);
+            Ok(Arc::new(p))
+        });
+        let builder: Arc<Builder> = Arc::new(move |_k, _s, base| {
+            pb.fetch_add(1, Ordering::SeqCst);
+            let mut p = (**base).clone();
+            p.pixel = Some(vk::ShaderEXT::from_raw(99));
+            Ok(Arc::new(p))
+        });
+        let svc = FormService::with_builders(builder, vertex_builder, true);
+        let (src, base) = (source(), base());
+        let stored_pixel = base.pixel;
+        let identity = FormKey { classes: 0, ..key(1) };
+        let vertex_only = FormKey { pa: PaForm { ucp: 0x3F, ..PaForm::default() }, ..identity };
+        let both = FormKey { classes: FormKey::pack([(0, 1)]), ..vertex_only };
+        let pixel_only = FormKey { classes: FormKey::pack([(0, 1)]), ..identity };
+        let req = |key: FormKey| FormRequest { key, src: &src, base: &base, vertex: Some(&src), stored: None };
+        let Form::Ready(p) = svc.lookup(&req(vertex_only)) else { panic!("vertex only") };
+        assert_eq!((p.vertex, p.pixel), (vk::ShaderEXT::from_raw(77), stored_pixel), "the stored pixel object stays");
+        assert_eq!((vertex_built.load(Ordering::SeqCst), pixel_built.load(Ordering::SeqCst)), (1, 0));
+        let Form::Ready(p) = svc.lookup(&req(both)) else { panic!("both") };
+        assert_eq!((p.vertex, p.pixel), (vk::ShaderEXT::from_raw(77), Some(vk::ShaderEXT::from_raw(99))));
+        assert_eq!((vertex_built.load(Ordering::SeqCst), pixel_built.load(Ordering::SeqCst)), (2, 1));
+        let Form::Ready(p) = svc.lookup(&req(pixel_only)) else { panic!("pixel only") };
+        assert_eq!((p.vertex, p.pixel), (base.vertex, Some(vk::ShaderEXT::from_raw(99))));
+        assert_eq!((vertex_built.load(Ordering::SeqCst), pixel_built.load(Ordering::SeqCst)), (2, 2));
+        // A vertex part with no vertex source is refused by name, never dropped.
+        let none = FormRequest { key: FormKey { pixel: 3, ..vertex_only }, src: &src, base: &base, vertex: None, stored: None };
+        assert!(matches!(svc.lookup(&none), Form::Refused(refusal::NO_SOURCE)));
+    }
+
     /// A refused form stays refused by its name, and past the budget a new key is refused `second_form_budget`.
     #[test]
     fn a_refusal_is_kept_and_the_budget_ends_at_1000() {
         let builder: Arc<Builder> = Arc::new(|k, _s, base| if k.pixel == 5 { Err(refusal::TRANSLATE) } else { Ok(Arc::clone(base)) });
         let svc = FormService::with_builder(builder, true);
         let (src, base) = (source(), base());
-        let req = |n| FormRequest { key: key(n), src: &src, base: &base };
+        let req = |n| FormRequest { key: key(n), src: &src, base: &base, vertex: None, stored: None };
         assert!(matches!(svc.lookup(&req(5)), Form::Refused(refusal::TRANSLATE)));
         assert!(matches!(svc.lookup(&req(5)), Form::Refused(refusal::TRANSLATE)));
         for n in 100..100 + (BUDGET as u64 - 1) {

@@ -1001,6 +1001,8 @@ fn accept_raster(r: &mut Regs) {
             set(r, a, 1f32.to_bits());
         }
     }
+    // PA_SU_VTX_CNTL.PIX_CENTER (bit 0), the game's value 1: Vulkan's pixel centre (no half pixel in the viewport, `pastate::geometry`).
+    set(r, 0x28BE4, 1);
 }
 
 /// The registers of a plain UI-like draw: triangle list, 3840x2160 viewport, RG16F colour 0 at `base`.
@@ -3401,8 +3403,9 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
     expect(&|r| { r.set(Space::Uc, 0x242, 7); }, refusal::RECT_LIST);
     expect(&|r| { r.set(Space::Uc, 0x242, 0x11); }, refusal::RECT_LIST);
     expect(&|r| { r.set(Space::Uc, 0x242, 20); }, ds::refusal::PRIMITIVE_QUAD);
-    // The transform is off: the old core falls back to the render area; native names it.
-    expect(&|r| set(r, 0x28818, 0), ds::refusal::VIEWPORT_TRANSFORM);
+    // The transform enables clear are a transform of their own (covpa2v, `pastate::vte_words`); with a window-space vertex format bit and a clear
+    // enable no Vulkan viewport is that: native names it.
+    expect(&|r| set(r, 0x28818, 0x100), ds::refusal::VIEWPORT_TRANSFORM);
     // The dual mode with both types points: the point size is the register's (the rig's size words are zero: a point of no size is named).
     expect(&|r| set(r, 0x28814, 1 << 3), ds::refusal::POINT_SIZE_ZERO);
     // ... and the vertex stage's own size (USE_VTX_POINT_SIZE) is the program's, whatever the size words hold (`the_vertex_stages_own_point_size_...`).
@@ -3439,8 +3442,10 @@ fn what_the_registers_cannot_prove_refuses_by_name() {
         set(r, 0x282D0 + 8 * 3, 0f32.to_bits());
         set(r, 0x282D4 + 8 * 3, 0.5f32.to_bits());
     }, ds::refusal::VS_OUT_VIEWPORT_CLAMP);
-    // The same viewport with a range that is not a number: its own refusal, as for viewport 0.
+    // The same viewport with a scale of zero on a line draw (a triangle draw draws nothing through it, `pastate::geometry`): its own refusal, as for viewport 0.
     expect(&|r| {
+        r.set(Space::Uc, 0x242, 2);
+        set(r, 0x28A08, 8);
         set(r, 0x2881C, 1 << 21 | 1 << 19);
         for k in 0..6u32 {
             set(r, 0x2843C + 0x18 * 5 + 4 * k, if k == 0 { 0 } else { 0x3F80_0000 });
@@ -3503,9 +3508,15 @@ fn a_viewport_index_draw_sets_sixteen_viewports_and_scissors() {
     let s1 = state(&r, 1).unwrap();
     assert_eq!(vk::Viewport::from(s1.extra[0].0).width, 20.0);
     assert_eq!((s1.extra[0].1.extent.width, s1.extra[0].1.extent.height), (3840, 2160));
-    // A slot whose words are not a viewport (a zero x scale with other words set) is refused by the viewport's own name, not made a hole.
+    // A slot whose words are not a viewport (a zero x scale with other words set) draws nothing through it on a triangle draw (an empty scissor,
+    // `pastate::geometry`) and is refused by the viewport's own name on a line draw, not made a hole.
     let mut bad = r.clone();
     set(&mut bad, 0x2843C + 0x18 * 7 + 4, 0x3F80_0000);
+    let sb = state(&bad, 1).unwrap();
+    assert_eq!((sb.extra[6].1.extent.width, sb.extra[6].1.extent.height), (0, 0));
+    assert!(!sb.rasterizer_discard, "the other viewports still draw");
+    bad.set(Space::Uc, 0x242, 2);
+    set(&mut bad, 0x28A08, 8);
     assert_eq!(state(&bad, 1).err(), Some(ds::refusal::VIEWPORT_SCALE));
     // The depth clamp: the viewport's own range for every programmed viewport, or the draw's one user range for all.
     let mut clamp = r.clone();
@@ -3663,6 +3674,110 @@ fn the_line_rasterization_mode_is_a_state_of_the_line_draw() {
     assert_eq!(state(&r, 1).map(|s| s.line_mode), Err("raster_state:PA_SC_LINE_CNTL.LAST_PIXEL"));
 }
 
+/// covpa2v, through the draw's own state (`state_of_faces_inner`): the window offset, the transform enables, the pixel centre, the degenerate scales, the
+/// guard band and CLIP_DISABLE reach the Vulkan state, and the rig's own words change nothing.
+#[test]
+fn covpa2v_the_second_pass_reaches_the_draws_state() {
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = regs_with(0x10d0980000);
+    let plain = state(&base, 1).unwrap();
+    let rect = |s: &EmitState| (s.scissor.offset.x, s.scissor.offset.y, s.scissor.extent.width, s.scissor.extent.height);
+    let view = |s: &EmitState| vk::Viewport::from(s.viewport);
+    // The window scissor (0x28204), the generic scissor and the screen scissor of the rig: a rectangle 100, 50 to 1100, 650; the window offset 7, 9.
+    let mut offset = base.clone();
+    set(&mut offset, 0x28204, 100 | (50 << 16));
+    set(&mut offset, 0x28208, 1100 | (650 << 16));
+    assert_eq!(rect(&state(&offset, 1).unwrap()), (100, 50, 1000, 600), "no offset");
+    set(&mut offset, 0x28200, 7 | (9 << 16));
+    assert_eq!(rect(&state(&offset, 1).unwrap()), (107, 59, 1000, 600), "the window scissor takes the offset");
+    set(&mut offset, 0x28204, 100 | (50 << 16) | (1 << 31));
+    assert_eq!(rect(&state(&offset, 1).unwrap()), (100, 50, 1000, 600), "WINDOW_OFFSET_DISABLE: not moved");
+    // The vertices take it with VTX_WINDOW_OFFSET_ENABLE: the viewport moves; the scissor does not move by it.
+    let mut vertex = base.clone();
+    set(&mut vertex, 0x28200, 7 | (9 << 16));
+    set(&mut vertex, 0x28814, targets::ctx(&base, 0x28814) | 1 << 16);
+    let v = view(&state(&vertex, 1).unwrap());
+    assert_eq!((v.x, v.y, v.width, v.height), (7.0, 9.0, 3840.0, 2160.0));
+    // The transform enables: scale and offset of x disabled is the viewport -1, 2 wide; the others stay.
+    let mut vte = base.clone();
+    set(&mut vte, 0x28818, 0x43C);
+    let v = view(&state(&vte, 1).unwrap());
+    assert_eq!((v.x, v.width, v.y, v.height), (-1.0, 2.0, 0.0, 2160.0));
+    // PIX_CENTER clear: the half pixel; set: the rig's viewport.
+    let mut centre = base.clone();
+    set(&mut centre, 0x28BE4, 0);
+    let v = view(&state(&centre, 1).unwrap());
+    assert_eq!((v.x, v.y, v.width, v.height), (0.5, 0.5, 3840.0, 2160.0));
+    assert_eq!(state(&base, 1).unwrap(), plain, "the rig again: nothing changed");
+    // A non-finite scale draws nothing; a zero scale of a triangle list too; a line list with a zero scale is the named refusal as before.
+    for (word, value) in [(0x2843Cu32, f32::NAN), (0x28444, f32::INFINITY), (0x2843C, 0.0), (0x28444, 0.0)] {
+        let mut r = base.clone();
+        set(&mut r, word, value.to_bits());
+        let s = state(&r, 1).unwrap();
+        assert!(s.rasterizer_discard, "{word:#x} = {value}");
+        let v = view(&s);
+        assert_eq!((v.x, v.y, v.width, v.height), (0.0, 0.0, 3840.0, 2160.0), "the render area");
+    }
+    let mut zero_lines = base.clone();
+    set(&mut zero_lines, 0x2843C, 0f32.to_bits());
+    zero_lines.set(Space::Uc, 0x242, 2);
+    // covpa2v2: the zero scale of a line list is the vertex form's position transform on the render area (no longer `viewport_scale_unusable`); the rig's own line width
+    // (zero) is the draw's other, unrelated refusal.
+    match state(&zero_lines, 1) {
+        Ok(s) => assert!(s.pa.form.xform),
+        Err(name) => assert_ne!(name, ds::refusal::VIEWPORT_SCALE),
+    }
+    // The guard band below one: the scissor of the band around the viewport's centre (1920, 1080), half width 0.5 * 1920 = 960.
+    let mut band = base.clone();
+    set(&mut band, 0x28BF0, 0.5f32.to_bits());
+    set(&mut band, 0x28BF4, 0.5f32.to_bits());
+    assert_eq!(rect(&state(&band, 1).unwrap()), (960, 0, 1920, 2160));
+    set(&mut band, 0x28BF4, 0.25f32.to_bits());
+    assert_eq!(state(&band, 1).err(), Some(crate::gpu::native_frame::pastate::note::GUARD_BAND_DISCARD));
+    // CLIP_DISABLE: no depth clip, the depth clamped; the word as the rig had it clips in z.
+    assert!(plain.depth_clip && !plain.depth_clamp);
+    let mut off = base.clone();
+    set(&mut off, 0x28810, (1 << 19) | (1 << 16));
+    let s = state(&off, 1).unwrap();
+    assert!(s.depth_clamp && !s.depth_clip);
+}
+
+/// covpa2v3, through the draw's own state: a zero viewport scale under the conservative overestimate mode is the vertex form's transform with the degenerate
+/// primitives named for the device (`PaEmit::degenerate`); the underestimate keeps `viewport_scale_unusable`; with the mode off the triangle draw draws nothing as
+/// before (must change nothing).
+#[test]
+fn covpa2v3_zero_scale_under_overestimate_reaches_the_draws_state() {
+    use crate::gpu::native_frame::pastate::{self, Degenerate};
+    let _modes = crate::gpu::offer_modes::test_scope::without_device();
+    let base = regs_with(0x10d0980000);
+    let with = |word: u32, prim: u32, scale: f32| {
+        let mut r = base.clone();
+        set(&mut r, 0x2843C, scale.to_bits());
+        r.set(Space::Uc, 0x242, prim);
+        set(&mut r, 0x28C4C, word);
+        if word != 0 {
+            set(&mut r, 0x28804, 4 << 24);
+            set(&mut r, 0x28BE0, 1 << 4);
+        }
+        state(&r, 1)
+    };
+    // The overrasterization amount of DB_EQAA is the conservative mode's companion word: with the mode it is served, without it the draw is refused as before.
+    let mut amount = base.clone();
+    set(&mut amount, 0x28804, 4 << 24);
+    assert_eq!(state(&amount, 1).err(), Some("target_eqaa_unmodeled"));
+    // Triangles with the overestimate: the transform, the triangles named degenerate, the draw still rasterizes.
+    let s = with(pastate::OVER_WORD, 4, 0.0).expect("the zero scale is served");
+    assert!(s.pa.form.xform && s.pa.degenerate == Degenerate::Triangles && !s.rasterizer_discard);
+    assert!(matches!(s.pa.conservative, crate::gpu::native_frame::pastate::Conservative::Over));
+    // The same state with a scale: nothing degenerate, no transform.
+    let s = with(pastate::OVER_WORD, 4, 960.0).unwrap();
+    assert!(!s.pa.form.xform && s.pa.degenerate == Degenerate::None);
+    // Underestimate: the refusal stays. Off: a triangle draw draws nothing, as before.
+    assert_eq!(with(pastate::UNDER_WORD, 4, 0.0).err(), Some(ds::refusal::VIEWPORT_SCALE));
+    let s = with(0, 4, 0.0).unwrap();
+    assert!(s.rasterizer_discard && !s.pa.form.xform && s.pa.degenerate == Degenerate::None);
+}
+
 #[test]
 fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
     let _modes = crate::gpu::offer_modes::test_scope::without_device();
@@ -3678,9 +3793,11 @@ fn a_depth_clamp_range_that_is_not_the_viewports_is_the_draws_own() {
     set(&mut clamp, 0x282D0, 0.25f32.to_bits());
     let s = state(&clamp, 1).unwrap();
     assert_eq!(s.clamp_range.map(|r| r.map(f32::from_bits)), Some([0.25, 1.0]));
-    // An unordered range is not one; the clamp off in DB_RENDER_OVERRIDE is still refused.
+    // An unordered range is taken ordered (covpa2v, `pastate::clamp_words`); the clamp off in DB_RENDER_OVERRIDE is still refused.
     set(&mut clamp, 0x282D0, 2f32.to_bits());
-    assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::CLAMP_RANGE));
+    let range = state(&clamp, 1).unwrap().clamp_range.expect("the draw's own range").map(f32::from_bits);
+    assert!(range[0] <= range[1], "{range:?}");
+    assert_eq!(state(&clamp, 1).unwrap().clamp_range, state(&clamp, 1).unwrap().clamp_range);
     set(&mut clamp, 0x282D0, 0f32.to_bits());
     set(&mut clamp, 0x2800C, 1 << 16);
     assert_eq!(state(&clamp, 1).err(), Some(ds::refusal::CLAMP_OFF));
@@ -5267,7 +5384,7 @@ fn viewport_reads_the_transform_register_not_the_restart_index() {
     assert!(state(&regs, 1).is_ok());
     set(&mut regs, 0x28818, 0x43F);
     assert!(state(&regs, 1).is_ok());
-    set(&mut regs, 0x28818, 0);
+    set(&mut regs, 0x28818, 0x100);
     set(&mut regs, 0x2840C, 0x3F);
     assert_eq!(state(&regs, 1).err(), Some(ds::refusal::VIEWPORT_TRANSFORM));
 }
@@ -8374,7 +8491,7 @@ pub(in crate::gpu::native_frame) fn seal_raster_assembly_fixture() -> rdna::seal
         let mut candidate = regs.clone();
         set(&mut candidate, field, bits);
         let mut evaluation = visit.exact_guard_evaluation("draw.state.raster_registers", 0, None).unwrap();
-        assert_eq!(ds::admit_raster_registers_ms(&mut evaluation, &candidate, false, false, false).is_ok(), accepted, "{field:#x}");
+        assert_eq!(ds::admit_raster_registers_ms(&mut evaluation, &candidate, false, false, false, ds::Handled::NONE).is_ok(), accepted, "{field:#x}");
     }
     scope.take_sealed()
 }

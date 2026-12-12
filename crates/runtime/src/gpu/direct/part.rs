@@ -785,7 +785,7 @@ pub(super) fn live_witnesses(clip: (u32, u32), clamp: u32, shader: (u32, u32), v
 // the native side from sealed records. No lock, no allocation.
 
 pub(in crate::gpu) use super::emit::{BiasUnit, RasterEmission, State as EmitState, Viewport as EmitViewport};
-pub(in crate::gpu) use super::emit::{Conservative, DiscardRects, LineStipple, PaEmit};
+pub(in crate::gpu) use super::emit::{Conservative, Degenerate, DiscardRects, LineStipple, PaEmit};
 pub(in crate::gpu) use super::emit::{BIAS_UNIT_RANGE, BIAS_UNORM_ON_FLOAT, POINT_SIZE_ONE, POINT_SIZE_VERTEX};
 
 /// DB_DEPTH_CONTROL ZFUNC / STENCILFUNC.

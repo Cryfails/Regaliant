@@ -26,7 +26,7 @@ use crate::gpu::native_pass::direct::store::fromsave::{self, PushFits, Stage, St
 use crate::gpu::native_pass::direct::store::layout;
 use crate::gpu::shaders::Translated;
 use rdna::analysis::{Plan, ResKind};
-use rdna::translate::{self, ImageDim, MrtSpec, NumClass, Output, PsInput, ResSpec, Spec, Stage as StageKind};
+use rdna::translate::{self, ImageDim, MrtSpec, NumClass, Output, PaForm, PsInput, ResSpec, Spec, Stage as StageKind};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -1396,8 +1396,9 @@ impl NativeStage {
         io.fetch = super::draw::FetchProof::of(Arc::clone(&self.code));
         io.mrtz_alpha = self.code.mrtz_alpha;
         io.export_no_write = self.code.export_no_write;
-        if self.tr.spec.stage == StageKind::Fragment {
-            io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr) });
+        // What a second form of the stage is made from (`forms`): the pixel stage's colour and interpolation forms, the vertex stage's rasterizer-state forms.
+        if matches!(self.tr.spec.stage, StageKind::Fragment | StageKind::Vertex) {
+            io.form = Some(super::forms::FormSource { code: Arc::clone(&self.code), tr: Arc::clone(&self.tr), stored: None });
         }
         io
     }
@@ -1988,6 +1989,7 @@ pub(crate) fn common_spec_of(device: &DeviceFacts, stage: StageKind) -> Spec {
         ps_words: rdna::translate::PsWords::default(),
         vs_out: None,
         ps_out: rdna::translate::psout::PsOut::default(),
+        pa_form: Default::default(),
     }
 }
 
@@ -2102,6 +2104,8 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
     let mut unfit = stored.mrt;
     one_form_mrt_unfit(&mut unfit, code);
     let mut spec = stored.clone();
+    // The linear interpolation of PERSP_CORR_DIS (`PaForm::persp_off`): the pixel stage's one rasterizer-state form.
+    spec.pa_form = PaForm { persp_off: key.pa.persp_off, ..PaForm::default() };
     for n in 0..8 {
         let Some(class) = key.class_of(n) else { continue };
         if exported >> n & 1 == 0 || !translate::mrt_untyped(unfit[n].export_format) || !translate::mrt_slot_classes(&unfit[n]).contains(&class) {
@@ -2129,6 +2133,21 @@ pub(crate) fn second_form_spec(stored: &Spec, code: &[rdna::Inst], key: &super::
         spec.early_tests = false;
         spec.early_ok = false;
     }
+    Ok(spec)
+}
+
+/// The spec of a second form of a vertex stage (`forms`): the stage's stored spec with the key's rasterizer-state form (`PaForm`, the vertex fields): the user clip planes,
+/// the programmable near plane, the position transform and the x and y planes. The stage must be the one form of the draw's program (`Spec::clip_planes`: the control
+/// dword and the vertex form block follow it); the clip and cull distances the form adds must be what the device offers over the stage's own, else the first thing it lacks by
+/// name (`pastate::offered`). Translation time only; nothing per draw.
+pub(crate) fn second_vertex_spec(stored: &Spec, key: &super::forms::FormKey, offer: &rdna::translate::posexport::Offer) -> Result<Spec, &'static str> {
+    if stored.stage != StageKind::Vertex || !stored.clip_planes {
+        return Err(super::forms::refusal::NO_SOURCE);
+    }
+    let mut spec = stored.clone();
+    spec.pa_form = PaForm { persp_off: false, ..key.pa };
+    let own = rdna::translate::posexport::Layout::of(stored.vs_out.unwrap_or(0));
+    super::pastate::offered(offer, own, spec.pa_form)?;
     Ok(spec)
 }
 
@@ -4188,6 +4207,38 @@ const _: NumClass = NumClass::Float;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// covpa2v2: a vertex stage's second spec is the stored spec with the key's form and nothing else, refused by the name of what a made-up device lacks; the pixel
+    /// stage's linear form changes only `pa_form.persp_off`; a stage with no clip control dword has no vertex form.
+    #[test]
+    fn covpa2v2_second_vertex_spec_by_made_up_offer() {
+        use rdna::translate::posexport::Offer;
+        let mut stored = file_vertex_spec(&DeviceFacts::default(), 4, 0, false, None);
+        let key = |pa: PaForm| super::super::forms::FormKey { pa, ..Default::default() };
+        let ucp = PaForm { ucp: 0x3F, ..PaForm::default() };
+        // No clip control dword: no form.
+        assert_eq!(second_vertex_spec(&stored, &key(ucp), &Offer::default()).err(), Some(super::super::forms::refusal::NO_SOURCE));
+        stored.clip_planes = true;
+        let made = |max_clip: u32, max_combined: u32, clip: bool| Offer { clip_distance: clip, cull_distance: true, max_clip, max_cull: 8, max_combined, ..Offer::default() };
+        let spec = second_vertex_spec(&stored, &key(ucp), &made(8, 8, true)).unwrap();
+        assert_eq!(spec.pa_form, ucp);
+        assert_eq!(Spec { pa_form: PaForm::default(), ..spec }, stored, "nothing else changes");
+        // The made-up device's limits, each named.
+        assert_eq!(second_vertex_spec(&stored, &key(ucp), &made(7, 8, true)).err(), Some(super::super::pastate::form_refusal::DEVICE_MAX_CLIP));
+        assert_eq!(second_vertex_spec(&stored, &key(ucp), &made(16, 7, true)).err(), Some(super::super::pastate::form_refusal::DEVICE_MAX_COMBINED));
+        assert_eq!(second_vertex_spec(&stored, &key(ucp), &made(8, 8, false)).err(), Some(super::super::pastate::form_refusal::DEVICE_CLIP));
+        let cull = PaForm { ucp: 0xBF, ..PaForm::default() };
+        assert!(second_vertex_spec(&stored, &key(cull), &Offer { cull_distance: false, ..made(8, 8, true) }).is_err());
+        // The transform and the near plane need no more than the planes they add.
+        let near = PaForm { prog_near: true, ..PaForm::default() };
+        assert_eq!(second_vertex_spec(&stored, &key(near), &made(8, 8, true)).unwrap().pa_form, near);
+        // The pixel stage's form.
+        let mut pixel = file_pixel_spec(&DeviceFacts::default(), 4, 0, false, 0, false, 0, [0; 8], Vec::new());
+        pixel.pa_form = PaForm::default();
+        let linear = key(PaForm { persp_off: true, ..PaForm::default() });
+        let spec = second_form_spec(&pixel, &[], &linear).unwrap();
+        assert_eq!(spec.pa_form, PaForm { persp_off: true, ..PaForm::default() });
+    }
 
     #[test]
     fn wifrange_stage_decode_marks_only_decisions_it_uses() {

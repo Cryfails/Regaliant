@@ -177,7 +177,8 @@ pub fn stage_inputs<H: EmissionHook>(tr: &mut T<'_, H>) -> R<()> {
                         // single-sampled rendering, all at the center.
                         0..=2 | 4..=6 if bary.is_some() => {
                             let (pv, lv) = bary.unwrap();
-                            let src = if bit < 3 { pv } else { lv };
+                            // PA_SU_SC_MODE_CNTL.PERSP_CORR_DIS (`PaForm::persp_off`): the perspective inputs are the linear weights.
+                            let src = if bit < 3 && !tr.spec.pa_form.persp_off { pv } else { lv };
                             let c = e(tr.b.composite_extract(tr.t.f32, None, src, [k + 1]))?;
                             tr.to_u(c)?
                         }
@@ -1310,6 +1311,9 @@ fn attr_input<H: EmissionHook>(tr: &mut T<'_, H>, attr: u32) -> R<Option<Word>> 
     let v = tr.input(tr.t.v4f, None, Some(loc));
     if flat {
         tr.b.decorate(v, Decoration::Flat, []);
+    } else if tr.spec.pa_form.persp_off {
+        // PERSP_CORR_DIS (`PaForm::persp_off`): every interpolant is linear in screen space (Vulkan, interpolation decorations: NoPerspective).
+        tr.b.decorate(v, Decoration::NoPerspective, []);
     }
     tr.in_attrs.insert(loc, v);
     Ok(Some(v))
@@ -1466,7 +1470,8 @@ fn interp_per_vertex<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, attr: u32, 
     } else if flat {
         vert(tr, 0)?
     } else {
-        let (pv, _) = decisions::barycentric(&mut tr.emission, Some(ins.pc), tr.bary).ok_or("per-vertex attribute without barycentrics")?;
+        let (pv, lv) = decisions::barycentric(&mut tr.emission, Some(ins.pc), tr.bary).ok_or("per-vertex attribute without barycentrics")?;
+        let pv = if tr.spec.pa_form.persp_off { lv } else { pv };
         let mut acc = tr.f(0.0);
         for k in 0..3 {
             let w = e(tr.b.composite_extract(f, None, pv, [k]))?;
@@ -6707,6 +6712,150 @@ fn clip_distances<H: EmissionHook>(tr: &mut T<'_, H>, z: Word, w: Word) -> R<()>
     Ok(())
 }
 
+/// A word of the vertex form block (`Spec::pa_form`, `vertex_form_info_offset`), as the u32 the draw wrote.
+fn vf_word<H: EmissionHook>(tr: &mut T<'_, H>, k: u32) -> R<Word> {
+    tr.sgpr_data(super::vertex_form_info_offset(&tr.plan, tr.spec.bindless) + k)
+}
+
+/// A word of the vertex form block as f32.
+fn vf_f32<H: EmissionHook>(tr: &mut T<'_, H>, k: u32) -> R<Word> {
+    let w = vf_word(tr, k)?;
+    tr.to_f(w)
+}
+
+/// Bit `n` of a u32 word, as a bool.
+fn bit_set<H: EmissionHook>(tr: &mut T<'_, H>, word: Word, n: u32) -> R<Word> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let m = tr.u(1 << n);
+    let a = e(tr.b.bitwise_and(u, None, word, m))?;
+    let z = tr.u(0);
+    e(tr.b.i_not_equal(bt, None, a, z))
+}
+
+/// The console's position as the Vulkan clip position of the render-area viewport (`PaForm::xform`): the transform the console runs after its
+/// vertex stage (PA_CL_VTE_CNTL, RDNA2 register database `gfx103.json`; the viewport words of the draw's block) and the inverse of the Vulkan
+/// viewport transform (Vulkan, Controlling the Viewport: x_f = (w / 2) x_d + (x + w / 2)), so the Vulkan viewport maps the result to the window
+/// coordinate the console's transform gives. Per axis a: `n_a` the position divided by the clip w (`wc`) unless its format bit says it was
+/// already divided (VTX_XY_FMT 1 for x and y, VTX_Z_FMT 1 for z; radeonsi pairs both with all six enables clear and CLIP_DISABLE for
+/// window-space positions, `si_state_shaders.cpp`), then the console's window coordinate `S_a n_a + O_a` (the block holds the scale 1 and offset 0 of
+/// an enable that is clear), then `((window - O_vk) / S_vk) wc`. `wc` is the position's w (VTX_W0_FMT 1, the form radeonsi sets on every ordinary
+/// draw) or its reciprocal (0: W0 holds 1/w, the only other reading). Exact for every combination up to f32 rounding; per vertex, about
+/// twenty-five ALU operations, only in a form draw.
+fn window_form<H: EmissionHook>(tr: &mut T<'_, H>, raw: &[Word]) -> R<Vec<Word>> {
+    use super::{VF_TARGET, VF_VIEWPORT, VF_VTE};
+    let f = tr.t.f32;
+    let vte = vf_word(tr, VF_VTE)?;
+    let xy_fmt = bit_set(tr, vte, 8)?;
+    let z_fmt = bit_set(tr, vte, 9)?;
+    let w0_fmt = bit_set(tr, vte, 10)?;
+    let one = tr.f(1.0);
+    let inv = e(tr.b.f_div(f, None, one, raw[3]))?;
+    let wc = e(tr.b.select(f, None, w0_fmt, raw[3], inv))?;
+    let mut out = Vec::with_capacity(4);
+    for (k, fmt) in [(0u32, xy_fmt), (1, xy_fmt), (2, z_fmt)] {
+        let div = e(tr.b.f_div(f, None, raw[k as usize], wc))?;
+        let n = e(tr.b.select(f, None, fmt, raw[k as usize], div))?;
+        let s = vf_f32(tr, VF_VIEWPORT + 2 * k)?;
+        let o = vf_f32(tr, VF_VIEWPORT + 2 * k + 1)?;
+        let win = tr.glsl3(f, GLOp::Fma, s, n, o)?;
+        let inv_vk = vf_f32(tr, VF_TARGET + 2 * k)?;
+        let off_vk = vf_f32(tr, VF_TARGET + 2 * k + 1)?;
+        let d = e(tr.b.f_sub(f, None, win, off_vk))?;
+        let ndc = e(tr.b.f_mul(f, None, d, inv_vk))?;
+        out.push(e(tr.b.f_mul(f, None, ndc, wc))?);
+    }
+    out.push(wc);
+    Ok(out)
+}
+
+/// The clip and cull distances of a vertex stage with a vertex form (`Spec::pa_form`), from the console's position `raw` (x, y, z, w) as the program
+/// exported it: the two Z planes (the near plane is `a z + b w` of the block where the form has a programmable near plane or the position
+/// transform, else z as `clip_distances` has it), the user clip planes (PA_CL_UCP_n: a vertex is clipped where dot(plane, position) is negative;
+/// Vulkan, clipping.adoc: clipped to the half-space where a clip distance is not negative, or, as `CullDistance`, discarded where it is negative at
+/// every vertex of a primitive), and with `xy_clip` the planes x = +-w, y = +-w. A plane that is off writes 1.0, positive everywhere. Per vertex: four
+/// multiply-adds and a select per declared plane.
+fn form_distances<H: EmissionHook>(tr: &mut T<'_, H>, raw: &[Word]) -> R<()> {
+    use super::{VF_CONTROL, VF_NEAR_A, VF_NEAR_B, VF_PLANES};
+    let (u, f, bt) = (tr.t.u32, tr.t.f32, tr.t.bool_);
+    let form = tr.spec.pa_form;
+    let (z, w) = (raw[2], raw[3]);
+    let info = tr.sgpr_data(super::clip_info_offset(&tr.plan, tr.spec.bindless))?;
+    let zero = tr.u(0);
+    let one_f = tr.f(1.0);
+    let far_d = e(tr.b.f_sub(f, None, w, z))?;
+    let near_d = if form.prog_near || form.xform {
+        let (a, b) = (vf_f32(tr, VF_NEAR_A)?, vf_f32(tr, VF_NEAR_B)?);
+        let bw = e(tr.b.f_mul(f, None, b, w))?;
+        tr.glsl3(f, GLOp::Fma, a, z, bw)?
+    } else {
+        z
+    };
+    let p = tr.b.type_pointer(None, StorageClass::Output, f);
+    let (clip, clip_len) = super::posexport::clip_var(tr);
+    let own = tr.spec.vs_out.map_or((0, 0), |w| super::posexport::Layout::of(w).counts());
+    let z_planes = u32::from(tr.spec.clip_planes) * 2;
+    let mut clip_at = z_planes + own.0;
+    let mut cull_at = own.1;
+    let mut store = |tr: &mut T<'_, H>, var: Word, at: u32, v: Word| -> R<()> {
+        let at = tr.u(at);
+        let elem = e(tr.b.access_chain(p, None, var, [at]))?;
+        ok(tr.b.store(elem, v, None, []))
+    };
+    if tr.spec.clip_planes {
+        for (k, (bit, plane)) in [(1u32, near_d), (2, far_d)].into_iter().enumerate() {
+            let m = tr.u(bit);
+            let on = e(tr.b.bitwise_and(u, None, info, m))?;
+            let clips = e(tr.b.i_not_equal(bt, None, on, zero))?;
+            let d = e(tr.b.select(f, None, clips, plane, one_f))?;
+            store(tr, clip, k as u32, d)?;
+        }
+    }
+    debug_assert!(clip_len >= clip_at);
+    let control = vf_word(tr, VF_CONTROL)?;
+    let mut rank = 0;
+    for k in 0..6u32 {
+        if form.ucp >> k & 1 == 0 {
+            continue;
+        }
+        let mut comp = Vec::with_capacity(4);
+        for c in 0..4 {
+            comp.push(vf_f32(tr, VF_PLANES + 4 * k + c)?);
+        }
+        let mut acc = e(tr.b.f_mul(f, None, comp[3], raw[3]))?;
+        for c in (0..3).rev() {
+            acc = tr.glsl3(f, GLOp::Fma, comp[c], raw[c], acc)?;
+        }
+        let on = bit_set(tr, control, k)?;
+        let d = e(tr.b.select(f, None, on, acc, one_f))?;
+        if form.ucp_culls() {
+            let (cull, _) = super::posexport::cull_var(tr);
+            store(tr, cull, cull_at + rank, d)?;
+        } else {
+            store(tr, clip, clip_at + rank, d)?;
+        }
+        rank += 1;
+    }
+    if form.ucp_culls() {
+        cull_at += rank;
+        let _ = cull_at;
+    } else {
+        clip_at += rank;
+    }
+    if form.xy_clip {
+        let on = bit_set(tr, control, 6)?;
+        let mut sides = Vec::with_capacity(4);
+        for c in [0usize, 1] {
+            sides.push(e(tr.b.f_sub(f, None, w, raw[c]))?);
+            sides.push(e(tr.b.f_add(f, None, w, raw[c]))?);
+        }
+        for (k, d) in sides.into_iter().enumerate() {
+            let d = e(tr.b.select(f, None, on, d, one_f))?;
+            store(tr, clip, clip_at + k as u32, d)?;
+        }
+    }
+    Ok(())
+}
+
 /// The point size of the draw (`Spec::clip_planes`): `PointSize` is the size the draw's control dword (`clip_info_offset`, bits 16..31) holds in
 /// 12.4 fixed point of the half size (PA_SU_POINT_SIZE after PA_SU_POINT_MINMAX; radeonsi `si_state.c`: "HEIGHT = WIDTH = size * 8" for a size of
 /// `size` pixels), i.e. bits / 8 pixels. A word of 0 is Vulkan's default (Built-in Variables, PointSize: "If PointSize is not written, a default
@@ -7140,10 +7289,30 @@ pub fn export<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst) -> R<()> {
                 let o = tr.f([0.0, 0.0, -1.0, 1.0][k]);
                 *c = e(tr.b.select(tr.t.f32, None, bad, o, *c))?;
             }
-            let p = e(tr.b.composite_construct(tr.t.v4f, None, cs.clone()))?;
+            // The vertex form's position transform (`PaForm::xform`): the clip distances stay the console's, from `cs` as exported; the
+            // position stored is the Vulkan viewport's clip position of the same point, a result that is not a number is the one point
+            // outside the clip volume the rule above names.
+            let mut pos = cs.clone();
+            if tr.spec.pa_form.xform {
+                let moved = window_form(tr, &cs)?;
+                let mut bad2 = tr.bool_c(false);
+                for &c in &moved {
+                    let ni = super::alu::nonfinite_bits(tr, c)?;
+                    bad2 = e(tr.b.logical_or(bt, None, bad2, ni))?;
+                }
+                for (k, c) in moved.into_iter().enumerate() {
+                    let o = tr.f([0.0, 0.0, -1.0, 1.0][k]);
+                    pos[k] = e(tr.b.select(tr.t.f32, None, bad2, o, c))?;
+                }
+            }
+            let p = e(tr.b.composite_construct(tr.t.v4f, None, pos))?;
             ok(tr.b.store(var, p, None, []))?;
             if tr.spec.clip_planes {
-                clip_distances(tr, cs[2], cs[3])?;
+                if tr.spec.pa_form.vertex_part() {
+                    form_distances(tr, &cs)?;
+                } else {
+                    clip_distances(tr, cs[2], cs[3])?;
+                }
                 point_size(tr)?;
             }
         }

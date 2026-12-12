@@ -1452,3 +1452,7 @@ reg_field_no_effect:VGT_ENHANCE 2
         assert_eq!(blocks.save_hole(GuestRange { base: at, len: 4 }), Some("cpu_rewrote_between_reads"));
     }
 }
+
+#[cfg(test)]
+#[path = "census_pa_counts.rs"]
+mod pa_counts;

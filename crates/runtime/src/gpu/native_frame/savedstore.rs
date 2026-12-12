@@ -740,7 +740,17 @@ impl ShaderStore for SavedStore {
     }
 
     fn second_form(&self, req: &super::forms::FormRequest<'_>) -> super::forms::Form {
-        self.forms.lookup(req)
+        // The store's exact specializations of the stages a vertex or linear form is made over (asked once per key, `forms::FormSource::stored`): the stored program's own
+        // layout, which the decode's spec (the plain form) is not.
+        let keys = self.shared.then(|| [req.key.shared, req.key.rt]);
+        let stored = |stage: rdna::translate::Stage, hash: u64| {
+            let shader = match stage {
+                rdna::translate::Stage::Vertex => req.base.vertex,
+                _ => req.base.pixel?,
+            };
+            self.store.replay_graphics_table_spec(shader, stage, hash, keys).cloned()
+        };
+        self.forms.lookup(&super::forms::FormRequest { key: req.key, src: req.src, base: req.base, vertex: req.vertex, stored: Some(&stored) })
     }
 
     fn compute_refusal(&self, packet: u64) -> Option<&'static str> {

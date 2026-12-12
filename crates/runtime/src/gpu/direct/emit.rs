@@ -139,6 +139,17 @@ pub enum Conservative {
     Under,
 }
 
+/// The primitives of a draw that a zero viewport scale makes degenerate (zero area or zero length) under the conservative overestimate mode
+/// (`pastate::degenerate`): Vulkan keeps them only where the device says so (`degenerateTrianglesRasterized`, `degenerateLinesRasterized`, and
+/// `conservativePointAndLineRasterization` for the lines to be conservative at all).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Degenerate {
+    #[default]
+    None,
+    Triangles,
+    Lines,
+}
+
 /// The state the part covpa adds (`native_frame::pastate`): the clip rectangles, the line stipple and the conservative rasterization mode, each `None` or
 /// `Off` for every draw of the saved frames. A device without the extension refuses a draw that asks for one (`State::validate`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -146,6 +157,10 @@ pub struct PaEmit {
     pub discard: Option<DiscardRects>,
     pub stipple: Option<LineStipple>,
     pub conservative: Conservative,
+    /// The second forms of the program the draw is served by (`covpa2v2`, `forms`): not a Vulkan state, the shader forms the draw's rasterizer state is made of.
+    pub form: rdna::translate::PaForm,
+    /// The degenerate primitives of a zero viewport scale under the overestimate mode (`covpa2v3`): the device keeps them or the draw is a named stop.
+    pub degenerate: Degenerate,
 }
 
 /// Full graphics state for the enabled device features. Empty vertex input
@@ -479,6 +494,15 @@ impl State {
             Conservative::Over if !caps.conservative_over => refuse("conservative_device:overestimate")?,
             Conservative::Under if !caps.conservative_under => refuse("conservative_device:underestimate")?,
             _ => {}
+        }
+        // A zero scale makes every primitive of a fill triangle draw (or every edge of the line mode) collapse; the overestimate mode of Vulkan covers
+        // what such a primitive touches only where the device keeps degenerate primitives (VkPhysicalDeviceConservativeRasterizationPropertiesEXT).
+        if self.pa.conservative == Conservative::Over {
+            match self.pa.degenerate {
+                Degenerate::Triangles if !caps.conservative_degenerate_triangles => refuse("conservative_device:degenerate_triangles")?,
+                Degenerate::Lines if !(caps.conservative_degenerate_lines && caps.conservative_point_and_line) => refuse("conservative_device:degenerate_lines")?,
+                _ => {}
+            }
         }
         if shader.vertex == vk::ShaderEXT::null() || (!caps.geometry_shader && shader.geometry != vk::ShaderEXT::null()) {
             refuse("shader_stage_unavailable")?;
@@ -1318,6 +1342,29 @@ mod pa_tests {
         assert_eq!(mode(Conservative::Off, caps(false, false, 0, false, false)), Ok(()));
     }
 
+    /// Rows COVPA-0007 and 0009 under the overestimate mode (covpa2v3): the degenerate primitives of a zero viewport scale need what the device reports
+    /// (`degenerateTrianglesRasterized`, `degenerateLinesRasterized` with `conservativePointAndLineRasterization`), by made-up reports; a draw with none of them, or
+    /// with the mode off, asks nothing.
+    #[test]
+    fn covpa2v3_degenerate_primitives_need_the_device_under_overestimate() {
+        let go = |m: Conservative, d: Degenerate, c: Capabilities| State { pa: PaEmit { conservative: m, degenerate: d, ..PaEmit::default() }, ..plain() }.validate(c, shaders());
+        let base = caps(false, false, 0, true, true);
+        let tri = Capabilities { conservative_degenerate_triangles: true, ..base };
+        let lines = Capabilities { conservative_degenerate_lines: true, conservative_point_and_line: true, ..base };
+        assert_eq!(go(Conservative::Over, Degenerate::Triangles, base), Err("conservative_device:degenerate_triangles"));
+        assert_eq!(go(Conservative::Over, Degenerate::Triangles, tri), Ok(()));
+        assert_eq!(go(Conservative::Over, Degenerate::Triangles, lines), Err("conservative_device:degenerate_triangles"));
+        assert_eq!(go(Conservative::Over, Degenerate::Lines, base), Err("conservative_device:degenerate_lines"));
+        assert_eq!(go(Conservative::Over, Degenerate::Lines, tri), Err("conservative_device:degenerate_lines"));
+        assert_eq!(go(Conservative::Over, Degenerate::Lines, lines), Ok(()));
+        let lines_only_degenerate = Capabilities { conservative_degenerate_lines: true, ..base };
+        assert_eq!(go(Conservative::Over, Degenerate::Lines, lines_only_degenerate), Err("conservative_device:degenerate_lines"), "lines are conservative only with the point and line property");
+        // Must change nothing: no degenerate primitive, or no overestimate.
+        assert_eq!(go(Conservative::Over, Degenerate::None, base), Ok(()));
+        assert_eq!(go(Conservative::Off, Degenerate::Triangles, caps(false, false, 0, false, false)), Ok(()));
+        assert_eq!(go(Conservative::Under, Degenerate::Lines, base), Ok(()));
+    }
+
     /// The commands: the enables at the first draw and when they change; the pattern, the rectangles and the mode only when on and changed; none on a
     /// device without the extension; a state that uses none records exactly what it did before (plus the enables of an extension the device has).
     #[test]
@@ -1325,7 +1372,7 @@ mod pa_tests {
         use ShaderState as S;
         let full = caps(true, true, 4, true, true);
         let off = plain();
-        let on = State { pa: PaEmit { stipple: Some(stipple()), discard: Some(discard(2, true)), conservative: Conservative::Over }, ..plain() };
+        let on = State { pa: PaEmit { stipple: Some(stipple()), discard: Some(discard(2, true)), conservative: Conservative::Over, form: Default::default(), degenerate: Default::default() }, ..plain() };
         let has = |v: &[ShaderState], f: fn(&ShaderState) -> bool| v.iter().any(f);
         let first = found(&off, None, full);
         assert!(has(&first, |c| matches!(c, S::LineStippleEnable(0))));

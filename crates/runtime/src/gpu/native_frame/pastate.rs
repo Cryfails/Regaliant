@@ -11,6 +11,7 @@ use super::regs::Regs;
 use super::targets::ctx;
 pub(in crate::gpu) use crate::gpu::native_pass::direct::part::Conservative;
 pub(in crate::gpu) use rdna::translate::psout::{AaMasks, LineBias};
+pub(in crate::gpu) use crate::gpu::native_pass::direct::part::Degenerate;
 use crate::gpu::native_pass::direct::part::{DiscardRects, LineStipple, PaEmit};
 use ash::vk;
 
@@ -451,5 +452,590 @@ pub fn decide(regs: &Regs, topology: vk::PrimitiveTopology, polygon: vk::Polygon
     let conservative = conservative(regs)?;
     let bias = para_bias(regs, topology, depth)?;
     scheduling(regs)?;
-    Ok(PaDecision { emit: PaEmit { discard: clip.discard, stipple, conservative }, scissor: clip.scissor, bias })
+    Ok(PaDecision { emit: PaEmit { discard: clip.discard, stipple, conservative, form: PaForm::default(), degenerate: Degenerate::None }, scissor: clip.scissor, bias })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The second pass (`covpa2v`): window offset, the transform enables, the pixel centre, degenerate scales, the depth clamp range, the guard
+// band and the clip bits that need a note. Every function is pure and a handful of bit and f32 operations; the sealed predicates of
+// `drawstate` (`admit_viewport`, `admit_clip_volume`, `admit_assembly`, `admit_raster_registers_ms`) keep every branch and are handed the
+// state left after these rules took their part, so the draw path and the survey (`draw/survey.rs`) both ask these functions.
+// ---------------------------------------------------------------------------------------------
+
+/// Census names of this pass (a drawn draw whose state has a result the Vulkan state does not carry exactly, or a state that does nothing).
+pub mod note {
+    /// A viewport transform word of x or y that is not a finite number: no window coordinate of x or y is a number, so no sample is covered. Best
+    /// evidence (no source gives the rasterizer's result for a non-finite window position): the draw rasterizes nothing (`rasterizerDiscardEnable`).
+    pub const VIEWPORT_NOT_FINITE: &str = "viewport_xy_not_finite_draws_nothing";
+    /// An x or y viewport scale of zero with triangles in the fill polygon mode and no conservative overestimate: every vertex of a primitive has the same
+    /// window x (or y), so every triangle has zero area and covers no sample: the draw rasterizes nothing.
+    pub const VIEWPORT_SCALE_ZERO: &str = "viewport_scale_zero_draws_nothing";
+    /// PA_CL_CLIP_CNTL.DIS_CLIP_ERR_DETECT (bit 20) set: an error detection of the clipper, no effect on the picture (the brief's inert class).
+    pub const CLIP_ERROR_DETECT: &str = "clip_error_detect_disabled";
+    /// PA_CL_CLIP_CNTL.CLIP_DISABLE (bit 16) set: the clipper is off. The depth clip is off (`depthClipEnable`), the depth clamped, the x and y planes are
+    /// the viewport's. A vertex with w <= 0 has no defined picture: named, not proved.
+    pub const CLIP_DISABLED_W: &str = "clip_disabled_w_unchecked";
+    /// PA_CL_CLIP_CNTL.VTE_VPORT_PROVOKE_DISABLE (bit 25) set on a vertex stage that writes the viewport index: drawn with Vulkan's rule, the provoking
+    /// vertex's index for the primitive (exact when the vertices of a primitive agree; by the field's name).
+    pub const VTE_VIEWPORT_PER_VERTEX: &str = "vte_viewport_per_vertex";
+    /// PA_CL_CLIP_CNTL.DX_LINEAR_ATTR_CLIP_ENA clear with a linear (noperspective) pixel input: Vulkan's clipping adjusts the parameter of a noperspective
+    /// output to vary linearly in framebuffer space (the same as the bit set); a vertex the clipper makes takes that value: identical on every primitive no
+    /// plane clips.
+    pub const LINEAR_ATTR_CLIP_SPACE: &str = "linear_attr_clip_space_t";
+    /// A guard band factor that is not a number.
+    pub const GUARD_BAND_NAN: &str = "guard_band_not_a_number";
+    /// A discard band (PA_CL_GB_*_DISC_ADJ) inside the clip band or the viewport: whole primitives are discarded by a window rectangle, which Vulkan has no state for.
+    pub const GUARD_BAND_DISCARD: &str = "guard_band_discard_inside_clip";
+    /// A clip band below the viewport on a multisampled draw: a scissor is per pixel, the band per sample.
+    pub const GUARD_BAND_MULTISAMPLE: &str = "guard_band_below_one_multisample";
+    /// A viewport depth range outside [0, 1] on a fixed-point depth attachment with DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP: no clamp keeps the depth
+    /// in the format's range, and no driver shows the unclamped conversion.
+    pub const DEPTH_UNCLAMPED_FIXED: &str = "viewport_depth_unclamped_fixed_point";
+}
+
+const VTE_CNTL: u32 = 0x28818;
+const MODE_CNTL: u32 = 0x28814;
+const PIX_CENTER: u32 = 0x28BE4;
+
+/// The window offset, PA_SC_WINDOW_OFFSET (X in bits 0..15, Y in bits 16..31; two 16-bit fields in `gfx103.json`, taken as signed: a window may lie left of
+/// or above the screen origin, best evidence (G391) as no enumeration is given). The offset from window to screen coordinates.
+pub fn window_offset(regs: &Regs) -> (i32, i32) {
+    let word = ctx(regs, WINDOW_OFFSET);
+    (i32::from(word as u16 as i16), i32::from((word >> 16) as u16 as i16))
+}
+
+/// The vertex positions' share of the window offset (PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE, bit 16): the offset itself, else none.
+pub fn vertex_offset(regs: &Regs) -> (i32, i32) {
+    if ctx(regs, MODE_CNTL) & (1 << 16) != 0 { window_offset(regs) } else { (0, 0) }
+}
+
+/// `part::scissor_of` with the window offset: the window scissor, the generic scissor and the viewport scissor whose TL word has WINDOW_OFFSET_DISABLE
+/// (bit 31) clear are moved by the offset before the intersection (the register database, `gfx103.json` PA_SC_WINDOW_SCISSOR_TL; RADV writes the bit set
+/// on every viewport scissor, `radv_emit_viewport`, the reading that the bit is the rectangle's opt-out); the screen scissor (screen coordinates) never.
+/// The result is clipped to the render area (no pixel exists outside it). With a zero offset it is `scissor_of`, word for word. Cost: `scissor_of`'s.
+pub fn window_scissor(rects: [(u32, u32); 4], vport: bool, area: (u32, u32), offset: (i32, i32)) -> (i32, i32, i32, i32) {
+    let mut s = (0i32, 0i32, area.0 as i32, area.1 as i32);
+    let bits = [0xFFFF, 0x7FFF, 0x7FFF, 0x7FFF];
+    for (i, &(a, b)) in rects.iter().enumerate() {
+        if i == 3 && !vport {
+            continue;
+        }
+        let bits = bits[i];
+        let (dx, dy) = if i > 0 && a >> 31 == 0 { offset } else { (0, 0) };
+        let (x0, y0) = ((a & bits) as i32 + dx, ((a >> 16) & bits) as i32 + dy);
+        let (x1, y1) = ((b & bits) as i32 + dx, ((b >> 16) & bits) as i32 + dy);
+        if x1 > x0 && y1 > y0 {
+            s = (s.0.max(x0), s.1.max(y0), s.2.min(x1), s.3.min(y1));
+        }
+    }
+    s
+}
+
+/// The viewport transform words and enable bits as one Vulkan viewport: per axis the console computes window = n * S + O with S the scale when its
+/// enable (PA_CL_VTE_CNTL VPORT_*_SCALE_ENA, bits 0, 2, 4) is set and 1 else, and O the offset when its enable (bits 1, 3, 5) is set and 0 else
+/// (`gfx103.json` field names; radeonsi clears the six only for window-space positions, `si_state_shaders.cpp`). That is another transform of the same
+/// kind, so the disabled words are replaced (1 and 0) and all six enables are reported set: exact, CPU only. The vertex formats (VTX_XY_FMT bit 8 and
+/// VTX_Z_FMT bit 9: positions that are window coordinates already) are not this rule's: the word is returned as it is, so `viewport` refuses it as before.
+/// The words are in register order XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET. Cost: six bit tests.
+pub fn vte_words(vte: u32, mut words: [u32; 6]) -> (u32, [u32; 6]) {
+    if vte & 0x300 != 0 || vte & 0x3F == 0x3F {
+        return (vte, words);
+    }
+    for (k, w) in words.iter_mut().enumerate() {
+        if vte & (1 << k) == 0 {
+            *w = (if k % 2 == 0 { 1.0f32 } else { 0.0 }).to_bits();
+        }
+    }
+    (vte | 0x3F, words)
+}
+
+/// Whether the draw is triangles in the fill polygon mode with no conservative overestimate: the only draws whose primitives have no area when a window
+/// coordinate is the same at every vertex. From the registers (the primitive type 4, 5, 6 of VGT_PRIMITIVE_TYPE, PA_SU_SC_MODE_CNTL's polygon mode, the
+/// conservative word).
+pub fn plain_triangles(regs: &Regs) -> bool {
+    let prim = regs.get(super::regs::Space::Uc, 0x242) & 0x3F;
+    matches!(prim, 4..=6)
+        && super::drawstate::polygon_mode(ctx(regs, MODE_CNTL), false) == Ok(vk::PolygonMode::FILL)
+        && matches!(conservative(regs), Ok(Conservative::Off))
+}
+
+/// What a viewport's transform words become for the sealed `viewport` predicate, and what is added to the Vulkan viewport afterwards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Geometry {
+    /// The transform enables and words to hand `drawstate::admit_viewport`.
+    pub vte: u32,
+    pub words: [u32; 6],
+    /// The census name of a draw that rasterizes nothing (`rasterizerDiscardEnable`), with the viewport made the render area.
+    pub discard: Option<&'static str>,
+    /// Added to the Vulkan viewport's x and y: the half pixel of PA_SU_VTX_CNTL.PIX_CENTER clear (D3D's centres at integers: the geometry moves half a
+    /// pixel for Vulkan's centres at +0.5; Gallium `p_state.h` `half_pixel_center`, radeonsi `S_028BE4_PIX_CENTER(half_pixel_center)`) and the vertex
+    /// window offset.
+    pub shift: (f32, f32),
+    /// A viewport the Vulkan viewport cannot hold (a window-space position format, VTX_W0_FMT clear, a mirrored x, a zero scale of a primitive that has a length): the
+    /// vertex form's position transform (`covpa2v2`) does the console's transform, and the Vulkan viewport is the render area (`words`, identity).
+    pub xform: Option<Xform>,
+}
+
+/// `Geometry` of viewport `n` of a draw on a render `area`. `plain` asks `plain_triangles` (only a zero scale reads it). A non-finite x or y scale or offset, or a zero x or y scale of a plain triangle draw, leaves the draw
+/// nothing to rasterize (`note::VIEWPORT_NOT_FINITE`, `note::VIEWPORT_SCALE_ZERO`): the viewport becomes the render
+/// area so every other rule sees an ordinary viewport. A viewport the Vulkan viewport cannot hold (`needs_transform`) is the vertex form's (`xform`), with the
+/// viewport the render area likewise. A zero scale with a conservative overestimate stays `viewport`'s refusal.
+/// Cost: the six words, three loads and about thirty operations; no allocation.
+pub fn geometry(regs: &Regs, n: u32, area: (u32, u32), plain: impl FnOnce() -> bool) -> Geometry {
+    let vte_raw = ctx(regs, VTE_CNTL);
+    let raw = super::drawstate::viewport_words(regs, n);
+    let (vte, mut words) = vte_words(vte_raw, raw);
+    let eff = effective_words(vte_raw, raw);
+    let [xs, xo, ys, yo, ..] = eff.map(f32::from_bits);
+    let mut discard = None;
+    let mut xform = None;
+    let zero = xs == 0.0 || ys == 0.0;
+    let is_plain = zero && plain();
+    if !(xs.is_finite() && xo.is_finite() && ys.is_finite() && yo.is_finite()) {
+        discard = Some(note::VIEWPORT_NOT_FINITE);
+    } else if zero && is_plain {
+        discard = Some(note::VIEWPORT_SCALE_ZERO);
+    } else if needs_transform(vte_raw, eff, is_plain, zero && matches!(conservative(regs), Ok(Conservative::Off | Conservative::Over))) {
+        xform = Some(Xform { vte: vte_raw, words: eff });
+    }
+    let (w, h) = (area.0 as f32 / 2.0, area.1 as f32 / 2.0);
+    if discard.is_some() {
+        words[..4].copy_from_slice(&[w, w, h, h].map(f32::to_bits));
+    }
+    let mut vte = vte;
+    if xform.is_some() {
+        // The render area as a viewport of depth 0 to 1 (negativeOneToOne: scale and offset 0.5), every enable set.
+        let (zs, zo) = if ctx(regs, 0x28810) & (1 << 19) == 0 { (0.5f32, 0.5f32) } else { (1.0, 0.0) };
+        words = [w, w, h, h, zs, zo].map(f32::to_bits);
+        vte = 0x3F;
+    }
+    let half = if ctx(regs, PIX_CENTER) & 1 == 0 { 0.5 } else { 0.0 };
+    let (ox, oy) = vertex_offset(regs);
+    Geometry { vte, words, discard, xform, shift: (half + ox as f32, half + oy as f32) }
+}
+
+/// The Vulkan viewport (x, y, width, height, min depth, max depth as f32 bits) with `shift` added to x and y; the words as they are for no shift.
+pub fn shifted(v: [u32; 6], shift: (f32, f32)) -> [u32; 6] {
+    if shift == (0.0, 0.0) {
+        return v;
+    }
+    let mut v = v;
+    v[0] = (f32::from_bits(v[0]) + shift.0).to_bits();
+    v[1] = (f32::from_bits(v[1]) + shift.1).to_bits();
+    v
+}
+
+/// PA_CL_CLIP_CNTL as the sealed `clip_volume` and `viewport_clamp` predicates read it: the boundary edge flag of a fill draw cleared (`clip_word`), and
+/// CLIP_DISABLE (bit 16) turned into what it does in Vulkan: the clipper off is no depth clip and a depth clamp (both Z clip disables set, bits 26 and 27),
+/// user planes and the programmable near plane doing nothing (UCP_ENA, bits 0..5, cleared). X and Y: Vulkan's clip removes only what lies outside the
+/// viewport rectangle (`scissor_wider_than_viewport` names the rest), `note::CLIP_DISABLED_W` the vertices with w <= 0. Source: radeonsi sets CLIP_DISABLE
+/// with window-space positions only, whose Gallium meaning is no clipping (`si_emit_clip_regs`, `S_028810_CLIP_DISABLE(window_space)`). Cost: two bit tests.
+pub fn clip_normal(clip: u32, fill: bool) -> u32 {
+    let clip = clip_word(clip, fill);
+    if clip & (1 << 16) == 0 { clip } else { (clip & !(1 << 16 | 0x3F)) | 3 << 26 }
+}
+
+/// The depth clamp range words (PA_SC_VPORT_ZMIN_n, ZMAX_n, f32 bits) as the clamp is: the hardware clamps depth to [min, max] (RADV writes `MIN2` then `MAX2`
+/// of the range, `radv_get_viewport_zmin_zmax`), so a reversed pair is taken ordered (best evidence, named); a NaN bound clamps nothing on its side
+/// (IEEE 754-2008 `minNum`/`maxNum`, the rule the RDNA2 ISA names for float min and max), replaced by the attachment's own limit (0 or 1 for a fixed-point
+/// attachment, -MAX or MAX for a float one); on a fixed-point attachment the range is cut to [0, 1] (the stored value cannot leave it). Cost: a few compares.
+pub fn clamp_words(zmin: u32, zmax: u32, fixed_point: bool) -> [u32; 2] {
+    let (lo_limit, hi_limit) = if fixed_point { (0.0, 1.0) } else { (-f32::MAX, f32::MAX) };
+    let (a, b) = (f32::from_bits(zmin), f32::from_bits(zmax));
+    let a = if a.is_nan() { lo_limit } else { a };
+    let b = if b.is_nan() { hi_limit } else { b };
+    let (mut lo, mut hi) = (a.min(b), a.max(b));
+    if fixed_point {
+        (lo, hi) = (lo.clamp(0.0, 1.0), hi.clamp(0.0, 1.0));
+    }
+    [lo.to_bits(), hi.to_bits()]
+}
+
+/// Whether a Vulkan viewport's depth range (min, max as f32 bits) lies outside [0, 1] (Vulkan needs VK_EXT_depth_range_unrestricted for it).
+pub fn depth_outside_unit(depth: [u32; 2]) -> bool {
+    depth.iter().any(|&b| !(0.0..=1.0).contains(&f32::from_bits(b)))
+}
+
+/// A viewport depth range outside [0, 1] on a fixed-point depth attachment (`fixed_point`): the console clamps depth to the clamp range (ZMIN..ZMAX, cut
+/// to the format's [0, 1]) then stores it in the format, so the PC form is Vulkan's depth clamp to that range with the depth clip the clip bits give
+/// (VK_EXT_depth_range_unrestricted for the viewport, VK_EXT_depth_clamp_control for the range, VK_EXT_depth_clip_enable for the clip with a clamp; each a
+/// device offer that `State::validate` names). Returns the clamp range (cut to [0, 1], f32 bits) the draw takes; refused as `note::DEPTH_UNCLAMPED_FIXED`
+/// with DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP (bit 16): no source shows the unclamped conversion. `None` when the rule does not apply.
+pub fn fixed_point_range(render_override: u32, zmin: u32, zmax: u32, depth: [u32; 2], fixed_point: bool) -> Result<Option<[u32; 2]>, &'static str> {
+    if !fixed_point || !depth_outside_unit(depth) {
+        return Ok(None);
+    }
+    if render_override & (1 << 16) != 0 {
+        return Err(note::DEPTH_UNCLAMPED_FIXED);
+    }
+    Ok(Some(clamp_words(zmin, zmax, true)))
+}
+
+/// The clip bands of a draw (PA_CL_GB_{VERT,HORZ}_CLIP_ADJ factors below 1), x then y: `None` for a factor of at least 1 (the viewport's whole extent: no
+/// geometry the viewport shows is cut). `Some(g)`: the clipper's planes are x = +-g w (and y), a window rectangle around the viewport's centre with half
+/// size g |scale|; clipping a primitive to an axis-aligned window rectangle keeps the pixels a scissor of that rectangle keeps (`band_scissor`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Band {
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+}
+
+/// PA_CL_GB_VERT_CLIP_ADJ (0x28BE8), VERT_DISC_ADJ (0x28BEC), HORZ_CLIP_ADJ (0x28BF0), HORZ_DISC_ADJ (0x28BF4), f32.
+const GB_VERT_CLIP: u32 = 0x28BE8;
+
+/// The guard band of a draw (`multisample`: more than one sample). A clip factor of at least 1 (infinity included) is no band; one below 1 is a `Band` (a
+/// negative one is refused as `drawstate::refusal::GUARD_BAND`: no window rectangle has a negative size); a discard factor below the smaller of its clip
+/// factor and 1 discards whole primitives by a window rectangle (`note::GUARD_BAND_DISCARD`); a factor that is not a number is `note::GUARD_BAND_NAN`; a
+/// band below 1 on a multisampled draw is `note::GUARD_BAND_MULTISAMPLE`. Cost: four loads and eight compares.
+pub fn guard_band(regs: &Regs, multisample: bool) -> Result<Band, &'static str> {
+    let [vc, vd, hc, hd] = [0u32, 4, 8, 12].map(|d| f32::from_bits(ctx(regs, GB_VERT_CLIP + d)));
+    if [vc, vd, hc, hd].iter().any(|v| v.is_nan()) {
+        return Err(note::GUARD_BAND_NAN);
+    }
+    if [vc, vd, hc, hd].iter().any(|&v| v < 0.0) {
+        return Err(super::drawstate::refusal::GUARD_BAND);
+    }
+    if vd < vc.min(1.0) || hd < hc.min(1.0) {
+        return Err(note::GUARD_BAND_DISCARD);
+    }
+    let below = |g: f32| (g < 1.0).then_some(g);
+    let band = Band { x: below(hc), y: below(vc) };
+    if multisample && (band.x.is_some() || band.y.is_some()) {
+        return Err(note::GUARD_BAND_MULTISAMPLE);
+    }
+    Ok(band)
+}
+
+/// The scissor `(x0, y0, x1, y1)` intersected with the band rectangle of the Vulkan viewport `viewport` (x, y, width, height as f32 bits): the centre of the
+/// viewport plus or minus g times half its size, in whole pixels by the pixel centres inside it: a centre exactly on the near edge is covered and one on the
+/// far edge is not (the top-left rule of Vulkan's rasterization, for the edge the clipper makes; best evidence, named), so `ceil(edge - 0.5)` for both edges.
+/// No band: the scissor as it is.
+pub fn band_scissor(scissor: (i32, i32, i32, i32), viewport: [u32; 6], band: Band) -> (i32, i32, i32, i32) {
+    let [x, y, w, h] = [viewport[0], viewport[1], viewport[2], viewport[3]].map(f32::from_bits);
+    let edges = |origin: f32, size: f32, g: f32| {
+        let (c, half) = (origin + size / 2.0, g * size.abs() / 2.0);
+        (((c - half) - 0.5).ceil() as i32, ((c + half) - 0.5).ceil() as i32)
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = scissor;
+    if let Some(g) = band.x {
+        let (lo, hi) = edges(x, w, g);
+        (x0, x1) = (x0.max(lo), x1.min(hi));
+    }
+    if let Some(g) = band.y {
+        let (lo, hi) = edges(y, h, g);
+        (y0, y1) = (y0.max(lo), y1.min(hi));
+    }
+    (x0, y0, x1, y1)
+}
+
+/// The census names of the clip and rasterizer bits this pass reads for a draw (`clip` PA_CL_CLIP_CNTL, `spi_input` SPI_PS_INPUT_ENA, `vs_out`
+/// PA_CL_VS_OUT_CNTL): pushed for a drawn draw. Cost: five bit tests.
+pub fn clip_notes(clip: u32, spi_input: u32, vs_out: u32, notes: &mut Vec<&'static str>) {
+    if clip & (1 << 20) != 0 {
+        notes.push(note::CLIP_ERROR_DETECT);
+    }
+    if clip & (1 << 16) != 0 {
+        notes.push(note::CLIP_DISABLED_W);
+    }
+    if clip & (1 << 25) != 0 && super::drawstate::vs_out_viewports(vs_out) {
+        notes.push(note::VTE_VIEWPORT_PER_VERTEX);
+    }
+    if clip & (1 << 24) == 0 && linear_inputs(spi_input) {
+        notes.push(note::LINEAR_ATTR_CLIP_SPACE);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The second forms of the rasterizer state (`covpa2v2`): user clip planes, the programmable near plane, the position transform of the window-space
+// formats, a mirrored x and the degenerate scales, and the linear interpolation. Vulkan fixes each in the shader (a `ClipDistance` or `CullDistance`
+// output, a position rewrite, an interpolation decoration), so a draw that needs one asks for a second form of its program (`forms`); the per-draw
+// values the form reads are the vertex form block (`vertex_block`), written into the stage's SGPR data.
+// ---------------------------------------------------------------------------------------------
+
+pub use rdna::translate::PaForm;
+use rdna::translate::posexport::{Layout, Offer};
+
+/// Refusal names of the second forms.
+pub mod form_refusal {
+    /// A vertex stage that writes a viewport index with the position transform when the viewports it can use do not all give the same transform: the PC way
+    /// would be a table of sixteen transforms in the block, which is not built.
+    /// Counted (covpa2v3): 0 of the game's 1275 distinct vertex programs write a viewport index (the programs' own PA_CL_VS_OUT_CNTL words: USE_VTX_VIEWPORT_INDX never set),
+    /// and 0 draws of the saved frames, so no draw can reach it.
+    pub const TRANSFORM_BY_VIEWPORT_INDEX: &str = "vertex_transform_by_viewport_index";
+    /// PA_CL_PROG_NEAR_CLIP_Z is not a finite number: the near plane has no position.
+    pub const PROG_NEAR_NOT_FINITE: &str = "prog_near_clip_z_not_finite";
+    /// The device offers no `ClipDistance`: the user planes, the near plane of a form and the clip volume of the window-space formats are the vertex stage's clip distances.
+    pub use rdna::translate::posexport::refusal::{DEVICE_CLIP, DEVICE_CULL, DEVICE_MAX_CLIP, DEVICE_MAX_COMBINED, DEVICE_MAX_CULL};
+}
+
+/// Census names of the second forms (a drawn draw whose state is served by a second form, with the rule that holds where the source is silent).
+pub mod form_note {
+    /// User clip planes with the stage's own clip distances: both clip (best evidence, G391: each PA_CL_VS_OUT_CNTL.CLIP_DIST_ENA_n and PA_CL_CLIP_CNTL.UCP_ENA_n names its own plane in the
+    /// register database `gfx103.json`, and no field makes one replace the other).
+    pub const UCP_WITH_OWN_CLIP: &str = "ucp_with_vertex_clip_distance";
+    /// User clip planes on a draw that rasterizes points: PA_CL_CLIP_CNTL.PS_UCP_MODE and PS_UCP_Y_SCALE_NEG name a per-pixel point-sprite plane rule that no local source defines; the
+    /// vertex rule is Vulkan's point rule (clipping.adoc: a point outside the clip volume is discarded), best evidence.
+    pub const UCP_POINT_RULE: &str = "ucp_point_vertex_rule";
+    /// ZCLIP_PROG_NEAR_ENA with the near plane on: the near plane is the plane of constant clip depth PA_CL_PROG_NEAR_CLIP_Z (best evidence: the clipper's planes are linear in homogeneous
+    /// clip space and the near plane of constant depth N is z - N w = 0).
+    pub const PROG_NEAR_PLANE: &str = "prog_near_plane";
+    /// PA_SU_SC_MODE_CNTL.PERSP_CORR_DIS with a perspective barycentric input: every interpolant is linear in screen space (the field's name; Vulkan: NoPerspective).
+    pub const PERSP_OFF: &str = "persp_corr_off";
+    /// PERSP_CORR_DIS with PERSP_PULL_MODEL: the pull model hands the raw 1 / w terms, which no interpolation rule changes (best evidence: the field names a different input).
+    pub const PERSP_PULL_MODEL: &str = "persp_pull_model_uncorrected";
+    /// A zero x or y viewport scale under the conservative overestimate mode: the primitives collapse, and Vulkan's overestimate keeps them only where the device says so
+    /// (`pastate::degenerate`; best evidence, no source gives the console's own result for a primitive of no area).
+    pub const ZERO_SCALE_OVERESTIMATE: &str = "zero_scale_conservative_overestimate";
+    /// A window-space position format, a mirrored viewport or a degenerate scale served by the position transform of the vertex form.
+    pub const VERTEX_TRANSFORM: &str = "vertex_transform_form";
+    /// The position transform of a draw with VTX_XY_FMT 1 and the clipper on: the planes x = +-w, y = +-w apply to the position as exported (best evidence: PA_CL_VTE_CNTL is the stage after the clipper).
+    pub const XY_CLIP: &str = "vertex_format_xy_clip_planes";
+}
+
+const UCP_NAMES: [&str; 24] = [
+    "register_unwritten:PA_CL_UCP_0_X", "register_unwritten:PA_CL_UCP_0_Y", "register_unwritten:PA_CL_UCP_0_Z", "register_unwritten:PA_CL_UCP_0_W",
+    "register_unwritten:PA_CL_UCP_1_X", "register_unwritten:PA_CL_UCP_1_Y", "register_unwritten:PA_CL_UCP_1_Z", "register_unwritten:PA_CL_UCP_1_W",
+    "register_unwritten:PA_CL_UCP_2_X", "register_unwritten:PA_CL_UCP_2_Y", "register_unwritten:PA_CL_UCP_2_Z", "register_unwritten:PA_CL_UCP_2_W",
+    "register_unwritten:PA_CL_UCP_3_X", "register_unwritten:PA_CL_UCP_3_Y", "register_unwritten:PA_CL_UCP_3_Z", "register_unwritten:PA_CL_UCP_3_W",
+    "register_unwritten:PA_CL_UCP_4_X", "register_unwritten:PA_CL_UCP_4_Y", "register_unwritten:PA_CL_UCP_4_Z", "register_unwritten:PA_CL_UCP_4_W",
+    "register_unwritten:PA_CL_UCP_5_X", "register_unwritten:PA_CL_UCP_5_Y", "register_unwritten:PA_CL_UCP_5_Z", "register_unwritten:PA_CL_UCP_5_W"
+];
+
+const UCP_0: u32 = 0x285BC;
+const PROG_NEAR_Z: u32 = 0x2861C;
+
+/// The vertex position transform of a draw (`Geometry::xform`): the console's raw PA_CL_VTE_CNTL word and its viewport's effective words.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Xform {
+    pub vte: u32,
+    /// XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET as the transform applies them: a disabled one is 1 or 0 (f32 bits).
+    pub words: [u32; 6],
+}
+
+/// The words of viewport `n`'s transform as it applies them (`vte_words` for every case, the vertex formats included): a disabled scale is 1, a disabled offset 0.
+pub fn effective_words(vte: u32, mut words: [u32; 6]) -> [u32; 6] {
+    for (k, w) in words.iter_mut().enumerate() {
+        if vte & (1 << k) == 0 {
+            *w = (if k % 2 == 0 { 1.0f32 } else { 0.0 }).to_bits();
+        }
+    }
+    words
+}
+
+/// Whether a viewport's transform needs the position transform of the vertex form: a window-space format (VTX_XY_FMT bit 8 or VTX_Z_FMT bit 9 set) or VTX_W0_FMT
+/// clear (W0 holds 1/w), a mirrored x (negative XSCALE: Vulkan allows only a negative height), or a zero scale of a primitive that has a length (lines, points, the
+/// line and point polygon modes, and, under the conservative overestimate mode, triangles in the fill mode as well: their primitives then touch pixels, `degenerate`): the
+/// window coordinate is then the same at every vertex, which no Vulkan viewport holds. `plain`: a zero scale of triangles that cover nothing (`plain_triangles`); `zero_served`:
+/// the conservative mode is off or the overestimate (the underestimate keeps `viewport`'s refusal).
+pub fn needs_transform(vte: u32, eff: [u32; 6], plain: bool, zero_served: bool) -> bool {
+    let [xs, _, ys, ..] = eff.map(f32::from_bits);
+    let formats = vte & 0x300 != 0 || vte & 0x400 == 0;
+    formats || xs < 0.0 || ((xs == 0.0 || ys == 0.0) && !plain && zero_served)
+}
+
+/// The degenerate primitives of a zero x or y viewport scale under the conservative overestimate mode (covpa2v3). Every vertex then has one window coordinate along that
+/// axis, so a fill triangle is a segment (no area) and a line of the line mode, or a line, a segment of one point's length at most. Vulkan's overestimate covers every
+/// pixel a primitive touches, but a primitive that collapses is kept only where the device says so (`VkPhysicalDeviceConservativeRasterizationPropertiesEXT`:
+/// `degenerateTrianglesRasterized`, `degenerateLinesRasterized`; the mode applies to lines only with `conservativePointAndLineRasterization`); a point has no extent to lose.
+/// Best evidence (G391, named; no source says what the console's conservative rasterizer does with a primitive of no area): the overestimate covers what the primitive
+/// touches. `Triangles` for a fill triangle draw (or any triangle draw's fill), `Lines` for lines and the line polygon mode, `None` for everything else (no zero scale, no
+/// overestimate, points). Cost: a few compares per draw that has a position transform; none for the rest.
+pub fn degenerate(g: &Geometry, conservative: Conservative, topology: vk::PrimitiveTopology, polygon: vk::PolygonMode) -> Degenerate {
+    let Some(x) = g.xform else { return Degenerate::None };
+    let [xs, _, ys, ..] = x.words.map(f32::from_bits);
+    if conservative != Conservative::Over || (xs != 0.0 && ys != 0.0) {
+        return Degenerate::None;
+    }
+    use vk::PrimitiveTopology as T;
+    match topology {
+        T::POINT_LIST => Degenerate::None,
+        T::LINE_LIST | T::LINE_STRIP | T::LINE_LIST_WITH_ADJACENCY | T::LINE_STRIP_WITH_ADJACENCY => Degenerate::Lines,
+        _ if polygon == vk::PolygonMode::FILL => Degenerate::Triangles,
+        _ if polygon == vk::PolygonMode::LINE => Degenerate::Lines,
+        _ => Degenerate::None,
+    }
+}
+
+/// The draw's second-form decision: the form of the program it needs (default: the stored form), or the first refusal by name. `clip_n` is `clip_normal`'s word; `g` the
+/// geometry of viewport 0; `points` whether the draw rasterizes points; `offer` the device's report of the vertex stage's outputs (asked only when a distance is needed).
+/// Cost: ten bit tests; a form draw reads at most 27 registers and one device report.
+pub fn pa_form(regs: &Regs, clip_n: u32, g: &Geometry, _points: bool, offer: impl FnOnce() -> Offer) -> Result<PaForm, &'static str> {
+    let ucp_on = (clip_n & 0x3F) as u8;
+    let near_on = clip_n & (1 << 28) != 0 && clip_n & (1 << 26) == 0;
+    let xform = g.xform.is_some();
+    if ucp_on == 0 && !near_on && !xform {
+        return Ok(PaForm::default());
+    }
+    if near_on {
+        let n = f32::from_bits(proven(regs, PROG_NEAR_Z, "register_unwritten:PA_CL_PROG_NEAR_CLIP_Z")?);
+        if !n.is_finite() {
+            return Err(form_refusal::PROG_NEAR_NOT_FINITE);
+        }
+    }
+    for k in 0..6u32 {
+        if ucp_on >> k & 1 != 0 {
+            for c in 0..4u32 {
+                proven(regs, UCP_0 + 16 * k + 4 * c, UCP_NAMES[(4 * k + c) as usize])?;
+            }
+        }
+    }
+    let xy_clip = xform && g.xform.is_some_and(|x| x.vte & 0x100 != 0) && ctx(regs, 0x28810) & (1 << 16) == 0;
+    let mut form = PaForm { ucp: 0, prog_near: near_on, xform, xy_clip, persp_off: false };
+    let own = Layout::of(ctx(regs, 0x2881C));
+    // The user planes: every plane declared (the one form of the program serves every enable), the enables read at run time; where the device's limits do not hold all six with the
+    // stage's own distances, the draw's own enables are the planes declared (at most 63 forms of a program).
+    let cull = if ucp_on != 0 && ctx(regs, 0x28810) & (1 << 17) != 0 { 0x80u8 } else { 0 };
+    let report = offer();
+    if ucp_on != 0 {
+        form.ucp = 0x3F | cull;
+        if offered(&report, own, form).is_err() {
+            form.ucp = ucp_on | cull;
+        }
+    }
+    offered(&report, own, form)?;
+    Ok(form)
+}
+
+/// The device's answer for the clip and cull distances of `form` over the stage's own (`Layout`): the first thing it lacks, by name. The two Z planes count as the stored form's.
+pub fn offered(report: &Offer, own: Layout, form: PaForm) -> Result<(), &'static str> {
+    let (own_clip, own_cull) = own.counts();
+    let (clips, culls) = (own_clip + form.clip_elements(), own_cull + form.cull_elements());
+    if form.clip_elements() == 0 && form.cull_elements() == 0 {
+        return Ok(());
+    }
+    if clips > 0 && !report.clip_distance {
+        return Err(form_refusal::DEVICE_CLIP);
+    }
+    if clips > 0 && 2 + clips > report.max_clip {
+        return Err(form_refusal::DEVICE_MAX_CLIP);
+    }
+    if culls > 0 && !report.cull_distance {
+        return Err(form_refusal::DEVICE_CULL);
+    }
+    if culls > 0 && culls > report.max_cull {
+        return Err(form_refusal::DEVICE_MAX_CULL);
+    }
+    if report.max_combined != 0 && 2 + clips + culls > report.max_combined {
+        return Err(form_refusal::DEVICE_MAX_COMBINED);
+    }
+    Ok(())
+}
+
+/// Whether PA_SU_SC_MODE_CNTL.PERSP_CORR_DIS (bit 20) changes the pixel stage's interpolation: set, with a perspective barycentric input enabled (SPI_PS_INPUT_ENA
+/// bits 0..2). Else the bit does nothing a program can read. Cost: two bit tests.
+pub fn persp_off(regs: &Regs) -> bool {
+    ctx(regs, MODE_CNTL) & (1 << 20) != 0 && ctx(regs, SPI_PS_INPUT_ENA) & 7 != 0
+}
+
+/// The `PA_SU_SC_MODE_CNTL` the sealed assembly check reads: PERSP_CORR_DIS (bit 20) cleared when the pixel form serves it.
+pub fn mode_for_form(mode: u32, form: PaForm) -> u32 {
+    if form.persp_off { mode & !(1 << 20) } else { mode }
+}
+
+/// PA_CL_CLIP_CNTL as the sealed `clip_volume` and `viewport_clamp` predicates read it for a draw with a vertex form: the user planes served by the form cleared (their enables are
+/// the form's); with the position transform or the programmable near plane both Z clip disables set (bits 26, 27: the form clips z by distances and Vulkan's depth clip is off with the
+/// depth clamped, the clamp range being the console's), the programmable near enable cleared. Cost: three bit tests.
+pub fn clip_for_form(clip_n: u32, form: PaForm) -> u32 {
+    let mut clip = clip_n;
+    if form.ucp & 0x3F != 0 {
+        clip &= !0x3F;
+    }
+    if form.prog_near || form.xform {
+        clip = (clip & !(1 << 28)) | 3 << 26;
+    }
+    clip
+}
+
+/// The clip control dword of a draw whose vertex form clips z by distances (`prog_near` or `xform`): bit 0 the near plane clips, bit 1 the far plane, from the two Z clip disables
+/// of the draw's own clip word (PA_CL_CLIP_CNTL after `clip_normal`). The form's planes are the raw position's: near `a z + b w`, far `w - z` (`vertex_block`).
+pub fn form_plane_bits(clip_n: u32) -> u32 {
+    u32::from(clip_n & (1 << 26) == 0) | u32::from(clip_n & (1 << 27) == 0) << 1
+}
+
+/// The vertex form block (`rdna::translate::VERTEX_FORM_DWORDS` dwords) of a draw: the user planes, the control dword (bits 0..5 the planes that act, bit 6 the x and y planes), the near
+/// plane's factors, PA_CL_VTE_CNTL, the console's viewport words as the transform applies them and the Vulkan viewport the form converts to (the render area `area`, depth 0 to 1,
+/// `negative_one` for VK_EXT_depth_clip_control's range of -1 to 1). Cost: 24 register loads and 40 stores, once per form draw.
+pub fn vertex_block(regs: &Regs, form: PaForm, clip_n: u32, area: (u32, u32), g: &Geometry, negative_one: bool) -> [u32; 40] {
+    use rdna::translate::{VF_CONTROL, VF_NEAR_A, VF_NEAR_B, VF_PLANES, VF_TARGET, VF_VIEWPORT, VF_VTE};
+    let mut b = [0u32; 40];
+    for k in 0..6u32 {
+        if form.ucp >> k & 1 != 0 {
+            for c in 0..4u32 {
+                b[(VF_PLANES + 4 * k + c) as usize] = ctx(regs, UCP_0 + 16 * k + 4 * c);
+            }
+        }
+    }
+    let acts = (clip_n & 0x3F) as u8 & form.ucp & 0x3F;
+    b[VF_CONTROL as usize] = u32::from(acts) | u32::from(form.xy_clip) << 6;
+    // The near plane: z >= 0 of the 0..w clip space, z + w >= 0 of the -w..w one (DX_CLIP_SPACE_DEF clear), z - N w >= 0 of the programmable one.
+    let (a, nb) = if form.prog_near {
+        (1.0f32, -f32::from_bits(ctx(regs, PROG_NEAR_Z)))
+    } else if clip_n & (1 << 19) == 0 {
+        (1.0, 1.0)
+    } else {
+        (1.0, 0.0)
+    };
+    b[VF_NEAR_A as usize] = a.to_bits();
+    b[VF_NEAR_B as usize] = nb.to_bits();
+    if let Some(x) = g.xform {
+        b[VF_VTE as usize] = x.vte;
+        b[VF_VIEWPORT as usize..VF_VIEWPORT as usize + 6].copy_from_slice(&x.words);
+        let (w, h) = (area.0 as f32, area.1 as f32);
+        let (zi, zo) = if negative_one { (2.0f32, 0.5f32) } else { (1.0, 0.0) };
+        b[VF_TARGET as usize..VF_TARGET as usize + 6].copy_from_slice(&[2.0 / w, w / 2.0, 2.0 / h, h / 2.0, zi, zo].map(f32::to_bits));
+    }
+    b
+}
+
+/// The name a draw's vertex form is refused by when the program's vertex stage cannot be given one (a store with no forms, or a stage with no clip control dword): the name
+/// the state had before the forms existed.
+pub fn unserved(form: PaForm) -> &'static str {
+    if form.ucp != 0 {
+        super::drawstate::refusal::CLIP_PLANES
+    } else if form.prog_near {
+        "raster_state:PA_CL_CLIP_CNTL.ZCLIP_PROG_NEAR_ENA"
+    } else {
+        super::drawstate::refusal::VIEWPORT_VERTEX_FORMAT
+    }
+}
+
+/// Whether the draw rasterizes points: a point list, or the point polygon mode (from the registers: the primitive type 1 of VGT_PRIMITIVE_TYPE and PA_SU_SC_MODE_CNTL's polygon mode).
+pub fn draws_points(regs: &Regs) -> bool {
+    regs.get(super::regs::Space::Uc, 0x242) & 0x3F == 1 || super::drawstate::polygon_mode(ctx(regs, MODE_CNTL), false) == Ok(vk::PolygonMode::POINT)
+}
+
+/// The census names of the second forms a drawn draw is served by, and the notes of the bits that are inert or read by best evidence (`form_note`), from the registers
+/// the draw held (the decision itself, `pa_form`, needed the device; the names do not). Cost: a few bit tests, no allocation for a draw with none of the states.
+pub fn form_notes(regs: &Regs, area: (u32, u32), notes: &mut Vec<&'static str>) {
+    let clip_n = clip_normal(ctx(regs, 0x28810), super::drawstate::polygon_mode(ctx(regs, MODE_CNTL), false) == Ok(vk::PolygonMode::FILL));
+    let ucp_on = clip_n & 0x3F != 0;
+    let near_on = clip_n & (1 << 28) != 0 && clip_n & (1 << 26) == 0;
+    let g = geometry(regs, 0, area, || plain_triangles(regs));
+    if ucp_on {
+        if Layout::of(ctx(regs, 0x2881C)).counts().0 > 0 {
+            notes.push(form_note::UCP_WITH_OWN_CLIP);
+        }
+        if draws_points(regs) && ctx(regs, 0x28810) & (7 << 13) != 0 {
+            notes.push(form_note::UCP_POINT_RULE);
+        }
+    }
+    if near_on {
+        notes.push(form_note::PROG_NEAR_PLANE);
+    }
+    if let Some(x) = g.xform {
+        notes.push(form_note::VERTEX_TRANSFORM);
+        let [xs, _, ys, ..] = x.words.map(f32::from_bits);
+        if (xs == 0.0 || ys == 0.0) && matches!(conservative(regs), Ok(Conservative::Over)) {
+            notes.push(form_note::ZERO_SCALE_OVERESTIMATE);
+        }
+        if x.vte & 0x100 != 0 && ctx(regs, 0x28810) & (1 << 16) == 0 {
+            notes.push(form_note::XY_CLIP);
+        }
+    }
+    if persp_off(regs) {
+        notes.push(form_note::PERSP_OFF);
+        if ctx(regs, SPI_PS_INPUT_ENA) & 8 != 0 {
+            notes.push(form_note::PERSP_PULL_MODEL);
+        }
+    }
 }

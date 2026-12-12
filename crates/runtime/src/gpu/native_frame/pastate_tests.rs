@@ -84,12 +84,12 @@ fn covpa_out_of_order_is_free() {
 
 /// Row 22, PA_CL_CLIP_CNTL.DX_LINEAR_ATTR_CLIP_ENA (bit 24): RADV writes 1 (`radv_emit_clipping`); the game writes 0 at every draw, and no draw of
 /// the saves has a linear input (SPI_PS_INPUT_ENA bits 4..6 of its seven values 0x2, 0x302, 0x402, 0x802, 0xB02, 0x1002, 0x1302 are clear). The bit
-/// is read only where a linear barycentric input exists: 0 there is `raster_state:PA_CL_CLIP_CNTL.DX_LINEAR_ATTR_CLIP_ENA`, 1 passes, and with no
-/// linear input either value passes.
+/// is counted only where a linear barycentric input exists (`pastate::clip_notes`, covpa2v: the covpa refusal of 0 there is gone); the raster table reads
+/// neither value (see `covpa2v_clip_bits_are_free_and_counted`).
 #[test]
 fn covpa_linear_clip_rule_reads_only_linear_inputs() {
     let f = field("ctx-0528");
-    assert_eq!((f.addr, f.lo, f.bits, f.kind, f.when), (0x28810, 24, 1, Kind::Is(1), Need::LinearInputs));
+    assert_eq!((f.addr, f.lo, f.bits, f.kind, f.when), (0x28810, 24, 1, Kind::Free, Need::LinearInputs));
     for spi in [0x2, 0x302, 0x402, 0x802, 0xB02, 0x1002, 0x1302, 0] {
         assert!(!pastate::linear_inputs(spi), "the game's SPI_PS_INPUT_ENA {spi:#x}");
     }
@@ -102,8 +102,8 @@ fn covpa_linear_clip_rule_reads_only_linear_inputs() {
             put(&mut r, f, clip_bit);
             set(&mut r, pastate::SPI_PS_INPUT_ENA, spi);
             let linear = spi & 0x70 != 0;
-            let want = if linear && clip_bit == 0 { Err("raster_state:PA_CL_CLIP_CNTL.DX_LINEAR_ATTR_CLIP_ENA") } else { Ok(()) };
-            assert_eq!(ds::raster_registers(&r, false, false), want, "clip bit {clip_bit} spi {spi:#x}");
+            let _ = linear;
+            assert_eq!(ds::raster_registers(&r, false, false), Ok(()), "clip bit {clip_bit} spi {spi:#x}");
         }
     }
     // Must change nothing: the game's clip words 0x00080000 and 0x04080000 with its pixel inputs pass.
@@ -685,4 +685,622 @@ fn covpa2r2_coverage_aa_mask_enable() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The second pass (covpa2v)
+// ---------------------------------------------------------------------------------------------
+
+fn bits(v: [f32; 4]) -> [u32; 4] {
+    v.map(f32::to_bits)
+}
+
+/// The transform words of viewport `n`: XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET.
+fn put_viewport(r: &mut Regs, n: u32, words: [f32; 6]) {
+    for (k, w) in words.iter().enumerate() {
+        set(r, 0x2843C + 0x18 * n + 4 * k as u32, w.to_bits());
+    }
+}
+
+/// Rows 1, 3 and 4, PA_SC_WINDOW_SCISSOR_TL, PA_SC_GENERIC_SCISSOR_TL and PA_SC_VPORT_SCISSOR_n_TL .WINDOW_OFFSET_DISABLE (bit 31), and the window offset
+/// itself (PA_SC_WINDOW_OFFSET, two signed 16-bit fields): a scissor whose bit is clear is moved by the offset, one whose bit is set is not, the screen
+/// scissor never is. With a zero offset `window_scissor` is `scissor_of`.
+#[test]
+fn covpa2v_window_offset_moves_every_scissor_that_takes_it() {
+    use crate::gpu::native_pass::direct::part::scissor_of;
+    let area = (1920, 1080);
+    let rect = |x0: u32, y0: u32, x1: u32, y1: u32| (x0 | y0 << 16, x1 | y1 << 16);
+    let disable = 1u32 << 31;
+    let screen = rect(0, 0, 1920, 1080);
+    // Zero offset: the same as `scissor_of`, for every combination of the disable bits and the viewport scissor enable.
+    for d in 0..8u32 {
+        for vport in [false, true] {
+            let mut rects = [screen, rect(10, 20, 500, 400), rect(30, 40, 900, 800), rect(50, 60, 700, 600)];
+            for k in 0..3 {
+                if d >> k & 1 != 0 {
+                    rects[k + 1].0 |= disable;
+                }
+            }
+            assert_eq!(pastate::window_scissor(rects, vport, area, (0, 0)), scissor_of(rects, vport, area), "disable {d} vport {vport}");
+        }
+    }
+    // Each scissor alone, with the offset (3, 4): moved when its bit is clear and not when it is set; clipped to the area.
+    let off = (3, 4);
+    for (k, alone) in [(1usize, rect(10, 20, 500, 400)), (2, rect(10, 20, 500, 400)), (3, rect(10, 20, 500, 400))] {
+        let mut rects = [screen, rect(0, 0, 0, 0), rect(0, 0, 0, 0), rect(0, 0, 0, 0)];
+        rects[k] = alone;
+        assert_eq!(pastate::window_scissor(rects, true, area, off), (13, 24, 503, 404), "scissor {k} takes the offset");
+        rects[k].0 |= disable;
+        assert_eq!(pastate::window_scissor(rects, true, area, off), (10, 20, 500, 400), "scissor {k} disables it");
+    }
+    // The screen scissor never takes it; the viewport scissor only with its enable.
+    let rects = [rect(100, 100, 800, 700), rect(0, 0, 0, 0), rect(0, 0, 0, 0), rect(0, 0, 0, 0)];
+    assert_eq!(pastate::window_scissor(rects, false, area, off), (100, 100, 800, 700));
+    let rects = [screen, rect(0, 0, 0, 0), rect(0, 0, 0, 0), rect(10, 10, 20, 20)];
+    assert_eq!(pastate::window_scissor(rects, false, area, off), (0, 0, 1920, 1080), "no viewport scissor without VPORT_SCISSOR_ENABLE");
+    // A negative offset (the window left of and above the screen origin) and the clip to the area.
+    let rects = [screen, rect(10, 20, 500, 400), rect(0, 0, 0, 0), rect(0, 0, 0, 0)];
+    assert_eq!(pastate::window_scissor(rects, false, area, (-20, -30)), (0, 0, 480, 370));
+    assert_eq!(pastate::window_scissor(rects, false, area, (1500, 700)), (1510, 720, 1920, 1080));
+    // The register: X in bits 0..15, Y in bits 16..31, both signed.
+    let mut r = Regs::new();
+    assert_eq!(pastate::window_offset(&r), (0, 0));
+    set(&mut r, 0x28200, 0x0004_0003);
+    assert_eq!(pastate::window_offset(&r), (3, 4));
+    set(&mut r, 0x28200, 0xFFFC_FFFD);
+    assert_eq!(pastate::window_offset(&r), (-3, -4));
+    // The vertices take the offset only with PA_SU_SC_MODE_CNTL.VTX_WINDOW_OFFSET_ENABLE (bit 16).
+    assert_eq!(pastate::vertex_offset(&r), (0, 0));
+    set(&mut r, 0x28814, 1 << 16);
+    assert_eq!(pastate::vertex_offset(&r), (-3, -4));
+    // The raster table: the draw path leaves the window offset to `pastate`; the sealed predicate with `Handled::NONE` still refuses (its fixtures).
+    let mut r = baseline();
+    set(&mut r, 0x28200, 0x0004_0003);
+    for a in [0x28204, 0x28240] {
+        set(&mut r, a, 0);
+    }
+    assert_eq!(ds::raster_registers_handled(&r, false, false, false, ds::Handled::PASS_TWO), Ok(()));
+    assert_eq!(ds::raster_registers_handled(&r, false, false, false, ds::Handled::NONE), Err(ds::refusal::WINDOW_OFFSET));
+    // The vertex window offset with an offset no longer refuses in `assembly` when the draw hands the predicate no offset.
+    assert_eq!(ds::assembly(1 << 16, 0, 0, 0, 0xFFFF, false), Ok(()));
+    assert_eq!(ds::assembly(1 << 16, 0x0004_0003, 0, 0, 0xFFFF, false), Err(ds::refusal::WINDOW_OFFSET));
+}
+
+/// Rows 33..38, PA_CL_VTE_CNTL VPORT_{X,Y,Z}_{SCALE,OFFSET}_ENA (bits 0..5): every one of the 64 combinations with the vertex formats clear is a Vulkan
+/// viewport whose disabled scale is 1 and offset 0; the all-set word is bit for bit what `viewport` takes; a vertex format bit is not this rule's.
+#[test]
+fn covpa2v_every_transform_enable_combination_is_a_viewport() {
+    let words = [2.0f32, 3.0, -4.0, 5.0, 0.5, 0.25].map(f32::to_bits);
+    for vte in 0..64u32 {
+        let (v2, w2) = pastate::vte_words(vte, words);
+        assert_eq!(v2, 0x3F, "enables {vte:#x}");
+        let pick = |k: usize, off: f32| if vte >> k & 1 != 0 { f32::from_bits(words[k]) } else { off };
+        let (sx, ox, sy, oy, sz, oz) = (pick(0, 1.0), pick(1, 0.0), pick(2, 1.0), pick(3, 0.0), pick(4, 1.0), pick(5, 0.0));
+        let want = [ox - sx, oy - sy, 2.0 * sx, 2.0 * sy, oz, oz + sz].map(f32::to_bits);
+        assert_eq!(ds::viewport(v2, w2, true, false), Ok(want), "enables {vte:#x}");
+        if vte == 0x3F {
+            assert_eq!((v2, w2), (vte, words), "all six set: the words as they are");
+        }
+    }
+    // The formats: the word and the words are returned as they are, and the sealed predicate refuses as before.
+    for (vte, name) in [(0x13Fu32, ds::refusal::VIEWPORT_VERTEX_FORMAT), (0x23F, ds::refusal::VIEWPORT_VERTEX_FORMAT), (0x100, ds::refusal::VIEWPORT_TRANSFORM), (0x2A | 0x200, ds::refusal::VIEWPORT_TRANSFORM)] {
+        assert_eq!(pastate::vte_words(vte, words), (vte, words), "{vte:#x}");
+        assert_eq!(ds::viewport(vte, words, false, false), Err(name), "{vte:#x}");
+    }
+    // The W0 format (bit 10) is not read by the transform: the game's 0x43F is the all-set transform.
+    assert_eq!(pastate::vte_words(0x43F, words), (0x43F, words));
+}
+
+/// Row 91, PA_SU_VTX_CNTL.PIX_CENTER (bit 0): 1 is Vulkan's pixel centre (no change); 0 is the D3D9 convention, the half pixel of the viewport of every one
+/// of the sixteen viewports. The raster table reads neither value.
+#[test]
+fn covpa2v_pixel_centre_is_the_half_pixel() {
+    let area = (1920, 1080);
+    for pix in [0u32, 1] {
+        let mut r = Regs::new();
+        set(&mut r, 0x28818, 0x3F);
+        set(&mut r, 0x28BE4, pix);
+        for n in 0..16 {
+            put_viewport(&mut r, n, [960.0, 960.0, -540.0, 540.0, 1.0, 0.0]);
+            let g = pastate::geometry(&r, n, area, || false);
+            assert_eq!(g.shift, if pix == 0 { (0.5, 0.5) } else { (0.0, 0.0) }, "viewport {n} pix {pix}");
+            assert_eq!(g.discard, None);
+            let v = ds::viewport(g.vte, g.words, false, false).unwrap();
+            let moved = pastate::shifted(v, g.shift);
+            let x = f32::from_bits(v[0]);
+            assert_eq!(f32::from_bits(moved[0]), if pix == 0 { x + 0.5 } else { x });
+            assert_eq!(moved[2..], v[2..], "the size and depth do not move");
+            if pix == 1 {
+                assert_eq!(moved, v, "no shift: the same bits");
+            }
+        }
+        let mut t = baseline();
+        set(&mut t, 0x28BE4, pix);
+        assert_eq!(ds::raster_registers(&t, true, true), Ok(()), "pix {pix}");
+    }
+    // With the vertex window offset the half pixel and the offset add.
+    let mut r = Regs::new();
+    set(&mut r, 0x28818, 0x3F);
+    set(&mut r, 0x28BE4, 0);
+    set(&mut r, 0x28200, 0x0004_0003);
+    assert_eq!(pastate::geometry(&r, 0, area, || false).shift, (0.5, 0.5), "no vertex offset without the mode bit");
+    set(&mut r, 0x28814, 1 << 16);
+    assert_eq!(pastate::geometry(&r, 0, area, || false).shift, (3.5, 4.5));
+}
+
+/// Rows 7..10, PA_CL_VPORT_{X,Y}{SCALE,OFFSET}: a non-finite word draws nothing, a zero scale draws nothing for plain fill triangles and stays the
+/// named refusal for every other primitive; a negative scale is the mirror it was; every finite value is a viewport as before.
+#[test]
+fn covpa2v_degenerate_scales_draw_nothing_or_stay_named() {
+    let area = (1920, 1080);
+    let base = [960.0f32, 960.0, -540.0, 540.0, 1.0, 0.0];
+    for (word, value, plain, want) in [
+        (0usize, f32::NAN, false, Some(pastate::note::VIEWPORT_NOT_FINITE)),
+        (1, f32::INFINITY, false, Some(pastate::note::VIEWPORT_NOT_FINITE)),
+        (2, f32::NEG_INFINITY, true, Some(pastate::note::VIEWPORT_NOT_FINITE)),
+        (3, f32::NAN, true, Some(pastate::note::VIEWPORT_NOT_FINITE)),
+        (0, 0.0, true, Some(pastate::note::VIEWPORT_SCALE_ZERO)),
+        (2, 0.0, true, Some(pastate::note::VIEWPORT_SCALE_ZERO)),
+        (0, 0.0, false, None),
+        (2, 0.0, false, None),
+        (0, -960.0, false, None),
+        (1, 0.0, false, None),
+        (3, -7.5, true, None),
+    ] {
+        let mut w = base;
+        w[word] = value;
+        let mut r = Regs::new();
+        set(&mut r, 0x28818, 0x3F);
+        // DX_CLIP_SPACE_DEF: the 0 to 1 depth range the viewport predicate is handed (`ds::viewport(.., false)` below); the transform's own viewport is the render area with it.
+        set(&mut r, 0x28810, 1 << 19);
+        put_viewport(&mut r, 0, w);
+        let g = pastate::geometry(&r, 0, area, || plain);
+        assert_eq!(g.discard, want, "word {word} = {value} plain {plain}");
+        let got = ds::viewport(g.vte, g.words, true, false);
+        if want.is_some() {
+            // The viewport is the render area: an ordinary viewport for every other rule.
+            assert_eq!(got, Ok([0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0].map(f32::to_bits)), "word {word} = {value}");
+        } else if (value == 0.0 && (word == 0 || word == 2)) || (word == 0 && value < 0.0) {
+            // covpa2v2: a zero scale of a primitive with a length is the vertex form's transform (the window coordinate is the same at every vertex), on the render area; so is a mirrored x.
+            assert!(g.xform.is_some(), "word {word} = {value} not plain: the transform");
+            assert_eq!(got, Ok([0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0].map(f32::to_bits)), "word {word} = {value} not plain");
+        } else {
+            assert_eq!(got, ds::viewport(0x3F, w.map(f32::to_bits), true, false), "word {word} = {value}: the viewport as before");
+            assert!(got.is_ok());
+        }
+    }
+    // The plain triangle test: triangles in the fill polygon mode with no conservative word; lines, points, the line polygon mode and the overestimate are not.
+    let mut r = baseline();
+    set(&mut r, 0x28814, 0); // PA_SU_SC_MODE_CNTL: fill
+    r.set(Space::Uc, 0x242, 4);
+    assert!(pastate::plain_triangles(&r));
+    for prim in [5, 6] {
+        r.set(Space::Uc, 0x242, prim);
+        assert!(pastate::plain_triangles(&r), "primitive {prim}");
+    }
+    for prim in [1, 2, 3, 7] {
+        r.set(Space::Uc, 0x242, prim);
+        assert!(!pastate::plain_triangles(&r), "primitive {prim}");
+    }
+    r.set(Space::Uc, 0x242, 4);
+    set(&mut r, 0x28C4C, pastate::OVER_WORD);
+    set(&mut r, 0x28804, 4 << 24);
+    set(&mut r, 0x28BE0, 1 << 4);
+    assert!(!pastate::plain_triangles(&r), "conservative overestimate");
+}
+
+/// Rows 5 and 6, PA_SC_VPORT_ZMIN_n and ZMAX_n: the clamp range ordered (a reversed pair), a NaN bound clamping nothing on its side, cut to [0, 1] on a
+/// fixed-point attachment; an ordered pair of numbers on a float attachment is the same bits.
+#[test]
+fn covpa2v_clamp_range_is_ordered_nan_free_and_cut_for_fixed_point() {
+    let w = |a: f32, b: f32, fixed: bool| pastate::clamp_words(a.to_bits(), b.to_bits(), fixed).map(f32::from_bits);
+    // Must change nothing: an ordered pair of numbers inside the format.
+    for fixed in [false, true] {
+        assert_eq!(pastate::clamp_words(0f32.to_bits(), 1f32.to_bits(), fixed), [0f32.to_bits(), 1f32.to_bits()]);
+        assert_eq!(pastate::clamp_words(0.25f32.to_bits(), 0.75f32.to_bits(), fixed), [0.25f32.to_bits(), 0.75f32.to_bits()]);
+    }
+    assert_eq!(w(-3.0, 4.0, false), [-3.0, 4.0], "a float attachment keeps the range");
+    assert_eq!(w(-3.0, 4.0, true), [0.0, 1.0], "a fixed-point attachment cuts it");
+    assert_eq!(w(0.9, 0.1, false), [0.1, 0.9], "reversed");
+    assert_eq!(w(0.9, 0.1, true), [0.1, 0.9]);
+    assert_eq!(w(f32::NAN, 0.5, false), [-f32::MAX, 0.5]);
+    assert_eq!(w(f32::NAN, 0.5, true), [0.0, 0.5]);
+    assert_eq!(w(0.5, f32::NAN, false), [0.5, f32::MAX]);
+    assert_eq!(w(0.5, f32::NAN, true), [0.5, 1.0]);
+    assert_eq!(w(f32::NAN, f32::NAN, true), [0.0, 1.0]);
+    assert_eq!(w(f32::NAN, f32::NAN, false), [-f32::MAX, f32::MAX]);
+    // Through the sealed clip volume with both Z clip disables set (the clamp on): the draws the pair used to refuse are admitted.
+    let depth = [0f32.to_bits(), 1f32.to_bits()];
+    let clip = 1 << 19 | 3 << 26;
+    for (a, b) in [(0.9f32, 0.1f32), (f32::NAN, 0.5), (0.5, f32::NAN), (f32::NAN, f32::NAN)] {
+        assert_eq!(ds::clip_volume(clip, 0, a.to_bits(), b.to_bits(), depth), Err(ds::refusal::CLAMP_RANGE), "the pair as written is refused");
+        let [lo, hi] = pastate::clamp_words(a.to_bits(), b.to_bits(), false);
+        assert_eq!(ds::clip_volume(clip, 0, lo, hi, depth), Ok((true, false, false)), "{a} {b} ordered");
+        assert!(ds::clamp_range(clip, lo, hi, depth).is_some() || (f32::from_bits(lo), f32::from_bits(hi)) == (0.0, 1.0));
+    }
+}
+
+/// Rows 11 and 12, PA_CL_VPORT_ZSCALE and ZOFFSET: a viewport depth range outside [0, 1] on a fixed-point attachment takes the clamp to the range cut to
+/// [0, 1]; a float attachment takes the range as it was; with DISABLE_VIEWPORT_CLAMP (DB_RENDER_OVERRIDE bit 16) the fixed-point case is the named
+/// `viewport_depth_unclamped_fixed_point`.
+#[test]
+fn covpa2v_depth_range_outside_unit_takes_the_clamp_on_fixed_point() {
+    let inside = [0f32.to_bits(), 1f32.to_bits()];
+    let outside = [(-1f32).to_bits(), 2f32.to_bits()];
+    let (zmin, zmax) = (0f32.to_bits(), 1f32.to_bits());
+    assert_eq!(pastate::fixed_point_range(0, zmin, zmax, inside, true), Ok(None), "inside the format: nothing");
+    assert_eq!(pastate::fixed_point_range(0, zmin, zmax, outside, false), Ok(None), "a float attachment: nothing");
+    assert_eq!(pastate::fixed_point_range(1 << 16, zmin, zmax, inside, true), Ok(None), "the override matters only outside [0, 1]");
+    assert_eq!(pastate::fixed_point_range(0, zmin, zmax, outside, true), Ok(Some([zmin, zmax])));
+    let cut = pastate::clamp_words(0.25f32.to_bits(), 3f32.to_bits(), true);
+    assert_eq!(pastate::fixed_point_range(0, cut[0], cut[1], outside, true), Ok(Some(cut)));
+    assert_eq!(pastate::fixed_point_range(1 << 16, zmin, zmax, outside, true), Err(pastate::note::DEPTH_UNCLAMPED_FIXED));
+    for d in [[(-0.5f32).to_bits(), 0.5f32.to_bits()], [0.5f32.to_bits(), 1.5f32.to_bits()], [f32::NAN.to_bits(), 0.5f32.to_bits()]] {
+        assert!(pastate::depth_outside_unit(d));
+    }
+    assert!(!pastate::depth_outside_unit(inside));
+    // The viewport predicate takes the range for the float attachment's rule once the draw hands it that; the transform itself is exact.
+    assert_eq!(ds::viewport(0x3F, [8f32, 8.0, 8.0, 8.0, 3.0, -1.0].map(f32::to_bits), true, false), Ok([0.0, 0.0, 16.0, 16.0, -1.0, 2.0].map(f32::to_bits)));
+    assert_eq!(ds::viewport(0x3F, [8f32, 8.0, 8.0, 8.0, 3.0, -1.0].map(f32::to_bits), false, false), Err(ds::refusal::VIEWPORT_DEPTH_RANGE), "the predicate's own fixture");
+}
+
+/// Row 19, PA_CL_CLIP_CNTL.CLIP_DISABLE (bit 16): no depth clip and the depth clamped (both Z clip disables), the user planes off; every other bit of the
+/// word is untouched.
+#[test]
+fn covpa2v_clip_disable_is_no_depth_clip_and_a_clamp() {
+    let depth = [0f32.to_bits(), 1f32.to_bits()];
+    let base = 1u32 << 19;
+    // Must change nothing: a word with the bit clear is `clip_word`'s.
+    for w in [0u32, base, base | 3 << 26, base | 1 << 26, base | 1 << 18, base | 0x3F, 0x0408_0000] {
+        assert_eq!(pastate::clip_normal(w, true), pastate::clip_word(w, true), "{w:#x}");
+        assert_eq!(pastate::clip_normal(w, false), pastate::clip_word(w, false), "{w:#x}");
+    }
+    for extra in [0u32, 1 << 26, 1 << 27, 3 << 26, 0x3F, 0x15, 1 << 22, 1 << 18] {
+        let clip = base | 1 << 16 | extra;
+        let n = pastate::clip_normal(clip, true);
+        assert_eq!(n & (1 << 16), 0);
+        assert_eq!(n & 0x3F, 0, "the planes do nothing");
+        assert_eq!(n & (3 << 26), 3 << 26);
+        assert_eq!(n & (1 << 22), clip & (1 << 22), "the other bits stay");
+        let expect_discard = clip & (1 << 22) != 0;
+        let got = ds::clip_volume(n, 0, 0, 1f32.to_bits(), depth);
+        // (The boundary edge flag, bit 18, is cleared for a fill draw and refused by the predicate for any other: `clip_word`.)
+        assert_eq!(got, Ok((true, false, expect_discard)), "{clip:#x}");
+        assert_eq!(ds::clip_volume(clip, 0, 0, 1f32.to_bits(), depth), Err(ds::refusal::CLIP_DISABLED), "the word as written is refused");
+        assert_eq!(ds::clip_plane_bits(n), 0, "no clip distance for a one-sided disable");
+    }
+    // The clamp off (DB_RENDER_OVERRIDE.DISABLE_VIEWPORT_CLAMP) is still the clamp's refusal.
+    assert_eq!(ds::clip_volume(pastate::clip_normal(base | 1 << 16, true), 1 << 16, 0, 1f32.to_bits(), depth), Err(ds::refusal::CLAMP_OFF));
+}
+
+/// Rows 92..95, PA_CL_GB_{VERT,HORZ}_{CLIP,DISC}_ADJ: a factor of at least 1 is no band; below 1 the band is a scissor around the viewport's centre; the
+/// refused forms each have their own name.
+#[test]
+fn covpa2v_guard_band_below_one_is_a_scissor_of_the_band() {
+    let words = [0x28BE8u32, 0x28BEC, 0x28BF0, 0x28BF4];
+    let with = |vc: f32, vd: f32, hc: f32, hd: f32| {
+        let mut r = Regs::new();
+        for (a, v) in words.iter().zip([vc, vd, hc, hd]) {
+            set(&mut r, *a, v.to_bits());
+        }
+        r
+    };
+    // Must change nothing: the factors the saves use, 1.0, and any larger one (infinity included).
+    for g in [1.0f32, 1.5, 8190.0, f32::INFINITY] {
+        assert_eq!(pastate::guard_band(&with(g, g, g, g), false), Ok(pastate::Band::default()), "{g}");
+        assert_eq!(pastate::guard_band(&with(g, g, g, g), true), Ok(pastate::Band::default()), "{g} multisampled");
+    }
+    // Below one: the band, per axis (vertical = y, horizontal = x); the discard band at or above the clip band is no refusal.
+    assert_eq!(pastate::guard_band(&with(0.5, 0.5, 1.0, 1.0), false), Ok(pastate::Band { x: None, y: Some(0.5) }));
+    assert_eq!(pastate::guard_band(&with(1.0, 1.0, 0.25, 0.25), false), Ok(pastate::Band { x: Some(0.25), y: None }));
+    assert_eq!(pastate::guard_band(&with(0.5, 0.75, 0.25, 1.0), false), Ok(pastate::Band { x: Some(0.25), y: Some(0.5) }));
+    assert_eq!(pastate::guard_band(&with(0.0, 0.0, 1.0, 1.0), false), Ok(pastate::Band { x: None, y: Some(0.0) }));
+    // The refusals, each by name: a number that is not one; a discard band inside the clip band or the viewport; a negative factor; multisamples.
+    for (r, name) in [
+        (with(f32::NAN, 1.0, 1.0, 1.0), pastate::note::GUARD_BAND_NAN),
+        (with(1.0, 1.0, 1.0, f32::NAN), pastate::note::GUARD_BAND_NAN),
+        (with(0.5, 0.25, 1.0, 1.0), pastate::note::GUARD_BAND_DISCARD),
+        (with(2.0, 0.99, 1.0, 1.0), pastate::note::GUARD_BAND_DISCARD),
+        (with(1.0, 1.0, 3.0, 0.5), pastate::note::GUARD_BAND_DISCARD),
+        (with(-1.0, -1.0, 1.0, 1.0), ds::refusal::GUARD_BAND),
+        (with(1.0, 1.0, f32::NEG_INFINITY, 1.0), ds::refusal::GUARD_BAND),
+    ] {
+        assert_eq!(pastate::guard_band(&r, false), Err(name));
+    }
+    assert_eq!(pastate::guard_band(&with(0.5, 0.5, 1.0, 1.0), true), Err(pastate::note::GUARD_BAND_MULTISAMPLE));
+    assert_eq!(pastate::guard_band(&with(1.0, 1.0, 0.5, 0.5), true), Err(pastate::note::GUARD_BAND_MULTISAMPLE));
+    // The raster table no longer reads the four words when the draw hands them to `guard_band`; the sealed form with `Handled::NONE` refuses as it did.
+    for (a, v, ok) in [(0x28BE8u32, 0.5f32, false), (0x28BEC, f32::NAN, false), (0x28BF0, 0.1, false), (0x28BF4, 0.99, false), (0x28BE8, 2.0, true)] {
+        let mut r = baseline();
+        set(&mut r, a, v.to_bits());
+        assert_eq!(ds::raster_registers_handled(&r, false, false, false, ds::Handled::PASS_TWO), Ok(()), "{a:#x} = {v}");
+        assert_eq!(ds::raster_registers_handled(&r, false, false, false, ds::Handled::NONE).is_ok(), ok, "{a:#x} = {v}");
+    }
+    // The band as a scissor: a viewport x 100, y 50, 200 wide and 100 high has its centre at (200, 100); half a width 0.5 is 50 pixels, 0.25 is 25.
+    let viewport = [100f32, 50.0, 200.0, 100.0, 0.0, 1.0].map(f32::to_bits);
+    let big = (0, 0, 1920, 1080);
+    assert_eq!(pastate::band_scissor(big, viewport, pastate::Band::default()), big, "no band: the scissor as it is");
+    assert_eq!(pastate::band_scissor(big, viewport, pastate::Band { x: Some(0.5), y: None }), (150, 0, 250, 1080));
+    assert_eq!(pastate::band_scissor(big, viewport, pastate::Band { x: None, y: Some(0.5) }), (0, 75, 1920, 125));
+    assert_eq!(pastate::band_scissor(big, viewport, pastate::Band { x: Some(0.5), y: Some(0.25) }), (150, 87, 250, 112), "pixel centres: the near edge's is covered, the far edge's not");
+    // A flipped viewport (negative height) has the same centre and size; a scissor already inside the band is not widened.
+    let flipped = [100f32, 150.0, 200.0, -100.0, 0.0, 1.0].map(f32::to_bits);
+    assert_eq!(pastate::band_scissor(big, flipped, pastate::Band { x: None, y: Some(0.5) }), (0, 75, 1920, 125));
+    assert_eq!(pastate::band_scissor((160, 80, 240, 120), viewport, pastate::Band { x: Some(0.5), y: Some(0.5) }), (160, 80, 240, 120));
+    // A zero band keeps no pixel centre but an exact hit.
+    let (x0, _, x1, _) = pastate::band_scissor(big, viewport, pastate::Band { x: Some(0.0), y: None });
+    assert_eq!(x1 - x0, 0);
+}
+
+/// Rows 21, 22 and 23, PA_CL_CLIP_CNTL.DIS_CLIP_ERR_DETECT (bit 20), DX_LINEAR_ATTR_CLIP_ENA (bit 24) and VTE_VPORT_PROVOKE_DISABLE (bit 25): every value of
+/// each is taken by the raster table; the census lines name the states with a result Vulkan's state does not carry exactly or no effect.
+#[test]
+fn covpa2v_clip_bits_are_free_and_counted() {
+    for (row, addr, lo) in [("ctx-0525", 0x28810u32, 20u32), ("ctx-0528", 0x28810, 24), ("ctx-0529", 0x28810, 25), ("ctx-0910", 0x28BE4, 0)] {
+        let f = field(row);
+        assert_eq!((f.addr, f.lo, f.bits, f.kind), (addr, lo, 1, Kind::Free), "{row}");
+        for v in 0..2 {
+            for spi in [0x2u32, 0x70, 0x1302] {
+                let mut r = baseline();
+                put(&mut r, f, v);
+                set(&mut r, pastate::SPI_PS_INPUT_ENA, spi);
+                assert_eq!(ds::raster_registers(&r, true, true), Ok(()), "{row} = {v} spi {spi:#x}");
+            }
+        }
+    }
+    let notes = |clip: u32, spi: u32, vs_out: u32| {
+        let mut n = Vec::new();
+        pastate::clip_notes(clip, spi, vs_out, &mut n);
+        n
+    };
+    // The game's words count nothing: DX_LINEAR set (RADV's value) or no linear input; no other bit.
+    assert!(notes(0x0408_0000, 0x302, 0).is_empty());
+    assert!(notes(0x0008_0000, 0x302, 0).is_empty(), "DX_LINEAR_ATTR_CLIP_ENA clear with no linear input");
+    assert!(notes(0x0008_0000, 0x70, 0x0124_0000).len() == 1);
+    // Each bit alone.
+    assert_eq!(notes(1 << 20, 0x2, 0), [pastate::note::CLIP_ERROR_DETECT]);
+    assert_eq!(notes(1 << 16, 0x2, 0), [pastate::note::CLIP_DISABLED_W]);
+    assert!(notes(0x0100_0000, 0x10, 0).is_empty(), "DX_LINEAR set with a linear input: Vulkan's rule exactly");
+    assert_eq!(notes(0, 0x10, 0), [pastate::note::LINEAR_ATTR_CLIP_SPACE]);
+    assert_eq!(notes(0, 0x20, 0), [pastate::note::LINEAR_ATTR_CLIP_SPACE]);
+    assert_eq!(notes(0, 0x40, 0), [pastate::note::LINEAR_ATTR_CLIP_SPACE]);
+    // The provoke bit counts only with a vertex stage that writes the viewport index (PA_CL_VS_OUT_CNTL bits 19 and 21).
+    assert!(notes(1 << 25, 0x2, 0).is_empty(), "no viewport index: every vertex uses viewport 0");
+    assert_eq!(notes(1 << 25 | 1 << 24, 0x2, 1 << 19 | 1 << 21), [pastate::note::VTE_VIEWPORT_PER_VERTEX]);
+    assert!(notes(1 << 24, 0x2, 1 << 19 | 1 << 21).is_empty(), "the bit clear: the default provoking vertex's index");
+}
+
+// ---------------------------------------------------------------------------------------------
+// covpa2v2: the second forms of the rasterizer state.
+// ---------------------------------------------------------------------------------------------
+
+fn rig_area() -> (u32, u32) {
+    (1920, 1080)
+}
+
+fn rig_regs(vte: u32, clip: u32) -> Regs {
+    let mut r = baseline();
+    set(&mut r, 0x28818, vte);
+    set(&mut r, 0x28810, clip);
+    put_viewport(&mut r, 0, [960.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+    for k in 0..24 {
+        set(&mut r, 0x285BC + 4 * k, (k as f32 + 1.0).to_bits());
+    }
+    set(&mut r, 0x2861C, 0.25f32.to_bits());
+    r
+}
+
+fn rig_form(r: &Regs, offer: Offer) -> Result<PaForm, &'static str> {
+    let clip_n = pastate::clip_normal(r.ctx[(0x28810 - 0x28000) as usize / 4], true);
+    let g = pastate::geometry(r, 0, rig_area(), || true);
+    pastate::pa_form(r, clip_n, &g, false, || offer)
+}
+
+fn full_offer() -> Offer {
+    Offer { clip_distance: true, cull_distance: true, max_clip: 8, max_cull: 8, max_combined: 8, ..Offer::default() }
+}
+
+use super::pastate::PaForm;
+use rdna::translate::posexport::Offer;
+
+/// Rows COVPA-0013..0018 and 0024: each user plane enable alone, the cull-only bit, CLIP_DISABLE, a device with too few distances (the draw's own enables are then the planes
+/// declared, else a named stop), and the draw with none of them (must change nothing: the default form).
+#[test]
+fn covpa2v2_user_planes_every_enable_bit_cull_only_and_clip_disable() {
+    for k in 0..6u32 {
+        let r = rig_regs(0x43F, 0x0408_0000 | 1 << k);
+        let f = rig_form(&r, full_offer()).unwrap();
+        assert_eq!(f.ucp, 0x3F, "plane {k}: one form serves every enable");
+        assert!(!f.prog_near && !f.xform && !f.persp_off);
+        // Eight clip distances in all: the two Z planes and six user planes fit exactly.
+        let tight = Offer { max_clip: 8, max_combined: 8, ..full_offer() };
+        assert_eq!(rig_form(&r, tight).unwrap().ucp, 0x3F);
+        // Six: the draw's own enable (one plane) is declared instead.
+        let small = Offer { max_clip: 6, max_combined: 6, ..full_offer() };
+        assert_eq!(rig_form(&r, small).unwrap().ucp, 1 << k, "plane {k}: the draw's own enable");
+        // None fits: the device's named stop.
+        let none = Offer { max_clip: 2, max_combined: 2, ..full_offer() };
+        assert_eq!(rig_form(&r, none), Err(pastate::form_refusal::DEVICE_MAX_CLIP));
+        let off = Offer { clip_distance: false, ..full_offer() };
+        assert_eq!(rig_form(&r, off), Err(pastate::form_refusal::DEVICE_CLIP));
+    }
+    // The cull-only bit: the planes are cull distances.
+    let r = rig_regs(0x43F, 0x0408_0000 | 1 << 17 | 1);
+    assert_eq!(rig_form(&r, full_offer()).unwrap().ucp, 0xBF);
+    assert_eq!(rig_form(&r, Offer { cull_distance: false, ..full_offer() }), Err(pastate::form_refusal::DEVICE_CULL));
+    // CLIP_DISABLE (bit 16): the clipper is off, so no user plane clips (`clip_normal`).
+    let r = rig_regs(0x43F, 0x0408_0000 | 1 << 16 | 0x3F);
+    assert_eq!(rig_form(&r, full_offer()).unwrap().ucp, 0);
+    // Must change nothing: none of the states is the default form, which the translator keeps byte for byte.
+    let r = rig_regs(0x43F, 0x0408_0000);
+    assert_eq!(rig_form(&r, full_offer()), Ok(PaForm::default()));
+    assert_eq!(rig_form(&r, Offer::default()), Ok(PaForm::default()), "a device with nothing: no form, no stop");
+}
+
+/// Row COVPA-0024: ZCLIP_PROG_NEAR_ENA (bit 28) with the near plane on is the programmable near plane; with ZCLIP_NEAR_DISABLE (bit 26) it is not; the plane's distance is not a number: named.
+#[test]
+fn covpa2v2_prog_near_every_combination() {
+    for (clip, want) in [(0x0008_0000u32 | 1 << 28, true), (0x0008_0000 | 1 << 28 | 1 << 26, false), (0x0008_0000 | 1 << 27 | 1 << 28, true), (0x0008_0000, false)] {
+        let f = rig_form(&rig_regs(0x43F, clip), full_offer()).unwrap();
+        assert_eq!(f.prog_near, want, "clip {clip:#x}");
+    }
+    let mut r = rig_regs(0x43F, 0x0008_0000 | 1 << 28);
+    set(&mut r, 0x2861C, f32::NAN.to_bits());
+    assert_eq!(rig_form(&r, full_offer()), Err(pastate::form_refusal::PROG_NEAR_NOT_FINITE));
+    // The sealed clip word the draw hands the predicates: Vulkan's depth clip off, the clamp on, the programmable enable cleared.
+    let kept = pastate::clip_for_form(0x0008_0000 | 1 << 28, PaForm { prog_near: true, ..PaForm::default() });
+    assert_eq!(kept & (3 << 26), 3 << 26);
+    assert_eq!(kept & (1 << 28), 0);
+    // Without a form: untouched.
+    assert_eq!(pastate::clip_for_form(0x0408_0000, PaForm::default()), 0x0408_0000);
+}
+
+/// Rows COVPA-0039..0041: VTX_XY_FMT (bit 8), VTX_Z_FMT (bit 9) and VTX_W0_FMT (bit 10) in every combination. The words RADV writes (0x43F) change nothing; every other
+/// combination of the format bits is the position transform on the render area.
+#[test]
+fn covpa2v2_vertex_formats_every_combination() {
+    for fmt in 0..8u32 {
+        let vte = 0x3F | (fmt & 1) << 8 | (fmt >> 1 & 1) << 9 | (fmt >> 2 & 1) << 10;
+        let r = rig_regs(vte, 0x0408_0000);
+        let g = pastate::geometry(&r, 0, rig_area(), || true);
+        let plain = vte & 0x300 == 0 && vte & 0x400 != 0;
+        assert_eq!(g.xform.is_some(), !plain, "vte {vte:#x}");
+        let f = rig_form(&r, full_offer()).unwrap();
+        assert_eq!(f.xform, !plain);
+        assert_eq!(f.xy_clip, vte & 0x100 != 0, "xy planes only for the window-space xy format");
+        if !plain {
+            // The viewport the transform hands Vulkan is the render area, depth 0 to 1.
+            assert_eq!(g.words.map(f32::from_bits), [960.0, 960.0, 540.0, 540.0, 1.0, 0.0], "vte {vte:#x}");
+        }
+    }
+    // Must change nothing: RADV's word.
+    let r = rig_regs(0x43F, 0x0408_0000);
+    assert_eq!(rig_form(&r, full_offer()), Ok(PaForm::default()));
+    // CLIP_DISABLE: no x and y planes.
+    let r = rig_regs(0x73F, 0x0408_0000 | 1 << 16);
+    assert!(!rig_form(&r, full_offer()).unwrap().xy_clip);
+}
+
+/// Rows COVPA-0007 and 0009: a mirrored x and a zero scale of a primitive with a length are the transform; a zero scale of a plain triangle still draws nothing.
+#[test]
+fn covpa2v2_mirror_and_zero_scale_take_the_transform() {
+    let mut r = rig_regs(0x43F, 0x0408_0000);
+    put_viewport(&mut r, 0, [-960.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+    assert!(pastate::geometry(&r, 0, rig_area(), || true).xform.is_some(), "negative XSCALE");
+    put_viewport(&mut r, 0, [0.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+    let g = pastate::geometry(&r, 0, rig_area(), || true);
+    assert!(g.xform.is_none() && g.discard.is_some(), "a plain triangle with a zero scale draws nothing");
+    let g = pastate::geometry(&r, 0, rig_area(), || false);
+    assert!(g.xform.is_some() && g.discard.is_none(), "a line or point with a zero scale takes the transform");
+}
+
+/// Rows COVPA-0007 and 0009 under the conservative overestimate mode (covpa2v3): the zero x or y scale of any primitive is the vertex form's transform on the render area
+/// (no more `viewport_scale_unusable`), with the degenerate primitives named for the device (`pastate::degenerate`); the underestimate keeps the refusal; with the mode off
+/// nothing changes (a plain triangle draws nothing, a line takes the transform with no degenerate request).
+#[test]
+fn covpa2v3_zero_scale_under_overestimate_is_the_transform_with_a_device_request() {
+    let mut over = rig_regs(0x43F, 0x0408_0000);
+    set(&mut over, 0x28C4C, pastate::OVER_WORD);
+    set(&mut over, 0x28804, 4 << 24);
+    set(&mut over, 0x28BE0, 1 << 4);
+    let mut under = rig_regs(0x43F, 0x0408_0000);
+    set(&mut under, 0x28C4C, pastate::UNDER_WORD);
+    set(&mut under, 0x28804, 4 << 24);
+    set(&mut under, 0x28BE0, 1 << 4);
+    let off = rig_regs(0x43F, 0x0408_0000);
+    for (word, label) in [(0usize, "x"), (2, "y")] {
+        let mut w = [-960.0f32, 960.0, -540.0, 540.0, 0.5, 0.5];
+        w[0] = 960.0;
+        w[word] = 0.0;
+        let area = rig_area();
+        for r in [&over, &under, &off] {
+            let mut r = r.clone();
+            put_viewport(&mut r, 0, w);
+            r.set(Space::Uc, 0x242, 4);
+            set(&mut r, 0x28814, 0);
+            let kind = pastate::conservative(&r);
+            let g = pastate::geometry(&r, 0, area, || pastate::plain_triangles(&r));
+            match kind {
+                Ok(pastate::Conservative::Over) => {
+                    assert!(g.xform.is_some() && g.discard.is_none(), "{label}: overestimate takes the transform");
+                    let tri = |topology, polygon| pastate::degenerate(&g, pastate::Conservative::Over, topology, polygon);
+                    use ash::vk::{PolygonMode as P, PrimitiveTopology as T};
+                    assert_eq!(tri(T::TRIANGLE_LIST, P::FILL), pastate::Degenerate::Triangles);
+                    assert_eq!(tri(T::TRIANGLE_STRIP, P::FILL), pastate::Degenerate::Triangles);
+                    assert_eq!(tri(T::TRIANGLE_LIST, P::LINE), pastate::Degenerate::Lines);
+                    assert_eq!(tri(T::TRIANGLE_LIST, P::POINT), pastate::Degenerate::None);
+                    assert_eq!(tri(T::LINE_LIST, P::FILL), pastate::Degenerate::Lines);
+                    assert_eq!(tri(T::LINE_STRIP, P::FILL), pastate::Degenerate::Lines);
+                    assert_eq!(tri(T::POINT_LIST, P::FILL), pastate::Degenerate::None);
+                    assert_eq!(pastate::degenerate(&g, pastate::Conservative::Off, T::TRIANGLE_LIST, P::FILL), pastate::Degenerate::None, "no overestimate");
+                    assert_eq!(pastate::degenerate(&g, pastate::Conservative::Under, T::TRIANGLE_LIST, P::FILL), pastate::Degenerate::None, "underestimate");
+                }
+                Ok(pastate::Conservative::Under) => {
+                    assert!(g.xform.is_none() && g.discard.is_none(), "{label}: the underestimate keeps the viewport's refusal");
+                }
+                _ => assert!(g.xform.is_none() && g.discard.is_some(), "{label}: a plain triangle with the mode off draws nothing"),
+            }
+        }
+        // A nonzero scale asks nothing, whatever the mode.
+        let mut r = over.clone();
+        put_viewport(&mut r, 0, [960.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+        let g = pastate::geometry(&r, 0, area, || false);
+        assert_eq!(pastate::degenerate(&g, pastate::Conservative::Over, ash::vk::PrimitiveTopology::TRIANGLE_LIST, ash::vk::PolygonMode::FILL), pastate::Degenerate::None);
+        // A mirrored x under the overestimate: the transform, but no degenerate primitive.
+        put_viewport(&mut r, 0, [-960.0, 960.0, -540.0, 540.0, 0.5, 0.5]);
+        let g = pastate::geometry(&r, 0, area, || false);
+        assert!(g.xform.is_some());
+        assert_eq!(pastate::degenerate(&g, pastate::Conservative::Over, ash::vk::PrimitiveTopology::TRIANGLE_LIST, ash::vk::PolygonMode::FILL), pastate::Degenerate::None);
+    }
+}
+
+/// Row COVPA-0029: PERSP_CORR_DIS with a perspective barycentric input; the sealed assembly check sees the word without the bit.
+#[test]
+fn covpa2v2_persp_off_needs_the_linear_form() {
+    let mut r = baseline();
+    set(&mut r, 0x28814, 1 << 20);
+    set(&mut r, 0x286CC, 0x2);
+    assert!(pastate::persp_off(&r));
+    set(&mut r, 0x286CC, 0x10);
+    assert!(!pastate::persp_off(&r), "a linear barycentric input only: the bit reads nothing");
+    set(&mut r, 0x28814, 0);
+    set(&mut r, 0x286CC, 0x2);
+    assert!(!pastate::persp_off(&r), "bit clear: nothing");
+    let served = PaForm { persp_off: true, ..PaForm::default() };
+    assert_eq!(pastate::mode_for_form(1 << 20 | 5, served), 5);
+    assert_eq!(pastate::mode_for_form(1 << 20 | 5, PaForm::default()), 1 << 20 | 5);
+}
+
+/// The block the draw writes is the layout the translator reads (`rdna::translate::VF_*`).
+#[test]
+fn covpa2v2_block_layout_is_the_translators() {
+    use rdna::translate::{VERTEX_FORM_DWORDS, VF_CONTROL, VF_NEAR_A, VF_NEAR_B, VF_PLANES, VF_TARGET, VF_VIEWPORT, VF_VTE};
+    let r = rig_regs(0x73F, 0x0008_0000 | 1 << 2 | 1 << 28);
+    let form = rig_form(&r, full_offer()).unwrap();
+    let g = pastate::geometry(&r, 0, rig_area(), || true);
+    let clip_n = pastate::clip_normal(0x0008_0000 | 1 << 2 | 1 << 28, true);
+    let b = pastate::vertex_block(&r, form, clip_n, rig_area(), &g, false);
+    assert_eq!(b.len() as u32, VERTEX_FORM_DWORDS);
+    assert_eq!(f32::from_bits(b[VF_PLANES as usize + 4 * 2]), 9.0, "plane 2's first word");
+    assert_eq!(b[VF_CONTROL as usize], 1 << 2 | 1 << 6, "plane 2 acts; the xy planes");
+    assert_eq!((f32::from_bits(b[VF_NEAR_A as usize]), f32::from_bits(b[VF_NEAR_B as usize])), (1.0, -0.25));
+    assert_eq!(b[VF_VTE as usize], 0x73F);
+    assert_eq!(f32::from_bits(b[VF_VIEWPORT as usize]), 960.0);
+    assert_eq!(f32::from_bits(b[VF_TARGET as usize]), 2.0 / 1920.0);
+    // A draw with no form writes a zero block (the layout's size is the translator's).
+    let zero = pastate::vertex_block(&r, PaForm::default(), clip_n, rig_area(), &pastate::geometry(&rig_regs(0x43F, 0), 0, rig_area(), || true), false);
+    assert_eq!(zero[VF_VTE as usize], 0);
+}
+
+/// The draw with none of the new state asks for no form and notes nothing.
+#[test]
+fn covpa2v2_no_new_state_no_form() {
+    let r = rig_regs(0x43F, 0x0408_0000);
+    assert_eq!(rig_form(&r, full_offer()), Ok(PaForm::default()));
+    let mut n = Vec::new();
+    pastate::form_notes(&r, rig_area(), &mut n);
+    assert!(n.is_empty(), "{n:?}");
+    let r = rig_regs(0x43F, 0x0408_0000 | 1);
+    pastate::form_notes(&r, rig_area(), &mut n);
+    assert!(n.is_empty() || n == [pastate::form_note::UCP_WITH_OWN_CLIP]);
 }

@@ -132,6 +132,7 @@ fn spec(resources: Vec<ResSpec>) -> Spec {
         ps_words: rdna::translate::PsWords::default(),
         vs_out: None,
         ps_out: rdna::translate::psout::PsOut::default(),
+        pa_form: Default::default(),
     }
 }
 

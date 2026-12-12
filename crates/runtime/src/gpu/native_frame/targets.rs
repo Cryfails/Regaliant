@@ -849,7 +849,11 @@ fn draw_fields_into(regs: &Regs, colors: &[Option<ColorTarget>; MAX_COLOR], fact
     // DB_EQAA (0x28804): the one-sample rule admits the intersection hint with the EQAA fields clear.
     // The multisampled draw's settings are checked by `msaa::decide`.
     if log2 == Some(0) && (any_color || ctx(regs, 0x28040) & 3 != 0 || ctx(regs, 0x28044) & 1 != 0) {
-        if let Err(name) = super::msaa::eqaa_single(ctx(regs, 0x28804)) { refuse(name)?; }
+        // OVERRASTERIZATION_AMOUNT (26:24) beside the conservative mode RADV writes it with (`pastate::conservative` requires the 4 of RADV's overestimate and underestimate
+        // states, `radv_emit_msaa_state`) is that mode's companion word, served by Vulkan's conservative rasterization state; with no such mode it is refused as before.
+        let eqaa = ctx(regs, 0x28804);
+        let eqaa = if eqaa & (7 << 24) != 0 && super::pastate::conservative(regs).is_ok_and(|c| c != super::pastate::Conservative::Off) { eqaa & !(7 << 24) } else { eqaa };
+        if let Err(name) = super::msaa::eqaa_single(eqaa) { refuse(name)?; }
     }
     if ctx(regs, 0x28064) & 7 != 0 {
         refuse(refusal::VRS_UNSUPPORTED)?;

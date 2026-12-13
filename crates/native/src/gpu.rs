@@ -3658,7 +3658,7 @@ fn with_source_extension(spirv: &[u32], text: &str) -> Option<Vec<u32>> {
 pub fn device_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
     let d = decl();
     let mut code = std::borrow::Cow::Borrowed(spirv);
-    if d.max_reconv {
+    if d.max_reconv && max_reconv_stage_ok(spirv) {
         if let Some(v) = declare_max_reconvergence(&code) {
             code = std::borrow::Cow::Owned(v);
         }
@@ -3669,6 +3669,36 @@ pub fn device_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
         }
     }
     code
+}
+
+/// `DS_NATIVE_MAX_RECONV_STAGES=compute|graphics` (diagnosis, 2026-12-13: the RTX 50 path's colours
+/// at the tutorial's lightning): where maximal reconvergence is declared, only on the compute
+/// modules or only on the others (by the first entry point's execution model); all by default.
+fn max_reconv_stage_ok(spirv: &[u32]) -> bool {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let want = *V.get_or_init(|| match std::env::var("DS_NATIVE_MAX_RECONV_STAGES").ok().as_deref() {
+        Some("compute") => 1,
+        Some("graphics") => 2,
+        _ => 0,
+    });
+    if want == 0 {
+        return true;
+    }
+    const OP_ENTRY_POINT: u32 = 15;
+    const GL_COMPUTE: u32 = 5;
+    let mut i = 5;
+    while i < spirv.len() {
+        let (wc, op) = ((spirv[i] >> 16) as usize, spirv[i] & 0xffff);
+        if wc == 0 {
+            return true;
+        }
+        if op == OP_ENTRY_POINT && i + 1 < spirv.len() {
+            let compute = spirv[i + 1] == GL_COMPUTE;
+            return compute == (want == 1);
+        }
+        i += wc;
+    }
+    true
 }
 
 /// `spirv` with the SPV_KHR_maximal_reconvergence extension and every entry point declaring

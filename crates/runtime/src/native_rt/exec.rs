@@ -7140,6 +7140,37 @@ pub(super) fn take_frame_dump_request() -> bool {
     FRAME_DUMP_REQ.swap(false, Ordering::Relaxed)
 }
 
+/// `DS_NATIVE_DUMP_AFTER=<hash>[:<flips>]` (diagnosis): a frame dump `<flips>` flips (1 by default)
+/// after the frame of the program's first dispatch, at whatever flip a run reaches it: an effect's
+/// first frames dumped where they come (2026-12-13: the colours after a new effect's first use).
+/// With `:0` every frame's images are recorded until then (`dump_rolling`), and the frame holding
+/// the program's first dispatch is dumped at its own flip, the frame after it too.
+fn dump_after() -> Option<(u64, u64)> {
+    static V: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_DUMP_AFTER").ok()?;
+        let (h, n) = v.split_once(':').unwrap_or((v.as_str(), "1"));
+        Some((u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()?, n.trim().parse().ok()?))
+    })
+}
+
+/// The flip whose tick asks for `dump_after`'s dump (0: not met yet, `u64::MAX`: asked).
+static DUMP_AFTER_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Set once `dump_after`'s rolling record (`:0`) has dumped its frame.
+static ROLL_DONE: AtomicBool = AtomicBool::new(false);
+
+/// `DS_NATIVE_DUMP_AFTER=<hash>:0` and its frame not dumped yet: every frame's images recorded
+/// (`Images::frame_dump_tick`), its programs' list left out (a line formatted for every op).
+pub(super) fn dump_rolling() -> bool {
+    matches!(dump_after(), Some((_, 0))) && !ROLL_DONE.load(Ordering::Relaxed)
+}
+
+/// `dump_rolling`'s frame dumped.
+pub(super) fn roll_done() {
+    ROLL_DONE.store(true, Ordering::Relaxed);
+}
+
 /// Set while the title's flips are in `fliplog_from`'s window.
 static FLIPLOG_ON: AtomicBool = AtomicBool::new(false);
 
@@ -19807,6 +19838,11 @@ impl Run {
                         crate::warn!("native exec: blocks the GPU compressed not fed: {e}");
                     }
                     tp[5] += ti.elapsed();
+                    let at = DUMP_AFTER_AT.load(Ordering::Relaxed);
+                    if at != 0 && at != u64::MAX && self.flips >= at {
+                        DUMP_AFTER_AT.store(u64::MAX, Ordering::Relaxed);
+                        FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
+                    }
                     { let lx = self.k.sync(); lx.img.samplers_follow(&mut lx.ex); lx.img.frame_dump_tick(&mut lx.ex, self.flips); }
                     super::upscale::jitter_follow();
                     let cmps = std::mem::take(&mut *CMP_MIRROR_REQ.lock());
@@ -23385,6 +23421,16 @@ impl Lister {
                     }
                 }
                 self.stats.ow_seen = self.stats.ow_prod;
+            }
+        }
+        if let Some((h, after)) = dump_after() {
+            if d.prog.hash == h && DUMP_AFTER_AT.load(Ordering::Relaxed) == 0 {
+                DUMP_AFTER_AT.store(self.flips + after, Ordering::Relaxed);
+                if after == 0 {
+                    crate::info!("native exec: dump after {h:016x}: its first dispatch after flip {}, its frame dumped at the next flip and the frame after it too", self.flips);
+                } else {
+                    crate::info!("native exec: dump after {h:016x}: its first dispatch after flip {}, the frame after flip {} dumped", self.flips, self.flips + after);
+                }
             }
         }
         if continuous() && !d.prog.layout.handles.is_empty() {

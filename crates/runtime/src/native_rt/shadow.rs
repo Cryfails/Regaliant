@@ -1602,6 +1602,19 @@ pub(super) fn gpu_loads_on() -> bool {
 /// `DS_NATIVE_DOM_NEST_KINDS` the stages nested (`c`, `p`, `v`; all by default),
 /// `DS_NATIVE_DOM_NEST_SKIP=<hash>[,<hash>...]` programs left flat, and
 /// `DS_NATIVE_DOM_NEST_HALF=<bit>:<0|1>` only programs whose hash has that bit so.
+/// `DS_NATIVE_PORTABLE_KEEP=<hash>+...` (diagnosis, 2026-12-13: the RTX 50 path's colours at the
+/// tutorial's lightning): on a device not checked for the lane modes, these compute programs (main's
+/// code hash, `shaders::hash_words`) keep the modes main's lists give them instead of the portable
+/// ones; `all` keeps them for every program.
+fn portable_keep(mh: u64) -> bool {
+    static V: OnceLock<(bool, Vec<u64>)> = OnceLock::new();
+    let (all, list) = V.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_PORTABLE_KEEP").unwrap_or_default();
+        (v.trim() == "all", v.split(['+', ',']).filter_map(|h| u64::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()).collect())
+    });
+    *all || list.contains(&mh)
+}
+
 pub(super) fn dom_nest_for(kind: u8, hash: u64) -> bool {
     struct Sel {
         on: bool,
@@ -1708,7 +1721,7 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
         // (Only where native's device takes them, `native::gpu::decl`: on a design they were
         // not seen right on, every compute program in the mode its code alone gives. Main's own
         // check never runs in alone mode, so its lists applied on every card until 2026-12-07.)
-        if !::native::gpu::decl().checked {
+        if !::native::gpu::decl().checked && !portable_keep(mh) {
             spec.per_lane = false;
             spec.lane_votes = false;
             spec.lockstep_off = false;

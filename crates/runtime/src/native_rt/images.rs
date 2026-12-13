@@ -566,6 +566,9 @@ pub struct Reg {
     /// written beside `probe.txt` as `probe-<op>-<base>-<format>-<w>x<h>x1.bin` (`dumppng.py`
     /// reads them): what a pass added where the dump's own images were cleared by the frame's end.
     probe_saves: Vec<(String, Vec<u8>)>,
+    /// `DS_NATIVE_SNAP` (diagnosis): copies of images made on the GPU after the ops of a dumped
+    /// frame that name their bases (`probe_after`), each with its op, written with the dump.
+    snaps: Vec<(usize, ImageKey, NImage)>,
     import_release: Vec<(u64, u64)>,
     /// Images of the executor's own made when main had no image of theirs to share yet (or one
     /// in memory not exported), tried again at the flips (`promote`), with the tries so far.
@@ -1032,6 +1035,18 @@ fn probe_cfg() -> Option<&'static (f32, f32, f32, f32, Vec<u64>)> {
     .as_ref()
 }
 
+/// `DS_NATIVE_SNAP=<base>+<base>...` (diagnosis, 2026-12-13: the opening lightning's colour
+/// blocks): in a frame dump, after every op whose line names one of those bases with its format
+/// and size (a draw's targets), the executor's image there copied on the GPU, with no wait for it
+/// (`DS_NATIVE_PROBE` waits for the GPU after every op, which hides a race), the copies written
+/// with the dump as `snap-<op>-<base>-<format>-<w>x<h>x1.bin` (at most 24 a dump).
+fn snap_cfg() -> &'static [u64] {
+    static V: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        std::env::var("DS_NATIVE_SNAP").ok().map(|s| s.split(['+', ',', ':']).filter_map(|b| u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default()
+    })
+}
+
 /// `DS_NATIVE_WATCH_INIT=<base>+<base>...` (diagnosis): how the executor's images at those bases
 /// get contents other than the GPU's work, each with the title's flip: made (over main's memory,
 /// with main's bytes as they stand, or its own), filled from main's cache (each piece's largest
@@ -1291,7 +1306,7 @@ impl Reg {
 
     /// A dispatch or draw of the frame being dumped (`native dumpframe`), for its `programs.txt`.
     pub fn note_frame_op(&mut self, line: impl FnOnce() -> String) {
-        if (self.frame_touched.is_some() || frame_lists().is_some()) && self.frame_progs.len() < 200_000 {
+        if ((self.frame_touched.is_some() && !super::exec::dump_rolling()) || frame_lists().is_some()) && self.frame_progs.len() < 200_000 {
             self.frame_progs.push(line());
         }
     }
@@ -1299,8 +1314,41 @@ impl Reg {
     /// After a draw or dispatch of the frame being dumped (`DS_NATIVE_PROBE`): the probed boxes
     /// read, each change noted with the op (the last one `note_frame_op` took).
     pub fn probe_after(&mut self, ex: &mut Exec) {
-        if self.frame_touched.is_none() {
+        // (`DS_NATIVE_DUMP_AFTER=<hash>:0` records every frame: neither probes nor copies there.)
+        if self.frame_touched.is_none() || super::exec::dump_rolling() {
             return;
+        }
+        let snap = snap_cfg();
+        if !snap.is_empty() && self.snaps.len() < 24 {
+            if let Some(line) = self.frame_progs.last() {
+                let op = self.frame_progs.len() - 1;
+                let keys: Vec<ImageKey> = self
+                    .images
+                    .keys()
+                    .filter(|k| snap.contains(&k.base) && !block_format(k.format) && !crate::gpu::images::is_depth(k.format) && line.contains(&format!("{:#x} {:?} {}x{} ", k.base, k.format, k.width, k.height)))
+                    .copied()
+                    .collect();
+                for k in keys {
+                    if self.snaps.len() >= 24 {
+                        break;
+                    }
+                    let made = {
+                        let src = &self.images[&k].n;
+                        let desc = ::native::exec::ImageDesc { levels: 1, ..src.desc };
+                        ex.make_image(&desc).and_then(|dst| match ex.copy_blocks(src, &dst, 1, 1) {
+                            Ok(()) => Ok(dst),
+                            Err(e) => {
+                                ex.retire_image(dst, Vec::new());
+                                Err(e)
+                            }
+                        })
+                    };
+                    match made {
+                        Ok(dst) => self.snaps.push((op, k, dst)),
+                        Err(e) => self.probe_lines.push(format!("op {op}: no copy of {:#x} {:?} {}x{} ({e})", k.base, k.format, k.width, k.height)),
+                    }
+                }
+            }
         }
         let Some((x0, x1, y0, y1, bases)) = probe_cfg() else { return };
         let mut keys: Vec<ImageKey> = self.images.keys().filter(|k| bases.contains(&k.base) && !block_format(k.format)).copied().collect();
@@ -4902,6 +4950,22 @@ impl Reg {
             }
             self.frame_prev = (cur, now);
         }
+        // (`DS_NATIVE_DUMP_AFTER=<hash>:0`: every frame recorded, the one that held the program's
+        // first dispatch dumped at its own flip and the next frame recorded as a dump of its own.)
+        let mut roll_dump = false;
+        if super::exec::dump_rolling() {
+            if super::exec::take_frame_dump_request() {
+                roll_dump = true;
+                super::exec::roll_done();
+            } else {
+                self.frame_touched = Some((Vec::new(), HashMap::default()));
+                self.frame_progs.clear();
+                self.probe_lines.clear();
+                self.probe_saves.clear();
+                self.probe_last.clear();
+                return;
+            }
+        }
         if let Some((order, by)) = self.frame_touched.take() {
             let Some(dir) = crate::run_dir() else { return };
             let dir = dir.join(format!("frame-{flip}"));
@@ -4956,8 +5020,22 @@ impl Reg {
             for (name, b) in std::mem::take(&mut self.probe_saves) {
                 let _ = std::fs::write(dir.join(name), b);
             }
+            for (op, key, img) in std::mem::take(&mut self.snaps) {
+                let len = Exec::level_bytes(&img, 0, 1, unit_of(key.format));
+                match ex.read_level(&img, 0, 0, 1, len) {
+                    Ok(b) => {
+                        let _ = std::fs::write(dir.join(format!("snap-{op:04}-{:x}-{:?}-{}x{}x1.bin", key.base, key.format, key.width, key.height)), &b);
+                    }
+                    Err(e) => crate::warn!("native exec: frame dump: the copy after op {op} not read: {e}"),
+                }
+                ex.retire_image(img, Vec::new());
+            }
             self.probe_last.clear();
             crate::info!("native exec: frame dump at flip {flip}: {n} images ({} MiB) in {}", bytes >> 20, dir.display());
+            if roll_dump {
+                self.frame_touched = Some((Vec::new(), HashMap::default()));
+                crate::info!("native exec: frame dump: the frame after flip {flip} recorded");
+            }
             return;
         }
         let clears = super::exec::take_clear_images_request();

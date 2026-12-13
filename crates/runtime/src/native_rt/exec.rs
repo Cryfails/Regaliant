@@ -24609,10 +24609,10 @@ fn run(rx: Receiver<Msg>) {
         std::thread::sleep(Duration::from_millis(50));
     }
     // (The pipeline store's device: the driver's own cache off for it where the driver lets it
-    // be, the store holding what it would, NATIVE-DESIGN.md 9 step 3.)
-    if crate::paths().root.is_some() {
-        ::native::store::set_device_for_store();
-    }
+    // be, the store holding what it would, NATIVE-DESIGN.md 9 step 3. A player's install too:
+    // until 2026-12-13 only a checkout's game opened its store, so a player's compiled every
+    // pipeline in play with the launcher's preparation unread.)
+    ::native::store::set_device_for_store();
     // (With DLSS's additions where the upscalers' folder has its files: `upscale::make_device`.)
     let ex = match super::upscale::make_device().and_then(|mut g| {
         // (The performance overlay's card, `perfhud`: NVML's device matched by it, and its video
@@ -24620,9 +24620,11 @@ fn run(rx: Receiver<Msg>) {
         crate::perfhud::set_device(unsafe { g.instance.get_physical_device_properties(g.pdev) }.vendor_id, g.device_uuid);
         let _ = super::BUDGET.set(g.budget());
         crate::info!("native exec: the Vulkan devices: {}; the executor's: {}; the wave as one subgroup (NATIVE-DESIGN.md 10): {}", g.devices, g.name, if ::native::gpu::WAVE_SG.load(Ordering::Relaxed) { "on" } else { "off" });
-        // (Its pipelines kept in the checkout's local-data, never a player's folder: a new area's
-        // first checked frame made ~125 of them in 136 s after a driver update.)
-        if crate::paths().root.is_some() {
+        // (Its pipelines, translations and kept variants in `native_cache()`: a checkout's
+        // local-data, a player's shaders folder, where the launcher's preparation makes them.
+        // Until 2026-12-13 a checkout's alone, as when native ran from a checkout alone,
+        // 2026-11-27: a player's game compiled every pipeline in play, freezing for seconds.)
+        {
             // (A file over `DS_NATIVE_PCACHE_MAX_MIB`, 512 by default, not read: the cache started
             // empty and the file replaced by this run's pipelines at its first save. At 2.06 GB it was
             // read whole at the start and held whole at every save, eight a boot, 2 GB each time at

@@ -50,7 +50,7 @@ pub fn open(root: PathBuf) {
     let path = dir.join("variants.txt");
     let lines: HashSet<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
     let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
-    crate::info!("native prep: {} programs and {} pipeline variants kept (local-data/native-prep)", progs.len(), lines.len());
+    crate::info!("native prep: {} programs and {} pipeline variants kept ({})", progs.len(), lines.len(), dir.display());
     let _ = STORE.set(Store { dir, progs: parking_lot::Mutex::new(progs), lines: parking_lot::Mutex::new((lines, file)), loaded: parking_lot::Mutex::new(HashMap::new()) });
 }
 

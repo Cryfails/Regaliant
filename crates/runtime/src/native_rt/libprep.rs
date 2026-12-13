@@ -173,11 +173,19 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     if let Some(l) = ::native::exec::trcache::open(cache.join("native-translations")) {
         crate::info!("native prepare: translations {l}");
     }
-    // (The check's variants: the ones the line's runs kept, wherever this run's caches are.)
-    super::prep::open(crate::paths().cache.clone());
+    // (The check's variants: a checkout's the ones the line's runs kept, wherever this run's
+    // caches are; a player's where their game keeps them, beside the store.)
+    super::prep::open(if crate::paths().root.is_some() { crate::paths().cache.clone() } else { super::native_cache() });
     let Some(store) = g.store.clone() else { return 3 };
     for n in store.take_notes() {
         crate::info!("native prepare: {n}");
+    }
+    // (A game writes the store: nothing made here could be kept. Stopped, as a game's start
+    // stops a preparation, and the next one goes on.)
+    if store.read_only() && std::env::var("DS_NATIVE_STORE_READONLY").ok().as_deref() != Some("1") {
+        Progress::end();
+        crate::info!("native prepare: stopped: a game session writes the pipeline store, the next preparation goes on from here");
+        return STOPPED;
     }
     let f = ::native::exec::factory_of(&g);
     let part = g.partitioned;

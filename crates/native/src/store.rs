@@ -359,6 +359,8 @@ pub struct Store {
     /// `FAIL_ON_PIPELINE_COMPILE_REQUIRED`, the caches externally synchronized).
     ask: bool,
     read_only: bool,
+    /// The writer's lock (`writer_lock`), held while the store is open: its file's handle.
+    _lock: Option<std::fs::File>,
     session: u32,
     /// This store among those opened in the process (`FILES`).
     id: u64,
@@ -391,6 +393,13 @@ impl Store {
     pub fn open(dir: PathBuf, ask: bool, read_only: bool, budget: u64) -> Option<Arc<Store>> {
         let t = Instant::now();
         std::fs::create_dir_all(&dir).ok()?;
+        // (One writer a store: the records go at offsets each writer keeps for itself, so two
+        // writers would write over each other's. Another process holding it, a shader
+        // preparation still stopping as the game starts or a game as a preparation starts,
+        // leaves this one reading only: its records used, nothing written.)
+        let lock = if read_only { Lock::Unlocked } else { writer_lock(&dir) };
+        let busy = matches!(lock, Lock::Busy);
+        let read_only = read_only || busy;
         let sp = dir.join("session.txt");
         let last: u32 = std::fs::read_to_string(&sp).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
         let session = last.wrapping_add(1).max(1);
@@ -401,6 +410,10 @@ impl Store {
             dir,
             ask,
             read_only,
+            _lock: match lock {
+                Lock::Held(f) => Some(f),
+                _ => None,
+            },
             session,
             id: OPENED.fetch_add(1, Ordering::Relaxed),
             map: RwLock::new(HashMap::new()),
@@ -413,6 +426,9 @@ impl Store {
             stats: Default::default(),
             notes: Mutex::new(Vec::new()),
         };
+        if busy {
+            s.note("the pipeline store: another process writes it (a shader preparation stopping, or a game): read only for this process, its new pipelines not kept".to_string());
+        }
         s.load_blocks();
         s.load_index();
         if !read_only {
@@ -436,6 +452,11 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Whether nothing is written to it (asked for, or another process writes it).
+    pub fn read_only(&self) -> bool {
+        self.read_only
     }
 
     fn add(&self, i: usize, n: u64) {
@@ -1065,6 +1086,32 @@ impl Drop for Store {
     }
 }
 
+/// A store's writer lock (`writer_lock`).
+enum Lock {
+    /// This process writes the store: the lock file's handle, the lock going with it (with the
+    /// process too, a crashed one's included).
+    Held(std::fs::File),
+    /// Another process holds it.
+    Busy,
+    /// No lock to be had (the file not made, or its file system without locks): written as
+    /// before the lock (2026-12-13).
+    Unlocked,
+}
+
+/// The lock of the store in `dir` (`writer.lock`), tried for half a second: a store let go of
+/// in this process (its last handle dropped) gives it back.
+fn writer_lock(dir: &Path) -> Lock {
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("writer.lock")) else { return Lock::Unlocked };
+    for _ in 0..20 {
+        match f.try_lock() {
+            Ok(()) => return Lock::Held(f),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+            Err(std::fs::TryLockError::Error(_)) => return Lock::Unlocked,
+        }
+    }
+    Lock::Busy
+}
+
 /// Whether the store is to be used: not with `DS_NATIVE_STORE=0` or `DS_NATIVE_COLD=1` (every
 /// module unique to the boot: nothing a later boot could use).
 pub fn wanted() -> bool {
@@ -1336,6 +1383,32 @@ mod tests {
         let e = *s.map.read().unwrap().get(&(b'g', 7)).unwrap();
         assert_eq!(s.read_rec(e.loc).unwrap(), data(7, 9));
         drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_writer() {
+        let dir = test_dir("writer");
+        let a = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        let data: Vec<u8> = (0..3000u32).map(|i| (i * 5) as u8).collect();
+        let enc = pack(&data, None);
+        a.append(b'c', 9, &enc, a.session).unwrap();
+        // A second store while the first writes: it reads the first's records and writes nothing.
+        let b = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        assert!(b.read_only() && !a.read_only());
+        assert!(b.has('c', 9));
+        let e = *b.map.read().unwrap().get(&(b'c', 9)).unwrap();
+        assert_eq!(b.read_rec(e.loc).unwrap(), enc);
+        assert!(b.append(b'c', 10, &enc, b.session).is_none());
+        assert_eq!(b.session, a.session + 1);
+        drop(b);
+        drop(a);
+        // The first let go of: the next one writes, its session after the first's.
+        let c = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        assert!(!c.read_only());
+        assert!(c.append(b'c', 10, &enc, c.session).is_some());
+        assert_eq!(c.session, 2);
+        drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

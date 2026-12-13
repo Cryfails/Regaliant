@@ -72,25 +72,23 @@ pub fn note_support(sl: &Sl, pdev: ash::vk::PhysicalDevice) {
 }
 
 /// Frame generation after the device is made with Streamline's additions: its functions taken,
-/// Reflex's options set (its low-latency mode off until frame generation runs), DLSS-G
-/// unloaded until it is turned on.
+/// DLSS-G loaded when the setting has it on and unloaded until it is turned on otherwise, and
+/// Reflex's low-latency mode with it, as `set_loaded` has them when the setting changes in play.
+/// (Until 0.2.1 the start loaded DLSS-G with Reflex's low-latency mode off: a player's game
+/// started with Frame Generation on generated no frame all session, its state saying Reflex was
+/// not running, until the setting was turned off and on. Its tests had turned it on in play.)
 pub fn start(sl: &Sl) {
     if !sl.features.contains(&FEATURE_DLSS_G) {
         return;
     }
     let why = WHY_NOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    match FrameGen::new(sl) {
-        Ok(fg) => {
-            if let Err(e) = fg.reflex(false, 0) {
-                crate::warn!("native framegen: Reflex's options not set ({e})");
-            }
-            let _ = FG.set(fg);
-        }
+    let fg = match FrameGen::new(sl) {
+        Ok(fg) => fg,
         Err(e) => {
             crate::warn!("native framegen: DLSS-G not offered: its functions not found ({e})");
             return;
         }
-    }
+    };
     let want = AB_FG.load(Relaxed) != 0 && why.is_empty();
     if want {
         test_focus(sl);
@@ -99,8 +97,17 @@ pub fn start(sl: &Sl) {
         Ok(()) => LOADED.store(want, Relaxed),
         Err(e) => crate::warn!("native framegen: {e}"),
     }
+    let on = LOADED.load(Relaxed);
+    if let Err(e) = fg.reflex(on, 0) {
+        crate::warn!("native framegen: Reflex's options not set ({e})");
+    }
+    let _ = FG.set(fg);
     if why.is_empty() {
-        crate::info!("native framegen: DLSS-G offered on this device ({} now)", if want { "loaded" } else { "unloaded until it is turned on" });
+        crate::info!(
+            "native framegen: DLSS-G offered on this device ({} now; Reflex's low-latency mode {})",
+            if on { "loaded" } else { "unloaded until it is turned on" },
+            if on { "on" } else { "off" }
+        );
     } else {
         crate::info!("native framegen: DLSS-G not offered on this device: {why}");
     }

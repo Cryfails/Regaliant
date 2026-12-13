@@ -8,13 +8,13 @@
 
 <p align="center"><b><a href="https://discord.gg/rSr5JhxxtZ">Join the Discord</a></b> for news, help and more ports. <b><a href="https://github.com/SulphurS16/Regaliant/releases/latest">Download the latest release</a></b> to play.</p>
 
-Regaliant is an unofficial PC port of Demon's Souls (PS5) for Windows. It runs the game's own PS5 program from your copy of the game, with no CPU emulation. The PS5's system libraries are reimplemented for Windows, and a renderer made for PC graphics cards draws the game with Vulkan.
+Regaliant is an unofficial PC port of Demon's Souls (PS5) for Windows. It runs the game's own PS5 program from your copy of the game, with no CPU emulation. The PS5's system libraries are reimplemented for Windows, and the native renderer, made for PC graphics cards, draws the game with Vulkan.
 
 **You need your own copy of the game.** Regaliant contains no game data, no game code and no keys, and it decrypts nothing. It needs Demon's Souls for PS5 (PPSA01341, or the US release PPSA01342) at version 01.007.000, with its executable and two libraries decrypted. See the [install guide](docs/install.md).
 
 Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
 
-This is an early version. Since 0.2.0 a new renderer draws the game.
+This is an early version. Since 0.2.0 the native renderer draws the game. It works from what the game already knows about each frame instead of translating the PS5's graphics commands one by one.
 
 ## Features
 
@@ -48,7 +48,7 @@ Shader preparation happens once. The first time you press Play, the launcher com
 - In a window on a 144 or 165 Hz screen the game shows an even 48 or 55 fps. Borderless or fullscreen with G-SYNC or FreeSync, or a 120 Hz screen, gives 60 ([more](docs/settings.md#frame-rate-and-refresh-rate)).
 - A level's first arrival and some first effects can still pause briefly.
 - A full playthrough has not been tested.
-- AMD and Intel graphics cards and HDR screens have not been tested with the new renderer. PCs with 16 GB of memory and 6 or 8 GB cards were simulated on the test PC.
+- AMD and Intel graphics cards and HDR screens have not been tested with the native renderer. PCs with 16 GB of memory and 6 or 8 GB cards were simulated on the test PC.
 - Online features are not available. The game plays offline.
 
 See [all known issues](docs/known-issues.md). Found a bug? Here is [how to report a bug](docs/report-a-bug.md).

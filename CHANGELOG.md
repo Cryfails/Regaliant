@@ -2,13 +2,13 @@
 
 ## 0.2.0
 
-- A new renderer made for PC graphics cards draws the game. The old one translated the PS5's
-  graphics commands one by one. The new one takes what the game already knows about each frame
-  and makes its shaders ahead from the game's own files.
+- The native renderer, made for PC graphics cards, now draws the game. The old renderer
+  translated the PS5's graphics commands one by one. The native renderer takes what the game
+  already knows about each frame and makes its shaders ahead from the game's own files.
 - The shader preparation reads the game's shader files instead of playing through the game. It
   takes about 20 minutes once on a fast PC, longer on others, and runs again after a graphics
   driver update.
-- DLSS, FSR and XeSS were rebuilt for the new renderer and checked frame by frame in every
+- DLSS, FSR and XeSS were rebuilt for the native renderer and checked frame by frame in every
   mode at 1440p, Ultra Performance included.
 - Frame generation: DLSS Frame Generation on RTX 40 and RTX 50 cards, with 3x and 4x on RTX 50
   (not tested yet), and FSR Frame Generation on other cards. The launcher downloads NVIDIA's

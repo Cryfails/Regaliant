@@ -17,12 +17,12 @@ The card needs Vulkan 1.3. Only an RTX 4090 was tested. Smaller cards were simul
 - **12 GB or more:** the game fits.
 - **8 GB:** the game gives back textures it is not using and makes them again when needed. In the simulation it played the tested walks at 2 to 4 fps below the 4090's own rate, with some more short stutters.
 - **6 GB:** Texture Detail on Automatic picks Reduced, smaller textures that fit. In the simulation the walks played at about the 8 GB card's rate.
-- **4 GB or less:** not tested with the new renderer.
+- **4 GB or less:** not tested with the native renderer.
 
 Graphics features, from the cards' published Vulkan support (not tested):
 
 - NVIDIA GTX 900 series and newer have what the game needs.
-- AMD and Intel graphics cards have not been tested with the new renderer. The renderer uses only standard Vulkan features on them.
+- AMD and Intel graphics cards have not been tested with the native renderer. It uses only standard Vulkan features on them.
 - Frame generation: DLSS Frame Generation needs an RTX 40 or RTX 50 card, and 3x and 4x need an RTX 50 (not tested). Other cards get FSR Frame Generation.
 
 ## Processor

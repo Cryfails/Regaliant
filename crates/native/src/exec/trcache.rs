@@ -87,8 +87,14 @@ pub fn open(root: PathBuf) -> Option<String> {
     let line = match Store::open(dir.join("packs"), false, false, BUDGET) {
         Some(s) => {
             let (n, bytes) = s.size();
+            let ro = s.read_only();
             let _ = STORE.set(s);
-            format!("kept in packs, {n} at the start ({} MiB){}", bytes >> 20, if files { ", files of the first form moved in at their first use" } else { "" })
+            format!(
+                "kept in packs, {n} at the start ({} MiB){}{}",
+                bytes >> 20,
+                if files { ", files of the first form moved in at their first use" } else { "" },
+                if ro { "; read only, another process writes them: the new ones this session not kept" } else { "" }
+            )
         }
         None => "kept a file each (the packs could not be opened)".into(),
     };

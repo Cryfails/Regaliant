@@ -13912,6 +13912,8 @@ struct XStats {
     look_frame: HashMap<u64, u64>,
     /// Submissions ended since the last flip (`take_owners`: where in its frame a take falls).
     subs_in_frame: u64,
+    /// When the pipeline store's counts were last logged for a player's log (`Op::Flip`).
+    store_line_at: Option<Instant>,
     /// The ops' time by queue: the first 8 queues met, in the order met (`run_op`), for whether
     /// the queues' recording could go on threads of their own.
     t_queues: [Duration; 8],
@@ -19654,6 +19656,19 @@ impl Run {
                         let pk = std::mem::take(&mut self.k.sync().ex.stats.ring_peaks);
                         let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
                         { let lx = self.k.sync(); crate::info!("native exec: the rings' bytes in flight at most in the last 300 flips: the records' {:.1} of {} MiB, staging {:.1} of {} MiB, the guard's {:.1} of {} MiB ({} laps of the guard's so far, {} waits for a ring's room)", mib(pk[0]), ::native::exec::ring_bytes() >> 20, mib(pk[1]), ::native::exec::staging_bytes() >> 20, mib(pk[2]), ::native::exec::guard_bytes() >> 20, lx.ex.stats.guard_laps, lx.ex.stats.ring_waits); }
+                    }
+                }
+                // (The pipeline store's and the translations' counts every 5 minutes, for a
+                // player's log: the window marks' lines below come with the test scripts alone,
+                // and a player's log said nothing of either, 2026-12-13.)
+                if self.stats.store_line_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
+                    let first = self.stats.store_line_at.is_none();
+                    self.stats.store_line_at = Some(Instant::now());
+                    if !first {
+                        let (h, m, u, hm, mm, _) = ::native::exec::trcache::stats();
+                        if let Some(s) = &self.k.sync().ex.gpu.store {
+                            crate::info!("native exec: at flip {}: {}; translations so far: {h} read from the cache ({hm:.0} ms), {m} translated ({mm:.0} ms), {u} not kept", self.flips, s.status());
+                        }
                     }
                 }
                 let mark = WINDOW_MARK_EXEC.lock().take();

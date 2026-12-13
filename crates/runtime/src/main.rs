@@ -2482,6 +2482,12 @@ fn single_instance(cfg: &Config) {
     // for, up to 30 s. (The review of 2026-11-20: such a start was told the game was already
     // running, with nothing to be seen.)
     let preparing = cfg.prepare_play.is_none() && ask_preparation_to_stop(cfg);
+    // (The native renderer's preparation holds its stores, never this lock, until its jobs end:
+    // this session's stores wait for it, up to 20 s, rather than open for reading only and keep
+    // nothing all session, the review of 2026-12-13.)
+    if preparing {
+        ::native::store::wait_for_writer_until(Instant::now() + Duration::from_secs(20));
+    }
     // (Kept for the process's life: never closed.)
     let mut h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS && preparing {
@@ -3207,6 +3213,11 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     if cfg.native_prepare {
         let code = native_rt::libprep::run(&cfg.code_dir, cfg.progress.as_deref());
+        // (A finished preparation's store compacted here when it wants it, not at the game's
+        // start, `libprep::compact_store`.)
+        if code == 0 {
+            native_rt::libprep::compact_store();
+        }
         // (Its health line as the compute step's, for the launcher's log and tools/prephealth.py:
         // its status and time; main's renderer's counters in it stay 0, nothing of it runs.)
         prepplay::write_health(cfg.progress.as_deref(), &prepplay::health_line("native", code));

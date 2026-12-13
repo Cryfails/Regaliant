@@ -397,7 +397,7 @@ impl Store {
         // writers would write over each other's. Another process holding it, a shader
         // preparation still stopping as the game starts or a game as a preparation starts,
         // leaves this one reading only: its records used, nothing written.)
-        let lock = if read_only { Lock::Unlocked } else { writer_lock(&dir) };
+        let (lock, waited) = if read_only { (Lock::Unlocked, Duration::ZERO) } else { writer_lock(&dir) };
         let busy = matches!(lock, Lock::Busy);
         let read_only = read_only || busy;
         let sp = dir.join("session.txt");
@@ -427,7 +427,9 @@ impl Store {
             notes: Mutex::new(Vec::new()),
         };
         if busy {
-            s.note("the pipeline store: another process writes it (a shader preparation stopping, or a game): read only for this process, its new pipelines not kept".to_string());
+            s.note(format!("the pipeline store: another process writes it (a shader preparation stopping, or a game): read only for this process, its new pipelines not kept (waited {:.1} s)", waited.as_secs_f64()));
+        } else if waited >= Duration::from_secs(1) {
+            s.note(format!("the pipeline store: waited {:.1} s for another process to let go of it (a shader preparation stopping)", waited.as_secs_f64()));
         }
         s.load_blocks();
         s.load_index();
@@ -1098,18 +1100,44 @@ enum Lock {
     Unlocked,
 }
 
-/// The lock of the store in `dir` (`writer.lock`), tried for half a second: a store let go of
-/// in this process (its last handle dropped) gives it back.
-fn writer_lock(dir: &Path) -> Lock {
-    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("writer.lock")) else { return Lock::Unlocked };
-    for _ in 0..20 {
+/// Until when this process's stores wait for another process to let go of them
+/// (`wait_for_writer_until`; half a second when not set).
+static WRITER_WAIT_UNTIL: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// This process asked a shader preparation to stop (the game's start): its stores wait for the
+/// preparation to let go of them until `t`, not half a second. The preparation holds them until
+/// its jobs end (its grace, 10 s, and a second more), and a game that opened them for reading
+/// only kept nothing all session (the review of 2026-12-13).
+pub fn wait_for_writer_until(t: Instant) {
+    let _ = WRITER_WAIT_UNTIL.set(t);
+}
+
+/// The lock of the store in `dir` (`writer.lock`), tried for half a second or until
+/// `wait_for_writer_until`'s time, with the time waited: a store let go of in this process (its
+/// last handle dropped) gives it back.
+fn writer_lock(dir: &Path) -> (Lock, Duration) {
+    let t = Instant::now();
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("writer.lock")) else { return (Lock::Unlocked, t.elapsed()) };
+    let until = WRITER_WAIT_UNTIL.get().copied().unwrap_or(t).max(t + Duration::from_millis(500));
+    loop {
         match f.try_lock() {
-            Ok(()) => return Lock::Held(f),
-            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
-            Err(std::fs::TryLockError::Error(_)) => return Lock::Unlocked,
+            Ok(()) => return (Lock::Held(f), t.elapsed()),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => std::thread::sleep(Duration::from_millis(25)),
+            Err(std::fs::TryLockError::WouldBlock) => return (Lock::Busy, t.elapsed()),
+            Err(std::fs::TryLockError::Error(_)) => return (Lock::Unlocked, t.elapsed()),
         }
     }
-    Lock::Busy
+}
+
+/// The store in `dir` opened and let go of at once, as a session's start opens it: its packs
+/// compacted now when they want it (records written over again, as a preparation after a driver
+/// update leaves them), not at the game's start that follows, which would copy them before its
+/// first frame (the review of 2026-12-13). Its notes, for the log.
+pub fn compact_now(dir: PathBuf, budget: u64) -> Vec<String> {
+    match Store::open(dir, false, false, budget) {
+        Some(s) => s.take_notes(),
+        None => vec!["the pipeline store could not be opened to compact it".to_string()],
+    }
 }
 
 /// Whether the store is to be used: not with `DS_NATIVE_STORE=0` or `DS_NATIVE_COLD=1` (every
@@ -1157,7 +1185,11 @@ pub fn set_crash_lists(dir: &Path, driver: &str) -> String {
     let cp = dir.join("crashed.txt");
     let mut confirmed = 0;
     if let Ok(t) = std::fs::read_to_string(&sp) {
-        let (left, kept): (Vec<&str>, Vec<&str>) = t.lines().filter(|l| !l.trim().is_empty()).partition(|l| !l.starts_with(&mine));
+        // (Only the suspects of processes that have ended: one still running, a preparation
+        // stopping beside a game or a game beside a preparation, clears its own at its clean end.
+        // Confirmed from beside it, a pipeline would be left out for good, the review of
+        // 2026-12-13.)
+        let (left, kept): (Vec<&str>, Vec<&str>) = t.lines().filter(|l| !l.trim().is_empty()).partition(|l| !l.starts_with(&mine) && !suspect_runs(l));
         for l in &left {
             if let Some(rest) = l.split_once(' ').map(|x| x.1) {
                 append_line(&cp, &format!("{rest} (a suspect its session left)"));
@@ -1183,6 +1215,34 @@ pub fn set_crash_lists(dir: &Path, driver: &str) -> String {
     let n = set.len();
     let _ = CRASH_LISTS.set((dir.to_path_buf(), driver.to_string(), set));
     format!("{n} pipelines whose compile crashed this driver are left out (crashed.txt){}", if confirmed > 0 { format!(", {confirmed} of them suspects the last session left") } else { String::new() })
+}
+
+/// Whether the process that wrote suspect line `l` (`pid=<pid> ...`) still runs (a line without
+/// a process number: no).
+fn suspect_runs(l: &str) -> bool {
+    l.strip_prefix("pid=").and_then(|r| r.split(' ').next()).and_then(|p| p.parse::<u32>().ok()).is_some_and(process_runs)
+}
+
+#[cfg(windows)]
+fn process_runs(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a handle opened and closed here, the exit code written to a local.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(unix)]
+fn process_runs(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// What this thread has the driver compile, for the fault handler: `<kind><key>`.
@@ -1409,6 +1469,52 @@ mod tests {
         assert!(c.append(b'c', 10, &enc, c.session).is_some());
         assert_eq!(c.session, 2);
         drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn waits_for_a_stopping_writer() {
+        let dir = test_dir("waits");
+        let a = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        assert!(!a.read_only());
+        // (A process that asked a preparation to stop: its store waits for the preparation to let
+        // go, here 1.2 s later, and writes, the wait in its notes from 1 s on. The time set for
+        // the whole process, so another test's second store meanwhile waits until then too.)
+        wait_for_writer_until(Instant::now() + Duration::from_secs(3));
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            drop(a);
+        });
+        let t = Instant::now();
+        let b = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        h.join().unwrap();
+        assert!(!b.read_only());
+        assert!(t.elapsed() >= Duration::from_millis(1100));
+        assert!(b.take_notes().iter().any(|n| n.contains("waited")));
+        drop(b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn suspects_of_running_processes_kept() {
+        let dir = test_dir("suspects");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut other = std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 > nul"]).spawn().unwrap();
+        let me = std::process::id();
+        let (live, gone) = (other.id(), 4_294_967_292u32);
+        let lines = format!("pid={me} c00000000000000a1 drv\npid={live} c00000000000000a2 drv\npid={gone} c00000000000000a3 drv\n");
+        std::fs::write(dir.join("crash-suspect.txt"), lines).unwrap();
+        let said = set_crash_lists(&dir, "drv");
+        let crashed = std::fs::read_to_string(dir.join("crashed.txt")).unwrap_or_default();
+        let left = std::fs::read_to_string(dir.join("crash-suspect.txt")).unwrap_or_default();
+        let _ = other.kill();
+        let _ = other.wait();
+        // This process's and a running one's stay suspects, an ended one's is confirmed.
+        assert!(left.contains("a1 drv") && left.contains("a2 drv"), "{left}");
+        assert!(!crashed.contains("a1 drv") && !crashed.contains("a2 drv"), "{crashed}");
+        assert!(crashed.contains("c00000000000000a3 drv") && !left.contains("a3 drv"), "{crashed}");
+        assert!(said.contains("1 of them suspects"), "{said}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

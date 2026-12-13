@@ -167,6 +167,18 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
         crate::error!("native prepare: no pipeline store (DS_NATIVE_STORE=0 or DS_NATIVE_COLD=1, or its folder cannot be made)");
         return 3;
     }
+    let Some(store) = g.store.clone() else { return 3 };
+    for n in store.take_notes() {
+        crate::info!("native prepare: {n}");
+    }
+    // (A game writes the store: nothing made here could be kept. Stopped, as a game's start
+    // stops a preparation, and the next one goes on: before the translations' and the variants'
+    // stores are opened, so it writes none of them either.)
+    if store.read_only() && std::env::var("DS_NATIVE_STORE_READONLY").ok().as_deref() != Some("1") {
+        Progress::end();
+        crate::info!("native prepare: stopped: a game session writes the pipeline store, the next preparation goes on from here");
+        return STOPPED;
+    }
     if let Some(l) = ::native::gpu::CRASH_SAID.get() {
         crate::info!("native prepare: the driver compiler's crashes: {l}");
     }
@@ -176,17 +188,6 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     // (The check's variants: a checkout's the ones the line's runs kept, wherever this run's
     // caches are; a player's where their game keeps them, beside the store.)
     super::prep::open(if crate::paths().root.is_some() { crate::paths().cache.clone() } else { super::native_cache() });
-    let Some(store) = g.store.clone() else { return 3 };
-    for n in store.take_notes() {
-        crate::info!("native prepare: {n}");
-    }
-    // (A game writes the store: nothing made here could be kept. Stopped, as a game's start
-    // stops a preparation, and the next one goes on.)
-    if store.read_only() && std::env::var("DS_NATIVE_STORE_READONLY").ok().as_deref() != Some("1") {
-        Progress::end();
-        crate::info!("native prepare: stopped: a game session writes the pipeline store, the next preparation goes on from here");
-        return STOPPED;
-    }
     let f = ::native::exec::factory_of(&g);
     let part = g.partitioned;
     // (How the translations are kept, in the key: a new form prepares again, which reads every
@@ -241,6 +242,21 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     }
     crate::info!("native prepare: done in {:.1} s", t0.elapsed().as_secs_f64());
     0
+}
+
+/// After a finished preparation, its device and store let go of: the store compacted when it
+/// wants it (`store::compact_now`). A preparation after a driver update writes every record
+/// over again (the driver refuses the old ones), so the next opener compacts ~2 GiB: here, while
+/// the launcher shows the preparation, not at the game's start (the review of 2026-12-13).
+pub fn compact_store() {
+    if !::native::store::wanted() {
+        return;
+    }
+    let t = Instant::now();
+    for n in ::native::store::compact_now(super::native_cache().join("native-store"), ::native::store::budget()) {
+        crate::info!("native prepare: {n}");
+    }
+    crate::info!("native prepare: the store checked for compaction in {:.1} s", t.elapsed().as_secs_f64());
 }
 
 /// The exit status of a preparation stopped by the launcher's stop file (the compute step's, which

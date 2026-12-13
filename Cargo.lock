@@ -60,11 +60,13 @@ dependencies = [
  "iced-x86",
  "mimalloc",
  "miniz_oxide",
+ "native",
  "parking_lot",
  "rdna",
  "rspirv",
  "sce-elf",
  "serde_json",
+ "smallvec",
  "windows",
  "windows-sys",
 ]
@@ -119,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "launcher"
-version = "0.1.10"
+version = "0.2.0"
 dependencies = [
  "ash",
  "dsconfig",
@@ -192,6 +194,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
+]
+
+[[package]]
+name = "native"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "rdna",
+ "rspirv",
+ "spirv-tools",
+ "windows-sys",
+ "zstd",
 ]
 
 [[package]]
@@ -350,6 +364,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9571ea910ebd84c86af4b3ed27f9dbdc6ad06f17c5f96146b2b671e2976744f"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "spirv-tools"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b10991c25e3adc32c018c528be2cdef16c0cdfaf8581fbeabb033b547a599ec"
+dependencies = [
+ "spirv-tools-sys",
+]
+
+[[package]]
+name = "spirv-tools-sys"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c78c1a8af381edef1b7ca7d7caea9d6454dccb4b00a35b7b968b44b8212f487"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

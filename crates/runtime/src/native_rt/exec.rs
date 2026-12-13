@@ -3058,6 +3058,12 @@ fn prebuild_gfx_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PREBUILD_GFX").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_SIM_DRIVER_HANG=1` (a test of the compile watch, `main::compile_watch`).
+fn sim_driver_hang() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SIM_DRIVER_HANG").ok().as_deref() == Some("1"))
+}
+
 fn prebuild_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PREBUILD").ok().as_deref() != Some("0"))
@@ -19045,6 +19051,15 @@ impl Run {
                         crate::info!("native exec: past flip {LOST_AT_START_FLIPS} with the device: the checkpoints the last start's loss asked for stopped");
                     }
                 }
+                // (A test, `DS_NATIVE_SIM_DRIVER_HANG=1` with `DS_NATIVE_SIM_DRIVER_FAULT`: after a
+                // compile the game went on from, this thread stops for good as on a lock the
+                // driver's abandoned frames held, so that the compile watch ends the game.)
+                if sim_driver_hang() && ::native::store::recoveries() > 0 {
+                    crate::warn!("native exec: a test: the executor stops for good after a recovered compile (DS_NATIVE_SIM_DRIVER_HANG)");
+                    loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
                 // (Reflex's markers: this frame's submissions end here, the next one's start.)
                 super::framegen::on_flip(self.flips);
                 // (The lister's counters for the reports, as it left them: NATIVE-DESIGN.md 10.)
@@ -23795,8 +23810,9 @@ impl Lister {
                         crate::warn!("native exec: program {:016x} (group {:?}): no pipeline: {e}", d.prog.hash, d.local);
                     }
                     // (A variant whose program has a general form: that form serves it from its
-                    // next dispatch, `variant_failed`, rather than none.)
-                    if general_on() && !apart && general_of(d.prog, &classes) != classes && self.variant_failed.insert(key) {
+                    // next dispatch, `variant_failed`, rather than none; the form is used where the
+                    // prebuild runs.)
+                    if general_on() && prebuild_on() && !apart && general_of(d.prog, &classes) != classes && self.variant_failed.insert(key) {
                         crate::info!("native exec: program {:016x} (group {:?}): its variant could not be made, its general form serves it", d.prog.hash, d.local);
                     }
                     None

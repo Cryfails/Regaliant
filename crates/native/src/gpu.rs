@@ -1603,13 +1603,14 @@ fn device_lacks(instance: &ash::Instance, p: vk::PhysicalDevice, pr: &vk::Physic
 /// The device `Gpu::new` takes of `pdevs` (`device_lacks`; of the usable ones one whose graphics
 /// family can show a window (Windows' query `w32`, where the instance has it), then the card's own
 /// driver before a layer's, one with sparse buffers, discrete before integrated, virtual and the
-/// CPU's last, of equal rank the newer Vulkan version, then the first listed), and every device
-/// with what it lacks and its driver's own version. (Issue #53's PC listed its card twice, Vulkan
-/// 1.4 and 1.3, a second and older AMD driver beside the card's, likely the integrated
-/// graphics': the first listed was the newer, but nothing held it so.)
+/// CPU's last, the same card listed twice the newer Vulkan version, then the first listed: the
+/// loader's order, which follows Windows' graphics preference), and every device with what it
+/// lacks and its driver's own version. (Issue #53's PC listed its card twice, Vulkan 1.4 and 1.3,
+/// a second and older AMD driver beside the card's: the first listed was the newer, but nothing
+/// held it so. Two cards of equal rank keep the loader's order: the review of 2026-12-13.)
 fn pick_device(instance: &ash::Instance, pdevs: &[vk::PhysicalDevice], w32: Option<&ash::khr::win32_surface::Instance>) -> (Option<vk::PhysicalDevice>, String) {
     let mut report = Vec::new();
-    let mut best: Option<((u32, u32), vk::PhysicalDevice)> = None;
+    let mut best: Option<((u32, u32, (u32, u32)), vk::PhysicalDevice)> = None;
     for (i, &p) in pdevs.iter().enumerate() {
         let pr = unsafe { instance.get_physical_device_properties(p) };
         let mut drv = vk::PhysicalDeviceDriverProperties::default();
@@ -1659,8 +1660,9 @@ fn pick_device(instance: &ash::Instance, pdevs: &[vk::PhysicalDevice], w32: Opti
         let info = if info.is_empty() { String::new() } else { format!(" {info}") };
         report.push(format!("{i} {name} ({:?}, driver {:?}{info}{}, Vulkan {}.{}{limits}): {state}", pr.device_type, drv.driver_id, if layer { ", a layer over another API" } else { "" }, vk::api_version_major(pr.api_version), vk::api_version_minor(pr.api_version)));
         let api = vk::api_version_major(pr.api_version) << 16 | vk::api_version_minor(pr.api_version);
-        if lacks.is_empty() && best.is_none_or(|b| (rank, api) > b.0) {
-            best = Some(((rank, api), p));
+        let card = (pr.vendor_id, pr.device_id);
+        if lacks.is_empty() && best.is_none_or(|((r, a, c), _)| rank > r || (rank == r && card == c && api > a)) {
+            best = Some(((rank, api, card), p));
         }
     }
     (best.map(|b| b.1), report.join("; "))

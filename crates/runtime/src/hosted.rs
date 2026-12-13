@@ -262,17 +262,23 @@ fn guard_claim() -> usize {
 }
 
 /// `native::crashguard`'s arm: this thread compiles inside a guarded call whose recovery point is
-/// at `point` (the host reads it there at a fault nothing handled).
-pub fn guard_arm(point: u64) {
-    let Some(s) = shared() else { return };
-    let _ = GUARD_SLOT.try_with(|g| {
-        if g.0 < RECOVER_SLOTS {
+/// at `point` (the host reads it there at a fault nothing handled). False under the host when it
+/// has no slot for this thread (none was free): nothing could send it back. Without the host the
+/// runtime's unhandled-exception filter does (`exception::unhandled`).
+pub fn guard_arm(point: u64) -> bool {
+    let Some(s) = shared() else { return true };
+    GUARD_SLOT
+        .try_with(|g| {
+            if g.0 >= RECOVER_SLOTS {
+                return false;
+            }
             let r = &s.recover[g.0];
             r[2].store(0, Ordering::Release);
             r[3].store(0, Ordering::Release);
             r[1].store(point, Ordering::Release);
-        }
-    });
+            true
+        })
+        .unwrap_or(false)
 }
 
 /// `native::crashguard`'s disarm: the guarded call returned, or the host sent the thread back

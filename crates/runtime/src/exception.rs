@@ -652,6 +652,8 @@ unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
             && !(rip >= host.0 && rip < host.1)
             && !in_guest(rip)
             && let Some(p) = ::native::crashguard::armed()
+            && p.rsp != 0
+            && p.rip != 0
         {
             let c = &mut *(*info).ContextRecord;
             c.Rsp = p.rsp;

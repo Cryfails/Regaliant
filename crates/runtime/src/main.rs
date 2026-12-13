@@ -2558,26 +2558,42 @@ pub fn no_gpu_exit(reason: &str) -> ! {
     }
 }
 
-/// After the first compile the game went on from when the driver crashed in it
-/// (`native::crashguard`): a watch that ends the game, as a stopped graphics card, when guarded
-/// compiles stay in progress and none finishes for two minutes (a lock the crashed compile left
-/// held would hold every compile after it: the game would freeze for good). The slowest compiles
-/// take seconds.
+/// A compile the game went on from when the driver crashed in it (`native::crashguard`'s
+/// `recovered`): the watch below starts watching.
+static COMPILE_RECOVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn compile_recovered() {
+    COMPILE_RECOVERED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The watch after a compile the game went on from when the driver crashed in it
+/// (`native::crashguard`): a lock one of the abandoned driver frames held could stop anything
+/// after it (the next compile, a shader module, a submit, an allocation): the game would freeze
+/// for good, with no word, worse than the crash. Once a recovery happened it ends the game as a
+/// stopped graphics card when for two minutes the game's frames stand still (where it runs: the
+/// walk's flips), or, before the game's first frame and in the preparation, guarded compiles stay
+/// in progress and none finishes. Started with the session, idle until then: a thread started
+/// after the crash could wait for good on the loader's lock (the review of 2026-12-13). Its time
+/// is its own wakes, so a PC's sleep does not count.
 fn compile_watch() {
-    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
     let _ = std::thread::Builder::new().name("compile watch".into()).spawn(|| {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut last = (::native::crashguard::DONE.load(Relaxed), std::time::Instant::now());
+        const WAKE: Duration = Duration::from_secs(5);
+        const STILL_WAKES: u32 = 24;
+        let (mut done, mut flip, mut still) = (0u64, 0u64, 0u32);
         loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let done = ::native::crashguard::DONE.load(Relaxed);
-            if done != last.0 || ::native::crashguard::ACTIVE.load(Relaxed) == 0 {
-                last = (done, std::time::Instant::now());
-            } else if last.1.elapsed() >= Duration::from_secs(120) {
-                fatal_exit(EXIT_DEVICE_LOST, "the graphics driver stopped in a pipeline compile after a crash in an earlier one the game went on from");
+            std::thread::sleep(WAKE);
+            let (d, f) = (::native::crashguard::DONE.load(Relaxed), native_rt::exec::WALK_FLIP.load(Relaxed));
+            let moved = if f != 0 { f != flip } else { d != done || ::native::crashguard::ACTIVE.load(Relaxed) == 0 };
+            (done, flip) = (d, f);
+            if moved || !COMPILE_RECOVERED.load(Relaxed) {
+                still = 0;
+                continue;
+            }
+            still += 1;
+            if still >= STILL_WAKES {
+                let what = if f != 0 { "the game's frames stood still for two minutes" } else { "a pipeline compile stood still for two minutes" };
+                fatal_exit(EXIT_DEVICE_LOST, &format!("{what} after the graphics driver crashed in an earlier compile the game went on from"));
             }
         }
     });
@@ -3044,8 +3060,9 @@ This happens when other software takes that range. Restart the PC and try again.
         arm: hosted::guard_arm,
         disarm: hosted::guard_disarm,
         describe: |a| exception::module_offset(a).map_or_else(|| format!("{a:#x}"), |(m, o)| format!("{m}+{o:#x}")),
-        recovered: compile_watch,
+        recovered: compile_recovered,
     });
+    compile_watch();
     if cfg.dispatch_bench {
         let code = gpu::dispbench::run();
         log::flush();

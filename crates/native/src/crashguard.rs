@@ -26,11 +26,13 @@ pub struct Point {
 }
 
 /// What the runtime gives: `arm` (this thread compiles inside a guarded call: the address of its
-/// `Point`), `disarm` (the call returned or was recovered: the exception's code and address when
+/// `Point`; false where nothing could send this thread back, as under the host when it had no slot
+/// left for the thread: the call then runs unguarded and a crash in it is reported as before),
+/// `disarm` (the call returned or was recovered: the exception's code and address when
 /// it was recovered), `describe` (an address as module and offset) and `recovered` (a recovery
 /// happened: the runtime watches the driver's next compiles).
 pub struct Hooks {
-    pub arm: fn(u64),
+    pub arm: fn(u64) -> bool,
     pub disarm: fn() -> Option<(u32, u64)>,
     pub describe: fn(u64) -> String,
     pub recovered: fn(),
@@ -172,13 +174,17 @@ pub fn call<R>(f: impl FnOnce() -> R) -> Option<R> {
         if ARMED.with(|a| a.get()) != 0 {
             return Some(f());
         }
-        let mut out: Option<R> = None;
-        let mut slot: Slot<_> = (Some(|| out = Some(f())), None);
         let mut p = Point { rsp: 0, rip: 0 };
         let at = &mut p as *mut Point as u64;
+        // (Armed only where something can send this thread back: the runtime's fault handler
+        // leaves a fault in a driver alone while this thread is armed, the review of 2026-12-13.)
+        if !(h.arm)(at) {
+            return Some(f());
+        }
+        let mut out: Option<R> = None;
+        let mut slot: Slot<_> = (Some(|| out = Some(f())), None);
         ARMED.with(|a| a.set(at));
         TAKEN.with(|t| t.set(None));
-        (h.arm)(at);
         ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let fp = tramp_of(&slot);
         // SAFETY: the point and the slot live across the call; the trampoline matches the slot.

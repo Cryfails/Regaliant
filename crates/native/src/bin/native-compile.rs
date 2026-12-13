@@ -5,6 +5,10 @@
 //! failures to local-data/native/ (the game's facts stay in local-data);
 //! `--write` also keeps the modules there. `--dyn`: the dynamic forms (`Spec::dyn_classes`) of
 //! the programs with images they never sample, the others counted as not compiled.
+//! `--device`: the modules written as this process's device takes them (`gpu::device_code`: maximal
+//! reconvergence and the NaN rules where decided; `DS_NATIVE_PORTABLE=1` decides as on AMD's and
+//! Intel's cards), each compute module's store key beside it in `keys.txt` (`c<key> <file>`, as
+//! `exec::build_compute` keys it), `--nest` and `--depth` as `--inspect`'s (the runtime's forms).
 //! `--wavesg`: every program with the wave as one subgroup asked for (`Spec::wave_sg`, the
 //! runtime's default where every compute subgroup of the device is 32 wide); `--lean`: the lean
 //! loads (`Spec::lean_loads`, the runtime's default); `--groups`: scalar loads in groups
@@ -36,6 +40,29 @@ struct Tally {
     failures: Vec<String>,
     handles: u64,
     max_words: (usize, u64),
+    /// `--device`: the compute modules' store keys (`c<key> <file>`).
+    keys: Vec<String>,
+}
+
+/// A compute module's store key as `exec::build_compute` makes it: `c1`, the code the driver is
+/// given, set 0's bindings (number, descriptor type), the push constants' size; None for a module
+/// with a binding that path refuses.
+fn compute_key(code: &[u32], bindings: &[rdna::translate::Binding]) -> Option<u64> {
+    use rdna::translate::BindingKind as K;
+    let mut k = native::store::Key::new(b"c1");
+    k.words(code);
+    for b in bindings {
+        let ty = match b.kind {
+            K::SgprUniform => 6u64,
+            K::SgprData | K::Buffer(_) | K::Gds | K::Debug | K::Watchdog | K::LodStats | K::Marks => 7,
+            K::Address(_) => continue,
+            _ => return None,
+        };
+        k.u64(b.binding as u64);
+        k.u64(ty);
+    }
+    k.u64(native::gpu::PUSH_BYTES as u64);
+    Some(k.get())
 }
 
 /// A program's hash over its decoded words (from its start to its last
@@ -57,6 +84,8 @@ fn main() {
     let mut wavesg = false;
     // (`--lean`: the lean loads, `Spec::lean_loads`, as the runtime has them by default.)
     let mut lean = false;
+    // (`--device`: the modules as the device takes them, their compute keys in `keys.txt`.)
+    let mut device = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(6).max(1),
@@ -66,6 +95,7 @@ fn main() {
             "--wavesg" => wavesg = true,
             // (`--inspect` with `--dis`: the program's instructions too; with `--nest`, read below.)
             "--lean" => lean = true,
+            "--device" => device = true,
             "--dis" | "--nest" | "--depth" | "--noguards" | "--smemwide" | "--perlane" | "--votes" | "--counts" | "--groups" | "--nogroups" => {}
             // (`--spec <file>`: read below.)
             "--spec" => {
@@ -243,6 +273,10 @@ fn main() {
                         if std::env::args().any(|a| a == "--perlane") && pp.kind == shaderlib::Kind::Compute {
                             pp.spec.per_lane = true;
                         }
+                        pp.spec.dom_nest |= std::env::args().any(|a| a == "--nest");
+                        if std::env::args().any(|a| a == "--depth") {
+                            native::compile::compare_on_depth(&mut pp);
+                        }
                         if dynamic {
                             let lay = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec)?;
                             if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay) == 0 {
@@ -275,8 +309,15 @@ fn main() {
                                         t.max_words = (out.spirv.len(), h);
                                     }
                                     if let Some(w) = &write {
-                                        let bytes: Vec<u8> = out.spirv.iter().flat_map(|x| x.to_le_bytes()).collect();
-                                        let _ = std::fs::write(w.join(format!("{h:016x}-{kind}.spv")), bytes);
+                                        let code = if device { native::gpu::device_code(&out.spirv) } else { std::borrow::Cow::Borrowed(&out.spirv[..]) };
+                                        let bytes: Vec<u8> = code.iter().flat_map(|x| x.to_le_bytes()).collect();
+                                        let file = format!("{h:016x}-{kind}.spv");
+                                        let _ = std::fs::write(w.join(&file), bytes);
+                                        if device {
+                                            if let Some(k) = compute_key(&code, &out.bindings) {
+                                                t.keys.push(format!("c{k:016x} {file}"));
+                                            }
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -327,5 +368,8 @@ fn main() {
     if std::fs::create_dir_all(&out).is_ok() {
         let _ = std::fs::write(out.join("compile.txt"), &r);
         let _ = std::fs::write(out.join("compile-failures.txt"), t.failures.join("\n"));
+        if let (true, Some(w)) = (device, &write) {
+            let _ = std::fs::write(w.join("keys.txt"), t.keys.join("\n"));
+        }
     }
 }

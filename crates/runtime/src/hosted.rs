@@ -61,7 +61,9 @@ const PASSED_LOG: usize = 16;
 const HELD_RING: usize = 4096;
 /// Runs one hold request carries (`hold_by_host`).
 pub const HOLD_RUNS: usize = 1024;
-const MAGIC: u64 = 0x6473_706f_7274_4833; // "dsportH3"
+const MAGIC: u64 = 0x6473_706f_7274_4834; // "dsportH4"
+/// Threads that can be inside a guarded pipeline compile at once (`Shared::recover`).
+const RECOVER_SLOTS: usize = 64;
 
 /// The shared mapping.
 #[repr(C)]
@@ -142,6 +144,13 @@ struct Shared {
     /// the host adds a line there when the game ends at an exception nothing handled.
     log_path_len: AtomicU32,
     log_path: [std::sync::atomic::AtomicU16; 520],
+    /// Threads inside a guarded pipeline compile (`native::crashguard`, issue #53): (thread id,
+    /// the address of its recovery point in the game's memory (0: not inside one), the exception
+    /// the host recovered it from (0: none), the faulting instruction). A slot is a thread's while
+    /// it lives (`guard_slot`). The host sends a thread back to its point when a fault inside a
+    /// driver goes unhandled there (`recover_thread`), and counts it.
+    recover: [[AtomicU64; 4]; RECOVER_SLOTS],
+    recovered: AtomicU64,
 }
 
 /// dsport's view of the mapping (hosted), or null.
@@ -224,6 +233,65 @@ unsafe fn hide_debugger() -> bool {
 /// Whether dsport runs under its host.
 pub fn on() -> bool {
     !SHARED.load(Ordering::Acquire).is_null()
+}
+
+/// This thread's slot in `Shared::recover` while it lives (claimed at its first guarded compile,
+/// given back when it ends).
+struct GuardSlot(usize);
+
+impl Drop for GuardSlot {
+    fn drop(&mut self) {
+        if let Some(s) = shared()
+            && self.0 < RECOVER_SLOTS
+        {
+            s.recover[self.0][1].store(0, Ordering::Release);
+            s.recover[self.0][0].store(0, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    /// `RECOVER_SLOTS`: none (no host, or none was free).
+    static GUARD_SLOT: GuardSlot = GuardSlot(guard_claim());
+}
+
+fn guard_claim() -> usize {
+    let Some(s) = shared() else { return RECOVER_SLOTS };
+    let tid = unsafe { GetCurrentThreadId() } as u64;
+    s.recover.iter().position(|r| r[0].compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire).is_ok()).unwrap_or(RECOVER_SLOTS)
+}
+
+/// `native::crashguard`'s arm: this thread compiles inside a guarded call whose recovery point is
+/// at `point` (the host reads it there at a fault nothing handled).
+pub fn guard_arm(point: u64) {
+    let Some(s) = shared() else { return };
+    let _ = GUARD_SLOT.try_with(|g| {
+        if g.0 < RECOVER_SLOTS {
+            let r = &s.recover[g.0];
+            r[2].store(0, Ordering::Release);
+            r[3].store(0, Ordering::Release);
+            r[1].store(point, Ordering::Release);
+        }
+    });
+}
+
+/// `native::crashguard`'s disarm: the guarded call returned, or the host sent the thread back
+/// (then the exception's code and address).
+pub fn guard_disarm() -> Option<(u32, u64)> {
+    let s = shared()?;
+    GUARD_SLOT
+        .try_with(|g| {
+            if g.0 >= RECOVER_SLOTS {
+                return None;
+            }
+            let r = &s.recover[g.0];
+            r[1].store(0, Ordering::Release);
+            let code = r[2].swap(0, Ordering::AcqRel);
+            let at = r[3].swap(0, Ordering::AcqRel);
+            (code != 0).then_some((code as u32, at))
+        })
+        .ok()
+        .flatten()
 }
 
 /// Maps the host's shared state when `DS_HOSTED` names it (at start-up).
@@ -1166,6 +1234,11 @@ pub fn run_host() -> ! {
                     s.retried.fetch_add(1, Ordering::Relaxed);
                 } else if exc == 0x8000_0003 && first_bp {
                     first_bp = false;
+                } else if e.dwFirstChance == 0 && recover_thread(s, pi.hProcess, ev.dwThreadId, &rec, &modules) {
+                    // (Nothing in the game handled a fault inside a driver while this thread
+                    // compiled one of native's pipelines in a guarded call: sent back to the call's
+                    // recovery point, the game goes on without that pipeline, `native::crashguard`.)
+                    s.recovered.fetch_add(1, Ordering::Relaxed);
                 } else {
                     status = DBG_EXCEPTION_NOT_HANDLED;
                     // (The second chance: nothing in the game took it, and it ends there. Its
@@ -1258,6 +1331,54 @@ unsafe fn note_module(modules: &mut Vec<(u64, u64, String)>, process: HANDLE, ba
     };
     modules.retain(|m| m.0 != base);
     modules.push((base, size.max(0x1000), name));
+}
+
+/// A fault nothing handled (second chance) on thread `tid` inside a guarded pipeline compile
+/// (`Shared::recover`): the thread sent back to its recovery point (its stack pointer and
+/// instruction read from the game's memory, the direction flag cleared), the exception noted in
+/// its slot. Only faults a driver's compile can make, and none inside the game's own program.
+unsafe fn recover_thread(s: &Shared, process: HANDLE, tid: u32, rec: &EXCEPTION_RECORD, modules: &[(u64, u64, String)]) -> bool {
+    #[repr(C, align(16))]
+    struct Aligned(CONTEXT);
+    const CONTEXT_CONTROL_AMD64: u32 = 0x0010_0001;
+    let code = rec.ExceptionCode as u32;
+    if !matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_0094 | 0xC000_0095 | 0xC000_0096) {
+        return false;
+    }
+    let at = rec.ExceptionAddress as u64;
+    if modules.iter().any(|m| at >= m.0 && at < m.0 + m.1 && m.2.to_ascii_lowercase().ends_with(".exe")) {
+        return false;
+    }
+    let Some(slot) = s.recover.iter().find(|r| r[0].load(Ordering::Acquire) == tid as u64 && r[1].load(Ordering::Acquire) != 0) else { return false };
+    let point = slot[1].load(Ordering::Acquire);
+    let mut pt = [0u64; 2];
+    let mut got = 0usize;
+    unsafe {
+        if ReadProcessMemory(process, point as _, pt.as_mut_ptr() as _, 16, &mut got) == 0 || got != 16 || pt[0] == 0 || pt[1] == 0 {
+            return false;
+        }
+        let th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, tid);
+        if th.is_null() {
+            return false;
+        }
+        let mut c: Aligned = std::mem::zeroed();
+        c.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+        let mut ok = GetThreadContext(th, &mut c.0) != 0;
+        if ok {
+            c.0.Rsp = pt[0];
+            c.0.Rip = pt[1];
+            c.0.EFlags &= !0x400;
+            ok = SetThreadContext(th, &c.0) != 0;
+        }
+        CloseHandle(th);
+        if !ok {
+            return false;
+        }
+    }
+    slot[2].store(code as u64, Ordering::Release);
+    slot[3].store(at, Ordering::Release);
+    slot[1].store(0, Ordering::Release);
+    true
 }
 
 /// `a` as a module and offset (`dsport.exe+0x1234`).

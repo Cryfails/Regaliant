@@ -640,6 +640,27 @@ unsafe fn stack_bounded_frames(ctx: &CONTEXT, out: &mut [u64]) -> usize {
 /// debugger, Windows does not call it: `veh_body` logs a driver's access violation at first
 /// chance instead.)
 unsafe extern "system" fn unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
+    // (Without the host: a fault inside a driver while this thread compiles one of native's
+    // pipelines in a guarded call goes back to the call's recovery point, `native::crashguard`;
+    // the host does the same at the second chance.)
+    unsafe {
+        let rec = &*(*info).ExceptionRecord;
+        let code = rec.ExceptionCode as u32;
+        let rip = (*(*info).ContextRecord).Rip;
+        let host = host_image();
+        if matches!(code, 0xC0000005 | 0xC000001D | 0xC0000094 | 0xC0000095 | 0xC0000096)
+            && !(rip >= host.0 && rip < host.1)
+            && !in_guest(rip)
+            && let Some(p) = ::native::crashguard::armed()
+        {
+            let c = &mut *(*info).ContextRecord;
+            c.Rsp = p.rsp;
+            c.Rip = p.rip;
+            c.EFlags &= !0x400;
+            ::native::crashguard::note_taken(code, rec.ExceptionAddress as u64);
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+    }
     UNHANDLED.store(true, Ordering::SeqCst);
     unsafe { veh_body(info as *mut EXCEPTION_POINTERS) };
     EXCEPTION_CONTINUE_SEARCH
@@ -1424,7 +1445,10 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
             // frames; the NVIDIA driver crashed so on 2026-11-15, with the scouts of that day:
             // FINDINGS.md. Deeper in another module it is left to that module's own handlers, as
             // an access violation is: a 2026-11-15 review.)
-            if !matches!(code, 0xC0000005 | 0xC0000094) || !called_from_our_code(ctx, 3) {
+            // (Inside a guarded pipeline compile every such fault is the driver's, whatever called
+            // it: it goes on to the driver's handlers and then to the recovery,
+            // `native::crashguard`.)
+            if !matches!(code, 0xC0000005 | 0xC0000094) || !called_from_our_code(ctx, 3) || ::native::crashguard::armed().is_some() {
                 // (A fault inside the driver while it compiles one of our pipelines: which one,
                 // logged at first chance; its handlers, or none, decide the rest. A breakpoint
                 // too since 2026-11-24 night: NVIDIA's 621.40 compiler stops on one (status

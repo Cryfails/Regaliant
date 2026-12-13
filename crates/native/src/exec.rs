@@ -503,6 +503,20 @@ pub struct Built {
     wave_sg: bool,
 }
 
+/// `DS_NATIVE_SPV_DUMP=<dir>` (diagnosis, 2026-12-13): each compute module the driver is given,
+/// written there as `<kind><key>.spv` by its store key, so a pipeline a crash list or a driver
+/// fault line names is found again (with `DS_NATIVE_PORTABLE=1 DS_NATIVE_WAVESG=0` this RTX 4090
+/// translates as AMD's cards do); written once a key.
+fn spv_dump(kind: char, key: u64, code: &[u32]) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("DS_NATIVE_SPV_DUMP").map(std::path::PathBuf::from).filter(|d| std::fs::create_dir_all(d).is_ok())) else { return };
+    let path = dir.join(format!("{kind}{key:016x}.spv"));
+    if !path.exists() {
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
 /// A program's compute pipeline (`spec` carries its group size, RSRC2 and wave size): its native
 /// module translated (made again unmarked when its marked form is too big, `MARKED_BLOCKS_MAX`),
 /// its layouts and the pipeline made through the driver's cache. On any thread
@@ -562,6 +576,7 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
                     k.u64(b.descriptor_type.as_raw() as u64);
                 }
                 k.u64(crate::gpu::PUSH_BYTES as u64);
+                spv_dump('c', k.get(), &code);
                 s.make(d, 'c', k.get(), &|cache, flags| {
                     let mut i = info[0];
                     i.flags = flags;

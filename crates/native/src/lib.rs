@@ -32,6 +32,7 @@ pub mod addrbook;
 pub mod capture;
 pub mod check;
 pub mod compile;
+pub mod crashguard;
 pub mod exec;
 pub mod gpu;
 pub mod guards;

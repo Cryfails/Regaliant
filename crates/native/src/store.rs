@@ -965,6 +965,11 @@ impl Store {
                 Ok(cache) => {
                     let flags = if self.ask { vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED } else { vk::PipelineCreateFlags::empty() };
                     let (r, stepped) = with_crumb(k, || create(cache, flags));
+                    // (A crash the guard recovered from: the cache it used left as it is.)
+                    let Some(r) = r else {
+                        DATA.with(|b| *b.borrow_mut() = dec);
+                        return Err(self.recovered(k));
+                    };
                     let took = t.elapsed();
                     match r {
                         Ok(p) if self.ask || took < SLOW => {
@@ -1012,6 +1017,7 @@ impl Store {
         let t = Instant::now();
         let cache = unsafe { d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().flags(cflags), None) }.unwrap_or(vk::PipelineCache::null());
         let (r, stepped) = with_crumb(k, || create(cache, vk::PipelineCreateFlags::empty()));
+        let Some(r) = r else { return Err(self.recovered(k)) };
         let took = t.elapsed();
         if cache != vk::PipelineCache::null() {
             // (Not after a debug break stepped over in the compile: its result is not trusted
@@ -1028,6 +1034,27 @@ impl Store {
             self.add2(S_COMPILED, took);
         }
         Ok((p, if refused { Made::Refused } else { Made::Compiled }))
+    }
+
+    /// The driver crashed compiling `k` and the guard sent the thread back (`crashguard`): the
+    /// pipeline listed as crashed and left out, the session going on; logged with the fault.
+    fn recovered(&self, k: (u8, u64)) -> vk::Result {
+        let n = note_recovered(k);
+        let hooks = crate::crashguard::HOOKS.get();
+        let what = crate::crashguard::taken().map_or_else(|| "a fault nothing handled".to_string(), |(c, a)| format!("exception {c:#010x} at {}", hooks.map_or_else(|| format!("{a:#x}"), |h| (h.describe)(a))));
+        let line = format!(
+            "the pipeline store: the driver crashed compiling {}{:016x} ({what}): the pipeline left out and listed (crashed.txt), the game goes on ({n} such this session, {MAX_RECOVERIES} at most)",
+            k.0 as char, k.1
+        );
+        // (In the log at once as well as in the store's notes, which wait for its periodic line.)
+        if let Some(f) = crate::gpu::LOG.get() {
+            f(&format!("native exec: {line}"));
+        }
+        self.note(line);
+        if let Some(h) = hooks {
+            (h.recovered)();
+        }
+        vk::Result::ERROR_UNKNOWN
     }
 
     /// `cache`'s data kept as `k`'s record.
@@ -1335,18 +1362,47 @@ pub fn note_stepped_break() -> bool {
     STEPPED.try_with(|s| !s.replace(true)).unwrap_or(false)
 }
 
-/// Whether `k`'s compile crashed this driver before.
+/// Whether `k`'s compile crashed this driver before (in an earlier session, or in this one where
+/// the guard recovered from it).
 fn crashed_before(k: (u8, u64)) -> bool {
-    CRASH_LISTS.get().is_some_and(|(_, _, set)| set.contains(&k))
+    CRASH_LISTS.get().is_some_and(|(_, _, set)| set.contains(&k)) || lock(&RECOVERED).contains(&k)
 }
 
-/// `create` with this thread's crumb naming `k`: whether a debug break was stepped over in it.
-fn with_crumb<T>(k: (u8, u64), create: impl FnOnce() -> T) -> (T, bool) {
+/// The pipelines whose compile crashed the driver in this session, the guard recovering from it
+/// (`Store::recovered`).
+static RECOVERED: Mutex<Vec<(u8, u64)>> = Mutex::new(Vec::new());
+
+/// Recoveries in a session at most: past them a crash ends the session as before (so many
+/// crashes say something is wrong beyond a pipeline left out).
+const MAX_RECOVERIES: usize = 16;
+
+/// `create` with this thread's crumb naming `k`, inside a guarded call (`crashguard`): its result
+/// (`None`: a fault inside the driver that nothing handled, recovered from) and whether a debug
+/// break was stepped over in it.
+fn with_crumb<T>(k: (u8, u64), create: impl FnOnce() -> T) -> (Option<T>, bool) {
     let _ = CRUMB.try_with(|c| c.set(Some(k)));
     let _ = STEPPED.try_with(|s| s.set(false));
-    let r = create();
+    let r = if lock(&RECOVERED).len() < MAX_RECOVERIES {
+        crate::crashguard::call(|| {
+            crate::crashguard::sim_fault(k.1);
+            create()
+        })
+    } else {
+        Some(create())
+    };
     let _ = CRUMB.try_with(|c| c.set(None));
     (r, STEPPED.try_with(|s| s.replace(false)).unwrap_or(false))
+}
+
+/// A recovered crash's pipeline `k` in the crash list (as its fatal report would have put it),
+/// the session's own list too.
+fn note_recovered(k: (u8, u64)) -> usize {
+    let mut r = lock(&RECOVERED);
+    r.push(k);
+    if let Some((dir, driver, _)) = CRASH_LISTS.get() {
+        append_line(&dir.join("crashed.txt"), &format!("{}{:016x} {driver} (the session went on)", k.0 as char, k.1));
+    }
+    r.len()
 }
 
 pub fn set_device_for_store() {

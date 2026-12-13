@@ -2558,6 +2558,31 @@ pub fn no_gpu_exit(reason: &str) -> ! {
     }
 }
 
+/// After the first compile the game went on from when the driver crashed in it
+/// (`native::crashguard`): a watch that ends the game, as a stopped graphics card, when guarded
+/// compiles stay in progress and none finishes for two minutes (a lock the crashed compile left
+/// held would hold every compile after it: the game would freeze for good). The slowest compiles
+/// take seconds.
+fn compile_watch() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("compile watch".into()).spawn(|| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut last = (::native::crashguard::DONE.load(Relaxed), std::time::Instant::now());
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let done = ::native::crashguard::DONE.load(Relaxed);
+            if done != last.0 || ::native::crashguard::ACTIVE.load(Relaxed) == 0 {
+                last = (done, std::time::Instant::now());
+            } else if last.1.elapsed() >= Duration::from_secs(120) {
+                fatal_exit(EXIT_DEVICE_LOST, "the graphics driver stopped in a pipeline compile after a crash in an earlier one the game went on from");
+            }
+        }
+    });
+}
+
 pub fn fatal_exit(code: u32, reason: &str) -> ! {
     if ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         loop {
@@ -3015,6 +3040,12 @@ This happens when other software takes that range. Restart the PC and try again.
     recslab::start();
     hosted::init();
     hosted::self_test_maybe();
+    let _ = ::native::crashguard::HOOKS.set(::native::crashguard::Hooks {
+        arm: hosted::guard_arm,
+        disarm: hosted::guard_disarm,
+        describe: |a| exception::module_offset(a).map_or_else(|| format!("{a:#x}"), |(m, o)| format!("{m}+{o:#x}")),
+        recovered: compile_watch,
+    });
     if cfg.dispatch_bench {
         let code = gpu::dispbench::run();
         log::flush();

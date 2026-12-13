@@ -290,6 +290,15 @@ pub static DRIVER_CALLS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [cons
 /// What the pipeline store's crash lists held at its opening (`Gpu::open_store`), for the log.
 pub static CRASH_SAID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Checkpoints asked for by the runtime before the device is made (the last start lost its
+/// device in its first frames): made as with `DS_NATIVE_EXEC_CHECKPOINTS=1`, where the driver
+/// has them.
+pub static CHECKPOINTS_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Checkpoints stopped (`Exec::checkpoint`): the start that asked for them passed its first frames
+/// with its device (they cost the GPU ~5.5-7.5 ms a flip).
+pub static CHECKPOINTS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `f` counted in `DRIVER_CALLS` as kind `k`.
 #[inline]
 pub fn driver_call<T>(k: usize, f: impl FnOnce() -> T) -> T {
@@ -2244,7 +2253,11 @@ impl Gpu {
         // (The asking SDKs' needs, kept while the device is made: their names are in `ext_names`.)
         let mut ask_names: Vec<Needs> = Vec::new();
         let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default().fragment_shader_barycentric(true);
-        let want_bary = has_ext(ash::khr::fragment_shader_barycentric::NAME) && {
+        // (`DS_NATIVE_BARYCENTRIC=0` and `DS_NATIVE_PARTITIONED=0`, tests: the paths of cards
+        // without them (Pascal and older NVIDIA cards, Intel's) on this one: the pixel programs'
+        // per-vertex inputs through generated geometry shaders, the marks' plain form.)
+        let off = |n: &str| std::env::var(n).ok().as_deref() == Some("0");
+        let want_bary = !off("DS_NATIVE_BARYCENTRIC") && has_ext(ash::khr::fragment_shader_barycentric::NAME) && {
             let mut f = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
             unsafe { instance.get_physical_device_features2(pick, &mut f2) };
@@ -2255,7 +2268,7 @@ impl Gpu {
         }
         // (The pixel programs declare them only where the device takes them.)
         crate::compile::set_barycentric(want_bary);
-        let want_part = has_ext(ash::nv::shader_subgroup_partitioned::NAME);
+        let want_part = !off("DS_NATIVE_PARTITIONED") && has_ext(ash::nv::shader_subgroup_partitioned::NAME);
         if want_part {
             ext_names.push(ash::nv::shader_subgroup_partitioned::NAME.as_ptr());
         }
@@ -2291,7 +2304,10 @@ impl Gpu {
         // GPU ~5.5-7.5 ms a flip: a checkpoint after each dispatch and draw made every one wait
         // for the one before, queue 0x50's chain of small dispatches 5.3 -> 1.6 ms without them,
         // NATIVE-FINDINGS.md 2026-12-03.)
-        let want_ckpt = has_ext(ash::nv::device_diagnostic_checkpoints::NAME) && std::env::var("DS_NATIVE_EXEC_CHECKPOINTS").ok().as_deref() == Some("1");
+        // (Also on, `CHECKPOINTS_ASKED`, the start after a device lost in its first frames: that
+        // start's report then names the draw or dispatch, 2026-12-13, a GTX 1060's loss at its
+        // first frame that no path of this card's reproduced.)
+        let want_ckpt = has_ext(ash::nv::device_diagnostic_checkpoints::NAME) && (std::env::var("DS_NATIVE_EXEC_CHECKPOINTS").ok().as_deref() == Some("1") || CHECKPOINTS_ASKED.load(std::sync::atomic::Ordering::Relaxed));
         if want_ckpt {
             ext_names.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
         }
@@ -2389,6 +2405,13 @@ impl Gpu {
             let (feat, fast, interp) = (q.graphics_pipeline_library == vk::TRUE, pp.graphics_pipeline_library_fast_linking == vk::TRUE, pp.graphics_pipeline_library_independent_interpolation_decoration == vk::TRUE);
             (feat && fast && interp, format!("the device's pipeline libraries: {feat}, fast linking: {fast}, independent interpolation: {interp}"))
         };
+        // (The optional parts the modules may use, in the log: a player's card without one runs
+        // a path this PC runs only by its switch, 2026-12-13.)
+        let gpl_said = format!(
+            "{gpl_said}; fragment barycentrics: {}, partitioned subgroups: {}",
+            if want_bary { "on" } else { "off (per-vertex inputs through geometry shaders)" },
+            if want_part { "on" } else { "off" }
+        );
         if want_gpl {
             ext_names.push(ash::khr::pipeline_library::NAME.as_ptr());
             ext_names.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());

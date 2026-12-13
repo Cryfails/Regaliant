@@ -14164,6 +14164,12 @@ static LISTER_LOST_SET: AtomicBool = AtomicBool::new(false);
 /// fills, taken into the order side's log when it is printed.
 static ORDER_L: parking_lot::Mutex<Vec<(u64, u32, String)>> = parking_lot::Mutex::new(Vec::new());
 
+/// A device lost before flip `LOST_AT_START_FLIPS` leaves this file in the native cache's folder:
+/// the next start makes its device with checkpoints, and a session that passes that flip with its
+/// device removes it (2026-12-13).
+const LOST_AT_START: &str = "lost-at-start.txt";
+const LOST_AT_START_FLIPS: u64 = 600;
+
 /// Programs the lister found no pipeline for (`Lister::dispatch`, `Lister::draw`): the order
 /// side learns no clears' or holds' ranges from them (`Run::note_written`), which it notes
 /// before the lister runs the work.
@@ -18476,6 +18482,10 @@ impl Run {
             return;
         }
         self.lost = Some(self.flips);
+        // (Lost in the first frames: the next start makes its device with checkpoints.)
+        if self.flips < LOST_AT_START_FLIPS {
+            let _ = std::fs::write(super::native_cache().join(LOST_AT_START), format!("flip {}, {}\n", self.flips, self.k.sync().ex.gpu.driver_id));
+        }
         { let lx = self.k.sync(); crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; video memory: the system memory's heap {}, the device's {}; its work is dropped from here on", self.flips, lx.ex.gpu.fault_report(), lx.ex.mirror.address, lx.ex.mirror.address + lx.ex.mirror.size, lx.ex.mirror.base, lx.ex.checkpoint_report(), host_heap(), device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20))); }
         let addrs: Vec<u64> = self.k.sync().ex.gpu.fault_addresses().into_iter().filter(|&a| a != 0).collect();
         let m = &self.k.sync().ex.mirror;
@@ -19026,6 +19036,15 @@ impl Run {
                 self.stats.subs_in_frame = 0;
                 self.flips += 1;
                 self.k.want.flips = self.flips;
+                // (Past the first frames with its device: the marker of a loss at the start gone,
+                // and checkpoints it asked for stopped, `LOST_AT_START`.)
+                if self.flips == LOST_AT_START_FLIPS && self.lost.is_none() {
+                    let _ = std::fs::remove_file(super::native_cache().join(LOST_AT_START));
+                    if ::native::gpu::CHECKPOINTS_ASKED.load(Ordering::Relaxed) {
+                        ::native::gpu::CHECKPOINTS_OFF.store(true, Ordering::Relaxed);
+                        crate::info!("native exec: past flip {LOST_AT_START_FLIPS} with the device: the checkpoints the last start's loss asked for stopped");
+                    }
+                }
                 // (Reflex's markers: this frame's submissions end here, the next one's start.)
                 super::framegen::on_flip(self.flips);
                 // (The lister's counters for the reports, as it left them: NATIVE-DESIGN.md 10.)
@@ -24686,6 +24705,12 @@ fn run(rx: Receiver<Msg>) {
     // until 2026-12-13 only a checkout's game opened its store, so a player's compiled every
     // pipeline in play with the launcher's preparation unread.)
     ::native::store::set_device_for_store();
+    // (The last start lost its device in its first frames, `LOST_AT_START`: checkpoints on for
+    // this one, so its report names the draw or dispatch the GPU had reached.)
+    if let Ok(t) = std::fs::read_to_string(super::native_cache().join(LOST_AT_START)) {
+        ::native::gpu::CHECKPOINTS_ASKED.store(true, Ordering::Relaxed);
+        crate::info!("native exec: the last start lost its device in its first frames ({}): checkpoints on for this start where the driver has them, so a loss names its draw or dispatch", t.trim());
+    }
     // (With DLSS's additions where the upscalers' folder has its files: `upscale::make_device`.)
     let ex = match super::upscale::make_device().and_then(|mut g| {
         // (The performance overlay's card, `perfhud`: NVML's device matched by it, and its video

@@ -1200,7 +1200,7 @@ pub struct Dlss {
     /// (`prepare`; the old one's resources freed once the GPU is past it, `Sl::free_viewport`).
     viewport: u32,
     /// The mode, output size and own exposure last given (`slDLSSSetOptions`).
-    given: Option<(u32, (u32, u32), bool)>,
+    given: Option<(u32, (u32, u32), bool, u32)>,
     /// Evaluations into the current viewport (its first makes DLSS's feature).
     pub evals: u64,
     /// The last frame's view-projection (clip to previous clip).
@@ -1422,24 +1422,26 @@ impl Dlss {
     /// DLSS set for `mode` at `out` (`auto_exposure`: its own estimate, no exposure image): at a
     /// change a new viewport, the old one returned for `Sl::free_viewport` once the GPU is past
     /// it.
-    pub fn prepare(&mut self, mode: Mode, out: (u32, u32), auto_exposure: bool) -> Result<Option<u32>, String> {
+    pub fn prepare(&mut self, mode: Mode, out: (u32, u32), auto_exposure: bool, preset: u32) -> Result<Option<u32>, String> {
         let m = dlss_mode(mode);
-        if self.given == Some((m, out, auto_exposure)) {
+        if self.given == Some((m, out, auto_exposure, preset)) {
             return Ok(None);
         }
         let old = self.given.map(|_| self.viewport);
         if old.is_some() {
             self.viewport += 1;
         }
-        let o = Self::options(m, out, auto_exposure);
+        let o = Self::options(m, out, auto_exposure, preset);
         check("slDLSSSetOptions", unsafe { (self.set_options)(&self.vp(), &o) })?;
-        self.given = Some((m, out, auto_exposure));
+        self.given = Some((m, out, auto_exposure, preset));
         self.evals = 0;
         self.prev_vp = None;
         Ok(old)
     }
 
-    fn options(mode: u32, out: (u32, u32), auto_exposure: bool) -> DlssOptions {
+    /// `preset`: the model for every mode (`DLSSPreset`, Streamline's sl_dlss.h 2.14.16: 0 the
+    /// default, NVIDIA's choice for each mode; 10 J, 11 K, 12 L, 13 M).
+    fn options(mode: u32, out: (u32, u32), auto_exposure: bool, preset: u32) -> DlssOptions {
         DlssOptions {
             base: Base::new(T_DLSS_OPTIONS, 3),
             mode,
@@ -1451,12 +1453,12 @@ impl Dlss {
             color_buffers_hdr: B_TRUE,
             indicator_invert_x: B_FALSE,
             indicator_invert_y: B_FALSE,
-            dlaa_preset: 0,
-            quality_preset: 0,
-            balanced_preset: 0,
-            performance_preset: 0,
-            ultra_performance_preset: 0,
-            ultra_quality_preset: 0,
+            dlaa_preset: preset,
+            quality_preset: preset,
+            balanced_preset: preset,
+            performance_preset: preset,
+            ultra_performance_preset: preset,
+            ultra_quality_preset: preset,
             use_auto_exposure: if auto_exposure { B_TRUE } else { B_FALSE },
             alpha_upscaling_enabled: B_FALSE,
         }
@@ -1464,7 +1466,7 @@ impl Dlss {
 
     /// DLSS's render sizes for `mode` at `out`: the optimal one, the least and the most.
     pub fn render_sizes(&self, mode: Mode, out: (u32, u32)) -> Result<((u32, u32), (u32, u32), (u32, u32)), String> {
-        let o = Self::options(dlss_mode(mode), out, false);
+        let o = Self::options(dlss_mode(mode), out, false, 0);
         // SAFETY: a zeroed structure of plain fields, its head set.
         let mut s: DlssOptimal = unsafe { std::mem::zeroed() };
         s.base = Base::new(T_DLSS_OPTIMAL, 1);

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Frame generation works again when the game starts with it on. Before, it showed no generated
+  frames until it was turned off and on.
+- On AMD RX 6000 cards the game no longer closes in the first minute. AMD's driver fails on a
+  few shaders there, and the game now plays on without them (issue #53).
+- DLSS Model in Graphics & Display picks NVIDIA's model letter for DLSS. Default keeps NVIDIA's
+  choice for each mode.
+
 ## 0.2.0
 
 - The native renderer, made for PC graphics cards, now draws the game. The old renderer

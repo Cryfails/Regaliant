@@ -4040,6 +4040,9 @@ impl Exec {
             }
         }
         let (Some(_), Some(cb)) = (&self.gpu.ckpt, self.cb) else { return };
+        if crate::gpu::CHECKPOINTS_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if self.marks.len() < RING {
             self.marks.resize(RING, (0, false, 0));
         }

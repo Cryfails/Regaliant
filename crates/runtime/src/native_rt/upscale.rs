@@ -106,6 +106,20 @@ pub fn offers(k: crate::gpu::upscale::Kind) -> bool {
     }
 }
 
+/// The DLSS Model setting as DLSS's preset for every mode (`DLSSPreset`, Streamline's sl_dlss.h
+/// 2.14.16): 0 Default (NVIDIA's choice for each mode: K for Quality, Balanced and DLAA, M for
+/// Performance, L for Ultra Performance), 10 J, 11 K, 12 L, 13 M. Taken at the next evaluation.
+pub static DLSS_PRESET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The DLSS Model setting's option (Default, J, K, L, M as 0 to 4): its preset from now.
+pub fn set_dlss_model(option: u32) {
+    const PRESETS: [u32; 5] = [0, 10, 11, 12, 13];
+    let p = PRESETS[option.min(4) as usize];
+    if DLSS_PRESET.swap(p, Relaxed) != p {
+        crate::info!("native upscaler: DLSS Model {}", ["Default", "J", "K", "L", "M"][option.min(4) as usize]);
+    }
+}
+
 /// The device was made: the upscalers it runs are known from now (`offers`).
 static UPSCALERS_KNOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2190,7 +2204,7 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
                 (None, None, Some(x)) => x.lock().map_err(|_| "XeSS's lock was poisoned".to_string()).and_then(|mut x| x.record(&device, cb, &deval)),
                 (None, Some((d, mode, auto, camera)), _) => match (SL.get(), d.lock()) {
                     (Some(sl), Ok(mut d)) => {
-                        let r = match d.prepare(*mode, size, *auto) {
+                        let r = match d.prepare(*mode, size, *auto, DLSS_PRESET.load(Relaxed)) {
                             Ok(Some(old)) => {
                                 DLSS_STALE.lock().unwrap_or_else(|e| e.into_inner()).push(old);
                                 Ok(())

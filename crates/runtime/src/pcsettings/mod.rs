@@ -243,6 +243,12 @@ pub fn graphics_items() -> Vec<Item> {
             kind: ItemKind::Choice(vec![s("Off"), s("25%"), s("50%"), s("75%"), s("100%")], 0),
         },
         Item {
+            id: s("DlssModel"),
+            label: s("DLSS Model"),
+            tooltip: s("The DLSS model for every Upscaling mode. Default lets NVIDIA choose the best one for each mode."),
+            kind: ItemKind::Choice(vec![s("Default"), s("J"), s("K"), s("L"), s("M")], 0),
+        },
+        Item {
             id: s("FrameGeneration"),
             label: s("Frame Generation"),
             tooltip: s("Shows generated frames between the game's. 3x and 4x need an RTX 50 and give 2x on other cards."),
@@ -294,7 +300,12 @@ pub fn graphics_items() -> Vec<Item> {
     // files are there and the card has not been found without it, or FSR's where its library is
     // there and the device has its queues, `native_rt::framegen::may_offer`; main's renderer's
     // only with its switch, `framegen::enabled`, not in 0.1.10.)
-    items.into_iter().filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled()).collect()
+    // (DLSS Model only where native offers DLSS.)
+    items
+        .into_iter()
+        .filter(|i| i.id != "FrameGeneration" || crate::native_rt::framegen::may_offer() || crate::gpu::upscale::framegen::enabled())
+        .filter(|i| i.id != "DlssModel" || (crate::native_rt::own() && crate::native_rt::upscale::offers(crate::gpu::upscale::Kind::Dlss)))
+        .collect()
 }
 
 /// Geometry Detail's tessellation per option (density, fade-out start, smallest edge): None for
@@ -467,6 +478,7 @@ pub fn apply() {
     // Frame Generation: Off or the multiplier (the card's largest at most), the native
     // renderer's own (`native_rt::framegen`) where it runs, else main's renderer's.
     if crate::native_rt::own() {
+        crate::native_rt::upscale::set_dlss_model(get("DlssModel").unwrap_or(0));
         crate::native_rt::framegen::set_choice(get("FrameGeneration").unwrap_or(0));
     } else if crate::gpu::upscale::framegen::enabled() {
         crate::gpu::upscale::framegen::set_player_choice(get("FrameGeneration").unwrap_or(0) + 1);

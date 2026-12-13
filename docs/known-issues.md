@@ -8,6 +8,8 @@
 - Areas, bosses and the story were reached by the developer's shortcuts in testing. A full playthrough has not been made.
 - Water outside the Nexus can show bands. Some other rare picture faults are known.
 - A single black frame can flash as a load begins.
+- Rarely, fog can turn the distant scenery black or white. Restarting the game usually clears it.
+- On RTX 50, AMD and Intel cards the opening's lightning can flash odd colours for a moment.
 - The sky in the opening cutscene is a little darker than on PS5. Some light shafts look softer too.
 - HDR has not been seen on an HDR screen yet.
 - AMD and Intel graphics cards have not been tested with the new renderer.

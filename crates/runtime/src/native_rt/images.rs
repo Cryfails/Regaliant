@@ -320,6 +320,13 @@ impl Made {
 /// bake.
 const PER_FRAME_WRITES: u32 = 8;
 
+/// The flips a texture that came back within 300 flips of its give-back is left by `evict_unused`
+/// (`Reg::came_back`): 1,800 (`DS_NATIVE_CAME_BACK_HOLD=<flips>` for the A/B, 0 none).
+fn came_back_hold() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_CAME_BACK_HOLD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1_800))
+}
+
 /// The system memory the GPU's images given back with their content may hold (`Reg::paged`):
 /// past it the longest held is dropped (its image counted as lost, `lost_gpu`), so that the pages
 /// of places left long ago do not keep the newest out.
@@ -584,6 +591,12 @@ pub struct Reg {
     lost_gpu_remade: u64,
     /// Textures given back by `evict_unused` or a slab's draining, with the flip (`remade_after`).
     evicted_at: HashMap<ImageKey, u64>,
+    /// Textures made again within 300 flips of their give-back, with the flip they came back:
+    /// `evict_unused` leaves them for 1,800 flips (`came_back_hold`). On an 8 GB card under
+    /// pressure 10,300 of 19,900 textures given back in 32 minutes came back that soon, each one
+    /// filled again on the executor's thread for memory it took again at once (a 3070 Ti's log,
+    /// 2026-12-13).
+    came_back: HashMap<ImageKey, u64>,
     /// Diagnosis: the GPU's images made again zeroed, until the GPU writes them (the flip made
     /// again), and the count of those a sampled view read first (directly, named in a table of
     /// views): content lost on screen (`zeroed_check`).
@@ -1302,6 +1315,11 @@ impl Reg {
     /// out frames for memory gives its images back).
     pub fn clear_used(&mut self) {
         self.used.clear();
+    }
+
+    /// Whether `note_frame_op` records this frame's operations (so their lines are worth making).
+    pub fn frame_noting(&self) -> bool {
+        ((self.frame_touched.is_some() && !super::exec::dump_rolling()) || frame_lists().is_some()) && self.frame_progs.len() < 200_000
     }
 
     /// A dispatch or draw of the frame being dumped (`native dumpframe`), for its `programs.txt`.
@@ -2060,6 +2078,13 @@ impl Reg {
             let age = self.now.saturating_sub(at);
             self.stats.remade_after[if age < 60 { 0 } else if age < 300 { 1 } else if age < 1_800 { 2 } else { 3 }] += 1;
             self.stats.remade_bytes += self.images.get(key).map_or(0, |i| i.n.bytes);
+            if age < 300 {
+                self.came_back.insert(*key, self.now);
+                if self.came_back.len() > 65_536 {
+                    let cut = self.now.saturating_sub(came_back_hold());
+                    self.came_back.retain(|_, f| *f >= cut);
+                }
+            }
         }
         if gpu && watch_init(key.base) {
             crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} made zeroed for the GPU's writes at title flip {} (to be written {}, depth {}, written before {}, a storage T# {})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, self.for_write, crate::gpu::images::is_depth(key.format), self.gpu_made.contains(&gpu_mem(key)), self.storage_writes(key));
@@ -3332,6 +3357,8 @@ impl Reg {
             .images
             .keys()
             .filter(|k| !self.unfilled.contains_key(k) && !self.stencil_of.values().any(|d| d == *k))
+            // (Not a texture that came back soon after its last give-back, for a while: `came_back`.)
+            .filter(|k| self.came_back.get(k).is_none_or(|&f| f + came_back_hold() <= now))
             // (The GPU's images that may hold content a later flip reads, `keeps_content`, only
             // when that content can be kept in system memory, `pageable`.)
             .filter(|k| !(self.gpu_written(k) && self.keeps_content(k) && !self.pageable(k)))

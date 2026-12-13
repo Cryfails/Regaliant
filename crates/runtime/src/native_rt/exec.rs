@@ -2597,13 +2597,14 @@ fn label_line() -> bool {
     LABEL_LINES.fetch_add(1, Ordering::Relaxed) < 3000
 }
 
-/// `DS_NATIVE_ORDER_WATCH=<consumer hash>,<producer hash>` (diagnosis): a consumer program that runs
-/// with no run of its producer since its own last run, logged with its queue's last passed wait.
+/// `DS_NATIVE_ORDER_WATCH=<consumer hash>,<producer hash>` (or `+` between them, diagnosis): a
+/// consumer program that runs with no run of its producer since its own last run, logged with its
+/// queue's last passed wait.
 fn order_watch() -> Option<(u64, u64)> {
     static W: OnceLock<Option<(u64, u64)>> = OnceLock::new();
     *W.get_or_init(|| {
         let v = std::env::var("DS_NATIVE_ORDER_WATCH").ok()?;
-        let mut it = v.split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok());
+        let mut it = v.split([',', '+']).filter_map(|s| u64::from_str_radix(s.trim(), 16).ok());
         Some((it.next()?, it.next()?))
     })
 }
@@ -3110,6 +3111,48 @@ fn general_on() -> bool {
 fn general_force() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL_FORCE").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_GENERAL_FORCE=<hex hash>+...` (a test): only those programs (a compute program, or
+/// either stage of a draw) served by their general forms for good (`general_force_of`).
+fn general_force_list() -> &'static [u64] {
+    static V: OnceLock<Vec<u64>> = OnceLock::new();
+    V.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_GENERAL_FORCE").unwrap_or_default();
+        if v.trim() == "1" {
+            return Vec::new();
+        }
+        v.split(['+', ',']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()
+    })
+}
+
+/// Whether a program's (or a pair's: either hash) uses are forced to its general form.
+fn general_force_of(hashes: &[u64]) -> bool {
+    general_force() || !general_force_list().is_empty() && hashes.iter().any(|h| general_force_list().contains(h))
+}
+
+/// `DS_NATIVE_GENERAL_LOG=1` (diagnosis): each program's (a compute program's, a draw's pair's)
+/// turns between its general form and its variant logged with the flips (`note_form`): which
+/// forms served when a picture went wrong.
+fn general_log_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL_LOG").ok().as_deref() == Some("1"))
+}
+
+/// A program's form at this use (`general_log_on`): logged when it differs from its last use's.
+#[cold]
+fn note_form(kind: &str, id: u64, general: bool, flip: u64, title_flip: u64) {
+    static LAST: parking_lot::Mutex<Option<HashMap<u64, bool>>> = parking_lot::Mutex::new(None);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let mut g = LAST.lock();
+    let m = g.get_or_insert_with(HashMap::new);
+    let was = m.insert(id, general);
+    if was == Some(general) || was.is_none() && !general {
+        return;
+    }
+    if LINES.fetch_add(1, Ordering::Relaxed) < 20_000 {
+        crate::info!("native exec: form: {kind} {id:016x} {} at flip {flip} (title flip {title_flip})", if general { "general" } else { "variant" });
+    }
 }
 
 /// `DS_NATIVE_BATCH_LATER=0`: a program made batched waits for its batched pipeline at its next
@@ -6555,6 +6598,14 @@ fn nan_watch() -> &'static [u64] {
     static V: OnceLock<Vec<u64>> = OnceLock::new();
     V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH").unwrap_or_default().split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
 }
+
+/// `DS_NATIVE_EXEC_NAN_WATCH_WRITERS=<hex program hash>+...` (diagnosis): the NaN watch also reads
+/// every RGBA16F image those programs stored to last, wherever it sits (the wind field's volumes
+/// move between runs and within one).
+fn nan_watch_writers() -> &'static [u64] {
+    static V: OnceLock<Vec<u64>> = OnceLock::new();
+    V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_WRITERS").unwrap_or_default().split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
 /// The walk's rule by part, for the flip log (`DS_NATIVE_EXEC_FLIPLOG`): the write watch's looks
 /// (time, calls), the pages hashed (time, pages), the own pages' handling (time).
 static WALK_WW_NS: AtomicU64 = AtomicU64::new(0);
@@ -7201,6 +7252,75 @@ fn trace_read_light() -> bool {
 fn trace_read_cap() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if trace_read_light() { 400 } else { 64 }))
+}
+
+/// `DS_NATIVE_EXEC_TRACE_EVERY=<n>` (diagnosis): a traced program's buffer inputs and load words
+/// taken at every nth title flip only, so the cap spans n times as long a walk.
+fn trace_every_due(flip: u64) -> bool {
+    flip % trace_every().max(1) == 0
+}
+
+/// `DS_NATIVE_EXEC_BUF_WRITERS=<hex base>+<hex bytes>/...` (diagnosis): the programs whose
+/// dispatches the walk finds writing into those ranges, each program and range said the first
+/// time with its walk flip and queue, and at every 4,096th such dispatch (2026-12-13: which pass
+/// fills the probe light the fog reads).
+fn buf_writers() -> &'static [(u64, u64)] {
+    static V: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+    V.get_or_init(|| {
+        std::env::var("DS_NATIVE_EXEC_BUF_WRITERS")
+            .unwrap_or_default()
+            .split(['/', ','])
+            .filter_map(|r| {
+                let (b, n) = r.split_once('+')?;
+                Some((u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).ok()?, u64::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()?))
+            })
+            .collect()
+    })
+}
+
+#[cold]
+fn buf_writers_note(h: u64, queue: u32, wr: &[(u64, u64)]) {
+    static SEEN: parking_lot::Mutex<Option<HashMap<(u64, usize), u64>>> = parking_lot::Mutex::new(None);
+    let flip = WALK_FLIP.load(Ordering::Relaxed);
+    let mut g = SEEN.lock();
+    let seen = g.get_or_insert_with(HashMap::new);
+    for (i, &(rb, rn)) in buf_writers().iter().enumerate() {
+        if let Some(&(b, n)) = wr.iter().find(|&&(b, n)| b < rb + rn && rb < b + n) {
+            let c = seen.entry((h, i)).or_insert(0);
+            *c += 1;
+            if *c == 1 || *c % 4096 == 0 {
+                crate::info!("native exec: buffer writers: {h:016x} writes {b:#x}+{n:#x} into the watched {rb:#x}+{rn:#x} at walk flip {flip} on queue {queue:#x} (such dispatch {})", *c);
+            }
+        }
+    }
+}
+
+/// `DS_NATIVE_EXEC_TRACE_DUMP=<n>`: whether a traced dispatch's buffer ranges are written to files
+/// at this title flip: n flips at most, every 2048th, or with `DS_NATIVE_EXEC_TRACE_AT_NAN=1` the
+/// first ones the trace takes from the NaN's onset.
+fn trace_dump_due(flip: u64) -> bool {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static DONE: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let n = *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_DUMP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if n == 0 || (!super::images::trace_at_nan() && flip % 2048 != 0) {
+        return false;
+    }
+    let mut g = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if g.contains(&flip) {
+        return true;
+    }
+    if (g.len() as u64) < n {
+        g.push(flip);
+        return true;
+    }
+    false
+}
+
+/// `DS_NATIVE_EXEC_TRACE_EVERY`'s n (0 unset). Set, the buffer inputs and load words are taken from
+/// the boot on (`DS_NATIVE_EXEC_TRACE_AT_NAN=1` then holds back only the image readbacks).
+fn trace_every() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 fn stencil_probe_on() -> bool {
@@ -8061,6 +8181,13 @@ fn device_budget() -> Option<(u64, u64)> {
     b.map(|(u, b)| (u, b.min(sim_vram_budget())))
 }
 
+/// The memory thread's ticks (half seconds) with video memory short in a session after which
+/// Texture Detail's Automatic takes Reduced: a minute (`DS_NATIVE_TEX_AUTO_SHORT_S=<s>` for tests).
+fn tex_auto_short_ticks() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_TEX_AUTO_SHORT_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60) * 2)
+}
+
 /// `DS_NATIVE_VRAM_BUDGET_MIB=<n>` (tests of smaller cards on this one): the device's video memory
 /// budget taken as at most n MiB, so the executor keeps its images and mirror as it would on a
 /// card with that much (an 8 GB card's budget is ~7,300 MiB); the allocations themselves still
@@ -8469,6 +8596,35 @@ fn apply_classes(spec: &mut rdna::translate::Spec, classes: &[(usize, rdna::tran
 fn target_log_bases() -> &'static [u64] {
     static S: OnceLock<Vec<u64>> = OnceLock::new();
     S.get_or_init(|| std::env::var("DS_NATIVE_TARGET_LOG").unwrap_or_default().split(['+', ',']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+
+/// Stage B's chain for one draw (`Front::upscale_chain_plan`): its record with the images drawn
+/// again in their places, the view it is drawn again into, and the link its target becomes (None:
+/// it draws into an image drawn again already), at the render size `r` and output size `o`.
+struct ChainDraw {
+    rec: Vec<u32>,
+    view: ash::vk::ImageView,
+    link: Option<super::upscale::Link>,
+    r: (u32, u32),
+    o: (u32, u32),
+}
+
+/// Stage B's viewport and scissor: the title's `d` at the render size `r` scaled to the output
+/// size `o`.
+fn stage_b_dynamic(d: &::native::exec::DynState, r: (u32, u32), o: (u32, u32)) -> ::native::exec::DynState {
+    let (fx, fy) = (o.0 as f32 / r.0 as f32, o.1 as f32 / r.1 as f32);
+    let mut dy = *d;
+    dy.viewport.x *= fx;
+    dy.viewport.y *= fy;
+    dy.viewport.width *= fx;
+    dy.viewport.height *= fy;
+    let sc = d.scissor;
+    let sx = |v: i32| ((v as f32 * fx).round() as i32).clamp(0, o.0 as i32);
+    let sy = |v: i32| ((v as f32 * fy).round() as i32).clamp(0, o.1 as i32);
+    let (x0, y0) = (sx(sc.offset.x), sy(sc.offset.y));
+    let (x1, y1) = (sx(sc.offset.x.saturating_add(sc.extent.width as i32)), sy(sc.offset.y.saturating_add(sc.extent.height as i32)));
+    dy.scissor = ash::vk::Rect2D { offset: ash::vk::Offset2D { x: x0, y: y0 }, extent: ash::vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } };
+    dy
 }
 
 /// `DS_NATIVE_WRITE_WATCH=<w>x<h>x<layers>x<bytes a texel>+...` (diagnosis): the memory of the
@@ -11197,6 +11353,9 @@ impl Front {
         if SLOT_TRACE_ON.load(Ordering::Relaxed) {
             walk_slot_note(prog.hash, disp_extent(&groups, local), &pre.srcs.images, self.queue);
         }
+        if !buf_writers().is_empty() && !wranges.is_empty() {
+            buf_writers_note(prog.hash, self.queue, &wranges);
+        }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), batch: Vec::new() })));
         self.stats.dispatches += 1;
         ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
@@ -11582,6 +11741,9 @@ impl Front {
         }
         if SLOT_TRACE_ON.load(Ordering::Relaxed) {
             walk_slot_note(prog.hash, disp_extent(&groups, local), &pre.srcs.images, self.queue);
+        }
+        if !buf_writers().is_empty() && !wranges.is_empty() {
+            buf_writers_note(prog.hash, self.queue, &wranges);
         }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue, prog.hash) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
         self.stats.dispatches += 1;
@@ -19400,14 +19562,21 @@ impl Run {
                     // asks for a drift check, `NAN_ONSET`.)
                     // (Alone mode: from the executor's flip, its flips carrying no tag.)
                     let wat = if alone() { self.flips } else { tag };
-                    if !nan_watch().is_empty() && wat >= nan_watch_from() && (wat % nan_watch_every() == 0 || wat < NAN_DENSE_TO.load(Ordering::Relaxed)) {
+                    if (!nan_watch().is_empty() || !nan_watch_writers().is_empty()) && wat >= nan_watch_from() && (wat % nan_watch_every() == 0 || wat < NAN_DENSE_TO.load(Ordering::Relaxed)) {
                         let mut counts: Vec<u64> = Vec::new();
                         // (Per image: NaN, infinite and huge (4096 or more) halves, and the box of
                         // texels holding any of them, x, y and z or layer: where the garbage is.)
                         let mut details: Vec<String> = Vec::new();
                         let mut partial_total = 0u64;
-                        for &b in nan_watch() {
-                            let key = self.k.sync().img.images.keys().find(|k| k.base == b && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).copied();
+                        // (The listed bases, then the images the listed writers stored to last.)
+                        let mut keys: Vec<Option<crate::gpu::images::ImageKey>> = nan_watch().iter().map(|&b| self.k.sync().img.images.keys().find(|k| k.base == b && k.format == ash::vk::Format::R16G16B16A16_SFLOAT).copied()).collect();
+                        if !nan_watch_writers().is_empty() {
+                            let lx = self.k.sync();
+                            let mut by: Vec<crate::gpu::images::ImageKey> = lx.img.written.iter().filter(|(k, w)| nan_watch_writers().contains(w) && k.format == ash::vk::Format::R16G16B16A16_SFLOAT && lx.img.images.contains_key(k)).map(|(k, _)| *k).collect();
+                            by.sort_by_key(|k| k.base);
+                            keys.extend(by.into_iter().map(Some));
+                        }
+                        for key in keys {
                             let mut nan = u64::MAX;
                             let mut detail = "-".to_string();
                             if let Some(k) = key {
@@ -19420,11 +19589,25 @@ impl Run {
                                     // main's NaN in these volumes being all four channels, run -031509; red
                                     // alone there, green alone in run -033246.)
                                     let mut r_only = 0u64;
-                                    for t in b.chunks_exact(8) {
+                                    // (Where the texels NaN in some channels lie, and the first few with
+                                    // their halves: the seed's place in the volume.)
+                                    let (kw, kh) = (k.width as u64, k.height as u64);
+                                    let mut pbx = [u64::MAX, u64::MAX, u64::MAX, 0, 0, 0];
+                                    let mut psamples: Vec<String> = Vec::new();
+                                    for (ti, t) in b.chunks_exact(8).enumerate() {
                                         let k = (0..4).filter(|&c| {
                                             let h = u16::from_le_bytes([t[2 * c], t[2 * c + 1]]);
                                             h & 0x7C00 == 0x7C00 && h & 0x03FF != 0
                                         }).count();
+                                        if (1..4).contains(&k) {
+                                            let ti = ti as u64;
+                                            let (x, y, z) = (ti % kw, (ti / kw) % kh, ti / (kw * kh));
+                                            pbx = [pbx[0].min(x), pbx[1].min(y), pbx[2].min(z), pbx[3].max(x), pbx[4].max(y), pbx[5].max(z)];
+                                            if psamples.len() < 4 {
+                                                let hs: Vec<String> = (0..4).map(|c| format!("{:04x}", u16::from_le_bytes([t[2 * c], t[2 * c + 1]]))).collect();
+                                                psamples.push(format!("{x}.{y}.{z}:{}", hs.join("_")));
+                                            }
+                                        }
                                         // (`DS_NATIVE_EXEC_NAN_WATCH_NEG=1`: a finite negative colour channel
                                         // counts too: the fog's in-scattering went negative before the
                                         // picture went dark, run -122933.)
@@ -19457,8 +19640,9 @@ impl Run {
                                         }
                                     }
                                     partial_total += r_only;
+                                    let pdetail = if r_only > 0 && pbx[0] != u64::MAX { format!(" at x{}-{} y{}-{} z{}-{} ({})", pbx[0], pbx[3], pbx[1], pbx[4], pbx[2], pbx[5], psamples.join(" ")) } else { String::new() };
                                     nan = if nan_watch_r_only() { r_only } else { n + inf + huge };
-                                    detail = if n + inf + huge == 0 { format!("{n}/{inf}/{huge} partial {r_only}") } else { format!("{n}/{inf}/{huge} partial {r_only} x{}-{} y{}-{} z{}-{}", bx[0], bx[3], bx[1], bx[4], bx[2], bx[5]) };
+                                    detail = if n + inf + huge == 0 { format!("{:x} {n}/{inf}/{huge} partial {r_only}{pdetail}", k.base) } else { format!("{:x} {n}/{inf}/{huge} partial {r_only}{pdetail} x{}-{} y{}-{} z{}-{}", k.base, bx[0], bx[3], bx[1], bx[4], bx[2], bx[5]) };
                                 }
                             }
                             counts.push(nan);
@@ -19468,8 +19652,22 @@ impl Run {
                         // (Texels NaN in some channels but not all, the game's markers being all
                         // four: computed NaN. At their first sight the next frame's images are
                         // dumped, `native dumpframe`: the inputs of the pass that made them.)
-                        static PARTIAL_DUMPED: AtomicBool = AtomicBool::new(false);
-                        if partial_total > 0 && !PARTIAL_DUMPED.swap(true, Ordering::Relaxed) {
+                        // (`DS_NATIVE_EXEC_NAN_WATCH_PARTIAL=<n>[+<dumps>]`: at n texels or more, up
+                        // to that many dumps 600 flips apart at least; 1 and 1 by default.)
+                        static PARTIAL_DUMPS: AtomicU64 = AtomicU64::new(0);
+                        static PARTIAL_LAST: AtomicU64 = AtomicU64::new(0);
+                        let (pmin, pdumps) = {
+                            static V: OnceLock<(u64, u64)> = OnceLock::new();
+                            *V.get_or_init(|| {
+                                let v = std::env::var("DS_NATIVE_EXEC_NAN_WATCH_PARTIAL").unwrap_or_default();
+                                let mut it = v.split([',', '+']).map(|x| x.trim().parse::<u64>().ok());
+                                (it.next().flatten().unwrap_or(1).max(1), it.next().flatten().unwrap_or(1))
+                            })
+                        };
+                        let pdue = PARTIAL_DUMPS.load(Ordering::Relaxed) < pdumps && (PARTIAL_DUMPS.load(Ordering::Relaxed) == 0 || wat >= PARTIAL_LAST.load(Ordering::Relaxed) + 600);
+                        if partial_total >= pmin && pdue {
+                            PARTIAL_DUMPS.fetch_add(1, Ordering::Relaxed);
+                            PARTIAL_LAST.store(wat, Ordering::Relaxed);
                             FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
                             // (`DS_NATIVE_EXEC_TRACE_AT_NAN=1`: the traced programs from the next flip.)
                             super::images::TRACE_ONSET.store(self.flips + 1, Ordering::Relaxed);
@@ -23073,7 +23271,7 @@ impl Lister {
         let tiles = (r.0.div_ceil(16), r.1.div_ceil(16));
         let mut rec2 = rec.to_vec();
         let (mut taa_n, mut tile_src, mut tile_at) = (0, None, Vec::new());
-        for h in &prog.layout.handles {
+        for h in prog.layout.handles.iter().filter(|h| !matches!(h.kind, H::Sampler)) {
             let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
             let Some(&i) = rec.get(h.at as usize) else { continue };
             let Some((k, n)) = self.img.image_at(i, storage) else { continue };
@@ -23119,18 +23317,7 @@ impl Lister {
             return;
         }
         // (The title's viewport and scissor scaled to the output size.)
-        let (fx, fy) = (o.0 as f32 / r.0 as f32, o.1 as f32 / r.1 as f32);
-        let mut dy = p.dynamic;
-        dy.viewport.x *= fx;
-        dy.viewport.y *= fy;
-        dy.viewport.width *= fx;
-        dy.viewport.height *= fy;
-        let sc = p.dynamic.scissor;
-        let sx = |v: i32| ((v as f32 * fx).round() as i32).clamp(0, o.0 as i32);
-        let sy = |v: i32| ((v as f32 * fy).round() as i32).clamp(0, o.1 as i32);
-        let (x0, y0) = (sx(sc.offset.x), sy(sc.offset.y));
-        let (x1, y1) = (sx(sc.offset.x.saturating_add(sc.extent.width as i32)), sy(sc.offset.y.saturating_add(sc.extent.height as i32)));
-        dy.scissor = ash::vk::Rect2D { offset: ash::vk::Offset2D { x: x0, y: y0 }, extent: ash::vk::Extent2D { width: (x1 - x0).max(0) as u32, height: (y1 - y0).max(0) as u32 } };
+        let dy = stage_b_dynamic(&p.dynamic, r, o);
         let targets = ::native::exec::Targets { colors: [Some(imgs.comp_view), None, None, None, None, None, None, None], depth: None, extent: o, ds_clear: None };
         let Some(pipe) = self.gfx.get(&key).and_then(|x| x.as_ref()) else { return };
         self.ex.rec_loads = loads;
@@ -23142,7 +23329,135 @@ impl Lister {
             super::upscale::stage_b_failed(format!("the composite's second draw: {e}"));
             return;
         }
-        super::upscale::note_done(super::upscale::Done { flip: self.flips, comp_base: t0.key.base, r, o, index: imgs.comp_sampled }, tiles, taa_n, tile_at.len());
+        let mut links = [None; super::upscale::LINKS];
+        links[0] = Some(super::upscale::Link { base: t0.key.base, index: imgs.comp_sampled, view: imgs.comp_view });
+        super::upscale::note_done(super::upscale::Done { flip: self.flips, comp_base: t0.key.base, r, o, index: imgs.comp_sampled, links }, tiles, taa_n, tile_at.len());
+    }
+
+    /// Whether `prog` reads its resource `res` by position (`image_load`), not through a sampler.
+    fn loads_res(prog: &'static Prog, res: usize) -> bool {
+        prog.insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_load")) && prog.plan.inst_res.get(&i.pc).is_some_and(|&(r, _)| r as usize == res))
+    }
+
+    /// Stage B's chain (`upscale::Done::links`), before the title's draw: whether this draw after
+    /// the composite drawn again, into one colour target at the render size, reads an image drawn
+    /// again (the menus: the character's composite laid over the world behind it by its mask) or
+    /// draws into one (a pass drawn into the composite after it, in play and in the menus), and
+    /// then its second draw's record and target: the images drawn again in their places, its size
+    /// constants given for the output size, and native's image of its target with the target's
+    /// contents enlarged into it now (what the pass blends over, before the title's draw changes
+    /// them), or the image drawn again that it draws into.
+    fn upscale_chain_plan(ex: &mut ::native::exec::Exec, img: &mut super::images::Reg, flip: u64, prog: &'static Prog, rec: &[u32], p: &super::draws::Plan) -> Option<ChainDraw> {
+        use ash::vk::Format as F;
+        use rdna::translate::native::HandleKind as H;
+        let done = super::upscale::done_get(flip)?;
+        let (r, o) = (done.r, done.o);
+        let t0 = p.colors[0].as_ref()?;
+        let mut rec2 = rec.to_vec();
+        let (mut swapped, mut by_pos) = (0, 0);
+        for h in prog.layout.handles.iter().filter(|h| !matches!(h.kind, H::Sampler)) {
+            let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
+            let Some(&i) = rec.get(h.at as usize) else { continue };
+            let Some((k, _)) = img.image_at(i, storage) else { continue };
+            if (k.width, k.height) != r {
+                continue;
+            }
+            match done.link(k.base) {
+                Some(l) if matches!(h.kind, H::Sampled { .. }) => {
+                    rec2[h.at as usize] = l.index;
+                    swapped += 1;
+                }
+                _ if storage || Self::loads_res(prog, h.resource) => by_pos += 1,
+                _ => {}
+            }
+        }
+        let into = done.link(t0.key.base);
+        if swapped == 0 && into.is_none() {
+            return None;
+        }
+        let what = if into.is_some() { "draws into an image drawn again" } else { "reads an image drawn again" };
+        let why = if p.depth.is_some() {
+            Some("with a depth target")
+        } else if p.colors[1..].iter().any(Option::is_some) {
+            Some("with other targets")
+        } else if t0.mip != 0 || t0.slice != 0 || t0.key.layers != 1 {
+            Some("into a level or layer")
+        } else if by_pos > 0 {
+            Some("reading images at the render size by position")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            super::upscale::chain_note(prog.hash, why, format!("a pass after the composite at flip {flip} (ps {:016x}) {what} {why}: the title's at the render size", prog.hash));
+            return None;
+        }
+        while let Some(i) = super::upscale::size_consts_at(&rec2, r) {
+            super::upscale::size_consts_put(&mut rec2[i..i + 4], o);
+        }
+        if let Some(l) = into {
+            return Some(ChainDraw { rec: rec2, view: l.view, link: None, r, o });
+        }
+        // (Native's image of its target, the target's contents enlarged into it, filtered: the
+        // picture the pass blends over.)
+        let filter = match t0.key.format {
+            F::R16G16B16A16_SFLOAT | F::B10G11R11_UFLOAT_PACK32 | F::A2B10G10R10_UNORM_PACK32 | F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::R16G16_SFLOAT | F::R16_SFLOAT | F::R8_UNORM => ash::vk::Filter::LINEAR,
+            f => {
+                super::upscale::chain_note(prog.hash, "format", format!("a pass after the composite at flip {flip} (ps {:016x}) {what} into a target in {f:?}: the title's at the render size", prog.hash));
+                return None;
+            }
+        };
+        let Some(src) = img.images.get(&img.resolved(&t0.key)).map(|x| x.n.image) else {
+            super::upscale::chain_note(prog.hash, "image", format!("a pass after the composite at flip {flip} (ps {:016x}): its target's image not found: the title's at the render size", prog.hash));
+            return None;
+        };
+        let slot = done.links.iter().flatten().count().saturating_sub(1);
+        let (index, view, dst) = match super::upscale::chain_image(ex, img, slot, t0.key.format, o) {
+            Ok(x) => x,
+            Err(e) => {
+                super::upscale::stage_b_failed(e);
+                return None;
+            }
+        };
+        let device = ex.gpu.device.clone();
+        let (rw, rh, ow, oh) = (r.0 as i32, r.1 as i32, o.0 as i32, o.1 as i32);
+        let blit = ex.hook_tagged(super::upscale::TAG_CHAIN, Box::new(move |cb| {
+            let sub = ash::vk::ImageSubresourceLayers { aspect_mask: ash::vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+            let region = ash::vk::ImageBlit {
+                src_subresource: sub,
+                src_offsets: [ash::vk::Offset3D::default(), ash::vk::Offset3D { x: rw, y: rh, z: 1 }],
+                dst_subresource: sub,
+                dst_offsets: [ash::vk::Offset3D::default(), ash::vk::Offset3D { x: ow, y: oh, z: 1 }],
+            };
+            unsafe { device.cmd_blit_image(cb, src, ash::vk::ImageLayout::GENERAL, dst, ash::vk::ImageLayout::GENERAL, &[region], filter) };
+        }));
+        if let Err(e) = blit {
+            super::upscale::stage_b_failed(format!("a pass's target enlarged after the composite: {e}"));
+            return None;
+        }
+        Some(ChainDraw { rec: rec2, view, link: Some(super::upscale::Link { base: t0.key.base, index, view }), r, o })
+    }
+
+    /// Stage B's chain after the title's draw (`upscale_chain_plan`): drawn again with its
+    /// pipeline at the output size into the planned target, its viewport and scissor scaled, a
+    /// barrier after it for what reads it; its target's image then stands for the title's for
+    /// the passes after it and the output pass.
+    fn upscale_chain_draw(&mut self, key: u64, vrec: &[u32], c: ChainDraw, p: &super::draws::Plan, loads: [Vec<(u32, u64, u32)>; 2]) {
+        let dy = stage_b_dynamic(&p.dynamic, c.r, c.o);
+        let targets = ::native::exec::Targets { colors: [Some(c.view), None, None, None, None, None, None, None], depth: None, extent: c.o, ds_clear: None };
+        let Some(pipe) = self.gfx.get(&key).and_then(|x| x.as_ref()) else { return };
+        self.ex.rec_loads = loads;
+        let r2 = self.ex.draw(pipe, vrec, Some(&c.rec), &targets, &dy, p.args);
+        self.ex.rec_loads = [Vec::new(), Vec::new()];
+        let r3 = self.ex.hook_tagged(super::upscale::TAG_CHAIN, Box::new(|_| {}));
+        if let Err(e) = r2.and(r3) {
+            super::upscale::stage_b_failed(format!("a pass after the composite drawn again: {e}"));
+            return;
+        }
+        let linked = c.link.is_some_and(|l| super::upscale::link_add(self.flips, l));
+        if c.link.is_some() && !linked {
+            super::upscale::chain_note(0, "links", format!("more than {} images drawn again at flip {}: the passes after them at the render size", super::upscale::LINKS, self.flips));
+        }
+        super::upscale::note_chain(self.flips, c.link.is_some(), c.o);
     }
 
     /// The output pass's HUD layer (`fg_hudless`): its first resource, sampled, of the picture's
@@ -23321,6 +23636,42 @@ impl Lister {
         Some(c)
     }
 
+    /// `DS_NATIVE_COMP_READERS=1`: a draw that reads the title's composite (`cb`, render size `r`)
+    /// after native drew it again, listed once a program and target with every image it reads.
+    /// ` reads [<base> <w>x<h> <format>, ...]`: the images program `prog` reads through record
+    /// `rec`'s handles (the frame dump's list of a draw).
+    fn img_reads(&self, prog: &'static Prog, rec: &[u32]) -> String {
+        use rdna::translate::native::HandleKind as H;
+        let list: Vec<String> = prog.layout.handles.iter().filter(|h| !matches!(h.kind, H::Sampler)).filter_map(|h| {
+            let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
+            let (k, _) = self.img.image_at(*rec.get(h.at as usize)?, storage)?;
+            Some(format!("{}{:#x} {}x{} {:?}", if storage { "storage " } else { "" }, k.base, k.width, k.height, k.format))
+        }).collect();
+        if list.is_empty() { String::new() } else { format!(" reads [{}]", list.join(", ")) }
+    }
+
+    fn log_comp_reader(&self, cb: u64, r: (u32, u32), prog: &'static Prog, rec: &[u32], p: &super::draws::Plan) {
+        use rdna::translate::native::HandleKind as H;
+        let (mut reads, mut list) = (false, Vec::new());
+        for h in prog.layout.handles.iter().filter(|h| !matches!(h.kind, H::Sampler)) {
+            let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
+            let Some(&i) = rec.get(h.at as usize) else { continue };
+            let Some((k, _)) = self.img.image_at(i, storage) else { continue };
+            reads |= k.base == cb && (k.width, k.height) == r && !storage;
+            list.push(format!("{}{:#x} {}x{} {:?}", if storage { "storage " } else { "" }, k.base, k.width, k.height, k.format));
+        }
+        if !reads {
+            return;
+        }
+        let into: Vec<String> = p.colors.iter().flatten().map(|s| format!("{:#x} {}x{}", s.key.base, s.key.width, s.key.height)).collect();
+        static SEEN: parking_lot::Mutex<Option<HashSet<(u64, String)>>> = parking_lot::Mutex::new(None);
+        let mut g = SEEN.lock();
+        let seen = g.get_or_insert_with(HashSet::new);
+        if seen.len() < 64 && seen.insert((prog.hash, into.join(","))) {
+            crate::info!("native upscaler: a reader of the composite at flip {}: ps {:016x} (post {:?}) into [{}]: reads {}", self.flips, prog.hash, super::upscale::post_index(prog.hash), into.join(", "), list.join("; "));
+        }
+    }
+
     /// Stage B (`upscale::DONE`): the output pass reads native's composite at the upscaler's
     /// output size in the title's composite's place, its size constants (the scene image's
     /// width, height and their reciprocals, f32, as its bicubic reads them) given for ours: in
@@ -23331,17 +23682,22 @@ impl Lister {
         let done = super::upscale::take_done(flip)?;
         let (r, o) = (done.r, done.o);
         let mut n = 0;
-        for h in &prog.layout.handles {
+        for h in prog.layout.handles.iter().filter(|h| !matches!(h.kind, H::Sampler)) {
             let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
             let Some(&i) = rec.get(h.at as usize) else { continue };
             let Some((k, _)) = img.image_at(i, storage) else { continue };
-            if k.base == done.comp_base && (k.width, k.height) == r && !storage {
-                rec[h.at as usize] = done.index;
+            if let (Some(l), true, false) = (done.link(k.base), (k.width, k.height) == r, storage) {
+                rec[h.at as usize] = l.index;
                 n += 1;
             }
         }
         if n == 0 {
-            super::upscale::stage_b_note(format!("the output pass at flip {flip} does not read the composite at {:#x} {}x{}: it scales the title's", done.comp_base, r.0, r.1));
+            let reads: Vec<String> = prog.layout.handles.iter().filter(|h| !matches!(h.kind, H::Sampler)).filter_map(|h| {
+                let storage = matches!(h.kind, H::Storage { .. } | H::StorageMips { .. });
+                let (k, _) = img.image_at(*rec.get(h.at as usize)?, storage)?;
+                Some(format!("{:#x} {}x{}", k.base, k.width, k.height))
+            }).collect();
+            super::upscale::stage_b_note(format!("the output pass at flip {flip} does not read the composite at {:#x} {}x{} (it reads {}): it scales the title's", done.comp_base, r.0, r.1, reads.join(", ")));
             return None;
         }
         // (Its size constants: in the record's words, or in a buffer it reads.)
@@ -23550,7 +23906,7 @@ impl Lister {
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest
         // memory the trace logged: GPU-written inputs (a work list's count) seen from this side.)
-        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.read_traces < trace_read_cap() {
+        if trace_read() && super::images::traced(d.prog.hash) && (trace_every() > 0 || self.img.title_flip >= super::images::trace_from()) && trace_every_due(self.img.title_flip) && self.stats.read_traces < trace_read_cap() {
             self.stats.read_traces += 1;
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
             let mut parts: Vec<String> = Vec::new();
@@ -23562,13 +23918,25 @@ impl Lister {
                 let mut b = vec![0u8; n];
                 if self.ex.read(base, &mut b).is_ok() {
                     let w: Vec<String> = b.chunks_exact(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
-                    // (The whole range, up to 1 MiB: its NaN floats in the mirror, and its dwords
+                    // (The whole range, up to 4 MiB: its NaN floats in the mirror, and its dwords
                     // unlike guest memory's now, the first of them.)
-                    let all = (size.min(1 << 20) as usize) & !3;
+                    let all = (size.min(4 << 20) as usize) & !3;
                     let mut whole = vec![0u8; all];
                     let more = if all > 0 && self.ex.mirror.contains(base, all as u64) && self.ex.read(base, &mut whole).is_ok() {
                         let mine: Vec<u32> = whole.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
                         let nan = mine.iter().filter(|&&x| x & 0x7F80_0000 == 0x7F80_0000 && x & 0x7F_FFFF != 0).count();
+                        // (Halves NaN or infinite, for buffers of half floats: a probe's light.)
+                        let mut halves = (0usize, None::<usize>, 0usize);
+                        for (i, &x) in mine.iter().enumerate() {
+                            for k in 0..2 {
+                                let h = (x >> (16 * k)) & 0xFFFF;
+                                if h & 0x7C00 == 0x7C00 {
+                                    halves.0 += 1;
+                                    halves.1.get_or_insert(4 * i + 2 * k);
+                                    halves.2 += (h & 0x3FF == 0) as usize;
+                                }
+                            }
+                        }
                         let cmp = if readable(base, all as u64) {
                             let g = unsafe { std::slice::from_raw_parts(base as *const u32, all / 4) };
                             let differ: Vec<usize> = (0..mine.len()).filter(|&i| mine[i] != g[i]).collect();
@@ -23598,11 +23966,58 @@ impl Lister {
                         } else {
                             format!(" ({} at {}; {} values, the commonest {})", nan, at.join(" "), top.len(), top.iter().take(3).map(|(v, n)| format!("{v:#x} x{n}")).collect::<Vec<_>>().join(", "))
                         };
-                        format!(" {nan} NaN dwords{which}{cmp}")
+                        // (And the executor's last writes to the range's 64 KiB granules: never
+                        // written (0) is the CPU's memory.)
+                        let flip_of = |a: u64| -> u32 {
+                            if !(SPAN_BASE..SPAN_END).contains(&a) {
+                                return u32::MAX;
+                            }
+                            exec_write_flips().get(((a - SPAN_BASE) >> 16) as usize).map_or(u32::MAX, |x| x.load(Ordering::Relaxed))
+                        };
+                        let fl: Vec<u32> = (base >> 16..(base + all as u64 + 0xFFFF) >> 16).map(|g| flip_of(g << 16)).collect();
+                        let never = fl.iter().filter(|&&f| f == 0).count();
+                        let last = fl.iter().copied().filter(|&f| f != u32::MAX).max().unwrap_or(0);
+                        let lo = fl.iter().copied().filter(|&f| f != 0 && f != u32::MAX).min().unwrap_or(0);
+                        let wr = format!("; the executor's writes to its 64 KiB granules: {never} of {} never, the last at walk flip {last}, the earliest {lo}", fl.len());
+                        let hs = match halves.1 {
+                            Some(at) => {
+                                // (Where the NaN halves lie, by 64 KiB from the range's start.)
+                                let mut by: Vec<String> = Vec::new();
+                                let mut cnt = vec![0usize; all.div_ceil(65536)];
+                                for (i, &x) in mine.iter().enumerate() {
+                                    for k in 0..2 {
+                                        if (x >> (16 * k)) & 0x7C00 == 0x7C00 {
+                                            cnt[(4 * i) >> 16] += 1;
+                                        }
+                                    }
+                                }
+                                for (j, &c) in cnt.iter().enumerate() {
+                                    if c > 0 {
+                                        by.push(format!("+{:#x}:{c}", j << 16));
+                                    }
+                                }
+                                format!(", {} halves NaN or infinite ({} infinite; the first at +{at:#x}; by 64 KiB {})", halves.0, halves.2, by.join(" "))
+                            }
+                            None => String::new(),
+                        };
+                        let hs = format!("{hs}{wr}");
+                        format!(" {nan} NaN dwords{which}{hs}{cmp}")
                     } else {
                         String::new()
                     };
                     parts.push(format!("r{r} {base:#x}+{size:#x} [{}]{more}", w.join(" ")));
+                    // (`DS_NATIVE_EXEC_TRACE_DUMP=<n>` (diagnosis): the whole range, up to 16 MiB,
+                    // written to the run's folder (`trace_dump_due`): the bytes a NaN's source is
+                    // read from.)
+                    if trace_dump_due(self.img.title_flip) {
+                        let all = (size.min(16 << 20) as usize) & !3;
+                        let mut whole = vec![0u8; all];
+                        if all > 0 && self.ex.mirror.contains(base, all as u64) && self.ex.read(base, &mut whole).is_ok() {
+                            if let Some(dir) = crate::run_dir() {
+                                let _ = std::fs::write(dir.join(format!("trace-{:016x}-f{}-r{r}-{base:x}.bin", d.prog.hash, self.img.title_flip)), &whole);
+                            }
+                        }
+                    }
                 }
             }
             crate::info!("native exec: trace {:016x} before it runs, the mirror: {}", d.prog.hash, parts.join("; "));
@@ -23612,7 +24027,7 @@ impl Lister {
         // them when it runs (the walk's, or a snapshot's where it copied them), floats where they
         // look like ones, and guest memory's words now where they differ: constants the program
         // computes from, seen from this side.)
-        if trace_read() && super::images::traced(d.prog.hash) && self.img.title_flip >= super::images::trace_from() && self.stats.load_traces < 400 {
+        if trace_read() && super::images::traced(d.prog.hash) && (trace_every() > 0 || self.img.title_flip >= super::images::trace_from()) && trace_every_due(self.img.title_flip) && self.stats.load_traces < trace_read_cap().max(400) {
             self.stats.load_traces += 1;
             let show = |w: u32| {
                 let f = f32::from_bits(w);
@@ -23723,17 +24138,19 @@ impl Lister {
         // general form used meanwhile (made here at its miss if new), the variant begun in the
         // background if no one began it, and taken at a later dispatch once done.)
         let failed = self.variant_failed.contains(&key);
-        if general_on() && !apart && (general_force() || failed || !self.pipes.contains_key(&key)) {
+        let forced = general_force_of(&[d.prog.hash]);
+        let mut served_general = false;
+        if general_on() && !apart && (forced || failed || !self.pipes.contains_key(&key)) {
             let gclasses = general_of(d.prog, &classes);
             if gclasses != classes {
                 let k = PreKey::Cs(key);
-                let done = !general_force() && !failed && self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
+                let done = !forced && !failed && self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
                 if !done {
                     if self.prebuild.is_none() && prebuild_on() {
                         self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
                     }
                     let spec = self.pipe_spec(&d, &classes, batched);
-                    if let Some(pb) = self.prebuild.as_mut().filter(|_| !general_force() && !failed) {
+                    if let Some(pb) = self.prebuild.as_mut().filter(|_| !forced && !failed) {
                         if !pb.inflight.contains(&k) && pb.begin(k, 3) {
                             let _ = pb.tx_prep.send((k, PreJob::Cs(d.prog, spec)));
                         }
@@ -23744,9 +24161,13 @@ impl Lister {
                         self.stats.dyn_uses[0] += gclasses.iter().any(|&(r, _)| r == DYN_FORM) as u64;
                         classes = gclasses;
                         self.stats.general_uses += 1;
+                        served_general = true;
                     }
                 }
             }
+        }
+        if general_log_on() {
+            note_form("cs", d.prog.hash, served_general, self.flips, self.img.title_flip);
         }
         if !self.pipes.contains_key(&key) {
             // (The queued work's other missing pipelines started on the workers first.)
@@ -24168,16 +24589,17 @@ impl Lister {
         // (Step 2, `general_on`: a variant not made yet and not done on a worker, the pair's general
         // form used meanwhile (made here at its miss if new), the variant begun in the background
         // if no one began it, and taken at a later draw once done.)
-        if (general_force() || !self.gfx.contains_key(&key)) && prebuild_gfx_on() {
+        let forced = general_force_of(&[d.vs.0.hash, d.ps.as_ref().map_or(0, |x| x.0.hash)]);
+        if (forced || !self.gfx.contains_key(&key)) && prebuild_gfx_on() {
             if let Some((gkey, gv, gp)) = self.gfx_general_of(&d, &vclasses, &pclasses) {
                 let k = PreKey::Gfx(key);
-                let done = !general_force() && self.prebuild.as_ref().is_some_and(|x| x.done.0.lock().contains_key(&k));
+                let done = !forced && self.prebuild.as_ref().is_some_and(|x| x.done.0.lock().contains_key(&k));
                 if !done {
                     if self.prebuild.is_none() && prebuild_on() {
                         self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
                     }
                     let (vspec, pspec) = self.gfx_specs(&d, &vclasses, &pclasses);
-                    if let Some(pb) = self.prebuild.as_mut().filter(|_| !general_force()) {
+                    if let Some(pb) = self.prebuild.as_mut().filter(|_| !forced) {
                         if !pb.inflight.contains(&k) && pb.begin(k, 3) {
                             let job = GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc };
                             let _ = pb.tx_prep.send((k, PreJob::Gfx(Box::new(job))));
@@ -24188,9 +24610,16 @@ impl Lister {
                         self.stats.dyn_uses[1] += gv.iter().chain(&gp).any(|&(r, _)| r == DYN_FORM) as u64;
                         (vclasses, pclasses) = (gv, gp);
                         self.stats.general_uses_gfx += 1;
+                        if general_log_on() {
+                            note_form("vs+ps", d.vs.0.hash ^ d.ps.as_ref().map_or(0, |x| x.0.hash).rotate_left(1), true, self.flips, self.img.title_flip);
+                        }
                     }
                 }
+            } else if general_log_on() {
+                note_form("vs+ps", d.vs.0.hash ^ d.ps.as_ref().map_or(0, |x| x.0.hash).rotate_left(1), false, self.flips, self.img.title_flip);
             }
+        } else if general_log_on() {
+            note_form("vs+ps", d.vs.0.hash ^ d.ps.as_ref().map_or(0, |x| x.0.hash).rotate_left(1), false, self.flips, self.img.title_flip);
         }
         if !self.gfx.contains_key(&key) {
             // (Its image classes kept for the programs' empty slots, `image_classes`.)
@@ -24279,6 +24708,7 @@ impl Lister {
         // buffers read before its record is taken, the composite's own loads kept for its
         // second draw.)
         let post = d.ps.as_ref().and_then(|x| super::upscale::post_index(x.0.hash).map(|pi| (pi, x.0)));
+        let ps_prog = d.ps.as_ref().map(|x| x.0);
         let out_ranges = match (post, d.ps.as_ref()) {
             (Some((2, _)), Some(x)) if super::upscale::done_for(self.flips) => {
                 // (Its buffers, and the loads it reads on the GPU: the size constants are one.)
@@ -24302,6 +24732,12 @@ impl Lister {
         // the HUD's layer, for frame generation.)
         let seen_ranges = match (post, d.ps.as_ref()) {
             (Some((pi, _)), Some(x)) if super::upscale::post_logging(pi) => Some(x.1.buffer_ranges(x.2.user(), x.2.code(), &mut super::shadow::Guest)),
+            _ => None,
+        };
+        // (Stage B's chain, `upscale_chain_plan`: a draw after the composite drawn again, into a
+        // target at the render size, its own loads kept for its second draw.)
+        let chain_loads = match (post, super::upscale::done_peek(self.flips)) {
+            (None, Some((_, r))) if d.item_of.is_empty() && d.plan.colors[0].as_ref().is_some_and(|t| (t.key.width, t.key.height) == r) => Some([d.vs_own_loads.clone(), d.ps_own_loads.clone()]),
             _ => None,
         };
         let prec = match d.ps.take() {
@@ -24403,6 +24839,10 @@ impl Lister {
             (Some((2, prog)), Some((rec, _))) if ui < 0.999 && ui > 0.1 && d.item_of.is_empty() => self.ui_scale(prog, rec, p, ui),
             _ => None,
         };
+        let chain = match (chain_loads.is_some(), ps_prog, prec.as_ref()) {
+            (true, Some(prog), Some((rec, _))) => Self::upscale_chain_plan(&mut self.ex, &mut self.img, self.flips, prog, rec, p),
+            _ => None,
+        };
         let t_tgt = Tick::now();
         let pipe = self.gfx[&key].as_ref().unwrap();
         self.ex.when = d.cond;
@@ -24415,6 +24855,11 @@ impl Lister {
             let (vs, q) = (d.vs.0.hash, self.cur_queue);
             let ps = prec.as_ref().map_or(0, |x| x.1);
             let p = &d.plan;
+            // (With the images its pixel stage reads, sampled or as storage: a pass's inputs.)
+            let reads = match (self.img.frame_noting(), ps_prog, prec.as_ref()) {
+                (true, Some(prog), Some((rec, _))) => self.img_reads(prog, rec),
+                _ => String::new(),
+            };
             self.img.note_frame_op(|| {
                 let mut t = String::new();
                 for (n, c) in p.colors.iter().enumerate() {
@@ -24425,7 +24870,7 @@ impl Lister {
                 if let Some((s, st)) = &p.depth {
                     t.push_str(&format!(" depth {:#x} {:?} {}x{}x{} mip {} slice {}{}", s.key.base, s.key.format, s.key.width, s.key.height, s.key.layers, s.mip, s.slice, if *st { " stencil" } else { "" }));
                 }
-                format!("draw vs {vs:016x} ps {ps:016x} queue {q:#x}{t}")
+                format!("draw vs {vs:016x} ps {ps:016x} queue {q:#x}{t}{reads}")
             });
             // (`DS_NATIVE_TARGET_LOG=<base>+<base>` (diagnosis): each kind of draw into a colour
             // or depth target at those bases logged once, 400 at most: the target's key, level and
@@ -24461,6 +24906,11 @@ impl Lister {
                     crate::info!("native exec: indirect draw at flip {}: records {args:#x} max {max} stride {stride} count {:?} index {:?}; targets [{}]; vs {:016x} ps {:016x}; writes {}; own loads {}+{}; cond {:?}", self.flips, count.map(|c| format!("{c:#x}")), index.map(|(i, t)| format!("{i:#x} {t:?}")), tg.join(" "), d.vs.0.hash, prec.as_ref().map_or(0, |x| x.1), d.wb.len(), own_counts.0, own_counts.1, d.cond);
                 }
             }
+        }
+        if super::upscale::comp_readers_on()
+            && let (Some((cb, r)), Some(ps), Some((rec, _))) = (super::upscale::done_peek(self.flips), ps_prog, prec.as_ref())
+        {
+            self.log_comp_reader(cb, r, ps, rec, p);
         }
         let mut out_restore = None;
         let mut prec = prec;
@@ -24499,6 +24949,9 @@ impl Lister {
         r?;
         if let (Some((1, prog)), Some(loads), Some((rec, _))) = (post, comp_loads, prec.as_ref()) {
             self.upscale_composite(key, &vrec, prog, rec, p, loads);
+        }
+        if let (Some(c), Some(loads)) = (chain, chain_loads) {
+            self.upscale_chain_draw(key, &vrec, c, p, loads);
         }
         if let (Some((pi, prog)), Some(ranges), Some((rec, _))) = (post, seen_ranges, prec.as_ref()) {
             let rec = rec.clone();
@@ -24898,6 +25351,8 @@ fn run(rx: Receiver<Msg>) {
             let mut ticks = 0u64;
             let (mut refused_seen, mut refused_until) = (0u64, 0u64);
             let mut tex_auto_done = false;
+            // (Ticks with video memory short this session, and whether Automatic stepped down.)
+            let (mut vram_short_ticks, mut tex_auto_stepped) = (0u64, false);
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 if EXEC_STOP.load(Ordering::Relaxed) {
@@ -24946,6 +25401,25 @@ fn run(rx: Receiver<Msg>) {
                 // whatever memory says; 2, the default, as memory says.)
                 let forced = AB_PRESS.load(Ordering::Relaxed);
                 let hot = if forced < 2 { forced == 1 } else { vram_hot || phys < pressure_memory_mib() };
+                // (Texture Detail's Automatic stepped down to Reduced once video memory has been
+                // short for a minute of the session, `tex_auto_short_ticks`: on an 8 GB card at
+                // Full the textures given back under its pressure came back, 14,700 of 19,000
+                // within 1,800 flips in a player's 20 minutes, and video memory stayed over its
+                // budget while the driver paged it, the frame rate down to 7-18 (a 3070 Ti's log,
+                // 2026-12-13). Held without their top level they fit again. Short: over the line
+                // above, or refused. The PC's commit alone is not video memory.)
+                let vram_short = ticks <= refused_until && refused_seen > 0 || budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * line);
+                if vram_short {
+                    vram_short_ticks += 1;
+                }
+                if !tex_auto_stepped && tex_auto_done && vram_short_ticks >= tex_auto_short_ticks() && ::native::exec::tex_detail_automatic() {
+                    tex_auto_stepped = true;
+                    let changed = ::native::exec::set_tex_auto(true);
+                    if changed {
+                        request_tex_remake();
+                    }
+                    crate::info!("native exec: Texture Detail's Automatic: Reduced from now on, video memory short for {} s of the session ({}; video memory {} MiB of budget {} MiB; textures held without their top level now: {})", vram_short_ticks / 2, if changed { "the textures made again under it at their next use" } else { "the setting's own choice stays" }, budget.map_or(0, |(u, _)| u >> 20), budget.map_or(0, |(_, b)| b >> 20), ::native::exec::tex_less());
+                }
                 VRAM_PRESSURE_HARD.store(hard, Ordering::Relaxed);
                 VRAM_EXCESS.store(budget.map_or(0, |(u, b)| u.saturating_sub(holes).saturating_sub(b / 100 * vram_target_pct())), Ordering::Relaxed);
                 VRAM_LOOK.fetch_add(1, Ordering::Relaxed);

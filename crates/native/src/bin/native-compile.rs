@@ -105,7 +105,7 @@ fn main() {
             // instruction, `rdna::translate::DEBUG_LINES`.)
             "--lines" => rdna::translate::DEBUG_LINES.store(true, std::sync::atomic::Ordering::Relaxed),
             // (Read below, with its hash.)
-            "--inspect" | "--probe" => {
+            "--inspect" | "--probe" | "--find" => {
                 args.next();
             }
             _ => root = Some(std::path::PathBuf::from(a)),
@@ -119,6 +119,20 @@ fn main() {
     let (bundles, bad) = shaderlib::read_game(&root);
     // `--inspect <hash>`: one program's translation: the lane model, the
     // translator's warnings, the plan's resources and loads.
+    // `--find <text>`: the hash and kind of every program whose bundle's path holds the text.
+    if let Some(t) = std::env::args().skip_while(|a| a != "--find").nth(1) {
+        for b in &bundles {
+            if !b.path.contains(t.as_str()) {
+                continue;
+            }
+            for p in &b.programs {
+                if let Some(o) = shaderlib::Object::parse(&p.object) {
+                    println!("{:016x} {} {}", program_hash(&o, p), o.kind().name(), b.path);
+                }
+            }
+        }
+        return;
+    }
     if let Some(h) = std::env::args().skip_while(|a| a != "--inspect").nth(1).and_then(|h| u64::from_str_radix(&h, 16).ok()) {
         for b in &bundles {
             for p in &b.programs {

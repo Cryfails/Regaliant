@@ -1131,6 +1131,12 @@ pub fn tex_less() -> bool {
     })
 }
 
+/// Whether Texture Detail is Automatic (and no test switch forces a choice): only then may the
+/// executor decide `tex_less` on its own (`set_tex_auto`).
+pub fn tex_detail_automatic() -> bool {
+    tex_less_forced().is_none() && TEX_DETAIL.load(std::sync::atomic::Ordering::Relaxed) == 0
+}
+
 /// The setting's choice (0 Automatic, 1 Full, 2 Reduced): whether `tex_less` changed with it.
 pub fn set_tex_detail(choice: u8) -> bool {
     let was = tex_less();

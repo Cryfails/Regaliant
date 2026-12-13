@@ -542,6 +542,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             CLOSED.store(true, Ordering::SeqCst);
             0
         }
+        // (A client size asked for (`DS_WINDOW_SIZE`) as large as the screen: Windows holds a
+        // framed window to the screen and its frame (SM_CYMAXTRACK), so the tours' 2560x1440
+        // picture on the 2560x1440 screen came out 2560x1421, 2026-12-13. The frame then reaches
+        // past the screen's edges, the window still a plain one behind the user's.)
+        WM_GETMINMAXINFO => {
+            if let Some((w, h)) = size_override() {
+                let mi = lp as *mut MINMAXINFO;
+                // SAFETY: the system's MINMAXINFO for this message; the window's own styles.
+                unsafe {
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    let (style, ex) = (GetWindowLongW(hwnd, GWL_STYLE) as u32, GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+                    let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
+                    AdjustWindowRectExForDpi(&mut r, style, 0, ex, dpi);
+                    (*mi).ptMaxTrackSize.x = (*mi).ptMaxTrackSize.x.max(r.right - r.left);
+                    (*mi).ptMaxTrackSize.y = (*mi).ptMaxTrackSize.y.max(r.bottom - r.top);
+                }
+            }
+            0
+        }
         WM_SIZE => {
             let w = (lp & 0xFFFF) as u32;
             let h = ((lp >> 16) & 0xFFFF) as u32;

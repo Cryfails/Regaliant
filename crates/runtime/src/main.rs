@@ -574,12 +574,32 @@ fn prune_runs(runs: &Path, keep: usize) {
     let dated = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
     let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && dated(p) && !p.join("KEEP").exists()).collect();
     dirs.sort();
-    if dirs.len() <= keep {
-        return;
+    let n = dirs.len().saturating_sub(keep);
+    // (The burst frames of the runs kept but the newest BURSTS_KEPT go, all but those their
+    // picture scan flagged: the tours' bursts are full size since 2026-12-13, ~4 MB a frame, and
+    // 100 runs' bursts and dumps had reached ~400 GB by then.)
+    const BURSTS_KEPT: usize = 10;
+    for d in &dirs[n..dirs.len().saturating_sub(BURSTS_KEPT).max(n)] {
+        prune_bursts(d);
     }
-    let n = dirs.len() - keep;
     for d in dirs.into_iter().take(n) {
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A run's burst frames (`<name>_NNNN.png`) removed, but those its picture scan names
+/// (`faultshots.txt`, tools/faultshots.py: a line `  <file>: <why>` each).
+fn prune_bursts(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let flagged: std::collections::HashSet<String> = std::fs::read_to_string(dir.join("faultshots.txt"))
+        .map(|s| s.lines().filter_map(|l| l.strip_prefix("  ").and_then(|l| l.split(':').next()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    let burst = |n: &str| n.strip_suffix(".png").and_then(|s| s.rsplit_once('_')).is_some_and(|(a, d)| !a.is_empty() && d.len() == 4 && d.bytes().all(|b| b.is_ascii_digit()));
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if burst(&name) && !flagged.contains(&name) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -819,11 +839,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 let name: String = parts.next().unwrap_or("burst").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
                 let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30);
                 let rest: Vec<&str> = parts.collect();
-                // (The native renderer on its own: every frame its presenter shows, small, from
-                // what reaches the window; `burst <name> <count> [width]`, 640 pixels wide by
-                // default, up to 3600 frames.)
+                // (The native renderer on its own: every frame its presenter shows, from what
+                // reaches the window; `burst <name> <count> [width]`, the window's picture's size
+                // by default (640 pixels wide until 2026-12-13, which averaged single frames'
+                // faults away: the tours as players see the game), up to 3600 frames.)
                 if native_rt::own() {
-                    let width = rest.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(640);
+                    let width = rest.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
                     native_rt::present::request_burst(name, count.clamp(1, 3600), width);
                 } else {
                     let count = count.clamp(1, 600);

@@ -1016,8 +1016,10 @@ static CAP_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// method of the user's other port: walk, sprint and turn, every frame kept and checked
 /// (NATIVE-DESIGN.md; small pictures, so the reads do not slow the game).
 pub fn request_burst(name: String, count: u32, width: u32) {
-    crate::info!("native present: a burst of {count} frames shown, {width} pixels wide: {name}_*.png");
-    *OWN_BURST.lock() = Some(OwnBurst { name, left: count, index: 0, width: width.clamp(64, 3840) });
+    let wide = if width == 0 { "at the window's size".to_string() } else { format!("{width} pixels wide") };
+    crate::info!("native present: a burst of {count} frames shown, {wide}: {name}_*.png");
+    // (0: the window's picture's size, `own_burst_frame`.)
+    *OWN_BURST.lock() = Some(OwnBurst { name, left: count, index: 0, width: if width == 0 { 0 } else { width.clamp(64, 3840) } });
 }
 
 /// The next burst frame's name and capture, `rw`x`rh` the picture's size in the window and
@@ -1042,6 +1044,7 @@ unsafe fn own_burst_frame(o: &mut Own, f: usize, rw: u32, rh: u32, sw: u32, sh: 
         r
     };
     let dir = crate::run_dir()?;
+    let width = if width == 0 { rw } else { width };
     let (bw, bh) = if width > rw { (sw, sh) } else { (rw, rh) };
     let w = width.min(bw.max(1));
     let h = ((bh as u64 * w as u64 + bw as u64 / 2) / bw.max(1) as u64).max(1) as u32;
@@ -1177,67 +1180,122 @@ fn own_cap_read(o: &mut Own, f: usize) {
     let n = shot.width as usize * shot.height as usize * 4;
     // SAFETY: the buffer is mapped whole (`own_cap`, `n` bytes) and its frame's fence waited.
     let px = unsafe { std::slice::from_raw_parts(cap.bufs[f].2 as *const u8, n) }.to_vec();
-    CAP_PENDING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    cap_writer().lock().send((shot, px)).ok();
+    cap_send(shot, px);
 }
 
-/// The burst writer: one thread, the pictures written in the order shown.
-fn cap_writer() -> &'static Mutex<std::sync::mpsc::Sender<(CapShot, Vec<u8>)>> {
-    static TX: OnceLock<Mutex<std::sync::mpsc::Sender<(CapShot, Vec<u8>)>>> = OnceLock::new();
+/// The burst's writers: the pictures converted and encoded on `CAP_ENCODERS` threads below normal
+/// priority, then written with their csv lines in the order shown by one thread. (One thread
+/// converted, encoded and wrote them until 2026-12-13: at the screen's size, ~10 a second, so a
+/// burst of 60 a second piled up gigabytes of pictures in memory.)
+const CAP_ENCODERS: usize = 8;
+
+/// Pictures waiting to be written at most, in bytes (`cap_send`).
+const CAP_BYTES: u64 = 1536 << 20;
+
+type CapJob = (u64, CapShot, Vec<u8>);
+
+fn cap_writer() -> &'static Mutex<(u64, std::sync::mpsc::Sender<CapJob>)> {
+    static TX: OnceLock<Mutex<(u64, std::sync::mpsc::Sender<CapJob>)>> = OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(CapShot, Vec<u8>)>();
-        let _ = std::thread::Builder::new().name("native-burst".into()).spawn(move || {
-            for (s, mut px) in rx {
-                if matches!(s.format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB) {
-                    for c in px.chunks_exact_mut(4) {
-                        c.swap(0, 2);
+        let (tx, rx) = std::sync::mpsc::channel::<CapJob>();
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        let (wtx, wrx) = std::sync::mpsc::channel::<CapJob>();
+        for i in 0..CAP_ENCODERS {
+            let (rx, wtx) = (rx.clone(), wtx.clone());
+            let _ = std::thread::Builder::new().name(format!("native-burst-enc{i}")).spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                loop {
+                    let job = rx.lock().recv();
+                    let Ok((seq, s, mut px)) = job else { break };
+                    if matches!(s.format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB) {
+                        for c in px.chunks_exact_mut(4) {
+                            c.swap(0, 2);
+                        }
+                    } else if matches!(s.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32) {
+                        let red_low = s.format == vk::Format::A2B10G10R10_UNORM_PACK32;
+                        for c in px.chunks_exact_mut(4) {
+                            let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            let (lo, mid, hi) = (((v & 0x3ff) >> 2) as u8, (((v >> 10) & 0x3ff) >> 2) as u8, (((v >> 20) & 0x3ff) >> 2) as u8);
+                            (c[0], c[1], c[2]) = if red_low { (lo, mid, hi) } else { (hi, mid, lo) };
+                            c[3] = 255;
+                        }
                     }
-                } else if matches!(s.format, vk::Format::A2B10G10R10_UNORM_PACK32 | vk::Format::A2R10G10B10_UNORM_PACK32) {
-                    let red_low = s.format == vk::Format::A2B10G10R10_UNORM_PACK32;
                     for c in px.chunks_exact_mut(4) {
-                        let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                        let (lo, mid, hi) = (((v & 0x3ff) >> 2) as u8, (((v >> 10) & 0x3ff) >> 2) as u8, (((v >> 20) & 0x3ff) >> 2) as u8);
-                        (c[0], c[1], c[2]) = if red_low { (lo, mid, hi) } else { (hi, mid, lo) };
                         c[3] = 255;
                     }
+                    let png = crate::gpu::png::encode_level(s.width, s.height, &px, 1);
+                    if wtx.send((seq, s, png)).is_err() {
+                        break;
+                    }
                 }
-                for c in px.chunks_exact_mut(4) {
-                    c[3] = 255;
-                }
-                let r = std::fs::write(&s.path, crate::gpu::png::encode(s.width, s.height, &px));
-                if let Err(e) = r {
-                    crate::warn!("native present: burst picture {} unavailable: {e}", s.path.display());
-                } else {
-                    use std::io::Write;
-                    let new = !s.csv.exists();
-                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&s.csv) {
-                        let file = s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        match s.below {
-                            // (The executor's draws and dispatches of the picture's flip, if kept:
-                            // `exec::flip_counts`; the lister's totals at the executor's flip, so a
-                            // frame's count can hold a few of the next frame's draws.)
-                            None => {
-                                if new {
-                                    let _ = writeln!(f, "index,frame,picture,ms,file,draws,dispatches");
+            });
+        }
+        drop(wtx);
+        let _ = std::thread::Builder::new().name("native-burst".into()).spawn(move || {
+            let (mut next, mut held) = (0u64, std::collections::BTreeMap::<u64, (CapShot, Vec<u8>)>::new());
+            for (seq, s, png) in wrx {
+                held.insert(seq, (s, png));
+                while let Some((s, png)) = held.remove(&next) {
+                    next += 1;
+                    let r = std::fs::write(&s.path, &png);
+                    if let Err(e) = r {
+                        crate::warn!("native present: burst picture {} unavailable: {e}", s.path.display());
+                    } else {
+                        use std::io::Write;
+                        let new = !s.csv.exists();
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&s.csv) {
+                            let file = s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            match s.below {
+                                // (The executor's draws and dispatches of the picture's flip, if kept:
+                                // `exec::flip_counts`; the lister's totals at the executor's flip, so a
+                                // frame's count can hold a few of the next frame's draws.)
+                                None => {
+                                    if new {
+                                        let _ = writeln!(f, "index,frame,picture,ms,file,draws,dispatches");
+                                    }
+                                    let (d, x) = super::exec::flip_counts(s.flip).map_or((String::new(), String::new()), |(d, x)| (d.to_string(), x.to_string()));
+                                    let _ = writeln!(f, "{},{},{},{},{file},{d},{x}", s.index, s.frame, s.picture, s.ms);
                                 }
-                                let (d, x) = super::exec::flip_counts(s.flip).map_or((String::new(), String::new()), |(d, x)| (d.to_string(), x.to_string()));
-                                let _ = writeln!(f, "{},{},{},{},{file},{d},{x}", s.index, s.frame, s.picture, s.ms);
-                            }
-                            Some((sub, us)) => {
-                                if new {
-                                    let _ = writeln!(f, "index,frame,picture,ms,file,sub,us,draws,dispatches");
+                                Some((sub, us)) => {
+                                    if new {
+                                        let _ = writeln!(f, "index,frame,picture,ms,file,sub,us,draws,dispatches");
+                                    }
+                                    let (d, x) = super::exec::flip_counts(s.flip).map_or((String::new(), String::new()), |(d, x)| (d.to_string(), x.to_string()));
+                                    let _ = writeln!(f, "{},{},{},{},{file},{sub},{us},{d},{x}", s.index, s.frame, s.picture, s.ms);
                                 }
-                                let (d, x) = super::exec::flip_counts(s.flip).map_or((String::new(), String::new()), |(d, x)| (d.to_string(), x.to_string()));
-                                let _ = writeln!(f, "{},{},{},{},{file},{sub},{us},{d},{x}", s.index, s.frame, s.picture, s.ms);
                             }
                         }
                     }
+                    CAP_PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 }
-                CAP_PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
         });
-        Mutex::new(tx)
+        Mutex::new((0, tx))
     })
+}
+
+/// A captured picture handed to the burst's writers, in the order shown: none while `CAP_BYTES`
+/// of pictures wait (skipped and counted: the writers behind).
+fn cap_send(shot: CapShot, px: Vec<u8>) {
+    let limit = (CAP_BYTES / px.len().max(1) as u64).max(8);
+    let waiting = CAP_PENDING.load(std::sync::atomic::Ordering::Acquire);
+    if waiting >= limit {
+        static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let k = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if k.is_power_of_two() {
+            crate::warn!("native present: burst picture {} skipped: {waiting} wait to be written ({k} skipped so far)", shot.path.display());
+        }
+        return;
+    }
+    CAP_PENDING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let mut g = cap_writer().lock();
+    let seq = g.0;
+    g.0 += 1;
+    g.1.send((seq, shot, px)).ok();
 }
 
 // ---- Below Streamline's present: what reaches the screen with frame generation ----
@@ -1414,8 +1472,7 @@ impl Below {
             let n = shot.width as usize * shot.height as usize * 4;
             // SAFETY: the slot's buffer is mapped whole (`make`) and its fence signalled.
             let px = unsafe { std::slice::from_raw_parts(s.ptr as *const u8, n) }.to_vec();
-            CAP_PENDING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            cap_writer().lock().send((shot, px)).ok();
+            cap_send(shot, px);
         }
     }
 
@@ -1568,7 +1625,8 @@ unsafe fn below_capture(queue: vk::Queue, pi: &vk::PresentInfoKHR, frame: u64, s
     };
     let dir = crate::run_dir()?;
     let (ew, eh) = (made.extent.width.max(1), made.extent.height.max(1));
-    let w = width.min(ew);
+    // (0: the swapchain's own size, what reaches the screen.)
+    let w = if width == 0 { ew } else { width.min(ew) };
     let h = ((eh as u64 * w as u64 + ew as u64 / 2) / ew as u64).max(1) as u32;
     if let Err(e) = unsafe { b.make(w, h, made.format) } {
         b.say(format!("no capture ({e})"));

@@ -19667,7 +19667,10 @@ impl Run {
                     if !first {
                         let (h, m, u, hm, mm, _) = ::native::exec::trcache::stats();
                         if let Some(s) = &self.k.sync().ex.gpu.store {
-                            crate::info!("native exec: at flip {}: {}; translations so far: {h} read from the cache ({hm:.0} ms), {m} translated ({mm:.0} ms), {u} not kept", self.flips, s.status());
+                            crate::info!("native exec: at flip {}: {}{}; translations so far: {h} read from the cache ({hm:.0} ms), {m} translated ({mm:.0} ms), {u} not kept", self.flips, s.status(), if s.read_only() { " (read only)" } else { "" });
+                            for n in s.take_notes() {
+                                crate::info!("native exec: {n}");
+                            }
                         }
                     }
                 }
@@ -24657,14 +24660,23 @@ fn run(rx: Receiver<Msg>) {
                 crate::info!("native exec: the driver compiler's crashes: {l}");
             }
             if ::native::store::device_for_store() {
+                let ro = g.store.as_ref().is_some_and(|s| s.read_only());
                 crate::info!(
                     "native exec: the pipeline store {} ({}); the driver's own cache {} (pipeline binaries: {}); the driver asked whether a pipeline's data makes it: {}",
-                    if stored { "opened" } else { "NOT opened" },
+                    if !stored { "NOT opened" } else if ro { "opened for reading only (another process writes it: this session's new pipelines are not kept)" } else { "opened" },
                     store_dir.display(),
                     if g.pbin_internal_off { "off for the device" } else { "on" },
                     g.pbin_said,
                     g.cache_control
                 );
+                // (Its notes at once, for a player's log: the waits, the compaction, the blocks
+                // kept. The window marks that print them come with the test scripts alone, the
+                // review of 2026-12-13.)
+                if let Some(s) = &g.store {
+                    for n in s.take_notes() {
+                        crate::info!("native exec: {n}");
+                    }
+                }
             }
             let (n, over) = if ::native::gpu::cold().is_some() {
                 crate::info!("native exec: DS_NATIVE_COLD: every module unique to this boot, so every pipeline is compiled; the pipeline cache's file neither read nor written");

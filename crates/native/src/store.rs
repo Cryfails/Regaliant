@@ -1176,11 +1176,11 @@ thread_local! {
 static CRASH_LISTS: std::sync::OnceLock<(PathBuf, String, HashSet<(u8, u64)>)> = std::sync::OnceLock::new();
 
 /// The crash list (`crashed.txt`: `<kind><key> <driver> <what>`) and the suspects
-/// (`crash-suspect.txt`: `pid=<pid> <kind><key> <driver>`) in `dir`, for `driver`: the suspects
-/// other processes left (sessions that ended neither cleanly nor by their fatal report) confirmed
-/// first. A line for the log.
+/// (`crash-suspect.txt`: `pid=<pid>@<its creation time> <kind><key> <driver>`) in `dir`, for
+/// `driver`: the suspects other processes left (sessions that ended neither cleanly nor by their
+/// fatal report) confirmed first. A line for the log.
 pub fn set_crash_lists(dir: &Path, driver: &str) -> String {
-    let mine = format!("pid={} ", std::process::id());
+    let mine = format!("{} ", me());
     let sp = dir.join("crash-suspect.txt");
     let cp = dir.join("crashed.txt");
     let mut confirmed = 0;
@@ -1217,14 +1217,45 @@ pub fn set_crash_lists(dir: &Path, driver: &str) -> String {
     format!("{n} pipelines whose compile crashed this driver are left out (crashed.txt){}", if confirmed > 0 { format!(", {confirmed} of them suspects the last session left") } else { String::new() })
 }
 
-/// Whether the process that wrote suspect line `l` (`pid=<pid> ...`) still runs (a line without
-/// a process number: no).
+/// This process in the suspects' lines: `pid=<pid>@<its creation time>`, so that a process given
+/// a number again never passes for the one that wrote a line (Windows gives numbers out again
+/// soon: a crashed session's suspect kept while another process had its number, the review of
+/// 2026-12-13).
+fn me() -> &'static str {
+    static ME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ME.get_or_init(|| format!("pid={}@{}", std::process::id(), created_self()))
+}
+
+/// Whether the process that wrote suspect line `l` (`pid=<pid>[@<creation>] ...`) still runs: one
+/// with that number, and that creation time where the line has one (a line without a process
+/// number: no).
 fn suspect_runs(l: &str) -> bool {
-    l.strip_prefix("pid=").and_then(|r| r.split(' ').next()).and_then(|p| p.parse::<u32>().ok()).is_some_and(process_runs)
+    let Some(id) = l.strip_prefix("pid=").and_then(|r| r.split(' ').next()) else { return false };
+    let (pid, created) = match id.split_once('@') {
+        Some((p, c)) => (p, c.parse::<u64>().ok().filter(|&c| c != 0)),
+        None => (id, None),
+    };
+    pid.parse::<u32>().ok().is_some_and(|p| process_runs(p, created))
 }
 
 #[cfg(windows)]
-fn process_runs(pid: u32) -> bool {
+fn created_of(h: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let z = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut c, mut e, mut k, mut u) = (z(), z(), z(), z());
+    // SAFETY: the handle is the caller's, the times written to locals.
+    let ok = unsafe { windows_sys::Win32::System::Threading::GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0;
+    ok.then(|| (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
+}
+
+#[cfg(windows)]
+fn created_self() -> u64 {
+    // SAFETY: the pseudo handle of this process needs no close.
+    created_of(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() }).unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn process_runs(pid: u32, created: Option<u64>) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: a handle opened and closed here, the exit code written to a local.
@@ -1234,14 +1265,20 @@ fn process_runs(pid: u32) -> bool {
             return false;
         }
         let mut code = 0u32;
-        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        let same = created.is_none_or(|c| created_of(h) == Some(c));
         CloseHandle(h);
-        ok && code == STILL_ACTIVE as u32
+        running && same
     }
 }
 
 #[cfg(unix)]
-fn process_runs(pid: u32) -> bool {
+fn created_self() -> u64 {
+    0
+}
+
+#[cfg(unix)]
+fn process_runs(pid: u32, _created: Option<u64>) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
@@ -1266,7 +1303,7 @@ fn append_line(path: &Path, line: &str) {
 /// A fault inside the driver at its first chance while this thread compiles (`crumb`).
 pub fn note_crash_suspect() {
     if let (Some(line), Some((dir, _, _))) = (crash_line(), CRASH_LISTS.get()) {
-        append_line(&dir.join("crash-suspect.txt"), &format!("pid={} {line}", std::process::id()));
+        append_line(&dir.join("crash-suspect.txt"), &format!("{} {line}", me()));
     }
 }
 
@@ -1282,7 +1319,7 @@ pub fn clear_crash_suspects() {
     let Some((dir, _, _)) = CRASH_LISTS.get() else { return };
     let sp = dir.join("crash-suspect.txt");
     let Ok(t) = std::fs::read_to_string(&sp) else { return };
-    let mine = format!("pid={} ", std::process::id());
+    let mine = format!("{} ", me());
     let rest: String = t.lines().filter(|l| !l.starts_with(&mine) && !l.trim().is_empty()).map(|l| format!("{l}\n")).collect();
     let _ = if rest.is_empty() { std::fs::remove_file(&sp) } else { std::fs::write(&sp, rest) };
 }
@@ -1501,20 +1538,24 @@ mod tests {
         let dir = test_dir("suspects");
         std::fs::create_dir_all(&dir).unwrap();
         let mut other = std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 > nul"]).spawn().unwrap();
-        let me = std::process::id();
         let (live, gone) = (other.id(), 4_294_967_292u32);
-        let lines = format!("pid={me} c00000000000000a1 drv\npid={live} c00000000000000a2 drv\npid={gone} c00000000000000a3 drv\n");
+        // (This process's line as it writes them; a running process's without a creation time,
+        // as lines before 2026-12-13 were; the same number with another creation time, a number
+        // given out again; an ended process's.)
+        let lines = format!("{} c00000000000000a1 drv\npid={live} c00000000000000a2 drv\npid={live}@1 c00000000000000a4 drv\npid={gone} c00000000000000a3 drv\n", me());
         std::fs::write(dir.join("crash-suspect.txt"), lines).unwrap();
         let said = set_crash_lists(&dir, "drv");
         let crashed = std::fs::read_to_string(dir.join("crashed.txt")).unwrap_or_default();
         let left = std::fs::read_to_string(dir.join("crash-suspect.txt")).unwrap_or_default();
         let _ = other.kill();
         let _ = other.wait();
-        // This process's and a running one's stay suspects, an ended one's is confirmed.
+        // This process's and a running one's stay suspects, an ended one's is confirmed, and so is
+        // the one whose number another process has now.
         assert!(left.contains("a1 drv") && left.contains("a2 drv"), "{left}");
         assert!(!crashed.contains("a1 drv") && !crashed.contains("a2 drv"), "{crashed}");
         assert!(crashed.contains("c00000000000000a3 drv") && !left.contains("a3 drv"), "{crashed}");
-        assert!(said.contains("1 of them suspects"), "{said}");
+        assert!(crashed.contains("c00000000000000a4 drv") && !left.contains("a4 drv"), "{crashed}");
+        assert!(said.contains("2 of them suspects"), "{said}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1552,7 +1593,7 @@ mod tests {
         assert!(r && stepped);
         assert_eq!(crumb(), None);
         let t = std::fs::read_to_string(dir.join("crash-suspect.txt")).unwrap();
-        assert_eq!(t.trim(), format!("pid={} g00000000000000bb drv-a", std::process::id()));
+        assert_eq!(t.trim(), format!("{} g00000000000000bb drv-a", me()));
         clear_crash_suspects();
         assert!(!dir.join("crash-suspect.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);

@@ -249,7 +249,14 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
 /// over again (the driver refuses the old ones), so the next opener compacts ~2 GiB: here, while
 /// the launcher shows the preparation, not at the game's start (the review of 2026-12-13).
 pub fn compact_store() {
-    if !::native::store::wanted() {
+    if !::native::store::wanted() || std::env::var("DS_NATIVE_STORE_READONLY").ok().as_deref() == Some("1") {
+        return;
+    }
+    // (A stop asked meanwhile, a game starting: nothing watches the stop file now, so the
+    // compaction is left to that game's store, as before, the review of 2026-12-13. A game
+    // started during the compaction waits for it, `store::wait_for_writer_until`.)
+    if stopped() || PROGRESS_FILE.get().and_then(|f| f.as_ref()).is_some_and(|f| f.with_extension("stop").exists()) {
+        crate::info!("native prepare: the store's compaction left to the game starting (a stop was asked)");
         return;
     }
     let t = Instant::now();

@@ -19,13 +19,40 @@
 //!   bytes copied over in the same way.
 
 use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::images::refill::take_reach;
 use crate::gpu::native_frame::issue::seam::UnrunBook;
 use crate::gpu::native_frame::issue::taint::STAND_IN;
+use rdna::seal::{Evaluation, Off as SealOff};
 
 /// The plane a draw samples and writes cannot be copied (the copy goes through a buffer, which needs the same texel size on both sides).
 pub const PLANE_COPY_UNAVAILABLE: &str = "texture_is_target:depth_written:plane_copy_unavailable";
 /// Census count, never a refusal: the plane copies a draw sampled instead of the plane it also writes (`pre_draw_copy`), one per copy made.
 pub const PREDRAW_COPY: &str = "texture_is_target:predraw_copy";
+
+/// G487 carry census names. Owed-read notes (`stand_in:<what>_owed` beside the hole they cover), never stand-ins: no value is made up.
+/// The levels of a carried view were taken from memory whose writer was skipped or refused (`carry_upload`).
+pub const CARRY_CONTENTS_OWED: &str = "carry_contents_owed";
+/// A view the strict store refuses as unfilled got no upload (`flush_carry_unfilled`); the command reads the image as it is.
+pub const VIEW_UNFILLED_OWED: &str = "view_unfilled_owed";
+/// A bound view's contents are still unproven after the upload (`carry_unproven_view`); the command reads the image as it is.
+pub const VIEW_CONTENTS_OWED: &str = "view_contents_owed";
+/// Kinds of image `carry_upload` has no upload route for (named by `carry_plan`; the report says what a PC way would be for each).
+pub const CARRY_NO_ROUTE_PLANE: &str = "carry_contents_depth_plane";
+pub const CARRY_NO_ROUTE_COMPRESSED: &str = "carry_contents_compressed";
+pub const CARRY_NO_ROUTE_INCOMPLETE: &str = "carry_contents_incomplete";
+pub const CARRY_NO_ROUTE_LAYOUT: &str = "carry_contents_layout";
+/// A cell whose memory is not resident or is a hole of a save: the game's memory holds nothing there to give.
+pub const CARRY_NO_MEMORY: &str = "carry_contents_no_memory";
+
+/// What `carry_upload` will give the image at a base: the cells to take from memory, the sparse cells no page backs (proven as the device's
+/// value, nothing copied), whether a skipped or refused writer owes bytes of the cells (counted), and the first cell reason with no route.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct CarryPlan {
+    pub cells: Vec<(u32, u32)>,
+    pub unbound: Vec<(u32, u32)>,
+    pub owed: bool,
+    pub blocked: Option<&'static str>,
+}
 
 /// The commands a read of `addr` that a refused or tainted writer owes comes from: the stand-in note of such a read
 /// (`note_owed_read`: `stand_in:<what>_owed` and the `read_before_write` beside it) carries the roots of the surface at `addr`
@@ -57,6 +84,12 @@ pub(in crate::gpu::native_frame) fn note_stand_ins(unrun: &mut UnrunBook<'_>, no
 #[derive(Default)]
 pub(in crate::gpu::native_frame::images) struct State {
     pub on: bool,
+    /// G487 carry mode (live, set by `ImageStore::set_carry`): turns on the owed-read arms (`stand.on || stand.carry`) and the level upload
+    /// (`carry_upload`) only. It never turns on a stand-in: every arm that makes up a value keeps `stand.on` alone.
+    pub carry: bool,
+    /// The unfilled views this bind met under carry (`unfilled_view_or_taint`): base and the refusal strict would have given. The bind
+    /// uploads their levels once its surface is made (`flush_carry_unfilled`), then clears the list.
+    pub carry_unfilled: Vec<(u64, &'static str)>,
     /// (kind, address): `stand_in:<name>` and the hole it covers, drained by the consumer after each command.
     pub notes: Vec<(String, u64)>,
     /// A counter that grows with every recorded or noted write: a side image copied at an earlier value is stale.
@@ -246,12 +279,168 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// A view of levels nothing filled (`view_levels_check`: `texture_view_unfilled`, or `read_before_write` when a refused or
     /// skipped writer owes a level). Strict refuses by `refusal`. `--run-all`: the view reads the hole pattern the levels hold, and the
     /// command is tainted by the refusal's name (owner G271). Any image kind: the check names levels, not a format.
+    ///
+    /// G487 carry (live, `stand.carry`, `stand.on` unset): no hole pattern is made (that is a stand-in). The view is accepted and its
+    /// levels are taken from the game's memory by the bind once its surface is made (`flush_carry_unfilled`, `carry_upload`); a level
+    /// that cannot be given is counted as an owed read there. Cost: one push per unfilled view.
     pub(in crate::gpu::native_frame::images) fn unfilled_view_or_taint(&mut self, base: u64, refusal: &'static str) -> Result<(), &'static str> {
         if !self.stand.on {
+            if self.stand.carry {
+                if !self.stand.carry_unfilled.iter().any(|&(b, _)| b == base) {
+                    self.stand.carry_unfilled.push((base, refusal));
+                }
+                return Ok(());
+            }
             return Err(refusal);
         }
         self.stand_note("view_unfilled_pattern", base, refusal);
         Ok(())
+    }
+
+    /// G487 carry: the levels and layers a bind's unfilled views reach (`unfilled_view_or_taint` kept their bases) are taken from the
+    /// game's memory once (`carry_upload`). A view whose levels could not all be given is counted as an owed read of the refusal strict
+    /// would have given (`stand_in:view_unfilled_owed` beside that name), and the command goes on reading what the image holds.
+    /// Err only when the recorder lost the device. Cost: nothing with no unfilled view; else one plan and at most one refill.
+    pub(in crate::gpu::native_frame::images) fn flush_carry_unfilled(&mut self, io: &mut Io<'_>, levels: (u32, u32), layers: (u32, u32)) -> Result<(), &'static str> {
+        if self.stand.carry_unfilled.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.stand.carry_unfilled);
+        for (base, refusal) in pending {
+            if self.carry_upload(io, base, levels.0, levels.1, layers).is_err() {
+                if let Some(why) = io.rec.failed() {
+                    return Err(why);
+                }
+                self.stand_note(VIEW_UNFILLED_OWED, base, refusal);
+            }
+        }
+        Ok(())
+    }
+
+    /// G487 carry: a bound view's contents nothing proved (`unproven_view`, the live fail-closed check of `bind_texture`). The levels the
+    /// image never got are taken from the game's memory once (`carry_upload`); what is still unproven after that is counted as an owed
+    /// read (`stand_in:view_contents_owed` beside the name) and the command goes on with the image as it is. Err only when the recorder
+    /// lost the device. Cost: one `unproven_view` after the plan; the plan and refill only for a view that was refused before.
+    pub(in crate::gpu::native_frame::images) fn carry_unproven_view(&mut self, io: &mut Io<'_>, image: u64, base: u64, levels: (u32, u32), layers: (u32, u32)) -> Result<(), &'static str> {
+        if image == base && self.carry_upload(io, image, levels.0, levels.1, layers).is_err() {
+            if let Some(why) = io.rec.failed() {
+                return Err(why);
+            }
+        }
+        if let Some((still, _, _)) = self.unproven_view(image, base, levels.0, levels.1, layers) {
+            self.stand_note(VIEW_CONTENTS_OWED, base, still);
+        }
+        Ok(())
+    }
+
+    /// G487 carry: which cells of levels `lo..=hi` and `layers` (first, count) of the image at `base` the store never wrote, and whether
+    /// the game's memory can give them. A cell is taken when no uploaded or covered write proves it (`filled`, a full cover), no command that
+    /// ran touched it (`recorded`; a level an earlier frame's command wrote is in the book and is not taken, unless this frame
+    /// refused its writer), and the memory is resident, not a hole of a save and not another image's newer bytes (`two_homes`). A skipped
+    /// or refused writer over the bytes (`has_skipped_writer`, `voided`) is NOT a reason to keep the cell: its bytes are the game's own, as
+    /// memory holds them, and the plan says `owed` so the read is counted. A sparse cell no page backs is the device's value
+    /// (`unbound`, proven as creation proves it). Err: a kind of image with no upload route (the names say which). Pure; cost: one range
+    /// lookup per cell.
+    pub(in crate::gpu::native_frame::images) fn carry_plan(&self, arena: &dyn Arena, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Result<CarryPlan, &'static str> {
+        let mut plan = CarryPlan::default();
+        let Some(e) = self.active.surfaces.get(&base) else { return Ok(plan) };
+        // No upload route: a depth or stencil plane has no per-level view (its bytes come by the depth restore's owed arms), a compressed
+        // colour image needs its keys (`dcckeys.rs`), a carried-incomplete image has writers of unknown extent, and a multisampled image
+        // needs the device's multisample refill.
+        if e.aspect != vk::ImageAspectFlags::COLOR {
+            return Err(CARRY_NO_ROUTE_PLANE);
+        }
+        if e.compressed() {
+            return Err(CARRY_NO_ROUTE_COMPRESSED);
+        }
+        if e.incomplete {
+            return Err(CARRY_NO_ROUTE_INCOMPLETE);
+        }
+        if let Some(why) = self.never_held_refusal(e) {
+            return Err(why);
+        }
+        if e.layout.is_err() {
+            return Err(CARRY_NO_ROUTE_LAYOUT);
+        }
+        let (Some((start, _)), Some(slice)) = (e.range, e.slice) else { return Err(CARRY_NO_ROUTE_LAYOUT) };
+        let hi = hi.min(e.levels.saturating_sub(1));
+        let end_layer = layers.0.saturating_add(layers.1.max(1)).min(e.layers);
+        let ledger = &self.contents.ledger;
+        let book = self.contents.written_levels.get(&base).copied().unwrap_or(0);
+        for l in lo..=hi {
+            if (e.filled.0..=e.filled.1).contains(&l) {
+                continue;
+            }
+            for y in layers.0..end_layer {
+                let cell = (base, l, y);
+                if ledger.cover_full(&cell) || ledger.recorded.contains(&cell) {
+                    continue;
+                }
+                // A level an earlier frame wrote (the book) holds that frame's texels, unless this frame refused its writer.
+                if l < u32::BITS && book & (1 << l) != 0 && !ledger.refused.contains(&cell) {
+                    continue;
+                }
+                if e.sparse.and_then(|id| self.sparse.record(id)).is_some_and(|r| !r.mask.resident(y, l)) {
+                    plan.unbound.push((l, y));
+                    continue;
+                }
+                let layer_base = start + u64::from(y) * slice;
+                let Some(window) = take_reach(&mut Evaluation::<SealOff>::off(), e, l, y, layer_base, slice) else {
+                    plan.blocked.get_or_insert(CARRY_NO_ROUTE_LAYOUT);
+                    continue;
+                };
+                let (a, b) = (layer_base + window.0, layer_base + window.1);
+                let r = GuestRange { base: a, len: b - a };
+                if arena.non_resident(r) {
+                    plan.blocked.get_or_insert(CARRY_NO_MEMORY);
+                } else if arena.save_hole(r).is_some() {
+                    plan.blocked.get_or_insert(CARRY_NO_MEMORY);
+                } else if self.two_homes(arena, base, a, b) {
+                    plan.blocked.get_or_insert(name::IMAGE_TWO_HOMES);
+                } else {
+                    plan.owed |= self.refills.voided.overlaps(a, b) || ledger.homes.has_skipped_writer(a, b);
+                    plan.cells.push((l, y));
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    /// G487 carry (`ImageStore::carry_contents`): the levels of the image at `base` the store never wrote get the game's memory bytes once,
+    /// by the route a never-held level already has: the cells are owed the arena's bytes (`owe_never_held`) and the refill serves them
+    /// (`refill_view`: the detile of what a recorded buffer write left, or the staged bytes), which proves each cell in the ledger
+    /// (`initialize_cell`), so a second call finds nothing to do. No hole pattern and no diagnostic clear. Recorded outside any rendering
+    /// instance (call it before the pass opens). A read of bytes a skipped or refused writer owes is counted (`stand_in:carry_contents_owed`
+    /// beside `read_before_write`, with the writers as roots). Ok: nothing was owed or every cell was given. Err: the first reason a cell
+    /// has no upload route (`carry_plan`) or the refill's own name; the cells that could be given were. Does nothing unless `stand.carry`
+    /// (and never with `stand.on`, whose stand-ins decide). Cost: nothing for a clean image; one plan and one refill per level served.
+    pub(in crate::gpu::native_frame::images) fn carry_upload(&mut self, io: &mut Io<'_>, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Result<(), &'static str> {
+        if !self.stand.carry || self.stand.on || hi < lo {
+            return Ok(());
+        }
+        let plan = self.carry_plan(io.arena, base, lo, hi, layers)?;
+        for &(l, y) in &plan.unbound {
+            self.contents.ledger.initialize_cell((base, l, y));
+        }
+        if plan.cells.is_empty() {
+            return plan.blocked.map_or(Ok(()), Err);
+        }
+        let added = self.owe_never_held(base, plan.cells.clone());
+        let served = self.refill_view(io, base, (lo, hi), layers);
+        if let Some(rec) = self.refills.refill.stale.get_mut(&base) {
+            for c in &added {
+                rec.cells.remove(c);
+                rec.never.remove(c);
+            }
+            if rec.cells.is_empty() && !rec.all && rec.alias.is_empty() {
+                self.refills.refill.stale.remove(&base);
+            }
+        }
+        served?;
+        if plan.owed {
+            self.stand_note(CARRY_CONTENTS_OWED, base, hole::READ_BEFORE_WRITE);
+        }
+        plan.blocked.map_or(Ok(()), Err)
     }
 
     /// [`Self::note_owed_read`] from a check that only holds `&self`: kept until `flush_owed`. Cost: one push per owed read.
@@ -549,7 +738,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// The proof of a strict plane copy's source. `--run-all` (`stand.on`), owner G271: bytes a refused or tainted writer owes
     /// (`read_before_write`: the plane's texels or HTILE, or a level the ledger names) are no refusal; the copy reads the plane as
     /// the image holds it and the read is a taint (`owe_read`, `pre_draw_copy_owed`) once every other check has passed. Strict and live
-    /// (`stand.on` unset) get the same refusals as before. Cost: the checks it already made; one push per owed read.
+    /// (`stand.on` and `stand.carry` unset) get the same refusals as before; under live carry (G487) the owed read is a count, not a refusal.
+    /// Cost: the checks it already made; one push per owed read.
     pub(in crate::gpu::native_frame::images) fn preflight_side_plane(&self, arena: &dyn Arena, s: &TextureSpec) -> Result<(Img, (vk::ImageAspectFlags, u32)), &'static str> {
         let owner = self.canon(s.t.base);
         let e = self.active.surfaces.get(&owner).ok_or(PLANE_COPY_UNAVAILABLE)?;
@@ -557,7 +747,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if e.samples != 1 {
             return Err(name::IMAGE_MSAA_COPY);
         }
-        let owed_ok = self.stand.on;
+        // G487: the owed-read arm is on under carry too (an owed read is counted, no value is made up).
+        let owed_ok = self.stand.on || self.stand.carry;
         let mut owed = false;
         if which == DsPlane::Depth {
             owed |= self.check_sampled_depth_owed(e, s, owed_ok)?;
@@ -724,6 +915,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         self.stand.notes.clear();
         self.stand.owed.borrow_mut().clear();
+        self.stand.carry_unfilled.clear();
     }
 }
 
@@ -865,5 +1057,160 @@ mod tests {
         assert_eq!(plane(vk::Format::R32_SFLOAT, false).1, plane(vk::Format::D32_SFLOAT_S8_UINT, false).1);
         assert_eq!(plane(vk::Format::R8_UINT, false).1, plane(vk::Format::D32_SFLOAT_S8_UINT, true).1);
         assert_eq!(plane(vk::Format::BC7_UNORM_BLOCK, false).1, 0);
+    }
+
+    // ---- G487 carry (unit IM). Not run in the lane (G484); the merge runs the filter `carry`. ----
+
+    /// A store with one 48x24 colour texture held at `base` (one level, one layer, no level uploaded at creation, so level 0 is never written),
+    /// carry on, and an arena holding its bytes.
+    fn carry_fixture() -> (NativeImages, crate::gpu::native_frame::issue::seam::fakes::OneRun, u64) {
+        use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+        let spec = texture_spec(&[0x10000, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0]).unwrap();
+        let base = spec.t.base;
+        let layout = spec.layout.as_ref().unwrap();
+        let len = layout.slice_size;
+        let mut e = alias::tests::entry(base, layout.clone(), 1, 1, Made::Texture);
+        // The creating T# viewed no level: nothing was uploaded.
+        e.filled = (1, 0);
+        let mut store = NativeImages::new();
+        store.active.surfaces.insert(base, e);
+        store.stand.carry = true;
+        (store, OneRun { base, bytes: vec![0; len as usize], save_holes: vec![] }, base)
+    }
+
+    #[test]
+    fn carry_is_off_by_default_and_set_carry_turns_it_on() {
+        use crate::gpu::native_frame::issue::seam::ImageStore as _;
+        let mut store = NativeImages::new();
+        assert!(!store.stand.carry && !store.stand.on);
+        store.set_carry(true);
+        assert!(store.stand.carry && !store.stand.on, "carry never turns a stand-in on");
+        store.set_carry(false);
+        assert!(!store.stand.carry);
+    }
+
+    /// An unfilled view: strict refuses it, carry accepts it and keeps its base for the bind's upload with no stand-in note (no hole pattern),
+    /// `--run-all` keeps today's hole pattern whatever carry says.
+    #[test]
+    fn carry_unfilled_view_is_kept_for_the_upload_and_strict_refuses() {
+        let mut strict = NativeImages::new();
+        assert_eq!(strict.unfilled_view_or_taint(0x20000, name::TEXTURE_VIEW_UNFILLED), Err(name::TEXTURE_VIEW_UNFILLED));
+        assert!(strict.stand.notes.is_empty() && strict.stand.carry_unfilled.is_empty());
+        let mut carry = NativeImages::new();
+        carry.stand.carry = true;
+        assert_eq!(carry.unfilled_view_or_taint(0x20000, name::TEXTURE_VIEW_UNFILLED), Ok(()));
+        assert_eq!(carry.unfilled_view_or_taint(0x20000, name::TEXTURE_VIEW_UNFILLED), Ok(()));
+        assert_eq!(carry.stand.carry_unfilled, vec![(0x20000, name::TEXTURE_VIEW_UNFILLED)], "kept once");
+        assert!(carry.stand.notes.is_empty(), "no stand-in under carry");
+        carry.stand_begin_frame();
+        assert!(carry.stand.carry_unfilled.is_empty(), "a new frame drops what a bind that failed left");
+        let mut run_all = NativeImages::new();
+        run_all.stand.on = true;
+        run_all.stand.carry = true;
+        assert_eq!(run_all.unfilled_view_or_taint(0x20000, name::TEXTURE_VIEW_UNFILLED), Ok(()));
+        assert!(run_all.stand.carry_unfilled.is_empty());
+        assert_eq!(run_all.stand.notes.first().map(|n| n.0.as_str()), Some("stand_in:view_unfilled_pattern"));
+    }
+
+    /// The cells the upload takes: a level nothing wrote, and a level whose writer was refused (a skipped writer over its bytes is counted as
+    /// owed, not a reason to keep the cell). Not taken: a covered cell, a cell a command that ran touched, a level an earlier frame wrote.
+    #[test]
+    fn carry_contents_plan_takes_never_written_and_owed_cells() {
+        let (mut store, arena, base) = carry_fixture();
+        let plan = store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap();
+        assert_eq!((plan.cells.as_slice(), plan.owed, plan.blocked), (&[(0, 0)][..], false, None), "a never-written level is taken");
+        // A refused writer owes the bytes: its home is unknown. The cell is still taken, and the plan says the read is owed.
+        let len = arena.bytes.len() as u64;
+        store.contents.written_levels.insert(base, 1);
+        store.contents.ledger.refused.insert((base, 0, 0));
+        store.contents.ledger.homes.put(base, base + len, ledger::Home::Unknown(hole::READ_BEFORE_WRITE), 1);
+        let plan = store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap();
+        assert_eq!((plan.cells.as_slice(), plan.owed, plan.blocked), (&[(0, 0)][..], true, None), "a skipped writer's bytes are the game's own");
+        // A level an earlier frame wrote and nothing refused this frame holds that frame's texels.
+        store.contents.ledger.refused.clear();
+        assert!(store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap().cells.is_empty());
+        store.contents.written_levels.clear();
+        // A cell a command that ran touched keeps its texels, whole or partial.
+        store.contents.ledger.recorded.insert((base, 0, 0));
+        assert!(store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap().cells.is_empty());
+        store.contents.ledger.recorded.clear();
+        // A cell a full cover proves needs nothing, and a second call after the upload finds nothing to do (the refill proves each cell).
+        store.contents.ledger.initialize_cell((base, 0, 0));
+        assert!(store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap().cells.is_empty());
+    }
+
+    /// A cell whose memory is a save's hole has nothing to give: named, not taken. Kinds with no upload route are named too.
+    #[test]
+    fn carry_contents_plan_names_what_it_cannot_give() {
+        let (mut store, mut arena, base) = carry_fixture();
+        let len = arena.bytes.len() as u64;
+        arena.save_holes.push((GuestRange { base, len }, "hole".into()));
+        let plan = store.carry_plan(&arena, base, 0, 0, (0, 1)).unwrap();
+        assert!(plan.cells.is_empty());
+        assert_eq!(plan.blocked, Some(CARRY_NO_MEMORY));
+        arena.save_holes.clear();
+        // No image held: the first read makes it from memory, nothing to do here.
+        assert_eq!(store.carry_plan(&arena, base + 0x100000, 0, 0, (0, 1)), Ok(CarryPlan::default()));
+        store.active.surfaces.get_mut(&base).unwrap().incomplete = true;
+        assert_eq!(store.carry_plan(&arena, base, 0, 0, (0, 1)), Err(CARRY_NO_ROUTE_INCOMPLETE));
+        store.active.surfaces.get_mut(&base).unwrap().incomplete = false;
+        store.active.surfaces.get_mut(&base).unwrap().aspect = vk::ImageAspectFlags::DEPTH;
+        assert_eq!(store.carry_plan(&arena, base, 0, 0, (0, 1)), Err(CARRY_NO_ROUTE_PLANE));
+    }
+
+    /// The upload does nothing without carry, and never with `--run-all` (whose stand-ins decide): no cell is owed.
+    #[test]
+    fn carry_contents_changes_nothing_without_carry() {
+        let (mut store, arena, base) = carry_fixture();
+        for (on, carry) in [(false, false), (true, false), (true, true)] {
+            store.stand.on = on;
+            store.stand.carry = carry;
+            let mut rec = crate::gpu::native_frame::issue::seam::fakes::NoteRecorder::default();
+            let mut holes = crate::gpu::native_frame::issue::seam::fakes::HoleList::default();
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            assert_eq!(store.carry_upload(&mut io, base, 0, 0, (0, 1)), Ok(()), "on={on} carry={carry}");
+            assert!(store.refills.refill.stale.is_empty(), "no cell is owed");
+        }
+    }
+
+    /// The owed-read arm: strict refuses a raw source a skipped writer owes; carry reads it and counts it; every other refusal stands.
+    #[test]
+    fn carry_owed_raw_source_counts_instead_of_refusing() {
+        let (mut store, arena, base) = carry_fixture();
+        let range = GuestRange { base, len: 64 };
+        store.stand.carry = false;
+        assert_eq!(store.owed_raw_source(Err(hole::READ_BEFORE_WRITE), &arena, range), Err(hole::READ_BEFORE_WRITE));
+        assert!(store.stand.owed.borrow().is_empty());
+        store.stand.carry = true;
+        assert_eq!(store.owed_raw_source(Err(hole::READ_BEFORE_WRITE), &arena, range), Ok(()));
+        assert_eq!(store.stand.owed.borrow().as_slice(), &[("depth_restore_source_owed", base)]);
+        assert_eq!(store.owed_raw_source(Err(name::IMAGE_MSAA_DEPTH), &arena, range), Err(name::IMAGE_MSAA_DEPTH));
+        assert_eq!(store.owed_raw_source(Ok(()), &arena, range), Ok(()));
+    }
+
+    /// A display with a load hole, and a held image no command wrote: strict refuses the first and has nothing for the second; carry presents both.
+    #[test]
+    fn carry_presents_a_display_with_a_load_hole() {
+        use crate::gpu::native_frame::issue::seam::ImageStore as _;
+        use ash::vk::Handle;
+        let (mut store, _arena, base) = carry_fixture();
+        let surface = Surface {
+            base, image: vk::Image::from_raw(77), view: vk::ImageView::from_raw(78), format: vk::Format::R8G8B8A8_UNORM,
+            extent: vk::Extent3D { width: 512, height: 512, depth: 1 }, aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR,
+        };
+        store.active.surfaces.get_mut(&base).unwrap().last = Some(surface);
+        let shown = |store: &NativeImages| store.display_source(base).map(|s| s.map(|s| s.base));
+        // No command that ran wrote it.
+        store.stand.carry = false;
+        assert_eq!(shown(&store), Ok(None));
+        store.stand.carry = true;
+        assert_eq!(shown(&store), Ok(Some(base)), "the held image is presented");
+        // A command wrote it, and a refused writer left a hole in it.
+        store.contents.ledger.recorded.insert((base, 0, 0));
+        store.contents.ledger.refused.insert((base, 0, 0));
+        store.stand.carry = false;
+        assert!(shown(&store).is_err(), "strict refuses a display with a load hole");
+        store.stand.carry = true;
+        assert_eq!(shown(&store), Ok(Some(base)), "carry presents it");
     }
 }

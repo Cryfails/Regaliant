@@ -1096,6 +1096,17 @@ pub fn retire_counts() -> (u64, u64, u64) {
     (BURIED.load(Relaxed), FREED.load(Relaxed), WAITING.load(Relaxed))
 }
 
+/// G487 carry: a flip presented a display image no proof backs (`display_source`: a color load hole, or an image no command that ran wrote).
+/// Counted under `present_display_unproven` (the present row's counter), and the first few are logged by address and reason. One relaxed add
+/// on the unproven path only.
+fn note_present_display_unproven(base: u64, reason: &'static str) {
+    static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    super::livepresent::note_display_unproven();
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        crate::info!("NFRAME LIVE present_display_unproven base={base:#x} reason={reason}");
+    }
+}
+
 /// A surface retired at reap `at` may be freed from reap `at + 2` on, once the queues are done with it.
 fn retired_long_enough(at: u64, now: u64) -> bool {
     at.saturating_add(2) <= now
@@ -2141,6 +2152,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => (*tsharp, None),
         };
         let tsharp = &resolved;
+        self.stand.carry_unfilled.clear();
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         // The T#'s compression flag is set before the first check of the use (`dccflag.rs`), then the cells a buffer write left the arena
         // newer bytes of are served before it (outside any rendering instance).
@@ -2160,6 +2172,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let s = self.texture_surface_after_refill(io, tsharp, write, uses, checked, window, initialized)
             .inspect_err(|&why| self.trace_depth_reader(tsharp, write, uses, "surface", why))?;
+        // G487 carry: the unfilled views this bind met (`unfilled_view_or_taint`) take their levels from the game's memory now, once.
+        if !self.stand.carry_unfilled.is_empty() {
+            let levels = tsharp::read_levels(&Tsharp::decode(tsharp), uses, write);
+            self.flush_carry_unfilled(io, levels, texture_layers(tsharp))?;
+        }
         self.note_compression(s.base, tsharp[6] & DCC_ENABLE != 0);
         // A read of a surface only refused or skipped writers touched: the frame did not produce its contents. A depth
         // image's two planes are read by their own bases (the stencil plane's base is not the image's), each named once.
@@ -2199,7 +2216,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     || uses.key_form() != ViewForm::Unset
                     || !self.rgb_sample(&s, uses)
                 {
-                    return Err(why);
+                    // G487 carry (live): the proof is missing, not the memory. Take the never-written levels from memory, count what is
+                    // still unproven, and go on. Strict and replays keep the refusal.
+                    if self.stand.carry && !self.stand.on {
+                        self.carry_unproven_view(io, image, s.base, (lo, hi), texture_layers(tsharp))?;
+                    } else {
+                        return Err(why);
+                    }
                 }
             }
         }
@@ -2278,6 +2301,16 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn set_run_all(&mut self, on: bool) {
         self.stand.on = on;
+    }
+
+    /// G487: carry mode of the live image store (`stand.carry`): the owed-read arms count instead of refusing and the never-written levels
+    /// of a view are taken from the game's memory once. It never turns on a stand-in.
+    fn set_carry(&mut self, on: bool) {
+        self.stand.carry = on;
+    }
+
+    fn carry_contents(&mut self, io: &mut Io<'_>, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Result<(), &'static str> {
+        self.carry_upload(io, base, lo, hi, layers)
     }
 
     fn take_stand_ins(&mut self) -> Vec<(String, u64)> {
@@ -3526,11 +3559,26 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.active.surfaces.get(&base).filter(|_| self.contents.ledger.is_recorded(base)).and_then(|e| e.last)
     }
 
+    /// The image a flip presents. Strict: the surface a command that ran wrote, with every texel of it proven (a load hole is the refusal
+    /// `read_before_write` or `color_load_unproven`). G487 carry (live, `stand.carry`): the PS5 scans out what display memory holds, so the
+    /// engine's image is presented as it is. A surface with a load hole is presented and counted (`present_display_unproven`); a display
+    /// address no command that ran wrote, with an image held at it, presents the held image, counted the same way (`present_not_written`).
+    /// With no image at all there is nothing to present from here (`display_source` has no `Io`, so it cannot make one from memory): the
+    /// absence is noted as before and the answer is `Ok(None)`. Cost: one flag test when strict; one count per unproven present.
     fn display_source(&self, base: u64) -> Result<Option<Surface>, &'static str> {
-        let Some(surface) = self.written(base) else {
-            super::livepresent::note_absence(super::livepresent::Absence::classify(self.display_facts(base)));
-            return Ok(None);
+        let carry = self.stand.carry && !self.stand.on;
+        let written = self.written(base);
+        let (surface, unwritten) = match written {
+            Some(surface) => (surface, false),
+            None => match carry.then(|| self.held(base)).flatten() {
+                Some(surface) => (surface, true),
+                None => {
+                    super::livepresent::note_absence(super::livepresent::Absence::classify(self.display_facts(base)));
+                    return Ok(None);
+                }
+            },
         };
+        let mut unproven = unwritten.then_some(super::livepresent::name::PRESENT_NOT_WRITTEN);
         if surface.aspect == vk::ImageAspectFlags::COLOR {
             let area = (0, 0, surface.extent.width, surface.extent.height);
             if let Some(hole) = self.color_load_holes(&surface, (0, 1), area).first() {
@@ -3538,8 +3586,14 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
                     hole::READ_BEFORE_WRITE => hole::READ_BEFORE_WRITE,
                     _ => super::draw::refusal::COLOR_LOAD_UNPROVEN,
                 };
-                return Err(reason);
+                if !carry {
+                    return Err(reason);
+                }
+                unproven = Some(reason);
             }
+        }
+        if let Some(reason) = unproven {
+            note_present_display_unproven(base, reason);
         }
         Ok(Some(surface))
     }

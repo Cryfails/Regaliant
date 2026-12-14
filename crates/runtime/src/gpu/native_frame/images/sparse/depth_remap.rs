@@ -1273,8 +1273,8 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         }
         if region.plane == DsPlane::Depth && !plane.is_plain() {
             // `--run-all` (`stand.on`), owner G271: bytes a refused or tainted writer owes (an HTILE or a level one owes) are kept as the
-            // image holds them and the read is a taint (`remap_source_owed`); strict and live keep the refusal.
-            if self.held_depth_texels(e, base, range, (region.level, 1), sub, self.stand.on)? {
+            // image holds them and the read is a taint (`remap_source_owed`); strict keeps the refusal. Live carry (`stand.carry`, G487) does the same.
+            if self.held_depth_texels(e, base, range, (region.level, 1), sub, self.stand.on || self.stand.carry)? {
                 self.owe_read("remap_source_owed", base);
             }
         } else {

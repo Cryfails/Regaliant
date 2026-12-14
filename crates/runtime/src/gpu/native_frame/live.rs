@@ -103,6 +103,9 @@ pub mod name {
     pub const WRITER_CYCLE: &str = "writer_cycle";
     /// A STOP's chain was cut at `MAX_CHAIN` steps.
     pub const WRITER_CHAIN_LIMIT: &str = "writer_chain_limit";
+    /// A STOP's chain ended at a read the resource history refused under a blocking writer that no booking holds (the refusal was never booked,
+    /// or the bounded command index lost it): named by that writer's command, so the next trace starts from it.
+    pub const WRITER_BLOCKER_UNBOOKED: &str = "writer_blocker_unbooked";
 }
 
 /// The shader store root (`DS_NATIVE_STORE`): live consumers are installed only when it is set to a non-empty value.
@@ -3940,6 +3943,9 @@ pub enum Link {
     RangeUnbooked(GuestRange),
     /// An input no refused or skipped command is known to have written (`name::WRITER_UNBOOKED`): the address the reader named.
     Unbooked { addr: u64 },
+    /// A GPU read the resource history refused because this command's refused or unrun write blocks the bytes: the blocker's command (queue,
+    /// command number, packet), found in the ring's command index. The history named it exactly, so it is no candidate.
+    Blocker { queue: u32, seq: u64, packet: u64 },
 }
 
 // Preserve the storage budget of the largest existing variant (the range read and its tag).
@@ -4027,6 +4033,8 @@ pub enum End {
     Unlinked,
     Cycle,
     Limit,
+    /// The history's blocker of a refused read is a command the ring never booked (or no longer holds): its queue, command number and packet.
+    BlockerUnbooked { queue: u32, seq: u64, packet: u64 },
 }
 
 impl End {
@@ -4042,6 +4050,7 @@ impl End {
             End::Unlinked => name::WRITER_UNLINKED.to_string(),
             End::Cycle => name::WRITER_CYCLE.to_string(),
             End::Limit => name::WRITER_CHAIN_LIMIT.to_string(),
+            End::BlockerUnbooked { queue, seq, packet } => format!("{} q{queue}#{seq}@{packet:#x}", name::WRITER_BLOCKER_UNBOOKED),
         }
     }
 }
@@ -4057,6 +4066,8 @@ pub struct Walk {
 const CP_QUEUE: u32 = u32::MAX - 1;
 /// Keep longer history only for the first-range probe. Neither cap reserves space.
 const RING_CAP: usize = 1 << 16;
+/// The commands the ring can name a history blocker by (`RefusedRing::by_command`).
+const COMMAND_INDEX_CAP: usize = 1 << 14;
 const PROBE_RING_CAP: usize = 1 << 19;
 /// Independent cap for texture-memory observations. Normal live runs leave it empty.
 const TEXTURE_MEMORY_CAP: usize = 1 << 12;
@@ -4223,6 +4234,10 @@ pub struct RefusedRing {
     /// issue-time log does not), by the reader's booking number. Kept only where it is another command than the one the chain follows, or
     /// where the index lost track (`complete` false), so a gap stays visible. Evidence for the STOP line only (bounded by `ISSUE_LATEST_CAP`).
     issue_latest: BTreeMap<u64, super::issue::seam::LiveLatest>,
+    /// The newest booking of each command (queue, command number, packet), so a read the history refused under that command's blocker finds
+    /// it (`Link::Blocker`). Bounded by `COMMAND_INDEX_CAP`: the oldest goes first (`command_order`).
+    by_command: std::collections::HashMap<(u32, u64, u64), Refused>,
+    command_order: std::collections::VecDeque<(u32, u64, u64)>,
     next_id: u64,
     img_dropped: u64,
     census: Option<Box<refusal_census::Census>>,
@@ -4289,8 +4304,23 @@ impl RefusedRing {
             }
             self.linked.insert(id);
         }
+        self.index_command(r);
         if let Some(rs) = rseq {
             self.put(rs, r);
+        }
+    }
+
+    /// Keeps the booking by its command, for `Link::Blocker` (a CP operation has no command number and is not kept). One hash insert.
+    fn index_command(&mut self, r: Refused) {
+        if r.seq == u64::MAX {
+            return;
+        }
+        let key = (r.queue, r.seq, r.packet);
+        if self.by_command.insert(key, r).is_none() {
+            if self.command_order.len() >= COMMAND_INDEX_CAP && let Some(oldest) = self.command_order.pop_front() {
+                self.by_command.remove(&oldest);
+            }
+            self.command_order.push_back(key);
         }
     }
 
@@ -4456,6 +4486,9 @@ impl RefusedRing {
                 self.by_rseq.get(&rs).copied().ok_or(End::Evicted)
             }
             Some(Link::Rseq(rs) | Link::Unknown(Some(rs)) | Link::RangeCandidate { rseq: rs, .. }) => self.by_rseq.get(&rs).copied().ok_or(End::Evicted),
+            Some(Link::Blocker { queue, seq, packet }) => {
+                self.by_command.get(&(queue, seq, packet)).copied().ok_or(End::BlockerUnbooked { queue, seq, packet })
+            }
             Some(Link::Image { base, id } | Link::ImageOverlapCandidate(ImageOverlapCandidate { base, id, .. })) => {
                 // The retained candidate describes selection at refusal. Following a link still requires the original booking (a copy
                 // kept after it was displaced, `retired`, is evidence for the STOP line only).
@@ -5037,6 +5070,13 @@ impl LiveShared {
         let reader = refused && first.is_some_and(|f| is_reader(f.name));
         let t = reader.then(std::time::Instant::now);
         let input = first.filter(|_| reader).and_then(|f| {
+            // The resource history refused this read under a blocking writer and named it (`live/visibility.rs`): the chain follows that command.
+            if f.name == refusal::UNRUN_WRITER_READ
+                && let Some(at) = at
+                && let Some((queue, seq, packet)) = refusal_census::take_blocker(at, f.addr)
+            {
+                return Some(Link::Blocker { queue, seq, packet });
+            }
             if delta.live_count_detail && f.name == refusal::UNRUN_WRITER_READ {
                 // The hole address here is the packet, not a data read.
                 return Some(Link::Unknown(delta.live_first_rseq));
@@ -7000,6 +7040,15 @@ fn present_probe_line(info: &FlipInfo, gfx: u64, why: &str, held: bool, booked: 
     line
 }
 
+/// What the display walk's overwritten end leaves of the booking its last reader selected (`RefusedRing::retired_walk`): the booking, the
+/// steps of its own chain and where that ends. Empty when the walk did not end overwritten or no copy of the booking was kept.
+fn present_probe_retired(retired: Option<(u64, Walk)>) -> String {
+    let Some((id, old)) = retired else { return String::new() };
+    let Some(last) = old.steps.last() else { return String::new() };
+    format!(" retired_root=booking:{id} retired_steps={} retired_last=q{}#{} retired_last_name={} retired_last_input={:#x} retired_last_program={:016x} retired_cause={} retired_end={}",
+        old.steps.len() - 1, last.queue, last.seq, last.name, last.addr, last.program, last.cause.unwrap_or("none"), old.end.text())
+}
+
 /// Runs of adjacent ascending addresses of `words`: (address, values).
 fn runs(words: &[(u64, u32)]) -> Vec<(u64, Vec<u32>)> {
     let mut out: Vec<(u64, Vec<u32>)> = Vec::new();
@@ -7117,6 +7166,21 @@ fn note_cp_unpublished(why: &'static str, r: GuestRange) {
 }
 
 impl LiveQueue {
+    /// The game's map changes the feed left (`PendingMaps`) reach the images with this call's recorder (`ImageStore::map_work`), as a texture
+    /// fetch does. Returns whether work was owed. Nothing owed: one relaxed load.
+    fn apply_owed_map_work(&self, rec: &mut dyn Recorder) -> bool {
+        if !self.shared.maps_waiting() {
+            return false;
+        }
+        let arena = QueueArena::new(&self.shared.arena, &self.spine, self.slot);
+        let mut sink = LiveHoles::new(self.holes.clone());
+        let mut io = Io { arena: &arena, rec, holes: &mut sink };
+        let mut g = self.shared.lock_images();
+        g.0.live_caller(self.slot);
+        g.0.map_work(&mut io);
+        true
+    }
+
     /// The backing a CP write over `region` publishes against: the same runs a dispatch reading the bytes pins (`resolve::resident_runs`).
     /// None: an image (or the metadata of one) holds some of the bytes, and the image store owns what a CP write does to them (`void_fills`,
     /// `meta_filled`). A buffer or host version of the bytes is no reason: the publication cuts it (`History::publish`).
@@ -7327,6 +7391,9 @@ impl LiveCp for LiveQueue {
         let mut rec = self.rec.lock();
         rec.begin_call();
         self.shared.leaf.close();
+        // The game's map changes the feed left reach the images only through `map_work`: a display pin made before it would refuse
+        // `resource_maps_pending` for work already owed (the compute and draw pins apply it first). Nothing owed: one relaxed load.
+        self.apply_owed_map_work(&mut *rec);
         let gfx = self.shared.counts.flips.load(Ordering::Relaxed);
         static PROBE: OnceLock<bool> = OnceLock::new();
         let probe = gfx < 4 && *PROBE.get_or_init(|| std::env::var("DS_LIVE_PRESENT_PROBE").as_deref() == Ok("1"));
@@ -7343,8 +7410,14 @@ impl LiveCp for LiveQueue {
         };
         if let Some((why, held)) = missing {
             if probe {
-                let booked = self.shared.ring.lock().display_refusal(info.address);
-                crate::info!("{}", present_probe_line(info, gfx, why, held, booked));
+                let (booked, retired) = {
+                    let ring = self.shared.ring.lock();
+                    let booked = ring.display_refusal(info.address);
+                    // (A walk that ends `writer_overwritten` also names the booking the displaced writer's reader selected: diagnosis only.)
+                    let retired = booked.as_ref().and_then(|w| ring.retired_walk(w));
+                    (booked, retired)
+                };
+                crate::info!("{}{}", present_probe_line(info, gfx, why, held, booked), present_probe_retired(retired));
             }
             if let Some(trace) = trace {
                 let line = trace.lock().line(info.address, gfx, why);
@@ -8396,6 +8469,7 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
         }
         match r.writer {
             Some(Link::ImageOverlapCandidate(_)) => text.push_str(" writer_evidence=image_overlap_candidate"),
+            Some(Link::Blocker { queue, seq, packet }) => text.push_str(&format!(" writer_evidence=history_blocker blocker=q{queue}#{seq}@{packet:#x}")),
             Some(Link::RangeCandidate { range, .. }) => text.push_str(&format!(" read={:#x}+{:#x} writer_evidence=range_candidate", range.base, range.len)),
             _ => {}
         }
@@ -8457,7 +8531,7 @@ pub fn stop_line(site: u64, start: u64, len: u64, wait: &Wait, ring: &RefusedRin
     };
     let root = |w: &Walk, default: &Refused| {
         let n = w.steps.len().saturating_sub(1);
-        if matches!(w.end, End::Candidate | End::Overwritten) {
+        if matches!(w.end, End::Candidate | End::Overwritten | End::BlockerUnbooked { .. }) {
             return format!("unknown ({}) (after {n} steps){}", w.end.text(), retired_root(w));
         }
         let (rq, rprogram, rrefusal) = describe(w.steps.last().unwrap_or(default));
@@ -10964,17 +11038,19 @@ mod tests {
         let (word, neighbour) = (GuestRange { base: page.0 + 0x40, len: 4 }, GuestRange { base: page.0 + 0x44, len: 4 });
         // The packets of the queue: a CP write at seq 2, and a second at seq 3 (the dispatch that reads is at seq 9).
         let (first_at, second_at) = (at(crate::gpu::GFX, page.0 + 0x100, 2), at(crate::gpu::GFX, page.0 + 0x108, 3));
-        // No command wrote the word: the read is refused, and still is for the word beside it after a CP write of the first.
-        assert_eq!(cp_read(&r, 9, word), Err("read_before_write"));
+        // No command wrote the word: its bytes are the game's own CPU-side bytes, read as a Host version with no GPU writer (H1), and the word
+        // beside it stays so after a CP write of the first.
+        assert_eq!(cp_read(&r, 9, word), Ok(vec![]));
         *CP_LAST.lock() = None;
         let Ok(words) = r.queue.stream_words(first_at, &[(word.base, 0x135e)], None) else { panic!("the queue stopped") };
         assert_eq!(words.recorded, 1);
         assert!(words.refused.is_none());
         // (a) A dispatch that reads the word pins the CP write's version, which sits after the command before it and before the one after.
         assert_eq!(cp_read(&r, 9, word), Ok(vec![first_at]));
-        // (b) A word no command wrote still refuses, alone or with the written one.
-        assert_eq!(cp_read(&r, 9, neighbour), Err("read_before_write"));
-        assert_eq!(cp_read(&r, 9, GuestRange { base: word.base, len: 8 }), Err("read_before_write"));
+        // (b) A word no command wrote reads as Host bytes, alone or with the written one (which still names its CP writer). A word under a refused
+        // writer's blocker still refuses: `u1_a_cp_write_retires_a_refused_writers_blocker_only_over_its_bytes`.
+        assert_eq!(cp_read(&r, 9, neighbour), Ok(vec![]));
+        assert_eq!(cp_read(&r, 9, GuestRange { base: word.base, len: 8 }), Ok(vec![first_at]));
         // A second CP write of the word in the same gap replaces the first (ordered after it); a RELEASE_MEM-like run of two words too.
         let Ok(_) = r.queue.stream_words(second_at, &[(word.base, 7), (neighbour.base, 8)], None) else { panic!("the queue stopped") };
         assert_eq!(*CP_LAST.lock(), None, "a CP write could not be published");
@@ -11678,6 +11754,127 @@ mod tests {
         assert!(line.contains(&format!("gfx=1 display={base:#x} size=64x32 source=present_not_written held=false booked=q9#8")), "{line}");
         assert!(line.contains(&format!("refusal=read_before_write input={input:#x} steps=1 last=q7#4 last_name=texture_dcc")), "{line}");
         assert!(line.ends_with("end=root_refusal"), "{line}");
+    }
+
+    /// H2: the history's blocker of a refused read is the reader's link, so the STOP chain follows it to the command that blocks the bytes.
+    #[test]
+    fn live_chain_a_read_the_history_blocked_follows_its_blocker_and_the_stop_names_it() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let (a, w) = (BASE + 0x2000, BASE + 0x1000);
+        let blocker = at(1000, 0x10, 9);
+        call(&r, 0, Some(&blocker), first(hole::STORE_MISS, 0x10), "dispatch_not_run", true, &[], &[GuestRange { base: a, len: 0x80 }]);
+        let reader = at(1000, 0x30, 12);
+        refusal_census::note_blocked_read(reader, w, blocker);
+        call(&r, 0, Some(&reader), first(refusal::UNRUN_WRITER_READ, w), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        let Wait::UnrunWriter { rseq, .. } = hooks.wait_for_writers(w, 0x40) else { panic!("the reader is a refused writer") };
+        assert!(matches!(r.queue.shared.ring.lock().get(rseq).and_then(|e| e.writer), Some(Link::Blocker { queue: 1000, seq: 9, packet: 0x10 })));
+        let line = stop_of(&r, &hooks, w);
+        assert!(line.contains(" writer_evidence=history_blocker blocker=q1000#9@0x10"), "{line}");
+        assert!(line.contains(&format!("root q1000 #9 program none {} (after 1 steps)", hole::STORE_MISS)), "{line}");
+        assert!(line.contains("end root_refusal"), "{line}");
+        assert!(!line.contains("writer_unlinked"), "{line}");
+    }
+
+    /// A blocker the ring never booked still ends the chain at a named command, not at `writer_unlinked`.
+    #[test]
+    fn live_chain_a_blocker_the_ring_never_booked_ends_at_its_named_command() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let w = BASE + 0x4000;
+        let (ghost, reader) = (at(1000, 0x99, 50), at(1000, 0x31, 13));
+        refusal_census::note_blocked_read(reader, w, ghost);
+        call(&r, 0, Some(&reader), first(refusal::UNRUN_WRITER_READ, w), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        let line = stop_of(&r, &hooks, w);
+        assert!(line.contains("end writer_blocker_unbooked q1000#50@0x99"), "{line}");
+        assert!(line.contains("root unknown (writer_blocker_unbooked q1000#50@0x99) (after 0 steps)"), "{line}");
+    }
+
+    /// A reader with no note for exactly its read keeps the link it had: a note for another address changes nothing and stays for the read it
+    /// names.
+    #[test]
+    fn live_chain_a_note_for_another_read_changes_no_link() {
+        let r = Rig::new(true);
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let w = BASE + 0x5000;
+        let (blocker, reader) = (at(1000, 0x10, 9), at(1000, 0x32, 14));
+        refusal_census::note_blocked_read(reader, w + 8, blocker);
+        call(&r, 0, Some(&reader), first(refusal::UNRUN_WRITER_READ, w), "dispatch_not_run", true, &[], &[GuestRange { base: w, len: 0x80 }]);
+        let Wait::UnrunWriter { rseq, .. } = hooks.wait_for_writers(w, 0x40) else { panic!("the reader is a refused writer") };
+        assert!(!matches!(r.queue.shared.ring.lock().get(rseq).and_then(|e| e.writer), Some(Link::Blocker { .. })));
+        assert_eq!(refusal_census::take_blocker(&reader, w), None, "the note names another address");
+        assert_eq!(refusal_census::take_blocker(&reader, w + 8), Some((1000, 9, 0x10)), "and is still there for its own read");
+        assert_eq!(refusal_census::take_blocker(&reader, w + 8), None, "a note is used once");
+        // A command no one can name (a CP operation) is no blocker.
+        refusal_census::note_blocked_read(reader, w, At { seq: u64::MAX, ..blocker });
+        assert_eq!(refusal_census::take_blocker(&reader, w), None);
+    }
+
+    #[test]
+    fn live_chain_blocker_links_chain_through_blocked_readers_and_the_command_index_is_bounded() {
+        let rf = |queue: u32, seq: u64, name: &'static str, writer: Option<Link>| Refused { blocked_store: None, slot: 0, queue, seq, packet: seq.wrapping_add(0x100), program: 0, name,
+            detail: refusal_census::BookingDetail::default(), id: 0, addr: 0x1000, flip: 1, writer, would: None, ranges: 0, cause: None };
+        let to = |queue: u32, seq: u64| Some(Link::Blocker { queue, seq, packet: 0x100 + seq });
+        let mut ring = RefusedRing::default();
+        // C is blocked by B, B by A, A is refused for its own reason: the walk ends at A.
+        ring.book(None, rf(7, 1, "texture_dcc", None), &[]);
+        ring.book(None, rf(7, 2, refusal::UNRUN_WRITER_READ, to(7, 1)), &[]);
+        let c = rf(8, 3, refusal::UNRUN_WRITER_READ, to(7, 2));
+        let w = ring.walk(&c);
+        assert_eq!((w.end, w.steps.len()), (End::Root, 3));
+        assert_eq!(w.steps.last().map(|s| s.name), Some("texture_dcc"));
+        // The same command number on another queue is another command.
+        let d = rf(9, 4, refusal::UNRUN_WRITER_READ, to(9, 2));
+        assert_eq!(ring.walk(&d).end, End::BlockerUnbooked { queue: 9, seq: 2, packet: 0x102 });
+        // A CP operation has no command number: it is not indexed, and so cannot be named.
+        ring.book(None, rf(CP_QUEUE, u64::MAX, "cp_op", None), &[]);
+        assert!(ring.by_command.keys().all(|k| k.1 != u64::MAX));
+        // Past the cap the oldest command goes, with its order entry.
+        for k in 0..(COMMAND_INDEX_CAP as u64 + 2) {
+            ring.book(None, rf(5, 100 + k, "later", None), &[]);
+        }
+        assert_eq!((ring.by_command.len(), ring.command_order.len()), (COMMAND_INDEX_CAP, COMMAND_INDEX_CAP));
+        assert_eq!(ring.walk(&rf(8, 3, refusal::UNRUN_WRITER_READ, to(7, 2))).end, End::BlockerUnbooked { queue: 7, seq: 2, packet: 0x102 });
+    }
+
+    /// The display writer's walk that ends overwritten also names the booking its last reader selected, from the copy kept when it was
+    /// displaced. A walk that did not end overwritten adds nothing.
+    #[test]
+    fn live_present_probe_names_the_retired_booking_when_the_display_walk_ends_overwritten() {
+        let part = Span { base: BASE + 0x1000, lo: 0, hi: 0, first: 0, count: 1 };
+        let disp = Span { base: BASE + 0x8000, ..part };
+        let original = Refused { blocked_store: None, slot: 2, queue: 7, seq: 3, packet: 0x90, program: 0x1234, name: "original_refusal",
+            detail: refusal_census::BookingDetail::default(), id: 0, addr: part.base, flip: 6, writer: None, would: None, ranges: 0, cause: Some("no_fill_producer_booked") };
+        let mut ring = RefusedRing::default();
+        ring.book(None, original, &[part]);
+        let display = Refused { queue: 8, seq: 4, packet: 0x98, name: hole::READ_BEFORE_WRITE, addr: disp.base, writer: ring.image_link(part.base, Some(part)), cause: None, ..original };
+        ring.book(None, display, &[disp]);
+        // The booking the display reads is still booked: the walk reaches the root, and nothing is retired.
+        let walk = ring.display_refusal(disp.base).unwrap();
+        assert_eq!(walk.end, End::Root);
+        assert_eq!(present_probe_retired(ring.retired_walk(&walk)), "");
+        // A newer booking of the same part displaces it.
+        ring.book(None, Refused { queue: 9, packet: 0x99, name: "replacement_refusal", ..original }, &[part]);
+        let walk = ring.display_refusal(disp.base).unwrap();
+        assert_eq!(walk.end, End::Overwritten);
+        let line = present_probe_retired(ring.retired_walk(&walk));
+        assert!(line.starts_with(" retired_root=booking:1 retired_steps=0 retired_last=q7#3 retired_last_name=original_refusal "), "{line}");
+        assert!(line.contains(" retired_cause=no_fill_producer_booked retired_end=root_refusal"), "{line}");
+        assert!(!line.contains("replacement_refusal"), "{line}");
+        assert_eq!(present_probe_retired(None), "");
+    }
+
+    /// H2: a flip with map work owed applies it before the display pin; one with none touches nothing.
+    #[test]
+    fn live_flip_applies_the_owed_map_work_before_the_display_pin() {
+        let (_locked, log, r) = rec_locked_with(RecStore::default());
+        let mut rec = r.queue.rec.lock();
+        assert!(!r.queue.apply_owed_map_work(&mut *rec));
+        assert!(log.lock().is_empty(), "{:?}", log.lock());
+        r.queue.shared.pending_maps.push(vec![super::super::images::sparse::MapEvent { map_gen: 1, start: BASE, end: BASE + 0x1000 }], Vec::new());
+        assert!(r.queue.shared.maps_waiting());
+        assert!(r.queue.apply_owed_map_work(&mut *rec));
+        assert_eq!(log.lock().clone(), ["map_work"]);
     }
 
     #[test]
@@ -14606,6 +14803,9 @@ mod tests {
             if self.note_caller {
                 self.log.lock().push(format!("live_caller {slot}"));
             }
+        }
+        fn map_work(&mut self, _io: &mut Io<'_>) {
+            self.log.lock().push("map_work".to_string());
         }
         fn track_writers(&mut self) {
             self.log.lock().push("track_writers".to_string());

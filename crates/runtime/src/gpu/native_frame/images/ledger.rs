@@ -295,6 +295,7 @@ impl<D: ImageDiagnostics> Ledger<D> {
     pub(super) fn home_trace_active(&self) -> bool { self.track && trace_homes() }
 }
 
+impl<D: ImageDiagnostics> NativeImages<D> {
     /// One plain line when a buffer reader's bytes are refused as `image_guest_bytes_compressed`, naming the address, the reader and which of the
     /// two cases fired: `auxiliary_meeting` (the read covers metadata words no ordered game write supplied) or `uncovered_name` (the save holds a
     /// DCC or HTILE hole at an address no surface of the store covers). Once per case and address, 48 lines in all. No behaviour change.
@@ -312,7 +313,6 @@ impl<D: ImageDiagnostics> Ledger<D> {
         }
     }
 
-impl<D: ImageDiagnostics> NativeImages<D> {
     /// Observe the existing refusal under the image lock. No arena queries here: live reads can prune pending writes.
     #[cold]
     pub(super) fn trace_home_conflict(&self, site: &'static str, target: Option<u64>, request: (u64, u64),

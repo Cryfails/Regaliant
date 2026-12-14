@@ -1039,6 +1039,8 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     fn note_stop(&mut self, why: &'static str, at: u64) {
+        #[cfg(test)]
+        super::resource::fixtures::joined::commands::note_stop(why, at);
         if !self.stops.contains(&why) {
             self.stops.push(why);
         }
@@ -1411,14 +1413,30 @@ impl<D: ReplayDiagnostics> Reader<D> {
         let tracing = self.reader_selector(addr, sites::WALK_TRACING, tracing, u64::from(size), "record_command_trace");
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
-        let ready = !Fetched::copies(&*host, addr, size, tracing) || self.before_cpu_read(addr, 4 * size as u64);
+        #[cfg(test)]
+        let recorded = match super::resource::fixtures::joined::commands::fetch(&*host, kind == 0, addr, size) {
+            Ok(words) => words,
+            Err(why) => {
+                self.stop_range(why, addr, addr, end - addr);
+                self.depth -= 1;
+                return;
+            }
+        };
+        let copies_host = Fetched::copies(&*host, addr, size, tracing);
+        #[cfg(test)]
+        let copies_host = recorded.is_none() && copies_host;
+        let ready = !copies_host || self.before_cpu_read(addr, 4 * size as u64);
         let ready = self.sealed_guard(addr, ReaderGuard::WalkPrefetch(ready));
         if !self.reader_check(addr, sites::WALK_PREFETCH, ready, u64::from(size), "stream_prefetch_unavailable") {
             self.what_if_suffix(addr, end - addr, "stream_prefetch_unavailable");
             self.depth -= 1;
             return;
         }
-        let mut f = Fetched::new(&*host, addr, size, tracing);
+        let fetch_from_host = || Fetched::new(&*host, addr, size, tracing);
+        #[cfg(test)]
+        let mut f = recorded.map_or_else(fetch_from_host, |words| Fetched { base: addr, words });
+        #[cfg(not(test))]
+        let mut f = fetch_from_host();
         let previous_buffer = std::mem::replace(
             &mut self.command_buffer,
             GuestRange { base: addr, len: end - addr },
@@ -1617,6 +1635,10 @@ impl<D: ReplayDiagnostics> Reader<D> {
             self.reader_selector(at, sites::WALK_REWIND, rewind, u64::from(opcode), "read_after_rewind_from_host");
             if rewind {
                 // The CPU streams packets behind a REWIND: read them live.
+                #[cfg(test)]
+                if next < end && !f.words.is_empty() {
+                    super::resource::fixtures::joined::commands::note_live_tail(next, end);
+                }
                 f = Fetched::live(next);
             }
             if <D::WhatIf as WhatIfPolicy>::ENABLED {
@@ -1647,13 +1669,32 @@ impl<D: ReplayDiagnostics> Reader<D> {
                     cur = a;
                     end = a + 4 * s as u64;
                     extent = end;
-                    let ready = !Fetched::copies(&*host, a, s, tracing) || self.before_cpu_read(a, 4 * s as u64);
+                    #[cfg(test)]
+                    let recorded = match super::resource::fixtures::joined::commands::fetch(&*host, false, a, s) {
+                        Ok(words) => words,
+                        Err(why) => {
+                            self.stop_range(why, a, a, end - a);
+                            break;
+                        }
+                    };
+                    let copies_host = Fetched::copies(&*host, a, s, tracing);
+                    #[cfg(test)]
+                    let copies_host = recorded.is_none() && copies_host;
+                    let ready = !copies_host || self.before_cpu_read(a, 4 * s as u64);
                     let ready = self.sealed_guard(at, ReaderGuard::WalkChainPrefetch(ready));
                     if !self.reader_check(at, sites::WALK_CHAIN_PREFETCH, ready, a, "stream_chain_prefetch_unavailable") {
                         self.what_if_suffix(a, 4 * u64::from(s), "stream_chain_prefetch_unavailable");
                         break;
                     }
-                    f = Fetched::new(&*host, a, s, tracing);
+                    let fetch_from_host = || Fetched::new(&*host, a, s, tracing);
+                    #[cfg(test)]
+                    {
+                        f = recorded.map_or_else(fetch_from_host, |words| Fetched { base: a, words });
+                    }
+                    #[cfg(not(test))]
+                    {
+                        f = fetch_from_host();
+                    }
                     self.command_buffer = GuestRange { base: a, len: end - a };
                     let record = self.sealed_guard(at, ReaderGuard::WalkChainTraceIn(tracing));
                     rec = self.reader_selector(at, sites::WALK_CHAIN_TRACE_IN, record, a, "record_chain_trace")

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::RangeInclusive;
@@ -8,8 +9,87 @@ use crate::gpu::native_frame::{
     compute::GuestRange,
     file_host::Save,
     savefmt::fnv1a64,
-    trace::{HEADER_BYTES, KIND_SUBMISSION_START},
+    trace::{
+        HEADER_BYTES, KIND_INDIRECT_BUFFER, KIND_SUBMISSION_BUFFER, KIND_SUBMISSION_START, Record,
+    },
 };
+
+use super::commands::{Buffer, Queues, Root, Submission};
+
+/// The trace writes each root after its indirect buffers, even when records on
+/// different queues interleave. A START belongs only to the queue that wrote it.
+pub(super) fn command_occurrences(records: Vec<Record>) -> Result<Queues, String> {
+    let mut queues = Queues::new();
+    let mut open: BTreeMap<u32, (Submission, Vec<Buffer>)> = BTreeMap::new();
+    let mut starts = 0;
+    let mut close = |queue, (submission, indirect): (Submission, Vec<Buffer>)| {
+        if !indirect.is_empty() {
+            return Err(format!(
+                "queue {queue:#x} submission {} has indirect records without a root",
+                submission.occurrence
+            ));
+        }
+        // The player skips empty submissions. Their START still counts for
+        // frame-wide occurrence and for the player's CPU version schedule.
+        if !submission.roots.is_empty() {
+            queues.entry(queue).or_default().push_back(submission);
+        }
+        Ok(())
+    };
+    for (record, r) in records.into_iter().enumerate() {
+        match r.kind {
+            KIND_SUBMISSION_START => {
+                let submission = Submission {
+                    occurrence: starts,
+                    roots: Default::default(),
+                };
+                starts += 1;
+                if let Some(previous) = open.insert(r.queue, (submission, Vec::new())) {
+                    close(r.queue, previous)?;
+                }
+            }
+            KIND_SUBMISSION_BUFFER | KIND_INDIRECT_BUFFER => {
+                let (submission, indirect) = open.get_mut(&r.queue).ok_or_else(|| {
+                    format!(
+                        "queue {:#x} trace record {record} has no submission START",
+                        r.queue
+                    )
+                })?;
+                let dwords =
+                    u32::try_from(r.words.len()).map_err(|_| "command length exceeds u32")?;
+                if dwords == 0
+                    || r.base % 4 != 0
+                    || r.base.checked_add(4 * u64::from(dwords)).is_none()
+                {
+                    return Err(format!(
+                        "invalid range for trace record {record} at {:#x}",
+                        r.base
+                    ));
+                }
+                let buffer = Buffer {
+                    record,
+                    addr: r.base,
+                    dwords,
+                    words: r.words,
+                    consumed: false,
+                };
+                if r.kind == KIND_SUBMISSION_BUFFER {
+                    submission.roots.push_back(Root {
+                        direct: buffer,
+                        indirect: std::mem::take(indirect),
+                    });
+                } else {
+                    indirect.push(buffer);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (queue, submission) in open {
+        close(queue, submission)?;
+    }
+    Ok(queues)
+}
 
 pub(super) const FRAME: usize = 3;
 pub(super) const MASK: u64 = 0x10e8130000;

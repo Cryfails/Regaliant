@@ -1093,7 +1093,11 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
         };
         if batch.ctl.is_none() {
             window_step(&mut reader, true);
+            #[cfg(test)]
+            let recorded_commands = resource::fixtures::joined::commands::begin(q.id, batch.index);
             reader.run_submission(&batch.bufs);
+            #[cfg(test)]
+            drop(recorded_commands);
             if let Some(l) = reader.live.clone() {
                 l.end_submission(&mut reader.skips);
             }

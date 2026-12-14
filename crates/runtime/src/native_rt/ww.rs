@@ -61,6 +61,9 @@ pub const ZC_UNTOLD: usize = 4;
 pub const ZC_LANDED: usize = 5;
 pub const ZC_STAMP: usize = 6;
 pub const ZC_GUEST: usize = 7;
+/// A take of another caller's than alone mode's own looks (`take_end` with a foreign count): the
+/// textures' takes, whose resets come before their marks here.
+pub const ZC_FOREIGN: usize = 8;
 /// Alone mode: the pages a look took marks of (`dirty`, `take`), by the walk's flip, `EPOCHS`
 /// deep. A wait's snapshot made at an earlier flip counts them as written: the walk runs ahead
 /// of the executor, and a later command's look took marks the snapshot still needed (its pages
@@ -76,6 +79,63 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// takes under way to end.
 const LOOK_TRIES: u32 = 8;
 const QUIET_WAIT: Duration = Duration::from_millis(2);
+
+/// Races counted: looks that gave up waiting for another caller's take, zero fills checked while
+/// one was under way, and of those the pages found holding data (copied instead).
+pub static RACES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `DS_NATIVE_WW_RACE_LOG=1` (diagnosis).
+pub fn race_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WW_RACE_LOG").ok().as_deref() == Some("1"))
+}
+
+/// Whether page `p` (a page number) holds a mark here not yet taken by a look (read only).
+pub fn marked(p: u64) -> bool {
+    let Some(bits) = BITS.get() else { return false };
+    let (b, e) = (BASE.load(Ordering::Relaxed) >> 12, END.load(Ordering::Relaxed) >> 12);
+    if p < b || p >= e {
+        return false;
+    }
+    let i = (p - b) as usize;
+    bits[i / 64].load(Ordering::SeqCst) >> (i % 64) & 1 != 0
+}
+
+/// Whether a take is under way now on another thread than the caller's (the executor's thread
+/// calls this outside its own takes): the textures' takes or the look thread's, whose resets of
+/// the OS's marks come before their zero marks are cleared and their marks made here.
+pub fn take_in_flight() -> bool {
+    IN_FLIGHT.load(Ordering::SeqCst) != 0
+}
+
+/// `DS_NATIVE_WW_RACE_FIX=0` (A/B): the races with other threads' takes left as they were, a zero
+/// fill made without reading the page and a look that gave up waiting counting what it had.
+pub fn race_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WW_RACE_FIX").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_SIM_RACE_US=<n>` (test): each take of the streamed textures' chunks (`tex::pre_take`,
+/// on its own thread) spins n us between its reset of the OS's marks and its end here
+/// (`take_end`), widening the window in which the executor's takes meet it (`RACES`). (With every
+/// take of other callers' spinning, the textures' checks on the executor's way among them, a
+/// boot had not reached its level after 8 minutes.)
+pub fn sim_race_wait(counted: u64) {
+    static US: OnceLock<u64> = OnceLock::new();
+    let us = *US.get_or_init(|| std::env::var("DS_NATIVE_SIM_RACE_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if us == 0 || counted < FOREIGN || std::thread::current().name() != Some("native-pretake") {
+        return;
+    }
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_micros(us) {
+        std::hint::spin_loop();
+    }
+}
+
+/// `RACES` as they stand.
+pub fn races() -> [u64; 3] {
+    std::array::from_fn(|i| RACES[i].load(Ordering::Relaxed))
+}
 
 /// Starts the detector for guest [base, end) (the executor's span).
 pub fn enable(base: u64, end: u64) {
@@ -214,7 +274,7 @@ pub fn take_begin(who: usize) -> u64 {
 /// A take ended (`take_begin`'s count), reporting (and having reset) `pages` (page addresses).
 pub fn take_end(counted: u64, pages: &[u64]) {
     // (The OS's marks of these pages are gone now: their zero marks go with them, whoever took.)
-    zero_clear_pages(pages.iter().map(|&a| a >> 12), ZC_TAKE);
+    zero_clear_pages(pages.iter().map(|&a| a >> 12), if counted >= FOREIGN { ZC_FOREIGN } else { ZC_TAKE });
     if counted == 0 {
         return;
     }
@@ -315,6 +375,17 @@ fn take(bits: &[AtomicU64], b: u64, p0: u64, p1: u64, out: &mut Vec<u64>) -> boo
     while IN_FLIGHT.load(Ordering::SeqCst) >= FOREIGN && t0.elapsed() < QUIET_WAIT {
         std::hint::spin_loop();
     }
+    // (A look that gave up waiting for another caller's take under way, which may have reset marks
+    // of pages here it has not yet marked: it takes what it has and tells its caller it cannot tell,
+    // so the caller counts the range written. Counted; `DS_NATIVE_WW_RACE_LOG=1` logs the first
+    // 400.)
+    let gave_up = IN_FLIGHT.load(Ordering::SeqCst) >= FOREIGN;
+    if gave_up {
+        let n = RACES[0].fetch_add(1, Ordering::Relaxed);
+        if race_log() && n < 400 {
+            crate::info!("native exec: ww race: a look of {:#x}..{:#x} gave up waiting for another take under way ({} so far)", p0 << 12, p1 << 12, n + 1);
+        }
+    }
     let (w0, w1) = (((p0 - b) / 64) as usize, ((p1 - 1 - b) / 64) as usize);
     let mut v: Vec<u64> = os.iter().map(|a| a >> 12).filter(|&p| p >= p0 && p < p1).collect();
     for (w, word) in bits.iter().enumerate().take(w1 + 1).skip(w0) {
@@ -340,7 +411,7 @@ fn take(bits: &[AtomicU64], b: u64, p0: u64, p1: u64, out: &mut Vec<u64>) -> boo
     // 1.6 M pages copied from here as zeros by faults in a walk, run -070159.)
     note_taken(&v);
     out.extend(v);
-    true
+    !(gave_up && race_fix())
 }
 
 fn mark(pages: impl Iterator<Item = u64>) {

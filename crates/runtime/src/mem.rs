@@ -2128,6 +2128,7 @@ pub fn take_written(base: u64, size: u64, out: &mut Vec<u64>, who: usize) -> Opt
     // resets is marked for it, `native_rt::ww`; off unless its every-frame executor runs.)
     let ww = crate::native_rt::ww::take_begin(who);
     let r = take_written_census(base, size, out, who);
+    crate::native_rt::ww::sim_race_wait(ww);
     crate::native_rt::ww::take_end(ww, &out[first..]);
     if ww_census_on() && out.len() > first {
         ww_census(&out[first..]);

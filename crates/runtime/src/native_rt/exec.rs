@@ -4184,6 +4184,10 @@ fn look_run_ahead(l: &Looks, run: &[(u64, u64)], found: &mut Vec<u64>) {
             }
         }
     } else {
+        // (Its pages counted written: their zero marks go, as the executor's looks do.)
+        if super::ww::race_fix() {
+            super::ww::zero_clear(w0 << 12, (w1 - w0) << 12, super::ww::ZC_UNTOLD);
+        }
         wdirty_all(l, w0, w1);
         LOOK_STATS[5].fetch_add(1, Ordering::Relaxed);
     }
@@ -15003,8 +15007,9 @@ impl Run {
     /// `DS_NATIVE_TURN_STATE`'s words for guest [a, a + n): per 64 KiB block, its pages there with
     /// GPU results not yet landed (g: in `gpu_dirty`, p: in a gather pending or not yet made), DMA
     /// results (d), held (h), not copied into the mirror since its last give-back or ever (u),
-    /// marked written by the look thread (w) and by the OS now (o), still marked zero (z), as
-    /// counts after the letter; then what last changed their zero marks (Z, `ww::zero_why`), the
+    /// marked written by the look thread (w) and by the OS now (o), still marked zero (z), marked by
+    /// a take for the looks not yet taken (b), as counts after the letter; then what last changed
+    /// their zero marks (Z, `ww::zero_why`: 2 + its `ZC_*`, 1 a commit, 20 a zero fill), the
     /// newest copy's look clock, the clock now and the window's last look (c), the executor's flip
     /// of the GPU's last landing (L), the walk's flip of its last write of the executor's work (X),
     /// and I where an import covers the block.
@@ -15036,6 +15041,10 @@ impl Run {
             let z = (q0..q1).filter(|&p| super::ww::zero_any(p, p + 1)).count();
             if z > 0 {
                 t.push_str(&format!("z{z}"));
+            }
+            let bm = (q0..q1).filter(|&p| super::ww::marked(p)).count();
+            if bm > 0 {
+                t.push_str(&format!("b{bm}"));
             }
             let mut why: Vec<u8> = (q0..q1).filter_map(super::ww::zero_why).collect();
             why.sort_unstable();
@@ -16816,7 +16825,7 @@ impl Run {
                 crate::info!("native exec: alone mode: exact write-backs so far: {} gathers, {} pages ({} dwords) written to guest memory, {} pages dropped (the ring full; its peak {} of {} records), {} skipped (not wanted); {} effects held to a gather point, {} points forced by a blocked executor; the title's reads of GPU results that waited {} ({} ms, {} at the limit)", self.k.sync().ex.stats.wb_gathers, WB_APPLIED[0].load(Ordering::Relaxed), WB_APPLIED[1].load(Ordering::Relaxed), WB_APPLIED[2].load(Ordering::Relaxed), WB_PEAK.load(Ordering::Relaxed), ::native::exec::WB_RING_N.load(Ordering::Relaxed), WB_APPLIED[3].load(Ordering::Relaxed), HELD_ACTS.load(Ordering::Relaxed), self.stats.forced_points, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed) / 1000, ALONE_READ_WAITS[2].load(Ordering::Relaxed));
                 if let Some(im) = self.imports.as_ref() {
                     let direct = self.k.sync().ex.wbg.as_ref().map_or(0, |g| unsafe { std::ptr::read_volatile((g.ring.ptr as *const u32).add(5)) });
-                    { let lx = self.k.sync(); crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, {} met by copies recorded after they were given back or dropped ({} held for them), at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits ({} labels written over the fills that the guest thread passed after the take's look; left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes; without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.late, im.late_held, im.round_max(), im.entries_late, direct, lx.ex.stats.import_copies, lx.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], FILL_LABELS_LANDED.load(Ordering::Relaxed), self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..8], &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked); }
+                    { let lx = self.k.sync(); crate::info!("native exec: alone mode: imports: {} live ({} MiB), {} made ({} MiB), {} dropped, {} given back unused ({} MiB), {} failed, {} put off beside fresh unmaps, {} made over a mapping change before their install and freed unused, {} met by copies recorded after they were given back or dropped ({} held for them), at most {} asks in a round of the import worker, {} with their table entries written once the work before them was done; {} pages stored straight into guest memory by the gather; {} copies from them into the mirror ({} MiB; {} of them a snapshot's pages), {} gathers before such a copy; takes at execution {} ({} looks of the write watch, {} pages copied by the GPU, {} from here, {} filled with zeros of {} marked zero at commits ({} labels written over the fills that the guest thread passed after the take's look; left out: {:?} by not told, marked written, GPU results pending, no mark, and {} in runs with no mark, the OS not asked; marks cleared {:?} by OS takes, looks, host writes, mapping changes, untold looks, landed ranges, landed stamps, guest writes, the textures' takes; races with other threads' takes {:?} (looks that gave up waiting, zero fills checked, those holding data); without a mark by what last changed it {:?}; audited {:?}: read, holding data written since the look, holding data the marks missed), {} windows the write watch could not tell), {} records' load words read from guest memory, {} copied from the mirror; take checks {} ({} pages compared, {} differed: {} marked at the take, {} marked after it, {} marked by neither)", im.live(), super::imports::LIVE_BYTES.load(Ordering::Relaxed) >> 20, im.made(), im.made_bytes() >> 20, im.dropped, im.idle_released, im.idle_bytes >> 20, im.fails(), im.settles(), im.early, im.late, im.late_held, im.round_max(), im.entries_late, direct, lx.ex.stats.import_copies, lx.ex.stats.import_bytes >> 20, self.stats.snap_import_pages, self.stats.import_gathers, self.stats.takes, self.stats.take_looks, self.stats.take_gpu_pages, self.stats.take_cpu_pages, self.stats.take_zero_pages, super::ww::zero_stats()[0], FILL_LABELS_LANDED.load(Ordering::Relaxed), self.stats.zero_rej, self.stats.zero_unasked, &super::ww::zero_clears()[..9], super::ww::races(), &self.stats.zero_nomark[..10], self.stats.zero_audit, self.stats.take_untold, self.stats.guest_words, self.stats.mirror_words, self.stats.take_checks, self.stats.check_pages, self.stats.check_differ, self.stats.check_at_take, self.stats.check_after, self.stats.check_unmarked); }
                     {
                         let ld = |a: &[std::sync::atomic::AtomicU64; 3]| a.each_ref().map(|x| x.load(Ordering::Relaxed));
                         let (fa, fh, sv) = (ld(&super::imports::FREED_AHEAD), ld(&super::imports::FREED_HERE), ld(&super::imports::SERVICE));
@@ -17358,6 +17367,10 @@ impl Run {
                     let gpu = self.gpu_dirty.overlaps(p, p + 1) || self.dirty_gather.overlaps(p, p + 1) || self.dma_dirty.overlaps(p, p + 1) || self.pending_union.overlaps(p, p + 1);
                     let why = if !told { 0 } else if written { 1 } else if gpu { 2 } else { 3 };
                     let pre = if zero_audit() { super::ww::zero_why(p) } else { None };
+                    // (Read before the zero mark is taken: a take on another thread whose reset of
+                    // the page's OS mark the query above missed clears the zero mark only at its
+                    // end, and is under way until then, `ww::take_end`.)
+                    let busy = told && !written && !gpu && super::ww::take_in_flight();
                     if told && !written && !gpu && super::ww::zero_take(p) {
                         // (DS_NATIVE_ZERO_AUDIT=1: each such page read here, at the decision. One
                         // holding data is copied instead, and the OS asked again: marked written
@@ -17377,6 +17390,27 @@ impl Run {
                                     let nz = w.iter().filter(|&&x| x != 0).count();
                                     let pa = p << 12;
                                     crate::warn!("native exec: zero audit at flip {}: page {pa:#x} marked zero holds {nz} non-zero dwords at the decision (the first {:#x} at +{:#x}), copied instead; the OS marks it written now {:?} ({}); its allocator {}, its mark before the take {:?} (1 set at a commit), a view window {}; {}", self.flips, w[i], i * 4, now, if missed { "a write the marks missed" } else { "written since the look" }, crate::engine::owner(pa), pre, crate::mem::view_window(pa), crate::mem::describe_host(pa, PAGE));
+                                }
+                                rest.push(p);
+                                continue;
+                            }
+                        }
+                        // (A take under way on another thread (the textures' takes or the look
+                        // thread's, `ww::take_in_flight`) may have reset the page's OS mark after a
+                        // write of the title's and not yet cleared its zero mark: the page is read
+                        // here, and one holding data copied.
+                        // Filled with zeros, the probes' weights the title had just set read as zeros
+                        // at the GI's first set-data pass, which then never lists those probes: the
+                        // fog lit by an old texture's bytes for the whole session, NATIVE-FINDINGS.md
+                        // 2026-12-14. A take is under way at ~1,700 fills a level load, run -060446.)
+                        if busy && super::ww::race_fix() {
+                            let n = super::ww::RACES[1].fetch_add(1, Ordering::Relaxed);
+                            // SAFETY: a readable page of guest memory.
+                            let data = readable(p << 12, PAGE) && unsafe { std::slice::from_raw_parts((p << 12) as *const u64, (PAGE / 8) as usize) }.iter().any(|&x| x != 0);
+                            if data {
+                                let k = super::ww::RACES[2].fetch_add(1, Ordering::Relaxed);
+                                if super::ww::race_log() && k < 2000 {
+                                    crate::info!("native exec: ww race: page {:#x} holds data at its zero fill at flip {} while another take was under way, copied instead ({} so far, of {n} checked; owner {})", p << 12, self.flips, k + 1, crate::engine::owner(p << 12));
                                 }
                                 rest.push(p);
                                 continue;

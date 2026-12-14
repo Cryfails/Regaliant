@@ -1,13 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
+- The 60 FPS limit holds on fast fixed-refresh screens such as 320 Hz (issue #60).
+- The game no longer ends at its start when the graphics card refuses DLSS Frame Generation's
+  setup. It plays on without frame generation instead (issue #63).
 - Frame generation works again when the game starts with it on. Before, it showed no generated
   frames until it was turned off and on.
 - On AMD RX 6000 cards the game no longer closes in the first minute. AMD's driver fails on a
   few shaders there, and the game now plays on without them (issue #53).
 - DLSS Model in Graphics & Display picks NVIDIA's model letter for DLSS. Default keeps NVIDIA's
   choice for each mode.
+- On 8 GB cards and on PCs short of memory the game swaps textures in and out less, so long
+  sessions stay smoother.
+- DLSS gets cleaner motion data. This may help the white character some saw in character
+  creation (issue #61).
+- A possible cause of the distance turning black or white (the fog fault) is fixed. If it still
+  happens, please report it with your log.
 
 ## 0.2.0
 

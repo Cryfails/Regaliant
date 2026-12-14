@@ -5595,31 +5595,89 @@ fn guarded_draw_args(
     }
 }
 
-/// Project only the current versioned keys for views and samplers already
-/// bound by this draw group. The resolver compares the complete device key
-/// against this immutable projection. An unrepresented key must miss.
+/// The image-history pin of one published view for a guarded draw (the pin is the same whether the draw's own descriptors bind the view or
+/// only the table publishes it): the view's image at the version the table entry was published against. Under carry (G487) a region whose
+/// history answers with a proof name is a reason the draw is tainted (with its roots) and the draw goes on; the table's own version check is
+/// asked only when every region pinned. Returns whether a region came back carried.
+fn pin_guard_view(
+    cx: &mut Ctx<'_>, consumer: super::resource::Operation, surface: Surface, span: super::issue::seam::Span,
+    source: super::resource::VersionId,
+) -> Result<bool, &'static str> {
+    if cx.unrun.carry() {
+        let mut carried: Vec<(GuestRange, &'static str)> = Vec::new();
+        let pinned = resolve::pin_selected_images_carrying(cx.io.arena, cx.images, consumer,
+            std::iter::once(resolve::ImageInput { surface, span, depth_compare: false, expected: None }),
+            Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io)),
+            &mut |region: super::resource::Region, why: &'static str| carried.push((region.bytes, why)))?;
+        if carried.is_empty() {
+            if !pinned.versions.contains(&source) { return Err("lookup_table_image_version_changed"); }
+            return Ok(false);
+        }
+        for (bytes, why) in carried {
+            let roots = cx.unrun.roots_or_unknown(bytes);
+            cx.unrun.taint_note(why, bytes.base, &roots);
+        }
+        return Ok(true);
+    }
+    let pinned = resolve::pin_selected_images_applying(cx.io.arena, cx.images, consumer,
+        std::iter::once(resolve::ImageInput { surface, span, depth_compare: false, expected: None }),
+        Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io)))?;
+    if !pinned.versions.contains(&source) { return Err("lookup_table_image_version_changed"); }
+    Ok(false)
+}
+
+/// The table choices of a guarded draw (R26, G487): a descriptor the GPU wrote can name any view or sampler the bindless table has published,
+/// so the choices of each image or sampler job are every published key it can read (`Table::published_keys` and
+/// `resolve::validation::plan_published_tables`), not only the views the draw's own CPU-decoded descriptors bound (those lead and are
+/// never left out).
+///
+/// Native form: the table's key buffer is resident on the device and updated incrementally as keys publish and retire
+/// (`Table::flush_keys`); a draw that can pin every key the device could select has the resolver read that buffer in place
+/// (`DrawLookupTables::resident`), so nothing is built or uploaded per draw. The engine cannot learn before the draw runs which view the
+/// GPU lookup selects, so every chosen view's image is pinned at the version its entry was published against (`pin_guard_view`): pin by
+/// version, with the counts in `bindless::GUARD_*`.
+///
+/// A published key the device could select but this draw cannot take is left out of the choices and so cannot stay hidden in a resident
+/// buffer: a version not yet ordered before the draw (`ready`), a view whose image cannot be pinned (no held surface at its base, another
+/// image there now, or the pin refuses), and a view of one of the draw's own colour targets (the draw never samples what it draws to). For
+/// such a draw the keys are projected into the resolver's job area for the draw as before (`resident` false), now over every choice
+/// instead of a capped few, so the device misses them exactly as it did. Only a draw's own bound key that cannot be pinned fails the draw.
+///
+/// Cost, per guarded draw (a draw with an image or sampler job whose descriptor the GPU wrote): K = published keys of the asked purposes
+/// (`IMAGE_PURPOSES`, `Sampler`): one pass over the registry and the view map, one probe of the CPU key table for each, a `ready` check for each,
+/// a pass over K for each image or sampler job (`plan_published_tables`), one map of the job's choices (`selection_copies_with`), one
+/// pin of the key table entries of each choice for the resolver and for the consumer (`prepare_resident_lookup`, `guard_bindings`), and one
+/// image-history pin for each distinct (view, source version) among the choices. No Vulkan call, no upload and no CPU read of GPU memory
+/// for a resident draw; a projected draw adds the projection (64 bytes for each of up to twice K entries) written into the job area.
 fn guarded_draw_tables(
     cx: &mut Ctx<'_>, group: &Group, consumer: super::resource::Operation, jobs: &[Job],
 ) -> Result<resolve::validation::DrawLookupTables, &'static str> {
-    use super::bindless::{Key, Purpose};
+    use super::bindless::{self, Key, Purpose};
     use super::issue::seam::Span;
-    use resolve::validation::{DrawLookupTables, TableSelection, binding_word, matches_table_job};
+    use super::resource::{Access, Dependency, VersionId};
+    use resolve::validation::plan_published_tables;
+    use std::sync::atomic::Ordering::Relaxed;
 
-    if !jobs.iter().any(|job| matches!(job.kind, resolve::Kind::Image | resolve::Kind::Sampler)) {
-        return Ok(DrawLookupTables::default());
+    let has_image_job = jobs.iter().any(|job| job.kind == resolve::Kind::Image);
+    let has_sampler_job = jobs.iter().any(|job| job.kind == resolve::Kind::Sampler);
+    if !has_image_job && !has_sampler_job {
+        return Ok(resolve::validation::DrawLookupTables::default());
     }
-    let mut planned = DrawLookupTables { entries: Vec::new(), jobs: Vec::with_capacity(jobs.len()) };
-    let mut pins = Vec::new();
-    {
-        let mut table = super::bindless::table().map_err(|_| "lookup_table_unavailable")?;
-        let mut candidates = Vec::new();
-        if jobs.iter().any(|job| job.kind == resolve::Kind::Image) {
+    let arena = cx.io.arena;
+    let order = arena.queue_order()?;
+
+    // The keys the draw's own descriptors bind, with the surface, span and history source each is pinned by.
+    let mut bound: Vec<Key> = Vec::new();
+    let mut bound_pins: Vec<(Key, Surface, Span, VersionId)> = Vec::new();
+    let mut published = {
+        let mut table = bindless::table().map_err(|_| "lookup_table_unavailable")?;
+        if has_image_job {
             let views = table.published_views();
             for &((words, _), surface) in &group.textures {
                 if surface.is_null() || group.colors.iter().flatten().any(|color| color.image == surface.image) {
                     continue;
                 }
-                let Some(view) = super::bindless::view_info(surface.view) else { continue };
+                let Some(view) = bindless::view_info(surface.view) else { continue };
                 let (lo, hi) = view.levels;
                 let (first, count) = if view.volume { (0, 1) } else { view.layers };
                 let span = Span { base: surface.base, lo, hi, first, count };
@@ -5633,11 +5691,12 @@ fn guarded_draw_tables(
                     }) {
                         continue;
                     }
-                    candidates.push((TableSelection { key, version, value }, Some((surface, span, source))));
+                    bound.push(key);
+                    bound_pins.push((key, surface, span, source));
                 }
             }
         }
-        if jobs.iter().any(|job| job.kind == resolve::Kind::Sampler) {
+        if has_sampler_job {
             for &(((words, uses), compare), sampler) in &group.samplers {
                 if compare { continue; }
                 let key = Key::ssharp_full(&words, false, uses.border_dst_sel, uses.perf_mod, uses.border_table, uses.lod_floor);
@@ -5648,61 +5707,76 @@ fn guarded_draw_tables(
                 {
                     continue;
                 }
-                candidates.push((TableSelection { key, version, value }, None));
+                bound.push(key);
             }
         }
-        let mut entries = std::collections::HashSet::new();
-        for job in jobs {
-            let mut choices = Vec::new();
-            for &(entry, pin) in &candidates {
-                if !matches_table_job(job, entry.key) || binding_word(job, entry.value).is_none() || choices.contains(&entry) {
-                    continue;
-                }
-                if job.kind == resolve::Kind::Image && [Purpose::SampledReadOnly, Purpose::Sampled, Purpose::DepthRead]
-                    .into_iter().filter(|purpose| job.purposes.contains(&(*purpose as u8)))
-                    .take_while(|&purpose| purpose != entry.key.purpose)
-                    .any(|purpose| table.key_value(&Key { purpose, ..entry.key }).is_some_and(|value| value.layout_ok != 0))
-                {
-                    // The unprojected resolver would try the earlier layout
-                    // first, even when that earlier entry fails its type check.
-                    continue;
-                }
-                choices.push(entry);
-                if entries.insert(entry.key) {
-                    planned.entries.push((entry.key, entry.version));
-                    if let Some(pin) = pin { pins.push(pin); }
-                }
+        table.published_keys(has_image_job, has_sampler_job, &bound, bindless::GUARD_KEY_UNCAPPED)
+    };
+
+    // Keys the device could select (they hold a layout the image is in) that this draw cannot take as a choice: a view of the colour image
+    // it draws to, and a version it is not ordered after.
+    let targets: Vec<vk::Image> = group.colors.iter().flatten().map(|color| color.image).collect();
+    let access = Access::Gpu { op: consumer, usage: Use::Read };
+    let mut hidden = bindless::retain_choosable(&mut published, &targets,
+        &mut |version| matches!(version.dependency(access, order), Ok(Dependency::Ready)));
+
+    // The choices from every key left; then the views they name are pinned, and a key that cannot be pinned is removed and the choices
+    // are made again (a bound key's failure stays the draw's own error).
+    let mut pinned: std::collections::HashMap<(vk::ImageView, VersionId), bool> = std::collections::HashMap::new();
+    let mut planned = loop {
+        let planned = {
+            let mut table = bindless::table().map_err(|_| "lookup_table_unavailable")?;
+            plan_published_tables(jobs, &published, &mut |_| true, &mut |key: &Key| table.key_value(key))?
+        };
+        let chosen: std::collections::HashSet<Key> = planned.entries.iter().map(|&(key, _)| key).collect();
+        let mut removed: Vec<Key> = Vec::new();
+        for entry in published.keys.iter().filter(|entry| chosen.contains(&entry.key)) {
+            let (Some((view, info)), Some(source)) = (entry.view, entry.source) else { continue };
+            if pinned.get(&(view, source)) == Some(&true) {
+                continue;
             }
-            if matches!(job.kind, resolve::Kind::Image | resolve::Kind::Sampler) && choices.is_empty() {
-                return Err("lookup_table_selection_unproven");
-            }
-            planned.jobs.push(choices);
-        }
-    }
-    let carry = cx.unrun.carry();
-    for (surface, span, table_source) in pins {
-        if carry {
-            // G487 carry: a region whose history pin answers with a proof name is a reason the draw is tainted (with its roots), and the
-            // draw goes on; the table's own version check is asked only of a region that pinned.
-            let mut carried: Vec<(GuestRange, &'static str)> = Vec::new();
-            let pinned = resolve::pin_selected_images_carrying(cx.io.arena, cx.images, consumer,
-                std::iter::once(resolve::ImageInput { surface, span, depth_compare: false, expected: None }),
-                Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io)),
-                &mut |region: super::resource::Region, why: &'static str| carried.push((region.bytes, why)))?;
-            if carried.is_empty() {
-                if !pinned.versions.contains(&table_source) { return Err("lookup_table_image_version_changed"); }
+            let attempt = if entry.bound {
+                match bound_pins.iter().find(|(key, ..)| *key == entry.key) {
+                    Some(&(_, surface, span, source)) => pin_guard_view(cx, consumer, surface, span, source),
+                    None => Err("lookup_table_selection_unproven"),
+                }
             } else {
-                for (bytes, why) in carried {
-                    let roots = cx.unrun.roots_or_unknown(bytes);
-                    cx.unrun.taint_note(why, bytes.base, &roots);
+                match (cx.images.held(info.base), entry.span()) {
+                    (Some(mut surface), Some(span)) if surface.image == info.image && !surface.is_null() => {
+                        surface.view = view;
+                        pin_guard_view(cx, consumer, surface, span, source)
+                    }
+                    _ => Err("lookup_table_image_version_changed"),
+                }
+            };
+            match attempt {
+                Ok(carried) => {
+                    bindless::GUARD_VIEW_PINS.fetch_add(1, Relaxed);
+                    if carried { bindless::GUARD_VIEW_CARRIED.fetch_add(1, Relaxed); }
+                    pinned.insert((view, source), true);
+                }
+                Err(why) if entry.bound => return Err(why),
+                Err(_) => {
+                    removed.push(entry.key);
+                    pinned.insert((view, source), false);
                 }
             }
-            continue;
         }
-        let pinned = resolve::pin_selected_images_applying(cx.io.arena, cx.images, consumer,
-            std::iter::once(resolve::ImageInput { surface, span, depth_compare: false, expected: None }),
-            Some(&mut |images: &mut dyn super::issue::seam::ImageStore| images.map_work(&mut cx.io)))?;
-        if !pinned.versions.contains(&table_source) { return Err("lookup_table_image_version_changed"); }
+        if removed.is_empty() {
+            break planned;
+        }
+        hidden += removed.len();
+        published.keys.retain(|entry| !removed.contains(&entry.key));
+    };
+
+    let resident = hidden == 0 && bindless::table().map_err(|_| "lookup_table_unavailable")?.resident_key_table().is_some();
+    planned.resident = resident;
+    bindless::GUARD_CHOSEN_KEYS.fetch_add(planned.entries.len() as u64, Relaxed);
+    bindless::GUARD_HIDDEN_KEYS.fetch_add(hidden as u64, Relaxed);
+    if resident {
+        bindless::GUARD_RESIDENT_DRAWS.fetch_add(1, Relaxed);
+    } else {
+        bindless::GUARD_PROJECTED_DRAWS.fetch_add(1, Relaxed);
     }
     Ok(planned)
 }

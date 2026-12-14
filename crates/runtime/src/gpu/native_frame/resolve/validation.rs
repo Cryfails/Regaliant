@@ -82,6 +82,10 @@ pub(in crate::gpu::native_frame) fn matches_table_job(job: &Job, key: Key) -> bo
 pub(in crate::gpu::native_frame) struct DrawLookupTables {
     pub entries: Vec<(Key, TableVersion)>,
     pub jobs: Vec<Vec<TableSelection>>,
+    /// The resolver reads the bindless table's resident key buffer in place (no projection is built or uploaded for the draw). Set by
+    /// the caller only when every key of that buffer the device could select for these jobs is among `entries` (so each is pinned), and
+    /// the buffer has a device address (`guarded_draw_tables`). False: `entries` are projected into the resolver's job area for the draw.
+    pub resident: bool,
 }
 
 /// Whether the resolver, asked for a view of the T# words of `key`, would take the same words under an earlier purpose of the job
@@ -109,7 +113,6 @@ fn earlier_layout_taken(job: &Job, key: Key, key_value: &mut dyn FnMut(&Key) -> 
 ///
 /// The caller pins each chosen view's image (`PublishedKey::span`, its `source` version) before it calls this, and removes from
 /// `published.keys` any key it could not pin, so no chosen key can later fail the lookup as a whole.
-#[cfg_attr(not(test), allow(dead_code))] // called by the draw unit (`guarded_draw_tables`) when it merges
 pub(in crate::gpu::native_frame) fn plan_published_tables(
     jobs: &[Job], published: &PublishedKeys,
     ready: &mut dyn FnMut(TableVersion) -> bool, key_value: &mut dyn FnMut(&Key) -> Option<Value>,
@@ -133,7 +136,7 @@ pub(in crate::gpu::native_frame) fn plan_published_tables(
         }
         per_job.push(choices);
     }
-    let mut planned = DrawLookupTables { entries: Vec::new(), jobs: Vec::with_capacity(jobs.len()) };
+    let mut planned = DrawLookupTables { entries: Vec::new(), jobs: Vec::with_capacity(jobs.len()), resident: false };
     let mut seen = HashSet::new();
     for (job, mut choices) in jobs.iter().zip(per_job) {
         choices.retain(|choice| !excluded.contains(&choice.key));
@@ -156,38 +159,57 @@ struct SelectionCopy {
     choices: HashMap<u32, TableSelection>,
 }
 
+/// `selection_copies_with` over a projection of the keys (`words`, a key table block as `LookupTable::words_for` returns it): each choice
+/// must be in it with the value the plan saw, and no readable key of the draw may be outside the job's choices.
 fn selection_copies(
     jobs: &[Job], choices: &DrawLookupTables, words: &mut [u32], source_buffer: vk::Buffer,
 ) -> Result<Vec<Option<SelectionCopy>>, &'static str> {
-    if jobs.len() != choices.jobs.len() { return Err("lookup_job_set_unproven"); }
     let table = KeyIndex { mem: words };
+    selection_copies_with(jobs, choices, Some(&mut |key: &Key| table.get(key)), source_buffer)
+}
+
+/// The per-job selection maps of a guarded draw: for each image or sampler job, the binding word each of its choices names, so the word the
+/// device selected (copied back after the draw's batch) is found again with the version the draw pinned.
+/// * `value_of` Some: the keys the device sees are a projection (`LookupTable::words_for`) and `value_of` reads it. Each choice must hold
+///   the value the plan saw, and every key of the draw's own set that the job could read must be one of the job's choices (else the
+///   device could select a key the map cannot name: `lookup_table_selection_changed`).
+/// * `value_of` None (a resident lookup): the device reads the table's own key buffer. Both checks are the plan's own construction there
+///   (`plan_published_tables` chooses by the same tests for every key it holds and leaves a shadowed key out of every job), and a value the
+///   table changed after the plan is caught when the result is read back (`LookupBuffer::collect`: a selected word the map does not hold).
+///   Skipping them is what keeps the cost one pass over the choices per job.
+/// * Two choices of one job with the same binding word are one descriptor slot (several T# word sets can name one view, and a binding
+///   word is the slot's array and index, which fixes its dimension, class and layout flag: `publish_changes` accepts a view only when
+///   its binding is the array of its kind, dimension and class). The first stands for both: the device's pick of that word is one slot,
+///   and every choice behind it is among the draw's pinned entries, so the result check holds whichever key matched. There is no
+///   ambiguity to refuse: two values behind one word cannot be published.
+fn selection_copies_with(
+    jobs: &[Job], choices: &DrawLookupTables, mut value_of: Option<&mut dyn FnMut(&Key) -> Option<Value>>, source_buffer: vk::Buffer,
+) -> Result<Vec<Option<SelectionCopy>>, &'static str> {
+    if jobs.len() != choices.jobs.len() { return Err("lookup_job_set_unproven"); }
     jobs.iter().zip(&choices.jobs).map(|(job, allowed)| {
         if !matches!(job.kind, Kind::Image | Kind::Sampler) {
             return if allowed.is_empty() { Ok(None) } else { Err("lookup_table_selection_changed") };
         }
         if allowed.is_empty() { return Err("lookup_table_selection_unproven"); }
         let mut values = HashMap::with_capacity(allowed.len());
-        let mut exact = HashMap::with_capacity(allowed.len());
+        let mut exact = HashMap::with_capacity(if value_of.is_some() { allowed.len() } else { 0 });
         for entry in allowed {
-            if table.get(&entry.key) != Some(entry.value) || !matches_table_job(job, entry.key) {
-                return Err("lookup_table_selection_changed");
+            if let Some(value_of) = value_of.as_deref_mut() {
+                if value_of(&entry.key) != Some(entry.value) || !matches_table_job(job, entry.key) {
+                    return Err("lookup_table_selection_changed");
+                }
+                exact.insert(entry.key, entry.version);
             }
-            exact.insert(entry.key, entry.version);
             let word = binding_word(job, entry.value).ok_or("lookup_table_selection_changed")?;
-            // Several T# word sets can name one view (the table keeps a key for each), so two choices may have one binding word.
-            // The same word is the same descriptor slot: when both entries hold the same value the first stands for both (the
-            // result check asks only that the selected version is one of the ticket's). Two values behind one word stay ambiguous.
-            match values.entry(word) {
-                std::collections::hash_map::Entry::Occupied(seen) if seen.get().value == entry.value => {}
-                std::collections::hash_map::Entry::Occupied(_) => return Err("lookup_table_selection_ambiguous"),
-                std::collections::hash_map::Entry::Vacant(vacant) => { vacant.insert(*entry); }
-            }
+            values.entry(word).or_insert(*entry);
         }
-        for &(key, version) in &choices.entries {
-            if matches_table_job(job, key) && table.get(&key).and_then(|value| binding_word(job, value)).is_some()
-                && exact.get(&key) != Some(&version)
-            {
-                return Err("lookup_table_selection_changed");
+        if let Some(value_of) = value_of.as_deref_mut() {
+            for &(key, version) in &choices.entries {
+                if matches_table_job(job, key) && value_of(&key).and_then(|value| binding_word(job, value)).is_some()
+                    && exact.get(&key) != Some(&version)
+                {
+                    return Err("lookup_table_selection_changed");
+                }
             }
         }
         let (source, offset) = job.block;
@@ -407,6 +429,9 @@ impl GuardWrites {
             None if ticket.tables.is_empty() && jobs.iter().all(|job| !matches!(job.kind, Kind::Image | Kind::Sampler)) => &[],
             None => return Err("lookup_table_selection_changed"),
         };
+        // A resident lookup has no words: the kernel reads the table's own key buffer at its device address, as the ordinary resolver does
+        // (the stream flushed the queued entry writes before this call, `Table::flush_for_resolver`).
+        let resident = table.and_then(LookupTable::resident);
         let c = ctx();
         let groups = required.div_ceil(kernels::RESOLVE_LOCAL_SIZE);
         if groups > self.max_dispatch[0] {
@@ -445,12 +470,16 @@ impl GuardWrites {
         let (pipe, layout) = resolver_pipeline()?;
         let (buffer, base, mapped) = resolver.job_area()?;
         let runs_addr = resolver.upload_runs(cb, runs)?;
-        let keys = if table_words.is_empty() { 0 } else { base + table_offset };
+        let (keys, key_count) = match resident {
+            Some((address, count)) => (address, count),
+            None if table_words.is_empty() => (0, 0),
+            None => (base + table_offset, (table_words.len() / KEY_ENTRY_DWORDS) as u32),
+        };
         let header_addr = base + header;
         let push = [
             header_addr as u32, (header_addr >> 32) as u32, 0, ring as u32, (ring >> 32) as u32,
             0, 0, runs_addr as u32, (runs_addr >> 32) as u32, resolver.runs_len,
-            keys as u32, (keys >> 32) as u32, (table_words.len() / KEY_ENTRY_DWORDS) as u32, 0,
+            keys as u32, (keys >> 32) as u32, key_count, 0,
         ];
         let before = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -480,6 +509,8 @@ pub(crate) struct GuardedIndirect {
     offset: u64,
     kind: IndirectKind,
     selection: Vec<Option<SelectionCopy>>,
+    /// The lookup read the table's resident key buffer (`DrawLookupTables::resident`).
+    resident: bool,
 }
 
 pub(crate) type SharedLookup = std::sync::Arc<parking_lot::Mutex<LookupBuffer>>;
@@ -576,7 +607,7 @@ impl GuardedIndirect {
                 }
             }
         }
-        storage.recorded.insert(self.ticket.generation, RecordedLookup { kind: self.kind, selection: self.selection });
+        storage.recorded.insert(self.ticket.generation, RecordedLookup { kind: self.kind, selection: self.selection, resident: self.resident });
         Ok(())
     }
 }
@@ -584,6 +615,7 @@ impl GuardedIndirect {
 struct RecordedLookup {
     kind: IndirectKind,
     selection: Vec<Option<SelectionCopy>>,
+    resident: bool,
 }
 
 /// One bounded coherent buffer for a recording queue. B drains the exact
@@ -685,7 +717,9 @@ impl LookupBuffer {
                     let Some(copy) = copy else { continue };
                     let selected = unsafe { self.mapped.add(start + index).read() };
                     let entry = copy.choices.get(&selected).ok_or("lookup_table_selection_changed")?;
-                    if !ticket.tables.contains(&entry.version) { return Err("lookup_table_selection_changed"); }
+                    // A resident lookup's choices are built from the ticket's own entries, so the version is among them by construction;
+                    // the scan over every pinned version is spent only on a projection.
+                    if !recorded.resident && !ticket.tables.contains(&entry.version) { return Err("lookup_table_selection_changed"); }
                 }
             }
         }
@@ -774,6 +808,7 @@ pub(crate) struct ResolverValidation<'a, F> {
     indirect: Option<GuardedIndirect>,
     failed_recording: Option<LookupTicket>,
     selection: Vec<Option<SelectionCopy>>,
+    resident: bool,
 }
 
 impl<'a, F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> ResolverValidation<'a, F> {
@@ -793,6 +828,7 @@ impl<'a, F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> ResolverValida
             indirect: None,
             failed_recording: None,
             selection: Vec::new(),
+            resident: false,
         }
     }
 
@@ -835,8 +871,14 @@ pub(crate) unsafe fn record_guarded_bindings(
     if draw_tables.is_some() && jobs.iter().any(|job| matches!(job.kind, Kind::Image | Kind::Sampler)) && bindings.is_empty() {
         return Err(("lookup_table_selection_unproven", None));
     }
+    // R26 (G487): a draw whose keys are all pinned reads the table's resident key buffer in place; the entry writes queued since the last
+    // flush are recorded now, in this stream, before the resolver dispatch that reads them. Otherwise the keys are projected for the draw.
+    let resident = draw_tables.is_some_and(|(choices, _)| choices.resident);
     let table = if bindings.is_empty() {
         None
+    } else if resident {
+        tables.flush_for_resolver(cb);
+        Some(tables.prepare_resident_lookup(bindings, resolver_op, consumer).map_err(|why| (why, None))?)
     } else {
         Some(tables.prepare_guarded_lookup(bindings, resolver_op, consumer).map_err(|why| (why, None))?)
     };
@@ -848,9 +890,17 @@ pub(crate) unsafe fn record_guarded_bindings(
             return Err(("lookup_table_selection_unproven", None));
         }
         let Some(table) = &table else { return Err(("lookup_table_selection_unproven", None)) };
-        let versions: Vec<_> = bindings.iter().map(|&(_, version)| version).collect();
-        let mut words = table.words_for(resolver_op, consumer, &versions).map_err(|why| (why, None))?.to_vec();
-        validation.selection = selection_copies(jobs, choices, &mut words, source_buffer).map_err(|why| (why, None))?;
+        if resident {
+            if table.resident().is_none() {
+                return Err(("lookup_table_selection_unproven", None));
+            }
+            validation.resident = true;
+            validation.selection = selection_copies_with(jobs, choices, None, source_buffer).map_err(|why| (why, None))?;
+        } else {
+            let versions: Vec<_> = bindings.iter().map(|&(_, version)| version).collect();
+            let mut words = table.words_for(resolver_op, consumer, &versions).map_err(|why| (why, None))?.to_vec();
+            validation.selection = selection_copies(jobs, choices, &mut words, source_buffer).map_err(|why| (why, None))?;
+        }
     }
     match guard_bindings(consumer, inputs, bindings, order, tables, &mut validation) {
         Ok(proof) => Ok((proof, validation.into_indirect().map_err(|why| (why, None))?)),
@@ -949,6 +999,7 @@ impl<F: FnOnce(&mut GuardWrites) -> Result<(), &'static str>> LookupValidation
             offset: offset + 4 * ARGS_OUT as u64,
             kind,
             selection: std::mem::take(&mut self.selection),
+            resident: self.resident,
         });
         Ok(ticket)
     }
@@ -1283,6 +1334,7 @@ fn n16g_device_lookup_selects_exact_texture_and_sampler_versions() {
     let selection = DrawLookupTables {
         entries: vec![(key, tex_version), (alt_key, alt_version), (smp.key, smp_version)],
         jobs: vec![vec![view, alt], vec![smp]],
+        resident: false,
     };
     let source = |start: u32, words: u32| (0..words).map(|word| Src::Chain(Chain {
         base: guest, ops: vec![Op::Deref32(start + word * 4)],
@@ -1394,7 +1446,7 @@ fn n16g_projection_matches_only_exact_job_keys_and_refuses_changes() {
     let mut mem = vec![0u32; KEY_ENTRY_DWORDS * 16];
     let mut live = 0;
     KeyIndex { mem: &mut mem }.insert(&key, value, &mut live).unwrap();
-    let choices = DrawLookupTables { entries: vec![(key, allowed.version)], jobs: vec![vec![allowed]] };
+    let choices = DrawLookupTables { entries: vec![(key, allowed.version)], jobs: vec![vec![allowed]], resident: false };
     job.block = (vk::Buffer::null(), 0);
     // No block, so the selection cannot be read back: refused by name.
     assert_eq!(selection_copies(std::slice::from_ref(&job), &choices, &mut mem, vk::Buffer::null()).err(),
@@ -1404,7 +1456,7 @@ fn n16g_projection_matches_only_exact_job_keys_and_refuses_changes() {
     assert_eq!(selection_copies(std::slice::from_ref(&job), &choices, &mut changed, vk::Buffer::null()).err(),
         Some("lookup_table_selection_changed"));
     // Nothing projected for a texture job is an unproven selection.
-    let none = DrawLookupTables { entries: vec![], jobs: vec![vec![]] };
+    let none = DrawLookupTables { entries: vec![], jobs: vec![vec![]], resident: false };
     assert_eq!(selection_copies(std::slice::from_ref(&job), &none, &mut mem, vk::Buffer::null()).err(),
         Some("lookup_table_selection_unproven"));
 }
@@ -1591,7 +1643,7 @@ fn n20nb_a_key_shadowed_by_an_earlier_layout_twin_is_a_choice_of_no_job() {
 
 #[cfg(test)]
 #[test]
-fn n20nb_two_keys_of_one_descriptor_slot_are_not_ambiguous_but_two_values_behind_one_word_are() {
+fn n20nb_two_keys_of_one_descriptor_slot_are_one_binding_word_and_the_first_stands() {
     use ash::vk::Handle;
     use n20nb_support::*;
     let (a, b) = (image_key(1, Purpose::SampledReadOnly), image_key(2, Purpose::SampledReadOnly));
@@ -1614,9 +1666,86 @@ fn n20nb_two_keys_of_one_descriptor_slot_are_not_ambiguous_but_two_values_behind
     let copy = copies[0].as_ref().unwrap();
     assert_eq!(copy.choices.len(), 1);
     assert_eq!(copy.choices.values().next().unwrap().key, a, "the first stands for both");
-    // The same index and class in two arrays is one binding word with two values: still refused by name.
+    // Item 3 (n20nw): the same index and class under two bindings is a state `publish_changes` cannot make (`descriptor_table_invalid_view`
+    // unless the binding is the array of the key's kind, dimension and class), so no published key pair gives two values behind one word. The
+    // selection map still answers it without a refusal: the word names one slot, and every key behind it is among the draw's pinned entries.
     let (binding, _, _) = tex_binding();
     let (plan, mut mem) = build(image_value(4), Value { binding: binding + 1, ..image_value(4) });
     assert_eq!(plan.jobs[0].len(), 2);
-    assert_eq!(selection_copies(std::slice::from_ref(&job), &plan, &mut mem, buffer).err(), Some("lookup_table_selection_ambiguous"));
+    let copies = selection_copies(std::slice::from_ref(&job), &plan, &mut mem, buffer).unwrap();
+    let copy = copies[0].as_ref().unwrap();
+    assert_eq!(copy.choices.len(), 1);
+    assert_eq!(copy.choices.values().next().unwrap().key, a);
+    assert!(plan.entries.iter().any(|&(key, _)| key == a) && plan.entries.iter().any(|&(key, _)| key == b), "both stay pinned");
+}
+
+/// The invariant behind the ambiguity answer: for every view the registry accepts, its binding word fixes its slot and so its value.
+/// A classed job names (dimension, class) and the index; an unclassed job names the binding and the index. `publish_changes` accepts a view
+/// only when its binding is the sampled array of its (dimension, class), so equal words are one binding and one index.
+#[cfg(test)]
+#[test]
+fn n20nw_one_binding_word_is_one_slot_for_every_array_the_registry_accepts() {
+    use super::super::bindless::{array_dim_class, array_kind, ArrayKind};
+    use n20nb_support::*;
+    let mut seen = std::collections::HashMap::new();
+    for binding in 0..rdna::translate::BINDLESS_BINDINGS {
+        let Some((dim, class)) = array_dim_class(binding) else { continue };
+        if array_kind(binding) != Some(ArrayKind::Sampled) { continue }
+        // The classed job's word names the index and the class; it also asks the dimension. (dim, class) is one array.
+        let word = |index: u32, job: &Job| binding_word(job, Value { index, dim, class, binding, layout_ok: 1 });
+        let classed = Job::table_entry_classed(device_words(8, 0), 0, binding);
+        assert_eq!(word(5, &classed), Some(5 | (class << 30)), "binding {binding}");
+        assert_eq!(seen.insert((dim, class), binding), None, "two sampled arrays hold dimension {dim} class {class}");
+        // The unclassed job's word is the index in the array it expects.
+        let plain = Job::image(device_words(8, 0), 0, binding);
+        assert_eq!(word(5, &plain), Some(5));
+        assert_eq!(binding_word(&plain, Value { index: 5, dim, class, binding: binding + 1, layout_ok: 1 }), None,
+            "another array than the job's is no word of it");
+    }
+    assert!(!seen.is_empty());
+    // A sampler job: one array, so one word per index.
+    let sampler = sampler_job();
+    assert_eq!(binding_word(&sampler, sampler_value(11)), Some(11));
+}
+
+/// A resident lookup (R26, item 2 of n20nw): the device reads the table's own key buffer, so the selection maps are built from the plan
+/// alone. Every choice is named by its binding word; no key table is read; a projection of the same plan still checks each choice against
+/// the projection and refuses a key of the draw's set that no choice of the job holds.
+#[cfg(test)]
+#[test]
+fn n20nw_a_resident_selection_names_every_choice_and_reads_no_key_table() {
+    use ash::vk::Handle;
+    use n20nb_support::*;
+    let (a, b, c) = (image_key(1, Purpose::SampledReadOnly), image_key(2, Purpose::SampledReadOnly), image_key(3, Purpose::SampledReadOnly));
+    let buffer = vk::Buffer::from_raw(7);
+    let mut job = image_job();
+    job.block = (buffer, 16);
+    job.out = 3;
+    let all = keys(vec![published(a, 1, image_value(4), false), published(b, 2, image_value(5), false)]);
+    let plan = plan_published_tables(std::slice::from_ref(&job), &all, &mut |_| true, &mut |_| None).unwrap();
+    assert!(!plan.resident, "the caller decides that, once every selectable key is pinned");
+    let copies = selection_copies_with(std::slice::from_ref(&job), &plan, None, buffer).unwrap();
+    let copy = copies[0].as_ref().unwrap();
+    assert_eq!(copy.choices.len(), 2);
+    assert_eq!((copy.source, copy.source_offset), (buffer, 16 + 3 * 4));
+    assert_eq!(copy.choices[&binding_word(&job, image_value(4)).unwrap()].key, a);
+    assert_eq!(copy.choices[&binding_word(&job, image_value(5)).unwrap()].key, b);
+    // A projection that lacks the plan's value refuses; a resident lookup has no projection to compare with.
+    assert_eq!(selection_copies_with(std::slice::from_ref(&job), &plan, Some(&mut |_: &Key| None), buffer).err(),
+        Some("lookup_table_selection_changed"));
+    // A key of the draw's set that the job could read but that is no choice of the job: a projection refuses the draw (the device could
+    // select a key the map cannot name); a resident plan is built so that never happens (`plan_published_tables` chooses every readable key).
+    let stray = DrawLookupTables {
+        entries: vec![(a, version(1)), (b, version(2)), (c, version(3))], jobs: plan.jobs.clone(), resident: true,
+    };
+    let mut value_of = |key: &Key| [(a, 4), (b, 5), (c, 6)].iter().find(|(k, _)| k == key).map(|&(_, n)| image_value(n));
+    assert_eq!(selection_copies_with(std::slice::from_ref(&job), &stray, Some(&mut value_of), buffer).err(),
+        Some("lookup_table_selection_changed"));
+    assert!(selection_copies_with(std::slice::from_ref(&job), &stray, None, buffer).is_ok());
+    // Must change nothing: no block, no choices and a job of another kind answer as they did.
+    job.block = (vk::Buffer::null(), 0);
+    assert_eq!(selection_copies_with(std::slice::from_ref(&job), &plan, None, buffer).err(), Some("lookup_block_unavailable"));
+    let none = DrawLookupTables { entries: vec![], jobs: vec![vec![]], resident: true };
+    assert_eq!(selection_copies_with(std::slice::from_ref(&job), &none, None, buffer).err(), Some("lookup_table_selection_unproven"));
+    assert_eq!(selection_copies_with(&[], &DrawLookupTables::default(), None, buffer).unwrap().len(), 0);
 }

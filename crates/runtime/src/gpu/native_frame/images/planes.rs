@@ -1,10 +1,235 @@
 use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::resource::{self as history, DepthRoute};
 use ash::vk::Handle as _;
 use super::target_spec::target_fill_placement;
 use super::super::issue::allwhy::what_if::{Outcome, wifimg as wi, wifdraw::{DrawRule, Visit}};
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 
 const IMPORT_PREFLIGHT: DrawRule = DrawRule::new("draw.depth.import_plane_preflight", "-", "AMD DB fields, AddrLib and Vulkan Depth/Stencil Aspect Copy");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreLayer {
+    Sample,
+    Copy,
+    Clear(u32),
+}
+
+#[derive(Debug)]
+struct RestoreRun {
+    first: u32,
+    count: u32,
+    action: RestoreLayer,
+}
+
+/// A complete mip and layer window from one logical image. Every source
+/// piece is checked before any GPU work. A ready view needs no GPU commands.
+#[derive(Debug)]
+pub(in crate::gpu::native_frame) struct DepthArrayRestore {
+    source: Surface,
+    target: Surface,
+    plane: DsPlane,
+    level: u32,
+    extent: vk::Extent3D,
+    runs: Vec<RestoreRun>,
+    inputs: Vec<(history::Region, history::VersionId)>,
+}
+
+impl DepthArrayRestore {
+    /// The caller supplies H's current source backing and J's ordered access.
+    /// Plan after waits and before recording into the reserved destination.
+    /// The registered logical identity must come from A's lifetime proof.
+    pub(in crate::gpu::native_frame) fn plan(
+        versions: &dyn history::ResourceHistory, source: history::Region, backing: &[history::Backing],
+        target: history::Region, access: history::Access, unrestricted: bool, graphics: bool,
+    ) -> Result<Self, &'static str> {
+        use history::{Blocker, Evidence, Resource};
+        let bad = name::TARGET_DEPTH_LAYOUT_CHANGED;
+        let Resource::Image { id, surface, span } = source.resource else { return Err(bad) };
+        let Resource::Image { id: target_id, surface: dst, span: dst_span } = target.resource else { return Err(bad) };
+        let plane = DsPlane::of_aspect(dst.aspect).ok_or(bad)?;
+        if versions.identity(dst)? != target_id || (span.lo, span.first, span.count) != (dst_span.lo, dst_span.first, dst_span.count) {
+            return Err(bad);
+        }
+        let from = versions.layout(id, surface.aspect)?;
+        let to = versions.layout(target_id, dst.aspect)?;
+        check_restore_window(from, source, span)?;
+        check_restore_window(to, target, dst_span)?;
+        if surface.image != dst.image && (to.samples != 1 || !graphics) {
+            return Err(if to.samples != 1 { name::IMAGE_MSAA_COPY } else { depthcopy::QUEUE });
+        }
+        let mip = &to.layout.mips[span.lo as usize];
+        let extent = vk::Extent3D { width: mip.texel_w, height: mip.texel_h, depth: 1 };
+        let mut plan = Self { source: surface, target: dst, plane, level: span.lo, extent, runs: Vec::new(), inputs: Vec::new() };
+        for layer in layer_span((span.first, span.count)) {
+            let src_cell = restore_cell(source, from, layer).ok_or(bad)?;
+            let dst_cell = restore_cell(target, to, layer).ok_or(bad)?;
+            let mut action = None;
+            versions.inspect(src_cell, backing, access, &mut |piece, evidence| {
+                let version = match evidence {
+                    Evidence::Version(version) => version,
+                    Evidence::Missing(why) => return Err(why),
+                    Evidence::Blocked(Blocker::Skipped { why, .. }) => return Err(why),
+                    Evidence::Blocked(Blocker::Possible(store)) => return Err(store.why),
+                };
+                let Resource::Image { id: owner, surface: held, span: held_span } = version.region.resource else {
+                    return Err(plane.storage_error());
+                };
+                // Inspect also finds physical aliases. Only versions of this
+                // source plane can prove its pixels, even when layouts match.
+                if owner != id || held.image != surface.image || held.aspect != surface.aspect
+                    || held_span.lo != span.lo || !layer_span((held_span.first, held_span.count)).contains(&layer)
+                {
+                    return Err(plane.storage_error());
+                }
+                let route = depth_layout::select_depth_route(src_cell, version.content, version.origin.is_some(), from,
+                    to, dst_cell, access, unrestricted, graphics, plane_msaa::PlaneMsaaOffer::NONE)?;
+                let next = match route {
+                    DepthRoute::Sample => RestoreLayer::Sample,
+                    DepthRoute::Copy => RestoreLayer::Copy,
+                    DepthRoute::Render => RestoreLayer::Clear(depth_restore::import_clear(to.format, plane, from.format, version.content)
+                        .ok_or(IMAGE_REFILL_DEPTH_RANGE)?),
+                };
+                if action.is_some_and(|previous| previous != next) {
+                    return Err("image_depth_restore_mixed_layer");
+                }
+                action = Some(next);
+                plan.inputs.push((piece, version.id));
+                Ok(())
+            })?;
+            plan.push(layer, action.ok_or(hole::READ_BEFORE_WRITE)?);
+        }
+        Ok(plan)
+    }
+
+    fn push(&mut self, layer: u32, action: RestoreLayer) {
+        if let Some(last) = self.runs.last_mut().filter(|last| last.first + last.count == layer && last.action == action) {
+            last.count += 1;
+        } else {
+            self.runs.push(RestoreRun { first: layer, count: 1, action });
+        }
+    }
+
+    /// B and J retain these exact source pieces and publish only after the
+    /// whole recording succeeds. `inputs` are never destination receipts.
+    pub(in crate::gpu::native_frame) fn inputs(&self) -> &[(history::Region, history::VersionId)] {
+        &self.inputs
+    }
+
+    pub(in crate::gpu::native_frame) fn needs_recording(&self) -> bool {
+        self.source.image != self.target.image
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn recorded_ranges(&self) -> impl Iterator<Item = (u32, u32, Option<u32>)> + '_ {
+        self.runs.iter().filter_map(|run| match run.action {
+            RestoreLayer::Sample => None,
+            RestoreLayer::Copy => Some((run.first, run.count, None)),
+            RestoreLayer::Clear(value) => Some((run.first, run.count, Some(value))),
+        })
+    }
+}
+
+fn check_restore_window(layout: &history::ImageLayout, region: history::Region, span: Span) -> Result<(), &'static str> {
+    layout.check_native_region(region)?;
+    let bad = name::TARGET_DEPTH_LAYOUT_CHANGED;
+    let first = layout.native_layer_bytes(span.lo, span.first).ok_or(bad)?;
+    let last = layout.native_layer_bytes(span.lo, span.first + span.count - 1).ok_or(bad)?;
+    let samples = u64::MAX >> (64 - layout.samples);
+    if region.rect.is_some() || region.samples.is_some_and(|mask| mask != samples) || region.bytes.base != first.base
+        || history::checked_end(region.bytes)? != history::checked_end(last)?
+    {
+        return Err(bad);
+    }
+    Ok(())
+}
+
+fn restore_cell(region: history::Region, layout: &history::ImageLayout, layer: u32) -> Option<history::Region> {
+    let history::Resource::Image { id, surface, span } = region.resource else { return None };
+    let bytes = layout.native_layer_bytes(span.lo, layer)?;
+    let span = Span { first: layer, count: 1, ..span };
+    Some(history::Region { resource: history::Resource::Image { id, surface, span }, bytes, ..region })
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// The destination is private until B publishes its recorded pieces.
+    /// Keep both images pinned and revalidate the input versions at publish.
+    pub(in crate::gpu::native_frame) fn record_depth_array_restore(
+        &mut self, io: &mut Io<'_>, plan: &DepthArrayRestore,
+    ) -> Result<(), &'static str> {
+        if !plan.needs_recording() {
+            return Ok(());
+        }
+        depthcopy::gate(io.rec)?;
+        let mut native = Vec::new();
+        let mut out = Vec::new();
+        let mut into = Vec::new();
+        let mut clears = Vec::new();
+        let mut bytes = 0u64;
+        let target = plan.target;
+        let source = plan.source;
+        let copy_layers = |aspect_mask, run: &RestoreRun| vk::ImageSubresourceLayers {
+            aspect_mask, mip_level: plan.level, base_array_layer: run.first, layer_count: run.count,
+        };
+        for run in &plan.runs {
+            match run.action {
+                RestoreLayer::Sample => return Err(name::TARGET_DEPTH_LAYOUT_CHANGED),
+                RestoreLayer::Clear(value) => {
+                    let range = vk::ImageSubresourceRange::default().aspect_mask(target.aspect)
+                        .base_mip_level(plan.level).level_count(1).base_array_layer(run.first).layer_count(run.count);
+                    clears.push((range, value));
+                }
+                RestoreLayer::Copy if source.aspect == target.aspect => {
+                    native.push(vk::ImageCopy::default().src_subresource(copy_layers(source.aspect, run))
+                        .dst_subresource(copy_layers(target.aspect, run)).extent(plan.extent));
+                }
+                RestoreLayer::Copy => {
+                    let texel = format_table::aspect_bytes(target.format, target.aspect).ok_or(name::IMAGE_UPLOAD)?;
+                    let len = [plan.extent.width, plan.extent.height, run.count].into_iter()
+                        .try_fold(u64::from(texel), |size, n| size.checked_mul(u64::from(n))).ok_or(name::IMAGE_UPLOAD)?;
+                    let copy = |aspect| vk::BufferImageCopy::default().buffer_offset(bytes)
+                        .image_subresource(copy_layers(aspect, run)).image_extent(plan.extent);
+                    out.push(copy(source.aspect));
+                    into.push(copy(target.aspect));
+                    bytes = bytes.checked_add(len).and_then(|end| end.checked_next_multiple_of(4)).ok_or(name::IMAGE_UPLOAD)?;
+                }
+            }
+        }
+        let scratch = (bytes != 0).then(|| self.scratch_for(bytes).map_err(|_| name::IMAGE_UPLOAD)).transpose()?;
+        depthcopy::scoped(io, |io| {
+            depthcopy::open(io.rec)?;
+            if !native.is_empty() || scratch.is_some() {
+                io.rec.image_use(source.image, source.image_aspect, Use::TransferSrc);
+            }
+            io.rec.image_use(target.image, target.image_aspect, Use::TransferDst);
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_UPLOAD)) {
+                return Err(why);
+            }
+            if !native.is_empty() || scratch.is_some() {
+                let device = &self.device().device;
+                unsafe {
+                    if !native.is_empty() {
+                        device.cmd_copy_image(cmd, source.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            target.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &native);
+                    }
+                    if let Some(scratch) = scratch {
+                        let buffer = scratch.begin(device, cmd);
+                        let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                        device.cmd_copy_image_to_buffer(cmd, source.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer, &out);
+                        device.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+                        device.cmd_copy_buffer_to_image(cmd, buffer, target.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &into);
+                    }
+                }
+            }
+            for (range, value) in clears {
+                depth_restore::record_import_clear(io.rec, cmd, target, range, plan.plane, value)?;
+            }
+            Ok(())
+        })
+    }
+}
 
 pub(in crate::gpu::native_frame::images) const PLANE_IMPORT_ROW: rdna::seal::RowKey<'static> = rdna::seal::RowKey {
     owner: "images/planes.rs::observe_preflight_imports", check: "image.depth.import",
@@ -522,19 +747,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 return rdna::decide!(P, evaluation, "image.depth.import.multisample",
                     ImportDecision::refuse("written_multisample_source", why));
             }
-            if which == DsPlane::Depth && t.format != vk::Format::D16_UNORM && !self.transfer_caps().depth_range_unrestricted {
-                return rdna::decide!(P, evaluation, "image.depth.import.depth_range",
-                    ImportDecision::refuse("depth_range_offer_missing", IMAGE_REFILL_DEPTH_RANGE));
-            }
             // A current lend supplies the existing native representation.
             let lent = match which {
                 DsPlane::Depth => self.depth_import_matches(t, proof, base, e),
                 DsPlane::Stencil => t.stencil_tiled && self.active.surfaces.get(&t.base).is_some_and(|c| self.depth_import_matches(t, proof, t.base, c)) && self.lend_stencil_matches(t),
             };
-            if lent {
-                return rdna::decide!(P, evaluation, "image.depth.import.written_plane_lent_back", ImportDecision::pass("written_plane_lent_back"));
+            let storage = if lent { Ok(()) } else { plane.colour_source(which, base, e) };
+            if storage.is_ok() {
+                if which == DsPlane::Depth && t.format != vk::Format::D16_UNORM && !self.transfer_caps().depth_range_unrestricted {
+                    return rdna::decide!(P, evaluation, "image.depth.import.depth_range",
+                        ImportDecision::refuse("depth_range_offer_missing", IMAGE_REFILL_DEPTH_RANGE));
+                }
+                if lent {
+                    return rdna::decide!(P, evaluation, "image.depth.import.written_plane_lent_back", ImportDecision::pass("written_plane_lent_back"));
+                }
             }
-            plane.colour_source(which, base, e).map(|()| "written_plane_layout_proved")
+            storage.map(|()| "written_plane_layout_proved")
         };
         match proved {
             Ok(label) => rdna::decide!(P, evaluation, "image.depth.import.written_compatible", ImportDecision::pass(label)),
@@ -944,6 +1172,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if old.samples > 1 {
             return self.import_plane_msaa(io, t, plane, old);
+        }
+        // A proposed replacement clear can disappear during target creation.
+        // Recording must independently guard the fallback buffer transfer.
+        if plane == PlaneOf::Depth && t.format != vk::Format::D16_UNORM && !self.transfer_caps().depth_range_unrestricted {
+            return Err(IMAGE_REFILL_DEPTH_RANGE);
         }
         let (new_image, new_aspect) = (new.image, new.aspect);
         let (spans, bytes) = level_plane_regions(old.width, old.height, old.levels, old.layers, texel);

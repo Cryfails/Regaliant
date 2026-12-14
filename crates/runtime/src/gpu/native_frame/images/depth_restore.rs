@@ -3,6 +3,7 @@
 use crate::gpu::native_frame::issue::allwhy::writer_log::{ReadVersion, Resource};
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
+use crate::gpu::native_frame::resource::{ClearValue, Content};
 use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
 use w::wifimg_create as wi;
 
@@ -1448,9 +1449,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// compute queue its clears and draws share one graphics side batch (`submit::side`), opened by the first, closed here. (A close that fails
     /// is in the recorder's `failed`, which every later command of the queue reports.)
     pub(in crate::gpu::native_frame::images) fn restore_saved_depth(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
+        // Single-sample and multisample restore both update the layer mask
+        // while building the batch. A side submission can still fail after
+        // that point. Keep the incoming state until this scope has closed.
+        let prior = (!io.rec.graphics_queue()).then(|| {
+            (e.depth_contents.clone(), e.pending.clone(), e.metadata, e.stencil_hole)
+        });
         io.rec.side_scope_begin();
         self.restore_saved_depth_in(io, p, e);
-        let _ = io.rec.side_scope_end();
+        if let Err(why) = io.rec.side_scope_end() {
+            if let Some((contents, pending, metadata, stencil_hole)) = prior {
+                e.depth_contents = contents;
+                e.pending = pending;
+                e.metadata = metadata;
+                e.stencil_hole = stencil_hole;
+            }
+            e.created_holes = true;
+            e.pending.push(why.into());
+        }
     }
 
     fn restore_saved_depth_in(&mut self, io: &mut Io<'_>, p: &Plan, e: &mut Entry) {
@@ -2185,6 +2201,30 @@ fn clear_value(format: vk::Format, plane: DsPlane, value: u32) -> Result<vk::Cle
         DsPlane::Stencil if value <= 255 => Ok(vk::ClearDepthStencilValue { depth: 0.0, stencil: value }),
         DsPlane::Stencil => Err(name::TARGET_STENCIL),
     }
+}
+
+/// Reproduce a uniform, proven export with a native depth or stencil clear.
+/// Raw fills and arbitrary color channels have no typed depth value.
+pub(super) fn import_clear(format: vk::Format, plane: DsPlane, source: vk::Format, content: Content) -> Option<u32> {
+    let value = match (plane, content) {
+        (DsPlane::Depth, Content::Clear(ClearValue::Depth(bits))) => bits,
+        (DsPlane::Depth, Content::Clear(ClearValue::Color { format: f, words }))
+            if f == source && f == vk::Format::R32_SFLOAT => words[0],
+        (DsPlane::Stencil, Content::Clear(ClearValue::Stencil(value))) => u32::from(value),
+        (DsPlane::Stencil, Content::Clear(ClearValue::Color { format: f, words }))
+            if f == source && f == vk::Format::R8_UINT => words[0],
+        _ => return None,
+    };
+    clear_value(format, plane, value).ok().map(|_| value)
+}
+
+pub(super) fn record_import_clear(
+    rec: &mut dyn Recorder, cmd: vk::CommandBuffer, target: Surface,
+    range: vk::ImageSubresourceRange, plane: DsPlane, value: u32,
+) -> Result<(), &'static str> {
+    let value = clear_value(target.format, plane, value)?;
+    rec.clear_depth_stencil_image(cmd, target.image, range, value);
+    Ok(())
 }
 
 pub(in crate::gpu::native_frame::images) fn record_clear_regions(

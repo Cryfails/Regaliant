@@ -3991,4 +3991,24 @@ fn zreal80_replaces_four_depth_layers_without_unrestricted_copy() {
     assert_eq!(bytes.len() as u64, layer_bytes * u64::from(LAYERS));
     assert!(bytes.chunks_exact(4).all(|texel| texel == 0.625f32.to_le_bytes()));
     eprintln!("DEVICE-RUN depth clear compared {} bytes from four layers", bytes.len());
+
+    // A later DB lifetime has its own clear. The previous color image can
+    // carry compression state and have no usable lend. Its texels are irrelevant
+    // only if that new clear covers the entire old range.
+    let mut io = Io { arena: &arena, rec: &mut recorder, holes: &mut holes };
+    store.contents.ledger.cmd += 1;
+    store.depth_plane_to_colour(&mut io, &texture).unwrap();
+    store.active.surfaces.get_mut(&BASE).unwrap().dcc = true;
+    store.contents.ledger.record_levels(BASE, 0, 0, (0, LAYERS));
+    store.contents.ledger.cmd += 1;
+    let late = meta(0.375);
+    assert_eq!(store.target(&mut io, t, Made::Depth, Some(late), None).err(), Some(name::TARGET_DEPTH_STORAGE_CHANGED));
+    store.refills.meta.add(META, META + size / u64::from(LAYERS), metaclear::htile_word(0.375, false));
+    assert_eq!(store.target(&mut io, t, Made::Depth, Some(late), None).err(), Some(name::TARGET_DEPTH_STORAGE_CHANGED));
+    store.refills.meta.add(META, META + size, metaclear::htile_word(0.375, false));
+    let replaced = store.target(&mut io, t, Made::Depth, Some(late), None).unwrap();
+    assert_ne!(replaced.image, first.image);
+    let bytes = recorder.read_image_regions(replaced.image, replaced.image_aspect,
+        vk::ImageAspectFlags::DEPTH, &regions, layer_bytes * u64::from(LAYERS)).unwrap();
+    assert!(bytes.chunks_exact(4).all(|texel| texel == 0.375f32.to_le_bytes()));
 }

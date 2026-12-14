@@ -577,10 +577,6 @@ struct Tls {
     samplers: HashMap<([u32; 4], bool, u32), vk::Sampler>,
 }
 
-/// The PC settings' texture filtering: 0 the title's own, otherwise the anisotropy (8, 16) its
-/// mipmapped surface samplers get (new samplers from the next bind; `pcsettings::apply`).
-pub static ANISO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 // A cold probe may inspect the empty slot without registering a TLS destructor.
 // Only the old draw creates the maps and registers their cleanup.
 thread_local! {
@@ -830,7 +826,7 @@ pub fn tsharp_diff_line() -> String {
 /// surfaces' extra level-of-detail bias below the title's render size (`upscale::mip_bias`, 1/16
 /// steps) above it.
 fn sampler_key_extra() -> u32 {
-    let aniso = ANISO.load(std::sync::atomic::Ordering::Relaxed) as u32;
+    let aniso = super::native_frame::output_settings::TextureFiltering::current() as u32;
     let bias16 = super::upscale::mip_bias16();
     aniso | ((bias16 as u32 & 0xff) << 8)
 }
@@ -11098,7 +11094,7 @@ impl Images {
         let lod_bias = ((b(s[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0;
         let min_lod = b(s[1], 0, 12) as f32 / 256.0;
         let max_lod = b(s[1], 12, 12) as f32 / 256.0;
-        // The PC texture filtering (`ANISO`): anisotropic at that level for the title's
+        // The PC texture filtering: anisotropic at that level for the title's
         // mipmapped, linearly filtered samplers that do not compare (its surface textures).
         let surface = !compare_use && mip == 2 && b(s[2], 22, 2) >= 1 && b(s[2], 20, 2) >= 1;
         let raise = aniso_pc > 1 && surface;

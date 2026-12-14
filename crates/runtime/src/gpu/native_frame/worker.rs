@@ -1,8 +1,8 @@
-//! Native frame worker: the thread that clears and presents at each game flip (step 1, no GPU work from the game).
+//! Native frame worker: presents the latest available display ticket at the configured rate.
 //!
 //! It owns its own command pool, command buffers and fences, one native image at the display size, and submits its
-//! clear with `Ctx::submit` (no old executor batch). The swapchain, its acquire and its present are the old path's
-//! (`vk::present::present` with `Source::Image`): the window, HDR, exclusive fullscreen, resize and overlay handling
+//! clear with `Ctx::submit` (no old executor batch). The swapchain uses the shared Vulkan presenter
+//! (`vk::present::present_native` with `Source::Image`): the window, HDR, exclusive fullscreen, resize and overlay handling
 //! stay in one place. What was transformed from `vk/present.rs`: the pool, command buffer and fence ring (`FRAMES`
 //! slots, SIGNALED fences, wait, reset, one-time submit), the all-commands image `barrier`, and the one-queue submit.
 //! Acquire and queue present time come from `vk::present::TIMED`/`present::last_times`.
@@ -16,6 +16,8 @@ use ash::vk as avk;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(crate) use super::{output_settings, scheduling};
+
 /// Command buffers and fences in the ring (the clear for flip n uses slot n % SLOTS).
 const SLOTS: usize = 2;
 /// The image's format: opaque 8-bit, linear-blittable on every device the old path presents from.
@@ -24,6 +26,7 @@ const FORMAT: avk::Format = avk::Format::R8G8B8A8_UNORM;
 /// The running worker. Dropping it stops the thread and frees its Vulkan objects.
 pub(crate) struct Worker {
     mailbox: Arc<Mailbox>,
+    wake_pacer: Arc<crate::thread::Waker>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -49,19 +52,22 @@ pub(crate) fn start_forced() -> Option<(Worker, Arc<dyn FlipSink>)> {
     }
     let mailbox = Arc::new(Mailbox::new());
     let rx = mailbox.clone();
+    let wake_pacer = Arc::new(crate::thread::Waker::new());
+    let pacer = wake_pacer.clone();
     let thread = std::thread::Builder::new()
         .name("native-frame-present".into())
-        .spawn(move || run(rx))
+        .spawn(move || run(rx, &pacer))
         .map_err(|e| crate::error!("native frame: present refused: worker_thread_not_started ({e})"))
         .ok()?;
     present::mark_started(true);
     crate::info!("native frame: present worker started (DS_NATIVE_FRAME=1)");
-    Some((Worker { mailbox: mailbox.clone(), thread: Some(thread) }, Arc::new(PresentSink::new(mailbox))))
+    Some((Worker { mailbox: mailbox.clone(), wake_pacer, thread: Some(thread) }, Arc::new(PresentSink::new(mailbox))))
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.mailbox.close();
+        self.wake_pacer.wake();
         if let Some(t) = self.thread.take() {
             t.join().ok();
         }
@@ -69,7 +75,7 @@ impl Drop for Worker {
     }
 }
 
-fn run(mailbox: Arc<Mailbox>) {
+fn run(mailbox: Arc<Mailbox>, wake_pacer: &crate::thread::Waker) {
     crate::log::set_thread_name("native-frame-present");
     super::flipstats::register_thread(super::flipstats::ROLE_PRESENT);
     let mut state = match Clearer::new() {
@@ -84,12 +90,24 @@ fn run(mailbox: Arc<Mailbox>) {
         }
     };
     vk::present::TIMED.store(true, std::sync::atomic::Ordering::Relaxed);
-    while let Some(mut flip) = mailbox.take() {
+    let mut last_start = None;
+    loop {
+        if let Some(start) = last_start {
+            let gap = crate::hle::libs::videoout::native_present_gap();
+            if !gap.is_zero() {
+                let wait = scheduling::remaining(start, gap, Instant::now());
+                if !wait.is_zero() {
+                    crate::thread::sleep_or_wake(wait, wake_pacer);
+                }
+            }
+        }
+        let Some(mut flip) = mailbox.take() else { break };
         // A flip with no display size to show (blank, unsized, oversized) is named, counted and logged once per kind; nothing is presented
         // for it, so the last picture stays (D200). One relaxed add on this thread.
         if present::refuse_unshowable(&flip) {
             continue;
         }
+        let start = Instant::now();
         // L4: a flip the live engine copied the display buffer for shows that native image; a flip it made no picture for (nothing wrote the
         // display surface, `present_not_written`) shows the last native picture again; with no native picture yet, and without a live engine,
         // the flip is the hue clear as before.
@@ -104,7 +122,7 @@ fn run(mailbox: Arc<Mailbox>) {
         };
         let ok = match flip.ticket.take().or(state.last.take()) {
             Some(t) => {
-                let shown = state.show(&t);
+                let shown = state.show(&t, flip.ordinal);
                 if fresh && let Some(path) = livepresent::nshot_due() {
                     match super::lr::shot::shot_image(&t, &path) {
                         Ok(()) => crate::info!("native frame: nshot flip {} -> {}", flip.ordinal, path.display()),
@@ -128,6 +146,9 @@ fn run(mailbox: Arc<Mailbox>) {
         super::flipstats::blocked(super::flipstats::SITE_PRESENT_ACQUIRE, u64::from(acquire_us) * 1000);
         super::flipstats::blocked(super::flipstats::SITE_PRESENT_QUEUE, u64::from(present_us) * 1000);
         present::note_present(ok, PresentTimes { acquire_us, present_us }, Instant::now());
+        if ok {
+            last_start = Some(start);
+        }
         livepresent::note_shown(kind, ok);
     }
     vk::present::TIMED.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -223,14 +244,14 @@ impl Clearer {
             c.device.end_command_buffer(cmd).map_err(vk_lost("vkEndCommandBuffer")).map_err(|e| format!("end: {e}"))?;
         }
         c.submit(cmd, &[], &[], fence)?;
-        let ok = vk::present::present(vk::present::Source::Image {
+        let ok = vk::present::present_native(vk::present::Source::Image {
             image,
             format: FORMAT,
             layout: avk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             width: w,
             height: h,
             hdr: false,
-        });
+        }, vk::present::Output::SDR, flip.ordinal);
         self.presents += 1;
         let now = self.presents;
         let mut i = 0;
@@ -246,8 +267,8 @@ impl Clearer {
 
     /// Presents the native image of a ticket: the live engine's copy of the display buffer, in GENERAL (blitted in place), ordered after the
     /// copy by the queue (`livepresent`). True: the swapchain took the frame.
-    fn show(&mut self, t: &Ticket) -> bool {
-        let ok = vk::present::present_with(
+    fn show(&mut self, t: &Ticket, ordinal: u64) -> bool {
+        let ok = vk::present::present_native(
             vk::present::Source::Image {
                 image: <avk::Image as avk::Handle>::from_raw(t.image),
                 format: avk::Format::from_raw(t.format),
@@ -257,6 +278,7 @@ impl Clearer {
                 hdr: false,
             },
             t.output,
+            ordinal,
         );
         self.presents += 1;
         ok

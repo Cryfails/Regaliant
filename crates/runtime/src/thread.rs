@@ -416,8 +416,7 @@ fn short_sleep_inner(d: std::time::Duration) {
     }
 }
 
-/// An event a waiting thread can be woken with before its time (`sleep_or_wake`): auto-reset,
-/// kept for the process's life.
+/// An auto-reset event that can end another thread's `sleep_or_wake` early.
 pub struct Waker(isize);
 
 impl Waker {
@@ -430,6 +429,14 @@ impl Waker {
     pub fn wake(&self) {
         if self.0 != 0 {
             unsafe { windows_sys::Win32::System::Threading::SetEvent(self.0 as _) };
+        }
+    }
+}
+
+impl Drop for Waker {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
         }
     }
 }

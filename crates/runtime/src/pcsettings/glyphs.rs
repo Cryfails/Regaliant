@@ -15,6 +15,30 @@ pub const HEADER: usize = 0x41;
 pub const DATA: usize = 0x20000;
 pub const FOOTER: usize = 12;
 
+/// One mip of the port-authored prompt art in sRGB RGBA8, with premultiplied alpha.
+pub(crate) struct LinearMip<'a> {
+    pub extent: u32,
+    pub row_bytes: u32,
+    pub pixels: &'a [u8],
+}
+
+/// The native asset renderer can upload these rows directly from the authored chain.
+/// The caller must provide every level before it publishes any part of the texture.
+pub(crate) fn linear_mips(chain: &[Vec<u8>]) -> Result<[LinearMip<'_>; MIPS as usize], &'static str> {
+    if chain.len() != MIPS as usize
+        || chain.iter().enumerate().any(|(mip, pixels)| {
+            let extent = SIZE >> mip;
+            pixels.len() != (extent * extent * 4) as usize
+        })
+    {
+        return Err("glyph_mip_chain_invalid");
+    }
+    Ok(std::array::from_fn(|mip| {
+        let extent = SIZE >> mip;
+        LinearMip { extent, row_bytes: extent * 4, pixels: &chain[mip] }
+    }))
+}
+
 fn layout() -> tiling::Layout {
     tiling::layout(9, 2, SIZE, SIZE, MIPS, false).expect("SW_64KB_S layout")
 }
@@ -146,6 +170,21 @@ mod tests {
         let c = mips(&img);
         assert_eq!(c.len(), MIPS as usize);
         assert_eq!(c[7], vec![128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn native_glyph_rows_cover_all_authored_mips() {
+        let mut chain = mips(&vec![96; (SIZE * SIZE * 4) as usize]);
+        let levels = linear_mips(&chain).unwrap();
+        for (mip, level) in levels.iter().enumerate() {
+            assert_eq!(level.extent, SIZE >> mip);
+            assert_eq!(level.row_bytes, level.extent * 4);
+            assert!(std::ptr::eq(level.pixels, chain[mip].as_slice()));
+            assert!(level.pixels.iter().all(|&channel| channel == 96));
+        }
+        assert!(matches!(linear_mips(&chain[..7]), Err("glyph_mip_chain_invalid")));
+        chain[4].pop();
+        assert!(matches!(linear_mips(&chain), Err("glyph_mip_chain_invalid")));
     }
 }
 

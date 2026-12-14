@@ -2972,7 +2972,8 @@ mod n18u5_order_tests {
             let region = Region { bytes, ..buffer };
             let mut copy = vec![RecordedWrite::fixture(
                 WriteDeclaration { op: op(0, seq), output: 0, usage: Use::TransferDst, reach: region, load: Coverage::None, overwrite: Coverage::Whole },
-                backing(bytes),
+                // (The same allocation as the image: the copy's bytes sit at their own offset in it.)
+                Backing { storage: Storage::Owned { bytes, offset: bytes.base - lo, lifetime: 1 }, ..backing(bytes) },
                 Store { region, overwrite: Coverage::Whole, content: Content::Plain, origin: Some(source) },
             )];
             let published = history.publish(VerifiedWrites::check(&mut copy, |_| unreachable!()).unwrap(), &[], &mut Vec::new());

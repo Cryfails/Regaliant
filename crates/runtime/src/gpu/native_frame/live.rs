@@ -28,6 +28,7 @@ use super::imagelife::{BindlessReach, ImageLife, Need, Refuse};
 use super::live_draw::{self, RenderLeaf};
 use super::live_ring::LiveRings;
 use super::lr::count;
+use crate::gpu::native_pass::draw_sites;
 use super::issue::arena::{DevRun, DeviceRuns};
 use super::issue::barrier::{ClearEvidence, Hazards, Held as DepthPattern, ImageIntent, ImgStep, Initialize, Steps as ImageSteps, Subresources, Unbounded, note_layout, record_step, record_steps};
 use super::issue::seam::{FillPoint, FillStart, LiveTextureMemory, RangeMark, RecordedFill};
@@ -76,12 +77,16 @@ pub mod name {
     pub const UNRUN_UNKNOWN_EARLIER_FLIP: &str = "unrun_unknown_earlier_flip";
     /// A descriptor word a pending GPU write covers: the CPU's bytes are not the device's yet, and no CPU read of GPU memory decides what to bind.
     pub const DESC_BLOCK_GPU_WRITTEN: &str = "desc_block_gpu_written";
+    /// A draw the lane accepted that recorded no Vulkan call and left no claim of its own: nothing proves it drew. Owner G487: the draw is a
+    /// command that ran, counted unproven by this name; it raises no unknown writer.
+    pub const DRAW_NO_CALL_UNPROVEN: &str = "draw_no_call_unproven";
     /// A hook (the game's CPU read of a GPU result) timed out waiting for the native writer.
     pub const READBACK_WAIT_TIMEOUT: &str = "readback_wait_timeout";
     /// A CP operation behind recorded GPU work could not be put in the stream.
     pub const CP_NOT_RECORDED: &str = "live_cp_not_recorded";
     /// The game's CPU read GPU output whose newest writer was refused or skipped (a word book note no later native write cut), or may have
-    /// been (an unknown writer raised since the last flip): the read is a STOP and the game is handed no value.
+    /// been (an unknown writer raised since the last flip): the read is logged and counted (`cpu_read_unrun`) and the game reads the memory
+    /// as it is (owner G485); `DS_LIVE_CPU_READ_STOP=1` makes it a STOP again.
     pub const CPU_READ_OF_UNRUN_OUTPUT: &str = "cpu_read_of_unrun_output";
     /// The detail `cpu_read_of_unrun_output` carries when the writer is an unknown one.
     pub const UNKNOWN_WRITER: &str = "unknown_writer";
@@ -5906,6 +5911,16 @@ impl ImageStore for LockedImages {
         self.shared.lock_images().0.set_run_all(on)
     }
 
+    fn set_carry(&mut self, on: bool) {
+        self.shared.lock_images().0.set_carry(on)
+    }
+
+    fn carry_contents(&mut self, io: &mut Io<'_>, base: u64, lo: u32, hi: u32, layers: (u32, u32)) -> Result<(), &'static str> {
+        let mut g = self.shared.lock_images();
+        self.caller(&mut *g.0);
+        g.0.carry_contents(io, base, lo, hi, layers)
+    }
+
     fn uav_span_words(&self, tsharp: &[u32; 8], write: bool) -> Result<Option<[u32; 8]>, &'static str> {
         self.shared.lock_images().0.uav_span_words(tsharp, write)
     }
@@ -7444,8 +7459,11 @@ impl LiveQueue {
         Ok((!image_held).then_some(runs))
     }
 
-    /// What a CP copy leaves in its destination: the source's bytes if every one of them is a version this operation may read, else the
-    /// refusal a dispatch reading the source would get (a copy never turns a refused or unwritten source into a readable destination).
+    /// What a CP copy leaves in its destination: the source's bytes. The copy ran on the GPU, so the destination holds what the source's memory
+    /// held in queue order, whether or not the history can prove every version of it. A source whose proof is missing (a name of the P list,
+    /// `resolve::carries`, or the pending dependency) is a copy that ran unproven (owner G487): the destination is `Plain` and the copy is
+    /// counted in the unproven census by that name, rooted at the history's blocker of the source when it named one. Any other answer (a
+    /// refusal that is not a missing proof) keeps `Unknown` as before.
     fn cp_source_content(&self, op: super::resource::Operation, bytes: GuestRange, buffer: BufRef) -> super::resource::Content {
         use super::resource::{Access, Content, Dependency, Region, Resource};
         let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
@@ -7453,13 +7471,13 @@ impl LiveQueue {
         let images = LockedImages::new(self.shared.clone(), self.slot);
         let runs = match super::resolve::resident_runs(&arena, &images, region) {
             Ok(runs) => runs,
-            Err(why) => return Content::Unknown(why),
+            Err(why) => return cp_source_unready(op.at, bytes, why),
         };
         let access = Access::Gpu { op, usage: Use::TransferSrc };
         match arena.visibility().and_then(|visibility| visibility.check(access, region, &runs)) {
             Ok(Dependency::Ready) => Content::Plain,
-            Ok(_) => Content::Unknown("cp_copy_source_dependency_pending"),
-            Err(why) => Content::Unknown(why),
+            Ok(_) => cp_source_unready(op.at, bytes, CP_COPY_SOURCE_DEPENDENCY_PENDING),
+            Err(why) => cp_source_unready(op.at, bytes, why),
         }
     }
 
@@ -7859,6 +7877,45 @@ impl LiveDispatch {
     }
 }
 
+/// The history's answer for a CP copy whose source has a version this operation may not read yet (a writer the game did not order before the copy).
+const CP_COPY_SOURCE_DEPENDENCY_PENDING: &str = "cp_copy_source_dependency_pending";
+
+/// What a CP copy leaves in its destination when the history cannot prove its source (`why`): `Plain` and an unproven count for a missing
+/// proof (`cp_copy_source_dependency_pending` or a name of the P list), `Unknown(why)` for any other refusal.
+fn cp_source_unready(at: At, source: GuestRange, why: &'static str) -> super::resource::Content {
+    if why != CP_COPY_SOURCE_DEPENDENCY_PENDING && !super::resolve::carries(why) {
+        return super::resource::Content::Unknown(why);
+    }
+    let reason = super::issue::taint::TaintReason { kind: why.to_string(), addr: source.base, roots: Vec::new(), more: 0 };
+    refusal_census::note_unproven(at, refusal_census::Command::Cp, &[reason], refusal_census::take_blocker(&at, source.base));
+    super::resource::Content::Plain
+}
+
+/// The reasons a call that ran left in its taint book (`Unrun::taint`, owner G487: a command whose input had no proof runs on the game's memory
+/// as it is and the reasons are counted). Empty for a clean call, which costs one length check of an empty map.
+fn unproven_reasons(delta: &Unrun) -> Vec<super::issue::taint::TaintReason> {
+    if delta.taint.cmds.is_empty() {
+        return Vec::new();
+    }
+    delta.taint.cmds.values().flatten().cloned().collect()
+}
+
+/// Counts a call that ran with unproven inputs (`refusal_census::note_unproven`): by reason always, by root with the census on. A reason with
+/// no root command gets the history blocker the visibility check noted for its read (`take_blocker`). The call books exactly as a clean one
+/// (`book_command`): it raised no hole and noted no write as unrun. `extra`: a reason of the live wrapper's own (`draw_no_call_unproven`),
+/// counted as a call of its own.
+fn note_unproven_call(at: &At, command: refusal_census::Command, delta: &Unrun, extra: Option<&'static str>) {
+    let reasons = unproven_reasons(delta);
+    if !reasons.is_empty() {
+        let blocker = reasons.iter().filter(|r| r.roots.is_empty()).find_map(|r| refusal_census::take_blocker(at, r.addr));
+        refusal_census::note_unproven(*at, command, &reasons, blocker);
+    }
+    if let Some(kind) = extra {
+        let reason = super::issue::taint::TaintReason { kind: kind.to_string(), addr: at.packet, roots: Vec::new(), more: 0 };
+        refusal_census::note_unproven(*at, command, &[reason], None);
+    }
+}
+
 impl DispatchSink for LiveDispatch {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
         let sh = self.shared.clone();
@@ -7936,6 +7993,10 @@ impl DispatchSink for LiveDispatch {
                 || self.attachment_argument_source(d, why, &delta));
             let read = DISPLAY_READ.take().flatten().or_else(|| holes.1.and_then(dispatch_image_read));
             sh.trace_display_event(&self.images, *at, program, why, skipped, read, holes.1);
+        }
+        // A dispatch that ran with a reason in its taint book is counted unproven. It is a writer that ran: it books as a clean call.
+        if !skipped {
+            note_unproven_call(at, refusal_census::Command::Dispatch(program), &delta, None);
         }
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), refusal_census::Command::Dispatch(program), holes.1, why, skipped, None);
         self.probe_verdict(at, Some(program), if skipped { "refused" } else { "clean" }, if skipped { why } else { "-" }, holes.1, &delta);
@@ -8075,6 +8136,8 @@ impl LiveDraws {
         DISPLAY_READ.set(Some(None));
         let mut fallback = name::LIVE_DRAW_NOT_RUN;
         let mut skipped = true;
+        let mut recorded = false;
+        let mut no_call_unproven = false;
         let mut retried_forms = Vec::new();
         while let Some(SendDraw(draw)) = lane.as_mut() {
             let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
@@ -8117,14 +8180,10 @@ impl LiveDraws {
                 verdict = Verdict::Skip(why);
             }
             let recorded_call = live_draw::thread_calls_recorded() != calls_before;
-            let verdict = if verdict == Verdict::Done && !recorded_call && rec.claims.take_no_draw(at).is_none() {
-                let why = "draw_no_call_unproven";
-                delta.raise(why);
-                holes.hole(Hole::new(why, at.packet));
-                Verdict::Skip(why)
-            } else {
-                verdict
-            };
+            // (Owner G487) A draw the lane accepted that recorded no call and left no claim of its own ran with nothing to prove it drew: it is
+            // counted unproven by name, raises no unknown writer (it is a writer that ran) and stays `Done`.
+            no_call_unproven = verdict == Verdict::Done && !recorded_call && rec.claims.take_no_draw(at).is_none();
+            recorded = recorded_call;
             fallback = match verdict {
                 Verdict::Skip(n) | Verdict::SkipDetail(n, _) => n,
                 Verdict::Done => named,
@@ -8141,6 +8200,21 @@ impl LiveDraws {
         }
         // The census count (`lr::count`): a draw with no lane to run it is a refused draw too (`skipped` starts true).
         count::note_draw(!skipped);
+        // A draw that ran with a reason in its taint book (or with no call to show for it) is counted unproven; it books as a clean call.
+        if !skipped {
+            note_unproven_call(&at, refusal_census::Command::Draw, &delta, no_call_unproven.then_some(name::DRAW_NO_CALL_UNPROVEN));
+        }
+        // The title draw site that made the draw (`DS_LIVE_REFUSAL_CENSUS=1`, diagnostic: `draw_sites::token_outcome`).
+        if refusal_census::enabled() {
+            let outcome = if skipped {
+                draw_sites::SiteOutcome::Refused(fallback)
+            } else if recorded {
+                draw_sites::SiteOutcome::Recorded
+            } else {
+                draw_sites::SiteOutcome::NoCall
+            };
+            draw_sites::token_outcome(c.at, outcome);
+        }
         drop(lane);
         // An open draw group still draws into its surfaces after this call: it keeps them pinned until the lane closes (a dispatch on
         // the gfx queue, the flip), so no other queue makes one larger or replaces it under the group.
@@ -8358,8 +8432,9 @@ fn wait_cpu_output(
 }
 // ---------------------------------------------------------------------------------------------
 
-/// How a hook's check ended. `NoWriter` and `Done` hand the game the value it reads; every other outcome is a STOP (`refuse_cpu_read`):
-/// the game is given no value.
+/// How a hook's check ended. `NoWriter` and `Done` hand the game the value it reads; every other outcome is logged and counted by
+/// `refuse_cpu_read` and the hook returns to its caller, which reads the memory as it is (owner G485). Only `DS_LIVE_CPU_READ_STOP=1`
+/// makes it a STOP, the end of the session, for diagnosis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
     /// No pending native write meets the range, no note over it and no unknown writer: the readers had taken every earlier submission.
@@ -8381,7 +8456,7 @@ pub enum Wait {
 }
 
 impl Wait {
-    /// The refusal's name when the outcome is a STOP.
+    /// The refusal's name when the outcome is not `NoWriter` or `Done` (what `refuse_cpu_read` logs and counts it as).
     pub fn stop_name(&self) -> Option<&'static str> {
         match self {
             Wait::NoWriter | Wait::Done => None,
@@ -8911,58 +8986,175 @@ fn stop_activity(flip: u64) -> String {
     )
 }
 
-/// A CPU read of GPU output that the rule refuses (`Hooks::wait_for_writers`): the game is handed no value. Writes the STOP line and the
-/// heap watch's report, marks the native submit fatal, and ends the session through the process's fatal path; the calling thread never
-/// returns. Called by a hook on a game thread, with the outcome that is not `NoWriter` or `Done`.
-pub fn refuse_cpu_read(site: u64, start: u64, len: u64, wait: Wait) -> ! {
-    let flip = crate::gpu::FRAMES.load(Ordering::Relaxed);
+/// What `refuse_cpu_read` gives back to the hook that asked: the game's read carries on (owner G485, 12-14: "I think we should let it carry
+/// on"). Each hook asks for the type it needs: nothing (the title's readback helper) or the cull-read walk's result code.
+pub trait CarriedOn {
+    fn carried_on() -> Self;
+}
+
+impl CarriedOn for () {
+    fn carried_on() {}
+}
+
+/// The walk's code for "nothing was pending": the game reads the memory as it is.
+impl CarriedOn for Option<u64> {
+    fn carried_on() -> Self {
+        Some(crate::gpu::native_observe::visibility::NO_PENDING)
+    }
+}
+
+/// CPU reads of GPU output that carried on, by the stop's name: the writer's output was never run (`cpu_read_of_unrun_output`), the writer did not
+/// finish within `gpu_stall` (`readback_wait_timeout`), a queue's reader had not taken the game's submissions (`readback_reader_behind`).
+struct CpuReadCounts([AtomicU64; 3]);
+
+impl CpuReadCounts {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 3])
+    }
+
+    /// Counts one read by the stop's name. The count of that name, this read included.
+    fn note(&self, stop: &str) -> u64 {
+        let slot = match stop {
+            name::READBACK_WAIT_TIMEOUT => 1,
+            name::READBACK_READER_BEHIND => 2,
+            _ => 0,
+        };
+        self.0[slot].fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn counts(&self) -> [u64; 3] {
+        std::array::from_fn(|i| self.0[i].load(Ordering::Relaxed))
+    }
+
+    fn row(&self) -> String {
+        let [writer, timeout, behind] = self.counts();
+        format!(
+            "cpu_read_unrun={} cpu_read_unrun_writer={writer} cpu_read_unrun_timeout={timeout} cpu_read_unrun_reader_behind={behind}",
+            writer.saturating_add(timeout).saturating_add(behind)
+        )
+    }
+}
+
+static CPU_READS: CpuReadCounts = CpuReadCounts::new();
+
+/// Reads of each stop name that get their one-line report (the first ones, then every power of two), and the first that get the whole report.
+const CPU_READ_LINES_FIRST: u64 = 8;
+const CPU_READ_REPORT_FIRST: u64 = 2;
+
+/// `DS_LIVE_CPU_READ_STOP=1` (diagnosis, off by default): a CPU read of unrun GPU output ends the session, as it did before owner G485.
+fn cpu_read_stop_wanted() -> bool {
+    static STOP: OnceLock<bool> = OnceLock::new();
+    *STOP.get_or_init(|| std::env::var("DS_LIVE_CPU_READ_STOP").as_deref() == Ok("1"))
+}
+
+/// A CPU read of GPU output that the rule refuses (`Hooks::wait_for_writers`: its writer was never run, did not finish in time, or a queue's reader
+/// is behind). Owner G485 (12-14, "I think we should let it carry on"): the read is counted (`cpu_read_unrun`, by name), its report is logged
+/// and the game goes on, reading the memory as it is: a writer the engine skipped has written nothing the CPU could wait for, so the bytes are
+/// the game's own. The STOP line is `NFRAME LIVE CPU_READ_UNRUN n=<count of this name> <name> site ...` (the same fields as the old STOP line):
+/// the first `CPU_READ_LINES_FIRST` reads of a name and then every power of two get a line, the first `CPU_READ_REPORT_FIRST` the whole report
+/// (witness, census rows, observation rows, heap watch). With `DS_LIVE_REFUSAL_CENSUS=1` every read is also counted in the unproven census,
+/// rooted at the command whose output it reads. `DS_LIVE_CPU_READ_STOP=1` restores the old end of the session (STOP line, heap watch, the
+/// process's fatal path) for diagnosis.
+/// Called by a hook on a game thread, with the outcome that is not `NoWriter` or `Done`. Cost: one relaxed add and one thread-local take;
+/// the line, the ring lock and the census only for the reads named above or with the census on.
+pub fn refuse_cpu_read<T: CarriedOn>(site: u64, start: u64, len: u64, wait: Wait) -> T {
+    cpu_read_unrun(&CPU_READS, site, start, len, wait, cpu_read_stop_wanted());
+    T::carried_on()
+}
+
+/// A carried read, counted in the census beside the commands that ran on inputs nothing proved: its root is the command whose output it reads
+/// (the ring's newest writer of the range), a CP operation as `Unrun::NO_CMD`, none when the ring knows no writer.
+fn note_cpu_read_unproven(stop: &'static str, site: u64, start: u64, writer: Option<&Refused>) {
+    let kind = if stop == name::CPU_READ_OF_UNRUN_OUTPUT { "cpu_read_unrun" } else { stop };
+    let roots: Vec<u64> = writer
+        .map(|w| if w.queue == CP_QUEUE { Unrun::NO_CMD } else { command_key(w.queue, w.seq) })
+        .into_iter()
+        .collect();
+    let reason = super::issue::taint::TaintReason { kind: kind.to_string(), addr: start, roots, more: 0 };
+    refusal_census::note_unproven(At { queue: CP_QUEUE, submit: 0, packet: site, seq: 0 }, refusal_census::Command::CpuRead, &[reason], None);
+}
+
+/// `refuse_cpu_read` over its own counts and with the choice of ending the session given (the tests give both).
+fn cpu_read_unrun(counts: &CpuReadCounts, site: u64, start: u64, len: u64, wait: Wait, stop: bool) {
+    let stop_name = wait.stop_name().unwrap_or(name::CPU_READ_OF_UNRUN_OUTPUT);
+    let seen = counts.note(stop_name);
+    // This read's witness (`mask_word_stop`) is the thread's and belongs to this read only: taken whatever follows.
     let witness = mask_word_stop::take(start, len, wait);
-    let (line, writer, unknown_records, census) = match GLOBAL.get().and_then(|g| g.as_ref().ok()) {
+    let census = refusal_census::enabled();
+    let loud = stop || seen <= CPU_READ_LINES_FIRST || seen.is_power_of_two();
+    if !loud && !census {
+        return;
+    }
+    let full = stop || seen <= CPU_READ_REPORT_FIRST;
+    let phase = if stop { "cpu_stop" } else { "cpu_read_unrun" };
+    let flip = crate::gpu::FRAMES.load(Ordering::Relaxed);
+    let (line, writer, unknown_records, census_snapshot) = match GLOBAL.get().and_then(|g| g.as_ref().ok()) {
         Some(g) => {
             let ring = g.shared.ring.lock();
             let writer = match wait {
                 Wait::UnrunWriter { rseq, .. } => ring.get(rseq).copied(),
-                Wait::UnknownWriter { rseq, .. } if witness.is_some() => ring.get(rseq).copied(),
+                Wait::UnknownWriter { rseq, .. } if witness.is_some() || census => ring.get(rseq).copied(),
                 _ => None,
             };
-            let unknown = witness.as_ref().map_or([None; MAX_QUEUES], |w| w.unknown_records(&ring));
-            (stop_line(site, start, len, &wait, &ring, flip), writer, unknown, refusal_census::Snapshot::take(&ring))
+            let unknown = if full { witness.as_ref().map_or([None; MAX_QUEUES], |w| w.unknown_records(&ring)) } else { [None; MAX_QUEUES] };
+            if census {
+                note_cpu_read_unproven(stop_name, site, start, writer.as_ref());
+            }
+            let line = if loud { stop_line(site, start, len, &wait, &ring, flip) } else { String::new() };
+            (line, writer, unknown, if full { refusal_census::Snapshot::take(&ring) } else { None })
         }
-        None => (stop_line(site, start, len, &wait, &RefusedRing::default(), flip), None, [None; MAX_QUEUES], None),
+        None => {
+            let line = if loud { stop_line(site, start, len, &wait, &RefusedRing::default(), flip) } else { String::new() };
+            (line, None, [None; MAX_QUEUES], None)
+        }
     };
-    let mut report = format!("{line}\n{}\n", stop_activity(flip));
-    if let Some(witness) = witness {
-        report.push_str(&witness.line(site, writer.as_ref()));
-        report.push('\n');
-        if let Some(row) = witness.unknown_line(site, &unknown_records, writer.as_ref()) {
+    if !loud {
+        return;
+    }
+    let mut report = if stop {
+        format!("{line}\n{}\n", stop_activity(flip))
+    } else {
+        let rest = line.strip_prefix("NFRAME LIVE STOP ").unwrap_or(&line);
+        format!("NFRAME LIVE CPU_READ_UNRUN n={seen} {rest}\n{}\n", stop_activity(flip).replace("phase=cpu_stop", "phase=cpu_read_unrun"))
+    };
+    if full {
+        if let Some(witness) = witness {
+            report.push_str(&witness.line(site, writer.as_ref()));
+            report.push('\n');
+            if let Some(row) = witness.unknown_line(site, &unknown_records, writer.as_ref()) {
+                report.push_str(&row);
+                report.push('\n');
+            }
+        }
+        if matches!(wait, Wait::UnrunWriter { .. }) && let Some(extra) = writer.and_then(|r| super::draw::alias_draw::stop(&r, start, len)) {
+            report.push_str(&extra);
+            report.push('\n');
+        }
+        if let Some(snapshot) = census_snapshot {
+            for row in snapshot.rows(phase) {
+                report.push_str(&row);
+                report.push('\n');
+            }
+        } else if census {
+            report.push_str(&format!("NFRAME LIVE CENSUS phase={phase} state=unavailable reason=no_live_ring\n"));
+        }
+        for row in count::observation_rows(phase, false) {
             report.push_str(&row);
             report.push('\n');
         }
+        crate::heapwatch::report(&mut report);
     }
-    if matches!(wait, Wait::UnrunWriter { .. }) && let Some(extra) = writer.and_then(|r| super::draw::alias_draw::stop(&r, start, len)) {
-        report.push_str(&extra);
-        report.push('\n');
-    }
-    if let Some(snapshot) = census {
-        for row in snapshot.rows("cpu_stop") {
-            report.push_str(&row);
-            report.push('\n');
+    if stop {
+        if let Some(h) = HOOKS.get() {
+            h.spine.stop_session(stop_name);
         }
-    } else if refusal_census::enabled() {
-        report.push_str("NFRAME LIVE CENSUS phase=cpu_stop state=unavailable reason=no_live_ring\n");
+        end_session(&report);
     }
-    for row in count::observation_rows("cpu_stop", false) {
-        report.push_str(&row);
-        report.push('\n');
-    }
-    crate::heapwatch::report(&mut report);
-    if let Some(h) = HOOKS.get() {
-        h.spine.stop_session(wait.stop_name().unwrap_or(name::CPU_READ_OF_UNRUN_OUTPUT));
-    }
-    end_session(&report)
+    crate::warn!("{report}");
 }
 
-/// The end of the session (a test sees the text as a panic).
+/// The end of the session (a test sees the text as a panic). Reached only by `DS_LIVE_CPU_READ_STOP=1`, the diagnosis switch of
+/// `refuse_cpu_read`; a lost device ends its session by its own path (`report_gpu_refusal_census`, the spine's stop).
 #[cfg(not(test))]
 fn end_session(report: &str) -> ! {
     crate::fatal_report(report);
@@ -9006,13 +9198,29 @@ pub fn locks_row() -> Option<String> {
     GLOBAL.get().and_then(|g| g.as_ref().ok()).map(|g| g.shared.locks_row())
 }
 
+/// `DS_LIVE_REFUSAL_CENSUS=1` (diagnosis, off by default): the census of refusals and of the commands that ran unproven by root, and the title
+/// draw-site token (`draw_sites::token_*`, which `agc_cmd::register` reads at startup to serve the draw imports through its wrappers).
+pub fn refusal_census_requested() -> bool {
+    refusal_census::enabled()
+}
+
 /// Cumulative opt-in rows, outside the ordinary status and acceptance fields.
 pub(super) fn refusal_census_rows() -> Vec<String> {
+    // Always on: the commands that ran on inputs nothing proved, counted by reason (`NFRAME LIVE unproven`, owner G487). A line of its own: the
+    // status prints one log line a row, and the pass lines grep it from the start of a line.
+    let mut rows: Vec<String> = refusal_census::unproven_row().into_iter().collect();
     let Some(g) = GLOBAL.get().and_then(|g| g.as_ref().ok()).filter(|g| g.shared.refusal_census) else {
-        return Vec::new();
+        return rows;
     };
-    let snapshot = refusal_census::Snapshot::take(&g.shared.ring.lock());
-    snapshot.map_or_else(Vec::new, |snapshot| snapshot.rows("status"))
+    {
+        let ring = g.shared.ring.lock();
+        if let Some(snapshot) = refusal_census::Snapshot::take(&ring) {
+            rows.extend(snapshot.rows("status"));
+        }
+        rows.extend(refusal_census::unproven_rows(&ring));
+    }
+    rows.extend(draw_sites::token_rows());
+    rows
 }
 
 /// Device loss can be raised while engine locks are held. Snapshot the ring only if immediately available.
@@ -9054,7 +9262,7 @@ pub fn row() -> Option<String> {
     let writers = format!(" writer_links={} writer_link_ms={} refused_ring={ring_n} writer_book={img_n} writer_book_dropped={img_dropped}", LINKS.load(Ordering::Relaxed), LINK_NS.load(Ordering::Relaxed) / 1_000_000);
     let rings = GLOBAL.get().and_then(|g| g.as_ref().ok()).and_then(|g| g.shared.rings.get().map(|r| format!(" {}", r.row()))).unwrap_or_else(|| " live_rings none".to_string());
     let probe = if crate::heapprobe::on() { format!(" {} {}", crate::heapprobe::world_sites_text(), crate::heapprobe::uaf_summary()) } else { String::new() };
-    HOOKS.get().map(|h| h.row() + &misses + &images + &writers + &rings + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} decommit_bytes_widened={widened} images_freed={freed} images_waiting={waiting}{staging} {arrays}") + " " + &super::wwprobe::row() + &probe + &format!(" draws_done={} draws_refused={} draws_recorded={} draws_done_no_draw_call={} ", DRAWS_DONE.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed), DRAWS_RECORDED.load(Ordering::Relaxed), DRAWS_NO_DRAW_CALL.load(Ordering::Relaxed)) + &live_draw::row() + &super::targets::db_reserved_seen_row() + &crate::gpu::native_pass::direct::part::fsr_row() + &super::images::prt_fault_row() + &super::images::prt_scratch_row() + " " + &super::livepresent::row() + " " + &cost_row()).map(stream_row::join)
+    HOOKS.get().map(|h| h.row() + &misses + &images + &writers + &rings + &format!(" word_book_overflow={word_overflow} surfaces_retired={buried} surfaces_retired_by_decommit={by_decommit} decommit_ranges_dropped={dropped} decommit_bytes_widened={widened} images_freed={freed} images_waiting={waiting}{staging} {arrays}") + " " + &super::wwprobe::row() + &probe + &format!(" draws_done={} draws_refused={} draws_recorded={} draws_done_no_draw_call={} {} ", DRAWS_DONE.load(Ordering::Relaxed), DRAWS_REFUSED.load(Ordering::Relaxed), DRAWS_RECORDED.load(Ordering::Relaxed), DRAWS_NO_DRAW_CALL.load(Ordering::Relaxed), CPU_READS.row()) + &live_draw::row() + &super::targets::db_reserved_seen_row() + &crate::gpu::native_pass::direct::part::fsr_row() + &super::images::prt_fault_row() + &super::images::prt_scratch_row() + " " + &super::livepresent::row() + " " + &cost_row()).map(stream_row::join)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -9347,6 +9555,9 @@ fn build(
     super::images::depth_restore::prepare();
     let mut images = super::images::NativeImages::new();
     ImageStore::set_live_retire(&mut images);
+    // Owner G487: a command whose input has no proof runs on the game's memory as it is. The store's owed-read arms read what memory holds
+    // (never a stand-in) and a level it never wrote is uploaded once from memory.
+    ImageStore::set_carry(&mut images, true);
     // Each upload's host staging is freed once its queue's timeline has passed it (`images::stagingretire`), not when the store goes.
     let staging = super::images::stagingretire::StagingBook::new(spine.clone());
     images.set_live_staging(staging.clone());
@@ -11865,6 +12076,72 @@ mod tests {
         assert_eq!(h2.slow.load(Ordering::Relaxed), 0, "an empty book and no writer take no slow path");
     }
 
+    // ---- owner G487: a command whose input has no proof runs, and is counted by reason and root ----
+
+    #[test]
+    fn unproven_a_tainted_call_that_ran_books_no_ring_entry_and_counts_one_command() {
+        let r = Rig::new(true);
+        let sh = &r.queue.shared;
+        let reader = at(64, 0x10, 5);
+        let root = at(64, 0x08, 2).cmd();
+        let mut d = Unrun { cmd: reader.seq, ..Unrun::default() };
+        d.taint.note("unrun_writer_read", 0x4000, &[root]);
+        d.taint.note("read_before_write", 0x5000, &[]);
+        assert!(d.taint.finish(reader.cmd()));
+        let reasons = unproven_reasons(&d);
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        // The call ran (`skipped` false): it books as a clean one. No hole, no refused entry, no unknown writer.
+        sh.book_command(&[], &[], &d, r.slot, &r.spine, Some(&reader), refusal_census::Command::Dispatch(7), None, "clean", false, None);
+        assert_eq!(sh.ring.lock().sizes().0, 0, "a call that ran leaves no refused entry");
+        assert!(r.arena.words.quiet(), "a call that ran notes no unrun write");
+        // The count: one command, each reason once, by kind.
+        let mut book = refusal_census::UnprovenBook::default();
+        book.note(false, reader, refusal_census::Command::Dispatch(7), &reasons, None);
+        let row = book.row().expect("a row");
+        assert!(row.starts_with("NFRAME LIVE unproven total=1 draws=0 dispatches=1 cp=0 cpu_read=0 "), "{row}");
+        assert!(row.contains("unrun_writer_read=1") && row.contains("read_before_write=1"), "{row}");
+    }
+
+    #[test]
+    fn unproven_a_clean_call_has_no_reasons_and_counts_nothing() {
+        let d = Unrun { cmd: 5, ..Unrun::default() };
+        assert!(unproven_reasons(&d).is_empty());
+        let mut book = refusal_census::UnprovenBook::default();
+        book.note(true, at(64, 0x10, 5), refusal_census::Command::Draw, &unproven_reasons(&d), None);
+        assert!(book.row().is_none(), "nothing ran unproven: no row");
+    }
+
+    #[test]
+    fn unproven_a_copy_of_a_source_with_no_proof_is_plain_and_any_other_refusal_stays_unknown() {
+        use super::super::resource::Content;
+        let source = GuestRange { base: BASE + 0x4000, len: 0x100 };
+        let copy = at(CP_QUEUE, 0x20, 7);
+        // The pending dependency is a missing proof: the copy ran and its destination holds the source's bytes.
+        assert_eq!(cp_source_unready(copy, source, CP_COPY_SOURCE_DEPENDENCY_PENDING), Content::Plain);
+        // A refusal that is no missing proof keeps its name.
+        assert_eq!(cp_source_unready(copy, source, "resource_range_unbacked_for_test"), Content::Unknown("resource_range_unbacked_for_test"));
+    }
+
+    #[test]
+    fn unproven_a_draw_with_no_call_is_counted_by_its_own_name_and_never_a_hole() {
+        // The wrapper's reason is its own; it names no root and raises nothing.
+        let at = at(64, 0x44, 9);
+        let d = Unrun { cmd: at.seq, ..Unrun::default() };
+        assert!(unproven_reasons(&d).is_empty(), "the call's own taint book is empty");
+        let reason = super::issue::taint::TaintReason { kind: name::DRAW_NO_CALL_UNPROVEN.to_string(), addr: at.packet, roots: Vec::new(), more: 0 };
+        let mut book = refusal_census::UnprovenBook::default();
+        book.note(false, at, refusal_census::Command::Draw, &[reason], None);
+        let row = book.row().expect("a row");
+        assert!(row.contains("draw_no_call_unproven=1") && row.contains("draws=1"), "{row}");
+    }
+
+    #[test]
+    fn unproven_the_status_always_carries_the_cpu_read_counts_and_the_stop_switch_is_off_by_default() {
+        let counts = CpuReadCounts::new();
+        assert_eq!(counts.row(), "cpu_read_unrun=0 cpu_read_unrun_writer=0 cpu_read_unrun_timeout=0 cpu_read_unrun_reader_behind=0");
+        assert!(!cpu_read_stop_wanted() || std::env::var("DS_LIVE_CPU_READ_STOP").as_deref() == Ok("1"));
+    }
+
     // ---- the chain a STOP names: a reader of a surface or range is followed to the command that would have written its input ----
 
     fn first(name: &'static str, addr: u64) -> Option<First> {
@@ -13585,9 +13862,43 @@ mod tests {
         assert_eq!(w, Wait::TimedOut);
         assert_eq!(w.stop_name(), Some("readback_wait_timeout"));
         // The refusal ends the session: in a test build the end is a panic that carries the report; the call never returns.
-        let caught = std::panic::catch_unwind(|| refuse_cpu_read(0xa1f020, 0x4_0000_1000, 0x40, Wait::TimedOut));
-        let msg = *caught.expect_err("refuse_cpu_read returned").downcast::<String>().unwrap();
+        let counts = CpuReadCounts::new();
+        let caught = std::panic::catch_unwind(|| cpu_read_unrun(&counts, 0xa1f020, 0x4_0000_1000, 0x40, Wait::TimedOut, true));
+        let msg = *caught.expect_err("the diagnosis switch returned").downcast::<String>().unwrap();
         assert!(msg.starts_with("NFRAME LIVE STOP readback_wait_timeout site eboot+0xa1f020 range 0x400001000+0x40"), "{msg}");
+        assert_eq!(counts.counts(), [0, 1, 0]);
+    }
+
+    #[test]
+    fn cpu_read_unrun_returns_to_the_caller_and_counts_one_by_name() {
+        // G485: a CPU read of unrun GPU output logs and carries on. Every wait outcome that was a STOP comes back, and each is counted by its own name.
+        let counts = CpuReadCounts::new();
+        for wait in [Wait::UnrunWriter { rseq: 3, slot: 0 }, Wait::UnknownWriter { rseq: 4, slot: 0 }, Wait::ResourceRefused("resource_cpu_dependency_pending")] {
+            cpu_read_unrun(&counts, 0xa1f020, 0x4_0000_1000, 0x40, wait, false);
+        }
+        cpu_read_unrun(&counts, 0xa1f020, 0x4_0000_1000, 0x40, Wait::TimedOut, false);
+        cpu_read_unrun(&counts, 0xa1f020, 0x4_0000_1000, 0x40, Wait::ReaderBehind, false);
+        cpu_read_unrun(&counts, 0xa1f020, 0x4_0000_1000, 0x40, Wait::ReaderBehind, false);
+        assert_eq!(counts.counts(), [3, 1, 2]);
+        assert_eq!(counts.row(), "cpu_read_unrun=6 cpu_read_unrun_writer=3 cpu_read_unrun_timeout=1 cpu_read_unrun_reader_behind=2");
+        // The caller's type gives the value: nothing, or the cull-read walk's "nothing pending" code.
+        let nothing: () = refuse_cpu_read(0xa1f020, 0x4_0000_1000, 0x40, Wait::ReaderBehind);
+        let walk: Option<u64> = refuse_cpu_read(0xa1f020, 0x4_0000_1000, 0x40, Wait::ReaderBehind);
+        assert_eq!(nothing, ());
+        assert_eq!(walk, Some(crate::gpu::native_observe::visibility::NO_PENDING));
+    }
+
+    #[test]
+    fn cpu_read_unrun_logs_the_first_reads_of_a_name_and_then_the_powers_of_two() {
+        // Counted always; a line (and the ring lock) only for the first CPU_READ_LINES_FIRST of a name and then every power of two.
+        let loud = |seen: u64| seen <= CPU_READ_LINES_FIRST || seen.is_power_of_two();
+        let lines: Vec<u64> = (1..=70).filter(|&n| loud(n)).collect();
+        assert_eq!(lines, [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64]);
+        // Nothing was seen for another name: its count starts at one.
+        let counts = CpuReadCounts::new();
+        assert_eq!(counts.note(name::READBACK_WAIT_TIMEOUT), 1);
+        assert_eq!(counts.note(name::READBACK_WAIT_TIMEOUT), 2);
+        assert_eq!(counts.note(name::CPU_READ_OF_UNRUN_OUTPUT), 1);
     }
 
     #[test]

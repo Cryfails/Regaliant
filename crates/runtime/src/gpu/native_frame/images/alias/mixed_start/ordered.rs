@@ -54,6 +54,57 @@ fn fill_buffer(arena: &dyn Arena, range: GuestRange, recorded: issue::seam::Reco
     (arena.locate(range).ok()? == current).then_some(current)
 }
 
+/// How many halvings one cell's `locate` may take (`carry_cell_pieces`): a cell the arena spreads over several buffers is read in at most this many pieces.
+const CARRY_LOCATE_BUDGET: u32 = 64;
+
+/// G487 carry (unit N2c): `[a, b)` placed in the arena in as few pieces as it takes. The whole range when the arena places it; else the two halves,
+/// each tried the same way, so a range the arena spreads over several buffers (or over buffers with a gap no byte lies in) is read piece by piece, the way
+/// a buffer copy of several regions does. False: some single byte is not placed, or the budget ran out. Pure; cost: at most `CARRY_LOCATE_BUDGET` extra lookups.
+fn locate_pieces(arena: &dyn Arena, a: u64, b: u64, out: &mut Vec<(u64, BufRef)>, budget: &mut u32) -> bool {
+    if a >= b {
+        return true;
+    }
+    if let Ok(buf) = arena.locate(GuestRange { base: a, len: b - a }) {
+        out.push((a, buf));
+        return true;
+    }
+    if b - a < 2 || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let mid = a + (b - a) / 2;
+    locate_pieces(arena, a, mid, out, budget) && locate_pieces(arena, mid, b, out, budget)
+}
+
+/// G487 carry (unit N2c): where the bytes of the cell `[lo, hi)` are read from, in address order: (first byte, length, Some(arena buffer) or None for a part
+/// the save names non-resident). A non-resident part has no memory behind it, so it takes the device's value, zero (owner G391, the value a strict device
+/// gives a non-resident region, as a dense image's creation takes it), by a buffer fill in the scratch; every other part is copied byte for byte from the
+/// arena's buffer (a copy of a buffer has no alignment rule). None: a part the arena does not place at all, or a non-resident part a fill of words cannot
+/// cover (its edges are not multiples of four bytes). Pure; cost: the cell's `non_resident_spans` and at most `CARRY_LOCATE_BUDGET` lookups.
+fn carry_cell_pieces(arena: &dyn Arena, lo: u64, hi: u64) -> Option<Vec<(u64, u64, Option<BufRef>)>> {
+    let whole = GuestRange { base: lo, len: hi.checked_sub(lo)? };
+    let spans = if arena.non_resident(whole) { arena.non_resident_spans(whole) } else { Vec::new() };
+    let mut out: Vec<(u64, u64, Option<BufRef>)> = Vec::new();
+    let mut budget = CARRY_LOCATE_BUDGET;
+    let mut cursor = lo;
+    for (x, y) in spans.into_iter().chain(std::iter::once((hi, hi))) {
+        let (x, y) = (x.max(cursor), y.min(hi));
+        let mut placed = Vec::new();
+        if !locate_pieces(arena, cursor, x.max(cursor), &mut placed, &mut budget) {
+            return None;
+        }
+        out.extend(placed.into_iter().map(|(at, buf)| (at, buf.len, Some(buf))));
+        if x < y {
+            if (x | y) & 3 != 0 {
+                return None;
+            }
+            out.push((x, y - x, None));
+        }
+        cursor = cursor.max(y);
+    }
+    Some(out)
+}
+
 #[derive(Debug)]
 pub(in crate::gpu::native_frame::images) struct OrderedAliasTransfer {
     transfer: Transfer,
@@ -115,6 +166,29 @@ impl OrderedAliasTransfer {
             Proof::Backing { range, ref recorded } => fill_buffer(arena, range, **recorded).is_some(),
             Proof::Located { range, buf } => arena.locate(range).ok() == Some(buf),
             Proof::Carried => true,
+        }) && arena.clip_epoch() == Some(epoch)
+    }
+}
+
+impl OrderedAliasTransfer {
+    /// G487 carry (unit N2c): `current` where an order receipt that no longer matches is no reason to stop. A receipt (`Proof::Cell`, `Proof::Fill`) says
+    /// the bytes were ordered when the plan was made; the copy reads the arena and the images as they stand when it is recorded, in queue order, so the
+    /// bytes are the game's own whatever the receipt now says (counted, `ORDERED_ALIAS_STATE_OWED`). What stays is where the bytes are found: the
+    /// mapping epoch, the pins, and every buffer a piece is copied from (`Located`, `Backing`): a buffer that moved would be read at the wrong place,
+    /// and no PC way reads memory from where it no longer is. Pure.
+    fn current_carry(&self, arena: &dyn Arena) -> bool {
+        let Some(epoch) = arena.clip_epoch() else {
+            return false;
+        };
+        if self.dense.as_ref().is_some_and(|d| !d.current(arena, epoch.1))
+            || self.pins.iter().any(|p| !p.current(arena, epoch.1))
+        {
+            return false;
+        }
+        self.proofs.iter().all(|p| match *p {
+            Proof::Cell { .. } | Proof::Fill { .. } | Proof::Carried => true,
+            Proof::Backing { range, ref recorded } => fill_buffer(arena, range, **recorded).is_some(),
+            Proof::Located { range, buf } => arena.locate(range).ok() == Some(buf),
         }) && arena.clip_epoch() == Some(epoch)
     }
 }
@@ -553,8 +627,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
             RefillProbe::at(&mut probe, "target_backing");
-            if arena.non_resident(range) || arena.save_hole(range).is_some() || !self.alias_transfer_aux_clear(range) {
+            // A byte of a save's hole (a replay only: a live arena names none) is no byte of the game's: nothing exists there to read.
+            if arena.save_hole(range).is_some() {
                 return None;
+            }
+            // Unit N2c, G487 carry: a cell over non-resident memory, or over bytes another surface's metadata or a depth image's stencil plane holds, is not
+            // a refusal. The pieces of the home table are not walked (they cannot say what a non-resident byte or an auxiliary byte holds): the cell is
+            // made the way a PC engine reads memory, the holders of its bytes written back oldest first, then the arena read (the resident parts byte for
+            // byte, the non-resident parts as the device's zero), counted. Strict and replays refuse as before.
+            let force_whole = arena.non_resident(range) || !self.alias_transfer_aux_clear(range);
+            if force_whole {
+                if !carry {
+                    return None;
+                }
+                state_owed = true;
             }
             // A mapping no pin proves: the memory is the game's as it is mapped now (the pins' own refusal names stay the strict answer).
             if (arena.prt_region(range) && dense.is_none() && dst.sparse.is_none()) || arena.unordered_sparse_map(range, false) {
@@ -569,6 +655,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // written back to the arena, oldest write first (`carry_holders`), and the cell reads the arena. Strict and replays stop at the first piece as before.
             let mark = carry.then(|| (proofs.len(), reads.len(), fills.len(), newer.len(), plain.len(), pins.len(), sources.clone(), scratch_base, carried));
             let walked: Option<()> = (|| -> Option<()> {
+                if force_whole {
+                    return None;
+                }
                 let mut cursor = lo;
                 let target_cell = BTreeSet::from([key]);
                 for (a, b, home, home_stamp) in ledger.homes.pieces(lo, hi) {
@@ -817,10 +906,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 scratch_base = sb;
                 carried = was_carried;
                 RefillProbe::at(&mut probe, "carry_written_back");
-                let whole = GuestRange { base: lo, len: hi - lo };
-                let buf = arena.locate(whole).ok().filter(|r| (r.offset | r.len) & 3 == 0)?;
-                reads.push((lo, buf));
-                proofs.push(Proof::Located { range: whole, buf });
+                // The cell's bytes as the arena holds them after the write-backs, in the pieces the arena places them in (`carry_cell_pieces`).
+                for (at, len, buf) in carry_cell_pieces(arena, lo, hi)? {
+                    match buf {
+                        Some(buf) => {
+                            reads.push((at, buf));
+                            proofs.push(Proof::Located { range: GuestRange { base: at, len }, buf });
+                        }
+                        None => {
+                            fills.push((at, len, 0));
+                            proofs.push(Proof::Carried);
+                        }
+                    }
+                }
                 holders.extend(self.carry_holders(&near, (lo, hi)));
                 carried = true;
             }
@@ -846,7 +944,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         transfer.arena_fills.extend(fills.into_iter().map(|(at, len, word)| (at - scratch_base, len, word)));
         for (at, buf) in reads {
             let dst_offset = at.checked_sub(scratch_base)?;
-            if dst_offset & 3 != 0 || dst_offset.checked_add(buf.len)? > transfer.guest_len {
+            // A copy of a buffer has no alignment rule (Vulkan, vkCmdCopyBuffer): under carry a piece at any byte is placed where it lies (unit N2c). The fills and
+            // the receipted pieces of the strict plan are words and stay four byte aligned.
+            if (dst_offset & 3 != 0 && !carry) || dst_offset.checked_add(buf.len)? > transfer.guest_len {
                 return None;
             }
             transfer.arena_copies.entry(buf.buffer).or_default().push(vk::BufferCopy {
@@ -1025,8 +1125,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for r in &work.writebacks {
             let _ = self.sync_to_arena_of(io, *r);
         }
-        if !self.record_mixed_start(io, &work.transfer, |arena| work.current(arena))? {
+        // Unit N2c: under carry a receipt that no longer matches is counted (below), the copy is recorded; strict and replays need every receipt.
+        let receipts_current = std::cell::Cell::new(true);
+        let recorded = self.record_mixed_start(io, &work.transfer, |arena| {
+            if carry {
+                receipts_current.set(work.current(arena));
+                work.current_carry(arena)
+            } else {
+                work.current(arena)
+            }
+        })?;
+        if !recorded {
             return Err(name::IMAGE_UPLOAD);
+        }
+        if !receipts_current.get() {
+            state_owed = true;
         }
         if work.carried {
             self.stand_note(ORDERED_ALIAS_OWED, work.target, name::IMAGE_TWO_HOMES);
@@ -1584,6 +1697,124 @@ mod tests {
         assert!(!plain.carried && plain.transfer.arena_reads.is_empty());
         f.s.active.surfaces.clear();
         g.s.active.surfaces.clear();
+    }
+
+    /// An arena over the fixture's `Resident` whose memory has a non-resident span (no byte there, and no buffer a range over it can be located in) and
+    /// whose buffer offset can be set (a piece the arena places at any byte).
+    struct Holey {
+        inner: Resident,
+        hole: Option<GuestRange>,
+        offset: u64,
+    }
+
+    impl Arena for Holey {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            use ash::vk::Handle;
+            if self.non_resident(r) {
+                return Err("non_resident");
+            }
+            Ok(BufRef { buffer: vk::Buffer::from_raw(17), offset: self.offset + (r.base - 0x1000_0000), len: r.len })
+        }
+        fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> {
+            panic!("device composition has no CPU read")
+        }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> {
+            None
+        }
+        fn clip_epoch(&self) -> Option<(u64, u64, u64)> {
+            Some((1, 0, 0))
+        }
+        fn ordered_arena_word(&self, clip: GuestRange, home_stamp: u64) -> Option<u32> {
+            self.inner.ordered_arena_word(clip, home_stamp)
+        }
+        fn ordered_cell_clip(&self, clip: GuestRange, image: vk::Image, layer_stamp: u64, home_stamp: u64) -> bool {
+            self.inner.ordered_cell_clip(clip, image, layer_stamp, home_stamp)
+        }
+        fn non_resident(&self, r: GuestRange) -> bool {
+            !self.non_resident_spans(r).is_empty()
+        }
+        fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+            self.hole.into_iter().filter_map(|h| {
+                let (a, b) = (h.base.max(r.base), (h.base + h.len).min(r.base + r.len));
+                (a < b).then_some((a, b))
+            }).collect()
+        }
+    }
+
+    /// G487 carry (unit N2c): a cell over non-resident memory is made from the arena's resident parts byte for byte (the arena places them in two buffers,
+    /// none over the hole) and the device's zero under the hole (a buffer fill), counted. Strict and run-all give no plan; a cell with no hole is planned the
+    /// same with carry on and off.
+    #[test]
+    fn n20n2c_a_cell_over_non_resident_memory_reads_its_resident_parts_and_the_device_zero_under_the_hole() {
+        use crate::gpu::native_frame::images::refill::Route;
+        let caps = TransferCaps::default();
+        let mut f = fx(Home::Cell { base: 0x1001_0000, level: 0, layer: 0 }, 128);
+        let hole = GuestRange { base: f.base + 0x1000, len: 0x100 };
+        let arena = Holey { inner: Resident::of(&f, true), hole: Some(hole), offset: 4096 };
+        let want = [Cell { level: 0, layer: 0, window: (0, 2 * f.tile), route: Route::Cpu }];
+        assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "strict: a non-resident byte has no memory");
+        f.s.stand.on = true;
+        f.s.stand.carry = true;
+        assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "run-all stand-ins never carry");
+        f.s.stand.on = false;
+        let work = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).expect("carry reads the resident parts and the device value");
+        assert!(work.state_owed && work.carried, "counted");
+        assert_eq!(work.transfer.arena_fills, [(0x1000, 0x100, 0)], "the hole is the device's zero");
+        assert_eq!(work.transfer.arena_reads.len(), 2, "the parts either side of the hole: {:?}", work.transfer.arena_reads);
+        let covered: u64 = work.transfer.arena_reads.iter().map(|b| b.len).sum::<u64>() + 0x100;
+        assert_eq!(covered, 2 * f.tile, "every byte of the cell is read or given its value");
+        assert!(work.proofs.iter().any(|p| matches!(p, Proof::Carried)));
+        assert!(work.current(&arena));
+        f.s.stand.carry = false;
+        assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "carry off again");
+
+        // Must change nothing: no hole, the same cell is planned the same with carry on and off.
+        let arena = Holey { inner: Resident::of(&f, true), hole: None, offset: 4096 };
+        let off = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).expect("receipted");
+        f.s.stand.carry = true;
+        let on = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).expect("receipted");
+        for work in [&off, &on] {
+            assert!(!work.carried && !work.state_owed && work.writebacks.is_empty());
+        }
+        assert_eq!(off.transfer.source_tiles.len(), on.transfer.source_tiles.len());
+        f.s.active.surfaces.clear();
+    }
+
+    /// G487 carry (unit N2c): the whole-cell read of the arena is not limited to a buffer at a word aligned offset (a copy of a buffer has no alignment
+    /// rule). A holder the copy route has no way for and an arena that places the cell at an odd byte give a plan under carry and none without it.
+    #[test]
+    fn n20n2c_a_cell_the_arena_places_at_an_unaligned_byte_is_read_whole_under_carry() {
+        use crate::gpu::native_frame::images::refill::Route;
+        use ash::vk::Handle;
+        let caps = TransferCaps::default();
+        let mut f = fx(Home::Unknown(hole::READ_BEFORE_WRITE), 128);
+        let arena = Holey { inner: Resident::of(&f, true), hole: None, offset: 4098 };
+        let want = [Cell { level: 0, layer: 0, window: (0, 2 * f.tile), route: Route::Cpu }];
+        assert!(f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_none(), "strict");
+        f.s.stand.carry = true;
+        let work = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).expect("carry copies from any byte");
+        assert!(work.carried);
+        assert_eq!(work.transfer.arena_reads, [BufRef { buffer: vk::Buffer::from_raw(17), offset: 4098, len: 2 * f.tile }]);
+        f.s.active.surfaces.clear();
+    }
+
+    /// G487 carry (unit N2c): the closed refusals of the walk (`a != cursor` gaps, a home with no stamp, `CELL_LIMIT`, a newer writer over a non-arena home) are
+    /// not stops under carry: the walk's failure is the whole-cell read (unit N2b), whatever its reason. A gap in the homes table is the example.
+    #[test]
+    fn n20n2c_a_gap_in_the_homes_table_is_read_whole_under_carry_and_stops_strict() {
+        use crate::gpu::native_frame::images::refill::Route;
+        let caps = TransferCaps::default();
+        let mut f = fx(Home::Cell { base: 0x1001_0000, level: 0, layer: 0 }, 128);
+        let arena = Resident::of(&f, true);
+        // The second tile of the target lies in no home: the stamp-less piece stops the walk.
+        f.s.contents.ledger.homes.put(f.writer, f.writer + f.tile, Home::Arena, 0);
+        let want = [Cell { level: 0, layer: 0, window: (0, 2 * f.tile), route: Route::Cpu }];
+        let strict = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps).is_some();
+        f.s.stand.carry = true;
+        let carry = f.s.plan_ordered_alias_refill(&arena, f.base, &want, caps);
+        assert!(carry.is_some(), "carry plans the cell whatever the walk says");
+        assert!(strict <= carry.is_some(), "carry plans everything strict does");
+        f.s.active.surfaces.clear();
     }
 
     /// The composition planner (and `try_mixed_start`) targets one-sample colour images: a depth image such as the parked D32 array q48#92 restores

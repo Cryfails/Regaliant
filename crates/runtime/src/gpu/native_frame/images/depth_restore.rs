@@ -1486,6 +1486,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut mixed_jobs = Vec::new();
         let mut mixed_complete = Vec::new();
         let mut htile_cache = MetadataCache::default();
+        // Unit N2c, G487 carry: bytes another image holds newer than the arena's are written back first, once per layer of each plane, so the device
+        // sources and the host reads below both take the newest bytes (see `carry_depth_input_homes`).
+        if self.carrying() {
+            self.carry_depth_input_homes(io, p, e);
+        }
         let guard = || {
             let diag = &self.contents.ledger.diagnostics;
             with_depth_evaluation(diag, SEAL_SETUP, &*io.rec, take_graphics_queue, take_graphics_queue)?;
@@ -1841,15 +1846,44 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         rdna::decide!(P, evaluation, "image.depth.restore.raw_source.current", Ok(()))
     }
 
+    /// G487 carry (unit N2c): the other home of every layer window of the depth and stencil planes `restore_saved_depth_in` reads is written back to the
+    /// arena (`carry_two_homes`, once per window per command), so the restore's device sources and host reads take the memory's newest bytes in queue order and
+    /// not `image_two_homes`. Nothing for a plain image (two history lookups a layer). Cost: one write-back per window that has a second home.
+    fn carry_depth_input_homes(&mut self, io: &mut Io<'_>, p: &Plan, e: &Entry) {
+        let mut windows: Vec<GuestRange> = Vec::new();
+        for which in [DsPlane::Depth, DsPlane::Stencil] {
+            if !e.aspect.contains(aspect(which)) {
+                continue;
+            }
+            let Ok(plane) = p.depth_layout.ok_or(which.layout_error()).and_then(|d| d.plane(which)) else { continue };
+            for layer in p.skip_layers..p.layers {
+                let Some(r) = plane.layer_range(layer) else { continue };
+                let (a, b) = (r.base, r.base.saturating_add(r.len));
+                if a < b && !windows.contains(&r) && self.two_homes_at("depth_input", p.base, a, b) && !self.carry_home_resolved(p.base, a, b) {
+                    windows.push(r);
+                }
+            }
+        }
+        for r in windows {
+            self.carry_two_homes(io, p.base, r);
+        }
+    }
+
     fn device_source(&self, arena: &dyn Arena, base: u64, r: GuestRange) -> Result<BufRef, &'static str> {
         let end = r.base + r.len;
-        if self.refills.voided.overlaps(r.base, end) || self.contents.ledger.homes.has_skipped_writer(r.base, end)
-            || arena.gpu_image_dirty(r) || arena.non_resident(r)
-        {
+        // Unit N2c, G487 carry: a voided range or a skipped writer is not a refusal. The bytes are the game's own, the memory as it stands in queue order,
+        // counted `carry_contents_owed`; a range the memory cannot give (a dirty image range, a non-resident byte) is refused as before. The other home of
+        // the range was written back by `carry_depth_input_homes` before the restore, so `two_homes_at` below is not asked.
+        let carry = self.carrying();
+        let unordered = self.refills.voided.overlaps(r.base, end) || self.contents.ledger.homes.has_skipped_writer(r.base, end);
+        if (unordered && !carry) || arena.gpu_image_dirty(r) || arena.non_resident(r) {
             self.trace_home_conflict("depth_input_unavailable", Some(base), (r.base, end), base, (r.base, end), None, None);
             return Err(name::IMAGE_TWO_HOMES);
         }
-        if self.two_homes_at("depth_input", base, r.base, end) {
+        if unordered {
+            self.owe_read(standin::CARRY_CONTENTS_OWED, base);
+        }
+        if !carry && self.two_homes_at("depth_input", base, r.base, end) {
             return Err(name::IMAGE_TWO_HOMES);
         }
         let mut written = RangeSet::default();

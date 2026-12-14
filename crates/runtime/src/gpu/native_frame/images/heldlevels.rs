@@ -519,7 +519,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     Some("voided_write")
                 } else if self.contents.ledger.homes.has_skipped_writer(a, b) {
                     Some("skipped_writer")
-                } else if self.two_homes(arena, base, a, b) {
+                } else if !self.carrying() && self.two_homes(arena, base, a, b) {
+                    // Unit N2c, G487 carry: no refusal. The other home's newer bytes are written back first by the act (`serve_never_held`,
+                    // `carry_resolve_view_homes`), and the cell is then read from the memory.
                     Some(name::IMAGE_TWO_HOMES)
                 } else {
                     None
@@ -532,6 +534,40 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         (!cells.is_empty() || !unbound.is_empty()).then_some((cells, unbound))
             .ok_or(Block { why: "no_cells_to_serve", point: Point::View })
+    }
+
+    /// G487 carry (unit N2c): the other home of every cell of the view `levels`, `layers` of the surface at `base` that another image holds newer bytes of is
+    /// written back to the arena first (`carry_two_homes`, once per window, remembered for this command by `CarryMemo`), so `check_never_held_cells` finds the
+    /// arena's bytes the newest. Nothing for a surface with no layout, no range or no layer stride, or for a window already written back this command.
+    /// Cost: one reach and one `two_homes` walk per cell; one write-back per window that has a second home.
+    fn carry_resolve_view_homes(&mut self, io: &mut Io<'_>, base: u64, levels: (u32, u32), layers: (u32, u32)) {
+        let mut windows: Vec<(u64, u64)> = Vec::new();
+        {
+            let Some(e) = self.active.surfaces.get(&base) else { return };
+            let (Some((lo, _)), Some(slice)) = (e.range, e.slice) else { return };
+            if e.layout.is_err() {
+                return;
+            }
+            for l in levels.0..=levels.1.min(e.levels.saturating_sub(1)) {
+                if (e.filled.0..=e.filled.1).contains(&l) || self.contents.ledger.level_recorded(base, l, layers) {
+                    continue;
+                }
+                for y in layer_span(layers) {
+                    if y >= e.layers || self.contents.ledger.cover_full(&(base, l, y)) || self.cell_unbound(e, l, y) {
+                        continue;
+                    }
+                    let layer_base = lo + u64::from(y) * slice;
+                    let Some(window) = take_reach(&mut Evaluation::<SealOff>::off(), e, l, y, layer_base, slice) else { continue };
+                    let (a, b) = (layer_base + window.0, layer_base + window.1);
+                    if a < b && self.two_homes(io.arena, base, a, b) && !self.carry_home_resolved(base, a, b) && !windows.contains(&(a, b)) {
+                        windows.push((a, b));
+                    }
+                }
+            }
+        }
+        for (a, b) in windows {
+            self.carry_two_homes(io, base, GuestRange { base: a, len: b - a });
+        }
     }
 
     /// The cells are owed the arena's bytes (marked in the refill record of `base`, `refill.rs`); the cells newly marked are returned (a cell
@@ -569,6 +605,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             return Err(why);
         }
+        // Unit N2c, G487 carry: bytes another image holds newer are written back to the arena before the cells are read (`carry_two_homes`), so the cells
+        // below take the memory's newest bytes and are not blocked `image_two_homes`.
+        if self.carrying() {
+            self.carry_resolve_view_homes(io, base, levels, layers);
+        }
+        let Ok(e) = self.check_never_held_view(base, levels, layers, reader) else { return Ok(false) };
         let (cells, unbound) = match self.check_never_held_cells(io.arena, base, e, levels, layers) {
             Ok(plan) => plan,
             Err(stop) => {

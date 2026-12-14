@@ -330,7 +330,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for &(piece, id) in plan.inputs() {
             let mut backing = source_backing.iter().filter_map(|run| run.clip(piece.bytes).ok());
             let current = backing.next().ok_or("resource_missing_backing")?;
-            if backing.next().is_some() { return Err(name::IMAGE_TWO_HOMES); }
+            let others: Vec<history::Backing> = backing.collect();
+            if !others.is_empty() && !self.carrying() { return Err(name::IMAGE_TWO_HOMES); }
+            // Unit N2c, G487 carry: more than one retained run holds the piece's bytes. The version is checked against each of them (the same producer, clip,
+            // CPU history and incarnation, `revalidate`), so the copy reads bytes every run vouches for; a run that fails stops the restore by its own name.
+            // Counted `stand_in:two_homes_owed`. Strict and replays refuse as before.
+            if !others.is_empty() {
+                for other in others {
+                    self.image_content_history().revalidate(id, piece, other, access)?;
+                }
+                self.owe_read(super::create::TWO_HOMES_OWED, piece.bytes.base);
+            }
             let version = self.image_content_history().revalidate(id, piece, current, access)?;
             if let history::Producer::Gpu { ref write, .. } = version.producer
                 && !producers.contains(&write.declaration().op)

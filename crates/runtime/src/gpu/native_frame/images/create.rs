@@ -2071,6 +2071,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.contents.ledger.diagnostics.what_if(|v| {
                     for part in 0..2 { v.check(w::FILL_ROUTE, part, Outcome::Exact(true), Some(p.base), None); }
                 });
+                // Unit N2c, G487 carry (the colour-to-depth handoff and its kin): a layer of the new image whose memory another image holds newer bytes of
+                // (a colour target the game then reads as depth, or the reverse) has that home written back to the arena before any byte of the layer is
+                // read, so the upload below and the device detile take the newest bytes, in queue order (`carry_creation_homes`).
+                if self.carrying() {
+                    self.carry_creation_homes(io, p, layout);
+                }
                 // A sparse image (`mask` Some) skips the units that hold no memory (the device gives their value); a dense image (route C, the named
                 // fallback) uploads the arena's zero bytes under every non-resident span, which is the value a strict device gives (owner G391).
                 if depth && !stencil_only {
@@ -2643,6 +2649,25 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             two_homes_pieces(&l.history.image_pieces_over(held.image, a, b)))
     }
 
+    /// G487 carry (unit N2c): each layer of the image about to be made (`p`, `layout`) whose memory range another image holds newer bytes of is written
+    /// back to the arena first (`carry_two_homes`), once per layer window and once per command (`carry_home_resolved`). The write-back makes the arena
+    /// range GPU-written, so the layer then takes the existing device route (`device_layers`: the guest's tiled bytes detiled on the device, a depth image
+    /// from a colour image's write-back included) and not a read of stale host bytes. Nothing for a plain image (no other home): two history lookups a
+    /// layer. Cost: one write-back (about 3 times the layer's bytes of GPU work) per layer that has a second home.
+    fn carry_creation_homes(&mut self, io: &mut Io<'_>, p: &Plan, layout: &NativeLayout) {
+        for layer in p.skip_layers..p.layers {
+            let (lo, hi) = p.view.as_ref().map_or((0, layout.slice_size), |v| (v.lo, v.hi));
+            if hi <= lo {
+                continue;
+            }
+            let start = p.base + u64::from(layer) * layout.slice_size;
+            let (a, b) = (start + lo, start + hi);
+            if self.two_homes_at("create_fill", p.base, a, b) && !self.carry_home_resolved(p.base, a, b) {
+                self.carry_two_homes(io, p.base, GuestRange { base: a, len: b - a });
+            }
+        }
+    }
+
     /// The layers of an image over memory the GPU wrote as a buffer that `done` lacks, put in the image's order on the device: one
     /// `gpudetile` dispatch per (mip, layer) from the arena's buffer into one device staging buffer (released at the frame's fence),
     /// recorded here; the regions to copy from it are returned. Each layer the rule cannot serve is named by its reason and stays out
@@ -2993,6 +3018,48 @@ mod route_tests {
         s.stand.on = false;
         s.stand.carry = false;
         assert!(!s.carry_home_resolved(BASE, lo, hi), "carry off");
+    }
+
+    /// G487 carry (unit N2c, the colour-to-depth handoff): a new image over memory another image holds newer bytes of has the other home written back
+    /// before its creation fill reads any byte (`carry_creation_homes`), once per layer window per command, counted `stand_in:two_homes_owed`. A plan whose
+    /// memory no other image holds, and a second ask in the same command, write and count nothing more.
+    #[test]
+    fn n20n2c_a_creation_over_another_images_newer_bytes_writes_the_other_home_back_once() {
+        use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder};
+        use ash::vk::Handle as _;
+        const OTHER: u64 = 0x2000_0000;
+        let desc = SurfaceDesc { sw_mode: 27, format: 56, width: 64, height: 64, levels: 1, slices: 1, linear_pitch: None };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let size = layout.slice_size;
+        let plan = |base: u64| Plan {
+            base, format: vk::Format::D32_SFLOAT, width: 64, height: 64, levels: 1, layers: 1, sw_mode: 27, cube: false, volume: false, depth: 1,
+            made: Made::Depth, layout: NativeLayout::for_game(&desc), slice_extent: None, start_hole: None, stencil_hole: false, depth_layout: None,
+            stencil_plane: None, view: None, dcc_saved: false, dcc_clear: None, skip_layers: 0, samples: 1, locations: false,
+        };
+        let mut s = NativeImages::new();
+        let mut held = crate::gpu::native_frame::images::tests::refill::entry(OTHER, layout.clone(), vk::Format::R8G8B8A8_UNORM, Made::Texture, 1, 1);
+        held.image = vk::Image::from_raw(0x2a2);
+        s.contents.ledger.history.fixture_image_write(held.image, OTHER);
+        s.surf_insert(OTHER, held);
+        let arena = OneRun { base: OTHER, bytes: vec![0; (3 * size) as usize], save_holes: Vec::new() };
+        let owed = |s: &NativeImages| s.stand.notes.iter().filter(|(k, _)| k == &format!("stand_in:{TWO_HOMES_OWED}")).count();
+        let run = |s: &mut NativeImages, base: u64| {
+            let (mut rec, mut holes) = (NoteRecorder::default(), HoleList::default());
+            let p = plan(base);
+            let layout = p.layout.as_ref().unwrap();
+            s.carry_creation_homes(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &p, layout);
+        };
+        // A depth image made over the colour image's bytes: the colour home is written back, once.
+        s.stand.carry = true;
+        run(&mut s, OTHER + 0x1000);
+        assert_eq!(owed(&s), 1, "{:?}", s.stand.notes);
+        assert!(s.carry_home_resolved(OTHER + 0x1000, OTHER + 0x1000, OTHER + 0x1000 + size));
+        run(&mut s, OTHER + 0x1000);
+        assert_eq!(owed(&s), 1, "the same command asks again: nothing more is written back or counted");
+        // Must change nothing: memory no other image holds, and the holder asking for itself.
+        run(&mut s, OTHER + 8 * size);
+        run(&mut s, OTHER);
+        assert_eq!(owed(&s), 1);
     }
 
     /// A run whose bytes a GPU write covers: the read is refused by the given name (the saved host's or the live host's), the device holds the bytes.

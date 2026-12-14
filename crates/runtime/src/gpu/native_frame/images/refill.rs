@@ -1852,6 +1852,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     if why == name::IMAGE_TWO_HOMES && self.contents.ledger.home_trace_active() {
                         self.probe_unordered_plan(base, e, rec, &plan, layer, lo, slice);
                     }
+                    // G487 carry (unit N2c): the layer's bytes have two homes and no order between them is proven. The refill goes on with the layer's sync
+                    // owed (`refill_run` writes back what the store can give and reads the arena as it then stands, the game's own bytes in queue order),
+                    // counted `stand_in:two_homes_owed` beside `image_two_homes`. Strict, run-all stand-ins and replays keep the refusal.
+                    if why == name::IMAGE_TWO_HOMES && self.carrying() {
+                        self.owe_read(super::create::TWO_HOMES_OWED, r.base);
+                        plan.sync.push(r);
+                        continue;
+                    }
                     ask.stopped(RULE_SYNC, StopAt::Layer(layer));
                     return rdna::decide!(P, evaluation, "draw.target.refill_plan.sync_refused", Err(why));
                 }
@@ -1887,39 +1895,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// source is known to be readable, so a refusal leaves no half-served image.
     pub(super) fn refill_run(&mut self, io: &mut Io<'_>, base: u64, mut plan: Plan) -> Result<(), &'static str> {
         if let Some(image) = plan.fill_image {
-            let entry = self.active.surfaces.get(&base).filter(|e| e.image == image)
-                .ok_or(name::IMAGE_TWO_HOMES)?;
-            if entry.format == vk::Format::R16G16B16A16_SFLOAT {
-                self.record_color_fill_initializer(io, base, image, &plan.cells)?;
-                return self.refill_served(io, base, plan, 0);
-            }
-            io.rec.image_use(image, entry.aspect, Use::TransferDst);
-            let cmd = io.rec.cmd();
-            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
-                return Err(why);
-            }
-            // Acquiring a recording can split the batch. Check every fill
-            // in the actual recording before issuing any of the clears.
-            let mut clears: Vec<(vk::ImageSubresourceRange, u32)> = Vec::new();
-            for cell in &plan.cells {
-                let word = self.refill_native_word(io.arena, entry, cell).ok_or(name::IMAGE_TWO_HOMES)?;
-                if let Some((previous, value)) = clears.last_mut()
-                    && *value == word && previous.base_mip_level == cell.level
-                    && previous.base_array_layer + previous.layer_count == cell.layer
-                {
-                    previous.layer_count += 1;
-                } else {
-                    clears.push((vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: cell.level, level_count: 1,
-                        base_array_layer: cell.layer, layer_count: 1,
-                    }, word));
+            match self.refill_fill_image(io, base, image, &plan.cells) {
+                Ok(()) => return self.refill_served(io, base, plan, 0),
+                // G487 carry (unit N2c): the fill's proof failed in the real recording (the image changed, or a later or unordered write is not the fill the
+                // plan saw): the cells are not given the fill's value. They are read from the memory as it stands, by the ordinary route below, counted
+                // `stand_in:two_homes_owed`. Strict, run-all stand-ins and replays keep the refusal.
+                Err(why) if why == name::IMAGE_TWO_HOMES && self.carrying() => {
+                    self.owe_read(super::create::TWO_HOMES_OWED, base);
+                    plan.fill_image = None;
                 }
+                Err(why) => return Err(why),
             }
-            for (range, word) in clears {
-                io.rec.clear_color_image(cmd, image, range, vk::ClearColorValue { uint32: [word, 0, 0, 0] });
-            }
-            if let Some(why) = io.rec.failed() { return Err(why); }
-            return self.refill_served(io, base, plan, 0);
         }
         if let Some(work) = plan.ordered_alias.take() {
             let bytes = self.record_ordered_alias_refill(io, *work)?;
@@ -1937,6 +1923,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.refills.refill.refill_sync = None;
             self.refills.refill.sync_for = None;
             self.observe_image_result(ImageStage::RefillSync, &synced, || None);
+            // G487 carry (unit N2c): a layer whose bytes have two homes no order is proven between (`image_two_homes`, raised before anything was
+            // recorded) is not written back; the cells read the memory as it stands, the game's own bytes, counted `stand_in:two_homes_owed`
+            // (`two_homes_unsynced_owed`: the write-back was not given). Every other refusal of the sync stays.
+            if synced == Err(name::IMAGE_TWO_HOMES) && self.carrying() {
+                self.stand_note(super::create::TWO_HOMES_OWED, r.base, name::IMAGE_TWO_HOMES);
+                self.stand_note(super::create::TWO_HOMES_UNSYNCED_OWED, r.base, name::IMAGE_TWO_HOMES);
+                continue;
+            }
             synced?;
             self.refills.refill.counts[3] += 1;
         }
@@ -1994,6 +1988,44 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let bytes = self.refill_record(io, base, image, aspect, copy_aspect, conv, device, staging, cpu_regions)?;
         self.refill_served(io, base, plan, bytes)
+    }
+
+    /// The fill route of a refill (`Plan::fill_image`): every cell of the plan is given the value of the game's own fill over it, by a Vulkan clear of the
+    /// cell (an RGBA16F image takes its initializer instead). Every fill is checked again in the actual recording before any clear is issued. Err
+    /// `image_two_homes`: the image is not the planned one, or a cell's fill is no longer proven (the one named refusal of this route; `refill_run` carries it).
+    fn refill_fill_image(&mut self, io: &mut Io<'_>, base: u64, image: vk::Image, cells: &[Cell]) -> Result<(), &'static str> {
+        let entry = self.active.surfaces.get(&base).filter(|e| e.image == image)
+            .ok_or(name::IMAGE_TWO_HOMES)?;
+        if entry.format == vk::Format::R16G16B16A16_SFLOAT {
+            return self.record_color_fill_initializer(io, base, image, cells);
+        }
+        io.rec.image_use(image, entry.aspect, Use::TransferDst);
+        let cmd = io.rec.cmd();
+        if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+            return Err(why);
+        }
+        // Acquiring a recording can split the batch. Check every fill
+        // in the actual recording before issuing any of the clears.
+        let mut clears: Vec<(vk::ImageSubresourceRange, u32)> = Vec::new();
+        for cell in cells {
+            let word = self.refill_native_word(io.arena, entry, cell).ok_or(name::IMAGE_TWO_HOMES)?;
+            if let Some((previous, value)) = clears.last_mut()
+                && *value == word && previous.base_mip_level == cell.level
+                && previous.base_array_layer + previous.layer_count == cell.layer
+            {
+                previous.layer_count += 1;
+            } else {
+                clears.push((vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: cell.level, level_count: 1,
+                    base_array_layer: cell.layer, layer_count: 1,
+                }, word));
+            }
+        }
+        for (range, word) in clears {
+            io.rec.clear_color_image(cmd, image, range, vk::ClearColorValue { uint32: [word, 0, 0, 0] });
+        }
+        if let Some(why) = io.rec.failed() { return Err(why); }
+        Ok(())
     }
 
     fn refill_native_word(&self, arena: &dyn Arena, entry: &Entry, cell: &Cell) -> Option<u32> {

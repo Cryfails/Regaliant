@@ -1507,7 +1507,7 @@ fn n20nb_a_descriptor_the_gpu_wrote_matches_every_published_key_its_job_can_read
     assert_eq!(copies[1].as_ref().unwrap().choices.len(), 1);
     // A key the job's known words rule out is not a choice: known words prune, the device compares the whole key.
     let mut known = image_job();
-    known.words = sro(2).words.iter().map(|&word| super::super::Src::Known(word)).collect();
+    known.words = sro(2).words.iter().map(|&word| super::Src::Known(word)).collect();
     let narrowed = plan_published_tables(std::slice::from_ref(&known), &all, &mut |_| true, &mut |_| None).unwrap();
     assert_eq!(narrowed.jobs[0].iter().map(|choice| choice.key).collect::<Vec<_>>(), vec![sro(2)]);
     assert_eq!(narrowed.entries, vec![(sro(2), version(2))]);

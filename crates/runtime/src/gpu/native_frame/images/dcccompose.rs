@@ -27,6 +27,7 @@
 //! (`tiles * tile bytes`, within the depth moves' scratch budget; over it the refusal `image_map_depth_stencil_scratch_budget` names the cap and the texture stays a hole);
 //! GPU: at most five clears and one copy call, and for singles `2 * (log2 w + log2 h)` copy calls; CPU: one region per rectangle or tile (recorded, not looped over texels).
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::images::refill::dcckeymap::Rect;
 use crate::gpu::native_frame::images::refill::dcckeys::{why, Compose};
@@ -201,7 +202,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let bytes = self.active.placer.placed_of(&[image])[0].map_or(0, |p| p.size);
         let vi = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D_ARRAY).format(format)
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: layers });
-        match unsafe { c.device.create_image_view(&vi, None) }.map_err(crate::gpu::native_frame::hostlife::vk_lost("vkCreateImageView")) {
+        match unsafe { c.device.create_image_view(&vi, None).map_err(vk_lost("vkCreateImageView")) } {
             Ok(view) => Ok(depth_restore::UintScratch::of(image, bytes, view, extent)),
             Err(_) => {
                 unsafe { bindless::destroy_owned_image(&c.device, image) };

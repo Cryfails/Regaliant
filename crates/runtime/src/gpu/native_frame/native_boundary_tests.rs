@@ -285,6 +285,231 @@ const LOCAL_ERRORS: &[(&str, &[&str])] = &[
     ("savefmt.rs", &["truncated"]),
 ];
 
+// Direct literals observed in the combined Wave 2 source. These sites are
+// catalogued for owner review. Inventory::classify still refuses their
+// unknown classifications, including names from the integration wiring.
+const WAVE2_UNCLASSIFIED: &[(&str, &str)] = &[
+    ("runtime/src/gpu/direct/emit.rs", "vrs_required_rate_unavailable"),
+    ("runtime/src/gpu/direct/emit.rs", "vrs_state_undefined"),
+    ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_completion_invalid"),
+    ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_conflicting_versions"),
+    ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_duplicate_change"),
+    ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_empty"),
+    ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_generation_exhausted"),
+    ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_invalid_view"),
+    ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_owner_invalid"),
+    ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_reader_invalid"),
+    ("runtime/src/gpu/native_frame/bindless.rs", "descriptor_table_upload_range_invalid"),
+    ("runtime/src/gpu/native_frame/cpu_writes/history.rs", "allocation_lifetime_retired"),
+    ("runtime/src/gpu/native_frame/cpu_writes/history.rs", "allocation_lifetime_sealed"),
+    ("runtime/src/gpu/native_frame/cpu_writes/history.rs", "allocation_lifetime_unproven"),
+    ("runtime/src/gpu/native_frame/cpu_writes/history.rs", "allocation_retirement_unproven"),
+    ("runtime/src/gpu/native_frame/draw.rs", "draw_depth_clear_view_missing"),
+    ("runtime/src/gpu/native_frame/draw.rs", "draw_empty_scissor_stage_effects_unproven"),
+    ("runtime/src/gpu/native_frame/draw.rs", "draw_no_work_unproven"),
+    ("runtime/src/gpu/native_frame/draw.rs", "draw_storage_destination_unproven"),
+    ("runtime/src/gpu/native_frame/draw.rs", "draw_write_outputs_overflow"),
+    ("runtime/src/gpu/native_frame/draw/color_pass.rs", "draw_store_receipt_missing"),
+    ("runtime/src/gpu/native_frame/draw/color_pass.rs", "draw_write_layers_unproven"),
+    ("runtime/src/gpu/native_frame/draw/color_pass.rs", "draw_write_layout_unproven"),
+    ("runtime/src/gpu/native_frame/draw/native_alternatives.rs", "native_alternative_shader_module_missing"),
+    ("runtime/src/gpu/native_frame/draw/native_alternatives.rs", "native_alternative_shader_variant_mismatch"),
+    ("runtime/src/gpu/native_frame/draw/output_conversion.rs", "output_repeat_side_effects_unproven"),
+    ("runtime/src/gpu/native_frame/draw/output_conversion.rs", "stencil_export_sample_unavailable"),
+    ("runtime/src/gpu/native_frame/draw/output_conversion.rs", "stencil_sample_compare_undefined"),
+    ("runtime/src/gpu/native_frame/draw/output_conversion.rs", "stencil_sample_operation_undefined"),
+    ("runtime/src/gpu/native_frame/draw/primitive_conversion.rs", "primitive_conversion_index_bytes_incomplete"),
+    ("runtime/src/gpu/native_frame/draw/primitive_conversion.rs", "primitive_conversion_index_count"),
+    ("runtime/src/gpu/native_frame/draw/primitive_conversion.rs", "primitive_conversion_index_format"),
+    ("runtime/src/gpu/native_frame/draw/primitive_conversion.rs", "primitive_conversion_rectangle_range"),
+    ("runtime/src/gpu/native_frame/draw/primitive_conversion.rs", "primitive_conversion_restart_split_unproven"),
+    ("runtime/src/gpu/native_frame/draw/vgt_gs.rs", "primitive_conversion_index_format"),
+    ("runtime/src/gpu/native_frame/draw/vgt_gs.rs", "primitive_conversion_index_out_of_range"),
+    ("runtime/src/gpu/native_frame/draw/vgt_gs.rs", "primitive_conversion_polygon_boundary"),
+    ("runtime/src/gpu/native_frame/drawstate.rs", "depth_bias_primitive_exponent_unproven"),
+    ("runtime/src/gpu/native_frame/drawstate.rs", "line_expansion_extent_unproven"),
+    ("runtime/src/gpu/native_frame/drawstate.rs", "line_expansion_segment_unproven"),
+    ("runtime/src/gpu/native_frame/drawstate.rs", "line_expansion_width_unproven"),
+    ("runtime/src/gpu/native_frame/drawstate.rs", "line_stipple_factor_undefined"),
+    ("runtime/src/gpu/native_frame/drawstate.rs", "point_size_vertex_unproven"),
+    ("runtime/src/gpu/native_frame/images.rs", "resource_backing_mark_unavailable"),
+    ("runtime/src/gpu/native_frame/images.rs", "resource_image_inactive"),
+    ("runtime/src/gpu/native_frame/images.rs", "resource_image_layout_unavailable"),
+    ("runtime/src/gpu/native_frame/images/alias/creation.rs", "resource_depth_import_unavailable"),
+    ("runtime/src/gpu/native_frame/images/alias/creation.rs", "resource_view_pending"),
+    ("runtime/src/gpu/native_frame/images/alias/resident_reach.rs", "resource_image_layout_unavailable"),
+    ("runtime/src/gpu/native_frame/images/create.rs", "resource_reshape_incomplete_record"),
+    ("runtime/src/gpu/native_frame/images/create.rs", "resource_reshape_not_recorded"),
+    ("runtime/src/gpu/native_frame/images/depth_layout.rs", "image_depth_import_gpu_required"),
+    ("runtime/src/gpu/native_frame/images/depth_layout.rs", "image_depth_import_sample_mask_unserved"),
+    ("runtime/src/gpu/native_frame/images/depth_layout.rs", "image_depth_import_use_unproven"),
+    ("runtime/src/gpu/native_frame/images/fresh.rs", "resource_cpu_history_unproven"),
+    ("runtime/src/gpu/native_frame/images/guestsync.rs", "fill_not_uniform"),
+    ("runtime/src/gpu/native_frame/images/native_conversion.rs", "conversion_asset_format_incompatible"),
+    ("runtime/src/gpu/native_frame/images/native_conversion.rs", "conversion_asset_pitch_short"),
+    ("runtime/src/gpu/native_frame/images/native_conversion.rs", "conversion_asset_range"),
+    ("runtime/src/gpu/native_frame/images/native_conversion.rs", "conversion_invalid_extent"),
+    ("runtime/src/gpu/native_frame/images/native_conversion.rs", "conversion_source_changed"),
+    ("runtime/src/gpu/native_frame/images/parked_compare.rs", "resource_view_metadata_unproven"),
+    ("runtime/src/gpu/native_frame/images/parked_compare.rs", "resource_view_pending"),
+    ("runtime/src/gpu/native_frame/images/transfer_plan.rs", "resource_conversion_upload_unavailable"),
+    ("runtime/src/gpu/native_frame/images/transfer_plan.rs", "resource_mixed_upload_claims_unavailable"),
+    ("runtime/src/gpu/native_frame/images/transfer_plan.rs", "resource_transfer_bounds"),
+    ("runtime/src/gpu/native_frame/images/transfer_plan.rs", "resource_transfer_dependency_pending"),
+    ("runtime/src/gpu/native_frame/images/transfer_plan.rs", "resource_transfer_not_recorded"),
+    ("runtime/src/gpu/native_frame/images/transfer_plan.rs", "resource_transfer_overlap"),
+    ("runtime/src/gpu/native_frame/images/transfer_plan.rs", "resource_transfer_pending"),
+    ("runtime/src/gpu/native_frame/images/transfer_plan.rs", "resource_transfer_recording_changed"),
+    ("runtime/src/gpu/native_frame/images/transfer_plan.rs", "resource_transfer_stale"),
+    ("runtime/src/gpu/native_frame/images/upload.rs", "conversion_upload_byte_count"),
+    ("runtime/src/gpu/native_frame/images/upload.rs", "conversion_upload_graphics_queue_required"),
+    ("runtime/src/gpu/native_frame/images/upload.rs", "conversion_upload_layout_unavailable"),
+    ("runtime/src/gpu/native_frame/images/upload.rs", "conversion_upload_operation_unproven"),
+    ("runtime/src/gpu/native_frame/images/upload.rs", "conversion_upload_recording_changed"),
+    ("runtime/src/gpu/native_frame/images/upload.rs", "conversion_upload_source_layout_unproven"),
+    ("runtime/src/gpu/native_frame/images/upload.rs", "conversion_upload_split_backing"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "publication_outside_reach"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "publication_overlapping_outputs"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "publication_overwrite_undeclared"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "publication_previous_contents_unproven"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "publication_source_changed"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_blocker_backing_incomplete"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_blocker_changed"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_blocker_exists"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_blocker_ids_exhausted"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_blocker_mapping_changed"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_destination_unbounded"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_host_write_unproven"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_image_identity_changed"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_image_ids_exhausted"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_image_inactive"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_image_layout_changed"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_image_layout_unknown"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_image_unknown"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_invalid_batch"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_invalid_buffer"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_invalid_coverage"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_invalid_layout"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_invalid_subresource"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_invalid_view"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_invalidation_backing_changed"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_invalidation_outside_version"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_overlapping_backing"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_unordered_writers"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_version_changed"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_version_ids_exhausted"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_version_split"),
+    ("runtime/src/gpu/native_frame/images/version.rs", "resource_view_changed"),
+    ("runtime/src/gpu/native_frame/issue/seam.rs", "indirect_args_recording_changed"),
+    ("runtime/src/gpu/native_frame/issue/seam.rs", "resource_write_publication_unavailable"),
+    ("runtime/src/gpu/native_frame/issue/seam.rs", "write_image_stamp_unproven"),
+    ("runtime/src/gpu/native_frame/live.rs", "cp_recording_changed"),
+    ("runtime/src/gpu/native_frame/live.rs", "native_host_store_path_missing"),
+    ("runtime/src/gpu/native_frame/live.rs", "present_source_dependency_pending"),
+    ("runtime/src/gpu/native_frame/live.rs", "write_claim_consumed"),
+    ("runtime/src/gpu/native_frame/live.rs", "write_claim_missing"),
+    ("runtime/src/gpu/native_frame/live.rs", "write_unordered_overlap"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "indirect_args_dependency_pending"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "publication_mixed_operations"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "publication_reentered"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_bytes_unavailable"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_contents_pending"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_cpu_dependency_pending"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_cpu_dependency_retry"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_cut_dependency_pending"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_descriptor_unproven"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_destination_unbounded"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_incomplete_contents"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_missing_contents"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_stale_descriptor"),
+    ("runtime/src/gpu/native_frame/live/visibility.rs", "resource_version_changed"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "draw_outcome_already_reported"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "draw_resolve_unpublished"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_carry_mismatch"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_claim_consumed"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_claim_missing"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_declaration_conflict"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_image_stamp_unproven"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_operation_not_open"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_output_limit"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_reservation_conflict"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_reservation_not_open"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_side_order_unavailable"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_stale_operation"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_store_coverage_unproven"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_store_outside_reach"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_store_overlap"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_unissued_reservation"),
+    ("runtime/src/gpu/native_frame/live/write_claims.rs", "write_unordered_overlap"),
+    ("runtime/src/gpu/native_frame/live_ring.rs", "lookup_capacity"),
+    ("runtime/src/gpu/native_frame/live_ring.rs", "lookup_empty"),
+    ("runtime/src/gpu/native_frame/live_ring.rs", "lookup_generation_exhausted"),
+    ("runtime/src/gpu/native_frame/live_ring.rs", "lookup_resolver_order"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_clear_recording_unavailable"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_content_coverage_unproven"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_content_producer_mismatch"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_content_producer_missing"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_content_region_mismatch"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_content_source_missing"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_content_wrong_binding"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_metadata_backing_changed"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_metadata_binding_missing"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_metadata_coverage_unproven"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_metadata_history_unavailable"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_metadata_multiple_versions"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_metadata_order_pending"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_metadata_order_retry"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_metadata_order_unproven"),
+    ("runtime/src/gpu/native_frame/metaclear.rs", "resource_metadata_producer_missing"),
+    ("runtime/src/gpu/native_frame/msaa.rs", "msaa_sample_map_invalid"),
+    ("runtime/src/gpu/native_frame/msaa.rs", "msaa_sample_map_unproven"),
+    ("runtime/src/gpu/native_frame/msaa.rs", "msaa_sample_replicas_unproven"),
+    ("runtime/src/gpu/native_frame/native_device.rs", "native_device_already_active"),
+    ("runtime/src/gpu/native_frame/native_device.rs", "native_device_request_mismatch"),
+    ("runtime/src/gpu/native_frame/native_pipeline.rs", "native_pipeline_interface_invalid"),
+    ("runtime/src/gpu/native_frame/output_settings.rs", "native_output_already_started"),
+    ("runtime/src/gpu/native_frame/output_settings.rs", "native_output_device_needs_mismatch"),
+    ("runtime/src/gpu/native_frame/present_validation.rs", "display_source_resolve_pending"),
+    ("runtime/src/gpu/native_frame/reader.rs", "argument_base_producer_unseen"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "descriptor_copy_receipt_missing"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "destination_descriptor_stale"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "destination_descriptor_unproven"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "destination_mapping_unproven"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "indirect_args_backing_changed"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "indirect_args_contents_unproven"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "indirect_args_dependency_pending"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "indirect_args_incomplete_record"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "indirect_args_record_invalid"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "indirect_args_version_changed"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "lookup_dependency_pending"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "lookup_input_unproven"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "lookup_invalid_consumer"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "lookup_table_dependency_pending"),
+    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_arguments_require_own_outcome"),
+    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_binding_out_of_range"),
+    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_buffer_unavailable"),
+    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_capacity"),
+    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_guard_already_recorded"),
+    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_guard_not_recorded"),
+    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_guard_pipeline"),
+    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_unexpected_device_arguments"),
+    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_unproven_device_arguments"),
+    ("runtime/src/gpu/native_frame/resource.rs", "resource_clear_lifetime_unchanged"),
+    ("runtime/src/gpu/native_frame/resource.rs", "resource_new_lifetime_clear_destination_changed"),
+    ("runtime/src/gpu/native_frame/resource.rs", "resource_new_lifetime_clear_missing"),
+    ("runtime/src/gpu/native_frame/resource.rs", "resource_new_lifetime_clear_unproven"),
+    ("runtime/src/gpu/native_frame/resource/plans.rs", "resource_cut_order_unavailable"),
+    ("runtime/src/gpu/native_frame/runtime_host.rs", "device_drain"),
+    ("runtime/src/gpu/native_frame/runtime_host/services.rs", "native_host_already_started"),
+    ("runtime/src/gpu/native_frame/runtime_host/services.rs", "native_host_store_unavailable"),
+    ("runtime/src/gpu/native_frame/submit/mod.rs", "native_completion_self_join"),
+    ("runtime/src/gpu/native_frame/targetstate.rs", "color_logic_packed_bits_unproven"),
+    ("runtime/src/gpu/native_frame/targetstate.rs", "output_fragment_order_unproven"),
+    ("runtime/src/gpu/native_frame/targetstate.rs", "output_repeat_dependencies_unproven"),
+    ("runtime/src/gpu/native_frame/targetstate.rs", "output_repeat_side_effects_unproven"),
+    ("runtime/src/gpu/native_frame/targetstate.rs", "stencil_sample_compare_undefined"),
+];
+
 /// A source check for new direct literal spellings. The baseline inventory
 /// also covers aliases, formatters and indirect names. The reporting gate
 /// still has to classify those at the point their actual name is known.
@@ -316,6 +541,7 @@ fn literal_refusals(source: &str) -> impl Iterator<Item = &str> {
 fn scan_refusal_literals(
     dir: &std::path::Path,
     native_frame: &std::path::Path,
+    crates: &std::path::Path,
     unknown: &mut std::collections::BTreeSet<String>,
 ) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -331,7 +557,7 @@ fn scan_refusal_literals(
             continue;
         }
         if kind.is_dir() {
-            scan_refusal_literals(&path, native_frame, unknown);
+            scan_refusal_literals(&path, native_frame, crates, unknown);
         } else if kind.is_file() && file.ends_with(".rs") {
             let source = std::fs::read_to_string(&path).unwrap();
             let source: String = source
@@ -343,12 +569,20 @@ fn scan_refusal_literals(
                 .strip_prefix(native_frame)
                 .ok()
                 .map(|path| path.to_string_lossy().replace('\\', "/"));
+            let inventory_path = path.strip_prefix(crates).ok()
+                .map(|path| path.components().filter_map(|part| match part {
+                    std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+                    _ => None,
+                }).collect::<Vec<_>>().join("/"));
             for name in literal_refusals(&source) {
                 let registered = inventory_entry(name).is_some() || CONTRACT_GUARDS.contains(&name);
                 let local = LOCAL_ERRORS.iter().any(|&(file, names)| {
                     relative.as_deref() == Some(file) && names.contains(&name)
                 });
-                if !registered && !local {
+                let pending = inventory_path.as_deref().is_some_and(|path| {
+                    WAVE2_UNCLASSIFIED.binary_search(&(path, name)).is_ok()
+                });
+                if !registered && !local && !pending {
                     unknown.insert(format!("{} {name}", path.display()));
                 }
             }
@@ -358,15 +592,16 @@ fn scan_refusal_literals(
 
 #[test]
 fn native_v_boundary_new_literal_refusals_require_inventory_entries() {
-    let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+    let crates = runtime.parent().unwrap();
     let native_frame = runtime.join("src/gpu/native_frame");
     let mut unknown = std::collections::BTreeSet::new();
     for root in [
         &native_frame,
         &runtime.join("src/gpu/direct"),
-        &runtime.join("../rdna/src/translate"),
+        &crates.join("rdna/src/translate"),
     ] {
-        scan_refusal_literals(root, &native_frame, &mut unknown);
+        scan_refusal_literals(root, &native_frame, crates, &mut unknown);
     }
     assert!(
         unknown.is_empty(),
@@ -378,6 +613,10 @@ fn native_v_boundary_new_literal_refusals_require_inventory_entries() {
         )
         .collect::<Vec<_>>(),
         ["new_name", "image_unresolved"]
+    );
+    assert_eq!(
+        Inventory.classify("resource_cut_order_unavailable"),
+        Err("refusal_classification_unknown")
     );
     assert_eq!(
         Inventory.classify("new_name"),

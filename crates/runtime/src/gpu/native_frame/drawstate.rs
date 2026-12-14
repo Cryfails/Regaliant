@@ -11,7 +11,7 @@
 
 use super::regs::Regs;
 use super::targets::ctx;
-use crate::gpu::native_pass::direct::part::{BiasUnit, StencilWords};
+use crate::gpu::native_pass::direct::part::{BiasUnit, EmitState, StencilWords};
 use crate::gpu::native_pass::tables::{self, ReplaceRef};
 use ash::vk;
 
@@ -756,7 +756,7 @@ pub fn faces_differ(regs: &Regs, mode: u32, depth: Option<vk::Format>) -> bool {
 /// q(s) = s.
 /// The stages' stores (a shader that writes memory would run twice, or in another order) are the caller's: see
 /// `StageIo::is_inert`. Pure: a few comparisons a draw.
-pub fn faces_commute(state: &crate::gpu::native_pass::direct::part::EmitState) -> bool {
+pub fn faces_commute(state: &EmitState) -> bool {
     use vk::CompareOp as C;
     let colour_written = state.colors.iter().take(state.color_count.into()).any(|c| !c.write_mask.is_empty());
     if colour_written || state.depth_bounds_test {
@@ -786,7 +786,7 @@ pub fn faces_commute(state: &crate::gpu::native_pass::direct::part::EmitState) -
 ///   set to the same value by every operation, whichever runs first.
 /// Any other mix (a clamp, which saturates, or an invert with an increment, or two different replace values) has an order that
 /// shows. Pure: a few comparisons.
-pub fn stencil_ops_commute(state: &crate::gpu::native_pass::direct::part::EmitState) -> bool {
+pub fn stencil_ops_commute(state: &EmitState) -> bool {
     use vk::CompareOp as C;
     use vk::StencilOp as S;
     let faces = state.stencil_values();

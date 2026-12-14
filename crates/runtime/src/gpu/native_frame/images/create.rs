@@ -1575,7 +1575,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let spec = {
             let loop_offered = c.direct.as_ref().is_some_and(|d| d.capabilities.attachment_feedback_loop);
             let usage = createinfo::feedback_usage(spec.usage, feedback_maker && (!depth || ms.is_none()), loop_offered, spec.samples, |with| unsafe {
-                c.instance.get_physical_device_image_format_properties(c.pdev, spec.format, spec.image_type, spec.tiling, with, spec.flags).ok().map(|f| f.sample_counts)
+                c.instance.get_physical_device_image_format_properties(c.pdev, spec.format, spec.image_type, spec.tiling, with, spec.flags)
+                    .map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")).ok().map(|f| f.sample_counts)
             });
             CreateSpec { usage, ..spec }
         };

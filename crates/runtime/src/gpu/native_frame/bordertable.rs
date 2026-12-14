@@ -18,11 +18,11 @@ use super::guest::GuestReader;
 use super::issue::seam::Arena;
 use super::regs::{Regs, Space};
 use crate::gpu::desc::Resolved;
-use crate::gpu::native_pass::rres_sampler;
+use super::images::rres_sampler;
 use ash::vk;
 /// The shared native sampler decode's table type and proof, named here so the compute lane names no `native_pass` module
 /// (`cs_no_old_core_function_runs_in_the_lane`). `rres_sampler` is shared native code (a pure S# decode; `source_wall.rs` lists it as a shared helper).
-pub(super) use crate::gpu::native_pass::rres_sampler::{BorderTable, border_table_proof};
+pub(super) use super::images::rres_sampler::{BorderTable, border_table_proof};
 
 /// Opaque black and custom colours on a device without defined border
 /// swizzling need a view with identity components. The prepared shader

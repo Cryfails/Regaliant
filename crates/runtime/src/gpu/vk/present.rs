@@ -1164,7 +1164,7 @@ unsafe fn queue_present(backend: Backend, c: &super::Ctx, queue: vk::Queue, info
             error => Err(error),
         };
     }
-    unsafe { c.swapchain_d.queue_present(queue, info) }.map_err(vk_lost("vkQueuePresent"))
+    unsafe { c.swapchain_d.queue_present(queue, info).map_err(vk_lost("vkQueuePresentKHR")) }
 }
 
 /// Presents one frame under the display word's decision `out`: the swapchain is in `out.space` (made again when it changes), and the

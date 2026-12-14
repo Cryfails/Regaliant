@@ -3,6 +3,7 @@
 //! launch record, and publication reads the same decision after completion.
 //! Neither success path depends on the shared diagnostic ring.
 
+use crate::gpu::native_frame::hostlife::{vk_lost, vk_lost_pair};
 use ash::vk;
 use rspirv::{
     binary::Assemble,
@@ -415,11 +416,12 @@ fn create_pipeline() -> Result<(vk::Pipeline, vk::PipelineLayout), &'static str>
     unsafe {
         let module = device
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+            .map_err(vk_lost("vkCreateShaderModule"))
             .map_err(|_| "lookup_guard_shader")?;
         let layout = device.create_pipeline_layout(
             &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range),
             None,
-        );
+        ).map_err(vk_lost("vkCreatePipelineLayout"));
         let Ok(layout) = layout else {
             device.destroy_shader_module(module, None);
             return Err("lookup_guard_pipeline");
@@ -431,7 +433,8 @@ fn create_pipeline() -> Result<(vk::Pipeline, vk::PipelineLayout), &'static str>
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout);
-        let created = device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+        let created = device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+            .map_err(vk_lost_pair("vkCreateComputePipelines"));
         device.destroy_shader_module(module, None);
         match created {
             Ok(pipelines) => Ok((pipelines[0], layout)),

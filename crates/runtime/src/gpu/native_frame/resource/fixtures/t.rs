@@ -36,6 +36,9 @@ fn operation(queue: usize, value: u64) -> Operation {
 
 #[test]
 fn gap_concurrent_table_versions() {
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::gap_concurrent_table_versions")) {
+        return;
+    }
     let mut tables = VersionedTables::new().unwrap();
     let key = Key::tsharp(&[1; 8], Purpose::Sampled);
     let untouched = Key::tsharp(&[2; 8], Purpose::Sampled);
@@ -283,6 +286,9 @@ fn verify_uploaded_versions(first: &[u32], second: &[u32]) {
 
 #[test]
 fn wave3_optional_feature_absent() {
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::wave3_optional_feature_absent")) {
+        return;
+    }
     let report = Report::everything();
     let objects = report.shader_binary_uuid.map(|uuid| (uuid, 1));
     let profile = |objects, indexed| {

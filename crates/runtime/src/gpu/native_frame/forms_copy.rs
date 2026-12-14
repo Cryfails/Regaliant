@@ -15,6 +15,7 @@
 //! in the session's `forms::BUDGET`. Per copy draw (CPU): one hash lookup, one view-cache lookup, one descriptor set from the frame's pool with one write and
 //! one bind. GPU: one texel fetch and one colour write per covered pixel and sample.
 
+use super::hostlife::vk_lost;
 use super::forms::{refusal, CopyParams, FormSource, RectParams};
 use super::issue::seam::{CopyBind, GraphicsProgram};
 use ash::vk;
@@ -39,7 +40,7 @@ impl PlaneSet {
         }
         let c = crate::gpu::vk::ctx();
         let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT)];
-        let l = unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None) }.map_err(super::hostlife::vk_lost("vkCreateDescriptorSetLayout")).map_err(|_| refusal::CREATE)?;
+        let l = unsafe { c.device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None).map_err(vk_lost("vkCreateDescriptorSetLayout")) }.map_err(|_| refusal::CREATE)?;
         *held = Some(l);
         Ok(l)
     }
@@ -154,8 +155,7 @@ pub fn build_copy(vs: &FormSource, params: &CopyParams, base: &Arc<GraphicsProgr
     sets.push(plane);
     let interface = crate::gpu::native_pass::direct::shaders::Interface { set_layouts: &sets, push_ranges: own.push_ranges, layout_generation: own.layout_generation };
     let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(own.push_ranges);
-    let layout = unsafe { c.device.create_pipeline_layout(&info, None) }
-        .map_err(super::hostlife::vk_lost("vkCreatePipelineLayout")).map_err(|_| refusal::CREATE)?;
+    let layout = unsafe { c.device.create_pipeline_layout(&info, None).map_err(vk_lost("vkCreatePipelineLayout")) }.map_err(|_| refusal::CREATE)?;
     let made = unsafe { d.create_copy_form(&interface, &vertex_words, subgroup, geometry_words.as_deref(), &fragment_words) };
     let (vertex, gs, pixel) = match made {
         Ok(m) => m,

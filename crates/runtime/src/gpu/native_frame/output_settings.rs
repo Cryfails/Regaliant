@@ -121,7 +121,7 @@ impl TextureFiltering {
         max_anisotropy: f32,
         visual_only: bool,
     ) -> SamplerState {
-        use crate::gpu::native_pass::rres_sampler::{Mip, Reduction};
+        use crate::gpu::native_frame::images::rres_sampler::{Mip, Reduction};
 
         if self != Self::AsOriginal
             && visual_only
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn texture_filtering_preserves_game_state_except_for_supported_visual_surfaces() {
-        use crate::gpu::native_pass::rres_sampler::{Addr, Border, Mip, Reduction};
+        use crate::gpu::native_frame::images::rres_sampler::{Addr, Border, Mip, Reduction};
         let state = SamplerState {
             addr: [Addr::ClampEdge; 3],
             mag_linear: true,

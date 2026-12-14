@@ -11,6 +11,7 @@
 //! level of both images, so the recorder's same-level barrier rule holds), up to 4/3 of the memory of one level.
 //!
 //! Cost: one image per distinct shape (counted in the census row, no cap: nothing is dropped silently) and one view per distinct (layer range, level).
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 
 /// One scratch image and the views made of it, by the layer range they cover.
@@ -103,8 +104,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => {
                 let vi = vk::ImageViewCreateInfo::default().image(s.image).view_type(vk::ImageViewType::TYPE_2D_ARRAY).format(format)
                     .subresource_range(vk::ImageSubresourceRange { aspect_mask: s.aspect, base_mip_level: level, level_count: 1, base_array_layer: layers.0, layer_count: layers.1.max(1) });
-                let v = unsafe { ctx().device.create_image_view(&vi, None) }
-                    .map_err(crate::gpu::native_frame::hostlife::vk_lost("vkCreateImageView"))
+                let v = unsafe { ctx().device.create_image_view(&vi, None).map_err(vk_lost("vkCreateImageView")) }
                     .map_err(|_| prtfault::name::SCRATCH_UNMADE)?;
                 s.views.push(((layers.0, layers.1, level), v));
                 v

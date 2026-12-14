@@ -11,7 +11,7 @@ use super::super::{
         Comparison, DeviceProfile, ImageId, NativeSamplers, PreparedShader, SamplerPair, SamplerState,
     },
 };
-use crate::gpu::native_pass::rres_sampler::{self, Mip, Reduction, SampleUses, SamplerCaps};
+use super::rres_sampler::{self, Mip, Reduction, SampleUses, SamplerCaps};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]

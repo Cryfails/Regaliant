@@ -7146,6 +7146,7 @@ pub(in crate::gpu::native_frame) fn package_g_accepted_without_draw() {
     let mut r = rig();
     r.live_book = Some(seam::LiveBook::default());
     r.rec.no_draw = None;
+    *r.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
     let regs = regs_with(0x10d0980000);
     assert_eq!(r.draw(&regs, op::DRAW_INDEX_AUTO, &[0, 2], 1, false),
         Verdict::Skip("resource_write_claims_unavailable"));
@@ -7188,6 +7189,7 @@ pub(in crate::gpu::native_frame) fn package_g_accepted_without_draw() {
     let mut resolve = rig();
     resolve.live_book = Some(seam::LiveBook::default());
     resolve.lane.publish_writes = true;
+    *resolve.script.borrow_mut() = Some(Err(refusal::STAGE_PREPARE_FAILED));
     resolve.rec.no_draw = Some(Vec::new());
     assert_eq!(resolve.auto(&resolve_regs()), Verdict::Skip("resource_history_unavailable"));
     assert!(resolve.passes.borrow().is_empty());

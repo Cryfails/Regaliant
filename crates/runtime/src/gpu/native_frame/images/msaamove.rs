@@ -15,6 +15,7 @@
 //! Bytes are moved, never converted. Cost per (layer, sample): one dispatch (or one draw) of the plane; a depth plane adds one copy of the layer and one scratch
 //! image per call.
 
+use crate::gpu::native_frame::hostlife::vk_lost;
 use super::*;
 use super::msaaroute::{Move, Route, Way};
 use msaaimg::{Dir, Fill, GuestJob, Job};
@@ -214,7 +215,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let bytes = self.active.placer.placed_of(&[image])[0].map_or(0, |p| p.size);
         let vi = vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D_ARRAY).format(format)
             .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 });
-        match unsafe { c.device.create_image_view(&vi, None) }.map_err(crate::gpu::native_frame::hostlife::vk_lost("vkCreateImageView")) {
+        match unsafe { c.device.create_image_view(&vi, None).map_err(vk_lost("vkCreateImageView")) } {
             Ok(view) => Ok(depth_layout::depth_restore::UintScratch::of(image, bytes, view, extent)),
             Err(_) => {
                 unsafe { bindless::destroy_owned_image(&c.device, image) };

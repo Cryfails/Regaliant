@@ -831,6 +831,9 @@ const REFERENCE_DEPENDENCIES: &[(&str, &str)] = &[
     ("gpu/native_frame/live.rs", "native_pass/direct:4 native_pass/rres_sampler:7 precache:1"),
     ("gpu/native_frame/live_draw.rs", "native_pass/direct:2"),
     ("gpu/native_frame/lodfeed.rs", "native_pass/direct:4 native_pass/rres_sampler:5"),
+    // Output selects SDK requirements for the native device. Calls into the
+    // reference settings and size hooks are gated on Backend::Legacy.
+    ("gpu/native_frame/output_settings.rs", "upscale:21"),
     ("gpu/native_frame/msaa.rs", "native_pass/direct:4"),
     ("gpu/native_frame/pastate.rs", "native_pass/direct:21"),
     ("gpu/native_frame/prtpics/gpu.rs", "native_pass/direct:4"),
@@ -859,7 +862,8 @@ const REFERENCE_DEPENDENCIES: &[(&str, &str)] = &[
     ("hle/kernel/fs.rs", "preload:1 track:5"),
     ("hle/libs/acm.rs", "cp:1"),
     ("hle/libs/acm_conv.rs", "cp:1"),
-    ("hle/libs/agc.rs", "cp:2 native_pass/direct:14 precompile:2"),
+    // Native shader registration shares the direct store key and version types.
+    ("hle/libs/agc.rs", "cp:2 native_pass/direct:16 precompile:2"),
     ("hle/libs/ampr.rs", "track:3"),
     ("hle/libs/savedata.rs", "cp:1 track:1"),
     ("hle/libs/videoout.rs", "cp:1 exec:3 images:5 upscale:1 vk/framewatch:1"),

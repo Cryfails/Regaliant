@@ -2508,6 +2508,52 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.two_homes_at("other_probe", arena, base, lo, hi)
     }
 
+    /// Resolve `image_two_homes` with a complete byte transfer into private
+    /// staging. C issues the operations. A publishes the returned receipts
+    /// together, after checking that every source is still current.
+    pub(in crate::gpu::native_frame) fn record_reshape(
+        transfers: &mut dyn super::super::resource::TransferPlanner,
+        io: &mut Io<'_>,
+        op: super::super::resource::Operation,
+        requested: &super::super::resource::ImageLayout,
+        region: super::super::resource::Region,
+        out: &mut Vec<super::super::resource::RecordedWrite>,
+    ) -> Result<(), &'static str> {
+        use super::super::resource::{Content, Coverage, checked_end};
+
+        let plan = Self::plan_reshape(transfers, io.arena, op, requested, region)?;
+        let mut recorded = Vec::new();
+        transfers.record(io, op, &plan, &mut recorded)?;
+        if recorded.is_empty() {
+            return Err("resource_reshape_not_recorded");
+        }
+        recorded.sort_unstable_by_key(|record| record.store().region.bytes.base);
+        let mut records = recorded.iter();
+        for piece in plan {
+            let end = checked_end(piece.to.bytes)?;
+            let mut cursor = piece.to.bytes.base;
+            while cursor < end {
+                let record = records.next().ok_or("resource_reshape_incomplete_record")?;
+                let store = record.store();
+                let bytes = store.region.bytes;
+                let stop = checked_end(bytes)?;
+                if record.declaration().op != op || store.origin != Some(piece.source)
+                    || store.region != (super::super::resource::Region { bytes, ..piece.to })
+                    || bytes.base != cursor || stop > end || store.content != Content::Plain
+                    || (store.overwrite != Coverage::Whole && store.overwrite != Coverage::Bytes(bytes))
+                {
+                    return Err("resource_reshape_incomplete_record");
+                }
+                cursor = stop;
+            }
+        }
+        if records.next().is_some() {
+            return Err("resource_reshape_incomplete_record");
+        }
+        out.extend(recorded);
+        Ok(())
+    }
+
     pub(super) fn two_homes_at(&self, site: &'static str, arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
         let conflict = first_two_home_conflict(self.active.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.contents.ledger.recorded, &self.contents.ledger.latest, &|a, b, stamp| arena.gpu_written_newer(GuestRange { base: a, len: b - a }, stamp), base, lo, hi);
         if let Some(owner) = conflict && self.contents.ledger.home_trace_active()

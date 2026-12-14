@@ -2,6 +2,196 @@ use crate::gpu::native_frame::images::sparse::units::LevelMask;
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::issue::allwhy::what_if::wifimg;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
+use crate::gpu::native_frame::resource as history;
+
+fn upload_copy(job: &history::ConversionJob, layout: &history::ImageLayout) -> Result<vk::BufferImageCopy, &'static str> {
+    use history::{ByteForm, Resource};
+    NativeImages::<NoDiag>::check_resource_layout(layout)?;
+    let (from, to) = job.views();
+    let target = job.destination();
+    let Resource::Image { span, .. } = target.resource else { return Err("conversion_requires_image") };
+    if from.format != to.format && format_table::srgb_twin(from.format) != Some(to.format)
+        && format_table::srgb_twin(to.format) != Some(from.format)
+    {
+        return Err("conversion_upload_operation_unproven");
+    }
+    if from.aspect != to.aspect || from.form != ByteForm::PlainLinear || to.form != ByteForm::PlainLinear
+        || target.rect.is_some() || target.z.is_some() || target.samples.is_some()
+        || span.count != 1 || span.lo != span.hi || span.first >= layout.layers
+        || layout.format != to.format || layout.aspect != to.aspect || layout.samples != 1 || layout.extent.depth != 1
+        || !layout.layout.linear || layout.layout.repack || !layout.metadata.is_empty()
+    {
+        return Err("conversion_upload_layout_unavailable");
+    }
+    let block = format_table::color(to.format).map(|f| f.block)
+        .or_else(|| format_table::aspect_bytes(to.format, to.aspect).map(|bytes| format_table::Block { width: 1, height: 1, bytes }))
+        .ok_or("conversion_unknown_format")?;
+    let mip = layout.layout.mips.get(span.lo as usize).ok_or("conversion_target_mismatch")?;
+    let base = layout.stride.checked_mul(u64::from(span.first))
+        .and_then(|layer| layer.checked_add(mip.offset))
+        .and_then(|offset| layout.plane.base.checked_add(offset))
+        .ok_or("resource_invalid_range")?;
+    let pitch = u64::from(mip.pitch) * u64::from(block.bytes);
+    let bytes = pitch.checked_mul(u64::from(mip.padded_height)).ok_or("resource_invalid_range")?;
+    let mip_end = layout.layout.mips.iter().map(|m| m.offset).filter(|&offset| offset > mip.offset)
+        .min().unwrap_or(layout.stride);
+    if 1u32.checked_shl(layout.layout.elem_log2) != Some(block.bytes) || mip.texel_w == 0 || mip.texel_h == 0
+        || mip.width != mip.texel_w.div_ceil(block.width) || mip.height != mip.texel_h.div_ceil(block.height)
+        || mip.width > mip.pitch || mip.height > mip.padded_height || mip.tail.is_some()
+        || mip_end > layout.stride || mip.offset.checked_add(bytes).is_none_or(|end| end > mip_end)
+        || target.bytes.base != base || target.bytes.len != bytes
+        || history::checked_end(target.bytes)? > history::checked_end(layout.plane)?
+    {
+        return Err("conversion_target_mismatch");
+    }
+    let row_length = mip.pitch.checked_mul(block.width).ok_or("resource_invalid_range")?;
+    Ok(vk::BufferImageCopy::default()
+        .buffer_row_length(row_length)
+        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: to.aspect, mip_level: span.lo, base_array_layer: span.first, layer_count: 1 })
+        .image_extent(vk::Extent3D { width: mip.texel_w, height: mip.texel_h, depth: 1 }))
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    fn conversion_backing(&self, arena: &dyn Arena, reach: history::Region) -> Result<history::Backing, &'static str> {
+        let mut current = None;
+        self.with_aliases(&mut |aliases| aliases.resident(arena, reach, &mut |piece, backing| {
+            if piece != reach || current.is_some() {
+                return Err("conversion_upload_split_backing");
+            }
+            current = Some(backing.clip(reach.bytes)?);
+            Ok(())
+        }))?;
+        current.ok_or("resource_missing_backing")
+    }
+
+    fn conversion_source(&mut self, arena: &dyn Arena, job: &history::ConversionJob, source: history::Region,
+        access: history::Access) -> Result<(), &'static str>
+    {
+        let (id, event, _) = job.source();
+        let backing = self.conversion_backing(arena, source)?;
+        self.with_history(&mut |versions| {
+            let current = versions.revalidate(id, source, backing, access)?;
+            if current.content == history::Content::Plain
+                && matches!(current.producer, history::Producer::Host { event: actual } if actual == event)
+            {
+                return Ok(());
+            }
+            Err("conversion_requires_cpu_write")
+        })
+    }
+}
+
+impl<D: ImageDiagnostics> history::ConversionUpload for NativeImages<D> {
+    fn upload(&mut self, io: &mut Io<'_>, op: history::Operation, job: &history::ConversionJob,
+        out: &mut Vec<history::RecordedWrite>) -> Result<(), &'static str>
+    {
+        use history::{Access, BindingProof, Content, Coverage, Resource, Storage, Store, WriteDeclaration};
+        let target = job.destination();
+        let Resource::Image { id, surface, .. } = target.resource else { return Err("conversion_requires_image") };
+        let (source_id, _, old) = job.source();
+        let bytes = match old.storage {
+            Storage::Direct(run) => GuestRange { base: run.guest, len: run.backing.len },
+            Storage::Owned { bytes, .. } => bytes,
+        };
+        if bytes.len != target.bytes.len {
+            return Err("conversion_upload_byte_count");
+        }
+        if !io.rec.graphics_queue() && surface.aspect != vk::ImageAspectFlags::COLOR {
+            return Err("conversion_upload_graphics_queue_required");
+        }
+        if surface.aspect == vk::ImageAspectFlags::DEPTH && depth_aspect_texel(surface.format) == Some(4)
+            && !self.transfer_caps().depth_range_unrestricted
+        {
+            return Err(IMAGE_REFILL_DEPTH_RANGE);
+        }
+        if io.rec.write_claims()?.operation(op.at, op.ordinal)? != op {
+            return Err("conversion_upload_recording_changed");
+        }
+        let source = history::Region { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
+        let access = Access::Gpu { op, usage: Use::TransferSrc };
+        let mut copy = None;
+        self.with_history(&mut |versions| {
+            if versions.identity(surface)? != id {
+                return Err("conversion_target_mismatch");
+            }
+            copy = Some(upload_copy(job, versions.layout(id, surface.aspect)?)?);
+            Ok(())
+        })?;
+        let copy = copy.ok_or("conversion_target_mismatch")?;
+        self.conversion_source(io.arena, job, source, access)?;
+        let size = usize::try_from(bytes.len).map_err(|_| "conversion_upload_byte_count")?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).map_err(|_| "conversion_upload_staging_unavailable")?;
+        data.resize(size, 0);
+        io.arena.read(bytes, &mut data)?;
+        self.conversion_source(io.arena, job, source, access)?;
+        let backing = self.conversion_backing(io.arena, target)?;
+
+        let device = self.device();
+        let (buffer, memory, ptr) = device.host_buffer(bytes.len, vk::BufferUsageFlags::TRANSFER_SRC)
+            .map_err(|_| "conversion_upload_staging_unavailable")?;
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, size) };
+        self.hold(crate::gpu::native_frame::memstat::Kind::Upload, buffer, memory, bytes.len);
+
+        let usage = Use::TransferDst;
+        let declaration = WriteDeclaration { op, output: 0, usage, reach: target, load: Coverage::None, overwrite: Coverage::Whole };
+        declaration.validate()?;
+        io.rec.image_use(surface.image, surface.image_aspect, usage);
+        let cb = io.rec.cmd();
+        if cb == vk::CommandBuffer::null() || io.rec.recording() != op.recording {
+            return Err("conversion_upload_recording_changed");
+        }
+        let claims = io.rec.write_claims()?;
+        let claim = claims.declare(declaration, &BindingProof::Prepared(op))?;
+        if let Err(why) = claims.reserve(claim, cb, &[backing]) {
+            claims.cancel(claim)?;
+            return Err(why);
+        }
+        unsafe { device.device.cmd_copy_buffer_to_image(cb, buffer, surface.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]) };
+        let store = Store { region: target, overwrite: Coverage::Whole, content: Content::Native, origin: Some(source_id) };
+        claims.recorded(claim, cb, &[store], out)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn conversion_upload_uses_recorded_pitch_and_padding() {
+    use ash::vk::Handle as _;
+    use crate::gpu::native_frame::issue::seam::RangeMark;
+    use history::{Backing, ByteForm, Content, ConversionJob, ConversionView, ImageId, ImageLayout, Producer, Resource, ResourceVersion, Storage, VersionId};
+
+    let format = vk::Format::R8G8B8A8_UNORM;
+    let aspect = vk::ImageAspectFlags::COLOR;
+    let native = NativeLayout::for_game(&detile::SurfaceDesc {
+        sw_mode: 0, format: 56, width: 4, height: 2, levels: 1, slices: 1, linear_pitch: Some(8),
+    }).unwrap();
+    let bytes = GuestRange { base: 1024, len: native.slice_size };
+    let layout = ImageLayout {
+        format, aspect, extent: vk::Extent3D { width: 4, height: 2, depth: 1 },
+        layers: 1, samples: 1, stride: native.slice_size,
+        plane: bytes, layout: std::sync::Arc::new(native), metadata: std::sync::Arc::from([]),
+    };
+    let plain = history::Region { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
+    let input = ResourceVersion {
+        id: VersionId(1), region: plain, producer: Producer::Host { event: 1 }, content: Content::Plain, origin: None,
+        backing: Backing { allocation: 1, watch: 1, storage: Storage::Owned { bytes, offset: 0, lifetime: 1 },
+            mark: RangeMark { touched: 1, map: 1, cp: 1, image: 1, copies: 1 } },
+    };
+    let output = Resource::Image {
+        id: ImageId { logical: 1, incarnation: 1 },
+        surface: Surface { base: bytes.base, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(1),
+            format, extent: layout.extent, aspect, image_aspect: aspect },
+        span: Span { base: bytes.base, lo: 0, hi: 0, first: 0, count: 1 },
+    };
+    let view = ConversionView { format, aspect, form: ByteForm::PlainLinear };
+    let job = |len| ConversionJob::plan(&input, view, view, history::Region {
+        resource: output, bytes: GuestRange { len, ..bytes }, ..plain
+    }).unwrap();
+    let copy = upload_copy(&job(bytes.len), &layout).unwrap();
+    assert_eq!(copy.buffer_row_length, 8);
+    assert_eq!(copy.image_extent, layout.extent);
+    assert_eq!(upload_copy(&job(4 * 4 * 2), &layout).err(), Some("conversion_target_mismatch"));
+}
 
 pub(in crate::gpu::native_frame::images) const INITIAL_LAYER: RowKey<'static> = RowKey {
     family: "wifimg", owner: "images/create.rs::fill", check: "image.fill.bytes",

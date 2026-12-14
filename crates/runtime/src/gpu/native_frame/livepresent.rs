@@ -23,9 +23,20 @@
 //! writes visible to the blit. A ticket keeps its ring slot leased until the consumer has queued its last read. The barrier before the
 //! next copy then orders it after that read, even if the present worker took the ticket and waited a long time to acquire a swapchain image.
 //!
-//! Refusals, by name and counted: `present_not_written` (no command wrote the display surface: the worker shows the last picture again),
+//! No surface (G487, N8): a flip whose display address no command wrote and no image held is not a refusal any more. The PS5 scans out what
+//! display memory holds, and nothing the engine can name is there, so the flip presents black: the ring image is cleared (`vkCmdClearColorImage`,
+//! in the flip's own batch, in the ring's current format and size, or `R8G8B8A8_UNORM` where no ring of that size exists) and counted under
+//! `display_unwritten`. The worker counts those apart (`presented_unwritten_black`, not `presented_new_picture`), so a run tells a game
+//! image from this black. A flip with no display address or no showable size (the title's index -1 flip) still shows the last picture again.
+//!
+//! A display image of another size than the flip (G487, N8): the scan-out reads the registered rectangle, so the overlap (the smaller side
+//! of each axis) is copied and the rest of the ring image is black (`display_size_overlap` counts those). An image of the flip's own size
+//! copies exactly as before, with no clear.
+//!
+//! Refusals, by name and counted: `present_not_written` (no command wrote the display surface; counted for every such flip, whether it then
+//! presented black or, with no address or size, showed the last picture again),
 //! Every `present_not_written` flip is also counted under one `display_absent_*` reason (`Absence`: no address, no image, an image of another base only, no writer, a writer that recorded nothing, authority of an earlier frame), told by the image store's own state; none is answered with another image.
-//! `display_transfer` (a format not in `DisplayLayout`, a size that differs, or a word the live present cannot carry: named by the field, `display_transfer:<field>`, as
+//! `display_transfer` (a format not in `DisplayLayout`, a base that differs, an image with no handle or more than one depth slice, or a word the live present cannot carry: named by the field, `display_transfer:<field>`, as
 //! `offscreen/display_word.rs` has it; a word outside the twelve public ones is not a refusal: it is drawn by the image's own format and counted `display_word_unlisted`), `present_ring_failed` (the images could not be made, or the sizes changed too often), `present_no_command_buffer`.
 
 use crate::gpu::native_frame::hostlife::vk_lost;
@@ -44,6 +55,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Refusal names of the live present.
 pub mod name {
     pub const PRESENT_NOT_WRITTEN: &str = "present_not_written";
+    /// A flip with a display address and a showable size but no surface: the ring image is cleared black and presented (counted, not a refusal).
+    pub const DISPLAY_UNWRITTEN: &str = "display_unwritten";
+    /// A flip whose display image has another size than the flip: the overlap is copied, the rest of the ring image is black.
+    pub const DISPLAY_SIZE_OVERLAP: &str = "display_size_overlap";
     pub const DISPLAY_TRANSFER: &str = super::super::issue::seam::hole::DISPLAY_TRANSFER;
     pub const PRESENT_RING_FAILED: &str = "present_ring_failed";
     pub const PRESENT_NO_COMMAND_BUFFER: &str = "present_no_command_buffer";
@@ -84,6 +99,8 @@ pub struct Ticket {
 pub(super) struct SlotLease {
     copy: Option<validation::CopyId>,
     associated_flip: AtomicU64,
+    /// The slot's picture is the black of a flip with no display surface (`display_unwritten`), not a copy of a game image. Set at each ticket.
+    black: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     source: Option<DisplayRead>,
 }
@@ -99,6 +116,11 @@ impl Eq for SlotLease {}
 impl Ticket {
     pub(crate) fn validation_copy(&self) -> Option<validation::CopyId> {
         self.lease.as_ref().and_then(|lease| lease.copy)
+    }
+
+    /// True: this ticket is the black picture of a flip no command wrote a display surface for (not a game image).
+    pub(crate) fn is_unwritten(&self) -> bool {
+        self.lease.as_ref().is_some_and(|lease| lease.black.load(Ordering::Relaxed))
     }
 
     pub(super) fn associate(&self, flip: u64, address: u64, width: u32, height: u32) -> bool {
@@ -208,9 +230,11 @@ static RING_FAILED: AtomicU64 = AtomicU64::new(0);
 static NO_CB: AtomicU64 = AtomicU64::new(0);
 static RING_BUSY: AtomicU64 = AtomicU64::new(0);
 static UNPROVEN: AtomicU64 = AtomicU64::new(0);
+static UNWRITTEN: AtomicU64 = AtomicU64::new(0);
+static SIZE_OVERLAP: AtomicU64 = AtomicU64::new(0);
 
 /// Why the image store holds no surface to copy at a flip's display address (`ImageStore::display_source` answered `Ok(None)`: the flips
-/// `present_not_written` counts). The store's own state tells them apart; every one shows the last picture again and none is ever
+/// `present_not_written` counts). The store's own state tells them apart; every one presents black (`display_unwritten`) and none is ever
 /// replaced by another image (an image of another base, another size or an earlier frame is not this flip's display buffer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Absence {
@@ -296,7 +320,7 @@ fn absence_tokens() -> String {
 pub enum Shown {
     /// The picture a ticket carried: the copy of this flip's display buffer, recorded by the live engine.
     NewPicture,
-    /// The last native picture again (a flip nothing wrote the display surface for): no new picture, no new game data.
+    /// The last native picture again (a flip with no display address or showable size, or one whose copy was refused): no new picture, no new game data.
     RepeatPicture,
     /// A repeat explicitly requested by the game.
     GameRepeat,
@@ -304,6 +328,8 @@ pub enum Shown {
     RefusedRepeat,
     /// The hue clear: no native picture existed yet, so the worker made one. Not a game image.
     HueClear,
+    /// The black picture of a flip no command wrote a display surface for (`display_unwritten`). Not a game image.
+    UnwrittenBlack,
 }
 
 static SHOWN_NEW: AtomicU64 = AtomicU64::new(0);
@@ -311,6 +337,7 @@ static SHOWN_REPEAT: AtomicU64 = AtomicU64::new(0);
 static SHOWN_GAME_REPEAT: AtomicU64 = AtomicU64::new(0);
 static SHOWN_REFUSED_REPEAT: AtomicU64 = AtomicU64::new(0);
 static SHOWN_CLEAR: AtomicU64 = AtomicU64::new(0);
+static SHOWN_BLACK: AtomicU64 = AtomicU64::new(0);
 static SHOWN_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// The present worker's flip ended: `ok` is that the swapchain took the frame (its present was queued; no wait for the display). Counted by
@@ -325,12 +352,14 @@ pub fn note_shown(kind: Shown, ok: bool) {
             Shown::GameRepeat => &SHOWN_GAME_REPEAT,
             Shown::RefusedRepeat => &SHOWN_REFUSED_REPEAT,
             Shown::HueClear => &SHOWN_CLEAR,
+            Shown::UnwrittenBlack => &SHOWN_BLACK,
         }
     };
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The flips of each kind the swapchain took, and the ones it did not: (new picture, repeated picture, hue clear, failed).
+/// The flips of each kind the swapchain took, and the ones it did not: (new picture, repeated picture, hue clear, failed). A new picture is
+/// a copy of a game image; the black of `display_unwritten` is counted apart (`SHOWN_BLACK`, the row's `presented_unwritten_black`).
 pub fn shown_counts() -> (u64, u64, u64, u64) {
     let (unknown, game, refused) = repeat_counts();
     (SHOWN_NEW.load(Ordering::Relaxed), unknown + game + refused, SHOWN_CLEAR.load(Ordering::Relaxed), SHOWN_FAILED.load(Ordering::Relaxed))
@@ -354,8 +383,9 @@ pub fn row() -> String {
     let new_picture = SHOWN_NEW.load(Ordering::Relaxed);
     let clear = SHOWN_CLEAR.load(Ordering::Relaxed);
     let failed = SHOWN_FAILED.load(Ordering::Relaxed);
+    let black = SHOWN_BLACK.load(Ordering::Relaxed);
     format!(
-        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} presented_new_picture={new_picture} presented_repeat_picture={repeat} presented_hue_clear={clear} present_attempt_failed={failed} {}={} {}={} {} {} presented_game_repeat={game} presented_refused_repeat={refused} presented_unclassified_repeat={unknown} present_dropped={dropped} {}",
+        "present_ticketed={} present_not_written={} display_transfer={} present_ring_failed={} present_no_command_buffer={} presented={presented} presented_new_picture={new_picture} presented_repeat_picture={repeat} presented_hue_clear={clear} present_attempt_failed={failed} {}={} {}={} {}={} {}={} presented_unwritten_black={black} {} {} presented_game_repeat={game} presented_refused_repeat={refused} presented_unclassified_repeat={unknown} present_dropped={dropped} {}",
         TICKETED.load(Ordering::Relaxed),
         NOT_WRITTEN.load(Ordering::Relaxed),
         TRANSFER.load(Ordering::Relaxed),
@@ -365,6 +395,10 @@ pub fn row() -> String {
         RING_BUSY.load(Ordering::Relaxed),
         name::PRESENT_DISPLAY_UNPROVEN,
         UNPROVEN.load(Ordering::Relaxed),
+        name::DISPLAY_UNWRITTEN,
+        UNWRITTEN.load(Ordering::Relaxed),
+        name::DISPLAY_SIZE_OVERLAP,
+        SIZE_OVERLAP.load(Ordering::Relaxed),
         absence_tokens(),
         offscreen::note_tokens(),
         super::present::lost_tokens(super::present::lost_counts())
@@ -405,6 +439,9 @@ pub trait PresentOps: Send + Sync {
     /// Copies `src` (in TRANSFER_SRC_OPTIMAL) to `dst` (left in GENERAL) in `cb`, outside a rendering instance. `first`: the image has no
     /// layout yet (UNDEFINED).
     fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool);
+    /// Clears all of `dst` to opaque black (left in GENERAL) in `cb`, outside a rendering instance: the picture of a flip with no display
+    /// surface, and the part of a ring image outside a smaller display image's copy. `first`: the image has no layout yet (UNDEFINED).
+    fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool);
     /// The swapchain colour spaces the device offers (asked only for a word that is HDR). The default is the one every surface has,
     /// `SRGB_NONLINEAR`: an HDR word then gets its named fallback. `VkPresentOps` answers what the present surface offers.
     fn colour_spaces(&self) -> Vec<vk::ColorSpaceKHR> {
@@ -448,39 +485,64 @@ impl PresentOps for VkPresentOps {
 
     fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool) {
         let c = crate::gpu::vk::ctx();
-        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-        // Before: every earlier use of the image (an earlier copy, the worker's blit of it) is done; the copy's write is ordered after.
-        let before = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .old_layout(if first { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::GENERAL })
-            .new_layout(vk::ImageLayout::GENERAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(dst)
-            .subresource_range(range)];
         let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
         let region = vk::ImageCopy { src_subresource: layers, src_offset: vk::Offset3D::default(), dst_subresource: layers, dst_offset: vk::Offset3D::default(), extent: vk::Extent3D { width: w, height: h, depth: 1 } };
-        // After: the copy's write is visible to every later command (the worker's blit, on the same queue).
-        let after = [vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-            .old_layout(vk::ImageLayout::GENERAL)
-            .new_layout(vk::ImageLayout::GENERAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(dst)
-            .subresource_range(range)];
+        let before = ring_before(dst, first);
+        let after = ring_after(dst);
         unsafe {
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&before));
             c.device.cmd_copy_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::GENERAL, &[region]);
             c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&after));
         }
     }
+
+    fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool) {
+        let c = crate::gpu::vk::ctx();
+        let before = ring_before(dst, first);
+        let after = ring_after(dst);
+        // Opaque black, as the display shows memory no one wrote. (vkCmdClearColorImage: the image has TRANSFER_DST usage and is in GENERAL.)
+        let black = vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] };
+        unsafe {
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&before));
+            c.device.cmd_clear_color_image(cb, dst, vk::ImageLayout::GENERAL, &black, &[ring_range()]);
+            c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&after));
+        }
+    }
+}
+
+fn ring_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }
+}
+
+/// Before a write to a ring image: every earlier use of the image (an earlier copy or clear, the worker's blit of it) is done; the write is
+/// ordered after. `first`: the image has no layout yet.
+fn ring_before(dst: vk::Image, first: bool) -> [vk::ImageMemoryBarrier2<'static>; 1] {
+    [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .old_layout(if first { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::GENERAL })
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(dst)
+        .subresource_range(ring_range())]
+}
+
+/// After a write to a ring image: the write is visible to every later command (the next write, the worker's blit, on the same queue).
+fn ring_after(dst: vk::Image) -> [vk::ImageMemoryBarrier2<'static>; 1] {
+    [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(dst)
+        .subresource_range(ring_range())]
 }
 
 struct Ring {
@@ -499,14 +561,31 @@ pub struct Presenter {
     rings: Vec<Ring>,
     cur: Option<usize>,
     next: usize,
+    /// The swapchain colour space of the last picture ticketed: a black picture is shown in it, so a no-surface flip between HDR pictures does
+    /// not make the worker remake the swapchain (black is black in every space; SDR until a ticket says otherwise).
+    last_space: vk::ColorSpaceKHR,
     #[cfg(test)]
     observe_copies: bool,
 }
 
+/// What a flip's ring image is filled with.
+#[derive(Clone, Copy)]
+enum Fill {
+    /// All black: the flip has no display surface.
+    Black,
+    /// A copy of `src` (the image behind the display surface, of guest base `base`), `overlap` texels wide and high, from the corner; the rest
+    /// of the ring image is black when the overlap is smaller than the flip.
+    Copy { src: vk::Image, aspect: vk::ImageAspectFlags, base: u64, overlap: (u32, u32) },
+}
+
+/// The format of a black picture's ring when no ring of the flip's size exists yet: opaque 8-bit, blittable on every device (the worker's own
+/// clear image uses it too).
+const BLACK_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
 impl Presenter {
     pub fn new(ops: Box<dyn PresentOps>) -> Presenter {
         Presenter {
-            ops, rings: Vec::new(), cur: None, next: 0,
+            ops, rings: Vec::new(), cur: None, next: 0, last_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
             #[cfg(test)]
             observe_copies: false,
         }
@@ -540,6 +619,19 @@ impl Presenter {
         }
     }
 
+    /// The ring a black picture of this size goes into: the current ring or any ring of the size (whatever its format: black is black), else
+    /// a new one in `BLACK_FORMAT`. No new ring where one fits, so a flip with no surface does not use up `RINGS_MAX`.
+    fn ring_for_size(&mut self, w: u32, h: u32) -> Result<usize, &'static str> {
+        if let Some(i) = self.cur.filter(|&i| (self.rings[i].w, self.rings[i].h) == (w, h)) {
+            return Ok(i);
+        }
+        if let Some(i) = self.rings.iter().position(|r| (r.w, r.h) == (w, h)) {
+            self.cur = Some(i);
+            return Ok(i);
+        }
+        self.ring_for(BLACK_FORMAT, w, h)
+    }
+
     /// The flip's picture: `surface` is what the image store holds as written at the display buffer's address. Records the copy into
     /// `rec`'s open batch and returns the ticket, or names why the flip shows no new picture. Nothing is recorded for a refusal.
     pub fn prepare(&mut self, surface: Option<Surface>, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf) -> Result<Ticket, &'static str> {
@@ -560,14 +652,15 @@ impl Presenter {
     fn prepare_copy(&mut self, surface: Option<Surface>, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf, source: Option<DisplayRead>) -> Result<Ticket, &'static str> {
         let Some(s) = surface else {
             NOT_WRITTEN.fetch_add(1, Ordering::Relaxed);
-            return Err(name::PRESENT_NOT_WRITTEN);
+            return self.prepare_black(info, rec, leaf);
         };
-        // A surface written, but its format or size is not the display's, or the word cannot be shown for it (the decision `final_copy`
+        // A surface written, but its format is not the display's, or the word cannot be shown for it (the decision `final_copy`
         // takes too, `offscreen::decide_noted`): a refused word is named by its field and counted under its own word, on the refusal path
         // only. The SDR spaces are all a word needs unless it is HDR or linear float, so the device is asked only then. A word outside the
         // twelve public ones is drawn by the image's own format and counted (`display_word_unlisted` and the field notes), once per flip.
+        // A size that differs is not a refusal (N8): the scan-out reads the registered rectangle, so the overlap is copied (below).
         let fits = s.base == info.address && s.image != vk::Image::null()
-            && (s.extent.width, s.extent.height, s.extent.depth) == (info.width, info.height, 1);
+            && s.extent.depth == 1 && s.extent.width > 0 && s.extent.height > 0;
         let (mut decided, mut notes) = offscreen::decide_noted(info.pixel_format, s.format, &[vk::ColorSpaceKHR::SRGB_NONLINEAR]);
         if matches!(decided, Err(offscreen::Field::HdrNotOffered | offscreen::Field::HdrNotCarried)) || decided.is_ok_and(|d| d.encode_srgb) {
             (decided, notes) = offscreen::decide_noted(info.pixel_format, s.format, &self.ops.colour_spaces());
@@ -589,6 +682,29 @@ impl Presenter {
         }
         offscreen::count_notes(notes);
         let ring = self.ring_for(s.format, info.width, info.height)?;
+        let overlap = (s.extent.width.min(info.width), s.extent.height.min(info.height));
+        let output = decided.map_or(crate::gpu::vk::present::Output::SDR, |d| crate::gpu::vk::present::Output { space: d.space, encode_srgb: d.encode_srgb, swap_rb: d.swap_rb });
+        self.issue(ring, info, Fill::Copy { src: s.image, aspect: s.image_aspect, base: s.base, overlap }, output, rec, leaf, source)
+    }
+
+    /// A flip no command wrote a display surface for, and no image held (`display_source` answered `Ok(None)`): the PS5 scans out what display
+    /// memory holds and the engine has nothing it can name there, so the picture is black (counted `display_unwritten`), not the last picture
+    /// again. Not for a flip with no display address or no showable size (the title's index -1 flip: `Flip::refusal`), which still shows the
+    /// last picture; that one is `present_not_written` only.
+    fn prepare_black(&mut self, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf) -> Result<Ticket, &'static str> {
+        let side = 1..=super::present::MAX_SIDE;
+        if info.address == 0 || !side.contains(&info.width) || !side.contains(&info.height) {
+            return Err(name::PRESENT_NOT_WRITTEN);
+        }
+        let ring = self.ring_for_size(info.width, info.height)?;
+        let output = crate::gpu::vk::present::Output { space: self.last_space, encode_srgb: false, swap_rb: false };
+        self.issue(ring, info, Fill::Black, output, rec, leaf, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Records the fill of the next free slot of ring `ring` in the flip's open batch and returns the ticket. Nothing is recorded when the
+    /// ring is busy or there is no command buffer.
+    fn issue(&mut self, ring: usize, info: &FlipInfo, fill: Fill, output: crate::gpu::vk::present::Output, rec: &mut dyn Recorder, leaf: &RenderLeaf, source: Option<DisplayRead>) -> Result<Ticket, &'static str> {
         let r = &mut self.rings[ring];
         // The producer is the only owner that can issue the first ticket for a slot. Other threads can only
         // clone tickets they already hold. With the ring as sole owner it can reuse the image without waiting.
@@ -597,7 +713,9 @@ impl Presenter {
             return Err(name::PRESENT_RING_BUSY);
         };
         // The surface goes to the layout a copy reads (a barrier from its writes, outside a rendering instance), and then the copy.
-        rec.image_use(s.image, s.image_aspect, Use::TransferSrc);
+        if let Fill::Copy { src, aspect, .. } = fill {
+            rec.image_use(src, aspect, Use::TransferSrc);
+        }
         let cb = rec.cmd();
         if rec.failed().is_some() || cb == vk::CommandBuffer::null() {
             NO_CB.fetch_add(1, Ordering::Relaxed);
@@ -618,13 +736,34 @@ impl Presenter {
         #[cfg(not(test))]
         let observe = validation::ENABLED;
         let recording = observe.then(|| rec.recording());
-        self.ops.copy(cb, s.image, r.images[idx], info.width, info.height, first);
+        let dst = r.images[idx];
+        let base = match fill {
+            Fill::Black => {
+                self.ops.clear(cb, dst, first);
+                UNWRITTEN.fetch_add(1, Ordering::Relaxed);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::info!("live present: display address {:#x} {}x{} has no surface a command wrote and no image held: presenting black (display_unwritten)", info.address, info.width, info.height));
+                info.address
+            }
+            Fill::Copy { src, base, overlap, .. } => {
+                let mut first = first;
+                if overlap != (info.width, info.height) {
+                    // A display image of another size: the overlap is the picture, the rest of the registered rectangle is black.
+                    self.ops.clear(cb, dst, first);
+                    first = false;
+                    SIZE_OVERLAP.fetch_add(1, Ordering::Relaxed);
+                }
+                self.ops.copy(cb, src, dst, overlap.0, overlap.1, first);
+                base
+            }
+        };
+        r.leases[idx].black.store(matches!(fill, Fill::Black), Ordering::Relaxed);
         if let Some(recording) = recording {
             // The ring was the sole owner at slot selection and has never
             // issued a Weak lease. No consumer can acquire it mid-recording.
             let lease = Arc::get_mut(&mut r.leases[idx]).expect("free present slot");
             lease.associated_flip.store(0, Ordering::Relaxed);
-            let id = validation::CopyId::record(s.base, info.width, info.height, recording, source.as_ref().map(|proof| proof.operation.batch));
+            let id = validation::CopyId::record(base, info.width, info.height, recording, source.as_ref().map(|proof| proof.operation.batch));
             if let Some(proof) = &source {
                 id.source(&proof.versions);
             }
@@ -632,9 +771,11 @@ impl Presenter {
             { lease.source = source; }
             lease.copy = Some(id);
         }
-        TICKETED.fetch_add(1, Ordering::Relaxed);
-        let output = decided.map_or(crate::gpu::vk::present::Output::SDR, |d| crate::gpu::vk::present::Output { space: d.space, encode_srgb: d.encode_srgb, swap_rb: d.swap_rb });
-        Ok(Ticket { image: r.images[idx].as_raw(), format: r.format.as_raw(), width: info.width, height: info.height, index: idx as u8, output, lease: Some(r.leases[idx].clone()) })
+        if !matches!(fill, Fill::Black) {
+            TICKETED.fetch_add(1, Ordering::Relaxed);
+        }
+        self.last_space = output.space;
+        Ok(Ticket { image: dst.as_raw(), format: r.format.as_raw(), width: info.width, height: info.height, index: idx as u8, output, lease: Some(r.leases[idx].clone()) })
     }
 }
 
@@ -691,6 +832,10 @@ pub(in crate::gpu::native_frame) mod tests {
 
         fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool) {
             self.0.0.lock().push(format!("copy cb{} {}->{} {w}x{h} first={first}", cb.as_raw(), src.as_raw(), dst.as_raw()));
+        }
+
+        fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool) {
+            self.0.0.lock().push(format!("clear cb{} {} first={first}", cb.as_raw(), dst.as_raw()));
         }
     }
 
@@ -777,10 +922,9 @@ pub(in crate::gpu::native_frame) mod tests {
             presenter.prepare_source(source, &info, rec, &leaf)
         };
 
-        // A stale source is absent; incomplete coverage and a refused final
-        // writer preserve their exact reason before touching the recorder.
+        // Incomplete coverage and a refused final writer preserve their exact reason before touching the recorder. (A stale source,
+        // `Ok(None)`, is not a refusal any more: it presents black, `a_flip_with_no_surface_presents_black_and_counts_display_unwritten`.)
         for (source, reason) in [
-            (Ok(None), name::PRESENT_NOT_WRITTEN),
             (Err(super::super::draw::refusal::COLOR_LOAD_UNPROVEN), "color_attachment_load_unproven"),
             (Err(super::super::issue::seam::hole::READ_BEFORE_WRITE), "read_before_write"),
         ] {
@@ -860,13 +1004,112 @@ pub(in crate::gpu::native_frame) mod tests {
         assert_eq!(copy().unwrap().index, 0, "slot 0 can be written after the consumer releases it");
     }
 
+    fn token(key: &str) -> u64 {
+        row().split(' ').find_map(|t| t.strip_prefix(key)?.strip_prefix('=')?.parse::<u64>().ok()).unwrap()
+    }
+
+    /// A black ticket from a flip with no surface (for the worker's test).
+    pub(in crate::gpu::native_frame) fn record_black_ticket() -> (FlipInfo, Ticket) {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let info = info(64, 32, SDR);
+        (info, p.prepare(None, &info, &mut Rec(log, false), &leaf()).unwrap())
+    }
+
     #[test]
-    fn a_surface_no_command_wrote_is_present_not_written_and_records_nothing() {
+    fn a_flip_with_no_surface_presents_black_and_counts_display_unwritten() {
         let log = Arc::new(Log::default());
         let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
         let mut rec = Rec(log.clone(), false);
-        assert_eq!(p.prepare(None, &info(1920, 1080, SDR), &mut rec, &leaf()), Err(name::PRESENT_NOT_WRITTEN));
-        assert!(log.0.lock().is_empty());
+        let (unwritten, not_written, ticketed) = (token(name::DISPLAY_UNWRITTEN), token(name::PRESENT_NOT_WRITTEN), token("present_ticketed"));
+        let t = p.prepare(None, &info(1920, 1080, SDR), &mut rec, &leaf()).unwrap();
+        // The ring is the flip's size in the black format; the slot is cleared (no image use, no copy) in the open batch; SDR output.
+        assert!(t.is_unwritten());
+        assert_eq!((t.width, t.height, t.index, t.image), (1920, 1080, 0, 1001));
+        assert_eq!(t.format, vk::Format::R8G8B8A8_UNORM.as_raw());
+        assert_eq!(t.output, crate::gpu::vk::present::Output::SDR);
+        assert_eq!(*log.0.lock(), ["make R8G8B8A8_UNORM 1920x1080", "clear cb77 1001 first=true"]);
+        // Counted: the process-wide counters may rise from other tests too.
+        assert!(token(name::DISPLAY_UNWRITTEN) > unwritten && token(name::PRESENT_NOT_WRITTEN) > not_written, "{}", row());
+        // It is not a copy of a game image: present_ticketed counts copies. (Other tests may copy at the same time: only checked as not lower.)
+        assert!(token("present_ticketed") >= ticketed);
+        // The next slot rotates as a copy's does, and a second black flip reuses the ring.
+        let u = p.prepare(None, &info(1920, 1080, SDR), &mut rec, &leaf()).unwrap();
+        assert_eq!((u.index, u.image), (1, 1002));
+        assert_eq!(log.0.lock().iter().filter(|l| l.starts_with("make")).count(), 1);
+    }
+
+    #[test]
+    fn a_black_flip_uses_the_ring_of_its_size_in_whatever_format_and_a_game_picture_after_it_is_not_black() {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        let game = p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()).unwrap();
+        assert!(!game.is_unwritten());
+        drop(game);
+        let black = p.prepare(None, &info(64, 32, SDR), &mut rec, &leaf()).unwrap();
+        assert!(black.is_unwritten());
+        assert_eq!(black.format, vk::Format::A2B10G10R10_UNORM_PACK32.as_raw(), "the ring of the size is used: no new ring, no RINGS_MAX use");
+        assert_eq!(log.0.lock().iter().filter(|l| l.starts_with("make")).count(), 1);
+        // The slot the black ticket used is cleared, not copied into, and it is a game picture again after the next copy into the same slot.
+        let last = log.0.lock().last().cloned().unwrap();
+        assert_eq!(last, "clear cb77 1002 first=true");
+        let slot = black.index;
+        drop(black);
+        let mut later = Vec::new();
+        for _ in 0..RING {
+            let t = p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()).unwrap();
+            assert!(!t.is_unwritten());
+            if t.index == slot {
+                later.push(t.is_unwritten());
+            }
+        }
+        assert_eq!(later, [false]);
+        // A size no ring has: a new ring in the black format (the old ring stays).
+        let other = p.prepare(None, &info(128, 64, SDR), &mut rec, &leaf()).unwrap();
+        assert_eq!((other.format, other.width, other.height), (vk::Format::R8G8B8A8_UNORM.as_raw(), 128, 64));
+    }
+
+    #[test]
+    fn a_black_flip_after_an_hdr_picture_stays_in_its_colour_space_and_one_with_no_address_or_size_stays_the_last_picture() {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(OfferOps(Ops(log.clone(), Mutex::new(0)), vec![vk::ColorSpaceKHR::SRGB_NONLINEAR, vk::ColorSpaceKHR::HDR10_ST2084_EXT])));
+        let mut rec = Rec(log.clone(), false);
+        let hdr = p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32)), &info(64, 32, HDR), &mut rec, &leaf()).unwrap();
+        assert_eq!(hdr.output.space, vk::ColorSpaceKHR::HDR10_ST2084_EXT);
+        let black = p.prepare(None, &info(64, 32, HDR), &mut rec, &leaf()).unwrap();
+        assert_eq!(black.output, crate::gpu::vk::present::Output { space: vk::ColorSpaceKHR::HDR10_ST2084_EXT, encode_srgb: false, swap_rb: false });
+        assert!(black.is_unwritten());
+        // The title's blank flip (no address, no size), an unsized flip and an oversized one are not scanned out: no ticket, nothing recorded,
+        // the last picture stays (`present_not_written` is counted, `display_unwritten` is not).
+        let n = log.0.lock().len();
+        let not_written = token(name::PRESENT_NOT_WRITTEN);
+        let big = super::super::present::MAX_SIDE + 1;
+        for info in [
+            FlipInfo { address: 0, width: 0, height: 0, ..info(64, 32, SDR) },
+            FlipInfo { address: 0, ..info(64, 32, SDR) },
+            FlipInfo { width: 0, ..info(64, 32, SDR) },
+            FlipInfo { height: 0, ..info(64, 32, SDR) },
+            FlipInfo { width: big, ..info(64, 32, SDR) },
+            FlipInfo { height: big, ..info(64, 32, SDR) },
+        ] {
+            assert_eq!(p.prepare(None, &info, &mut rec, &leaf()), Err(name::PRESENT_NOT_WRITTEN), "{info:?}");
+        }
+        assert_eq!(log.0.lock().len(), n, "nothing is made or recorded");
+        assert!(token(name::PRESENT_NOT_WRITTEN) >= not_written + 6);
+    }
+
+    #[test]
+    fn a_black_flip_is_refused_by_name_when_the_ring_is_busy_or_there_is_no_command_buffer() {
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        assert_eq!(p.prepare(None, &info(64, 32, SDR), &mut Rec(log.clone(), true), &leaf()), Err(name::PRESENT_NO_COMMAND_BUFFER));
+        let mut rec = Rec(log.clone(), false);
+        let held: Vec<Ticket> = (0..RING).map(|_| p.prepare(None, &info(64, 32, SDR), &mut rec, &leaf()).unwrap()).collect();
+        let n = log.0.lock().len();
+        assert_eq!(p.prepare(None, &info(64, 32, SDR), &mut rec, &leaf()), Err(name::PRESENT_RING_BUSY));
+        assert_eq!(log.0.lock().len(), n, "no clear without a free slot");
+        drop(held);
     }
 
     #[test]
@@ -876,11 +1119,11 @@ pub(in crate::gpu::native_frame) mod tests {
         let before = token(name::PRESENT_DISPLAY_UNPROVEN);
         note_display_unproven();
         assert_eq!(token(name::PRESENT_DISPLAY_UNPROVEN), before + 1);
-        // A surface no command wrote, a refused transfer and a copy leave this counter alone (only the reader's refusal of a written surface adds).
+        // A flip with no surface (presented black), a refused transfer and a copy leave this counter alone (only the reader's refusal of a written surface adds).
         let log = Arc::new(Log::default());
         let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
         let mut rec = Rec(log.clone(), false);
-        assert_eq!(p.prepare(None, &info(64, 32, SDR), &mut rec, &leaf()), Err(name::PRESENT_NOT_WRITTEN));
+        assert!(p.prepare(None, &info(64, 32, SDR), &mut rec, &leaf()).unwrap().is_unwritten());
         assert_eq!(p.prepare(Some(surface(vk::Format::R32_SFLOAT, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
         assert!(p.prepare(Some(surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32)), &info(64, 32, SDR), &mut rec, &leaf()).is_ok());
         assert_eq!(token(name::PRESENT_DISPLAY_UNPROVEN), before + 1);
@@ -892,8 +1135,12 @@ pub(in crate::gpu::native_frame) mod tests {
         let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
         let mut rec = Rec(log.clone(), false);
         let good = surface(vk::Format::A2B10G10R10_UNORM_PACK32, 1280, 720);
-        // The size differs.
-        assert_eq!(p.prepare(Some(good), &info(1920, 1080, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        // The base differs, the image has no handle, or it is a volume: not a display image.
+        let mut moved = good;
+        moved.base += 4;
+        assert_eq!(p.prepare(Some(moved), &info(1280, 720, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        assert_eq!(p.prepare(Some(Surface { image: vk::Image::null(), ..good }), &info(1280, 720, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
+        assert_eq!(p.prepare(Some(Surface { extent: vk::Extent3D { width: 1280, height: 720, depth: 2 }, ..good }), &info(1280, 720, SDR), &mut rec, &leaf()), Err(name::DISPLAY_TRANSFER));
         // The format is not a display layout.
         assert_eq!(p.prepare(Some(surface(vk::Format::R32_SFLOAT, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
         assert_eq!(p.prepare(Some(surface(vk::Format::R8G8B8A8_SRGB, 1280, 720)), &info(1280, 720, SDR), &mut rec, &leaf()), Err("display_transfer:image_format"));
@@ -902,6 +1149,42 @@ pub(in crate::gpu::native_frame) mod tests {
         assert!(log.0.lock().is_empty(), "nothing is made or recorded for a refusal");
         // The same surface under an SDR word of its size is copied.
         assert!(p.prepare(Some(good), &info(1280, 720, SDR), &mut rec, &leaf()).is_ok());
+    }
+
+    #[test]
+    fn a_display_image_of_another_size_copies_its_overlap_and_an_exact_fit_copies_as_it_did() {
+        let a2b10 = vk::Format::A2B10G10R10_UNORM_PACK32;
+        let one = |w: u32, h: u32, flip_w: u32, flip_h: u32| {
+            let log = Arc::new(Log::default());
+            let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+            let t = p.prepare(Some(surface(a2b10, w, h)), &info(flip_w, flip_h, SDR), &mut Rec(log.clone(), false), &leaf()).unwrap();
+            assert!(!t.is_unwritten());
+            assert_eq!((t.width, t.height), (flip_w, flip_h), "the ticket is the flip's size");
+            let l = log.0.lock().clone();
+            l
+        };
+        let make = |w: u32, h: u32| format!("make A2B10G10R10_UNORM_PACK32 {w}x{h}");
+        // Exact fit: as it was (make, use, copy; no clear).
+        assert_eq!(one(1920, 1080, 1920, 1080), [make(1920, 1080), "use 5 TransferSrc".into(), "copy cb77 5->1001 1920x1080 first=true".into()]);
+        // Smaller image: the overlap is copied into a cleared ring image (the clear first, then the copy into the cleared image).
+        let before = token(name::DISPLAY_SIZE_OVERLAP);
+        assert_eq!(one(1280, 720, 1920, 1080), [make(1920, 1080), "use 5 TransferSrc".into(), "clear cb77 1001 first=true".into(), "copy cb77 5->1001 1280x720 first=false".into()]);
+        assert!(token(name::DISPLAY_SIZE_OVERLAP) > before);
+        // Wider but shorter: the smaller side of each axis.
+        assert_eq!(one(2560, 540, 1920, 1080), [make(1920, 1080), "use 5 TransferSrc".into(), "clear cb77 1001 first=true".into(), "copy cb77 5->1001 1920x540 first=false".into()]);
+        // Larger on both axes: the whole flip rectangle is covered, so nothing is cleared.
+        assert_eq!(one(3840, 2160, 1920, 1080), [make(1920, 1080), "use 5 TransferSrc".into(), "copy cb77 5->1001 1920x1080 first=true".into()]);
+        // Bigger display than the image on one axis only.
+        assert_eq!(one(3840, 720, 1920, 1080), [make(1920, 1080), "use 5 TransferSrc".into(), "clear cb77 1001 first=true".into(), "copy cb77 5->1001 1920x720 first=false".into()]);
+        // The second ticket of a ring slot (an image with a layout) clears and copies with `first=false` both times.
+        let log = Arc::new(Log::default());
+        let mut p = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
+        let mut rec = Rec(log.clone(), false);
+        for _ in 0..RING + 1 {
+            p.prepare(Some(surface(a2b10, 640, 360)), &info(1280, 720, SDR), &mut rec, &leaf()).unwrap();
+        }
+        let l = log.0.lock().clone();
+        assert_eq!(&l[l.len() - 2..], ["clear cb77 1001 first=false", "copy cb77 5->1001 640x360 first=false"]);
     }
 
     #[test]
@@ -982,6 +1265,9 @@ pub(in crate::gpu::native_frame) mod tests {
         fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool) {
             self.0.copy(cb, src, dst, w, h, first)
         }
+        fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool) {
+            self.0.clear(cb, dst, first)
+        }
         fn colour_spaces(&self) -> Vec<vk::ColorSpaceKHR> {
             vec![vk::ColorSpaceKHR::SRGB_NONLINEAR, vk::ColorSpaceKHR::HDR10_ST2084_EXT]
         }
@@ -1017,6 +1303,9 @@ pub(in crate::gpu::native_frame) mod tests {
         }
         fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool) {
             self.0.copy(cb, src, dst, w, h, first)
+        }
+        fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool) {
+            self.0.clear(cb, dst, first)
         }
         fn colour_spaces(&self) -> Vec<vk::ColorSpaceKHR> {
             self.1.get().list
@@ -1062,6 +1351,9 @@ pub(in crate::gpu::native_frame) mod tests {
         }
         fn copy(&self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32, first: bool) {
             self.0.copy(cb, src, dst, w, h, first)
+        }
+        fn clear(&self, cb: vk::CommandBuffer, dst: vk::Image, first: bool) {
+            self.0.clear(cb, dst, first)
         }
         fn colour_spaces(&self) -> Vec<vk::ColorSpaceKHR> {
             self.1.clone()

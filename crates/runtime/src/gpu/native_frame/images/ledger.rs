@@ -169,7 +169,7 @@ mod retained_tests {
         let snapshot = |_: &dyn Arena, region: Region| Ok(vec![cpu.capture(region.bytes)?.run]);
         let access = Access::Gpu { op: operation(7), usage: Use::Read };
         let sources = store.retained_image_sources_with(&arena, array, access, Some(&initial), &snapshot).unwrap();
-        assert_eq!(sources.iter().map(|s| s.version).collect::<Vec<_>>(), initial);
+        assert_eq!(sources.iter().map(|s| s.version().unwrap()).collect::<Vec<_>>(), initial);
         assert_eq!(sources[2].region.bytes, first_half);
         assert_eq!(sources[3].region.bytes, second_half);
         assert_eq!(sources[3].writer, Some(operation(3)));
@@ -193,7 +193,7 @@ mod retained_tests {
         let backing = cpu.run.clip(cells[0].bytes).unwrap();
         let retirement = Retirement { run: backing, last_uses: Box::new([]) };
         assert_eq!(store.retire_resource_backing(&retirement), Err("allocation_gpu_use_pending"));
-        assert_eq!(store.retained_image_sources_with(&arena, replacement, access, Some(&new), &snapshot).unwrap()[0].version, new[0]);
+        assert_eq!(store.retained_image_sources_with(&arena, replacement, access, Some(&new), &snapshot).unwrap()[0].version(), Some(new[0]));
         // The current writer exists, but belongs to the replacement image.
         assert_eq!(store.retained_image_sources_with(&arena, cells[0], access, None, &snapshot),
             Err("resource_alias_unproven"));
@@ -204,9 +204,9 @@ mod retained_tests {
             Err("cpu_write_clip_changed"));
         let history = store.image_content_history();
         let first = sources[2];
-        assert!(history.revalidate(first.version, first.region, cpu.capture(first_half).unwrap().run, access).is_ok());
-        assert_eq!(store.retained_image_sources_with(&arena, cells[1], access, None, &snapshot).unwrap()[0].version, initial[1]);
-        assert_eq!(store.retained_image_sources_with(&arena, cells[3], access, None, &snapshot).unwrap()[0].version, initial[4]);
+        assert!(history.revalidate(first.version().unwrap(), first.region, cpu.capture(first_half).unwrap().run, access).is_ok());
+        assert_eq!(store.retained_image_sources_with(&arena, cells[1], access, None, &snapshot).unwrap()[0].version(), Some(initial[1]));
+        assert_eq!(store.retained_image_sources_with(&arena, cells[3], access, None, &snapshot).unwrap()[0].version(), Some(initial[4]));
 
         store.remap_resource_backing(cells[3].bytes, &[cpu.run], &[]).unwrap();
         assert_eq!(store.retained_image_sources_with(&arena, cells[3], access, None, &snapshot), Err("read_before_write"));
@@ -1837,15 +1837,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         &mut self, sources: &[super::version::ImageSource], access: super::super::resource::Access,
     ) -> Result<(), &'static str> {
         use super::super::resource::Access;
+        use super::version::SourceFrom;
         let Access::Gpu { op, .. } = access else {
             return Err("resource_gpu_access_required");
         };
+        // A device value has no version to revalidate: it holds while the image's own record still says the block has no memory.
+        for source in sources.iter().filter(|source| source.is_device_value()) {
+            self.check_device_value_source(source.region)?;
+        }
         let history = self.resource_history();
         for source in sources {
-            history.revalidate(source.version, source.region, source.backing, access)?;
+            if let SourceFrom::Version { backing, version } = source.from {
+                history.revalidate(version, source.region, backing, access)?;
+            }
         }
         for source in sources {
-            history.retain(source.version, op.batch)?;
+            if let SourceFrom::Version { version, .. } = source.from {
+                history.retain(version, op.batch)?;
+            }
         }
         Ok(())
     }

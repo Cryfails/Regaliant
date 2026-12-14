@@ -2130,6 +2130,10 @@ struct WaitHow {
     /// Alone mode: a write to its label was still queued on another queue before it, its
     /// producer not yet walked (`Run::run_front`).
     early: bool,
+    /// Alone mode: passed on guest memory's value (or the walk's) while the executor's own newer
+    /// write of the label, which another queue writes, was not yet in guest memory and did not
+    /// meet it (`Run::run_front`).
+    stale: bool,
 }
 
 impl std::fmt::Display for WaitHow {
@@ -2137,6 +2141,9 @@ impl std::fmt::Display for WaitHow {
         write!(f, "{:#x} func {} ref {:#x}: own {:x?}{}, walk {:x?}, {}, guest now {:x?}", self.addr, self.func, self.reference, self.own, if self.fresh { " (this frame's)" } else { "" }, self.walk, if self.cross { "another queue's" } else { "no other queue's" }, self.guest)?;
         if self.early {
             write!(f, ", its producer's write still queued before it")?;
+        }
+        if self.stale {
+            write!(f, ", passed on a value from before its own pending write")?;
         }
         Ok(())
     }
@@ -14216,6 +14223,10 @@ struct XStats {
     /// Alone mode: waits that passed while a write to their label (a CP write or an effect's)
     /// was still queued on another queue before them (`Run::run_front`).
     waits_early: u64,
+    /// Alone mode: waits on a label another queue writes that passed on guest memory's value (or
+    /// the walk's) while the executor's own newer write of it, not yet in guest memory, did not
+    /// meet them (`Run::run_front`).
+    waits_stale: u64,
     /// Alone mode, no queue able to go on: waits whose label was read back from the mirror (each
     /// read waits for the GPU to be idle), the time those reads took, and waits not read back as
     /// their label is one the executor's own CP writes set (`step_in_order`).
@@ -15554,6 +15565,12 @@ impl Run {
             if pass && wait_producer_on() && !held && self.producer_before(q, addr, wide).is_some() {
                 return false;
             }
+            // (Nor on guest memory's value from before the executor's own newer write of a label
+            // another queue writes, its effect not yet in guest memory: a reset written after the
+            // last use's signal, which landed first. Held past `hold_ms`, it passes all the same.)
+            if pass && wait_producer_on() && !held && !delivered && !own.is_some_and(ok) && self.wait_value(addr, wide).is_some_and(|v| !ok(v)) && self.cross(q, addr, wide) {
+                return false;
+            }
             return pass;
         }
         // (Every frame drawn, beside main: a wait main's command processor has gone past (it has
@@ -16521,7 +16538,7 @@ impl Run {
                     format!("{}, {}, {}, {}, {}, {} (by owner: {nv})", m(n[0]), m(n[1]), m(n[2]), m(n[3]), m(n[4]), m(n[5]))
                 };
                 { let lx = self.k.sync(); crate::info!("native exec: the mirror: {} MiB of pages bound in {} MiB of blocks ({} MiB of free slots; the pages by the walk's last touch in its last 2, 8, 30 and 120 flips, before, never: {ages} MiB); pages untouched for long proposed for giving back so far {}, unbound {} (kept for GPU results not landed {}, for the executor's own {}); blocks emptied for their memory: {} rounds, {} pages moved on the GPU, {} blocks freed, {} binds after the work before them; the written-bit map's pages bound {} (zeroed so far {} MiB); the mirror's pages filled as bound {} MiB", (lx.ex.mirror.pages * lx.ex.mirror.page) >> 20, lx.ex.mirror.held_bytes() >> 20, lx.ex.mirror.holes() >> 20, self.lsnap.mirror_proposed, MIRROR_UNBOUND.load(Ordering::Relaxed), self.stats.mirror_kept_gpu, MIRROR_KEPT_OWN.load(Ordering::Relaxed), self.stats.mirror_compact_rounds, lx.ex.stats.mirror_moved_pages, lx.ex.stats.mirror_blocks_freed, lx.ex.stats.binds_after_work, lx.ex.mirror.marks.as_ref().map_or("dense".to_string(), |m| format!("{} MiB, {} given back so far", m.bytes >> 20, m.given_back)), lx.ex.stats.marks_zeroed >> 20, lx.ex.stats.mirror_zeroed >> 20); }
-                { let sw: Vec<u64> = ::native::exec::SAT_WAITS.iter().map(|a| a.load(Ordering::Relaxed)).collect(); crate::info!("native exec: the submissions' waits so far at flip {}: {} left out as passed, {} taken on the host ({:.1} ms, the longest {:.2} ms), {} kept for the GPU (`native set satwaits`); {} waits passed with a write to their label still queued before them on another queue", self.flips, sw[0], sw[1], sw[3] as f64 / 1e6, sw[4] as f64 / 1e6, sw[2], self.stats.waits_early); }
+                { let sw: Vec<u64> = ::native::exec::SAT_WAITS.iter().map(|a| a.load(Ordering::Relaxed)).collect(); crate::info!("native exec: the submissions' waits so far at flip {}: {} left out as passed, {} taken on the host ({:.1} ms, the longest {:.2} ms), {} kept for the GPU (`native set satwaits`); {} waits passed with a write to their label still queued before them on another queue, {} on a value from before their own pending write", self.flips, sw[0], sw[1], sw[3] as f64 / 1e6, sw[4] as f64 / 1e6, sw[2], self.stats.waits_early, self.stats.waits_stale); }
                 { let rc: Vec<u64> = ::native::gpu::RECLAIMS.iter().map(|a| a.load(Ordering::Relaxed)).collect(); let sites: Vec<String> = { let mut v: Vec<(u32, u64)> = ::native::gpu::RECLAIM_SITES.lock().ok().and_then(|g| g.as_ref().map(|m| m.iter().map(|(a, b)| (*a, *b)).collect())).unwrap_or_default(); v.sort_by(|a, b| b.1.cmp(&a.1)); v.iter().take(8).map(|(l, n)| format!("line {l} {n}")).collect() }; crate::info!("native exec: the mirror's pages bound so far at flip {}: {} given back before (since under 0.25 s {}, 1 s {}, 4 s {}, 30 s {}, longer {}; by the claim's line: {}), {} never given back", self.flips, rc[..5].iter().sum::<u64>(), rc[0], rc[1], rc[2], rc[3], rc[4], sites.join(", "), rc[5]); }
             }
         }
@@ -16543,7 +16560,20 @@ impl Run {
             // producer not yet walked: the wait passes on a value from before (the walk's, guest
             // memory's). Counted and its first 64 said, `waits_early`.)
             let early = if alone() { self.producer_before(q, addr, wide) } else { None };
-            let how = WaitHow { addr, func, reference, own: self.wait_value(addr, wide), fresh: self.is_fresh(addr, wide), walk, cross: self.cross(q, addr, wide), guest: guest_value(addr, wide), early: early.is_some() };
+            let stale = alone() && {
+                let okf = |v: u64| compare(func, v & mask, reference & mask);
+                let done = GUEST_M_DONE.load(Ordering::Acquire);
+                let due = |a: u64| self.label_due.get(&a).copied().unwrap_or(0);
+                let pending = due(addr) > done || (wide && due(addr + 4) > done);
+                pending && self.wait_value(addr, wide).is_some_and(|v| !okf(v)) && (walk.is_some_and(okf) || guest_value(addr, wide).is_some_and(okf)) && self.cross(q, addr, wide)
+            };
+            let how = WaitHow { addr, func, reference, own: self.wait_value(addr, wide), fresh: self.is_fresh(addr, wide), walk, cross: self.cross(q, addr, wide), guest: guest_value(addr, wide), early: early.is_some(), stale };
+            if stale {
+                self.stats.waits_stale += 1;
+                if self.stats.waits_stale <= 64 {
+                    crate::info!("native exec: alone mode: queue {q:#x}'s wait at flip {} passes on a value from before its own pending write: {how}", self.flips);
+                }
+            }
             if let Some((s, q2, mine, kind)) = early {
                 self.stats.waits_early += 1;
                 if self.stats.waits_early <= 64 {

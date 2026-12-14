@@ -169,6 +169,22 @@ impl Backend for VkBackend {
         self.copy_dependencies.clone()
     }
 
+    fn note_opened(&self, slot: usize, value: u64, cmd: CmdId) {
+        self.loss.open(Batch { timeline: Timeline::Queue(slot), value }, cmd);
+    }
+
+    fn note_side_opened(&self, slot: usize, value: u64, pool: usize) {
+        // The spine has reserved this pool. Its last checkout is the side
+        // command buffer the caller is about to use.
+        let cmd = {
+            let p = self.side_pools[slot][pool].lock();
+            p.next.checked_sub(1).and_then(|i| p.bufs.get(i)).map(|cb| cb.as_raw())
+        };
+        if let Some(cmd) = cmd {
+            self.loss.open(Batch { timeline: Timeline::GraphicsSide(slot), value }, cmd);
+        }
+    }
+
     fn note_closed(&self, slot: usize, item: SubmitItem) {
         self.loss.close(Batch { timeline: Timeline::Queue(slot), value: item.value }, item.cmd, game_edges(slot, &item));
     }

@@ -6,13 +6,14 @@ use super::binds::{BlockBind, OpaqueBind};
 use crate::gpu::native_frame::{compute::At, resource::{Batch, Operation, Timeline}};
 use ash::vk;
 use parking_lot::{Mutex, MutexGuard};
-use std::{collections::VecDeque, mem::size_of, sync::{OnceLock, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use std::{collections::VecDeque, mem::size_of, sync::{OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
 const TIMELINES: usize = 2 * MAX_QUEUES + 1;
 const GAME: (usize, usize) = (1024, 1024);
 const SIDE: (usize, usize) = (192, 192);
 const BIND: (usize, usize) = (256, 128);
 const OPERANDS: usize = 4;
+const FAULT_MATCH_CAP: usize = 16;
 
 fn index(timeline: Timeline) -> usize {
     match timeline {
@@ -60,6 +61,7 @@ pub(crate) enum Operand {
     Buffer {
         handle: u64,
         generation: Option<u64>,
+        /// The native buffer's base device address, before adding offset.
         address: Option<u64>,
         offset: u64,
         bytes: u64,
@@ -202,6 +204,7 @@ struct Lane {
     first_serial: u64,
     progress: Progress,
     evicted_unreached: Omitted,
+    recording: Option<(CmdId, u64)>,
 }
 
 impl Lane {
@@ -213,6 +216,7 @@ impl Lane {
             first_serial: 0,
             progress: Progress::default(),
             evicted_unreached: Omitted::default(),
+            recording: None,
         }
     }
 
@@ -259,6 +263,9 @@ pub(super) struct LossRecord {
     frozen: AtomicBool,
     started: Instant,
     lanes: [Mutex<Lane>; TIMELINES],
+    // One recording per live timeline. The handle is a lookup hint only.
+    // The batch identity is read under the same lock as the append.
+    active: [AtomicU64; TIMELINES - 1],
 }
 
 static RECORD: OnceLock<LossRecord> = OnceLock::new();
@@ -272,6 +279,13 @@ pub(super) fn init() -> &'static LossRecord {
 #[allow(dead_code)] // draw, dispatch and image emission sites are owned by other lanes
 pub(crate) fn emitted(at: impl Into<Occurrence>, cmd: CmdId, command: Command, operands: &[Operand]) -> Option<Emitted> {
     RECORD.get()?.emit(at.into(), cmd, command, operands.iter().copied(), operands.len())
+}
+
+/// For helpers that have the actual command buffer and no resource operation.
+/// The live batch's timeline and value also distinguish pooled recordings.
+#[allow(dead_code)] // the native helper owners supply the actual emissions
+pub(crate) fn emitted_on_cmd(cmd: CmdId, at: Option<At>, command: Command, operands: &[Operand]) -> Option<Emitted> {
+    RECORD.get()?.emit_on_cmd(cmd, at, command, operands)
 }
 
 /// Feed the post-emission write-publication result back to the same row.
@@ -290,6 +304,11 @@ pub(in crate::gpu::native_frame) fn freeze() {
 
 pub(in crate::gpu::native_frame) fn since_start() -> Option<Duration> {
     Some(RECORD.get()?.started.elapsed())
+}
+
+pub(in crate::gpu::native_frame) fn fault_buffer_matches(lo: u64, hi: u64, write: bool) -> Option<String> {
+    let record = RECORD.get()?;
+    record.frozen.load(Ordering::Acquire).then(|| record.match_buffers(lo, hi, write))
 }
 
 pub(in crate::gpu::native_frame) fn dump(mut log: impl FnMut(&str)) {
@@ -312,6 +331,7 @@ impl LossRecord {
                 Timeline::GraphicsSide(_) => side,
                 Timeline::SparseBind => bind,
             }))),
+            active: Default::default(),
         }
     }
 
@@ -329,6 +349,32 @@ impl LossRecord {
         self.write(at.batch.timeline)?.emit(at, cmd, command, operands, operand_count)
     }
 
+    pub(super) fn open(&self, batch: Batch, cmd: CmdId) {
+        let Some(active) = self.active.get(index(batch.timeline)) else { return };
+        if let Some(mut lane) = self.write(batch.timeline)
+            && let Some(row) = lane.boundary(batch.value)
+        {
+            row.cmd = Some(cmd);
+            lane.recording = Some((cmd, batch.value));
+            active.store(cmd, Ordering::Release);
+        }
+    }
+
+    fn emit_on_cmd(&self, cmd: CmdId, at: Option<At>, command: Command, operands: &[Operand]) -> Option<Emitted> {
+        if cmd == 0 {
+            return None;
+        }
+        let i = self.active.iter().position(|raw| raw.load(Ordering::Acquire) == cmd)?;
+        let timeline = timeline(i);
+        let mut lane = self.write(timeline)?;
+        let (active, value) = lane.recording?;
+        if active != cmd {
+            return None;
+        }
+        let occurrence = Occurrence { batch: Batch { timeline, value }, at, recording: None };
+        lane.emit(occurrence, cmd, command, operands.iter().copied(), operands.len())
+    }
+
     fn publish(&self, token: Emitted, result: Result<(), &'static str>) {
         let Some(mut lane) = self.write(token.timeline) else { return };
         let Some(i) = token.serial.checked_sub(lane.first_serial) else { return };
@@ -344,6 +390,10 @@ impl LossRecord {
             row.cmd = cmd;
             row.edges = edges;
             row.submit = Submit::Closed;
+            if lane.recording.is_some_and(|(_, value)| value == batch.value) {
+                lane.recording = None;
+                self.active[index(batch.timeline)].store(0, Ordering::Release);
+            }
         }
     }
 
@@ -404,6 +454,42 @@ impl LossRecord {
 
     fn freeze(&self) {
         self.frozen.store(true, Ordering::Release);
+    }
+
+    fn match_buffers(&self, lo: u64, hi: u64, write: bool) -> String {
+        use std::fmt::Write;
+
+        let mut evidence = String::new();
+        let mut count = 0;
+        for (i, lane) in self.lanes.iter().enumerate() {
+            let lane = lane.lock();
+            for row in lane.rows.iter().filter(|row| row.at.batch.value > lane.progress.reached) {
+                let batch = row.at.batch;
+                let boundary = &lane.boundaries[(batch.value % lane.boundaries.len() as u64) as usize];
+                if boundary.value != batch.value || !matches!(boundary.submit, Submit::Returned(vk::Result::SUCCESS) | Submit::InCall) {
+                    continue;
+                }
+                for operand in row.operands.iter().flatten().chain(row.command.descriptors.iter()) {
+                    let Operand::Buffer { handle, generation, address: Some(base), offset, bytes, write: stores } = *operand else { continue };
+                    // A writable binding can also be read. For a write fault, a
+                    // read-only binding cannot supply the destination.
+                    if write && !stores {
+                        continue;
+                    }
+                    let Some(start) = base.checked_add(offset) else { continue };
+                    let Some(end) = bytes.checked_sub(1).and_then(|len| start.checked_add(len)) else { continue };
+                    if start <= hi && lo <= end {
+                        count += 1;
+                        if count <= FAULT_MATCH_CAP {
+                            let t = timeline(i);
+                            let _ = write!(evidence, " [{t:?}/{}/{} {} {:?} buffer={handle:#x} gen={generation:?} span={start:#x}..={end:#x}]",
+                                batch.value, row.ordinal, row.command.kind, boundary.submit);
+                        }
+                    }
+                }
+            }
+        }
+        format!("retained bound-span overlaps={count} shown={}; effective GPU operand unknown{evidence}", count.min(FAULT_MATCH_CAP))
     }
 
     fn dump(&self, mut log: impl FnMut(&str)) {
@@ -497,6 +583,10 @@ mod tests {
         fn begin_cmd(&self, slot: usize, _: usize) -> Result<CmdId, BackendError> { Ok(70 + slot as u64) }
         fn wait_barrier(&self, _: CmdId) {}
         fn wait_any(&self, _: &[(usize, u64)], _: Duration) -> Result<(), BackendError> { Ok(()) }
+
+        fn note_opened(&self, slot: usize, value: u64, cmd: CmdId) {
+            self.loss.open(batch(slot, value), cmd);
+        }
 
         fn note_closed(&self, slot: usize, item: SubmitItem) {
             self.loss.close(batch(slot, item.value), item.cmd, Edges { game: item.waits, ..Edges::default() });
@@ -599,6 +689,82 @@ mod tests {
             "publication=Some(Err(\"cpu_write_clip_changed\"))", "view: Some(9)", "address: Some(5000)"] {
             assert!(log.contains(part), "missing {part}, {log}");
         }
+    }
+
+    #[test]
+    fn lossrec_cmd_lookup_tracks_game_side_and_reused_handle() {
+        let (device, spine, _) = fake(None);
+        let gfx = spine.attach(crate::gpu::GFX, "gfx").unwrap();
+        let cmd = spine.open_cmd(gfx).unwrap();
+        let a = At { queue: crate::gpu::GFX, submit: 5, packet: 0x3030, seq: 8 };
+        let log_cmd = |cmd, at, kind| device.loss.emit_on_cmd(cmd, at, Command::named(kind), &[]);
+        assert!(log_cmd(cmd, Some(a), "game copy").is_some());
+        assert_eq!(spine.flush(gfx), Ok(1));
+        assert!(log_cmd(cmd, None, "closed game").is_none());
+        assert_eq!(spine.open_cmd(gfx), Ok(cmd)); // The fake backend reuses every checkout's handle.
+        assert!(log_cmd(cmd, None, "next game copy").is_some());
+
+        let side = Timeline::GraphicsSide(1);
+        let one = Batch { timeline: side, value: 1 };
+        let two = Batch { timeline: side, value: 2 };
+        device.loss.open(one, 0x100);
+        assert!(log_cmd(0x100, None, "side clear").is_some());
+        device.loss.open(two, 0x101);
+        device.loss.close(one, Some(0x100), Edges::default()); // Older side closed at submit.
+        assert!(log_cmd(0x100, None, "closed side").is_none());
+        assert!(log_cmd(0x101, None, "side refill").is_some());
+        assert!(log_cmd(0, None, "null").is_none());
+        let log = snapshot(&device.loss);
+        for part in ["emitted Queue(0)/1/0", "emitted Queue(0)/2/0", "packet: 3030",
+            "emitted GraphicsSide(1)/1/0", "emitted GraphicsSide(1)/2/0", "side refill"] {
+            assert!(log.contains(part), "missing {part}, {log}");
+        }
+    }
+
+    #[test]
+    fn lossrec_fault_spans_link_only_possible_buffer_accesses_and_cap_output() {
+        let r = LossRecord::new((8, 32), (2, 2), (2, 2));
+        let read = 0x3_1021_3000;
+        let write = 0xffff_ffff_0000_3000;
+        let read_binding = Operand::Buffer { handle: 10, generation: None, address: Some(read - 8),
+            offset: 8, bytes: 4, write: false };
+        let write_binding = Operand::Buffer { handle: 11, generation: Some(2), address: Some(write),
+            offset: 0xffc, bytes: 4, write: true };
+        let out_of_page = Operand::Buffer { handle: 12, generation: None, address: Some(write),
+            offset: 0x1000, bytes: 4, write: true };
+        let record = |value, kind, binding| {
+            r.emit(batch(0, value).into(), 60, Command::named(kind), [binding].into_iter(), 1).unwrap();
+        };
+        record(1, "observed", write_binding);
+        record(2, "reader", read_binding);
+        record(2, "another reader", Operand::Buffer { handle: 13, generation: None, address: Some(write),
+            offset: 0, bytes: 8, write: false });
+        record(2, "other page", out_of_page);
+        record(2, "unknown", Operand::Buffer { handle: 14, generation: None, address: None,
+            offset: write, bytes: 4, write: true });
+        record(2, "overflow", Operand::Buffer { handle: 15, generation: None, address: Some(u64::MAX),
+            offset: write + 1, bytes: 4, write: true });
+        for _ in 0..17 {
+            record(3, "candidate", write_binding);
+        }
+        record(4, "failed", write_binding);
+        record(5, "never attempted", write_binding);
+        let timeline = Timeline::Queue(0);
+        r.attempt(timeline, (1..=4).map(|value| (value, Some(60), Edges::default())), QUEUE);
+        r.result(timeline, [1, 2].into_iter(), Ok(()));
+        r.result(timeline, [4].into_iter(), Err(vk::Result::ERROR_DEVICE_LOST));
+        r.sample(timeline, 1);
+        r.freeze();
+
+        let matches = r.match_buffers(read, read + 0xfff, false);
+        assert!(matches.contains("overlaps=1 shown=1"), "{matches}");
+        assert!(matches.contains("Queue(0)/2/0 reader Returned(SUCCESS) buffer=0xa"), "{matches}");
+        assert!(r.match_buffers(read, read + 0xfff, true).contains("overlaps=0 shown=0"));
+        let matches = r.match_buffers(write, write + 0xfff, true);
+        assert!(matches.contains("overlaps=17 shown=16"), "{matches}");
+        assert!(matches.contains("Queue(0)/3/15 candidate InCall buffer=0xb gen=Some(2)"), "{matches}");
+        assert!(matches.contains("span=0xffffffff00003ffc..=0xffffffff00003fff"), "{matches}");
+        assert!(!matches.contains("/3/16") && !matches.contains("failed") && !matches.contains("observed"), "{matches}");
     }
 
     #[test]

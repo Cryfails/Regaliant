@@ -244,6 +244,10 @@ pub trait Backend: Send + Sync {
     #[doc(hidden)]
     fn note_wait_barrier(&self, _slot: usize, _value: u64, _cmd: CmdId) {}
     #[doc(hidden)]
+    fn note_opened(&self, _slot: usize, _value: u64, _cmd: CmdId) {}
+    #[doc(hidden)]
+    fn note_side_opened(&self, _slot: usize, _value: u64, _pool: usize) {}
+    #[doc(hidden)]
     fn note_closed(&self, _slot: usize, _item: SubmitItem) {}
     #[doc(hidden)]
     fn note_cpu_published(&self, _slot: usize, _value: u64) {}
@@ -1798,6 +1802,7 @@ impl Spine {
         }
         let value = q.side_last.checked_add(1).ok_or(Stop(waits::MISSING_BATCH))?;
         q.side_recording = Some(SideRecording { pool, after, value });
+        self.backend.note_side_opened(slot, value, pool);
         Ok(OrderBatch { timeline: Timeline::GraphicsSide(slot), value })
     }
 
@@ -1930,6 +1935,7 @@ impl Spine {
                 let receipt = self.reserve_copy_dependency();
                 q.open.cmd = Some(c);
                 q.open.pool = Some(p);
+                self.backend.note_opened(slot, q.last_value + 1, c);
                 if let Some(f) = self.batch_begin.get() {
                     f(slot, c, q.last_value + 1);
                 }

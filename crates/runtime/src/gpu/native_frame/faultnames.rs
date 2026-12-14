@@ -287,6 +287,11 @@ pub fn fault_lines(report: Option<&RawFault>, name: &dyn Fn(u64, u64, u64) -> Ve
         let owners = name(*reported, lo, hi);
         let owners = if owners.is_empty() { OUTSIDE.to_string() } else { owners.join(" | ") };
         out.push(format!("address info {i}: {kind} at {reported:#x}, range {lo:#x}..={hi:#x} (precision {precision:#x}): {owners}"));
+        if matches!(kind.as_str(), "READ_INVALID" | "WRITE_INVALID")
+            && let Some(matches) = super::submit::lossrec::fault_buffer_matches(lo, hi, kind == "WRITE_INVALID")
+        {
+            out.push(format!("address info {i}: {matches}"));
+        }
     }
     for (i, (d, code, data)) in r.vendors.iter().enumerate() {
         out.push(format!("vendor info {i}: '{d}' code {code:#x} data {data:#x}"));

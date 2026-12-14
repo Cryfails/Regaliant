@@ -150,7 +150,12 @@ pub enum Resolve {
     Poll,
 }
 
-/// Wait for a pending native write before deciding from the refusal book or the wait graph.
+/// How many flips a wait whose only open question is a queue-wide unknown writer polls through before it ends by name
+/// (`wait_writer_unknown`). A progress count of the title's own frames, never a clock.
+pub const UNKNOWN_WAIT_FLIPS: u64 = 2;
+
+/// Wait for a pending native write before deciding from the refusal book or the wait graph. This is the decision once an
+/// unknown writer's flips are spent; a wait in progress goes through [`resolve_waiting`].
 pub fn resolve(f: Facts) -> Resolve {
     if f.pending {
         return Resolve::WaitPending;
@@ -165,6 +170,18 @@ pub fn resolve(f: Facts) -> Resolve {
         return Resolve::Fail(name::WAIT_WRITER_UNKNOWN);
     }
     Resolve::Poll
+}
+
+/// [`resolve`] for a wait that has run through `flips_waited` flips since it began (the spine's flip count now minus its
+/// count at the wait's start). A writer the book names for the word (a refused writer that covers it) and a cycle end the wait
+/// as in [`resolve`]. An unknown writer alone is per queue, not per word: it may have written anywhere, so it does not end the
+/// wait on its own. The wait polls, as the command processor does, until `UNKNOWN_WAIT_FLIPS` flips have passed, then ends by
+/// `wait_writer_unknown`. A pending native write is waited for first, always.
+pub fn resolve_waiting(f: Facts, flips_waited: u64) -> Resolve {
+    match resolve(f) {
+        Resolve::Fail(name::WAIT_WRITER_UNKNOWN) if flips_waited < UNKNOWN_WAIT_FLIPS => Resolve::Poll,
+        other => other,
+    }
 }
 
 /// The wait-for graph. `edges[i]` is `Some(mask)` for a reader that waits and whose awaited word has no pending
@@ -209,4 +226,63 @@ pub fn cycle_members(edges: &[Option<u8>; MAX_QUEUES]) -> u8 {
         }
     }
     reach.iter().enumerate().fold(0, |mask, (i, path)| mask | (path & (1 << i)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unknown_only() -> Facts {
+        Facts { newer: Newer { refused: None, unknown: 1 << 3 }, ..Facts::default() }
+    }
+
+    #[test]
+    fn n20n5_resolve_waiting_polls_an_unknown_writer_alone_until_the_flips_are_spent() {
+        let f = unknown_only();
+        assert_eq!(resolve_waiting(f, 0), Resolve::Poll);
+        assert_eq!(resolve_waiting(f, UNKNOWN_WAIT_FLIPS - 1), Resolve::Poll);
+        assert_eq!(resolve_waiting(f, UNKNOWN_WAIT_FLIPS), Resolve::Fail(name::WAIT_WRITER_UNKNOWN));
+        assert_eq!(resolve_waiting(f, UNKNOWN_WAIT_FLIPS + 40), Resolve::Fail(name::WAIT_WRITER_UNKNOWN));
+        assert_eq!(UNKNOWN_WAIT_FLIPS, 2);
+    }
+
+    #[test]
+    fn n20n5_resolve_waiting_table_pending_cycle_refused_unknown_and_flips() {
+        let refused = Newer { refused: Some(2), unknown: 0 };
+        let both = Newer { refused: Some(2), unknown: 1 << 3 };
+        let unknown = unknown_only().newer;
+        for flips in [0, 1, 2, 3] {
+            // A pending native write is waited for, whatever the book says.
+            for newer in [Newer::default(), refused, both, unknown] {
+                for cycle in [false, true] {
+                    assert_eq!(resolve_waiting(Facts { pending: true, newer, cycle }, flips), Resolve::WaitPending, "{flips} {newer:?} {cycle}");
+                }
+            }
+            // A cycle ends the wait as before, with or without an unknown writer.
+            assert_eq!(resolve_waiting(Facts { pending: false, newer: Newer::default(), cycle: true }, flips), Resolve::Fail(name::WAIT_CYCLE));
+            assert_eq!(resolve_waiting(Facts { pending: false, newer: unknown, cycle: true }, flips), Resolve::Fail(name::WAIT_CYCLE));
+            // A refused writer that covers the word ends it at once, with no flip, with or without an unknown writer.
+            assert_eq!(resolve_waiting(Facts { newer: refused, ..Facts::default() }, flips), Resolve::Fail(name::WAIT_WRITER_REFUSED));
+            assert_eq!(resolve_waiting(Facts { newer: both, ..Facts::default() }, flips), Resolve::Fail(name::WAIT_WRITER_REFUSED));
+            // Nothing known: poll.
+            assert_eq!(resolve_waiting(Facts::default(), flips), Resolve::Poll);
+        }
+    }
+
+    #[test]
+    fn n20n5_resolve_waiting_must_change_nothing_for_every_case_but_an_unknown_writer_alone() {
+        // `resolve` itself is the answer once the flips are spent: the two functions agree wherever no unknown-only wait is in progress.
+        let newers = [Newer::default(), Newer { refused: Some(1), unknown: 0 }, Newer { refused: Some(1), unknown: 0b1000 }, Newer { refused: None, unknown: 0b1000 }];
+        for newer in newers {
+            for pending in [false, true] {
+                for cycle in [false, true] {
+                    let f = Facts { cycle, pending, newer };
+                    assert_eq!(resolve_waiting(f, UNKNOWN_WAIT_FLIPS), resolve(f));
+                    if newer.unknown == 0 || newer.refused.is_some() || pending || cycle {
+                        assert_eq!(resolve_waiting(f, 0), resolve(f), "{f:?}");
+                    }
+                }
+            }
+        }
+    }
 }

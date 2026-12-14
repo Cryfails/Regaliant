@@ -690,7 +690,7 @@ pub(super) fn carries(why: &str) -> bool {
         // The writer was skipped: the bytes are what memory holds.
         "unrun_writer_read" | "indirect_args_unrun_writer" | "index_unrun_writer"
         // No version or no proof of the contents.
-        | "read_before_write" | "image_contents_unproven" | "color_load_unproven" | "texture_view_unfilled"
+        | "read_before_write" | "image_contents_unproven" | "color_attachment_load_unproven" | "texture_view_unfilled"
         | "image_guest_read_before_registered" | "desc_not_proven"
         // Map bookkeeping behind or moved (the retake rule ran first).
         | "resource_maps_pending" | "cpu_write_mapping_changed" | "resource_map_changed" | "resource_image_identity_changed"
@@ -5892,7 +5892,7 @@ mod n20u1_tests {
     fn carries_holds_the_p_names_of_the_history_and_none_of_the_b_names() {
         for why in [
             "unrun_writer_read", "indirect_args_unrun_writer", "index_unrun_writer", "read_before_write", "image_contents_unproven",
-            "color_load_unproven", "texture_view_unfilled", "image_guest_read_before_registered", "desc_not_proven",
+            "color_attachment_load_unproven", "texture_view_unfilled", "image_guest_read_before_registered", "desc_not_proven",
             "resource_maps_pending", "cpu_write_mapping_changed", "resource_map_changed", "resource_image_identity_changed",
             "resource_alias_unproven", "resource_missing_backing", "resource_writer_after_reader", "resource_resolve_pending",
             "resource_contents_pending", "resource_bytes_unavailable", "resource_incomplete_contents", "resource_missing_contents",
@@ -5927,6 +5927,24 @@ mod n20u1_tests {
         ] {
             assert!(!carries(why), "{why} keeps today's answer");
         }
+    }
+
+    /// N22-KA (K5): `carries()` names the refusal the colour pass really raises (`draw::refusal::COLOR_LOAD_UNPROVEN`). The older spelling
+    /// `color_load_unproven` is raised by no code, so it is not a name of the list. With carry on, a pin that fails by the real name is noted and goes on;
+    /// with carry off it is the error (must change nothing for a strict replay).
+    #[test]
+    fn n22ka_carries_names_the_real_colour_load_refusal() {
+        let real = crate::gpu::native_frame::draw::refusal::COLOR_LOAD_UNPROVEN;
+        assert_eq!(real, "color_attachment_load_unproven");
+        assert!(carries(real), "the name the colour pass raises is carried");
+        assert!(!carries("color_load_unproven"), "a name nothing raises is not in the list");
+        let region = host(0x1000);
+        let mut noted = Vec::new();
+        let on = carried_pin(Err(real), region, true, &mut |r: Region, why: &'static str| noted.push((r.bytes.base, why)));
+        assert!(matches!(on, Ok(None)));
+        assert_eq!(noted, vec![(0x1000, real)]);
+        let off = carried_pin(Err(real), region, false, &mut |_: Region, _: &'static str| panic!("carry off reports nothing"));
+        assert_eq!(off.err(), Some(real));
     }
 
     #[test]

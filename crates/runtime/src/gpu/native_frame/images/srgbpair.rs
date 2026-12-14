@@ -664,6 +664,8 @@ fn select_held_view<D: ImageDiagnostics, P: EvaluationPolicy>(
 fn twin_of(e: &Entry, image: vk::Image, memory: vk::DeviceMemory, twin: vk::Format, frame: u64) -> Entry {
     let mut t = Entry {
         cube_ok: e.cube_ok,
+        // The remade image is a 2D colour image made from a spec of its own (`srgb_remake`): never a volume, never 2D-view compatible.
+        view2d_ok: false,
         device_value: e.device_value.clone(),
         sparse: None,
         srgb_pair: Some(twin),

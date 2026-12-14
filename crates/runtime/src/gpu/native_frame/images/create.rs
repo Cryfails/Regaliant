@@ -1518,7 +1518,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 // vkGetPhysicalDeviceImageFormatProperties: "returns VK_ERROR_FORMAT_NOT_SUPPORTED if the combination of parameters is not supported".
                 unsafe {
                     c.instance.get_physical_device_image_format_properties(c.pdev, req.format, vk::ImageType::TYPE_3D, vk::ImageTiling::OPTIMAL, usage,
-                        vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE).map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")).ok()
+                        vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE | (spec.flags & vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT))
+                        .map_err(vk_lost("vkGetPhysicalDeviceImageFormatProperties")).ok()
                 }
             })?;
         }
@@ -1601,6 +1602,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Some(f) => spec.info().sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
             None => spec.info(),
         };
+        // The sparse route makes its image from this create info with the sparse flags, and Vulkan forbids a sparse flag with `2D_VIEW_COMPATIBLE`
+        // (VUID-VkImageCreateInfo-imageType-10197): the sparse route is asked without it, and an image it makes is not 2D-view compatible
+        // (`view2d_ok` below). A dense image (plain, or the named dense route) is made from `spec` and keeps the flag.
+        let sparse_ci = ci.flags(createinfo::sparse_create_flags(ci.flags));
         // An image whose guest span holds bytes the game has not mapped is made sparse where the device offers it (route B, `images/sparse`): it takes no
         // placer bind, its resident units' memory is bound from the sparse page pool. Where the device or the image cannot (one of the named fallbacks,
         // `sparse::dense::FALLBACKS`) it is made dense with the zero bytes under every non-resident span (route C, `sparse/dense.rs`); every other image
@@ -1610,9 +1615,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 "target_create", super::target_spec::target_slot(*part),
                 rdna::seal::Provenance::Device { offer: target_offer, observation: "native sparse image allocation and initial residency" },
                 target_offer, "draw_target") {
-                self.admit_sparse_target(&mut evaluation, io, p, &ci, aspect)
+                self.admit_sparse_target(&mut evaluation, io, p, &sparse_ci, aspect)
             } else {
-                self.admit_sparse_target(&mut Evaluation::off(), io, p, &ci, aspect)
+                self.admit_sparse_target(&mut Evaluation::off(), io, p, &sparse_ci, aspect)
             };
             match &sparse {
                 sparse::attempt::Made::Sparse(_) => visit.named(super::target_spec::CREATE, *part, Outcome::Exact(true), Some(p.base), "-"),
@@ -1621,7 +1626,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             sparse
         } else {
-            self.sparse_try(&mut Evaluation::off(), io, p, &ci, aspect)
+            self.sparse_try(&mut Evaluation::off(), io, p, &sparse_ci, aspect)
         };
         let (sparse_made, route) = match sparse {
             sparse::attempt::Made::Sparse(m) => (Some(m), sparse::dense::Route::Normal),
@@ -1859,6 +1864,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 touched: self.contents.frame_no,
                 native_made: false,
                 cube_ok,
+                // A volume made from `spec` carries the flag the spec has; one the sparse route made does not (see `sparse_ci`).
+                view2d_ok: createinfo::entry_view2d_ok(&spec, sparse_made.is_some()),
                 device_value,
                 sparse: sparse_made.as_ref().map(|m| m.id),
                 srgb_pair,
@@ -2798,6 +2805,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if req.volume && req.target {
                     flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
                 }
+                // A volume is also made `2D_VIEW_COMPATIBLE` where the device offers a 2D view of a volume (`createinfo::view2d_flag`).
+                flags |= createinfo::view2d_flag(req.volume, &super::view_offer());
                 let plain = ImageOfferQuery { format: req.format, kind: req.kind(), usage, flags, twin: None };
                 let get_plain = |v: &mut w::Visits| cached_image_offer(v, plain, &query_offer);
                 let offer = if let Some(twin) = twin {

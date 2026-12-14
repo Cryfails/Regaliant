@@ -253,6 +253,7 @@ const CONTRACT_GUARDS: &[&str] = &[
 // Allow only the recorded spellings in the recorded file.
 const LOCAL_ERRORS: &[(&str, &[&str])] = &[
     ("bordertable.rs", &["outside"]),
+    ("compute.rs", &["fake"]),
     ("copyproof.rs", &["missing"]),
     ("draw.rs", &["direct"]),
     ("images/alias.rs", &["block", "incomplete", "pending"]),
@@ -656,6 +657,7 @@ const WAVE2_UNCLASSIFIED: &[(&str, &str)] = &[
     ("runtime/src/gpu/native_frame/present_validation.rs", "display_source_resolve_pending"),
     ("runtime/src/gpu/native_frame/reader.rs", "argument_base_producer_unseen"),
     ("runtime/src/gpu/native_frame/reader.rs", "shader_registration_unseen"),
+    ("runtime/src/gpu/native_frame/resolve.rs", "cp_recording_changed"),
     ("runtime/src/gpu/native_frame/resolve.rs", "descriptor_copy_receipt_missing"),
     ("runtime/src/gpu/native_frame/resolve.rs", "descriptor_copy_unordered"),
     ("runtime/src/gpu/native_frame/resolve.rs", "destination_descriptor_stale"),

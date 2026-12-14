@@ -96,6 +96,12 @@ pub(in crate::gpu::native_frame::images) struct CreateSpec {
 }
 
 impl CreateSpec {
+    /// The image carries `2D_VIEW_COMPATIBLE` (a 2D view of a 3D image can be made: VUID-VkImageViewCreateInfo-image-06728,
+    /// VUID-VkDescriptorImageInfo-imageView-07796). The flag is the create info's own, so no second field can disagree with it.
+    pub(in crate::gpu::native_frame::images) fn view2d_ok(&self) -> bool {
+        self.flags.contains(vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT)
+    }
+
     pub(in crate::gpu::native_frame::images) fn info(&self) -> vk::ImageCreateInfo<'static> {
         vk::ImageCreateInfo::default()
             .flags(self.flags)
@@ -154,20 +160,60 @@ pub(in crate::gpu::native_frame::images) fn feedback_usage(usage: vk::ImageUsage
     if listed(with).is_some_and(|counts| counts.contains(samples)) { with } else { usage }
 }
 
+/// The create flag of a 2D view of a 3D image (Vulkan, VK_EXT_image_2d_view_of_3d): `VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT` "specifies that the image
+/// can be used to create a VkImageView of type VK_IMAGE_VIEW_TYPE_2D", and a 2D view of a 3D image in a descriptor needs the flag on the image
+/// (VUID-VkDescriptorImageInfo-imageView-07796) and, for a sampled or combined descriptor, the `sampler2DViewOf3D` feature, for a storage descriptor
+/// the `image2DViewOf3D` feature (`features.adoc`: "if the image is created using VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT"). So the flag is set
+/// on a volume where the device offers either feature (`offer`: the device's own report, `images::view_offer`) and on nothing else. The image type must
+/// be 3D (VUID-VkImageCreateInfo-flags-07755: `volume`) and no sparse flag may go with it (VUID-VkImageCreateInfo-imageType-10197: the sparse route
+/// makes its image from the create info without this flag, `create.rs`). With neither feature offered no image carries it and every 2D view of a
+/// volume stays refused by name (`translate::declared_view_offered`). A pure function of the plan and the report: no device call, no per-frame cost.
+pub(in crate::gpu::native_frame::images) fn view2d_flag(volume: bool, offer: &rdna::translate::ViewOffer) -> vk::ImageCreateFlags {
+    if volume && (offer.sampled_2d_of_3d || offer.storage_2d_of_3d) {
+        vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT
+    } else {
+        vk::ImageCreateFlags::empty()
+    }
+}
+
+/// The create flags the sparse route is asked with: `flags` without `2D_VIEW_COMPATIBLE`, which Vulkan forbids with a sparse flag
+/// (VUID-VkImageCreateInfo-imageType-10197). Every other flag stays (a cube or `2D_ARRAY_COMPATIBLE` image keeps its own sparse rules in `sparse/attempt.rs`).
+pub(in crate::gpu::native_frame::images) fn sparse_create_flags(flags: vk::ImageCreateFlags) -> vk::ImageCreateFlags {
+    flags & !vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT
+}
+
+/// What the entry of a made image records as `view2d_ok`: the image was made from `spec` (so it carries the spec's flag) and was not made by the sparse
+/// route (`sparse`: which makes its image from [`sparse_create_flags`]).
+pub(in crate::gpu::native_frame::images) fn entry_view2d_ok(spec: &CreateSpec, sparse: bool) -> bool {
+    spec.view2d_ok() && !sparse
+}
+
+/// The name of a 2D view of a volume asked of an image that was not made `2D_VIEW_COMPATIBLE` (a sparse volume, a volume made while the device offered
+/// neither feature, or a remade image): Vulkan has no such view of it (VUID-VkImageViewCreateInfo-image-06728 for the view,
+/// VUID-VkDescriptorImageInfo-imageView-07796 for its descriptor). Where the view is made (`view_in_with`) it is asked with [`view2d_refusal`].
+pub(in crate::gpu::native_frame::images) const VIEW_2D_OF_3D_NOT_COMPATIBLE: &str = "image_view_2d_of_3d_image_not_compatible";
+
+/// The refusal of a sampled or storage view of type `view_type` over an image that is a volume (`volume`) whose creation did (`view2d_ok`) or did not carry
+/// `2D_VIEW_COMPATIBLE`; None for every other view (any view of a 2D image, a 3D or 2D-array view of a volume, a view of a target volume's attachment
+/// purposes). Pure, one match.
+pub(in crate::gpu::native_frame::images) fn view2d_refusal(volume: bool, view_type: vk::ImageViewType, sampled_or_storage: bool, view2d_ok: bool) -> Option<&'static str> {
+    (volume && sampled_or_storage && view_type == vk::ImageViewType::TYPE_2D && !view2d_ok).then_some(VIEW_2D_OF_3D_NOT_COMPATIBLE)
+}
+
 /// The create info of a request on a device that offers `features` for the format and, for a cube compatible shape, whatever
 /// `cube_limits(usage)` answers (asked only for such a shape, and only after the usage is known). A cube T# whose image the device
 /// cannot make cube compatible is refused by name (`image_cube_compatible_unsupported`); a square array that only could be read as a
 /// cube is made without the flag (a cube view of it is refused by the same name, `view_in`). One sample, OPTIMAL tiling and UNDEFINED
 /// initial layout for every format and shape.
 pub(in crate::gpu::native_frame::images) fn decide(req: &Request, features: vk::FormatFeatureFlags, cube_limits: impl FnOnce(vk::ImageUsageFlags) -> Option<CubeLimits>) -> Result<CreateSpec, &'static str> {
-    decide_with_cube(req, features, |usage| {
+    decide_with_cube(req, features, &super::view_offer(), |usage| {
         cube_limits(usage).is_some_and(|limits| limits.fits(req.width, req.height, req.layers, req.levels))
     }, |required, cube_ok| cube_flags(&mut Evaluation::<SealOff>::off(), required, cube_ok))
 }
 
 #[inline(always)]
 fn decide_with_cube(
-    req: &Request, features: vk::FormatFeatureFlags,
+    req: &Request, features: vk::FormatFeatureFlags, view: &rdna::translate::ViewOffer,
     cube_offered: impl FnOnce(vk::ImageUsageFlags) -> bool,
     flags_for: impl FnOnce(bool, bool) -> Result<vk::ImageCreateFlags, &'static str>,
 ) -> Result<CreateSpec, &'static str> {
@@ -181,6 +227,8 @@ fn decide_with_cube(
     if req.volume && req.target {
         flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
     }
+    // A volume is also made 2D-view compatible where the device offers a 2D view of a volume in a descriptor (`view2d_flag`).
+    flags |= view2d_flag(req.volume, view);
     Ok(CreateSpec {
         flags,
         image_type: req.kind(),
@@ -599,7 +647,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     ) -> Result<CreateSpec, &'static str> {
         let cache = &mut self.active.cube_limits;
         let diag = &self.contents.ledger.diagnostics;
-        let spec = decide_with_cube(req, features, |usage| {
+        let spec = decide_with_cube(req, features, &super::view_offer(), |usage| {
             let limits = *cache.entry((req.format.as_raw(), usage.as_raw())).or_insert_with(|| {
                 query_cube(usage).map(|l| (l.extent, l.layers, l.mips))
             });
@@ -628,5 +676,150 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         });
         spec
+    }
+}
+
+#[cfg(test)]
+mod n20vx_tests {
+    use super::*;
+    use rdna::translate::ViewOffer;
+
+    fn offer(sampled: bool, storage: bool) -> ViewOffer {
+        ViewOffer { cube_array: true, sampled_2d_of_3d: sampled, storage_2d_of_3d: storage }
+    }
+
+    fn volume(target: bool) -> Request {
+        Request { format: vk::Format::R8G8B8A8_UNORM, volume: true, cube: false, width: 16, height: 16, depth: 8, levels: 1, layers: 1, target }
+    }
+
+    fn plain_2d(layers: u32) -> Request {
+        Request { format: vk::Format::R8G8B8A8_UNORM, volume: false, cube: false, width: 16, height: 16, depth: 1, levels: 1, layers, target: false }
+    }
+
+    const FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
+        vk::FormatFeatureFlags::SAMPLED_IMAGE.as_raw() | vk::FormatFeatureFlags::STORAGE_IMAGE.as_raw() | vk::FormatFeatureFlags::COLOR_ATTACHMENT.as_raw());
+
+    fn spec(req: &Request, view: &ViewOffer, cube: bool) -> CreateSpec {
+        decide_with_cube(req, FEATURES, view, |_| cube, |required, cube_ok| cube_flags(&mut Evaluation::<SealOff>::off(), required, cube_ok)).unwrap()
+    }
+
+    const VIEW: vk::ImageCreateFlags = vk::ImageCreateFlags::TYPE_2D_VIEW_COMPATIBLE_EXT;
+    const SPARSE: vk::ImageCreateFlags = vk::ImageCreateFlags::from_raw(
+        vk::ImageCreateFlags::SPARSE_BINDING.as_raw() | vk::ImageCreateFlags::SPARSE_RESIDENCY.as_raw() | vk::ImageCreateFlags::SPARSE_ALIASED.as_raw());
+
+    /// The flag follows the device's two features and the image type, nothing else: all eight (volume, sampled, storage) combinations.
+    #[test]
+    fn the_2d_view_flag_follows_the_volume_and_the_devices_two_features() {
+        for volume in [false, true] {
+            for sampled in [false, true] {
+                for storage in [false, true] {
+                    let flag = view2d_flag(volume, &offer(sampled, storage));
+                    let expected = if volume && (sampled || storage) { VIEW } else { vk::ImageCreateFlags::empty() };
+                    assert_eq!(flag, expected, "volume {volume} sampled {sampled} storage {storage}");
+                }
+            }
+        }
+        // Nothing else of the report matters: the cube array feature neither adds nor removes the flag.
+        assert_eq!(view2d_flag(true, &ViewOffer { cube_array: false, sampled_2d_of_3d: true, storage_2d_of_3d: false }), VIEW);
+        assert_eq!(view2d_flag(true, &ViewOffer::default()), vk::ImageCreateFlags::empty());
+    }
+
+    /// A volume made where the device offers a 2D view of a volume carries the flag and says so (`CreateSpec::view2d_ok`); every other image is made as before.
+    #[test]
+    fn a_volume_is_made_2d_view_compatible_where_offered_and_every_other_image_is_made_as_before() {
+        for (sampled, storage) in [(true, true), (true, false), (false, true)] {
+            let view = offer(sampled, storage);
+            let texture = spec(&volume(false), &view, false);
+            assert!(texture.view2d_ok(), "{sampled} {storage}");
+            assert_eq!((texture.image_type, texture.flags), (vk::ImageType::TYPE_3D, VIEW), "{sampled} {storage}");
+            // A colour target's volume keeps its own `2D_ARRAY_COMPATIBLE` and gains the flag (VUID-VkImageViewCreateInfo-image-06728 takes either).
+            let target = spec(&volume(true), &view, false);
+            assert_eq!(target.flags, vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE | VIEW);
+            assert!(target.view2d_ok());
+        }
+        // Must change nothing: a device with neither feature, and a 2D image on a device with both, give the flags of before the flag existed.
+        let none = offer(false, false);
+        assert_eq!(spec(&volume(false), &none, false).flags, vk::ImageCreateFlags::empty());
+        assert!(!spec(&volume(false), &none, false).view2d_ok());
+        assert_eq!(spec(&volume(true), &none, false).flags, vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE);
+        let both = offer(true, true);
+        for layers in [1, 2, 6, 12] {
+            for cube in [false, true] {
+                let made = spec(&plain_2d(layers), &both, cube);
+                assert!(!made.view2d_ok() && !made.flags.contains(VIEW), "a 2D image of {layers} layers (cube {cube})");
+            }
+        }
+        // A cube compatible 2D image is the same with or without the volume's flag in the device's report.
+        assert_eq!(spec(&plain_2d(6), &both, true).flags, spec(&plain_2d(6), &none, true).flags);
+        assert_eq!(spec(&plain_2d(6), &both, true).flags, vk::ImageCreateFlags::CUBE_COMPATIBLE);
+    }
+
+    /// The Vulkan rules of the flag, over every image the decision can make: only a 3D image has it (VUID-VkImageCreateInfo-flags-07755), and no sparse flag goes
+    /// with it (VUID-VkImageCreateInfo-imageType-10197), whatever the request and the report.
+    #[test]
+    fn the_flag_is_only_on_a_3d_image_and_never_with_a_sparse_flag() {
+        for sampled in [false, true] {
+            for storage in [false, true] {
+                let view = offer(sampled, storage);
+                for req in [volume(false), volume(true), plain_2d(1), plain_2d(6), Request { cube: true, ..plain_2d(6) }] {
+                    for cube in [false, true] {
+                        let Ok(made) = decide_with_cube(&req, FEATURES, &view, |_| cube, |required, cube_ok| cube_flags(&mut Evaluation::<SealOff>::off(), required, cube_ok)) else { continue };
+                        if made.flags.contains(VIEW) {
+                            assert_eq!(made.image_type, vk::ImageType::TYPE_3D);
+                            assert!(!made.flags.intersects(SPARSE));
+                        }
+                        assert_eq!(made.view2d_ok(), made.flags.contains(VIEW));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `decide` asks the device's own report (`images::view_offer`): a made-up report of `VK_EXT_image_2d_view_of_3d` decides the flag with no device.
+    #[test]
+    fn decide_reads_the_devices_report_of_the_two_features() {
+        let make = || decide(&volume(false), FEATURES, |_| None).unwrap();
+        crate::gpu::vk::made_up_image_2d_view_of_3d(Some((false, false)));
+        assert!(!make().view2d_ok());
+        crate::gpu::vk::made_up_image_2d_view_of_3d(Some((true, false)));
+        assert!(make().view2d_ok());
+        crate::gpu::vk::made_up_image_2d_view_of_3d(Some((false, true)));
+        assert!(make().view2d_ok());
+        crate::gpu::vk::made_up_image_2d_view_of_3d(None);
+    }
+
+    /// The sparse route is asked without the flag and an image it makes records no flag; a dense image keeps the spec's.
+    #[test]
+    fn the_sparse_route_drops_the_flag_and_its_image_records_none() {
+        let both = offer(true, true);
+        let made = spec(&volume(true), &both, false);
+        let sparse = sparse_create_flags(made.flags);
+        assert_eq!(sparse, vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE, "only the 2D view flag is dropped");
+        assert_eq!(sparse_create_flags(vk::ImageCreateFlags::CUBE_COMPATIBLE | VIEW), vk::ImageCreateFlags::CUBE_COMPATIBLE);
+        assert_eq!(sparse_create_flags(vk::ImageCreateFlags::empty()), vk::ImageCreateFlags::empty());
+        assert!(entry_view2d_ok(&made, false), "a dense image keeps the flag");
+        assert!(!entry_view2d_ok(&made, true), "a sparse image has none");
+        assert!(!entry_view2d_ok(&spec(&volume(false), &offer(false, false), false), false), "a volume made where nothing is offered has none");
+        assert!(!entry_view2d_ok(&spec(&plain_2d(1), &both, false), false));
+    }
+
+    /// Where the view is made: a sampled or storage 2D view of a volume needs the flag; no other view is asked for it.
+    #[test]
+    fn a_2d_view_of_a_volume_without_the_flag_is_refused_by_name_and_no_other_view_is_asked() {
+        use vk::ImageViewType as T;
+        for volume in [false, true] {
+            for ty in [T::TYPE_1D, T::TYPE_2D, T::TYPE_2D_ARRAY, T::TYPE_3D, T::CUBE, T::CUBE_ARRAY, T::TYPE_1D_ARRAY] {
+                for use_ in [false, true] {
+                    for ok in [false, true] {
+                        let refused = view2d_refusal(volume, ty, use_, ok);
+                        let expected = volume && use_ && ty == T::TYPE_2D && !ok;
+                        assert_eq!(refused.is_some(), expected, "volume {volume} {ty:?} sampled_or_storage {use_} ok {ok}");
+                        if expected {
+                            assert_eq!(refused, Some(VIEW_2D_OF_3D_NOT_COMPATIBLE));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

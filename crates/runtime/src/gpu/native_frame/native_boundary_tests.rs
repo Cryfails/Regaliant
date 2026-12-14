@@ -706,7 +706,6 @@ const WAVE2_UNCLASSIFIED: &[(&str, &str)] = &[
     ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_outcome_already_encoded"),
     ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_publication_ticket_mismatch"),
     ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_sampler_purpose_unproven"),
-    ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_table_selection_ambiguous"),
     ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_table_selection_changed"),
     ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_table_selection_unproven"),
     ("runtime/src/gpu/native_frame/resolve/validation.rs", "lookup_unexpected_device_arguments"),

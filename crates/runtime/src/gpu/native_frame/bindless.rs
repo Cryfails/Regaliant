@@ -96,9 +96,17 @@ pub(crate) struct LookupTable {
     versions: Vec<TableVersion>,
     resolver: Operation,
     consumer: Operation,
+    /// A resident lookup (`Table::prepare_resident_lookup`): the device address and entry count of the table's own key buffer, which the
+    /// resolver reads in place. `words` is then empty: nothing is projected and nothing is uploaded for the draw.
+    resident: Option<(u64, u32)>,
 }
 
 impl LookupTable {
+    /// The resident key buffer this lookup reads (address, entries), or None for a projection held in `words`.
+    pub(crate) fn resident(&self) -> Option<(u64, u32)> {
+        self.resident
+    }
+
     pub(super) fn words_for(
         &self, resolver: Operation, consumer: Operation, versions: &[TableVersion],
     ) -> Result<&[u32], &'static str> {
@@ -213,7 +221,38 @@ impl VersionedTables {
         }
         let words = self.prepare_lookup(inputs, resolver.batch, consumer.batch)?;
         let versions = inputs.iter().map(|&(_, version)| version).collect();
-        Ok(LookupTable { words, versions, resolver, consumer })
+        Ok(LookupTable { words, versions, resolver, consumer, resident: None })
+    }
+
+    /// `prepare_guarded_lookup` for a resolver that reads the table's resident key buffer (`keys`: its device address and entry count)
+    /// instead of a projection: the same checks and the same pins of every selected entry for the resolver and the consumer, and no key
+    /// words (nothing to build, nothing to upload for this draw). Every key the device could select must be among `inputs` (the caller
+    /// proves it: `guarded_draw_tables`), since only those are pinned.
+    pub(crate) fn prepare_resident_lookup(
+        &mut self, inputs: &[(Key, TableVersion)], resolver: Operation, consumer: Operation, keys: (u64, u32),
+    ) -> Result<LookupTable, &'static str> {
+        if inputs.is_empty() {
+            return Err("descriptor_table_empty");
+        }
+        if inputs.iter().any(|&(key, version)| self.current(key) != Some(version)) {
+            return Err(VERSION_UNAVAILABLE);
+        }
+        for reader in [resolver.batch, consumer.batch] {
+            self.validate_reader(reader)?;
+        }
+        // Every entry is checked before the first pin, so a refusal leaves nothing pinned for this draw.
+        let mut partners = Vec::with_capacity(inputs.len());
+        for &(key, version) in inputs {
+            partners.push(self.paired_key(key, version)?);
+        }
+        for (&(key, version), partner) in inputs.iter().zip(partners) {
+            self.pin_entries(key, version, partner, resolver.batch);
+            if consumer.batch != resolver.batch {
+                self.pin_entries(key, version, partner, consumer.batch);
+            }
+        }
+        let versions = inputs.iter().map(|&(_, version)| version).collect();
+        Ok(LookupTable { words: Vec::new(), versions, resolver, consumer, resident: Some(keys) })
     }
 
     fn validate_reader(&self, reader: Batch) -> Result<(), &'static str> {
@@ -2081,23 +2120,34 @@ pub fn set_layout() -> Result<vk::DescriptorSetLayout, String> {
 // The published keys of a guarded draw (R26, G487)
 // ---------------------------------------------------------------------------------------------
 
-/// The most published keys of one `published_keys` call a guarded draw projects to the resolver, besides the keys the caller names as
-/// bound. Every projected key costs the draw one 64-byte entry (twice that with the table's load factor) uploaded with `vkCmdUpdateBuffer`,
-/// one pin of the entry, and, for a view, one pin of its image's history. A key the cap leaves out is not in the projection, so a
-/// descriptor the GPU wrote that names it misses (the resolver's own answer for a key the projection does not hold); `GUARD_KEYS_CAPPED`
-/// counts them so a miss can be explained. Newest version first, so the views the game made last are the ones kept.
-#[cfg_attr(not(test), allow(dead_code))] // called by the draw unit (`guarded_draw_tables`) when it merges
-pub(in crate::gpu::native_frame) const GUARD_KEY_CAP: usize = 256;
+/// The cap a guarded draw passes to `published_keys`: none. A guarded draw of the live engine takes every published key (R26, G487: a
+/// descriptor the GPU wrote can name any published view, so a cap would be a view the draw cannot find). The table's own bound is the key
+/// table (`KEY_CAP`, half at most live). `published_keys` still takes a cap, for a caller that wants one.
+#[cfg_attr(not(test), allow(dead_code))] // called by the draw unit (`guarded_draw_tables`)
+pub(in crate::gpu::native_frame) const GUARD_KEY_UNCAPPED: usize = usize::MAX;
 
-/// Keys a `published_keys` call left out because of the cap, over the run.
+/// Keys a `published_keys` call left out because of the cap, over the run (0 while every caller passes `GUARD_KEY_UNCAPPED`).
 pub(in crate::gpu::native_frame) static GUARD_KEYS_CAPPED: AtomicU64 = AtomicU64::new(0);
 /// Published keys a `published_keys` call left out because their entry could not be projected at that moment (its view or slot is
 /// gone, its layout flag no longer matches the image, or the CPU's key table holds another value for it), over the run.
 pub(in crate::gpu::native_frame) static GUARD_KEYS_STALE: AtomicU64 = AtomicU64::new(0);
+/// Guarded draws whose GPU lookup read the table's resident key buffer (no per-draw upload), over the run.
+pub(in crate::gpu::native_frame) static GUARD_RESIDENT_DRAWS: AtomicU64 = AtomicU64::new(0);
+/// Guarded draws that had to project their keys into the resolver's job area (a per-draw upload) because a published key the device could
+/// select was left out of the draw's choices (not ready, its image not pinnable, or a target of the draw itself), over the run.
+pub(in crate::gpu::native_frame) static GUARD_PROJECTED_DRAWS: AtomicU64 = AtomicU64::new(0);
+/// The keys the guarded draws chose, summed over the run (divide by the draws for the mean choice set the pins cost).
+pub(in crate::gpu::native_frame) static GUARD_CHOSEN_KEYS: AtomicU64 = AtomicU64::new(0);
+/// Published keys a guarded draw left out of its choices although the device could select them, summed over the run.
+pub(in crate::gpu::native_frame) static GUARD_HIDDEN_KEYS: AtomicU64 = AtomicU64::new(0);
+/// Distinct image-history pins the guarded draws made for published views (one per view and source version), over the run.
+pub(in crate::gpu::native_frame) static GUARD_VIEW_PINS: AtomicU64 = AtomicU64::new(0);
+/// Of those pins, the ones that came back carried (a proof of the image's contents was missing, G487): noted as reasons of the draw.
+pub(in crate::gpu::native_frame) static GUARD_VIEW_CARRIED: AtomicU64 = AtomicU64::new(0);
 
 /// One key of the published registry, as a guarded draw projects it (`Table::published_keys`).
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(test), allow(dead_code))] // called by the draw unit (`guarded_draw_tables`) when it merges
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::gpu::native_frame) struct PublishedKey {
     pub key: Key,
     pub version: TableVersion,
@@ -2167,6 +2217,23 @@ fn capped_keys(mut all: Vec<PublishedKey>, bound: &[Key], cap: usize) -> (Vec<Pu
     (kept, left_out)
 }
 
+/// R26 (G487): what a guarded draw can take as a choice from the published keys. Leaves in `published` the keys the draw's own descriptors
+/// bind (`bound`: never left out) and every other key whose version `ready` says the draw is ordered after and whose view is not of one of
+/// the draw's own colour `targets` (a draw never samples the image it draws to); returns how many it took out. Every key it takes out holds
+/// a layout its image is in (`projectable_keys` kept no other), so the device could select it from the resident key buffer: the caller then
+/// projects the keys of the draw instead (`DrawLookupTables::resident`), where the device misses what the draw did not choose.
+/// `ready` is asked of unbound keys only, once each.
+pub(in crate::gpu::native_frame) fn retain_choosable(
+    published: &mut PublishedKeys, targets: &[vk::Image], ready: &mut dyn FnMut(TableVersion) -> bool,
+) -> usize {
+    let before = published.keys.len();
+    published.keys.retain(|entry| {
+        entry.bound
+            || (entry.view.is_none_or(|(_, info)| !targets.contains(&info.image)) && ready(entry.version))
+    });
+    before - published.keys.len()
+}
+
 impl VersionedTables {
     /// Every current entry whose key is one of `purposes`: its key, version and value, and for a view the history version it was
     /// published against. No order.
@@ -2233,11 +2300,11 @@ impl Table {
     /// Every key the table has published and a guarded draw could project, for the image views (`images`: the purposes the GPU resolver
     /// asks, `resolve::IMAGE_PURPOSES`) and the samplers (`samplers`) the draw's jobs ask for: the candidate set of a descriptor the GPU
     /// wrote, which the CPU never decoded. `bound`: the keys the draw's own CPU-decoded descriptors name; they lead the list and the cap
-    /// never cuts them. At most `cap` others, newest version first (`GUARD_KEY_CAP`).
+    /// never cuts them. At most `cap` others, newest version first (a guarded draw passes `GUARD_KEY_UNCAPPED`).
     ///
     /// Cost: one pass over the registry's current entries, one over the table's view map, one hash probe of the CPU key table for each
     /// entry that passes, and a partial sort; no allocation beyond the returned lists, no Vulkan call.
-    #[cfg_attr(not(test), allow(dead_code))] // called by the draw unit (`guarded_draw_tables`) when it merges
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::gpu::native_frame) fn published_keys(
         &mut self, images: bool, samplers: bool, bound: &[Key], cap: usize,
     ) -> PublishedKeys {
@@ -2294,9 +2361,9 @@ impl Table {
         self.versions.prepare_lookup(inputs, resolver, consumer)
     }
 
-    pub(crate) fn prepare_guarded_lookup(
-        &mut self, inputs: &[(Key, TableVersion)], resolver: Operation, consumer: Operation,
-    ) -> Result<LookupTable, &'static str> {
+    /// Every view entry of `inputs` still has its slot's view record, and the image is in the layout the entry says: the checks a guarded
+    /// lookup makes before it pins (a refusal here leaves nothing pinned).
+    fn check_view_entries(&self, inputs: &[(Key, TableVersion)]) -> Result<(), &'static str> {
         for &(key, version) in inputs {
             let entry = self.versions.exact(key, version).ok_or(VERSION_UNAVAILABLE)?;
             if let EntryProof::View(_) = entry.proof {
@@ -2307,7 +2374,46 @@ impl Table {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn prepare_guarded_lookup(
+        &mut self, inputs: &[(Key, TableVersion)], resolver: Operation, consumer: Operation,
+    ) -> Result<LookupTable, &'static str> {
+        self.check_view_entries(inputs)?;
         self.versions.prepare_guarded_lookup(inputs, resolver, consumer)
+    }
+
+    /// The device address and entry count of the key buffer a resident lookup reads, or None where the device gave the buffer no address.
+    pub(crate) fn resident_key_table(&self) -> Option<(u64, u32)> {
+        let (address, count) = self.key_table();
+        (address != 0).then_some((address, count))
+    }
+
+    /// The resident lookup of a guarded draw: `prepare_guarded_lookup`'s checks and pins over the resident key buffer (no projection).
+    /// `UNAVAILABLE` where the buffer has no address.
+    pub(crate) fn prepare_resident_lookup(
+        &mut self, inputs: &[(Key, TableVersion)], resolver: Operation, consumer: Operation,
+    ) -> Result<LookupTable, &'static str> {
+        let keys = self.resident_key_table().ok_or(UNAVAILABLE)?;
+        self.check_view_entries(inputs)?;
+        self.versions.prepare_resident_lookup(inputs, resolver, consumer, keys)
+    }
+
+    /// Brings the resident key buffer up to date in `cb`, in stream order, before a resolver dispatch of the same stream reads it: the
+    /// entry writes the CPU queued (`flush_keys`), after a barrier that finishes the stream's earlier resolver reads of the buffer. Records
+    /// nothing when nothing is queued. The caller records its own transfer-to-shader barrier before the dispatch (`GuardWrites::record_jobs`).
+    pub(crate) fn flush_for_resolver(&mut self, cb: vk::CommandBuffer) {
+        if !self.keys_pending() {
+            return;
+        }
+        let war = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::empty())
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+        unsafe { ctx().device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&war)) };
+        self.flush_keys(cb);
     }
 
     fn create() -> Result<Table, String> {
@@ -3697,5 +3803,140 @@ mod tests {
         assert_eq!((span.first, span.count), (0, 1), "a volume has one array layer");
         entry.view = None;
         assert!(entry.span().is_none());
+    }
+
+    // ---- n20nw: the resident lookup of a guarded draw (R26) ----------------------------------------------------------------------
+
+    /// A resident lookup holds no key words, names the key buffer it reads, pins every selected entry for the resolver and the consumer
+    /// (a removed entry stays until both complete), and refuses an empty, a stale or an already-complete selection by name.
+    #[test]
+    fn n20nw_a_resident_lookup_holds_no_words_and_pins_every_selected_entry() {
+        use crate::gpu::native_frame::resource::DescriptorTables as _;
+        let mut tables = VersionedTables::new().unwrap();
+        let owner = nb_owner(1);
+        let (resolver, consumer) = (nb_owner(2), nb_owner(3));
+        let (a, b) = (nb_key(1, Purpose::Sampled), nb_key(2, Purpose::SampledReadOnly));
+        let (va, vb) = (nb_value(3), nb_value(4));
+        let version_a = tables.publish_changes(owner, &[TableChange::View { key: a, value: va, source: VersionId(10) }]).unwrap();
+        let version_b = tables.publish_changes(owner, &[TableChange::View { key: b, value: vb, source: VersionId(11) }]).unwrap();
+        let keys = (0x4000_0000u64, KEY_CAP);
+        let lookup = tables.prepare_resident_lookup(&[(a, version_a), (b, version_b)], resolver, consumer, keys).unwrap();
+        assert_eq!(lookup.resident(), Some(keys));
+        assert!(lookup.words_for(resolver, consumer, &[version_a, version_b]).unwrap().is_empty(), "nothing is projected for the draw");
+        assert_eq!(lookup.words_for(resolver, consumer, &[version_a]).err(), Some("lookup_table_selection_changed"));
+        // A projection of the same entries holds words and names no resident buffer.
+        let projected = tables.prepare_guarded_lookup(&[(a, version_a)], resolver, consumer).unwrap();
+        assert_eq!(projected.resident(), None);
+        assert!(!projected.words_for(resolver, consumer, &[version_a]).unwrap().is_empty());
+        // Both entries are read by batch 3 now: removing them keeps their slots and sources until it completes.
+        tables.publish_changes(owner, &[TableChange::RemoveView(a), TableChange::RemoveView(b)]).unwrap();
+        tables.completed(owner.batch).unwrap();
+        for (value, source) in [(va, 10), (vb, 11)] {
+            assert!(tables.retains(Slot { binding: value.binding, index: value.index }, Some(VersionId(source))), "source {source} is pinned");
+        }
+        tables.completed(consumer.batch).unwrap();
+        for (value, source) in [(va, 10), (vb, 11)] {
+            assert!(!tables.retains(Slot { binding: value.binding, index: value.index }, Some(VersionId(source))), "source {source} is free");
+        }
+        // A selection naming a version that is not current any more is refused, and so is one with no key at all.
+        assert_eq!(tables.prepare_resident_lookup(&[(a, version_a)], resolver, consumer, keys).err(), Some("descriptor_table_version_unavailable"));
+        assert_eq!(tables.prepare_resident_lookup(&[], nb_owner(4), nb_owner(5), keys).err(), Some("descriptor_table_empty"));
+    }
+
+    /// A selection that is refused part way pins nothing: a stale version in the list is found before the first pin is made.
+    #[test]
+    fn n20nw_a_refused_resident_selection_leaves_nothing_pinned() {
+        use crate::gpu::native_frame::resource::DescriptorTables as _;
+        let mut tables = VersionedTables::new().unwrap();
+        let owner = nb_owner(1);
+        let (a, b) = (nb_key(1, Purpose::Sampled), nb_key(2, Purpose::Sampled));
+        let (va, vb) = (nb_value(3), nb_value(4));
+        let version_a = tables.publish_changes(owner, &[TableChange::View { key: a, value: va, source: VersionId(10) }]).unwrap();
+        let old_b = tables.publish_changes(owner, &[TableChange::View { key: b, value: vb, source: VersionId(11) }]).unwrap();
+        tables.publish_changes(owner, &[TableChange::View { key: b, value: vb, source: VersionId(12) }]).unwrap();
+        let keys = (0x4000_0000u64, KEY_CAP);
+        let err = tables.prepare_resident_lookup(&[(a, version_a), (b, old_b)], nb_owner(2), nb_owner(3), keys).err();
+        assert_eq!(err, Some("descriptor_table_version_unavailable"), "the old version of b is not current");
+        tables.publish_changes(owner, &[TableChange::RemoveView(a)]).unwrap();
+        tables.completed(owner.batch).unwrap();
+        assert!(!tables.retains(Slot { binding: va.binding, index: va.index }, Some(VersionId(10))), "a was never pinned");
+        // A reader of batch 0 or a completed batch is no reader.
+        let none = Operation { batch: Batch { value: 0, ..owner.batch }, ..nb_owner(2) };
+        let current = tables.current(b).unwrap();
+        assert_eq!(tables.prepare_resident_lookup(&[(b, current)], none, nb_owner(3), keys).err(), Some("descriptor_table_reader_invalid"));
+    }
+
+    /// The keys a draw takes as choices: every bound key whatever its version, and every other key that is ordered before the draw and is
+    /// not a view of the draw's own colour target; the count it returns is what makes a draw project its keys instead of reading the
+    /// resident buffer.
+    #[test]
+    fn n20nw_a_draw_takes_every_ready_key_but_not_its_own_target_and_counts_what_it_leaves() {
+        use ash::vk::Handle;
+        let info = |image: u64| ViewInfo {
+            image: vk::Image::from_raw(image), base: 0x1000 * image, levels: (0, 1), layers: (0, 1), aspect: 1, volume: false,
+        };
+        let mut other = nb_published(1, 1, Purpose::Sampled);
+        other.view = Some((vk::ImageView::from_raw(0x11), info(0x100)));
+        let mut own_target = nb_published(2, 2, Purpose::Sampled);
+        own_target.view = Some((vk::ImageView::from_raw(0x12), info(0x200)));
+        let not_ready_sampler = nb_published(3, 3, Purpose::Sampler);
+        let mut bound_not_ready = nb_published(4, 4, Purpose::Sampled);
+        bound_not_ready.bound = true;
+        let all = |list: Vec<PublishedKey>| PublishedKeys { keys: list, capped: 0, stale: 0 };
+        let targets = [vk::Image::from_raw(0x200)];
+        let mut asked = Vec::new();
+        let mut found = all(vec![other, own_target, not_ready_sampler, bound_not_ready]);
+        let left = retain_choosable(&mut found, &targets, &mut |version| { asked.push(version.generation); version.generation != 3 });
+        assert_eq!(left, 2, "the draw's own target and the version it is not ordered after");
+        assert_eq!(found.keys.iter().map(|entry| entry.version.generation).collect::<Vec<_>>(), vec![1, 4]);
+        assert_eq!(asked, vec![1, 3], "a bound key is never asked, and a target is dropped before its version is");
+        // Must change nothing: with every key ready and no target in the way no key is left out, in the same order.
+        let mut found = all((1..=5).map(|n| nb_published(n, u64::from(n), Purpose::SampledReadOnly)).collect());
+        assert_eq!(retain_choosable(&mut found, &targets, &mut |_| true), 0);
+        assert_eq!(found.keys.iter().map(|entry| entry.version.generation).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(retain_choosable(&mut all(vec![]), &[], &mut |_| false), 0);
+    }
+
+    /// Item 2 field coverage, `Key.purpose`: the GPU resolver asks the purposes of its jobs, and `published_keys` lists exactly those. Every
+    /// other purpose (28 of 32) is a view form the resolver of a draw never asks for: the array, third, sRGB, UNORM and loop forms are taken
+    /// only by the CPU's own decode (the plain purposes are what `resolve::IMAGE_PURPOSES` and `SAMPLER_PURPOSES` name), and a compare sampler
+    /// is chosen through its pair (`Comparison`) once the ordinary sampler is. Storage is asked by `Job::storage_image` only, and a draw
+    /// whose stage stores is never guarded (`draw_lookup_outputs_unproven`).
+    #[test]
+    fn n20nw_the_purposes_a_guarded_draw_lists_are_the_ones_its_jobs_ask() {
+        use crate::gpu::native_frame::resource::DescriptorTables as _;
+        use crate::gpu::native_frame::resolve::{IMAGE_PURPOSES, SAMPLER_PURPOSES};
+        let asked: Vec<u8> = IMAGE_PURPOSES.iter().chain(SAMPLER_PURPOSES.iter()).copied().filter(|&p| p != 0).collect();
+        assert_eq!(asked, vec![Purpose::SampledReadOnly as u8, Purpose::Sampled as u8, Purpose::DepthRead as u8, Purpose::Sampler as u8]);
+        // One key of every purpose the table can hold (1..=32): the registry lists exactly the asked four.
+        let all: Vec<Purpose> = (0u8..=32).filter_map(purpose_of).collect();
+        let mut tables = VersionedTables::new().unwrap();
+        let owner = nb_owner(1);
+        for (n, purpose) in all.iter().copied().enumerate() {
+            // Samplers are published as pairs, and a storage view sits in a storage array (`publish_changes` checks the array of its kind).
+            if matches!(purpose, Purpose::Sampler | Purpose::CompareSampler | Purpose::Storage | Purpose::StorageArray | Purpose::StorageThird) {
+                continue;
+            }
+            let value = nb_value(n as u32 + 1);
+            tables.publish_changes(owner, &[TableChange::View { key: nb_key(n as u32 + 1, purpose), value, source: VersionId(n as u64 + 1) }]).unwrap();
+        }
+        let listed = tables.published_entries(&[Purpose::SampledReadOnly, Purpose::Sampled, Purpose::DepthRead, Purpose::Sampler]);
+        let mut listed: Vec<u8> = listed.iter().map(|entry| entry.0.purpose as u8).collect();
+        listed.sort_unstable();
+        let mut want = vec![Purpose::Sampled as u8, Purpose::DepthRead as u8, Purpose::SampledReadOnly as u8];
+        want.sort_unstable();
+        assert_eq!(listed, want, "the three image purposes the resolver asks; samplers are published as pairs");
+        assert_eq!(all.len(), 32, "the list below names every purpose of the enum");
+    }
+
+    /// The purpose with discriminant `n`, if there is one (the enum numbers 1 to 32).
+    fn purpose_of(n: u8) -> Option<Purpose> {
+        use Purpose::*;
+        [Sampled, Storage, DepthRead, Sampler, CompareSampler, SampledReadOnly, SampledArray, StorageArray, DepthReadArray,
+            SampledReadOnlyArray, SampledSrgb, SampledReadOnlySrgb, SampledArraySrgb, SampledReadOnlyArraySrgb, SampledUnorm,
+            SampledReadOnlyUnorm, SampledArrayUnorm, SampledReadOnlyArrayUnorm, SampledLoop, SampledLoopArray, SampledLoopSrgb,
+            SampledLoopArraySrgb, SampledThird, StorageThird, DepthReadThird, SampledReadOnlyThird, SampledLoopThird, SampledThirdSrgb,
+            SampledReadOnlyThirdSrgb, SampledLoopThirdSrgb, SampledThirdUnorm, SampledReadOnlyThirdUnorm]
+            .into_iter().find(|purpose| *purpose as u8 == n)
     }
 }

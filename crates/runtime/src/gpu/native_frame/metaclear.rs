@@ -26,7 +26,229 @@ use ash::vk;
 
 use super::metapattern;
 
-/// The refusal names of this module (the frame's holes and lines).
+use super::{
+    compute::GuestRange,
+    issue::seam::{BufRef, Recorder, Use},
+    resource::{
+        Access, Backing, ClearValue, Content, ContentState, Coverage, CpuWriteHistory, Dependency,
+        Evidence, Operation, Producer, QueueOrder, RecordedWrite, Region, Resource, ResourceHistory, Store, VersionId,
+        WriteCursor, checked_end,
+    },
+};
+
+/// Materialize a proven clear in its original format. When the consumer
+/// wants another compatible view, use the image that this command writes.
+/// A rectangular clear needs a render-area clear and comes through the
+/// attachment recorder. This transfer command covers whole subresources.
+pub(crate) fn record_color_materialization(
+    rec: &mut dyn Recorder,
+    destination: Region,
+    clear: ClearValue,
+) -> Result<(), &'static str> {
+    checked_end(destination.bytes)?;
+    let (Resource::Image { surface, span, .. }, ClearValue::Color { format, words }) = (destination.resource, clear)
+    else { return Err(name::CLEAR_WORD_UNPROVEN); };
+    if surface.format != format || surface.aspect != vk::ImageAspectFlags::COLOR
+        || !surface.image_aspect.contains(vk::ImageAspectFlags::COLOR)
+        || super::images::format_table::color(format).is_none_or(|color| color.compressed())
+    {
+        return Err(name::CLEAR_WORD_UNPROVEN);
+    }
+    if span.base != surface.base || span.lo != span.hi || span.count == 0
+        || span.first.checked_add(span.count).is_none() || surface.image == vk::Image::null()
+        || destination.rect.is_some() || destination.z.is_some() || destination.samples.is_some()
+    {
+        return Err(name::EXTENT_UNPROVEN);
+    }
+    rec.image_use(surface.image, surface.aspect, Use::TransferDst);
+    let cmd = rec.cmd();
+    if let Some(why) = rec.failed() {
+        return Err(why);
+    }
+    if cmd == vk::CommandBuffer::null() {
+        return Err("resource_clear_recording_unavailable");
+    }
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: surface.aspect,
+        base_mip_level: span.lo,
+        level_count: 1,
+        base_array_layer: span.first,
+        layer_count: span.count,
+    };
+    rec.clear_color_image(cmd, surface.image, range, vk::ClearColorValue { uint32: words });
+    Ok(())
+}
+
+/// A borrow of the recording and A's history. E keeps no second version
+/// index. The caller prepares H's resident runs and O's snapshots before
+/// borrowing the history, and J handles any wait outside this borrow.
+pub(crate) struct NativeContent<'a> {
+    pub write: Option<&'a RecordedWrite>,
+    pub metadata_read: Option<MetadataRead<'a>>,
+}
+
+pub(crate) struct MetadataRead<'a> {
+    pub history: &'a dyn ResourceHistory,
+    pub buffer: BufRef,
+    pub runs: &'a [Backing],
+    pub ordered: &'a [MetadataOrder],
+}
+
+/// Capture order outside the image-store lock. A different producer or
+/// consumer after reacquiring that lock needs a new dependency check.
+#[derive(Clone, Copy)]
+pub(crate) struct MetadataOrder {
+    writer: Operation,
+    reader: Access,
+}
+
+impl MetadataOrder {
+    pub(crate) fn prove(order: &dyn QueueOrder, writer: Operation, reader: Access) -> Result<Self, &'static str> {
+        match order.dependency(writer, reader).map_err(|stop| stop.0)? {
+            Dependency::Ready => Ok(Self { writer, reader }),
+            Dependency::Retry => Err("resource_metadata_order_retry"),
+            Dependency::Wait(_) | Dependency::Submit(_) => Err("resource_metadata_order_pending"),
+        }
+    }
+}
+
+/// Revalidate one exact receipt clip through O before looking under the
+/// resource-history lock. A global map change is allowed if O proves this
+/// run survived it without a write. The caller rechecks after a wait.
+pub(crate) fn current_metadata_backing(
+    cpu: &dyn CpuWriteHistory,
+    old: Backing,
+    bytes: GuestRange,
+) -> Result<Backing, &'static str> {
+    let run = old.clip(bytes)?;
+    let next = cpu.since(WriteCursor { run }, &mut |_| Err("resource_metadata_backing_changed"))?;
+    if next.run.storage != run.storage || next.run.allocation != run.allocation
+        || next.run.watch < run.watch || next.run.mark.map < run.mark.map
+        || next.run.mapping() != cpu.generation()
+    {
+        return Err("resource_metadata_backing_changed");
+    }
+    Ok(next.run)
+}
+
+impl ContentState for NativeContent<'_> {
+    fn content(&self, region: Region, producer: Operation, inputs: &[VersionId]) -> Result<Content, &'static str> {
+        let write = self.write.ok_or("resource_content_producer_missing")?;
+        if write.declaration().op != producer {
+            return Err("resource_content_producer_mismatch");
+        }
+        write.backing().clip(region.bytes)?;
+        classify_store(region, write.store(), inputs)
+    }
+
+    fn metadata(&self, bytes: GuestRange, access: Access) -> Result<VersionId, &'static str> {
+        let read = self.metadata_read.as_ref().ok_or("resource_metadata_history_unavailable")?;
+        let mut receipt = MetadataReceipt::new(bytes)?;
+        if read.buffer.buffer == vk::Buffer::null() || read.buffer.len < bytes.len
+            || read.buffer.offset.checked_add(read.buffer.len).is_none()
+        {
+            return Err("resource_metadata_binding_missing");
+        }
+        let request = Region {
+            resource: Resource::Metadata(read.buffer),
+            bytes,
+            rect: None,
+            z: None,
+            samples: None,
+        };
+        read.history.inspect(request, read.runs, access, &mut |clip, evidence| {
+            if let Evidence::Version(version) = evidence
+                && let Producer::Gpu { write, .. } = &version.producer
+                && !read.ordered.iter().any(|edge| edge.writer == write.declaration().op && edge.reader == access)
+            {
+                return Err("resource_metadata_order_unproven");
+            }
+            receipt.include(clip, evidence)
+        })?;
+        receipt.finish()
+    }
+}
+
+/// Classify one recorded output, already split by the recorder. For a color
+/// clear these are Vulkan clear bits in the *producer's* format. A different
+/// native view can read the materialized image without reusing the clear
+/// words as values of that view's format.
+pub(super) fn classify_store(region: Region, store: &Store, inputs: &[VersionId]) -> Result<Content, &'static str> {
+    checked_end(region.bytes)?;
+    if store.region != region {
+        return Err("resource_content_region_mismatch");
+    }
+    if store.origin.is_some_and(|id| !inputs.contains(&id)) {
+        return Err("resource_content_source_missing");
+    }
+    match store.overwrite {
+        Coverage::Whole => (),
+        Coverage::Bytes(bytes) if bytes == region.bytes => (),
+        Coverage::Texels { rect, extent }
+            if rect == region.rect.unwrap_or((0, 0, extent.0, extent.1)) => (),
+        _ => return Err("resource_content_coverage_unproven"),
+    }
+    match (region.resource, store.content) {
+        (_, Content::Unknown(why)) => Err(why),
+        (Resource::Image { .. }, Content::Pending { source, .. }) if inputs.contains(&source) => Ok(store.content),
+        (Resource::Image { .. }, Content::Pending { .. }) => Err("resource_content_source_missing"),
+        (Resource::Image { surface, .. }, Content::Clear(ClearValue::Color { format, .. }))
+            if surface.aspect == vk::ImageAspectFlags::COLOR && surface.format == format => Ok(store.content),
+        (Resource::Image { surface, .. }, Content::Clear(ClearValue::Depth(_)))
+            if surface.aspect == vk::ImageAspectFlags::DEPTH => Ok(store.content),
+        (Resource::Image { surface, .. }, Content::Clear(ClearValue::Stencil(_)))
+            if surface.aspect == vk::ImageAspectFlags::STENCIL => Ok(store.content),
+        (Resource::Image { .. }, Content::Plain | Content::Native)
+        | (Resource::Buffer(_) | Resource::Metadata(_), Content::Plain | Content::Clear(ClearValue::Fill(_))) => Ok(store.content),
+        (_, Content::Clear(_)) => Err(name::CLEAR_WORD_UNPROVEN),
+        _ => Err("resource_content_wrong_binding"),
+    }
+}
+
+/// Metadata bytes can come from a real fill or a real byte store. Never use
+/// an image clear as a byte receipt. A caller that needs several producer ids
+/// must split its request at the partition supplied by A.
+pub(super) struct MetadataReceipt {
+    next: u64,
+    end: u64,
+    id: Option<VersionId>,
+}
+
+impl MetadataReceipt {
+    pub(super) fn new(bytes: GuestRange) -> Result<Self, &'static str> {
+        Ok(Self { next: bytes.base, end: checked_end(bytes)?, id: None })
+    }
+
+    pub(super) fn include(&mut self, clip: Region, evidence: Evidence<'_>) -> Result<(), &'static str> {
+        let end = checked_end(clip.bytes)?;
+        if self.next != clip.bytes.base || end > self.end || !matches!(clip.resource, Resource::Metadata(_)) {
+            return Err("resource_metadata_coverage_unproven");
+        }
+        let version = match evidence {
+            Evidence::Version(version) => version,
+            Evidence::Missing(why) => return Err(why),
+            Evidence::Blocked(super::resource::Blocker::Skipped { why, .. }) => return Err(why),
+            Evidence::Blocked(super::resource::Blocker::Possible(_)) => return Err("texture_dcc_meta_writer_unknown"),
+        };
+        if !matches!(version.region.resource, Resource::Metadata(_))
+            || !matches!(version.content, Content::Plain | Content::Clear(ClearValue::Fill(_)))
+        {
+            return Err("resource_metadata_producer_missing");
+        }
+        if self.id.is_some_and(|id| id != version.id) {
+            return Err("resource_metadata_multiple_versions");
+        }
+        self.id = Some(version.id);
+        self.next = end;
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<VersionId, &'static str> {
+        self.id.filter(|_| self.next == self.end).ok_or("resource_metadata_coverage_unproven")
+    }
+}
+
+/// Stable refusal names for logical clear and metadata operations.
 pub mod name {
     /// The metadata's byte size is not proven for this target (a swizzle mode, a pipe alignment or a resource type the
     /// size rule is not shown for).
@@ -1316,7 +1538,7 @@ pub struct Pending {
 impl Pending {
     /// Removes `lo..hi` from the pending fills.
     pub fn subtract(&mut self, lo: u64, hi: u64) {
-        if self.fills.is_empty() {
+        if lo >= hi || self.fills.is_empty() {
             return;
         }
         let mut out = Vec::with_capacity(self.fills.len() + 1);

@@ -53,6 +53,12 @@ impl MetaStates {
     pub(in crate::gpu::native_frame::images) fn is_empty(&self) -> bool {
         self.colour_meta.is_empty() && self.state.is_empty()
     }
+
+    fn end_over(&mut self, lo: u64, hi: u64) {
+        if lo < hi {
+            self.state.retain(|_, v| !(v.1 < hi && lo < v.2));
+        }
+    }
 }
 
 /// Whether a DCC fill word is "uncompressed": Mesa `DCC_UNCOMPRESSED`, 0xFF in all four bytes (`metaclear::dcc_code` names it
@@ -70,7 +76,13 @@ pub(in crate::gpu::native_frame::images) fn htile_uncompressed(word: u32, stenci
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// A colour target bound with DCC at `[lo, lo + size)`: kept so a later fill, buffer write or clear knows whose metadata it meets.
     pub(in crate::gpu::native_frame::images) fn meta_note_dcc(&mut self, base: u64, lo: u64, size: u64) {
-        self.refills.meta_states.colour_meta.insert(base, (lo, lo.saturating_add(size)));
+        let Ok(hi) = super::super::super::resource::checked_end(GuestRange { base: lo, len: size }) else { return };
+        let states = &mut self.refills.meta_states;
+        if states.colour_meta.insert(base, (lo, hi)) != Some((lo, hi))
+            && states.state.get(&base).is_some_and(|v| (v.1, v.2) != (lo, hi))
+        {
+            states.state.remove(&base);
+        }
     }
 
     /// The metadata bytes of the compressed surface `e` at `base`: its HTILE, or its DCC as the last bind of the target gave it.
@@ -88,6 +100,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let parked = self.contents.parked.iter().flat_map(|(&base, images)| images.iter().map(move |image| (base, &image.e)));
         for (base, image) in self.active.surfaces.iter().map(|(&base, image)| (base, image)).chain(parked) {
             if let Some((lo, hi)) = self.meta_span(base, image) {
+                ranges.add(lo, hi);
+            }
+            if let Some(&(_, lo, hi, _)) = self.refills.meta_states.state.get(&base).filter(|v| v.0 == image.image.as_raw()) {
                 ranges.add(lo, hi);
             }
         }
@@ -149,27 +164,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// A proven fill of `r` with `word` (a dispatch the dataflow proved: `meta_filled`): a surface whose whole metadata it covers with an
     /// uncompressed word is [`MetaState::Plain`]; any other fill over a surface's metadata ends the state it had. Cost: module text.
     pub(in crate::gpu::native_frame::images) fn meta_fill_state(&mut self, r: GuestRange, word: u32) {
-        let end = r.base.saturating_add(r.len);
+        let Ok(end) = super::super::super::resource::checked_end(r) else { return };
+        // The whole-image summary can also belong to a parked image or a
+        // texture no current target bind names. A does the regional cuts.
+        self.refills.meta_states.end_over(r.base, end);
         let mut set: Vec<(u64, u64, u64, u64)> = Vec::new();
-        let mut gone: Vec<u64> = Vec::new();
         for (&base, e) in &self.active.surfaces {
             if !e.compressed() {
                 continue;
             }
             let Some((lo, hi)) = self.meta_span(base, e) else { continue };
-            if hi <= r.base || lo >= end {
+            if lo >= hi || r.base > lo || hi > end {
                 continue;
             }
             let color = e.aspect.contains(vk::ImageAspectFlags::COLOR);
             let uncompressed = if color { dcc_uncompressed(word) } else { htile_uncompressed(word, e.stencil_tiled) };
-            if r.base <= lo && hi <= end && uncompressed {
+            if uncompressed {
                 set.push((base, e.image.as_raw(), lo, hi));
-            } else {
-                gone.push(base);
             }
-        }
-        for base in gone {
-            self.refills.meta_states.state.remove(&base);
         }
         for (base, image, lo, hi) in set {
             self.refills.meta_states.state.insert(base, (image, lo, hi, MetaState::Plain));
@@ -203,10 +215,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A buffer, CP, DMA or fill write reached `[lo, hi)`: the states of the metadata it meets end (`void_memory`).
     pub(in crate::gpu::native_frame::images) fn meta_reset_over(&mut self, lo: u64, hi: u64) {
-        if self.refills.meta_states.state.is_empty() {
-            return;
-        }
-        self.refills.meta_states.state.retain(|_, v| !(v.1 < hi && lo < v.2));
+        self.refills.meta_states.end_over(lo, hi);
     }
 
     /// The surface at `base` was written (or its write refused or skipped): the console may compress it again, the state ends.
@@ -239,5 +248,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Whether the compressed surface at `base` has uncompressed metadata.
     pub(in crate::gpu::native_frame::images) fn meta_plain(&self, base: u64) -> bool {
         self.active.surfaces.get(&base).is_some_and(|e| self.meta_plain_of(base, e))
+    }
+}
+
+#[cfg(test)]
+mod package_e_tests {
+    use super::*;
+
+    #[test]
+    fn fill_invalidates_only_overlapping_orphaned_summaries() {
+        let mut store = NativeImages::<NoDiag>::new();
+        for (base, lo, hi, state) in [(1, 64, 80, MetaState::Cleared), (2, 80, 96, MetaState::Plain)] {
+            store.refills.meta_states.state.insert(base, (base, lo, hi, state));
+        }
+        store.meta_fill_state(GuestRange { base: 72, len: 8 }, 0x1010_1010);
+        assert!(!store.refills.meta_states.state.contains_key(&1));
+        assert_eq!(store.refills.meta_states.state.get(&2).map(|v| v.3), Some(MetaState::Plain));
+        store.meta_reset_over(86, 86);
+        assert!(store.refills.meta_states.state.contains_key(&2));
     }
 }

@@ -2335,6 +2335,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             return Ok(Some(clear));
         }
+        if storage_reads != Some(false) {
+            self.require_native_dcc_color(s)?;
+        }
         if let Some((reads, first, end)) = storage {
             if self.refills.meta_writes.probing_dcc() {
                 let before = match self.refills.meta.find(first, end) {
@@ -2630,19 +2633,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Metadata a whole proven fill says is uncompressed: the data bytes are plain texels, no start hole (covdesc2t3 R24, `texture_dcc_plain`).
             let dcc_plain = no_data_fill && dcc_clear.is_none() && self.texture_dcc_plain(&s);
             let dcc_saved = no_data_fill && dcc_clear.is_none() && !dcc_meta_touched && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
-            // fixlive5: the keys the game's own memory holds (live engine only, `dcckeys.rs`) prove the contents of a texture no fill of this engine did.
-            let keys = if self.retirement.live_retire && no_data_fill && dcc_clear.is_none() && !dcc_plain && !dcc_saved && !gpu_produced(io.arena.save_hole_at(t.base)) {
-                self.texture_dcc_from_keys(io.arena, &s)
-            } else {
-                refill::dcckeys::KeysMade::Hole
-            };
-            // fixlive5b: keys of different kinds make the plain upload first and the compose over it (`dcccompose.rs`); its scratch images are made before the texture.
-            let (keys, compose_scratches) = self.texture_dcc_compose_prepare(&s, keys);
-            let (dcc_clear, dcc_plain) = match &keys {
-                refill::dcckeys::KeysMade::Clear(value) => (Some(*value), dcc_plain),
-                refill::dcckeys::KeysMade::Plain | refill::dcckeys::KeysMade::Compose(_) => (dcc_clear, true),
-                refill::dcckeys::KeysMade::Hole => (dcc_clear, dcc_plain),
-            };
             let plan = Plan {
                 base: t.base,
                 format: twin.unwrap_or(s.format),
@@ -2672,17 +2662,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.active.store_only_maker = write && !reads;
             let made = self.create_reshaped(io, plan, unproven);
             self.active.store_only_maker = false;
-            if let Err(why) = made {
-                if let Some(scratches) = compose_scratches {
-                    self.dcc_compose_abandon(scratches);
-                }
-                return Err(why);
-            }
+            made?;
             if let Some(clear) = pending_clear {
                 self.consume_texture_dcc_clear(&s, clear);
             }
-            self.texture_dcc_keys_made(&s, &keys);
-            self.texture_dcc_compose_apply(io, t.base, &keys, compose_scratches)?;
             if D::WHAT_IF && dcc_clear.is_some() {
                 let e = &self.active.surfaces[&t.base];
                 let source = texture_dcc_meta(&s).ok().and_then(|(base, len)| Some((base, base.checked_add(len)?)));
@@ -2876,7 +2859,13 @@ fn current_texture_dcc_clear_survives_storage_binding() {
         assert!(images.texture_dcc_bind_clear(&spec, true, reads).unwrap().is_none());
 
         ImageStore::meta_filled(&mut images, meta, 0x1010_1010);
-        assert!(images.texture_dcc_bind_clear(&spec, true, reads).unwrap().is_none());
+        let result = images.texture_dcc_bind_clear(&spec, true, reads);
+        if reads == Some(false) {
+            assert!(result.unwrap().is_none());
+        } else {
+            assert_eq!(result.err(), Some(metaclear::name::DCC_COMP_TO_SINGLE));
+            assert!(matches!(images.refills.meta.find(meta.base, meta.base + meta.len), metaclear::Found::Whole(_)));
+        }
     }
     let mut images = NativeImages::new();
     ImageStore::meta_filled(&mut images, meta, 0);

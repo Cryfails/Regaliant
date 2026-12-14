@@ -85,11 +85,21 @@ thread_local! {
     static BLOCKED_READ: Cell<Option<BlockedRead>> = const { Cell::new(None) };
 }
 
-/// Note which writer blocks a GPU read of the bytes at `addr`. Costs nothing unless the census runs.
+/// Note which writer blocks a GPU read of the bytes at `addr`. The note serves the STOP chain (`take_blocker`) as well as the census:
+/// one thread-local store per blocked read, and nothing is looked up here.
 pub(super) fn note_blocked_read(reader: At, addr: u64, writer: At) {
-    if cfg!(test) || enabled() {
-        BLOCKED_READ.set(Some(BlockedRead { reader: Identity::at(reader), addr, writer: Identity::at(writer) }));
+    BLOCKED_READ.set(Some(BlockedRead { reader: Identity::at(reader), addr, writer: Identity::at(writer) }));
+}
+
+/// The blocking writer of the refused read of `addr` by the command `reader`, as (queue, seq, packet), if the history named one for exactly
+/// this read. Takes the note. A note for another read stays where it is, and a note that no booking claims is overwritten by the next.
+pub(super) fn take_blocker(reader: &At, addr: u64) -> Option<(u32, u64, u64)> {
+    let note = BLOCKED_READ.get()?;
+    if note.reader != Identity::at(*reader) || note.addr != addr || !note.writer.nameable() {
+        return None;
     }
+    BLOCKED_READ.set(None);
+    Some((note.writer.queue, note.writer.seq, note.writer.packet))
 }
 
 /// The pending note as (reader, address, writer), each command as (queue, seq, packet). Takes it.
@@ -123,6 +133,8 @@ impl Gap {
             End::Unbooked(_) => Self::Unbooked,
             End::InputUnknown => Self::InputUnknown,
             End::RangeUnbooked(_) => Self::RangeUnbooked,
+            // The history's blocker is a command the ring never booked: the census did not see it as a refusal either.
+            End::BlockerUnbooked { .. } => Self::Unobserved,
             End::Evicted => Self::Evicted,
             End::Overwritten => Self::Overwritten,
             // A single-edge lookup cannot return Root, Cycle or Limit.
@@ -557,12 +569,17 @@ pub(super) fn observe_at(ring: &mut RefusedRing, booked: bool, command: Command,
     if ring.census.is_none() {
         return;
     }
-    let blocked = take_blocked_read(r);
+    // The booking already holds the blocker as the reader's link (`Link::Blocker`, `LiveShared::book_command`); a reader booked some other way
+    // still finds the thread's note.
+    let blocked = match r.writer {
+        Some(Link::Blocker { queue, seq, packet }) => Some(Identity { queue, seq, packet }),
+        _ => take_blocked_read(r).map(|note| note.writer),
+    };
     let read = if blocked.is_some() { None } else { ReadWriter::capture(ring, r, latest) };
     let (outcome, blocker) = match (blocked, &ring.census) {
-        (Some(note), Some(census)) => {
-            let (outcome, program) = census.classify_blocked(note.writer);
-            (outcome, Some(Blocker { identity: note.writer, program: program.unwrap_or(0) }))
+        (Some(writer), Some(census)) => {
+            let (outcome, program) = census.classify_blocked(writer);
+            (outcome, Some(Blocker { identity: writer, program: program.unwrap_or(0) }))
         }
         _ => (Census::classify(ring, r, read), None),
     };
@@ -1004,6 +1021,30 @@ mod tests {
         let rows = Snapshot::take(&ring).expect("census").rows("status");
         assert!(rows[0].contains("observed=1 root=0 derived=0 linked=0 candidate=0 unresolved=1"), "{}", rows[0]);
         assert!(rows.iter().any(|r| r.contains("group=unresolved reason=unrun_writer_read cause=writer_outside_census")));
+    }
+
+    #[test]
+    fn a_reader_linked_to_its_blocker_is_derived_without_the_threads_note() {
+        // The booking carries the blocker as the reader's link (`Link::Blocker`); the census needs no note.
+        let mut ring = enabled_ring();
+        let root = skipped(1, 0xa1, "image_unresolved", None);
+        book(&mut ring, Some(1), root, &[], Command::Dispatch(0xa1));
+        let reader = skipped(2, 0xb2, refusal::UNRUN_WRITER_READ, Some(Link::Blocker { queue: root.queue, seq: root.seq, packet: root.packet }));
+        assert!(take_noted_blocked_read().is_none());
+        book(&mut ring, Some(2), reader, &[], Command::Dispatch(0xb2));
+        let rows = Snapshot::take(&ring).expect("census").rows("cpu_stop");
+        assert!(rows[0].contains("observed=2 root=1 derived=1 linked=1 candidate=0 unresolved=0"), "{}", rows[0]);
+        let evidence = rows.iter().find(|row| row.contains("CENSUS_EVIDENCE")).expect("evidence");
+        assert!(evidence.contains("affected_first=[unrun_writer_read,unreported,blocked_by=q64#1@0x4001/00000000000000a1]"), "{evidence}");
+        // The ring finds the same command for the STOP chain.
+        assert_eq!(ring.walk(&reader).end, End::Root);
+        // A link to a command the census never saw is unresolved, not a root.
+        let lost = skipped(3, 0, refusal::UNRUN_WRITER_READ, Some(Link::Blocker { queue: 64, seq: 99, packet: 0x4063 }));
+        let mut again = lost;
+        observe(&mut ring, false, Command::Dispatch(0), &mut again);
+        let rows = Snapshot::take(&ring).expect("census").rows("status");
+        assert!(rows.iter().any(|r| r.contains("group=unresolved reason=unrun_writer_read cause=writer_outside_census")), "{rows:?}");
+        assert_eq!(ring.walk(&lost).end, End::BlockerUnbooked { queue: 64, seq: 99, packet: 0x4063 });
     }
 
     #[test]

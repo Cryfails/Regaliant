@@ -18,7 +18,10 @@ use super::super::{
     compute::GuestRange,
     detile::NativeLayout,
     issue::seam::{BufRef, RangeMark, Span, Surface},
-    resource::{Access, Batch, Coverage, Destination, Invalidation, Operation, Phase, RecordedWrite, UnresolvedDestination, VerifiedWrites},
+    resource::{
+        Access, Batch, Coverage, Destination, Invalidation, LookupTicket, Operation, Phase,
+        RecordedWrite, UnresolvedDestination, VerifiedWrites, WriteDeclaration,
+    },
 };
 use super::CoverRect;
 use crate::mem::BackingRun;
@@ -270,6 +273,113 @@ pub(crate) trait ResourceHistory {
         access: Access,
         visit: &mut dyn FnMut(Region, Evidence<'_>) -> Result<(), &'static str>,
     ) -> Result<(), &'static str>;
+    /// Resolve the native contents of this exact image plane, including a
+    /// registered parked incarnation. H/O supply the current backing runs
+    /// for every selected mip and layer.
+    /// For previous-picture inputs, pass only the receipt ids of the
+    /// previous operation's history output. The game selects the allocation
+    /// through `request`. Stage the pieces until the entire visit succeeds,
+    /// and use J's order check before recording a read.
+    fn inspect_image(
+        &self,
+        request: Region,
+        runs: &[Backing],
+        access: Access,
+        expected: Option<&[VersionId]>,
+        visit: &mut dyn FnMut(Region, &ResourceVersion) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let Resource::Image { id, surface, span } = request.resource else {
+            return Err("resource_image_binding_required");
+        };
+        if expected.is_some_and(|ids| ids.is_empty()) {
+            return Err("resource_history_version_missing");
+        }
+        let mut accept = |region, evidence: Evidence<'_>| {
+            let version = match evidence {
+                Evidence::Version(version) => version,
+                Evidence::Blocked(Blocker::Skipped { why, .. }) => return Err(*why),
+                Evidence::Blocked(Blocker::Possible(store)) => return Err(store.why),
+                Evidence::Missing(why) => return Err(why),
+            };
+            if !same_plane(request.resource, version.region.resource)
+                || !native_image_content(surface, version.content)
+            {
+                return Err("resource_image_contents_unproven");
+            }
+            if expected.is_some_and(|ids| !ids.contains(&version.id)) {
+                return Err("resource_history_version_changed");
+            }
+            visit(region, version)
+        };
+        let layout = self.layout(id, surface.aspect)?;
+        let last = span
+            .first
+            .checked_add(span.count)
+            .ok_or("resource_invalid_subresource")?;
+        let end = checked_end(request.bytes)?;
+        let plane_end = checked_end(layout.plane)?;
+        if span.count == 0
+            || last > layout.layers
+            || span.lo != span.hi
+            || span.lo as usize >= layout.layout.mips.len()
+            || request.bytes.base < layout.plane.base
+            || end > plane_end
+        {
+            return Err("resource_invalid_subresource");
+        }
+        let (offset, len) = layout
+            .layout
+            .level_bytes(span.lo)
+            .unwrap_or((0, layout.stride));
+        if len == 0
+            || offset
+                .checked_add(len)
+                .is_none_or(|end| end > layout.stride)
+        {
+            return Err("resource_invalid_subresource");
+        }
+        let layer_start = |layer: u32| {
+            layout
+                .stride
+                .checked_mul(layer.into())
+                .and_then(|offset| layout.plane.base.checked_add(offset))
+                .and_then(|start| start.checked_add(offset))
+                .ok_or("resource_invalid_subresource")
+        };
+        let start = layer_start(span.first)?;
+        let stop = layer_start(last - 1)?
+            .checked_add(len)
+            .ok_or("resource_invalid_subresource")?;
+        if start < request.bytes.base || stop > end {
+            return Err("resource_missing_backing");
+        }
+        // The registered mip window belongs to this layer alone. A single
+        // request spanning several layers has separate byte windows.
+        for layer in span.first..last {
+            self.inspect(
+                Region {
+                    resource: Resource::Image {
+                        id,
+                        surface,
+                        span: Span {
+                            first: layer,
+                            count: 1,
+                            ..span
+                        },
+                    },
+                    bytes: GuestRange {
+                        base: layer_start(layer)?,
+                        len,
+                    },
+                    ..request
+                },
+                runs,
+                access,
+                &mut accept,
+            )?;
+        }
+        Ok(())
+    }
     /// Check the same producer, physical clip, CPU history and incarnation
     /// again after a wait, split, remap or unlocked recording interval.
     fn revalidate(
@@ -301,6 +411,18 @@ pub(crate) trait ResourceHistory {
     /// Insert a refusal. Only a resolved disjoint reach or a later proven
     /// ordered overwrite can release the affected pieces.
     fn block(&mut self, cause: Blocker) -> Result<(), &'static str>;
+    /// Protect the exact guarded declaration before its receipts become
+    /// visible. Keep the ticket across flips and validate its result before
+    /// publishing. Failed results and unrecorded parts stay protected.
+    fn block_lookup(
+        &mut self,
+        declaration: WriteDeclaration,
+        ticket: &LookupTicket,
+        runs: &[Backing],
+    ) -> Result<(), &'static str> {
+        let _ = (declaration, ticket, runs);
+        Err("resource_history_unavailable")
+    }
     /// B calls this from Visibility::narrow. Compare the original occurrence,
     /// descriptor version and mapping before replacing its possible reach.
     /// A failed comparison keeps the blocker. Resolution never creates data.
@@ -598,6 +720,7 @@ struct BlockPiece {
 struct BlockRecord {
     cause: Blocker,
     pieces: Vec<BlockPiece>,
+    lookup: Option<(WriteDeclaration, LookupTicket)>,
 }
 
 /// The persistent portion of Ledger. Flipping the per-frame books moves
@@ -615,6 +738,7 @@ pub(super) struct History {
     blocked: Index,
     unbounded: BTreeSet<u64>,
     unresolved: BTreeMap<(super::At, u32), u64>,
+    lookups: BTreeMap<(super::At, u32), BTreeSet<u64>>,
     pending: BTreeMap<TimelineKey, BTreeMap<u64, BTreeSet<VersionId>>>,
     producing: BTreeMap<TimelineKey, BTreeMap<u64, BTreeSet<VersionId>>>,
     phases: BTreeMap<TimelineKey, (u64, u64)>,
@@ -1215,11 +1339,88 @@ impl History {
     fn replace_blocked(&mut self, id: u64, pieces: Vec<BlockPiece>) {
         self.set_block_pieces(id, pieces);
         if self.blockers[&id].pieces.is_empty() {
-            if let Blocker::Possible(store) = &self.blockers[&id].cause {
+            let record = self.blockers.remove(&id).expect("known blocker");
+            if let Blocker::Possible(store) = record.cause {
                 self.unresolved.remove(&(store.at, store.output));
             }
-            self.blockers.remove(&id);
+            if let Some((declaration, _)) = record.lookup {
+                let key = (declaration.op.at, declaration.output);
+                if let Some(ids) = self.lookups.get_mut(&key) {
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        self.lookups.remove(&key);
+                    }
+                }
+            }
         }
+    }
+
+    fn lookup_blocker(&self, declaration: WriteDeclaration, ticket: &LookupTicket) -> Option<u64> {
+        self.lookups
+            .get(&(declaration.op.at, declaration.output))?
+            .iter()
+            .copied()
+            .find(|id| {
+                self.blockers[id]
+                    .lookup
+                    .as_ref()
+                    .is_some_and(|(intent, saved)| *intent == declaration && saved == ticket)
+            })
+    }
+
+    /// Stage subtraction of one actual recorded piece. Validation authorizes
+    /// the ticket, while these checks protect the exact output and backing.
+    fn plan_lookup_release(
+        &self,
+        declaration: WriteDeclaration,
+        ticket: &LookupTicket,
+        region: Region,
+        clip: Clip,
+        backing: Backing,
+        planned: &mut BTreeMap<u64, Vec<BlockPiece>>,
+    ) -> Result<u64, &'static str> {
+        let id = self
+            .lookup_blocker(declaration, ticket)
+            .ok_or("lookup_blocker_changed")?;
+        let initial = &self.blockers[&id].pieces;
+        let pieces = planned.remove(&id).unwrap_or_else(|| initial.clone());
+        let mut missing = vec![clip];
+        let mut remaining = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            if !same_plane(region.resource, piece.region.resource) {
+                return Err("lookup_blocker_changed");
+            }
+            let Some(hit) = clip.intersect(piece.clip) else {
+                remaining.push(piece);
+                continue;
+            };
+            let bytes = hit.region(clip, region).bytes;
+            check_fresh(piece.backing.clip(bytes)?, backing.clip(bytes)?)?;
+            let mut rest = Vec::new();
+            for part in missing {
+                match part.intersect(hit) {
+                    Some(covered) => part.subtract(covered, |outside| rest.push(outside)),
+                    None => rest.push(part),
+                }
+            }
+            missing = rest;
+            piece.clip.subtract(hit, |outside| {
+                let region = outside.region(piece.clip, piece.region);
+                remaining.push(BlockPiece {
+                    region,
+                    clip: outside,
+                    backing: piece
+                        .backing
+                        .clip(region.bytes)
+                        .expect("known blocker clip"),
+                });
+            });
+        }
+        if !missing.is_empty() {
+            return Err("lookup_blocker_coverage_changed");
+        }
+        planned.insert(id, remaining);
+        Ok(id)
     }
 
     fn release_blockers(&mut self, region: Region, clip: Clip, backing: Backing, at: super::At) {
@@ -1291,6 +1492,103 @@ impl History {
         }
     }
 
+    fn inspect_without(
+        &self,
+        request: Region,
+        runs: &[Backing],
+        access: Access,
+        own_pending: Option<u64>,
+        visit: &mut dyn FnMut(Region, Evidence<'_>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let clip = self.clip(request)?;
+        if let Some(id) = self.unbounded.first() {
+            return visit(request, Evidence::Blocked(&self.blockers[id].cause));
+        }
+        self.runs(request, clip, runs, |region, clip, backing| {
+            let Some(backing) = backing else {
+                return visit(region, Evidence::Missing("resource_missing_backing"));
+            };
+            // The common case has one full producer and no blockers. It
+            // needs no scratch allocation or per-image search.
+            let mut single = None;
+            let mut multiple = false;
+            self.current.visit(backing, |id| {
+                multiple |= single.is_some_and(|previous| previous != id);
+                single = Some(id);
+            });
+            let mut has_blocker = false;
+            self.blocked
+                .visit(backing, |id| has_blocker |= Some(id) != own_pending);
+            if !multiple && !has_blocker {
+                let Some(id) = single else {
+                    return visit(region, Evidence::Missing("read_before_write"));
+                };
+                if let [piece] = self.versions[&VersionId(id)].pieces.as_slice() {
+                    let shape = self.clip(piece.region)?;
+                    if project(region, clip, backing, piece.region, shape, piece.backing)
+                        == Some(clip)
+                    {
+                        let proof =
+                            self.version_evidence(piece, region, clip, clip, backing, access)?;
+                        return visit(region, typed_evidence(proof, region.resource));
+                    }
+                }
+            }
+            let mut cells = vec![(clip, None)];
+            for id in self.candidates(backing) {
+                for piece in &self.versions[&id].pieces {
+                    let shape = self.clip(piece.region)?;
+                    let Some(hit) =
+                        project(region, clip, backing, piece.region, shape, piece.backing)
+                    else {
+                        continue;
+                    };
+                    let content =
+                        self.version_evidence(piece, region, clip, hit, backing, access)?;
+                    overlay(&mut cells, hit, content, region.resource);
+                }
+            }
+            let mut blocked = BTreeSet::new();
+            self.blocked.visit(backing, |id| {
+                if Some(id) != own_pending {
+                    blocked.insert(id);
+                }
+            });
+            for id in blocked {
+                let record = &self.blockers[&id];
+                for piece in &record.pieces {
+                    if let Some(hit) = project(
+                        region,
+                        clip,
+                        backing,
+                        piece.region,
+                        piece.clip,
+                        piece.backing,
+                    ) {
+                        overlay(
+                            &mut cells,
+                            hit,
+                            Evidence::Blocked(&record.cause),
+                            region.resource,
+                        );
+                    }
+                }
+            }
+            cells.sort_unstable_by_key(|(piece, _)| piece.axes);
+            for (part, evidence) in cells {
+                visit(
+                    part.region(clip, region),
+                    typed_evidence(
+                        evidence.unwrap_or(Evidence::Missing("read_before_write")),
+                        region.resource,
+                    ),
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     fn version_evidence<'a>(
         &self,
         piece: &'a ResourceVersion,
@@ -1323,11 +1621,56 @@ impl History {
         })
     }
 
+    fn revalidate_without(
+        &self,
+        id: VersionId,
+        region: Region,
+        current: Backing,
+        access: Access,
+        own_pending: Option<u64>,
+    ) -> Result<&ResourceVersion, &'static str> {
+        let mut valid = false;
+        self.inspect_without(
+            region,
+            &[current],
+            access,
+            own_pending,
+            &mut |_, evidence| match evidence {
+                Evidence::Version(version) if version.id == id => {
+                    valid = true;
+                    Ok(())
+                }
+                Evidence::Missing(why) => Err(why),
+                Evidence::Blocked(Blocker::Skipped { why, .. }) => Err(why),
+                Evidence::Blocked(Blocker::Possible(store)) => Err(store.why),
+                _ => Err("resource_version_changed"),
+            },
+        )?;
+        if !valid {
+            return Err("resource_version_changed");
+        }
+        let clip = self.clip(region)?;
+        let backing = current.clip(region.bytes)?;
+        for piece in &self
+            .versions
+            .get(&id)
+            .ok_or("resource_version_changed")?
+            .pieces
+        {
+            let shape = self.clip(piece.region)?;
+            if project(region, clip, backing, piece.region, shape, piece.backing) == Some(clip) {
+                return Ok(piece);
+            }
+        }
+        Err("resource_version_split")
+    }
+
     fn check_transfer_source(
         &self,
         origin: VersionId,
         destination: Backing,
         access: Access,
+        own_pending: Option<u64>,
     ) -> Result<(), &'static str> {
         let source = self
             .versions
@@ -1336,7 +1679,7 @@ impl History {
         if let [full] = source.pieces.as_slice()
             && full.region == source.original
         {
-            self.revalidate(origin, full.region, full.backing, access)?;
+            self.revalidate_without(origin, full.region, full.backing, access, own_pending)?;
             return Ok(());
         }
         // For an in-place handoff the target identifies the physical
@@ -1370,7 +1713,7 @@ impl History {
             }
         }
         let (region, backing) = found.ok_or("publication_source_changed")?;
-        self.revalidate(origin, region, backing, access)?;
+        self.revalidate_without(origin, region, backing, access, own_pending)?;
         Ok(())
     }
 }
@@ -1387,6 +1730,16 @@ fn typed_evidence(evidence: Evidence<'_>, request: Resource) -> Evidence<'_> {
             Evidence::Missing("resource_alias_unproven")
         }
         _ => evidence,
+    }
+}
+
+fn native_image_content(surface: Surface, content: Content) -> bool {
+    match content {
+        Content::Native => true,
+        Content::Clear(ClearValue::Color { .. }) => surface.aspect == vk::ImageAspectFlags::COLOR,
+        Content::Clear(ClearValue::Depth(_)) => surface.aspect == vk::ImageAspectFlags::DEPTH,
+        Content::Clear(ClearValue::Stencil(_)) => surface.aspect == vk::ImageAspectFlags::STENCIL,
+        _ => false,
     }
 }
 
@@ -1630,90 +1983,7 @@ impl ResourceHistory for History {
         access: Access,
         visit: &mut dyn FnMut(Region, Evidence<'_>) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        let clip = self.clip(request)?;
-        if let Some(id) = self.unbounded.first() {
-            return visit(request, Evidence::Blocked(&self.blockers[id].cause));
-        }
-        self.runs(request, clip, runs, |region, clip, backing| {
-            let Some(backing) = backing else {
-                return visit(region, Evidence::Missing("resource_missing_backing"));
-            };
-            // The common case has one full producer and no blockers. It
-            // needs no scratch allocation or per-image search.
-            let mut single = None;
-            let mut multiple = false;
-            self.current.visit(backing, |id| {
-                multiple |= single.is_some_and(|previous| previous != id);
-                single = Some(id);
-            });
-            let mut has_blocker = false;
-            self.blocked.visit(backing, |_| has_blocker = true);
-            if !multiple && !has_blocker {
-                let Some(id) = single else {
-                    return visit(region, Evidence::Missing("read_before_write"));
-                };
-                if let [piece] = self.versions[&VersionId(id)].pieces.as_slice() {
-                    let shape = self.clip(piece.region)?;
-                    if project(region, clip, backing, piece.region, shape, piece.backing)
-                        == Some(clip)
-                    {
-                        let proof =
-                            self.version_evidence(piece, region, clip, clip, backing, access)?;
-                        return visit(region, typed_evidence(proof, region.resource));
-                    }
-                }
-            }
-            let mut cells = vec![(clip, None)];
-            for id in self.candidates(backing) {
-                for piece in &self.versions[&id].pieces {
-                    let shape = self.clip(piece.region)?;
-                    let Some(hit) =
-                        project(region, clip, backing, piece.region, shape, piece.backing)
-                    else {
-                        continue;
-                    };
-                    let content =
-                        self.version_evidence(piece, region, clip, hit, backing, access)?;
-                    overlay(&mut cells, hit, content, region.resource);
-                }
-            }
-            let mut blocked = BTreeSet::new();
-            self.blocked.visit(backing, |id| {
-                blocked.insert(id);
-            });
-            for id in blocked {
-                let record = &self.blockers[&id];
-                for piece in &record.pieces {
-                    if let Some(hit) = project(
-                        region,
-                        clip,
-                        backing,
-                        piece.region,
-                        piece.clip,
-                        piece.backing,
-                    ) {
-                        overlay(
-                            &mut cells,
-                            hit,
-                            Evidence::Blocked(&record.cause),
-                            region.resource,
-                        );
-                    }
-                }
-            }
-            cells.sort_unstable_by_key(|(piece, _)| piece.axes);
-            for (part, evidence) in cells {
-                visit(
-                    part.region(clip, region),
-                    typed_evidence(
-                        evidence.unwrap_or(Evidence::Missing("read_before_write")),
-                        region.resource,
-                    ),
-                )?;
-            }
-            Ok(())
-        })?;
-        Ok(())
+        self.inspect_without(request, runs, access, None, visit)
     }
 
     fn revalidate(
@@ -1723,39 +1993,7 @@ impl ResourceHistory for History {
         current: Backing,
         access: Access,
     ) -> Result<&ResourceVersion, &'static str> {
-        let mut valid = false;
-        self.inspect(
-            region,
-            &[current],
-            access,
-            &mut |_, evidence| match evidence {
-                Evidence::Version(version) if version.id == id => {
-                    valid = true;
-                    Ok(())
-                }
-                Evidence::Missing(why) => Err(why),
-                Evidence::Blocked(Blocker::Skipped { why, .. }) => Err(why),
-                Evidence::Blocked(Blocker::Possible(store)) => Err(store.why),
-                _ => Err("resource_version_changed"),
-            },
-        )?;
-        if !valid {
-            return Err("resource_version_changed");
-        }
-        let clip = self.clip(region)?;
-        let backing = current.clip(region.bytes)?;
-        for piece in &self
-            .versions
-            .get(&id)
-            .ok_or("resource_version_changed")?
-            .pieces
-        {
-            let shape = self.clip(piece.region)?;
-            if project(region, clip, backing, piece.region, shape, piece.backing) == Some(clip) {
-                return Ok(piece);
-            }
-        }
-        Err("resource_version_split")
+        self.revalidate_without(id, region, current, access, None)
     }
 
     fn publish(
@@ -1765,6 +2003,7 @@ impl ResourceHistory for History {
         ids: &mut Vec<VersionId>,
     ) -> Result<(), &'static str> {
         let mut planned = self.plan_cuts(cuts)?;
+        let mut released = BTreeMap::new();
         let last = self
             .next_version
             .checked_add(writes.pieces().len() as u64)
@@ -1786,6 +2025,19 @@ impl ResourceHistory for History {
                 return Err("publication_outside_reach");
             }
             let backing = write.backing().clip(region.bytes)?;
+            let own_pending = write
+                .lookup()
+                .map(|ticket| {
+                    self.plan_lookup_release(
+                        *declaration,
+                        ticket,
+                        region,
+                        clip,
+                        backing,
+                        &mut released,
+                    )
+                })
+                .transpose()?;
             if (matches!(region.resource, Resource::Image { .. })
                 && matches!(store.overwrite, Coverage::Bytes(_)))
                 || (!matches!(region.resource, Resource::Image { .. })
@@ -1810,13 +2062,14 @@ impl ResourceHistory for History {
             }
             if let Some(load) = load {
                 let need = load.region(clip, region);
-                self.inspect(
+                self.inspect_without(
                     need,
                     &[backing],
                     Access::Gpu {
                         op: declaration.op,
                         usage: declaration.usage,
                     },
+                    own_pending,
                     &mut |_, evidence| match evidence {
                         Evidence::Version(version)
                             if same_plane(region.resource, version.region.resource) =>
@@ -1835,6 +2088,7 @@ impl ResourceHistory for History {
                         op: declaration.op,
                         usage: declaration.usage,
                     },
+                    own_pending,
                 )?;
             }
             for &(other, shape, run, _) in &staged {
@@ -1880,6 +2134,9 @@ impl ResourceHistory for History {
             }
         }
         self.apply_cuts(planned);
+        for (id, remaining) in released {
+            self.replace_blocked(id, remaining);
+        }
         let first = self.next_version + 1;
         self.next_version = last;
         for (index, (write, (region, clip, backing, overwrites))) in
@@ -1993,6 +2250,7 @@ impl ResourceHistory for History {
             BlockRecord {
                 cause,
                 pieces: Vec::new(),
+                lookup: None,
             },
         );
         if pieces.is_empty() {
@@ -2000,6 +2258,76 @@ impl ResourceHistory for History {
         } else {
             self.set_block_pieces(id, pieces);
         }
+        Ok(())
+    }
+
+    fn block_lookup(
+        &mut self,
+        declaration: WriteDeclaration,
+        ticket: &LookupTicket,
+        runs: &[Backing],
+    ) -> Result<(), &'static str> {
+        declaration.validate()?;
+        if ticket.consumer != declaration.op || ticket.generation == 0 || ticket.required == 0 {
+            return Err("lookup_blocker_changed");
+        }
+        let region = declaration.reach;
+        if let Resource::Image { id, surface, .. } = region.resource
+            && self.identity(surface)? != id
+        {
+            return Err("resource_image_identity_changed");
+        }
+        let clip = self.clip(region)?;
+        let mut pieces = Vec::new();
+        self.runs(region, clip, runs, |region, clip, backing| {
+            let backing = backing.ok_or("resource_blocker_backing_incomplete")?;
+            pieces.push(BlockPiece {
+                region,
+                clip,
+                backing,
+            });
+            Ok(())
+        })?;
+        if let Some(id) = self.lookup_blocker(declaration, ticket) {
+            let old = &self.blockers[&id].pieces;
+            return if old.len() == pieces.len()
+                && old
+                    .iter()
+                    .zip(&pieces)
+                    .all(|(a, b)| a.region == b.region && a.backing == b.backing)
+            {
+                Ok(())
+            } else {
+                Err("lookup_blocker_changed")
+            };
+        }
+        let id = self
+            .next_blocker
+            .checked_add(1)
+            .ok_or("resource_blocker_ids_exhausted")?;
+        self.next_blocker = id;
+        self.blockers.insert(
+            id,
+            BlockRecord {
+                cause: Blocker::Skipped {
+                    at: declaration.op.at,
+                    region,
+                    backing: if let [part] = pieces.as_slice() {
+                        Some(part.backing)
+                    } else {
+                        None
+                    },
+                    why: "lookup_pending",
+                },
+                pieces: Vec::new(),
+                lookup: Some((declaration, ticket.clone())),
+            },
+        );
+        self.lookups
+            .entry((declaration.op.at, declaration.output))
+            .or_default()
+            .insert(id);
+        self.set_block_pieces(id, pieces);
         Ok(())
     }
 
@@ -2132,6 +2460,54 @@ impl ResourceHistory for History {
                     .remove(&key);
                 self.reap(id);
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl History {
+    pub(super) fn fixture_upload(&mut self, region: Region, backing: Backing) -> VersionId {
+        // Model a completed native upload at the ledger boundary. Only the
+        // recording owner can construct the real GPU receipt.
+        self.clip(region).unwrap();
+        let backing = backing.clip(region.bytes).unwrap();
+        self.next_version += 1;
+        let id = VersionId(self.next_version);
+        self.insert_version(ResourceVersion {
+            id,
+            region,
+            backing,
+            producer: Producer::Host { event: id.0 },
+            content: Content::Native,
+            origin: None,
+        });
+        id
+    }
+
+    pub(super) fn fixture_lookup_release(
+        &mut self,
+        declaration: WriteDeclaration,
+        ticket: &LookupTicket,
+        result: &super::super::resource::LookupResult,
+        region: Region,
+        backing: Backing,
+    ) -> Result<(), &'static str> {
+        use super::super::resource::BindingProof;
+        BindingProof::Dynamic(ticket.clone())
+            .permit(Some(result))?
+            .check(declaration.op)?;
+        let mut planned = BTreeMap::new();
+        self.plan_lookup_release(
+            declaration,
+            ticket,
+            region,
+            self.clip(region)?,
+            backing,
+            &mut planned,
+        )?;
+        for (id, remaining) in planned {
+            self.replace_blocked(id, remaining);
         }
         Ok(())
     }

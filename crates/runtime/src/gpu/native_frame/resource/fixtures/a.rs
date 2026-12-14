@@ -2,7 +2,7 @@ use crate::gpu::native_frame::{
     compute::{At, GuestRange},
     detile::{NativeLayout, SurfaceDesc},
     images::NativeImages,
-    issue::seam::{RangeMark, Span, Surface},
+    issue::seam::{BufRef, RangeMark, Span, Surface, Use},
     resource::*,
 };
 use crate::mem::{BackingRun, DirectBacking};
@@ -454,4 +454,465 @@ fn history_image_blocker_preserves_other_texels_and_layers() {
         },
         Ok(original)
     )));
+}
+
+fn image(
+    store: &mut NativeImages,
+    handle: u64,
+    base: u64,
+    (width, height, layers): (u32, u32, u32),
+    (format, guest_format, aspect): (vk::Format, u16, vk::ImageAspectFlags),
+) -> (Region, Backing, u64) {
+    let extent = vk::Extent3D {
+        width,
+        height,
+        depth: 1,
+    };
+    let layout = Arc::new(
+        NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27,
+            format: guest_format,
+            width,
+            height,
+            levels: 1,
+            slices: layers,
+            linear_pitch: None,
+        })
+        .unwrap(),
+    );
+    let stride = layout.slice_size;
+    let plane = bytes(base, stride * u64::from(layers));
+    let surface = Surface {
+        base,
+        image: vk::Image::from_raw(handle),
+        view: vk::ImageView::from_raw(handle),
+        format,
+        extent,
+        aspect,
+        image_aspect: aspect,
+    };
+    let id = store
+        .resource_history()
+        .register(
+            surface.image,
+            None,
+            Arc::new(ImageLayout {
+                format,
+                aspect,
+                extent,
+                layers,
+                samples: 1,
+                stride,
+                layout,
+                plane,
+                metadata: Arc::from([]),
+            }),
+        )
+        .unwrap();
+    store.bind_resource_view(id, surface).unwrap();
+    let span = Span {
+        base,
+        lo: 0,
+        hi: 0,
+        first: 0,
+        count: layers,
+    };
+    (
+        Region {
+            resource: Resource::Image { id, surface, span },
+            ..host(base, plane.len)
+        },
+        mapping(base, base, plane.len),
+        stride,
+    )
+}
+
+fn layer(region: Region, stride: u64, first: u32) -> Region {
+    let Resource::Image { id, surface, span } = region.resource else {
+        unreachable!()
+    };
+    Region {
+        resource: Resource::Image {
+            id,
+            surface,
+            span: Span {
+                first,
+                count: 1,
+                ..span
+            },
+        },
+        bytes: bytes(region.bytes.base + stride * u64::from(first), stride),
+        ..region
+    }
+}
+
+fn native_contents(
+    store: &NativeImages,
+    region: Region,
+    runs: &[Backing],
+    expected: Option<&[VersionId]>,
+) -> Result<Vec<VersionId>, &'static str> {
+    let mut found = Vec::new();
+    store.image_content_history().inspect_image(
+        region,
+        runs,
+        ACCESS,
+        expected,
+        &mut |_, version| {
+            found.push(version.id);
+            Ok(())
+        },
+    )?;
+    Ok(found)
+}
+
+#[test]
+fn history_shadow_comparison_requires_each_native_depth_layer() {
+    let mut store = NativeImages::new();
+    let (depth, run, stride) = image(
+        &mut store,
+        1,
+        0x400000,
+        (1024, 1024, 4),
+        (vk::Format::D32_SFLOAT, 22, vk::ImageAspectFlags::DEPTH),
+    );
+    let depth_before_compare = (0..3)
+        .map(|index| store.history_fixture_upload(layer(depth, stride, index), run))
+        .collect::<Vec<_>>();
+    let last = layer(depth, stride, 3);
+    let raw = host(last.bytes.base, last.bytes.len);
+    let unrelated = store
+        .resource_history()
+        .host_write(raw, run, 1, &[])
+        .unwrap();
+    assert_eq!(
+        native_contents(&store, depth, &[run], None),
+        Err("resource_image_contents_unproven")
+    );
+    assert_eq!(
+        native_contents(&store, layer(depth, stride, 1), &[run], None),
+        Ok(vec![depth_before_compare[1]])
+    );
+    store
+        .resource_history()
+        .invalidate(&[Invalidation {
+            previous: unrelated,
+            affected: raw,
+            old: run,
+            new: None,
+        }])
+        .unwrap();
+    let mut expected = depth_before_compare;
+    assert_eq!(
+        native_contents(&store, depth, &[run], None),
+        Err("read_before_write")
+    );
+    expected.push(store.history_fixture_upload(last, run));
+    let shortened = Region {
+        bytes: bytes(last.bytes.base, 1),
+        ..last
+    };
+    assert_eq!(
+        native_contents(&store, shortened, &[run], None),
+        Err("resource_missing_backing")
+    );
+    let Resource::Image { surface, .. } = depth.resource else {
+        unreachable!()
+    };
+    store.history_fixture_park(surface.image);
+    store.history_fixture_flip();
+    assert_eq!(
+        store.resource_history().identity(surface),
+        Err("resource_image_inactive")
+    );
+    assert_eq!(native_contents(&store, depth, &[run], None), Ok(expected));
+    let moved = Backing {
+        allocation: run.allocation + 1,
+        ..run
+    };
+    assert_eq!(
+        native_contents(&store, depth, &[moved], None),
+        Err("cpu_write_mapping_changed")
+    );
+}
+
+#[test]
+fn history_three_pictures_rotate_the_rg8_allocations() {
+    let mut store = NativeImages::new();
+    let rg8 = (vk::Format::R8G8_UNORM, 14, vk::ImageAspectFlags::COLOR);
+    let (first, first_run, _) = image(&mut store, 1, 0x10ee280000, (2560, 1440, 1), rg8);
+    let (second, second_run, _) = image(&mut store, 2, 0x10eea00000, (2560, 1440, 1), rg8);
+    let first_writer = store.history_fixture_upload(first, first_run);
+    store.history_fixture_flip();
+    assert_eq!(
+        native_contents(&store, first, &[first_run], Some(&[first_writer])),
+        Ok(vec![first_writer])
+    );
+    let half = Region {
+        rect: Some((0, 0, 1280, 1440)),
+        ..second
+    };
+    let incomplete = store.history_fixture_upload(half, second_run);
+    assert_eq!(
+        native_contents(&store, second, &[second_run], Some(&[incomplete])),
+        Err("read_before_write")
+    );
+    store
+        .resource_history()
+        .invalidate(&[Invalidation {
+            previous: incomplete,
+            affected: half,
+            old: second_run,
+            new: None,
+        }])
+        .unwrap();
+    let second_writer = store.history_fixture_upload(second, second_run);
+    store.history_fixture_flip();
+    assert_eq!(
+        native_contents(&store, second, &[second_run], Some(&[second_writer])),
+        Ok(vec![second_writer])
+    );
+    assert_eq!(
+        native_contents(&store, first, &[first_run], Some(&[second_writer])),
+        Err("resource_history_version_changed")
+    );
+    store
+        .resource_history()
+        .invalidate(&[Invalidation {
+            previous: first_writer,
+            affected: first,
+            old: first_run,
+            new: None,
+        }])
+        .unwrap();
+    let third_writer = store.history_fixture_upload(first, first_run);
+    assert_eq!(
+        native_contents(&store, first, &[first_run], Some(&[third_writer])),
+        Ok(vec![third_writer])
+    );
+    assert_eq!(
+        native_contents(&store, first, &[first_run], Some(&[first_writer])),
+        Err("resource_history_version_changed")
+    );
+    let Resource::Image { id, surface, .. } = first.resource else {
+        unreachable!()
+    };
+    store.retire_resource_image(surface.image);
+    let (reused, reused_run, _) = image(&mut store, 1, first.bytes.base, (2560, 1440, 1), rg8);
+    let Resource::Image { id: new_id, .. } = reused.resource else {
+        unreachable!()
+    };
+    assert_ne!(new_id, id);
+    assert_eq!(
+        native_contents(&store, reused, &[reused_run], Some(&[third_writer])),
+        Err("read_before_write")
+    );
+}
+
+#[test]
+fn history_gameplay_atlas_requires_the_new_depth_lifetime() {
+    for packet in [49816, 10715] {
+        let mut store = NativeImages::new();
+        let base = 0x10ab900000;
+        let (color, run, _) = image(
+            &mut store,
+            1,
+            base,
+            (1024, 1024, 80),
+            (vk::Format::R32_SFLOAT, 22, vk::ImageAspectFlags::COLOR),
+        );
+        let old = store.history_fixture_upload(color, run);
+        let (depth, _, stride) = image(
+            &mut store,
+            2,
+            base,
+            (1024, 1024, 80),
+            (vk::Format::D32_SFLOAT, 22, vk::ImageAspectFlags::DEPTH),
+        );
+        let reader = Access::Gpu {
+            op: operation(packet),
+            usage: Use::Read,
+        };
+        let current = |store: &NativeImages| {
+            let mut layers = Vec::new();
+            store.image_content_history().inspect_image(
+                depth,
+                &[run],
+                reader,
+                None,
+                &mut |piece, version| {
+                    layers.push((piece, version.id));
+                    Ok(())
+                },
+            )?;
+            Ok(layers)
+        };
+        assert_eq!(current(&store), Err("resource_alias_unproven"));
+        assert_eq!(
+            native_contents(&store, color, &[run], Some(&[old])),
+            Ok(vec![old; 80])
+        );
+        store
+            .resource_history()
+            .invalidate(&[Invalidation {
+                previous: old,
+                affected: color,
+                old: run,
+                new: None,
+            }])
+            .unwrap();
+        let mut expected = Vec::new();
+        for index in 0..79 {
+            let piece = layer(depth, stride, index);
+            expected.push((piece, store.history_fixture_upload(piece, run)));
+        }
+        assert_eq!(current(&store), Err("read_before_write"));
+        let last = layer(depth, stride, 79);
+        expected.push((last, store.history_fixture_upload(last, run)));
+        store.history_fixture_flip();
+        assert_eq!(current(&store), Ok(expected));
+    }
+}
+
+fn operation(packet: u64) -> Operation {
+    Operation {
+        at: At {
+            queue: 0,
+            submit: 1,
+            packet,
+            seq: packet,
+        },
+        batch: Batch {
+            timeline: Timeline::Queue(0),
+            value: 1,
+        },
+        recording: 1,
+        ordinal: 1,
+    }
+}
+
+#[test]
+fn history_lookup_releases_only_the_validated_recorded_piece() {
+    let mut store = NativeImages::new();
+    let op = operation(4);
+    let ticket = LookupTicket {
+        consumer: op,
+        resolver: Operation { ordinal: 0, ..op },
+        generation: 1,
+        required: 2,
+        tables: Arc::from([]),
+    };
+    let buffer = |base, len| Region {
+        resource: Resource::Buffer(BufRef {
+            buffer: vk::Buffer::from_raw(1),
+            offset: base,
+            len,
+        }),
+        ..host(base, len)
+    };
+    let full = buffer(0x4000, 8);
+    let first = buffer(0x4000, 4);
+    let tail = buffer(0x4004, 4);
+    let sibling = buffer(0x5000, 4);
+    let run = mapping(0x4000, 0x9000, 8);
+    let sibling_run = mapping(0x5000, 0xa000, 4);
+    let write = WriteDeclaration {
+        op,
+        output: 0,
+        usage: Use::Write,
+        reach: full,
+        load: Coverage::None,
+        overwrite: Coverage::Whole,
+    };
+    let prior = store
+        .resource_history()
+        .host_write(host(0x4000, 8), run, 1, &[])
+        .unwrap();
+    store
+        .resource_history()
+        .block_lookup(write, &ticket, &[run])
+        .unwrap();
+    store
+        .resource_history()
+        .block_lookup(
+            WriteDeclaration {
+                reach: sibling,
+                output: 1,
+                ..write
+            },
+            &ticket,
+            &[sibling_run],
+        )
+        .unwrap();
+    store.history_fixture_flip();
+    let mut result = LookupResult {
+        ticket: ticket.clone(),
+        validity: LookupValidity::Pending,
+    };
+    assert_eq!(
+        store.history_fixture_lookup_release(write, &ticket, &result, first, run),
+        Err("lookup_pending")
+    );
+    result.validity = LookupValidity::Valid { resolved: 1 };
+    assert_eq!(
+        store.history_fixture_lookup_release(write, &ticket, &result, first, run),
+        Err("lookup_incomplete")
+    );
+    result.validity = LookupValidity::Failed {
+        binding: 0,
+        dependency: Input {
+            producer: op.at,
+            bytes: full.bytes,
+            op: None,
+            version: None,
+        },
+        why: "lookup_missing_input",
+    };
+    assert_eq!(
+        store.history_fixture_lookup_release(write, &ticket, &result, first, run),
+        Err("lookup_missing_input")
+    );
+    result.validity = LookupValidity::Valid { resolved: 2 };
+    result.ticket.generation += 1;
+    assert_eq!(
+        store.history_fixture_lookup_release(write, &ticket, &result, first, run),
+        Err("lookup_stale_or_invalid")
+    );
+    let retry = result.ticket.clone();
+    assert_eq!(
+        store.history_fixture_lookup_release(write, &retry, &result, first, run),
+        Err("lookup_blocker_changed")
+    );
+    result.ticket = ticket.clone();
+    let changed = Backing {
+        allocation: run.allocation + 1,
+        ..run
+    };
+    assert_eq!(
+        store.history_fixture_lookup_release(write, &ticket, &result, first, changed),
+        Err("cpu_write_mapping_changed")
+    );
+    assert_eq!(
+        inspect(&mut store, full, &[run]),
+        vec![(full, Err("lookup_pending"))]
+    );
+    store
+        .history_fixture_lookup_release(write, &ticket, &result, first, run)
+        .unwrap();
+    assert_eq!(
+        inspect(&mut store, full, &[run]),
+        vec![(first, Ok(prior)), (tail, Err("lookup_pending"))]
+    );
+    assert_eq!(
+        inspect(&mut store, sibling, &[sibling_run]),
+        vec![(sibling, Err("lookup_pending"))]
+    );
+    assert_eq!(
+        store.history_fixture_lookup_release(write, &ticket, &result, first, run),
+        Err("lookup_blocker_coverage_changed")
+    );
+    store
+        .history_fixture_lookup_release(write, &ticket, &result, tail, run)
+        .unwrap();
+    assert_eq!(inspect(&mut store, full, &[run]), vec![(full, Ok(prior))]);
 }

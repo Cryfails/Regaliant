@@ -11,11 +11,11 @@ use rspirv::{
     dr::{self, Builder, Operand},
     spirv,
 };
-use std::{collections::HashMap, sync::OnceLock};
+use std::{collections::{HashMap, HashSet}, sync::OnceLock};
 
 use super::{encode, guard_bindings, DeviceRuns, Job, Kind, Resolver, BUFFER_BYTES, MAX_JOBS};
 use super::super::{
-    bindless::{Key, KeyIndex, LookupTable, Purpose, Table, Value, KEY_ENTRY_DWORDS},
+    bindless::{Key, KeyIndex, LookupTable, Purpose, PublishedKeys, Table, Value, KEY_ENTRY_DWORDS},
     live_ring::LookupResults,
     resource::{
         BindingProof, Input, LookupResult, LookupTicket, LookupValidation, Operation, QueueOrder,
@@ -84,6 +84,72 @@ pub(in crate::gpu::native_frame) struct DrawLookupTables {
     pub jobs: Vec<Vec<TableSelection>>,
 }
 
+/// Whether the resolver, asked for a view of the T# words of `key`, would take the same words under an earlier purpose of the job
+/// first (`IMAGE_PURPOSES` order): it does when the table holds that key in a layout its image is in, even if that entry then fails
+/// the job's type check. A key such a twin shadows must never be a choice, or the projection would answer where the unprojected table
+/// refuses.
+fn earlier_layout_taken(job: &Job, key: Key, key_value: &mut dyn FnMut(&Key) -> Option<Value>) -> bool {
+    [Purpose::SampledReadOnly, Purpose::Sampled, Purpose::DepthRead]
+        .into_iter()
+        .filter(|purpose| job.purposes.contains(&(*purpose as u8)))
+        .take_while(|&purpose| purpose != key.purpose)
+        .any(|purpose| key_value(&Key { purpose, ..key }).is_some_and(|value| value.layout_ok != 0))
+}
+
+/// R26 (G487): the table choices of a guarded draw from every key the bindless table has published (`Table::published_keys`), not only
+/// the views its own CPU-decoded descriptors bound. A descriptor the GPU wrote can name any view the table holds; the candidate set of
+/// each image or sampler job is every published key the job can read (`matches_table_job`, `binding_word`), so a published key matches
+/// and a key the projection does not hold still misses on the device, as before.
+/// * `ready`: whether a version's owner is ordered before the consumer (`TableVersion::dependency`). A key that is not ready is left out,
+///   except a bound key, which stays so the lookup answers its pending dependency by name as it does today.
+/// * `key_value`: the table's value of a key (the CPU key table), for the earlier-layout rule (`earlier_layout_taken`). A key such a
+///   rule shadows for any job is left out of every job, so the per-job check of `selection_copies` stays consistent.
+/// * A job of another kind has no choices and is not asked. An image or sampler job left with none is
+///   `lookup_table_selection_unproven`: no published view of its form exists, so there is nothing to bind and the device cannot be asked.
+///
+/// The caller pins each chosen view's image (`PublishedKey::span`, its `source` version) before it calls this, and removes from
+/// `published.keys` any key it could not pin, so no chosen key can later fail the lookup as a whole.
+#[cfg_attr(not(test), allow(dead_code))] // called by the draw unit (`guarded_draw_tables`) when it merges
+pub(in crate::gpu::native_frame) fn plan_published_tables(
+    jobs: &[Job], published: &PublishedKeys,
+    ready: &mut dyn FnMut(TableVersion) -> bool, key_value: &mut dyn FnMut(&Key) -> Option<Value>,
+) -> Result<DrawLookupTables, &'static str> {
+    let readable: Vec<_> = published.keys.iter().filter(|entry| entry.bound || ready(entry.version)).collect();
+    let mut excluded = HashSet::new();
+    let mut per_job = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let mut choices = Vec::new();
+        if matches!(job.kind, Kind::Image | Kind::Sampler) {
+            for entry in &readable {
+                if !matches_table_job(job, entry.key) || binding_word(job, entry.value).is_none() {
+                    continue;
+                }
+                if job.kind == Kind::Image && earlier_layout_taken(job, entry.key, key_value) {
+                    excluded.insert(entry.key);
+                    continue;
+                }
+                choices.push(TableSelection { key: entry.key, version: entry.version, value: entry.value });
+            }
+        }
+        per_job.push(choices);
+    }
+    let mut planned = DrawLookupTables { entries: Vec::new(), jobs: Vec::with_capacity(jobs.len()) };
+    let mut seen = HashSet::new();
+    for (job, mut choices) in jobs.iter().zip(per_job) {
+        choices.retain(|choice| !excluded.contains(&choice.key));
+        if matches!(job.kind, Kind::Image | Kind::Sampler) && choices.is_empty() {
+            return Err("lookup_table_selection_unproven");
+        }
+        for choice in &choices {
+            if seen.insert(choice.key) {
+                planned.entries.push((choice.key, choice.version));
+            }
+        }
+        planned.jobs.push(choices);
+    }
+    Ok(planned)
+}
+
 struct SelectionCopy {
     source: vk::Buffer,
     source_offset: u64,
@@ -108,7 +174,14 @@ fn selection_copies(
             }
             exact.insert(entry.key, entry.version);
             let word = binding_word(job, entry.value).ok_or("lookup_table_selection_changed")?;
-            if values.insert(word, *entry).is_some() { return Err("lookup_table_selection_ambiguous"); }
+            // Several T# word sets can name one view (the table keeps a key for each), so two choices may have one binding word.
+            // The same word is the same descriptor slot: when both entries hold the same value the first stands for both (the
+            // result check asks only that the selected version is one of the ticket's). Two values behind one word stay ambiguous.
+            match values.entry(word) {
+                std::collections::hash_map::Entry::Occupied(seen) if seen.get().value == entry.value => {}
+                std::collections::hash_map::Entry::Occupied(_) => return Err("lookup_table_selection_ambiguous"),
+                std::collections::hash_map::Entry::Vacant(vacant) => { vacant.insert(*entry); }
+            }
         }
         for &(key, version) in &choices.entries {
             if matches_table_job(job, key) && table.get(&key).and_then(|value| binding_word(job, value)).is_some()
@@ -1334,4 +1407,216 @@ fn n16g_projection_matches_only_exact_job_keys_and_refuses_changes() {
     let none = DrawLookupTables { entries: vec![], jobs: vec![vec![]] };
     assert_eq!(selection_copies(std::slice::from_ref(&job), &none, &mut mem, vk::Buffer::null()).err(),
         Some("lookup_table_selection_unproven"));
+}
+
+#[cfg(test)]
+mod n20nb_support {
+    use super::super::super::bindless::{PublishedKey, PublishedKeys, Purpose, Value, array_dim_class, binding_of_view};
+    use super::super::super::resource::{Batch, Operation, TableVersion, Timeline};
+    use super::super::{Chain, Job, Op, Src, At};
+    use super::Key;
+    use ash::vk;
+
+    pub fn owner() -> Operation {
+        Operation {
+            at: At { queue: 0, seq: 1, submit: 1, packet: 16 },
+            batch: Batch { timeline: Timeline::Queue(0), value: 1 },
+            recording: 1,
+            ordinal: 0,
+        }
+    }
+
+    pub fn version(generation: u64) -> TableVersion {
+        TableVersion { table: 1, generation, owner: owner() }
+    }
+
+    pub fn tex_binding() -> (u32, u32, u32) {
+        let binding = binding_of_view(vk::ImageViewType::TYPE_2D, vk::Format::R8_UNORM, false).unwrap();
+        let (dim, class) = array_dim_class(binding).unwrap();
+        (binding, dim, class)
+    }
+
+    pub fn image_value(index: u32) -> Value {
+        let (binding, dim, class) = tex_binding();
+        Value { index, dim, class, binding, layout_ok: 1 }
+    }
+
+    pub fn sampler_value(index: u32) -> Value {
+        Value { index, dim: 0, class: 0, binding: rdna::translate::BINDLESS_SAMPLERS, layout_ok: 1 }
+    }
+
+    pub fn image_key(n: u32, purpose: Purpose) -> Key {
+        Key::tsharp(&[n, n ^ 3, 3, 9 << 28, 5, 6, 7, 8], purpose)
+    }
+
+    pub fn sampler_key() -> Key {
+        Key::ssharp(&[3 << 12, 0, 0, 0], false, None)
+    }
+
+    pub fn published(key: Key, generation: u64, value: Value, bound: bool) -> PublishedKey {
+        PublishedKey { key, version: version(generation), value, source: None, view: None, bound }
+    }
+
+    pub fn keys(list: Vec<PublishedKey>) -> PublishedKeys {
+        PublishedKeys { keys: list, capped: 0, stale: 0 }
+    }
+
+    /// Words the GPU wrote: the job knows none of them, so every published key is a candidate.
+    pub fn device_words(count: u32, start: u32) -> Vec<Src> {
+        (0..count).map(|word| Src::Chain(Chain { base: 0x1000, ops: vec![Op::Deref32(start + word * 4)] })).collect()
+    }
+
+    pub fn image_job() -> Job {
+        Job::table_entry_classed(device_words(8, 0), 0, tex_binding().0)
+    }
+
+    pub fn sampler_job() -> Job {
+        Job::sampler(device_words(4, 32), 1, rdna::translate::BINDLESS_SAMPLERS)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn n20nb_a_descriptor_the_gpu_wrote_matches_every_published_key_its_job_can_read() {
+    use ash::vk::Handle;
+    use n20nb_support::*;
+    let sro = |n| image_key(n, Purpose::SampledReadOnly);
+    let all = keys(vec![
+        published(sro(1), 3, image_value(1), false),
+        published(sro(2), 2, image_value(2), false),
+        published(image_key(3, Purpose::Sampled), 1, image_value(3), false),
+        published(sampler_key(), 4, sampler_value(11), false),
+    ]);
+    let mut jobs = [image_job(), sampler_job()];
+    let plan = plan_published_tables(&jobs, &all, &mut |_| true, &mut |_| None).unwrap();
+    assert_eq!(plan.jobs[0].iter().map(|choice| choice.key).collect::<Vec<_>>(), vec![sro(1), sro(2), image_key(3, Purpose::Sampled)],
+        "the image job can read all three views, in the order the table lists them");
+    assert_eq!(plan.jobs[1].iter().map(|choice| choice.key).collect::<Vec<_>>(), vec![sampler_key()]);
+    assert_eq!(plan.entries.len(), 4, "the projection holds each key once");
+    assert!(plan.entries.contains(&(sro(2), version(2))));
+    // The projection the resolver sees holds every chosen key, so the per-job selection check passes and names each binding word.
+    let mut mem = vec![0u32; KEY_ENTRY_DWORDS * 16];
+    let mut live = 0;
+    for choice in plan.jobs.iter().flatten() {
+        KeyIndex { mem: &mut mem }.insert(&choice.key, choice.value, &mut live).unwrap();
+    }
+    let buffer = vk::Buffer::from_raw(7);
+    for job in &mut jobs { job.block = (buffer, 64); }
+    let copies = selection_copies(&jobs, &plan, &mut mem, buffer).unwrap();
+    assert_eq!(copies[0].as_ref().unwrap().choices.len(), 3);
+    assert_eq!(copies[1].as_ref().unwrap().choices.len(), 1);
+    // A key the job's known words rule out is not a choice: known words prune, the device compares the whole key.
+    let mut known = image_job();
+    known.words = sro(2).words.iter().map(|&word| Src::Known(word)).collect();
+    let narrowed = plan_published_tables(std::slice::from_ref(&known), &all, &mut |_| true, &mut |_| None).unwrap();
+    assert_eq!(narrowed.jobs[0].iter().map(|choice| choice.key).collect::<Vec<_>>(), vec![sro(2)]);
+    assert_eq!(narrowed.entries, vec![(sro(2), version(2))]);
+}
+
+#[cfg(test)]
+#[test]
+fn n20nb_a_key_no_job_can_read_is_not_a_choice_and_an_empty_job_is_named() {
+    use n20nb_support::*;
+    // A depth read is another purpose than a sampler job asks; an image in the wrong layout has no binding word.
+    let mut unreadable = image_value(5);
+    unreadable.layout_ok = 0;
+    let all = keys(vec![
+        published(image_key(1, Purpose::SampledReadOnly), 1, unreadable, false),
+        published(image_key(2, Purpose::SampledReadOnly), 2, Value { class: 3, ..image_value(2) }, false),
+        published(sampler_key(), 3, sampler_value(11), false),
+    ]);
+    // The image job has no key it can read: nothing exists to bind, so the draw is named, not guessed.
+    assert_eq!(plan_published_tables(&[image_job()], &all, &mut |_| true, &mut |_| None).err(), Some("lookup_table_selection_unproven"));
+    // The sampler job is fed by its own key alone.
+    let plan = plan_published_tables(&[sampler_job()], &all, &mut |_| true, &mut |_| None).unwrap();
+    assert_eq!(plan.entries.len(), 1);
+    // Nothing published at all.
+    assert_eq!(plan_published_tables(&[image_job()], &keys(vec![]), &mut |_| true, &mut |_| None).err(), Some("lookup_table_selection_unproven"));
+    assert_eq!(plan_published_tables(&[sampler_job()], &keys(vec![]), &mut |_| true, &mut |_| None).err(), Some("lookup_table_selection_unproven"));
+    // No jobs, no choices, no error.
+    let none = plan_published_tables(&[], &keys(vec![]), &mut |_| true, &mut |_| None).unwrap();
+    assert!(none.entries.is_empty() && none.jobs.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn n20nb_a_version_that_is_not_ready_is_left_out_unless_the_draw_binds_it() {
+    use n20nb_support::*;
+    let (a, b) = (image_key(1, Purpose::SampledReadOnly), image_key(2, Purpose::SampledReadOnly));
+    let all = keys(vec![
+        published(a, 1, image_value(1), true),
+        published(b, 2, image_value(2), false),
+    ]);
+    // Neither is ready: the bound key stays (the lookup then answers its pending dependency by name), the other is dropped.
+    let plan = plan_published_tables(&[image_job()], &all, &mut |_| false, &mut |_| None).unwrap();
+    assert_eq!(plan.entries, vec![(a, version(1))]);
+    // Only the unbound key is ready: both stay. Only generation 2 is asked about, since the bound key is never asked.
+    let mut asked = Vec::new();
+    let plan = plan_published_tables(&[image_job()], &all, &mut |v| { asked.push(v.generation); true }, &mut |_| None).unwrap();
+    assert_eq!(plan.entries.len(), 2);
+    assert_eq!(asked, vec![2]);
+}
+
+#[cfg(test)]
+#[test]
+fn n20nb_a_key_shadowed_by_an_earlier_layout_twin_is_a_choice_of_no_job() {
+    use n20nb_support::*;
+    let words = image_key(1, Purpose::Sampled).words;
+    let read_only = Key::tsharp(&words, Purpose::SampledReadOnly);
+    let general = Key::tsharp(&words, Purpose::Sampled);
+    let other = image_key(2, Purpose::Sampled);
+    let all = keys(vec![
+        published(general, 1, image_value(1), false),
+        published(other, 2, image_value(2), false),
+    ]);
+    // The table holds the twin in a layout its image is in (the twin itself is not in the projection): the resolver without a projection
+    // takes the twin first, so the later layout is no choice for any job. The unrelated key is.
+    let mut twin_value = |key: &Key| (*key == read_only).then(|| image_value(9));
+    let plan = plan_published_tables(&[image_job()], &all, &mut |_| true, &mut twin_value).unwrap();
+    assert_eq!(plan.entries, vec![(other, version(2))]);
+    // With only the shadowed key published, the job has nothing and is named.
+    let only = keys(vec![published(general, 1, image_value(1), false)]);
+    let mut twin_value = |key: &Key| (*key == read_only).then(|| image_value(9));
+    assert_eq!(plan_published_tables(&[image_job()], &only, &mut |_| true, &mut twin_value).err(), Some("lookup_table_selection_unproven"));
+    // A twin whose layout flag is 0 does not shadow.
+    let mut dead_twin = |key: &Key| (*key == read_only).then(|| Value { layout_ok: 0, ..image_value(9) });
+    assert_eq!(plan_published_tables(&[image_job()], &only, &mut |_| true, &mut dead_twin).unwrap().entries, vec![(general, version(1))]);
+    // The first purpose of the order has no earlier twin to ask.
+    let mut asked = 0;
+    let first = keys(vec![published(read_only, 1, image_value(1), false)]);
+    let mut count = |_: &Key| { asked += 1; None };
+    plan_published_tables(&[image_job()], &first, &mut |_| true, &mut count).unwrap();
+    assert_eq!(asked, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn n20nb_two_keys_of_one_descriptor_slot_are_not_ambiguous_but_two_values_behind_one_word_are() {
+    use ash::vk::Handle;
+    use n20nb_support::*;
+    let (a, b) = (image_key(1, Purpose::SampledReadOnly), image_key(2, Purpose::SampledReadOnly));
+    let buffer = vk::Buffer::from_raw(7);
+    let mut job = image_job();
+    job.block = (buffer, 0);
+    let build = |va: Value, vb: Value| {
+        let all = keys(vec![published(a, 1, va, false), published(b, 2, vb, false)]);
+        let plan = plan_published_tables(std::slice::from_ref(&job), &all, &mut |_| true, &mut |_| None).unwrap();
+        let mut mem = vec![0u32; KEY_ENTRY_DWORDS * 16];
+        let mut live = 0;
+        KeyIndex { mem: &mut mem }.insert(&a, va, &mut live).unwrap();
+        KeyIndex { mem: &mut mem }.insert(&b, vb, &mut live).unwrap();
+        (plan, mem)
+    };
+    // Two T# word sets naming the one view (one slot): both are choices and one binding word names them.
+    let (plan, mut mem) = build(image_value(4), image_value(4));
+    assert_eq!(plan.jobs[0].len(), 2);
+    let copies = selection_copies(std::slice::from_ref(&job), &plan, &mut mem, buffer).unwrap();
+    let copy = copies[0].as_ref().unwrap();
+    assert_eq!(copy.choices.len(), 1);
+    assert_eq!(copy.choices.values().next().unwrap().key, a, "the first stands for both");
+    // The same index and class in two arrays is one binding word with two values: still refused by name.
+    let (binding, _, _) = tex_binding();
+    let (plan, mut mem) = build(image_value(4), Value { binding: binding + 1, ..image_value(4) });
+    assert_eq!(plan.jobs[0].len(), 2);
+    assert_eq!(selection_copies(std::slice::from_ref(&job), &plan, &mut mem, buffer).err(), Some("lookup_table_selection_ambiguous"));
 }

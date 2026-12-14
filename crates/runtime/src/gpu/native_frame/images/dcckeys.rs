@@ -1,4 +1,7 @@
-//! fixlive5: the DCC keys of a texture the game's own memory holds (live engine only), and the engine's record of what GPU work wrote.
+//! Lifetime and write proof for game-issued metadata fills.
+//!
+//! The fixlive5 key decoder below is kept for reference fixtures only. Native
+//! readers use recorded image values and game-issued logical clears.
 //!
 //! A texture whose T# says `Compression Enable` (RDNA2 ISA Table 45, word 6 bit 21) is read by the PS5 through its metadata: every block's key
 //! says whether the block's data bytes are texels, or the block is fast cleared and the data is not read. The saved-frame runs know the memory
@@ -41,6 +44,7 @@
 //! GPU write the hooks name (about one per buffer-writing command); a replay run pays one bool test. Printed lines: refusals only, 64 a session at most.
 
 use crate::gpu::native_frame::images::*;
+#[cfg(test)]
 use crate::gpu::native_frame::images::refill::metastate::MetaState;
 use crate::gpu::native_frame::images::refill::dcckeymap::{self, Rect};
 
@@ -801,19 +805,28 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// A CPU-writable fill's claim at a flip (G445): the write watch proves the CPU left its only guest view unwritten since the claim's stamp, with the
     /// backing's lifetime and exposure unchanged and no import alias (`mem::cell_watch::unwritten_since`). Ok: the claim renewed with a stamp taken before
     /// the check (a reset after the check is numbered above it, a write after it stays a mark). Err: the drop's cause. Nothing is read from guest memory.
-    fn carried_watch(&self, c: &Carried) -> Result<(crate::mem::DirectBacking, u64), &'static str> {
+    fn carried_watch(&self, c: &Carried) -> Result<((crate::mem::DirectBacking, u64), u64), &'static str> {
+        use crate::mem::cell_watch::Refusal;
         let Some((backing, stamp)) = c.watch else { return Err("flip_unproven") };
         let kernel = KernelWriters;
         let writers: &dyn WriterProof = match self.refills.meta_writes.writers.as_deref() {
             Some(writers) => writers,
             None => &kernel,
         };
-        let Some(next) = writers.watch_stamp() else { return Err(crate::mem::cell_watch::Refusal::Unwatched.name()) };
-        // The map is the one the check runs under: the backing's lifetime and exposure (every map of its bytes bumps it) and its single view are
-        // judged again against it, and a map change during the check refuses.
-        let map = writers.generation();
-        if writers.writable_import_alias(c.lo, c.hi) { return Err(crate::mem::cell_watch::Refusal::Aliased.name()) }
-        writers.unwritten_since((c.lo, c.hi), backing, stamp, map).map(|()| (backing, next)).map_err(|r| r.name())
+        let Some(next) = writers.watch_stamp() else { return Err(Refusal::Unwatched.name()) };
+        // A concurrent map change can be disjoint. Retry once with the
+        // original cursor. The check still proves the exact backing and
+        // rejects an alias, a remapped range or an intervening write.
+        for _ in 0..2 {
+            let map = writers.generation();
+            if writers.writable_import_alias(c.lo, c.hi) { return Err(Refusal::Aliased.name()); }
+            match writers.unwritten_since((c.lo, c.hi), backing, stamp, map) {
+                Ok(()) => return Ok(((backing, next), map)),
+                Err(Refusal::MapMoved) => (),
+                Err(reason) => return Err(reason.name()),
+            }
+        }
+        Err(Refusal::MapMoved.name())
     }
 
     /// A held image may still depend on a fill after a bind consumes its record.
@@ -973,10 +986,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // An observed write invalidates a new fill too. Lack of CPU-writer
             // exclusion alone still ends its proof at the flip, unless its write-watch claim proves the CPU left it alone (`carried_watch`); the
             // event cuts below still apply to a fill the watch kept.
-            if flip && let Proof::Unproven(reason) = c.proof {
+            if (flip || c.generation != generation) && let Proof::Unproven(reason) = c.proof {
                 match self.carried_watch(&c) {
-                    Ok(claim) => {
+                    Ok((claim, map)) => {
                         c.watch = Some(claim);
+                        c.generation = map;
                         self.refills.meta_writes.watch_kept += 1;
                     }
                     Err(cause) => {
@@ -1382,9 +1396,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// A write of unknown extent (`ImageStore::memory_write_unknown`), or, with `reach`, of commands that could have written only those spans
-    /// (`memory_write_unknown_reach`: every unknown cause of the call had a bounded reach, `Unrun::unbounded` is 0). Every void is the old one; what differs
-    /// is the record the keys read by: a bounded reach puts its spans in the written ranges, so only a texture whose keys lie in them loses its read;
-    /// an unbounded one turns key reads off for the session (`WRITER_UNKNOWN`). Cost: the spans' inserts (a live engine), nothing for a replay.
+    /// (`memory_write_unknown_reach`: every unknown cause of the call had a bounded reach, `Unrun::unbounded` is 0). The legacy cache
+    /// still drops its summaries because a virtual range alone does not describe every physical alias. A's history uses H's projected cuts.
     pub(in crate::gpu::native_frame::images) fn void_unknown_writes(&mut self, reach: Option<&RangeSet>) {
         for e in self.active.surfaces.values_mut() {
             e.stencil_absorbed = false;
@@ -1511,7 +1524,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// A uniform comp-to-single fill supplies *keys*, never texels. The data upload still has to
     /// succeed and the existing compose gathers a different first texel for each 256-byte block.
     /// Only one complete 2D cell here: composing an unuploaded level would read undefined texels.
-    pub(super) fn pending_single(&self, arena: &dyn Arena, s: &TextureSpec) -> Option<Box<Compose>> {
+    #[cfg(test)]
+    fn reference_pending_single(&self, arena: &dyn Arena, s: &TextureSpec) -> Option<Box<Compose>> {
         if !self.retirement.live_retire || self.refills.meta_writes.unknown != 0 || s.dim != Dim::D2 || (s.levels, s.layers, s.samples) != (1, 1, 1) {
             return None;
         }
@@ -1548,10 +1562,33 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
+    /// The previous refill caller still asks for a block compose. Native
+    /// recording needs a producer of logical colors. Keep its optional
+    /// shortcut unavailable until C switches to the receipt path.
+    pub(super) fn pending_single(&self, _: &dyn Arena, _: &TextureSpec) -> Option<Box<Compose>> {
+        None
+    }
+
+    /// A pending clear that supplies no color must keep its named refusal.
+    /// This only examines recorded fills, never the console's stored keys.
+    pub(in crate::gpu::native_frame::images) fn require_native_dcc_color(&self, s: &TextureSpec) -> Result<(), &'static str> {
+        let Ok((lo, len)) = texture_dcc_meta(s) else { return Ok(()); };
+        let Some(hi) = lo.checked_add(len) else { return Err(metaclear::name::EXTENT_UNPROVEN); };
+        for run in self.refills.meta.runs_meeting(lo, hi) {
+            match metaclear::dcc_code(run.word) {
+                Ok(metaclear::DccCode::Register) => return Err(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD),
+                Err(why) if why != metaclear::name::DCC_UNCOMPRESSED => return Err(why),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
     /// The contents of the DCC texture `s` (a T# with `Compression Enable` that no fill of this engine proved) from the keys the game's memory holds
     /// (module text). The caller asks only for a live engine, a texture with no image held, and a T# whose metadata nothing proved; the answer is
     /// `Plain`, `Clear` or `Compose` (and the caller makes the image that way, then calls `texture_dcc_keys_made`), or `Hole` (the start hole stays).
     /// Cost: once per texture made: one read of the metadata, one pass over its tiles (`dcckeymap::walk`), nothing per draw.
+    #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn texture_dcc_from_keys(&mut self, arena: &dyn Arena, s: &TextureSpec) -> KeysMade {
         if !self.retirement.live_retire {
             return KeysMade::Hole;
@@ -1573,7 +1610,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // A fresh exact fill supersedes earlier writes to the keys without reading GPU
         // metadata on the CPU. Pending invalidation still owns every later overlapping write.
-        if let Some(c) = self.pending_single(arena, s) {
+        if let Some(c) = self.reference_pending_single(arena, s) {
             return KeysMade::Compose(c);
         }
         if self.refills.meta_writes.unknown > 0 {
@@ -1627,6 +1664,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// (`texture_dcc_register_clear_unread`: no writer is recorded, so there are no words), the writer's format is not the texture's image format
     /// (`texture_dcc_register_writer_format`: the words' packing is the writer's, the image is read in another), and whatever `dcc_clear` refuses for the
     /// words (`target_clear_word_unproven`, `target_clear_inexact`). Cost: one map lookup and a few shifts, once per texture made from keys.
+    #[cfg(test)]
     fn register_value(&self, s: &TextureSpec) -> Result<vk::ClearColorValue, &'static str> {
         let rec = self.active.register_clear_words.get(&s.t.base).ok_or(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD)?;
         if rec.format != s.format {
@@ -1637,6 +1675,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Before the image of a texture whose keys compose is made: the scratch images the compose needs (`dcccompose.rs`). A device that does not offer the copies, or a full
     /// scratch budget, is a named line and the texture stays a hole with nothing made (`Hole` is returned in place of the compose).
+    #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn texture_dcc_compose_prepare(&mut self, s: &TextureSpec, keys: KeysMade) -> (KeysMade, Option<super::dcccompose::Scratches>) {
         let KeysMade::Compose(c) = &keys else { return (keys, None) };
         match self.dcc_compose_prepare(s, c) {
@@ -1665,6 +1704,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The image of the texture `s` was made from its keys (`texture_dcc_from_keys`): the engine now knows its metadata state, so a buffer write over
     /// its data is judged by it (`metastate.rs`, ALIAS-12): uncompressed keys make the bytes plain texels, a fast clear owes nothing to a write.
+    #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn texture_dcc_keys_made(&mut self, s: &TextureSpec, made: &KeysMade) {
         let state = match made {
             KeysMade::Plain => MetaState::Plain,
@@ -1760,6 +1800,47 @@ fn keys_decide(s: &TextureSpec, shape: &dcckeymap::Shape, w: &dcckeymap::Walked,
         clears.push((value, w.rects.get(&0x20).cloned().unwrap_or_default()));
     }
     Ok(KeysMade::Compose(Box::new(Compose { clears, singles, origins, tile: (tw, th) })))
+}
+
+#[cfg(test)]
+mod package_e_tests {
+    use super::*;
+    use crate::mem::{DirectBacking, cell_watch::Refusal};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    struct Watch {
+        map: AtomicU64,
+        remapped: bool,
+    }
+
+    impl WriterProof for Watch {
+        fn generation(&self) -> u64 { self.map.load(Relaxed) }
+        fn backing(&self, _: u64, _: u64) -> Option<DirectBacking> { None }
+        fn current(&self, _: &[DirectBacking]) -> Vec<bool> { Vec::new() }
+        fn watch_stamp(&self) -> Option<u64> { Some(10) }
+
+        fn unwritten_since(&self, view: (u64, u64), _: DirectBacking, stamp: u64, map: u64) -> Result<(), Refusal> {
+            assert_eq!(view, (0x2000, 0x2040));
+            assert_eq!(stamp, 7);
+            if map == 3 {
+                self.map.store(4, Relaxed);
+                return Err(Refusal::MapMoved);
+            }
+            if self.remapped { Err(Refusal::Lifetime) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn carried_metadata_rechecks_the_original_backing_after_a_map_race() {
+        let backing = DirectBacking { physical: 0x3000, len: 64, lifetime: 1, exposure: 2 };
+        let fill = Carried { lo: 0x2000, hi: 0x2040, stamp: 1, proof: Proof::Unproven(why::FILL_CPU_WRITABLE),
+            generation: 3, watch: Some((backing, 7)) };
+        let mut store = NativeImages::new();
+        store.refills.meta_writes.writers = Some(Box::new(Watch { map: AtomicU64::new(3), remapped: false }));
+        assert_eq!(store.carried_watch(&fill), Ok(((backing, 10), 4)));
+        store.refills.meta_writes.writers = Some(Box::new(Watch { map: AtomicU64::new(3), remapped: true }));
+        assert_eq!(store.carried_watch(&fill), Err(Refusal::Lifetime.name()));
+    }
 }
 
 #[cfg(test)]

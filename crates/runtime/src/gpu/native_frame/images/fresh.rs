@@ -24,6 +24,10 @@
 //! is asked from stamp 0 (no mark and no reset ever there: stricter, so still sound). A tail with no such proof is marked stale, the mark a changed save block makes (`ledger.rs`), so `parked_tail` refuses it as `parked`: the read keeps its named
 //! refusal and no old GPU bytes are taken as the memory's. A flip whose events were lost marks every parked tail so. Each mark is noted live
 //! (`parked_tail_unproven`, at most 16 lines: base, image, parts and cause), so a refused restore names its CPU cause in the log.
+//!
+//! G487 carry (`stand.carry`, live): a tail with no CPU proof is not marked. The parked image is dropped (`bury`) unless the history holds versions of it (readers are
+//! ordered against it: it keeps the mark), so the next use of the base makes the image again from the game's memory as it is now (`PARKED_TAIL_RETAKEN`, a line
+//! `parked_tail_retaken`, at most 16). The cause is still counted in `Freshness::tail_unproven`.
 
 use ash::vk::Handle as _;
 use crate::gpu::native_frame::images::*;
@@ -91,6 +95,10 @@ pub(in crate::gpu::native_frame::images) mod tail_why {
 
 /// Parked images marked stale because their memory past the held range has no CPU proof (every cause; a count of marks, never of GPU work).
 pub static PARKED_TAIL_UNPROVEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// G487 carry: parked images whose tail had no CPU proof and that were dropped so the next use makes the image again from the game's memory (`judge_parked_tails`),
+/// since boot (a count of drops, never of GPU work). Also in `PARKED_TAIL_UNPROVEN`, which counts every cause.
+pub static PARKED_TAIL_RETAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Dated runs `date_whole_write` kept (a mark take at a recorded whole write), and tail runs a dated claim proved at a read.
 pub static TAIL_DATED_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -185,6 +193,17 @@ fn trace_tail_mark(base: u64, image: u64, parts: &[(u64, u64)], why: &str, fact:
     }
     // `fact`: the first thing that refused (the write watch's own refusal for a CPU-writable run); `part`: the tail part it was asked of, if one.
     crate::info!("NFRAME LIVE parked_tail_unproven base={base:#x} image={image:#x} parts={parts:x?} why={why} fact={fact} part={part:x?}");
+}
+
+/// The live note of a parked tail `judge_parked_tails` dropped under carry (G487): the memory is the game's now, the image is made again from it. At most 16 lines.
+#[cold]
+fn trace_tail_retaken(base: u64, image: u64, parts: &[(u64, u64)], why: &str) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    if SEEN.load(Relaxed) >= 16 || SEEN.fetch_add(1, Relaxed) >= 16 {
+        return;
+    }
+    crate::info!("NFRAME LIVE parked_tail_retaken base={base:#x} image={image:#x} parts={parts:x?} why={why}");
 }
 
 /// The live note of a dated take (`date_whole_write`): the image, the bytes its whole write overwrote and the runs kept, at most 8 lines.
@@ -552,10 +571,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => &kernel,
         };
         let (fresh, floor, all_dates) = (&self.freshness.fresh, self.freshness.tail_floor, &self.freshness.dates);
+        // G487 carry: a tail with no CPU proof is not marked stale (a read of it would keep its refusal `parked`): the parked image is dropped, so the next use makes the
+        // image again from the game's memory as it is now. An image the history holds versions of (readers are ordered against it) keeps the mark.
+        let carry = self.stand.carry;
+        let history = &self.contents.ledger.history;
         let Some(list) = self.contents.parked.get_mut(&base) else { return 0 };
         let mut marked = [0u64; 4];
         let mut dated = 0u64;
-        for p in list.iter_mut().filter(|p| !p.e.stale) {
+        let mut retake: Vec<usize> = Vec::new();
+        for (index, p) in list.iter_mut().enumerate().filter(|(_, p)| !p.e.stale) {
             let parts = Self::tail_parts(&p.e, held);
             if parts.is_empty() {
                 continue;
@@ -577,16 +601,33 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 })
             };
             if let Some((why, fact, part)) = refused {
-                p.e.stale = true;
-                trace_tail_mark(base, p.e.image.as_raw(), &parts, why, fact, part);
+                if carry && !history.has_image_versions(p.e.image) {
+                    trace_tail_retaken(base, p.e.image.as_raw(), &parts, why);
+                    retake.push(index);
+                } else {
+                    p.e.stale = true;
+                    trace_tail_mark(base, p.e.image.as_raw(), &parts, why, fact, part);
+                }
                 marked[tail_why::ALL.iter().position(|w| *w == why).unwrap_or(0)] += 1;
             } else {
                 dated += proven;
             }
         }
+        let gone: Vec<_> = retake.into_iter().rev().map(|index| list.remove(index)).collect();
+        if !gone.is_empty() && list.is_empty() {
+            self.contents.parked.remove(&base);
+        }
         let n: u64 = marked.iter().sum();
         for (c, m) in self.freshness.tail_unproven.iter_mut().zip(marked) {
             *c += m;
+        }
+        if !gone.is_empty() {
+            PARKED_TAIL_RETAKEN.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.srgb_views.srgb_family.remove(&base);
+            self.srgb_views.unorm_family.remove(&base);
+            for parked in gone {
+                self.bury(parked.e);
+            }
         }
         self.freshness.tail_dated += dated;
         TAIL_DATED_PROVEN.fetch_add(dated, std::sync::atomic::Ordering::Relaxed);
@@ -884,6 +925,36 @@ mod tests {
         t.invalidate_all();
         s.fresh_flip();
         assert_eq!((s.parked_tail(A, &ask), s.freshness.tail_unproven), (Some(Err("parked")), [1, 0, 0, 0]));
+        done(s);
+    }
+
+    /// G487 carry: a tail the CPU may have written since the park is not marked stale; the parked image is dropped, so the next use makes the image again from the
+    /// game's memory as it is now, and the count of unproven tails still names the cause. Carry off (must change nothing): the mark and the refusal `parked`, as before.
+    #[test]
+    fn a_parked_tail_without_cpu_proof_is_taken_again_under_carry() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut s, ask, _, _) = live(Kernel { protected: false, alias: false, mapped: true });
+        s.stand.carry = true;
+        let before = PARKED_TAIL_RETAKEN.load(Relaxed);
+        s.fresh_use(A);
+        assert!(!s.contents.parked.contains_key(&A), "the parked image is taken away, not marked");
+        assert_eq!(s.parked_tail(A, &ask), None, "nothing is parked to restore from");
+        assert_eq!(s.freshness.tail_unproven, [0, 0, 1, 0], "the cause is still counted");
+        assert!(PARKED_TAIL_RETAKEN.load(Relaxed) > before);
+        s.retirement.doomed.clear();
+        done(s);
+
+        let (mut s, ask, _, _) = live(Kernel { protected: false, alias: false, mapped: true });
+        s.fresh_use(A);
+        assert!(s.contents.parked[&A][0].e.stale, "carry off: marked stale as before");
+        assert_eq!(s.parked_tail(A, &ask), Some(Err("parked")));
+        done(s);
+
+        // A tail with CPU proof is kept under carry as well.
+        let (mut s, ask, _, _) = live(SAFE);
+        s.stand.carry = true;
+        s.fresh_use(A);
+        assert!(!s.contents.parked[&A][0].e.stale && s.parked_tail(A, &ask).is_some_and(|r| r.is_ok()));
         done(s);
     }
 

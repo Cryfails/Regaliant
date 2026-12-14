@@ -74,7 +74,17 @@ pub(in crate::gpu::native_frame::images) mod why {
     pub const FILL_BACKING_UNKNOWN: &str = "dcc_carried_fill_backing_unknown";
     /// A live image asks for metadata from a fill whose carry proof ended.
     pub const FILL_STALE: &str = "dcc_carried_fill_stale";
+    /// The fill a clear receipt was taken from is not the one the metadata holds now (`bind_ordered_texture_lifetime`). Under carry (G487) the receipt route is left
+    /// and the ordinary bind takes the keys again.
+    pub const CLEAR_FILL_CHANGED: &str = "resource_clear_fill_changed";
 }
+
+/// G487 carry: the DCC keys taken again, by the proof that ended, since boot (`NativeImages::carry_keys_start`). For the status row.
+pub static DCC_KEYS_RETAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// G487 carry: binds and reads that went past a stale carried fill (`stale_carried_meta`) since boot. For the status row.
+pub static DCC_STALE_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The most `dcc keys retaken` lines a session prints.
+const RETAKE_LINE_CAP: u32 = 32;
 
 /// What the engine knows of a carried fill's memory against the title's own CPU code (fixlive5d).
 #[derive(Clone, Copy)]
@@ -316,6 +326,11 @@ pub(in crate::gpu::native_frame::images) struct MetaWrites {
     pub(in crate::gpu::native_frame::images) compose_frame: (u64, u64),
     /// A made-up device memory report (tests); None: the device's own (`dcccompose::device_report`).
     pub(in crate::gpu::native_frame::images) compose_report: Option<super::dcccompose::MemoryReport>,
+    /// G487 carry: the keys taken again, by (the proof that ended, how the keys were taken), since boot (`carry_note`), and the `dcc keys retaken` lines printed.
+    pub(in crate::gpu::native_frame::images) retaken: std::collections::BTreeMap<(&'static str, &'static str), u64>,
+    retake_lines: u32,
+    /// G487 carry: the stale carried fills a bind or read went past (`stale_carried_meta`, a `&self` check, so atomic).
+    pub(in crate::gpu::native_frame::images) stale_passed: std::sync::atomic::AtomicU64,
 }
 
 /// What the writes of bounded reach (`void_unknown_writes(Some(reach))`) did to the held metadata fills since boot.
@@ -432,6 +447,10 @@ pub(in crate::gpu::native_frame::images) enum DccStart {
     /// its start hole is deferred to the first read of a level no recorded write covers (`defer_start_holes`, `name_deferred_holes`). The game's own generator
     /// runs and writes the texture; no metadata byte is needed. The text is the case the start would have had (`no_game_fill`, `no_fill_producer_booked`, ...).
     StoreOnly(&'static str),
+    /// G487 carry: the proof of the texture's keys had ended (a stale fill, a writer that is unknown or never ran, a partial fill, keys of more than one value)
+    /// and the keys were taken again from the game's memory, or the data bytes were taken as plain texels where the memory cannot be read (`carry_keys_start`).
+    /// The name is the reason the strict rule keeps the start hole for.
+    KeysRetaken(&'static str),
 }
 
 /// The case text of `DccStart::ProducerBooked`.
@@ -454,6 +473,7 @@ impl DccStart {
             Self::NoFill => "no_game_fill",
             Self::ExtentUnproven(_) => "extent_unproven",
             Self::StoreOnly(_) => "store_only_deferred",
+            Self::KeysRetaken(_) => "keys_retaken",
         }
     }
 
@@ -476,7 +496,7 @@ impl DccStart {
     /// The name a case carries (what is not taken, which producer), or `-`.
     pub(in crate::gpu::native_frame::images) fn detail(self) -> &'static str {
         match self {
-            Self::FillNotTaken(why) | Self::ProducerBooked(why) | Self::ExtentUnproven(why) | Self::StoreOnly(why) => why,
+            Self::FillNotTaken(why) | Self::ProducerBooked(why) | Self::ExtentUnproven(why) | Self::StoreOnly(why) | Self::KeysRetaken(why) => why,
             Self::CpuMetaClear | Self::CpuMetaPlain => "cpu_meta",
             _ => "-",
         }
@@ -852,6 +872,29 @@ pub(in crate::gpu::native_frame::images) enum KeysMade {
     Compose(Box<Compose>),
     /// No proof; the hole stays (the reason was printed).
     Hole,
+}
+
+/// Where `carry_keys_start` takes the keys from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CarryRoute {
+    /// The game's own metadata bytes, read once.
+    Memory,
+    /// Nothing is read: the data bytes stand as plain texels.
+    Texels,
+    /// A whole comp to single fill: every block takes its first texel's colour.
+    Single,
+}
+
+/// The keys a creating bind took under carry (`NativeImages::carry_keys_start`).
+pub(in crate::gpu::native_frame::images) struct CarryKeys {
+    /// What the keys say: `Plain`, `Clear` or `Compose` (never `Hole`).
+    pub keys: KeysMade,
+    /// The proof that ended, in the words of the strict start (`DccStart::KeysRetaken`).
+    pub why: &'static str,
+    /// The keys are the game's bytes read from memory: the image is held like a carried fill (`meta_carry_note`), so a later CPU write over them drops it.
+    pub held: bool,
+    /// The compose's scratch images, made before the texture (`carry_keys_apply` uses them, `carry_keys_abandon` returns them).
+    scratches: Option<super::dcccompose::Scratches>,
 }
 
 /// The tiles the compose writes over the plain upload.
@@ -1250,13 +1293,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// A refusal by a stale span. With DS_LIVE_DCC_PROBE=1 the caller's site is the sample's.
+    ///
+    /// G487 carry (`stand.carry`, live): a span whose carry proof ended is no refusal. The PS5 reads whatever keys its memory holds now, so a bind or read
+    /// goes on: the engine's own image holds the texels it holds (no keys are needed to use it), and an image made after the proof ended takes its keys again
+    /// from memory (`carry_keys_start`). The pass is counted (`stale_passed`, `DCC_STALE_PASSED`) under the name `dcc_carried_fill_stale`. Nothing is read here.
     #[track_caller]
     pub(in crate::gpu::native_frame::images) fn stale_carried_meta(&self, lo: u64, hi: u64) -> Result<(), &'static str> {
         let stale = self.carried_stale_overlap(lo, hi);
+        if stale.is_err() && self.stand.carry {
+            self.note_stale_passed(lo, hi);
+            return Ok(());
+        }
         if stale.is_err() && self.refills.meta_writes.probing_dcc() {
             self.probe_stale_refusal(lo, hi, std::panic::Location::caller());
         }
         stale
+    }
+
+    /// One count for a stale span carry went past, and one line for the first (the count is in the status row's `DCC_STALE_PASSED`).
+    #[cold]
+    fn note_stale_passed(&self, lo: u64, hi: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        DCC_STALE_PASSED.fetch_add(1, Relaxed);
+        if self.refills.meta_writes.stale_passed.fetch_add(1, Relaxed) == 0 {
+            crate::info!("NFRAME LIVE dcc keys: carry went past a stale fill {lo:#x}+{:#x} ({}); the image the engine holds stands, a new image takes its keys again", hi.saturating_sub(lo), why::FILL_STALE);
+        }
     }
 
     // The refused span, the stale pieces over it, the newest decision that made one
@@ -1465,7 +1526,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Ok((lo, size)) = texture_dcc_meta(s) else { return DccStart::ExtentUnproven(metaclear::name::EXTENT_UNPROVEN) };
         let Some(hi) = lo.checked_add(size) else { return DccStart::ExtentUnproven(metaclear::name::EXTENT_UNPROVEN) };
         let w = &self.refills.meta_writes;
-        if w.stale.overlaps(lo, hi) {
+        // (Under carry a stale span is no fill and no refusal: the fill it stood for is gone from `refills.meta`, the case below says what is left.)
+        if w.stale.overlaps(lo, hi) && !self.stand.carry {
             return DccStart::FillNotTaken(why::FILL_STALE);
         }
         match self.refills.meta.find(lo, hi) {
@@ -1541,6 +1603,159 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         log.cpu_lines += 1;
         crate::info!("NFRAME LIVE dcc cpu_meta {kind} {:#x} {:?} {}x{} {detail}", s.t.base, s.format, s.t.width, s.t.height);
+    }
+
+    /// G487 carry (`stand.carry`, live): the keys of a DCC texture whose creating bind the strict rule leaves the start hole `texture_dcc` for want of a proof. Asked by
+    /// `texture_surface_of` only where `cpu_meta_start` took nothing, so every case the strict rule already takes is as it was. The proof that ended decides the route
+    /// (`dcc_unfilled_start`, a stale span being no refusal under carry):
+    /// * no fill, or a writer of unknown extent that was skipped or refused (`WRITER_UNKNOWN`: it never ran, so the memory is the CPU's): the game's own metadata bytes are
+    ///   read once, as `cpu_meta_start` reads them, and decided by every key's meaning (`keys_of_bytes`): the clear codes, uncompressed, the register clear (0x20) and
+    ///   comp to single (0x10), alone or mixed (the compose of `dcccompose.rs`: copies only, never a shader, never a CPU decode of texels);
+    /// * a GPU command wrote or was booked to write the metadata (`DEVICE_WRITTEN`) or a fill covers part of it: the keys are on the device and a CPU read of them is NOT
+    ///   NATIVE, so nothing is read and the data bytes stand as plain texels (the engine's own image holds the texels once it exists), counted `plain_unproven`;
+    /// * a whole comp to single fill: every block takes the colour of its first texel (`uniform_single_compose`), no byte read, in every layout that has DCC.
+    /// The read refused by the arena (a pending GPU write) falls to the second route. Refusals kept, each named in a `dcc keys` line: a key that is no code (a block the
+    /// hardware compressed: no source gives its bits), 0x20 with no recorded writer or a writer of another format (AMD's own rule: the colour is in the writer's registers,
+    /// and a block is read only after the fast clear eliminate pass), and a compose the device does not offer (`TRANSFER_SRC`/`TRANSFER_DST`, Vulkan formats). A layout whose
+    /// keys cannot be placed takes the plain texels, counted `plain_unaddressed`. Cost: once per texture made with a missing proof: one range query, at most one read
+    /// of its metadata and one pass over its tiles; nothing per draw.
+    pub(in crate::gpu::native_frame::images) fn carry_keys_start(&mut self, arena: &dyn Arena, s: &TextureSpec) -> Option<CarryKeys> {
+        if !self.stand.carry || !self.retirement.live_retire {
+            return None;
+        }
+        let (lo, size) = texture_dcc_meta(s).ok()?;
+        let hi = lo.checked_add(size)?;
+        let case = self.dcc_unfilled_start(s);
+        let (route, reason) = match case {
+            DccStart::NoFill => (CarryRoute::Memory, case.case()),
+            DccStart::ProducerBooked(cause) if cause == why::WRITER_UNKNOWN => (CarryRoute::Memory, cause),
+            DccStart::ProducerBooked(cause) => (CarryRoute::Texels, cause),
+            DccStart::FillNotTaken(cause) if cause == crate::gpu::native_frame::images::name::TEXTURE_DCC_FILL_PARTIAL => (CarryRoute::Texels, cause),
+            DccStart::FillNotTaken(cause) if cause == metaclear::name::DCC_COMP_TO_SINGLE => (CarryRoute::Single, cause),
+            _ => return None,
+        };
+        match route {
+            CarryRoute::Texels => self.carry_finish(s, reason, Ok(KeysMade::Plain), false, "texels"),
+            CarryRoute::Single => {
+                let made = match dcc_shape(s) {
+                    Some(shape) => uniform_single_compose(&shape, size).map(KeysMade::Compose),
+                    None => Err((metaclear::name::EXTENT_UNPROVEN, String::new())),
+                };
+                self.carry_finish(s, reason, made, false, "single")
+            }
+            CarryRoute::Memory => {
+                // The allocation starts at the 4 KiB block the address names; the keys of the walk lie from it (`texture_dcc_from_keys`).
+                let base = dcckeymap::aligned_base(lo).min(lo);
+                let len = hi - base;
+                let mut keys = vec![0u8; usize::try_from(len).ok()?];
+                match arena.read(GuestRange { base, len }, &mut keys) {
+                    // A byte a GPU write covers, or none mapped: these keys are not the CPU's to read. The data bytes stand as plain texels, counted.
+                    Err(_) => self.carry_finish(s, reason, Ok(KeysMade::Plain), false, "texels"),
+                    Ok(()) => {
+                        let made = self.keys_of_bytes(s, &keys, (lo - base) as usize, lo);
+                        self.carry_finish(s, reason, made, true, "memory")
+                    }
+                }
+            }
+        }
+    }
+
+    /// The decision of `carry_keys_start` for `made`: the compose's scratch images are made (a device that does not offer the copies, or a full frame budget, is a named
+    /// line and no keys), the route is counted, and the keys are returned. `held`: the bytes were read from the game's memory. `tag`: the route (`texels`, `single`, `memory`).
+    fn carry_finish(&mut self, s: &TextureSpec, reason: &'static str, made: Result<KeysMade, (&'static str, String)>, held: bool, tag: &'static str) -> Option<CarryKeys> {
+        let meta = texture_dcc_meta(s).ok();
+        let (keys, held, how) = match made {
+            Ok(KeysMade::Hole) => return None,
+            Ok(keys) => {
+                let how = match (&keys, tag) {
+                    (KeysMade::Plain, "texels") => "plain_unproven",
+                    (KeysMade::Plain, _) => "plain",
+                    (KeysMade::Clear(_), _) => "clear",
+                    (KeysMade::Compose(_), "single") => "single",
+                    (KeysMade::Compose(_), _) => "compose",
+                    (KeysMade::Hole, _) => return None,
+                };
+                (keys, held, how)
+            }
+            // A layout no key place is known for (a mode other than the one addrlib's table is copied for, a multisampled texture, a mip tail that is not one byte): the keys
+            // cannot be placed, so the data bytes stand as plain texels, counted. (The place of other modes is addrlib's `GFX10_DCC_VAR_R_X` pattern, which `dcckeymap.rs`
+            // does not hold yet.)
+            Err((refusal, _)) if refusal == dcckeymap::MODE_UNADDRESSED || refusal == dcckeymap::TAIL_UNADDRESSED => (KeysMade::Plain, false, "plain_unaddressed"),
+            Err((refusal, detail)) => {
+                self.keys_line(s, meta, refusal, detail);
+                return None;
+            }
+        };
+        let scratches = match &keys {
+            KeysMade::Compose(c) => match self.dcc_compose_prepare(s, c) {
+                Ok(made) => Some(made),
+                Err(refusal) => {
+                    self.keys_line(s, meta, refusal, String::new());
+                    return None;
+                }
+            },
+            _ => None,
+        };
+        self.carry_note(s, reason, how);
+        Some(CarryKeys { keys, why: reason, held, scratches })
+    }
+
+    /// One count for a route taken (`MetaWrites::retaken`, `DCC_KEYS_RETAKEN`) and one line per (texture, route), under `RETAKE_LINE_CAP`.
+    fn carry_note(&mut self, s: &TextureSpec, reason: &'static str, how: &'static str) {
+        DCC_KEYS_RETAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let w = &mut self.refills.meta_writes;
+        *w.retaken.entry((reason, how)).or_insert(0) += 1;
+        if !w.said.insert((s.t.base, how)) {
+            return;
+        }
+        if w.retake_lines >= RETAKE_LINE_CAP {
+            if w.retake_lines == RETAKE_LINE_CAP {
+                w.retake_lines += 1;
+                crate::info!("NFRAME LIVE dcc keys retaken: {RETAKE_LINE_CAP} lines printed, later ones are not (cap)");
+            }
+            return;
+        }
+        w.retake_lines += 1;
+        crate::info!("NFRAME LIVE dcc keys retaken {:#x} {:?} {}x{} reason={reason} how={how}", s.t.base, s.format, s.t.width, s.t.height);
+    }
+
+    /// What the keys in `keys` say of the texture `s` (the decision of `texture_dcc_from_keys` for bytes already read, for the live route): `keys` are the bytes from the
+    /// allocation's 4 KiB block to the end of the metadata, `skip` of them before the metadata's own address `lo`. A whole comp to single (0x10) is composed in every layout that
+    /// has DCC (no key is placed, `dcckeymap::uniform_singles`); other keys are walked where addrlib's table places them (`dcckeymap::walk`: 64KB_R_X, one sample) and decided
+    /// by key (`keys_decide`); a layout the walk does not place takes the answer of keys that are one byte throughout, else `MODE_UNADDRESSED`. Pure.
+    fn keys_of_bytes(&self, s: &TextureSpec, keys: &[u8], skip: usize, lo: u64) -> Result<KeysMade, (&'static str, String)> {
+        let Some(body) = keys.get(skip..).filter(|b| !b.is_empty()) else { return Err((metaclear::name::EXTENT_UNPROVEN, String::new())) };
+        let first = body[0];
+        let uniform = body.iter().all(|&b| b == first);
+        let register = self.register_value(s);
+        if uniform && first == 0x10 {
+            let shape = dcc_shape(s).ok_or((metaclear::name::EXTENT_UNPROVEN, String::new()))?;
+            let size = texture_dcc_meta(s).map_err(|refusal| (refusal, String::new()))?.1;
+            return uniform_single_compose(&shape, size).map(KeysMade::Compose);
+        }
+        match dcc_shape(s) {
+            Some(shape) => match dcckeymap::walk(&shape, keys, dcckeymap::pipe_xor(lo)) {
+                Ok(walked) => keys_decide(s, &shape, &walked, &register),
+                Err(dcckeymap::MODE_UNADDRESSED) if uniform => uniform_rule(s, first, &register),
+                Err(refusal) => Err((refusal, String::new())),
+            },
+            None if uniform => uniform_rule(s, first, &register),
+            None => Err((dcckeymap::MODE_UNADDRESSED, String::new())),
+        }
+    }
+
+    /// After the texture of `carry_keys_start`'s keys was made plain from the game's bytes: the compose over it (`texture_dcc_compose_apply`; nothing for other keys). A
+    /// failure leaves the texture a hole named `texture_dcc` and is the caller's refusal.
+    pub(in crate::gpu::native_frame::images) fn carry_keys_apply(&mut self, io: &mut Io<'_>, base: u64, k: &mut CarryKeys) -> Result<(), &'static str> {
+        let scratches = k.scratches.take();
+        self.texture_dcc_compose_apply(io, base, &k.keys, scratches)
+    }
+
+    /// The texture was not made: the compose's scratch images go back (`dcc_compose_abandon`).
+    pub(in crate::gpu::native_frame::images) fn carry_keys_abandon(&mut self, k: CarryKeys) {
+        if let Some(scratches) = k.scratches {
+            self.dcc_compose_abandon(scratches);
+        }
     }
 
     /// The one line of a DCC texture's first bind: which case gave it its first contents (`DccStart`). Once per texture and case, 128 a session, then
@@ -2233,12 +2448,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// A pending clear that supplies no color must keep its named refusal.
     /// This only examines recorded fills, never the console's stored keys.
+    /// G487 carry: a whole comp to single (0x10) fill is no refusal here: its blocks take the colour of their first texel, composed over the plain upload
+    /// (`carry_keys_start`, route `single`); every other code keeps its refusal (0x20 the register clear, a byte that is no code).
     pub(in crate::gpu::native_frame::images) fn require_native_dcc_color(&self, s: &TextureSpec) -> Result<(), &'static str> {
         let Ok((lo, len)) = texture_dcc_meta(s) else { return Ok(()); };
         let Some(hi) = lo.checked_add(len) else { return Err(metaclear::name::EXTENT_UNPROVEN); };
         for run in self.refills.meta.runs_meeting(lo, hi) {
             match metaclear::dcc_code(run.word) {
                 Ok(metaclear::DccCode::Register) => return Err(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD),
+                Err(why) if why == metaclear::name::DCC_COMP_TO_SINGLE && self.stand.carry => (),
                 Err(why) if why != metaclear::name::DCC_UNCOMPRESSED => return Err(why),
                 _ => (),
             }
@@ -2860,5 +3078,239 @@ mod dq_tests {
             im.claim_dating_line(&claim(Some((5, None))), 20);
         }
         assert_eq!(im.refills.meta_writes.claim_lines, CLAIM_LINE_CAP);
+    }
+}
+
+/// G487 carry (unit DK): the keys of a DCC texture whose proof ended are taken again, by every key value's own route. Made-up T# words, metadata bytes and device
+/// reports only (no device): a compose is asked for on a made-up device that offers nothing, so no scratch image is made.
+#[cfg(test)]
+mod dk_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// An arena whose byte at address `a` is `pattern[a % pattern.len()]` (the metadata base of these tests is a multiple of 4096), counting its reads; or one that refuses.
+    struct KeyArena {
+        pattern: Vec<u8>,
+        reads: Cell<u32>,
+        refuse: Option<&'static str>,
+    }
+
+    impl KeyArena {
+        fn of(pattern: &[u8]) -> KeyArena {
+            KeyArena { pattern: pattern.to_vec(), reads: Cell::new(0), refuse: None }
+        }
+    }
+
+    impl Arena for KeyArena {
+        fn locate(&self, _r: GuestRange) -> Result<BufRef, &'static str> {
+            Err(hole::ARENA_GAP)
+        }
+        fn save_hole(&self, _r: GuestRange) -> Option<&str> {
+            None
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            self.reads.set(self.reads.get() + 1);
+            if let Some(why) = self.refuse {
+                return Err(why);
+            }
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = self.pattern[(r.base as usize + i) % self.pattern.len()];
+            }
+            Ok(())
+        }
+    }
+
+    /// A made-up T# of a DCC texture at `base`: RGBA8 (format 56), swizzle mode 27, one level, pipe aligned, alpha on the MSB, the metadata `0x10_0000` after the data.
+    fn spec_at(base: u64, width: u32, height: u32) -> TextureSpec {
+        let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+        let (w, h) = (width - 1, height - 1);
+        let meta = (base + 0x10_0000) >> 8;
+        let on = DCC_ENABLE | DCC_PIPE_ALIGNED | DCC_ALPHA_ON_MSB;
+        let words = [(base >> 8) as u32, (56 << 20) | ((w & 3) << 30), (w >> 2) | (h << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (((meta & 0xFF) as u32) << 24), (meta >> 8) as u32];
+        texture_spec(&words).expect("a DCC T#")
+    }
+
+    fn live() -> NativeImages<ImageCensusOnly> {
+        let mut s = NativeImages::<ImageCensusOnly>::with_diagnostics();
+        s.retirement.live_retire = true;
+        s
+    }
+
+    fn carrying() -> NativeImages<ImageCensusOnly> {
+        let mut s = live();
+        s.stand.carry = true;
+        s
+    }
+
+    fn said(im: &NativeImages<ImageCensusOnly>) -> Vec<&'static str> {
+        im.refills.meta_writes.said.iter().map(|(_, r)| *r).collect()
+    }
+
+    /// The metadata bytes of `s` as `carry_keys_start` reads them (from the allocation's block, `skip` bytes before the metadata): byte `a` is `pattern[a % len]`.
+    fn bytes_of(s: &TextureSpec, pattern: &[u8]) -> (Vec<u8>, usize, u64) {
+        let (lo, size) = texture_dcc_meta(s).expect("extent");
+        let base = dcckeymap::aligned_base(lo).min(lo);
+        let keys: Vec<u8> = (base..lo + size).map(|a| pattern[(a as usize) % pattern.len()]).collect();
+        (keys, (lo - base) as usize, lo)
+    }
+
+    fn made_of(im: &NativeImages<ImageCensusOnly>, s: &TextureSpec, pattern: &[u8]) -> Result<KeysMade, (&'static str, String)> {
+        let (keys, skip, lo) = bytes_of(s, pattern);
+        im.keys_of_bytes(s, &keys, skip, lo)
+    }
+
+    fn meta_range(s: &TextureSpec) -> (u64, u64) {
+        let (lo, size) = texture_dcc_meta(s).expect("extent");
+        (lo, lo + size)
+    }
+
+    fn unoffered_device() {
+        vkformat::made_up_device(Some((true, std::collections::HashMap::new())));
+    }
+
+    /// Every key value has its route (the key set: Mesa `si_pipe.h` `DCC_CODE` and `GFX9_DCC_CLEAR_SINGLE`, PAL `Gfx9DccClearColor`, see the module text): the four clear
+    /// codes are their colours, 0xFF is plain, 0x20 is the writer's registers' colour (refused with none recorded: AMD's rule), 0x10 is composed (alone or beside others), keys of
+    /// different kinds are composed by tile, and a key that is no code is the named refusal (a compressed block).
+    #[test]
+    fn dcc_key_carry_every_key_value_has_its_route() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let mut im = live();
+        for key in [0x00u8, 0x40, 0x80, 0xC0] {
+            assert!(matches!(made_of(&im, &s, &[key]), Ok(KeysMade::Clear(_))), "{key:#x}");
+        }
+        assert!(matches!(made_of(&im, &s, &[0xFF]), Ok(KeysMade::Plain)));
+        assert!(matches!(made_of(&im, &s, &[0x20]), Err((r, _)) if r == metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD), "no writer recorded");
+        assert!(matches!(made_of(&im, &s, &[0x10]), Ok(KeysMade::Compose(c)) if c.clears.is_empty() && c.singles.len() == 64), "every tile a single");
+        assert!(matches!(made_of(&im, &s, &[0x37]), Err((r, _)) if r == metaclear::name::DCC_CODE_UNKNOWN), "no code");
+        assert!(matches!(made_of(&im, &s, &[0xFF, 0x00]), Ok(KeysMade::Compose(_))), "data beside a clear");
+        assert!(matches!(made_of(&im, &s, &[0xFF, 0x40]), Ok(KeysMade::Compose(c)) if c.clears.len() == 1 && c.singles.is_empty()), "a clear beside data");
+        assert!(matches!(made_of(&im, &s, &[0xFF, 0x10]), Ok(KeysMade::Compose(c)) if c.clears.is_empty() && c.singles.len() == 32), "comp to single beside data");
+        assert!(matches!(made_of(&im, &s, &[0xFF, 0x37]), Err((r, _)) if r == why::BLOCK_ENCODED), "a compressed block beside data");
+        assert!(matches!(made_of(&im, &s, &[0xFF, 0x20]), Err((r, _)) if r == metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD), "a register clear beside data, no writer");
+        // 0x20 takes the colour of the clear registers the writer set; a writer of another format stays refused.
+        let words = [0xFF80_4020u32, 0];
+        im.active.register_clear_words.insert(s.t.base, crate::gpu::native_frame::images::create::RegisterClear { words, format: s.format, comp_swap: 0 });
+        assert!(matches!(made_of(&im, &s, &[0x20]), Ok(KeysMade::Clear(_))), "the writer's registers");
+        assert!(matches!(made_of(&im, &s, &[0xFF, 0x20]), Ok(KeysMade::Compose(c)) if c.clears.len() == 1), "the writer's registers beside data");
+        im.active.register_clear_words.insert(s.t.base, crate::gpu::native_frame::images::create::RegisterClear { words, format: vk::Format::R16G16B16A16_SFLOAT, comp_swap: 0 });
+        assert!(matches!(made_of(&im, &s, &[0x20]), Err((r, _)) if r == why::REGISTER_WRITER_FORMAT), "a writer of another format");
+    }
+
+    /// A stale carried fill is no refusal under carry, and counted; a span with no stale overlap is neither. Carry off: the refusal as before.
+    #[test]
+    fn dcc_key_carry_stale_fill_is_passed_only_under_carry() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (lo, hi) = meta_range(&s);
+        let mut im = live();
+        im.refills.meta_writes.stale.add(lo, hi);
+        assert_eq!(im.stale_carried_meta(lo, hi), Err(why::FILL_STALE));
+        assert_eq!(im.refills.meta_writes.stale_passed.load(Relaxed), 0);
+        assert_eq!(im.dcc_unfilled_start(&s), DccStart::FillNotTaken(why::FILL_STALE));
+        im.stand.carry = true;
+        assert_eq!(im.stale_carried_meta(lo, hi), Ok(()));
+        assert_eq!(im.stale_carried_meta(hi + 0x1000, hi + 0x2000), Ok(()), "no stale span there");
+        assert_eq!(im.refills.meta_writes.stale_passed.load(Relaxed), 1);
+        assert_eq!(im.carried_stale_overlap(lo, hi), Err(why::FILL_STALE), "the observation still says stale");
+        assert_eq!(im.dcc_unfilled_start(&s), DccStart::NoFill, "the stale span is no fill and no refusal: what is left decides");
+    }
+
+    /// The route by the proof that ended: a writer of unknown extent (memory read once), metadata a GPU command wrote (nothing read, plain texels), a partial fill (plain
+    /// texels), and the arena's own refusal of a pending GPU write (plain texels). Carry off, or no live engine: nothing taken, nothing read.
+    #[test]
+    fn dcc_key_carry_the_proof_that_ended_decides_the_route() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (lo, hi) = meta_range(&s);
+        // An unknown writer that never ran: the keys are the CPU's, read once.
+        let arena = KeyArena::of(&[0x40]);
+        let mut im = carrying();
+        ImageStore::memory_write_unknown(&mut im);
+        let k = im.carry_keys_start(&arena, &s).expect("the keys are taken again");
+        assert!(matches!(k.keys, KeysMade::Clear(_)) && k.held && k.why == why::WRITER_UNKNOWN);
+        assert_eq!(arena.reads.get(), 1);
+        assert_eq!(im.refills.meta_writes.retaken.get(&(why::WRITER_UNKNOWN, "clear")), Some(&1));
+        // The same read refused (a pending GPU write over it): plain texels, not held.
+        let mut refusing = KeyArena::of(&[0x40]);
+        refusing.refuse = Some("gpu_write_pending_fixture");
+        let mut im = carrying();
+        ImageStore::memory_write_unknown(&mut im);
+        let k = im.carry_keys_start(&refusing, &s).expect("plain texels");
+        assert!(matches!(k.keys, KeysMade::Plain) && !k.held);
+        assert_eq!(im.refills.meta_writes.retaken.get(&(why::WRITER_UNKNOWN, "plain_unproven")), Some(&1));
+        // A GPU command wrote the metadata: nothing is read (a CPU read of GPU memory is not native), the texels stand as plain.
+        let arena = KeyArena::of(&[0x40]);
+        let mut im = carrying();
+        ImageStore::memory_written(&mut im, GuestRange { base: lo, len: hi - lo });
+        let k = im.carry_keys_start(&arena, &s).expect("plain texels");
+        assert!(matches!(k.keys, KeysMade::Plain) && !k.held && k.why == why::DEVICE_WRITTEN);
+        assert_eq!(arena.reads.get(), 0);
+        // A fill over part of the metadata: the same.
+        let mut im = carrying();
+        ImageStore::meta_filled(&mut im, GuestRange { base: lo, len: (hi - lo) / 2 }, 0);
+        let k = im.carry_keys_start(&arena, &s).expect("plain texels");
+        assert!(matches!(k.keys, KeysMade::Plain) && !k.held && k.why == crate::gpu::native_frame::images::name::TEXTURE_DCC_FILL_PARTIAL);
+        assert_eq!(arena.reads.get(), 0);
+        // Must change nothing: carry off, and a replay engine, take nothing and read nothing.
+        for (what, mut im) in [("carry off", live()), ("replay", { let mut r = carrying(); r.retirement.live_retire = false; r })] {
+            ImageStore::memory_write_unknown(&mut im);
+            im.meta_writes_unknown();
+            assert!(im.carry_keys_start(&arena, &s).is_none(), "{what}");
+            assert!(im.refills.meta_writes.retaken.is_empty(), "{what}");
+        }
+        assert_eq!(arena.reads.get(), 0);
+        // The cases a fill or a clear takes at the bind are not asked: a whole fill of a code waits for the bind that applies it.
+        let mut im = carrying();
+        ImageStore::meta_filled(&mut im, GuestRange { base: lo, len: hi - lo }, 0xC0C0_C0C0);
+        assert!(im.carry_keys_start(&arena, &s).is_none());
+        // Keys that stay refusals, each named: no code, and 0x20 with no writer recorded.
+        for (pattern, reason) in [(0x37u8, metaclear::name::DCC_CODE_UNKNOWN), (0x20, metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD)] {
+            let arena = KeyArena::of(&[pattern]);
+            let mut im = carrying();
+            ImageStore::memory_write_unknown(&mut im);
+            assert!(im.carry_keys_start(&arena, &s).is_none(), "{pattern:#x}");
+            assert_eq!(said(&im), [reason], "{pattern:#x}");
+        }
+    }
+
+    /// A whole comp to single fill and keys of different kinds are composed (copies only); a device that offers no copies leaves the named refusal and makes nothing.
+    #[test]
+    fn dcc_key_carry_compose_needs_the_copies_the_device_offers() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let (lo, hi) = meta_range(&s);
+        unoffered_device();
+        let mut im = carrying();
+        ImageStore::meta_filled(&mut im, GuestRange { base: lo, len: hi - lo }, 0x1010_1010);
+        assert_eq!(im.dcc_unfilled_start(&s), DccStart::FillNotTaken(metaclear::name::DCC_COMP_TO_SINGLE));
+        assert!(im.carry_keys_start(&KeyArena::of(&[0xFF]), &s).is_none());
+        assert_eq!(said(&im), [why::COMPOSE_UNOFFERED]);
+        let mut im = carrying();
+        let arena = KeyArena::of(&[0xFF, 0x00]);
+        assert!(im.carry_keys_start(&arena, &s).is_none());
+        assert_eq!(said(&im), [why::COMPOSE_UNOFFERED]);
+        assert!(im.refills.meta_writes.retaken.is_empty(), "nothing was taken");
+        vkformat::made_up_device(None);
+    }
+
+    /// A layout no key place is known for takes the plain texels (counted); a refusal that has no PC way stays a refusal.
+    #[test]
+    fn dcc_key_carry_unaddressed_keys_take_plain_texels() {
+        let s = spec_at(0x10_bf90_0000, 64, 64);
+        let mut im = carrying();
+        let k = im.carry_finish(&s, why::WRITER_UNKNOWN, Err((dcckeymap::MODE_UNADDRESSED, String::new())), true, "memory").expect("plain texels");
+        assert!(matches!(k.keys, KeysMade::Plain) && !k.held);
+        let k = im.carry_finish(&s, why::WRITER_UNKNOWN, Err((dcckeymap::TAIL_UNADDRESSED, String::new())), true, "memory").expect("plain texels");
+        assert!(matches!(k.keys, KeysMade::Plain) && !k.held);
+        assert_eq!(im.refills.meta_writes.retaken.get(&(why::WRITER_UNKNOWN, "plain_unaddressed")), Some(&2));
+        assert!(im.carry_finish(&s, why::WRITER_UNKNOWN, Err((why::BLOCK_ENCODED, " (key 0x37 at +0x0)".to_string())), true, "memory").is_none());
+        assert_eq!(said(&im), [why::BLOCK_ENCODED]);
+    }
+
+    /// The first-bind line: a retaken start has its own case and carries the reason; a store-only bind does not turn it into a deferred hole.
+    #[test]
+    fn dcc_key_carry_the_start_case_names_the_reason() {
+        let start = DccStart::KeysRetaken(why::WRITER_UNKNOWN);
+        assert_eq!((start.case(), start.detail(), start.booked()), ("keys_retaken", why::WRITER_UNKNOWN, false));
+        assert_eq!(start.when_store_only(false), start);
+        assert_eq!(start.when_store_only(true), start);
     }
 }

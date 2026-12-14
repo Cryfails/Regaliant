@@ -296,6 +296,34 @@ pub(in crate::gpu::native_frame::images) struct StartLog {
     cpu_lines: u32,
     /// The command each `no_fill_producer_booked` texture (by base) waits on (`dcc_booker`), for the census link to its writer. At most `BOOKED_BY_CAP`.
     booked_by: std::collections::BTreeMap<u64, u64>,
+    /// The creating bind reads no texel (a store, a size or LOD query): the texture's start hole is deferred, so the metadata lines of that bind are kind
+    /// `deferred` (nothing is refused there). Set by `texture_surface_of` around its one call of `cpu_meta_start`, cleared after.
+    pub(in crate::gpu::native_frame::images) deferring: bool,
+    /// The textures a creating bind that reads texels found with mixed keys (or comp to single) in never-written DCC memory (`first_read_mixed_line`), by base.
+    first_read_seen: BTreeSet<u64>,
+    first_read_mixed: u32,
+    /// The `dcc first read mixed` lines printed, under their own cap.
+    first_read_lines: u32,
+}
+
+/// What the creating bind of a DCC texture did, for the first-bind line (`dcc_start_note_bind`): the binding's storage kind, the program's declared uses (before the
+/// engine adds `store` for a storage binding), the view's levels and the ledger's current command.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu::native_frame::images) struct StartBind {
+    pub(in crate::gpu::native_frame::images) write: bool,
+    pub(in crate::gpu::native_frame::images) uses: crate::gpu::native_frame::issue::seam::ImageUses,
+    pub(in crate::gpu::native_frame::images) levels: (u32, u32),
+    pub(in crate::gpu::native_frame::images) cmd: u64,
+}
+
+impl StartBind {
+    /// ` bind=.. uses=.. forms=.. view=a..b by <cmd>`.
+    fn text(self) -> String {
+        let u = self.uses;
+        let bit = |b: bool| u8::from(b);
+        format!(" bind={} uses=s{}g{}f{}st{}o{} forms={:#06x} view={}..{} by {}", if self.write { "storage" } else { "sampled" },
+            bit(u.sample), bit(u.gather), bit(u.fetch), bit(u.store), bit(u.other), u.forms, self.levels.0, self.levels.1, crate::gpu::native_frame::compute::cmd_name(self.cmd))
+    }
 }
 
 /// The most booking records `MetaWrites::booked` keeps.
@@ -304,6 +332,8 @@ const BOOKED_CAP: usize = 1 << 14;
 const BOOKED_BY_CAP: usize = 1024;
 /// The most `cpu_meta` lines (`cpu_meta_line`) printed in a session.
 const CPU_META_LINE_CAP: u32 = 64;
+/// The most `dcc first read mixed` lines (`first_read_mixed_line`) printed in a session.
+const FIRST_READ_LINE_CAP: u32 = 64;
 /// The bytes of a texture's metadata read at once (`cpu_meta_word`).
 const CPU_META_CHUNK: u64 = 1 << 20;
 
@@ -343,7 +373,14 @@ pub(in crate::gpu::native_frame::images) enum DccStart {
     NoFill,
     /// The metadata extent of this T# is not proven (`texture_dcc_meta`); the hole stays.
     ExtentUnproven(&'static str),
+    /// The creating bind reads no texel (`ImageUses::reads_texels` is false: stores, size and LOD queries, packed stores), so the image is made store-only and
+    /// its start hole is deferred to the first read of a level no recorded write covers (`defer_start_holes`, `name_deferred_holes`). The game's own generator
+    /// runs and writes the texture; no metadata byte is needed. The text is the case the start would have had (`no_game_fill`, `no_fill_producer_booked`, ...).
+    StoreOnly(&'static str),
 }
+
+/// The case text of `DccStart::ProducerBooked`.
+const CASE_PRODUCER_BOOKED: &str = "no_fill_producer_booked";
 
 impl DccStart {
     /// The case, in the words of the first-bind line.
@@ -358,16 +395,33 @@ impl DccStart {
             Self::VolumeOverwrite => "volume_overwrite",
             Self::DataFilled => "data_filled",
             Self::FillNotTaken(_) => "game_fill_not_taken",
-            Self::ProducerBooked(_) => "no_fill_producer_booked",
+            Self::ProducerBooked(_) => CASE_PRODUCER_BOOKED,
             Self::NoFill => "no_game_fill",
             Self::ExtentUnproven(_) => "extent_unproven",
+            Self::StoreOnly(_) => "store_only_deferred",
         }
+    }
+
+    /// The start of a bind that reads texels (`reads`) or not. A bind that reads none makes the image store-only: every case that keeps the start hole
+    /// `texture_dcc` (`DataFilled`, `FillNotTaken`, `ProducerBooked`, `NoFill`, `ExtentUnproven`) becomes `StoreOnly` of its own case; a start that gave the image
+    /// its contents (a taken fill, a plain or saved proof, a stand-in, a GPU producer) is as it was. Pure.
+    pub(in crate::gpu::native_frame::images) fn when_store_only(self, reads: bool) -> DccStart {
+        match self {
+            Self::DataFilled | Self::FillNotTaken(_) | Self::ProducerBooked(_) | Self::NoFill | Self::ExtentUnproven(_) if !reads => Self::StoreOnly(self.case()),
+            _ => self,
+        }
+    }
+
+    /// Whether the start waits on a command that booked the texture's metadata (a `ProducerBooked` start, or the store-only form of one): the census links
+    /// the texture's hole to that command (`dcc_booked_by`).
+    pub(in crate::gpu::native_frame::images) fn booked(self) -> bool {
+        matches!(self, Self::ProducerBooked(_)) || matches!(self, Self::StoreOnly(case) if case == CASE_PRODUCER_BOOKED)
     }
 
     /// The name a case carries (what is not taken, which producer), or `-`.
     pub(in crate::gpu::native_frame::images) fn detail(self) -> &'static str {
         match self {
-            Self::FillNotTaken(why) | Self::ProducerBooked(why) | Self::ExtentUnproven(why) => why,
+            Self::FillNotTaken(why) | Self::ProducerBooked(why) | Self::ExtentUnproven(why) | Self::StoreOnly(why) => why,
             Self::CpuMetaClear | Self::CpuMetaPlain => "cpu_meta",
             _ => "-",
         }
@@ -721,7 +775,7 @@ impl MetaWrites {
     /// Whether nothing is recorded (what a replay run must keep).
     #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn is_empty(&self) -> bool {
-        self.touched.len() == 0 && self.booked.is_empty() && self.first_unknown_cmd.is_none() && self.starts.booked_by.is_empty() && self.starts.cpu_lines == 0
+        self.touched.len() == 0 && self.booked.is_empty() && self.first_unknown_cmd.is_none() && self.starts.booked_by.is_empty() && self.starts.cpu_lines == 0 && self.starts.first_read_mixed == 0 && !self.starts.deferring
             && self.unknown == 0 && self.said.is_empty() && self.lines == 0 && self.carried.is_empty() && self.carried_dropped == (0, 0)
             && self.unproven_dropped == [0; 2] && self.stale.len() == 0
             && self.watch_kept == 0 && self.watch_refused == 0
@@ -1267,6 +1321,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Ok(start) => Some(start),
                 Err(why) if why == metaclear::name::DCC_COMP_TO_SINGLE => {
                     self.cpu_meta_line(s, "mixed", format!("codes={:#04x}", word & 0xFF));
+                    self.first_read_mixed_line(s, format!("{:#04x}", word & 0xFF));
                     None
                 }
                 Err(why) => {
@@ -1277,6 +1332,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             Err(CpuMetaRead::Mixed(codes)) => {
                 let codes: Vec<String> = codes.iter().map(|c| format!("{c:#04x}")).collect();
                 self.cpu_meta_line(s, "mixed", format!("codes={}", codes.join(",")));
+                self.first_read_mixed_line(s, codes.join(","));
                 None
             }
             Err(CpuMetaRead::Refused(why)) => {
@@ -1286,10 +1342,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
     }
 
-    /// `NFRAME LIVE dcc cpu_meta <mixed|refused> <base> <format> <w>x<h> <detail>`: once per texture and kind, 64 a session (`CPU_META_LINE_CAP`), then one
-    /// line naming the cap. So the next live run counts the textures that keep `texture_dcc` for their metadata bytes.
+    /// `NFRAME LIVE dcc cpu_meta <mixed|refused|deferred> <base> <format> <w>x<h> <detail>`: once per texture and kind, 64 a session (`CPU_META_LINE_CAP`), then one
+    /// line naming the cap. So the next live run counts the textures that keep `texture_dcc` for their metadata bytes. Kind `deferred`: the creating bind reads no
+    /// texel, so the image is store-only and nothing is refused for these bytes (`DccStart::StoreOnly`); the detail is what `mixed` or `refused` would have said.
     fn cpu_meta_line(&mut self, s: &TextureSpec, kind: &'static str, detail: String) {
         let log = &mut self.refills.meta_writes.starts;
+        // A bind that reads no texel makes the image store-only: nothing is refused for these bytes (`DccStart::StoreOnly`), the line says it was deferred.
+        let kind = if log.deferring { "deferred" } else { kind };
         if !log.said.insert((s.t.base, kind)) {
             return;
         }
@@ -1305,17 +1364,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     /// The one line of a DCC texture's first bind: which case gave it its first contents (`DccStart`). Once per texture and case, 128 a session, then
-    /// one line naming the cap; the pair is recorded for every engine, the line is printed by the live engine only. A `no_fill_producer_booked` texture
-    /// names the command that booked its metadata (` by gfx#2043`, `dcc_booker`; `cp` for the CP), and that command is kept for the census (`dcc_booked_by`).
+    /// one line naming the cap; the pair is recorded for every engine, the line is printed by the live engine only. A texture whose start waits on a
+    /// command that booked its metadata (`DccStart::booked`, `dcc_booker`) names it (` booked_by gfx#2043`; `cp` for the CP), and that command is kept for the
+    /// census (`dcc_booked_by`). `bind` (the creating bind, when the caller has it) adds what the bind did, so a run shows which producers are stores
+    /// and which read: ` bind=<storage|sampled> uses=s<0|1>g<0|1>f<0|1>st<0|1>o<0|1> forms=<hex> view=<base level>..<last level> by <creating command>`
+    /// (the live twin of the run-all line "storage view made ..."). A start that is no longer a booked one drops the texture's stale booker entry.
     pub(in crate::gpu::native_frame::images) fn dcc_start_note(&mut self, s: &TextureSpec, start: DccStart) {
+        self.dcc_start_note_bind(s, start, None);
+    }
+
+    /// [`NativeImages::dcc_start_note`] with the creating bind's facts.
+    pub(in crate::gpu::native_frame::images) fn dcc_start_note_bind(&mut self, s: &TextureSpec, start: DccStart, bind: Option<StartBind>) {
         let live = self.retirement.live_retire;
-        let booker = if live && matches!(start, DccStart::ProducerBooked(_)) { self.dcc_booker(s) } else { None };
+        let booker = if live && start.booked() { self.dcc_booker(s) } else { None };
         let log = &mut self.refills.meta_writes.starts;
-        if let Some(cmd) = booker {
-            if log.booked_by.len() >= BOOKED_BY_CAP && !log.booked_by.contains_key(&s.t.base) {
-                log.booked_by.clear();
+        match booker {
+            Some(cmd) => {
+                if log.booked_by.len() >= BOOKED_BY_CAP && !log.booked_by.contains_key(&s.t.base) {
+                    log.booked_by.clear();
+                }
+                log.booked_by.insert(s.t.base, cmd);
             }
-            log.booked_by.insert(s.t.base, cmd);
+            // The texture was remade with a start that waits on no booked command: the earlier booker is not its writer any more.
+            None if !start.booked() => {
+                log.booked_by.remove(&s.t.base);
+            }
+            None => {}
         }
         if !log.said.insert((s.t.base, start.case())) || !live {
             return;
@@ -1329,9 +1403,37 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         log.lines += 1;
         let at = texture_dcc_meta(s).map_or(String::new(), |(lo, size)| format!(" meta {lo:#x}+{size:#x}"));
-        let by = booker.map_or(String::new(), |cmd| format!(" by {}", crate::gpu::native_frame::compute::cmd_name(cmd)));
-        crate::info!("NFRAME LIVE dcc first bind {:#x} {:?} {}x{} lv{} sw {}{at}: {} ({}){by}",
+        let booked = booker.map_or(String::new(), |cmd| format!(" booked_by {}", crate::gpu::native_frame::compute::cmd_name(cmd)));
+        let did = bind.map_or(String::new(), |b| b.text());
+        crate::info!("NFRAME LIVE dcc first bind {:#x} {:?} {}x{} lv{} sw {}{at}: {} ({}){booked}{did}",
             s.t.base, s.format, s.t.width, s.t.height, s.levels, s.t.sw_mode, start.case(), start.detail());
+    }
+
+    /// `NFRAME LIVE dcc first read mixed <base> <format> <w>x<h> codes=<distinct> by <cmd>`: a creating bind that truly reads texels (`reads_texels`) of a DCC
+    /// texture whose metadata no GPU command wrote since boot (`NoFill`) found keys that are not one clear code (mixed, or comp to single). The one place a
+    /// `texture_dcc` start hole can still come from a texel read; the line and its count (`first_read_mixed_count`) say whether it exists in a run at all.
+    /// Once per texture, 64 a session. Nothing is decoded here.
+    fn first_read_mixed_line(&mut self, s: &TextureSpec, codes: String) {
+        let cmd = crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd);
+        let log = &mut self.refills.meta_writes.starts;
+        if log.deferring || !log.first_read_seen.insert(s.t.base) {
+            return;
+        }
+        log.first_read_mixed += 1;
+        if log.first_read_lines >= FIRST_READ_LINE_CAP {
+            if log.first_read_lines == FIRST_READ_LINE_CAP {
+                log.first_read_lines += 1;
+                crate::info!("NFRAME LIVE dcc first read mixed: {FIRST_READ_LINE_CAP} lines printed, later ones are not (cap)");
+            }
+            return;
+        }
+        log.first_read_lines += 1;
+        crate::info!("NFRAME LIVE dcc first read mixed {:#x} {:?} {}x{} codes={codes} by {cmd}", s.t.base, s.format, s.t.width, s.t.height);
+    }
+
+    /// The textures counted by `first_read_mixed_line` so far.
+    pub(in crate::gpu::native_frame::images) fn first_read_mixed_count(&self) -> u32 {
+        self.refills.meta_writes.starts.first_read_mixed
     }
 
     /// The command that booked (refused or skipped) the metadata of the texture `s`, for a `ProducerBooked` start: the newest command whose booked range

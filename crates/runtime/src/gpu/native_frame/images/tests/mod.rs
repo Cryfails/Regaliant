@@ -66,6 +66,7 @@ pub(in crate::gpu::native_frame) mod witness_targets;
 mod fills;
 mod dcckeys;
 mod dcckeysb;
+mod texelfree;
 mod views;
 mod devmsaa;
 mod samplercap;
@@ -285,7 +286,7 @@ fn image_op_kinds_by_name() {
     for n in ["image_store", "image_store_mip"] {
         assert_eq!(k(n), ImageUses { store: true, ..Default::default() }, "{n}");
     }
-    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_atomic_add", "image_get_resinfo", "image_get_lod"] {
+    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_load_pck", "image_load_mip_pck_sgn", "image_atomic_add", "image_get_resinfo", "image_get_lod", "image_store_pck", "image_store_mip_pck"] {
         assert_eq!(k(n), other, "{n}");
     }
     assert_eq!(envelope::kind_of(None), ImageUses { other: true, forms: envelope::F_OTHER, ..Default::default() });
@@ -317,10 +318,12 @@ fn round3_forms_by_name() {
         assert_eq!(f(n), F_UNLISTED, "{n}");
     }
     assert_eq!((f("image_get_resinfo"), f("image_sample_c_lz"), f("image_gather4_c_lz_o")), (F_RESINFO, F_SAMPLE_C_LZ, F_GATHER4_C_LZ_O));
-    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_get_lod", "image_atomic_add", "image_load_pck"] {
+    for n in ["image_sample_c", "image_sample_c_l", "image_gather4_c", "image_gather4_c_lz", "image_atomic_add", "image_load_pck"] {
         assert_eq!(f(n), F_OTHER, "{n}");
     }
-    for n in ["image_sample_c_lz", "image_gather4_c_lz_o", "image_get_resinfo", "image_load_pck"] {
+    // n20dc: a LOD query and a packed store have forms of their own (they read no texel, `texelfree.rs`); `image_get_lod` no longer says F_OTHER.
+    assert_eq!((f("image_get_lod"), f("image_store_pck"), f("image_store_mip_pck")), (F_GET_LOD, F_STORE_PCK, F_STORE_PCK));
+    for n in ["image_sample_c_lz", "image_gather4_c_lz_o", "image_get_resinfo", "image_load_pck", "image_get_lod", "image_store_pck", "image_store_mip_pck"] {
         assert!(envelope::kind_of(Some(n)).other);
     }
     let m = envelope::kind_of(Some("image_sample_l")).merge(envelope::kind_of(Some("image_load")));

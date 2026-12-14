@@ -221,7 +221,9 @@ impl StandIn {
     pub(in crate::gpu::native_frame) fn scratch_read(self, uses: ImageUses) -> bool {
         match self {
             StandIn::Uint | StandIn::Sint => uses.sample || uses.gather || uses.fetch,
-            _ => uses.sample || uses.gather || uses.fetch || uses.other || uses.without_forms() == ImageUses::default(),
+            // (A size or LOD query of the stand-in is still a use of it: the shape it answers is the stand-in's, not what the PS5 gives an unbound resource.
+            // Unchanged from before; a packed store is a store and reads nothing.)
+            _ => uses.reads_texels() || uses.queries_shape(),
         }
     }
 }
@@ -1454,7 +1456,9 @@ pub fn defer_start_holes(names: Vec<String>, store_only: bool, layout_name: Opti
 /// frame (`refused`: the root is that writer, and the read still stays refused).
 pub fn view_levels_check(filled: (u32, u32), base: u32, last: u32, write: bool, reads: bool, written: impl Fn(u32) -> bool, refused: impl Fn(u32) -> bool) -> Option<&'static str> {
     let hi = if write { base } else { last };
-    if write && !reads {
+    // A bind that reads no texel (a store, a size or LOD query) checks no level: a store fills what it writes, and a size query reads the shape, which
+    // every level has. The ledger proves every later read per level.
+    if !reads {
         return None;
     }
     let unfilled = || (base..=hi.max(base)).filter(|&l| !((filled.0 <= l && l <= filled.1) || written(l)));
@@ -3032,6 +3036,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Resolve a pending exact clear before dropping an earlier metadata value for a storage view.
     /// A store-only view can leave pixels untouched, so it also keeps a proved initialization.
     pub(in crate::gpu::native_frame::images) fn texture_dcc_bind_clear(&mut self, s: &TextureSpec, may_clear: bool, storage_reads: Option<bool>) -> Result<Option<super::planes::TextureDccClear>, &'static str> {
+        self.texture_dcc_bind_clear_for(s, may_clear, storage_reads, true)
+    }
+
+    /// [`NativeImages::texture_dcc_bind_clear`] for a bind whose program `reads_texels` or not. A bind that reads none (a store, a size or LOD query) has no use for
+    /// a fill's colour, so a fill that supplies none (`require_native_dcc_color`) is no reason to refuse it.
+    pub(in crate::gpu::native_frame::images) fn texture_dcc_bind_clear_for(&mut self, s: &TextureSpec, may_clear: bool, storage_reads: Option<bool>, reads_texels: bool) -> Result<Option<super::planes::TextureDccClear>, &'static str> {
         if !s.dcc || self.refills.meta.is_empty() {
             return Ok(None);
         }
@@ -3056,7 +3066,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             return Ok(Some(clear));
         }
-        if storage_reads != Some(false) {
+        if storage_reads != Some(false) && reads_texels {
             self.require_native_dcc_color(s)?;
         }
         if let Some((reads, first, end)) = storage {
@@ -3168,8 +3178,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn texture_surface_of(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>, initialized: bool) -> Result<Surface, &'static str> {
         // A storage view reads existing contents only when its instructions also read.
         // The view reads when its uses say so; no declared use is taken as a read.
-        let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses.without_forms() == ImageUses::default();
+        let reads = uses.reads_texels();
         let declared = uses;
+        let declared_uses = uses;
         let dcc_storage_reads = write.then_some(reads);
         let uses = if write { ImageUses { store: true, ..uses } } else { uses };
         let mut s = match checked {
@@ -3360,7 +3371,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     && (e.volume, e.depth) == (s.dim == Dim::D3, s.depth)
                     && (e.format, e.width, e.height, e.levels, e.layers) == (s.format, t.width, t.height, s.levels, s.layers)
                     && family_of(e).repack == family_of_spec(&s).repack;
-                held_clear = self.texture_dcc_bind_clear(&s, matching_image, dcc_storage_reads)?;
+                held_clear = self.texture_dcc_bind_clear_for(&s, matching_image, dcc_storage_reads, reads)?;
             }
         }
         if let Ok((lo, size)) = texture_dcc_meta(&s) {
@@ -3436,7 +3447,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // An unbound resource's stand-in is made by a zero clear: nothing of the save is in it (covdesc2t2 R3).
             let unbound = is_unbound_base(t.base);
             let dcc_meta_touched = no_data_fill && self.dcc_meta_touched(&s);
-            let pending_clear = self.texture_dcc_bind_clear(&s, no_data_fill && !unbound, dcc_storage_reads)?;
+            let pending_clear = self.texture_dcc_bind_clear_for(&s, no_data_fill && !unbound, dcc_storage_reads, reads)?;
             let deferred_clear = self.initialization_at.is_some() && pending_clear.is_some() && twin.is_none();
             let dcc_clear = if unbound {
                 Some(vk::ClearColorValue { float32: [0.0; 4] })
@@ -3451,6 +3462,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Metadata that nothing of this engine wrote or filled (`NoFill`) and that no GPU command was booked over: the game's own CPU-side bytes, read once
             // here, when they are one code, give the first contents a fill of that code gives (`cpu_meta_start`). Asked only where every case above took
             // nothing and the start hole would stay; live engine only (a replay's arena is a save, and it records no booking to prove "no GPU command").
+            // (A bind that reads no texel makes the image store-only: the metadata lines of this decision say `deferred` and count no texel read.)
+            self.refills.meta_writes.starts.deferring = !reads;
             let cpu_meta = if s.dcc && no_data_fill && !unbound && !overwrite_volume && !deferred_clear && pending_clear.is_none() && !dcc_plain && !dcc_saved
                 && !gpu_produced(io.arena.save_hole_at(t.base))
             {
@@ -3458,6 +3471,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             } else {
                 None
             };
+            self.refills.meta_writes.starts.deferring = false;
             let (dcc_clear, dcc_plain) = match cpu_meta {
                 Some(super::planes::DccWordStart::Clear(value)) => (Some(value), false),
                 Some(super::planes::DccWordStart::Plain) => (None, true),
@@ -3498,7 +3512,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 } else {
                     self.dcc_unfilled_start(&s)
                 };
-                self.dcc_start_note(&s, start);
+                // A bind that reads no texel (a store, a size or LOD query, a packed store) makes the image store-only: whatever kept its start hole, the hole is
+                // deferred to the first read of a level no recorded write covers, and the game's own generator that stores into the texture runs (`StoreOnly`).
+                let start = start.when_store_only(reads);
+                let levels = (s.base_level, s.base_level + s.view_levels.saturating_sub(1));
+                self.dcc_start_note_bind(&s, start, Some(refill::dcckeys::StartBind { write, uses: declared_uses, levels, cmd: self.contents.ledger.cmd }));
             }
             let plan = Plan {
                 base: t.base,
@@ -3529,7 +3547,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // bind whose game fill clears the image at once (`deferred_clear`): the clear below writes every byte, and `after_meta_clear` takes the
             // image's deferred holes with it. Naming the hole at the creation, before the clear, refused the command of a texture the game's own
             // fill had initialized (live15 U4: `hole texture_dcc ... area` at the first dispatch, the fill seen and taken a moment later).
-            self.active.store_only_maker = (write && !reads) || deferred_clear;
+            self.active.store_only_maker = !reads || deferred_clear;
             let made = self.create_reshaped(io, plan, unproven);
             self.active.store_only_maker = false;
             made?;

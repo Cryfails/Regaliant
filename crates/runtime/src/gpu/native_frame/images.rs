@@ -1963,7 +1963,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn survey_texture_impl<const OBSERVE: bool>(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses, known: Option<TextureSpec>) -> Vec<&'static str> {
         // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
         // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
-        let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses.without_forms() == ImageUses::default();
+        let reads = uses.reads_texels();
         if !OBSERVE && self.census_on() {
             // desc-0158: T# w2 bit 31 (RESOURCE_LEVEL) = 0 is read and ignored (`tsharp.rs` UNMAPPED doc); every use is counted by name.
             self.frame_census.rl_uses[1].set(self.frame_census.rl_uses[1].get() + 1);
@@ -2145,7 +2145,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // here without going through the direct-texture log_read call.
             D::Pictures::note(&self.recorders.prt_reads, || s.base);
         }
-        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && uses.without_forms() == ImageUses::default())) && image == s.base {
+        if (uses.names_texel_read() || (!write && uses.without_forms() == ImageUses::default())) && image == s.base {
             if let Some(e) = self.active.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
                 if let Some(i) = e.pending.iter().position(|n| n == name::CARRY_INCOMPLETE) {
                     let name = e.pending.remove(i);
@@ -2154,7 +2154,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         // A read of a texture a store-only view made names its deferred holes when it reaches what no recorded write covers.
-        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && uses.without_forms() == ImageUses::default())) && self.active.surfaces.get(&image).is_some_and(|e| !e.deferred.is_empty()) {
+        if (uses.names_texel_read() || (!write && uses.without_forms() == ImageUses::default())) && self.active.surfaces.get(&image).is_some_and(|e| !e.deferred.is_empty()) {
             let t = Tsharp::decode(tsharp);
             let (lo, hi) = tsharp::read_levels(&t, uses, write);
             self.name_deferred_holes(io, image, s.base, lo, hi, texture_layers(tsharp));
@@ -2162,7 +2162,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Replay inspects the shader's actual reach and preserves its reason roots.
         // Live resolved views must also fail closed before a shader can read them.
         if self.retirement.live_retire && s.aspect == vk::ImageAspectFlags::COLOR
-            && (uses.sample || uses.gather || uses.fetch || uses.other || (!write && uses.without_forms() == ImageUses::default()))
+            && (uses.names_texel_read() || (!write && uses.without_forms() == ImageUses::default()))
         {
             let v = Tsharp::decode(tsharp);
             let (lo, hi) = tsharp::read_levels(&v, uses, write);
@@ -2176,7 +2176,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
         }
-        if !write && self.contents.ledger.read_needs_name_of(image, s.base) {
+        if !write && uses.reads_texels() && self.contents.ledger.read_needs_name_of(image, s.base) {
             let (w, h) = self.active.surfaces.get(&image).map_or((s.extent.width, s.extent.height), |e| (e.width, e.height));
             let mut names = vec![hole::READ_BEFORE_WRITE.to_string()];
             if let Some(e) = self.active.surfaces.get(&image) {
@@ -3289,7 +3289,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             let wants_twin = D::WHAT_IF && ((uses.degamma && !uses.no_degamma && !write) || self.srgb_views.srgb_family.contains(&spec.t.base));
             stop.nested(evidence, |evidence| self.observe_create_request(&Request { format, cube, volume, width: spec.t.width, height: spec.t.height, depth: spec.depth, levels: spec.levels, layers: spec.layers, target: false },
                 spec.samples, false, wants_twin, work, evidence));
-            if !write || uses.fetch || uses.sample || uses.gather || uses.other {
+            if !write || uses.names_texel_read() {
                 evidence.image_pending(work, ImageCheck::TextureInitialContents);
             }
             evidence.image_pending(work, ImageCheck::TextureMemoryBind);

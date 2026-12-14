@@ -551,25 +551,20 @@ mod tests {
     /// rules of the T#).
     /// `(file, trimmed line, kind)`: `Rule` the one entry test, `Set` the one write of the flag (`note_compression`), `Use` a T# bit,
     /// `Flag` an entry's own use bit asked on purpose (the DCC key retirement of `dcckeys.rs` asks whether a use of the surface said DCC
-    /// was on, and takes the safe side, no retirement, when none did; `heldlevels.rs` passes both flags on whole), `Open` a read of the
-    /// entry's flag alone that should be `Entry::compressed()`: a known inconsistency, not a rule (see the list).
+    /// was on, and takes the safe side, no retirement, when none did; `heldlevels.rs` passes both flags on whole).
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Dcc {
         Rule,
         Set,
         Use,
         Flag,
-        Open,
     }
 
-    // Open: `alias_probe.rs` `compressed: e.dcc` fills a probe's `Cut::compressed` (a diagnostic record, only printed and compared) from the
-    // entry's use bit alone, where `Backing::of` in the same file asks `e.compressed()`. The fix is `e.compressed()` there; nothing decides by it.
     const DCC_SITES: &[(&str, &str, Dcc)] = &[
         ("images.rs", "} else if entry.stale || spec.dcc && self.dcc_meta_touched(spec)", Dcc::Use),
         ("images.rs", "if spec.dcc && self.dcc_meta_touched(spec)", Dcc::Use),
         ("alias.rs", "let dcc = if spec.dcc {", Dcc::Use),
         ("alias.rs", "let meta = if spec.dcc {", Dcc::Use),
-        ("alias_probe.rs", "held: family_of(e), held_range: e.range, compressed: e.dcc, storage: None };", Dcc::Open),
         ("alias_probe.rs", "let meta = spec.as_ref().map_err(|e| *e).and_then(|sp| sp.dcc.then(|| texture_dcc_meta(sp).and_then(end)).transpose());", Dcc::Use),
         ("dccflag.rs", "self.metadata || self.dcc", Dcc::Rule),
         ("dccflag.rs", "self.dcc |= old.dcc;", Dcc::Set),
@@ -628,9 +623,8 @@ mod tests {
         }
         let count = |k: Dcc| DCC_SITES.iter().filter(|s| s.2 == k).count();
         assert_eq!((count(Dcc::Rule), count(Dcc::Set)), (1, 2), "one entry test, two writes of the flag: a use notes it, a grown surface keeps it");
-        // The deliberate reads of an entry's own use bit are the DCC key retirement and the held-level record, and the one known open site is the probe's.
+        // The deliberate reads of an entry's own use bit are the DCC key retirement and the held-level record.
         assert!(DCC_SITES.iter().filter(|site| site.2 == Dcc::Flag).all(|site| site.0 == "dcckeys.rs" || site.0 == "heldlevels.rs"));
-        assert_eq!(DCC_SITES.iter().filter(|site| site.2 == Dcc::Open).map(|site| site.0).collect::<Vec<_>>(), ["alias_probe.rs"]);
         // A T# bit is read from the current texture spec.
         assert!(DCC_SITES.iter().filter(|site| site.2 == Dcc::Use)
             .all(|site| site.1.contains("s.dcc") || site.1.contains("spec.dcc") || site.1.contains("sp.dcc")));

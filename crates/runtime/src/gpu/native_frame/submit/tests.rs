@@ -1199,6 +1199,15 @@ fn submit_an_unknown_writer_raised_after_the_last_native_write_stays_protected_a
     assert_eq!(r.stats(g).t_writer_unknown, 1);
     assert_eq!(r.spine.q(g).open.waits[c], 1);
     book.flip();
+    // Submission and completion across the flip did not prove the writer.
+    // B separately checks the word book's flip callback and ownership rules.
+    r.spine.flush(c).unwrap();
+    r.spine.at_flip(g).unwrap();
+    r.finish_all();
+    assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
+
+    r.spine.write_words(g, vec![(A, 2)], Some((A, 2, false))).unwrap();
+    assert!(matches!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Ordered | WaitEnd::Met { .. }));
     assert_eq!(r.spine.wait_mem(g, eq_req(B, 4), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
 }
 

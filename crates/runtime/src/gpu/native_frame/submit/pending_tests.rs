@@ -63,14 +63,14 @@ impl Backend for Fake {
     }
 }
 
-struct Rig {
+pub(crate) struct Rig {
     fake: Arc<Fake>,
-    spine: Arc<Spine>,
+    pub(crate) spine: Arc<Spine>,
     host: Arc<SparseHost>,
 }
 
 impl Rig {
-    fn new() -> Rig {
+    pub(crate) fn new() -> Rig {
         let fake = Arc::new(Fake::default());
         let host = Arc::new(SparseHost::new());
         let cfg = Cfg { gpu_stall: Duration::from_millis(60), scan: Duration::from_millis(1), ..Cfg::default() };
@@ -80,19 +80,33 @@ impl Rig {
     fn gfx(&self) -> usize {
         self.spine.attach(GFX, "gfx").unwrap()
     }
-    fn cs(&self) -> usize {
+    pub(crate) fn cs(&self) -> usize {
         self.spine.attach(0x77, "acb").unwrap()
     }
     /// Every submitted batch completes and its effects run.
-    fn finish_all(&self) {
+    pub(crate) fn finish_all(&self) {
         for s in 0..MAX_QUEUES {
             self.fake.vals[s].fetch_max(self.fake.top[s].load(Ordering::SeqCst), Ordering::SeqCst);
         }
         self.spine.step(Instant::now());
     }
+
+    pub(crate) fn signal_game(&self, slot: usize, value: u64) {
+        self.fake.vals[slot].fetch_max(value, Ordering::Release);
+    }
     fn hits(&self, reader: usize, start: u64, end: u64) -> bool {
         self.spine.gpu_read_hits_cp_effect(reader, start, end)
     }
+}
+
+pub(crate) fn readback_fixture_source(
+    version: &crate::gpu::native_frame::resource::ResourceVersion,
+    declaration: &crate::gpu::native_frame::resource::WriteDeclaration,
+    store: &crate::gpu::native_frame::resource::Store,
+    backing: crate::gpu::native_frame::resource::Backing,
+    bytes: crate::gpu::native_frame::compute::GuestRange,
+) -> Result<pending::CpuReadbackSource, Stop> {
+    pending::CpuReadbackSource::capture_store(version, declaration, store, backing, bytes)
 }
 
 fn label(addr: u64, value: u64) -> Effect {
@@ -112,9 +126,16 @@ pub(crate) fn check_distinct_timelines() {
     s.open_cmd(slot).unwrap();
     let after = s.side_split(slot).unwrap();
     let (cmd, pool) = s.side_cmd(slot).unwrap();
-    let value = s.queue_side(slot, cmd, pool, after).unwrap();
-    let side = OrderBatch { timeline: Timeline::GraphicsSide(slot), value };
+    let side = s.side_recording_batch(slot, pool, after).unwrap();
     let main = OrderBatch { timeline: Timeline::Queue(slot), value: after };
+    assert_eq!(side.timeline, Timeline::GraphicsSide(slot));
+    assert_eq!(s.phase(side), Ok(Phase::Recorded));
+    assert!(s.orders_batch(side, main).unwrap());
+    assert!(!s.orders_batch(main, side).unwrap());
+    assert_eq!(s.side_recording_batch(slot, pool, after + 1), Err(Stop(waits::MISSING_BATCH)));
+    let value = s.queue_side(slot, cmd, pool, after).unwrap();
+    assert_eq!(value, side.value);
+    assert_eq!(s.side_recording_batch(slot, pool, after), Err(Stop(waits::MISSING_BATCH)));
     assert_eq!(s.phase(side), Ok(Phase::Completed));
     assert_eq!(s.phase(main), Ok(Phase::Submitted));
     assert!(s.orders_batch(side, main).unwrap());

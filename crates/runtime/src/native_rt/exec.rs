@@ -3068,6 +3068,26 @@ fn prebuild_gfx_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PREBUILD_GFX").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_SIM_STALL=<every>:<ms>[:sync|:idle]` (a test): the executor's thread stops `<ms>` at
+/// every `<every>`-th flip of its own, as at a long hitch, by a sleep, after a sync with the
+/// lister (`sync`) or after the GPU's idle besides (`idle`, as an image's read-back waits): the
+/// colour faults came after the NaN watch's 190 ms stalls, 2026-12-14.
+fn sim_stall() -> Option<(u64, u64, u8)> {
+    static V: OnceLock<Option<(u64, u64, u8)>> = OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_SIM_STALL").ok()?;
+        let mut it = v.split(':');
+        let every = it.next()?.trim().parse::<u64>().ok()?.max(1);
+        let ms = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(190);
+        let how = match it.next().map(str::trim) {
+            Some("sync") => 1,
+            Some("idle") => 2,
+            _ => 0,
+        };
+        Some((every, ms, how))
+    })
+}
+
 /// `DS_NATIVE_SIM_DRIVER_HANG=1` (a test of the compile watch, `main::compile_watch`).
 fn sim_driver_hang() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -7383,31 +7403,27 @@ fn buf_watch_any() -> bool {
 static TRACE_BUF_WATCH: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
 static TRACE_BUF_ON: AtomicBool = AtomicBool::new(false);
 
+/// The watched buffer (`TRACE_BUF_WATCH`) holding page address `p`, if any (for the holds' log).
+pub(super) fn trace_watched(p: u64) -> Option<u64> {
+    if !TRACE_BUF_ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    TRACE_BUF_WATCH.lock().iter().find(|&&(b, n)| p + PAGE > b && p < b + n).map(|&(b, _)| b)
+}
+
 /// `DS_NATIVE_EXEC_TRACE_WATCH=<r>+<hex offset>[/...]` (diagnosis, two at most): the first time
 /// the traced program's buffer r<r> is a MiB or more, a hardware write watchpoint on that offset
 /// of it (slots 2 and 3, `exception::set_watch`: each write's thread and frames logged, the first
 /// `DS_WATCH_MAX`), and the programs writing into the buffer logged (`buf_writers_note`). The
 /// buffer's address differs by boot (the fog's probe light, 2026-12-14: who writes it).
 fn trace_watch_arm(ranges: &[(usize, u64, u64)]) {
-    static SPEC: OnceLock<Vec<(usize, u64)>> = OnceLock::new();
-    static ARMED: AtomicU32 = AtomicU32::new(0);
-    let spec = SPEC.get_or_init(|| {
-        std::env::var("DS_NATIVE_EXEC_TRACE_WATCH").ok().map_or_else(Vec::new, |v| {
-            v.split(['/', ','])
-                .filter_map(|e| {
-                    let (r, o) = e.trim().split_once('+')?;
-                    Some((r.trim_start_matches('r').parse().ok()?, u64::from_str_radix(o.trim().trim_start_matches("0x"), 16).ok()?))
-                })
-                .take(2)
-                .collect()
-        })
-    });
+    let spec = trace_watch_spec();
     for (i, &(r, off)) in spec.iter().enumerate() {
-        if ARMED.load(Ordering::Relaxed) & (1 << i) != 0 {
+        if TRACE_ARMED.load(Ordering::Relaxed) & (1 << i) != 0 {
             continue;
         }
         if let Some(&(_, base, size)) = ranges.iter().find(|x| x.0 == r && x.2 >= 1 << 20 && off + 8 <= x.2) {
-            ARMED.fetch_or(1 << i, Ordering::Relaxed);
+            TRACE_ARMED.fetch_or(1 << i, Ordering::Relaxed);
             {
                 let mut w = TRACE_BUF_WATCH.lock();
                 if !w.contains(&(base, size)) {
@@ -7419,6 +7435,31 @@ fn trace_watch_arm(ranges: &[(usize, u64, u64)]) {
             crate::info!("native exec: trace watch: r{r} {base:#x}+{size:#x}: its writers logged, writes to {:#x} watched ({n} threads armed)", base + off);
         }
     }
+}
+
+/// The trace watch's slots armed (`trace_watch_arm`), a bit each.
+static TRACE_ARMED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether `DS_NATIVE_EXEC_TRACE_WATCH` has a slot not armed yet.
+fn trace_watch_wanted() -> bool {
+    let n = trace_watch_spec().len();
+    n > 0 && TRACE_ARMED.load(Ordering::Relaxed).count_ones() < n as u32
+}
+
+/// `DS_NATIVE_EXEC_TRACE_WATCH`'s slots: (binding, offset).
+fn trace_watch_spec() -> &'static [(usize, u64)] {
+    static SPEC: OnceLock<Vec<(usize, u64)>> = OnceLock::new();
+    SPEC.get_or_init(|| {
+        std::env::var("DS_NATIVE_EXEC_TRACE_WATCH").ok().map_or_else(Vec::new, |v| {
+            v.split(['/', ','])
+                .filter_map(|e| {
+                    let (r, o) = e.trim().split_once('+')?;
+                    Some((r.trim_start_matches('r').parse().ok()?, u64::from_str_radix(o.trim().trim_start_matches("0x"), 16).ok()?))
+                })
+                .take(2)
+                .collect()
+        })
+    })
 }
 
 /// `DS_NATIVE_EXEC_TRACE_DUMP=<n>`: whether a traced dispatch's buffer ranges are written to files
@@ -14081,6 +14122,8 @@ struct XStats {
     take_untold: u64,
     /// `DS_NATIVE_TRIM_LOG=1`: the takes' copies over pages the GPU wrote since the last gather.
     take_over_gpu: u64,
+    /// Takes logged copying into the traced program's watched buffers (`TRACE_BUF_WATCH`).
+    take_watch_logged: u64,
     /// `DS_NATIVE_TRIM_LOG=1`: pages a give-back unbound that its submission's take had listed
     /// before it (the stretch's reads after it read zeros: the old order), and pages a take listed
     /// after a give-back in its submission (copied in again: the fixed order).
@@ -16935,6 +16978,34 @@ impl Run {
                 }
             }
         }
+        // (`DS_NATIVE_EXEC_TRACE_WATCH`: copies from guest memory into the traced program's
+        // watched buffers, a line a take for the first 400, with what made the pages wanted.)
+        if TRACE_BUF_ON.load(Ordering::Relaxed) && self.stats.take_watch_logged < 400 {
+            let w = TRACE_BUF_WATCH.lock().clone();
+            for &(b, n) in &w {
+                let (b0, b1) = (b >> 12, (b + n + PAGE - 1) >> 12);
+                let mut c = [0u32; 6];
+                let (mut lo, mut hi) = (u64::MAX, 0u64);
+                for &p in &pages {
+                    if p < b0 || p >= b1 {
+                        continue;
+                    }
+                    let i = (p - base) as usize;
+                    c[0] += 1;
+                    c[1] += (self.known[i / 64] & (1 << (i % 64)) == 0) as u32;
+                    c[2] += wdirty_bit(p) as u32;
+                    c[3] += self.gpu_dirty.overlaps(p, p + 1) as u32;
+                    c[4] += self.dirty_gather.overlaps(p, p + 1) as u32;
+                    c[5] += self.dma_dirty.overlaps(p, p + 1) as u32;
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+                if c[0] > 0 && self.stats.take_watch_logged < 400 {
+                    self.stats.take_watch_logged += 1;
+                    crate::info!("native exec: watched buffer {b:#x}: a take copies {} of its pages from guest memory at flip {} (+{:#x} to +{:#x}; never copied {}, marked written {}, the GPU's writes since the drain on {}, since the gather on {}, a DMA's on {})", c[0], self.flips, (lo << 12).saturating_sub(b), ((hi + 1) << 12).saturating_sub(b), c[1], c[2], c[3], c[4], c[5]);
+                }
+            }
+        }
         let c = LOOK_CLOCK.load(Ordering::SeqCst);
         // (Their written marks cleared a word at a time: a look on the look thread marking one of
         // them again meanwhile is fine, the copies read the page later, on the GPU or below.)
@@ -19306,6 +19377,18 @@ impl Run {
                         !busy
                     })
                     .collect();
+                // (`DS_NATIVE_EXEC_TRACE_WATCH`: give-backs over the watched buffers logged.)
+                if TRACE_BUF_ON.load(Ordering::Relaxed) {
+                    for &(b, n) in TRACE_BUF_WATCH.lock().iter() {
+                        let hit = gs.iter().filter(|&&g| {
+                            let a = SPAN_BASE + (g * per << 12);
+                            a < b + n && a + (per << 12) > b
+                        }).count();
+                        if hit > 0 {
+                            crate::info!("native exec: watched buffer {b:#x}: {hit} of its 64 KiB blocks given back at flip {}", self.flips);
+                        }
+                    }
+                }
                 let base = MARKS_BASE >> 12;
                 for &g in &gs {
                     let p0 = (SPAN_BASE >> 12) + g * per;
@@ -19351,6 +19434,20 @@ impl Run {
                     crate::warn!("native exec: a test: the executor stops for good after a recovered compile (DS_NATIVE_SIM_DRIVER_HANG)");
                     loop {
                         std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+                // (`DS_NATIVE_SIM_STALL`, a test: a long hitch here.)
+                if let Some((every, ms, how)) = sim_stall() {
+                    if self.flips % every == 0 {
+                        if how >= 1 {
+                            let lx = self.k.sync();
+                            if how == 2 {
+                                if let Err(e) = lx.ex.wait_idle() {
+                                    crate::warn!("native exec: a test stall's wait for the GPU: {e}");
+                                }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(ms));
                     }
                 }
                 // (Reflex's markers: this frame's submissions end here, the next one's start.)
@@ -24035,6 +24132,12 @@ impl Lister {
                 }
                 crate::info!("native exec: cmpprog {cp:016x} at flip {}: user data {:x?}; tables dumped at {}", self.flips, user, written.iter().map(|p| format!("{p:#x}")).collect::<Vec<_>>().join(", "));
             }
+        }
+        // (`DS_NATIVE_EXEC_TRACE_WATCH`: armed at the traced program's first dispatch with the
+        // buffer, whatever the traces' own flips: the level load's takes are watched too.)
+        if trace_watch_wanted() && super::images::traced(d.prog.hash) {
+            let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
+            trace_watch_arm(&ranges);
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
         // ranges as it will read them, the mirror's first words now, beside the walk's guest

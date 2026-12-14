@@ -118,6 +118,8 @@ class Copy:
         return address, width, height
 
     def update(self, stage, row):
+        if stage == "invalid":
+            raise ValueError(f"invalid display copy progress: {row['reason']}")
         if stage == "associated":
             require((self.address, self.width, self.height) == self.target(row),
                     "flip and recorded display source differ")
@@ -243,6 +245,7 @@ class Report:
                 self.errors.append(f"{key} did not increase monotonically")
 
         fresh = {}
+        intro_batches = []
         repeats = Counter()
         last = None
         phase_index = 0
@@ -257,6 +260,8 @@ class Report:
                     self.errors.append(f"flip {flip} has no observed copy completion")
                     continue
                 fresh[window.copy] = window.phase
+                if window.phase == "intro" and len(intro_batches) < 3:
+                    intro_batches.append(copy.batch)
                 last = window.copy
             elif window.kind == "game_repeat" and last == window.copy:
                 repeats[window.phase] += 1
@@ -264,6 +269,8 @@ class Report:
                 self.errors.append(f"flip {flip} has unverified or unacceptable source {window.kind}")
         for flip in self.queued.keys() - self.presented.keys():
             self.errors.append(f"flip {flip} was queued without a confirmed window result")
+        if len(set(intro_batches)) != 3:
+            self.errors.append("the intro needs three fresh presentations with independent completed copy batches")
 
         pictures = defaultdict(set)
         nonblack = Counter()

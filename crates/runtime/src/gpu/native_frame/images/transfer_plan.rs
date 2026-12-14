@@ -53,8 +53,8 @@ enum Work {
     Export(Surface, BufRef, vk::BufferImageCopy),
 }
 
-fn same_image_region(from: Region, to: Region) -> bool {
-    match (from.resource, to.resource) {
+fn same_image_span(from: Resource, to: Resource) -> bool {
+    match (from, to) {
         (
             Resource::Image {
                 id: a,
@@ -70,14 +70,19 @@ fn same_image_region(from: Region, to: Region) -> bool {
             a == b
                 && src.image == dst.image
                 && src.aspect == dst.aspect
-                && (s.lo, s.hi, s.first, s.count) == (d.lo, d.hi, d.first, d.count)
-                && from.bytes.len == to.bytes.len
-                && from.rect == to.rect
-                && from.z == to.z
-                && from.samples == to.samples
+                && src.format == dst.format
+                && s.covers(&d)
         }
         _ => false,
     }
+}
+
+fn same_image_region(from: Region, to: Region) -> bool {
+    same_image_span(from.resource, to.resource)
+        && from.bytes == to.bytes
+        && from.rect == to.rect
+        && from.z == to.z
+        && from.samples == to.samples
 }
 
 fn overlaps(a: Region, a_backing: Backing, b: Region, b_backing: Backing) -> Result<bool, &'static str> {
@@ -347,6 +352,24 @@ impl Planner<'_> {
     ) -> Result<(Work, Content), &'static str> {
         let from_image = matches!(from.resource, Resource::Image { .. });
         let to_image = matches!(to.resource, Resource::Image { .. });
+        if let Resource::Image { surface, .. } = to.resource
+            && surface.aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+        {
+            // A's ordered version of the current native plane can be read
+            // in place. A byte upload or same-address color image cannot
+            // initialize this plane. D and F must import those through the
+            // depth contract and publish the current plane before retry.
+            let valid = match (surface.aspect, source.content) {
+                (_, Content::Native) => true,
+                (vk::ImageAspectFlags::DEPTH, Content::Clear(ClearValue::Depth(_))) |
+                (vk::ImageAspectFlags::STENCIL, Content::Clear(ClearValue::Stencil(_))) => true,
+                _ => false,
+            };
+            if valid && same_image_region(from, to) {
+                return Ok((Work::Direct, source.content));
+            }
+            return Err("target_depth_storage_changed");
+        }
         if from_image && to_image && same_image_region(from, to) {
             return Ok((Work::Direct, source.content));
         }
@@ -507,7 +530,9 @@ impl Planner<'_> {
             bytes,
             ..version.region
         };
-        if from.resource == to.resource {
+        if from.resource == to.resource || same_image_span(from.resource, to.resource) {
+            // Revalidate the smaller read even if its producer was recorded
+            // through a different view of this incarnation.
             from = Region { bytes, ..to };
         } else if let (Resource::Image { .. }, Resource::Image { .. }, Some(rect)) =
             (from.resource, to.resource, to.rect)

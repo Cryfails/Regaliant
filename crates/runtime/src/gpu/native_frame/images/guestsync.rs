@@ -2157,6 +2157,7 @@ mod tests {
             target.image = vk::Image::from_raw(12);
             target.format = vk::Format::R32_UINT;
             (target.width, target.height) = (2560, 1440);
+            target.incomplete = true;
             let mut images = GuestDepthFixture(CensusImages::with_diagnostics());
             images.track_writers();
             images.retirement.live_retire = true;
@@ -2182,9 +2183,9 @@ mod tests {
             let mut io = Io { arena: &OrderedFills(3), rec: &mut recorder, holes: &mut Sink };
             assert_eq!(images.refill_run(&mut io, base, pending), Err(name::IMAGE_TWO_HOMES));
             assert!(recorder.0.is_empty());
-            let pending = plan(&images);
+            let words = [(base >> 8) as u32, 0xc140_0000, 0x0167_c27f, 0xd1b0_0204, 3, 0x0070_0000, 0, 0];
             let mut io = Io { arena: &OrderedFills(4), rec: &mut recorder, holes: &mut Sink };
-            images.refill_run(&mut io, base, pending).unwrap();
+            images.refill_for_texture(&mut io, &words, false, ImageUses { fetch: true, ..ImageUses::default() }, None).unwrap();
             assert_eq!(recorder.0, [(0, 0, 4, 0)]);
             assert!((0..4).all(|layer| images.contents.ledger.cover_full(&(base, 0, layer))));
             images.contents.ledger.record_levels(overlap, 0, 0, (0, 1));
@@ -2192,6 +2193,104 @@ mod tests {
             assert_eq!(images.refill_clear_word(&OrderedFills(4), cell(3)), Some(0));
             images.memory_written(GuestRange { base: cell(3).base, len: 4 });
             assert_eq!(images.refill_clear_word(&OrderedFills(4), cell(3)), None);
+        }
+
+        pub(crate) fn package_c_volume_refill(
+            full: Vec<(u32, CoverRect)>, shortened: Vec<(u32, CoverRect)>, uncovered: Vec<(u32, CoverRect)>,
+        ) {
+            let words = [(BASE >> 8) as u32, 0xc140_0000, 0x0005_8009, 0xa090_0004, 8, 0x0070_0000, 0, 0];
+            let usage = ImageUses { store: true, ..ImageUses::default() };
+            let spec = texture_spec_view(&words, false, usage, true).unwrap();
+            assert_eq!((spec.t.width, spec.t.height, spec.depth), (40, 23, 9));
+            let mut volume = entry(BASE, spec.layout.unwrap(), 1, 1);
+            volume.format = spec.format;
+            (volume.width, volume.height, volume.depth, volume.volume, volume.dcc) = (40, 23, 9, true, true);
+            let mut images = CensusImages::with_diagnostics();
+            images.surf_insert(BASE, volume);
+            images.refill_mark_cells(BASE, &BTreeSet::from([(0, 0)]));
+            let mut rec = ClearRecorder::default();
+            let mut io = Io { arena: &OrderedFills(0), rec: &mut rec, holes: &mut Sink };
+            for partial in [shortened, uncovered] {
+                images.refill_overwrite(&words, &|| partial.clone());
+                assert!(images.refills.refill.armed.is_empty());
+                assert_eq!(images.refill_for_texture(&mut io, &words, true, usage, None), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+                images.refill_overwritten(BASE, 0, &|| partial.clone());
+                assert!(images.refill_view_owed(BASE, (0, 0), (0, 1)));
+            }
+            // A read/write binding gets no arming from the dispatch proof.
+            assert_eq!(images.refill_for_texture(&mut io, &words, true, usage, None), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+            images.refill_overwrite(&words, &|| full.clone());
+            assert_eq!(images.refills.refill.armed, [(BASE, 0, 0)]);
+            images.refill_for_texture(&mut io, &words, true, usage, None).unwrap();
+            assert!(images.refill_view_owed(BASE, (0, 0), (0, 1)));
+            images.refill_overwritten(BASE, 0, &|| full.clone());
+            assert!(!images.refill_view_owed(BASE, (0, 0), (0, 1)));
+            assert!(rec.0.is_empty());
+        }
+
+        pub(crate) fn package_c_attachment_refill(fog: bool) {
+            use crate::gpu::native_frame::resource::{Batch, Coverage, ImageId, Operation, Region, Resource, Timeline, WriteDeclaration};
+            let mut images = GuestDepthFixture(CensusImages::with_diagnostics());
+            let (format, width, height, layers) = if fog { (71, 214, 120, 72) } else { (20, 2560, 1440, 4) };
+            let layout = layout_of(27, format, width, height, 1, layers);
+            let offset = if fog { layout.slice_size * 48 } else { 0x8f0000 };
+            let mut prior = entry(BASE, layout, 1, layers);
+            prior.format = if fog { vk::Format::R16G16B16A16_SFLOAT } else { vk::Format::R32_UINT };
+            (prior.width, prior.height) = (width, height);
+            images.surf_insert(BASE, prior);
+
+            let base = BASE + offset;
+            let layout = layout_of(27, 71, 1280, 720, 1, 1);
+            let mut target = entry(base, layout, 1, 1);
+            target.image = vk::Image::from_raw(12);
+            target.format = vk::Format::R16G16B16A16_SFLOAT;
+            (target.width, target.height, target.dcc) = (1280, 720, true);
+            let (start, end) = target.cell_span(0, 0).unwrap();
+            images.surf_insert(base, target);
+            images.refill_mark_cells(base, &BTreeSet::from([(0, 0)]));
+
+            let extent = vk::Extent3D { width: 1280, height: 720, depth: 1 };
+            let surface = Surface {
+                base, image: vk::Image::from_raw(12), view: vk::ImageView::from_raw(13),
+                format: vk::Format::R16G16B16A16_SFLOAT, extent,
+                aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR,
+            };
+            let at = At { queue: 0, submit: 1, packet: 4, seq: 1 };
+            images.set_command(at.cmd());
+            let mut rec = ClearRecorder::default();
+            let mut io = Io { arena: &OrderedFills(0), rec: &mut rec, holes: &mut Sink };
+            let mut output = WriteDeclaration {
+                op: Operation { at, batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: io.rec.recording(), ordinal: 0 },
+                output: 0, usage: Use::Color,
+                reach: Region {
+                    resource: Resource::Image {
+                        id: ImageId { logical: 2, incarnation: 2 }, surface, span: Span { base, lo: 0, hi: 0, first: 0, count: 1 },
+                    },
+                    bytes: GuestRange { base: start, len: end - start }, rect: None, z: None, samples: None,
+                },
+                load: Coverage::None, overwrite: Coverage::Whole,
+            };
+            for (load, overwrite) in [
+                (Coverage::Whole, Coverage::Whole),
+                (Coverage::None, Coverage::Texels { rect: (0, 0, 1279, 720), extent: (1280, 720) }),
+                (Coverage::None, Coverage::Whole),
+            ] {
+                output.load = load;
+                output.overwrite = overwrite;
+                let result = images.refill_for_draw_target_with_overwrite(&mut rdna::seal::Evaluation::off(),
+                    &mut io, base, 0, (0, 1), None, Some(&output));
+                let expected = if load == Coverage::None && overwrite == Coverage::Whole { Ok(()) }
+                    else { Err(name::IMAGE_GUEST_BYTES_COMPRESSED) };
+                assert_eq!(result, expected);
+                assert!(images.refill_view_owed(base, (0, 0), (0, 1)), "binding must not publish pixels");
+            }
+            output.op.recording += 1;
+            assert_eq!(images.refill_for_draw_target_with_overwrite(&mut rdna::seal::Evaluation::off(),
+                &mut io, base, 0, (0, 1), None, Some(&output)), Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
+            images.mark_written_cover_with(base, 0, 0, (0, 1), Must::Whole, false);
+            assert!(!images.refill_view_owed(base, (0, 0), (0, 1)));
+            assert!(images.contents.ledger.cover_full(&(base, 0, 0)));
+            assert!(rec.0.is_empty());
         }
 
         pub(crate) fn package_c_metadata_reads() {

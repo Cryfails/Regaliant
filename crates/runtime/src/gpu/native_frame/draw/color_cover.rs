@@ -101,6 +101,36 @@ impl Overwrite {
     }
 }
 
+/// Before binding, only whole cells are candidates for replacing an old
+/// allocation. A smaller render area may still earn DONT_CARE after binding.
+pub(super) fn replacement_slots(
+    draw: &Draw<'_>, outputs: u8, cover: impl FnOnce() -> Result<reads::Rect, &'static str>,
+) -> u8 {
+    let slots: [Option<Slot>; 8] = std::array::from_fn(|index| {
+        let target = draw.tgt.colors[index]?;
+        (outputs & (1 << index) != 0 && !target.volume && target.swz == 0 && draw.tgt.raster.samples == 1
+            && draw.needed == (0, 0, target.width, target.height))
+            .then_some(Slot { index, image: vk::Image::null(), format: target.format })
+    });
+    if draw.tainted { return 0; }
+    let Ok(pixel) = draw_facts(draw.regs, draw.state, draw.tgt, draw.pixel, draw.writes_sample_mask) else { return 0 };
+    let eligible = slots.into_iter().flatten().fold(0, |mask, slot| {
+        if slot_facts(draw.regs, draw.state, draw.sel, pixel, slot, false).is_ok() {
+            mask | (1 << slot.index)
+        } else {
+            mask
+        }
+    });
+    if eligible == 0 { return 0; }
+    let Ok((x0, y0, x1, y1)) = cover() else { return 0 };
+    let (l, t, r, b) = draw.needed;
+    if x0 <= i64::from(l) && y0 <= i64::from(t) && x1 >= i64::from(r) && y1 >= i64::from(b) {
+        eligible
+    } else {
+        0
+    }
+}
+
 /// One bound, uncleared colour slot of the instance.
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_frame) struct Slot {
@@ -435,6 +465,35 @@ mod tests {
             let p = self.run();
             if p.overwrite.has(0) { None } else if p.draw != name::PROVED { Some(p.draw) } else { p.slots[0] }
         }
+
+        fn replacements(&self, outputs: u8) -> u8 {
+            let draw = Draw { regs: &self.regs, state: &self.state, tgt: &self.tgt, sel: ColorSelect::of(&self.regs, 0xFF),
+                pixel: self.pixel.as_ref(), writes_sample_mask: self.sample_mask, tainted: self.tainted, needed: self.needed };
+            replacement_slots(&draw, outputs, || self.cover)
+        }
+    }
+
+    #[test]
+    fn w5_replacement_keeps_each_export_and_rejects_kill_and_partial_coverage() {
+        let mut r = Rig::new(RGBA16F);
+        r.tgt.colors[1] = Some(ColorTarget { slot: 1, base: 0x20_0000, ..target(vk::Format::R8G8B8A8_UNORM) });
+        r.state.colors[1].write_mask = vk::ColorComponentFlags::RGBA;
+        r.pixel = Some(StageCover::Pixel(Ok(Pixel::default().test_export(0, false, 15).test_export(1, false, 15))));
+        assert_eq!(r.replacements(3), 3);
+
+        r.state.colors[1].write_mask = vk::ColorComponentFlags::R;
+        assert_eq!(r.replacements(3), 1);
+        assert_eq!(r.replacements(2), 0);
+
+        set(&mut r.regs, 0x2880C, 1 << 6);
+        assert_eq!(r.replacements(3), 0);
+        set(&mut r.regs, 0x2880C, 0);
+
+        r.cover = Ok((0, 0, 64, 63));
+        assert_eq!(r.replacements(3), 0);
+        r.cover = Ok(FULL);
+        r.needed = (0, 0, 64, 63);
+        assert_eq!(r.replacements(3), 0);
     }
 
     #[test]

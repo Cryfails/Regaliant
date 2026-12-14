@@ -4938,6 +4938,7 @@ struct Group {
     targets: Targets,
     colors: Vec<Option<Surface>>,
     color_clears: [Option<super::images::ColorClearJob>; 8],
+    replacement_slots: u8,
     color_end: Option<Arc<color_pass::End>>,
     color_diagnostic: bool,
     depth: Option<Surface>,
@@ -5244,6 +5245,11 @@ fn reserve_draw_writes(
             let read = color_pass::Read { surface, level: target.mip, layers: (target.first_layer(), target.layers_of(layers)), samples: targets.raster.samples };
             let overwrite = end.map_or(Must::Nothing, |end| end.first_cover(at, &read));
             writes.image(cx, cb, op, slot as u32, Use::Color, read, Some(area), overwrite, Content::Native)?;
+            if end.is_some_and(|end| end.first == at) && read.level == 0 && read.layers == (0, 1) && read.samples == 1
+                && let Some(range) = cx.images.live_view_layer(surface, 0, read.layers)
+            {
+                cx.io.rec.reserve_color(cb, surface, range);
+            }
         }
         if let (Some(surface), Some(depth)) = (group.depth, targets.depth) {
             for (plane, write) in [(vk::ImageAspectFlags::DEPTH, facts.z_write || facts.clear_z), (vk::ImageAspectFlags::STENCIL, facts.s_write || facts.clear_s)] {
@@ -5262,6 +5268,8 @@ fn reserve_draw_writes(
     shader_stores(group, pair, rasterizer_discard, |output, destination, read_old| {
         match destination {
             ShaderStoreWrite::Image(read) => {
+                // Resource access alone does not prove coordinates or coverage.
+                // The declaration also preserves any texels the shader may leave untouched.
                 writes.image_access(cx, cb, op, output, Use::Write, read, None, Must::Nothing, Content::Native, read_old)
             }
             ShaderStoreWrite::Buffer(bytes, buffer) => {
@@ -10633,12 +10641,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             if image_jobs {
                 cx.io.rec.sync_unbounded_images(storage_jobs);
             }
-            let mut begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
+            let ordinary = back.is_none() && !tess && mesh.is_none() && !pair.copy && !color_suppressed
+                && program.geometry.is_none() && program.generated == super::issue::seam::Generated::No
+                && shaders.fragment != vk::ShaderEXT::null()
+                && locations.as_deref().is_none_or(|map| map.iter().copied().eq(0..tgt.color_count() as u32));
+            let replacements = if ordinary && job_count == 0 {
+                self.color_replacements(cx, regs, issue, c.num_instances, &state, tgt, sel, pair, area)
+            } else {
+                0
+            };
+            let mut begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, (*at, replacements), evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
             // An image the draw reads and renders on one cell was marked for the feedback loop (`ImageStore::want_feedback`): its next bind of the target
             // makes it again with the usage bit, so the draw is prepared once more. A second remake request is the named refusal (the bit was not given).
             if begun == Err(refusal::FEEDBACK_REMAKE) {
                 let _ = cx.images.refill_watch_end();
-                begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
+                begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, (*at, 0), evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
             }
             // A surface one fetch of the draw held was replaced by a later fetch (a read of the same memory in another shape, a twin made, a
             // plane taken) or by another queue's call: the recorder refused its handle by name (`imagelife::Refuse::Buried`) when the group's uses
@@ -10646,7 +10663,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // draw is prepared once more and every target and texture is fetched again, as for the feedback remake above. A second refusal stays.
             if reshape_reprepare::asked(&begun) {
                 let _ = cx.images.refill_watch_end();
-                begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
+                begun = self.prepare_group::<OBSERVE>(cx, regs, tgt, facts, &needs, &uses, (cb, rec0), pair, &v_items, &p_items, job_count == 0, program.bindless, depth_draw.map(|(d, _)| d), area, (*at, 0), evidence.as_deref_mut(), shadow.as_deref_mut(), watch);
             }
             // A resolve that was refused keeps no list of its image uses (the watch stops with it, not at the next frame).
             if begun.is_err() {
@@ -11822,6 +11839,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let track_writes = self.publish_writes && !cx.unrun.tainted_now() && !tess
             && scratch_run.is_none()
             && [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().all(|stage| stage.unbounded_store.is_none());
+        if self.publish_writes && !cx.unrun.run_all() && !cx.unrun.tainted_now() {
+            let group = self.group.as_ref().expect("a group is prepared");
+            reads::pin_draw_images(cx, *at, group, pair, &v_items, &p_items, rasterizer_discard)?;
+        }
         if let Some((proof, _)) = &lookup {
             if !track_writes {
                 return Err("draw_lookup_outputs_unproven");
@@ -11942,8 +11963,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     table_recording.as_mut(), shadow.as_deref_mut(), *at);
             }
         }
-        if track_writes {
-            self.draw_writes.finish_checked(cx, cb, lookup.as_ref().map(|(_, result)| result))?;
+        if let Some(why) = cx.io.rec.failed() {
+            self.draw_writes.cancel(cx.io.rec);
+            return Err(why);
         }
         let group = self.group.as_mut().expect("a group is open");
         if let (Some(draw), Some(surface)) = (group.depth_draw, group.depth) {
@@ -11979,6 +12001,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     rect_to_taint(scissor), overwrites.as_ref(), proved, cx.unrun.tainted_now());
             }
         }
+        let mut recorded_colors = color_pass::RecordedColors::default();
         if let Some(end) = group.color_end.as_ref().filter(|_| !rasterizer_discard && !cx.unrun.tainted_now()) {
             let writes: [Option<color_pass::Read>; 8] = std::array::from_fn(|i| {
                 if color_outputs & (1 << i) == 0 {
@@ -11997,7 +12020,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     cx.images.arm_color_word(regs, i as u32, (compr, en, words), color_cover);
                 }
             }
-            cx.images.record_color_stores(&writes[..group.colors.len()], end, *at);
+            if track_writes {
+                recorded_colors.record(cx, cb, &writes[..group.colors.len()], end, *at);
+            } else {
+                cx.images.record_draw_stores(cx.io.rec, cb, &writes[..group.colors.len()], end, *at);
+            }
             cx.images.disarm_color_words();
             // ALIAS-08: a recorded draw with DCC on writes its compression words over its DCC range.
             for (i, w) in writes[..group.colors.len()].iter().enumerate() {
@@ -12005,6 +12032,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                     cx.images.target_meta_written(regs, i as u32);
                 }
             }
+        }
+        if track_writes {
+            if let Err(why) = self.draw_writes.stamp_colors(cx.io.rec, &recorded_colors) {
+                self.draw_writes.cancel(cx.io.rec);
+                return Err(why);
+            }
+            self.draw_writes.finish_checked(cx, cb, lookup.as_ref().map(|(_, result)| result))?;
+            recorded_colors.publish(cx.io.rec, cb);
         }
         if let Some(d) = group.depth.filter(|_| facts.z_write || facts.s_write || facts.clear_z || facts.clear_s) {
             let (level, layers) = super::images::depth_target_spec(regs).map_or((0, (0, 1)), |t| (t.mip, (t.slice, t.slice_count)));
@@ -12289,7 +12324,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
     fn prepare_group<const OBSERVE: bool>(
         &mut self, cx: &mut Ctx<'_>, regs: &Regs, tgt: &Targets, facts: &DsFacts, needs: &[UseKey], uses: &[(UseKey, BufRef, Use)], seen: (vk::CommandBuffer, u64),
         pair: &StagePair, v_items: &[Item], p_items: &[Item], no_jobs: bool, bindless: bool, depth_draw: Option<DepthDraw>, area: super::images::CoverRect,
-        evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
+        replacements: (At, u8), evidence: Option<&mut allwhy::Evidence>, mut shadow: Option<&mut DrawVisit<'_>>, watch: impl RangeWatch,
     ) -> Result<vk::CommandBuffer, &'static str> {
         let (cb, rec0) = seen;
         // Whether the device offers the attachment feedback loop (`Capabilities::attachment_feedback_loop`).
@@ -12298,12 +12333,20 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         cx.images.refill_watch_begin();
         let mut colors = Vec::with_capacity(tgt.color_count());
         let mut color_clears = [None; 8];
+        let mut replacement_slots = 0;
         // A clear needed by a descriptor or alias read has to be recorded before that use.
         let defer_color = no_jobs && !bindless && !needs.iter().any(|n| matches!(n, UseKey::Texture(_) | UseKey::StorageTexture(_)));
         let begin = defer_color.then_some((area, tgt.layered.unwrap_or(1)));
         for (slot, decoded) in tgt.colors[..tgt.color_count()].iter().enumerate() {
-            if decoded.is_some() {
-                let bound = bind_draw_color::<OBSERVE>(cx, regs, slot as u32, begin, shadow.as_deref_mut());
+            if let Some(target) = decoded {
+                let mut bind = || bind_draw_color::<OBSERVE>(cx, regs, slot as u32, begin, shadow.as_deref_mut());
+                let bound = if replacements.1 & (1 << slot) != 0 {
+                    let (bound, used) = color_pass::bind_replacement(regs, replacements.0, *target, bind);
+                    if used { replacement_slots |= 1 << slot; }
+                    bound
+                } else {
+                    bind()
+                };
                 if let (Err(why), Some(d)) = (&bound, decoded) {
                     alias_draw::failed(&cx.unrun, why, "color_bind", d.base, None, None);
                     super::live::trace_attachment(why, "color_bind", d.base, d.mip, (d.first_layer(), d.layers_of(tgt.layered.unwrap_or(1))));
@@ -12341,7 +12384,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             (None, None)
         };
         let mut grown = cx.images.grown();
-        let mut g = Group { vrs: None, vrs_tried: false, cb, rec: rec0, rendering: false, overlay_pass: None, area, targets: *tgt, colors, color_clears, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), shared: Vec::new(), feedback: Vec::new(), loop_optimal: loop_on && self.dev.caps().feedback_loop_optimal, depth_loop: vk::ImageAspectFlags::empty(), feedback_t: Vec::new(), depth_general: false, depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, copy: None, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new(), depth_scratch: None, window: Vec::new() };
+        let mut g = Group { vrs: None, vrs_tried: false, cb, rec: rec0, rendering: false, overlay_pass: None, area, targets: *tgt, colors, color_clears, replacement_slots, color_end: None, color_diagnostic: false, depth, depth_draw, depth_written: None, depth_clear, textures: Vec::new(), shared: Vec::new(), feedback: Vec::new(), loop_optimal: loop_on && self.dev.caps().feedback_loop_optimal, depth_loop: vk::ImageAspectFlags::empty(), feedback_t: Vec::new(), depth_general: false, depth_read: Vec::new(), depth_sampled: vk::ImageAspectFlags::empty(), copied: Vec::new(), form: DepthForm::Attachment, copy: None, storage: Vec::new(), samplers: Vec::new(), buffers: Vec::new(), declared: Vec::new(), table_failed: Vec::new(), index: None, locations: None, refill: Vec::new(), depth_scratch: None, window: Vec::new() };
         // A depth or stencil copy reads a plane of the draw's own depth attachment: its sampled view, and the plane marked sampled so the group holds it read-only.
         if pair.copy {
             dbcopy::bind_view(&mut *cx.images, regs, tgt, &mut g)?;
@@ -12711,6 +12754,34 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         Ok(cb_now)
     }
 
+    /// Bind-time proof for an ordinary draw whose shader, raster state and
+    /// vertex positions alone establish a whole-cell overwrite.
+    fn color_replacements(&mut self, cx: &Ctx<'_>, regs: &Regs, issue: &Issue, instances: u32,
+        state: &EmitState, tgt: &Targets, sel: ColorSelect, pair: &StagePair, area: super::images::CoverRect,
+    ) -> u8 {
+        if !self.publish_writes || tgt.color_count() == 0 || tgt.depth.is_some() || cx.unrun.run_all()
+            || cx.unrun.tainted_now() || cx.unrun.unknown() != 0 || !matches!(issue, Issue::Auto(3..=6))
+            || instances != 1 || pair.vertex.writes_memory != Some(false)
+        {
+            return 0;
+        }
+        let Some(pixel) = pair.pixel.as_ref().filter(|p| p.writes_memory == Some(false) && !p.writes_sample_mask) else { return 0 };
+        if tgt.colors.iter().flatten().all(|target| area != (0, 0, target.width, target.height)) {
+            return 0;
+        }
+        let deferred = if matches!((&pair.vertex.cover, &pixel.cover), (StageCover::Deferred, StageCover::Deferred)) {
+            self.stages.color_opening_cover(pair)
+        } else {
+            None
+        };
+        let (vs, ps) = deferred.as_ref().map_or((&pair.vertex.cover, &pixel.cover), |(vs, ps)| (vs, ps));
+        let draw = color_cover::Draw { regs, state, tgt, sel, pixel: Some(ps), writes_sample_mask: pixel.writes_sample_mask,
+            tainted: false, needed: area };
+        color_cover::replacement_slots(&draw, color_outputs(state, None, tgt.color_count()), || {
+            cover_of_stages(pair, vs, Some(ps), regs, issue, instances, state, tgt, false, None)
+        })
+    }
+
     /// The uncleared colour slots of the instance about to open that this draw overwrites whole (`color_cover::prove`), recorded in the
     /// census by the name of the first fact that failed. Run once per rendering instance, only when such a slot is bound: the draw's cover
     /// rectangle is the depth path's `proved` when it made one, else `cover_of`. The live opening can evaluate typed position fetches
@@ -12915,6 +12986,18 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
             }
         }
+        for (slot, read) in reads.iter().enumerate().filter(|(slot, _)| g.replacement_slots & (1 << slot) != 0) {
+            let Some(read) = read else { return Err("draw_attachment_replacement_changed") };
+            let target = tgt.colors[slot].ok_or("draw_attachment_replacement_changed")?;
+            let whole = (0, 0, target.width, target.height);
+            if read.surface.base != target.base || read.surface.format != target.format
+                || (read.surface.extent.width, read.surface.extent.height, read.surface.extent.depth) != (target.width, target.height, 1)
+                || read.surface.aspect != vk::ImageAspectFlags::COLOR || area != whole
+                || (!overwrite.has(slot) || !overwrite.holds(whole)) && g.color_clears[slot].is_none()
+            {
+                return Err("draw_attachment_replacement_changed");
+            }
+        }
         let preferred = if g.depth.is_none() && g.colors.iter().any(Option::is_some) {
             tgt.area().map_or(area, |(w, h)| (0, 0, w, h))
         } else {
@@ -12953,6 +13036,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let loads = std::array::from_fn::<_, 8, _>(|i| {
             reads[i].filter(|_| colors.get(i).is_some_and(|entry| entry.is_some_and(|(_, op)| op == ColorLoad::Load)))
         });
+        if self.publish_writes && !cx.unrun.run_all() && !cx.unrun.tainted_now() {
+            color_pass::pin_loads(cx, at, &loads, area)?;
+        }
         let mut views = PassViews {
             area,
             layers,

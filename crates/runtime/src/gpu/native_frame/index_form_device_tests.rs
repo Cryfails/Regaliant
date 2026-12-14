@@ -36,6 +36,7 @@ fn base(src: u64, form: u32, count: u32, flags: u32, src_stride: u32, dst_stride
 #[test]
 #[ignore]
 fn index_form_device_runs_every_index_and_record_form_under_the_validation_layer() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     assert!(std::env::var("DS_VK_VALIDATION").is_ok(), "run with DS_VK_VALIDATION=1 (and VK_ADD_LAYER_PATH): without the layer the test proves nothing");
     let _one_stream = super::bindless::one_stream();
     crate::gpu::vk::init().unwrap();
@@ -242,6 +243,7 @@ fn scan_phase(
 #[test]
 #[ignore]
 fn index_scan_device_runs_both_phases_under_the_validation_layer() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     assert!(std::env::var("DS_VK_VALIDATION").is_ok(), "run with DS_VK_VALIDATION=1 (and VK_ADD_LAYER_PATH): without the layer the test proves nothing");
     let _one_stream = super::bindless::one_stream();
     crate::gpu::vk::init().unwrap();

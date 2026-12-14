@@ -201,7 +201,7 @@ pub(super) fn watch<D: ImageDiagnostics>(images: &NativeImages<D>, b: u64, marks
     let Some(span) = v.cell_span(victim.1, victim.2) else { return };
     let full = if second.is_some() { full } else { ledger.cover_full(&victim) };
     let cut = Cut { victim, span, recorded, full, writer, extent, ran, whole, path,
-        held: family_of(e), held_range: e.range, compressed: e.dcc, storage: None };
+        held: family_of(e), held_range: e.range, compressed: e.compressed(), storage: None };
     if second.is_some() {
         SECOND_PENDING.with(|pending| keep_cut(pending, ledger.cmd, cut, true));
     } else if PENDING.with(|pending| keep_cut(pending, ledger.cmd, cut, false)) {

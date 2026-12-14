@@ -486,17 +486,21 @@ pub(super) trait RunUploader {
     fn copy_into(&mut self, rec: &mut dyn Recorder, dst: BufRef, bytes: &[u8]) -> Result<(), &'static str>;
 }
 
-/// The Vulkan `RunUploader`: a host-visible staging buffer, one vkCmdCopyBuffer into the destination buffer on `cb`, and the staging
-/// handed to `hold` (the image store's `hold`, which frees it once a submit has completed). Vulkan, vkCmdCopyBuffer: the destination
-/// needs `TRANSFER_DST` usage and the region must lie inside both buffers; the copy is ordered against other uses by the barrier
-/// `Recorder::buffer_use(.., TransferDst)` records.
+/// The Vulkan `RunUploader`: the bytes go into the lane's staging ring (`StagingRing`, a host-visible buffer made once and reused by
+/// every frame of the lane), then one vkCmdCopyBuffer into the destination buffer on `cb`. A copy the ring cannot take (larger
+/// than the ring, or the ring is full for this frame) gets a one-off buffer that the ring frees when the frame is complete. Vulkan,
+/// vkCmdCopyBuffer: the destination needs `TRANSFER_DST` usage and the region must lie inside both buffers; the copy is ordered
+/// against other uses by the barrier `Recorder::buffer_use(.., TransferDst)` records. The CPU writes the staging bytes before the
+/// submit that reads them (host writes made before vkQueueSubmit are visible to it, and the memory is coherent), and the ring starts
+/// over only when the frame that read them is complete (`Resolver::reset`).
 #[allow(dead_code)] // Built by the dispatch and draw recorders in part B (compute.rs, draw/color_pass.rs).
 pub(super) struct StagedCopy<'a> {
     /// The command buffer the read being pinned is recorded into.
     pub cb: vk::CommandBuffer,
     pub cp_pending: &'a dyn Fn(u64, u64) -> bool,
     pub in_place: &'a dyn Fn(&RecordedWrite) -> bool,
-    pub hold: &'a mut dyn FnMut(vk::Buffer, vk::DeviceMemory, u64),
+    /// The lane's ring (`Resolver::staging`): one for each frame slot, because each slot has its own resolver.
+    pub ring: &'a mut StagingRing,
 }
 
 impl RunUploader for StagedCopy<'_> {
@@ -523,18 +527,168 @@ impl RunUploader for StagedCopy<'_> {
         if rec.cmd() != self.cb {
             return Err("cp_recording_changed");
         }
-        let c = ctx();
-        let (staging, memory, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+        let (staging, at, ptr) = self.ring.place(size)?;
+        // SAFETY: `place` returned a mapping of at least `size` bytes that nothing else uses until the frame is complete, and `bytes`
+        // does not overlap it.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+        let copy = [vk::BufferCopy { src_offset: at, dst_offset: dst.offset, size }];
+        // SAFETY: `cb` is the open command buffer of the recorder (checked above); both buffers live until the frame is complete.
+        unsafe { ctx().device.cmd_copy_buffer(self.cb, staging, dst.buffer, &copy) };
+        Ok(())
+    }
+}
+
+/// Bytes a staging ring aims at: 8 MiB, the size of the lane's ring of indirect arguments (`ARGS_RING_BYTES`).
+const STAGING_RING_TARGET: u64 = 8 << 20;
+/// A ring smaller than this is not made: every copy then takes a one-off buffer (a device that offers so little host memory).
+const STAGING_RING_MIN: u64 = 256 << 10;
+/// The ring takes at most one in this many bytes of the smallest host-visible heap.
+const STAGING_RING_HEAP_SHARE: u64 = 64;
+
+/// The size of a staging ring for a device, from what the device reports (`mem_props`, `limits`) and nothing else: the target, at
+/// most `1/STAGING_RING_HEAP_SHARE` of the smallest heap a host-visible, coherent memory type lives in, cut down to a multiple of the
+/// device's optimal copy offset alignment (and 16). Zero when the result is under `STAGING_RING_MIN` or the device has no such
+/// memory type: the lane then has no ring and every copy takes a one-off buffer.
+pub(super) fn staging_ring_bytes(mem: &vk::PhysicalDeviceMemoryProperties, limits: &vk::PhysicalDeviceLimits) -> u64 {
+    let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let heap = mem.memory_types[..(mem.memory_type_count as usize).min(mem.memory_types.len())]
+        .iter()
+        .filter(|t| t.property_flags.contains(want) && t.heap_index < mem.memory_heap_count)
+        .map(|t| mem.memory_heaps[t.heap_index as usize].size)
+        .min();
+    let Some(heap) = heap else { return 0 };
+    let align = limits.optimal_buffer_copy_offset_alignment.max(16).next_power_of_two();
+    let bytes = STAGING_RING_TARGET.min(heap / STAGING_RING_HEAP_SHARE) / align * align;
+    if bytes < STAGING_RING_MIN { 0 } else { bytes }
+}
+
+/// The ring's bookkeeping, with no device: a circular allocator over `capacity` bytes. Offsets grow without bound (`head` is where the
+/// next allocation starts, `tail` is the oldest byte still in use) and the place of an allocation is its offset modulo the capacity;
+/// an allocation never straddles the end (the bytes up to the end are skipped, and count as used until reclaimed). Every allocation
+/// carries the serial of the batch that reads it, and `retire_through(serial)` gives back what batches up to that serial used, in
+/// order. With nothing in use the ring starts over at zero.
+#[derive(Default, Debug)]
+pub(super) struct RingState {
+    capacity: u64,
+    head: u64,
+    tail: u64,
+    /// Per serial, where its first allocation starts and the offset just past its last one, oldest first.
+    live: std::collections::VecDeque<(u64, u64, u64)>,
+}
+
+impl RingState {
+    pub(super) fn new(capacity: u64) -> RingState {
+        RingState { capacity, ..RingState::default() }
+    }
+
+    /// A place of `size` bytes, starting at a multiple of `align` (a power of two) inside the ring, for `serial`, or None when `size`
+    /// is zero or over the capacity, or the ring has no room left until something is retired. A serial lower than the last one given
+    /// counts as the last. Returns the place's byte offset in the ring.
+    pub(super) fn alloc(&mut self, size: u64, align: u64, serial: u64) -> Option<u64> {
+        if size == 0 || size > self.capacity || !align.is_power_of_two() {
+            return None;
+        }
+        let lap = self.head - self.head % self.capacity;
+        let aligned = (self.head % self.capacity).checked_next_multiple_of(align)?;
+        // A place that would straddle the end starts the next lap.
+        let (base, at) = if aligned.checked_add(size)? > self.capacity { (lap.checked_add(self.capacity)?, 0) } else { (lap, aligned) };
+        let start = base.checked_add(at)?;
+        let end = start.checked_add(size)?;
+        if end - self.tail > self.capacity {
+            return None;
+        }
+        self.head = end;
+        match self.live.back_mut() {
+            Some((s, _, e)) if *s >= serial => *e = end,
+            _ => self.live.push_back((serial, start, end)),
+        }
+        Some(at)
+    }
+
+    /// Gives back everything used by batches up to and including `serial`.
+    pub(super) fn retire_through(&mut self, serial: u64) {
+        while self.live.front().is_some_and(|l| l.0 <= serial) {
+            self.live.pop_front();
+        }
+        if let Some(&(_, start, _)) = self.live.front() {
+            self.tail = start;
+        } else {
+            self.head = 0;
+            self.tail = 0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn used(&self) -> u64 {
+        self.head - self.tail
+    }
+}
+
+/// One lane's staging ring for uploads of bytes the CPU wrote (`StagedCopy`): one host-visible, coherent `TRANSFER_SRC` buffer made at
+/// the first copy, sized from the device (`staging_ring_bytes`) and kept for the life of the lane. A resolver exists for each frame slot
+/// of a lane, so there is one ring for each slot. The slot's frame is complete before `reset`, and only then are its places reused.
+/// A copy larger than the ring, or one that finds the ring full for this frame, takes a one-off buffer, freed at the next `reset`. So a
+/// buffer the CPU rewrites each frame costs a ring write and a copy, and no allocation.
+#[derive(Default)]
+pub(super) struct StagingRing {
+    buffer: Option<(Buf, Mapped)>,
+    state: RingState,
+    /// Tried once: a lane whose ring could not be made (or whose device offers too little) does not try again.
+    tried: bool,
+    /// The frame's serial; every place of one frame carries it.
+    serial: u64,
+    one_off: Vec<Buf>,
+}
+
+impl StagingRing {
+    /// A host-visible place of `size` bytes: (buffer, byte offset, mapped address of the place).
+    fn place(&mut self, size: u64) -> Result<(vk::Buffer, u64, *mut u8), &'static str> {
+        if !self.tried {
+            self.tried = true;
+            let c = ctx();
+            let bytes = staging_ring_bytes(&c.mem_props, &c.limits);
+            if bytes != 0 {
+                match c.host_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC) {
+                    Ok((b, m, p)) => {
+                        self.buffer = Some(((b, m, 0), Mapped(p)));
+                        self.state = RingState::new(bytes);
+                    }
+                    Err(e) => crate::warn!("native resolve: staging ring {bytes} bytes: {e}"),
+                }
+            }
+        }
+        if let Some(((buffer, _, _), mapped)) = &self.buffer {
+            if let Some(at) = self.state.alloc(size, 16, self.serial) {
+                // SAFETY: `at + size` lies inside the mapping (`alloc` keeps a place inside the capacity).
+                return Ok((*buffer, at, unsafe { mapped.0.add(at as usize) }));
+            }
+        }
+        let (b, m, p) = ctx().host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
             crate::warn!("native resolve: owned upload staging {size} bytes: {e}");
             super::images::name::IMAGE_UPLOAD
         })?;
-        // SAFETY: `host_buffer` returned a mapping of at least `size` bytes, and `bytes` does not overlap it.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
-        let copy = [vk::BufferCopy { src_offset: 0, dst_offset: dst.offset, size }];
-        // SAFETY: `cb` is the open command buffer of the recorder (checked above); both buffers live until the batch is done.
-        unsafe { c.device.cmd_copy_buffer(self.cb, staging, dst.buffer, &copy) };
-        (self.hold)(staging, memory, size);
-        Ok(())
+        self.one_off.push((b, m, 0));
+        Ok((b, 0, p))
+    }
+
+    /// The frame that read the places is complete: they are free again, and the one-off buffers are freed.
+    pub(super) fn reset(&mut self) {
+        self.state.retire_through(self.serial);
+        self.serial += 1;
+        for b in self.one_off.drain(..) {
+            free(b);
+        }
+    }
+}
+
+impl Drop for StagingRing {
+    fn drop(&mut self) {
+        for b in self.one_off.drain(..) {
+            free(b);
+        }
+        if let Some((b, _)) = self.buffer.take() {
+            free(b);
+        }
     }
 }
 
@@ -2202,6 +2356,8 @@ pub struct Resolver {
     /// `vkCmdDispatchIndirect`): device-local, made at the first use; `args_at` is the next free byte, starting over each frame.
     args: Option<Buf>,
     args_at: u64,
+    /// The ring that carries the CPU's bytes into a buffer a GPU read depends on (`StagedCopy`).
+    staging: StagingRing,
 }
 
 /// Bytes of a lane's ring of indirect arguments: 8 MiB hold 400,000 indexed records; a frame past it is refused by name
@@ -2220,9 +2376,16 @@ impl Resolver {
         self.args_at = 0;
         self.batch = None;
         self.runs_version = 0;
+        self.staging.reset();
         for b in self.retired.drain(..) {
             free(b);
         }
+    }
+
+    /// This lane's staging ring, for a `StagedCopy`.
+    #[allow(dead_code)] // Used by the dispatch and draw recorders in part B.
+    pub(super) fn staging(&mut self) -> &mut StagingRing {
+        &mut self.staging
     }
 
     /// Whether more than half of a ring this lane fills is used (a live engine wraps its rings together, once every batch that
@@ -4537,5 +4700,137 @@ mod n20ia_tests {
                 assert_eq!(resolver.buffer_or_allocation(bytes(GUEST, LEN), true).map(|d| matches!(d, Destination::Unbounded)), answer, "{why}");
             }
         }
+    }
+}
+
+/// Unit BC item 1: the staging ring's bookkeeping and sizing, with no device.
+#[cfg(test)]
+mod n20bc_tests {
+    use super::*;
+
+    fn report(types: &[(vk::MemoryPropertyFlags, u32)], heaps: &[u64]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut m = vk::PhysicalDeviceMemoryProperties::default();
+        m.memory_type_count = types.len() as u32;
+        for (i, (flags, heap)) in types.iter().enumerate() {
+            m.memory_types[i] = vk::MemoryType { property_flags: *flags, heap_index: *heap };
+        }
+        m.memory_heap_count = heaps.len() as u32;
+        for (i, size) in heaps.iter().enumerate() {
+            m.memory_heaps[i] = vk::MemoryHeap { size: *size, flags: vk::MemoryHeapFlags::empty() };
+        }
+        m
+    }
+
+    const HV: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+        vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw() | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw());
+
+    #[test]
+    fn a_place_follows_the_last_and_keeps_its_alignment() {
+        let mut ring = RingState::new(1024);
+        assert_eq!(ring.alloc(40, 16, 1), Some(0));
+        assert_eq!(ring.alloc(8, 16, 1), Some(48));
+        assert_eq!(ring.alloc(16, 16, 1), Some(64));
+        assert_eq!(ring.used(), 80);
+        // Must change nothing: a zero or oversize request, or an align that is not a power of two, takes nothing.
+        assert_eq!(ring.alloc(0, 16, 1), None);
+        assert_eq!(ring.alloc(1025, 16, 1), None);
+        assert_eq!(ring.alloc(8, 12, 1), None);
+        assert_eq!(ring.used(), 80);
+    }
+
+    #[test]
+    fn a_full_ring_refuses_until_a_serial_is_retired_then_wraps() {
+        let mut ring = RingState::new(100);
+        assert_eq!(ring.alloc(40, 16, 1), Some(0));
+        assert_eq!(ring.alloc(40, 16, 2), Some(48));
+        // 88 used, the next 20 would straddle the end: it wraps to 0, which serial 1 still holds.
+        assert_eq!(ring.alloc(20, 16, 3), None);
+        // Serial 1 is done: its 40 bytes are free, the tail of the ring is skipped, and the place is at the start.
+        ring.retire_through(1);
+        assert_eq!(ring.alloc(20, 16, 3), Some(0));
+        // Serial 2 still holds 48..88, so the next place (after 20 at 0, aligned to 32) fits before it only if it is small.
+        assert_eq!(ring.alloc(16, 16, 3), Some(32));
+        assert_eq!(ring.alloc(16, 16, 3), None);
+        // Everything retired: the ring starts over.
+        ring.retire_through(3);
+        assert_eq!(ring.used(), 0);
+        assert_eq!(ring.alloc(100, 16, 4), Some(0));
+        assert_eq!(ring.alloc(1, 16, 4), None);
+    }
+
+    #[test]
+    fn retiring_an_earlier_serial_changes_nothing_and_a_lower_serial_counts_as_the_last() {
+        let mut ring = RingState::new(256);
+        ring.alloc(32, 16, 5).unwrap();
+        ring.alloc(32, 16, 3).unwrap(); // counts as serial 5
+        ring.retire_through(4);
+        assert_eq!(ring.used(), 64);
+        ring.retire_through(5);
+        assert_eq!(ring.used(), 0);
+    }
+
+    /// Live places never overlap, over many wraps, with a mix of sizes (a made-up but fixed sequence).
+    #[test]
+    fn live_places_never_overlap_over_many_wraps() {
+        const CAP: u64 = 1000;
+        let mut ring = RingState::new(CAP);
+        let mut live: Vec<(u64, u64, u64)> = Vec::new(); // serial, at, size
+        let mut x = 12345u64;
+        let (mut serial, mut done) = (1u64, 0u64);
+        let mut wraps = 0;
+        for _ in 0..4000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            match (x >> 33) % 7 {
+                0 => {
+                    // The oldest unfinished serial completes.
+                    done += 1;
+                    ring.retire_through(done);
+                    live.retain(|l| l.0 > done);
+                }
+                1 => serial += 1,
+                _ => {
+                    let size = 1 + (x >> 40) % 300;
+                    if let Some(at) = ring.alloc(size, 16, serial.max(done + 1)) {
+                        assert!(at % 16 == 0 && at + size <= CAP);
+                        for &(_, a, n) in &live {
+                            assert!(at + size <= a || a + n <= at, "{at}+{size} overlaps {a}+{n}");
+                        }
+                        if live.last().is_some_and(|l| l.1 > at) { wraps += 1; }
+                        live.push((serial.max(done + 1), at, size));
+                    }
+                }
+            }
+            assert!(ring.used() <= CAP);
+        }
+        assert!(wraps > 20, "the sequence must wrap ({wraps})");
+    }
+
+    #[test]
+    fn the_ring_is_sized_from_the_devices_own_report() {
+        let limits = vk::PhysicalDeviceLimits { optimal_buffer_copy_offset_alignment: 256, ..Default::default() };
+        // A big host heap: the target.
+        let big = report(&[(HV, 0)], &[16 << 30]);
+        assert_eq!(staging_ring_bytes(&big, &limits), STAGING_RING_TARGET);
+        // A small heap: a 64th of it, cut to the copy alignment.
+        let small = report(&[(HV, 0)], &[100 << 20]);
+        assert_eq!(staging_ring_bytes(&small, &limits), (100 << 20) / 64 / 256 * 256);
+        // The smallest heap of the host-visible, coherent types decides (a BAR window is no place for more).
+        let two = report(&[(HV, 0), (HV | vk::MemoryPropertyFlags::DEVICE_LOCAL, 1)], &[16 << 30, 256 << 20]);
+        assert_eq!(staging_ring_bytes(&two, &limits), (256 << 20) / 64);
+        // Types that are not coherent, or not visible, do not count; with no type at all the lane has no ring.
+        let none = report(&[(vk::MemoryPropertyFlags::HOST_VISIBLE, 0), (vk::MemoryPropertyFlags::DEVICE_LOCAL, 1)], &[16 << 30, 8 << 30]);
+        assert_eq!(staging_ring_bytes(&none, &limits), 0);
+        assert_eq!(staging_ring_bytes(&report(&[], &[]), &limits), 0);
+        // A device that offers too little host memory: no ring, every copy takes a one-off buffer.
+        let tiny = report(&[(HV, 0)], &[8 << 20]);
+        assert_eq!(staging_ring_bytes(&tiny, &limits), 0);
+        // A heap index the report does not hold is ignored, not indexed.
+        let bad = report(&[(HV, 3)], &[16 << 30]);
+        assert_eq!(staging_ring_bytes(&bad, &limits), 0);
+        // The alignment is rounded up to a power of two and is at least 16.
+        let odd = vk::PhysicalDeviceLimits { optimal_buffer_copy_offset_alignment: 0, ..Default::default() };
+        assert_eq!(staging_ring_bytes(&big, &odd) % 16, 0);
+        let huge = vk::PhysicalDeviceLimits { optimal_buffer_copy_offset_alignment: 4 << 20, ..Default::default() };
+        assert_eq!(staging_ring_bytes(&big, &huge), STAGING_RING_TARGET);
     }
 }

@@ -8,6 +8,7 @@ use std::time::Instant;
 #[test]
 #[ignore = "requires a two-compute fixture, a private store root, and Vulkan"]
 fn whole_compute_one_key() {
+    let _device = crate::mem::test_state::DEVICE.lock();
     let fixture = PathBuf::from(std::env::var_os("DS_TWO_COMPUTE_FIXTURE").expect("fixture"));
     let output = PathBuf::from(std::env::var_os("DS_TWO_COMPUTE_ROOT").expect("private root"));
     let key = fs::read_to_string(fixture.join("key.txt")).unwrap();

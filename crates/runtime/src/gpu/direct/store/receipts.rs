@@ -323,6 +323,7 @@ mod tests {
     #[test]
     #[ignore = "reads packaged programs from DS_R4_GAME and needs Vulkan"]
     fn translation_seal_publish_real_pre_raster_stages() {
+        let _device = crate::mem::test_state::DEVICE.lock();
         use super::super::{tests::Temp, tool, vulkan::Sources, wholeset, wholetool};
         crate::gpu::native_pass::direct::device::enable_tool();
         crate::gpu::vk::init().unwrap();

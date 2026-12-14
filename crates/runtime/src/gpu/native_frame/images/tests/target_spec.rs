@@ -377,8 +377,12 @@ fn a_targets_metadata_is_read_from_the_registers_the_game_sets() {
     // Without the pipe alignment bit addrlib's metadata block is `Min(64 KiB block, 12)`: 4 KiB, the pipe aligned size here.
     set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (1 << 24));
     assert_eq!(dcc_bind(&r, slot, &t).size, Ok(0x48000));
-    // A 3D resource stays unproven (the register's RESOURCE_TYPE; the swizzle mode is the target's, tested in `metaclear`).
+    // A 3D resource of the thin 64KB_R_X mode is the 2D rule over its slices (addrlib `HwlComputeDccInfo`: `IsThick` is false for it, so `compressBlkDepth`
+    // is 1 and the extent repeats per slice; `dccextent` tests the rule). This target has one slice, so it is the same 0x48000. A RESOURCE_TYPE no
+    // image type names (3) stays unproven.
     set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (2 << 24) | (1 << 30));
+    assert_eq!(dcc_bind(&r, slot, &t).size, Ok(0x48000));
+    set(&mut r, 0x28EE0 + 4 * slot, (27 << 14) | (3 << 24) | (1 << 30));
     assert_eq!(dcc_bind(&r, slot, &t).size, Err(metaclear::name::EXTENT_UNPROVEN));
 
     let mut r = Regs::new();

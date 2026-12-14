@@ -4861,7 +4861,13 @@ impl LiveShared {
 
     /// The start of a game submission (`LiveCp::before_submission`): the map changes since the last one reach the sparse images; a replay host counts
     /// the save's `mapchg` ranges instead. Nothing moved: two atomic loads and a slice test, no lock.
-    fn sparse_submission(&self, spine: &Arc<Spine>, holes: &Arc<Mutex<HoleLog>>) {
+    ///
+    /// The map work the poll leaves owed is applied here, with the submitting queue's own recorder, inside the same image-store hold that pushed it
+    /// (the order of a draw: recorder, then images, then feed). A native engine orders a residency change at the submission boundary and updates
+    /// its own records before it records any later command, so no store query ever sees a store-wide "maps pending" flag set. `own` is the calling
+    /// queue's recorder; the depth branch below already holds the gfx recorder, which is then the one used (never locked twice). Cost: one recorder
+    /// lock per poll that moved (none when nothing moved), and the apply a texture bind would have made, once, earlier.
+    fn sparse_submission(&self, spine: &Arc<Spine>, holes: &Arc<Mutex<HoleLog>>, own: &Mutex<SpineRecorder>) {
         use super::images::sparse::feed::KernelLog;
         // The fallback names the store noted (route C, once per image) reach the census: one relaxed atomic load.
         if self.pending_maps.notes_waiting() {
@@ -4875,53 +4881,93 @@ impl LiveShared {
         if follow && replay.is_empty() && !self.sparse_gate.moved(&KernelLog) { return; }
         // The poll advances the gate before it returns its pending work. Keep
         // the image lock through publication so a copy cannot slip between.
-        let mut map_store;
         let nonres = |r| Arena::non_resident_spans(&*self.arena, r);
         let gfx = if follow && self.sparse.depth_changes_pending(&KernelLog) {
             self.sparse_graphics.get().and_then(std::sync::Weak::upgrade)
         } else { None };
-        let result = if let Some(gfx) = gfx {
-            // Use the same lock order as a draw, recorder -> images -> feed.
-            // The store remains locked until the destination writes are recorded.
-            let mut recorder = gfx.lock();
-            recorder.begin_call();
-            map_store = self.lock_images();
-            let store = &mut map_store;
-            let slot = recorder.slot;
-            store.0.live_caller(slot);
-            let arena = QueueArena::new(&self.arena, spine, slot);
-            let mut sink = LiveHoles::new(holes.clone());
-            let mut io = Io { arena: &arena, rec: &mut *recorder, holes: &mut sink };
-            let mut before = |change: &super::images::sparse::feed::ImageChange| {
-                if store.0.preserve_sparse_depth(&mut io, change) {
-                    // A batched bind waits submitted writers. A preserve
-                    // batch stranded behind a dependency cannot certify data.
-                    let submitted = spine.flush(slot).is_ok_and(|v| spine.submitted_through(slot) >= v);
-                    if !submitted {
-                        store.0.abandon_sparse_depth();
+        // The recorder first, then the images (a draw's order). The gfx branch's recorder is the one lock; the other branch takes the queue's own.
+        let mut recorder = follow.then(|| submission_recorder(gfx.as_deref(), own));
+        let mut map_store = None;
+        let result = if let Some(recorder) = recorder.as_deref_mut() {
+            let store = map_store.insert(self.lock_images());
+            if gfx.is_some() {
+                // The store remains locked until the destination writes are recorded.
+                recorder.begin_call();
+                let slot = recorder.slot;
+                store.0.live_caller(slot);
+                let arena = QueueArena::new(&self.arena, spine, slot);
+                let mut sink = LiveHoles::new(holes.clone());
+                let mut io = Io { arena: &arena, rec: &mut *recorder, holes: &mut sink };
+                let mut before = |change: &super::images::sparse::feed::ImageChange| {
+                    if store.0.preserve_sparse_depth(&mut io, change) {
+                        // A batched bind waits submitted writers. A preserve
+                        // batch stranded behind a dependency cannot certify data.
+                        let submitted = spine.flush(slot).is_ok_and(|v| spine.submitted_through(slot) >= v);
+                        if !submitted {
+                            store.0.abandon_sparse_depth();
+                        }
                     }
-                }
-            };
-            let result = self.sparse.submission_before_bind(&KernelLog, follow, replay, &nonres, &mut before);
-            result.map(|(mut out, notes)| {
-                let (depth, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut out.changes).into_iter().partition(|ch| ch.depth_tracked);
-                out.changes = rest;
-                store.0.apply_sparse_depth(&mut io, &depth);
-                (out, notes)
-            })
+                };
+                let result = self.sparse.submission_before_bind(&KernelLog, follow, replay, &nonres, &mut before);
+                result.map(|(mut out, notes)| {
+                    let (depth, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut out.changes).into_iter().partition(|ch| ch.depth_tracked);
+                    out.changes = rest;
+                    store.0.apply_sparse_depth(&mut io, &depth);
+                    (out, notes)
+                })
+            } else {
+                self.sparse.submission(&KernelLog, follow, replay, &nonres)
+            }
         } else {
-            if follow { map_store = self.lock_images(); }
             self.sparse.submission(&KernelLog, follow, replay, &nonres)
         };
         let Some((out, notes)) = result else { return };
         for (_, why) in &out.refused {
             TOTALS.note_by(why, 1);
         }
-        // The game's map and unmap calls reach the image store at its next texture fetch: dense images are zeroed or read again from the events, the
-        // units that became resident of a sparse image are read from the arena (`images/sparse/remap`).
+        // The game's map and unmap calls reach the image store here, before any command of this submission records: dense images are zeroed or read
+        // again from the events, the units that became resident of a sparse image are read from the arena (`images/sparse/remap`).
+        // (The text of the capped line is made only while lines are left and this poll brought work: the events it names are moved by the push.)
+        let named = (MAP_WORK_LINES.load(Ordering::Relaxed) < MAP_WORK_LINES_MAX && !(out.events.is_empty() && out.changes.is_empty()))
+            .then(|| map_work_text(&out.events, out.changes.len()));
         self.pending_maps.push(out.events, out.changes);
         TOTALS.note_by(super::images::name::PRT_CHANGE_LOG_OVERFLOW, notes.overflow);
         TOTALS.note_by(super::images::name::PRT_REPLAY_MAP_CHANGE, notes.replay_units);
+        if !self.maps_waiting() { return; }
+        match (recorder.as_deref_mut(), map_store.as_mut()) {
+            (Some(recorder), Some(store)) => {
+                // (The depth branch began its call before it recorded the depth work: that call goes on.)
+                if gfx.is_none() { recorder.begin_call(); }
+                self.apply_submission_maps(spine, holes, recorder, &mut store.0, named);
+            }
+            // A replay host did not hold either: take the recorder, then the images, as a draw does.
+            _ => {
+                let mut recorder = own.lock();
+                recorder.begin_call();
+                let mut store = self.lock_images();
+                self.apply_submission_maps(spine, holes, &mut recorder, &mut store.0, named);
+            }
+        }
+    }
+
+    /// Applies the map work owed with `recorder` (the queue's own, or the gfx one), the image store `images` held by the caller. The scope is a
+    /// call of the queue like a consumer's (`Flight`: an image the work replaces is not freed before its copies are recorded). One capped line
+    /// per apply (`named` is the poll's own text: its events and changes; none when this apply carried work an earlier poll left).
+    fn apply_submission_maps(
+        &self, spine: &Arc<Spine>, holes: &Arc<Mutex<HoleLog>>, recorder: &mut SpineRecorder, images: &mut StoredImages, named: Option<String>,
+    ) {
+        let slot = recorder.slot;
+        let _call = InCall::new(&self.flight, slot);
+        // (An instance open in this queue's command buffer ends first, for the copies of the work cannot sit inside it.)
+        recorder.end_rendering();
+        images.live_caller(slot);
+        let arena = QueueArena::new(&self.arena, spine, slot);
+        let mut sink = LiveHoles::new(holes.clone());
+        let mut io = Io { arena: &arena, rec: recorder, holes: &mut sink };
+        images.map_work(&mut io);
+        if MAP_WORK_LINES.fetch_add(1, Ordering::Relaxed) < MAP_WORK_LINES_MAX {
+            crate::info!("NFRAME LIVE map_work site=submission q{slot} {}", named.as_deref().unwrap_or("events=0 changes=0 carried=true"));
+        }
     }
 
     /// Gives the shared engine its refusal rings (once, when the device made them).
@@ -5021,6 +5067,8 @@ impl LiveShared {
         let unknown = delta.unknown > 0 || delta.ranged > 0;
         let noted = !delta.log.is_empty() || unknown;
         let stamp = noted.then(|| spine.next_rseq());
+        // A destination with no known runs may have written anywhere (a blanket writer): it counts as the book's first unknown writer below.
+        let blanket = matches!(planned, Some(None));
         let tracked = if let (Some((at, _)), Some(stamp), Some(runs)) = (delta.destination_set, stamp, planned)
             && !book.destinations.contains_key(&at)
         {
@@ -5034,6 +5082,10 @@ impl LiveShared {
             self.words.replace_written(&fresh);
         }
         if !tracked && delta.unknown > 0 && book.unknown == 0 {
+            book.live_first_rseq = stamp;
+        } else if tracked && blanket && delta.unknown > 0 && book.unknown == 0 && book.live_first_rseq.is_none() {
+            // (L1) The first blanket writer is where the count form and the address-0 form of a reader's refusal link to. It keeps the first
+            // one: a later blanket writer does not take its place.
             book.live_first_rseq = stamp;
         }
         // Keep the first publication over a byte for exactly the lifetime of
@@ -5067,6 +5119,17 @@ impl LiveShared {
         let would = delta.log.first().map(|&(s, e, _, _)| (s, e));
         let ranges = delta.log.len().min(u32::MAX as usize) as u32;
         Some(Fed2 { stamp, cause, would, ranges, blocked_store })
+    }
+
+    /// The record sequence of the first command that may have written anywhere (an unknown writer or a blanket destination), while one is on the
+    /// book. One read take of the shared book; none while it is empty.
+    fn first_unknown_writer(&self) -> Option<u64> {
+        if self.book.is_clear() {
+            return None;
+        }
+        let g = self.book.book.read();
+        let blanket = g.destinations.values().any(|writer| writer.runs.is_none());
+        (g.unknown > 0 || blanket).then_some(g.live_first_rseq).flatten()
     }
 
     fn look_refusals(&self, addr: u64, len: u64) -> super::submit::waits::Book {
@@ -5149,6 +5212,13 @@ impl LiveShared {
             // A screen area identifies the draw's output. It cannot identify the input
             // of a packet-addressed hole, and a four-byte word lookup at the PC cannot either.
             if read.is_none() && f.span.is_none_or(|s| s.base != f.addr) && (f.addr == 0 || at.is_some_and(|a| a.packet == f.addr)) {
+                // (M5) A reader named by no data address (address 0, or the packet) refused because a writer of unknown extent is booked
+                // links to the first one: it is derived of it. With none booked it stays `InputUnknown`.
+                if f.name == refusal::UNRUN_WRITER_READ
+                    && let Some(first) = self.first_unknown_writer()
+                {
+                    return Some(Link::Unknown(Some(first)));
+                }
                 return Some(Link::InputUnknown);
             }
             if !is_memory_reader(f.name) {
@@ -5161,8 +5231,16 @@ impl LiveShared {
                 return Some(Link::Read { seen, latest });
             }
             let args = delta.live_count_detail && f.name == refusal::INDIRECT_ARGS_UNRUN_WRITER;
-            self.words.look(f.addr, if args { 12 } else { 4 }).refused
-                .map(|(rs, _)| Link::Rseq(rs))
+            let (base, len) = (f.addr, if args { 12 } else { 4 });
+            let words = self.words.look(base, len);
+            // (L1) No refused note over the bytes: a blanket writer (a destination with no runs) may still be what the read waits for. The same
+            // look the waits make stamps it into `unknown`; a stamp the word book does not hold is the destination's.
+            let blanket = || {
+                let with = self.book.look_with_destinations(GuestRange { base, len }, || (words, ())).0;
+                with.unknown.iter().zip(words.unknown.iter()).filter(|(w, n)| w > n).map(|(w, _)| *w).max()
+            };
+            words.refused.map(|(rs, _)| Link::Rseq(rs))
+                .or_else(|| blanket().map(Link::Rseq))
                 .or_else(|| args.then_some(Link::Unknown(delta.live_first_rseq)))
         });
         // This is an independent observation. A matching base does not establish
@@ -5670,9 +5748,14 @@ impl LockedImages {
     pub fn void_unknown(&mut self, delta: &Unrun) {
         if delta.unknown > 0 && delta.unbounded == 0 && delta.ranged == 0 {
             // fixlive5b: every unknown cause of the call had a bounded reach (`Unrun::raise_with`): the store keeps where, not "anywhere".
-            self.shared.lock_images().0.memory_write_unknown_reach(&delta.reach);
+            // (The store is told whose call it serves first, so the command that voided the fills is the one `booked_by` names.)
+            let mut g = self.shared.lock_images();
+            self.caller(&mut *g.0);
+            g.0.memory_write_unknown_reach(&delta.reach);
         } else if delta.unknown > 0 || delta.ranged > 0 {
-            self.shared.lock_images().0.memory_write_unknown();
+            let mut g = self.shared.lock_images();
+            self.caller(&mut *g.0);
+            g.0.memory_write_unknown();
         }
     }
 
@@ -7239,6 +7322,24 @@ fn note_cp_unpublished(why: &'static str, r: GuestRange) {
     }
 }
 
+/// The lines `map_work site=submission` prints (one per apply at a game submission start), and the most.
+static MAP_WORK_LINES: AtomicU64 = AtomicU64::new(0);
+const MAP_WORK_LINES_MAX: u64 = 48;
+
+/// What one poll's map work was, for the capped line: how many events and changes, the first three events (map generation, start, end) and
+/// whether one covers the whole address space (the feed's overflow event, which every dense image meets).
+fn map_work_text(events: &[super::images::sparse::MapEvent], changes: usize) -> String {
+    let first = events.iter().take(3).map(|e| format!("{}:{:#x}-{:#x}", e.map_gen, e.start, e.end)).collect::<Vec<_>>().join(",");
+    let whole = events.iter().any(|e| e.start == 0 && e.end == u64::MAX);
+    format!("events={} changes={changes} whole={whole} first=[{first}]", events.len())
+}
+
+/// The recorder a submission start's map work is recorded with: the gfx recorder when the depth branch holds it (the queue's own is then not
+/// locked, so a gfx queue never takes its one recorder twice), else the calling queue's own.
+fn submission_recorder<'a>(gfx: Option<&'a Mutex<SpineRecorder>>, own: &'a Mutex<SpineRecorder>) -> parking_lot::MutexGuard<'a, SpineRecorder> {
+    gfx.unwrap_or(own).lock()
+}
+
 impl LiveQueue {
     /// The game's map changes the feed left (`PendingMaps`) reach the images with this call's recorder (`ImageStore::map_work`), as a texture
     /// fetch does. Returns whether work was owed. Nothing owed: one relaxed load.
@@ -7301,6 +7402,15 @@ impl LiveQueue {
             return record(rec);
         }
         let region = super::resource::Region { resource: super::resource::Resource::Buffer(b), bytes: r, rect: None, z: None, samples: None };
+        // Map work still owed (the feed's change after a submission start that has not applied it) is applied first, as the flip pin does: the
+        // backing query below refuses `resource_maps_pending` while it waits, and the word would be recorded with no version. Nothing owed:
+        // one relaxed load. (An instance open in this queue's command buffer ends first: the copies of the work cannot sit inside it.)
+        if self.shared.maps_waiting() {
+            let _call = InCall::new(&self.shared.flight, self.slot);
+            rec.begin_call();
+            rec.end_rendering();
+            self.apply_owed_map_work(&mut *rec);
+        }
         match self.cp_runs(region) {
             Ok(Some(runs)) => {
                 let (done, unpublished) = rec.cp_publish(at, region, &runs, content, record);
@@ -7340,7 +7450,7 @@ impl LiveCp for LiveQueue {
     }
 
     fn before_submission(&self) {
-        self.shared.sparse_submission(&self.spine, &self.holes);
+        self.shared.sparse_submission(&self.spine, &self.holes, &self.rec);
     }
 
     fn stream_words(&self, at: At, words: &[(u64, u32)], label: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> {
@@ -10784,7 +10894,7 @@ mod tests {
         struct Cpu(AtomicU64);
         impl CpuWriteHistory for Cpu {
             fn generation(&self) -> MappingGeneration { MappingGeneration(self.0.load(Ordering::Acquire)) }
-            fn capture(&self, _: GuestRange) -> Result<WriteCursor, &'static str> { unreachable!() }
+            fn capture(&self, _: GuestRange) -> Result<WriteCursor, &'static str> { Err("fixture_no_capture") }
             fn record(&mut self, _: CpuChange) -> Result<(), &'static str> { unreachable!() }
             fn since(&self, cursor: WriteCursor, _: &mut dyn FnMut(CpuChange) -> Result<(), &'static str>)
                 -> Result<WriteCursor, &'static str>
@@ -10945,7 +11055,7 @@ mod tests {
         struct Cpu(u64);
         impl CpuWriteHistory for Cpu {
             fn generation(&self) -> MappingGeneration { MappingGeneration(self.0) }
-            fn capture(&self, _: GuestRange) -> Result<WriteCursor, &'static str> { unreachable!() }
+            fn capture(&self, _: GuestRange) -> Result<WriteCursor, &'static str> { Err("fixture_no_capture") }
             fn record(&mut self, _: CpuChange) -> Result<(), &'static str> { unreachable!() }
             fn since(&self, cursor: WriteCursor, _: &mut dyn FnMut(CpuChange) -> Result<(), &'static str>)
                 -> Result<WriteCursor, &'static str>
@@ -12131,6 +12241,175 @@ mod tests {
         assert!(r.queue.shared.maps_waiting());
         assert!(r.queue.apply_owed_map_work(&mut *rec));
         assert_eq!(log.lock().clone(), ["map_work"]);
+    }
+
+    /// Runs `f` on its own thread while the test thread holds `held` (a queue recorder): true when it finished within the time, which a path that
+    /// takes the recorder would not (it waits for the held guard).
+    fn finishes_while_held(held: &Arc<Mutex<SpineRecorder>>, f: impl FnOnce() + Send + 'static) -> bool {
+        let guard = held.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || { f(); let _ = tx.send(()); });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+        drop(guard);
+        thread.join().unwrap();
+        done
+    }
+
+    /// M1: a game submission start applies the map work its poll left, with the queue's own recorder, in the image-store hold that pushed it; a
+    /// submission with no map change takes no recorder lock and no work.
+    #[test]
+    fn m1_a_submission_start_applies_the_owed_map_work_with_the_queues_own_recorder() {
+        let _state = crate::mem::test_state::MEM_BODY.lock();
+        let probe: Arc<Mutex<Option<Arc<Mutex<SpineRecorder>>>>> = Arc::default();
+        let (_locked, log, r) = rec_locked_with(RecStore { rec_probe: Some(probe.clone()), ..RecStore::default() });
+        let sh = r.queue.shared.clone();
+        *probe.lock() = Some(r.queue.rec.clone());
+        sh.lock_images().0.attach_sparse(None, sh.sparse.clone(), sh.pending_maps.clone());
+        // A dense image is followed from here: the feed hands over every map event, met or not (the pm18 trigger).
+        sh.sparse.with(|feed, _| feed.register_dense(BASE + 0x40_0000, crate::mem::MAP_GEN.load(Ordering::Acquire)));
+        // Must change nothing: no map change, no recorder lock (the test holds it) and no work.
+        let q = r.queue.clone();
+        assert!(finishes_while_held(&r.queue.rec, move || q.before_submission()), "a submission with no map change took the recorder");
+        assert!(log.lock().is_empty(), "{:?}", log.lock());
+        // A map change: the work is applied at the next submission start, under the recorder, and no flag is left for a store query to meet.
+        let page = CpPage::map();
+        r.queue.before_submission();
+        assert_eq!(log.lock().clone(), ["map_work rec_held=true"]);
+        assert!(!sh.maps_waiting());
+        // The same submission start again: nothing moved, nothing applied.
+        r.queue.before_submission();
+        assert_eq!(log.lock().len(), 1);
+        drop(page);
+    }
+
+    /// M1: the depth branch holds the gfx recorder, which is the gfx queue's own: it is taken once, never twice (a second take would wait for itself).
+    #[test]
+    fn m1_the_gfx_branch_takes_its_one_recorder_once() {
+        let r = Rig::new(true);
+        let rec = r.queue.rec.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = rec.clone();
+        std::thread::spawn(move || {
+            let g = submission_recorder(Some(&*held), &held);
+            let _ = tx.send(held.try_lock().is_none());
+            drop(g);
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "one lock, held, no deadlock");
+        // No depth branch: the queue's own is the one.
+        let g = submission_recorder(None, &rec);
+        assert!(rec.try_lock().is_none());
+        drop(g);
+    }
+
+    /// M1 and M3 over the real image store: after a submission start no store query meets the maps flag, and a CP word written right after a push
+    /// is published as a version (the push's work is applied before the backing query).
+    #[test]
+    fn m1_m3_no_store_query_meets_the_maps_flag_and_a_cp_word_after_a_push_is_published() {
+        let _state = crate::mem::test_state::MEM_BODY.lock();
+        let page = CpPage::map();
+        let r = cp_rig();
+        let sh = r.queue.shared.clone();
+        sh.lock_images().0.attach_sparse(None, sh.sparse.clone(), sh.pending_maps.clone());
+        sh.sparse.with(|feed, _| feed.register_dense(page.0, crate::mem::MAP_GEN.load(Ordering::Acquire)));
+        let second = CpPage::map();
+        r.queue.before_submission();
+        assert!(!sh.maps_waiting());
+        let images = LockedImages::new(sh.clone(), r.slot);
+        assert_eq!(images.with_aliases(&mut |_| Ok(())), Ok(()));
+        // M3: work pushed after the submission start (a poll of another queue) is applied by the CP write that follows it.
+        let (word, written) = (GuestRange { base: page.0 + 0x40, len: 4 }, at(crate::gpu::GFX, page.0 + 0x100, 2));
+        sh.pending_maps.push(vec![super::super::images::sparse::MapEvent { map_gen: 1, start: page.0, end: page.0 + 0x1000 }], Vec::new());
+        assert!(sh.maps_waiting());
+        *CP_LAST.lock() = None;
+        let Ok(words) = r.queue.stream_words(written, &[(word.base, 0x135e)], None) else { panic!("the queue stopped") };
+        assert_eq!(words.recorded, 1);
+        assert!(!sh.maps_waiting());
+        assert_eq!(*CP_LAST.lock(), None, "the CP write could not be published");
+        assert_eq!(cp_read(&r, 9, word), Ok(vec![written]));
+        // Must change nothing: no work owed, a CP write publishes as before.
+        let (next, again) = (GuestRange { base: page.0 + 0x80, len: 4 }, at(crate::gpu::GFX, page.0 + 0x108, 3));
+        let Ok(_) = r.queue.stream_words(again, &[(next.base, 7)], None) else { panic!("the queue stopped") };
+        assert_eq!(cp_read(&r, 9, next), Ok(vec![again]));
+        drop(second);
+    }
+
+    /// L1 and the address-0 link: a reader of memory refused under a blanket writer (no runs) links to it; an address-0 reader links to the first
+    /// unknown writer; with no unknown writer booked it keeps `InputUnknown`.
+    #[test]
+    fn l1_a_reader_under_a_blanket_writer_links_to_it() {
+        use super::super::resource::*;
+        use rdna::analysis::{ResKind, Resource as ShaderResource};
+        let _state = crate::mem::test_state::MEM_BODY.lock();
+        let page = CpPage::map();
+        let r = cp_rig();
+        let sh = &r.queue.shared;
+        let base = page.0;
+        let booked = |at: &At| *sh.ring.lock().by_command.get(&(at.queue, at.seq, at.packet)).expect("booked");
+        // Must change nothing: no unknown writer is booked, the address-0 reader keeps its link.
+        let early = at(crate::gpu::GFX, base + 0x300, 5);
+        call(&r, r.slot, Some(&early), first(refusal::UNRUN_WRITER_READ, 0), refusal::UNRUN_WRITER_READ, true, &[base + 0x2000], &[]);
+        assert_eq!(booked(&early).writer, Some(Link::InputUnknown));
+        let early_packet = at(crate::gpu::GFX, base + 0x340, 4);
+        call(&r, r.slot, Some(&early_packet), first(refusal::UNRUN_WRITER_READ, base + 0x340), refusal::UNRUN_WRITER_READ, true, &[base + 0x2000], &[]);
+        assert_eq!(booked(&early_packet).writer, Some(Link::InputUnknown));
+        // A blanket writer: a skipped dispatch with an unbounded destination.
+        let arena = QueueArena::new(&r.arena, &r.spine, r.slot);
+        let mark = arena.range_mark().unwrap();
+        let skipped = at(crate::gpu::GFX, base + 0x100, 1);
+        let previous = UnresolvedDestination {
+            at: skipped, output: 0, why: "destination_unproven",
+            descriptor: Some(Descriptor {
+                program: 1, binding: 0, words: None, generation: 1, mark, captured: Arc::from([]),
+                source: Arc::new(ShaderResource {
+                    kind: ResKind::Global, dwords: Vec::new(), written: true, read: false, formatted: false,
+                    atomic: false, table: None, extent: None, proven_extent: Some(8),
+                    proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false,
+                }),
+            }),
+            reach: Destination::Unbounded, inputs: Arc::from([]),
+        };
+        sh.block_destination(previous.clone()).unwrap();
+        let mut delta = Unrun { cmd: skipped.seq, ..Unrun::default() };
+        {
+            let mut book = UnrunBook::live_call(&sh.book, &mut delta);
+            book.raise(previous.why);
+            book.track_destinations(skipped, 1);
+        }
+        sh.book_command(&[], &[], &delta, r.slot, &r.spine, Some(&skipped), refusal_census::Command::Dispatch(1), None, previous.why, true, None);
+        let stamp = sh.look_refusals(base, 4).unknown[r.slot];
+        assert_ne!(stamp, 0);
+        assert_eq!(sh.book.book.read().live_first_rseq, Some(stamp), "the first blanket writer is the book's first unknown writer");
+        // A reader of memory no refused note covers links to the blanket writer, and its chain follows it.
+        let reader = at(crate::gpu::GFX, base + 0x400, 6);
+        call(&r, r.slot, Some(&reader), first(refusal::UNRUN_WRITER_READ, base + 0x80), refusal::UNRUN_WRITER_READ, true, &[base + 0x2000], &[]);
+        assert_eq!(booked(&reader).writer, Some(Link::Rseq(stamp)));
+        assert!(sh.ring.lock().walk(&booked(&reader)).steps.len() > 1, "the reader is derived of the blanket writer");
+        // An address-0 reader links to the first unknown writer, not to nothing.
+        let zero = at(crate::gpu::GFX, base + 0x500, 7);
+        call(&r, r.slot, Some(&zero), first(refusal::UNRUN_WRITER_READ, 0), refusal::UNRUN_WRITER_READ, true, &[base + 0x2000], &[]);
+        assert_eq!(booked(&zero).writer, Some(Link::Unknown(Some(stamp))));
+        // A reader named by its packet (the compute survey's form) links the same way.
+        let packet = at(crate::gpu::GFX, base + 0x600, 8);
+        call(&r, r.slot, Some(&packet), first(refusal::UNRUN_WRITER_READ, base + 0x600), refusal::UNRUN_WRITER_READ, true, &[base + 0x2000], &[]);
+        assert_eq!(booked(&packet).writer, Some(Link::Unknown(Some(stamp))));
+        // Must change nothing: a reader of another name (the indirect arguments') keeps its answer, blanket writer or not.
+        let other = at(crate::gpu::GFX, base + 0x700, 9);
+        call(&r, r.slot, Some(&other), first(refusal::INDIRECT_ARGS_UNRUN_WRITER, 0), refusal::INDIRECT_ARGS_UNRUN_WRITER, true, &[base + 0x2000], &[]);
+        assert_eq!(booked(&other).writer, Some(Link::InputUnknown));
+    }
+
+    /// The capped line of a submission's map work names its events (the first three) and whether one covers the whole address space.
+    #[test]
+    fn m1_the_map_work_line_names_the_events_of_the_poll() {
+        use super::super::images::sparse::MapEvent;
+        let some = [MapEvent { map_gen: 7, start: 0x1000, end: 0x3000 }, MapEvent { map_gen: 8, start: 0x8000, end: 0x9000 }];
+        assert_eq!(map_work_text(&some, 2), "events=2 changes=2 whole=false first=[7:0x1000-0x3000,8:0x8000-0x9000]");
+        let many = [some[0], some[1], some[0], some[1]];
+        assert!(map_work_text(&many, 0).starts_with("events=4 changes=0 whole=false first=[7:0x1000-0x3000,8:0x8000-0x9000,7:0x1000-0x3000]"));
+        // The feed's overflow event covers everything (every dense image meets it).
+        let overflow = [MapEvent { map_gen: 9, start: 0, end: u64::MAX }];
+        assert!(map_work_text(&overflow, 0).contains("whole=true"));
+        assert_eq!(map_work_text(&[], 3), "events=0 changes=3 whole=false first=[]");
     }
 
     #[test]
@@ -15049,6 +15328,10 @@ mod tests {
         armed: Vec<(u32, super::super::images::CoverRect)>,
         /// What `texture_booker` answers: (texture base, the booking command's key).
         bookers: Vec<(u64, u64)>,
+        /// The feed's pending work, once `attach_sparse` gave it: `map_work` takes it, as the real store's does.
+        pending: Option<Arc<super::super::images::sparse::host::PendingMaps>>,
+        /// A queue recorder to look at from inside `map_work` (set after the rig is made): the log says whether it was held.
+        rec_probe: Option<Arc<Mutex<Option<Arc<Mutex<SpineRecorder>>>>>>,
     }
 
     impl ImageStore for RecStore {
@@ -15062,8 +15345,21 @@ mod tests {
                 self.log.lock().push(format!("live_caller {slot}"));
             }
         }
+        fn attach_sparse(&mut self, _host: Option<super::super::images::sparse::host::SharedBinder>, _lane: Arc<super::super::images::sparse::feed::SparseLane>, pending: Arc<super::super::images::sparse::host::PendingMaps>) {
+            self.pending = Some(pending);
+        }
         fn map_work(&mut self, _io: &mut Io<'_>) {
-            self.log.lock().push("map_work".to_string());
+            if let Some(pending) = &self.pending {
+                pending.take();
+            }
+            let line = match &self.rec_probe {
+                Some(probe) => {
+                    let held = probe.lock().as_ref().is_some_and(|rec| rec.try_lock().is_none());
+                    format!("map_work rec_held={held}")
+                }
+                None => "map_work".to_string(),
+            };
+            self.log.lock().push(line);
         }
         fn meta_filled_with(&mut self, r: GuestRange, word: u32, regs: Option<super::super::metaclear::ClearRegs>) {
             self.log.lock().push(format!("meta_filled_with {:#x}+{:#x} {word:#x} {regs:?}", r.base, r.len));
@@ -16161,21 +16457,24 @@ mod tests {
         let mut unknown = Unrun { cmd: 1, ..Unrun::default() };
         unknown.raise("some_cause");
         images.void_unknown(&unknown);
-        assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()]);
+        // (F5) The store is told whose call it serves before the unknown write, so the command that voided the fills is the one it names.
+        assert_eq!(*log.lock(), vec![format!("live_caller {}", r.slot), "set_command none".to_string(), "memory_write_unknown".to_string()]);
         log.lock().clear();
         // fixlive5b: every unknown cause of the call with a bounded reach tells the store where; one unbounded cause makes it the old unknown writer.
         let mut reach = Unrun { cmd: 1, ..Unrun::default() };
         reach.raise_with("bounded_cause", true);
         reach.note_reach(BASE, BASE + 0x40);
         images.void_unknown(&reach);
-        assert_eq!(*log.lock(), vec![format!("memory_write_unknown_reach {:?}", vec![(BASE, BASE + 0x40)])]);
+        let told = |log: &Arc<Mutex<Vec<String>>>| log.lock().iter().filter(|l| !l.starts_with("live_caller ") && !l.starts_with("set_command ")).cloned().collect::<Vec<_>>();
+        assert_eq!(told(&log), vec![format!("memory_write_unknown_reach {:?}", vec![(BASE, BASE + 0x40)])]);
+        assert_eq!(log.lock().first().cloned(), Some(format!("live_caller {}", r.slot)), "the caller is told first");
         log.lock().clear();
         reach.raise("unbounded_cause");
         images.void_unknown(&reach);
-        assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()]);
+        assert_eq!(told(&log), vec!["memory_write_unknown".to_string()]);
         log.lock().clear();
         images.void_unknown(&Unrun { cmd: 1, ranged: 1, ..Unrun::default() });
-        assert_eq!(*log.lock(), vec!["memory_write_unknown".to_string()], "a write only the device knows the extent of");
+        assert_eq!(told(&log), vec!["memory_write_unknown".to_string()], "a write only the device knows the extent of");
         // A skipped dispatch (the reader's `skipped`) is the same call.
         log.lock().clear();
         r.dispatch.lock().skipped(&at, Some(0x1234), &Regs::new(), "test_skipped");

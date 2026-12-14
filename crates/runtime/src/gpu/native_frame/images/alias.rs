@@ -37,12 +37,15 @@ use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 type ReadBacking<'a> = dyn Fn(&dyn Arena, ResourceRegion) -> Result<Vec<Backing>, &'static str> + 'a;
 type VisitVersion<'a> = dyn FnMut(&ResourceVersion) -> Result<(), &'static str> + 'a;
 type ReadVersions<'a> = dyn for<'visit> Fn(Backing, &'visit mut VisitVersion<'visit>) -> Result<(), &'static str> + 'a;
+type ReadLayout<'a> = dyn Fn(super::version::ImageId, ash::vk::ImageAspectFlags) -> Result<&'a super::version::ImageLayout, &'static str> + 'a;
 
 /// Borrow the map snapshot and the authoritative physical interval index.
 /// Both providers must hold a consistent read view for the duration of a plan.
 pub(in crate::gpu::native_frame) struct AliasPlan<'a> {
     backing: &'a ReadBacking<'a>,
     versions: &'a ReadVersions<'a>,
+    /// The registered layout of an image, from the same history: what `resident_stores` needs to tell texel bytes from padding.
+    layouts: Option<&'a ReadLayout<'a>>,
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -53,7 +56,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame) fn alias_plan<'a>(
         backing: &'a ReadBacking<'a>, versions: &'a ReadVersions<'a>,
     ) -> AliasPlan<'a> {
-        AliasPlan { backing, versions }
+        AliasPlan { backing, versions, layouts: None }
     }
 
     /// The live provider shares the physical index for reads, remaps,
@@ -65,7 +68,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let versions = |run, visit: &mut dyn FnMut(&ResourceVersion) -> Result<(), &'static str>| {
             self.contents.ledger.history.visit_backed(run, visit)
         };
-        visit(&Self::alias_plan(&backing, &versions))
+        let layouts = |id, aspect| self.image_content_history().layout(id, aspect);
+        let mut plan = Self::alias_plan(&backing, &versions);
+        plan.layouts = Some(&layouts);
+        visit(&plan)
     }
 
     /// Stage exact source clips from the same history used for publication.
@@ -243,6 +249,29 @@ impl AliasInvalidation for AliasPlan<'_> {
         Ok(())
     }
 
+    fn resident_stores(
+        &self, arena: &dyn Arena, reach: ResourceRegion,
+        visit: &mut dyn FnMut(ResourceRegion, Backing) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let mut pieces = Vec::new();
+        self.resident(arena, reach, &mut |region, run| { pieces.push((region, run)); Ok(()) })?;
+        match self.texel_runs(reach, &pieces)? {
+            None => {
+                for (region, run) in pieces { visit(region, run)?; }
+            }
+            Some(texels) => {
+                for (region, run) in pieces {
+                    for &texel in &texels {
+                        if let Some(bytes) = intersection(region.bytes, texel)? {
+                            visit(ResourceRegion { bytes, ..region }, run.clip(bytes)?)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn cuts(&self, reach: ResourceRegion, runs: &[Backing], out: &mut Vec<Invalidation>) -> Result<(), &'static str> {
         let end = checked_end(reach.bytes)?;
         validate_runs(runs)?;
@@ -330,6 +359,24 @@ pub(in crate::gpu::native_frame::images) fn same_mapping(old: Backing, new: Back
 }
 
 impl AliasPlan<'_> {
+    /// The guest byte runs the texels of a color store occupy, when a live version of another plane lies over its backing (that
+    /// version may hold valid contents in the allocation padding, which no store of this image reaches). None: no layout
+    /// provider, not a color image this can prove, or no other plane over the backing: the whole cell is the store, as before.
+    /// An image alone over its backing never pays the layout walk: one visit of the index per run.
+    fn texel_runs(&self, reach: ResourceRegion, pieces: &[(ResourceRegion, Backing)]) -> Result<Option<Vec<GuestRange>>, &'static str> {
+        let (Some(layouts), Resource::Image { id, surface, .. }) = (self.layouts, reach.resource) else { return Ok(None) };
+        let mut other = false;
+        for (_, run) in pieces {
+            (self.versions)(*run, &mut |version| {
+                other |= !super::version::same_plane(reach.resource, version.region.resource);
+                Ok(())
+            })?;
+            if other { break; }
+        }
+        if !other { return Ok(None); }
+        crate::gpu::native_frame::draw::color_pass::attachment_store_bytes(layouts(id, surface.aspect)?, reach)
+    }
+
     /// Use after the caller proved a complete initialization of a new image.
     /// `footprint` includes its layout padding and separate metadata ranges.
     /// A commits these ownership cuts with the real producer receipts. Earlier

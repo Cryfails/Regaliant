@@ -2278,11 +2278,42 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for staged in self.color_replacements.iter().filter(|item| item.declaration.op.at == op.at) {
             self.validate_color_replacement(staged)?;
             let declaration = recorded::WriteDeclaration { op, ..staged.declaration };
-            if staged.backing.iter().any(|&run| !writes.iter().any(|write| {
-                write.declaration() == &declaration && write.backing() == run
-                    && write.store().overwrite == recorded::Coverage::Whole
-            })) {
-                return Err("color_attachment_receipt_missing");
+            // The bytes the texels occupy must hold this draw's whole stores (allocation padding is no store, and another
+            // image's live version over it is not cut: `AliasInvalidation::resident_stores`). A layout this cannot prove
+            // needs the whole run, as before.
+            let recorded::Resource::Image { id, surface, .. } = declaration.reach.resource else { unreachable!() };
+            let texels = attachment_store_bytes(self.image_content_history().layout(id, surface.aspect)?, declaration.reach)?;
+            for &run in &staged.backing {
+                let span = super::alias::run_bytes(run);
+                let span_end = recorded::checked_end(span)?;
+                let mut needed = Vec::new();
+                match &texels {
+                    Some(texels) => for &texel in texels {
+                        let (base, end) = (span.base.max(texel.base), span_end.min(recorded::checked_end(texel)?));
+                        if base < end { needed.push((base, end)); }
+                    },
+                    None => needed.push((span.base, span_end)),
+                }
+                let mut stored = Vec::new();
+                for write in writes {
+                    let bytes = write.store().region.bytes;
+                    if write.declaration() == &declaration && write.store().overwrite == recorded::Coverage::Whole
+                        && run.clip(bytes).is_ok_and(|clip| write.backing() == clip)
+                    {
+                        stored.push((bytes.base, recorded::checked_end(bytes)?));
+                    }
+                }
+                stored.sort_unstable();
+                for (base, end) in needed {
+                    let mut at = base;
+                    for &(lo, hi) in &stored {
+                        if lo <= at && hi > at { at = hi.min(end); }
+                        if at == end { break; }
+                    }
+                    if at != end {
+                        return Err("color_attachment_receipt_missing");
+                    }
+                }
             }
         }
         Ok(())

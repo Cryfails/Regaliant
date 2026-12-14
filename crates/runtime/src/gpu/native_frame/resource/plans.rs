@@ -41,6 +41,17 @@ pub(crate) trait AliasInvalidation {
         reach: Region,
         visit: &mut dyn FnMut(Region, Backing) -> Result<(), &'static str>,
     ) -> Result<(), &'static str>;
+    /// `resident` for the store of a color attachment. Allocation padding is no store: when another image's live version lies
+    /// over the cell, only the runs its texels occupy are returned, so the cuts of the write leave the other image's
+    /// versions over the padding alone. Otherwise (no alias, a layout this cannot prove) it is `resident` exactly.
+    fn resident_stores(
+        &self,
+        arena: &dyn Arena,
+        reach: Region,
+        visit: &mut dyn FnMut(Region, Backing) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        self.resident(arena, reach, visit)
+    }
     /// Project one recorded or possible write through home_plan and
     /// resident_reach. Collect cuts without applying them before A commits.
     fn cuts(&self, reach: Region, runs: &[Backing], out: &mut Vec<Invalidation>) -> Result<(), &'static str>;

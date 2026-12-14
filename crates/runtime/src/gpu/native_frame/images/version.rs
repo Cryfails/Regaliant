@@ -17,7 +17,7 @@
 use super::super::{
     compute::GuestRange,
     detile::NativeLayout,
-    issue::seam::{BufRef, RangeMark, Span, Surface},
+    issue::seam::{BufRef, RangeMark, Span, Surface, Use},
     resource::{
         Access, Batch, Coverage, CpuWriteHistory, Destination, Invalidation, LookupTicket, Operation, Phase,
         RecordedWrite, UnresolvedDestination, VerifiedWrites, WriteDeclaration,
@@ -330,6 +330,12 @@ pub(crate) trait ResourceHistory {
     }
     /// Retrieve the complete layout, including for parked images.
     fn layout(&self, id: ImageId, aspect: vk::ImageAspectFlags) -> Result<&ImageLayout, &'static str>;
+    /// Whether a color store has published fewer bytes than its declared cell (the allocation padding of a texel store,
+    /// `AliasInvalidation::resident_stores`). Only then can a whole-cell read find padding with no version of its own, and
+    /// `inspect_image` limits the read to the bytes the texels occupy. Before that it is the whole-cell read it always was.
+    fn padding_unpublished(&self) -> bool {
+        false
+    }
     /// Visit an exact partition in consumer coordinates, including gaps.
     /// Select by game order, rejecting unordered conflicting candidates.
     fn inspect(
@@ -378,8 +384,18 @@ pub(crate) trait ResourceHistory {
             visit(region, version)
         };
         let layout = self.layout(id, surface.aspect)?;
+        let padded = self.padding_unpublished();
         visit_image_cells(layout, request, |cell| {
-            self.inspect(cell, runs, access, &mut accept)
+            let texels = if padded {
+                super::super::draw::color_pass::attachment_store_bytes(layout, cell)?
+            } else {
+                None
+            };
+            let Some(texels) = texels else { return self.inspect(cell, runs, access, &mut accept) };
+            for bytes in texels {
+                self.inspect(Region { bytes, ..cell }, runs, access, &mut accept)?;
+            }
+            Ok(())
         })
     }
     /// Check the same producer, physical clip, CPU history and incarnation
@@ -618,7 +634,7 @@ impl Index {
     }
 }
 
-fn same_plane(a: Resource, b: Resource) -> bool {
+pub(in crate::gpu::native_frame::images) fn same_plane(a: Resource, b: Resource) -> bool {
     match (a, b) {
         (
             Resource::Image {
@@ -747,6 +763,25 @@ pub(super) struct History {
     pending: BTreeMap<TimelineKey, BTreeMap<u64, BTreeSet<VersionId>>>,
     producing: BTreeMap<TimelineKey, BTreeMap<u64, BTreeSet<VersionId>>>,
     phases: BTreeMap<TimelineKey, (u64, u64)>,
+    /// A color store published fewer bytes than its cell (`ResourceHistory::padding_unpublished`). Never cleared.
+    padding_unpublished: bool,
+}
+
+/// Whether the color stores of one claim leave bytes of its declared cell unpublished (allocation padding of a texel store).
+fn leaves_padding(writes: &[RecordedWrite]) -> bool {
+    let mut totals: Vec<(super::super::resource::Claim, u64, u64)> = Vec::new();
+    for write in writes {
+        let declaration = write.declaration();
+        if declaration.usage != Use::Color || !matches!(declaration.reach.resource, Resource::Image { .. }) {
+            continue;
+        }
+        let stored = write.store().region.bytes.len;
+        match totals.iter_mut().find(|total| total.0 == write.claim()) {
+            Some(total) => total.2 += stored,
+            None => totals.push((write.claim(), declaration.reach.bytes.len, stored)),
+        }
+    }
+    totals.iter().any(|&(_, cell, stored)| stored < cell)
 }
 
 impl History {
@@ -2075,6 +2110,10 @@ impl ResourceHistory for History {
         Ok(id)
     }
 
+    fn padding_unpublished(&self) -> bool {
+        self.padding_unpublished
+    }
+
     fn layout(
         &self,
         id: ImageId,
@@ -2249,6 +2288,7 @@ impl ResourceHistory for History {
             staged.push((region, clip, backing, released));
         }
         // Every receipt and cut is checked before anything drains or publishes.
+        self.padding_unpublished |= leaves_padding(writes.pieces());
         for write in writes.pieces() {
             if let Some(origin) = write.store().origin {
                 self.pin(origin, write.declaration().op.batch);

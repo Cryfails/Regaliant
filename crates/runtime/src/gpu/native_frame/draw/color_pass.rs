@@ -664,17 +664,27 @@ impl DrawWrites {
         declaration.validate()?;
         self.backing.clear();
         let start = self.stores.len();
-        let result = cx.images.with_aliases(&mut |aliases| aliases.resident(cx.io.arena, declaration.reach, &mut |region, backing| {
-            self.backing.push(backing);
-            let overwrite = match (declaration.overwrite, region.rect) {
-                (Coverage::Texels { rect, extent }, Some(piece)) => {
-                    super::color_cover::write_coverage(super::super::images::Must::Rect { rect, extent }, piece, extent)
-                }
-                (coverage, _) => coverage,
+        // A color attachment's store is the bytes its texels occupy, never the allocation padding around them: another image's
+        // live version over the padding keeps its contents (`AliasInvalidation::resident_stores`). Anything else is the whole cell.
+        let color = declaration.usage == Use::Color;
+        let result = cx.images.with_aliases(&mut |aliases| {
+            let mut piece = |region: Region, backing: Backing| -> Result<(), &'static str> {
+                self.backing.push(backing);
+                let overwrite = match (declaration.overwrite, region.rect) {
+                    (Coverage::Texels { rect, extent }, Some(piece)) => {
+                        super::color_cover::write_coverage(super::super::images::Must::Rect { rect, extent }, piece, extent)
+                    }
+                    (coverage, _) => coverage,
+                };
+                self.stores.push(Store { region, overwrite, content, origin: None });
+                Ok(())
             };
-            self.stores.push(Store { region, overwrite, content, origin: None });
-            Ok(())
-        }));
+            if color {
+                aliases.resident_stores(cx.io.arena, declaration.reach, &mut piece)
+            } else {
+                aliases.resident(cx.io.arena, declaration.reach, &mut piece)
+            }
+        });
         let claim = result.and_then(|()| {
             if self.stores.len() == start {
                 return Err("resource_missing_backing");

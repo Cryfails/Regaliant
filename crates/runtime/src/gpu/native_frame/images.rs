@@ -1000,6 +1000,9 @@ struct Staging {
 /// The seam's [`ImageStore`] on the Vulkan device.
 #[derive(Default)]
 pub(super) struct NativeImages<D: ImageDiagnostics = NoDiag> {
+    initialization_at: Option<compute::At>,
+    initialization_writes: Vec<Vec<super::resource::RecordedWrite>>,
+    color_replacements: Vec<target_spec::ColorReplacement>,
     texture_decode: tsharp::DecodeState,
     depth_bindings: depth_layout::DepthBindings,
     sampler_cache: samplercap::SamplerCache,
@@ -1294,6 +1297,15 @@ impl NativeImages {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(super) fn capture_initializations<T>(
+        &mut self, at: compute::At, bind: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Vec<Vec<super::resource::RecordedWrite>>) {
+        self.initialization_at = Some(at);
+        let result = bind(self);
+        self.initialization_at = None;
+        (result, std::mem::take(&mut self.initialization_writes))
+    }
+
     fn resource_backing(
         &self, arena: &dyn Arena, reach: super::resource::Region,
     ) -> Result<Vec<super::resource::Backing>, &'static str> {
@@ -2145,13 +2157,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
 
     fn with_aliases(&self, visit: &mut dyn FnMut(&dyn super::resource::AliasInvalidation)
         -> Result<(), &'static str>) -> Result<(), &'static str> {
-        let backing = |arena: &dyn Arena, reach: super::resource::Region| {
-            self.resource_backing(arena, reach)
-        };
-        let versions = |run, visit: &mut dyn FnMut(&super::resource::ResourceVersion) -> Result<(), &'static str>| {
-            self.contents.ledger.history.visit_backed(run, visit)
-        };
-        visit(&Self::alias_plan(&backing, &versions))
+        self.with_resource_alias_plan(|aliases| visit(aliases))
     }
 
     fn publish_image_write(&self, log: &mut issue::allwhy::writer_log::RecordedWrites<'_>, surface: Surface, write: ImageWrite) {

@@ -658,6 +658,18 @@ impl ImageUse {
 /// `DrawConsumer::close` except Send+Sync caches. `read_back` belongs to the walk, ends a segment, and consumers do
 /// not call it: a descriptor word a shader of the frame wrote is followed on the device (`resolve.rs`), or a hole is named.
 pub trait Recorder {
+    fn begin_resource_operation(
+        &mut self, at: super::super::compute::At, ordinal: u32,
+    ) -> Result<super::super::resource::Operation, &'static str> {
+        self.write_claims()?.operation(at, ordinal)
+    }
+
+    fn defer_lookup(
+        &mut self, _lookup: super::super::resolve::validation::DeferredLookup,
+    ) -> Result<(), &'static str> {
+        Err("lookup_publication_unavailable")
+    }
+
     /// B supplies independent per-output reservations on the live recorder.
     /// Unsupported recorders must refuse, never manufacture a receipt.
     fn write_claims(&mut self) -> Result<&mut dyn resource::WriteClaims, &'static str> {
@@ -3729,6 +3741,12 @@ impl GraphicsProgram {
 /// compiles in a frame. A miss is [`hole::STORE_MISS`]; a pair or program the store refused when it was built
 /// returns that refusal's name. Compute programs: [`ComputeStore::compute`] (`compute.rs`).
 pub trait ShaderStore: ComputeStore {
+    fn conditional_compute(
+        &self, _id: ComputeId, _ordinary: vk::ShaderEXT, _inputs: &dyn rdna::native_lowering::CommandInputs,
+    ) -> Option<Arc<super::super::savedstore::ConditionalCompute>> {
+        None
+    }
+
     fn graphics(&self, key: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str>;
 
     fn what_if_bound_graphics(

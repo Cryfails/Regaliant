@@ -75,7 +75,7 @@ pub(super) fn sample_forms(insts: &[rdna::Inst], plan: &Plan) -> Vec<(usize, usi
 }
 
 /// [`pairs_of`] over a decoded program (the form `draw::StageIo::build` uses: the plan's `inst_res` and the instruction's name).
-pub(super) fn compare_pairs(insts: &[rdna::Inst], plan: &Plan) -> Vec<(usize, usize)> {
+pub(in crate::gpu::native_frame) fn compare_pairs(insts: &[rdna::Inst], plan: &Plan) -> Vec<(usize, usize)> {
     pairs_of(&plan.inst_res, |pc| insts.binary_search_by_key(&pc, |i| i.pc).ok().and_then(|k| insts[k].name()))
 }
 

@@ -130,6 +130,10 @@ pub(in crate::gpu::native_frame) fn observe(make: impl FnOnce() -> Event) {
     }
 }
 
+pub(in crate::gpu::native_frame) fn collecting() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
 pub(super) fn take() -> Vec<Observation> {
     assert!(ACTIVE.swap(false, Ordering::SeqCst));
     std::mem::take(&mut *OBSERVATIONS.lock())

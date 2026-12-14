@@ -139,7 +139,7 @@ impl LifetimeClear {
 }
 
 #[cfg(test)]
-mod fixtures;
+pub(super) mod fixtures;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

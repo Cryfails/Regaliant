@@ -122,7 +122,22 @@ impl Providers {
             }
         }
         store.live_history(&mut |history| revalidate_read(history, access, &proof))?;
-        self.check_mapping(runs.pieces())
+        self.check_mapping(runs.pieces())?;
+        #[cfg(test)]
+        {
+            use super::super::resource::fixtures::joined::proof::{Event, collecting, observe};
+            if bytes.len <= 4096 && collecting() {
+                let mut data = vec![0; bytes.len as usize];
+                if arena.read(bytes, &mut data).is_ok() {
+                    observe(|| Event::Readback {
+                        region: request, bytes: data,
+                        versions: proof.iter().map(|piece| piece.version).collect(),
+                        backing: proof.iter().map(|piece| piece.backing).collect(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check(
@@ -188,6 +203,12 @@ fn revalidate_read(
             && super::super::submit::pending::CpuReadbackSource::capture(current, piece.region.bytes).ok() != Some(source)
         {
             return Err("cpu_readback_source_changed");
+        }
+        #[cfg(test)]
+        if let Access::Gpu { op, usage } = access {
+            use super::super::resource::fixtures::joined::proof::{Event, observe};
+            observe(|| Event::Pinned { reader: op, usage, region: piece.region,
+                version: piece.version, backing: piece.backing });
         }
     }
     if let Access::Gpu { op, .. } = access {
@@ -388,6 +409,56 @@ impl LiveArena {
 }
 
 impl LiveShared {
+    /// Apply the exact completed writes and old map incarnations reported by
+    /// the kernel. A dirty page remains freshness evidence only.
+    pub(super) fn sync_cpu_resource_events(&self) -> Result<(), &'static str> {
+        use super::super::resource::CpuChange;
+        let Ok(providers) = self.arena.resource_providers() else { return Ok(()) };
+        let mut cursor = self.resource_cpu_cursor.lock();
+        if *cursor == super::super::cpu_writes::windows::stamp() {
+            return Ok(());
+        }
+        let (next, events, _) = match super::super::cpu_writes::windows::changes_since(*cursor, &[]) {
+            Err("cpu_write_history_expired") => {
+                *cursor = super::super::cpu_writes::windows::stamp();
+                return Err("cpu_write_history_expired");
+            }
+            result => result?,
+        };
+        let generation = providers.cpu.generation();
+        for change in events {
+            match change {
+                CpuChange::Written { event, run } if run.mapping() == generation => {
+                    let bytes = super::super::resolve::backing_bytes(run);
+                    let change = CpuChange::Written { event, run: providers.cpu.capture(bytes)?.run };
+                    let mut images = self.lock_images();
+                    if let super::StoredImages::Native(native) = &mut images.0 {
+                        // A port write supplies exact bytes, but the watch
+                        // does not prove it ordered after an overlapping GPU
+                        // producer. History rejects that case independently.
+                        if let Err(why) = native.record_initial_host_contents(change, &[])
+                            && why != "resource_unordered_writers"
+                        {
+                            return Err(why);
+                        }
+                    }
+                }
+                CpuChange::Remapped { old, .. } => {
+                    let bytes = super::super::resolve::backing_bytes(old);
+                    let mark = super::super::issue::seam::RangeMark { map: generation.0, ..old.mark };
+                    let after = super::super::cpu_writes::direct_cpu_clips(bytes, mark)?;
+                    let mut images = self.lock_images();
+                    if let super::StoredImages::Native(native) = &mut images.0 {
+                        native.remap_resource_backing(bytes, &[old], &after)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        *cursor = next;
+        Ok(())
+    }
+
     /// Install once after A, J and O have supplied the live providers.
     pub(crate) fn bind_resource_visibility(
         self: &Arc<Self>,
@@ -502,13 +573,21 @@ impl LiveShared {
                     if current != cuts {
                         return Err("resource_version_changed");
                     }
+                    let color = verified.pieces().iter().any(|write| write.declaration().usage == Use::Color);
+                    if color && let super::StoredImages::Native(native) = &images.0 {
+                        native.validate_recorded_color_replacements(op, verified.pieces())?;
+                    }
                     let mut verified = Some(verified);
                     images.0.with_history(&mut |history| {
                         if self.maps_waiting() || providers.cpu.generation() != generation {
                             return Err("cpu_write_mapping_changed");
                         }
                         history.publish(verified.take().ok_or("publication_reentered")?, &cuts, ids)
-                    })
+                    })?;
+                    if color && let super::StoredImages::Native(native) = &mut images.0 {
+                        native.finish_recorded_color_replacements(op.at, Some((op, &ids[first_id..])))?;
+                    }
+                    Ok(())
                 })();
                 match result {
                     Ok(())

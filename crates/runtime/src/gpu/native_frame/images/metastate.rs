@@ -168,6 +168,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         ranges
     }
 
+    pub(in crate::gpu::native_frame) fn registered_metadata_fill(&self, bytes: GuestRange) -> bool {
+        let end = bytes.base.checked_add(bytes.len);
+        end.is_some_and(|end| self.meta_held_ranges().covers(bytes.base, end))
+    }
+
     #[track_caller]
     pub(in crate::gpu::native_frame::images) fn stale_held_meta(&self, base: u64) -> Result<(), &'static str> {
         let span = self.active.surfaces.get(&base).and_then(|e| self.meta_span(base, e));

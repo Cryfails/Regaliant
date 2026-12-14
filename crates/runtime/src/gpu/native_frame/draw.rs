@@ -11989,6 +11989,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         // waits for it (one global barrier, `Recorder::write_unbounded`), so the instance ends here; the CPU view of the arena is
         // stale everywhere (`--run-all`: an unknown writer, as before).
         let ranged = [Some(&pair.vertex), pair.pixel.as_ref()].into_iter().flatten().any(|io| io.gpu_res.iter().any(|g| g.written && !g.table));
+        #[cfg(test)]
+        {
+            use super::resource::fixtures::joined::proof::{Event, observe};
+            observe(|| Event::Issued { at: *at, program: pair.pixel.as_ref().unwrap_or(&pair.vertex).code_hash });
+        }
         // The draw is recorded: only now do its targets count as written (a draw refused above wrote nothing).
         let group = self.group.as_ref().expect("a group is open");
         if W::ENABLED && writer_spans::possible_work(issue, c.num_instances)

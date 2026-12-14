@@ -1996,7 +1996,37 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 
     pub(in crate::gpu::native_frame::images) fn try_record_htile_clear(&mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill, c2: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str) -> Result<(), &'static str> {
-        self.try_record_htile_clear_with_receipts(io, t, m, f, c2, slices, head, None)
+        let Some(at) = self.initialization_at else {
+            return self.try_record_htile_clear_with_receipts(io, t, m, f, c2, slices, head, None);
+        };
+        let entry = self.active.surfaces.get(&t.base).ok_or(name::IMAGE_CREATE)?;
+        let mut surface = Surface {
+            image: entry.image, base: t.base, aspect: vk::ImageAspectFlags::DEPTH, image_aspect: entry.aspect,
+            format: entry.format, extent: vk::Extent3D { width: entry.width, height: entry.height, depth: entry.depth },
+            view: vk::ImageView::null(),
+        };
+        let key = ViewKey {
+            ty: if entry.layers == 1 { vk::ImageViewType::TYPE_2D } else { vk::ImageViewType::TYPE_2D_ARRAY }.as_raw(),
+            format: entry.format.as_raw(), aspect: surface.aspect.as_raw(), comps: [0; 4],
+            levels: (0, entry.levels), layers: (0, entry.layers), min_lod: 0, slices: (0, 0), purpose: Purpose::Depth,
+        };
+        surface.view = self.view(t.base, key)?;
+        let depth = self.register_bound_surface(surface)?;
+        let stencil = if c2.stencil.is_some() {
+            surface.aspect = vk::ImageAspectFlags::STENCIL;
+            surface.view = self.view(t.base, ViewKey { aspect: surface.aspect.as_raw(), ..key })?;
+            Some(self.register_bound_surface(surface)?)
+        } else { None };
+        let ordinal = io.rec.begin_texture_lifetime(at)?;
+        let mut writes = Vec::new();
+        let result = io.rec.write_claims().and_then(|claims| claims.operation(at, ordinal))
+            .and_then(|op| self.try_record_htile_clear_with_receipts(io, t, m, f, c2, slices, head,
+                Some((op, depth, stencil, &mut writes))));
+        let ended = io.rec.finish_texture_lifetime(false);
+        if !writes.is_empty() {
+            self.initialization_writes.push(writes);
+        }
+        result.and(ended)
     }
 
     /// Receipt-producing variant for a genuine immediate HTILE clear. The
@@ -2005,7 +2035,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn try_record_htile_clear_with_receipts(
         &mut self, io: &mut Io<'_>, t: &TargetSpec, m: MetaBind, f: metaclear::MetaFill,
         c2: metaclear::DepthClear, slices: Option<(u32, u32)>, head: &str,
-        output: Option<(Operation, Surface, &mut Vec<RecordedWrite>)>,
+        output: Option<(Operation, Surface, Option<Surface>, &mut Vec<RecordedWrite>)>,
     ) -> Result<(), &'static str> {
         let e = self.active.surfaces.get(&t.base).ok_or(name::IMAGE_CREATE)?;
         let clear_layers = slices.unwrap_or((0, t.layers));
@@ -2026,7 +2056,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.meta_unresolved(t.base, why);
             return Err(why);
         }
-        if let Some((op, surface, out)) = output {
+        if let Some((op, surface, stencil, out)) = output {
             if surface.image != e.image || surface.base != t.base || surface.format != e.format
                 || !surface.image_aspect.contains(aspect) || !io.rec.graphics_queue()
             {
@@ -2036,7 +2066,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             for (plane, bits) in [(DsPlane::Depth, Some(c2.depth.to_bits())), (DsPlane::Stencil, c2.stencil)] {
                 let Some(bits) = bits else { continue };
                 let aspect = match plane { DsPlane::Depth => vk::ImageAspectFlags::DEPTH, DsPlane::Stencil => vk::ImageAspectFlags::STENCIL };
-                let surface = Surface { aspect, ..surface };
+                let surface = if plane == DsPlane::Stencil { stencil.ok_or("resource_image_layout_unavailable")? }
+                    else { surface };
                 let versions = self.image_content_history();
                 let id = versions.identity(surface)?;
                 let layout = versions.layout(id, aspect)?;

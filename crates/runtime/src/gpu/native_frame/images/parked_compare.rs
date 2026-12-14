@@ -4,6 +4,18 @@
 use super::*;
 use crate::gpu::native_frame::resource as history;
 
+pub(in crate::gpu::native_frame) struct ParkedDepthComparison {
+    base: u64,
+    previous: vk::Image,
+    ask: AskedShape,
+    image: vk::Image,
+    source: Surface,
+    key: ViewKey,
+    extent: vk::Extent3D,
+    pub sources: Vec<history::ImageSource>,
+    pub access: history::Access,
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn verify_parked_view(
         versions: &dyn history::ResourceHistory,
@@ -213,11 +225,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Try the retained native view before a comparison enters the generic
     /// texture refill/reshape path. `access` is the real consuming operation.
     /// The caller may retry after arranging a pending queue dependency.
-    pub(in crate::gpu::native_frame) fn restore_parked_depth_comparison(
+    pub(in crate::gpu::native_frame) fn stage_parked_depth_comparison(
         &mut self, io: &mut Io<'_>, s: &TextureSpec, uses: ImageUses,
         access: history::Access, metadata: Option<&dyn history::ContentState>,
-    ) -> Result<Option<Surface>, &'static str> {
-        use history::{Access, Dependency, Producer, Region, Resource};
+    ) -> Result<Option<ParkedDepthComparison>, &'static str> {
+        use history::{Access, Region, Resource};
         let Some(format) = Self::texture_compare_candidate(s, false, uses) else { return Ok(None) };
         let base = s.t.base;
         let family = Family { format, ..family_of_spec(s) };
@@ -233,7 +245,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         {
             return Err(name::SURFACE_ALIAS);
         }
-        let Access::Gpu { op, usage: Use::Read } = access else { return Err(name::SURFACE_ALIAS) };
+        let previous = active.image;
+        let Access::Gpu { usage: Use::Read, .. } = access else { return Err(name::SURFACE_ALIAS) };
         p.e.check_texture_plane(DsPlane::Depth, s, false)?;
         let image = p.e.image;
         let level_end = s.base_level.checked_add(s.view_levels).filter(|&end| end > s.base_level).ok_or(name::SURFACE_ALIAS)?;
@@ -258,27 +271,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let (id, source) = retained.ok_or(hole::READ_BEFORE_WRITE)?;
         self.refresh_parked_depth_sources(id, source, span, &backing)?;
-        let mut inputs = Vec::new();
-        let mut writers = Vec::new();
         Self::check_parked_depth_compare(self.image_content_history(), None, id, source, span, &backing, metadata, access,
-            &mut |_, version| {
-                inputs.push(version.id);
-                if let Producer::Gpu { ref write, .. } = version.producer { writers.push(write.declaration().op); }
-                Ok(())
-            })?;
-        if !writers.is_empty() {
-            let order = io.arena.queue_order()?;
-            for writer in writers {
-                if order.dependency(writer, access).map_err(|stop| stop.0)? != Dependency::Ready {
-                    return Err("resource_transfer_dependency_pending");
-                }
+            &mut |_, _| Ok(()))?;
+        let layout = self.image_content_history().layout(id, source.aspect)?;
+        let mut sources = Vec::new();
+        for level in span.lo..=span.hi {
+            for layer in span.first..span.first.checked_add(span.count).ok_or(name::SURFACE_ALIAS)? {
+                let cell = crate::gpu::native_frame::ranges::image_cell(id, layout, source, level, layer)?;
+                sources.extend(self.retained_image_sources(io.arena, cell, access, None)?);
             }
         }
         if !self.depth_compare_format(format) { return Err(name::TARGET_DEPTH_STORAGE_CHANGED); }
         let min_lod = view_min_lod(&s.t, s.view_levels, false, crate::gpu::vk::image_view_min_lod(), uses)?;
-        for version in inputs { self.resource_history().retain(version, op.batch)?; }
         let ask = AskedShape { family, stencil: false, plane_of_held: false, write: false };
-        self.restore_proven_depth_shape(base, ask, image)?;
         let ty = match s.dim {
             Dim::D2 => vk::ImageViewType::TYPE_2D,
             Dim::Cube | Dim::CubeArray => vk::ImageViewType::CUBE_ARRAY,
@@ -290,11 +295,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             levels: (span.lo, s.view_levels), layers: (span.first, span.count), min_lod,
             slices: (0, 0), purpose: Purpose::Sampled,
         };
-        let view = self.view(base, key)?;
         let extent = vk::Extent3D { width: (s.t.width >> span.lo).max(1), height: (s.t.height >> span.lo).max(1), depth: 1 };
-        let target = self.register_bound_surface(Surface { view, extent, ..source })?;
-        self.stamp_use(base);
-        Ok(Some(target))
+        Ok(Some(ParkedDepthComparison { base, previous, ask, image, source, key, extent, sources, access }))
+    }
+
+    pub(in crate::gpu::native_frame) fn restore_parked_depth_comparison(
+        &mut self, request: ParkedDepthComparison,
+    ) -> Result<Surface, &'static str> {
+        if self.active.surfaces.get(&request.base).is_none_or(|entry| entry.image != request.previous) {
+            return Err("resource_version_changed");
+        }
+        self.retain_image_sources(&request.sources, request.access)?;
+        self.restore_proven_depth_shape(request.base, request.ask, request.image)?;
+        let view = self.view(request.base, request.key)?;
+        let target = self.register_bound_surface(Surface { view, extent: request.extent, ..request.source })?;
+        self.stamp_use(request.base);
+        Ok(target)
     }
 
     pub(in crate::gpu::native_frame::images) fn parked_compare_family(

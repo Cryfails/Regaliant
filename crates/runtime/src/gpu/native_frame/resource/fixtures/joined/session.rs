@@ -83,10 +83,12 @@ impl GuestMem for ReplayMemory {
     }
 
     fn write(&self, address: u64, bytes: &[u8]) -> bool {
+        let generation = crate::mem::MAP_GEN.load(Ordering::Acquire);
         if !SavedMem.write(address, bytes) {
             return false;
         }
         self.0.note_cpu_write(address, bytes.len() as u64);
+        crate::mem::record_cpu_port_write(address, bytes.len() as u64, Some(generation));
         true
     }
 }
@@ -184,7 +186,7 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
     assert!(live::set_start_seeds(
         save.regs(0).unwrap().expect("recorded initial registers")
     ));
-    live::ensure_built().expect("build the native consumers and recorder");
+    live::ensure_built_with_history(true).expect("build the native consumers and recorder");
     player::make_forms_wait().expect("load prepared draw forms");
     let mut headerless = hdrless::Feed::new(&live::replay_keys().expect("prepared compute keys"));
     let mut registered = BTreeSet::new();

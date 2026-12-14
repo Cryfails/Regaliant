@@ -2789,6 +2789,27 @@ impl Recorder for SpineRecorder {
         self.claims.image_stamps(claim, home, layer)
     }
 
+    fn begin_resource_operation(&mut self, at: At, ordinal: u32) -> Result<super::resource::Operation, &'static str> {
+        use super::resource::WriteClaims;
+        self.begin().ok_or_else(|| self.failed.get().unwrap_or("write_operation_not_open"))?;
+        self.operation(at, ordinal)
+    }
+
+    fn defer_lookup(&mut self, lookup: super::resolve::validation::DeferredLookup) -> Result<(), &'static str> {
+        let shared = self.arena.resource_providers()?.store()?;
+        let mut pending = shared.deferred_lookups.lock();
+        if let Some(existing) = pending.iter_mut().find(|entry| Arc::ptr_eq(&entry.storage, &lookup.storage) && entry.ticket == lookup.ticket) {
+            if existing.writes.is_empty() {
+                existing.writes = lookup.writes;
+            } else {
+                return Err("lookup_publication_already_queued");
+            }
+        } else {
+            pending.push(lookup);
+        }
+        Ok(())
+    }
+
     fn begin_texture_lifetime(&mut self, at: At) -> Result<u32, &'static str> {
         self.begin_lifetime_recording(at)
     }
@@ -3263,6 +3284,20 @@ impl LiveGpu {
 }
 
 impl CsGpu for LiveGpu {
+    fn guard_dispatch_bindings(
+        &mut self, io: &mut Io<'_>, cb: vk::CommandBuffer, resolver: super::resource::Operation,
+        consumer: super::resource::Operation, groups: [u32; 3], inputs: &[super::resource::Input],
+        jobs: &[super::resolve::Job], runs: &super::issue::arena::DeviceRuns, ring: u64,
+    ) -> Result<super::resolve::validation::GuardedWork, &'static str> {
+        self.inner.guard_dispatch_bindings(io, cb, resolver, consumer, groups, inputs, jobs, runs, ring)
+    }
+
+    fn dispatch_guarded(
+        &mut self, cb: vk::CommandBuffer, object: &super::compute::ComputeObject, guard: super::resolve::validation::GuardedWork,
+    ) -> Result<(), &'static str> {
+        self.inner.dispatch_guarded(cb, object, guard)
+    }
+
     fn storage_align(&self) -> u64 {
         self.inner.storage_align()
     }
@@ -3694,6 +3729,9 @@ pub struct LiveShared {
     shaders: Arc<dyn ShaderStore>,
     images: Mutex<Guarded>,
     texture_lifetime: Option<LiveTextureLifetime>,
+    temporal: Arc<Mutex<super::compute::temporal::TemporalChain>>,
+    resource_cpu_cursor: Mutex<u64>,
+    deferred_lookups: Mutex<Vec<super::resolve::validation::DeferredLookup>>,
     /// The unrun book of every queue, with the lock counters.
     book: LiveBook,
     /// A draw lane for a queue that draws, and the one `install` made first (the first queue to draw takes it).
@@ -4533,6 +4571,9 @@ impl LiveShared {
             shaders,
             images: Mutex::new(Guarded(images)),
             texture_lifetime,
+            temporal: Arc::default(),
+            resource_cpu_cursor: Mutex::new(super::cpu_writes::windows::stamp()),
+            deferred_lookups: Mutex::default(),
             book: LiveBook::default(),
             draw_make,
             spare_draw: Mutex::new(first_draw.map(SendDraw)),
@@ -5196,6 +5237,47 @@ impl LockedImages {
         &mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: Option<ImageUses>,
     ) -> Result<Surface, &'static str> {
         let used = uses.unwrap_or_default();
+        if let Some(at) = self.occurrence
+            && used.compared && !write && self.shared.arena.resource_providers.get().is_some()
+        {
+            use super::resource::{Access, Dependency};
+            let spec = super::images::texture_spec_view(tsharp, false, used, false)?;
+            let op = io.rec.begin_resource_operation(at, 0)?;
+            let access = Access::Gpu { op, usage: Use::Read };
+            let staged = {
+                let mut g = self.shared.lock_images();
+                self.caller(&mut *g.0);
+                if self.shared.maps_waiting() {
+                    g.0.map_work(io);
+                }
+                match &mut g.0 {
+                    StoredImages::Native(images) => images.stage_parked_depth_comparison(io, &spec, used, access, None)?,
+                    #[cfg(test)]
+                    _ => None,
+                }
+            };
+            if let Some(staged) = staged {
+                let order = io.arena.queue_order()?;
+                for source in &staged.sources {
+                    if let Some(writer) = source.writer
+                        && order.dependency(writer, access).map_err(|stop| stop.0)? != Dependency::Ready
+                    {
+                        return Err("resource_transfer_dependency_pending");
+                    }
+                }
+                let mut g = self.shared.lock_images();
+                self.caller(&mut *g.0);
+                if self.shared.maps_waiting() {
+                    return Err("resource_maps_pending");
+                }
+                #[allow(irrefutable_let_patterns)]
+                let StoredImages::Native(images) = &mut g.0 else {
+                    return Err("resource_image_inactive");
+                };
+                let result = images.restore_parked_depth_comparison(staged);
+                return Self::fetched(&mut self.fetched, result);
+            }
+        }
         if let (Some(provider), Some(at)) = (self.shared.texture_lifetime, self.occurrence)
             && tsharp[6] & super::images::DCC_ENABLE != 0 && !used.compared
         {
@@ -5297,12 +5379,15 @@ impl LockedImages {
     /// would have written are listed (`attempted`).
     pub fn finish(&mut self) {
         // (Outside a call the store is told no command: a CP operation is `Unrun::NO_CMD`.)
+        let at = self.occurrence.take();
         self.cmd = Unrun::NO_CMD;
-        self.occurrence = None;
         self.attempts.clear();
         self.wrote.clear();
         if self.fetched || self.touched {
             let mut g = self.shared.lock_images();
+            if let Some(at) = at && let StoredImages::Native(images) = &mut g.0 {
+                let _ = images.finish_recorded_color_replacements(at, None);
+            }
             g.0.take_attempted(self.slot, &mut self.attempts, &mut self.wrote);
             self.fetched = false;
             self.touched = false;
@@ -5396,9 +5481,17 @@ impl ImageStore for LockedImages {
     fn color_pass_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(super::images::CoverRect, u32)>)
         -> Result<(Surface, Option<super::images::ColorClearJob>), &'static str>
     {
+        let proof = if self.shared.arena.resource_providers.get().is_some() {
+            super::draw::color_pass::attachment_replacement(regs, slot)
+        } else { None };
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
-        let (surface, clear) = g.0.color_pass_target(io, regs, slot, begin)?;
+        let (surface, clear) = if let (Some(at), Some(proof), StoredImages::Native(images)) = (self.occurrence, proof, &mut g.0) {
+            let op = io.rec.begin_resource_operation(at, 0)?;
+            images.bind_proved_color_output(io, regs, slot, begin, op, proof)?
+        } else {
+            g.0.color_pass_target(io, regs, slot, begin)?
+        };
         Self::fetched(&mut self.fetched, Ok(surface)).map(|surface| (surface, clear))
     }
 
@@ -5467,9 +5560,20 @@ impl ImageStore for LockedImages {
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
-        let mut g = self.shared.lock_images();
-        self.caller(&mut *g.0);
-        let r = g.0.depth_target(io, regs);
+        let (r, writes) = {
+            let mut g = self.shared.lock_images();
+            self.caller(&mut *g.0);
+            if let Some(at) = self.occurrence && self.shared.arena.resource_providers.get().is_some()
+                && let StoredImages::Native(images) = &mut g.0
+            {
+                images.capture_initializations(at, |images| images.depth_target(io, regs))
+            } else {
+                (g.0.depth_target(io, regs), Vec::new())
+            }
+        };
+        for mut writes in writes {
+            io.rec.publish_resource_writes(&mut writes, None, &mut Vec::new())?;
+        }
         Self::fetched(&mut self.fetched, r)
     }
 
@@ -5478,9 +5582,21 @@ impl ImageStore for LockedImages {
     }
 
     fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(DepthPattern, bool)>, defer: bool) -> Result<(Surface, Option<super::images::DepthClearJob>), &'static str> {
-        let mut g = self.shared.lock_images();
-        self.caller(&mut *g.0);
-        let (surface, clear) = g.0.depth_target_draw(io, regs, pattern, defer)?;
+        let (result, writes) = {
+            let mut g = self.shared.lock_images();
+            self.caller(&mut *g.0);
+            if let Some(at) = self.occurrence && self.shared.arena.resource_providers.get().is_some()
+                && let StoredImages::Native(images) = &mut g.0
+            {
+                images.capture_initializations(at, |images| images.depth_target_draw(io, regs, pattern, defer))
+            } else {
+                (g.0.depth_target_draw(io, regs, pattern, defer), Vec::new())
+            }
+        };
+        for mut writes in writes {
+            io.rec.publish_resource_writes(&mut writes, None, &mut Vec::new())?;
+        }
+        let (surface, clear) = result?;
         Self::fetched(&mut self.fetched, Ok(surface)).map(|surface| (surface, clear))
     }
 
@@ -6904,6 +7020,10 @@ impl LiveCp for LiveQueue {
         if !self.gfx || !super::present::started() {
             return None;
         }
+        if let Err(why) = self.shared.sync_cpu_resource_events() {
+            self.holes.lock().note(why, 1);
+            return None;
+        }
         // A call of this queue like a consumer's: the surface it names is not freed before the copy is recorded (`Flight`).
         let _call = InCall::new(&self.shared.flight, self.slot);
         let mut rec = self.rec.lock();
@@ -6943,38 +7063,34 @@ impl LiveCp for LiveQueue {
                 return None;
             }
         };
-        if let Some(surface) = surface && self.shared.arena.resource_providers.get().is_some() {
+        let mut presenter = self.present.lock();
+        let ticket = if let Some(surface) = surface && self.shared.arena.resource_providers.get().is_some() {
             let proof = (|| {
-                use super::resource::{Access, Dependency, Visibility, WriteClaims};
+                use super::resource::WriteClaims;
                 let arena = QueueArena::new(&self.shared.arena, &self.spine, self.slot);
-                let (region, runs) = {
+                let region = {
                     let g = self.shared.lock_images();
                     if self.shared.maps_waiting() {
                         return Err("resource_maps_pending");
                     }
-                    let region = g.0.display_region(surface)?;
-                    let mut runs = Vec::new();
-                    g.0.with_aliases(&mut |aliases| aliases.resident(&arena, region, &mut |_, run| {
-                        runs.push(run);
-                        Ok(())
-                    }))?;
-                    (region, runs)
+                    g.0.display_region(surface)?
                 };
                 rec.cmd();
                 let op = rec.operation(at, 0)?;
-                let access = Access::Gpu { op, usage: Use::TransferSrc };
-                if arena.check(access, region, &runs)? != Dependency::Ready {
-                    return Err("present_source_dependency_pending");
-                }
-                Ok(())
+                let mut images = LockedImages::new(self.shared.clone(), self.slot);
+                super::livepresent::DisplayRead::pin(&arena, &mut images, region, op)
             })();
-            if let Err(why) = proof {
-                super::livepresent::note_display_unproven();
-                self.holes.lock().note(why, 1);
-                return None;
+            match proof {
+                Ok(source) => presenter.prepare_ordered(source, info, &mut *rec, &self.shared.leaf).ok()?,
+                Err(why) => {
+                    super::livepresent::note_display_unproven();
+                    self.holes.lock().note(why, 1);
+                    return None;
+                }
             }
-        }
-        let ticket = self.present.lock().prepare(surface, info, &mut *rec, &self.shared.leaf).ok()?;
+        } else {
+            presenter.prepare(surface, info, &mut *rec, &self.shared.leaf).ok()?
+        };
         if let Some(id) = ticket.validation_copy() {
             let effect = super::submit::Effect::PresentCopy { id, recording: rec.recording() };
             if self.spine.after_recorded(self.slot, effect) != Ok(true) {
@@ -7130,6 +7246,9 @@ impl DispatchSink for LiveDispatch {
         rec.begin_call();
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
+        if let Err(why) = sh.sync_cpu_resource_events() {
+            holes.hole(Hole::new(why, at.packet));
+        }
         let mut capture_bind = false;
         if let Some(trace) = &sh.display_trace {
             DISPLAY_READ.set(Some(None));
@@ -7150,11 +7269,17 @@ impl DispatchSink for LiveDispatch {
             qa.dispatch_cp_refusal = Some(&cp_refusal);
             let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
+            self.consumer.set_picture(sh.counts.flips.load(Ordering::Acquire));
             self.consumer.dispatch(at, d, program, regs, &mut cx)
         };
         if let Err(why) = rec.protect_unrecorded(*at, |region| note_unrecorded_sibling(&mut delta, region)) {
             holes.hole(Hole::new(why, at.packet));
             verdict = Verdict::Skip(why);
+        }
+        #[cfg(test)]
+        if let Verdict::Skip(reason) | Verdict::SkipDetail(reason, _) = verdict {
+            use super::resource::fixtures::joined::proof::{Event, observe};
+            observe(|| Event::Refused { at: *at, program, region: None, reason });
         }
         if capture_bind {
             EARLY_DISPLAY_DISPATCH.set(None);
@@ -7298,6 +7423,9 @@ impl LiveDraws {
         rec.begin_call();
         sh.staging_pressure(&mut rec);
         let mut holes = LiveHoles::new(self.holes.clone());
+        if let Err(why) = sh.sync_cpu_resource_events() {
+            holes.hole(Hole::new(why, at.packet));
+        }
         let mut lane = self.draw.lock();
         if lane.is_none() {
             match sh.draw_lane(self.gfx) {
@@ -7411,9 +7539,36 @@ pub fn queue_parts(
     let holes = Arc::new(Mutex::new(HoleLog::default()));
     let draw: DrawCell = Arc::new(Mutex::new(None));
     let queue = Arc::new(LiveQueue { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), draw: draw.clone(), present: Mutex::new(super::livepresent::Presenter::new(Box::new(super::livepresent::VkPresentOps))), stops_seen: Mutex::new(super::Skips::default()) });
-    let dispatch = LiveDispatch { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), consumer: SeamCompute::new_live(slots, gpu), images: LockedImages::new(shared.clone(), slot), draw: draw.clone() };
+    let mut consumer = SeamCompute::new_live(slots, gpu);
+    if shared.arena.resource_providers.get().is_some() {
+        consumer.set_dispatch_evidence(shared.clone());
+        consumer.set_temporal_chain(shared.temporal.clone());
+    }
+    let dispatch = LiveDispatch { shared: shared.clone(), spine: spine.clone(), slot, gfx, rec: rec.clone(), holes: holes.clone(), consumer, images: LockedImages::new(shared.clone(), slot), draw: draw.clone() };
     let draws = LiveDraws { images: LockedImages::new(shared.clone(), slot), shared, spine, slot, gfx, rec, holes, draw };
     (queue, dispatch, draws)
+}
+
+impl super::compute::DispatchEvidence for LiveShared {
+    fn metadata_fill(&self, _op: super::resource::Operation, _output: u32, range: GuestRange, _buffer: BufRef) -> bool {
+        let g = self.lock_images();
+        match &g.0 {
+            StoredImages::Native(images) => images.registered_metadata_fill(range),
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+
+    fn previous_image(&self, _op: super::resource::Operation, _input: u32, surface: Surface, span: Span)
+        -> Result<Option<Vec<super::resource::VersionId>>, &'static str> {
+        self.temporal.lock().expected_output(self.counts.flips.load(Ordering::Acquire), surface, span)
+    }
+
+    fn published(&self, op: super::resource::Operation, output: u32, region: super::resource::Region, version: super::resource::VersionId) {
+        if self.dcc_probe && matches!(region.resource, super::resource::Resource::Metadata(_)) {
+            crate::info!("native metadata fill publication: cmd={} output={output} base={:#x} version={}", op.at.seq, region.bytes.base, version.0);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -8269,6 +8424,31 @@ pub(super) fn resource_batch_completed(spine: &Spine, batch: super::resource::Ba
     }) {
         return;
     }
+    let completed = {
+        let mut pending = global.shared.deferred_lookups.lock();
+        pending.extract_if(.., |lookup| {
+            let issued = lookup.ticket.consumer.batch;
+            issued.timeline == batch.timeline && issued.value <= batch.value
+        }).collect::<Vec<_>>()
+    };
+    for mut lookup in completed {
+        let mut storage = lookup.storage.lock();
+        if !lookup.writes.is_empty()
+            && let Err(why) = storage.publish_completed(&lookup.ticket, spine, &mut lookup.writes, |writes, validation| {
+                global.shared.publish_claims(writes, Some(validation), &mut Vec::new())
+            })
+        {
+            crate::warn!("native guarded lookup publication: {why}");
+        }
+        if let Err(why) = storage.retire(&lookup.ticket, spine) {
+            crate::warn!("native guarded lookup retirement: {why}");
+        }
+    }
+    if let Some(mut tables) = super::bindless::existing()
+        && let Err(why) = super::resource::DescriptorTables::completed(&mut *tables, batch)
+    {
+        crate::warn!("native descriptor table retirement: {why}");
+    }
     if let Err(why) = global.shared.live_history(&mut |history| history.progress(batch, super::resource::Phase::Completed)) {
         crate::warn!("native resource retirement: {why}");
     }
@@ -8439,9 +8619,13 @@ fn seed_from(seeds: Option<&[(u32, RegSeed)]>, reader: &mut Reader, queue: u32) 
 /// install: for a player that loads the store before its frame clock starts. Done once; later calls and the workers' installs share the
 /// result. Err: no store is asked for, the spine or the engine could not be made.
 pub fn ensure_built() -> Result<(), String> {
+    ensure_built_with_history(false)
+}
+
+pub(super) fn ensure_built_with_history(history: bool) -> Result<(), String> {
     let Some(root) = env_store() else { return Err("live engine: DS_NATIVE_STORE is not set".to_string()) };
     let spine = super::submit::global().map_err(|n| format!("live engine: the spine could not be made ({n})"))?;
-    GLOBAL.get_or_init(|| build(&spine, load_store(&root)?, false)).clone().map(|_| ())
+    GLOBAL.get_or_init(|| build(&spine, load_store(&root)?, history)).clone().map(|_| ())
 }
 
 /// Only the saved player requests this list. Live game registrations come from the game.
@@ -8469,12 +8653,21 @@ static TEXTURE_LIFETIME_PROVIDER: OnceLock<LiveTextureLifetime> = OnceLock::new(
 pub(in crate::gpu::native_frame) fn install_texture_lifetime(
     provider: LiveTextureLifetime,
 ) -> Result<(), &'static str> {
-    TEXTURE_LIFETIME_PROVIDER.set(provider).map_err(|_| "resource_lifetime_provider_already_installed")
+    let installed = TEXTURE_LIFETIME_PROVIDER.get_or_init(|| provider);
+    if !std::ptr::fn_addr_eq(*installed, provider) {
+        return Err("resource_lifetime_provider_already_installed");
+    }
+    Ok(())
 }
 
 fn build(
-    spine: &Arc<Spine>, store: Arc<super::savedstore::SavedStore>, live_game: bool,
+    spine: &Arc<Spine>, store: Arc<super::savedstore::SavedStore>, history: bool,
 ) -> Result<Arc<Global>, String> {
+    if history {
+        install_texture_lifetime(|io, words, write, uses, at, ordinal, cpu, visit| {
+            super::images::bind_ordered_texture_lifetime(io, words, write, uses, at, ordinal, cpu, visit)
+        })?;
+    }
     let host: Arc<dyn Host> = host();
     let windows = Arc::new(VkWindows::new());
     let _ = LIVE_WINDOWS.set(windows.clone());
@@ -8501,10 +8694,10 @@ fn build(
     ImageStore::track_writers(&mut images);
     GONE_ON.store(true, Ordering::Release);
     let make: DrawMaker = Box::new(|| DrawLane::live_shared_mapped().map(|l| Box::new(l) as Box<dyn DrawSkip>));
-    let lifetime = if live_game { TEXTURE_LIFETIME_PROVIDER.get().copied() } else { None };
+    let lifetime = if history { TEXTURE_LIFETIME_PROVIDER.get().copied() } else { None };
     let shared = LiveShared::with_images(arena.clone(), Arc::new(store.clone()),
         StoredImages::Native(Box::new(images)), Some(Box::new(draw)), make, lifetime);
-    if live_game {
+    if history {
         let order: Arc<dyn super::resource::QueueOrder + Send + Sync> = spine.clone();
         shared.bind_resource_visibility(&order, Arc::new(super::cpu_writes::CpuWrites))?;
     }

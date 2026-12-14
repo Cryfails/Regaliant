@@ -84,6 +84,8 @@ pub struct Ticket {
 pub(super) struct SlotLease {
     copy: Option<validation::CopyId>,
     associated_flip: AtomicU64,
+    #[cfg(test)]
+    source: Option<DisplayRead>,
 }
 
 impl PartialEq for SlotLease {
@@ -111,11 +113,19 @@ impl Ticket {
             return false;
         }
         copy.associate(flip, address, width, height);
+        #[cfg(test)]
+        if let Some(proof) = &lease.source {
+            use super::resource::fixtures::joined::proof::{Event, observe};
+            observe(|| Event::Display {
+                copy, ordinal: flip, address, operation: proof.operation, source: proof.versions.clone(),
+            });
+        }
         true
     }
 }
 
 /// The exact ordered read used by a display copy, before creating an ID for it.
+#[derive(Debug)]
 pub(crate) struct DisplayRead {
     surface: Surface,
     operation: super::resource::Operation,
@@ -615,9 +625,11 @@ impl Presenter {
             let lease = Arc::get_mut(&mut r.leases[idx]).expect("free present slot");
             lease.associated_flip.store(0, Ordering::Relaxed);
             let id = validation::CopyId::record(s.base, info.width, info.height, recording, source.as_ref().map(|proof| proof.operation.batch));
-            if let Some(proof) = source {
+            if let Some(proof) = &source {
                 id.source(&proof.versions);
             }
+            #[cfg(test)]
+            { lease.source = source; }
             lease.copy = Some(id);
         }
         TICKETED.fetch_add(1, Ordering::Relaxed);

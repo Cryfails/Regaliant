@@ -1046,6 +1046,7 @@ pub(in crate::gpu::native_frame) fn immediate_dword(code: &[rdna::Inst], plan: &
 /// any of its descriptors are used. Eligibility is per instruction and
 /// independent of the values of the guarded comparison's own constants.
 pub(in crate::gpu::native_frame) struct NonzeroComparison {
+    pub pc: u32,
     pub source: usize,
     pub pair: (usize, usize),
     pub local: [u32; 3],
@@ -1117,7 +1118,7 @@ pub(in crate::gpu::native_frame) fn nonzero_comparison(
             compares = true;
         }
     }
-    compares.then_some(NonzeroComparison { source, pair: (image, sampler), local })
+    compares.then_some(NonzeroComparison { pc: read.pc, source, pair: (image, sampler), local })
 }
 
 /// Pair overlapping reads and a following field reached through a separate

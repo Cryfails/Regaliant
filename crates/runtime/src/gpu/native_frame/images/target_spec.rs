@@ -2141,7 +2141,7 @@ use crate::gpu::native_frame::resource as recorded;
 /// these runs, records all exports and publishes its receipt set together.
 #[must_use]
 pub(crate) struct ColorReplacement {
-    entry: Entry,
+    pub(in crate::gpu::native_frame::images) entry: Entry,
     previous: Option<vk::Image>,
     pub declaration: recorded::WriteDeclaration,
     pub backing: Vec<recorded::Backing>,
@@ -2229,6 +2229,82 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Err(decision.err().unwrap_or("color_attachment_load_unproven"))
             }
         }
+    }
+
+    pub(in crate::gpu::native_frame) fn bind_proved_color_output(
+        &mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>,
+        op: recorded::Operation, proof: super::super::draw::color_pass::AttachmentReplacement,
+    ) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
+        use recorded::Resource;
+        if let Some(staged) = self.stage_color_replacement(io.arena, regs, slot, op, Must::Whole)? {
+            let result = (|| {
+                let Resource::Image { id, surface, .. } = staged.declaration.reach.resource else { unreachable!() };
+                let layout = self.image_content_history().layout(id, surface.aspect)?;
+                if proof.declaration(op, id, layout, surface)? != staged.declaration {
+                    return Err("draw_attachment_replacement_changed");
+                }
+                Ok(surface)
+            })();
+            match result {
+                Ok(surface) => {
+                    self.color_replacements.push(staged);
+                    return Ok((surface, None));
+                }
+                Err(why) => {
+                    self.discard_color_replacement(staged);
+                    return Err(why);
+                }
+            }
+        }
+        let target = target_description::<false>(regs, Some(slot), &[], None)?;
+        let current = self.active.surfaces.get(&target.base).filter(|entry| {
+            family_of(entry) == bind_family(&target) && entry.layers == target.layers
+        });
+        let output = current.and_then(|entry| {
+            let (id, surface) = self.contents.ledger.history.registered_surface(entry.image, vk::ImageAspectFlags::COLOR)?;
+            let layout = self.image_content_history().layout(id, surface.aspect).ok()?;
+            proof.declaration(op, id, layout, surface).ok()
+        });
+        let (surface, clear) = match output {
+            Some(output) => self.bind_color_with_output(io, regs, slot, begin, &output)?,
+            None => self.bind_color(io, regs, slot, begin)?,
+        };
+        Ok((self.register_bound_surface(surface)?, clear))
+    }
+
+    pub(in crate::gpu::native_frame) fn validate_recorded_color_replacements(
+        &self, op: recorded::Operation, writes: &[recorded::RecordedWrite],
+    ) -> Result<(), &'static str> {
+        if !writes.iter().any(|write| write.declaration().usage == Use::Color) {
+            return Ok(());
+        }
+        for staged in self.color_replacements.iter().filter(|item| item.declaration.op.at == op.at) {
+            self.validate_color_replacement(staged)?;
+            let declaration = recorded::WriteDeclaration { op, ..staged.declaration };
+            if staged.backing.iter().any(|&run| !writes.iter().any(|write| {
+                write.declaration() == &declaration && write.backing() == run
+                    && write.store().overwrite == recorded::Coverage::Whole
+            })) {
+                return Err("color_attachment_receipt_missing");
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::gpu::native_frame) fn finish_recorded_color_replacements(
+        &mut self, at: compute::At, published: Option<(recorded::Operation, &[recorded::VersionId])>,
+    ) -> Result<(), &'static str> {
+        let mut result = Ok(());
+        while let Some(index) = self.color_replacements.iter().position(|item| item.declaration.op.at == at) {
+            let mut staged = self.color_replacements.swap_remove(index);
+            if let Some((op, ids)) = published.filter(|_| result.is_ok()) {
+                staged.declaration.op = op;
+                result = self.finish_color_replacement(staged, ids);
+            } else {
+                self.discard_color_replacement(staged);
+            }
+        }
+        result
     }
 
     /// Check again in the publisher's commit lock before it cuts any prior

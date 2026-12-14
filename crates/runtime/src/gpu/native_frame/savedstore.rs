@@ -88,6 +88,7 @@ pub(crate) struct ConditionalCompute {
     pub program: CsProgram,
     pub slots: ComputeSlots,
     pub prepared: PreparedConditionalShader,
+    pub analysis: Arc<super::compute::Analysed>,
     device: &'static crate::gpu::native_pass::direct::device::Device,
 }
 
@@ -514,12 +515,22 @@ impl SavedStore {
             .then(|| c.heap_report());
         let private_before = crate::gpu::compbench::private_bytes() >> 20;
         let t = std::time::Instant::now();
+        let mut zero_candidates = Vec::new();
+        let mut conditional_candidate = |key, _, words: &[u32]| {
+            let Ok(code) = rdna::decode_native_program(words) else { return };
+            if code.iter().any(|inst| inst.name() == Some("v_cmpx_neq_f32"))
+                && code.iter().any(|inst| inst.name().is_some_and(super::images::is_compare_sample))
+            {
+                zero_candidates.push((key, words.to_vec()));
+            }
+        };
         let (store, keys, compute, report) = if whole {
-            let (reload, keys) = reload_whole(c, root, |_, _, _| {})?;
+            let (reload, keys) = reload_whole(c, root, &mut conditional_candidate)?;
             (reload.graphics, keys, reload.compute, reload.report)
         } else {
             let (store, keys) = NativeStore::load_shared_all(c, root)?;
-            let (compute, report) = startup::load_shared_compute(c, root, &keys, false, rebuild_rejected)?;
+            let (compute, report) = startup::load_shared_compute_observing(c, root, &keys, false, rebuild_rejected,
+                startup::load_threads(), &mut conditional_candidate)?;
             (store, keys, compute, report)
         };
         crate::info!(
@@ -548,7 +559,12 @@ impl SavedStore {
         );
         let intern = crate::gpu::native_pass::direct::store::shared::intern;
         let compute_refused = keys.refused.iter().map(|(id, n)| (*id, intern(n))).collect();
-        let loaded = SavedStore { store, compute, conditional: HashMap::new(), shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(true), translation_receipts: None };
+        let mut loaded = SavedStore { store, compute, conditional: HashMap::new(), shared: true, refusals: BTreeMap::new(), compute_refused, found: pipecache::PipeMap::new(), lax: None, misses: Some(MissLog::default()), forms: super::forms::FormService::vulkan(true), translation_receipts: None };
+        if let Ok(profile) = crate::gpu::vk::device_profile() {
+            for (key, words) in zero_candidates {
+                loaded.prepare_zero_image_variant(key, &words, profile);
+            }
+        }
         prepare(&loaded)?;
         loaded.set_form_waits(false);
         Ok(loaded)
@@ -588,6 +604,29 @@ fn unattributed_ms(total: u64, key_lists: u64, graphics: u64, compute: u64, over
 }
 
 impl SavedStore {
+    fn prepare_zero_image_variant(&mut self, key: u64, words: &[u32], profile: &DeviceProfile) {
+        let Some(cs) = std::num::NonZeroU64::new(hash_words(words)) else { return };
+        let Ok(code) = rdna::decode_native_program(words) else { return };
+        for wave64 in [false, true] {
+            let id = ComputeId { cs, spec: super::compute::ComputeSpec { wave64 } };
+            let Some(facts) = self.compute.loaded_facts(&id, key) else { continue };
+            let Some(spec) = tr::Spec::from_words(&facts.spec) else { continue };
+            let plan = rdna::analysis::analyze_native(&code, spec.user_sgprs, spec.user_base, &tr::spec_seeds(&spec));
+            let pairs = super::compute::compare::compare_pairs(&code, &plan);
+            let [pair] = pairs.as_slice() else { continue };
+            let Some(guard) = super::compute::dispatch_seal::nonzero_comparison(&code, &plan, facts.rsrc2, *pair) else { continue };
+            let specs = facts.resources.iter().copied().map(Some).collect::<Vec<_>>();
+            let addresses = facts.addresses;
+            let inputs = crate::gpu::native_shader::DispatchInputEvidence {
+                user: &[], plan: &plan, scalar: &|_, _| None,
+                image: &|pc, resource, component| ((pc, resource, component) == (guard.pc, guard.source, 0)).then_some(0),
+            };
+            if let Err(why) = self.prepare_conditional_compute(id, ComputeLookup::Specs(&specs, addresses), words, profile, &inputs) {
+                crate::debug!("native conditional compute {key:016x}: {why}");
+            }
+        }
+    }
+
     /// Startup preparation against the exact ordinary store selection and its
     /// fixed bindless layout. The current command must later prove the guard.
     pub(crate) fn prepare_conditional_compute(
@@ -629,13 +668,14 @@ impl SavedStore {
             return Ok(true);
         }
         let (bindings, slots) = conditional_bindings(shader)?;
+        let analysis = super::compute::SeamCompute::conditional_analysis(&prepared.code, (*shader.plan).clone(), program.rsrc2)?;
         program.bindings = bindings;
         program.partial_tail = shader.out.partial_tail;
         program.denorm32_left = crate::gpu::spirv_code::float_check(&shader.out.spirv)?;
         let (device, handle) = make_conditional_object(profile, shader)?;
         program.object.shader = handle;
         self.conditional.entry(key).or_default().push(Arc::new(ConditionalCompute {
-            program, slots, prepared, device,
+            program, slots, prepared, analysis, device,
         }));
         Ok(true)
     }
@@ -829,6 +869,10 @@ impl ComputeStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for Arc<SavedStore> {
+    fn conditional_compute(&self, id: ComputeId, ordinary: vk::ShaderEXT, inputs: &dyn CommandInputs) -> Option<Arc<ConditionalCompute>> {
+        SavedStore::conditional_compute(self, id, ordinary, inputs)
+    }
+
     fn what_if_stopped_compute(
         &self, id: &ComputeId, name: &'static str, lookup_name: &'static str, selector: Option<u64>,
     ) -> Result<Arc<Adopted>, &'static str> {
@@ -913,6 +957,10 @@ impl ShaderStore for Arc<SavedStore> {
 }
 
 impl ShaderStore for SavedStore {
+    fn conditional_compute(&self, id: ComputeId, ordinary: vk::ShaderEXT, inputs: &dyn CommandInputs) -> Option<Arc<ConditionalCompute>> {
+        SavedStore::conditional_compute(self, id, ordinary, inputs)
+    }
+
     fn what_if_stopped_compute(
         &self, id: &ComputeId, name: &'static str, lookup_name: &'static str, selector: Option<u64>,
     ) -> Result<Arc<Adopted>, &'static str> {

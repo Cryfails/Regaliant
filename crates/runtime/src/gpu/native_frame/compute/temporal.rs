@@ -44,7 +44,7 @@ pub(super) enum HistoryPass {
 }
 
 impl HistoryPass {
-    fn identify(plan: &Plan) -> Option<Self> {
+    pub(super) fn identify(plan: &Plan) -> Option<Self> {
         use ResKind::{Buffer, Image, Sampler};
         const COLOUR: &[ResKind] = &[Buffer, Image, Image, Image, Image, Image, Sampler, Sampler, Image, Image];
         const MASK: &[ResKind] = &[Image, Image, Sampler, Image, Sampler, Image, Image, Image];
@@ -116,7 +116,7 @@ impl OutputVersion {
 /// initial input. Thereafter only the immediately preceding picture can seed
 /// the temporal read. A camera ID does not take part in this proof.
 #[derive(Default)]
-pub(super) struct TemporalChain {
+pub(in crate::gpu::native_frame) struct TemporalChain {
     colour: Option<PublishedTemporal>,
     mask: Option<PublishedTemporal>,
 }
@@ -171,8 +171,12 @@ impl TemporalChain {
         let mut inputs = Vec::with_capacity(pass.reads().len());
         for &slot in pass.reads() {
             let region = if slot == HISTORY { history } else { binding_region(cx, bound, slot)? };
-            let expected = if slot == HISTORY { previous } else { None };
-            inputs.push((slot, pin_read(cx, operation, region, expected)?));
+            let versions = if slot == HISTORY && previous.is_some() {
+                self.pin_output(cx, pass, picture - 1, pass.outputs()[0], region, operation)?
+            } else {
+                pin_read(cx, operation, region, None)?
+            };
+            inputs.push((slot, versions));
         }
         Ok(Some(TemporalDispatch { picture, operation, pass, inputs, history }))
     }
@@ -210,6 +214,24 @@ impl TemporalChain {
         let output = frame.outputs.iter().find(|(index, _)| *index == slot)
             .map(|(_, output)| output).ok_or("temporal_output_missing")?;
         pin_read(cx, reader, region, Some(output))
+    }
+
+    pub(in crate::gpu::native_frame) fn expected_output(
+        &self, picture: u64, surface: Surface, span: super::super::issue::seam::Span,
+    ) -> Result<Option<Vec<VersionId>>, &'static str> {
+        for frame in [&self.colour, &self.mask].into_iter().flatten().filter(|frame| frame.picture == picture) {
+            for (_, output) in &frame.outputs {
+                let Resource::Image { surface: prior, span: prior_span, .. } = output.region.resource else { continue };
+                if prior_span != span || prior.aspect != surface.aspect || prior.format != surface.format {
+                    continue;
+                }
+                if prior.image != surface.image || prior.extent != surface.extent {
+                    return Err("temporal_history_view_changed");
+                }
+                return Ok(Some(output.versions.clone()));
+            }
+        }
+        Ok(None)
     }
 }
 

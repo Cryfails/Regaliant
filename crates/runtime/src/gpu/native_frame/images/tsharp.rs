@@ -624,7 +624,13 @@ pub(crate) fn bind_ordered_texture_lifetime(
         let spans = [request.plane, request.metadata_bytes].map(clear_region);
         let plane = images.resource_backing(io.arena, spans[0])?;
         let metadata = images.resource_backing(io.arena, spans[1])?;
-        capture = Some(images.capture_clear(request, fill, access, &plane, &metadata)?);
+        let observed = images.capture_clear(request, fill, access, &plane, &metadata)?;
+        let mut cuts = Vec::new();
+        images.with_resource_alias_plan(|aliases| aliases.lifetime_cuts(io.arena, &spans[..1], &mut cuts))?;
+        if cuts != observed.cuts {
+            return Err("resource_version_changed");
+        }
+        capture = Some(observed);
         Ok(())
     })?;
     let capture = capture.ok_or("resource_clear_producer_missing")?;
@@ -952,6 +958,15 @@ impl OrderedTextureLifetime<'_> {
         }
         images.check_clear_plane(plane, &runs, clear.inputs().reader)?;
         let verified = history::VerifiedWrites::check(&mut staged.writes, |_| Err("resource_clear_lookup_unexpected"))?;
+        #[cfg(test)]
+        {
+            use super::super::resource::fixtures::joined::proof::{Event, observe};
+            if let Some(write) = verified.pieces().first() {
+                observe(|| Event::LifetimeClear {
+                    operation: write.declaration().op, metadata: staged.proof.metadata.clone(),
+                });
+            }
+        }
         images.resource_history().publish(verified, &staged.cuts, &mut Vec::new())?;
         let StagedTextureClear { entry, request, .. } = self.staged.take().unwrap();
         images.install_cleared_lifetime(entry, request);

@@ -2822,6 +2822,20 @@ pub trait CsGpu {
         Ok(false)
     }
 
+    fn guard_dispatch_bindings(
+        &mut self, _io: &mut Io<'_>, _cb: vk::CommandBuffer, _resolver: super::resource::Operation,
+        _consumer: super::resource::Operation, _groups: [u32; 3], _inputs: &[super::resource::Input],
+        _jobs: &[Job], _runs: &DeviceRuns, _ring: u64,
+    ) -> Result<super::resolve::validation::GuardedWork, &'static str> {
+        Err("gpu_lookup_validation_unavailable")
+    }
+
+    fn dispatch_guarded(
+        &mut self, _cb: vk::CommandBuffer, _object: &ComputeObject, _guard: super::resolve::validation::GuardedWork,
+    ) -> Result<(), &'static str> {
+        Err("gpu_lookup_validation_unavailable")
+    }
+
     fn resolve_pictures(&mut self, _cb: vk::CommandBuffer, _jobs: &[Job], _stamp: super::resolve::Stamp, _seq: u32, _queue: u32, _ring: u64, _runs: &DeviceRuns, _picture_ring: u64, _evidence: Option<super::resolve::PictureJobEvidence<'_>>) -> Result<bool, &'static str> {
         unreachable!("picture resolution requires the replay compute device")
     }
@@ -3534,7 +3548,11 @@ impl DispatchWrites {
     ) -> Result<Self, &'static str> {
         use super::resource::{Coverage, Region, Resource, Store, Content, WriteDeclaration};
         let mut prepared = Self { claims: Vec::new() };
-        let op = cx.io.rec.write_claims()?.operation(at, 0)?;
+        let op = match &proof {
+            super::resource::BindingProof::Prepared(op) => *op,
+            super::resource::BindingProof::Dynamic(ticket) => ticket.consumer,
+        };
+        if op.at != at { return Err("write_stale_operation"); }
         let mut outputs = Vec::new();
         for binding in bound {
             let Bound::Buffer { placed, res, written: true, .. } = binding else { continue };
@@ -3674,6 +3692,8 @@ impl DispatchWrites {
         self, cx: &mut Ctx<'_>, cb: vk::CommandBuffer,
         validation: Option<&dyn super::resource::LookupValidation>,
         temporal: Option<temporal::TaaProgram>, evidence: Option<&dyn DispatchEvidence>,
+        ordered_temporal: Option<(&parking_lot::Mutex<temporal::TemporalChain>, temporal::TemporalDispatch)>,
+        lookup: Option<(super::resolve::validation::SharedLookup, super::resource::LookupTicket)>,
     ) -> Result<(), &'static str> {
         let mut pieces = Vec::new();
         let mut failure = None;
@@ -3706,13 +3726,22 @@ impl DispatchWrites {
                 super::images::NativeImages::<super::images::NoDiag>::check_recorded_metadata(piece)?;
             }
         }
+        if let Some((storage, ticket)) = lookup {
+            return cx.io.rec.defer_lookup(super::resolve::validation::DeferredLookup { storage, ticket, writes: pieces });
+        }
         let output = temporal.and_then(|program| program.recorded_output(&pieces));
+        let ordered_temporal = ordered_temporal.map(|(chain, dispatch)| {
+            dispatch.recorded(&pieces).map(|recorded| (chain, recorded))
+        }).transpose()?;
         let published = evidence.map(|_| pieces.iter().map(|write| {
             let declaration = write.declaration();
             (declaration.op, declaration.output, write.store().region)
         }).collect::<Vec<_>>());
         let mut ids = Vec::new();
         cx.io.rec.publish_resource_writes(&mut pieces, validation, &mut ids)?;
+        if let Some((chain, recorded)) = ordered_temporal {
+            chain.lock().published(recorded, &ids)?;
+        }
         if let (Some(evidence), Some(published)) = (evidence, published) {
             if published.len() != ids.len() { return Err("dispatch_publication_receipt_count"); }
             for ((op, output, region), &version) in published.into_iter().zip(&ids) {
@@ -6110,6 +6139,8 @@ pub struct SeamCompute<C: allwhy::Census = super::images::NoDiag, P: PicturePoli
     live: bool,
     live_pair_trace: Option<&'static pair_trace::Config>,
     dispatch_evidence: Option<Arc<dyn DispatchEvidence>>,
+    temporal_chain: Option<Arc<parking_lot::Mutex<temporal::TemporalChain>>>,
+    picture: u64,
 }
 
 /// What the dispatch's own registers give the program's entry state: the largest thread id of each axis its launch initialises (the
@@ -6142,6 +6173,12 @@ impl SeamCompute {
         SeamCompute { live: true, live_pair_trace: pair_trace::Config::current(), ..Self::new(slots, gpu) }
     }
 
+    pub(super) fn conditional_analysis(
+        code: &[rdna::Inst], plan: Plan, rsrc2: u32,
+    ) -> Result<Arc<Analysed>, &'static str> {
+        Self::analyse_decoded(code, plan, rsrc2, &mut super::fixcompc::Trace::off(&mut ()), super::copyproof::prove)
+    }
+
 }
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
@@ -6149,8 +6186,16 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         self.dispatch_evidence = Some(evidence);
     }
 
+    pub(super) fn set_temporal_chain(&mut self, chain: Arc<parking_lot::Mutex<temporal::TemporalChain>>) {
+        self.temporal_chain = Some(chain);
+    }
+
+    pub(super) fn set_picture(&mut self, picture: u64) {
+        self.picture = picture;
+    }
+
     pub(super) fn with_census(slots: Arc<dyn ComputeSlotSource>, gpu: Box<dyn CsGpu>) -> Self {
-        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), store_vgprs: Default::default(), replay_keys: None, slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(any(test, feature = "loop-watchdog"))] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false, live_pair_trace: None, dispatch_evidence: None }
+        Self { picture_policy: std::marker::PhantomData, table_census: Default::default(), store_vgprs: Default::default(), replay_keys: None, slots, gpu, facts: HashMap::new(), written: Vec::new(), #[cfg(any(test, feature = "loop-watchdog"))] watchdog: Vec::new(), stale: RangeSet::default(), lax: std::cell::RefCell::new(Vec::new()), texel_log: Default::default(), live: false, live_pair_trace: None, dispatch_evidence: None, temporal_chain: None, picture: 0 }
     }
 
     /// On the process's Vulkan device.
@@ -6272,6 +6317,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let user_sgprs = (rsrc2 >> 1) & 0x1F;
         let insts = Self::decode_program(arena, program, addr)?;
         let plan = rdna::analysis::analyze_native(&insts, user_sgprs as u16, 0, &seeds);
+        Self::analyse_decoded(&insts, plan, rsrc2, fill_trace, prove_copy)
+    }
+
+    fn analyse_decoded<F: super::fixcompc::TracePolicy>(
+        insts: &[rdna::Inst], plan: Plan, rsrc2: u32,
+        fill_trace: &mut super::fixcompc::Trace<'_, F>,
+        prove_copy: impl FnOnce(&[rdna::Inst], u16) -> Result<super::copyproof::CopyShape, &'static str>,
+    ) -> Facts {
+        let user_sgprs = (rsrc2 >> 1) & 0x1F;
         if !plan.errors.is_empty() {
             return Err(refusal::PLAN_ERRORS);
         }
@@ -6916,6 +6970,53 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             analyse_without_comp(self)
         };
         let analysed = analysed?;
+        let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
+        let conditional = if self.live && !ALL_WHY && !WHAT_IF && !run_all && prog.object.bindless
+            && !d.predicated && whole_groups && !cx.unrun.tainted_now()
+            && let Some(guard) = &analysed.nonzero_comparison && guard.local == local
+            && let Some(source) = analysed.plan.resources.get(guard.source)
+            && source.dwords.iter().all(|word| survey::prov_registers_proved(word, regs))
+        {
+            (|| {
+                let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true,
+                    log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
+                let mut words = [0; 8];
+                if source.dwords.len() != words.len() { return None; }
+                for (word, prov) in words.iter_mut().zip(&source.dwords) {
+                    let Val::Known(value) = read_descriptor_word(&mut Evaluation::off(), &guest, prov, &user, code_base).ok()? else { return None };
+                    *word = value;
+                }
+                let texture = Tsharp::decode(&words);
+                let span = super::issue::seam::Span { base: texture.base, lo: 0, hi: 0, first: 0, count: 1 };
+                if texture.ty != 9 || texture.dst_sel & 7 != 4
+                    || super::images::view_range(&texture) != (0, 0) || super::images::texture_layers(&words) != (0, 1)
+                    || cx.io.arena.visibility().is_err()
+                {
+                    return None;
+                }
+                let surface = cx.images.held(texture.base)?;
+                let spec = super::images::texture_spec(&words).ok()?;
+                if spec.format != surface.format || surface.extent.depth != 1
+                    || (spec.t.width, spec.t.height) != (surface.extent.width, surface.extent.height)
+                    || groups[0].checked_mul(local[0])? > surface.extent.width
+                    || groups[1].checked_mul(local[1])? > surface.extent.height
+                {
+                    return None;
+                }
+                let operation = cx.io.rec.begin_resource_operation(*at, 0).ok()?;
+                let pin = super::resolve::pin_selected_images(cx.io.arena, &mut *cx.images, operation,
+                    std::iter::once(super::resolve::ImageInput { surface, span, depth_compare: false, expected: None })).ok()?;
+                if !pin.zero { return None; }
+                let evidence = crate::gpu::native_shader::DispatchInputEvidence {
+                    user: &[], plan: &analysed.plan, scalar: &|_, _| None,
+                    image: &|pc, res, component| ((pc, res, component) == (guard.pc, guard.source, 0)).then_some(0),
+                };
+                let form = cx.shaders.conditional_compute(id, prog.object.shader, &evidence)?;
+                Some((form, (surface, span), pin.versions))
+            })()
+        } else { None };
+        let prog = conditional.as_ref().map_or_else(|| prog.clone(), |(form, _, _)| form.program.clone());
+        let analysed = conditional.as_ref().map_or(analysed, |(form, _, _)| form.analysis.clone());
         let plan = &analysed.plan;
         // The graphics pipe ignores ORDER_MODE and the ISA promises no launch order, so a program whose result depends on the order of its
         // waves gets a valid result in any order (`WaveOrder::AnyValid`, counted); the forms whose order the ISA defines keep the refusal.
@@ -6949,7 +7050,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             by_header.as_ref(),
             &id,
         ));
-        let slots = slots.map_err(Why::new)?;
+        let slots = match &conditional {
+            Some((form, _, _)) => form.slots.clone(),
+            None => slots.map_err(Why::new)?,
+        };
         if pair_trace.is_none() && !ALL_WHY && !WHAT_IF && !run_all && let Some(config) = self.live_pair_trace {
             *pair_trace = config.paired(&slots);
             if let Some(pair) = pair_trace.as_deref_mut() {
@@ -6968,7 +7072,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if !bindless && !compute_decision!(trace, epoch0, SGPR_BLOCK, plain_sgpr_block_fits(block_dwords)) {
             return Err(Why::new(refusal::SGPR_BLOCK_TOO_LARGE));
         }
-        let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
         let lax = run_all.then_some(&self.lax);
         let guest = super::guest::GuestReader::<false, _> {
             arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: true,
@@ -7137,7 +7240,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let pin_image_inputs = cx.unrun.is_live() && !run_all && cx.io.arena.visibility().is_ok();
         let mut buffer_descriptors = if pin_image_inputs { vec![None; plan.resources.len()] } else { Vec::new() };
         let mut image_inputs = Vec::new();
-        let mut zero_comparison_input = None;
+        let mut zero_comparison_input = conditional.as_ref().map(|(_, input, ids)| (*input, ids.clone()));
         let mut storage_windows = Vec::new();
         // What the store proof is asked about (`overwrite.rs`): the cells a stored-only storage image owes the arena no bytes of.
         let ovw = overwrite::Launch { user: &user, groups, local, whole_groups };
@@ -8717,11 +8820,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         // What the command stands on that a shader of the frame wrote is resolved on the device just before it (`resolve.rs`):
         // the kernel writes the block's words, so the block is given its place first.
-        if cx.unrun.is_live() && cx.io.arena.visibility().is_ok()
+        let needs_guard = cx.unrun.is_live() && cx.io.arena.visibility().is_ok()
             && jobs.iter().any(|job| job.kind != super::resolve::Kind::Args)
             && (device_ranged || analysed.unbounded_store.is_some() || bound.iter().any(|binding| {
                 matches!(binding, Bound::Image { written: true, .. } | Bound::Buffer { written: true, .. } | Bound::Mips { .. })
-            }))
+            }));
+        if needs_guard && (!bindless || run_all || d.predicated || !whole_groups || has_table
+            || regs.tail.counts != [0; 3] || device_ranged || analysed.unbounded_store.is_some()
+            || jobs.iter().any(|job| job.kind != super::resolve::Kind::Load)
+            || temporal::HistoryPass::identify(plan).is_some())
         {
             // A legacy resolver ring has no validity result for the whole
             // operation. Leave its possible outputs protected until W can
@@ -8815,6 +8922,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         if let Some(pair) = pair_trace.as_deref_mut() {
             pair.launch(launch);
         }
+        let guarded = if needs_guard {
+            let Launch::Direct(groups) = launch else { return Err(Why::new("lookup_launch_unproved")) };
+            let resolve_at = cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 0)).map_err(Why::new)?;
+            let consumer = cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 1)).map_err(Why::new)?;
+            let inputs = jobs.iter().map(|job| super::resolve::guarded_scalar_input(cx, job, resolve_at))
+                .collect::<Result<Vec<_>, _>>().map_err(Why::new)?;
+            Some(self.gpu.guard_dispatch_bindings(&mut cx.io, cb, resolve_at, consumer, groups,
+                &inputs, &jobs, runs.as_ref().ok_or(Why::new("lookup_input_unproven"))?, cx.ring).map_err(Why::new)?)
+        } else { None };
         let (mut probe_ticket, probe_shader, shader_gap, resolver_output_gap) = if WHAT_IF && run_all
             && (indirect_probe.is_some() || has_table || !device_probe_requests.is_empty()) && let Some(scope) = trace.scope()
         {
@@ -8861,7 +8977,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         } else { (None, None, None, None) };
         let probe_outputs = probe_ticket.as_ref().map_or_else(Vec::new, shader_probe::Ticket::resolver_outputs);
         let mut resolver_launches = 0;
-        if let Some(runs) = &runs {
+        if let Some(runs) = &runs && guarded.is_none() {
             let uses = cx.unrun.records_uses();
             let picture_limit = if P::ENABLED && uses && jobs.iter().any(|job| job.kind == super::resolve::Kind::Image) {
                 cx.io.rec.picture_resolve_jobs()
@@ -9058,7 +9174,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             if !image_inputs.is_empty() {
                 let selected = image_inputs.iter().enumerate().map(|(index, &(res, (surface, span)))| {
                     let zero_proof = zero_comparison_input.as_ref().and_then(|((source, source_span), ids)| {
-                        (surface == *source && span == *source_span).then_some(ids.as_slice())
+                        (surface.image == source.image && surface.format == source.format
+                            && surface.aspect == source.aspect && span == *source_span).then_some(ids.as_slice())
                     });
                     let previous = expected.get(index).and_then(Option::as_deref);
                     super::resolve::ImageInput {
@@ -9067,6 +9184,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                 });
                 if let Some(((source, span), ids)) = zero_comparison_input.as_ref() {
+                    if !image_inputs.iter().any(|(_, (bound, range))| {
+                        bound.image == source.image && bound.format == source.format
+                            && bound.aspect == source.aspect && range == span
+                    }) {
+                        return Err(Why::new("compute_comparison_input_changed"));
+                    }
                     let pin = super::resolve::pin_selected_images(cx.io.arena, &mut *cx.images, consumer,
                         std::iter::once(super::resolve::ImageInput { surface: *source, span: *span,
                             depth_compare: false, expected: Some(ids.as_slice()) })).map_err(Why::new)?;
@@ -9112,9 +9235,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 && (0..user_sgprs).all(|k| regs.proven(Space::Sh, REG_USER_DATA + k))
                 && proof.covers(launch, local, whole_groups, &block, &bound, plan)
         });
+        let mut ordered_temporal = None;
         let dispatch_writes = if cx.unrun.is_live() && !run_all && !cx.unrun.tainted_now()
             && !device_ranged && analysed.unbounded_store.is_none()
-            && jobs.iter().all(|job| job.kind == super::resolve::Kind::Args)
+            && (guarded.is_some() || jobs.iter().all(|job| job.kind == super::resolve::Kind::Args))
             && bound.iter().any(|b| matches!(b, Bound::Buffer { written: true, .. }
                 | Bound::Image { written: true, .. } | Bound::Mips { .. }))
             && cx.io.arena.visibility().is_ok()
@@ -9125,6 +9249,26 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 _ => None,
             });
             let op = cx.io.rec.write_claims().and_then(|claims| claims.operation(*at, 0)).map_err(Why::new)?;
+            #[cfg(test)]
+            {
+                use super::resource::fixtures::joined::proof::{Event, collecting, observe};
+                if collecting() {
+                    for binding in &bound {
+                        let Bound::Buffer { res, placed, written: true, .. } = binding else { continue };
+                        let Some(buffer) = placed.buf else { continue };
+                        let region = super::resource::Region { resource: super::resource::Resource::Buffer(buffer),
+                            bytes: placed.range, rect: None, z: None, samples: None };
+                        if let Ok(backing) = super::resolve::resident_runs(cx.io.arena, cx.images, region) {
+                            observe(|| Event::BufferBinding { at: *at, program, output: *res as u32, bytes: placed.range, backing });
+                        }
+                    }
+                }
+            }
+            if let Some(chain) = self.temporal_chain.as_deref()
+                && let Some(dispatch) = chain.lock().begin(cx, plan, &bound, op, self.picture).map_err(Why::new)?
+            {
+                ordered_temporal = Some((chain, dispatch));
+            }
             let only_output = outputs.next().filter(|&res| !plan.resources[res].read && outputs.next().is_none());
             let mut exact = scalar_fill.zip(analysed.immediate_dword).map(|(fill, (index, _))| (index, ExactBufferWrite::Fill(fill)));
             if exact.is_none() && direct && whole_groups && let Some(index) = only_output {
@@ -9152,13 +9296,23 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                 }
             }
-            let proof = super::resource::BindingProof::Prepared(op);
+            let proof = guarded.as_ref().map_or(super::resource::BindingProof::Prepared(op), |guard| guard.proof.clone());
             Some(DispatchWrites::prepare(cx, *at, cb, &bound, exact, volume_cell, &analysed, &ovw, wave64,
                 whole_volume, &buffer_descriptors, self.dispatch_evidence.as_deref(), proof).map_err(Why::new)?)
         } else {
             None
         };
-        let recorded = if let Some((at, scope)) = trace.seal_scope() {
+        let lookup = guarded.as_ref().and_then(|guard| match &guard.proof {
+            super::resource::BindingProof::Dynamic(ticket) => Some((guard.storage.clone(), ticket.clone())),
+            _ => None,
+        });
+        let recorded = if let Some(guard) = guarded {
+            if !descs.is_empty() || dispatch_writes.is_none() {
+                Err("lookup_binding_layout_unproved")
+            } else {
+                self.gpu.dispatch_guarded(cb, &object, guard)
+            }
+        } else if let Some((at, scope)) = trace.seal_scope() {
             let mut evaluation = scope.compute_device_evaluation(at, epoch0, dispatch_seal::RECORD_LAUNCH);
             dispatch_seal::record_dispatch_launch(&mut evaluation, &mut *self.gpu, cb, &object, &descs, launch)
         } else {
@@ -9182,6 +9336,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }
             return Err(Why::new(why));
         }
+        #[cfg(test)]
+        super::resource::fixtures::joined::proof::observe(|| {
+            super::resource::fixtures::joined::proof::Event::Issued { at: *at, program }
+        });
         if let Some(pair) = pair_trace.as_deref_mut() {
             pair.recorded();
         }
@@ -9356,7 +9514,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             } else {
                 None
             };
-            writes.finish(cx, cb, None, temporal, self.dispatch_evidence.as_deref()).map_err(Why::new)?;
+            writes.finish(cx, cb, None, temporal, self.dispatch_evidence.as_deref(), ordered_temporal, lookup).map_err(Why::new)?;
         }
         // A dispatch the dataflow proves fills memory with one word of its user data (`fillproof`: a straight-line program whose
         // only memory effect is one formatted store at the linear thread index): its bytes are exactly `filled.range`, which is
@@ -10180,6 +10338,7 @@ pub struct VkGpu {
     table_in: Option<(vk::CommandBuffer, u64)>,
     /// The descriptor resolver of the dispatches' GPU-written descriptor words.
     resolver: super::resolve::Resolver,
+    lookup: Option<super::resolve::validation::SharedLookup>,
     /// The host-visible ring of the blocks the resolver completes (made at the first use), its mapping and fill.
     host_ring: Option<(vk::Buffer, vk::DeviceMemory, HostMap)>,
     host_at: u64,
@@ -10198,7 +10357,7 @@ const ZERO_PAGE_BYTES: u64 = 4096;
 impl VkGpu {
     pub fn new() -> VkGpu {
         let c = crate::gpu::vk::ctx();
-        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, sets: Default::default(), #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None, resolver: super::resolve::Resolver::new(), host_ring: None, host_at: 0, zero: None }
+        VkGpu { shaders: ash::ext::shader_object::Device::new(&c.instance, &c.device), ring: None, at: 0, sets: Default::default(), #[cfg(feature = "loop-watchdog")] watchdog: None, table_in: None, resolver: super::resolve::Resolver::new(), lookup: None, host_ring: None, host_at: 0, zero: None }
     }
 
     /// Whether a block of `bytes` fits in what is left of the rings a dispatch fills: the device ring (`upload`), the host ring of
@@ -10357,6 +10516,55 @@ unsafe fn record_vulkan_launch(device: &ash::Device, cb: vk::CommandBuffer, layo
 }
 
 impl CsGpu for VkGpu {
+    fn guard_dispatch_bindings(
+        &mut self, io: &mut Io<'_>, cb: vk::CommandBuffer, resolver: super::resource::Operation,
+        consumer: super::resource::Operation, groups: [u32; 3], inputs: &[super::resource::Input],
+        jobs: &[Job], runs: &DeviceRuns, ring: u64,
+    ) -> Result<super::resolve::validation::GuardedWork, &'static str> {
+        use super::resolve::validation::{DeferredLookup, GuardArgs, GuardedWork, LookupBuffer, record_guarded_bindings};
+        use super::resource::BindingProof;
+        if self.lookup.is_none() {
+            let shader_int64 = crate::gpu::vk::float_facts().shader & crate::gpu::spirv_code::FloatFacts::INT64 != 0;
+            let features = vk::PhysicalDeviceFeatures::default().shader_int64(shader_int64);
+            // Storage is held by every deferred operation until its batch ends.
+            self.lookup = Some(Arc::new(parking_lot::Mutex::new(unsafe { LookupBuffer::create(16384, &features)? })));
+        }
+        let storage = self.lookup.as_ref().unwrap().clone();
+        let result = {
+            let mut tables = super::bindless::table().map_err(|_| "lookup_table_unavailable")?;
+            unsafe {
+                record_guarded_bindings(&mut storage.lock(), &mut self.resolver, cb, resolver, consumer,
+                    GuardArgs::Dispatch(groups), inputs, &[], &mut tables, io.arena.queue_order()?, jobs, runs, ring)
+            }
+        };
+        self.table_in = None;
+        match result {
+            Ok((proof, indirect)) => {
+                let BindingProof::Dynamic(ticket) = &proof else { return Err("lookup_wrong_consumer") };
+                io.rec.defer_lookup(DeferredLookup { storage: storage.clone(), ticket: ticket.clone(), writes: Vec::new() })?;
+                Ok(GuardedWork { storage, proof, indirect })
+            }
+            Err((why, ticket)) => {
+                if let Some(ticket) = ticket {
+                    io.rec.defer_lookup(DeferredLookup { storage, ticket, writes: Vec::new() })?;
+                }
+                Err(why)
+            }
+        }
+    }
+
+    fn dispatch_guarded(
+        &mut self, cb: vk::CommandBuffer, object: &ComputeObject, guard: super::resolve::validation::GuardedWork,
+    ) -> Result<(), &'static str> {
+        let super::resource::BindingProof::Dynamic(ticket) = guard.proof else { return Err("lookup_wrong_consumer") };
+        if !object.bindless { return Err("lookup_binding_layout_unproved"); }
+        // The fixed bind table and push constants were rebound after the guard.
+        unsafe {
+            crate::gpu::vk::defer::bind_shaders(cb, self.shaders.fp(), &[vk::ShaderStageFlags::COMPUTE], &[object.shader]);
+            guard.indirect.record(&mut guard.storage.lock(), cb, ticket.consumer)
+        }
+    }
+
     fn max_group_count(&self) -> [u32; 3] {
         crate::gpu::vk::ctx().limits.max_compute_work_group_count
     }

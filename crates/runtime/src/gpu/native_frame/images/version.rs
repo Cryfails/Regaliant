@@ -815,6 +815,16 @@ impl History {
         Ok(())
     }
 
+    pub(in crate::gpu::native_frame::images) fn registered_surface(
+        &self, image: vk::Image, aspect: vk::ImageAspectFlags,
+    ) -> Option<(ImageId, Surface)> {
+        let id = *self.handles.get(&image)?;
+        let held = self.images.get(&id)?;
+        let layout = held.layouts.get(&aspect)?;
+        held.views.values().find(|view| view.aspect == aspect && view.format == layout.format
+            && view.extent == layout.extent).map(|&view| (id, view))
+    }
+
     pub(super) fn set_active(&mut self, image: vk::Image, active: bool) {
         if let Some(id) = self.handles.get(&image) {
             self.images.get_mut(id).expect("registered image").active = active;
@@ -2212,7 +2222,7 @@ impl ResourceHistory for History {
             {
                 self.release_blockers(region, clip, backing, op.at);
             }
-            self.insert_version(ResourceVersion {
+            let version = ResourceVersion {
                 id,
                 region,
                 backing,
@@ -2222,7 +2232,12 @@ impl ResourceHistory for History {
                     phase: self.phase_of(op.batch),
                     write: Arc::new(write),
                 },
+            };
+            #[cfg(test)]
+            super::super::resource::fixtures::joined::proof::observe(|| {
+                super::super::resource::fixtures::joined::proof::Event::Published(version.clone())
             });
+            self.insert_version(version);
             ids.push(id);
         }
         Ok(())

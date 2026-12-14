@@ -314,6 +314,20 @@ pub(crate) struct GuardedIndirect {
     kind: IndirectKind,
 }
 
+pub(crate) type SharedLookup = std::sync::Arc<parking_lot::Mutex<LookupBuffer>>;
+
+pub(crate) struct GuardedWork {
+    pub storage: SharedLookup,
+    pub proof: BindingProof,
+    pub indirect: GuardedIndirect,
+}
+
+pub(crate) struct DeferredLookup {
+    pub storage: SharedLookup,
+    pub ticket: LookupTicket,
+    pub writes: Vec<RecordedWrite>,
+}
+
 impl GuardedIndirect {
     /// Caller rebinds the consumer's compute state after the guard or
     /// opens the draw's rendering scope. An indirect draw does not guard

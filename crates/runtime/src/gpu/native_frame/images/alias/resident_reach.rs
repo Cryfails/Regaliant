@@ -108,6 +108,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let held = self.active.surfaces.get(&base).filter(|entry| entry.image == surface.image)
             .or_else(|| self.contents.parked.get(&base)?.iter()
                 .find(|p| p.e.image == surface.image).map(|p| &p.e))
+            .or_else(|| self.color_replacements.iter().find(|item| item.entry.image == surface.image)
+                .map(|item| &item.entry))
             .ok_or("resource_image_inactive")?;
         if !held.aspect.contains(surface.aspect) {
             return Err("resource_image_layout_changed");

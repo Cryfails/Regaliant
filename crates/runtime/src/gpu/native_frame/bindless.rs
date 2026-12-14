@@ -2242,7 +2242,7 @@ impl Table {
             .texels
             .iter()
             .filter(|(_, (_, s))| {
-                texel_idle(self.slots[s.binding as usize].last_used(s.index), now) && !self.versions.retains(*s, None)
+                texel_idle(self.slots[s.binding as usize].last_used(s.index), now) && !self.retains_version(*s, None)
             })
             .map(|(k, _)| *k)
             .collect();
@@ -2639,7 +2639,7 @@ impl Table {
                 }
             }
         }
-        if self.versions.retains(slot, None) {
+        if self.retains_version(slot, None) {
             self.version_retired_slots.push(slot);
         } else {
             self.slots[slot.binding as usize].release(slot.index);

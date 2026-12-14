@@ -1222,6 +1222,10 @@ pub(crate) struct ComputeIndex {
 type DispatchSlots = (u32, Vec<(u32, u32, Option<&'static str>, bool, bool)>);
 
 impl ComputeIndex {
+    pub(crate) fn loaded_facts(&self, id: &ComputeId, program_id: u64) -> Option<&Facts> {
+        self.by_id.get(id)?.iter().find(|facts| facts.program_id == program_id)
+    }
+
     pub(crate) fn new() -> Self {
         Self { by_id: HashMap::new(), objects: HashMap::new(), slots: HashMap::new() }
     }

@@ -369,6 +369,12 @@ pub(super) fn pin_selected_images<'a>(
                 for backing in argument_backings(piece.bytes, &runs)? {
                     let bytes = backing_bytes(backing);
                     history.revalidate(id, Region { bytes, ..piece }, backing, access)?;
+                    #[cfg(test)]
+                    super::resource::fixtures::joined::proof::observe(|| {
+                        super::resource::fixtures::joined::proof::Event::Pinned {
+                            reader: consumer, usage: Use::Read, region: Region { bytes, ..piece }, version: id, backing,
+                        }
+                    });
                 }
                 history.retain(id, consumer.batch)?;
                 ids.push(id);
@@ -400,6 +406,50 @@ pub(super) fn pin_buffer_input(
     let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
     let runs = resident_runs(arena, images, region)?;
     check_dispatch_input(arena, consumer, region, &runs)
+}
+
+/// The guarded scalar-load route accepts only fixed source clips. A pointer
+/// chain needs proof for every dereference before it can enter this route.
+pub(super) fn guarded_scalar_input(
+    cx: &mut Ctx<'_>, job: &Job, reader: Operation,
+) -> Result<Input, &'static str> {
+    let [Src::Chain(chain)] = job.words.as_slice() else { return Err("lookup_input_unproven") };
+    if job.kind != Kind::Load || !chain.ops.is_empty() {
+        return Err("lookup_input_unproven");
+    }
+    let bytes = GuestRange {
+        base: chain.base.checked_add(u64::from(job.load_off)).ok_or("lookup_input_unproven")?,
+        len: u64::from(job.out2) * 4,
+    };
+    let buffer = cx.io.arena.locate(bytes)?;
+    let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
+    let runs = resident_runs(cx.io.arena, cx.images, region)?;
+    check_dispatch_input(cx.io.arena, reader, region, &runs)?;
+    let access = Access::Gpu { op: reader, usage: Use::Read };
+    let mut input = None;
+    cx.images.with_history(&mut |history| history.inspect(region, &runs, access,
+        &mut |piece, evidence| {
+            let Evidence::Version(version) = evidence else { return Err("lookup_input_unproven") };
+            let Producer::Gpu { write, .. } = &version.producer else { return Err("lookup_input_unproven") };
+            if piece.bytes != bytes || input.is_some() {
+                return Err("lookup_input_unproven");
+            }
+            let op = write.declaration().op;
+            input = Some((op, version.id));
+            Ok(())
+        }))?;
+    let (producer, version) = input.ok_or("lookup_input_unproven")?;
+    if cx.io.arena.queue_order()?.dependency(producer, access).map_err(|stop| stop.0)? != Dependency::Ready {
+        return Err("lookup_dependency_pending");
+    }
+    cx.images.with_history(&mut |history| {
+        for &run in &runs {
+            let bytes = backing_bytes(run);
+            history.revalidate(version, Region { bytes, ..region }, run, access)?;
+        }
+        history.retain(version, reader.batch)
+    })?;
+    Ok(Input { producer: producer.at, bytes, op: Some(producer), version: Some(version) })
 }
 
 #[test]
@@ -781,6 +831,8 @@ pub(super) fn ordered_indirect(
         }
         Ok(())
     })?;
+    #[cfg(test)]
+    super::resource::fixtures::joined::proof::observe(|| super::resource::fixtures::joined::proof::Event::Indirect(record));
     Ok(proven)
 }
 

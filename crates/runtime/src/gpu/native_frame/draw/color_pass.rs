@@ -535,8 +535,12 @@ pub(super) fn pin_loads(cx: &mut Ctx<'_>, at: At, loads: &[Option<Read>], area: 
     for &read in loads.iter().flatten() {
         for layer in layers_of(read)? {
             if let Some((region, _, _)) = image_region(cx.images, read, layer, Some(area))? {
-                let runs = super::super::resolve::resident_runs(cx.io.arena, cx.images, region)?;
-                if visibility.check(access, region, &runs)? != Dependency::Ready {
+                // The map can move between the declaration and this check: one retake after the map work, as the pins do.
+                let ready = super::super::compute::retake_after_map_work(cx, "draw_attachment_load", |cx| {
+                    let runs = super::super::resolve::resident_runs(cx.io.arena, cx.images, region)?;
+                    visibility.check(access, region, &runs)
+                })?;
+                if ready != Dependency::Ready {
                     return Err("draw_attachment_input_pending");
                 }
             }

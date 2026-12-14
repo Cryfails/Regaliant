@@ -272,14 +272,83 @@ pub(crate) struct ResourceVersion {
     pub origin: Option<VersionId>,
 }
 
-/// One retained source clip and the producer edge the consumer must order.
-/// The current backing is kept separately from the producer's saved cursor.
+/// Where the bytes of one retained source clip come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceFrom {
+    /// A history version. The current backing is kept separately from the producer's saved cursor.
+    Version { backing: Backing, version: VersionId },
+    /// A block of a sparse image no memory is bound to: the device's non-resident value (Vulkan, Sparse Resources: with
+    /// `residencyNonResidentStrict` an unbound region reads as zeros). No guest backing, no version and no producer stand behind it; the
+    /// consumer samples or copies the sparse image itself. The sparse route is offered only where the device reports that property
+    /// (`images/create.rs`), so no other device reaches this form.
+    DeviceValue,
+}
+
+/// One retained source clip and the producer edge the consumer must order (`writer`: the GPU producer of the version, None for a host
+/// version and for the device's value, which has no producer to wait for).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ImageSource {
     pub region: Region,
-    pub backing: Backing,
-    pub version: VersionId,
+    pub from: SourceFrom,
     pub writer: Option<Operation>,
+}
+
+impl ImageSource {
+    pub(crate) fn of_version(region: Region, backing: Backing, version: VersionId, writer: Option<Operation>) -> Self {
+        Self { region, from: SourceFrom::Version { backing, version }, writer }
+    }
+
+    pub(crate) fn device_value(region: Region) -> Self {
+        Self { region, from: SourceFrom::DeviceValue, writer: None }
+    }
+
+    /// The version this clip reads; None for the device's value.
+    pub(crate) fn version(&self) -> Option<VersionId> {
+        match self.from {
+            SourceFrom::Version { version, .. } => Some(version),
+            SourceFrom::DeviceValue => None,
+        }
+    }
+
+    pub(crate) fn is_device_value(&self) -> bool {
+        matches!(self.from, SourceFrom::DeviceValue)
+    }
+
+    /// The refusal for a retained source that no longer holds (a version changed under it, or a block that was the device's value has
+    /// been bound since).
+    pub(crate) const CHANGED: &'static str = "resource_version_changed";
+}
+
+/// One part of the bytes of a cell, in address order: bytes some memory is bound to (history versions and runs describe them) or bytes of a
+/// sparse image's non-resident block (the device's value; nothing describes them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CellPart {
+    Bound(GuestRange),
+    Device(GuestRange),
+}
+
+/// Cut `bytes` by the sorted, disjoint `device` ranges: the parts in address order, covering `bytes` exactly. No device range met: one
+/// `Bound` part of `bytes` itself. A range that is empty or wraps is refused (`resource_invalid_range`). Pure.
+pub(crate) fn split_by_device(bytes: GuestRange, device: &[GuestRange]) -> Result<Vec<CellPart>, &'static str> {
+    let end = checked_end(bytes)?;
+    let mut parts = Vec::with_capacity(1);
+    let mut at = bytes.base;
+    for &range in device {
+        let stop = checked_end(range)?;
+        let (lo, hi) = (range.base.max(at), stop.min(end));
+        if lo >= hi {
+            continue;
+        }
+        if lo > at {
+            parts.push(CellPart::Bound(GuestRange { base: at, len: lo - at }));
+        }
+        parts.push(CellPart::Device(GuestRange { base: lo, len: hi - lo }));
+        at = hi;
+    }
+    if at < end {
+        parts.push(CellPart::Bound(GuestRange { base: at, len: end - at }));
+    }
+    Ok(parts)
 }
 
 /// A blocker cannot publish. Skipped is a known failed operation with known
@@ -361,6 +430,23 @@ pub(crate) trait ResourceHistory {
         expected: Option<&[VersionId]>,
         visit: &mut dyn FnMut(Region, &ResourceVersion) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
+        self.inspect_image_device(request, runs, &[], access, expected, visit, &mut |_| Err("resource_missing_backing"))
+    }
+    /// `inspect_image` where the bytes of some blocks of a sparse image are the device's value: each cell is cut by the sorted, disjoint
+    /// `device` ranges (guest bytes of blocks no memory is bound to, `NativeImages::sparse_reach`); a device part goes to `visit_device` with
+    /// no version and needs no run, every other part is inspected against `runs` exactly as `inspect_image` does. An empty `device` is
+    /// `inspect_image` exactly. A cell with a device part is never taken as padding-limited texel bytes in that part.
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_image_device(
+        &self,
+        request: Region,
+        runs: &[Backing],
+        device: &[GuestRange],
+        access: Access,
+        expected: Option<&[VersionId]>,
+        visit: &mut dyn FnMut(Region, &ResourceVersion) -> Result<(), &'static str>,
+        visit_device: &mut dyn FnMut(Region) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
         let Resource::Image { id, surface, .. } = request.resource else {
             return Err("resource_image_binding_required");
         };
@@ -386,15 +472,27 @@ pub(crate) trait ResourceHistory {
         };
         let layout = self.layout(id, surface.aspect)?;
         let padded = self.padding_unpublished(id);
-        visit_image_cells(layout, request, |cell| {
-            let texels = if padded {
-                super::super::draw::color_pass::attachment_store_bytes(layout, cell)?
-            } else {
-                None
-            };
-            let Some(texels) = texels else { return self.inspect(cell, runs, access, &mut accept) };
-            for bytes in texels {
-                self.inspect(Region { bytes, ..cell }, runs, access, &mut accept)?;
+        visit_image_cells(layout, request, |whole| {
+            for part in split_by_device(whole.bytes, device)? {
+                let cell = match part {
+                    CellPart::Device(bytes) => {
+                        visit_device(Region { bytes, ..whole })?;
+                        continue;
+                    }
+                    CellPart::Bound(bytes) => Region { bytes, ..whole },
+                };
+                let texels = if padded {
+                    super::super::draw::color_pass::attachment_store_bytes(layout, cell)?
+                } else {
+                    None
+                };
+                let Some(texels) = texels else {
+                    self.inspect(cell, runs, access, &mut accept)?;
+                    continue;
+                };
+                for bytes in texels {
+                    self.inspect(Region { bytes, ..cell }, runs, access, &mut accept)?;
+                }
             }
             Ok(())
         })
@@ -3447,5 +3545,149 @@ mod n18u5_order_tests {
         // The answer is the answer of the write.
         assert_eq!(gpu.host_write_over(host, run, 5, &[], &none), Err("resource_unordered_writers"));
         assert!(gpu.host_write_over(host, run, 5, &[], &vouch).is_ok());
+    }
+}
+
+/// Unit SR: the bytes of a non-resident block of a sparse image are the device's value (no run, no version).
+#[cfg(test)]
+mod n20sr_tests {
+    use super::*;
+    use crate::gpu::native_frame::{
+        detile::{NativeLayout, SurfaceDesc},
+        images::NativeImages,
+        issue::seam::{RangeMark, Span, Surface},
+    };
+    use crate::mem::{BackingRun, DirectBacking};
+    use ash::vk::Handle;
+
+    const ACCESS: Access = Access::CpuRead { slot: None };
+
+    fn range(base: u64, len: u64) -> GuestRange {
+        GuestRange { base, len }
+    }
+
+    #[test]
+    fn a_cell_is_cut_by_the_device_ranges_in_address_order() {
+        let cell = range(0x1000, 0x400);
+        let bound = |b, l| CellPart::Bound(range(b, l));
+        let device = |b, l| CellPart::Device(range(b, l));
+        // No device range, or none that meets the cell: the cell itself, one bound part.
+        assert_eq!(split_by_device(cell, &[]), Ok(vec![bound(0x1000, 0x400)]));
+        assert_eq!(split_by_device(cell, &[range(0x800, 0x100), range(0x2000, 0x10)]), Ok(vec![bound(0x1000, 0x400)]));
+        // Inside, at the start, at the end, and the whole cell.
+        assert_eq!(split_by_device(cell, &[range(0x1100, 0x100)]), Ok(vec![bound(0x1000, 0x100), device(0x1100, 0x100), bound(0x1200, 0x200)]));
+        assert_eq!(split_by_device(cell, &[range(0x1000, 0x100)]), Ok(vec![device(0x1000, 0x100), bound(0x1100, 0x300)]));
+        assert_eq!(split_by_device(cell, &[range(0x1300, 0x100)]), Ok(vec![bound(0x1000, 0x300), device(0x1300, 0x100)]));
+        assert_eq!(split_by_device(cell, &[range(0x1000, 0x400)]), Ok(vec![device(0x1000, 0x400)]));
+        // A range that sticks out of the cell is cut to it; two ranges leave the bound bytes between them.
+        assert_eq!(split_by_device(cell, &[range(0xf00, 0x200)]), Ok(vec![device(0x1000, 0x100), bound(0x1100, 0x300)]));
+        assert_eq!(split_by_device(cell, &[range(0x1300, 0x200)]), Ok(vec![bound(0x1000, 0x300), device(0x1300, 0x100)]));
+        assert_eq!(
+            split_by_device(cell, &[range(0x1000, 0x80), range(0x1200, 0x80)]),
+            Ok(vec![device(0x1000, 0x80), bound(0x1080, 0x180), device(0x1200, 0x80), bound(0x1280, 0x180)])
+        );
+        // An empty or wrapping range, or cell, is refused, never skipped.
+        assert_eq!(split_by_device(cell, &[range(0x1100, 0)]), Err("resource_invalid_range"));
+        assert_eq!(split_by_device(cell, &[range(u64::MAX - 1, 8)]), Err("resource_invalid_range"));
+        assert_eq!(split_by_device(range(0x1000, 0), &[]), Err("resource_invalid_range"));
+    }
+
+    fn mapping(base: u64, len: u64) -> Backing {
+        Backing {
+            allocation: 1,
+            storage: Storage::Direct(BackingRun {
+                guest: base,
+                backing: DirectBacking { physical: base, len, lifetime: 1, exposure: 0 },
+                writer_protected: true,
+            }),
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 1 },
+            watch: 1,
+        }
+    }
+
+    /// A 1024x1024 D32 image of two layers at `base`, registered and bound, with one run over all of it (the fixture of the resource tests).
+    fn depth(store: &mut NativeImages, base: u64) -> (Region, Backing) {
+        let extent = vk::Extent3D { width: 1024, height: 1024, depth: 1 };
+        let layout = Arc::new(NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 22, width: 1024, height: 1024, levels: 1, slices: 2, linear_pitch: None,
+        }).unwrap());
+        let stride = layout.slice_size;
+        let plane = range(base, stride * 2);
+        let aspect = vk::ImageAspectFlags::DEPTH;
+        let surface = Surface {
+            base, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(1), format: vk::Format::D32_SFLOAT,
+            extent, aspect, image_aspect: aspect,
+        };
+        let id = store.resource_history().register(surface.image, None, Arc::new(ImageLayout {
+            format: vk::Format::D32_SFLOAT, aspect, extent, layers: 2, samples: 1, stride, layout, plane, metadata: Arc::from([]),
+        })).unwrap();
+        store.bind_resource_view(id, surface).unwrap();
+        let span = Span { base, lo: 0, hi: 0, first: 0, count: 2 };
+        (Region { resource: Resource::Image { id, surface, span }, bytes: plane, rect: None, z: None, samples: None }, mapping(base, plane.len))
+    }
+
+    fn inspect(
+        store: &NativeImages, request: Region, run: Backing, device: &[GuestRange],
+    ) -> Result<(Vec<(GuestRange, VersionId)>, Vec<GuestRange>), &'static str> {
+        let (mut versions, mut parts) = (Vec::new(), Vec::new());
+        store.image_content_history().inspect_image_device(
+            request, &[run], device, ACCESS, None,
+            &mut |region, version| { versions.push((region.bytes, version.id)); Ok(()) },
+            &mut |region| { parts.push(region.bytes); Ok(()) },
+        )?;
+        Ok((versions, parts))
+    }
+
+    #[test]
+    fn a_device_part_of_a_cell_needs_no_version_and_a_hole_that_is_not_device_still_refuses() {
+        let mut store = NativeImages::new();
+        let (all, run) = depth(&mut store, 0x400000);
+        let Resource::Image { id, surface, .. } = all.resource else { unreachable!() };
+        let mut cells = Vec::new();
+        visit_image_cells(store.image_content_history().layout(id, surface.aspect).unwrap(), all, |cell| {
+            cells.push(cell);
+            Ok(())
+        }).unwrap();
+        assert_eq!(cells.len(), 2);
+        let (zero, one) = (cells[0], cells[1]);
+        // Layer 0 holds versions over the bytes around a hole; layer 1 holds one version over all of it.
+        let hole = range(zero.bytes.base + 0x1_0000, 0x2_0000);
+        let first = range(zero.bytes.base, 0x1_0000);
+        let last = range(hole.base + hole.len, zero.bytes.base + zero.bytes.len - (hole.base + hole.len));
+        let v_first = store.history_fixture_upload(Region { bytes: first, ..zero }, run);
+        let v_last = store.history_fixture_upload(Region { bytes: last, ..zero }, run);
+        let v_one = store.history_fixture_upload(one, run);
+        // The hole is a read before any write for the version history, exactly as before this unit; an empty device list changes nothing.
+        assert_eq!(inspect(&store, all, run, &[]), Err("read_before_write"));
+        // A device range over exactly the hole: the bound parts read their versions, the hole is the device's value.
+        let (versions, parts) = inspect(&store, all, run, &[hole]).unwrap();
+        assert_eq!(versions, [(first, v_first), (last, v_last), (one.bytes, v_one)]);
+        assert_eq!(parts, [hole]);
+        // A device range that is smaller than the hole leaves bytes with no version: still refused.
+        assert_eq!(inspect(&store, all, run, &[range(hole.base, 0x1_0000)]), Err("read_before_write"));
+        // A range outside the image's cells meets nothing: refused as for no range.
+        assert_eq!(inspect(&store, all, run, &[range(0x10, 0x10)]), Err("read_before_write"));
+        // A cell wholly the device's value is not looked up at all: the versions under it are not asked about.
+        let (versions, parts) = inspect(&store, all, run, &[zero.bytes]).unwrap();
+        assert_eq!(versions, [(one.bytes, v_one)]);
+        assert_eq!(parts, [zero.bytes]);
+        // The plain call is the same call with no device range, and its result for a bound image is unchanged.
+        let mut plain = Vec::new();
+        store.image_content_history().inspect_image(one, &[run], ACCESS, None, &mut |region, version| {
+            plain.push((region.bytes, version.id));
+            Ok(())
+        }).unwrap();
+        assert_eq!(plain, [(one.bytes, v_one)]);
+    }
+
+    #[test]
+    fn a_source_has_a_version_or_the_devices_value_and_never_both() {
+        let region = Region { resource: Resource::Host, bytes: range(0x1000, 0x10), rect: None, z: None, samples: None };
+        let device = ImageSource::device_value(region);
+        assert!(device.is_device_value());
+        assert_eq!((device.version(), device.writer), (None, None));
+        let versioned = ImageSource::of_version(region, mapping(0x1000, 0x10), VersionId(7), None);
+        assert!(!versioned.is_device_value());
+        assert_eq!((versioned.version(), versioned.writer), (Some(VersionId(7)), None));
     }
 }

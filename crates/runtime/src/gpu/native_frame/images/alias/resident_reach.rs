@@ -26,10 +26,14 @@
 //! parts of a stencil-only format). A part the layout holds no bytes for is skipped when its own level and layer cannot meet the reach, else the
 //! check refuses `sparse_unit_extent_unknown`.
 //!
-//! An unbound answer is still `arena_gap` at the callers. A read of a proven-unbound unit gives the device's value (`residencyNonResidentStrict`:
-//! zeros) and needs no guest bytes, but every consumer of this check wants a guest `Backing` run for each byte of the reach (`AliasPlan::resident_snapshot`,
-//! `ImageSource::backing`), and a non-resident block has no guest memory to run over; serving it needs a source that is the image's own value
-//! (`images/version.rs` `ImageSource`, `images/parked_compare.rs`, `images.rs` `resource_backing`), outside this unit's files.
+//! A block no memory is bound to is the device's value, not a gap (`SparseReach::Device`, unit SR). Vulkan, Sparse Resources: a read of a region of a
+//! sparse image with no memory bound gives the device's value, with `residencyNonResidentStrict` (which `create.rs` requires before it offers the
+//! sparse route) zeros; a write to it is discarded. So the guest bytes of such a block need no run and no version: `history_resource_backing` returns
+//! the runs of the bound bytes only, `history_device_ranges` names the others, `AliasPlan::resident` and `cuts` take a gap inside them as no run and no
+//! cut (a GPU write there is dropped as the device drops it), and `retained_image_sources_with` gives them as `ImageSource::device_value`. What stays a
+//! refusal, with its case printed: a block resident in the game that the engine has placed nowhere (`unit_unplaced`: the game holds bytes there that the
+//! device does not, so zeros would be wrong), bytes no unit names (`uncovered_bytes`), bytes several blocks name where some are bound
+//! (`unit_partly_resident`), a record that is missing, another image's, or without a feed or binder, and a stencil read of a record with no stencil plane.
 //!
 //! Cost per check: one record lookup, one pass over the image's units, one atomic compare for the gate; only after a map change one read of the
 //! log (shared by all checks of that generation, `Feed::map_current_over`).
@@ -191,6 +195,48 @@ fn unit_may_meet(record: &SparseRecord, fs: &sparse::FormatSparse, part: Part, s
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only: the map log a test stands in for the kernel's (`test_log`).
+    static TEST_LOG: std::cell::RefCell<Option<std::rc::Rc<dyn sparse::feed::MapLog>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with the map log a sparse record is judged against: the kernel's own, which is what the live callers of the record ask.
+fn with_map_log<R>(f: impl FnOnce(&dyn sparse::feed::MapLog) -> R) -> R {
+    #[cfg(test)]
+    {
+        if let Some(log) = TEST_LOG.with(|slot| slot.borrow().clone()) {
+            return f(&*log);
+        }
+    }
+    f(&sparse::feed::KernelLog)
+}
+
+/// What the record of a sparse image says about one reach ([`NativeImages::sparse_reach`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) enum SparseReach {
+    /// Every byte of the reach lies in a block memory is bound to.
+    Bound,
+    /// The listed bytes (sorted, disjoint, joined where they touch; never empty) lie in blocks nothing is bound to and read as the device's
+    /// non-resident value; every other byte of the reach is bound. No guest memory, no version and no producer stand behind them.
+    Device(Vec<crate::gpu::native_frame::compute::GuestRange>),
+    /// A case that stays a refusal (`arena_gap` at the callers), by name.
+    Refused(&'static str),
+}
+
+/// Sorted, disjoint, joined ranges of `(start, end)` pairs.
+pub(in crate::gpu::native_frame::images) fn merge_ranges(mut spans: Vec<(u64, u64)>) -> Vec<crate::gpu::native_frame::compute::GuestRange> {
+    spans.sort_unstable();
+    let mut out: Vec<crate::gpu::native_frame::compute::GuestRange> = Vec::with_capacity(spans.len());
+    for (lo, hi) in spans {
+        match out.last_mut() {
+            Some(last) if lo <= last.base + last.len => last.len = last.len.max(hi - last.base),
+            _ => out.push(crate::gpu::native_frame::compute::GuestRange { base: lo, len: hi - lo }),
+        }
+    }
+    out
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Check the actual native object before consulting its game backing.
     /// The active image at this base may be a different interpretation.
@@ -233,20 +279,123 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// Resolve active and retained images against their own residency evidence.
     /// Buffers and mapped image planes may span Direct and Owned allocations.
+    ///
+    /// A sparse image's blocks no memory is bound to have no run: the device holds the non-resident value there (Vulkan, Sparse Resources;
+    /// `residencyNonResidentStrict`, which the sparse route requires, `create.rs`), so the runs returned are those of the bound bytes only, and
+    /// [`NativeImages::history_device_ranges`] names the rest. A case that is no device value stays `arena_gap` with its case printed.
     pub(in crate::gpu::native_frame) fn history_resource_backing(
         &self, arena: &dyn Arena, reach: Region,
     ) -> Result<Vec<Backing>, &'static str> {
+        let mut device = Vec::new();
         if let Resource::Image { .. } = reach.resource {
             let entry = self.retained_resource_entry(reach)?;
-            if entry.sparse.is_some()
-                && let Some(case) = self.sparse_bound_case(entry, reach, &sparse::feed::KernelLog)?
-            {
-                super::note_gap_case("sparse_unbound", case, reach);
-                return Err(hole::ARENA_GAP);
+            if entry.sparse.is_some() {
+                match self.sparse_reach_now(entry, reach)? {
+                    SparseReach::Bound => {}
+                    SparseReach::Device(ranges) => device = ranges,
+                    SparseReach::Refused(case) => {
+                        super::note_gap_case("sparse_unbound", case, reach);
+                        return Err(hole::ARENA_GAP);
+                    }
+                }
             }
         }
         let mark = arena.range_mark().ok_or("resource_backing_mark_unavailable")?;
-        crate::gpu::native_frame::cpu_writes::direct_cpu_clips(reach.bytes, mark)
+        if device.is_empty() {
+            return crate::gpu::native_frame::cpu_writes::direct_cpu_clips(reach.bytes, mark);
+        }
+        let mut runs = Vec::new();
+        for part in crate::gpu::native_frame::resource::split_by_device(reach.bytes, &device)? {
+            if let crate::gpu::native_frame::resource::CellPart::Bound(bytes) = part {
+                runs.extend(crate::gpu::native_frame::cpu_writes::direct_cpu_clips(bytes, mark)?);
+            }
+        }
+        Ok(runs)
+    }
+
+    /// The guest bytes of the reach of a sparse image that have memory behind them, as `(start, end)` pairs in address order: the reach itself when
+    /// every block is bound, the bound parts when some blocks are the device's value ([`NativeImages::sparse_reach_of`]), none when all are.
+    /// A case that is no device value is `arena_gap`, as `resource_sparse_bound` says. The one question `NativeImages::resource_backing` (`images.rs`)
+    /// asks to take the runs of the bound bytes only.
+    pub(in crate::gpu::native_frame::images) fn resource_bound_ranges(
+        &self, held: &Entry, reach: Region,
+    ) -> Result<Vec<(u64, u64)>, &'static str> {
+        let end = checked_end(reach.bytes)?;
+        match self.sparse_reach_now(held, reach)? {
+            SparseReach::Bound => Ok(vec![(reach.bytes.base, end)]),
+            SparseReach::Device(device) => Ok(crate::gpu::native_frame::resource::split_by_device(reach.bytes, &device)?
+                .into_iter()
+                .filter_map(|part| match part {
+                    crate::gpu::native_frame::resource::CellPart::Bound(bytes) => Some((bytes.base, bytes.base + bytes.len)),
+                    crate::gpu::native_frame::resource::CellPart::Device(_) => None,
+                })
+                .collect()),
+            SparseReach::Refused(case) => {
+                super::note_gap_case("sparse_unbound", case, reach);
+                Err(hole::ARENA_GAP)
+            }
+        }
+    }
+
+    /// A retained device-value source still holds: the image's own record, current over its span, says every byte of the source's clip lies in
+    /// a block nothing is bound to. Else `resource_version_changed` (the block was bound since the source was staged, so the value is no longer
+    /// the device's non-resident one), or a retake when the record is not current.
+    pub(in crate::gpu::native_frame) fn check_device_value_source(&self, source: Region) -> Result<(), &'static str> {
+        let entry = self.retained_resource_entry(source)?;
+        match self.sparse_reach_now(entry, source)? {
+            SparseReach::Device(ranges) if super::lies_in_device(&ranges, source.bytes) => Ok(()),
+            _ => Err(crate::gpu::native_frame::resource::ImageSource::CHANGED),
+        }
+    }
+
+    /// The guest bytes of `reach` that are the device's value: blocks of a sparse image no memory is bound to (sorted, disjoint). Empty for
+    /// any other resource, for an image that is not sparse, for a sparse image with no unbound block under the reach, and for every case
+    /// that stays a refusal (the caller then refuses as before). Only a retake (`cpu_write_mapping_changed`) is an error.
+    pub(in crate::gpu::native_frame) fn history_device_ranges(&self, reach: Region) -> Result<Vec<GuestRange>, &'static str> {
+        if !matches!(reach.resource, Resource::Image { .. }) {
+            return Ok(Vec::new());
+        }
+        let Ok(entry) = self.retained_resource_entry(reach) else { return Ok(Vec::new()) };
+        if entry.sparse.is_none() {
+            return Ok(Vec::new());
+        }
+        match self.sparse_reach_now(entry, reach) {
+            Ok(SparseReach::Device(ranges)) => Ok(ranges),
+            Ok(_) => Ok(Vec::new()),
+            Err("cpu_write_mapping_changed") => Err("cpu_write_mapping_changed"),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// [`NativeImages::sparse_entry_reach`] over the kernel's map log.
+    pub(in crate::gpu::native_frame::images) fn sparse_entry_reach_now(
+        &self, held: &Entry, aspect: vk::ImageAspectFlags,
+    ) -> Result<SparseReach, &'static str> {
+        with_map_log(|log| self.sparse_entry_reach(held, aspect, log))
+    }
+
+    /// What the record of a sparse entry says about every cell of its own plane, read as `aspect` of `image` (the parked comparison's plane):
+    /// `Bound`; `Device(bytes)` the union of the cells' unbound bytes; or the first cell's refusal. An entry with no sparse record, or no layer
+    /// stride or level bytes, is `Refused("record_missing")` or `Refused("cell_span_unknown")`.
+    pub(in crate::gpu::native_frame::images) fn sparse_entry_reach(
+        &self, held: &Entry, aspect: vk::ImageAspectFlags, log: &dyn sparse::feed::MapLog,
+    ) -> Result<SparseReach, &'static str> {
+        let base = held.range.ok_or("resource_image_layout_unavailable")?.0;
+        let mut device = Vec::new();
+        for level in 0..held.levels {
+            for layer in 0..held.layers {
+                let Some((lo, hi)) = held.cell_span(level, layer).filter(|&(lo, hi)| lo < hi) else {
+                    return Ok(SparseReach::Refused("cell_span_unknown"));
+                };
+                let span = crate::gpu::native_frame::issue::seam::Span { base, lo: level, hi: level, first: layer, count: 1 };
+                match self.sparse_reach(held, held.image, aspect, span, GuestRange { base: lo, len: hi - lo }, log)? {
+                    SparseReach::Bound => {}
+                    SparseReach::Device(ranges) => device.extend(ranges.into_iter().map(|r| (r.base, r.base + r.len))),
+                    refused @ SparseReach::Refused(_) => return Ok(refused),
+                }
+            }
+        }
+        Ok(if device.is_empty() { SparseReach::Bound } else { SparseReach::Device(merge_ranges(device)) })
     }
 
     /// Verify that each sparse unit intersecting this resource claim is bound.
@@ -269,39 +418,73 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn sparse_bound_case(
         &self, held: &Entry, reach: crate::gpu::native_frame::resource::Region, log: &dyn sparse::feed::MapLog,
     ) -> Result<Option<&'static str>, &'static str> {
-        let Resource::Image { surface, span, .. } = reach.resource else { return Ok(Some("not_an_image")) };
-        let end = checked_end(reach.bytes)?;
-        let Some(id) = held.sparse else { return Ok(Some("record_missing")) };
-        let Some(record) = self.sparse.record(id) else { return Ok(Some("record_missing")) };
-        if record.image != surface.image || (record.layers, record.levels) != (held.layers, held.levels) {
-            return Ok(Some("record_other_image"));
+        Ok(match self.sparse_reach_of(held, reach, log)? {
+            SparseReach::Bound => None,
+            SparseReach::Device(_) => Some("unit_not_resident"),
+            SparseReach::Refused(case) => Some(case),
+        })
+    }
+
+    /// [`NativeImages::sparse_reach_of`] over the kernel's map log (the one every live caller of the record asks).
+    pub(in crate::gpu::native_frame::images) fn sparse_reach_now(
+        &self, held: &Entry, reach: crate::gpu::native_frame::resource::Region,
+    ) -> Result<SparseReach, &'static str> {
+        with_map_log(|log| self.sparse_reach_of(held, reach, log))
+    }
+
+    /// [`NativeImages::sparse_reach`] for the image binding a region names (`Resource::Image`); any other resource is `Refused("not_an_image")`.
+    pub(in crate::gpu::native_frame::images) fn sparse_reach_of(
+        &self, held: &Entry, reach: crate::gpu::native_frame::resource::Region, log: &dyn sparse::feed::MapLog,
+    ) -> Result<SparseReach, &'static str> {
+        let Resource::Image { surface, span, .. } = reach.resource else { return Ok(SparseReach::Refused("not_an_image")) };
+        self.sparse_reach(held, surface.image, surface.aspect, span, reach.bytes, log)
+    }
+
+    /// What the record of the sparse image `held` (the Vulkan image `image`) says about the guest bytes `bytes` of `span`'s cell, read as `aspect`:
+    /// every byte in a block memory is bound to ([`SparseReach::Bound`]); some bytes in blocks nothing is bound to ([`SparseReach::Device`]: Vulkan,
+    /// Sparse Resources: a read of such a region gives the device's value, with `residencyNonResidentStrict` zeros, and a write to it is discarded,
+    /// so the bytes need no guest backing and no version); or a case that stays a refusal ([`SparseReach::Refused`]). `Err`: not current over this
+    /// image's span, or a refusal of the reach itself. The map-currency rules are those of [`NativeImages::sparse_bound_case`].
+    pub(in crate::gpu::native_frame::images) fn sparse_reach(
+        &self, held: &Entry, image: vk::Image, aspect: vk::ImageAspectFlags,
+        span: crate::gpu::native_frame::issue::seam::Span, bytes: crate::gpu::native_frame::compute::GuestRange,
+        log: &dyn sparse::feed::MapLog,
+    ) -> Result<SparseReach, &'static str> {
+        use SparseReach::Refused;
+        let end = checked_end(bytes)?;
+        let Some(id) = held.sparse else { return Ok(Refused("record_missing")) };
+        let Some(record) = self.sparse.record(id) else { return Ok(Refused("record_missing")) };
+        if record.image != image || (record.layers, record.levels) != (held.layers, held.levels) {
+            return Ok(Refused("record_other_image"));
         }
-        let Some(pending) = self.sparse.pending.as_ref() else { return Ok(Some("no_feed")) };
+        let Some(pending) = self.sparse.pending.as_ref() else { return Ok(Refused("no_feed")) };
         if pending.waiting_for(id) {
-            return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.map_work_waits", reach.bytes));
+            return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.map_work_waits", bytes));
         }
         if let Some(lane) = self.sparse.lane.as_ref() {
-            let own = held.range.map_or((reach.bytes.base, end), |(base, len)| (base, base.saturating_add(len)));
+            let own = held.range.map_or((bytes.base, end), |(base, len)| (base, base.saturating_add(len)));
             // The lane's lock is held for the question only; the refusal and its line come after.
             match lane.with(|feed, binder| {
                 if binder.is_none() { Some("no_binder") } else if feed.map_current_over(log, id, own) { None } else { Some("map_moved") }
             }) {
                 None => {}
                 Some("map_moved") => {
-                    return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.map_moved_over_image", reach.bytes));
+                    return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.map_moved_over_image", bytes));
                 }
-                Some(case) => return Ok(Some(case)),
+                Some(case) => return Ok(Refused(case)),
             }
         }
-        let want_stencil = surface.aspect == vk::ImageAspectFlags::STENCIL;
+        let want_stencil = aspect == vk::ImageAspectFlags::STENCIL;
         let mut covered = Vec::new();
+        let mut unbound = Vec::new();
+        let mut bound = Vec::new();
         let mut extents = Vec::new();
         for &(part, resident) in &record.units {
             extents.clear();
             let mut fs = &record.fs;
             let known = match plane_of(record, held.aspect, part, want_stencil) {
                 Plane::Skip => continue,
-                Plane::Unplaced => return Ok(Some("stencil_plane_unknown")),
+                Plane::Unplaced => return Ok(Refused("stencil_plane_unknown")),
                 Plane::Own => {
                     let layout = held.layout.as_ref().map_err(|why| why.name())?;
                     let base = held.range.ok_or("resource_image_layout_unavailable")?.0;
@@ -333,26 +516,42 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 continue;
             }
             for &(lo, hi) in &extents {
-                if lo < end && reach.bytes.base < hi {
+                if lo < end && bytes.base < hi {
+                    let clip = (lo.max(bytes.base), hi.min(end));
                     if resident != Residency::Resident {
-                        return Ok(Some("unit_not_resident"));
+                        unbound.push(clip);
+                    } else if record.place(part).is_none() {
+                        // Memory the game holds for this block that the engine has bound nowhere: the device would give zeros for bytes the
+                        // game has, which is no PS5 value. Not a value the game sends (a record whose own flag disagrees with its units).
+                        return Ok(Refused("unit_unplaced"));
+                    } else {
+                        bound.push(clip);
                     }
-                    if record.place(part).is_none() {
-                        return Ok(Some("unit_unplaced"));
-                    }
-                    covered.push((lo.max(reach.bytes.base), hi.min(end)));
+                    covered.push(clip);
                 }
             }
         }
         covered.sort_unstable();
-        let mut at = reach.bytes.base;
+        let mut at = bytes.base;
         for (lo, hi) in covered {
             if lo > at {
-                return Ok(Some("uncovered_bytes"));
+                return Ok(Refused("uncovered_bytes"));
             }
             at = at.max(hi);
         }
-        Ok((at != end).then_some("uncovered_bytes"))
+        if at != end {
+            return Ok(Refused("uncovered_bytes"));
+        }
+        if unbound.is_empty() {
+            return Ok(SparseReach::Bound);
+        }
+        let device = merge_ranges(unbound);
+        // A byte range several blocks name (the stencil plane's level under a shared entry) cannot be split by residency: it is not the
+        // device's value for the blocks that are bound.
+        if bound.iter().any(|&(lo, hi)| device.iter().any(|d| lo < d.base + d.len && d.base < hi)) {
+            return Ok(Refused("unit_partly_resident"));
+        }
+        Ok(SparseReach::Device(device))
     }
 
     /// The sparse record stands for the binds now: the feed has no map work waiting and, with a live lane, the kernel's map has not moved since
@@ -613,7 +812,7 @@ mod tests {
     struct Fix {
         images: std::mem::ManuallyDrop<NativeImages>,
         id: SparseId,
-        log: Log,
+        log: std::rc::Rc<Log>,
         lane: Arc<SparseLane>,
         tiles: Vec<((u32, u32), (u64, u64))>,
     }
@@ -651,7 +850,7 @@ mod tests {
             lane.with(|feed, _| feed.register(id, victim.image, V, V + layout.slice_size, map, parts, 1));
             images.sparse.lane = Some(lane.clone());
             images.surf_insert(V, victim);
-            let log = Log { now: Cell::new(1), events: RefCell::new(Vec::new()), lost: Cell::new(false), reads: Cell::new(0) };
+            let log = std::rc::Rc::new(Log { now: Cell::new(1), events: RefCell::new(Vec::new()), lost: Cell::new(false), reads: Cell::new(0) });
             Fix { images, id, log, lane, tiles: all }
         }
 
@@ -675,12 +874,12 @@ mod tests {
         }
 
         fn ask(&self, at: (u32, u32)) -> Result<Option<&'static str>, &'static str> {
-            self.images.sparse_bound_case(&self.images.active.surfaces[&V], self.reach(at), &self.log)
+            self.images.sparse_bound_case(&self.images.active.surfaces[&V], self.reach(at), &*self.log)
         }
 
         /// The submission poll: the feed takes the changes in (`nonres` is what the arena says is unmapped), the work goes to the store's list.
         fn poll(&self, nonres: Vec<(u64, u64)>) {
-            let out = self.lane.with(|feed, _| feed.poll(&self.log, &move |_| nonres.clone(), &mut Pool));
+            let out = self.lane.with(|feed, _| feed.poll(&*self.log, &move |_| nonres.clone(), &mut Pool));
             self.images.sparse.pending.as_ref().unwrap().push(out.events, out.changes);
         }
     }
@@ -690,7 +889,7 @@ mod tests {
         let fix = Fix::new(|_| true);
         assert_eq!(fix.ask((0, 0)), Ok(None), "nothing moved");
         fix.log.change(0x1000, 0x2000);
-        assert!(fix.lane.with(|feed, _| feed.gate().moved(&fix.log)), "the gate moved: the old test would have said unbound");
+        assert!(fix.lane.with(|feed, _| feed.gate().moved(&*fix.log)), "the gate moved: the old test would have said unbound");
         assert_eq!(fix.ask((0, 0)), Ok(None));
         assert_eq!(fix.ask((5, 2)), Ok(None));
     }
@@ -999,7 +1198,11 @@ mod tests {
         assert_eq!(ask_aspect(&images, DEPTH, first), Ok(None));
         let unbound_block = |p: &Part| if *p == block(1, 0) { Residency::NonResident } else { Residency::Resident };
         let (images, _, _, _) = depth_stencil(Shape::Shared, unbound_block);
-        assert_eq!(ask_aspect(&images, STENCIL, stencil_all), Ok(Some("unit_not_resident")), "a block of the shared entry holds stencil bytes too");
+        // Every block names the stencil plane's whole level, and one of them holds no memory: no byte range of that level is the device's value
+        // alone (residency is per block, the guest bytes are one range), so it is no device range and stays a refusal, by its own name.
+        assert_eq!(ask_aspect(&images, STENCIL, stencil_all), Ok(Some("unit_partly_resident")), "a block of the shared entry holds stencil bytes too");
+        let (none, _, _, _) = depth_stencil(Shape::Shared, |_| Residency::NonResident);
+        assert_eq!(ask_aspect(&none, STENCIL, stencil_all), Ok(Some("unit_not_resident")), "every block unbound: the whole level is the device's value");
         assert_eq!(ask_aspect(&images, DEPTH, first), Ok(None), "a depth read of a bound block is unchanged");
     }
 
@@ -1076,6 +1279,189 @@ mod tests {
         assert!(!unit_may_meet(&rec, &none, tail(0), cell(0, 3, 0, 4)), "no tail: levels hold everything");
         assert!(unit_may_meet(&rec, &fs, Part::StencilTail(sparse::Tail { layer: 0 }), cell(2, 3, 0, 1)));
         assert!(!unit_may_meet(&rec, &fs, Part::Meta(sparse::Tail { layer: 0 }), cell(0, 3, 0, 4)));
+    }
+
+    /// While alive, the live callers of the record ask this fixture's log instead of the kernel's.
+    struct Installed;
+    impl Installed {
+        fn of(fix: &Fix) -> Installed {
+            let log: std::rc::Rc<dyn MapLog> = fix.log.clone();
+            TEST_LOG.with(|slot| *slot.borrow_mut() = Some(log));
+            Installed
+        }
+    }
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            TEST_LOG.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// The whole level of the victim as one reach, the way a read of the image asks for it: the first block's lo to the last block's hi.
+    fn level_bytes(fix: &Fix) -> GuestRange {
+        let lo = fix.tiles.iter().map(|t| t.1.0).min().unwrap();
+        let hi = fix.tiles.iter().map(|t| t.1.1).max().unwrap();
+        GuestRange { base: lo, len: hi - lo }
+    }
+
+    fn whole(fix: &Fix) -> Region {
+        Region { bytes: level_bytes(fix), ..fix.reach((0, 0)) }
+    }
+
+    fn reach_of(fix: &Fix, reach: Region) -> Result<SparseReach, &'static str> {
+        fix.images.sparse_reach_of(&fix.images.active.surfaces[&V], reach, &*fix.log)
+    }
+
+    #[test]
+    fn an_unbound_block_under_a_reach_is_the_devices_value_and_every_other_byte_stays_bound() {
+        let fix = Fix::new(|(lo, _)| lo != V);
+        let first = fix.tiles.iter().find(|t| t.0 == (0, 0)).unwrap().1;
+        // The block itself: the device's value over exactly its bytes. A bound block next to it: bound, as before.
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), Ok(SparseReach::Device(vec![GuestRange { base: first.0, len: first.1 - first.0 }])));
+        assert_eq!(reach_of(&fix, fix.reach((1, 0))), Ok(SparseReach::Bound));
+        // The whole level: only the unbound block's bytes are the device's.
+        assert_eq!(reach_of(&fix, whole(&fix)), Ok(SparseReach::Device(vec![GuestRange { base: first.0, len: first.1 - first.0 }])));
+        // The old question gives the old answer for it.
+        assert_eq!(fix.ask((0, 0)), Ok(Some("unit_not_resident")));
+        assert_eq!(fix.ask((1, 0)), Ok(None));
+        // Nothing bound: every block is the device's value, joined into the ranges that touch.
+        let none = Fix::new(|_| false);
+        let Ok(SparseReach::Device(ranges)) = reach_of(&none, whole(&none)) else { panic!("every block unbound") };
+        assert_eq!(ranges.iter().map(|r| r.len).sum::<u64>(), none.tiles.iter().map(|t| t.1.1 - t.1.0).sum::<u64>());
+        assert!(ranges.windows(2).all(|w| w[0].base + w[0].len < w[1].base), "joined, disjoint, sorted");
+        // All bound: bound.
+        let all = Fix::new(|_| true);
+        assert_eq!(reach_of(&all, whole(&all)), Ok(SparseReach::Bound));
+    }
+
+    #[test]
+    fn the_cases_that_are_no_device_value_stay_refused_with_their_names() {
+        // A resident block with no placement: the game holds memory the engine has bound nowhere. Not the device's value.
+        let mut fix = Fix::new(|_| true);
+        let id = fix.id;
+        let off = !fix.images.sparse.records[&id].block_mode;
+        fix.images.sparse.records.get_mut(&id).unwrap().block_mode = off;
+        assert_eq!(reach_of(&fix, fix.reach((1, 0))), Ok(SparseReach::Refused("unit_unplaced")));
+        // A block no unit names beside an unbound one is not known unbound: its name, not a device range.
+        let mut fix = Fix::new(|(lo, _)| lo != V);
+        fix.images.sparse.records.get_mut(&fix.id).unwrap().units.remove(1);
+        assert_eq!(reach_of(&fix, whole(&fix)), Ok(SparseReach::Refused("uncovered_bytes")));
+        // The retake cases are errors, never a device value.
+        let fix = Fix::new(|(lo, _)| lo != V);
+        fix.log.change(fix.tiles[3].1.0 + 0x10, fix.tiles[3].1.0 + 0x20);
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), Err("cpu_write_mapping_changed"));
+        // A reach that is no image's: refused by name.
+        assert_eq!(reach_of(&fix, Region { resource: Resource::Host, ..fix.reach((0, 0)) }), Ok(SparseReach::Refused("not_an_image")));
+    }
+
+    #[test]
+    fn merged_ranges_are_sorted_disjoint_and_joined_where_they_touch() {
+        let r = |base, len| GuestRange { base, len };
+        assert_eq!(merge_ranges(vec![]), []);
+        assert_eq!(merge_ranges(vec![(30, 40), (10, 20), (20, 25)]), [r(10, 15), r(30, 10)]);
+        assert_eq!(merge_ranges(vec![(10, 40), (20, 30)]), [r(10, 30)], "one inside another");
+        assert_eq!(merge_ranges(vec![(10, 20), (10, 20)]), [r(10, 10)]);
+    }
+
+    /// The image `Fix::new` made, registered in the history the way a created image is, with one run over its whole level, and the
+    /// request a read of the whole image makes.
+    fn registered(fix: &mut Fix) -> (Region, Backing) {
+        use crate::gpu::native_frame::resource::ImageLayout;
+        let layout = Arc::new(game(1920, 540));
+        let stride = layout.slice_size;
+        let extent = vk::Extent3D { width: 1920, height: 540, depth: 1 };
+        let aspect = vk::ImageAspectFlags::COLOR;
+        let image = fix.images.active.surfaces[&V].image;
+        let surface = Surface {
+            base: V, image, view: vk::ImageView::from_raw(5), format: vk::Format::R16G16B16A16_SFLOAT, extent, aspect, image_aspect: aspect,
+        };
+        let id = fix.images.resource_history().register(image, None, Arc::new(ImageLayout {
+            format: surface.format, aspect, extent, layers: 1, samples: 1, stride, layout, plane: GuestRange { base: V, len: stride },
+            metadata: Arc::from([]),
+        })).unwrap();
+        fix.images.bind_resource_view(id, surface).unwrap();
+        let level = fix.images.image_content_history().layout(id, aspect).unwrap().layout.level_bytes(0).unwrap();
+        let bytes = GuestRange { base: V + level.0, len: level.1 };
+        assert_eq!(bytes, level_bytes(fix), "the level is exactly the blocks");
+        let span = Span { base: V, lo: 0, hi: 0, first: 0, count: 1 };
+        let run = Backing {
+            allocation: 1,
+            storage: crate::gpu::native_frame::resource::Storage::Direct(crate::mem::BackingRun {
+                guest: V, backing: crate::mem::DirectBacking { physical: V, len: stride, lifetime: 1, exposure: 0 }, writer_protected: true,
+            }),
+            mark: crate::gpu::native_frame::issue::seam::RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 1 },
+            watch: 1,
+        };
+        (Region { resource: Resource::Image { id, surface, span }, bytes, rect: None, z: None, samples: None }, run)
+    }
+
+    #[test]
+    fn a_read_of_a_sparse_image_names_the_unbound_block_as_the_devices_value_and_the_rest_by_version() {
+        use crate::gpu::native_frame::resource::Access;
+        let mut fix = Fix::new(|(lo, _)| lo != V);
+        let (request, run) = registered(&mut fix);
+        let _log = Installed::of(&fix);
+        let first = fix.tiles.iter().find(|t| t.0 == (0, 0)).unwrap().1;
+        let unbound = GuestRange { base: first.0, len: first.1 - first.0 };
+        let rest = GuestRange { base: first.1, len: request.bytes.base + request.bytes.len - first.1 };
+        assert_eq!(first.0, request.bytes.base, "the first block starts the level");
+        let version = fix.images.history_fixture_upload(Region { bytes: rest, ..request }, run);
+        let arena = crate::gpu::native_frame::issue::seam::fakes::OneRun { base: V, bytes: vec![0; (request.bytes.len + 0x1_0000) as usize], save_holes: Vec::new() };
+        let backing = |_: &dyn Arena, reach: Region| Ok(vec![run.clip(reach.bytes)?]);
+        let access = Access::CpuRead { slot: None };
+        let sources = fix.images.retained_image_sources_with(&arena, request, access, None, &backing).unwrap();
+        let devices: Vec<_> = sources.iter().filter(|s| s.is_device_value()).map(|s| s.region.bytes).collect();
+        assert_eq!(devices, [unbound]);
+        let versioned: Vec<_> = sources.iter().filter(|s| !s.is_device_value()).collect();
+        assert!(versioned.iter().all(|s| s.version() == Some(version)) && !versioned.is_empty());
+        assert_eq!(versioned.iter().map(|s| s.region.bytes.len).sum::<u64>(), rest.len, "the bound bytes are all served by their version");
+        assert!(sources.windows(2).all(|w| w[0].region.bytes.base < w[1].region.bytes.base), "in address order");
+        // The device value holds while the block has no memory; once the record binds it, it is no longer the device's value.
+        let device = sources.iter().find(|s| s.is_device_value()).unwrap();
+        assert_eq!(fix.images.check_device_value_source(device.region), Ok(()));
+        assert_eq!(fix.images.history_device_ranges(request), Ok(vec![unbound]));
+        let record = fix.images.sparse.records.get_mut(&fix.id).unwrap();
+        for (_, state) in record.units.iter_mut() { *state = Residency::Resident; }
+        assert_eq!(fix.images.check_device_value_source(device.region), Err(crate::gpu::native_frame::resource::ImageSource::CHANGED));
+        assert_eq!(fix.images.history_device_ranges(request), Ok(Vec::new()));
+        // With every block bound the bytes of the first block have no version: refused as before, not served as zeros.
+        assert_eq!(fix.images.retained_image_sources_with(&arena, request, access, None, &backing), Err("read_before_write"));
+    }
+
+    #[test]
+    fn an_image_with_no_sparse_record_is_read_like_a_dense_image_and_never_as_the_devices_value() {
+        let mut fix = Fix::new(|(lo, _)| lo != V);
+        let (request, run) = registered(&mut fix);
+        let _log = Installed::of(&fix);
+        fix.images.active.surfaces.get_mut(&V).unwrap().sparse = None;
+        assert_eq!(fix.images.history_device_ranges(request), Ok(Vec::new()));
+        assert_eq!(reach_of(&fix, request), Ok(SparseReach::Refused("record_missing")));
+        let backing = |_: &dyn Arena, reach: Region| Ok(vec![run.clip(reach.bytes)?]);
+        let arena = crate::gpu::native_frame::issue::seam::fakes::OneRun { base: V, bytes: vec![0; (request.bytes.len + 0x1_0000) as usize], save_holes: Vec::new() };
+        let access = crate::gpu::native_frame::resource::Access::CpuRead { slot: None };
+        // No version anywhere and no device range: the first byte is a read before any write, as for any dense image.
+        assert_eq!(fix.images.retained_image_sources_with(&arena, request, access, None, &backing), Err("read_before_write"));
+    }
+
+    #[test]
+    fn the_bound_ranges_of_a_reach_leave_out_the_devices_value() {
+        let fix = Fix::new(|(lo, _)| lo != V);
+        let _log = Installed::of(&fix);
+        let held = &fix.images.active.surfaces[&V];
+        let whole = whole(&fix);
+        let first = fix.tiles.iter().find(|t| t.0 == (0, 0)).unwrap().1;
+        let end = whole.bytes.base + whole.bytes.len;
+        assert_eq!(first.0, whole.bytes.base, "the first block starts the level");
+        assert_eq!(fix.images.resource_bound_ranges(held, whole), Ok(vec![(first.1, end)]));
+        assert_eq!(fix.images.resource_bound_ranges(held, fix.reach((0, 0))), Ok(Vec::new()), "wholly the device's value: no byte has memory");
+        let next = fix.tiles.iter().find(|t| t.0 == (1, 0)).unwrap().1;
+        assert_eq!(fix.images.resource_bound_ranges(held, fix.reach((1, 0))), Ok(vec![next]));
+        // A case that is no device value refuses as the old question did.
+        let mut broken = Fix::new(|(lo, _)| lo != V);
+        let _log = Installed::of(&broken);
+        let off = !broken.images.sparse.records[&broken.id].block_mode;
+        broken.images.sparse.records.get_mut(&broken.id).unwrap().block_mode = off;
+        let held = &broken.images.active.surfaces[&V];
+        assert_eq!(broken.images.resource_bound_ranges(held, broken.reach((1, 0))), Err(hole::ARENA_GAP));
     }
 
     fn rec_clone(r: &SparseRecord) -> SparseRecord {

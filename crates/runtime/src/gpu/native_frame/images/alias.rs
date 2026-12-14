@@ -37,6 +37,8 @@ use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 type ReadBacking<'a> = dyn Fn(&dyn Arena, ResourceRegion) -> Result<Vec<Backing>, &'static str> + 'a;
 type VisitVersion<'a> = dyn FnMut(&ResourceVersion) -> Result<(), &'static str> + 'a;
 type ReadVersions<'a> = dyn for<'visit> Fn(Backing, &'visit mut VisitVersion<'visit>) -> Result<(), &'static str> + 'a;
+/// The guest bytes of a reach that lie in blocks of a sparse image no memory is bound to (sorted, disjoint): the device's value, no run.
+type ReadDevice<'a> = dyn Fn(ResourceRegion) -> Result<Vec<crate::gpu::native_frame::compute::GuestRange>, &'static str> + 'a;
 type ReadLayout<'a> = dyn Fn(super::version::ImageId, ash::vk::ImageAspectFlags) -> Result<&'a super::version::ImageLayout, &'static str> + 'a;
 
 /// Borrow the map snapshot and the authoritative physical interval index.
@@ -46,6 +48,8 @@ pub(in crate::gpu::native_frame) struct AliasPlan<'a> {
     versions: &'a ReadVersions<'a>,
     /// The registered layout of an image, from the same history: what `resident_stores` needs to tell texel bytes from padding.
     layouts: Option<&'a ReadLayout<'a>>,
+    /// Which bytes of a reach are the device's value (a non-resident block of a sparse image). None: every byte of a reach needs a run.
+    device: Option<&'a ReadDevice<'a>>,
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
@@ -56,7 +60,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame) fn alias_plan<'a>(
         backing: &'a ReadBacking<'a>, versions: &'a ReadVersions<'a>,
     ) -> AliasPlan<'a> {
-        AliasPlan { backing, versions, layouts: None }
+        AliasPlan { backing, versions, layouts: None, device: None }
     }
 
     /// The live provider shares the physical index for reads, remaps,
@@ -69,8 +73,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.contents.ledger.history.visit_backed(run, visit)
         };
         let layouts = |id, aspect| self.image_content_history().layout(id, aspect);
+        let device = |reach| self.history_device_ranges(reach);
         let mut plan = Self::alias_plan(&backing, &versions);
         plan.layouts = Some(&layouts);
+        plan.device = Some(&device);
         visit(&plan)
     }
 
@@ -97,7 +103,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         &self, arena: &dyn Arena, request: ResourceRegion, access: Access,
         expected: Option<&[VersionId]>, backing: &ReadBacking<'_>,
     ) -> Result<Vec<super::version::ImageSource>, &'static str> {
-        use super::version::{ImageSource, Producer, visit_image_cells};
+        use super::version::{CellPart, ImageSource, Producer, split_by_device, visit_image_cells};
         let Resource::Image { id, surface, .. } = request.resource else {
             return Err("resource_image_binding_required");
         };
@@ -107,20 +113,35 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let aliases = Self::alias_plan(backing, &versions);
         let mut pieces = Vec::new();
         let mut runs = Vec::new();
+        let mut device_pieces = Vec::new();
         visit_image_cells(layout, request, |cell| {
             let entry = self.retained_resource_entry(cell)?;
-            if entry.sparse.is_some()
-                && let Some(case) = self.sparse_bound_case(entry, cell, &sparse::feed::KernelLog)?
-            {
-                note_gap_case("sparse_source_unbound", case, cell);
-                return Err(hole::ARENA_GAP);
-            }
+            // The bytes of a block no memory is bound to are the device's value: read from the sparse image itself, with no run and no version.
+            let device = if entry.sparse.is_some() {
+                match self.sparse_reach_now(entry, cell)? {
+                    resident_reach::SparseReach::Bound => Vec::new(),
+                    resident_reach::SparseReach::Device(ranges) => ranges,
+                    resident_reach::SparseReach::Refused(case) => {
+                        note_gap_case("sparse_source_unbound", case, cell);
+                        return Err(hole::ARENA_GAP);
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             runs.clear();
-            aliases.resident(arena, cell, &mut |_, run| {
-                runs.push(run);
-                Ok(())
-            })?;
-            history.inspect_image(cell, &runs, access, expected, &mut |region, proof| {
+            // The provider is asked for the bound bytes only: the guest holds no memory under a non-resident block.
+            for part in split_by_device(cell.bytes, &device)? {
+                if let CellPart::Bound(bytes) = part {
+                    aliases.resident(arena, ResourceRegion { bytes, ..cell }, &mut |_, run| {
+                        runs.push(run);
+                        Ok(())
+                    })?;
+                }
+            }
+            device_pieces.clear();
+            let cell_start = pieces.len();
+            history.inspect_image_device(cell, &runs, &device, access, expected, &mut |region, proof| {
                 let index = runs.partition_point(|&run| run_bytes(run).base <= region.bytes.base);
                 let backing = index.checked_sub(1).and_then(|i| runs[i].clip(region.bytes).ok())
                     .ok_or("resource_missing_backing")?;
@@ -128,9 +149,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     Producer::Gpu { write, .. } => Some(write.declaration().op),
                     Producer::Host { .. } => None,
                 };
-                pieces.push(ImageSource { region, backing, version: proof.id, writer });
+                pieces.push(ImageSource::of_version(region, backing, proof.id, writer));
                 Ok(())
-            })
+            }, &mut |region| {
+                device_pieces.push(ImageSource::device_value(region));
+                Ok(())
+            })?;
+            // Each cell's pieces stay in address order, device parts among the versions (a consumer walks them in order).
+            if !device_pieces.is_empty() {
+                pieces.append(&mut device_pieces);
+                pieces[cell_start..].sort_by_key(|piece| piece.region.bytes.base);
+            }
+            Ok(())
         })?;
         Ok(pieces)
     }
@@ -250,20 +280,34 @@ fn note_gap_line(lines: &std::sync::atomic::AtomicUsize, site: &str, case: &str,
 }
 
 impl AliasPlan<'_> {
-    /// One snapshot of the reach's backing, checked whole: one map generation, no overlap, every byte covered.
+    /// The guest bytes of `reach` that are the device's value (blocks of a sparse image no memory is bound to), sorted and disjoint. Empty
+    /// where the plan has no provider, the resource is no sparse image, or the image holds no unbound block under the reach. Only a retake
+    /// (`cpu_write_mapping_changed`) is an error.
+    fn device_ranges(&self, reach: ResourceRegion) -> Result<Vec<GuestRange>, &'static str> {
+        match self.device {
+            Some(device) => device(reach),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// One snapshot of the reach's backing, checked whole: one map generation, no overlap, every byte covered by a run, or by the device's
+    /// value (a block of a sparse image no memory is bound to has no run and needs none).
     fn resident_snapshot(&self, arena: &dyn Arena, reach: ResourceRegion, end: u64) -> Result<Vec<Backing>, &'static str> {
         let runs = (self.backing)(arena, reach)?;
         validate_runs(&runs)?;
+        let mut device: Option<Vec<GuestRange>> = None;
         let mut at = reach.bytes.base;
         for run in &runs {
             let Some(bytes) = intersection(reach.bytes, run_bytes(*run))? else { continue };
             if bytes.base != at {
-                note_gap("run_gap", reach);
-                return Err(hole::ARENA_GAP);
+                if !self.device_covers(&mut device, reach, GuestRange { base: at, len: bytes.base - at })? {
+                    note_gap("run_gap", reach);
+                    return Err(hole::ARENA_GAP);
+                }
             }
             at = checked_end(bytes)?;
         }
-        if at != end {
+        if at != end && !self.device_covers(&mut device, reach, GuestRange { base: at, len: end - at })? {
             note_gap("run_end", reach);
             return Err(hole::ARENA_GAP);
         }
@@ -274,6 +318,24 @@ impl AliasPlan<'_> {
         }
         Ok(runs)
     }
+
+    /// Whether `gap` lies inside one device range of `reach`, asking the provider once per plan call (`cache`).
+    fn device_covers(&self, cache: &mut Option<Vec<GuestRange>>, reach: ResourceRegion, gap: GuestRange) -> Result<bool, &'static str> {
+        if self.device.is_none() {
+            return Ok(false);
+        }
+        if cache.is_none() {
+            *cache = Some(self.device_ranges(reach)?);
+        }
+        Ok(cache.as_deref().is_some_and(|ranges| lies_in_device(ranges, gap)))
+    }
+}
+
+/// Whether `bytes` lie wholly inside one of the sorted, disjoint, joined `device` ranges.
+pub(in crate::gpu::native_frame::images) fn lies_in_device(device: &[GuestRange], bytes: GuestRange) -> bool {
+    let Ok(end) = checked_end(bytes) else { return false };
+    let at = device.partition_point(|range| range.base.saturating_add(range.len) <= bytes.base);
+    device.get(at).is_some_and(|range| range.base <= bytes.base && end <= range.base.saturating_add(range.len))
 }
 
 impl AliasInvalidation for AliasPlan<'_> {
@@ -286,8 +348,14 @@ impl AliasInvalidation for AliasPlan<'_> {
     ) -> Result<(), &'static str> {
         let end = checked_end(reach.bytes)?;
         if arena.non_resident(reach.bytes) {
-            note_gap("non_resident", reach);
-            return Err(hole::ARENA_GAP);
+            // Unmapped bytes inside a partially-resident-texture aperture are the device's value only where the image's own record says the
+            // block holds no memory; any other unmapped byte is a gap, as before.
+            let spans = arena.non_resident_spans(reach.bytes);
+            let device = if self.device.is_some() { self.device_ranges(reach)? } else { Vec::new() };
+            if device.is_empty() || !spans.iter().all(|&(lo, hi)| lies_in_device(&device, GuestRange { base: lo, len: hi - lo })) {
+                note_gap("non_resident", reach);
+                return Err(hole::ARENA_GAP);
+            }
         }
         let runs = match self.resident_snapshot(arena, reach, end) {
             Err("cpu_write_mapping_changed") => self.resident_snapshot(arena, reach, end)?,
@@ -329,9 +397,15 @@ impl AliasInvalidation for AliasPlan<'_> {
         validate_runs(runs)?;
         let mut at = reach.bytes.base;
         let mut staged = Vec::new();
+        // A gap between runs is no cut when it lies in the device's value: a write there is discarded, so it changes no version.
+        let mut device: Option<Vec<GuestRange>> = None;
         for &run in runs {
             let Some(bytes) = intersection(reach.bytes, run_bytes(run))? else { continue; };
-            if bytes.base != at { return Err("resource_alias_unproven"); }
+            if bytes.base != at
+                && !self.device_covers(&mut device, reach, GuestRange { base: at, len: bytes.base - at })?
+            {
+                return Err("resource_alias_unproven");
+            }
             at = checked_end(bytes)?;
             let incoming = run.clip(bytes)?;
             (self.versions)(incoming, &mut |version| {
@@ -345,7 +419,9 @@ impl AliasInvalidation for AliasPlan<'_> {
                 Ok(())
             })?;
         }
-        if at != end { return Err("resource_alias_unproven"); }
+        if at != end && !self.device_covers(&mut device, reach, GuestRange { base: at, len: end - at })? {
+            return Err("resource_alias_unproven");
+        }
         out.extend(staged);
         Ok(())
     }
@@ -867,6 +943,7 @@ mod htile_part;
 pub(in crate::gpu::native_frame::images) mod prt_fill;
 #[path = "alias/resident_reach.rs"]
 mod resident_reach;
+pub(in crate::gpu::native_frame::images) use resident_reach::SparseReach;
 
 /// The names `alias_htile_partial_<why>` counts (`alias/htile_part.rs`).
 pub(in crate::gpu::native_frame::images) fn htile_partial_refusals() -> &'static [&'static str; 8] {
@@ -4589,5 +4666,148 @@ mod n16bcd_tests {
         // Not a moved map: a missing byte is `arena_gap` at once, one snapshot.
         let short = Backing { storage: Storage::Owned { bytes: lo, offset: 0, lifetime: 1 }, ..whole(1) };
         assert_eq!(run(vec![Ok(vec![short]), Ok(vec![whole(1)])]), (Err(hole::ARENA_GAP), 1, 0));
+    }
+}
+
+/// Unit SR: a write or a read over the bytes of a non-resident block of a sparse image has no run (the device's value).
+#[cfg(test)]
+mod n20sr_tests {
+    use super::*;
+    use crate::gpu::native_frame::issue::seam::{BufRef, RangeMark, fakes::OneRun};
+
+    /// An arena that names some bytes unmapped inside a partially-resident-texture aperture (`Arena::non_resident_spans`).
+    struct Unmapped {
+        inner: OneRun,
+        spans: Vec<(u64, u64)>,
+    }
+
+    impl Arena for Unmapped {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> { self.inner.locate(r) }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> { self.inner.read(r, out) }
+        fn save_hole(&self, r: GuestRange) -> Option<&str> { self.inner.save_hole(r) }
+        fn non_resident(&self, r: GuestRange) -> bool { !self.non_resident_spans(r).is_empty() }
+        fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+            crate::gpu::native_frame::issue::arena::non_resident_spans_of(&self.spans, r)
+        }
+    }
+
+    const BASE: u64 = 0x2_0000;
+
+    fn range(base: u64, len: u64) -> GuestRange {
+        GuestRange { base, len }
+    }
+
+    fn owned(bytes: GuestRange, allocation: u64) -> Backing {
+        let mark = RangeMark { map: 1, touched: 0, image: 0, cp: 0, copies: 0 };
+        Backing { allocation, storage: Storage::Owned { bytes, offset: 0, lifetime: allocation }, mark, watch: 0 }
+    }
+
+    fn arena(unmapped: &[GuestRange]) -> Unmapped {
+        Unmapped {
+            inner: OneRun { base: BASE, bytes: vec![0; 192], save_holes: Vec::new() },
+            spans: unmapped.iter().map(|r| (r.base, r.base + r.len)).collect(),
+        }
+    }
+
+    fn reach() -> ResourceRegion {
+        ResourceRegion { resource: Resource::Host, bytes: range(BASE, 192), rect: None, z: None, samples: None }
+    }
+
+    #[test]
+    fn the_bytes_inside_a_device_range_are_found_by_binary_search() {
+        let device = [range(10, 10), range(40, 20)];
+        assert!(lies_in_device(&device, range(10, 10)) && lies_in_device(&device, range(12, 3)) && lies_in_device(&device, range(40, 20)));
+        assert!(!lies_in_device(&device, range(9, 2)), "starts before the range");
+        assert!(!lies_in_device(&device, range(19, 2)), "ends after the range");
+        assert!(!lies_in_device(&device, range(20, 20)), "the bytes between two ranges");
+        assert!(!lies_in_device(&device, range(0, 5)) && !lies_in_device(&device, range(60, 5)));
+        assert!(!lies_in_device(&[], range(10, 1)));
+        assert!(!lies_in_device(&device, range(u64::MAX - 1, 8)), "a wrapping range is never inside");
+    }
+
+    #[test]
+    fn a_block_with_no_memory_is_no_run_and_no_cut_and_every_other_gap_still_refuses() {
+        let (first, middle, last) = (range(BASE, 64), range(BASE + 64, 64), range(BASE + 128, 64));
+        let (a, b) = (owned(first, 1), owned(last, 2));
+        let versions = |_: Backing, _: &mut VisitVersion<'_>| Ok(());
+        let backing = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(vec![a, b]) };
+        let device = |ranges: Vec<GuestRange>| move |_: ResourceRegion| -> Result<Vec<GuestRange>, &'static str> { Ok(ranges.clone()) };
+        let found = |plan: &AliasPlan<'_>, arena: &dyn Arena| {
+            let mut runs = Vec::new();
+            let result = plan.resident(arena, reach(), &mut |_, run| { runs.push(run); Ok(()) });
+            result.map(|()| runs)
+        };
+
+        // The block is unmapped and the device range says it holds no memory: the two runs around it, and a write cuts nothing in it.
+        let covers = device(vec![middle]);
+        let mut plan = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        plan.device = Some(&covers);
+        assert_eq!(found(&plan, &arena(&[middle])), Ok(vec![a, b]));
+        let mut cuts = Vec::new();
+        assert_eq!(plan.cuts(reach(), &[a, b], &mut cuts), Ok(()));
+        // The mapped guest bytes under a device range are the same: the record, not the map, says the block holds no memory.
+        assert_eq!(found(&plan, &arena(&[])), Ok(vec![a, b]));
+
+        // No provider (every plan that is not the live one): the same gap is `arena_gap`, and a write cut over it is unproven.
+        let plain = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        assert_eq!(found(&plain, &arena(&[middle])), Err(hole::ARENA_GAP));
+        assert_eq!(found(&plain, &arena(&[])), Err(hole::ARENA_GAP));
+        assert_eq!(plain.cuts(reach(), &[a, b], &mut cuts), Err("resource_alias_unproven"));
+
+        // A device range that is smaller than the gap leaves bytes with no run and no value: refused, mapped or not.
+        let small = device(vec![range(middle.base, 32)]);
+        let mut partial = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        partial.device = Some(&small);
+        assert_eq!(found(&partial, &arena(&[middle])), Err(hole::ARENA_GAP));
+        assert_eq!(found(&partial, &arena(&[])), Err(hole::ARENA_GAP));
+        assert_eq!(partial.cuts(reach(), &[a, b], &mut cuts), Err("resource_alias_unproven"));
+
+        // Bytes the arena says are unmapped that no device range names stay a gap, even where the device value covers another block.
+        let elsewhere = device(vec![first]);
+        let mut other = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        other.device = Some(&elsewhere);
+        assert_eq!(found(&other, &arena(&[middle])), Err(hole::ARENA_GAP));
+
+        // A reach that is wholly the device's value has no run at all, and nothing to cut.
+        let nothing = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(Vec::new()) };
+        let whole = device(vec![reach().bytes]);
+        let mut all = NativeImages::<NoDiag>::alias_plan(&nothing, &versions);
+        all.device = Some(&whole);
+        assert_eq!(found(&all, &arena(&[reach().bytes])), Ok(Vec::new()));
+        let mut none = Vec::new();
+        assert_eq!(all.cuts(reach(), &[], &mut none), Ok(()));
+        assert!(none.is_empty());
+        // With no provider the same empty answer is a gap, as it always was.
+        let dense = NativeImages::<NoDiag>::alias_plan(&nothing, &versions);
+        assert_eq!(found(&dense, &arena(&[])), Err(hole::ARENA_GAP));
+
+        // A retake from the provider is a retake, not a gap.
+        let moved = |_: ResourceRegion| -> Result<Vec<GuestRange>, &'static str> { Err("cpu_write_mapping_changed") };
+        let mut retake = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        retake.device = Some(&moved);
+        assert_eq!(found(&retake, &arena(&[middle])), Err("cpu_write_mapping_changed"));
+    }
+
+    /// A write over a block with no memory drops: it publishes no version there, so a later read finds none and the device's value.
+    #[test]
+    fn a_cut_over_bytes_the_device_holds_cuts_only_the_versions_over_the_bound_runs() {
+        let (first, middle, last) = (range(BASE, 64), range(BASE + 64, 64), range(BASE + 128, 64));
+        let (a, b) = (owned(first, 1), owned(last, 2));
+        let held = ResourceVersion {
+            id: VersionId(1), region: ResourceRegion { bytes: first, ..reach() }, backing: a,
+            content: Content::Plain, producer: super::super::version::Producer::Host { event: 1 }, origin: None,
+        };
+        let versions = |run: Backing, visit: &mut VisitVersion<'_>| {
+            if run.overlaps(a)? { visit(&held)?; }
+            Ok(())
+        };
+        let backing = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(vec![a, b]) };
+        let covers = move |_: ResourceRegion| -> Result<Vec<GuestRange>, &'static str> { Ok(vec![middle]) };
+        let mut plan = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        plan.device = Some(&covers);
+        let mut cuts = Vec::new();
+        plan.cuts(reach(), &[a, b], &mut cuts).unwrap();
+        assert_eq!(cuts.len(), 1, "the version over the first block");
+        assert_eq!(cuts[0].affected.bytes, first);
     }
 }

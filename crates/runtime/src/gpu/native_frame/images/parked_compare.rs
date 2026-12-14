@@ -118,17 +118,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         metadata: Option<&dyn history::ContentState>,
         access: history::Access,
     ) -> Result<history::ViewDecision, &'static str> {
-        Self::check_parked_depth_compare(versions, Some(depth), image, surface, view, runs, metadata, access, &mut |_, _| Ok(()))
+        Self::check_parked_depth_compare(versions, Some(depth), image, surface, view, runs, &[], metadata, access, &mut |_, _| Ok(()))
     }
 
     fn check_parked_depth_compare(
         versions: &dyn history::ResourceHistory,
         depth: Option<&dyn history::DepthImport>,
-        image: history::ImageId, surface: Surface, view: Span, runs: &[history::Backing],
+        image: history::ImageId, surface: Surface, view: Span, runs: &[history::Backing], device: &[GuestRange],
         metadata: Option<&dyn history::ContentState>, access: history::Access,
         accept: &mut dyn FnMut(history::Region, &history::ResourceVersion) -> Result<(), &'static str>,
     ) -> Result<history::ViewDecision, &'static str> {
-        use history::{Blocker, ClearValue, Content, DepthRoute, Evidence, Region, Resource};
+        use history::{Blocker, CellPart, ClearValue, Content, DepthRoute, Evidence, Region, Resource, split_by_device};
         use history::DepthImport as _;
         let layout = versions.layout(image, vk::ImageAspectFlags::DEPTH)?;
         Self::check_resource_layout(layout)?;
@@ -154,61 +154,72 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 let cell = Region { resource, bytes, rect: None, z: None, samples: None };
                 let mut end = bytes.base;
                 let mut pieces = Vec::new();
-                versions.inspect(cell, runs, access, &mut |clip, evidence| {
-                    let source = match evidence {
-                        Evidence::Version(source) => source,
-                        Evidence::Missing(why) => return Err(why),
-                        Evidence::Blocked(Blocker::Skipped { why, .. }) => return Err(*why),
-                        Evidence::Blocked(Blocker::Possible(store)) => return Err(store.why),
+                // The bytes of a block of a sparse image no memory is bound to are the device's value: no version, no import; the part counts
+                // as covered. Every other part is checked against the history, as before.
+                for piece in split_by_device(bytes, device)? {
+                    let part = match piece {
+                        CellPart::Device(range) => {
+                            pieces.push(range);
+                            continue;
+                        }
+                        CellPart::Bound(range) => range,
                     };
-                    let Resource::Image { id, surface: bound, span: actual } = source.region.resource else {
-                        return Err(name::SURFACE_ALIAS);
-                    };
-                    if id != image || bound.image != surface.image || bound.base != view.base
-                        || bound.aspect != surface.aspect || bound.format != surface.format
-                        || actual.lo != level || actual.hi != level || layer < actual.first
-                        || actual.first.checked_add(actual.count).is_none_or(|end| layer >= end)
-                        || clip.resource != resource || clip.rect.is_some() || clip.z.is_some() || clip.samples.is_some()
-                    {
-                        return Err(name::SURFACE_ALIAS);
-                    }
-                    match source.content {
-                        Content::Native | Content::Clear(ClearValue::Depth(_)) => (),
-                        Content::Unknown(why) => return Err(why),
-                        Content::Pending { .. } => return Err("resource_view_pending"),
-                        _ => return Err(name::TARGET_DEPTH_STORAGE_CHANGED),
-                    }
-                    let mut covering = runs.iter().filter_map(|run| run.clip(clip.bytes).ok());
-                    let current = covering.next().ok_or("resource_missing_backing")?;
-                    if covering.next().is_some() {
-                        return Err(name::IMAGE_TWO_HOMES);
-                    }
-                    let original_view = Region { resource: Resource::Image { id, surface: bound, span }, ..clip };
-                    let proof = versions.revalidate(source.id, original_view, current, access)?;
-                    // The producer can cover more than this request. Give F
-                    // exactly the clip A revalidated, in the source view's coordinates.
-                    let clipped;
-                    let source = if original_view == proof.region && current == proof.backing {
-                        proof
-                    } else {
-                        clipped = history::ResourceVersion { region: original_view, backing: current, ..proof.clone() };
-                        &clipped
-                    };
-                    let native = depth_layout::NativeDepthImport {
-                        history: versions, backing: current, unrestricted_depth: false, graphics: false,
-                        offer: plane_msaa::PlaneMsaaOffer::NONE,
-                    };
-                    let route = match depth {
-                        Some(depth) => depth.import(source, layout, clip, access)?,
-                        None => native.import(source, layout, original_view, access)?,
-                    };
-                    if route != DepthRoute::Sample {
-                        return Err(name::TARGET_DEPTH_STORAGE_CHANGED);
-                    }
-                    pieces.push(clip.bytes);
-                    accept(original_view, source)?;
-                    Ok(())
-                })?;
+                    versions.inspect(Region { bytes: part, ..cell }, runs, access, &mut |clip, evidence| {
+                        let source = match evidence {
+                            Evidence::Version(source) => source,
+                            Evidence::Missing(why) => return Err(why),
+                            Evidence::Blocked(Blocker::Skipped { why, .. }) => return Err(*why),
+                            Evidence::Blocked(Blocker::Possible(store)) => return Err(store.why),
+                        };
+                        let Resource::Image { id, surface: bound, span: actual } = source.region.resource else {
+                            return Err(name::SURFACE_ALIAS);
+                        };
+                        if id != image || bound.image != surface.image || bound.base != view.base
+                            || bound.aspect != surface.aspect || bound.format != surface.format
+                            || actual.lo != level || actual.hi != level || layer < actual.first
+                            || actual.first.checked_add(actual.count).is_none_or(|end| layer >= end)
+                            || clip.resource != resource || clip.rect.is_some() || clip.z.is_some() || clip.samples.is_some()
+                        {
+                            return Err(name::SURFACE_ALIAS);
+                        }
+                        match source.content {
+                            Content::Native | Content::Clear(ClearValue::Depth(_)) => (),
+                            Content::Unknown(why) => return Err(why),
+                            Content::Pending { .. } => return Err("resource_view_pending"),
+                            _ => return Err(name::TARGET_DEPTH_STORAGE_CHANGED),
+                        }
+                        let mut covering = runs.iter().filter_map(|run| run.clip(clip.bytes).ok());
+                        let current = covering.next().ok_or("resource_missing_backing")?;
+                        if covering.next().is_some() {
+                            return Err(name::IMAGE_TWO_HOMES);
+                        }
+                        let original_view = Region { resource: Resource::Image { id, surface: bound, span }, ..clip };
+                        let proof = versions.revalidate(source.id, original_view, current, access)?;
+                        // The producer can cover more than this request. Give F
+                        // exactly the clip A revalidated, in the source view's coordinates.
+                        let clipped;
+                        let source = if original_view == proof.region && current == proof.backing {
+                            proof
+                        } else {
+                            clipped = history::ResourceVersion { region: original_view, backing: current, ..proof.clone() };
+                            &clipped
+                        };
+                        let native = depth_layout::NativeDepthImport {
+                            history: versions, backing: current, unrestricted_depth: false, graphics: false,
+                            offer: plane_msaa::PlaneMsaaOffer::NONE,
+                        };
+                        let route = match depth {
+                            Some(depth) => depth.import(source, layout, clip, access)?,
+                            None => native.import(source, layout, original_view, access)?,
+                        };
+                        if route != DepthRoute::Sample {
+                            return Err(name::TARGET_DEPTH_STORAGE_CHANGED);
+                        }
+                        pieces.push(clip.bytes);
+                        accept(original_view, source)?;
+                        Ok(())
+                    })?;
+                }
                 pieces.sort_unstable_by_key(|piece| piece.base);
                 for piece in pieces {
                     if piece.base != end { return Err(hole::READ_BEFORE_WRITE); }
@@ -238,7 +249,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Some(p) = matches.next() else { return Ok(None) };
         let Some(active) = self.active.surfaces.get(&base) else { return Ok(None) };
         if family_of(active) == family || active.aspect != vk::ImageAspectFlags::COLOR { return Ok(None); }
-        if p.shadowed || matches.next().is_some() || p.e.sparse.is_some()
+        if p.shadowed || matches.next().is_some()
             || p.e.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))
             || active.bound_writer == Some((self.contents.frame_no, self.contents.ledger.cmd))
             || (matches!(s.dim, Dim::Cube | Dim::CubeArray) && (p.e.made != Made::Depth || !p.e.cube_ok))
@@ -248,15 +259,31 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let previous = active.image;
         let Access::Gpu { usage: Use::Read, .. } = access else { return Err(name::SURFACE_ALIAS) };
         p.e.check_texture_plane(DsPlane::Depth, s, false)?;
+        // A sparse parked image: the bytes of its blocks no memory is bound to are the device's value. A sparse image the record shows fully
+        // bound, or whose record refuses, keeps the refusal it always had (no value is newly refused).
+        let device = if p.e.sparse.is_some() {
+            match self.sparse_entry_reach_now(&p.e, vk::ImageAspectFlags::DEPTH)? {
+                crate::gpu::native_frame::images::ledger::alias::SparseReach::Device(ranges) => ranges,
+                _ => return Err(name::SURFACE_ALIAS),
+            }
+        } else {
+            Vec::new()
+        };
         let image = p.e.image;
         let level_end = s.base_level.checked_add(s.view_levels).filter(|&end| end > s.base_level).ok_or(name::SURFACE_ALIAS)?;
         let span = Span { base, lo: s.base_level, hi: level_end - 1, first: s.base_layer, count: s.view_layers };
         let (plane_base, len) = p.e.range.ok_or(name::SURFACE_ALIAS)?;
         // Resolve backing as a guest range. The regular active-image lookup
         // rejects a parked handle, which is checked by identity below instead.
-        let backing = self.resource_backing(io.arena, Region {
-            resource: Resource::Host, bytes: GuestRange { base: plane_base, len }, rect: None, z: None, samples: None,
-        })?;
+        let mut backing = Vec::new();
+        for part in history::split_by_device(GuestRange { base: plane_base, len }, &device)? {
+            // The guest holds no memory under a non-resident block: only the bound bytes have a run.
+            if let history::CellPart::Bound(bytes) = part {
+                backing.extend(self.resource_backing(io.arena, Region {
+                    resource: Resource::Host, bytes, rect: None, z: None, samples: None,
+                })?);
+            }
+        }
         let mut retained = None;
         for &run in &backing {
             self.contents.ledger.history.visit_backed(run, &mut |version| {
@@ -271,7 +298,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let (id, source) = retained.ok_or(hole::READ_BEFORE_WRITE)?;
         self.refresh_parked_depth_sources(id, source, span, &backing)?;
-        Self::check_parked_depth_compare(self.image_content_history(), None, id, source, span, &backing, metadata, access,
+        Self::check_parked_depth_compare(self.image_content_history(), None, id, source, span, &backing, &device, metadata, access,
             &mut |_, _| Ok(()))?;
         let layout = self.image_content_history().layout(id, source.aspect)?;
         let mut sources = Vec::new();
@@ -662,5 +689,48 @@ mod tests {
             store.contents.parked.clear();
             drop(ManuallyDrop::into_inner(store));
         }
+    }
+
+    /// A cell of a sparse parked depth image whose bytes are all in blocks with no memory is the device's value: nothing for the history to
+    /// find, and the comparison view stands. A cell with bytes that are neither bound to a version nor the device's value still refuses.
+    #[test]
+    fn parked_compare_takes_the_devices_value_for_a_cell_of_unbound_blocks_and_refuses_any_other_hole() {
+        use crate::gpu::native_frame::compute::At;
+        use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
+        use crate::gpu::native_frame::resource::{Batch, Operation, Timeline};
+        use ash::vk::Handle;
+        use std::sync::Arc;
+        let base = 0x400000;
+        let extent = vk::Extent3D { width: 1024, height: 1024, depth: 1 };
+        let layout = Arc::new(NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 22, width: 1024, height: 1024, levels: 1, slices: 2, linear_pitch: None,
+        }).unwrap());
+        let stride = layout.slice_size;
+        let aspect = vk::ImageAspectFlags::DEPTH;
+        let surface = Surface {
+            base, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(1), format: TWIN, extent, aspect, image_aspect: aspect,
+        };
+        let mut store = ManuallyDrop::new(NativeImages::new());
+        let id = store.resource_history().register(surface.image, None, Arc::new(history::ImageLayout {
+            format: TWIN, aspect, extent, layers: 2, samples: 1, stride, layout, plane: GuestRange { base, len: stride * 2 },
+            metadata: Arc::from([]),
+        })).unwrap();
+        store.bind_resource_view(id, surface).unwrap();
+        let op = Operation {
+            at: At { queue: 0, submit: 1, seq: 1, packet: 1 }, batch: Batch { timeline: Timeline::Queue(0), value: 1 },
+            recording: 1, ordinal: 0,
+        };
+        let access = history::Access::Gpu { op, usage: Use::Read };
+        let view = Span { base, lo: 0, hi: 0, first: 0, count: 1 };
+        let cell = NativeImages::<NoDiag>::resource_cell_bytes(store.image_content_history().layout(id, aspect).unwrap(), 0, 0).unwrap();
+        let check = |device: &[GuestRange]| NativeImages::<NoDiag>::check_parked_depth_compare(
+            store.image_content_history(), None, id, surface, view, &[], device, None, access, &mut |_, _| Ok(()));
+        assert_eq!(check(&[cell]), Ok(history::ViewDecision::Restore(id)));
+        // The same cell with no device range, or with a range over only part of it, has bytes no version holds.
+        assert!(check(&[]).is_err());
+        assert!(check(&[GuestRange { base: cell.base, len: cell.len / 2 }]).is_err());
+        // A range over bytes outside the cell changes nothing.
+        assert!(check(&[GuestRange { base: cell.base + cell.len, len: 0x1_0000 }]).is_err());
+        drop(ManuallyDrop::into_inner(store));
     }
 }

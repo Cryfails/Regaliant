@@ -212,6 +212,12 @@ impl Backing {
 
     /// Physical overlap for two already revalidated, clipped runs. A changed
     /// lifetime on shared bytes invalidates the old claim, never proves reuse.
+    ///
+    /// A Direct run and an Owned run of different allocations share no byte: Direct bytes are blocks of the game's direct memory,
+    /// Owned bytes are one runtime allocation with one view (`mem::resource_backing_aliases`), and the two kinds are separate
+    /// domains in the physical index (`physical`, `Domain`), which never compares across domains. Both allocation ids come from
+    /// one counter (`mem::next_backing_lifetime`), so no Direct and Owned run of the engine's own records ever share an id. One
+    /// that does contradicts the records and stays refused.
     pub(crate) fn overlaps(self, other: Self) -> Result<bool, &'static str> {
         let ((a, x), (b, y)) = (self.storage.bounds()?, other.storage.bounds()?);
         match (self.storage, other.storage) {
@@ -219,9 +225,24 @@ impl Backing {
             (Storage::Owned { lifetime: left, .. }, Storage::Owned { lifetime: right, .. })
                 if self.allocation == other.allocation && left == right => (),
             (Storage::Owned { .. }, Storage::Owned { .. }) => return Ok(false),
-            _ => return Err("resource_alias_unproven"),
+            _ if self.allocation != other.allocation => return Ok(false),
+            _ => return Err(crate::mem::alias_unproven(
+                "version.overlaps.one_allocation_two_kinds", None,
+                || format!("{}+{}", self.kind(), other.kind()),
+                || format!("{:#x}+{:#x}/{:#x}+{:#x} allocation={} lifetime={}/{}", a.base, a.len, b.base, b.len,
+                    self.allocation, self.storage_lifetime(), other.storage_lifetime()),
+            )),
         }
         Ok(x < y + b.len && y < x + a.len)
+    }
+
+    /// `direct` or `owned`, for the refusal lines.
+    pub(crate) fn kind(self) -> &'static str {
+        match self.storage { Storage::Direct(_) => "direct", Storage::Owned { .. } => "owned" }
+    }
+
+    fn storage_lifetime(self) -> u64 {
+        match self.storage { Storage::Direct(run) => run.backing.lifetime, Storage::Owned { lifetime, .. } => lifetime }
     }
 }
 
@@ -2012,7 +2033,7 @@ impl History {
                     {
                         let proof =
                             self.version_evidence(piece, region, clip, clip, backing, access)?;
-                        return visit(region, typed_evidence(proof, region.resource));
+                        return visit(region, typed_evidence(proof, region.resource, access));
                     }
                 }
             }
@@ -2063,6 +2084,7 @@ impl History {
                     typed_evidence(
                         evidence.unwrap_or(Evidence::Missing("read_before_write")),
                         region.resource,
+                        access,
                     ),
                 )?;
             }
@@ -2200,7 +2222,7 @@ impl History {
     }
 }
 
-fn typed_evidence(evidence: Evidence<'_>, request: Resource) -> Evidence<'_> {
+fn typed_evidence(evidence: Evidence<'_>, request: Resource, access: Access) -> Evidence<'_> {
     // Physical overlap alone does not turn native texels into bytes or
     // establish a map between images. H/D query the old binding in its
     // own coordinates before selecting a native view or conversion.
@@ -2209,10 +2231,37 @@ fn typed_evidence(evidence: Evidence<'_>, request: Resource) -> Evidence<'_> {
             if matches!(piece.region.resource, Resource::Image { .. })
                 && !same_plane(piece.region.resource, request) =>
         {
-            Evidence::Missing("resource_alias_unproven")
+            Evidence::Missing(note_typed_refusal(piece, request, access))
         }
         _ => evidence,
     }
+}
+
+/// The refusal name of `typed_evidence`, with its capped site line: the reader (when the access is a GPU one), the kind of the memory the
+/// image version holds, what the reader asked for, and the version's image and bytes. Refusal path only.
+#[cold]
+fn note_typed_refusal(piece: &ResourceVersion, request: Resource, access: Access) -> &'static str {
+    let at = match access {
+        Access::Gpu { op, .. } => Some((op.at.queue, op.at.seq)),
+        _ => None,
+    };
+    crate::mem::alias_unproven(
+        "version.typed_evidence", at,
+        || format!("{}+{}", piece.backing.kind(), match request {
+            Resource::Buffer(_) => "buffer",
+            Resource::Metadata(_) => "metadata",
+            Resource::Host => "host",
+            Resource::Image { .. } => "other_image_plane",
+        }),
+        || {
+            let image = match piece.region.resource {
+                Resource::Image { surface, span, .. } => format!(" image={:#x} {:?} levels {}..={} layers {}+{}",
+                    surface.base, surface.format, span.lo, span.hi, span.first, span.count),
+                _ => String::new(),
+            };
+            format!("{:#x}+{:#x}{image}", piece.region.bytes.base, piece.region.bytes.len)
+        },
+    )
 }
 
 fn native_image_content(surface: Surface, content: Content) -> bool {
@@ -3183,6 +3232,57 @@ mod n18u5_order_tests {
             Ok(())
         }).unwrap();
         found
+    }
+
+    /// A buffer read over an image's version keeps its refusal name (the site line is only a note); the same plane still reads the version.
+    #[test]
+    fn alias_site_typed_evidence_keeps_its_refusal_for_a_buffer_over_an_image() {
+        let (mut history, image, buffer) = fixture();
+        let first = publish(&mut history, op(0, 1), image, Use::Color).unwrap();
+        let access = Access::Gpu { op: op(0, 9), usage: Use::Read };
+        let mut seen = Vec::new();
+        history.inspect_without(buffer, &[backing(buffer.bytes)], access, None, &mut |_, evidence| {
+            seen.push(match evidence {
+                Evidence::Missing(why) => why.to_string(),
+                Evidence::Version(version) => format!("version {}", version.id.0),
+                Evidence::Blocked(_) => "blocked".to_string(),
+            });
+            Ok(())
+        }).unwrap();
+        assert_eq!(seen, ["resource_alias_unproven"]);
+        assert_eq!(newest(&history, image, op(0, 9)), [(first, true)]);
+    }
+
+    /// `Backing::overlaps` of Direct and Owned runs: different allocations share no byte (either order); one allocation id on both kinds
+    /// is a contradiction and stays refused; Direct against Direct and Owned against Owned are as before.
+    #[test]
+    fn alias_site_direct_against_owned_is_disjoint_unless_one_allocation_holds_both() {
+        use crate::mem::{BackingRun, DirectBacking};
+        let owned = |allocation, lifetime, base| Backing {
+            allocation, storage: Storage::Owned { bytes: GuestRange { base, len: 0x1000 }, offset: 0, lifetime },
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 }, watch: 0,
+        };
+        let direct = |allocation, physical| Backing {
+            allocation,
+            storage: Storage::Direct(BackingRun {
+                guest: 0x1000, writer_protected: true,
+                backing: DirectBacking { physical, len: 0x1000, lifetime: allocation, exposure: 0 },
+            }),
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 }, watch: 0,
+        };
+        let (o, d) = (owned(5, 5, 0x1000), direct(9, 0));
+        assert_eq!(o.overlaps(d), Ok(false));
+        assert_eq!(d.overlaps(o), Ok(false));
+        // The same guest and storage offsets do not make a Direct and an Owned run of two allocations one memory.
+        assert_eq!(owned(5, 5, 0x1000).overlaps(direct(9, 0)), Ok(false));
+        assert_eq!(o.overlaps(direct(5, 0)), Err("resource_alias_unproven"));
+        assert_eq!(direct(5, 0).overlaps(o), Err("resource_alias_unproven"));
+        // Unchanged kinds.
+        assert_eq!(d.overlaps(direct(9, 0x800)), Ok(true));
+        assert_eq!(d.overlaps(direct(9, 0x1000)), Ok(false));
+        assert_eq!(o.overlaps(owned(5, 5, 0x1800)), Ok(true));
+        assert_eq!(o.overlaps(owned(5, 6, 0x1000)), Ok(false));
+        assert_eq!(o.overlaps(owned(6, 5, 0x1000)), Ok(false));
     }
 
     /// An image write after a buffer write over the same memory, and a buffer write after an image write, in one queue's order:

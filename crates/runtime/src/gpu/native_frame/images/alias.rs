@@ -77,7 +77,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut plan = Self::alias_plan(&backing, &versions);
         plan.layouts = Some(&layouts);
         plan.device = Some(&device);
-        visit(&plan)
+        // The command the plan runs for, so an `alias_unproven` line names it. For a buffer reader the ledger's command can be another
+        // queue's last (`with_sync_reader` holds the reader's own and is private to the ledger).
+        crate::mem::with_alias_command(crate::mem::alias_command_of_key(self.contents.ledger.cmd), || visit(&plan))
     }
 
     /// Stage exact source clips from the same history used for publication.
@@ -236,12 +238,30 @@ fn clip_write(old: ResourceRegion, write: ResourceRegion, bytes: GuestRange) -> 
     Some(affected)
 }
 
+/// The storage kinds of some runs for an `alias_unproven` line: `direct`, `owned`, `direct,owned`, or `none`.
+fn storage_kinds(runs: &[Backing]) -> String {
+    let direct = runs.iter().any(|run| run.kind() == "direct");
+    let owned = runs.iter().any(|run| run.kind() == "owned");
+    match (direct, owned) {
+        (true, true) => "direct,owned",
+        (true, false) => "direct",
+        (false, true) => "owned",
+        (false, false) => "none",
+    }.to_string()
+}
+
 /// Validate the complete snapshot before exposing a cut or residency piece.
 pub(in crate::gpu::native_frame::images) fn validate_runs(runs: &[Backing]) -> Result<(), &'static str> {
     let mut end = 0;
     for &run in runs {
         let bytes = run_bytes(run);
-        if bytes.base < end { return Err("resource_alias_unproven"); }
+        if bytes.base < end {
+            return Err(crate::mem::alias_unproven(
+                "alias.validate_runs.overlap", None,
+                || storage_kinds(runs),
+                || format!("{:#x}+{:#x} starts before the previous run's end {end:#x}", bytes.base, bytes.len),
+            ));
+        }
         if run.mapping() != runs[0].mapping() {
             return Err(crate::gpu::native_frame::cpu_writes::map_changed("alias.validate_runs", bytes));
         }
@@ -413,7 +433,11 @@ impl AliasInvalidation for AliasPlan<'_> {
             if bytes.base != at
                 && !self.device_covers(&mut device, reach, GuestRange { base: at, len: bytes.base - at })?
             {
-                return Err("resource_alias_unproven");
+                return Err(crate::mem::alias_unproven(
+                    "alias.cuts.gap", None,
+                    || storage_kinds(runs),
+                    || format!("reach {:#x}+{:#x} gap {at:#x}+{:#x}", reach.bytes.base, reach.bytes.len, bytes.base - at),
+                ));
             }
             at = checked_end(bytes)?;
             let incoming = run.clip(bytes)?;
@@ -429,7 +453,11 @@ impl AliasInvalidation for AliasPlan<'_> {
             })?;
         }
         if at != end && !self.device_covers(&mut device, reach, GuestRange { base: at, len: end - at })? {
-            return Err("resource_alias_unproven");
+            return Err(crate::mem::alias_unproven(
+                "alias.cuts.tail_gap", None,
+                || storage_kinds(runs),
+                || format!("reach {:#x}+{:#x} tail gap {at:#x}+{:#x}", reach.bytes.base, reach.bytes.len, end - at),
+            ));
         }
         out.extend(staged);
         Ok(())
@@ -475,7 +503,11 @@ impl AliasInvalidation for AliasPlan<'_> {
                 let piece = GuestRange { base: at, len: end_piece - at };
                 let (old, new) = (prior.clip(piece)?, next.clip(piece)?);
                 if new.mark.map < old.mark.map {
-                    return Err("resource_alias_unproven");
+                    return Err(crate::mem::alias_unproven(
+                        "alias.remap.map_went_back", None,
+                        || format!("{}+{}", old.kind(), new.kind()),
+                        || format!("{:#x}+{:#x} map {}->{}", piece.base, piece.len, old.mark.map, new.mark.map),
+                    ));
                 }
                 if !same_mapping(old, new) {
                     self.remap_piece(old, Some(new), &mut staged)?;
@@ -521,12 +553,19 @@ impl AliasPlan<'_> {
     pub(in crate::gpu::native_frame) fn lifetime_cuts(
         &self, arena: &dyn Arena, footprint: &[ResourceRegion], out: &mut Vec<Invalidation>,
     ) -> Result<(), &'static str> {
-        if footprint.is_empty() { return Err("resource_alias_unproven"); }
+        if footprint.is_empty() {
+            return Err(crate::mem::alias_unproven("alias.lifetime_cuts.empty_footprint", None, || "none".to_string(), || "empty".to_string()));
+        }
         let mut staged = Vec::new();
         let mut runs = Vec::new();
         for &region in footprint {
             if region.rect.is_some() || region.z.is_some() || region.samples.is_some() {
-                return Err("resource_alias_unproven");
+                return Err(crate::mem::alias_unproven(
+                    "alias.lifetime_cuts.partial_region", None,
+                    || "none".to_string(),
+                    || format!("{:#x}+{:#x} rect={} z={} samples={}", region.bytes.base, region.bytes.len,
+                        region.rect.is_some(), region.z.is_some(), region.samples.is_some()),
+                ));
             }
             runs.clear();
             self.resident(arena, region, &mut |_, run| { runs.push(run); Ok(()) })?;

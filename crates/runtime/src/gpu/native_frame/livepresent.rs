@@ -80,14 +80,109 @@ pub struct Ticket {
     pub(super) lease: Option<Arc<SlotLease>>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(super) struct SlotLease {
     copy: Option<validation::CopyId>,
+    associated_flip: AtomicU64,
 }
+
+impl PartialEq for SlotLease {
+    fn eq(&self, other: &Self) -> bool {
+        self.copy == other.copy
+    }
+}
+
+impl Eq for SlotLease {}
 
 impl Ticket {
     pub(crate) fn validation_copy(&self) -> Option<validation::CopyId> {
         self.lease.as_ref().and_then(|lease| lease.copy)
+    }
+
+    pub(super) fn associate(&self, flip: u64, address: u64, width: u32, height: u32) -> bool {
+        let Some(copy) = self.validation_copy() else { return true };
+        if flip == 0 || !copy.matches(address, width, height) {
+            copy.rejected("present_copy_flip_mismatch");
+            return false;
+        }
+        let lease = self.lease.as_ref().expect("a copy ID belongs to a lease");
+        if lease.associated_flip.compare_exchange(0, flip, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            copy.rejected("present_copy_already_associated");
+            return false;
+        }
+        copy.associate(flip, address, width, height);
+        true
+    }
+}
+
+/// The exact ordered read used by a display copy, before creating an ID for it.
+pub(crate) struct DisplayRead {
+    surface: Surface,
+    operation: super::resource::Operation,
+    versions: Vec<super::resource::VersionId>,
+}
+
+impl DisplayRead {
+    pub(crate) fn pin(
+        arena: &dyn super::issue::seam::Arena,
+        images: &mut dyn super::issue::seam::ImageStore,
+        region: super::resource::Region,
+        operation: super::resource::Operation,
+    ) -> Result<Self, &'static str> {
+        use super::resource::{Access, Dependency, Producer, Resource};
+        let Resource::Image { surface, span, .. } = region.resource else {
+            return Err("display_source_image_required");
+        };
+        if (span.lo, span.hi, span.first, span.count) != (0, 0, 0, 1)
+            || region.rect.is_some() || region.z.is_some() || region.samples.is_some()
+            || surface.aspect != vk::ImageAspectFlags::COLOR
+        {
+            return Err("display_source_view_incomplete");
+        }
+        let access = Access::Gpu { op: operation, usage: Use::TransferSrc };
+        let runs = super::resolve::resident_runs(arena, images, region)?;
+        if arena.visibility()?.check(access, region, &runs)? != Dependency::Ready {
+            return Err("present_source_dependency_pending");
+        }
+        let mut pieces = Vec::new();
+        images.with_history(&mut |history| history.inspect_image(region, &runs, access, None, &mut |piece, version| {
+            let writer = match &version.producer {
+                Producer::Gpu { write, .. } => Some(write.declaration().op),
+                Producer::Host { .. } => None,
+            };
+            pieces.push((piece, version.id, writer));
+            Ok(())
+        }))?;
+        if pieces.is_empty() {
+            return Err("display_source_version_missing");
+        }
+        let order = arena.queue_order()?;
+        for &(_, _, writer) in &pieces {
+            if let Some(writer) = writer && order.dependency(writer, access).map_err(|stop| stop.0)? != Dependency::Ready {
+                return Err("present_source_dependency_pending");
+            }
+        }
+        let mut versions = Vec::new();
+        images.with_history(&mut |history| {
+            for &(piece, id, _) in &pieces {
+                let end = super::resource::checked_end(piece.bytes)?;
+                for &run in &runs {
+                    let bytes = super::resolve::backing_bytes(run);
+                    let base = piece.bytes.base.max(bytes.base);
+                    let end = end.min(super::resource::checked_end(bytes)?);
+                    if base < end {
+                        let bytes = super::compute::GuestRange { base, len: end - base };
+                        history.revalidate(id, super::resource::Region { bytes, ..piece }, run.clip(bytes)?, access)?;
+                    }
+                }
+                history.retain(id, operation.batch)?;
+                versions.push(id);
+            }
+            Ok(())
+        })?;
+        versions.sort_unstable_by_key(|id| id.0);
+        versions.dedup();
+        Ok(Self { surface, operation, versions })
     }
 }
 
@@ -445,6 +540,14 @@ impl Presenter {
     /// original refusal when coverage or a producer is missing.
     pub(crate) fn prepare_source(&mut self, source: Result<Option<Surface>, &'static str>, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf) -> Result<Ticket, &'static str> {
         let surface = source.inspect_err(|_| note_display_unproven())?;
+        self.prepare_copy(surface, info, rec, leaf, None)
+    }
+
+    pub(crate) fn prepare_ordered(&mut self, source: DisplayRead, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf) -> Result<Ticket, &'static str> {
+        self.prepare_copy(Some(source.surface), info, rec, leaf, Some(source))
+    }
+
+    fn prepare_copy(&mut self, surface: Option<Surface>, info: &FlipInfo, rec: &mut dyn Recorder, leaf: &RenderLeaf, source: Option<DisplayRead>) -> Result<Ticket, &'static str> {
         let Some(s) = surface else {
             NOT_WRITTEN.fetch_add(1, Ordering::Relaxed);
             return Err(name::PRESENT_NOT_WRITTEN);
@@ -491,6 +594,12 @@ impl Presenter {
             return Err(name::PRESENT_NO_COMMAND_BUFFER);
         }
         leaf.close_if(cb);
+        if let Some(proof) = &source {
+            let op = proof.operation;
+            if rec.write_claims()?.operation(op.at, op.ordinal)? != op || rec.recording() != op.recording {
+                return Err("display_copy_recording_mismatch");
+            }
+        }
         self.next = (idx + 1) % RING;
         let first = !r.used[idx];
         r.used[idx] = true;
@@ -503,8 +612,13 @@ impl Presenter {
         if let Some(recording) = recording {
             // The ring was the sole owner at slot selection and has never
             // issued a Weak lease. No consumer can acquire it mid-recording.
-            Arc::get_mut(&mut r.leases[idx]).expect("free present slot").copy =
-                Some(validation::CopyId::record(s.base, info.width, info.height, recording));
+            let lease = Arc::get_mut(&mut r.leases[idx]).expect("free present slot");
+            lease.associated_flip.store(0, Ordering::Relaxed);
+            let id = validation::CopyId::record(s.base, info.width, info.height, recording, source.as_ref().map(|proof| proof.operation.batch));
+            if let Some(proof) = source {
+                id.source(&proof.versions);
+            }
+            lease.copy = Some(id);
         }
         TICKETED.fetch_add(1, Ordering::Relaxed);
         let output = decided.map_or(crate::gpu::vk::present::Output::SDR, |d| crate::gpu::vk::present::Output { space: d.space, encode_srgb: d.encode_srgb, swap_rb: d.swap_rb });
@@ -610,7 +724,7 @@ pub(in crate::gpu::native_frame) mod tests {
         RenderLeaf::new(Box::new(|_| {}))
     }
 
-    pub(in crate::gpu::native_frame) fn record_three_display_copies() -> [validation::CopyId; 3] {
+    pub(in crate::gpu::native_frame) fn record_three_display_tickets() -> [(FlipInfo, Ticket); 3] {
         let log = Arc::new(Log::default());
         let mut presenter = Presenter::new(Box::new(Ops(log.clone(), Mutex::new(0))));
         presenter.observe_copies = true;
@@ -619,17 +733,21 @@ pub(in crate::gpu::native_frame) mod tests {
             let recording = i as u64 + 1;
             log.1.store(recording, Ordering::Relaxed);
             let mut info = info(64, 32, SDR);
-            info.address += recording * 0x1000;
+            info.address += (i as u64 % 2) * 0x1000;
             info.display_ordinal = recording;
             let source = Surface {
                 base: info.address,
                 image: vk::Image::from_raw(100 + recording),
                 ..surface(vk::Format::A2B10G10R10_UNORM_PACK32, 64, 32)
             };
-            presenter.prepare_source(Ok(Some(source)), &info, &mut rec, &leaf()).unwrap()
+            (info, presenter.prepare_source(Ok(Some(source)), &info, &mut rec, &leaf()).unwrap())
         });
-        assert_eq!(tickets.each_ref().map(|ticket| ticket.index), [0, 1, 2]);
-        tickets.map(|ticket| ticket.validation_copy().unwrap())
+        assert_eq!(tickets.each_ref().map(|(_, ticket)| ticket.index), [0, 1, 2]);
+        tickets
+    }
+
+    pub(in crate::gpu::native_frame) fn record_three_display_copies() -> [validation::CopyId; 3] {
+        record_three_display_tickets().map(|(_, ticket)| ticket.validation_copy().unwrap())
     }
 
     pub(in crate::gpu::native_frame) fn display_fixture() {
@@ -666,7 +784,7 @@ pub(in crate::gpu::native_frame) mod tests {
         let first_id = first.validation_copy().unwrap();
         let old_slot = first.index;
         assert!(!mailbox.post(Flip { ordinal: 1, address: info.address, width: info.width,
-            height: info.height, format: SDR as u32, ticket: Some(first) }));
+            height: info.height, format: SDR as u32, ticket: Some(first), repeat: None }));
         let later_a = copy(&mut presenter, &mut rec, Ok(Some(source))).unwrap();
         let later_b = copy(&mut presenter, &mut rec, Ok(Some(source))).unwrap();
         assert_eq!(copy(&mut presenter, &mut rec, Ok(Some(source))), Err(name::PRESENT_RING_BUSY));

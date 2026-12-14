@@ -1873,9 +1873,15 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         self.skips.note_once(name::FLIP_MODE_UNREAD, a(2));
         let host = self.host.clone();
         // L4: the flip's picture is copied in the batch this flip closes (nothing without a live engine and a present worker).
-        let ticket = match &self.live {
+        let mut ticket = match &self.live {
             Some(l) => host.display(index).and_then(|info| l.before_flip_at(&info, self.reader_at(self.cur_packet))),
             None => None,
+        };
+        let copy = ticket.as_ref().and_then(super::livepresent::Ticket::validation_copy);
+        let reject_copy = |why| {
+            if let Some(id) = copy {
+                id.rejected(why);
+            }
         };
         // The flip is shown and reported to the title (flip status, buffer busy, vblank pacing) once the GPU work of its queue before it is done,
         // as the hardware's command processor queues it behind that work: with a spine and work of the queue pending (recorded GPU work, an effect
@@ -1886,6 +1892,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         let mut r = reserve(&host);
         if r.as_ref().err() == Some(&ERR_FLIP_QUEUE_FULL) {
             if !self.spine_before_block() {
+                reject_copy("present_copy_flip_queue_stopped");
                 return;
             }
             // A full flip queue stalls the queue, as on hardware; the vblank thread drains it.
@@ -1904,6 +1911,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
             self.counts.wait_ns += waited;
             self.in_wait_ns += waited;
             if r.as_ref().err() == Some(&ERR_FLIP_QUEUE_FULL) {
+                reject_copy("present_copy_flip_queue_full");
                 self.note_skip(name::FLIP_QUEUE_FULL_TIMEOUT);
                 return;
             }
@@ -1917,14 +1925,23 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                     // The queue held nothing by now: the work before the flip is done.
                     Ok(false) => host.commit_flip(*ticket),
                     Err(Stop(n)) => {
+                        reject_copy(n);
                         self.stop(n, self.cur_packet);
                         return;
                     }
                 }
             }
-            if let Err(Stop(n)) = s.at_flip(slot) {
-                self.stop(n, self.cur_packet);
-                return;
+            match s.at_flip(slot) {
+                Ok(through) if copy.is_some_and(|id| !id.submitted_by(slot, through)) => {
+                    reject_copy("present_copy_batch_unsubmitted");
+                    ticket = None;
+                }
+                Ok(_) => {}
+                Err(Stop(n)) => {
+                    reject_copy(n);
+                    self.stop(n, self.cur_packet);
+                    return;
+                }
             }
         }
         if let Some(l) = &self.live {
@@ -1944,6 +1961,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                 sink.flip_with(ordinal, info.address, info.width, info.height, info.pixel_format as u32, ticket);
             }
             Err(error) => {
+                reject_copy("present_copy_flip_rejected");
                 if self.skips.count(name::FLIP_FAILED) < 4 {
                     let words: Vec<String> = (0..n.min(9)).map(|k| format!("{:08x}", a(k))).collect();
                     crate::warn!("native_frame[{}]: flip of buffer {index} (handle {handle:#x}) failed ({error:#x}); packet at {:#x}: args {}", self.name, self.cur_packet, words.join(" "));

@@ -60,9 +60,24 @@ pub(crate) struct Flip {
     pub format: u32,
     /// The native image the live engine copied the display buffer into at this flip (`livepresent`), if it did.
     pub ticket: Option<super::livepresent::Ticket>,
+    pub(super) repeat: Option<validation::CopyId>,
 }
 
 impl Flip {
+    pub(super) fn window_event(&self, source: validation::WindowSource) -> validation::WindowEvent {
+        validation::WindowEvent { scene: validation::Scene::Unclassified, flip: self.ordinal, source }
+    }
+
+    fn dropped(&self, result: validation::WindowResult) {
+        if validation::ENABLED {
+            let source = match self.ticket.as_ref().and_then(super::livepresent::Ticket::validation_copy) {
+                Some(copy) => validation::WindowSource::Fresh(copy),
+                None => validation::WindowSource::Untracked,
+            };
+            self.window_event(source).report(result);
+        }
+    }
+
     /// A display surface the clear can be sized to.
     pub(crate) fn sized(&self) -> bool {
         self.refusal().is_none()
@@ -137,6 +152,7 @@ pub(crate) fn lost_tokens(counts: [u64; 4]) -> String {
 pub(crate) fn refuse_unshowable(flip: &Flip) -> bool {
     match flip.refusal() {
         Some(kind) => {
+            flip.dropped(validation::WindowResult::Refused);
             note_dropped();
             note_lost(kind);
             warn_lost_once(kind, flip);
@@ -181,10 +197,15 @@ impl Mailbox {
     /// Posts a flip. True: it replaced a flip the worker had not taken (that one is dropped).
     pub(crate) fn post(&self, flip: Flip) -> bool {
         let mut s = self.state.lock();
-        let replaced = s.pending.replace(flip).is_some();
+        let replaced = s.pending.replace(flip);
         drop(s);
         self.cv.notify_one();
-        replaced
+        if let Some(replaced) = replaced {
+            replaced.dropped(validation::WindowResult::Replaced);
+            true
+        } else {
+            false
+        }
     }
 
     /// Waits for the next flip. None: closed (a flip posted before the close is still returned first).
@@ -425,6 +446,26 @@ impl PresentSink {
     pub(crate) fn new(mailbox: std::sync::Arc<Mailbox>) -> Self {
         Self { mailbox }
     }
+
+    /// A source with positive repeat intent names the exact copy it is repeating.
+    /// The worker checks that copy against its last accepted window source.
+    pub(crate) fn repeat(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32, copy: validation::CopyId) {
+        self.post(Flip { ordinal, address, width, height, format, ticket: None, repeat: Some(copy) });
+    }
+
+    fn post(&self, flip: Flip) {
+        note_flip();
+        if let Some(ticket) = &flip.ticket && !ticket.associate(flip.ordinal, flip.address, flip.width, flip.height) {
+            flip.dropped(validation::WindowResult::Refused);
+            note_dropped();
+            return;
+        }
+        note_display_size(&flip);
+        if self.mailbox.post(flip) {
+            note_dropped();
+            note_lost(Lost::Replaced);
+        }
+    }
 }
 
 impl FlipSink for PresentSink {
@@ -433,16 +474,7 @@ impl FlipSink for PresentSink {
     }
 
     fn flip_with(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32, ticket: Option<super::livepresent::Ticket>) {
-        note_flip();
-        if validation::ENABLED && let Some(id) = ticket.as_ref().and_then(super::livepresent::Ticket::validation_copy) {
-            id.associate(ordinal, address, width, height);
-        }
-        let flip = Flip { ordinal, address, width, height, format, ticket };
-        note_display_size(&flip);
-        if self.mailbox.post(flip) {
-            note_dropped();
-            note_lost(Lost::Replaced);
-        }
+        self.post(Flip { ordinal, address, width, height, format, ticket, repeat: None });
     }
 }
 
@@ -586,7 +618,7 @@ mod tests {
     #[test]
     fn mailbox_is_latest_wins_and_closes_after_draining() {
         let mb = Mailbox::new();
-        let f = |n| Flip { ordinal: n, address: 0, width: 4, height: 4, format: 0, ticket: None };
+        let f = |n| Flip { ordinal: n, address: 0, width: 4, height: 4, format: 0, ticket: None, repeat: None };
         assert!(!mb.post(f(1)));
         assert!(mb.post(f(2)));
         mb.close();
@@ -596,7 +628,7 @@ mod tests {
 
     #[test]
     fn display_size_limits() {
-        let f = |w, h| Flip { ordinal: 0, address: 0, width: w, height: h, format: 0, ticket: None };
+        let f = |w, h| Flip { ordinal: 0, address: 0, width: w, height: h, format: 0, ticket: None, repeat: None };
         assert!(f(1920, 1080).sized());
         assert!(f(3840, 2160).sized());
         assert!(!f(0, 1080).sized());
@@ -660,7 +692,7 @@ mod tests {
     }
 
     fn at(address: u64, w: u32, h: u32) -> Flip {
-        Flip { ordinal: 7, address, width: w, height: h, format: 0, ticket: None }
+        Flip { ordinal: 7, address, width: w, height: h, format: 0, ticket: None, repeat: None }
     }
 
     #[test]

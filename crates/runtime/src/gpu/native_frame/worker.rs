@@ -11,6 +11,7 @@ use crate::gpu::native_frame::hostlife::vk_lost;
 use super::images::SharedPlacer;
 use super::livepresent::{self, Ticket};
 use super::present::{self, Flip, FlipSink, Mailbox, PresentSink, PresentTimes};
+use super::present::validation::{self, WindowEvent, WindowResult, WindowSource};
 use crate::gpu::vk::{self, ctx};
 use ash::vk as avk;
 use std::sync::Arc;
@@ -83,7 +84,10 @@ fn run(mailbox: Arc<Mailbox>, wake_pacer: &crate::thread::Waker) {
         Err(e) => {
             crate::error!("native frame: present worker: {e}");
             // Keep taking flips so the reader never blocks on a full box; each one counts as dropped.
-            while mailbox.take().is_some() {
+            while let Some(flip) = mailbox.take() {
+                if validation::ENABLED {
+                    flip.window_event(window_source(&flip, None).1).report(WindowResult::Failed);
+                }
                 present::note_dropped();
             }
             return;
@@ -111,35 +115,33 @@ fn run(mailbox: Arc<Mailbox>, wake_pacer: &crate::thread::Waker) {
         // L4: a flip the live engine copied the display buffer for shows that native image; a flip it made no picture for (nothing wrote the
         // display surface, `present_not_written`) shows the last native picture again; with no native picture yet, and without a live engine,
         // the flip is the hue clear as before.
-        let fresh = flip.ticket.is_some();
-        // What this flip will show, for the counts: its own picture, the last one again, or the hue clear (no game image).
-        let kind = if fresh {
-            livepresent::Shown::NewPicture
-        } else if state.last.is_some() {
-            livepresent::Shown::RepeatPicture
-        } else {
-            livepresent::Shown::HueClear
-        };
-        let ok = match flip.ticket.take().or(state.last.take()) {
-            Some(t) => {
-                let shown = state.show(&t, flip.ordinal);
-                if fresh && let Some(path) = livepresent::nshot_due() {
-                    match super::lr::shot::shot_image(&t, &path) {
-                        Ok(()) => crate::info!("native frame: nshot flip {} -> {}", flip.ordinal, path.display()),
-                        Err(e) => crate::error!("native frame: nshot flip {}: {e}", flip.ordinal),
-                    }
+        let (kind, source) = window_source(&flip, state.last.as_ref());
+        let event = validation::ENABLED.then(|| flip.window_event(source));
+        let ok = if let Some(t) = flip.ticket.take() {
+            let shown = state.show(&t, flip.ordinal, event);
+            if shown && let Some(path) = livepresent::nshot_due() {
+                match super::lr::shot::shot_image(&t, &path) {
+                    Ok(()) => crate::info!("native frame: nshot flip {} -> {}", flip.ordinal, path.display()),
+                    Err(e) => crate::error!("native frame: nshot flip {}: {e}", flip.ordinal),
                 }
-                // Repeating this picture may queue another read, so keep its slot leased until a fresh ticket replaces it.
-                state.last = Some(t);
-                shown
             }
-            None => match state.clear_and_present(&flip) {
+            remember(&mut state.last, t, shown);
+            shown
+        } else if let Some(t) = state.last.take() {
+            let shown = state.show(&t, flip.ordinal, event);
+            state.last = Some(t);
+            shown
+        } else {
+            match state.clear_and_present(&flip, event) {
                 Ok(ok) => ok,
                 Err(e) => {
                     crate::error!("native frame: flip {}: {e}", flip.ordinal);
+                    if let Some(event) = event {
+                        event.report(WindowResult::Failed);
+                    }
                     false
                 }
-            },
+            }
         };
         let (acquire_us, present_us) = vk::present::last_times();
         // (The present call's two blocking parts, by site: the acquire of a swapchain image, and the queue's present.)
@@ -153,6 +155,78 @@ fn run(mailbox: Arc<Mailbox>, wake_pacer: &crate::thread::Waker) {
     }
     vk::present::TIMED.store(false, std::sync::atomic::Ordering::Relaxed);
     state.destroy();
+}
+
+fn window_source(flip: &Flip, last: Option<&Ticket>) -> (livepresent::Shown, WindowSource) {
+    use livepresent::Shown;
+    if let Some(ticket) = &flip.ticket {
+        return (Shown::NewPicture, ticket.validation_copy().map_or(WindowSource::Untracked, WindowSource::Fresh));
+    }
+    let Some(last) = last else { return (Shown::HueClear, WindowSource::Diagnostic) };
+    match last.validation_copy() {
+        Some(copy) if flip.repeat == Some(copy) => (Shown::GameRepeat, WindowSource::GameRepeat(copy)),
+        Some(copy) => (Shown::RefusedRepeat, WindowSource::RefusedRepeat(copy)),
+        None => (Shown::RefusedRepeat, WindowSource::Untracked),
+    }
+}
+
+fn remember(last: &mut Option<Ticket>, ticket: Ticket, queued: bool) {
+    if queued {
+        // Keep the accepted copy leased for a possible repeat.
+        *last = Some(ticket);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w8_window_copies_replacement_failed_and_intentional_repeat() {
+    use super::effects::FlipInfo;
+    use livepresent::Shown;
+    let mailbox = Arc::new(Mailbox::new());
+    let sink = PresentSink::new(mailbox.clone());
+    let [(a, first), (b, second), (c, third)] = livepresent::tests::record_three_display_tickets();
+    assert_ne!(a.address, b.address);
+    assert_eq!(a.address, c.address);
+    let post = |info: FlipInfo, ticket| {
+        sink.flip_with(info.display_ordinal, info.address, info.width, info.height, info.pixel_format as u32, Some(ticket));
+    };
+    let mut last = None;
+    let copies = [&first, &second, &third].map(|ticket| ticket.validation_copy().unwrap());
+    for ((info, ticket), copy) in [(a, first.clone()), (b, second.clone()), (c, third.clone())].into_iter().zip(copies) {
+        post(info, ticket);
+        let mut flip = mailbox.take().unwrap();
+        assert_eq!(window_source(&flip, last.as_ref()), (Shown::NewPicture, WindowSource::Fresh(copy)));
+        remember(&mut last, flip.ticket.take().unwrap(), true);
+    }
+    assert_ne!(copies[0], copies[2]);
+    let mut replayed = c;
+    replayed.display_ordinal += 1;
+    post(replayed, third);
+    // A reposted copy cannot replace the next genuine request.
+    sink.flip(5, b.address, b.width, b.height, b.pixel_format as u32);
+    assert_eq!(mailbox.take().unwrap().ordinal, 5);
+
+    let [(a, failed), (b, replaced), (c, later)] = livepresent::tests::record_three_display_tickets();
+    let failed_id = failed.validation_copy().unwrap();
+    let a = FlipInfo { display_ordinal: 6, ..a };
+    post(a, failed);
+    let mut attempt = mailbox.take().unwrap();
+    assert_eq!(window_source(&attempt, last.as_ref()).1, WindowSource::Fresh(failed_id));
+    remember(&mut last, attempt.ticket.take().unwrap(), false);
+    sink.repeat(7, a.address, a.width, a.height, a.pixel_format as u32, copies[2]);
+    let repeat = mailbox.take().unwrap();
+    assert_eq!(window_source(&repeat, last.as_ref()), (Shown::GameRepeat, WindowSource::GameRepeat(copies[2])));
+    sink.repeat(8, a.address, a.width, a.height, a.pixel_format as u32, failed_id);
+    let refused = mailbox.take().unwrap();
+    assert_eq!(window_source(&refused, last.as_ref()), (Shown::RefusedRepeat, WindowSource::RefusedRepeat(copies[2])));
+    assert_eq!(window_source(&refused, None), (Shown::HueClear, WindowSource::Diagnostic));
+
+    let later_id = later.validation_copy().unwrap();
+    post(FlipInfo { display_ordinal: 9, ..b }, replaced);
+    post(FlipInfo { display_ordinal: 10, ..c }, later);
+    let pending = mailbox.take().unwrap();
+    assert_eq!(pending.ordinal, 10);
+    assert_eq!(window_source(&pending, last.as_ref()).1, WindowSource::Fresh(later_id));
 }
 
 /// The native image the clear goes to (display size). Its memory is a range of a block of the shared image placer
@@ -216,7 +290,7 @@ impl Clearer {
     }
 
     /// Records the clear for `flip`, submits it, presents the image. True: the swapchain took the frame.
-    fn clear_and_present(&mut self, flip: &Flip) -> Result<bool, String> {
+    fn clear_and_present(&mut self, flip: &Flip, event: Option<WindowEvent>) -> Result<bool, String> {
         let c = ctx();
         let (image, w, h) = self.target(flip.width, flip.height)?;
         let slot = self.slot;
@@ -251,7 +325,7 @@ impl Clearer {
             width: w,
             height: h,
             hdr: false,
-        }, vk::present::Output::SDR, flip.ordinal);
+        }, vk::present::Output::SDR, flip.ordinal, event);
         self.presents += 1;
         let now = self.presents;
         let mut i = 0;
@@ -267,7 +341,7 @@ impl Clearer {
 
     /// Presents the native image of a ticket: the live engine's copy of the display buffer, in GENERAL (blitted in place), ordered after the
     /// copy by the queue (`livepresent`). True: the swapchain took the frame.
-    fn show(&mut self, t: &Ticket, ordinal: u64) -> bool {
+    fn show(&mut self, t: &Ticket, ordinal: u64, event: Option<WindowEvent>) -> bool {
         let ok = vk::present::present_native(
             vk::present::Source::Image {
                 image: <avk::Image as avk::Handle>::from_raw(t.image),
@@ -279,6 +353,7 @@ impl Clearer {
             },
             t.output,
             ordinal,
+            event,
         );
         self.presents += 1;
         ok

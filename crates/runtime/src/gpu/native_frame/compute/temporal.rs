@@ -1,14 +1,13 @@
-//! Opt-in observation of the game's temporal and post-processing passes.
-//! A program match supplies a candidate. Only the versioned path to the
-//! selected camera's display image identifies the main scene.
+//! The game's temporal resource associations and optional camera analysis.
 
 #![allow(dead_code)] // Phase A interfaces. The original renderer never calls them.
 
-use super::ComputeId;
+use super::{Bound, ComputeId};
 use crate::gpu::native_frame::{
-    issue::seam::{BufRef, Generated, GraphicsKey, GraphicsProgram, Surface},
-    resolve::TemporalResource,
-    resource::{ImageId, Operation, Resource},
+    images, ranges,
+    issue::seam::{BufRef, Ctx, Generated, GraphicsKey, GraphicsProgram, Surface, Use},
+    resolve::{self, TemporalResource},
+    resource::{Access, Content, Dependency, Evidence, ImageId, Operation, Producer, RecordedWrite, Region, Resource, VersionId, checked_end},
 };
 use ash::vk;
 use rdna::analysis::{Plan, ResKind};
@@ -38,33 +37,330 @@ const HISTORY: usize = 5;
 const PARTICLES: usize = 8;
 const OUTPUT: usize = 9;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HistoryPass {
+    Colour,
+    Mask,
+}
+
+impl HistoryPass {
+    fn identify(plan: &Plan) -> Option<Self> {
+        use ResKind::{Buffer, Image, Sampler};
+        const COLOUR: &[ResKind] = &[Buffer, Image, Image, Image, Image, Image, Sampler, Sampler, Image, Image];
+        const MASK: &[ResKind] = &[Image, Image, Sampler, Image, Sampler, Image, Image, Image];
+        let pass = [Self::Colour, Self::Mask].into_iter().find(|pass| {
+            let interface = match pass { Self::Colour => COLOUR, Self::Mask => MASK };
+            plan.errors.is_empty() && plan.resources.len() == interface.len()
+                && plan.resources.iter().zip(interface).enumerate().all(|(slot, (resource, &kind))| {
+                    let written = pass.outputs().contains(&slot);
+                    resource.kind == kind && resource.written == written
+                        && resource.read == (!written && kind != Sampler) && !resource.atomic
+                        && !resource.formatted && resource.table.is_none()
+                })
+        })?;
+        (pass != Self::Colour || plan.resources[EXPOSURE].scalar).then_some(pass)
+    }
+
+    fn outputs(self) -> &'static [usize] {
+        match self {
+            Self::Colour => &[OUTPUT],
+            Self::Mask => &[6, 7],
+        }
+    }
+
+    fn reads(self) -> &'static [usize] {
+        match self {
+            Self::Colour => &[EXPOSURE, SCENE, DEPTH, STENCIL, MOTION, HISTORY, PARTICLES],
+            Self::Mask => &[0, 1, 3, HISTORY],
+        }
+    }
+
+    fn format(self) -> vk::Format {
+        match self {
+            Self::Colour => vk::Format::R16G16B16A16_SFLOAT,
+            Self::Mask => vk::Format::R8G8_UNORM,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OutputVersion {
+    region: Region,
+    versions: Vec<VersionId>,
+}
+
+impl OutputVersion {
+    fn check_view(&self, request: Region) -> Result<(), &'static str> {
+        let Resource::Image { id, surface, span } = request.resource else {
+            return Err("temporal_history_view_changed");
+        };
+        let Resource::Image { id: expected, surface: prior, span: prior_span } = self.region.resource else {
+            return Err("temporal_history_view_changed");
+        };
+        if id != expected || span != prior_span || surface.format != prior.format
+            || surface.aspect != prior.aspect || surface.extent != prior.extent
+            || request.bytes != self.region.bytes || request.rect != self.region.rect
+            || request.z != self.region.z || request.samples != self.region.samples
+        {
+            return Err("temporal_history_view_changed");
+        }
+        Ok(())
+    }
+
+    fn check_versions(&self, versions: &[VersionId]) -> Result<(), &'static str> {
+        (self.versions == versions).then_some(()).ok_or("temporal_history_version_changed")
+    }
+}
+
+/// One chain per ordered temporal stream. A new stream still has to prove its
+/// initial input. Thereafter only the immediately preceding picture can seed
+/// the temporal read. A camera ID does not take part in this proof.
+#[derive(Default)]
+pub(super) struct TemporalChain {
+    colour: Option<PublishedTemporal>,
+    mask: Option<PublishedTemporal>,
+}
+
+struct PublishedTemporal {
+    picture: u64,
+    operation: Operation,
+    inputs: Vec<(usize, Vec<VersionId>)>,
+    outputs: Vec<(usize, OutputVersion)>,
+}
+
+pub(super) struct TemporalDispatch {
+    picture: u64,
+    operation: Operation,
+    pass: HistoryPass,
+    inputs: Vec<(usize, Vec<VersionId>)>,
+    history: Region,
+}
+
+pub(super) struct RecordedTemporal {
+    dispatch: TemporalDispatch,
+    expected_ids: usize,
+    outputs: Vec<(usize, Region, Vec<usize>)>,
+}
+
+impl TemporalChain {
+    fn previous(&self, pass: HistoryPass) -> &Option<PublishedTemporal> {
+        match pass {
+            HistoryPass::Colour => &self.colour,
+            HistoryPass::Mask => &self.mask,
+        }
+    }
+
+    fn previous_output(&self, pass: HistoryPass, picture: u64) -> Result<Option<&OutputVersion>, &'static str> {
+        let Some(previous) = self.previous(pass) else { return Ok(None) };
+        if previous.picture.checked_add(1) != Some(picture) {
+            return Err("temporal_previous_picture_missing");
+        }
+        Ok(Some(&previous.outputs[0].1))
+    }
+
+    /// Call on the actual prepared bindings before recording the dispatch.
+    /// The picture ordinal identifies the engine's rendered picture, even
+    /// when the window drops it. It is never inferred from a guest address.
+    pub(super) fn begin(
+        &self, cx: &mut Ctx<'_>, plan: &Plan, bound: &[Bound], operation: Operation, picture: u64,
+    ) -> Result<Option<TemporalDispatch>, &'static str> {
+        let Some(pass) = HistoryPass::identify(plan) else { return Ok(None) };
+        let history = binding_region(cx, bound, HISTORY)?;
+        validate_colour(history, pass.format())?;
+        let previous = self.previous_output(pass, picture)?;
+        let mut inputs = Vec::with_capacity(pass.reads().len());
+        for &slot in pass.reads() {
+            let region = if slot == HISTORY { history } else { binding_region(cx, bound, slot)? };
+            let expected = if slot == HISTORY { previous } else { None };
+            inputs.push((slot, pin_read(cx, operation, region, expected)?));
+        }
+        Ok(Some(TemporalDispatch { picture, operation, pass, inputs, history }))
+    }
+
+    /// Commit only after the common publication transaction succeeds. IDs
+    /// use the order of the exact recorded pieces, including split backing.
+    pub(super) fn published(&mut self, recorded: RecordedTemporal, ids: &[VersionId]) -> Result<(), &'static str> {
+        let TemporalDispatch { picture, operation, pass, inputs, .. } = recorded.dispatch;
+        self.previous_output(pass, picture)?;
+        if ids.len() != recorded.expected_ids || ids.iter().any(|id| id.0 == 0) {
+            return Err("temporal_output_publication_incomplete");
+        }
+        let outputs = recorded.outputs.into_iter().map(|(slot, region, indices)| {
+            let mut versions: Vec<_> = indices.into_iter().map(|index| ids[index]).collect();
+            versions.sort_unstable_by_key(|id| id.0);
+            versions.dedup();
+            (slot, OutputVersion { region, versions })
+        }).collect();
+        let published = Some(PublishedTemporal { picture, operation, inputs, outputs });
+        match pass {
+            HistoryPass::Colour => self.colour = published,
+            HistoryPass::Mask => self.mask = published,
+        }
+        Ok(())
+    }
+
+    /// Pin the selected sibling for an immediate downstream reader, such
+    /// as the colour downsample or the first mask reduction.
+    pub(super) fn pin_output(
+        &self, cx: &mut Ctx<'_>, pass: HistoryPass, picture: u64, slot: usize,
+        region: Region, reader: Operation,
+    ) -> Result<Vec<VersionId>, &'static str> {
+        let frame = self.previous(pass).as_ref().filter(|frame| frame.picture == picture)
+            .ok_or("temporal_output_picture_missing")?;
+        let output = frame.outputs.iter().find(|(index, _)| *index == slot)
+            .map(|(_, output)| output).ok_or("temporal_output_missing")?;
+        pin_read(cx, reader, region, Some(output))
+    }
+}
+
+impl TemporalDispatch {
+    pub(super) fn recorded(self, writes: &[RecordedWrite]) -> Result<RecordedTemporal, &'static str> {
+        let mut outputs = Vec::new();
+        for &slot in self.pass.outputs() {
+            let mut pieces = writes.iter().enumerate().filter(|(_, write)| write.declaration().output as usize == slot);
+            let (first, write) = pieces.next().ok_or("temporal_output_missing")?;
+            let declaration = write.declaration();
+            let region = declaration.reach;
+            let surface = validate_colour(region, self.pass.format())?;
+            let Resource::Image { id, .. } = region.resource else { unreachable!() };
+            let Resource::Image { id: prior, surface: history, .. } = self.history.resource else { unreachable!() };
+            if id == prior || (slot == self.pass.outputs()[0] && surface.extent != history.extent)
+                || outputs.iter().any(|(_, other, _)| matches!(other, Region { resource: Resource::Image { id: sibling, .. }, .. } if *sibling == id))
+                || declaration.op != self.operation
+            {
+                return Err("temporal_history_or_output_unproved");
+            }
+            let mut indices = vec![first];
+            for (index, write) in pieces {
+                if write.declaration().op != self.operation || write.declaration().reach != region {
+                    return Err("temporal_output_view_unproved");
+                }
+                indices.push(index);
+            }
+            outputs.push((slot, region, indices));
+        }
+        Ok(RecordedTemporal { dispatch: self, expected_ids: writes.len(), outputs })
+    }
+}
+
+fn validate_colour(region: Region, format: vk::Format) -> Result<Surface, &'static str> {
+    match region.resource {
+        Resource::Image { surface, .. } if surface.format == format && surface.aspect == vk::ImageAspectFlags::COLOR => Ok(surface),
+        _ => Err("temporal_image_format_unproved"),
+    }
+}
+
+fn binding_region(cx: &mut Ctx<'_>, bound: &[Bound], slot: usize) -> Result<Region, &'static str> {
+    for binding in bound {
+        match binding {
+            Bound::Buffer { res, placed, written: false, .. } if *res == slot => {
+                let versioned = placed.buf.ok_or("temporal_exposure_buffer_missing")?;
+                let bytes = placed.range;
+                let buffer = ranges::command_buffer_clip(placed.range, versioned, bytes)
+                    .ok_or("temporal_exposure_word_unproved")?;
+                return Ok(Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None });
+            }
+            Bound::Image { res, surface, words, written: false, runtime_word: None, .. } if *res == slot => {
+                let texture = crate::gpu::desc::Tsharp::decode(words);
+                let mip = images::view_base_level(&texture);
+                let (layer, count) = images::texture_layers(words);
+                if texture.base_level != texture.last_level || count != 1 || surface.is_null()
+                    || surface.view == vk::ImageView::null() || surface.extent.depth != 1
+                {
+                    return Err("temporal_image_view_unproved");
+                }
+                let mut region = None;
+                cx.images.with_history(&mut |history| {
+                    let id = history.identity(*surface)?;
+                    let layout = history.layout(id, surface.aspect)?;
+                    region = Some(ranges::image_cell(id, layout, *surface, mip, layer)?);
+                    Ok(())
+                })?;
+                return region.ok_or("temporal_image_view_unproved");
+            }
+            _ => {}
+        }
+    }
+    Err("temporal_binding_missing")
+}
+
+fn pin_read(
+    cx: &mut Ctx<'_>, reader: Operation, region: Region, expected: Option<&OutputVersion>,
+) -> Result<Vec<VersionId>, &'static str> {
+    if let Some(expected) = expected {
+        expected.check_view(region)?;
+    }
+    let arena = cx.io.arena;
+    let access = Access::Gpu { op: reader, usage: Use::Read };
+    let runs = resolve::resident_runs(arena, &*cx.images, region)?;
+    if arena.visibility()?.check(access, region, &runs)? != Dependency::Ready {
+        return Err("temporal_resource_order_pending");
+    }
+    let mut pieces = Vec::new();
+    cx.images.with_history(&mut |history| {
+        let mut visit = |piece, version: &super::super::resource::ResourceVersion| {
+            let writer = match &version.producer {
+                Producer::Gpu { write, .. } => Some(write.declaration().op),
+                Producer::Host { .. } => None,
+            };
+            pieces.push((piece, version.id, writer));
+            Ok(())
+        };
+        if matches!(region.resource, Resource::Image { .. }) {
+            history.inspect_image(region, &runs, access, expected.map(|output| output.versions.as_slice()), &mut visit)
+        } else {
+            history.inspect(region, &runs, access, &mut |piece, evidence| match evidence {
+                Evidence::Version(version) => match version.content {
+                    Content::Pending { .. } => Err("temporal_resource_pending"),
+                    Content::Unknown(why) => Err(why),
+                    _ => visit(piece, version),
+                },
+                Evidence::Blocked(_) => Err("temporal_resource_blocked"),
+                Evidence::Missing(why) => Err(why),
+            })
+        }
+    })?;
+    if pieces.is_empty() {
+        return Err("temporal_resource_version_missing");
+    }
+    let order = arena.queue_order()?;
+    let mut versions: Vec<_> = pieces.iter().map(|&(_, id, _)| id).collect();
+    versions.sort_unstable_by_key(|id| id.0);
+    versions.dedup();
+    if let Some(expected) = expected {
+        expected.check_versions(&versions)?;
+    }
+    for &(_, _, writer) in &pieces {
+        if let Some(writer) = writer && order.dependency(writer, access).map_err(|stop| stop.0)? != Dependency::Ready {
+            return Err("temporal_resource_order_pending");
+        }
+    }
+    cx.images.with_history(&mut |history| {
+        for &(piece, id, _) in &pieces {
+            let end = checked_end(piece.bytes)?;
+            for &run in &runs {
+                let bytes = resolve::backing_bytes(run);
+                let base = piece.bytes.base.max(bytes.base);
+                let end = end.min(checked_end(bytes)?);
+                if base < end {
+                    let bytes = super::GuestRange { base, len: end - base };
+                    history.revalidate(id, Region { bytes, ..piece }, run.clip(bytes)?, access)?;
+                }
+            }
+            history.retain(id, reader.batch)?;
+        }
+        Ok(())
+    })?;
+    Ok(versions)
+}
+
 impl TaaProgram {
     pub(super) fn identify(
         id: ComputeId,
         store_key: u64,
         plan: &Plan,
     ) -> Result<Self, &'static str> {
-        use ResKind::{Buffer, Image, Sampler};
-        let interface = [
-            Buffer, Image, Image, Image, Image, Image, Sampler, Sampler, Image, Image,
-        ];
-        if !plan.errors.is_empty()
-            || plan.resources.len() != interface.len()
-            || plan
-                .resources
-                .iter()
-                .zip(interface)
-                .enumerate()
-                .any(|(i, (resource, kind))| {
-                    let read = kind != Sampler && i != OUTPUT;
-                    resource.kind != kind
-                        || resource.written != (i == OUTPUT)
-                        || resource.read != read
-                        || resource.atomic
-                        || resource.formatted
-                })
-            || !plan.resources[EXPOSURE].scalar
-        {
+        if HistoryPass::identify(plan) != Some(HistoryPass::Colour) {
             return Err("temporal_program_interface_unknown");
         }
         Ok(Self { id, store_key })
@@ -74,11 +370,11 @@ impl TaaProgram {
         self, writes: &[crate::gpu::native_frame::resource::RecordedWrite],
     ) -> Option<(Operation, Vec<usize>)> {
         let writer = writes.first()?.declaration().op;
-        let positions = writes.iter().enumerate().filter_map(|(index, write)| {
+        let positions: Vec<_> = writes.iter().enumerate().filter_map(|(index, write)| {
             let declaration = write.declaration();
             (declaration.op == writer && declaration.output == OUTPUT as u32).then_some(index)
         }).collect();
-        Some((writer, positions))
+        (!positions.is_empty()).then_some((writer, positions))
     }
 
     /// `bound` is indexed by the decoded plan. The output is supplied after
@@ -499,6 +795,78 @@ mod tests {
         producer: Option<(Operation, u32)>,
     ) -> TemporalResource {
         image(id, version, reader, producer, HDR, COLOR)
+    }
+
+    #[test]
+    fn w8_temporal_links_two_output_slots_across_rotating_pictures() {
+        use ResKind::{Image, Sampler};
+        use crate::gpu::native_frame::{
+            issue::seam::RangeMark,
+            resource::{Backing, Coverage, Storage, Store, WriteDeclaration},
+        };
+        let plan = Plan {
+            resources: [Image, Image, Sampler, Image, Sampler, Image, Image, Image]
+                .into_iter().enumerate().map(|(slot, kind)| resource_plan(kind, slot >= 6)).collect(),
+            ..Default::default()
+        };
+        assert_eq!(HistoryPass::identify(&plan), Some(HistoryPass::Mask));
+        let region = |id| image(id, 1, op(1), None, vk::Format::R8G8_UNORM, COLOR).region();
+        let make_write = |operation, output, region: Region| {
+            let backing = Backing {
+                allocation: region.bytes.base,
+                storage: Storage::Owned { bytes: region.bytes, offset: 0, lifetime: 1 },
+                mark: RangeMark { touched: 0, image: 0, cp: 0, map: 0, copies: 0 },
+                watch: 0,
+            };
+            let declaration = WriteDeclaration {
+                op: operation, output, usage: Use::Write, reach: region,
+                load: Coverage::None, overwrite: Coverage::Whole,
+            };
+            RecordedWrite::fixture(declaration, backing, Store { region, overwrite: Coverage::Whole, content: Content::Native, origin: None })
+        };
+        let mut chain = TemporalChain::default();
+        for picture in 1..=3 {
+            let operation = op(picture);
+            let input = region(1 + picture % 2);
+            let next = region(2 - picture % 2);
+            let reduce = region(3);
+            let prior = chain.previous_output(HistoryPass::Mask, picture).unwrap();
+            if let Some(prior) = prior {
+                prior.check_view(input).unwrap();
+                prior.check_versions(&[VersionId((picture - 1) * 10)]).unwrap();
+                assert_eq!(prior.check_versions(&[VersionId(picture * 10)]), Err("temporal_history_version_changed"));
+                let Resource::Image { id, surface, span } = input.resource else { unreachable!() };
+                let replacement = Region {
+                    resource: Resource::Image { id: ImageId { incarnation: 2, ..id }, surface, span },
+                    ..input
+                };
+                assert_eq!(prior.check_view(replacement), Err("temporal_history_view_changed"));
+            }
+            let make_dispatch = || TemporalDispatch {
+                picture, operation, pass: HistoryPass::Mask, history: input,
+                inputs: vec![(HISTORY, vec![VersionId((picture - 1) * 10)])],
+            };
+            assert_eq!(
+                make_dispatch().recorded(&[make_write(operation, 6, next)]).err(),
+                Some("temporal_output_missing"),
+            );
+            // Output order in the recorder does not determine which output is history.
+            let writes = [make_write(operation, 7, reduce), make_write(operation, 6, next)];
+            let ids = [VersionId(picture * 10 + 1), VersionId(picture * 10)];
+            assert_eq!(
+                chain.published(make_dispatch().recorded(&writes).unwrap(), &ids[..1]),
+                Err("temporal_output_publication_incomplete"),
+            );
+            chain.published(make_dispatch().recorded(&writes).unwrap(), &ids).unwrap();
+            let published = chain.mask.as_ref().unwrap();
+            assert_eq!(published.operation, operation);
+            assert_eq!(published.inputs[0].0, HISTORY);
+            assert_eq!(published.outputs[0].0, 6);
+            assert_eq!(published.outputs[0].1.versions, [ids[1]]);
+            assert_eq!(published.outputs[1].0, 7);
+            assert_eq!(published.outputs[1].1.versions, [ids[0]]);
+            assert_eq!(chain.previous_output(HistoryPass::Mask, picture + 2).err(), Some("temporal_previous_picture_missing"));
+        }
     }
 
     struct TaaFixture {

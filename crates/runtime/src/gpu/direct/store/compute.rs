@@ -1204,7 +1204,12 @@ pub(crate) struct ReplayDispatch {
 
 /// Installed candidates for a saved registration. A hash only indexes the bucket.
 #[derive(Default)]
-pub(crate) struct ReplayForms(HashMap<ComputeId, Vec<Facts>>);
+pub(crate) struct ReplayForms {
+    prepared: HashMap<ComputeId, Vec<Facts>>,
+    /// The content hash of every stored program (either wave) that has its device object and its descriptor slots installed,
+    /// whether or not its form carries the replay words: the store's own key, nothing about where the code sits (`installed`).
+    installed: std::collections::HashSet<u64>,
+}
 
 /// Require the terminal word to be an instruction, even at the exact boundary
 /// of the saved bytes. A literal with the same bits cannot end the program.
@@ -1218,10 +1223,25 @@ pub(crate) fn replay_program_extent(words: &[u32]) -> Option<usize> {
 }
 
 impl ReplayForms {
+    /// Whether the store holds a program of content hash `hash` that can be run: some stored id with `cs == hash` (either wave) has its
+    /// device object and its descriptor slots installed. The id is the content hash of the words in memory, which is the store's own key
+    /// (the game's registration of an executable program is identified the same way). No module evidence, no register form and no
+    /// address is read: a command is not skipped for a missing proof of where the code came from (owner G487), only for a program the
+    /// store does not hold at all. A hash of 0 is never held. Cost: one hash-set probe.
+    pub(crate) fn installed(&self, hash: u64) -> bool {
+        hash != 0 && self.installed.contains(&hash)
+    }
+
+    /// Test fixtures: forms that hold exactly these content hashes as installed (no prepared forms).
+    #[cfg(test)]
+    pub(crate) fn installed_for_test(hashes: &[u64]) -> Self {
+        Self { prepared: HashMap::new(), installed: hashes.iter().copied().collect() }
+    }
+
     pub(crate) fn holds(&self, hash: u64, words: &[u32], module: bool, config: ReplayDispatch) -> bool {
         let Some(cs) = std::num::NonZeroU64::new(hash) else { return false };
         let id = ComputeId { cs, spec: contract::ComputeSpec { wave64: config.wave64 } };
-        let Some(forms) = self.0.get(&id) else { return false };
+        let Some(forms) = self.prepared.get(&id) else { return false };
         let compatible = forms.iter().filter(|f| {
             (f.from_registers || module && f.module_bytes as usize == std::mem::size_of_val(words))
                 && f.replay_words.as_deref() == Some(words)
@@ -1543,13 +1563,14 @@ impl ComputeIndex {
     /// Checked companion to the address-only reader's legacy keys. Keep every
     /// installed form until the recorded dispatch can separate the candidates.
     pub(crate) fn replay_forms(&self) -> ReplayForms {
-        ReplayForms(self.by_id.iter().filter_map(|(&id, forms)| {
-            let forms: Vec<_> = forms.iter().filter(|form| {
-                form.replay_words.is_some() && self.objects.contains_key(&form.program_id)
-                    && self.slots.contains_key(&form.program_id)
-            }).cloned().collect();
-            (!forms.is_empty()).then_some((id, forms))
-        }).collect())
+        let runnable = |form: &&Facts| self.objects.contains_key(&form.program_id) && self.slots.contains_key(&form.program_id);
+        ReplayForms {
+            prepared: self.by_id.iter().filter_map(|(&id, forms)| {
+                let forms: Vec<_> = forms.iter().filter(runnable).filter(|form| form.replay_words.is_some()).cloned().collect();
+                (!forms.is_empty()).then_some((id, forms))
+            }).collect(),
+            installed: self.by_id.iter().filter(|(_, forms)| forms.iter().any(|form| runnable(&form))).map(|(id, _)| id.cs.get()).collect(),
+        }
     }
 
     /// The registered content hashes of the stored programs built from dispatch registers (no shader object).
@@ -2744,6 +2765,52 @@ mod tests {
         index.insert(&conflict.program, &conflict.resources).unwrap();
         install_replay_object(&mut index, &conflict);
         assert!(!index.replay_forms().holds(hash, &EBOOT_CODE, true, config), "packet modifier alone cannot distinguish translations");
+    }
+
+    #[test]
+    fn csx_installed_is_the_store_hash_with_object_and_slots() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        let capture = ComputeCapture::new(modifier_pair_header(), &EBOOT_CODE, 1).unwrap();
+        let a = lower(&capture, true, Some(&[buffer(75, 4012)])).unwrap();
+        let hash = capture.code_hash;
+        assert_eq!(hash, 0x2776764af68d6ac0);
+        let mut index = ComputeIndex::new();
+        index.insert(&a.program, &a.resources).unwrap();
+        assert!(!index.replay_forms().installed(hash), "a stored program with no installed object is not runnable");
+        install_replay_object(&mut index, &a);
+        let forms = index.replay_forms();
+        assert!(forms.installed(hash));
+        assert!(!forms.installed(hash ^ 1), "another hash is not held");
+        assert!(!forms.installed(0));
+        assert!(!ReplayForms::default().installed(hash), "no store, nothing held");
+        // The other wave is the same content hash: held under either wave.
+        let wave32 = {
+            let mut w = lower(&capture, false, Some(&[buffer(75, 4012)])).unwrap();
+            w.program.modifier |= 1 << 15;
+            w
+        };
+        let mut only32 = ComputeIndex::new();
+        only32.insert(&wave32.program, &wave32.resources).unwrap();
+        install_replay_object(&mut only32, &wave32);
+        assert!(only32.replay_forms().installed(hash), "either wave holds the hash");
+    }
+
+    #[test]
+    fn csx_installed_does_not_need_the_replay_words() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        // A form whose header gives no module extent carries no replay words, so the checked `holds` does not offer it; the store still
+        // holds the program by its content hash, and the dispatch lookup (by id) finds it.
+        let capture = ComputeCapture::new(modifier_pair_header(), &EBOOT_CODE, 1).unwrap();
+        let mut lowered = lower(&capture, true, Some(&[buffer(75, 4012)])).unwrap();
+        lowered.program.cs.header[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(lowered.program.module_bytes(true), 0);
+        let mut index = ComputeIndex::new();
+        index.insert(&lowered.program, &lowered.resources).unwrap();
+        install_replay_object(&mut index, &lowered);
+        let forms = index.replay_forms();
+        let config = ReplayDispatch { wave64: true, rsrc1: 0x402c_0041, rsrc2: 0x90, local: [64, 1, 1], needs_partial_tail: false };
+        assert!(!forms.holds(capture.code_hash, &EBOOT_CODE, true, config), "no replay words: the checked form is not offered");
+        assert!(forms.installed(capture.code_hash), "the hash is still the store's key");
     }
 
     #[test]

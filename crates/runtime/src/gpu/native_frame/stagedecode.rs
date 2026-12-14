@@ -3325,8 +3325,17 @@ impl NativeStages {
 impl<C: Census> NativeStages<C> {
     /// The replay's stage decode: shader objects, program sizes and header records all from the saved memory through the host
     /// (`SavedRegistry`), never from a mapped copy of it.
+    ///
+    /// The executable's placed objects (`SavedRegistry::with_placed_objects`) are passed to `set_placed_objects` when the registry
+    /// carries them (the replay builds them when the store is the whole-game set, `replay_cli`); a registry with none leaves the decode
+    /// as it was (it reads the live process's own, and a replay has none). Per-save stores never carry them.
     pub fn on_saved(shared_keys: bool, device: DeviceFacts, registry: Arc<super::issue::sched::SavedRegistry>) -> Self {
-        Self::with_objects(shared_keys, device, Arc::new(super::issue::sched::DrawPrograms(registry.clone())), registry)
+        let placed = registry.placed_objects();
+        let mut stages = Self::with_objects(shared_keys, device, Arc::new(super::issue::sched::DrawPrograms(registry.clone())), registry);
+        if let Some(placed) = placed {
+            stages.set_placed_objects(placed);
+        }
+        stages
     }
 
     pub fn with_objects(shared_keys: bool, device: DeviceFacts, registry: Arc<dyn ProgramRegistry>, objects: Arc<dyn StageObjects>) -> Self {

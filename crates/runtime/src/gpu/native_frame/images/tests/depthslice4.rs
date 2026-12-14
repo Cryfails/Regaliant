@@ -253,7 +253,9 @@ fn htile_growth_compares_only_untouched_layers_and_never_picks_a_conflict() {
         &TransferCaps::default, None, Some(layer)).map(|s| s.is_some());
     for _ in 0..2 {
         assert_eq!(choose(&arena, 0), Ok(false));
-        assert_eq!(choose(&arena, 1), Err(name::TARGET_DEPTH_LAYOUT_CHANGED));
+        // Two fitting records that disagree on layer 1: no pick is proven, so none is made (the image is made from memory, counted
+        // unproven by the start-hole route; owner G487), not a refusal.
+        assert_eq!(choose(&arena, 1), Ok(false));
         assert_eq!(choose(&arena, 2), Ok(true));
         arena.records.reverse();
     }
@@ -830,11 +832,41 @@ fn depthslice6_saved_consumer_checks_each_recorded_dimension_and_packed_plane() 
             SavedTexels { vkformat: if plane == DsPlane::Depth { vk::Format::R8_UINT } else { vk::Format::R32_SFLOAT }.as_raw(), ..record.clone() },
             SavedTexels { data: vec![0], ..record.clone() },
         ] {
-            assert_eq!(pick(wrong, legacy), Err(plane.layout_error()));
+            // A saved record that does not fit the plane is another resource's (or covers this one in part): skipped, not refused.
+            assert_eq!(pick(wrong, legacy), Ok(None));
         }
         assert_eq!(pick(SavedTexels { base: record.base + 256, ..record.clone() }, legacy), Ok(None));
         let explicit_refused = SavedPlaneLayouts { producer_refusal: Some(plane.storage_error()), ..Default::default() };
         assert_eq!(pick(record, explicit_refused), Err(plane.storage_error()));
+    }
+}
+
+#[test]
+fn depthslice6_saved_consumer_alias_of_other_resource_is_skipped() {
+    // The game keeps two resources at one base: a 1920x1080 colour target and a depth array. The save holds the colour record only (or both).
+    let legacy = SavedPlaneLayouts { allow_consumer_layout: true, ..Default::default() };
+    let (t, layout) = attachment(&db(3, true, true, false)).unwrap();
+    let p = target_plan(t, layout);
+    for (plane, record) in [
+        (DsPlane::Depth, packed(DEPTH, vk::Format::R32_SFLOAT, &0.5f32.to_le_bytes(), 1)),
+        (DsPlane::Stencil, packed(STENCIL, vk::Format::R8_UINT, &[73], 1)),
+    ] {
+        let alias = SavedTexels { width: 1920, height: 1080, layers: 1, vkformat: vk::Format::R16G16B16A16_SFLOAT.as_raw(), ..record.clone() };
+        let pick = |records: Vec<(SavedTexels, SavedPlaneLayouts)>| {
+            let arena = Packed { records, rewrites: Vec::new() };
+            depth_layout::select_saved_plane(&arena, &p, plane, &TransferCaps::default, None)
+                .map(|result| result.map(|selected| selected.from_consumer))
+        };
+        // The alias alone covers nothing of this plane: no pick, and no refusal.
+        assert_eq!(pick(vec![(alias.clone(), legacy)]), Ok(None));
+        // Beside the record that fits, in either order, the fitting one is the pick.
+        assert_eq!(pick(vec![(alias.clone(), legacy), (record.clone(), legacy)]), Ok(Some(true)));
+        assert_eq!(pick(vec![(record.clone(), legacy), (alias.clone(), legacy)]), Ok(Some(true)));
+        // Must change nothing: the fitting record alone, a record at another base, and an explicit storage refusal answer as before.
+        assert_eq!(pick(vec![(record.clone(), legacy)]), Ok(Some(true)));
+        assert_eq!(pick(vec![(SavedTexels { base: record.base + 256, ..alias.clone() }, legacy)]), Ok(None));
+        let explicit_refused = SavedPlaneLayouts { producer_refusal: Some(plane.storage_error()), ..Default::default() };
+        assert_eq!(pick(vec![(record.clone(), explicit_refused)]), Err(plane.storage_error()));
     }
 }
 

@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all [--what-if | --no-what-if [--no-all-reasons]] [--lax-store <root> [--lax-keys <name>]]] [--dump-image <display | hexbase[:level][@layer]>]... [--compare-gimg] [--prt-pictures] [--gpu-time] [--census [--a7 <folder>]] [--store-input <folder> | --lax-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>]]";
+const USAGE_REPLAY: &str = "usage: dsport --native-replay <save dir> [--frame i] [--loop n] [--out <dir>] [--run-all [--what-if | --no-what-if [--no-all-reasons]] [--lax-store <root> [--lax-keys <name>]]] [--dump-image <display | hexbase[:level][@layer]>]... [--compare-gimg] [--prt-pictures] [--gpu-time] [--census [--a7 <folder>]] [--store-input <folder> | --lax-input <folder>] [--store <folder> --store-from <folder> | --shared <root|auto> [--keys <name>] [--game <folder>]]";
 const USAGE_COMPARE: &str = "usage: dsport --native-compare <a.png> <b.png> [--out diff.png]";
 
 /// What the process sets before it brings Vulkan up here: no window, no error popups, no upscaler library.
@@ -70,6 +70,11 @@ pub struct ReplayArgs {
     /// `<root>/saves/<name>.keys` (name: the save folder's name unless `--keys` gives one). `auto`: the `m1-store/shared` beside the save.
     pub shared: Option<String>,
     pub keys: Option<String>,
+    /// `--game <folder>`: the game folder whose `eboot.bin` the draws' replay reads, as the whole-game store tool takes its game folder.
+    /// With the whole-game set (`--shared` of a root holding `whole.keys`) the replay places the executable's built-in graphics programs
+    /// from it (`fromsave::PlacedObjects::of_game`, at `mem::MODULE_BASE`); the executable's built-in compute programs are counted proven
+    /// against it. Absent: nothing is placed and those compute programs register unproven. Ignored without the draws.
+    pub game: Option<PathBuf>,
     /// `--run-all`: every command that can be recorded runs, on whatever the arena holds; one whose only refusals are about
     /// its input data runs tainted (`issue/taint.rs`). Test side only.
     pub run_all: bool,
@@ -101,7 +106,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     let save = PathBuf::from(it.next().filter(|a| !a.starts_with("--")).ok_or(USAGE_REPLAY)?);
     let (mut frame, mut loops, mut out) = (None, 0usize, PathBuf::from("native-replay-out"));
     let (mut census, mut a7, mut store_input, mut store, mut store_from) = (false, None, None, None, None);
-    let (mut shared, mut keys) = (None, None);
+    let (mut shared, mut keys, mut game) = (None, None, None);
     let (mut run_all, mut lax_input, mut lax_store, mut lax_keys) = (false, false, None, None);
     let mut what_if = None;
     let mut no_all_reasons = false;
@@ -122,6 +127,7 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
             "--store-from" => store_from = Some(PathBuf::from(value("a folder")?)),
             "--shared" => shared = Some(value("a folder or auto")?),
             "--keys" => keys = Some(value("a save name")?),
+            "--game" => game = Some(PathBuf::from(value("a game folder")?)),
             "--run-all" => run_all = true,
             "--no-all-reasons" => no_all_reasons = true,
             "--what-if" | "--no-what-if" => {
@@ -181,7 +187,13 @@ pub fn parse_replay_args(args: &[String]) -> Result<ReplayArgs, String> {
     if gpu_time && (census || store_input.is_some()) {
         return Err(format!("--gpu-time goes with the draws, not with --census or --store-input. {USAGE_REPLAY}"));
     }
-    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, run_all, what_if: what_if.unwrap_or(run_all), no_all_reasons, lax_input, lax_store, lax_keys, dump, compare_gimg, prt_pictures, gpu_time })
+    Ok(ReplayArgs { save, frame, loops, out, census, a7, store_input, store, shared, keys, game, run_all, what_if: what_if.unwrap_or(run_all), no_all_reasons, lax_input, lax_store, lax_keys, dump, compare_gimg, prt_pictures, gpu_time })
+}
+
+/// Whether the replay places the executable's built-in graphics programs (S3): only when its store is the shared whole-game set (the
+/// form of key `stagedecode::whole_rt` turned on at open). A per-save store keys a draw as it always did, with nothing placed.
+fn placement_applies(shared: bool, whole_set: bool) -> bool {
+    shared && whole_set
 }
 
 /// What one run of a frame made.
@@ -487,7 +499,30 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
     let mut consumers = Consumers::not_drawn_yet();
     // The registry of the saved frame's shader objects (one for the replay): the store's headerless compute programs are known now.
     let headerless = shaders.as_ref().map_or_else(Vec::new, |s| super::issue::seam::ShaderStore::headerless_compute(s));
-    let registry = Arc::new(issue::sched::SavedRegistry::unframed(host.clone(), headerless));
+    let mut registry = issue::sched::SavedRegistry::unframed(host.clone(), headerless);
+    if draws && let Some(s) = &shaders {
+        // The built-in compute programs of the game's executable (CSX): the store's installed forms register such a program by its content
+        // hash (the store's own key), with or without module evidence; the executable (from `--game`) only proves its words. With no
+        // executable they register unproven and run all the same (owner G487).
+        registry = registry.with_forms(super::issue::seam::ShaderStore::headerless_forms(s))
+            .with_executable(a.game.as_deref().and_then(super::lr::hdrless::executable_in));
+        // The built-in graphics programs (S3): the executable's objects placed at the main module's base, as the port's loader places it,
+        // only for the whole-game set (its pairs are keyed with the placed object; a per-save store is keyed as it always was).
+        if placement_applies(shared.is_some(), super::stagedecode::whole_rt()) {
+            match &a.game {
+                Some(game) => {
+                    let placed = crate::gpu::native_pass::direct::store::fromsave::PlacedObjects::of_game(game, crate::mem::MODULE_BASE);
+                    println!("placed_objects graphics={} unread={:?} (game {})", placed.len(), placed.unread, game.display());
+                    registry = registry.with_placed_objects(Arc::new(placed));
+                }
+                None => println!("placed_objects none: no --game folder given, so the executable's built-in graphics programs are not placed"),
+            }
+        }
+    }
+    let registry = Arc::new(registry);
+    // The registry's headerless counts at the end of the last frame, for the per-frame difference.
+    let counts_registry = registry.clone();
+    let mut counted = (0u64, 0u64);
     if draws {
         super::images::depth_restore::prepare();
         let mut images = super::images::NativeImages::<super::images::WithPictures<D::Images, P>>::with_diagnostics();
@@ -580,8 +615,16 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
             let f = a.out.join(format!("live5-timing-{i}.txt"));
             std::fs::write(&f, super::live5time::report()).map_err(|e| format!("{}: {e}", f.display()))?;
         }
+        // The headerless compute programs the store's forms registered this frame (CSX): proven by the executable, or unproven (run all the same).
+        let census_only = {
+            let now = counts_registry.headerless_counts();
+            let (proven, unproven) = (now.0 - counted.0, now.1 - counted.1);
+            counted = now;
+            if draws { println!("frame {i}: headerless compute: registered proven={proven} unproven={unproven}"); }
+            format!("{}census_only cs_pgm_registration_unproven {unproven}\n", native.census_only)
+        };
         let txt = a.out.join(format!("replay-{i}.txt"));
-        std::fs::write(&txt, format!("{}{}\n{}{}", run.text, native.summary, native.census_only, native.gpu_time)).map_err(|e| format!("{}: {e}", txt.display()))?;
+        std::fs::write(&txt, format!("{}{}\n{}{}", run.text, native.summary, census_only, native.gpu_time)).map_err(|e| format!("{}: {e}", txt.display()))?;
         print!("{}", native.gpu_time);
         let holes_txt = a.out.join(format!("holes-{i}.txt"));
         std::fs::write(&holes_txt, &native.holes_txt).map_err(|e| format!("{}: {e}", holes_txt.display()))?;
@@ -604,7 +647,7 @@ fn replay_with<D: issue::allwhy::ReplayDiagnostics, const RUN_ALL: bool, P: supe
             }
         }
         println!("frame {i}: census_holes {}", native.census_holes);
-        for row in native.census_only.lines() {
+        for row in census_only.lines() {
             println!("frame {i}: {row}");
         }
         println!(
@@ -1069,11 +1112,32 @@ mod tests {
         assert!(parse("save --frame 3 --dump-image display --no-all-reasons").is_err());
     }
 
+    /// S3: the executable's built-in graphics programs are placed for the whole-game set only.
+    #[test]
+    fn csx_s3_placement_only_for_the_whole_set() {
+        assert!(placement_applies(true, true));
+        // Must change nothing: a per-save store (the whole form off), and a run with no shared store, place nothing.
+        assert!(!placement_applies(true, false));
+        assert!(!placement_applies(false, true));
+        assert!(!placement_applies(false, false));
+    }
+
+    /// S3: `--game <folder>` names the game folder the whole-game set's executable is read from; absent, nothing is placed.
+    #[test]
+    fn csx_s3_game_folder_argument() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let a = parse_replay_args(&s(&["save", "--run-all", "--shared", "root", "--keys", "whole", "--game", "G:/game"])).unwrap();
+        assert_eq!(a.game, Some(PathBuf::from("G:/game")));
+        assert_eq!(a.keys.as_deref(), Some("whole"));
+        assert_eq!(parse_replay_args(&s(&["save", "--run-all", "--shared", "root", "--keys", "whole"])).unwrap().game, None);
+        assert!(parse_replay_args(&s(&["save", "--game"])).is_err(), "--game needs a folder");
+    }
+
     #[test]
     fn replay_args() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let a = parse_replay_args(&s(&["save", "--frame", "2", "--loop", "50", "--out", "o"])).unwrap();
-        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, run_all: false, what_if: false, no_all_reasons: false, lax_input: false, lax_store: None, lax_keys: None, dump: Vec::new(), compare_gimg: false, prt_pictures: false, gpu_time: false });
+        assert_eq!(a, ReplayArgs { save: "save".into(), frame: Some(2), loops: 50, out: "o".into(), census: false, a7: None, store_input: None, store: None, shared: None, keys: None, game: None, run_all: false, what_if: false, no_all_reasons: false, lax_input: false, lax_store: None, lax_keys: None, dump: Vec::new(), compare_gimg: false, prt_pictures: false, gpu_time: false });
         let a = parse_replay_args(&s(&["save", "--dump-image", "display", "--dump-image", "0x2000:1@2"])).unwrap();
         assert_eq!(a.dump, vec![super::super::dump::DumpWhat::Display, super::super::dump::DumpWhat::Image { base: 0x2000, level: 1, layer: 2 }]);
         assert!(parse_replay_args(&s(&["save", "--dump-image"])).is_err());

@@ -1764,8 +1764,16 @@ pub(super) fn select_saved_range<'a>(
             // packed frame-start texels. The capture's plan_gimg identifies
             // the packed plane by base and format. DB (or the depth twin's
             // T#) supplies the swizzle and backing absent from the record.
+            // The bind is evidence only for a record that fits this plane. A
+            // record that does not (another format, another size, another
+            // layer or level count) is not a source for this plane: it is the
+            // record of another resource that shares the base (the game keeps a
+            // colour target and a depth array at one address in one frame), or
+            // it only partly covers this one. It is skipped, never a refusal:
+            // the caller takes the start-hole route and the image is made from
+            // memory, counted unproven (owner G487). One rule for every format,
+            // extent, layer and level count.
             if !fits || (record.depth, record.levels, record.layers) != (1, layout.desc.levels, layout.layers) {
-                refusals.insert(which.layout_error());
                 return;
             }
         } else {
@@ -1786,8 +1794,10 @@ pub(super) fn select_saved_range<'a>(
             selected = Some(SavedPlane { texels: record, from_consumer });
         }
     });
+    // Two fitting records that disagree on the bytes cannot be told apart: no pick is proven, so none is made. The image is made from
+    // memory as it is, with the start-hole route naming it unproven (owner G487), not refused.
     if ambiguous {
-        return Err(which.layout_error());
+        return Ok(None);
     }
     if let Some(selected) = selected {
         let record = selected.texels;

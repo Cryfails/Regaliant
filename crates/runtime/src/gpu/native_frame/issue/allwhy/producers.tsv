@@ -3741,7 +3741,7 @@
 1	native_frame/images/depth_layout.rs	select_saved_plane	propagation	layout_error())?.plane(which)?
 1	native_frame/images/depth_layout.rs	select_saved_plane	return	Err(*why)
 1	native_frame/images/depth_layout.rs	select_saved_plane	return	Err(IMAGE_REFILL_DEPTH_RANGE)
-2	native_frame/images/depth_layout.rs	select_saved_plane	return	Err(which.layout_error())
+1	native_frame/images/depth_layout.rs	select_saved_plane	return	Err(which.layout_error())
 1	native_frame/images/depth_layout.rs	select_saved_plane	return	Err(which.storage_error())
 2	native_frame/images/depth_layout.rs	select_saved_plane	return	ok_or(which.layout_error())
 1	native_frame/images/depth_layout.rs	texture_plane_range	propagation	(|r|r.name())?

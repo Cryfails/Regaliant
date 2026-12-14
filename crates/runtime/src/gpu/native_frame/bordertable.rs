@@ -19,9 +19,30 @@ use super::issue::seam::Arena;
 use super::regs::{Regs, Space};
 use crate::gpu::desc::Resolved;
 use crate::gpu::native_pass::rres_sampler;
+use ash::vk;
 /// The shared native sampler decode's table type and proof, named here so the compute lane names no `native_pass` module
 /// (`cs_no_old_core_function_runs_in_the_lane`). `rres_sampler` is shared native code (a pure S# decode; `source_wall.rs` lists it as a shared helper).
 pub(super) use crate::gpu::native_pass::rres_sampler::{BorderTable, border_table_proof};
+
+/// Opaque black and custom colours on a device without defined border
+/// swizzling need a view with identity components. The prepared shader
+/// then applies the requested mapping to the sampled result (or uses the
+/// mapped component in a gather). The sampler keeps the original border.
+#[allow(dead_code)] // S consumes the returned mapping in the prepared variant.
+pub(crate) fn shader_border_mapping(
+    state: rres_sampler::SamplerSpec, mapping: [vk::ComponentSwizzle; 4], border_swizzle: bool,
+) -> Option<[vk::ComponentSwizzle; 4]> {
+    use vk::ComponentSwizzle as C;
+    if border_swizzle
+        || !state.addr.contains(&rres_sampler::Addr::ClampBorder)
+        || !matches!(state.border, rres_sampler::Border::OpaqueBlack | rres_sampler::Border::Table)
+    {
+        return None;
+    }
+    let identity = [C::R, C::G, C::B, C::A];
+    mapping.iter().zip(identity).any(|(&mapped, channel)| mapped != C::IDENTITY && mapped != channel)
+        .then_some(mapping)
+}
 
 /// Which base registers an entry is read through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

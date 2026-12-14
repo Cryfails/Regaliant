@@ -215,7 +215,8 @@ fn live_wait_observed(
     match w {
         Some(Wait::NoWriter) => Some(vis::NO_PENDING),
         Some(Wait::Done) => Some(vis::WAITED),
-        // The rule for a CPU read of GPU output (`live::Hooks::wait_for_writers`): any other outcome is a STOP, the game gets no value.
+        // The rule for a CPU read of GPU output (`live::Hooks::wait_for_writers`): any other outcome is logged and counted (`cpu_read_unrun`) and the
+        // read carries on (owner G485): the game reads the memory as it is and gets `NO_PENDING`. Only `DS_LIVE_CPU_READ_STOP=1` restores the stop.
         Some(stop) => live::refuse_cpu_read(site, start, len, stop),
         // A native boot without live consumers runs no GPU work, so no writer is pending, and the old executor's table
         // (`exec::pending_writes`, which a native boot never fills) is not asked.

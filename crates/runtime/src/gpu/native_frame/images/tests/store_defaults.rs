@@ -115,8 +115,9 @@ fn assert_store<D: ImageDiagnostics>(
     assert_eq!(*syncs, [0; 3]);
     homes.get_mut().assert_cold();
     sparse.assert_cold();
-    let standin::State { on, notes, epoch, side, predraw, owed } = stand;
+    let standin::State { on, carry, carry_unfilled, notes, epoch, side, predraw, owed } = stand;
     assert!(!*on);
+    assert!(!*carry && carry_unfilled.is_empty());
     assert_eq!((notes.capacity(), *epoch, side.capacity(), *predraw), (0, 0, 0, 0));
     assert_eq!(owed.get_mut().capacity(), 0);
 

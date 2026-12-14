@@ -1542,7 +1542,7 @@ pub fn levels_filled_or_written(filled: (u32, u32), base: u32, last: u32, writte
 /// level accessible to the view"). So the field and the extension are the same request and the value passes raw. The engine's
 /// image holds the T#'s whole mip chain from its level 0 and the view starts at BASE_LEVEL, so a nonzero BASE_LEVEL needs no
 /// shift of the value. Every value 0 to 4095 maps: 0 needs no extension; a nonzero value needs the device's `minLod` feature
-/// (`supported`), a sampled (not storage) view, and (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456) a value no larger than the
+/// (`supported`), a sampled view (a storage view carries none, Ok(0)), and (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456) a value no larger than the
 /// absolute index of the view's last mip level, `base_level + view_levels - 1` (not `view_levels - 1`). Anything else refuses by
 /// name. A value at or below BASE_LEVEL * 256 maps with no clamp at all and on every device (covdesc R3): Vulkan "Image Level(s) Selection"
 /// is `d' = max(level_base + clamp(lambda, 0, q), minLod_imageView)` with `level_base = baseMipLevel`, and the first term is never below
@@ -1554,8 +1554,11 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool, 
     if t.min_lod <= t.base_level * 256 {
         return Ok(0);
     }
+    // A storage (write) view only loads, stores or atomics at the level its instruction names inside the view: image_load, image_store and the atomics
+    // compute no LOD, so a T# MIN_LOD cannot reach them (RDNA2 ISA Tables 45 and 46, the same source as the rule above for a sampled view's fetch and
+    // store uses). Vulkan's storage view does not use `minLod`. The view carries none (Ok(0)), on any device (G483, G397: the PC way, not a refusal).
     if write {
-        return Err(name::TEXTURE_MIN_LOD);
+        return Ok(0);
     }
     let last = (t.base_level + view_levels.saturating_sub(1)) * 256;
     let past = t.min_lod > last;
@@ -1602,6 +1605,18 @@ pub fn view_min_lod(t: &Tsharp, view_levels: u32, write: bool, supported: bool, 
         (true, true) => Ok(last),
         (true, false) => Err(name::TEXTURE_MIN_LOD_RANGE),
     }
+}
+
+/// The `NFRAME LIVE` status row's carry counts of the DCC key routes (G487, unit DK): the metadata the game wrote taken again from memory when an
+/// image was made (`dcckeys::DCC_KEYS_RETAKEN`), the stale fills a bind went past (`dcckeys::DCC_STALE_PASSED`) and the parked tails dropped to be
+/// made again from memory (`fresh::PARKED_TAIL_RETAKEN`). Three relaxed loads per status print, nothing per draw or dispatch. Leading space, as the
+/// row's other parts have.
+pub fn dcc_carry_row() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!(" dcc_keys_retaken={} dcc_stale_passed={} parked_tail_retaken={}",
+        super::refill::dcckeys::DCC_KEYS_RETAKEN.load(Relaxed),
+        super::refill::dcckeys::DCC_STALE_PASSED.load(Relaxed),
+        super::fresh::PARKED_TAIL_RETAKEN.load(Relaxed))
 }
 
 /// The minimum LOD a SAMPLER carries for the T# `raw` that a sampled view of it reads, in 1/256 of a LOD in the view's space (0.0 = BASE_LEVEL, as Vulkan's

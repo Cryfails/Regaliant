@@ -974,7 +974,8 @@ impl<'a> RecordedBindings<'a> {
             Ok(address) => address,
             Err(why) => return rdna::decide!(P, evaluation, "range.pointer.source_proof.no_slot", Err(why)),
         };
-        if before != guest.lax.map(|l| l.borrow().len()) {
+        // G487: a live call reads a carried word as the game's memory holds it (counted unproven by the dispatch), so it never refuses here.
+        if before != guest.lax.map(|l| l.borrow().len()) && !guest.is_live() {
             let why = Why::at(super::compute::refusal::IMAGE_TABLE_EXTENT, range.base + u64::from(offset));
             return rdna::decide!(P, evaluation, "range.pointer.source_proof.substituted", Err(why));
         }
@@ -1123,7 +1124,8 @@ impl<'a> RecordedBindings<'a> {
             return Ok((base, bytes));
         }
         let proof = super::compute::global_extent(res);
-        let untouched = decide_global_provenance(before, guest.lax.map(|l| l.borrow().len()), evaluation);
+        // G487: a live call's carried word is the game's own memory, so the pointer read still counts as authoritative (the sealed decision runs as before).
+        let untouched = decide_global_provenance(before, guest.lax.map(|l| l.borrow().len()), evaluation) || guest.is_live();
         let declared = if exact(watch, R::GlobalProof, "pointer_read_without_substitution", untouched, Some(base)) {
             self.target(guest, &res.dwords, user, code_base, base).and_then(|view| view.remaining_with(base, watch))
         } else {

@@ -692,6 +692,8 @@ pub(super) fn carries(why: &str) -> bool {
         | "resource_history_version_changed" | "resource_history_version_missing"
         // No version, or a writer the game did not order before the read.
         | "dispatch_image_input_missing" | "dispatch_image_input_pending" | "dispatch_resource_input_pending"
+        // The colour-load pin: the load's writer is not ordered before it (the same class as `dispatch_image_input_pending`).
+        | "draw_attachment_input_pending"
         // The CPU wrote since; a CP label not ordered before the read; an append read.
         | "cpu_write_clip_changed" | "cpu_write_history_expired" | "gpu_read_of_pending_cp_effect" | "dispatch_append_read_unproven"
         // Narrowing of a blocker's reach.
@@ -5842,6 +5844,7 @@ mod n20u1_tests {
             "resource_contents_pending", "resource_bytes_unavailable", "resource_incomplete_contents", "resource_missing_contents",
             "resource_image_contents_unproven", "resource_history_version_changed", "resource_history_version_missing",
             "dispatch_image_input_missing", "dispatch_image_input_pending", "dispatch_resource_input_pending",
+            "draw_attachment_input_pending",
             "cpu_write_clip_changed", "cpu_write_history_expired", "gpu_read_of_pending_cp_effect", "dispatch_append_read_unproven",
             "resource_stale_descriptor", "resource_descriptor_unproven", "resource_destination_unbounded",
             "cp_copy_source_dependency_pending", "cp_copy_of_unrun_source", "resource_cut_dependency_pending",
@@ -5863,6 +5866,7 @@ mod n20u1_tests {
             "texture_dcc_block_encoded", "texture_dcc_keys_mixed", "texture_dcc_keys_compose_unoffered", "texture_dcc_register_clear_unread",
             "image_format_usage_not_offered", "present_flip_blank", "live_draw_lane_unavailable", "stand_in:x",
             // Wrappers, waits and the CPU-read names are not this list's.
+            "resource_image_unknown", "resource_view_changed", "resource_image_layout_unknown",
             "image_unresolved", "buffer_unresolved", "wait_word_unproven", "wait_writer_refused", "cpu_read_of_unrun_output",
             "readback_wait_timeout", "",
         ] {

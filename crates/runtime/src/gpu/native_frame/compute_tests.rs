@@ -4714,6 +4714,66 @@ pub(super) mod seam_consumer {
         assert_eq!(resolve(&plan, &user(3, BUFFER, 128)).unwrap_err().verdict, "buffer_access_outside_binding");
     }
 
+    /// G487 (ranges join): the slot word of a global pointer that a skipped writer covers. A live call carries it (the word is the game's memory, counted
+    /// unproven by the dispatch): the global range resolves as it does for a clean reader, with the pointer read counted as authoritative. A `--run-all`
+    /// replay's stand-in reader still refuses by `image_table_extent` (must change nothing), and a live reader whose book covers nothing is the clean answer.
+    #[test]
+    fn a_live_call_carries_a_global_pointer_slot_word_a_skipped_writer_covers_and_a_replay_stand_in_still_refuses() {
+        use crate::gpu::native_frame::issue::seam::{BookRef, LiveBook, Unrun};
+        use crate::gpu::native_frame::ranges::RecordedBindings;
+        use rdna::analysis::{Plan, Prov, Ptr, ResKind, Resource};
+        let src = std::array::from_fn(|i| Prov::User(i as u16));
+        let ptr = Ptr::Buffer(Box::new(src.clone()), 8);
+        let buffer = |word: u16, scalar| Resource {
+            kind: ResKind::Buffer, dwords: (word..word + 4).map(Prov::User).collect(),
+            read: true, written: false, formatted: false, atomic: false, scalar, table: None,
+            extent: None, proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0,
+        };
+        let global = Resource {
+            kind: ResKind::Global, dwords: vec![Prov::PtrLo(ptr.clone(), 0), Prov::PtrHi(ptr, 0)], ..buffer(0, false)
+        };
+        let plan = Plan { resources: vec![global, buffer(0, true), buffer(4, false), buffer(8, true)], ..Plan::default() };
+        let mut arena = memory(vec![]);
+        let addr = TABLE + 64;
+        put(&mut arena.bytes, TABLE + 8, &[addr as u32, (addr >> 32) as u32]);
+        let stale = Default::default();
+        // The same user data as the test above with oob 3: a V# over the pointer's table, the target view, an independent alias.
+        let user: Vec<u32> = {
+            let mut target = vsharp(TABLE + 32, 128);
+            target[3] = 3 << 28 | 4 << 12;
+            vsharp(TABLE, 256).into_iter().chain(target).chain(vsharp(BUFFER, 128)).collect()
+        };
+        let log = std::cell::RefCell::new(Vec::new());
+        let covered = GuestRange { base: TABLE + 8, len: 8 };
+        let reader = |book: BookRef<'_>, lax: bool| {
+            let guest = Guest { arena: &arena, stale: &stale, unrun: Some(book), blanket: true, log: None, sub: None, lax: lax.then_some(&log), watch: () };
+            RecordedBindings::new(&plan).global_range(&guest, &plan.resources[0], &user, 0, None)
+        };
+        let delta = Unrun::default();
+        // A live call, skipped writer over the slot: carried. The word was noted, and the answer is the clean reader's.
+        let covering = LiveBook::default();
+        {
+            let mut book = covering.write();
+            book.cmd = 5;
+            book.note(covered);
+        }
+        covering.mark();
+        let live = reader(BookRef::Live(&covering, &delta), true).expect("a live call carries the pointer word");
+        assert!(!log.borrow().is_empty(), "the carried word is noted");
+        log.borrow_mut().clear();
+        let clean = LiveBook::default();
+        let untouched = reader(BookRef::Live(&clean, &delta), true).expect("nothing covered");
+        assert!(log.borrow().is_empty(), "a clean live reader notes nothing");
+        assert_eq!(live, untouched);
+        assert_eq!(live.0, addr);
+        // Must change nothing: a run-all replay's stand-in reader refuses by the same name as before.
+        let mut replay_book = Unrun { run_all: true, ..Default::default() };
+        replay_book.note(covered);
+        log.borrow_mut().clear();
+        let refused = reader(BookRef::Plain(&replay_book), true).expect_err("a stand-in word does not declare a view");
+        assert_eq!(refused.verdict, refusal::IMAGE_TABLE_EXTENT);
+    }
+
     /// The count of a table: a V#'s bytes or the length the analysis proves, up to the entries a command's block holds (`IMAGE_TABLE_MAX`;
     /// the rows past the translation's own `IMAGE_TABLE_LEN` follow the fixed block, `TABLE_ROW_OVERFLOW`); more than that is the named
     /// over-limit refusal, and no length at all is the pointer form's unknown extent.
@@ -5798,6 +5858,58 @@ pub(super) mod seam_consumer {
         let v = t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE));
         assert_eq!(v, Verdict::Skip(refusal::UNRUN_WRITER_READ));
         assert_eq!(t.holes.0.last().unwrap().addr, TABLE + 0x10);
+    }
+
+    /// G487 (carry, unit C join): one dispatch through `Ctx::live_call` (the shared live book plus the call's own delta). A skipped writer (command 7)
+    /// covers the buffer the READER reads. The strict and the replay answer is `unrun_writer_read` (the tests above); a live call runs: the verdict is
+    /// `Done`, the device launch is recorded, the buffer is bound as the game's memory holds it, no hole is booked, and the command is tainted by
+    /// `unrun_writer_read` with the skipped writer as its root. The book gates what a tainted live command publishes (`dispatch_writes` in
+    /// `compute.rs`: live, not run-all, `!tainted_now() || publishes_tainted()`); the rig's arena has no `visibility()` (the default is an error), so
+    /// the write itself is not observable here: the gate's inputs are asserted instead. The must-change-nothing case is the same dispatch with
+    /// nothing skipped: it runs the same and notes nothing.
+    #[test]
+    fn a_live_dispatch_reading_a_skipped_writers_buffer_runs_and_notes_unrun_writer_read() {
+        use crate::gpu::native_frame::issue::seam::{LiveBook, Unrun, UnrunBook};
+        let go = |skipped_writer: bool| {
+            let mut t = rig(vec![]);
+            let shared = LiveBook::default();
+            if skipped_writer {
+                {
+                    let mut book = shared.write();
+                    book.cmd = 7;
+                    book.note(GuestRange { base: BUFFER, len: 0x40 });
+                }
+                shared.mark();
+            }
+            let mut delta = Unrun::default();
+            delta.cmd = at().cmd();
+            {
+                let book = UnrunBook::live_call(&shared, &mut delta);
+                assert!(book.is_live() && book.carry() && book.publishes_tainted() && !book.run_all());
+            }
+            let verdict = {
+                let io = Io { arena: &t.arena, rec: &mut t.rec, holes: &mut t.holes };
+                let mut cx = Ctx::live_call(io, &mut t.images, &t.store, UnrunBook::live_call(&shared, &mut delta));
+                t.c.dispatch(&at(), &direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(READER_AT, TABLE), &mut cx)
+            };
+            let kinds: Vec<String> = delta.taint.cmds.get(&at().cmd()).map(|rs| rs.iter().map(|r| r.kind.clone()).collect()).unwrap_or_default();
+            let roots: Vec<u64> = delta.taint.cmds.get(&at().cmd()).into_iter().flatten()
+                .filter(|r| r.kind == refusal::UNRUN_WRITER_READ).flat_map(|r| r.roots.clone()).collect();
+            let runs = t.gpu.lock().runs.len();
+            (verdict, runs, kinds, roots, t.holes.0.len(), t.rec.log.clone())
+        };
+        let (verdict, runs, kinds, roots, holes, log) = go(true);
+        assert_eq!(verdict, Verdict::Done, "a live call runs a dispatch whose input a skipped writer covers");
+        assert_eq!(runs, 1, "the device launch is recorded");
+        assert!(log.iter().any(|l| l == "buffer 0x2000+0x40 Read"), "the buffer is bound as the game's memory holds it: {log:?}");
+        assert_eq!(holes, 0, "a carried proof books no hole");
+        assert!(kinds.iter().any(|k| k == refusal::UNRUN_WRITER_READ), "{kinds:?}");
+        assert!(roots.contains(&7), "the skipped writer is the root: {roots:?}");
+        // Must change nothing: with nothing skipped the same dispatch is clean (same launch, no reason).
+        let (verdict, runs, kinds, _, holes, log) = go(false);
+        assert_eq!((verdict, runs, holes), (Verdict::Done, 1, 0));
+        assert!(log.iter().any(|l| l == "buffer 0x2000+0x40 Read"), "{log:?}");
+        assert!(kinds.is_empty(), "{kinds:?}");
     }
 
     /// The native range comes from the proof that covers every access.

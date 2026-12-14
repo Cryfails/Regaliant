@@ -1,6 +1,4 @@
-//! `device_digest` and the device creation chain (`CreateChain`, `direct::Enable::chain`): the rule that every structure device creation
-//! enables has a size in the digest, so a store build can state its enabled features. A made-up device
-//! report that offers every extension the engine asks for; no device is created. Cost: none per frame (device creation only).
+//! Shader compatibility and the Vulkan device creation chain. These checks create no Vulkan device.
 
 use super::*;
 use ash::vk::TaggedStructure;
@@ -210,6 +208,8 @@ fn device_digest_states_every_structure_device_creation_chains() {
         // pipeline binaries structures) and the 19 of the shader-object device. The latter include the line rasterization, 8-bit index and mesh features,
         // fragment shading rate, and the three structures of the attachment feedback loop (`Report::all_on` offers the GENERAL route).
         assert_eq!(t.len(), 3 + 1 + 1 + 2 + 1 + 2 + 2 + 9 + 1 + 2 + 19, "chain: {t:?}");
+        assert!(t.contains(&vk::PhysicalDevicePresentIdFeaturesKHR::STRUCTURE_TYPE.as_raw()));
+        assert!(t.contains(&vk::PhysicalDevicePresentWaitFeaturesKHR::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceMeshShaderFeaturesEXT::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::STRUCTURE_TYPE.as_raw()));
         assert!(t.contains(&vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::STRUCTURE_TYPE.as_raw()));
@@ -250,9 +250,173 @@ fn device_digest_states_every_structure_device_creation_chains() {
 #[test]
 fn device_digest_refuses_a_structure_it_has_no_size_for() {
     let mut unknown = vk::PhysicalDeviceHostQueryResetFeatures::default().host_query_reset(true);
+    let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
     let core = core_all_on();
     let dci = vk::DeviceCreateInfo::default().enabled_features(&core).push_next(&mut unknown);
     assert!(digest_of(&dci).is_none());
+    let dci = dci.push_next(&mut present_id);
+    assert!(digest_of(&dci).is_none());
+}
+
+#[test]
+fn present_statistics_excludes_each_extension_and_feature_from_only_the_shader_digest() {
+    let ordinary = ash::ext::shader_object::NAME.as_ptr();
+    let expected_exts = [ordinary];
+    let dci = vk::DeviceCreateInfo::default().enabled_extension_names(&expected_exts);
+    let expected = digest_of(&dci).unwrap();
+    for present in [ash::khr::present_id::NAME, ash::khr::present_wait::NAME] {
+        let names = [present.as_ptr(), ordinary];
+        let changed = dci.enabled_extension_names(&names);
+        assert_eq!(digest_of(&changed).unwrap(), expected);
+        // SAFETY: the create info borrows this test's live name array and static strings.
+        assert_ne!(unsafe { enabled_device_digest(&changed, true).unwrap() }, expected);
+    }
+
+    let mut id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+    let mut wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+    for changed in [dci.push_next(&mut id), dci.push_next(&mut wait)] {
+        assert_eq!(digest_of(&changed).unwrap(), expected);
+        // SAFETY: the create info borrows a live feature node and name array.
+        assert_ne!(unsafe { enabled_device_digest(&changed, true).unwrap() }, expected);
+    }
+}
+
+/// Read the known joined-replay donor without using a Vulkan device or rebuilding the store.
+#[test]
+#[ignore = "requires DS_TEST_RECORDED_SHADER_DRI and DS_TEST_RECORDED_SHADER_STORE"]
+fn present_statistics_selects_the_recorded_whole_shader_store() {
+    use crate::gpu::native_frame::resource::DeviceProfile;
+    use crate::gpu::{offer::{Offer, Report}, offer_modes::Modes};
+    use std::{ffi::CString, fs, path::PathBuf};
+
+    fn word(bytes: &mut &[u8]) -> u32 {
+        let (next, rest) = bytes.split_at(4);
+        *bytes = rest;
+        u32::from_le_bytes(next.try_into().unwrap())
+    }
+
+    fn sized_bytes<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
+        let count = word(bytes) as usize;
+        let (value, rest) = bytes.split_at(count);
+        *bytes = rest;
+        value
+    }
+
+    // The capture stores feature words without sType/pNext padding. Restore aligned headers for
+    // the digest reader. The Vulkan 1.2 structure has the largest body in this recorded chain.
+    const MAX_WORDS: usize = (std::mem::size_of::<vk::PhysicalDeviceVulkan12Features>()
+        - std::mem::size_of::<vk::BaseInStructure>()) / std::mem::size_of::<vk::Bool32>();
+    #[repr(C)]
+    struct Feature<'a> {
+        header: vk::BaseInStructure<'a>,
+        fields: [vk::Bool32; MAX_WORDS],
+    }
+
+    let dri = fs::read(std::env::var_os("DS_TEST_RECORDED_SHADER_DRI").unwrap()).unwrap();
+    let mut dri = dri.strip_prefix(b"DSA7D002").unwrap();
+    let recorded_key = sized_bytes(&mut dri);
+    let recorded = sized_bytes(&mut dri);
+    let mut bytes = recorded.strip_prefix(b"DSA7V002").unwrap();
+    let count = word(&mut bytes);
+    let extensions: Vec<_> = (0..count).map(|_| CString::new(sized_bytes(&mut bytes)).unwrap()).collect();
+    let extensions: Vec<_> = extensions.iter().map(CString::as_c_str).collect();
+    let (core_bytes, structs) = bytes.split_at(std::mem::size_of::<vk::PhysicalDeviceFeatures>());
+    // SAFETY: the complete C structure contains only VkBool32s, which are u32s. The record is unaligned.
+    let core = unsafe { core_bytes.as_ptr().cast::<vk::PhysicalDeviceFeatures>().read_unaligned() };
+    let mut words = structs.chunks(4).map(|raw| u32::from_le_bytes(raw.try_into().unwrap())).peekable();
+    let mut features = Vec::new();
+    while let Some(ty) = words.next() {
+        assert!(ty > 1);
+        let mut fields = [0; MAX_WORDS];
+        let mut len = 0;
+        // All recorded feature fields are VkBool32s. The next structure tag ends the body.
+        while let Some(value) = words.next_if(|&value| value <= 1) {
+            fields[len] = value;
+            len += 1;
+        }
+        assert!(fields[..len].contains(&vk::TRUE));
+        features.push(Feature {
+            header: vk::BaseInStructure { s_type: vk::StructureType::from_raw(ty as i32), ..Default::default() },
+            fields,
+        });
+    }
+    let mut head = std::ptr::null();
+    for feature in features.iter_mut().rev() {
+        feature.header.p_next = head;
+        head = std::ptr::addr_of!(feature.header);
+    }
+
+    // Enabled shader offer from the donor's device report and joined replay 2's mode log.
+    let mut report = Report::everything();
+    report.extensions = extensions.iter().map(|ext| ext.to_str().unwrap().into()).collect();
+    report.mesh.extension = true;
+    report.mesh.mesh_shader = true;
+    report.features.shader_resource_residency = core.shader_resource_residency != 0;
+    report.features.shader_resource_min_lod = core.shader_resource_min_lod != 0;
+    report.limits.shader_float_controls = [7, 1, 0, 7, 6];
+    report.limits.subgroup_supported_stages = vk::ShaderStageFlags::from_raw(0x3fff);
+    report.limits.subgroup_supported_operations = vk::SubgroupFeatureFlags::from_raw(0x7ff);
+    let uuid = 0x234d00caf7fd8b6cea9f3748a65de4d2u128.to_be_bytes();
+    report.shader_binary_uuid = Some(uuid);
+    report.pipeline_cache_uuid = uuid;
+    let offer = Offer::from_report(report);
+    let modes = Modes {
+        max_reconv: true, nan_preserve: 7, compute_full32: true, gfx_lanes: 32, compute_lanes: 32,
+        float_controls: 0xfaee0f, pixel_interlock: true, pops_memory_model: true, lod: [true; 3],
+        stencil_export: false, ..Modes::NONE
+    };
+    assert_eq!(modes.digest_bits(), 0xd13f8cf4bede8e7c);
+    let profile = |enabled: Vec<u8>, statistics| -> DeviceProfile {
+        let mut offer = offer.clone();
+        if statistics {
+            for ext in [ash::khr::present_id::NAME, ash::khr::present_wait::NAME] {
+                offer.report.extensions.insert(ext.to_str().unwrap().into());
+            }
+        }
+        crate::gpu::native_frame::native_device::profile(
+            offer, modes, enabled.into(), Default::default(), Some((uuid, 1)), true,
+        )
+    };
+    let baseline = profile(recorded.to_vec(), false).identity().unwrap();
+    assert_eq!(baseline.modes, 0x71d15b7f7c349cc3);
+    assert_eq!(baseline.key_text().unwrap().as_bytes(), recorded_key);
+    let store = PathBuf::from(std::env::var_os("DS_TEST_RECORDED_SHADER_STORE").unwrap());
+
+    for statistics in [false, true] {
+        let mut names: Vec<_> = extensions.iter().map(|ext| ext.as_ptr()).collect();
+        let mut id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let mut wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+        if statistics {
+            names.extend([ash::khr::present_id::NAME.as_ptr(), ash::khr::present_wait::NAME.as_ptr()]);
+        }
+        let mut dci = vk::DeviceCreateInfo::default().enabled_extension_names(&names).enabled_features(&core);
+        dci.p_next = head.cast();
+        if statistics {
+            dci = dci.push_next(&mut id).push_next(&mut wait);
+        }
+        let digest = digest_of(&dci).unwrap();
+        assert_eq!(digest, recorded, "prepared shader inputs must match byte for byte");
+        // SAFETY: the test owns all of the device create info's arrays and aligned C feature nodes.
+        let full = unsafe { enabled_device_digest(&dci, true) }.unwrap();
+        assert_eq!(profile(full, statistics).identity().unwrap().modes,
+            if statistics { 0x2896add255f085ab } else { baseline.modes });
+
+        let profile_for_run = profile(digest, statistics);
+        profile_for_run.require_store(&baseline).unwrap();
+        let selected = profile_for_run.identity().unwrap();
+        let record = fs::read_to_string(store.join(selected.folder_name()).join("complete-set.txt")).unwrap();
+        assert!(record.lines().any(|line| line.starts_with("graphics_loaded=14228 graphics_refused=0 ")));
+        assert!(record.lines().any(|line| line == "compute_loaded=10691 compute_refused=0 excluded=1 state=verified"));
+        let keys = crate::gpu::native_pass::direct::store::shared::KeyList::read(&store, "whole").unwrap();
+        assert_eq!((keys.graphics.len(), keys.compute.len()), (14_228, 10_691));
+        assert!(keys.refused.is_empty());
+
+        assert_eq!(core.shader_clip_distance, vk::TRUE);
+        let changed = core.shader_clip_distance(false);
+        let changed = profile(digest_of(&dci.enabled_features(&changed)).unwrap(), statistics);
+        assert_ne!(changed.identity().unwrap().modes, baseline.modes);
+        assert_eq!(changed.require_store(&baseline), Err("store_device_identity_mismatch"));
+    }
 }
 
 #[test]

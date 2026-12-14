@@ -295,6 +295,23 @@ impl<D: ImageDiagnostics> Ledger<D> {
     pub(super) fn home_trace_active(&self) -> bool { self.track && trace_homes() }
 }
 
+    /// One plain line when a buffer reader's bytes are refused as `image_guest_bytes_compressed`, naming the address, the reader and which of the
+    /// two cases fired: `auxiliary_meeting` (the read covers metadata words no ordered game write supplied) or `uncovered_name` (the save holds a
+    /// DCC or HTILE hole at an address no surface of the store covers). Once per case and address, 48 lines in all. No behaviour change.
+    pub(super) fn note_guest_compressed(&self, case: &'static str, at: u64, read: Option<GuestRange>) {
+        static SEEN: parking_lot::Mutex<Vec<(&'static str, u64)>> = parking_lot::Mutex::new(Vec::new());
+        {
+            let mut seen = SEEN.lock();
+            if seen.len() >= 48 || seen.contains(&(case, at)) { return; }
+            seen.push((case, at));
+        }
+        let cmd = super::compute::cmd_name(SYNC_READER.get().unwrap_or(self.contents.ledger.cmd));
+        match read {
+            Some(r) => crate::info!("NFRAME LIVE guest_bytes_compressed case={case} at={at:#x} read={:#x}+{:#x} reader={cmd}", r.base, r.len),
+            None => crate::info!("NFRAME LIVE guest_bytes_compressed case={case} at={at:#x} reader={cmd}"),
+        }
+    }
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// Observe the existing refusal under the image lock. No arena queries here: live reads can prune pending writes.
     #[cold]

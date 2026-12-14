@@ -7,7 +7,8 @@ use super::super::{
     resource::{
         Access, Backing, Blocker, ClearValue, Content, CpuWriteHistory, Dependency, Destination, Evidence,
         LookupValidation, Operation, Producer, QueueOrder, RecordedWrite, Region, Resource,
-        ResourceHistory, UnresolvedDestination, VerifiedWrites, VersionId, Visibility, checked_end,
+        ResourceHistory, Storage, UnresolvedDestination, VerifiedWrites, VersionId, Visibility,
+        WriteCursor, checked_end,
     },
 };
 use super::{LiveArena, LiveShared, QueueArena};
@@ -102,10 +103,7 @@ impl Providers {
         })?;
         let proof = proof.ok_or("resource_missing_contents")?;
         for &(slot, value) in pending {
-            if !proof.iter().any(|piece| piece.writer.is_some_and(|op| {
-                matches!(op.batch.timeline, super::super::resource::Timeline::Queue(s) if s == slot)
-                    && op.batch.value == value
-            })) {
+            if !proof.iter().any(|piece| piece.cpu_destination.is_some_and(|source| source.covers_pending(slot, value))) {
                 return Err("cpu_readback_writer_unproven");
             }
         }
@@ -430,6 +428,12 @@ impl LiveShared {
     ) -> Result<Operation, &'static str> {
         let first_id = ids.len();
         let count = writes.len();
+        let mut replacements = super::write_claims::OutputList::default();
+        if self.words.has_notes() {
+            for fresh in writes.iter().filter_map(|write| write.replacement) {
+                replacements.push_piece(fresh)?;
+            }
+        }
         let checked = match super::write_claims::publication_operation(writes) {
             Ok(op) => {
                 // All dynamic pieces have the same ticket. Fetch the positive
@@ -447,7 +451,9 @@ impl LiveShared {
         let error = match checked {
             Ok((op, verified)) => {
                 let result = (|| {
-                    let order = self.arena.resource_providers()?.order()?;
+                    let providers = self.arena.resource_providers()?;
+                    let order = providers.order()?;
+                    order.phase(op.batch).map_err(|stop| stop.0)?;
                     let mut cuts = Vec::new();
                     let mut edges = Vec::new();
                     {
@@ -476,13 +482,20 @@ impl LiveShared {
                     let mut images = self.lock_images();
                     if self.maps_waiting() { return Err("resource_maps_pending"); }
                     let mut current = Vec::new();
-                    let generation = self.arena.resource_providers()?.cpu.generation();
+                    let generation = providers.cpu.generation();
                     images.0.with_aliases(&mut |aliases| {
                         for write in verified.pieces() {
-                            if write.backing().mapping() != generation {
+                            let region = write.store().region;
+                            let backing = write.backing();
+                            if backing.mapping() != generation {
                                 return Err("cpu_write_mapping_changed");
                             }
-                            aliases.cuts(write.store().region, &[write.backing()], &mut current)?;
+                            if matches!(backing.storage, Storage::Direct(_)) {
+                                super::super::cpu_writes::revalidate_cpu_clip(
+                                    &*providers.cpu, WriteCursor { run: backing }, region.bytes,
+                                )?;
+                            }
+                            aliases.cuts(region, &[backing], &mut current)?;
                         }
                         Ok(())
                     })?;
@@ -491,6 +504,9 @@ impl LiveShared {
                     }
                     let mut verified = Some(verified);
                     images.0.with_history(&mut |history| {
+                        if self.maps_waiting() || providers.cpu.generation() != generation {
+                            return Err("cpu_write_mapping_changed");
+                        }
                         history.publish(verified.take().ok_or("publication_reentered")?, &cuts, ids)
                     })
                 })();
@@ -498,6 +514,9 @@ impl LiveShared {
                     Ok(())
                         if writes.is_empty() && ids.len().checked_sub(first_id) == Some(count) =>
                     {
+                        self.words.replace_recorded(replacements.iter().copied(), || {
+                            crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire)
+                        });
                         return Ok(op);
                     }
                     Ok(()) => "publication_incomplete",

@@ -37,7 +37,7 @@ struct Notes(BTreeMap<u64, (u64, u64)>);
 
 /// One exact replacement. A host sequence is useful within the same
 /// queue. It supplies no ordering edge between different queues.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct FreshWrite {
     pub lo: u64,
     pub hi: u64,
@@ -189,6 +189,21 @@ impl WordBook {
         if !fresh.is_empty() {
             self.publish(fresh, std::iter::empty(), 0, 0, false);
         }
+    }
+
+    /// Retire exact prior notes only after those writes reached resource
+    /// history. The recorded sequence stays with a deferred receipt.
+    pub(super) fn replace_recorded(&self, fresh: impl Iterator<Item = FreshWrite>, mapping: impl FnOnce() -> u64) {
+        if !self.has_notes() {
+            return;
+        }
+        let mut g = self.inner.write();
+        let generation = mapping();
+        let mut changed = false;
+        for write in fresh.filter(|write| write.map == generation) {
+            changed |= g.cut_queue(&write);
+        }
+        self.changed(&g, changed);
     }
 
     #[cfg(test)]

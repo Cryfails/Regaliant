@@ -49,6 +49,7 @@ pub(crate) struct CpuReadbackSource {
     destination: Region,
     bytes: GuestRange,
     backing: Backing,
+    side_successor: Option<u64>,
 }
 
 impl CpuReadbackSource {
@@ -58,7 +59,9 @@ impl CpuReadbackSource {
         let Producer::Gpu { write, .. } = &version.producer else {
             return Err(Stop(READBACK_DESTINATION_UNPROVEN));
         };
-        Self::capture_store(version, write.declaration(), write.store(), write.backing(), bytes)
+        let mut source = Self::capture_store(version, write.declaration(), write.store(), write.backing(), bytes)?;
+        source.side_successor = write.side_successor();
+        Ok(source)
     }
 
     pub(super) fn capture_store(
@@ -106,11 +109,20 @@ impl CpuReadbackSource {
             destination: store.region,
             bytes,
             backing,
+            side_successor: None,
         })
     }
 
     pub(crate) fn backing(self) -> Backing {
         self.backing
+    }
+
+    pub(in crate::gpu::native_frame) fn covers_pending(self, slot: usize, value: u64) -> bool {
+        match self.writer.batch.timeline {
+            Timeline::Queue(owner) => owner == slot && self.writer.batch.value == value,
+            Timeline::GraphicsSide(owner) => owner == slot && self.side_successor == Some(value),
+            Timeline::SparseBind => false,
+        }
     }
 
     /// Gate the producer of these bytes. A native staging readback also

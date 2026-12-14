@@ -26,13 +26,17 @@ pub(crate) struct RecordedWrite {
     pub(super) layer_stamp: Option<u64>,
     pieces: usize,
     host_destination: Option<GuestRange>,
+    side_successor: Option<u64>,
+    pub(super) cell_ticket: Option<super::ClipTicket>,
+    pub(super) replacement: Option<super::super::wordbook::FreshWrite>,
 }
 
 impl RecordedWrite {
     #[cfg(test)]
     pub(in crate::gpu::native_frame) fn fixture(declaration: WriteDeclaration, backing: Backing, store: Store) -> Self {
         Self { lookup: None, claim: Claim(declaration.op.at.seq), declaration, backing, store,
-            home_stamp: 0, layer_stamp: None, pieces: 1, host_destination: None }
+            home_stamp: 0, layer_stamp: None, pieces: 1, host_destination: None,
+            side_successor: None, cell_ticket: None, replacement: None }
     }
 
     /// Dynamic tickets survive the end of command buffer recording.
@@ -58,6 +62,21 @@ impl RecordedWrite {
     }
     pub(super) fn host_destination(&self) -> Option<GuestRange> {
         self.host_destination
+    }
+    pub(crate) fn side_successor(&self) -> Option<u64> {
+        self.side_successor
+    }
+    fn replaced_bytes(&self) -> Option<GuestRange> {
+        if !matches!(self.store.content, super::super::resource::Content::Plain
+            | super::super::resource::Content::Clear(super::super::resource::ClearValue::Fill(_)))
+        {
+            return None;
+        }
+        match self.store.overwrite {
+            Coverage::Whole => Some(self.store.region.bytes),
+            Coverage::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
     }
     /// Home stamp and optional image-layer stamp, never queue order.
     pub(crate) fn stamps(&self) -> (u64, Option<u64>) {
@@ -158,8 +177,10 @@ pub(super) struct ReservationBook {
 struct IssuedOutput {
     claim: Claim,
     intent: WriteDeclaration,
-    backing: Option<Backing>,
+    pins: OutputList<Backing>,
     lookup: Option<Arc<DynamicOutputs>>,
+    protected: bool,
+    published: bool,
 }
 
 #[derive(Debug)]
@@ -177,6 +198,7 @@ struct Reservation {
     cb: vk::CommandBuffer,
     pins: OutputList<Backing>,
     stamps: Option<(u64, u64)>,
+    cell_ticket: Option<super::ClipTicket>,
     protected: std::cell::Cell<bool>,
     cancelled: bool,
 }
@@ -393,6 +415,7 @@ impl ReservationBook {
             cb: vk::CommandBuffer::null(),
             pins: OutputList::default(),
             stamps: None,
+            cell_ticket: None,
             protected: std::cell::Cell::new(false),
             cancelled: false,
         })?;
@@ -440,6 +463,15 @@ impl ReservationBook {
             if distinct_image_planes(held.intent.reach, sibling.intent.reach) {
                 continue;
             }
+            // An attachment load clear and the draw which follows it have
+            // independent receipts in the same command buffer.
+            if held.intent.op.at == sibling.intent.op.at
+                && held.intent.op.batch == sibling.intent.op.batch
+                && held.intent.op.recording == sibling.intent.op.recording
+                && held.intent.op.ordinal != sibling.intent.op.ordinal
+            {
+                continue;
+            }
             for a in pieces {
                 for b in sibling.pins.iter() {
                     if a.overlaps(*b)? {
@@ -478,40 +510,55 @@ impl ReservationBook {
         Ok(())
     }
 
+    pub(super) fn recorded_cell(
+        &mut self, cb: vk::CommandBuffer, recording: u64, surface: super::Surface, index: u32,
+        bytes: GuestRange, home: u64, layer: u64, ticket: Option<super::ClipTicket>,
+    ) -> Result<bool, &'static str> {
+        let mut matches = self.live.iter().filter(|held| {
+            !held.cancelled && !held.protected.get()
+                && held.cb == cb && held.intent.op.recording == recording && held.intent.reach.bytes == bytes
+                && matches!(held.intent.reach.resource, Resource::Image { surface: view, span, .. }
+                    if view == surface && span.lo == 0 && span.hi == 0 && span.first == index && span.count == 1)
+        });
+        let Some(first) = matches.next() else { return Ok(false) };
+        if matches.next().is_some() {
+            return Err("write_image_stamp_ambiguous");
+        }
+        let claim = first.claim;
+        let ticket = ticket.filter(|ticket| {
+            first.pins.iter().any(|pin| {
+                pin.mark.map == ticket.binding.map
+                    && matches!(pin.storage, Storage::Direct(run)
+                        if run.guest == bytes.base && run.backing == ticket.binding.backing)
+            })
+        });
+        drop(matches);
+        self.image_stamps(claim, home, layer)?;
+        self.get_mut(claim)?.cell_ticket = ticket;
+        Ok(true)
+    }
+
     fn record(
         &mut self,
-        held: &Reservation,
+        held: Reservation,
         cb: vk::CommandBuffer,
         stores: &[Store],
         out: &mut Vec<RecordedWrite>,
+        issue_error: Option<&'static str>,
     ) -> Result<(), &'static str> {
-        // Keep the issued output even when a receipt fails validation.
+        let result = match issue_error {
+            Some(why) => Err(why),
+            None => held.record(cb, stores, out),
+        };
         self.consumed.push(IssuedOutput {
             claim: held.claim,
             intent: held.intent,
-            backing: held
-                .pins
-                .iter()
-                .find_map(|pin| pin.clip(held.intent.reach.bytes).ok()),
-            lookup: held.lookup.clone(),
+            pins: held.pins,
+            protected: held.lookup.is_some() || result.is_err(),
+            lookup: held.lookup,
+            published: false,
         })?;
-        if held.cb != cb || cb == vk::CommandBuffer::null() || stores.is_empty() {
-            return Err("write_unissued_reservation");
-        }
-        let at = out.len();
-        out.try_reserve(stores.len())
-            .map_err(|_| "write_output_memory")?;
-        for store in stores {
-            let result = held.receipt(*store, stores.len(), &out[at..]);
-            match result {
-                Ok(receipt) => out.push(receipt),
-                Err(why) => {
-                    out.truncate(at);
-                    return Err(why);
-                }
-            }
-        }
-        Ok(())
+        result
     }
 
     fn cancel(&mut self, claim: Claim) -> Result<(), &'static str> {
@@ -533,6 +580,26 @@ impl ReservationBook {
 }
 
 impl Reservation {
+    fn record(&self, cb: vk::CommandBuffer, stores: &[Store], out: &mut Vec<RecordedWrite>) -> Result<(), &'static str> {
+        if self.cb != cb || cb == vk::CommandBuffer::null() || stores.is_empty() {
+            return Err("write_unissued_reservation");
+        }
+        let at = out.len();
+        out.try_reserve(stores.len())
+            .map_err(|_| "write_output_memory")?;
+        for store in stores {
+            let result = self.receipt(*store, stores.len(), &out[at..]);
+            match result {
+                Ok(receipt) => out.push(receipt),
+                Err(why) => {
+                    out.truncate(at);
+                    return Err(why);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn receipt(
         &self,
         store: Store,
@@ -599,6 +666,9 @@ impl Reservation {
             layer_stamp,
             pieces,
             host_destination: None,
+            side_successor: None,
+            cell_ticket: self.cell_ticket.filter(|ticket| pieces == 1 && ticket.binding.range == region.bytes),
+            replacement: None,
         })
     }
 }
@@ -634,7 +704,39 @@ pub(super) fn publication_operation(writes: &[RecordedWrite]) -> Result<Operatio
 }
 
 impl SpineRecorder {
-    pub(super) fn protect_unrecorded(
+    pub(super) fn begin_lifetime_recording(&mut self, at: At) -> Result<u32, &'static str> {
+        self.begin().ok_or_else(|| self.failed.get().unwrap_or("write_operation_not_open"))?;
+        let work = self.lifetime.get_or_insert(super::TextureLifetimeRecording { at, next: 0, active: false });
+        if work.at != at || work.active {
+            return Err("resource_lifetime_order_changed");
+        }
+        if work.next >= super::TEXTURE_LIFETIME_ORDINALS {
+            return Err("resource_lifetime_order_limit");
+        }
+        work.active = true;
+        Ok(work.next)
+    }
+
+    pub(super) fn finish_lifetime_recording(&mut self, bound: bool) -> Result<(), &'static str> {
+        let work = self.lifetime.as_mut().ok_or("resource_lifetime_order_unavailable")?;
+        work.active = false;
+        let Some(op) = self.claims.consumed.iter().find_map(|issued| {
+            let op = issued.intent.op;
+            (op.at == work.at && op.ordinal == work.next && issued.intent.usage == Use::TransferDst).then_some(op)
+        }) else { return Ok(()) };
+        work.next += 1;
+        if bound {
+            self.resolve_published(op)?;
+            for issued in self.claims.consumed.one.iter_mut().chain(&mut self.claims.consumed.spill) {
+                if issued.intent.op == op {
+                    issued.published = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn protect_missing_siblings(
         &self,
         at: At,
         mut fallback: impl FnMut(Region),
@@ -654,6 +756,28 @@ impl SpineRecorder {
             sibling.protected.set(true);
         }
         Ok(())
+    }
+
+    pub(super) fn protect_unrecorded(&self, at: At, fallback: impl FnMut(Region)) -> Result<(), &'static str> {
+        self.protect_missing_siblings(at, fallback)?;
+        // A caller may abandon a receipt set after a later sibling fails.
+        // Those earlier issued writes must also displace the previous proof.
+        if self.arena.resource_providers.get().is_some() {
+            for issued in self.claims.consumed.iter().filter(|issued| {
+                issued.intent.op.at == at && !issued.published && !issued.protected
+            }) {
+                self.protect_output(issued.intent, &issued.pins, "write_receipt_unpublished")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn mark_published(&mut self, op: Operation, claims: &OutputList<Claim>) {
+        for claim in claims.iter() {
+            if let Some(issued) = self.claims.consumed.find_mut(|issued| issued.claim == *claim && issued.intent.op == op) {
+                issued.published = true;
+            }
+        }
     }
 
     fn resolve_published(&self, op: Operation) -> Result<(), &'static str> {
@@ -680,11 +804,11 @@ impl SpineRecorder {
                 .iter()
                 .filter(|issued| issued.intent.op == op)
             {
-                let backing = issued.backing.ok_or("draw_resolve_unpublished")?;
+                let backing: Vec<_> = issued.pins.iter().copied().collect();
                 let mut covered = false;
                 history.inspect(
                     issued.intent.reach,
-                    &[backing],
+                    &backing,
                     access,
                     &mut |_, evidence| {
                         if let Evidence::Version(version) = evidence
@@ -760,21 +884,25 @@ impl WriteClaims for SpineRecorder {
         if let Some(why) = self.failed.get() {
             return Err(why);
         }
-        if self.side.is_some() {
-            return Err("write_side_order_unavailable");
-        }
-        if self.cb == vk::CommandBuffer::null()
+        let batch = if let Some(side) = &self.side {
+            self.spine.active_side_recording(side.batch, side.pool, side.after).map_err(|stop| stop.0)?;
+            side.batch
+        } else if self.cb == vk::CommandBuffer::null()
             || self.batch == 0
             || self.spine.open_value(self.slot) != self.batch
         {
             return Err("write_operation_not_open");
-        }
+        } else {
+            Batch { timeline: Timeline::Queue(self.slot), value: self.batch }
+        };
+        let ordinal = match &self.lifetime {
+            Some(work) if work.at == at && !work.active && work.next != 0 && ordinal < super::TEXTURE_LIFETIME_ORDINALS =>
+                ordinal + super::TEXTURE_LIFETIME_ORDINALS,
+            _ => ordinal,
+        };
         Ok(Operation {
             at,
-            batch: Batch {
-                timeline: Timeline::Queue(self.slot),
-                value: self.batch,
-            },
+            batch,
             recording: self.recording,
             ordinal,
         })
@@ -798,7 +926,7 @@ impl WriteClaims for SpineRecorder {
         pieces: &[Backing],
     ) -> Result<(), &'static str> {
         let op = self.claims.get(claim)?.intent.op;
-        if self.operation(op.at, op.ordinal)? != op || cb != self.cb {
+        if self.operation(op.at, op.ordinal)? != op || cb != self.current_cb() {
             return Err("write_stale_operation");
         }
         if pieces
@@ -840,24 +968,34 @@ impl WriteClaims for SpineRecorder {
         let held = self.claims.get(claim)?;
         let intent = held.intent;
         let dynamic = held.lookup.is_some();
-        let stale = self.operation(intent.op.at, intent.op.ordinal) != Ok(intent.op) || cb != self.cb;
-        let remapped = held.pins.iter().any(|pin| pin.mark.map != crate::mem::MAP_GEN.load(Ordering::Acquire));
+        let stale = self.operation(intent.op.at, intent.op.ordinal) != Ok(intent.op) || cb != self.current_cb();
+        let generation = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let remapped = held.pins.iter().any(|pin| pin.mark.map != generation);
+        let issue_error = if stale { Some("write_stale_operation") }
+            else if remapped { Some("cpu_write_mapping_changed") } else { None };
         // Guarded writes cannot be trusted until W reports a positive result.
-        if dynamic || stale || remapped {
-            self.protect_output(intent, &held.pins, if stale { "write_stale_operation" }
-                else if remapped { "cpu_write_mapping_changed" } else { "lookup_pending" })?;
+        if let Some(why) = issue_error {
+            self.protect_output(intent, &held.pins, why)?;
+        } else if let Some(group) = &held.lookup
+            && let Some(providers) = self.arena.resource_providers.get()
+        {
+            let pieces: Vec<_> = held.pins.iter().copied().collect();
+            if let Err(why) = providers.store()?.live_history(&mut |history| {
+                history.block_lookup(intent, &group.ticket, &pieces)
+            }) {
+                self.protect_output(intent, &held.pins, why)?;
+                return Err(why);
+            }
         }
         let at = out.len();
-        if stale || remapped {
-            self.claims.cancel(claim)?;
-            return Err(if stale { "write_stale_operation" } else { "cpu_write_mapping_changed" });
-        }
         let held = self.claims.live.remove_where(|held| held.claim == claim).ok_or("write_claim_missing")?;
-        let result = self.claims.record(&held, cb, stores, out);
+        let result = self.claims.record(held, cb, stores, out, issue_error);
         if let Err(why) = result {
             out.truncate(at);
-            if !dynamic {
-                self.protect_output(intent, &held.pins, why)?;
+            if !dynamic && issue_error.is_none()
+                && let Some(issued) = self.claims.consumed.iter().find(|issued| issued.claim == claim)
+            {
+                self.protect_output(intent, &issued.pins, why)?;
             }
         } else {
             for write in &mut out[at..] {
@@ -867,6 +1005,16 @@ impl WriteClaims for SpineRecorder {
                     && self.arena.is_cpu_destination(region.bytes, buffer)
                 {
                     write.host_destination = Some(region.bytes);
+                    // Legacy buffer ownership is guarded by the first game
+                    // batch that waits this side signal. CPU readback still
+                    // waits for the actual side operation.
+                    write.side_successor = self.side.as_ref().and_then(|side| side.after.checked_add(1));
+                    if self.arena.words.has_notes() && let Some(bytes) = write.replaced_bytes() {
+                        write.replacement = Some(super::super::wordbook::FreshWrite {
+                            lo: bytes.base, hi: checked_end(bytes)?, slot: self.slot,
+                            recorded: self.spine.next_rseq(), map: generation,
+                        });
+                    }
                 }
             }
         }
@@ -976,6 +1124,9 @@ pub(in crate::gpu::native_frame) fn fixture_guarded_siblings() {
             layer_stamp: None,
             pieces: 1,
             host_destination: None,
+            side_successor: None,
+            cell_ticket: None,
+            replacement: None,
         }
     };
     let mut writes = vec![record(1)];

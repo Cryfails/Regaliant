@@ -2080,6 +2080,7 @@ pub struct SpineRecorder {
     pending_outputs: OutputList<(vk::Image, Use, u64)>,
     command_outputs: OutputList<(vk::Image, Use, u64)>,
     claims: ReservationBook,
+    lifetime: Option<TextureLifetimeRecording>,
     pending_bufs: Vec<(BufRef, Use, bool, u8)>,
     /// The device offers this queue graphics side batches (`Spine::side_offered`: its family cannot record depth or stencil copies, the main family can).
     side_ok: bool,
@@ -2105,8 +2106,20 @@ struct OpenSide {
     cb: vk::CommandBuffer,
     pool: usize,
     after: u64,
+    batch: super::resource::Batch,
     images: Vec<ImageUse>,
     bufs: Vec<(BufRef, Use, bool, u8)>,
+}
+
+// Command operations normally use small ordinals for the attachment load,
+// draw, and other steps. Reserve an earlier range when a bind initializes a
+// lifetime. An already-issued operation keeps its ordinal on revalidation.
+const TEXTURE_LIFETIME_ORDINALS: u32 = 1 << 16;
+
+struct TextureLifetimeRecording {
+    at: At,
+    next: u32,
+    active: bool,
 }
 
 /// The steps every batch of a game queue starts with, run once by `Spine::open_cmd_batch` whoever opens the batch's command buffer (the live
@@ -2170,6 +2183,7 @@ impl SpineRecorder {
             pending_outputs: OutputList::default(),
             command_outputs: OutputList::default(),
             claims: ReservationBook::default(),
+            lifetime: None,
             pending_bufs: Vec::new(),
             side_ok,
             side_scope: 0,
@@ -2181,6 +2195,33 @@ impl SpineRecorder {
     #[inline]
     fn current_cb(&self) -> vk::CommandBuffer {
         self.side.as_ref().map_or(self.cb, |s| s.cb)
+    }
+
+    fn publish_writes(
+        &mut self, store: &LiveShared, writes: &mut Vec<super::resource::RecordedWrite>,
+        validation: Option<&dyn super::resource::LookupValidation>, ids: &mut Vec<super::resource::VersionId>,
+    ) -> Result<(), &'static str> {
+        let mut claims = OutputList::default();
+        let mut cells = OutputList::default();
+        if let Some(write) = writes.first() {
+            self.protect_missing_siblings(write.declaration().op.at, |_| {})?;
+        }
+        for pieces in writes.chunk_by(|left, right| left.claim() == right.claim()) {
+            claims.push_piece(pieces[0].claim())?;
+            if let Some(ticket) = pieces[0].cell_ticket {
+                let (home, layer) = pieces[0].stamps();
+                cells.push_piece((ticket, home, layer.ok_or("write_image_stamp_unproven")?))?;
+            }
+        }
+        let op = store.publish_claims(writes, validation, ids)?;
+        self.mark_published(op, &claims);
+        for &(ticket, home, layer) in cells.iter() {
+            let r = ticket.binding.range;
+            if ticket.binding.current(&self.spine, r) {
+                self.arena.mem.lock().clips.publish(ticket, r, home, ClipProof::Cell { layer });
+            }
+        }
+        Ok(())
     }
 
     /// Ends the rendering instance open in this recorder's command buffer, if there is one (one atomic load when none).
@@ -2209,10 +2250,19 @@ impl SpineRecorder {
                 return false;
             }
         };
+        let batch = match self.spine.side_recording_batch(self.slot, pool, after) {
+            Ok(batch) => batch,
+            Err(Stop(why)) => {
+                self.spine.stop_session(why);
+                self.failed.set(Some(why));
+                return false;
+            }
+        };
         self.side = Some(OpenSide {
             cb: vk::CommandBuffer::from_raw(raw),
             pool,
             after,
+            batch,
             images: std::mem::take(&mut self.pending_images),
             bufs: std::mem::take(&mut self.pending_bufs),
         });
@@ -2232,7 +2282,12 @@ impl SpineRecorder {
         self.recording += 1;
         self.pending_images = open.images;
         self.pending_bufs = open.bufs;
-        if let Err(Stop(n)) = queued {
+        if let Some(n) = match queued {
+            Ok(value) if value == open.batch.value => None,
+            Ok(_) => Some("write_side_batch_changed"),
+            Err(Stop(why)) => Some(why),
+        } {
+            self.spine.stop_session(n);
             self.pending_images.clear();
             self.pending_bufs.clear();
             self.failed.set(Some(n));
@@ -2363,6 +2418,7 @@ impl SpineRecorder {
     /// else, however many it declares, and a carry is exact (one Vec clear per call).
     pub fn begin_call(&mut self) {
         self.claims.clear_call();
+        self.lifetime = None;
         self.fill_scope.set(None);
         self.declared_fill.set(None);
         self.declared_cells.clear();
@@ -2726,15 +2782,19 @@ impl Recorder for SpineRecorder {
         ids: &mut Vec<super::resource::VersionId>,
     ) -> Result<(), &'static str> {
         let store = self.arena.resource_providers()?.store()?;
-        if let Some(write) = writes.first() {
-            self.protect_unrecorded(write.declaration().op.at, |_| {})?;
-        }
-        store.publish_claims(writes, validation, ids)?;
-        Ok(())
+        self.publish_writes(&store, writes, validation, ids)
     }
 
     fn write_image_stamps(&mut self, claim: super::resource::Claim, home: u64, layer: u64) -> Result<(), &'static str> {
         self.claims.image_stamps(claim, home, layer)
+    }
+
+    fn begin_texture_lifetime(&mut self, at: At) -> Result<u32, &'static str> {
+        self.begin_lifetime_recording(at)
+    }
+
+    fn finish_texture_lifetime(&mut self, bound: bool) -> Result<(), &'static str> {
+        self.finish_lifetime_recording(bound)
     }
 
     fn cmd(&mut self) -> vk::CommandBuffer {
@@ -2808,17 +2868,25 @@ impl Recorder for SpineRecorder {
 
     fn recorded_cell(&mut self, cb: vk::CommandBuffer, surface: Surface, index: u32, r: GuestRange, layer: u64, home: u64) {
         let source = ClipSource::Cell { image: surface.image, writer: surface.base, index, view: surface.view };
-        let Some(&(view_ticket, count, _)) = self.declared_cells.iter().find(|(ticket, count, _)| {
+        let booked = self.declared_cells.iter().find(|(ticket, count, _)| {
             matches!(ticket.binding.source, ClipSource::Cell { image, writer, index: first, view }
                 if image == surface.image && writer == surface.base && view == surface.view
                     && index >= first && index - first < *count)
-        }) else { return };
-        // The booked member carries its own layer's backing.
-        let Some(ticket) = self.arena.mem.lock().clips.reserved_member(view_ticket, index, count) else { return };
-        if ticket.binding.source == source && ticket.binding.range == r && self.current_ticket(ticket, cb) {
-            self.arena.mem.lock().clips.publish(ticket, r, home, ClipProof::Cell { layer });
+        }).copied();
+        let ticket = booked.and_then(|(view, count, _)| {
+            self.arena.mem.lock().clips.reserved_member(view, index, count)
+        }).filter(|ticket| ticket.binding.source == source && ticket.binding.range == r
+            && self.current_ticket(*ticket, cb));
+        match self.claims.recorded_cell(cb, self.recording, surface, index, r, home, layer, ticket) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Some(ticket) = ticket {
+                    self.arena.mem.lock().clips.publish(ticket, r, home, ClipProof::Cell { layer });
+                }
+            }
+            Err(why) => self.failed.set(Some(why)),
         }
-        if count == 1 {
+        if let Some((view_ticket, 1, _)) = booked {
             self.declared_cells.remove_where(|(t, _, _)| *t == view_ticket);
         }
     }
@@ -3571,7 +3639,32 @@ impl DrawSkip for DrawLane {
 
 /// The image store: a trait object of a lane that is not `Send`. Every touch of it is under the shared mutex (`LiveShared::lock_images`),
 /// so it is never used by two threads at once.
-struct Guarded(Box<dyn ImageStore>);
+enum StoredImages {
+    Native(Box<super::images::NativeImages>),
+    Custom(Box<dyn ImageStore>),
+}
+
+impl std::ops::Deref for StoredImages {
+    type Target = dyn ImageStore;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Native(images) => &**images,
+            Self::Custom(images) => &**images,
+        }
+    }
+}
+
+impl std::ops::DerefMut for StoredImages {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Native(images) => &mut **images,
+            Self::Custom(images) => &mut **images,
+        }
+    }
+}
+
+struct Guarded(StoredImages);
 unsafe impl Send for Guarded {}
 
 /// A draw lane of one queue (a trait object of a lane that is not `Send`): made and used by that queue's reader thread only, once it
@@ -3600,6 +3693,7 @@ pub struct LiveShared {
     arena: Arc<LiveArena>,
     shaders: Arc<dyn ShaderStore>,
     images: Mutex<Guarded>,
+    texture_lifetime: Option<LiveTextureLifetime>,
     /// The unrun book of every queue, with the lock counters.
     book: LiveBook,
     /// A draw lane for a queue that draws, and the one `install` made first (the first queue to draw takes it).
@@ -4419,10 +4513,16 @@ static COPY_WORLD_TAKES: AtomicU64 = AtomicU64::new(0);
 
 impl LiveShared {
     pub fn new(arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, images: Box<dyn ImageStore>, first_draw: Option<Box<dyn DrawSkip>>, draw_make: DrawMaker) -> Arc<LiveShared> {
+        Self::with_images(arena, shaders, StoredImages::Custom(images), first_draw, draw_make, None)
+    }
+
+    fn with_images(
+        arena: Arc<LiveArena>, shaders: Arc<dyn ShaderStore>, mut images: StoredImages,
+        first_draw: Option<Box<dyn DrawSkip>>, draw_make: DrawMaker, texture_lifetime: Option<LiveTextureLifetime>,
+    ) -> Arc<LiveShared> {
         let words = arena.words.clone();
         let leaf = first_draw.as_ref().and_then(|d| d.leaf()).unwrap_or_else(|| Arc::new(RenderLeaf::new(Box::new(|_| {}))));
         let flight = Arc::new(Flight::default());
-        let mut images = images;
         images.set_live_flight(flight.clone());
         images.set_live_life(arena.life_arc());
         let sparse = Arc::new(super::images::sparse::feed::SparseLane::new());
@@ -4432,6 +4532,7 @@ impl LiveShared {
             arena,
             shaders,
             images: Mutex::new(Guarded(images)),
+            texture_lifetime,
             book: LiveBook::default(),
             draw_make,
             spare_draw: Mutex::new(first_draw.map(SendDraw)),
@@ -5087,11 +5188,59 @@ pub struct LockedImages {
     /// The command (`At::cmd`) this queue's consumer call serves (`Unrun::NO_CMD` outside one): every method that books a write tells the
     /// store this and the queue's slot first, under the lock it takes for that method (another queue's call may have set both since).
     cmd: u64,
+    occurrence: Option<At>,
 }
 
 impl LockedImages {
+    fn bind_live_texture(
+        &mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: Option<ImageUses>,
+    ) -> Result<Surface, &'static str> {
+        let used = uses.unwrap_or_default();
+        if let (Some(provider), Some(at)) = (self.shared.texture_lifetime, self.occurrence)
+            && tsharp[6] & super::images::DCC_ENABLE != 0 && !used.compared
+        {
+            if self.shared.maps_waiting() {
+                let mut g = self.shared.lock_images();
+                self.caller(&mut *g.0);
+                g.0.map_work(io);
+            }
+            let cpu = &self.shared.arena.resource_providers()?.cpu;
+            let ordinal = io.rec.begin_texture_lifetime(at)?;
+            let mut visit = |step: &mut TextureLifetimeStep<'_>| {
+                let mut g = self.shared.lock_images();
+                self.caller(&mut *g.0);
+                let StoredImages::Native(images) = &mut g.0 else { return Err("resource_lifetime_provider_unavailable") };
+                step(images)
+            };
+            let result = provider(io, tsharp, write, used, at, ordinal, &**cpu, &mut visit);
+            io.rec.finish_texture_lifetime(result.is_ok())?;
+            result?;
+        }
+        let result = {
+            let mut g = self.shared.lock_images();
+            self.caller(&mut *g.0);
+            Self::rearm(&mut self.armed, &mut g);
+            if self.shared.maps_waiting() {
+                g.0.map_work(io);
+            }
+            match uses {
+                Some(uses) => g.0.texture_used(io, tsharp, write, uses),
+                None => g.0.texture(io, tsharp, write),
+            }
+        };
+        if self.shared.dcc_probe && let Err(why) = result {
+            trace_dcc_draw_bind(why, tsharp, write, uses.unwrap_or_default());
+        }
+        Self::fetched(&mut self.fetched, result)
+    }
+
     pub fn new(shared: Arc<LiveShared>, slot: usize) -> LockedImages {
-        LockedImages { shared, slot, fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new(), cmd: Unrun::NO_CMD, armed: None }
+        LockedImages { shared, slot, fetched: false, touched: false, attempts: Vec::new(), wrote: Vec::new(), cmd: Unrun::NO_CMD, occurrence: None, armed: None }
+    }
+
+    fn set_occurrence(&mut self, at: At) {
+        self.set_command(at.cmd());
+        self.occurrence = Some(at);
     }
 
     /// Arms the store again, under the lock the caller holds, for the bind that follows: the cells this queue's dispatch is proven to overwrite whole.
@@ -5149,6 +5298,7 @@ impl LockedImages {
     pub fn finish(&mut self) {
         // (Outside a call the store is told no command: a CP operation is `Unrun::NO_CMD`.)
         self.cmd = Unrun::NO_CMD;
+        self.occurrence = None;
         self.attempts.clear();
         self.wrote.clear();
         if self.fetched || self.touched {
@@ -5202,35 +5352,11 @@ impl ImageStore for LockedImages {
     }
 
     fn texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool) -> Result<Surface, &'static str> {
-        let mut g = self.shared.lock_images();
-        self.caller(&mut *g.0);
-        Self::rearm(&mut self.armed, &mut g);
-        // The game's map changes since the last fetch (the change feed's poll at the start of a submission) reach the store with this fetch's recorder.
-        if self.shared.maps_waiting() {
-            g.0.map_work(io);
-        }
-        let r = g.0.texture(io, tsharp, write);
-        if self.shared.dcc_probe && let Err(why) = r {
-            drop(g);
-            trace_dcc_draw_bind(why, tsharp, write, ImageUses::default());
-        }
-        Self::fetched(&mut self.fetched, r)
+        self.bind_live_texture(io, tsharp, write, None)
     }
 
     fn texture_used(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
-        let mut g = self.shared.lock_images();
-        self.caller(&mut *g.0);
-        Self::rearm(&mut self.armed, &mut g);
-        // The game's map changes since the last fetch (the change feed's poll at the start of a submission) reach the store with this fetch's recorder.
-        if self.shared.maps_waiting() {
-            g.0.map_work(io);
-        }
-        let r = g.0.texture_used(io, tsharp, write, uses);
-        if self.shared.dcc_probe && let Err(why) = r {
-            drop(g);
-            trace_dcc_draw_bind(why, tsharp, write, uses);
-        }
-        Self::fetched(&mut self.fetched, r)
+        self.bind_live_texture(io, tsharp, write, Some(uses))
     }
 
     fn set_run_all(&mut self, on: bool) {
@@ -5325,7 +5451,7 @@ impl ImageStore for LockedImages {
         // one lock. A partial draw may keep prior cover, never enlarge it here.
         if at != end.first || end.rgb_image.is_some() { return; }
         for w in writes.iter().flatten() {
-            if w.level != 0 || w.layers != (0, 1) || w.samples != 1 || !rec.reserved_color(w.surface) {
+            if w.level != 0 || w.layers != (0, 1) || w.samples != 1 {
                 continue;
             }
             if let Some((r, layer, home)) = g.0.live_complete_stamps(w.surface, 0, w.layers) {
@@ -6999,7 +7125,7 @@ impl DispatchSink for LiveDispatch {
             live_indirect_slot: d.indirect.map(|_| self.slot),
             ..Unrun::default()
         };
-        self.images.set_command(at.cmd());
+        self.images.set_occurrence(*at);
         let mut rec = self.rec.lock();
         rec.begin_call();
         sh.staging_pressure(&mut rec);
@@ -7062,7 +7188,7 @@ impl DispatchSink for LiveDispatch {
         let sh = self.shared.clone();
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, ..Unrun::default() };
-        self.images.set_command(at.cmd());
+        self.images.set_occurrence(*at);
         let dcc = DccCommandScope::begin(&sh, *at, "dispatch", None, None);
         let mut rec = self.rec.lock();
         rec.begin_call();
@@ -7166,7 +7292,7 @@ impl LiveDraws {
         let sh = self.shared.clone();
         let _call = InCall::new(&sh.flight, self.slot);
         let mut delta = Unrun { cmd: at.seq, live_indirect_slot: Some(self.slot), ..Unrun::default() };
-        self.images.set_command(at.cmd());
+        self.images.set_occurrence(at);
         let dcc = DccCommandScope::begin(&sh, at, "draw", None, Some(c.regs));
         let mut rec = self.rec.lock();
         rec.begin_call();
@@ -8134,7 +8260,7 @@ struct Global {
 
 static GLOBAL: OnceLock<Result<Arc<Global>, String>> = OnceLock::new();
 
-pub(super) fn resource_batch_completed(spine: &Spine, slot: usize, value: u64) {
+pub(super) fn resource_batch_completed(spine: &Spine, batch: super::resource::Batch) {
     let Some(Ok(global)) = GLOBAL.get() else { return };
     let Ok(providers) = global.shared.arena.resource_providers() else { return };
     if !providers.order().is_ok_and(|order| {
@@ -8143,7 +8269,6 @@ pub(super) fn resource_batch_completed(spine: &Spine, slot: usize, value: u64) {
     }) {
         return;
     }
-    let batch = super::resource::Batch { timeline: super::resource::Timeline::Queue(slot), value };
     if let Err(why) = global.shared.live_history(&mut |history| history.progress(batch, super::resource::Phase::Completed)) {
         crate::warn!("native resource retirement: {why}");
     }
@@ -8330,6 +8455,23 @@ pub fn set_form_waits(waits: bool) -> bool {
     loaded_store().map(|s| s.set_form_waits(waits)).is_some()
 }
 
+type TextureLifetimeStep<'a> =
+    dyn FnMut(&mut super::images::NativeImages) -> Result<(), &'static str> + 'a;
+type TextureLifetimeVisit<'a> =
+    dyn FnMut(&mut TextureLifetimeStep<'_>) -> Result<(), &'static str> + 'a;
+pub(in crate::gpu::native_frame) type LiveTextureLifetime = fn(
+    &mut Io<'_>, &[u32; 8], bool, ImageUses, At, u32,
+    &dyn super::resource::CpuWriteHistory, &mut TextureLifetimeVisit<'_>,
+) -> Result<(), &'static str>;
+static TEXTURE_LIFETIME_PROVIDER: OnceLock<LiveTextureLifetime> = OnceLock::new();
+
+/// Register the native provider before constructing the live engine.
+pub(in crate::gpu::native_frame) fn install_texture_lifetime(
+    provider: LiveTextureLifetime,
+) -> Result<(), &'static str> {
+    TEXTURE_LIFETIME_PROVIDER.set(provider).map_err(|_| "resource_lifetime_provider_already_installed")
+}
+
 fn build(
     spine: &Arc<Spine>, store: Arc<super::savedstore::SavedStore>, live_game: bool,
 ) -> Result<Arc<Global>, String> {
@@ -8359,7 +8501,9 @@ fn build(
     ImageStore::track_writers(&mut images);
     GONE_ON.store(true, Ordering::Release);
     let make: DrawMaker = Box::new(|| DrawLane::live_shared_mapped().map(|l| Box::new(l) as Box<dyn DrawSkip>));
-    let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Some(Box::new(draw)), make);
+    let lifetime = if live_game { TEXTURE_LIFETIME_PROVIDER.get().copied() } else { None };
+    let shared = LiveShared::with_images(arena.clone(), Arc::new(store.clone()),
+        StoredImages::Native(Box::new(images)), Some(Box::new(draw)), make, lifetime);
     if live_game {
         let order: Arc<dyn super::resource::QueueOrder + Send + Sync> = spine.clone();
         shared.bind_resource_visibility(&order, Arc::new(super::cpu_writes::CpuWrites))?;
@@ -9953,6 +10097,202 @@ mod tests {
         assert!(!r.arena.words.covers(first.bytes.base, first.bytes.len));
         assert!(r.arena.words.covers(second.bytes.base, second.bytes.len));
         assert_eq!(writes[0].store().region, first);
+    }
+
+    #[test]
+    fn w7_publication_keeps_independent_outputs_and_rechecks_a_remap() {
+        use super::super::{detile::{NativeLayout, SurfaceDesc}, resource::*};
+
+        struct DirectWindow;
+        impl Windows for DirectWindow {
+            fn window(&self, range: GuestRange) -> Result<BufRef, &'static str> { OneWindow.window(range) }
+            fn imported_window(&self, range: GuestRange) -> Option<BufRef> { self.window(range).ok() }
+            fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> { OneWindow.guest_of(buffer) }
+        }
+
+        struct Cpu(AtomicU64);
+        impl CpuWriteHistory for Cpu {
+            fn generation(&self) -> MappingGeneration { MappingGeneration(self.0.load(Ordering::Acquire)) }
+            fn capture(&self, _: GuestRange) -> Result<WriteCursor, &'static str> { unreachable!() }
+            fn record(&mut self, _: CpuChange) -> Result<(), &'static str> { unreachable!() }
+            fn since(&self, cursor: WriteCursor, _: &mut dyn FnMut(CpuChange) -> Result<(), &'static str>)
+                -> Result<WriteCursor, &'static str>
+            {
+                assert_eq!(cursor.run.mapping(), self.generation());
+                Ok(cursor)
+            }
+        }
+
+        struct Order {
+            spine: Arc<Spine>,
+            shared: Arc<LiveShared>,
+            cpu: Arc<Cpu>,
+            remap: AtomicBool,
+        }
+        impl QueueOrder for Order {
+            fn phase(&self, batch: Batch) -> Result<Phase, Stop> { self.spine.phase(batch) }
+            fn dependency(&self, writer: Operation, reader: Access) -> Result<Dependency, Stop> {
+                assert!(self.shared.images.try_lock().is_some(), "queue check held the image store");
+                if self.remap.swap(false, Ordering::AcqRel) {
+                    self.cpu.0.fetch_add(1, Ordering::Release);
+                }
+                self.spine.dependency(writer, reader)
+            }
+            fn advance(&self, writer: Batch, reader: Access) -> Result<Dependency, Stop> { self.spine.advance(writer, reader) }
+            fn pending_word(&self, _: Access, _: GuestRange, _: ReadRefusal) -> Result<Dependency, Stop> { unreachable!() }
+        }
+
+        let mut images = super::super::images::NativeImages::new();
+        let extent = vk::Extent3D { width: 128, height: 128, depth: 1 };
+        let layout = Arc::new(NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 56, width: extent.width, height: extent.height, levels: 1, slices: 1, linear_pitch: None,
+        }).unwrap());
+        let fmt = vk::Format::R8G8B8A8_UNORM;
+        let aspect = vk::ImageAspectFlags::COLOR;
+        let mut target = |base, handle| {
+            let surface = Surface {
+                base, extent, aspect, image_aspect: aspect, format: fmt,
+                image: vk::Image::from_raw(handle), view: vk::ImageView::from_raw(handle),
+            };
+            let plane = GuestRange { base, len: layout.slice_size };
+            let id = images.resource_history().register(surface.image, None, Arc::new(ImageLayout {
+                format: fmt, aspect, extent, layers: 1, samples: 1, stride: layout.slice_size,
+                layout: layout.clone(), plane, metadata: Arc::from([]),
+            })).unwrap();
+            images.bind_resource_view(id, surface).unwrap();
+            let span = Span { base, lo: 0, hi: 0, first: 0, count: 1 };
+            Region { resource: Resource::Image { id, surface, span }, bytes: plane, rect: None, z: None, samples: None }
+        };
+        let first = target(BASE + 0x10000, 0x111);
+        let second = target(BASE + 0x20000, 0x222);
+        let r = Rig::build_over(true, true, Box::new(images), Arc::new(DirectWindow));
+        let sh = &r.queue.shared;
+        let map = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        let cpu = Arc::new(Cpu(AtomicU64::new(map)));
+        let order = Arc::new(Order { spine: r.spine.clone(), shared: sh.clone(), cpu: cpu.clone(), remap: AtomicBool::new(false) });
+        let queue_order: Arc<dyn QueueOrder + Send + Sync> = order.clone();
+        sh.bind_resource_visibility(&queue_order, cpu).unwrap();
+        let buffer = |base, len| Region {
+            resource: Resource::Buffer(r.buf(base, len)),
+            bytes: GuestRange { base, len }, rect: None, z: None, samples: None,
+        };
+        let counter = buffer(BASE + 0x30000, 4);
+        let missing = buffer(counter.bytes.base + 4, 4);
+        let backing = |bytes: GuestRange| Backing {
+            allocation: 1, watch: 1,
+            mark: RangeMark { map, touched: 1, image: 1, cp: 1, copies: 1 },
+            storage: Storage::Direct(crate::mem::BackingRun {
+                guest: bytes.base, writer_protected: true,
+                backing: crate::mem::DirectBacking { physical: bytes.base, len: bytes.len, lifetime: 1, exposure: 0 },
+            }),
+        };
+        let mut rec = r.queue.rec.lock();
+        let cb = rec.cmd();
+        let occurrence = at(crate::gpu::GFX, 0x400, 1);
+        let op = rec.operation(occurrence, 0).unwrap();
+        let reserve = |rec: &mut SpineRecorder, op, output, usage, region: Region| {
+            let claim = rec.declare(WriteDeclaration {
+                op, output, usage, reach: region, load: Coverage::None, overwrite: Coverage::Whole,
+            }, &BindingProof::Prepared(op)).unwrap();
+            rec.reserve(claim, cb, &[backing(region.bytes)]).unwrap();
+            claim
+        };
+        let mut writes = Vec::new();
+        let mut ids = Vec::new();
+        sh.words.note(counter.bytes.base, missing.bytes.base + 4, r.spine.next_rseq(), r.slot);
+        sh.words.flip();
+        let failed = reserve(&mut rec, op, 3, Use::Write, missing);
+        for (output, region) in [first, second, counter].into_iter().enumerate() {
+            let (usage, content) = if let Resource::Image { surface, .. } = region.resource {
+                let claim = reserve(&mut rec, op, output as u32, Use::Color, region);
+                rec.recorded_cell(cb, surface, 0, region.bytes, 21 + output as u64, 11 + output as u64);
+                rec.recorded(claim, cb, &[Store {
+                    region, overwrite: Coverage::Whole, content: Content::Native, origin: None,
+                }], &mut writes).unwrap();
+                continue;
+            } else {
+                (Use::Write, Content::Clear(ClearValue::Fill(0)))
+            };
+            let claim = reserve(&mut rec, op, output as u32, usage, region);
+            rec.recorded(claim, cb, &[Store { region, overwrite: Coverage::Whole, content, origin: None }], &mut writes).unwrap();
+        }
+        rec.cancel(failed).unwrap();
+        rec.publish_resource_writes(&mut writes, None, &mut ids).unwrap();
+        assert!(writes.is_empty());
+        assert_eq!(ids.len(), 3);
+        assert!(ids.windows(2).all(|pair| pair[0] != pair[1]));
+        assert!(!sh.words.covers(counter.bytes.base, 4));
+        assert!(sh.words.covers(missing.bytes.base, 4));
+        let reader = Access::Gpu { op: Operation { ordinal: 1, ..op }, usage: Use::Read };
+        sh.live_history(&mut |history| {
+            for (output, region) in [first, second, counter].into_iter().enumerate() {
+                let version = history.revalidate(ids[output], region, backing(region.bytes), reader)?;
+                let Producer::Gpu { write, .. } = &version.producer else { panic!("missing receipt") };
+                assert_eq!(write.declaration().op, op);
+                assert_eq!(write.declaration().output, output as u32);
+                if output < 2 {
+                    assert_eq!(write.stamps(), (11 + output as u64, Some(21 + output as u64)));
+                    let bytes = GuestRange { base: region.bytes.base, len: 64 << 10 };
+                    assert_eq!(write.backing().clip(bytes), Ok(backing(bytes)));
+                    assert!(write.backing().clip(GuestRange { base: bytes.base - 4, ..bytes }).is_err());
+                }
+            }
+            history.inspect(missing, &[backing(missing.bytes)], reader, &mut |_, evidence| {
+                assert!(matches!(evidence, Evidence::Blocked(Blocker::Skipped { why: "write_sibling_unrecorded", .. })));
+                Ok(())
+            })
+        }).unwrap();
+
+        rec.begin_call();
+        let next = rec.operation(at(crate::gpu::GFX, 0x404, 2), 0).unwrap();
+        let claim = reserve(&mut rec, next, 0, Use::Write, counter);
+        rec.recorded(claim, cb, &[Store {
+            region: counter, overwrite: Coverage::Whole, content: Content::Clear(ClearValue::Fill(1)), origin: None,
+        }], &mut writes).unwrap();
+        order.remap.store(true, Ordering::Release);
+        assert_eq!(rec.publish_resource_writes(&mut writes, None, &mut ids), Err("cpu_write_mapping_changed"));
+        assert_eq!(ids.len(), 3);
+        assert_eq!(writes.len(), 1);
+    }
+
+    #[test]
+    fn w7_lifetime_receipt_orders_before_the_command() {
+        use super::super::resource::*;
+        let r = Rig::with_images(true, Box::new(super::super::images::NativeImages::new()));
+        let order: Arc<dyn QueueOrder + Send + Sync> = r.spine.clone();
+        let sh = &r.queue.shared;
+        sh.bind_resource_visibility(&order, Arc::new(super::super::cpu_writes::CpuWrites)).unwrap();
+        let mut rec = r.queue.rec.lock();
+        let at = at(crate::gpu::GFX, 0x460, 1);
+        let ordinal = rec.begin_texture_lifetime(at).unwrap();
+        rec.finish_texture_lifetime(true).unwrap();
+        assert_eq!(rec.begin_texture_lifetime(at), Ok(ordinal));
+        let cb = rec.cmd();
+        let op = rec.operation(at, ordinal).unwrap();
+        let bytes = GuestRange { base: BASE + 0x5000, len: 4 };
+        let region = Region {
+            resource: Resource::Buffer(r.buf(bytes.base, bytes.len)), bytes, rect: None, z: None, samples: None,
+        };
+        let mark = RangeMark { map: crate::mem::MAP_GEN.load(Ordering::Acquire), touched: 1, image: 1, cp: 1, copies: 1 };
+        let backing = Backing { allocation: 1, storage: Storage::Owned { bytes, offset: bytes.base, lifetime: 1 }, mark, watch: 1 };
+        let claim = rec.declare(WriteDeclaration {
+            op, output: 0, usage: Use::TransferDst, reach: region, load: Coverage::None, overwrite: Coverage::Whole,
+        }, &BindingProof::Prepared(op)).unwrap();
+        rec.reserve(claim, cb, &[backing]).unwrap();
+        let mut writes = Vec::new();
+        rec.recorded(claim, cb, &[Store {
+            region, overwrite: Coverage::Whole, content: Content::Clear(ClearValue::Fill(0)), origin: None,
+        }], &mut writes).unwrap();
+        let mut verified = Some(VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap());
+        let mut ids = Vec::new();
+        sh.live_history(&mut |history| history.publish(verified.take().unwrap(), &[], &mut ids)).unwrap();
+        rec.finish_texture_lifetime(true).unwrap();
+        let consumer = rec.operation(at, 0).unwrap();
+        assert_eq!(rec.operation(at, consumer.ordinal), Ok(consumer));
+        let access = Access::Gpu { op: consumer, usage: Use::Read };
+        assert_eq!(r.spine.dependency(op, access), Ok(Dependency::Ready));
+        rec.protect_unrecorded(at, |_| unreachable!()).unwrap();
+        sh.live_history(&mut |history| history.revalidate(ids[0], region, backing, access).map(|_| ())).unwrap();
     }
 
     fn submit_and_complete(r: &Rig) {
@@ -15216,6 +15556,45 @@ mod tests {
         let leaf = Arc::new(RenderLeaf::new(Box::new(|_| {})));
         let rec = SpineRecorder::new(spine.clone(), slot, arena, Box::new(ComputeOps(LogOps(log.clone(), fake.clone()))), leaf);
         (fake, spine, slot, log, rec)
+    }
+
+    #[test]
+    fn w7_side_claim_uses_the_submitted_side_timeline() {
+        use super::super::resource::*;
+        let (fake, spine, slot, _, mut rec) = side_rig(true);
+        let occurrence = |seq| at(0x50, 0x300 + 4 * seq, seq);
+        let game_cb = rec.cmd();
+        let before = rec.operation(occurrence(1), 0).unwrap();
+        rec.side_scope_begin();
+        assert!(rec.graphics_work());
+        let cb = rec.cmd();
+        assert_ne!(cb, game_cb);
+        let op = rec.operation(occurrence(2), 0).unwrap();
+        assert_eq!(op.batch.timeline, Timeline::GraphicsSide(slot));
+        assert_eq!(spine.phase(before.batch), Ok(Phase::Recorded));
+        assert_eq!(spine.phase(op.batch), Ok(Phase::Recorded));
+        assert_eq!(spine.dependency(before, Access::Gpu { op, usage: Use::Write }), Ok(Dependency::Ready));
+        assert!(spine.dependency(op, Access::Gpu { op: before, usage: Use::Read }).is_err());
+        let bytes = GuestRange { base: BASE + 0x200, len: 4 };
+        let region = Region {
+            resource: Resource::Buffer(OneWindow.window(bytes).unwrap()), bytes, rect: None, z: None, samples: None,
+        };
+        let claim = rec.declare(WriteDeclaration {
+            op, output: 0, usage: Use::Write, reach: region, load: Coverage::None, overwrite: Coverage::Whole,
+        }, &BindingProof::Prepared(op)).unwrap();
+        let mark = RangeMark { map: crate::mem::MAP_GEN.load(Ordering::Acquire), touched: 1, image: 1, cp: 1, copies: 1 };
+        let backing = Backing { allocation: 1, storage: Storage::Owned { bytes, offset: bytes.base, lifetime: 1 }, mark, watch: 1 };
+        assert_eq!(rec.reserve(claim, game_cb, &[backing]), Err("write_stale_operation"));
+        rec.reserve(claim, cb, &[backing]).unwrap();
+        let mut writes = Vec::new();
+        rec.recorded(claim, cb, &[Store { region, overwrite: Coverage::Whole, content: Content::Plain, origin: None }], &mut writes).unwrap();
+        rec.side_scope_end().unwrap();
+        assert_eq!(fake.sides.lock().as_slice(), &[(slot, op.batch.value, before.batch.value, cb.as_raw())]);
+        let after_cb = rec.cmd();
+        let after = rec.operation(occurrence(3), 0).unwrap();
+        assert_ne!(after_cb, cb);
+        assert_ne!(after.recording, op.recording);
+        assert_eq!(spine.dependency(writes[0].declaration().op, Access::Gpu { op: after, usage: Use::Read }), Ok(Dependency::Ready));
     }
 
     const DEPTH: vk::ImageAspectFlags = vk::ImageAspectFlags::DEPTH;

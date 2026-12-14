@@ -531,12 +531,18 @@ fn layers_of(read: Read) -> Result<Range<u32>, &'static str> {
 /// memory, only the image store's own upload, `images`). `buffer_use(TransferDst)` therefore never runs from this file, so none runs inside a
 /// rendering instance (vkCmdCopyBuffer is not allowed inside one). A buffer pin added here must record its upload before the instance begins,
 /// or refuse as before.
+///
+/// G487 carry (a live call): a region whose history pin answers with a proof name (`resolve::carries`: a writer the engine skipped, no
+/// version, a writer the game did not order before the load, `draw_attachment_input_pending`) is a reason the draw is tainted, with the
+/// commands behind it as roots, and the next region is pinned. The load itself reads what the image holds in queue order, with no edge to
+/// that writer. Any other name refuses as before (the draw's layout is not proven: no PC form). With no error the result is today's.
 pub(super) fn pin_loads(cx: &mut Ctx<'_>, at: At, loads: &[Option<Read>], area: CoverRect) -> Result<(), &'static str> {
     use super::super::resource::{Access, Dependency};
     if loads.iter().all(Option::is_none) { return Ok(()); }
     let op = cx.io.rec.write_claims()?.operation(at, 1)?;
     let access = Access::Gpu { op, usage: Use::Color };
     let visibility = cx.io.arena.visibility()?;
+    let carry = cx.unrun.carry();
     for &read in loads.iter().flatten() {
         for layer in layers_of(read)? {
             if let Some((region, _, _)) = image_region(cx.images, read, layer, Some(area))? {
@@ -544,9 +550,14 @@ pub(super) fn pin_loads(cx: &mut Ctx<'_>, at: At, loads: &[Option<Read>], area: 
                 let ready = super::super::compute::retake_after_map_work(cx, "draw_attachment_load", |cx| {
                     let runs = super::super::resolve::resident_runs(cx.io.arena, cx.images, region)?;
                     visibility.check(access, region, &runs)
-                })?;
-                if ready != Dependency::Ready {
-                    return Err("draw_attachment_input_pending");
+                }).and_then(|ready| if ready == Dependency::Ready { Ok(()) } else { Err("draw_attachment_input_pending") });
+                if let Err(why) = ready {
+                    if carry && (super::super::resolve::carries(why) || why == "draw_attachment_input_pending") {
+                        let roots = cx.unrun.roots_or_unknown(region.bytes);
+                        cx.unrun.taint_note(why, region.bytes.base, &roots);
+                        continue;
+                    }
+                    return Err(why);
                 }
             }
         }
@@ -898,7 +909,10 @@ impl Plan {
         if OBSERVE && let Some(visit) = &mut shadow {
             what_if_loads(cx, loads, area, &holes, area == preferred, visit);
         }
-        let unknown_roots = if unknown && cx.unrun.run_all() { cx.unrun.unknown_roots() } else { Vec::new() };
+        // G487: the commands behind an unknown writer are the roots of the reason when the load carries (a live call, or `--run-all`).
+        let carry = cx.unrun.carry();
+        let live_carry = carry && !cx.unrun.run_all();
+        let unknown_roots = if unknown && carry { cx.unrun.unknown_roots() } else { Vec::new() };
         // WhatIf: the command's executed-write view at its read position (absent in every other replay).
         let writers = if OBSERVE { shadow.as_deref().and_then(|visit| visit.scope.attachment_writers.clone()) } else { None };
         let mut colors = Vec::with_capacity(reads.len());
@@ -945,9 +959,18 @@ impl Plan {
             if let (Some(writer), Some(visit)) = (writer.as_ref(), shadow.as_deref_mut()) {
                 visit.scope.command_load_writers.push(writer.clone());
             }
-            let load = if check_load(clear.is_some(), unknown, &holes, slot as u8,
-                read.surface.base, writer.as_ref(), shadow.as_deref_mut())
-            {
+            let diagnostic = check_load(clear.is_some(), unknown, &holes, slot as u8,
+                read.surface.base, writer.as_ref(), shadow.as_deref_mut());
+            if diagnostic && live_carry {
+                // G487: a live LOAD whose old contents nothing proved is a real LOAD of what the image holds in queue order (never the
+                // diagnostic clear, which is `--run-all`'s). The reasons are noted and the draw runs: no hole is booked (a booked hole
+                // would make the command a refusal) and `refused` stays false.
+                carry_load::<OBSERVE>(cx, named, *read, unknown, &unknown_roots, holes, evidence.as_deref_mut(),
+                    shadow.as_deref_mut().map(|visit| (visit, slot as u8)));
+                colors.push(Some((read.surface.view, ColorLoad::Load)));
+                continue;
+            }
+            let load = if diagnostic {
                 if !unknown && let Some(trace) = trace.as_deref_mut() {
                     trace.refuse(slot, *read, needed, preferred, area, &holes);
                 }
@@ -1220,10 +1243,39 @@ fn what_if_loads(cx: &Ctx<'_>, loads: &[Option<Read>], area: CoverRect, holes: &
     }
 }
 
+/// G487 carry (a live call): a colour LOAD whose old contents nothing proved. The draw loads what the image holds as the queue left it and
+/// is tainted by the reasons noted here: `unrun_writer_read` when a writer of unknown reach was skipped (roots: those commands), and
+/// `color_attachment_load_unproven` (roots: the commands that may have written the image). A level no command wrote at all (no roots) is
+/// uploaded once from the game's memory (`ImageStore::carry_contents`, the image store's existing upload route); a store that cannot
+/// give it answers by name, and that name is a reason too. The colour pass is opened outside a rendering instance, so the upload is
+/// recorded before the instance begins. Cost: one image-roots lookup per unproven loaded slot; nothing for a proven load.
+#[allow(clippy::too_many_arguments)]
+fn carry_load<const OBSERVE: bool>(
+    cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, read: Read, unknown: bool, unknown_roots: &[u64], holes: Vec<Hole>,
+    evidence: Option<&mut super::allwhy::Evidence>, shadow: Option<(&mut DrawVisit<'_>, u8)>,
+) {
+    let base = read.surface.base;
+    if unknown {
+        cx.unrun.taint_note(refusal::UNRUN_WRITER_READ, base, unknown_roots);
+    }
+    if !color_load_proved::<false>(&holes, 0, None, None) {
+        let rootless = super::image_roots(cx, base, None).is_empty();
+        name_holes::<OBSERVE>(cx, named, read, holes, evidence, shadow);
+        if rootless && let Err(why) = cx.images.carry_contents(&mut cx.io, base, read.level, read.level, read.layers) {
+            cx.unrun.taint_note(why, base, &[]);
+        }
+    }
+}
+
 fn name_holes<const OBSERVE: bool>(cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, String)>, read: Read, holes: Vec<Hole>, mut evidence: Option<&mut super::allwhy::Evidence>, mut shadow: Option<(&mut DrawVisit<'_>, u8)>) {
-    if cx.unrun.run_all() {
+    if cx.unrun.carry() {
+        // G487: the load carries (`--run-all`, or a live call): its reason is noted with the commands that may have written the image.
         let roots = super::image_roots(cx, read.surface.base, None);
         cx.unrun.taint_note(refusal::COLOR_LOAD_UNPROVEN, read.surface.base, &roots);
+        if !cx.unrun.run_all() {
+            // A live draw runs on it: a hole booked for it would make the command a refusal, and the census counts the reason instead.
+            return;
+        }
     } else if cx.unrun.is_replay() && !cx.unrun.records_uses() && let Some(h) = holes.iter().find(|h| h.name == super::hole::READ_BEFORE_WRITE || h.name == super::hole::IMAGE_CONTENTS_UNPROVEN) {
         // A live draw: the commands that may have written the image its load refused over go to the live engine, which hands them to the census with
         // the command's first hole when that hole is this image's (`live::note_load_roots`; this pass does not hold the command). Only a refused load,
@@ -1617,10 +1669,11 @@ mod wq_tests {
     use crate::gpu::native_frame::issue::seam::{Io, LiveBook, Unrun, UnrunBook, fakes::{HoleList, NoShaders, NoteRecorder, OneRun}};
     use crate::gpu::native_frame::issue::taint;
 
-    /// WQ2: a refused attachment load of a live draw hands the commands that may have written the image to the live engine (which gives them to the
-    /// census with the command's first hole). A hole of another name, and a replay (it has its own survey), hand over nothing.
+    /// WQ2 (G487): a live draw carries an unproven attachment load. The commands that may have written the image are the roots of the reason
+    /// `color_attachment_load_unproven` (noted on the call's taint book, for the census); nothing is handed to the live engine's refusal note
+    /// (`live::note_load_roots`: no refusal is booked) and no hole is named, whatever the hole's name. A replay hands nothing either.
     #[test]
-    fn wq2_a_refused_live_load_hands_its_image_roots_to_the_live_engine_and_nothing_else_does() {
+    fn carry_wq2_a_live_load_notes_its_image_roots_as_a_reason_and_books_no_refusal() {
         let mut rig = Rig::new(false);
         let base = rig.surface.base;
         let read = Read { surface: rig.surface, level: 0, layers: (0, 1), samples: 1 };
@@ -1630,11 +1683,15 @@ mod wq_tests {
         let mut delta = Unrun::default();
         delta.taint.image_note(base, taint::ALL, 8);
         let _ = super::super::super::live::take_noted_load_roots();
-        for (name, expected) in [(super::super::hole::READ_BEFORE_WRITE, Some((base, vec![8u64]))), (super::super::hole::IMAGE_CONTENTS_UNPROVEN, Some((base, vec![8u64]))), ("other_refusal", None)] {
+        for name in [super::super::hole::READ_BEFORE_WRITE, super::super::hole::IMAGE_CONTENTS_UNPROVEN, "other_refusal"] {
+            delta.taint.begin();
             let mut cx = Ctx::live_call(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, rig.images(), &NoShaders, UnrunBook::live_call(&book, &mut delta));
             name_holes::<false>(&mut cx, &mut BTreeSet::new(), read, vec![Hole::new(name, base)], None, None);
             drop(cx);
-            assert_eq!(super::super::super::live::take_noted_load_roots(), expected, "{name}");
+            assert_eq!(super::super::super::live::take_noted_load_roots(), None, "{name}");
+            let reasons: Vec<_> = delta.taint.cur.iter().map(|r| (r.kind.as_str(), r.addr, r.roots.clone())).collect();
+            assert_eq!(reasons, vec![(refusal::COLOR_LOAD_UNPROVEN, base, vec![8u64])], "{name}");
+            assert!(holes.0.is_empty(), "{name}: a live call that carries books no hole");
         }
         let mut replay = Unrun::default();
         replay.taint.image_note(base, taint::ALL, 8);
@@ -1642,5 +1699,60 @@ mod wq_tests {
         name_holes::<false>(&mut cx, &mut BTreeSet::new(), read, vec![Hole::new(super::super::hole::READ_BEFORE_WRITE, base)], None, None);
         drop(cx);
         assert_eq!(super::super::super::live::take_noted_load_roots(), None, "a replay notes nothing");
+        assert!(replay.taint.cur.is_empty(), "a strict replay carries nothing");
+        assert_eq!(holes.0.len(), 1, "a strict replay names the hole as before");
+    }
+
+    const OPEN_AREA: CoverRect = (0, 0, 16, 8);
+
+    /// One colour pass opening of slot 0 over the rig's colour target. `mode`: 0 a live call, 1 a strict replay, 2 a `--run-all` replay.
+    /// Returns the adopted load (or the refusal), the names of the holes booked, the reasons noted and the surface's base.
+    fn open_slot(proved: bool, roots: bool, mode: u8) -> (Result<ColorLoad, &'static str>, Vec<String>, Vec<(String, u64, Vec<u64>)>, u64) {
+        let mut rig = Rig::new(proved);
+        let base = rig.surface.base;
+        let read = Read { surface: rig.surface, level: 0, layers: (0, 1), samples: 1 };
+        let arena = OneRun { base: 0x10_0000, bytes: vec![0; 0x1000], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (NoteRecorder(Vec::new()), HoleList::default());
+        let book = LiveBook::default();
+        let mut delta = Unrun { run_all: mode == 2, ..Unrun::default() };
+        if roots {
+            delta.taint.image_note(base, taint::ALL, 8);
+        }
+        let loaded = {
+            let mut cx = if mode == 0 {
+                Ctx::live_call(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, rig.images(), &NoShaders, UnrunBook::live_call(&book, &mut delta))
+            } else {
+                Ctx::replay(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, rig.images(), &NoShaders, &mut delta)
+            };
+            Plan::open::<false>(&mut cx, &mut BTreeSet::new(), &[Some(read)], &[None], OPEN_AREA, OPEN_AREA, None, None)
+                .map(|plan| plan.colors[0].unwrap().1)
+        };
+        let names = holes.0.iter().map(|h| h.name.clone()).collect();
+        let reasons = delta.taint.cur.iter().map(|r| (r.kind.clone(), r.addr, r.roots.clone())).collect();
+        (loaded, names, reasons, base)
+    }
+
+    /// G487: a tainted live colour load is a real LOAD (never the diagnostic clear), with its reason and its roots noted and no hole booked,
+    /// so the draw runs and the census counts it. Must change nothing: a proved live load is a LOAD with no reason; a strict replay refuses
+    /// the draw by the same name and names its holes; a `--run-all` replay still loads the diagnostic clear, tainted, with its holes.
+    #[test]
+    fn carry_an_unproven_live_colour_load_is_a_load_and_a_reason_and_every_replay_answers_as_before() {
+        let (load, names, reasons, base) = open_slot(false, true, 0);
+        assert_eq!(load, Ok(ColorLoad::Load));
+        assert!(names.is_empty(), "{names:?}");
+        assert_eq!(reasons, vec![(refusal::COLOR_LOAD_UNPROVEN.to_string(), base, vec![8u64])]);
+
+        let (load, names, reasons, _) = open_slot(true, true, 0);
+        assert_eq!(load, Ok(ColorLoad::Load));
+        assert!(names.is_empty() && reasons.is_empty(), "a proved live load is clean: {names:?} {reasons:?}");
+
+        let (load, names, reasons, _) = open_slot(false, true, 1);
+        assert_eq!(load, Err(refusal::COLOR_LOAD_UNPROVEN));
+        assert!(!names.is_empty() && reasons.is_empty(), "{names:?} {reasons:?}");
+
+        let (load, names, reasons, base) = open_slot(false, true, 2);
+        assert_eq!(load, Ok(ColorLoad::Diagnostic));
+        assert!(!names.is_empty(), "{names:?}");
+        assert!(reasons.contains(&(refusal::COLOR_LOAD_UNPROVEN.to_string(), base, vec![8u64])), "{reasons:?}");
     }
 }

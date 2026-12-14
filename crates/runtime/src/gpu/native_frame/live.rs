@@ -8018,6 +8018,7 @@ fn note_unproven_call(at: &At, command: refusal_census::Command, delta: &Unrun, 
 impl DispatchSink for LiveDispatch {
     fn dispatch(&mut self, at: &At, d: &DispatchPacket, program: u64, regs: &Regs) -> Verdict {
         let sh = self.shared.clone();
+        super::gputime::note_program(self.slot, program);
         let _call = InCall::new(&sh.flight, self.slot);
         let dcc = DccCommandScope::begin(&sh, *at, "dispatch", Some(program), None);
         if self.gfx {

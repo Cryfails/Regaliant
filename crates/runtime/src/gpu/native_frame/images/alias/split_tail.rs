@@ -72,6 +72,36 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             crate::gpu::native_frame::compute::cmd_name(self.contents.ledger.cmd));
     }
 
+    /// G487 carry (unit N2c): the layers of the multisampled parked image `index` of `base` read out into the arena by the tree's own sample route
+    /// (`msaamove::msaa_load_layers`: per part and sample one fused dispatch of a storage view, a fetch of the attachment route, or a depth plane through
+    /// a scratch). That route reads the image held at `base`, so for the call the parked image is the held one (the two entries are swapped in the store's
+    /// table and swapped back after, the entries untouched otherwise, the surface index not rebuilt since no range changes). The guest layers are declared written
+    /// before the kernels write them. Err: the route's own refusal (no storage view, no graphics queue for a depth copy, no kernel), by its name; the memory
+    /// then stays as it is. Cost: per layer and sample one dispatch (a depth plane adds one copy of the layer); nothing is staged.
+    fn parked_msaa_load(&mut self, io: &mut Io<'_>, base: u64, index: usize, layers: &[(BufRef, u32, Vec<[u32; 28]>)]) -> Result<(), &'static str> {
+        let c = self.device();
+        let mut items = Vec::new();
+        for (dst, y, words) in layers {
+            io.rec.buffer_use(*dst, Use::Write);
+            items.push(crate::gpu::native_frame::images::msaamove::LoadItem { layer: *y, dst: c.buffer_address(dst.buffer).wrapping_add(dst.offset), words: words.clone() });
+        }
+        let swapped = match (self.active.surfaces.get_mut(&base), self.contents.parked.get_mut(&base).and_then(|list| list.get_mut(index))) {
+            (Some(held), Some(parked)) => {
+                std::mem::swap(held, &mut parked.e);
+                true
+            }
+            _ => false,
+        };
+        if !swapped {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let result = self.msaa_load_layers(io, base, &items);
+        if let (Some(held), Some(parked)) = (self.active.surfaces.get_mut(&base), self.contents.parked.get_mut(&base).and_then(|list| list.get_mut(index))) {
+            std::mem::swap(held, &mut parked.e);
+        }
+        result
+    }
+
     fn sync_parked_tail_in(&mut self, io: &mut Io<'_>, base: u64, index: usize, parts: &[((u32, u32), Vec<(u64, u64)>)]) -> Result<(BTreeSet<(u32, u32)>, u64), &'static str> {
         let p = self.contents.parked.get(&base).and_then(|v| v.get(index)).ok_or(name::SURFACE_ALIAS)?;
         let e = &p.e;
@@ -81,10 +111,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if u64::from(plane_bytes) != 1u64 << layout.elem_log2 {
             return Err(name::IMAGE_GUEST_FORMAT);
         }
-        // One-sample, one-slice layers only: the copy and the kernel's words below are of a plain 2D layer.
-        if e.samples != 1 || e.volume || layout.msaa.is_some() || layout.thick.is_some() {
+        // One-sample, one-slice layers only: the copy and the kernel's words below are of a plain 2D layer. Unit N2c, G487 carry: a multisampled image is
+        // written back by the tree's own sample route (`msaamove::msaa_load_layers`, one fused dispatch per part and sample, the image made the held one for
+        // the call), a volume by one copy of each level's whole depth (`Layout::thick`, `mip_depth`, as the layer sync does); strict keeps the refusal.
+        let multi = e.samples != 1 || layout.msaa.is_some();
+        if (multi || e.volume || layout.thick.is_some()) && !self.carrying() {
             return Err(name::IMAGE_GPU_WRITTEN_RANGE);
         }
+        if multi && (layout.msaa.is_none() || e.samples == 1) {
+            return Err(name::IMAGE_MSAA_STORAGE);
+        }
+        let (image, aspect) = (e.image, e.aspect);
         let conv = e.depth_layout.map_or(DepthConv::Exact, |d| d.conv);
         if let Some(why) = depth_formats::transfer_refusal(conv, true) {
             return Err(why);
@@ -94,6 +131,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let unrun = |l: u32| p.rows.attempted.iter().any(|&(_, a)| a == l) && !p.rows.recorded.iter().any(|&(_, r, _)| r == l);
         let mut given = BTreeSet::new();
         let mut work = Vec::new();
+        // The layers of a multisampled image: where the guest layer is, the layer and the words of each part and sample (`msaamove::LoadItem` once placed).
+        let mut msaa_layers: Vec<(BufRef, u32, Vec<[u32; 28]>)> = Vec::new();
         let mut staged = 0u64;
         for &((l, y), ref windows) in parts {
             if y >= layers || l >= e.levels {
@@ -121,11 +160,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
             }
             let dst = io.arena.locate(layer).map_err(|_| name::IMAGE_GPU_WRITTEN_RANGE)?;
+            if let Some(ms) = layout.msaa.as_deref() {
+                // A multisampled layer has one level; its words are the part-major, sample-minor words of the fused kernel (`plane_words_all`).
+                if l != 0 {
+                    return Err(name::IMAGE_GPU_WRITTEN_RANGE);
+                }
+                let words: Vec<[u32; 28]> = windows.iter().map(|&(a, b)| ms.plane_words_all(y, a, b).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect::<Result<_, _>>()?;
+                msaa_layers.push((dst, y, words));
+                continue;
+            }
             let words: Vec<[u32; 28]> = windows.iter().map(|&(a, b)| layout.device_words(l as usize, y, a, b).ok_or(name::IMAGE_GPU_WRITTEN_RANGE)).collect::<Result<_, _>>()?;
-            let region = Region { mip: l, layer: y, buffer_offset: staged, width: m.texel_w, height: m.texel_h, depth: 1 };
+            let depth = layout.thick.as_ref().map_or(1, |t| t.mip_depth.get(l as usize).copied().unwrap_or(1));
+            let region = Region { mip: l, layer: y, buffer_offset: staged, width: m.texel_w, height: m.texel_h, depth };
             // (A held 16-bit depth has the held texels first, the guest's texels after them: `depth_formats::guest_offset`.)
             staged += depth_formats::extra_bytes(conv, &region) + gpudetile::slot_bytes(words[0][7]);
             work.push((region, dst, words));
+        }
+        if !msaa_layers.is_empty() {
+            self.parked_msaa_load(io, base, index, &msaa_layers)?;
         }
         if work.is_empty() {
             return Ok((given, 0));
@@ -133,7 +185,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !gpudetile::tile_available() {
             return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
         }
-        let (image, aspect) = (e.image, e.aspect);
         // A depth plane read into the staging buffer is graphics-only work (VUID-vkCmdCopyImageToBuffer-commandBuffer-10216): asked before anything is recorded.
         let plane_copy = depthcopy::is_plane(plane);
         if plane_copy {
@@ -159,7 +210,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             vk::BufferImageCopy::default()
                 .buffer_offset(r.buffer_offset)
                 .image_subresource(vk::ImageSubresourceLayers { aspect_mask: plane, mip_level: r.mip, base_array_layer: r.layer, layer_count: 1 })
-                .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: 1 })
+                .image_extent(vk::Extent3D { width: r.width, height: r.height, depth: r.depth })
         }).collect();
         unsafe { c.device.cmd_copy_image_to_buffer(io.rec.cmd(), image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &regions) };
         let held: Vec<Region> = work.iter().map(|(r, _, _)| *r).collect();

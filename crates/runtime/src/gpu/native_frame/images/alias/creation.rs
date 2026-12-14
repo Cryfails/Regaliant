@@ -74,6 +74,8 @@ struct ResourceView<'a> {
     destination: Option<history::Region>,
     mutable_format: Option<vk::Format>,
     parked: Option<(&'a [history::Backing], Option<&'a dyn history::ContentState>)>,
+    /// G487 carry (unit N2c): a clip held by more than one retained run is checked against each run, not refused `image_two_homes` (`parked_compare.rs`).
+    carry: bool,
 }
 
 impl history::ViewPlanner for ResourceView<'_> {
@@ -116,8 +118,8 @@ impl history::ViewPlanner for ResourceView<'_> {
                 if id != self.target || surface.image != dest.image {
                     return Err(name::SURFACE_ALIAS);
                 }
-                return NativeImages::<NoDiag>::plan_parked_depth_compare(
-                    self.versions, depth, id, dest, span, runs, metadata, access,
+                return NativeImages::<NoDiag>::plan_parked_depth_compare_in(
+                    self.versions, depth, id, dest, span, runs, metadata, access, self.carry,
                 );
             }
             return match depth.import(held, requested, destination, access)? {
@@ -135,7 +137,7 @@ impl history::ViewPlanner for ResourceView<'_> {
         if id == self.target {
             return if pair && same_layout(source, requested) && source.plane == requested.plane {
                 match self.parked {
-                    Some((runs, metadata)) => NativeImages::<NoDiag>::verify_parked_view(self.versions, id, surface, source, runs, metadata, access),
+                    Some((runs, metadata)) => NativeImages::<NoDiag>::verify_parked_view(self.versions, id, surface, source, runs, metadata, access, self.carry),
                     None => Ok(ViewDecision::Compatible),
                 }
             } else {
@@ -278,7 +280,27 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         destination: Option<history::Region>,
         access: history::Access,
     ) -> Result<history::ViewDecision, &'static str> {
-        ResourceView { versions, depth, current, target, target_allocation, destination, mutable_format, parked }
+        Self::plan_resource_view_in(versions, depth, held, current, target, target_allocation, requested, mutable_format, parked, destination, access, false)
+    }
+
+    /// [`Self::plan_resource_view`] with the carry rule (unit N2c): `carry` (the store's `carrying()`, live G487 carry) lets a retained view whose clip more than
+    /// one run holds be checked against each run instead of refused `image_two_homes`. A caller with a store passes `self.carrying()`; the plain function is
+    /// exactly this with `false`.
+    pub(in crate::gpu::native_frame) fn plan_resource_view_in(
+        versions: &dyn history::ResourceHistory,
+        depth: Option<&dyn history::DepthImport>,
+        held: &history::ResourceVersion,
+        current: history::Backing,
+        target: history::ImageId,
+        target_allocation: u64,
+        requested: &history::ImageLayout,
+        mutable_format: Option<vk::Format>,
+        parked: Option<(&[history::Backing], Option<&dyn history::ContentState>)>,
+        destination: Option<history::Region>,
+        access: history::Access,
+        carry: bool,
+    ) -> Result<history::ViewDecision, &'static str> {
+        ResourceView { versions, depth, current, target, target_allocation, destination, mutable_format, parked, carry }
             .view(held, requested, access)
     }
 
@@ -643,11 +665,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let held = self.active.surfaces.get(&base)?;
         let (hlo, hhi) = held.range.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?)))?;
         let p = self.contents.parked.get(&base)?.iter().find(|p| family_of(&p.e) == ask.family)?;
-        let (plo, phi) = p.e.range.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?)))?;
+        // Unit N2c: a parked image with no memory span to place has no bytes the memory can be compared with, and a cell with no span cannot be
+        // placed in the arena: the read is made from the memory too (`parked_tail_after` gives the same answer), counted by the fact's name.
+        let Some((plo, phi)) = p.e.range.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?))) else { return Some("range") };
         if hlo <= plo && phi <= hhi {
             return None;
         }
-        parked_form_fact(p)
+        parked_form_fact(p).or_else(|| {
+            let e = &p.e;
+            (0..e.layers).any(|y| (0..e.levels).any(|l| e.cell_span(l, y).is_none())).then_some("cell")
+        })
     }
 
     /// G487 carry (unit N2b): a parked image of the asked shape that reaches past the held range and is no plain one-sample image (`parked_form_remake`) is
@@ -798,7 +825,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let list = self.contents.parked.get(&base)?;
         let index = list.iter().position(|p| family_of(&p.e) == ask.family)?;
         let p = &list[index];
-        let Some((plo, phi)) = p.e.range.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?))) else { return Some(Err("range")) };
+        let Some((plo, phi)) = p.e.range.and_then(|(lo, len)| Some((lo, lo.checked_add(len)?))) else {
+            // Unit N2c, G487 carry: no span to place means no tail to compare with the held range: the answer of an image that reaches nowhere past it,
+            // the read is made from the memory (`parked_form_remake` names "range" for its count). Strict keeps the refusal.
+            return if self.carrying() { None } else { Some(Err("range")) };
+        };
         if hlo <= plo && phi <= hhi {
             return None;
         }
@@ -870,7 +901,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (mut owed, mut split) = (BTreeSet::new(), BTreeSet::new());
         for y in 0..p.e.layers {
             for l in 0..p.e.levels {
-                let Some((a, b)) = p.e.cell_span(l, y) else { return Some(Err("cell")) };
+                // Unit N2c, G487 carry: a cell with no span cannot be placed in the arena, so the image is not restored as itself: the read is made from the
+                // memory (`parked_form_remake` names "cell"). Strict keeps the refusal.
+                let Some((a, b)) = p.e.cell_span(l, y) else { return if carry { None } else { Some(Err("cell")) } };
                 if hlo <= a && b <= hhi {
                     owed.insert((l, y));
                     continue;
@@ -1517,6 +1550,27 @@ mod tests {
         s.stand.carry = true;
         run(&mut s, &ask, ss);
         assert_eq!(notes(&s, PARKED_TAIL_REMADE_OWED), 0, "a plain image is restored");
+        done(s);
+    }
+
+    /// G487 carry (unit N2c): a parked image the gate cannot place (no memory span, or a cell with no span) is no refusal under carry: `parked_tail_after`
+    /// gives no tail (the answer of an image that reaches nowhere past the held range) and `parked_form_remake` names "range" or "cell", so the act counts
+    /// the remake. Strict and run-all stand-ins keep the gate's own refusals, and a plain image with spans is not remade.
+    #[test]
+    fn n20n2c_a_parked_image_with_no_span_is_remade_from_memory_under_carry_only() {
+        let (mut s, ask, _) = fixture(TransferCaps::of_device(true));
+        // A plain parked image with every span: not remade, with carry on or off.
+        assert_eq!(s.parked_form_remake(A, &ask), None, "carry off");
+        s.stand.carry = true;
+        assert_eq!(s.parked_form_remake(A, &ask), None, "a plain parked image is restored");
+        // No span: carry names it, carry off and the stand-ins name nothing.
+        s.contents.parked.get_mut(&A).expect("parked")[0].e.range = None;
+        assert_eq!(s.parked_form_remake(A, &ask), Some("range"));
+        s.stand.on = true;
+        assert_eq!(s.parked_form_remake(A, &ask), None, "run-all stand-ins never carry");
+        s.stand.on = false;
+        s.stand.carry = false;
+        assert_eq!(s.parked_form_remake(A, &ask), None, "carry off");
         done(s);
     }
 

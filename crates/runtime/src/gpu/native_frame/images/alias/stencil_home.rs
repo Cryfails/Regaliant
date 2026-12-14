@@ -55,6 +55,10 @@ use super::super::plane_msaa::{self, PlaneMsaaOffer};
 use super::super::upload::TransferCaps;
 use super::stencil::stencil_geometry;
 
+/// The census name of a stencil layer given the aspect's bytes over writes of the arena no stamp orders (`stencil_layer_state`, G487 carry, unit N2c):
+/// `stand_in:stencil_unordered_owed` beside `read_before_write`.
+pub const STENCIL_UNORDERED_OWED: &str = "stencil_unordered_owed";
+
 /// What the stencil aspect of one layer holds against the memory (the module text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_frame::images) enum Mark {
@@ -309,11 +313,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let recorded: Vec<_> = homes.iter().filter_map(|&(a, z, h, written)| (h == Home::Arena && written > stamp).then_some((a, z))).collect();
             pending.iter().all(|&(lo, hi)| covered(&recorded, lo, hi)).then_some(pending)
         };
-        let Some(mut after) = newer(at) else { return StencilLayer::Refuse(name::IMAGE_TWO_HOMES) };
+        // Unit N2c, G487 carry: writes of the arena over the layer that no stamp and no recorded home orders (`newer` None: a buffer write of unknown extent,
+        // or a pending one the homes table does not cover) are not a reason to refuse. The aspect's bytes are the newest wherever a recorded write
+        // newer than the DB's does not lie (those are `after`, from the homes table alone); an unordered write is taken as older, the aspect written back over
+        // it, counted `stand_in:stencil_unordered_owed`. Strict, run-all stand-ins and replays keep `image_two_homes`.
+        let carry = self.carrying();
+        let recorded_after = |stamp: u64| -> Vec<(u64, u64)> {
+            homes.iter().filter_map(|&(a, z, h, written)| (h == Home::Arena && written > stamp).then_some((a, z))).collect()
+        };
+        let Some(mut after) = newer(at).or_else(|| carry.then(|| {
+            self.owe_read(STENCIL_UNORDERED_OWED, lr.base);
+            recorded_after(at)
+        })) else { return StencilLayer::Refuse(name::IMAGE_TWO_HOMES) };
         if from != at {
             match newer(from) {
                 Some(since) if since == after => {}
                 Some(_) => return refuse("stencil_intervening_write", name::IMAGE_GUEST_DEPTH_UNSERVED),
+                None if carry => {}
                 None => return StencilLayer::Refuse(name::IMAGE_TWO_HOMES),
             }
         }

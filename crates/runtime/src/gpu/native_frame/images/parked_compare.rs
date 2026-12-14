@@ -25,6 +25,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         runs: &[history::Backing],
         metadata: Option<&dyn history::ContentState>,
         access: history::Access,
+        carry: bool,
     ) -> Result<history::ViewDecision, &'static str> {
         use history::{Blocker, Content, Evidence, Region, Resource, checked_end};
         let end = checked_end(layout.plane)?;
@@ -79,8 +80,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     }
                     let mut resident = runs.iter().filter_map(|run| run.clip(clip.bytes).ok());
                     let current = resident.next().ok_or("resource_missing_backing")?;
-                    if resident.next().is_some() {
+                    let others: Vec<history::Backing> = resident.collect();
+                    if !others.is_empty() && !carry {
                         return Err(name::IMAGE_TWO_HOMES);
+                    }
+                    // Unit N2c, G487 carry: more than one retained run holds the clip's bytes; the version is checked against each of them.
+                    for other in others {
+                        versions.revalidate(held.id, clip, other, access)?;
                     }
                     versions.revalidate(held.id, clip, current, access)?;
                     clips.push(clip.bytes);
@@ -118,14 +124,30 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         metadata: Option<&dyn history::ContentState>,
         access: history::Access,
     ) -> Result<history::ViewDecision, &'static str> {
-        Self::check_parked_depth_compare(versions, Some(depth), image, surface, view, runs, &[], metadata, access, &mut |_, _| Ok(()))
+        Self::plan_parked_depth_compare_in(versions, depth, image, surface, view, runs, metadata, access, false)
+    }
+
+    /// [`Self::plan_parked_depth_compare`] with the carry rule (unit N2c): `carry` (live G487 carry) checks the version against every retained run that
+    /// holds a clip instead of refusing a clip two runs hold `image_two_homes`.
+    pub(in crate::gpu::native_frame) fn plan_parked_depth_compare_in(
+        versions: &dyn history::ResourceHistory,
+        depth: &dyn history::DepthImport,
+        image: history::ImageId,
+        surface: Surface,
+        view: Span,
+        runs: &[history::Backing],
+        metadata: Option<&dyn history::ContentState>,
+        access: history::Access,
+        carry: bool,
+    ) -> Result<history::ViewDecision, &'static str> {
+        Self::check_parked_depth_compare(versions, Some(depth), image, surface, view, runs, &[], metadata, access, carry, &mut |_, _| Ok(()))
     }
 
     fn check_parked_depth_compare(
         versions: &dyn history::ResourceHistory,
         depth: Option<&dyn history::DepthImport>,
         image: history::ImageId, surface: Surface, view: Span, runs: &[history::Backing], device: &[GuestRange],
-        metadata: Option<&dyn history::ContentState>, access: history::Access,
+        metadata: Option<&dyn history::ContentState>, access: history::Access, carry: bool,
         accept: &mut dyn FnMut(history::Region, &history::ResourceVersion) -> Result<(), &'static str>,
     ) -> Result<history::ViewDecision, &'static str> {
         use history::{Blocker, CellPart, ClearValue, Content, DepthRoute, Evidence, Region, Resource, split_by_device};
@@ -190,10 +212,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         }
                         let mut covering = runs.iter().filter_map(|run| run.clip(clip.bytes).ok());
                         let current = covering.next().ok_or("resource_missing_backing")?;
-                        if covering.next().is_some() {
+                        let others: Vec<history::Backing> = covering.collect();
+                        if !others.is_empty() && !carry {
                             return Err(name::IMAGE_TWO_HOMES);
                         }
                         let original_view = Region { resource: Resource::Image { id, surface: bound, span }, ..clip };
+                        // Unit N2c, G487 carry: more than one retained run holds the clip's bytes; the version is checked against each of them.
+                        for other in others {
+                            versions.revalidate(source.id, original_view, other, access)?;
+                        }
                         let proof = versions.revalidate(source.id, original_view, current, access)?;
                         // The producer can cover more than this request. Give F
                         // exactly the clip A revalidated, in the source view's coordinates.
@@ -298,7 +325,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let (id, source) = retained.ok_or(hole::READ_BEFORE_WRITE)?;
         self.refresh_parked_depth_sources(id, source, span, &backing)?;
-        Self::check_parked_depth_compare(self.image_content_history(), None, id, source, span, &backing, &device, metadata, access,
+        Self::check_parked_depth_compare(self.image_content_history(), None, id, source, span, &backing, &device, metadata, access, self.carrying(),
             &mut |_, _| Ok(()))?;
         let layout = self.image_content_history().layout(id, source.aspect)?;
         let mut sources = Vec::new();
@@ -724,7 +751,7 @@ mod tests {
         let view = Span { base, lo: 0, hi: 0, first: 0, count: 1 };
         let cell = NativeImages::<NoDiag>::resource_cell_bytes(store.image_content_history().layout(id, aspect).unwrap(), 0, 0).unwrap();
         let check = |device: &[GuestRange]| NativeImages::<NoDiag>::check_parked_depth_compare(
-            store.image_content_history(), None, id, surface, view, &[], device, None, access, &mut |_, _| Ok(()));
+            store.image_content_history(), None, id, surface, view, &[], device, None, access, false, &mut |_, _| Ok(()));
         assert_eq!(check(&[cell]), Ok(history::ViewDecision::Restore(id)));
         // The same cell with no device range, or with a range over only part of it, has bytes no version holds.
         assert!(check(&[]).is_err());

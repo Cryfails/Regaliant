@@ -2650,6 +2650,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             self.target_refill::<WHAT_IF>(io, surface.base, target.mip, layers, slot as u8, shadow)
         };
+        // Unit N2c, G487 carry: a refill refused for bytes with two homes does not skip the draw. The refill carries the refusals it raises itself
+        // (`refill.rs`: the layer sync owed, the fill route's fallback); one that still reaches here is counted `stand_in:two_homes_owed` and the target is
+        // bound as it is, its cells read from the memory as it stands. Strict, run-all stand-ins and replays keep the refusal below.
+        let refill = match refill {
+            Err(why) if why == name::IMAGE_TWO_HOMES && self.carrying() => {
+                self.stand_note(super::create::TWO_HOMES_OWED, surface.base, name::IMAGE_TWO_HOMES);
+                Ok(())
+            }
+            other => other,
+        };
         if let Err(why) = refill {
             if why == name::IMAGE_TWO_HOMES && self.refills.meta_writes.probing_dcc() && self.contents.ledger.home_trace_active() {
                 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

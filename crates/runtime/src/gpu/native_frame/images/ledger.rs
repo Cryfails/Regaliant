@@ -2263,6 +2263,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         tail = Some(t);
                         Reshape::Restore(i)
                     }
+                    // G487 carry (unit N2c): a tail the gate cannot place or prove is not a reason to refuse the read. The new image is made from the arena
+                    // (the parked image's own bytes outside the held range were written back where the store can, `sync_held_tail`), counted
+                    // `stand_in:parked_tail_owed` beside `surface_alias_mismatch`. Under carry the gate names no refusal, this is the same answer for any it
+                    // might. Strict, run-all stand-ins and replays keep `Refuse`.
+                    Some(Err(_)) if self.carrying() => {
+                        self.owe_read("parked_tail_owed", base);
+                        Reshape::New { unproven: true }
+                    }
                     Some(Err(_)) => Reshape::Refuse,
                     None => Reshape::New { unproven: true },
                 },

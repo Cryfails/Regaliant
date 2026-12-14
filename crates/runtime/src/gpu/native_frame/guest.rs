@@ -955,8 +955,19 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                     // The actual run-all path keeps its stand-in. The
                     // shadow report needs an observed word: an arena gap
                     // supplies no bytes for this predicate to evaluate.
-                    // (A live call never invents the zero word: `arena_gap` there is memory no mapping holds, a PS5 page fault, and it
-                    // refuses by that name.)
+                    // G487 carry (unit N22-KC2): a live reader that keeps a log reads a word no mapping holds as the zero word a robust PC read of memory
+                    // with no page gives (the buffer has no byte there; `robustBufferAccess` answers zero, the same value a non-resident block gives), and
+                    // notes it by name in the log (`arena_gap`, with its address): the dispatch's end counts it unproven (`note_carried`), and the census
+                    // counts the gap (`note_range_gap_carried`: count, one capped line). There is no byte of the game's to read, so none is invented: the
+                    // word is the hole itself, and a descriptor read from it is judged by the checks after it (a zero base, an empty extent), as for any
+                    // value. A live reader with no log (it cannot carry the count to a command) refuses `arena_gap`, as before; a replay keeps its stand-in.
+                    Err(hole::ARENA_GAP) if self.is_live() && self.lax.is_some() && !self.watch.surveys_operands() => {
+                        if let Some(l) = self.lax {
+                            l.borrow_mut().push((addr, hole::ARENA_GAP));
+                        }
+                        super::images::sparse::host::note_range_gap_carried("guest.word", "descriptor_word", GuestRange { base: addr, len: 4 });
+                        b = [0u8; 4];
+                    }
                     Err(hole::ARENA_GAP) if self.stands_in() && !self.watch.surveys_operands() => {
                         if let Some(l) = self.lax {
                             self.watch.substituted_operand();
@@ -1595,11 +1606,11 @@ mod tests {
         assert_eq!(strict.carried_len(), 0);
     }
 
-    /// G487: the arena-gap zero word is a replay stand-in only. A `--run-all` reader (plain book, log) reads the gap as zero and notes
-    /// `arena_gap`; a live reader with the log refuses `arena_gap` (memory no mapping holds, a PS5 page fault); a reader with no log
-    /// refuses in both books.
+    /// G487: the arena-gap zero word. A `--run-all` reader (plain book, log) reads the gap as zero and notes `arena_gap` as a replay stand-in; a live reader
+    /// with the log reads it as zero too and notes it as a carried word (N22-KC2: counted unproven, never a stand-in); a reader with no log refuses
+    /// `arena_gap` in both books.
     #[test]
-    fn the_arena_gap_zero_word_is_a_replay_stand_in_only() {
+    fn the_arena_gap_zero_word_is_a_replay_stand_in_and_a_live_carried_word() {
         let arena = Words(vec![0u32; 64]);
         let stale = RangeSet::default();
         let gap = 0x1000u64;
@@ -1614,9 +1625,19 @@ mod tests {
         let delta = super::super::issue::seam::Unrun::default();
         let live_log = std::cell::RefCell::new(Vec::new());
         let live = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Live(&shared, &delta)), blanket: true, log: None, sub: None, lax: Some(&live_log), watch: () };
-        let why = live.word(gap).unwrap_err();
+        // G487 (N22-KC2): a live reader that keeps a log carries the gap: the zero word, noted by name and address, counted.
+        let before = super::super::images::sparse::host::arena_gap_carried();
+        assert_eq!(live.word(gap).unwrap(), 0);
+        assert_eq!(*live_log.borrow(), vec![(gap, hole::ARENA_GAP)]);
+        assert_eq!(live.carried_len(), 1);
+        assert!(!live.substituted(), "a live reader's carried word is no replay substitute");
+        assert!(super::super::images::sparse::host::arena_gap_carried() > before, "the gap is counted");
+        // Must change nothing: a word the arena holds is read as it is and notes nothing; a live reader with no log still refuses.
+        assert_eq!(live.word(0).unwrap(), 0);
+        assert_eq!(live_log.borrow().len(), 1);
+        let live_bare = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Live(&shared, &delta)), blanket: true, log: None, sub: None, lax: None, watch: () };
+        let why = live_bare.word(gap).unwrap_err();
         assert_eq!((why.verdict, why.addr), (hole::ARENA_GAP, Some(gap)));
-        assert!(live_log.borrow().is_empty(), "no word was invented");
         let bare = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Plain(&replay_book)), blanket: true, log: None, sub: None, lax: None, watch: () };
         assert_eq!(bare.word(gap).unwrap_err().verdict, hole::ARENA_GAP);
     }

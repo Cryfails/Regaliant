@@ -144,6 +144,14 @@ impl<T> OutputList<T> {
         Ok(())
     }
 
+    /// Every value of `other`, in its order, after this list's own (unit N22-KC2: the pieces of one read inspected run by run over a hole).
+    pub(super) fn append(&mut self, other: OutputList<T>) -> Result<(), &'static str> {
+        for value in other.one.into_iter().chain(other.spill) {
+            self.push_piece(value)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn clear(&mut self) {
         self.one = None;
         self.spill.clear();
@@ -1048,7 +1056,19 @@ fn device_gap(arena: &super::LiveArena, reach: Region, gap: GuestRange) -> Resul
         crate::info!("NFRAME LIVE write_partly_device_value reach={:#x}+{:#x} gap={:#x}+{:#x} (blocks of a sparse image with no memory bound: stored over the bound runs only)",
             reach.bytes.base, reach.bytes.len, gap.base, gap.len);
     }
-    Ok(value)
+    Ok(gap_taken(value, images.0.carries_gaps(), gap))
+}
+
+/// Whether a reservation goes on over `gap`, a part of its reach no run covers: the gap is the device's value (`value`: blocks of a sparse image with no
+/// memory bound), or the store runs live with carry (G487, unit N22-KC2, was `resource_missing_backing`). Under carry a hole in the game's memory (bytes no
+/// mapping holds) is no reason to drop the write: the pins are the runs that exist, the stores are the texels over them, the hole is counted unproven
+/// (`note_range_gap_carried`, site `write_claims.reserve`) and nothing is stored over it (no memory is there to hold it, as for the device's value).
+/// Without carry (strict, replay, a store that does not carry) a gap that is not the device's value stays the refusal. Pure but for the count.
+fn gap_taken(value: bool, carry: bool, gap: GuestRange) -> bool {
+    if !value && carry {
+        super::super::images::sparse::host::note_range_gap_carried("write_claims.reserve", "reach_gap", gap);
+    }
+    value || carry
 }
 
 impl WriteClaims for SpineRecorder {
@@ -1588,6 +1608,56 @@ mod stamp_tests {
         let whole = book.declare(cell(1, 0x20000, 0, 0), &BindingProof::Prepared(operation())).unwrap();
         let reach = book.get(whole).unwrap().intent.reach.bytes;
         assert_eq!(book.reserve(whole, cb, &[owned(1, reach.base, reach.len)], &mut |_| unreachable!("no gap")), Ok(()));
+    }
+
+    /// N22-KC2 (was `resource_missing_backing` for a hole): a reservation over a gap that is not the device's value goes on under carry, pinning the runs that
+    /// exist, and counts the gap; without carry it is the refusal as before. Must change nothing: a gap that is the device's value goes on in both modes, a
+    /// reach with no gap asks nothing, and the faults of the runs (out of order, another map, no allocation, no run at all) stay refusals under carry.
+    #[test]
+    fn n22kc2_a_reservation_over_a_hole_goes_on_under_carry_and_refuses_without_it() {
+        let hole = GuestRange { base: 0x2000, len: 0x1000 };
+        // The truth table of the answer.
+        let before = crate::gpu::native_frame::images::sparse::host::arena_gap_carried();
+        assert!(!gap_taken(false, false, hole), "strict: a hole is the refusal");
+        assert!(gap_taken(true, false, hole), "the device's value goes on");
+        assert!(gap_taken(true, true, hole), "the device's value goes on under carry");
+        assert!(gap_taken(false, true, hole), "carry: the hole is taken");
+        assert!(crate::gpu::native_frame::images::sparse::host::arena_gap_carried() > before, "and counted");
+        // In the claim book.
+        let mut book = ReservationBook::default();
+        let intent = cell(0, 0x10000, 0, 0);
+        let (base, len) = (intent.reach.bytes.base, intent.reach.bytes.len);
+        let claim = book.declare(intent, &BindingProof::Prepared(intent.op)).unwrap();
+        let cb = vk::CommandBuffer::from_raw(5);
+        let ends = [owned(1, base, len / 4), owned(1, base + len / 2, len / 2)];
+        assert_eq!(book.reserve(claim, cb, &ends, &mut |gap| Ok(gap_taken(false, false, gap))), Err("resource_missing_backing"));
+        assert!(book.get(claim).unwrap().pins.is_empty(), "a refused reserve pins nothing");
+        assert_eq!(book.reserve(claim, cb, &ends, &mut |gap| Ok(gap_taken(false, true, gap))), Ok(()));
+        assert_eq!(book.get(claim).unwrap().pins.iter().copied().collect::<Vec<_>>(), ends.to_vec(), "the runs that exist are pinned");
+        // The pinned parts of that reach are the runs' own bytes, never the hole.
+        let parts = pin_regions(intent.reach, &ends).unwrap();
+        assert_eq!(parts.iter().map(|part| part.bytes).collect::<Vec<_>>(),
+            [GuestRange { base, len: len / 4 }, GuestRange { base: base + len / 2, len: len / 2 }]);
+        // A hole at the end of the reach, the same way.
+        let tail = book.declare(cell(1, 0x20000, 0, 0), &BindingProof::Prepared(operation())).unwrap();
+        let reach = book.get(tail).unwrap().intent.reach.bytes;
+        let head = [owned(1, reach.base, reach.len / 2)];
+        assert_eq!(book.reserve(tail, cb, &head, &mut |gap| Ok(gap_taken(false, true, gap))), Ok(()));
+        // The faults of the runs stay refusals under carry: the question is asked of gaps only.
+        let faults = book.declare(cell(2, 0x30000, 0, 0), &BindingProof::Prepared(operation())).unwrap();
+        let reach = book.get(faults).unwrap().intent.reach.bytes;
+        let mut carry = |gap: GuestRange| -> Result<bool, &'static str> { Ok(gap_taken(false, true, gap)) };
+        assert_eq!(book.reserve(faults, cb, &[], &mut carry), Err("resource_missing_backing"), "no run at all");
+        let (low, high) = (owned(1, reach.base, reach.len / 4), owned(1, reach.base + reach.len / 2, reach.len / 4));
+        assert_eq!(book.reserve(faults, cb, &[high, low], &mut carry), Err("resource_missing_backing"), "out of order");
+        assert_eq!(book.reserve(faults, cb, &[low, owned(2, reach.base + reach.len / 2, reach.len / 4)], &mut carry), Err("resource_missing_backing"), "another map");
+        let mut unowned = high;
+        unowned.allocation = 0;
+        assert_eq!(book.reserve(faults, cb, &[low, unowned], &mut carry), Err("resource_missing_backing"), "no allocation");
+        // No gap: nothing is asked, in either mode.
+        let whole = book.declare(cell(3, 0x40000, 0, 0), &BindingProof::Prepared(operation())).unwrap();
+        let all = book.get(whole).unwrap().intent.reach.bytes;
+        assert_eq!(book.reserve(whole, cb, &[owned(1, all.base, all.len)], &mut |_| unreachable!("no gap")), Ok(()));
     }
 
     /// The parts a claim's pins hold: the reach itself when covered; the bytes of each pin otherwise, a buffer's offset moving with them.

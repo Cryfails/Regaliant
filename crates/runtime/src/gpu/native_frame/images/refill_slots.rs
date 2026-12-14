@@ -248,7 +248,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let bytes = match serve {
             StencilServe::Plain(layout) | StencilServe::Tiled(layout) => self.serve_stencil_copy(io, base, plane_base, &layout)?,
             StencilServe::Msaa(None, ms) => self.serve_stencil_msaa(io, base, plane_base, &ms)?,
-            StencilServe::Msaa(Some(why), _) => return Err(why),
+            // No device route of the copy: the draw-per-bit fallback (`serve_stencil_bit_draws`; it answers the route's own refusal until the pixel stage's bit module is merged).
+            StencilServe::Msaa(Some(why), ms) => self.serve_stencil_bit_draws(io, base, plane_base, &ms, why)?,
         };
         self.note_stencil_copy(base, stamp, ownership_stamp);
         self.refills.refill.stencil.remove(&plane_base);

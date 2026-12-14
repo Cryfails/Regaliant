@@ -25,6 +25,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// The carry's count and its capped line for a gap (G487, `images/alias.rs`), reached from outside `images` through this one route: `images.rs` names no
+/// path to the alias module, and `sparse` is the part of `images` the rest of `native_frame` can name. Used by `guest.rs`, `importrule.rs`,
+/// `live/visibility.rs` and `live/write_claims.rs` (unit N22-KC2).
+pub(in crate::gpu::native_frame) use crate::gpu::native_frame::images::alias::note_range_gap_carried;
+/// The process-wide count of carried gaps (`note_range_gap_carried`, `note_gap_carried`), for the census and the tests.
+#[allow(unused_imports)] // read by the census wiring and the tests
+pub(in crate::gpu::native_frame) use crate::gpu::native_frame::images::alias::arena_gap_carried;
+
 /// What the image store asks of the binder: one interface, implemented by [`HostBinder`] over the real binder (and by a recorder in the tests).
 pub trait StoreBinder: Send {
     /// Makes sparse image `image` (named `id` in the store) known, nothing bound yet.
@@ -377,6 +385,14 @@ impl PendingMaps {
         self.waiting() && self.touches(id)
     }
 
+    /// Whether map work waits over guest bytes `[lo, hi)`: some event the poll left (the events a dense image, route C, is zeroed or read again by) meets
+    /// the range. Work elsewhere in the game's memory leaves a record over these bytes as the store has it, so it is no reason to retake a reach over them
+    /// (unit N22-KC2, K7: `NativeImages::dense_reach` asks over the image's own span). A range of no byte meets nothing. With nothing waiting: one relaxed
+    /// atomic load, no lock; else one lock and one pass over the events waiting (one poll's worth, taken at the next texture fetch).
+    pub fn waiting_over(&self, lo: u64, hi: u64) -> bool {
+        self.waiting() && lo < hi && self.work.lock().events.iter().any(|e| e.start < hi && lo < e.end)
+    }
+
     /// The work, and nothing left.
     pub fn take(&self) -> MapWork {
         let mut w = self.work.lock();
@@ -458,6 +474,41 @@ pub(super) mod tests {
         assert!(p.waiting_for(mine));
         p.take();
         assert!(!p.waiting_for(mine) && !p.waiting_for(other), "taken");
+    }
+
+    /// N22-KC2: work waiting elsewhere in the game's memory is no reason to retake a reach over a dense image. Only an event that meets the range asked is.
+    /// Must change nothing: `waiting` and `waiting_for` answer as before, and an empty list, an empty range and a taken list answer no.
+    #[test]
+    fn n22kc2_waiting_over_is_the_events_that_meet_the_range_only() {
+        let p = PendingMaps::default();
+        assert!(!p.waiting_over(0, u64::MAX), "nothing waits");
+        let event = |start, end| MapEvent { map_gen: 2, start, end };
+        let change = |id| ImageChange {
+            id, image: vk::Image::null(), mapped: Vec::new(), unmapped: Vec::new(), tails: Vec::new(), bind_value: 0,
+            depth: Vec::new(), generation: 1, depth_tracked: false, refusal: None,
+        };
+        p.push(vec![event(0x4000, 0x5000)], vec![change(SparseId(1))]);
+        assert!(p.waiting(), "work waits");
+        // Inside, across each edge, covering, and one byte at each edge.
+        assert!(p.waiting_over(0x4400, 0x4800), "inside");
+        assert!(p.waiting_over(0x3000, 0x4001), "across the start");
+        assert!(p.waiting_over(0x4fff, 0x6000), "across the end");
+        assert!(p.waiting_over(0x0, 0x10_0000), "covering");
+        // Touching an edge, apart, and an empty or reversed range meet nothing.
+        assert!(!p.waiting_over(0x3000, 0x4000), "ends where the event starts");
+        assert!(!p.waiting_over(0x5000, 0x6000), "starts where the event ends");
+        assert!(!p.waiting_over(0x8000, 0x9000), "apart");
+        assert!(!p.waiting_over(0x4400, 0x4400), "an empty range");
+        assert!(!p.waiting_over(0x4800, 0x4400), "a reversed range");
+        // Changes of sparse images carry no range: they never make a dense reach wait, and `waiting_for` still answers by image id.
+        let q = PendingMaps::default();
+        q.push(Vec::new(), vec![change(SparseId(7))]);
+        assert!(q.waiting() && q.waiting_for(SparseId(7)) && !q.waiting_over(0, u64::MAX));
+        // Several events: any one that meets.
+        p.push(vec![event(0x9000, 0xa000)], Vec::new());
+        assert!(p.waiting_over(0x9800, 0x9900) && p.waiting_over(0x4400, 0x4800) && !p.waiting_over(0x6000, 0x8000));
+        p.take();
+        assert!(!p.waiting_over(0x4400, 0x4800) && !p.waiting_over(0, u64::MAX), "taken");
     }
 
     #[test]

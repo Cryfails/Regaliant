@@ -3407,16 +3407,34 @@ impl<D: ReplayDiagnostics> Reader<D> {
             return;
         }
         let command = self.reader_at(at);
-        let mapped = Self::sealed_guard_at(&mut self.hook, command, ReaderGuard::LoadMapped(&*self.host, a, 8 * u64::from(n)));
-        if !self.reader_check(at, sites::LOAD_MAPPED, mapped, a, name::LOAD_PAIRS_UNREADABLE) {
+        let bytes = 8 * u64::from(n);
+        let carry = self.live.is_some();
+        let mapped = Self::sealed_guard_at(&mut self.hook, command, ReaderGuard::LoadMapped(&*self.host, a, bytes));
+        let mapped = self.reader_check(at, sites::LOAD_MAPPED, mapped, a, name::LOAD_PAIRS_UNREADABLE);
+        if !mapped && !carry {
             self.note_skip(name::LOAD_PAIRS_UNREADABLE);
             self.regs.unprove(space);
             self.what_if_pair_domain(at, space, n);
             return;
         }
-        let visible = self.before_cpu_read(a, 8 * u64::from(n));
+        let ordered = if carry {
+            let order = self.spine.as_ref().map_or(Ok(()), |(spine, slot)| spine.before_cpu_read(*slot, a, bytes));
+            let Some(ordered) = self.load_pairs_ordered(order) else { return };
+            ordered
+        } else {
+            true
+        };
+        let visible = if carry {
+            mapped && ordered && self.host.check_read(a, bytes, name::CPU_READ_SHADER_WRITTEN)
+        } else {
+            self.before_cpu_read(a, bytes)
+        };
         let visible = self.sealed_guard(at, ReaderGuard::LoadVisible(visible));
         if !self.reader_check(at, sites::LOAD_VISIBLE, visible, a, "load_pairs_read_unproved") {
+            if carry {
+                self.carry_load_pairs(space, a, n, mapped, ordered);
+                return;
+            }
             self.regs.unprove(space);
             self.what_if_pair_domain(at, space, n);
             return;
@@ -3461,6 +3479,72 @@ impl<D: ReplayDiagnostics> Reader<D> {
             }
         }
         self.load_pairs_scratch = pairs;
+    }
+
+    /// Only a publication timeout can leave an otherwise running queue with unproven ordering.
+    fn load_pairs_ordered(&mut self, order: Result<(), Stop>) -> Option<bool> {
+        match order {
+            Ok(()) => Some(true),
+            Err(Stop(super::submit::name::WAIT_NATIVE_LABEL)) if !self.host.shutting_down() => {
+                self.note_skip("load_pairs_wait_unproven");
+                Some(false)
+            }
+            Err(Stop(why)) => {
+                self.stop(why, self.cur_packet);
+                None
+            }
+        }
+    }
+
+    /// Use the game's current bytes for each available pair, including pairs with unproven visibility.
+    /// Process in table order so a later write can replace both the value and proof of an earlier one.
+    #[cold]
+    fn carry_load_pairs(&mut self, space: Space, base: u64, count: u32, mapped: bool, ordered: bool) {
+        let mut unproven = 0;
+        let mut unreadable = 0;
+        let mut beyond_file = false;
+        let predicated = self.regs.unproven_writes;
+        let heap_probe = space == Space::Sh && crate::heapprobe::on();
+        for i in 0..u64::from(count) {
+            let Some(end) = base.checked_add(8 * (i + 1)) else {
+                unreadable += u64::from(count) - i;
+                break;
+            };
+            let addr = end - 8;
+            let pair_mapped = mapped || self.host.mapped(addr, 8);
+            if !pair_mapped && !self.host.mapped(addr, 4) {
+                unreadable += 1;
+                continue;
+            }
+            let proven = pair_mapped && ordered && self.host.check_read(addr, 8, name::CPU_READ_SHADER_WRITTEN);
+            if pair_mapped {
+                unproven += u64::from(!proven);
+            } else {
+                unreadable += 1;
+            }
+            let offset = self.cpu_rd32(addr) & 0xffff;
+            if offset as usize >= self.regs.register_count(space) {
+                beyond_file = true;
+                continue;
+            }
+            if !pair_mapped {
+                // The offset exists but the value cannot be read. Preserve the held value for draw carry.
+                self.regs.unprove_range(space, offset, 1);
+                continue;
+            }
+            let value = self.cpu_rd32(addr + 4);
+            self.regs.unproven_writes = predicated || !proven;
+            self.regs.set(space, offset, value);
+            if heap_probe {
+                crate::heapprobe::note_sh(offset, 1, self.cur_packet);
+            }
+        }
+        self.regs.unproven_writes = predicated;
+        self.skips.note_count("load_pairs_read_unproved", unproven);
+        self.skips.note_count(name::LOAD_PAIRS_UNREADABLE, unreadable);
+        if beyond_file {
+            self.note_skip_detail(name::REG_BEYOND_FILE, regdisp::BEYOND_FILE_PAIR_DETAIL);
+        }
     }
 
     #[inline(always)]
@@ -3789,3 +3873,219 @@ pub(crate) mod wiftrans4b1;
 
 #[cfg(test)]
 pub(crate) mod fixtrreadb_fixtures;
+
+#[cfg(test)]
+mod load_pair_visibility_tests {
+    use super::*;
+    use crate::gpu::native_frame::{
+        drawlayer::{DrawKind, DrawRecord, State, answer},
+        effects::{FlipInfo, LiveCp, SparseHost, StreamWords},
+        regs::CTX_BASE,
+    };
+    use std::{ops::Range, time::Duration};
+
+    const COMMAND: u64 = 0x1000;
+    const DATA: u64 = 0x2000;
+
+    struct PairHost {
+        mem: SparseHost,
+        unproven: Range<u64>,
+        unmapped: Range<u64>,
+    }
+
+    fn overlaps(range: &Range<u64>, addr: u64, len: u64) -> bool {
+        !range.is_empty() && addr < range.end && range.start < addr.saturating_add(len)
+    }
+
+    impl Host for PairHost {
+        fn valid(&self, addr: u64, len: u64) -> bool { self.mem.valid(addr, len) }
+        fn mapped(&self, addr: u64, len: u64) -> bool {
+            self.mem.mapped(addr, len) && !overlaps(&self.unmapped, addr, len)
+        }
+        fn check_read(&self, addr: u64, len: u64, _: &'static str) -> bool {
+            !overlaps(&self.unproven, addr, len)
+        }
+        fn rd32(&self, addr: u64) -> u32 {
+            assert!(self.mapped(addr, 4), "read into the mapping gap");
+            self.mem.rd32(addr)
+        }
+        fn rd64(&self, addr: u64) -> u64 { self.mem.rd64(addr) }
+        fn wr32(&self, addr: u64, word: u32) { self.mem.wr32(addr, word) }
+        fn wr64(&self, _: u64, _: u64) { unreachable!() }
+        fn copy(&self, _: u64, _: u64, _: u64) { unreachable!() }
+        fn clock(&self) -> u64 { 0 }
+        fn shutting_down(&self) -> bool { false }
+        fn eop(&self, _: u32) { unreachable!() }
+        fn flip(&self, _: i32, _: i32, _: i64) -> Result<FlipInfo, i32> { unreachable!() }
+        fn display_busy(&self, _: i32, _: i32) -> bool { false }
+        fn note_flip(&self) -> u64 { 0 }
+        fn pause(&self, _: u32) {}
+        fn wait_budget(&self) -> Duration { Duration::ZERO }
+    }
+
+    impl LiveCp for PairHost {
+        fn recording(&self) -> bool { false }
+        fn stream_words(&self, _: At, _: &[(u64, u32)], _: Option<(u64, u64, bool)>) -> Result<StreamWords, Stop> { unreachable!() }
+        fn cpu_words(&self, _: At, _: &[(u64, u32)], _: u64, _: bool) -> Result<(), &'static str> { unreachable!() }
+        fn copy(&self, _: At, _: u64, _: u64, _: u64) -> Result<(), &'static str> { unreachable!() }
+        fn fill(&self, _: At, _: u64, _: u32, _: u64) -> Result<(), &'static str> { unreachable!() }
+    }
+
+    fn fixture(words: &[u32], unproven: Range<u64>, unmapped: Range<u64>, carry: bool) -> Reader {
+        let host = Arc::new(PairHost { mem: SparseHost::new(), unproven, unmapped });
+        host.mem.put(DATA, words);
+        let mut reader = Reader::new("load-pairs", 0, false, host.clone(), Default::default());
+        if carry {
+            reader.live = Some(host);
+        }
+        reader.regs.prove_all();
+        reader
+    }
+
+    #[test]
+    fn load_pair_visibility_live_preserves_available_pairs_in_all_three_files() {
+        for (opcode, space) in [
+            (op::LOAD_CONTEXT_REG_INDEX, Space::Ctx),
+            (op::LOAD_SH_REG_INDEX, Space::Sh),
+            (op::LOAD_UCONFIG_REG, Space::Uc),
+        ] {
+            let mut reader = fixture(&[0xffff_0001, u32::MAX, 2, 17, 3, 18], DATA + 12..DATA + 16, 0..0, true);
+            let command = [
+                3 << 30 | 2 << 16 | opcode << 8, DATA as u32, 0, 3,
+                3 << 30 | 1 << 16 | op::SET_SH_REG << 8, 10, 42,
+            ];
+            for (i, &word) in command.iter().enumerate() {
+                reader.host.wr32(COMMAND + i as u64 * 4, word);
+            }
+            reader.run(COMMAND, command.len() as u32);
+            for (i, value, proven) in [(1, u32::MAX, true), (2, 17, false), (3, 18, true)] {
+                assert_eq!(reader.regs.get(space, i), value);
+                assert_eq!(reader.regs.proven(space, i), proven);
+            }
+            assert!(reader.regs.proven(space, 4));
+            assert_eq!(reader.regs.get(Space::Sh, 10), 42);
+            assert!(!reader.abandon);
+            assert_eq!(reader.skips.count("load_pairs_read_unproved"), 1);
+        }
+    }
+
+    #[test]
+    fn load_pair_visibility_partial_mapping_keeps_later_pairs_and_held_values() {
+        let mut reader = fixture(&[1, 11, 2, 22, 3, 33, 4, 44], 0..0, DATA + 12..DATA + 24, true);
+        reader.regs.set(Space::Sh, 2, 99);
+        reader.load_pairs(Space::Sh, DATA, 4);
+        assert_eq!(reader.regs.get(Space::Sh, 1), 11);
+        assert_eq!(reader.regs.get(Space::Sh, 2), 99);
+        assert_eq!(reader.regs.get(Space::Sh, 3), 0);
+        assert_eq!(reader.regs.get(Space::Sh, 4), 44);
+        assert!(reader.regs.proven(Space::Sh, 1));
+        assert!(!reader.regs.proven(Space::Sh, 2));
+        assert!(reader.regs.proven(Space::Sh, 3));
+        assert!(reader.regs.proven(Space::Sh, 4));
+        assert_eq!(reader.skips.count(name::LOAD_PAIRS_UNREADABLE), 2);
+        assert_eq!(reader.skips.count("load_pairs_read_unproved"), 0);
+    }
+
+    #[test]
+    fn load_pair_visibility_overflow_counts_the_unreadable_tail() {
+        let mut reader = fixture(&[], 0..0, 0..0, true);
+        reader.load_pairs(Space::Sh, u64::MAX - 3, u32::MAX);
+        assert_eq!(reader.skips.count(name::LOAD_PAIRS_UNREADABLE), u64::from(u32::MAX));
+        assert!(reader.regs.proven(Space::Sh, 1));
+        assert!(!reader.abandon);
+    }
+
+    #[test]
+    fn load_pair_visibility_duplicate_offsets_follow_table_order_and_predication() {
+        let words = [1, 11, 2, 22, 1, 33, 2, 44, u32::MAX, 55];
+        for predicated in [false, true] {
+            let mut reader = fixture(&words, DATA + 4..DATA + 8, 0..0, true);
+            reader.regs.unproven_writes = predicated;
+            reader.load_pairs(Space::Sh, DATA, 5);
+            assert_eq!(reader.regs.get(Space::Sh, 1), 33);
+            assert_eq!(reader.regs.get(Space::Sh, 2), 44);
+            assert_eq!(reader.regs.proven(Space::Sh, 1), !predicated);
+            assert_eq!(reader.regs.proven(Space::Sh, 2), !predicated);
+            assert_eq!(reader.regs.unproven_writes, predicated);
+            assert_eq!(reader.skips.count("load_pairs_read_unproved"), 1);
+            assert_eq!(reader.skips.count(name::REG_BEYOND_FILE), 1);
+        }
+        let mut reader = fixture(&words, DATA + 24..DATA + 28, 0..0, true);
+        reader.load_pairs(Space::Sh, DATA, 5);
+        assert_eq!(reader.regs.get(Space::Sh, 2), 44);
+        assert!(!reader.regs.proven(Space::Sh, 2));
+    }
+
+    #[test]
+    fn load_pair_visibility_draw_answers_only_the_unproven_registers() {
+        let xscale = (0x2843c - CTX_BASE) / 4;
+        let yscale = (0x28444 - CTX_BASE) / 4;
+        let mut reader = fixture(&[xscale, 123.0_f32.to_bits(), yscale, (-456.0_f32).to_bits()], DATA + 12..DATA + 16, 0..0, true);
+        reader.load_pairs(Space::Ctx, DATA, 2);
+        let mut state = State::default();
+        state.set_viewport(0, 0, 1280, 720);
+        state.note_viewport_flags(Some([0x8000_0000, 0x0000_8000]));
+        let record = DrawRecord::new(1, 1, 1, DrawKind::Auto, COMMAND, 1, 4, 0, 3, 1, &state);
+        let prepared = answer::regs_for(Some(&record), &reader.regs, op::DRAW_INDEX_AUTO, true).expect("record answers").expect("one register unproven");
+        assert_eq!(prepared.answered, ["register_unwritten:PA_CL_VPORT_YSCALE"]);
+        assert!(prepared.carried.is_empty());
+        assert_eq!(prepared.regs.get(Space::Ctx, xscale), 123.0_f32.to_bits());
+        assert_eq!(prepared.regs.get(Space::Ctx, yscale), (-360.0_f32).to_bits());
+        let carried = answer::regs_for(None, &reader.regs, op::DRAW_INDEX_AUTO, true).expect("value carries").expect("one register unproven");
+        assert_eq!(carried.carried, ["register_unwritten:PA_CL_VPORT_YSCALE"]);
+        assert_eq!(carried.regs.get(Space::Ctx, yscale), (-456.0_f32).to_bits());
+        assert!(!reader.regs.proven(Space::Ctx, yscale));
+    }
+
+    #[test]
+    fn load_pair_visibility_strict_still_invalidates_the_file_on_a_failed_read() {
+        for (unproven, unmapped, unreadable) in [(DATA + 8..DATA + 16, 0..0, 0), (0..0, DATA + 8..DATA + 16, 1)] {
+            let mut reader = fixture(&[1, 55, 2, 66], unproven, unmapped, false);
+            reader.regs.set(Space::Sh, 1, 99);
+            reader.load_pairs(Space::Sh, DATA, 2);
+            assert_eq!(reader.regs.get(Space::Sh, 1), 99);
+            assert!(!reader.regs.proven(Space::Sh, 1));
+            assert!(!reader.regs.proven(Space::Sh, 3));
+            assert!(reader.regs.proven(Space::Ctx, 1));
+            assert_eq!(reader.skips.count("load_pairs_read_unproved"), 0);
+            assert_eq!(reader.skips.count(name::LOAD_PAIRS_UNREADABLE), unreadable);
+        }
+    }
+
+    #[test]
+    fn load_pair_visibility_visible_empty_and_invalid_loads_keep_their_answer() {
+        for carry in [false, true] {
+            let mut reader = fixture(&[1, 55, u32::MAX, 66], 0..0, 0..0, carry);
+            reader.load_pairs(Space::Sh, u64::MAX, 0);
+            assert!(reader.skips.is_empty());
+            reader.load_pairs(Space::Sh, DATA, 1);
+            assert_eq!(reader.regs.get(Space::Sh, 1), 55);
+            assert!(reader.regs.proven(Space::Sh, 1));
+            assert!(reader.skips.is_empty());
+            reader.regs.set(Space::Sh, 1, 99);
+            reader.load_pairs(Space::Sh, DATA, 2);
+            assert_eq!(reader.regs.get(Space::Sh, 1), 99);
+            assert!(reader.regs.proven(Space::Sh, 1));
+            assert_eq!(reader.skips.count(name::REG_BEYOND_FILE), 1);
+        }
+    }
+
+    #[test]
+    fn load_pair_visibility_publication_timeout_carries_and_device_loss_stops() {
+        use crate::gpu::native_frame::submit::name::{STOP_DEVICE_LOST, WAIT_NATIVE_LABEL};
+        let mut reader = fixture(&[1, 55, 2, 66], 0..0, 0..0, true);
+        let ordered = reader.load_pairs_ordered(Err(Stop(WAIT_NATIVE_LABEL))).expect("queue still running");
+        reader.carry_load_pairs(Space::Sh, DATA, 2, true, ordered);
+        assert_eq!(reader.regs.get(Space::Sh, 1), 55);
+        assert_eq!(reader.regs.get(Space::Sh, 2), 66);
+        assert!(!reader.regs.proven(Space::Sh, 1));
+        assert!(!reader.regs.proven(Space::Sh, 2));
+        assert!(reader.regs.proven(Space::Sh, 3));
+        assert_eq!(reader.skips.count("load_pairs_wait_unproven"), 1);
+        assert_eq!(reader.skips.count("load_pairs_read_unproved"), 2);
+        assert!(!reader.abandon);
+        assert_eq!(reader.load_pairs_ordered(Err(Stop(STOP_DEVICE_LOST))), None);
+        assert!(reader.abandon);
+        assert_eq!(reader.stops, [STOP_DEVICE_LOST]);
+    }
+}

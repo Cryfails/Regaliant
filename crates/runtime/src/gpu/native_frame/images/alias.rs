@@ -74,6 +74,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         AliasPlan { backing, versions, layouts: None, device: None, why: None, carry: false, carried: std::cell::Cell::new(0) }
     }
 
+    /// G487 carry, for the files outside `images` that hold a gap of their own (unit N22-KC2: `live/write_claims.rs`): whether this store runs live with the
+    /// proofs of a command's inputs counted, not required, so a reach over bytes no mapping holds is carried with the runs that exist
+    /// (`AliasPlan::carry`, the same fact). Two field reads.
+    pub(in crate::gpu::native_frame) fn carries_gaps(&self) -> bool {
+        self.carrying()
+    }
+
     /// The live provider shares the physical index for reads, remaps,
     /// publication and replacement planning.
     pub(in crate::gpu::native_frame) fn with_resource_alias_plan<T>(
@@ -389,6 +396,31 @@ pub(in crate::gpu::native_frame::images) fn note_gap_carried(site: &str, case: &
     let case = if case.is_empty() { String::new() } else { format!(" case={case}") };
     crate::info!("NFRAME LIVE arena_gap_carried unproven site={site}{case} reach={:#x}+{:#x} {}: {}",
         reach.bytes.base, reach.bytes.len, gap_what(reach), crate::mem::backing_gap_report(reach.bytes));
+}
+
+/// [`note_gap_carried`] for a site that holds bytes and no resource reach (unit N22-KC2): the word of a descriptor no mapping holds, the tail of a
+/// window past the run that exists, the range of a CPU read or a write reservation that has a hole. Same count ([`arena_gap_carried`]), one capped
+/// line for each site (its own cap, so one site cannot use up the lines of another), naming the case and the mapping state behind the first missing byte.
+/// Nothing is read or imported for these bytes: the kernel's map holds no page there, so the game has no byte to give. One relaxed add each.
+pub(in crate::gpu::native_frame) fn note_range_gap_carried(site: &str, case: &str, bytes: GuestRange) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static LINES: [AtomicUsize; 8] = [
+        AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+        AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+    ];
+    GAPS_CARRIED.fetch_add(1, Relaxed);
+    let at = match site {
+        "guest.word" => 0,
+        "visibility.cpu_runs" => 1,
+        "importrule.serve" => 2,
+        "write_claims.reserve" => 3,
+        "resolve.reach" => 4,
+        _ => 5,
+    };
+    if LINES[at].fetch_add(1, Relaxed) >= 24 { return; }
+    let case = if case.is_empty() { String::new() } else { format!(" case={case}") };
+    crate::info!("NFRAME LIVE arena_gap_carried unproven site={site}{case} range={:#x}+{:#x}: {}",
+        bytes.base, bytes.len, crate::mem::backing_gap_report(bytes));
 }
 
 impl AliasPlan<'_> {
@@ -5332,5 +5364,21 @@ mod n22kc_tests {
             assert_eq!(device.cuts(reach(), &[a, b], &mut again), Ok(()));
             assert_eq!((again.len(), device.carried.get()), (1, 0));
         }
+    }
+
+    /// N22-KC2: the carry fact the files outside `images` ask (`carries_gaps`) is the store's own: set by `set_carry`, never with the run-all stand-ins
+    /// on, and the count of a gap that holds bytes only (`note_range_gap_carried`) is the one `arena_gap_carried` reads.
+    #[test]
+    fn n22kc2_the_carry_fact_and_the_count_of_a_range_gap() {
+        let mut images = NativeImages::new();
+        assert!(!images.carries_gaps(), "a store that was not set to carry does not");
+        images.stand.carry = true;
+        assert!(images.carries_gaps());
+        images.stand.on = true;
+        assert!(!images.carries_gaps(), "run-all stand-ins are never carry");
+        let before = arena_gap_carried();
+        note_range_gap_carried("guest.word", "descriptor_word", range(BASE, 4));
+        note_range_gap_carried("a_site_nobody_named", "", range(BASE, 4));
+        assert!(arena_gap_carried() >= before + 2, "each gap is one count, at every site");
     }
 }

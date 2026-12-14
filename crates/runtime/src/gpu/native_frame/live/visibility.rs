@@ -25,6 +25,23 @@ fn map_changed(site: &'static str, range: GuestRange) -> &'static str {
     "cpu_write_mapping_changed"
 }
 
+/// The first byte range of `bytes` that no run of `runs` covers (`None`: the runs cover it, as `covered_backing` says), where the runs are the game's
+/// own, in address order, of one map, each with an allocation. Every other fault of the runs (out of order, overlapping, no allocation, another map, a
+/// run that does not clip) is `why`, the refusal the caller already had. No run at all is one hole over the whole range. Pure.
+fn cpu_hole(bytes: GuestRange, runs: &[Backing], why: &'static str) -> Result<Option<GuestRange>, &'static str> {
+    if runs.is_empty() {
+        return Ok(Some(bytes));
+    }
+    let mut gap = None;
+    // Every gap is taken (`Ok(true)`): the order, the allocation, the map generation and the clip of each run are still checked.
+    super::write_claims::covered_backing_over(bytes, runs, &mut |hole| {
+        gap.get_or_insert(hole);
+        Ok(true)
+    })
+    .map_err(|_| why)?;
+    Ok(gap)
+}
+
 pub(crate) struct Providers {
     pub order: Weak<dyn QueueOrder + Send + Sync>,
     pub cpu: Arc<dyn CpuWriteHistory + Send + Sync>,
@@ -34,14 +51,31 @@ pub(crate) struct Providers {
 enum CpuRuns {
     One(Backing),
     Many(Vec<Backing>),
+    /// G487 carry (unit N22-KC2): the runs that exist inside a range that has bytes no mapping holds (a hole around or between them; none at all when
+    /// nothing in the range is mapped). The game's own bytes are the runs'; the hole is counted (`cpu_runs`) and read by no one.
+    Gap(Vec<Backing>),
 }
 
 impl CpuRuns {
     fn pieces(&self) -> &[Backing] {
         match self {
             Self::One(run) => std::slice::from_ref(run),
-            Self::Many(runs) => runs,
+            Self::Many(runs) | Self::Gap(runs) => runs,
         }
+    }
+
+    /// The answer of `inspect` for the range: over the whole range for the runs that cover it, and for a range with a hole over the bytes of each run
+    /// that exists (a hole has no run and no version to inspect; the runs are in address order and disjoint, as `covered_backing_over` checked).
+    fn inspect(
+        &self, history: &dyn ResourceHistory, access: Access, request: Region,
+    ) -> Result<super::write_claims::OutputList<ReadPiece>, &'static str> {
+        let Self::Gap(runs) = self else { return inspect(history, access, request, self.pieces()) };
+        let mut all = super::write_claims::OutputList::default();
+        for run in runs {
+            let part = Region { bytes: super::write_claims::backing_bytes(*run), ..request };
+            all.append(inspect(history, access, part, std::slice::from_ref(run))?)?;
+        }
+        Ok(all)
     }
 }
 
@@ -66,29 +100,40 @@ impl Providers {
         Ok(())
     }
 
+    /// The runs of the bytes a CPU read asks about. Bytes no mapping holds (a hole around or inside the range, with or without a partially-resident-texture
+    /// aperture over them) are not a refusal under G487 carry (unit N22-KC2, was `arena_gap`): the game has no byte there, so the read is judged over the runs
+    /// that exist and the hole is counted unproven (`note_range_gap_carried`, one count and one capped line, case `non_resident` or `run_gap`). The live
+    /// engine is always carry (`ImageStore::set_carry` at install). Every other check of the runs stays: one map generation, address order, a run
+    /// with an allocation, each run's clip. A range with no run at all has no output to wait for (`CpuRuns::Gap` with no piece).
     fn cpu_runs(&self, arena: &LiveArena, request: Region) -> Result<CpuRuns, &'static str> {
         let bytes = request.bytes;
-        if arena.non_resident(bytes) {
-            return Err("arena_gap");
-        }
+        let non_resident = arena.non_resident(bytes);
         let copies = super::super::copyfresh::global().latest();
-        match self.cpu.capture(bytes) {
-            Ok(mut cursor) => {
-                cursor.run.mark.copies = copies;
-                Ok(CpuRuns::One(cursor.run))
-            }
-            Err(why) => {
-                let generation = self.cpu.generation().0;
-                let mut runs = crate::mem::resource_backing_runs(generation, bytes)
-                    .ok_or_else(|| map_changed("cpu_runs", bytes))?;
-                super::write_claims::covered_backing(bytes, &runs).map_err(|_| why)?;
-                for run in &mut runs {
-                    run.mark.copies = copies;
-                    *run = super::super::cpu_writes::capture_cpu_clip(&*self.cpu, *run)?.run;
+        // Bytes the arena names non-resident have no run to capture as one: the runs that exist are asked for directly.
+        let why = if non_resident {
+            "resource_missing_backing"
+        } else {
+            match self.cpu.capture(bytes) {
+                Ok(mut cursor) => {
+                    cursor.run.mark.copies = copies;
+                    return Ok(CpuRuns::One(cursor.run));
                 }
-                Ok(CpuRuns::Many(runs))
+                Err(why) => why,
             }
+        };
+        let generation = self.cpu.generation().0;
+        let mut runs = crate::mem::resource_backing_runs(generation, bytes)
+            .ok_or_else(|| map_changed("cpu_runs", bytes))?;
+        let gap = cpu_hole(bytes, &runs, why)?;
+        if let Some(hole) = gap {
+            super::super::images::sparse::host::note_range_gap_carried(
+                "visibility.cpu_runs", if non_resident { "non_resident" } else { "run_gap" }, hole);
         }
+        for run in &mut runs {
+            run.mark.copies = copies;
+            *run = super::super::cpu_writes::capture_cpu_clip(&*self.cpu, *run)?.run;
+        }
+        Ok(if gap.is_some() { CpuRuns::Gap(runs) } else { CpuRuns::Many(runs) })
     }
 
     pub(super) fn cpu_read(
@@ -112,7 +157,7 @@ impl Providers {
         self.check_mapping(runs.pieces())?;
         let mut proof = None;
         store.live_history(&mut |history| {
-            proof = Some(inspect(history, access, request, runs.pieces())?);
+            proof = Some(runs.inspect(history, access, request)?);
             Ok(())
         })?;
         let proof = proof.ok_or("resource_missing_contents")?;
@@ -1629,6 +1674,47 @@ mod h1_host_bytes_tests {
 
     fn adopt(history: &mut dyn ResourceHistory, request: Region, runs: &[Backing], replaces: bool) -> usize {
         adopt_host_bytes(history, reader(), request, runs, None, &|_| replaces).len()
+    }
+
+    /// N22-KC2 (was `arena_gap` in `cpu_runs`): a CPU read of a range with bytes no mapping holds is judged over the runs that exist. The hole is found as
+    /// the first range no run covers, in the middle, at the start, at the end, and over the whole range; every other fault of the runs is still the refusal
+    /// (`why`). Must change nothing: a range the runs cover has no hole, and the pieces of a covered read are the whole-range answer.
+    #[test]
+    fn n22kc2_a_cpu_read_over_a_hole_is_judged_over_the_runs_that_exist() {
+        const WHY: &str = "stub_unavailable";
+        let (mut images, cpu) = rig();
+        let history = images.resource_history();
+        let (a, b) = (direct(0x8000, 16, cpu.now()), direct(0x8020, 16, cpu.now()));
+        let whole = range(0x8000, 0x30);
+        assert_eq!(cpu_hole(whole, &[a, b], WHY), Ok(Some(range(0x8010, 16))), "between the runs");
+        assert_eq!(cpu_hole(whole, &[b], WHY), Ok(Some(range(0x8000, 0x20))), "before the first run");
+        assert_eq!(cpu_hole(whole, &[a], WHY), Ok(Some(range(0x8010, 0x20))), "after the last run");
+        assert_eq!(cpu_hole(whole, &[], WHY), Ok(Some(whole)), "no run at all");
+        // Must change nothing: covered ranges have no hole, and a fault of the runs is the refusal the caller had.
+        let covered = [direct(0x8000, 0x20, cpu.now()), direct(0x8020, 0x10, cpu.now())];
+        assert_eq!(cpu_hole(whole, &covered, WHY), Ok(None));
+        assert_eq!(cpu_hole(whole, &[b, a], WHY), Err(WHY), "out of order");
+        let moved = Backing { mark: RangeMark { map: MARK.map + 1, ..MARK }, ..b };
+        assert_eq!(cpu_hole(whole, &[a, moved], WHY), Err(WHY), "a run of another map");
+        let unowned = Backing { allocation: 0, ..b };
+        assert_eq!(cpu_hole(whole, &[a, unowned], WHY), Err(WHY), "a run with no allocation");
+        // The history is asked over each run that exists; the whole range is not covered, as before.
+        let host = Region { resource: Resource::Host, bytes: whole, rect: None, z: None, samples: None };
+        let part = |run: Backing| Region { bytes: run.guest_range(), ..host };
+        for run in [a, b] {
+            assert_eq!(adopt(history, part(run), &[run], false), 1);
+        }
+        assert_eq!(inspect(&*history, reader(), host, &[a, b]).err(), Some("resource_missing_backing"));
+        let pieces = CpuRuns::Gap(vec![a, b]).inspect(&*history, reader(), host).unwrap();
+        assert_eq!(pieces.iter().map(|piece| piece.region.bytes).collect::<Vec<_>>(), [range(0x8000, 16), range(0x8020, 16)]);
+        assert!(CpuRuns::Gap(Vec::new()).inspect(&*history, reader(), host).unwrap().is_empty(), "no run: nothing to inspect");
+        // A range the runs cover is the whole-range answer, from `Many` and from `One` alike.
+        let whole_run = direct(0x8000, 16, cpu.now());
+        let one = Region { bytes: whole_run.guest_range(), ..host };
+        adopt(history, one, &[whole_run], false);
+        let many = CpuRuns::Many(vec![whole_run]).inspect(&*history, reader(), one).unwrap();
+        let single = CpuRuns::One(whole_run).inspect(&*history, reader(), one).unwrap();
+        assert_eq!((many.iter().count(), single.iter().count()), (1, 1));
     }
 
     /// CPU-only bytes read by the GPU: the clip nothing wrote becomes a Host version numbered by the read's own capture, once, and the

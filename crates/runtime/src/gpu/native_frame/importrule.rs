@@ -103,6 +103,35 @@ pub fn serve(class: Class, run_end: u64, end: u64, next: Option<Class>) -> Resul
     }
 }
 
+/// What a request got of the run it starts in under G487 carry (`serve_carrying`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Served {
+    pub class: Class,
+    /// The end of the part of the request the run holds: the request's own end, or the end of the run where the memory after it holds no page.
+    pub end: u64,
+    /// The bytes of the request past that end (no mapping holds them): counted unproven. None: the run holds the whole request.
+    pub gap: Option<super::compute::GuestRange>,
+}
+
+/// [`serve`] under G487 carry (unit N22-KC2): a request that runs past the end of its run into memory no mapping holds is served over the run that
+/// exists, and the gap is counted (`note_range_gap_carried`: one count, one capped line, site `importrule.serve`). Vulkan gives no memory to import for an
+/// unmapped page (VK_EXT_external_memory_host imports host memory that "remains valid and accessible"; there is none), so the window is the run's and the
+/// consumer takes the bytes past it as the hole they are. The caller (`winhost`'s import) cuts its window to `Served::end`.
+///
+/// Must change nothing: a request the run holds, a request that crosses into another class (`import_mixed_protection`: one buffer cannot be made of two
+/// classes), code pages (`import_code_pages`) and a request that runs past a run the window's own bounds cut (the memory after it is mapped, of the same
+/// class: not a hole, the window is too small, `arena_gap` as `serve` names it) answer exactly as `serve` does.
+pub fn serve_carrying(class: Class, run_end: u64, end: u64, next: Option<Class>) -> Result<Served, &'static str> {
+    if end > run_end && next.is_none() {
+        // The run's own class decides first (code is never served), then the gap is the tail past it.
+        let class = serve(class, run_end, run_end, next)?;
+        let gap = super::compute::GuestRange { base: run_end, len: end - run_end };
+        super::images::sparse::host::note_range_gap_carried("importrule.serve", "window_tail", gap);
+        return Ok(Served { class, end: run_end, gap: Some(gap) });
+    }
+    serve(class, run_end, end, next).map(|class| Served { class, end, gap: None })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +307,49 @@ mod tests {
             unsafe {
                 VirtualProtect(base as _, size, PAGE_READWRITE, &mut old);
                 VirtualFree(base as _, 0, MEM_RELEASE);
+            }
+        }
+    }
+    /// N22-KC2: a request that runs past the end of its run into memory nothing maps is served over the run, the gap counted; strict `serve` still names
+    /// `arena_gap`. Must change nothing: a request inside the run, a request into another class, code pages, and a run cut by the window's own bounds
+    /// answer as `serve` does, for every class and every next class.
+    #[test]
+    fn n22kc2_a_request_past_the_run_into_nothing_is_served_to_the_end_of_the_run_and_the_gap_counted() {
+        let vmas = module();
+        let hole = crate::gpu::native_frame::issue::seam::hole::ARENA_GAP;
+        // The flexible memory ends at 0x10c0_0000 and nothing is mapped after it.
+        let (_, e, c) = run_around(&vmas, 0x10b0_0000, 0x10b0_0000, 0x10c0_0000).unwrap();
+        assert_eq!((e, c, class_at(&vmas, e)), (0x10c0_0000, Class::Writable, None));
+        assert_eq!(serve(c, e, 0x10d0_0000, None), Err(hole), "strict: the hole");
+        let before = crate::gpu::native_frame::images::sparse::host::arena_gap_carried();
+        let got = serve_carrying(c, e, 0x10d0_0000, None).unwrap();
+        assert_eq!(got.class, Class::Writable);
+        assert_eq!(got.end, e, "the window is the run's");
+        assert_eq!(got.gap, Some(super::super::compute::GuestRange { base: e, len: 0x10_0000 }));
+        assert!(crate::gpu::native_frame::images::sparse::host::arena_gap_carried() > before, "the gap is counted");
+        // A read-only run followed by nothing is served as a copy of the run, the same way.
+        let (_, ro_end, ro) = run_around(&vmas, 0x1050_0000, 0x1040_0000, 0x1070_0000).unwrap();
+        assert_eq!(serve_carrying(ro, ro_end, ro_end + 0x1000, None).map(|s| (s.class, s.end)), Ok((Class::ReadOnly, ro_end)));
+        // One byte past the run is a gap of one byte.
+        assert_eq!(serve_carrying(c, e, e + 1, None).unwrap().gap, Some(super::super::compute::GuestRange { base: e, len: 1 }));
+        // Must change nothing: code is refused by name whether or not a hole follows; a mixture of classes is refused by name.
+        assert_eq!(serve_carrying(Class::Code, 0x2000, 0x3000, None), Err(IMPORT_CODE_PAGES));
+        assert_eq!(serve_carrying(Class::Code, 0x2000, 0x1000, None), Err(IMPORT_CODE_PAGES));
+        assert_eq!(serve_carrying(Class::ReadOnly, 0x2000, 0x3000, Some(Class::Writable)), Err(IMPORT_MIXED_PROTECTION));
+        assert_eq!(serve_carrying(Class::Writable, 0x2000, 0x3000, Some(Class::Code)), Err(IMPORT_MIXED_PROTECTION));
+        // A run the window's bounds cut (the memory after it is of its own class) is not a hole: `arena_gap` as `serve` names it.
+        assert_eq!(serve_carrying(Class::Writable, 0x2000, 0x3000, Some(Class::Writable)), Err(hole));
+        // Every request the run holds answers as `serve`, with no gap, for every class and next class.
+        for class in [Class::Writable, Class::ReadOnly, Class::Code] {
+            for next in [None, Some(Class::Writable), Some(Class::ReadOnly), Some(Class::Code)] {
+                for end in [0x1000u64, 0x1fff, 0x2000] {
+                    let want = serve(class, 0x2000, end, next);
+                    let got = serve_carrying(class, 0x2000, end, next);
+                    assert_eq!(got.map(|s| s.class), want, "{class:?} {next:?} {end:#x}");
+                    if let Ok(served) = got {
+                        assert_eq!((served.end, served.gap), (end, None), "{class:?} {next:?} {end:#x}");
+                    }
+                }
             }
         }
     }

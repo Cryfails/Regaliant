@@ -92,6 +92,7 @@ pub(crate) use ledger::fiximgc_witnesses as fiximgc_ledger_witnesses;
 pub mod stagingretire;
 mod stagingpool;
 mod partclear;
+mod shadow;
 mod samplemap;
 mod target_spec;
 mod vrsrate;
@@ -1050,6 +1051,8 @@ pub(super) struct NativeImages<D: ImageDiagnostics = NoDiag> {
     color_replacements: Vec<target_spec::ColorReplacement>,
     texture_decode: tsharp::DecodeState,
     depth_bindings: depth_layout::DepthBindings,
+    /// The engine-made images of a form (`images/shadow.rs`, unit N20-DC3): a volume read as 2D, an image read in another class. Empty for every dispatch that names none.
+    shadows: shadow::Shadows,
     sampler_cache: samplercap::SamplerCache,
     contents: ledger::Contents<D>,
     transfers: stagingretire::TransferStaging,
@@ -1391,7 +1394,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let held = self.active.surfaces.get(&self.canon(surface.base))
                 .filter(|entry| entry.image == surface.image)
                 .ok_or("resource_image_inactive")?;
-            if held.sparse.is_some() {
+            if held.sparse.is_some() || held.dense.is_some() {
                 bound = self.resource_bound_ranges(held, reach)?;
             }
         }
@@ -2141,6 +2144,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     fn bind_texture(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> Result<Surface, &'static str> {
+        // A form the engine serves from an image of its own (`ViewForm::Shadow`, `ViewForm::Class`; unit N20-DC3): the T# is bound as its own first, with every check and
+        // record of that bind, and the surface returned is the shadow's, or the class view of the same image (`shadow_serve`).
+        if uses.form.0.is_shadow() {
+            let own = self.bind_texture(io, tsharp, write, uses.with_form(ViewForm::Unset))?;
+            return self.shadow_serve(io, own, tsharp, uses.form.0, write);
+        }
         // A NULL stand-in of an unbound resource (covdesc2t4) names no image: no surface is made, no use declared, no layout changed, nothing entered in the ledger.
         if let Some(null) = null_stand_in(tsharp)? {
             return Ok(null);
@@ -3863,6 +3872,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         self.forget_dispatch_fills();
         self.stamp_staging();
         self.depth_bindings.depth_moves.reap(gate, &self.active.placer);
+        self.shadow_reap(gate);
         // Surfaces over memory an event rewrote (`streamnote`) are retired first; the gate frees them once every queue is done with them.
         self.fresh_flip();
         self.reap_evict(gate);
@@ -3961,7 +3971,7 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
         {
             crate::warn!("native images: replay sparse binds at teardown: {why}");
         }
-        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.depth_bindings.prt_scratch.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
+        if self.transfers.scratch.is_none() && self.depth_bindings.depth_moves.is_empty() && self.depth_bindings.prt_scratch.is_empty() && self.shadows.is_empty() && self.sparse.discarded.is_empty() && self.active.surfaces.is_empty() && self.contents.parked.is_empty() && self.retirement.graveyard.is_empty() && self.retirement.doomed.is_empty() && self.depth_bindings.lent.is_empty() && self.sampler_cache.samplers.is_empty() && self.sampler_cache.sampler_states.is_empty() && self.transfers.staging.is_empty() && self.stand.side.is_empty() && self.active.placer.is_empty() {
             return;
         }
         // Device objects exist only in a store that made one (`device`): a store that holds entries and made none holds handles no device
@@ -3975,6 +3985,7 @@ impl<D: ImageDiagnostics> Drop for NativeImages<D> {
             c.wait_idle();
             self.depth_bindings.depth_moves.free(&self.active.placer);
             self.depth_bindings.prt_scratch.free(&self.active.placer);
+            self.shadow_free_all(c);
             let mut sides: Vec<Entry> = self.stand.side.drain().map(|(_, sd)| sd.entry).collect();
             sides.extend(self.depth_bindings.lent.entries());
             for e in self.retirement.graveyard.drain(..).chain(self.retirement.doomed.drain(..).map(|d| d.0)).chain(self.contents.parked.drain().flat_map(|(_, v)| v.into_iter().map(|p| p.e))).chain(sides).chain(self.active.surfaces.drain().map(|(_, e)| e)) {

@@ -44,6 +44,368 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::HMODULE;
 
+pub(crate) mod dlss;
+pub(crate) mod fsr;
+pub(crate) mod xess;
+
+use super::native_frame::resource::{Batch, ImageId, Phase, QueueOrder, VersionId};
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub(crate) const NATIVE_INPUT_UNAVAILABLE: &str = "native_upscaler_input_unavailable";
+pub(crate) const NATIVE_DEVICE_UNAVAILABLE: &str = "native_upscaler_device_unavailable";
+pub(crate) const NATIVE_EVALUATION_DISABLED: &str = "native_upscaler_evaluation_disabled";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Quality {
+    NativeAa,
+    Quality,
+    Balanced,
+    Performance,
+    UltraPerformance,
+}
+
+impl Quality {
+    pub(crate) fn from_choice(choice: u32) -> Option<Self> {
+        [Self::NativeAa, Self::Quality, Self::Balanced, Self::Performance, Self::UltraPerformance]
+            .get(choice as usize).copied()
+    }
+}
+
+/// A native image binding whose allocation and view are pinned by the owner.
+/// The producer supplies the exact published version and orders access before
+/// admitting the frame. Format and layout checks alone cannot prove contents.
+pub(crate) struct TemporalImage {
+    pub(crate) id: ImageId,
+    pub(crate) version: VersionId,
+    pub(crate) image: vk::Image,
+    pub(crate) view: vk::ImageView,
+    pub(crate) extent: vk::Extent2D,
+    pub(crate) subresource: vk::ImageSubresourceRange,
+    pub(crate) format: vk::Format,
+    pub(crate) layout: vk::ImageLayout,
+    /// Producer completion, when this version comes from a native GPU batch.
+    /// None for the unused SDK destination or a completed host initialization.
+    pub(crate) producer_batch: Option<Batch>,
+    pub(crate) _lease: Arc<dyn Send + Sync>,
+}
+
+impl TemporalImage {
+    fn fits(&self, rect: vk::Rect2D, aspect: vk::ImageAspectFlags, layout: vk::ImageLayout) -> bool {
+        let Ok(x) = u32::try_from(rect.offset.x) else { return false };
+        let Ok(y) = u32::try_from(rect.offset.y) else { return false };
+        self.image != vk::Image::null() && self.view != vk::ImageView::null()
+            && self.subresource.aspect_mask == aspect && self.subresource.level_count == 1
+            && self.subresource.layer_count == 1 && self.layout == layout
+            && rect.extent.width > 0 && rect.extent.height > 0
+            && x.checked_add(rect.extent.width).is_some_and(|end| end <= self.extent.width)
+            && y.checked_add(rect.extent.height).is_some_and(|end| end <= self.extent.height)
+    }
+}
+
+pub(crate) type Matrix = [[f32; 4]; 4];
+
+/// Matrices are row-major, using row vectors, with no projection jitter.
+pub(crate) struct CameraSample {
+    pub(crate) frame: NonZeroU64,
+    pub(crate) view_to_clip: Matrix,
+    pub(crate) clip_to_view: Matrix,
+    pub(crate) world_to_view: Matrix,
+    pub(crate) view_to_world: Matrix,
+    pub(crate) position: [f32; 3],
+    pub(crate) up: [f32; 3],
+    pub(crate) right: [f32; 3],
+    pub(crate) forward: [f32; 3],
+}
+
+impl CameraSample {
+    fn valid(&self) -> bool {
+        [&self.view_to_clip, &self.clip_to_view, &self.world_to_view, &self.view_to_world]
+            .iter().all(|m| m.iter().all(|row| {
+                row.iter().all(|x| x.is_finite()) && row.iter().any(|&x| x != 0.0)
+            }))
+            && self.position.iter().all(|x| x.is_finite())
+            && [&self.up, &self.right, &self.forward].iter()
+                .all(|axis| axis.iter().all(|x| x.is_finite()) && axis.iter().any(|&x| x != 0.0))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Projection {
+    Perspective,
+    Orthographic,
+}
+
+pub(crate) struct TemporalCamera {
+    pub(crate) current: CameraSample,
+    pub(crate) previous: Option<CameraSample>,
+    pub(crate) projection: Projection,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
+    pub(crate) vertical_fov_radians: f32,
+    pub(crate) aspect: f32,
+    pub(crate) view_units_to_meters: f32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MotionUnits {
+    ScreenFraction,
+    RenderPixels,
+}
+
+/// X increases right and Y increases down. The input producer certifies moving
+/// surfaces as well as camera motion before supplying this convention.
+pub(crate) struct MotionConvention {
+    pub(crate) units: MotionUnits,
+    pub(crate) current_minus_previous: bool,
+    pub(crate) jittered: bool,
+}
+
+impl MotionConvention {
+    fn scale(&self, target: MotionUnits, size: vk::Extent2D) -> [f32; 2] {
+        let direction = if self.current_minus_previous { -1.0 } else { 1.0 };
+        let dimensions = [size.width as f32, size.height as f32];
+        match (self.units, target) {
+            (MotionUnits::ScreenFraction, MotionUnits::RenderPixels) => dimensions.map(|n| direction * n),
+            (MotionUnits::RenderPixels, MotionUnits::ScreenFraction) => dimensions.map(|n| direction / n),
+            _ => [direction; 2],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HistoryReset {
+    FirstFrame,
+    CameraCut,
+    Teleport,
+    Loading,
+    ExtentChange,
+    DeviceChange,
+    ModeChange,
+    ContinuityLost,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ColorSpace {
+    LinearHdr,
+    Srgb,
+    Pq,
+}
+
+#[derive(Default)]
+pub(crate) struct TemporalMasks {
+    pub(crate) reactive: Option<TemporalImage>,
+    pub(crate) transparency: Option<TemporalImage>,
+    pub(crate) bias_current_color: Option<TemporalImage>,
+    pub(crate) responsive: Option<TemporalImage>,
+}
+
+/// PC2/PC3/PC4/PC7 assemble one real frame per eligible view. This describes
+/// the SDK's visual input and output, not a destination observable by the game.
+pub(crate) struct TemporalFrame {
+    pub(crate) view: NonZeroU64,
+    pub(crate) rendered_frame: NonZeroU64,
+    pub(crate) resource_generation: NonZeroU64,
+    pub(crate) device_generation: NonZeroU64,
+    pub(crate) render: vk::Rect2D,
+    pub(crate) output: vk::Rect2D,
+    pub(crate) color: TemporalImage,
+    pub(crate) depth: TemporalImage,
+    pub(crate) motion: TemporalImage,
+    pub(crate) exposure: TemporalImage,
+    pub(crate) target: TemporalImage,
+    pub(crate) masks: TemporalMasks,
+    pub(crate) camera: TemporalCamera,
+    pub(crate) reversed_depth: bool,
+    pub(crate) jitter_pixels: [f32; 2],
+    pub(crate) elapsed: Duration,
+    pub(crate) color_space: ColorSpace,
+    pub(crate) pre_exposure: f32,
+    pub(crate) motion_convention: MotionConvention,
+    pub(crate) reset: Option<HistoryReset>,
+}
+
+impl TemporalFrame {
+    fn validate(&self, quality: Quality) -> Result<(), &'static str> {
+        use vk::{Format as F, ImageAspectFlags as A, ImageLayout as L};
+        if self.color_space != ColorSpace::LinearHdr || !positive(self.pre_exposure) {
+            return Err("native_upscaler_color_contract_invalid");
+        }
+        if self.camera.current.frame != self.rendered_frame || !self.camera.current.valid()
+            || self.camera.previous.as_ref().is_some_and(|prev| {
+                prev.frame >= self.rendered_frame || !prev.valid()
+            })
+            || (self.reset.is_none() && (self.camera.previous.is_none() || self.elapsed.is_zero()))
+            || !positive(self.camera.near) || !positive(self.camera.far)
+            || self.camera.far <= self.camera.near
+            || !positive(self.camera.aspect) || !positive(self.camera.view_units_to_meters)
+            || (self.camera.projection == Projection::Perspective
+                && (!positive(self.camera.vertical_fov_radians)
+                    || self.camera.vertical_fov_radians >= std::f32::consts::PI))
+            || !self.jitter_pixels.iter().all(|x| x.is_finite())
+        {
+            return Err("native_upscaler_view_contract_invalid");
+        }
+        let read = L::SHADER_READ_ONLY_OPTIMAL;
+        let masks = [&self.masks.reactive, &self.masks.transparency,
+            &self.masks.bias_current_color, &self.masks.responsive];
+        if self.color.format != F::R16G16B16A16_SFLOAT || !self.color.fits(self.render, A::COLOR, read)
+            || !matches!(self.depth.format, F::D16_UNORM | F::D32_SFLOAT | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT)
+            || !self.depth.fits(self.render, A::DEPTH, read)
+            || self.motion.format != F::R16G16_SFLOAT || !self.motion.fits(self.render, A::COLOR, read)
+            || self.exposure.format != F::R32_SFLOAT
+            || self.exposure.extent != (vk::Extent2D { width: 1, height: 1 })
+            || !self.exposure.fits(vk::Rect2D { offset: vk::Offset2D::default(), extent: self.exposure.extent }, A::COLOR, read)
+            || self.target.format != F::R16G16B16A16_SFLOAT || !self.target.fits(self.output, A::COLOR, L::GENERAL)
+            || masks.iter().filter_map(|mask| mask.as_ref()).any(|mask| {
+                mask.format != F::R8_UNORM || !mask.fits(self.render, A::COLOR, read)
+            })
+            || [&self.color, &self.depth, &self.motion, &self.exposure].into_iter()
+                .chain(masks.iter().filter_map(|mask| mask.as_ref()))
+                .any(|source| self.target.image == source.image || self.target.id == source.id)
+            || self.render.extent.width > self.output.extent.width
+            || self.render.extent.height > self.output.extent.height
+            || (quality == Quality::NativeAa && self.render.extent != self.output.extent)
+        {
+            return Err("native_upscaler_image_contract_invalid");
+        }
+        Ok(())
+    }
+}
+
+fn positive(x: f32) -> bool {
+    x.is_finite() && x > 0.0
+}
+
+pub(crate) enum PreparedTemporal<'a> {
+    Dlss(dlss::Parameters<'a>),
+    Fsr(fsr::Parameters<'a>),
+    Xess(xess::Parameters<'a>),
+}
+
+/// Per-native-device admission. No context or reference renderer state is
+/// created when the host starts this service or when the player requests a mode.
+pub(crate) struct NativeTemporal {
+    supported: u8,
+}
+
+impl NativeTemporal {
+    pub(crate) fn new(supported: u8) -> Self {
+        Self { supported }
+    }
+
+    pub(crate) fn prepare<'a>(
+        &self, kind: Kind, quality: Quality, frame: Option<&'a TemporalFrame>,
+    ) -> Result<PreparedTemporal<'a>, &'static str> {
+        if kind == Kind::Off {
+            return Err("native_upscaler_not_requested");
+        }
+        if self.supported & kind.support_bit() == 0 {
+            return Err(NATIVE_DEVICE_UNAVAILABLE);
+        }
+        let frame = frame.ok_or(NATIVE_INPUT_UNAVAILABLE)?;
+        frame.validate(quality)?;
+        match kind {
+            Kind::Dlss => dlss::prepare(frame, quality).map(PreparedTemporal::Dlss),
+            Kind::Fsr => fsr::prepare(frame, quality).map(PreparedTemporal::Fsr),
+            Kind::Xess => xess::prepare(frame, quality).map(PreparedTemporal::Xess),
+            Kind::Off => Err("native_upscaler_not_requested"),
+        }
+    }
+
+    pub(crate) fn evaluate(
+        &self, kind: Kind, quality: Quality, frame: Option<&TemporalFrame>,
+    ) -> Result<std::convert::Infallible, &'static str> {
+        self.prepare(kind, quality, frame)?;
+        // Phase A has no Vulkan evaluation, and can never publish an SDK image.
+        Err(NATIVE_EVALUATION_DISABLED)
+    }
+}
+
+/// Owns one evaluated native context and the images it still uses. A mode
+/// switch moves the old context here until QueueOrder sees real completion.
+/// Record a use only after successful GPU submission. Repeated presents have
+/// no submission and never update this history.
+pub(crate) struct TemporalContext<C> {
+    pub(crate) context: C,
+    last: Option<HistoryKey>,
+    pending: Vec<(Batch, TemporalFrame)>,
+}
+
+#[derive(Clone, Copy)]
+struct HistoryKey {
+    view: NonZeroU64,
+    frame: NonZeroU64,
+    resources: NonZeroU64,
+    device: NonZeroU64,
+    render: vk::Rect2D,
+    output: vk::Rect2D,
+}
+
+impl<C> TemporalContext<C> {
+    pub(crate) fn new(context: C) -> Self {
+        Self { context, last: None, pending: Vec::new() }
+    }
+
+    fn history_reset(&self, frame: &TemporalFrame) -> Result<Option<HistoryReset>, &'static str> {
+        let Some(last) = self.last else { return Ok(frame.reset.or(Some(HistoryReset::FirstFrame))) };
+        if last.view != frame.view {
+            return Err("native_upscaler_view_mismatch");
+        }
+        if frame.rendered_frame <= last.frame {
+            return Err("native_upscaler_frame_already_seen");
+        }
+        Ok(frame.reset
+            .or_else(|| (last.device != frame.device_generation).then_some(HistoryReset::DeviceChange))
+            .or_else(|| (last.render != frame.render || last.output != frame.output).then_some(HistoryReset::ExtentChange))
+            .or_else(|| (last.resources != frame.resource_generation
+                || frame.camera.previous.as_ref().map(|prev| prev.frame) != Some(last.frame))
+                .then_some(HistoryReset::ContinuityLost)))
+    }
+
+    /// The recorder reports success with the real ordered submission batch.
+    /// Dropping an unsubmitted recording leaves history and SDK retirement alone.
+    pub(crate) fn begin(&mut self, mut frame: TemporalFrame) -> Result<TemporalUse<'_, C>, &'static str> {
+        frame.reset = self.history_reset(&frame)?;
+        Ok(TemporalUse { view: self, frame })
+    }
+
+    fn submitted(&mut self, frame: TemporalFrame, completion: Batch) {
+        self.last = Some(HistoryKey {
+            view: frame.view, frame: frame.rendered_frame, resources: frame.resource_generation,
+            device: frame.device_generation, render: frame.render, output: frame.output,
+        });
+        self.pending.push((completion, frame));
+    }
+
+    /// Never flush or wait. Unknown batch status keeps the resources live.
+    /// Drop a retired context only when this returns true.
+    pub(crate) fn reap_completed(&mut self, order: &impl QueueOrder) -> bool {
+        self.pending.retain(|(batch, _)| !matches!(order.phase(*batch), Ok(Phase::Completed)));
+        self.pending.is_empty()
+    }
+}
+
+pub(crate) struct TemporalUse<'a, C> {
+    view: &'a mut TemporalContext<C>,
+    frame: TemporalFrame,
+}
+
+impl<C> TemporalUse<'_, C> {
+    pub(crate) fn frame(&self) -> &TemporalFrame {
+        &self.frame
+    }
+
+    pub(crate) fn record_parts(&mut self) -> (&mut C, &TemporalFrame) {
+        (&mut self.view.context, &self.frame)
+    }
+
+    pub(crate) fn submitted(self, completion: Batch) {
+        self.view.submitted(self.frame, completion);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Off = 0,
@@ -2661,6 +3023,116 @@ fn fsr_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temporal_fixture() -> TemporalFrame {
+        use vk::{Format as F, ImageAspectFlags as A, ImageLayout as L};
+        use vk::Handle;
+        let size = vk::Extent2D { width: 1280, height: 720 };
+        let rect = vk::Rect2D { extent: size, ..Default::default() };
+        let image = |n, extent, format, aspect, layout| TemporalImage {
+            id: ImageId { logical: n, incarnation: 1 }, version: VersionId(n),
+            image: vk::Image::from_raw(n), view: vk::ImageView::from_raw(n),
+            extent, format, layout, producer_batch: None,
+            subresource: vk::ImageSubresourceRange {
+                aspect_mask: aspect, level_count: 1, layer_count: 1, ..Default::default()
+            },
+            _lease: Arc::new(()),
+        };
+        let read = L::SHADER_READ_ONLY_OPTIMAL;
+        let one = NonZeroU64::MIN;
+        let transform = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 }));
+        TemporalFrame {
+            view: one, rendered_frame: one, resource_generation: one, device_generation: one,
+            render: rect, output: rect,
+            color: image(1, size, F::R16G16B16A16_SFLOAT, A::COLOR, read),
+            depth: image(2, size, F::D32_SFLOAT, A::DEPTH, read),
+            motion: image(3, size, F::R16G16_SFLOAT, A::COLOR, read),
+            exposure: image(4, vk::Extent2D { width: 1, height: 1 }, F::R32_SFLOAT, A::COLOR, read),
+            target: image(5, size, F::R16G16B16A16_SFLOAT, A::COLOR, L::GENERAL),
+            masks: TemporalMasks::default(),
+            camera: TemporalCamera {
+                current: CameraSample {
+                    frame: one, view_to_clip: transform, clip_to_view: transform,
+                    world_to_view: transform, view_to_world: transform,
+                    position: [0.0; 3], up: [0.0, 1.0, 0.0], right: [1.0, 0.0, 0.0], forward: [0.0, 0.0, 1.0],
+                },
+                previous: None, projection: Projection::Perspective, near: 0.1, far: 700.0,
+                vertical_fov_radians: 0.8, aspect: 16.0 / 9.0, view_units_to_meters: 1.0,
+            },
+            reversed_depth: true, jitter_pixels: [0.25, -0.375], elapsed: Duration::from_millis(17),
+            color_space: ColorSpace::LinearHdr, pre_exposure: 0.4,
+            motion_convention: MotionConvention {
+                units: MotionUnits::ScreenFraction, current_minus_previous: true, jittered: false,
+            },
+            reset: Some(HistoryReset::FirstFrame),
+        }
+    }
+
+    #[test]
+    fn native_temporal_adapters_share_real_inputs_and_evaluation_refuses() {
+        let sdk = NativeTemporal::new(Kind::Dlss.support_bit() | Kind::Fsr.support_bit() | Kind::Xess.support_bit());
+        let mut frame = temporal_fixture();
+        let mode = Quality::from_choice(0).unwrap();
+        let shared = Some(&frame);
+        let PreparedTemporal::Dlss(dlss) = sdk.prepare(Kind::Dlss, mode, shared).unwrap() else { panic!("DLSS parameters") };
+        let PreparedTemporal::Fsr(fsr) = sdk.prepare(Kind::Fsr, mode, shared).unwrap() else { panic!("FSR parameters") };
+        let PreparedTemporal::Xess(xess) = sdk.prepare(Kind::Xess, mode, shared).unwrap() else { panic!("XeSS parameters") };
+        assert_eq!((dlss.mode, fsr.quality, xess.quality), (6, 0, 106));
+        assert_eq!(dlss.motion_scale, [-1.0, -1.0]);
+        assert_eq!(fsr.motion_scale, [-1280.0, -720.0]);
+        assert_eq!(xess.velocity_scale, fsr.motion_scale);
+        assert!((fsr.elapsed_ms - 17.0).abs() < 0.001);
+        assert!(dlss.clip_to_prev_clip.is_none());
+        assert!(std::ptr::eq(dlss.frame, fsr.frame) && std::ptr::eq(fsr.frame, xess.frame));
+        for kind in [Kind::Dlss, Kind::Fsr, Kind::Xess] {
+            assert_eq!(sdk.evaluate(kind, mode, None), Err(NATIVE_INPUT_UNAVAILABLE));
+            assert_eq!(sdk.evaluate(kind, mode, shared), Err(NATIVE_EVALUATION_DISABLED));
+        }
+        frame.jitter_pixels[0] = 0.6;
+        assert_eq!(sdk.evaluate(Kind::Xess, mode, Some(&frame)), Err("native_xess_jitter_out_of_range"));
+        frame.target.image = frame.color.image;
+        assert_eq!(sdk.evaluate(Kind::Fsr, mode, Some(&frame)), Err("native_upscaler_image_contract_invalid"));
+        assert_eq!(NativeTemporal::new(0).evaluate(Kind::Fsr, mode, Some(&frame)), Err(NATIVE_DEVICE_UNAVAILABLE));
+    }
+
+    #[test]
+    fn native_temporal_history_advances_only_on_submission_and_pins_until_completion() {
+        use super::super::native_frame::{
+            resource::{Access, Dependency, Operation, Timeline},
+            submit::{Stop, pending::ReadRefusal},
+        };
+        struct Completion(Option<Batch>);
+        impl QueueOrder for Completion {
+            fn phase(&self, batch: Batch) -> Result<Phase, Stop> {
+                if self.0 == Some(batch) { Ok(Phase::Completed) } else { Err(Stop("not_observed")) }
+            }
+            fn dependency(&self, _: Operation, _: Access) -> Result<Dependency, Stop> {
+                panic!("retirement does not schedule work")
+            }
+            fn advance(&self, _: Batch, _: Access) -> Result<Dependency, Stop> {
+                panic!("retirement does not wait")
+            }
+            fn pending_word(&self, _: Access, _: super::super::native_frame::compute::GuestRange, _: ReadRefusal) -> Result<Dependency, Stop> {
+                panic!("retirement only observes completed batches")
+            }
+        }
+        let mut context = TemporalContext::new(());
+        let mut frame = temporal_fixture();
+        frame.reset = None;
+        assert_eq!(context.begin(frame).unwrap().frame().reset, Some(HistoryReset::FirstFrame));
+        // The preceding recording was abandoned. Recording the same frame is legal.
+        let frame = temporal_fixture();
+        let lease = Arc::downgrade(&frame.color._lease);
+        let submission = Batch { timeline: Timeline::Queue(0), value: 1 };
+        context.begin(frame).unwrap().submitted(submission);
+        assert!(matches!(context.begin(temporal_fixture()), Err("native_upscaler_frame_already_seen")));
+        assert!(!context.reap_completed(&Completion(None)));
+        assert!(lease.upgrade().is_some());
+        let other_queue = Batch { timeline: Timeline::Queue(1), ..submission };
+        assert!(!context.reap_completed(&Completion(Some(other_queue))));
+        assert!(context.reap_completed(&Completion(Some(submission))));
+        assert!(lease.upgrade().is_none());
+    }
 
     #[test]
     fn native_output_sdk_probe_keeps_support_separate_from_device_features() {

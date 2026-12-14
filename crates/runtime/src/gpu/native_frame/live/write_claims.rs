@@ -1000,8 +1000,9 @@ impl WriteClaims for SpineRecorder {
         } else {
             for write in &mut out[at..] {
                 let region = write.store.region;
-                if matches!(write.backing.storage, Storage::Direct(_))
-                    && let Resource::Buffer(buffer) | Resource::Metadata(buffer) = region.resource
+                // Direct and owned backing both: the imported window and the
+                // recorded backing identify the destination, not the kind.
+                if let Resource::Buffer(buffer) | Resource::Metadata(buffer) = region.resource
                     && self.arena.is_cpu_destination(region.bytes, buffer)
                 {
                     write.host_destination = Some(region.bytes);

@@ -7,7 +7,7 @@ use super::super::{
     resource::{
         Access, Backing, Blocker, ClearValue, Content, CpuWriteHistory, Dependency, Destination, Evidence,
         LookupValidation, Operation, Producer, QueueOrder, RecordedWrite, Region, Resource,
-        ResourceHistory, Storage, UnresolvedDestination, VerifiedWrites, VersionId, Visibility,
+        ResourceHistory, UnresolvedDestination, VerifiedWrites, VersionId, Visibility,
         WriteCursor, checked_end,
     },
 };
@@ -56,22 +56,24 @@ impl Providers {
     }
 
     fn cpu_runs(&self, arena: &LiveArena, request: Region) -> Result<CpuRuns, &'static str> {
-        match self.cpu.capture(request.bytes) {
-            Ok(cursor) => Ok(CpuRuns::One(cursor.run)),
+        let bytes = request.bytes;
+        if arena.non_resident(bytes) {
+            return Err("arena_gap");
+        }
+        let copies = super::super::copyfresh::global().latest();
+        match self.cpu.capture(bytes) {
+            Ok(mut cursor) => {
+                cursor.run.mark.copies = copies;
+                Ok(CpuRuns::One(cursor.run))
+            }
             Err(why) => {
-                let mut runs = Vec::new();
-                self.store()?
-                    .lock_images()
-                    .0
-                    .with_aliases(&mut |aliases| {
-                        aliases.resident(arena, request, &mut |_, backing| {
-                            runs.try_reserve(1).map_err(|_| "resource_read_memory")?;
-                            runs.push(backing);
-                            Ok(())
-                        })
-                    })
-                    .map_err(|_| why)?;
-                super::write_claims::covered_backing(request.bytes, &runs)?;
+                let generation = self.cpu.generation().0;
+                let mut runs = crate::mem::resource_backing_runs(generation, bytes).ok_or("cpu_write_mapping_changed")?;
+                super::write_claims::covered_backing(bytes, &runs).map_err(|_| why)?;
+                for run in &mut runs {
+                    run.mark.copies = copies;
+                    *run = super::super::cpu_writes::capture_cpu_clip(&*self.cpu, *run)?.run;
+                }
                 Ok(CpuRuns::Many(runs))
             }
         }
@@ -107,8 +109,15 @@ impl Providers {
                 return Err("cpu_readback_writer_unproven");
             }
         }
-        // Select once. Completing a batch must not switch this read to a
-        // replacement writer or use an unrelated submission's bytes.
+        // Verify every piece before starting a wait. A disjoint alias or
+        // an unbound output cannot be read through a different host view.
+        for piece in proof.iter().filter(|piece| piece.writer.is_some()) {
+            let source = piece.cpu_destination.ok_or("cpu_readback_unpublished")?.backing();
+            if source.allocation != piece.backing.allocation || source.storage != piece.backing.storage {
+                return Err("cpu_readback_source_changed");
+            }
+        }
+        // Select once. Completing a batch cannot replace the source of this read.
         for piece in proof.iter() {
             if let Some(writer) = piece.writer {
                 let bytes = piece.region.bytes;
@@ -366,10 +375,28 @@ impl Visibility for QueueArena<'_> {
     ) -> Result<(), &'static str> {
         let providers = self.inner.resource_providers()?;
         let store = providers.store()?;
-        validate_resolution(previous, &resolved, providers.cpu.generation().0)?;
         // A compares the original descriptor generation, inputs and current
         // blocker under the store lock before replacing that one occurrence.
-        store.live_history(&mut |history| history.narrow(previous, resolved.clone()))
+        let (runs, aliases) = match &resolved {
+            Destination::Allocation { runs, aliases, .. } | Destination::Exact { runs, aliases, .. } => (runs, aliases),
+            Destination::Unbounded => return Err("resource_destination_unbounded"),
+        };
+        let map = providers.cpu.generation().0;
+        validate_resolution(previous, &resolved, map)?;
+        let current = crate::mem::resource_backing_aliases(map, runs)?;
+        if current.len() != aliases.len()
+            || current.iter().any(|run| !aliases.iter().any(|alias| {
+                run.allocation == alias.allocation && run.storage == alias.storage
+            }))
+        {
+            return Err("resource_alias_unproven");
+        }
+        store.live_history(&mut |history| {
+            if providers.cpu.generation().0 != map { return Err("cpu_write_mapping_changed"); }
+            history.narrow(previous, resolved.clone())
+        })?;
+        store.refresh_destinations(|at| at == previous.at);
+        Ok(())
     }
 
     fn indirect(
@@ -449,7 +476,8 @@ impl LiveShared {
                 CpuChange::Remapped { old, .. } => {
                     let bytes = super::super::resolve::backing_bytes(old);
                     let mark = super::super::issue::seam::RangeMark { map: generation.0, ..old.mark };
-                    let after = super::super::cpu_writes::direct_cpu_clips(bytes, mark)?;
+                    let after = crate::mem::resource_backing_runs(mark.map, bytes)
+                        .ok_or("cpu_write_mapping_changed")?;
                     let mut images = self.lock_images();
                     if let super::StoredImages::Native(native) = &mut images.0 {
                         native.remap_resource_backing(bytes, &[old], &after)?;
@@ -492,6 +520,24 @@ impl LiveShared {
         cause: UnresolvedDestination,
     ) -> Result<(), &'static str> {
         self.live_history(&mut |history| history.block(Blocker::Possible(cause.clone())))
+    }
+
+    /// Re-read the remaining possible stores of booked destinations from the
+    /// resource history, then install them in the book. The two locks are
+    /// never held together. The refresh guard keeps a slower, older read from
+    /// replacing a newer one.
+    pub(super) fn refresh_destinations(&self, affected: impl Fn(super::At) -> bool) {
+        if !self.book.has_destination_writers() { return; }
+        let _serial = self.book.refresh_guard();
+        let ats = self.book.destination_ats(affected);
+        if ats.is_empty() { return; }
+        let mut fresh = Vec::with_capacity(ats.len());
+        let _ = self.live_history(&mut |history| {
+            fresh.clear();
+            fresh.extend(ats.iter().map(|&at| (at, history.destination_runs(at, None))));
+            Ok(())
+        });
+        self.book.install_destinations(fresh);
     }
 
     pub(crate) fn publish_claims(
@@ -564,11 +610,9 @@ impl LiveShared {
                             if backing.mapping() != generation {
                                 return Err("cpu_write_mapping_changed");
                             }
-                            if matches!(backing.storage, Storage::Direct(_)) {
-                                super::super::cpu_writes::revalidate_cpu_clip(
-                                    &*providers.cpu, WriteCursor { run: backing }, region.bytes,
-                                )?;
-                            }
+                            super::super::cpu_writes::revalidate_cpu_clip(
+                                &*providers.cpu, WriteCursor { run: backing }, region.bytes,
+                            )?;
                             aliases.cuts(region, &[backing], &mut current)?;
                         }
                         Ok(())
@@ -596,6 +640,9 @@ impl LiveShared {
                     Ok(())
                         if writes.is_empty() && ids.len().checked_sub(first_id) == Some(count) =>
                     {
+                        self.refresh_destinations(|at| {
+                            at.queue == op.at.queue && at.seq < op.at.seq && at.submit <= op.at.submit
+                        });
                         self.words.replace_recorded(replacements.iter().copied(), || {
                             crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire)
                         });

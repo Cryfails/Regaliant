@@ -24,12 +24,7 @@ impl CpuWriteHistory for CpuWrites {
         let generation = self.generation();
         let (mut run, views) = mem.cpu_write_views(bytes, generation)?;
         let _reset = windows::query_guard();
-        let mut pages = Vec::new();
-        for &(view, _) in &views {
-            mem::native_take_under_guard(view.base, view.len, &mut pages, 7)
-                .ok_or("cpu_writes_windows_unavailable")?;
-            pages.clear();
-        }
+        windows::take_views(&views)?;
         if self.generation() != generation {
             return Err("cpu_write_mapping_changed");
         }
@@ -86,12 +81,7 @@ impl CpuWriteHistory for CpuWrites {
             }
 
             let _reset = windows::query_guard();
-            let mut pages = Vec::new();
-            for &(view, _) in &views {
-                mem::native_take_under_guard(view.base, view.len, &mut pages, 7)
-                    .ok_or("cpu_writes_windows_unavailable")?;
-                pages.clear();
-            }
+            windows::take_views(&views)?;
             let (stamp, exact, dirty) = windows::changes_since(cursor.run.watch, &ranges)?;
             if self.generation() != generation {
                 return Err("cpu_write_mapping_changed");

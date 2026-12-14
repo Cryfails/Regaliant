@@ -4777,20 +4777,51 @@ impl LiveShared {
             self.cut_fresh();
             return None;
         }
-        let mut b = self.book.write();
-        self.publish_into(&mut b, delta, slot, spine)
+        // Read the history before the book is taken: the image store and the
+        // book are never held together.
+        let planned = self.plan_destinations(delta);
+        let booked = planned.is_some().then(|| delta.destination_set.map(|(at, _)| at)).flatten();
+        let fed = {
+            let mut b = self.book.write();
+            self.publish_into(&mut b, delta, slot, spine, planned)
+        };
+        // A narrowing may have finished between the read and the install.
+        if let Some(booked) = booked {
+            self.refresh_destinations(|at| at == booked);
+        }
+        fed
+    }
+
+    /// The remaining possible stores of a command booked with its complete
+    /// output list, when the call raised exactly that one unknown writer.
+    fn plan_destinations(&self, delta: &Unrun) -> Option<Option<Vec<super::resource::Backing>>> {
+        let (at, outputs) = delta.destination_set?;
+        if delta.unknown != 1 || delta.ranged != 0 { return None; }
+        self.destination_runs(at, Some(outputs)).ok()
     }
 
     /// `publish` with the book's write lock held by the caller.
-    fn publish_into(&self, book: &mut Unrun, delta: &Unrun, slot: usize, spine: &Spine) -> Option<Fed2> {
+    fn publish_into(
+        &self, book: &mut Unrun, delta: &Unrun, slot: usize, spine: &Spine,
+        planned: Option<Option<Vec<super::resource::Backing>>>,
+    ) -> Option<Fed2> {
         let fresh = self.arena.take_fresh();
         let unknown = delta.unknown > 0 || delta.ranged > 0;
         let noted = !delta.log.is_empty() || unknown;
         let stamp = noted.then(|| spine.next_rseq());
+        let tracked = if let (Some((at, _)), Some(stamp), Some(runs)) = (delta.destination_set, stamp, planned)
+            && !book.destinations.contains_key(&at)
+        {
+            self.book.mark_destinations(true);
+            book.destinations.insert(at, super::issue::seam::LiveDestination { stamp, slot, runs });
+            true
+        } else {
+            false
+        };
         if !noted {
             self.words.replace_written(&fresh);
         }
-        if delta.unknown > 0 && book.unknown == 0 {
+        if !tracked && delta.unknown > 0 && book.unknown == 0 {
             book.live_first_rseq = stamp;
         }
         // Keep the first publication over a byte for exactly the lifetime of
@@ -4806,7 +4837,7 @@ impl LiveShared {
             }
         }
         book.note_argument_refusals(slot, delta);
-        book.absorb(delta);
+        book.absorb_live(delta, tracked);
         self.book.mark();
         let stamp = stamp.filter(|_| noted)?;
         // A second dependency, separate from the dispatch arguments. Resolve it before
@@ -4814,7 +4845,7 @@ impl LiveShared {
         let blocked_store = delta.live_blocked_store.map(|addr| {
             (addr, self.words.look(addr, 4).refused.map(|(rs, _)| rs))
         });
-        self.words.publish(&fresh, delta.log.iter().map(|&(start, end, _, _)| (start, end)), stamp, slot, unknown);
+        self.words.publish(&fresh, delta.log.iter().map(|&(start, end, _, _)| (start, end)), stamp, slot, unknown && !tracked);
         // An old dynamic binding that ran without a resolved destination
         // cannot authorize host reads merely because its batch completed.
         let cause = delta.why.keys().next().copied().or(
@@ -4824,6 +4855,19 @@ impl LiveShared {
         let would = delta.log.first().map(|&(s, e, _, _)| (s, e));
         let ranges = delta.log.len().min(u32::MAX as usize) as u32;
         Some(Fed2 { stamp, cause, would, ranges, blocked_store })
+    }
+
+    fn look_refusals(&self, addr: u64, len: u64) -> super::submit::waits::Book {
+        self.book.look_with_destinations(GuestRange { base: addr, len }, || (self.words.look(addr, len), ())).0
+    }
+
+    fn destination_runs(&self, at: At, expected: Option<usize>) -> Result<Option<Vec<super::resource::Backing>>, &'static str> {
+        let mut runs = None;
+        self.live_history(&mut |history| {
+            runs = Some(history.destination_runs(at, expected)?);
+            Ok(())
+        })?;
+        runs.ok_or("resource_destination_unproven")
     }
 
     /// Native writes made outside a consumer call (CP words, copies and fills the queue recorded) cut the notes they cover at once. A
@@ -4926,6 +4970,7 @@ impl LiveShared {
                 .filter(|l| l.range == seen.range && (!l.complete || l.stamp.is_some_and(|s| Some(s) != earlier_read_writer(&seen)))),
             _ => None,
         };
+        debug_assert!(delta.destination_set.is_none_or(|(booked, _)| at == Some(&booked)));
         let fed = self.publish(delta, slot, spine);
         if !written.is_empty() {
             // (Work this call recorded over a part a refused writer was booked for: that booking ends, before the call books its own.)
@@ -5159,17 +5204,18 @@ impl LiveShared {
     /// every range the unrun book was given (`publish_into`, in the same write take as the note), so a "no" from it is the unrun book's
     /// "no"; past an overflow it says "yes" and the unrun book answers (`WordBook::covers`).
     fn note_copy(&self, src: GuestRange, dst: GuestRange, slot: usize, spine: &Spine) -> bool {
-        if !self.words.covers(src.base, src.len) {
+        let word = self.look_refusals(src.base, src.len);
+        if word.refused.is_none() && word.unknown.iter().all(|&stamp| stamp == 0) {
             return true;
         }
         COPY_WORLD_TAKES.fetch_add(1, Ordering::Relaxed);
         let mut b = self.book.write();
-        if !b.covers_known(src) {
+        if !b.covers_known(src) && b.destination_stamp(src, true).is_none() {
             return true;
         }
         let mut delta = Unrun { cmd: Unrun::NO_CMD, ..Unrun::default() };
         delta.note(dst);
-        let fed = self.publish_into(&mut b, &delta, slot, spine);
+        let fed = self.publish_into(&mut b, &delta, slot, spine, None);
         self.book_ring(fed, None, (None, None, None), None, &[], slot, None, refusal_census::Command::Cp, None, refusal_census::COPY_OF_UNRUN_SOURCE, true);
         false
     }
@@ -7915,7 +7961,10 @@ impl Hooks {
         let caught_fast = (self.catch_up)(Duration::ZERO);
         let mut pending_cp = (len == 4 && self.mask_word_stop).then(mask_word_stop::PendingCp::default);
         let writers = self.hook_writers(start, len, &mut pending_cp);
-        let quiet = self.arena.words.quiet();
+        let providers = self.arena.resource_providers.get();
+        let destinations = providers.and_then(|p| p.store.upgrade())
+            .is_some_and(|store| store.book.has_destination_writers());
+        let quiet = self.arena.words.quiet() && !destinations;
         if caught_fast && writers.is_empty() && quiet {
             return Wait::NoWriter;
         }
@@ -7956,7 +8005,11 @@ impl Hooks {
             if let Some(stop) = self.check_cpu_book(start, len, pending_cp, &writers) {
                 return stop;
             }
-            if let Err(why) = providers.cpu_read(&self.arena, GuestRange { base: start, len }, t + stall, &writers) {
+            let bytes = GuestRange { base: start, len };
+            if writers.is_empty() && !Arena::device_wrote(&*self.arena, bytes) {
+                return self.check_cpu_book(start, len, pending_cp, &writers).unwrap_or(Wait::NoWriter);
+            }
+            if let Err(why) = providers.cpu_read(&self.arena, bytes, t + stall, &writers) {
                 return Wait::ResourceRefused(why);
             }
             return self.check_cpu_book(start, len, pending_cp, &writers).unwrap_or(Wait::Done);
@@ -7985,13 +8038,18 @@ impl Hooks {
     }
 
     fn check_cpu_book(&self, start: u64, len: u64, pending_cp: &Option<mask_word_stop::PendingCp>, writers: &[(usize, u64)]) -> Option<Wait> {
-        if self.arena.words.quiet() {
+        let store = self.arena.resource_providers.get().and_then(|p| p.store.upgrade());
+        if self.arena.words.quiet() && store.as_ref().is_none_or(|store| !store.book.has_destination_writers()) {
             return None;
         }
         if let Some(cp) = *pending_cp {
-            self.traced_word_stop(start, cp, writers)
+            self.traced_word_stop(start, cp, writers, store.as_deref())
         } else {
-            self.book_stop(&self.arena.words.look(start, len))
+            let book = store.as_ref().map_or_else(
+                || self.arena.words.look(start, len),
+                |store| store.look_refusals(start, len),
+            );
+            self.book_stop(&book)
         }
     }
 
@@ -8008,9 +8066,12 @@ impl Hooks {
     }
 
     #[cold]
-    fn traced_word_stop(&self, start: u64, cp: mask_word_stop::PendingCp, writers: &[(usize, u64)]) -> Option<Wait> {
+    fn traced_word_stop(&self, start: u64, cp: mask_word_stop::PendingCp, writers: &[(usize, u64)], store: Option<&LiveShared>) -> Option<Wait> {
         let before = crate::mem::MAP_GEN.load(Ordering::Acquire);
-        let (book, word) = self.arena.words.look_cpu_word(start);
+        let read_word = || self.arena.words.look_cpu_word(start);
+        let (book, word) = store.map_or_else(read_word, |store| {
+            store.book.look_with_destinations(GuestRange { base: start, len: 4 }, read_word)
+        });
         let after = crate::mem::MAP_GEN.load(Ordering::Acquire);
         let stop = self.book_stop(&book)?;
         mask_word_stop::save(start, stop, book, word, [before, after], writers, cp);
@@ -8760,7 +8821,7 @@ fn build(
     // A wait no native write can end reads what the book says of its word (a note after the word's last native write, an unknown
     // writer raised since the last flip) from the word book, never under the book lock.
     let book = shared.clone();
-    spine.set_word_book(Box::new(move |addr, len| book.words.look(addr, len)));
+    spine.set_word_book(Box::new(move |addr, len| book.look_refusals(addr, len)));
     // L2: a wait on a word a recorded shader writes has a known writer (the arena's pending GPU writes).
     let writers = arena.clone();
     spine.set_shader_writes(Box::new(move |addr, len| writers.writers(GuestRange { base: addr, len })));
@@ -10331,6 +10392,8 @@ mod tests {
     #[test]
     fn w7_publication_keeps_independent_outputs_and_rechecks_a_remap() {
         use super::super::{detile::{NativeLayout, SurfaceDesc}, resource::*};
+        // This test reads the map generation. A test that maps memory moves it.
+        let _state = crate::mem::test_state::MEM_BODY.lock();
 
         struct DirectWindow;
         impl Windows for DirectWindow {
@@ -10482,6 +10545,124 @@ mod tests {
         assert_eq!(rec.publish_resource_writes(&mut writes, None, &mut ids), Err("cpu_write_mapping_changed"));
         assert_eq!(ids.len(), 3);
         assert_eq!(writes.len(), 1);
+    }
+
+    #[test]
+    fn n16bcd_unknown_destination_needs_binding_and_completed_owned_store() {
+        use super::super::resource::*;
+        use crate::mem::{self, VmaKind};
+        use rdna::analysis::{ResKind, Resource as ShaderResource};
+
+        struct DirectWindow;
+        impl Windows for DirectWindow {
+            fn window(&self, bytes: GuestRange) -> Result<BufRef, &'static str> { OneWindow.window(bytes) }
+            fn imported_window(&self, bytes: GuestRange) -> Option<BufRef> { self.window(bytes).ok() }
+            fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> { OneWindow.guest_of(buffer) }
+        }
+
+        let _state = mem::test_state::MEM_BODY.lock();
+        mem::reserve_guest_range().unwrap();
+        let base = {
+            let mut mem = mem::MEM.lock();
+            let base = mem.find_free(BASE + 0x100_0000, mem::PAGE, mem::PAGE, mem::GUEST_END).unwrap();
+            mem.map(base, mem::PAGE, VmaKind::Flexible,
+                mem::PROT_CPU_READ | mem::PROT_CPU_WRITE | mem::PROT_GPU_READ | mem::PROT_GPU_WRITE,
+                0, 0, "n16bcd").unwrap();
+            base
+        };
+        struct Mapping(u64);
+        impl Drop for Mapping {
+            fn drop(&mut self) { mem::MEM.lock().unmap_range(self.0, self.0 + mem::PAGE); }
+        }
+        let _mapping = Mapping(base);
+        let r = Rig::build_over(true, false, Box::new(super::super::images::NativeImages::new()), Arc::new(DirectWindow));
+        let sh = &r.queue.shared;
+        let order: Arc<dyn QueueOrder + Send + Sync> = r.spine.clone();
+        sh.bind_resource_visibility(&order, Arc::new(super::super::cpu_writes::CpuWrites)).unwrap();
+        let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
+        let arena = QueueArena::new(&r.arena, &r.spine, r.slot);
+        let mark = arena.range_mark().unwrap();
+        let region = |bytes: GuestRange| Region {
+            resource: Resource::Buffer(r.buf(bytes.base, bytes.len)), bytes,
+            rect: None, z: None, samples: None,
+        };
+        let both = region(GuestRange { base, len: 8 });
+        let first = region(GuestRange { base, len: 4 });
+        let second = region(GuestRange { base: base + 4, len: 4 });
+        let neighbor = GuestRange { base: base + 8, len: 4 };
+        let backing = super::super::cpu_writes::direct_cpu_clips(both.bytes, mark).unwrap()[0];
+        assert!(matches!(backing.storage, Storage::Owned { lifetime, offset: 0, .. } if lifetime == backing.allocation));
+
+        let skipped = at(crate::gpu::GFX, base + 0x100, 1);
+        let previous = UnresolvedDestination {
+            at: skipped, output: 0, why: "destination_unproven",
+            descriptor: Some(Descriptor {
+                program: 1, binding: 0, words: None, generation: 1, mark, captured: Arc::from([]),
+                source: Arc::new(ShaderResource {
+                    kind: ResKind::Global, dwords: Vec::new(), written: true, read: false, formatted: false,
+                    atomic: false, table: None, extent: None, proven_extent: Some(8),
+                    proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false,
+                }),
+            }),
+            reach: Destination::Unbounded, inputs: Arc::from([]),
+        };
+        sh.block_destination(previous.clone()).unwrap();
+        let mut delta = Unrun { cmd: skipped.seq, ..Unrun::default() };
+        {
+            let mut book = UnrunBook::live_call(&sh.book, &mut delta);
+            book.raise(previous.why);
+            book.track_destinations(skipped, 1);
+        }
+        sh.book_command(&[], &[], &delta, r.slot, &r.spine, Some(&skipped),
+            refusal_census::Command::Dispatch(1), None, previous.why, true, None);
+        let stamp = sh.look_refusals(base, 4).unknown[r.slot];
+        assert_ne!(stamp, 0);
+        sh.flip();
+        assert_eq!(hooks.wait_for_writers(neighbor.base, 4), Wait::UnknownWriter { rseq: stamp, slot: r.slot });
+
+        let selected = Destination::Exact { region: both, runs: Arc::from([backing]), aliases: Arc::from([]) };
+        let mut wrong = previous.clone();
+        wrong.descriptor.as_mut().unwrap().generation += 1;
+        let visibility = arena.visibility().unwrap();
+        assert!(visibility.narrow(&wrong, selected.clone()).is_err());
+        assert_eq!(sh.look_refusals(neighbor.base, 4).unknown[r.slot], stamp);
+        visibility.narrow(&previous, selected).unwrap();
+        assert_eq!(hooks.wait_for_writers(neighbor.base, 4), Wait::NoWriter);
+        assert_eq!(hooks.wait_for_writers(base, 4), Wait::UnrunWriter { rseq: stamp, slot: r.slot });
+        assert!(UnrunBook::live_call(&sh.book, &mut Unrun::default()).covers(second.bytes));
+
+        let mut rec = r.queue.rec.lock();
+        let writer = at(crate::gpu::GFX, base + 0x200, 2);
+        let op = crate::gpu::native_frame::issue::seam::Recorder::begin_resource_operation(&mut *rec, writer, 0).unwrap();
+        let cb = rec.cmd();
+        let claim = rec.declare(WriteDeclaration {
+            op, output: 0, usage: Use::TransferDst, reach: first, load: Coverage::None, overwrite: Coverage::Whole,
+        }, &BindingProof::Prepared(op)).unwrap();
+        rec.reserve(claim, cb, &[backing.clip(first.bytes).unwrap()]).unwrap();
+        let Resource::Buffer(dst) = first.resource else { unreachable!() };
+        rec.cp_write(dst, &[0x135e]).unwrap();
+        let mut writes = Vec::new();
+        rec.recorded(claim, cb, &[Store {
+            region: first, content: Content::Plain, overwrite: Coverage::Whole, origin: None,
+        }], &mut writes).unwrap();
+        let mut ids = Vec::new();
+        rec.publish_resource_writes(&mut writes, None, &mut ids).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(sh.look_refusals(base, 4).refused, None);
+        assert_eq!(sh.look_refusals(base + 4, 4).refused, Some((stamp, r.slot)));
+        let providers = r.arena.resource_providers().unwrap();
+        let pending = [(r.slot, op.batch.value)];
+        assert!(providers.cpu_read(&r.arena, first.bytes, std::time::Instant::now(), &pending).is_err());
+        assert_eq!(r.host.get(base), 0);
+        drop(rec);
+        submit_and_complete(&r);
+        assert_eq!(providers.cpu_read(&r.arena, first.bytes, std::time::Instant::now(), &pending), Ok(()));
+        assert_eq!(r.host.get(base), 0x135e);
+        assert!(providers.cpu_read(&r.arena, second.bytes, std::time::Instant::now(), &[]).is_err());
+
+        mem::MEM.lock().map(base, mem::PAGE, VmaKind::Flexible,
+            mem::PROT_CPU_READ | mem::PROT_CPU_WRITE, 0, 0, "n16bcd replacement").unwrap();
+        assert!(providers.cpu_read(&r.arena, first.bytes, std::time::Instant::now(), &pending).is_err());
     }
 
     #[test]

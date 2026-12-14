@@ -178,6 +178,13 @@ pub(crate) struct Backing {
 }
 
 impl Backing {
+    pub(crate) fn guest_range(self) -> GuestRange {
+        match self.storage {
+            Storage::Direct(run) => GuestRange { base: run.guest, len: run.backing.len },
+            Storage::Owned { bytes, .. } => bytes,
+        }
+    }
+
     /// Clip without weakening lifetime or CPU evidence. The caller must
     /// separately validate mapping, exposure, aliases and intervening writes.
     pub(crate) fn clip(self, bytes: GuestRange) -> Result<Self, &'static str> {
@@ -209,7 +216,8 @@ impl Backing {
         let ((a, x), (b, y)) = (self.storage.bounds()?, other.storage.bounds()?);
         match (self.storage, other.storage) {
             (Storage::Direct(_), Storage::Direct(_)) => (),
-            (Storage::Owned { .. }, Storage::Owned { .. }) if self.allocation == other.allocation => (),
+            (Storage::Owned { lifetime: left, .. }, Storage::Owned { lifetime: right, .. })
+                if self.allocation == other.allocation && left == right => (),
             (Storage::Owned { .. }, Storage::Owned { .. }) => return Ok(false),
             _ => return Err("resource_alias_unproven"),
         }
@@ -422,6 +430,12 @@ pub(crate) trait ResourceHistory {
     /// A failed comparison keeps the blocker. Resolution never creates data.
     fn narrow(&mut self, previous: &UnresolvedDestination, resolved: Destination) -> Result<(), &'static str>;
     /// Apply remaps or external alias changes without minting contents.
+    /// Remaining possible stores of an occurrence whose full output list was
+    /// registered. None still protects every byte. An empty list has retired.
+    fn destination_runs(&self, _at: super::At, _expected: Option<usize>) -> Result<Option<Vec<Backing>>, &'static str> {
+        Err("resource_destination_unproven")
+    }
+
     fn invalidate(&mut self, cuts: &[Invalidation]) -> Result<(), &'static str>;
     /// Pin a consumed version until this dependent batch completes.
     fn retain(&mut self, id: VersionId, until: Batch) -> Result<(), &'static str>;
@@ -536,7 +550,7 @@ fn ordered_before(first: Operation, second: Operation) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Domain {
     Direct,
-    Owned(u64),
+    Owned(u64, u64),
 }
 
 fn physical(backing: Backing) -> (Domain, u64, u64) {
@@ -546,8 +560,8 @@ fn physical(backing: Backing) -> (Domain, u64, u64) {
             run.backing.physical,
             run.backing.physical + run.backing.len,
         ),
-        Storage::Owned { bytes, offset, .. } => (
-            Domain::Owned(backing.allocation),
+        Storage::Owned { bytes, offset, lifetime } => (
+            Domain::Owned(backing.allocation, lifetime),
             offset,
             offset + bytes.len,
         ),
@@ -741,9 +755,7 @@ impl History {
             return;
         }
         for piece in self.versions.values().flat_map(|record| &record.pieces) {
-            if matches!(piece.backing.storage, Storage::Direct(_)) {
-                *self.copy_marks.entry(piece.backing.mark.copies).or_default() += 1;
-            }
+            *self.copy_marks.entry(piece.backing.mark.copies).or_default() += 1;
         }
         self.live_cpu = true;
     }
@@ -766,7 +778,33 @@ impl History {
         }
         let cpu = self.cpu.as_deref().map(|cpu| cpu as &dyn CpuWriteHistory)
             .or_else(|| self.live_cpu.then_some(&super::super::cpu_writes::CpuWrites as &dyn CpuWriteHistory));
-        super::fresh::check_resource_cpu_cursor(old, current, cpu, self.live_cpu && self.cpu.is_none())
+        let live = self.live_cpu && self.cpu.is_none();
+        if let (Some(cpu), Storage::Owned { bytes, .. }) = (cpu, old.storage) {
+            if current.mark.map < old.mark.map || current.mark.copies < old.mark.copies
+                || current.watch < old.watch
+            {
+                return Err("cpu_write_history_regressed");
+            }
+            let checked = super::super::cpu_writes::revalidate_cpu_clip(
+                cpu, super::super::resource::WriteCursor { run: old }, bytes,
+            )?.run;
+            if checked.mark.map < current.mark.map || checked.watch < current.watch {
+                return Err("resource_cpu_history_unproven");
+            }
+            if live {
+                let table = super::super::copyfresh::global();
+                let now = table.latest();
+                if now < current.mark.copies
+                    || (now != old.mark.copies && table.changed_since(&[(bytes.base, bytes.len)], old.mark.copies))
+                {
+                    return Err("cpu_write_clip_changed");
+                }
+            } else if old.mark.copies != current.mark.copies {
+                return Err("resource_cpu_history_unproven");
+            }
+            return Ok(());
+        }
+        super::fresh::check_resource_cpu_cursor(old, current, cpu, live)
     }
 
     pub(super) fn register_view_layout(
@@ -939,7 +977,7 @@ impl History {
                 .insert(id);
         }
         self.current.insert(version.backing, id.0);
-        if self.live_cpu && matches!(version.backing.storage, Storage::Direct(_)) {
+        if self.live_cpu {
             *self.copy_marks.entry(version.backing.mark.copies).or_default() += 1;
         }
         let original = version.region;
@@ -975,8 +1013,7 @@ impl History {
         for old in &record.pieces {
             self.current.remove(old.backing, id.0);
             let mark = old.backing.mark.copies;
-            if matches!(old.backing.storage, Storage::Direct(_))
-                && let Some(count) = self.copy_marks.get_mut(&mark)
+            if self.live_cpu && let Some(count) = self.copy_marks.get_mut(&mark)
             {
                 *count -= 1;
                 if *count == 0 {
@@ -986,7 +1023,7 @@ impl History {
         }
         for piece in &pieces {
             self.current.insert(piece.backing, id.0);
-            if self.live_cpu && matches!(piece.backing.storage, Storage::Direct(_)) {
+            if self.live_cpu {
                 *self.copy_marks.entry(piece.backing.mark.copies).or_default() += 1;
             }
         }
@@ -1345,6 +1382,11 @@ impl History {
                 }
             }
             _ => (),
+        }
+        if let Some(first) = runs.first()
+            && runs.iter().any(|run| run.mapping() != first.mapping())
+        {
+            return Err("cpu_write_mapping_changed");
         }
         let mut covered = Vec::with_capacity(runs.len());
         for &run in runs {
@@ -2196,7 +2238,15 @@ impl ResourceHistory for History {
                 }
                 planned.insert(id, remaining);
             }
-            staged.push((region, clip, backing, overwrites));
+            let released = if matches!(store.content, Content::Pending { .. } | Content::Unknown(_)) {
+                None
+            } else {
+                overwrite.map(|area| {
+                    let region = area.region(clip, region);
+                    Ok::<_, &'static str>((region, area, backing.clip(region.bytes)?))
+                }).transpose()?
+            };
+            staged.push((region, clip, backing, released));
         }
         // Every receipt and cut is checked before anything drains or publishes.
         for write in writes.pieces() {
@@ -2210,17 +2260,12 @@ impl ResourceHistory for History {
         }
         let first = self.next_version + 1;
         self.next_version = last;
-        for (index, (write, (region, clip, backing, overwrites))) in
+        for (index, (write, (region, _, backing, released))) in
             writes.drain().zip(staged).enumerate()
         {
             let id = VersionId(first + index as u64);
             let op = write.declaration().op;
-            if overwrites
-                && !matches!(
-                    write.store().content,
-                    Content::Pending { .. } | Content::Unknown(_)
-                )
-            {
+            if let Some((region, clip, backing)) = released {
                 self.release_blockers(region, clip, backing, op.at);
             }
             let version = ResourceVersion {
@@ -2452,6 +2497,21 @@ impl ResourceHistory for History {
         self.set_block_pieces(id, pieces);
         self.blockers.get_mut(&id).expect("matched blocker").cause = cause;
         Ok(())
+    }
+
+    fn destination_runs(&self, at: super::At, expected: Option<usize>) -> Result<Option<Vec<Backing>>, &'static str> {
+        let records = self.unresolved.range((at, 0)..=(at, u32::MAX));
+        if expected.is_some_and(|count| count == 0 || records.clone().count() != count) {
+            return Err("resource_destination_unproven");
+        }
+        let mut runs = Vec::new();
+        for (_, id) in records {
+            if self.unbounded.contains(id) {
+                return Ok(None);
+            }
+            runs.extend(self.blockers[id].pieces.iter().map(|piece| piece.backing));
+        }
+        Ok(Some(runs))
     }
 
     fn invalidate(&mut self, cuts: &[Invalidation]) -> Result<(), &'static str> {

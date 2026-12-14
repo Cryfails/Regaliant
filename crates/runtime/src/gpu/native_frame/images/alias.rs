@@ -75,10 +75,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         &self, arena: &dyn Arena, request: ResourceRegion, access: Access,
         expected: Option<&[VersionId]>,
     ) -> Result<Vec<super::version::ImageSource>, &'static str> {
-        self.retained_image_sources_with(arena, request, access, expected, &|arena, cell| {
-            let mark = arena.range_mark().ok_or("resource_backing_mark_unavailable")?;
+        let mark = arena.range_mark().ok_or("resource_backing_mark_unavailable")?;
+        let sources = self.retained_image_sources_with(arena, request, access, expected, &|_, cell| {
             crate::gpu::native_frame::cpu_writes::direct_cpu_clips(cell.bytes, mark)
-        })
+        })?;
+        if arena.range_mark().is_none_or(|current| current.map != mark.map) {
+            return Err("cpu_write_mapping_changed");
+        }
+        Ok(sources)
     }
 
     /// A saved-command provider can supply its own physical runs without
@@ -199,6 +203,9 @@ pub(in crate::gpu::native_frame::images) fn validate_runs(runs: &[Backing]) -> R
     for &run in runs {
         let bytes = run_bytes(run);
         if bytes.base < end { return Err("resource_alias_unproven"); }
+        if run.mapping() != runs[0].mapping() {
+            return Err("cpu_write_mapping_changed");
+        }
         run.clip(bytes)?;
         end = checked_end(bytes)?;
     }
@@ -223,6 +230,11 @@ impl AliasInvalidation for AliasPlan<'_> {
             at = checked_end(bytes)?;
         }
         if at != end { return Err(hole::ARENA_GAP); }
+        if let Some(mark) = arena.range_mark()
+            && runs.first().is_some_and(|run| run.mark.map != mark.map)
+        {
+            return Err("cpu_write_mapping_changed");
+        }
         for run in runs {
             if let Some(bytes) = intersection(reach.bytes, run_bytes(run))? {
                 visit(ResourceRegion { bytes, ..reach }, run.clip(bytes)?)?;
@@ -4390,5 +4402,49 @@ pub(crate) mod tests {
         assert_eq!(s.reached_by_rows(b, &s.active.surfaces[&b]), reach);
         assert_eq!(unproven(&s, b, 0, 0), Some((hole::IMAGE_CONTENTS_UNPROVEN, 0)));
         done(s);
+    }
+}
+
+
+#[cfg(test)]
+mod n16bcd_tests {
+    use super::*;
+    use crate::gpu::native_frame::issue::seam::{RangeMark, fakes::OneRun};
+
+    #[test]
+    fn n16bcd_alias_plan_accepts_complete_runs_and_refuses_a_missing_byte() {
+        let base = 0x2_0000;
+        let bytes = GuestRange { base, len: 720 };
+        let arena = OneRun { base, bytes: vec![0; bytes.len as usize], save_holes: Vec::new() };
+        let mark = RangeMark { map: 1, touched: 0, image: 0, cp: 0, copies: 0 };
+        let owned = |bytes, allocation, offset| Backing {
+            allocation, storage: Storage::Owned { bytes, offset, lifetime: allocation }, mark, watch: 0,
+        };
+        let first = owned(GuestRange { base, len: 512 }, 1, 32);
+        let tail = GuestRange { base: base + 512, len: 208 };
+        let last = owned(tail, 2, 0);
+        let reach = ResourceRegion { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
+        let stored = ResourceVersion {
+            id: VersionId(1), region: ResourceRegion { bytes: tail, ..reach }, backing: last,
+            content: Content::Plain, producer: super::super::version::Producer::Host { event: 1 }, origin: None,
+        };
+        let versions = |run: Backing, visit: &mut VisitVersion<'_>| {
+            if run.overlaps(last)? { visit(&stored)?; }
+            Ok(())
+        };
+        let backing = |_: &dyn Arena, _: ResourceRegion| Ok(vec![first, last]);
+        let plan = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+        let mut found = Vec::new();
+        plan.resident(&arena, reach, &mut |_, run| { found.push(run); Ok(()) }).unwrap();
+        assert_eq!(found, [first, last]);
+        let mut cuts = Vec::new();
+        plan.cuts(reach, &found, &mut cuts).unwrap();
+        assert_eq!(cuts.len(), 1);
+        assert_eq!(cuts[0].affected.bytes, tail);
+        let incomplete = |_: &dyn Arena, _: ResourceRegion| {
+            Ok(vec![first, last.clip(GuestRange { base: tail.base + 1, len: tail.len - 1 })?])
+        };
+        let plan = NativeImages::<NoDiag>::alias_plan(&incomplete, &versions);
+        assert_eq!(plan.resident(&arena, reach, &mut |_, _| panic!("partial backing escaped")), Err(hole::ARENA_GAP));
     }
 }

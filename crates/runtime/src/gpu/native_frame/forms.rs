@@ -1,6 +1,6 @@
-//! Second forms of pixel programs: a program is stored in one form (the shader store keeps no variants), and a draw whose state the
-//! stored form cannot serve gets a second form of the same program, translated and created on its first appearance, in the
-//! background, and kept for the session only (nothing is stored; one form is stored per program).
+//! Specialized graphics forms that a draw can select from a session cache.
+//! Startup can resolve the required keys with preflight and seal the cache
+//! before command issue. Unsealed sessions can still queue work on the worker.
 //!
 //! Three kinds of draw need one, all about the colour outputs of the pixel stage (`rdna::translate::MrtSpec`):
 //!
@@ -29,9 +29,9 @@
 //! with `nextStage` FRAGMENT where the stored one was made for a program with no fragment stage (`FormKey::generated`; its source is the
 //! vertex stage's). The form owns the objects it made (`GraphicsProgram::generated`).
 //!
-//! While a form is not ready: a replay (strict, `--run-all`) waits for it, so its pictures are exact; live play holds the draw back and
-//! names it `form_pending` until the form is ready, then draws it (play never stalls; the frame lacks that one draw's pixels meanwhile).
-//! At most [`BUDGET`] forms a session; the next draw that needs a new one is refused `second_form_budget`, never dropped silently.
+//! Preflight and waiting replays can wait for an outstanding request. Live
+//! issue sees `form_pending` and owns retention of the original draw.
+//! A sealed cache reports `form_unprepared` for a key absent at startup.
 //!
 //! The vertex kind (`covpa2v2`): a draw whose rasterizer state Vulkan fixes in the vertex shader (user clip planes as `ClipDistance` or `CullDistance`
 //! outputs, the programmable near plane, the position transform of the window-space vertex formats, a mirrored x or a degenerate scale) is served by a
@@ -46,7 +46,7 @@ use crate::gpu::shaders::Translated;
 use parking_lot::{Condvar, Mutex};
 use rdna::translate::{self, MrtSpec, PaForm};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::Arc;
 use std::time::Instant;
@@ -59,6 +59,8 @@ pub mod refusal {
     pub const BUDGET: &str = "second_form_budget";
     /// The draw needs a second form that is being built (live play): held back, drawn once ready.
     pub const PENDING: &str = "form_pending";
+    /// The prepared-only store has no matching form for this command.
+    pub const UNPREPARED: &str = "form_unprepared";
     /// The translator refused the program in the form (or it warns where the stored form does not).
     pub const TRANSLATE: &str = "second_form_translate_failed";
     /// The form's bindings or push constants are not the stored program's.
@@ -69,6 +71,8 @@ pub mod refusal {
     pub const PANICKED: &str = "second_form_builder_panicked";
     /// The stored program holds no objects to create the form against, or the stage keeps no source to translate again.
     pub const NO_SOURCE: &str = "second_form_no_source";
+    /// A pair specialization must start with the same linked stage as its base program.
+    pub const LINKED_SPEC: &str = "second_form_linked_spec_unavailable";
     /// A rect-list form on a device without the geometry stage (the device's own report).
     pub const RECT_GEOMETRY: &str = "rect_list_geometry_unoffered";
     /// A rect-list draw whose vertex stage is a batched one: its batch varying is not in the parameter mask the geometry stage passes.
@@ -375,13 +379,32 @@ struct Shared {
     /// The plane set's layout the copy forms are made against (`forms_copy::PlaneSet`): the session's, made on the worker at the first copy form and destroyed
     /// with the service after the copy forms' pipeline layouts.
     plane_set: super::forms_copy::PlaneSet,
-    /// How many copy forms the map holds (read by the other lookups' budget checks without taking the copy map's lock).
-    copy_count: AtomicUsize,
+    reservations: Mutex<usize>,
     /// A replay waits for a form; live play does not.
     waits: AtomicBool,
+    prepared_only: AtomicBool,
     built: AtomicU64,
     refused: AtomicU64,
     held: AtomicU64,
+}
+
+impl Shared {
+    fn reserve(&self, preflight: bool) -> Result<(), &'static str> {
+        let mut reservations = self.reservations.lock();
+        if !preflight && self.prepared_only.load(Ordering::Relaxed) {
+            return Err(refusal::UNPREPARED);
+        }
+        if *reservations >= BUDGET {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(refusal::BUDGET);
+        }
+        *reservations += 1;
+        Ok(())
+    }
+
+    fn wait_for(&self, preflight: bool) -> bool {
+        preflight || (self.waits.load(Ordering::Relaxed) && !self.prepared_only.load(Ordering::Acquire))
+    }
 }
 
 /// The session's second forms and the worker that makes them.
@@ -413,8 +436,8 @@ impl FormService {
     ) -> FormService {
         let shared = Arc::new(Shared {
             forms: Mutex::new(HashMap::new()), done: Condvar::new(), rects: Mutex::new(HashMap::new()), rect_done: Condvar::new(),
-            copies: Mutex::new(HashMap::new()), copy_done: Condvar::new(), plane_set: Default::default(), copy_count: AtomicUsize::new(0),
-            waits: AtomicBool::new(waits), built: AtomicU64::new(0), refused: AtomicU64::new(0), held: AtomicU64::new(0),
+            copies: Mutex::new(HashMap::new()), copy_done: Condvar::new(), plane_set: Default::default(), reservations: Mutex::new(0),
+            waits: AtomicBool::new(waits), prepared_only: AtomicBool::new(false), built: AtomicU64::new(0), refused: AtomicU64::new(0), held: AtomicU64::new(0),
         });
         let (tx, rx) = channel::<Work>();
         let s = Arc::clone(&shared);
@@ -469,6 +492,26 @@ impl FormService {
         self.shared.waits.store(waits, Ordering::Relaxed);
     }
 
+    /// Command issue may only use existing forms. Explicit preparation can
+    /// still add a form at a later loading boundary. An outstanding request
+    /// reports Pending so issue can retain the original command.
+    pub(crate) fn require_prepared(&self) {
+        let _reservations = self.shared.reservations.lock();
+        self.shared.prepared_only.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn preflight(&self, req: &FormRequest<'_>) -> Form {
+        self.request(req, true)
+    }
+
+    pub(crate) fn preflight_rect(&self, req: &RectRequest<'_>) -> Form {
+        self.request_rect(req, true)
+    }
+
+    pub(crate) fn preflight_copy(&self, req: &CopyRequest<'_>) -> Form {
+        self.request_copy(req, true)
+    }
+
     /// Find the specialization request of the exact fragment object the draw
     /// adopted, when WhatIf builds its private marker variant.
     pub(super) fn replay_form_key(&self, shader: ash::vk::ShaderEXT) -> Option<FormKey> {
@@ -489,28 +532,39 @@ impl FormService {
     /// The form of `req`: ready, being built (live play), or refused. The first request of a key starts its build; a replay
     /// waits for it. One hash lookup once the form is known.
     pub fn lookup(&self, req: &FormRequest<'_>) -> Form {
-        let waits = self.shared.waits.load(Ordering::Relaxed);
+        self.request(req, false)
+    }
+
+    fn request(&self, req: &FormRequest<'_>, preflight: bool) -> Form {
         let mut forms = self.shared.forms.lock();
         if !forms.contains_key(&req.key) {
-            // The budget counts the pixel and copy forms (the copy count is an atomic: no second lock is held beside the pixel map's).
-            if forms.len() + self.shared.copy_count.load(Ordering::Relaxed) >= BUDGET {
-                self.shared.refused.fetch_add(1, Ordering::Relaxed);
-                return Form::Refused(refusal::BUDGET);
+            if let Err(name) = self.shared.reserve(preflight) {
+                return Form::Refused(name);
             }
             forms.insert(req.key, State::Pending);
-            // The store's exact specializations, asked once, for the first request of a key that needs them (a vertex form, the linear interpolation).
+            // The linked store specialization is required before changing a stage's output form.
             let with_stored = |source: &FormSource, stage: translate::Stage| {
                 let mut source = source.clone();
-                if source.stored.is_none() && (req.key.vertex_part() || req.key.pa.persp_off) {
+                if source.stored.is_none() && (req.key.vertex_part() || !req.key.generated) {
                     source.stored = req.stored.and_then(|f| f(stage, source.code.hash)).map(Arc::new);
                 }
                 source
             };
             let pixel_stage = if req.key.pixel_part() && !req.key.generated { translate::Stage::Fragment } else { translate::Stage::Vertex };
+            let source = with_stored(req.src, pixel_stage);
+            let vertex = req.vertex.map(|vertex| with_stored(vertex, translate::Stage::Vertex));
+            if (req.key.shared.is_some() || req.key.rt.is_some()) && !req.key.generated
+                && ((req.key.pixel_part() && source.stored.is_none())
+                    || (req.key.vertex_part() && vertex.as_ref().is_some_and(|vertex| vertex.stored.is_none())))
+            {
+                self.shared.refused.fetch_add(1, Ordering::Relaxed);
+                forms.insert(req.key, State::Refused(refusal::LINKED_SPEC));
+                return Form::Refused(refusal::LINKED_SPEC);
+            }
             let job = Work::Pixel(Job {
                 key: req.key,
-                src: with_stored(req.src, pixel_stage),
-                vertex: req.vertex.map(|v| with_stored(v, translate::Stage::Vertex)),
+                src: source,
+                vertex,
                 base: Arc::clone(req.base),
             });
             let sent = self.tx.lock().as_ref().is_some_and(|tx| tx.send(job).is_ok());
@@ -523,7 +577,7 @@ impl FormService {
             match forms.get(&req.key) {
                 Some(State::Ready(p)) => return Form::Ready(Arc::clone(p)),
                 Some(State::Refused(name)) => return Form::Refused(name),
-                Some(State::Pending) | None if waits => self.shared.done.wait(&mut forms),
+                Some(State::Pending) | None if self.shared.wait_for(preflight) => self.shared.done.wait(&mut forms),
                 _ => {
                     self.shared.held.fetch_add(1, Ordering::Relaxed);
                     return Form::Pending;
@@ -535,14 +589,15 @@ impl FormService {
     /// The rect form of `req`: ready, being built (live play), or refused, as [`Self::lookup`] answers for a pixel form. The first request of a key
     /// starts its build; a replay waits for it. One hash lookup once the form is known. The session's [`BUDGET`] counts both kinds of form.
     pub fn lookup_rect(&self, req: &RectRequest<'_>) -> Form {
-        let waits = self.shared.waits.load(Ordering::Relaxed);
+        self.request_rect(req, false)
+    }
+
+    fn request_rect(&self, req: &RectRequest<'_>, preflight: bool) -> Form {
         let key = req.key();
-        let pixel_forms = self.shared.forms.lock().len() + self.shared.copy_count.load(Ordering::Relaxed);
         let mut rects = self.shared.rects.lock();
         if !rects.contains_key(&key) {
-            if pixel_forms + rects.len() >= BUDGET {
-                self.shared.refused.fetch_add(1, Ordering::Relaxed);
-                return Form::Refused(refusal::BUDGET);
+            if let Err(name) = self.shared.reserve(preflight) {
+                return Form::Refused(name);
             }
             rects.insert(key, State::Pending);
             let params = RectParams { ps_in_mask: req.ps_in_mask, bary: req.bary.cloned(), provoking_last: req.provoking_last };
@@ -556,7 +611,7 @@ impl FormService {
             match rects.get(&key) {
                 Some(State::Ready(p)) => return Form::Ready(Arc::clone(p)),
                 Some(State::Refused(name)) => return Form::Refused(name),
-                Some(State::Pending) | None if waits => self.shared.rect_done.wait(&mut rects),
+                Some(State::Pending) | None if self.shared.wait_for(preflight) => self.shared.rect_done.wait(&mut rects),
                 _ => {
                     self.shared.held.fetch_add(1, Ordering::Relaxed);
                     return Form::Pending;
@@ -568,17 +623,17 @@ impl FormService {
     /// The copy form of `req`: ready, being built (live play), or refused, as [`Self::lookup_rect`] answers for a rect form. The first request of a key starts its
     /// build; a replay waits for it. One hash lookup once the form is known. The session's [`BUDGET`] counts the pixel, rect and copy forms together.
     pub fn lookup_copy(&self, req: &CopyRequest<'_>) -> Form {
-        let waits = self.shared.waits.load(Ordering::Relaxed);
+        self.request_copy(req, false)
+    }
+
+    fn request_copy(&self, req: &CopyRequest<'_>, preflight: bool) -> Form {
         let key = req.key();
-        let others = self.shared.forms.lock().len() + self.shared.rects.lock().len();
         let mut copies = self.shared.copies.lock();
         if !copies.contains_key(&key) {
-            if others + copies.len() >= BUDGET {
-                self.shared.refused.fetch_add(1, Ordering::Relaxed);
-                return Form::Refused(refusal::BUDGET);
+            if let Err(name) = self.shared.reserve(preflight) {
+                return Form::Refused(name);
             }
             copies.insert(key, State::Pending);
-            self.shared.copy_count.store(copies.len(), Ordering::Relaxed);
             // The store's exact specialization of the vertex stage, asked once, for the first request of a key with a vertex part (as `lookup`).
             let mut vertex = req.vertex.clone();
             if vertex.stored.is_none() && req.pa.vertex_part() {
@@ -594,7 +649,7 @@ impl FormService {
             match copies.get(&key) {
                 Some(State::Ready(p)) => return Form::Ready(Arc::clone(p)),
                 Some(State::Refused(name)) => return Form::Refused(name),
-                Some(State::Pending) | None if waits => self.shared.copy_done.wait(&mut copies),
+                Some(State::Pending) | None if self.shared.wait_for(preflight) => self.shared.copy_done.wait(&mut copies),
                 _ => {
                     self.shared.held.fetch_add(1, Ordering::Relaxed);
                     return Form::Pending;
@@ -1017,9 +1072,8 @@ fn translate_form_with(
     key: &FormKey, src: &FormSource,
     lower: impl FnOnce(&translate::Spec) -> translate::R<translate::Output>,
 ) -> Result<(translate::Spec, translate::Output), &'static str> {
-    // A key with the linear interpolation is made over the store's exact spec for the stage where the store knows it (the stored program's own layout), and must bind as
-    // that spec does without it; every other key as it always was, over the decode's spec and translation.
-    let stored = src.stored.as_deref().filter(|_| key.pa.persp_off);
+    // Output changes still use the base program's linked inputs and exact layout.
+    let stored = src.stored.as_deref();
     let spec = super::stagedecode::second_form_spec(stored.unwrap_or(&src.tr.spec), &src.code.insts, key)?;
     let out = lower(&spec).map_err(|_| refusal::TRANSLATE)?;
     let own;
@@ -1277,17 +1331,23 @@ pub(crate) mod tests {
         assert!(matches!(svc.lookup(&req(1)), Form::Pending));
         *gate.0.lock() = true;
         gate.1.notify_all();
-        // A replay waits for the form.
-        svc.set_waits(true);
-        let Form::Ready(p) = svc.lookup(&req(1)) else { panic!("ready") };
+        // Startup preflight takes over the pending request without a second build.
+        let Form::Ready(p) = svc.preflight(&req(1)) else { panic!("ready") };
         assert_eq!(p.pixel, Some(vk::ShaderEXT::from_raw(99)));
         assert!(matches!(svc.lookup(&req(1)), Form::Ready(_)));
         assert_eq!(built.load(Ordering::SeqCst), 1);
         // Another key builds another.
-        assert!(matches!(svc.lookup(&req(2)), Form::Ready(_)));
+        assert!(matches!(svc.preflight(&req(2)), Form::Ready(_)));
         assert_eq!(built.load(Ordering::SeqCst), 2);
         let (made, refused, held) = svc.counts();
         assert_eq!((made, refused, held), (2, 0, 2));
+        svc.require_prepared();
+        assert!(matches!(svc.lookup(&req(1)), Form::Ready(_)));
+        assert!(matches!(svc.lookup(&req(3)), Form::Refused(refusal::UNPREPARED)));
+        assert_eq!(built.load(Ordering::SeqCst), 2);
+        assert!(matches!(svc.preflight(&req(3)), Form::Ready(_)));
+        assert!(matches!(svc.lookup(&req(3)), Form::Ready(_)));
+        assert_eq!(built.load(Ordering::SeqCst), 3);
     }
 
     /// The two kinds of a key (`covpa2v2`): the vertex fields never make a pixel part, the colour classes and the linear interpolation never make a vertex part, and a key
@@ -1629,7 +1689,10 @@ pub(crate) mod tests {
         let kernel = copy_kernel(rdna::kernels::plane_copy::Plane::Stencil, true, true, false);
         let pa = PaForm { prog_near: true, ..PaForm::default() };
         let req = CopyRequest { pa, provoking_last: true, ..copy_req(&src, true, kernel, &base) };
+        assert!(matches!(svc.preflight_copy(&req), Form::Ready(_)));
+        svc.require_prepared();
         assert!(matches!(svc.lookup_copy(&req), Form::Ready(_)));
+        assert!(matches!(svc.lookup_copy(&CopyRequest { rect: false, ..req }), Form::Refused(refusal::UNPREPARED)));
         assert_eq!(*seen.lock(), vec![(true, kernel, pa, true)]);
     }
 

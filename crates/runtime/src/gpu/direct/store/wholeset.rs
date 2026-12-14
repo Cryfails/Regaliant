@@ -285,7 +285,10 @@ pub(super) fn compute_capture(raw: &RawStage) -> Result<super::compute::ComputeC
     super::compute::ComputeCapture::new(header, &words, modifier).map_err(|r| match r.name.as_str() {
         super::compute::refusal::CODE_UNDECODABLE => "code_undecodable",
         super::compute::refusal::CODE_TOO_LARGE => "compute_code_too_large",
-        _ => "compute_header_unreadable",
+        super::compute::refusal::HEADER_REG_MISSING => super::compute::refusal::HEADER_REG_MISSING,
+        super::compute::refusal::HEADER_REG_DUPLICATE => super::compute::refusal::HEADER_REG_DUPLICATE,
+        rdna::translate::floatmode::refusal::HEADER_MISSING => rdna::translate::floatmode::refusal::HEADER_MISSING,
+        _ => super::compute::refusal::HEADER_UNREADABLE,
     })
 }
 
@@ -337,6 +340,7 @@ pub(super) struct GameSet {
     pub bundles: u32,
     pub programs_by_kind: BTreeMap<u32, u32>,
     pub refused: BTreeMap<&'static str, u32>,
+    pub file_exclusions: Vec<FileExclusion>,
     /// A pixel program with no vertex program next to it: its partner is not named by the files.
     pub pixel_unpaired: BTreeSet<usize>,
     /// Bundles by the folder under the game's root that names their kind.
@@ -353,20 +357,19 @@ pub(super) struct GameSet {
     pub eboot_adjacent: u32,
 }
 
+pub(super) struct FileExclusion {
+    pub name: &'static str,
+    pub bundle: u64,
+    pub stage: Option<(usize, u32)>,
+}
+
 /// Whether the translator's Location matching accepts a vertex stage's outputs joined with a pixel stage's inputs
 /// (`rdna::translate::semantic`): what a pair of two stages needs of the interface. Read from the two objects' own semantic words.
 pub(super) fn interface_accepts(v: &Stage, p: &Stage) -> bool {
-    use rdna::translate::semantic as sem;
-    use super::super::store_id::recorded_semantics;
-    use super::super::store_id::recorded_ps_in_control;
-    use crate::gpu::native_frame::stagedecode::pixel_primitive_input_count;
-    let primitive_count = recorded_ps_in_control(&p.view.header).map_or(0, pixel_primitive_input_count) as usize;
-    if primitive_count != 0 && super::tool::pixel_input_controls(&v.view.header, &p.view.header).is_err() {
-        return false;
-    }
-    let (Some(outputs), Some(inputs)) = (recorded_semantics(&v.view.header), recorded_semantics(&p.view.header)) else { return primitive_count != 0 };
-    let prefix = &inputs[..inputs.len() - primitive_count];
-    sem::check(&outputs, prefix).and_then(|()| sem::ps_inputs(prefix)).is_ok()
+    let Ok(vertex) = rdna::decode_native_program(&v.code) else { return false };
+    let Ok(pixel) = rdna::decode_native_program(&p.code) else { return false };
+    super::tool::linked_pixel_controls(&v.view.header, &p.view.header, &vertex, &pixel,
+        rdna::translate::semantic::SEMANTIC_LOCATIONS).is_ok()
 }
 
 impl GameSet {
@@ -490,10 +493,14 @@ impl GameSet {
         entry.0 += 1;
         let stages = match read_bundle(bytes) {
             Ok(s) => s,
-            Err(name) => { self.note(name); return; }
+            Err(name) => {
+                self.note(name);
+                self.file_exclusions.push(FileExclusion { name, bundle: super::checksum(bytes), stage: None });
+                return;
+            }
         };
         let mut made: Vec<Option<usize>> = Vec::with_capacity(stages.len());
-        for raw in &stages {
+        for (index, raw) in stages.iter().enumerate() {
             *self.programs_by_kind.entry(raw.kind).or_default() += 1;
             if raw.kind == BUNDLE_COMPUTE {
                 made.push(None);
@@ -501,7 +508,11 @@ impl GameSet {
             }
             match self.add_stage(raw) {
                 Ok(i) => made.push(Some(i)),
-                Err(name) => { self.note(name); made.push(None) }
+                Err(name) => {
+                    self.note(name);
+                    self.file_exclusions.push(FileExclusion { name, bundle: super::checksum(bytes), stage: Some((index, raw.kind)) });
+                    made.push(None);
+                }
             }
         }
         // A vertex program followed by a pixel program is a pair. A vertex program alone is a pair with no pixel stage.

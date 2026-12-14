@@ -74,7 +74,7 @@ const BYTES_PER_RECORD: u64 = 315_000;
 const STOP_BYTES: u64 = 60_000_000_000;
 
 /// The enumerator's version: part of the set id, so a change of the rule makes every record stale.
-const ENUMERATOR_VERSION: u32 = 5;
+const ENUMERATOR_VERSION: u32 = 6;
 
 /// The cap a build uses: `DS_WHOLE_PAIR_CAP` (records one pair may make), else `PAIR_CAP`.
 pub(super) fn pair_cap() -> u64 {
@@ -218,6 +218,9 @@ pub(super) fn load_set(game: &Path) -> Result<GameSet, String> {
     println!("A7 WHOLE_PROGRAMS_BY_STAGE {}", kinds.join(","));
     let refused: Vec<String> = set.refused.iter().map(|(k, n)| format!("{k}={n}")).collect();
     println!("A7 WHOLE_FILE_REFUSALS [{}]", refused.join(","));
+    for example in &set.file_exclusions {
+        println!("A7 WHOLE_FILE_EXCLUDED name={} bundle={:016x} stage_index_and_kind={:?}", example.name, example.bundle, example.stage);
+    }
     for (folder, (files, _)) in set.by_folder.iter().filter(|(_, (n, _))| *n > 0).take(0) {
         println!("A7 WHOLE_FOLDER {folder} files={files}");
     }
@@ -1178,6 +1181,15 @@ pub(super) struct Made {
     pub named: Vec<(u64, &'static str)>,
     receipts: BTreeMap<u64, super::receipts::GraphicsBatch>,
     pub refused: BTreeMap<&'static str, u32>,
+    exclusions: Vec<UnbuiltVariant>,
+}
+
+struct UnbuiltVariant {
+    name: &'static str,
+    form: Option<u8>,
+    vertex_resources: usize,
+    pixel_resources: usize,
+    targets: MrtClasses,
 }
 
 pub(super) fn make_programs(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
@@ -1186,7 +1198,7 @@ pub(super) fn make_programs(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
 
 fn make_programs_with<const RETAIN: bool>(plan: &PairPlan<'_>, device: DeviceFacts) -> Made {
     use super::shared::SharedKey;
-    let mut made = Made { programs: Vec::new(), named: Vec::new(), receipts: BTreeMap::new(), refused: BTreeMap::new() };
+    let mut made = Made { programs: Vec::new(), named: Vec::new(), receipts: BTreeMap::new(), refused: BTreeMap::new(), exclusions: Vec::new() };
     let none: Vec<Vec<ResSpec>> = vec![Vec::new()];
     let zero: Vec<MrtClasses> = vec![[0u8; 8]];
     let (mrt, pres) = match plan.ps {
@@ -1195,23 +1207,30 @@ fn make_programs_with<const RETAIN: bool>(plan: &PairPlan<'_>, device: DeviceFac
     };
     let vres = plan.vs.resources.as_ref().unwrap_or(&none);
     for &form in &plan.vs.forms {
-        for vr in vres {
+        for (vertex_resources, vr) in vres.iter().enumerate() {
             for classes in mrt {
-                for pr in pres {
+                for (pixel_resources, pr) in pres.iter().enumerate() {
                     let ps = plan.ps.map(|p| (p, classes, &pr[..]));
                     let mut receipts = [None, None];
-                    match wholeset::build_program(&device, push_fits, plan.vs, form, vr, ps, RETAIN.then_some(&mut receipts)) {
+                    let refusal = match wholeset::build_program(&device, push_fits, plan.vs, form, vr, ps, RETAIN.then_some(&mut receipts)) {
                         Ok((program, named)) => match SharedKey::of_origin(&program, super::shared::Origin::GameFile) {
                             Ok(key) => match named {
                                 Some(name) => {
                                     made.named.push((key.0, name));
                                     if RETAIN { made.receipts.insert(key.0, receipts); }
+                                    None
                                 },
-                                None => made.programs.push((key.0, program)),
+                                None => { made.programs.push((key.0, program)); None },
                             },
-                            Err(_) => *made.refused.entry("shader_control_differs").or_default() += 1,
+                            Err(_) => Some("shader_control_differs"),
                         },
-                        Err(name) => *made.refused.entry(name).or_default() += 1,
+                        Err(name) => Some(name),
+                    };
+                    if let Some(name) = refusal {
+                        *made.refused.entry(name).or_default() += 1;
+                        if RETAIN {
+                            made.exclusions.push(UnbuiltVariant { name, form, vertex_resources, pixel_resources, targets: *classes });
+                        }
                     }
                 }
             }
@@ -1460,6 +1479,75 @@ fn check_publications(errors: u32) -> Result<(), String> {
     if errors == 0 { Ok(()) } else { Err(format!("A7 WHOLE errors={errors}")) }
 }
 
+#[cfg(test)]
+pub(crate) fn audit_historical_interfaces(game: &Path) {
+    use super::super::store_id::{recorded_ps_input_controls, recorded_semantics, semantic_ps_input_controls};
+    use rdna::translate::semantic;
+    let mut set = GameSet::default();
+    assert_eq!(wholeset::scan(game, |folder, bytes| set.add_bundle(folder, bytes)).unwrap(), 6430);
+    let executable = super::ebootset::read(game);
+    assert_eq!(executable.unread, None);
+    set.add_eboot(&executable);
+    let mut historical = 0;
+    let mut linked_now = 0;
+    for &v in &set.vertex_only {
+        for &p in &set.pixel_unpaired {
+            if set.pairs.contains(&(v, p)) || set.eboot.contains(&v) || set.eboot.contains(&p) {
+                continue;
+            }
+            let (vs, ps) = (&set.stages[v], &set.stages[p]);
+            let (vh, ph) = (&vs.view.header, &ps.view.header);
+            let excluded = match semantic_ps_input_controls(vh, ph) {
+                Some(result) => result.is_none(),
+                None => recorded_ps_input_controls(ph).is_none(),
+            };
+            if excluded {
+                historical += 1;
+                assert!(vs.view.mesh.is_some());
+                let vcode = rdna::decode_native_program(&vs.code).unwrap();
+                let pcode = rdna::decode_native_program(&ps.code).unwrap();
+                let linked = super::tool::linked_pixel_controls(vh, ph, &vcode, &pcode, semantic::SEMANTIC_LOCATIONS);
+                linked_now += usize::from(linked.is_ok());
+                println!("package K historical generated exclusion vs={:016x}/{:016x} ps={:016x}/{:016x} current={:?}",
+                    vs.code_hash, vs.content, ps.code_hash, ps.content, linked.as_ref().err());
+            }
+        }
+    }
+    assert_eq!(historical, 172);
+    assert!(linked_now > 0);
+    println!("package K linked {linked_now} of {historical} historical generated mesh exclusions");
+    assert_eq!(set.refused.get("stage_not_graphics"), Some(&1));
+    assert_eq!(set.file_exclusions.len(), 1);
+    assert_eq!(set.file_exclusions[0].stage.map(|(_, kind)| kind), Some(3));
+    let mut hulls = Vec::new();
+    wholeset::scan_raw(game, |stage| {
+        if stage.kind == 3 {
+            hulls.push(stage.object[0x5a]);
+            assert_eq!(wholeset::Stage::from_raw(stage).err(), Some("stage_not_graphics"));
+        }
+    }).unwrap();
+    assert_eq!(hulls.len(), 1);
+
+    let choose = |hash, kind| set.stages.iter().find(|stage| stage.kind == kind && stage.code_hash == hash).expect("historical stage in the game files");
+    let vertex = choose(0xba65_51e3_2f0d_7b49, wholeset::BUNDLE_VERTEX);
+    let skybox = choose(0x5cdd_2f70_1440_8db9, wholeset::BUNDLE_PIXEL);
+    let no_inputs = set.stages.iter().find(|stage| stage.kind == wholeset::BUNDLE_PIXEL && stage.code_hash == 0x4529_5a6a_c80f_2c33
+        && recorded_semantics(&stage.view.header).is_some_and(|semantics| semantics.is_empty())).expect("historical pixel stage with no inputs");
+    use crate::gpu::native_frame::stagedecode::{exports_no_parameter, pixel_attributes_read};
+    let vertex_code = rdna::decode_native_program(&vertex.code).unwrap();
+    assert!(exports_no_parameter(&vertex_code));
+    for (pixel, expected) in [(skybox, Err(semantic::ABSENT)), (no_inputs, Ok(()))] {
+        let code = rdna::decode_native_program(&pixel.code).unwrap();
+        let read = pixel_attributes_read(&code).unwrap();
+        // The two hardware controls are documented at pm10wa 22062–22075,
+        // and the skybox controls also occur at pm12ci 12403–12404.
+        let checked = super::tool::check_draw_interface(&vertex.view.header, &pixel.view.header, Some(&read), 2, |i| i);
+        let checked = checked.and_then(|()| super::tool::linked_pixel_controls(&vertex.view.header, &pixel.view.header,
+            &vertex_code, &code, semantic::SEMANTIC_LOCATIONS).map(|_| ()).map_err(super::tool::canonical_refusal));
+        assert_eq!(checked, expected, "historical pixel {:016x}, attributes {read:?}", pixel.code_hash);
+    }
+}
+
 fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String> {
     use super::shared::{self, Added, KeyList, Kind, SharedRoot};
     use super::tool::{self, Folder};
@@ -1580,6 +1668,16 @@ fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String
         refused_pairs.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(","));
     let start = Instant::now();
     let made = parallel(&plans, threads(), |plan| make_programs_with::<true>(plan, device));
+    for (entry, plan) in made.iter().zip(&plans) {
+        for variant in &entry.exclusions {
+            println!("A7 WHOLE_EXCLUDED name={} vs={:016x}/{:016x} ps={:016x}/{:016x} declared_pair={} form={:?} vs_resources={} ps_resources={} targets={:?}",
+                variant.name, plan.vs.stage.code_hash, plan.vs.stage.content,
+                plan.ps.map_or(0, |p| p.stage.code_hash), plan.ps.map_or(0, |p| p.stage.content.get()),
+                set.by_content.get(&plan.vs.stage.content.get()).zip(plan.ps.and_then(|p| set.by_content.get(&p.stage.content.get())))
+                    .is_some_and(|(&v, &p)| set.pairs.contains(&(v, p))),
+                variant.form, variant.vertex_resources, variant.pixel_resources, variant.targets);
+        }
+    }
     // All variants own their inputs now. Release planning data before driver compilation.
     drop(plans);
     drop(all);

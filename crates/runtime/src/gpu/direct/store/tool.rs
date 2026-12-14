@@ -7,7 +7,7 @@ use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::store_id::{
     recorded_ps_input_controls, recorded_ps_input_raw_controls,
-    recorded_semantics, recorded_vs_out, semantic_ps_input_controls,
+    recorded_semantics, recorded_vs_out,
 };
 use rdna::translate::MrtSpec;
 use crate::gpu::{spirv_code, trcache, vk as runtime_vk};
@@ -472,7 +472,7 @@ pub(super) fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::tra
     {
         return Err(PRIM_INTERP_PRODUCER_UNSUPPORTED.into());
     }
-    match semantic_ps_input_controls(vs, ps) {
+    match declared_pixel_controls(vs, ps) {
         Some(None) => Err(PIXEL_INPUT_CONTROL.into()),
         Some(Some((inputs, raw))) => match recorded_ps_input_raw_controls(ps) {
             Err(()) => Err(PIXEL_INPUT_DIFFERS.into()),
@@ -485,6 +485,123 @@ pub(super) fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::tra
         },
         None => recorded_ps_input_controls(ps).ok_or_else(|| PIXEL_INPUT_CONTROL.into()),
     }
+}
+
+fn declared_pixel_controls(vs: &[u8], ps: &[u8]) -> Option<Option<(Vec<rdna::translate::PsInput>, Vec<u32>)>> {
+    use super::super::store_id::recorded_ps_in_control;
+    use crate::gpu::native_frame::stagedecode::{pixel_input_total, pixel_primitive_input_count, primitive_input_default, ps_input_of};
+    let outputs = pre_raster_semantics(vs)?;
+    let inputs = recorded_semantics(ps)?;
+    Some((|| {
+        let config = recorded_ps_in_control(ps)?;
+        if pixel_input_total(config) as usize != inputs.len() || inputs.len() > 32 {
+            return None;
+        }
+        let vertex_count = inputs.len().checked_sub(pixel_primitive_input_count(config) as usize)?;
+        let mut declared = Vec::with_capacity(inputs.len());
+        for &word in &inputs[..vertex_count] {
+            let producer = outputs.iter().copied().find(|&out| out & 0xff == word & 0xff);
+            let control = crate::hle::libs::agc::ps_input_cntl(word, producer);
+            if control & !0x73f != 0 {
+                return None;
+            }
+            let input = if producer.is_some() {
+                ps_input_of(control)?
+            } else {
+                rdna::translate::PsInput { param: 0, flat: control & 0x400 != 0, default: Some(((control >> 8) & 3) as u8) }
+            };
+            declared.push((input, control));
+        }
+        if vertex_count != inputs.len() {
+            let raw = recorded_ps_input_raw_controls(ps).ok()??;
+            for &control in raw.get(vertex_count..inputs.len())? {
+                let control = control.filter(|&word| primitive_input_default(word))?;
+                declared.push((ps_input_of(control)?, control));
+            }
+        }
+        Some(declared.into_iter().unzip())
+    })())
+}
+
+/// The file reader also carries the two shipped geometry programs' output
+/// declarations. They use the same array layout as the vertex programs.
+fn pre_raster_semantics(header: &[u8]) -> Option<Vec<u32>> {
+    if header.get(0x1a) != Some(&6) {
+        return recorded_semantics(header);
+    }
+    let count = usize::from(u16::from_le_bytes(header.get(0x16..0x18)?.try_into().ok()?));
+    let pairs = usize::from(*header.get(0x1b)?) + usize::from(*header.get(0x1c)?);
+    let words = header.get(0x1e + 8 * pairs..)?;
+    (words.len() == 4 * count).then(|| words.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect())
+}
+
+/// Take only parameter exports that actually appear in the program, with an
+/// enabled component. A semantic word alone cannot supply a pixel attribute.
+fn exported_parameters(code: &[rdna::Inst]) -> u32 {
+    code.iter().filter(|i| i.enc == rdna::Enc::Exp && i.exp_en() != 0 && (32..64).contains(&i.exp_target()))
+        .fold(0, |mask, export| mask | (1 << (export.exp_target() - 32)))
+}
+
+pub(crate) fn linked_pixel_controls(
+    vs: &[u8], ps: &[u8], vertex: &[rdna::Inst], pixel: &[rdna::Inst], locations: u32,
+) -> Result<(Vec<(u8, u8)>, Vec<rdna::translate::PsInput>), String> {
+    use crate::gpu::native_frame::stagedecode::pixel_attributes_read;
+    use rdna::translate::semantic;
+    let mut inputs = pixel_input_controls(vs, ps)?;
+    let read = pixel_attributes_read(pixel);
+    let linked = if let (Some(outputs), Some(_)) = (pre_raster_semantics(vs), recorded_semantics(ps)) {
+        let declared = outputs.iter().fold(0, |mask, word| mask | (1 << ((word >> 8) & 31)));
+        semantic::linked_inputs(&mut inputs, read.as_ref(), declared & exported_parameters(vertex), locations)?
+    } else {
+        if read.as_ref().is_some_and(|attrs| attrs.last().is_some_and(|&i| i as usize >= inputs.len())) {
+            return Err(PIXEL_INPUT_CONTROL.into());
+        }
+        let exports = exported_parameters(vertex);
+        for (i, input) in inputs.iter().enumerate() {
+            if input.constant().is_some() || read.as_ref().is_some_and(|attrs| !attrs.contains(&(i as u32))) {
+                continue;
+            }
+            if u32::from(input.param) >= locations {
+                return Err(semantic::OVER_LOCATIONS.into());
+            }
+            if exports >> input.param & 1 == 0 {
+                return Err(semantic::ABSENT.into());
+            }
+        }
+        Vec::new()
+    };
+    Ok((linked, inputs))
+}
+
+/// Check the interpolants with live controls before deriving a store key.
+/// A missing producer is a default only if the actual draw selects it.
+pub(crate) fn check_draw_interface(
+    vs: &[u8], ps: &[u8], read: Option<&std::collections::BTreeSet<u32>>, count: u32,
+    control_at: impl Fn(u32) -> u32,
+) -> Result<(), &'static str> {
+    use crate::gpu::native_frame::stagedecode::{PS_INPUT_CNTL_NO_EFFECT, pixel_input_dup_inert};
+    let Some(declared) = declared_pixel_controls(vs, ps) else { return Ok(()) };
+    let (inputs, raw) = declared.ok_or(PIXEL_INPUT_CONTROL)?;
+    if count > 32 || read.is_some_and(|read| read.last().is_some_and(|&i| i as usize >= inputs.len())) {
+        return Err(PIXEL_INPUT_CONTROL);
+    }
+    for (i, (&input, &expected)) in inputs.iter().zip(&raw).enumerate() {
+        if read.is_some_and(|attrs| !attrs.contains(&(i as u32))) {
+            continue;
+        }
+        if i as u32 >= count {
+            return Err(PIXEL_INPUT_CONTROL);
+        }
+        let actual = control_at(i as u32);
+        // CYL_WRAP is tracked separately in the stage spec. The default bits
+        // are inert for an input that actually reads a parameter slot.
+        let ignore = CYL_WRAP_BITS | PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(actual)
+            | if input.constant().is_none() { 3 << 8 } else { 0 };
+        if (actual ^ expected) & !ignore != 0 {
+            return Err(if input.constant().is_some() { rdna::translate::semantic::ABSENT } else { PIXEL_INPUT_DIFFERS });
+        }
+    }
+    Ok(())
 }
 
 static BINDLESS_RECORDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -575,35 +692,15 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         vertex = Some(id.spec.vertex);
     }
     program.store_ids = program.store_ids.into_iter().map(NativeTag::projected).collect();
-    let ps_inputs = program.ps.as_ref().map(|ps| pixel_input_controls(&program.vs.header, &ps.header)).transpose()?;
-    // The interface by semantic (`rdna::translate::semantic`): where both stages' saved semantic arrays exist, the vertex stage
-    // writes each semantic at its Location and the pixel stage reads its own semantics there, whatever stage it is paired with;
-    // an input no output word names takes its DEFAULT_VAL by the draw's presence word where the vertex stage writes its Location as
-    // zero (`semantic::PAD_SEMANTICS`) and is `ps_input_semantic_absent` elsewhere. Without the arrays the registers' interface stays.
-    let (out_semantics, ps_inputs) = {
-        use rdna::translate::semantic as sem;
-        let outputs = recorded_semantics(&program.vs.header);
-        match (&program.ps, outputs) {
-            (Some(ps), Some(outputs)) => match recorded_semantics(&ps.header) {
-                Some(inputs) => {
-                    use super::super::store_id::recorded_ps_in_control;
-                    use crate::gpu::native_frame::stagedecode::pixel_primitive_input_count;
-                    // The prefix still uses semantic locations. A primitive default must remain
-                    // an unconditional constant even when a vertex semantic has the same number.
-                    let primitive_count = recorded_ps_in_control(&ps.header).map_or(0, pixel_primitive_input_count) as usize;
-                    let vertex_count = inputs.len() - primitive_count;
-                    sem::check(&outputs, &inputs[..vertex_count])?;
-                    let mut selected = sem::ps_inputs(&inputs[..vertex_count])?;
-                    if primitive_count != 0 {
-                        selected.extend_from_slice(&ps_inputs.as_ref().ok_or(PIXEL_INPUT_CONTROL)?[vertex_count..]);
-                    }
-                    (sem::out_semantics(&outputs), Some(selected))
-                }
-                None => (Vec::new(), ps_inputs),
-            },
-            (None, Some(outputs)) => (sem::out_semantics(&outputs), None),
-            (_, None) => (Vec::new(), ps_inputs),
-        }
+    let vertex_code = decode_stored_stage(&program.vs.code)?;
+    let ps_code = program.ps.as_ref().map(|ps| decode_stored_stage(&ps.code)).transpose()?;
+    let (out_semantics, ps_inputs) = if let Some((ps, code)) = program.ps.as_ref().zip(ps_code.as_deref()) {
+        let locations = runtime_vk::try_ctx().map_or(rdna::translate::semantic::SEMANTIC_LOCATIONS, |device| {
+            device.limits.max_vertex_output_components.min(device.limits.max_fragment_input_components) / 4
+        });
+        linked_pixel_controls(&program.vs.header, &ps.header, &vertex_code, code, locations)?
+    } else {
+        (Vec::new(), Vec::new())
     };
     if let Some(inputs) = vertex {
         let mut spec = program.vs.key_spec()?;
@@ -614,20 +711,19 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
     // The one form of the vertex stage, whether or not its record names the stage's inputs (`stagedecode`).
     {
         let mut spec = program.vs.key_spec()?;
-        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&program.vs.code, &mut spec, true, modes, recorded_vs_out(&program.vs.header))?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_insts(&vertex_code, &mut spec, true, modes, recorded_vs_out(&program.vs.header))?;
         spec.out_semantics = out_semantics;
         program.vs.spec = spec.to_words();
     }
-    if let Some((stage, (inputs, shader, pops))) = program.ps.as_mut().zip(pixel) {
+    if let Some(((stage, (inputs, shader, pops)), code)) = program.ps.as_mut().zip(pixel).zip(ps_code) {
         let mut spec = stage.key_spec()?;
         spec.wave64 = inputs.wave64;
         spec.ps_input_addr = inputs.input_addr;
-        spec.ps_inputs = ps_inputs.clone().unwrap_or_default();
-        let code = rdna::decode_native_program(&stage.code).map_err(|error| format!("decode stored code: {}", error.0))?;
+        spec.ps_inputs = ps_inputs;
         if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
             return Err(PIXEL_INPUT_CONTROL.into());
         }
-        crate::gpu::native_frame::stagedecode::one_form_recorded_spec(&stage.code, &mut spec, false, modes, None)?;
+        crate::gpu::native_frame::stagedecode::one_form_recorded_insts(&code, &mut spec, false, modes, None)?;
         spec.early_tests = inputs.early_tests;
         spec.early_ok = false;
         // The order of the tests against a program that writes memory (`targets::tests_declare_of`): from the header's own DB_SHADER_CONTROL,
@@ -647,6 +743,10 @@ fn canonical_plain(mut program: Program, modes: &crate::gpu::offer_modes::Modes)
         stage.spec = spec.to_words();
     }
     Ok(program)
+}
+
+fn decode_stored_stage(words: &[u32]) -> Result<Vec<rdna::Inst>, String> {
+    rdna::decode_native_program(words).map_err(|error| format!("decode stored code: {}", error.0))
 }
 
 pub(super) fn coalesce(programs: Programs) -> Result<Programs, String> {
@@ -2235,6 +2335,8 @@ mod tests {
         use rdna::translate::PsInput;
         // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
         let mut capture = captured_ps(vec![0xc8160302, 0xf8001801, 5, 0xbf810000], 0, 4, false, 0);
+        capture.vs.code = vec![0xf800_020f, 0, 0xf800_023f, 0, 0xbf81_0000]; // PARAM0, PARAM3, END
+        capture.vs.code_hash = crate::gpu::native_frame::compute::content_hash(&capture.vs.code);
         capture.ps.as_mut().unwrap().header[0x1e + 8 + 4] |= 1; // SPI_PS_IN_CONTROL.NUM_INTERP = 1
         // AGC stage types at H+0x5a: pixel 1, vertex (NGG) 2.
         capture.ps.as_mut().unwrap().header[0x1a] = 1;
@@ -2250,23 +2352,19 @@ mod tests {
             ps.header.extend(ps_in.iter().flat_map(|word| word.to_le_bytes()));
             program
         };
-        // Semantic 0x0c: the pixel input is its own semantic's Location (12), flat by its own word, whatever stage it is paired with.
-        let flat = PsInput::selected(12, true, 0);
+        // The used producer occupies the first compatible native location.
+        let flat = PsInput { param: 0, flat: true, default: None };
         assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0040_000c])).unwrap()), [flat]);
-        // The vertex stage's hardware slot (the parameter) gives the Location of its semantic: a pair's other outputs change
-        // neither stage's spec.
         assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap()), [flat]);
         let vs_out = |program: Program| program.vs.key_spec().unwrap().out_semantics;
         let out = vs_out(canonical_program(arrays(&capture, &[0x0000_0109, 0x0000_030c, 0x0000_050c], &[0x0040_000c])).unwrap());
-        assert_eq!(&out[..2], &[(1, 9), (3, 12)]);
-        assert_eq!(out.len(), 2 + 7);
-        assert!(out[2..].iter().all(|&(p, s)| p == rdna::translate::semantic::ZERO_PARAM && (15..22).contains(&s)));
-        // No producer of the input's semantic: refused by name, except in the semantics the vertex stage writes as zero, where the
-        // pixel input is chosen by presence and takes DEFAULT_VAL 2 of its word.
-        assert_eq!(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_000c])).unwrap_err(), "ps_input_semantic_absent");
-        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_0010])).unwrap()), [PsInput::selected(16, false, 2)]);
-        // A semantic with no Location is refused by name.
-        assert_eq!(canonical_program(arrays(&capture, &[0x0000_0040], &[0x0000_0040])).unwrap_err(), "semantic_over_locations");
+        assert_eq!(out, [(3, 0)]);
+        let default = PsInput { param: 0, flat: false, default: Some(2) };
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_000c])).unwrap()), [default]);
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_0010])).unwrap()), [default]);
+        assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_0040], &[0x0000_0040])).unwrap()),
+            [PsInput { flat: false, ..flat }]);
+        assert_eq!(canonical_program(arrays(&capture, &[0x0000_010c], &[0x0000_000c])).unwrap_err(), "ps_input_semantic_absent");
         // FP16 halves cannot be carried: refused by name.
         assert_eq!(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0010_000c])).unwrap_err(), PIXEL_INPUT_CONTROL);
         // The array count must equal SPI_PS_IN_CONTROL.NUM_INTERP.
@@ -2298,7 +2396,7 @@ mod tests {
         let empty = empty.unwrap();
         assert_eq!(empty.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs, []);
         assert_eq!(ps_inputs_text(&[]), "-");
-        assert_eq!(ps_inputs_text(&[flat, PsInput { param: 4, flat: false, default: Some(1) }]), "12:flat:4,4:smooth:1");
+        assert_eq!(ps_inputs_text(&[flat, PsInput { param: 4, flat: false, default: Some(1) }]), "0:flat:-,4:smooth:1");
     }
 
     #[test]

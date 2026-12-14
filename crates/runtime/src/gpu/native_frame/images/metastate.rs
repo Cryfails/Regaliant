@@ -29,6 +29,9 @@
 //! (a fill dispatch is a few a frame); per buffer write one pass over the (few) states held. Nothing per draw, nothing on the GPU.
 
 use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::resource::{
+    Invalidation, RecordedWrite, Resource, ResourceHistory, VerifiedWrites, VersionId,
+};
 use ash::vk::Handle;
 
 /// What the engine knows of a compressed surface's metadata (module text).
@@ -43,6 +46,9 @@ pub(in crate::gpu::native_frame::images) enum MetaState {
 /// The states held, and the DCC spans of the colour targets that were bound (the surface does not keep its DCC's place).
 #[derive(Default)]
 pub(in crate::gpu::native_frame::images) struct MetaStates {
+    /// The parent refill state has no diagnostics parameter. T# binding owns
+    /// the paired typed install and access to this provider.
+    pub(in crate::gpu::native_frame::images) lifetime: Option<Box<dyn std::any::Any + Send + Sync>>,
     /// Colour surfaces: base to the DCC bytes `[lo, hi)` of its last target bind.
     colour_meta: HashMap<u64, (u64, u64)>,
     /// Surface base to (image handle, metadata bytes `[lo, hi)`, state).
@@ -74,6 +80,34 @@ pub(in crate::gpu::native_frame::images) fn htile_uncompressed(word: u32, stenci
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Validate the metadata subset of a mixed transaction before B publishes
+    /// all outputs together. A texture bind or a clear of a VkImage does not
+    /// create readable metadata bytes.
+    pub(crate) fn check_recorded_metadata(write: &RecordedWrite) -> Result<(), &'static str> {
+        let store = write.store();
+        if !matches!(store.region.resource, Resource::Metadata(_)) {
+            return Err("resource_metadata_producer_missing");
+        }
+        metaclear::ByteResult::store_binding(*write.declaration(), store, store.region.bytes)?;
+        write.backing().clip(store.region.bytes)?;
+        Ok(())
+    }
+
+    /// Publish an independently issued metadata-only transaction into A.
+    /// Callers supply H's cuts, including all aliases. Local summaries never
+    /// supply receipts, and a failed check leaves the transaction intact.
+    pub(crate) fn publish_recorded_metadata(
+        history: &mut dyn ResourceHistory,
+        writes: VerifiedWrites<'_>,
+        cuts: &[Invalidation],
+        ids: &mut Vec<VersionId>,
+    ) -> Result<(), &'static str> {
+        for write in writes.pieces() {
+            Self::check_recorded_metadata(write)?;
+        }
+        history.publish(writes, cuts, ids)
+    }
+
     /// A colour target bound with DCC at `[lo, lo + size)`: kept so a later fill, buffer write or clear knows whose metadata it meets.
     pub(in crate::gpu::native_frame::images) fn meta_note_dcc(&mut self, base: u64, lo: u64, size: u64) {
         let Ok(hi) = super::super::super::resource::checked_end(GuestRange { base: lo, len: size }) else { return };

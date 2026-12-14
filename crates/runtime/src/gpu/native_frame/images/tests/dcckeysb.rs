@@ -603,9 +603,13 @@ fn dcc_keys_fixlive5b_sites_are_in_place() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/native_frame");
     let text = |f: &str| std::fs::read_to_string(root.join(f)).expect("source");
     let tsharp = text("images/tsharp.rs");
-    assert!(tsharp.contains("self.texture_dcc_compose_prepare(&s, keys)") && tsharp.contains("self.texture_dcc_compose_apply(io, t.base, &keys, compose_scratches)?;"));
+    assert!(tsharp.contains("self.require_native_dcc_color(s)?;"));
+    assert!(!tsharp.contains("self.texture_dcc_compose_prepare(") && !tsharp.contains("self.texture_dcc_compose_apply("));
     let compute = text("compute.rs");
-    assert_eq!(compute.matches("Store::UnknownAt(").count(), 3, "the dispatch's pointer and unbounded V# stores, and the arm that bounds them");
+    assert!(compute.contains("Store::UnknownAt(\"dispatch_store_pointer\", base)")
+        && compute.contains("Store::UnknownAt(\"dispatch_store_buffer_unbounded\", v.base)"));
+    let (_, bounded) = compute.split_once("Store::UnknownAt(why, base) => {").expect("unknown store handling");
+    assert!(bounded.contains("unknown.bounded(&mut cx.unrun, why, base,"));
     assert!(compute.contains("unknown.raise_on(&mut cx.unrun);"));
     let draw = text("draw.rs");
     assert_eq!(draw.matches("unknown.bounded(&mut cx.unrun,").count(), 1, "the one site of a live skipped stage's stores (the code-only read is a replay's)");

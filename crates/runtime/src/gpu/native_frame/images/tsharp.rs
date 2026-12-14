@@ -4,6 +4,7 @@ use crate::gpu::native_frame::issue::allwhy::what_if::wifrange::Watch;
 use crate::gpu::native_frame::metaclear::{LifetimeClear, TextureClearRequest};
 use crate::gpu::native_frame::resource::ViewDecision;
 use super::*;
+use refill::dcckeys::DccStart;
 use rdna::seal::{Evaluation, EvaluationPolicy};
 
 #[path = "envelope.rs"]
@@ -3424,6 +3425,37 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // Metadata a whole proven fill says is uncompressed: the data bytes are plain texels, no start hole (covdesc2t3 R24, `texture_dcc_plain`).
             let dcc_plain = no_data_fill && !deferred_clear && dcc_clear.is_none() && self.texture_dcc_plain(&s);
             let dcc_saved = no_data_fill && !deferred_clear && dcc_clear.is_none() && !dcc_meta_touched && saved_whole(io.arena, Made::Texture, false, t.base, s.format, t.width, t.height, s.layers, s.depth, view_levels).is_some();
+            let start_hole = if overwrite_volume {
+                Some(hole::IMAGE_CONTENTS_UNPROVEN)
+            } else if deferred_clear {
+                Some(name::TEXTURE_DCC)
+            } else {
+                (s.dcc && !dcc_saved && !dcc_plain && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC)
+            };
+            if s.dcc {
+                // The one line of this decision (owner G481, live15 U4): which case gave the texture its first contents. A fill the game issued is
+                // the clear (`GameFill`); with none, the start hole stays and no metadata is made up (`NoFill`, `ProducerBooked`, `FillNotTaken`).
+                let start = if unbound {
+                    DccStart::StandIn
+                } else if overwrite_volume {
+                    DccStart::VolumeOverwrite
+                } else if deferred_clear {
+                    DccStart::GameFillScoped
+                } else if pending_clear.is_some() {
+                    DccStart::GameFill
+                } else if dcc_plain {
+                    DccStart::GameFillPlain
+                } else if dcc_saved {
+                    DccStart::Saved
+                } else if start_hole.is_none() {
+                    DccStart::GpuProduced
+                } else if !no_data_fill {
+                    DccStart::DataFilled
+                } else {
+                    self.dcc_unfilled_start(&s)
+                };
+                self.dcc_start_note(&s, start);
+            }
             let plan = Plan {
                 base: t.base,
                 format: twin.unwrap_or(s.format),
@@ -3438,13 +3470,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 made: Made::Texture,
                 layout: s.layout.clone(),
                 slice_extent: slice_extent(&s.layout, &s.desc),
-                start_hole: if overwrite_volume {
-                    Some(hole::IMAGE_CONTENTS_UNPROVEN)
-                } else if deferred_clear {
-                    Some(name::TEXTURE_DCC)
-                } else {
-                    (s.dcc && !dcc_saved && !dcc_plain && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC)
-                },
+                start_hole,
                 stencil_hole: false,
                 depth_layout: twin.map(|_| DepthLayout::for_twin(&s)).transpose()?,
                 stencil_plane: None,
@@ -3455,8 +3481,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 samples: s.samples,
                 locations: false,
             };
-            // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own.
-            self.active.store_only_maker = write && !reads;
+            // A store-only view reads nothing (`view_levels_check`): the DCC start hole of the image it makes is not its own. Nor is it the hole of a
+            // bind whose game fill clears the image at once (`deferred_clear`): the clear below writes every byte, and `after_meta_clear` takes the
+            // image's deferred holes with it. Naming the hole at the creation, before the clear, refused the command of a texture the game's own
+            // fill had initialized (live15 U4: `hole texture_dcc ... area` at the first dispatch, the fill seen and taken a moment later).
+            self.active.store_only_maker = (write && !reads) || deferred_clear;
             let made = self.create_reshaped(io, plan, unproven);
             self.active.store_only_maker = false;
             made?;
@@ -3761,6 +3790,56 @@ fn allwhy_visits_unread_texture_bits_and_invalid_address_independently() {
     observe_spec(&words, ImageUses::default(), false, &mut Default::default(), &mut only_type);
     assert!(!only_type.contains(name::TEXTURE_WORDS));
     assert!(!only_type.contains(name::TEXTURE_BASE));
+}
+
+/// n18u4: the case of a DCC texture's first bind that no clear, plain or saved proof covers (`dcc_unfilled_start`): the start hole stays on a named
+/// path, whichever it is, and a fill the game issued is named when it was seen and not taken. Pure: the engine's own records only.
+#[cfg(test)]
+#[test]
+fn n18u4_a_first_bind_with_no_taken_fill_names_which_path_its_hole_stays_on() {
+    let words = [0x1103_1000, (56 << 20) | (3 << 30), 15 | (63 << 14), 4 | (5 << 3) | (6 << 6) | (7 << 9) | (27 << 20) | (9 << 28), 0, 0,
+        DCC_ENABLE | DCC_PIPE_ALIGNED, 0x0011_0320];
+    let spec = texture_spec(&words).unwrap();
+    let (lo, size) = texture_dcc_meta(&spec).unwrap();
+    assert_eq!((lo, size), (0x11_0320_0000, 0x1000));
+    let fresh = || {
+        let mut images = NativeImages::new();
+        images.retirement.live_retire = true;
+        images
+    };
+    // Nothing of the game wrote or filled the metadata: the named path, nothing made up.
+    assert_eq!(fresh().dcc_unfilled_start(&spec), DccStart::NoFill);
+    // A command that wrote or may have written the metadata was booked (refused or skipped): the hole is that command's.
+    let mut images = fresh();
+    images.meta_writes_note(lo, lo + size);
+    assert_eq!(images.dcc_unfilled_start(&spec), DccStart::ProducerBooked(refill::dcckeys::why::DEVICE_WRITTEN));
+    let mut images = fresh();
+    images.meta_writes_note(lo + size, lo + 2 * size);
+    assert_eq!(images.dcc_unfilled_start(&spec), DccStart::NoFill, "a write beside the metadata is no producer of it");
+    let mut images = fresh();
+    images.meta_writes_unknown();
+    assert_eq!(images.dcc_unfilled_start(&spec), DccStart::ProducerBooked(refill::dcckeys::why::WRITER_UNKNOWN));
+    // A fill the game issued that this bind cannot take: named by what stops it.
+    let mut images = fresh();
+    ImageStore::meta_filled(&mut images, GuestRange { base: lo, len: size / 2 }, 0);
+    assert_eq!(images.dcc_unfilled_start(&spec), DccStart::FillNotTaken(name::TEXTURE_DCC_FILL_PARTIAL));
+    let mut images = fresh();
+    ImageStore::meta_filled(&mut images, GuestRange { base: lo, len: size + 0x1000 }, 0);
+    assert_eq!(images.dcc_unfilled_start(&spec), DccStart::FillNotTaken(name::TEXTURE_DCC_CLEAR), "a wider fill needs the placed image of a later bind");
+    let mut images = fresh();
+    ImageStore::meta_filled(&mut images, GuestRange { base: lo, len: size }, 0x2222_2222);
+    assert_eq!(images.dcc_unfilled_start(&spec), DccStart::FillNotTaken(metaclear::name::DCC_CODE_UNKNOWN));
+    // The exact fill of a code is a clear: the bind takes it, so the hole path is never asked.
+    let mut images = fresh();
+    ImageStore::meta_filled(&mut images, GuestRange { base: lo, len: size }, 0xC0C0_C0C0);
+    assert!(images.texture_dcc_bind_clear(&spec, true, Some(false)).unwrap().is_some());
+    // The line is said once for a texture and case; a second case of the same texture is another line.
+    let mut images = fresh();
+    images.dcc_start_note(&spec, DccStart::NoFill);
+    images.dcc_start_note(&spec, DccStart::NoFill);
+    images.dcc_start_note(&spec, DccStart::GameFill);
+    assert_eq!(images.refills.meta_writes.starts.said.iter().map(|&(base, case)| (base, case)).collect::<Vec<_>>(),
+        [(spec.t.base, "game_fill_taken"), (spec.t.base, "no_game_fill")]);
 }
 
 /// Vulkan VkImageViewCreateInfo: a view format other than the image's must be compatible. Only the declared sRGB twin and the MSAA

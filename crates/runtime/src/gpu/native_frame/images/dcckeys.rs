@@ -275,6 +275,79 @@ pub(in crate::gpu::native_frame::images) struct MetaWrites {
     pub(in crate::gpu::native_frame::images) superseded: u64,
     /// Stale spans (a fill whose proof already ended) a later proven store rewrote whole and retired, since boot.
     pub(in crate::gpu::native_frame::images) stale_retired: u64,
+    /// The first-bind decisions of DCC textures already said (`DccStart`): kept apart from the key lines above, so a replay's record stays as it was.
+    pub(in crate::gpu::native_frame::images) starts: StartLog,
+}
+
+/// The most first-bind lines (`DccStart`) printed in a session.
+const START_LINE_CAP: u32 = 128;
+
+/// The (texture base, case) pairs a first-bind line was said for, and how many were printed.
+#[derive(Default)]
+pub(in crate::gpu::native_frame::images) struct StartLog {
+    pub(in crate::gpu::native_frame::images) said: BTreeSet<(u64, &'static str)>,
+    lines: u32,
+}
+
+/// What decided the first contents of a DCC texture at its first bind (`texture_surface_of`), one value for every way the bind can go. No value
+/// invents metadata: the contents come from a fill or clear the game issued, from a proven plain or saved image, or the image keeps its start hole
+/// `texture_dcc` (the named path) until a later fill or write of the game proves them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) enum DccStart {
+    /// The game's own metadata fill was taken: the image is made cleared to that fill's value.
+    GameFill,
+    /// The same inside an initialization scope: the image is made with the hole and cleared at once, with a history receipt of the game's fill or,
+    /// where the receipt is missing (`planes::dcc_clear_unrecorded`), the plain clear of the game's value.
+    GameFillScoped,
+    /// The game's fill says every block is uncompressed: the data bytes are the texels, no hole.
+    GameFillPlain,
+    /// An unbound resource's stand-in: a zero clear, nothing of the save or the game.
+    StandIn,
+    /// The old core's saved image of the texture, whole.
+    Saved,
+    /// A game GPU command produced the bytes (the save names a GPU kind): no start hole.
+    GpuProduced,
+    /// A store-only 3D view overwrites the whole volume (`volume_overwrite_armed`): the start bytes are never read.
+    VolumeOverwrite,
+    /// A recorded fill of the data bytes came after the frame start: the metadata is not proven by it and the hole stays.
+    DataFilled,
+    /// A fill of the metadata is held, but it is no clear this bind can take (the name says why); the hole stays.
+    FillNotTaken(&'static str),
+    /// No fill is held, and a GPU command wrote or may have written the metadata and was refused or skipped (the name says which): the hole stays,
+    /// and its cause is that command.
+    ProducerBooked(&'static str),
+    /// No fill, no command that wrote the metadata: the game's metadata is not proven by anything the game issued; the hole stays (the named path).
+    NoFill,
+    /// The metadata extent of this T# is not proven (`texture_dcc_meta`); the hole stays.
+    ExtentUnproven(&'static str),
+}
+
+impl DccStart {
+    /// The case, in the words of the first-bind line.
+    pub(in crate::gpu::native_frame::images) fn case(self) -> &'static str {
+        match self {
+            Self::GameFill => "game_fill_taken",
+            Self::GameFillScoped => "game_fill_taken_in_scope",
+            Self::GameFillPlain => "game_fill_uncompressed",
+            Self::StandIn => "stand_in",
+            Self::Saved => "saved_image",
+            Self::GpuProduced => "gpu_produced",
+            Self::VolumeOverwrite => "volume_overwrite",
+            Self::DataFilled => "data_filled",
+            Self::FillNotTaken(_) => "game_fill_not_taken",
+            Self::ProducerBooked(_) => "no_fill_producer_booked",
+            Self::NoFill => "no_game_fill",
+            Self::ExtentUnproven(_) => "extent_unproven",
+        }
+    }
+
+    /// The name a case carries (what is not taken, which producer), or `-`.
+    pub(in crate::gpu::native_frame::images) fn detail(self) -> &'static str {
+        match self {
+            Self::FillNotTaken(why) | Self::ProducerBooked(why) | Self::ExtentUnproven(why) => why,
+            _ => "-",
+        }
+    }
 }
 
 /// The most images `superseding` tracks; over it every partial record is forgotten (a cover is then counted again, never assumed).
@@ -1125,6 +1198,49 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         w.carried = kept;
         w.carried_dropped.0 += dropped;
         dropped
+    }
+
+    /// The case of a DCC texture's first bind that took no clear, no plain or saved proof and no GPU producer of its bytes: which of the named paths
+    /// its start hole `texture_dcc` stays on. Reads only the engine's own records of fills and writes (nothing from guest memory), once per texture made.
+    pub(in crate::gpu::native_frame::images) fn dcc_unfilled_start(&self, s: &TextureSpec) -> DccStart {
+        let Ok((lo, size)) = texture_dcc_meta(s) else { return DccStart::ExtentUnproven(metaclear::name::EXTENT_UNPROVEN) };
+        let Some(hi) = lo.checked_add(size) else { return DccStart::ExtentUnproven(metaclear::name::EXTENT_UNPROVEN) };
+        let w = &self.refills.meta_writes;
+        if w.stale.overlaps(lo, hi) {
+            return DccStart::FillNotTaken(why::FILL_STALE);
+        }
+        match self.refills.meta.find(lo, hi) {
+            metaclear::Found::Whole(f) => match metaclear::dcc_code(f.word).and_then(|code| planes::dcc_code_value(s, code)) {
+                Err(refused) => DccStart::FillNotTaken(refused),
+                // A fill of the exact extent is a clear; one of more bytes needs the placed image of a later bind (`held_dcc_clear`).
+                Ok(_) => DccStart::FillNotTaken(crate::gpu::native_frame::images::name::TEXTURE_DCC_CLEAR),
+            },
+            metaclear::Found::Partial(_) => DccStart::FillNotTaken(crate::gpu::native_frame::images::name::TEXTURE_DCC_FILL_PARTIAL),
+            metaclear::Found::None if w.unknown > 0 => DccStart::ProducerBooked(why::WRITER_UNKNOWN),
+            metaclear::Found::None if w.touched.overlaps(lo, hi) => DccStart::ProducerBooked(why::DEVICE_WRITTEN),
+            metaclear::Found::None => DccStart::NoFill,
+        }
+    }
+
+    /// The one line of a DCC texture's first bind: which case gave it its first contents (`DccStart`). Once per texture and case, 128 a session, then
+    /// one line naming the cap; the pair is recorded for every engine, the line is printed by the live engine only.
+    pub(in crate::gpu::native_frame::images) fn dcc_start_note(&mut self, s: &TextureSpec, start: DccStart) {
+        let live = self.retirement.live_retire;
+        let log = &mut self.refills.meta_writes.starts;
+        if !log.said.insert((s.t.base, start.case())) || !live {
+            return;
+        }
+        if log.lines >= START_LINE_CAP {
+            if log.lines == START_LINE_CAP {
+                log.lines += 1;
+                crate::info!("NFRAME LIVE dcc first bind: {START_LINE_CAP} lines printed, later ones are not (cap)");
+            }
+            return;
+        }
+        log.lines += 1;
+        let at = texture_dcc_meta(s).map_or(String::new(), |(lo, size)| format!(" meta {lo:#x}+{size:#x}"));
+        crate::info!("NFRAME LIVE dcc first bind {:#x} {:?} {}x{} lv{} sw {}{at}: {} ({})",
+            s.t.base, s.format, s.t.width, s.t.height, s.levels, s.t.sw_mode, start.case(), start.detail());
     }
 
     /// A GPU command wrote, or was booked to write (refused or skipped), the guest range `[lo, hi)`. Live engine only: a replay run keeps nothing.

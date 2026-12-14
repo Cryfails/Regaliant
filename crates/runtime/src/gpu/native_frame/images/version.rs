@@ -441,6 +441,20 @@ pub(crate) trait ResourceHistory {
         let _ = replaces;
         self.host_write(region, backing, event, cuts)
     }
+    /// Whether `host_write_over` of the same arguments would be accepted now, changing nothing. A caller that must record device
+    /// work (an upload of the bytes into an owned allocation) before the history takes the host version asks here first, so the
+    /// device is never written for a version the history would refuse. The default refuses: a history that cannot say stays out.
+    fn host_write_fits(
+        &self,
+        region: Region,
+        backing: Backing,
+        event: u64,
+        cuts: &[Invalidation],
+        replaces: &dyn Fn(&RecordedWrite) -> bool,
+    ) -> Result<(), &'static str> {
+        let _ = (region, backing, event, cuts, replaces);
+        Err("resource_unordered_writers")
+    }
     /// Insert a refusal. Only a resolved disjoint reach or a later proven
     /// ordered overwrite can release the affected pieces.
     fn block(&mut self, cause: Blocker) -> Result<(), &'static str>;
@@ -741,6 +755,24 @@ struct Record {
     pending: BTreeMap<TimelineKey, u64>,
     image: Option<ImageId>,
     producer: Option<Batch>,
+}
+
+/// What `History::plan_host_write` decided: the host event is already a version, or the id it takes and the pieces it cuts.
+enum HostPlan {
+    Published(VersionId),
+    New { id: VersionId, planned: BTreeMap<VersionId, Vec<ResourceVersion>> },
+}
+
+/// One piece of an image's own history over a range of guest memory (`History::image_pieces_over`).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ImagePiece {
+    pub version: VersionId,
+    pub bytes: GuestRange,
+    pub op: Operation,
+    pub phase: Phase,
+    pub content: Content,
+    /// No later writer, in queue order, covers the piece over the asked range (`History::image_holds_current` counts the piece).
+    pub current: bool,
 }
 
 #[derive(Clone)]
@@ -1419,6 +1451,36 @@ impl History {
         })
     }
 
+    /// The pieces of `image`'s own history that meet `[lo, hi)`, each cut to that range: what `image_holds_current` looks at, with
+    /// the detail a trace needs (version, writer command and batch, phase, content, and whether it is still current). Read only.
+    /// Cost: the image's own pieces, and one index visit for each that meets the range. Used only where a trace line is printed.
+    pub(super) fn image_pieces_over(&self, image: vk::Image, lo: u64, hi: u64) -> Vec<ImagePiece> {
+        let Some(id) = self.handles.get(&image) else { return Vec::new() };
+        let Some(record) = self.images.get(id) else { return Vec::new() };
+        let mut found = Vec::new();
+        for piece in record.versions.iter().filter_map(|version| self.versions.get(version)).flat_map(|record| &record.pieces) {
+            let Resource::Image { id: owner, .. } = piece.region.resource else { continue };
+            let Producer::Gpu { write, .. } = &piece.producer else { continue };
+            let bytes = piece.region.bytes;
+            let (start, end) = (bytes.base.max(lo), bytes.base.saturating_add(bytes.len).min(hi));
+            if owner != *id || start >= end {
+                continue;
+            }
+            let op = write.declaration().op;
+            let cut = GuestRange { base: start, len: end - start };
+            found.push(ImagePiece {
+                version: piece.id,
+                bytes: cut,
+                op,
+                phase: self.phase_of(op.batch),
+                content: piece.content,
+                current: self.uncovered_by_later(piece, op, cut),
+            });
+        }
+        found.sort_by_key(|piece| (piece.bytes.base, piece.version.0));
+        found
+    }
+
     /// Whether some byte of `piece` within `bytes` has no later writer (in queue order after `op`) over its memory.
     fn uncovered_by_later(&self, piece: &ResourceVersion, op: Operation, bytes: GuestRange) -> bool {
         let Ok(run) = piece.backing.clip(bytes) else { return true };
@@ -1447,6 +1509,61 @@ impl History {
             }
         }
         !open.is_empty()
+    }
+
+    /// Everything `host_write_over` decides before it changes the history: the version id the host bytes take and the pieces they
+    /// cut, or the refusal. Reads only.
+    fn plan_host_write(
+        &self,
+        region: Region,
+        backing: Backing,
+        event: u64,
+        cuts: &[Invalidation],
+        replaces: &dyn Fn(&RecordedWrite) -> bool,
+    ) -> Result<HostPlan, &'static str> {
+        if region.resource != Resource::Host {
+            return Err("resource_host_write_unproven");
+        }
+        let clip = self.clip(region)?;
+        let backing = backing.clip(region.bytes)?;
+        let candidates = self.candidates(backing);
+        for &id in &candidates {
+            if let [piece] = self.versions[&id].pieces.as_slice()
+                && piece.region == region
+                && piece.backing == backing
+                && matches!(piece.producer, Producer::Host { event: old } if old == event)
+            {
+                return Ok(HostPlan::Published(id));
+            }
+        }
+        let id = VersionId(
+            self.next_version
+                .checked_add(1)
+                .ok_or("resource_version_ids_exhausted")?,
+        );
+        let mut planned = self.plan_cuts(cuts)?;
+        for previous in candidates {
+            let record = &self.versions[&previous];
+            let pieces = planned
+                .remove(&previous)
+                .unwrap_or_else(|| record.pieces.clone());
+            let mut remaining = Vec::new();
+            for piece in pieces {
+                let shape = self.clip(piece.region)?;
+                if let Some(cut) =
+                    project(piece.region, shape, piece.backing, region, clip, backing)
+                {
+                    if !self.ordered_before_host(&piece, event, replaces) {
+                        return Err("resource_unordered_writers");
+                    }
+                    self.split_version(&piece, shape, cut, &mut remaining);
+                } else {
+                    remaining.push(piece);
+                }
+            }
+            planned.insert(previous, remaining);
+        }
+        Ok(HostPlan::New { id, planned })
     }
 
     fn candidates(&self, backing: Backing) -> BTreeSet<VersionId> {
@@ -2499,50 +2616,13 @@ impl ResourceHistory for History {
         cuts: &[Invalidation],
         replaces: &dyn Fn(&RecordedWrite) -> bool,
     ) -> Result<VersionId, &'static str> {
-        if region.resource != Resource::Host {
-            return Err("resource_host_write_unproven");
-        }
-        let clip = self.clip(region)?;
+        let (id, planned) = match self.plan_host_write(region, backing, event, cuts, replaces)? {
+            // A failed cursor delivery can retry an already published
+            // host event. Its earlier cuts have already been applied.
+            HostPlan::Published(id) => return Ok(id),
+            HostPlan::New { id, planned } => (id, planned),
+        };
         let backing = backing.clip(region.bytes)?;
-        let candidates = self.candidates(backing);
-        for &id in &candidates {
-            if let [piece] = self.versions[&id].pieces.as_slice()
-                && piece.region == region
-                && piece.backing == backing
-                && matches!(piece.producer, Producer::Host { event: old } if old == event)
-            {
-                // A failed cursor delivery can retry an already published
-                // host event. Its earlier cuts have already been applied.
-                return Ok(id);
-            }
-        }
-        let id = VersionId(
-            self.next_version
-                .checked_add(1)
-                .ok_or("resource_version_ids_exhausted")?,
-        );
-        let mut planned = self.plan_cuts(cuts)?;
-        for previous in candidates {
-            let record = &self.versions[&previous];
-            let pieces = planned
-                .remove(&previous)
-                .unwrap_or_else(|| record.pieces.clone());
-            let mut remaining = Vec::new();
-            for piece in pieces {
-                let shape = self.clip(piece.region)?;
-                if let Some(cut) =
-                    project(piece.region, shape, piece.backing, region, clip, backing)
-                {
-                    if !self.ordered_before_host(&piece, event, replaces) {
-                        return Err("resource_unordered_writers");
-                    }
-                    self.split_version(&piece, shape, cut, &mut remaining);
-                } else {
-                    remaining.push(piece);
-                }
-            }
-            planned.insert(previous, remaining);
-        }
         self.apply_cuts(planned);
         self.next_version = id.0;
         self.insert_version(ResourceVersion {
@@ -2554,6 +2634,17 @@ impl ResourceHistory for History {
             origin: None,
         });
         Ok(id)
+    }
+
+    fn host_write_fits(
+        &self,
+        region: Region,
+        backing: Backing,
+        event: u64,
+        cuts: &[Invalidation],
+        replaces: &dyn Fn(&RecordedWrite) -> bool,
+    ) -> Result<(), &'static str> {
+        self.plan_host_write(region, backing, event, cuts, replaces).map(|_| ())
     }
 
     fn block(&mut self, cause: Blocker) -> Result<(), &'static str> {
@@ -3259,5 +3350,102 @@ mod n18u5_order_tests {
         // Writers on two queues: no order, no answer.
         let elsewhere = earlier(op(1, 1), 92);
         assert_eq!(pick(&later, &elsewhere), Err("resource_unordered_writers"));
+    }
+
+    /// IA item 3: the read-only list of an image's own pieces over a range. It names the same pieces `image_holds_current` looks at,
+    /// cut to the range, with writer, phase, content and whether a later writer covers them. It changes nothing (asked twice, the
+    /// same answer; the history's own answers stay).
+    #[test]
+    fn n20ia_image_pieces_over_lists_what_image_holds_current_looks_at_and_changes_nothing() {
+        let (mut history, image, buffer) = fixture();
+        let handle = vk::Image::from_raw(1);
+        let plane = image.bytes;
+        let (lo, hi) = (plane.base, plane.base + plane.len);
+        assert!(history.image_pieces_over(handle, lo, hi).is_empty(), "nothing was written");
+        let first = publish(&mut history, op(0, 1), image, Use::Color).unwrap();
+        let all = history.image_pieces_over(handle, lo, hi);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0], ImagePiece { version: first, bytes: plane, op: op(0, 1), phase: Phase::Recorded, content: Content::Native, current: true });
+        // The same list asked twice, and the history still answers as before.
+        assert_eq!(history.image_pieces_over(handle, lo, hi), all);
+        assert!(history.image_holds_current(handle, lo, hi));
+        // Cut to the asked range.
+        let part = history.image_pieces_over(handle, lo + 64, lo + 128);
+        assert_eq!(part.len(), 1);
+        assert_eq!(part[0].bytes, GuestRange { base: lo + 64, len: 64 });
+        // Must change nothing: memory outside the write, and an image that wrote nothing, list nothing.
+        assert!(history.image_pieces_over(handle, hi, hi + 0x1000).is_empty());
+        assert!(history.image_pieces_over(vk::Image::from_raw(9), lo, hi).is_empty());
+        // The phase follows the batch.
+        ResourceHistory::progress(&mut history, op(0, 1).batch, Phase::Completed).unwrap();
+        assert_eq!(history.image_pieces_over(handle, lo, hi)[0].phase, Phase::Completed);
+        // A later buffer write in queue order covers the bytes: the piece is listed, and says it is not current (the same answer
+        // `image_holds_current` gives).
+        publish(&mut history, op(0, 3), buffer, Use::Write).unwrap();
+        assert!(!history.image_holds_current(handle, lo, hi));
+        assert!(history.image_pieces_over(handle, lo, hi).iter().all(|piece| !piece.current), "no piece is current once a later write covers every byte");
+    }
+
+    /// A later copy of the lower half covers it: the image's piece is still listed over the whole plane, current over the upper half and
+    /// not over the lower half, as `image_holds_current` answers.
+    #[test]
+    fn n20ia_image_pieces_over_says_which_range_a_later_copy_covers() {
+        let (mut history, image, buffer) = fixture();
+        let handle = vk::Image::from_raw(1);
+        let plane = image.bytes;
+        let (lo, hi) = (plane.base, plane.base + plane.len);
+        let half = plane.len / 2;
+        let source = publish(&mut history, op(0, 1), image, Use::Color).unwrap();
+        let region = Region { bytes: GuestRange { base: lo, len: half }, ..buffer };
+        let mut copy = vec![RecordedWrite::fixture(
+            WriteDeclaration { op: op(0, 2), output: 0, usage: Use::TransferDst, reach: region, load: Coverage::None, overwrite: Coverage::Whole },
+            Backing { storage: Storage::Owned { bytes: region.bytes, offset: 0, lifetime: 1 }, ..backing(region.bytes) },
+            Store { region, overwrite: Coverage::Whole, content: Content::Plain, origin: Some(source) },
+        )];
+        history.publish(VerifiedWrites::check(&mut copy, |_| unreachable!()).unwrap(), &[], &mut Vec::new()).unwrap();
+        let lower = history.image_pieces_over(handle, lo, lo + half);
+        let upper = history.image_pieces_over(handle, lo + half, hi);
+        assert_eq!((lower.len(), upper.len()), (1, 1));
+        assert_eq!((lower[0].current, upper[0].current), (false, true));
+        assert_eq!(history.image_holds_current(handle, lo, lo + half), lower[0].current);
+        assert_eq!(history.image_holds_current(handle, lo + half, hi), upper[0].current);
+    }
+
+    /// IA item 2, the history half: `host_write_fits` says what `host_write_over` would do, and changes nothing. A clip with no
+    /// version fits; so does an older host version; a recorded GPU version, and a completed one the caller does not vouch for, do not;
+    /// a completed one fits when vouched; the same host event again fits (it is already there).
+    #[test]
+    fn n20ia_host_write_fits_agrees_with_host_write_over_and_changes_nothing() {
+        let (mut history, _, buffer) = fixture();
+        let host = host_over(buffer);
+        let run = backing(host.bytes);
+        let reader = op(0, 9);
+        let none = |_: &RecordedWrite| false;
+        let vouch = |_: &RecordedWrite| true;
+        // No version: it fits, and fitting is not taking.
+        assert_eq!(history.host_write_fits(host, run, 5, &[], &none), Ok(()));
+        assert_eq!(history.host_write_fits(host, run, 5, &[], &none), Ok(()));
+        assert_eq!(history.next_version, 0);
+        let taken = history.host_write_over(host, run, 5, &[], &none).unwrap();
+        // The same event again is already published; an older one is not ordered; a newer one fits.
+        assert_eq!(history.host_write_fits(host, run, 5, &[], &none), Ok(()));
+        assert_eq!(history.host_write_fits(host, run, 4, &[], &none), Err("resource_unordered_writers"));
+        assert_eq!(history.host_write_fits(host, run, 6, &[], &none), Ok(()));
+        assert_eq!(newest(&history, buffer, reader), [(taken, false)]);
+        // Another region kind never fits.
+        assert_eq!(history.host_write_fits(buffer, run, 6, &[], &none), Err("resource_host_write_unproven"));
+        // A GPU version: recorded, then complete without a vouch, then vouched.
+        let (mut gpu, _, buffer) = fixture();
+        let host = host_over(buffer);
+        let run = backing(host.bytes);
+        let first = publish(&mut gpu, op(0, 1), buffer, Use::Write).unwrap();
+        assert_eq!(gpu.host_write_fits(host, run, 5, &[], &vouch), Err("resource_unordered_writers"));
+        ResourceHistory::progress(&mut gpu, op(0, 1).batch, Phase::Completed).unwrap();
+        assert_eq!(gpu.host_write_fits(host, run, 5, &[], &none), Err("resource_unordered_writers"));
+        assert_eq!(gpu.host_write_fits(host, run, 5, &[], &vouch), Ok(()));
+        assert_eq!(newest(&gpu, buffer, reader), [(first, false)], "fitting changed the history");
+        // The answer is the answer of the write.
+        assert_eq!(gpu.host_write_over(host, run, 5, &[], &none), Err("resource_unordered_writers"));
+        assert!(gpu.host_write_over(host, run, 5, &[], &vouch).is_ok());
     }
 }

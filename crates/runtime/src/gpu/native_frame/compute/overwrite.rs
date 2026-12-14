@@ -27,7 +27,7 @@ pub(in crate::gpu::native_frame) struct Launch<'a> {
 }
 
 #[inline]
-pub(super) fn whole_groups(start: [u32; 3], indirect: bool, whole_threads: bool) -> bool {
+pub(in crate::gpu::native_frame) fn whole_groups(start: [u32; 3], indirect: bool, whole_threads: bool) -> bool {
     start == [0; 3] && !indirect && whole_threads
 }
 

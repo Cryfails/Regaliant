@@ -488,7 +488,7 @@ impl Refill {
     #[cfg(test)]
     pub(super) fn assert_cold(&self) {
         let Self { stale, index: Index { epoch: index_epoch, spans, reach },
-            counts, alias_counts, alias_part_unproven, alias_compressed_plain, alias_layout_refused, aux_exempt, alias_reshape, reshape_synced, reshape_why, alias3, sync_for, refill_sync, watch, stencil, epoch, slots, armed, skip } = self;
+            counts, alias_counts, alias_part_unproven, alias_compressed_plain, alias_layout_refused, aux_exempt, alias_reshape, reshape_synced, reshape_why, alias3, sync_for, refill_sync, watch, stencil, epoch, slots, armed, armed_volume, skip } = self;
         assert_eq!(*alias_counts, [0; 3]);
         assert_eq!(*alias_part_unproven, 0);
         assert_eq!((*alias_compressed_plain, *alias_layout_refused), (0, 0));
@@ -499,6 +499,7 @@ impl Refill {
         assert_eq!(*counts, [0; 5]);
         assert!(index_epoch.is_none() && watch.is_none() && slots.get().is_none() && stencil.is_empty());
         assert_eq!((*epoch, armed.capacity(), skip.capacity()), (0, 0, 0));
+        assert!(armed_volume.is_none());
     }
 
     pub(super) fn is_idle(&self) -> bool {

@@ -207,7 +207,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.refills.refill.armed = cells;
     }
 
-    pub(super) fn volume_overwrite_armed(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> bool {
+    pub(in crate::gpu::native_frame::images) fn volume_overwrite_armed(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses) -> bool {
         write && uses.store && !(uses.sample || uses.gather || uses.fetch || uses.other)
             && self.refills.refill.armed_volume.as_ref() == Some(tsharp)
     }

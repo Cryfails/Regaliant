@@ -2522,6 +2522,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(why) = storage_view_refusal(&s, write) {
             return Err(why);
         }
+        let overwrite_volume = !reads && self.volume_overwrite_armed(tsharp, write, uses);
         let t = &s.t;
         if reads && !initialized {
             self.refresh_carried_meta();
@@ -2621,7 +2622,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         } else {
             // The write-only volume starts with empty storage. All Z slices
             // are covered by the launch, so the predecessor needs no write-back.
-            if !self.volume_overwrite_armed(tsharp, write, declared) {
+            if !overwrite_volume {
                 self.reshape_sync_for(io, t.base, &ask, twin.unwrap_or(family.format), uses.compared);
             }
             let unproven = self.reshape(t.base, &ask)?;
@@ -2782,7 +2783,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 made: Made::Texture,
                 layout: s.layout.clone(),
                 slice_extent: slice_extent(&s.layout, &s.desc),
-                start_hole: if self.volume_overwrite_armed(tsharp, write, declared) {
+                start_hole: if overwrite_volume {
                     Some(hole::IMAGE_CONTENTS_UNPROVEN)
                 } else {
                     (s.dcc && !dcc_saved && !dcc_plain && dcc_clear.is_none() && !gpu_produced(io.arena.save_hole_at(t.base))).then_some(name::TEXTURE_DCC)

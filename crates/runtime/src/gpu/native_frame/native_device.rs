@@ -263,8 +263,10 @@ impl NativeDevice for RuntimeDevice {
 }
 
 #[test]
-#[ignore = "requires a fresh process-wide Vulkan context. Run by exact name."]
 fn pc8_selected_adapter_is_the_adapter_used_to_make_the_device() {
+    if !crate::mem::test_state::isolated(concat!(module_path!(), "::pc8_selected_adapter_is_the_adapter_used_to_make_the_device")) {
+        return;
+    }
     let missing = RuntimeDevice::select(|_| vec![c"VK_REGALIANT_missing_test_extension".to_owned()]);
     assert_eq!(missing.err(), Some("native_instance_extension_missing"));
 

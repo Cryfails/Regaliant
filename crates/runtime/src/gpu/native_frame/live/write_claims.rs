@@ -31,7 +31,8 @@ pub(crate) struct RecordedWrite {
 impl RecordedWrite {
     #[cfg(test)]
     pub(in crate::gpu::native_frame) fn fixture(declaration: WriteDeclaration, backing: Backing, store: Store) -> Self {
-        Self { lookup: None, claim: Claim(declaration.op.at.seq), declaration, backing, store, home_stamp: 0, layer_stamp: None }
+        Self { lookup: None, claim: Claim(declaration.op.at.seq), declaration, backing, store,
+            home_stamp: 0, layer_stamp: None, pieces: 1, host_destination: None }
     }
 
     /// Dynamic tickets survive the end of command buffer recording.

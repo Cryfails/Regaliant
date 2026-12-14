@@ -320,7 +320,7 @@ fn fog_volume_and_counter_reset() {
 #[ignore = "requires the three local four-frame captures"]
 fn joined_fog_volume_saved_launches() {
     use crate::gpu::native_frame::{
-        compute::{REG_NUM_THREAD_X, REG_PGM_LO, REG_RSRC2, REG_USER_DATA, dispatch_seal, overwrite},
+        compute::{REG_NUM_THREAD_X, REG_PGM_LO, REG_RSRC2, REG_START_X, REG_USER_DATA, dispatch_seal, overwrite},
         file_host::Save, images::{ImageCensusOnly, NativeImages}, savefmt::BLOCK, storeproof, trace,
     };
     use crate::hle::libs::agc_cmd::op::{DISPATCH_DIRECT, SET_SH_REG};
@@ -343,6 +343,11 @@ fn joined_fog_volume_saved_launches() {
             let words = |bytes: &[u8]| bytes.chunks_exact(4)
                 .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
             let records = trace::parse(&std::fs::read(dir.join(format!("cmd-{frame}.nftrace"))).unwrap()).unwrap();
+            let seeds = save.regs(frame).unwrap().unwrap();
+            let mut starts: BTreeMap<_, _> = seeds.iter().filter_map(|(queue, seed)| {
+                let first = REG_START_X as usize;
+                Some((*queue, <[u32; 3]>::try_from(seed.sh.get(first..first + 3)?).ok()?))
+            }).collect();
             let mut launches = Vec::new();
             for record in records.iter().filter(|record| record.kind != trace::KIND_SUBMISSION_START) {
                 let mut sh = BTreeMap::new();
@@ -358,17 +363,24 @@ fn joined_fog_volume_saved_launches() {
                     let opcode = (header >> 8) & 0xff;
                     if opcode == SET_SH_REG && let Some((&first, values)) = body.split_first() {
                         for (delta, &value) in values.iter().enumerate() {
-                            sh.insert(first + delta as u32, value);
+                            let register = first + delta as u32;
+                            sh.insert(register, value);
+                            if (REG_START_X..REG_START_X + 3).contains(&register)
+                                && let Some(start) = starts.get_mut(&record.queue)
+                            {
+                                start[(register - REG_START_X) as usize] = value;
+                            }
                         }
                     } else if opcode == DISPATCH_DIRECT && body.len() == 4
                         && sh.get(&REG_PGM_LO).is_some_and(|&word| word == reset_word || word == fog_word)
                     {
-                        launches.push((record.queue, record.base, sh.clone(), <[u32; 4]>::try_from(body).unwrap()));
+                        launches.push((record.queue, record.base, sh.clone(), <[u32; 4]>::try_from(body).unwrap(),
+                            starts.get(&record.queue).copied()));
                     }
                     packets = next;
                 }
             }
-            let [(reset_queue, reset_ib, reset, reset_args), (fog_queue, fog_ib, fog, fog_args)] = launches.as_slice() else {
+            let [(reset_queue, reset_ib, reset, reset_args, reset_start), (fog_queue, fog_ib, fog, fog_args, fog_start)] = launches.as_slice() else {
                 panic!("{name} frame {frame} must contain the reset and the fog launch");
             };
             assert_eq!((reset_queue, reset_ib), (fog_queue, fog_ib));
@@ -376,6 +388,8 @@ fn joined_fog_volume_saved_launches() {
             assert_eq!(fog[&REG_PGM_LO], fog_word);
             assert_eq!(reset_args, &[1, 1, 1, 0x41]);
             assert_eq!(fog_args, &[5, 3, 9, 0x41]);
+            assert_eq!(reset_start, &Some([0; 3]));
+            assert_eq!(fog_start, &Some([0; 3]));
             let threads = |regs: &BTreeMap<u32, u32>| std::array::from_fn(|axis| regs[&(REG_NUM_THREAD_X + axis as u32)]);
             let reset_code = words(&read(u64::from(reset_word) << 8, 16));
             let (code, reset_plan) = analyse_words(&reset_code, reset[&REG_RSRC2], threads(reset));
@@ -401,7 +415,7 @@ fn joined_fog_volume_saved_launches() {
             }
             let descriptor: [u32; 8] = words(&read(root - 0x50, 32)).try_into().unwrap();
             let launch = overwrite::Launch { user: &userdata, groups: [fog_args[0], fog_args[1], fog_args[2]],
-                local: threads(fog), whole_groups: true };
+                local: threads(fog), whole_groups: overwrite::whole_groups(fog_start.unwrap(), false, true) };
             let cell = overwrite::VolumeCell::prove(&proof, &plan.resources[proof.resource], proof.resource,
                 &descriptor, &launch, &block).expect("captured launch must arm every slice");
             let mut short = launch;

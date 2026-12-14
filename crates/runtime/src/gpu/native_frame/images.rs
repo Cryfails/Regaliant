@@ -1340,7 +1340,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     ) -> Result<super::resource::LifetimeClear, &'static str> {
         let decision = Self::plan_resource_view(
             &self.contents.ledger.history, None, held, current, target, allocation,
-            requested, None, None, access,
+            requested, None, None, None, access,
         )?;
         super::resource::LifetimeClear::prove(decision, target, requested, evidence, access)
     }

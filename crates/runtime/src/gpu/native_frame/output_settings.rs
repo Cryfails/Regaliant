@@ -57,6 +57,11 @@ pub(crate) struct Output {
 }
 
 impl Output {
+    /// Keep startup's Vulkan extension request alongside the adapter probe.
+    pub(super) fn instance_extensions(available: &[vk::ExtensionProperties]) -> Vec<std::ffi::CString> {
+        upscale::instance_extensions(available)
+    }
+
     /// Live only, once T has chosen an adapter but before it creates a logical device.
     /// Instance extensions come from `upscale::instance_extensions` before this step.
     pub(crate) fn probe(instance: &ash::Instance, adapter: vk::PhysicalDevice) -> Self {

@@ -288,7 +288,7 @@ fn start_present() {
 pub(crate) fn install_game_services() -> Result<(), &'static str> {
     runtime_host::services::install(runtime_host::services::GameServices {
         select: |_| {
-            let device = native_device::RuntimeDevice::select(super::upscale::instance_extensions)?;
+            let device = native_device::RuntimeDevice::select(output_settings::Output::instance_extensions)?;
             let (instance, adapter) = device.selected_adapter().ok_or("native_device_unavailable")?;
             let output = output_settings::Output::probe(instance, adapter);
             Ok((Box::new(device), Box::new(output)))

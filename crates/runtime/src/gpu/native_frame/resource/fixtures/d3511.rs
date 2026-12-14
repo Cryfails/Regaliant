@@ -156,7 +156,7 @@ fn scenario(base: u64, size: (u32, u32)) {
         let history = s.resource_history();
         let held = history.revalidate(shadow, part(left), backing(left.bytes), read(4)).unwrap();
         let decision = NativeImages::<crate::gpu::native_frame::images::NoDiag>::plan_resource_view(
-            history, None, held, backing(left.bytes), next_id, 1, &new_layout, None, None, read(8),
+            history, None, held, backing(left.bytes), next_id, 1, &new_layout, None, None, None, read(8),
         ).unwrap();
         assert_eq!(decision, ViewDecision::NewLifetime);
         let metadata = NativeContent {

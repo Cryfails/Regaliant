@@ -420,10 +420,6 @@ pub struct IndirectDrawInput<'a> {
 }
 
 impl<'a> IndirectDrawInput<'a> {
-    pub(super) fn context(&self) -> &'a CommandCtx<'a> {
-        self.context
-    }
-
     pub fn draw(&self) -> DrawInput<'a> {
         self.draw
     }

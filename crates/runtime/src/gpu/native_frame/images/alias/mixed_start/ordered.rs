@@ -824,7 +824,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
         }
         if work.pins.iter().any(|p| !p.held(self)) || !self.ordered_newer_held(&work.newer) { return Err(name::IMAGE_TWO_HOMES); }
-        if !self.ordered_plain_held(&work.plain) { return Err(name::IMAGE_GUEST_BYTES_COMPRESSED); }
+        if !self.ordered_plain_held(&work.plain) {
+            self.note_guest_compressed("ordered_alias_plain_not_held", work.plain.first().map_or(0, |&(at, _)| at), None);
+            return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+        }
         if !self.record_mixed_start(io, &work.transfer, |arena| work.current(arena))? {
             return Err(name::IMAGE_UPLOAD);
         }

@@ -1037,9 +1037,13 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         }
         let bytes = cache.layers.entry((range.base, range.len)).or_insert_with(|| {
             if self.refills.meta.find(range.base, range.base + range.len) != metaclear::Found::None {
+                self.note_guest_compressed("remap_htile_fill_pending", range.base, Some(range));
                 return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
             }
-            self.raw_source_check(arena, range).map_err(|_| name::IMAGE_GUEST_BYTES_COMPRESSED)?;
+            self.raw_source_check(arena, range).map_err(|_| {
+                self.note_guest_compressed("remap_raw_source_unproven", range.base, Some(range));
+                name::IMAGE_GUEST_BYTES_COMPRESSED
+            })?;
             let mut bytes = Vec::new();
             let len = usize::try_from(range.len).map_err(|_| metaclear::name::EXTENT_UNPROVEN)?;
             bytes.try_reserve_exact(len).map_err(|_| name::IMAGE_UPLOAD)?;
@@ -2250,6 +2254,97 @@ pub(in crate::gpu::native_frame::images) fn htile_offset(width: u32, samples: u3
     usize::try_from(block.checked_mul(BLOCK_BYTES)?.checked_add(byte)?).ok()
 }
 
+/// What one HTILE dword says of its 8 x 8 tile to a sampled read (`depth_layout::sampled_word`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) enum TileWord {
+    /// The fast-clear word of this depth (the bits of an f32, 0.0 or 1.0): the tile is cleared to it.
+    Clear(u32),
+    /// The uncompressed word: the plane's bytes of the tile are its data.
+    Plain,
+}
+
+/// The tiles of one layer a fill left a word over, by what each says (`plan_tiles`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) struct TileClears {
+    /// The rectangles (in texels) of the cleared tiles with the depth bits each is cleared to: strips of one row with one value merged, and equal
+    /// strips of the rows above merged.
+    pub rects: Vec<(u32, vk::Rect2D)>,
+    pub clear_tiles: u32,
+    pub plain_tiles: u32,
+}
+
+/// The tiles of the layer `layer` of a `(width, height)` image read through the fills `runs` (sorted, disjoint, over the layer's HTILE range
+/// `range`): each tile's word is the run that holds its dword, read by `read` (which sees the run, so the clear registers the run was
+/// recorded with can name its value); a tile no run holds is untouched. The rule of `alias/htile_part.rs::plan_layer`, with a clear value per
+/// run instead of one for the fill. One aspect at a time: a stencil-results layout is planned twice, once per aspect (`depth_layout`).
+/// `samples` 1, 2, 4 and 8 have a placement (`htile_offset`: one HTILE dword covers the 8 x 8 pixels of every sample, so a rectangle of tiles
+/// is a rectangle of pixels and `vkCmdClearAttachments` clears all samples of it); any other count is `EXTENT_UNPROVEN`. Err:
+/// `EXTENT_UNPROVEN` (the placement is not proven for a tile) or `read`'s refusal. Pure. Cost: one `htile_offset` and one binary search per
+/// tile (32,400 tiles at 1080p: about 0.2 ms, once per fill).
+pub(in crate::gpu::native_frame::images) fn plan_tiles(
+    (width, height): (u32, u32), samples: u32, layer: u32, range: GuestRange, runs: &[metaclear::MetaFill],
+    read: &dyn Fn(&metaclear::MetaFill) -> Result<TileWord, &'static str>,
+) -> Result<TileClears, &'static str> {
+    use std::collections::BTreeMap;
+    const TILE: u32 = 8;
+    let extent = metaclear::name::EXTENT_UNPROVEN;
+    let mut plan = TileClears::default();
+    // The index into `plan.rects` of the strip above, by (x, width, depth bits).
+    let mut above: BTreeMap<(i32, u32, u32), usize> = BTreeMap::new();
+    for by in (0..height.div_ceil(TILE)).map(|r| r * TILE) {
+        let mut strips: Vec<(u32, vk::Rect2D)> = Vec::new();
+        // The value of the strip the previous tile of this row extends, if it was a cleared tile.
+        let mut open: Option<u32> = None;
+        for bx in (0..width.div_ceil(TILE)).map(|c| c * TILE) {
+            let off = htile_offset(width, samples, layer, bx, by).ok_or(extent)? as u64;
+            if off.checked_add(4).is_none_or(|end| end > range.len) {
+                return Err(extent);
+            }
+            let at = range.base + off;
+            let i = runs.partition_point(|f| f.hi <= at);
+            let part = match runs.get(i).filter(|f| f.lo <= at) {
+                Some(f) => Some(read(f)?),
+                None => None,
+            };
+            match part {
+                Some(TileWord::Clear(bits)) => {
+                    plan.clear_tiles += 1;
+                    let (right, bottom) = ((bx + TILE).min(width), (by + TILE).min(height));
+                    match strips.last_mut().filter(|(v, _)| open == Some(*v) && *v == bits) {
+                        Some((_, strip)) => strip.extent.width += right - bx,
+                        None => strips.push((bits, vk::Rect2D {
+                            offset: vk::Offset2D { x: bx as i32, y: by as i32 },
+                            extent: vk::Extent2D { width: right - bx, height: bottom - by },
+                        })),
+                    }
+                    open = Some(bits);
+                }
+                other => {
+                    plan.plain_tiles += u32::from(other == Some(TileWord::Plain));
+                    open = None;
+                }
+            }
+        }
+        let mut row: BTreeMap<(i32, u32, u32), usize> = BTreeMap::new();
+        for (bits, strip) in strips {
+            let key = (strip.offset.x, strip.extent.width, bits);
+            let index = match above.get(&key).copied() {
+                Some(i) => {
+                    plan.rects[i].1.extent.height += strip.extent.height;
+                    i
+                }
+                None => {
+                    plan.rects.push((bits, strip));
+                    plan.rects.len() - 1
+                }
+            };
+            row.insert(key, index);
+        }
+        above = row;
+    }
+    Ok(plan)
+}
+
 /// The words `gpudetile::Job` gathers the HTILE dwords of one array slice with, in tight rows of one dword a tile (covdbz4, the shading rate
 /// attachment of a pass): the kernel's address is the same XOR-linear rule `htile_offset` is, in tile units (a tile is the 8 x 8 pixels one HTILE
 /// dword covers, so a pattern mask of the table is its pixel mask shifted right by 3, and the block is 128 x 64 tiles of 4 bytes, 32 KiB).
@@ -2438,5 +2533,101 @@ mod rate_tests {
         assert!(checked > 100_000, "{checked}");
         assert!(htile_rate_gather(64, 64, 3, 0).is_none());
         assert!(htile_rate_gather(0, 64, 1, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod sampled_tiles_tests {
+    use super::*;
+
+    const BASE: u64 = 0x2000_0000;
+
+    fn fill(lo: u64, word: u32) -> metaclear::MetaFill {
+        metaclear::MetaFill { lo, hi: lo + 4, word, index: 0 }
+    }
+
+    /// Reads 1 as a clear to 0.0, 2 as a clear to 1.0, 3 as the uncompressed word, anything else is the refusal.
+    fn read(f: &metaclear::MetaFill) -> Result<TileWord, &'static str> {
+        match f.word {
+            1 => Ok(TileWord::Clear(0.0f32.to_bits())),
+            2 => Ok(TileWord::Clear(1.0f32.to_bits())),
+            3 => Ok(TileWord::Plain),
+            _ => Err(metaclear::name::HTILE_WORD),
+        }
+    }
+
+    fn at(width: u32, x: u32, y: u32) -> u64 {
+        BASE + htile_offset(width, 1, 0, x, y).unwrap() as u64
+    }
+
+    #[test]
+    fn a_word_names_its_own_value_so_a_neighbour_of_another_value_makes_its_own_rectangle() {
+        let range = GuestRange { base: BASE, len: 0x8000 };
+        let w = 32;
+        let mut runs = vec![fill(at(w, 0, 0), 1), fill(at(w, 8, 0), 1), fill(at(w, 16, 0), 2), fill(at(w, 24, 8), 3)];
+        runs.sort_by_key(|f| f.lo);
+        let plan = plan_tiles((32, 16), 1, 0, range, &runs, &read).unwrap();
+        let zero = 0.0f32.to_bits();
+        let one = 1.0f32.to_bits();
+        assert_eq!(plan.rects, vec![
+            (zero, vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 16, height: 8 } }),
+            (one, vk::Rect2D { offset: vk::Offset2D { x: 16, y: 0 }, extent: vk::Extent2D { width: 8, height: 8 } }),
+        ]);
+        assert_eq!((plan.clear_tiles, plan.plain_tiles), (3, 1));
+    }
+
+    #[test]
+    fn equal_strips_of_one_value_merge_down_and_a_strip_of_another_value_does_not() {
+        let range = GuestRange { base: BASE, len: 0x8000 };
+        let w = 16;
+        // Rows of two tiles: the upper row both 0.0, the lower row 0.0 then 1.0.
+        let mut runs = vec![fill(at(w, 0, 0), 1), fill(at(w, 8, 0), 1), fill(at(w, 0, 8), 1), fill(at(w, 8, 8), 2)];
+        runs.sort_by_key(|f| f.lo);
+        let plan = plan_tiles((16, 16), 1, 0, range, &runs, &read).unwrap();
+        let zero = 0.0f32.to_bits();
+        let one = 1.0f32.to_bits();
+        assert_eq!(plan.rects, vec![
+            (zero, vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 16, height: 8 } }),
+            (zero, vk::Rect2D { offset: vk::Offset2D { x: 0, y: 8 }, extent: vk::Extent2D { width: 8, height: 8 } }),
+            (one, vk::Rect2D { offset: vk::Offset2D { x: 8, y: 8 }, extent: vk::Extent2D { width: 8, height: 8 } }),
+        ]);
+    }
+
+    #[test]
+    fn a_word_no_rule_reads_and_a_range_too_short_are_refused() {
+        let range = GuestRange { base: BASE, len: 0x8000 };
+        let w = 16;
+        assert_eq!(plan_tiles((16, 16), 1, 0, range, &[fill(at(w, 0, 0), 9)], &read), Err(metaclear::name::HTILE_WORD));
+        assert_eq!(plan_tiles((16, 16), 1, 0, GuestRange { base: BASE, len: 4 }, &[], &read), Err(metaclear::name::EXTENT_UNPROVEN));
+        for samples in [0, 3, 5, 16] {
+            assert_eq!(plan_tiles((16, 16), samples, 0, range, &[], &read), Err(metaclear::name::EXTENT_UNPROVEN), "samples {samples}");
+        }
+        let none = plan_tiles((16, 16), 1, 0, range, &[fill(BASE + 0x7000, 1)], &read).unwrap();
+        assert_eq!((none.clear_tiles, none.plain_tiles, none.rects.len()), (0, 0, 0));
+    }
+
+    /// A multisampled image has a placement for 2, 4 and 8 samples (one dword covers the 8 x 8 pixels of every sample): the same rectangles of
+    /// pixels come out, with the tile addresses each count's table gives.
+    #[test]
+    fn a_multisampled_layer_is_planned_as_rectangles_of_pixels() {
+        let range = GuestRange { base: BASE, len: 0x8000 };
+        for samples in [2u32, 4, 8] {
+            for layer in [0u32, 1, 3] {
+                let w = 16;
+                let place = |x: u32, y: u32| BASE + htile_offset(w, samples, layer, x, y).unwrap() as u64;
+                let mut runs = vec![fill(place(0, 0), 1), fill(place(8, 0), 1), fill(place(8, 8), 2)];
+                runs.sort_by_key(|f| f.lo);
+                let plan = plan_tiles((16, 16), samples, layer, range, &runs, &read).unwrap();
+                let rect = |x, y, w, h| vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width: w, height: h } };
+                assert_eq!(plan.rects, vec![
+                    (0.0f32.to_bits(), rect(0, 0, 16, 8)),
+                    (1.0f32.to_bits(), rect(8, 8, 8, 8)),
+                ], "samples {samples} layer {layer}");
+                assert_eq!((plan.clear_tiles, plan.plain_tiles), (3, 0));
+            }
+        }
+        // The 8 sample table puts a layer's tiles somewhere other than the 1, 2 and 4 sample table does.
+        assert_ne!(htile_offset(64, 8, 1, 8, 8), htile_offset(64, 4, 1, 8, 8));
+        assert_eq!(htile_offset(64, 2, 1, 8, 8), htile_offset(64, 4, 1, 8, 8));
     }
 }

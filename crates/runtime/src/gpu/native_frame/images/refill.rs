@@ -1614,6 +1614,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         if after(RULE_COMPRESSED) && !take_guest_compression(&mut off(), e, e.compressed() && (rec.alias_plain(&want) || self.meta_plain_of(base, e))) {
+            self.note_guest_compressed("refill_research_after_stop", base, None);
             research(evidence, name::IMAGE_GUEST_BYTES_COMPRESSED, None);
         }
         let layout = take_layout(&mut off(), e);
@@ -1709,6 +1710,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             |evaluation| take_guest_compression(evaluation, e, e.compressed() && (rec.alias_plain(&want) || self.meta_plain_of(base, e))),
             || take_guest_compression(&mut Evaluation::<SealOff>::off(), e, e.compressed() && (rec.alias_plain(&want) || self.meta_plain_of(base, e)))) {
             self.probe_compressed(arena, base, e, rec, &want, write);
+            let cell = want.first().and_then(|&(level, layer)| e.cell_span(level, layer)).map(|(a, z)| GuestRange { base: a, len: z.saturating_sub(a) });
+            self.note_guest_compressed("refill_plan_compressed_cell", base, cell);
             ask.stopped(RULE_COMPRESSED, StopAt::Plan);
             return rdna::decide!(P, evaluation, "draw.target.refill_plan.compressed", Err(name::IMAGE_GUEST_BYTES_COMPRESSED));
         }
@@ -2282,6 +2285,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         // The cells a dispatch is proven to overwrite whole, armed for this one bind of its storage view (`ImageStore::refill_overwrite`).
         let skip = std::mem::take(&mut self.refills.refill.armed);
+        // A read that consults HTILE (T# compression on: the descriptor carries the HTILE address, RDNA2 ISA bit 213) of a depth image whose HTILE a
+        // fill is pending over: the fill is the game's depth clear, taken before the read is bound (`take_sampled_depth_fill`), and before the idle
+        // test: a fill alone owes the refill nothing. A raw read (compression off) does not consult HTILE and keeps the plane as the engine holds
+        // it (`check_sampled_depth`). Cost: one `is_empty` per read.
+        if !write && !self.refills.meta.is_empty() && tsharp::guest_compression_enabled(tsharp) {
+            let requested = checked.map(|s| self.refill_use_of_spec(s, write)).or_else(|| self.refill_texture_view(tsharp, write, uses));
+            if let Some(TextureUse::Cells(base, _, layers)) = requested {
+                self.take_sampled_depth_fill(io, base, layers)?;
+            }
+        }
         if self.volume_overwrite_armed(tsharp, write, uses) || self.refills.refill.is_idle() {
             return Ok(());
         }
@@ -2352,7 +2365,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             base, levels, layers, caps, &super::gpudetile::available, &mut NativeAsk, false, Some(&*io.rec), Some(&c))?
                             else { return Ok(()) };
                         // Never write a competing image back into the block origins.
-                        if !plan.sync.is_empty() { return Err(name::IMAGE_GUEST_BYTES_COMPRESSED); }
+                        if !plan.sync.is_empty() {
+                            self.note_guest_compressed("refill_dcc_compose_sync", base, None);
+                            return Err(name::IMAGE_GUEST_BYTES_COMPRESSED);
+                        }
                         let scratches = self.dcc_compose_prepare(s, &c)?;
                         if let Err(why) = self.refill_run(io, base, plan) {
                             self.dcc_compose_abandon(scratches);

@@ -1940,12 +1940,38 @@ pub enum Found {
     Partial(MetaFill),
 }
 
+/// The clear registers the game had set when a metadata fill was recorded: DB_DEPTH_CLEAR (the bits of an f32) and, when the register is
+/// proven, DB_STENCIL_CLEAR (the clear value is bits 7:0). An HTILE word is only the fast-clear word of a value (PAL `Gfx9Htile::GetClearValue`,
+/// Mesa `HTILE_Z_CLEAR_REG`: "The DB register contain the full clear values"), so a reader that has no draw beside it (a sampled read of the
+/// depth image) needs these to name the value an interior depth word or the stencil half of a stencil-results word stands for. They are kept
+/// with the fill, never read later: a later register write must not change a value an earlier fill was made with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClearRegs {
+    pub depth_bits: u32,
+    pub stencil_clear: Option<u32>,
+}
+
+impl ClearRegs {
+    /// The clear registers `regs` holds now. None when DB_DEPTH_CLEAR was never written (no value is known: no source gives the hardware's
+    /// value of a register nothing wrote). DB_STENCIL_CLEAR is None when it was never written. Cost: two register reads.
+    pub fn of(regs: &super::regs::Regs) -> Option<ClearRegs> {
+        use super::targets::depth_block::{DB_DEPTH_CLEAR, DB_STENCIL_CLEAR};
+        regs.proven_addr(DB_DEPTH_CLEAR).then(|| ClearRegs {
+            depth_bits: regs.by_addr(DB_DEPTH_CLEAR),
+            stencil_clear: regs.proven_addr(DB_STENCIL_CLEAR).then(|| regs.by_addr(DB_STENCIL_CLEAR) & 0xFF),
+        })
+    }
+}
+
 /// The fills no target has bound yet, keyed by their metadata range. A later fill replaces what it overlaps; a write
 /// removes what it overlaps; a target that binds the metadata takes its range.
 #[derive(Clone, Debug, Default)]
 pub struct Pending {
     fills: Vec<MetaFill>,
     seen: u32,
+    /// The clear registers of the fills that were recorded with them, by the fill's `index` (ascending: `seen` only grows). A fill recorded
+    /// without them (`add`) has no entry. Entries of fills that are gone are dropped when the table doubles the fills it could serve.
+    regs: Vec<(u32, ClearRegs)>,
 }
 
 impl Pending {
@@ -1972,13 +1998,40 @@ impl Pending {
 
     /// A proven fill of `lo..hi` with `word` (the second fill replaces the first where they overlap).
     pub fn add(&mut self, lo: u64, hi: u64, word: u32) {
+        self.add_with_regs(lo, hi, word, None);
+    }
+
+    /// [`Pending::add`] with the clear registers the game had set when it made the fill (`ClearRegs::of`). A reader with no draw beside it reads
+    /// them back with [`Pending::regs_of`]. Cost: as `add`; one push when `regs` is given (and a sweep when the table has doubled).
+    pub fn add_with_regs(&mut self, lo: u64, hi: u64, word: u32, regs: Option<ClearRegs>) {
         self.subtract(lo, hi);
         // A metadata word must have the same byte phase throughout the range. The compute proof emits aligned stores.
         if lo < hi && (lo | hi) & 3 == 0 {
             let at = self.fills.partition_point(|f| f.lo < lo);
             self.fills.insert(at, MetaFill { lo, hi, word, index: self.seen });
+            if let Some(regs) = regs {
+                if self.regs.len() >= 16 && self.regs.len() >= 2 * self.fills.len() {
+                    let fills = &self.fills;
+                    self.regs.retain(|(i, _)| fills.iter().any(|f| f.index == *i));
+                }
+                self.regs.push((self.seen, regs));
+            }
         }
         self.seen += 1;
+    }
+
+    /// The clear registers the fill `f` (or a piece of it: a split keeps its `index`) was recorded with, if it was recorded with them.
+    /// Cost: one binary search; nothing while no fill carries registers.
+    pub fn regs_of(&self, f: &MetaFill) -> Option<ClearRegs> {
+        if self.regs.is_empty() {
+            return None;
+        }
+        self.regs.binary_search_by_key(&f.index, |(i, _)| *i).ok().map(|at| self.regs[at].1)
+    }
+
+    /// Whether two fills were recorded with the same clear registers (two pieces of one memset are one fill only then).
+    fn same_regs(&self, a: &MetaFill, b: &MetaFill) -> bool {
+        self.regs.is_empty() || self.regs_of(a) == self.regs_of(b)
     }
 
     /// The fill that holds the metadata `lo..hi`. A game clears one metadata block with several fills (a memset in pieces):
@@ -1995,7 +2048,7 @@ impl Pending {
         }
         let mut end = first.hi;
         for next in &self.fills[at + 1..] {
-            if end >= hi || next.lo != end || next.word != first.word {
+            if end >= hi || next.lo != end || next.word != first.word || !self.same_regs(&first, next) {
                 break;
             }
             end = next.hi;
@@ -2017,7 +2070,7 @@ impl Pending {
             }
             let piece = MetaFill { lo: f.lo.max(lo), hi: f.hi.min(hi), ..*f };
             match out.last_mut() {
-                Some(last) if last.hi == piece.lo && last.word == piece.word => last.hi = piece.hi,
+                Some(last) if last.hi == piece.lo && last.word == piece.word && self.same_regs(last, &piece) => last.hi = piece.hi,
                 _ => out.push(piece),
             }
         }
@@ -2865,5 +2918,65 @@ mod tests {
         assert_eq!((htile_uncompressed(false), htile_uncompressed(true)), (0xFFFC_000F, 0xFFFF_F3FF));
         assert_eq!(htile_word(1.0, true) & HTILE_STENCIL_WRITEMASK, 0x0F0);
         assert_eq!(HTILE_DEPTH_WRITEMASK | HTILE_STENCIL_WRITEMASK, u32::MAX);
+    }
+
+    /// Z clear registers kept with a fill: each value the fill was recorded with comes back by the fill, a split piece, and a merged run; a fill
+    /// recorded without registers has none; a later fill replaces them where it replaces the fill; pieces of one memset made with other registers
+    /// are not one fill.
+    #[test]
+    fn clear_registers_stay_with_the_fill_they_were_recorded_with() {
+        let r = |d: f32, s: Option<u32>| ClearRegs { depth_bits: d.to_bits(), stencil_clear: s };
+        let mut p = Pending::default();
+        p.add_with_regs(0x1000, 0x2000, 7, Some(r(0.5, Some(3))));
+        p.add(0x2000, 0x3000, 7);
+        let Found::Whole(first) = p.find(0x1000, 0x2000) else { panic!("whole") };
+        assert_eq!(p.regs_of(&first), Some(r(0.5, Some(3))));
+        let Found::Whole(second) = p.find(0x2000, 0x3000) else { panic!("whole") };
+        assert_eq!(p.regs_of(&second), None, "recorded without registers: none");
+        // The same word with other registers is not one fill with its neighbour.
+        assert!(matches!(p.find(0x1000, 0x3000), Found::Partial(_)));
+        assert_eq!(p.runs(0x1000, 0x3000).len(), 2);
+        // A split keeps the registers of both pieces.
+        p.subtract(0x1400, 0x1800);
+        let pieces = p.runs(0x1000, 0x2000);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces.iter().all(|f| p.regs_of(f) == Some(r(0.5, Some(3)))));
+        // Pieces of one memset made with the same registers are one fill again.
+        let mut q = Pending::default();
+        q.add_with_regs(0, 0x100, 1, Some(r(1.0, None)));
+        q.add_with_regs(0x100, 0x200, 1, Some(r(1.0, None)));
+        let Found::Whole(f) = q.find(0, 0x200) else { panic!("same registers hold the range together") };
+        assert_eq!(q.regs_of(&f), Some(r(1.0, None)));
+        q.add_with_regs(0x100, 0x200, 1, Some(r(0.25, None)));
+        assert!(matches!(q.find(0, 0x200), Found::Partial(_)));
+        // A replacement carries its own registers; nothing recorded: no entry at all.
+        q.add(0, 0x200, 1);
+        let Found::Whole(f) = q.find(0, 0x200) else { panic!("whole") };
+        assert_eq!(q.regs_of(&f), None);
+        // A big run of fills over one range sweeps the dead entries, never a live one.
+        let mut big = Pending::default();
+        for i in 0..64u64 {
+            big.add_with_regs(0, 0x100, i as u32, Some(r(0.5, None)));
+        }
+        let Found::Whole(f) = big.find(0, 0x100) else { panic!("whole") };
+        assert_eq!((f.word, big.regs_of(&f)), (63, Some(r(0.5, None))));
+        assert!(big.regs.len() < 40, "dead entries are swept: {}", big.regs.len());
+    }
+
+    /// `ClearRegs::of`: no value is known for a register nothing wrote; the stencil register is read only when proven, bits 7:0 only.
+    #[test]
+    fn clear_registers_are_read_only_where_the_game_wrote_them() {
+        use super::super::regs::{Regs, Space};
+        use super::super::targets::depth_block::{DB_DEPTH_CLEAR, DB_STENCIL_CLEAR};
+        let idx = |a: u32| (a - 0x28000) / 4;
+        let mut regs = Regs::unwritten();
+        assert_eq!(ClearRegs::of(&regs), None);
+        regs.set(Space::Ctx, idx(DB_STENCIL_CLEAR), 0xFFFF_FF05);
+        assert_eq!(ClearRegs::of(&regs), None, "the depth register decides: nothing wrote it");
+        regs.set(Space::Ctx, idx(DB_DEPTH_CLEAR), 0.5f32.to_bits());
+        assert_eq!(ClearRegs::of(&regs), Some(ClearRegs { depth_bits: 0.5f32.to_bits(), stencil_clear: Some(5) }));
+        let mut only_depth = Regs::unwritten();
+        only_depth.set(Space::Ctx, idx(DB_DEPTH_CLEAR), 1.0f32.to_bits());
+        assert_eq!(ClearRegs::of(&only_depth), Some(ClearRegs { depth_bits: 1.0f32.to_bits(), stencil_clear: None }));
     }
 }

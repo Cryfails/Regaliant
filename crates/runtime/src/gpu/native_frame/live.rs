@@ -8868,28 +8868,30 @@ mod tests {
         let sh = &r.queue.shared;
         let a = BASE + 0x1000;
         let span = GuestRange { base: a, len: 12 };
-        let blocked = |span| {
-            let mut delta = Unrun { live_indirect_slot: Some(r.slot), ..Unrun::default() };
-            UnrunBook::live_call(&sh.book, &mut delta).covers_indirect(span)
+        let blocked = |rig: &Rig, span| {
+            let mut delta = Unrun { live_indirect_slot: Some(rig.slot), ..Unrun::default() };
+            UnrunBook::live_call(&rig.queue.shared.book, &mut delta).covers_indirect(span)
         };
         sh.note_unrecorded(span, r.slot, &r.spine, "refused_producer");
         r.queue.fill(a, 1, 12).unwrap();
-        assert!(!blocked(span));
-        assert!(!blocked(GuestRange { base: a + 12, len: 12 }));
+        assert!(!blocked(&r, span));
+        assert!(!blocked(&r, GuestRange { base: a + 12, len: 12 }));
         let mut unknown = Unrun::default();
         unknown.raise("unknown_producer");
         sh.publish(&unknown, r.slot, &r.spine);
         r.queue.fill(a, 1, 12).unwrap();
-        assert!(blocked(span));
+        assert!(blocked(&r, span));
         sh.flip();
-        assert!(blocked(span));
+        assert!(blocked(&r, span));
         r.queue.fill(a, 1, 12).unwrap();
-        assert!(!blocked(span));
+        assert!(blocked(&r, span));
+
+        let image_rig = Rig::new(true);
         let mut image = Unrun::default();
         image.note_image(GuestRange { base: a, len: 4 });
-        sh.publish(&image, r.slot, &r.spine);
-        r.queue.fill(a, 1, 12).unwrap();
-        assert!(blocked(span));
+        image_rig.queue.shared.publish(&image, image_rig.slot, &image_rig.spine);
+        image_rig.queue.fill(a, 1, 12).unwrap();
+        assert!(blocked(&image_rig, span));
     }
 
     #[test]
@@ -9705,6 +9707,14 @@ mod tests {
         rec.cancel(claim).unwrap();
     }
 
+    fn submit_and_complete(r: &Rig) {
+        let target = r.spine.flush(r.slot).unwrap();
+        assert_ne!(target, 0);
+        r.fake.complete_all();
+        r.spine.step(std::time::Instant::now());
+        assert!(r.spine.done_value(r.slot) >= target);
+    }
+
     pub(in crate::gpu::native_frame) fn fixture_cross_flip_protection() {
         let r = Rig::new(true);
         let sh = &r.queue.shared;
@@ -9715,12 +9725,13 @@ mod tests {
         sh.flip();
         sh.flip();
         assert_eq!(hooks.wait_for_writers(a, 0x80), blocked);
-        let _pump = Pump::start(&r.fake, &r.spine);
         r.queue.rec.lock().cp_fill(r.buf(a, 0x40), 0).unwrap();
         sh.cut_fresh();
+        submit_and_complete(&r);
         assert_eq!(hooks.wait_for_writers(a, 0x80), blocked, "partial replacement protects the tail");
         r.queue.rec.lock().cp_fill(r.buf(a + 0x40, 0x40), 0).unwrap();
         sh.cut_fresh();
+        submit_and_complete(&r);
         assert!(matches!(hooks.wait_for_writers(a, 0x80), Wait::Done | Wait::NoWriter));
 
         let other = r.spine.attach(17, "other").unwrap();
@@ -9729,6 +9740,7 @@ mod tests {
         let stamp = sh.words.look(a, range.len).refused.unwrap().0;
         r.queue.rec.lock().cp_fill(r.buf(a, range.len), 0).unwrap();
         sh.cut_fresh();
+        submit_and_complete(&r);
         assert_eq!(sh.words.look(a, range.len).refused, Some((stamp, other)));
         assert_eq!(hooks.wait_for_writers(a, range.len), Wait::UnrunWriter { rseq: stamp, slot: other });
         sh.words.forget(&[(a, a + range.len)]);
@@ -9759,7 +9771,7 @@ mod tests {
         r.queue.rec.lock().buffer_use(r.buf(a, 4), Use::Write);
         r.spine.release(r.slot, vec![Effect::Label { addr: a, value: 0xcafef00d, wide: false }]).unwrap();
         assert_eq!(r.host.get(a), 0, "the effect has not completed");
-        let _pump = Pump::start(&r.fake, &r.spine);
+        submit_and_complete(&r);
         assert!(matches!(hooks.wait_for_writers(a, 4), Wait::Done | Wait::NoWriter));
         assert_eq!(r.host.get(a), 0xcafef00d);
         assert_eq!(hooks.wait_for_writers(a + 4, 4), Wait::UnrunWriter { rseq: missing, slot: r.slot });

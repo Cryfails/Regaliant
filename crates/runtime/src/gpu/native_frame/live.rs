@@ -6767,7 +6767,7 @@ impl LiveCp for LiveQueue {
         self.rec.lock().cp_stamp(top)
     }
 
-    fn before_flip(&self, info: &FlipInfo) -> Option<super::livepresent::Ticket> {
+    fn before_flip_at(&self, info: &FlipInfo, at: At) -> Option<super::livepresent::Ticket> {
         // Only the gfx queue's flip, and only with a present worker to show the picture.
         if !self.gfx || !super::present::started() {
             return None;
@@ -6775,6 +6775,7 @@ impl LiveCp for LiveQueue {
         // A call of this queue like a consumer's: the surface it names is not freed before the copy is recorded (`Flight`).
         let _call = InCall::new(&self.shared.flight, self.slot);
         let mut rec = self.rec.lock();
+        rec.begin_call();
         self.shared.leaf.close();
         let gfx = self.shared.counts.flips.load(Ordering::Relaxed);
         static PROBE: OnceLock<bool> = OnceLock::new();
@@ -6810,8 +6811,46 @@ impl LiveCp for LiveQueue {
                 return None;
             }
         };
-        let t = self.present.lock().prepare(surface, info, &mut *rec, &self.shared.leaf);
-        t.ok()
+        if let Some(surface) = surface && self.shared.arena.resource_providers.get().is_some() {
+            let proof = (|| {
+                use super::resource::{Access, Dependency, Visibility, WriteClaims};
+                let arena = QueueArena::new(&self.shared.arena, &self.spine, self.slot);
+                let (region, runs) = {
+                    let g = self.shared.lock_images();
+                    if self.shared.maps_waiting() {
+                        return Err("resource_maps_pending");
+                    }
+                    let region = g.0.display_region(surface)?;
+                    let mut runs = Vec::new();
+                    g.0.with_aliases(&mut |aliases| aliases.resident(&arena, region, &mut |_, run| {
+                        runs.push(run);
+                        Ok(())
+                    }))?;
+                    (region, runs)
+                };
+                rec.cmd();
+                let op = rec.operation(at, 0)?;
+                let access = Access::Gpu { op, usage: Use::TransferSrc };
+                if arena.check(access, region, &runs)? != Dependency::Ready {
+                    return Err("present_source_dependency_pending");
+                }
+                Ok(())
+            })();
+            if let Err(why) = proof {
+                super::livepresent::note_display_unproven();
+                self.holes.lock().note(why, 1);
+                return None;
+            }
+        }
+        let ticket = self.present.lock().prepare(surface, info, &mut *rec, &self.shared.leaf).ok()?;
+        if let Some(id) = ticket.validation_copy() {
+            let effect = super::submit::Effect::PresentCopy { id, recording: rec.recording() };
+            if self.spine.after_recorded(self.slot, effect) != Ok(true) {
+                self.holes.lock().note("present_copy_batch_unavailable", 1);
+                return None;
+            }
+        }
+        Some(ticket)
     }
 
     fn flip(&self) {
@@ -7081,6 +7120,19 @@ unsafe impl Send for LiveDraws {}
 
 impl CommandHook for LiveDraws {
     fn command(&mut self, c: &CommandCtx<'_>) {
+        self.run_command(c, None);
+    }
+
+    fn indirect_draw(&mut self, input: super::reader::IndirectDrawInput<'_>) {
+        let context = input.context();
+        self.run_command(context, Some(input.decode()));
+    }
+}
+
+impl LiveDraws {
+    fn run_command(
+        &mut self, c: &CommandCtx<'_>, indirect: Option<Result<super::reader::IndirectDraw, &'static str>>,
+    ) {
         use crate::hle::libs::agc_cmd::op;
         if matches!(c.opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) {
             return;
@@ -7114,6 +7166,7 @@ impl CommandHook for LiveDraws {
             let qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
             let mut cx = Ctx::live_call(Io { arena: &qa, rec: &mut *rec, holes: &mut holes }, &mut self.images, &*sh.shaders, UnrunBook::live_call(&sh.book, &mut delta));
             sh.arm(&mut cx);
+            cx.indirect_draw = indirect;
             // What the lane does with the draw: runs it (the gfx queue's), or skips it by a name.
             let refused = if !draw.runs() {
                 Some(name::LIVE_DRAW_NOT_RUN)
@@ -8048,7 +8101,7 @@ pub(super) fn open_game_store(
     }
     // The opener checks the matching device and translator namespace and
     // verifies the recorded manifests before any reader can use the store.
-    let store = load_store(&root).map_err(|error| {
+    let store = super::savedstore::SavedStore::open_prepared_game(&root).map(Arc::new).map_err(|error| {
         crate::error!("{}", super::boot::store_stop_reason_at(&root, &error));
         "native_host_prepared_store_unavailable"
     })?;

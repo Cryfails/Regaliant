@@ -285,6 +285,7 @@ pub enum Effect {
     /// A FLIP packet's video-out ticket (`Host::flip_reserved`): the flip is shown and reported to the title when the batch holding this effect is
     /// done, that is when the GPU work of the queue before the flip is done.
     FlipReady { ticket: u64 },
+    PresentCopy { id: super::present_validation::CopyId, recording: u64 },
 }
 
 impl Effect {
@@ -304,7 +305,7 @@ impl Effect {
             Effect::Words { words, .. } => words.iter().any(|&(addr, _)| overlaps(addr, 4)),
             Effect::Label { addr, wide, .. } => overlaps(*addr, if *wide { 8 } else { 4 }),
             Effect::Stamp { addr, wide, .. } => overlaps(*addr, if *wide { 8 } else { 4 }),
-            Effect::Eop { .. } | Effect::FlipReady { .. } => false,
+            Effect::Eop { .. } | Effect::FlipReady { .. } | Effect::PresentCopy { .. } => false,
         }
     }
 }
@@ -1004,6 +1005,13 @@ impl Spine {
         // Publish only after vkQueueSubmit2 has returned and released the physical queue's lock.
         self.submitted_a[slot].store(q.submitted, Ordering::SeqCst);
         for b in q.closed.drain(..items.len()) {
+            if super::present_validation::ENABLED {
+                for effect in &b.effects {
+                    if let Effect::PresentCopy { id, recording } = *effect {
+                        id.progress(OrderBatch { timeline: Timeline::Queue(slot), value: b.value }, recording, Phase::Submitted);
+                    }
+                }
+            }
             q.inflight.push_back(b);
         }
         self.prune_cpu_waits(slot, q);
@@ -1832,9 +1840,6 @@ impl Spine {
             self.advance_ct(slot, &mut q);
             self.wake_all();
         }
-        if last != 0 {
-            super::live::resource_batch_completed(self, slot, last);
-        }
     }
 
     fn run_effect(&self, slot: usize, batch: u64, e: &Effect, rseq: u64, observed: Instant, acc: &mut QStats) {
@@ -1883,6 +1888,9 @@ impl Spine {
                 self.host.commit_flip(*ticket);
                 late(acc);
             }
+            Effect::PresentCopy { id, recording } => {
+                id.progress(OrderBatch { timeline: Timeline::Queue(slot), value: batch }, *recording, Phase::Completed);
+            }
         }
     }
 
@@ -1890,6 +1898,7 @@ impl Spine {
     /// or a fatal device error. Never waits on a reader or on a lock a reader holds while it waits.
     pub fn run(self: Arc<Self>) {
         crate::log::set_thread_name("nframe-complete");
+        let mut resource_done = [0; MAX_QUEUES];
         loop {
             if self.host.shutting_down() || self.fatal.get().is_some() {
                 break;
@@ -1901,6 +1910,13 @@ impl Spine {
                 break;
             }
             self.step(Instant::now());
+            for (slot, last) in resource_done.iter_mut().enumerate() {
+                let done = self.done_value(slot);
+                if done > *last {
+                    super::live::resource_batch_completed(&self, slot, done);
+                    *last = done;
+                }
+            }
         }
     }
 

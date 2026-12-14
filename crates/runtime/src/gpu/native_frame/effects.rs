@@ -284,6 +284,9 @@ pub trait LiveCp: Send + Sync {
     fn before_flip(&self, _info: &FlipInfo) -> Option<super::livepresent::Ticket> {
         None
     }
+    fn before_flip_at(&self, info: &FlipInfo, _at: super::compute::At) -> Option<super::livepresent::Ticket> {
+        self.before_flip(info)
+    }
     /// The queue's FLIP packet was reached (its batch is closed and submitted).
     fn flip(&self) {}
     /// A title submission is about to be walked: the game's own map and unmap calls since the last one reach the sparse images the engine made
@@ -1871,7 +1874,7 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
         let host = self.host.clone();
         // L4: the flip's picture is copied in the batch this flip closes (nothing without a live engine and a present worker).
         let ticket = match &self.live {
-            Some(l) => host.display(index).and_then(|info| l.before_flip(&info)),
+            Some(l) => host.display(index).and_then(|info| l.before_flip_at(&info, self.reader_at(self.cur_packet))),
             None => None,
         };
         // The flip is shown and reported to the title (flip status, buffer busy, vblank pacing) once the GPU work of its queue before it is done,
@@ -1933,6 +1936,9 @@ impl<D: super::issue::allwhy::ReplayDiagnostics> Reader<D> {
                 // video-out port gave it), whatever flips another thread (a CPU `sceVideoOutSubmitFlip`) queued before it and however many tries a
                 // full queue took. It is not read from the process-wide `FRAMES` count, which the vblank thread alone writes.
                 let ordinal = info.display_ordinal;
+                if let Some(copy) = ticket.as_ref().and_then(|ticket| ticket.validation_copy()) {
+                    copy.associate(ordinal, info.address, info.width, info.height);
+                }
                 let sink = match &self.sink {
                     Some(s) => s.clone(),
                     None => super::current_sink(),

@@ -8648,28 +8648,36 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         if closes && W::ENABLED {
             return Err(Skip::of(refusal::INDEX_REWRITE_WHAT_IF));
         }
-        let indexed = super::regs::regvalid::indexed_geometry(c.opcode);
+        let typed = cx.indirect_draw.take().transpose().map_err(Skip::of)?;
+        let indexed = typed.as_ref().map_or_else(
+            || super::regs::regvalid::indexed_geometry(c.opcode), |draw| draw.index.is_some(),
+        );
         let multi = matches!(c.opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
-        let payload = required_packet_words::<OBSERVE>(c, shadow.as_deref_mut());
-        let Some(payload) = payload else {
-            return Err(Skip { detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED) });
+        let payload = if typed.is_none() {
+            required_packet_words::<OBSERVE>(c, shadow.as_deref_mut()).ok_or(Skip {
+                detail: Some(c.opcode), ..Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED)
+            })?
+        } else {
+            &[]
         };
         let p = |i: usize| payload[i];
-        // The initiator the saved frames carry: DMA source for the indexed forms, auto index for the others.
-        let initiator = if multi { p(8) } else { p(3) };
+        let initiator = typed.as_ref().map_or_else(|| if multi { p(8) } else { p(3) }, |draw| draw.initiator);
         vgt::initiator(initiator, if indexed { 0 } else { 2 })?;
-        // The base vertex location is 0 (the record's word then reaches no shader: the args job refuses a nonzero one). The
-        // start instance location is 0 or one of the 32 GS user-data registers (the vertex stage's header says which one it
-        // is: `check_indirect`).
-        if !indirect_sgpr_check::<false>(p(1), false).value || !indirect_start_loc(p(2)) {
+        let base_loc = typed.as_ref().map_or_else(|| p(1), |draw| draw.base_vertex_location);
+        let start_loc = typed.as_ref().map_or_else(|| p(2), |draw| draw.start_instance_location);
+        if !indirect_sgpr_check::<false>(base_loc, false).value || !indirect_start_loc(start_loc) {
             return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
         }
-        let indirect_base = indirect_base_proof::<false>(c).result?;
         let record = record_bytes(indexed);
         let caps = self.dev.caps();
+        let (index_base, index_count) = typed.as_ref().and_then(|draw| draw.index.as_ref())
+            .map_or((c.index_base, c.index_count), |index| (index.base, index.count));
         let mut count_addr = None;
         let (count, stride) = if multi {
-            let flags = p(3);
+            let flags = match &typed {
+                Some(draw) => draw.multi_control.ok_or(Skip::of(refusal::DRAW_OPCODE_UNSUPPORTED))?,
+                None => p(3),
+            };
             // Bits 15:0 draw index loc, 28 start index enable (both name an SGPR the CP would write).
             if !clear_packet_bits(flags, INDIRECT_DRAW_INDEX_LOC) || (indexed && !clear_packet_bits(flags, INDIRECT_START_INDEX_ENABLE)) {
                 return Err(Skip::of(refusal::INDIRECT_SGPR_LOCS));
@@ -8683,7 +8691,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             if !clear_packet_bits(flags, INDIRECT_USE_VGPRS) {
                 return Err(Skip::of(refusal::MULTI_USE_VGPRS));
             }
-            let (mut count, stride) = (p(4), p(7));
+            let (mut count, stride) = typed.as_ref().map_or_else(|| (p(4), p(7)), |draw| (draw.draw_count, draw.stride));
             if flags & (1 << 30) != 0 {
                 // The count is read from memory when the draw executes: min(the word, `count`) records.
                 let offered = self.dev.has_draw_indirect_count();
@@ -8697,10 +8705,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 if !admits_count {
                     return Err(Skip::of(refusal::DRAW_INDIRECT_COUNT_UNAVAILABLE));
                 }
-                if !clear_packet_bits(p(5), INDIRECT_COUNT_ALIGNMENT) {
-                    return Err(Skip::of(refusal::INDIRECT_ARGS_MISALIGNED));
-                }
-                count_addr = Some(u64::from(p(5)) | u64::from(p(6)) << 32);
+                count_addr = if let Some(draw) = &typed {
+                    draw.count_word.map(|bytes| bytes.base)
+                } else {
+                    if !clear_packet_bits(p(5), INDIRECT_COUNT_ALIGNMENT) {
+                        return Err(Skip::of(refusal::INDIRECT_ARGS_MISALIGNED));
+                    }
+                    Some(u64::from(p(5)) | u64::from(p(6)) << 32)
+                };
             }
             if zero_draw_count(count) {
                 return Ok(None);
@@ -8736,7 +8748,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let mut rewrite = None;
         if indexed {
             (ty, width) = index_type_of(regs, || caps.index_uint8)?;
-            if !range_offset_aligned(c.index_base, width) {
+            if !range_offset_aligned(index_base, width) {
                 return Err(Skip::of(refusal::INDEX_BASE_MISALIGNED));
             }
             restart_index_ok(regs, width)?;
@@ -8746,7 +8758,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             // the record's index count and first index (`indexform::plan_indirect`).
             let restarts = super::drawstate::restart_mode(targets::ctx(regs, 0x28A94), targets::ctx(regs, 0x2840C), width) != super::drawstate::Restart::Off;
             if !closes || restarts {
-                rewrite = indexform::plan_indirect(regs, width, c.index_count, count, W::ENABLED)?;
+                rewrite = indexform::plan_indirect(regs, width, index_count, count, W::ENABLED)?;
                 if closes && !rewrite.is_some_and(|r| r.scans()) {
                     // (A restart that no index can match: the loop without one, closed by the args job.)
                     rewrite = None;
@@ -8754,9 +8766,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             }
         }
         let sub = cx.io.arena.submission(c.queue, c.submit);
-        let args_base = indirect_start(indirect_base, p(0)).ok_or(hole::ARENA_GAP)?;
-        let args_len = u64::from(count - 1) * u64::from(stride) + record;
-        let args_range = GuestRange { base: args_base, len: args_len };
+        let args_range = if let Some(draw) = &typed {
+            draw.arguments.ok_or(hole::ARENA_GAP)?
+        } else {
+            let indirect_base = indirect_base_proof::<false>(c).result?;
+            let base = indirect_start(indirect_base, p(0)).ok_or(hole::ARENA_GAP)?;
+            GuestRange { base, len: u64::from(count - 1) * u64::from(stride) + record }
+        };
         self.serve_images(cx, args_range)?;
         let args = place::<OBSERVE>(cx, args_range, 4, refusal::INDIRECT_ARGS_MISALIGNED, sub, shadow.as_deref_mut())?;
         let count_word = match count_addr {
@@ -8770,14 +8786,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             let backing = if OBSERVE && let Some(mut evaluation) = shadow.as_deref_mut().and_then(|visit| {
                 survey_seal::exact(visit, survey_seal::INDEX_BACKING, "index_count", "command index buffer count", 0)
             }) {
-                admit_indirect_index_backing(&mut evaluation, c.index_count)
+                admit_indirect_index_backing(&mut evaluation, index_count)
             } else {
-                indirect_index_backing::<false>(c.index_count).value
+                indirect_index_backing::<false>(index_count).value
             };
             if !backing {
                 return Err(Skip::of(refusal::BUFFER_EMPTY));
             }
-            let range = GuestRange { base: c.index_base, len: u64::from(c.index_count) * width };
+            let range = GuestRange { base: index_base, len: u64::from(index_count) * width };
             self.serve_images(cx, range)?;
             let index = place::<OBSERVE>(cx, range, width, refusal::INDEX_BASE_MISALIGNED, sub, shadow.as_deref_mut())?;
             self.check_index_range::<OBSERVE>(cx.io.arena, index, shadow.as_deref_mut())?;
@@ -8785,7 +8801,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         } else {
             None
         };
-        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc: p(2), count_word, rewrite }))
+        Ok(Some(Issue::Indirect { indexed, args, count, stride, index, start_loc, count_word, rewrite }))
     }
 
     /// What an indirect draw needs once its stages are prepared: a start-instance slot decision that is read and a packet whose

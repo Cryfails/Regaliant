@@ -312,7 +312,11 @@ pub struct IndirectDrawInput<'a> {
     header: u32,
 }
 
-impl IndirectDrawInput<'_> {
+impl<'a> IndirectDrawInput<'a> {
+    pub(super) fn context(&self) -> &'a CommandCtx<'a> {
+        self.context
+    }
+
     /// Decode the requested work without accessing the argument or index memory.
     pub fn decode(self) -> Result<IndirectDraw, &'static str> {
         use super::{draw::refusal, issue::seam::hole::ARENA_GAP, regs::regvalid::indexed_geometry};
@@ -981,7 +985,7 @@ impl<D: ReplayDiagnostics> Reader<D> {
     }
 
     #[inline(always)]
-    fn reader_at(&self, packet: u64) -> At {
+    pub(super) fn reader_at(&self, packet: u64) -> At {
         At { queue: self.queue, submit: self.counts.submits, packet, seq: self.counts.packets }
     }
 

@@ -465,6 +465,14 @@ impl SavedStore {
     /// Load the shared store before the first frame. The verified whole-game store requires its
     /// driver binaries to load. Per-save startup can rebuild from checked SPIR-V in memory.
     pub fn open_live(root: &Path) -> Result<SavedStore, String> {
+        Self::open_live_with(root, true)
+    }
+
+    pub(super) fn open_prepared_game(root: &Path) -> Result<SavedStore, String> {
+        Self::open_live_with(root, false)
+    }
+
+    fn open_live_with(root: &Path, rebuild_rejected: bool) -> Result<SavedStore, String> {
         let c = crate::gpu::vk::ctx();
         // A store of bindless programs (`m1-store/bindless-*`): the draws' keys are of the bindless form, as `open_shared` takes them.
         crate::gpu::native_pass::direct::store::tool::set_bindless_records(crate::gpu::native_pass::direct::store::shared::is_bindless_root(root));
@@ -481,7 +489,7 @@ impl SavedStore {
             (reload.graphics, keys, reload.compute, reload.report)
         } else {
             let (store, keys) = NativeStore::load_shared_all(c, root)?;
-            let (compute, report) = startup::load_shared_compute(c, root, &keys, false, true)?;
+            let (compute, report) = startup::load_shared_compute(c, root, &keys, false, rebuild_rejected)?;
             (store, keys, compute, report)
         };
         crate::info!(

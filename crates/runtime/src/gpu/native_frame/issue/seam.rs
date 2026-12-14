@@ -2894,6 +2894,9 @@ pub trait ImageStore {
     fn display_source(&self, base: u64) -> Result<Option<Surface>, &'static str> {
         Ok(self.written(base))
     }
+    fn display_region(&self, _surface: Surface) -> Result<resource::Region, &'static str> {
+        Err(hole::IMAGE_CONTENTS_UNPROVEN)
+    }
     /// The surface the store holds at `base`, written in this frame or kept from an earlier one. None when it has
     /// none (a texture made now is a colour image from its T#). The default knows no more than `written`.
     fn held(&self, base: u64) -> Option<Surface> {
@@ -3830,22 +3833,23 @@ pub struct Ctx<'a> {
     /// The command gates of the ring (`ring::Gates`): a bindless command takes its gate blocks from here for its push constants
     /// (`rdna::translate::ring::PUSH_GATE`); none where there is no ring (every `take` is 0).
     pub gates: super::super::ring::Gates,
+    pub(crate) indirect_draw: Option<Result<super::super::reader::IndirectDraw, &'static str>>,
 }
 
 impl<'a> Ctx<'a> {
     /// The replay's context: the walk keeps the unrun book.
     pub fn replay(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: &'a mut Unrun) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None, gates: super::super::ring::Gates::none() }
+        Ctx { io, images, shaders, unrun: UnrunBook::replay(unrun), ring: 0, notes: None, gates: super::super::ring::Gates::none(), indirect_draw: None }
     }
 
     /// A live call's context: the call's own delta over the shared book (`UnrunBook::live_call`).
     pub fn live_call(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore, unrun: UnrunBook<'a>) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun, ring: 0, notes: None, gates: super::super::ring::Gates::none() }
+        Ctx { io, images, shaders, unrun, ring: 0, notes: None, gates: super::super::ring::Gates::none(), indirect_draw: None }
     }
 
     /// A live engine's context: it runs every command, so there is no unrun book.
     pub fn live(io: Io<'a>, images: &'a mut dyn ImageStore, shaders: &'a dyn ShaderStore) -> Ctx<'a> {
-        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0, notes: None, gates: super::super::ring::Gates::none() }
+        Ctx { io, images, shaders, unrun: UnrunBook::live(), ring: 0, notes: None, gates: super::super::ring::Gates::none(), indirect_draw: None }
     }
 }
 

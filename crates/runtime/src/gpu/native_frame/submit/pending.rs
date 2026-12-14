@@ -230,7 +230,7 @@ pub(super) fn cpu_ranges(e: &Effect) -> Vec<(u64, u64)> {
         Effect::Words { gpu: true, .. } => Vec::new(),
         Effect::Label { addr, wide, .. } => vec![(*addr, *addr + if *wide { 8 } else { 4 })],
         Effect::Stamp { addr, wide, .. } => vec![(*addr, *addr + if *wide { 8 } else { 4 })],
-        Effect::Eop { .. } | Effect::FlipReady { .. } => Vec::new(),
+        Effect::Eop { .. } | Effect::FlipReady { .. } | Effect::PresentCopy { .. } => Vec::new(),
     }
 }
 

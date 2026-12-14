@@ -134,7 +134,9 @@ pub(crate) fn shutdown_game() -> Result<(), &'static str> {
     if let Err(reason) = joined {
         return host.keep_for_process_exit(reason);
     }
-    host.stop()
+    host.stop()?;
+    super::super::present_validation::finish();
+    Ok(())
 }
 
 #[cfg(test)]

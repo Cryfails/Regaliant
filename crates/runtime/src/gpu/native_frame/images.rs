@@ -1362,7 +1362,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 continue;
             }
             let layout = if aspect == vk::ImageAspectFlags::STENCIL {
-                held.depth_layout.ok_or("resource_image_layout_unavailable")?
+                held.depth_layout.and_then(|layout| layout.stencil).ok_or("resource_image_layout_unavailable")?
                     .raw_db_layout(DsPlane::Stencil, held.samples > 1)?
             } else {
                 held.layout.as_ref().map_err(|why| why.name())?.clone()
@@ -3343,6 +3343,22 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
             }
         }
         Ok(Some(surface))
+    }
+
+    fn display_region(&self, surface: Surface) -> Result<super::resource::Region, &'static str> {
+        use super::resource::{Region, Resource, ResourceHistory};
+        let history = &self.contents.ledger.history;
+        let id = history.identity(surface)?;
+        let layout = history.layout(id, surface.aspect)?;
+        let (offset, len) = layout.layout.level_bytes(0).ok_or(hole::IMAGE_CONTENTS_UNPROVEN)?;
+        if layout.samples != 1 || surface.aspect != vk::ImageAspectFlags::COLOR || surface.extent != layout.extent {
+            return Err(hole::IMAGE_CONTENTS_UNPROVEN);
+        }
+        let base = layout.plane.base.checked_add(offset).ok_or(hole::IMAGE_CONTENTS_UNPROVEN)?;
+        Ok(Region {
+            resource: Resource::Image { id, surface, span: Span { base: surface.base, lo: 0, hi: 0, first: 0, count: 1 } },
+            bytes: GuestRange { base, len }, rect: None, z: None, samples: None,
+        })
     }
 
     fn held(&self, base: u64) -> Option<Surface> {

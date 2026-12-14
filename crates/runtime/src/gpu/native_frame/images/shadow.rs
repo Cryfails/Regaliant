@@ -13,12 +13,9 @@
 //!   Where it was not and the use is a read, the engine's own image of that format is filled by `vkCmdCopyImage` between size-compatible formats, the same way as a volume's.
 //!   An update through a copy would need a write-back; that is `class_view_image_not_mutable` (the image must be made viewable, see the report of this unit).
 //!
-//! No state outside this store: a shadow is keyed by (base, form), dropped (retired, freed once every queue is done with it: `RetireGate`) when its volume's image is
-//! no longer the store's, and freed at teardown. Writes through a shadow are `image_shadow_write_unbuilt`: the write-back copy and the ledger of the writes recorded through an image that is
-//! not the store's own are not built.
-//!
-//! Cost: nothing for a dispatch that names no such form. A shadowed read: one copy of the volume (about its bytes of GPU transfer) when its version changed since the last
-//! copy, else a lookup; one image per (base, form), made once.
+//! A shadow is held by base, image type and format. A storage dispatch writes
+//! its selected mip and slice window back to the source in queue order. The
+//! original surface remains the owner of the guest bytes and their versions.
 
 use super::*;
 use rdna::translate::ImageDim;
@@ -32,8 +29,9 @@ pub(super) const OVER_LIMIT: &str = "image_shadow_over_limit";
 pub(super) const UNOFFERED: &str = "image_shadow_format_unoffered";
 /// The store holds no image at the base the form names.
 pub(super) const UNKNOWN: &str = "image_shadow_source_unknown";
-/// A store or an atomic through a shadow: its write-back is not built.
-pub(super) const WRITE: &str = "image_shadow_write_unbuilt";
+/// The device has no storage image of the shadow's format and shape.
+const STORAGE_UNOFFERED: &str = "image_shadow_storage_unoffered";
+const TRANSFER_UNOFFERED: &str = "image_shadow_source_transfer_unoffered";
 /// A class view of an image that was not made viewable in the class's format, for an update (a shadow copy would lose the update).
 pub(super) const NOT_MUTABLE: &str = "class_view_image_not_mutable";
 
@@ -74,13 +72,21 @@ pub(super) fn shadow_shape(form: ViewForm, own: Option<ImageDim>, src: &Source) 
     }
     let (w, h) = (src.width, src.height);
     match form {
-        ViewForm::Shadow(dim) if src.volume => {
+        ViewForm::Shadow(dim) | ViewForm::ShadowClass(dim, _) if src.volume => {
+            let format = if let ViewForm::ShadowClass(_, format) = form {
+                if !createinfo::class_format_list(src.format).is_some_and(|list| list.contains(&format)) {
+                    return Err(SHAPE);
+                }
+                format
+            } else {
+                src.format
+            };
             let view = match dim {
                 ImageDim::D2 => vk::ImageViewType::TYPE_2D,
                 ImageDim::D2Array => vk::ImageViewType::TYPE_2D_ARRAY,
                 _ => return Err(SHAPE),
             };
-            Ok(Shape { image_type: vk::ImageType::TYPE_2D, format: src.format, extent: vk::Extent3D { width: w, height: h, depth: 1 }, levels: src.levels, layers: src.depth.max(1), view })
+            Ok(Shape { image_type: vk::ImageType::TYPE_2D, format, extent: vk::Extent3D { width: w, height: h, depth: 1 }, levels: src.levels, layers: src.depth.max(1), view })
         }
         ViewForm::Class(f) => {
             if f == src.format || !format_table::view_compatible(src.format, f) {
@@ -121,7 +127,7 @@ pub(super) fn needs_copy(copied: Option<(vk::Image, Option<u64>)>, image: vk::Im
 
 /// The levels and layers (first, count) a shadow's view covers, from the T#'s view range and layers. A volume's 2D read is slice 0 of the levels named; its 2D array
 /// read is every slice. A class view of a 2D T# is the T#'s first layer; of an array T# its layers; of a volume its one layer. Clamped into the shape. Pure.
-pub(super) fn view_window(form: ViewForm, shape: &Shape, range: (u32, u32), layers: (u32, u32)) -> ((u32, u32), (u32, u32)) {
+pub(super) fn view_window(form: ViewForm, shape: &Shape, range: (u32, u32), layers: (u32, u32), write: bool) -> ((u32, u32), (u32, u32)) {
     let top = shape.levels.saturating_sub(1);
     let lo = range.0.min(top);
     let hi = range.1.clamp(lo, top);
@@ -132,10 +138,10 @@ pub(super) fn view_window(form: ViewForm, shape: &Shape, range: (u32, u32), laye
     let window = match (form, shape.view) {
         (_, vk::ImageViewType::TYPE_2D) => count_of(layers.0, 1),
         (_, vk::ImageViewType::TYPE_3D) => (0, 1),
-        (ViewForm::Shadow(_), _) => (0, shape.layers),
+        (form, _) if form.volume_shadow() => (0, shape.layers),
         _ => count_of(layers.0, layers.1),
     };
-    ((lo, hi - lo + 1), window)
+    ((lo, if write { 1 } else { hi - lo + 1 }), window)
 }
 
 /// An engine-made image of a form, with the views made of it.
@@ -146,13 +152,14 @@ pub(super) struct Shadow {
     shape: Shape,
     /// The (image, write stamp) the last copy saw.
     copied: Option<(vk::Image, Option<u64>)>,
-    views: HashMap<[u32; 6], vk::ImageView>,
+    storage: bool,
+    views: HashMap<ViewKey, vk::ImageView>,
 }
 
 /// The shadows of one store: live by (base, form), and retired waiting for the queues.
 #[derive(Default)]
 pub(super) struct Shadows {
-    live: HashMap<(u64, ViewForm), Shadow>,
+    live: HashMap<(u64, vk::ImageType, vk::Format), Shadow>,
     retired: Vec<Shadow>,
 }
 
@@ -162,32 +169,175 @@ impl Shadows {
     }
 }
 
+/// A storage view has one mip. A volume UAV may also name a slice window.
+/// Array layers outside the real volume mip must never be copied back to it.
+fn volume_storage_layers(t: &Tsharp, shape: &Shape, level: u32) -> Result<(u32, u32), &'static str> {
+    let depth = (shape.layers >> level.min(31)).max(1);
+    let (first, count) = if tsharp::volume_uav(t) {
+        if t.depth > depth {
+            return Err(name::TEXTURE_3D_UAV_WINDOW);
+        }
+        (t.base_array, t.depth.saturating_sub(t.base_array))
+    } else {
+        (0, depth)
+    };
+    if count == 0 {
+        return Err(SHAPE);
+    }
+    Ok((first, if shape.view == vk::ImageViewType::TYPE_2D { 1 } else { count }))
+}
+
+fn shadow_view_format(format: vk::Format, uses: ImageUses, write: bool) -> Result<vk::Format, &'static str> {
+    if uses.degamma {
+        if !tsharp::degamma_uses_allowed(uses, write) {
+            return Err(name::TEXTURE_DEGAMMA_MIXED);
+        }
+        return if tsharp::is_srgb_format(format) { Ok(format) } else { tsharp::srgb_twin(format).ok_or(name::TEXTURE_DEGAMMA_NO_PAIR) };
+    }
+    if uses.skip && tsharp::is_srgb_format(format) {
+        if !tsharp::skip_uses_allowed(uses, write) {
+            return Err(name::TEXTURE_SKIP_DEGAMMA_MIXED);
+        }
+        return srgbpair::unorm_couple_of(format).ok_or(name::TEXTURE_SKIP_DEGAMMA_NO_PAIR);
+    }
+    Ok(format)
+}
+
+/// The volume-clamp fallback is carried in the paired sampler when the image
+/// view cannot express it without also affecting explicit texel loads.
+pub(in crate::gpu::native_frame) fn min_lod(
+    t: &Tsharp, levels: u32, write: bool, offered: bool, uses: ImageUses,
+) -> Result<(u32, u16), &'static str> {
+    let samples = uses.sample || uses.gather || uses.compared;
+    let base = t.base_level * 256;
+    if write || t.min_lod <= base || (!samples && !uses.other) {
+        return Ok((0, 0));
+    }
+    if samples && !(uses.other && !uses.compared) && (!offered || uses.fetch || uses.store) {
+        let last = levels.saturating_sub(1) * 256;
+        return Ok((0, (t.min_lod - base).min(last) as u16));
+    }
+    Ok((view_min_lod(t, levels, write, offered, uses)?, 0))
+}
+
+/// Bind the full level of the original volume. A sliced 3D descriptor is
+/// unnecessary when the shader uses a 2D shadow, whose array view carries the
+/// slice window instead. The original words still supply that window.
+pub(in crate::gpu::native_frame) fn backing_words(images: &dyn ImageStore, words: &[u32; 8]) -> Result<[u32; 8], &'static str> {
+    let t = Tsharp::decode(words);
+    if !tsharp::volume_uav(&t) {
+        return Ok(*words);
+    }
+    let mut full = images.uav_span_words(words, true)?.unwrap_or(*words);
+    full[4] &= !(0x1fff << 16);
+    Ok(full)
+}
+
+fn transfer_offered(features: vk::FormatFeatureFlags, write: bool) -> bool {
+    let mut needed = vk::FormatFeatureFlags::TRANSFER_SRC;
+    if write {
+        needed |= vk::FormatFeatureFlags::TRANSFER_DST;
+    }
+    features.contains(needed)
+}
+
+fn storage_offered(volume: bool, features: vk::FormatFeatureFlags, counts: vk::SampleCountFlags) -> bool {
+    volume && features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) && counts.contains(vk::SampleCountFlags::TYPE_1)
+}
+
+/// Views over one volume must alias the same shadow within the dispatch,
+/// including R32 atomics that reinterpret the source's numeric class.
+fn shadow_image_format(form: ViewForm, source: vk::Format, view: vk::Format) -> vk::Format {
+    if form.volume_shadow() {
+        if createinfo::class_format_list(source).is_some_and(|list| list.contains(&view)) {
+            return source;
+        }
+        return srgbpair::unorm_couple_of(view).unwrap_or(view);
+    }
+    view
+}
+
+/// The shadow has a 2D array layer for each slice of the volume. The copy
+/// writes back exactly the slices of this storage view at its one level.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_frame) struct WriteBack {
+    pub own: Surface,
+    pub shadow: Surface,
+    region: vk::ImageCopy,
+}
+
+fn write_back_region(extent: vk::Extent3D, level: u32, (first, count): (u32, u32)) -> vk::ImageCopy {
+    let subresource = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(level);
+    vk::ImageCopy::default()
+        .src_subresource(subresource.base_array_layer(first).layer_count(count))
+        .dst_subresource(subresource.layer_count(1))
+        .dst_offset(vk::Offset3D { x: 0, y: 0, z: first as i32 })
+        .extent(vk::Extent3D { width: (extent.width >> level.min(31)).max(1), height: (extent.height >> level.min(31)).max(1), depth: count })
+}
+
+impl WriteBack {
+    pub(in crate::gpu::native_frame) fn new(own: Surface, shadow: Surface) -> Result<Self, &'static str> {
+        let view = bindless::view_info(shadow.view).filter(|v| v.base == own.base && v.image == shadow.image && !v.volume && v.levels.1 == 1).ok_or(SHAPE)?;
+        let region = write_back_region(shadow.extent, view.levels.0, view.layers);
+        Ok(Self { own, shadow, region })
+    }
+
+    pub(in crate::gpu::native_frame) fn slices(self) -> (u32, u32) {
+        let first = self.region.src_subresource.base_array_layer;
+        (first, first + self.region.src_subresource.layer_count)
+    }
+
+    pub(in crate::gpu::native_frame) fn record(self, rec: &mut dyn Recorder, recording: vk::CommandBuffer) -> Result<(), &'static str> {
+        rec.image_use(self.shadow.image, self.shadow.image_aspect, Use::TransferSrc);
+        rec.image_use(self.own.image, self.own.image_aspect, Use::TransferDst);
+        let cmd = rec.cmd();
+        if cmd != recording || cmd == vk::CommandBuffer::null() {
+            return Err(rec.failed().unwrap_or(name::IMAGE_MEMORY_WRITE_NOT_APPLIED));
+        }
+        if let Some(why) = rec.failed() {
+            return Err(why);
+        }
+        unsafe {
+            ctx().device.cmd_copy_image(cmd, self.shadow.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                self.own.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[self.region]);
+        }
+        Ok(())
+    }
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
-    /// The surface a form (`ViewForm::Shadow`, `ViewForm::Class`) of a T# is read or updated through: the T#'s own surface (`own`, already bound and registered) is kept
-    /// as it is, and the surface returned has its base. See the module doc.
-    pub(super) fn shadow_serve(&mut self, io: &mut Io<'_>, own: Surface, tsharp: &[u32; 8], form: ViewForm, write: bool) -> Result<Surface, &'static str> {
+    /// Keeps the T#'s original image in the store. Only the descriptor sees
+    /// the 2D shadow or alternate class view.
+    pub(super) fn shadow_serve(&mut self, io: &mut Io<'_>, own: Surface, tsharp: &[u32; 8], uses: ImageUses, write: bool) -> Result<Surface, &'static str> {
         if own.is_null() {
             return Ok(own);
         }
+        let form = uses.form.0;
         let t = Tsharp::decode(tsharp);
         let dim = ImageDim::from_type(t.ty, t.depth);
         let e = self.active.surfaces.get(&own.base).filter(|e| e.image == own.image).ok_or(UNKNOWN)?;
         let src = Source { volume: e.volume, width: e.width, height: e.height, depth: e.depth, levels: e.levels, layers: e.layers, format: e.format, single: e.samples <= 1, color: e.aspect == vk::ImageAspectFlags::COLOR };
-        let shape = shadow_shape(form, dim, &src)?;
+        let mut shape = shadow_shape(form, dim, &src)?;
         let range = view_range(&t);
-        let layers = texture_layers(tsharp);
-        let ((lo, count), (first, layer_count)) = view_window(form, &shape, range, layers);
-        if let ViewForm::Class(format) = form {
-            // The same image, where it was made viewable in the class's format: every record keyed by the image stays right (an atomic is exact on the word).
-            let key = ViewKey {
-                ty: shape.view.as_raw(), format: format.as_raw(), aspect: vk::ImageAspectFlags::COLOR.as_raw(),
-                comps: if write { [0; 4] } else { swizzle_raw(t.dst_sel as u16) },
-                levels: if write { (range.0.min(shape.levels - 1), 1) } else { (lo, count) }, layers: (first, layer_count),
-                min_lod: 0, slices: (0, 0), purpose: if write { Purpose::Storage } else { Purpose::Sampled },
-            };
+        let ((lo, count), layers) = view_window(form, &shape, range, texture_layers(tsharp), write);
+        let layers = if write && form.volume_shadow() { volume_storage_layers(&t, &shape, lo)? } else { layers };
+        let offered = crate::gpu::vk::image_view_min_lod();
+        let min_lod = if form.volume_shadow() { min_lod(&t, count, write, offered, uses)?.0 }
+            else { view_min_lod(&t, count, write, offered, uses)? };
+        let logical_format = if matches!(form, ViewForm::Shadow(_)) { own.format } else { shape.format };
+        let format = shadow_view_format(logical_format, uses, write)?;
+        let comps = if write { IDENTITY } else { swizzle_of(t.dst_sel as u16).ok_or(name::TEXTURE_DST_SEL)? };
+        let key = ViewKey {
+            ty: shape.view.as_raw(), format: format.as_raw(), aspect: vk::ImageAspectFlags::COLOR.as_raw(),
+            comps: [comps.r.as_raw(), comps.g.as_raw(), comps.b.as_raw(), comps.a.as_raw()],
+            levels: (lo, count), layers, min_lod, slices: (0, 0),
+            purpose: if write { Purpose::Storage } else { Purpose::Sampled },
+        };
+        if let ViewForm::Class(_) = form {
+            let key = ViewKey { slices: if write && src.volume { tsharp::volume_window(&t) } else { (0, 0) }, ..key };
             let entry = self.active.surfaces.get_mut(&own.base).filter(|e| e.image == own.image).ok_or(UNKNOWN)?;
             match Self::view_in(entry, own.base, key) {
-                Ok(view) => return Ok(Surface { base: own.base, image: own.image, view, format, extent: own.extent, aspect: vk::ImageAspectFlags::COLOR, image_aspect: own.image_aspect }),
+                Ok(view) => return self.register_bound_surface(Surface { view, ..own }),
                 Err(why) if why == name::IMAGE_FORMAT_USAGE => {
                     if write {
                         return Err(NOT_MUTABLE);
@@ -196,22 +346,41 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 Err(why) => return Err(why),
             }
         }
-        if write {
-            return Err(WRITE);
+
+        if !transfer_offered(vkformat::format_features(src.format), write) {
+            return Err(TRANSFER_UNOFFERED);
         }
-        let key = (own.base, form);
-        if self.shadows.live.get(&key).is_some_and(|s| s.shape != shape || s.own != own.image) {
-            if let Some(old) = self.shadows.live.remove(&key) {
+        // D2 and D2Array, compatible R32 formats and the sRGB pair all
+        // share the same shadow allocation of a volume.
+        shape.format = shadow_image_format(form, src.format, format);
+        let view_features = vkformat::format_features(format);
+        if write && !view_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            return Err(STORAGE_UNOFFERED);
+        }
+        if !write && !view_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+            return Err(UNOFFERED);
+        }
+        if form.volume_shadow() {
+            shape.view = vk::ImageViewType::TYPE_2D_ARRAY;
+        }
+        let image_key = (own.base, shape.image_type, shape.format);
+        if self.shadows.live.get(&image_key).is_some_and(|s| s.shape != shape || s.own != own.image) {
+            if let Some(old) = self.shadows.live.remove(&image_key) {
                 self.shadows.retired.push(old);
             }
         }
-        if !self.shadows.live.contains_key(&key) {
-            let made = self.shadow_make(own.image, shape)?;
-            self.shadows.live.insert(key, made);
+        if !self.shadows.live.contains_key(&image_key) {
+            let made = self.shadow_make(own.image, shape, form.volume_shadow(), write)?;
+            self.shadows.live.insert(image_key, made);
         }
         let stamp = self.contents.ledger.latest.get(&own.base).copied();
         let device = self.device();
-        let shadow = self.shadows.live.get_mut(&key).ok_or(UNKNOWN)?;
+        let shadow = self.shadows.live.get_mut(&image_key).ok_or(UNKNOWN)?;
+        if write && !shadow.storage {
+            return Err(STORAGE_UNOFFERED);
+        }
+        // Some binds need the same bytes even when the shader writes. Prefill
+        // from the volume before the dispatch, since stores can be conditional.
         if needs_copy(shadow.copied, own.image, stamp) {
             let regions = copy_regions(&shape, &src);
             io.rec.image_use(own.image, own.image_aspect, Use::TransferSrc);
@@ -228,44 +397,60 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             };
             shadow.copied = Some((own.image, stamp));
         }
-        let view_key = [lo, count, first, layer_count, u32::from(t.dst_sel as u16), shape.view.as_raw() as u32];
-        let view = match shadow.views.get(&view_key) {
+        let view = match shadow.views.get(&key) {
             Some(&v) => v,
             None => {
-                let comps = swizzle_of(t.dst_sel as u16).ok_or(name::TEXTURE_DST_SEL)?;
-                let ci = vk::ImageViewCreateInfo::default().image(shadow.image).view_type(shape.view).format(shape.format).components(comps)
-                    .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: lo, level_count: count, base_array_layer: first, layer_count });
+                let mut usage = vk::ImageViewUsageCreateInfo::default()
+                    .usage(if write { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::SAMPLED });
+                let ci = vk::ImageViewCreateInfo::default().image(shadow.image)
+                    .view_type(vk::ImageViewType::from_raw(key.ty)).format(format).components(comps)
+                    .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: lo, level_count: count, base_array_layer: layers.0, layer_count: layers.1 })
+                    .push_next(&mut usage);
+                let mut clamp = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(min_lod as f32 / 256.0);
+                let ci = if min_lod != 0 { ci.push_next(&mut clamp) } else { ci };
                 let v = unsafe { device.device.create_image_view(&ci, None) }.map_err(|e| {
                     crate::warn!("native images: vkCreateImageView of a shadow {:?}: {e}", shape.format);
                     name::IMAGE_CREATE
                 })?;
-                bindless::note_view(v, bindless::ViewInfo { image: shadow.image, base: own.base, levels: (lo, count), layers: (first, layer_count), aspect: vk::ImageAspectFlags::COLOR.as_raw(), volume: shape.image_type == vk::ImageType::TYPE_3D });
-                shadow.views.insert(view_key, v);
+                bindless::note_view(v, bindless::ViewInfo { image: shadow.image, base: own.base, levels: (lo, count), layers, aspect: key.aspect, volume: shape.image_type == vk::ImageType::TYPE_3D });
+                shadow.views.insert(key, v);
                 v
             }
         };
-        let extent = if shape.image_type == vk::ImageType::TYPE_2D && src.volume { shape.extent } else { own.extent };
+        let extent = if form.volume_shadow() { shape.extent } else { own.extent };
         Ok(Surface { base: own.base, image: shadow.image, view, format: shape.format, extent, aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR })
     }
 
-    /// Makes the shadow image of a shape: sampled and both transfers, one sample, optimal tiling, no flags. Refused by name where the device does not offer the format for
-    /// them or the extent is above its limits.
-    fn shadow_make(&mut self, own: vk::Image, shape: Shape) -> Result<Shadow, &'static str> {
+    fn shadow_make(&mut self, own: vk::Image, shape: Shape, volume_shadow: bool, write: bool) -> Result<Shadow, &'static str> {
         let need = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
-        if !vkformat::format_features(shape.format).contains(need) {
+        let features = vkformat::format_features(shape.format);
+        if !features.contains(need) {
             return Err(UNOFFERED);
         }
         if let Some(offer) = crate::gpu::offer::current() && !offer.image_extent_fits(shape.image_type, false, [shape.extent.width, shape.extent.height, shape.extent.depth], shape.layers) {
             return Err(OVER_LIMIT);
         }
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let pair = volume_shadow.then(|| tsharp::srgb_twin(shape.format)).flatten();
+        let mutable = pair.is_some() || volume_shadow && createinfo::class_format_list(shape.format).is_some();
+        let flags = if mutable { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() };
+        let counts = if volume_shadow && features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            msaaimg::sample_counts(shape.format, usage | vk::ImageUsageFlags::STORAGE, flags)
+        } else {
+            vk::SampleCountFlags::empty()
+        };
+        let storage = storage_offered(volume_shadow, features, counts);
+        if write && !storage {
+            return Err(STORAGE_UNOFFERED);
+        }
         let spec = createinfo::CreateSpec {
-            flags: vk::ImageCreateFlags::empty(), image_type: shape.image_type, format: shape.format, extent: shape.extent, mip_levels: shape.levels, array_layers: shape.layers,
+            flags, image_type: shape.image_type, format: shape.format, extent: shape.extent, mip_levels: shape.levels, array_layers: shape.layers,
             samples: vk::SampleCountFlags::TYPE_1, tiling: vk::ImageTiling::OPTIMAL,
-            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+            usage: if storage { usage | vk::ImageUsageFlags::STORAGE } else { usage },
             initial_layout: vk::ImageLayout::UNDEFINED, cube_ok: false,
         };
-        let (image, _) = self.make_image(&spec, None, &None)?;
-        Ok(Shadow { own, image, shape, copied: None, views: HashMap::new() })
+        let (image, _) = self.make_image(&spec, pair, &None)?;
+        Ok(Shadow { own, image, shape, copied: None, storage, views: HashMap::new() })
     }
 
     /// Retires the shadows whose source is no longer the store's image at their base, then frees every retired shadow the queues are done with
@@ -274,8 +459,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if self.shadows.is_empty() {
             return;
         }
-        let gone: Vec<(u64, ViewForm)> = self.shadows.live.iter()
-            .filter(|((base, _), s)| self.active.surfaces.get(base).is_none_or(|e| e.image != s.own))
+        let gone: Vec<_> = self.shadows.live.iter()
+            .filter(|((base, ..), s)| self.active.surfaces.get(base).is_none_or(|e| e.image != s.own))
             .map(|(k, _)| *k).collect();
         for key in gone {
             if let Some(s) = self.shadows.live.remove(&key) {
@@ -312,12 +497,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         placer.release_on(c, s.image);
     }
-}
-
-/// The raw component mapping of a T#'s DST_SEL (the view key's `comps`); the identity where the selector has no mapping.
-fn swizzle_raw(dst_sel: u16) -> [i32; 4] {
-    let m = swizzle_of(dst_sel).unwrap_or_default();
-    [m.r.as_raw(), m.g.as_raw(), m.b.as_raw(), m.a.as_raw()]
 }
 
 #[cfg(test)]
@@ -418,6 +597,110 @@ mod tests {
         assert!(needs_copy(Some((a, None)), a, Some(1)), "the first recorded write");
     }
 
+    #[test]
+    fn volume_write_back_reverses_the_copy_at_the_selected_mip_and_slice_window() {
+        let source = volume(8, 4);
+        let shape = shadow_shape(ViewForm::Shadow(ImageDim::D2Array), Some(ImageDim::D3), &source).unwrap();
+        let regions = copy_regions(&shape, &source);
+        for (level, into_shadow) in regions.iter().enumerate() {
+            let back = write_back_region(shape.extent, level as u32, (0, into_shadow.extent.depth));
+            assert_eq!(back.src_subresource, into_shadow.dst_subresource);
+            assert_eq!(back.dst_subresource, into_shadow.src_subresource);
+            assert_eq!(back.extent, into_shadow.extent);
+        }
+        let back = write_back_region(shape.extent, 1, (1, 2));
+        assert_eq!(back.src_subresource.base_array_layer, 1);
+        assert_eq!(back.src_subresource.layer_count, 2);
+        assert_eq!(back.dst_subresource.base_array_layer, 0);
+        assert_eq!(back.dst_subresource.layer_count, 1);
+        assert_eq!(back.dst_offset.z, 1);
+        assert_eq!((back.extent.width, back.extent.height, back.extent.depth), (8, 4, 2));
+    }
+
+    #[test]
+    fn volume_storage_views_use_the_game_slice_window_at_each_level() {
+        let source = volume(8, 4);
+        let array = shadow_shape(ViewForm::Shadow(ImageDim::D2Array), Some(ImageDim::D3), &source).unwrap();
+        let two_d = Shape { view: vk::ImageViewType::TYPE_2D, ..array };
+        let srv = Tsharp::decode(&[0, 0, 0, 10 << 28, 7, 0, 0, 0]);
+        for level in 0..4 {
+            assert_eq!(volume_storage_layers(&srv, &array, level), Ok((0, 8 >> level)));
+            assert_eq!(volume_storage_layers(&srv, &two_d, level), Ok((0, 1)));
+        }
+        let window = Tsharp::decode(&[0, 0, 0, 10 << 28, (1 << 16) | 2, 1, 0, 0]);
+        assert_eq!(volume_storage_layers(&window, &array, 1), Ok((1, 2)));
+        assert_eq!(volume_storage_layers(&window, &two_d, 1), Ok((1, 1)));
+        assert_eq!(volume_storage_layers(&window, &array, 2), Err(name::TEXTURE_3D_UAV_WINDOW));
+        let empty = Tsharp::decode(&[0, 0, 0, 10 << 28, (3 << 16) | 2, 1, 0, 0]);
+        assert_eq!(volume_storage_layers(&empty, &array, 1), Err(SHAPE));
+    }
+
+    #[test]
+    fn class_storage_view_selects_one_mip_and_keeps_the_layer_window() {
+        let source = Source { levels: 4, ..flat(4, vk::Format::R32_SFLOAT) };
+        for f in [vk::Format::R32_UINT, vk::Format::R32_SINT] {
+            let form = ViewForm::Class(f);
+            let shape = shadow_shape(form, Some(ImageDim::D2Array), &source).unwrap();
+            for mip in 0..4 {
+                assert_eq!(view_window(form, &shape, (mip, 3), (1, 2), true), ((mip, 1), (1, 2)));
+            }
+            assert_eq!(view_window(form, &shape, (0, 3), (1, 2), false), ((0, 4), (1, 2)));
+        }
+    }
+
+    #[test]
+    fn compatible_volume_aliases_share_the_storage_image() {
+        use vk::Format as F;
+        let shadow = ViewForm::Shadow(ImageDim::D2Array);
+        let atomic = ViewForm::ShadowClass(ImageDim::D2, F::R32_UINT);
+        assert_eq!(shadow_image_format(atomic, F::R32_SFLOAT, F::R32_UINT), F::R32_SFLOAT);
+        assert_eq!(shadow_image_format(shadow, F::R32_SFLOAT, F::R32_SFLOAT), F::R32_SFLOAT);
+        assert_eq!(shadow_image_format(shadow, F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB), F::R8G8B8A8_UNORM);
+        assert_eq!(shadow_image_format(shadow, F::R8G8B8A8_SRGB, F::R8G8B8A8_SRGB), F::R8G8B8A8_UNORM);
+        assert_eq!(shadow_image_format(ViewForm::Class(F::R32_UINT), F::R32_SFLOAT, F::R32_UINT), F::R32_UINT);
+    }
+
+    #[test]
+    fn shadow_storage_follows_the_format_and_shape_offer() {
+        use vk::{FormatFeatureFlags as F, SampleCountFlags as S};
+        assert!(storage_offered(true, F::STORAGE_IMAGE, S::TYPE_1));
+        assert!(!storage_offered(true, F::SAMPLED_IMAGE, S::TYPE_1));
+        assert!(!storage_offered(true, F::STORAGE_IMAGE, S::TYPE_4));
+        assert!(!storage_offered(false, F::STORAGE_IMAGE, S::TYPE_1));
+        assert!(transfer_offered(F::TRANSFER_SRC, false));
+        assert!(!transfer_offered(F::TRANSFER_SRC, true));
+        assert!(!transfer_offered(F::TRANSFER_DST, false));
+        assert!(transfer_offered(F::TRANSFER_SRC | F::TRANSFER_DST, true));
+    }
+
+    #[test]
+    fn shadow_views_apply_the_sampling_format_and_min_lod() {
+        use vk::Format as F;
+        let plain = ImageUses { sample: true, ..ImageUses::default() };
+        let force = ImageUses { degamma: true, ..plain };
+        let skip = ImageUses { skip: true, ..plain };
+        assert_eq!(shadow_view_format(F::R8G8B8A8_UNORM, plain, false), Ok(F::R8G8B8A8_UNORM));
+        assert_eq!(shadow_view_format(F::R8G8B8A8_SRGB, plain, false), Ok(F::R8G8B8A8_SRGB));
+        assert_eq!(shadow_view_format(F::R8G8B8A8_UNORM, force, false), Ok(F::R8G8B8A8_SRGB));
+        assert_eq!(shadow_view_format(F::R8G8B8A8_SRGB, force, false), Ok(F::R8G8B8A8_SRGB));
+        assert_eq!(shadow_view_format(F::R8G8B8A8_SRGB, skip, false), Ok(F::R8G8B8A8_UNORM));
+        assert_eq!(shadow_view_format(F::R8G8B8A8_UNORM, skip, false), Ok(F::R8G8B8A8_UNORM));
+        assert_eq!(shadow_view_format(F::R32_UINT, force, false), Err(name::TEXTURE_DEGAMMA_NO_PAIR));
+        assert_eq!(shadow_view_format(F::R8G8B8A8_UNORM, force, true), Err(name::TEXTURE_DEGAMMA_MIXED));
+        assert_eq!(shadow_view_format(F::R8G8B8A8_UNORM, ImageUses { no_degamma: true, ..force }, false), Err(name::TEXTURE_DEGAMMA_MIXED));
+        assert_eq!(shadow_view_format(F::R8G8B8A8_SRGB, ImageUses { no_skip: true, ..skip }, false), Err(name::TEXTURE_SKIP_DEGAMMA_MIXED));
+
+        for clamp in 0..4096 {
+            let t = Tsharp::decode(&[0, clamp << 8, 0, (10 << 28) | (2 << 16) | (1 << 12), 7, 2 << 4, 0, 0]);
+            let expected = if clamp <= 256 { 0 } else { clamp.min(512) };
+            assert_eq!(min_lod(&t, 2, false, true, plain), Ok((expected, 0)));
+            assert_eq!(min_lod(&t, 2, false, false, plain), Ok((0, expected.saturating_sub(256) as u16)));
+            assert_eq!(min_lod(&t, 2, false, true, ImageUses { fetch: true, ..plain }), Ok((0, expected.saturating_sub(256) as u16)));
+            assert_eq!(min_lod(&t, 2, false, true, ImageUses { fetch: true, ..ImageUses::default() }), Ok((0, 0)));
+            assert_eq!(min_lod(&t, 1, true, false, plain), Ok((0, 0)));
+        }
+    }
+
     /// The view of a volume read as 2D is slice 0 of the T#'s levels; as a 2D array every slice; a class view of a 2D T# is one layer, of an array T# its layers, all
     /// clamped into the shape. Must change nothing: a range inside the shape is as the T# names it.
     #[test]
@@ -425,13 +708,13 @@ mod tests {
         let s = volume(6, 3);
         let arr = shadow_shape(ViewForm::Shadow(ImageDim::D2Array), Some(ImageDim::D3), &s).unwrap();
         let two = shadow_shape(ViewForm::Shadow(ImageDim::D2), Some(ImageDim::D3), &s).unwrap();
-        assert_eq!(view_window(ViewForm::Shadow(ImageDim::D2Array), &arr, (0, 2), (0, 1)), ((0, 3), (0, 6)));
-        assert_eq!(view_window(ViewForm::Shadow(ImageDim::D2), &two, (1, 9), (0, 1)), ((1, 2), (0, 1)));
+        assert_eq!(view_window(ViewForm::Shadow(ImageDim::D2Array), &arr, (0, 2), (0, 1), false), ((0, 3), (0, 6)));
+        assert_eq!(view_window(ViewForm::Shadow(ImageDim::D2), &two, (1, 9), (0, 1), false), ((1, 2), (0, 1)));
         let f = flat(4, vk::Format::R32_SFLOAT);
         let class = shadow_shape(ViewForm::Class(vk::Format::R32_UINT), Some(ImageDim::D2Array), &f).unwrap();
-        assert_eq!(view_window(ViewForm::Class(vk::Format::R32_UINT), &class, (0, 0), (1, 2)), ((0, 1), (1, 2)));
-        assert_eq!(view_window(ViewForm::Class(vk::Format::R32_UINT), &class, (0, 0), (3, 9)), ((0, 1), (3, 1)), "clamped to the last layer");
+        assert_eq!(view_window(ViewForm::Class(vk::Format::R32_UINT), &class, (0, 0), (1, 2), false), ((0, 1), (1, 2)));
+        assert_eq!(view_window(ViewForm::Class(vk::Format::R32_UINT), &class, (0, 0), (3, 9), false), ((0, 1), (3, 1)), "clamped to the last layer");
         let one = shadow_shape(ViewForm::Class(vk::Format::R32_UINT), Some(ImageDim::D2), &f).unwrap();
-        assert_eq!(view_window(ViewForm::Class(vk::Format::R32_UINT), &one, (0, 1), (2, 3)), ((0, 2), (2, 1)), "a 2D view is one layer");
+        assert_eq!(view_window(ViewForm::Class(vk::Format::R32_UINT), &one, (0, 1), (2, 3), false), ((0, 2), (2, 1)), "a 2D view is one layer");
     }
 }

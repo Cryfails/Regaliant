@@ -2543,8 +2543,10 @@ pub enum ViewForm {
     /// A volume (3D T#) the stage reads as this 2D dimension (2D or 2D array) where Vulkan has no descriptor view of the volume in that type
     /// (`compute::volume_shadow_needed`; unit N20-DC3): the T#'s own view of the volume is made as always (`tsharp::viewform::form_view` gives the
     /// own view for this form) and the consumer asks the store for the engine's own image of the declared type, a 2D array with one layer for each
-    /// slice, kept current by `vkCmdCopyImage` when the volume changed (`ImageStore::shadow_bind`).
+    /// slice, kept current by `vkCmdCopyImage` when the volume changed.
     Shadow(rdna::translate::ImageDim),
+    /// A 2D shadow whose storage format is the integer class of a volume atomic.
+    ShadowClass(rdna::translate::ImageDim, vk::Format),
     /// An image the stage reads or atomically updates in another number class than its T#'s (`compute::class_route`; unit N20-DC3): the engine's own
     /// image of the same shape in this Vulkan format, a format of the compatibility class of the T#'s (a 32-bit one-channel format for a 32-bit
     /// atomic), kept current by `vkCmdCopyImage` between size-compatible formats (`ImageStore::shadow_bind`).
@@ -2593,13 +2595,17 @@ impl ViewForm {
             ViewForm::Shadow(D2) => 12,
             ViewForm::Shadow(_) => 13,
             ViewForm::Class(_) => 14,
+            ViewForm::ShadowClass(..) => 15,
         }
     }
 
-    /// Whether the form is one the engine serves from an image of its own (`Shadow`, `Class`): the T#'s own view is made as always and the consumer asks
-    /// `ImageStore::shadow_bind` for the image the program reads or writes.
+    /// Whether a 2D shadow of a volume supplies this view.
+    pub fn volume_shadow(self) -> bool {
+        matches!(self, ViewForm::Shadow(_) | ViewForm::ShadowClass(..))
+    }
+
     pub fn is_shadow(self) -> bool {
-        matches!(self, ViewForm::Shadow(_) | ViewForm::Class(_))
+        matches!(self, ViewForm::Shadow(_) | ViewForm::ShadowClass(..) | ViewForm::Class(_))
     }
 }
 

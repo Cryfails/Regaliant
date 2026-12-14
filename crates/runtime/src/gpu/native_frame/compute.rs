@@ -4040,10 +4040,32 @@ fn storage_stamp_asks_name_the_bound_view_of_every_view_type() {
     assert_eq!(storage_stamp_ask(&[buffer], Some((0, 1))), Ok(None));
 }
 
+/// A thick volume interleaves mip bytes by slab. The plane is a
+/// conservative physical envelope, with an exact logical level and Z window.
+fn shadow_output_region(
+    id: super::resource::ImageId, layout: &super::resource::ImageLayout, surface: Surface,
+    mip: u32, layer: u32, slices: (u32, u32),
+) -> Result<super::resource::Region, &'static str> {
+    use super::resource::{Region, Resource};
+    use super::issue::seam::Span;
+    let depth = layout.layout.thick.as_ref().and_then(|thick| thick.mip_depth.get(mip as usize)).copied();
+    if let Some(depth) = depth {
+        if layout.samples != 1 || layer != 0 || surface.base != layout.plane.base || surface.aspect != layout.aspect
+            || slices.0 >= slices.1 || slices.1 > depth
+        {
+            return Err("dispatch_image_cell_layout");
+        }
+        let span = Span { base: surface.base, lo: mip, hi: mip, first: 0, count: 1 };
+        return Ok(Region { resource: Resource::Image { id, surface, span }, bytes: layout.plane, rect: None, z: Some(slices), samples: None });
+    }
+    let region = super::ranges::image_cell(id, layout, surface, mip, layer)?;
+    Ok(super::resource::Region { z: Some(slices), ..region })
+}
+
 impl DispatchWrites {
     fn prepare(
         cx: &mut Ctx<'_>, at: At, cb: vk::CommandBuffer, bound: &[Bound],
-        exact: Option<(usize, ExactBufferWrite)>, volume: Option<(usize, overwrite::VolumeCell)>,
+        shadow_writes: &[super::images::shadow::WriteBack], exact: Option<(usize, ExactBufferWrite)>, volume: Option<(usize, overwrite::VolumeCell)>,
         analysed: &Analysed, launch: &overwrite::Launch<'_>, wave64: bool, scalar_block: Option<&[u32]>,
         whole_volume: bool, indirect: bool, descriptors: &[Option<Vsharp>], evidence: Option<&dyn DispatchEvidence>,
         proof: super::resource::BindingProof,
@@ -4156,6 +4178,8 @@ impl DispatchWrites {
         }
         let mut cells = Vec::new();
         dispatch_seal::image_outputs(bound, |res, surface, mip, layers, words| {
+            let shadow = shadow_writes.iter().find(|write| write.shadow.view == surface.view);
+            let surface = shadow.map_or(surface, |write| write.own);
             if surface.is_null() || super::images::is_null_stand_in(surface.base) {
                 return Ok(());
             }
@@ -4163,7 +4187,8 @@ impl DispatchWrites {
                 return Err("dispatch_output_view_unavailable");
             }
             let t = Tsharp::decode(words);
-            let mut rectangles = overwrite::history_rects(analysed, res, &t, layers, launch, wave64);
+            let mut rectangles = if shadow.is_some() { Vec::new() }
+                else { overwrite::history_rects(analysed, res, &t, layers, launch, wave64) };
             if indirect && t.ty == 9 && let Some(evidence) = evidence {
                 for (layer, mip, rect) in evidence.indirect_image_stores(op, res, surface, words)? {
                     let level = mip.checked_sub(t.base_level).filter(|_| mip <= t.last_level)
@@ -4176,20 +4201,23 @@ impl DispatchWrites {
                     rectangles.push((layer, level, rect));
                 }
             }
-            cells.push((res, surface, mip, layers, t.base_level, rectangles));
+            cells.push((res, surface, mip, layers, t.base_level, rectangles, shadow.map(|write| write.slices())));
             Ok(())
         })?;
         if !cells.is_empty() {
             let mut regions = Vec::new();
             cx.images.with_history(&mut |history| {
-                for (res, surface, mip, (first, count), base_level, rectangles) in &cells {
+                for (res, surface, mip, (first, count), base_level, rectangles, slices) in &cells {
                     let (res, surface, mip, first, count) = (*res, *surface, *mip, *first, *count);
                     let id = history.identity(surface)?;
                     let layout = history.layout(id, surface.aspect)?;
-                    let full_volume = (whole_volume && layout.layout.thick.is_some())
-                        || volume.is_some_and(|(index, proof)| res == index && proof.matches(surface));
+                    let full_volume = slices.is_none() && ((whole_volume && layout.layout.thick.is_some())
+                        || volume.is_some_and(|(index, proof)| res == index && proof.matches(surface)));
                     for layer in first..first.checked_add(count).ok_or("dispatch_image_cell_layout")? {
-                        let reach = super::ranges::image_cell(id, layout, surface, mip, layer)?;
+                        let reach = match slices {
+                            Some(slices) => shadow_output_region(id, layout, surface, mip, layer, *slices)?,
+                            None => super::ranges::image_cell(id, layout, surface, mip, layer)?,
+                        };
                         let size = &layout.layout.mips[mip as usize];
                         let coverage = overwrite::cell_stores((size.texel_w, size.texel_h),
                             rectangles.iter().filter_map(|&(slice, level, rect)| {
@@ -6449,29 +6477,91 @@ pub fn class_route(slot: ResSpec, have: ResSpec, atomic: Option<NumClass>, forma
     }
 }
 
-/// Unit N20-DC3: the form the store serves a plain image from where the program's spec differs from the T#'s and the engine makes the image the program declares
-/// (`ViewForm::Shadow`: a volume read as 2D or as a 2D array, a copy of its slices; `ViewForm::Class`: a 32-bit atomic through a view of the same image in the atomic's class),
-/// or the name of what stays refused. `view_built` is that a view of the declared dimension answers (`plain_image_view`: no class route is asked then), `written` that the
-/// resource is stored to or atomically updated, `mips` the per-level storage binding. Pure.
-/// * A volume read: `Some(Shadow(dim))`. A volume written (a store, an atomic, a per-level storage view): `volume_shadow_write_unbuilt` (the shadow's write-back and the
-///   ledger of writes through an image the store does not own are not built).
-/// * An atomic class view: `Some(Class(R32_UINT or R32_SINT))`; per-level: `class_view_mips_unbuilt`.
-/// * A filtered sample of an integer T# stays `class_view_unbuilt` (it needs the shader store's form of the T#'s class, with a NEAREST filter: lane PS2).
-/// * Everything else: `None` (the dispatch binds as it did).
-pub fn served_form(volume: Option<ImageDim>, class: ClassRoute, view_built: bool, written: bool, mips: bool) -> Result<Option<super::issue::seam::ViewForm>, &'static str> {
+/// Native binding for a stored image spec that differs from its T#.
+pub fn served_form(volume: Option<ImageDim>, class: ClassRoute, view_built: bool) -> Result<Option<super::issue::seam::ViewForm>, &'static str> {
     use super::issue::seam::ViewForm;
     if let Some(dim) = volume {
-        return if written || mips { Err("volume_shadow_write_unbuilt") } else { Ok(Some(ViewForm::Shadow(dim))) };
+        return Ok(Some(match class {
+            ClassRoute::AtomicView(format) => ViewForm::ShadowClass(dim, format),
+            ClassRoute::FilteredInteger(_) => return Err("class_view_unbuilt"),
+            ClassRoute::None => ViewForm::Shadow(dim),
+        }));
     }
     if view_built {
         return Ok(None);
     }
     match class {
         ClassRoute::None => Ok(None),
-        ClassRoute::AtomicView(_) if mips => Err("class_view_mips_unbuilt"),
         ClassRoute::AtomicView(format) => Ok(Some(ViewForm::Class(format))),
         ClassRoute::FilteredInteger(_) => Err("class_view_unbuilt"),
     }
+}
+
+/// Evaluate the class of a volume atomic in the 2D shape it declares.
+fn dispatch_class_form(slot: ResSpec, have: ResSpec, atomic: Option<NumClass>, format: Option<vk::Format>) -> (ClassRoute, Option<ImageDim>) {
+    if let (ResSpec::Image { dim: dim @ (ImageDim::D2 | ImageDim::D2Array), .. },
+        ResSpec::Image { dim: ImageDim::D3, class, depth }) = (slot, have)
+    {
+        let class = class_route(slot, ResSpec::Image { dim, class, depth }, atomic, format);
+        (class, (!matches!(class, ClassRoute::None)).then_some(dim))
+    } else {
+        (class_route(slot, have, atomic, format), None)
+    }
+}
+
+// Existing sampler floor values are unsigned 4.8 LODs (12 bits). The high bit
+// distinguishes a lower bound from the existing clamp to one exact mip.
+const SHADOW_SAMPLER_LOWER_BOUND: u16 = 1 << 15;
+
+fn shadow_sampler_words(mut words: [u32; 4], floor: u16) -> ([u32; 4], u16) {
+    if floor & SHADOW_SAMPLER_LOWER_BOUND == 0 {
+        return (words, floor);
+    }
+    let floor = u32::from(floor & !SHADOW_SAMPLER_LOWER_BOUND);
+    let min = (words[1] & 0xfff).max(floor);
+    let max = ((words[1] >> 12) & 0xfff).max(min);
+    words[1] = (words[1] & !0xff_ffff) | (max << 12) | min;
+    (words, 0)
+}
+
+#[cfg(test)]
+#[test]
+fn volume_shadow_sampler_floor_keeps_other_sampler_bits_and_the_existing_maximum() {
+    let words = [19, 0x5a00_0000 | (0x400 << 12) | 0x80, 128, 256];
+    let floor = SHADOW_SAMPLER_LOWER_BOUND | 0x100;
+    assert_eq!(shadow_sampler_words(words, 0), (words, 0));
+    assert_eq!(shadow_sampler_words(words, 0x200), (words, 0x200));
+    assert_eq!(shadow_sampler_words(words, floor), ([19, 0x5a00_0000 | (0x400 << 12) | 0x100, 128, 256], 0));
+    assert_eq!(shadow_sampler_words(words, SHADOW_SAMPLER_LOWER_BOUND | 0x600),
+        ([19, 0x5a00_0000 | (0x600 << 12) | 0x600, 128, 256], 0));
+}
+
+fn writes_shadow_home(home: vk::Image, bindings: &[(Surface, bool)]) -> bool {
+    bindings.iter().any(|(surface, write)| *write && surface.image == home)
+}
+
+#[cfg(test)]
+#[test]
+fn volume_shadow_write_refuses_a_second_writer_of_the_original_image() {
+    use ash::vk::Handle;
+    let home = Surface {
+        base: 0x5000,
+        image: vk::Image::from_raw(1),
+        view: vk::ImageView::from_raw(10),
+        format: vk::Format::R32_UINT,
+        extent: vk::Extent3D { width: 16, height: 16, depth: 4 },
+        aspect: vk::ImageAspectFlags::COLOR,
+        image_aspect: vk::ImageAspectFlags::COLOR,
+    };
+    let shadow = Surface { image: vk::Image::from_raw(2), view: vk::ImageView::from_raw(11), ..home };
+    assert!(!writes_shadow_home(home.image, &[(shadow, true)]));
+    assert!(!writes_shadow_home(home.image, &[(home, false), (shadow, true)]));
+    assert!(writes_shadow_home(home.image, &[(home, true), (shadow, true)]));
+}
+
+/// Claims use the guest's own image. GPU bindings keep the shadow view.
+fn dispatch_image_home(surface: Surface, writes: &[super::images::shadow::WriteBack]) -> Surface {
+    writes.iter().find(|write| write.shadow.view == surface.view).map_or(surface, |write| write.own)
 }
 
 /// Unit N20-DC3, item 5 (G398): `class_route` over EVERY T# format the store admits, against an oracle of the rule from the facts alone (the class of the T#'s format, the code's atomic
@@ -6528,33 +6618,38 @@ fn class_route_over_every_t_sharp_format_keeps_the_rules_of_the_routes() {
     assert_eq!(r32_formats.len(), 3, "R32 float, uint and sint all appear among the T# formats: {r32_formats:?}");
 }
 
-/// Unit N20-DC3: `served_form`, every case. A volume read is a shadow of the declared dimension; a volume written, and any per-level storage binding of one, keeps its named
-/// refusal; an atomic class view is the class form, per-level refused by name; a filtered integer stays `class_view_unbuilt`. Must change nothing: no volume, no class route, and
-/// a dimension a view answers (the class route is not asked then) are `None`, for every written and mips value.
 #[cfg(test)]
 #[test]
 fn served_form_names_each_route_and_changes_nothing_otherwise() {
     use super::issue::seam::ViewForm;
     for dim in [ImageDim::D2, ImageDim::D2Array] {
-        assert_eq!(served_form(Some(dim), ClassRoute::None, false, false, false), Ok(Some(ViewForm::Shadow(dim))));
-        assert_eq!(served_form(Some(dim), ClassRoute::None, false, true, false), Err("volume_shadow_write_unbuilt"));
-        assert_eq!(served_form(Some(dim), ClassRoute::None, false, false, true), Err("volume_shadow_write_unbuilt"));
+        assert_eq!(served_form(Some(dim), ClassRoute::None, false), Ok(Some(ViewForm::Shadow(dim))));
+        assert_eq!(served_form(Some(dim), ClassRoute::AtomicView(vk::Format::R32_UINT), false),
+            Ok(Some(ViewForm::ShadowClass(dim, vk::Format::R32_UINT))));
     }
-    for (c, f) in [(NumClass::Uint, vk::Format::R32_UINT), (NumClass::Sint, vk::Format::R32_SINT)] {
-        let _ = c;
-        assert_eq!(served_form(None, ClassRoute::AtomicView(f), false, true, false), Ok(Some(ViewForm::Class(f))));
-        assert_eq!(served_form(None, ClassRoute::AtomicView(f), false, true, true), Err("class_view_mips_unbuilt"));
-        // A view of the declared dimension answers: no class route is asked.
-        assert_eq!(served_form(None, ClassRoute::AtomicView(f), true, true, false), Ok(None));
+    for f in [vk::Format::R32_UINT, vk::Format::R32_SINT] {
+        assert_eq!(served_form(None, ClassRoute::AtomicView(f), false), Ok(Some(ViewForm::Class(f))));
+        assert_eq!(served_form(None, ClassRoute::AtomicView(f), true), Ok(None));
     }
-    assert_eq!(served_form(None, ClassRoute::FilteredInteger(NumClass::Uint), false, false, false), Err("class_view_unbuilt"));
-    assert_eq!(served_form(None, ClassRoute::FilteredInteger(NumClass::Sint), true, false, false), Ok(None));
-    for written in [false, true] {
-        for mips in [false, true] {
-            assert_eq!(served_form(None, ClassRoute::None, false, written, mips), Ok(None));
-            assert_eq!(served_form(None, ClassRoute::None, true, written, mips), Ok(None));
-        }
+    assert_eq!(served_form(None, ClassRoute::FilteredInteger(NumClass::Uint), false), Err("class_view_unbuilt"));
+    assert_eq!(served_form(None, ClassRoute::FilteredInteger(NumClass::Sint), true), Ok(None));
+    assert_eq!(served_form(None, ClassRoute::None, false), Ok(None));
+    assert_eq!(served_form(None, ClassRoute::None, true), Ok(None));
+}
+
+#[cfg(test)]
+#[test]
+fn volume_class_form_uses_the_declared_atomic_class() {
+    let image = |dim, class| ResSpec::Image { dim, class, depth: false };
+    let volume = image(ImageDim::D3, NumClass::Float);
+    for dim in [ImageDim::D2, ImageDim::D2Array] {
+        assert_eq!(dispatch_class_form(image(dim, NumClass::Sint), volume, Some(NumClass::Sint), Some(vk::Format::R32_SFLOAT)),
+            (ClassRoute::AtomicView(vk::Format::R32_SINT), Some(dim)));
+        assert_eq!(dispatch_class_form(image(dim, NumClass::Float), volume, None, Some(vk::Format::R32_SFLOAT)),
+            (ClassRoute::None, None));
     }
+    assert_eq!(dispatch_class_form(image(ImageDim::D3, NumClass::Uint), volume, Some(NumClass::Uint), Some(vk::Format::R32_SFLOAT)),
+        (ClassRoute::AtomicView(vk::Format::R32_UINT), None));
 }
 
 /// What a plain image resource's fit and view decide at the bind (the `match fit` of `run_observation`, lifted so every `PlainFit` by mips by carry is a test).
@@ -8322,6 +8417,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
 
         let mut bound: Vec<Bound> = Vec::with_capacity(plan.resources.len());
+        let mut shadow_writes = Vec::new();
+        let mut shadow_sampler_floors = Vec::new();
         let pin_image_inputs = cx.unrun.is_live() && !run_all && cx.io.arena.visibility().is_ok();
         let mut buffer_descriptors = if pin_image_inputs { vec![None; plan.resources.len()] } else { Vec::new() };
         let mut append_inputs = Vec::new();
@@ -9039,14 +9136,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         fit
                     };
-                    // G487 carry (units N21-DC and N20-DC2, L13d): where the proofs of the stored form's dimension are missing (the code's facts, a slice no check or
-                    // proof covers, a per-level storage view), the dispatch binds the view of the declared dimension over the same image and counts it unproven
-                    // (`image_type_not_dim`, `resource_spec_differs`), as a native engine makes the view its shader declares, where the device offers that view
-                    // (`plain_image_view_carried`). A volume read as 2D (a device without the descriptor, or several levels) or as a 2D array has no view: the engine's
-                    // own image of the declared type is the PC way (`volume_shadow_needed`, a copy of the volume's slices when it changed); a class mismatch is a
-                    // view of another format or the T#'s own class (`class_route`). Both need image-store wiring (`ViewForm::Shadow`, `ImageUses::class_format`) that
-                    // is not in this build, so they are named, not bound: `volume_shadow_unbuilt` and `class_view_unbuilt` (a refusal kept for that reason alone).
-                    // A strict replay keeps each refusal.
+                    // The stored shader's declared form is carried by a native view
+                    // or a 2D shadow when the device cannot provide the view of a volume.
                     let mut view_owed = false;
                     let offer = super::images::view_offer();
                     let stored = analysed.mimg.get(&i).map_or(res.written, |f| f.stored);
@@ -9061,16 +9152,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             None => None,
                         }
                     } else { None };
-                    // Unit N20-DC3: the engine's own image of the declared type (`ViewForm::Shadow`, a volume read as 2D or as a 2D array) or the view of another class
-                    // of the same image (`ViewForm::Class`, a 32-bit atomic): `images/shadow.rs` serves them from `texture_used`; the dispatch counts each as unproven.
-                    let mut served: Option<super::issue::seam::ViewForm> = None;
+                    let mut served = None;
                     if carry && fit == PlainFit::No {
-                        // (A per-level storage binding makes one view for each level: each is one level.)
                         let levels = if slot.mips { 1 } else { t.last_level.saturating_sub(t.base_level) + 1 };
                         let volume = volume_shadow_needed(slot.spec, want, stored, levels, &offer);
                         let atomic = analysed.mimg.get(&i).and_then(|f| f.atomic);
-                        let class = class_route(slot.spec, want, atomic, super::images::vkformat::kind_format(t.format));
-                        served = served_form(volume, class, view.is_some(), stored || res.written, slot.mips)
+                        let (class, class_shadow) = dispatch_class_form(slot.spec, want, atomic, super::images::vkformat::kind_format(t.format));
+                        served = served_form(volume.or(class_shadow), class, view.is_some())
                             .map_err(|name| Why::named(refusal::SPEC_DIFFERS, name, t.base))?;
                     }
                     let bind = match served {
@@ -9114,33 +9202,60 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             }
                         }
                     }
+                    if let Some(form) = served {
+                        uses = uses.with_form(form);
+                    }
                     uses.reach = dispatch_reach(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
                     (uses.degamma, uses.no_degamma) = dispatch_degamma(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
                     (uses.skip, uses.no_skip) = dispatch_skip(analysed.fetches.get(i), plan, |p| match guest.chain_prov(p, &user, code_base) { Ok(Val::Known(x)) => Some(x), _ => None });
                     srgb_res[i] = uses.srgb_view();
                     unorm_res[i] = uses.unorm_view();
+                    if uses.form.0.volume_shadow() && !res.written {
+                        let (first, last) = super::images::view_range(&t);
+                        let (_, floor) = super::images::shadow::min_lod(&t, last - first + 1, false, crate::gpu::vk::image_view_min_lod(), uses)
+                            .map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+                        if floor != 0 {
+                            shadow_sampler_floors.push((i, SHADOW_SAMPLER_LOWER_BOUND | floor));
+                        }
+                    }
                     if slot.mips {
                         // A storage image the program stores to at levels its stores name: one view per level from the T#'s base.
                         // A read of it, more levels than views, or levels no proof names are refused by name (the dispatch's
                         // writes would not be known).
                         let named = |n: &'static str| Why::named(refusal::STORAGE_MIPS, n, t.base);
                         let store_res = analysed.texel_free.get(i).and_then(Option::as_ref).unwrap_or(res);
-                        if !compute_decision!(trace, epoch0, MIP_READ, storage_mips_write_only(store_res)) || res.atomic {
+                        let adapted_mips = served.is_some();
+                        let reads_contents = adapted_mips && dispatch_seal::reads_texels_of(res, &uses);
+                        if (!compute_decision!(trace, epoch0, MIP_READ, storage_mips_write_only(store_res)) || res.atomic) && !adapted_mips {
                             return Err(named("storage_mips_read"));
                         }
                         if !compute_decision!(trace, epoch0, MIP_SPAN, storage_mips_span_fits(&t)) {
                             return Err(named("storage_mips_views"));
                         }
-                        let levels = analysed.store_levels.get(i).cloned().ok_or_else(|| named("storage_mips_levels_absent"))?.map_err(named)?;
+                        let levels = if adapted_mips && (reads_contents || res.atomic) {
+                            // Keep the base-level atomic and every level its
+                            // companion mip stores can select in the table.
+                            (0..=t.last_level - t.base_level).collect()
+                        } else {
+                            let proof = analysed.store_levels.get(i).cloned().unwrap_or(Err("storage_mips_levels_absent"));
+                            match proof {
+                                Ok(levels) => levels,
+                                Err(why) if adapted_mips => {
+                                    taints.push((why, t.base, Vec::new()));
+                                    (0..=t.last_level - t.base_level).collect()
+                                }
+                                Err(why) => return Err(named(why)),
+                            }
+                        };
                         let mut views = Vec::new();
                         for (relative, level) in dispatch_seal::storage_mip_levels(&t, &levels) {
                             // The view of level `level`: the T# with its base level there (the store's one-level storage view).
                             let mut wk = w;
                             wk[3] = (wk[3] & !(0xf << 12)) | (level << 12);
-                            if !super::images::is_null_stand_in(t.base) {
+                            if !uses.form.0.volume_shadow() && !super::images::is_null_stand_in(t.base) {
                                 overwrite::arm_with(&mut *cx.images, store_res, analysed.stores.get(i), &wk, relative, &ovw, i, Some(&mut *trace));
                             }
-                            views.push((relative, take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &wk, true, false, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, watch)?));
+                            views.push((relative, take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &wk, true, reads_contents, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, &mut shadow_writes, watch)?));
                         }
                         // The immutable mip plan proves that a store cannot
                         // select an unused slot. Keep its descriptor valid
@@ -9148,7 +9263,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         let fallback = if let Some(&(_, surface)) = views.first() {
                             surface
                         } else {
-                            take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, true, false, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, watch)?
+                            take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, true, reads_contents, None, uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, &mut shadow_writes, watch)?
                         };
                         let mut surfaces = vec![fallback; (t.last_level - t.base_level + 1) as usize];
                         for (relative, surface) in views {
@@ -9182,13 +9297,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         // The store-only gates see the resource as the texels it reads (`Analysed::texel_free`).
                         let store_res = analysed.texel_free.get(i).and_then(Option::as_ref).unwrap_or(res);
-                        if volume_launch_proved && jobs.is_empty() && !cx.unrun.tainted_now()
+                        if !uses.form.0.volume_shadow() && volume_launch_proved && jobs.is_empty() && !cx.unrun.tainted_now()
                             && let Some(cell) = analysed.bounded_volume.as_ref()
                                 .and_then(|proof| overwrite::VolumeCell::prove(proof, store_res, i, &w, &ovw, &block))
                         {
                             cell.arm(&mut *cx.images, &w);
                             volume_cell = Some((i, cell));
-                        } else if !super::images::is_null_stand_in(t.base) {
+                        } else if !uses.form.0.volume_shadow() && !super::images::is_null_stand_in(t.base) {
                             overwrite::arm_with(&mut *cx.images, store_res, analysed.stores.get(i), &w, 0, &ovw, i, Some(&mut *trace));
                         }
                         if let Some(pair) = pair_trace.as_deref_mut() {
@@ -9196,7 +9311,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         // The contents are an input only when the code reads texels (`reads_texels_of`): a size query reads none.
                         let reads_contents = dispatch_seal::reads_texels_of(res, &analysed.image_uses.get(i).copied().unwrap_or_default());
-                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, reads_contents, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), served.map_or(uses, |form| uses.with_form(form)), run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, watch)?;
+                        let surface = take_image(&mut *cx.images, &mut cx.io, &cx.unrun, i, &w, res.written, reads_contents, volume_cell.filter(|(index, _)| *index == i).map(|(_, cell)| cell), uses, run_all, &mut grown, &bound, &mut unrun_read, &mut read_roots, &mut taints, &mut shadow_writes, watch)?;
                         // (A shadow is no image of the store's: the read is pinned by its own T#'s image only where there is none, so a served form pins nothing.)
                         if pin_image_inputs && reads_contents && served.is_none() && !surface.is_null() && !super::images::is_null_stand_in(t.base) {
                             let (lo, hi) = if res.written {
@@ -9535,6 +9650,10 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         None => Ok(None),
                     }
                 };
+                let image_floor = |image, words: Option<&[u32; 8]>| {
+                    shadow_sampler_floors.iter().find(|&&(res, _)| res == image)
+                        .map_or_else(|| words.map_or(0, super::images::sampler_lod_floor), |&(_, floor)| floor)
+                };
                 if !pairs.iter().any(|p| p.1 == res) {
                     let mut maps: Vec<Option<(u16, bool)>> = Vec::new();
                     let mut floors: Vec<u16> = Vec::new();
@@ -9544,7 +9663,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         let t = image_t(&bound, img);
                         // The sampler's clamp of the T# MIN_LOD past the view (`images::sampler_lod_floor`, covdesc2t6 R1; a T# the device reads has none the CPU knows: 0).
-                        let f = t.as_ref().map_or(0, super::images::sampler_lod_floor);
+                        let f = image_floor(img, t.as_ref());
                         if !floors.contains(&f) {
                             floors.push(f);
                         }
@@ -9565,7 +9684,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         _ => return Err(Why::at(super::draw::refusal::SAMPLER_BORDER_FIXED_LAYOUT, at.packet)),
                     };
                     if map.is_some() || reads || floor != 0 {
-                        let made = compare::sampler_of(&mut *cx.images, &words, compare, SampleUses { border_dst_sel: map, lod_floor: floor, ..base }).map_err(named)?;
+                        let (sampler_words, exact) = shadow_sampler_words(words, floor);
+                        let made = compare::sampler_of(&mut *cx.images, &sampler_words, compare, SampleUses { border_dst_sel: map, lod_floor: exact, ..base }).map_err(named)?;
                         if let Bound::Sampler { sampler, border, perf_mod, table, lod_floor, .. } = &mut bound[k] {
                             *sampler = made;
                             *border = map;
@@ -9593,7 +9713,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     if let Some(&(_, s)) = made.iter().find(|(x, _)| *x == key) {
                         return Ok(s);
                     }
-                    let s = compare::sampler_of(images, &words, compare, SampleUses { border_dst_sel: key.0, perf_mod: key.1, lod_floor: key.2, ..base }).map_err(named)?;
+                    let (sampler_words, exact) = shadow_sampler_words(words, key.2);
+                    let s = compare::sampler_of(images, &sampler_words, compare, SampleUses { border_dst_sel: key.0, perf_mod: key.1, lod_floor: exact, ..base }).map_err(named)?;
                     pair_samplers.push((binding, s, Key::ssharp_full(&words, compare, key.0, key.1, base.border_table, key.2)));
                     made.push((key, pair_samplers.len() - 1));
                     Ok(pair_samplers.len() - 1)
@@ -9639,7 +9760,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     } else {
                         let t = image_t(&bound, img);
                         let map = if device_images.contains(&img) { None } else { unresolved(t)? };
-                        let key = (map, perf_of(t.as_ref()), floor_of(t.as_ref()));
+                        let key = (map, perf_of(t.as_ref()), image_floor(img, t.as_ref()));
                         let s = sampler_for(&mut *cx.images, key, &mut pair_samplers)?;
                         pair_fills.push((row, s));
                     }
@@ -9774,6 +9895,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                 }
                 Bound::Sampler { .. } => {}
+            }
+        }
+        // Two storage bindings of the same guest volume must share a
+        // VkImage. A 3D binding of the home cannot alias the 2D shadow;
+        // copying it back could otherwise overwrite the shader's 3D stores.
+        for write in &shadow_writes {
+            if writes_shadow_home(write.own.image, &images) {
+                return Err(Why::named(refusal::SPEC_DIFFERS, "image_shadow_simultaneous_home_write", write.own.base));
             }
         }
         if let Some(pair) = pair_trace.as_deref_mut() {
@@ -9934,6 +10063,14 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         for (surface, write) in &images {
             cx.io.rec.image_use(surface.image, surface.image_aspect, if *write { Use::Write } else { Use::Read });
+        }
+        // Book the original image's copy destination before taking the
+        // dispatch recording. A descriptor that also uses the original
+        // already has its own requirement for the launch's image layout.
+        for write in &shadow_writes {
+            if !images.iter().any(|(surface, _)| surface.image == write.own.image) {
+                cx.io.rec.image_use(write.own.image, write.own.image_aspect, Use::TransferDst);
+            }
         }
         #[cfg(feature = "loop-watchdog")]
         if let Some((_, slot)) = watchdog {
@@ -10518,7 +10655,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             let proof = guarded.as_ref().map_or(super::resource::BindingProof::Prepared(op), |guard| guard.proof.clone());
             // Deferred scalar loads have no proved CPU words in this block.
             let scalar_block = (jobs.is_empty() && !run_all).then_some(block.as_slice());
-            Some(DispatchWrites::prepare(cx, *at, cb, &bound, exact, volume_cell, &analysed, &ovw, wave64, scalar_block,
+            Some(DispatchWrites::prepare(cx, *at, cb, &bound, &shadow_writes, exact, volume_cell, &analysed, &ovw, wave64, scalar_block,
                 whole_volume, !direct, &buffer_descriptors, self.dispatch_evidence.as_deref(), proof).map_err(Why::new)?)
         } else {
             None
@@ -10550,6 +10687,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
         }
+        // Record write-back after the launch and before publishing any store.
+        let recorded = recorded.and_then(|()| {
+            for write in &shadow_writes {
+                write.record(cx.io.rec, cb)?;
+            }
+            Ok(())
+        });
         if let Err(why) = recorded {
             if let Some(writes) = dispatch_writes {
                 let claims = cx.io.rec.write_claims().map_err(Why::new)?;
@@ -10655,6 +10799,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 || (0..3).all(|axis| regs.proven(Space::Sh, REG_START_X + axis)));
         for b in &bound {
             if let Bound::Image { res, written: true, words, surface, .. } = b && !surface.is_null() {
+                let surface = &dispatch_image_home(*surface, &shadow_writes);
                 let t = Tsharp::decode(words);
                 let (level, layers) = (super::images::view_base_level(&t), super::images::texture_layers(words));
                 // The level and layers are recorded as touched; the texels the stores are proven to overwrite (`storeproof.rs`,
@@ -10669,7 +10814,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 if let Some((_, cell)) = checked_volume {
                     cx.images.mark_dispatch_volume(&mut cx.io, cb, *surface);
                     cell.done(&mut *cx.images);
-                } else if whole_volume && level == 0 && layers == (0, 1) && t.ty == 10 {
+                } else if whole_volume && level == 0 && layers == (0, 1) && t.ty == 10
+                    && !shadow_writes.iter().any(|write| write.own.image == surface.image)
+                {
                     cx.images.mark_dispatch_volume(&mut cx.io, cb, *surface);
                 } else if self.live && direct && clean && !whole_volume && level == 0
                     && !run_all && !WHAT_IF && !ALL_WHY && !d.predicated && !device_ranged
@@ -10678,7 +10825,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 {
                     cx.images.mark_dispatch_update(&mut cx.io, cb, *surface, layers);
                 } else {
-                    let cover = if whole_volume { super::images::Must::Whole } else { super::images::Must::Nothing };
+                    let whole = whole_volume && !shadow_writes.iter().any(|write| write.own.image == surface.image);
+                    let cover = if whole { super::images::Must::Whole } else { super::images::Must::Nothing };
                     cx.images.mark_written_cover(surface.base, level, level, layers, cover);
                 }
                 // T# TYPE 9 is a plain 2D view. Each group writes one whole texel of its base level.
@@ -10704,8 +10852,9 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // `storeproof.rs` proves for a direct launch of whole groups, at the level each store names.
                 let t = Tsharp::decode(words);
                 let layers = super::images::texture_layers(words);
-                for (_, mip) in dispatch_seal::storage_mip_levels(&t, levels) {
-                    cx.images.mark_written_cover(surfaces[0].base, mip, mip, layers, super::images::Must::Nothing);
+                for (relative, mip) in dispatch_seal::storage_mip_levels(&t, levels) {
+                    let surface = dispatch_image_home(surfaces[relative as usize], &shadow_writes);
+                    cx.images.mark_written_cover(surface.base, mip, mip, layers, super::images::Must::Nothing);
                 }
                 if direct && clean {
                     if let Some(Ok(shapes)) = analysed.stores.get(*res) {
@@ -13114,12 +13263,30 @@ const MAX_STORE_PARTS_TEST: usize = super::resolve::MAX_REACH_PARTS + 1;
 fn take_image(
     images: &mut dyn super::issue::seam::ImageStore, io: &mut super::issue::seam::Io<'_>, unrun: &super::issue::seam::UnrunBook<'_>, index: usize, w: &[u32; 8], written: bool, read: bool, replace_volume: Option<overwrite::VolumeCell>, uses: super::issue::seam::ImageUses, run_all: bool, grown: &mut u64,
     bound: &[Bound], unrun_read: &mut Option<(&'static str, u64, Option<u32>, Option<super::issue::seam::Span>)>, roots_note: &mut ImageRootsNote,
-    taints: &mut Vec<(&'static str, u64, Vec<u64>)>, watch: impl Watch,
+    taints: &mut Vec<(&'static str, u64, Vec<u64>)>, shadow_writes: &mut Vec<super::images::shadow::WriteBack>, watch: impl Watch,
 ) -> Result<Surface, Why> {
     let t = Tsharp::decode(w);
+    // Keep the registered home for a writable shadow. Only its descriptor
+    // binds the shadow itself. The claims use the surface from the own bind.
+    let own = if written && uses.form.0.volume_shadow() {
+        let named = |n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base);
+        let backing = super::images::shadow::backing_words(images, w).map_err(named)?;
+        Some(images.texture_used(io, &backing, true, uses.with_form(super::issue::seam::ViewForm::Unset)).map_err(named)?)
+    } else {
+        None
+    };
     let surface = super::images::texture_used_watched(images, io, w, written, uses, watch)
         .inspect_err(|&why| super::live::trace_dispatch_bind(why, index, w, uses, read, written))
         .map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?;
+    if let Some(own) = own && !surface.is_null() && surface.image != own.image
+        && !shadow_writes.iter().any(|write| write.shadow.view == surface.view)
+    {
+        if images.held(own.base).is_some_and(|held| held.image != own.image) {
+            return Err(Why::named(refusal::IMAGE_UNRESOLVED, super::images::name::SURFACE_GROWN_IN_FETCH, t.base));
+        }
+        shadow_writes.push(super::images::shadow::WriteBack::new(own, surface)
+            .map_err(|n| Why::named(refusal::IMAGE_UNRESOLVED, n, t.base))?);
+    }
     // A NULL stand-in of an unbound resource names no image: it has no contents to prove, no growth, no writer and no reader (covdesc2t4).
     if surface.is_null() {
         return Ok(surface);

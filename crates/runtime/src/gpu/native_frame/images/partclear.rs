@@ -116,6 +116,23 @@ impl PartialClearError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartialClearRoute {
+    None,
+    Attachment,
+    Transfer,
+    Storage,
+}
+
+fn partial_clear_route(clear: bool, graphics: bool, samples: u32) -> PartialClearRoute {
+    match (clear, graphics, samples) {
+        (false, _, _) => PartialClearRoute::None,
+        (true, true, _) => PartialClearRoute::Attachment,
+        (true, false, 0 | 1) => PartialClearRoute::Transfer,
+        (true, false, _) => PartialClearRoute::Storage,
+    }
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// A fill that holds part of a bound target's metadata (CMASK or DCC): the pixels of the blocks it holds are cleared, the states that leave the
     /// colours alone are taken as no change, and the caller takes the fill. `Err` names why the fill is no clear of this image (it is a hole, whole;
@@ -144,11 +161,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let needs_clear = plan.iter().any(|p| p.clear.is_some());
         // A render pass and vkCmdClearAttachments require a graphics pool. A live compute queue uses a graphics side batch. Where none is offered the rectangles are
         // written by buffer-to-image copies of the packed clear colour (`stage_clear_copies`, unit N20-DC3): `vkCmdCopyBufferToImage` runs on a compute or transfer queue.
-        // A multisample image has no such copy (VUID-vkCmdCopyBufferToImage-dstImage-07973): that case keeps the named refusal.
-        let by_copy = needs_clear && !io.rec.graphics_work_offered();
-        if by_copy && self.active.surfaces.get(&t.base).is_none_or(|e| e.samples > 1) {
-            return Err(PartialClearError::Recording(COLOR_CLEAR_QUEUE));
-        }
+        // Buffer copies require one sample. Use the storage view for multisample clears.
+        let route = partial_clear_route(needs_clear, needs_clear && io.rec.graphics_work_offered(), self.active.surfaces[&t.base].samples);
+        let off_graphics = matches!(route, PartialClearRoute::Transfer | PartialClearRoute::Storage);
         // The fill is a recorded guest buffer producer, as for the whole fill's clear: the recorder attaches its submission dependency before the clear.
         // G487 carry: the clear's value and rectangles come from the fill's words, which the engine holds, so a fill whose memory has no buffer to depend on
         // (`target_fill_placement` refused: nothing of it is resident) only loses that ordering edge. The clear is recorded and the missing placement is counted
@@ -167,7 +182,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (image, aspect);
         {
             let e = self.active.surfaces.get_mut(&t.base).expect("held colour target");
-            for piece in plan.iter().filter(|_| !by_copy) {
+            for piece in plan.iter().filter(|_| !off_graphics) {
                 let Some(clear) = &piece.clear else { continue };
                 let mut last = None;
                 for r in &clear.rects {
@@ -186,17 +201,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             let e = &self.active.surfaces[&t.base];
             (e.width, e.height)
         };
-        if by_copy {
-            // Packed first (nothing is changed unless every rectangle can be staged), then the fill's currency, then the copies.
+        if off_graphics {
             let format = self.active.surfaces[&t.base].format;
-            let jobs = self.stage_clear_copies(format, &plan).map_err(PartialClearError::Recording)?;
+            let work = if route == PartialClearRoute::Storage {
+                let prepared = self.prepare_msaa_clears(t.base, &plan).map_err(PartialClearError::Recording)?;
+                OffGraphicsClear::Storage(prepared)
+            } else {
+                OffGraphicsClear::Copy(self.stage_clear_copies(format, &plan).map_err(PartialClearError::Recording)?)
+            };
             if matches!(m.kind, MetaKind::Dcc { .. }) {
                 self.refresh_carried_meta();
                 self.stale_carried_meta(lo, hi).map_err(PartialClearError::Recording)?;
                 self.stale_held_meta(t.base).map_err(PartialClearError::Recording)?;
             }
-            record_clear_copies(io, image, aspect, jobs).map_err(PartialClearError::Recording)?;
-        } else if needs_clear {
+            match work {
+                OffGraphicsClear::Storage(clear) => clear.record(io, image, aspect),
+                OffGraphicsClear::Copy(jobs) => record_clear_copies(io, image, aspect, jobs),
+            }.map_err(PartialClearError::Recording)?;
+        } else if route == PartialClearRoute::Attachment {
             graphics_scoped(&mut *io.rec, |rec| {
                 record_partial_clears(rec, image, aspect, (width, height), &plan, &views, || {
                     if matches!(m.kind, MetaKind::Dcc { .. }) {
@@ -248,6 +270,229 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.record_sample_gathers(io, slot, t, gathers);
         Ok(())
     }
+}
+
+enum OffGraphicsClear<'a> {
+    Storage(MsaaClear<'a>),
+    Copy(ClearCopies),
+}
+
+#[derive(Clone, Copy)]
+struct MsaaClearPipe {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+}
+
+struct MsaaClear<'a> {
+    pipe: MsaaClearPipe,
+    view: vk::ImageView,
+    samples: u32,
+    pieces: Vec<([u32; 4], &'a [metaclear::AreaRect])>,
+}
+
+const MSAA_CLEAR_LOCAL: u32 = 8;
+
+fn msaa_clear_offered(
+    multisample_storage: bool,
+    image_storage: bool,
+    target: vk::FormatFeatureFlags2,
+    raw_view: vk::FormatFeatureFlags2,
+) -> Result<(), &'static str> {
+    use vk::FormatFeatureFlags2 as F;
+    if !multisample_storage || !image_storage || !target.contains(F::STORAGE_IMAGE) {
+        return Err(target_spec::COLOR_CLEAR_MSAA_STORAGE_UNOFFERED);
+    }
+    if !raw_view.contains(F::STORAGE_IMAGE | F::STORAGE_WRITE_WITHOUT_FORMAT) {
+        return Err(target_spec::COLOR_CLEAR_MSAA_VIEW_UNOFFERED);
+    }
+    Ok(())
+}
+
+fn msaa_clear_features(c: &crate::gpu::vk::Ctx, format: vk::Format) -> vk::FormatFeatureFlags2 {
+    let mut flags = vk::FormatProperties3::default();
+    let mut props = vk::FormatProperties2::default().push_next(&mut flags);
+    unsafe { c.instance.get_physical_device_format_properties2(c.pdev, format, &mut props) };
+    flags.optimal_tiling_features
+}
+
+/// Split the packed texel into the components of the size-compatible UINT view.
+fn msaa_clear_words(format: vk::Format, texel: &[u8]) -> Result<[u32; 4], &'static str> {
+    use vk::Format as F;
+    let components = match format {
+        F::R8_UINT | F::R16_UINT | F::R32_UINT => 1,
+        F::R32G32_UINT => 2,
+        F::R32G32B32A32_UINT => 4,
+        _ => return Err(target_spec::COLOR_CLEAR_MSAA_VIEW_UNOFFERED),
+    };
+    let width = texel.len() / components;
+    if width == 0 || width > 4 || width * components != texel.len() {
+        return Err(COLOR_CLEAR_UNPACKED);
+    }
+    let mut out = [0; 4];
+    for (word, src) in out.iter_mut().zip(texel.chunks_exact(width)) {
+        let mut bytes = [0; 4];
+        bytes[..width].copy_from_slice(src);
+        *word = u32::from_le_bytes(bytes);
+    }
+    Ok(out)
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    fn prepare_msaa_clears<'a>(&mut self, base: u64, plan: &'a [PartialPiece]) -> Result<MsaaClear<'a>, &'static str> {
+        let c = self.device();
+        let e = &self.active.surfaces[&base];
+        let samples = e.samples;
+        let format = e.format;
+        let key = msaaimg::storage_key(format, e.layers).map_err(|_| target_spec::COLOR_CLEAR_MSAA_VIEW_UNOFFERED)?;
+        let raw = vk::Format::from_raw(key.format);
+        msaa_clear_offered(c.storage_image_multisample, e.msaa_storage, msaa_clear_features(c, format), msaa_clear_features(c, raw))?;
+        let pieces = plan.iter().filter_map(|piece| piece.clear.as_ref()).map(|clear| {
+            let texel = pack_clear(format, &clear.value)?;
+            Ok((msaa_clear_words(raw, &texel)?, clear.rects.as_slice()))
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(MsaaClear { pipe: msaa_clear_pipe(c)?, view: self.msaa_storage_view(base)?, samples, pieces })
+    }
+}
+
+impl MsaaClear<'_> {
+    fn record(self, io: &mut Io<'_>, image: vk::Image, aspect: vk::ImageAspectFlags) -> Result<(), &'static str> {
+        let c = ctx();
+        let bp = vk::PipelineBindPoint::COMPUTE;
+        let info = [vk::DescriptorImageInfo::default().image_view(self.view).image_layout(vk::ImageLayout::GENERAL)];
+        let writes = [vk::WriteDescriptorSet::default().dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&info)];
+        // Separate metadata pieces can touch the same pixels. Order the pieces as
+        // the recorder orders any other writes of this image.
+        for (color, rects) in self.pieces {
+            io.rec.image_use(image, aspect, Use::Write);
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(COLOR_CLEAR_CHANGED)) {
+                return Err(why);
+            }
+            unsafe {
+                c.device.cmd_bind_pipeline(cmd, bp, self.pipe.pipeline);
+                c.push_descriptors(cmd, bp, self.pipe.layout, 0, &writes);
+                for r in rects {
+                    let push = [r.x, r.y, r.w, r.h, r.layer, color[0], color[1], color[2], color[3]];
+                    let bytes = push.map(u32::to_le_bytes);
+                    c.device.cmd_push_constants(cmd, self.pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes.as_flattened());
+                    c.device.cmd_dispatch(cmd, r.w.div_ceil(MSAA_CLEAR_LOCAL), r.h.div_ceil(MSAA_CLEAR_LOCAL), self.samples);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn msaa_clear_pipe(c: &crate::gpu::vk::Ctx) -> Result<MsaaClearPipe, &'static str> {
+    use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
+    static PIPE: std::sync::OnceLock<Result<MsaaClearPipe, &'static str>> = std::sync::OnceLock::new();
+    *PIPE.get_or_init(|| {
+        let code = msaa_clear_module().map_err(|_| target_spec::COLOR_CLEAR_MSAA_PIPELINE)?;
+        let bindings = [vk::DescriptorSetLayoutBinding::default().binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 36 }];
+        let d = &c.device;
+        let unavailable = |_| target_spec::COLOR_CLEAR_MSAA_PIPELINE;
+        unsafe {
+            let set = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+                    .bindings(&bindings), None).map_err(unavailable)?;
+            let layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&[set]).push_constant_ranges(&ranges), None);
+            d.destroy_descriptor_set_layout(set, None);
+            let layout = layout.map_err(unavailable)?;
+            let pipeline = (|| {
+                let shader = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec)
+                    .map_err(|_| target_spec::COLOR_CLEAR_MSAA_PIPELINE)?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(shader).name(c"main");
+                let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+                let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Exec);
+                d.destroy_shader_module(shader, None);
+                pipeline.map(|pipelines| pipelines[0]).map_err(|(partial, _)| {
+                    for p in partial {
+                        if p != vk::Pipeline::null() { d.destroy_pipeline(p, None); }
+                    }
+                    target_spec::COLOR_CLEAR_MSAA_PIPELINE
+                })
+            })();
+            match pipeline {
+                Ok(pipeline) => Ok(MsaaClearPipe { layout, pipeline }),
+                Err(why) => {
+                    d.destroy_pipeline_layout(layout, None);
+                    Err(why)
+                }
+            }
+        }
+    })
+}
+
+/// One invocation writes one sample. X and Y are relative to the rectangle,
+/// Z is the sample index. Rounded-up workgroups leave adjacent pixels alone.
+fn msaa_clear_module() -> Result<Vec<u32>, rspirv::dr::Error> {
+    use rspirv::{binary::Assemble, dr::{Builder, Operand}, spirv::*};
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    for capability in [Capability::Shader, Capability::ImageMSArray, Capability::StorageImageMultisample, Capability::StorageImageWriteWithoutFormat] {
+        b.capability(capability);
+    }
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let u = b.type_int(32, 0);
+    let v3 = b.type_vector(u, 3);
+    let v4 = b.type_vector(u, 4);
+    let boolean = b.type_bool();
+    let void = b.type_void();
+    let img = b.type_image(u, Dim::Dim2D, 0, 1, 1, 2, ImageFormat::Unknown, None);
+    let img_ptr = b.type_pointer(None, StorageClass::UniformConstant, img);
+    let image = b.variable(img_ptr, None, StorageClass::UniformConstant, None);
+    b.decorate(image, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(image, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    b.decorate(image, Decoration::NonReadable, []);
+    let input_ptr = b.type_pointer(None, StorageClass::Input, v3);
+    let invocation = b.variable(input_ptr, None, StorageClass::Input, None);
+    b.decorate(invocation, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let pc = b.type_struct([u; 9]);
+    b.decorate(pc, Decoration::Block, []);
+    let pc_ptr = b.type_pointer(None, StorageClass::PushConstant, pc);
+    let uint_ptr = b.type_pointer(None, StorageClass::PushConstant, u);
+    let args = b.variable(pc_ptr, None, StorageClass::PushConstant, None);
+    let indices = std::array::from_fn::<_, 9, _>(|i| {
+        b.member_decorate(pc, i as u32, Decoration::Offset, [Operand::LiteralBit32(4 * i as u32)]);
+        b.constant_bit32(u, i as u32)
+    });
+    let fn_type = b.type_function(void, []);
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_type)?;
+    b.begin_block(None)?;
+    let mut words = [0; 9];
+    for (word, idx) in words.iter_mut().zip(indices) {
+        let ptr = b.access_chain(uint_ptr, None, args, [idx])?;
+        *word = b.load(u, None, ptr, None, [])?;
+    }
+    let [x, y, width, height, layer, red, green, blue, alpha] = words;
+    let gid = b.load(v3, None, invocation, None, [])?;
+    let dx = b.composite_extract(u, None, gid, [0])?;
+    let dy = b.composite_extract(u, None, gid, [1])?;
+    let sample = b.composite_extract(u, None, gid, [2])?;
+    let in_x = b.u_less_than(boolean, None, dx, width)?;
+    let in_y = b.u_less_than(boolean, None, dy, height)?;
+    let inside = b.logical_and(boolean, None, in_x, in_y)?;
+    let (store, end) = (b.id(), b.id());
+    b.selection_merge(end, SelectionControl::NONE)?;
+    b.branch_conditional(inside, store, end, [])?;
+    b.begin_block(Some(store))?;
+    let x = b.i_add(u, None, x, dx)?;
+    let y = b.i_add(u, None, y, dy)?;
+    let coord = b.composite_construct(v3, None, [x, y, layer])?;
+    let value = b.composite_construct(v4, None, [red, green, blue, alpha])?;
+    let image_value = b.load(img, None, image, None, [])?;
+    b.image_write(image_value, coord, value, Some(ImageOperands::SAMPLE), [Operand::IdRef(sample)])?;
+    b.branch(end)?;
+    b.begin_block(Some(end))?;
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(ExecutionModel::GLCompute, main, "main", [invocation]);
+    b.execution_mode(main, ExecutionMode::LocalSize, [MSAA_CLEAR_LOCAL, MSAA_CLEAR_LOCAL, 1]);
+    Ok(b.module().assemble())
 }
 
 /// The most bytes of one staging buffer of the clear copies: a rectangle larger than this is copied in bands of rows (`copy_bands`), every band reading the same colour pattern.
@@ -457,10 +702,33 @@ fn encode_field(kind: rdna::format::Num, srgb: bool, value: &vk::ClearColorValue
     } & mask)
 }
 
+/// E5B9G9R9 has three unsigned 9-bit mantissas and one shared 5-bit
+/// exponent. Each component is mantissa * 2^(exponent - 24). Round the
+/// largest mantissa first, since its carry increases the exponent for all three.
+fn pack_shared_exponent(rgb: [f32; 3]) -> u32 {
+    let rgb = rgb.map(|v| if v.is_nan() { 0.0 } else { f64::from(v.clamp(0.0, 65408.0)) });
+    let largest = rgb[0].max(rgb[1]).max(rgb[2]);
+    // Read the binary exponent directly. The encoded exponent starts at zero
+    // even for zero and for components beyond the small end of this format.
+    let binary_exponent = ((largest.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let mut exponent = (binary_exponent + 16).clamp(0, 31);
+    let mut scale = f64::from(1u32 << (24 - exponent).max(0)) / f64::from(1u32 << (exponent - 24).max(0));
+    if (largest * scale).round() == 512.0 {
+        exponent += 1;
+        scale *= 0.5;
+    }
+    let [r, g, b] = rgb.map(|v| (v * scale).round() as u32);
+    ((exponent as u32) << 27) | (b << 18) | (g << 9) | r
+}
+
 /// The bytes of one texel of `format` that a clear to `value` leaves (the texel pattern the clear copies repeat). Every colour format of the engine's colour-target table
 /// has a layout here (the array formats of 8, 16 and 32 bit channels, the BGRA formats, A2B10G10R10 and A2R10G10B10, B10G11R11, the 16 and 8 bit packed formats); a
-/// format with none (the shared-exponent E5B9G9R9, a compressed or scaled format, a depth format) is `COLOR_CLEAR_UNPACKED`. Pure.
+/// format with none (a compressed or scaled format, a depth format) is `COLOR_CLEAR_UNPACKED`. Pure.
 pub(in crate::gpu::native_frame::images) fn pack_clear(format: vk::Format, value: &vk::ClearColorValue) -> Result<Vec<u8>, &'static str> {
+    if format == vk::Format::E5B9G9R9_UFLOAT_PACK32 {
+        let [r, g, b, _] = unsafe { value.float32 };
+        return Ok(pack_shared_exponent([r, g, b]).to_le_bytes().to_vec());
+    }
     let color = format_table::color(format).filter(|c| !c.compressed()).ok_or(COLOR_CLEAR_UNPACKED)?;
     let srgb = color.kind == rdna::format::Num::Srgb;
     let bytes = color.block.bytes as usize;
@@ -814,6 +1082,59 @@ mod clear_copy_tests {
         assert_eq!(pack_clear(F::R4G4_UNORM_PACK8, &float([1.0, 0.0, 0.0, 0.0])).unwrap(), vec![0xF0], "R is the high nibble");
     }
 
+    #[test]
+    fn partial_clear_route_keeps_graphics_and_single_sample_paths() {
+        use PartialClearRoute as R;
+        for samples in [1, 2, 4, 8, 16, 32, 64] {
+            assert_eq!(partial_clear_route(false, false, samples), R::None);
+            assert_eq!(partial_clear_route(false, true, samples), R::None);
+            assert_eq!(partial_clear_route(true, true, samples), R::Attachment);
+            assert_eq!(partial_clear_route(true, false, samples), if samples == 1 { R::Transfer } else { R::Storage });
+        }
+    }
+
+    #[test]
+    fn msaa_clear_requires_the_target_and_raw_storage_view_offers() {
+        use vk::FormatFeatureFlags2 as F;
+        use target_spec::{COLOR_CLEAR_MSAA_STORAGE_UNOFFERED as IMAGE, COLOR_CLEAR_MSAA_VIEW_UNOFFERED as VIEW};
+        let storage = F::STORAGE_IMAGE;
+        let raw = storage | F::STORAGE_WRITE_WITHOUT_FORMAT;
+        assert_eq!(msaa_clear_offered(true, true, storage, raw), Ok(()));
+        assert_eq!(msaa_clear_offered(false, true, storage, raw), Err(IMAGE));
+        assert_eq!(msaa_clear_offered(true, false, storage, raw), Err(IMAGE));
+        assert_eq!(msaa_clear_offered(true, true, F::COLOR_ATTACHMENT, raw), Err(IMAGE));
+        assert_eq!(msaa_clear_offered(true, true, storage, storage), Err(VIEW));
+        assert_eq!(msaa_clear_offered(true, true, storage, F::STORAGE_WRITE_WITHOUT_FORMAT), Err(VIEW));
+    }
+
+    #[test]
+    fn msaa_clear_uint_view_keeps_every_packed_bit() {
+        assert_eq!(msaa_clear_words(F::R8_UINT, &[0xab]), Ok([0xab, 0, 0, 0]));
+        assert_eq!(msaa_clear_words(F::R16_UINT, &[0x12, 0x34]), Ok([0x3412, 0, 0, 0]));
+        let packed = pack_clear(F::E5B9G9R9_UFLOAT_PACK32, &float([1.0, 0.5, 0.25, 0.0])).unwrap();
+        assert_eq!(msaa_clear_words(F::R32_UINT, &packed), Ok([(16 << 27) | (64 << 18) | (128 << 9) | 256, 0, 0, 0]));
+        assert_eq!(msaa_clear_words(F::R32G32_UINT, &[1, 2, 3, 4, 5, 6, 7, 8]), Ok([0x0403_0201, 0x0807_0605, 0, 0]));
+        let wide: Vec<_> = [1u32, 2, 3, 4].into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(msaa_clear_words(F::R32G32B32A32_UINT, &wide), Ok([1, 2, 3, 4]));
+        assert_eq!(msaa_clear_words(F::R16_UINT, &[]), Err(COLOR_CLEAR_UNPACKED));
+    }
+
+    #[test]
+    fn shared_exponent_clear_packs_carry_clamp_and_component_order() {
+        let pack = |rgb: [f32; 3]| {
+            let [r, g, b] = rgb;
+            let value = float([r, g, b, f32::NAN]);
+            let bytes = pack_clear(F::E5B9G9R9_UFLOAT_PACK32, &value).unwrap();
+            u32::from_le_bytes(bytes.try_into().unwrap())
+        };
+        assert_eq!(pack([1.0, 0.5, 0.25]), (16 << 27) | (64 << 18) | (128 << 9) | 256);
+        assert_eq!(pack([511.5 / 512.0, 0.5, 0.25]), pack([1.0, 0.5, 0.25]));
+        assert_eq!(pack([1.5 / 16_777_216.0, 1.0 / 16_777_216.0, 0.0]), (1 << 9) | 2);
+        assert_eq!(pack([-1.0, f32::NAN, f32::NEG_INFINITY]), 0);
+        assert_eq!(pack([f32::INFINITY, 65408.0, 70000.0]), u32::MAX);
+        assert_eq!(pack_clear(F::R8G8B8A8_UNORM, &float([1.0, 0.0, 1.0, 1.0])).unwrap(), [255, 0, 255, 255]);
+    }
+
     /// The small floats: half precision values of the format's own table, rounding to nearest even, overflow to infinity for a half and saturation for the unsigned forms,
     /// the subnormals, signed zero.
     #[test]
@@ -832,11 +1153,11 @@ mod clear_copy_tests {
         assert_eq!(small_float(f32::INFINITY, 5, false), (0x1E << 5) | 0x1F);
     }
 
-    /// A format the packer has no layout for is named, never guessed: a shared exponent, a compressed, a scaled and a depth format. Must change nothing for the colour-target
+    /// A format the packer has no layout for is named, never guessed: a compressed, a scaled and a depth format. Must change nothing for the colour-target
     /// table: every format `color_plan` can answer for a colour layout packs.
     #[test]
     fn a_format_without_a_layout_is_named_and_every_target_format_packs() {
-        for f in [F::E5B9G9R9_UFLOAT_PACK32, F::BC7_UNORM_BLOCK, F::R8_USCALED, F::D32_SFLOAT, F::UNDEFINED] {
+        for f in [F::BC7_UNORM_BLOCK, F::R8_USCALED, F::D32_SFLOAT, F::UNDEFINED] {
             assert_eq!(pack_clear(f, &float([0.0; 4])), Err(COLOR_CLEAR_UNPACKED), "{f:?}");
         }
         let mut met = 0;
@@ -844,9 +1165,6 @@ mod clear_copy_tests {
             for kind in 0..8u32 {
                 for swap in 0..4u32 {
                     let Ok(plan) = format_table::color_plan(layout, kind, swap) else { continue };
-                    if plan.format == F::E5B9G9R9_UFLOAT_PACK32 {
-                        continue;
-                    }
                     met += 1;
                     let value = vk::ClearColorValue { uint32: [1, 2, 3, 1] };
                     let packed = pack_clear(plan.format, &value);

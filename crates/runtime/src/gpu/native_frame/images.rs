@@ -92,7 +92,7 @@ pub(crate) use ledger::fiximgc_witnesses as fiximgc_ledger_witnesses;
 pub mod stagingretire;
 mod stagingpool;
 mod partclear;
-mod shadow;
+pub(super) mod shadow;
 mod samplemap;
 mod target_spec;
 mod vrsrate;
@@ -2147,8 +2147,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // A form the engine serves from an image of its own (`ViewForm::Shadow`, `ViewForm::Class`; unit N20-DC3): the T# is bound as its own first, with every check and
         // record of that bind, and the surface returned is the shadow's, or the class view of the same image (`shadow_serve`).
         if uses.form.0.is_shadow() {
-            let own = self.bind_texture(io, tsharp, write, uses.with_form(ViewForm::Unset))?;
-            return self.shadow_serve(io, own, tsharp, uses.form.0, write);
+            let mut backing = *tsharp;
+            let mut source_uses = uses.with_form(ViewForm::Unset);
+            if uses.form.0.volume_shadow() {
+                if write {
+                    backing = shadow::backing_words(self, tsharp)?;
+                }
+                // The transfer reads texels, not the sampled view of them.
+                // The shadow supplies the clamp and the conversion.
+                backing[1] &= !(0xfff << 8);
+                source_uses.degamma = false;
+                source_uses.skip = false;
+            }
+            let own = self.bind_texture(io, &backing, write, source_uses)?;
+            return self.shadow_serve(io, own, tsharp, uses, write);
         }
         // A NULL stand-in of an unbound resource (covdesc2t4) names no image: no surface is made, no use declared, no layout changed, nothing entered in the ledger.
         if let Some(null) = null_stand_in(tsharp)? {

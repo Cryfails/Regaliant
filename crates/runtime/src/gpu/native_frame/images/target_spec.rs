@@ -2131,11 +2131,11 @@ mod reshape_meta_tests {
 }
 
 pub(super) const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_before_recording";
-/// A partial metadata fill's clear (a render pass and `vkCmdClearAttachments`: VUID-vkCmdBeginRendering-commandBuffer-cmdpool, VUID-vkCmdClearAttachments-commandBuffer-cmdpool)
-/// on a live compute queue whose device offers no graphics side batch (`Recorder::graphics_work_offered`): the fill stays the named hole. Coverage row (unit N20-DC2): a
-/// colour bind runs on the graphics queue today, so this name is not seen live. The PC way on any queue that has transfer is one `vkCmdCopyBufferToImage` per clear
-/// rectangle (one offset and extent each) from a small buffer holding the clear value packed in the target's format; it is not written because no run reaches it.
+/// The graphics recording selected for an attachment clear could not open.
 pub(super) const COLOR_CLEAR_QUEUE: &str = "color_attachment_clear_graphics_queue";
+pub(super) const COLOR_CLEAR_MSAA_STORAGE_UNOFFERED: &str = "color_clear_msaa_storage_unoffered";
+pub(super) const COLOR_CLEAR_MSAA_VIEW_UNOFFERED: &str = "color_clear_msaa_uint_view_unoffered";
+pub(super) const COLOR_CLEAR_MSAA_PIPELINE: &str = "color_clear_msaa_pipeline_unavailable";
 
 use crate::gpu::native_frame::resource as recorded;
 use super::super::draw::color_pass::{AttachmentReplacement, attachment_store_bytes};

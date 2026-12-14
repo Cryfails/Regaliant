@@ -168,7 +168,13 @@ fn hostlife_sources_are_wired() {
     assert!(exec.contains("hostlife::vk_init_failed("), "a failed vk::init goes through the sink");
     assert!(!exec.contains("crate::no_gpu_exit(&format!(\"Vulkan: {e}\"))"));
     let frame = src("src/gpu/native_frame/mod.rs");
-    assert!(frame.contains("hostlife::native_wanted(std::env::var(\"DS_NATIVE_FRAME\")"), "selected() is the pure engine rule");
+    assert!(frame.contains("hostlife::native_wanted(setting.as_deref(), default)"), "selected() uses the pure engine rule");
+    let host = src("src/gpu/native_frame/hostlife.rs");
+    let native_init = host.split_once("fn initialize_native_device()").unwrap().1.split_once("\n}").unwrap().0;
+    assert!(native_init.contains("crate::gpu::vk::init()") && native_init.contains("crate::no_gpu_exit("));
+    assert!(!native_init.contains("exec::") && !native_init.contains("DS_GPU"));
+    let main = src("src/main.rs");
+    assert!(main.contains("gpu::native_frame::hostlife::initialize_native_device();"));
     let submit = src("src/gpu/native_frame/submit/mod.rs");
     let fail = &submit[submit.find("fn fail(&self").unwrap()..submit.find("fn fail_stop").unwrap()];
     assert!(fail.contains("if e == BackendError::DeviceLost") && fail.contains("hostlife::device_lost(what)"), "{fail}");

@@ -1,8 +1,8 @@
 //! Host lifecycle rules of the native engine (lane ex1hostlife): which engine a start selects, what a lost device
 //! and a failed Vulkan start-up do, and the one process-wide lost flag every free path reads.
 //!
-//! * Gate (`gate_by`): GPU work is executed when `DS_GPU=1`, or when `DS_GPU` is unset on a player install; any
-//!   other value turns it off (diagnosis: the work is only decoded). `gpu::exec::wanted_on` is this function.
+//! * Reference GPU gate (`gate_by`): GPU work is executed when `DS_GPU=1`, or when `DS_GPU` is unset on a player install.
+//!   Any other value leaves the reference renderer decoding only. The native renderer starts its own Vulkan device.
 //! * Engine (`native_wanted`): the native reader is the default engine of a player install; `DS_NATIVE_FRAME=0` selects
 //!   the old core while it exists; a development checkout selects native only with `DS_NATIVE_FRAME=1` (as before).
 //!   The default flip of a player install waits for the owner's cutover word: `CUTOVER_DONE` is false until then, so
@@ -16,8 +16,8 @@
 //! * Fault report: the first report also logs the device's own account of the loss before the game ends (`Sink::fault_report`:
 //!   VK_EXT_device_fault, every address named by the native allocation that holds it, `faultnames`; a device without the
 //!   extension logs `(no VK_EXT_device_fault)`). Once per loss, live and replay alike; a working device never calls it.
-//! * Failed start-up (`vk_init_failed`): a failed `vk::init` ends the game at once with `EXIT_NO_GPU` and the player
-//!   message, through the same sink (the old rule of `exec::enabled`, `crate::no_gpu_exit`).
+//! * Failed start-up: `crate::no_gpu_exit` ends the game with `EXIT_NO_GPU` and a player message.
+//!   The reference renderer reaches it through `vk_init_failed` and `HostSink`.
 //! * Free paths (`is_lost`, `free_allowed`): after the flag no free path frees a Vulkan object (spec above: the
 //!   objects are invalid, and the game ends within seconds).
 //!
@@ -62,7 +62,7 @@ fn on_by(value: Option<&str>, default: bool) -> bool {
     }
 }
 
-/// The one decision whether GPU work is executed: `DS_GPU=1` on, any other value off, unset: on for a player install.
+/// Reference GPU execution: `DS_GPU=1` on, any other value off, unset: on for a player install.
 pub fn gate_by(env_ds_gpu: Option<&str>, player_install: bool) -> bool {
     on_by(env_ds_gpu, player_install)
 }
@@ -76,6 +76,15 @@ pub fn native_wanted(env_ds_native_frame: Option<&str>, player_install: bool) ->
 /// Whether an unset `DS_NATIVE_FRAME` means native: a player install, once the owner has given the cutover word.
 pub fn default_native(player_install: bool) -> bool {
     player_install && CUTOVER_DONE
+}
+
+/// Native device startup entry point. The Vulkan backend chooses and validates the
+/// native device requirements here when the device capability work lands.
+pub(crate) fn initialize_native_device() {
+    if let Err(error) = crate::gpu::vk::init() {
+        crate::error!("native_boot: Vulkan device unavailable: {error}");
+        crate::no_gpu_exit(&format!("Vulkan: {error}"));
+    }
 }
 
 /// What the host does for the rules: the exit (after `after`), the log line, the kept run directory.

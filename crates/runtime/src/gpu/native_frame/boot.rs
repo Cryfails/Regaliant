@@ -134,13 +134,18 @@ pub fn noted_default_native(explicit: bool) -> bool {
 }
 
 /// Whether this process becomes the host of the game's process: it would (`wants_host`) and the boot is not native. Pure.
-pub fn hosts_by(wants_host: bool, native: bool) -> bool {
-    wants_host && !down_by(native, Old::Host)
+pub fn hosts_by(wants_host: impl FnOnce() -> bool, native: bool) -> bool {
+    !down_by(native, Old::Host) && wants_host()
 }
 
 /// [`hosts_by`] on the process environment, before the log exists.
-pub fn hosts(wants_host: bool) -> bool {
+pub fn hosts(wants_host: impl FnOnce() -> bool) -> bool {
     hosts_by(wants_host, native_before_log(std::env::var("DS_NATIVE_FRAME").ok().as_deref()))
+}
+
+/// Explicit reference preparation tools keep the shader-spec store they consume.
+pub(crate) fn uses_reference_specs(native: bool, translation_tool: bool) -> bool {
+    !native || translation_tool
 }
 
 /// The host's line for a boot's log once it exists: None in the old core's boot; in a native boot, the gate's line when the game
@@ -345,9 +350,9 @@ mod tests {
     /// A native boot is never hosted; the old core's boot is hosted exactly when it asks for the host (negative control).
     #[test]
     fn boot_host_is_down_in_a_native_boot_and_kept_in_the_old_one() {
-        assert!(!hosts_by(true, true), "a native boot must not start the host");
-        assert!(hosts_by(true, false), "the old core's boot keeps its host");
-        assert!(!hosts_by(false, false) && !hosts_by(false, true), "no host is made where none was wanted");
+        assert!(!hosts_by(|| panic!("native boot queried the reference host"), true));
+        assert!(hosts_by(|| true, false), "the old core's boot keeps its host");
+        assert!(!hosts_by(|| false, false), "no host is made where none was wanted");
         // The early answer is the selector's rule on a set value: only `1` is native.
         assert!(native_before_log(Some("1")));
         for v in [Some("0"), Some(""), Some("yes"), Some("11"), None] {
@@ -376,7 +381,7 @@ mod tests {
         let starts: Vec<usize> = code.iter().enumerate().filter(|(_, l)| l.contains("hosted::run_host(")).map(|(i, _)| i).collect();
         assert_eq!(starts.len(), 1, "one host start in main.rs");
         let s = starts[0];
-        assert_eq!(code[s - 1].trim(), "if gpu::native_frame::boot::hosts(hosted::wants_host()) {", "the host is not behind its gate");
+        assert_eq!(code[s - 1].trim(), "if gpu::native_frame::boot::hosts(hosted::wants_host) {", "the host is not behind its gate");
         assert_eq!(code[s + 1], "    }");
         // Negative control: the bare question no longer starts it anywhere in main.rs.
         assert!(!code.iter().any(|l| l.trim() == "if hosted::wants_host() {"));
@@ -449,8 +454,8 @@ mod tests {
         assert_eq!(native_before_log_by(None, true), super::super::hostlife::default_native(true));
         assert!(!native_before_log_by(None, false));
         // The word is what flips it: with it, a player's unset boot would be native and unhosted (`hosts_by`), without it the old core's.
-        assert_eq!(hosts_by(true, native_before_log_by(None, true)), !super::super::hostlife::CUTOVER_DONE);
-        assert!(hosts_by(true, native_before_log_by(None, false)), "a development run keeps its host");
+        assert_eq!(hosts_by(|| true, native_before_log_by(None, true)), !super::super::hostlife::CUTOVER_DONE);
+        assert!(hosts_by(|| true, native_before_log_by(None, false)), "a development run keeps its host");
         // An explicit value never takes the noted kind's default (`selected`); an install not noted is no player.
         assert!(!noted_default_native(true));
         if noted_install().is_none() {
@@ -466,7 +471,7 @@ mod tests {
         let at = |p: &str| code.iter().position(|l| l.contains(p)).unwrap_or_else(|| panic!("main.rs lost {p}"));
         let early = at("boot::note_install_early();");
         let parsed = at("boot::note_install(cfg.paths.layout != dsconfig::paths::Layout::Dev);");
-        let host = at("boot::hosts(hosted::wants_host())");
+        let host = at("boot::hosts(hosted::wants_host)");
         let first_read = at("Old::ParticleScan");
         let old_flag = at("gpu::exec::default_on();");
         assert!(early < host, "the early note must come before the host's choice");
@@ -477,5 +482,35 @@ mod tests {
         let sel = src.find("pub fn selected() -> bool {").expect("selected()");
         let body = &src[sel..src[sel..].find("\n}\n").map_or(src.len(), |n| sel + n)];
         assert!(body.contains("boot::noted_default_native(explicit)"), "{body}");
+    }
+
+    #[test]
+    fn boot_native_services_ignore_reference_settings() {
+        for legacy_setting in [None, Some("0"), Some("1")] {
+            let native = native_before_log_by(Some("1"), false);
+            let old = native_before_log_by(Some("0"), true);
+            let wants_host = || legacy_setting != Some("0");
+            assert!(!hosts_by(wants_host, native));
+            assert_eq!(hosts_by(wants_host, old), wants_host());
+            for service in Old::ALL {
+                assert!(down_by(native, service));
+                assert!(!down_by(old, service));
+            }
+            assert!(!uses_reference_specs(native, false));
+            assert!(uses_reference_specs(old, false));
+            assert!(uses_reference_specs(native, true));
+        }
+    }
+
+    #[test]
+    fn boot_reference_queue_diagnostics_are_inside_the_reference_route() {
+        let gpu = include_str!("../mod.rs").replace("\r\n", "\n");
+        let queue = gpu.split_once("fn queue(id: u32)").unwrap().1.split_once("\n}\n").unwrap().0;
+        let reference = queue.split_once("if !native {").unwrap().1.split_once("\n    }\n    qs.push(q);").unwrap().0;
+        for call in ["tune::rres_prefix()", "submission_prefix::arm()", "submission_prefix::register(", "obs::register_queue("] {
+            assert!(reference.contains(call), "reference route lost {call}");
+            assert_eq!(queue.matches(call).count(), 1, "{call} escaped the reference route");
+        }
+        assert!(queue.contains("fast_register(q);"));
     }
 }

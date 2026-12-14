@@ -79,7 +79,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Ok(hi) = super::super::super::resource::checked_end(GuestRange { base: lo, len: size }) else { return };
         let states = &mut self.refills.meta_states;
         if states.colour_meta.insert(base, (lo, hi)) != Some((lo, hi))
-            && states.state.get(&base).is_some_and(|v| (v.1, v.2) != (lo, hi))
+            && states.state.get(&base).is_some_and(|v| {
+                (v.1, v.2) != (lo, hi) && self.active.surfaces.get(&base).is_some_and(|e| e.image.as_raw() == v.0)
+            })
         {
             states.state.remove(&base);
         }
@@ -264,6 +266,7 @@ mod package_e_tests {
         store.meta_fill_state(GuestRange { base: 72, len: 8 }, 0x1010_1010);
         assert!(!store.refills.meta_states.state.contains_key(&1));
         assert_eq!(store.refills.meta_states.state.get(&2).map(|v| v.3), Some(MetaState::Plain));
+        store.meta_note_dcc(2, 96, 8);
         store.meta_reset_over(86, 86);
         assert!(store.refills.meta_states.state.contains_key(&2));
     }

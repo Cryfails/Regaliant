@@ -605,10 +605,9 @@ fn tracked_units(
 }
 
 /// The named dense route of a volume the game views (or may view) as 2D (route C, `dense.rs::route_of`): the volume is made dense with the zero bytes under every
-/// non-resident span, so it can carry `2D_VIEW_COMPATIBLE`. Vulkan forbids that flag on a sparse image (VUID-VkImageCreateInfo-imageType-10197), and a
-/// sampled or storage 2D view of a 3D image needs it (VUID-VkImageViewCreateInfo-image-06728, VUID-VkDescriptorImageInfo-imageView-07796), so a sparse volume has no
-/// such view and its read is refused `image_view_2d_of_3d_image_not_compatible` (`createinfo::view2d_refusal`).
-pub(in crate::gpu::native_frame::images) const PRT_VOLUME_VIEW2D_DENSE: &str = "prt_volume_view2d_dense";
+/// non-resident span, so it can carry `2D_VIEW_COMPATIBLE`. The name is `name::PRT_VOLUME_VIEW2D_DENSE` (next to `PRT_VOLUME_TARGET_DENSE`); a sparse volume has no such
+/// view and its read is refused `image_view_2d_of_3d_image_not_compatible` (`createinfo::view2d_refusal`), which notes the base (`sparse_note_volume_view_2d`).
+pub(in crate::gpu::native_frame::images) use name::PRT_VOLUME_VIEW2D_DENSE;
 
 /// Whether a PRT volume is made dense (`PRT_VOLUME_VIEW2D_DENSE`) in place of sparse. Only a volume on a device that offers a 2D view of a volume in a
 /// descriptor (`offer`: the device's own report, `images::view_offer`; `sampler2DViewOf3D` or `image2DViewOf3D`, the features `createinfo::view2d_flag` sets

@@ -394,6 +394,11 @@ pub mod name {
     /// A colour target's volume (`ColorForm::Volume`) over bytes the game has not mapped: its image has `2D_ARRAY_COMPATIBLE`, which no sparse image has
     /// (Vulkan VUID-VkImageCreateInfo-flags-09403), so it is made dense, named (the route of a format with no sparse entry).
     pub const PRT_VOLUME_TARGET_DENSE: &str = "prt_volume_target_dense";
+    /// A volume the game views as 2D (a sampled or storage 2D view, refused `image_view_2d_of_3d_image_not_compatible` on a sparse image): made dense, route C
+    /// (`sparse::dense::route_of`), so it can carry `2D_VIEW_COMPATIBLE`. Vulkan forbids that flag on a sparse image (VUID-VkImageCreateInfo-imageType-10197),
+    /// and a sampled or storage 2D view of a 3D image needs it (VUID-VkImageViewCreateInfo-image-06728, VUID-VkDescriptorImageInfo-imageView-07796). Decided by
+    /// `sparse::attempt::volume_view2d_dense`.
+    pub const PRT_VOLUME_VIEW2D_DENSE: &str = "prt_volume_view2d_dense";
     /// No queue family has `VK_QUEUE_SPARSE_BINDING_BIT` (`vkQueueBindSparse` needs one): dense route.
     pub const PRT_SPARSE_NO_QUEUE: &str = "prt_sparse_no_queue";
     /// The format has `VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT` ("a single mip tail region for all array layers") on an array whose layers differ in residency: one tail cannot be per layer; dense route.

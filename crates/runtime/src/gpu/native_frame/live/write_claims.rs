@@ -235,6 +235,69 @@ pub(super) fn covered_backing(range: GuestRange, runs: &[Backing]) -> Result<(),
     Ok(())
 }
 
+/// `covered_backing` where a gap between the runs may be the device's value. A write over blocks of a sparse image with no memory bound is discarded by
+/// the device (Vulkan `residencyNonResidentStrict`), so a draw's declared reach may hold a gap its stores and pins do not cover. A gap is accepted only
+/// where `device` (the image store's own record: `AliasInvalidation::device_value`) says that gap alone is the device's value; every other gap, a run
+/// outside the reach, runs going backwards, no run at all and a run of another map still refuse `resource_missing_backing`. A reach with no gap asks
+/// nothing and is `covered_backing` exactly. An error from `device` (a map change to retake) is passed on, never taken as no.
+pub(super) fn covered_backing_over(
+    range: GuestRange, runs: &[Backing], device: &mut dyn FnMut(GuestRange) -> Result<bool, &'static str>,
+) -> Result<(), &'static str> {
+    let end = checked_end(range)?;
+    let mut next = range.base;
+    let generation = runs.first().ok_or("resource_missing_backing")?.mark.map;
+    let mut gap = |from: u64, to: u64| -> Result<(), &'static str> {
+        if device(GuestRange { base: from, len: to - from })? { Ok(()) } else { Err("resource_missing_backing") }
+    };
+    for &run in runs {
+        let bytes = backing_bytes(run);
+        if bytes.base < next || run.allocation == 0 || run.mark.map != generation {
+            return Err("resource_missing_backing");
+        }
+        if bytes.base > next {
+            if bytes.base >= end {
+                return Err("resource_missing_backing");
+            }
+            gap(next, bytes.base)?;
+        }
+        next = checked_end(bytes)?;
+        run.clip(bytes)?;
+    }
+    if next < end {
+        gap(next, end)?;
+        next = end;
+    }
+    if next != end {
+        return Err("resource_missing_backing");
+    }
+    Ok(())
+}
+
+/// The parts of `reach` a claim's pins hold: the reach itself when the pins cover it (`covered_backing`), else the bytes of each pin inside it, in order
+/// (a buffer's offset moves with its bytes, as `protect_output` does). The bytes of a device-value gap are in no part.
+fn pin_regions(reach: Region, pins: &[Backing]) -> Result<Vec<Region>, &'static str> {
+    if covered_backing(reach.bytes, pins).is_ok() {
+        return Ok(vec![reach]);
+    }
+    let end = checked_end(reach.bytes)?;
+    let mut parts = Vec::new();
+    for &pin in pins {
+        let run = backing_bytes(pin);
+        let base = reach.bytes.base.max(run.base);
+        let len = end.min(checked_end(run)?).saturating_sub(base);
+        if len == 0 {
+            continue;
+        }
+        let mut region = Region { bytes: GuestRange { base, len }, ..reach };
+        if let Resource::Buffer(buffer) | Resource::Metadata(buffer) = &mut region.resource {
+            buffer.offset = buffer.offset.checked_add(base - reach.bytes.base).ok_or("resource_physical_overflow")?;
+            buffer.len = len;
+        }
+        parts.push(region);
+    }
+    Ok(parts)
+}
+
 fn distinct_image_planes(left: Region, right: Region) -> bool {
     if let (
         Resource::Image {
@@ -443,6 +506,7 @@ impl ReservationBook {
         claim: Claim,
         cb: vk::CommandBuffer,
         pieces: &[Backing],
+        device: &mut dyn FnMut(GuestRange) -> Result<bool, &'static str>,
     ) -> Result<(), &'static str> {
         let held = self.get(claim)?;
         if cb == vk::CommandBuffer::null() {
@@ -454,7 +518,7 @@ impl ReservationBook {
             }
             return Err("write_reservation_conflict");
         }
-        covered_backing(held.intent.reach.bytes, pieces)?;
+        covered_backing_over(held.intent.reach.bytes, pieces, device)?;
         for sibling in self
             .live
             .iter()
@@ -812,22 +876,22 @@ impl SpineRecorder {
             {
                 let backing: Vec<_> = issued.pins.iter().copied().collect();
                 let mut covered = false;
-                history.inspect(
-                    issued.intent.reach,
-                    &backing,
-                    access,
-                    &mut |_, evidence| {
-                        if let Evidence::Version(version) = evidence
-                            && let Producer::Gpu { write, .. } = &version.producer
-                            && write.claim() == issued.claim
-                            && write.declaration().op == op
-                        {
-                            covered = true;
-                            return Ok(());
-                        }
-                        Err("draw_resolve_unpublished")
-                    },
-                )?;
+                let mut visit = |_: Region, evidence: Evidence<'_>| {
+                    if let Evidence::Version(version) = evidence
+                        && let Producer::Gpu { write, .. } = &version.producer
+                        && write.claim() == issued.claim
+                        && write.declaration().op == op
+                    {
+                        covered = true;
+                        return Ok(());
+                    }
+                    Err("draw_resolve_unpublished")
+                };
+                // A reach the pins cover is inspected whole, as it always was; one with a device-value gap (`covered_backing_over`) is inspected
+                // over the bytes each pin holds, since the gap has no run and no version.
+                for part in pin_regions(issued.intent.reach, &backing)? {
+                    history.inspect(part, &backing, access, &mut visit)?;
+                }
                 if !covered {
                     return Err("draw_resolve_unpublished");
                 }
@@ -885,6 +949,32 @@ impl SpineRecorder {
     }
 }
 
+/// Whether the bytes `gap` of the declared `reach` are the device's value, from the live image store's record (`AliasInvalidation::device_value`:
+/// blocks of a sparse image with no memory bound). The images are locked for this one question, as every other store call does. A caller that
+/// already holds the store's lock (the image store's own recorders, which reserve one whole backing run) never meets a gap; if one did, the wait is
+/// bounded and the answer is no (`resource_missing_backing`, what a gap always was), not a deadlock. A map change the store has not applied yet is a
+/// retake (`cpu_write_mapping_changed`), never a no. One capped line says how often a draw writes such blocks.
+fn device_gap(arena: &super::LiveArena, reach: Region, gap: GuestRange) -> Result<bool, &'static str> {
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    let store = arena.resource_providers()?.store()?;
+    let Some(images) = store.images.try_lock_for(std::time::Duration::from_secs(1)) else {
+        return Ok(false);
+    };
+    if store.maps_waiting() {
+        return Err("cpu_write_mapping_changed");
+    }
+    let mut value = false;
+    images.0.with_aliases(&mut |aliases| {
+        value = aliases.device_value(arena, Region { bytes: gap, ..reach })?;
+        Ok(())
+    })?;
+    if value && LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::info!("NFRAME LIVE write_partly_device_value reach={:#x}+{:#x} gap={:#x}+{:#x} (blocks of a sparse image with no memory bound: stored over the bound runs only)",
+            reach.bytes.base, reach.bytes.len, gap.base, gap.len);
+    }
+    Ok(value)
+}
+
 impl WriteClaims for SpineRecorder {
     fn operation(&self, at: At, ordinal: u32) -> Result<Operation, &'static str> {
         if let Some(why) = self.failed.get() {
@@ -931,7 +1021,10 @@ impl WriteClaims for SpineRecorder {
         cb: vk::CommandBuffer,
         pieces: &[Backing],
     ) -> Result<(), &'static str> {
-        let op = self.claims.get(claim)?.intent.op;
+        let (op, reach) = {
+            let held = self.claims.get(claim)?;
+            (held.intent.op, held.intent.reach)
+        };
         if self.operation(op.at, op.ordinal)? != op || cb != self.current_cb() {
             return Err("write_stale_operation");
         }
@@ -941,7 +1034,9 @@ impl WriteClaims for SpineRecorder {
         {
             return Err("cpu_write_mapping_changed");
         }
-        self.claims.reserve(claim, cb, pieces)
+        // A gap in the pieces is asked of the image store's own record, only when there is one (`covered_backing_over`).
+        let arena = &self.arena;
+        self.claims.reserve(claim, cb, pieces, &mut |gap| device_gap(arena, reach, gap))
     }
 
     fn carry(
@@ -1190,7 +1285,7 @@ pub(in crate::gpu::native_frame) fn fixture_guarded_siblings() {
 mod stamp_tests {
     use super::*;
     use crate::gpu::native_frame::{
-        issue::seam::{BufRef, Span, Surface},
+        issue::seam::{BufRef, RangeMark, Span, Surface},
         resource::{ImageId, Timeline},
     };
     use ash::vk::Handle;
@@ -1271,5 +1366,109 @@ mod stamp_tests {
         let claim = open(&mut book, intent);
         assert_eq!(book.image_stamps(claim, 7, 8), Err("write_image_stamp_unproven"));
         assert_eq!(book.image_stamps(Claim(u64::MAX), 7, 8), Err("write_claim_missing"));
+    }
+
+    fn owned(map: u64, base: u64, len: u64) -> Backing {
+        let mark = RangeMark { map, touched: 0, image: 0, cp: 0, copies: 0 };
+        Backing { allocation: 1, storage: Storage::Owned { bytes: GuestRange { base, len }, offset: 0, lifetime: 1 }, mark, watch: 0 }
+    }
+
+    /// Asks `covered_backing_over` over the reach 0x1000..0x5000 (four blocks of 0x1000), with the blocks in `device` being the device's value;
+    /// returns the answer and every gap that was asked.
+    fn over(runs: &[Backing], device: &[u64]) -> (Result<(), &'static str>, Vec<GuestRange>) {
+        let mut asked = Vec::new();
+        let answer = covered_backing_over(GuestRange { base: 0x1000, len: 0x4000 }, runs, &mut |gap| {
+            asked.push(gap);
+            Ok((gap.base / 0x1000 - 1..(gap.base + gap.len) / 0x1000 - 1).all(|block| device.contains(&block)))
+        });
+        (answer, asked)
+    }
+
+    /// A reach every byte of which has a run asks the device nothing and is `covered_backing` exactly (must change nothing); an empty list, a run
+    /// outside the reach, runs going backwards, a run with no allocation and a run of another map refuse as before.
+    #[test]
+    fn n20lz_a_reach_with_a_run_over_every_byte_asks_nothing_and_every_other_refusal_stays() {
+        let all = [owned(1, 0x1000, 0x2000), owned(1, 0x3000, 0x2000)];
+        assert_eq!(over(&all, &[0, 1, 2, 3]), (Ok(()), Vec::new()));
+        assert_eq!(covered_backing(GuestRange { base: 0x1000, len: 0x4000 }, &all), Ok(()));
+        let short = [owned(1, 0x1000, 0x2000)];
+        assert_eq!(covered_backing(GuestRange { base: 0x1000, len: 0x4000 }, &short), Err("resource_missing_backing"));
+        assert_eq!(over(&[], &[0, 1, 2, 3]), (Err("resource_missing_backing"), Vec::new()));
+        // A run past the end of the reach and one wholly outside it: no gap is made of them.
+        assert_eq!(over(&[owned(1, 0x1000, 0x5000)], &[0, 1, 2, 3]).0, Err("resource_missing_backing"));
+        assert_eq!(over(&[owned(1, 0x1000, 0x1000), owned(1, 0x6000, 0x1000)], &[0, 1, 2, 3]).0, Err("resource_missing_backing"));
+        // Backwards, overlapping, no allocation, another map.
+        assert_eq!(over(&[owned(1, 0x3000, 0x2000), owned(1, 0x1000, 0x2000)], &[0, 1, 2, 3]).0, Err("resource_missing_backing"));
+        assert_eq!(over(&[owned(1, 0x1000, 0x2000), owned(1, 0x2000, 0x3000)], &[0, 1, 2, 3]).0, Err("resource_missing_backing"));
+        let mut none = owned(1, 0x1000, 0x4000);
+        none.allocation = 0;
+        assert_eq!(over(&[none], &[]).0, Err("resource_missing_backing"));
+        assert_eq!(over(&[owned(1, 0x1000, 0x2000), owned(2, 0x3000, 0x2000)], &[]).0, Err("resource_missing_backing"));
+    }
+
+    /// A gap at the start, at the end and between two runs is accepted when the device's value, each gap asked alone; a gap that is not (one
+    /// block short, or none) still refuses, and an error from the device (a map change) is passed on, not turned into a no.
+    #[test]
+    fn n20lz_a_gap_is_accepted_only_where_the_device_says_it_is_the_device_value() {
+        let gap = |block: u64, blocks: u64| GuestRange { base: 0x1000 * (block + 1), len: 0x1000 * blocks };
+        // At the start, at the end, between runs.
+        assert_eq!(over(&[owned(1, 0x3000, 0x2000)], &[0, 1]), (Ok(()), vec![gap(0, 2)]));
+        assert_eq!(over(&[owned(1, 0x1000, 0x2000)], &[2, 3]), (Ok(()), vec![gap(2, 2)]));
+        assert_eq!(over(&[owned(1, 0x1000, 0x1000), owned(1, 0x4000, 0x1000)], &[1, 2]), (Ok(()), vec![gap(1, 2)]));
+        // Two gaps are two questions.
+        assert_eq!(over(&[owned(1, 0x2000, 0x1000), owned(1, 0x4000, 0x1000)], &[0, 2]), (Ok(()), vec![gap(0, 1), gap(2, 1)]));
+        // One block short of being the device's value, and not at all.
+        assert_eq!(over(&[owned(1, 0x3000, 0x2000)], &[0]), (Err("resource_missing_backing"), vec![gap(0, 2)]));
+        assert_eq!(over(&[owned(1, 0x3000, 0x2000)], &[]), (Err("resource_missing_backing"), vec![gap(0, 2)]));
+        // The first gap that is not the device's value stops the walk: the later one is not asked.
+        assert_eq!(over(&[owned(1, 0x2000, 0x1000), owned(1, 0x4000, 0x1000)], &[2]), (Err("resource_missing_backing"), vec![gap(0, 1)]));
+        // A map change to retake is the device's answer, passed on.
+        let retake = covered_backing_over(GuestRange { base: 0x1000, len: 0x4000 }, &[owned(1, 0x3000, 0x2000)], &mut |_| Err("cpu_write_mapping_changed"));
+        assert_eq!(retake, Err("cpu_write_mapping_changed"));
+    }
+
+    /// The claim book: a reserve over a partly unbound reach pins the bound run when the gap is the device's value and publishes nothing for the
+    /// gap; when it is not, the reserve refuses and the claim stays open for a retry; a reach with no gap asks nothing.
+    #[test]
+    fn n20lz_a_draw_write_over_a_partly_unbound_reach_reserves_its_bound_runs_only() {
+        let mut book = ReservationBook::default();
+        let intent = cell(0, 0x10000, 0, 0);
+        let (base, len) = (intent.reach.bytes.base, intent.reach.bytes.len);
+        let claim = book.declare(intent, &BindingProof::Prepared(intent.op)).unwrap();
+        let cb = vk::CommandBuffer::from_raw(5);
+        let half = [owned(1, base, len / 2)];
+        let mut asked = Vec::new();
+        assert_eq!(book.reserve(claim, cb, &half, &mut |gap| { asked.push(gap); Ok(false) }), Err("resource_missing_backing"));
+        assert_eq!(asked, vec![GuestRange { base: base + len / 2, len: len / 2 }]);
+        assert!(book.get(claim).unwrap().pins.is_empty() && book.get(claim).unwrap().cb == vk::CommandBuffer::null(), "a refused reserve pins nothing");
+        assert_eq!(book.reserve(claim, cb, &half, &mut |_| Ok(true)), Ok(()));
+        assert_eq!(book.get(claim).unwrap().pins.iter().copied().collect::<Vec<_>>(), half.to_vec());
+        // The same pins again are the same reservation and ask nothing more.
+        assert_eq!(book.reserve(claim, cb, &half, &mut |_| unreachable!("the reservation is made")), Ok(()));
+        // Must change nothing: the whole reach reserves with no question.
+        let whole = book.declare(cell(1, 0x20000, 0, 0), &BindingProof::Prepared(operation())).unwrap();
+        let reach = book.get(whole).unwrap().intent.reach.bytes;
+        assert_eq!(book.reserve(whole, cb, &[owned(1, reach.base, reach.len)], &mut |_| unreachable!("no gap")), Ok(()));
+    }
+
+    /// The parts a claim's pins hold: the reach itself when covered; the bytes of each pin otherwise, a buffer's offset moving with them.
+    #[test]
+    fn n20lz_the_pinned_parts_of_a_gapped_reach_are_the_runs_inside_it() {
+        let reach = cell(0, 0x10000, 0, 0).reach;
+        let (base, len) = (reach.bytes.base, reach.bytes.len);
+        assert_eq!(pin_regions(reach, &[owned(1, base, len)]).unwrap(), vec![reach]);
+        let first = Region { bytes: GuestRange { base, len: len / 4 }, ..reach };
+        let last = Region { bytes: GuestRange { base: base + len / 2, len: len / 2 }, ..reach };
+        assert_eq!(pin_regions(reach, &[owned(1, base, len / 4), owned(1, base + len / 2, len / 2)]).unwrap(), vec![first, last]);
+        // A pin that reaches past the reach is cut to it.
+        assert_eq!(pin_regions(reach, &[owned(1, base - 0x100, 0x100 + len / 4), owned(1, base + len / 2, len)]).unwrap(), vec![first, last]);
+        // A buffer reach: the offset and the length follow the bytes.
+        let bytes = GuestRange { base: 0x9000, len: 0x40 };
+        let buffer = Region { resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(1), offset: 0x500, len: 0x40 }), bytes, rect: None, z: None, samples: None };
+        let parts = pin_regions(buffer, &[owned(1, 0x9020, 0x20)]).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].bytes, GuestRange { base: 0x9020, len: 0x20 });
+        assert!(matches!(parts[0].resource, Resource::Buffer(BufRef { offset: 0x520, len: 0x20, .. })));
+        assert!(pin_regions(buffer, &[]).unwrap().is_empty());
     }
 }

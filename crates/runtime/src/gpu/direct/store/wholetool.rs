@@ -1548,6 +1548,24 @@ pub(crate) fn audit_historical_interfaces(game: &Path) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn skybox_fixture_stages(game: &Path) -> [(Vec<u32>, Vec<u8>); 4] {
+    use super::super::store_id::recorded_semantics;
+    let mut set = GameSet::default();
+    wholeset::scan(game, |folder, bytes| set.add_bundle(folder, bytes)).unwrap();
+    let (vertex, pixel) = set.pairs.iter().map(|&(v, p)| (&set.stages[v], &set.stages[p])).find(|(v, p)| {
+        v.code_hash == 0xfead_de51_6e0d_3696 && p.code_hash == 0x5cdd_2f70_1440_8db9
+    }).map(|(v, p)| (Arc::clone(v), Arc::clone(p))).expect("skybox pair in the same packaged bundle");
+    let executable = super::ebootset::read(game);
+    assert_eq!(executable.unread, None);
+    set.add_eboot(&executable);
+    let rejected = set.stages.iter().find(|v| v.kind == wholeset::BUNDLE_VERTEX && v.code_hash == 0xba65_51e3_2f0d_7b49)
+        .expect("historical rejected vertex");
+    let control = set.stages.iter().find(|p| p.kind == wholeset::BUNDLE_PIXEL && p.code_hash == 0x4529_5a6a_c80f_2c33
+        && recorded_semantics(&p.view.header).is_some_and(|semantics| semantics.is_empty())).expect("historical pixel stage with no inputs");
+    [rejected, &vertex, &pixel, control].map(|stage| (stage.code.clone(), stage.view.header.clone()))
+}
+
 fn run_build(game: &Path, root: &Path, device: DeviceFacts) -> Result<(), String> {
     use super::shared::{self, Added, KeyList, Kind, SharedRoot};
     use super::tool::{self, Folder};

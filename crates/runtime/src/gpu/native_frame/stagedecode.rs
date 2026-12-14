@@ -2216,6 +2216,76 @@ pub trait StageObjects: Send + Sync {
     fn record(&self, header: u64, program_lo: u32) -> Result<Vec<u8>, &'static str>;
 }
 
+/// The executable and shader-object record from the registration reaching this command.
+#[derive(Clone)]
+pub(crate) struct GraphicsRegistration {
+    pub program: u64,
+    pub lookup: Lookup,
+    pub code: Arc<Code>,
+    pub object: StageObject,
+    pub record: Option<Result<Arc<[u8]>, &'static str>>,
+}
+
+impl GraphicsRegistration {
+    /// Read the executable once from the ordered view. Share the result with subsequent draws
+    /// that reach this same executable version.
+    pub(crate) fn read_code(arena: &dyn Arena, program: u64, lookup: Lookup) -> Result<Arc<Code>, &'static str> {
+        let words = NativeStages::<super::images::NoDiag>::program_words(arena, program, lookup)?;
+        let hash = content_hash(&words);
+        NativeStages::<super::images::NoDiag>::decode_words(words, hash)
+    }
+}
+
+/// The reader retains these with the original draw and its ordered memory view.
+/// An unregistered program uses `Lookup::Absent` and `StageObject::Absent`.
+#[derive(Clone)]
+pub(crate) struct GraphicsRegistrations {
+    pub vertex: GraphicsRegistration,
+    pub pixel: Option<GraphicsRegistration>,
+}
+
+impl GraphicsRegistrations {
+    fn validate(&self, regs: &Regs) -> Result<(), &'static str> {
+        let (vs, ps) = stage_prepare::addresses(regs);
+        let mismatch = refusal::SHADER_HEADER_PROGRAM_DIFFERS;
+        if self.vertex.program != vs || self.pixel.as_ref().map(|p| p.program) != (ps != 0).then_some(ps) {
+            return Err(mismatch);
+        }
+        if self.pixel.as_ref().is_some_and(|p| p.program == vs &&
+            (p.lookup != self.vertex.lookup || (!Arc::ptr_eq(&p.code, &self.vertex.code) && p.code.words != self.vertex.code.words))) {
+            return Err(mismatch);
+        }
+        for (stage, pixel) in std::iter::once((&self.vertex, false)).chain(self.pixel.iter().map(|p| (p, true))) {
+            match stage.lookup {
+                Lookup::Moving => return Err(cs_refusal::PGM_REGISTRATION_MOVED),
+                Lookup::Refused(name) => return Err(name),
+                _ => {}
+            }
+            match stage.object {
+                StageObject::Found { kind, .. } => {
+                    if !matches!(stage.lookup, Lookup::Registered { .. }) ||
+                        !(if pixel { kind == 1 } else { matches!(kind, 2 | 6) })
+                    {
+                        return Err(mismatch);
+                    }
+                    let record = stage.record.as_ref().ok_or(refusal::SHADER_HEADER_UNREAD)?;
+                    if let Ok(bytes) = record && bytes.get(0x1a) != Some(&kind) {
+                        return Err(mismatch);
+                    }
+                }
+                StageObject::Absent if stage.record.is_none() => {}
+                StageObject::Absent => return Err(mismatch),
+                StageObject::Hole(name) => return Err(name),
+            }
+        }
+        Ok(())
+    }
+
+    fn program(&self, addr: u64) -> Option<&GraphicsRegistration> {
+        if self.vertex.program == addr { Some(&self.vertex) } else { self.pixel.as_ref().filter(|p| p.program == addr) }
+    }
+}
+
 /// The shader objects of the process's mapped frame (`census::map_frame`), as the test tools read them: registered with the
 /// agc registry (`AgcRegistry` then gives the program sizes), found once per address. Never used by the replay.
 #[derive(Default)]
@@ -2346,13 +2416,43 @@ impl Book {
             read = objects.record(at, program_lo);
             read.as_deref().map_err(|&name| name)
         };
-        if let Some(found) = self.headers.get(&key).filter(|old| old.record.as_deref().map_err(|&name| name) == record) {
+        Self::intern_header(&mut self.headers, &mut self.next_header, key, record, || record.map(Arc::from))
+    }
+
+    fn intern_header(headers: &mut HashMap<(u64, u32), HeaderVersion>, next: &mut u64, key: (u64, u32),
+        record: Result<&[u8], &'static str>, retain: impl FnOnce() -> Result<Arc<[u8]>, &'static str>,
+    ) -> HeaderVersion {
+        if let Some(found) = headers.get(&key).filter(|old| old.record.as_deref().map_err(|&name| name) == record) {
             return found.clone();
         }
-        self.next_header = self.next_header.checked_add(1).expect("shader header revision exhausted");
-        let version = HeaderVersion { serial: self.next_header, record: record.map(Arc::from) };
-        self.headers.insert(key, version.clone());
+        *next = next.checked_add(1).expect("shader header revision exhausted");
+        let version = HeaderVersion { serial: *next, record: retain() };
+        headers.insert(key, version.clone());
         version
+    }
+
+    fn ordered_header(&mut self, registration: &GraphicsRegistration, lo: u32) -> Option<HeaderVersion> {
+        let StageObject::Found { header, .. } = registration.object else { return None };
+        let record = registration.record.as_ref()?;
+        Some(Self::intern_header(&mut self.headers, &mut self.next_header, (header, lo),
+            record.as_deref().map_err(|&name| name), || record.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ordered_interface_fixture(&mut self, regs: &Regs, graphics: &GraphicsRegistrations)
+        -> Result<(u64, Vec<PsInput>), String>
+    {
+        use crate::gpu::native_pass::direct::store::tool;
+        graphics.validate(regs)?;
+        let pixel = graphics.pixel.as_ref().expect("fixture includes a pixel stage");
+        let vertex_record = self.ordered_header(&graphics.vertex, NGG_PROGRAM_LO).unwrap().record?;
+        let pixel_record = self.ordered_header(pixel, PS_PROGRAM_LO).unwrap().record?;
+        let read = pixel_attributes_read(&pixel.code.insts);
+        tool::check_draw_interface(&vertex_record, &pixel_record, read.as_ref(), pixel_input_total(regs.ctx[0x1b6]),
+            |i| regs.ctx[0x191 + i as usize])?;
+        let (_, inputs) = tool::linked_pixel_controls(&vertex_record, &pixel_record,
+            &graphics.vertex.code.insts, &pixel.code.insts, translate::semantic::SEMANTIC_LOCATIONS)?;
+        Ok((graphics.vertex.code.hash, inputs))
     }
 
     fn snapshot(&mut self, objects: &dyn StageObjects, vs: Option<(u64, u8)>, ps: Option<(u64, u8)>) -> GraphicsHeaders {
@@ -2371,17 +2471,20 @@ impl Book {
     }
 
     fn note_program(&mut self, addr: u64, hash: u64, source: Option<&ProgramRead>) -> Result<(), &'static str> {
-        if let Some(ProgramRead { lookup: Lookup::Registered { number, .. }, result: Ok(code), .. }) = source
-            && code.hash == hash
-        {
+        let lookup = source.filter(|read| read.result.as_ref().is_ok_and(|code| code.hash == hash)).map(|read| read.lookup);
+        self.note_registered_code(addr, hash, lookup)
+    }
+
+    fn note_registered_code(&mut self, addr: u64, hash: u64, lookup: Option<Lookup>) -> Result<(), &'static str> {
+        if let Some(Lookup::Registered { number, .. }) = lookup {
             let previous = self.registrations.get(&addr);
-            if previous.is_some_and(|old| old != number) {
+            if previous.is_some_and(|&old| old != number) {
                 self.seen.remove(&addr);
             }
-            let already_recorded = previous == Some(number);
+            let already_recorded = previous == Some(&number);
             self.note_code(addr, hash)?;
             if !already_recorded {
-                self.registrations.insert(addr, *number);
+                self.registrations.insert(addr, number);
             }
             return Ok(());
         }
@@ -2561,6 +2664,7 @@ pub struct NativeStages<C: Census = super::images::NoDiag> {
     /// the rest of that one prepare only (`prepare_stages_with`): the stage's own read of the same address is that read, not a second
     /// verdict. Empty outside a prepare, so the next draw (and every other entry point) asks the arena's stamps again.
     proven_now: Option<(u64, Arc<Code>)>,
+    ordered_graphics: Option<GraphicsRegistrations>,
 }
 
 #[derive(Default)]
@@ -3231,6 +3335,7 @@ impl<C: Census> NativeStages<C> {
             last_error: None,
             placed: std::sync::OnceLock::new(),
             proven_now: None,
+            ordered_graphics: None,
         }
     }
 
@@ -3318,6 +3423,9 @@ impl<C: Census> NativeStages<C> {
     /// The program at `addr`, read through the arena: the registered size's words, cut at the last decoded
     /// instruction (`program_extent`).
     fn program(&mut self, mem: &StageMem<'_>, addr: u64) -> Result<Arc<Code>, Refuse> {
+        if let Some(graphics) = &self.ordered_graphics {
+            return graphics.program(addr).map(|stage| stage.code.clone()).ok_or_else(|| failed(refusal::SHADER_HEADER_PROGRAM_DIFFERS));
+        }
         if let Some((at, code)) = &self.proven_now && *at == addr {
             return Ok(code.clone());
         }
@@ -4863,6 +4971,23 @@ impl<C: Census> NativeStages<C> {
         self.prepare_stages_with(regs, mem, (), lower_checked_stage)
     }
 
+    /// Use the original draw's registration snapshots, including when issue is retried later.
+    /// `regs` and `mem` must also belong to that original command.
+    pub(crate) fn prepare_ordered_stages(&mut self, regs: &Regs, mem: &StageMem<'_>, graphics: &GraphicsRegistrations)
+        -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str>
+    {
+        if let Err(name) = graphics.validate(regs) {
+            self.last_error = Some(name);
+            self.last_addr = None;
+            self.stand_now.clear();
+            return Err(name);
+        }
+        self.ordered_graphics = Some(graphics.clone());
+        let result = self.prepare_stages(regs, mem);
+        self.ordered_graphics = None;
+        result
+    }
+
     fn prepare_stages_with(&mut self, regs: &Regs, mem: &StageMem<'_>, watch: impl Watch,
         lower: impl FnMut(&Code, &Plan, &Spec, bool) -> Result<translate::R<Output>, Refuse>,
     ) -> Result<(StagePair, Option<NativeStage>, Option<NativeStage>), &'static str> {
@@ -4879,9 +5004,16 @@ impl<C: Census> NativeStages<C> {
         self.last_addr = None;
         self.stand_now.clear();
         let (vs_addr, ps_addr) = stage_prepare::addresses(regs);
-        let registration_epoch = self.registry.epoch();
+        let registration_epoch = self.ordered_graphics.is_none().then(|| self.registry.epoch());
         let (Registered { instance, header: vs_header, slot_check }, Registered { header: ps_header, .. }) =
-            stage_prepare::register_pair(vs_addr, ps_addr, |_, addr| register(&*self.objects, addr))?;
+            stage_prepare::register_pair(vs_addr, ps_addr, |kind, addr| {
+                let Some(graphics) = &self.ordered_graphics else { return register(&*self.objects, addr) };
+                let registration = if kind == StageKind::Vertex { Some(&graphics.vertex) } else { graphics.pixel.as_ref() };
+                register_with(addr, |_| {
+                    let object = registration.ok_or(refusal::SHADER_HEADER_UNREAD)?.object;
+                    outcome_seal::adopt_object(&mut rdna::seal::Evaluation::off(), object)
+                })
+            })?;
         // A domain program has no start-instance form (a tessellation draw's instances are drawn in one pass).
         let instance = if self.tess_domain { Instance::NoSlot } else { instance };
         // A keyed vertex stage with no object beside its code (the executable's built-in programs) takes the object the game's own data
@@ -4930,8 +5062,13 @@ impl<C: Census> NativeStages<C> {
             _ => None,
         };
         let (vs, ps) = self.stages_with(regs, mem, vs_addr, ps_addr, one_slot, watch, &mut lower).map_err(|r| fail(self, r))?;
-        stage_prepare::note_pair((vs_addr, vs.code.hash), ps.as_ref().map(|pixel| (ps_addr, pixel.code.hash)),
-            |_, (addr, hash), _| self.book.note_program(addr, hash, self.code.get(&addr)))?;
+        stage_prepare::note_pair((vs_addr, vs.code.hash), ps.as_ref().map(|pixel| (ps_addr, pixel.code.hash)), |_, (addr, hash), _| {
+            if let Some(graphics) = &self.ordered_graphics {
+                self.book.note_registered_code(addr, hash, graphics.program(addr).map(|stage| stage.lookup))
+            } else {
+                self.book.note_program(addr, hash, self.code.get(&addr))
+            }
+        })?;
         let mut key_rt = None;
         let mut key_rt_indirect = None;
         // A stage with no object beside its code (the executable's built-in programs) is keyed, with the presence word, by the object the
@@ -4952,9 +5089,18 @@ impl<C: Census> NativeStages<C> {
                 }
             }
         }
-        let headers = self.book.snapshot_from(&*self.objects, if self.shared_keys || ps.is_some() { key_vs_header } else { None },
-            key_ps_header.filter(|_| ps.is_some()), vs_header.is_none(), ps_header.is_none());
-        if self.registry.epoch() != registration_epoch
+        let mut headers = self.book.snapshot_from(&*self.objects,
+            if (self.shared_keys || ps.is_some()) && (self.ordered_graphics.is_none() || vs_header.is_none()) { key_vs_header } else { None },
+            key_ps_header.filter(|_| ps.is_some() && (self.ordered_graphics.is_none() || ps_header.is_none())), vs_header.is_none(), ps_header.is_none());
+        if let Some(graphics) = &self.ordered_graphics {
+            if vs_header.is_some() && (self.shared_keys || ps.is_some()) {
+                headers.vertex = self.book.ordered_header(&graphics.vertex, NGG_PROGRAM_LO);
+            }
+            if ps_header.is_some() && ps.is_some() {
+                headers.pixel = graphics.pixel.as_ref().and_then(|p| self.book.ordered_header(p, PS_PROGRAM_LO));
+            }
+        }
+        if registration_epoch.is_some_and(|epoch| self.registry.epoch() != epoch)
             && [(vs_addr, true), (ps_addr, ps.is_some())].into_iter().any(|(addr, used)| {
                 used && self.code.get(&addr).is_some_and(|read| read.lookup != self.registry.lookup(addr))
             })

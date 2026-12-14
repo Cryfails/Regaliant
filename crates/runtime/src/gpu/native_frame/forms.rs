@@ -317,6 +317,42 @@ pub enum Form {
     Refused(&'static str),
 }
 
+/// The exact outstanding form of a retained command, in its store's form service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingForm {
+    Graphics(FormKey),
+    Rectangle(RectKey),
+    Copy(CopyKey),
+}
+
+/// The graphics queue's blocked head. Followers stay in the owning queue until this command returns.
+pub(crate) struct FormRetry<C> {
+    command: C,
+    pending: PendingForm,
+}
+
+pub(crate) enum FormRetryResult<C> {
+    Waiting(FormRetry<C>),
+    Ready(C),
+    Refused(C, &'static str),
+}
+
+impl<C> FormRetry<C> {
+    pub(crate) fn new(command: C, pending: PendingForm) -> Self {
+        Self { command, pending }
+    }
+
+    /// Keep the original command until this exact form resolves. A blocking caller must release
+    /// the queue and recording locks required by builders and producers first.
+    pub(crate) fn resume(self, store: &FormService, wait: bool) -> FormRetryResult<C> {
+        match store.retry(self.pending, wait) {
+            Ok(false) => FormRetryResult::Waiting(self),
+            Ok(true) => FormRetryResult::Ready(self.command),
+            Err(name) => FormRetryResult::Refused(self.command, name),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum State {
     Pending,
@@ -510,6 +546,27 @@ impl FormService {
 
     pub(crate) fn preflight_copy(&self, req: &CopyRequest<'_>) -> Form {
         self.request_copy(req, true)
+    }
+
+    /// Check an already queued form. Retry only observes the original worker's result and never starts new work.
+    fn retry(&self, pending: PendingForm, wait: bool) -> Result<bool, &'static str> {
+        fn existing<K: Eq + std::hash::Hash>(key: K, entries: &Mutex<HashMap<K, State>>, changed: &Condvar, wait: bool) -> Result<bool, &'static str> {
+            let mut entries = entries.lock();
+            loop {
+                match entries.get(&key) {
+                    Some(State::Ready(_)) => return Ok(true),
+                    Some(State::Refused(name)) => return Err(name),
+                    Some(State::Pending) if wait => changed.wait(&mut entries),
+                    Some(State::Pending) => return Ok(false),
+                    None => return Err(refusal::UNPREPARED),
+                }
+            }
+        }
+        match pending {
+            PendingForm::Graphics(key) => existing(key, &self.shared.forms, &self.shared.done, wait),
+            PendingForm::Rectangle(key) => existing(key, &self.shared.rects, &self.shared.rect_done, wait),
+            PendingForm::Copy(key) => existing(key, &self.shared.copies, &self.shared.copy_done, wait),
+        }
     }
 
     /// Find the specialization request of the exact fragment object the draw

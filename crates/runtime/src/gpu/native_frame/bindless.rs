@@ -311,11 +311,7 @@ impl DescriptorTables for VersionedTables {
         for change in changes {
             match *change {
                 TableChange::View { key, value, source } => {
-                    let kind = match key.purpose {
-                        Purpose::Storage | Purpose::StorageArray => ArrayKind::Storage,
-                        Purpose::Sampler | Purpose::CompareSampler => return Err("descriptor_table_invalid_view"),
-                        _ => ArrayKind::Sampled,
-                    };
+                    let kind = view_array_kind(key.purpose).ok_or("descriptor_table_invalid_view")?;
                     if value.index == 0 || value.layout_ok > 1 || source.0 == 0
                         || array_kind(value.binding) != Some(kind)
                         || array_dim_class(value.binding) != Some((value.dim, value.class))
@@ -672,6 +668,50 @@ pub enum Purpose {
     SampledLoopArray = 20,
     SampledLoopSrgb = 21,
     SampledLoopArraySrgb = 22,
+    /// The third view of one T# a draw reads in three forms (`Purpose::third_of`): the plain purposes are the first view's, the array purposes
+    /// ([`Purpose::array_of`]) the second's, and these the third's, so each view of the one T# has a key of its own. One purpose for each purpose
+    /// of the first two families that has a form of its own, with the sRGB and UNORM forms of the sampled ones. The GPU resolver asks the plain purposes only.
+    SampledThird = 23,
+    StorageThird = 24,
+    DepthReadThird = 25,
+    SampledReadOnlyThird = 26,
+    SampledLoopThird = 27,
+    SampledThirdSrgb = 28,
+    SampledReadOnlyThirdSrgb = 29,
+    SampledLoopThirdSrgb = 30,
+    SampledThirdUnorm = 31,
+    SampledReadOnlyThirdUnorm = 32,
+}
+
+/// The image array a view of this purpose is in: the storage array for the storage purposes (every form of them), the sampled array for every other
+/// view purpose, none for a sampler's.
+fn view_array_kind(purpose: Purpose) -> Option<ArrayKind> {
+    match purpose {
+        Purpose::Storage | Purpose::StorageArray | Purpose::StorageThird => Some(ArrayKind::Storage),
+        Purpose::Sampler | Purpose::CompareSampler => None,
+        _ => Some(ArrayKind::Sampled),
+    }
+}
+
+/// The views of one T# the bindless keys name in one draw at most: the plain purposes, the array purposes (`Purpose::array_of`) and the third
+/// family (`Purpose::third_of`). A T# read in more forms than the table holds is refused by the caller (`image_view_forms_differ`).
+pub const FORM_PURPOSES: usize = 3;
+
+/// How many forms of one T# the table's arrays can hold at once, from the element counts of its arrays (`layout_sizes`: the device's own
+/// update-after-bind limits size them, never below the fixed counts, `table_sizes`): each form of the T# is a slot of its own in an image array (slot 0 is
+/// the null slot), and a key of its own in the key table (`KEY_CAP`, half at most live). At most `FORM_PURPOSES`. Pure over the counts, so a made-up
+/// device decides alike; the fixed counts (4096 or more per image array) always hold all three.
+pub fn form_purposes(sizes: &[u32]) -> usize {
+    let usable = |binding: usize| match tr::bindless_binding_shape(binding as u32) {
+        Some((_, 1 | 2)) => Some(sizes.get(binding).copied().unwrap_or(0).saturating_sub(1) as usize),
+        _ => None,
+    };
+    (0..tr::BINDLESS_BINDINGS as usize).filter_map(usable).chain(std::iter::once((KEY_CAP / 2) as usize)).min().unwrap_or(0).min(FORM_PURPOSES)
+}
+
+/// `form_purposes` of this device's table (`layout_sizes`, read once).
+pub fn layout_form_purposes() -> usize {
+    form_purposes(&layout_sizes())
 }
 
 impl Purpose {
@@ -690,6 +730,34 @@ impl Purpose {
 }
 
 impl Purpose {
+    /// The purpose of the third view of one T# a draw reads in three forms: a view of its own, so a key of its own (the first view has the plain
+    /// purpose and the second `array_of`). The GPU resolver asks for the plain purposes only (`resolve::IMAGE_PURPOSES`), so it never takes it.
+    pub fn third_of(self) -> Purpose {
+        match self {
+            Purpose::Sampled => Purpose::SampledThird,
+            Purpose::Storage => Purpose::StorageThird,
+            Purpose::DepthRead => Purpose::DepthReadThird,
+            Purpose::SampledReadOnly => Purpose::SampledReadOnlyThird,
+            Purpose::SampledLoop => Purpose::SampledLoopThird,
+            other => other,
+        }
+    }
+
+    /// The purpose of the view in place `place` among the views of one T# in a draw (`issue::seam::second_view`: the place is how many other forms of
+    /// the T# come before it): the plain purpose for the first, `array_of` for the second, `third_of` for the third. None past the third, and for a purpose
+    /// that has no form of its own (a sampler), where the plain purpose would take another view's key.
+    pub fn form_of(self, place: usize) -> Option<Purpose> {
+        let purpose = match place {
+            0 => return Some(self),
+            1 => self.array_of(),
+            2 => self.third_of(),
+            _ => return None,
+        };
+        (purpose != self).then_some(purpose)
+    }
+}
+
+impl Purpose {
     /// The purpose of the UNORM view of the sRGB T# in the same form and layout (`ImageUses::unorm_view`). Every other purpose has no UNORM form.
     pub fn unorm_of(self) -> Purpose {
         match self {
@@ -697,6 +765,8 @@ impl Purpose {
             Purpose::SampledReadOnly => Purpose::SampledReadOnlyUnorm,
             Purpose::SampledArray => Purpose::SampledArrayUnorm,
             Purpose::SampledReadOnlyArray => Purpose::SampledReadOnlyArrayUnorm,
+            Purpose::SampledThird => Purpose::SampledThirdUnorm,
+            Purpose::SampledReadOnlyThird => Purpose::SampledReadOnlyThirdUnorm,
             other => other,
         }
     }
@@ -711,6 +781,9 @@ impl Purpose {
             Purpose::SampledReadOnlyArray => Purpose::SampledReadOnlyArraySrgb,
             Purpose::SampledLoop => Purpose::SampledLoopSrgb,
             Purpose::SampledLoopArray => Purpose::SampledLoopArraySrgb,
+            Purpose::SampledThird => Purpose::SampledThirdSrgb,
+            Purpose::SampledReadOnlyThird => Purpose::SampledReadOnlyThirdSrgb,
+            Purpose::SampledLoopThird => Purpose::SampledLoopThirdSrgb,
             other => other,
         }
     }
@@ -2907,6 +2980,85 @@ mod tests {
             assert!(!super::super::resolve::IMAGE_PURPOSES.contains(&(array as u8)));
         }
         assert_eq!(live, 8);
+    }
+
+    /// A T# read in three forms of one draw has three keys: the plain purpose, the array purpose and the third family's. The third family has a purpose for every
+    /// purpose the array family has, with its own sRGB and UNORM forms, and none of the keys of the three families meet.
+    #[test]
+    fn the_third_view_of_a_t_has_a_key_of_its_own_and_every_family_is_told_apart() {
+        let mut mem = vec![0u32; 256 * KEY_ENTRY_DWORDS];
+        let mut live = 0;
+        let mut t = KeyIndex { mem: &mut mem };
+        let words = key(5).words;
+        let plains = [Purpose::Sampled, Purpose::SampledReadOnly, Purpose::DepthRead, Purpose::Storage, Purpose::SampledLoop];
+        let thirds = [Purpose::SampledThird, Purpose::SampledReadOnlyThird, Purpose::DepthReadThird, Purpose::StorageThird, Purpose::SampledLoopThird];
+        let mut all = Vec::new();
+        for (plain, third) in plains.into_iter().zip(thirds) {
+            assert_eq!((plain.third_of(), plain.form_of(0), plain.form_of(1), plain.form_of(2), plain.form_of(3)), (third, Some(plain), Some(plain.array_of()), Some(third), None));
+            assert!(![plain, plain.array_of()].contains(&third));
+            // The GPU resolver asks the plain purposes only.
+            assert!(!super::super::resolve::IMAGE_PURPOSES.contains(&(third as u8)));
+            all.extend([plain, plain.array_of(), third]);
+        }
+        // The sRGB and UNORM forms of the sampled purposes, in the third family as in the first two.
+        let sampled = [Purpose::Sampled, Purpose::SampledReadOnly, Purpose::SampledLoop];
+        for plain in sampled {
+            for family in [plain, plain.array_of(), plain.third_of()] {
+                all.push(family.srgb_of());
+                assert_ne!(family.srgb_of(), family);
+            }
+        }
+        for plain in [Purpose::Sampled, Purpose::SampledReadOnly] {
+            for family in [plain, plain.array_of(), plain.third_of()] {
+                all.push(family.unorm_of());
+                assert_ne!(family.unorm_of(), family);
+            }
+        }
+        // Every purpose is its own key of the one T#.
+        all.sort_by_key(|p| *p as u8);
+        all.dedup();
+        for (i, &purpose) in all.iter().enumerate() {
+            t.insert(&Key::tsharp(&words, purpose), value(i as u32 + 1), &mut live).unwrap();
+        }
+        assert_eq!(live as usize, all.len());
+        for (i, &purpose) in all.iter().enumerate() {
+            assert_eq!(t.get(&Key::tsharp(&words, purpose)), Some(value(i as u32 + 1)), "{purpose:?}");
+        }
+        // The purposes of the three families that name a view are in the image arrays of their kind, and no sampler has a form.
+        for &purpose in &all {
+            let want = if matches!(purpose, Purpose::Storage | Purpose::StorageArray | Purpose::StorageThird) { ArrayKind::Storage } else { ArrayKind::Sampled };
+            assert_eq!(view_array_kind(purpose), Some(want), "{purpose:?}");
+        }
+        assert_eq!((view_array_kind(Purpose::Sampler), view_array_kind(Purpose::CompareSampler)), (None, None));
+        assert_eq!((Purpose::Sampler.form_of(1), Purpose::Sampler.form_of(2), Purpose::CompareSampler.form_of(2)), (None, None, None));
+        // Must change nothing: the first two families keep their purposes and numbers (the tag words of the live key tables).
+        assert_eq!((Purpose::SampledLoopArraySrgb as u8, Purpose::SampledArray as u8, Purpose::SampledThird as u8), (22, 7, 23));
+        assert_eq!(Purpose::Sampled.form_of(1), Some(Purpose::SampledArray));
+        assert_eq!(Purpose::SampledReadOnlyArray.srgb_of(), Purpose::SampledReadOnlyArraySrgb);
+    }
+
+    /// The table holds the three forms of one T# when its arrays have the slots and the key table the keys: always on the fixed counts, so on every
+    /// device (the device's limits only add to them), and a made-up layout too small for them holds fewer.
+    #[test]
+    fn the_table_holds_three_forms_of_one_t_where_its_arrays_have_the_slots() {
+        let fixed = table_sizes(0, 0);
+        assert_eq!(form_purposes(&fixed), FORM_PURPOSES);
+        assert_eq!(form_purposes(&table_sizes(524_288, 524_288)), FORM_PURPOSES);
+        assert_eq!(form_purposes(&table_sizes(2_000_000, 2_000_000)), FORM_PURPOSES);
+        // A made-up layout: one image array with the null slot and one more slot holds one form; with two usable slots, two; none given, none.
+        let mut small = fixed.clone();
+        let storage = (0..tr::BINDLESS_BINDINGS as usize).find(|&b| tr::bindless_binding_shape(b as u32).is_some_and(|s| s.1 == 2)).unwrap();
+        for (count, forms) in [(4u32, 3usize), (3, 2), (2, 1), (1, 0), (0, 0)] {
+            small[storage] = count;
+            assert_eq!(form_purposes(&small), forms, "{count} slots");
+        }
+        assert_eq!(form_purposes(&[]), 0);
+        // The sampler array does not count: it holds no view.
+        let mut samplers = fixed;
+        samplers[tr::BINDLESS_SAMPLERS as usize] = 1;
+        assert_eq!(form_purposes(&samplers), FORM_PURPOSES);
+        // A unit test has no device: the fixed counts, all three forms.
+        assert_eq!(layout_form_purposes(), FORM_PURPOSES);
     }
 
     #[test]

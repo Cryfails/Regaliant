@@ -564,25 +564,43 @@ fn buffer_access_extent(st: &State, ins: &Inst) -> Option<(u32, u32, u32, u32)> 
     Some((u32::try_from(hi).ok()?, index.1, u32::try_from(v_part).ok()?, soffset.1))
 }
 
-/// Whether the slice operand of a 2D-array image instruction is 0 in every lane that runs it (RDNA 2 ISA, section 8.2.3 Table
-/// 42 and 8.2.4 Table 43: `image_load` takes `x, y, slice` and the samples without an offset, bias, compare or gradient take `x,
-/// y, slice` (`_l`: then the lod) from the address VGPRs, in this order; an integer for a load, a float for a sample; Table 42
-/// gives `load / store / atomics` one address row and `load_mip / store_mip` the same with the level after the slice). The
-/// register's value range over the lanes that run the instruction is exactly 0, which is the integer 0 and the float +0.0.
-/// Another opcode, or 16-bit addresses (A16), is not proven.
+/// Whether the slice operand of an arrayed image instruction (DIM 4, 5 or 7) is 0 in every lane that runs it (RDNA 2 ISA, section 8.2.3 Table
+/// 42 and 8.2.4 Table 43: `image_load` takes `x, slice` for a 1D array, `x, y, slice` for a 2D array and `x, y, slice, fragid` for a multisampled 2D
+/// array, and the samples without an offset, bias, compare or gradient take `x, slice` and `x, y, slice` (`_l`: then the lod) from the address VGPRs, in
+/// this order; an integer for a load, a float for a sample; Table 42 gives `load / store / atomics` one address row and `load_mip / store_mip` the same
+/// with the level after the slice). The register's value range over the lanes that run the instruction is exactly 0, which is the integer 0 and the float
+/// +0.0. Another opcode, or 16-bit addresses (A16), is not proven.
 fn mimg_slice_zero(lm: &Lanes, ins: &Inst) -> bool {
     slice_operand(ins).is_some_and(|r| lm.reg_range(r) == Some((0, 0)))
 }
 
-/// The address VGPR that holds the slice of a 2D-array image instruction of the forms `mimg_slice_zero` reads (a load, a store, an
+/// The component of the address of an image instruction that holds the slice, by its DIM (RDNA 2 ISA, Table 42, the `load / store / atomics`
+/// rows): 1 for the 1D array (DIM 4: `x, slice`), 2 for the 2D array (DIM 5: `x, y, slice`) and the multisampled 2D array (DIM 7: `x, y, slice,
+/// fragid`). None for the other DIM values (0 to 3 and 6 have no slice operand: 1D, 2D, 3D, cube and multisampled 2D; a cube's face is its third
+/// component but the cube is not clamped here).
+fn slice_component(dim: u32) -> Option<u32> {
+    match dim {
+        4 => Some(1),
+        5 | 7 => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether the DIM names an arrayed resource whose slice operand `slice_operand` finds (DIM 4, 5, 7).
+pub(crate) fn has_slice_operand(dim: u32) -> bool {
+    slice_component(dim).is_some()
+}
+
+/// The address VGPR that holds the slice of an arrayed image instruction (DIM 4, 5, 7) of the forms `mimg_slice_zero` reads (a load, a store, an
 /// atomic, a sample without modifiers beyond the level), else None.
 pub(crate) fn slice_operand(ins: &Inst) -> Option<u16> {
     // (An atomic's address row is the load's and the store's: RDNA 2 ISA, Table 42, `x, y, slice`.)
     let atomic = ins.name().is_some_and(|n| n.starts_with("image_atomic_"));
-    if ins.mimg_dim() != 5 || ins.mimg_a16() || !(atomic || matches!(ins.name(), Some("image_load" | "image_load_mip" | "image_store" | "image_store_mip" | "image_sample" | "image_sample_l" | "image_sample_lz"))) {
+    let component = slice_component(ins.mimg_dim())?;
+    if ins.mimg_a16() || !(atomic || matches!(ins.name(), Some("image_load" | "image_load_mip" | "image_store" | "image_store_mip" | "image_sample" | "image_sample_l" | "image_sample_lz"))) {
         return None;
     }
-    Some(ins.mimg_addr_vgpr(2) as u16)
+    Some(ins.mimg_addr_vgpr(component) as u16)
 }
 
 fn access_extent((lo, hi): (u32, u32), offset: i64, bytes: i64) -> Option<u32> {
@@ -1429,7 +1447,7 @@ fn step<const REPLAY: bool>(
     let extent = if last && ins.enc == Enc::Global { global_access_extent(&st.lm, ins) } else { None };
     let buffer_extent = if last && matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) { buffer_access_extent(st, ins) } else { None };
     let ring_voffset = if last && matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf) && ins.buf_offen() { st.lm.reg_range(ins.buf_vaddr()) } else { None };
-    if last && ins.enc == Enc::Mimg && ins.mimg_dim() == 5 {
+    if last && ins.enc == Enc::Mimg && has_slice_operand(ins.mimg_dim()) {
         let proven = mimg_slice_zero(&st.lm, ins);
         plan.slice_zero.entry(ins.pc).and_modify(|b| *b &= proven).or_insert(proven);
     }
@@ -2340,6 +2358,54 @@ mod tests {
         assert_eq!(slices(Some(0x7e220280)), vec![(0x74, true), (0x174, true)]);
         // v_mov_b32 v17, 1.0 (src0 0xf2).
         assert_eq!(slices(Some(0x7e2202f2)), vec![(0x74, false), (0x174, false)]);
+    }
+
+    /// The slice of an arrayed image instruction is the component of the address its DIM puts it in (RDNA 2 ISA, Table 42 and 43: 1D array `x, slice`,
+    /// 2D array `x, y, slice`, multisampled 2D array `x, y, slice, fragid`), and is proven 0 where the code makes that register 0, for DIM 4, 5 and 7 alike.
+    /// The first sample of the title-screen stage (`TEXT_PS_2DA`, pc 0x74) names its addresses in the non-sequential form: v10, then v9 (component 1),
+    /// then v17 (component 2); the test's swapped word names v10, v17, v9. Every other DIM has no slice operand, and 16-bit addresses are not proven.
+    #[test]
+    fn an_arrayed_slice_is_proven_zero_at_the_component_its_dim_puts_it_in() {
+        // (dim, the address word of the non-sequential form: [component 1, component 2], v_mov of the slice source v17, A16) -> the proof of pc 0x74.
+        let proof = |dim: u32, nsa: u32, mov: u32, a16: bool| {
+            let mut words = TEXT_PS_2DA.to_vec();
+            let at = words.iter().position(|&w| w == 0x7e224702).unwrap();
+            words[at] = mov;
+            let m = words.iter().position(|&w| w == 0xf0800f2a).unwrap();
+            words[m] = (words[m] & !(7 << 3)) | (dim << 3);
+            words[m + 2] = nsa;
+            if a16 {
+                words[m + 1] |= 1 << 30;
+            }
+            let code = crate::decode_program(&words).unwrap();
+            plan_slice(&code, 0x74)
+        };
+        fn plan_slice(code: &[Inst], pc: u32) -> Option<bool> {
+            analyze(code, 2, 0).slice_zero.get(&pc).copied()
+        }
+        const ZERO: u32 = 0x7e220280; // v_mov_b32 v17, 0
+        const ONE: u32 = 0x7e2202f2; // v_mov_b32 v17, 1.0
+        const ORIGINAL: u32 = 0x00001109; // component 1 is v9, component 2 is v17
+        const SWAPPED: u32 = 0x00000911; // component 1 is v17, component 2 is v9
+        // Component 2 (DIM 5, as before, and DIM 7): v17 is 0, so the slice is 0; with the components swapped it is v9, which nothing proves.
+        for dim in [5, 7] {
+            assert_eq!(proof(dim, ORIGINAL, ZERO, false), Some(true), "DIM {dim}");
+            assert_eq!(proof(dim, ORIGINAL, ONE, false), Some(false), "DIM {dim}: 1.0 is not 0");
+            assert_eq!(proof(dim, SWAPPED, ZERO, false), Some(false), "DIM {dim}: the slice is component 2 (v9)");
+            assert_eq!(proof(dim, ORIGINAL, ZERO, true), Some(false), "DIM {dim}: 16-bit addresses are not proven");
+        }
+        // Component 1 (DIM 4): the swapped word puts v17 there; the original puts v9 there.
+        assert_eq!(proof(4, SWAPPED, ZERO, false), Some(true));
+        assert_eq!(proof(4, SWAPPED, ONE, false), Some(false), "DIM 4: 1.0 is not 0");
+        assert_eq!(proof(4, ORIGINAL, ZERO, false), Some(false), "DIM 4: the slice is component 1 (v9)");
+        assert_eq!(proof(4, SWAPPED, ZERO, true), Some(false), "DIM 4: 16-bit addresses are not proven");
+        // The other DIM values have no slice operand: no row.
+        for dim in [0, 1, 2, 3, 6] {
+            assert_eq!(proof(dim, ORIGINAL, ZERO, false), None, "DIM {dim}");
+        }
+        // The helpers say the same.
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(has_slice_operand), [false, false, false, false, true, true, false, true]);
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(slice_component), [None, None, None, None, Some(1), Some(2), None, Some(2)]);
     }
 
     // ---- Coverage round R3: the proof limits of the scalar and range analysis, each named value with its test ----

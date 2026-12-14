@@ -17,7 +17,7 @@
 use super::compute::{ComputeProgram, ComputeRegs, Refusal};
 use super::wholeset::{self, Entry, GameSet};
 use super::wholetool::{self, ComputeRecord, PairPlan};
-use rdna::translate::ResSpec;
+use rdna::translate::{ImageDim, ResSpec};
 use super::Program;
 use crate::gpu::native_frame::stagedecode::DeviceFacts;
 use std::collections::{BTreeMap, BTreeSet};
@@ -240,8 +240,14 @@ fn read_log(group: &mut Group, path: &Path) {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ShapeFit {
     Fits,
+    /// The T# is another dimension than the record's form and the code's facts name that form: the T#'s image viewed as it
+    /// (`compute::plain_image_view`: Vulkan makes the view, the device offers what it asks and the engine builds it).
+    View,
     ArrayOf2D,
     Unguarded,
+    /// A view Vulkan makes and the engine builds, that the device's offer (`images::view_offer`) does not allow: the refusal's name
+    /// (`ViewRefusal::name`). The same code on a device that offers more takes it (`ANY DEVICE`).
+    ViewUnoffered(&'static str),
     /// The record and the shape have another count of resources, or the program's plan does not read.
     Resources,
     /// The first image whose spec the record does not take: (record spec, T# spec).
@@ -261,9 +267,34 @@ fn record_code(rec: &ComputeRecord) -> Option<RecordCode> {
     plan.errors.is_empty().then(|| RecordCode { kinds: plan.resources.iter().map(|r| r.kind).collect(), mimg: rdna::translate::mimg_facts(&insts, &plan) })
 }
 
-/// The dispatch's compare of every image resource of a captured shape against the whole record's spec (A plain image takes `plain_image_fit`, a table's entry
-/// `spec_fits`; the buffers and samplers are not compared by T# here.
-fn shape_fit(record: &[ResSpec], shape: &[ResSpec], code: &RecordCode) -> ShapeFit {
+/// The views of a device that offers everything a view needs (`imageCubeArray`, `sampler2DViewOf3D`, `image2DViewOf3D`): what the store's enumeration
+/// lists, since a store is never built for one device's offer.
+const FULL_OFFER: rdna::translate::ViewOffer = rdna::translate::ViewOffer { cube_array: true, sampled_2d_of_3d: true, storage_2d_of_3d: true };
+
+/// The view a plain image of T# spec `have` is of the record's spec `slot` (`compute::plain_image_view`) under the device's `offer`: `Ok(true)` a view the device
+/// offers, `Ok(false)` none, and the refusal name where a device that offers everything would make it (`ViewRefusal::name`; the T#'s own dimension is
+/// the stored one's no more, and a view the engine does not build is no view at all).
+fn view_of(slot: ResSpec, have: ResSpec, facts: Option<&rdna::translate::MimgFacts>, offer: &rdna::translate::ViewOffer) -> Result<bool, &'static str> {
+    use crate::gpu::native_frame::compute::plain_image_view;
+    if plain_image_view(slot, have, facts, offer).is_some() {
+        return Ok(true);
+    }
+    if plain_image_view(slot, have, facts, &FULL_OFFER).is_none() {
+        return Ok(false);
+    }
+    // The view exists for a full device; the device's own offer names what it lacks.
+    match (have, facts) {
+        (ResSpec::Image { dim, .. }, Some(f)) => match rdna::translate::declared_view_offered(dim, f, offer) {
+            Err(why) => Err(why.name()),
+            Ok(_) => Ok(true),
+        },
+        _ => Ok(false),
+    }
+}
+
+/// The dispatch's compare of every image resource of a captured shape against the whole record's spec (A plain image takes `plain_image_fit`, then
+/// `plain_image_view` where that is no fit; a table's entry `spec_fits`; the buffers and samplers are not compared by T# here), under the device's `offer`.
+fn shape_fit(record: &[ResSpec], shape: &[ResSpec], code: &RecordCode, offer: &rdna::translate::ViewOffer) -> ShapeFit {
     use crate::gpu::native_frame::compute::{plain_image_fit, spec_fits, PlainFit};
     if record.len() != shape.len() || code.kinds.len() != record.len() {
         return ShapeFit::Resources;
@@ -273,15 +304,54 @@ fn shape_fit(record: &[ResSpec], shape: &[ResSpec], code: &RecordCode) -> ShapeF
         if !matches!((slot, have), (ResSpec::Image { .. }, ResSpec::Image { .. })) {
             continue;
         }
-        let fit = match code.kinds[i] {
-            rdna::analysis::ResKind::ImageTable => if spec_fits(*slot, *have) { PlainFit::Fits } else { PlainFit::No },
-            _ => plain_image_fit(*slot, *have, code.mimg.get(&i)),
-        };
+        let table = code.kinds[i] == rdna::analysis::ResKind::ImageTable;
+        let fit = if table { if spec_fits(*slot, *have) { PlainFit::Fits } else { PlainFit::No } } else { plain_image_fit(*slot, *have, code.mimg.get(&i)) };
         match fit {
             PlainFit::Fits => {}
             PlainFit::ArrayOf2D => out = out.max(ShapeFit::ArrayOf2D),
             PlainFit::Unguarded => out = out.max(ShapeFit::Unguarded),
+            PlainFit::No if !table => match view_of(*slot, *have, code.mimg.get(&i), offer) {
+                Ok(true) => out = out.max(ShapeFit::View),
+                Err(name) => out = out.max(ShapeFit::ViewUnoffered(name)),
+                Ok(false) => return ShapeFit::Differs(format!("{slot:?} vs {have:?}")),
+            },
             PlainFit::No => return ShapeFit::Differs(format!("{slot:?} vs {have:?}")),
+        }
+    }
+    out
+}
+
+/// The T# dimensions each image resource of a whole record takes besides the form's own: for every dimension a T# can have (the nine `ImageDim` a T# TYPE names), the
+/// ones the dispatch's compare accepts, as (T# dimension, the record's declared dimension, the device's offer allows it). Both `plain_image_fit`'s
+/// one-layer array of a 2D T# and the views of `plain_image_view` (every pair `translate::view_need` has a view for, whose code facts name the record's
+/// dimension). A store holds one program per dimension the code declares (`wholeset::image_choices`), so each program of the store is the program of every T#
+/// dimension listed here for it: the list is what the store rebuild must contain, counted per pair. Image tables take no view (their entries are `spec_fits`).
+fn view_forms(record: &[ResSpec], code: &RecordCode, offer: &rdna::translate::ViewOffer) -> Vec<(ImageDim, ImageDim, bool)> {
+    use crate::gpu::native_frame::compute::{plain_image_fit, PlainFit};
+    use rdna::translate::NumClass;
+    const T_SHARP_DIMS: [ImageDim; 9] = [ImageDim::D1, ImageDim::D2, ImageDim::D3, ImageDim::Cube, ImageDim::CubeArray, ImageDim::D1Array, ImageDim::D2Array,
+        ImageDim::D2Msaa, ImageDim::D2MsaaArray];
+    let mut out = Vec::new();
+    if code.kinds.len() != record.len() {
+        return out;
+    }
+    for (i, slot) in record.iter().enumerate() {
+        let ResSpec::Image { dim: declared, class, depth } = *slot else { continue };
+        if code.kinds[i] == rdna::analysis::ResKind::ImageTable {
+            continue;
+        }
+        let facts = code.mimg.get(&i);
+        for own in T_SHARP_DIMS {
+            let have = ResSpec::Image { dim: own, class: if class == NumClass::Any { NumClass::Float } else { class }, depth };
+            let take = match plain_image_fit(*slot, have, facts) {
+                PlainFit::Fits => false,
+                PlainFit::ArrayOf2D => true,
+                PlainFit::Unguarded => false,
+                PlainFit::No => view_of(*slot, have, facts, &FULL_OFFER) == Ok(true),
+            };
+            if take {
+                out.push((own, declared, matches!(view_of(*slot, have, facts, offer), Ok(true)) || plain_image_fit(*slot, have, facts) == PlainFit::ArrayOf2D));
+            }
         }
     }
     out
@@ -435,6 +505,8 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
         record_of.entry((r.capture.code_hash, r.wave64)).or_insert(r);
     }
     let mut code_of: BTreeMap<(u64, bool), Option<RecordCode>> = BTreeMap::new();
+    // The device's offer for the views of an image as another dimension (`images::view_offer`): the report names what a device without it lacks.
+    let offer = crate::gpu::native_frame::images::view_offer();
     let ambiguous = game_headers.values().filter(|h| h.len() > 1).count();
     println!("A7 COVER_GAME_COMPUTE ids={} classes=[{}] ids_with_more_than_one_header={ambiguous} seconds={:.1}", game_c.len(), counts(&by_class), start.elapsed().as_secs_f64());
     let start = Instant::now();
@@ -490,6 +562,24 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
         }
     }
 
+    // Every view form the store's programs take: the T# dimensions each record's image resources accept besides their own (`view_forms`), once for the whole game.
+    {
+        let (mut records, mut images, mut pairs, mut missing) = (0u32, 0u32, BTreeMap::<String, u32>::new(), BTreeMap::<String, u32>::new());
+        for (id, rec) in &record_of {
+            let Some(code) = code_of.entry(*id).or_insert_with(|| record_code(rec)).as_ref() else { continue };
+            records += 1;
+            images += rec.specs.iter().filter(|s| matches!(s, ResSpec::Image { .. })).count() as u32;
+            for (own, declared, offered) in view_forms(&rec.specs, code, &offer) {
+                *pairs.entry(format!("{own:?}->{declared:?}")).or_default() += 1;
+                if !offered {
+                    *missing.entry(format!("{own:?}->{declared:?}")).or_default() += 1;
+                }
+            }
+        }
+        println!("A7 COVER_VIEW_FORMS records={records} image_resources={images} (T# dimension -> the record's declared dimension, per resource) forms=[{}] not_offered_by_this_device=[{}] (a store holds one program per declared dimension, `wholeset::image_choices`; each is the program of every T# dimension listed for it)",
+            counts(&pairs), counts(&missing));
+    }
+
     // The classes of what the sources name.
     let mut not_found = 0u64;
     let mut all_group = Group::default();
@@ -525,8 +615,8 @@ pub(super) fn run(game: &Path, list: &Path, device: DeviceFacts) -> Result<(), S
                 for shape in variants {
                     shapes += 1;
                     old_equal += u32::from(rec.specs == *shape);
-                    let fit = match code { Some(code) => shape_fit(&rec.specs, shape, code), None => ShapeFit::Resources };
-                    *tally.entry(match &fit { ShapeFit::Fits => "fits", ShapeFit::ArrayOf2D => "array_view_of_2d", ShapeFit::Unguarded => "image_type_not_dim", ShapeFit::Resources => "resources_differ", ShapeFit::Differs(_) => "spec_differs" }).or_default() += 1;
+                    let fit = match code { Some(code) => shape_fit(&rec.specs, shape, code, &offer), None => ShapeFit::Resources };
+                    *tally.entry(match &fit { ShapeFit::Fits => "fits", ShapeFit::View => "image_view", ShapeFit::ArrayOf2D => "array_view_of_2d", ShapeFit::Unguarded => "image_type_not_dim", ShapeFit::ViewUnoffered(name) => *name, ShapeFit::Resources => "resources_differ", ShapeFit::Differs(_) => "spec_differs" }).or_default() += 1;
                     if let ShapeFit::Differs(d) = fit {
                         if firsts.len() < 6 && !firsts.contains(&d) {
                             firsts.push(d);
@@ -622,14 +712,86 @@ mod tests {
         let record = [buf, img(ImageDim::D2Array, NumClass::Any), img(ImageDim::CubeArray, NumClass::Any)];
         // The T#'s own specs: a 2D image read as the one-layer array, a cube table entry.
         let shape = [buf, img(ImageDim::D2, NumClass::Float), img(ImageDim::Cube, NumClass::Float)];
-        assert_eq!(shape_fit(&record, &shape, &code), ShapeFit::ArrayOf2D);
+        assert_eq!(shape_fit(&record, &shape, &code, &rdna::translate::ViewOffer::default()), ShapeFit::ArrayOf2D);
         // The same spec fits as it did.
         let shape = [buf, img(ImageDim::D2Array, NumClass::Uint), img(ImageDim::CubeArray, NumClass::Float)];
-        assert_eq!(shape_fit(&record, &shape, &code), ShapeFit::Fits);
+        assert_eq!(shape_fit(&record, &shape, &code, &rdna::translate::ViewOffer::default()), ShapeFit::Fits);
         // A table's entry has no array view of a 2D T#: the entry rule (`spec_fits`) alone.
         let shape = [buf, img(ImageDim::D2Array, NumClass::Float), img(ImageDim::D2, NumClass::Float)];
-        assert!(matches!(shape_fit(&record, &shape, &code), ShapeFit::Differs(_)));
+        assert!(matches!(shape_fit(&record, &shape, &code, &rdna::translate::ViewOffer::default()), ShapeFit::Differs(_)));
         // Another count of resources is named apart.
-        assert_eq!(shape_fit(&record, &shape[..2], &code), ShapeFit::Resources);
+        assert_eq!(shape_fit(&record, &shape[..2], &code, &rdna::translate::ViewOffer::default()), ShapeFit::Resources);
+    }
+
+    #[test]
+    fn a_shape_whose_t_sharp_is_another_dimension_is_covered_by_its_view_and_the_device_offer_is_named() {
+        use rdna::translate::{ImageDim::*, MimgFacts, NumClass, ViewOffer};
+        let img = |dim, class| ResSpec::Image { dim, class, depth: false };
+        let facts = |dim: u8| MimgFacts { dims: [dim].into_iter().collect(), ..Default::default() };
+        let one = |slot: ResSpec, dim: u8, table: bool| {
+            let kind = if table { rdna::analysis::ResKind::ImageTable } else { rdna::analysis::ResKind::Image };
+            let mut mimg = BTreeMap::new();
+            mimg.insert(0, facts(dim));
+            (vec![slot], RecordCode { kinds: vec![kind], mimg })
+        };
+        let none = ViewOffer::default();
+        let all = ViewOffer { cube_array: true, sampled_2d_of_3d: true, storage_2d_of_3d: true };
+        // (T# dimension, the record's form, the code's DIM): each is a view Vulkan makes and the engine builds, with a device that offers nothing optional.
+        for (own, form, dim) in [(D1, D1Array, 4u8), (D2Msaa, D2MsaaArray, 7), (D1Array, D1, 0), (D2Array, D2, 1), (D2MsaaArray, D2Msaa, 6), (Cube, D2, 1), (CubeArray, D2Array, 5)] {
+            let (record, code) = one(img(form, NumClass::Any), dim, false);
+            assert_eq!(shape_fit(&record, &[img(own, NumClass::Float)], &code, &none), ShapeFit::View, "{own:?} as {form:?}");
+            // Where the facts do not name the form, or the class differs, the view is not made.
+            let (record, code) = one(img(form, NumClass::Any), (dim + 2) % 8, false);
+            assert!(!matches!(shape_fit(&record, &[img(own, NumClass::Float)], &code, &all), ShapeFit::View), "{own:?} as {form:?}: other DIM");
+            let (record, code) = one(img(form, NumClass::Float), dim, false);
+            assert!(matches!(shape_fit(&record, &[img(own, NumClass::Uint)], &code, &all), ShapeFit::Differs(_)), "{own:?} as {form:?}: class");
+        }
+        // A cube array view of a 2D-array T# needs `imageCubeArray`: named where the device lacks it, a view where it has it.
+        let (record, code) = one(img(CubeArray, NumClass::Any), 3, false);
+        assert_eq!(shape_fit(&record, &[img(D2Array, NumClass::Float)], &code, &none), ShapeFit::ViewUnoffered("image_view_cube_array_unoffered"));
+        assert_eq!(shape_fit(&record, &[img(D2Array, NumClass::Float)], &code, &all), ShapeFit::View);
+        // A volume as 2D is a view the engine does not build yet, a volume as a 2D array and a 2D T# as a cube have none: a different spec, as before.
+        let (record, code) = one(img(D2, NumClass::Any), 1, false);
+        assert!(matches!(shape_fit(&record, &[img(D3, NumClass::Float)], &code, &all), ShapeFit::Differs(_)));
+        let (record, code) = one(img(Cube, NumClass::Any), 3, false);
+        assert!(matches!(shape_fit(&record, &[img(D2, NumClass::Float)], &code, &all), ShapeFit::Differs(_)));
+        // Must change nothing: an image table's entry takes no view, the same spec fits, and a 2D T# on a 2D-array form is the one-layer array.
+        let (record, code) = one(img(D2Array, NumClass::Any), 5, true);
+        assert!(matches!(shape_fit(&record, &[img(Cube, NumClass::Float)], &code, &all), ShapeFit::Differs(_)));
+        let (record, code) = one(img(D2Array, NumClass::Any), 5, false);
+        assert_eq!(shape_fit(&record, &[img(D2Array, NumClass::Uint)], &code, &none), ShapeFit::Fits);
+        assert_eq!(shape_fit(&record, &[img(D2, NumClass::Float)], &code, &none), ShapeFit::ArrayOf2D);
+    }
+
+    #[test]
+    fn the_view_forms_of_a_record_list_every_t_sharp_dimension_its_declared_dimension_takes() {
+        use rdna::translate::{ImageDim::*, MimgFacts, NumClass, ViewOffer};
+        let img = |dim| ResSpec::Image { dim, class: NumClass::Any, depth: false };
+        let code = |kind, dim: u8| {
+            let mut mimg = BTreeMap::new();
+            mimg.insert(0, MimgFacts { dims: [dim].into_iter().collect(), ..Default::default() });
+            RecordCode { kinds: vec![kind], mimg }
+        };
+        let image = rdna::analysis::ResKind::Image;
+        let (none, all) = (ViewOffer::default(), ViewOffer { cube_array: true, sampled_2d_of_3d: true, storage_2d_of_3d: true });
+        // A DIM 5 program (2D array): the 2D T# (one layer), a cube and a cube array (their 2D-array views); not the volume (no descriptor takes it).
+        let mut got: Vec<_> = view_forms(&[img(D2Array)], &code(image, 5), &all).into_iter().map(|(own, ..)| format!("{own:?}")).collect();
+        got.sort();
+        assert_eq!(got, ["Cube", "CubeArray", "D2"]);
+        // DIM 1 (2D): the 2D-array T# (its first layer), a cube and a cube array.
+        let mut got: Vec<_> = view_forms(&[img(D2)], &code(image, 1), &all).into_iter().map(|(own, ..)| format!("{own:?}")).collect();
+        got.sort();
+        assert_eq!(got, ["Cube", "CubeArray", "D2Array"]);
+        // DIM 3 (cube array): the 2D-array T# only where the device offers the cube array, and the list says so.
+        assert_eq!(view_forms(&[img(CubeArray)], &code(image, 3), &all), vec![(D2Array, CubeArray, true)]);
+        assert_eq!(view_forms(&[img(CubeArray)], &code(image, 3), &none), vec![(D2Array, CubeArray, false)]);
+        // The one-dimension families: 1D, multisampled and their arrays.
+        assert_eq!(view_forms(&[img(D1Array)], &code(image, 4), &none), vec![(D1, D1Array, true)]);
+        assert_eq!(view_forms(&[img(D2MsaaArray)], &code(image, 7), &none), vec![(D2Msaa, D2MsaaArray, true)]);
+        assert_eq!(view_forms(&[img(D1)], &code(image, 0), &none), vec![(D1Array, D1, true)]);
+        // Must change nothing: an image table lists none, a resource that is no image none, a record whose resource count differs none.
+        assert!(view_forms(&[img(D2Array)], &code(rdna::analysis::ResKind::ImageTable, 5), &all).is_empty());
+        assert!(view_forms(&[ResSpec::Sampler], &code(rdna::analysis::ResKind::Sampler, 5), &all).is_empty());
+        assert!(view_forms(&[img(D2), img(D2)], &code(image, 1), &all).is_empty());
     }
 }

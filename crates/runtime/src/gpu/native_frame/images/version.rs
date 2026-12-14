@@ -281,7 +281,8 @@ pub(crate) trait ResourceHistory {
     /// Commit all actual outputs and alias cuts atomically. Check source ids,
     /// tickets and old contents first. B has checked the GPU lookup results.
     /// Drain the records on success, leaving
-    /// reusable scratch. Return one id per output in order. Never replay a claim.
+    /// reusable scratch. Push one id per drained record (one uniform piece,
+    /// never split at publish), in input order. Never replay a claim.
     fn publish(
         &mut self,
         writes: super::super::resource::VerifiedWrites<'_>,

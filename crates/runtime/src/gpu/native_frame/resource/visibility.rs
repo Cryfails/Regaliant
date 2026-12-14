@@ -110,6 +110,7 @@ pub(crate) trait DestinationResolver {
 }
 
 /// B's one CPU/GPU gate. Integrate with LiveBook, UnrunBook and hooks.
+/// B takes the store lock inside these methods, so callers never hold it.
 /// Run the resolver and wait outside the store lock. J resolves timeline
 /// dependencies. Retry requires an entirely fresh query.
 pub(crate) trait Visibility {

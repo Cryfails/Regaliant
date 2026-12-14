@@ -5106,13 +5106,17 @@ impl LockedImages {
 impl ImageStore for LockedImages {
     fn with_aliases(&self, visit: &mut dyn FnMut(&dyn super::resource::AliasInvalidation)
         -> Result<(), &'static str>) -> Result<(), &'static str> {
-        self.shared.lock_images().0.with_aliases(visit)
+        let g = self.shared.lock_images();
+        // The game's map changes reach the store only through map_work(io): a snapshot taken before would describe old residency.
+        if self.shared.maps_waiting() { return Err("resource_maps_pending"); }
+        g.0.with_aliases(visit)
     }
 
     fn with_history(&mut self, visit: &mut dyn FnMut(&mut dyn super::resource::ResourceHistory)
         -> Result<(), &'static str>) -> Result<(), &'static str> {
         let mut g = self.shared.lock_images();
         self.caller(&mut *g.0);
+        if self.shared.maps_waiting() { return Err("resource_maps_pending"); }
         g.0.with_history(visit)
     }
 

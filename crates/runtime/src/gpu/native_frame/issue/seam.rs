@@ -2613,6 +2613,9 @@ pub trait ImageStore {
     /// Integration exposes H's resident pieces and alias cuts to B without
     /// leaking a store guard. Take a snapshot only. A rechecks every version
     /// and run at commit, including changes between the two lock acquisitions.
+    /// Refuses while game map changes wait: apply them with map_work(io) first.
+    /// The store lock is not reentrant: never call this, with_history,
+    /// Visibility or QueueOrder from inside either callback.
     fn with_aliases(&self, _visit: &mut dyn FnMut(&dyn resource::AliasInvalidation)
         -> Result<(), &'static str>) -> Result<(), &'static str> {
         Err("resource_aliases_unavailable")

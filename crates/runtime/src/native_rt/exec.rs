@@ -2975,7 +2975,7 @@ struct GfxJob {
     desc: ::native::exec::GfxDesc,
 }
 
-enum PreOut {
+pub(super) enum PreOut {
     Cs(Result<::native::exec::Built, String>),
     Gfx(Result<::native::exec::BuiltGfx, String>),
     /// A kept variant whose programs did not read back: made by the executor at its first use.
@@ -2984,7 +2984,7 @@ enum PreOut {
 
 /// A kept variant's pipeline, on a worker (`PreJob::Prep`): its programs read back, its specs made
 /// as the executor makes them (`cs_spec`, `gfx_specs_of`).
-fn build_prepared(f: &::native::exec::PipeFactory, v: &super::prep::Variant, part: bool) -> PreOut {
+pub(super) fn build_prepared(f: &::native::exec::PipeFactory, v: &super::prep::Variant, part: bool) -> PreOut {
     use super::prep::Variant as V;
     match v {
         V::Cs { prog, wave64, local, rsrc2, classes, batched } => {

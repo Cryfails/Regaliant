@@ -113,7 +113,7 @@ fn library(bundles: &[::native::shaderlib::Bundle]) -> Vec<LibCs> {
 }
 
 /// The preparation's run: its exit status (0 done, 2 no game folder, 3 no device or store).
-/// `DS_NATIVE_PREPARE=compute` or `=graphics`: that part alone.
+/// `DS_NATIVE_PREPARE=compute`, `=graphics` or `=kept` (the variants play kept): that part alone.
 pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     let t0 = Instant::now();
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -129,9 +129,11 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
         };
         return check_only(&root);
     }
+    let do_kept = parts.is_empty() || parts == "kept";
     let (do_cs, do_gfx) = match parts.as_str() {
         "compute" => (true, false),
         "graphics" => (false, true),
+        "kept" => (false, false),
         _ => (true, true),
     };
     // (The modules marked as play's: the store keys them with their marks.)
@@ -201,9 +203,12 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     }
     // (The parts weighted by their times in the cold preparation of 2026-12-10 night, compute
     // 1,200 s and graphics 355 s, NATIVE-FINDINGS.md: in thousandths of the whole.)
-    let (w_cs, w_gfx) = match (do_cs, do_gfx) {
-        (true, true) => (770, 230),
-        _ => (1000, 1000),
+    // (The kept variants' part: ~9,000 variants of a player's play at ~0.9 s each compiled,
+    // about a tenth of a cold preparation.)
+    let (w_cs, w_gfx, w_kept) = match (do_cs, do_gfx, do_kept) {
+        (true, true, true) => (700, 200, 100),
+        (true, true, false) => (770, 230, 0),
+        _ => (1000, 1000, 1000),
     };
     if do_cs {
         PROGRESS.cur_w.store(w_cs, Ordering::Relaxed);
@@ -216,6 +221,13 @@ pub fn run(code_dir: &str, progress: Option<&std::path::Path>) -> i32 {
     if do_gfx && !stopped() {
         PROGRESS.cur_w.store(w_gfx, Ordering::Relaxed);
         prepare_gfx(&f, &store, base, part, threads, &bundles);
+        if !stopped() {
+            PROGRESS.part_done();
+        }
+    }
+    if do_kept && !stopped() {
+        PROGRESS.cur_w.store(w_kept, Ordering::Relaxed);
+        prepare_kept(&f, &store, part, threads);
         if !stopped() {
             PROGRESS.part_done();
         }
@@ -851,6 +863,49 @@ fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>
 /// (`exec::vs_spec_of`, `ps_spec_of`: general classes, the vertex stage in waves of 64 with depth
 /// clamping, as every kept draw but a few); then the check against the kept graphics variants
 /// (`check_gfx`).
+/// The pipeline variants play made and kept (`prep::variants`, built at every game's start on the
+/// prebuild workers beside play's own work): built here too, as that start builds them
+/// (`exec::build_prepared`), so their records are in the store before play, also after a driver
+/// update made every record of the old driver useless. (An RTX 5080 player prepared after a driver
+/// update and then met their 9,210 kept variants refused one by one in play: freezes up to 3.3 s,
+/// the prebuild workers busy the whole session, 2026-12-14.)
+fn prepare_kept(f: &::native::exec::PipeFactory, store: &::native::store::Store, part: bool, threads: usize) {
+    let vars = super::prep::variants();
+    crate::info!("native prepare: {} pipeline variants kept by play", vars.len());
+    if vars.is_empty() {
+        return;
+    }
+    let (built, missing, failed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let t1 = Instant::now();
+    let line = |begun: usize, secs: f64| {
+        let (st, co, re, _) = store.counts();
+        format!("{begun} of {} kept variants begun in {secs:.0} s: {} built ({st} pipelines from the store, {co} compiled, {re} refused, all parts so far), {} whose programs were not kept (made in play), {} failed", vars.len(), built.load(Ordering::Relaxed), missing.load(Ordering::Relaxed), failed.load(Ordering::Relaxed))
+    };
+    on_workers(vars.len(), threads, &|_| 1000, &line, &|i| {
+        use super::exec::PreOut;
+        let fail = |e: String| {
+            if failed.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::warn!("native prepare: a kept variant failed: {e}");
+            }
+        };
+        match super::exec::build_prepared(f, &vars[i], part) {
+            PreOut::Cs(Ok(b)) => {
+                b.destroy(f.device());
+                built.fetch_add(1, Ordering::Relaxed);
+            }
+            PreOut::Gfx(Ok(b)) => {
+                b.destroy(f.device());
+                built.fetch_add(1, Ordering::Relaxed);
+            }
+            PreOut::Missing => {
+                missing.fetch_add(1, Ordering::Relaxed);
+            }
+            PreOut::Cs(Err(e)) | PreOut::Gfx(Err(e)) => fail(e),
+        }
+    });
+    crate::info!("native prepare: {}", line(vars.len(), t1.elapsed().as_secs_f64()));
+}
+
 fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, bundles: &[::native::shaderlib::Bundle]) {
     use std::hash::Hash;
     let Some(libs) = f.gfx_libs() else {

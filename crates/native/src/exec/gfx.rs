@@ -666,6 +666,20 @@ pub struct BuiltGfx {
     heavy: usize,
 }
 
+impl BuiltGfx {
+    /// Its pipeline (and layouts of its own) destroyed (the preparation's: made for the store, not
+    /// kept), as `Exec::free_built_gfx`.
+    pub fn destroy(self, d: &ash::Device) {
+        unsafe {
+            d.destroy_pipeline(self.pipeline, None);
+            if !self.shared {
+                d.destroy_pipeline_layout(self.layout, None);
+                d.destroy_descriptor_set_layout(self.set_layout, None);
+            }
+        }
+    }
+}
+
 /// The graphics pipeline of a vertex and pixel stage with `d` baked, on any thread
 /// (`super::PipeFactory`; the runtime builds a draw's ahead of it on worker threads as it builds
 /// the dispatches', NATIVE-DESIGN.md 8.1): its modules translated (`super::trcache`), its layouts

@@ -424,6 +424,16 @@ impl RecipeRange {
 }
 
 impl Ready {
+    fn stage_spec(&self, stage: rdna::translate::Stage, code_hash: u64) -> Option<&Spec> {
+        use rdna::translate::Stage;
+        let (key, spec) = match stage {
+            Stage::Vertex | Stage::MeshGs(_) | Stage::TessEval => (self.vs_key, &self.vs_spec),
+            Stage::Fragment => (self.ps_key?, self.ps_spec.as_ref()?),
+            Stage::Compute => return None,
+        };
+        (key.code_hash == code_hash && spec.stage == stage).then_some(spec)
+    }
+
     fn equivalent_objects(&self, other: &Self) -> bool {
         let user_layout = |spec: &Spec| (spec.user_base, spec.user_sgprs);
         self.headers.vs == other.headers.vs && self.headers.fs == other.headers.fs
@@ -549,6 +559,7 @@ pub(in crate::gpu) struct NativeStore {
     handles: Vec<u64>,
     families: BTreeMap<PairKey, u64>,
     by_layout: BTreeMap<vk::DescriptorSetLayout, u64>,
+    by_pipeline_layout: BTreeMap<vk::PipelineLayout, u64>,
     by_store_id: BTreeMap<StoreId, Result<u64, Poison>>,
     recipes: Vec<RecipeRow>,
     /// The pure lowering of each handle's recipes, by handle. A refusal keeps its name.
@@ -636,6 +647,40 @@ impl NativeStore {
         assert_eq!(store.admit(id, &record, entry, &mut missing).unwrap(), Ok(id));
         assert_eq!(missing, 0);
         (store, record.vs.code_hash)
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn linked_form_fixture() -> (Self, [PreparedObjects; 2], u64, u64) {
+        use ash::vk::Handle;
+        use rdna::translate::{MeshOut, PsInput, Stage};
+        let program = super::tests::sample();
+        let mut store = Self::default();
+        let mut add = |id, input: PsInput| {
+            let mut vs_spec = program.vs.key_spec().unwrap();
+            vs_spec.stage = Stage::MeshGs(MeshOut::Triangles);
+            let mut ps_spec = crate::gpu::native_frame::stagedecode::common_spec_of(&Default::default(), Stage::Fragment);
+            ps_spec.ps_inputs = vec![input];
+            let vs_key = StageKey::record(&program.vs, &vs_spec);
+            let ps_key = StageKey { code_hash: 77, translation: 11, header: 12 };
+            let objects = PreparedObjects::plain(
+                GraphicsShaders { vertex: vk::ShaderEXT::from_raw(1), fragment: vk::ShaderEXT::from_raw(2), geometry: vk::ShaderEXT::null() },
+                vk::DescriptorSetLayout::null(), vk::PipelineLayout::from_raw(id), id, false, false,
+            );
+            let header = super::BinaryHeader {
+                stage: 1, next_stage: 0, spirv_hash: 1, bindings_hash: 2, subgroup_size: 0, ps_facts: PsFacts::default(),
+            };
+            store.by_pipeline_layout.insert(objects.pipeline_layout, id);
+            store.programs.insert(id, Ready {
+                handle: 0, prepared: objects, headers: Headers { vs: header, fs: None },
+                vs_key, ps_key: Some(ps_key), vs_spec, ps_spec: Some(ps_spec), bindings: Vec::new(),
+                vs_write_bits: None, ps_write_bits: None, vs_recipe: RecipeRange { start: 0, count: 0 },
+                ps_recipe: None, ps_shader_control: None, pops_delivery_mask: 0,
+            });
+            objects
+        };
+        let input = PsInput { param: 0, flat: false, default: None };
+        let pairs = [add(1, input), add(2, PsInput { default: Some(2), ..input })];
+        (store, pairs, program.vs.code_hash, 77)
     }
 
     pub(in crate::gpu) fn load(c: &runtime_vk::Ctx) -> Option<Self> {
@@ -877,6 +922,7 @@ impl NativeStore {
             Err((refusal, stage)) => (Err(refusal), stage),
         };
         self.by_layout.insert(prepared.set_layout, id);
+        self.by_pipeline_layout.insert(prepared.pipeline_layout, id);
         self.handles.push(id);
         self.lowered.push(lowered);
         self.lower_stages.push(lower_stage);
@@ -965,26 +1011,41 @@ impl NativeStore {
         }
     }
 
+    /// Forms retain the original prepared objects even if they replace one
+    /// shader handle. Use the pair selected during lookup for both specs.
+    pub(in crate::gpu) fn linked_form_spec(
+        &self, original: PreparedObjects, stage: rdna::translate::Stage, code_hash: u64,
+    ) -> Option<&Spec> {
+        let id = self.by_pipeline_layout.get(&original.pipeline_layout)?;
+        let ready = self.programs.get(id)?;
+        let loaded = ready.prepared;
+        if loaded.layout_generation != original.layout_generation || loaded.set_layout != original.set_layout
+            || loaded.shaders != original.shaders
+        {
+            return None;
+        }
+        ready.stage_spec(stage, code_hash)
+    }
+
     /// Exact specialization of a shader accepted by this store. WhatIf
     /// requests it once per shader object to build the private marker variant.
     pub(in crate::gpu) fn replay_graphics_table_spec(
         &self, shader: vk::ShaderEXT, stage: rdna::translate::Stage, code_hash: u64, keys: Option<[Option<u64>; 2]>,
     ) -> Option<&Spec> {
-        let exact = |ready: &Ready| match stage {
-            rdna::translate::Stage::Vertex => Some((ready.prepared.shaders.vertex, ready.vs_key)),
-            rdna::translate::Stage::Fragment => ready.ps_key.map(|key| (ready.prepared.shaders.fragment, key)),
-            rdna::translate::Stage::Compute | rdna::translate::Stage::MeshGs(_) | rdna::translate::Stage::TessEval => None,
-        }.is_some_and(|(handle, key)| handle == shader && key.code_hash == code_hash);
+        let exact = |ready: &Ready| {
+            let handle = if stage == rdna::translate::Stage::Fragment {
+                ready.prepared.shaders.fragment
+            } else {
+                ready.prepared.shaders.vertex
+            };
+            handle == shader && ready.stage_spec(stage, code_hash).is_some()
+        };
         let ready = if let Some(keys) = keys {
             keys.into_iter().flatten().filter_map(|key| self.programs.get(&key)).find(|ready| exact(ready))
         } else {
             self.programs.values().find(|ready| exact(ready))
         }?;
-        match stage {
-            rdna::translate::Stage::Vertex => Some(&ready.vs_spec),
-            rdna::translate::Stage::Fragment => ready.ps_spec.as_ref(),
-            rdna::translate::Stage::Compute | rdna::translate::Stage::MeshGs(_) | rdna::translate::Stage::TessEval => None,
-        }
+        ready.stage_spec(stage, code_hash)
     }
 
     pub(super) fn note_conflicts(&mut self, keys: BTreeSet<u64>) {

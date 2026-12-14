@@ -163,16 +163,51 @@ impl VersionedTables {
         Ok(words)
     }
 
-    /// Pack the reader's proved versions and pin their resources as one batch.
-    /// Call only after ordering the versions' owner operations against `reader`.
+    /// Pack the ordered versions and retain the descriptors for the resolver
+    /// and the work that uses its result. They can run on different timelines.
+    /// Call before recording, under the same table lock as publication.
     pub(crate) fn prepare_lookup(
-        &mut self, inputs: &[(Key, TableVersion)], reader: Batch,
+        &mut self, inputs: &[(Key, TableVersion)], resolver: Batch, consumer: Batch,
     ) -> Result<Vec<u32>, &'static str> {
+        for reader in [resolver, consumer] {
+            self.validate_reader(reader)?;
+        }
         let words = self.lookup_words(inputs)?;
         for &(key, version) in inputs {
-            self.pin(key, version, reader)?;
+            let partner = self.paired_key(key, version)?;
+            self.pin_entries(key, version, partner, resolver);
+            if consumer != resolver {
+                self.pin_entries(key, version, partner, consumer);
+            }
         }
         Ok(words)
+    }
+
+    fn validate_reader(&self, reader: Batch) -> Result<(), &'static str> {
+        if reader.value == 0 || Self::is_complete(&self.completions, reader) {
+            return Err("descriptor_table_reader_invalid");
+        }
+        Ok(())
+    }
+
+    fn paired_key(&self, key: Key, version: TableVersion) -> Result<Option<Key>, &'static str> {
+        let entry = self.exact(key, version).ok_or(VERSION_UNAVAILABLE)?;
+        let EntryProof::Samplers(pair) = &entry.proof else { return Ok(None) };
+        let purpose = if key == pair.key { Purpose::CompareSampler } else { Purpose::Sampler };
+        let partner = Key { purpose, ..pair.key };
+        // Publication and retirement always move both forms together.
+        debug_assert!(self.exact(partner, version).is_some());
+        Ok(Some(partner))
+    }
+
+    fn pin_entries(&mut self, key: Key, version: TableVersion, partner: Option<Key>, until: Batch) {
+        if until.timeline == version.owner.batch.timeline && until.value <= version.owner.batch.value {
+            return;
+        }
+        for key in [Some(key), partner].into_iter().flatten() {
+            let entry = self.exact_mut(key, version).expect("the checked version is locked");
+            note_completion(&mut entry.readers, until);
+        }
     }
 
     fn is_complete(completions: &[Batch], batch: Batch) -> bool {
@@ -305,25 +340,9 @@ impl DescriptorTables for VersionedTables {
     }
 
     fn pin(&mut self, key: Key, version: TableVersion, until: Batch) -> Result<(), &'static str> {
-        if until.value == 0 || Self::is_complete(&self.completions, until) {
-            return Err("descriptor_table_reader_invalid");
-        }
-        let entry = self.exact(key, version).ok_or(VERSION_UNAVAILABLE)?;
-        let partner = match &entry.proof {
-            EntryProof::View(_) => None,
-            EntryProof::Samplers(pair) => {
-                let purpose = if key == pair.key { Purpose::CompareSampler } else { Purpose::Sampler };
-                Some(Key { purpose, ..pair.key })
-            }
-        };
-        if until.timeline != version.owner.batch.timeline || until.value > version.owner.batch.value {
-            if let Some(partner) = partner {
-                let other = self.exact_mut(partner, version).ok_or(VERSION_UNAVAILABLE)?;
-                note_completion(&mut other.readers, until);
-            }
-            let entry = self.exact_mut(key, version).ok_or(VERSION_UNAVAILABLE)?;
-            note_completion(&mut entry.readers, until);
-        }
+        self.validate_reader(until)?;
+        let partner = self.paired_key(key, version)?;
+        self.pin_entries(key, version, partner, until);
         Ok(())
     }
 
@@ -1974,9 +1993,9 @@ impl Table {
     }
 
     pub(crate) fn prepare_lookup(
-        &mut self, inputs: &[(Key, TableVersion)], reader: Batch,
+        &mut self, inputs: &[(Key, TableVersion)], resolver: Batch, consumer: Batch,
     ) -> Result<Vec<u32>, &'static str> {
-        self.versions.prepare_lookup(inputs, reader)
+        self.versions.prepare_lookup(inputs, resolver, consumer)
     }
 
     fn create() -> Result<Table, String> {

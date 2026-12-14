@@ -288,12 +288,10 @@ fn start_present() {
 pub(crate) fn install_game_services() -> Result<(), &'static str> {
     runtime_host::services::install(runtime_host::services::GameServices {
         select: |_| {
-            let adapter = super::vk::select_adapter().map_err(|error| {
-                crate::warn!("native Vulkan adapter: {error}");
-                "native_device_adapter_unavailable"
-            })?;
-            let output = output_settings::Output::probe(&adapter.instance, adapter.physical);
-            Ok((Box::new(native_device::RuntimeDevice::for_adapter(adapter)), Box::new(output)))
+            let device = native_device::RuntimeDevice::select(super::upscale::instance_extensions)?;
+            let (instance, adapter) = device.selected_adapter().ok_or("native_device_unavailable")?;
+            let output = output_settings::Output::probe(instance, adapter);
+            Ok((Box::new(device), Box::new(output)))
         },
         open_store: live::open_game_store,
         join_service_workers: || {

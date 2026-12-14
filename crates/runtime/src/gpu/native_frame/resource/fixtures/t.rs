@@ -65,6 +65,7 @@ fn gap_concurrent_table_versions() {
         .publish_changes(control_owner, &[view(untouched, 2)])
         .unwrap();
     let prior_reader = operation(1, 2).batch;
+    let final_consumer = operation(0, 4).batch;
     tables.pin(key, old, prior_reader).unwrap();
     let new = tables.publish_changes(new_owner, &[view(key, 3)]).unwrap();
     assert_eq!((old.owner, new.owner), (old_owner, new_owner));
@@ -76,10 +77,10 @@ fn gap_concurrent_table_versions() {
     // Record the second version first. The earlier reader uses the version
     // it pinned, even after a later version was recorded on another timeline.
     let mut second = tables
-        .prepare_lookup(&[(key, new)], operation(0, 3).batch)
+        .prepare_lookup(&[(key, new)], operation(0, 3).batch, operation(0, 3).batch)
         .unwrap();
     let mut first = tables
-        .prepare_lookup(&[(key, old), (untouched, control)], prior_reader)
+        .prepare_lookup(&[(key, old), (untouched, control)], prior_reader, final_consumer)
         .unwrap();
     assert_eq!((KeyIndex { mem: &mut second }).get(&key), Some(value(3)));
     assert_eq!((KeyIndex { mem: &mut second }).get(&untouched), None);
@@ -100,6 +101,8 @@ fn gap_concurrent_table_versions() {
     tables.completed(new_owner.batch).unwrap();
     assert!(tables.retains(old_slot, Some(VersionId(1))));
     tables.completed(prior_reader).unwrap();
+    assert!(tables.retains(old_slot, Some(VersionId(1))));
+    tables.completed(final_consumer).unwrap();
     assert!(!tables.retains(old_slot, Some(VersionId(1))));
     assert_eq!(
         tables.lookup_words(&[(key, old)]),
@@ -109,7 +112,7 @@ fn gap_concurrent_table_versions() {
 
     let pair = compare_pair();
     let [ordinary, comparison] = pair.keys().unwrap();
-    let owner = operation(0, 4);
+    let owner = operation(0, 5);
     assert_eq!(
         tables.publish_changes(
             owner,
@@ -124,12 +127,18 @@ fn gap_concurrent_table_versions() {
     assert_eq!(tables.current(ordinary), Some(paired));
     assert_eq!(tables.current(comparison), Some(paired));
     assert_eq!(tables.sampler_pair(comparison, paired), Some(&pair));
+    let resolver = operation(1, 3).batch;
+    let consumer = operation(0, 7).batch;
+    assert_eq!(
+        tables.prepare_lookup(&[(comparison, paired)], operation(2, 1).batch, prior_reader),
+        Err("descriptor_table_reader_invalid")
+    );
     tables
-        .pin(comparison, paired, operation(1, 3).batch)
+        .prepare_lookup(&[(comparison, paired)], resolver, consumer)
         .unwrap();
     tables
         .publish_changes(
-            operation(0, 5),
+            operation(0, 6),
             &[TableChange::RemoveSamplers {
                 ordinary,
                 comparison,
@@ -143,9 +152,95 @@ fn gap_concurrent_table_versions() {
     tables.completed(owner.batch).unwrap();
     assert_eq!(tables.sampler_pair(comparison, paired), Some(&pair));
     assert_eq!(tables.sampler_pair(ordinary, paired), Some(&pair));
-    tables.completed(operation(1, 3).batch).unwrap();
+    tables.completed(resolver).unwrap();
+    assert_eq!(tables.sampler_pair(comparison, paired), Some(&pair));
+    assert_eq!(tables.sampler_pair(ordinary, paired), Some(&pair));
+    tables.completed(consumer).unwrap();
     assert_eq!(tables.sampler_pair(comparison, paired), None);
     assert_eq!(tables.sampler_pair(ordinary, paired), None);
+}
+
+#[test]
+fn ordered_stage_capture_keeps_geometry_declarations() {
+    use crate::gpu::native_pass::direct::capture::{MemRead, StageRegistrationCapture, saved_header_with};
+
+    const HEADER: u64 = 0x4000;
+    const SH: u64 = HEADER + 0x60;
+    const SEMANTICS: u64 = HEADER + 0x80;
+    const PROGRAM: u64 = 0x10_1234_5600;
+    struct Object([u8; 0xa0]);
+    impl MemRead for Object {
+        fn read(&mut self, addr: u64, out: &mut [u8]) -> Option<()> {
+            let at = usize::try_from(addr.checked_sub(HEADER)?).ok()?;
+            out.copy_from_slice(self.0.get(at..at.checked_add(out.len())?)?);
+            Some(())
+        }
+    }
+
+    let stage = |kind, program_lo: u32, output: Option<u32>| {
+        let mut header = [0; 0xa0];
+        let count = u16::from(output.is_some());
+        header[0x40..0x44].copy_from_slice(&0xa0u32.to_le_bytes());
+        header[0x56..0x58].copy_from_slice(&count.to_le_bytes());
+        header[0x5a] = kind;
+        header[0x5c] = 2;
+        header[0x20..0x28].copy_from_slice(&SH.to_le_bytes());
+        header[0x38..0x40].copy_from_slice(&SEMANTICS.to_le_bytes());
+        let registers = [program_lo, (PROGRAM >> 8) as u32, program_lo + 1, (PROGRAM >> 40) as u32];
+        for (bytes, word) in header[0x60..0x70].chunks_exact_mut(4).zip(registers) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        if let Some(output) = output {
+            header[0x80..0x84].copy_from_slice(&output.to_le_bytes());
+        }
+        Object(header)
+    };
+    let mut object = stage(2, 0xc8, None);
+    let clip = StageRegistrationCapture::read(PROGRAM, 2, HEADER, &mut object).unwrap();
+    assert_eq!(clip.clone().publish(0), Err("stage_registration_unproven"));
+    let earlier = clip.publish(8).unwrap();
+    assert_eq!(earlier.stage.header.len(), 0x1e + 16);
+
+    // Reuse the address. The earlier draw keeps the header it reached.
+    object = stage(6, 0x88, Some(0x0596));
+    let later = StageRegistrationCapture::read(PROGRAM, 6, HEADER, &mut object).unwrap().publish(10).unwrap();
+    assert_eq!((earlier.number, later.number), (8, 10));
+    assert_eq!((earlier.stage.object, later.stage.object), (HEADER, HEADER));
+    assert_eq!(&later.stage.header[0x1e + 16..], &0x0596u32.to_le_bytes());
+    assert_eq!(&*later.stage.header, saved_header_with(HEADER, 0x88, &mut object).unwrap());
+    assert_eq!(earlier.stage.header.len(), 0x1e + 16);
+    assert_eq!(StageRegistrationCapture::read(PROGRAM, 2, HEADER, &mut object), Err("stage_registration_kind_differs"));
+    assert_eq!(StageRegistrationCapture::read(PROGRAM + 256, 6, HEADER, &mut object), Err("shader_header_program_differs"));
+
+    object.0[0x38..0x40].copy_from_slice(&(HEADER + 0xa0).to_le_bytes());
+    assert_eq!(StageRegistrationCapture::read(PROGRAM, 6, HEADER, &mut object), Err("stage_registration_header_unreadable"));
+    assert_eq!(&later.stage.header[0x1e + 16..], &0x0596u32.to_le_bytes());
+}
+
+#[test]
+fn prepared_forms_use_the_selected_linked_specs() {
+    use crate::gpu::native_frame::{forms, savedstore::SavedStore};
+    use crate::gpu::native_pass::direct::store::startup::NativeStore;
+    use rdna::translate::{MeshOut, Stage};
+
+    let (store, [parameter, constant], vs_hash, ps_hash) = NativeStore::linked_form_fixture();
+    let store = SavedStore::for_draw_test(store);
+    let mut base = (*forms::tests::base()).clone();
+    base.objects = Some(parameter);
+    assert_eq!(store.linked_form_spec(&base, Stage::Fragment, ps_hash).unwrap().ps_inputs[0].constant(), None);
+    let mesh = Stage::MeshGs(MeshOut::Triangles);
+    assert_eq!(store.linked_form_spec(&base, mesh, vs_hash).unwrap().stage, mesh);
+    assert!(store.linked_form_spec(&base, Stage::Vertex, vs_hash).is_none());
+
+    base.objects = Some(constant);
+    // First-stage and fragment handles may be reused. A derived form may
+    // replace its fragment object while retaining the same prepared pair.
+    base.pixel = Some(vk::ShaderEXT::from_raw(99));
+    assert_eq!(store.linked_form_spec(&base, Stage::Fragment, ps_hash).unwrap().ps_inputs[0].constant(), Some(2));
+    assert!(store.linked_form_spec(&base, Stage::Fragment, ps_hash + 1).is_none());
+
+    base.objects.as_mut().unwrap().layout_generation += 1;
+    assert!(store.linked_form_spec(&base, Stage::Fragment, ps_hash).is_none());
 }
 
 fn compare_pair() -> SamplerPair {

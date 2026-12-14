@@ -3024,8 +3024,8 @@ pub(crate) fn one_form_mrt_unfit(mrt: &mut [MrtSpec; 8], code: &[rdna::Inst]) {
 /// Every other pair stays the named refusal, counted here.
 static TYPE_DIM: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
 
-fn note_type_dim(dim: ImageDim, mimg: &std::collections::BTreeSet<u8>) {
-    let key = format!("type={dim:?} dim={mimg:?}");
+fn note_type_dim(dim: ImageDim, mimg: &std::collections::BTreeSet<u8>, why: &str) {
+    let key = format!("type={dim:?} dim={mimg:?} why={why}");
     let mut t = TYPE_DIM.lock().unwrap_or_else(|e| e.into_inner());
     match t.iter_mut().find(|(k, _)| *k == key) {
         Some((_, n)) => *n += 1,
@@ -3033,7 +3033,8 @@ fn note_type_dim(dim: ImageDim, mimg: &std::collections::BTreeSet<u8>) {
     }
 }
 
-/// Takes the `image_type_not_dim` pair counts, as `type=<T# TYPE> dim=<MIMG DIM values> n=<count>` lines.
+/// Takes the `image_type_not_dim` pair counts, as `type=<T# TYPE> dim=<MIMG DIM values> why=<case> n=<count>` lines (`type_dim_case`: the
+/// view the pair would need, or `view_not_built`, or the device feature it lacks).
 pub fn take_type_dim() -> Vec<String> {
     let mut t = TYPE_DIM.lock().unwrap_or_else(|e| e.into_inner());
     let mut v: Vec<_> = std::mem::take(&mut *t);
@@ -3061,20 +3062,33 @@ pub(super) fn store_form_bindless(spec: &Spec) -> bool {
     translate::store_form_bindless(spec, crate::gpu::native_pass::direct::store::tool::bindless_records())
 }
 
-/// Whether the instructions' DIM and the T#'s dimension `dim` agree, making the image's dimension the code's where a 2D T# is read as
-/// the one-layer array of its layer (`translate::array_view_of_2d`): the shader then declares a 2D array image, every slice it cannot
-/// prove is 0 takes Vulkan's layer clamp (`translate::mem::slice_clamp`), and the draw views the T# as a 2D array of layerCount 1
-/// (`ImageUses::array_form`). Any other pair is `image_type_not_dim`.
+/// Whether the instructions' DIM and the T#'s dimension `dim` agree, making the image's dimension the code's where the code names a
+/// dimension Vulkan can view the T#'s image as (`translate::declared_view`: a 2D T# read as the one-layer 2D array of its layer, whose every
+/// slice the code cannot prove is 0 takes Vulkan's layer clamp, `translate::mem::slice_clamp`; and the views of `translate::view_need`): the
+/// shader then declares that dimension and the draw views the T# so (`ImageUses::form`). A view the engine does not make yet
+/// (`images::view_form_built`) or the device does not offer (`images::view_offer`) is `image_type_not_dim`, as is any other pair.
 fn dim_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> bool {
-    decide_stage_dimension(dim, f, &mut rdna::seal::Evaluation::off())
+    decide_live_dimension(dim, f, &mut rdna::seal::Evaluation::off())
 }
 
+/// `decide_stage_dimension` under the device's offer and the views the engine builds (`images::view_offer`, `images::view_form_built`).
+#[inline(always)]
+fn decide_live_dimension<P: rdna::seal::EvaluationPolicy>(
+    dim: &mut ImageDim, f: &translate::MimgFacts, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+) -> bool {
+    decide_stage_dimension(dim, f, evaluation, &super::images::view_offer(), super::images::view_form_built)
+}
+
+/// The stage's dimension under a device's `ViewOffer` and a view maker's list of the views it makes (`built`): the dimension the code
+/// declares where it is not the T#'s own and the view is offered and built. Per stage decode, not per draw.
 #[inline(always)]
 fn decide_stage_dimension<P: rdna::seal::EvaluationPolicy>(
     dim: &mut ImageDim, f: &translate::MimgFacts, evaluation: &mut rdna::seal::Evaluation<'_, P>,
+    offer: &translate::ViewOffer, built: fn(ImageDim, ImageDim) -> bool,
 ) -> bool {
     let exact = f.dims.iter().any(|&d| translate::dims_of_mimg(d).contains(dim));
-    let promoted = !exact && translate::array_view_of_2d(*dim, f);
+    let declared = if exact { None } else { translate::declared_view_offered(*dim, f, offer).ok().filter(|&to| built(*dim, to)) };
+    let promoted = declared.is_some();
     if !descriptor_branch!(ResourceSpec, exact || promoted) {
         return rdna::decide!(P, evaluation, "range.stage_dimension.refuse", false);
     }
@@ -3083,8 +3097,17 @@ fn decide_stage_dimension<P: rdna::seal::EvaluationPolicy>(
         // one-layer view clamps the extra array coordinate.
         return rdna::decide!(P, evaluation, "range.stage_dimension.exact", true);
     }
-    *dim = ImageDim::D2Array;
+    *dim = declared.unwrap_or(*dim);
     rdna::decide!(P, evaluation, "range.stage_dimension.promoted", true)
+}
+
+/// Why `decide_stage_dimension` refuses the pair: the case the census counts it under (`take_type_dim`).
+fn type_dim_case(dim: ImageDim, f: &translate::MimgFacts, offer: &translate::ViewOffer, built: fn(ImageDim, ImageDim) -> bool) -> &'static str {
+    match translate::declared_view_offered(dim, f, offer) {
+        Ok(to) if !built(dim, to) => "view_not_built",
+        Ok(_) => "agrees",
+        Err(why) => why.name(),
+    }
 }
 
 /// Sample an existing run-all word through the same lax reader. A zero
@@ -3151,10 +3174,10 @@ fn form_agrees(dim: &mut ImageDim, f: &translate::MimgFacts) -> Result<(), &'sta
 pub(super) fn form_agrees_evaluated<P: rdna::seal::EvaluationPolicy>(
     dim: &mut ImageDim, f: &translate::MimgFacts, evaluation: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<(), &'static str> {
-    let result = if decide_stage_dimension(dim, f, evaluation) {
+    let result = if decide_live_dimension(dim, f, evaluation) {
         Ok(())
     } else {
-        note_type_dim(*dim, &f.dims);
+        note_type_dim(*dim, &f.dims, type_dim_case(*dim, f, &super::images::view_offer(), super::images::view_form_built));
         Err("image_type_not_dim")
     };
     rdna::consume_decision!(P, evaluation, "range.stage_dimension.use", result)
@@ -5764,7 +5787,7 @@ mod tests {
     #[test]
     fn a_2d_t_sharp_read_with_the_2d_array_dim_agrees_whatever_its_slices() {
         // `clamped`: the instructions whose slice is not proven 0.
-        let facts = |dims: &[u8], clamped: u32| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_clamped: clamped, atomic: None, atomic_returns: false };
+        let facts = |dims: &[u8], clamped: u32| translate::MimgFacts { dims: dims.iter().copied().collect(), filtered: true, compared: false, slice_clamped: clamped, atomic: None, atomic_returns: false, stored: false };
         let spec = |dim| vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
         let run = |dim, f| {
             let mut r = spec(dim);
@@ -5793,6 +5816,68 @@ mod tests {
         // A 2D-array T# with an unproven slice clamps the same way: agreed, whatever the layout.
         assert_eq!(run(ImageDim::D2Array, facts(&[5], 1)).0, Ok(()));
         assert!(matches!(run(ImageDim::D2Array, facts(&[5], 1)).1[0], ResSpec::Image { dim: ImageDim::D2Array, .. }));
+    }
+
+    /// The stage's dimension under a made-up device report and a made-up list of the views the view maker builds: every pair `translate::declared_view`
+    /// allows sets the dimension the code declares where the view is built and offered, and refuses by the census case where it is not. The live
+    /// decode (`decide_live_dimension`) builds only the one-layer 2D array of a 2D T# (`images::view_form_built`), so every other pair refuses as
+    /// before; the other agreeing pairs keep their dimension.
+    #[test]
+    fn the_stage_dimension_is_the_declared_view_where_it_is_built_and_offered() {
+        use translate::ImageDim::*;
+        let facts = |dims: &[u8], stored: bool| translate::MimgFacts { dims: dims.iter().copied().collect(), stored, ..Default::default() };
+        let all = translate::ViewOffer { cube_array: true, sampled_2d_of_3d: true, storage_2d_of_3d: true };
+        let none = translate::ViewOffer::default();
+        let open: fn(ImageDim, ImageDim) -> bool = |_, _| true;
+        let closed: fn(ImageDim, ImageDim) -> bool = |_, _| false;
+        let decide = |dim: ImageDim, f: &translate::MimgFacts, offer: &translate::ViewOffer, built: fn(ImageDim, ImageDim) -> bool| {
+            let mut d = dim;
+            let ok = decide_stage_dimension(&mut d, f, &mut rdna::seal::Evaluation::off(), offer, built);
+            (ok, d)
+        };
+        // The pairs the code and the T# agree on: the T#'s own dimension, whatever the device and the view maker.
+        for (dim, d) in [(D2, 1u8), (D2Array, 5), (D3, 2), (Cube, 3), (CubeArray, 3), (D1, 0), (D1Array, 4), (D2Msaa, 6), (D2MsaaArray, 7)] {
+            for (offer, built) in [(&none, closed), (&all, open)] {
+                assert_eq!(decide(dim, &facts(&[d], false), offer, built), (true, dim), "{dim:?} DIM {d}");
+            }
+        }
+        // The view of another type: its dimension, with the device's offer and the view maker's list.
+        for (dim, d, to) in [(D2, 5u8, D2Array), (D2Array, 1, D2), (Cube, 1, D2), (CubeArray, 5, D2Array), (D2Array, 3, CubeArray), (D1Array, 0, D1), (D2MsaaArray, 6, D2Msaa), (D3, 1, D2)] {
+            assert_eq!(decide(dim, &facts(&[d], false), &all, open), (true, to), "{dim:?} DIM {d}");
+            // Not built: the refusal, the dimension untouched.
+            assert_eq!(decide(dim, &facts(&[d], false), &all, closed), (false, dim), "{dim:?} DIM {d} not built");
+        }
+        // Not offered: a 3D image as 2D by its descriptor's feature, a cube array view by imageCubeArray.
+        assert_eq!(decide(D3, &facts(&[1], false), &none, open), (false, D3));
+        assert_eq!(decide(D3, &facts(&[1], true), &translate::ViewOffer { sampled_2d_of_3d: true, ..none }, open), (false, D3));
+        assert_eq!(decide(D3, &facts(&[1], true), &translate::ViewOffer { storage_2d_of_3d: true, ..none }, open), (true, D2));
+        assert_eq!(decide(D2Array, &facts(&[3], false), &none, open), (false, D2Array));
+        // No Vulkan view: the 1D family as 2D, a 3D image as a 2D array, a non-array image as an array the translation does not clamp.
+        for (dim, d) in [(D1, 1u8), (D1Array, 1), (D3, 5), (D2, 2), (D1, 4), (D2Msaa, 7)] {
+            assert_eq!(decide(dim, &facts(&[d], false), &all, open), (false, dim), "{dim:?} DIM {d}");
+        }
+        // The live decode: the one 2D-to-2D-array promotion and every pair the code agrees on, nothing else.
+        let live = |dim: ImageDim, f: &translate::MimgFacts| {
+            let mut d = dim;
+            (decide_live_dimension(&mut d, f, &mut rdna::seal::Evaluation::off()), d)
+        };
+        assert_eq!(live(D2, &facts(&[5], false)), (true, D2Array));
+        assert_eq!(live(D2, &facts(&[1, 5], false)), (true, D2));
+        assert_eq!(live(D2Array, &facts(&[1], false)), (false, D2Array));
+        assert_eq!(live(D3, &facts(&[1], false)), (false, D3));
+        assert_eq!(live(D1Array, &facts(&[1], false)), (false, D1Array));
+        // The census names the case of a refused pair.
+        assert_eq!(type_dim_case(D2Array, &facts(&[1], false), &all, closed), "view_not_built");
+        assert_eq!(type_dim_case(D3, &facts(&[1], false), &none, open), "image_view_sampled_2d_of_3d_unoffered");
+        assert_eq!(type_dim_case(D3, &facts(&[1], true), &none, open), "image_view_storage_2d_of_3d_unoffered");
+        assert_eq!(type_dim_case(D2Array, &facts(&[3], false), &none, open), "image_view_cube_array_unoffered");
+        assert_eq!(type_dim_case(D1Array, &facts(&[1], false), &all, open), "image_view_none");
+        assert_eq!(type_dim_case(D1, &facts(&[4], false), &all, open), "image_view_array_of_non_array");
+        // A refusal in the run's counts has its case.
+        let mut d = D1Array;
+        assert_eq!(form_agrees(&mut d, &facts(&[1], false)), Err("image_type_not_dim"));
+        let lines = take_type_dim();
+        assert!(lines.iter().any(|l| l.starts_with("type=D1Array dim={1} why=image_view_none n=")), "{lines:?}");
     }
 
     const NOP: u32 = 0xBF80_0000;
@@ -8810,7 +8895,7 @@ pub(crate) mod r8_tests {
         let dims = [D1, D2, D3, Cube, D1Array, D2Array, D2Msaa, D2MsaaArray, CubeArray];
         for dim in dims {
             for mimg in 0..8u8 {
-                let facts = translate::MimgFacts { dims: [mimg].into_iter().collect(), filtered: true, compared: false, slice_clamped: 0, atomic: None, atomic_returns: false };
+                let facts = translate::MimgFacts { dims: [mimg].into_iter().collect(), filtered: true, compared: false, slice_clamped: 0, atomic: None, atomic_returns: false, stored: false };
                 let mut res = vec![ResSpec::Image { dim, class: NumClass::Float, depth: false }];
                 let out = one_form_images(&mut res, &[(0, facts)], 0);
                 let names = translate::dims_of_mimg(mimg).contains(&dim);

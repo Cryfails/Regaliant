@@ -165,6 +165,23 @@ pub(super) fn texture_used_watched(images: &mut dyn ImageStore, io: &mut Io<'_>,
         images.texture_used(io, words, write, uses)
     }
 }
+/// Whether the view of a T# of dimension `from` as dimension `to` is one the engine makes today: the views `images/tsharp.rs` builds from the
+/// uses' forms (`texture_spec_view`: a 2D T# read as the one-layer 2D array, `ImageUses::array_form`, and every T# read as its own dimension).
+/// `translate::declared_view` names every view Vulkan allows; a stage whose code asks another is refused as `image_type_not_dim` until the view
+/// maker takes the stage's `ViewForm` (the 2D array as a 2D view of its base layer, a cube as 2D, a 3D as 2D, a 2D array as a cube array): that
+/// is the one place to add the pair, and the decode, the keys and the census need nothing more. A pure function of the two dimensions: no device.
+pub(crate) fn view_form_built(from: rdna::translate::ImageDim, to: rdna::translate::ImageDim) -> bool {
+    use rdna::translate::ImageDim;
+    from == to || (from == ImageDim::D2 && to == ImageDim::D2Array)
+}
+
+/// What the device offers for views of an image as another type (`translate::ViewOffer`). The views the engine makes today need nothing of the
+/// device beyond what it already requires, so this is the empty report: the device's `VK_EXT_image_2d_view_of_3d` and `imageCubeArray` answers
+/// are filled in by the view maker's file when it takes the forms in `view_form_built`.
+pub(crate) fn view_offer() -> rdna::translate::ViewOffer {
+    rdna::translate::ViewOffer::default()
+}
+
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
 pub(super) use crate::gpu::native_pass::rres_sampler;
@@ -1928,7 +1945,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn survey_texture_impl<const OBSERVE: bool>(&self, tsharp: &[u32; 8], write: bool, uses: ImageUses, known: Option<TextureSpec>) -> Vec<&'static str> {
         // The checks of `texture_surface` that come before it makes or changes anything, for a surface this frame already
         // touched; a surface it would make, take from an earlier frame or view as a stencil or depth plane is not simulated.
-        let reads = uses.sample || uses.gather || uses.fetch || uses.other || ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default();
+        let reads = uses.sample || uses.gather || uses.fetch || uses.other || uses.without_forms() == ImageUses::default();
         if !OBSERVE && self.census_on() {
             // desc-0158: T# w2 bit 31 (RESOURCE_LEVEL) = 0 is read and ignored (`tsharp.rs` UNMAPPED doc); every use is counted by name.
             self.frame_census.rl_uses[1].set(self.frame_census.rl_uses[1].get() + 1);
@@ -2110,7 +2127,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             // here without going through the direct-texture log_read call.
             D::Pictures::note(&self.recorders.prt_reads, || s.base);
         }
-        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && image == s.base {
+        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && uses.without_forms() == ImageUses::default())) && image == s.base {
             if let Some(e) = self.active.surfaces.get_mut(&image).filter(|e| e.made == Made::Texture) {
                 if let Some(i) = e.pending.iter().position(|n| n == name::CARRY_INCOMPLETE) {
                     let name = e.pending.remove(i);
@@ -2119,7 +2136,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         // A read of a texture a store-only view made names its deferred holes when it reaches what no recorded write covers.
-        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default())) && self.active.surfaces.get(&image).is_some_and(|e| !e.deferred.is_empty()) {
+        if (uses.sample || uses.gather || uses.fetch || uses.other || (!write && uses.without_forms() == ImageUses::default())) && self.active.surfaces.get(&image).is_some_and(|e| !e.deferred.is_empty()) {
             let t = Tsharp::decode(tsharp);
             let (lo, hi) = tsharp::read_levels(&t, uses, write);
             self.name_deferred_holes(io, image, s.base, lo, hi, texture_layers(tsharp));
@@ -2127,7 +2144,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // Replay inspects the shader's actual reach and preserves its reason roots.
         // Live resolved views must also fail closed before a shader can read them.
         if self.retirement.live_retire && s.aspect == vk::ImageAspectFlags::COLOR
-            && (uses.sample || uses.gather || uses.fetch || uses.other || (!write && ImageUses { array_form: false, plain_form: false, ..uses } == ImageUses::default()))
+            && (uses.sample || uses.gather || uses.fetch || uses.other || (!write && uses.without_forms() == ImageUses::default()))
         {
             let v = Tsharp::decode(tsharp);
             let (lo, hi) = tsharp::read_levels(&v, uses, write);

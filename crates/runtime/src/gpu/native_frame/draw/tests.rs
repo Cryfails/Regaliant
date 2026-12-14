@@ -7253,7 +7253,7 @@ pub(in crate::gpu::native_frame) fn package_g_lighting_outputs() {
     pixel.read = vec![true, false, false];
     for index in 0..3 {
         let raw = pixel.storage_texture(index).unwrap();
-        group.storage.push(((raw, false), surface(u64::from(raw[0]) << 8,
+        group.storage.push(((raw, crate::gpu::native_frame::issue::seam::ViewForm::Unset), surface(u64::from(raw[0]) << 8,
             vk::Format::R8_UNORM, vk::ImageAspectFlags::COLOR)));
     }
     let mut outputs = Vec::new();
@@ -12666,4 +12666,37 @@ fn covdbs4_copy_rect_and_pixel_output() {
     let (verdict, asked, log) = run(&points(false));
     assert_eq!(verdict, Verdict::Done, "{log:#?}");
     assert_eq!(asked.len(), 1);
+}
+
+/// `form_uses` records the dimension a stage's spec declares each plain image as (`ImageUses::form`) and its two old cases, and the draw keys
+/// the T#'s view by the 2D-array form or its own (`ImageUses::key_form`): the same keys the bool had, for every dimension a spec can hold.
+/// Where it must change nothing: a resource that is no plain image (a sampler) and a stage that agrees with its T# keep the T#'s own key.
+#[test]
+fn form_uses_records_the_declared_dimension_and_keys_as_the_bool_did() {
+    use rdna::tables::MIMG;
+    use crate::gpu::native_frame::issue::seam::ViewForm;
+    let op = MIMG.iter().find(|(_, x)| x.split('/').next() == Some("image_load")).unwrap().0 as u32;
+    // image_load v[4:7], v[8:10], s[0:7] dmask 0xF dim 2D-array; s_endpgm
+    let words = [(0x3Cu32 << 26) | (op << 18) | (0xF << 8) | (5 << 3), 8 | (4 << 8), 0xBF81_0000];
+    let code = rdna::decode_program(&words).unwrap();
+    let plan = rdna::analysis::analyze(&code, 16, 0);
+    assert_eq!(plan.resources.len(), 1);
+    for (dim, key, array, plain) in [
+        (tr::ImageDim::D2Array, ViewForm::As(tr::ImageDim::D2Array), true, false),
+        (tr::ImageDim::D2, ViewForm::Unset, false, true),
+        (tr::ImageDim::D3, ViewForm::Unset, false, false),
+        (tr::ImageDim::CubeArray, ViewForm::Unset, false, false),
+        (tr::ImageDim::D1Array, ViewForm::Unset, false, false),
+    ] {
+        let specs = [tr::ResSpec::Image { dim, class: tr::NumClass::Float, depth: false }];
+        let uses = form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &specs, &plan);
+        assert_eq!(uses[0].view_form(), ViewForm::As(dim), "{dim:?}");
+        assert_eq!((uses[0].array_form, uses[0].plain_form), (array, plain), "{dim:?}");
+        assert_eq!(uses[0].key_form(), key, "{dim:?}");
+        assert!(uses[0].fetch, "{dim:?}: the use itself is untouched");
+    }
+    // No spec for the resource, or a spec that is no image: the use stays unrecorded.
+    let uses = form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &[tr::ResSpec::Sampler], &plan);
+    assert_eq!((uses[0].view_form(), uses[0].array_form, uses[0].plain_form), (ViewForm::Unset, false, false));
+    assert_eq!(form_uses(crate::gpu::native_frame::images::image_uses(&code, &plan), &[], &plan)[0].view_form(), ViewForm::Unset);
 }

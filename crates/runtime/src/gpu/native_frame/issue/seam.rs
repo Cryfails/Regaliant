@@ -2498,6 +2498,68 @@ pub struct PrevWrites {
     pub surfaces: Arc<BTreeSet<u64>>,
 }
 
+/// The dimension a stage reads an image resource as: the view type its translation declares the image variable with (`stagedecode::dim_agrees`
+/// decides it, `translate::declared_view`). The draw keys each T#'s view by it (`Group::textures`, `Group::storage`): one T# read as two
+/// dimensions has a view of each of the one image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ViewForm {
+    /// Not recorded: a use made outside a stage's resolve (a table slot, an observation, a test), whose key is the T#'s own view.
+    #[default]
+    Unset,
+    /// The stage declares the image as this dimension.
+    As(rdna::translate::ImageDim),
+    /// Merged uses that declare different dimensions: one view cannot serve them (`merge`).
+    Mixed,
+}
+
+impl ViewForm {
+    /// The form of two uses of one T# taken together: equal forms stay, an unrecorded form takes the other, two recorded ones differ.
+    pub fn merge(self, o: ViewForm) -> ViewForm {
+        match (self, o) {
+            (a, b) if a == b => a,
+            (ViewForm::Unset, b) => b,
+            (a, ViewForm::Unset) => a,
+            _ => ViewForm::Mixed,
+        }
+    }
+
+    /// Whether the stage declares the image as a 2D array: the form `ImageUses::array_form` names (the sites of `images/tsharp.rs` and
+    /// `compute.rs` still read that field until they take this form).
+    pub fn is_array_2d(self) -> bool {
+        self == ViewForm::As(rdna::translate::ImageDim::D2Array)
+    }
+
+    /// The form the draw keys a T#'s view by: the views the engine makes of one T# today are its own and the one-layer 2D array of a 2D T#
+    /// (`images::view_form_built`), so every other form shares the T#'s own key, `Unset`, as an image table's entries do (a table's uses record no
+    /// form). When the view maker builds the other forms this returns the form itself, and every key site already carries it.
+    pub fn key(self) -> ViewForm {
+        if self.is_array_2d() { self } else { ViewForm::Unset }
+    }
+}
+
+/// `ImageUses::form`. It names the view a use is made through, not what the use does: two uses that do the same things are equal whatever
+/// their form (the sites that ask whether a use "says nothing" compare an `ImageUses` with its forms cleared to `ImageUses::default()`, and the
+/// form joins that clearing without every such site changing). The forms are told apart by `ViewForm` where a key needs them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FormTag(pub ViewForm);
+
+impl FormTag {
+    /// The unrecorded form, for a constant `ImageUses`.
+    pub const UNSET: FormTag = FormTag(ViewForm::Unset);
+}
+
+impl PartialEq for FormTag {
+    fn eq(&self, _: &FormTag) -> bool {
+        true
+    }
+}
+
+impl Eq for FormTag {}
+
+impl std::hash::Hash for FormTag {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
 /// The image operations a program applies to one image resource, by kind. All false: nothing is proven (a resource no
 /// instruction names). `store` is `image_store` or `image_store_mip`. `other` is any instruction that is not a plain
 /// sample, a non-compare gather, a fetch or a store (compare, atomic, resource info, lod query, an unnamed opcode).
@@ -2516,6 +2578,10 @@ pub struct ImageUses {
     /// two bindings of the draw read in the two forms, which one view cannot be (`image_view_forms_differ`).
     pub array_form: bool,
     pub plain_form: bool,
+    /// The dimension the stage reads the resource as (`ViewForm`), in place of `array_form` and `plain_form` as the key of the view. Set with
+    /// them where a stage's resolve sets them (`draw.rs` `form_uses`); `array_form` and `plain_form` stay as its two cases for the sites that
+    /// have not yet taken the form (`images/tsharp.rs` and `compute.rs` build the view from them).
+    pub form: FormTag,
     /// The stage samples or gathers the resource with depth comparison (`images::is_compare_sample`): the image's home is a depth
     /// format (`images.rs` `depth_twin`), since Vulkan's depth-comparison sampling is a feature of depth formats.
     pub compared: bool,
@@ -2642,6 +2708,28 @@ impl LevelReach {
 }
 
 impl ImageUses {
+    /// The dimension the stage reads the resource as (`ViewForm`): the form a draw keys the T#'s view by.
+    pub fn view_form(&self) -> ViewForm {
+        self.form.0
+    }
+
+    /// The use with the form `form`.
+    pub fn with_form(self, form: ViewForm) -> ImageUses {
+        ImageUses { form: FormTag(form), ..self }
+    }
+
+    /// The form this use's view is keyed by (`ViewForm::key`); `array_form` set without a form (a use made outside a stage's resolve) is the
+    /// 2D-array form.
+    pub fn key_form(&self) -> ViewForm {
+        if self.array_form { ViewForm::As(rdna::translate::ImageDim::D2Array) } else { self.form.0.key() }
+    }
+
+    /// The use with its forms cleared (`array_form`, `plain_form`, the view form): what the use does, whatever the dimension it is read as.
+    /// `== ImageUses::default()` is the test of a use that names no operation.
+    pub fn without_forms(self) -> ImageUses {
+        ImageUses { array_form: false, plain_form: false, form: FormTag::UNSET, ..self }
+    }
+
     /// Every fetch of the resource is an S# fetch with the bit set (`prt_proven`, no `prt_unproven`): the source says zero texel for every one.
     pub fn prt_zero_ok(&self) -> bool {
         self.prt_proven && !self.prt_unproven
@@ -2683,6 +2771,7 @@ impl ImageUses {
             forms: self.forms | o.forms,
             array_form: self.array_form || o.array_form,
             plain_form: self.plain_form || o.plain_form,
+            form: FormTag(self.form.0.merge(o.form.0)),
             compared: self.compared || o.compared,
             prt_proven: self.prt_proven || o.prt_proven,
             prt_unproven: self.prt_unproven || o.prt_unproven,
@@ -4618,6 +4707,49 @@ mod tests {
         u.clear_log();
         assert_eq!(u.writer(GuestRange { base: 0, len: 1 << 20 }), None);
         assert!(u.log.is_empty());
+    }
+
+    /// The view form of a use: merging two uses of one T# keeps equal forms, takes the recorded one beside an unrecorded one, and says `Mixed`
+    /// for two that differ; the draw keys a view by the 2D-array form or by the T#'s own (every other dimension and an image table's
+    /// uses, which record none); the form is no part of what a use does, so it changes no equality, hash or "names no operation" test; and
+    /// `array_form` set alone (a use made outside a stage's resolve) is still the 2D-array key.
+    #[test]
+    fn a_use_carries_the_dimension_its_stage_reads_the_image_as() {
+        use rdna::translate::ImageDim::*;
+        let sample = ImageUses { sample: true, ..Default::default() };
+        let (plain, array, cube) = (sample.with_form(ViewForm::As(D2)), sample.with_form(ViewForm::As(D2Array)), sample.with_form(ViewForm::As(CubeArray)));
+        assert_eq!(ImageUses::default().view_form(), ViewForm::Unset);
+        assert_eq!(plain.merge(plain).view_form(), ViewForm::As(D2));
+        assert_eq!(ImageUses::default().merge(array).view_form(), ViewForm::As(D2Array));
+        assert_eq!(array.merge(ImageUses::default()).view_form(), ViewForm::As(D2Array));
+        assert_eq!(plain.merge(array).view_form(), ViewForm::Mixed);
+        assert_eq!(plain.merge(array).merge(plain).view_form(), ViewForm::Mixed);
+        // The key: the array form, else the T#'s own.
+        assert_eq!(array.key_form(), ViewForm::As(D2Array));
+        for u in [ImageUses::default(), sample, plain, cube, sample.with_form(ViewForm::Mixed), sample.with_form(ViewForm::As(D3))] {
+            assert_eq!(u.key_form(), ViewForm::Unset, "{:?}", u.view_form());
+        }
+        assert_eq!(ImageUses { array_form: true, ..sample }.key_form(), ViewForm::As(D2Array));
+        // What the use does is not its form.
+        assert_eq!(plain, sample);
+        assert_eq!(array, cube);
+        let hash = |u: ImageUses| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            u.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(plain), hash(cube));
+        assert_eq!(array.without_forms(), sample);
+        assert_eq!(cube.without_forms().view_form(), ViewForm::Unset);
+        let both = ImageUses { array_form: true, plain_form: true, ..cube };
+        assert_eq!(both.without_forms(), sample);
+        // A use that names nothing keeps naming nothing under a form (the `reads` tests of the image store and the view maker).
+        assert_eq!(ImageUses::default().with_form(ViewForm::As(D3)).without_forms(), ImageUses::default());
+        assert_eq!(ImageUses::default().with_form(ViewForm::As(D3)), ImageUses::default());
+        // `array_form` and `is_array_2d` name the same case.
+        assert!(ViewForm::As(D2Array).is_array_2d());
+        assert!(![ViewForm::Unset, ViewForm::Mixed, ViewForm::As(D2), ViewForm::As(Cube)].iter().any(|f| f.is_array_2d()));
     }
 
 }

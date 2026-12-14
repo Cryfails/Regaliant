@@ -37,7 +37,7 @@ pub(super) fn shader(
                 }
                 Item::StorageImage { res, .. } if stage.is_written(res) => {
                     if let Ok(words) = stage.storage_texture(res)
-                        && let Some((_, surface)) = group.storage.iter().find(|(key, _)| *key == (words, stage.image_uses_of(res).array_form))
+                        && let Some((_, surface)) = group.storage.iter().find(|(key, _)| *key == (words, stage.image_uses_of(res).key_form()))
                         && surface.view != vk::ImageView::null()
                     {
                         let level = images::view_base_level(&Tsharp::decode(&words));

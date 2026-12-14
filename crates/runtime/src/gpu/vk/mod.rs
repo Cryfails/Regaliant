@@ -19,7 +19,7 @@ pub(crate) mod test_failure;
 pub mod window;
 
 use crate::gpu::native_frame::hostlife::{lost_code, vk_lost};
-use super::exec::submission_prefix::{C4_CENSUS, C4_IMPORT_NONCOHERENT, C4_IMPORT_TOTAL};
+use crate::gpu::native_frame::resource::{DeviceNeeds, DeviceProfile};
 use super::native_pass::direct::device as direct;
 use crate::gpu::native_frame::images::sparse::SparseOffer;
 use crate::gpu::native_frame::images::sparse::offer::{self as sparse_offer, FormatEntry, FormatKey, QueuePlan, SparseMemo, SparseReport};
@@ -245,6 +245,11 @@ pub struct CopyQueue {
 /// Actual vkQueueSubmit2 calls on the main queue and the compute queue (one per API call; `vksubmit` status line).
 pub static VK_SUBMITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CTX: OnceLock<Ctx> = OnceLock::new();
+static DEVICE_PROFILE: OnceLock<(bool, std::sync::Arc<DeviceProfile>)> = OnceLock::new();
+
+pub(crate) fn device_profile() -> Result<&'static std::sync::Arc<DeviceProfile>, &'static str> {
+    DEVICE_PROFILE.get().map(|(_, profile)| profile).ok_or("store_device_features_unreadable")
+}
 /// Held across the whole of device creation: one device per process (the engine's rule: one `Ctx`, whose handles the direct device's
 /// `OnceLock`s and every store share). Vulkan allows several VkDevices in one process; two threads that both found `CTX` empty would each
 /// make one and the loser's would be dropped with objects made on it.
@@ -566,6 +571,17 @@ pub fn init() -> Result<(), String> {
 pub(in crate::gpu) fn init_with_cp_queue<P: rdna::seal::EvaluationPolicy>(
     queue: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<(), String> {
+    init_requested(queue, None)
+}
+
+pub(crate) fn init_native(needs: &DeviceNeeds) -> Result<(), String> {
+    init_requested(&mut rdna::seal::Evaluation::off(), Some(needs))
+}
+
+fn init_requested<P: rdna::seal::EvaluationPolicy>(
+    queue: &mut rdna::seal::Evaluation<'_, P>,
+    needs: Option<&DeviceNeeds>,
+) -> Result<(), String> {
     // The limit exists only in a build with the `loop-watchdog` feature (default builds translate loops unchanged).
     #[cfg(feature = "loop-watchdog")]
     {
@@ -574,14 +590,19 @@ pub(in crate::gpu) fn init_with_cp_queue<P: rdna::seal::EvaluationPolicy>(
             crate::info!("gpu: loop watchdog limit {n} blocks per invocation (DS_LOOP_LIMIT)");
         }
     }
-    if CTX.get().is_some() {
-        return Ok(());
-    }
+    let existing = || match needs {
+        Some(requested) => match DEVICE_PROFILE.get() {
+            Some((true, profile)) => crate::gpu::native_frame::native_device::verify_existing(profile, requested),
+            _ => Err("native_device_already_started_in_reference_mode"),
+        },
+        None => Ok(()),
+    };
+    if CTX.get().is_some() { return existing().map_err(str::to_owned); }
     // One device per process: the second caller waits here, finds the device made and returns. A failed init leaves `CTX` empty, so the
     // next caller tries again (as before). `init_inner` calls no init, so the lock cannot wait on itself.
     let _one = INIT_ONE.lock();
     if CTX.get().is_some() {
-        return Ok(());
+        return existing().map_err(str::to_owned);
     }
     // Reports a driver call that does not return (every queue waits for init).
     let _ = std::thread::Builder::new().name("vk-init-watchdog".into()).spawn(|| {
@@ -594,7 +615,7 @@ pub(in crate::gpu) fn init_with_cp_queue<P: rdna::seal::EvaluationPolicy>(
             crate::warn!("Vulkan initialization still {} after {} s", INIT_STAGES[k], 10 * s);
         }
     });
-    let r = init_inner(queue);
+    let r = init_inner(queue, needs);
     init_stage(INIT_STAGES.len() as u8 - 1);
     r
 }
@@ -894,6 +915,7 @@ fn native_sparse_buffers_are_independent_of_the_old_renderer() {
 
 fn init_inner<P: rdna::seal::EvaluationPolicy>(
     cp_queue: &mut rdna::seal::Evaluation<'_, P>,
+    native_needs: Option<&DeviceNeeds>,
 ) -> Result<(), String> {
     unsafe {
         init_stage(0);
@@ -954,8 +976,9 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         if validation || labels_on {
             exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
-        // The upscalers' instance extensions (`super::upscale`: XeSS's, Streamline's for DLSS).
-        let up_inst = crate::gpu::upscale::instance_extensions(&inst_exts);
+        // Explicit native requests consume U's declaration. The legacy
+        // startup still asks its SDKs for their instance requirements.
+        let up_inst = if native_needs.is_none() { crate::gpu::upscale::instance_extensions(&inst_exts) } else { Vec::new() };
         for e in &up_inst {
             if !exts.iter().any(|&x| CStr::from_ptr(x) == e.as_c_str()) {
                 exts.push(e.as_ptr());
@@ -1140,7 +1163,12 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             dexts.push(ash::ext::hdr_metadata::NAME.as_ptr());
         }
         // The upscalers' device extensions and features (`super::upscale`).
-        let up_dev = crate::gpu::upscale::device_needs(&instance, pdev);
+        let up_dev = native_needs.cloned().unwrap_or_else(|| crate::gpu::upscale::device_needs(&instance, pdev));
+        for name in &up_dev.extensions {
+            if !dev_has(name) {
+                return Err(format!("native_device_extension_missing: {}", name.to_string_lossy()));
+            }
+        }
         for e in &up_dev.extensions {
             if !dexts.iter().any(|&x| CStr::from_ptr(x) == e.as_c_str()) {
                 dexts.push(e.as_ptr());
@@ -1468,7 +1496,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         // stores. The unit-test runner opts this process into the tool device.
         #[cfg(test)]
         let tool = tool || std::env::var_os("DS_TEST_TABLE_SHADER_OBJECTS").is_some_and(|value| value == "1");
-        let native = !tool && super::native_frame::selected();
+        let native = native_needs.is_some() || !tool && super::native_frame::selected();
         let want_sparse = request_sparse_buffers(native, tool, || super::resident::wanted() || super::fe2::wanted());
         let sparse_buffers = want_sparse && {
             let f = instance.get_physical_device_features(pdev);
@@ -1629,12 +1657,13 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         // `samplerFilterMinmax` (Vulkan 1.2 core): enabled where offered, never required (a min or max FILTER_MODE then refuses `filter_mode_device`).
         let filter_minmax = f12_supported.sampler_filter_minmax != 0;
         SAMPLER_FILTER_MINMAX.store(filter_minmax, std::sync::atomic::Ordering::Relaxed);
-        {
+        let indexing_properties = {
             let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
             instance.get_physical_device_properties2(pdev, &mut p2);
             FILTER_MINMAX_MAPPING.store(p12.filter_minmax_image_component_mapping != 0, std::sync::atomic::Ordering::Relaxed);
-        }
+            p12
+        };
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .sampler_filter_minmax(filter_minmax)
             .sampler_mirror_clamp_to_edge(mirror_clamp)
@@ -1684,7 +1713,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         // (The device's shader binary id, as the offer reports it; the old store's identity is keyed by it.)
         let binary_id: String = offer.report.shader_binary_uuid.map_or_else(|| "none".to_string(), |u| u.iter().map(|b| format!("{b:02x}")).collect());
         // (A native boot has no old pipeline store: no identity, no pipeline binaries, `native_frame::boot`.)
-        let native_boot = !tool && crate::gpu::native_frame::boot::down(crate::gpu::native_frame::boot::Old::PipelineCache);
+        let native_boot = native_needs.is_some() || !tool && crate::gpu::native_frame::boot::down(crate::gpu::native_frame::boot::Old::PipelineCache);
         if !tool && !native_boot {
             crate::gpu::pcache::set_identity(&binary_id, &cache_id);
         }
@@ -1711,7 +1740,24 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
-        crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
+        let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
+        if up_dev.mutable_descriptor || !up_dev.features.is_empty() {
+            let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
+            let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
+            let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut supported = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut supported11).push_next(&mut supported12).push_next(&mut supported13);
+            let mutable_enabled = up_dev.mutable_descriptor && dexts.iter().any(|&ext| {
+                matches!(CStr::from_ptr(ext).to_bytes(), b"VK_EXT_mutable_descriptor_type" | b"VK_VALVE_mutable_descriptor_type")
+            });
+            if mutable_enabled { supported = supported.push_next(&mut mutable); }
+            instance.get_physical_device_features2(pdev, &mut supported);
+            let mut supported_core = supported.features;
+            up_dev.verify(&mut supported_core, &mut supported11, &mut supported12, &mut supported13,
+                mutable_enabled && mutable.mutable_descriptor_type != 0,
+                |name| dexts.iter().any(|&ext| CStr::from_ptr(ext) == name))?;
+            crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
+        }
         // The shader-object device: the tools' (`tool`), the live native frame's (`DS_NATIVE_FRAME=1` with `DS_NATIVE_STORE`,
         // whatever the old native_pass level is) or the old native_pass store's (`old_route`).
         let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
@@ -1722,13 +1768,13 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         if has_m8 {
             dexts.push(maintenance8::NAME.as_ptr());
         }
-        let old_route = !tool && super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot();
-        let direct_boot = direct_boot(tool, live_frame, old_route);
+        let old_route = !native && !tool && super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot();
+        let direct_boot = direct_boot(tool, live_frame || native, old_route);
         let mut direct_features = direct_boot.then(|| direct::Enable::query(&entry, &instance, pdev, dev_has, &features, &props.limits)).flatten();
+        let has_objects = direct_features.is_some();
         if let Some(enabled) = &direct_features {
             enabled.add_extensions(&mut dexts);
         }
-        let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
         let pb_internal_off = pbins && std::env::var("DS_PB_NO_INTERNAL").ok().as_deref() == Some("1");
         if pbins {
             // (The driver's own cache on beside the binaries since 2026-11-21 night: a binary the
@@ -1769,6 +1815,12 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             },
         );
         let device_digest = device_digest(&dci);
+        let enabled = device_digest.as_deref().ok_or("store_device_features_unreadable")?;
+        let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
+        if has_objects {
+            let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut object);
+            instance.get_physical_device_properties2(pdev, &mut all);
+        }
         init_stage(3);
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
         let mem_props = instance.get_physical_device_memory_properties(pdev);
@@ -1776,8 +1828,19 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         crate::gpu::offer::set_shader_offer(offer, &features, &f12, |name| {
             dexts.iter().any(|&ext| CStr::from_ptr(ext).to_bytes() == name.as_bytes())
         }, &float_facts);
-        // The upscalers get the device (Streamline's DLSS starts on a thread of its own).
-        crate::gpu::upscale::device_created(&instance, pdev, &device, qf, qci.iter().find(|q| q.queue_family_index == qf).map_or(1, |q| q.queue_count));
+        let profile = crate::gpu::native_frame::native_device::profile(
+            crate::gpu::offer::shader_current().ok_or("store_shader_offer_unavailable")?.clone(),
+            modes, enabled.into(), up_dev, has_objects.then_some((object.shader_binary_uuid, object.shader_binary_version)),
+            bindless_ok && f12.buffer_device_address != 0 && nonuniform && storage_nonuniform
+                && f12.shader_uniform_texel_buffer_array_non_uniform_indexing != 0
+                && f12.shader_storage_texel_buffer_array_non_uniform_indexing != 0
+                && super::native_frame::bindless::indexed_limits(&props.limits, &indexing_properties),
+        );
+        // NativeOutput starts the SDK for explicit native hosts. The other
+        // route starts it here as before.
+        if native_needs.is_none() {
+            crate::gpu::upscale::device_created(&instance, pdev, &device, qf, qci.iter().find(|q| q.queue_family_index == qf).map_or(1, |q| q.queue_count));
+        }
         // Its command functions go through deferred recording's (`defer`).
         if has_local_read {
             let _ = LOCAL_READ.set(ash::khr::dynamic_rendering_local_read::Device::new(&instance, &device));
@@ -1980,6 +2043,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
                 ctx.limits.max_memory_allocation_count
             );
         }
+        DEVICE_PROFILE.set((native || tool, std::sync::Arc::new(profile))).map_err(|_| "vk_init_twice")?;
         if old_route {
             use super::native_pass::direct::store::{ready, startup::NativeStore};
             let started = ready::begin();
@@ -2002,7 +2066,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         crate::info!("Vulkan memory types: {}", ctx_types());
         // (The live native frame's device is published: its store starts loading now on its own thread, not at the first worker's install. The native
         // boot never reaches `exec::enabled`, whose call is the same start again, a no-op. A tool's device and any other kind: nothing.)
-        if live_frame {
+        if live_frame && native_needs.is_none() {
             crate::gpu::native_frame::live::prefetch_store();
         }
         Ok(())
@@ -3167,7 +3231,11 @@ impl Ctx {
     /// buffer (VK_EXT_external_memory_host): the GPU reads and writes it in place.
     /// The third value is the buffer's GPU address (0 without bufferDeviceAddress).
     pub fn import_host(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
-        self.import_host_mode(ptr, size, usage, false)
+        let (buffer, memory, address, coherent) = self.import_host_mode(ptr, size, usage, false)?;
+        use super::exec::submission_prefix::{C4_CENSUS, C4_IMPORT_NONCOHERENT, C4_IMPORT_TOTAL};
+        if !coherent { C4_CENSUS[C4_IMPORT_NONCOHERENT].fetch_add(1, Ordering::Relaxed); }
+        C4_CENSUS[C4_IMPORT_TOTAL].fetch_add(1, Ordering::Relaxed);
+        Ok((buffer, memory, address))
     }
 
     /// [`Ctx::import_host`] for work whose results the game's CPU reads in place (native frame, live): the import is only
@@ -3176,10 +3244,10 @@ impl Ctx {
     /// vkInvalidateMappedMemoryRanges, and a memory barrier to the HOST stage makes the write available). A type that is
     /// not coherent is refused as `import_not_coherent` and the buffer is not created.
     pub fn import_host_coherent(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
-        self.import_host_mode(ptr, size, usage, true)
+        self.import_host_mode(ptr, size, usage, true).map(|(buffer, memory, address, _)| (buffer, memory, address))
     }
 
-    fn import_host_mode(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags, coherent_only: bool) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
+    fn import_host_mode(&self, ptr: u64, size: u64, usage: vk::BufferUsageFlags, coherent_only: bool) -> Result<(vk::Buffer, vk::DeviceMemory, u64, bool), String> {
         let usage = if self.device_addresses { usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS } else { usage };
         let ext = self.ext_host.as_ref().ok_or("VK_EXT_external_memory_host not available")?;
         let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
@@ -3223,11 +3291,8 @@ impl Ctx {
                 return Err(format!("bind imported buffer: {e}"));
             }
             let va = if self.device_addresses { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf)) } else { 0 };
-            if !self.mem_props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT) {
-                C4_CENSUS[C4_IMPORT_NONCOHERENT].fetch_add(1, Ordering::Relaxed);
-            }
-            C4_CENSUS[C4_IMPORT_TOTAL].fetch_add(1, Ordering::Relaxed);
-            Ok((buf, mem, va))
+            let coherent = self.mem_props.memory_types[ty as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+            Ok((buf, mem, va, coherent))
         }
     }
 

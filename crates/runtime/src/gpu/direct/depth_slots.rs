@@ -527,7 +527,7 @@ impl SlotDraw {
         let bytes = u64::from(index.width);
         if index_count == 0 || index.base == 0 || index.base % bytes != 0
             || first_index.checked_add(index_count).is_none_or(|end| end > index.count)
-            || !crate::gpu::cp::valid(index.base, u64::from(index.count) * bytes)
+            || crate::gpu::native_frame::resource_bindings::guest_memory_range(index.base, u64::from(index.count) * bytes).is_none()
         {
             return Err(Refused::new(SlotRefusal::IndexBounds, "draw.index"));
         }

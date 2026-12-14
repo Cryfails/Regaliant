@@ -41,8 +41,9 @@ use rdna::seal::{Evaluation, EvaluationPolicy};
 use parking_lot::{Mutex, MutexGuard};
 use rdna::translate::{self as tr};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use super::resource::{Batch, Comparison, DescriptorTables, Operation, SamplerPair, TableChange, TableVersion, VersionId};
 
 /// The engine stops by this name when the device lacks what the table needs.
 pub const UNAVAILABLE: &str = "bindless_unavailable";
@@ -57,6 +58,312 @@ pub const BINDING_DIFFERS: &str = "bindless_binding_differs";
 pub const WRITE_FAILED: &str = "bindless_write_failed";
 /// A texel buffer view's format does not support the texel buffer usage of the binding it is made for (`Table::texel`).
 pub const TEXEL_FORMAT_UNSUPPORTED: &str = "bindless_texel_format_unsupported";
+
+const VERSION_UNAVAILABLE: &str = "descriptor_table_version_unavailable";
+
+/// Allocated independently of Vulkan handles, which drivers can recycle.
+static NEXT_TABLE: AtomicU64 = AtomicU64::new(1);
+
+struct PublishedEntry {
+    version: TableVersion,
+    value: Value,
+    proof: EntryProof,
+    readers: Vec<Batch>,
+}
+
+enum EntryProof {
+    View(VersionId),
+    Samplers(Arc<SamplerPair>),
+}
+
+/// One registry of immutable entries. Each key keeps its own last writer so
+/// publishing an unrelated key introduces no new dependency for that reader.
+/// The resource owner consults `retains` before recycling a slot or backing.
+pub(crate) struct VersionedTables {
+    id: u64,
+    generation: u64,
+    current: HashMap<Key, PublishedEntry>,
+    retired: HashMap<(u64, Key), PublishedEntry>,
+    completions: Vec<Batch>,
+    slots: HashMap<Slot, usize>,
+    sources: HashMap<VersionId, usize>,
+}
+
+impl VersionedTables {
+    pub(crate) fn new() -> Result<Self, &'static str> {
+        let id = NEXT_TABLE.fetch_update(SeqCst, SeqCst, |id| id.checked_add(1))
+            .map_err(|_| "descriptor_table_identity_exhausted")?;
+        Ok(Self {
+            id, generation: 0, current: HashMap::new(), retired: HashMap::new(), completions: Vec::new(),
+            slots: HashMap::new(), sources: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn current(&self, key: Key) -> Option<TableVersion> {
+        Some(self.current.get(&key)?.version)
+    }
+
+    fn exact(&self, key: Key, version: TableVersion) -> Option<&PublishedEntry> {
+        self.current.get(&key).filter(|entry| entry.version == version).or_else(|| {
+            self.retired.get(&(version.generation, key)).filter(|entry| entry.version == version)
+        })
+    }
+
+    fn exact_mut(&mut self, key: Key, version: TableVersion) -> Option<&mut PublishedEntry> {
+        if let Some(entry) = self.current.get_mut(&key).filter(|entry| entry.version == version) {
+            Some(entry)
+        } else {
+            self.retired.get_mut(&(version.generation, key)).filter(|entry| entry.version == version)
+        }
+    }
+
+    pub(crate) fn view_source(&self, key: Key, version: TableVersion) -> Option<VersionId> {
+        match self.exact(key, version)?.proof {
+            EntryProof::View(source) => Some(source),
+            EntryProof::Samplers(_) => None,
+        }
+    }
+
+    pub(crate) fn sampler_pair(&self, key: Key, version: TableVersion) -> Option<&SamplerPair> {
+        match &self.exact(key, version)?.proof {
+            EntryProof::View(_) => None,
+            EntryProof::Samplers(pair) => Some(pair),
+        }
+    }
+
+    pub(crate) fn retains(&self, slot: Slot, source: Option<VersionId>) -> bool {
+        self.slots.contains_key(&slot) || source.is_some_and(|id| self.sources.contains_key(&id))
+    }
+
+    /// Pack exactly the version set ordered by I/J into the resolver ABI.
+    /// A failed or incomplete selection must never be enqueued. I supplies
+    /// every reachable candidate when the actual key will be chosen on GPU.
+    pub(crate) fn lookup_words(&self, inputs: &[(Key, TableVersion)]) -> Result<Vec<u32>, &'static str> {
+        if inputs.is_empty() {
+            return Err("descriptor_table_empty");
+        }
+        if inputs.len() > KEY_CAP as usize / 2 {
+            return Err(KEY_TABLE_FULL);
+        }
+        let cap = (inputs.len() * 2).next_power_of_two() as u32;
+        let mut words = vec![0; cap as usize * KEY_ENTRY_DWORDS];
+        let mut index = KeyIndex { mem: &mut words };
+        let mut selected = HashMap::new();
+        let mut live = 0;
+        for &(key, version) in inputs {
+            let entry = self.exact(key, version).ok_or(VERSION_UNAVAILABLE)?;
+            if let Some(previous) = selected.insert(key, version) {
+                if previous != version {
+                    return Err("descriptor_table_conflicting_versions");
+                }
+                continue;
+            }
+            index.insert(&key, entry.value, &mut live)?;
+        }
+        Ok(words)
+    }
+
+    /// Pack the reader's proved versions and pin their resources as one batch.
+    /// Call only after ordering the versions' owner operations against `reader`.
+    pub(crate) fn prepare_lookup(
+        &mut self, inputs: &[(Key, TableVersion)], reader: Batch,
+    ) -> Result<Vec<u32>, &'static str> {
+        let words = self.lookup_words(inputs)?;
+        for &(key, version) in inputs {
+            self.pin(key, version, reader)?;
+        }
+        Ok(words)
+    }
+
+    fn is_complete(completions: &[Batch], batch: Batch) -> bool {
+        completions.iter().any(|done| done.timeline == batch.timeline && done.value >= batch.value)
+    }
+
+    fn entry_complete(completions: &[Batch], entry: &PublishedEntry) -> bool {
+        Self::is_complete(completions, entry.version.owner.batch)
+            && entry.readers.iter().all(|&reader| Self::is_complete(completions, reader))
+    }
+}
+
+/// Record an immutable projection in a resolver-owned transfer destination.
+/// The resolver uses the returned device address and entry count for this lookup.
+///
+/// # Safety
+/// The destination range is available for the entire reader batch, has
+/// TRANSFER_DST and SHADER_DEVICE_ADDRESS usage, and does not alias live words.
+/// `words` comes from `prepare_lookup` and `cb` is recording outside rendering.
+pub(crate) unsafe fn record_lookup(
+    device: &ash::Device, cb: vk::CommandBuffer, buffer: vk::Buffer,
+    offset: u64, length: u64, words: &[u32],
+) -> Result<(u64, u32), &'static str> {
+    let bytes = std::mem::size_of_val(words) as u64;
+    let count = words.len() / KEY_ENTRY_DWORDS;
+    if !words.len().is_multiple_of(KEY_ENTRY_DWORDS) || count < 2 || count > KEY_CAP as usize
+        || !count.is_power_of_two() || !offset.is_multiple_of(4)
+        || offset.checked_add(bytes).is_none_or(|end| end > length)
+    {
+        return Err("descriptor_table_upload_range_invalid");
+    }
+    let base = unsafe { device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+    let address = base.checked_add(offset).filter(|_| base != 0).ok_or("desc_gpu_not_addressed")?;
+    let data = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes as usize) };
+    for (i, block) in data.chunks(65536).enumerate() {
+        unsafe { device.cmd_update_buffer(cb, buffer, offset + i as u64 * 65536, block) };
+    }
+    let barriers = [vk::BufferMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(buffer).offset(offset).size(bytes)];
+    unsafe { device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().buffer_memory_barriers(&barriers)) };
+    Ok((address, count as u32))
+}
+
+impl DescriptorTables for VersionedTables {
+    fn publish_changes(&mut self, owner: Operation, changes: &[TableChange]) -> Result<TableVersion, &'static str> {
+        if owner.batch.value == 0 || Self::is_complete(&self.completions, owner.batch) {
+            return Err("descriptor_table_owner_invalid");
+        }
+        if changes.is_empty() {
+            return Err("descriptor_table_empty");
+        }
+        let generation = self.generation.checked_add(1).ok_or("descriptor_table_generation_exhausted")?;
+        let version = TableVersion { table: self.id, generation, owner };
+        let mut replacements = HashMap::new();
+        let mut add = |key, entry| {
+            if replacements.insert(key, entry).is_some() {
+                Err("descriptor_table_duplicate_change")
+            } else {
+                Ok(())
+            }
+        };
+        for change in changes {
+            match *change {
+                TableChange::View { key, value, source } => {
+                    let kind = match key.purpose {
+                        Purpose::Storage | Purpose::StorageArray => ArrayKind::Storage,
+                        Purpose::Sampler | Purpose::CompareSampler => return Err("descriptor_table_invalid_view"),
+                        _ => ArrayKind::Sampled,
+                    };
+                    if value.index == 0 || value.layout_ok > 1 || source.0 == 0
+                        || array_kind(value.binding) != Some(kind)
+                        || array_dim_class(value.binding) != Some((value.dim, value.class))
+                    {
+                        return Err("descriptor_table_invalid_view");
+                    }
+                    add(key, Some((value, EntryProof::View(source))))?;
+                }
+                TableChange::Samplers(pair) => {
+                    let [ordinary, comparison] = pair.keys()?;
+                    let compare = match pair.comparison {
+                        Comparison::Native(value) | Comparison::Prepared { sampler: value, .. } => value,
+                    };
+                    if [pair.ordinary, compare].iter().any(|value| {
+                        value.binding != tr::BINDLESS_SAMPLERS || value.layout_ok != 1
+                            || value.dim != 0 || value.class != 0
+                    }) {
+                        return Err("sampler_pair_invalid");
+                    }
+                    let pair = Arc::new(pair);
+                    add(ordinary, Some((pair.ordinary, EntryProof::Samplers(Arc::clone(&pair)))))?;
+                    add(comparison, Some((compare, EntryProof::Samplers(pair))))?;
+                }
+                TableChange::RemoveView(key) => {
+                    if matches!(key.purpose, Purpose::Sampler | Purpose::CompareSampler) {
+                        return Err("descriptor_table_invalid_view");
+                    }
+                    add(key, None)?;
+                }
+                TableChange::RemoveSamplers { ordinary, comparison } => {
+                    if ordinary.purpose != Purpose::Sampler || comparison != (Key { purpose: Purpose::CompareSampler, ..ordinary }) {
+                        return Err("sampler_pair_invalid");
+                    }
+                    add(ordinary, None)?;
+                    add(comparison, None)?;
+                }
+            }
+        }
+        for (key, replacement) in replacements {
+            if let Some(old) = self.current.remove(&key) {
+                if !Self::entry_complete(&self.completions, &old) {
+                    self.retired.insert((old.version.generation, key), old);
+                } else {
+                    release_entry(&mut self.slots, &mut self.sources, &old);
+                }
+            }
+            if let Some((value, proof)) = replacement {
+                *self.slots.entry(Slot { binding: value.binding, index: value.index }).or_default() += 1;
+                if let EntryProof::View(source) = proof { *self.sources.entry(source).or_default() += 1; }
+                self.current.insert(key, PublishedEntry { version, value, proof, readers: Vec::new() });
+            }
+        }
+        self.generation = generation;
+        Ok(version)
+    }
+
+    fn pin(&mut self, key: Key, version: TableVersion, until: Batch) -> Result<(), &'static str> {
+        if until.value == 0 || Self::is_complete(&self.completions, until) {
+            return Err("descriptor_table_reader_invalid");
+        }
+        let entry = self.exact(key, version).ok_or(VERSION_UNAVAILABLE)?;
+        let partner = match &entry.proof {
+            EntryProof::View(_) => None,
+            EntryProof::Samplers(pair) => {
+                let purpose = if key == pair.key { Purpose::CompareSampler } else { Purpose::Sampler };
+                Some(Key { purpose, ..pair.key })
+            }
+        };
+        if until.timeline != version.owner.batch.timeline || until.value > version.owner.batch.value {
+            if let Some(partner) = partner {
+                let other = self.exact_mut(partner, version).ok_or(VERSION_UNAVAILABLE)?;
+                note_completion(&mut other.readers, until);
+            }
+            let entry = self.exact_mut(key, version).ok_or(VERSION_UNAVAILABLE)?;
+            note_completion(&mut entry.readers, until);
+        }
+        Ok(())
+    }
+
+    fn completed(&mut self, signal: Batch) -> Result<(), &'static str> {
+        if signal.value == 0 {
+            return Err("descriptor_table_completion_invalid");
+        }
+        if !note_completion(&mut self.completions, signal) { return Ok(()); }
+        self.retired.retain(|_, entry| {
+            if Self::entry_complete(&self.completions, entry) {
+                release_entry(&mut self.slots, &mut self.sources, entry);
+                false
+            } else {
+                true
+            }
+        });
+        Ok(())
+    }
+}
+
+fn release_entry(slots: &mut HashMap<Slot, usize>, sources: &mut HashMap<VersionId, usize>, entry: &PublishedEntry) {
+    fn release<K: Eq + std::hash::Hash>(counts: &mut HashMap<K, usize>, key: K) {
+        let std::collections::hash_map::Entry::Occupied(mut occupied) = counts.entry(key) else {
+            unreachable!("published descriptor reference was not retained")
+        };
+        if *occupied.get() == 1 { occupied.remove(); } else { *occupied.get_mut() -= 1; }
+    }
+    release(slots, Slot { binding: entry.value.binding, index: entry.value.index });
+    if let EntryProof::View(source) = entry.proof { release(sources, source); }
+}
+
+fn note_completion(batches: &mut Vec<Batch>, signal: Batch) -> bool {
+    if let Some(previous) = batches.iter_mut().find(|b| b.timeline == signal.timeline) {
+        if previous.value >= signal.value { return false; }
+        previous.value = signal.value;
+    } else {
+        batches.push(signal);
+    }
+    true
+}
 
 /// The fixed push constant range every program's layout has, vertex, fragment and compute stages alike:
 /// `{sgpr base of the vertex or compute stage u32, of the pixel stage u32, seq u32, queue u32, ring address u64, device address of
@@ -783,6 +1090,10 @@ pub struct Table {
     /// The view and descriptor layout of each image slot.
     slot_meta: HashMap<Slot, (ViewInfo, vk::ImageLayout)>,
     by_image: HashMap<vk::Image, Vec<Slot>>,
+    // Accessed by ordered native consumers. The replay ABI above remains
+    // available to the single-stream reference runner during integration.
+    versions: VersionedTables,
+    version_retired_slots: Vec<Slot>,
 }
 
 // The mapped pointer is used behind the table's lock only.
@@ -1601,6 +1912,10 @@ fn device_table_sizes(c: &crate::gpu::vk::Ctx) -> Vec<u32> {
         let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
         unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut all) };
     }
+    sizes_for_limits(&p12)
+}
+
+fn sizes_for_limits(p12: &vk::PhysicalDeviceVulkan12Properties<'_>) -> Vec<u32> {
     let all = u64::from(p12.max_per_stage_update_after_bind_resources) / 4;
     let budget = |set: u32, stage: u32| (u64::from(set.min(stage)) / 2).min(all);
     table_sizes(
@@ -1609,17 +1924,67 @@ fn device_table_sizes(c: &crate::gpu::vk::Ctx) -> Vec<u32> {
     )
 }
 
+pub(crate) fn indexed_limits(
+    limits: &vk::PhysicalDeviceLimits, properties: &vk::PhysicalDeviceVulkan12Properties<'_>,
+) -> bool {
+    let sizes = sizes_for_limits(properties);
+    let counts = sizes.iter().enumerate().fold([0u64; 3], |mut counts, (binding, &size)| {
+        let (_, kind) = tr::bindless_binding_shape(binding as u32).expect("bindless binding");
+        counts[kind as usize] += u64::from(size);
+        counts
+    });
+    let [samplers, sampled, storage] = counts;
+    let fits = |have: u32, need: u64| u64::from(have) >= need;
+    fits(properties.max_descriptor_set_update_after_bind_sampled_images, sampled)
+        && fits(properties.max_per_stage_descriptor_update_after_bind_sampled_images, sampled)
+        && fits(properties.max_descriptor_set_update_after_bind_storage_images, storage)
+        && fits(properties.max_per_stage_descriptor_update_after_bind_storage_images, storage)
+        && fits(properties.max_descriptor_set_update_after_bind_samplers, samplers)
+        && fits(properties.max_per_stage_descriptor_update_after_bind_samplers, samplers)
+        && fits(properties.max_per_stage_update_after_bind_resources, samplers + sampled + storage)
+        && fits(properties.max_update_after_bind_descriptors_in_all_pools, samplers + sampled + storage)
+        && fits(limits.max_sampler_allocation_count, samplers)
+        && limits.max_bound_descriptor_sets >= 2
+}
+
 /// The descriptor set layout of the table, which every program's pipeline layout has as set 0.
 pub fn set_layout() -> Result<vk::DescriptorSetLayout, String> {
     table().map(|t| t.layout)
 }
 
 impl Table {
+    pub(crate) fn current_version(&self, key: Key) -> Option<TableVersion> {
+        self.versions.current(key)
+    }
+
+    pub(crate) fn view_source(&self, key: Key, version: TableVersion) -> Option<VersionId> {
+        self.versions.view_source(key, version)
+    }
+
+    /// The exact paired form selected by Q. I pins the compatible image
+    /// version alongside the two sampler slots before recording the lookup.
+    pub(crate) fn sampler_pair(&self, key: Key, version: TableVersion) -> Option<&SamplerPair> {
+        self.versions.sampler_pair(key, version)
+    }
+
+    /// The view/backing owner checks this before destroying a view or freeing
+    /// its backing. Only J may advance the completion values for their readers.
+    pub(crate) fn retains_version(&self, slot: Slot, source: Option<VersionId>) -> bool {
+        self.versions.retains(slot, source)
+    }
+
+    pub(crate) fn prepare_lookup(
+        &mut self, inputs: &[(Key, TableVersion)], reader: Batch,
+    ) -> Result<Vec<u32>, &'static str> {
+        self.versions.prepare_lookup(inputs, reader)
+    }
+
     fn create() -> Result<Table, String> {
         if let Some(missing) = crate::gpu::vk::bindless_missing() {
             return Err(format!("{UNAVAILABLE}: {missing}"));
         }
         let c = ctx();
+        let versions = VersionedTables::new().map_err(str::to_owned)?;
         // The limits the table's sizes must fit (Vulkan: maxDescriptorSetUpdateAfterBind*, maxPerStageDescriptorUpdateAfterBind*).
         let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
         {
@@ -1650,16 +2015,7 @@ impl Table {
             slots.push(Slots::new(n));
         }
         let samplers = u64::from(tr::BINDLESS_SAMPLER_SLOTS);
-        let fits = |have: u32, need: u64| u64::from(have) >= need;
-        if !fits(p12.max_descriptor_set_update_after_bind_sampled_images, sampled)
-            || !fits(p12.max_per_stage_descriptor_update_after_bind_sampled_images, sampled)
-            || !fits(p12.max_descriptor_set_update_after_bind_storage_images, storage)
-            || !fits(p12.max_per_stage_descriptor_update_after_bind_storage_images, storage)
-            || !fits(p12.max_descriptor_set_update_after_bind_samplers, samplers)
-            || !fits(p12.max_per_stage_descriptor_update_after_bind_samplers, samplers)
-            || !fits(c.limits.max_sampler_allocation_count, samplers)
-            || c.limits.max_bound_descriptor_sets < 2
-        {
+        if !indexed_limits(&c.limits, &p12) {
             return Err(format!(
                 "{UNAVAILABLE}: limits (sampled images {sampled}, storage images {storage}, samplers {samplers}) past the device's update-after-bind limits"
             ));
@@ -1735,6 +2091,8 @@ impl Table {
                 keys_of: HashMap::new(),
                 slot_meta: HashMap::new(),
                 by_image: HashMap::new(),
+                versions,
+                version_retired_slots: Vec::new(),
             };
             t.write_nulls();
             Ok(t)
@@ -1815,7 +2173,9 @@ impl Table {
         let idle: Vec<_> = self
             .texels
             .iter()
-            .filter(|(_, (_, s))| texel_idle(self.slots[s.binding as usize].last_used(s.index), now))
+            .filter(|(_, (_, s))| {
+                texel_idle(self.slots[s.binding as usize].last_used(s.index), now) && !self.versions.retains(*s, None)
+            })
             .map(|(k, _)| *k)
             .collect();
         for k in idle {
@@ -2211,7 +2571,11 @@ impl Table {
                 }
             }
         }
-        self.slots[slot.binding as usize].release(slot.index);
+        if self.versions.retains(slot, None) {
+            self.version_retired_slots.push(slot);
+        } else {
+            self.slots[slot.binding as usize].release(slot.index);
+        }
     }
 
     /// Slots of an array that are handed out and not released.
@@ -2276,6 +2640,48 @@ impl Table {
         rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
         let waiting = self.doomed_views.len();
         format!("bindless arrays: {}; texel views waiting to be destroyed {waiting}", rows.into_iter().map(|r| r.2).collect::<Vec<_>>().join(", "))
+    }
+}
+
+impl DescriptorTables for Table {
+    fn publish_changes(&mut self, owner: Operation, changes: &[TableChange]) -> Result<TableVersion, &'static str> {
+        for change in changes {
+            match change {
+                TableChange::View { value, .. } => {
+                    if !self.slot_meta.contains_key(&Slot { binding: value.binding, index: value.index }) {
+                        return Err("desc_gpu_image_unregistered");
+                    }
+                }
+                TableChange::Samplers(pair) => {
+                    let compare = match pair.comparison {
+                        Comparison::Native(value) | Comparison::Prepared { sampler: value, .. } => value,
+                    };
+                    let next = self.slots[tr::BINDLESS_SAMPLERS as usize].next;
+                    if [pair.ordinary, compare].iter().any(|value| value.index == 0 || value.index >= next) {
+                        return Err("desc_gpu_sampler_unregistered");
+                    }
+                }
+                TableChange::RemoveView(_) | TableChange::RemoveSamplers { .. } => {}
+            }
+        }
+        self.versions.publish_changes(owner, changes)
+    }
+
+    fn pin(&mut self, key: Key, version: TableVersion, until: Batch) -> Result<(), &'static str> {
+        self.versions.pin(key, version, until)
+    }
+
+    fn completed(&mut self, signal: Batch) -> Result<(), &'static str> {
+        self.versions.completed(signal)?;
+        self.version_retired_slots.retain(|&slot| {
+            if self.versions.retains(slot, None) {
+                true
+            } else {
+                self.slots[slot.binding as usize].release(slot.index);
+                false
+            }
+        });
+        Ok(())
     }
 }
 

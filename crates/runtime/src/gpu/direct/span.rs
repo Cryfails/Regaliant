@@ -735,10 +735,14 @@ impl Parse<'_> {
                 let Some(member) = self.next_member() else { return };
                 let Some((_, _, width)) = member.index else { return self.stop(Refusal::SpanStateUnread, None) };
                 if self.checked {
-                    let Some(word) = member.index_word else {
-                        return self.stop(Refusal::SpanStateUnread, Some((Kind::Uc, index)));
-                    };
-                    if word != value { return self.stop(Refusal::SpanStateDiffers, Some((Kind::Uc, index))); }
+                    // The sealed packet supplies the actual word. A run that
+                    // only proves the width can consume a width-only write.
+                    // Other fields still require the run's full word to agree.
+                    match member.index_word {
+                        Some(word) if word != value => return self.stop(Refusal::SpanStateDiffers, Some((Kind::Uc, index))),
+                        None if value & !3 != 0 => return self.stop(Refusal::SpanStateUnread, Some((Kind::Uc, index))),
+                        _ => {}
+                    }
                     if value & !0x40c3 != 0 { return self.unowned(Kind::Uc, index); }
                 }
                 if crate::gpu::desc::index_element_width(value).map(|bytes| bytes * 8) != Some(width) {
@@ -1019,7 +1023,8 @@ mod tests {
             (set(op::SET_CONTEXT_REG, 0x10200, &[0]), None, Refusal::SpanStateUnowned),
             (set(op::SET_CONTEXT_REG, 0x1fff, &[0, 0]), None, Refusal::SpanStateUnowned),
             (instances(0), None, Refusal::NumInstancesZero),
-            (index_type(0), None, Refusal::SpanStateUnread),
+            (index_type(0x40), None, Refusal::SpanStateUnread),
+            (index_type(1), None, Refusal::SpanStateDiffers),
             (index_type(0x40), Some(0), Refusal::SpanStateDiffers),
             (vec![2 << 30], None, Refusal::PacketConsumedUnchecked),
         ] {
@@ -1027,6 +1032,9 @@ mod tests {
             assert_eq!(checked(&layout, index_word, Some(0), &mut record).unwrap_err().reason, expected);
             assert!(!record.staged());
         }
+        let width = layout(&[set(op::SET_UCONFIG_REG_INDEX, 2 << 28 | REG_VGT_INDEX_TYPE, &[0])], &[]);
+        checked(&width, None, Some(0), &mut record).unwrap();
+        assert!(record.ops().contains(&Op::Reg { space: Space::Uc, index: REG_VGT_INDEX_TYPE, value: 0 }));
         let mut dispatch = set_base(2, 0x9000);
         dispatch[0] |= 2;
         let stream = layout(&[set_base(1, BASE), dispatch, index_type(0), set(op::SET_CONTEXT_REG, 0x200, &[0])], &[]);

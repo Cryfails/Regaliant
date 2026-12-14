@@ -1,9 +1,9 @@
 //! The store's own pipeline layout facts: the push constant range and the descriptor set layout a
 //! program's translations need (`push_ranges`, `layout`). They come from our translator's output
 //! (`Output::bindings`, `Output::sgpr_pc`) and nothing else, so the store neither calls the old
-//! core's exec module nor reads any state of it. `Sources::check` compares `layout`'s result with
-//! the record; the record writer (`capture.rs`) still uses `exec::draw::a7_layout`, and the tests
-//! here hold the two equal.
+//! core's exec module nor reads any state of it. The record writer uses `layout` and
+//! `Sources::check` compares its result with the record. The tests keep the reference
+//! executor's shared layout forms compatible.
 
 use super::Binding;
 use crate::gpu::shaders::Translated;
@@ -87,7 +87,7 @@ fn descriptor(kind: BindingKind, bindless: bool) -> Option<(vk::DescriptorType, 
 /// layout flags (`push`: push descriptors), whether either stage reads its SGPR data offset from
 /// the push constants, and the descriptor bindings (the vertex stage's first, then the pixel
 /// stage's, each in the translation's order, with their stage flags).
-pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u32, bool, Vec<Binding>) {
+pub(in crate::gpu::native_pass::direct) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u32, bool, Vec<Binding>) {
     layout_out_for(vs.spec.stage, (&vs.out, vs.spec.bindless), ps.map(|p| (&p.out, p.spec.bindless)), push)
 }
 

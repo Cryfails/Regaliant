@@ -1724,7 +1724,7 @@ fn program(
         Some(sample) => Some(stage(sample)?),
         None => None,
     };
-    let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&stages.vs.tr, stages.ps.as_ref().map(|s| s.tr.as_ref()), key.push);
+    let (flags, sgpr_pc, bindings) = super::store::layout::layout(&stages.vs.tr, stages.ps.as_ref().map(|s| s.tr.as_ref()), key.push);
     let store_id = native_vs.and_then(|vs| {
         let pixel = ps.as_ref().map(|(_, native)| *native).transpose()?;
         if let Some((registered, (saved, _))) = pixel.zip(ps.as_ref()) {

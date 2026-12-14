@@ -87,6 +87,25 @@ fn stage1b_upscaler_features_reach_the_exact_store_identity() {
     }
 }
 
+#[test]
+fn native_device_digest_tracks_enabled_sampler_anisotropy() {
+    let profile = |anisotropy| {
+        let core = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(anisotropy);
+        let enabled = digest_of(&vk::DeviceCreateInfo::default().enabled_features(&core)).unwrap();
+        let mut report = crate::gpu::offer::Report::everything();
+        report.features.sampler_anisotropy = anisotropy;
+        crate::gpu::native_frame::native_device::profile(
+            crate::gpu::offer::Offer::from_report(report), crate::gpu::offer_modes::Modes::NONE,
+            enabled.into(), Default::default(), None, false,
+        )
+    };
+    let supported = profile(true);
+    assert!(supported.offer.report.features.sampler_anisotropy);
+    let identity = supported.identity().unwrap();
+    assert_eq!(profile(false).require_store(&identity), Err("store_device_identity_mismatch"));
+    assert_eq!(profile(true).require_store(&identity), Ok(()));
+}
+
 /// The sTypes of a chain, in chain order.
 fn types(dci: &vk::DeviceCreateInfo<'_>) -> Vec<i32> {
     let mut out = vec![];

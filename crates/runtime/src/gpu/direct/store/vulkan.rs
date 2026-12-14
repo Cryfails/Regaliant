@@ -16,18 +16,17 @@ pub(in crate::gpu::native_pass::direct) use crate::gpu::native_frame::resource::
 
 impl Identity {
     pub fn query(c: &runtime_vk::Ctx) -> Result<Self, &'static str> {
-        let enabled = c.device_digest.as_deref().ok_or("store_device_features_unreadable")?;
-        let offer = crate::gpu::offer::shader_current().ok_or("store_shader_offer_unavailable")?;
-        let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
-        let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut object);
-        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut all) };
-        let props = all.properties;
-        if object.shader_binary_uuid == [0; vk::UUID_SIZE] {
+        let profile = runtime_vk::device_profile()?;
+        if c.device_digest.as_deref() != Some(&*profile.enabled) {
+            return Err("store_device_features_unreadable");
+        }
+        if !matches!(profile.shaders, crate::gpu::native_frame::resource::ShaderBackend::Objects { .. }) {
             return Err("store_shader_binary_uuid_unavailable");
         }
-        Ok(Self::from_properties(&props, &object, crate::gpu::offer_modes::current().digest_bits(), offer, enabled))
+        profile.identity()
     }
 
+    #[cfg(test)]
     fn from_properties(
         props: &vk::PhysicalDeviceProperties,
         object: &vk::PhysicalDeviceShaderObjectPropertiesEXT<'_>,
@@ -102,6 +101,8 @@ pub(crate) struct PreparedObjects {
     pub(crate) bindless_layout: vk::DescriptorSetLayout,
     /// `[bindless set, set_layout]`; a program that is not bindless has the second only.
     layouts: [vk::DescriptorSetLayout; 2],
+    /// The exact ranges used to create `pipeline_layout`.
+    push_ranges: &'static [vk::PushConstantRange],
 }
 
 impl PreparedObjects {
@@ -111,13 +112,14 @@ impl PreparedObjects {
         push: bool, sgpr_pc: bool,
     ) -> Self {
         let none = vk::DescriptorSetLayout::null();
-        Self { shaders, set_layout, pipeline_layout, layout_generation, push, sgpr_pc, bindless: false, bindless_layout: none, layouts: [none, set_layout] }
+        let push_ranges = super::layout::push_ranges_of(sgpr_pc, false);
+        Self { shaders, set_layout, pipeline_layout, layout_generation, push, sgpr_pc, bindless: false, bindless_layout: none, layouts: [none, set_layout], push_ranges }
     }
 
     pub(crate) fn interface<'a>(&'a self) -> Interface<'a> {
         Interface {
             set_layouts: if self.bindless { &self.layouts[..1] } else { &self.layouts[1..] },
-            push_ranges: if self.bindless { crate::gpu::native_frame::bindless::push_range() } else { ranges(self.sgpr_pc) },
+            push_ranges: self.push_ranges,
             layout_generation: self.layout_generation,
         }
     }
@@ -219,9 +221,10 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     };
     let both = [bindless_layout, set_layout];
     let own = [set_layout];
+    let push_ranges = if bindless { crate::gpu::native_frame::bindless::push_range() } else { ranges(program.sgpr_pc) };
     let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(if bindless { &both[..1] } else { &own })
-        .push_constant_ranges(if bindless { crate::gpu::native_frame::bindless::push_range() } else { ranges(program.sgpr_pc) });
+        .push_constant_ranges(push_ranges);
     let pipeline_layout = match unsafe { c.device.create_pipeline_layout(&info, None).map_err(vk_lost("vkCreatePipelineLayout")) } {
         Ok(layout) => layout,
         Err(e) => {
@@ -232,7 +235,7 @@ fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjec
     Ok(PreparedObjects {
         shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
         set_layout, pipeline_layout, layout_generation: 0, push: program.push, sgpr_pc: program.sgpr_pc,
-        bindless, bindless_layout, layouts: both,
+        bindless, bindless_layout, layouts: both, push_ranges,
     })
 }
 

@@ -182,12 +182,14 @@ pub(in crate::gpu) fn stop_stamp_for_replay() {
 }
 
 /// The armed window's epoch (0: none), for `gpu::native_frame`, which counts its own flips.
+#[inline]
 pub(crate) fn armed_epoch() -> u64 {
-    EPOCH.load(Ordering::Acquire) & EPOCH_NUMBER
+    if super::VALIDATION_BUILD { EPOCH.load(Ordering::Acquire) & EPOCH_NUMBER } else { 0 }
 }
 
 /// The armed window: its epoch, label and length in flips (`gpu::native_frame` reports its NFRAME rows for it).
 pub(crate) fn armed_window() -> Option<(u64, &'static str, usize)> {
+    if !super::VALIDATION_BUILD { return None; }
     CONTROL.lock().active.as_ref().map(|window| (window.epoch, window.label, window.intervals))
 }
 
@@ -1527,8 +1529,13 @@ const SHADOW_ONLY: &str =
 /// the acceptance clock belongs to the old command processor and never advances without it.
 static SHADOW_CLOCK: AtomicBool = AtomicBool::new(false);
 
+#[inline]
+pub(in crate::gpu) fn shadow_active() -> bool {
+    super::VALIDATION_BUILD && SHADOW_CLOCK.load(Ordering::Acquire)
+}
+
 fn window_clock() -> u64 {
-    clock_from(SHADOW_CLOCK.load(Ordering::Acquire), super::super::native_frame::flipstats::flip_no, flightrec::accepted_sequence)
+    clock_from(shadow_active(), super::super::native_frame::flipstats::flip_no, flightrec::accepted_sequence)
 }
 
 fn clock_from(native: bool, native_flips: impl FnOnce() -> u64, accepted: impl FnOnce() -> u64) -> u64 {
@@ -1702,8 +1709,9 @@ pub(super) fn shadow_ready() {
 
 /// The host loop's tick (`main.rs`, every 250 ms): reports a window whose flips passed, then arms the next one.
 /// No control command takes part.
+#[inline]
 pub(crate) fn shadow_tick() {
-    if !SHADOW_CLOCK.load(Ordering::Acquire) {
+    if !shadow_active() {
         return;
     }
     let flip = window_clock();

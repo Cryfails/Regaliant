@@ -6,6 +6,11 @@
 //! logged, and `DS_TITLEFIX=0` turns them all off (to investigate the
 //! underlying problem).
 
+use crate::engine::ReadbackCallbacks;
+use crate::gpu::native_frame::{
+    diagnostic_host,
+    resource::{HleCallback, Observation},
+};
 use crate::gpu::native_observe::{self as obs, group, visibility as vis};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,6 +28,8 @@ enum Change {
     Insert { at: usize, code: fn(counter: u64) -> Vec<u8> },
     /// A production insert that also observes the displaced comparison on a test boot.
     ObserveDepth { at: usize },
+    /// A single hook for the game's wait and the optional readback witnesses.
+    Readback,
     /// A host function called with the registers before the instructions
     /// `at` bytes into `from` (`patch::Patcher::hook`).
     Hook { at: usize, handler: HookHandler },
@@ -624,30 +631,13 @@ const FIXES: &[Fix] = &[
     // cmp dword ptr [rdi+1Ch],1Fh`: rdi the V#, esi the size, rdx the
     // destination, ecx the offset; the `je` after reads the cmp's flags).
     Fix {
-        name: "engine map (readback census)",
-        offset: 0x909970,
-        from: (6, 0x46dff7a8af79963b),
-        change: Change::Observe {
-            at: 0,
-            group: group::VISIBILITY,
-            handler: crate::engine::rb_observe_hook,
-            legacy: Some(LegacyHook { handler: crate::engine::rb_census_hook, only_with: Some("DS_RB_CENSUS") }),
-        },
-        kind: "engine map (read only)",
-        why: "the port counts the engine's readbacks of GPU memory by caller and allocator (census)",
-        only_with: Some("@native_observe"),
-    },
-    // ... and in a live boot (the live engine, no observation, no census) the same entry holds the rule for a CPU read of GPU output
-    // (`engine::rb_live_hook`): the read is answered after the readers have taken every earlier submission and the range's writers are
-    // done, and a read of output whose writer was refused or skipped stops the session with the writer named.
-    Fix {
         name: "engine readback of GPU output after its writers (live)",
         offset: 0x909970,
         from: (6, 0x46dff7a8af79963b),
-        change: Change::Hook { at: 0, handler: crate::engine::rb_live_hook },
+        change: Change::Readback,
         kind: "live engine (CPU read rule)",
         why: "a CPU read of GPU output is answered only after the GPU work that writes it has run; output whose work did not run is a named stop",
-        only_with: Some("@live_reads"),
+        only_with: None,
     },
     // A static model section's hand-off of a mesh item to the GPU-driven batches
     // (eboot+0xa21e10) at its program check (`mov rax,[rbx+20h]; cmp dword ptr [rax+3D8h],4`,
@@ -922,14 +912,6 @@ fn selected(predicate: Option<&str>) -> bool {
         None => match n.strip_prefix('@') {
             Some("native_observe") => crate::gpu::native_observe::boot_level() != 0,
             Some("tex_chunk_mark") => crate::gpu::tune::tex_chunk_mark() != 0,
-            // A live engine is asked for (native frame and a shader store) and nothing else holds the readback helper's entry: the
-            // observation and the census hooks there make the same check themselves.
-            Some("live_reads") => {
-                crate::gpu::native_frame::selected()
-                    && crate::gpu::native_frame::live::requested()
-                    && crate::gpu::native_observe::boot_level() == 0
-                    && std::env::var_os("DS_RB_CENSUS").is_none()
-            }
             Some(_) => false,
             None => match n.split_once('=') {
                 Some((k, value)) => std::env::var(k).ok().as_deref() == Some(value),
@@ -964,9 +946,7 @@ extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
 }
 
 extern "sysv64" fn cb_init_dispatch(regs: *const u64, flags: u32) {
-    if crate::gpu::native_pass::handover::init_active() {
-        crate::engine::handover_cb_init(regs, 0);
-    }
+    crate::engine::handover_cb_init(regs, 0);
     if flags & 1 != 0 && obs::history(group::HISTORY) {
         crate::engine::observe_cb_init(regs, 0);
     }
@@ -1171,7 +1151,8 @@ mod observe_tests {
                 tramp: &mut trampoline, tramp_used: 0, hook_allocator: None, native_arena: None,
             };
             let prepared = crate::gpu::native_pass::requested_at_boot();
-            let (expected, installed) = apply_title_fixes(&mut patcher, &[], &FIXES, false, prepared, prepared);
+            let strict = crate::gpu::native_pass::strict_hooks_at_boot();
+            let (expected, installed) = apply_title_fixes(&mut patcher, &[], &FIXES, false, prepared, strict);
             assert!(expected > 0);
             assert_eq!(installed, 0);
             return;
@@ -1180,17 +1161,19 @@ mod observe_tests {
         // The libtest filter omits the binary crate's name.
         let (_, test) = TEST.split_once("::").unwrap();
         let exe = std::env::current_exe().unwrap();
-        for hooks in ["1", "0"] {
+        for (native_frame, hooks, exits) in [("0", "1", true), ("0", "0", false), ("1", "1", false)] {
             let result = std::process::Command::new(&exe)
                 .args(["--exact", test, "--nocapture"])
                 .env(CHILD, "1")
+                .env("DS_NATIVE_FRAME", native_frame)
+                .env_remove("DS_NATIVE_SHADOW")
                 .env_remove("DS_NATIVE_PASS")
                 .env("DS_NATIVE_PASS_HOOKS", hooks)
                 .output().unwrap();
             let stderr = String::from_utf8_lossy(&result.stderr);
             let first = " E: title fix 'collision mesh unload keeps a slot index': unexpected bytes at eboot+0xd5372 (another title version?); not applied";
             assert!(stderr.contains(first), "{stderr}");
-            if hooks == "1" {
+            if exits {
                 assert_eq!(result.status.code(), Some(crate::EXIT_START as i32));
                 assert_eq!(stderr.lines().filter(|line| line.contains(" E: title fix ")).count(), 1, "{stderr}");
             } else {
@@ -1453,15 +1436,17 @@ fn install_native_pass_fam2_rows(p: &mut crate::patch::Patcher, ranges: &[(u64, 
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
-    let observe_boot = crate::gpu::native_observe::boot_level() != 0;
+    let observe_boot = diagnostic_host::admits(HleCallback::Observer(Observation::LifetimeRow), || {
+        crate::gpu::native_observe::boot_level() != 0
+    });
     let native_boot = crate::gpu::native_pass::requested_at_boot();
-    let stop_on_failure = std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
+    let stop_on_failure = crate::gpu::native_pass::strict_hooks_at_boot();
     if observe_boot {
         vis::set_title_image(p.base, p.image.len() as u64);
     }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
-        crate::gpu::native_pass::memory::reserve(false, || 0);
         if native_boot {
+            crate::gpu::native_pass::memory::reserve(false, || 0);
             title_fix_failure(stop_on_failure, format_args!(
                 "title fixes off (DS_TITLEFIX=0) reason=\"native pass requires title fixes\""
             ));
@@ -1469,6 +1454,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         if observe_boot {
             let sites = FIXES.iter().filter_map(|f| match &f.change {
                 Change::Observe { at, .. } | Change::ObserveShared { at, .. } | Change::ObserveDepth { at } => Some(native_site(p, f, *at, false)),
+                Change::Readback => Some(native_site(p, f, 0, false)),
                 Change::Hook { at, .. } if vis::walk_site(f.offset as u64) => Some(native_site(p, f, *at, false)),
                 _ => None,
             }).collect();
@@ -1484,7 +1470,10 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     if observe_boot {
         crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
     }
-    let shared_cb_init = observe_boot || selected(Some("DS_KCO"));
+    let cb_init_census = diagnostic_host::admits(HleCallback::Observer(Observation::CommandBufferInitWitness), || {
+        selected(Some("DS_KCO"))
+    });
+    let shared_cb_init = observe_boot || cb_init_census;
     let native = native_boot.then(|| prepare_native_pass(p.image_view(), shared_cb_init));
     let rejected = usize::from(native.as_ref().is_some_and(Result::is_err));
     install_title_then_native(p, |p| apply_title_fixes(p, ranges, &FIXES, observe_boot, native_boot, stop_on_failure),
@@ -1493,8 +1482,10 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             Ok(plan) => install_native_pass(p, ranges, plan, stop_on_failure || crate::gpu::native_pass::shadow_requested()),
             Err((rva, reason)) => crate::gpu::native_pass::reject_site(rva, reason),
         }), rejected);
-    crate::gpu::native_pass::memory::reserve(false, || 0);
-    crate::gpu::native_pass::finish_startup_handover();
+    if native_boot {
+        crate::gpu::native_pass::memory::reserve(false, || 0);
+        crate::gpu::native_pass::finish_startup_handover();
+    }
     // The idle job workers' sleep needs all three of its hooks.
     if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
         crate::jobidle::enable();
@@ -1546,8 +1537,14 @@ fn apply_title_fixes(
     observe_boot: bool, native_boot: bool, stop_on_failure: bool,
 ) -> (usize, usize) {
     let mut sites = Vec::new();
+    let native_frame = crate::gpu::native_frame::selected();
+    let live_readback = native_frame && crate::gpu::native_frame::live::requested();
+    let readback_census = diagnostic_host::admits(HleCallback::Observer(Observation::ReadbackObservation), || {
+        selected(Some("DS_RB_CENSUS"))
+    });
+    let readback = ReadbackCallbacks::new(live_readback, readback_census, observe_boot).hook();
     let depth_diagnostic = std::env::var_os("DS_CULLREAD_DIAG").is_some();
-    let (depth_wait, legacy_depth_diagnostic) = depth_fixes(crate::gpu::native_frame::selected(), depth_diagnostic);
+    let (depth_wait, legacy_depth_diagnostic) = depth_fixes(native_frame, depth_diagnostic);
     if depth_diagnostic && !legacy_depth_diagnostic {
         crate::info!("cullread_diag_needs_old_core: using the native depth wait");
     }
@@ -1556,14 +1553,27 @@ fn apply_title_fixes(
     let mut planned = Vec::new();
     for (i, f) in table.iter().enumerate() {
         let (observe, legacy, site) = match &f.change {
+            Change::Readback => {
+                (observe_boot, readback.is_some(), observe_boot.then(|| native_site(p, f, 0, live_readback || readback_census)))
+            }
             Change::ObserveDepth { at } => {
                 let site = observe_boot.then(|| native_site(p, f, *at, depth_wait));
                 (observe_boot && depth_wait, depth_wait, site)
             }
             Change::Hook { .. } if f.only_with == Some("DS_CULLREAD_DIAG") => (false, legacy_depth_diagnostic, None),
+            Change::Hook { .. } if f.only_with == Some("DS_ALLOC_CENSUS") => {
+                let census = diagnostic_host::admits(HleCallback::Observer(Observation::AllocationWitness), || selected(f.only_with));
+                (false, census, None)
+            }
             Change::Observe { at, legacy, .. } | Change::ObserveShared { at, legacy, .. } => {
                 let observe = observe_boot && selected(f.only_with);
-                let legacy = legacy.as_ref().is_some_and(|h| selected(h.only_with));
+                let legacy = legacy.as_ref().is_some_and(|h| {
+                    if h.only_with == Some("DS_KCO") {
+                        diagnostic_host::admits(HleCallback::Observer(Observation::CommandBufferInitWitness), || selected(h.only_with))
+                    } else {
+                        selected(h.only_with)
+                    }
+                });
                 let site = observe_boot.then(|| native_site(p, f, *at, legacy));
                 (observe, legacy, site)
             }
@@ -1609,6 +1619,18 @@ fn apply_title_fixes(
             }
             result
         } else { match &f.change {
+            Change::Readback => {
+                let (handler, flags) = readback.expect("selected readback hook");
+                let rva = f.offset as u64;
+                let handler = handler as usize as u64;
+                if observe && (live_readback || readback_census) {
+                    p.hook_native_shared(rva, ranges, handler, flags)
+                } else if observe {
+                    p.hook_native_observe(rva, ranges, handler, flags, group::VISIBILITY)
+                } else {
+                    p.hook(rva, ranges, handler, flags)
+                }.map(|_| ())
+            }
             Change::ObserveDepth { at } => {
                 let rva = (f.offset + at) as u64;
                 let counter = RUNS[i].as_ptr() as u64;

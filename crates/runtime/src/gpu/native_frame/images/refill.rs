@@ -2032,10 +2032,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn record_color_fill_initializer(
         &mut self, io: &mut Io<'_>, base: u64, image: vk::Image, cells: &[Cell],
     ) -> Result<(), &'static str> {
-        use super::depth_layout::planes::{ImageInitialization, record_image_initializations};
-        use crate::gpu::native_frame::resource::{
-            Access, ClearValue, Content, Evidence, Producer, Resource, Store,
-        };
+        use super::depth_layout::planes::record_image_initializations;
+        use crate::gpu::native_frame::resource::{Access, ClearValue, Content};
         let at = self.initialization_at.ok_or("resource_initialization_order_unavailable")?;
         let ordinal = io.rec.begin_texture_lifetime(at)?;
         let mut writes = Vec::new();
@@ -2055,25 +2053,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     return Err(name::IMAGE_TWO_HOMES);
                 }
                 let reach = crate::gpu::native_frame::ranges::image_cell(id, layout, surface, cell.level, cell.layer)?;
-                let mut stores = Vec::new();
-                let mut backing = Vec::new();
                 let content = Content::Clear(ClearValue::Color { format: surface.format, words: [0; 4] });
-                let runs = self.resource_backing(io.arena, reach)?;
-                self.image_content_history().inspect(reach, &runs, access, &mut |region, evidence| {
-                        let Evidence::Version(version) = evidence else { return Err(name::IMAGE_TWO_HOMES) };
-                        if !matches!(version.region.resource, Resource::Buffer(_))
-                            || !matches!(version.producer, Producer::Gpu { .. })
-                            || version.content != Content::Clear(ClearValue::Fill(0))
-                        {
-                            return Err(name::IMAGE_TWO_HOMES);
-                        }
-                        let run = runs.iter().find_map(|run| run.clip(region.bytes).ok())
-                            .ok_or("resource_missing_backing")?;
-                        backing.push(run);
-                        stores.push(Store { region, overwrite: Coverage::Whole, content, origin: Some(version.id) });
-                        Ok(())
-                })?;
-                jobs.push(ImageInitialization { reach, backing, stores });
+                // The bound runs of the cell and the device ranges of its unbound blocks (nothing is held over the device's value, so no store
+                // is made there): one job for each run of bound bytes, over the versions of the fill that wrote them.
+                let backed = self.resource_backing_parts(io.arena, reach)?;
+                jobs.extend(super::reachbacking::zero_fill_parts(self.image_content_history(), reach, &backed, access, content)?);
                 ranges.push(vk::ImageSubresourceRange {
                     aspect_mask: surface.aspect, base_mip_level: cell.level, level_count: 1,
                     base_array_layer: cell.layer, layer_count: 1,

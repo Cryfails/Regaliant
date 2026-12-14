@@ -372,31 +372,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             };
             let src = src_layout.native_layer_bytes(span.lo, span.first).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
             if layout.native_layer_bytes(span.lo, span.first) != Some(reach.bytes) { return Err(name::TARGET_DEPTH_LAYOUT_CHANGED); }
-            let mut stores = Vec::new();
-            let mut backing = Vec::new();
-            for destination in self.resource_backing(io.arena, reach)? {
-                let bytes = backing_bytes(destination);
-                let end = history::checked_end(bytes)?;
-                let mut cursor = bytes.base;
-                while cursor < end {
-                    let &(piece, origin) = *inputs.peek().ok_or(hole::READ_BEFORE_WRITE)?;
-                    let source_at = src.base.checked_add(cursor - reach.bytes.base).ok_or(name::TARGET_DEPTH_LAYOUT_CHANGED)?;
-                    let source_end = history::checked_end(piece.bytes)?;
-                    if !(piece.bytes.base..source_end).contains(&source_at) { return Err(hole::READ_BEFORE_WRITE); }
-                    let len = (source_end - source_at).min(end - cursor);
-                    let bytes = GuestRange { base: cursor, len };
-                    let region = history::Region { bytes, ..reach };
-                    stores.push(Store { region, overwrite: Coverage::Whole, content, origin: Some(origin) });
-                    backing.push(destination.clip(bytes)?);
-                    cursor += len;
-                    if source_at + len == source_end { inputs.next(); }
-                }
-            }
-            jobs.push(ImageInitialization { reach, backing, stores });
+            // The bound runs of the cell and the device ranges of its unbound blocks (a sparse target's non-resident block is the device's value:
+            // the copy into it is dropped, so its source pieces have no destination). One job for each run of bound bytes.
+            let backed = self.resource_backing_parts(io.arena, reach)?;
+            jobs.extend(super::super::reachbacking::pair_restore_cell(reach, src, content, &backed, &mut inputs)?);
         }
         if inputs.next().is_some() { return Err(name::TARGET_DEPTH_LAYOUT_CHANGED); }
         for &(_, id) in plan.inputs() {
             self.resource_history().retain(id, op.batch)?;
+        }
+        if jobs.is_empty() && !plan.outputs.is_empty() {
+            // Every destination cell lies in blocks no memory is bound to: the device drops the copy, nothing is stored and nothing is published.
+            return Ok(());
         }
         record_image_initializations(io, op, &jobs, out, |io, _| self.record_depth_array_restore(io, plan))
     }

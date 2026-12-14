@@ -267,6 +267,33 @@ pub(in crate::gpu::native_frame) fn null_stand_in(tsharp: &[u32; 8]) -> Result<O
     }))
 }
 
+/// The NULL stand-in T# a scratch stand-in's T# stands in for (unit FL item 3): the words of [`unbound_null_words_of`] of the same kind, TYPE and depth
+/// (the spec, the number class and the translation are the scratch's own, only the base moves into the null range). None for any T# that is not a scratch
+/// stand-in's. Pure.
+pub(in crate::gpu::native_frame) fn scratch_null_twin(words: &[u32; 8]) -> Option<[u32; 8]> {
+    let base = Tsharp::decode(words).base;
+    if !is_unbound_scratch(base) {
+        return None;
+    }
+    // (`stand_in_words` puts TYPE in bits 31:28 of word 3 and depth - 1 in word 4.)
+    Some(unbound_null_words_of(StandIn::of_base(base)?, words[3] >> 28, words[4].checked_add(1)?))
+}
+
+/// What a use of a scratch stand-in that asks the image's SHAPE (a size or LOD query, no texel read) is bound as (unit FL item 3; DC's kept refusal).
+/// A scratch stand-in is a 1x1 image whose shape is not the unbound resource's, and no source says what the PS5 gives for the shape of an unbound
+/// resource; the PC way is the one the load already takes: the Vulkan null descriptor (VK_EXT_robustness2 `nullDescriptor`: a load or a query of a null descriptor
+/// is well defined and returns zero, a store and an atomic write nothing), the same stand-in `bound_image_words` gives a store beside a load. `null_offered` is the device's
+/// report (`crate::gpu::vk::null_descriptor`; a made-up report in a test). Ok(Some(words)) the null twin's T# to bind; Ok(None) not a use this decides (the caller goes on
+/// as before); Err the named refusal `texture_unbound_storage_read` where the device does not offer `nullDescriptor`. Pure.
+pub(in crate::gpu::native_frame) fn scratch_query_route(words: &[u32; 8], uses: ImageUses, null_offered: bool) -> Result<Option<[u32; 8]>, &'static str> {
+    let Some(twin) = scratch_null_twin(words) else { return Ok(None) };
+    let kind = StandIn::of_base(Tsharp::decode(words).base);
+    if !(uses.queries_shape() && !uses.reads_texels() && kind.is_some_and(|kind| kind.scratch_read(uses))) {
+        return Ok(None);
+    }
+    if null_offered { Ok(Some(twin)) } else { Err(name::TEXTURE_UNBOUND_STORAGE_READ) }
+}
+
 /// The T# of the colour stand-in of an unbound resource: [`unbound_words_of`] for `StandIn::Colour`.
 pub(in crate::gpu::native_frame) fn unbound_words(ty: u32, depth: u32, written: bool) -> [u32; 8] {
     unbound_words_of(StandIn::Colour, ty, depth, written)
@@ -3935,5 +3962,75 @@ fn view_format_declared(e: &Entry, key: &ViewKey, format: vk::Format) -> bool {
         format_table::view_compatible(e.format, format)
     } else {
         srgbpair::sampled_view_declared(e.format, e.srgb_pair, format)
+    }
+}
+
+/// Unit FL item 3: the size or LOD query of a scratch stand-in reads the Vulkan null descriptor where the device offers it, and keeps the named refusal where it does not.
+#[cfg(test)]
+mod fl_scratch_query_tests {
+    use super::*;
+    use super::envelope::{F_GET_LOD, F_RESINFO, F_STORE_PCK, F_LOAD};
+
+    const KINDS: [StandIn; 4] = [StandIn::Colour, StandIn::Depth, StandIn::Uint, StandIn::Sint];
+    const TYPES: [u32; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+    fn query() -> ImageUses { ImageUses { other: true, forms: F_RESINFO, ..Default::default() } }
+
+    #[test]
+    fn a_scratch_t_sharp_has_a_null_twin_of_its_own_kind_type_and_depth_and_nothing_else_has() {
+        for kind in KINDS {
+            for ty in TYPES {
+                for depth in [1, 6, 12] {
+                    let scratch = unbound_words_of(kind, ty, depth, true);
+                    let twin = scratch_null_twin(&scratch).unwrap_or_else(|| panic!("{kind:?} {ty} {depth}"));
+                    assert_eq!(twin, unbound_null_words_of(kind, ty, depth), "{kind:?} {ty} {depth}");
+                    assert!(is_null_stand_in(Tsharp::decode(&twin).base) && !is_unbound_scratch(Tsharp::decode(&twin).base));
+                    // The spec the shader's translation and the bind read is the scratch's own.
+                    let (a, b) = (texture_spec(&scratch), texture_spec(&twin));
+                    let shape = |s: &TextureSpec| (s.format, format!("{:?}", s.dim), s.levels, s.layers, s.depth, s.samples, s.view_layers);
+                    assert_eq!(a.as_ref().map(shape).ok(), b.as_ref().map(shape).ok(), "{kind:?} {ty} {depth}");
+                    // The read stand-in, the null one and an ordinary T# have no twin.
+                    assert_eq!(scratch_null_twin(&unbound_words_of(kind, ty, depth, false)), None);
+                    assert_eq!(scratch_null_twin(&twin), None);
+                }
+            }
+        }
+        assert_eq!(scratch_null_twin(&[0; 8]), None);
+        assert_eq!(scratch_null_twin(&[0x1000, 56 << 20, 1 << 31, (9 << 28) | (9 << 20), 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn a_size_or_lod_query_of_a_scratch_colour_or_depth_stand_in_takes_the_null_twin_where_the_device_offers_it() {
+        for kind in [StandIn::Colour, StandIn::Depth] {
+            let scratch = unbound_words_of(kind, 9, 1, true);
+            let twin = unbound_null_words_of(kind, 9, 1);
+            for uses in [query(), ImageUses { other: true, forms: F_GET_LOD, ..Default::default() }, ImageUses { other: true, forms: F_RESINFO | F_GET_LOD, ..Default::default() },
+                ImageUses { store: true, ..query() }, ImageUses { other: true, forms: F_RESINFO | F_STORE_PCK, ..Default::default() }] {
+                // A made-up device report that offers nullDescriptor: the twin. One that does not: the named refusal, as before.
+                assert_eq!(scratch_query_route(&scratch, uses, true), Ok(Some(twin)), "{kind:?} {uses:?}");
+                assert_eq!(scratch_query_route(&scratch, uses, false), Err(name::TEXTURE_UNBOUND_STORAGE_READ), "{kind:?} {uses:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_other_use_of_a_scratch_stand_in_and_every_other_t_sharp_is_decided_as_before() {
+        let scratch = unbound_words_of(StandIn::Colour, 9, 1, true);
+        for offered in [true, false] {
+            // A texel read beside the query, a texel read alone, and no named use are reads: the old refusal in `texture_surface_of` still names them.
+            for uses in [ImageUses { fetch: true, ..query() }, ImageUses { sample: true, ..query() }, ImageUses { other: true, forms: F_RESINFO | F_LOAD | 0x1000, ..Default::default() },
+                ImageUses { fetch: true, ..Default::default() }, ImageUses::default(), ImageUses { store: true, ..Default::default() },
+                ImageUses { other: true, forms: F_STORE_PCK, ..Default::default() }] {
+                assert_eq!(scratch_query_route(&scratch, uses, offered), Ok(None), "{uses:?} {offered}");
+            }
+            // An integer scratch is bound only for atomics: a query of it is not a scratch read, so it is not decided here.
+            for kind in [StandIn::Uint, StandIn::Sint] {
+                assert_eq!(scratch_query_route(&unbound_words_of(kind, 9, 1, true), query(), offered), Ok(None), "{kind:?}");
+            }
+            // The read stand-in, the null stand-in and a bound T# are never a scratch.
+            for words in [unbound_words_of(StandIn::Colour, 9, 1, false), unbound_null_words_of(StandIn::Colour, 9, 1), [0x1000, 56 << 20, 1 << 31, (9 << 28) | (9 << 20), 0, 0, 0, 0]] {
+                assert_eq!(scratch_query_route(&words, query(), offered), Ok(None));
+            }
+        }
     }
 }

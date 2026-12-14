@@ -2563,6 +2563,21 @@ pub fn second_view<'a>(mut keys: impl Iterator<Item = &'a ([u32; 8], ViewForm)>,
     keys.any(|(k, f)| *k == t && f.rank() < form.rank())
 }
 
+/// The place of the view of a T# in `form` among the views of that T# in one draw's group (`bindless::Purpose::form_of`): how many DIFFERENT forms of `t`
+/// among `keys` come before it by rank. 0 is the first view (the plain purposes), 1 the second (`array_of`), 2 the third (`third_of`); a form the group holds
+/// more than once counts once, `form` itself and a form of another rank order after it count none, and another T# counts none. More than the places the
+/// bindless table holds (`bindless::FORM_PURPOSES`, `layout_form_purposes`) is refused by the caller through `Purpose::form_of` (None). `second_view` is
+/// `view_place(..) > 0`. Pure; one pass over the group's keys with at most one small vector of the forms met.
+pub fn view_place<'a>(keys: impl Iterator<Item = &'a ([u32; 8], ViewForm)>, t: [u32; 8], form: ViewForm) -> usize {
+    let mut before: Vec<ViewForm> = Vec::new();
+    for (k, f) in keys {
+        if *k == t && f.rank() < form.rank() && !before.contains(f) {
+            before.push(*f);
+        }
+    }
+    before.len()
+}
+
 /// How many different forms the T# `t` is held in among `keys`, with `form` counted.
 pub fn forms_of<'a>(keys: impl Iterator<Item = &'a ([u32; 8], ViewForm)>, t: [u32; 8], form: ViewForm) -> usize {
     let mut seen = vec![form];
@@ -4826,4 +4841,56 @@ mod tests {
         assert!(![ViewForm::Unset, ViewForm::Mixed, ViewForm::As(D2), ViewForm::As(Cube)].iter().any(|f| f.is_array_2d()));
     }
 
+}
+
+/// Unit FL item 4: the place of a view among the views of one T# in a draw (`view_place`), the number `bindless::Purpose::form_of` takes.
+#[cfg(test)]
+mod fl_view_place_tests {
+    use super::*;
+    use rdna::translate::ImageDim::*;
+
+    #[test]
+    fn the_third_view_of_one_t_sharp_is_place_two_and_a_form_held_twice_counts_once() {
+        let t = [1u32; 8];
+        let other = [2u32; 8];
+        // One T# held in three forms: the smallest rank is place 0, the next 1, the largest 2.
+        let keys = [(t, ViewForm::As(D2Array)), (t, ViewForm::Unset), (other, ViewForm::As(D3)), (t, ViewForm::As(CubeArray))];
+        assert_eq!(view_place(keys.iter(), t, ViewForm::Unset), 0);
+        assert_eq!(view_place(keys.iter(), t, ViewForm::As(D2Array)), 1);
+        assert_eq!(view_place(keys.iter(), t, ViewForm::As(CubeArray)), 2);
+        // Another T# has its own places; a T# held in no form has none before it; a form of no key is placed by the ranks below it.
+        assert_eq!(view_place(keys.iter(), other, ViewForm::As(D3)), 0);
+        assert_eq!(view_place(keys.iter(), [3u32; 8], ViewForm::As(CubeArray)), 0);
+        assert_eq!(view_place(keys.iter(), t, ViewForm::As(D2)), 1, "only the T#'s own view ranks below a plain 2D one");
+        assert_eq!(view_place(keys.iter(), t, ViewForm::Mixed), 3, "a fourth form has place 3, which `form_of` refuses");
+        // The same form under two keys of one T# (a texture and a storage key, or a sampled twin) is one form.
+        let twice = [(t, ViewForm::Unset), (t, ViewForm::Unset), (t, ViewForm::As(D2Array)), (t, ViewForm::As(D2Array))];
+        assert_eq!(view_place(twice.iter(), t, ViewForm::As(CubeArray)), 2);
+        assert_eq!(view_place(twice.iter(), t, ViewForm::As(D2Array)), 1);
+        assert_eq!(view_place(std::iter::empty(), t, ViewForm::As(D2Array)), 0);
+    }
+
+    #[test]
+    fn the_second_view_is_the_place_above_zero_for_every_group_of_forms() {
+        let t = [7u32; 8];
+        let forms = [ViewForm::Unset, ViewForm::As(D1), ViewForm::As(D2), ViewForm::As(D3), ViewForm::As(Cube), ViewForm::As(D1Array), ViewForm::As(D2Array),
+            ViewForm::As(D2Msaa), ViewForm::As(D2MsaaArray), ViewForm::As(CubeArray), ViewForm::Mixed, ViewForm::As(D3OrD2)];
+        for mask in 0u32..(1 << forms.len()) {
+            let keys: Vec<([u32; 8], ViewForm)> = forms.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, f)| (t, *f)).collect();
+            for form in forms {
+                assert_eq!(second_view(keys.iter(), t, form), view_place(keys.iter(), t, form) > 0, "{mask:#x} {form:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_place_picks_the_bindless_purpose_of_the_view_and_a_fourth_view_has_none() {
+        use crate::gpu::native_frame::bindless::Purpose;
+        let t = [1u32; 8];
+        let keys = [(t, ViewForm::Unset), (t, ViewForm::As(D2Array)), (t, ViewForm::As(CubeArray))];
+        let purposes: Vec<_> = [ViewForm::Unset, ViewForm::As(D2Array), ViewForm::As(CubeArray), ViewForm::Mixed]
+            .map(|form| Purpose::Sampled.form_of(view_place(keys.iter(), t, form))).into();
+        assert_eq!(purposes, [Some(Purpose::Sampled), Some(Purpose::Sampled.array_of()), Some(Purpose::SampledThird), None]);
+        assert_eq!(Purpose::Storage.form_of(view_place(keys.iter(), t, ViewForm::As(CubeArray))), Some(Purpose::StorageThird));
+    }
 }

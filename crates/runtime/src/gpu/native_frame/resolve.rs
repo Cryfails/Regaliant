@@ -590,32 +590,181 @@ pub(super) fn pin_selected_images<'a>(
 pub(super) fn pin_selected_images_applying<'a>(
     arena: &dyn Arena, images: &mut dyn ImageStore, consumer: Operation,
     inputs: impl Iterator<Item = ImageInput<'a>>,
+    map_work: Option<&mut dyn FnMut(&mut dyn ImageStore)>,
+) -> Result<ImagePin, &'static str> {
+    pin_selected_images_inner(arena, images, consumer, inputs, map_work, false, &mut |_: Region, _: &'static str| {})
+}
+
+/// G487 carry mode: [`pin_selected_images_applying`] where a region whose pin fails by a carried name ([`carries`]: the history has no
+/// proof for it) calls `on_unproven(region, why)` and goes on: no version is retained for it and no edge is made, and the pin's `zero`
+/// is false. The command then reads the image as the engine holds it, in queue order. A cell the image's recorded layout cannot name
+/// (`ranges::image_cell` answers `dispatch_image_cell_layout`: a layer or level past the image's own, a multisampled image, a thick
+/// chain) is the same case: the read still binds the engine's image, only the history has no cell for it, so `on_unproven` gets the
+/// whole plane of the image once for that input with the reason `dispatch_image_cell_layout`. Any other name returns `Err` as before,
+/// and so does a span the caller built wrong (see [`span_malformed`]). With no error the answer equals `pin_selected_images_applying`'s.
+#[cfg_attr(not(test), allow(dead_code))] // called by the draw and dispatch units (G487) when they merge
+pub(super) fn pin_selected_images_carrying<'a>(
+    arena: &dyn Arena, images: &mut dyn ImageStore, consumer: Operation,
+    inputs: impl Iterator<Item = ImageInput<'a>>,
+    map_work: Option<&mut dyn FnMut(&mut dyn ImageStore)>,
+    on_unproven: &mut dyn FnMut(Region, &'static str),
+) -> Result<ImagePin, &'static str> {
+    pin_selected_images_inner(arena, images, consumer, inputs, map_work, true, on_unproven)
+}
+
+/// A span a pin cannot be made for because the caller built it wrong: it names another base than its surface, its levels run backwards, or
+/// it names no layer. Every caller builds its span from the surface's own base, the T# view's level range (`images::view_range`, whose last
+/// level is never below its first: `effective_mips` takes `last.max(first)`; `LevelReach::levels` returns `hi.max(lo)`) and its layer
+/// range (`images::texture_layers`, whose count is at least 1), or from the target's registers (`color_pass`, `draw/reads.rs`): no value
+/// the game sends reaches this answer. It stays an error in carry mode.
+fn span_malformed(surface_base: u64, span: &super::issue::seam::Span) -> bool {
+    span.base != surface_base || span.lo > span.hi || span.count == 0
+}
+
+/// One cell of a span in carry mode. `Ok(Some(region))`: pin it. `Ok(None)`: the image's recorded layout has no cell for it
+/// (`dispatch_image_cell_layout`) and `carry` is on, so the read goes on unpinned and is reported. Any other answer is the error, as before.
+fn carried_cell(cell: Result<Region, &'static str>, carry: bool) -> Result<Option<Region>, &'static str> {
+    match cell {
+        Ok(region) => Ok(Some(region)),
+        Err("dispatch_image_cell_layout") if carry => Ok(None),
+        Err(why) => Err(why),
+    }
+}
+
+/// One region's pin answer in carry mode. `Ok(Some(pin))`: pinned. `Ok(None)`: it failed by a carried name and `note` (the caller's
+/// `on_unproven`) took it. Any other failure, or any failure with `carry` off, is the error.
+fn carried_pin(
+    pinned: Result<ImagePin, &'static str>, region: Region, carry: bool, note: &mut dyn FnMut(Region, &'static str),
+) -> Result<Option<ImagePin>, &'static str> {
+    match pinned {
+        Ok(pin) => Ok(Some(pin)),
+        Err(why) if carry && carries(why) => {
+            note(region, why);
+            Ok(None)
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// Pin every region, one after the other (`pin_one`), joining their versions. A region that is carried (`carried_pin`) adds no version and
+/// makes `zero` false. `zero` starts as the caller's.
+fn pin_each<'a>(
+    regions: Vec<(Region, bool, Option<&'a [VersionId]>)>, mut zero: bool,
+    mut pin_one: impl FnMut(Region, bool, Option<&'a [VersionId]>) -> Result<ImagePin, &'static str>,
+    carry: bool, note: &mut dyn FnMut(Region, &'static str),
+) -> Result<ImagePin, &'static str> {
+    let mut ids = Vec::new();
+    for (region, depth_compare, expected) in regions {
+        match carried_pin(pin_one(region, depth_compare, expected), region, carry, &mut *note)? {
+            Some(pinned) => {
+                zero &= pinned.zero;
+                ids.extend(pinned.versions);
+            }
+            None => zero = false,
+        }
+    }
+    ids.sort_unstable_by_key(|id| id.0);
+    ids.dedup();
+    Ok(ImagePin { zero, versions: ids })
+}
+
+/// The names of 2.1 of the proof-rule plan (G487): a proof the history, the visibility check or the image store could not give. A command
+/// whose input fails by one of these runs on the inputs as they stand in queue order, and the name is counted as unproven. Every
+/// other name keeps today's answer (a refusal is a B name: nothing to build the command from, or a device limit). A name that meets a
+/// site and is not here is a skip: the lane that meets it reports it so it can be added. The wrappers `image_unresolved` and
+/// `buffer_unresolved` are not here (their class is the inner name's), nor the waits (`wait_*`, which already carry on), nor
+/// the CPU-read names (`cpu_read_of_unrun_output`, `readback_*`, the live wrapper's).
+#[cfg_attr(not(test), allow(dead_code))] // called by the draw and dispatch units (G487) when they merge
+pub(super) fn carries(why: &str) -> bool {
+    matches!(why,
+        // The writer was skipped: the bytes are what memory holds.
+        "unrun_writer_read" | "indirect_args_unrun_writer" | "index_unrun_writer"
+        // No version or no proof of the contents.
+        | "read_before_write" | "image_contents_unproven" | "color_load_unproven" | "texture_view_unfilled"
+        | "image_guest_read_before_registered" | "desc_not_proven"
+        // Map bookkeeping behind or moved (the retake rule ran first).
+        | "resource_maps_pending" | "cpu_write_mapping_changed" | "resource_map_changed" | "resource_image_identity_changed"
+        // Aliasing and backing at a history pin (a binding site keeps `resource_missing_backing` as B, in its own file).
+        | "resource_alias_unproven" | "resource_missing_backing"
+        // History answers about versions.
+        | "resource_writer_after_reader" | "resource_resolve_pending" | "resource_contents_pending" | "resource_bytes_unavailable"
+        | "resource_incomplete_contents" | "resource_missing_contents" | "resource_image_contents_unproven"
+        | "resource_history_version_changed" | "resource_history_version_missing"
+        // No version, or a writer the game did not order before the read.
+        | "dispatch_image_input_missing" | "dispatch_image_input_pending" | "dispatch_resource_input_pending"
+        // The CPU wrote since; a CP label not ordered before the read; an append read.
+        | "cpu_write_clip_changed" | "cpu_write_history_expired" | "gpu_read_of_pending_cp_effect" | "dispatch_append_read_unproven"
+        // Narrowing of a blocker's reach.
+        | "resource_stale_descriptor" | "resource_descriptor_unproven" | "resource_destination_unbounded"
+        // A copy that ran: the destination holds the source's bytes.
+        | "cp_copy_source_dependency_pending" | "cp_copy_of_unrun_source"
+        // The command ran; its readers run as is. Sequencing inside one call.
+        | "resource_cut_dependency_pending" | "resource_version_changed" | "publication_incomplete"
+        | "compute_comparison_input_changed" | "write_recording_changed"
+        // Frame-start metadata not taken, and the proof that a fill still holds ended: the keys are taken again from memory.
+        | "texture_dcc" | "target_dcc" | "target_htile" | "target_stencil"
+        | "texture_dcc_meta_device_written" | "texture_dcc_meta_writer_unknown" | "texture_dcc_clear_unproven" | "texture_dcc_fill_partial"
+        | "dcc_carried_fill_stale" | "dcc_carried_fill_cpu_writable" | "dcc_carried_fill_backing_unknown"
+        | "resource_clear_fill_changed" | "resource_metadata_coverage_unproven" | "target_dcc_comp_to_single"
+        // A parked tail: take the bytes again.
+        | "parked_tail_unproven" | "parked_tail_event" | "parked_tail_import_alias" | "parked_tail_cpu_writable"
+        | "parked_tail_backing_unknown"
+        // Bytes a skipped writer owes.
+        | "depth_restore_source_owed" | "remap_source_owed" | "pre_draw_copy_owed"
+        // The draw was accepted and recorded nothing, or it runs as a device-ranged writer.
+        | "draw_no_call_unproven" | "draw_lookup_outputs_unproven"
+        // The PS5 scans out what the display memory holds.
+        | "present_display_unproven" | "present_not_written"
+    )
+}
+
+/// The shared body of the pins. `carry` false is `pin_selected_images_applying` exactly (`on_unproven` is never called); true is carry mode
+/// ([`pin_selected_images_carrying`]).
+fn pin_selected_images_inner<'a>(
+    arena: &dyn Arena, images: &mut dyn ImageStore, consumer: Operation,
+    inputs: impl Iterator<Item = ImageInput<'a>>,
     mut map_work: Option<&mut dyn FnMut(&mut dyn ImageStore)>,
+    carry: bool, on_unproven: &mut dyn FnMut(Region, &'static str),
 ) -> Result<ImagePin, &'static str> {
     let mut regions = Vec::new();
+    // Inputs a carrying pin has no cell for (see `carried_cell`): reported once each, with the whole plane of the image.
+    let mut unfit: Vec<(Region, &'static str)> = Vec::new();
     // The store callback can only be called after collecting the iterator.
     let inputs: Vec<_> = inputs.collect();
     images.with_history(&mut |history| {
         for input in &inputs {
             let ImageInput { surface, span, depth_compare, expected } = *input;
-            if span.base != surface.base || span.lo > span.hi || span.count == 0 {
+            if span_malformed(surface.base, &span) {
                 return Err("dispatch_image_cell_layout");
             }
             let id = history.retained_identity(surface)?;
             let layout = history.layout(id, surface.aspect)?;
+            let mut reported = false;
             for mip in span.lo..=span.hi {
                 for layer in span.first..span.first.checked_add(span.count).ok_or("dispatch_image_cell_layout")? {
-                    regions.push((super::ranges::image_cell(id, layout, surface, mip, layer)?, depth_compare, expected));
+                    match carried_cell(super::ranges::image_cell(id, layout, surface, mip, layer), carry)? {
+                        Some(region) => regions.push((region, depth_compare, expected)),
+                        None if !reported => {
+                            reported = true;
+                            unfit.push((
+                                Region { resource: Resource::Image { id, surface, span }, bytes: layout.plane, rect: None, z: None, samples: None },
+                                "dispatch_image_cell_layout",
+                            ));
+                        }
+                        None => {}
+                    }
                 }
             }
         }
         Ok(())
     })?;
     arena.queue_order()?;
-    let mut zero = !regions.is_empty();
-    let mut ids = Vec::new();
+    let zero = !regions.is_empty() && unfit.is_empty();
+    for (region, why) in unfit {
+        on_unproven(region, why);
+    }
     let has_apply = map_work.is_some();
-    for (region, depth_compare, expected) in regions {
+    pin_each(regions, zero, |region, depth_compare, expected| {
         // A region whose snapshot, check or revalidation meets a moved map is taken again after the map work, until the map holds still
         // for one whole attempt (`compute::retake_until_stable`: each retake past the first is owed to a new map event). Map work
         // the store still owes (`resource_maps_pending`) is the same retake, but only where there is a recorder to apply it.
@@ -631,13 +780,8 @@ pub(super) fn pin_selected_images_applying<'a>(
             |why| why == "cpu_write_mapping_changed" || (has_apply && why == "resource_maps_pending"),
             map_clock,
         );
-        let pinned = pinned?;
-        zero &= pinned.zero;
-        ids.extend(pinned.versions);
-    }
-    ids.sort_unstable_by_key(|id| id.0);
-    ids.dedup();
-    Ok(ImagePin { zero, versions: ids })
+        pinned
+    }, carry, on_unproven)
 }
 
 /// One image cell: its backing, the visibility check, the versions that are its newest contents, their order against the consumer,
@@ -5668,5 +5812,154 @@ mod n20rq_tests {
         let images = Images(Plan { runs: Vec::new(), device: Vec::new(), error: Some("resource_maps_pending") });
         let resolver = ComputeDestinations { arena: &Aperture(Vec::new()), images: &images, verify_input: None, completed: None };
         assert_eq!(resolver.reach_spans_with(&[bytes(GUEST, 0x40)], &no_aliases).map(|_| ()), Err("resource_maps_pending"));
+    }
+}
+
+/// G487 (unit U1): the carrying pin, its P list and the helpers it is made of. The history itself is not built here: the driver and the
+/// per-region answers are plain functions, so each rule is tested on its own with made-up answers.
+#[cfg(test)]
+mod n20u1_tests {
+    use super::*;
+    use super::super::issue::seam::Span;
+
+    fn bytes(base: u64, len: u64) -> GuestRange { GuestRange { base, len } }
+
+    fn host(base: u64) -> Region { Region { resource: Resource::Host, bytes: bytes(base, 0x100), rect: None, z: None, samples: None } }
+
+    fn pin(zero: bool, ids: &[u64]) -> ImagePin { ImagePin { zero, versions: ids.iter().map(|&i| VersionId(i)).collect() } }
+
+    fn three() -> Vec<(Region, bool, Option<&'static [VersionId]>)> {
+        vec![(host(0x1000), false, None), (host(0x2000), false, None), (host(0x3000), false, None)]
+    }
+
+    #[test]
+    fn carries_holds_the_p_names_of_the_history_and_none_of_the_b_names() {
+        for why in [
+            "unrun_writer_read", "indirect_args_unrun_writer", "index_unrun_writer", "read_before_write", "image_contents_unproven",
+            "color_load_unproven", "texture_view_unfilled", "image_guest_read_before_registered", "desc_not_proven",
+            "resource_maps_pending", "cpu_write_mapping_changed", "resource_map_changed", "resource_image_identity_changed",
+            "resource_alias_unproven", "resource_missing_backing", "resource_writer_after_reader", "resource_resolve_pending",
+            "resource_contents_pending", "resource_bytes_unavailable", "resource_incomplete_contents", "resource_missing_contents",
+            "resource_image_contents_unproven", "resource_history_version_changed", "resource_history_version_missing",
+            "dispatch_image_input_missing", "dispatch_image_input_pending", "dispatch_resource_input_pending",
+            "cpu_write_clip_changed", "cpu_write_history_expired", "gpu_read_of_pending_cp_effect", "dispatch_append_read_unproven",
+            "resource_stale_descriptor", "resource_descriptor_unproven", "resource_destination_unbounded",
+            "cp_copy_source_dependency_pending", "cp_copy_of_unrun_source", "resource_cut_dependency_pending",
+            "resource_version_changed", "publication_incomplete", "compute_comparison_input_changed", "write_recording_changed",
+            "texture_dcc", "target_dcc", "target_htile", "target_stencil", "texture_dcc_meta_device_written",
+            "texture_dcc_meta_writer_unknown", "texture_dcc_clear_unproven", "texture_dcc_fill_partial",
+            "dcc_carried_fill_stale", "dcc_carried_fill_cpu_writable", "dcc_carried_fill_backing_unknown",
+            "resource_clear_fill_changed", "resource_metadata_coverage_unproven", "target_dcc_comp_to_single",
+            "parked_tail_unproven", "parked_tail_event", "parked_tail_import_alias", "parked_tail_cpu_writable",
+            "parked_tail_backing_unknown", "depth_restore_source_owed", "remap_source_owed", "pre_draw_copy_owed",
+            "draw_no_call_unproven", "draw_lookup_outputs_unproven", "present_display_unproven", "present_not_written",
+        ] {
+            assert!(carries(why), "{why} is a missing proof: carried");
+        }
+        for why in [
+            // B: nothing to build, or a device limit.
+            "dispatch_image_cell_layout", "arena_gap", "cp_not_recorded", "store_miss", "pgm_unregistered", "texture_format_unmapped",
+            "target_format_unmapped", "buffer_unbounded:x", "buffer_empty", "binding_unfilled", "image_create_failed",
+            "texture_dcc_block_encoded", "texture_dcc_keys_mixed", "texture_dcc_keys_compose_unoffered", "texture_dcc_register_clear_unread",
+            "image_format_usage_not_offered", "present_flip_blank", "live_draw_lane_unavailable", "stand_in:x",
+            // Wrappers, waits and the CPU-read names are not this list's.
+            "image_unresolved", "buffer_unresolved", "wait_word_unproven", "wait_writer_refused", "cpu_read_of_unrun_output",
+            "readback_wait_timeout", "",
+        ] {
+            assert!(!carries(why), "{why} keeps today's answer");
+        }
+    }
+
+    #[test]
+    fn a_span_is_malformed_only_by_a_callers_fault() {
+        let ok = Span { base: 0x1000, lo: 0, hi: 3, first: 2, count: 1 };
+        assert!(!span_malformed(0x1000, &ok));
+        assert!(!span_malformed(0x1000, &Span { lo: 2, hi: 2, ..ok }), "one level");
+        assert!(span_malformed(0x2000, &ok), "another base than its surface");
+        assert!(span_malformed(0x1000, &Span { lo: 3, hi: 2, ..ok }), "levels run backwards");
+        assert!(span_malformed(0x1000, &Span { count: 0, ..ok }), "no layer");
+    }
+
+    #[test]
+    fn carrying_a_cell_the_layout_cannot_name_goes_on_unpinned_only_in_carry_mode() {
+        let cell = host(0x1000);
+        assert_eq!(carried_cell(Ok(cell), true), Ok(Some(cell)));
+        assert_eq!(carried_cell(Ok(cell), false), Ok(Some(cell)));
+        assert_eq!(carried_cell(Err("dispatch_image_cell_layout"), true), Ok(None));
+        assert_eq!(carried_cell(Err("dispatch_image_cell_layout"), false), Err("dispatch_image_cell_layout"));
+        assert_eq!(carried_cell(Err("resource_invalid_range"), true), Err("resource_invalid_range"), "any other answer is the error");
+    }
+
+    #[test]
+    fn pin_selected_images_carrying_a_region_blocked_by_a_skipped_writer_is_noted_and_the_next_region_pins() {
+        let (mut seen, mut noted) = (Vec::new(), Vec::new());
+        let out = pin_each(three(), true, |region, _, _| {
+            seen.push(region.bytes.base);
+            if region.bytes.base == 0x1000 { Err("unrun_writer_read") } else { Ok(pin(true, &[region.bytes.base])) }
+        }, true, &mut |region: Region, why: &'static str| noted.push((region.bytes.base, why))).unwrap();
+        assert_eq!(seen, vec![0x1000, 0x2000, 0x3000], "the blocked region does not stop the walk");
+        assert_eq!(noted, vec![(0x1000, "unrun_writer_read")], "the blocked region is reported with its name");
+        assert_eq!(out.versions, vec![VersionId(0x2000), VersionId(0x3000)], "the others pin; the carried one retains no version");
+        assert!(!out.zero, "a carried region is not proven zero");
+    }
+
+    #[test]
+    fn pin_selected_images_carrying_a_missing_backing_at_a_pin_is_carried() {
+        let mut noted = Vec::new();
+        let out = pin_each(three(), true, |region, _, _| {
+            if region.bytes.base == 0x2000 { Err("resource_missing_backing") } else { Ok(pin(true, &[region.bytes.base])) }
+        }, true, &mut |region: Region, why: &'static str| noted.push((region.bytes.base, why))).unwrap();
+        assert_eq!(noted, vec![(0x2000, "resource_missing_backing")]);
+        assert_eq!(out.versions, vec![VersionId(0x1000), VersionId(0x3000)]);
+    }
+
+    #[test]
+    fn pin_selected_images_carrying_any_other_name_returns_err_and_stops() {
+        for why in ["dispatch_image_cell_layout", "texture_format_unmapped", "arena_gap", "resource_invalid_range"] {
+            let (mut seen, mut noted) = (Vec::new(), Vec::new());
+            let out = pin_each(three(), true, |region, _, _| {
+                seen.push(region.bytes.base);
+                if region.bytes.base == 0x2000 { Err(why) } else { Ok(pin(true, &[region.bytes.base])) }
+            }, true, &mut |region: Region, why: &'static str| noted.push((region.bytes.base, why)));
+            assert_eq!(out.err(), Some(why));
+            assert_eq!(seen, vec![0x1000, 0x2000], "{why}: the walk stops at the error, as the applying pin does");
+            assert!(noted.is_empty(), "{why}: nothing is reported");
+        }
+    }
+
+    #[test]
+    fn pin_selected_images_carrying_off_refuses_a_carried_name_as_the_applying_pin_does() {
+        let mut noted = Vec::new();
+        let out = pin_each(three(), true, |region, _, _| {
+            if region.bytes.base == 0x1000 { Err("unrun_writer_read") } else { Ok(pin(true, &[region.bytes.base])) }
+        }, false, &mut |region: Region, why: &'static str| noted.push((region.bytes.base, why)));
+        assert_eq!(out.err(), Some("unrun_writer_read"));
+        assert!(noted.is_empty());
+    }
+
+    /// Must change nothing: with no error the carrying walk answers what the applying walk answers.
+    #[test]
+    fn pin_selected_images_carrying_with_no_error_equals_the_applying_answer() {
+        let one = |region: Region, _: bool, _: Option<&[VersionId]>| Ok(pin(region.bytes.base != 0x2000, &[region.bytes.base, 0x1000]));
+        let (a, b) = (
+            pin_each(three(), true, one, false, &mut |_: Region, _: &'static str| panic!("no error: nothing is reported")).unwrap(),
+            pin_each(three(), true, one, true, &mut |_: Region, _: &'static str| panic!("no error: nothing is reported")).unwrap(),
+        );
+        assert_eq!((a.zero, a.versions.clone()), (b.zero, b.versions.clone()));
+        assert!(!a.zero, "one region was not zero");
+        assert_eq!(a.versions, vec![VersionId(0x1000), VersionId(0x2000), VersionId(0x3000)], "sorted and without repeats");
+        let empty = pin_each(Vec::new(), false, one, true, &mut |_: Region, _: &'static str| panic!("no region")).unwrap();
+        assert!(!empty.zero && empty.versions.is_empty());
+    }
+
+    #[test]
+    fn pin_selected_images_carrying_one_carried_region_leaves_only_that_one_out_of_zero() {
+        let all_zero = |region: Region, _: bool, _: Option<&[VersionId]>| Ok(pin(true, &[region.bytes.base]));
+        assert!(pin_each(three(), true, all_zero, true, &mut |_: Region, _: &'static str| panic!("none carried")).unwrap().zero, "all zero stays zero");
+        let mut noted = 0;
+        let out = pin_each(three(), true, |region, _, _| {
+            if region.bytes.base == 0x3000 { Err("dispatch_image_input_pending") } else { Ok(pin(true, &[region.bytes.base])) }
+        }, true, &mut |_: Region, _: &'static str| noted += 1).unwrap();
+        assert_eq!((out.zero, noted), (false, 1));
     }
 }

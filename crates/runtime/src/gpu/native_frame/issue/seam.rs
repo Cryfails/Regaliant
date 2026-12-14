@@ -977,6 +977,10 @@ pub struct Unrun {
     /// search of the segments the range meets (not of the commands before it in the flip).
     pub earliest: FirstWriters,
     /// The replay runs every command it can (`--run-all`): input data nothing proved taints a command instead of refusing it.
+    /// G487: this flag now means the test stand-ins (zero words for arena gaps, the lax compute store, diagnostic colour loads,
+    /// the instance slot from the packet), the switch-off of live features and the replay's transitive taint ONLY. Whether a
+    /// missing proof refuses or taints is [`BookRef::carry`]; whether a tainted command publishes its writes is
+    /// [`UnrunBook::publishes_tainted`].
     pub run_all: bool,
     /// The commands that raised an unknown writer (the first `Unrun::MAX_UNKNOWN_LOG`), for the roots of a taint.
     pub unknown_cmds: Vec<u64>,
@@ -1728,10 +1732,22 @@ impl BookRef<'_> {
         }
     }
 
+    /// Test stand-ins and the replay's transitive taint (`--run-all`): true for a `--run-all` replay only, false for every live
+    /// call. G487: it no longer decides whether a missing proof refuses; [`BookRef::carry`] does.
     pub fn run_all(&self) -> bool {
         match *self {
             BookRef::Plain(u) => u.run_all,
             BookRef::Live(..) => false,
+        }
+    }
+
+    /// G487 carry mode: a command whose input has no proof runs on the inputs as they stand in queue order, and the missing proof
+    /// is noted as a taint reason (with its roots) instead of refusing the command. True for every live call and for a `--run-all`
+    /// replay, false for a strict replay (a strict replay refuses by the same names as before).
+    pub fn carry(&self) -> bool {
+        match *self {
+            BookRef::Plain(u) => u.run_all,
+            BookRef::Live(..) => true,
         }
     }
 }
@@ -2202,9 +2218,22 @@ impl<'a> UnrunBook<'a> {
         }
     }
 
-    /// Whether the replay runs every command it can (`--run-all`); false in a live engine and in a plain replay.
+    /// Whether the replay runs every command it can (`--run-all`); false in a live engine and in a plain replay. G487: this is
+    /// the test stand-ins and the replay's transitive taint only; see [`UnrunBook::carry`].
     pub fn run_all(&self) -> bool {
         self.book().is_some_and(|b| b.run_all())
+    }
+
+    /// G487: a missing input proof taints the command and it runs, instead of refusing it (see [`BookRef::carry`]). False without
+    /// a book (every command runs there anyway) and in a strict replay.
+    pub fn carry(&self) -> bool {
+        self.book().is_some_and(|b| b.carry())
+    }
+
+    /// G487: a tainted command's writes are published like a clean command's (versions, claims, pins). True for a live call only:
+    /// a `--run-all` replay books a tainted command's writes as if it had been skipped, as before.
+    pub fn publishes_tainted(&self) -> bool {
+        self.is_live()
     }
 
     /// The commands that noted a write meeting `r` (empty without a book).
@@ -3026,6 +3055,15 @@ pub trait ImageStore {
     /// and notes it (`take_stand_ins`). Off by default: nothing here changes without it.
     fn set_run_all(&mut self, on: bool) {
         let _ = on;
+    }
+    /// G487 carry mode (set once by the live engine at build; `--run-all` replays may set it too): the store's owed-read arms (a read of
+    /// bytes a skipped writer owes) read the held bytes instead of refusing. It turns on no stand-in. The default ignores it.
+    fn set_carry(&mut self, _on: bool) {}
+    /// G487: the levels `lo..=hi` and layers `layers` (first, count) of the image at `base` that the engine never wrote get the game's
+    /// memory bytes once, through the store's existing upload route, recorded as a Host version. A level the store did write is left
+    /// as it is. The default does nothing.
+    fn carry_contents(&mut self, _io: &mut Io<'_>, _base: u64, _lo: u32, _hi: u32, _layers: (u32, u32)) -> Result<(), &'static str> {
+        Ok(())
     }
     /// The stand-ins made since the last call, drained: (the name `stand_in:<name>`, the address it is about) and, after each,
     /// the hole it covers as (the hole's name, the same address). The consumer notes each as a taint reason of its command.
@@ -4634,6 +4672,82 @@ mod tests {
         assert!(b.covers(r(0x9000)), "an unknown writer may have written anywhere");
         assert_eq!(book.book.read().unknown, 0, "nothing reaches the shared book before the call is published");
         assert!(b.is_replay() && !b.run_all());
+    }
+
+    /// G487: `carry` answers true for a live call and a `--run-all` replay, false for a strict replay and for no book. `run_all` keeps its
+    /// old answers (the stand-ins and the replay's transitive taint are a `--run-all` replay's only).
+    #[test]
+    fn carry_is_true_live_and_run_all_and_false_strict() {
+        let mut strict = Unrun::default();
+        {
+            let b = UnrunBook::replay(&mut strict);
+            assert!(!b.carry() && !b.run_all(), "a strict replay refuses by the old names");
+            assert!(!b.book().unwrap().carry() && !b.book().unwrap().run_all());
+        }
+        let mut ra = Unrun { run_all: true, ..Unrun::default() };
+        {
+            let b = UnrunBook::replay(&mut ra);
+            assert!(b.carry() && b.run_all(), "a run-all replay carries and keeps its stand-ins");
+            assert!(b.book().unwrap().carry() && b.book().unwrap().run_all());
+        }
+        let shared = LiveBook::default();
+        let mut delta = Unrun::default();
+        {
+            let b = UnrunBook::live_call(&shared, &mut delta);
+            assert!(b.carry(), "a live call carries");
+            assert!(!b.run_all(), "a live call has no stand-ins and no transitive taint");
+            assert!(b.book().unwrap().carry() && !b.book().unwrap().run_all());
+        }
+        let none = UnrunBook::live();
+        assert!(!none.carry() && !none.run_all(), "no book: every command runs, nothing to carry");
+    }
+
+    /// G487: a tainted command publishes its writes in a live call only.
+    #[test]
+    fn publishes_tainted_is_true_live_only() {
+        let mut strict = Unrun::default();
+        assert!(!UnrunBook::replay(&mut strict).publishes_tainted());
+        let mut ra = Unrun { run_all: true, ..Unrun::default() };
+        assert!(!UnrunBook::replay(&mut ra).publishes_tainted(), "a run-all replay books a tainted command as skipped, as before");
+        let shared = LiveBook::default();
+        let mut delta = Unrun::default();
+        assert!(UnrunBook::live_call(&shared, &mut delta).publishes_tainted());
+        assert!(!UnrunBook::live().publishes_tainted());
+    }
+
+    /// G487: with nothing tainted the gate `!tainted_now() || publishes_tainted()` of the units equals the old `!tainted_now()` in a
+    /// replay, and a taint in a live call no longer closes it.
+    #[test]
+    fn publishes_tainted_gate_changes_nothing_for_an_untainted_command_and_opens_for_a_live_taint() {
+        let gate = |b: &UnrunBook<'_>| !b.tainted_now() || b.publishes_tainted();
+        let mut ra = Unrun { run_all: true, ..Unrun::default() };
+        let mut b = UnrunBook::replay(&mut ra);
+        assert!(gate(&b), "untainted: open, as today");
+        b.local_mut().unwrap().taint.begin();
+        b.local_mut().unwrap().taint.note("unrun_writer_read", 0x10, &[]);
+        assert!(b.tainted_now() && !gate(&b), "a run-all replay's tainted command still closes the gate");
+        let shared = LiveBook::default();
+        let mut delta = Unrun::default();
+        let mut l = UnrunBook::live_call(&shared, &mut delta);
+        assert!(gate(&l), "untainted: open, as today");
+        l.local_mut().unwrap().taint.begin();
+        l.local_mut().unwrap().taint.note("unrun_writer_read", 0x10, &[]);
+        assert!(l.tainted_now() && gate(&l), "a live tainted command publishes");
+    }
+
+    /// G487: the `ImageStore` defaults for carry do nothing: `set_carry` is ignored and `carry_contents` answers Ok with no hole.
+    #[test]
+    fn carry_contents_default_does_nothing_and_set_carry_is_ignored() {
+        let arena = OneRun { base: 0x1000, bytes: vec![0; 0x100], save_holes: Vec::new() };
+        let (mut rec, mut holes, mut images) = (NoteRecorder::default(), HoleList::default(), NoImages);
+        {
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            images.set_carry(true);
+            assert_eq!(images.carry_contents(&mut io, 0x1000, 0, 3, (0, 1)), Ok(()));
+            images.set_carry(false);
+            assert_eq!(images.carry_contents(&mut io, 0x1000, 0, 0, (0, 1)), Ok(()));
+        }
+        assert!(holes.0.is_empty(), "the default notes no hole");
     }
 
     #[test]

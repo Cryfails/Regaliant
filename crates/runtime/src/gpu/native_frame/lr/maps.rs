@@ -28,8 +28,9 @@
 //! A class byte 0xFF over records of different class (module segments of different protection meeting inside one block) is NOT
 //! refused: the block is mapped by its records, one call each.
 //!
-//! A save with no `maps` line for the frame (an old save) keeps the mapping the replay already makes (`census::map_frame`: one
-//! Flexible, protection 3, physical 0, type 0 mapping per run of adjacent blocks), and sets no aperture.
+//! A save with no `maps` line for the frame identifies each run of adjacent blocks as a separate saved allocation. It has no
+//! Direct address or aperture. Table-based replay uses only recorded physical coverage. Touching Direct ranges are kept separate
+//! unless overlapping views prove shared physical bytes. A map table does not record the original kernel allocation boundaries.
 //!
 //! Cost per frame (CPU, once, at load; nothing per draw or dispatch, no GPU work): one pass over the frame's blocks (about 12,600 in the
 //! title save), each one binary search of the table (about 4,800 records) and a walk over the records it spans, then a sort of the
@@ -40,17 +41,17 @@
 
 use crate::gpu::native_frame::file_host::{BLOCK_BYTES, Save};
 use crate::gpu::native_frame::savefmt::{CLS_MIXED, CLS_UNMAPPED, FRAME_BLOCK_BYTES, class_byte};
-use crate::mem::{MAP_FLAG_FILE, MapRec, MemError, MemState, PROT_CPU_READ, PROT_CPU_WRITE, PROT_KNOWN, VmaKind, win_prot};
+use crate::mem::{DMEM_SIZE, GUEST_BASE, GUEST_END, MAP_FLAG_FILE, MapRec, MemError, MemState, PAGE, PROT_CPU_READ, PROT_CPU_WRITE, PROT_KNOWN, VmaKind, win_prot};
 
 /// The name a mapping from a table record carries (`MemState::map`'s `name`; the table does not hold names).
 pub(crate) const SAVED_NAME: &str = "replay-saved";
 /// The name of a record whose flags bit 0 says it is a file map (`MemState::map`'s name `mmap-file`, which the engine's own
 /// `gpu_write_class_in` reads as ours, not the title's).
 pub(crate) const FILE_NAME: &str = "mmap-file";
-/// What the replay maps for a save with no table (`census::map_frame`, unchanged): kind, protection, physical address, type, name.
+/// A saved run with no recorded map table uses host-owned memory. `phys` is unused for this kind.
 pub(crate) const LEGACY_KIND: VmaKind = VmaKind::Flexible;
 pub(crate) const LEGACY_PROT: u32 = 3;
-pub(crate) const LEGACY_NAME: &str = "census";
+pub(crate) const LEGACY_NAME: &str = "replay-saved-allocation";
 
 pub(crate) const REFUSE_CHANGES_UNKNOWN: &str = "lr_map_changes_unknown";
 pub(crate) const REFUSE_UNMAPPED: &str = "lr_map_block_unmapped_at_hold";
@@ -79,7 +80,27 @@ impl MapCall {
 
     /// The call on a map table.
     pub fn map_into(&self, st: &mut MemState) -> Result<u64, MemError> {
-        st.map(self.start, self.size, self.kind, self.prot, self.phys, self.mtype, self.name)
+        if self.kind != VmaKind::Direct {
+            return st.map(self.start, self.size, self.kind, self.prot, self.phys, self.mtype, self.name);
+        }
+        if self.start < GUEST_BASE || self.start.checked_add(self.size).is_none_or(|end| end > GUEST_END) {
+            return Err(MemError::Invalid);
+        }
+        let interval = DirectInterval::from_call(self)?;
+        if !crate::sections::on() && st.vmas.values().any(|view| {
+            view.kind == VmaKind::Direct && view.phys < interval.end && interval.start < view.phys + view.size
+                && view.phys.wrapping_sub(view.start) != self.phys.wrapping_sub(self.start)
+        }) {
+            return Err(MemError::Invalid);
+        }
+        let added = interval.restore(st)?;
+        let result = st.map(self.start, self.size, self.kind, self.prot, self.phys, self.mtype, self.name);
+        if result.is_err() {
+            for (lo, hi) in added {
+                st.dmem_release(lo, hi - lo);
+            }
+        }
+        result
     }
 
     /// Runs `f` (which writes the saved bytes into the run) with the host's pages of the run writable, and puts the recorded
@@ -87,14 +108,73 @@ impl MapCall {
     /// it before it protects it. A run the host already holds writable (`win_prot`) is not touched: one check, no host call.
     /// Cost: two `VirtualProtect` calls per non-writable run, once at load.
     pub fn with_host_writable<R>(&self, f: impl FnOnce() -> R) -> Result<R, String> {
+        self.with_slice_writable(self.start, self.size, f)
+    }
+
+    pub fn with_slice_writable<R>(&self, start: u64, size: u64, f: impl FnOnce() -> R) -> Result<R, String> {
         use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+        if start < self.start || size == 0 || start.checked_add(size).is_none_or(|end| end > self.end()) {
+            return Err("saved slice exceeds its mapping".into());
+        }
         let w = win_prot(self.prot);
         if w == PAGE_READWRITE || w == PAGE_EXECUTE_READWRITE {
             return Ok(f());
         }
-        let err = |what: &str, e: MemError| format!("{what} {:#x}+{:#x}: {e:?}", self.start, self.size);
+        let err = |what: &str, e: MemError| format!("{what} {start:#x}+{size:#x}: {e:?}");
         // Through the memory manager's own helper: it puts the protection back and tells the held-copy table the range was written.
-        crate::mem::with_host_pages_writable(self.start, self.size, PROT_CPU_READ | PROT_CPU_WRITE, self.prot, f).map_err(|(what, e)| err(what, e))
+        crate::mem::with_host_pages_writable(start, size, PROT_CPU_READ | PROT_CPU_WRITE, self.prot, f).map_err(|(what, e)| err(what, e))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirectInterval {
+    start: u64,
+    end: u64,
+    mtype: i32,
+}
+
+impl DirectInterval {
+    fn from_call(call: &MapCall) -> Result<Self, MemError> {
+        let end = call.phys.checked_add(call.size).filter(|&end| end <= DMEM_SIZE).ok_or(MemError::Invalid)?;
+        if call.size == 0 {
+            return Err(MemError::Invalid);
+        }
+        Ok(Self { start: call.phys, end, mtype: call.mtype })
+    }
+
+    /// Reuse recorded physical coverage without replacing an existing lifetime. Only allocate exact holes.
+    fn restore(self, st: &mut MemState) -> Result<Vec<(u64, u64)>, MemError> {
+        let mut gaps = Vec::new();
+        let mut at = self.start;
+        let first = st.dmem.range(..=at).next_back().map_or(at, |(&base, _)| base);
+        for (&base, block) in st.dmem.range(first..self.end) {
+            let end = base + block.size;
+            if end <= at {
+                continue;
+            }
+            if block.mtype != self.mtype {
+                return Err(MemError::Invalid);
+            }
+            if at < base {
+                gaps.push((at, base));
+            }
+            at = end;
+        }
+        if at < self.end {
+            gaps.push((at, self.end));
+        }
+        if gaps.iter().any(|&(lo, _)| lo % PAGE != 0) {
+            return Err(MemError::Invalid);
+        }
+        for (i, &(lo, hi)) in gaps.iter().enumerate() {
+            if st.dmem_allocate(lo, hi, hi - lo, PAGE, self.mtype) != Some(lo) {
+                for &(start, end) in &gaps[..i] {
+                    st.dmem_release(start, end - start);
+                }
+                return Err(MemError::NoSpace);
+            }
+        }
+        Ok(gaps)
     }
 }
 
@@ -184,15 +264,65 @@ impl FramePlan {
         problems
     }
 
-    /// `apply` on the process: `PRT_APERTURES` and the guest memory table (`MEM`), the lock taken for each call alone.
-    pub fn apply_to_process(&self, mut after_map: impl FnMut(&MapCall) -> Result<(), String>) -> Vec<String> {
-        self.apply(
-            |t| *crate::hle::kernel::ps5::PRT_APERTURES.lock() = t,
-            |c| {
-                crate::mem::MEM.lock().map(c.start, c.size, c.kind, c.prot, c.phys, c.mtype, c.name).map_err(|e| format!("{e:?}"))?;
-                after_map(c)
-            },
-        )
+    fn direct_intervals(&self) -> Result<(Vec<DirectInterval>, bool), String> {
+        let mut ranges = self.calls.iter().filter(|call| call.kind == VmaKind::Direct)
+            .map(|call| DirectInterval::from_call(call).map_err(|e| format!("recorded_direct_interval {:#x}+{:#x}: {e:?}", call.phys, call.size)))
+            .collect::<Result<Vec<_>, _>>()?;
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut shared = false;
+        let mut intervals: Vec<DirectInterval> = Vec::new();
+        for next in ranges {
+            match intervals.last_mut() {
+                Some(prev) if next.start < prev.end => {
+                    if next.mtype != prev.mtype {
+                        return Err(format!("recorded_direct_alias_type at {:#x}", next.start));
+                    }
+                    prev.end = prev.end.max(next.end);
+                    shared = true;
+                }
+                // Touching ranges alone do not prove a shared allocation.
+                _ => intervals.push(next),
+            }
+        }
+        Ok((intervals, shared))
+    }
+
+    /// Restore the physical intervals before installing any views. Two views of
+    /// the same recorded bytes need shared host storage as well as a common lifetime.
+    pub fn apply_to_process(&self) -> Result<bool, String> {
+        let (intervals, shared) = self.direct_intervals()?;
+        if shared && !crate::sections::on() {
+            return Err("recorded_direct_alias_without_shared_backing".into());
+        }
+        let mut st = crate::mem::MEM.lock();
+        let mut added = Vec::new();
+        for interval in intervals {
+            match interval.restore(&mut st) {
+                Ok(gaps) => added.extend(gaps),
+                Err(e) => {
+                    for (lo, hi) in added {
+                        st.dmem_release(lo, hi - lo);
+                    }
+                    return Err(format!("recorded_direct_allocation {:#x}..{:#x}: {e:?}", interval.start, interval.end));
+                }
+            }
+        }
+        if let Some(table) = self.prt {
+            *crate::hle::kernel::ps5::PRT_APERTURES.lock() = table;
+        }
+        for (i, call) in self.calls.iter().enumerate() {
+            // The whole plan already has backing, including overlaps in either VA order.
+            if let Err(e) = st.map(call.start, call.size, call.kind, call.prot, call.phys, call.mtype, call.name) {
+                for prior in &self.calls[..i] {
+                    st.unmap_range(prior.start, prior.end());
+                }
+                for (lo, hi) in added {
+                    st.dmem_release(lo, hi - lo);
+                }
+                return Err(format!("map_failed {:#x}+{:#x} ({e:?})", call.start, call.size));
+            }
+        }
+        Ok(shared)
     }
 }
 
@@ -545,6 +675,8 @@ mod tests {
             assert_eq!((v.kind, v.prot, v.size, v.phys, v.mtype), (VmaKind::Direct, 0xF3, 2 * B, 0x100_0000, 1), "the extra bits are kept as a boot keeps them");
             assert_eq!(st.find(base + 0x50_0000).unwrap().prot, RW | 0x100);
             assert!(st.find(base).is_none() && st.find(base + 3 * B).is_none() && st.find(base + 0x10_0000 + B).is_none(), "unsaved bytes are in no mapping");
+            assert_eq!(st.dmem_type_at(0x40_0000 + B), Some(2));
+            assert_eq!(st.dmem_type_at(0x40_0000), None, "only recorded bytes get backing");
         }
         // The module's pages are read-only to the process; the bytes go in through the bracket and the protection comes back.
         let module = p.calls.iter().find(|c| c.kind == VmaKind::Module).unwrap();
@@ -559,6 +691,55 @@ mod tests {
         for c in &p.calls {
             crate::mem::MEM.lock().unmap_range(c.start, c.end());
         }
+        crate::mem::MEM.lock().dmem_release(0x40_0000 + B, 2 * B);
+        crate::mem::MEM.lock().dmem_release(0x100_0000, 2 * B);
+    }
+
+    #[test]
+    fn n16h_direct_intervals_keep_aliases_and_refuse_guessed_relationships() {
+        let base = 0x7a2_0000_0000;
+        let physical = 0x2f00_0000;
+        let view = |va, phys, size, mtype| MapCall { start: va, size, kind: VmaKind::Direct, prot: PROT_CPU_READ, phys, mtype, name: SAVED_NAME };
+        let left = view(base, physical, 2 * PAGE, 4);
+        let alias = view(base + B, physical + PAGE, 2 * PAGE, 4);
+        let adjacent = view(base + 2 * B, physical + 3 * PAGE, PAGE, 4);
+        let mut plan = FramePlan { calls: vec![alias.clone(), adjacent, left.clone()], ..Default::default() };
+        let (intervals, shared) = plan.direct_intervals().unwrap();
+        assert!(shared);
+        assert_eq!(intervals, [
+            DirectInterval { start: physical, end: physical + 3 * PAGE, mtype: 4 },
+            DirectInterval { start: physical + 3 * PAGE, end: physical + 4 * PAGE, mtype: 4 },
+        ]);
+        let mut st = MemState::for_test();
+        intervals[0].restore(&mut st).unwrap();
+        assert!(DirectInterval::from_call(&alias).unwrap().restore(&mut st).unwrap().is_empty());
+        assert_eq!(st.dmem.len(), 1);
+        assert_eq!(st.dmem_type_at(physical + 3 * PAGE), None);
+        plan.calls[0].mtype = 5;
+        assert!(plan.direct_intervals().unwrap_err().contains("recorded_direct_alias_type"));
+        assert_eq!(DirectInterval::from_call(&plan.calls[0]).unwrap().restore(&mut st), Err(MemError::Invalid));
+        assert_eq!(st.dmem_type_at(physical + PAGE), Some(4));
+    }
+
+    #[test]
+    fn n16h_direct_backing_refuses_an_unmapped_byte_and_a_replaced_allocation() {
+        crate::hle::kernel::time::init();
+        let start = 0x7a3_0000_0000;
+        let phys = 0x2f10_0000;
+        let call = MapCall { start, size: B, kind: VmaKind::Direct, prot: PROT_CPU_READ, phys, mtype: 4, name: SAVED_NAME };
+        let map = || call.map_into(&mut crate::mem::MEM.lock()).unwrap();
+        map();
+        let old = crate::mem::direct_backing(start, start + B).expect("saved view has a lifetime");
+        assert_eq!(old.physical, phys);
+        assert!(crate::mem::direct_backing(start, start + B + 1).is_none());
+        assert!(crate::mem::direct_backing_current(old));
+        crate::mem::MEM.lock().dmem_release(phys, B);
+        map();
+        let replaced = crate::mem::direct_backing(start, start + B).expect("replacement is backed");
+        assert_ne!(old.lifetime, replaced.lifetime);
+        assert!(!crate::mem::direct_backing_current(old));
+        assert!(crate::mem::direct_backing_current(replaced));
+        crate::mem::MEM.lock().dmem_release(phys, B);
     }
 
     /// Each refusal by its own name, with the blocks around it still mapped: a block no record is under (0xFE), a mapchg range (inside, spanning, and touching without overlap), a Reserved record (and the host-hole one), a block over a gap;
@@ -758,7 +939,7 @@ mod tests {
         assert!(!p.from_table && p.prt.is_none() && p.refused.is_empty());
         let calls: Vec<(u64, u64)> = p.calls.iter().map(|c| (c.start, c.size)).collect();
         assert_eq!(calls, vec![(0x20_0000_0000, 0x2_1000), (0x20_0003_0000, 0x1_0000), (0x20_0010_0000, 0x1_0000)]);
-        assert!(p.calls.iter().all(|c| (c.kind, c.prot, c.phys, c.mtype, c.name) == (VmaKind::Flexible, 3, 0, 0, "census")));
+        assert!(p.calls.iter().all(|c| (c.kind, c.prot, c.phys, c.mtype, c.name) == (VmaKind::Flexible, 3, 0, 0, LEGACY_NAME)));
         assert_eq!(p.blocks.len(), 5);
         let touched = std::cell::Cell::new(false);
         assert!(p.apply(|_| touched.set(true), |_| Ok(())).is_empty());

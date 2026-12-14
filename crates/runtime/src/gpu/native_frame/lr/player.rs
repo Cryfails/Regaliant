@@ -115,7 +115,10 @@ pub(crate) struct SavedMem;
 
 impl GuestMem for SavedMem {
     fn map(&self, start: u64, size: u64) -> Result<(), String> {
-        crate::mem::MEM.lock().map(start, size, crate::mem::VmaKind::Flexible, SAVED_PROT, 0, 0, "saved").map(|_| ()).map_err(|e| format!("{e:?}"))
+        // An older save proves the bytes in this run. Each map gets its own
+        // owned lifetime, with no Direct address or relationship to another run.
+        crate::mem::MEM.lock().map(start, size, super::maps::LEGACY_KIND, SAVED_PROT, 0, 0, super::maps::LEGACY_NAME)
+            .map(|_| ()).map_err(|e| format!("{e:?}"))
     }
 
     fn write(&self, addr: u64, bytes: &[u8]) -> bool {
@@ -981,6 +984,39 @@ mod tests {
 
     fn blk(addr: u64, len: u64) -> (u64, u64, u64) {
         (addr, addr / BLK, len)
+    }
+
+    #[test]
+    fn n16h_legacy_copy_buffers_are_independent_saved_allocations() {
+        let Some(saves) = std::env::var_os("RPERF_JOINED_SAVES") else { return };
+        let save = Save::open(&std::path::Path::new(&saves).join("title-5357289c")).unwrap();
+        assert!(save.maps(3).unwrap().is_none());
+        let blocks = save.frame_blocks(3).unwrap();
+        crate::hle::kernel::time::init();
+        let base = 0x7a4_0000_0000;
+        for (i, (recorded, len)) in [(0x1016ffe830u64, 16), (0x11de300500, 720), (0x100ed7fcb0, 720)].into_iter().enumerate() {
+            let block = recorded & !(BLK - 1);
+            let original = save.inflate_block(blocks[&block]).unwrap();
+            let start = base + 2 * BLK * i as u64;
+            let offset = (recorded - block) as usize;
+            SavedMem.map(start, original.len() as u64).unwrap();
+            assert!(SavedMem.write(start, &original));
+            let addr = start + offset as u64;
+            assert!(crate::mem::readable(addr, len));
+            // This test owns these views and does not queue any writers.
+            let actual = unsafe { std::slice::from_raw_parts(addr as *const u8, len as usize) };
+            assert_eq!(actual, &original[offset..offset + len as usize]);
+            if i == 0 {
+                assert_eq!(actual, [0xb4, 0, 0, 0, 0xb4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            let st = crate::mem::MEM.lock();
+            let vma = st.find(addr).unwrap();
+            assert_eq!((vma.start, vma.kind, vma.name.as_str()), (start, super::super::maps::LEGACY_KIND, super::super::maps::LEGACY_NAME));
+            drop(st);
+            assert!(crate::mem::direct_backing(addr, addr + len).is_none());
+            assert!(!crate::mem::readable(start + BLK, 1));
+        }
+        SavedMem.unmap(base, base + 5 * BLK);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! E1 guard entries. The guard's modifier test and import still run unchanged.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use crate::patch::{GatedHandler, GatedHook, Patcher};
 
@@ -481,6 +481,215 @@ fn render_counts<const N: usize>(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The title site token (owner G488). Diagnostic, off by default: `DS_LIVE_REFUSAL_CENSUS=1`.
+// ---------------------------------------------------------------------------------------------
+//
+// Which of the 16 title draw sites called an AGC draw import. With the census on, `agc_cmd::register` enters the eight draw imports through
+// small wrappers that hand `token_enter` the import's return address and its guard index. The title's guard tail-jumps to the import, so the
+// return address is the site's (`SITES` plus `CALL_LEN`): a binary search finds the entry, with no caller walk, and its index is kept in a
+// thread local. The import then writes its packet and binds the packet's address to that site (`token_bind`). The live draw hook asks for the
+// packet when the draw's outcome is known (`token_outcome`): recorded, accepted with no call, or refused by name; `token_rows` prints them per
+// site on the status. With the census off nothing here runs: the imports are the originals and `token_on` is false.
+// It is a diagnosis of the title build (the site table is its fingerprint, as the rest of this file), and it goes after the first picture.
+// Default on in shipping would be work in the frame path a PC engine does not need: NOT NATIVE.
+
+/// No import entry is pending on this thread.
+const NO_SITE: u32 = u32::MAX;
+/// An import was entered through a wrapper whose return address is no title site.
+const UNMATCHED_SITE: u32 = u32::MAX - 1;
+/// Packets the token remembers (the oldest are all dropped past it: the packet addresses are reused every frame).
+const BOUND_PACKETS: usize = 1 << 16;
+/// Refusal names one site row keeps.
+const SITE_REFUSALS: usize = 8;
+/// The report rows after the 16 sites: draws the wrappers could not name, and draws no wrapper bound.
+const UNMATCHED_ROW: usize = SITES.len();
+const UNBOUND_ROW: usize = SITES.len() + 1;
+
+static TOKEN_ON: AtomicBool = AtomicBool::new(false);
+static TOKEN_BASE: AtomicU64 = AtomicU64::new(0);
+static TOKENS: parking_lot::Mutex<Option<Tokens>> = parking_lot::Mutex::new(None);
+
+thread_local! {
+    /// What the last draw import entered on this thread noted: a `SITES` index, `UNMATCHED_SITE`, or `NO_SITE`.
+    static TOKEN_SITE: Cell<u32> = const { Cell::new(NO_SITE) };
+}
+
+/// How a draw ended, for the site's row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiteOutcome {
+    /// The draw recorded at least one Vulkan draw call.
+    Recorded,
+    /// The lane accepted it and it recorded no call.
+    NoCall,
+    /// The draw was refused or skipped, by this name.
+    Refused(&'static str),
+}
+
+#[derive(Default)]
+struct SiteRow {
+    recorded: u64,
+    no_call: u64,
+    refused: u64,
+    refusals: Vec<(&'static str, u64)>,
+}
+
+impl SiteRow {
+    fn total(&self) -> u64 {
+        self.recorded.saturating_add(self.no_call).saturating_add(self.refused)
+    }
+
+    fn note(&mut self, outcome: SiteOutcome) {
+        match outcome {
+            SiteOutcome::Recorded => self.recorded = self.recorded.saturating_add(1),
+            SiteOutcome::NoCall => self.no_call = self.no_call.saturating_add(1),
+            SiteOutcome::Refused(name) => {
+                self.refused = self.refused.saturating_add(1);
+                match self.refusals.iter_mut().find(|(known, _)| *known == name) {
+                    Some((_, count)) => *count = count.saturating_add(1),
+                    None if self.refusals.len() < SITE_REFUSALS => self.refusals.push((name, 1)),
+                    // (A name past the cap is in `refused` and in no list.)
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
+struct Tokens {
+    /// The row each packet address was bound to by its import (a `SITES` index, or `UNMATCHED_ROW`).
+    packets: HashMap<u64, u8>,
+    rows: Vec<SiteRow>,
+}
+
+impl Tokens {
+    fn new() -> Self {
+        Self { packets: HashMap::new(), rows: (0..SITES.len() + 2).map(|_| SiteRow::default()).collect() }
+    }
+
+    fn bind(&mut self, packet: u64, site: u32) {
+        if self.packets.len() >= BOUND_PACKETS {
+            self.packets.clear();
+        }
+        let row = if (site as usize) < SITES.len() { site as usize } else { UNMATCHED_ROW };
+        self.packets.insert(packet, row as u8);
+    }
+
+    fn outcome(&mut self, packet: u64, outcome: SiteOutcome) {
+        let row = self.packets.get(&packet).map_or(UNBOUND_ROW, |&row| usize::from(row));
+        self.rows[row].note(outcome);
+    }
+
+    /// `NFRAME LIVE sites site=<call rva> guard=<guard rva> recorded=<n> refused=<n> no_call=<n> refusals=<name=n,...>` for each site that
+    /// drew, then one with `site=all`. `site=unmatched`: the wrapper could not name the site; `site=unbound`: no wrapper bound the packet.
+    fn render(&self) -> Vec<String> {
+        let mut rows = Vec::new();
+        let (mut recorded, mut no_call, mut refused) = (0u64, 0u64, 0u64);
+        for (index, row) in self.rows.iter().enumerate() {
+            if row.total() == 0 {
+                continue;
+            }
+            recorded = recorded.saturating_add(row.recorded);
+            no_call = no_call.saturating_add(row.no_call);
+            refused = refused.saturating_add(row.refused);
+            let site = match index {
+                UNMATCHED_ROW => "unmatched".to_owned(),
+                UNBOUND_ROW => "unbound".to_owned(),
+                index => format!("{:#x} guard={:#x}", SITES[index].0, GUARDS[SITES[index].1].rva),
+            };
+            let mut names = row.refusals.clone();
+            names.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            let names = if names.is_empty() {
+                "-".to_owned()
+            } else {
+                names.iter().map(|(name, count)| format!("{name}={count}")).collect::<Vec<_>>().join(",")
+            };
+            rows.push(format!(
+                "NFRAME LIVE sites site={site} recorded={} refused={} no_call={} refusals={names}",
+                row.recorded, row.refused, row.no_call
+            ));
+        }
+        if !rows.is_empty() {
+            rows.insert(0, format!("NFRAME LIVE sites site=all recorded={recorded} refused={refused} no_call={no_call}"));
+        }
+        rows
+    }
+}
+
+/// The `SITES` index of the title call that made the draw import `guard` return to `return_pc`, for a title at `base`: the call is the
+/// guard's own (`Title::site_index`), which tail-jumps to the import.
+fn site_of(base: u64, guard: usize, return_pc: u64) -> Option<usize> {
+    if guard >= GUARDS.len() {
+        return None;
+    }
+    Title { base }.site_index(guard, return_pc)
+}
+
+/// The title's base: the one the hooks were installed at, else the loaded main module's.
+fn token_base() -> Option<u64> {
+    let known = TOKEN_BASE.load(Relaxed);
+    if known != 0 {
+        return Some(known);
+    }
+    let base = match TITLE.get() {
+        Some(Ok(title)) => title.base,
+        _ => crate::loader::main_module()?.base,
+    };
+    TOKEN_BASE.store(base, Relaxed);
+    Some(base)
+}
+
+/// Arms the token (`agc_cmd::register`, `DS_LIVE_REFUSAL_CENSUS=1`): the draw imports bind their packets from now on.
+pub(crate) fn token_arm() {
+    TOKEN_ON.store(true, Relaxed);
+}
+
+/// Whether the token is armed: one relaxed load in each draw import.
+#[inline(always)]
+pub(crate) fn token_on() -> bool {
+    TOKEN_ON.load(Relaxed)
+}
+
+fn enter_with(base: Option<u64>, return_pc: u64, guard: usize) {
+    let site = base.and_then(|base| site_of(base, guard, return_pc));
+    TOKEN_SITE.set(site.map_or(UNMATCHED_SITE, |index| index as u32));
+}
+
+/// A draw import was entered (`agc_cmd`'s wrappers, which pass the return address at its entry and the import's guard index): note the site.
+/// Runs on the title's stack: a binary search over 16 entries and one thread-local store, no allocation.
+pub(crate) extern "sysv64" fn token_enter(return_pc: u64, guard: u32) {
+    enter_with(token_base(), return_pc, guard as usize);
+}
+
+/// The import wrote the packet at `packet`: bind it to the site its entry noted (taken: one entry binds one packet).
+pub(crate) fn token_bind(packet: u64) {
+    let site = TOKEN_SITE.replace(NO_SITE);
+    if packet == 0 || site == NO_SITE {
+        return;
+    }
+    TOKENS.lock().get_or_insert_with(Tokens::new).bind(packet, site);
+}
+
+/// The draw of the packet at `packet` ended as `outcome`: counted at the packet's site.
+pub(crate) fn token_outcome(packet: u64, outcome: SiteOutcome) {
+    TOKENS.lock().get_or_insert_with(Tokens::new).outcome(packet, outcome);
+}
+
+/// The status rows of the token (`Tokens::render`); empty while no draw ended.
+pub(crate) fn token_rows() -> Vec<String> {
+    TOKENS.lock().as_ref().map_or_else(Vec::new, Tokens::render)
+}
+
+/// What the last draw import entered on this thread noted, taken: None when none is pending, `Some(None)` when it could not name the site.
+#[cfg(test)]
+pub(crate) fn token_pending() -> Option<Option<usize>> {
+    match TOKEN_SITE.replace(NO_SITE) {
+        NO_SITE => None,
+        UNMATCHED_SITE => Some(None),
+        index => Some(Some(index as usize)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,5 +882,85 @@ mod tests {
         assert_eq!(unsafe { FlushInstructionCache(GetCurrentProcess(), code.0, 4096) }, 1);
         assert_eq!(run(0, 0, 0xe000_0000), 7);
         assert_eq!(HITS.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn draw_site_token_names_the_title_site_from_the_return_address_with_no_caller_walk() {
+        let base = 0x1000_0000;
+        for (index, (rva, guard, _)) in SITES.into_iter().enumerate() {
+            // The guard tail-jumps to the import: the return address at the import's entry is the guard call's return.
+            assert_eq!(site_of(base, guard, base + u64::from(rva + CALL_LEN)), Some(index), "site {rva:#x}");
+        }
+        // Another guard's import, a return that is no call of the table, none, and one past the text name no site.
+        assert_eq!(site_of(base, 3, base + 0x914411), None);
+        assert_eq!(site_of(base, 2, base + 0x914412), None);
+        assert_eq!(site_of(base, 0, 0), None);
+        assert_eq!(site_of(base, GUARDS.len(), base + 0x914411), None);
+        assert_eq!(site_of(base, 2, base + u64::from(TEXT_END) + 0x914411), None);
+        // The unused guards (no title site calls them) name none either.
+        for guard in [1, 4, 7] {
+            assert_eq!(site_of(base, guard, base + 0x914411), None);
+        }
+    }
+
+    #[test]
+    fn draw_site_token_entry_notes_the_site_once_and_an_unknown_return_as_unnamed() {
+        let base = 0x1000_0000;
+        enter_with(Some(base), base + 0x914411, 2);
+        assert_eq!(token_pending(), Some(Some(1)));
+        assert_eq!(token_pending(), None, "the pending site is taken");
+        // A return that is no site, and a title whose base is not known: entered, not named.
+        enter_with(Some(base), base + 0x914412, 2);
+        assert_eq!(token_pending(), Some(None));
+        enter_with(None, base + 0x914411, 2);
+        assert_eq!(token_pending(), Some(None));
+        // A bind with no packet binds nothing and still takes what was pending.
+        enter_with(Some(base), base + 0x914411, 2);
+        token_bind(0);
+        assert_eq!(token_pending(), None);
+        // With no entry pending (an import entered another way) a packet is bound to nothing.
+        token_bind(0x5000);
+        assert!(!TOKENS.lock().as_ref().is_some_and(|tokens| tokens.packets.contains_key(&0x5000)));
+    }
+
+    #[test]
+    fn draw_site_outcomes_count_per_site_with_the_refusal_names_and_unbound_draws_apart() {
+        let mut tokens = Tokens::new();
+        assert!(tokens.render().is_empty(), "no draw ended: no row");
+        // Site 1 is the DrawIndexOffset call at 0x91440c, site 0 the DrawIndexAuto call at 0x913c7d.
+        tokens.bind(0x5000, 1);
+        tokens.bind(0x5100, 0);
+        tokens.bind(0x5200, UNMATCHED_SITE);
+        tokens.outcome(0x5000, SiteOutcome::Recorded);
+        tokens.outcome(0x5000, SiteOutcome::Recorded);
+        tokens.outcome(0x5000, SiteOutcome::Refused("texture_format_unmapped"));
+        tokens.outcome(0x5000, SiteOutcome::Refused("blend_unsupported"));
+        tokens.outcome(0x5000, SiteOutcome::Refused("texture_format_unmapped"));
+        tokens.outcome(0x5100, SiteOutcome::NoCall);
+        tokens.outcome(0x5200, SiteOutcome::Recorded);
+        tokens.outcome(0x9999, SiteOutcome::Refused("blend_unsupported"));
+        let rows = tokens.render();
+        assert_eq!(rows[0], "NFRAME LIVE sites site=all recorded=3 refused=4 no_call=1");
+        let has = |text: &str| assert!(rows.iter().any(|row| row == text), "{text}\n{rows:#?}");
+        has("NFRAME LIVE sites site=0x91440c guard=0x1d0b070 recorded=2 refused=3 no_call=0 refusals=texture_format_unmapped=2,blend_unsupported=1");
+        has("NFRAME LIVE sites site=0x913c7d guard=0x1d0b050 recorded=0 refused=0 no_call=1 refusals=-");
+        has("NFRAME LIVE sites site=unmatched recorded=1 refused=0 no_call=0 refusals=-");
+        has("NFRAME LIVE sites site=unbound recorded=0 refused=1 no_call=0 refusals=blend_unsupported=1");
+        assert_eq!(rows.len(), 5);
+        // A packet bound again (the buffer is reused) takes the new site.
+        tokens.bind(0x5000, 0);
+        tokens.outcome(0x5000, SiteOutcome::Recorded);
+        assert!(tokens.render().iter().any(|row| row.contains("site=0x913c7d guard=0x1d0b050 recorded=1 refused=0 no_call=1")));
+    }
+
+    #[test]
+    fn draw_site_token_keeps_at_most_the_refusal_names_a_row_holds() {
+        let mut row = SiteRow::default();
+        const NAMES: [&str; 10] = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"];
+        for name in NAMES {
+            row.note(SiteOutcome::Refused(name));
+        }
+        // Every refusal counts; only the first SITE_REFUSALS names are listed.
+        assert_eq!((row.refused, row.refusals.len()), (10, SITE_REFUSALS));
     }
 }

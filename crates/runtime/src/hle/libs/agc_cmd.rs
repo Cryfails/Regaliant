@@ -872,16 +872,16 @@ sysv! {
     fn sceAgcDcbDrawIndex(cb: u64, count: u32, addr: u64, modifier: u64) -> u64 {
         draw_trace("DrawIndex", count);
         let [max_size, index_lo, index_hi, count, initiator] = multi_instanced::draw_index_2(count, addr, draw_initiator(modifier, 0));
-        emit(cb, &[hdr(op::DRAW_INDEX_2, 5, DCB), max_size, index_lo, index_hi, count, initiator])
+        site_bound(emit(cb, &[hdr(op::DRAW_INDEX_2, 5, DCB), max_size, index_lo, index_hi, count, initiator]))
     }
     fn sceAgcDcbDrawIndexGetSize() -> u64 { 24 }
     fn sceAgcDcbDrawIndexAuto(cb: u64, count: u32, modifier: u64) -> u64 {
-        emit(cb, &[hdr(op::DRAW_INDEX_AUTO, 2, DCB), count, draw_initiator(modifier, 2)])
+        site_bound(emit(cb, &[hdr(op::DRAW_INDEX_AUTO, 2, DCB), count, draw_initiator(modifier, 2)]))
     }
     fn sceAgcDcbDrawIndexAutoGetSize() -> u64 { 12 }
     fn sceAgcDcbDrawIndexOffset(cb: u64, offset: u32, count: u32, modifier: u64) -> u64 {
         draw_trace("DrawIndexOffset", count);
-        emit(cb, &[hdr(op::DRAW_INDEX_OFFSET_2, 4, DCB), offset.wrapping_add(count), offset, count, draw_initiator(modifier, 0)])
+        site_bound(emit(cb, &[hdr(op::DRAW_INDEX_OFFSET_2, 4, DCB), offset.wrapping_add(count), offset, count, draw_initiator(modifier, 0)]))
     }
     fn sceAgcDcbDrawIndexOffsetGetSize() -> u64 { 20 }
     /// The arguments are the SysV order the title's own guard passes (cb rdi, count esi, index address rdx, ids table rcx, instances r8d,
@@ -891,7 +891,7 @@ sysv! {
     fn sceAgcDcbDrawIndexMultiInstanced(cb: u64, count: u32, addr: u64, ids: u64, instances: u32, modifier: u64) -> u64 {
         draw_trace("DrawIndexMultiInstanced", count);
         let draw = multi_instanced::MultiInstanced { count, index: addr, ids, instances, initiator: draw_initiator(modifier, 0) };
-        private(cb, DCB, pop::DRAW_INDEX_MULTI_INSTANCED, &draw.args())
+        site_bound(private(cb, DCB, pop::DRAW_INDEX_MULTI_INSTANCED, &draw.args()))
     }
     /// 10 dwords: the NOP header, the magic, the operation and seven arguments.
     fn sceAgcDcbDrawIndexMultiInstancedGetSize() -> u64 { 40 }
@@ -913,20 +913,20 @@ sysv! {
     }
     fn sceAgcDcbDrawIndexIndirectGetSize() -> u64 { 20 }
     fn sceAgcDcbDrawIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
-        emit(cb, &[hdr(op::DRAW_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 2)])
+        site_bound(emit(cb, &[hdr(op::DRAW_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 2)]))
     }
     fn sceAgcDcbDrawIndirectGetSize() -> u64 { 20 }
     /// DRAW_INDIRECT_MULTI: offset, base vtx loc, start inst loc, flags
     /// (count_indirect_enable bit 30), count, count addr lo/hi, stride, initiator.
     fn sceAgcDcbDrawIndirectMulti(cb: u64, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64) -> u64 {
-        emit(cb, &[hdr(op::DRAW_INDIRECT_MULTI, 9, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 2)])
+        site_bound(emit(cb, &[hdr(op::DRAW_INDIRECT_MULTI, 9, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 2)]))
     }
     fn sceAgcDcbDrawIndirectMultiGetSize() -> u64 { 40 }
     fn sceAgcDcbDrawIndexIndirectMulti(cb: u64, offset: u32, count_indirect: u32, max_count: u32, count_addr: u64, stride: u32, modifier: u64) -> u64 {
         if command_observation_allowed() {
             indirect_trace("DrawIndexIndirectMulti", offset);
         }
-        emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)])
+        site_bound(emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT_MULTI, 9, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, (count_indirect & 1) << 30, max_count, lo(count_addr), hi(count_addr), stride, draw_initiator(modifier, 0)]))
     }
     fn sceAgcDcbDrawIndexIndirectMultiGetSize() -> u64 { 40 }
 
@@ -1163,7 +1163,7 @@ fn draw_index_indirect(cb: u64, offset: u32, modifier: u64) -> u64 {
         }
         indirect_trace("DrawIndexIndirect", offset);
     }
-    emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 0)])
+    site_bound(emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, INDIRECT_START_INSTANCE_NO_REGISTER, draw_initiator(modifier, 0)]))
 }
 
 // The known title wrapper tail-jumps to this import. Save the bit and walk
@@ -1251,6 +1251,89 @@ fn draw_index_indirect_import() -> unsafe extern "sysv64" fn(u64, u32, u64) -> u
     }
 }
 
+/// The title site token (owner G488, diagnostic, `DS_LIVE_REFUSAL_CENSUS=1`): the packet a draw import wrote is bound to the site its entry
+/// noted (`draw_sites::token_bind`). One relaxed load per draw with the census off.
+#[inline(always)]
+fn site_bound(packet: u64) -> u64 {
+    use crate::gpu::native_pass::draw_sites;
+    if draw_sites::token_on() {
+        draw_sites::token_bind(packet);
+    }
+    packet
+}
+
+/// The draw imports as the registry would otherwise serve them, by guard index (`draw_sites::GUARDS`): the site token's wrappers jump to them.
+static SITE_ENTRY: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+// Each wrapper hands `draw_sites::token_enter` the return address at the import's entry (the title's guard tail-jumps to the import, so it is
+// the guard call's, which names the site) and the guard index, then goes on to the original import with every argument as it was: the six
+// argument registers are saved around the call and the stack arguments are never touched. The call is made with the stack aligned.
+macro_rules! site_token_entries {
+    ($(fn $entry:ident = $guard:literal;)*) => {
+        $(
+            #[unsafe(naked)]
+            unsafe extern "sysv64" fn $entry() {
+                std::arch::naked_asm!(
+                    "mov r10, qword ptr [rsp]",
+                    "push rdi",
+                    "push rsi",
+                    "push rdx",
+                    "push rcx",
+                    "push r8",
+                    "push r9",
+                    "sub rsp, 8",
+                    "mov rdi, r10",
+                    "mov esi, {guard}",
+                    "call {enter}",
+                    "add rsp, 8",
+                    "pop r9",
+                    "pop r8",
+                    "pop rcx",
+                    "pop rdx",
+                    "pop rsi",
+                    "pop rdi",
+                    "jmp qword ptr [rip + {original} + {offset}]",
+                    guard = const $guard,
+                    offset = const 8 * $guard,
+                    enter = sym crate::gpu::native_pass::draw_sites::token_enter,
+                    original = sym SITE_ENTRY,
+                )
+            }
+        )*
+    };
+}
+site_token_entries! {
+    fn site_entry_auto = 0;
+    fn site_entry_index = 1;
+    fn site_entry_offset = 2;
+    fn site_entry_indirect = 3;
+    fn site_entry_indirect_multi = 4;
+    fn site_entry_index_indirect_multi = 5;
+    fn site_entry_index_indirect = 6;
+    fn site_entry_index_multi_instanced = 7;
+}
+
+/// `DS_LIVE_REFUSAL_CENSUS=1`: serves the eight draw imports through the site token's wrappers (the Spot capture's wrappers, when it is on,
+/// take their place). The originals are what `register` chose for each.
+fn register_site_token_imports(r: &mut Registry) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let entries: [(&str, u64, u64); 8] = [
+        ("sceAgcDcbDrawIndexAuto", site_entry_auto as *const () as u64, sceAgcDcbDrawIndexAuto as *const () as u64),
+        ("sceAgcDcbDrawIndex", site_entry_index as *const () as u64, sceAgcDcbDrawIndex as *const () as u64),
+        ("sceAgcDcbDrawIndexOffset", site_entry_offset as *const () as u64, sceAgcDcbDrawIndexOffset as *const () as u64),
+        ("sceAgcDcbDrawIndirect", site_entry_indirect as *const () as u64, sceAgcDcbDrawIndirect as *const () as u64),
+        ("sceAgcDcbDrawIndirectMulti", site_entry_indirect_multi as *const () as u64, sceAgcDcbDrawIndirectMulti as *const () as u64),
+        ("sceAgcDcbDrawIndexIndirectMulti", site_entry_index_indirect_multi as *const () as u64, sceAgcDcbDrawIndexIndirectMulti as *const () as u64),
+        ("sceAgcDcbDrawIndexIndirect", site_entry_index_indirect as *const () as u64, draw_index_indirect_import() as *const () as u64),
+        ("sceAgcDcbDrawIndexMultiInstanced", site_entry_index_multi_instanced as *const () as u64, sceAgcDcbDrawIndexMultiInstanced as *const () as u64),
+    ];
+    for (index, (name, entry, original)) in entries.into_iter().enumerate() {
+        SITE_ENTRY[index].store(original, Relaxed);
+        r.func("libSceAgc", name, entry);
+    }
+    crate::gpu::native_pass::draw_sites::token_arm();
+}
+
 pub fn register(r: &mut Registry) {
     let entry = draw_index_indirect_import() as *const () as usize as u64;
     r.func("libSceAgc", "sceAgcDcbDrawIndexIndirect", entry);
@@ -1295,6 +1378,8 @@ pub fn register(r: &mut Registry) {
     ]);
     if command_observation_allowed() && crate::gpu::native_pass::spotcap::requested() {
         register_spot_draw_imports(r);
+    } else if crate::gpu::native_frame::live::refusal_census_requested() {
+        register_site_token_imports(r);
     }
     r.func_nid("libSceAgc", "-KRzWekV120", "-KRzWekV120 (unnamed: set VGT_INDEX_TYPE)", ds_agc_dcb_set_index_type as *const () as u64);
     r.func_nid("libSceAgc", "qj7QZpgr9Uw", "qj7QZpgr9Uw (unnamed: context state operation)", ds_agc_dcb_context_state_op as *const () as u64);
@@ -1330,6 +1415,33 @@ mod native_writer_tests {
         assert!(reader.stops.is_empty(), "{:?}", reader.stops);
         assert_eq!(host.rd32(LABEL), 0x4275);
         assert_eq!(host.rd32(LABEL + 4), 0);
+    }
+
+    #[test]
+    fn agc_cmd_draw_site_bound_is_the_identity_and_the_wrapper_writes_the_import_s_packet() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use crate::gpu::native_pass::draw_sites;
+        // With the token off (the default) the packet address passes through as it is.
+        assert_eq!(site_bound(0x1234), 0x1234);
+        assert_eq!(site_bound(0), 0);
+
+        // The wrapper hands the import every argument as it was and tail-jumps to it: the same packet, the same returned offset.
+        fn draw(entry: unsafe extern "sysv64" fn(u64, u32, u64) -> u64) -> ([u32; 16], u64) {
+            let mut words = [0u32; 16];
+            let bottom = words.as_mut_ptr() as u64;
+            let top = bottom + 64;
+            let mut cb = [bottom, top, bottom, top, 0, 0, 0];
+            let packet = unsafe { entry(cb.as_mut_ptr() as u64, 0x77, 0x1_0000_0003) };
+            (words, packet - bottom)
+        }
+        SITE_ENTRY[0].store(sceAgcDcbDrawIndexAuto as *const () as u64, Relaxed);
+        let wrapper: unsafe extern "sysv64" fn(u64, u32, u64) -> u64 = unsafe {
+            std::mem::transmute::<unsafe extern "sysv64" fn(), unsafe extern "sysv64" fn(u64, u32, u64) -> u64>(site_entry_auto)
+        };
+        let direct: unsafe extern "sysv64" fn(u64, u32, u64) -> u64 = sceAgcDcbDrawIndexAuto;
+        assert_eq!(draw(wrapper), draw(direct));
+        // The wrapper noted its entry: this return address is no title site (no title is loaded in a unit test), so the entry is unnamed.
+        assert_eq!(draw_sites::token_pending(), Some(None));
     }
 
     #[test]

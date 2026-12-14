@@ -1,13 +1,15 @@
 //! Opt-in accounting of the first refusal of each live consumer call; the refusal books and execution decisions are unchanged.
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::ops::Bound;
 use std::panic::Location;
 use std::sync::OnceLock;
 
-use super::super::compute::{At, GuestRange, refusal};
-use super::super::issue::seam::LiveLatest;
+use super::super::compute::{At, GuestRange, cmd_name, refusal};
+use super::super::issue::seam::{LiveLatest, Unrun};
+use super::super::issue::taint::TaintReason;
 pub(super) use super::super::present::validation::attribute;
 use super::super::present::validation::WriterAttribution;
 use super::{End, Link, Refused, RefusedRing, is_reader};
@@ -750,6 +752,209 @@ impl Snapshot {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Commands that ran on inputs nothing proved (owner G487)
+// ---------------------------------------------------------------------------------------------
+//
+// A live command whose input had no proof (a writer the engine skipped, a version the history does not hold, ...) is no longer skipped: it runs
+// on the game's memory as it is in queue order, and its taint book holds the reasons (`issue/taint.rs`). The live wrapper hands them here after
+// the call (`note_unproven`). Always on: one count per reason name (`unproven_row`). With `DS_LIVE_REFUSAL_CENSUS=1`: the same counts by root,
+// the command that is the reason's root (a skipped writer, a history blocker, or none: `no_writer`), named by the ring (`unproven_rows`).
+// Nothing is watched per frame: a clean command never gets here.
+
+/// Most distinct reason names the always-on count keeps (a call past it is counted in `other`).
+const UNPROVEN_REASONS: usize = 512;
+/// Most (reason, root) pairs the census keeps (a pair past it is counted in `roots_dropped`).
+const UNPROVEN_ROOTS: usize = 1 << 12;
+/// The reasons the always-on row lists.
+const UNPROVEN_TOP: usize = 16;
+/// The rows the census lists.
+const UNPROVEN_ROWS: usize = 64;
+
+/// What a reason is rooted at: a command (`At::cmd` key, `Unrun::NO_CMD` for a CP operation), the history's blocker of the read (queue,
+/// command number, packet), or nothing that ran in this boot (boot data or CPU data).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum RootKey {
+    Command(u64),
+    Blocker(u32, u64, u64),
+    NoWriter,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RootCount {
+    commands: u64,
+    /// The first command (`At::cmd`) that carried the reason under this root.
+    first: u64,
+}
+
+#[derive(Default)]
+pub(super) struct UnprovenBook {
+    commands: u64,
+    /// Calls by kind, in `Command::kind` order: draw, dispatch, cp, cpu read.
+    by_kind: [u64; 4],
+    reasons: HashMap<String, u64>,
+    reasons_dropped: u64,
+    roots: HashMap<String, HashMap<RootKey, RootCount>>,
+    root_pairs: usize,
+    roots_dropped: u64,
+}
+
+impl UnprovenBook {
+    /// One call that ran with `reasons` (never empty for a counted call). `census`: keep the roots too.
+    pub(super) fn note(&mut self, census: bool, at: At, command: Command, reasons: &[TaintReason], blocker: Option<(u32, u64, u64)>) {
+        if reasons.is_empty() {
+            return;
+        }
+        self.commands = self.commands.saturating_add(1);
+        let kind = &mut self.by_kind[command.kind()];
+        *kind = kind.saturating_add(1);
+        for reason in reasons {
+            match self.reasons.get_mut(reason.kind.as_str()) {
+                Some(n) => *n = n.saturating_add(1),
+                None if self.reasons.len() < UNPROVEN_REASONS => {
+                    self.reasons.insert(reason.kind.clone(), 1);
+                }
+                None => self.reasons_dropped = self.reasons_dropped.saturating_add(1),
+            }
+            if census {
+                self.note_roots(reason, at, blocker);
+            }
+        }
+    }
+
+    fn note_roots(&mut self, reason: &TaintReason, at: At, blocker: Option<(u32, u64, u64)>) {
+        // A reason with no root command: the history's blocker of the read when it named one, else nothing in this boot wrote the bytes.
+        let keys: Vec<RootKey> = if reason.roots.is_empty() {
+            vec![blocker.map_or(RootKey::NoWriter, |(queue, seq, packet)| RootKey::Blocker(queue, seq, packet))]
+        } else {
+            reason.roots.iter().map(|&key| RootKey::Command(key)).collect()
+        };
+        if !self.roots.contains_key(reason.kind.as_str()) {
+            if self.root_pairs >= UNPROVEN_ROOTS {
+                self.roots_dropped = self.roots_dropped.saturating_add(1);
+                return;
+            }
+            self.roots.insert(reason.kind.clone(), HashMap::new());
+        }
+        let Some(per_root) = self.roots.get_mut(reason.kind.as_str()) else { return };
+        for key in keys {
+            match per_root.get_mut(&key) {
+                Some(count) => count.commands = count.commands.saturating_add(1),
+                None if self.root_pairs < UNPROVEN_ROOTS => {
+                    per_root.insert(key, RootCount { commands: 1, first: at.cmd() });
+                    self.root_pairs += 1;
+                }
+                None => self.roots_dropped = self.roots_dropped.saturating_add(1),
+            }
+        }
+    }
+
+    /// `NFRAME LIVE unproven total=<n> draws=<n> dispatches=<n> cp=<n> cpu_read=<n> <reason>=<n> ...` (the 16 most counted reasons, then `other`),
+    /// None while no call has run with a reason.
+    pub(super) fn row(&self) -> Option<String> {
+        if self.commands == 0 {
+            return None;
+        }
+        let [draws, dispatches, cp, cpu_read] = self.by_kind;
+        let mut names: Vec<(&str, u64)> = self.reasons.iter().map(|(name, n)| (name.as_str(), *n)).collect();
+        names.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let other = names.iter().skip(UNPROVEN_TOP).fold(self.reasons_dropped, |sum, (_, n)| sum.saturating_add(*n));
+        let mut row = format!("NFRAME LIVE unproven total={} draws={draws} dispatches={dispatches} cp={cp} cpu_read={cpu_read}", self.commands);
+        for (name, n) in names.iter().take(UNPROVEN_TOP) {
+            let _ = write!(row, " {name}={n}");
+        }
+        if other != 0 {
+            let _ = write!(row, " other={other}");
+        }
+        Some(row)
+    }
+
+    /// `NFRAME LIVE CENSUS_UNPROVEN reason=<name> commands=<n> root=<root name or no_writer> root_cmds=<first 8> first=<command>`, most commands
+    /// first. The root's name is its refusal in the ring (`outside_ring` when the ring no longer holds it). Empty with the census off.
+    pub(super) fn rows(&self, ring: &RefusedRing) -> Vec<String> {
+        struct Group {
+            commands: u64,
+            first: u64,
+            cmds: Vec<String>,
+        }
+        let mut flat: Vec<(&str, RootKey, RootCount)> = self.roots.iter()
+            .flat_map(|(reason, per_root)| per_root.iter().map(move |(key, count)| (reason.as_str(), *key, *count)))
+            .collect();
+        flat.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
+        let mut groups: BTreeMap<(&str, &'static str), Group> = BTreeMap::new();
+        for (reason, key, count) in flat {
+            let group = groups.entry((reason, root_name(ring, key))).or_insert_with(|| Group { commands: 0, first: count.first, cmds: Vec::new() });
+            group.commands = group.commands.saturating_add(count.commands);
+            if group.cmds.len() < ROOTS_NOTED {
+                let text = root_text(key);
+                if !group.cmds.contains(&text) {
+                    group.cmds.push(text);
+                }
+            }
+        }
+        let mut list: Vec<((&str, &'static str), Group)> = groups.into_iter().collect();
+        list.sort_by(|a, b| b.1.commands.cmp(&a.1.commands).then_with(|| a.0.cmp(&b.0)));
+        let mut rows = Vec::with_capacity(list.len().min(UNPROVEN_ROWS) + 1);
+        let mut omitted = (0u64, 0u64);
+        for (index, ((reason, root), group)) in list.into_iter().enumerate() {
+            if index >= UNPROVEN_ROWS {
+                omitted = (omitted.0 + 1, omitted.1.saturating_add(group.commands));
+                continue;
+            }
+            rows.push(format!(
+                "NFRAME LIVE CENSUS_UNPROVEN reason={reason} commands={} root={root} root_cmds={} first={}",
+                group.commands, group.cmds.join(","), cmd_name(group.first)
+            ));
+        }
+        if omitted.0 != 0 || self.roots_dropped != 0 {
+            rows.push(format!("NFRAME LIVE CENSUS_UNPROVEN_OMITTED rows={} commands={} roots_dropped={}", omitted.0, omitted.1, self.roots_dropped));
+        }
+        rows
+    }
+}
+
+/// The name of a root: the refusal the ring holds for its command (a skipped writer's own reason), `cp` for a CP operation, `no_writer` when
+/// nothing ran, `outside_ring` for a command the ring no longer holds.
+fn root_name(ring: &RefusedRing, key: RootKey) -> &'static str {
+    match key {
+        RootKey::NoWriter => "no_writer",
+        RootKey::Command(Unrun::NO_CMD) => "cp",
+        RootKey::Command(command) => ring.by_key.get(&command)
+            .and_then(|identity| ring.by_command.get(identity))
+            .map_or("outside_ring", |booked| booked.name),
+        RootKey::Blocker(queue, seq, packet) => ring.by_command.get(&(queue, seq, packet)).map_or("outside_ring", |booked| booked.name),
+    }
+}
+
+fn root_text(key: RootKey) -> String {
+    match key {
+        RootKey::NoWriter => "-".to_owned(),
+        RootKey::Command(command) => cmd_name(command),
+        RootKey::Blocker(queue, seq, _) => format!("q{queue}#{seq}"),
+    }
+}
+
+static UNPROVEN: parking_lot::Mutex<Option<UnprovenBook>> = parking_lot::Mutex::new(None);
+
+/// A live call ran with these reasons in its taint book (`delta.taint`): count it. The blocker is the history's blocker of the read, for a
+/// reason that has no root command (`take_blocker`). One short lock per call that ran tainted; a clean call never comes here.
+pub(super) fn note_unproven(at: At, command: Command, reasons: &[TaintReason], blocker: Option<(u32, u64, u64)>) {
+    if reasons.is_empty() {
+        return;
+    }
+    UNPROVEN.lock().get_or_insert_with(Default::default).note(enabled(), at, command, reasons, blocker);
+}
+
+/// The always-on row (`UnprovenBook::row`) of the process, None while nothing ran unproven.
+pub(super) fn unproven_row() -> Option<String> {
+    UNPROVEN.lock().as_ref().and_then(UnprovenBook::row)
+}
+
+/// The census rows (`UnprovenBook::rows`) of the process. The ring is the caller's, locked.
+pub(super) fn unproven_rows(ring: &RefusedRing) -> Vec<String> {
+    UNPROVEN.lock().as_ref().map_or_else(Vec::new, |book| book.rows(ring))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Link, Span, hole, refusal};
@@ -1370,5 +1575,82 @@ mod tests {
         let rows = image_rows(&ring);
         assert!(rows[0].contains("observed=4 root=1 derived=1 linked=1 candidate=0 unresolved=2"), "{}", rows[0]);
         assert!(rows.iter().any(|r| r.contains("reason=texture_dcc cause=- root=1 derived=1 linked=1")), "{rows:?}");
+    }
+
+    fn reason(kind: &str, addr: u64, roots: &[u64]) -> TaintReason {
+        TaintReason { kind: kind.to_string(), addr, roots: roots.to_vec(), more: 0 }
+    }
+
+    fn carried_at(seq: u64) -> At {
+        At { queue: 64, submit: 1, packet: 0x9000 + seq, seq }
+    }
+
+    #[test]
+    fn unproven_two_reasons_with_one_root_count_once_each_and_rank_under_that_root() {
+        let mut ring = enabled_ring();
+        let a = skipped(1, 0xa1, "image_unresolved", None);
+        book(&mut ring, Some(1), a, &[], Command::Dispatch(0xa1));
+        let root = at_of(&a).cmd();
+        let mut unproven = UnprovenBook::default();
+        let reasons = [reason(refusal::UNRUN_WRITER_READ, 0x8000, &[root]), reason(hole::READ_BEFORE_WRITE, 0x9000, &[root])];
+        unproven.note(true, carried_at(9), Command::Dispatch(7), &reasons, None);
+        // A second command carries only the first reason: it ranks above the other under the same root.
+        unproven.note(true, carried_at(10), Command::Draw, &reasons[..1], None);
+        let rows = unproven.rows(&ring);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].contains("reason=unrun_writer_read commands=2 root=image_unresolved root_cmds=q64#1 first=q64#9"), "{}", rows[0]);
+        assert!(rows[1].contains("reason=read_before_write commands=1 root=image_unresolved root_cmds=q64#1 first=q64#9"), "{}", rows[1]);
+        // The always-on row counts commands by kind and reasons by name.
+        let row = unproven.row().expect("a call ran unproven");
+        assert!(row.starts_with("NFRAME LIVE unproven total=2 draws=1 dispatches=1 cp=0 cpu_read=0 "), "{row}");
+        assert!(row.contains(" unrun_writer_read=2") && row.contains(" read_before_write=1"), "{row}");
+        assert!(unproven.row().is_some_and(|r| !r.contains("other=")), "{row}");
+    }
+
+    #[test]
+    fn unproven_a_reason_with_no_roots_and_no_blocker_is_no_writer_and_a_blocker_names_its_command() {
+        let mut ring = enabled_ring();
+        let blocker = skipped(5, 0xb5, "pgm_unregistered", None);
+        book(&mut ring, Some(5), blocker, &[], Command::Dispatch(0xb5));
+        let mut unproven = UnprovenBook::default();
+        unproven.note(true, carried_at(20), Command::Dispatch(1), &[reason("desc_not_proven", 0x100, &[])], None);
+        unproven.note(true, carried_at(21), Command::Dispatch(1), &[reason("resource_alias_unproven", 0x200, &[])], Some((blocker.queue, blocker.seq, blocker.packet)));
+        // A blocker the ring no longer holds, and a CP operation as the root.
+        unproven.note(true, carried_at(22), Command::Cp, &[reason("resource_alias_unproven", 0x300, &[Unrun::NO_CMD])], None);
+        unproven.note(true, carried_at(23), Command::Dispatch(1), &[reason("read_before_write", 0x400, &[])], Some((64, 999, 0)));
+        let rows = unproven.rows(&ring);
+        let find = |reason: &str, root: &str| rows.iter().find(|r| r.contains(&format!("reason={reason} commands=1 root={root} "))).cloned();
+        assert!(find("desc_not_proven", "no_writer").is_some_and(|r| r.contains("root_cmds=- ")), "{rows:?}");
+        assert!(find("resource_alias_unproven", "pgm_unregistered").is_some_and(|r| r.contains("root_cmds=q64#5 ")), "{rows:?}");
+        assert!(find("resource_alias_unproven", "cp").is_some_and(|r| r.contains("root_cmds=cp ")), "{rows:?}");
+        assert!(find("read_before_write", "outside_ring").is_some(), "{rows:?}");
+        assert!(unproven.row().is_some_and(|r| r.contains("cp=1")), "{:?}", unproven.row());
+    }
+
+    #[test]
+    fn unproven_the_row_lists_the_top_16_reasons_and_counts_the_rest_as_other() {
+        let mut unproven = UnprovenBook::default();
+        assert!(unproven.row().is_none(), "nothing ran unproven");
+        for i in 0..20u64 {
+            let name = format!("reason_{i:02}");
+            for _ in 0..(20 - i) {
+                unproven.note(false, carried_at(i), Command::Dispatch(1), &[reason(&name, 0, &[])], None);
+            }
+        }
+        let row = unproven.row().expect("calls ran unproven");
+        assert!(row.contains(" reason_00=20") && row.contains(" reason_15=5"), "{row}");
+        assert!(!row.contains("reason_16="), "{row}");
+        // Reasons 16 to 19 were counted 4, 3, 2 and 1 times.
+        assert!(row.ends_with(" other=10"), "{row}");
+        // The census is off: no roots are kept and no census row is made.
+        assert!(unproven.rows(&enabled_ring()).is_empty());
+    }
+
+    #[test]
+    fn unproven_an_empty_reason_list_counts_nothing() {
+        let mut unproven = UnprovenBook::default();
+        unproven.note(true, carried_at(1), Command::Draw, &[], None);
+        assert!(unproven.row().is_none());
+        assert!(unproven.rows(&enabled_ring()).is_empty());
     }
 }

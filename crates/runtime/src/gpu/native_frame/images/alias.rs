@@ -392,6 +392,15 @@ impl AliasInvalidation for AliasPlan<'_> {
         Ok(())
     }
 
+    /// Wholly the device's value: the image's record names every byte of the reach as a block with no memory. A plan with no provider
+    /// (every plan that is not the live one) and a reach with no bytes say no. One provider call, no allocation beyond its own list.
+    fn device_value(&self, _arena: &dyn Arena, reach: ResourceRegion) -> Result<bool, &'static str> {
+        if self.device.is_none() || reach.bytes.len == 0 {
+            return Ok(false);
+        }
+        Ok(lies_in_device(&self.device_ranges(reach)?, reach.bytes))
+    }
+
     fn cuts(&self, reach: ResourceRegion, runs: &[Backing], out: &mut Vec<Invalidation>) -> Result<(), &'static str> {
         let end = checked_end(reach.bytes)?;
         validate_runs(runs)?;
@@ -2286,6 +2295,7 @@ pub(crate) mod tests {
         let ss = layout.slice_size;
         Entry {
             cube_ok: false,
+            view2d_ok: false,
             device_value: Vec::new(),
             sparse: None,
             srgb_pair: None,
@@ -4809,5 +4819,56 @@ mod n20sr_tests {
         plan.cuts(reach(), &[a, b], &mut cuts).unwrap();
         assert_eq!(cuts.len(), 1, "the version over the first block");
         assert_eq!(cuts[0].affected.bytes, first);
+    }
+}
+
+#[cfg(test)]
+mod n20vx_tests {
+    use super::*;
+    use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+
+    const BASE: u64 = 0x2_0000;
+
+    fn range(base: u64, len: u64) -> GuestRange {
+        GuestRange { base, len }
+    }
+
+    fn reach(bytes: GuestRange) -> ResourceRegion {
+        ResourceRegion { resource: Resource::Host, bytes, rect: None, z: None, samples: None }
+    }
+
+    /// `AliasPlan::device_value`: the whole reach is the device's value only where the plan's provider says so for every byte of it.
+    #[test]
+    fn a_reach_is_the_devices_value_only_where_every_byte_of_it_is() {
+        let arena = OneRun { base: BASE, bytes: vec![0; 192], save_holes: Vec::new() };
+        let nothing = |_: &dyn Arena, _: ResourceRegion| -> Result<Vec<Backing>, &'static str> { Ok(Vec::new()) };
+        let versions = |_: Backing, _: &mut VisitVersion<'_>| Ok(());
+        let whole = range(BASE, 192);
+        let device = |ranges: Vec<GuestRange>| move |_: ResourceRegion| -> Result<Vec<GuestRange>, &'static str> { Ok(ranges.clone()) };
+        let ask = |ranges: Vec<GuestRange>, bytes: GuestRange| {
+            let provider = device(ranges);
+            let mut plan = NativeImages::<NoDiag>::alias_plan(&nothing, &versions);
+            plan.device = Some(&provider);
+            plan.device_value(&arena, reach(bytes))
+        };
+        // The record names every byte of the reach: yes (an exact match, a bigger range, two joined blocks are one range).
+        assert_eq!(ask(vec![whole], whole), Ok(true));
+        assert_eq!(ask(vec![range(BASE - 64, 320)], whole), Ok(true));
+        assert_eq!(ask(vec![range(BASE, 64), range(BASE + 128, 64)], range(BASE + 128, 64)), Ok(true), "one block of two");
+        // A reach that sticks out of the range, one that lies between two ranges, and no range at all: no.
+        assert_eq!(ask(vec![range(BASE, 64)], whole), Ok(false));
+        assert_eq!(ask(vec![range(BASE, 64), range(BASE + 128, 64)], whole), Ok(false), "the middle block holds memory");
+        assert_eq!(ask(vec![range(BASE, 64), range(BASE + 128, 64)], range(BASE + 32, 64)), Ok(false), "half in, half out");
+        assert_eq!(ask(Vec::new(), whole), Ok(false));
+        // An empty reach is never a value (a write of no bytes keeps its own refusal).
+        assert_eq!(ask(vec![whole], range(BASE, 0)), Ok(false));
+        // No provider (every plan that is not the live one) never says yes.
+        let plain = NativeImages::<NoDiag>::alias_plan(&nothing, &versions);
+        assert_eq!(plain.device_value(&arena, reach(whole)), Ok(false));
+        // A retake from the provider is a retake, not an answer.
+        let moved = |_: ResourceRegion| -> Result<Vec<GuestRange>, &'static str> { Err("cpu_write_mapping_changed") };
+        let mut retake = NativeImages::<NoDiag>::alias_plan(&nothing, &versions);
+        retake.device = Some(&moved);
+        assert_eq!(retake.device_value(&arena, reach(whole)), Err("cpu_write_mapping_changed"));
     }
 }

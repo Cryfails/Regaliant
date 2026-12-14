@@ -11685,7 +11685,7 @@ mod tests {
     /// A load, a store or an atomic through a 1D-array instruction (DIM 4) or a multisampled 2D-array one (DIM 7) clamps the slice it does not prove is 0
     /// as the 2D-array one does (`mem::clamped_slice`; RDNA 2 ISA, Table 42 rows "1D Array: x, slice" and "2D Array MSAA: x, y, slice, fragid"): one size query on
     /// the array view (a level-less one for a multisampled image, which `OpImageQuerySizeLod` does not accept), nothing on the non-array resource (its one
-    /// layer) and nothing on a slice the code proves 0; never a ring write.
+    /// layer) and nothing on a slice the code proves 0 (the analysis proves it for DIM 4, 5 and 7); never a ring write.
     #[test]
     fn a_1d_array_and_a_multisampled_array_instruction_clamp_the_slice_they_do_not_prove() {
         use crate::tables::*;
@@ -11736,13 +11736,15 @@ mod tests {
                     let one = translated(&code, &plan, plain, ring);
                     assert_eq!((ops(&one.spirv, IMAGE_QUERY_SIZE), ops(&one.spirv, IMAGE_QUERY_SIZE_LOD)), (0, 0), "{name} DIM {dim} ring={ring}: one layer");
                 }
-                // The slice register set to 0 first: the analysis proves a slice 0 for DIM 5 only (`analysis::slice_operand`), so these two forms keep
-                // their clamp (one size query and two integer min and max), correct whatever the register holds; nothing changes for the DIM 5 test above.
+                // The slice register set to 0 first: the analysis proves a slice 0 for DIM 4 (address component 1), DIM 5 and DIM 7 (component 2)
+                // (`analysis::slice_component`, RDNA 2 ISA Table 42), so the slice is not clamped and the code makes no size query for it, ring or no ring.
                 let (code, plan) = program(name, dim, Some(slice_reg));
                 let f = &mimg_facts(&code, &plan)[&0];
-                assert_eq!(f.slice_clamped, 1, "{name} DIM {dim} not proven by the analysis");
-                let out = translated(&code, &plan, array, true);
-                assert_eq!(ops(&out.spirv, IMAGE_QUERY_SIZE) + ops(&out.spirv, IMAGE_QUERY_SIZE_LOD), 1, "{name} DIM {dim} still clamped");
+                assert_eq!(f.slice_clamped, 0, "{name} DIM {dim} proven by the analysis");
+                for ring in [true, false] {
+                    let out = translated(&code, &plan, array, ring);
+                    assert_eq!(ops(&out.spirv, IMAGE_QUERY_SIZE) + ops(&out.spirv, IMAGE_QUERY_SIZE_LOD), 0, "{name} DIM {dim} ring={ring}: the proven slice needs no size query");
+                }
             }
         }
     }

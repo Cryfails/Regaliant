@@ -40,6 +40,7 @@ fn entry(base: u64, raw: u64) -> Entry {
     let ss = l.slice_size;
     Entry {
         cube_ok: false,
+        view2d_ok: false,
         device_value: Vec::new(),
         dense: None,
         srgb_pair: None,

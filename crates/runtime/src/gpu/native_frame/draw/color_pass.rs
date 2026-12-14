@@ -687,24 +687,17 @@ impl DrawWrites {
         // A color attachment's store is the bytes its texels occupy, never the allocation padding around them: another image's
         // live version over the padding keeps its contents (`AliasInvalidation::resident_stores`). Anything else is the whole cell.
         let color = declaration.usage == Use::Color;
+        let mut dropped = false;
         let result = cx.images.with_aliases(&mut |aliases| {
-            let mut piece = |region: Region, backing: Backing| -> Result<(), &'static str> {
-                self.backing.push(backing);
-                let overwrite = match (declaration.overwrite, region.rect) {
-                    (Coverage::Texels { rect, extent }, Some(piece)) => {
-                        super::color_cover::write_coverage(super::super::images::Must::Rect { rect, extent }, piece, extent)
-                    }
-                    (coverage, _) => coverage,
-                };
-                self.stores.push(Store { region, overwrite, content, origin: None });
-                Ok(())
-            };
-            if color {
-                aliases.resident_stores(cx.io.arena, declaration.reach, &mut piece)
-            } else {
-                aliases.resident(cx.io.arena, declaration.reach, &mut piece)
-            }
+            dropped = collect_stores(aliases, cx.io.arena, &declaration, content, color, &mut self.stores, &mut self.backing)?;
+            Ok(())
         });
+        if result.is_ok() && dropped {
+            // A write wholly over blocks of a sparse image that have no memory: the device drops it (Vulkan `residencyNonResidentStrict`), so it has no
+            // store, no claim and publishes no version. The draw runs; a later read of those blocks is the device's value (`SourceFrom::DeviceValue`).
+            note_dropped_write(declaration.reach);
+            return Ok(());
+        }
         let claim = result.and_then(|()| {
             if self.stores.len() == start {
                 return Err("resource_missing_backing");
@@ -1302,6 +1295,47 @@ pub(in crate::gpu::native_frame) fn seal_color_load_fixtures() -> rdna::seal::Wi
     scope.take_sealed()
 }
 
+/// The stores of one declared write: the runs of `declaration.reach` that have memory, each as a `Store` (a colour attachment's are the bytes its
+/// texels occupy, never the allocation padding around them: another image's live version over the padding keeps its contents,
+/// `AliasInvalidation::resident_stores`; anything else is the whole cell). Returns true when the declaration made no store because the whole
+/// reach is the device's value (`AliasInvalidation::device_value`): the write is dropped, not refused. Any other declaration with no store keeps its
+/// refusal with the caller (`resource_missing_backing`). `stores` and `backing` are only appended to.
+fn collect_stores(
+    aliases: &dyn super::super::resource::AliasInvalidation, arena: &dyn super::super::issue::seam::Arena, declaration: &WriteDeclaration,
+    content: Content, color: bool, stores: &mut Vec<Store>, backing: &mut Vec<Backing>,
+) -> Result<bool, &'static str> {
+    let start = stores.len();
+    let mut piece = |region: Region, run: Backing| -> Result<(), &'static str> {
+        backing.push(run);
+        let overwrite = match (declaration.overwrite, region.rect) {
+            (Coverage::Texels { rect, extent }, Some(piece)) => {
+                super::color_cover::write_coverage(super::super::images::Must::Rect { rect, extent }, piece, extent)
+            }
+            (coverage, _) => coverage,
+        };
+        stores.push(Store { region, overwrite, content, origin: None });
+        Ok(())
+    };
+    if color {
+        aliases.resident_stores(arena, declaration.reach, &mut piece)?;
+    } else {
+        aliases.resident(arena, declaration.reach, &mut piece)?;
+    }
+    if stores.len() == start {
+        return aliases.device_value(arena, declaration.reach);
+    }
+    Ok(false)
+}
+
+/// One capped line per dropped write: which image and bytes, so a run shows how often the game writes blocks it holds no memory for.
+fn note_dropped_write(reach: Region) {
+    static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::info!("NFRAME LIVE write_dropped_device_value reach={:#x}+{:#x} (every byte is a block of a sparse image with no memory bound)",
+            reach.bytes.base, reach.bytes.len);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1477,5 +1511,95 @@ mod tests {
         let diagnostic = ColorLoad::Diagnostic.attachment(view, layout, None);
         assert_eq!(unsafe { diagnostic.clear_value.color.uint32 }, [0; 4]);
         assert_eq!(super::super::targets::attachment(None, layout).image_view, vk::ImageView::null());
+    }
+}
+
+#[cfg(test)]
+mod n20vx_tests {
+    use super::*;
+    use super::super::super::compute::GuestRange;
+    use super::super::super::issue::seam::{Arena, RangeMark, fakes::OneRun};
+    use super::super::super::resource::{AliasInvalidation, Invalidation, Storage, Timeline, Batch};
+    use std::cell::Cell;
+
+    const BASE: u64 = 0x4_0000;
+
+    fn declaration() -> WriteDeclaration {
+        let op = Operation { at: At { queue: 0, submit: 1, packet: 1, seq: 1 }, batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0 };
+        let reach = Region { resource: Resource::Host, bytes: GuestRange { base: BASE, len: 128 }, rect: None, z: None, samples: None };
+        WriteDeclaration { op, output: 0, usage: Use::Write, reach, load: Coverage::None, overwrite: Coverage::None }
+    }
+
+    fn run(bytes: GuestRange) -> Backing {
+        let mark = RangeMark { map: 1, touched: 0, image: 0, cp: 0, copies: 0 };
+        Backing { allocation: 1, storage: Storage::Owned { bytes, offset: 0, lifetime: 1 }, mark, watch: 0 }
+    }
+
+    /// A plan whose runs and device answer are given; `asked` counts the device questions.
+    struct Plan {
+        runs: Vec<(GuestRange, Backing)>,
+        device: Result<bool, &'static str>,
+        asked: Cell<u32>,
+    }
+
+    impl AliasInvalidation for Plan {
+        fn resident(&self, _: &dyn Arena, reach: Region, visit: &mut dyn FnMut(Region, Backing) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            for &(bytes, backing) in &self.runs {
+                visit(Region { bytes, ..reach }, backing)?;
+            }
+            Ok(())
+        }
+        fn device_value(&self, _: &dyn Arena, _: Region) -> Result<bool, &'static str> {
+            self.asked.set(self.asked.get() + 1);
+            self.device
+        }
+        fn cuts(&self, _: Region, _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+        fn remap(&self, _: GuestRange, _: &[Backing], _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+    }
+
+    fn collect(plan: &Plan, color: bool) -> (Result<bool, &'static str>, usize, usize) {
+        let arena = OneRun { base: BASE, bytes: vec![0; 128], save_holes: Vec::new() };
+        let (mut stores, mut backing) = (Vec::new(), Vec::new());
+        let result = collect_stores(plan, &arena, &declaration(), Content::Native, color, &mut stores, &mut backing);
+        (result, stores.len(), backing.len())
+    }
+
+    /// A write whose whole reach is the device's value has no store and is dropped (true); one with no run that is not is the caller's refusal (false);
+    /// one with a bound run is stored over it and the device is never asked.
+    #[test]
+    fn a_write_wholly_in_the_devices_value_is_dropped_and_every_other_write_keeps_its_stores_or_its_refusal() {
+        let bytes = GuestRange { base: BASE, len: 64 };
+        let bound = (bytes, run(bytes));
+        for color in [false, true] {
+            // No run, the whole reach is the device's value: dropped, nothing stored.
+            let plan = Plan { runs: Vec::new(), device: Ok(true), asked: Cell::new(0) };
+            assert_eq!(collect(&plan, color), (Ok(true), 0, 0), "color {color}");
+            assert_eq!(plan.asked.get(), 1);
+            // No run and not the device's value (a plan with no provider answers no): no store, not dropped: the caller refuses `resource_missing_backing`.
+            let plan = Plan { runs: Vec::new(), device: Ok(false), asked: Cell::new(0) };
+            assert_eq!(collect(&plan, color), (Ok(false), 0, 0), "color {color}");
+            // A write partly over unbound blocks: stored over the bound run only, and the device is not asked.
+            let plan = Plan { runs: vec![bound], device: Ok(true), asked: Cell::new(0) };
+            assert_eq!(collect(&plan, color), (Ok(false), 1, 1), "color {color}");
+            assert_eq!(plan.asked.get(), 0);
+            // A retake from the provider is a retake, never a drop.
+            let plan = Plan { runs: Vec::new(), device: Err("cpu_write_mapping_changed"), asked: Cell::new(0) };
+            assert_eq!(collect(&plan, color).0, Err("cpu_write_mapping_changed"), "color {color}");
+        }
+    }
+
+    /// The trait's default answer is no, so a plan that cannot say (every plan but the live one) keeps `resource_missing_backing` for a reach with no run.
+    #[test]
+    fn the_default_plan_never_takes_a_write_for_the_devices_value() {
+        struct Bare;
+        impl AliasInvalidation for Bare {
+            fn resident(&self, _: &dyn Arena, _: Region, _: &mut dyn FnMut(Region, Backing) -> Result<(), &'static str>) -> Result<(), &'static str> { Ok(()) }
+            fn cuts(&self, _: Region, _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+            fn remap(&self, _: GuestRange, _: &[Backing], _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+        }
+        let arena = OneRun { base: BASE, bytes: vec![0; 128], save_holes: Vec::new() };
+        let (mut stores, mut backing) = (Vec::new(), Vec::new());
+        assert_eq!(collect_stores(&Bare, &arena, &declaration(), Content::Native, false, &mut stores, &mut backing), Ok(false));
+        assert!(stores.is_empty() && backing.is_empty());
     }
 }

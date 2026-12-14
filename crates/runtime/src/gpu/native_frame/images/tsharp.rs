@@ -2929,6 +2929,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             return Err(name::IMAGE_CUBE_UNSUPPORTED);
         }
+        // Vulkan, VUID-VkImageViewCreateInfo-image-06728 and VUID-VkDescriptorImageInfo-imageView-07796: a sampled or storage 2D view of a 3D image needs
+        // an image made with `2D_VIEW_COMPATIBLE` (`createinfo::view2d_flag`).
+        if let Some(why) = super::createinfo::view2d_refusal(e.volume, vk::ImageViewType::from_raw(key.ty), matches!(key.purpose, Purpose::Sampled | Purpose::Storage), e.view2d_ok) {
+            return Err(why);
+        }
         if !view_format_declared(e, &key, format) {
             if OBSERVE { finding(ImageStage::ViewFormat, ImageResult::Failed(name::IMAGE_FORMAT_USAGE), e.image); }
             return Err(name::IMAGE_FORMAT_USAGE);

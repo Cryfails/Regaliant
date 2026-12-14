@@ -154,6 +154,7 @@ pub(in crate::gpu::native_frame::images) fn entry(base: u64, layout: NativeLayou
     let depth_layout = depth.then(|| DepthLayout { depth: Some(depth_layout::PlaneLayout::from_native(base, desc, &layout, 1)), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact });
     Entry {
         cube_ok: false,
+        view2d_ok: false,
         sparse: None,
         srgb_pair: None,
         dense: None,

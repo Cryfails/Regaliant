@@ -173,14 +173,14 @@ pub(super) fn texture_used_watched(images: &mut dyn ImageStore, io: &mut Io<'_>,
 ///   a cube as a cube array and back): the image's own type allows the view.
 /// * `CubeCompatible` (a 2D-array T# as a cube array): the image is made `CUBE_COMPATIBLE` by its shape (`createinfo::cube_shape`: square, 6 layers or
 ///   more) where the device offers it, and the view maker refuses a T# whose layer count is no multiple of 6 or an image without the flag, by name.
-/// * `TwoDOfThreeD` (a 3D T# as 2D): NOT built. The image must be made with `VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT` (VUID-VkDescriptorImageInfo-
-///   imageView-07796), a flag of the create info that `images/createinfo.rs` writes and `Entry` must record; neither file is this unit's. The view maker
-///   and the decode already take the pair (`viewform::form_view`, `translate::declared_view_offered`), so the pair opens by one line here when they do.
+/// * `TwoDOfThreeD` (a 3D T# as 2D): the image is made with `VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT` (VUID-VkDescriptorImageInfo-imageView-07796) where the
+///   device offers a 2D view of a volume (`createinfo::view2d_flag`, recorded as `Entry::view2d_ok`), and the view maker asks it where the view is made
+///   (`createinfo::view2d_refusal`). The decode asks the device's two features (`translate::declared_view_offered`); a made-up device without them refuses by name.
 ///
 /// A pure function of the two dimensions: no device.
 pub(crate) fn view_form_built(from: rdna::translate::ImageDim, to: rdna::translate::ImageDim) -> bool {
     use rdna::translate::ViewNeed;
-    from == to || matches!(rdna::translate::view_need(from, to), Some(ViewNeed::Plain | ViewNeed::CubeCompatible))
+    from == to || matches!(rdna::translate::view_need(from, to), Some(ViewNeed::Plain | ViewNeed::CubeCompatible | ViewNeed::TwoDOfThreeD))
 }
 
 /// What the device offers for views of an image as another type (`translate::ViewOffer`): the device's own report, the Vulkan features it enabled at
@@ -868,6 +868,9 @@ enum Purpose {
 struct Entry {
     /// The image was made with `CUBE_COMPATIBLE`: a CUBE or CUBE_ARRAY view of it can be made.
     cube_ok: bool,
+    /// The image was made with `2D_VIEW_COMPATIBLE` (`createinfo::view2d_flag`: a volume, where the device offers a 2D view of a volume; never a sparse image):
+    /// a sampled or storage 2D view of it can be made (`createinfo::view2d_refusal`, asked where the view is made).
+    view2d_ok: bool,
     /// The layers of the image that hold the device's value for a non-resident region (`Layer::DeviceValue`), as sorted disjoint runs
     /// `[first, end)`: the upload read the arena's zero bytes under a span the save names non-resident (Vulkan, `residencyNonResidentStrict`: "as if the
     /// resource was populated with 0"). A read through a view that meets a run is counted (`prt_nonresident_device_value`), never refused; the
@@ -1499,7 +1502,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             layout: plan.layout, stencil_hole: false, stencil_fill: None,
             stencil_absorbed: false, stencil_served: None, stencil_tiled: false, stencil_sw_mode: 0,
             depth_layout: None, depth_contents: None, samples: 1, msaa_storage: false, msaa_attach: false,
-            feedback: Feedback::No, locations: false, cube_ok: spec.cube_ok,
+            feedback: Feedback::No, locations: false, cube_ok: spec.cube_ok, view2d_ok: spec.view2d_ok(),
             device_value: Vec::new(), sparse: None, srgb_pair, dense: None,
         };
         let result = (|| {

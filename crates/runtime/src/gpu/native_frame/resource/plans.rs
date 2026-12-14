@@ -52,6 +52,15 @@ pub(crate) trait AliasInvalidation {
     ) -> Result<(), &'static str> {
         self.resident(arena, reach, visit)
     }
+    /// Whether the whole of `reach` is the device's value: bytes of a sparse image whose blocks have no memory bound (Vulkan,
+    /// `residencyNonResidentStrict`: a read there is a fixed value and a write there is dropped). A write wholly over such bytes has no
+    /// store and publishes nothing; one partly over them has stores only over the bound runs. Only a provider that knows the
+    /// image's own record can say yes; the default is no, so every other plan keeps `resource_missing_backing` for a reach with no run.
+    /// An error is a retake (`cpu_write_mapping_changed`), never a no.
+    fn device_value(&self, arena: &dyn Arena, reach: Region) -> Result<bool, &'static str> {
+        let _ = (arena, reach);
+        Ok(false)
+    }
     /// Project one recorded or possible write through home_plan and
     /// resident_reach. Collect cuts without applying them before A commits.
     fn cuts(&self, reach: Region, runs: &[Backing], out: &mut Vec<Invalidation>) -> Result<(), &'static str>;

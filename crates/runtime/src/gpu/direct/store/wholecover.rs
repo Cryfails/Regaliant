@@ -750,9 +750,14 @@ mod tests {
         let (record, code) = one(img(CubeArray, NumClass::Any), 3, false);
         assert_eq!(shape_fit(&record, &[img(D2Array, NumClass::Float)], &code, &none), ShapeFit::ViewUnoffered("image_view_cube_array_unoffered"));
         assert_eq!(shape_fit(&record, &[img(D2Array, NumClass::Float)], &code, &all), ShapeFit::View);
-        // A volume as 2D is a view the engine does not build yet, a volume as a 2D array and a 2D T# as a cube have none: a different spec, as before.
+        // A volume as 2D is a view the engine builds where the device offers it (the image is made `2D_VIEW_COMPATIBLE`), named where it does not; a volume as a 2D
+        // array and a 2D T# as a cube have none: a different spec, as before.
         let (record, code) = one(img(D2, NumClass::Any), 1, false);
+        assert_eq!(shape_fit(&record, &[img(D3, NumClass::Float)], &code, &all), ShapeFit::View);
+        assert!(matches!(shape_fit(&record, &[img(D3, NumClass::Float)], &code, &none), ShapeFit::ViewUnoffered(_)));
+        let (record, code) = one(img(D2Array, NumClass::Any), 5, false);
         assert!(matches!(shape_fit(&record, &[img(D3, NumClass::Float)], &code, &all), ShapeFit::Differs(_)));
+        let (record, code) = one(img(D2, NumClass::Any), 1, false);
         let (record, code) = one(img(Cube, NumClass::Any), 3, false);
         assert!(matches!(shape_fit(&record, &[img(D2, NumClass::Float)], &code, &all), ShapeFit::Differs(_)));
         // Must change nothing: an image table's entry takes no view, the same spec fits, and a 2D T# on a 2D-array form is the one-layer array.
@@ -778,10 +783,10 @@ mod tests {
         let mut got: Vec<_> = view_forms(&[img(D2Array)], &code(image, 5), &all).into_iter().map(|(own, ..)| format!("{own:?}")).collect();
         got.sort();
         assert_eq!(got, ["Cube", "CubeArray", "D2"]);
-        // DIM 1 (2D): the 2D-array T# (its first layer), a cube and a cube array.
+        // DIM 1 (2D): the 2D-array T# (its first layer), a cube and a cube array, and the volume (a 2D view of a 3D image).
         let mut got: Vec<_> = view_forms(&[img(D2)], &code(image, 1), &all).into_iter().map(|(own, ..)| format!("{own:?}")).collect();
         got.sort();
-        assert_eq!(got, ["Cube", "CubeArray", "D2Array"]);
+        assert_eq!(got, ["Cube", "CubeArray", "D2Array", "D3"]);
         // DIM 3 (cube array): the 2D-array T# only where the device offers the cube array, and the list says so.
         assert_eq!(view_forms(&[img(CubeArray)], &code(image, 3), &all), vec![(D2Array, CubeArray, true)]);
         assert_eq!(view_forms(&[img(CubeArray)], &code(image, 3), &none), vec![(D2Array, CubeArray, false)]);

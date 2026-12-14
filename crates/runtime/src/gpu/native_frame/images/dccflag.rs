@@ -115,6 +115,7 @@ mod tests {
         let ss = layout.slice_size;
         let mut e = Entry {
             cube_ok: false,
+            view2d_ok: false,
             device_value: Vec::new(),
             dense: None,
             srgb_pair: None,

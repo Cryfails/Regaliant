@@ -44,6 +44,60 @@ pub(crate) fn shader_border_mapping(
         .then_some(mapping)
 }
 
+/// Enabled border swizzle mode of the selected Vulkan device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BorderSwizzle {
+    Unsupported,
+    Sampler,
+    Image,
+}
+
+/// Map the original border against the selected view. When the hardware cannot
+/// apply the swizzle, the key describes an identity view's sampler and the
+/// prepared shader must apply the returned mapping after sampling.
+pub(super) fn selected_border(
+    state: rres_sampler::SamplerSpec,
+    format: vk::Format,
+    mapping: [vk::ComponentSwizzle; 4],
+    swizzle: BorderSwizzle,
+) -> Result<(Option<(u16, bool)>, Option<[vk::ComponentSwizzle; 4]>), &'static str> {
+    use vk::ComponentSwizzle as C;
+    if !state.addr.contains(&rres_sampler::Addr::ClampBorder) {
+        return Ok((None, None));
+    }
+    use super::images::format_table;
+    let integer = format_table::is_integer_color(format);
+    let shader = shader_border_mapping(state, mapping, swizzle != BorderSwizzle::Unsupported);
+    let dst_sel = if swizzle == BorderSwizzle::Sampler
+        && matches!(state.border, rres_sampler::Border::OpaqueBlack | rres_sampler::Border::Table)
+    {
+        mapping.iter().enumerate().try_fold(0, |bits, (i, &swizzle)| {
+            let component = match swizzle {
+                C::IDENTITY => 4 + i as u16,
+                C::ZERO => 0,
+                C::ONE => 1,
+                C::R => 4,
+                C::G => 5,
+                C::B => 6,
+                C::A => 7,
+                _ => return Err(super::images::name::TEXTURE_DST_SEL),
+            };
+            Ok(bits | (component << (i * 3)))
+        })?
+    } else {
+        0xfac
+    };
+    let native = match (dst_sel != 0xfac, integer) {
+        (false, false) => None,
+        (false, true) => Some((dst_sel | super::images::BORDER_INT, false)),
+        (true, _) => Some((
+            dst_sel | if integer { super::images::BORDER_INT } else { 0 },
+            format_table::color(format).is_some_and(|c| c.kind == rdna::format::Num::Srgb),
+        )),
+    };
+    Ok((native, shader))
+}
+
 /// Which base registers an entry is read through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Table {

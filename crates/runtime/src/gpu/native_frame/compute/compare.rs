@@ -28,7 +28,11 @@ use super::*;
 use crate::gpu::native_frame::draw::{compare_view_type, refusal as draw_refusal};
 use crate::gpu::native_pass::rres_sampler;
 use super::super::images::minmax::SampleForms;
-use super::super::resource::{Comparison, DescriptorTables, ImageId, Operation, SamplerPair, TableChange, TableVersion};
+use super::super::resource::{
+    Access, Backing, Blocker, ClearValue, Comparison, Content, DescriptorTables, Evidence, ImageId,
+    Operation, Producer, Region, Resource, ResourceHistory, ResourceVersion, SamplerPair, TableChange,
+    TableVersion,
+};
 pub(super) use crate::gpu::native_pass::rres_sampler::SampleUses;
 use std::collections::HashMap;
 
@@ -144,6 +148,83 @@ pub(in crate::gpu::native_frame) fn selected_sampler(
         return Ok(pair.comparison);
     }
     Err("desc_gpu_sampler_unregistered")
+}
+
+/// Collect the current depth producers for one whole mip of a reachable comparison view.
+/// I supplies the view's complete layer range and backing and collects J's dependencies
+/// before issue. If S cannot eliminate the image read from the prepared shader, this
+/// check is required even when a saved dispatch with the same shader skipped the gather.
+#[allow(dead_code)] // I calls this after D and F have materialized the current depth image.
+pub(in crate::gpu::native_frame) fn require_depth_contents(
+    history: &dyn ResourceHistory,
+    request: Region,
+    runs: &[Backing],
+    consumer: Operation,
+    collect: &mut dyn FnMut(Region, &ResourceVersion) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let Resource::Image { id, surface, span } = request.resource else {
+        return Err(VIEW_UNRESOLVED);
+    };
+    if surface.aspect != vk::ImageAspectFlags::DEPTH
+        || surface.image == vk::Image::null()
+        || surface.view == vk::ImageView::null()
+        || span.base != surface.base
+        || span.lo != span.hi
+        || span.count == 0
+        || span.first.checked_add(span.count).is_none()
+        || request.rect.is_some()
+        || request.z.is_some()
+        || request.samples.is_some()
+        || history.identity(surface)? != id
+    {
+        return Err(VIEW_UNRESOLVED);
+    }
+    let layout = history.layout(id, surface.aspect)?;
+    if span.first + span.count > layout.layers
+        || span.lo as usize >= layout.layout.mips.len()
+        || layout.samples != 1
+    {
+        return Err(VIEW_UNRESOLVED);
+    }
+    super::super::resource::checked_end(request.bytes)?;
+    let mut seen = false;
+    let access = Access::Gpu { op: consumer, usage: super::super::issue::seam::Use::Read };
+    history.inspect(request, runs, access, &mut |piece, evidence| {
+        let version = active_depth_version(id, surface, evidence)?;
+        collect(piece, version)?;
+        seen = true;
+        Ok(())
+    })?;
+    if !seen {
+        return Err(VIEW_UNRESOLVED);
+    }
+    Ok(())
+}
+
+pub(in crate::gpu::native_frame) fn active_depth_version(
+    image: ImageId,
+    view: Surface,
+    evidence: Evidence<'_>,
+) -> Result<&ResourceVersion, &'static str> {
+    let version = match evidence {
+        Evidence::Version(version) => version,
+        Evidence::Missing(why) => return Err(why),
+        Evidence::Blocked(Blocker::Skipped { why, .. }) => return Err(why),
+        Evidence::Blocked(Blocker::Possible(blocker)) => return Err(blocker.why),
+    };
+    match version.content {
+        Content::Unknown(why) => return Err(why),
+        Content::Native | Content::Plain | Content::Clear(ClearValue::Depth(_)) => (),
+        _ => return Err(VIEW_UNRESOLVED),
+    }
+    if matches!(version.producer, Producer::Gpu { .. })
+        && matches!(version.region.resource, Resource::Image { id, surface, .. }
+            if id == image && surface.image == view.image && surface.format == view.format
+                && surface.aspect == vk::ImageAspectFlags::DEPTH)
+    {
+        return Ok(version);
+    }
+    Err(VIEW_UNRESOLVED)
 }
 
 /// One binding of a sampler resource.

@@ -6,6 +6,7 @@ use ash::vk;
 
 use super::super::{
     bindless::{Key, Purpose, Value},
+    bordertable::{self, BorderSwizzle},
     issue::seam::Surface,
     resource::{
         Comparison, DeviceProfile, ImageId, NativeSamplers, PreparedShader, SamplerPair, SamplerState,
@@ -144,6 +145,60 @@ pub(crate) fn state_for(
 ) -> Result<SamplerState, &'static str> {
     let state = rres_sampler::decode_for(words, compare, caps, uses).map_err(rres_sampler::refusal_name)?;
     super::tsharp::lod_floor_spec(state, uses.lod_floor)
+}
+
+/// The sampler key and feedback words for one selected image and sampler use.
+/// A shader mapping requires a matching prepared variant and an identity view.
+/// The original view and a different pair's key cannot be used as a fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedSampler {
+    pub key: Key,
+    pub state: SamplerState,
+    pub border: Option<(u16, bool)>,
+    pub shader_mapping: Option<[vk::ComponentSwizzle; 4]>,
+    pub feedback: [u32; 4],
+}
+
+/// I supplies the exact T# and S# from the pinned selection. Prepare and cache
+/// these values per use when T publishes the pair. Never decode the sampler in
+/// isolation for feedback: secondary bias and the LOD floor are image-dependent.
+pub(crate) fn prepare_selected_sampler(
+    image_words: &[u32; 8],
+    sampler_words: [u32; 4],
+    selected: SamplingView,
+    compare: bool,
+    caps: SamplerCaps,
+    mut uses: SampleUses,
+    border_swizzle: BorderSwizzle,
+) -> Result<SelectedSampler, &'static str> {
+    let view = selected.surface;
+    if view.image == vk::Image::null() || view.view == vk::ImageView::null() || view.format == vk::Format::UNDEFINED {
+        return Err("sampler_border_map_gpu_resolved");
+    }
+    if super::has_n_bc_1(image_words) && super::uses_border(&sampler_words) {
+        return Err(super::name::TEXTURE_DST_SEL_N_BC_1_BORDER);
+    }
+    uses.perf_mod = rres_sampler::perf_mod_of_use(sampler_words, Some(image_words));
+    uses.lod_floor = super::sampler_lod_floor(image_words);
+    let state = state_for(sampler_words, compare, caps, uses)?;
+    if state.border == rres_sampler::Border::Table
+        && state.table.format != vk::Format::UNDEFINED.as_raw()
+        && state.table.format != view.format.as_raw()
+    {
+        return Err("sampler_border_custom_mapped");
+    }
+    let (border, shader_mapping) =
+        bordertable::selected_border(state, view.format, selected.mapping, border_swizzle)?;
+    let key = Key::ssharp_full(&sampler_words, compare, border, uses.perf_mod, uses.border_table, uses.lod_floor);
+    let info = rres_sampler::create_info(&state);
+    let feedback = rdna::translate::lodfeed::sampler_info(
+        info.mip_lod_bias,
+        info.min_lod,
+        info.max_lod,
+        caps.max_lod_bias,
+        info.mipmap_mode == vk::SamplerMipmapMode::NEAREST,
+    );
+    Ok(SelectedSampler { key, state, border, shader_mapping, feedback })
 }
 
 impl<F> NativeSamplers for SamplerSlots<'_, F>

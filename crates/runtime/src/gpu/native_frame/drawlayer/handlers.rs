@@ -2,25 +2,28 @@
 //! sixteen general registers as they were (`regs`, encoding order: rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15).
 //!
 //! Rules every handler keeps:
-//! * It never reads the guest stack and never calls into the guest.
+//! * It never calls into the guest. It reads the guest stack only where the title's own function reads that stack slot
+//!   itself a few instructions later (the toolkit entry's two stack arguments, the depth constructor's eight), at the
+//!   address the trampoline saved (`Regs::guest_rsp`), and records the slot raw.
 //! * Memory the title's own function reads before it branches (the encoder object, the first words of a request
 //!   pointer) is read directly: a fault there would fault the title first. Every other pointer (an owner object, a
 //!   shader wrapper and its header) is read through `mem::readable`, and an unreadable one is recorded as unread.
 //! * The second part's setters (`handle_state_hook`) read only what the title's own function reads at that point: the
 //!   owner a viewport setter names, the override object its span loads from, the clip stack the push or pop works on, the
 //!   encoder's colour slots and depth owner a clear reads. A clip stack whose bounds are not a stack of 16 byte entries
-//!   is recorded as unread, never guessed. No hook reads the guest stack: the depth constructor's eight stack arguments
-//!   are not read (the prepared qwords the depth setter states carry the same words).
+//!   is recorded as unread, never guessed. The scissor template is read at every hook that records its top bits, where
+//!   the title reads it, never cached.
 //! * It writes only this thread's own tables and the per-thread ring. No lock is held across title memory.
 //!
 //! The per-encoder state is kept per thread: the title builds a command buffer on one thread through one encoder at a
 //! time, and a thread keeps up to `WAYS` encoders at once (the oldest is replaced). The state of an encoder starts afresh
 //! when its command buffer pointer (`[E]`) changes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
+use super::presets;
 use super::rings::{self, ClearRecord, DescriptorCopy, SamplerWords, ThreadRing, LOADER};
 use super::sites::{self, Hook, SITES};
 use super::state::{
@@ -39,6 +42,7 @@ const RAX: usize = 0;
 const RCX: usize = 1;
 const RDX: usize = 2;
 const RBX: usize = 3;
+const RSP: usize = 4;
 const RSI: usize = 6;
 const RDI: usize = 7;
 const R8: usize = 8;
@@ -46,21 +50,32 @@ const R9: usize = 9;
 const R14: usize = 14;
 const R15: usize = 15;
 
+/// The space the trampoline reserves below the title's `rsp` before it pushes the bank: a plain register hook (`Registers`)
+/// takes 0x80 bytes (the red zone), a hook that hands over vectors (`Arguments`) 0x88 (the red zone and the gate spill).
+const REGISTERS_FRAME: u64 = 0x80;
+const ARGUMENTS_FRAME: u64 = 0x88;
+/// The trampoline pushes the other eleven registers before it pushes `rsp` (`patch.rs`, `hook_code`).
+const PUSHES_BEFORE_RSP: u64 = 11 * 8;
+
 /// The register bank a trampoline hands to a handler, and the xmm vectors when the hook asked for them (`Site::xmm`).
 #[derive(Clone, Copy)]
 pub(crate) struct Regs {
     bank: *const u64,
     vectors: *const [u8; 16],
+    /// The trampoline's reserved space for this kind of hook (`REGISTERS_FRAME` or `ARGUMENTS_FRAME`).
+    frame: u64,
 }
 
 impl Regs {
+    /// The bank of a plain register hook (`hit`).
     pub(crate) fn new(bank: *const u64) -> Regs {
-        Regs { bank, vectors: std::ptr::null() }
+        Regs { bank, vectors: std::ptr::null(), frame: REGISTERS_FRAME }
     }
 
-    /// `vectors` is indexed by xmm number; only the lanes the hook's `Site::xmm` names are filled.
+    /// The bank of a hook that asked for vector registers (`hit_with_vectors`). `vectors` is indexed by xmm number; only the
+    /// lanes the hook's `Site::xmm` names are filled.
     pub(crate) fn with_vectors(bank: *const u64, vectors: *const [u8; 16]) -> Regs {
-        Regs { bank, vectors }
+        Regs { bank, vectors, frame: ARGUMENTS_FRAME }
     }
 
     fn get(self, index: usize) -> u64 {
@@ -69,6 +84,14 @@ impl Regs {
 
     fn low(self, index: usize) -> u32 {
         self.get(index) as u32
+    }
+
+    /// The title's `rsp` at the hooked instruction. The bank holds the `rsp` the trampoline had when it pushed it: the
+    /// title's, minus the reserved frame, minus the eleven registers pushed before it. `None` when the bank holds no stack
+    /// pointer (a made-up bank; a real title thread never has zero).
+    pub(crate) fn guest_rsp(self) -> Option<u64> {
+        let saved = self.get(RSP);
+        (saved != 0).then(|| saved.wrapping_add(self.frame + PUSHES_BEFORE_RSP))
     }
 
     /// The four dwords of `xmm<index>`, when the trampoline handed the vectors over.
@@ -87,38 +110,60 @@ pub(crate) static TITLE_BASE: AtomicU64 = AtomicU64::new(0);
 /// The scissor writers' template object (`eboot+0x2783420`, 16 bytes): every scissor word the title builds has
 /// `template dword & 0x80008000` ORed in (dword 1 for the top left word, dword 3 for the bottom right).
 const SCISSOR_TEMPLATE: u64 = 0x278_3420;
-const TEMPLATE_UNREAD: u64 = u64::MAX;
-static TEMPLATE_FLAGS: AtomicU64 = AtomicU64::new(TEMPLATE_UNREAD);
+
+thread_local! {
+    /// A test's own template (an address of host memory). Zero in the title: the template is at the title base.
+    static TEMPLATE_AT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// While alive, this thread reads its template from `address`. For the tests, which have no title image.
+pub(crate) struct TemplateAt;
+
+impl TemplateAt {
+    pub(crate) fn set(address: u64) -> TemplateAt {
+        TEMPLATE_AT.with(|cell| cell.set(address));
+        TemplateAt
+    }
+}
+
+impl Drop for TemplateAt {
+    fn drop(&mut self) {
+        TEMPLATE_AT.with(|cell| cell.set(0));
+    }
+}
 
 /// The two flag words of a template read as 16 bytes.
 pub(crate) fn template_flags_of(bytes: &[u8; 16]) -> [u32; 2] {
     [le32(bytes, 4) & 0x8000_8000, le32(bytes, 12) & 0x8000_8000]
 }
 
-/// Keeps the flag words once they are read (the template never changes after the title's start).
-pub(crate) fn remember_template_flags(flags: [u32; 2]) {
-    TEMPLATE_FLAGS.store(u64::from(flags[0]) | u64::from(flags[1]) << 32, Relaxed);
-}
-
-/// The template's flag words, read from the title module on first use.
+/// The template's flag words, read now, where the title reads them. The title writes the template once, in its registry
+/// loader (`sites.rs`), and every writer of a scissor reads it again each time; so does this. `None` before the title base is
+/// known. The title's own function reads these 16 bytes a few instructions after every hook that calls this, so the read
+/// cannot fault where the title's would not.
 fn template_flags() -> Option<[u32; 2]> {
-    let cached = TEMPLATE_FLAGS.load(Relaxed);
-    if cached != TEMPLATE_UNREAD {
-        return Some([cached as u32, (cached >> 32) as u32]);
-    }
-    let base = TITLE_BASE.load(Relaxed);
-    if base == 0 {
-        return None;
-    }
-    let bytes = guarded::<16>(base.wrapping_add(SCISSOR_TEMPLATE))?;
-    let flags = template_flags_of(&bytes);
-    remember_template_flags(flags);
-    Some(flags)
+    let at = TEMPLATE_AT.try_with(Cell::get).unwrap_or(0);
+    let address = if at != 0 {
+        at
+    } else {
+        match TITLE_BASE.load(Relaxed) {
+            0 => return None,
+            base => base.wrapping_add(SCISSOR_TEMPLATE),
+        }
+    };
+    let bytes: [u8; 16] = raw(address);
+    Some(template_flags_of(&bytes))
 }
 
 /// Reads a `T` at `address`. Only for memory the title's own function reads before it branches (see the module notes).
 fn raw<T: Copy>(address: u64) -> T {
     unsafe { std::ptr::read_unaligned(address as *const T) }
+}
+
+/// `N` raw qwords of the title's stack, `first` bytes above the hooked instruction's `rsp`. `None` when the bank held no
+/// stack pointer. The title's own function reads these slots right after the hook (see the sites that name them).
+fn stack_slots<const N: usize>(rsp: Option<u64>, first: u64) -> Option<[u64; N]> {
+    Some(raw(rsp?.wrapping_add(first)))
 }
 
 /// Reads `N` bytes at `address` when the guest map says they are readable.
@@ -227,8 +272,6 @@ pub(crate) fn color_slot_mask(slots: &[u64; 8]) -> u8 {
 const WAYS: usize = 8;
 /// Command buffers a thread keeps the guard level state of.
 const CB_WAYS: usize = 8;
-/// Constructor calls a thread keeps for joining (the newest overwrite the oldest).
-const CTOR_WAYS: usize = 8;
 
 struct Slot {
     key: u64,
@@ -250,10 +293,9 @@ pub(crate) struct Local {
     clock: u64,
     slots: Vec<Slot>,
     cbs: Vec<CbSlot>,
-    raster_ctors: [RasterInputs; CTOR_WAYS],
-    raster_ctor_count: u32,
-    depth_ctors: [DepthInputs; CTOR_WAYS],
-    depth_ctor_count: u32,
+    /// The raster constructor call this thread entered and has not yet returned from (the function is a leaf, so the next
+    /// return hook on this thread is its return).
+    pending_raster: Option<RasterInputs>,
     /// The newest register arguments of the two toolkit draw functions (`Site::detail` 0 and 1).
     toolkit: [ToolkitArgs; 2],
 }
@@ -265,9 +307,7 @@ impl Local {
             .collect();
         let cbs = (0..CB_WAYS).map(|_| CbSlot { key: 0, flip: 0, stamp: 0, state: CbState::default() }).collect();
         Local {
-            ring, thread, clock: 0, slots, cbs,
-            raster_ctors: [RasterInputs::default(); CTOR_WAYS], raster_ctor_count: 0,
-            depth_ctors: [DepthInputs::default(); CTOR_WAYS], depth_ctor_count: 0,
+            ring, thread, clock: 0, slots, cbs, pending_raster: None,
             toolkit: [ToolkitArgs::default(); 2],
         }
     }
@@ -338,32 +378,6 @@ impl Local {
         &mut slot.state
     }
 
-    fn note_raster_ctor(&mut self, inputs: RasterInputs) {
-        self.raster_ctors[(self.raster_ctor_count as usize) % CTOR_WAYS] = inputs;
-        self.raster_ctor_count = self.raster_ctor_count.wrapping_add(1);
-    }
-
-    /// The newest raster constructor call whose negated bias bits are `bias`.
-    fn raster_inputs_for(&self, bias: [u32; 2]) -> Option<RasterInputs> {
-        let seen = (self.raster_ctor_count as usize).min(CTOR_WAYS);
-        (0..seen)
-            .map(|back| self.raster_ctors[(self.raster_ctor_count as usize - 1 - back) % CTOR_WAYS])
-            .find(|inputs| inputs.request_bias() == bias)
-    }
-
-    fn note_depth_ctor(&mut self, inputs: DepthInputs) {
-        self.depth_ctors[(self.depth_ctor_count as usize) % CTOR_WAYS] = inputs;
-        self.depth_ctor_count = self.depth_ctor_count.wrapping_add(1);
-    }
-
-    /// The newest depth constructor call that wrote `output`.
-    fn depth_inputs_for(&self, output: u64) -> Option<DepthInputs> {
-        let seen = (self.depth_ctor_count as usize).min(CTOR_WAYS);
-        (0..seen)
-            .map(|back| self.depth_ctors[(self.depth_ctor_count as usize - 1 - back) % CTOR_WAYS])
-            .find(|inputs| inputs.output == output)
-    }
-
     pub(crate) fn ring(&self) -> &Arc<ThreadRing> {
         &self.ring
     }
@@ -376,23 +390,22 @@ thread_local! {
 /// The trampoline's entry for a hook that needs no vector register. `index` is the site's number (its index in
 /// `SITES`; for the first part's sites that is also `Hook as u32`).
 pub(crate) extern "sysv64" fn hit(regs: *const u64, index: u32) {
-    dispatch(regs, index, std::ptr::null());
+    dispatch(Regs::new(regs), index);
 }
 
 /// The trampoline's entry for a hook that asked for vector registers (`Site::xmm`).
 pub(crate) extern "sysv64" fn hit_with_vectors(
     regs: *const u64, index: u32, _gate: u32, vectors: *const [u8; 16],
 ) -> *const u64 {
-    dispatch(regs, index, vectors);
+    dispatch(Regs::with_vectors(regs, vectors), index);
     std::ptr::null()
 }
 
-fn dispatch(regs: *const u64, index: u32, vectors: *const [u8; 16]) {
+fn dispatch(regs: Regs, index: u32) {
     let index = index as usize;
     if index >= SITES.len() {
         return;
     }
-    let regs = Regs::with_vectors(regs, vectors);
     let flip = crate::gpu::FRAMES.load(Relaxed);
     let _ = LOCAL.try_with(|cell| {
         let Ok(mut slot) = cell.try_borrow_mut() else { return };
@@ -477,26 +490,60 @@ pub(crate) fn handle_index(local: &mut Local, index: usize, regs: Regs, flip: u6
         }
         Hook::ToolkitEntry => {
             let slot = (site.detail & 1) as usize;
-            local.toolkit[slot] = ToolkitArgs {
+            let (count, first) = sites::stack_args_of(site);
+            let mut args = ToolkitArgs {
                 seen: true,
                 regs: [regs.get(RDI), regs.get(RSI), regs.get(RDX), regs.get(RCX), regs.get(R8), regs.get(R9)],
+                stack_count: count as u8,
+                ..ToolkitArgs::default()
             };
+            // The hook is at the function's first instruction: `[rsp]` is the return address and the stack arguments
+            // follow it. The function reads them itself in its first ten instructions.
+            if count == 2 {
+                if let Some(stack) = stack_slots::<2>(regs.guest_rsp(), first) {
+                    args.stack = stack;
+                    args.stack_read = true;
+                }
+            }
+            local.toolkit[slot] = args;
             return None;
         }
-        // Constructors: only their arguments are kept, joined to the setter that states their result.
+        // Constructors: the inputs are kept in the process wide table (`presets`), keyed by what the setter will be given.
         Hook::RasterCtor => {
             if let (Some(first), Some(second)) = (regs.xmm(0), regs.xmm(1)) {
-                local.note_raster_ctor(RasterInputs {
-                    mode: regs.low(RSI), cull: regs.low(RDX), bias: [first[0], second[0]],
-                });
+                let inputs = RasterInputs {
+                    mode: regs.low(RSI), cull: regs.low(RDX), bias: [first[0], second[0]], ..RasterInputs::default()
+                };
+                if local.pending_raster.replace(inputs).is_some() {
+                    // An entry whose return never came: counted, never matched to the wrong return.
+                    presets::note_raster_unpaired();
+                }
+            }
+            return None;
+        }
+        Hook::RasterCtorReturn => {
+            // `rax` is the low dword and `rdx` the high dword already shifted up: the preset's word is their union.
+            let word = regs.get(RAX) | regs.get(RDX);
+            match local.pending_raster.take() {
+                Some(inputs) => presets::note_raster(word, inputs),
+                None => presets::note_raster_unpaired(),
             }
             return None;
         }
         Hook::DepthCtor => {
-            local.note_depth_ctor(DepthInputs {
+            let (count, first) = sites::stack_args_of(site);
+            let mut inputs = DepthInputs {
                 output: regs.get(RDI),
                 selectors: [regs.low(RDX), regs.low(RCX), regs.low(R8), regs.low(R9)],
-            });
+                ..DepthInputs::default()
+            };
+            if count == 8 {
+                if let Some(stack) = stack_slots::<8>(regs.guest_rsp(), first) {
+                    inputs.stack = stack;
+                    inputs.stack_read = true;
+                }
+            }
+            presets::note_depth(inputs);
             return None;
         }
         Hook::DrawIndirect | Hook::DrawIndexIndirect | Hook::DrawIndexIndirectMulti | Hook::DrawIndexOffsetCall
@@ -552,9 +599,11 @@ pub(crate) fn handle_index(local: &mut Local, index: usize, regs: Regs, flip: u6
             local.state(encoder, command_buffer).set_targets(targets);
         }
         Hook::Viewport => {
-            local.state(encoder, command_buffer).set_viewport(
-                regs.low(RSI) as i32, regs.low(RDX) as i32, regs.low(RCX) as i32, regs.low(R8) as i32,
-            );
+            // The setter ORs the template's top bits into the scissor it derives from the rectangle (`+911f6b`).
+            let flags = template_flags();
+            let state = local.state(encoder, command_buffer);
+            state.set_viewport(regs.low(RSI) as i32, regs.low(RDX) as i32, regs.low(RCX) as i32, regs.low(R8) as i32);
+            state.note_scissor_flags(flags);
         }
         Hook::BlendAll => {
             let request = regs.get(RSI);
@@ -572,7 +621,7 @@ pub(crate) fn handle_index(local: &mut Local, index: usize, regs: Regs, flip: u6
             let request = regs.get(RSI);
             let word: u64 = raw(request);
             let bias: [u32; 2] = raw(request.wrapping_add(8));
-            let joined = local.raster_inputs_for(bias);
+            let joined = presets::raster_for(word, bias);
             let state = local.state(encoder, command_buffer);
             state.set_raster(word, bias);
             if let Some(inputs) = joined {
@@ -582,7 +631,7 @@ pub(crate) fn handle_index(local: &mut Local, index: usize, regs: Regs, flip: u6
         Hook::Depth => {
             let request = regs.get(RSI);
             let words: [u64; 4] = raw(request);
-            let joined = local.depth_inputs_for(request);
+            let joined = presets::depth_for(request);
             let state = local.state(encoder, command_buffer);
             state.set_depth(words, regs.get(RDX) as u8);
             if let Some(inputs) = joined {
@@ -638,7 +687,7 @@ fn handle_state_hook(local: &mut Local, index: usize, regs: Regs, flip: u64) -> 
             let command_buffer: u64 = raw(encoder);
             let word: u32 = raw(owner.wrapping_add(0x250));
             let (width, height) = alternate_extent(word);
-            local.state(encoder, command_buffer).set_alternate_viewport(width, height);
+            local.state(encoder, command_buffer).set_alternate_viewport(width, height, word);
         }
         Hook::ScissorOverride => {
             let (encoder, object) = (regs.get(R15), regs.get(RAX));

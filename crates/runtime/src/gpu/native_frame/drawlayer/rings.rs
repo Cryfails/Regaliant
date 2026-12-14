@@ -259,6 +259,7 @@ static SITE_LINES: AtomicU32 = AtomicU32::new(0);
 static LAST_FLIP: AtomicU64 = AtomicU64::new(u64::MAX);
 static LINES: AtomicU32 = AtomicU32::new(0);
 static LOADER_PRINTED: AtomicU64 = AtomicU64::new(0);
+static PRESETS_PRINTED: AtomicU64 = AtomicU64::new(0);
 
 /// The line for one flip: the draws the hooks saw, how many had every needed piece of state, and the pieces any draw
 /// lacked.
@@ -336,5 +337,9 @@ fn emit(flip: u64) {
     let total = LOADER.total();
     if LOADER_PRINTED.swap(total, Relaxed) != total {
         crate::info!("{}", LOADER.text());
+    }
+    let presets = super::presets::stats();
+    if PRESETS_PRINTED.swap(presets.total(), Relaxed) != presets.total() {
+        crate::info!("{}", presets.text());
     }
 }

@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::handlers::{
-    alternate_extent, clip_depth, color_slot_mask, handle, handle_index, remember_template_flags, template_flags_of, Local,
-    Regs, RECT_LIST,
+    alternate_extent, clip_depth, color_slot_mask, handle, handle_index, template_flags_of, Local, Regs, TemplateAt,
+    RECT_LIST,
 };
+use super::presets;
 use super::rings::{self, ClearRecord, ThreadRing, CLEAR_CAP};
 use super::second_data_tests::{CONTEXTS, SPANS};
 use super::sites::{
@@ -146,12 +147,12 @@ fn drawlayer_the_other_setters_and_toolkit_entries_are_all_in_the_table() {
         (0x1d2163d, Hook::SetInstances), (0x1d2500d, Hook::SetInstances), (0x912040, Hook::TargetBounds),
         (0x913f10, Hook::AlternateViewport), (0x992fdf, Hook::ScissorOverride), (0xddb750, Hook::ClipPush),
         (0xddb990, Hook::ClipPop), (0x9133f0, Hook::Clear), (0x902357, Hook::RasterCtor), (0x90245b, Hook::DepthCtor),
-        (0xa579f0, Hook::StencilOverride),
+        (0xa579f0, Hook::StencilOverride), (0x9023b9, Hook::RasterCtorReturn),
     ];
     for (rva, hook) in expected {
         assert_eq!(SITES[index_of(rva)].hook, hook, "{rva:#x}");
     }
-    // The clear and the raster constructor read vector lanes, nothing else does.
+    // The clear and the raster constructor entry read vector lanes, nothing else does (the return hook reads `rax`, `rdx`).
     assert_eq!(SITES[index_of(0x9133f0)].xmm, 0b111);
     assert_eq!(SITES[index_of(0x902357)].xmm, 0b11);
     assert_eq!(SITES.iter().filter(|site| site.xmm != 0).count(), 2);
@@ -256,7 +257,7 @@ fn drawlayer_second_install_specs_carry_the_site_index_the_span_the_gate_and_the
     let count = |group| super::hook_specs(group).len();
     assert_eq!(
         (count(Group::Draws), count(Group::State), count(Group::Samplers), count(Group::Tables)),
-        (24, 9, 19, 25)
+        (24, 10, 19, 25)
     );
     for group in GROUPS {
         for spec in super::hook_specs(group) {
@@ -503,7 +504,7 @@ fn drawlayer_the_scissor_override_keeps_its_rectangle_in_fifteen_bits_and_the_te
     template[4..8].copy_from_slice(&0x8000_1234u32.to_le_bytes());
     template[12..16].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
     assert_eq!(template_flags_of(&template), [0x8000_0000, 0x8000_8000]);
-    remember_template_flags(template_flags_of(&template));
+    let _template = TemplateAt::set(template.as_ptr() as u64);
 
     let mut local = fresh();
     let object = encoder(0xD3);
@@ -563,7 +564,10 @@ fn push_regs(stack: &Stack, x0: u32, x1: u32, y0: u32, y1: u32) -> [u64; 16] {
 
 #[test]
 fn drawlayer_clip_pushes_intersect_with_the_top_and_pops_show_the_entry_below() {
-    remember_template_flags([0x8000_0000, 0x8000_8000]);
+    let mut template = [0u8; 16];
+    template[4..8].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    template[12..16].copy_from_slice(&0x8000_8000u32.to_le_bytes());
+    let _template = TemplateAt::set(template.as_ptr() as u64);
     let mut local = fresh();
     let object = encoder(0xD4);
     let e = object.as_ptr() as u64;
@@ -733,42 +737,86 @@ fn drawlayer_clear_records_drain_from_every_ring_and_a_full_ring_keeps_its_newes
 
 // ---------------------------------------------------------------- the constructors and the stencil override
 
+/// A raster constructor call as the two hooks see it: the entry (mode, cull, the two bias floats in `xmm0.l0` and `xmm1.l0`)
+/// and the return (`rax` the low dword, `rdx` the high dword already shifted up).
+fn raster_ctor(local: &mut Local, mode: u32, cull: u32, bias: [u32; 2], word: u64) {
+    let mut vectors = [[0u8; 16]; 8];
+    vectors[0] = lanes([bias[0], 0x1111, 0, 0]);
+    vectors[1] = lanes([bias[1], 0x2222, 0, 0]);
+    let ctor = bank_with(&[(RSI, 0xcccc_0000_0000_0000 | u64::from(mode)), (RDX, 0xdddd_0000_0000_0000 | u64::from(cull))]);
+    assert_eq!(run_vectors(local, 0x902357, &ctor, &vectors), None);
+    let ret = bank_with(&[(RAX, word & 0xffff_ffff), (RDX, word & !0xffff_ffff)]);
+    assert_eq!(run(local, 0x9023b9, &ret), None);
+}
+
+/// The raster request the title states for a preset: the returned word and the negated bias floats at `+8` and `+0xc`.
+fn raster_request(word: u64, bias: [u32; 2]) -> [u64; 2] {
+    [word, u64::from(bias[0] ^ 0x8000_0000) | (u64::from(bias[1] ^ 0x8000_0000) << 32)]
+}
+
 #[test]
-fn drawlayer_a_raster_constructors_inputs_join_the_request_that_carries_its_negated_bias() {
+fn drawlayer_a_raster_constructors_inputs_join_the_request_that_carries_its_returned_preset() {
     let mut local = fresh();
     let object = encoder(0xDA);
     let e = object.as_ptr() as u64;
-    // The constructor: esi mode, edx cull, xmm0.l0 and xmm1.l0 the bias floats.
-    let mut vectors = [[0u8; 16]; 8];
-    vectors[0] = lanes([0x3f00_0000, 0x1111, 0, 0]);
-    vectors[1] = lanes([0, 0x2222, 0, 0]);
-    let ctor = bank_with(&[(RSI, 0xcccc_0000_0000_0002), (RDX, 0xdddd_0000_0000_0001)]);
-    assert_eq!(run_vectors(&mut local, 0x902357, &ctor, &vectors), None);
+    let word = 0x0100_1808_dead_0001u64;
+    raster_ctor(&mut local, 2, 1, [0x3f00_0000, 0], word);
 
-    // The raster request the title states afterwards: the same floats negated at preset +8 and +0xc.
-    let request = [0xAAu64, (0x8000_0000u64 << 32) | 0xbf00_0000];
+    let request = raster_request(word, [0x3f00_0000, 0]);
+    assert_eq!(request[1], (0x8000_0000u64 << 32) | 0xbf00_0000);
     let regs = regs_for(e, &request);
     handle(&mut local, Hook::Raster, Regs::new(regs.as_ptr()), 5);
     let state = state_of(&mut local, e, 0xDA);
-    let expected = RasterInputs { mode: 2, cull: 1, bias: [0x3f00_0000, 0] };
+    let expected = RasterInputs { mode: 2, cull: 1, bias: [0x3f00_0000, 0], word, ambiguous: false };
     assert_eq!(state.view.raster_inputs, Some(expected));
     assert_eq!(expected.request_bias(), [0xbf00_0000, 0x8000_0000]);
     assert_eq!(state.have & RASTER_INPUTS, RASTER_INPUTS);
 
-    // A request of other bias bits joins nothing, and clears an older join.
-    let other = [0xBBu64, (2u64 << 32) | 1];
+    // The same bias bits with another word join nothing, and clear an older join.
+    let other = raster_request(word ^ 0x10, [0x3f00_0000, 0]);
     let regs = regs_for(e, &other);
     handle(&mut local, Hook::Raster, Regs::new(regs.as_ptr()), 5);
     let state = state_of(&mut local, e, 0xDA);
     assert_eq!((state.view.raster_inputs, state.have & RASTER_INPUTS), (None, 0));
-    assert_eq!(state.raster.word, 0xBB);
+    assert_eq!(state.raster.word, word ^ 0x10);
 
-    // A constructor hit with no vector lanes records nothing (it cannot know the bias).
+    // The join is process wide: another thread's setter finds the constructor call this thread made.
     let mut other_thread = fresh();
-    assert_eq!(run(&mut other_thread, 0x902357, &ctor), None);
     let regs = regs_for(e, &request);
     handle(&mut other_thread, Hook::Raster, Regs::new(regs.as_ptr()), 5);
-    assert_eq!(state_of(&mut other_thread, e, 0xDA).view.raster_inputs, None);
+    assert_eq!(state_of(&mut other_thread, e, 0xDA).view.raster_inputs, Some(expected));
+}
+
+#[test]
+fn drawlayer_a_raster_constructor_entry_with_no_vector_lanes_records_nothing_and_its_return_is_unpaired() {
+    let mut local = fresh();
+    let before = presets::stats().raster_unpaired;
+    let ctor = bank_with(&[(RSI, 0xcccc_0000_0000_0002), (RDX, 1)]);
+    assert_eq!(run(&mut local, 0x902357, &ctor), None);
+    let word = 0x0100_1808_dead_0002u64;
+    let ret = bank_with(&[(RAX, word & 0xffff_ffff), (RDX, word & !0xffff_ffff)]);
+    assert_eq!(run(&mut local, 0x9023b9, &ret), None);
+    assert!(presets::stats().raster_unpaired > before, "a return with no entry is counted");
+    assert_eq!(presets::raster_for(word, [0x8000_0000, 0x8000_0000]), None, "no inputs were seen, so nothing is kept");
+}
+
+#[test]
+fn drawlayer_the_presets_table_keeps_every_distinct_preset_and_never_forgets_the_oldest() {
+    let mut local = fresh();
+    let object = encoder(0xDC);
+    let e = object.as_ptr() as u64;
+    // Sixty presets built at setup (far more than the eight the first part's ring kept), stated later in any order.
+    let base = 0x0100_1808_beef_0000u64;
+    for n in 0..60u32 {
+        raster_ctor(&mut local, n, n ^ 1, [n, n + 1], base | u64::from(n));
+    }
+    for n in [0u32, 1, 30, 59, 7] {
+        let request = raster_request(base | u64::from(n), [n, n + 1]);
+        let regs = regs_for(e, &request);
+        handle(&mut local, Hook::Raster, Regs::new(regs.as_ptr()), 5);
+        let inputs = state_of(&mut local, e, 0xDC).view.raster_inputs.expect("joined");
+        assert_eq!((inputs.mode, inputs.cull, inputs.bias, inputs.word), (n, n ^ 1, [n, n + 1], base | u64::from(n)));
+    }
 }
 
 #[test]
@@ -776,7 +824,8 @@ fn drawlayer_a_depth_constructors_selectors_join_the_request_at_its_output_addre
     let mut local = fresh();
     let object = encoder(0xDB);
     let e = object.as_ptr() as u64;
-    let preset = [1u64, 2, 3, 4];
+    // The table is process wide and keyed by address: leaked memory is never reused by another test.
+    let preset: &'static [u64; 4] = Box::leak(Box::new([1u64, 2, 3, 4]));
     let output = preset.as_ptr() as u64;
     let ctor = bank_with(&[
         (RDI, output), (RDX, 0xaaaa_0000_0000_0001), (RCX, 0xaaaa_0000_0000_0002), (R8, 3), (R9, 4),
@@ -785,39 +834,18 @@ fn drawlayer_a_depth_constructors_selectors_join_the_request_at_its_output_addre
     let regs = bank_with(&[(RDI, e), (RSI, output), (RDX, 0x80)]);
     handle(&mut local, Hook::Depth, Regs::new(regs.as_ptr()), 5);
     let state = state_of(&mut local, e, 0xDB);
-    assert_eq!(state.view.depth_inputs, Some(DepthInputs { output, selectors: [1, 2, 3, 4] }));
+    // The bank holds no stack pointer here, so the stack slots are named unread, not guessed.
+    let expected = DepthInputs { output, selectors: [1, 2, 3, 4], stack: [0; 8], stack_read: false };
+    assert_eq!(state.view.depth_inputs, Some(expected));
     assert_eq!(state.have & DEPTH_INPUTS, DEPTH_INPUTS);
     assert_eq!(state.depth.words, [1, 2, 3, 4], "the request's own words are still the ones kept");
 
     // Another request address joins nothing.
-    let elsewhere = [9u64, 9, 9, 9];
+    let elsewhere: &'static [u64; 4] = Box::leak(Box::new([9u64, 9, 9, 9]));
     let regs = bank_with(&[(RDI, e), (RSI, elsewhere.as_ptr() as u64), (RDX, 0)]);
     handle(&mut local, Hook::Depth, Regs::new(regs.as_ptr()), 5);
     let state = state_of(&mut local, e, 0xDB);
     assert_eq!((state.view.depth_inputs, state.have & DEPTH_INPUTS), (None, 0));
-}
-
-#[test]
-fn drawlayer_constructor_receipts_keep_the_newest_eight() {
-    let mut local = fresh();
-    let mut vectors = [[0u8; 16]; 8];
-    for n in 0..10u32 {
-        vectors[0] = lanes([n, 0, 0, 0]);
-        let ctor = bank_with(&[(RSI, u64::from(n)), (RDX, 0)]);
-        run_vectors(&mut local, 0x902357, &ctor, &vectors);
-    }
-    let object = encoder(0xDC);
-    let e = object.as_ptr() as u64;
-    for (n, joined) in [(0u32, false), (1, false), (2, true), (9, true)] {
-        let request = [0u64, (u64::from(0x8000_0000u32) << 32) | u64::from(n ^ 0x8000_0000)];
-        let regs = regs_for(e, &request);
-        handle(&mut local, Hook::Raster, Regs::new(regs.as_ptr()), 5);
-        let inputs = state_of(&mut local, e, 0xDC).view.raster_inputs;
-        assert_eq!(inputs.is_some(), joined, "receipt {n}");
-        if let Some(inputs) = inputs {
-            assert_eq!(inputs.mode, n);
-        }
-    }
 }
 
 #[test]

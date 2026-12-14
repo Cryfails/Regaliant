@@ -315,6 +315,107 @@ fn fog_volume_and_counter_reset() {
     assert_eq!(dispatch_seal::immediate_dword(&clear, &plan), None);
 }
 
+/// Read only captured commands and memory. Frame fixtures do not run a replay.
+#[test]
+#[ignore = "requires the three local four-frame captures"]
+fn joined_fog_volume_saved_launches() {
+    use crate::gpu::native_frame::{
+        compute::{REG_NUM_THREAD_X, REG_PGM_LO, REG_RSRC2, REG_USER_DATA, dispatch_seal, overwrite},
+        file_host::Save, images::{ImageCensusOnly, NativeImages}, savefmt::BLOCK, storeproof, trace,
+    };
+    use crate::hle::libs::agc_cmd::op::{DISPATCH_DIRECT, SET_SH_REG};
+    use std::{collections::BTreeMap, path::PathBuf};
+
+    let saves = PathBuf::from(std::env::var_os("RPERF_JOINED_SAVES").expect("path to the capture directory"));
+    let fog_word = 0x10089281;
+    let reset_word = 0x100ef7f5;
+    for (name, media) in [("title-0e11cdec", 0), ("1-1-v1-0e11cdec", 175), ("4-2-v6-0e11cdec", 20)] {
+        let dir = saves.join(name);
+        let save = Save::open(&dir).unwrap();
+        for frame in 0..4 {
+            let blocks = save.frame_blocks(frame).unwrap();
+            let read = |address: u64, len: usize| {
+                let base = address & !(BLOCK - 1);
+                let offset = (address - base) as usize;
+                let block = save.raw_block(blocks[&base]).unwrap();
+                block[offset..offset + len].to_vec()
+            };
+            let words = |bytes: &[u8]| bytes.chunks_exact(4)
+                .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
+            let records = trace::parse(&std::fs::read(dir.join(format!("cmd-{frame}.nftrace"))).unwrap()).unwrap();
+            let mut launches = Vec::new();
+            for record in records.iter().filter(|record| record.kind != trace::KIND_SUBMISSION_START) {
+                let mut sh = BTreeMap::new();
+                let mut packets = record.words.as_slice();
+                while let Some((&header, tail)) = packets.split_first() {
+                    if header >> 30 == 2 {
+                        packets = tail;
+                        continue;
+                    }
+                    if header >> 30 != 3 { break; }
+                    let count = ((header >> 16) & 0x3fff) as usize + 1;
+                    let Some((body, next)) = tail.split_at_checked(count) else { break };
+                    let opcode = (header >> 8) & 0xff;
+                    if opcode == SET_SH_REG && let Some((&first, values)) = body.split_first() {
+                        for (delta, &value) in values.iter().enumerate() {
+                            sh.insert(first + delta as u32, value);
+                        }
+                    } else if opcode == DISPATCH_DIRECT && body.len() == 4
+                        && sh.get(&REG_PGM_LO).is_some_and(|&word| word == reset_word || word == fog_word)
+                    {
+                        launches.push((record.queue, record.base, sh.clone(), <[u32; 4]>::try_from(body).unwrap()));
+                    }
+                    packets = next;
+                }
+            }
+            let [(reset_queue, reset_ib, reset, reset_args), (fog_queue, fog_ib, fog, fog_args)] = launches.as_slice() else {
+                panic!("{name} frame {frame} must contain the reset and the fog launch");
+            };
+            assert_eq!((reset_queue, reset_ib), (fog_queue, fog_ib));
+            assert_eq!(reset[&REG_PGM_LO], reset_word);
+            assert_eq!(fog[&REG_PGM_LO], fog_word);
+            assert_eq!(reset_args, &[1, 1, 1, 0x41]);
+            assert_eq!(fog_args, &[5, 3, 9, 0x41]);
+            let threads = |regs: &BTreeMap<u32, u32>| std::array::from_fn(|axis| regs[&(REG_NUM_THREAD_X + axis as u32)]);
+            let reset_code = words(&read(u64::from(reset_word) << 8, 16));
+            let (code, reset_plan) = analyse_words(&reset_code, reset[&REG_RSRC2], threads(reset));
+            assert_eq!(dispatch_seal::immediate_dword(&code, &reset_plan), Some((0, 0)));
+
+            let program = words(&read(u64::from(fog_word) << 8, 2488));
+            let (code, plan) = analyse_words(&program, fog[&REG_RSRC2], threads(fog));
+            let proof = storeproof::prove_bounded_volume(&code, &plan, fog[&REG_RSRC2]).unwrap();
+            let userdata = [fog[&REG_USER_DATA], fog[&(REG_USER_DATA + 1)]];
+            let root = u64::from(userdata[0]) | (u64::from(userdata[1]) << 32);
+            let constants = u64::from_le_bytes(read(root + 8, 8).try_into().unwrap());
+            let size = words(&read(constants + 0xb0, 16));
+            assert_eq!(size, [media, 40, 23, 9]);
+            let mut block = vec![0; rdna::translate::sgpr_data_dwords(&plan) as usize];
+            for (load, slot) in plan.loads.iter().zip(rdna::translate::load_offsets(&plan)) {
+                let slot = slot as usize;
+                match load.offset {
+                    0xb0 => block[slot] = size[0],
+                    0xb4 => block[slot..slot + 2].copy_from_slice(&size[1..3]),
+                    0xbc => block[slot] = size[3],
+                    _ => {}
+                }
+            }
+            let descriptor: [u32; 8] = words(&read(root - 0x50, 32)).try_into().unwrap();
+            let launch = overwrite::Launch { user: &userdata, groups: [fog_args[0], fog_args[1], fog_args[2]],
+                local: threads(fog), whole_groups: true };
+            let cell = overwrite::VolumeCell::prove(&proof, &plan.resources[proof.resource], proof.resource,
+                &descriptor, &launch, &block).expect("captured launch must arm every slice");
+            let mut short = launch;
+            short.groups[2] -= 1;
+            assert!(overwrite::VolumeCell::prove(&proof, &plan.resources[proof.resource], proof.resource,
+                &descriptor, &short, &block).is_none());
+            let full = cell.rectangles();
+            let mut uncovered = full.clone();
+            uncovered[7].1.3 -= 1;
+            NativeImages::<ImageCensusOnly>::package_c_volume_refill(full.clone(), full[..8].to_vec(), uncovered);
+        }
+    }
+}
+
 #[test]
 fn conditional_comparison_reach() {
     use crate::gpu::native_frame::compute::dispatch_seal;

@@ -11,7 +11,9 @@
 use super::copy_deps::{CopyDependencyHistory, Event as DepEvent, QueueId};
 use super::family::{self, FALLBACK_NAME, SIDE_ON_MAIN_NAME, SideQueue};
 use super::binds::{BindBatch, ChunkRef};
+use super::lossrec::{self, Command, Edges, LossRecord, Operand, PhysicalQueue};
 use crate::gpu::native_frame::hostlife::vk_lost;
+use crate::gpu::native_frame::resource::{Batch, Timeline};
 use super::{Backend, BackendError, CmdId, MAX_QUEUES, RING, Side, SubmitItem, name};
 use crate::gpu::vk::{Ctx, try_ctx};
 use ash::vk::{self, Handle};
@@ -70,6 +72,15 @@ pub struct VkBackend {
     /// it (`bindcheck::check_timeline`).
     max_timeline_diff: u64,
     copy_dependencies: Option<Arc<CopyDependencyHistory>>,
+    loss: &'static LossRecord,
+}
+
+fn game_edges(slot: usize, item: &SubmitItem) -> Edges {
+    let mut edges = Edges { game: item.waits, bind: item.bind_wait, ..Edges::default() };
+    if let Some(value) = item.side_wait {
+        edges.side[slot] = value;
+    }
+    edges
 }
 
 fn map(e: vk::Result, what: &'static str) -> BackendError {
@@ -141,7 +152,7 @@ impl VkBackend {
                 handle: if Self::on_compute(ctx, slot) { compute.expect("compute queue") } else { main },
             })
         });
-        Ok(VkBackend { ctx, sems, pools, side_sems, side_pools, side_queue, bind_sem, chunks: Mutex::new(HashMap::new()), max_timeline_diff, copy_dependencies })
+        Ok(VkBackend { ctx, sems, pools, side_sems, side_pools, side_queue, bind_sem, chunks: Mutex::new(HashMap::new()), max_timeline_diff, copy_dependencies, loss: lossrec::init() })
     }
 
     fn on_compute(ctx: &Ctx, slot: usize) -> bool {
@@ -156,6 +167,18 @@ impl VkBackend {
 impl Backend for VkBackend {
     fn copy_dependency_history(&self) -> Option<Arc<CopyDependencyHistory>> {
         self.copy_dependencies.clone()
+    }
+
+    fn note_closed(&self, slot: usize, item: SubmitItem) {
+        self.loss.close(Batch { timeline: Timeline::Queue(slot), value: item.value }, item.cmd, game_edges(slot, &item));
+    }
+
+    fn note_cpu_published(&self, slot: usize, value: u64) {
+        self.loss.cpu_published(Timeline::Queue(slot), value);
+    }
+
+    fn note_wait_barrier(&self, slot: usize, value: u64, cmd: CmdId) {
+        let _ = self.loss.emit(Batch { timeline: Timeline::Queue(slot), value }.into(), cmd, Command::named("label barrier"), std::iter::empty(), 0);
     }
 
     /// Resets a frame pool: every command buffer of it returns to the initial state (its frame's batches are all done) and the pool keeps its
@@ -182,8 +205,9 @@ impl Backend for VkBackend {
         Ok(cb.as_raw())
     }
 
-    fn end_cmd(&self, _slot: usize, cmd: CmdId, value: u64) -> Result<(), BackendError> {
+    fn end_cmd(&self, slot: usize, cmd: CmdId, value: u64) -> Result<(), BackendError> {
         let cb = vk::CommandBuffer::from_raw(cmd);
+        let batch = Batch { timeline: Timeline::Queue(slot), value };
         // Vulkan 1.3 synchronization2: a memory dependency from every earlier write of this batch (a shader or a
         // transfer) to the HOST stage makes it available to host reads and writes of the imported memory once
         // the batch's signal (the timeline value, which the completion thread waits for) has passed. The label
@@ -192,11 +216,14 @@ impl Backend for VkBackend {
             let barrier = end.to_vk();
             let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
             unsafe { self.ctx.device.cmd_pipeline_barrier2(cb, &info) };
+            let _ = self.loss.emit(batch.into(), cmd, Command::named("host barrier"), std::iter::empty(), 0);
         }
         // Vulkan, "Command Pools": a pool is externally synchronized, recording and ending its command buffers included. The pool of this
         // batch takes the next batches of the frame, so the batch is ended here by the thread that closes it (the queue's lock is held), never at
         // `submit`, which another queue's reader can run while this queue records.
-        unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map_end(e, value))
+        let result = unsafe { self.ctx.device.end_command_buffer(cb) };
+        self.loss.end(batch, result);
+        result.map_err(|e| map_end(e, value))
     }
 
     fn wait_barrier(&self, cmd: CmdId) {
@@ -246,11 +273,15 @@ impl Backend for VkBackend {
             let waits = waits.get(k).map_or(&[][..], Vec::as_slice);
             vk::SubmitInfo2::default().command_buffer_infos(&cbs[k]).wait_semaphore_infos(waits).signal_semaphore_infos(&sigs[k])
         }).collect();
-        let submit = |q| {
+        let submit = |q: vk::Queue| {
+            let timeline = Timeline::Queue(slot);
+            let queue = QueueId { family: Some(Self::family(self.ctx, slot)), handle: q.as_raw() };
+            self.loss.attempt(timeline, items.iter().map(|it| (it.value, it.cmd, game_edges(slot, it))),
+                PhysicalQueue { family: queue.family, raw: queue.handle });
             let receipt = self.copy_dependencies.as_ref().and_then(|history| history.reserve(items.len()));
             let result = unsafe { self.ctx.device.queue_submit2(q, &infos, vk::Fence::null()) };
+            self.loss.result(timeline, items.iter().map(|it| it.value), result);
             if let Some(receipt) = receipt {
-                let queue = QueueId { family: Some(Self::family(self.ctx, slot)), handle: q.as_raw() };
                 receipt.finish_batch(|index| match result {
                     Ok(()) => DepEvent::Game { queue, slot, item: items[index], item_count: items.len(), item_index: index },
                     Err(_) => DepEvent::Failed,
@@ -294,13 +325,21 @@ impl Backend for VkBackend {
 
     fn side_submit(&self, slot: usize, side: &Side) -> Result<(), BackendError> {
         let cb = vk::CommandBuffer::from_raw(side.cmd);
+        let cmd = Some(side.cmd);
+        let timeline = Timeline::GraphicsSide(slot);
+        let batch = Batch { timeline, value: side.value };
+        let edges = Edges { game: side.waits, bind: side.bind_wait, side_after: Some((slot, side.after)), ..Edges::default() };
+        self.loss.close(batch, cmd, edges);
         // The side batch's writes reach the host with the slot's own batches (`submit`): the same end barrier, when the engine runs with it.
         if let Some(end) = end_barrier(host_barrier_on()) {
             let barrier = end.to_vk();
             let info = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
             unsafe { self.ctx.device.cmd_pipeline_barrier2(cb, &info) };
+            let _ = self.loss.emit(batch.into(), side.cmd, Command::named("host barrier"), std::iter::empty(), 0);
         }
-        unsafe { self.ctx.device.end_command_buffer(cb) }.map_err(|e| map_end(e, side.value))?;
+        let result = unsafe { self.ctx.device.end_command_buffer(cb) };
+        self.loss.end(batch, result);
+        result.map_err(|e| map_end(e, side.value))?;
         let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
         // After the slot's batch `after`, the other queues' values the side batch's uses need, and the sparse bind.
         let mut waits: Vec<vk::SemaphoreSubmitInfo> = Vec::new();
@@ -315,11 +354,14 @@ impl Backend for VkBackend {
         }
         let sigs = [vk::SemaphoreSubmitInfo::default().semaphore(self.side_sems[slot]).value(side.value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let info = [vk::SubmitInfo2::default().command_buffer_infos(&cbs).wait_semaphore_infos(&waits).signal_semaphore_infos(&sigs)];
-        let submit = |q| {
+        let submit = |q: vk::Queue| {
+            let queue = QueueId { family: Some(self.ctx.queue_family), handle: q.as_raw() };
+            self.loss.attempt(timeline, std::iter::once((side.value, cmd, edges)),
+                PhysicalQueue { family: queue.family, raw: queue.handle });
             let receipt = self.copy_dependencies.as_ref().and_then(|history| history.reserve(1));
             let result = unsafe { self.ctx.device.queue_submit2(q, &info, vk::Fence::null()) };
+            self.loss.result(timeline, std::iter::once(side.value), result);
             if let Some(receipt) = receipt {
-                let queue = QueueId { family: Some(self.ctx.queue_family), handle: q.as_raw() };
                 receipt.finish(match result {
                     Ok(()) => DepEvent::Side { queue, slot, side: *side },
                     Err(_) => DepEvent::Failed,
@@ -341,14 +383,22 @@ impl Backend for VkBackend {
     }
 
     fn side_value(&self, slot: usize) -> Result<u64, BackendError> {
-        unsafe { self.ctx.device.get_semaphore_counter_value(self.side_sems[slot]) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (side)"))
+        let value = unsafe { self.ctx.device.get_semaphore_counter_value(self.side_sems[slot]) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (side)"))?;
+        self.loss.sample(Timeline::GraphicsSide(slot), value);
+        Ok(value)
     }
 
     fn value(&self, slot: usize) -> Result<u64, BackendError> {
-        unsafe { self.ctx.device.get_semaphore_counter_value(self.sems[slot]) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue"))
+        let value = unsafe { self.ctx.device.get_semaphore_counter_value(self.sems[slot]) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue"))?;
+        self.loss.sample(Timeline::Queue(slot), value);
+        Ok(value)
     }
 
     fn bind_sparse(&self, batch: &BindBatch) -> Result<(), BackendError> {
+        let timeline = Timeline::SparseBind;
+        let record_batch = Batch { timeline, value: batch.value };
+        let edges = Edges { game: batch.waits, side: batch.side_waits, ..Edges::default() };
+        self.loss.close(record_batch, None, edges);
         let chunks = self.chunks.lock();
         let mem = |m: Option<ChunkRef>| -> Result<(vk::DeviceMemory, u64), BackendError> {
             match m {
@@ -403,11 +453,17 @@ impl Backend for VkBackend {
         let signal_vals = [batch.value];
         // `VkTimelineSemaphoreSubmitInfo` rules before the call (`bindcheck::check_timeline`): one counter read per semaphore of the batch, per batch.
         let mut now = Vec::with_capacity(wait_sems.len());
+        let mut wait_timelines = batch.waits.iter().enumerate().filter(|&(_, &v)| v != 0).map(|(slot, _)| Timeline::Queue(slot))
+            .chain(batch.side_waits.iter().enumerate().filter(|&(_, &v)| v != 0).map(|(slot, _)| Timeline::GraphicsSide(slot)));
         for (&sem, &v) in wait_sems.iter().zip(&wait_vals) {
             let cur = unsafe { self.ctx.device.get_semaphore_counter_value(sem) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind wait)"))?;
+            if let Some(waited) = wait_timelines.next() {
+                self.loss.sample(waited, cur);
+            }
             now.push((cur, v));
         }
         let cur = unsafe { self.ctx.device.get_semaphore_counter_value(self.bind_sem) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind signal)"))?;
+        self.loss.sample(timeline, cur);
         crate::gpu::native_frame::images::sparse::bindcheck::check_timeline(wait_sems.len(), &now, signal.len(), &[(cur, batch.value)], self.max_timeline_diff)
             .map_err(BackendError::Failed)?;
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_vals).signal_semaphore_values(&signal_vals);
@@ -416,10 +472,19 @@ impl Backend for VkBackend {
         // ("queues in this queue family support sparse memory management operations"), called under that queue's lock. None: the offer is not usable.
         self.ctx
             .with_sparse_queue(|q| {
+                let queue = QueueId { family: self.ctx.sparse.queue_family, handle: q.as_raw() };
+                self.loss.attempt(timeline, std::iter::once((batch.value, None, edges)),
+                    PhysicalQueue { family: queue.family, raw: queue.handle });
                 let receipt = self.copy_dependencies.as_ref().and_then(|history| history.reserve(1));
                 let result = unsafe { self.ctx.device.queue_bind_sparse(q, std::slice::from_ref(&info), vk::Fence::null()) };
+                let operands = batch.images.iter().flat_map(|img| {
+                    img.blocks.iter().map(move |&bind| Operand::SparseBlock { image: img.image, bind })
+                        .chain(img.opaque.iter().map(move |&bind| Operand::SparseOpaque { image: img.image, bind }))
+                });
+                let operand_count = batch.images.iter().map(|img| img.blocks.len() + img.opaque.len()).sum();
+                let _ = self.loss.emit(record_batch.into(), 0, Command::named("vkQueueBindSparse"), operands, operand_count);
+                self.loss.result(timeline, std::iter::once(batch.value), result);
                 if let Some(receipt) = receipt {
-                    let queue = QueueId { family: self.ctx.sparse.queue_family, handle: q.as_raw() };
                     receipt.finish(match result {
                         Ok(()) => DepEvent::Bind { queue, value: batch.value, waits: batch.waits, side_waits: batch.side_waits },
                         Err(_) => DepEvent::Failed,
@@ -432,7 +497,9 @@ impl Backend for VkBackend {
     }
 
     fn bind_value(&self) -> Result<u64, BackendError> {
-        unsafe { self.ctx.device.get_semaphore_counter_value(self.bind_sem).map_err(vk_lost("vkGetSemaphoreCounterValue")) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind)"))
+        let value = unsafe { self.ctx.device.get_semaphore_counter_value(self.bind_sem).map_err(vk_lost("vkGetSemaphoreCounterValue")) }.map_err(|e| map(e, "vkGetSemaphoreCounterValue (bind)"))?;
+        self.loss.sample(Timeline::SparseBind, value);
+        Ok(value)
     }
 
     fn bind_semaphore(&self) -> Option<vk::Semaphore> {

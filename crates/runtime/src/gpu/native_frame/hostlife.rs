@@ -14,7 +14,8 @@
 //!   reports do nothing. The old core's own flag and rule (`exec::lose_device`) are unchanged.
 //! * Fault report: the first report also logs the device's own account of the loss before the game ends (`Sink::fault_report`:
 //!   VK_EXT_device_fault, every address named by the native allocation that holds it, `faultnames`; a device without the
-//!   extension logs `(no VK_EXT_device_fault)`). Once per loss, live and replay alike; a working device never calls it.
+//!   extension logs `(no VK_EXT_device_fault)`). The live submit spine also freezes its bounded host record at the first loss
+//!   and logs it alongside the driver report, including on devices without the extension. A working device never asks the driver.
 //! * Failed start-up: `crate::no_gpu_exit` ends the game with `EXIT_NO_GPU` and a player message.
 //!   The reference renderer reaches it through `vk_init_failed` and `HostSink`.
 //! * Free paths (`is_lost`, `free_allowed`): after the flag no free path frees a Vulkan object (spec above: the
@@ -88,6 +89,9 @@ pub trait Sink {
     /// allocation that holds it (`vk::fault_report_lines`; `faultnames::NO_DEVICE_FAULT` for a device without the extension).
     /// Called once, by the first report, before `end`.
     fn fault_report(&self) -> Vec<String>;
+    /// Freeze and dump the native submit record independently of the driver offer.
+    fn freeze_gpu_record(&self) {}
+    fn log_gpu_record(&self) {}
 }
 
 /// The first device-lost report on `lost`: sets the flag, keeps the run directory, logs once, ends the game with
@@ -96,8 +100,10 @@ pub fn report_device_lost(lost: &AtomicBool, sink: &dyn Sink, what: &str) -> boo
     if lost.swap(true, Ordering::SeqCst) {
         return false;
     }
+    sink.freeze_gpu_record();
     sink.keep_run("the GPU device was lost");
     sink.log(&format!("hostlife: the GPU device was lost ({what}): the game ends in {} s", DEVICE_LOST_DELAY.as_secs()));
+    sink.log_gpu_record();
     // The device's own fault report, before the game ends (Vulkan spec, VK_EXT_device_fault: `vkGetDeviceFaultInfoEXT` is
     // for a device that returned VK_ERROR_DEVICE_LOST, which is why this is the first report and nothing earlier).
     for line in sink.fault_report() {
@@ -162,6 +168,14 @@ impl Sink for HostSink {
         crate::gpu::vk::fault_report_lines()
     }
 
+    fn freeze_gpu_record(&self) {
+        super::submit::lossrec::freeze();
+    }
+
+    fn log_gpu_record(&self) {
+        super::submit::lossrec::dump(|line| self.log(line));
+    }
+
     fn end(&self, code: u32, reason: &str, after: Duration) {
         if code == crate::EXIT_DEVICE_LOST {
             super::live::report_gpu_refusal_census();
@@ -208,4 +222,51 @@ static TEST_REPORTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 #[cfg(test)]
 pub fn test_reports() -> u64 {
     TEST_REPORTS.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod lossrec_tests {
+    use super::*;
+    use crate::gpu::native_frame::faultnames::{self, RawFault};
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn lossrec_freezes_and_logs_once_independent_of_the_driver_offer() {
+        struct FakeSink {
+            enabled: bool,
+            vendor_binary: bool,
+            calls: Cell<u32>,
+            events: RefCell<Vec<String>>,
+        }
+
+        impl Sink for FakeSink {
+            fn keep_run(&self, _: &str) {}
+            fn log(&self, line: &str) { self.events.borrow_mut().push(line.to_string()); }
+            fn end(&self, _: u32, _: &str, _: Duration) { self.log("end"); }
+            fn freeze_gpu_record(&self) { self.log("freeze"); }
+            fn log_gpu_record(&self) { self.log("engine record"); }
+
+            fn fault_report(&self) -> Vec<String> {
+                let raw = self.enabled.then(|| {
+                    self.calls.set(self.calls.get() + 1);
+                    RawFault { addresses: vec![("READ_INVALID".into(), 0x1234, 1)], binary_len: 32 * usize::from(self.vendor_binary), ..Default::default() }
+                });
+                faultnames::fault_lines(raw.as_ref(), &|_, _, _| Vec::new())
+            }
+        }
+
+        for (advertised, feature, binary) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
+            let sink = FakeSink { enabled: advertised && feature, vendor_binary: binary, calls: Cell::new(0), events: RefCell::new(Vec::new()) };
+            let lost = AtomicBool::new(false);
+            assert!(report_device_lost(&lost, &sink, "first"));
+            assert!(!report_device_lost(&lost, &sink, "second"));
+            let events = sink.events.borrow();
+            assert_eq!(events.first().unwrap(), "freeze");
+            assert_eq!(events[2], "engine record");
+            assert_eq!(events.last().unwrap(), "end");
+            assert_eq!(sink.calls.get(), u32::from(sink.enabled));
+            assert_eq!(events.iter().any(|line| line.contains("READ_INVALID")), sink.enabled);
+            assert_eq!(events.iter().any(|line| line.contains(faultnames::NO_DEVICE_FAULT)), !sink.enabled);
+        }
+    }
 }

@@ -32,6 +32,7 @@ use copy_deps::Event as DepEvent;
 use super::resource::{Access, Batch as OrderBatch, Dependency, Operation, Phase, QueueOrder, Timeline};
 pub mod device;
 pub mod family;
+pub(super) mod lossrec;
 pub mod pending;
 pub mod rows;
 pub mod side;
@@ -240,6 +241,12 @@ pub trait Backend: Send + Sync {
     }
     /// Orders previous and subsequent commands on this game queue.
     fn wait_barrier(&self, cmd: CmdId);
+    #[doc(hidden)]
+    fn note_wait_barrier(&self, _slot: usize, _value: u64, _cmd: CmdId) {}
+    #[doc(hidden)]
+    fn note_closed(&self, _slot: usize, _item: SubmitItem) {}
+    #[doc(hidden)]
+    fn note_cpu_published(&self, _slot: usize, _value: u64) {}
     #[doc(hidden)]
     fn copy_dependency_history(&self) -> Option<Arc<CopyDependencyHistory>> {
         None
@@ -1132,6 +1139,9 @@ impl Spine {
         q.last_value += 1;
         let v = q.last_value;
         q.open.value = v;
+        self.backend.note_closed(slot, SubmitItem {
+            value: v, cmd: q.open.cmd, waits: q.open.waits, bind_wait: q.open.bind_wait, side_wait: q.open.side_wait,
+        });
         // The batch's command buffer is ended here, by the thread that closes it: its pool takes the next batch of the frame, which another
         // thread may submit this one meanwhile (`Backend::end_cmd`).
         if let Some(cmd) = q.open.cmd {
@@ -2194,6 +2204,7 @@ impl Spine {
             q.done = q.done.max(last);
             // Pair with the blocked mask and the second readiness check in both submit paths.
             self.done_a[slot].fetch_max(q.done, Ordering::SeqCst);
+            self.backend.note_cpu_published(slot, q.done);
             q.publishing = None;
             q.pending = q.pending.saturating_sub(effects);
             self.pend.retire(slot, last);
@@ -2476,6 +2487,7 @@ impl Spine {
                 // wait's barrier, with nothing recorded between them, so a second one would order nothing more.)
                 if !at_begin_hook {
                     self.backend.wait_barrier(cmd);
+                    self.backend.note_wait_barrier(slot, value, cmd);
                 }
                 if let Some(receipt) = receipt {
                     receipt.finish(DepEvent::LocalBarrier { slot, value, cmd, wait: writer.value, effect, at_begin_hook });

@@ -276,11 +276,28 @@ impl Cell {
     }
 
     fn linear_copy(&self, buffer: BufRef) -> Result<vk::BufferImageCopy, &'static str> {
+        // An upload into a surface that carries metadata stays refused: the
+        // bytes a game wrote there are the compressor's, not texels.
+        if self.has_metadata {
+            return Err("image_guest_layout_unknown");
+        }
+        self.linear_rows(buffer)
+    }
+
+    /// The engine's image handed to a buffer reader (G391, best evidence: PAL
+    /// and Mesa decompress a DCC surface before any raw access to its memory,
+    /// and the engine keeps no compression, so its image holds the plain
+    /// texels a raw reader means to see). The caller has proved that the read
+    /// holds colour bytes only (`colour_clear_of_metadata`).
+    fn linear_export(&self, buffer: BufRef) -> Result<vk::BufferImageCopy, &'static str> {
+        self.linear_rows(buffer)
+    }
+
+    fn linear_rows(&self, buffer: BufRef) -> Result<vk::BufferImageCopy, &'static str> {
         // No raw tiled interpretation. Export would also have to provide the
         // padding bytes if it promised more than these actual texels.
         if !self.linear
             || !self.whole
-            || self.has_metadata
             || self.surface.aspect != vk::ImageAspectFlags::COLOR
             || self.row != self.extent.width
             || self.rows != self.extent.height
@@ -431,6 +448,23 @@ impl Planner<'_> {
         })
     }
 
+    /// A read of a compressed surface's memory is served from the engine's
+    /// image only where it holds colour bytes. The DCC and HTILE words are the
+    /// console compressor's own encoding: nothing a native engine holds can
+    /// supply them, so a read that meets them keeps the named refusal.
+    fn colour_clear_of_metadata(history: &dyn ResourceHistory, from: Region) -> Result<(), &'static str> {
+        let Resource::Image { id, surface, .. } = from.resource else {
+            return Err("image_guest_layout_unknown");
+        };
+        let end = checked_end(from.bytes)?;
+        for meta in history.layout(id, surface.aspect)?.metadata.iter() {
+            if from.bytes.base < checked_end(*meta)? && meta.base < end {
+                return Err("image_guest_bytes_compressed");
+            }
+        }
+        Ok(())
+    }
+
     fn work(
         history: &dyn ResourceHistory,
         source: &ResourceVersion,
@@ -524,8 +558,11 @@ impl Planner<'_> {
             (true, false) => {
                 let src = Self::cell(history, from)?;
                 let dst = byte_buffer(destination, to.bytes)?;
+                if src.has_metadata {
+                    Self::colour_clear_of_metadata(history, from)?;
+                }
                 Ok((
-                    Work::Export(src.surface, dst, src.linear_copy(dst)?),
+                    Work::Export(src.surface, dst, src.linear_export(dst)?),
                     Content::Plain,
                 ))
             }
@@ -1047,5 +1084,193 @@ impl NativeImages<super::super::ImageCensusOnly> {
         let copy = writer.image_copy(&independent).unwrap();
         assert_eq!(copy.extent, extent);
         assert_eq!(copy.dst_subresource.layer_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::native_frame::{
+        detile::{NativeLayout, SurfaceDesc},
+        issue::seam::{RangeMark, Span},
+        resource::ImageLayout,
+    };
+    use ash::vk::Handle;
+    use std::sync::Arc;
+
+    const BASE: u64 = 0x10_0000;
+    const META: GuestRange = GuestRange { base: BASE + 0x100_0000, len: 0x1000 };
+
+    struct Fixture {
+        store: NativeImages,
+        image: Region,
+    }
+
+    /// One 64x16 RGBA8 surface registered with the engine, linear or tiled, with or without game metadata ranges.
+    fn fixture(linear: bool, metadata: &[GuestRange]) -> Fixture {
+        let desc = SurfaceDesc {
+            sw_mode: if linear { 0 } else { 27 },
+            format: 56,
+            width: 64,
+            height: 16,
+            levels: 1,
+            slices: 1,
+            linear_pitch: linear.then_some(64),
+        };
+        let native = NativeLayout::for_game(&desc).unwrap();
+        let bytes = GuestRange { base: BASE, len: native.slice_size };
+        let layout = Arc::new(ImageLayout {
+            format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            extent: vk::Extent3D { width: 64, height: 16, depth: 1 },
+            layers: 1,
+            samples: 1,
+            stride: native.slice_size,
+            plane: bytes,
+            layout: Arc::new(native),
+            metadata: metadata.into(),
+        });
+        let surface = Surface {
+            base: BASE,
+            image: vk::Image::from_raw(5),
+            view: vk::ImageView::from_raw(5),
+            format: layout.format,
+            extent: layout.extent,
+            aspect: layout.aspect,
+            image_aspect: layout.aspect,
+        };
+        let mut store = NativeImages::new();
+        let id = store.resource_history().register(surface.image, None, layout).unwrap();
+        store.bind_resource_view(id, surface).unwrap();
+        let image = Region {
+            resource: Resource::Image { id, surface, span: Span { base: BASE, lo: 0, hi: 0, first: 0, count: 1 } },
+            bytes,
+            rect: None,
+            z: None,
+            samples: None,
+        };
+        Fixture { store, image }
+    }
+
+    fn backing(bytes: GuestRange) -> Backing {
+        Backing {
+            allocation: 1,
+            storage: Storage::Owned { bytes, offset: bytes.base, lifetime: 1 },
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 },
+            watch: 0,
+        }
+    }
+
+    fn buffer(bytes: GuestRange, metadata: bool) -> Region {
+        let binding = BufRef { buffer: vk::Buffer::from_raw(9), offset: 0, len: bytes.len };
+        Region {
+            resource: if metadata { Resource::Metadata(binding) } else { Resource::Buffer(binding) },
+            bytes,
+            rect: None,
+            z: None,
+            samples: None,
+        }
+    }
+
+    fn version(region: Region, content: Content) -> ResourceVersion {
+        ResourceVersion {
+            id: VersionId(1),
+            region,
+            backing: backing(region.bytes),
+            producer: Producer::Host { event: 1 },
+            content,
+            origin: None,
+        }
+    }
+
+    /// A buffer reader (`to`) over the memory `from` holds, as the planner's visit asks it.
+    fn serve(
+        source: Region, content: Content, to: Region, fixture: &mut Fixture,
+    ) -> Result<(Work, Content), &'static str> {
+        let version = version(source, content);
+        Planner::work(
+            fixture.store.resource_history(),
+            &version,
+            source,
+            to,
+            to,
+            backing(source.bytes),
+            backing(to.bytes),
+            Access::CpuRead { slot: None },
+        )
+    }
+
+    fn exported(work: Result<(Work, Content), &'static str>) -> Result<(Surface, BufRef, vk::BufferImageCopy), &'static str> {
+        work.map(|(work, content)| {
+            assert!(matches!(content, Content::Plain));
+            let Work::Export(from, to, copy) = work else { panic!("the reader is served by an image to buffer copy") };
+            (from, to, copy)
+        })
+    }
+
+    /// The colour bytes of a surface that carries metadata go to the reader's buffer by one image to buffer copy of the engine's image,
+    /// and only the colour bytes: the plain surface is served exactly as before.
+    #[test]
+    fn the_colour_range_of_a_compressed_image_is_served_by_copy() {
+        for metadata in [&[][..], &[META][..]] {
+            let mut f = fixture(true, metadata);
+            let to = buffer(f.image.bytes, false);
+            let (from, dst, copy) = exported(serve(f.image, Content::Native, to, &mut f)).unwrap();
+            let Resource::Image { surface, .. } = f.image.resource else { unreachable!() };
+            assert_eq!(from, surface);
+            assert_eq!((dst.buffer, dst.offset, dst.len), (to_buffer(to), 0, f.image.bytes.len));
+            assert_eq!(copy.buffer_offset, 0);
+            assert_eq!(copy.image_extent, vk::Extent3D { width: 64, height: 16, depth: 1 });
+            assert_eq!(copy.image_subresource.aspect_mask, vk::ImageAspectFlags::COLOR);
+        }
+    }
+
+    fn to_buffer(region: Region) -> vk::Buffer {
+        let Resource::Buffer(b) = region.resource else { unreachable!() };
+        b.buffer
+    }
+
+    /// The compressor's own bytes are never supplied: a reader over the metadata ranges, a read of colour bytes that meet one, and a
+    /// metadata source into an image keep the named refusal.
+    #[test]
+    fn the_metadata_range_still_refuses() {
+        let mut f = fixture(true, &[META]);
+        // A metadata destination from an image.
+        let to = buffer(META, true);
+        assert_eq!(serve(f.image, Content::Native, to, &mut f).err(), Some("image_guest_bytes_compressed"));
+        // Metadata bytes into an image.
+        let meta = buffer(META, true);
+        let to = f.image;
+        assert_eq!(serve(meta, Content::Plain, to, &mut f).err(), Some("image_guest_bytes_compressed"));
+        // A layout whose metadata range meets the colour bytes: the read covers metadata, so it is refused.
+        let mut f = fixture(true, &[GuestRange { base: BASE + 0x100, len: 0x40 }]);
+        let to = buffer(f.image.bytes, false);
+        assert_eq!(exported(serve(f.image, Content::Native, to, &mut f)).err(), Some("image_guest_bytes_compressed"));
+        // Metadata beside the colour bytes, not meeting them, does not refuse a colour read.
+        let mut f = fixture(true, &[GuestRange { base: BASE + 0x1000, len: 0x40 }]);
+        let to = buffer(f.image.bytes, false);
+        assert!(exported(serve(f.image, Content::Native, to, &mut f)).is_ok());
+    }
+
+    /// Must change nothing: a plain linear image still exports, a tiled image (compressed or not) is still not given as raw texels here
+    /// (its guest layout is the tile kernel's, `guestsync.rs`), and an upload into a surface with metadata is still refused.
+    #[test]
+    fn plain_and_tiled_images_and_uploads_are_unchanged() {
+        let mut f = fixture(true, &[]);
+        let to = buffer(f.image.bytes, false);
+        assert!(exported(serve(f.image, Content::Native, to, &mut f)).is_ok());
+        for metadata in [&[][..], &[META][..]] {
+            let mut f = fixture(false, metadata);
+            let to = buffer(f.image.bytes, false);
+            assert_eq!(exported(serve(f.image, Content::Native, to, &mut f)).err(), Some("image_guest_layout_unknown"));
+        }
+        let mut f = fixture(true, &[META]);
+        let from = buffer(f.image.bytes, false);
+        let to = f.image;
+        assert_eq!(serve(from, Content::Plain, to, &mut f).err(), Some("image_guest_layout_unknown"));
+        let mut f = fixture(true, &[]);
+        let from = buffer(f.image.bytes, false);
+        let to = f.image;
+        assert!(serve(from, Content::Plain, to, &mut f).is_ok());
     }
 }

@@ -5,6 +5,135 @@ use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
 use crate::gpu::native_frame::resource as history;
 use crate::gpu::native_frame::images::depth_layout::planes::{ImageInitialization, record_image_initializations};
 
+#[cfg(test)]
+pub(crate) struct CaptureImageCopy {
+    bytes: std::ops::Range<usize>,
+    transfer: vk::BufferImageCopy,
+    surface: Surface,
+    saved: SavedTexels,
+}
+
+/// One complete, exactly described subresource of a joined fixture's input.
+/// The fixture supplies the corresponding frame-start binding and backing.
+#[cfg(test)]
+pub(crate) fn capture_image_copy(
+    saved: SavedTexels, layout: &history::ImageLayout, target: history::Region,
+) -> Result<CaptureImageCopy, &'static str> {
+    use history::Resource;
+    let mismatch = name::GPU_IMAGE_SAVED_SPEC_DIFFERS;
+    let Resource::Image { surface, span, .. } = target.resource else { return Err(mismatch) };
+    NativeImages::<NoDiag>::check_resource_layout(layout)?;
+    if target.rect.is_some() || target.z.is_some() || target.samples.is_some()
+        || layout.samples != 1 || layout.layout.repack
+        || span.count != 1 || span.lo != span.hi || span.base != surface.base
+        || saved.base != surface.base || saved.base != layout.plane.base
+        || saved.vkformat != layout.format.as_raw() || surface.format != layout.format
+        || surface.aspect != layout.aspect || vkformat::image_aspects(layout.format) != layout.aspect
+        || (saved.width, saved.height, saved.depth) != (layout.extent.width, layout.extent.height, layout.extent.depth)
+        || saved.layers != layout.layers || saved.levels as usize != layout.layout.mips.len()
+    {
+        return Err(mismatch);
+    }
+    crate::gpu::native_frame::images::version::visit_image_cells(layout, target, |cell| {
+        if cell == target { Ok(()) } else { Err(mismatch) }
+    })?;
+    let block_bytes = format_table::color(layout.format).map(|color| color.block.bytes)
+        .or_else(|| format_table::aspect_bytes(layout.format, layout.aspect));
+    if block_bytes.is_none() || saved.texel_bytes() != block_bytes {
+        return Err(mismatch);
+    }
+    let (offset, width, height) = saved.region(span.lo, span.first).ok_or(mismatch)?;
+    let depth = savefmt::level_extent3(saved.width, saved.height, span.lo, saved.depth).2;
+    let mip = &layout.layout.mips[span.lo as usize];
+    if (width, height) != (mip.texel_w, mip.texel_h) {
+        return Err(mismatch);
+    }
+    let offset = usize::try_from(offset).map_err(|_| mismatch)?;
+    let len = usize::try_from(saved.level_len(span.lo).ok_or(mismatch)?).map_err(|_| mismatch)?;
+    let end = offset.checked_add(len).filter(|&end| end <= saved.data.len()).ok_or(mismatch)?;
+    let transfer = vk::BufferImageCopy::default()
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: layout.aspect, mip_level: span.lo, base_array_layer: span.first, layer_count: 1,
+        })
+        .image_extent(vk::Extent3D { width, height, depth });
+    Ok(CaptureImageCopy { bytes: offset..end, transfer, surface, saved })
+}
+
+#[cfg(test)]
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Record the fixture's transfer into its startup batch. The fixture
+    /// waits for completion and publishes capture provenance separately.
+    pub(crate) fn record_capture_image_copy(
+        &mut self, io: &mut Io<'_>, copy: &CaptureImageCopy,
+    ) -> Result<(), &'static str> {
+        let surface = copy.surface;
+        if surface.aspect != vk::ImageAspectFlags::COLOR && !io.rec.graphics_queue() {
+            return Err("conversion_upload_graphics_queue_required");
+        }
+        if surface.aspect == vk::ImageAspectFlags::DEPTH && depth_aspect_texel(surface.format) == Some(4)
+            && !self.transfer_caps().depth_range_unrestricted
+        {
+            return Err(IMAGE_REFILL_DEPTH_RANGE);
+        }
+        let bytes = &copy.saved.data[copy.bytes.clone()];
+        let cb = io.rec.cmd();
+        if cb == vk::CommandBuffer::null() {
+            return Err("resource_transfer_not_recorded");
+        }
+        io.rec.image_use(surface.image, surface.image_aspect, Use::TransferDst);
+        if let Some(why) = io.rec.failed() { return Err(why); }
+        if io.rec.cmd() != cb { return Err("resource_transfer_recording_changed"); }
+        let device = self.device();
+        let (buffer, memory, ptr) = device.host_buffer(bytes.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)
+            .map_err(|_| name::IMAGE_UPLOAD)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            device.device.cmd_copy_buffer_to_image(cb, buffer, surface.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy.transfer]);
+        }
+        self.hold(crate::gpu::native_frame::memstat::Kind::Upload, buffer, memory, bytes.len() as u64);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn n16k_capture_copy_selects_the_exact_mip_and_layer() {
+    use ash::vk::Handle as _;
+
+    let base = 0x40000;
+    let format = vk::Format::R8G8B8A8_UNORM;
+    let aspect = vk::ImageAspectFlags::COLOR;
+    let extent = vk::Extent3D { width: 4, height: 4, depth: 1 };
+    let native = NativeLayout::for_game(&detile::SurfaceDesc {
+        sw_mode: 9, format: 56, width: 4, height: 4, levels: 2, slices: 2, linear_pitch: None,
+    }).unwrap();
+    let layout = history::ImageLayout {
+        format, aspect, extent, layers: 2, samples: 1, stride: native.slice_size,
+        plane: GuestRange { base, len: 2 * native.slice_size }, layout: std::sync::Arc::new(native),
+        metadata: std::sync::Arc::from([]),
+    };
+    let surface = Surface { base, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(1),
+        format, extent, aspect, image_aspect: aspect };
+    let span = Span { base, lo: 1, hi: 1, first: 1, count: 1 };
+    let (offset, len) = layout.layout.level_bytes(1).unwrap_or((0, layout.stride));
+    let target = history::Region {
+        resource: history::Resource::Image { id: history::ImageId { logical: 1, incarnation: 1 }, surface, span },
+        bytes: GuestRange { base: base + layout.stride + offset, len }, rect: None, z: None, samples: None,
+    };
+    let saved = SavedTexels { base, vkformat: format.as_raw(), width: 4, height: 4, layers: 2, depth: 1,
+        levels: 2, data: (0..160).collect() };
+    let copy = capture_image_copy(saved.clone(), &layout, target).unwrap();
+    assert_eq!(copy.bytes, 144..160);
+    assert_eq!(&copy.saved.data[copy.bytes], &(144..160).collect::<Vec<u8>>());
+    assert_eq!(copy.transfer.image_subresource.mip_level, 1);
+    assert_eq!(copy.transfer.image_subresource.base_array_layer, 1);
+    assert_eq!(copy.transfer.image_extent, vk::Extent3D { width: 2, height: 2, depth: 1 });
+    let wrong = SavedTexels { vkformat: vk::Format::R32_UINT.as_raw(), ..saved.clone() };
+    assert_eq!(capture_image_copy(wrong, &layout, target).err(), Some(name::GPU_IMAGE_SAVED_SPEC_DIFFERS));
+    let short = SavedTexels { data: vec![0; 159], ..saved };
+    assert_eq!(capture_image_copy(short, &layout, target).err(), Some(name::GPU_IMAGE_SAVED_SPEC_DIFFERS));
+}
+
 fn upload_copy(job: &history::ConversionJob, layout: &history::ImageLayout) -> Result<vk::BufferImageCopy, &'static str> {
     use history::{ByteForm, Resource};
     NativeImages::<NoDiag>::check_resource_layout(layout)?;

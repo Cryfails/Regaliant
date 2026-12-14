@@ -10,12 +10,15 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
-use super::state::{field_names, DrawRecord};
+use super::sites::{SITES, SITE_COUNT};
+use super::state::{field_names, ClearEvent, DrawRecord};
 
 /// Records one thread's ring keeps. At about 700 bytes a record, a ring is under 1 MiB, and only threads that draw have one.
 pub(crate) const DRAW_CAP: usize = 1024;
 /// Descriptor copies one thread's ring keeps.
 pub(crate) const COPY_CAP: usize = 512;
+/// Clears one thread's ring keeps.
+pub(crate) const CLEAR_CAP: usize = 256;
 /// Lines the drawlayer prints in a boot.
 pub(crate) const LINE_CAP: u32 = 600;
 
@@ -31,17 +34,40 @@ pub(crate) struct DescriptorCopy {
     pub words: [u32; 8],
 }
 
-/// The sampler the title built at renderer init (`+905654`): the two qwords its constructor returned.
+/// One clear the title stated (`+9133f0`), in the order the thread stated it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClearRecord {
+    pub thread: u32,
+    pub flip: u64,
+    pub encoder: u64,
+    pub command_buffer: u64,
+    pub event: ClearEvent,
+}
+
+/// A sampler the title built (the constructor `+902550` has 45 call sites; each stores its two returned qwords): the words
+/// and where the title stores them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SamplerWords {
-    /// The table the words are stored into (`rcx`, the words go to `table+0x20` and `table+0x28`).
+    /// The table the words are stored into (the site's base register): the words go to `table + offset` and
+    /// `table + offset + 8`.
     pub table: u64,
+    pub offset: u32,
+    /// The `SITES` index of the store that saw them.
+    pub site: u16,
     pub words: [u64; 2],
+}
+
+impl SamplerWords {
+    /// The address of the first word.
+    pub(crate) fn destination(&self) -> u64 {
+        self.table.wrapping_add(u64::from(self.offset))
+    }
 }
 
 struct Inner {
     draws: VecDeque<DrawRecord>,
     copies: VecDeque<DescriptorCopy>,
+    clears: VecDeque<ClearRecord>,
     dropped_draws: u64,
     dropped_copies: u64,
 }
@@ -56,6 +82,7 @@ impl ThreadRing {
             inner: Mutex::new(Inner {
                 draws: VecDeque::new(),
                 copies: VecDeque::new(),
+                clears: VecDeque::new(),
                 dropped_draws: 0,
                 dropped_copies: 0,
             }),
@@ -81,6 +108,20 @@ impl ThreadRing {
             inner.dropped_copies += 1;
         }
         inner.copies.push_back(copy);
+    }
+
+    pub(crate) fn push_clear(&self, clear: ClearRecord) {
+        let mut inner = self.inner.lock();
+        if inner.clears.len() >= CLEAR_CAP {
+            inner.clears.pop_front();
+        }
+        inner.clears.push_back(clear);
+    }
+
+    /// Moves every clear the ring holds into `out`.
+    pub(crate) fn take_clears(&self, out: &mut Vec<ClearRecord>) {
+        let mut inner = self.inner.lock();
+        out.extend(inner.clears.drain(..));
     }
 
     /// Moves everything the ring holds into `draws` and `copies`.
@@ -128,6 +169,16 @@ pub(crate) fn drain_descriptor_copies(out: &mut Vec<DescriptorCopy>) -> usize {
     for ring in RINGS.lock().iter() {
         ring.take(&mut draws, out);
     }
+    out.len() - start
+}
+
+/// Takes every held clear of every thread into `out`, oldest first by flip then thread. Returns how many it added.
+pub(crate) fn drain_clears(out: &mut Vec<ClearRecord>) -> usize {
+    let start = out.len();
+    for ring in RINGS.lock().iter() {
+        ring.take_clears(out);
+    }
+    out[start..].sort_by_key(|clear| (clear.flip, clear.thread));
     out.len() - start
 }
 
@@ -182,7 +233,7 @@ impl Loader {
 }
 
 static SAMPLER_EVENTS: Mutex<Vec<SamplerWords>> = Mutex::new(Vec::new());
-const SAMPLER_CAP: usize = 64;
+const SAMPLER_CAP: usize = 128;
 
 pub(crate) fn note_sampler(event: SamplerWords) {
     LOADER.samplers.fetch_add(1, Relaxed);
@@ -202,6 +253,9 @@ pub(crate) fn samplers() -> Vec<SamplerWords> {
 static DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static COMPLETE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static MISSING: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// Hits of every site, per flip parity (what the hooks saw, draw or not).
+static SITE_HITS: [[AtomicU64; SITE_COUNT]; 2] = [const { [const { AtomicU64::new(0) }; SITE_COUNT] }; 2];
+static SITE_LINES: AtomicU32 = AtomicU32::new(0);
 static LAST_FLIP: AtomicU64 = AtomicU64::new(u64::MAX);
 static LINES: AtomicU32 = AtomicU32::new(0);
 static LOADER_PRINTED: AtomicU64 = AtomicU64::new(0);
@@ -213,6 +267,30 @@ pub(crate) fn line_text(draws: u64, complete: u64, missing: u32, flip: u64, drop
         "NFRAME LIVE drawlayer draws={draws} complete={complete} missing={} flip={flip} dropped={dropped}",
         field_names(missing)
     )
+}
+
+/// Counts one hit of site `index` for the sites line. The same relaxed add every hook pays.
+pub(crate) fn note_site(flip: u64, index: usize) {
+    roll(flip);
+    if let Some(counter) = SITE_HITS[(flip & 1) as usize].get(index) {
+        counter.fetch_add(1, Relaxed);
+    }
+}
+
+/// The sites line of one flip: `<hook>@<rva>=<hits>` for every site that was hit, in table order.
+pub(crate) fn sites_text(flip: u64, hits: &[u64]) -> String {
+    let mut text = format!("NFRAME LIVE drawlayer sites flip={flip}");
+    let mut any = false;
+    for (site, &count) in SITES.iter().zip(hits) {
+        if count != 0 {
+            text.push_str(&format!("{}{:?}@{:x}={count}", if any { "," } else { " " }, site.hook, site.rva));
+            any = true;
+        }
+    }
+    if !any {
+        text.push_str(" none");
+    }
+    text
 }
 
 /// Counts one draw for the flip line. The first draw of a new flip prints the line of the flip before it, when the line
@@ -242,13 +320,19 @@ fn emit(flip: u64) {
     let draws = DRAWS[slot].swap(0, Relaxed);
     let complete = COMPLETE[slot].swap(0, Relaxed);
     let missing = MISSING[slot].swap(0, Relaxed);
-    if draws == 0 || !super::requested() {
+    let hits: Vec<u64> = SITE_HITS[slot].iter().map(|counter| counter.swap(0, Relaxed)).collect();
+    if (draws == 0 && hits.iter().all(|&count| count == 0)) || !super::requested() {
         return;
     }
     if LINES.fetch_add(1, Relaxed) >= LINE_CAP {
         return;
     }
-    crate::info!("{}", line_text(draws, complete, missing, flip, dropped_draws()));
+    if draws != 0 {
+        crate::info!("{}", line_text(draws, complete, missing, flip, dropped_draws()));
+    }
+    if SITE_LINES.fetch_add(1, Relaxed) < LINE_CAP {
+        crate::info!("{}", sites_text(flip, &hits));
+    }
     let total = LOADER.total();
     if LOADER_PRINTED.swap(total, Relaxed) != total {
         crate::info!("{}", LOADER.text());

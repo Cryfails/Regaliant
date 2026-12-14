@@ -20,23 +20,40 @@
 //! draws. `drain_descriptor_copies` and `samplers` give the material descriptors and the sampler words the same way.
 //! `DrawRecord::topology` maps the title's primitive selector through the existing table.
 //!
-//! Hooks not built (not proven, or not in the title's encoder layer): the 13 other title draw sites (the rectangle
-//! helper `+913bb0`, the indirect families, fur, virtual geometry, particles, decals and the toolkit full-screen
-//! draws) are not hooked; the alternate viewport `+913f10`, the scissor override `+992fdf`, the clip stack and the
-//! clear `+9133f0`; the raster and depth constructors (`+902357`, `+90245b`) and the stencil override `+a579f0`; the
-//! other 19 sampler constructor stores. Their draws and state show as missing fields on the flip line.
+//! Every site the title has (unit F2, on top of the encoder layer hooks above):
+//!
+//! * the other 13 title draw sites: the rectangle helper's draw `+913c7d`, the indirect families, fur, virtual geometry,
+//!   particles, decals and the SDK toolkit draws `+1d21659` and `+1d25029` are hooked at their call of the draw guard
+//!   (`HookReplay::TailCall`: the title's own return address, no guest stack, no guest call), with the guard's argument
+//!   registers; the toolkit functions' entries and the command buffer level setters (indirect argument address, index
+//!   address, count and size, instances) are hooked so the record has what the guard does not take;
+//! * the alternate viewport `+913f10`, the scissor override `+992fdf`, the clip stack `+ddb750`/`+ddb990` with the
+//!   template's top bits, the clear `+9133f0` (a clear record per call), the raster and depth constructors `+902357` and
+//!   `+90245b`, the stencil override `+a579f0` and the target bounds `+912040`;
+//! * all 20 renderer sampler slots and the 25 other sampler constructor stores (45 call sites of `+902550`).
+//!
+//! The groups install in this order: encoder, material, loader, draws, state, samplers, tables. A group is all or
+//! nothing, and the log line `NFRAME LIVE drawlayer install` carries the trampoline space left after each, so a group the
+//! arena cannot hold is named, never silently dropped. The flip line gains a second line, `NFRAME LIVE drawlayer sites`,
+//! with the hits of every site. Cost: one relaxed counter add per hook hit plus the hook's own work (see `handlers`).
 
 pub(crate) mod handlers;
 mod rings;
 mod sites;
 pub(crate) mod state;
 #[cfg(test)]
+mod second_data_tests;
+#[cfg(test)]
+mod second_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-pub(crate) use rings::{drain_descriptor_copies, drain_draws, samplers, DescriptorCopy, SamplerWords};
+pub(crate) use rings::{
+    drain_clears, drain_descriptor_copies, drain_draws, samplers, ClearRecord, DescriptorCopy, SamplerWords,
+};
 pub(crate) use state::{DrawKind, DrawRecord, State};
 
 use sites::{Group, Refused};
@@ -58,7 +75,7 @@ pub(crate) fn installed() -> bool {
 /// What the image check found, group by group.
 #[derive(Debug)]
 pub(crate) struct Plan {
-    groups: [Result<(), Refused>; 3],
+    groups: [Result<(), Refused>; sites::GROUPS.len()],
 }
 
 impl Plan {
@@ -83,19 +100,36 @@ pub(crate) fn plan_with(read: &sites::ReadHash<'_>, reserved: &[(u64, usize)]) -
 
 fn hook_specs(group: Group) -> Vec<crate::patch::GatedHook> {
     sites::sites_of(group)
-        .map(|site| crate::patch::GatedHook {
+        .map(|(index, site)| crate::patch::GatedHook {
             rva: site.rva,
             len: site.len,
-            handler: crate::patch::GatedHandler::Registers(handlers::hit),
-            arg: site.hook as u32,
+            handler: if site.xmm == 0 {
+                crate::patch::GatedHandler::Registers(handlers::hit)
+            } else {
+                // The clear and the raster constructor read `xmm` lanes the trampoline copies out on request.
+                crate::patch::GatedHandler::Arguments {
+                    call: handlers::hit_with_vectors, xmm: site.xmm, xmm_gate: 1, timing_mask: 0,
+                }
+            },
+            // The site's index in `SITES` (the first part's hooks keep `Hook as u32`, which is the same number).
+            arg: index as u32,
             gate: Some((handlers::gate_address(), 1)),
             timing: None,
         })
         .collect()
 }
 
+/// How the patcher takes the span at `rva`.
+fn replay_of(rva: u64) -> crate::patch::HookReplay {
+    match sites::SITES.iter().find(|site| site.rva == rva).map(|site| site.replay) {
+        Some(sites::Replay::CallSite) => crate::patch::HookReplay::TailCall { prefix: 0 },
+        _ => crate::patch::HookReplay::Plain,
+    }
+}
+
 /// Installs the groups the plan admits. A refused or failed group is named and leaves the others alone.
 pub(crate) fn install(p: &mut crate::patch::Patcher<'_>, ranges: &[(u64, u64)], plan: Plan) {
+    handlers::TITLE_BASE.store(p.base, Relaxed);
     for (index, group) in sites::GROUPS.into_iter().enumerate() {
         match &plan.groups[index] {
             Err(refused) => {
@@ -106,14 +140,19 @@ pub(crate) fn install(p: &mut crate::patch::Patcher<'_>, ranges: &[(u64, u64)], 
             }
             Ok(()) => {
                 let specs = hook_specs(group);
-                match p.hook_group(ranges, &specs) {
+                match p.hook_group_with_replay(ranges, &specs, replay_of) {
                     Ok(()) => {
                         INSTALLED.fetch_or(1 << index, Relaxed);
-                        crate::info!("NFRAME LIVE drawlayer install group={} status=installed hooks={}", group.name(), specs.len());
+                        let (used, free) = p.arena_usage();
+                        crate::info!(
+                            "NFRAME LIVE drawlayer install group={} status=installed hooks={} arena_used={used} arena_free={free}",
+                            group.name(), specs.len()
+                        );
                     }
                     Err((rva, reason)) => {
+                        let (used, free) = p.arena_usage();
                         crate::warn!(
-                            "NFRAME LIVE drawlayer install group={} status=failed rva={rva:#x} reason=\"{reason}\"",
+                            "NFRAME LIVE drawlayer install group={} status=failed rva={rva:#x} reason=\"{reason}\" arena_used={used} arena_free={free}",
                             group.name()
                         );
                     }
@@ -121,7 +160,8 @@ pub(crate) fn install(p: &mut crate::patch::Patcher<'_>, ranges: &[(u64, u64)], 
             }
         }
     }
-    if installed() {
+    // Any group the plan admitted opens the gate: a group that failed leaves the others running.
+    if INSTALLED.load(Relaxed) != 0 {
         handlers::GATE.store(1, Relaxed);
     }
 }

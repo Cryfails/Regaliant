@@ -193,6 +193,7 @@ impl ColorStore {
 /// [`ImageStore::unproven_contents`] and the view check ask per level and layer: the one contents proof.
 #[derive(Default)]
 pub(super) struct Ledger<D: ImageDiagnostics> {
+    history: super::version::History,
     /// A level a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
     pub(super) attempted: BTreeSet<(u64, u32)>,
     /// The levels of `attempted`, `recorded`, `refused` and `dropped` whose write may have reached the STENCIL aspect of a depth image (fixlive6d, the
@@ -306,7 +307,7 @@ impl<D: ImageDiagnostics> Ledger<D> {
         let Self {
             attempted, stencil, depth_only_of, depth_bind_no_stencil, recorded, dropped, split_owners, cover, color_stores, latest, latest_layer, homes,
             refused, named, log_on, cmd, writers, first_refused, diagnostics, removals, home_writes, alias_writers, snapshot_maps,
-            checks, prt_device, read_fields, named_by_image, reads, track, fresh, wrote, slot,
+            checks, prt_device, read_fields, named_by_image, reads, track, fresh, wrote, slot, history: _,
         } = self;
         assert!(attempted.is_empty() && recorded.is_empty() && dropped.is_empty() && cover.is_empty());
         assert!(stencil.is_empty() && depth_only_of.is_none() && !depth_bind_no_stencil);
@@ -1554,6 +1555,48 @@ pub(in crate::gpu::native_frame) struct AliasConflict {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Integration's ImageStore provider forwards to this persistent book.
+    pub(in crate::gpu::native_frame) fn resource_history(&mut self) -> &mut dyn super::version::ResourceHistory {
+        &mut self.contents.ledger.history
+    }
+
+    /// Creation binds the exact surface it installed, after registering
+    /// its immutable aspect layout and before exposing it to a consumer.
+    pub(in crate::gpu::native_frame) fn bind_resource_view(
+        &mut self, id: super::version::ImageId, surface: Surface,
+    ) -> Result<(), &'static str> {
+        self.contents.ledger.history.bind_view(id, surface)
+    }
+
+    /// O has delivered every change and verified the unchanged portion
+    /// of this cursor under the current mapping snapshot.
+    pub(in crate::gpu::native_frame) fn refresh_resource_backing(
+        &mut self, id: super::version::VersionId, region: super::version::Region,
+        old: super::version::Backing, next: super::version::Backing,
+    ) -> Result<(), &'static str> {
+        self.contents.ledger.history.refresh_backing(id, region, old, next)
+    }
+
+    pub(in crate::gpu::native_frame) fn retire_resource_backing(
+        &mut self, retirement: &super::super::resource::Retirement,
+    ) -> Result<(), &'static str> {
+        self.contents.ledger.history.retire_backing(retirement)
+    }
+
+    pub(in crate::gpu::native_frame) fn retire_resource_image(&mut self, image: vk::Image) {
+        self.contents.ledger.history.retire_image(image);
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn history_fixture_flip(&mut self) {
+        self.begin_write_frame(&FrameStart {
+            frame: 1,
+            changed: Arc::default(),
+            prev: PrevWrites::default(),
+            memory: Arc::default(),
+        });
+    }
+
     #[cold]
     fn capture_reshape(&self, base: u64, ask: &AskedShape, owner: &Entry, site: &'static str,
         decision: Option<(HeldShape, Transfer)>, shadow: Option<bool>, parked: Option<&Rows<D>>) {
@@ -1855,6 +1898,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         };
         let reach = if wrote && reach.is_empty() { vec![(0, u64::MAX)] } else { reach };
         let Some(cur) = self.surf_remove(&base) else { return };
+        self.contents.ledger.history.set_active(cur.image, false);
         let rows = self.contents.ledger.park_rows(base);
         let image = cur.image.as_raw();
         let Contents { parked, parked_shadow, .. } = &mut self.contents;
@@ -1949,6 +1993,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.contents.ledger.log_removal(base, "reshape Restore: park_current took the held image's rows, the parked image's rows put back".to_string());
                 self.park_current(base);
                 self.contents.ledger.put_rows(base, p.rows);
+                self.contents.ledger.history.set_active(p.e.image, true);
                 self.surf_insert(base, p.e);
                 if let Some(t) = tail {
                     self.owe_held_tail(base, t);
@@ -1957,6 +2002,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             Reshape::Replace(i) => {
                 if let Some(p) = self.contents.parked.get_mut(&base).map(|v| v.remove(i)) {
+                    self.retire_resource_image(p.e.image);
                     self.bury(p.e);
                 }
                 self.contents.ledger.log_removal(base, "reshape Replace: park_current took the held image's rows (the new image is unproven)".to_string());
@@ -1997,6 +2043,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if reshaped.is_some() {
                     if let Some(p) = self.contents.parked.get_mut(&base).and_then(Vec::pop) {
                         self.contents.ledger.put_rows(base, p.rows);
+                        self.contents.ledger.history.set_active(p.e.image, true);
                         self.surf_insert(base, p.e);
                     }
                 }
@@ -2079,6 +2126,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// Takes the surface at `base` out of the store (its handles stay known to the recorder until the store goes).
     pub(super) fn retire(&mut self, base: u64) {
         if let Some(old) = self.surf_remove(&base) {
+            self.retire_resource_image(old.image);
             if old.aspect == vk::ImageAspectFlags::COLOR {
                 self.contents.ledger.discard_cover(base);
                 // The colour image of a lent depth plane is gone: the lent depth image can never be taken back.
@@ -2123,11 +2171,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 || self.contents.ledger.color_stores.get(&key).is_some_and(ColorStore::pending));
             scope.draw_carry.push(CarryCheck { key, incarnation: 0, verdict, writer });
         }
-        for list in self.contents.parked.values() {
+        for (&base, list) in &self.contents.parked {
             for (i, p) in list.iter().enumerate() {
                 for (key, _) in &p.rows.cover {
                     let key = *key;
-                    let (verdict, writer) = carried_cover_witnessed(Some(&p.e), p.shadowed, key, f, prev, scope,
+                    let shadow = self.contents.parked_shadow.get(&(base, p.e.image.as_raw())).map(Vec::as_slice);
+                    let shadowed = parked_cell_shadowed(p, shadow, key);
+                    let (verdict, writer) = carried_cover_witnessed(Some(&p.e), shadowed, key, f, prev, scope,
                         || p.rows.color_stores.iter().any(|(k, store)| *k == key && store.pending()));
                     scope.draw_carry.push(CarryCheck { key, incarnation: i + 1, verdict, writer });
                 }
@@ -2185,9 +2235,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 }
                 let mut cover = std::mem::take(&mut p.rows.cover);
                 let mut color_stores = std::mem::take(&mut p.rows.color_stores);
-                cover.retain(|(key, _)| carried_cover_cell(&mut rdna::seal::Evaluation::off(), Some(&p.e), p.shadowed, *key, f,
+                let shadow = self.contents.parked_shadow.get(&(*base, p.e.image.as_raw())).map(Vec::as_slice);
+                cover.retain(|(key, _)| carried_cover_cell(&mut rdna::seal::Evaluation::off(), Some(&p.e), parked_cell_shadowed(p, shadow, *key), *key, f,
                     || color_stores.iter().any(|(k, store)| k == key && store.pending())).is_ok());
-                color_stores.retain(|(key, store)| !store.pending() && !p.shadowed && attachment::keeps_cover(&p.e, *key, f));
+                color_stores.retain(|(key, store)| !store.pending() && !parked_cell_shadowed(p, shadow, *key) && attachment::keeps_cover(&p.e, *key, f));
                 let mut rows = Rows { cover, color_stores, ..Rows::default() };
                 if D::ENABLED && !p.shadowed {
                     rows.diagnostics = std::mem::take(&mut p.rows.diagnostics);
@@ -2213,7 +2264,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         cover.retain(|key, _| carried_cover_cell(&mut rdna::seal::Evaluation::off(), self.active.surfaces.get(&key.0), false, *key, f,
             || color_stores.get(key).is_some_and(ColorStore::pending)).is_ok());
         color_stores.retain(|key, store| !store.pending() && cover.contains_key(key));
-        let mut next = Ledger { cover, color_stores, log_on: self.contents.ledger.log_on, cmd: Unrun::NO_CMD, ..Ledger::default() };
+        let history = std::mem::take(&mut self.contents.ledger.history);
+        let mut next = Ledger { history, cover, color_stores, log_on: self.contents.ledger.log_on, cmd: Unrun::NO_CMD, ..Ledger::default() };
         if D::ENABLED {
             next.diagnostics = std::mem::take(&mut self.contents.ledger.diagnostics);
             next.diagnostics.carry_frame_rows(&self.active.surfaces);
@@ -2316,6 +2368,53 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
+
+/// An unplaceable shadow remains protective. A placed shadow costs only
+/// the parked cells whose own backing intersects it.
+fn parked_cell_shadowed<D: ImageDiagnostics>(
+    parked: &Parked<D>, shadow: Option<&[(u64, u64)]>, key: Cell,
+) -> bool {
+    if !parked.shadowed {
+        return false;
+    }
+    let e = &parked.e;
+    if e.stale || e.depth_layout.is_some() || e.aspect != vk::ImageAspectFlags::COLOR {
+        return true;
+    }
+    let Some(shadow) = shadow.filter(|spans| !spans.is_empty()) else { return true };
+    let Some((lo, hi)) = e.cell_span(key.1, key.2).filter(|&(lo, hi)| lo < hi) else { return true };
+    shadow.iter().any(|&(start, end)| start < hi && lo < end)
+}
+
+#[test]
+fn history_parked_carry_only_drops_touched_layers() {
+    use super::alias::tests::entry;
+    use crate::gpu::native_frame::detile::{NativeLayout, SurfaceDesc};
+
+    let base = 0x10000;
+    let layout = NativeLayout::for_game(&SurfaceDesc {
+        sw_mode: 27, format: 56, width: 512, height: 512,
+        levels: 1, slices: 2, linear_pitch: None,
+    }).unwrap();
+    let stride = layout.slice_size;
+    let mut e = entry(base, layout, 1, 2, Made::Color);
+    e.image = vk::Image::from_raw(9);
+    let mut store = NativeImages::new();
+    store.contents.parked_shadow.insert((base, 9), vec![(base, base + stride)]);
+    store.contents.parked.insert(base, vec![Parked {
+        e, shadowed: true,
+        rows: Rows { cover: vec![((base, 0, 0), Cover::Full), ((base, 0, 1), Cover::Full)], ..Rows::default() },
+    }]);
+    store.history_fixture_flip();
+    let parked = store.contents.parked.get_mut(&base).unwrap();
+    assert_eq!(parked[0].rows.cover.len(), 1);
+    assert_eq!(parked[0].rows.cover[0].0, (base, 0, 1));
+    parked[0].shadowed = true;
+    store.contents.parked_shadow.remove(&(base, 9));
+    store.history_fixture_flip();
+    assert!(store.contents.parked[&base][0].rows.cover.is_empty());
+    store.contents.parked.clear();
+}
 
 #[inline(always)]
 fn carried_cover_cell<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,

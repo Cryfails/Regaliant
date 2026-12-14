@@ -28,7 +28,22 @@
 use ash::vk::Handle as _;
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::images::refill::dcckeys::{KernelWriters, WriterProof};
+use crate::gpu::native_frame::resource::Backing;
 use crate::gpu::native_frame::streamnote::Cursor;
+
+/// Content lookup consumes O's mapping and CPU evidence without taking a
+/// second write-watch snapshot or resetting another reader's cursor.
+pub(in crate::gpu::native_frame::images) fn check_resource_cpu_cursor(
+    old: Backing, current: Backing,
+) -> Result<(), &'static str> {
+    if old.mark.map != current.mark.map {
+        return Err("cpu_write_mapping_changed");
+    }
+    if old.watch != current.watch || old.mark.copies != current.mark.copies {
+        return Err("resource_cpu_history_unproven");
+    }
+    Ok(())
+}
 
 /// Why a parked image's memory past the held range is not proven untouched by the CPU since its park (`judge_parked_tails`).
 pub(in crate::gpu::native_frame::images) mod tail_why {

@@ -18,11 +18,12 @@ use super::super::{
     compute::GuestRange,
     detile::NativeLayout,
     issue::seam::{BufRef, RangeMark, Span, Surface},
-    resource::{Access, Batch, Destination, Invalidation, Operation, Phase, RecordedWrite, UnresolvedDestination},
+    resource::{Access, Batch, Coverage, Destination, Invalidation, Operation, Phase, RecordedWrite, UnresolvedDestination, VerifiedWrites},
 };
 use super::CoverRect;
 use crate::mem::BackingRun;
 use ash::vk;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// Stable identity assigned by A. Never recycle across flips, retirement or
@@ -172,7 +173,7 @@ impl Backing {
 
 /// Immutable receipt key, allocated once by A. A transfer retains the source
 /// id as provenance. This key is neither a queue time nor a reservation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct VersionId(pub u64);
 
 /// Actual clear payload in the producing format. Color words are the exact
@@ -311,4 +312,1796 @@ pub(crate) trait ResourceHistory {
     /// Advance only on J's observed progress. Reclaim superseded versions
     /// after all consumers, including side and sparse dependencies, finish.
     fn progress(&mut self, batch: Batch, phase: Phase) -> Result<(), &'static str>;
+}
+
+/// Axes in order: bytes, layers, x, y and z. Bytes describe backing while
+/// the other axes describe native image coverage. One cannot stand for the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Clip {
+    axes: [(u64, u64); 5],
+    samples: u64,
+}
+
+impl Clip {
+    fn intersect(self, other: Self) -> Option<Self> {
+        let mut result = self;
+        for (axis, (lo, hi)) in result.axes.iter_mut().zip(other.axes) {
+            *axis = (axis.0.max(lo), axis.1.min(hi));
+            if axis.0 >= axis.1 {
+                return None;
+            }
+        }
+        result.samples &= other.samples;
+        (result.samples != 0).then_some(result)
+    }
+
+    fn subtract(mut self, inside: Self, mut push: impl FnMut(Self)) {
+        for (index, (lo, hi)) in inside.axes.into_iter().enumerate() {
+            let (start, end) = self.axes[index];
+            if start < lo {
+                let mut piece = self;
+                piece.axes[index].1 = lo;
+                push(piece);
+                self.axes[index].0 = lo;
+            }
+            if hi < end {
+                let mut piece = self;
+                piece.axes[index].0 = hi;
+                push(piece);
+                self.axes[index].1 = hi;
+            }
+        }
+        self.samples &= !inside.samples;
+        if self.samples != 0 {
+            push(self);
+        }
+    }
+
+    fn region(self, template: Clip, mut region: Region) -> Region {
+        let [(begin, end), (first, last), (x, r), (y, b), (z, back)] = self.axes;
+        if let Resource::Image {
+            id,
+            surface,
+            mut span,
+        } = region.resource
+        {
+            span.first = first as u32;
+            span.count = (last - first) as u32;
+            region.resource = Resource::Image { id, surface, span };
+            if self.axes[2..4] != template.axes[2..4] {
+                region.rect = Some((x as u32, y as u32, r as u32, b as u32));
+            }
+            if self.axes[4] != template.axes[4] {
+                region.z = Some((z as u32, back as u32));
+            }
+            if self.samples != template.samples {
+                region.samples = Some(self.samples);
+            }
+        } else if let Resource::Buffer(ref mut buffer) | Resource::Metadata(ref mut buffer) =
+            region.resource
+        {
+            buffer.offset += begin - region.bytes.base;
+            buffer.len = end - begin;
+        }
+        region.bytes = GuestRange {
+            base: begin,
+            len: end - begin,
+        };
+        region
+    }
+}
+
+type TimelineKey = (u8, usize);
+
+fn timeline_key(batch: Batch) -> TimelineKey {
+    use super::super::resource::Timeline;
+    match batch.timeline {
+        Timeline::Queue(slot) => (0, slot),
+        Timeline::GraphicsSide(slot) => (1, slot),
+        Timeline::SparseBind => (2, 0),
+    }
+}
+
+fn ordered_before(first: Operation, second: Operation) -> bool {
+    if first.at.queue != second.at.queue || first.batch.timeline != second.batch.timeline {
+        return false;
+    }
+    if first.at == second.at {
+        return first.batch == second.batch
+            && first.recording == second.recording
+            && first.ordinal < second.ordinal;
+    }
+    first.at.seq < second.at.seq
+        && first.at.submit <= second.at.submit
+        && (first.batch.value < second.batch.value
+            || (first.batch == second.batch && first.recording == second.recording))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Domain {
+    Direct,
+    Owned(u64),
+}
+
+fn physical(backing: Backing) -> (Domain, u64, u64) {
+    match backing.storage {
+        Storage::Direct(run) => (
+            Domain::Direct,
+            run.backing.physical,
+            run.backing.physical + run.backing.len,
+        ),
+        Storage::Owned { bytes, offset, .. } => (
+            Domain::Owned(backing.allocation),
+            offset,
+            offset + bytes.len,
+        ),
+    }
+}
+
+/// Interval starts grouped by size. Each interval lives in one tree. For a
+/// size class, only starts at most that class's maximum length before the
+/// requested start can intersect it.
+#[derive(Default)]
+struct Index(BTreeMap<Domain, BTreeMap<u32, BTreeSet<(u64, u64, u64)>>>);
+
+impl Index {
+    fn insert(&mut self, backing: Backing, id: u64) {
+        let (domain, lo, hi) = physical(backing);
+        self.0
+            .entry(domain)
+            .or_default()
+            .entry((hi - lo).ilog2())
+            .or_default()
+            .insert((lo, hi, id));
+    }
+
+    fn remove(&mut self, backing: Backing, id: u64) {
+        let (domain, lo, hi) = physical(backing);
+        let size = (hi - lo).ilog2();
+        let Some(classes) = self.0.get_mut(&domain) else {
+            return;
+        };
+        if let Some(entries) = classes.get_mut(&size) {
+            entries.remove(&(lo, hi, id));
+            if entries.is_empty() {
+                classes.remove(&size);
+            }
+        }
+        if classes.is_empty() {
+            self.0.remove(&domain);
+        }
+    }
+
+    fn visit(&self, backing: Backing, mut visit: impl FnMut(u64)) {
+        let (domain, lo, hi) = physical(backing);
+        if let Some(classes) = self.0.get(&domain) {
+            for (&size, entries) in classes {
+                let width = (2u128 << size) - 1;
+                let start = lo.saturating_sub(width as u64 - 1);
+                for &(_, end, id) in entries.range((start, 0, 0)..(hi, 0, 0)) {
+                    if lo < end {
+                        visit(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn same_plane(a: Resource, b: Resource) -> bool {
+    match (a, b) {
+        (
+            Resource::Image {
+                id: ai,
+                surface: av,
+                span: ar,
+            },
+            Resource::Image {
+                id: bi,
+                surface: bv,
+                span: br,
+            },
+        ) => ai == bi && av.image == bv.image && av.aspect == bv.aspect && ar.lo == br.lo,
+        (Resource::Buffer(a), Resource::Buffer(b))
+        | (Resource::Metadata(a), Resource::Metadata(b)) => a.buffer == b.buffer,
+        (Resource::Host, Resource::Host) => true,
+        _ => false,
+    }
+}
+
+/// Translate a physical intersection to the reader's virtual address. Only
+/// the same image plane can use the writer's texel coordinates.
+fn project(
+    reader: Region,
+    clip: Clip,
+    run: Backing,
+    writer: Region,
+    mut piece: Clip,
+    source: Backing,
+) -> Option<Clip> {
+    let (domain, lo, hi) = physical(run);
+    let (other_domain, start, end) = physical(source);
+    let (begin, limit) = (lo.max(start), hi.min(end));
+    if domain != other_domain || begin >= limit {
+        return None;
+    }
+    if !same_plane(reader.resource, writer.resource) {
+        piece = clip;
+    }
+    piece.axes[0] = (
+        reader.bytes.base + (begin - lo),
+        reader.bytes.base + (limit - lo),
+    );
+    clip.intersect(piece)
+}
+
+fn same_backing(old: Backing, current: Backing) -> bool {
+    old.allocation == current.allocation
+        && match (old.storage, current.storage) {
+            (Storage::Direct(a), Storage::Direct(b)) => {
+                a.backing == b.backing && a.writer_protected == b.writer_protected
+            }
+            (
+                Storage::Owned {
+                    offset: a,
+                    lifetime: l,
+                    ..
+                },
+                Storage::Owned {
+                    offset: b,
+                    lifetime: r,
+                    ..
+                },
+            ) => a == b && l == r,
+            _ => false,
+        }
+}
+
+fn lifetime(backing: Backing) -> u64 {
+    match backing.storage {
+        Storage::Direct(run) => run.backing.lifetime,
+        Storage::Owned { lifetime, .. } => lifetime,
+    }
+}
+
+fn check_fresh(old: Backing, current: Backing) -> Result<(), &'static str> {
+    if !same_backing(old, current) {
+        return Err("cpu_write_mapping_changed");
+    }
+    super::fresh::check_resource_cpu_cursor(old, current)
+}
+
+struct ImageRecord {
+    image: vk::Image,
+    active: bool,
+    views: BTreeMap<vk::ImageView, Surface>,
+    layouts: HashMap<vk::ImageAspectFlags, Arc<ImageLayout>>,
+    versions: BTreeSet<VersionId>,
+}
+
+struct Record {
+    pieces: Vec<ResourceVersion>,
+    retired: Option<ResourceVersion>,
+    original: Region,
+    pending: BTreeMap<TimelineKey, u64>,
+    image: Option<ImageId>,
+    producer: Option<Batch>,
+}
+
+#[derive(Clone)]
+struct BlockPiece {
+    region: Region,
+    clip: Clip,
+    backing: Backing,
+}
+
+struct BlockRecord {
+    cause: Blocker,
+    pieces: Vec<BlockPiece>,
+}
+
+/// The persistent portion of Ledger. Flipping the per-frame books moves
+/// this field unchanged. Index entries refer only to current pieces.
+#[derive(Default)]
+pub(super) struct History {
+    next_image: u64,
+    next_version: u64,
+    next_blocker: u64,
+    images: HashMap<ImageId, ImageRecord>,
+    handles: HashMap<vk::Image, ImageId>,
+    versions: BTreeMap<VersionId, Record>,
+    current: Index,
+    blockers: BTreeMap<u64, BlockRecord>,
+    blocked: Index,
+    unbounded: BTreeSet<u64>,
+    unresolved: BTreeMap<(super::At, u32), u64>,
+    pending: BTreeMap<TimelineKey, BTreeMap<u64, BTreeSet<VersionId>>>,
+    producing: BTreeMap<TimelineKey, BTreeMap<u64, BTreeSet<VersionId>>>,
+    phases: BTreeMap<TimelineKey, (u64, u64)>,
+}
+
+impl History {
+    /// The image store calls this after creating or finding the real VkImageView.
+    pub(crate) fn bind_view(&mut self, id: ImageId, surface: Surface) -> Result<(), &'static str> {
+        let layout = self.layout(id, surface.aspect)?;
+        if surface.view == vk::ImageView::null()
+            || !surface.image_aspect.contains(surface.aspect)
+            || surface.format == vk::Format::UNDEFINED
+            || surface.extent.width == 0
+            || surface.extent.height == 0
+            || surface.extent.depth == 0
+            || surface.extent.width > layout.extent.width
+            || surface.extent.height > layout.extent.height
+            || surface.extent.depth > layout.extent.depth
+        {
+            return Err("resource_invalid_view");
+        }
+        let image = self.images.get_mut(&id).ok_or("resource_image_unknown")?;
+        if image.image != surface.image || !image.active {
+            return Err("resource_image_inactive");
+        }
+        if let Some(old) = image.views.get(&surface.view) {
+            if *old != surface {
+                return Err("resource_view_changed");
+            }
+        } else {
+            image.views.insert(surface.view, surface);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_active(&mut self, image: vk::Image, active: bool) {
+        if let Some(id) = self.handles.get(&image) {
+            self.images.get_mut(id).expect("registered image").active = active;
+        }
+    }
+
+    pub(super) fn retire_image(&mut self, image: vk::Image) {
+        let Some(id) = self.handles.remove(&image) else {
+            return;
+        };
+        let registration = self.images.get_mut(&id).expect("registered image");
+        registration.active = false;
+        let versions = registration.versions.clone();
+        for version in versions {
+            self.replace_pieces(version, Vec::new());
+        }
+        if self
+            .images
+            .get(&id)
+            .is_some_and(|entry| entry.versions.is_empty())
+        {
+            self.images.remove(&id);
+        }
+    }
+
+    fn clip(&self, region: Region) -> Result<Clip, &'static str> {
+        let end = checked_end(region.bytes)?;
+        let mut clip = Clip {
+            axes: [(0, 1); 5],
+            samples: 1,
+        };
+        clip.axes[0] = (region.bytes.base, end);
+        if let Resource::Image { id, surface, span } = region.resource {
+            let record = self.images.get(&id).ok_or("resource_image_unknown")?;
+            if record.views.get(&surface.view) != Some(&surface) {
+                return Err("resource_view_changed");
+            }
+            let layout = self.layout(id, surface.aspect)?;
+            let last = span
+                .first
+                .checked_add(span.count)
+                .ok_or("resource_invalid_subresource")?;
+            if span.base != surface.base
+                || span.lo != span.hi
+                || span.count == 0
+                || last > layout.layers
+                || span.lo as usize >= layout.layout.mips.len()
+                || region.bytes.base < layout.plane.base
+                || end > checked_end(layout.plane)?
+            {
+                return Err("resource_invalid_subresource");
+            }
+            let dimension = |value: u32| value.checked_shr(span.lo).unwrap_or(0).max(1);
+            let full = (
+                dimension(layout.extent.width),
+                dimension(layout.extent.height),
+                dimension(layout.extent.depth),
+            );
+            let (x, y, r, b) = region.rect.unwrap_or((0, 0, full.0, full.1));
+            let (z, back) = region.z.unwrap_or((0, full.2));
+            let mask = u64::MAX >> (64 - layout.samples);
+            clip.samples = region.samples.unwrap_or(mask);
+            if x >= r
+                || y >= b
+                || z >= back
+                || r > full.0
+                || b > full.1
+                || back > full.2
+                || clip.samples == 0
+                || clip.samples & !mask != 0
+            {
+                return Err("resource_invalid_coverage");
+            }
+            clip.axes[1..].copy_from_slice(&[
+                (span.first.into(), last.into()),
+                (x.into(), r.into()),
+                (y.into(), b.into()),
+                (z.into(), back.into()),
+            ]);
+        } else {
+            if region.rect.is_some() || region.z.is_some() || region.samples.is_some() {
+                return Err("resource_invalid_coverage");
+            }
+            if let Resource::Buffer(buf) | Resource::Metadata(buf) = region.resource {
+                if buf.buffer == vk::Buffer::null()
+                    || buf.len < region.bytes.len
+                    || buf.offset.checked_add(buf.len).is_none()
+                {
+                    return Err("resource_invalid_buffer");
+                }
+            }
+        }
+        Ok(clip)
+    }
+
+    fn insert_version(&mut self, version: ResourceVersion) {
+        let id = version.id;
+        let image = match version.region.resource {
+            Resource::Image { id, .. } => Some(id),
+            _ => None,
+        };
+        let producer = match &version.producer {
+            Producer::Gpu { write, .. } => Some(write.declaration().op.batch),
+            Producer::Host { .. } => None,
+        };
+        if let Some(image) = image {
+            self.images
+                .get_mut(&image)
+                .expect("validated version")
+                .versions
+                .insert(id);
+        }
+        self.current.insert(version.backing, id.0);
+        let original = version.region;
+        self.versions.insert(
+            id,
+            Record {
+                pieces: vec![version],
+                retired: None,
+                original,
+                pending: BTreeMap::new(),
+                image,
+                producer,
+            },
+        );
+        if let Some(batch) = producer {
+            self.pin(id, batch);
+            let key = timeline_key(batch);
+            if self.phase_of(batch) != Phase::Completed {
+                self.producing
+                    .entry(key)
+                    .or_default()
+                    .entry(batch.value)
+                    .or_default()
+                    .insert(id);
+            }
+        }
+    }
+
+    fn replace_pieces(&mut self, id: VersionId, pieces: Vec<ResourceVersion>) {
+        let record = self.versions.get_mut(&id).expect("validated version");
+        for old in &record.pieces {
+            self.current.remove(old.backing, id.0);
+        }
+        for piece in &pieces {
+            self.current.insert(piece.backing, id.0);
+        }
+        if pieces.is_empty() && record.retired.is_none() {
+            record.retired = record.pieces.pop();
+        }
+        record.pieces = pieces;
+        self.reap(id);
+    }
+
+    fn reap(&mut self, id: VersionId) {
+        let record = &self.versions[&id];
+        if record.pieces.is_empty() && record.pending.is_empty() {
+            if let Some(image_id) = record.image {
+                let image = self
+                    .images
+                    .get_mut(&image_id)
+                    .expect("version holds registration");
+                image.versions.remove(&id);
+                if image.versions.is_empty() && self.handles.get(&image.image) != Some(&image_id) {
+                    self.images.remove(&image_id);
+                }
+            }
+            self.versions.remove(&id);
+        }
+    }
+
+    fn pin(&mut self, id: VersionId, batch: Batch) {
+        let key = timeline_key(batch);
+        if self
+            .phases
+            .get(&key)
+            .is_some_and(|&(_, completed)| completed >= batch.value)
+        {
+            return;
+        }
+        let record = self.versions.get_mut(&id).expect("validated pin");
+        let value = record.pending.entry(key).or_default();
+        if *value < batch.value {
+            // Keep only the greatest use on each timeline.
+            let queue = self.pending.entry(key).or_default();
+            if let Some(ids) = queue.get_mut(value) {
+                ids.remove(&id);
+                if ids.is_empty() {
+                    queue.remove(value);
+                }
+            }
+            *value = batch.value;
+            queue.entry(batch.value).or_default().insert(id);
+        }
+    }
+
+    fn phase_of(&self, batch: Batch) -> Phase {
+        match self.phases.get(&timeline_key(batch)) {
+            Some(&(_, completed)) if batch.value <= completed => Phase::Completed,
+            Some(&(submitted, _)) if batch.value <= submitted => Phase::Submitted,
+            _ => Phase::Recorded,
+        }
+    }
+
+    fn split_version(
+        &self,
+        piece: &ResourceVersion,
+        clip: Clip,
+        cut: Clip,
+        output: &mut Vec<ResourceVersion>,
+    ) {
+        clip.subtract(cut, |outside| {
+            let region = outside.region(clip, piece.region);
+            let backing = piece
+                .backing
+                .clip(region.bytes)
+                .expect("subrange of validated piece");
+            output.push(ResourceVersion {
+                region,
+                backing,
+                ..piece.clone()
+            });
+        });
+    }
+
+    fn plan_cuts(
+        &self,
+        cuts: &[Invalidation],
+    ) -> Result<BTreeMap<VersionId, Vec<ResourceVersion>>, &'static str> {
+        let mut planned = BTreeMap::new();
+        for cut in cuts {
+            let affected = self.clip(cut.affected)?;
+            let old = cut.old.clip(cut.affected.bytes)?;
+            if let Some(new) = cut.new {
+                new.clip(cut.affected.bytes)?;
+            }
+            let record = self
+                .versions
+                .get(&cut.previous)
+                .ok_or("resource_version_changed")?;
+            let mut pending = vec![affected];
+            for piece in &record.pieces {
+                if !same_plane(piece.region.resource, cut.affected.resource) {
+                    continue;
+                }
+                let clip = self.clip(piece.region)?;
+                let Some(inside) = clip.intersect(affected) else {
+                    continue;
+                };
+                let bytes = inside.region(affected, cut.affected).bytes;
+                if piece.backing.clip(bytes)? != old.clip(bytes)? {
+                    return Err("resource_invalidation_backing_changed");
+                }
+                pending = pending
+                    .into_iter()
+                    .flat_map(|rest| {
+                        let mut result = Vec::new();
+                        match rest.intersect(inside) {
+                            Some(hit) => rest.subtract(hit, |part| result.push(part)),
+                            None => result.push(rest),
+                        }
+                        result
+                    })
+                    .collect();
+            }
+            if !pending.is_empty() {
+                return Err("resource_invalidation_outside_version");
+            }
+            let current = planned
+                .remove(&cut.previous)
+                .unwrap_or_else(|| record.pieces.clone());
+            let mut remaining = Vec::with_capacity(current.len());
+            for piece in current {
+                if same_plane(piece.region.resource, cut.affected.resource) {
+                    let clip = self.clip(piece.region)?;
+                    if let Some(inside) = clip.intersect(affected) {
+                        self.split_version(&piece, clip, inside, &mut remaining);
+                        continue;
+                    }
+                }
+                remaining.push(piece);
+            }
+            planned.insert(cut.previous, remaining);
+        }
+        Ok(planned)
+    }
+
+    fn apply_cuts(&mut self, planned: BTreeMap<VersionId, Vec<ResourceVersion>>) {
+        for (id, pieces) in planned {
+            self.replace_pieces(id, pieces);
+        }
+    }
+
+    /// O seals the old allocation before calling. Check every last use
+    /// against J's previously published progress before removing its clips.
+    pub(super) fn retire_backing(
+        &mut self,
+        retirement: &super::super::resource::Retirement,
+    ) -> Result<(), &'static str> {
+        retirement.check(|batch| Ok(self.phase_of(batch)))?;
+        let backing = retirement.run;
+        let bytes = backing.storage.bounds()?.0;
+        let region = Region {
+            resource: Resource::Host,
+            bytes,
+            rect: None,
+            z: None,
+            samples: None,
+        };
+        let clip = self.clip(region)?;
+        let belongs = |other: Backing| {
+            other.allocation == backing.allocation && lifetime(other) == lifetime(backing)
+        };
+        let mut cuts = Vec::new();
+        for id in self.candidates(backing) {
+            let record = &self.versions[&id];
+            for piece in record.pieces.iter().filter(|p| belongs(p.backing)) {
+                let shape = self.clip(piece.region)?;
+                if let Some(cut) =
+                    project(piece.region, shape, piece.backing, region, clip, backing)
+                {
+                    if !record.pending.is_empty() {
+                        return Err("allocation_gpu_use_pending");
+                    }
+                    let affected = cut.region(shape, piece.region);
+                    cuts.push(Invalidation {
+                        previous: id,
+                        affected,
+                        old: piece.backing.clip(affected.bytes)?,
+                        new: None,
+                    });
+                }
+            }
+        }
+        self.invalidate(&cuts)?;
+        let mut blockers = BTreeSet::new();
+        self.blocked.visit(backing, |id| {
+            blockers.insert(id);
+        });
+        for id in blockers {
+            let mut remaining = Vec::new();
+            for piece in &self.blockers[&id].pieces {
+                if belongs(piece.backing)
+                    && let Some(cut) = project(
+                        piece.region,
+                        piece.clip,
+                        piece.backing,
+                        region,
+                        clip,
+                        backing,
+                    )
+                {
+                    piece.clip.subtract(cut, |keep| {
+                        let region = keep.region(piece.clip, piece.region);
+                        let backing = piece
+                            .backing
+                            .clip(region.bytes)
+                            .expect("known blocker clip");
+                        remaining.push(BlockPiece {
+                            region,
+                            clip: keep,
+                            backing,
+                        });
+                    });
+                } else {
+                    remaining.push(piece.clone());
+                }
+            }
+            self.replace_blocked(id, remaining);
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_backing(
+        &mut self,
+        id: VersionId,
+        region: Region,
+        old: Backing,
+        next: Backing,
+    ) -> Result<(), &'static str> {
+        let old = old.clip(region.bytes)?;
+        let next = next.clip(region.bytes)?;
+        let mut cursor = super::super::resource::WriteCursor { run: old };
+        cursor.advance(next, old.watch, old.mapping())?;
+        if next.mark.copies < old.mark.copies {
+            return Err("cpu_write_history_regressed");
+        }
+        let affected = self.clip(region)?;
+        let mut planned = self.plan_cuts(&[Invalidation {
+            previous: id,
+            affected: region,
+            old,
+            new: Some(next),
+        }])?;
+        let pieces = planned.get_mut(&id).expect("validated refresh");
+        for version in &self.versions[&id].pieces {
+            if !same_plane(version.region.resource, region.resource) {
+                continue;
+            }
+            let clip = self.clip(version.region)?;
+            if let Some(inside) = clip.intersect(affected) {
+                let region = inside.region(clip, version.region);
+                pieces.push(ResourceVersion {
+                    region,
+                    backing: next.clip(region.bytes)?,
+                    ..version.clone()
+                });
+            }
+        }
+        self.apply_cuts(planned);
+        Ok(())
+    }
+
+    fn candidates(&self, backing: Backing) -> BTreeSet<VersionId> {
+        let mut candidates = BTreeSet::new();
+        self.current.visit(backing, |id| {
+            candidates.insert(VersionId(id));
+        });
+        candidates
+    }
+
+    fn block_pieces(&self, cause: &Blocker) -> Result<Vec<BlockPiece>, &'static str> {
+        let (region, runs): (Region, &[Backing]) = match cause {
+            Blocker::Skipped {
+                region, backing, ..
+            } => {
+                self.clip(*region)?;
+                (*region, backing.as_slice())
+            }
+            Blocker::Possible(pending) => match &pending.reach {
+                Destination::Exact { region, runs, .. } => (*region, runs),
+                Destination::Allocation { bounds, runs, .. } => (
+                    Region {
+                        resource: Resource::Host,
+                        bytes: *bounds,
+                        rect: None,
+                        z: None,
+                        samples: None,
+                    },
+                    runs,
+                ),
+                Destination::Unbounded => return Ok(Vec::new()),
+            },
+        };
+        if matches!(cause, Blocker::Skipped { backing: None, .. }) {
+            return Ok(Vec::new());
+        }
+        let clip = self.clip(region)?;
+        let mut pieces = Vec::new();
+        self.runs(region, clip, runs, |region, clip, backing| {
+            let backing = backing.ok_or("resource_blocker_backing_incomplete")?;
+            pieces.push(BlockPiece {
+                region,
+                clip,
+                backing,
+            });
+            Ok(())
+        })?;
+        Ok(pieces)
+    }
+
+    // Accept runs in any order. Overlapping runs are ambiguous even if they
+    // have identical numeric addresses. Report all gaps in consumer coordinates.
+    fn runs(
+        &self,
+        region: Region,
+        clip: Clip,
+        runs: &[Backing],
+        mut each: impl FnMut(Region, Clip, Option<Backing>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let (lo, hi) = clip.axes[0];
+        match runs {
+            [] => return each(region, clip, None),
+            [run] => {
+                let (bytes, _) = run.storage.bounds()?;
+                if bytes.base <= lo && checked_end(bytes)? >= hi {
+                    return each(region, clip, Some(run.clip(region.bytes)?));
+                }
+            }
+            _ => (),
+        }
+        let mut covered = Vec::with_capacity(runs.len());
+        for &run in runs {
+            let (bytes, _) = run.storage.bounds()?;
+            let (start, end) = (lo.max(bytes.base), hi.min(checked_end(bytes)?));
+            if start < end {
+                covered.push((start, end, run));
+            }
+        }
+        covered.sort_unstable_by_key(|&(start, _, _)| start);
+        let mut visit = |start, end, run: Option<Backing>| {
+            let mut part = clip;
+            part.axes[0] = (start, end);
+            let request = part.region(clip, region);
+            let backing = run.map(|run| run.clip(request.bytes)).transpose()?;
+            each(request, part, backing)
+        };
+        let mut cursor = lo;
+        // Validate the complete mapping before exposing any version.
+        for &(start, end, _) in &covered {
+            if cursor > start {
+                return Err("resource_overlapping_backing");
+            }
+            cursor = end;
+        }
+        cursor = lo;
+        for (start, end, run) in covered {
+            if cursor < start {
+                visit(cursor, start, None)?;
+            }
+            visit(start, end, Some(run))?;
+            cursor = end;
+        }
+        if cursor < hi {
+            visit(cursor, hi, None)?;
+        }
+        Ok(())
+    }
+
+    fn set_block_pieces(&mut self, id: u64, pieces: Vec<BlockPiece>) {
+        let record = self.blockers.get_mut(&id).expect("known blocker");
+        self.unbounded.remove(&id);
+        for piece in &record.pieces {
+            self.blocked.remove(piece.backing, id);
+        }
+        for piece in &pieces {
+            self.blocked.insert(piece.backing, id);
+        }
+        record.pieces = pieces;
+    }
+
+    fn replace_blocked(&mut self, id: u64, pieces: Vec<BlockPiece>) {
+        self.set_block_pieces(id, pieces);
+        if self.blockers[&id].pieces.is_empty() {
+            if let Blocker::Possible(store) = &self.blockers[&id].cause {
+                self.unresolved.remove(&(store.at, store.output));
+            }
+            self.blockers.remove(&id);
+        }
+    }
+
+    fn release_blockers(&mut self, region: Region, clip: Clip, backing: Backing, at: super::At) {
+        let mut candidates = BTreeSet::new();
+        self.blocked.visit(backing, |id| {
+            candidates.insert(id);
+        });
+        for id in candidates {
+            let record = &self.blockers[&id];
+            let previous = match &record.cause {
+                Blocker::Skipped { at, .. } => *at,
+                Blocker::Possible(store) => store.at,
+            };
+            if previous.queue != at.queue || previous.seq >= at.seq || previous.submit > at.submit {
+                continue;
+            }
+            let mut pieces = Vec::new();
+            for piece in &record.pieces {
+                // An image overwrite only initializes its texels. A raw
+                // byte overwrite can release a byte blocker or replace its
+                // overlap with image backing, including padding.
+                let compatible = same_plane(region.resource, piece.region.resource)
+                    || !matches!(region.resource, Resource::Image { .. });
+                let cut = compatible
+                    .then(|| {
+                        project(
+                            piece.region,
+                            piece.clip,
+                            piece.backing,
+                            region,
+                            clip,
+                            backing,
+                        )
+                    })
+                    .flatten()
+                    .filter(|cut| {
+                        let bytes = cut.region(piece.clip, piece.region).bytes;
+                        let prior = piece
+                            .backing
+                            .clip(bytes)
+                            .expect("validated blocker backing");
+                        let (_, start, _) = physical(backing);
+                        let (_, hit, _) = physical(prior);
+                        let next = backing
+                            .clip(GuestRange {
+                                base: region.bytes.base + (hit - start),
+                                len: bytes.len,
+                            })
+                            .expect("intersection with writer backing");
+                        same_backing(prior, next) && prior.mark.map == next.mark.map
+                    });
+                if let Some(cut) = cut {
+                    piece.clip.subtract(cut, |remaining| {
+                        let region = remaining.region(piece.clip, piece.region);
+                        pieces.push(BlockPiece {
+                            region,
+                            clip: remaining,
+                            backing: piece
+                                .backing
+                                .clip(region.bytes)
+                                .expect("known blocker clip"),
+                        });
+                    });
+                } else {
+                    pieces.push(piece.clone());
+                }
+            }
+            self.replace_blocked(id, pieces);
+        }
+    }
+
+    fn version_evidence<'a>(
+        &self,
+        piece: &'a ResourceVersion,
+        request: Region,
+        clip: Clip,
+        hit: Clip,
+        backing: Backing,
+        access: Access,
+    ) -> Result<Evidence<'a>, &'static str> {
+        let requested = hit.region(clip, request).bytes;
+        let current = backing.clip(requested)?;
+        let (_, phys, _) = physical(current);
+        let (_, source_phys, _) = physical(piece.backing);
+        let source = piece.backing.clip(GuestRange {
+            base: piece.region.bytes.base + (phys - source_phys),
+            len: requested.len,
+        })?;
+        Ok(match (&piece.producer, access, piece.content) {
+            (_, _, Content::Unknown(why)) => Evidence::Missing(why),
+            (_, _, Content::Pending { .. }) => Evidence::Missing("resource_resolve_pending"),
+            (Producer::Gpu { write, .. }, Access::Gpu { op, .. }, _)
+                if write.declaration().op == op || ordered_before(op, write.declaration().op) =>
+            {
+                Evidence::Missing("resource_writer_after_reader")
+            }
+            _ => match check_fresh(source, current) {
+                Ok(()) => Evidence::Version(piece),
+                Err(why) => Evidence::Missing(why),
+            },
+        })
+    }
+
+    fn check_transfer_source(
+        &self,
+        origin: VersionId,
+        destination: Backing,
+        access: Access,
+    ) -> Result<(), &'static str> {
+        let source = self
+            .versions
+            .get(&origin)
+            .ok_or("publication_source_changed")?;
+        if let [full] = source.pieces.as_slice()
+            && full.region == source.original
+        {
+            self.revalidate(origin, full.region, full.backing, access)?;
+            return Ok(());
+        }
+        // For an in-place handoff the target identifies the physical
+        // window. A preserved byte split can supply that exact window.
+        // A crop or a different allocation needs a source clip from the
+        // transfer planner, since the output alone cannot establish it.
+        let original = self.clip(source.original)?;
+        let (domain, lo, hi) = physical(destination);
+        let mut found = None;
+        for piece in &source.pieces {
+            let shape = self.clip(piece.region)?;
+            let (kind, begin, end) = physical(piece.backing);
+            if kind == domain
+                && begin <= lo
+                && hi <= end
+                && piece.backing.allocation == destination.allocation
+                && lifetime(piece.backing) == lifetime(destination)
+                && shape.axes[1..] == original.axes[1..]
+                && shape.samples == original.samples
+            {
+                let mut area = shape;
+                let start = piece.region.bytes.base + (lo - begin);
+                area.axes[0] = (start, start + (hi - lo));
+                let region = area.region(shape, piece.region);
+                if found
+                    .replace((region, piece.backing.clip(region.bytes)?))
+                    .is_some()
+                {
+                    return Err("publication_source_changed");
+                }
+            }
+        }
+        let (region, backing) = found.ok_or("publication_source_changed")?;
+        self.revalidate(origin, region, backing, access)?;
+        Ok(())
+    }
+}
+
+fn typed_evidence(evidence: Evidence<'_>, request: Resource) -> Evidence<'_> {
+    // Physical overlap alone does not turn native texels into bytes or
+    // establish a map between images. H/D query the old binding in its
+    // own coordinates before selecting a native view or conversion.
+    match evidence {
+        Evidence::Version(piece)
+            if matches!(piece.region.resource, Resource::Image { .. })
+                && !same_plane(piece.region.resource, request) =>
+        {
+            Evidence::Missing("resource_alias_unproven")
+        }
+        _ => evidence,
+    }
+}
+
+fn coverage_clip(scope: Clip, coverage: Coverage) -> Result<Option<Clip>, &'static str> {
+    let mut area = scope;
+    match coverage {
+        Coverage::None => return Ok(None),
+        Coverage::Whole => (),
+        Coverage::Bytes(range) => area.axes[0] = (range.base, checked_end(range)?),
+        Coverage::Texels {
+            rect: (x, y, r, b),
+            extent,
+        } => {
+            if x >= r || y >= b || r > extent.0 || b > extent.1 {
+                return Err("resource_invalid_coverage");
+            }
+            area.axes[2] = (x.into(), r.into());
+            area.axes[3] = (y.into(), b.into());
+        }
+    }
+    if scope.intersect(area) != Some(area) {
+        return Err("write_coverage_outside_reach");
+    }
+    Ok(Some(area))
+}
+
+fn same_binding(receipt: Region, declaration: Region) -> bool {
+    match (receipt.resource, declaration.resource) {
+        (Resource::Image { surface: a, .. }, Resource::Image { surface: b, .. }) => {
+            a == b && same_plane(receipt.resource, declaration.resource)
+        }
+        (Resource::Buffer(a), Resource::Buffer(b))
+        | (Resource::Metadata(a), Resource::Metadata(b)) => {
+            a.buffer == b.buffer
+                && receipt
+                    .bytes
+                    .base
+                    .checked_sub(declaration.bytes.base)
+                    .and_then(|delta| b.offset.checked_add(delta))
+                    == Some(a.offset)
+        }
+        _ => false,
+    }
+}
+
+fn same_destination(a: &Destination, b: &Destination) -> bool {
+    match (a, b) {
+        (Destination::Unbounded, Destination::Unbounded) => true,
+        (
+            Destination::Exact {
+                region: a,
+                runs: ar,
+                aliases: aa,
+            },
+            Destination::Exact {
+                region: b,
+                runs: br,
+                aliases: ba,
+            },
+        ) => a == b && ar == br && aa == ba,
+        (
+            Destination::Allocation {
+                bounds: a,
+                runs: ar,
+                aliases: aa,
+            },
+            Destination::Allocation {
+                bounds: b,
+                runs: br,
+                aliases: ba,
+            },
+        ) => a == b && ar == br && aa == ba,
+        _ => false,
+    }
+}
+
+fn same_occurrence(a: &UnresolvedDestination, b: &UnresolvedDestination) -> bool {
+    a.at == b.at
+        && a.output == b.output
+        && a.why == b.why
+        && match (&a.descriptor, &b.descriptor) {
+            (Some(a), Some(b)) => {
+                a.program == b.program
+                    && a.binding == b.binding
+                    && a.words == b.words
+                    && a.captured == b.captured
+                    && a.generation == b.generation
+                    && a.mark == b.mark
+                    && Arc::ptr_eq(&a.source, &b.source)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+        && a.inputs.len() == b.inputs.len()
+        && a.inputs.iter().zip(b.inputs.iter()).all(|(a, b)| {
+            a.producer == b.producer && a.bytes == b.bytes && a.op == b.op && a.version == b.version
+        })
+        && same_destination(&a.reach, &b.reach)
+}
+
+fn overlay<'a>(
+    cells: &mut Vec<(Clip, Option<Evidence<'a>>)>,
+    area: Clip,
+    evidence: Evidence<'a>,
+    request: Resource,
+) {
+    let original = cells.len();
+    for index in 0..original {
+        let (piece, current) = cells[index];
+        if let Some(hit) = piece.intersect(area) {
+            let pick = match (current, evidence) {
+                (Some(proof @ Evidence::Blocked(_)), _) => proof,
+                (_, Evidence::Blocked(_)) => evidence,
+                (None, _) => evidence,
+                (Some(proof @ Evidence::Version(a)), Evidence::Version(b)) if a.id == b.id => proof,
+                (Some(proof @ Evidence::Version(a)), Evidence::Version(b))
+                    if a.origin == Some(b.id) || b.origin == Some(a.id) =>
+                {
+                    match (
+                        same_plane(request, a.region.resource),
+                        same_plane(request, b.region.resource),
+                    ) {
+                        (true, false) => proof,
+                        (false, true) => evidence,
+                        _ => Evidence::Missing("resource_unordered_writers"),
+                    }
+                }
+                (Some(Evidence::Missing(reason)), _) | (_, Evidence::Missing(reason)) => {
+                    Evidence::Missing(reason)
+                }
+                _ => Evidence::Missing("resource_unordered_writers"),
+            };
+            cells[index] = (hit, Some(pick));
+            piece.subtract(hit, |rest| cells.push((rest, current)));
+        }
+    }
+}
+
+impl ResourceHistory for History {
+    fn register(
+        &mut self,
+        image: vk::Image,
+        related: Option<ImageId>,
+        layout: Arc<ImageLayout>,
+    ) -> Result<ImageId, &'static str> {
+        checked_end(layout.plane)?;
+        for &metadata in layout.metadata.iter() {
+            checked_end(metadata)?;
+        }
+        if image == vk::Image::null()
+            || layout.format == vk::Format::UNDEFINED
+            || layout.aspect.as_raw().count_ones() != 1
+            || layout.extent.width == 0
+            || layout.extent.height == 0
+            || layout.extent.depth == 0
+            || layout.layers == 0
+            || layout.stride == 0
+            || !layout.samples.is_power_of_two()
+            || layout.samples > 64
+            || layout.layout.mips.is_empty()
+        {
+            return Err("resource_invalid_layout");
+        }
+        if let Some(&id) = self.handles.get(&image) {
+            let entry = self.images.get_mut(&id).expect("registered image");
+            if related.is_some_and(|other| other.logical != id.logical) {
+                return Err("resource_image_identity_changed");
+            }
+            match entry.layouts.get(&layout.aspect) {
+                Some(old) if !Arc::ptr_eq(old, &layout) => {
+                    return Err("resource_image_layout_changed");
+                }
+                Some(_) => (),
+                None => {
+                    entry.layouts.insert(layout.aspect, layout);
+                }
+            }
+            return Ok(id);
+        }
+        let incarnation = self
+            .next_image
+            .checked_add(1)
+            .ok_or("resource_image_ids_exhausted")?;
+        let logical = match related {
+            Some(id) if self.images.contains_key(&id) => id.logical,
+            Some(_) => return Err("resource_image_unknown"),
+            None => incarnation,
+        };
+        let id = ImageId {
+            logical,
+            incarnation,
+        };
+        self.next_image = incarnation;
+        self.images.insert(
+            id,
+            ImageRecord {
+                image,
+                active: true,
+                views: BTreeMap::new(),
+                layouts: HashMap::from([(layout.aspect, layout)]),
+                versions: BTreeSet::new(),
+            },
+        );
+        self.handles.insert(image, id);
+        Ok(id)
+    }
+
+    fn identity(&self, surface: Surface) -> Result<ImageId, &'static str> {
+        let id = *self
+            .handles
+            .get(&surface.image)
+            .ok_or("resource_image_unknown")?;
+        let image = &self.images[&id];
+        if !image.active {
+            return Err("resource_image_inactive");
+        }
+        if image.views.get(&surface.view) != Some(&surface) {
+            return Err("resource_view_changed");
+        }
+        Ok(id)
+    }
+
+    fn layout(
+        &self,
+        id: ImageId,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<&ImageLayout, &'static str> {
+        self.images
+            .get(&id)
+            .ok_or("resource_image_unknown")?
+            .layouts
+            .get(&aspect)
+            .map(Arc::as_ref)
+            .ok_or("resource_image_layout_unknown")
+    }
+
+    fn inspect(
+        &self,
+        request: Region,
+        runs: &[Backing],
+        access: Access,
+        visit: &mut dyn FnMut(Region, Evidence<'_>) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let clip = self.clip(request)?;
+        if let Some(id) = self.unbounded.first() {
+            return visit(request, Evidence::Blocked(&self.blockers[id].cause));
+        }
+        self.runs(request, clip, runs, |region, clip, backing| {
+            let Some(backing) = backing else {
+                return visit(region, Evidence::Missing("resource_missing_backing"));
+            };
+            // The common case has one full producer and no blockers. It
+            // needs no scratch allocation or per-image search.
+            let mut single = None;
+            let mut multiple = false;
+            self.current.visit(backing, |id| {
+                multiple |= single.is_some_and(|previous| previous != id);
+                single = Some(id);
+            });
+            let mut has_blocker = false;
+            self.blocked.visit(backing, |_| has_blocker = true);
+            if !multiple && !has_blocker {
+                let Some(id) = single else {
+                    return visit(region, Evidence::Missing("read_before_write"));
+                };
+                if let [piece] = self.versions[&VersionId(id)].pieces.as_slice() {
+                    let shape = self.clip(piece.region)?;
+                    if project(region, clip, backing, piece.region, shape, piece.backing)
+                        == Some(clip)
+                    {
+                        let proof =
+                            self.version_evidence(piece, region, clip, clip, backing, access)?;
+                        return visit(region, typed_evidence(proof, region.resource));
+                    }
+                }
+            }
+            let mut cells = vec![(clip, None)];
+            for id in self.candidates(backing) {
+                for piece in &self.versions[&id].pieces {
+                    let shape = self.clip(piece.region)?;
+                    let Some(hit) =
+                        project(region, clip, backing, piece.region, shape, piece.backing)
+                    else {
+                        continue;
+                    };
+                    let content =
+                        self.version_evidence(piece, region, clip, hit, backing, access)?;
+                    overlay(&mut cells, hit, content, region.resource);
+                }
+            }
+            let mut blocked = BTreeSet::new();
+            self.blocked.visit(backing, |id| {
+                blocked.insert(id);
+            });
+            for id in blocked {
+                let record = &self.blockers[&id];
+                for piece in &record.pieces {
+                    if let Some(hit) = project(
+                        region,
+                        clip,
+                        backing,
+                        piece.region,
+                        piece.clip,
+                        piece.backing,
+                    ) {
+                        overlay(
+                            &mut cells,
+                            hit,
+                            Evidence::Blocked(&record.cause),
+                            region.resource,
+                        );
+                    }
+                }
+            }
+            cells.sort_unstable_by_key(|(piece, _)| piece.axes);
+            for (part, evidence) in cells {
+                visit(
+                    part.region(clip, region),
+                    typed_evidence(
+                        evidence.unwrap_or(Evidence::Missing("read_before_write")),
+                        region.resource,
+                    ),
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn revalidate(
+        &self,
+        id: VersionId,
+        region: Region,
+        current: Backing,
+        access: Access,
+    ) -> Result<&ResourceVersion, &'static str> {
+        let mut valid = false;
+        self.inspect(
+            region,
+            &[current],
+            access,
+            &mut |_, evidence| match evidence {
+                Evidence::Version(version) if version.id == id => {
+                    valid = true;
+                    Ok(())
+                }
+                Evidence::Missing(why) => Err(why),
+                Evidence::Blocked(Blocker::Skipped { why, .. }) => Err(why),
+                Evidence::Blocked(Blocker::Possible(store)) => Err(store.why),
+                _ => Err("resource_version_changed"),
+            },
+        )?;
+        if !valid {
+            return Err("resource_version_changed");
+        }
+        let clip = self.clip(region)?;
+        let backing = current.clip(region.bytes)?;
+        for piece in &self
+            .versions
+            .get(&id)
+            .ok_or("resource_version_changed")?
+            .pieces
+        {
+            let shape = self.clip(piece.region)?;
+            if project(region, clip, backing, piece.region, shape, piece.backing) == Some(clip) {
+                return Ok(piece);
+            }
+        }
+        Err("resource_version_split")
+    }
+
+    fn publish(
+        &mut self,
+        writes: VerifiedWrites<'_>,
+        cuts: &[Invalidation],
+        ids: &mut Vec<VersionId>,
+    ) -> Result<(), &'static str> {
+        let mut planned = self.plan_cuts(cuts)?;
+        let last = self
+            .next_version
+            .checked_add(writes.pieces().len() as u64)
+            .ok_or("resource_version_ids_exhausted")?;
+        let mut staged = Vec::with_capacity(writes.pieces().len());
+        for write in writes.pieces() {
+            let store = write.store();
+            let declaration = write.declaration();
+            declaration.validate()?;
+            let region = store.region;
+            if let Resource::Image { id, surface, .. } = region.resource {
+                if self.identity(surface)? != id {
+                    return Err("resource_image_identity_changed");
+                }
+            }
+            let clip = self.clip(region)?;
+            let reach = self.clip(declaration.reach)?;
+            if !same_binding(region, declaration.reach) || reach.intersect(clip) != Some(clip) {
+                return Err("publication_outside_reach");
+            }
+            let backing = write.backing().clip(region.bytes)?;
+            if (matches!(region.resource, Resource::Image { .. })
+                && matches!(store.overwrite, Coverage::Bytes(_)))
+                || (!matches!(region.resource, Resource::Image { .. })
+                    && matches!(store.overwrite, Coverage::Texels { .. }))
+            {
+                return Err("write_coverage_outside_reach");
+            }
+            let overwrite = coverage_clip(clip, store.overwrite)?;
+            let declared = coverage_clip(reach, declaration.overwrite)?;
+            if let Some(proved) = overwrite {
+                if declared.and_then(|area| area.intersect(proved)) != Some(proved) {
+                    return Err("publication_overwrite_undeclared");
+                }
+            }
+            let overwrites = overwrite == Some(clip);
+            let mut load =
+                coverage_clip(reach, declaration.load)?.and_then(|area| clip.intersect(area));
+            if !overwrites
+                && !matches!(store.content, Content::Pending { .. } | Content::Unknown(_))
+            {
+                load = Some(clip);
+            }
+            if let Some(load) = load {
+                let need = load.region(clip, region);
+                self.inspect(
+                    need,
+                    &[backing],
+                    Access::Gpu {
+                        op: declaration.op,
+                        usage: declaration.usage,
+                    },
+                    &mut |_, evidence| match evidence {
+                        Evidence::Version(version)
+                            if same_plane(region.resource, version.region.resource) =>
+                        {
+                            Ok(())
+                        }
+                        _ => Err("publication_previous_contents_unproven"),
+                    },
+                )?;
+            }
+            if let Some(origin) = store.origin {
+                self.check_transfer_source(
+                    origin,
+                    backing,
+                    Access::Gpu {
+                        op: declaration.op,
+                        usage: declaration.usage,
+                    },
+                )?;
+            }
+            for &(other, shape, run, _) in &staged {
+                if project(region, clip, backing, other, shape, run).is_some() {
+                    return Err("publication_overlapping_outputs");
+                }
+            }
+            for id in self.candidates(backing) {
+                let mut pieces = planned
+                    .remove(&id)
+                    .unwrap_or_else(|| self.versions[&id].pieces.clone());
+                let mut remaining = Vec::with_capacity(pieces.len());
+                for piece in pieces.drain(..) {
+                    let shape = self.clip(piece.region)?;
+                    let Some(cut) =
+                        project(piece.region, shape, piece.backing, region, clip, backing)
+                    else {
+                        remaining.push(piece);
+                        continue;
+                    };
+                    if store.origin == Some(id)
+                        && !same_plane(piece.region.resource, region.resource)
+                    {
+                        remaining.push(piece);
+                        continue;
+                    }
+                    if !same_plane(region.resource, piece.region.resource)
+                        || !matches!(&piece.producer,
+                        Producer::Gpu { write, .. } if ordered_before(write.declaration().op, declaration.op))
+                    {
+                        return Err("resource_unordered_writers");
+                    }
+                    self.split_version(&piece, shape, cut, &mut remaining);
+                }
+                planned.insert(id, remaining);
+            }
+            staged.push((region, clip, backing, overwrites));
+        }
+        // Every receipt and cut is checked before anything drains or publishes.
+        for write in writes.pieces() {
+            if let Some(origin) = write.store().origin {
+                self.pin(origin, write.declaration().op.batch);
+            }
+        }
+        self.apply_cuts(planned);
+        let first = self.next_version + 1;
+        self.next_version = last;
+        for (index, (write, (region, clip, backing, overwrites))) in
+            writes.drain().zip(staged).enumerate()
+        {
+            let id = VersionId(first + index as u64);
+            let op = write.declaration().op;
+            if overwrites
+                && !matches!(
+                    write.store().content,
+                    Content::Pending { .. } | Content::Unknown(_)
+                )
+            {
+                self.release_blockers(region, clip, backing, op.at);
+            }
+            self.insert_version(ResourceVersion {
+                id,
+                region,
+                backing,
+                content: write.store().content,
+                origin: write.store().origin,
+                producer: Producer::Gpu {
+                    phase: self.phase_of(op.batch),
+                    write: Arc::new(write),
+                },
+            });
+            ids.push(id);
+        }
+        Ok(())
+    }
+
+    fn host_write(
+        &mut self,
+        region: Region,
+        backing: Backing,
+        event: u64,
+        cuts: &[Invalidation],
+    ) -> Result<VersionId, &'static str> {
+        if region.resource != Resource::Host {
+            return Err("resource_host_write_unproven");
+        }
+        let clip = self.clip(region)?;
+        let backing = backing.clip(region.bytes)?;
+        let candidates = self.candidates(backing);
+        for &id in &candidates {
+            if let [piece] = self.versions[&id].pieces.as_slice()
+                && piece.region == region
+                && piece.backing == backing
+                && matches!(piece.producer, Producer::Host { event: old } if old == event)
+            {
+                // A failed cursor delivery can retry an already published
+                // host event. Its earlier cuts have already been applied.
+                return Ok(id);
+            }
+        }
+        let id = VersionId(
+            self.next_version
+                .checked_add(1)
+                .ok_or("resource_version_ids_exhausted")?,
+        );
+        let mut planned = self.plan_cuts(cuts)?;
+        for previous in candidates {
+            let record = &self.versions[&previous];
+            let pieces = planned
+                .remove(&previous)
+                .unwrap_or_else(|| record.pieces.clone());
+            let mut remaining = Vec::new();
+            for piece in pieces {
+                let shape = self.clip(piece.region)?;
+                if let Some(cut) =
+                    project(piece.region, shape, piece.backing, region, clip, backing)
+                {
+                    if !matches!(piece.producer, Producer::Host { event: old } if old < event) {
+                        return Err("resource_unordered_writers");
+                    }
+                    self.split_version(&piece, shape, cut, &mut remaining);
+                } else {
+                    remaining.push(piece);
+                }
+            }
+            planned.insert(previous, remaining);
+        }
+        self.apply_cuts(planned);
+        self.next_version = id.0;
+        self.insert_version(ResourceVersion {
+            id,
+            region,
+            backing,
+            producer: Producer::Host { event },
+            content: Content::Plain,
+            origin: None,
+        });
+        Ok(id)
+    }
+
+    fn block(&mut self, cause: Blocker) -> Result<(), &'static str> {
+        let pieces = self.block_pieces(&cause)?;
+        let id = self
+            .next_blocker
+            .checked_add(1)
+            .ok_or("resource_blocker_ids_exhausted")?;
+        if let Blocker::Possible(store) = &cause {
+            if self.unresolved.contains_key(&(store.at, store.output)) {
+                return Err("resource_blocker_exists");
+            }
+            self.unresolved.insert((store.at, store.output), id);
+        }
+        self.next_blocker = id;
+        self.blockers.insert(
+            id,
+            BlockRecord {
+                cause,
+                pieces: Vec::new(),
+            },
+        );
+        if pieces.is_empty() {
+            self.unbounded.insert(id);
+        } else {
+            self.set_block_pieces(id, pieces);
+        }
+        Ok(())
+    }
+
+    fn narrow(
+        &mut self,
+        previous: &UnresolvedDestination,
+        resolved: Destination,
+    ) -> Result<(), &'static str> {
+        let id = *self
+            .unresolved
+            .get(&(previous.at, previous.output))
+            .ok_or("resource_blocker_changed")?;
+        let record = &self.blockers[&id];
+        let Blocker::Possible(saved) = &record.cause else {
+            return Err("resource_blocker_changed");
+        };
+        if !same_occurrence(saved, previous) {
+            return Err("resource_blocker_changed");
+        }
+        let cause = Blocker::Possible(UnresolvedDestination {
+            reach: resolved,
+            ..saved.clone()
+        });
+        let pieces = self.block_pieces(&cause)?;
+        if pieces.is_empty() {
+            return Err("resource_destination_unbounded");
+        }
+        for next in &pieces {
+            let map = next.backing.mark.map;
+            if saved
+                .descriptor
+                .as_ref()
+                .is_some_and(|descriptor| descriptor.mark.map != map)
+                || (!record.pieces.is_empty()
+                    && !record.pieces.iter().any(|old| {
+                        old.backing.clip(next.region.bytes).is_ok_and(|prior| {
+                            same_backing(prior, next.backing) && prior.mark.map == map
+                        }) && (!matches!(old.region.resource, Resource::Image { .. })
+                            || (same_plane(old.region.resource, next.region.resource)
+                                && old.clip.intersect(next.clip) == Some(next.clip)))
+                    }))
+            {
+                return Err("resource_blocker_mapping_changed");
+            }
+        }
+        self.set_block_pieces(id, pieces);
+        self.blockers.get_mut(&id).expect("matched blocker").cause = cause;
+        Ok(())
+    }
+
+    fn invalidate(&mut self, cuts: &[Invalidation]) -> Result<(), &'static str> {
+        let planned = self.plan_cuts(cuts)?;
+        self.apply_cuts(planned);
+        Ok(())
+    }
+
+    fn retain(&mut self, id: VersionId, until: Batch) -> Result<(), &'static str> {
+        if until.value == 0 || self.phase_of(until) == Phase::Completed {
+            return Err("resource_invalid_batch");
+        }
+        if !self
+            .versions
+            .get(&id)
+            .is_some_and(|record| !record.pieces.is_empty())
+        {
+            return Err("resource_version_changed");
+        }
+        self.pin(id, until);
+        Ok(())
+    }
+
+    fn progress(&mut self, batch: Batch, phase: Phase) -> Result<(), &'static str> {
+        if batch.value == 0 {
+            return Err("resource_invalid_batch");
+        }
+        let key = timeline_key(batch);
+        let (submitted, completed) = self.phases.entry(key).or_default();
+        let advance_producers = match phase {
+            Phase::Recorded => return Ok(()),
+            Phase::Submitted if *submitted >= batch.value => return Ok(()),
+            Phase::Submitted => *submitted,
+            Phase::Completed if *completed >= batch.value => return Ok(()),
+            Phase::Completed => *completed,
+        };
+        *submitted = (*submitted).max(batch.value);
+        if phase == Phase::Completed {
+            *completed = batch.value;
+        }
+        if let Some(producing) = self.producing.get_mut(&key) {
+            for (_, ids) in producing.range((
+                std::ops::Bound::Excluded(advance_producers),
+                std::ops::Bound::Included(batch.value),
+            )) {
+                for id in ids {
+                    if let Some(record) = self.versions.get_mut(id) {
+                        debug_assert_eq!(record.producer.map(timeline_key), Some(key));
+                        for piece in record.pieces.iter_mut().chain(record.retired.iter_mut()) {
+                            if let Producer::Gpu { phase: state, .. } = &mut piece.producer {
+                                *state = phase;
+                            }
+                        }
+                    }
+                }
+            }
+            if phase == Phase::Completed {
+                while producing
+                    .first_key_value()
+                    .is_some_and(|(&value, _)| value <= batch.value)
+                {
+                    producing.pop_first();
+                }
+            }
+        }
+        if phase == Phase::Completed
+            && let Some(pending) = self.pending.get_mut(&key)
+        {
+            let mut done = Vec::new();
+            while pending
+                .first_key_value()
+                .is_some_and(|(&value, _)| value <= batch.value)
+            {
+                let (_, ids) = pending.pop_first().expect("nonempty pending queue");
+                done.extend(ids);
+            }
+            for id in done {
+                self.versions
+                    .get_mut(&id)
+                    .expect("retained version")
+                    .pending
+                    .remove(&key);
+                self.reap(id);
+            }
+        }
+        Ok(())
+    }
 }

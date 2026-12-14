@@ -753,6 +753,9 @@ pub fn reset_table_misses() {
 /// title's thread): the census samples the GPU arena's frame allocators'
 /// cursors (C2's measure: what the title wrote there since the last one).
 pub fn on_submit() {
+    if !crate::gpu::native_pass::VALIDATION_BUILD && crate::gpu::native_frame::selected() {
+        return;
+    }
     if crate::gpu::takealloc::on() {
         crate::gpu::takealloc::note_submit();
     }
@@ -1891,18 +1894,11 @@ pub(crate) extern "sysv64" fn observe_cb_init(regs: *const u64, _arg: u32) {
 }
 
 pub(crate) extern "sysv64" fn handover_cb_init(regs: *const u64, _arg: u32) {
-    let (cb, begin, end) = unsafe { (*regs, *regs.add(6), *regs.add(2)) };
-    use crate::gpu::native_pass::{handover, order};
-    let epoch = order::epoch();
-    if epoch != 0 { order::construct(epoch, cb, begin, end); }
-    else {
-        // (No order window, but the whole-pass window's construction receipts: the engine's receipt of this life.)
-        let epoch = order::construction_epoch();
-        if epoch != 0 { order::construct_counted(epoch, cb, begin, end); }
+    if !crate::gpu::native_pass::handover::init_active() {
+        return;
     }
-    let stamp_epoch = crate::gpu::native_pass::clip::stamp::epoch();
-    if stamp_epoch != 0 { crate::gpu::native_pass::clip::stamp::construct(stamp_epoch, cb, begin, end); }
-    if handover::tracking() { handover::init_intent(cb, begin, end); }
+    let (cb, begin, end) = unsafe { (*regs, *regs.add(6), *regs.add(2)) };
+    crate::gpu::native_pass::observe_construction(cb, begin, end);
 }
 
 /// At the end of the library's command-buffer init (eboot+0x1d0a4fb, `mov

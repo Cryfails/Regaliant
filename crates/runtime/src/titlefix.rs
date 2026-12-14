@@ -964,9 +964,7 @@ extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
 }
 
 extern "sysv64" fn cb_init_dispatch(regs: *const u64, flags: u32) {
-    if crate::gpu::native_pass::handover::init_active() {
-        crate::engine::handover_cb_init(regs, 0);
-    }
+    crate::engine::handover_cb_init(regs, 0);
     if flags & 1 != 0 && obs::history(group::HISTORY) {
         crate::engine::observe_cb_init(regs, 0);
     }
@@ -1171,7 +1169,8 @@ mod observe_tests {
                 tramp: &mut trampoline, tramp_used: 0, hook_allocator: None, native_arena: None,
             };
             let prepared = crate::gpu::native_pass::requested_at_boot();
-            let (expected, installed) = apply_title_fixes(&mut patcher, &[], &FIXES, false, prepared, prepared);
+            let strict = crate::gpu::native_pass::strict_hooks_at_boot();
+            let (expected, installed) = apply_title_fixes(&mut patcher, &[], &FIXES, false, prepared, strict);
             assert!(expected > 0);
             assert_eq!(installed, 0);
             return;
@@ -1180,17 +1179,19 @@ mod observe_tests {
         // The libtest filter omits the binary crate's name.
         let (_, test) = TEST.split_once("::").unwrap();
         let exe = std::env::current_exe().unwrap();
-        for hooks in ["1", "0"] {
+        for (native_frame, hooks, exits) in [("0", "1", true), ("0", "0", false), ("1", "1", false)] {
             let result = std::process::Command::new(&exe)
                 .args(["--exact", test, "--nocapture"])
                 .env(CHILD, "1")
+                .env("DS_NATIVE_FRAME", native_frame)
+                .env_remove("DS_NATIVE_SHADOW")
                 .env_remove("DS_NATIVE_PASS")
                 .env("DS_NATIVE_PASS_HOOKS", hooks)
                 .output().unwrap();
             let stderr = String::from_utf8_lossy(&result.stderr);
             let first = " E: title fix 'collision mesh unload keeps a slot index': unexpected bytes at eboot+0xd5372 (another title version?); not applied";
             assert!(stderr.contains(first), "{stderr}");
-            if hooks == "1" {
+            if exits {
                 assert_eq!(result.status.code(), Some(crate::EXIT_START as i32));
                 assert_eq!(stderr.lines().filter(|line| line.contains(" E: title fix ")).count(), 1, "{stderr}");
             } else {
@@ -1455,13 +1456,13 @@ fn install_native_pass_fam2_rows(p: &mut crate::patch::Patcher, ranges: &[(u64, 
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     let observe_boot = crate::gpu::native_observe::boot_level() != 0;
     let native_boot = crate::gpu::native_pass::requested_at_boot();
-    let stop_on_failure = std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
+    let stop_on_failure = crate::gpu::native_pass::strict_hooks_at_boot();
     if observe_boot {
         vis::set_title_image(p.base, p.image.len() as u64);
     }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
-        crate::gpu::native_pass::memory::reserve(false, || 0);
         if native_boot {
+            crate::gpu::native_pass::memory::reserve(false, || 0);
             title_fix_failure(stop_on_failure, format_args!(
                 "title fixes off (DS_TITLEFIX=0) reason=\"native pass requires title fixes\""
             ));
@@ -1493,8 +1494,10 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             Ok(plan) => install_native_pass(p, ranges, plan, stop_on_failure || crate::gpu::native_pass::shadow_requested()),
             Err((rva, reason)) => crate::gpu::native_pass::reject_site(rva, reason),
         }), rejected);
-    crate::gpu::native_pass::memory::reserve(false, || 0);
-    crate::gpu::native_pass::finish_startup_handover();
+    if native_boot {
+        crate::gpu::native_pass::memory::reserve(false, || 0);
+        crate::gpu::native_pass::finish_startup_handover();
+    }
     // The idle job workers' sleep needs all three of its hooks.
     if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
         crate::jobidle::enable();

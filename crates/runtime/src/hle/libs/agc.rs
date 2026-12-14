@@ -210,6 +210,12 @@ static REGISTRATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// instance-offset slots (`instance_offset_slot`) hold while it is unchanged.
 static SHADERS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The direct store uses shader identities from registration even when the stage 1 observer is off.
+fn native_shader_stamps_requested() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(|| std::env::var_os("DS_NATIVE_STORE").is_some_and(|path| !path.is_empty()))
+}
+
 use crate::gpu::native_observe as publish_obs;
 use crate::gpu::native_observe::code::{disposition as shader_disposition, publication};
 
@@ -562,17 +568,22 @@ sysv! {
             if observe { failed(publish_obs::U); }
             return ERR_INVALID_SHADER_PROGRAM;
         }
-        use crate::gpu::native_pass::direct::{capture as a7_capture, store_client, store::startup};
+        use crate::gpu::native_pass::direct::{capture as a7_capture, store_client, store::startup, store_id::RegisteredStage};
         // (The capture session, proof epoch and origin book are the old core's; the stage stamp store below is shared.)
         let old_core = old_core_active();
         let capture_session = if old_core { a7_capture::registration_capture() } else { None };
         let capture = capture_session == Some(true);
         let stage = *((h + TYPE) as *const u8);
-        let stamp_store = startup::stamp_enabled();
+        let stamp_store = if old_core { startup::stamp_enabled() } else { native_shader_stamps_requested() };
         let native = if capture { a7_capture::registered_stage(stage, h, code, stamp_store) } else { None };
         let registered = if stamp_store && matches!(stage, 1 | 2) {
-            native.as_ref().and_then(a7_capture::Registration::stage)
-                .unwrap_or_else(|| store_client::read_registered_stage(h, code)).ok()
+            if old_core || crate::gpu::native_pass::shadow_requested() {
+                native.as_ref().and_then(a7_capture::Registration::stage)
+                    .unwrap_or_else(|| store_client::read_registered_stage(h, code)).ok()
+            } else {
+                let mapping = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+                RegisteredStage::read(h, code, |addr, dst| crate::mem::copy_checked_diagnostic(addr, dst, mapping)).ok()
+            }
         } else {
             None
         };
@@ -699,17 +710,17 @@ sysv! {
                             ]);
                         }
                     }
-                    if matches!(stage, 1 | 2) && crate::gpu::tune::precompile() > 0 {
-                        crate::gpu::precompile::created_graphics(addr);
-                    }
-                    if stage == 0 && crate::gpu::tune::precompile() > 0 {
-                        // The registers a compute dispatch takes from it
-                        // (`gpu::precompile`).
-                        let reg = |r: u32| (0..n).map(|k| regs + 8 * k).find(|&a| rd32(a) == r).map(|a| rd32(a + 4));
-                        let sp = rd64(h + SPECIALS);
-                        let modifier = if sp != 0 { rd32(sp + specials::DISPATCH_MODIFIER) } else { 0 };
-                        let threads = |r: u32| reg(r).unwrap_or(1) & 0xFFFF;
-                        crate::gpu::precompile::created(addr, reg(0x213).unwrap_or(0), [threads(0x207), threads(0x208), threads(0x209)], modifier);
+                    if old_core && matches!(stage, 0..=2) && crate::gpu::tune::precompile() > 0 {
+                        if stage == 0 {
+                            // The registers a legacy compute dispatch takes from the object.
+                            let reg = |r: u32| (0..n).map(|k| regs + 8 * k).find(|&a| rd32(a) == r).map(|a| rd32(a + 4));
+                            let sp = rd64(h + SPECIALS);
+                            let modifier = if sp != 0 { rd32(sp + specials::DISPATCH_MODIFIER) } else { 0 };
+                            let threads = |r: u32| reg(r).unwrap_or(1) & 0xFFFF;
+                            crate::gpu::precompile::created(addr, reg(0x213).unwrap_or(0), [threads(0x207), threads(0x208), threads(0x209)], modifier);
+                        } else {
+                            crate::gpu::precompile::created_graphics(addr);
+                        }
                     }
                     break;
                 }
@@ -781,6 +792,74 @@ pub fn register(r: &mut Registry) {
         sceAgcGetRegisterDefaults2, sceAgcGetRegisterDefaults2Internal, sceAgcGetIsTrinityMode, sceAgcCreateShader,
         sceAgcCreateInterpolantMapping, sceAgcCreatePrimState, sceAgcUpdatePrimState,
     ]);
+}
+
+#[cfg(test)]
+mod stage1_registration_tests {
+    use super::*;
+
+    #[test]
+    fn native_shader_registration_keeps_the_relocated_program_with_or_without_shadow() {
+        const CHILD: &str = "DS_TEST_STAGE1_SHADER_REGISTRATION";
+        if let Ok(shadow) = std::env::var(CHILD) {
+            use crate::gpu::native_pass::{self, LevelError};
+
+            assert!(crate::gpu::native_frame::selected());
+            assert_eq!(native_pass::requested_at_boot(), shadow == "1");
+            assert!(!native_pass::nonzero_level_at_boot());
+            let refused = if shadow == "1" { LevelError::Shadow } else { LevelError::NativeFrame };
+            assert_eq!(native_pass::set_level(1), Err(refused));
+            assert!(!crate::gpu::tune::set_default("native_pass", 1));
+
+            #[repr(align(256))]
+            struct Code([u8; 256]);
+
+            let code = Code([0; 256]);
+            let address = code.0.as_ptr() as u64;
+            for stage in [0, 1, 2] {
+                let mut header = [0_u64; 14];
+                let lo_reg = shader::program_register(stage).unwrap();
+                header[0] = u64::from(shader::MAGIC) | u64::from(shader::VERSION) << 32;
+                header[4] = 0x40; // Offset relative to the SH_REGS field, from 0x20 to 0x60.
+                header[8] = 256_u64 << 32;
+                header[11] = u64::from(stage) << 16 | 2 << 32;
+                header[12] = u64::from(lo_reg);
+                header[13] = u64::from(lo_reg + 1);
+
+                let h = header.as_mut_ptr() as u64;
+                let before = shader_registrations();
+                let mut out = 0;
+                assert_eq!(unsafe { sceAgcCreateShader(&mut out, h, address) }, 0);
+                assert_eq!(out, h);
+                assert_eq!(header[2], address);
+                assert_eq!(header[4], h + 0x60);
+                let programmed = (header[12] >> 32) << 8 | ((header[13] >> 32) & 0xFF) << 40;
+                assert_eq!(programmed, address);
+                assert_eq!(shader_code_size(address), Some(256));
+                assert_eq!(shader_registration(address), Some(before + 1));
+            }
+            return;
+        }
+
+        let (_, test) = concat!(module_path!(), "::native_shader_registration_keeps_the_relocated_program_with_or_without_shadow")
+            .split_once("::").unwrap();
+        for shadow in ["0", "1"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, shadow)
+                .env("DS_NATIVE_FRAME", "1")
+                .env("DS_NATIVE_SHADOW", shadow)
+                .env("DS_NATIVE_PASS", "0")
+                .env("DS_NATIVE_PASS_HOOKS", "0")
+                .env("DS_PRECOMPILE", "2")
+                .env_remove("DS_NATIVE_STORE")
+                .env_remove("DS_SHADER_INFO")
+                .output().unwrap();
+            assert!(result.status.success(), "shadow={shadow}\n{}\n{}", String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"), "shadow={shadow}: child test did not run");
+        }
+    }
 }
 
 #[cfg(test)]

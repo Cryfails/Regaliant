@@ -1074,10 +1074,9 @@ impl Book {
     }
 }
 
-/// The existing memory-map writer publishes this alongside its generation.
+/// Keep the mapping receipt while observer lifetimes are tracked.
 #[inline]
-pub(crate) fn mapping_changed(generation: u64, start: u64, end: u64) {
-    if super::census::armed() { super::census::changed(generation, start, end); }
+pub(super) fn record_mapping_change(generation: u64, start: u64, end: u64) {
     if !lifetimes_active() {
         return;
     }

@@ -3729,6 +3729,108 @@ fn preserve_dispatch_stores(
     Ok(())
 }
 
+/// The refusal of runs on two maps, as `resolve::resident_runs` names it (the one name, kept as a constant so this file adds no second inventory row).
+const MAP_CHANGED: &str = "resource_map_changed";
+
+/// What the backing of a compute image store is: every byte of the reach has a run, some bytes are blocks of a sparse image with no memory bound
+/// (the device's value, `AliasInvalidation::device_value`) and the rest have runs, or every byte is the device's value.
+#[derive(Debug, PartialEq)]
+enum StoreRuns {
+    /// Every byte has a run (the answer `resolve::resident_runs` gives).
+    Whole(Vec<super::resource::Backing>),
+    /// Some bytes are the device's value, and these are the runs of the others: the write stores over them only, as the device discards the rest.
+    Partly(Vec<super::resource::Backing>),
+    /// Every byte is the device's value: the device discards the write, so it has no store, no claim and publishes no version.
+    Dropped,
+}
+
+/// The runs of a compute image store's reach, where `resolve::resident_runs` would refuse `resource_missing_backing` for a gap: a gap is accepted
+/// only where the plan says that gap alone is the device's value (blocks of a sparse image no memory is bound to: Vulkan `residencyNonResidentStrict`,
+/// "writes will be discarded"). Anything else, a gap the plan cannot name, a run outside the reach, runs going backwards, keeps its old refusal.
+/// A reach with no gap gives exactly `resident_runs`' answer and asks the device nothing. A retake from the plan is a retake, never a drop.
+fn store_runs(
+    aliases: &dyn super::resource::AliasInvalidation, arena: &dyn Arena, reach: super::resource::Region,
+) -> Result<StoreRuns, &'static str> {
+    use super::resource::{Region, checked_end};
+    let end = checked_end(reach.bytes)?;
+    let mut next = reach.bytes.base;
+    let mut runs = Vec::new();
+    let mut gaps = Vec::new();
+    let mut mapping = None;
+    aliases.resident(arena, reach, &mut |piece, backing| {
+        let end_piece = checked_end(piece.bytes)?;
+        if piece.bytes.base < next || end_piece > end {
+            return Err("resource_missing_backing");
+        }
+        if piece.bytes.base > next {
+            gaps.push(GuestRange { base: next, len: piece.bytes.base - next });
+        }
+        if mapping.is_some_and(|map| map != backing.mark.map) {
+            return Err(MAP_CHANGED);
+        }
+        mapping = Some(backing.mark.map);
+        next = end_piece;
+        runs.push(backing.clip(piece.bytes)?);
+        Ok(())
+    })?;
+    if next < end {
+        gaps.push(GuestRange { base: next, len: end - next });
+    }
+    if gaps.is_empty() {
+        return Ok(StoreRuns::Whole(runs));
+    }
+    for gap in gaps {
+        if !aliases.device_value(arena, Region { bytes: gap, ..reach })? {
+            return Err("resource_missing_backing");
+        }
+    }
+    Ok(if runs.is_empty() { StoreRuns::Dropped } else { StoreRuns::Partly(runs) })
+}
+
+/// The parts of a store's reach `preserve_dispatch_stores` is asked over: the whole reach and its runs, or, where the reach has gaps that are the
+/// device's value (`StoreRuns::Partly`), each run's own bytes (the old contents of a gap are the device's value and are kept by no version).
+fn preserve_parts(
+    reach: super::resource::Region, runs: &[super::resource::Backing], gapped: bool,
+) -> Vec<(super::resource::Region, &[super::resource::Backing])> {
+    if !gapped {
+        return vec![(reach, runs)];
+    }
+    runs.iter().map(|run| (super::resource::Region { bytes: super::resolve::backing_bytes(*run), ..reach }, std::slice::from_ref(run))).collect()
+}
+
+/// `preserve_dispatch_stores` over `preserve_parts`. A reach with no gap makes the one call it always made.
+fn preserve_over_runs(
+    cx: &mut Ctx<'_>, op: super::resource::Operation, reach: super::resource::Region,
+    runs: &[super::resource::Backing], gapped: bool, out: &mut Vec<super::resource::Store>,
+) -> Result<(), &'static str> {
+    for (part, part_runs) in preserve_parts(reach, runs, gapped) {
+        preserve_dispatch_stores(cx, op, part, part_runs, out)?;
+    }
+    Ok(())
+}
+
+/// The runs of a compute image store's reach (`store_runs`), asked after a map change is applied (`retake_after_map_work`).
+fn image_store_runs(cx: &mut Ctx<'_>, reach: super::resource::Region) -> Result<StoreRuns, &'static str> {
+    retake_after_map_work(cx, "dispatch_image_store", |cx| {
+        let mut answer = None;
+        cx.images.with_aliases(&mut |aliases| {
+            answer = Some(store_runs(aliases, cx.io.arena, reach)?);
+            Ok(())
+        })?;
+        answer.ok_or("resource_missing_backing")
+    })
+}
+
+/// One capped line per dropped compute write: which bytes, so a run shows how often a shader writes blocks the game holds no memory for.
+fn note_dropped_compute_write(reach: super::resource::Region) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if LINES.fetch_add(1, Relaxed) < 8 {
+        crate::info!("NFRAME LIVE write_dropped_device_value site=dispatch_image_store reach={:#x}+{:#x} (every byte is a block of a sparse image with no memory bound)",
+            reach.bytes.base, reach.bytes.len);
+    }
+}
+
 fn preserved_dispatch_content(
     request: super::resource::Resource, previous: super::resource::Resource,
 ) -> Result<super::resource::Content, &'static str> {
@@ -3998,19 +4100,27 @@ impl DispatchWrites {
                 Ok(())
             })?;
             for (res, reach, coverage, extent, view) in regions {
-                let pieces = retake_after_map_work(cx, "dispatch_image_store",
-                    |cx| super::resolve::resident_runs(cx.io.arena, &*cx.images, reach))?;
+                // A store wholly into blocks of a sparse image with no memory is dropped, as the device drops it: no claim, no version, and a
+                // later read of those blocks is the device's value. A store partly into them stores over its bound runs only.
+                let (pieces, gapped) = match image_store_runs(cx, reach)? {
+                    StoreRuns::Whole(runs) => (runs, false),
+                    StoreRuns::Partly(runs) => (runs, true),
+                    StoreRuns::Dropped => {
+                        note_dropped_compute_write(reach);
+                        continue;
+                    }
+                };
                 let mut stores = Vec::new();
                 let overwrite = match coverage {
                     overwrite::CellStores::Whole => Coverage::Whole,
                     overwrite::CellStores::Partial { overwrite: Some(rect), prior } => {
                         for rect in prior {
-                            preserve_dispatch_stores(cx, op, Region { rect: Some(rect), ..reach }, &pieces, &mut stores)?;
+                            preserve_over_runs(cx, op, Region { rect: Some(rect), ..reach }, &pieces, gapped, &mut stores)?;
                         }
                         Coverage::Texels { rect, extent }
                     }
                     overwrite::CellStores::Partial { overwrite: None, .. } => {
-                        preserve_dispatch_stores(cx, op, reach, &pieces, &mut stores)?;
+                        preserve_over_runs(cx, op, reach, &pieces, gapped, &mut stores)?;
                         Coverage::None
                     }
                 };
@@ -11790,3 +11900,148 @@ pub(super) mod overwrite;
 mod volume;
 pub(super) mod survey;
 mod teardown;
+
+/// Unit SX: a compute write wholly into blocks of a sparse image with no memory is dropped, one partly into them stores over its bound runs, and every
+/// other reach gives the answer `resolve::resident_runs` gives.
+#[cfg(test)]
+mod n20sx_tests {
+    use super::*;
+    use super::super::issue::seam::{RangeMark, fakes::OneRun};
+    use super::super::resource::{AliasInvalidation, Backing, Invalidation, Region, Resource, Storage};
+    use std::cell::RefCell;
+
+    const BASE: u64 = 0x4_0000;
+    const BLOCK: u64 = 0x1000;
+
+    fn reach() -> Region {
+        Region { resource: Resource::Host, bytes: GuestRange { base: BASE, len: 4 * BLOCK }, rect: None, z: None, samples: None }
+    }
+
+    fn run_in(map: u64, block: u64, blocks: u64) -> Backing {
+        let bytes = GuestRange { base: BASE + block * BLOCK, len: blocks * BLOCK };
+        let mark = RangeMark { map, touched: 0, image: 0, cp: 0, copies: 0 };
+        Backing { allocation: 1, storage: Storage::Owned { bytes, offset: 0, lifetime: 1 }, mark, watch: 0 }
+    }
+
+    fn run(block: u64, blocks: u64) -> Backing {
+        run_in(1, block, blocks)
+    }
+
+    /// A plan whose runs are given and whose device answer is the set of blocks that are the device's value; every question is recorded.
+    struct Plan {
+        runs: Vec<Backing>,
+        device_blocks: Vec<u64>,
+        retake: bool,
+        asked: RefCell<Vec<GuestRange>>,
+    }
+
+    impl Plan {
+        fn new(runs: Vec<Backing>, device_blocks: Vec<u64>) -> Self {
+            Self { runs, device_blocks, retake: false, asked: RefCell::new(Vec::new()) }
+        }
+    }
+
+    impl AliasInvalidation for Plan {
+        fn resident(&self, _: &dyn Arena, reach: Region, visit: &mut dyn FnMut(Region, Backing) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            for &run in &self.runs {
+                visit(Region { bytes: super::super::resolve::backing_bytes(run), ..reach }, run)?;
+            }
+            Ok(())
+        }
+        fn device_value(&self, _: &dyn Arena, reach: Region) -> Result<bool, &'static str> {
+            self.asked.borrow_mut().push(reach.bytes);
+            if self.retake {
+                return Err("cpu_write_mapping_changed");
+            }
+            let first = (reach.bytes.base - BASE) / BLOCK;
+            let last = (reach.bytes.base + reach.bytes.len - BASE).div_ceil(BLOCK);
+            Ok((first..last).all(|block| self.device_blocks.contains(&block)))
+        }
+        fn cuts(&self, _: Region, _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+        fn remap(&self, _: GuestRange, _: &[Backing], _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { unreachable!() }
+    }
+
+    fn ask(plan: &Plan) -> Result<StoreRuns, &'static str> {
+        let arena = OneRun { base: BASE, bytes: vec![0; 4 * BLOCK as usize], save_holes: Vec::new() };
+        store_runs(plan, &arena, reach())
+    }
+
+    /// Every block has a run: `Whole`, the runs as given, and the device is never asked (the must-change-nothing case).
+    #[test]
+    fn a_reach_with_a_run_over_every_byte_keeps_its_runs_and_asks_the_device_nothing() {
+        let plan = Plan::new(vec![run(0, 2), run(2, 2)], vec![0, 1, 2, 3]);
+        assert_eq!(ask(&plan), Ok(StoreRuns::Whole(vec![run(0, 2), run(2, 2)])));
+        assert!(plan.asked.borrow().is_empty());
+        // An empty reach is refused by `checked_end` as `resolve::resident_runs` refuses it, and the device is not asked.
+        let arena = OneRun { base: BASE, bytes: vec![0; 4 * BLOCK as usize], save_holes: Vec::new() };
+        let empty = Region { bytes: GuestRange { base: BASE, len: 0 }, ..reach() };
+        let none = Plan::new(Vec::new(), vec![0, 1, 2, 3]);
+        assert!(store_runs(&none, &arena, empty).is_err());
+        assert!(none.asked.borrow().is_empty());
+    }
+
+    /// No run and every block the device's value: dropped, after one question over the whole reach.
+    #[test]
+    fn a_write_wholly_into_unbound_blocks_is_dropped() {
+        let plan = Plan::new(Vec::new(), vec![0, 1, 2, 3]);
+        assert_eq!(ask(&plan), Ok(StoreRuns::Dropped));
+        assert_eq!(*plan.asked.borrow(), vec![reach().bytes]);
+    }
+
+    /// No run and the plan cannot say the reach is the device's value (a plan with no provider, a block that holds memory the engine has no run for):
+    /// the refusal stays.
+    #[test]
+    fn a_reach_with_no_run_that_is_not_the_devices_value_keeps_resource_missing_backing() {
+        assert_eq!(ask(&Plan::new(Vec::new(), Vec::new())), Err("resource_missing_backing"));
+        assert_eq!(ask(&Plan::new(Vec::new(), vec![0, 1, 2])), Err("resource_missing_backing"), "one block short");
+    }
+
+    /// A reach partly bound stores over its bound runs: a gap at the end, at the start and between two runs, each asked alone.
+    #[test]
+    fn a_write_partly_into_unbound_blocks_stores_over_its_bound_runs_only() {
+        let end = Plan::new(vec![run(0, 2)], vec![2, 3]);
+        assert_eq!(ask(&end), Ok(StoreRuns::Partly(vec![run(0, 2)])));
+        assert_eq!(*end.asked.borrow(), vec![GuestRange { base: BASE + 2 * BLOCK, len: 2 * BLOCK }]);
+        let start = Plan::new(vec![run(2, 2)], vec![0, 1]);
+        assert_eq!(ask(&start), Ok(StoreRuns::Partly(vec![run(2, 2)])));
+        assert_eq!(*start.asked.borrow(), vec![GuestRange { base: BASE, len: 2 * BLOCK }]);
+        let between = Plan::new(vec![run(0, 1), run(3, 1)], vec![1, 2]);
+        assert_eq!(ask(&between), Ok(StoreRuns::Partly(vec![run(0, 1), run(3, 1)])));
+        assert_eq!(*between.asked.borrow(), vec![GuestRange { base: BASE + BLOCK, len: 2 * BLOCK }]);
+    }
+
+    /// A gap that is not wholly the device's value refuses, whichever gap it is; so does a gap the plan cannot say anything of.
+    #[test]
+    fn a_gap_that_is_not_the_devices_value_refuses_the_write() {
+        assert_eq!(ask(&Plan::new(vec![run(0, 1), run(3, 1)], vec![1])), Err("resource_missing_backing"), "block 2 is a real gap");
+        assert_eq!(ask(&Plan::new(vec![run(0, 2)], Vec::new())), Err("resource_missing_backing"));
+    }
+
+    /// A retake from the plan is a retake and never a drop; a run outside the reach, runs going backwards and runs of two maps keep their names.
+    #[test]
+    fn a_retake_is_never_a_drop_and_the_other_refusals_keep_their_names() {
+        let mut plan = Plan::new(Vec::new(), vec![0, 1, 2, 3]);
+        plan.retake = true;
+        assert_eq!(ask(&plan), Err("cpu_write_mapping_changed"));
+        assert_eq!(ask(&Plan::new(vec![run(3, 2)], vec![0, 1, 2])), Err("resource_missing_backing"), "a run past the end");
+        assert_eq!(ask(&Plan::new(vec![run(2, 1), run(0, 1)], vec![1, 3])), Err("resource_missing_backing"), "backwards");
+        assert_eq!(ask(&Plan::new(vec![run_in(1, 0, 1), run_in(2, 1, 3)], Vec::new())), Err(MAP_CHANGED));
+    }
+
+    /// The parts a partial overwrite preserves: the whole reach where there is no gap, each run's own bytes where there is one.
+    #[test]
+    fn a_partial_overwrite_preserves_the_whole_reach_or_each_bound_run() {
+        let runs = [run(0, 1), run(3, 1)];
+        let whole = preserve_parts(reach(), &runs, false);
+        assert_eq!(whole.len(), 1);
+        assert_eq!((whole[0].0.bytes, whole[0].1), (reach().bytes, &runs[..]));
+        let parts = preserve_parts(reach(), &runs, true);
+        assert_eq!(parts.len(), 2);
+        for (index, (region, part_runs)) in parts.iter().enumerate() {
+            assert_eq!(region.bytes, super::super::resolve::backing_bytes(runs[index]));
+            assert_eq!(*part_runs, &runs[index..=index]);
+            assert_eq!(region.resource, reach().resource);
+        }
+        assert!(preserve_parts(reach(), &[], true).is_empty());
+    }
+}

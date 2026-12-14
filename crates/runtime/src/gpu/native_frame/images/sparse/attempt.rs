@@ -604,6 +604,25 @@ fn tracked_units(
     }
 }
 
+/// The named dense route of a volume the game views (or may view) as 2D (route C, `dense.rs::route_of`): the volume is made dense with the zero bytes under every
+/// non-resident span, so it can carry `2D_VIEW_COMPATIBLE`. Vulkan forbids that flag on a sparse image (VUID-VkImageCreateInfo-imageType-10197), and a
+/// sampled or storage 2D view of a 3D image needs it (VUID-VkImageViewCreateInfo-image-06728, VUID-VkDescriptorImageInfo-imageView-07796), so a sparse volume has no
+/// such view and its read is refused `image_view_2d_of_3d_image_not_compatible` (`createinfo::view2d_refusal`).
+pub(in crate::gpu::native_frame::images) const PRT_VOLUME_VIEW2D_DENSE: &str = "prt_volume_view2d_dense";
+
+/// Whether a PRT volume is made dense (`PRT_VOLUME_VIEW2D_DENSE`) in place of sparse. Only a volume on a device that offers a 2D view of a volume in a
+/// descriptor (`offer`: the device's own report, `images::view_offer`; `sampler2DViewOf3D` or `image2DViewOf3D`, the features `createinfo::view2d_flag` sets
+/// the flag on) can gain from it: with neither offered no image carries the flag and the decode already refuses a 2D view of a volume by name, so the volume
+/// stays sparse. Then:
+/// - `viewed_2d`: the game's T# history shows a 2D view of a volume at this base (`NativeImages::sparse_note_volume_view_2d`): dense, whatever its residency;
+/// - no use is known at creation: dense where every byte of the volume is backed by the game now (`has_spans` false: no non-resident span, the image only lies
+///   in a PRT aperture), sparse where the game left blocks unbound (`has_spans`), the one case a sparse volume is worth its blocks. Route C follows the
+///   game's later map changes under a dense volume as it does for any dense image.
+/// Pure: the offer is the device's report, no card or vendor key.
+pub(in crate::gpu::native_frame::images) fn volume_view2d_dense(volume: bool, offer: &rdna::translate::ViewOffer, has_spans: bool, viewed_2d: bool) -> bool {
+    volume && (offer.sampled_2d_of_3d || offer.storage_2d_of_3d) && (viewed_2d || !has_spans)
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn observe_saved_residency_layout(
         records: &make::State, base: u64, entry: &super::super::Entry, planes: &mut super::feed::ReplayPlanes,
@@ -713,6 +732,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             stencil_whole, || p.depth_layout.and_then(|depth| depth.htile_range()))
         {
             return dense;
+        }
+        // A volume the game views as 2D cannot be sparse and carry `2D_VIEW_COMPATIBLE` (see `volume_view2d_dense`): dense, as a colour target's volume is.
+        if volume_view2d_dense(p.volume, &crate::gpu::native_frame::images::view_offer(), has_spans, self.sparse.volume_viewed_2d(p.base)) {
+            return self.sparse_dense(PRT_VOLUME_VIEW2D_DENSE);
         }
         let host = w::with_image_evaluation(&self.contents.ledger.diagnostics, SPARSE_HOST_ROW,
             SPARSE_HOST_ROW.prerequisite, |evaluation| take_sparse_host(evaluation, &self.sparse),
@@ -946,6 +969,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             |evaluation| take_replay_map_order(evaluation, arena, whole, depth, stencil, &metadata_range),
             || take_replay_map_order(&mut Evaluation::<Off>::off(), arena, whole, depth, stencil, &metadata_range));
         order.err().map(|why| self.sparse_dense(why))
+    }
+
+    /// The game's T# history shows a 2D view of the volume at `base` (a sampled or storage 2D view of a volume refused
+    /// `image_view_2d_of_3d_image_not_compatible`, `createinfo::view2d_refusal`): the next image made at `base` takes the dense route whatever its residency
+    /// (`volume_view2d_dense`). Cost: one set insert per refused view, never per frame; the set holds at most `make::VIEWED_2D_CAP` bases.
+    pub(in crate::gpu::native_frame::images) fn sparse_note_volume_view_2d(&mut self, base: u64) {
+        self.sparse.note_volume_viewed_2d(base);
     }
 
     /// The named dense route of an image with non-resident bytes: counted once for the image.
@@ -1237,5 +1267,83 @@ pub(super) mod tests {
         assert!(matches!(stencil_plane_of(None, 256, 256, 1, 4, 1, DS), StencilPlane::Unknown));
         assert!(matches!(stencil_plane_of(plane, 256, 256, 3, 4, 1, DS), StencilPlane::Unknown), "the guest's stencil plane is one level");
         assert!(matches!(stencil_plane_of(Some((0x20_0000_0000, 31)), 256, 256, 1, 4, 1, DS), StencilPlane::Unknown), "a mode with no layout");
+    }
+}
+
+/// Unit SX: a PRT volume the game views as 2D is made dense where the device offers a 2D view of a volume, on made-up device reports.
+#[cfg(test)]
+mod n20sx_tests {
+    use super::*;
+    use crate::gpu::native_frame::images::view_offer_of;
+
+    /// Every device report of the two features, every shape: only a volume on a device that offers a 2D view of a volume changes, and then only where
+    /// the game viewed it as 2D or holds every byte of it.
+    #[test]
+    fn a_volume_is_dense_only_where_the_device_offers_its_2d_view_and_the_bytes_are_backed_or_viewed() {
+        for cube_array in [false, true] {
+            for (sampled, storage) in [(false, false), (true, false), (false, true), (true, true)] {
+                let offer = view_offer_of(cube_array, sampled, storage);
+                let offered = sampled || storage;
+                for volume in [false, true] {
+                    for has_spans in [false, true] {
+                        for viewed in [false, true] {
+                            let dense = volume_view2d_dense(volume, &offer, has_spans, viewed);
+                            let expected = volume && offered && (viewed || !has_spans);
+                            assert_eq!(dense, expected,
+                                "cube_array {cube_array} sampled {sampled} storage {storage} volume {volume} spans {has_spans} viewed {viewed}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The must-change-nothing cases, by name: a 2D image, a volume on a device with neither feature, and a volume with unbound blocks and no 2D view seen
+    /// all stay sparse; the volume the game viewed as 2D, and a fully backed one, go dense where the device offers it.
+    #[test]
+    fn the_cases_that_stay_sparse_and_the_cases_that_go_dense() {
+        let none = view_offer_of(true, false, false);
+        let both = view_offer_of(true, true, true);
+        assert!(!volume_view2d_dense(false, &both, false, true), "a 2D image is never a volume");
+        assert!(!volume_view2d_dense(true, &none, false, true), "no 2D view of a volume offered: no image has the flag, nothing to gain");
+        assert!(!volume_view2d_dense(true, &both, true, false), "blocks the game left unbound and no 2D view seen: sparse");
+        assert!(volume_view2d_dense(true, &both, false, false), "every byte backed: dense before any use is known");
+        assert!(volume_view2d_dense(true, &both, true, true), "a 2D view seen: dense whatever the residency");
+        assert!(volume_view2d_dense(true, &view_offer_of(false, true, false), false, false), "the sampled feature alone");
+        assert!(volume_view2d_dense(true, &view_offer_of(false, false, true), false, false), "the storage feature alone");
+    }
+
+    /// The name is route C's: the dense route with the zero bytes, by `route_of`; it is no device fallback (`FALLBACKS` is unchanged), and every other
+    /// answer of `route_of` is as before.
+    #[test]
+    fn the_volume_name_is_a_dense_route_and_no_fallback_and_route_of_is_otherwise_as_before() {
+        use super::super::dense::{FALLBACKS, Route, route_of};
+        assert_eq!(route_of(Some(PRT_VOLUME_VIEW2D_DENSE)), Route::Dense(PRT_VOLUME_VIEW2D_DENSE));
+        assert!(!FALLBACKS.contains(&PRT_VOLUME_VIEW2D_DENSE));
+        assert_eq!(FALLBACKS.len(), 13);
+        for name in FALLBACKS {
+            assert_eq!(route_of(Some(name)), Route::Dense(name));
+        }
+        for other in [None, Some(name::PRT_VOLUME_TARGET_DENSE), Some(name::PRT_LAYOUT_UNAVAILABLE), Some("")] {
+            assert_eq!(route_of(other), Route::Normal);
+        }
+    }
+
+    /// The T# history of 2D views of volumes: noted by base, read by base, bounded, and empty in a cold store.
+    #[test]
+    fn the_volumes_viewed_as_2d_are_kept_by_base_and_bounded() {
+        let mut state = make::State::default();
+        state.assert_cold();
+        assert!(!state.volume_viewed_2d(0x10_0000));
+        state.note_volume_viewed_2d(0x10_0000);
+        state.note_volume_viewed_2d(0x10_0000);
+        assert!(state.volume_viewed_2d(0x10_0000));
+        assert!(!state.volume_viewed_2d(0x20_0000));
+        for base in 0..make::VIEWED_2D_CAP as u64 + 8 {
+            state.note_volume_viewed_2d(0x4000_0000 + base);
+        }
+        let kept = (0..make::VIEWED_2D_CAP as u64 + 8).filter(|&base| state.volume_viewed_2d(0x4000_0000 + base)).count();
+        assert_eq!(kept + 1, make::VIEWED_2D_CAP, "the cap holds, the first base counted");
+        assert!(state.volume_viewed_2d(0x10_0000), "a base kept stays kept");
     }
 }

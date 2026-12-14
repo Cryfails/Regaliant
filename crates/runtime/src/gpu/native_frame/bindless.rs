@@ -2077,6 +2077,196 @@ pub fn set_layout() -> Result<vk::DescriptorSetLayout, String> {
     table().map(|t| t.layout)
 }
 
+// ---------------------------------------------------------------------------------------------
+// The published keys of a guarded draw (R26, G487)
+// ---------------------------------------------------------------------------------------------
+
+/// The most published keys of one `published_keys` call a guarded draw projects to the resolver, besides the keys the caller names as
+/// bound. Every projected key costs the draw one 64-byte entry (twice that with the table's load factor) uploaded with `vkCmdUpdateBuffer`,
+/// one pin of the entry, and, for a view, one pin of its image's history. A key the cap leaves out is not in the projection, so a
+/// descriptor the GPU wrote that names it misses (the resolver's own answer for a key the projection does not hold); `GUARD_KEYS_CAPPED`
+/// counts them so a miss can be explained. Newest version first, so the views the game made last are the ones kept.
+#[cfg_attr(not(test), allow(dead_code))] // called by the draw unit (`guarded_draw_tables`) when it merges
+pub(in crate::gpu::native_frame) const GUARD_KEY_CAP: usize = 256;
+
+/// Keys a `published_keys` call left out because of the cap, over the run.
+pub(in crate::gpu::native_frame) static GUARD_KEYS_CAPPED: AtomicU64 = AtomicU64::new(0);
+/// Published keys a `published_keys` call left out because their entry could not be projected at that moment (its view or slot is
+/// gone, its layout flag no longer matches the image, or the CPU's key table holds another value for it), over the run.
+pub(in crate::gpu::native_frame) static GUARD_KEYS_STALE: AtomicU64 = AtomicU64::new(0);
+
+/// One key of the published registry, as a guarded draw projects it (`Table::published_keys`).
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(test), allow(dead_code))] // called by the draw unit (`guarded_draw_tables`) when it merges
+pub(in crate::gpu::native_frame) struct PublishedKey {
+    pub key: Key,
+    pub version: TableVersion,
+    /// What the key resolves to now (the registry's value, equal to the CPU key table's).
+    pub value: Value,
+    /// A view entry: the history version of the view's image the entry was published against (the draw's image pin must retain it).
+    pub source: Option<VersionId>,
+    /// A view entry: the concrete view and what it is of. None for a sampler.
+    pub view: Option<(vk::ImageView, ViewInfo)>,
+    /// The caller named this key as one the draw binds (the CPU's decode of its own descriptors). It is never left out by the cap,
+    /// and the caller's readiness test does not drop it.
+    pub bound: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl PublishedKey {
+    /// The span a pin of this view's image covers: every level and layer the view names (a volume's slices are one layer).
+    pub(in crate::gpu::native_frame) fn span(&self) -> Option<super::issue::seam::Span> {
+        let (_, info) = self.view?;
+        let (first, count) = if info.volume { (0, 1) } else { info.layers };
+        Some(super::issue::seam::Span { base: info.base, lo: info.levels.0, hi: info.levels.1, first, count })
+    }
+}
+
+/// The keys one guarded draw projects, newest version first with the bound keys leading.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::gpu::native_frame) struct PublishedKeys {
+    pub keys: Vec<PublishedKey>,
+    /// Keys that could be projected but that the cap left out.
+    pub capped: usize,
+    /// Published keys left out because they could not be projected now (see `GUARD_KEYS_STALE`).
+    pub stale: usize,
+}
+
+/// Newest version first; equal versions (one publication holds several keys) in a fixed order, so two calls on one table agree.
+fn newest_first(a: &PublishedKey, b: &PublishedKey) -> std::cmp::Ordering {
+    b.version.generation.cmp(&a.version.generation)
+        .then_with(|| (a.key.purpose as u32).cmp(&(b.key.purpose as u32)))
+        .then_with(|| a.key.words.cmp(&b.key.words))
+}
+
+/// The keys of `all` a draw projects: every key in `bound` that is in `all` (never cut), then the others newest version first until the
+/// list holds `cap`. Returns the list and how many of `all` the cap left out.
+fn capped_keys(mut all: Vec<PublishedKey>, bound: &[Key], cap: usize) -> (Vec<PublishedKey>, usize) {
+    let mut kept: Vec<PublishedKey> = Vec::with_capacity(cap.min(all.len()) + bound.len());
+    for key in bound {
+        if kept.iter().any(|entry| entry.key == *key) {
+            continue;
+        }
+        if let Some(at) = all.iter().position(|entry| entry.key == *key) {
+            let mut entry = all.swap_remove(at);
+            entry.bound = true;
+            kept.push(entry);
+        }
+    }
+    let room = cap.saturating_sub(kept.len());
+    let mut left_out = 0;
+    if all.len() > room {
+        // The `room` newest end up before index `room` (`select_nth_unstable_by`), in no order yet.
+        all.select_nth_unstable_by(room, newest_first);
+        left_out = all.len() - room;
+        all.truncate(room);
+    }
+    all.sort_by(newest_first);
+    kept.extend(all);
+    (kept, left_out)
+}
+
+impl VersionedTables {
+    /// Every current entry whose key is one of `purposes`: its key, version and value, and for a view the history version it was
+    /// published against. No order.
+    fn published_entries(&self, purposes: &[Purpose]) -> Vec<(Key, TableVersion, Value, Option<VersionId>)> {
+        self.current.iter().filter(|(key, _)| purposes.contains(&key.purpose)).map(|(key, entry)| {
+            let source = match &entry.proof {
+                EntryProof::View(source) => Some(*source),
+                EntryProof::Samplers(_) => None,
+            };
+            (*key, entry.version, entry.value, source)
+        }).collect()
+    }
+}
+
+/// The projectable keys of a registry snapshot, capped (`Table::published_keys` is this over the table's own maps). An entry is dropped,
+/// and counted as stale, when the lookup that would carry it could not be made or checked:
+/// * the entry is not readable at all (the null slot, or its image is out of the layout its descriptor names): `binding_word` refuses
+///   it for every job, so it would only spend a place of the cap;
+/// * a view entry whose slot has no view record, no concrete view, or whose published layout flag no longer says what the image's layout
+///   says (`Table::prepare_guarded_lookup` refuses the whole lookup for one such entry);
+/// * an entry whose value is not the one the CPU's key table holds (`selection_copies` refuses the whole draw for one such entry).
+fn projectable_keys(
+    entries: Vec<(Key, TableVersion, Value, Option<VersionId>)>,
+    slot_meta: &HashMap<Slot, (ViewInfo, vk::ImageLayout)>,
+    view_of: &HashMap<Slot, vk::ImageView>,
+    layout_now: &dyn Fn(vk::Image) -> vk::ImageLayout,
+    shadow: &dyn Fn(&Key) -> Option<Value>,
+    bound: &[Key],
+    cap: usize,
+) -> PublishedKeys {
+    let mut stale = 0;
+    let mut all = Vec::with_capacity(entries.len());
+    for (key, version, value, source) in entries {
+        if value.index == 0 || value.layout_ok != 1 {
+            continue;
+        }
+        let view = match source {
+            Some(_) => {
+                let slot = Slot { binding: value.binding, index: value.index };
+                let found = slot_meta.get(&slot).zip(view_of.get(&slot)).filter(|((info, declared), _)| {
+                    value.layout_ok == u32::from(layouts_match(*declared, layout_now(info.image), info.aspect))
+                });
+                match found {
+                    Some(((info, _), view)) => Some((*view, *info)),
+                    None => {
+                        stale += 1;
+                        continue;
+                    }
+                }
+            }
+            None => None,
+        };
+        if shadow(&key) != Some(value) {
+            stale += 1;
+            continue;
+        }
+        all.push(PublishedKey { key, version, value, source, view, bound: false });
+    }
+    let (keys, capped) = capped_keys(all, bound, cap);
+    PublishedKeys { keys, capped, stale }
+}
+
+impl Table {
+    /// Every key the table has published and a guarded draw could project, for the image views (`images`: the purposes the GPU resolver
+    /// asks, `resolve::IMAGE_PURPOSES`) and the samplers (`samplers`) the draw's jobs ask for: the candidate set of a descriptor the GPU
+    /// wrote, which the CPU never decoded. `bound`: the keys the draw's own CPU-decoded descriptors name; they lead the list and the cap
+    /// never cuts them. At most `cap` others, newest version first (`GUARD_KEY_CAP`).
+    ///
+    /// Cost: one pass over the registry's current entries, one over the table's view map, one hash probe of the CPU key table for each
+    /// entry that passes, and a partial sort; no allocation beyond the returned lists, no Vulkan call.
+    #[cfg_attr(not(test), allow(dead_code))] // called by the draw unit (`guarded_draw_tables`) when it merges
+    pub(in crate::gpu::native_frame) fn published_keys(
+        &mut self, images: bool, samplers: bool, bound: &[Key], cap: usize,
+    ) -> PublishedKeys {
+        let mut purposes = Vec::with_capacity(4);
+        if images {
+            purposes.extend([Purpose::SampledReadOnly, Purpose::Sampled, Purpose::DepthRead]);
+        }
+        if samplers {
+            purposes.push(Purpose::Sampler);
+        }
+        if purposes.is_empty() {
+            return PublishedKeys::default();
+        }
+        let entries = self.versions.published_entries(&purposes);
+        let view_of: HashMap<Slot, vk::ImageView> = if images {
+            self.views.iter().map(|(&(view, _), &slot)| (slot, view)).collect()
+        } else {
+            HashMap::new()
+        };
+        let layouts = LAYOUTS.get_or_init(Default::default).lock();
+        let layout_now = |image: vk::Image| layouts.get(&image).copied().unwrap_or(vk::ImageLayout::UNDEFINED);
+        let index = KeyIndex { mem: &mut self.shadow };
+        let found = projectable_keys(entries, &self.slot_meta, &view_of, &layout_now, &|key: &Key| index.get(key), bound, cap);
+        GUARD_KEYS_CAPPED.fetch_add(found.capped as u64, SeqCst);
+        GUARD_KEYS_STALE.fetch_add(found.stale as u64, SeqCst);
+        found
+    }
+}
+
 impl Table {
     pub(crate) fn current_version(&self, key: Key) -> Option<TableVersion> {
         self.versions.current(key)
@@ -3350,5 +3540,162 @@ mod tests {
         assert_eq!(table_gate_of(&f, 101, 0), Err(TABLE_OVER_LIMIT));
         // A missing feature is named before a limit.
         assert_eq!(table_gate_of(&facts(false, true, 0, 0), 5, 5), Err(NONUNIFORM_MISSING));
+    }
+
+    // ---- n20nb: the published keys of a guarded draw (R26) -----------------------------------------------------------------------
+
+    fn nb_owner(batch: u64) -> Operation {
+        Operation {
+            at: crate::gpu::native_frame::compute::At { queue: 0, submit: batch, packet: 0, seq: batch },
+            batch: Batch { timeline: crate::gpu::native_frame::resource::Timeline::Queue(0), value: batch },
+            recording: 1,
+            ordinal: 0,
+        }
+    }
+
+    fn nb_sampled_binding() -> (u32, u32, u32) {
+        let binding = binding_of_view(vk::ImageViewType::TYPE_2D, vk::Format::R8_UNORM, false).unwrap();
+        let (dim, class) = array_dim_class(binding).unwrap();
+        (binding, dim, class)
+    }
+
+    fn nb_key(n: u32, purpose: Purpose) -> Key {
+        Key::tsharp(&[n, n ^ 5, 3, 4, 5, 6, 7, 8], purpose)
+    }
+
+    fn nb_value(index: u32) -> Value {
+        let (binding, dim, class) = nb_sampled_binding();
+        Value { index, dim, class, binding, layout_ok: 1 }
+    }
+
+    fn nb_version(generation: u64) -> TableVersion {
+        TableVersion { table: 1, generation, owner: nb_owner(1) }
+    }
+
+    fn nb_published(n: u32, generation: u64, purpose: Purpose) -> PublishedKey {
+        PublishedKey { key: nb_key(n, purpose), version: nb_version(generation), value: nb_value(n), source: Some(VersionId(u64::from(n))), view: None, bound: false }
+    }
+
+    /// The registry lists every current entry of the asked purposes, with its version, value and history source, and nothing it has
+    /// removed or that has another purpose.
+    #[test]
+    fn n20nb_published_entries_list_every_current_key_of_the_asked_purposes() {
+        use crate::gpu::native_frame::resource::DescriptorTables as _;
+        let mut tables = VersionedTables::new().unwrap();
+        let owner = nb_owner(1);
+        let keys = [nb_key(1, Purpose::Sampled), nb_key(2, Purpose::SampledReadOnly), nb_key(3, Purpose::DepthRead)];
+        let mut versions = Vec::new();
+        for (n, key) in keys.iter().enumerate() {
+            let value = nb_value(n as u32 + 1);
+            versions.push(tables.publish_changes(owner, &[TableChange::View { key: *key, value, source: VersionId(n as u64 + 10) }]).unwrap());
+        }
+        let mut found = tables.published_entries(&[Purpose::Sampled, Purpose::SampledReadOnly]);
+        found.sort_by_key(|entry| entry.2.index);
+        assert_eq!(found.len(), 2, "the depth read is another purpose");
+        assert_eq!((found[0].0, found[0].1, found[0].2, found[0].3), (keys[0], versions[0], nb_value(1), Some(VersionId(10))));
+        assert_eq!((found[1].0, found[1].1, found[1].2, found[1].3), (keys[1], versions[1], nb_value(2), Some(VersionId(11))));
+        // Every image purpose the resolver asks, and a purpose with no entry gives none.
+        assert_eq!(tables.published_entries(&[Purpose::SampledReadOnly, Purpose::Sampled, Purpose::DepthRead]).len(), 3);
+        assert!(tables.published_entries(&[Purpose::Sampler]).is_empty());
+        assert!(tables.published_entries(&[]).is_empty());
+        // A removed key is no longer listed.
+        tables.publish_changes(owner, &[TableChange::RemoveView(keys[0])]).unwrap();
+        let found = tables.published_entries(&[Purpose::Sampled, Purpose::SampledReadOnly]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, keys[1]);
+    }
+
+    /// The cap keeps the bound keys whatever their age, then the newest versions; it counts what it leaves out; equal versions keep a
+    /// fixed order; a cap of zero still keeps the bound keys; a bound key the registry does not hold is simply absent.
+    #[test]
+    fn n20nb_the_cap_keeps_bound_keys_then_the_newest_versions_and_counts_the_rest() {
+        let all: Vec<_> = (1..=6u32).map(|n| nb_published(n, u64::from(n), Purpose::Sampled)).collect();
+        let oldest = all[0].key;
+        let (kept, left) = capped_keys(all.clone(), &[oldest], 4);
+        let order: Vec<_> = kept.iter().map(|entry| entry.version.generation).collect();
+        assert_eq!(order, vec![1, 6, 5, 4], "the bound key leads, then the newest");
+        assert_eq!(left, 2);
+        assert!(kept[0].bound && kept[1..].iter().all(|entry| !entry.bound));
+        // Under the cap nothing is left out and every key is newest first.
+        let (kept, left) = capped_keys(all.clone(), &[], 100);
+        assert_eq!((kept.len(), left), (6, 0));
+        assert_eq!(kept.iter().map(|entry| entry.version.generation).collect::<Vec<_>>(), vec![6, 5, 4, 3, 2, 1]);
+        // Exactly at the cap.
+        assert_eq!(capped_keys(all.clone(), &[], 6).1, 0);
+        assert_eq!(capped_keys(all.clone(), &[], 5).1, 1);
+        // A cap of zero keeps the bound keys only; the same key named twice is kept once; an absent bound key adds nothing.
+        let absent = nb_key(99, Purpose::Sampled);
+        let (kept, left) = capped_keys(all.clone(), &[oldest, oldest, absent], 0);
+        assert_eq!((kept.len(), left), (1, 5));
+        assert_eq!(kept[0].key, oldest);
+        // Bound keys beyond the cap are all kept.
+        let (kept, left) = capped_keys(all.clone(), &[all[0].key, all[1].key, all[2].key], 2);
+        assert_eq!((kept.len(), left), (3, 3));
+        // One publication holding several keys: the same generation orders by purpose and words, the same way on every call.
+        let tied: Vec<_> = [(7, Purpose::Sampled), (3, Purpose::SampledReadOnly), (5, Purpose::Sampled), (4, Purpose::Sampled)]
+            .into_iter().map(|(n, purpose)| nb_published(n, 9, purpose)).collect();
+        let first = capped_keys(tied.clone(), &[], 3);
+        let mut reversed = tied.clone();
+        reversed.reverse();
+        let second = capped_keys(reversed, &[], 3);
+        assert_eq!(first.0.iter().map(|entry| entry.key).collect::<Vec<_>>(), second.0.iter().map(|entry| entry.key).collect::<Vec<_>>());
+        assert_eq!((first.1, second.1), (1, 1));
+    }
+
+    /// An entry that would make the lookup or the selection check refuse the whole draw is left out and counted; an entry no job can
+    /// read is left out without a count; every other entry is projected with its view.
+    #[test]
+    fn n20nb_a_stale_published_entry_is_left_out_so_one_bad_key_cannot_refuse_the_draw() {
+        use ash::vk::Handle;
+        use vk::ImageLayout as L;
+        let declared = L::SHADER_READ_ONLY_OPTIMAL;
+        let info = |n: u64| ViewInfo { image: vk::Image::from_raw(0x100 + n), base: 0x1000 * n, levels: (0, 1), layers: (0, 1), aspect: vk::ImageAspectFlags::COLOR.as_raw(), volume: false };
+        let slot = |index: u32| Slot { binding: nb_sampled_binding().0, index };
+        let mut slot_meta = HashMap::new();
+        let mut view_of = HashMap::new();
+        let mut shadow = HashMap::new();
+        let mut entries = Vec::new();
+        for n in 1..=6u32 {
+            let key = nb_key(n, Purpose::SampledReadOnly);
+            let value = nb_value(n);
+            entries.push((key, nb_version(u64::from(n)), value, Some(VersionId(u64::from(n)))));
+            slot_meta.insert(slot(n), (info(u64::from(n)), declared));
+            view_of.insert(slot(n), vk::ImageView::from_raw(0x200 + u64::from(n)));
+            shadow.insert(key, value);
+        }
+        // 2: no view record for its slot.   3: the image is not in the layout the entry says now.   4: the CPU key table holds another value.
+        view_of.remove(&slot(2));
+        shadow.insert(nb_key(4, Purpose::SampledReadOnly), Value { index: 40, ..nb_value(4) });
+        // 5 is published out of its layout (layout_ok 0) and 7 sits in the null slot: no job can read either, so neither is counted.
+        entries[4].2.layout_ok = 0;
+        entries.push((nb_key(7, Purpose::Sampled), nb_version(7), Value { index: 0, ..nb_value(7) }, Some(VersionId(7))));
+        let actual = |image: vk::Image| if image == vk::Image::from_raw(0x103) { L::GENERAL } else { declared };
+        let table = |key: &Key| shadow.get(key).copied();
+        let found = projectable_keys(entries, &slot_meta, &view_of, &actual, &table, &[], 10);
+        let kept: Vec<_> = found.keys.iter().map(|entry| entry.version.generation).collect();
+        assert_eq!(kept, vec![6, 1], "newest first");
+        assert_eq!(found.stale, 3, "2 has no view, 3 is out of its layout, 4 differs from the key table");
+        assert_eq!(found.capped, 0);
+        // The projected entries carry their concrete view and what it is of.
+        let first = found.keys.iter().find(|entry| entry.version.generation == 1).unwrap();
+        assert_eq!(first.view, Some((vk::ImageView::from_raw(0x201), info(1))));
+        assert_eq!(first.source, Some(VersionId(1)));
+        assert_eq!(first.value, nb_value(1));
+    }
+
+    /// The span a view's pin covers is the view's own levels and layers; a volume's slices are one layer; a sampler has none.
+    #[test]
+    fn n20nb_a_published_view_names_the_span_its_image_pin_covers() {
+        use ash::vk::Handle;
+        let view = |layers, volume| ViewInfo { image: vk::Image::from_raw(0x300), base: 0x8000, levels: (1, 4), layers, aspect: 1, volume };
+        let mut entry = nb_published(1, 1, Purpose::Sampled);
+        entry.view = Some((vk::ImageView::from_raw(0x301), view((2, 5), false)));
+        let span = entry.span().unwrap();
+        assert_eq!((span.base, span.lo, span.hi, span.first, span.count), (0x8000, 1, 4, 2, 5));
+        entry.view = Some((vk::ImageView::from_raw(0x301), view((2, 5), true)));
+        let span = entry.span().unwrap();
+        assert_eq!((span.first, span.count), (0, 1), "a volume has one array layer");
+        entry.view = None;
+        assert!(entry.span().is_none());
     }
 }

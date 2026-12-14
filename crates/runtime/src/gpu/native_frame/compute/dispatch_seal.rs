@@ -981,6 +981,34 @@ pub(super) fn check_indirect_writer<P: EvaluationPolicy>(
     )
 }
 
+/// Pair overlapping reads and a following field reached through a separate
+/// view of the same backing, with the same byte coordinates in that buffer.
+pub(super) fn shares_indirect_record(
+    launch: Option<(GuestRange, BufRef)>, binding: GuestRange, buffer: BufRef,
+) -> bool {
+    let (Some((launch, args)), Ok(end)) = (launch, super::super::resource::checked_end(binding)) else {
+        return false;
+    };
+    let shared = launch.base.max(binding.base);
+    end > launch.base && super::super::resource::checked_end(launch).is_ok_and(|end| end >= binding.base)
+        && args.buffer == buffer.buffer
+        && args.offset.checked_add(shared - launch.base).is_some_and(|offset| {
+            buffer.offset.checked_add(shared - binding.base) == Some(offset)
+        })
+}
+
+#[test]
+fn shared_argument_record_includes_the_next_field_on_the_same_backing() {
+    use ash::vk::{self, Handle};
+    let launch = GuestRange { base: 0x1000, len: 12 };
+    let args = BufRef { buffer: vk::Buffer::from_raw(1), offset: 0x100, len: 12 };
+    let field = GuestRange { base: launch.base + 12, len: 4 };
+    let binding = BufRef { offset: args.offset + 12, len: 4, ..args };
+    assert!(shares_indirect_record(Some((launch, args)), field, binding));
+    assert!(!shares_indirect_record(Some((launch, args)), field, BufRef { buffer: vk::Buffer::from_raw(2), ..binding }));
+    assert!(!shares_indirect_record(Some((launch, args)), field, BufRef { offset: 0, ..binding }));
+}
+
 pub(super) const INDIRECT_PLACEMENT: RowKey<'static> = RowKey {
     family: "wifcomp",
     owner: "compute.rs::what_if_arguments",

@@ -35,6 +35,446 @@ use ash::vk;
 use rdna::translate::ring as rc;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff, RowKey};
 use std::sync::OnceLock;
+use std::sync::Arc;
+use super::compute::{At, GuestRange};
+use super::issue::seam::{Arena, ImageStore};
+use super::resource::{
+    Access, Backing, BindingProof, Content, Dependency, Descriptor, DescriptorTables, Destination,
+    DestinationResolver, Evidence, GeneratedInputs, IndirectRecord, Input, LookupValidation,
+    Operation, Phase, Producer, QueueOrder, Region, Resource, Storage, TableVersion,
+    UnresolvedDestination, VersionId, checked_end,
+};
+use super::issue::seam::{BufRef, Use};
+
+/// The lookup callback supplies the completed result for this exact
+/// occurrence. It must not reread the current value of a reused descriptor.
+pub(super) struct ComputeDestinations<'a> {
+    pub arena: &'a dyn Arena,
+    pub images: &'a dyn ImageStore,
+    /// Revalidate this input's exact producer, version, extent and backing
+    /// against the authoritative history before using a completed result.
+    pub verify_input: Option<&'a dyn Fn(&Input, Access) -> Result<(), &'static str>>,
+    pub completed: Option<&'a dyn Fn(&UnresolvedDestination) -> Result<Descriptor, &'static str>>,
+}
+
+impl DestinationResolver for ComputeDestinations<'_> {
+    fn classify(&self, _at: At, descriptor: &Descriptor) -> Result<Destination, &'static str> {
+        use rdna::analysis::ResKind;
+        if !descriptor.source.written || descriptor.generation == 0 {
+            return Err("destination_descriptor_unproven");
+        }
+        let mark = self.arena.range_mark().ok_or("destination_mapping_unproven")?;
+        if mark.map != descriptor.mark.map
+            || descriptor.words.is_some_and(|r| self.arena.range_unchanged(r, descriptor.mark) != Some(true))
+        {
+            return Err("destination_descriptor_stale");
+        }
+        let (base, size) = match (descriptor.source.kind, descriptor.captured.as_ref()) {
+            (ResKind::Buffer, words) if words.len() == 4 => {
+                let (base, span) = super::ranges::store_buffer_span(&descriptor.source, words);
+                (base, span?.map(|span| span.len))
+            }
+            (ResKind::Global, [lo, hi]) => {
+                // Global pointer bias and alignment have already been resolved.
+                (u64::from(*lo) | u64::from(*hi) << 32, super::compute::global_extent(&descriptor.source))
+            }
+            (ResKind::Image, words) if words.len() == 8 => {
+                let words: &[u32; 8] = words.try_into().map_err(|_| "destination_descriptor_unproven")?;
+                let bytes = super::images::texture_write_span(self.images, words)?;
+                return self.buffer_or_allocation(bytes, false);
+            }
+            _ => return Ok(Destination::Unbounded),
+        };
+        let len = match size {
+            Some(len) => len,
+            None => match self.arena.pointer_extent(base, true) {
+                Ok(len) => len,
+                Err(_) => return Ok(Destination::Unbounded),
+            },
+        };
+        self.buffer_or_allocation(GuestRange { base, len }, size.is_some())
+    }
+
+    fn resolve(&mut self, store: &UnresolvedDestination, reader: Access) -> Result<Destination, &'static str> {
+        let original = store.descriptor.as_ref().ok_or(store.why)?;
+        if store.inputs.is_empty() {
+            return self.classify(store.at, original);
+        }
+        let order = self.arena.queue_order()?;
+        let verify_input = self.verify_input.ok_or(store.why)?;
+        for input in store.inputs.iter() {
+            checked_end(input.bytes)?;
+            let op = input.op.filter(|op| op.at == input.producer).ok_or(store.why)?;
+            if !input.version.is_some_and(|id| id.0 > 0)
+                || order.dependency(op, reader).map_err(|_| store.why)? != Dependency::Ready
+                || order.phase(op.batch).map_err(|_| store.why)? != Phase::Completed
+            {
+                return Err(store.why);
+            }
+            verify_input(input, reader)?;
+        }
+        let descriptor = self.completed.ok_or(store.why)?(store)?;
+        if descriptor.generation != original.generation || descriptor.mark != original.mark
+            || descriptor.program != original.program || descriptor.binding != original.binding
+            || descriptor.words != original.words || !Arc::ptr_eq(&descriptor.source, &original.source)
+        {
+            return Err("destination_descriptor_stale");
+        }
+        for input in store.inputs.iter() {
+            verify_input(input, reader)?;
+        }
+        self.classify(store.at, &descriptor)
+    }
+}
+
+impl ComputeDestinations<'_> {
+    /// Range derivation can prove the bytes of a store without proving that
+    /// the shader would overwrite them. Preserve both the original mapping
+    /// and every virtual alias discovered in the same map generation.
+    pub(super) fn buffer_or_allocation(&self, bytes: GuestRange, exact: bool) -> Result<Destination, &'static str> {
+        let buffer = if exact {
+            self.arena.locate(bytes).ok().map(Resource::Buffer)
+        } else {
+            None
+        };
+        let reach = Region { resource: buffer.unwrap_or(Resource::Host), bytes, rect: None, z: None, samples: None };
+        let Ok(runs) = resident_runs(self.arena, self.images, reach) else {
+            return Ok(Destination::Unbounded);
+        };
+        let Some(aliases) = direct_aliases(self.arena, &runs) else {
+            return Ok(Destination::Unbounded);
+        };
+        Ok(if buffer.is_some() {
+            Destination::Exact { region: reach, runs: runs.into(), aliases: aliases.into() }
+        } else {
+            Destination::Allocation { bounds: bytes, runs: runs.into(), aliases: aliases.into() }
+        })
+    }
+}
+
+pub(super) fn resident_runs(arena: &dyn Arena, images: &dyn ImageStore, reach: Region) -> Result<Vec<Backing>, &'static str> {
+    let end = checked_end(reach.bytes)?;
+    let mut next = reach.bytes.base;
+    let mut runs = Vec::new();
+    images.with_aliases(&mut |aliases| aliases.resident(arena, reach, &mut |piece, backing| {
+        let end_piece = checked_end(piece.bytes)?;
+        if piece.bytes.base != next || end_piece > end {
+            return Err("resource_missing_backing");
+        }
+        next = end_piece;
+        runs.push(backing.clip(piece.bytes)?);
+        Ok(())
+    }))?;
+    if next != end {
+        return Err("resource_missing_backing");
+    }
+    Ok(runs)
+}
+
+fn direct_aliases(arena: &dyn Arena, runs: &[Backing]) -> Option<Vec<Backing>> {
+    use crate::mem::{BackingRun, VmaKind, direct_backing_runs};
+    let (map, maps) = super::ptrext::live_map_snapshot();
+    let mut aliases = Vec::new();
+    for &source in runs {
+        let Storage::Direct(BackingRun { guest, backing, .. }) = source.storage else { return None };
+        if source.mark.map != map {
+            return None;
+        }
+        let end = backing.physical.checked_add(backing.len)?;
+        for row in maps.iter().filter(|row| row.kind == VmaKind::Direct.code()) {
+            let lo = backing.physical.max(row.phys);
+            let hi = end.min(row.phys.checked_add(row.size)?);
+            if lo >= hi {
+                continue;
+            }
+            let base = row.start.checked_add(lo - row.phys)?;
+            if base == guest.checked_add(lo - backing.physical)? {
+                continue;
+            }
+            let limit = base.checked_add(hi - lo)?;
+            let mut next = base;
+            for run in direct_backing_runs(map, &[(base, limit)])? {
+                if run.guest != next || run.backing.lifetime != backing.lifetime
+                    || run.backing.exposure != backing.exposure
+                    || run.backing.physical != lo.checked_add(next - base)?
+                {
+                    return None;
+                }
+                next = run.end();
+                if next > limit {
+                    return None;
+                }
+                aliases.push(Backing { storage: Storage::Direct(run), ..source });
+            }
+            if next != limit {
+                return None;
+            }
+        }
+    }
+    (arena.range_mark()?.map == map).then_some(aliases)
+}
+
+/// Small snapshots from one A inspection. J can check queue dependencies
+/// after the history guard is released.
+#[derive(Clone, Copy)]
+pub(super) struct GeneratedPiece {
+    pub bytes: GuestRange,
+    pub version: VersionId,
+    pub producer: Option<Operation>,
+    pub copied_from: Option<VersionId>,
+}
+
+pub(super) struct ComputeGeneratedInputs<'a> {
+    pub order: &'a dyn QueueOrder,
+    pub pieces: &'a [GeneratedPiece],
+}
+
+/// Called with the exact versions selected for the consuming recording.
+/// Progress or a split invalidates the selection and requires reacquiring
+/// the bindings. A pending change list is never a publication proof.
+pub(super) fn guard_bindings(
+    consumer: Operation,
+    inputs: &[Input],
+    bindings: &[(super::bindless::Key, TableVersion)],
+    order: &dyn QueueOrder,
+    tables: &mut dyn DescriptorTables,
+    validation: &mut dyn LookupValidation,
+) -> Result<BindingProof, &'static str> {
+    let access = Access::Gpu { op: consumer, usage: Use::Read };
+    if consumer.batch.value == 0 {
+        return Err("lookup_invalid_consumer");
+    }
+    for input in inputs {
+        let op = input.op.filter(|op| op.at == input.producer && op.batch.value != 0)
+            .ok_or("lookup_input_unproven")?;
+        if input.version.is_none() {
+            return Err("lookup_input_unproven");
+        }
+        if order.dependency(op, access).map_err(|stop| stop.0)? != Dependency::Ready {
+            return Err("lookup_dependency_pending");
+        }
+    }
+    for &(_, version) in bindings {
+        if version.generation == 0 || version.owner.batch.value == 0
+            || version.dependency(access, order).map_err(|stop| stop.0)? != Dependency::Ready
+        {
+            return Err("lookup_table_dependency_pending");
+        }
+    }
+    let mut versions = Vec::with_capacity(bindings.len());
+    for &(key, version) in bindings {
+        tables.pin(key, version, consumer.batch)?;
+        versions.push(version);
+    }
+    let ticket = validation.guard(consumer, inputs, &versions)?;
+    if ticket.consumer != consumer || ticket.tables.as_ref() != versions.as_slice()
+        || ticket.generation == 0 || ticket.required == 0 || ticket.resolver.batch.value == 0
+    {
+        return Err("lookup_stale_or_invalid");
+    }
+    if order.dependency(ticket.resolver, access).map_err(|stop| stop.0)? != Dependency::Ready {
+        return Err("lookup_dependency_pending");
+    }
+    Ok(BindingProof::Dynamic(ticket))
+}
+
+/// A validated dynamic compare sample uses the form published for the
+/// selected depth image. A prepared shader form must have the same key as
+/// the program about to run.
+pub(super) fn comparison_binding(
+    proof: &BindingProof,
+    result: &super::resource::LookupResult,
+    pair: &super::resource::SamplerPair,
+    selected: super::bindless::Key,
+    image: super::resource::ImageId,
+    view: super::issue::seam::Surface,
+    mapping: [vk::ComponentSwizzle; 4],
+    shader: u64,
+) -> Result<super::bindless::Value, &'static str> {
+    proof.permit(Some(result))?.check(result.ticket.consumer)?;
+    pair.keys()?;
+    if pair.key != selected || pair.image != image || pair.view != view || pair.mapping != mapping
+    {
+        return Err("compare_sampler_view_unresolved");
+    }
+    match pair.comparison {
+        super::resource::Comparison::Native(value) => Ok(value),
+        super::resource::Comparison::Prepared { shader_key, sampler } if shader_key == shader => Ok(sampler),
+        super::resource::Comparison::Prepared { .. } => Err("compare_sampler_gpu_resolved"),
+    }
+}
+
+impl GeneratedInputs for ComputeGeneratedInputs<'_> {
+    fn descriptor_copy(&self, version: VersionId, bytes: GuestRange, reader: Operation) -> Result<Dependency, &'static str> {
+        let end = checked_end(bytes)?;
+        let piece = self.pieces.iter().find(|piece| {
+            piece.version == version && piece.copied_from.is_some()
+                && piece.bytes.base <= bytes.base && checked_end(piece.bytes).is_ok_and(|hi| hi >= end)
+        }).ok_or("descriptor_copy_receipt_missing")?;
+        let producer = piece.producer.ok_or("descriptor_copy_receipt_missing")?;
+        self.order.dependency(producer, Access::Gpu { op: reader, usage: Use::Read })
+            .map_err(|_| "descriptor_copy_unordered")
+    }
+
+    fn arguments(&self, record: &IndirectRecord) -> Result<Dependency, &'static str> {
+        let end = checked_end(record.record)?;
+        let mut next = record.record.base;
+        if record.launch.len != 12 || record.launch.base & 3 != 0
+            || std::iter::once(&record.launch).chain(record.shader_reads.iter())
+                .any(|&read| read.base < next || !checked_end(read).is_ok_and(|hi| hi <= end))
+        {
+            return Err("indirect_args_record_invalid");
+        }
+        if self.pieces.len() != record.pieces.len() {
+            return Err("indirect_args_version_changed");
+        }
+        for (piece, &(bytes, version)) in self.pieces.iter().zip(record.pieces.iter()) {
+            if (piece.bytes, piece.version) != (bytes, version) {
+                return Err("indirect_args_version_changed");
+            }
+            let hi = checked_end(bytes)?;
+            if bytes.base != next || hi > end {
+                return Err("indirect_args_incomplete_record");
+            }
+            next = hi;
+        }
+        if next != end {
+            return Err("indirect_args_incomplete_record");
+        }
+        let overlaps = |a: GuestRange, b: GuestRange| {
+            a.base < b.base + b.len && b.base < a.base + a.len
+        };
+        for piece in self.pieces {
+            let Some(producer) = piece.producer else { continue };
+            let launch = overlaps(piece.bytes, record.launch);
+            for (used, usage) in [
+                (launch, Use::Indirect),
+                (!launch || record.shader_reads.iter().any(|&read| overlaps(piece.bytes, read)), Use::Read),
+            ] {
+                if !used {
+                    continue;
+                }
+                let access = Access::Gpu { op: record.consumer, usage };
+                let dependency = self.order.dependency(producer, access).map_err(|stop| stop.0)?;
+                if dependency != Dependency::Ready {
+                    return Ok(dependency);
+                }
+            }
+        }
+        Ok(Dependency::Ready)
+    }
+}
+
+/// Verify one current version set after all binding preparation. No bytes
+/// are read on the host. A split or unresolved edge invalidates this plan.
+pub(super) fn ordered_indirect(
+    cx: &mut Ctx<'_>, at: At, launch: GuestRange, args: BufRef, shader_bindings: &[(GuestRange, BufRef)],
+) -> Result<BufRef, &'static str> {
+    let arena = cx.io.arena;
+    let visibility = arena.visibility()?;
+    let order = arena.queue_order()?;
+    let consumer = cx.io.rec.write_claims()?.operation(at, 0)?;
+    let mut lo = launch.base;
+    let mut hi = checked_end(launch)?;
+    for &(read, _) in shader_bindings {
+        lo = lo.min(read.base);
+        hi = hi.max(checked_end(read)?);
+    }
+    let record = GuestRange { base: lo, len: hi - lo };
+    let placed = arena.locate(record)?;
+    let access = Access::Gpu { op: consumer, usage: Use::Indirect };
+    let region_of = |bytes: GuestRange| {
+        let offset = placed.offset.checked_add(bytes.base - record.base).ok_or("indirect_args_backing_changed")?;
+        Ok(Region { resource: Resource::Buffer(BufRef { offset, len: bytes.len, ..placed }),
+            bytes, rect: None, z: None, samples: None })
+    };
+    let region = region_of(record)?;
+    let runs = resident_runs(arena, &*cx.images, region)?;
+    if visibility.check(access, region, &runs)? != Dependency::Ready {
+        return Err("indirect_args_dependency_pending");
+    }
+    let launch_runs = argument_backings(launch, &runs)?;
+    let proven = visibility.indirect(consumer, launch, &launch_runs)?;
+    if proven != args {
+        return Err("indirect_args_backing_changed");
+    }
+    for &(read, bound) in shader_bindings {
+        let region = region_of(read)?;
+        if region.resource != Resource::Buffer(bound) {
+            return Err("indirect_args_backing_changed");
+        }
+        let access = Access::Gpu { op: consumer, usage: Use::Read };
+        if visibility.check(access, region, &argument_backings(read, &runs)?)? != Dependency::Ready {
+            return Err("indirect_args_dependency_pending");
+        }
+    }
+    let mut pieces = Vec::new();
+    cx.images.with_history(&mut |history| history.inspect(region, &runs, access, &mut |piece, evidence| {
+        let Evidence::Version(version) = evidence else { return Err("indirect_args_unrun_writer") };
+        if version.content != Content::Plain {
+            return Err("indirect_args_contents_unproven");
+        }
+        let (producer, copied_from) = match &version.producer {
+            Producer::Gpu { write, .. } => (
+                Some(write.declaration().op),
+                (write.declaration().usage == Use::TransferDst).then_some(write.store().origin).flatten(),
+            ),
+            Producer::Host { .. } => (None, None),
+        };
+        pieces.push(GeneratedPiece { bytes: piece.bytes, version: version.id, producer, copied_from });
+        Ok(())
+    }))?;
+    let record = IndirectRecord {
+        consumer, record, launch, shader_reads: shader_bindings.iter().map(|&(read, _)| read).collect(),
+        pieces: pieces.iter().map(|piece| (piece.bytes, piece.version)).collect(),
+    };
+    let inputs = ComputeGeneratedInputs { order, pieces: &pieces };
+    if inputs.arguments(&record)? != Dependency::Ready {
+        return Err("indirect_args_dependency_pending");
+    }
+    cx.images.with_history(&mut |history| {
+        let mut run_index = 0;
+        for piece in &pieces {
+            let mut next = piece.bytes.base;
+            let end = checked_end(piece.bytes)?;
+            while next < end {
+                let &run = runs.get(run_index).ok_or("indirect_args_backing_changed")?;
+                let span = backing_bytes(run);
+                let edge = checked_end(span)?;
+                if span.base > next || edge <= next {
+                    return Err("indirect_args_backing_changed");
+                }
+                let hi = edge.min(end);
+                let bytes = GuestRange { base: next, len: hi - next };
+                history.revalidate(piece.version, region_of(bytes)?, run.clip(bytes)?, access)?;
+                next = hi;
+                run_index += usize::from(hi == edge);
+            }
+        }
+        for piece in &pieces {
+            history.retain(piece.version, consumer.batch)?;
+        }
+        Ok(())
+    })?;
+    Ok(proven)
+}
+
+pub(super) fn backing_bytes(run: Backing) -> GuestRange {
+    match run.storage {
+        Storage::Direct(r) => GuestRange { base: r.guest, len: r.backing.len },
+        Storage::Owned { bytes, .. } => bytes,
+    }
+}
+
+fn argument_backings(read: GuestRange, runs: &[Backing]) -> Result<Vec<Backing>, &'static str> {
+    let end = checked_end(read)?;
+    runs.iter().filter_map(|&run| {
+        let bytes = backing_bytes(run);
+        let base = bytes.base.max(read.base);
+        let end = (bytes.base + bytes.len).min(end);
+        (base < end).then(|| run.clip(GuestRange { base, len: end - base }))
+    }).collect()
+}
 
 pub mod refusal {
     /// The resolver kernel's pipeline could not be made, or the device has no buffer addresses.
@@ -304,8 +744,9 @@ impl Kind {
 /// The key purposes a T# lookup tries, in order (`bindless::Purpose` values; 0 ends the list): a read-only sampled view in
 /// `SHADER_READ_ONLY_OPTIMAL`, then one in `GENERAL`, then a depth read.
 pub const IMAGE_PURPOSES: [u8; 3] = [super::bindless::Purpose::SampledReadOnly as u8, super::bindless::Purpose::Sampled as u8, super::bindless::Purpose::DepthRead as u8];
-/// An S# lookup: a plain sampler or a compare sampler.
-pub const SAMPLER_PURPOSES: [u8; 3] = [super::bindless::Purpose::Sampler as u8, super::bindless::Purpose::CompareSampler as u8, 0];
+/// An ordinary sample needs the ordinary key. Comparison selection must
+/// first validate the paired view and the exact comparison operation.
+pub const SAMPLER_PURPOSES: [u8; 3] = [super::bindless::Purpose::Sampler as u8, 0, 0];
 
 /// A resource of a draw's stage whose descriptor words a shader of the frame wrote: the words as chains, resolved on the device
 /// into the stage's bind block (the draw knows where it is, and the stored program's binding of the resource).
@@ -454,7 +895,7 @@ impl Job {
 
     pub(super) fn runtime_sampler(&mut self) {
         debug_assert_eq!(self.kind, Kind::Sampler);
-        self.purposes = [SAMPLER_PURPOSES[0], 0, 0];
+        self.purposes = SAMPLER_PURPOSES;
         self.flags = rdna::kernels::JOB_FLAG_RUNTIME_PAIR;
     }
 
@@ -1407,7 +1848,6 @@ impl Drop for Resolver {
 // The replay's want rows and the strict check after the fence
 // ---------------------------------------------------------------------------------------------
 
-use super::compute::At;
 use super::issue::seam::{Ctx, Hole, Unrun};
 use super::ring::{FencedResolverUses, RING_TAINTS_AFTER, UseEntry};
 use parking_lot::Mutex;

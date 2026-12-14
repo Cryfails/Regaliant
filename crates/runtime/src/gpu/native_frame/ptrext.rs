@@ -79,16 +79,20 @@ thread_local! {
 /// [`map_run_extent`] over the live kernel table (`mem::map_snapshot`, one pass under the table's lock, taken again only when
 /// `MAP_GEN` moved since this thread's last lookup).
 pub fn live_map_extent(base: u64, write: bool) -> Result<u64, &'static str> {
+    let (_, recs) = live_map_snapshot();
+    map_run_extent(&recs, base, write)
+}
+
+pub(super) fn live_map_snapshot() -> (u64, std::sync::Arc<Vec<MapRec>>) {
     let generation = crate::mem::MAP_GEN.load(Ordering::Acquire);
-    let recs = LIVE_MAPS.with(|c| {
+    LIVE_MAPS.with(|c| {
         let mut c = c.borrow_mut();
         if c.0 != generation {
             let (g, recs) = crate::mem::map_snapshot();
             *c = (g, std::sync::Arc::new(recs));
         }
-        c.1.clone()
-    });
-    map_run_extent(&recs, base, write)
+        (c.0, c.1.clone())
+    })
 }
 
 /// What a pointer is bound as: its length (whole dwords) and the cut that ended it below the map run, if one did.
@@ -98,10 +102,43 @@ pub struct PointerBind {
     pub cut: Option<&'static str>,
 }
 
+/// Apply J's decision to the exact failed lookup before rebuilding the
+/// binding. A finished effect does not validate the old address or extent.
+pub(super) fn pending_pointer(
+    arena: &dyn Arena,
+    reader: super::resource::Operation,
+    request: GuestRange,
+    blocked: super::submit::pending::ReadRefusal,
+) -> Result<super::resource::Dependency, &'static str> {
+    use super::resource::{Access, Dependency};
+    use super::issue::seam::Use;
+    let access = Access::Gpu { op: reader, usage: Use::Read };
+    arena.queue_order()?.pending_word(access, request, blocked)
+        .map(|dependency| if dependency == Dependency::Ready { Dependency::Retry } else { dependency })
+        .map_err(|stop| stop.0)
+}
+
 /// The bytes an unproven pointer at `base` is bound as (see the module text). `device_cap`: the device's storage-range limit when the
 /// range is bound as a storage descriptor, None when it is read by address (the VkBuffer behind it, the arena run, is the limit).
 #[track_caller]
 pub fn pointer_extent(arena: &dyn Arena, images: &dyn ImageStore, base: u64, write: bool, device_cap: Option<u64>) -> Result<PointerBind, &'static str> {
+    pointer_extent_with(arena, images, base, write, device_cap, |_| {})
+}
+
+/// A dispatch keeps the queue's exact pending-effect receipt for J. Other
+/// extent users only query the backing and cannot replace that receipt.
+#[track_caller]
+pub(super) fn dispatch_pointer_extent(arena: &dyn Arena, images: &dyn ImageStore, base: u64, write: bool) -> Result<PointerBind, &'static str> {
+    pointer_extent_with(arena, images, base, write, None, |range| {
+        let _ = arena.locate_dispatch_buffer(range);
+    })
+}
+
+#[track_caller]
+fn pointer_extent_with(
+    arena: &dyn Arena, images: &dyn ImageStore, base: u64, write: bool,
+    device_cap: Option<u64>, capture_pending: impl Fn(GuestRange),
+) -> Result<PointerBind, &'static str> {
     let map_len = arena.pointer_extent(base, write)?;
     let mut len = map_len;
     let mut cut = None;
@@ -126,7 +163,7 @@ pub fn pointer_extent(arena: &dyn Arena, images: &dyn ImageStore, base: u64, wri
     cut_at(&mut len, SHADER_LEN_MAX, name::GLOBAL_EXTENT_OVER_4G);
     len &= !3;
     let probe_len = len;
-    let (run, arena_refusal) = arena_run(arena, base, probe_len);
+    let (run, arena_refusal) = arena_run(arena, base, probe_len, capture_pending)?;
     cut_at(&mut len, run, name::ARENA_GAP);
     if let Some(why) = cut && first_cut(why) {
         let caller = std::panic::Location::caller();
@@ -150,19 +187,32 @@ struct ArenaRefusal {
 
 /// The longest whole-dword length up to `len` that the arena holds as one device run from `base`. When cut, retain the
 /// locate answers for the full request and the smallest refused prefix, one dword longer than the returned length.
-fn arena_run(arena: &dyn Arena, base: u64, len: u64) -> (u64, Option<ArenaRefusal>) {
+fn arena_run(
+    arena: &dyn Arena, base: u64, len: u64, capture_pending: impl Fn(GuestRange),
+) -> Result<(u64, Option<ArenaRefusal>), &'static str> {
+    use super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT;
     if len == 0 {
-        return (0, None);
+        return Ok((0, None));
     }
     let Err(full) = arena.locate(GuestRange { base, len }) else {
-        return (len, None);
+        return Ok((len, None));
     };
+    // A queued label can have mapped memory on both sides. Its current
+    // visibility says nothing about the physical end of this binding.
+    if full == GPU_READ_OF_PENDING_CP_EFFECT {
+        capture_pending(GuestRange { base, len });
+        return Err(full);
+    }
     let mut edge = full;
     let (mut lo, mut hi) = (0u64, len / 4);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         match arena.locate(GuestRange { base, len: mid * 4 }) {
             Ok(_) => lo = mid,
+            Err(GPU_READ_OF_PENDING_CP_EFFECT) => {
+                capture_pending(GuestRange { base, len: mid * 4 });
+                return Err(GPU_READ_OF_PENDING_CP_EFFECT);
+            }
             Err(why) => {
                 hi = mid - 1;
                 edge = why;
@@ -170,7 +220,7 @@ fn arena_run(arena: &dyn Arena, base: u64, len: u64) -> (u64, Option<ArenaRefusa
         }
     }
     let bound = lo * 4;
-    (bound, (bound < len).then_some(ArenaRefusal { full, edge }))
+    Ok((bound, (bound < len).then_some(ArenaRefusal { full, edge })))
 }
 
 /// The process's count of each cut (the report's named lines: a cut is never silent).
@@ -257,14 +307,14 @@ mod tests {
 
     #[test]
     fn ptrext_preserves_full_and_first_refused_dword() {
-        struct RefusedTail(MapArena);
+        struct RefusedTail(MapArena, &'static str);
 
         impl Arena for RefusedTail {
             fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
                 if r.len >= 0x40 {
                     return Err("import_refused");
                 }
-                self.0.locate(r).map_err(|_| "pending_cp_effect")
+                self.0.locate(r).map_err(|_| self.1)
             }
 
             fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
@@ -277,15 +327,23 @@ mod tests {
         }
 
         let base = 0x1000;
-        let arena = RefusedTail(MapArena { recs: None, run: (base, base + 0x10), image: None });
+        let arena = RefusedTail(MapArena { recs: None, run: (base, base + 0x10), image: None }, "ordinary_gap");
         assert_eq!(
-            arena_run(&arena, base, 0x40),
-            (0x10, Some(ArenaRefusal { full: "import_refused", edge: "pending_cp_effect" }))
+            arena_run(&arena, base, 0x40, |_| panic!("ordinary gap")),
+            Ok((0x10, Some(ArenaRefusal { full: "import_refused", edge: "ordinary_gap" })))
         );
-        assert_eq!(arena_run(&arena, base, 0x10), (0x10, None));
+        assert_eq!(arena_run(&arena, base, 0x10, |_| panic!("mapped")), Ok((0x10, None)));
         assert_eq!(
-            arena_run(&arena, base + 0x10, 0x4),
-            (0, Some(ArenaRefusal { full: "pending_cp_effect", edge: "pending_cp_effect" }))
+            arena_run(&arena, base + 0x10, 0x4, |_| panic!("ordinary gap")),
+            Ok((0, Some(ArenaRefusal { full: "ordinary_gap", edge: "ordinary_gap" })))
         );
+        let pending = crate::gpu::native_frame::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT;
+        let arena = RefusedTail(arena.0, pending);
+        let blocked = std::cell::Cell::new(None);
+        assert_eq!(arena_run(&arena, base, 0x40, |r| blocked.set(Some(r))), Err(pending));
+        assert_eq!(blocked.get(), Some(GuestRange { base, len: 0x20 }));
+        assert_eq!(arena_run(&arena, base, 0x20, |r| blocked.set(Some(r))), Err(pending));
+        assert_eq!(blocked.get(), Some(GuestRange { base, len: 0x20 }));
+        assert_eq!(arena_run(&arena, base, 0x10, |_| panic!("mapped")), Ok((0x10, None)));
     }
 }

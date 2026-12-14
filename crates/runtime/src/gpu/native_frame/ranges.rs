@@ -164,6 +164,16 @@ pub(super) fn guest_range(base: u64, len: u64) -> Result<GuestRange, &'static st
     guest_range_with(base, len, ())
 }
 
+/// Use the same V# rules as the compute binding, including the raw scalar
+/// form and scalar address alignment. The span is possible store reach.
+pub(super) fn store_buffer_span(res: &Resource, words: &[u32]) -> (u64, Result<Option<GuestRange>, &'static str>) {
+    let v = if res.scalar { Vsharp::decode(words) } else { Vsharp::decode_bound(words) };
+    let base = if res.scalar { v.base & !3 } else { v.base };
+    let reach = super::compute::buffer_range(&v, res, true, true)
+        .and_then(|size| size.map(|len| guest_range(base, len)).transpose());
+    (base, reach)
+}
+
 pub(super) fn guest_range_with(base: u64, len: u64, watch: impl Watch) -> Result<GuestRange, &'static str> {
     if !guest_address(base, watch) || !guest_length(base, len, watch) {
         return Err("buffer_range_out_of_address_space");

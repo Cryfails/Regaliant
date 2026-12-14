@@ -91,12 +91,16 @@ impl Route {
     }
 }
 
-/// The route a fallback name gives: `Dense` for each of [`FALLBACKS`], `Normal` for no name and for any other (a note or a value name never
-/// sends an image here).
+/// The route a fallback name gives: `Dense` for each of [`FALLBACKS`] and for `attempt::PRT_VOLUME_VIEW2D_DENSE` (a volume the game views as 2D: not a
+/// device fallback, so not in the list the device tests enumerate), `Normal` for no name and for any other (a note or a value name never sends an image here).
 pub fn route_of(fallback: Option<&str>) -> Route {
-    match fallback.and_then(|n| FALLBACKS.iter().find(|f| **f == n)) {
-        Some(f) => Route::Dense(f),
-        None => Route::Normal,
+    use super::attempt::PRT_VOLUME_VIEW2D_DENSE;
+    match fallback {
+        Some(n) if n == PRT_VOLUME_VIEW2D_DENSE => Route::Dense(PRT_VOLUME_VIEW2D_DENSE),
+        _ => match fallback.and_then(|n| FALLBACKS.iter().find(|f| **f == n)) {
+            Some(f) => Route::Dense(f),
+            None => Route::Normal,
+        },
     }
 }
 

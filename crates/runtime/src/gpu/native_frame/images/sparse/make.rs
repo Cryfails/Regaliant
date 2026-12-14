@@ -260,13 +260,19 @@ pub struct State {
     pub retiring: HashMap<vk::Image, u64>,
     /// Sparse images a build made and could not fill, and the bind value their unbinds wait for: destroyed once the timeline passes it.
     pub discarded: Vec<(vk::Image, u64)>,
+    /// The guest bases of volumes the game viewed as 2D (the T# history `attempt::volume_view2d_dense` reads): a volume made there takes the dense route.
+    viewed_2d: std::collections::BTreeSet<u64>,
 }
+
+/// The most volume bases `State::note_volume_viewed_2d` keeps (a game has a handful of volumes): past it a base is not kept and its volume keeps the
+/// creation rule's answer, so the set cannot grow with a long session.
+pub const VIEWED_2D_CAP: usize = 256;
 
 impl State {
     #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn assert_cold(&self) {
-        let Self { host, lane, pending, records, next, notes, carry, memo, made, retiring, discarded } = self;
-        assert!(host.is_none() && lane.is_none() && pending.is_none() && carry.is_none() && notes.is_empty());
+        let Self { host, lane, pending, records, next, notes, carry, memo, made, retiring, discarded, viewed_2d } = self;
+        assert!(host.is_none() && lane.is_none() && pending.is_none() && carry.is_none() && notes.is_empty() && viewed_2d.is_empty());
         assert_eq!((records.capacity(), memo.capacity(), retiring.capacity(), discarded.capacity()), (0, 0, 0, 0));
         assert_eq!((*next, *made), (0, 0));
     }
@@ -274,6 +280,16 @@ impl State {
     /// The binder is attached: an image can be made sparse. (A device that offers nothing sparse never reaches the probe: [`check_offer`] names it.)
     pub fn attached(&self) -> bool {
         self.host.is_some()
+    }
+    /// The game viewed the volume at `base` as 2D (see `viewed_2d`).
+    pub fn note_volume_viewed_2d(&mut self, base: u64) {
+        if self.viewed_2d.len() < VIEWED_2D_CAP {
+            self.viewed_2d.insert(base);
+        }
+    }
+    /// Whether the volume at `base` was viewed as 2D.
+    pub fn volume_viewed_2d(&self, base: u64) -> bool {
+        self.viewed_2d.contains(&base)
     }
     pub fn note(&mut self, why: &'static str) {
         *self.notes.entry(why).or_insert(0) += 1;

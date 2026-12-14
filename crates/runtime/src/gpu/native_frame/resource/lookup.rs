@@ -110,6 +110,25 @@ pub(crate) trait LookupValidation {
     fn result(&self, ticket: &LookupTicket) -> Result<&LookupResult, &'static str>;
 }
 
+impl LookupValidation for LookupResult {
+    fn guard(
+        &mut self,
+        _: Operation,
+        _: &[Input],
+        _: &[TableVersion],
+    ) -> Result<LookupTicket, &'static str> {
+        Err("lookup_guard_unavailable")
+    }
+
+    fn result(&self, ticket: &LookupTicket) -> Result<&LookupResult, &'static str> {
+        if &self.ticket == ticket {
+            Ok(self)
+        } else {
+            Err("lookup_ticket_mismatch")
+        }
+    }
+}
+
 /// B checks this for every recorded piece. J requires the same permit
 /// for CPU effects plus actual completion. No allocation for static work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

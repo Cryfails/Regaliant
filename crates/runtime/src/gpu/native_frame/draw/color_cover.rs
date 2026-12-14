@@ -168,7 +168,15 @@ pub(in crate::gpu::native_frame) fn draw_facts<'a>(
     if tgt.layered.is_some() || !state.extra.is_empty() || out.is_none_or(|w| w & (3 << 18) != 0) {
         return Err(name::LAYERED);
     }
-    if state.samples.as_raw() != tgt.raster.samples {
+    let samples = tgt.raster.samples;
+    if !matches!(samples, 1 | 2 | 4 | 8 | 16 | 32 | 64) || state.samples.as_raw() != samples {
+        return Err(name::SAMPLES);
+    }
+    let all = if samples == 64 { u64::MAX } else { (1u64 << samples) - 1 };
+    let enabled = u64::from(state.sample_mask[0]) | (u64::from(state.sample_mask[1]) << 32);
+    // Nonuniform quad masks are applied in the prepared fragment form. Its
+    // fixed-function mask is all ones even when some fragments lose samples.
+    if enabled & all != all || super::super::pastate::aa_masks_differ(regs, samples) {
         return Err(name::SAMPLES);
     }
     // The registers `ColorSelect` reads must be written: CB_TARGET_MASK, CB_SHADER_MASK, SPI_SHADER_COL_FORMAT.
@@ -367,6 +375,7 @@ mod tests {
     fn state() -> EmitState {
         let mut s = EmitState::default();
         s.samples = vk::SampleCountFlags::TYPE_1;
+        s.sample_mask = [!0; 2];
         s.colors[0].write_mask = vk::ColorComponentFlags::RGBA;
         s
     }
@@ -432,6 +441,10 @@ mod tests {
     fn row_baseline_a_full_covering_draw_is_proved_and_nothing_else_is() {
         let p = Rig::new(RGBA16F).run();
         assert_eq!((p.overwrite, p.draw, p.slots), (Overwrite { slots: 1, cover: AREA }, name::PROVED, [None; 8]));
+        let mut quad = Rig::new(RGBA16F);
+        set(&mut quad.regs, 0x28C38, 0xffff_fffe);
+        set(&mut quad.regs, 0x28C3C, !0);
+        assert_eq!(quad.why(), Some(name::SAMPLES));
         // No bound uncleared slot: nothing is asked of the cover.
         let r = Rig::new(RGBA16F);
         let d = Draw { regs: &r.regs, state: &r.state, tgt: &r.tgt, sel: ColorSelect::of(&r.regs, 0xFF), pixel: None, writes_sample_mask: false, tainted: false, needed: AREA };

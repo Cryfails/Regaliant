@@ -6,6 +6,26 @@ use crate::gpu::native_frame::targets::{Targets, ctx};
 use crate::gpu::native_pass::direct::part::EmitState;
 use ash::vk;
 
+/// A storage destination only needs its old texels if the bound stage
+/// reads them. A write-only descriptor still proves no initialization.
+pub(super) fn storage_load(read: bool) -> super::super::resource::Coverage {
+    use super::super::resource::Coverage;
+    if read { Coverage::Whole } else { Coverage::None }
+}
+
+/// Both sampled and storage consumers use the requested view's mip origin.
+/// A sampled view may reach the whole range. A storage view binds one level.
+pub(super) fn image_levels(t: &crate::gpu::desc::Tsharp, uses: Option<super::ImageUses>) -> (u32, u32) {
+    use super::super::images::{view_base_level, view_range};
+    if let Some(uses) = uses {
+        let (lo, hi) = view_range(t);
+        uses.reach.levels(lo, hi, t.min_lod)
+    } else {
+        let level = view_base_level(t);
+        (level, level)
+    }
+}
+
 /// Why a draw reads a target's old contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {

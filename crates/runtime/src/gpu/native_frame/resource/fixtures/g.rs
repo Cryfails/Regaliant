@@ -9,3 +9,23 @@ fn partial_color_coverage() {
 fn accepted_without_draw() {
     super::super::super::draw::tests::package_g_accepted_without_draw();
 }
+
+#[test]
+fn lighting_graphics_outputs() {
+    super::super::super::draw::tests::package_g_lighting_outputs();
+}
+
+#[test]
+fn multiple_output_receipt_graphics() {
+    super::super::super::draw::tests::package_g_both_color_outputs();
+}
+
+#[test]
+fn positive_graphics_lookup() {
+    super::super::super::draw::tests::package_g_positive_lookup();
+}
+
+#[test]
+fn graphics_alternative_controls() {
+    super::super::super::draw::tests::package_g_alternative_controls();
+}

@@ -82,3 +82,154 @@ fn wave3_alternate_interface() {
     assert_eq!(out.mrt_mask, 1);
     assert!(spec.ps_inputs[0].by_presence().is_none());
 }
+
+#[test]
+#[ignore = "requires the installed game bundles via DS_R4_GAME"]
+fn ordered_skybox_registrations() {
+    use crate::gpu::native_frame::{
+        compute::{GuestRange, Lookup}, draw::{Instance, refusal}, issue::seam::{Arena, BufRef},
+        regs::{Regs, Space}, stagedecode::{GraphicsRegistration, GraphicsRegistrations, pixel_attributes_read},
+    };
+
+    struct Executable(u64, Vec<u32>);
+    impl Arena for Executable {
+        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err("fixture_has_no_device") }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        fn read(&self, range: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            if range.base != self.0 || range.len != (4 * self.1.len()) as u64 || range.len != out.len() as u64 {
+                return Err("fixture_range_unread");
+            }
+            for (dest, word) in out.chunks_exact_mut(4).zip(&self.1) {
+                dest.copy_from_slice(&word.to_le_bytes());
+            }
+            Ok(())
+        }
+    }
+
+    let game = std::path::PathBuf::from(std::env::var_os("DS_R4_GAME").expect("DS_R4_GAME"));
+    let [rejected, genuine, skybox, no_inputs] = wholetool::skybox_fixture_stages(&game);
+    let register = |program, number, (words, record): (Vec<u32>, Vec<u8>)| {
+        let lookup = Lookup::Registered { number, size: 4 * words.len() };
+        let code = GraphicsRegistration::read_code(&Executable(program, words), program, lookup).unwrap();
+        let object = StageObject::Found {
+            header: program + 0x800, kind: record[0x1a], instance: Instance::NoSlot, slot_check: Ok(None),
+        };
+        GraphicsRegistration { program, lookup, code, object, record: Some(Ok(record.into())) }
+    };
+    // Two successive registrations reuse the vertex program and object addresses.
+    let wrong = register(0x1000, 1, rejected);
+    let correct = register(0x1000, 3, genuine);
+    let skybox = register(0x2000, 2, skybox);
+    let control = register(0x2000, 4, no_inputs);
+    assert!(pixel_attributes_read(&skybox.code.insts).unwrap().contains(&0));
+    assert!(pixel_attributes_read(&control.code.insts).unwrap().is_empty());
+    let mut regs = Regs::new();
+    regs.set(Space::Sh, 0xc8, 0x10); // SPI_SHADER_PGM_LO_ES
+    regs.set(Space::Sh, 0x8, 0x20); // SPI_SHADER_PGM_LO_PS
+    regs.set(Space::Ctx, 0x1b6, 2); // pm12ci L12403-12404
+    regs.set(Space::Ctx, 0x191, 0);
+    regs.set(Space::Ctx, 0x192, 1);
+    let pair = |vertex: &GraphicsRegistration, pixel: &GraphicsRegistration| GraphicsRegistrations {
+        vertex: vertex.clone(), pixel: Some(pixel.clone()),
+    };
+    let mut book = Book::default();
+    let rejected = pair(&wrong, &skybox);
+    assert_eq!(book.ordered_interface_fixture(&regs, &rejected).unwrap_err(), semantic::ABSENT);
+    let genuine = pair(&correct, &skybox);
+    let mut packaged_regs = regs.clone();
+    packaged_regs.set(Space::Ctx, 0x1b6, 1); // The packaged pixel header declares one interpolant.
+    let (chosen, inputs) = book.ordered_interface_fixture(&packaged_regs, &genuine).unwrap();
+    assert_eq!(chosen, 0xfead_de51_6e0d_3696);
+    assert!(inputs[0].constant().is_none());
+    let mut control_regs = regs.clone();
+    control_regs.set(Space::Ctx, 0x1b6, 0);
+    let (chosen, _) = book.ordered_interface_fixture(&control_regs, &pair(&wrong, &control)).unwrap();
+    assert_eq!(chosen, 0xba65_51e3_2f0d_7b49);
+    // The retained draw still refuses after both addresses and the cached header revisions have been reused.
+    assert_eq!(book.ordered_interface_fixture(&regs, &rejected).unwrap_err(), semantic::ABSENT);
+    let mut missing_header = genuine.clone();
+    missing_header.vertex.record = None;
+    assert_eq!(book.ordered_interface_fixture(&regs, &missing_header).unwrap_err(), refusal::SHADER_HEADER_UNREAD);
+    regs.set(Space::Sh, 0xc8, 0x30);
+    assert_eq!(book.ordered_interface_fixture(&regs, &genuine).unwrap_err(), refusal::SHADER_HEADER_PROGRAM_DIFFERS);
+}
+
+#[test]
+fn ordered_form_retry() {
+    use crate::gpu::native_frame::forms::{
+        self, CopyRequest, Form, FormKey, FormRequest, FormRetry, FormRetryResult, FormService, PendingForm, RectRequest,
+    };
+    use parking_lot::{Condvar, Mutex};
+    use rdna::kernels::plane_copy::{CopyKernel, Plane};
+    use std::{collections::VecDeque, sync::Arc};
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let on_head = Arc::clone(&gate);
+    let store = FormService::with_every_builder(
+        Arc::new(move |key, _, base| {
+            if key.pixel == 1 {
+                let mut open = on_head.0.lock();
+                while !*open { on_head.1.wait(&mut open); }
+            }
+            if key.pixel == 5 { Err("fixture_form_refused") } else { Ok(base.clone()) }
+        }),
+        Arc::new(|_, _, base| Ok(base.clone())),
+        Arc::new(|_, _, base| Ok(base.clone())),
+        Arc::new(|_, _, base, _| Ok(base.clone())),
+        false,
+    );
+    let src = forms::tests::exporting(Default::default());
+    let base = forms::tests::base();
+    let graphics = |pixel| FormRequest {
+        key: FormKey {
+            vertex: src.code.hash, pixel, instance_slot: None, shared: None, rt: None,
+            classes: FormKey::pack([(0, 1)]), dual: false, out: Default::default(), generated: false,
+            pa: Default::default(), swz: [0; 8], kinds: 0, fold: None,
+        },
+        src: &src, base: &base, vertex: None, stored: None,
+    };
+    let rect = RectRequest { vertex: &src, ps_in_mask: 1, bary: None, provoking_last: false, base: &base };
+    let copy = CopyRequest {
+        vertex: &src, rect: false, kernel: CopyKernel { plane: Plane::Depth, ms: false, arrayed: false, float32_exact: false },
+        pa: Default::default(), provoking_last: false, shared: None, rt: None, stored: None, base: &base,
+    };
+    let head_key = PendingForm::Graphics(graphics(1).key);
+    let rect_key = PendingForm::Rectangle(rect.key());
+    let copy_key = PendingForm::Copy(copy.key());
+    let last_key = PendingForm::Graphics(graphics(2).key);
+    // Prepare two followers ahead of the head. Their readiness does not grant permission to issue them.
+    assert!(matches!(store.preflight_rect(&rect), Form::Ready(_)));
+    assert!(matches!(store.preflight_copy(&copy), Form::Ready(_)));
+    let queued_head = store.lookup(&graphics(1));
+    let queued_last = store.lookup(&graphics(2));
+    store.require_prepared();
+    // Each entry retains the original command position and words as one value.
+    let originals = [(1, [17, 22]), (2, [8, 3]), (3, [7, 9]), (4, [4, 3])];
+    let mut stream = VecDeque::from([
+        FormRetry::new(originals[0], head_key), FormRetry::new(originals[1], rect_key),
+        FormRetry::new(originals[2], copy_key), FormRetry::new(originals[3], last_key),
+    ]);
+    let head = stream.pop_front().unwrap().resume(&store, false);
+    *gate.0.lock() = true;
+    gate.1.notify_all();
+
+    assert!(matches!(queued_head, Form::Pending));
+    assert!(matches!(queued_last, Form::Pending));
+    let FormRetryResult::Waiting(head) = head else { panic!("oldest command must wait for its own form") };
+    stream.push_front(head);
+    let mut recorded = Vec::new();
+    while let Some(command) = stream.pop_front() {
+        match command.resume(&store, true) {
+            FormRetryResult::Ready(command) => recorded.push(command),
+            FormRetryResult::Refused(_, why) => panic!("unexpected refusal {why}"),
+            FormRetryResult::Waiting(_) => panic!("the exact worker result should resolve"),
+        }
+    }
+    assert_eq!(recorded, originals);
+    let missing = FormRetry::new(originals[3], PendingForm::Graphics(graphics(3).key));
+    assert!(matches!(missing.resume(&store, true), FormRetryResult::Refused(_, forms::refusal::UNPREPARED)));
+    assert!(matches!(store.preflight(&graphics(5)), Form::Refused("fixture_form_refused")));
+    let refused = FormRetry::new(originals[3], PendingForm::Graphics(graphics(5).key));
+    assert!(matches!(refused.resume(&store, true), FormRetryResult::Refused(command, "fixture_form_refused") if command == originals[3]));
+    assert_eq!(store.counts(), (4, 1, 2));
+}

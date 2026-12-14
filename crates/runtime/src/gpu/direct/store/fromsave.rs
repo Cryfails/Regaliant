@@ -299,7 +299,12 @@ const PA_CL_VS_OUT_CNTL_PAIR: u32 = 0x207;
 /// default. Append each missing SPI_PS_INPUT_CNTL_<i> to the pixel header from the draw's
 /// registers. The primitive tail must be present as raw words even with both semantic arrays.
 /// Returns how many pairs were added.
-fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Result<usize, &'static str> {
+///
+/// `cover`: the number of interpolants the record must hold for the pixel code (0: the draw's own count, as every record before the
+/// registers' interface of `register_interface`). An interpolant the pixel code reads past the draw's NUM_INTERP is never set up by the
+/// hardware (nothing writes it); the record gives it the constant of its own SPI_PS_INPUT_CNTL_n DEFAULT_VAL (OFFSET 0x20, the
+/// register's DEFAULT_VAL bits 9:8, the register as the draw's state holds it), and its NUM_INTERP counts it.
+fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32, cover: u32) -> Result<usize, &'static str> {
     let header = &mut ps.header;
     let cx = usize::from(*header.get(0x1b).ok_or("pixel_header")?);
     let pairs = header.get(0x1e..0x1e + 8 * cx).ok_or("pixel_header")?.to_vec();
@@ -310,7 +315,7 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
     };
     // The registers are what the draw ran with. Counts can be set by the draw's interface
     // (RADV emits NUM_PRIM_INTERP here on GFX10.3); unrelated bits must agree with the header.
-    let declared = ctx(SPI_PS_IN_CONTROL);
+    let mut declared = ctx(SPI_PS_IN_CONTROL);
     let primitive_count = pixel_primitive_input_count(declared);
     let header_word = match value(SPI_PS_IN_CONTROL) {
         (Some(word), None) => word,
@@ -368,6 +373,25 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
             }
         }
     }
+    // The interpolants the pixel code reads past the draw's count (`cover`): each is the constant of its register's DEFAULT_VAL. With
+    // per-primitive inputs the vertex inputs and the tail are two arrays and none is added (the caller keeps its refusal).
+    if primitive_count == 0 && cover > count {
+        if cover > 32 {
+            return Err(PS_IN_CONTROL_COUNT);
+        }
+        for index in count..cover {
+            let reg = 0x20 | ctx(SPI_PS_INPUT_CNTL_0 + index) & (3 << 8);
+            match value(SPI_PS_INPUT_CNTL_0 + index) {
+                (Some(registered), None) if registered == reg => {}
+                (Some(_), _) => return Err("ps_input_control_differs"),
+                (None, _) => {
+                    added.extend_from_slice(&(SPI_PS_INPUT_CNTL_0 + index).to_le_bytes());
+                    added.extend_from_slice(&reg.to_le_bytes());
+                }
+            }
+        }
+        declared = declared & !PS_VERTEX_INPUT_COUNT_MASK | cover;
+    }
     let n = added.len() / 8;
     let new_count = u8::try_from(cx + n).map_err(|_| "pixel_header")?;
     let at = 0x1e + 8 * cx;
@@ -378,6 +402,59 @@ fn controls_from_registers(ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32) -> Re
         header[slot + 4..slot + 8].copy_from_slice(&(declared & !PS_IN_CONTROL_NO_EFFECT | header_word & PS_IN_CONTROL_NO_EFFECT).to_le_bytes());
     }
     Ok(n)
+}
+
+/// Whether a refusal of the game's mapping is one the registers' interface answers (L13f): the two names of a pixel input the mapping cannot
+/// supply, `ps_input_semantic_absent` and `pixel_input_control`. Every other name (`pixel_input_differs` among them: a producer the vertex
+/// stage has and the draw's control reads differently) stays a refusal.
+pub(super) fn register_interface_reason(name: &str) -> bool {
+    name == rdna::translate::semantic::ABSENT || name == super::tool::PIXEL_INPUT_CONTROL
+}
+
+/// A vertex header without its semantic arrays: the stage kind byte is 0 (no arrays, as the header of a stage with no shader object has)
+/// and the output words are gone, so the pair is made from the draw's own SPI_PS_INPUT_CNTL registers (`declared_pixel_controls` has no
+/// outputs and the pixel header's registered pairs decide). Every register pair of the header stays. Only the vertex kind has the form.
+fn drop_vertex_semantics(header: &mut Vec<u8>) -> Result<(), &'static str> {
+    if header.get(0x1a) != Some(&2) {
+        return Err("vertex_header");
+    }
+    let pairs = usize::from(header[0x1b]) + usize::from(*header.get(0x1c).ok_or("vertex_header")?);
+    let end = 0x1e + 8 * pairs;
+    if header.len() < end {
+        return Err("vertex_header");
+    }
+    header.truncate(end);
+    header[0x1a] = 0;
+    header[0x16] = 0;
+    header[0x17] = 0;
+    Ok(())
+}
+
+/// The registers' interface of a draw the game's own mapping cannot explain (L13f). SPI_PS_INPUT_CNTL_n is what the hardware ran with, and
+/// a pixel input whose parameter no vertex export writes has no value the game's vertex stage gave: the pair gives it the constant of that
+/// register's DEFAULT_VAL (0 to 3: 0,0,0,0 / 0,0,0,1 / 1,1,1,0 / 1,1,1,1; RDNA 2 register reference, SPI_PS_INPUT_CNTL_n), which is what
+/// `tool::linked_pixel_controls` does for every input of a vertex stage with no semantic arrays (`semantic::linked_inputs` and its raw
+/// branch). The vertex stage's semantic arrays are dropped (`drop_vertex_semantics`) so that branch decides; the pixel stage's header gets
+/// the draw's controls as raw pairs (`controls_from_registers`), and every interpolant the pixel code reads past the draw's count a constant
+/// pair of its own register's DEFAULT_VAL (the code's own reads decide how many: `pixel_attributes_read`; without that proof the pixel
+/// header's declared words do). Returns how many pairs were added.
+///
+/// What it takes only where the game's mapping refused (`register_interface_reason`): a draw the mapping accepts keeps its key. The pair
+/// is a new key: a store built before this has no entry for it (the whole-game store is rebuilt, or the entry is made on the first draw).
+/// Refused still, with the name the mapping gave: a control of a form the translator has no input for (`ps_input_of`: OFFSET 0x20 with
+/// FLAT_SHADE and a DEFAULT_VAL of 1 to 3, a word no source defines), a passthrough input whose parameter nothing writes (the per-vertex raw
+/// value of an unwritten slot has no DEFAULT_VAL form), an input the draw's FP16 bits or per-primitive tail change, and a pair whose own
+/// header registers differ from the draw's.
+pub(super) fn register_interface(
+    vs: &mut StageRecord, ps: &mut StageRecord, ctx: &dyn Fn(u32) -> u32, read: Option<&BTreeSet<u32>>,
+) -> Result<usize, &'static str> {
+    use super::super::store_id::recorded_semantics;
+    let words = recorded_semantics(&ps.header).map_or(0, |words| words.len());
+    let cover = read.map_or(words, |attrs| attrs.last().map_or(0, |&last| last as usize + 1));
+    let cover = u32::try_from(cover).map_err(|_| PS_IN_CONTROL_COUNT)?;
+    let added = controls_from_registers(ps, ctx, cover)?;
+    drop_vertex_semantics(&mut vs.header)?;
+    Ok(added)
 }
 
 /// Record the proven draw-time zero primitive export count when the vertex header lacks the
@@ -638,12 +715,21 @@ fn record_of(
             }
             record_primitive_producer(&mut vs_record, ctx(SPI_VS_OUT_CONFIG))?;
         }
-        controls = controls_from_registers(record, ctx)?;
+        controls = controls_from_registers(record, ctx, 0)?;
     }
-    if let (Some(stage), Some(record)) = (ps, ps_record.as_ref()) {
+    if let (Some(stage), Some(record)) = (ps, ps_record.as_mut()) {
         let read = crate::gpu::native_frame::stagedecode::pixel_attributes_read(stage.prepared.insts());
-        super::tool::check_draw_interface(&vs_record.header, &record.header, read.as_ref(),
-            pixel_input_total(ctx(SPI_PS_IN_CONTROL)), |i| ctx(SPI_PS_INPUT_CNTL_0 + i))?;
+        let checked = super::tool::check_draw_interface(&vs_record.header, &record.header, read.as_ref(),
+            pixel_input_total(ctx(SPI_PS_IN_CONTROL)), |i| ctx(SPI_PS_INPUT_CNTL_0 + i));
+        if let Err(name) = checked {
+            // L13f: the game's mapping cannot give this draw's inputs (they have no producer in the vertex stage's words, or the pixel code
+            // reads one past the draw's count). The draw is built on its own registers: each input the vertex stage does not write is the
+            // constant of the register's DEFAULT_VAL (`register_interface`). Every other refusal keeps its name.
+            if has_primitive_inputs || !register_interface_reason(name) {
+                return Err(name);
+            }
+            controls = register_interface(&mut vs_record, record, ctx, read.as_ref()).map_err(|_| name)?;
+        }
     }
     let push = push_fits(&[vs.prepared.output()].into_iter().chain(ps.map(|ps| ps.prepared.output())).collect::<Vec<_>>());
     let (flags, sgpr_pc, bindings) = super::layout::layout_out_for(vs.prepared.spec().stage, (vs.prepared.output(), vs.prepared.spec().bindless), ps.map(|ps| (ps.prepared.output(), ps.prepared.spec().bindless)), push);
@@ -933,7 +1019,7 @@ mod tests {
         let count = 1 | 1 << 9;
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 7)]);
         let regs = [(SPI_PS_IN_CONTROL, count), (SPI_PS_INPUT_CNTL_0, 7), (SPI_PS_INPUT_CNTL_0 + 1, 0x220)];
-        assert_eq!(controls_from_registers(&mut ps, &registers(&regs)), Ok(1));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&regs), 0), Ok(1));
         assert_eq!(recorded_ps_input_raw_controls(&ps.header), Ok(Some(vec![Some(7), Some(0x220)])));
         assert_eq!(recorded_ps_input_controls(&ps.header).unwrap()[1].default, Some(2));
 
@@ -947,10 +1033,10 @@ mod tests {
         let mut ps = pixel_stage(count, &[]);
         let original = ps.header.clone();
         let regs = [(SPI_PS_IN_CONTROL, count), (SPI_PS_INPUT_CNTL_0 + 1, 3)];
-        assert_eq!(controls_from_registers(&mut ps, &registers(&regs)), Err(PRIM_INTERP_PRODUCER_UNSUPPORTED));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&regs), 0), Err(PRIM_INTERP_PRODUCER_UNSUPPORTED));
         assert_eq!(ps.header, original);
         let regs = [(SPI_PS_IN_CONTROL, 2 | 31 << 9)];
-        assert_eq!(controls_from_registers(&mut ps, &registers(&regs)), Err(PS_IN_CONTROL_COUNT));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&regs), 0), Err(PS_IN_CONTROL_COUNT));
     }
 
     fn registers(values: &[(u32, u32)]) -> impl Fn(u32) -> u32 + '_ {
@@ -1259,7 +1345,7 @@ mod tests {
     fn controls_missing_from_the_header_come_from_the_draws_registers() {
         let mut ps = pixel_stage(1, &[]);
         let regs = registers(&[(SPI_PS_IN_CONTROL, 2), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10), (SPI_PS_INPUT_CNTL_0 + 1, 1)]);
-        assert_eq!(controls_from_registers(&mut ps, &regs), Ok(2));
+        assert_eq!(controls_from_registers(&mut ps, &regs, 0), Ok(2));
         assert_eq!(ps.header[0x1b], 4);
         let inputs = recorded_ps_input_controls(&ps.header).unwrap();
         assert_eq!(inputs.len(), 2);
@@ -1270,22 +1356,22 @@ mod tests {
     #[test]
     fn a_register_count_of_zero_declares_no_inputs() {
         let mut ps = pixel_stage(1, &[]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[])), Ok(0));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[]), 0), Ok(0));
         assert_eq!(recorded_ps_input_controls(&ps.header).unwrap().len(), 0);
     }
 
     #[test]
     fn other_differences_between_header_and_registers_refuse_by_name() {
         let mut ps = pixel_stage(1, &[]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | 1 << 15)])), Err("ps_in_control_differs"));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | 1 << 15)]), 0), Err("ps_in_control_differs"));
         let mut ps = pixel_stage(1, &[]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 19)])), Err("ps_input_control_bits"), "FP16_INTERP_MODE has no form");
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 19)]), 0), Err("ps_input_control_bits"), "FP16_INTERP_MODE has no form");
         let mut ps = pixel_stage(1, &[]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 25)])), Err("ps_input_control_bits"), "ATTR1_VALID has no form");
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 1 << 25)]), 0), Err("ps_input_control_bits"), "ATTR1_VALID has no form");
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3)])), Err("ps_input_control_differs"));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3)]), 0), Err("ps_input_control_differs"));
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2)])), Ok(0));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2)]), 0), Ok(0));
     }
 
     #[test]
@@ -1294,20 +1380,20 @@ mod tests {
         // does not, and a header pair that differs only in them is the same pair. Where it must change nothing: FP16 and ATTR1_VALID still refuse.
         let noise = PS_INPUT_CNTL_NO_EFFECT;
         let mut ps = pixel_stage(1, &[]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | PS_IN_CONTROL_NO_EFFECT), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10 | noise)])), Ok(1));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1 | PS_IN_CONTROL_NO_EFFECT), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10 | noise)]), 0), Ok(1));
         let mut clean = pixel_stage(1, &[]);
         assert_eq!(controls_from_registers(&mut clean, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | 1 << 10)])), Ok(1));
         assert_eq!(recorded_ps_input_raw_controls(&ps.header), recorded_ps_input_raw_controls(&clean.header), "the pair holds no no-effect bit");
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2 | noise)])), Ok(0));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2 | noise)]), 0), Ok(0));
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2 | noise)]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2)])), Ok(0));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 2)]), 0), Ok(0));
         let mut ps = pixel_stage(1, &[(SPI_PS_INPUT_CNTL_0, 2)]);
-        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | noise)])), Err("ps_input_control_differs"));
+        assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, 3 | noise)]), 0), Err("ps_input_control_differs"));
         // A passthrough input (OFFSET bit 5 with a parameter) depends on ROTATE_PC_PTR, which a record drops: refused by name, with or without it.
         for word in [0x21 | 1 << 10, 0x21 | 1 << 10 | 1 << 11, 0x3f, 0x20 | 1 << 10] {
             let mut ps = pixel_stage(1, &[]);
-            assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, word)])), Err("ps_input_passthrough_unrecorded"), "{word:#x}");
+            assert_eq!(controls_from_registers(&mut ps, &registers(&[(SPI_PS_IN_CONTROL, 1), (SPI_PS_INPUT_CNTL_0, word)]), 0), Err("ps_input_passthrough_unrecorded"), "{word:#x}");
         }
     }
 

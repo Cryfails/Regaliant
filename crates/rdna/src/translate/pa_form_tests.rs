@@ -77,7 +77,9 @@ fn covpa2v2_pa_form_default_is_byte_identical() {
         assert_eq!(PaForm::from_bits(form.bits()), Some(form));
     }
     assert_eq!(PaForm::from_bits(0x40), None);
-    assert_eq!(PaForm::from_bits(1 << 12), None);
+    assert_eq!(PaForm::from_bits(1 << 16), None);
+    assert_eq!(PaForm::from_bits(9 << 12), None);
+    assert_eq!(PaForm::from_bits(1 << 12), Some(PaForm { stencil_bit: Some(0), ..PaForm::default() }));
     // (A word that names the default form is not one a stored spec writes.)
     let words = format!("{} j0", stored.to_words());
     assert_eq!(Spec::from_words(&words), None);

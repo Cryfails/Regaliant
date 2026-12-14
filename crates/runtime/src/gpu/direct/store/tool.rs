@@ -577,12 +577,15 @@ pub(crate) fn linked_pixel_controls(
             if input.constant().is_some() || read.as_ref().is_some_and(|attrs| !attrs.contains(&(i as u32))) {
                 continue;
             }
-            if u32::from(input.param) >= locations {
-                return Err(semantic::OVER_LOCATIONS.into());
-            }
+            // An input whose parameter no export writes is the constant of its DEFAULT_VAL and takes no Location, whatever its parameter
+            // number is (the raw interface's Location limit is for the parameters the vertex stage does write).
             if exports >> input.param & 1 == 0 {
                 let Some(&Some(default)) = absent.get(i) else { return Err(semantic::ABSENT.into()) };
                 *input = rdna::translate::PsInput { param: 0, flat: input.flat, default: Some(default) };
+                continue;
+            }
+            if u32::from(input.param) >= locations {
+                return Err(semantic::OVER_LOCATIONS.into());
             }
         }
         Vec::new()
@@ -2500,6 +2503,125 @@ mod tests {
         // Without the pixel code reading the attribute, a control that reads an undeclared parameter is still accepted as before.
         let unread = [].into_iter().collect();
         assert_eq!(super::check_draw_interface(&interface_header(2, &[]), &interface_header(1, &[7 | 1 << 28]), Some(&unread), 1, |_| 0), Ok(()));
+    }
+
+    /// L13f: a draw the game's own mapping cannot explain is built on its registers. The registers are the identity the game writes for slots
+    /// its mapping did not fill (`agc::interpolant_mapping`: slot i reads parameter i), the pixel stage declares five inputs of semantics the
+    /// vertex stage lacks (three of them flat), the vertex stage's code exports no parameter. The mapping refuses it by name
+    /// (`ps_input_semantic_absent`: a declared parameter or a flat bit differs; `pixel_input_control`: the code reads an interpolant past the
+    /// draw's count); the registers' interface gives every input the vertex stage does not write the constant of its register's DEFAULT_VAL,
+    /// for every value of the field, and the interpolants past the draw's count the constant of their own register. Must change nothing: a draw the
+    /// mapping accepts is not built this way, and the other names (a producer that disagrees, a per-primitive tail, a form no input has) keep
+    /// their refusal.
+    #[test]
+    fn a_draw_the_mapping_cannot_explain_is_built_on_its_registers_with_default_val_constants() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        use rdna::translate::{PsInput, semantic};
+        use super::super::fromsave::{register_interface, register_interface_reason};
+        // v_interp_mov_f32 v5, p0, attr<n>.w for attributes 0 and 2; exp mrt0 v5; s_endpgm.
+        let intrp = |attr: u32| 0xc816_0302u32 | attr << 10;
+        let build = |vs_words: &[u32]| {
+            let mut capture = captured_ps(vec![intrp(0), intrp(2), 0xf800_1801, 5, 0xbf81_0000], 0, 4, false, 0);
+            // Semantics 20 to 24, the last three flat (bit 22 of the input word), as a material pixel stage declares them.
+            let words: Vec<u32> = (0..5u32).map(|i| 20 + i | if i >= 2 { 1 << 22 } else { 0 }).collect();
+            let ps = capture.ps.as_mut().unwrap();
+            ps.header[0x1e + 8 + 4] |= 5; // SPI_PS_IN_CONTROL.NUM_INTERP = 5
+            ps.header[0x1a] = 1;
+            ps.header[0x10..0x14].copy_from_slice(&5u32.to_le_bytes());
+            ps.header.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+            capture.vs.header[0x1a] = 2;
+            capture.vs.header[0x16..0x18].copy_from_slice(&(vs_words.len() as u16).to_le_bytes());
+            capture.vs.header.extend(vs_words.iter().flat_map(|word| word.to_le_bytes()));
+            capture
+        };
+        let read: std::collections::BTreeSet<u32> = [0, 2].into_iter().collect();
+        // The registers of a draw of `count` interpolants: SPI_PS_IN_CONTROL (wave32, as the header) and SPI_PS_INPUT_CNTL_0.. as given.
+        let regs = |count: u32, controls: &[u32]| -> Vec<(u32, u32)> {
+            let mut regs = vec![(0x1b6u32, 1 << 15 | count)];
+            regs.extend(controls.iter().enumerate().map(|(i, &control)| (0x191 + i as u32, control)));
+            regs
+        };
+        let value = |regs: &Vec<(u32, u32)>, index: u32| regs.iter().find(|(register, _)| *register == index).map_or(0, |(_, value)| *value);
+
+        // Five inputs, the registers the identity; the vertex stage declares semantic 7 as parameter 0 (declared, never exported).
+        let draw = regs(5, &[0, 1, 2, 3, 4]);
+        let mut program = build(&[0x0000_0007]);
+        assert_eq!(super::check_draw_interface(&program.vs.header, &program.ps.as_ref().unwrap().header, Some(&read), 5, |i| value(&draw, 0x191 + i)),
+            Err(semantic::ABSENT));
+        assert!(register_interface_reason(semantic::ABSENT) && register_interface_reason(PIXEL_INPUT_CONTROL));
+        // The names that stay refusals.
+        for other in [PIXEL_INPUT_DIFFERS, "stencil_export_unsupported", "ps_input_control_bits", "store_miss", ""] {
+            assert!(!register_interface_reason(other), "{other:?}");
+        }
+        let ctx = |index: u32| value(&draw, index);
+        assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, Some(&read)), Ok(5));
+        assert_eq!(program.vs.header[0x1a], 0, "the vertex stage's semantic arrays are gone: the registers decide");
+        assert_eq!(recorded_semantics_len(&program.vs.header), None);
+        let canon = canonical_program(program).unwrap();
+        let inputs = canon.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs;
+        assert_eq!(inputs.len(), 5);
+        // The two inputs the code reads are the constant of their register's DEFAULT_VAL (0): parameter 0 and 2 are written by no export.
+        let zero = PsInput { param: 0, flat: false, default: Some(0) };
+        assert_eq!((inputs[0], inputs[2]), (zero, zero));
+        assert_eq!(canon.vs.key_spec().unwrap().out_semantics, []);
+
+        // Every value of DEFAULT_VAL of the register, whatever its OFFSET (the stale register of a slot may read any parameter).
+        let mut keys = Vec::new();
+        for default in 0..4u32 {
+            for offset in [2u32, 9, 31] {
+                let draw = regs(5, &[0, 1, offset | default << 8, 3, 4]);
+                let ctx = |index: u32| value(&draw, index);
+                let mut program = build(&[0x0000_0007]);
+                assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, Some(&read)), Ok(5));
+                let canon = canonical_program(program).unwrap();
+                let inputs = canon.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs;
+                assert_eq!(inputs[2], PsInput { param: 0, flat: false, default: Some(default as u8) }, "{default} {offset}");
+                keys.push((default, canon.ps.as_ref().unwrap().spec.clone()));
+            }
+        }
+        // Four DEFAULT_VAL values are four stage keys (the constant is in the pair's key), three offsets of one value are one.
+        keys.sort();
+        keys.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        assert_eq!(keys.len(), 4);
+
+        // Two interpolants only (SPI_PS_IN_CONTROL.NUM_INTERP = 2, the identity of slots 0 and 1) while the code reads attribute 2: the mapping
+        // says `pixel_input_control` (a vertex stage that declares nothing, so the first inputs pass).
+        for stale in [0u32, 3 | 2 << 8, 0x7f | 1 << 25] {
+            let draw = regs(2, &[0, 1, stale]);
+            let mut program = build(&[]);
+            assert_eq!(super::check_draw_interface(&program.vs.header, &program.ps.as_ref().unwrap().header, Some(&read), 2, |i| value(&draw, 0x191 + i)),
+                Err(PIXEL_INPUT_CONTROL));
+            let ctx = |index: u32| value(&draw, index);
+            // The code reads attribute 2: the record covers three interpolants, the third a constant of register 2's DEFAULT_VAL bits.
+            assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, Some(&read)), Ok(3));
+            let header = &program.ps.as_ref().unwrap().header;
+            assert_eq!(super::super::super::store_id::recorded_ps_in_control(header).unwrap() & 0x3f, 3);
+            let canon = canonical_program(program).unwrap();
+            let inputs = canon.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs;
+            assert_eq!(inputs.len(), 3);
+            assert_eq!(inputs[2], PsInput { param: 0, flat: false, default: Some(((stale >> 8) & 3) as u8) }, "{stale:#x}");
+            assert_eq!(inputs[0], zero);
+        }
+        // Without the proof of what the code reads, the header's own five words bound the record.
+        let draw = regs(2, &[0, 1]);
+        let ctx = |index: u32| value(&draw, index);
+        let mut program = build(&[]);
+        assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, None), Ok(5));
+        assert_eq!(canonical_program(program).unwrap().ps.unwrap().key_spec().unwrap().ps_inputs.len(), 5);
+
+        // A control the translator has no input form for (FP16 bits) is refused by the registers' interface, and the caller keeps the mapping's name.
+        let draw = regs(5, &[0, 1 << 19, 2, 3, 4]);
+        let ctx = |index: u32| value(&draw, index);
+        let mut program = build(&[0x0000_0007]);
+        assert_eq!(register_interface(&mut program.vs, program.ps.as_mut().unwrap(), &ctx, Some(&read)), Err("ps_input_control_bits"));
+        // A draw the mapping accepts (the vertex stage declares the input's semantic, the control reads its parameter) is not touched: no refusal to answer.
+        let program = build(&[0x0000_0014]);
+        let draw = regs(5, &[0, 1, 2 | 1 << 10, 3 | 1 << 10, 4 | 1 << 10]);
+        assert_eq!(super::check_draw_interface(&program.vs.header, &program.ps.as_ref().unwrap().header, Some(&read), 5, |i| value(&draw, 0x191 + i)), Ok(()));
+    }
+
+    fn recorded_semantics_len(header: &[u8]) -> Option<usize> {
+        super::super::super::store_id::recorded_semantics(header).map(|words| words.len())
     }
 
     #[test]

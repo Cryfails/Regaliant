@@ -7912,10 +7912,16 @@ pub(super) fn export_target(target: u32) -> ExportTarget {
 /// extension and no `StencilRefReplacingEXT` mode (the runtime sets it only for a draw whose stencil test reads no exported value;
 /// Vulkan: the exported value "will be used as the stencil reference value used in stencil testing", so nothing reads it). The
 /// export is noted in `T::stencil_dropped` for the early-fragment-test decision. The depth and the mask are emitted as before.
+///
+/// With `PaForm::stencil_bit` (one bit pass of a stencil export, a device without the extension) the stencil value is kept as a value and not
+/// an output, and the fragment is discarded (`OpKill`) where bit `b` of it is clear, for the active lanes. The export has a stencil channel
+/// or the form changes nothing (the runtime builds it only for a program whose registers export one).
 fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word) -> R<()> {
     let en = ins.exp_en();
     let (u, f) = (tr.t.u32, tr.t.f32);
     let (mut depth, mut stencil, mut mask): (Option<Word>, Option<Word>, Option<Word>) = (None, None, None);
+    // `PaForm::stencil_bit`: the stencil value is read for the discard below and is no output of the module (the export counts as present).
+    let bit_pass = tr.spec.pa_form.stencil_bit;
     if ins.exp_compr() {
         // Valid EN for a compressed export: 0x0, 0x3, 0xC, 0xF (guide, Table 56): [0] enables VSRC0, [2] enables VSRC1.
         if !decisions::packed_export(&mut tr.emission, Some(ins.pc), en) {
@@ -7923,7 +7929,7 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
             return Ok(());
         }
         if en & 3 != 0 {
-            if tr.spec.stencil_dropped {
+            if tr.spec.stencil_dropped && bit_pass.is_none() {
                 tr.stencil_dropped = true;
             } else {
                 let x = tr.to_u(vals[0])?;
@@ -7944,7 +7950,7 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
             depth = Some(tr.to_f(vals[0])?);
         }
         if en & 2 != 0 {
-            if tr.spec.stencil_dropped {
+            if tr.spec.stencil_dropped && bit_pass.is_none() {
                 tr.stencil_dropped = true;
             } else {
                 stencil = Some(tr.to_u(vals[1])?);
@@ -7971,6 +7977,25 @@ fn mrtz<H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst, vals: &[Word], act: Word
                 ok(tr.b.store(elem, alpha, None, []))
             })?;
         }
+    }
+    if let (Some(bit), Some(value)) = (bit_pass, stencil) {
+        // One bit pass of a stencil export (`PaForm::stencil_bit`): the fragment whose exported value has the bit clear is discarded, so the
+        // pass's fixed-function REPLACE under the write mask of that bit stores 1 only for the fragments that export 1 there. The export itself
+        // is no output (no capability, no extension, no `FragStencilRefEXT`): the module is the dropped module plus this discard.
+        tr.stencil_dropped = true;
+        stencil = None;
+        let bit_mask = tr.u(1u32 << (bit & 7));
+        let and = e(tr.b.bitwise_and(u, None, value, bit_mask))?;
+        let zero = tr.u(0);
+        let clear = e(tr.b.i_equal(tr.t.bool_, None, and, zero))?;
+        let kill_if = e(tr.b.logical_and(tr.t.bool_, None, act, clear))?;
+        let (merge, kill) = (tr.b.id(), tr.b.id());
+        ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+        ok(tr.b.branch_conditional(kill_if, kill, merge, []))?;
+        e(tr.b.begin_block(Some(kill)))?;
+        super::pops_end(tr)?;
+        ok(tr.b.kill())?;
+        e(tr.b.begin_block(Some(merge)))?;
     }
     if let Some(d) = depth {
         let var = match tr.out_depth {

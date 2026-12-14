@@ -1710,6 +1710,12 @@ pub struct PaForm {
     pub xy_clip: bool,
     /// Pixel: every perspective barycentric input is the linear one and every interpolated input is `NoPerspective`.
     pub persp_off: bool,
+    /// Pixel: the module of one bit pass of a stencil export (the runtime's `StencilBitPlan`, on a device without VK_EXT_shader_stencil_export). The Z
+    /// export's stencil value is not an output (as with `Spec::stencil_dropped`, which the pass module has too), and a fragment whose exported value has
+    /// bit `b` (0 to 7) clear is discarded (`OpKill`), so the pass's fixed-function stencil store (REPLACE of 0xFF under the write mask `1 << b`) reaches
+    /// only the fragments that export that bit as 1. `None` (the default): the export is declared or dropped as `Spec::stencil_dropped` says. Held in
+    /// the word as `b + 1` in bits 12 to 15. A form field and not a `Spec` field because every other `Spec` literal of the runtime names each field.
+    pub stencil_bit: Option<u8>,
 }
 
 impl PaForm {
@@ -1740,10 +1746,16 @@ impl PaForm {
     /// The form as one word (the spec's words), and back.
     pub fn bits(self) -> u32 {
         u32::from(self.ucp) | u32::from(self.prog_near) << 8 | u32::from(self.xform) << 9 | u32::from(self.xy_clip) << 10 | u32::from(self.persp_off) << 11
+            | u32::from(self.stencil_bit.map_or(0, |bit| (bit & 7) + 1)) << 12
     }
 
+    /// The form of a word of `bits`; None for a word `bits` never writes (bit 6, a bit above 15, a stencil code above 8).
     pub fn from_bits(w: u32) -> Option<PaForm> {
-        (w >> 12 == 0 && w & 0x40 == 0).then(|| PaForm { ucp: w as u8, prog_near: w >> 8 & 1 != 0, xform: w >> 9 & 1 != 0, xy_clip: w >> 10 & 1 != 0, persp_off: w >> 11 & 1 != 0 })
+        let stencil = (w >> 12) & 0xF;
+        (w >> 16 == 0 && w & 0x40 == 0 && stencil <= 8).then(|| PaForm {
+            ucp: w as u8, prog_near: w >> 8 & 1 != 0, xform: w >> 9 & 1 != 0, xy_clip: w >> 10 & 1 != 0, persp_off: w >> 11 & 1 != 0,
+            stencil_bit: (stencil as u8).checked_sub(1),
+        })
     }
 }
 
@@ -12849,6 +12861,79 @@ mod tests {
         let dropped = translate(&code, &plan, &spec).unwrap();
         assert_eq!(kept.spirv, dropped.spirv);
         assert!(execution_modes(&dropped.spirv).contains(&EARLY_FRAGMENT_TESTS));
+    }
+
+    /// `PaForm::stencil_bit` (L13a, one bit pass of a stencil export on a device without VK_EXT_shader_stencil_export): the module declares no stencil export
+    /// (no capability, extension, `FragStencilRefEXT` or `StencilRefReplacing`), discards (`OpKill`) the active fragments whose exported value has the bit
+    /// clear, and keeps the depth and the mask; each of the eight bits is its own module; a program with no stencil channel is the same module with the form
+    /// on and off; the form is part of the spec's words only when set, and reads back; the early-test decision is the dropped form's.
+    #[test]
+    fn a_stencil_bit_pass_discards_where_the_exported_bit_is_clear_and_declares_no_export() {
+        const STENCIL_REF_REPLACING: u32 = 5027;
+        let module = |en: u32, compr: bool, bit: Option<u8>, dropped: bool| {
+            let words = [0xF800_0000 | (8 << 4) | en | (u32::from(compr) << 10) | (1 << 11), 0x0302_0100, 0xBF81_0000];
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 2, 0);
+            let mut spec = ps_spec(&[]);
+            spec.stencil_dropped = dropped;
+            spec.pa_form = PaForm { stencil_bit: bit, ..PaForm::default() };
+            let out = translate(&code, &plan, &spec).unwrap();
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            let mut loader = rspirv::dr::Loader::new();
+            rspirv::binary::parse_words(&out.spirv, &mut loader).unwrap();
+            let m = loader.module();
+            let kills = m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).filter(|i| i.class.opcode == spirv::Op::Kill).count();
+            let stencil_ref = m.annotations.iter().filter(|i| i.class.opcode == spirv::Op::Decorate
+                && i.operands.iter().any(|o| matches!(o, rspirv::dr::Operand::BuiltIn(x) if *x == spirv::BuiltIn::FragStencilRefEXT))).count();
+            let cap = m.capabilities.iter().any(|c| matches!(c.operands.first(), Some(rspirv::dr::Operand::Capability(spirv::Capability::StencilExportEXT))));
+            let modes = execution_modes(&out.spirv);
+            (out.spirv.clone(), kills, stencil_ref, cap, modes)
+        };
+        for (en, compr) in [(0x2, false), (0x3, false), (0x6, false), (0x7, false), (0x3, true), (0xF, true)] {
+            let (dropped, d_kills, d_ref, d_cap, d_modes) = module(en, compr, None, true);
+            assert_eq!((d_kills, d_ref, d_cap), (0, 0, false), "dropped EN {en:#x} compr {compr}");
+            let mut seen = vec![dropped.clone()];
+            for bit in 0..8u8 {
+                // With and without `stencil_dropped`: the form is the dropped module plus the discard either way.
+                let (a, kills, stencil_ref, cap, modes) = module(en, compr, Some(bit), true);
+                let (b, ..) = module(en, compr, Some(bit), false);
+                assert_eq!((kills, stencil_ref, cap), (1, 0, false), "bit {bit} EN {en:#x} compr {compr}");
+                assert_eq!(a, b);
+                assert!(!modes.contains(&STENCIL_REF_REPLACING) && modes == d_modes, "{modes:?} {d_modes:?}");
+                assert!(!seen.contains(&a), "bit {bit}: its own module");
+                seen.push(a);
+            }
+        }
+        // No stencil channel (depth only, mask only, a compressed export with only the mask): the form changes nothing.
+        for (en, compr) in [(0x1, false), (0x4, false), (0xC, true)] {
+            for bit in [0u8, 7] {
+                assert_eq!(module(en, compr, None, true), module(en, compr, Some(bit), true), "EN {en:#x} compr {compr}");
+            }
+        }
+        // The word: nothing for the default, a code of `bit + 1` in bits 12 to 15 otherwise, read back; a word `bits` never writes is no form.
+        let plain = ps_spec(&[]);
+        assert!(!plain.to_words().split_whitespace().any(|w| w.starts_with('j')));
+        for bit in 0..8u8 {
+            for form in [PaForm { stencil_bit: Some(bit), ..PaForm::default() }, PaForm { persp_off: true, stencil_bit: Some(bit), ..PaForm::default() }] {
+                assert_eq!(form.bits() >> 12, u32::from(bit) + 1);
+                assert_eq!(PaForm::from_bits(form.bits()), Some(form));
+                let mut spec = ps_spec(&[]);
+                spec.pa_form = form;
+                assert_eq!(Spec::from_words(&spec.to_words()).unwrap().pa_form, form);
+                let mut other = spec.clone();
+                other.pa_form.stencil_bit = None;
+                assert_ne!(spec.to_words(), other.to_words());
+            }
+        }
+        assert_eq!(PaForm::default().bits(), 0);
+        for bad in [9u32 << 12, 0xF << 12, 1 << 16, 0x40] {
+            assert_eq!(PaForm::from_bits(bad), None, "{bad:#x}");
+        }
+        // The hash covers it, and the default form's hash is the stored form's.
+        let hash_of = |spec: &Spec| { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); spec.hash(&mut h); h.finish() };
+        let mut on = ps_spec(&[]);
+        on.pa_form.stencil_bit = Some(3);
+        assert_ne!(hash_of(&on), hash_of(&plain));
     }
 
     /// Module facts of a translation: (builtin decorations of `b`, capability named, extension named, execution modes).

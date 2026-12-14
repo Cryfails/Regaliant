@@ -1465,19 +1465,148 @@ pub(super) fn admit_depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation
     rdna::consume_decision!(P, evaluation, "draw.depth.form.admission", attachment)
 }
 
-/// The module form a draw needs of a pixel program that exports a stencil value (`stencil_export::decide`): `Keep` for every draw the export
-/// does not reach (the stored form serves it), else the verdict of the registers. Gates: the stencil test runs, a program bit of DB_SHADER_CONTROL
-/// (bit 1 or 2) says the program exports, and the stencil state reads the reference (`stencil_consumed`). A few ANDs per draw decode.
-pub(in crate::gpu) fn stencil_export_form(regs: &Regs, modes: &Modes, facts: &DsFacts, has_depth: bool, stencil: bool) -> Result<stencil_export::Form, &'static str> {
+/// The words `stencil_export::decide` reads, or None for a draw the export does not reach: the stencil test runs, a program bit of
+/// DB_SHADER_CONTROL (bit 1 or 2) says the program exports, and the stencil state reads the reference (`stencil_consumed`).
+fn stencil_export_words(regs: &Regs, facts: &DsFacts, has_depth: bool, stencil: bool) -> Option<stencil_export::Words> {
     let shader_control = ctx(regs, 0x2880C);
     if !(facts.s_test && shader_control & 6 != 0 && stencil_consumed(ctx(regs, 0x28800), stencil_control(regs))) {
-        return Ok(stencil_export::Form::Keep);
+        return None;
     }
     let dctl = ctx(regs, 0x28800);
     // The draw's own words for `drawstate::stencil` (`draw::record`): the bounds bit from the planes bound.
     let stencil_dctl = (dctl & !(1 << 3)) | (u32::from(tests_can_reject_of(dctl, has_depth, stencil).bounds) << 3);
-    let words = stencil_export::Words { shader_control, dctl: stencil_dctl, sctl: stencil_control(regs), refm: facts.refm, refm_bf: facts.refm_bf, z_test: facts.z_test };
+    Some(stencil_export::Words { shader_control, dctl: stencil_dctl, sctl: stencil_control(regs), refm: facts.refm, refm_bf: facts.refm_bf, z_test: facts.z_test })
+}
+
+/// The module form a draw needs of a pixel program that exports a stencil value (`stencil_export::decide`): `Keep` for every draw the export
+/// does not reach (the stored form serves it), else the verdict of the registers. Gates: the stencil test runs, a program bit of DB_SHADER_CONTROL
+/// (bit 1 or 2) says the program exports, and the stencil state reads the reference (`stencil_consumed`). A few ANDs per draw decode.
+///
+/// A draw this refuses as `stencil_export_unsupported` on a device without VK_EXT_shader_stencil_export may be one the bit-pass form draws
+/// (`stencil_export_plan`): this function answers the single-pass forms only, and stays the answer of every caller that records one draw.
+pub(in crate::gpu) fn stencil_export_form(regs: &Regs, modes: &Modes, facts: &DsFacts, has_depth: bool, stencil: bool) -> Result<stencil_export::Form, &'static str> {
+    let Some(words) = stencil_export_words(regs, facts, has_depth, stencil) else { return Ok(stencil_export::Form::Keep) };
     stencil_export::decide(&words, modes.stencil_export)
+}
+
+/// How a draw whose pixel program exports a stencil value is drawn (L13a): the single-pass form of `stencil_export_form`, or, where the
+/// device does not offer VK_EXT_shader_stencil_export and the draw's stencil state is one the bit passes give exactly, the bit passes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum StencilExportPlan {
+    Single(stencil_export::Form),
+    Bits(StencilBitPlan),
+}
+
+/// One draw of a stencil export drawn as bit passes (`StencilBitPlan::passes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct StencilBitPass {
+    /// `None`: the pixel module with no stencil export (`Spec::stencil_dropped`, the module the store holds on a device without the extension).
+    /// `Some(b)`: the same module that discards every fragment whose exported stencil value has bit `b` clear (`rdna::translate::PsWords::stencil_bit`,
+    /// bit `b` of the Z export's stencil channel).
+    pub module_bit: Option<u8>,
+    /// The stencil reference of the pass: 0 for the pass that clears the bits, 0xFF for a bit pass. Both faces.
+    pub reference: u8,
+    /// The stencil write mask of the faces (front, back) in this pass: the game's write mask for the clearing pass, that mask and `1 << b` for bit `b`.
+    pub write_masks: [u8; 2],
+}
+
+/// A draw whose only readers of the exported stencil value are stores (REPLACE_TEST with DB_SHADER_CONTROL bit 1, REPLACE_OP with bit 2), drawn
+/// where the device has no shader stencil export. The value a REPLACE stores is the exported one in every bit the face's write mask has; a bit
+/// is stored by drawing with that bit alone in the write mask and REPLACE of 0xFF where the fragment's exported bit is set, the fragments whose
+/// bit is clear discarded (a discarded fragment stores nothing). A first pass REPLACE of 0 under the whole write mask makes the bits the
+/// passes do not set zero, so the result is the exported value in every bit of the write mask (a clear bit needs the zero, and a pass cannot store a
+/// zero for one fragment and a one for another).
+///
+/// What the plan asks of the draw (the recorder's contract): every pass runs the draw's own geometry, scissor and depth test with the depth
+/// write off and every colour write mask 0; the pass's operations are REPLACE where `stores[face][event]` and KEEP elsewhere (the compare is the
+/// game's, NEVER or ALWAYS, which reads no reference); then the draw itself runs once with the module that has no export, its operations at
+/// `stores` KEEP and every other operation as it is (KEEP, or a write mask of 0, by the domain below), its depth write and colour as the game's.
+/// The stages must be inert (no memory write: the program runs `passes().len() + 1` times).
+///
+/// The domain, each point a refusal by the name `stencil_export_unsupported` (no PC way gives that result): the compare of both faces is NEVER
+/// or ALWAYS (a compare against a per-fragment reference has no fixed-function form: the reference is one value of the state); every operation
+/// that can run and changes the stencil buffer is an export store (an INCR, ZERO or logic operation beside it would run once per pass, and the
+/// order of two operations on one pixel would show); the depth write is off or no depth test (or bounds test) can fail (the passes run before
+/// the draw, so a later fragment of the draw would meet a depth the game's draw has already changed in the single draw). Where two fragments of the
+/// draw both store at one pixel with different values the bits are the passes' result (the OR of the values the passes set), not the last
+/// fragment's: a draw that stores once per pixel (a full-screen triangle, a quad) is exact; the report names this.
+///
+/// Cost: a few ANDs per draw decode; at draw time up to nine draws of the draw's geometry (the clear and one per bit of the write mask) and a
+/// tenth for the draw itself, only for a draw with this state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct StencilBitPlan {
+    /// The write mask of each face (front, back) that has an export store that can run (0: none).
+    pub write_masks: [u8; 2],
+    /// Per face and event (STENCILFAIL, STENCILZPASS, STENCILZFAIL): whether that operation stores the exported value.
+    pub stores: [[bool; 3]; 2],
+}
+
+impl StencilBitPlan {
+    /// The passes to run before the draw itself, in order: the clearing pass, then one pass for each bit that any face's write mask has.
+    pub(in crate::gpu) fn passes(&self) -> Vec<StencilBitPass> {
+        let any = self.write_masks[0] | self.write_masks[1];
+        if any == 0 {
+            return Vec::new();
+        }
+        let mut passes = vec![StencilBitPass { module_bit: None, reference: 0, write_masks: self.write_masks }];
+        for bit in 0..8u8 {
+            if any >> bit & 1 != 0 {
+                passes.push(StencilBitPass { module_bit: Some(bit), reference: 0xFF, write_masks: self.write_masks.map(|mask| mask & (1u8 << bit)) });
+            }
+        }
+        passes
+    }
+}
+
+/// The bit-pass plan of a draw's stencil state, or the refusal `stencil_export_unsupported` (see `StencilBitPlan`'s domain). Pure: the same
+/// reachability of the three events as `stencil_export::decide`.
+pub(in crate::gpu) fn stencil_bit_plan(w: &stencil_export::Words) -> Result<StencilBitPlan, &'static str> {
+    let (test_export, op_export) = (w.shader_control & 2 != 0, w.shader_control & 4 != 0);
+    let depth_can_fail = (w.z_test && (w.dctl >> 4) & 7 != 7) || w.dctl & (1 << 3) != 0;
+    let depth_writes = w.z_test && w.dctl & 4 != 0;
+    let back_on = w.dctl & (1 << 7) != 0;
+    let faces = [(w.sctl & 0xFFF, w.dctl >> 8, w.refm), if back_on { ((w.sctl >> 12) & 0xFFF, w.dctl >> 20, w.refm_bf) } else { (w.sctl & 0xFFF, w.dctl >> 8, w.refm) }];
+    let mut plan = StencilBitPlan { write_masks: [0; 2], stores: [[false; 3]; 2] };
+    for (face, (ops, func, refm)) in faces.into_iter().enumerate() {
+        let write_mask = ((refm >> 16) & 0xFF) as u8;
+        let func = func & 7;
+        // A compare that reads a reference (neither NEVER nor ALWAYS) takes the per-fragment exported value or the register's: not a bit pass.
+        if !matches!(func, 0 | 7) {
+            return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
+        }
+        let reach = [func != 7, func != 0, func != 0 && depth_can_fail];
+        for (event, on) in reach.into_iter().enumerate() {
+            let sel = (ops >> (4 * event)) & 0xF;
+            if !on || sel == 0 || write_mask == 0 {
+                continue;
+            }
+            let export_store = (sel == 3 && test_export) || (sel == 4 && op_export);
+            if !export_store {
+                return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
+            }
+            plan.stores[face][event] = true;
+            plan.write_masks[face] = write_mask;
+        }
+    }
+    if plan.write_masks == [0, 0] || (depth_writes && depth_can_fail) {
+        return Err(refusal::STENCIL_EXPORT_UNSUPPORTED);
+    }
+    Ok(plan)
+}
+
+/// How a draw whose pixel program exports a stencil value is drawn (L13a): `stencil_export_form` where that answers, and the bit passes
+/// (`StencilBitPlan`) for the draw it refuses as `stencil_export_unsupported` on a device that does not offer VK_EXT_shader_stencil_export
+/// (`modes.stencil_export`, the device's own report: no card, vendor or driver is named) when the draw's state is in the bit passes' domain.
+/// A device that offers the extension never gets the bit passes: its `stencil_export_form` is the export itself.
+pub(in crate::gpu) fn stencil_export_plan(regs: &Regs, modes: &Modes, facts: &DsFacts, has_depth: bool, stencil: bool) -> Result<StencilExportPlan, &'static str> {
+    match stencil_export_form(regs, modes, facts, has_depth, stencil) {
+        Ok(form) => Ok(StencilExportPlan::Single(form)),
+        Err(refusal::STENCIL_EXPORT_UNSUPPORTED) if !modes.stencil_export => {
+            let words = stencil_export_words(regs, facts, has_depth, stencil).ok_or(refusal::STENCIL_EXPORT_UNSUPPORTED)?;
+            stencil_bit_plan(&words).map(StencilExportPlan::Bits)
+        }
+        Err(why) => Err(why),
+    }
 }
 
 fn depth_attachment<P: rdna::seal::EvaluationPolicy>(evaluation: &mut rdna::seal::Evaluation<'_, P>,
@@ -3597,6 +3726,105 @@ pub(in crate::gpu::native_frame) mod tests {
             report.extensions.remove("VK_EXT_shader_stencil_export");
         }
         crate::gpu::offer_modes::modes(&Offer::from_report(report), &crate::gpu::spirv_code::FloatFacts::NONE)
+    }
+
+    /// L13a, the decision: a stencil store of the exported value (REPLACE_TEST with DB_SHADER_CONTROL bit 1, REPLACE_OP with bit 2) under a compare that
+    /// reads no reference is drawn as the clearing pass and one pass for each bit of the write mask on a device whose report lacks
+    /// VK_EXT_shader_stencil_export, and by the export itself on a device whose report has it (the made-up reports of `modes_offering`: the one input is
+    /// the report). Must change nothing: a draw `stencil_export_form` runs (no reader of the export, the register's reference, a write mask of 0, a
+    /// program that exports nothing) keeps its single form on both devices; a draw outside the domain keeps the refusal.
+    #[test]
+    fn a_stencil_store_of_the_exported_value_is_drawn_as_bit_passes_where_the_device_has_no_export() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        use super::stencil_export::Form;
+        const ENABLE: u32 = 1;
+        const Z_ENABLE: u32 = 2;
+        const Z_WRITE: u32 = 4;
+        const ALWAYS: u32 = ENABLE | 1 << 7 | 7 << 8 | 7 << 20;
+        const NEVER: u32 = ENABLE | 1 << 7;
+        const REPLACE_TEST: u32 = 3;
+        const REPLACE_OP: u32 = 4;
+        const ADD_WRAP: u32 = 8;
+        let (offered, withheld) = (modes_offering(true), modes_offering(false));
+        let plan = |r: &Regs, modes: &Modes| stencil_export_plan(r, modes, &ds_facts_of(r), true, true);
+        // The Z export's op value (DB_SHADER_CONTROL bit 2) stored by REPLACE_OP when the depth passes (event 1 of both faces), write mask 0xFF.
+        let r = stencil_draw(4, ALWAYS, REPLACE_OP << 4 | REPLACE_OP << 16, 0, 0xFF << 16, 0xFF << 16);
+        assert_eq!(plan(&r, &offered), Ok(StencilExportPlan::Single(Form::Keep)));
+        let Ok(StencilExportPlan::Bits(bits)) = plan(&r, &withheld) else { panic!("{:?}", plan(&r, &withheld)) };
+        assert_eq!(bits, StencilBitPlan { write_masks: [0xFF, 0xFF], stores: [[false, true, false]; 2] });
+        let passes = bits.passes();
+        assert_eq!(passes.len(), 9);
+        assert_eq!(passes[0], StencilBitPass { module_bit: None, reference: 0, write_masks: [0xFF, 0xFF] });
+        for bit in 0..8u8 {
+            assert_eq!(passes[1 + usize::from(bit)], StencilBitPass { module_bit: Some(bit), reference: 0xFF, write_masks: [1 << bit; 2] });
+        }
+        // The device's report is the one input: the same registers, the two reports.
+        assert!(!withheld.stencil_export && offered.stencil_export);
+
+        // The faces have their own write masks and operations: front 0x05 (REPLACE_TEST on a failed stencil test, NEVER), back 0x30.
+        let r = stencil_draw(2, NEVER, REPLACE_TEST | REPLACE_TEST << 12, 0, 0x05 << 16, 0x30 << 16);
+        let Ok(StencilExportPlan::Bits(bits)) = plan(&r, &withheld) else { panic!("{:?}", plan(&r, &withheld)) };
+        assert_eq!(bits, StencilBitPlan { write_masks: [0x05, 0x30], stores: [[true, false, false]; 2] });
+        assert_eq!(bits.passes(), vec![
+            StencilBitPass { module_bit: None, reference: 0, write_masks: [0x05, 0x30] },
+            StencilBitPass { module_bit: Some(0), reference: 0xFF, write_masks: [0x01, 0] },
+            StencilBitPass { module_bit: Some(2), reference: 0xFF, write_masks: [0x04, 0] },
+            StencilBitPass { module_bit: Some(4), reference: 0xFF, write_masks: [0, 0x10] },
+            StencilBitPass { module_bit: Some(5), reference: 0xFF, write_masks: [0, 0x20] },
+        ]);
+
+        // Refused by name, the domain's edges (each on the device without the export; the device with it runs the single form as before):
+        // a compare that reads the exported value, an operation beside the store that changes the buffer (ADD_WRAP on a depth fail), and a depth
+        // test that can fail with the depth write on.
+        let equal = ENABLE | 1 << 7 | 2 << 8 | 2 << 20;
+        let r = stencil_draw(2, equal, REPLACE_TEST << 4, 0, 0xFF << 16, 0xFF << 16);
+        assert_eq!(plan(&r, &withheld), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        assert_eq!(plan(&r, &offered), Ok(StencilExportPlan::Single(Form::Keep)));
+        let depth_fail = ALWAYS | Z_ENABLE | 1 << 4;
+        let r = stencil_draw(4, depth_fail, REPLACE_OP << 4 | ADD_WRAP << 8, 0, 0xFF << 16, 0xFF << 16);
+        assert_eq!(plan(&r, &withheld), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        let r = stencil_draw(4, depth_fail | Z_WRITE, REPLACE_OP << 4, 0, 0xFF << 16, 0xFF << 16);
+        assert_eq!(plan(&r, &withheld), Err(refusal::STENCIL_EXPORT_UNSUPPORTED));
+        // A depth write whose test cannot fail (ZFUNC ALWAYS) and a depth test that can fail with no depth write are in the domain.
+        let r = stencil_draw(4, ALWAYS | Z_ENABLE | Z_WRITE | 7 << 4, REPLACE_OP << 4, 0, 0xFF << 16, 0xFF << 16);
+        assert!(matches!(plan(&r, &withheld), Ok(StencilExportPlan::Bits(_))));
+        let both_faces = REPLACE_OP << 4 | REPLACE_OP << 8;
+        let r = stencil_draw(4, depth_fail, both_faces | both_faces << 12, 0, 0xFF << 16, 0xFF << 16);
+        let Ok(StencilExportPlan::Bits(bits)) = plan(&r, &withheld) else { panic!("{:?}", plan(&r, &withheld)) };
+        assert_eq!(bits.stores, [[false, true, true]; 2]);
+
+        // Must change nothing: no reader of the export (a write mask of 0; the REPLACE_OP read with only the test value exported, which stores the
+        // register's op value; a program that exports nothing; both faces ALWAYS with KEEP everywhere) keeps its single form on both devices.
+        for (dsc, dctl, sctl, mask, on_offered, on_withheld) in [
+            (4, ALWAYS, REPLACE_OP << 4, 0u32, Form::Keep, Form::Drop),
+            (2, ALWAYS, REPLACE_OP << 4 | REPLACE_OP << 16, 0xFF, Form::Drop, Form::Drop),
+            (0, ALWAYS, REPLACE_OP << 4 | REPLACE_OP << 16, 0xFF, Form::Keep, Form::Keep),
+            (6, ALWAYS, 0, 0xFF, Form::Keep, Form::Keep),
+        ] {
+            let r = stencil_draw(dsc, dctl, sctl, 0, mask << 16, mask << 16);
+            assert_eq!(plan(&r, &offered), Ok(StencilExportPlan::Single(on_offered)), "offered dsc {dsc} sctl {sctl:#x}");
+            assert_eq!(plan(&r, &withheld), Ok(StencilExportPlan::Single(on_withheld)), "withheld dsc {dsc} sctl {sctl:#x}");
+            // The single-form function answers exactly what the plan wraps.
+            assert_eq!(stencil_export_form(&r, &withheld, &ds_facts_of(&r), true, true), Ok(on_withheld));
+        }
+    }
+
+    /// L13a, the passes: the clearing pass first, then the set bits in order, nothing for a plan that stores nothing.
+    #[test]
+    fn the_bit_passes_are_the_clear_and_each_bit_of_either_faces_write_mask() {
+        let none = StencilBitPlan { write_masks: [0, 0], stores: [[false; 3]; 2] };
+        assert!(none.passes().is_empty());
+        let plan = StencilBitPlan { write_masks: [0x80, 0x01], stores: [[true, false, false], [false, true, false]] };
+        let passes = plan.passes();
+        assert_eq!(passes.len(), 3);
+        assert_eq!(passes[1], StencilBitPass { module_bit: Some(0), reference: 0xFF, write_masks: [0, 0x01] });
+        assert_eq!(passes[2], StencilBitPass { module_bit: Some(7), reference: 0xFF, write_masks: [0x80, 0] });
+        // Every bit of a pass's masks is in the clearing pass's masks, and the bit passes together set exactly the faces' bits.
+        for face in 0..2 {
+            let union = passes[1..].iter().fold(0u8, |bits, pass| bits | pass.write_masks[face]);
+            assert_eq!(union, plan.write_masks[face]);
+            assert!(passes[1..].iter().all(|pass| pass.write_masks[face] & !passes[0].write_masks[face] == 0));
+        }
     }
 
     /// The registers of a draw with a depth and stencil plane: DB_SHADER_CONTROL, DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_DEPTH_VIEW,

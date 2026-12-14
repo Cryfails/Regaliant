@@ -2006,6 +2006,136 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     }
 }
 
+/// What the carry copy of a depth image's stencil plane needs (`NativeImages::carry_stencil_plan`): the plane's guest base, its detile layout, and whether a
+/// skipped or refused writer, or a writer of unknown extent, may have reached the plane's memory (the copy is then counted).
+#[derive(Debug)]
+pub(in crate::gpu::native_frame::images) struct CarryStencil {
+    pub base: u64,
+    pub layout: NativeLayout,
+    pub owed: bool,
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    /// G487 carry (unit N3, owner G487): the stencil plane of the depth image at `base` is given the game's memory, detiled into the STENCIL aspect
+    /// (`vkCmdCopyBufferToImage`, aspect STENCIL; Vulkan, "Buffer and Image Addressing": the stencil aspect is an 8-bit unsigned integer, tightly packed),
+    /// once. Asked after the depth plane's cells (`carry_upload`), so a depth image is made from memory in both its planes.
+    ///
+    /// Only a plane nothing wrote: the image has a stencil plane, no clear of the aspect put a byte there (`stencil_fill`), no draw, copy or refused write has a
+    /// stencil row (`stencil_level_mask`), and no copy of the plane was made yet (`stencil_served`, set by the copy; zero is a copy a write invalidated). The route
+    /// the strict store already has (`serve_never_held_stencil`: a plane no skipped writer may have changed) is taken first, whatever the plane's kind (plain,
+    /// tiled, multisampled). Under carry a skipped or refused writer over the plane's memory, or a writer of unknown extent (`incomplete`), is no reason to keep the plane
+    /// from the game's memory: its bytes are the game's own as memory holds them, and the copy is counted (`carry_contents_owed`, `carry_contents_incomplete`). A plane
+    /// with HTILE (`stencil_tiled`) takes the memory's bytes as they are, counted `carry_contents_compressed` (the engine decodes no HTILE).
+    ///
+    /// Err (the plane is still unwritten and named): no memory to give (`carry_contents_no_memory`), another image's newer bytes (`image_two_homes`, unit N2's
+    /// hook `carry_home_resolved`), a layout the plane has no detile for (`carry_contents_layout`), a multisampled plane whose fused store the carry cannot reach
+    /// (`carry_contents_depth_plane`: the store is `heldstencil.rs`'s, `msaa_store_stencil_layers`; its eligibility `stencil_unwritten` refuses a skipped writer, and a
+    /// lane that owns that file lifts it under carry), or the copy's own names. Cost: nothing for an image with no unwritten stencil plane (a few field reads); else
+    /// one plan and one detile and copy of the plane, once per image.
+    pub(in crate::gpu::native_frame::images) fn carry_stencil_plane(&mut self, io: &mut Io<'_>, base: u64) -> Result<(), &'static str> {
+        let Some(e) = self.active.surfaces.get(&base) else { return Ok(()) };
+        if e.stencil.is_none() || !e.aspect.contains(vk::ImageAspectFlags::STENCIL) || e.stencil_fill.is_some()
+            || e.stencil_served.is_some_and(|stamp| stamp != 0) || !self.carry_stencil_unwritten(base)
+        {
+            return Ok(());
+        }
+        if self.serves_never_held_stencil(io.arena, base) {
+            return self.serve_never_held_stencil(io, base).map(|_| ());
+        }
+        let plan = self.carry_stencil_plan(io.arena, base)?;
+        let ownership_stamp = crate::gpu::native_frame::issue::arena::write_stamp();
+        let stamp = io.arena.stencil_copy_stamp();
+        let bytes = self.carry_stencil_copy(io, base, plan.base, &plan.layout)?;
+        self.note_stencil_copy(base, stamp, ownership_stamp);
+        self.refills.refill.stencil.remove(&plan.base);
+        self.refills.refill.counts[2] += bytes;
+        self.stand.epoch += 1;
+        let (owed, incomplete, compressed) = self.active.surfaces.get(&base)
+            .map_or((false, false, false), |e| (plan.owed, e.incomplete, e.stencil_tiled));
+        if owed {
+            self.stand_note(standin::CARRY_CONTENTS_OWED, base, hole::READ_BEFORE_WRITE);
+        }
+        if incomplete {
+            self.stand_note(standin::CARRY_INCOMPLETE_OWED, base, hole::READ_BEFORE_WRITE);
+        }
+        if compressed {
+            self.stand_note(standin::CARRY_COMPRESSED_OWED, base, hole::READ_BEFORE_WRITE);
+        }
+        Ok(())
+    }
+
+    /// Whether no command that ran wrote the stencil aspect of the depth image at `base`: the earlier frames' stencil book is empty, and every stencil row of
+    /// this frame (attempted, recorded, refused or dropped) is a level no command recorded, so the rows are skipped or refused writers (whose bytes are the
+    /// game's own, memory as it stands). A recorded stencil write keeps the plane its own. Pure; cost: one range scan of this base's stencil rows.
+    pub(in crate::gpu::native_frame::images) fn carry_stencil_unwritten(&self, base: u64) -> bool {
+        if self.contents.stencil_levels.get(&base).copied().unwrap_or(0) != 0 {
+            return false;
+        }
+        let ledger = &self.contents.ledger;
+        ledger.stencil.range((base, 0)..=(base, u32::MAX))
+            .all(|&(_, level)| ledger.recorded.range((base, level, 0)..=(base, level, u32::MAX)).next().is_none())
+    }
+
+    /// The plan of `carry_stencil_plane` for a plane the strict route does not serve: the plane's detile layout and memory when the game's memory can give it
+    /// (resident, no hole of a save, no other image's newer bytes), and whether the copy is owed. Engine-side and arena facts only. Err: the names above.
+    /// Pure; cost: the plane's checks and three range lookups.
+    pub(in crate::gpu::native_frame::images) fn carry_stencil_plan(&self, arena: &dyn Arena, base: u64) -> Result<CarryStencil, &'static str> {
+        let e = self.active.surfaces.get(&base).ok_or(standin::CARRY_NO_ROUTE_LAYOUT)?;
+        let (lo, len) = e.stencil.ok_or(standin::CARRY_NO_ROUTE_LAYOUT)?;
+        let hi = lo.saturating_add(len);
+        let plane = e.checked_plane(DsPlane::Stencil, e.image, (0, 1), (0, e.layers))?;
+        if e.samples > 1 {
+            return Err(standin::CARRY_NO_ROUTE_PLANE);
+        }
+        let layout = plane.native_layout().map_err(|_| standin::CARRY_NO_ROUTE_LAYOUT)?;
+        if layout.msaa.is_some() || layout.thick.is_some() || layout.slice_size.checked_mul(u64::from(e.layers)) != Some(len) || layout.mips.len() as u32 != e.levels {
+            return Err(standin::CARRY_NO_ROUTE_LAYOUT);
+        }
+        let range = GuestRange { base: lo, len };
+        if arena.non_resident(range) || arena.save_hole(range).is_some() {
+            return Err(standin::CARRY_NO_MEMORY);
+        }
+        if self.two_homes(arena, base, lo, hi) && !self.carry_home_resolved(base, lo, hi) {
+            return Err(name::IMAGE_TWO_HOMES);
+        }
+        let owed = self.contents.ledger.homes.has_skipped_writer(lo, hi) || self.refills.voided.overlaps(lo, hi);
+        Ok(CarryStencil { base: lo, layout, owed })
+    }
+
+    /// The copy of `carry_stencil_plane`: every layer of the plane detiled (the device kernel for memory the GPU wrote, the CPU for the rest) and copied into
+    /// the STENCIL aspect, one use of the image and one buffer-to-image copy per source buffer (`refill_record`). Nothing is recorded before every layer's source
+    /// is known. Returns the staged bytes.
+    fn carry_stencil_copy(&mut self, io: &mut Io<'_>, base: u64, plane_base: u64, layout: &NativeLayout) -> Result<u64, &'static str> {
+        let (image, aspect, layers) = {
+            let e = &self.active.surfaces[&base];
+            (e.image, e.aspect, e.layers)
+        };
+        let slice = layout.slice_size;
+        let mut device: Vec<DeviceLayer> = Vec::new();
+        let (mut staging, mut cpu_regions): (Vec<u8>, Vec<Region>) = (Vec::new(), Vec::new());
+        for layer in 0..layers {
+            let abs = GuestRange { base: plane_base + u64::from(layer) * slice, len: slice };
+            if io.arena.gpu_written(abs) {
+                if !crate::gpu::native_frame::gpudetile::available() {
+                    return Err(name::IMAGE_GPU_DETILE_UNAVAILABLE);
+                }
+                device.push(device_layer(io.arena, plane_base, layout, None, layer)?);
+            } else {
+                let mut names = BTreeSet::new();
+                let done = upload_layers_from(layer, plane_base, layer + 1, layout, None, io.arena, &mut names, &mut staging, &mut cpu_regions);
+                if !done.contains(&layer) {
+                    // The reasons the bytes could not be read are the holes of this use.
+                    for n in names {
+                        io.holes.hole(Hole { name: n, addr: plane_base, at: None, area: None, detail: None, span: None });
+                    }
+                    return Err(name::IMAGE_MEMORY_WRITE_NOT_APPLIED);
+                }
+            }
+        }
+        self.refill_record(io, base, image, aspect, vk::ImageAspectFlags::STENCIL, DepthConv::Exact, device, staging, cpu_regions)
+    }
+}
+
 fn raw_bytes<D: ImageDiagnostics>(diag: &D, len: u64, which: DsPlane) -> Result<Vec<u8>, &'static str> {
     let size = with_depth_evaluation(diag, SEAL_RAW_SIZE, (len, which),
         |eval, (len, which)| take_raw_size(eval, len, which),
@@ -2661,6 +2791,83 @@ mod tests {
                 assert_eq!(validate_values(Output::Depth32, precise, &1u32.to_le_bytes()), Ok(()));
             }
         }
+    }
+
+    // ---- G487 carry, unit N3 (not run in the lane, G484): the merge runs the filter `carry_stencil`. ----
+
+    /// A store with one depth image at 0x10000 that has a stencil plane at 0x50000 (made-up handles, no device).
+    fn carry_stencil_fixture() -> (NativeImages, u64) {
+        let spec = texture_spec(&[0x10000, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0]).unwrap();
+        let base = spec.t.base;
+        let layout = spec.layout.as_ref().unwrap();
+        let mut e = alias::tests::entry(base, layout.clone(), 1, 1, Made::Depth);
+        e.aspect = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        e.stencil = Some((base + 0x40000, 0x10000));
+        let mut store = NativeImages::new();
+        store.active.surfaces.insert(base, e);
+        store.stand.carry = true;
+        (store, base)
+    }
+
+    /// The stencil plane is the game's memory only where no command that ran wrote its aspect: no stencil book, and every stencil row of the frame a level no
+    /// command recorded (a refused or skipped writer's row is the game's own bytes). A recorded stencil write, or an earlier frame's row, keeps the plane the image's.
+    #[test]
+    fn carry_stencil_unwritten_follows_what_ran() {
+        let (mut store, base) = carry_stencil_fixture();
+        assert!(store.carry_stencil_unwritten(base), "no row at all");
+        store.contents.ledger.stencil.insert((base, 0));
+        assert!(store.carry_stencil_unwritten(base), "a stencil row nothing recorded is a refused or skipped writer");
+        store.contents.ledger.recorded.insert((base, 0, 0));
+        assert!(!store.carry_stencil_unwritten(base), "a recorded stencil write owns the plane");
+        store.contents.ledger.recorded.clear();
+        store.contents.stencil_levels.insert(base, 1);
+        assert!(!store.carry_stencil_unwritten(base), "an earlier frame's stencil row");
+        store.contents.stencil_levels.clear();
+        store.contents.ledger.stencil.clear();
+        assert!(store.carry_stencil_unwritten(base));
+        // A base nothing is known of is unwritten too (the route then has no image to serve).
+        assert!(store.carry_stencil_unwritten(base + 0x100000));
+    }
+
+    /// The plan names what it cannot give: no image, no stencil plane, a plane with no checked layout (the image holds none). Pure; nothing is recorded.
+    #[test]
+    fn carry_stencil_plan_names_what_it_cannot_give() {
+        use crate::gpu::native_frame::issue::seam::fakes::OneRun;
+        let (mut store, base) = carry_stencil_fixture();
+        let arena = OneRun { base, bytes: vec![0; 0x60000], save_holes: vec![] };
+        assert_eq!(store.carry_stencil_plan(&arena, base + 0x100000).err(), Some(standin::CARRY_NO_ROUTE_LAYOUT), "no image");
+        assert!(store.carry_stencil_plan(&arena, base).is_err(), "the image holds no checked stencil layout");
+        store.active.surfaces.get_mut(&base).unwrap().stencil = None;
+        assert_eq!(store.carry_stencil_plan(&arena, base).err(), Some(standin::CARRY_NO_ROUTE_LAYOUT), "no stencil plane");
+    }
+
+    /// The route does nothing, and records nothing, for a plane that is not owed: written by a command that ran, filled by a clear of the aspect, already
+    /// copied, an image with no stencil, or no image. Strict (carry off) never reaches it (`carry_upload` does nothing).
+    #[test]
+    fn carry_stencil_plane_leaves_written_planes_alone() {
+        use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRun};
+        let (mut store, base) = carry_stencil_fixture();
+        let arena = OneRun { base, bytes: vec![0; 0x60000], save_holes: vec![] };
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        {
+            let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+            store.contents.ledger.stencil.insert((base, 0));
+            store.contents.ledger.recorded.insert((base, 0, 0));
+            assert_eq!(store.carry_stencil_plane(&mut io, base), Ok(()), "a recorded stencil write");
+            store.contents.ledger.stencil.clear();
+            store.contents.ledger.recorded.clear();
+            store.active.surfaces.get_mut(&base).unwrap().stencil_fill = Some(0);
+            assert_eq!(store.carry_stencil_plane(&mut io, base), Ok(()), "a clear of the aspect");
+            let e = store.active.surfaces.get_mut(&base).unwrap();
+            (e.stencil_fill, e.stencil_served) = (None, Some(5));
+            assert_eq!(store.carry_stencil_plane(&mut io, base), Ok(()), "already copied");
+            store.active.surfaces.get_mut(&base).unwrap().aspect = vk::ImageAspectFlags::DEPTH;
+            store.active.surfaces.get_mut(&base).unwrap().stencil_served = None;
+            assert_eq!(store.carry_stencil_plane(&mut io, base), Ok(()), "a depth-only image");
+            assert_eq!(store.carry_stencil_plane(&mut io, base + 0x100000), Ok(()), "no image");
+        }
+        assert!(store.stand.notes.is_empty() && store.refills.refill.stencil.is_empty(), "nothing was served or counted");
     }
 }
 

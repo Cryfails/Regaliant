@@ -103,12 +103,10 @@ fn store_prefetch_without_a_thread_leaves_the_load_to_the_install() {
 
 #[test]
 fn store_prefetch_hook_sits_after_the_device_and_the_build_reads_the_one_store() {
+    // The reference executor's `exec::enabled` no longer starts the prefetch (a selected native frame never reaches it, and the device it would
+    // follow is made by `vk::init` under the same call): the one start is where `vk::init_inner` publishes the device, pinned by the test below.
     let exec = include_str!("../../exec.rs");
-    let body = &exec[exec.find("pub fn enabled() -> bool {").unwrap()..];
-    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("exec::enabled lost {s}"));
-    let (init, ok, nan, pre, down) = (at("super::vk::init()"), at("Ok(()) => {"), at("super::reconv::nan_check();"), at("native_frame::live::prefetch_store();"), at("let resident_down ="));
-    assert!(init < ok && ok < nan && nan < pre && pre < down, "prefetch_store runs only on a made device, after its checks");
-    assert_eq!(exec.matches("prefetch_store(").count(), 1);
+    assert_eq!(exec.matches("prefetch_store(").count(), 0, "exec::enabled started the store load again");
     let live = include_str!("../live.rs");
     assert_eq!(live.matches("SavedStore::open_live(").count(), 1, "one opener of the live store: load_store");
     assert!(!live.contains("STORE.set("));
@@ -124,7 +122,7 @@ fn store_prefetch_also_starts_where_the_device_is_published_for_the_live_frame()
         at("let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();"),
         at("if CTX.set(ctx).is_err() {"),
         at("crate::info!(\"Vulkan memory types: {}\", ctx_types());"),
-        at("if live_frame {\n            crate::gpu::native_frame::live::prefetch_store();\n        }"),
+        at("if live_frame && native_needs.is_none() {\n            crate::gpu::native_frame::live::prefetch_store();\n        }"),
     );
     assert!(frame < set && set < types && types < pre, "prefetch_store runs for the live frame's device only, after it is published");
     assert!(body[pre..].trim_start_matches(|c: char| c != '}').contains("Ok(())"), "and before init returns");

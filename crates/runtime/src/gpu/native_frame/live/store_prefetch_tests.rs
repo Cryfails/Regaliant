@@ -110,7 +110,9 @@ fn store_prefetch_hook_sits_after_the_device_and_the_build_reads_the_one_store()
     let live = include_str!("../live.rs");
     assert_eq!(live.matches("SavedStore::open_live(").count(), 1, "one opener of the live store: load_store");
     assert!(!live.contains("STORE.set("));
-    assert!(live.contains("let store = load_store(root)?;"));
+    // The loader's one caller outside a live game host; a live game host takes the runtime host's prepared store instead (`prepared_store`).
+    assert_eq!(live.matches("load_store(&root)?").count(), 2, "the engine build and the start-up check read the one store through load_store");
+    assert!(live.contains("super::runtime_host::services::prepared_store()"));
 }
 
 #[test]

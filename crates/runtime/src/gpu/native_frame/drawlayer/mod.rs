@@ -83,10 +83,15 @@ pub(crate) use state::{DrawKind, DrawRecord, State};
 
 use sites::{Group, Refused};
 
-/// `DS_LIVE_DRAWLAYER=1`.
+/// The draw layer is the route (owner G171, G488): on wherever the native frame is selected. `DS_LIVE_DRAWLAYER=0` turns it off for a
+/// comparison boot only; `=1` asks for it explicitly.
 pub(crate) fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_LIVE_DRAWLAYER").as_deref() == Ok("1"))
+    *ON.get_or_init(|| match std::env::var("DS_LIVE_DRAWLAYER").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => crate::gpu::native_frame::selected(),
+    })
 }
 
 /// Bit `i` set: group `sites::GROUPS[i]` is installed.

@@ -1299,3 +1299,45 @@ fn covdesc2t3_a_dcc_texture_whose_metadata_is_filled_uncompressed_is_plain() {
     let plain_t = texture_spec(&words_of(false)).unwrap();
     assert!(!run(&plain_t, Some((lo, lo + size, uncompressed))).0, "a T# with no DCC");
 }
+
+/// live17 unit D: a metadata word has one decision, the same for the word of a game fill (`texture_dcc_clear`) and for the game's own CPU-side bytes
+/// (`dcc_word_start`): every clear code gives the fill rule's value in every format the T# table names (and the same refusals where the format has no
+/// value for the code), 0xFF is plain, 0x20 is the clear words the game set, and every other word is the refusal `metaclear::dcc_code` names.
+#[test]
+fn n20d_a_metadata_word_has_one_decision_for_a_fill_and_for_the_games_own_bytes() {
+    let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+    let (width, height) = (3840u32 - 1, 2160u32 - 1);
+    let spec_of = |format: u32, extra: u32| {
+        let on = DCC_ENABLE | DCC_PIPE_ALIGNED | extra;
+        texture_spec(&[0x0010_0000, (format << 20) | ((width & 3) << 30), (width >> 2) | (height << 14), dst | (27 << 20) | (9 << 28), 0, 0, on | (0x80 << 24), 0x0010_ea7f]).unwrap()
+    };
+    let none = Err(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD);
+    let bits = |v: vk::ClearColorValue| unsafe { v.uint32 };
+    // T# format numbers: 56 RGBA8 UNORM, 20 R32 UINT, 12 R16 SINT, 14 RG8 UNORM, 54 RGB10A2 UINT, 71 RGBA16 float, 36 11_11_10 float, 1 R8 UNORM.
+    for format in [56u32, 20, 12, 14, 54, 71, 36, 1] {
+        for extra in [DCC_ALPHA_ON_MSB, 0] {
+            let s = spec_of(format, extra);
+            for code in [0x00u8, 0x40, 0x80, 0xC0] {
+                let word = u32::from_ne_bytes([code; 4]);
+                let fill = dcc_texture_fill(format, extra, |lo, size| (lo, lo + size), code, false).0 .0;
+                match (fill, dcc_word_start(&s, word, &none)) {
+                    (Some(want), Ok(DccWordStart::Clear(got))) => assert_eq!(bits(got), bits(want), "format {format} extra {extra:#x} code {code:#x}"),
+                    (None, Err(_)) => (),
+                    (fill, word) => panic!("format {format} extra {extra:#x} code {code:#x}: fill {} word {}", fill.is_some(), word.is_ok()),
+                }
+            }
+        }
+    }
+    let s = spec_of(56, DCC_ALPHA_ON_MSB);
+    assert!(matches!(dcc_word_start(&s, u32::MAX, &none), Ok(DccWordStart::Plain)));
+    // 0x20: the clear words the game set (the caller's `register_value`), or its own refusal.
+    let value = vk::ClearColorValue { float32: [0.25, 0.5, 0.75, 1.0] };
+    let Ok(DccWordStart::Clear(got)) = dcc_word_start(&s, 0x2020_2020, &Ok(value)) else { panic!("0x20 with the words") };
+    assert_eq!(bits(got), bits(value));
+    assert!(matches!(dcc_word_start(&s, 0x2020_2020, &none), Err(why) if why == metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD));
+    assert!(matches!(dcc_word_start(&s, 0x2020_2020, &Err("texture_dcc_register_writer_format")), Err("texture_dcc_register_writer_format")));
+    // Must change nothing: comp to single, a byte that is no code, and a word that is not one byte four times keep their refusals.
+    for (word, why) in [(0x1010_1010, metaclear::name::DCC_COMP_TO_SINGLE), (0x2222_2222, metaclear::name::DCC_CODE_UNKNOWN), (0xFFFF_FF00, metaclear::name::DCC_CODE_UNKNOWN)] {
+        assert!(matches!(dcc_word_start(&s, word, &none), Err(w) if w == why), "{word:#x}");
+    }
+}

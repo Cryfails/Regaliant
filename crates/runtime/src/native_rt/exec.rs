@@ -24154,7 +24154,21 @@ impl Lister {
                     }
                 }
             }
+            // (Its groups too: a program that takes its work from a list runs a group an entry.)
+            let groups = match d.groups {
+                Groups::Direct(g) => format!("{g:?}"),
+                Groups::Indirect(a) => {
+                    let mut w = [0u8; 12];
+                    if self.ex.mirror.contains(a, 12) && self.ex.read(a, &mut w).is_ok() {
+                        let v: Vec<u32> = w.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                        format!("indirect at {a:#x} {v:?}")
+                    } else {
+                        format!("indirect at {a:#x}")
+                    }
+                }
+            };
             crate::info!("native exec: trace {:016x} before it runs, the mirror: {}", d.prog.hash, parts.join("; "));
+            crate::info!("native exec: trace {:016x} at flip {}: groups {groups}", d.prog.hash, self.img.title_flip);
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`, from the title's flip
         // `DS_NATIVE_EXEC_TRACE_FROM`: a traced dispatch's scalar-load words as its record holds

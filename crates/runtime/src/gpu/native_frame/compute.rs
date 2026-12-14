@@ -982,7 +982,7 @@ pub fn whole_launch(packet: &Result<DispatchPacket, &'static str>, regs: &Regs) 
         return None;
     }
     let tail = dispatch_seal::partial_tail_of(&mut Evaluation::off(), d.initiator, words, d.groups).ok()?;
-    if !halves && tail == PartialTail::default() {
+    if !halves && tail == PartialTail::default() && d.initiator & INITIATOR_PARTIAL_TG_EN == 0 {
         return None;
     }
     let mut canonical = regs.clone();
@@ -2389,39 +2389,6 @@ pub(super) fn global_extent(res: &rdna::analysis::Resource) -> Option<u64> {
     res.proven_extent.map(u64::from)
 }
 
-/// Which global's placement, refused at a pending dispatch label, may stop before the label (the per-lane ring names any
-/// lane past the shorter length): only an unproven, read-only, unformatted global no table folds. `declared` when the
-/// binding gave its length, `mapped` when only the mapping holding its base bounds it (`ptrext::pointer_extent`).
-pub(super) fn label_prefix_global(res: &rdna::analysis::Resource, tabled: bool, declared: bool) -> Option<&'static str> {
-    (!tabled && res.table.is_none() && res.read && !res.written && !res.atomic && !res.formatted && tr::unproven_global(res))
-        .then_some(if declared { "declared" } else { "mapped" })
-}
-
-#[cfg(test)]
-#[test]
-fn label_prefix_takes_only_an_unproven_read_only_untabled_global() {
-    use rdna::analysis::{Prov, Resource};
-    let global = Resource { kind: ResKind::Global, dwords: (0..2).map(Prov::User).collect(), scalar: true,
-        read: true, written: false, formatted: false, atomic: false, table: None, extent: None,
-        proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0 };
-    assert_eq!(label_prefix_global(&global, false, true), Some("declared"));
-    assert_eq!(label_prefix_global(&global, false, false), Some("mapped"));
-    assert_eq!(label_prefix_global(&global, true, true), None);
-    assert_eq!(label_prefix_global(&global, true, false), None);
-    for refused in [
-        Resource { written: true, ..global.clone() },
-        Resource { formatted: true, ..global.clone() },
-        Resource { atomic: true, ..global.clone() },
-        Resource { table: Some(1), ..global.clone() },
-        Resource { read: false, ..global.clone() },
-        Resource { proven_extent: Some(64), ..global.clone() },
-        Resource { kind: ResKind::Buffer, ..global.clone() },
-    ] {
-        assert_eq!(label_prefix_global(&refused, false, false), None);
-        assert_eq!(label_prefix_global(&refused, false, true), None);
-    }
-}
-
 /// Size of a validated V# in the layout the selected translation implements.
 pub(super) fn buffer_range(v: &Vsharp, res: &rdna::analysis::Resource, addressed: bool, wave64: bool) -> Result<Option<u64>, &'static str> {
     buffer_range_watched(v, res, addressed, wave64, ())
@@ -3473,6 +3440,119 @@ pub(super) enum Bound {
     /// An image table of a bindless program: `binding` is the array its entries are elements of; each usable entry has
     /// its surface, the others their reason (index, why, T# base) for the refusal ring's notes.
     Table { res: usize, binding: u32, spec: ResSpec, entries: Vec<(u32, [u32; 8], Surface)>, failed: Vec<(u32, String, u64)>, len: u32, classed: Option<[u32; 3]> },
+}
+
+/// The prepared buffer-only path reserves every output together. Dynamic
+/// and mixed-image output publication needs the same transaction after B
+/// can attach W's ticket and the image pieces.
+struct PreparedBufferWrites {
+    claims: Vec<(super::resource::Claim, Vec<super::resource::Store>, Vec<super::resource::Backing>)>,
+}
+
+impl PreparedBufferWrites {
+    fn prepare(
+        cx: &mut Ctx<'_>, at: At, cb: vk::CommandBuffer, bound: &[Bound],
+        exact: Option<GuestRange>,
+    ) -> Result<Self, &'static str> {
+        use super::resource::{BindingProof, Coverage, Region, Resource, Store, Content, WriteDeclaration};
+        let mut prepared = Self { claims: Vec::new() };
+        let op = cx.io.rec.write_claims()?.operation(at, 0)?;
+        let mut outputs = Vec::new();
+        for binding in bound {
+            let Bound::Buffer { res, placed, written: true, .. } = binding else { continue };
+            let Some(mut buffer) = placed.buf else { continue };
+            let complete = exact.filter(|&range| range.base == placed.range.base
+                && range.len != 0 && range.len <= placed.range.len);
+            let bytes = complete.unwrap_or(placed.range);
+            if bytes.len > buffer.len {
+                return Err("resource_missing_backing");
+            }
+            buffer.len = bytes.len;
+            let reach = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
+            let pieces = super::resolve::resident_runs(cx.io.arena, &*cx.images, reach)?;
+            let overwrite = if complete.is_some() { Coverage::Whole } else { Coverage::None };
+            let load = if complete.is_some() { Coverage::None } else { Coverage::Whole };
+            let declaration = WriteDeclaration { op, output: *res as u32, usage: Use::Write, reach, load, overwrite };
+            let stores = pieces.iter().map(|&piece| {
+                let subrange = super::resolve::backing_bytes(piece);
+                let offset = buffer.offset.checked_add(subrange.base - bytes.base).ok_or("resource_physical_overflow")?;
+                let buffer = BufRef { offset, len: subrange.len, ..buffer };
+                Ok(Store { region: Region { resource: Resource::Buffer(buffer), bytes: subrange, ..reach },
+                    overwrite, content: Content::Plain, origin: None })
+            }).collect::<Result<Vec<_>, &'static str>>()?;
+            outputs.push((declaration, stores, pieces));
+        }
+        let proofs = BindingProof::Prepared(op);
+        let recorder = cx.io.rec.write_claims()?;
+        for (declaration, stores, pieces) in outputs {
+            let claim = match recorder.declare(declaration, &proofs) {
+                Ok(claim) => claim,
+                Err(why) => {
+                    for (claim, ..) in prepared.claims {
+                        let _ = recorder.cancel(claim);
+                    }
+                    return Err(why);
+                }
+            };
+            if let Err(why) = recorder.reserve(claim, cb, &pieces) {
+                let _ = recorder.cancel(claim);
+                for (claim, ..) in prepared.claims {
+                    let _ = recorder.cancel(claim);
+                }
+                return Err(why);
+            }
+            prepared.claims.push((claim, stores, pieces));
+        }
+        let current = recorder.operation(at, 0);
+        if current != Ok(op) {
+            for (claim, ..) in prepared.claims {
+                let _ = recorder.cancel(claim);
+            }
+            return Err(current.err().unwrap_or("write_recording_changed"));
+        }
+        Ok(prepared)
+    }
+
+    fn finish(
+        self, cx: &mut Ctx<'_>, cb: vk::CommandBuffer, recorded: Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        use super::resource::VerifiedWrites;
+        let mut pieces = Vec::new();
+        let recorder = cx.io.rec.write_claims()?;
+        if let Err(why) = recorded {
+            for (claim, ..) in self.claims {
+                let _ = recorder.cancel(claim);
+            }
+            return Err(why);
+        }
+        let mut failure = None;
+        for (claim, stores, _) in &self.claims {
+            if let Err(why) = recorder.recorded(*claim, cb, stores, &mut pieces) {
+                failure.get_or_insert(why);
+            }
+        }
+        if let Some(why) = failure {
+            return Err(why);
+        }
+        if pieces.is_empty() {
+            return Err("publication_empty");
+        }
+        let mut cuts = Vec::new();
+        cx.images.with_aliases(&mut |aliases| {
+            for (_, stores, backings) in &self.claims {
+                for (store, backing) in stores.iter().zip(backings) {
+                    aliases.cuts(store.region, std::slice::from_ref(backing), &mut cuts)?;
+                }
+            }
+            Ok(())
+        })?;
+        let verified = VerifiedWrites::check(&mut pieces, |_| Err("lookup_unexpected_result"))?;
+        let mut verified = Some(verified);
+        let mut ids = Vec::new();
+        cx.images.with_history(&mut |history| {
+            history.publish(verified.take().ok_or("publication_repeated")?, &cuts, &mut ids)
+        })
+    }
 }
 
 /// How an image table's entries are had: read by the CPU (every word of them in the save, or written by a command the CPU has the
@@ -5948,7 +6028,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
     fn read_program<T>(arena: &dyn Arena, program: u64, addr: u64,
         consume: impl FnOnce(Vec<u32>, usize) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
-        let mut read_any = false;
+        let mut refusal = refusal::PGM_UNREADABLE;
         // The longest read tried so far, in bytes.
         let mut tried = 0u64;
         for len in CODE_READS {
@@ -5962,20 +6042,25 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
             tried = bytes.len() as u64;
-            read_any = true;
             let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
             let n = match program_extent(&words) {
                 Ok(n) => n,
-                Err(refusal::PGM_UNDECODABLE | refusal::PGM_EMPTY) => continue,
+                Err(name @ (refusal::PGM_UNDECODABLE | refusal::PGM_EMPTY)) => {
+                    if refusal != refusal::PGM_HASH_DIFFERS {
+                        refusal = name;
+                    }
+                    continue;
+                }
                 Err(name) => return Err(name),
             };
             // `program` 0: a program no registration names (the code at the address is what runs).
             if program != 0 && content_hash(&words[..n]) != program {
+                refusal = refusal::PGM_HASH_DIFFERS;
                 continue;
             }
             return consume(words, n);
         }
-        Err(if read_any { refusal::PGM_HASH_DIFFERS } else { refusal::PGM_UNREADABLE })
+        Err(refusal)
     }
 
     #[inline(always)]
@@ -6530,6 +6615,8 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         let mut start = if d.initiator & INITIATOR_FORCE_START_AT_000 != 0 { [0; 3] } else { start_of(regs) };
         let thread_dims = d.initiator & INITIATOR_USE_THREAD_DIMENSIONS != 0;
         let mut args: Option<BufRef> = None;
+        let ordered_arguments = d.indirect.is_some() && cx.unrun.is_live() && !run_all
+            && cx.io.arena.visibility().is_ok();
         // Pages of the arguments the CPU rewrote between reads: this submission's version goes on the device before the launch.
         let mut args_pages: Vec<(u64, u32)> = Vec::new();
         let mut whole_threads = true;
@@ -6548,7 +6635,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 let buf = compute_decision!(trace, epoch0, INDIRECT_PLACEMENT, place_indirect(cx.io.arena, r))
                     .map_err(|n| Why::named(refusal::BUFFER_UNRESOLVED, n, r.base))?;
                 // The arguments a skipped command may have written are not what the device holds.
-                if compute_decision!(trace, epoch0, INDIRECT_WRITER, check_indirect_writer(&cx.unrun, r)) {
+                if !ordered_arguments && compute_decision!(trace, epoch0, INDIRECT_WRITER, check_indirect_writer(&cx.unrun, r)) {
                     if !run_all {
                         return Err(Why { detail: Some(cx.unrun.refusal_count(true)), ..Why::at(refusal::INDIRECT_ARGS_UNRUN_WRITER, r.base) });
                     }
@@ -7189,7 +7276,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             match res.kind {
                 ResKind::Buffer | ResKind::Global => {
                     let mut vsharp = None;
-                    let mut label_prefix = None;
                     let (base, size, stride, limit) = if res.kind == ResKind::Buffer {
                         // (FORMAT 0 is an unbound resource for the vector accesses: `Vsharp::decode_bound`.)
                         let v = if res.scalar { Vsharp::decode(&w) } else { Vsharp::decode_bound(&w) };
@@ -7221,7 +7307,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     } else {
                         let table_bytes = compute_decision!(trace, epoch0, RESOURCE_BACKING, require_resource_backing_with(|| table_backings.bytes_with(i, watch))).map_err(Why::new)?;
                         let (base, bytes) = bindings.global_range(&guest, res, &user, code_base, table_bytes)?;
-                        label_prefix = label_prefix_global(res, table_bytes.is_some(), bytes.is_some());
                         (base, bytes, 0, u32::MAX)
                     };
                     // A pointer (or a V# that checks no offset) whose extent no proof gives, read by address in a stage translated with the
@@ -7231,11 +7316,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     // the refusal, with the rule's name as its detail. A stage whose globals are all proven never takes this path.
                     let (size, extent_refused) = match size {
                         None if addressed && cx.ring != 0 && !res.formatted => {
-                            match super::ptrext::pointer_extent(cx.io.arena, &*cx.images, base, res.written, None) {
+                            match super::ptrext::dispatch_pointer_extent(cx.io.arena, &*cx.images, base, res.written) {
                                 Ok(bound) => {
                                     map_bound += 1;
                                     (Some(bound.len), None)
                                 }
+                                Err(name @ super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT) =>
+                                    return Err(Why::named(refusal::BUFFER_UNRESOLVED, name, base)),
                                 Err(name) => (None, Some(name)),
                             }
                         }
@@ -7259,34 +7346,6 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         self.place_sealed_with::<WHAT_IF>(cx.io.arena, range, true, pointer, (), window, watch)
                     } else {
                         self.place_sealed_with::<WHAT_IF>(cx.io.arena, range, !addressed, pointer, (), (), watch)
-                    };
-                    // A binding's unused tail is not proof of a shader access. Only
-                    // a live, read-only, address-based global with the per-lane
-                    // GLOBAL_OUT_OF_EXTENT ring may stop at a pending label, whether
-                    // the binding declared its length or only its mapping bounds it
-                    // (`ptrext`). Keep proven, folded-table and writable extents
-                    // exact. A second placement checks the entire prefix, including
-                    // other labels.
-                    let placed = match placed {
-                        Err(ref why) if label_prefix.is_some() && addressed && bindless && cx.ring != 0
-                            && why.hole == super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT =>
-                        {
-                            if let Some(prefix) = cx.io.arena.before_dispatch_label(range).filter(|&n| n > 0 && n < len) {
-                                let retry = GuestRange { base, len: prefix };
-                                let pointer = WHAT_IF.then_some((&mut *trace, i as u64, true, Some(epoch0)));
-                                let placed = self.place_sealed_with::<WHAT_IF>(cx.io.arena, retry, false, pointer, (), (), watch);
-                                if placed.is_ok() {
-                                    static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                                    if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-                                        crate::info!("NFRAME LIVE declared_global_prefix queue={} seq={} program={program:016x} resource={i} base={base:#x} declared={len:#x} bound={prefix:#x} extent={}", at.queue, at.seq, label_prefix.unwrap_or("-"));
-                                    }
-                                }
-                                placed
-                            } else {
-                                placed
-                            }
-                        }
-                        _ => placed,
                     };
                     let placed = match placed {
                         Ok(placed) => placed,
@@ -7317,7 +7376,12 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     block[info + 1] = stride;
                     block[info + 2] = placed.range.len as u32;
                     block[info + 3] = limit;
-                    if res.read && placed.range.len > 0 && compute_decision!(trace, epoch0, BUFFER_WRITER, check_buffer_writer(&cx.unrun, placed.range)) {
+                    let shared_record = ordered_arguments && placed.buf.is_some_and(|buffer| {
+                        dispatch_seal::shares_indirect_record(d.indirect.zip(args), placed.range, buffer)
+                    });
+                    if res.read && placed.range.len > 0 && !shared_record
+                        && compute_decision!(trace, epoch0, BUFFER_WRITER, check_buffer_writer(&cx.unrun, placed.range))
+                    {
                         // The detail is the first command that noted a write of the range (none: an unknown writer).
                         unrun_read.get_or_insert((refusal::UNRUN_WRITER_READ, base, cx.unrun.writer(placed.range).map(|c| cmd_seq(c).min(u64::from(u32::MAX - 1)) as u32), None));
                         if run_all {
@@ -8312,13 +8376,27 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         let mut launch_args: Option<(vk::Buffer, u64)> = None;
         let mut indirect_probe = None;
-        if let Some(a) = args {
+        if let (Some(mut a), Some(arg_range)) = (args, d.indirect) {
+            if ordered_arguments {
+                let reads: Vec<_> = bound.iter().filter_map(|binding| {
+                    let Bound::Buffer { res, placed, .. } = binding else { return None };
+                    let buffer = placed.buf?;
+                    (plan.resources[*res].read && dispatch_seal::shares_indirect_record(Some((arg_range, a)), placed.range, buffer))
+                        .then_some((placed.range, buffer))
+                }).collect();
+                a = super::resolve::ordered_indirect(cx, *at, arg_range, a, &reads)
+                    .map_err(|name| Why::at(name, arg_range.base))?;
+                // The resolver kernel reads the original record as storage.
+                // The ring copy is the source of the native indirect launch.
+                cx.io.rec.buffer_use(a, Use::Read);
+            }
             cx.io.rec.buffer_use(a, Use::Indirect);
             // The arguments are copied to the engine's indirect ring by the resolver kernel, just before this dispatch.
             let guest = d.indirect.map_or(0, |r| r.base);
             let (rb, ro, _) = if WHAT_IF { self.gpu.args_alloc_readback(12) } else { self.gpu.args_alloc(12) }
                 .map_err(|n| Why::at(n, guest))?;
-            let src = self.gpu.address_of(a.buffer).map_err(|n| Why::at(n, guest))? + a.offset;
+            let src = self.gpu.address_of(a.buffer).map_err(|n| Why::at(n, guest))?
+                .checked_add(a.offset).ok_or_else(|| Why::at(super::resolve::refusal::LOAD_ADDRESS_UNPROVEN, guest))?;
             let job = super::resolve::ArgsJob {
                 src,
                 guest,
@@ -8351,6 +8429,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         }
         // What the command stands on that a shader of the frame wrote is resolved on the device just before it (`resolve.rs`):
         // the kernel writes the block's words, so the block is given its place first.
+        if cx.unrun.is_live() && cx.io.arena.visibility().is_ok()
+            && jobs.iter().any(|job| job.kind != super::resolve::Kind::Args)
+            && (device_ranged || analysed.unbounded_store.is_some() || bound.iter().any(|binding| {
+                matches!(binding, Bound::Image { written: true, .. } | Bound::Buffer { written: true, .. } | Bound::Mips { .. })
+            }))
+        {
+            // A legacy resolver ring has no validity result for the whole
+            // operation. Leave its possible outputs protected until W can
+            // supply the guarded launch and B can attach the exact ticket.
+            return Err(Why::at(super::resolve::refusal::REFUSED, at.packet));
+        }
         let runs = if jobs.is_empty() {
             None
         } else {
@@ -8644,6 +8733,26 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             pair.phase("record_launch");
             pair.compare_recording(cb, cx.io.rec.recording());
         }
+        let buffer_writes = if cx.unrun.is_live() && !run_all && !cx.unrun.tainted_now()
+            && !device_ranged && analysed.unbounded_store.is_none()
+            && jobs.iter().all(|job| job.kind == super::resolve::Kind::Args)
+            && !bound.iter().any(|b| matches!(b, Bound::Image { written: true, .. } | Bound::Mips { .. }))
+            && bound.iter().any(|b| matches!(b, Bound::Buffer { written: true, placed: Placed { buf: Some(_), .. }, .. }))
+            && cx.io.arena.visibility().is_ok()
+        {
+            let mut outputs = bound.iter().filter_map(|binding| match binding {
+                Bound::Buffer { written: true, res, placed, .. } if placed.buf.is_some() => Some(*res),
+                _ => None,
+            });
+            let exact = outputs.next().filter(|&res| !plan.resources[res].read && outputs.next().is_none())
+                .and_then(|_| analysed.fill.as_ref().ok())
+                .filter(|_| direct && whole_groups)
+                .and_then(|shape| super::fillproof::dispatch_fill(shape, &user, prog.rsrc2, groups, local, whole_groups).ok())
+                .map(|fill| fill.range);
+            Some(PreparedBufferWrites::prepare(cx, *at, cb, &bound, exact).map_err(Why::new)?)
+        } else {
+            None
+        };
         let recorded = if let Some((at, scope)) = trace.seal_scope() {
             let mut evaluation = scope.compute_device_evaluation(at, epoch0, dispatch_seal::RECORD_LAUNCH);
             dispatch_seal::record_dispatch_launch(&mut evaluation, &mut *self.gpu, cb, &object, &descs, launch)
@@ -8661,7 +8770,11 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 }
             }
         }
-        recorded.map_err(Why::new)?;
+        if let Some(writes) = buffer_writes {
+            writes.finish(cx, cb, recorded).map_err(Why::new)?;
+        } else {
+            recorded.map_err(Why::new)?;
+        }
         if let Some(pair) = pair_trace.as_deref_mut() {
             pair.recorded();
         }
@@ -9101,23 +9214,40 @@ fn writer_log_dispatch_bound_mips_null_views_and_launch_proofs() {
 }
 
 impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamCompute<C, P, W> {
+    fn note_unknown_dispatch(at: &At, cx: &mut Ctx<'_>, why: &'static str) {
+        cx.unrun.raise(why);
+        if cx.unrun.is_live() && cx.io.arena.visibility().is_ok()
+            && let Err(name) = cx.images.with_history(&mut |history| {
+                history.block(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
+                    at: *at, output: u32::MAX, descriptor: None,
+                    reach: super::resource::Destination::Unbounded, inputs: Arc::from([]), why,
+                }))
+            })
+        {
+            cx.unrun.raise(name);
+        }
+    }
+
     /// What a dispatch that was not recorded would have written, from its program's code and the registers (the
     /// plan names each resource and whether the code stores to it; the descriptor words are read as a dispatch reads
     /// them; nothing runs). `program` is the registered hash, 0 for a program no registration names (the code at
     /// `addr` is what the dispatch runs). A buffer is its V# range, an image its T# extent (and is named to the image
     /// store); what cannot be bounded (a pointer store, an unbounded V#, a descriptor that cannot be read, a code
     /// that does not analyse, an image whose extent is not modelled) raises `unknown`, with its cause.
-    fn note_writes(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, cx: &mut Ctx<'_>) {
+    fn note_writes(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, cx: &mut Ctx<'_>, cause: &'static str) {
         let user_sgprs = (regs.get(Space::Sh, REG_RSRC2) >> 1) & 0x1F;
         if user_sgprs > MAX_USER_SGPRS {
-            return cx.unrun.raise("dispatch_user_sgprs");
+            return Self::note_unknown_dispatch(at, cx, "dispatch_user_sgprs");
         }
         let analysed = match self.plan(cx.io.arena, program, addr, regs.get(Space::Sh, REG_RSRC2), tid_seeds(regs)) {
             Ok(a) => a,
-            Err(e) => return cx.unrun.raise(e.verdict),
+            Err(e) => return Self::note_unknown_dispatch(at, cx, e.verdict),
         };
         let plan = &analysed.plan;
         let user: Vec<u32> = (0..user_sgprs).map(|i| regs.get(Space::Sh, REG_USER_DATA + i)).collect();
+        let user_proof = (0..user_sgprs).fold(0u32, |mask, i| {
+            mask | (u32::from(regs.proven(Space::Sh, REG_USER_DATA + i)) << i)
+        });
         enum Store {
             Buffer(GuestRange),
             Image([u32; 8], bool),
@@ -9128,12 +9258,35 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // Capture the map before reading any descriptor word. No second read of a
         // descriptor after another queue (or this command's first note) may change it.
         let group_generation = cx.unrun.is_live().then(|| crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire));
-        let mut stores: Vec<Store> = Vec::new();
+        let use_history = cx.unrun.is_live() && cx.io.arena.visibility().is_ok();
+        let mark = use_history.then(|| cx.io.arena.range_mark()).flatten();
+        let descriptor = |slot: usize, res: &rdna::analysis::Resource, words: &[u32]| {
+            let mark = mark?;
+            let generation = at.seq.checked_add(1)?;
+            if program == 0 || !res.dwords.iter().all(|prov| match prov {
+                rdna::analysis::Prov::Const(_) => true,
+                rdna::analysis::Prov::User(i) => regs.proven(Space::Sh, REG_USER_DATA + u32::from(*i)),
+                _ => false,
+            }) {
+                return None;
+            }
+            // These values come from the register snapshot of this exact
+            // queue occurrence. Reusing a packet address never reuses it.
+            Some(super::resource::Descriptor {
+                program, binding: slot as u32, source: Arc::new(res.clone()),
+                words: None, captured: Arc::from(words), generation, mark,
+            })
+        };
+        let mut stores = Vec::new();
         let mut blocked_store = None;
         {
             let guest = Guest { arena: cx.io.arena, stale: &self.stale, unrun: cx.unrun.book(), blanket: false, log: None, sub: cx.io.arena.submission(at.queue, at.submit), lax: None, watch: () };
             let bindings = super::ranges::RecordedBindings::new(plan);
-            for res in plan.resources.iter().filter(|r| r.written) {
+            for (slot, res) in plan.resources.iter().enumerate().filter(|(_, r)| r.written) {
+                if !res.dwords.iter().all(|p| descriptor_user_proved(p, user_proof)) {
+                    stores.push((slot, Store::Unknown("dispatch_store_unproven_descriptor_input"), None));
+                    continue;
+                }
                 if res.kind == ResKind::Global {
                     let store = match bindings.global_range(&guest, res, &user, addr, None) {
                         Ok((base, Some(len))) => match super::ranges::guest_range(base, len) {
@@ -9153,7 +9306,13 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             Store::Unknown(e.verdict)
                         }
                     };
-                    stores.push(store);
+                    stores.push((slot, store, None));
+                    continue;
+                }
+                if matches!(res.kind, ResKind::Buffer) && res.dwords.len() != 4
+                    || matches!(res.kind, ResKind::Image) && res.dwords.len() != 8
+                {
+                    stores.push((slot, Store::Unknown("destination_descriptor_unproven"), None));
                     continue;
                 }
                 let mut w = [0u32; 8];
@@ -9179,26 +9338,25 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     }
                 }
                 if let Some(e) = unread.take() {
-                    stores.push(Store::Unknown(e));
+                    stores.push((slot, Store::Unknown(e), None));
                     continue;
                 }
-                stores.push(match res.kind {
+                let store = match res.kind {
                     ResKind::Buffer => {
-                        // (A store through an unbound V#, FORMAT 0, is dropped: no records, `Vsharp::decode_bound`.)
-                        let v = Vsharp::decode_bound(&w);
-                        match buffer_range(&v, res, true, true)
-                            .ok().flatten().and_then(|len| super::ranges::guest_range(v.base, len).ok())
-                        {
-                            Some(r) if r.len == 0 => continue,
-                            Some(r) => Store::Buffer(r),
-                            None => Store::UnknownAt("dispatch_store_buffer_unbounded", v.base),
+                        let (base, span) = super::ranges::store_buffer_span(res, &w);
+                        match span {
+                            Ok(Some(r)) if r.len == 0 => continue,
+                            Ok(Some(r)) => Store::Buffer(r),
+                            _ => Store::UnknownAt("dispatch_store_buffer_unbounded", base),
                         }
                     }
                     ResKind::Global => unreachable!("global stores use the resolved pointer range"),
                     ResKind::Image => Store::Image(w, res.dwords.len() == w.len()),
                     ResKind::ImageTable => Store::Unknown("dispatch_store_image_table"),
                     ResKind::Sampler => continue,
-                });
+                };
+                let snapshot = descriptor(slot, res, &w[..res.dwords.len().min(w.len())]);
+                stores.push((slot, store, snapshot));
             }
         }
         if let Some(addr) = blocked_store {
@@ -9214,20 +9372,19 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
         // Count the original plan too: a dropped V#, implicit store, or missing
         // descriptor must never turn the remaining images into a complete group.
         let group = group_generation.filter(|_| (2..=4).contains(&stores.len())
-            && stores.iter().any(|s| matches!(s, Store::Image(..)))).map(|generation| {
+            && stores.iter().any(|(_, s, _)| matches!(s, Store::Image(..)))).map(|generation| {
             let mut veto = analysed.unbounded_store.or_else(|| cx.unrun.storage_group_veto());
             if program == 0 || !plan.errors.is_empty() || [REG_PGM_LO, REG_PGM_LO + 1, REG_RSRC1, REG_RSRC2,
                 REG_NUM_THREAD_X, REG_NUM_THREAD_X + 1, REG_NUM_THREAD_X + 2].into_iter().any(|r| !regs.proven(Space::Sh, r))
             { veto.get_or_insert("program_or_registers"); }
-            let mask = (0..user_sgprs).fold(0u32, |mask, i| mask | ((regs.proven(Space::Sh, REG_USER_DATA + i) as u32) << i));
             let written = plan.resources.iter().enumerate().filter(|(_, r)| r.written);
             let complete = written.clone().count() == stores.len();
             if !complete { veto.get_or_insert("omitted_store"); }
             let outputs = written.take(4).enumerate().map(|(index, (slot, res))| {
                 if !complete { return (slot, None); }
-                let words = match &stores[index] {
+                let words = match &stores[index].1 {
                     Store::Image(w, true) if res.kind == ResKind::Image && res.dwords.len() == 8 => {
-                        if !res.dwords.iter().all(|p| descriptor_user_proved(p, mask)) {
+                        if !res.dwords.iter().all(|p| descriptor_user_proved(p, user_proof)) {
                             veto.get_or_insert("unproven_descriptor_input");
                         }
                         Some(*w)
@@ -9239,7 +9396,33 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
             }).collect();
             super::issue::seam::SkippedStorageGroup { generation, outputs, veto }
         });
-        for s in stores {
+        let mut blockers = use_history.then(Vec::new);
+        for (output, s, descriptor) in stores {
+            if let Some(blockers) = &mut blockers {
+                use super::resource::DestinationResolver;
+                let resolver = super::resolve::ComputeDestinations {
+                    arena: cx.io.arena, images: &*cx.images, verify_input: None, completed: None,
+                };
+                let (maybe_reach, why) = match &s {
+                    Store::Buffer(r) => (Some((*r, true)), cause),
+                    Store::Image(w, _) => (super::images::texture_write_span(&*cx.images, w).ok().map(|r| (r, false)),
+                        cause),
+                    Store::Unknown(why) => (None, *why),
+                    Store::UnknownAt(why, base) => (cx.io.arena.pointer_extent(*base, true).ok()
+                        .map(|len| (GuestRange { base: *base, len }, false)), *why),
+                };
+                let unchanged = mark.is_some_and(|mark| cx.io.arena.range_mark() == Some(mark));
+                let reach = if let Some(descriptor) = &descriptor {
+                    resolver.classify(*at, descriptor).ok()
+                } else if unchanged {
+                    maybe_reach.and_then(|(r, exact)| resolver.buffer_or_allocation(r, exact).ok())
+                } else {
+                    None
+                }.unwrap_or(super::resource::Destination::Unbounded);
+                blockers.push(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
+                    at: *at, output: output as u32, descriptor, reach, inputs: Arc::from([]), why,
+                }));
+            }
             match s {
                 Store::Buffer(r) => cx.unrun.note(r),
                 Store::Image(w, complete) => {
@@ -9263,12 +9446,30 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 Store::Unknown(why) => {
                     unknown.get_or_insert(why);
                 }
-                // fixlive5b: a store through a base of unproven extent could have written only where the game's own GPU-visible mapping runs from the base (the
-                // rule a read of such a base binds by, `ptrext::pointer_extent`, G391). A live call only; a refused extent makes the cause unbounded.
+                // Bound possible game writes by the live mapping. Host binding
+                // limits and pending labels give no proof of a smaller reach.
                 Store::UnknownAt(why, base) => {
-                    let (arena, images) = (cx.io.arena, &*cx.images);
-                    unknown.bounded(&mut cx.unrun, why, base, || super::ptrext::pointer_extent(arena, images, base, true, None).map(|bound| bound.len));
+                    let arena = cx.io.arena;
+                    unknown.bounded(&mut cx.unrun, why, base, || arena.pointer_extent(base, true));
                 }
+            }
+        }
+        if let Some(mut blockers) = blockers {
+            if let Some(why) = analysed.unbounded_store {
+                blockers.push(super::resource::Blocker::Possible(super::resource::UnresolvedDestination {
+                    at: *at, output: u32::MAX, descriptor: None,
+                    reach: super::resource::Destination::Unbounded, inputs: Arc::from([]), why,
+                }));
+            }
+            if !blockers.is_empty()
+                && let Err(why) = cx.images.with_history(&mut |history| {
+                    for blocker in blockers.drain(..) {
+                        history.block(blocker)?;
+                    }
+                    Ok(())
+                })
+            {
+                unknown.get_or_insert(why);
             }
         }
         // One command, one unknown: the first thing about it that cannot be bounded.
@@ -9342,7 +9543,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 // book keeps what a skipped dispatch would have written).
                 if cx.unrun.tainted_now() {
                     cx.unrun.taint_finish(at.cmd());
-                    self.note_writes(at, program_address(regs), program, regs, cx);
+                    self.note_writes(at, program_address(regs), program, regs, cx, "dispatch_store_tainted");
                 }
                 for h in notes {
                     cx.io.holes.hole(h);
@@ -9359,7 +9560,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                     cx.io.holes.also(r);
                 }
                 // Nothing of it was recorded: what it would have written goes on the walk's book.
-                self.note_writes(at, program_address(regs), program, regs, cx);
+                self.note_writes(at, program_address(regs), program, regs, cx, why.verdict);
                 why.verdict()
             }
         }
@@ -9477,15 +9678,15 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DispatchCo
         self.binding_ranges_for_dispatch(at, d, program, regs, cx, capture);
     }
 
-    fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
-        self.note_writes(at, addr, 0, regs, cx);
+    fn skipped_before(&mut self, at: &At, addr: u64, regs: &Regs, why: &'static str, cx: &mut Ctx<'_>) {
+        self.note_writes(at, addr, 0, regs, cx, why);
     }
 
     /// A dispatch whose program identified and whose packet did not decode writes what that program writes: its plan is the
     /// registered program's (`program`: the content hash a code read must match), not the shortest prefix of the code at the address
     /// that decodes (`program` 0, which cuts a longer program at its first end and so notes fewer writes than it makes).
-    fn packet_refused_before(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, _why: &'static str, cx: &mut Ctx<'_>) {
-        self.note_writes(at, addr, program, regs, cx);
+    fn packet_refused_before(&mut self, at: &At, addr: u64, program: u64, regs: &Regs, why: &'static str, cx: &mut Ctx<'_>) {
+        self.note_writes(at, addr, program, regs, cx, why);
     }
 
     /// Reads the frame's watchdog slots back once. A slot whose first dword is not 0 holds a stopped loop: the

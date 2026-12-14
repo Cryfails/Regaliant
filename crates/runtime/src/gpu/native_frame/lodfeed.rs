@@ -576,6 +576,44 @@ pub fn tsharp_info(t: &Tsharp, form: &ResForm, stage: StageLod) -> (u32, Option<
     (info, None)
 }
 
+/// Build the translated feedback block from the actual selected table
+/// entries. The caller gets these from the guarded lookup, including the
+/// exact native sampler state after the selected view and border are known.
+pub(super) fn selected_feedback(
+    ticket: &super::resource::LookupTicket,
+    result: &super::resource::LookupResult,
+    image: (super::resource::TableVersion, &Tsharp),
+    sampler: (super::resource::TableVersion, &super::resource::SamplerState),
+    form: &ResForm,
+    max_bias: f32,
+) -> Result<super::resource::SamplingFeedback, &'static str> {
+    super::resource::BindingProof::Dynamic(ticket.clone()).permit(Some(result))?.check(ticket.consumer)?;
+    let (image, t) = image;
+    let (sampler, state) = sampler;
+    if !ticket.tables.contains(&image) {
+        return Err(name::TSHARP_GPU_RESOLVED);
+    }
+    if !ticket.tables.contains(&sampler) {
+        return Err(name::SSHARP_GPU_RESOLVED);
+    }
+    let (base, last) = view_of(t);
+    if base > last {
+        return Err(name::TSHARP_GPU_RESOLVED);
+    }
+    let (image_info, why) = tsharp_info(t, form, StageLod::On);
+    if let Some(why) = why {
+        return Err(why);
+    }
+    Ok(super::resource::SamplingFeedback {
+        image, sampler, image_info, sampler_info: sampler_feedback_words(state, max_bias),
+    })
+}
+
+fn sampler_feedback_words(state: &super::resource::SamplerState, max_bias: f32) -> [u32; 4] {
+    let info = crate::gpu::native_pass::rres_sampler::create_info(state);
+    lf::sampler_info(info.mip_lod_bias, info.min_lod, info.max_lod, max_bias, info.mipmap_mode == vk::SamplerMipmapMode::NEAREST)
+}
+
 /// A counted T# bound to a dispatch of a program stored without the feedback (the base set `direct::store::compute::native_spec`; `lower_with` adds the
 /// feedback where the code and the device have it, `compute_image_info`): what such a dispatch samples is not counted. Named (`FORM_NOT_FIXED`),
 /// never counted as nothing: the interval is tainted.
@@ -737,10 +775,8 @@ pub fn sampler_words(s: &[u32; 4]) -> Option<[u32; 4]> {
         anisotropy: crate::gpu::vk::sampler_anisotropy(),
         non_seamless: crate::gpu::vk::non_seamless_cube(),
     };
-    let made = rs::decode_for(*s, false, caps, rs::SampleUses::default()).ok().map(|spec| {
-        let ci = rs::create_info(&spec);
-        lf::sampler_info(ci.mip_lod_bias, ci.min_lod, ci.max_lod, c.limits.max_sampler_lod_bias, ci.mipmap_mode == vk::SamplerMipmapMode::NEAREST)
-    });
+    let made = rs::decode_for(*s, false, caps, rs::SampleUses::default()).ok()
+        .map(|spec| sampler_feedback_words(&spec, c.limits.max_sampler_lod_bias));
     MEMO.lock().get_or_insert_with(HashMap::new).insert(*s, made);
     made
 }

@@ -1140,6 +1140,13 @@ fn cs_whole_launch_takes_a_partial_count_that_makes_no_partial_group() {
     }
     // Both: the dimension in threads decides (covcomp4, `thread_dimensions_decide_the_last_group`), so counts that agree and counts that do not give the
     // same last group, `dim mod full`, and the counts are not read (a zero or a count above the full count beside it changes nothing).
+    let aligned = direct_packet([128, 3, 1], en | thread);
+    let (packet, canonical) = whole_launch(&Ok(aligned), &regs()).expect("aligned thread dimensions");
+    let packet = packet.unwrap();
+    assert_eq!(packet.groups, aligned.groups);
+    assert_eq!(packet.initiator & (en | thread), thread);
+    assert_eq!(canonical.tail, PartialTail::default());
+    assert!(whole_launch(&Ok(direct_packet([128, 3, 1], thread)), &regs()).is_none());
     let mut r = all.clone();
     r.set(Space::Sh, REG_NUM_THREAD_X, 64 | (36 << 16));
     let (_, canonical) = whole_launch(&Ok(direct_packet([100, 3, 1], en | thread)), &r).expect("agree");
@@ -2815,6 +2822,10 @@ pub(super) mod seam_consumer {
         let wrong = hash_of(&READER) ^ 1;
         t.store.0.insert(wrong, program(vec![buffer(0, false)]));
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), wrong, &regs_for(at, TABLE)), Verdict::Skip(refusal::PGM_HASH_DIFFERS));
+        let mut t = rig(vec![]);
+        put(&mut t.arena.bytes, at, &[0xFFFF_FFFF]); // Unknown instruction encoding.
+        t.arena.bytes.truncate((at - MEM) as usize + 4);
+        assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(at, TABLE)), Verdict::Skip(refusal::PGM_UNDECODABLE));
         let mut t = rig(vec![]);
         assert_eq!(t.dispatch(&direct_packet([1, 1, 1], 0), hash_of(&READER), &regs_for(MEM + 0x4000, TABLE)), Verdict::Skip(refusal::PGM_UNREADABLE));
     }

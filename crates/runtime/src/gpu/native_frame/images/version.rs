@@ -938,6 +938,11 @@ struct BlockRecord {
 #[derive(Default)]
 pub(super) struct History {
     live_cpu: bool,
+    /// G487 carry (`set_carry`): a publication whose old contents have no version goes ahead on the memory as it stands.
+    carry: bool,
+    /// The publication pieces of this history that carried their old contents (the static `PUBLICATION_PREVIOUS_CARRIED` is the process total).
+    #[allow(dead_code)] // read by the tests only
+    carried_pieces: u64,
     cpu: Option<Arc<dyn CpuWriteHistory + Send + Sync>>,
     next_image: u64,
     next_version: u64,
@@ -958,6 +963,31 @@ pub(super) struct History {
     /// The images with a color store that published fewer bytes than its cell (`ResourceHistory::padding_unpublished`).
     /// Never cleared; an image not in it reads whole cells.
     padding_unpublished: HashSet<ImageId>,
+}
+
+/// G487: the publications that went ahead without a version for their old contents (`publication_previous_contents_carried`), one per
+/// published piece. Shown by `previous_contents_carried_row`.
+pub static PUBLICATION_PREVIOUS_CARRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most lines `note_previous_contents_carried` prints.
+const PREVIOUS_CARRIED_LINE_CAP: u64 = 16;
+
+/// One count for a publication piece that carried its old contents, and one capped line naming the resource, its bytes and the evidence.
+/// Cost: one relaxed add; a line only for the first `PREVIOUS_CARRIED_LINE_CAP` pieces.
+fn note_previous_contents_carried(region: Region, why: &'static str) {
+    let before = PUBLICATION_PREVIOUS_CARRIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if before < PREVIOUS_CARRIED_LINE_CAP {
+        let kind = if matches!(region.resource, Resource::Image { .. }) { "image" } else { "bytes" };
+        crate::info!("NFRAME LIVE publication_previous_contents_carried {kind} {:#x}+{:#x} evidence={why}", region.bytes.base, region.bytes.len);
+    } else if before == PREVIOUS_CARRIED_LINE_CAP {
+        crate::info!("NFRAME LIVE publication_previous_contents_carried: {PREVIOUS_CARRIED_LINE_CAP} lines printed, later ones are not (cap)");
+    }
+}
+
+/// The `NFRAME LIVE` status row part of the carry above (leading space, as the row's other parts have): one relaxed load per print.
+#[allow(dead_code)] // the live status row (`live.rs`) appends it where it appends `dcc_carry_row`
+pub fn previous_contents_carried_row() -> String {
+    format!(" publication_previous_contents_carried={}", PUBLICATION_PREVIOUS_CARRIED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Adds to `padded` every image with a claim whose color stores leave bytes of its declared cell unpublished (allocation
@@ -996,6 +1026,21 @@ impl History {
 
     pub(super) fn set_cpu(&mut self, cpu: Arc<dyn CpuWriteHistory + Send + Sync>) {
         self.cpu = Some(cpu);
+    }
+
+    /// G487 carry mode of the history, as the image store's (`ImageStore::set_carry`). Off: the publication's previous-contents check
+    /// refuses as before (a strict replay). Cost: one field write.
+    #[allow(dead_code)] // the image store forwards its own `set_carry` here when that file next changes; the live engine is carry through `carries_old_contents`
+    pub(super) fn set_carry(&mut self, on: bool) {
+        self.carry = on;
+    }
+
+    /// Whether `publish` carries the old contents of a store that has no version for them (G487). True when the carry mode was set, and for
+    /// every live call: the live history is the one that reads the live CPU write kernel (`use_live_cpu`, no saved cursor installed by
+    /// `set_cpu`), and `BookRef::Live` is carry in every call. A saved replay (strict or run-all) installs its own cursor and keeps its
+    /// own answer. Cost: two field reads per publication piece that needs old contents.
+    fn carries_old_contents(&self) -> bool {
+        self.carry || (self.live_cpu && self.cpu.is_none())
     }
 
     pub(super) fn oldest_copy_mark(&self) -> Option<u64> {
@@ -2589,6 +2634,8 @@ impl ResourceHistory for History {
             .checked_add(writes.pieces().len() as u64)
             .ok_or("resource_version_ids_exhausted")?;
         let mut staged = Vec::with_capacity(writes.pieces().len());
+        // The pieces that carry their old contents (G487), counted when the publication commits, never for one that refuses.
+        let mut carried_notes: Vec<(Region, &'static str)> = Vec::new();
         for write in writes.pieces() {
             let store = write.store();
             let declaration = write.declaration();
@@ -2642,6 +2689,8 @@ impl ResourceHistory for History {
             }
             if let Some(load) = load {
                 let need = load.region(clip, region);
+                let carry = self.carries_old_contents();
+                let mut carried: Option<&'static str> = None;
                 self.inspect_without(
                     need,
                     &[backing],
@@ -2665,9 +2714,27 @@ impl ResourceHistory for History {
                         {
                             Ok(())
                         }
+                        // G487: the old contents have no version of this plane (no writer, a writer that did not run, a blocker, or
+                        // another plane's bytes). A LOAD pass keeps the texels the memory holds and a partial store keeps the rest of
+                        // its bytes: the publication goes ahead on the memory as it stands, and the first reason is counted and named.
+                        Evidence::Version(_) if carry => {
+                            carried.get_or_insert("other_plane");
+                            Ok(())
+                        }
+                        Evidence::Blocked(_) if carry => {
+                            carried.get_or_insert("blocked");
+                            Ok(())
+                        }
+                        Evidence::Missing(why) if carry => {
+                            carried.get_or_insert(why);
+                            Ok(())
+                        }
                         _ => Err("publication_previous_contents_unproven"),
                     },
                 )?;
+                if let Some(why) = carried {
+                    carried_notes.push((region, why));
+                }
             }
             if let Some(origin) = store.origin {
                 self.check_transfer_source(
@@ -2764,6 +2831,10 @@ impl ResourceHistory for History {
             });
             self.insert_version(version);
             ids.push(id);
+        }
+        for (region, why) in carried_notes {
+            self.carried_pieces += 1;
+            note_previous_contents_carried(region, why);
         }
         Ok(())
     }
@@ -3892,5 +3963,120 @@ mod n20na_tests {
         assert_eq!(checked_end(bare.bytes), Ok(BASE + 0x41), "a one-byte range is never empty");
         assert_eq!(Region::bare(BASE), Region::bare(BASE), "the same base gives the same report");
         assert_ne!(Region::bare(BASE), Region::bare(BASE + 1));
+    }
+}
+
+/// G487, unit N22-KA (K2): a publication whose old contents have no version goes ahead in a live call, and is counted. Made-up history, no device.
+#[cfg(test)]
+mod n22ka_tests {
+    use super::*;
+    use super::super::super::{
+        compute::At,
+        detile::SurfaceDesc,
+        resource::{Store, Timeline},
+    };
+    use ash::vk::Handle;
+
+    const UNPROVEN: &str = "publication_previous_contents_unproven";
+
+    /// One 64 by 64 RGBA8 colour image in a fresh history, and its whole-image region.
+    fn fixture() -> (History, Region) {
+        let native = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 56, width: 64, height: 64, levels: 1, slices: 1, linear_pitch: None,
+        }).unwrap();
+        let plane = GuestRange { base: 0x40_0000, len: native.size(1) };
+        let layout = Arc::new(ImageLayout {
+            format: vk::Format::R8G8B8A8_UNORM, aspect: vk::ImageAspectFlags::COLOR,
+            extent: vk::Extent3D { width: 64, height: 64, depth: 1 }, layers: 1, samples: 1,
+            stride: native.slice_size, plane, layout: Arc::new(native), metadata: Arc::from(Vec::new()),
+        });
+        let surface = Surface {
+            base: plane.base, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(1),
+            format: layout.format, extent: layout.extent, aspect: layout.aspect, image_aspect: layout.aspect,
+        };
+        let mut history = History::default();
+        let id = ResourceHistory::register(&mut history, surface.image, None, layout).unwrap();
+        history.bind_view(id, surface).unwrap();
+        let image = Region {
+            resource: Resource::Image { id, surface, span: Span { base: plane.base, lo: 0, hi: 0, first: 0, count: 1 } },
+            bytes: plane, rect: None, z: None, samples: None,
+        };
+        (history, image)
+    }
+
+    fn op(seq: u64) -> Operation {
+        Operation {
+            at: At { queue: 0, submit: 1, packet: seq * 4, seq },
+            batch: Batch { timeline: Timeline::Queue(0), value: 1 },
+            recording: 1, ordinal: 0,
+        }
+    }
+
+    fn backing(bytes: GuestRange) -> Backing {
+        Backing {
+            allocation: 1, storage: Storage::Owned { bytes, offset: 0, lifetime: 1 },
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 }, watch: 0,
+        }
+    }
+
+    /// A colour publication over `region`. `load`: the pass declares a LOAD of the old texels and stores none of its own (a draw that keeps
+    /// what it does not cover); not `load`: the store overwrites the whole region and declares no load.
+    fn publish(history: &mut History, op: Operation, region: Region, load: bool) -> Result<VersionId, &'static str> {
+        let (declared_load, overwrite) = if load { (Coverage::Whole, Coverage::None) } else { (Coverage::None, Coverage::Whole) };
+        let declaration = WriteDeclaration { op, output: 0, usage: Use::Color, reach: region, load: declared_load, overwrite };
+        let mut writes = vec![RecordedWrite::fixture(declaration, backing(region.bytes),
+            Store { region, overwrite, content: Content::Native, origin: None })];
+        let mut ids = Vec::new();
+        ResourceHistory::publish(history, VerifiedWrites::check(&mut writes, |_| unreachable!())?, &[], &mut ids)?;
+        ids.pop().ok_or("resource_version_changed")
+    }
+
+    /// Carry (set, or a live history): a LOAD publication over bytes with no version publishes, and is counted once per piece, in the history
+    /// and in the process total.
+    #[test]
+    fn n22ka_carry_publish_without_an_old_version_goes_ahead_and_counts() {
+        let (mut history, image) = fixture();
+        history.set_carry(true);
+        let before = PUBLICATION_PREVIOUS_CARRIED.load(std::sync::atomic::Ordering::Relaxed);
+        let id = publish(&mut history, op(1), image, true).expect("the carried publication goes ahead");
+        assert!(history.versions.contains_key(&id), "the version is published");
+        assert_eq!(history.carried_pieces, 1);
+        assert!(PUBLICATION_PREVIOUS_CARRIED.load(std::sync::atomic::Ordering::Relaxed) > before, "the process total counts it");
+        assert!(previous_contents_carried_row().starts_with(" publication_previous_contents_carried="));
+    }
+
+    /// A live history (the live CPU kernel in use, no saved cursor) is carry without `set_carry`, as every live call is.
+    #[test]
+    fn n22ka_a_live_history_carries_the_publication() {
+        let (mut history, image) = fixture();
+        assert!(!history.carries_old_contents(), "a fresh history is strict");
+        history.use_live_cpu();
+        assert!(history.carries_old_contents(), "the live history carries");
+        publish(&mut history, op(1), image, true).expect("goes ahead live");
+        assert_eq!(history.carried_pieces, 1);
+    }
+
+    /// Strict (the default, a saved replay): the same publication still refuses by its name and publishes nothing.
+    #[test]
+    fn n22ka_strict_publish_without_an_old_version_still_refuses() {
+        let (mut history, image) = fixture();
+        assert_eq!(publish(&mut history, op(1), image, true), Err(UNPROVEN));
+        assert!(history.versions.is_empty(), "nothing is published");
+        assert_eq!(history.carried_pieces, 0);
+        history.set_carry(true);
+        history.set_carry(false);
+        assert_eq!(publish(&mut history, op(1), image, true), Err(UNPROVEN), "carry turned off refuses again");
+    }
+
+    /// Must change nothing: with carry on, a publication whose old contents have a version of the same plane publishes as before and counts
+    /// nothing, and a whole overwrite that declares no load never looks at old contents.
+    #[test]
+    fn n22ka_carry_changes_nothing_when_the_old_contents_have_a_version() {
+        let (mut history, image) = fixture();
+        history.set_carry(true);
+        publish(&mut history, op(1), image, false).expect("a whole overwrite");
+        assert_eq!(history.carried_pieces, 0, "no load, nothing carried");
+        publish(&mut history, op(2), image, true).expect("a LOAD over the first version");
+        assert_eq!(history.carried_pieces, 0, "the old contents had a version: not counted");
     }
 }

@@ -21,14 +21,14 @@
 //! compare pair, a few compares on the T# word 3 and the surface, plus one cached format-property answer per format. The GPU does
 //! nothing beyond the comparison sample.
 //!
-//! What is not handled is refused by name: a comparing row with no compare pair (`compare_sampler`), an S# or an image a shader of
-//! the frame wrote (`compare_sampler_gpu_resolved`, `compare_sampler_view_unresolved`: the resolver has no job for the comparing form and
-//! the CPU has no format to check), an image the dispatch also writes (`compare_sampler_image_written`).
+//! GPU-written descriptors need a versioned pair and an exact selected image.
+//! The legacy single-slot resolver continues to refuse those dispatches.
 
 use super::*;
 use crate::gpu::native_frame::draw::{compare_view_type, refusal as draw_refusal};
 use crate::gpu::native_pass::rres_sampler;
 use super::super::images::minmax::SampleForms;
+use super::super::resource::{Comparison, DescriptorTables, ImageId, Operation, SamplerPair, TableChange, TableVersion};
 pub(super) use crate::gpu::native_pass::rres_sampler::SampleUses;
 use std::collections::HashMap;
 
@@ -110,6 +110,40 @@ pub(super) fn unsupported(slots: &ComputeSlots, res: usize, pairs: &[(usize, usi
 /// Why a sampler resource whose S# a shader of the frame wrote cannot be bound: it has a comparing row.
 pub(super) fn gpu_refusal(slots: &ComputeSlots, res: usize) -> Option<&'static str> {
     has_compare_row(slots, res).then_some(GPU_RESOLVED)
+}
+
+/// Publish both forms in one table version. The caller supplies the ordered
+/// owner operation and retains the resources until the version is retired.
+#[allow(dead_code)] // I and T use this after reserving both slots.
+pub(in crate::gpu::native_frame) fn publish_samplers(
+    tables: &mut dyn DescriptorTables, owner: Operation, pair: SamplerPair,
+) -> Result<TableVersion, &'static str> {
+    pair.keys()?;
+    tables.publish_changes(owner, &[TableChange::Samplers(pair)])
+}
+
+/// Resolve a row from a pinned publication. I supplies the image and sampler
+/// proven by the GPU lookup. A sampler key match alone cannot establish which
+/// view, swizzle or incarnation the comparison was prepared for.
+#[allow(dead_code)] // I uses this with its guarded resolver.
+pub(in crate::gpu::native_frame) fn selected_sampler(
+    pair: &SamplerPair,
+    selected_key: Key,
+    image: ImageId,
+    view: Surface,
+    mapping: [vk::ComponentSwizzle; 4],
+) -> Result<Comparison, &'static str> {
+    let [ordinary, comparing] = pair.keys()?;
+    if (image, view, mapping) != (pair.image, pair.view, pair.mapping) {
+        return Err(VIEW_UNRESOLVED);
+    }
+    if selected_key == ordinary {
+        return Ok(Comparison::Native(pair.ordinary));
+    }
+    if selected_key == comparing {
+        return Ok(pair.comparison);
+    }
+    Err("desc_gpu_sampler_unregistered")
 }
 
 /// One binding of a sampler resource.

@@ -678,6 +678,15 @@ pub trait Recorder {
     fn write_image_stamps(&mut self, _claim: resource::Claim, _home: u64, _layer: u64) -> Result<(), &'static str> {
         Err("write_image_stamp_unproven")
     }
+    /// Before the command's draw or dispatch, enter the ordered image
+    /// initialization path. Return the ordinal for this bind's clear.
+    fn begin_texture_lifetime(&mut self, _at: At) -> Result<u32, &'static str> {
+        Err("resource_lifetime_order_unavailable")
+    }
+    /// Confirm the transaction actually published its issued clear receipts.
+    fn finish_texture_lifetime(&mut self, _bound: bool) -> Result<(), &'static str> {
+        Ok(())
+    }
     fn reserve_color(&mut self, _cb: vk::CommandBuffer, _surface: Surface, _range: GuestRange) {}
     fn reserved_color(&self, _surface: Surface) -> bool { false }
     fn reserve_cell(&mut self, _cb: vk::CommandBuffer, _surface: Surface, _index: u32, _range: GuestRange, _count: u32) {}

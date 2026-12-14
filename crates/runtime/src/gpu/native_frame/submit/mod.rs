@@ -445,7 +445,7 @@ impl Q {
     fn recording_side(&self) -> Option<SideRecording> {
         self.side_recording.filter(|side| {
             side.value > self.side_last && side.after == self.last_value
-                && self.side_ring[side.pool].held
+                && self.side_ring.get(side.pool).is_some_and(|pool| pool.held)
                 && self.side_ring.iter().filter(|pool| pool.held).count() == 1
         })
     }
@@ -1563,6 +1563,15 @@ impl Spine {
         Ok(OrderBatch { timeline: Timeline::GraphicsSide(slot), value })
     }
 
+    /// Read the registered side identity without reopening a reservation.
+    pub(super) fn active_side_recording(&self, batch: OrderBatch, pool: usize, after: u64) -> Result<(), Stop> {
+        let Timeline::GraphicsSide(slot) = batch.timeline else { return Err(Stop(waits::MISSING_BATCH)) };
+        let q = self.qs.get(slot).ok_or(Stop(waits::MISSING_BATCH))?.lock();
+        self.check(&q)?;
+        q.recording_side().filter(|side| side.pool == pool && side.after == after && side.value == batch.value)
+            .map(|_| ()).ok_or(Stop(waits::MISSING_BATCH))
+    }
+
     /// The newest batch value that holds anything recorded on `slot` so far (the open batch's, when it holds work): the queue has
     /// finished all it has recorded once `done_value` reaches it.
     pub fn recorded_through(&self, slot: usize) -> u64 {
@@ -1935,7 +1944,7 @@ impl Spine {
     /// or a fatal device error. Never waits on a reader or on a lock a reader holds while it waits.
     pub fn run(self: Arc<Self>) {
         crate::log::set_thread_name("nframe-complete");
-        let mut resource_done = [0; MAX_QUEUES];
+        let mut resource_done = [(0, 0); MAX_QUEUES];
         loop {
             if self.host.shutting_down() || self.fatal.get().is_some() {
                 break;
@@ -1947,11 +1956,19 @@ impl Spine {
                 break;
             }
             self.step(Instant::now());
-            for (slot, last) in resource_done.iter_mut().enumerate() {
+            for (slot, (game_last, side_last)) in resource_done.iter_mut().enumerate() {
                 let done = self.done_value(slot);
-                if done > *last {
-                    super::live::resource_batch_completed(&self, slot, done);
-                    *last = done;
+                if done > *game_last {
+                    super::live::resource_batch_completed(&self, OrderBatch { timeline: Timeline::Queue(slot), value: done });
+                    *game_last = done;
+                    // A completed game batch carries the side semaphore
+                    // wait it submitted with. Use that actual edge.
+                    let side = self.q(slot).retired_order.batches()
+                        .find(|batch| batch.timeline == Timeline::GraphicsSide(slot));
+                    if let Some(batch) = side.filter(|batch| batch.value > *side_last) {
+                        super::live::resource_batch_completed(&self, batch);
+                        *side_last = batch.value;
+                    }
                 }
             }
         }
@@ -2794,7 +2811,13 @@ impl QueueOrder for Spine {
                 if !direct && !self.orders_batch(op.batch, writer.batch)? {
                     return Err(Stop(waits::UNORDERED));
                 }
-                if phase == Phase::Recorded && op.batch.timeline != writer.batch.timeline {
+                // Submission gates already enforce a proved side edge in
+                // either direction within this slot. A recorded predecessor
+                // can stay queued while the dependent recording is built.
+                let local_side_edge = matches!((writer.batch.timeline, op.batch.timeline),
+                    (Timeline::Queue(writer), Timeline::GraphicsSide(reader))
+                    | (Timeline::GraphicsSide(writer), Timeline::Queue(reader)) if writer == reader);
+                if phase == Phase::Recorded && op.batch.timeline != writer.batch.timeline && !local_side_edge {
                     return Ok(Dependency::Submit(writer.batch));
                 }
                 Ok(Dependency::Ready)

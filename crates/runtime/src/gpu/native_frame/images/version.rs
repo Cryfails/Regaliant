@@ -1142,13 +1142,13 @@ impl History {
     }
 
     /// Whether `piece` is ordered before a host write numbered `event`, so the host bytes may cut it. A host version is when it is
-    /// older. A GPU version of bytes (a buffer's, never an image's: an image's contents live in the image) is when its batch is
+    /// older. A GPU version of bytes (a buffer's or the game's metadata buffer's, never an image's: an image's contents live in the image) is when its batch is
     /// complete, so no write of it is still to come, and `replaces` agrees that the memory holds what it wrote.
     fn ordered_before_host(&self, piece: &ResourceVersion, event: u64, replaces: &dyn Fn(&RecordedWrite) -> bool) -> bool {
         match &piece.producer {
             Producer::Host { event: old } => *old < event,
             Producer::Gpu { write, .. } => {
-                matches!(piece.region.resource, Resource::Buffer(_) | Resource::Host)
+                matches!(piece.region.resource, Resource::Buffer(_) | Resource::Metadata(_) | Resource::Host)
                     && self.phase_of(write.declaration().op.batch) == Phase::Completed
                     && replaces(write)
             }
@@ -2485,7 +2485,10 @@ impl ResourceHistory for History {
         event: u64,
         cuts: &[Invalidation],
     ) -> Result<VersionId, &'static str> {
-        self.host_write_over(region, backing, event, cuts, &|_| true)
+        // A kernel port write: its bytes are guest memory, and nothing here says a GPU version's own write went to that memory in
+        // place. So no GPU version gives way to it, as before H1. Only a caller that can vouch for the write (`host_write_over`,
+        // the read path's `in_place`) lets a completed one go.
+        self.host_write_over(region, backing, event, cuts, &|_| false)
     }
 
     fn host_write_over(
@@ -3102,6 +3105,10 @@ mod n18u5_order_tests {
         ResourceHistory::progress(&mut history, op(0, 1).batch, Phase::Completed).unwrap();
         assert_eq!(history.host_write_over(host, backing(host.bytes), 5, &[], &|_| false), Err("resource_unordered_writers"));
         assert_eq!(newest(&history, buffer, reader), [(first, false)]);
+        // The plain host write (a kernel port write) vouches for nothing: a completed GPU version still stands against it, as it
+        // did before H1.
+        assert_eq!(history.host_write(host, backing(host.bytes), 5, &[]), Err("resource_unordered_writers"));
+        assert_eq!(newest(&history, buffer, reader), [(first, false)]);
         let vouched = std::cell::Cell::new(0);
         let said = history.host_write_over(host, backing(host.bytes), 5, &[], &|write| {
             vouched.set(vouched.get() + 1);
@@ -3110,7 +3117,8 @@ mod n18u5_order_tests {
         assert_eq!(vouched.get(), 1);
         assert_eq!(newest(&history, buffer, reader), [(said, false)]);
         assert!(matches!(history.versions[&said].pieces[0].producer, Producer::Host { event: 5 }));
-        // The plain host write (a kernel port write) takes the same rule.
+        // The plain host write (a kernel port write) vouches for nothing: it gives way only to older host versions, so it takes
+        // the host version the read path made.
         let again = history.host_write(host, backing(host.bytes), 6, &[]).unwrap();
         assert_eq!(newest(&history, buffer, reader), [(again, false)]);
         // A host version gives way to a newer one only.
@@ -3122,6 +3130,22 @@ mod n18u5_order_tests {
         publish(&mut with_image, op(0, 1), image, Use::Color).unwrap();
         ResourceHistory::progress(&mut with_image, op(0, 1).batch, Phase::Completed).unwrap();
         assert_eq!(with_image.host_write_over(host, backing(host.bytes), 5, &[], &|_| true), Err("resource_unordered_writers"));
+        // The game's metadata buffer is bytes like a buffer: a completed GPU version of it gives way the same way, only where the
+        // caller vouches for it. (A GPU write is never published over `Resource::Host`: `write_host_requires_publication`.)
+        for kind in 0..1 {
+            let (mut other, _, buffer) = fixture();
+            let Resource::Buffer(buf) = buffer.resource else { unreachable!() };
+            let wrote = Region { resource: Resource::Metadata(buf), ..buffer };
+            let first = publish(&mut other, op(0, 1), wrote, Use::Write).unwrap();
+            ResourceHistory::progress(&mut other, op(0, 1).batch, Phase::Submitted).unwrap();
+            assert_eq!(other.host_write_over(host_over(buffer), backing(buffer.bytes), 5, &[], &|_| true), Err("resource_unordered_writers"));
+            ResourceHistory::progress(&mut other, op(0, 1).batch, Phase::Completed).unwrap();
+            assert_eq!(other.host_write_over(host_over(buffer), backing(buffer.bytes), 5, &[], &|_| false), Err("resource_unordered_writers"));
+            assert_eq!(newest(&other, wrote, reader), [(first, false)]);
+            let taken = other.host_write_over(host_over(buffer), backing(buffer.bytes), 5, &[], &|_| true).unwrap();
+            assert_ne!(taken, first, "kind {kind}");
+            assert_eq!(newest(&other, wrote, reader), [(taken, false)], "kind {kind}");
+        }
         // A GPU version of another queue, complete, is just as complete: the order of the host bytes is not a queue's.
         let (mut other, _, buffer) = fixture();
         publish(&mut other, op(1, 1), buffer, Use::Write).unwrap();

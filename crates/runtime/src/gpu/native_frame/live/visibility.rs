@@ -5,9 +5,9 @@ use super::super::{
     compute::{At, GuestRange, refusal},
     issue::seam::{Arena, BufRef, Use},
     resource::{
-        Access, Backing, Blocker, ClearValue, Content, Coverage, CpuWriteHistory, Dependency, Destination, Evidence,
+        Access, Backing, Batch, Blocker, ClearValue, Content, Coverage, CpuWriteHistory, Dependency, Destination, Evidence,
         LookupValidation, Operation, Phase, Producer, QueueOrder, RecordedWrite, Region, Resource,
-        ResourceHistory, Storage, UnresolvedDestination, VerifiedWrites, VersionId, Visibility,
+        ResourceHistory, Storage, Timeline, UnresolvedDestination, VerifiedWrites, VersionId, Visibility,
         WriteCursor, checked_end,
     },
 };
@@ -291,6 +291,13 @@ fn host_answerable(why: &str) -> bool {
 /// Whether the read is a GPU read of bytes whose every run is the game's own memory (`Storage::Direct`), where the device reads the
 /// memory in place. An image's contents, a write, and an engine-owned allocation (the device reads its own copy, which memory says
 /// nothing about) are not.
+///
+/// An owned run (and a completed GPU write that is not in place) keeps its refusal here, and no PC way is missing for it: a PC engine
+/// stages the CPU's bytes and copies them into the allocation, in queue order, before the read, then the history records a Host
+/// version once that copy is recorded. The copy is a command, and this check has no command buffer. It belongs where the buffer
+/// input is pinned with one: `resolve.rs` `pin_buffer_input` (and `pin_copy_source`), called from the dispatch recorder in
+/// `compute.rs` and `draw/color_pass.rs`. `History::host_write_over` already takes the Owned run and the capture event for that
+/// record. (Files outside H1's list.)
 fn host_read(access: Access, request: Region, runs: &[Backing]) -> bool {
     matches!(access, Access::Gpu { usage: Use::Read | Use::Indirect | Use::TransferSrc, .. })
         && matches!(request.resource, Resource::Host | Resource::Buffer(_) | Resource::Metadata(_))
@@ -802,8 +809,25 @@ impl LiveShared {
     /// publication cuts what it replaces, so the cuts see them. The store's own bytes are in the arena's pending write table, so
     /// that guard cannot be asked here; the history's answer alone decides, and a pending CP effect over a binding the shader
     /// writes was refused when the binding was located.
-    fn adopt_old_contents(&self, writes: &[RecordedWrite]) {
-        let wanted: Vec<&RecordedWrite> = writes.iter().filter(|write| byte_store(write) && old_bytes_wanted(write)).collect();
+    fn adopt_old_contents(&self, writes: &[RecordedWrite], cp_pending: Option<&dyn Fn(u64, u64) -> bool>) {
+        // The spine's pending CP effects (a label booked and not yet written) are the caller's to ask: `LiveShared` holds no spine.
+        // Without the check adoption stays off, so a label can never become host bytes here.
+        let Some(cp_pending) = cp_pending else { return };
+        let mut wanted = Vec::new();
+        for (index, write) in writes.iter().enumerate().filter(|(_, write)| byte_store(write) && old_bytes_wanted(write)) {
+            let bytes = write.store().region.bytes;
+            let end = bytes.base.saturating_add(bytes.len);
+            // Another store of this publication over the same bytes comes first or after: its version is not in the history yet, so
+            // the old bytes are not the CPU's to take. The publication refuses as it did.
+            let shared = writes.iter().enumerate().any(|(other, w)| {
+                let theirs = w.store().region.bytes;
+                other != index && theirs.base < end && bytes.base < theirs.base.saturating_add(theirs.len)
+            });
+            if shared || self.arena_speaks_for(bytes, write.declaration().op.batch) || cp_pending(bytes.base, end) {
+                continue;
+            }
+            wanted.push(write);
+        }
         if wanted.is_empty() {
             return;
         }
@@ -819,16 +843,43 @@ impl LiveShared {
         });
     }
 
+    /// Whether the arena holds something over `bytes` that is not the publishing batch's own record: a recorded GPU write of another
+    /// batch that has not finished (`Arena::gpu_written` asks the same table, but the publishing write's own entry sits in it, so
+    /// the entries of its own batch are set aside here), a write that names no range, or a CP word whose effect has not run. Cost:
+    /// one lock of the write table and a scan of its pending entries.
+    fn arena_speaks_for(&self, bytes: GuestRange, own: Batch) -> bool {
+        let end = bytes.base.saturating_add(bytes.len);
+        let mine = |w: &super::GpuWrite| matches!(own.timeline, Timeline::Queue(slot) if w.slot == slot) && w.value == own.value;
+        let m = self.arena.pruned();
+        m.gpu.iter().any(|w| w.start < end && bytes.base < w.end && !mine(w))
+            || m.wide.iter().any(|w| !mine(w))
+            || m.cp.range(bytes.base & !3..end).next().is_some()
+    }
+
+    /// `publish_claims` for a caller that holds no spine to ask about pending CP effects: a store's old bytes are never taken as the
+    /// CPU's (`adopt_old_contents`), so a publication that needs them refuses as before.
     pub(crate) fn publish_claims(
         &self,
         writes: &mut Vec<RecordedWrite>,
         validation: Option<&dyn LookupValidation>,
         ids: &mut Vec<VersionId>,
     ) -> Result<Operation, &'static str> {
+        self.publish_claims_with(writes, validation, ids, None)
+    }
+
+    /// `cp_pending(start, end)`: a CPU effect of any queue (a label, a stamp, a deferred word) is still to be written over the bytes
+    /// and this publication is not ordered after it. A recorder passes `Spine::gpu_read_hits_cp_effect` for its slot.
+    pub(crate) fn publish_claims_with(
+        &self,
+        writes: &mut Vec<RecordedWrite>,
+        validation: Option<&dyn LookupValidation>,
+        ids: &mut Vec<VersionId>,
+        cp_pending: Option<&dyn Fn(u64, u64) -> bool>,
+    ) -> Result<Operation, &'static str> {
         let first_id = ids.len();
         let count = writes.len();
         self.keep_whole_overwrites_fresh(writes);
-        self.adopt_old_contents(writes);
+        self.adopt_old_contents(writes, cp_pending);
         let mut replacements = super::write_claims::OutputList::default();
         if self.words.has_notes() {
             for fresh in writes.iter().filter_map(|write| write.replacement) {
@@ -1225,25 +1276,32 @@ mod blocked_read_tests {
 #[cfg(test)]
 mod h1_host_bytes_tests {
     use super::super::super::{
-        compute::At,
+        compute::{At, ComputeId, ComputeStore, CsProgram},
+        effects::Host,
         images::NativeImages,
-        issue::seam::{RangeMark, Span, Surface},
+        issue::seam::{GraphicsKey, GraphicsProgram, RangeMark, ShaderStore, Span, Surface},
         resource::{
             Batch, CpuChange, ImageId, Invalidation, MappingGeneration, Store, Timeline, WriteDeclaration,
         },
+        submit::Stop,
     };
+    use super::super::{Progress, StoredImages, Windows};
     use super::*;
     use crate::mem::{BackingRun, DirectBacking};
     use ash::vk::{self, Handle};
 
     const NO_CAPTURE: &str = "fixture_has_no_capture";
     const UNPROVEN: &str = "publication_previous_contents_unproven";
+    /// What the made-up stores and queues answer.
+    const STUB: &str = "stub_unavailable";
     const MARK: RangeMark = RangeMark { touched: 1, image: 1, cp: 1, map: 5, copies: 1 };
 
     /// A CPU write history: each recorded write numbers the write watch, and a cursor taken before it sees it as a change.
     struct Cpu {
         stamp: AtomicU64,
         writes: parking_lot::Mutex<Vec<(u64, GuestRange)>>,
+        /// The run a capture hands out (with the watch at the time of the capture). None: a capture fails, as it did.
+        template: parking_lot::Mutex<Option<Backing>>,
     }
 
     impl Cpu {
@@ -1263,7 +1321,8 @@ mod h1_host_bytes_tests {
         }
 
         fn capture(&self, _: GuestRange) -> Result<WriteCursor, &'static str> {
-            Err(NO_CAPTURE)
+            let run = self.template.lock().ok_or(NO_CAPTURE)?;
+            Ok(WriteCursor { run: Backing { watch: self.now(), ..run } })
         }
 
         fn record(&mut self, _: CpuChange) -> Result<(), &'static str> {
@@ -1287,7 +1346,9 @@ mod h1_host_bytes_tests {
     }
 
     fn rig() -> (NativeImages, Arc<Cpu>) {
-        let cpu = Arc::new(Cpu { stamp: AtomicU64::new(0), writes: parking_lot::Mutex::new(Vec::new()) });
+        let cpu = Arc::new(Cpu {
+            stamp: AtomicU64::new(0), writes: parking_lot::Mutex::new(Vec::new()), template: parking_lot::Mutex::new(None),
+        });
         let mut images = NativeImages::new();
         images.bind_resource_cpu_history(cpu.clone());
         (images, cpu)
@@ -1343,8 +1404,12 @@ mod h1_host_bytes_tests {
 
     /// What the history answers for each cell of a read: "host", "gpu", "blocked" or the refusal.
     fn answers(history: &dyn ResourceHistory, request: Region, runs: &[Backing]) -> Vec<String> {
+        answers_as(history, reader(), request, runs)
+    }
+
+    fn answers_as(history: &dyn ResourceHistory, access: Access, request: Region, runs: &[Backing]) -> Vec<String> {
         let mut found = Vec::new();
-        history.inspect(request, runs, reader(), &mut |_, evidence| {
+        history.inspect(request, runs, access, &mut |_, evidence| {
             found.push(match evidence {
                 Evidence::Version(version) => match version.producer {
                     Producer::Host { .. } => "host".to_string(),
@@ -1548,5 +1613,222 @@ mod h1_host_bytes_tests {
         assert_eq!(publish(history, partial(), &[cut]).map(|ids| ids.len()), Ok(1));
         // The store's version covers its whole region (the half it kept is the CPU's bytes it was published over).
         assert_eq!(answers(&*history, region, &[run]), ["gpu"]);
+    }
+
+    /// A made-up host, windows, queue order and shader store: the smallest `LiveShared` the publication checks of this file can run on.
+    struct NoHost;
+
+    impl Host for NoHost {
+        fn valid(&self, _: u64, _: u64) -> bool { true }
+        fn mapped(&self, _: u64, _: u64) -> bool { true }
+        fn rd32(&self, _: u64) -> u32 { 0 }
+        fn rd64(&self, _: u64) -> u64 { 0 }
+        fn wr32(&self, _: u64, _: u32) {}
+        fn wr64(&self, _: u64, _: u64) {}
+        fn copy(&self, _: u64, _: u64, _: u64) {}
+        fn clock(&self) -> u64 { 0 }
+        fn shutting_down(&self) -> bool { false }
+        fn eop(&self, _: u32) {}
+        fn flip(&self, _: i32, _: i32, _: i64) -> Result<crate::gpu::native_frame::effects::FlipInfo, i32> { Err(0) }
+        fn display_busy(&self, _: i32, _: i32) -> bool { false }
+        fn note_flip(&self) -> u64 { 0 }
+        fn pause(&self, _: u32) {}
+        fn wait_budget(&self) -> std::time::Duration { std::time::Duration::ZERO }
+    }
+
+    struct NoQueues;
+
+    impl Progress for NoQueues {
+        fn done(&self, _: usize) -> u64 { 0 }
+    }
+
+    struct NoWindows;
+
+    impl Windows for NoWindows {
+        fn window(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err(STUB) }
+        fn guest_of(&self, _: vk::Buffer) -> Option<u64> { None }
+    }
+
+    struct NoShaders;
+
+    impl ComputeStore for NoShaders {
+        fn compute(&self, _: &ComputeId) -> Result<CsProgram, &'static str> { Err(STUB) }
+    }
+
+    impl ShaderStore for NoShaders {
+        fn graphics(&self, _: &GraphicsKey) -> Result<Arc<GraphicsProgram>, &'static str> { Err(STUB) }
+    }
+
+    /// Every batch is in the one phase.
+    struct OnePhase(Phase);
+
+    impl QueueOrder for OnePhase {
+        fn phase(&self, _: Batch) -> Result<Phase, Stop> { Ok(self.0) }
+        fn dependency(&self, _: Operation, _: Access) -> Result<Dependency, Stop> { Err(Stop(STUB)) }
+        fn advance(&self, _: Batch, _: Access) -> Result<Dependency, Stop> { Err(Stop(STUB)) }
+        fn pending_word(&self, _: Access, _: GuestRange, _: crate::gpu::native_frame::submit::pending::ReadRefusal)
+            -> Result<Dependency, Stop> { Err(Stop(STUB)) }
+    }
+
+    /// A `LiveShared` over a native history and the CPU write history, with the visibility providers bound. `held` is the run a CPU
+    /// capture hands out.
+    fn shared(phase: Phase, held: Backing) -> (Arc<LiveShared>, Arc<Cpu>, Arc<dyn QueueOrder + Send + Sync>) {
+        let cpu = Arc::new(Cpu {
+            stamp: AtomicU64::new(0), writes: parking_lot::Mutex::new(Vec::new()), template: parking_lot::Mutex::new(Some(held)),
+        });
+        let arena = Arc::new(LiveArena::new(Arc::new(NoHost), Arc::new(NoWindows), Arc::new(NoQueues)));
+        let mut images = NativeImages::new();
+        images.bind_resource_cpu_history(cpu.clone());
+        let shared = LiveShared::with_images(
+            arena, Arc::new(NoShaders), StoredImages::Native(Box::new(images)), None, Box::new(|| Err(STUB.into())), None,
+        );
+        let order: Arc<dyn QueueOrder + Send + Sync> = Arc::new(OnePhase(phase));
+        shared.bind_resource_visibility(&order, cpu.clone()).unwrap();
+        (shared, cpu, order)
+    }
+
+    fn history_answers(shared: &LiveShared, request: Region, runs: &[Backing]) -> Vec<String> {
+        let mut found = Vec::new();
+        shared.live_history(&mut |history| {
+            found = answers(&*history, request, runs);
+            Ok(())
+        }).unwrap();
+        found
+    }
+
+    /// `keep_whole_overwrites_fresh`: a store that replaces all of its bytes and is recorded, not yet run, takes a capture of now, so a
+    /// CPU mark elsewhere in its page since its first capture is no change after the write. A store that keeps old bytes, a store
+    /// with a declared load, one whose batch has run, and one that is not plain game bytes keep the capture they have.
+    #[test]
+    fn h1_a_whole_overwrite_recorded_and_not_run_takes_a_fresh_capture_and_nothing_else_does() {
+        let bytes = range(0xe000, 16);
+        let (region, run) = (buffer(bytes), direct(0xe000, 16, 0));
+        let writer = operation(3, 3);
+        let whole = || gpu_write(writer, region, run, Coverage::Whole);
+        let partial = || gpu_write(writer, region, run, Coverage::Bytes(range(0xe000, 8)));
+        let loading = || {
+            let declaration = WriteDeclaration { load: Coverage::Whole, ..*whole().declaration() };
+            RecordedWrite::fixture(declaration, run, *whole().store())
+        };
+        let owned = || {
+            RecordedWrite::fixture(*whole().declaration(), Backing { storage: Storage::Owned { bytes, offset: 0, lifetime: 1 }, ..run }, *whole().store())
+        };
+        let unknown = || {
+            let store = Store { content: Content::Unknown("dispatch_unproven"), ..*whole().store() };
+            RecordedWrite::fixture(*whole().declaration(), run, store)
+        };
+        let metadata = || {
+            let store = Store { region: Region { resource: Resource::Metadata(BufRef { buffer: vk::Buffer::from_raw(2), offset: 0, len: 16 }), ..region }, ..*whole().store() };
+            RecordedWrite::fixture(*whole().declaration(), run, store)
+        };
+        let (live, cpu, _order) = shared(Phase::Recorded, run);
+        // The CPU wrote another word of the page after the first capture: a change the write never saw.
+        cpu.write(range(0xe100, 4));
+        assert_eq!(cpu.now(), 1);
+        let mut writes = vec![whole(), partial(), loading(), owned(), unknown(), metadata()];
+        live.keep_whole_overwrites_fresh(&mut writes);
+        let watches: Vec<u64> = writes.iter().map(|write| write.backing().watch).collect();
+        assert_eq!(watches, [1, 0, 0, 0, 0, 0], "only the plain whole overwrite is recaptured");
+        // The same store with its batch submitted or complete: the write is not still to come, so the capture it has stays.
+        for phase in [Phase::Submitted, Phase::Completed] {
+            let (live, cpu, _order) = shared(phase, run);
+            cpu.write(range(0xe100, 4));
+            let mut writes = vec![whole()];
+            live.keep_whole_overwrites_fresh(&mut writes);
+            assert_eq!(writes[0].backing().watch, 0, "{phase:?}");
+        }
+        // No capture to hand out (the CPU history lost the run): the capture it has stays.
+        let (live, cpu, _order) = shared(Phase::Recorded, run);
+        *cpu.template.lock() = None;
+        cpu.write(range(0xe100, 4));
+        let mut writes = vec![whole()];
+        live.keep_whole_overwrites_fresh(&mut writes);
+        assert_eq!(writes[0].backing().watch, 0);
+    }
+
+    /// `adopt_old_contents`: a store that keeps old bytes takes the CPU's as a Host version only where neither the arena nor the spine
+    /// speaks for them. The guards: no spine closure (adoption stays off), a pending CP effect, a recorded GPU write of another
+    /// batch, a write that names no range, a CP word of the overlay, and another store of the same publication over the bytes.
+    #[test]
+    fn h1_a_publication_takes_the_cpus_old_bytes_only_where_the_arena_and_the_spine_are_silent() {
+        let bytes = range(0xf000, 16);
+        let (region, run) = (buffer(bytes), direct(0xf000, 16, 0));
+        let writer = operation(2, 2);
+        let partial = || gpu_write(writer, region, run, Coverage::Bytes(range(0xf000, 8)));
+        let quiet = |_: u64, _: u64| false;
+        let label = |start: u64, end: u64| (start..end).contains(&0xf008);
+        let adopted = |setup: &dyn Fn(&LiveShared), cp: Option<&dyn Fn(u64, u64) -> bool>, writes: Vec<RecordedWrite>| {
+            let (live, _cpu, _order) = shared(Phase::Recorded, run);
+            setup(&*live);
+            live.adopt_old_contents(&writes, cp);
+            history_answers(&live, region, &[run]) == ["host"]
+        };
+        let nothing = |_: &LiveShared| {};
+        // Nothing speaks for the bytes: they are the CPU's.
+        assert!(adopted(&nothing, Some(&quiet), vec![partial()]));
+        // No spine closure: the pending CP effects cannot be asked, so adoption is off.
+        assert!(!adopted(&nothing, None, vec![partial()]));
+        // A CP effect of any queue pending over the bytes.
+        assert!(!adopted(&nothing, Some(&label), vec![partial()]));
+        // The publishing batch's own entry in the write table is not another writer (slot 0, batch 2 is the writer's own) ...
+        assert!(adopted(&|live| live.arena.mem.lock().note_gpu(bytes, 0, 2), Some(&quiet), vec![partial()]));
+        assert!(adopted(&|live| live.arena.mem.lock().note_gpu_arena(0, 2), Some(&quiet), vec![partial()]));
+        // ... another batch's recorded write is, over the bytes, but not elsewhere.
+        assert!(!adopted(&|live| live.arena.mem.lock().note_gpu(bytes, 0, 7), Some(&quiet), vec![partial()]));
+        assert!(!adopted(&|live| live.arena.mem.lock().note_gpu(bytes, 1, 2), Some(&quiet), vec![partial()]));
+        assert!(adopted(&|live| live.arena.mem.lock().note_gpu(range(0xf100, 16), 0, 7), Some(&quiet), vec![partial()]));
+        assert!(!adopted(&|live| live.arena.mem.lock().note_gpu_arena(0, 7), Some(&quiet), vec![partial()]));
+        // A CP word of the overlay whose effect has not run.
+        assert!(!adopted(&|live| live.arena.mem.lock().note_cp(&[(0xf004, 1)], 0, 5), Some(&quiet), vec![partial()]));
+        assert!(adopted(&|live| live.arena.mem.lock().note_cp(&[(0xf100, 1)], 0, 5), Some(&quiet), vec![partial()]));
+        // Another store of the same publication over the bytes: its version is not in the history yet.
+        let other = gpu_write(operation(3, 2), buffer(range(0xf008, 8)), direct(0xf008, 8, 0), Coverage::Whole);
+        assert!(!adopted(&nothing, Some(&quiet), vec![partial(), other]));
+        // A store that replaces everything asks for nothing.
+        assert!(!adopted(&nothing, Some(&quiet), vec![gpu_write(writer, region, run, Coverage::Whole)]));
+    }
+
+    /// The Metadata and TransferSrc cases of a read of bytes: a game metadata buffer read, and a transfer source read, take the CPU's
+    /// bytes as a Host version like any other GPU read of bytes, and read back as it. A write usage and an image region do not.
+    #[test]
+    fn h1_a_metadata_read_and_a_transfer_source_read_take_the_cpus_bytes() {
+        let (mut images, cpu) = rig();
+        let history = images.resource_history();
+        let source = Access::Gpu { op: operation(9, 9), usage: Use::TransferSrc };
+        let metadata_of = |bytes: GuestRange| Region {
+            resource: Resource::Metadata(BufRef { buffer: vk::Buffer::from_raw(2), offset: 0, len: bytes.len }),
+            ..buffer(bytes)
+        };
+        // Metadata, read by a dispatch.
+        let (bytes, run) = (range(0x1_0000, 16), direct(0x1_0000, 16, cpu.now()));
+        let meta = metadata_of(bytes);
+        assert!(host_read(reader(), meta, &[run]));
+        assert_eq!(answers_as(&*history, reader(), meta, &[run]), ["read_before_write"]);
+        assert_eq!(host_candidates(&*history, reader(), meta, &[run]), Ok(vec![(bytes, run)]));
+        assert_eq!(adopt_host_bytes(history, reader(), meta, &[run], None, &|_| false).len(), 1);
+        assert_eq!(answers_as(&*history, reader(), meta, &[run]), ["host"]);
+        // The same bytes seen as a buffer, and as a transfer source, are the same Host version.
+        assert_eq!(answers_as(&*history, reader(), buffer(bytes), &[run]), ["host"]);
+        assert_eq!(answers_as(&*history, source, meta, &[run]), ["host"]);
+        // A transfer source read of other bytes (a buffer, then a metadata region) is adopted by its own access.
+        let (other, other_run) = (range(0x2_0000, 16), direct(0x2_0000, 16, cpu.now()));
+        assert!(host_read(source, buffer(other), &[other_run]));
+        assert_eq!(answers_as(&*history, source, buffer(other), &[other_run]), ["read_before_write"]);
+        assert_eq!(adopt_host_bytes(history, source, buffer(other), &[other_run], None, &|_| false).len(), 1);
+        assert_eq!(answers_as(&*history, source, buffer(other), &[other_run]), ["host"]);
+        let (third, third_run) = (range(0x3_0000, 16), direct(0x3_0000, 16, cpu.now()));
+        assert_eq!(adopt_host_bytes(history, source, metadata_of(third), &[third_run], None, &|_| false).len(), 1);
+        assert_eq!(answers_as(&*history, source, metadata_of(third), &[third_run]), ["host"]);
+        // A GPU write of bytes the CPU changed since, completed and in place, is read as Host by a transfer source too.
+        let (written, written_run) = (range(0x4_0000, 16), direct(0x4_0000, 16, 0));
+        let writer = operation(1, 1);
+        publish(history, gpu_write(writer, buffer(written), written_run, Coverage::Whole), &[]).unwrap();
+        history.progress(writer.batch, Phase::Completed).unwrap();
+        cpu.write(written);
+        let fresh = direct(0x4_0000, 16, cpu.now());
+        assert_eq!(answers_as(&*history, source, buffer(written), &[fresh]), ["cpu_write_clip_changed"]);
+        assert_eq!(adopt_host_bytes(history, source, buffer(written), &[fresh], None, &|_| false).len(), 0);
+        assert_eq!(adopt_host_bytes(history, source, buffer(written), &[fresh], None, &|_| true).len(), 1);
+        assert_eq!(answers_as(&*history, source, buffer(written), &[fresh]), ["host"]);
     }
 }

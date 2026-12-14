@@ -17,14 +17,15 @@ pub(crate) struct Claim(pub(super) u64);
 /// declaration. A drains each transaction exactly once on publication.
 #[derive(Debug)]
 pub(crate) struct RecordedWrite {
-    /// None only for prepared inputs. Share a dynamic ticket across pieces.
-    pub(super) lookup: Option<std::sync::Arc<super::super::resource::LookupTicket>>,
+    lookup: Option<Arc<DynamicOutputs>>,
     pub(super) claim: Claim,
     pub(super) declaration: WriteDeclaration,
     pub(super) backing: Backing,
     pub(super) store: Store,
     pub(super) home_stamp: u64,
     pub(super) layer_stamp: Option<u64>,
+    pieces: usize,
+    host_destination: Option<GuestRange>,
 }
 
 impl RecordedWrite {
@@ -35,7 +36,7 @@ impl RecordedWrite {
 
     /// Dynamic tickets survive the end of command buffer recording.
     pub(crate) fn lookup(&self) -> Option<&super::super::resource::LookupTicket> {
-        self.lookup.as_deref()
+        self.lookup.as_ref().map(|outputs| &outputs.ticket)
     }
 
     /// The output's original ticket. Multiple pieces can share one ticket.
@@ -53,6 +54,9 @@ impl RecordedWrite {
     /// Actual effect, including coverage and any source version.
     pub(crate) fn store(&self) -> &Store {
         &self.store
+    }
+    pub(super) fn host_destination(&self) -> Option<GuestRange> {
+        self.host_destination
     }
     /// Home stamp and optional image-layer stamp, never queue order.
     pub(crate) fn stamps(&self) -> (u64, Option<u64>) {
@@ -72,7 +76,7 @@ use super::SpineRecorder;
 use ash::vk;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 // Bound live output storage. Normal one-output work never allocates spill.
@@ -148,22 +152,32 @@ pub(super) struct ReservationBook {
     live: OutputList<Reservation>,
     consumed: OutputList<IssuedOutput>,
     outcome: Option<(At, NoDraw)>,
-    published: Option<Operation>,
 }
 
 struct IssuedOutput {
     claim: Claim,
     intent: WriteDeclaration,
     backing: Option<Backing>,
+    lookup: Option<Arc<DynamicOutputs>>,
+}
+
+#[derive(Debug)]
+struct DynamicOutputs {
+    ticket: LookupTicket,
+    // Count declarations, including a reservation abandoned after any output
+    // was recorded. A late validation must still account for those siblings.
+    declared: AtomicUsize,
 }
 
 struct Reservation {
     claim: Claim,
     intent: WriteDeclaration,
-    lookup: Option<Arc<LookupTicket>>,
+    lookup: Option<Arc<DynamicOutputs>>,
     cb: vk::CommandBuffer,
     pins: OutputList<Backing>,
     stamps: Option<(u64, u64)>,
+    protected: std::cell::Cell<bool>,
+    cancelled: bool,
 }
 
 fn encloses(outer: GuestRange, inner: GuestRange) -> Result<bool, &'static str> {
@@ -307,7 +321,6 @@ impl ReservationBook {
         self.live.clear();
         self.consumed.clear();
         self.outcome = None;
-        self.published = None;
     }
 
     pub(super) fn take_no_draw(&mut self, at: At) -> Option<NoDraw> {
@@ -315,10 +328,6 @@ impl ReservationBook {
             .take()
             .filter(|(cmd, _)| *cmd == at)
             .map(|(_, proof)| proof)
-    }
-
-    pub(super) fn published(&mut self, op: Operation) {
-        self.published = Some(op);
     }
 
     fn declare(
@@ -350,10 +359,26 @@ impl ReservationBook {
             .iter()
             .find(|held| same_output(held.intent, intent))
         {
-            if held.intent == intent && held.lookup.as_deref() == ticket {
+            if !held.cancelled && !held.protected.get() && held.intent == intent
+                && held.lookup.as_ref().map(|group| &group.ticket) == ticket {
                 return Ok(held.claim);
             }
             return Err("write_declaration_conflict");
+        }
+        let same_operation = self.live.iter().map(|held| (held.intent.op, &held.lookup))
+            .chain(self.consumed.iter().map(|issued| (issued.intent.op, &issued.lookup)))
+            .find(|(op, _)| *op == intent.op);
+        let lookup = match same_operation {
+            Some((_, lookup)) if lookup.as_ref().map(|group| &group.ticket) == ticket => (*lookup).clone(),
+            Some(_) => return Err("lookup_operation_conflict"),
+            None => ticket.map(|ticket| Arc::new(DynamicOutputs {
+                ticket: ticket.clone(),
+                declared: AtomicUsize::new(0),
+            })),
+        };
+        // The list of dynamic outputs must be fixed before any receipt escapes.
+        if lookup.is_some() && self.consumed.iter().any(|issued| issued.intent.op == intent.op) {
+            return Err("lookup_outputs_already_issued");
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let key = NEXT
@@ -363,24 +388,29 @@ impl ReservationBook {
         self.live.push(Reservation {
             claim,
             intent,
-            lookup: ticket.map(|ticket| Arc::new(ticket.clone())),
+            lookup: lookup.clone(),
             cb: vk::CommandBuffer::null(),
             pins: OutputList::default(),
             stamps: None,
+            protected: std::cell::Cell::new(false),
+            cancelled: false,
         })?;
+        if let Some(group) = lookup {
+            group.declared.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(claim)
     }
 
     fn get(&self, claim: Claim) -> Result<&Reservation, &'static str> {
         self.live
             .iter()
-            .find(|held| held.claim == claim)
+            .find(|held| held.claim == claim && !held.cancelled && !held.protected.get())
             .ok_or("write_claim_missing")
     }
 
     fn get_mut(&mut self, claim: Claim) -> Result<&mut Reservation, &'static str> {
         self.live
-            .find_mut(|held| held.claim == claim)
+            .find_mut(|held| held.claim == claim && !held.cancelled && !held.protected.get())
             .ok_or("write_claim_missing")
     }
 
@@ -404,7 +434,7 @@ impl ReservationBook {
         for sibling in self
             .live
             .iter()
-            .filter(|s| s.claim != claim && !s.pins.is_empty())
+            .filter(|s| s.claim != claim && !s.cancelled && !s.protected.get() && !s.pins.is_empty())
         {
             if distinct_image_planes(held.intent.reach, sibling.intent.reach) {
                 continue;
@@ -449,31 +479,29 @@ impl ReservationBook {
 
     fn record(
         &mut self,
-        claim: Claim,
+        held: &Reservation,
         cb: vk::CommandBuffer,
         stores: &[Store],
         out: &mut Vec<RecordedWrite>,
     ) -> Result<(), &'static str> {
-        let held = self
-            .live
-            .remove_where(|held| held.claim == claim)
-            .ok_or("write_claim_missing")?;
-        if held.cb != cb || cb == vk::CommandBuffer::null() || stores.is_empty() {
-            return Err("write_unissued_reservation");
-        }
+        // Keep the issued output even when a receipt fails validation.
         self.consumed.push(IssuedOutput {
-            claim,
+            claim: held.claim,
             intent: held.intent,
             backing: held
                 .pins
                 .iter()
                 .find_map(|pin| pin.clip(held.intent.reach.bytes).ok()),
+            lookup: held.lookup.clone(),
         })?;
+        if held.cb != cb || cb == vk::CommandBuffer::null() || stores.is_empty() {
+            return Err("write_unissued_reservation");
+        }
         let at = out.len();
         out.try_reserve(stores.len())
             .map_err(|_| "write_output_memory")?;
         for store in stores {
-            let result = held.receipt(*store, &out[at..]);
+            let result = held.receipt(*store, stores.len(), &out[at..]);
             match result {
                 Ok(receipt) => out.push(receipt),
                 Err(why) => {
@@ -486,10 +514,20 @@ impl ReservationBook {
     }
 
     fn cancel(&mut self, claim: Claim) -> Result<(), &'static str> {
-        self.live
+        let op = self.get(claim)?.intent.op;
+        if self.consumed.iter().any(|issued| issued.intent.op == op) {
+            // Once issue has started, cancellation releases the ticket but
+            // cannot erase the original destination of the missing write.
+            self.get_mut(claim)?.cancelled = true;
+            return Ok(());
+        }
+        let held = self.live
             .remove_where(|held| held.claim == claim)
-            .map(|_| ())
-            .ok_or("write_claim_missing")
+            .ok_or("write_claim_missing")?;
+        if let Some(group) = held.lookup {
+            group.declared.fetch_sub(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 
@@ -497,6 +535,7 @@ impl Reservation {
     fn receipt(
         &self,
         store: Store,
+        pieces: usize,
         earlier: &[RecordedWrite],
     ) -> Result<RecordedWrite, &'static str> {
         let region = store.region;
@@ -557,15 +596,69 @@ impl Reservation {
             store,
             home_stamp,
             layer_stamp,
+            pieces,
+            host_destination: None,
         })
     }
 }
 
+/// Validate the receipt set before it can reach history. The producer appends
+/// all pieces of one claim together. Dynamic work also needs every declared
+/// output, even if validation returns after the recorder has begun a new call.
+pub(super) fn publication_operation(writes: &[RecordedWrite]) -> Result<Operation, &'static str> {
+    let first = writes.first().ok_or("publication_empty")?;
+    let op = first.declaration.op;
+    let mut outputs = 0;
+    for pieces in writes.chunk_by(|a, b| a.claim == b.claim) {
+        let write = &pieces[0];
+        if write.declaration.op != op {
+            return Err("publication_mixed_operations");
+        }
+        if pieces.len() != write.pieces {
+            return Err("publication_missing_store_pieces");
+        }
+        match (&first.lookup, &write.lookup) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            (None, None) => {}
+            _ => return Err("lookup_operation_conflict"),
+        }
+        outputs += 1;
+    }
+    if let Some(group) = &first.lookup
+        && outputs != group.declared.load(Ordering::Acquire)
+    {
+        return Err("lookup_missing_outputs");
+    }
+    Ok(op)
+}
+
 impl SpineRecorder {
+    pub(super) fn protect_unrecorded(
+        &self,
+        at: At,
+        mut fallback: impl FnMut(Region),
+    ) -> Result<(), &'static str> {
+        if self.claims.consumed.is_empty() {
+            return Ok(());
+        }
+        for sibling in self.claims.live.iter().filter(|held| {
+            !held.protected.get() && held.intent.op.at == at
+                && self.claims.consumed.iter().any(|issued| issued.intent.op == held.intent.op)
+        }) {
+            if self.arena.resource_providers.get().is_some() {
+                self.protect_output(sibling.intent, &sibling.pins, "write_sibling_unrecorded")?;
+            } else {
+                fallback(sibling.intent.reach);
+            }
+            sibling.protected.set(true);
+        }
+        Ok(())
+    }
+
     fn resolve_published(&self, op: Operation) -> Result<(), &'static str> {
         use super::super::resource::{Access, Evidence, Producer};
-        if self.claims.published == Some(op) {
-            return Ok(());
+        if self.claims.live.iter().any(|pending| pending.intent.op == op) {
+            return Err("draw_resolve_unpublished");
         }
         let store = self.arena.resource_providers()?.store()?;
         // Read only the receipt evidence immediately after the recorded
@@ -616,7 +709,7 @@ impl SpineRecorder {
     fn protect_output(
         &self,
         intent: WriteDeclaration,
-        backing: Option<Backing>,
+        pins: &OutputList<Backing>,
         why: &'static str,
     ) -> Result<(), &'static str> {
         let Some(providers) = self.arena.resource_providers.get() else {
@@ -624,12 +717,34 @@ impl SpineRecorder {
         };
         let result = providers.store().and_then(|store| {
             store.live_history(&mut |history| {
-                history.block(super::super::resource::Blocker::Skipped {
-                    at: intent.op.at,
-                    region: intent.reach,
-                    backing,
-                    why,
-                })
+                use super::super::resource::Blocker;
+                if pins.is_empty() {
+                    return history.block(Blocker::Skipped {
+                        at: intent.op.at, region: intent.reach, backing: None, why,
+                    });
+                }
+                let reach = intent.reach.bytes;
+                let end = checked_end(reach)?;
+                for &pin in pins.iter() {
+                    let run = backing_bytes(pin);
+                    let base = reach.base.max(run.base);
+                    let len = end.min(checked_end(run)?).saturating_sub(base);
+                    if len == 0 { continue; }
+                    let bytes = GuestRange { base, len };
+                    let mut region = Region { bytes, ..intent.reach };
+                    let buffer = match &mut region.resource {
+                        Resource::Buffer(buffer) | Resource::Metadata(buffer) => Some(buffer),
+                        _ => None,
+                    };
+                    if let Some(buffer) = buffer {
+                        buffer.offset = buffer.offset.checked_add(base - reach.base).ok_or("resource_physical_overflow")?;
+                        buffer.len = len;
+                    }
+                    history.block(Blocker::Skipped {
+                        at: intent.op.at, region, backing: Some(pin.clip(bytes)?), why,
+                    })?;
+                }
+                Ok(())
             })
         });
         if let Err(protection) = result {
@@ -723,32 +838,35 @@ impl WriteClaims for SpineRecorder {
     ) -> Result<(), &'static str> {
         let held = self.claims.get(claim)?;
         let intent = held.intent;
-        let backing = held
-            .pins
-            .iter()
-            .find_map(|pin| pin.clip(intent.reach.bytes).ok());
         let dynamic = held.lookup.is_some();
+        let stale = self.operation(intent.op.at, intent.op.ordinal) != Ok(intent.op) || cb != self.cb;
+        let remapped = held.pins.iter().any(|pin| pin.mark.map != crate::mem::MAP_GEN.load(Ordering::Acquire));
+        // Guarded writes cannot be trusted until W reports a positive result.
+        if dynamic || stale || remapped {
+            self.protect_output(intent, &held.pins, if stale { "write_stale_operation" }
+                else if remapped { "cpu_write_mapping_changed" } else { "lookup_pending" })?;
+        }
         let at = out.len();
-        let result =
-            if self.operation(intent.op.at, intent.op.ordinal) != Ok(intent.op) || cb != self.cb {
-                self.claims.cancel(claim)?;
-                Err("write_stale_operation")
-            } else if held
-                .pins
-                .iter()
-                .any(|pin| pin.mark.map != crate::mem::MAP_GEN.load(Ordering::Acquire))
-            {
-                self.claims.cancel(claim)?;
-                Err("cpu_write_mapping_changed")
-            } else {
-                self.claims.record(claim, cb, stores, out)
-            };
-        if dynamic || result.is_err() {
-            if let Err(protection) =
-                self.protect_output(intent, backing, result.err().unwrap_or("lookup_pending"))
-            {
-                out.truncate(at);
-                return Err(protection);
+        if stale || remapped {
+            self.claims.cancel(claim)?;
+            return Err(if stale { "write_stale_operation" } else { "cpu_write_mapping_changed" });
+        }
+        let held = self.claims.live.remove_where(|held| held.claim == claim).ok_or("write_claim_missing")?;
+        let result = self.claims.record(&held, cb, stores, out);
+        if let Err(why) = result {
+            out.truncate(at);
+            if !dynamic {
+                self.protect_output(intent, &held.pins, why)?;
+            }
+        } else {
+            for write in &mut out[at..] {
+                let region = write.store.region;
+                if matches!(write.backing.storage, Storage::Direct(_))
+                    && let Resource::Buffer(buffer) | Resource::Metadata(buffer) = region.resource
+                    && self.arena.is_cpu_destination(region.bytes, buffer)
+                {
+                    write.host_destination = Some(region.bytes);
+                }
             }
         }
         result
@@ -772,8 +890,7 @@ impl WriteClaims for SpineRecorder {
 }
 
 #[cfg(test)]
-#[test]
-fn stage1b_pending_lookup_holds_all_sibling_receipts() {
+pub(in crate::gpu::native_frame) fn fixture_guarded_siblings() {
     use crate::gpu::native_frame::{
         compute::{At, GuestRange},
         issue::seam::{BufRef, RangeMark, Use},
@@ -796,14 +913,16 @@ fn stage1b_pending_lookup_holds_all_sibling_receipts() {
         recording: 1,
         ordinal: 2,
     };
+    let old = TableVersion { table: 3, generation: 12, owner: Operation { ordinal: 0, ..op } };
     let ticket = LookupTicket {
         consumer: op,
         resolver: Operation { ordinal: 1, ..op },
         generation: 1,
         required: 1,
-        tables: Arc::from([]),
+        tables: Arc::from([old]),
     };
-    let record = |id: u32, lookup| {
+    let group = Arc::new(DynamicOutputs { ticket: ticket.clone(), declared: AtomicUsize::new(2) });
+    let record = |id: u32| {
         let bytes = GuestRange {
             base: 64 + 4 * u64::from(id),
             len: 4,
@@ -821,7 +940,7 @@ fn stage1b_pending_lookup_holds_all_sibling_receipts() {
         };
         RecordedWrite {
             claim: Claim(u64::from(id)),
-            lookup,
+            lookup: Some(group.clone()),
             declaration: WriteDeclaration {
                 op,
                 output: id,
@@ -854,9 +973,14 @@ fn stage1b_pending_lookup_holds_all_sibling_receipts() {
             },
             home_stamp: 1,
             layer_stamp: None,
+            pieces: 1,
+            host_destination: None,
         }
     };
-    let mut writes = vec![record(1, None), record(2, Some(Arc::new(ticket.clone())))];
+    let mut writes = vec![record(1)];
+    assert_eq!(publication_operation(&writes), Err("lookup_missing_outputs"));
+    writes.push(record(2));
+    assert_eq!(publication_operation(&writes), Ok(op));
     let mut result = LookupResult {
         ticket,
         validity: LookupValidity::Pending,
@@ -888,6 +1012,15 @@ fn stage1b_pending_lookup_holds_all_sibling_receipts() {
     );
     assert_eq!(writes.len(), 2);
     result.validity = LookupValidity::Valid { resolved: 1 };
+    let replacement = LookupResult {
+        ticket: LookupTicket {
+            tables: Arc::from([TableVersion { generation: old.generation + 1, ..old }]),
+            ..result.ticket.clone()
+        },
+        validity: LookupValidity::Valid { resolved: 1 },
+    };
+    assert_eq!(VerifiedWrites::check(&mut writes, |_| Ok(&replacement)).err(), Some("lookup_stale_or_invalid"));
+    assert_eq!(writes.len(), 2);
     let checked = VerifiedWrites::check(&mut writes, |_| Ok(&result)).unwrap();
     assert_eq!(checked.pieces().len(), 2);
     assert_eq!(checked.drain().count(), 2);

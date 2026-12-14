@@ -1290,6 +1290,10 @@ impl LiveArena {
         self.win.guest_of(b.buffer).map(|g| GuestRange { base: g + b.offset, len: b.len })
     }
 
+    fn is_cpu_destination(&self, bytes: GuestRange, recorded: BufRef) -> bool {
+        self.win.imported_window(bytes) == Some(BufRef { len: bytes.len, ..recorded })
+    }
+
     // The exact declaration is returned to the recorder. This remains a veto until
     // the matching successful direct dispatch reports its one proven output.
     fn watch_fill(&self, b: BufRef, scope: FillStart, cb: vk::CommandBuffer, slot: usize, batch: u64, spine: &Spine) -> Option<FillHandle> {
@@ -2722,8 +2726,10 @@ impl Recorder for SpineRecorder {
         ids: &mut Vec<super::resource::VersionId>,
     ) -> Result<(), &'static str> {
         let store = self.arena.resource_providers()?.store()?;
-        let op = store.publish_claims(writes, validation, ids)?;
-        self.claims.published(op);
+        if let Some(write) = writes.first() {
+            self.protect_unrecorded(write.declaration().op.at, |_| {})?;
+        }
+        store.publish_claims(writes, validation, ids)?;
         Ok(())
     }
 
@@ -7012,7 +7018,7 @@ impl DispatchSink for LiveDispatch {
         // Exact buffer placement stops at its first failure. Extent lookups,
         // including those made to account for unrecorded outputs, do not write this.
         let cp_refusal = Cell::new(None);
-        let verdict = {
+        let mut verdict = {
             let mut qa = QueueArena::new(&sh.arena, &self.spine, self.slot);
             qa.copy_probe = copy_probe_address().map(|word| (word, *at));
             qa.dispatch_cp_refusal = Some(&cp_refusal);
@@ -7020,6 +7026,10 @@ impl DispatchSink for LiveDispatch {
             sh.arm(&mut cx);
             self.consumer.dispatch(at, d, program, regs, &mut cx)
         };
+        if let Err(why) = rec.protect_unrecorded(*at, |region| note_unrecorded_sibling(&mut delta, region)) {
+            holes.hole(Hole::new(why, at.packet));
+            verdict = Verdict::Skip(why);
+        }
         if capture_bind {
             EARLY_DISPLAY_DISPATCH.set(None);
         }
@@ -7080,6 +7090,14 @@ impl DispatchSink for LiveDispatch {
         sh.book_command(self.images.attempted(), self.images.written(), &delta, self.slot, &self.spine, Some(at), refusal_census::Command::Dispatch(0), holes.1, why, true, None);
         self.probe_verdict(at, None, "skipped", why, holes.1, &delta);
         sh.call_time(self.slot);
+    }
+}
+
+fn note_unrecorded_sibling(delta: &mut Unrun, region: super::resource::Region) {
+    if matches!(region.resource, super::resource::Resource::Image { .. }) {
+        delta.note_image(region.bytes);
+    } else {
+        delta.note(region.bytes);
     }
 }
 
@@ -7178,10 +7196,14 @@ impl LiveDraws {
                 None
             };
             let calls_before = live_draw::thread_calls_recorded();
-            let (verdict, named) = match refused {
+            let (mut verdict, named) = match refused {
                 Some(n) => (draw.skip(&at, c, &mut cx, n), n),
                 None => (draw.run(&at, c, &mut cx), "draw_refused"),
             };
+            if let Err(why) = rec.protect_unrecorded(at, |region| note_unrecorded_sibling(&mut delta, region)) {
+                holes.hole(Hole::new(why, at.packet));
+                verdict = Verdict::Skip(why);
+            }
             let recorded_call = live_draw::thread_calls_recorded() != calls_before;
             let verdict = if verdict == Verdict::Done && !recorded_call && rec.claims.take_no_draw(at).is_none() {
                 let why = "draw_no_call_unproven";
@@ -7362,6 +7384,35 @@ pub fn windows_may_cover(base: u64, len: u64) -> bool {
 
 // ---------------------------------------------------------------------------------------------
 // The game's CPU hooks: wait for the native writer (the PC readback pattern: a fence before reading results)
+
+fn wait_cpu_output(
+    order: &dyn super::resource::QueueOrder,
+    writer: super::resource::Operation,
+    deadline: std::time::Instant,
+) -> Result<(), &'static str> {
+    use super::resource::{Access, Dependency, Phase};
+    let access = Access::CpuRead { slot: None };
+    let mut last_edge = None;
+    loop {
+        let dependency = order.dependency(writer, access).map_err(|stop| stop.0)?;
+        let phase = order.phase(writer.batch).map_err(|stop| stop.0)?;
+        let batch = match dependency {
+            Dependency::Ready if phase == Phase::Completed => return Ok(()),
+            Dependency::Ready => return Err("resource_cpu_dependency_pending"),
+            Dependency::Submit(batch) | Dependency::Wait(batch) => batch,
+            Dependency::Retry => return Err("resource_cpu_dependency_retry"),
+        };
+        let edge = (dependency, phase);
+        if last_edge == Some(edge) || std::time::Instant::now() >= deadline {
+            return Err("resource_cpu_dependency_pending");
+        }
+        last_edge = Some(edge);
+        match order.advance(batch, access).map_err(|stop| stop.0)? {
+            Dependency::Ready | Dependency::Retry => {}
+            _ => return Err("resource_cpu_dependency_pending"),
+        }
+    }
+}
 // ---------------------------------------------------------------------------------------------
 
 /// How a hook's check ended. `NoWriter` and `Done` hand the game the value it reads; every other outcome is a STOP (`refuse_cpu_read`):
@@ -7559,6 +7610,15 @@ impl Hooks {
             // (What the readers took meanwhile may have recorded writers of the range.)
             writers = self.hook_writers(start, len, pending_cp);
         }
+        if let Some(providers) = self.arena.resource_providers.get() {
+            if let Some(stop) = self.check_cpu_book(start, len, pending_cp, &writers) {
+                return stop;
+            }
+            if let Err(why) = providers.cpu_read(&self.arena, GuestRange { base: start, len }, t + stall, &writers) {
+                return Wait::ResourceRefused(why);
+            }
+            return self.check_cpu_book(start, len, pending_cp, &writers).unwrap_or(Wait::Done);
+        }
         // b)
         let waited = !writers.is_empty();
         if waited {
@@ -7576,15 +7636,8 @@ impl Hooks {
             }
         }
         // c), d)
-        if !self.arena.words.quiet() {
-            let stop = if let Some(cp) = *pending_cp {
-                self.traced_word_stop(start, cp, &writers)
-            } else {
-                self.book_stop(&self.arena.words.look(start, len))
-            };
-            if let Some(stop) = stop {
-                return stop;
-            }
+        if let Some(stop) = self.check_cpu_book(start, len, pending_cp, &writers) {
+            return stop;
         }
         if waited && let Some(providers) = self.arena.resource_providers.get() {
             if let Err(why) = providers.cpu_read(&self.arena, GuestRange { base: start, len }, t + stall) {
@@ -7593,6 +7646,17 @@ impl Hooks {
             return Wait::Done;
         }
         if waited { Wait::Done } else { Wait::NoWriter }
+    }
+
+    fn check_cpu_book(&self, start: u64, len: u64, pending_cp: &Option<mask_word_stop::PendingCp>, writers: &[(usize, u64)]) -> Option<Wait> {
+        if self.arena.words.quiet() {
+            return None;
+        }
+        if let Some(cp) = *pending_cp {
+            self.traced_word_stop(start, cp, writers)
+        } else {
+            self.book_stop(&self.arena.words.look(start, len))
+        }
     }
 
     fn book_stop(&self, book: &super::submit::waits::Book) -> Option<Wait> {
@@ -8355,7 +8419,8 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
 
 #[cfg(test)]
 pub(super) use self::tests::{
-    DepthTestLive, fixture_completed_cpu_output, fixture_cross_flip_protection, fixture_output_receipts,
+    DepthTestLive, fixture_completed_cpu_output, fixture_cross_flip_protection,
+    fixture_cpu_writer_attribution, fixture_dispatch_sibling, fixture_output_receipts,
 };
 
 #[cfg(test)]
@@ -9740,7 +9805,8 @@ mod tests {
             samples: None,
         };
         let first = color(base, 1, vk::Format::R16G16B16A16_SFLOAT, vk::ImageAspectFlags::COLOR);
-        let second = color(base + 0x100_0000, 2, vk::Format::R16G16B16A16_SFLOAT, vk::ImageAspectFlags::COLOR);
+        let mut second = color(base + 0x100_0000, 2, vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR);
+        second.bytes.len = 1280 * 720 * 4;
         let mut depth = color(base + 0x180_0000, 3, vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH);
         depth.bytes.len = 1280 * 720 * 4;
         let range = GuestRange { base: base + 0x200_0000, len: 0x10000 };
@@ -9759,7 +9825,7 @@ mod tests {
             assert_eq!(rec.declare(declaration, &BindingProof::Prepared(op)), Ok(claim));
             rec.reserve(claim, cb, &[backing(region.bytes)]).unwrap();
             if matches!(region.resource, Resource::Image { .. }) {
-                rec.write_image_stamps(claim, 11, 12).unwrap();
+                rec.write_image_stamps(claim, 11 + output as u64, 12 + output as u64).unwrap();
             }
             outputs.push((claim, region));
         }
@@ -9781,12 +9847,36 @@ mod tests {
             rec.recorded(claim, cb, &[Store { region, overwrite: Coverage::Whole, content, origin: None }], &mut receipts).unwrap();
             assert_eq!(rec.cancel(claim), Err("write_claim_missing"));
         }
+        assert_eq!(write_claims::publication_operation(&receipts), Ok(op));
         let checked = VerifiedWrites::check(&mut receipts, |_| panic!("prepared input has no GPU lookup")).unwrap();
         assert_eq!(checked.pieces().len(), 5);
         let handoff = GuestRange { base, len: 0x10000 };
         assert_eq!(checked.pieces()[0].backing().clip(handoff).unwrap(), backing(handoff));
         assert_eq!(checked.pieces()[0].stamps(), (11, Some(12)));
         assert_eq!(checked.pieces()[4].stamps(), (0, None));
+        let mut history = Mem::default();
+        for (index, (region, write)) in [first, second].into_iter().zip(checked.pieces()).enumerate() {
+            let Resource::Image { surface, .. } = region.resource else { unreachable!() };
+            let source = ClipSource::Cell { image: surface.image, writer: region.bytes.base, index: 0, view: surface.view };
+            let mut binding = clip_binding(source, 0);
+            binding.range = region.bytes;
+            binding.backing.physical = region.bytes.base;
+            binding.backing.len = region.bytes.len;
+            let color = history.clips.color_write(surface.image, binding.slot, binding.batch);
+            let reservation = history.reserve_clip(binding, Some(color), &|_, _| true).unwrap();
+            let (home, layer) = write.stamps();
+            assert_eq!(write.store().region, region);
+            assert!(history.clips.publish(reservation, write.store().region.bytes, home, ClipProof::Cell { layer: layer.unwrap() }));
+            if index == 0 {
+                assert!(history.clips.lookup(first.bytes, 11).is_some());
+                assert!(history.clips.lookup(second.bytes, 12).is_none(), "HDR cannot answer the RGBA8 reader");
+            }
+        }
+        for (range, home) in [(first.bytes, 11), (second.bytes, 12)] {
+            let (ticket, _) = history.clips.lookup(range, home).expect("each attachment must reach its own reader");
+            assert_eq!(ticket.binding.range, range);
+        }
+        assert!(history.clips.lookup(second.bytes, 11).is_none());
         checked.drain().for_each(drop);
 
         assert_eq!(rec.declare(declare(0, Use::Color, first), &BindingProof::Prepared(op)), Err("write_claim_consumed"));
@@ -9810,6 +9900,42 @@ mod tests {
         rec.cancel(claim).unwrap();
     }
 
+    pub(in crate::gpu::native_frame) fn fixture_dispatch_sibling() {
+        use super::super::resource::{Backing, BindingProof, Content, Coverage, Region, Resource, Storage, Store, WriteClaims, WriteDeclaration};
+        let r = Rig::new(true);
+        let mut rec = r.queue.rec.lock();
+        let cb = rec.cmd();
+        let cmd = at(17, 16, 1);
+        let op = rec.operation(cmd, 0).unwrap();
+        let binding = BindingProof::Prepared(op);
+        let region = |n: u64| {
+            let bytes = GuestRange { base: BASE + 0x2000 + 4 * n, len: 4 };
+            Region { resource: Resource::Buffer(r.buf(bytes.base, bytes.len)), bytes, rect: None, z: None, samples: None }
+        };
+        let mark = RangeMark { map: crate::mem::MAP_GEN.load(Ordering::Acquire), touched: 1, image: 1, cp: 1, copies: 1 };
+        let reserve = |rec: &mut SpineRecorder, output, reach: Region| {
+            let claim = rec.declare(WriteDeclaration { op, output, usage: Use::Write, reach, load: Coverage::None, overwrite: Coverage::Whole }, &binding).unwrap();
+            let bytes = reach.bytes;
+            let backing = Backing { allocation: 1, storage: Storage::Owned { bytes, offset: bytes.base, lifetime: 1 }, mark, watch: 1 };
+            rec.reserve(claim, cb, &[backing]).unwrap();
+            claim
+        };
+        let (first, second) = (region(0), region(1));
+        let kept = reserve(&mut rec, 0, first);
+        let missing = reserve(&mut rec, 1, second);
+        let mut writes = Vec::new();
+        rec.recorded(kept, cb, &[Store { region: first, content: Content::Plain, overwrite: Coverage::Whole, origin: None }], &mut writes).unwrap();
+        rec.cancel(missing).unwrap();
+        assert_eq!(write_claims::publication_operation(&writes), Ok(op));
+        let mut delta = Unrun::default();
+        rec.protect_unrecorded(cmd, |region| note_unrecorded_sibling(&mut delta, region)).unwrap();
+        rec.protect_unrecorded(cmd, |_| panic!("already blocked")).unwrap();
+        r.queue.shared.publish(&delta, r.slot, &r.spine).unwrap();
+        assert!(!r.arena.words.covers(first.bytes.base, first.bytes.len));
+        assert!(r.arena.words.covers(second.bytes.base, second.bytes.len));
+        assert_eq!(writes[0].store().region, first);
+    }
+
     fn submit_and_complete(r: &Rig) {
         let target = r.spine.flush(r.slot).unwrap();
         assert_ne!(target, 0);
@@ -9823,6 +9949,27 @@ mod tests {
         let sh = &r.queue.shared;
         let hooks = Hooks::new(r.spine.clone(), r.arena.clone());
         let a = BASE + 0x1000;
+        // Rotate three actual destinations. A stale note on the next
+        // allocation survives an unrelated replacement and its flip.
+        let other = r.spine.attach(17, "other").unwrap();
+        let history = [a + 0x100, a + 0x200, a + 0x300];
+        for (picture, output) in history.into_iter().enumerate() {
+            let bytes = GuestRange { base: output, len: 8 };
+            sh.note_unrecorded(bytes, other, &r.spine, "history_incomplete_other_queue");
+            let original = sh.words.look(output, 8).refused.unwrap();
+            sh.note_unrecorded(bytes, r.slot, &r.spine, "history_incomplete");
+            let value = picture as u32 + 1;
+            assert_eq!(r.queue.stream_words(&[(output, value), (output + 4, value)], None).unwrap().recorded, 2);
+            submit_and_complete(&r);
+            sh.flip();
+            assert_eq!(sh.words.look(output, 8).refused, Some(original));
+            sh.words.forget(&[(output, output + 8)]);
+            assert!(matches!(hooks.wait_for_writers(output, 8), Wait::Done | Wait::NoWriter));
+            assert_eq!(r.host.get(output), picture as u32 + 1);
+            if picture > 0 {
+                assert_eq!(r.host.get(history[picture - 1]), picture as u32);
+            }
+        }
         let stamp = note_over(&r, a, "known_output_missing");
         let blocked = Wait::UnrunWriter { rseq: stamp, slot: r.slot };
         sh.flip();
@@ -9837,7 +9984,6 @@ mod tests {
         submit_and_complete(&r);
         assert!(matches!(hooks.wait_for_writers(a, 0x80), Wait::Done | Wait::NoWriter));
 
-        let other = r.spine.attach(17, "other").unwrap();
         let range = GuestRange { base: a, len: 0x80 };
         sh.note_unrecorded(range, other, &r.spine, "unordered_writer");
         let stamp = sh.words.look(a, range.len).refused.unwrap().0;
@@ -9874,10 +10020,75 @@ mod tests {
         r.queue.rec.lock().buffer_use(r.buf(a, 4), Use::Write);
         r.spine.release(r.slot, vec![Effect::Label { addr: a, value: 0xcafef00d, wide: false }]).unwrap();
         assert_eq!(r.host.get(a), 0, "the effect has not completed");
+        assert_eq!(hooks.wait_for_writers(a, 4), Wait::TimedOut);
         submit_and_complete(&r);
         assert!(matches!(hooks.wait_for_writers(a, 4), Wait::Done | Wait::NoWriter));
         assert_eq!(r.host.get(a), 0xcafef00d);
+        assert_eq!(r.queue.stream_words(&[(a + 0x100, 0x11112222)], None).unwrap().recorded, 1);
+        submit_and_complete(&r);
+        assert_eq!(r.host.get(a), 0xcafef00d);
+        assert_eq!(r.host.get(a + 0x100), 0x11112222);
         assert_eq!(hooks.wait_for_writers(a + 4, 4), Wait::UnrunWriter { rseq: missing, slot: r.slot });
+    }
+
+    pub(in crate::gpu::native_frame) fn fixture_cpu_writer_attribution() {
+        use super::super::resource::*;
+        struct DirectWindow;
+        impl Windows for DirectWindow {
+            fn window(&self, range: GuestRange) -> Result<BufRef, &'static str> { OneWindow.window(range) }
+            fn imported_window(&self, range: GuestRange) -> Option<BufRef> { self.window(range).ok() }
+            fn guest_of(&self, buffer: vk::Buffer) -> Option<u64> { OneWindow.guest_of(buffer) }
+        }
+        struct Order<'a> { spine: &'a Spine, writer: Operation }
+        impl QueueOrder for Order<'_> {
+            fn phase(&self, batch: Batch) -> Result<Phase, Stop> {
+                assert_eq!(batch, self.writer.batch);
+                let Timeline::Queue(slot) = batch.timeline else { unreachable!() };
+                Ok(if self.spine.done_value(slot) >= batch.value { Phase::Completed } else { Phase::Submitted })
+            }
+            fn dependency(&self, writer: Operation, reader: Access) -> Result<Dependency, Stop> {
+                assert_eq!(reader, Access::CpuRead { slot: None });
+                assert_eq!(writer, self.writer);
+                Ok(Dependency::Ready)
+            }
+            fn advance(&self, _: Batch, _: Access) -> Result<Dependency, Stop> { unreachable!() }
+            fn pending_word(&self, _: Access, _: GuestRange, _: ReadRefusal) -> Result<Dependency, Stop> { unreachable!() }
+        }
+        let r = Rig::build_over(true, false, Box::new(NoImages), Arc::new(DirectWindow));
+        let mut rec = r.queue.rec.lock();
+        let bytes = GuestRange { base: BASE + 0x500, len: 4 };
+        let destination = r.buf(bytes.base, bytes.len);
+        let cb = rec.cmd();
+        let op = rec.operation(at(crate::gpu::GFX, 32, 1), 0).unwrap();
+        let region = Region { resource: Resource::Buffer(destination), bytes, rect: None, z: None, samples: None };
+        let declaration = WriteDeclaration { op, output: 0, usage: Use::Write, reach: region, load: Coverage::None, overwrite: Coverage::Whole };
+        let backing = Backing {
+            allocation: 1, watch: 1,
+            mark: RangeMark { map: crate::mem::MAP_GEN.load(Ordering::Acquire), touched: 1, image: 1, cp: 1, copies: 1 },
+            storage: Storage::Direct(crate::mem::BackingRun {
+                guest: bytes.base, writer_protected: false,
+                backing: crate::mem::DirectBacking { physical: 0, len: bytes.len, lifetime: 1, exposure: 0 },
+            }),
+        };
+        let claim = rec.declare(declaration, &BindingProof::Prepared(op)).unwrap();
+        rec.reserve(claim, cb, &[backing]).unwrap();
+        rec.cp_write(destination, &[0xabcddcba]).unwrap();
+        let mut writes = Vec::new();
+        rec.recorded(claim, cb, &[Store { region, overwrite: Coverage::Whole, content: Content::Plain, origin: None }], &mut writes).unwrap();
+        let write = writes.pop().unwrap();
+        assert_eq!(write.host_destination(), Some(bytes));
+        rec.begin_call();
+        drop(rec);
+        let order = Order { spine: &r.spine, writer: op };
+        assert_eq!(wait_cpu_output(&order, op, std::time::Instant::now()), Err("resource_cpu_dependency_pending"));
+        assert_eq!(r.host.get(bytes.base), 0);
+        submit_and_complete(&r);
+        assert_eq!(r.queue.stream_words(&[(bytes.base + 4, 0x10101010)], None).unwrap().recorded, 1);
+        submit_and_complete(&r);
+        assert_eq!(wait_cpu_output(&order, write.declaration().op, std::time::Instant::now()), Ok(()));
+        assert_eq!(write.store().region, region);
+        assert_eq!(r.host.get(bytes.base), 0xabcddcba);
+        assert_eq!(r.host.get(bytes.base + 4), 0x10101010);
     }
 
     // ---- the ring, and the hooks ----

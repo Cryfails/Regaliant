@@ -268,6 +268,119 @@ pub(super) fn resident_runs(arena: &dyn Arena, images: &dyn ImageStore, reach: R
     Ok(runs)
 }
 
+/// Select the current image incarnation through A for every mip and layer
+/// reached by the actual native view. Keep each selected receipt until
+/// the dispatch retires, including receipts produced on earlier flips.
+pub(super) fn pin_image_inputs(
+    arena: &dyn Arena, images: &mut dyn ImageStore, consumer: Operation,
+    inputs: &[(super::issue::seam::Surface, super::issue::seam::Span)],
+) -> Result<bool, &'static str> {
+    let mut regions = Vec::new();
+    images.with_history(&mut |history| {
+        for &(surface, view) in inputs {
+            let id = history.identity(surface)?;
+            let layout = history.layout(id, surface.aspect)?;
+            for mip in view.lo..=view.hi {
+                for layer in view.first..view.first.checked_add(view.count).ok_or("dispatch_image_cell_layout")? {
+                    regions.push(super::ranges::image_cell(id, layout, surface, mip, layer)?);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    let order = arena.queue_order()?;
+    let visibility = arena.visibility()?;
+    let access = Access::Gpu { op: consumer, usage: Use::Read };
+    let mut zero = !regions.is_empty();
+    for region in regions {
+        let runs = resident_runs(arena, images, region)?;
+        if visibility.check(access, region, &runs)? != Dependency::Ready {
+            return Err("dispatch_image_input_pending");
+        }
+        let mut versions = Vec::new();
+        images.with_history(&mut |history| history.inspect(region, &runs, access, &mut |piece, evidence| {
+            let version = match evidence {
+                Evidence::Version(v) => v,
+                Evidence::Missing(why) => return Err(why),
+                Evidence::Blocked(_) => return Err("dispatch_image_input_blocked"),
+            };
+            match version.content {
+                Content::Clear(_) | Content::Native => {}
+                Content::Plain => return Err("dispatch_image_incarnation_unproved"),
+                Content::Pending { .. } => return Err("dispatch_image_input_pending"),
+                Content::Unknown(why) => return Err(why),
+            }
+            use super::resource::ClearValue;
+            zero &= match (version.content, region.resource) {
+                (Content::Clear(ClearValue::Depth(bits)), Resource::Image { surface, .. }) =>
+                    surface.aspect == vk::ImageAspectFlags::DEPTH && f32::from_bits(bits) == 0.0,
+                (Content::Clear(ClearValue::Color { format, words }), Resource::Image { surface, .. }) =>
+                    format == vk::Format::R32_SFLOAT && surface.format == format
+                        && f32::from_bits(words[0]) == 0.0,
+                _ => false,
+            };
+            let producer = match &version.producer {
+                Producer::Gpu { write, .. } => Some(write.declaration().op),
+                Producer::Host { .. } => None,
+            };
+            versions.push((piece, version.id, producer));
+            Ok(())
+        }))?;
+        if versions.is_empty() {
+            return Err("dispatch_image_input_missing");
+        }
+        for &(_, _, producer) in &versions {
+            if let Some(writer) = producer
+                && order.dependency(writer, access).map_err(|stop| stop.0)? != Dependency::Ready
+            {
+                return Err("dispatch_image_input_pending");
+            }
+        }
+        images.with_history(&mut |history| {
+            for &(piece, id, _) in &versions {
+                for backing in argument_backings(piece.bytes, &runs)? {
+                    let bytes = backing_bytes(backing);
+                    history.revalidate(id, Region { bytes, ..piece }, backing, access)?;
+                }
+                history.retain(id, consumer.batch)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(zero)
+}
+
+/// Capture a copy source before issuing the copy. The compact receipt
+/// requires one source version for the full range.
+pub(super) fn pin_copy_source(
+    cx: &mut Ctx<'_>, consumer: Operation, bytes: GuestRange, buffer: BufRef,
+) -> Result<VersionId, &'static str> {
+    let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
+    let access = Access::Gpu { op: consumer, usage: Use::Read };
+    let arena = cx.io.arena;
+    let runs = resident_runs(arena, &*cx.images, region)?;
+    if arena.visibility()?.check(access, region, &runs)? != Dependency::Ready {
+        return Err("descriptor_copy_unordered");
+    }
+    let mut source = None;
+    cx.images.with_history(&mut |history| {
+        history.inspect(region, &runs, access, &mut |_, evidence| {
+            let Evidence::Version(v) = evidence else { return Err("descriptor_copy_receipt_missing"); };
+            if v.content != Content::Plain || source.is_some_and(|id| id != v.id) {
+                return Err("descriptor_copy_receipt_missing");
+            }
+            source = Some(v.id);
+            Ok(())
+        })?;
+        let id = source.ok_or("descriptor_copy_receipt_missing")?;
+        for &backing in &runs {
+            history.revalidate(id, Region { bytes: backing_bytes(backing), ..region }, backing, access)?;
+        }
+        history.retain(id, consumer.batch)
+    })?;
+    source.ok_or("descriptor_copy_receipt_missing")
+}
+
 fn direct_aliases(arena: &dyn Arena, runs: &[Backing]) -> Option<Vec<Backing>> {
     use crate::mem::{BackingRun, VmaKind, direct_backing_runs};
     let (map, maps) = super::ptrext::live_map_snapshot();
@@ -401,6 +514,18 @@ pub(super) fn comparison_binding(
     }
 }
 
+/// Update the selected resource-info pair using W's completed lookup
+/// result and the image and sampler versions actually used by that pair.
+pub(super) fn apply_lookup_feedback(
+    validation: &dyn LookupValidation, ticket: &super::resource::LookupTicket,
+    image: (TableVersion, &crate::gpu::desc::Tsharp), sampler: (TableVersion, &super::resource::SamplerState),
+    form: &super::lodfeed::ResForm, max_bias: f32, block: &mut [u32], slots: (usize, usize),
+) -> Result<(), &'static str> {
+    let result = validation.result(ticket)?;
+    let info = super::lodfeed::selected_feedback(ticket, result, image, sampler, form, max_bias)?;
+    super::lodfeed::write_selected_feedback(block, slots.0, slots.1, info)
+}
+
 impl GeneratedInputs for ComputeGeneratedInputs<'_> {
     fn descriptor_copy(&self, version: VersionId, bytes: GuestRange, reader: Operation) -> Result<Dependency, &'static str> {
         let end = checked_end(bytes)?;
@@ -514,7 +639,7 @@ pub(super) fn ordered_indirect(
         let (producer, copied_from) = match &version.producer {
             Producer::Gpu { write, .. } => (
                 Some(write.declaration().op),
-                (write.declaration().usage == Use::TransferDst).then_some(write.store().origin).flatten(),
+                write.store().origin,
             ),
             Producer::Host { .. } => (None, None),
         };

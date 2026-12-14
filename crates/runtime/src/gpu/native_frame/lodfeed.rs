@@ -614,6 +614,23 @@ fn sampler_feedback_words(state: &super::resource::SamplerState, max_bias: f32) 
     lf::sampler_info(info.mip_lod_bias, info.min_lod, info.max_lod, max_bias, info.mipmap_mode == vk::SamplerMipmapMode::NEAREST)
 }
 
+/// Apply the feedback words returned for the actual selected pair. Both
+/// resource slots are checked before writing either word. The caller
+/// supplies the lowered resource-info slots, not a guest address.
+pub(super) fn write_selected_feedback(
+    block: &mut [u32], image_slot: usize, sampler_slot: usize,
+    feedback: super::resource::SamplingFeedback,
+) -> Result<(), &'static str> {
+    let end = sampler_slot.checked_add(4).ok_or(name::SSHARP_GPU_RESOLVED)?;
+    if end > block.len() || (sampler_slot..end).contains(&image_slot) {
+        return Err(name::SSHARP_GPU_RESOLVED);
+    }
+    let image = block.get_mut(image_slot).ok_or(name::TSHARP_GPU_RESOLVED)?;
+    *image = feedback.image_info;
+    block[sampler_slot..end].copy_from_slice(&feedback.sampler_info);
+    Ok(())
+}
+
 /// A counted T# bound to a dispatch of a program stored without the feedback (the base set `direct::store::compute::native_spec`; `lower_with` adds the
 /// feedback where the code and the device have it, `compute_image_info`): what such a dispatch samples is not counted. Named (`FORM_NOT_FIXED`),
 /// never counted as nothing: the interval is tainted.

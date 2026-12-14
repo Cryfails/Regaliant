@@ -118,6 +118,20 @@ pub(super) fn pending_pointer(
         .map_err(|stop| stop.0)
 }
 
+/// The dispatch is retried from its original pointer after J orders the
+/// exact failed lookup. Do not reuse the previous extent or placement.
+pub(in crate::gpu::native_frame) fn retry_dispatch_pointer_extent(
+    arena: &dyn Arena, images: &dyn ImageStore, reader: super::resource::Operation,
+    base: u64, write: bool, blocked_range: GuestRange, blocked: super::submit::pending::ReadRefusal,
+) -> Result<PointerBind, &'static str> {
+    use super::resource::Dependency;
+    use super::submit::pending::GPU_READ_OF_PENDING_CP_EFFECT;
+    if blocked_range.base != base || pending_pointer(arena, reader, blocked_range, blocked)? != Dependency::Retry {
+        return Err(GPU_READ_OF_PENDING_CP_EFFECT);
+    }
+    dispatch_pointer_extent(arena, images, base, write)
+}
+
 /// The bytes an unproven pointer at `base` is bound as (see the module text). `device_cap`: the device's storage-range limit when the
 /// range is bound as a storage descriptor, None when it is read by address (the VkBuffer behind it, the arena run, is the limit).
 #[track_caller]

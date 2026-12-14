@@ -981,6 +981,137 @@ pub(super) fn check_indirect_writer<P: EvaluationPolicy>(
     )
 }
 
+/// Visit the exact storage views given to this dispatch. A mip outside the
+/// bound view cannot be written by the prepared mip-selection code.
+pub(in crate::gpu::native_frame) fn image_outputs(
+    bound: &[super::Bound],
+    mut visit: impl FnMut(usize, super::Surface, u32, (u32, u32), &[u32; 8]) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    use super::{Bound, Tsharp};
+    use crate::gpu::native_frame::images;
+    for binding in bound {
+        match binding {
+            Bound::Image { res, surface, words, written: true, .. } => {
+                visit(*res, *surface, images::view_base_level(&Tsharp::decode(words)), images::texture_layers(words), words)?;
+            }
+            Bound::Mips { res, words, levels, surfaces, .. } => {
+                let t = Tsharp::decode(words);
+                let layers = images::texture_layers(words);
+                for &level in levels {
+                    let Some(mip) = t.base_level.checked_add(level).filter(|&mip| mip <= t.last_level) else { continue };
+                    let surface = surfaces.get(level as usize).ok_or("dispatch_output_view_unavailable")?;
+                    visit(*res, *surface, mip, layers, words)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// One unconditional immediate DWORD store at byte zero of the bound V#.
+/// The launch and descriptor are checked independently by the caller.
+pub(in crate::gpu::native_frame) fn immediate_dword(code: &[rdna::Inst], plan: &rdna::analysis::Plan) -> Option<(usize, u32)> {
+    let [value, store, end] = code else { return None };
+    if value.name()? != "v_mov_b32" || value.ext != rdna::Ext::None
+        || store.name()? != "buffer_store_dword" || store.enc != rdna::Enc::Mubuf
+        || store.vdst() != value.vdst() || store.buf_offset() != 0 || store.buf_idxen() || store.buf_offen()
+        || store.buf_soffset() != 128 || !end.is_endpgm()
+    {
+        return None;
+    }
+    let &(res, None) = plan.inst_res.get(&store.pc)? else { return None };
+    let v = plan.resources.get(res)?;
+    if v.kind != rdna::analysis::ResKind::Buffer || !v.written || v.read || v.atomic || v.formatted {
+        return None;
+    }
+    let word = match value.src(0) {
+        n @ 128..=192 => u32::from(n - 128),
+        n @ 193..=208 => 0u32.wrapping_sub(u32::from(n - 192)),
+        rdna::OP_LITERAL => value.lit?,
+        _ => return None,
+    };
+    Some((res, word))
+}
+
+/// A sampled scene value can make a comparison pair unreachable before
+/// any of its descriptors are used. Eligibility is per instruction and
+/// independent of the values of the guarded comparison's own constants.
+pub(in crate::gpu::native_frame) struct NonzeroComparison {
+    pub source: usize,
+    pub pair: (usize, usize),
+    pub local: [u32; 3],
+}
+
+pub(in crate::gpu::native_frame) fn nonzero_comparison(
+    code: &[rdna::Inst], plan: &rdna::analysis::Plan, rsrc2: u32, (image, sampler): (usize, usize),
+) -> Option<NonzeroComparison> {
+    use rdna::{Enc, Ext, OP_VGPR0};
+    let entry = code.iter().take_while(|i| i.name() == Some("s_inst_prefetch")).count();
+    let load = code[entry..].iter().position(|i| i.name() == Some("image_load"))? + entry;
+    let [read, wait, cmp, skip] = code.get(load..load + 4)? else { return None };
+    let &(source, None) = plan.inst_res.get(&read.pc)? else { return None };
+    if source >= image.min(sampler) || !plan.resources.get(source).is_some_and(|r| r.read && !r.written)
+        || read.mimg_dim() != 1 || read.mimg_dmask() != 1 || read.mimg_a16() || read.w0 & (3 << 16) != 0
+        || read.mimg_addr_vgpr(0) == read.mimg_addr_vgpr(1)
+        || wait.name()? != "s_waitcnt" || cmp.name()? != "v_cmpx_neq_f32" || cmp.ext != Ext::None
+        || cmp.src(0) != 128 || cmp.src(1) != OP_VGPR0 + read.vdst() || skip.name()? != "s_cbranch_execz"
+        || rsrc2 & (3 << 7) != 3 << 7 || (rsrc2 >> 11) & 3 != 1
+    {
+        return None;
+    }
+    let user = ((rsrc2 >> 1) & 31) as u16;
+    let mut local = [1; 3];
+    let mut seen = [false; 2];
+    for i in code.get(entry..entry + 2)? {
+        let axis = usize::from(i.src(0).checked_sub(user)?);
+        if axis >= 2 || seen[axis] || i.enc != Enc::Vop3 || i.name()? != "v_lshl_add_u32"
+            || i.src(2) != OP_VGPR0 + axis as u16 || i.ext != Ext::None || i.vop3_clamp()
+            || i.vop3_abs() | i.vop3_neg() | i.vop3_omod() | i.vop3_opsel() != 0
+            || !(128..=143).contains(&i.src(1)) || u32::from(i.vdst()) != read.mimg_addr_vgpr(axis as u32)
+            || i.vdst() <= 1
+        {
+            return None;
+        }
+        seen[axis] = true;
+        local[axis] = 1 << (i.src(1) - 128);
+    }
+    if !code.get(entry + 2..load)?.iter().all(|i| match i.enc {
+        Enc::Smem => i.name().is_some_and(|name| name.starts_with("s_load_dword")
+            && usize::from(i.sdst()) + super::super::storeproof::smem_width(name) <= 106),
+        Enc::Sopp => i.name() == Some("s_waitcnt"),
+        Enc::Vop1 => i.name() == Some("v_mov_b32")
+            && (0..2).all(|axis| u32::from(i.vdst()) != read.mimg_addr_vgpr(axis)),
+        _ => false,
+    }) {
+        return None;
+    }
+    let target = skip.branch_target()?;
+    if target <= skip.pc || !code.iter().any(|i| i.pc == target) {
+        return None;
+    }
+    let mut compares = false;
+    for i in code {
+        let name = i.name()?;
+        if matches!(name, "s_setpc_b64" | "s_swappc_b64" | "s_call_b64" | "s_rfe_b64")
+            || i.pc >= target && i.branch_target().is_some_and(|pc| pc < target)
+        {
+            return None;
+        }
+        if let Some(&(r, s)) = plan.inst_res.get(&i.pc)
+            && (r == image || s == Some(sampler) || r == sampler)
+        {
+            if i.pc <= skip.pc || i.pc >= target || (r, s) != (image, Some(sampler))
+                || !super::super::images::is_compare_sample(name)
+            {
+                return None;
+            }
+            compares = true;
+        }
+    }
+    compares.then_some(NonzeroComparison { source, pair: (image, sampler), local })
+}
+
 /// Pair overlapping reads and a following field reached through a separate
 /// view of the same backing, with the same byte coordinates in that buffer.
 pub(super) fn shares_indirect_record(

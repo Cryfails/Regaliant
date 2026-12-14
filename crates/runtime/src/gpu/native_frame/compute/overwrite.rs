@@ -31,6 +31,50 @@ pub(super) fn whole_groups(start: [u32; 3], indirect: bool, whole_threads: bool)
     start == [0; 3] && !indirect && whole_threads
 }
 
+/// A Vulkan 3D mip is one cell. Pass its XY extent to the overwrite
+/// interface only after the shader and launch prove every slice.
+#[derive(Clone, Copy)]
+pub(super) struct VolumeCell {
+    extent: vk::Extent3D,
+    base: u64,
+}
+
+impl VolumeCell {
+    pub(super) fn prove(
+        proof: &storeproof::BoundedVolume, res: &Resource, resource: usize,
+        words: &[u32; 8], l: &Launch<'_>, block: &[u32],
+    ) -> Option<Self> {
+        let t = Tsharp::decode(words);
+        if proof.resource != resource || !write_only_image(res) || !l.whole_groups
+            || t.ty != 10 || t.base_level != 0 || t.last_level != 0 || t.base_array != 0
+            || words[6] & super::super::images::DCC_ENABLE != 0 || super::super::images::is_unbound_base(t.base)
+            || super::super::images::texture_spec(words).ok()?.format != vk::Format::R32_UINT
+            || !proof.covers(block, l.groups, l.local, [t.width, t.height, t.depth])
+        {
+            return None;
+        }
+        Some(Self { base: t.base, extent: vk::Extent3D { width: t.width, height: t.height, depth: t.depth } })
+    }
+
+    pub(super) fn arm(self, images: &mut dyn ImageStore, words: &[u32; 8]) {
+        images.refill_overwrite(words, &|| self.rectangles());
+    }
+
+    pub(super) fn matches(self, surface: Surface) -> bool {
+        surface.base == self.base && !surface.is_null() && surface.view != vk::ImageView::null()
+            && surface.image != vk::Image::null() && surface.extent == self.extent
+            && surface.aspect == vk::ImageAspectFlags::COLOR && surface.format == vk::Format::R32_UINT
+    }
+
+    pub(super) fn done(self, images: &mut dyn ImageStore) {
+        images.refill_overwritten(self.base, 0, &|| self.rectangles());
+    }
+
+    fn rectangles(self) -> Vec<(u32, CoverRect)> {
+        vec![(0, (0, 0, self.extent.width, self.extent.height))]
+    }
+}
+
 use super::{ShadowCheck, ShadowOutcome, ShadowTrace};
 
 macro_rules! overwrite_decision {

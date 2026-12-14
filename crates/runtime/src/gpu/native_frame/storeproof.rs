@@ -511,6 +511,222 @@ pub fn prove(insts: &[Inst], plan: &Plan, res: usize, rsrc2: u32) -> Result<Vec<
     prove_with_groups(insts, plan, res, rsrc2, None)
 }
 
+/// A guarded 3D store whose two EXEC masks partition the in-bounds lanes.
+/// Scalar bounds refer to words in the actual dispatch block.
+#[derive(Debug)]
+pub(super) struct BoundedVolume {
+    pub resource: usize,
+    local: [u32; 3],
+    bounds: [usize; 3],
+    iterations: Option<(usize, usize, usize)>,
+}
+
+impl BoundedVolume {
+    pub(super) fn covers(&self, block: &[u32], groups: [u32; 3], local: [u32; 3], extent: [u32; 3]) -> bool {
+        self.local == local && !extent.contains(&0)
+            && (0..3).all(|axis| {
+                block.get(self.bounds[axis]) == Some(&extent[axis])
+                    && groups[axis].checked_mul(local[axis]).is_some_and(|launched| launched >= extent[axis])
+            })
+            && self.iterations.is_none_or(|(word, setup, body)| {
+                // Leave room for the straight-line prefix and the compare on
+                // loop exit even in a build with the translator watchdog.
+                block.get(word).and_then(|&count| (count as usize).checked_mul(body))
+                    .and_then(|cost| setup.checked_add(cost))
+                    .is_some_and(|cost| cost < rdna::translate::loop_limit() as usize)
+            })
+    }
+}
+
+/// Prove this structured form by instruction effects. The bounds clamp the
+/// grid before either arm, so excess groups (including Z) add no stores.
+/// A single unsigned counted loop may precede the partition. Its limit is
+/// the uploaded scalar word, and its body preserves both EXEC and the grid.
+pub(super) fn prove_bounded_volume(code: &[Inst], plan: &Plan, rsrc2: u32) -> Option<BoundedVolume> {
+    let user = ((rsrc2 >> 1) & 31) as u16;
+    if rsrc2 >> 7 & 7 != 7 || rsrc2 >> 11 & 3 < 1 || code.len() >= rdna::translate::loop_limit() as usize {
+        return None;
+    }
+    let source_word = |i: &Inst, word: u32| {
+        let k = *plan.inst_load.get(&i.pc)?;
+        let load = plan.loads.get(k)?;
+        (word < load.dwords).then(|| (rdna::translate::load_offsets(plan)[k] + word) as usize)
+    };
+    let first = code.iter().take_while(|i| i.name() == Some("s_inst_prefetch")).count();
+    let mut grid = [0u16; 3];
+    let mut local = [1; 3];
+    let state = State::initial(rsrc2);
+    for i in code.get(first..first + 2)? {
+        if i.enc != Enc::Vop3 || i.name()? != "v_lshl_add_u32" || !plain_vop3(i) {
+            return None;
+        }
+        let axis = usize::from(i.src(0).checked_sub(user)?);
+        if axis >= 2 || local[axis] != 1 || i.src(2) != rdna::OP_VGPR0 + axis as u16
+            || i.vdst() != axis as u16 || i.src(1) == 128 || !matches!(state.value(i, i.src(0)), Sym::Aff(_))
+        {
+            return None;
+        }
+        local[axis] = 1u32.checked_shl(constant(i, i.src(1))?)?;
+        grid[axis] = i.vdst();
+    }
+    if local[..2].contains(&1) || grid[0] == grid[1] || grid[..2].contains(&2) {
+        return None;
+    }
+    grid[2] = 2;
+    let z = user + 2;
+    let prefix = code.get(first + 2..first + 14)?;
+    let [ptr, wait1, xy, depth, wait2, cmp_z, cmp_y, cmp_x, select, or, nor, mask] = prefix else { return None };
+    let exec = rdna::OP_EXEC_LO;
+    let vcc = rdna::OP_VCC_LO;
+    let scalar = |i: &Inst, name, dst, a, b| {
+        i.name() == Some(name) && i.sdst() == dst && i.ssrc0() == a && i.ssrc1() == b
+    };
+    if ptr.name()? != "s_load_dwordx2" || !matches!(wait1.name()?, "s_waitcnt")
+        || xy.name()? != "s_load_dwordx2" || depth.name()? != "s_load_dword"
+        || xy.smem_sbase() != ptr.sdst() || depth.smem_sbase() != ptr.sdst()
+        || wait2.name()? != "s_waitcnt" || [ptr, xy, depth].iter().any(|i| {
+            (i.sdst()..i.sdst() + smem_width(i.name().unwrap_or("")) as u16).contains(&z)
+        })
+        || xy.sdst() % 2 != 0 || xy.sdst() + 1 >= vcc || depth.sdst() != vcc
+        || cmp_z.name()? != "s_cmp_ge_u32" || cmp_z.ssrc0() != z || cmp_z.ssrc1() != vcc
+        || cmp_y.name()? != "v_cmp_le_u32" || cmp_y.ext != Ext::None
+        || cmp_y.src(0) != xy.sdst() + 1 || cmp_y.src(1) != rdna::OP_VGPR0 + grid[1]
+        || cmp_x.name()? != "v_cmp_le_u32"
+        || cmp_x.src(1) != rdna::OP_VGPR0 + grid[0] || cmp_x.sdwa_sdst() != Some(xy.sdst())
+        // Full unsigned dword sources, with an explicit scalar mask target.
+        || !matches!(cmp_x.ext, Ext::Sdwa(w) if w & 0xff == u32::from(xy.sdst()) && w & !0x7fff == 0x06868000)
+        || !scalar(select, "s_cselect_b64", select.sdst(), exec, 128)
+        || select.sdst() % 2 != 0 || select.sdst() + 1 >= vcc
+        || [z, xy.sdst(), xy.sdst() + 1].iter().any(|&s| (select.sdst()..select.sdst() + 2).contains(&s))
+        || !scalar(or, "s_or_b64", vcc, vcc, select.sdst())
+        || !scalar(nor, "s_nor_b64", vcc, xy.sdst(), vcc)
+        || mask.name()? != "s_mov_b64" || mask.sdst() != exec || mask.ssrc0() != vcc
+    {
+        return None;
+    }
+    let guard = code.get(first + 14)?;
+    let exit = code.last()?;
+    if guard.name()? != "s_cbranch_execz" || guard.branch_target()? != exit.pc || !exit.is_endpgm() {
+        return None;
+    }
+    let bounds = [source_word(xy, 0)?, source_word(xy, 1)?, source_word(depth, 0)?];
+    let body = code.get(first + 15..)?;
+    let store = body.iter().position(|i| i.name() == Some("image_store") && i.mimg_dim() == 2)?;
+    let [split, skip_first, paint, a, complement, skip_second, b] = body.get(store.checked_sub(3)?..store + 4)? else { return None };
+    let r = plan.inst_res.get(&a.pc)?.0;
+    let resource = plan.resources.get(r)?;
+    let saved = complement.ssrc0();
+    if resource.kind != rdna::analysis::ResKind::Image || !resource.written || resource.read || resource.atomic
+        || !matches!(split.enc, Enc::Vopc) || split.name()? != "v_cmpx_lt_u32" || split.ext != Ext::None
+        || skip_first.name()? != "s_cbranch_execz" || skip_first.branch_target()? != complement.pc
+        || !scalar(complement, "s_andn2_b64", exec, saved, exec) || saved != vcc
+        || skip_second.name()? != "s_cbranch_execz" || skip_second.branch_target()? != exit.pc
+        || a.mimg_srsrc() != b.mimg_srsrc() || a.mimg_srsrc() + 8 > vcc
+        || [a, b].iter().any(|i| {
+            i.name() != Some("image_store") || i.mimg_dim() != 2 || i.mimg_a16()
+                || i.mimg_dmask() != 1 || i.w0 & (3 << 16) != 0
+                || plan.inst_res.get(&i.pc).copied() != Some((r, None))
+                || (0..3).any(|axis| i.mimg_addr_vgpr(axis) != u32::from(grid[axis as usize]))
+        })
+    {
+        return None;
+    }
+    let before_split = &body[..store - 3];
+    let save = before_split.iter().rposition(|i|
+        i.name() == Some("s_mov_b64") && i.sdst() == saved && i.ssrc0() == exec)?;
+    let z_move = before_split.get(save.checked_sub(1)?)?;
+    if z_move.name()? != "v_mov_b32" || z_move.ext != Ext::None
+        || z_move.vdst() != grid[2] || z_move.src(0) != z
+    {
+        return None;
+    }
+    let safe = |i: &Inst, protected: &[u16], z_live: bool| {
+        volume_instruction_preserves(i, protected, if z_live { Some(z) } else { None })
+    };
+    if paint.name()? != "v_mov_b32" || !safe(paint, &grid, false) || !before_split[save + 1..].iter().all(|i| safe(i, &grid, false)
+        && i.enc != Enc::Vopc && i.enc != Enc::Sop1 && i.enc != Enc::Sop2 && i.enc != Enc::Smem
+        && !i.is_vop3b())
+    {
+        return None;
+    }
+    let setup = &before_split[..save - 1];
+    let mut iterations = None;
+    if let Some(back) = setup.iter().position(|i| i.name() == Some("s_branch")) {
+        let target = setup[back].branch_target()?;
+        let start = setup[..back].binary_search_by_key(&target, |i| i.pc).ok()?;
+        let cmp = start + setup[start..back].iter().take_while(|i| i.name() == Some("s_waitcnt")).count();
+        let test = setup.get(cmp)?;
+        let leave = setup.get(cmp + 1)?;
+        let after = before_split.get(back + 1)?;
+        let (counter, limit) = (test.ssrc0(), test.ssrc1());
+        if start >= back || cmp + 1 >= back || counter == limit || counter == z || limit == z
+            || test.name()? != "s_cmp_lt_u32" || leave.name()? != "s_cbranch_scc0"
+            || leave.branch_target()? != after.pc || counter >= vcc || limit >= vcc
+        {
+            return None;
+        }
+        let load = setup[..start].iter().rposition(|i| i.name() == Some("s_load_dword") && i.sdst() == limit)?;
+        let zero = setup[..start].iter().rposition(|i| i.name() == Some("s_mov_b32") && i.sdst() == counter && i.ssrc0() == 128)?;
+        for (at, i) in setup.iter().enumerate() {
+            if at == cmp + 1 || at == back {
+                continue;
+            }
+            if !safe(i, &grid[..2], true)
+                || (at > zero && scalar_destination(i).is_some_and(|(lo, hi)| lo <= counter && counter < hi)
+                    && !(at > cmp + 1 && at < back && scalar(i, "s_add_i32", counter, counter, 129)))
+                || (at > load && scalar_destination(i).is_some_and(|(lo, hi)| lo <= limit && limit < hi))
+            {
+                return None;
+            }
+        }
+        if setup[cmp + 2..back].iter().filter(|i| scalar(i, "s_add_i32", counter, counter, 129)).count() != 1 {
+            return None;
+        }
+        iterations = Some((source_word(&setup[load], 0)?, first + 15 + store + 4, back - start + 1));
+    } else if !setup.iter().all(|i| safe(i, &grid[..2], true)) {
+        return None;
+    }
+    Some(BoundedVolume { resource: r, local, bounds, iterations })
+}
+
+fn scalar_destination(i: &Inst) -> Option<(u16, u16)> {
+    let name = i.base_name()?;
+    let (lo, width) = match i.enc {
+        Enc::Smem => (i.sdst(), smem_width(name) as u16),
+        Enc::Sop1 | Enc::Sop2 | Enc::Sopk => (i.sdst(), if name.ends_with("_b64") { 2 } else { 1 }),
+        Enc::Vopc => (i.sdwa_sdst().unwrap_or(rdna::OP_VCC_LO), 2),
+        Enc::Vop3 if name.starts_with("v_cmp") => (i.vdst(), 2),
+        Enc::Vop3 if i.is_vop3b() => (i.vop3_sdst(), 2),
+        _ => return None,
+    };
+    Some((lo, lo + width))
+}
+
+fn volume_instruction_preserves(i: &Inst, grid: &[u16], z: Option<u16>) -> bool {
+    let Some(name) = i.base_name() else { return false };
+    let known = match i.enc {
+        Enc::Sopp => matches!(name, "s_waitcnt" | "s_nop"),
+        Enc::Sopc => matches!(name, "s_cmp_lt_u32"),
+        Enc::Sop1 => name == "s_mov_b32",
+        Enc::Sop2 => matches!(name, "s_lshl_b32" | "s_add_i32" | "s_mul_i32" | "s_and_b64" | "s_or_b64"),
+        Enc::Smem => name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword"),
+        Enc::Vopc | Enc::Vop3 if name.starts_with("v_cmp") => !name.starts_with("v_cmpx"),
+        Enc::Vop1 | Enc::Vop2 | Enc::Vop3 => !i.is_vop3b() && matches!(name,
+            "v_mov_b32" | "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_log_f32" | "v_exp_f32" | "v_rcp_f32"
+            | "v_mad_f32" | "v_mac_f32" | "v_add_f32" | "v_mul_f32" | "v_sub_f32" | "v_subrev_f32"
+            | "v_min_f32" | "v_max_f32" | "v_min3_f32" | "v_max3_f32" | "v_cndmask_b32"
+            | "v_and_b32" | "v_xor_b32" | "v_or_b32" | "v_add_u32" | "v_add_nc_u32"),
+        Enc::Mubuf => name == "buffer_atomic_add",
+        _ => false,
+    };
+    known && !scalar_destination(i).is_some_and(|(lo, hi)| {
+        hi > rdna::OP_EXEC_LO || z.is_some_and(|z| lo <= z && z < hi)
+    }) && !grid.iter().any(|&r| {
+        let dst = i.vdst();
+        dst <= r && usize::from(r - dst) < vgprs_written(i, name)
+    })
+}
+
 pub(super) fn may_select_local_origin(insts: &[Inst]) -> bool {
     insts.iter().any(|i| i.enc == Enc::Vopc && origin_compare(i).is_some()
         && i.base_name() == Some("v_cmp_lg_u32"))

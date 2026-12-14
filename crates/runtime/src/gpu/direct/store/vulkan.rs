@@ -16,18 +16,17 @@ pub(in crate::gpu::native_pass::direct) use crate::gpu::native_frame::resource::
 
 impl Identity {
     pub fn query(c: &runtime_vk::Ctx) -> Result<Self, &'static str> {
-        let enabled = c.device_digest.as_deref().ok_or("store_device_features_unreadable")?;
-        let offer = crate::gpu::offer::shader_current().ok_or("store_shader_offer_unavailable")?;
-        let mut object = vk::PhysicalDeviceShaderObjectPropertiesEXT::default();
-        let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut object);
-        unsafe { c.instance.get_physical_device_properties2(c.pdev, &mut all) };
-        let props = all.properties;
-        if object.shader_binary_uuid == [0; vk::UUID_SIZE] {
+        let profile = runtime_vk::device_profile()?;
+        if c.device_digest.as_deref() != Some(&*profile.enabled) {
+            return Err("store_device_features_unreadable");
+        }
+        if !matches!(profile.shaders, crate::gpu::native_frame::resource::ShaderBackend::Objects { .. }) {
             return Err("store_shader_binary_uuid_unavailable");
         }
-        Ok(Self::from_properties(&props, &object, crate::gpu::offer_modes::current().digest_bits(), offer, enabled))
+        profile.identity()
     }
 
+    #[cfg(test)]
     fn from_properties(
         props: &vk::PhysicalDeviceProperties,
         object: &vk::PhysicalDeviceShaderObjectPropertiesEXT<'_>,

@@ -305,6 +305,8 @@ const MIN_LOD_EXT: &CStr = c"VK_EXT_image_view_min_lod";
 const NON_SEAMLESS_EXT: &CStr = c"VK_EXT_non_seamless_cube_map";
 /// `VK_EXT_image_sliced_view_of_3d` (ash has the feature and create-info types and no loader module: it adds no commands).
 const SLICED_VIEW_EXT: &CStr = c"VK_EXT_image_sliced_view_of_3d";
+/// `VK_EXT_image_2d_view_of_3d` (ash has the feature type and no loader module: it adds no commands): a 2D view of a 3D image in a descriptor.
+const VIEW_2D_OF_3D_EXT: &CStr = c"VK_EXT_image_2d_view_of_3d";
 /// The device offers image format lists (`VkImageFormatListCreateInfo`): core in Vulkan 1.2 (`VK_KHR_image_format_list` promoted), so
 /// the device's reported version decides. The list names the formats a `MUTABLE_FORMAT` image may be viewed as (`images/create.rs`).
 static IMAGE_FORMAT_LIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -313,6 +315,10 @@ static IMAGE_VIEW_MIN_LOD: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// The device has `VK_EXT_image_sliced_view_of_3d` with its `imageSlicedViewOf3D` feature enabled (a storage view of a window of the slices of a 3D image: the
 /// T# UAV window, covdesc2t2).
 static IMAGE_SLICED_VIEW_OF_3D: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The device has `VK_EXT_image_2d_view_of_3d` with its `sampler2DViewOf3D` feature enabled (a 2D view of a 3D image in a sampled or combined descriptor), and
+/// with `image2DViewOf3D` (in a storage descriptor): a shader that reads a 3D T# with a 2D instruction (`translate::declared_view_offered`).
+static VIEW_2D_OF_3D_SAMPLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VIEW_2D_OF_3D_STORAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The device has `VK_EXT_non_seamless_cube_map` with its `nonSeamlessCubeMap` feature enabled (the S# DISABLE_CUBE_WRAP bit).
 static NON_SEAMLESS_CUBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SAMPLER_FILTER_MINMAX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -413,6 +419,29 @@ thread_local! {
 #[cfg(test)]
 pub fn made_up_sliced_view_of_3d(offered: Option<bool>) {
     MADE_UP_SLICED_VIEW.with(|m| m.set(offered));
+}
+
+/// What the device offers of `VK_EXT_image_2d_view_of_3d`: `(sampler2DViewOf3D, image2DViewOf3D)`, the features enabled at device creation. Vulkan
+/// (VUID-VkDescriptorImageInfo-descriptorType-06713 and -06714, descriptorsets chapter): a 2D view of a 3D image is a descriptor of type STORAGE_IMAGE
+/// only with `image2DViewOf3D` enabled, and of type SAMPLED_IMAGE or COMBINED_IMAGE_SAMPLER only with `sampler2DViewOf3D`.
+pub fn image_2d_view_of_3d() -> (bool, bool) {
+    #[cfg(test)]
+    if let Some(offered) = MADE_UP_VIEW_2D_OF_3D.with(|m| m.get()) {
+        return offered;
+    }
+    (VIEW_2D_OF_3D_SAMPLED.load(std::sync::atomic::Ordering::Relaxed), VIEW_2D_OF_3D_STORAGE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A made-up device report for the test of this thread: `(sampler2DViewOf3D, image2DViewOf3D)` (None: the process's own answer).
+    static MADE_UP_VIEW_2D_OF_3D: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A made-up answer of `image_2d_view_of_3d` for the rest of this thread's test (None: the process's own).
+#[cfg(test)]
+pub fn made_up_image_2d_view_of_3d(offered: Option<(bool, bool)>) {
+    MADE_UP_VIEW_2D_OF_3D.with(|m| m.set(offered));
 }
 
 /// Whether the device was brought up with `VK_EXT_robustness2` `nullDescriptor`: a descriptor may name no image view (and no buffer), and Vulkan
@@ -651,6 +680,7 @@ struct CreateChain<'a> {
     fault: Option<&'a mut vk::PhysicalDeviceFaultFeaturesEXT<'static>>,
     min_lod: Option<&'a mut vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static>>,
     sliced_view: Option<&'a mut vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT<'static>>,
+    view_2d_of_3d: Option<&'a mut vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT<'static>>,
     local_read: Option<&'a mut vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>>,
     nonseamless: Option<&'a mut vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static>>,
     bc_swizzle: Option<&'a mut vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>>,
@@ -695,6 +725,9 @@ fn link_create_chain<'a>(mut dci: vk::DeviceCreateInfo<'a>, c: CreateChain<'a>) 
         dci = dci.push_next(x);
     }
     if let Some(x) = c.sliced_view {
+        dci = dci.push_next(x);
+    }
+    if let Some(x) = c.view_2d_of_3d {
         dci = dci.push_next(x);
     }
     if let Some(x) = c.local_read {
@@ -863,6 +896,7 @@ unsafe fn enabled_device_digest(dci: &vk::DeviceCreateInfo<'_>, include_present:
             vk::PhysicalDeviceFaultFeaturesEXT<'static> => device_fault_vendor_binary,
             vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static> => min_lod,
             vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT<'static> => image_sliced_view_of3_d,
+            vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT<'static> => sampler2_d_view_of3_d,
             vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static> => dynamic_rendering_local_read,
             vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT<'static> => non_seamless_cube_map,
             vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static> => border_color_swizzle_from_image,
@@ -1453,6 +1487,27 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             dexts.push(SLICED_VIEW_EXT.as_ptr());
         }
         IMAGE_SLICED_VIEW_OF_3D.store(has_sliced_view, std::sync::atomic::Ordering::Relaxed);
+        // A 2D view of a 3D image in a descriptor (a 3D T# the code reads or writes with a 2D instruction, `translate::declared_view_offered`): where the card
+        // offers the extension, each feature as the card reports it (`sampler2DViewOf3D` for a sampled descriptor, `image2DViewOf3D` for a storage one); a stage
+        // that needs one the device lacks is refused by name (`image_view_sampled_2d_of_3d_unoffered`, `image_view_storage_2d_of_3d_unoffered`).
+        let (view_2d_sampled, view_2d_storage) = {
+            let exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            let has = exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == VIEW_2D_OF_3D_EXT);
+            let mut v = vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::default();
+            if has {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut v);
+                instance.get_physical_device_features2(pdev, &mut f2);
+            }
+            (has && v.sampler2_d_view_of3_d != 0, has && v.image2_d_view_of3_d != 0)
+        };
+        let has_view_2d_of_3d = view_2d_sampled || view_2d_storage;
+        let mut view_2d_of_3d_f = vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::default()
+            .sampler2_d_view_of3_d(view_2d_sampled).image2_d_view_of3_d(view_2d_storage);
+        if has_view_2d_of_3d {
+            dexts.push(VIEW_2D_OF_3D_EXT.as_ptr());
+        }
+        VIEW_2D_OF_3D_SAMPLED.store(view_2d_sampled, std::sync::atomic::Ordering::Relaxed);
+        VIEW_2D_OF_3D_STORAGE.store(view_2d_storage, std::sync::atomic::Ordering::Relaxed);
         // Border colour swizzle (a sampler's opaque black border under an image view whose components are not the identity): where the
         // card offers the extension (with the custom border colour extension it requires) and the `borderColorSwizzle` feature.
         let (has_bc_swizzle, bc_from_image) = {
@@ -2001,6 +2056,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
                 fault: has_fault.then_some(&mut fault_f),
                 min_lod: has_min_lod.then_some(&mut min_lod_f),
                 sliced_view: has_sliced_view.then_some(&mut sliced_view_f),
+                view_2d_of_3d: has_view_2d_of_3d.then_some(&mut view_2d_of_3d_f),
                 local_read: has_local_read.then_some(&mut local_read_f),
                 nonseamless: has_nonseamless.then_some(&mut nonseamless_f),
                 bc_swizzle: has_bc_swizzle.then_some(&mut bc_swizzle_f),

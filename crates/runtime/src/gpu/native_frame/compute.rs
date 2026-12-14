@@ -6074,6 +6074,61 @@ pub fn plain_image_fit(slot: ResSpec, have: ResSpec, facts: Option<&rdna::transl
     }
 }
 
+/// The dimension a T# of another dimension than the stored form is viewed as (a `PlainFit::No` of `plain_image_fit` that is a view): the stored form's, where its
+/// spec takes the T#'s image as that dimension (the same class and depth rule, `spec_fits`), the code's facts name that dimension, Vulkan makes the view
+/// (`translate::declared_view_offered`) and the engine builds it (`images::view_form_built`). The form is then `ViewForm::As(dim)` of the dispatch's use of the T#
+/// (`tsharp::viewform::form_view` makes the view). Pure over the device's `offer` (`images::view_offer`): the same answer on every device that offers the same, a
+/// made-up report in a test. A separate answer from `PlainFit` so the shader store's enumeration (`wholecover`) keeps the fits it has.
+pub fn plain_image_view(slot: ResSpec, have: ResSpec, facts: Option<&rdna::translate::MimgFacts>, offer: &rdna::translate::ViewOffer) -> Option<ImageDim> {
+    let (ResSpec::Image { dim: want, .. }, ResSpec::Image { dim: own, class, depth }) = (slot, have) else { return None };
+    if want == own || !spec_fits(slot, ResSpec::Image { dim: want, class, depth }) {
+        return None;
+    }
+    match rdna::translate::declared_view_offered(own, facts?, offer) {
+        Ok(declared) if declared == want && super::images::view_form_built(own, want) => Some(want),
+        _ => None,
+    }
+}
+
+/// A stored form of another dimension than the T#'s is the T#'s image viewed as it, where the code's facts name that dimension, Vulkan makes the view,
+/// the device offers what it asks and the engine builds it (`view_form_built`); every other pair stays a different spec. Made-up devices (the offer is a
+/// parameter): a card with no cube array, and one with everything. Where it must change nothing: the pairs `plain_image_fit` answers.
+#[cfg(test)]
+#[test]
+fn a_plain_image_of_another_dimension_is_its_view_where_vulkan_and_the_device_make_it() {
+    use rdna::translate::ViewOffer;
+    let img = |dim, class| ResSpec::Image { dim, class, depth: false };
+    let facts = |dim: u8, stored: bool| rdna::translate::MimgFacts { dims: [dim].into_iter().collect(), stored, ..Default::default() };
+    let all = ViewOffer { cube_array: true, sampled_2d_of_3d: true, storage_2d_of_3d: true };
+    let none = ViewOffer::default();
+    let view = |slot, have, f: Option<&rdna::translate::MimgFacts>, o: &ViewOffer| plain_image_view(slot, have, f, o);
+    use ImageDim::*;
+    let f = NumClass::Float;
+    // (T# own, the stored form, the code's DIM): the engine builds each of these with a device that offers everything.
+    for (own, form, dim) in [(D1, D1Array, 4u8), (D2Msaa, D2MsaaArray, 7), (D1Array, D1, 0), (D2Array, D2, 1), (D2MsaaArray, D2Msaa, 6), (Cube, D2, 1), (Cube, D2Array, 5), (CubeArray, D2Array, 5)] {
+        assert_eq!(view(img(form, NumClass::Any), img(own, f), Some(&facts(dim, false)), &none), Some(form), "{own:?} as {form:?}");
+        assert_eq!(view(img(form, f), img(own, f), Some(&facts(dim, false)), &all), Some(form), "{own:?} as {form:?}");
+        // The facts and the class still decide: no facts, another class.
+        assert_eq!(view(img(form, NumClass::Any), img(own, f), None, &all), None, "{own:?} as {form:?}: no facts");
+        assert_eq!(view(img(form, f), img(own, NumClass::Uint), Some(&facts(dim, false)), &all), None, "{own:?} as {form:?}: class");
+    }
+    // A 2D-array T# as a cube array needs the device's `imageCubeArray`; as 2D it needs nothing.
+    assert_eq!(view(img(CubeArray, NumClass::Any), img(D2Array, f), Some(&facts(3, false)), &all), Some(CubeArray));
+    assert_eq!(view(img(CubeArray, NumClass::Any), img(D2Array, f), Some(&facts(3, false)), &none), None);
+    assert_eq!(view(img(D2, NumClass::Any), img(D2Array, f), Some(&facts(1, false)), &none), Some(D2));
+    // A volume as 2D is a view the device offers by descriptor kind, and the engine keeps it closed (`view_form_built`): a different spec.
+    assert_eq!(view(img(D2, NumClass::Any), img(D3, f), Some(&facts(1, false)), &all), None);
+    // A volume as a 2D array, a 2D T# as a cube, a 1D T# as 2D: Vulkan has no view.
+    assert_eq!(view(img(D2Array, NumClass::Any), img(D3, f), Some(&facts(5, false)), &all), None);
+    assert_eq!(view(img(Cube, NumClass::Any), img(D2, f), Some(&facts(3, false)), &all), None);
+    assert_eq!(view(img(D2, NumClass::Any), img(D1, f), Some(&facts(1, false)), &all), None);
+    // Must change nothing: the same spec is no view, and a 2D T# on a 2D-array form is still `plain_image_fit`'s `ArrayOf2D` (this answers its D2Array too, the
+    // one the dispatch asks only after a fit of No).
+    assert_eq!(view(img(D2, f), img(D2, f), None, &none), None);
+    assert_eq!(plain_image_fit(img(D2Array, NumClass::Any), img(D2, f), Some(&facts(5, false))), PlainFit::ArrayOf2D);
+    assert_eq!(plain_image_fit(img(D2Array, NumClass::Any), img(Cube, f), Some(&facts(5, false))), PlainFit::No);
+}
+
 /// The jobs of a device-resolved image table: one per entry, each writing the bindless index of its T# into its entry of the
 /// command's table block (`bindless::table_block` writes the entries the CPU knows). An entry the device cannot have is the null
 /// slot and no hole (`Job::table_entry`): the shader's own refusal names the entry when a lane selects it.
@@ -8267,11 +8322,21 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                         }
                         fit
                     };
+                    let view = if fit == PlainFit::No { plain_image_view(slot.spec, want, analysed.mimg.get(&i), &super::images::view_offer()) } else { None };
                     match fit {
                         PlainFit::Fits => {}
                         PlainFit::ArrayOf2D if slot.mips => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
                         PlainFit::ArrayOf2D => uses.array_form = true,
                         PlainFit::Unguarded => return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base)),
+                        // A view of the T#'s image as the stored form's dimension: `ViewForm` names it, and the view maker builds it (`viewform::form_view`).
+                        PlainFit::No if view.is_some() => {
+                            if slot.mips {
+                                return Err(Why::named(refusal::SPEC_DIFFERS, "image_type_not_dim", t.base));
+                            }
+                            let dim = view.unwrap_or(ImageDim::D2);
+                            uses = uses.with_form(super::issue::seam::ViewForm::As(dim));
+                            uses.array_form = dim == ImageDim::D2Array;
+                        }
                         PlainFit::No => {
                             if self.live && !ALL_WHY && !WHAT_IF && !run_all && cx.unrun.is_live() && !cx.unrun.tainted_now() {
                                 shape_probe::observe(at, &id, &prog, regs, plan, slot, &guest, &user, w, want);

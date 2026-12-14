@@ -142,10 +142,10 @@ fn with_level(mut w: [u32; 8], level: u32) -> [u32; 8] {
     w
 }
 
-const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
-const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
-const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
-const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const S: ImageUses = ImageUses { sample: true, gather: false, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, form: crate::gpu::native_frame::issue::seam::FormTag::UNSET, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const G: ImageUses = ImageUses { sample: false, gather: true, fetch: false, store: false, other: false, forms: 0, array_form: false, plain_form: false, form: crate::gpu::native_frame::issue::seam::FormTag::UNSET, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const F: ImageUses = ImageUses { sample: false, gather: false, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, form: crate::gpu::native_frame::issue::seam::FormTag::UNSET, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
+const SGF: ImageUses = ImageUses { sample: true, gather: true, fetch: true, store: false, other: false, forms: 0, array_form: false, plain_form: false, form: crate::gpu::native_frame::issue::seam::FormTag::UNSET, compared: false, prt_proven: false, prt_unproven: false, prt_tfe: false, sample_mask: 0, degamma: false, no_degamma: false, skip: false, no_skip: false, reach: crate::gpu::native_frame::issue::seam::LevelReach { known: false, whole: false, gather: false, lo: 0, hi: 0 } };
 
 /// A T# of type `ty` and format code `fmt`, `w` x `h`, views level `base`..=`last` of a chain of `max_mip + 1` levels
 /// (`max_mip` 0: the view's last level is the chain), DCC on or off, resource level `level`; identity selectors, 64 KiB S.
@@ -872,3 +872,43 @@ fn a_texture_with_no_non_resident_span_is_the_same_whatever_the_proof() {
 }
 
 
+
+/// `view_offer` is the device's report: `imageCubeArray` from the offer and the two `VK_EXT_image_2d_view_of_3d` features from the device creation; a
+/// made-up report decides the same on any card (`view_offer_of`). Every value of the three answers gives the offer it names, none is a vendor's. Where it
+/// must change nothing: a process with no device offers neither 2D view of a volume.
+#[test]
+fn the_view_offer_is_the_devices_report_and_a_made_up_report_decides_alike() {
+    for bits in 0..8u8 {
+        let (cube, sampled, storage) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        let offer = view_offer_of(cube, sampled, storage);
+        assert_eq!((offer.cube_array, offer.sampled_2d_of_3d, offer.storage_2d_of_3d), (cube, sampled, storage), "{bits:03b}");
+    }
+    // The device's two features, through the accessor a device creation fills: each is its own descriptor kind.
+    for (sampler, image) in [(false, false), (true, false), (false, true), (true, true)] {
+        crate::gpu::vk::made_up_image_2d_view_of_3d(Some((sampler, image)));
+        let offer = view_offer();
+        assert_eq!((offer.sampled_2d_of_3d, offer.storage_2d_of_3d), (sampler, image));
+    }
+    crate::gpu::vk::made_up_image_2d_view_of_3d(None);
+    let offer = view_offer();
+    assert_eq!((offer.sampled_2d_of_3d, offer.storage_2d_of_3d), (false, false), "no device");
+}
+
+/// `view_form_built`: every pair `translate::view_need` has a view for but the volume as 2D (whose image flag is the create info's), and the pair a stage
+/// agrees with its T# on; nothing Vulkan has no view for.
+#[test]
+fn the_views_the_engine_builds_are_the_views_vulkan_makes_but_the_volume_as_2d() {
+    use rdna::translate::{ImageDim::*, ViewNeed, view_need};
+    let all = [D1, D2, D3, Cube, CubeArray, D1Array, D2Array, D2Msaa, D2MsaaArray];
+    for from in all {
+        for to in all {
+            let built = view_form_built(from, to);
+            let expect = from == to || matches!(view_need(from, to), Some(ViewNeed::Plain | ViewNeed::CubeCompatible));
+            assert_eq!(built, expect, "{from:?} as {to:?}");
+        }
+    }
+    assert!(!view_form_built(D3, D2));
+    assert!(view_form_built(D2, D2Array) && view_form_built(D1, D1Array) && view_form_built(D2Msaa, D2MsaaArray));
+    assert!(view_form_built(D2Array, D2) && view_form_built(Cube, D2Array) && view_form_built(D2Array, CubeArray));
+    assert!(!view_form_built(D2, Cube) && !view_form_built(D1, D2) && !view_form_built(D3, D2Array) && !view_form_built(D2Msaa, D2));
+}

@@ -5927,8 +5927,8 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
                 let v = ad.take_int(tr, a16)?;
                 cs.push(tr.to_i(v)?);
             }
-            if let (ImageDim::D2Array, ImageDim::D2Array, Some(&l)) = (idim, rdim, cs.get(2)) {
-                cs[2] = slice_clamp(tr, ins, image, l, Layers::of(storage))?;
+            if let Some(at) = clamped_slice(idim, rdim) && let Some(&l) = cs.get(at) {
+                cs[at] = slice_clamp(tr, ins, image, l, Layers::of(storage, rdim))?;
             }
             let sample = ms_sample(tr, idim, rdim, &cs);
             let coord = int_coord(tr, idim, rdim, cs)?;
@@ -6021,8 +6021,8 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
                     tr.warn(format!("{:#x}: image_store_mip writes the bound mip level", ins.pc));
                 }
             }
-            if let (ImageDim::D2Array, ImageDim::D2Array, Some(&l)) = (idim, rdim, cs.get(2)) {
-                cs[2] = slice_clamp(tr, ins, image, l, Layers::of(storage))?;
+            if let Some(at) = clamped_slice(idim, rdim) && let Some(&l) = cs.get(at) {
+                cs[at] = slice_clamp(tr, ins, image, l, Layers::of(storage, rdim))?;
             }
             let sample = ms_sample(tr, idim, rdim, &cs);
             let coord = int_coord(tr, idim, rdim, cs)?;
@@ -6091,8 +6091,8 @@ fn image_with<const REPLAY: bool, H: EmissionHook>(tr: &mut T<'_, H>, ins: &Inst
                 let v = ad.take_int(tr, a16)?;
                 cs.push(tr.to_i(v)?);
             }
-            if let (ImageDim::D2Array, ImageDim::D2Array, Some(&l)) = (idim, rdim, cs.get(2)) {
-                cs[2] = slice_clamp(tr, ins, image, l, Layers::of(storage))?;
+            if let Some(at) = clamped_slice(idim, rdim) && let Some(&l) = cs.get(at) {
+                cs[at] = slice_clamp(tr, ins, image, l, Layers::of(storage, rdim))?;
             }
             let sample = ms_sample(tr, idim, rdim, &cs);
             let coord = int_coord(tr, idim, rdim, cs)?;
@@ -6893,13 +6893,28 @@ fn ring_append<H: EmissionHook>(tr: &mut T<'_, H>, ring: Word, seq: Word, queue:
 enum Layers {
     /// The view of a sampled image: its size query at level 0.
     Sampled,
-    /// The view of a storage image: its size query.
+    /// The view of a storage image, or of a multisampled one (sampled or stored): its size query, which has no level
+    /// (SPIR-V `OpImageQuerySize`: "Image must have a Dim of 2D with MS of 1, or a storage image"; `OpImageQuerySizeLod` is not valid for a
+    /// multisampled image).
     Storage,
 }
 
 impl Layers {
-    fn of(storage: bool) -> Layers {
-        if storage { Layers::Storage } else { Layers::Sampled }
+    fn of(storage: bool, rdim: ImageDim) -> Layers {
+        if storage || is_msaa(rdim) { Layers::Storage } else { Layers::Sampled }
+    }
+}
+
+/// The address component that holds the slice of an integer image instruction of dimension `idim` on a resource declared as `rdim`, where the slice takes
+/// the layer clamp (`slice_clamp`): the arrayed forms of the dimensions a view can make an array of or take one layer of, each on a resource declared as
+/// the same arrayed dimension (RDNA 2 ISA, Table 42: `load / store / atomics` rows "1D Array: x, slice", "2D Array: x, y, slice" and "2D Array MSAA: x, y,
+/// slice, fragid"). The 1D array is a 2D-array variable of height 1 (`bindless_dim`: 1D and 2D images are 2D views), so its size query has the layers in the same
+/// component. None: no slice to clamp (every other pair).
+fn clamped_slice(idim: ImageDim, rdim: ImageDim) -> Option<usize> {
+    match (idim, rdim) {
+        (ImageDim::D1Array, ImageDim::D1Array) => Some(1),
+        (ImageDim::D2Array, ImageDim::D2Array) | (ImageDim::D2MsaaArray, ImageDim::D2MsaaArray) => Some(2),
+        _ => None,
     }
 }
 

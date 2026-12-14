@@ -70,7 +70,7 @@ pub(super) fn pin_draw_images(cx: &mut Ctx<'_>, at: super::At, group: &Group, pa
                 Item::Image { res, .. } if stage.is_read(res) => {
                     let raw = stage.texture(res)?;
                     let uses = stage.image_uses_of(res);
-                    let (_, surface) = group.textures.iter().find(|(key, _)| *key == (raw, uses.array_form))
+                    let (_, surface) = group.textures.iter().find(|(key, _)| *key == (raw, uses.key_form()))
                         .ok_or(super::refusal::BINDING_MISMATCH)?;
                     push(bound_view(*surface, &raw, Some(uses)));
                 }
@@ -79,7 +79,7 @@ pub(super) fn pin_draw_images(cx: &mut Ctx<'_>, at: super::At, group: &Group, pa
                     for entry in stage.table(res)?.iter().flatten() {
                         // A refused table row stays unbound. The table resolver
                         // cannot turn it into a version for a different entry.
-                        if let Some((_, surface)) = group.textures.iter().find(|(key, _)| *key == (entry.raw, uses.array_form)) {
+                        if let Some((_, surface)) = group.textures.iter().find(|(key, _)| *key == (entry.raw, uses.key_form())) {
                             push(bound_view(*surface, &entry.raw, Some(uses)));
                         }
                     }
@@ -89,7 +89,7 @@ pub(super) fn pin_draw_images(cx: &mut Ctx<'_>, at: super::At, group: &Group, pa
                     // Without a coordinate and control-flow proof, untouched texels
                     // of even a write-only destination must be preserved.
                     let raw = stage.storage_texture(res)?;
-                    let (_, surface) = group.storage.iter().find(|(key, _)| *key == (raw, stage.image_uses_of(res).array_form))
+                    let (_, surface) = group.storage.iter().find(|(key, _)| *key == (raw, stage.image_uses_of(res).key_form()))
                         .ok_or(super::refusal::BINDING_MISMATCH)?;
                     push(bound_view(*surface, &raw, None));
                 }

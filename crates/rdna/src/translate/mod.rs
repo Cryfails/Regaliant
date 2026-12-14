@@ -288,8 +288,8 @@ pub struct MimgFacts {
     pub filtered: bool,
     /// A depth-comparison sample or gather (`_c_`).
     pub compared: bool,
-    /// How many 2D-array instructions (DIM 5) of the resource have a slice operand the code does not prove is 0 in every lane that
-    /// runs them (`analysis::Plan::slice_zero`): each clamps its slice to the view's layers, Vulkan's layer selection
+    /// How many arrayed instructions (DIM 4 1D array, DIM 5 2D array, DIM 7 multisampled 2D array) of the resource have a slice operand the code does not
+    /// prove is 0 in every lane that runs them (`analysis::Plan::slice_zero`): each clamps its slice to the view's layers, Vulkan's layer selection
     /// (`mem::slice_clamp`; the census row `slice_clamped`). Every form is covered: a sample or gather by the sampler, a load, a store
     /// or an atomic by the clamp the translation makes, a resource info or a LOD query reads no slice.
     pub slice_clamped: u32,
@@ -300,6 +300,9 @@ pub struct MimgFacts {
     /// Some atomic of the resource returns the value the memory held (`glc`, MIMG dword 0 bit 13: RDNA2 ISA, MIMG "GLC: ... for atomics, return pre-op
     /// value to VGPRs"). False when no atomic returns one, or there is none.
     pub atomic_returns: bool,
+    /// Some instruction of the resource writes it (`image_store*`, `image_atomic_*`): the stage reaches it through a storage descriptor, not a
+    /// sampled one, which is the use a view of a 3D image as 2D asks its device feature for (`declared_view_offered`).
+    pub stored: bool,
 }
 
 impl MimgFacts {
@@ -327,7 +330,8 @@ pub fn mimg_facts(insts: &[Inst], plan: &Plan) -> std::collections::BTreeMap<usi
         let Some(facts) = out.get_mut(&r) else { continue };
         facts.dims.insert(inst.mimg_dim() as u8);
         let name = inst.name().unwrap_or("");
-        if inst.mimg_dim() == 5 && !plan.slice_zero.get(&inst.pc).copied().unwrap_or(false) {
+        facts.stored |= name.starts_with("image_store") || name.starts_with("image_atomic_");
+        if matches!(inst.mimg_dim(), 4 | 5 | 7) && !plan.slice_zero.get(&inst.pc).copied().unwrap_or(false) {
             facts.slice_clamped += 1;
         }
         if let Some(op) = name.strip_prefix("image_atomic_") {
@@ -365,7 +369,162 @@ pub fn class_agnostic_images(insts: &[Inst], plan: &Plan) -> Vec<usize> {
 /// refusal ring, a batched translation) and for every form of instruction, a sample, a load, a store or an atomic. Any other case
 /// stays `image_type_not_dim`.
 pub fn array_view_of_2d(dim: ImageDim, f: &MimgFacts) -> bool {
-    dim == ImageDim::D2 && !f.dims.is_empty() && f.dims.iter().all(|&d| d == 5)
+    dim == ImageDim::D2 && f.dims.len() == 1 && declared_view(dim, f) == Some(ImageDim::D2Array)
+}
+
+/// What the view of a T#'s image as another dimension asks of the image's creation and of the device (`view_need`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewNeed {
+    /// Nothing beyond the image's own type: Vulkan, "Image View Type" compatibility table (resources chapter): a 2D image has 2D and
+    /// 2D-array views, a 1D image 1D and 1D-array views, and a view of an array image may select one layer (`layerCount` 1 at the
+    /// T#'s base array).
+    Plain,
+    /// The image is made with `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT` (VUID-VkImageViewCreateInfo-image-01003), has a square extent and a layer
+    /// count that is a multiple of 6 (VkImageCreateInfo valid usage for the flag), and the device offers `imageCubeArray`
+    /// (VUID-VkImageViewCreateInfo-viewType-01004). The layer count is the bound T#'s and is asked where the view is made.
+    CubeCompatible,
+    /// A 2D view of a 3D image (VUID-VkImageViewCreateInfo-image-06728): the image is made with `VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT`
+    /// (or `2D_ARRAY_COMPATIBLE`), the view has one level (VUID-VkImageViewCreateInfo-image-04970), and as a descriptor the device offers
+    /// `VK_EXT_image_2d_view_of_3d`: `sampler2DViewOf3D` for a sampled use, `image2DViewOf3D` for a storage use (`ViewOffer`).
+    TwoDOfThreeD,
+}
+
+/// What the device offers for views of an image as another type, from its reported Vulkan features: `imageCubeArray`, and the two features of
+/// `VK_EXT_image_2d_view_of_3d` (`VkPhysicalDeviceImage2DViewOf3DFeaturesEXT::sampler2DViewOf3D` and `::image2DViewOf3D`). The caller fills it
+/// from the device's report; nothing here asks a device, so a made-up report decides the same way on any card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ViewOffer {
+    pub cube_array: bool,
+    pub sampled_2d_of_3d: bool,
+    pub storage_2d_of_3d: bool,
+}
+
+/// Why no view of the T#'s image as the dimension the code names is made (`declared_view_offered`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewRefusal {
+    /// No Vulkan view type of the T#'s image type is the code's dimension (a 1D, 3D, or multisampled image read as another family), or the
+    /// code names several dimensions none of which is the T#'s. The Vulkan source of each pair is `view_source`.
+    NoView,
+    /// The code reads a 3D image as a 2D array: Vulkan has such a view (`VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT`) for attachments only, and a
+    /// descriptor refuses it (`VUID-VkDescriptorImageInfo-imageView-06712`: "imageView must not be a 2D array image view created from a 3D image").
+    TwoDArrayOfThreeD,
+    /// The code names a cube dimension and the device does not offer `imageCubeArray`.
+    CubeArrayUnoffered,
+    /// The code reads a 3D image as 2D through a sampled descriptor and the device does not offer `sampler2DViewOf3D`.
+    SampledTwoDOfThreeDUnoffered,
+    /// The code writes a 3D image through a 2D storage descriptor and the device does not offer `image2DViewOf3D`.
+    StorageTwoDOfThreeDUnoffered,
+}
+
+impl ViewRefusal {
+    /// The name the census counts the refusal under (`image_view_<case>`).
+    pub fn name(self) -> &'static str {
+        match self {
+            ViewRefusal::NoView => "image_view_none",
+            ViewRefusal::TwoDArrayOfThreeD => "image_view_2d_array_of_3d",
+            ViewRefusal::CubeArrayUnoffered => "image_view_cube_array_unoffered",
+            ViewRefusal::SampledTwoDOfThreeDUnoffered => "image_view_sampled_2d_of_3d_unoffered",
+            ViewRefusal::StorageTwoDOfThreeDUnoffered => "image_view_storage_2d_of_3d_unoffered",
+        }
+    }
+}
+
+/// The view types Vulkan can make of an image whose T# has dimension `from` as a view of dimension `to`, and what that needs (None: Vulkan
+/// has no such view, `view_source` names the line that says so). VkImageViewCreateInfo valid usage and its "Image Type and Image View Type
+/// Compatibility" table (resources chapter, Table 2):
+///
+/// * 2D to 2D array, 2D array to 2D (one layer at the T#'s base array), 1D array to 1D, multisampled 2D array to multisampled 2D: `Plain`.
+/// * 1D to 1D array and multisampled 2D to multisampled 2D array: `Plain` too (a view of layerCount 1; the translation clamps the slice of such an
+///   instruction to that one layer, `mem::slice_clamp`, DIM 4 and DIM 7 as DIM 5).
+/// * A cube or cube-array T# is a 2D-array image made cube compatible: its 2D and 2D-array views are `Plain`, and a cube is a cube array
+///   view of 6 layers and the other way round (`Plain`: the image is already cube compatible).
+/// * A 2D-array image as a cube array (6 layers or a multiple of 6): `CubeCompatible`.
+/// * A 3D image as a 2D view: `TwoDOfThreeD`. A 3D image as a 2D-array view is `ViewRefusal::TwoDArrayOfThreeD` (not here: it is a view Vulkan makes for
+///   attachments, and no descriptor takes it).
+/// * 1D family against 2D or 3D, 3D against anything else, and 2D family as 3D or 1D: none.
+pub fn view_need(from: ImageDim, to: ImageDim) -> Option<ViewNeed> {
+    use ImageDim::*;
+    Some(match (from, to) {
+        (a, b) if a == b => ViewNeed::Plain,
+        (D2, D2Array) | (D2Array, D2) | (D1, D1Array) | (D1Array, D1) | (D2Msaa, D2MsaaArray) | (D2MsaaArray, D2Msaa) => ViewNeed::Plain,
+        (Cube | CubeArray, D2 | D2Array) | (Cube, CubeArray) | (CubeArray, Cube) => ViewNeed::Plain,
+        (D2Array, CubeArray | Cube) => ViewNeed::CubeCompatible,
+        (D3, D2) => ViewNeed::TwoDOfThreeD,
+        _ => return None,
+    })
+}
+
+/// The Vulkan source line that says there is no view of an image whose T# has dimension `from` as dimension `to` (`view_need` is None), as text for the
+/// census and the report; None where `view_need` names a view or the pair is `ViewRefusal::TwoDArrayOfThreeD`. Local copies: `vulkan-spec-r18/resources.txt`
+/// (Table 2 and the VkImageViewCreateInfo valid usage under it) and `covspips6-vk/spirvenv.adoc` (VUID-RuntimeSpirv-samples-08725, 08726).
+pub fn view_source(from: ImageDim, to: ImageDim) -> Option<&'static str> {
+    use ImageDim::*;
+    if view_need(from, to).is_some() || (from == D3 && to == D2Array) {
+        return None;
+    }
+    let one_d = |d| matches!(d, D1 | D1Array);
+    let msaa = |d| matches!(d, D2Msaa | D2MsaaArray);
+    let cube = |d| matches!(d, Cube | CubeArray);
+    Some(match (from, to) {
+        (f, t) if msaa(f) != msaa(t) => "VUID-RuntimeSpirv-samples-08725 and -08726: an OpTypeImage with MS operand 0 is bound to an image of one sample, and one with MS operand 1 to an image of more (covspips6-vk/spirvenv.adoc); a view keeps its image's sample count, so no view changes it; and VUID-VkImageViewCreateInfo-image-04972: an image of more than one sample has a view of type 2D or 2D_ARRAY only (resources.txt, VkImageViewCreateInfo valid usage)",
+        (f, t) if one_d(f) && !one_d(t) => "Table 2, Image Type and Image View Type Compatibility Requirements (resources.txt): view types 2D, 2D_ARRAY, CUBE, CUBE_ARRAY and 3D list the image types 2D and 3D, 2D, 2D and 3D, 2D and 3D, never VK_IMAGE_TYPE_1D",
+        (f, t) if one_d(t) && !one_d(f) => "Table 2 (resources.txt): view types 1D and 1D_ARRAY list the image type 1D only",
+        (_, D3) => "Table 2 (resources.txt): view type 3D lists the image type 3D only",
+        (D3, t) if cube(t) => "Table 2 and VUID-VkImageViewCreateInfo-image-01003 (resources.txt): view types CUBE and CUBE_ARRAY list the image type 2D only, and need an image made with CUBE_COMPATIBLE, which is a 2D image flag (VUID-VkImageCreateInfo-flags-00949)",
+        (D3, _) => "Table 2 (resources.txt): a 3D image has the view types 2D (with 2D_VIEW_COMPATIBLE or 2D_ARRAY_COMPATIBLE), 2D_ARRAY (2D_ARRAY_COMPATIBLE) and 3D only",
+        (D2, t) | (D2Array, t) if cube(t) => "VUID-VkImageViewCreateInfo-viewType-02960 and -02961 (resources.txt): a cube view has 6 layers and a cube array view a multiple of 6, and VUID-VkImageCreateInfo-flags-08866: CUBE_COMPATIBLE needs arrayLayers of 6 or more; a one-layer 2D image has no such view",
+        _ => "Table 2 (resources.txt): the image type of this T# is not in the view type's row",
+    })
+}
+
+/// The dimension the code reads a T# of dimension `dim` as, when Vulkan can view the T#'s image as it (RDNA 2 ISA, MIMG DIM names the
+/// dimension of the resource constant; the stage declares the image variable of that dimension and the draw views the T#'s image so). None:
+/// the code names no dimension, names several that are not the T#'s, or no view gives the T#'s image that dimension (`view_need`).
+///
+/// * The code names the T#'s own dimension (any of the dimensions it names is one the T# type has, `dims_of_mimg`): that dimension, the same
+///   view as ever; a 2D T# the code reads with both DIM 2D and DIM 2D-array is the 2D view and its array slice clamps to the one layer.
+/// * Otherwise the code names one dimension, and the view is of it when `view_need(dim, it)` has one: a 2D T# as a one-layer 2D array
+///   (`array_view_of_2d`), a 2D-array T# as a 2D view of its base layer, a cube as 2D or 2D array, a 3D as 2D, a 2D-array as cube array, a 1D as a one-layer
+///   1D array, a multisampled 2D as a one-layer multisampled 2D array, and the other way round for the arrays.
+///   The cube dimension names the cube array (the stage's one form: `table_form`).
+///
+/// Which dimensions a device offers is `declared_view_offered`'s.
+pub fn declared_view(dim: ImageDim, f: &MimgFacts) -> Option<ImageDim> {
+    declared_target(dim, f).ok()
+}
+
+/// `declared_view` with the reason where there is none.
+fn declared_target(dim: ImageDim, f: &MimgFacts) -> Result<ImageDim, ViewRefusal> {
+    if f.dims.is_empty() {
+        return Err(ViewRefusal::NoView);
+    }
+    if f.dims.iter().any(|&d| dims_of_mimg(d).contains(&dim)) {
+        return Ok(dim);
+    }
+    let [d] = f.dims.iter().copied().collect::<Vec<_>>()[..] else { return Err(ViewRefusal::NoView) };
+    let to = if d == 3 { ImageDim::CubeArray } else { dims_of_mimg(d)[0] };
+    if dim == ImageDim::D3 && to == ImageDim::D2Array {
+        return Err(ViewRefusal::TwoDArrayOfThreeD);
+    }
+    view_need(dim, to).ok_or(ViewRefusal::NoView)?;
+    Ok(to)
+}
+
+/// `declared_view` under what the device offers: the dimension the stage reads the T# as, or the named refusal (`ViewRefusal::name`). The
+/// 3D read as 2D asks the device's `VK_EXT_image_2d_view_of_3d` feature for the descriptor the stage uses (`MimgFacts::stored`: storage, else
+/// sampled), and a 2D array read as a cube array asks `imageCubeArray`; a made-up `ViewOffer` decides the same on every device.
+pub fn declared_view_offered(dim: ImageDim, f: &MimgFacts, offer: &ViewOffer) -> Result<ImageDim, ViewRefusal> {
+    let to = declared_target(dim, f)?;
+    if to == dim {
+        return Ok(to);
+    }
+    match view_need(dim, to) {
+        Some(ViewNeed::TwoDOfThreeD) if f.stored && !offer.storage_2d_of_3d => Err(ViewRefusal::StorageTwoDOfThreeDUnoffered),
+        Some(ViewNeed::TwoDOfThreeD) if !f.stored && !offer.sampled_2d_of_3d => Err(ViewRefusal::SampledTwoDOfThreeDUnoffered),
+        Some(ViewNeed::CubeCompatible) if !offer.cube_array => Err(ViewRefusal::CubeArrayUnoffered),
+        Some(_) => Ok(to),
+        None => Err(ViewRefusal::NoView),
+    }
 }
 
 /// The image dimensions a MIMG DIM field allows (RDNA 2 ISA, MIMG DIM: "Set to bits [3:1] of the resource type field";
@@ -11393,6 +11552,8 @@ mod tests {
             let (code, plan) = program(name, false, dmask);
             let f = &mimg_facts(&code, &plan)[&0];
             assert_eq!(f.slice_clamped, 1, "{name}");
+            // A store and an atomic reach the image through a storage descriptor, a load through a sampled one (`MimgFacts::stored`).
+            assert_eq!(f.stored, name != "image_load", "{name}");
             // The array view of a 2D T# (and a 2D-array T#): the same clamp, every layout, one size query and no ring write.
             assert!(array_view_of_2d(ImageDim::D2, f), "{name}");
             for ring in [true, false] {
@@ -11416,6 +11577,215 @@ mod tests {
         assert_eq!(ops(&translated(&code, &plan, ImageDim::D2Array, NumClass::Float, true).spirv, IMAGE_QUERY_SIZE), 1);
         let (code, plan) = program("image_load", false, 0xF);
         assert_eq!(ops(&translated(&code, &plan, ImageDim::D2Array, NumClass::Float, true).spirv, IMAGE_QUERY_SIZE_LOD), 1);
+    }
+
+    fn dims_facts(dims: &[u8]) -> MimgFacts {
+        MimgFacts { dims: dims.iter().copied().collect(), ..Default::default() }
+    }
+
+    /// `declared_view`: every (T# dimension, MIMG DIM) pair of the hardware has the answer the Vulkan view rules give (VkImageViewCreateInfo valid
+    /// usage and its image type and view type table): the T#'s own dimension where the code names it, else the one dimension the code names when a
+    /// view of the T#'s image is of it, and none for the rest. The table is written out pair by pair; the function is checked against it for all
+    /// 9 T# dimensions and all 8 DIM values, and `array_view_of_2d` is the one pair the earlier rule had.
+    #[test]
+    fn declared_view_follows_the_vulkan_view_rules_for_every_dimension_pair() {
+        use ImageDim::*;
+        let t_dims = [D1, D2, D3, Cube, CubeArray, D1Array, D2Array, D2Msaa, D2MsaaArray];
+        // (T# dimension, DIM) -> the dimension the code reads it as, where it is not the T#'s own
+        let promoted: &[(ImageDim, u8, ImageDim)] = &[
+            (D2, 5, D2Array),
+            (D2Array, 1, D2),
+            (Cube, 1, D2),
+            (CubeArray, 1, D2),
+            (Cube, 5, D2Array),
+            (CubeArray, 5, D2Array),
+            (D2Array, 3, CubeArray),
+            (D3, 1, D2),
+            (D1Array, 0, D1),
+            (D2MsaaArray, 6, D2Msaa),
+            (D1, 4, D1Array),
+            (D2Msaa, 7, D2MsaaArray),
+        ];
+        for dim in t_dims {
+            for d in 0u8..8 {
+                let f = dims_facts(&[d]);
+                let want = if dims_of_mimg(d).contains(&dim) {
+                    Some(dim)
+                } else {
+                    promoted.iter().find(|(from, code, _)| *from == dim && *code == d).map(|(_, _, to)| *to)
+                };
+                assert_eq!(declared_view(dim, &f), want, "T# {dim:?} DIM {d}");
+                assert_eq!(array_view_of_2d(dim, &f), dim == D2 && d == 5, "T# {dim:?} DIM {d}");
+            }
+        }
+        // No dimension named, or several of which none is the T#'s: none; several of which one is the T#'s: the T#'s (the extra array
+        // coordinate of a 2D T# read with both DIMs clamps to its one layer).
+        assert_eq!(declared_view(D2, &dims_facts(&[])), None);
+        assert_eq!(declared_view(D2, &dims_facts(&[2, 5])), None);
+        assert_eq!(declared_view(D2Array, &dims_facts(&[2, 4])), None);
+        assert_eq!(declared_view(D2, &dims_facts(&[1, 5])), Some(D2));
+        assert_eq!(declared_view(D2Array, &dims_facts(&[1, 5])), Some(D2Array));
+        assert!(!array_view_of_2d(D2, &dims_facts(&[1, 5])));
+        // Compute's own dimension is no view of a T#.
+        assert_eq!(declared_view(D3OrD2, &dims_facts(&[1])), None);
+    }
+
+    /// `view_need`: what each allowed view asks of the image and the device, from the Vulkan valid usage lines it names.
+    #[test]
+    fn view_need_names_what_each_view_asks_of_the_image() {
+        use ImageDim::*;
+        // The image's own type allows these with no flag.
+        for (from, to) in [(D2, D2Array), (D2Array, D2), (D1, D1Array), (D1Array, D1), (D2Msaa, D2MsaaArray), (D2MsaaArray, D2Msaa), (Cube, D2), (CubeArray, D2Array), (Cube, D2Array)] {
+            assert_eq!(view_need(from, to), Some(ViewNeed::Plain), "{from:?} as {to:?}");
+        }
+        assert_eq!(view_need(D2Array, CubeArray), Some(ViewNeed::CubeCompatible));
+        assert_eq!(view_need(D2Array, Cube), Some(ViewNeed::CubeCompatible));
+        assert_eq!(view_need(D3, D2), Some(ViewNeed::TwoDOfThreeD));
+        // A one-layer 2D image has no cube; the 1D family has no 2D or 3D view; a 3D image has no 2D-array view in a descriptor; nothing of
+        // the 2D family is a volume or a line.
+        for (from, to) in [(D2, Cube), (D2, CubeArray), (D1, D2), (D1Array, D2), (D1Array, D2Array), (D1, D3), (D3, D2Array), (D3, D1), (D2, D3), (D2, D1), (D2Array, D1Array), (D2Array, D3), (Cube, D3), (D2Msaa, D2), (D2, D2Msaa)] {
+            assert_eq!(view_need(from, to), None, "{from:?} as {to:?}");
+        }
+        for d in [D1, D2, D3, Cube, CubeArray, D1Array, D2Array, D2Msaa, D2MsaaArray] {
+            assert_eq!(view_need(d, d), Some(ViewNeed::Plain), "{d:?}");
+        }
+    }
+
+    /// `view_source`: every pair `view_need` has no view for names the Vulkan line that says so, and every pair that has a view (or is the 3D
+    /// as a 2D array, whose own refusal names its VUID) names none. All 9 T# dimensions against all 9.
+    #[test]
+    fn every_pair_with_no_view_has_a_vulkan_source_line() {
+        use ImageDim::*;
+        let all = [D1, D2, D3, Cube, CubeArray, D1Array, D2Array, D2Msaa, D2MsaaArray];
+        let mut none = 0;
+        for from in all {
+            for to in all {
+                match (view_need(from, to), view_source(from, to)) {
+                    (Some(_), None) => {}
+                    (None, None) => assert!((from, to) == (D3, D2Array), "{from:?} as {to:?} has no source line"),
+                    (None, Some(line)) => {
+                        none += 1;
+                        assert!(line.contains("resources.txt") || line.contains("spirvenv.adoc"), "{from:?} as {to:?}: {line}");
+                    }
+                    (Some(_), Some(line)) => panic!("{from:?} as {to:?} has a view and a refusal line: {line}"),
+                }
+            }
+        }
+        assert_eq!(none, 81 - all.iter().map(|&f| all.iter().filter(|&&t| view_need(f, t).is_some()).count()).sum::<usize>() - 1);
+        // The classes name their rule.
+        assert!(view_source(D1, D2).unwrap().contains("Table 2"));
+        assert!(view_source(D2, D1).unwrap().contains("1D"));
+        assert!(view_source(D2, D3).unwrap().contains("3D"));
+        assert!(view_source(D2Msaa, D2).unwrap().contains("08725"));
+        assert!(view_source(D2Msaa, Cube).unwrap().contains("04972"));
+        assert!(view_source(D3, CubeArray).unwrap().contains("01003"));
+        assert!(view_source(D2, CubeArray).unwrap().contains("02961"));
+    }
+
+    /// A load, a store or an atomic through a 1D-array instruction (DIM 4) or a multisampled 2D-array one (DIM 7) clamps the slice it does not prove is 0
+    /// as the 2D-array one does (`mem::clamped_slice`; RDNA 2 ISA, Table 42 rows "1D Array: x, slice" and "2D Array MSAA: x, y, slice, fragid"): one size query on
+    /// the array view (a level-less one for a multisampled image, which `OpImageQuerySizeLod` does not accept), nothing on the non-array resource (its one
+    /// layer) and nothing on a slice the code proves 0; never a ring write.
+    #[test]
+    fn a_1d_array_and_a_multisampled_array_instruction_clamp_the_slice_they_do_not_prove() {
+        use crate::tables::*;
+        let op = |t: &[(u16, &str)], n: &str| t.iter().find(|(_, x)| x.split('/').next() == Some(n)).unwrap().0 as u32;
+        // image_xxx v[4:7], v[8:..], s[0:7] dmask dim ; the slice is v9 of the 1D array (x, slice) and v10 of the 2D MSAA array (x, y, slice, fragid)
+        let program = |name: &str, dim: u32, proven: Option<u32>| {
+            let mut words = Vec::new();
+            if let Some(reg) = proven {
+                words.push(0x7e000280 | (reg << 17));
+            }
+            words.extend([(0x3C << 26) | (op(MIMG, name) << 18) | (0xF << 8) | (dim << 3), 8 | 4 << 8, 0xBF81_0000]);
+            let code = crate::decode_program(&words).unwrap();
+            let plan = crate::analysis::analyze(&code, 16, 0);
+            (code, plan)
+        };
+        let translated = |code: &[Inst], plan: &Plan, dim: ImageDim, ring: bool| {
+            let mut spec = cs_spec([64, 1, 1]);
+            spec.user_sgprs = 16;
+            spec.bindless = ring;
+            spec.addresses = ring;
+            spec.resources = plan.resources.iter().map(|r| if r.kind == ResKind::Image { ResSpec::Image { dim, class: NumClass::Float, depth: false } } else { ResSpec::Buffer { format: 0, dst_sel: 0 } }).collect();
+            translate(code, plan, &spec).unwrap()
+        };
+        let ops = |spirv: &[u32], op: u32| {
+            let (mut i, mut n) = (5, 0);
+            while i < spirv.len() {
+                n += usize::from(spirv[i] & 0xFFFF == op);
+                i += ((spirv[i] >> 16) as usize).max(1);
+            }
+            n
+        };
+        const IMAGE_QUERY_SIZE: u32 = 104;
+        const IMAGE_QUERY_SIZE_LOD: u32 = 103;
+        const ATOMIC_I_ADD: u32 = 57;
+        // (DIM, the array dimension it names, the one it is a view of, the register of its slice)
+        for (dim, array, plain, slice_reg) in [(4u32, ImageDim::D1Array, ImageDim::D1, 9u32), (7, ImageDim::D2MsaaArray, ImageDim::D2Msaa, 10)] {
+            for name in ["image_store", "image_load"] {
+                let (code, plan) = program(name, dim, None);
+                let f = &mimg_facts(&code, &plan)[&0];
+                assert_eq!(f.slice_clamped, 1, "{name} DIM {dim}");
+                assert_eq!(declared_view(plain, f), Some(array), "{name} DIM {dim}");
+                for ring in [true, false] {
+                    let out = translated(&code, &plan, array, ring);
+                    let (plain_size, lod_size) = (ops(&out.spirv, IMAGE_QUERY_SIZE), ops(&out.spirv, IMAGE_QUERY_SIZE_LOD));
+                    // A written image, and a multisampled one, is queried without a level; a sampled one at its first.
+                    let level_free = name == "image_store" || dim == 7;
+                    assert_eq!((plain_size, lod_size, ops(&out.spirv, ATOMIC_I_ADD)), (usize::from(level_free), usize::from(!level_free), 0), "{name} DIM {dim} ring={ring}");
+                    let one = translated(&code, &plan, plain, ring);
+                    assert_eq!((ops(&one.spirv, IMAGE_QUERY_SIZE), ops(&one.spirv, IMAGE_QUERY_SIZE_LOD)), (0, 0), "{name} DIM {dim} ring={ring}: one layer");
+                }
+                // The slice register set to 0 first: the analysis proves a slice 0 for DIM 5 only (`analysis::slice_operand`), so these two forms keep
+                // their clamp (one size query and two integer min and max), correct whatever the register holds; nothing changes for the DIM 5 test above.
+                let (code, plan) = program(name, dim, Some(slice_reg));
+                let f = &mimg_facts(&code, &plan)[&0];
+                assert_eq!(f.slice_clamped, 1, "{name} DIM {dim} not proven by the analysis");
+                let out = translated(&code, &plan, array, true);
+                assert_eq!(ops(&out.spirv, IMAGE_QUERY_SIZE) + ops(&out.spirv, IMAGE_QUERY_SIZE_LOD), 1, "{name} DIM {dim} still clamped");
+            }
+        }
+    }
+
+    /// `declared_view_offered`: the device's features decide the views that need one, by a made-up report that says the same on any card; the refusals
+    /// have their names; a view of the image's own type or a plain one needs nothing of the device.
+    #[test]
+    fn declared_view_offered_asks_the_device_only_where_a_view_needs_a_feature() {
+        use ImageDim::*;
+        let none = ViewOffer::default();
+        let all = ViewOffer { cube_array: true, sampled_2d_of_3d: true, storage_2d_of_3d: true };
+        let sampled = |dims: &[u8]| dims_facts(dims);
+        let stored = |dims: &[u8]| MimgFacts { stored: true, ..dims_facts(dims) };
+        // Nothing asked of the device.
+        for (dim, d, to) in [(D2, 5u8, D2Array), (D2Array, 1, D2), (Cube, 1, D2), (CubeArray, 5, D2Array), (D1Array, 0, D1), (D2MsaaArray, 6, D2Msaa), (D2, 1, D2), (D3, 2, D3)] {
+            for offer in [none, all] {
+                assert_eq!(declared_view_offered(dim, &sampled(&[d]), &offer), Ok(to), "{dim:?} DIM {d}");
+            }
+        }
+        // A 3D image as 2D: the feature of the descriptor the stage uses.
+        let (sampled_only, storage_only) = (ViewOffer { sampled_2d_of_3d: true, ..none }, ViewOffer { storage_2d_of_3d: true, ..none });
+        assert_eq!(declared_view_offered(D3, &sampled(&[1]), &none), Err(ViewRefusal::SampledTwoDOfThreeDUnoffered));
+        assert_eq!(declared_view_offered(D3, &sampled(&[1]), &storage_only), Err(ViewRefusal::SampledTwoDOfThreeDUnoffered));
+        assert_eq!(declared_view_offered(D3, &sampled(&[1]), &sampled_only), Ok(D2));
+        assert_eq!(declared_view_offered(D3, &stored(&[1]), &none), Err(ViewRefusal::StorageTwoDOfThreeDUnoffered));
+        assert_eq!(declared_view_offered(D3, &stored(&[1]), &sampled_only), Err(ViewRefusal::StorageTwoDOfThreeDUnoffered));
+        assert_eq!(declared_view_offered(D3, &stored(&[1]), &storage_only), Ok(D2));
+        assert_eq!(declared_view_offered(D3, &stored(&[1]), &all), Ok(D2));
+        // A cube array view of a 2D-array image: imageCubeArray.
+        assert_eq!(declared_view_offered(D2Array, &sampled(&[3]), &none), Err(ViewRefusal::CubeArrayUnoffered));
+        assert_eq!(declared_view_offered(D2Array, &sampled(&[3]), &ViewOffer { cube_array: true, ..none }), Ok(CubeArray));
+        // An array of a non-array image: the 1D and the multisampled 2D one, whose slice the translation clamps as the 2D one's (`mem::clamped_slice`).
+        assert_eq!(declared_view_offered(D1, &sampled(&[4]), &none), Ok(D1Array));
+        assert_eq!(declared_view_offered(D2Msaa, &sampled(&[7]), &none), Ok(D2MsaaArray));
+        // No view: the named source of each pair (`view_source`); a 3D image as a 2D array has its own name.
+        assert_eq!(declared_view_offered(D1Array, &sampled(&[1]), &all), Err(ViewRefusal::NoView));
+        assert_eq!(declared_view_offered(D3, &sampled(&[5]), &all), Err(ViewRefusal::TwoDArrayOfThreeD));
+        assert_eq!(declared_view_offered(D2, &sampled(&[2]), &all), Err(ViewRefusal::NoView));
+        assert_eq!(declared_view_offered(D2, &sampled(&[]), &all), Err(ViewRefusal::NoView));
+        // The names are distinct and print as the census rows.
+        let names = [ViewRefusal::NoView, ViewRefusal::TwoDArrayOfThreeD, ViewRefusal::CubeArrayUnoffered, ViewRefusal::SampledTwoDOfThreeDUnoffered, ViewRefusal::StorageTwoDOfThreeDUnoffered].map(ViewRefusal::name);
+        assert!(names.iter().all(|n| n.starts_with("image_view_")));
+        assert_eq!(names.iter().collect::<std::collections::BTreeSet<_>>().len(), names.len());
     }
 
     /// Two attributes on one parameter, one read per vertex and one flat (ps

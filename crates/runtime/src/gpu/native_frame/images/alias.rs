@@ -110,6 +110,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         visit_image_cells(layout, request, |cell| {
             let entry = self.retained_resource_entry(cell)?;
             if entry.sparse.is_some() && !self.resource_sparse_bound(entry, cell)? {
+                note_gap("sparse_source_unbound", cell);
                 return Err(hole::ARENA_GAP);
             }
             runs.clear();
@@ -218,29 +219,66 @@ pub(in crate::gpu::native_frame::images) fn validate_runs(runs: &[Backing]) -> R
     Ok(())
 }
 
+/// One plain log line for a resource reach that has a gap: where it was refused, the reach, and the first byte no backing run covers
+/// with the mapping state behind it (`mem::backing_gap_report`). The first few only: a gap is a refusal, not a frame cost.
+pub(in crate::gpu::native_frame::images) fn note_gap(site: &str, reach: ResourceRegion) {
+    static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 24 { return; }
+    let what = match reach.resource {
+        Resource::Image { surface, span, .. } => format!("image base {:#x} {:?} levels {}..={} layers {}+{}",
+            surface.base, surface.format, span.lo, span.hi, span.first, span.count),
+        Resource::Buffer(_) => "buffer".to_string(),
+        Resource::Metadata(_) => "metadata".to_string(),
+        Resource::Host => "host".to_string(),
+    };
+    crate::info!("NFRAME LIVE arena_gap_reach site={site} reach={:#x}+{:#x} {what}: {}",
+        reach.bytes.base, reach.bytes.len, crate::mem::backing_gap_report(reach.bytes));
+}
+
+impl AliasPlan<'_> {
+    /// One snapshot of the reach's backing, checked whole: one map generation, no overlap, every byte covered.
+    fn resident_snapshot(&self, arena: &dyn Arena, reach: ResourceRegion, end: u64) -> Result<Vec<Backing>, &'static str> {
+        let runs = (self.backing)(arena, reach)?;
+        validate_runs(&runs)?;
+        let mut at = reach.bytes.base;
+        for run in &runs {
+            let Some(bytes) = intersection(reach.bytes, run_bytes(*run))? else { continue };
+            if bytes.base != at {
+                note_gap("run_gap", reach);
+                return Err(hole::ARENA_GAP);
+            }
+            at = checked_end(bytes)?;
+        }
+        if at != end {
+            note_gap("run_end", reach);
+            return Err(hole::ARENA_GAP);
+        }
+        if let Some(mark) = arena.range_mark()
+            && runs.first().is_some_and(|run| run.mark.map != mark.map)
+        {
+            return Err("cpu_write_mapping_changed");
+        }
+        Ok(runs)
+    }
+}
+
 impl AliasInvalidation for AliasPlan<'_> {
+    /// The game maps memory on other threads while a dispatch is recorded, so the map can move between the backing snapshot and its
+    /// check. A moved map takes the snapshot once more (the provider reads the generation afresh) and refuses only if it moves again.
+    /// A byte no mapping covers is still `arena_gap`.
     fn resident(
         &self, arena: &dyn Arena, reach: ResourceRegion,
         visit: &mut dyn FnMut(ResourceRegion, Backing) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         let end = checked_end(reach.bytes)?;
         if arena.non_resident(reach.bytes) {
+            note_gap("non_resident", reach);
             return Err(hole::ARENA_GAP);
         }
-        let runs = (self.backing)(arena, reach)?;
-        validate_runs(&runs)?;
-        let mut at = reach.bytes.base;
-        for run in &runs {
-            let Some(bytes) = intersection(reach.bytes, run_bytes(*run))? else { continue };
-            if bytes.base != at { return Err(hole::ARENA_GAP); }
-            at = checked_end(bytes)?;
-        }
-        if at != end { return Err(hole::ARENA_GAP); }
-        if let Some(mark) = arena.range_mark()
-            && runs.first().is_some_and(|run| run.mark.map != mark.map)
-        {
-            return Err("cpu_write_mapping_changed");
-        }
+        let runs = match self.resident_snapshot(arena, reach, end) {
+            Err("cpu_write_mapping_changed") => self.resident_snapshot(arena, reach, end)?,
+            done => done?,
+        };
         for run in runs {
             if let Some(bytes) = intersection(reach.bytes, run_bytes(run))? {
                 visit(ResourceRegion { bytes, ..reach }, run.clip(bytes)?)?;
@@ -4493,5 +4531,49 @@ mod n16bcd_tests {
         };
         let plan = NativeImages::<NoDiag>::alias_plan(&incomplete, &versions);
         assert_eq!(plan.resident(&arena, reach, &mut |_, _| panic!("partial backing escaped")), Err(hole::ARENA_GAP));
+    }
+
+    /// The game maps memory on other threads: a map that moved between the backing snapshot and its check takes one more snapshot,
+    /// and a second move refuses. A byte no run covers is not retried and is still `arena_gap`.
+    #[test]
+    fn n18u5_resident_takes_one_more_snapshot_when_the_map_moved() {
+        use std::cell::Cell;
+        let base = 0x2_0000;
+        let bytes = GuestRange { base, len: 64 };
+        let arena = OneRun { base, bytes: vec![0; bytes.len as usize], save_holes: Vec::new() };
+        let mark = |map| RangeMark { map, touched: 0, image: 0, cp: 0, copies: 0 };
+        let whole = |map| Backing {
+            allocation: 1, storage: Storage::Owned { bytes, offset: 0, lifetime: 1 }, mark: mark(map), watch: 0,
+        };
+        let reach = ResourceRegion { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
+        let versions = |_: Backing, _: &mut VisitVersion<'_>| Ok(());
+        // `script` lists what each snapshot returns, in order; the count says how many were taken.
+        let run = |script: Vec<Result<Vec<Backing>, &'static str>>| {
+            let taken = Cell::new(0usize);
+            let backing = |_: &dyn Arena, _: ResourceRegion| {
+                let at = taken.get();
+                taken.set(at + 1);
+                script.get(at).cloned().unwrap_or(Err("resource_missing_backing"))
+            };
+            let plan = NativeImages::<NoDiag>::alias_plan(&backing, &versions);
+            let mut seen = Vec::new();
+            let result = plan.resident(&arena, reach, &mut |_, run| { seen.push(run); Ok(()) });
+            (result, taken.get(), seen.len())
+        };
+        let moved = Err("cpu_write_mapping_changed");
+        // Control: a map that did not move takes one snapshot.
+        assert_eq!(run(vec![Ok(vec![whole(1)])]), (Ok(()), 1, 1));
+        // Moved once: the second snapshot is used.
+        assert_eq!(run(vec![moved.clone(), Ok(vec![whole(2)])]), (Ok(()), 2, 1));
+        // A snapshot of runs from two map generations is a moved map too.
+        let (lo, hi) = (GuestRange { base, len: 32 }, GuestRange { base: base + 32, len: 32 });
+        let split = |map| Backing { storage: Storage::Owned { bytes: hi, offset: 32, lifetime: 1 }, ..whole(map) };
+        let first = Backing { storage: Storage::Owned { bytes: lo, offset: 0, lifetime: 1 }, ..whole(1) };
+        assert_eq!(run(vec![Ok(vec![first, split(2)]), Ok(vec![whole(2)])]), (Ok(()), 2, 1));
+        // Moved again: refused after one more snapshot, nothing exposed.
+        assert_eq!(run(vec![moved.clone(), moved.clone(), Ok(vec![whole(3)])]), (Err("cpu_write_mapping_changed"), 2, 0));
+        // Not a moved map: a missing byte is `arena_gap` at once, one snapshot.
+        let short = Backing { storage: Storage::Owned { bytes: lo, offset: 0, lifetime: 1 }, ..whole(1) };
+        assert_eq!(run(vec![Ok(vec![short]), Ok(vec![whole(1)])]), (Err(hole::ARENA_GAP), 1, 0));
     }
 }

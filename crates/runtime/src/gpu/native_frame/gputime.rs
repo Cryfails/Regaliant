@@ -28,7 +28,7 @@
 //!  * a batch begun and never ended, or one whose results were not available once done (`unpaired`).
 //!
 //! Cost. Per batch: one vkCmdResetQueryPool, two vkCmdWriteTimestamp2 (a few ns of GPU time each) and one short leaf lock each; per flip, one
-//! vkGetQueryPoolResults per queue with done entries (about 1 us of CPU each; about 15 batches a flip on the title). The pool holds
+//! vkGetQueryPoolResults per queue with done entries (about 1 us of CPU each; about 130 batches a flip on the title's graphics queue). The pool holds
 //! `PER_QUEUE` batches per queue (two queries each).
 
 use crate::gpu::native_frame::hostlife::vk_lost;
@@ -39,8 +39,11 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Batches per queue that may be waiting to be read (two queries each).
-pub const PER_QUEUE: u64 = 64;
+/// Batches per queue that may be waiting to be read (two queries each). A flip of the title's graphics queue closes about 130 batches and the
+/// reader reads them once a flip, so the ring holds several flips' worth (it was 64: half the graphics batches of a flip went untimed,
+/// `gpu_batches_not_timed`). Twice `FRAME_BATCH_CAP` (256 batches), so a frame that reaches the cap is still all timed. The pool made for it holds
+/// `MAX_QUEUES * PER_QUEUE * 2` queries (8192).
+pub const PER_QUEUE: u64 = 512;
 /// Flips whose batches are kept apart.
 const BUCKETS: usize = 8;
 /// A batch whose span is at least this many nanoseconds is slow (10 ms).
@@ -431,8 +434,9 @@ pub fn slow_line(b: &SlowBatch) -> String {
 
 /// The row part: whether it times, the batches and ms timed per queue, and what was not timed or put in no flip.
 pub fn row() -> String {
-    // The command pool ring's counters (time blocked for a pool, by the queue it waited on; frames begun) ride the same row.
-    let ring = super::submit::ring_full_row().unwrap_or_default();
+    // The command pool ring's counters (time blocked for a pool, by the queue it waited on; frames begun), the batch closes by reason and the
+    // cross-queue orders ride the same row.
+    let ring = super::submit::ring_full_row().unwrap_or_default() + &super::submit::close_and_order_row().unwrap_or_default();
     let Some(g) = GPU.get().and_then(Option::as_ref) else {
         return match WHY_NOT.lock().as_deref() {
             Some(w) => format!("gpu_time=off_{w}{ring}"),
@@ -523,6 +527,44 @@ mod tests {
         let out = drain(&mut t, &f, 5, 1);
         assert_eq!(out, vec![FlipGpu { flip: 0, ns: [16, 0, 0, 0, 0, 0, 0, 0], batches: [1, 0, 0, 0, 0, 0, 0, 0] }]);
         assert_eq!(t.totals.batches[0], 1);
+    }
+
+    /// K11: a flip with more batches than the old ring of 64 has every batch timed and counted in its flip (nothing is `not_timed`), on the
+    /// graphics queue's shape: about 130 batches a flip, read once the flip is over.
+    #[test]
+    fn k11_every_batch_of_a_flip_of_over_a_hundred_batches_is_timed() {
+        assert!(PER_QUEUE >= 512);
+        let (mut t, f) = (timer(), Fake::default());
+        let n = 130u64;
+        for v in 1..=n {
+            batch(&mut t, &f, 0, v, 7, v * 100, v * 100 + 10);
+        }
+        assert_eq!(t.totals.not_timed, 0, "no batch of the flip is begun while the ring is full");
+        let mut out = Vec::new();
+        t.drain(&|_| n, &mut |q, b| f.read(q, b));
+        t.take_flips(8, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].flip, out[0].batches[0], out[0].ns[0]), (7, n as u32, n * 10));
+        assert_eq!(t.totals.batches[0], n);
+        // A ring of PER_QUEUE unread batches is still the limit, counted and never a wait (must change nothing about the full case).
+        let mut full = timer();
+        for v in 1..=PER_QUEUE {
+            assert!(full.begin(1, v, 0).is_some());
+        }
+        assert!(full.begin(1, PER_QUEUE + 1, 0).is_none());
+        assert_eq!(full.totals.not_timed, 1);
+    }
+
+    /// K11: query numbers of two queues never meet, at the larger ring (each queue's entries own `2 * PER_QUEUE` queries, and the pool made for
+    /// every queue holds exactly that many).
+    #[test]
+    fn k11_query_numbers_of_the_queues_do_not_overlap_at_the_larger_ring() {
+        assert_eq!(first_query(0, 0), 0);
+        assert_eq!(first_query(0, PER_QUEUE - 1) + 1, (2 * PER_QUEUE - 1) as u32);
+        assert_eq!(first_query(1, 0), (2 * PER_QUEUE) as u32, "queue 1 starts where queue 0's last end query ends");
+        assert_eq!(first_query(0, PER_QUEUE), first_query(0, 0), "an index wraps in the queue's own range");
+        let last = first_query(MAX_QUEUES - 1, PER_QUEUE - 1) + 1;
+        assert_eq!(u64::from(last) + 1, MAX_QUEUES as u64 * PER_QUEUE * 2, "the last query is the last of the pool `make` creates");
     }
 
     /// A batch begun and never ended does not stall the ring: it is unpaired once done, and the batches after it are read.

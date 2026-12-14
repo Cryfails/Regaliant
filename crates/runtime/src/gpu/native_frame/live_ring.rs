@@ -36,7 +36,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::resource::{Input, LookupResult, LookupTicket, LookupValidity, Operation, TableVersion};
+use super::resource::{Input, LookupResult, LookupTicket, LookupValidity, Operation, Phase, QueueOrder, TableVersion};
 
 /// Positive lookup evidence has its own storage and lifetime. The refusal
 /// ring is lossy and its flip epoch cannot establish a consumer's validity.
@@ -108,6 +108,17 @@ impl LookupResults {
         Ok(matches!(slot.result.validity, LookupValidity::Pending).then(|| slot.words.clone()))
     }
 
+    pub(crate) fn ready_words(
+        &self, ticket: &LookupTicket, order: &dyn QueueOrder,
+    ) -> Result<Option<Range<usize>>, &'static str> {
+        let Some(words) = self.pending_words(ticket)? else {
+            return Ok(None);
+        };
+        // Reservation proved that the resolver and consumer share this batch.
+        Ok((order.phase(ticket.consumer.batch).map_err(|stop| stop.0)? == Phase::Completed)
+            .then_some(words))
+    }
+
     pub(crate) fn result(&self, ticket: &LookupTicket) -> Result<&LookupResult, &'static str> {
         Ok(&self.slot(ticket)?.result)
     }
@@ -133,8 +144,12 @@ impl LookupResults {
         }
         let slot = self.slots.get_mut(&generation).expect("checked ticket");
         slot.result.validity = match code {
-            SUCCESS if binding == count => LookupValidity::Valid { resolved: count },
-            SUCCESS => return Err("lookup_incomplete"),
+            code if code == SUCCESS => {
+                if binding != count {
+                    return Err("lookup_incomplete");
+                }
+                LookupValidity::Valid { resolved: count }
+            }
             code => LookupValidity::Failed {
                 binding,
                 dependency: slot.inputs.get(binding as usize).ok_or("lookup_incomplete")?.clone(),
@@ -149,8 +164,22 @@ impl LookupResults {
     }
 
     /// B calls this after publishing or retaining the original dependency.
-    /// A canceled recording can be discarded only once it cannot submit.
-    pub(crate) fn retire(&mut self, ticket: &LookupTicket) -> Result<(), &'static str> {
+    pub(crate) fn retire_completed(
+        &mut self, ticket: &LookupTicket, order: &dyn QueueOrder,
+    ) -> Result<(), &'static str> {
+        self.slot(ticket)?;
+        if order.phase(ticket.consumer.batch).map_err(|stop| stop.0)? != Phase::Completed {
+            return Err("lookup_pending");
+        }
+        self.release(ticket)
+    }
+
+    /// SAFETY: the caller discarded the recording and proved that it cannot submit.
+    pub(crate) unsafe fn discard(&mut self, ticket: &LookupTicket) -> Result<(), &'static str> {
+        self.release(ticket)
+    }
+
+    fn release(&mut self, ticket: &LookupTicket) -> Result<(), &'static str> {
         self.slot(ticket)?;
         let mut span = self.slots.remove(&ticket.generation).expect("checked ticket").words;
         self.free.retain(|free| {

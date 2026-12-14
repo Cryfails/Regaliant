@@ -3672,6 +3672,33 @@ pub const JOB_BUFFER: u32 = 0;
 pub const JOB_IMAGE: u32 = 1;
 pub const JOB_SAMPLER: u32 = 2;
 pub const JOB_LOAD: u32 = 3;
+/// Positive result written by a guarded resolver job. Zero is unwritten.
+pub static RESOLVE_LOOKUP_SUCCESS: u32 = u32::MAX;
+// These pairs are unused in the corresponding native job layouts. The
+// replay table probe uses 14:15 for a different purpose in its own pipeline.
+static RESOLVE_BINDING_OUTCOME: usize = 14;
+static RESOLVE_ARGUMENT_OUTCOME: usize = 78;
+
+/// Attach one aligned, reserved device dword to an encoded native job.
+/// Submit the job through `desc_resolve_guarded` and keep the address alive
+/// until completion. Arguments use a different pair of unused job words.
+pub fn set_resolve_lookup_outcome(job: &mut [u32], address: u64) -> Result<(), &'static str> {
+    if job.len() != RESOLVE_JOB_DWORDS as usize || address == 0 || address % 4 != 0 {
+        return Err("lookup_invalid_job");
+    }
+    let field = match job[0] {
+        JOB_BUFFER | JOB_IMAGE | JOB_SAMPLER | JOB_LOAD => RESOLVE_BINDING_OUTCOME,
+        kind if kind == JOB_ARGS => RESOLVE_ARGUMENT_OUTCOME,
+        _ => return Err("lookup_invalid_job"),
+    };
+    if job[field] != 0 || job[field + 1] != 0 {
+        return Err("lookup_outcome_already_encoded");
+    }
+    job[field] = address as u32;
+    job[field + 1] = (address >> 32) as u32;
+    Ok(())
+}
+
 /// Job flag (dword 8 of an image job): the job fills one entry of an image table. (A `static`: see `RESOLVE_HEADER_DWORDS`.)
 pub static JOB_FLAG_TABLE_ENTRY: u32 = 2;
 /// Job flag: the entry is of a table of no one class (`translate::TABLE_CLASS_SHIFT`): the view found need only be of the dimension
@@ -4166,7 +4193,13 @@ impl K {
 /// `{kind, word count, block (low, high), out dword, out2 dword, expected, purposes, flags, load offset, ..}` then, from
 /// [`RESOLVE_WORDS_AT`], the word records `{tag (0 known, 1 chain | op count << 8), base (low, high), ops 0..4}`.
 pub fn desc_resolve() -> Vec<u32> {
-    build_desc_resolve::<false, false, false>(None).expect("descriptor resolver kernel")
+    build_desc_resolve::<false, false, false, false>(None).expect("descriptor resolver kernel")
+}
+
+/// Native resolver with per-job outcome stores for a following launch guard.
+/// Requires the same layout and push constants as `desc_resolve`.
+pub fn desc_resolve_guarded() -> Vec<u32> {
+    build_desc_resolve::<false, false, false, true>(None).expect("guarded descriptor resolver kernel")
 }
 
 /// Replay-only output. The extra address is in the host-written batch header.
@@ -4180,7 +4213,7 @@ pub const RESOLVE_PROBE_COMPLETED: u32 = 1;
 pub const RESOLVE_PROBE_JOB_COMPLETION_BYTE: u64 = 8;
 
 pub fn desc_resolve_pictures() -> Vec<u32> {
-    build_desc_resolve::<true, false, false>(None).expect("descriptor resolver picture kernel")
+    build_desc_resolve::<true, false, false, false>(None).expect("descriptor resolver picture kernel")
 }
 
 /// Replay-only resolver. Job words 14:15 point to that job's private
@@ -4202,7 +4235,7 @@ pub fn desc_resolve_table_probe<const PICTURES: bool>() -> (Vec<u32>, crate::sea
         dispatch_group_refused_marker(&mut evaluation),
     ];
     assert_eq!(bits, [1, 2, 4, 8, 16, 32, 64, 128, 256]);
-    let code = build_desc_resolve::<PICTURES, true, false>(Some(bits)).expect("descriptor resolver table probe kernel");
+    let code = build_desc_resolve::<PICTURES, true, false, false>(Some(bits)).expect("descriptor resolver table probe kernel");
     (code, schema)
 }
 
@@ -4594,7 +4627,7 @@ fn draw_argument_selection_retains_each_count_boundary() {
 /// evaluator with the supplied proved run table, and writes only private
 /// raw words and one status per word. It has no binding-key or refusal-ring use.
 pub fn desc_resolve_probe() -> Vec<u32> {
-    build_desc_resolve::<false, false, true>(None).expect("descriptor readback kernel")
+    build_desc_resolve::<false, false, true, false>(None).expect("descriptor readback kernel")
 }
 
 /// The value of one index-form output (`ARGS_FORM_INDEX`), on the CPU: the same arithmetic the kernel does, for the tests. `word` is the aligned
@@ -5667,7 +5700,7 @@ fn append_resolve_entry(k: &mut K, ring: Word, ps: [Word; 6]) -> Rr<()> {
     Ok(())
 }
 
-fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE: bool>(
+fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE: bool, const GUARDED: bool>(
     texture_bits: Option<[u32; 9]>,
 ) -> Rr<Vec<u32>> {
     use crate::translate::ring::{CODE_DESC_GPU_DST_SEL_ONE, CODE_DESC_GPU_IMAGE_UNREGISTERED, CODE_DESC_GPU_LAYOUT, CODE_DESC_GPU_REFUSED, CODE_DESC_GPU_SAMPLER_UNREGISTERED, CODE_DESC_GPU_SPEC_DIFFERS, CODE_DESC_GPU_UNMAPPED};
@@ -6181,6 +6214,19 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
         let is_buf = k.eq(kind, kc_buf)?;
         let is_img = k.eq(kind, kc_img)?;
         let is_smp = k.eq(kind, kc_smp)?;
+        let outcome = if GUARDED {
+            let args_kind = k.c(JOB_ARGS);
+            let is_args = k.eq(kind, args_kind)?;
+            let binding = k.c(RESOLVE_BINDING_OUTCOME as u32);
+            let arguments = k.c(RESOLVE_ARGUMENT_OUTCOME as u32);
+            let offset = k.b.select(k.u32t, None, is_args, arguments, binding)?;
+            let at = k.dw(job, offset)?;
+            let (lo, hi) = (k.ld(at)?, k.ld_at(at, 4)?);
+            let address = k.join(lo, hi)?;
+            Some((address, k.ne(address, z64)?))
+        } else {
+            None
+        };
         let use_flag = {
             let pcf = k.pc(13)?;
             let b = k.mask(pcf, 1)?;
@@ -6320,6 +6366,12 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
             let und_words = k.and(r_unl, no_type)?;
             let und_words = k.and(und_words, vector0)?;
             let undecided = k.or(und_type, und_words)?;
+            if let Some((_, required)) = outcome {
+                let bad_type = k.and(required, und_type)?;
+                k.if_(bad_type, |k| k.set_fail_first(CODE_DESC_GPU_TYPE_NOT_BUFFER))?;
+                let bad_words = k.and(required, und_words)?;
+                k.if_(bad_words, |k| k.set_fail_first(CODE_DESC_GPU_WORDS_UNMAPPED))?;
+            }
             // ADD_TID_ENABLE and SWIZZLE_ENABLE: a vector access reads them (RDNA2 ISA 8.1.5 "Swizzled Buffer Addressing"; the swizzled record below,
             // `fmtbuf::swizzled_bytes` is its CPU twin); a scalar read has no swizzled form and reads the linear bytes (ISA 7.2.1: "Scalar memory read
             // does not support swizzled buffers", other fields ignored).
@@ -6669,7 +6721,7 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                 |k| {
                     let binding = k.ld_at(e, 48)?;
                     let layout_ok = k.ld_at(e, 52)?;
-                    let index = k.ld_at(e, 36)?;
+                    let raw_index = k.ld_at(e, 36)?;
                     k.put32(bind_v, binding)?;
                     if let Some((record, enabled)) = probe {
                         k.if_(enabled, |k| {
@@ -6677,7 +6729,7 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                             let index_at = k.at(record, 76)?;
                             let layout_at = k.at(record, 80)?;
                             k.st(binding_at, binding)?;
-                            k.st(index_at, index)?;
+                            k.st(index_at, raw_index)?;
                             k.st(layout_at, layout_ok)
                         })?;
                     }
@@ -6693,7 +6745,7 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                         let proof = k.ld_at(e, 56)?;
                         let one = k.c(1);
                         let missing = k.ne(proof, one)?;
-                        let null = k.eq(index, zero)?;
+                        let null = k.eq(raw_index, zero)?;
                         let invalid = k.or(missing, null)?;
                         k.if_(invalid, |k| k.set_fail_first(CODE_DESC_GPU_SPEC_DIFFERS))
                     })?;
@@ -6711,8 +6763,8 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                     let cbits = k.b.shift_left_logical(k.u32t, None, vclass, cshift)?;
                     // The class bits above the index are an integer OR: SPIR-V OpLogicalOr takes boolean operands only
                     // (VUID-VkShaderModuleCreateInfo-pCode-08737: "Expected both operands to be of Result Type: LogicalOr").
-                    let tagged = k.b.bitwise_or(k.u32t, None, index, cbits)?;
-                    let index = k.b.select(k.u32t, None, classed, tagged, index)?;
+                    let tagged = k.b.bitwise_or(k.u32t, None, raw_index, cbits)?;
+                    let index = k.b.select(k.u32t, None, classed, tagged, raw_index)?;
                     let note = |k: &mut K, which: usize| -> Rr<()> {
                         if let (Some(bits), Some((record, enabled))) = (texture_bits, probe) {
                             k.if_(enabled, |k| {
@@ -6742,7 +6794,17 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                                     k.put32(slot_v, index)
                                 })
                         },
-                    )
+                    )?;
+                    if let Some((_, required)) = outcome {
+                        let no_slot = k.eq(raw_index, zero)?;
+                        let missing = k.and(required, no_slot)?;
+                        k.if_(missing, |k| {
+                            k.if_else(is_smp,
+                                |k| k.set_fail_first(CODE_DESC_GPU_SAMPLER_UNREGISTERED),
+                                |k| k.set_fail_first(CODE_DESC_GPU_IMAGE_UNREGISTERED))
+                        })?;
+                    }
+                    Ok(())
                 },
             )
         })?;
@@ -6915,6 +6977,13 @@ fn build_desc_resolve<const PICTURES: bool, const TABLE_PROBE: bool, const PROBE
                 })
             },
         )?;
+        if let Some((address, enabled)) = outcome {
+            k.if_(enabled, |k| {
+                let success = k.c(RESOLVE_LOOKUP_SUCCESS);
+                let code = k.b.select(k.u32t, None, failed, fcode, success)?;
+                k.st(address, code)
+            })?;
+        }
         if let Some((record, enabled)) = probe {
             let enabled = k.and(is_img, enabled)?;
             k.if_(enabled, |k| {

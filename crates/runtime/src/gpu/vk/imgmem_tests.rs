@@ -101,7 +101,9 @@ fn code_of(text: &str) -> String {
 fn test_only(rel: &str) -> bool {
     // `native_frame/source_wall.rs` is declared `#[cfg(test)] mod source_wall;` (native_frame/mod.rs): the wall's own test, whose fixture
     // text names old-core items on purpose, is not shipping source.
-    rel == "native_frame/source_wall.rs" || rel.contains("_probe") || rel.contains("/tests/") || rel.ends_with("tests.rs") || rel.starts_with("tests/") || rel.ends_with("_tests.rs")
+    // `native_frame/resource/fixtures/` is a whole folder under `#[cfg(test)] pub(super) mod fixtures;` (native_frame/resource.rs): its plain `mod q;`
+    // declarations carry no `#[path]` of their own, so the folder is named here. Its fixtures make real images on a device to test the engine.
+    rel == "native_frame/source_wall.rs" || rel.starts_with("native_frame/resource/fixtures/") || rel.contains("_probe") || rel.contains("/tests/") || rel.ends_with("tests.rs") || rel.starts_with("tests/") || rel.ends_with("_tests.rs")
 }
 
 fn gpu_root() -> PathBuf {
@@ -219,10 +221,23 @@ fn the_old_core_only_callers_are_named_with_the_line_that_keeps_them_out_of_a_na
     // The gate: the queue thread runs the native worker, and every submission goes to the native intake and returns before any
     // of the old core's work.
     let gpu_mod = read("mod.rs");
-    assert!(gpu_mod.contains("if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) }"));
-    let submit = gpu_mod.find("native_frame::intake(queue_id, buffers);").expect("the native intake");
+    // The queue thread is the native reader's when the native frame is selected (`let native = native_frame::selected();`, then `if native {`),
+    // else the old worker.
+    let native = gpu_mod.find("let native = native_frame::selected();").expect("the queue's selector");
+    let (reader, old) = (
+        gpu_mod[native..].find(".spawn(move || native_frame::worker(q, &name))").expect("the native reader thread"),
+        gpu_mod[native..].find("Box::new(move || worker(q, &name))").expect("the old worker thread"),
+    );
+    assert!(gpu_mod[native..native + reader].contains("if native {") && reader < old, "the native reader is the `if native` branch of the queue thread");
+    // Every submission goes to the native intake, admitted by the runtime host, and returns before any of the old core's work.
+    let submit = gpu_mod.find("native_frame::runtime_host::services::admit(|| native_frame::intake(queue_id, buffers));").expect("the native intake");
     let before = &gpu_mod[..submit];
-    assert!(before.trim_end().ends_with("if native_frame::selected() {"), "the intake sits directly under the selector in `submit`");
+    assert!(
+        before.trim_end().ends_with("if native_frame::selected() {\n        if !buffers.is_empty() {"),
+        "the intake sits directly under the selector in `submit`"
+    );
+    let after = gpu_mod[submit..].split_once('\n').expect("a line after the intake").1;
+    assert!(after.trim_start().starts_with("}\n        return;"), "and `submit` returns right after it");
     // The old executor and what only it reaches: no native source and no other file names them.
     let mut files = Vec::new();
     rust_files(&gpu_root(), &mut files);

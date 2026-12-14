@@ -764,7 +764,28 @@ fn note_dense_copy_queue(
         Some(u64::from(aspect.as_raw())), result.err());
 }
 
+/// Whether a GPU write of levels `lo..=hi` and layers `layers` (first, count) covers every level and layer of an image of `levels` and `total` layers:
+/// only such a write supersedes the bytes the CPU wrote before it (a partial one leaves the rest to whoever held them).
+pub(in crate::gpu::native_frame::images) fn write_covers_image(lo: u32, hi: u32, layers: (u32, u32), levels: u32, total: u32) -> bool {
+    lo == 0 && hi.saturating_add(1) >= levels && layers.0 == 0 && layers.1 >= total
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// A GPU write of image `base` is recorded (`mark_written_levels`, `mark_written_cover_with`): a dense depth image keeps the write-watch ledger's
+    /// number of a write that covers all of it (`DepthMoves::written`). A depth target the game later unmaps and maps elsewhere keeps its GPU depth when
+    /// `mem::cell_watch::unwritten_since` proves the CPU left the bytes alone since that number (`depth_remap::departure_proof`). A partial write keeps the
+    /// older number (it hides nothing); a write that cannot be watched (no write watching, section-backed memory) drops it. Cost: one ledger lock per
+    /// whole write of a dense depth image; nothing for any other image.
+    #[allow(dead_code)] // called from `mark_written_cover_with` and `mark_written_levels` (images.rs, a file outside this lane)
+    pub(in crate::gpu::native_frame::images) fn note_depth_gpu_write(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32)) {
+        let base = self.canon(base);
+        let Some(e) = self.active.surfaces.get(&base) else { return };
+        if e.depth_layout.is_none() || e.dense.as_ref().is_none_or(|d| d.depth_runs.is_none()) { return }
+        if !write_covers_image(lo, hi, layers, e.levels, e.layers) { return }
+        let stamp = (crate::mem::write_watched() && !crate::sections::on()).then(crate::mem::cell_watch::stamp);
+        self.depth_bindings.depth_moves.set_written(base, stamp);
+    }
+
     pub(super) fn observe_map_failure(&mut self, base: u64, aspect: Option<vk::ImageAspectFlags>, why: &'static str, generations: impl FnOnce() -> (u64, u64)) {
         use crate::gpu::native_frame::issue::allwhy::{ImageRegion, ImageResult, ImageStage};
         self.contents.ledger.diagnostics.record(|out| {
@@ -1046,6 +1067,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 #[cfg(test)]
 mod residency_tests {
     use super::*;
+
+    /// Only a GPU write of every level and layer supersedes the CPU's earlier writes; any partial write keeps the older stamp (depthslice8).
+    #[test]
+    fn depthslice8_only_a_write_of_the_whole_image_advances_the_write_stamp() {
+        assert!(write_covers_image(0, 0, (0, 1), 1, 1));
+        assert!(write_covers_image(0, 3, (0, 2), 4, 2));
+        assert!(write_covers_image(0, 9, (0, 5), 4, 2), "a wider write still covers it");
+        assert!(!write_covers_image(0, 0, (0, 1), 1, 2), "one layer of two");
+        assert!(!write_covers_image(0, 2, (0, 2), 4, 2), "three levels of four");
+        assert!(!write_covers_image(1, 3, (0, 2), 4, 2), "levels start at 1");
+        assert!(!write_covers_image(0, 0, (1, 1), 1, 1), "layers start at 1");
+        assert!(!write_covers_image(0, 0, (0, 0), 1, 1), "no layer");
+        assert!(write_covers_image(0, u32::MAX, (0, 1), 16, 1), "no overflow at the top of the range");
+    }
 
     #[test]
     fn dense_remap_keeps_unchanged_mips_and_layers() {

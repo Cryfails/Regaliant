@@ -9,6 +9,7 @@ use crate::gpu::native_frame::issue::barrier::{ClearEvidence, Held, Subresources
 use crate::gpu::native_frame::issue::seam::RetireGate;
 use crate::mem::{BackingRun, DirectBacking, direct_backing_current, direct_backing_survived};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use super::{Part, Residency, Tail, units};
 use super::make::SparseRecord;
@@ -91,6 +92,16 @@ pub(in crate::gpu::native_frame::images) const SINGLE_BATCH: rdna::seal::RowKey<
 pub(super) const SOURCE_UNPROVEN: &str = "image_map_depth_stencil_source_unproven";
 pub(in crate::gpu::native_frame::images) const CLEAR_VALUE_UNPROVEN: &str = "image_map_htile_clear_value_unproven";
 const SCRATCH_BUDGET: u64 = 64 << 20;
+/// G487 (l19/hang.md 3.4): a departing depth backing whose writer is not proven is still kept (the PS5's result is the bytes in physical memory, and no
+/// CPU write was seen), logged and counted under this name.
+pub(in crate::gpu::native_frame::images) const DEPTH_MOVE_WRITER_UNPROVEN: &str = "depth_move_writer_unproven";
+/// G398: a dense image's departure that could not be prepared (its layout, planes or map snapshot were not available) is counted by this name.
+pub(in crate::gpu::native_frame::images) const DEPTH_MOVE_UNPREPARED: &str = "depth_move_departure_unprepared";
+/// G487: an unproven departure whose copy could not be made: the destination reads the game's memory as it holds it.
+pub(in crate::gpu::native_frame::images) const DEPTH_MOVE_NOT_KEPT: &str = "depth_move_unproven_not_kept";
+/// How many `DepthMoves::expire` rounds a kept scratch whose writer is not proven stays before it is let go: its backing is only ever matched by the
+/// same allocation, so a stale one is harmless, but the scratch budget is finite.
+const UNPROVEN_KEEP_ROUNDS: u32 = 256;
 const SCRATCH_FULL: &str = "image_map_depth_stencil_scratch_budget";
 
 #[derive(Clone, Copy, Debug)]
@@ -559,6 +570,119 @@ struct Scratch {
     pattern: Option<Held>,
     source: (Option<super::SparseId>, u64),
     confirmed: bool,
+    /// How the engine stood on the backing's writer when the copy was made (`MoveProof`).
+    proof: MoveProof,
+    /// `DepthMoves::expire` rounds a copy whose writer is not protected has stayed.
+    age: u32,
+}
+
+/// How the engine stands on the writer of a departing depth backing (G487, l19/hang.md 3.4). Every kind is kept; the kind says how well it is proven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_frame::images) enum MoveProof {
+    /// `direct_backing_survived`: the allocation is the same and no CPU writer is possible.
+    Protected,
+    /// The allocation is the same and `mem::cell_watch::unwritten_since` proves the CPU left the guest `view` unwritten since `stamp` (the ledger's
+    /// number at the image's last whole GPU write).
+    Watched { view: (u64, u64), stamp: u64 },
+    /// Neither holds: kept anyway (the bytes are the game's own), logged by name and counted as unproven. The word says why no proof exists.
+    Unproven(&'static str),
+}
+
+impl MoveProof {
+    /// A copy that is not `Protected`: the checks that need a protected writer (the HTILE backing, the destination's exclusivity) carry on and count.
+    fn carried(self) -> bool { !matches!(self, MoveProof::Protected) }
+}
+
+/// The proof of a departing backing from what the engine knows (pure; `watch` is only asked when the backing did not survive protected and a
+/// claim exists). `claim`: the guest view the backing is mapped at now and the stamp of the image's last GPU write, or the reason there is none.
+fn move_proof(
+    survived: bool, claim: Result<((u64, u64), u64), &'static str>, watch: impl FnOnce((u64, u64), u64) -> Result<(), &'static str>,
+) -> MoveProof {
+    if survived { return MoveProof::Protected }
+    match claim {
+        Err(why) => MoveProof::Unproven(why),
+        Ok((view, stamp)) => match watch(view, stamp) {
+            Ok(()) => MoveProof::Watched { view, stamp },
+            Err(why) => MoveProof::Unproven(why),
+        },
+    }
+}
+
+/// The guest view that `backing` (a departing region's bytes) is mapped at in `now` (the runs at the current map generation), with the backing's
+/// identity as the table holds it now. A single run of the same allocation (the lifetime, and the exposure as it was or one more after the
+/// remap) must hold the whole region; no run (unmapped) or a split one has no single view.
+fn current_view(backing: DirectBacking, now: &[BackingRun]) -> Result<((u64, u64), DirectBacking), &'static str> {
+    let end = backing.physical.checked_add(backing.len).ok_or("no_view")?;
+    for run in now {
+        let b = run.backing;
+        let Some(run_end) = b.physical.checked_add(b.len) else { continue };
+        if b.physical > backing.physical || end > run_end { continue }
+        if b.lifetime != backing.lifetime || !(backing.exposure..=backing.exposure.saturating_add(1)).contains(&b.exposure) {
+            return Err("identity_changed");
+        }
+        let guest = run.guest.checked_add(backing.physical - b.physical).ok_or("no_view")?;
+        return Ok(((guest, guest + backing.len), DirectBacking { physical: backing.physical, len: backing.len, ..b }));
+    }
+    Err("no_view")
+}
+
+/// The age of a copy kept without a protected writer after one more `expire` round; None once it has stayed `UNPROVEN_KEEP_ROUNDS` rounds.
+fn next_age(age: u32) -> Option<u32> {
+    let age = age.saturating_add(1);
+    (age <= UNPROVEN_KEEP_ROUNDS).then_some(age)
+}
+
+/// The proof of a departing `backing` (see `MoveProof`): `stamp` is the image's last whole GPU write, `incoming` the runs at the generation of the
+/// departure (where the same physical bytes are mapped now).
+fn departure_proof(stamp: Option<u64>, backing: DirectBacking, incoming: &[BackingRun]) -> MoveProof {
+    let (claim, now) = match stamp {
+        None => (Err("no_stamp"), backing),
+        Some(stamp) => match current_view(backing, incoming) {
+            Ok((view, now)) => (Ok((view, stamp)), now),
+            Err(why) => (Err(why), backing),
+        },
+    };
+    move_proof(direct_backing_survived(backing), claim, |view, stamp| watch_unwritten(view, now, stamp))
+}
+
+/// `cell_watch::unwritten_since` at the current map generation; the refusal's name on failure.
+fn watch_unwritten(view: (u64, u64), backing: DirectBacking, stamp: u64) -> Result<(), &'static str> {
+    crate::mem::cell_watch::unwritten_since(view, backing, stamp, crate::mem::MAP_GEN.load(Acquire)).map_err(|why| why.name())
+}
+
+/// Always-on counts of the depth moves (one relaxed add each; printed with the log lines below).
+static MOVES_PROTECTED: AtomicU64 = AtomicU64::new(0);
+static MOVES_WATCHED: AtomicU64 = AtomicU64::new(0);
+static MOVES_UNPROVEN: AtomicU64 = AtomicU64::new(0);
+static MOVES_NOT_KEPT: AtomicU64 = AtomicU64::new(0);
+static MOVES_UNPREPARED: AtomicU64 = AtomicU64::new(0);
+static MOVES_LOGGED: AtomicU64 = AtomicU64::new(0);
+const MOVES_LOG_CAP: u64 = 24;
+
+/// What the depth moves counted so far: kept protected, kept watched, kept unproven, unproven and not kept, departures not prepared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu::native_frame) struct DepthMoveCounts {
+    pub protected: u64,
+    pub watched: u64,
+    pub unproven: u64,
+    pub not_kept: u64,
+    pub unprepared: u64,
+}
+
+#[allow(dead_code)] // read by the census row of the live engine (a file outside this lane)
+pub(in crate::gpu::native_frame) fn depth_move_counts() -> DepthMoveCounts {
+    DepthMoveCounts {
+        protected: MOVES_PROTECTED.load(Relaxed), watched: MOVES_WATCHED.load(Relaxed), unproven: MOVES_UNPROVEN.load(Relaxed),
+        not_kept: MOVES_NOT_KEPT.load(Relaxed), unprepared: MOVES_UNPREPARED.load(Relaxed),
+    }
+}
+
+/// One count by name and, for the first `MOVES_LOG_CAP` of all, one log line: `NFRAME LIVE <name> base=<owner> why=<word> <detail>`.
+fn count_move(counter: &AtomicU64, name: &'static str, base: u64, why: &str, detail: impl FnOnce() -> String) {
+    let total = counter.fetch_add(1, Relaxed) + 1;
+    if MOVES_LOGGED.fetch_add(1, Relaxed) < MOVES_LOG_CAP {
+        crate::info!("NFRAME LIVE {name} base={base:#x} why={why} total={total} {}", detail());
+    }
 }
 
 #[derive(Default)]
@@ -569,6 +693,9 @@ pub(in crate::gpu::native_frame::images) struct DepthMoves {
     clear_producers: Vec<ClearProducer>,
     lost: Vec<(DsPlane, DirectBacking)>,
     bytes: u64,
+    /// Per dense depth image (its base): `cell_watch::stamp` at its last whole GPU write (`note_depth_gpu_write`). No entry: no proof of a
+    /// write the CPU did not follow.
+    written: HashMap<u64, u64>,
 }
 
 struct ClearProducer {
@@ -638,9 +765,9 @@ pub(in crate::gpu::native_frame::images) struct MetadataCache {
 impl DepthMoves {
     #[cfg(test)]
     pub(in crate::gpu::native_frame::images) fn assert_cold(&self) {
-        let Self { saved, retired, uint_retired, clear_producers, lost, bytes } = self;
+        let Self { saved, retired, uint_retired, clear_producers, lost, bytes, written } = self;
         assert_eq!((saved.capacity(), retired.capacity(), uint_retired.capacity()), (0, 0, 0));
-        assert_eq!((clear_producers.capacity(), lost.capacity(), *bytes), (0, 0, 0));
+        assert_eq!((clear_producers.capacity(), lost.capacity(), *bytes, written.capacity()), (0, 0, 0, 0));
     }
 
     #[cfg(test)]
@@ -665,15 +792,52 @@ impl DepthMoves {
         self.uint_retired.push(scratch);
     }
 
+    /// The ledger's number at the last whole GPU write of dense depth image `base` (None: there is none to keep).
+    pub(in crate::gpu::native_frame::images) fn set_written(&mut self, base: u64, stamp: Option<u64>) {
+        match stamp {
+            Some(stamp) => { self.written.insert(base, stamp); }
+            None => { self.written.remove(&base); }
+        }
+    }
+
+    pub(in crate::gpu::native_frame::images) fn written_stamp(&self, base: u64) -> Option<u64> {
+        self.written.get(&base).copied()
+    }
+
+    /// Forgets the stamps of images the store no longer holds.
+    pub(in crate::gpu::native_frame::images) fn retain_written(&mut self, held: impl Fn(u64) -> bool) {
+        self.written.retain(|&base, _| held(base));
+    }
+
+    /// Lets go of what no longer holds. A copy whose writer is `Protected` stays while its allocation survives protected (as before). Any other
+    /// copy (G487) stays while `unwritten_since` still proves its view unwritten, else for `UNPROVEN_KEEP_ROUNDS` rounds: its backing is matched
+    /// only by the same allocation, so a stale copy is never restored over another one.
     fn expire(&mut self) {
         self.lost.retain(|&(_, backing)| direct_backing_survived(backing));
         let mut i = 0;
         while i < self.saved.len() {
-            if direct_backing_survived(self.saved[i].backing) && self.saved[i].htile.is_none_or(direct_backing_survived) {
+            let item = &mut self.saved[i];
+            let protected = direct_backing_survived(item.backing) && item.htile.is_none_or(direct_backing_survived);
+            if protected || (item.proof.carried() && Self::still_held(item)) {
                 i += 1;
             } else {
                 self.retired.push(self.saved.swap_remove(i));
             }
+        }
+    }
+
+    /// Whether a copy whose writer was not protected stays another round: its watch claim still holds, else it has not grown too old.
+    fn still_held(item: &mut Scratch) -> bool {
+        if let MoveProof::Watched { view, stamp } = item.proof {
+            let now = |exposure| DirectBacking { exposure, ..item.backing };
+            let held = [item.backing.exposure, item.backing.exposure.saturating_add(1)].into_iter()
+                .any(|exposure| watch_unwritten(view, now(exposure), stamp).is_ok());
+            if held { return true }
+            item.proof = MoveProof::Unproven("watch_lost");
+        }
+        match next_age(item.age) {
+            Some(age) => { item.age = age; true }
+            None => false,
         }
     }
 
@@ -1239,7 +1403,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                     Ok::<_, &'static str>((addressing, if plane.is_plain() { None } else { delta.old.htile }))
                 })();
                 let result = prepared.and_then(|(addressing, htile)| {
-                    self.preserve_rectangle(io, base, old, htile, r, addressing, (Some(change.id), change.generation))
+                    self.preserve_rectangle(io, base, old, htile, r, addressing, (Some(change.id), change.generation), MoveProof::Protected)
                 });
                 if let Err(why) = result {
                     self.depth_bindings.depth_moves.lost.push((r.plane, old));
@@ -1256,11 +1420,13 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
 
     fn preserve_rectangle(
         &mut self, io: &mut Io<'_>, base: u64, backing: DirectBacking, htile: Option<DirectBacking>, region: Rectangle,
-        addressing: Addressing, transaction: (Option<super::SparseId>, u64),
+        addressing: Addressing, transaction: (Option<super::SparseId>, u64), proof: MoveProof,
     ) -> Result<(), &'static str> {
         let e = &self.active.surfaces[&base];
         let plane = e.checked_plane(region.plane, e.image, (region.level, 1), (region.layer, 1))?;
-        if !plane.is_plain() && !htile.is_some_and(direct_backing_survived) {
+        // A protected move still needs its HTILE protected. A carried one (G487) copies the GPU's depth anyway: the HTILE only proves how guest bytes
+        // are to be read, and the copy reads none.
+        if !plane.is_plain() && !proof.carried() && !htile.is_some_and(direct_backing_survived) {
             return Err(SOURCE_UNPROVEN);
         }
         let range = plane.layer_range(region.layer).ok_or(region.plane.layout_error())?;
@@ -1313,7 +1479,7 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let (image, memory) = self.make_image(&spec, None, &sharing)?;
         let bytes = self.active.placer.placed_of(&[image])[0].expect("make_image placed scratch").size;
         let scratch = Scratch { image, memory, bytes, backing, htile, region, format, aspects, samples,
-            addressing, pattern, source: transaction, confirmed: transaction.0.is_none() };
+            addressing, pattern, source: transaction, confirmed: transaction.0.is_none(), proof, age: 0 };
         if self.depth_bindings.depth_moves.bytes.checked_add(bytes).is_none_or(|total| total > SCRATCH_BUDGET) {
             scratch.free(&self.active.placer);
             return Err(SCRATCH_FULL);
@@ -1441,7 +1607,9 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
             exists = true;
             let meta_matches = match (src.htile, htile) {
                 (None, None) => true,
-                (Some(old), Some(now)) => (old == now || same_allocation(old, now)) && direct_backing_current(now),
+                // A copy kept without a protected writer (G487) is restored whatever the destination's writer proof: the HTILE only says how guest
+                // bytes would be read, and the copy is the GPU's own depth.
+                (Some(old), Some(now)) => (old == now || same_allocation(old, now)) && (src.proof.carried() || direct_backing_current(now)),
                 _ => false,
             };
             if !src.confirmed || !meta_matches || src.format != e.format || src.samples != e.samples || src.aspects != e.aspect {
@@ -1458,7 +1626,16 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         if let Some((i, _)) = candidate {
             let plane = e.checked_plane(r.plane, e.image, (r.level, 1), (r.layer, 1))?;
             let range = plane.layer_range(r.layer).ok_or(r.plane.layout_error())?;
-            if !direct_backing_current(data) || io.arena.gpu_written(range)
+            // The destination's own writer proof (`direct_backing_current`) is missing for every CPU-writable or GPU-visible mapping. A copy that was
+            // kept unproven (G487) is restored anyway and the destination is counted as unproven, by the same name; a protected copy keeps its rule.
+            let carried = self.depth_bindings.depth_moves.saved[i].proof.carried();
+            let current = direct_backing_current(data);
+            if !current && carried {
+                count_move(&MOVES_UNPROVEN, DEPTH_MOVE_WRITER_UNPROVEN, addressing.plane_base, "destination_writer",
+                    || format!("plane={:?} level={} layer={} destination={data:x?}", r.plane, r.level, r.layer));
+                if self.stand.on || self.stand.carry { self.owe_read(DEPTH_MOVE_WRITER_UNPROVEN, addressing.plane_base) }
+            }
+            if !(current || carried) || io.arena.gpu_written(range)
                 || self.contents.ledger.homes.has_skipped_writer(range.base, range.base + range.len)
             {
                 self.trace_depth_failure("map_preserved_writer", false, || {
@@ -1481,9 +1658,16 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
         let Some(generation) = events.last().map(|e| e.map_gen) else { return };
         if bases.is_empty() { return }
         self.depth_bindings.depth_moves.expire();
+        let surfaces = &self.active.surfaces;
+        self.depth_bindings.depth_moves.retain_written(|held| surfaces.contains_key(&held));
         let mut changed = RangeSet::default();
         for event in events { changed.add(event.start, event.end) }
         for &base in bases {
+            // G487 (l19/hang.md 3.4): a departing backing is kept when it survived protected, or when the allocation is the same and the write watch proves the
+            // CPU left its view unwritten since the image's last whole GPU write; with neither it is kept anyway and counted (`MoveProof::Unproven`). One
+            // judgement per backing (a layer's levels share it).
+            let stamp = self.depth_bindings.depth_moves.written_stamp(base);
+            let mut proofs: HashMap<DirectBacking, MoveProof> = HashMap::new();
             let prepared = (|| {
                 let e = &self.active.surfaces[&base];
                 let d = e.dense.as_ref().ok_or(SOURCE_UNPROVEN)?;
@@ -1510,9 +1694,8 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                             for (r, action) in selected {
                                 if action.departing != all_samples(e.samples) { continue }
                                 if let Some((backing, unit_base)) = dense_region_backing(&layout, plane.base, r, e.samples, old) {
-                                    if direct_backing_survived(backing) {
-                                        jobs.push((r, backing, meta, Addressing { layout: layout.clone(), plane_base: plane.base, unit_base }));
-                                    }
+                                    let proof = *proofs.entry(backing).or_insert_with(|| departure_proof(stamp, backing, &incoming));
+                                    jobs.push((r, backing, meta, Addressing { layout: layout.clone(), plane_base: plane.base, unit_base }, proof));
                                 }
                             }
                         }
@@ -1520,12 +1703,39 @@ impl<D: crate::gpu::native_frame::images::ImageDiagnostics> NativeImages<D> {
                 }
                 Ok::<_, &'static str>(jobs)
             })();
-            let Ok(jobs) = prepared else { continue };
-            for (r, backing, meta, addressing) in jobs {
-                if let Err(why) = self.preserve_rectangle(io, base, backing, meta, r, addressing, (None, generation)) {
-                    self.depth_bindings.depth_moves.lost.push((r.plane, backing));
+            let jobs = match prepared {
+                Ok(jobs) => jobs,
+                // G398: no longer silent. The departure of this image could not be prepared, so its depth is not kept; the name and the reason are counted.
+                Err(why) => {
+                    count_move(&MOVES_UNPREPARED, DEPTH_MOVE_UNPREPARED, base, why, || format!("events={}", events.len()));
+                    continue;
+                }
+            };
+            let mut unproven = 0u32;
+            for (r, backing, meta, addressing, proof) in jobs {
+                match proof {
+                    MoveProof::Protected => { MOVES_PROTECTED.fetch_add(1, Relaxed); }
+                    MoveProof::Watched { .. } => { MOVES_WATCHED.fetch_add(1, Relaxed); }
+                    MoveProof::Unproven(why) => {
+                        unproven += 1;
+                        count_move(&MOVES_UNPROVEN, DEPTH_MOVE_WRITER_UNPROVEN, base, why,
+                            || format!("plane={:?} level={} layer={} backing={backing:x?}", r.plane, r.level, r.layer));
+                    }
+                }
+                if let Err(why) = self.preserve_rectangle(io, base, backing, meta, r, addressing, (None, generation), proof) {
+                    // A copy that could not be made is `lost` (the destination refuses to read memory in its place) only where the writer was proven; an
+                    // unproven one leaves the destination reading the game's memory as it holds it, counted by name (G487).
+                    match proof {
+                        MoveProof::Unproven(_) => count_move(&MOVES_NOT_KEPT, DEPTH_MOVE_NOT_KEPT, base, why, || format!("plane={:?}", r.plane)),
+                        _ => self.depth_bindings.depth_moves.lost.push((r.plane, backing)),
+                    }
                     if why == SCRATCH_FULL { io.holes.hole(Hole::new(why, base)); }
                 }
+            }
+            // The census route: the depth the next command reads was kept without a proof of its writer (`owe_read` is flushed into that command's
+            // taint notes, only where stand-ins or the live carry are on).
+            if unproven != 0 && (self.stand.on || self.stand.carry) {
+                self.owe_read(DEPTH_MOVE_WRITER_UNPROVEN, base);
             }
         }
     }
@@ -2629,5 +2839,110 @@ mod sampled_tiles_tests {
         // The 8 sample table puts a layer's tiles somewhere other than the 1, 2 and 4 sample table does.
         assert_ne!(htile_offset(64, 8, 1, 8, 8), htile_offset(64, 4, 1, 8, 8));
         assert_eq!(htile_offset(64, 2, 1, 8, 8), htile_offset(64, 4, 1, 8, 8));
+    }
+}
+
+/// G487 (l19/hang.md 3.4): a depth target the game moves keeps its GPU depth. The tests make up the allocation table's answers and the watch's.
+#[cfg(test)]
+mod depth_move_proof_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn backing(physical: u64, len: u64, lifetime: u64, exposure: u64) -> DirectBacking {
+        DirectBacking { physical, len, lifetime, exposure }
+    }
+
+    fn run(guest: u64, b: DirectBacking) -> BackingRun {
+        BackingRun { guest, backing: b, writer_protected: false }
+    }
+
+    /// A backing that survived protected is kept protected and the watch is never asked; a claim that is missing, or that the watch refuses, is
+    /// kept unproven with the reason; a claim the watch proves is kept watched. Every outcome is a kept copy (G487).
+    #[test]
+    fn depthslice8_move_proof_keeps_every_backing_and_names_how() {
+        let asked = Cell::new(0);
+        let watch = |ok: bool| { let asked = &asked; move |_: (u64, u64), _: u64| { asked.set(asked.get() + 1); if ok { Ok(()) } else { Err("cpu_marked") } } };
+        assert_eq!(move_proof(true, Ok(((0x1000, 0x2000), 7)), watch(false)), MoveProof::Protected);
+        assert_eq!(move_proof(true, Err("no_stamp"), watch(false)), MoveProof::Protected);
+        assert_eq!(asked.get(), 0, "a protected backing needs no watch");
+        assert_eq!(move_proof(false, Err("no_stamp"), watch(true)), MoveProof::Unproven("no_stamp"));
+        assert_eq!(move_proof(false, Err("no_view"), watch(true)), MoveProof::Unproven("no_view"));
+        assert_eq!(asked.get(), 0, "no claim, no watch");
+        assert_eq!(move_proof(false, Ok(((0x1000, 0x2000), 7)), watch(false)), MoveProof::Unproven("cpu_marked"));
+        assert_eq!(move_proof(false, Ok(((0x1000, 0x2000), 7)), watch(true)), MoveProof::Watched { view: (0x1000, 0x2000), stamp: 7 });
+        assert_eq!(asked.get(), 2);
+        assert!(MoveProof::Unproven("x").carried() && MoveProof::Watched { view: (0, 1), stamp: 0 }.carried() && !MoveProof::Protected.carried());
+    }
+
+    /// The single view of a moved backing: the guest address the same physical bytes are mapped at now, with the identity the table holds now.
+    /// Must change nothing: a run elsewhere is skipped. No run, a run that does not hold the whole region, or another allocation names its reason.
+    #[test]
+    fn depthslice8_current_view_is_the_one_run_of_the_same_allocation() {
+        let old = backing(0xb0000, 0x10000, 6, 1);
+        let moved = run(0x4000_0000, backing(0xb0000, 0x34000, 6, 2));
+        let (view, now) = current_view(old, &[run(0x1000, backing(0x9000_0000, 0x1000, 1, 1)), moved]).unwrap();
+        assert_eq!(view, (0x4000_0000, 0x4001_0000));
+        assert_eq!(now, backing(0xb0000, 0x10000, 6, 2));
+        // A region inside a larger run keeps its offset.
+        let inner = backing(0xb4000, 0x4000, 6, 1);
+        assert_eq!(current_view(inner, &[moved]).unwrap().0, (0x4000_4000, 0x4000_8000));
+        // The exposure may be as it was or one more (the remap); two more is another story.
+        assert!(current_view(old, &[run(0x4000_0000, backing(0xb0000, 0x10000, 6, 1))]).is_ok());
+        assert_eq!(current_view(old, &[run(0x4000_0000, backing(0xb0000, 0x10000, 6, 3))]), Err("identity_changed"));
+        assert_eq!(current_view(old, &[run(0x4000_0000, backing(0xb0000, 0x10000, 7, 2))]), Err("identity_changed"));
+        // Unmapped, or mapped only in part: no single view.
+        assert_eq!(current_view(old, &[]), Err("no_view"));
+        assert_eq!(current_view(old, &[run(0x4000_0000, backing(0xb0000, 0x8000, 6, 2))]), Err("no_view"));
+        assert_eq!(current_view(backing(u64::MAX - 1, 0x10, 6, 1), &[moved]), Err("no_view"));
+    }
+
+    /// With no stamp (no whole GPU write was recorded) or no allocation of that physical address, the departure is kept unproven, not dropped.
+    #[test]
+    fn depthslice8_departure_without_a_stamp_or_a_table_entry_is_kept_unproven() {
+        let b = backing(0xfeed_0000, 0x10000, 99, 1);
+        assert_eq!(departure_proof(None, b, &[]), MoveProof::Unproven("no_stamp"));
+        assert_eq!(departure_proof(Some(5), b, &[]), MoveProof::Unproven("no_view"));
+        let mapped = [run(0x5000_0000, backing(0xfeed_0000, 0x10000, 99, 2))];
+        assert!(matches!(departure_proof(Some(5), b, &mapped), MoveProof::Unproven(_)), "no watch in a unit test: kept, never dropped");
+    }
+
+    /// A copy kept without a protected writer is let go after `UNPROVEN_KEEP_ROUNDS` rounds, not before.
+    #[test]
+    fn depthslice8_unproven_copy_ages_out_after_the_keep_rounds() {
+        let mut age = 0;
+        for round in 1..=UNPROVEN_KEEP_ROUNDS {
+            age = next_age(age).unwrap_or_else(|| panic!("round {round} still keeps the copy"));
+            assert_eq!(age, round);
+        }
+        assert_eq!(next_age(age), None);
+        assert_eq!(next_age(u32::MAX), None);
+    }
+
+    /// The write stamps of dense depth images: set, replaced, dropped by an unwatchable write, and forgotten with the image.
+    #[test]
+    fn depthslice8_depth_moves_keep_the_last_whole_write_stamp_per_image() {
+        let mut moves = DepthMoves::default();
+        assert_eq!(moves.written_stamp(0x1000), None);
+        moves.set_written(0x1000, Some(4));
+        moves.set_written(0x2000, Some(9));
+        moves.set_written(0x1000, Some(6));
+        assert_eq!((moves.written_stamp(0x1000), moves.written_stamp(0x2000)), (Some(6), Some(9)));
+        moves.set_written(0x1000, None);
+        assert_eq!(moves.written_stamp(0x1000), None);
+        moves.retain_written(|base| base != 0x2000);
+        assert_eq!(moves.written_stamp(0x2000), None);
+        assert!(moves.is_empty());
+    }
+
+    /// The counts and the capped log line: each name counts once per call.
+    #[test]
+    fn depthslice8_move_counts_are_by_name() {
+        let before = depth_move_counts();
+        count_move(&MOVES_UNPROVEN, DEPTH_MOVE_WRITER_UNPROVEN, 0x1000, "no_stamp", || "detail".to_string());
+        count_move(&MOVES_UNPREPARED, DEPTH_MOVE_UNPREPARED, 0x1000, SOURCE_UNPROVEN, String::new);
+        count_move(&MOVES_NOT_KEPT, DEPTH_MOVE_NOT_KEPT, 0x1000, SCRATCH_FULL, String::new);
+        let after = depth_move_counts();
+        assert!(after.unproven > before.unproven && after.unprepared > before.unprepared && after.not_kept > before.not_kept);
+        assert_eq!(DEPTH_MOVE_WRITER_UNPROVEN, "depth_move_writer_unproven");
     }
 }

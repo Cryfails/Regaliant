@@ -2397,6 +2397,12 @@ impl Gpu {
             (false, "off (DS_NATIVE_GPL=0)".to_string())
         } else if !(has_ext(ash::khr::pipeline_library::NAME) && has_ext(ash::ext::graphics_pipeline_library::NAME)) {
             (false, "not offered by the device".to_string())
+        } else if pre_turing_nvidia(&instance, pick) && std::env::var("DS_NATIVE_GPL").ok().as_deref() != Some("1") {
+            // (NVIDIA before Turing (Pascal, Maxwell): whole pipelines. A GTX 1060 and a GTX 1080 Ti
+            // lost their device in their first frame with pipelines by stage, the only optional part
+            // both logs show on, no faulting address; not reproduced on this RTX 40 card, which
+            // runs every other path of theirs. `DS_NATIVE_GPL=1` takes stages there all the same.)
+            (false, "off on NVIDIA before Turing (DS_NATIVE_GPL=1 takes them)".to_string())
         } else {
             let mut q = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
             let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
@@ -3971,4 +3977,11 @@ mod decl_tests {
             }
         }
     }
+}
+
+/// Whether `pick` is an NVIDIA card older than Turing (Pascal, Maxwell and before; Volta's GV100
+/// apart), by its PCI device id: Turing's begin at 0x1E00.
+fn pre_turing_nvidia(instance: &ash::Instance, pick: vk::PhysicalDevice) -> bool {
+    let pr = unsafe { instance.get_physical_device_properties(pick) };
+    pr.vendor_id == 0x10de && pr.device_id < 0x1e00 && !(0x1db0..=0x1dbf).contains(&pr.device_id)
 }

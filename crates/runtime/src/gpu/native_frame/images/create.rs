@@ -2444,7 +2444,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn decide_msaa_device_input<P: EvaluationPolicy>(&self, evaluation: &mut Evaluation<'_, P>,
         arena: &dyn Arena, base: u64, ms: &detile::MsaaLayout, range: GuestRange, layer: u32,
     ) -> Result<(BufRef, Vec<[u32; 28]>), &'static str> {
-        if self.two_homes_at("msaa_input", arena, base, range.base, range.base + range.len) {
+        if self.two_homes_at("msaa_input", base, range.base, range.base + range.len) {
             return rdna::decide!(P, evaluation, "image.msaa.device_input.two_homes", Err(name::IMAGE_TWO_HOMES));
         }
         if arena.non_resident(range) {
@@ -2498,15 +2498,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(Some(fills))
     }
 
-    /// Whether memory two images hold has two homes: a recorded write through another image whose memory meets `[lo, hi)` that is
-    /// not older than the buffer writes over the part it meets. The arena holds buffer writes only; each carries the stamp of its
-    /// place in the recording order (`arena::write_stamp`), as does each image's latest write (`WriteLedger::latest`). An image write
-    /// older than the buffer writes that cover its overlap with the range was overwritten by them: the device's copy is the one true
-    /// contents there. Any other (newer, or over bytes no buffer wrote, or a buffer write of unknown extent) is `image_two_homes`.
-    /// Cost: one pass over the surfaces, and for each that meets the range one walk of the arena's stamped writes inside the overlap,
-    /// once per image made over written memory.
-    pub(super) fn two_homes(&self, arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
-        self.two_homes_at("other_probe", arena, base, lo, hi)
+    /// Whether memory two images hold has two homes: another image holds bytes of `[lo, hi)` that no later writer replaced. The one
+    /// resource history decides (`History::image_holds_current`): a later write in queue order, through an image or a buffer, has
+    /// already superseded the older one over the bytes it covers (`publish`), so what the history still holds for another image over
+    /// the range is the true contents there and the game's memory is not. A writer the history cannot order is refused when it is
+    /// published (`resource_unordered_writers`), never decided here. The history is filled by the live path only: a saved replay's
+    /// history holds no image versions and this answers no.
+    /// Cost: one pass over the surfaces, and for each that meets the range one walk of that image's current pieces.
+    pub(super) fn two_homes(&self, _arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
+        self.two_homes_at("other_probe", base, lo, hi)
     }
 
     /// Resolve `image_two_homes` with a complete byte transfer into private
@@ -2555,11 +2555,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(())
     }
 
-    pub(super) fn two_homes_at(&self, site: &'static str, arena: &dyn Arena, base: u64, lo: u64, hi: u64) -> bool {
-        let conflict = first_two_home_conflict(self.active.surfaces.iter().filter_map(|(b, e)| e.range.map(|r| (*b, r))), &self.contents.ledger.recorded, &self.contents.ledger.latest, &|a, b, stamp| arena.gpu_written_newer(GuestRange { base: a, len: b - a }, stamp), base, lo, hi);
-        if let Some(owner) = conflict && self.contents.ledger.home_trace_active()
-            && let Some((at, len)) = self.active.surfaces.get(&owner).and_then(|e| e.range)
-        {
+    pub(super) fn two_homes_at(&self, site: &'static str, base: u64, lo: u64, hi: u64) -> bool {
+        let history = &self.contents.ledger.history;
+        let conflict = self.active.surfaces.iter().find_map(|(b, e)| {
+            let (rb, rl) = e.range?;
+            let end = rb.saturating_add(rl);
+            (*b != base && rb < hi && lo < end && history.image_holds_current(e.image, lo.max(rb), hi.min(end))).then_some((*b, rb, rl))
+        });
+        if let Some((owner, at, len)) = conflict && self.contents.ledger.home_trace_active() {
             self.trace_home_conflict(site, Some(base), (lo, hi), owner,
                 (at, at.saturating_add(len)), None, self.contents.ledger.latest.get(&owner).copied());
         }
@@ -2590,7 +2593,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 names.insert(name::IMAGE_GPU_DETILE_UNAVAILABLE.to_string());
                 continue;
             }
-            if self.two_homes_at("device_layer", io.arena, p.base, start + lo, start + hi) {
+            if self.two_homes_at("device_layer", p.base, start + lo, start + hi) {
                 names.insert(name::IMAGE_TWO_HOMES.to_string());
                 continue;
             }

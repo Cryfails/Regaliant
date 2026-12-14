@@ -269,25 +269,6 @@ pub(super) fn note_shadow(book: &mut HashMap<(u64, u64), Vec<(u64, u64)>>, key: 
     }
 }
 
-/// [`NativeImages::two_homes`] on the other surfaces' (base, memory range), the ledger's recorded writes and the stamp of each
-/// surface's latest one (a surface with rows and no stamp counts as the newest), and `buffer_newer(start, end, stamp)`: whether buffer
-/// writes newer than `stamp` cover all of `start..end`. A write through another image counts when it meets `[lo, hi)` and buffer writes
-/// newer than it do not cover the memory it meets.
-pub(super) fn first_two_home_conflict(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, latest: &BTreeMap<u64, u64>, buffer_newer: &dyn Fn(u64, u64, u64) -> bool, base: u64, lo: u64, hi: u64) -> Option<u64> {
-    surfaces.into_iter().find_map(|(b, (rb, rl))| {
-        if b == base || rb >= hi || lo >= rb.saturating_add(rl) || !any_layer(recorded, b) {
-            return None;
-        }
-        let stamp = latest.get(&b).copied().unwrap_or(u64::MAX);
-        (!buffer_newer(rb.max(lo), rb.saturating_add(rl).min(hi), stamp)).then_some(b)
-    })
-}
-
-#[cfg(test)]
-pub(super) fn two_homes_among(surfaces: impl Iterator<Item = (u64, (u64, u64))>, recorded: &BTreeSet<(u64, u32, u32)>, latest: &BTreeMap<u64, u64>, buffer_newer: &dyn Fn(u64, u64, u64) -> bool, base: u64, lo: u64, hi: u64) -> bool {
-    first_two_home_conflict(surfaces, recorded, latest, buffer_newer, base, lo, hi).is_some()
-}
-
 thread_local! {
     // Buffer readers do not set the shared image ledger's command. A different queue may own its last value.
     static SYNC_READER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };

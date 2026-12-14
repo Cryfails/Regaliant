@@ -1848,7 +1848,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.trace_home_conflict("depth_input_unavailable", Some(base), (r.base, end), base, (r.base, end), None, None);
             return Err(name::IMAGE_TWO_HOMES);
         }
-        if self.two_homes_at("depth_input", arena, base, r.base, end) {
+        if self.two_homes_at("depth_input", base, r.base, end) {
             return Err(name::IMAGE_TWO_HOMES);
         }
         let mut written = RangeSet::default();

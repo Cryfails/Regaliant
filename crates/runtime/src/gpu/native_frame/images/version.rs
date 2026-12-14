@@ -1358,6 +1358,54 @@ impl History {
         Ok(())
     }
 
+    /// Whether `image` holds bytes of `[lo, hi)` that nothing later has replaced: a current GPU-written piece of it over those bytes
+    /// that no later writer, in queue order, covers (a later image or buffer write over the same memory supersedes it, as `publish`
+    /// does). Such bytes are only in the image, so a read of them from the game's memory would miss them (`image_two_homes`). A writer
+    /// the history cannot order against the piece (another queue, no edge) does not cover it. Memory the history cannot compare is
+    /// not covered either. Cost: the image's own current pieces, and for each one that meets the range one index visit.
+    pub(super) fn image_holds_current(&self, image: vk::Image, lo: u64, hi: u64) -> bool {
+        let Some(id) = self.handles.get(&image) else { return false };
+        let Some(record) = self.images.get(id) else { return false };
+        record.versions.iter().filter_map(|version| self.versions.get(version)).flat_map(|record| &record.pieces).any(|piece| {
+            let Resource::Image { id: owner, .. } = piece.region.resource else { return false };
+            let Producer::Gpu { write, .. } = &piece.producer else { return false };
+            let bytes = piece.region.bytes;
+            let (start, end) = (bytes.base.max(lo), bytes.base.saturating_add(bytes.len).min(hi));
+            owner == *id && start < end
+                && self.uncovered_by_later(piece, write.declaration().op, GuestRange { base: start, len: end - start })
+        })
+    }
+
+    /// Whether some byte of `piece` within `bytes` has no later writer (in queue order after `op`) over its memory.
+    fn uncovered_by_later(&self, piece: &ResourceVersion, op: Operation, bytes: GuestRange) -> bool {
+        let Ok(run) = piece.backing.clip(bytes) else { return true };
+        let (domain, lo, hi) = physical(run);
+        let mut open = vec![(lo, hi)];
+        for id in self.candidates(run) {
+            for other in &self.versions[&id].pieces {
+                let Producer::Gpu { write, .. } = &other.producer else { continue };
+                if other.id == piece.id || !ordered_before(op, write.declaration().op) {
+                    continue;
+                }
+                match other.backing.overlaps(run) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) => return true,
+                }
+                let (other_domain, from, to) = physical(other.backing);
+                if other_domain != domain {
+                    continue;
+                }
+                open = open.into_iter().flat_map(|(x, y)| {
+                    let before = (x < from.min(y)).then_some((x, from.min(y)));
+                    let after = (to.max(x) < y).then_some((to.max(x), y));
+                    if from >= y || to <= x { vec![(x, y)] } else { before.into_iter().chain(after).collect() }
+                }).collect();
+            }
+        }
+        !open.is_empty()
+    }
+
     fn candidates(&self, backing: Backing) -> BTreeSet<VersionId> {
         let mut candidates = BTreeSet::new();
         self.current.visit(backing, |id| {
@@ -2713,6 +2761,53 @@ impl History {
 }
 
 #[cfg(test)]
+impl History {
+    /// A completed GPU write of `image` (queue 0) over 16 KiB of guest memory from `base`: registers the image and publishes one
+    /// color version, as another image of the frame that stored there would hold.
+    pub(super) fn fixture_image_write(&mut self, image: vk::Image, base: u64) {
+        use super::super::{compute::At, detile::SurfaceDesc, resource::{Store, Timeline}};
+        use ash::vk::Handle;
+        let native = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 56, width: 64, height: 64, levels: 1, slices: 1, linear_pitch: None,
+        }).unwrap();
+        let plane = GuestRange { base, len: native.size(1) };
+        let layout = Arc::new(ImageLayout {
+            format: vk::Format::R8G8B8A8_UNORM, aspect: vk::ImageAspectFlags::COLOR,
+            extent: vk::Extent3D { width: 64, height: 64, depth: 1 }, layers: 1, samples: 1,
+            stride: native.slice_size, plane, layout: Arc::new(native), metadata: Arc::from(Vec::new()),
+        });
+        let surface = Surface {
+            base, image, view: vk::ImageView::from_raw(image.as_raw()), format: layout.format, extent: layout.extent,
+            aspect: layout.aspect, image_aspect: layout.aspect,
+        };
+        let id = ResourceHistory::register(self, image, None, layout).unwrap();
+        self.bind_view(id, surface).unwrap();
+        let region = Region {
+            resource: Resource::Image { id, surface, span: Span { base, lo: 0, hi: 0, first: 0, count: 1 } },
+            bytes: plane, rect: None, z: None, samples: None,
+        };
+        let op = Operation {
+            at: At { queue: 0, submit: 1, packet: 4, seq: 1 },
+            batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0,
+        };
+        let backing = Backing {
+            allocation: 1, storage: Storage::Owned { bytes: plane, offset: 0, lifetime: 1 },
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 }, watch: 0,
+        };
+        let declaration = WriteDeclaration { op, output: 0, usage: Use::Color, reach: region, load: Coverage::None, overwrite: Coverage::Whole };
+        let mut writes = vec![RecordedWrite::fixture(declaration, backing,
+            Store { region, overwrite: Coverage::Whole, content: Content::Native, origin: None })];
+        ResourceHistory::publish(self, VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), &[], &mut Vec::new()).unwrap();
+    }
+
+    /// The id of one current version of `image` (the highest), for a test that links a copy to it.
+    pub(super) fn current_id_of(&self, image: vk::Image) -> Option<VersionId> {
+        let id = self.handles.get(&image)?;
+        self.images.get(id)?.versions.iter().copied().filter(|v| self.versions.get(v).is_some_and(|r| !r.pieces.is_empty())).max()
+    }
+}
+
+#[cfg(test)]
 mod n17fix_padding_tests {
     use super::*;
 
@@ -2838,6 +2933,53 @@ mod n18u5_order_tests {
         // Older than the published writer: refused, nothing changes.
         assert_eq!(publish(&mut history, op(0, 0), image, Use::Color), Err("resource_unordered_writers"));
         assert_eq!(newest(&history, buffer, reader), [(fourth, false)]);
+    }
+
+    /// Another image holds the bytes of a range only while nothing later covers them. A later write in queue order over all of them
+    /// (a buffer write, or a copy out of the image that keeps its source) leaves none; a later write over half leaves the other half;
+    /// a writer on another queue covers nothing. Must change nothing: no write, another image, memory outside, and a range the
+    /// image did not write answer no.
+    #[test]
+    fn n19int_two_homes_another_image_holds_bytes_until_a_later_writer_covers_them() {
+        let (mut history, image, buffer) = fixture();
+        let handle = vk::Image::from_raw(1);
+        let plane = image.bytes;
+        let (lo, hi) = (plane.base, plane.base + plane.len);
+        let half = plane.len / 2;
+        let holds = |history: &History, lo, hi| history.image_holds_current(handle, lo, hi);
+        assert!(!holds(&history, lo, hi), "nothing was written");
+        let first = publish(&mut history, op(0, 1), image, Use::Color).unwrap();
+        assert!(holds(&history, lo, hi));
+        assert!(holds(&history, lo + 64, lo + 128));
+        assert!(!holds(&history, hi, hi + 0x1000), "memory outside the image's write");
+        assert!(!holds(&history, lo.saturating_sub(0x1000), lo), "memory outside, below");
+        assert!(!history.image_holds_current(vk::Image::from_raw(9), lo, hi), "another image wrote nothing");
+        // A writer on another queue has no order against it and covers nothing (it is refused when published).
+        assert_eq!(publish(&mut history, op(1, 2), buffer, Use::Write), Err("resource_unordered_writers"));
+        assert!(holds(&history, lo, hi));
+        // A later buffer write over the first half: that half is no longer the image's, the second half still is.
+        let lower = Region { bytes: GuestRange { base: lo, len: half }, ..buffer };
+        publish(&mut history, op(0, 3), lower, Use::Write).unwrap();
+        assert!(!holds(&history, lo, lo + half));
+        assert!(holds(&history, lo, hi));
+        assert!(holds(&history, lo + half, hi));
+        // A later buffer write over the rest: nothing is left.
+        let upper = Region { bytes: GuestRange { base: lo + half, len: plane.len - half }, ..buffer };
+        publish(&mut history, op(0, 4), upper, Use::Write).unwrap();
+        assert!(!holds(&history, lo, hi));
+        // The image writes again after them: it holds the bytes again.
+        publish(&mut history, op(0, 5), image, Use::Color).unwrap();
+        assert!(holds(&history, lo, hi));
+        // A copy out of the image keeps its version current (the origin link), yet the later copy covers the bytes: no second home.
+        let mut copy = vec![RecordedWrite::fixture(
+            WriteDeclaration { op: op(0, 6), output: 0, usage: Use::TransferDst, reach: buffer, load: Coverage::None, overwrite: Coverage::Whole },
+            backing(buffer.bytes),
+            Store { region: buffer, overwrite: Coverage::Whole, content: Content::Plain, origin: history.current_id_of(handle) },
+        )];
+        let mut ids = Vec::new();
+        history.publish(VerifiedWrites::check(&mut copy, |_| unreachable!()).unwrap(), &[], &mut ids).unwrap();
+        assert!(!holds(&history, lo, hi), "the copy is later and covers every byte");
+        let _ = first;
     }
 
     /// Two versions over one cell (an origin link is the only way both stay current) pick the later writer; unordered ones give no answer.

@@ -506,12 +506,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !dense.meets_spans(bytes.base, end) {
             return Ok(SparseReach::Bound);
         }
-        if self.sparse.pending.as_ref().is_some_and(|pending| pending.waiting()) {
+        let range = dense.range();
+        let own = (range.base, range.base.saturating_add(range.len));
+        // Map work waiting for the store retakes a reach only when it meets this image's own span (`PendingMaps::waiting_over`, unit N22-KC2): the
+        // spans of a dense image change only by events in its own bytes, and work elsewhere leaves them as the store has them.
+        if self.sparse.pending.as_ref().is_some_and(|pending| pending.waiting_over(own.0, own.1)) {
             return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.dense_map_work_waits", bytes));
         }
         if let Some(lane) = self.sparse.lane.as_ref() {
-            let range = dense.range();
-            let own = (range.base, range.base.saturating_add(range.len));
             if !lane.with(|feed, _| feed.dense_map_current_over(log, own)) {
                 return Err(crate::gpu::native_frame::cpu_writes::map_changed("resident_reach.dense_map_moved_over_image", bytes));
             }
@@ -1622,12 +1624,21 @@ mod tests {
         fix.poll(Vec::new());
         fix.images.sparse.pending.as_ref().unwrap().take();
         assert_eq!(reach_of(&fix, fix.reach((0, 0))), device);
-        // Map work waiting for the store: a retake until it is taken.
-        fix.images.sparse.pending.as_ref().unwrap().push(vec![sparse::MapEvent { map_gen: 1, start: 0, end: 1 }], Vec::new());
+        // Map work waiting for the store over the image's own bytes: a retake until it is taken (N22-KC2: only work that meets the image's span).
+        let pending = fix.images.sparse.pending.as_ref().unwrap();
+        pending.push(vec![sparse::MapEvent { map_gen: 1, start: first.0 + 0x10, end: first.0 + 0x20 }], Vec::new());
         assert_eq!(reach_of(&fix, fix.reach((0, 0))), Err("cpu_write_mapping_changed"));
         assert_eq!(reach_of(&fix, fix.reach((1, 0))), Ok(SparseReach::Bound), "and a reach no span meets is still bound");
         fix.images.sparse.pending.as_ref().unwrap().take();
         assert_eq!(reach_of(&fix, fix.reach((0, 0))), device);
+        // Must change nothing else: work waiting elsewhere in the game's memory (an event far from the image, a change of another sparse image)
+        // leaves the record as the store has it. The reach is the device value, not a retake.
+        let far = V + 0x1000_0000;
+        let pending = fix.images.sparse.pending.as_ref().unwrap();
+        pending.push(vec![sparse::MapEvent { map_gen: 1, start: far, end: far + 0x1000 }], Vec::new());
+        assert!(pending.waiting(), "work waits");
+        assert_eq!(reach_of(&fix, fix.reach((0, 0))), device, "work elsewhere is no retake");
+        fix.images.sparse.pending.as_ref().unwrap().take();
         // No feed at all: the spans stand.
         fix.log.change(fix.tiles[3].1.0 + 0x10, fix.tiles[3].1.0 + 0x20);
         fix.images.sparse.lane = None;

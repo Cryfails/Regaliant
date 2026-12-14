@@ -40,6 +40,7 @@ use super::alias::Marks;
 use super::super::issue::allwhy::what_if::wifimg as w;
 use rdna::seal::{Evaluation, EvaluationPolicy, Off as SealOff};
 use super::super::issue::allwhy::what_if::wifdraw::DrawRule;
+use super::super::resource::{Coverage, Resource as NativeResource, WriteDeclaration};
 
 const REFILL_PREFLIGHT: DrawRule = DrawRule::new("draw.target.refill_plan", "-", "Vulkan copy and image usage; ordered refill and overwrite ledger");
 
@@ -1742,8 +1743,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let mut plan = Plan { alias_only_sync, ..Plan::default() };
         if composing.is_none() && self.retirement.live_retire && !D::SAVED_REPLAY
             && e.format == vk::Format::R32_UINT && e.aspect == vk::ImageAspectFlags::COLOR
-            && e.samples == 1 && !e.compressed() && !e.volume && !e.incomplete && !e.stale
-            && e.image != vk::Image::null() && e.sparse.is_none() && e.dense.is_none()
+            && e.samples == 1 && !e.compressed() && !e.volume && !e.stale
+            && e.image != vk::Image::null()
             && layout.elem_log2 == 2 && !layout.repack && !want.is_empty()
         {
             for &(level, layer) in &want {
@@ -1880,6 +1881,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(image) = plan.fill_image {
             let entry = self.active.surfaces.get(&base).filter(|e| e.image == image)
                 .ok_or(name::IMAGE_TWO_HOMES)?;
+            io.rec.image_use(image, entry.aspect, Use::TransferDst);
+            let cmd = io.rec.cmd();
+            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
+                return Err(why);
+            }
+            // Acquiring a recording can split the batch. Check every fill
+            // in the actual recording before issuing any of the clears.
             let mut clears: Vec<(vk::ImageSubresourceRange, u32)> = Vec::new();
             for cell in &plan.cells {
                 let word = self.refill_native_word(io.arena, entry, cell).ok_or(name::IMAGE_TWO_HOMES)?;
@@ -1894,11 +1902,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         base_array_layer: cell.layer, layer_count: 1,
                     }, word));
                 }
-            }
-            io.rec.image_use(image, entry.aspect, Use::TransferDst);
-            let cmd = io.rec.cmd();
-            if let Some(why) = io.rec.failed().or_else(|| (cmd == vk::CommandBuffer::null()).then_some(name::IMAGE_MEMORY_WRITE_NOT_APPLIED)) {
-                return Err(why);
             }
             for (range, word) in clears {
                 io.rec.clear_color_image(cmd, image, range, vk::ClearColorValue { uint32: [word, 0, 0, 0] });
@@ -1985,8 +1988,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let (base, _) = entry.range?;
         let layout = entry.layout.as_ref().ok()?;
         if entry.format != vk::Format::R32_UINT || entry.aspect != vk::ImageAspectFlags::COLOR
-            || entry.samples != 1 || entry.compressed() || entry.volume || entry.incomplete || entry.stale
-            || entry.sparse.is_some() || entry.dense.is_some() || layout.elem_log2 != 2 || layout.repack
+            || entry.samples != 1 || entry.compressed() || entry.volume || entry.stale
+            || entry.image == vk::Image::null() || layout.elem_log2 != 2 || layout.repack
         {
             return None;
         }
@@ -1999,7 +2002,15 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if mip.tail.is_some() || mip.texel_w != mip.width || mip.texel_h != mip.height {
             return None;
         }
-        self.refill_clear_word(arena, GuestRange { base: lo, len: hi.checked_sub(lo)? })
+        let bytes = GuestRange { base: lo, len: hi.checked_sub(lo)? };
+        if entry.sparse.is_some() || entry.dense.is_some() {
+            // The shared residency proof covers a full layer at mip zero.
+            // A sparse clear cannot establish contents for unbound units.
+            if cell.level != 0 || self.mapped_cell_epoch(arena, entry, base, cell.layer, bytes, None).ok().flatten().is_none() {
+                return None;
+            }
+        }
+        self.refill_clear_word(arena, bytes)
     }
 
     /// The recording half of a refill, shared by the cell refill (`refill_run`) and the stencil plane's (`heldstencil.rs`): the device detile
@@ -2314,6 +2325,50 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.refill_stencil_owed(io, base)?;
         let result = self.refill_view_for_draw(evaluation, io, base, (level, level), layers, target);
         rdna::consume_decision!(P, evaluation, "draw.target.refill_result.consume", result)
+    }
+
+    /// Bind-time only. The caller supplies the reserved, command-time color
+    /// output after proving coverage and resolving the target's incarnation.
+    /// Debt stays until the recorded store publishes its complete coverage.
+    pub(super) fn refill_for_draw_target_with_overwrite<P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>,
+        io: &mut Io<'_>, base: u64, level: u32, layers: (u32, u32), target: Option<(u8, &mut Visit<'_>)>,
+        output: Option<&WriteDeclaration>,
+    ) -> Result<(), &'static str> {
+        if let Some(output) = output.filter(|out| out.op.at.cmd() == self.contents.ledger.cmd && out.op.recording == io.rec.recording())
+            && self.attachment_replaces_refill(base, level, layers, output)
+        {
+            if let Some(w) = self.refills.refill.watch.as_mut() {
+                w.push(RefillUse::Target { base, level, layers });
+            }
+            return Ok(());
+        }
+        self.refill_for_draw_target(evaluation, io, base, level, layers, target)
+    }
+
+    fn attachment_replaces_refill(&self, base: u64, level: u32, layers: (u32, u32), output: &WriteDeclaration) -> bool {
+        let Some(entry) = self.active.surfaces.get(&base) else { return false };
+        let NativeResource::Image { surface, span, .. } = output.reach.resource else { return false };
+        let Some(last) = layers.0.checked_add(layers.1).and_then(|end| end.checked_sub(1)) else { return false };
+        if output.usage != Use::Color || output.load != Coverage::None || output.validate().is_err()
+            || entry.volume || entry.aspect != vk::ImageAspectFlags::COLOR || level >= entry.levels
+            || surface.image != entry.image || surface.format != entry.format || surface.base != base
+            || (span.lo, span.hi, span.first, span.count) != (level, level, layers.0, layers.1)
+            || layers.1 == 0 || last >= entry.layers
+            || output.reach.z.is_some() || output.reach.samples.is_some()
+        {
+            return false;
+        }
+        let extent = ((entry.width >> level).max(1), (entry.height >> level).max(1));
+        let rect = (0, 0, extent.0, extent.1);
+        if (surface.extent.width, surface.extent.height, surface.extent.depth) != (extent.0, extent.1, 1)
+            || output.reach.rect.is_some_and(|area| area != rect)
+            || !matches!(output.overwrite, Coverage::Whole) && output.overwrite != (Coverage::Texels { rect, extent })
+        {
+            return false;
+        }
+        let Some((start, _)) = entry.cell_span(level, layers.0) else { return false };
+        let Some((_, end)) = entry.cell_span(level, last) else { return false };
+        output.reach.bytes.base == start && end.checked_sub(start) == Some(output.reach.bytes.len)
     }
 
     /// Whether the cells of the view `levels`, `layers` of the image at `base` are owed (a pure test of what `refill_plan` would

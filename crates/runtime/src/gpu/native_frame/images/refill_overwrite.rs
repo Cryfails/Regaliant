@@ -13,8 +13,9 @@
 //! Two calls, both by the dispatch lane (`compute.rs`), for a storage resource its code only stores to (`Resource::written`, not `read`, not
 //! `atomic`: an image atomic is a read-modify-write of the old bytes, and a resource that loads reads them): `refill_overwrite` before the
 //! resource is bound arms the cells for that one bind (`Refill::armed`, taken by `refill_for_texture`), `refill_overwritten` after the dispatch is
-//! recorded drops their marks. A dispatch refused between the two leaves the marks owed. Not covered, left to the ordinary path (served or
-//! refused by name): a volume, a depth or stencil image, a level past the image's, a view the T# decode refuses, a cell a rectangle covers in
+//! recorded drops their marks. A dispatch refused between the two leaves the marks owed. A volume mip is one refill cell. A 3D proof
+//! names absolute Z slices and must cover every slice. Not covered, left to the ordinary path (served or refused by name):
+//! a depth or stencil image, a level past the image's, a view the T# decode refuses, a cell a rectangle covers in
 //! part, a dispatch the store proof proves nothing of (an indirect launch, a start offset, a store it has no rule for).
 //!
 //! Cost. Per dispatch image bind: one emptiness test while nothing is marked; else one T# decode and one lookup of the image's record, and only
@@ -66,6 +67,28 @@ pub(in crate::gpu::native_frame::images) fn covered_layers_with<const OBSERVE: b
         .collect()
 }
 
+type OverwriteShape = ((u32, u32), Option<u32>);
+
+fn covers_volume(extent: (u32, u32), depth: u32, mut rects: Vec<(u32, CoverRect)>) -> bool {
+    if rects.len() < depth as usize {
+        return false;
+    }
+    rects.sort_unstable_by_key(|&(z, _)| z);
+    let mut slices = rects.chunk_by(|a, b| a.0 == b.0);
+    for z in 0..depth {
+        let Some(slice) = slices.next().filter(|slice| slice[0].0 == z) else { return false };
+        let cover = slice.iter().fold(None, |cover, &(_, rect)| Cover::with(cover, &Must::Rect { rect, extent }));
+        if !cover.as_ref().is_some_and(Cover::is_full) {
+            return false;
+        }
+    }
+    depth != 0 && slices.next().is_none()
+}
+
+fn volume_depth(entry: &Entry, level: u32) -> Option<u32> {
+    (entry.volume && level < entry.levels).then(|| (entry.depth >> level).max(1))
+}
+
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// The level extent of the cells of the image at `base` a dispatch can overwrite whole: None for a volume, a depth or stencil image or a level the
     /// image does not have (their cells are served or refused as before).
@@ -77,14 +100,21 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn refill_overwrite_extent_with<const OBSERVE: bool>(
         &self, base: u64, level: u32, decide: &mut impl FnMut(&'static str, bool),
     ) -> Option<(u32, u32)> {
+        let (extent, depth) = self.refill_overwrite_shape::<OBSERVE>(base, level, decide)?;
+        if depth.is_some() {
+            if OBSERVE { decide("refill_extent_volume", false); }
+            return None;
+        }
+        Some(extent)
+    }
+
+    fn refill_overwrite_shape<const OBSERVE: bool>(
+        &self, base: u64, level: u32, decide: &mut impl FnMut(&'static str, bool),
+    ) -> Option<OverwriteShape> {
         let Some(e) = self.active.surfaces.get(&base) else {
             if OBSERVE { decide("refill_extent_image_absent", false); }
             return None;
         };
-        if e.volume {
-            if OBSERVE { decide("refill_extent_volume", false); }
-            return None;
-        }
         if vkformat::is_depth_stencil(e.format) {
             if OBSERVE { decide("refill_extent_depth_stencil", false); }
             return None;
@@ -93,8 +123,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if OBSERVE { decide("refill_extent_mip_outside_chain", false); }
             return None;
         }
-        if OBSERVE { decide("refill_extent_mip_in_chain", true); }
-        Some(((e.width >> level).max(1), (e.height >> level).max(1)))
+        if OBSERVE && !e.volume { decide("refill_extent_mip_in_chain", true); }
+        Some((((e.width >> level).max(1), (e.height >> level).max(1)), volume_depth(e, level)))
     }
 
     /// Before binding a write-only image, arm only the owed cells it overwrites whole.
@@ -130,7 +160,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if OBSERVE { decide("refill_arm_view_not_owed", false); }
             return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.arm_current", None);
         }
-        let Some(extent) = self.refill_overwrite_extent_with::<OBSERVE>(base, lo, decide) else {
+        let shape = self.refill_overwrite_shape::<OBSERVE>(base, lo, decide).filter(|&(_, depth)| {
+            let Some(depth) = depth else { return tsharp[3] >> 28 != 10 };
+            let e = &self.active.surfaces[&base];
+            let uses = ImageUses { store: true, ..ImageUses::default() };
+            texture_spec_view(tsharp, self.texture_decode.lax_unread, uses, true)
+                .is_ok_and(|s| s.dim == Dim::D3 && s.slices == (0, 0)
+                    && (s.t.width, s.t.height, s.format, s.t.sw_mode) == (e.width, e.height, e.format, e.sw_mode)
+                    && (s.depth >> lo).max(1) == depth)
+        });
+        let Some((extent, _)) = shape else {
             return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.arm_no_extent", None);
         };
         if OBSERVE { decide("refill_arm_request", true); }
@@ -151,6 +190,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         decide: &mut impl FnMut(&'static str, bool), evaluation: &mut rdna::seal::Evaluation<'_, P>,
     ) {
         let Some((base, lo, layers, extent)) = self.arm_request::<OBSERVE, P>(tsharp, decide, evaluation) else { return };
+        if let Some(depth) = self.active.surfaces.get(&base).and_then(|entry| volume_depth(entry, lo)) {
+            if covers_volume(extent, depth, rects()) {
+                self.refills.refill.armed.push((base, lo, 0));
+            }
+            return;
+        }
         let (first, count) = (layers.0, layers.1.max(1));
         let cells = covered_layers_with::<OBSERVE>(extent, &rects(), decide).into_iter().filter_map(|y| {
             let in_view = y >= first && y - first < count;
@@ -186,7 +231,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if OBSERVE { decide("refill_done_image_not_owed", false); }
             return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.done_current", None);
         }
-        let Some(extent) = self.refill_overwrite_extent_with::<OBSERVE>(base, level, decide) else {
+        let Some((extent, _)) = self.refill_overwrite_shape::<OBSERVE>(base, level, decide) else {
             return rdna::decide!(P, evaluation, "wifcomp.overwrite.request.done_no_extent", None);
         };
         if OBSERVE { decide("refill_done_request", true); }
@@ -207,6 +252,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         decide: &mut impl FnMut(&'static str, bool), evaluation: &mut rdna::seal::Evaluation<'_, P>,
     ) {
         let Some(extent) = self.done_request::<OBSERVE, P>(base, level, decide, evaluation) else { return };
+        if let Some(depth) = self.active.surfaces.get(&base).and_then(|entry| volume_depth(entry, level)) {
+            if covers_volume(extent, depth, rects()) {
+                self.refill_cleared(base, level, level, (0, 1));
+            }
+            return;
+        }
         for y in covered_layers_with::<OBSERVE>(extent, &rects(), decide) {
             self.refill_cleared(base, level, level, (y, 1));
         }

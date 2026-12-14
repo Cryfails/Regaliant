@@ -2,7 +2,7 @@ use crate::gpu::native_frame::{
     compute::{At, GuestRange},
     images::{ImageCensusOnly, NativeImages},
     issue::seam::{
-        Arena, BufRef, Io, RangeMark, Surface, Use,
+        Arena, BufRef, Io, RangeMark, Span, Surface, Use,
         fakes::{HoleList, NoteRecorder, OneRun},
     },
     resource::*,
@@ -63,6 +63,90 @@ fn handoff_64_kib_missing_backing() {
 #[test]
 fn four_layer_fill() {
     NativeImages::<ImageCensusOnly>::package_c_four_layer_fill();
+}
+
+#[test]
+fn fog_volume_refill() {
+    // C consumes the slice coverage emitted by I. The saved title, 1-1 and
+    // 4-2 launches all use groups 5x3x9 and local size 8x8x1. The guard clips
+    // the rounded-up Y to 23. Both store branches cover the same output,
+    // including the title's empty media list.
+    let full: Vec<_> = (0..9).map(|z| (z, (0, 0, 40, 23))).collect();
+    let shortened = full[..8].to_vec();
+    let mut uncovered = full.clone();
+    uncovered[7].1.3 -= 1;
+    NativeImages::<ImageCensusOnly>::package_c_volume_refill(full, shortened, uncovered);
+}
+
+#[test]
+fn partial_color_coverage_refill() {
+    // G proves the actual draw coverage and D selects the lifetime. These
+    // exercise the refill gate over each old allocation geometry.
+    for fog in [true, false] {
+        NativeImages::<ImageCensusOnly>::package_c_attachment_refill(fog);
+    }
+}
+
+#[test]
+fn gap_saved_gameplay_chain_depth_refill() {
+    // The capture must supply a current version per plane and layer. Here
+    // we check the C consumer. M's end-to-end fixture must use actual
+    // recorded depth producers and I/J's ordered downstream dispatches.
+    let base = 0x10c7880000;
+    let stride = 1024 * 1024 * 4;
+    let surface = Surface {
+        base, image: vk::Image::from_raw(10), view: vk::ImageView::from_raw(11),
+        format: vk::Format::D32_SFLOAT,
+        extent: vk::Extent3D { width: 1024, height: 1024, depth: 1 },
+        aspect: vk::ImageAspectFlags::DEPTH, image_aspect: vk::ImageAspectFlags::DEPTH,
+    };
+    let id = ImageId { logical: 1, incarnation: 2 };
+    for layer in 0..80 {
+        let bytes = GuestRange { base: base + stride * u64::from(layer), len: stride };
+        let span = Span { base, lo: 0, hi: 0, first: layer, count: 1 };
+        let request = Region {
+            resource: Resource::Image { id, surface, span },
+            bytes, rect: None, z: None, samples: None,
+        };
+        let (mut history, mut aliases, _) = buffer_fixture();
+        aliases.backing.storage = Storage::Owned { bytes, offset: 0, lifetime: 1 };
+        history.version.backing = aliases.backing;
+        history.version.region = Region {
+            resource: Resource::Image { id, surface: Surface { view: vk::ImageView::from_raw(15), ..surface },
+                span: Span { first: 0, count: 80, ..span } },
+            ..request
+        };
+        history.version.content = Content::Native;
+        history.identity = Some((surface, id));
+        let history = std::cell::RefCell::new(history);
+        let with_history = |visit: &mut dyn FnMut(&mut dyn ResourceHistory) -> Result<(), &'static str>| {
+            visit(&mut *history.borrow_mut())
+        };
+        let with_aliases =
+            |visit: &mut dyn FnMut(&dyn AliasInvalidation) -> Result<(), &'static str>| visit(&aliases);
+        let arena = OneRun { base, bytes: Vec::new(), save_holes: Vec::new() };
+        let planner = NativeImages::<ImageCensusOnly>::transfer_planner(&with_history, &with_aliases, &NoMetadata, None);
+        let access = Access::Gpu { op: operation(), usage: Use::Read };
+        let mut pieces = Vec::new();
+        planner.plan(&arena, request, access, &mut pieces).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].decision, ViewDecision::Compatible);
+        if layer == 48 {
+            history.borrow_mut().missing = Some("read_before_write");
+            assert_eq!(planner.plan(&arena, request, access, &mut pieces), Err("read_before_write"));
+            let mut old = history.borrow_mut();
+            old.missing = None;
+            old.version.region.resource = Resource::Image {
+                id: ImageId { logical: 2, incarnation: 1 },
+                surface: Surface { format: vk::Format::R32_UINT, aspect: vk::ImageAspectFlags::COLOR,
+                    image_aspect: vk::ImageAspectFlags::COLOR, image: vk::Image::from_raw(12), ..surface },
+                span,
+            };
+            drop(old);
+            assert_eq!(planner.plan(&arena, request, access, &mut pieces), Err("target_depth_storage_changed"));
+            assert_eq!(pieces.len(), 1);
+        }
+    }
 }
 
 /// Read the actual last game writes across metadata boundaries. Refuse absent, stale and partially replaced bytes.
@@ -136,6 +220,8 @@ fn buffer_fixture() -> (History, Resident, Region) {
             origin: None,
         },
         retained: None,
+        identity: None,
+        missing: None,
     };
     (
         history,
@@ -190,6 +276,8 @@ impl AliasInvalidation for Resident {
 struct History {
     version: ResourceVersion,
     retained: Option<(VersionId, Batch)>,
+    identity: Option<(Surface, ImageId)>,
+    missing: Option<&'static str>,
 }
 
 impl ResourceHistory for History {
@@ -201,7 +289,7 @@ impl ResourceHistory for History {
         visit: &mut dyn FnMut(Region, Evidence<'_>) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         assert_eq!(runs, &[self.version.backing.clip(request.bytes)?]);
-        visit(request, Evidence::Version(&self.version))
+        visit(request, self.missing.map_or(Evidence::Version(&self.version), Evidence::Missing))
     }
     fn revalidate(
         &self,
@@ -226,8 +314,8 @@ impl ResourceHistory for History {
     ) -> Result<ImageId, &'static str> {
         unreachable!()
     }
-    fn identity(&self, _: Surface) -> Result<ImageId, &'static str> {
-        unreachable!()
+    fn identity(&self, surface: Surface) -> Result<ImageId, &'static str> {
+        self.identity.filter(|&(current, _)| surface == current).map(|(_, id)| id).ok_or("resource_transfer_stale")
     }
     fn layout(&self, _: ImageId, _: vk::ImageAspectFlags) -> Result<&ImageLayout, &'static str> {
         unreachable!()

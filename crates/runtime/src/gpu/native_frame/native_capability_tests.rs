@@ -8,6 +8,10 @@ use crate::gpu::{
 };
 use ash::vk;
 
+#[cfg(test)]
+#[path = "native_pc15_fixtures/mod.rs"]
+mod native_pc15_fixtures;
+
 #[test]
 fn native_v_capability_vk_creation_and_digest_share_the_feature_chain() {
     let source = include_str!("../vk/mod.rs");

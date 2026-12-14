@@ -2136,6 +2136,7 @@ pub(super) const COLOR_CLEAR_CHANGED: &str = "color_attachment_clear_changed_bef
 pub(super) const COLOR_CLEAR_QUEUE: &str = "color_attachment_clear_graphics_queue";
 
 use crate::gpu::native_frame::resource as recorded;
+use super::super::draw::color_pass::{AttachmentReplacement, attachment_store_bytes};
 
 /// A detached attachment and its exact output declaration. The draw reserves
 /// these runs, records all exports and publishes its receipt set together.
@@ -2233,7 +2234,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(in crate::gpu::native_frame) fn bind_proved_color_output(
         &mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>,
-        op: recorded::Operation, proof: super::super::draw::color_pass::AttachmentReplacement,
+        op: recorded::Operation, proof: AttachmentReplacement,
     ) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
         use recorded::Resource;
         if let Some(staged) = self.stage_color_replacement(io.arena, regs, slot, op, Must::Whole)? {
@@ -2257,17 +2258,13 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         let target = target_description::<false>(regs, Some(slot), &[], None)?;
-        let current = self.active.surfaces.get(&target.base).filter(|entry| {
+        let compatible = self.active.surfaces.get(&target.base).is_some_and(|entry| {
             family_of(entry) == bind_family(&target) && entry.layers == target.layers
         });
-        let output = current.and_then(|entry| {
-            let (id, surface) = self.contents.ledger.history.registered_surface(entry.image, vk::ImageAspectFlags::COLOR)?;
-            let layout = self.image_content_history().layout(id, surface.aspect).ok()?;
-            proof.declaration(op, id, layout, surface).ok()
-        });
-        let (surface, clear) = match output {
-            Some(output) => self.bind_color_with_output(io, regs, slot, begin, &output)?,
-            None => self.bind_color(io, regs, slot, begin)?,
+        let (surface, clear) = if compatible {
+            self.bind_color_with_output(io, regs, slot, begin, op, proof)?
+        } else {
+            self.bind_color(io, regs, slot, begin)?
         };
         Ok((self.register_bound_surface(surface)?, clear))
     }
@@ -2334,12 +2331,32 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // operation in the same recording can verify the new versions.
         let result = declaration.op.ordinal.checked_add(1).ok_or("color_attachment_receipt_missing").and_then(|ordinal| {
             let reader = Access::Gpu { op: recorded::Operation { ordinal, ..declaration.op }, usage: Use::Read };
-            self.image_content_history().inspect_image(declaration.reach, &backing, reader, Some(published), &mut |_, version| {
+            let history = self.image_content_history();
+            let Resource::Image { id, .. } = declaration.reach.resource else { unreachable!() };
+            let layout = history.layout(id, surface.aspect)?;
+            let accept = |version: &recorded::ResourceVersion| {
+                if !published.contains(&version.id) {
+                    return Err("color_attachment_receipt_missing");
+                }
                 match &version.producer {
                     recorded::Producer::Gpu { write, .. } if *write.declaration() == declaration => Ok(()),
                     _ => Err("color_attachment_receipt_missing"),
                 }
-            })
+            };
+            if let Some(occupied) = attachment_store_bytes(layout, declaration.reach)? {
+                for bytes in occupied {
+                    history.inspect(recorded::Region { bytes, ..declaration.reach }, &backing, reader, &mut |_, evidence| {
+                        match evidence {
+                            recorded::Evidence::Version(version) => accept(version),
+                            recorded::Evidence::Missing(why) => Err(why),
+                            recorded::Evidence::Blocked(_) => Err("color_attachment_receipt_missing"),
+                        }
+                    })?;
+                }
+                Ok(())
+            } else {
+                history.inspect_image(declaration.reach, &backing, reader, Some(published), &mut |_, version| accept(version))
+            }
         });
         if let Err(why) = result {
             self.bury(entry);
@@ -2353,7 +2370,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.note_compression(base, true);
         }
         self.remember(surface, true);
-        self.mark_written_cover_with(base, span.lo, span.hi, (span.first, span.count), Must::Whole, true);
+        let extent = (surface.extent.width, surface.extent.height);
+        let rect = (0, 0, extent.0, extent.1);
+        self.mark_written_cover_with(base, span.lo, span.hi, (span.first, span.count), Must::Rect { rect, extent }, true);
         Ok(())
     }
 
@@ -2369,9 +2388,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     pub(crate) fn bind_color_with_output(
         &mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>,
-        output: &recorded::WriteDeclaration,
+        op: recorded::Operation, output: AttachmentReplacement,
     ) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
-        self.finish_color_bind::<false, _>(&mut Evaluation::off(), io, regs, slot, begin, None, Some(output))
+        self.finish_color_bind::<false, _>(&mut Evaluation::off(), io, regs, slot, begin, None, Some((op, output)))
     }
 
     pub(super) fn bind_color_with<const WHAT_IF: bool>(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>, mut shadow: Option<&mut Visit<'_>>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
@@ -2447,7 +2466,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn finish_color_bind<const WHAT_IF: bool, P: EvaluationPolicy>(&mut self, evaluation: &mut Evaluation<'_, P>,
         io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>, mut shadow: Option<&mut Visit<'_>>,
-        output: Option<&recorded::WriteDeclaration>,
+        output: Option<(recorded::Operation, AttachmentReplacement)>,
     ) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
         let stand_before = if D::ENABLED { self.stand.notes.len() } else { 0 };
         let description = target_description::<false>(regs, Some(slot), &[], None);
@@ -2584,13 +2603,19 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         {
             self.register_bound_surface(surface)?;
         }
+        let output = output.and_then(|(op, proof)| {
+            // The last registered view of this image may belong to a sampler
+            // or another mip. The attachment declaration uses the actual bind.
+            let surface = self.register_bound_surface(surface).ok()?;
+            let history = self.image_content_history();
+            let id = history.identity(surface).ok()?;
+            let layout = history.layout(id, surface.aspect).ok()?;
+            let output = proof.declaration(op, id, layout, surface).ok()?;
+            let recorded::Resource::Image { span, .. } = output.reach.resource else { return None };
+            (output.output == slot && span.lo == target.mip && (span.first, span.count) == layers).then_some(output)
+        });
         let refill = if let Some(output) = output {
-            match output.reach.resource {
-                recorded::Resource::Image { surface: declared, span, .. }
-                    if declared == surface && output.output == slot && span.lo == target.mip
-                        && (span.first, span.count) == layers => self.refill_color_declaration(io, output),
-                _ => Err("color_attachment_declaration_changed"),
-            }
+            self.refill_color_declaration(io, &output)
         } else {
             self.target_refill::<WHAT_IF>(io, surface.base, target.mip, layers, slot as u8, shadow)
         };

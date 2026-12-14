@@ -45,7 +45,8 @@ impl AttachmentReplacement {
         if op.at != self.at || surface.base != target.base || surface.format != target.format
             || surface.aspect != ash::vk::ImageAspectFlags::COLOR || surface.image_aspect != surface.aspect
             || (surface.extent.width, surface.extent.height, surface.extent.depth) != (target.width, target.height, 1)
-            || layout.layout.thick.is_some()
+            || target.volume || target.swz != 0 || layout.layout.thick.is_some()
+            || layout.format != target.format || layout.samples != 1
         {
             return Err("draw_attachment_replacement_changed");
         }
@@ -76,13 +77,103 @@ thread_local! {
 pub(in crate::gpu::native_frame) fn attachment_replacement(regs: &Regs, slot: u32) -> Option<AttachmentReplacement> {
     ATTACHMENT_REPLACEMENT.with(|current| {
         let mut scope = current.get()?;
-        if !std::ptr::eq(scope.regs, regs) || slot != u32::from(scope.proof.target.slot) {
+        if !std::ptr::eq(scope.regs, regs) || slot != u32::from(scope.proof.target.slot)
+            || super::targets::ctx(regs, 0x2880c) & (1 << 6) != 0
+        {
             return None;
         }
         scope.used = true;
         current.set(Some(scope));
         Some(scope.proof)
     })
+}
+
+/// Guest byte intervals occupied by the texels of a single-sample color
+/// store. The caller still reserves the full backing of the declared cell.
+/// This is for physical alias cuts, where allocation padding has no store.
+/// Unsupported layouts retain their existing bounds and must be handled by
+/// the caller's conservative alias path.
+pub(in crate::gpu::native_frame) fn attachment_store_bytes(
+    layout: &ImageLayout, region: Region,
+) -> Result<Option<Vec<super::GuestRange>>, &'static str> {
+    let Resource::Image { surface, span, .. } = region.resource else { return Ok(None) };
+    let tiled = &layout.layout;
+    if surface.aspect != ash::vk::ImageAspectFlags::COLOR || layout.aspect != surface.aspect
+        || layout.format != surface.format || layout.samples != 1 || span.lo != span.hi
+        || span.count != 1 || span.first >= layout.layers || region.z.is_some() || region.samples.is_some()
+        || tiled.thick.is_some() || tiled.msaa.is_some() || layout.stride != tiled.slice_size
+    {
+        return Ok(None);
+    }
+    let level = span.lo as usize;
+    let bad = "draw_write_layout_unproven";
+    let mip = tiled.mips.get(level).ok_or(bad)?;
+    if mip.tail.is_some() || (mip.width, mip.height) != (mip.texel_w, mip.texel_h) {
+        return Ok(None);
+    }
+    let whole = (0, 0, mip.width, mip.height);
+    let (left, top, right, bottom) = region.rect.unwrap_or(whole);
+    if left >= right || top >= bottom || right > mip.width || bottom > mip.height {
+        return Err(bad);
+    }
+    let elem = 1u64.checked_shl(tiled.elem_log2).ok_or(bad)?;
+    let end = checked_end(region.bytes)?;
+    let mut runs = Vec::<super::GuestRange>::new();
+    let mut add = |lo: u64, len: u64| {
+        let start = layout.plane.base.checked_add(lo).ok_or(bad)?;
+        let lo = start.max(region.bytes.base);
+        let hi = start.checked_add(len).ok_or(bad)?.min(end);
+        if lo < hi {
+            if let Some(prior) = runs.last_mut().filter(|prior| prior.base + prior.len == lo) {
+                prior.len = hi - prior.base;
+            } else {
+                runs.push(super::GuestRange { base: lo, len: hi - lo });
+            }
+        }
+        Ok::<_, &'static str>(())
+    };
+    if tiled.linear {
+        if left == 0 && right == mip.pitch {
+            add(tiled.offset(level, span.first, left, top), u64::from(bottom - top) * u64::from(right) * elem)?;
+        } else {
+            for y in top..bottom {
+                add(tiled.offset(level, span.first, left, y), u64::from(right - left) * elem)?;
+            }
+        }
+    } else {
+        let (bw, bh) = (tiled.block_w, tiled.block_h);
+        let block = 1u64.checked_shl(tiled.block_log2).ok_or(bad)?;
+        if bw == 0 || bh == 0 || u64::from(bw) * u64::from(bh) * elem != block {
+            return Ok(None);
+        }
+        let layer = u64::from(span.first).checked_mul(layout.stride).and_then(|at| at.checked_add(mip.offset)).ok_or(bad)?;
+        let pitch = u64::from(mip.pitch / bw);
+        let mut offsets = Vec::new();
+        for row in top / bh..bottom.div_ceil(bh) {
+            for col in left / bw..right.div_ceil(bw) {
+                let (x, y) = (col * bw, row * bh);
+                let (x0, y0, x1, y1) = (left.max(x), top.max(y), right.min(x + bw), bottom.min(y + bh));
+                let base = layer + (u64::from(row) * pitch + u64::from(col)) * block;
+                let start = layout.plane.base.checked_add(base).ok_or(bad)?;
+                if start >= end || start.checked_add(block).ok_or(bad)? <= region.bytes.base {
+                    continue;
+                }
+                if (x0, y0, x1, y1) == (x, y, x + bw, y + bh) {
+                    add(base, block)?;
+                    continue;
+                }
+                // Only edge tiles need element addressing. Full tiles add a
+                // single interval and adjacent intervals merge as we go.
+                offsets.clear();
+                offsets.extend((y0..y1).flat_map(|y| (x0..x1).map(move |x| tiled.offset(level, span.first, x, y))));
+                offsets.sort_unstable();
+                for &offset in &offsets {
+                    add(offset, elem)?;
+                }
+            }
+        }
+    }
+    Ok(Some(runs))
 }
 
 pub(super) fn bind_replacement<T>(regs: &Regs, at: At, target: super::targets::ColorTarget, bind: impl FnOnce() -> T) -> (T, bool) {
@@ -1185,6 +1276,75 @@ pub(in crate::gpu::native_frame) fn seal_color_load_fixtures() -> rdna::seal::Wi
 mod tests {
     use super::*;
     use ash::vk::{self, Handle};
+
+    #[test]
+    fn n16f_color_handoff_distinguishes_fog_stores_from_tile_padding() {
+        use super::super::super::detile::{NativeLayout, SurfaceDesc};
+        let fog = NativeLayout::for_game(&SurfaceDesc { sw_mode: 9, format: 22, width: 27, height: 15,
+            levels: 1, slices: 1, linear_pitch: None }).unwrap();
+        let base = 0x10cbaf0000;
+        let plane = super::super::GuestRange { base, len: fog.slice_size };
+        let extent = vk::Extent3D { width: 27, height: 15, depth: 1 };
+        let format = vk::Format::R32_UINT;
+        let aspect = vk::ImageAspectFlags::COLOR;
+        let layout = ImageLayout { format, aspect, extent, layers: 1, samples: 1,
+            stride: fog.slice_size, plane, layout: std::sync::Arc::new(fog), metadata: [].into() };
+        let surface = Surface { base, image: vk::Image::from_raw(7), view: vk::ImageView::from_raw(8),
+            format, aspect, image_aspect: aspect, extent };
+        let id = ImageId { logical: 1, incarnation: 1 };
+        let cell = super::super::super::ranges::image_cell(id, &layout, surface, 0, 0).unwrap();
+        assert_eq!(cell.bytes.len, 0x10000);
+        let check = |rect, bytes| {
+            let actual = attachment_store_bytes(&layout, Region { rect, bytes, ..cell }).unwrap().unwrap();
+            let mut occupied = vec![false; cell.bytes.len as usize];
+            let (x0, y0, x1, y1) = rect.unwrap_or((0, 0, 27, 15));
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let offset = layout.layout.offset(0, 0, x, y);
+                    for address in base + offset..base + offset + 4 {
+                        if (bytes.base..bytes.base + bytes.len).contains(&address) {
+                            occupied[(address - base) as usize] = true;
+                        }
+                    }
+                }
+            }
+            let mut represented = vec![false; occupied.len()];
+            for range in actual {
+                for address in range.base..range.base + range.len {
+                    let byte = &mut represented[(address - base) as usize];
+                    assert!(!*byte);
+                    *byte = true;
+                }
+            }
+            assert_eq!(represented, occupied);
+            represented.into_iter().filter(|byte| *byte).count()
+        };
+        assert_eq!(check(None, cell.bytes), 27 * 15 * 4);
+        assert_eq!(check(Some((1, 1, 26, 14)), cell.bytes), 25 * 13 * 4);
+        assert_eq!(check(None, super::super::GuestRange { base: base + 0xff00, len: 0x100 }), 0);
+    }
+
+    #[test]
+    fn n16f_color_handoff_replacement_keeps_the_discard_guard() {
+        use super::super::targets::ColorTarget;
+        let mut regs = Regs::new();
+        let other = Regs::new();
+        let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+        let target = ColorTarget { slot: 0, base: 0x10000, width: 1280, height: 720,
+            format: vk::Format::R16G16B16A16_SFLOAT, swz: 0, sw_mode: 27,
+            slices: (0, 0), mip: 0, volume: false };
+        let checked = || bind_replacement(&regs, at, target, || {
+            assert!(attachment_replacement(&other, 0).is_none());
+            assert!(attachment_replacement(&regs, 1).is_none());
+            attachment_replacement(&regs, 0).is_some()
+        });
+        assert_eq!(checked(), (true, true));
+        assert!(attachment_replacement(&regs, 0).is_none());
+        regs.ctx[((0x2880c - 0x28000) / 4) as usize] = 0x50;
+        let (proof, used) = bind_replacement(&regs, at, target, || attachment_replacement(&regs, 0));
+        assert!(proof.is_none());
+        assert!(!used);
+    }
 
     #[test]
     fn colorload_opening_certificate_is_for_the_exact_slot_view_and_draw() {

@@ -105,18 +105,30 @@ pub(super) struct BufferGrid {
 }
 
 impl BufferGrid {
+    #[cfg(test)]
     pub(super) fn initializes(
         self, descriptor: crate::gpu::desc::Vsharp, byte_len: u64,
         user: &[u32], groups: [u32; 3], local: [u32; 3], whole: bool,
     ) -> bool {
+        self.initialized_prefix(descriptor, byte_len, user, groups, local, whole) == Some(byte_len)
+    }
+
+    pub(super) fn initialized_prefix(
+        self, descriptor: crate::gpu::desc::Vsharp, byte_len: u64,
+        user: &[u32], groups: [u32; 3], local: [u32; 3], whole: bool,
+    ) -> Option<u64> {
         let axis = usize::from(self.grid.x.axis);
         let format_ok = !self.formatted || rdna::format::gfx10(u16::from(descriptor.format))
             .is_some_and(|format| !format.block && format.components() == 1 && format.bytes() == 4);
-        format_ok && descriptor.stride == 4 && descriptor.extent() >= byte_len
-            && u64::from(descriptor.index_limit()) * 4 >= byte_len
-            && (0..3).all(|dim| dim == axis || (groups[dim] == 1 && local[dim] == 1))
-            && dispatch_rects(&[self.grid], user, groups, local, whole, (0, 1))
-                .iter().any(|&(_, _, (lo, _, hi, _))| lo == 0 && u64::from(hi) * 4 == byte_len)
+        if !format_ok || descriptor.stride != 4 || descriptor.extent() < byte_len
+            || !(0..3).all(|dim| dim == axis || (groups[dim] == 1 && local[dim] == 1))
+        {
+            return None;
+        }
+        let rects = dispatch_rects(&[self.grid], user, groups, local, whole, (0, 1));
+        let [(_, _, (0, _, hi, _))] = rects.as_slice() else { return None };
+        let bytes = u64::from((*hi).min(descriptor.index_limit())) * 4;
+        (bytes != 0 && bytes <= byte_len).then_some(bytes)
     }
 }
 
@@ -144,6 +156,41 @@ impl BufferGroupGrid {
             && block.get(self.pitch as usize) == Some(&width)
             && width.checked_mul(height).is_some_and(|words| u64::from(words) * 4 == byte_len)
     }
+}
+
+/// Check the counter reservation and the separate observations of stores
+/// and reads. The counter proves the bounds of this append, not that each
+/// of the reservations was actually filled.
+pub(super) fn append_read_clips(
+    list: super::compute::GuestRange, descriptor: crate::gpu::desc::Vsharp,
+    begin: u32, end: u32, initialized: &[(u32, u32)], reachable: &[(u32, u32)],
+) -> Option<Vec<super::compute::GuestRange>> {
+    use super::ranges::{buffer_clips, record_clip};
+    if descriptor.stride != 4 || begin > end || end > descriptor.index_limit()
+        || u64::from(end) * 4 > list.len || list.base.checked_add(list.len).is_none()
+    {
+        return None;
+    }
+    let mut spans = Vec::new();
+    for (&(first, last), store) in initialized.iter().map(|range| (range, true))
+        .chain(reachable.iter().map(|range| (range, false)))
+    {
+        if first < begin || last > end { return None; }
+        let bytes = record_clip(list, 4, descriptor.index_limit(), first, last)?;
+        spans.push((bytes.base - list.base, bytes.len, store));
+    }
+    let initialized = buffer_clips(list, spans.iter().copied().filter(|&(_, _, store)| store))?;
+    let reads = buffer_clips(list, spans.into_iter().filter(|&(_, _, store)| !store))?;
+    let mut writer = 0;
+    reads.into_iter().map(|(bytes, _)| {
+        while let Some((available, _)) = initialized.get(writer)
+            && available.base + available.len <= bytes.base
+        {
+            writer += 1;
+        }
+        let &(available, _) = initialized.get(writer)?;
+        (available.base <= bytes.base && bytes.base + bytes.len <= available.base + available.len).then_some(bytes)
+    }).collect()
 }
 
 /// Fixed raw accesses are independent of the values the shader processes.
@@ -195,7 +242,7 @@ pub(super) fn buffer_accesses(code: &[Inst], plan: &Plan, rsrc2: u32) -> Vec<Buf
         let _ = walk_store_states(code, rsrc2, group_loads.is_some(), group_loads.as_deref().map(|loads| (plan, loads)), |ins, st, guards| {
             let Some(formatted) = buffer_grid_store(ins) else { return };
             let Some(&(res, None)) = plan.inst_res.get(&ins.pc) else { return };
-            if plan.resources[res].read || plan.resources[res].atomic { return; }
+            if plan.resources[res].atomic { return; }
             let index = st.vgpr[usize::from(ins.buf_vaddr())];
             if let (Sym::GroupIndex { x, y, bias, pitch }, [Guard::LocalOrigin(origin)]) = (index, guards)
                 && x != y && st.exact_origin == Some(*origin)
@@ -1660,6 +1707,36 @@ pub(super) fn dispatch_rects_with<const OBSERVE: bool, F: FnMut(&'static str, bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn n16e_fog_append_covers_only_the_consumer_indices() {
+        use crate::gpu::desc::Vsharp;
+        use super::super::compute::GuestRange;
+        let list = GuestRange { base: 0x4000, len: 32 };
+        let descriptor = Vsharp::decode(&[0x4000, 4 << 16, 8, 0]);
+        let stored = [(1, 3), (4, 6)];
+        assert_eq!(append_read_clips(list, descriptor, 1, 6, &stored, &[(5, 6), (1, 2), (2, 3)]),
+            Some(vec![GuestRange { base: 0x4004, len: 8 }, GuestRange { base: 0x4014, len: 4 }]));
+        assert_eq!(append_read_clips(list, descriptor, 1, 6, &stored, &[(2, 5)]), None);
+        assert_eq!(append_read_clips(list, descriptor, 1, 6, &stored, &[(6, 7)]), None);
+        assert_eq!(append_read_clips(list, descriptor, 2, 6, &stored, &[]), None);
+        assert_eq!(append_read_clips(list, descriptor, 0, 9, &[], &[]), None);
+        assert_eq!(append_read_clips(list, descriptor, 5, 4, &[], &[]), None);
+        assert_eq!(append_read_clips(list, descriptor, 1, 6, &[], &[(1, 2)]), None);
+        assert_eq!(append_read_clips(list, descriptor, 1, 1, &[], &[]), Some(Vec::new()));
+    }
+
+    #[test]
+    fn n16e_indexed_grid_proves_only_the_launched_prefix() {
+        let descriptor = crate::gpu::desc::Vsharp::decode(&[0x4000, 4 << 16, 16, 0]);
+        let grid = BufferGrid { grid: StoreShape { x: Grid { axis: 0, shift: 2, bound: None },
+            y: None, slice: Slice::Plane, level: Level::Base }, formatted: false };
+        assert_eq!(grid.initialized_prefix(descriptor, 64, &[], [3, 1, 1], [4, 1, 1], true), Some(48));
+        assert!(!grid.initializes(descriptor, 64, &[], [3, 1, 1], [4, 1, 1], true));
+        assert!(grid.initializes(descriptor, 64, &[], [4, 1, 1], [4, 1, 1], true));
+        assert_eq!(grid.initialized_prefix(descriptor, 64, &[], [4, 1, 1], [4, 1, 1], false), None);
+        assert_eq!(grid.initialized_prefix(descriptor, 64, &[], [4, 2, 1], [4, 1, 1], true), None);
+    }
 
     #[test]
     fn group_origin_requires_one_whole_logical_wave_and_two_group_axes() {

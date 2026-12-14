@@ -185,10 +185,16 @@ pub(super) fn fixed_buffer_clips(
     binding: GuestRange,
     accesses: impl Iterator<Item = (u32, u32, bool)>,
 ) -> Option<Vec<(GuestRange, bool)>> {
+    buffer_clips(binding, accesses.map(|(start, len, overwrite)| (u64::from(start), u64::from(len), overwrite)))
+}
+
+pub(super) fn buffer_clips(
+    binding: GuestRange,
+    accesses: impl Iterator<Item = (u64, u64, bool)>,
+) -> Option<Vec<(GuestRange, bool)>> {
     let mut edges = Vec::new();
-    for (offset, len, overwrite) in accesses {
-        let start = u64::from(offset);
-        let end = start + u64::from(len);
+    for (start, len, overwrite) in accesses {
+        let end = start.checked_add(len)?;
         if len == 0 || end > binding.len { return None; }
         edges.push((start, 1i64, i64::from(overwrite)));
         edges.push((end, -1, -i64::from(overwrite)));
@@ -213,6 +219,39 @@ pub(super) fn fixed_buffer_clips(
         (previous, accesses, initializers) = (offset, accesses + access, initializers + initializer);
     }
     Some(clips)
+}
+
+/// Convert half-open record indices to byte intervals. Shader bounds and
+/// the bound buffer must both admit the entire interval.
+pub(super) fn record_clip(
+    binding: GuestRange, stride: u32, limit: u32, first: u32, end: u32,
+) -> Option<GuestRange> {
+    if stride == 0 || first >= end || end > limit { return None; }
+    let base = binding.base.checked_add(u64::from(first) * u64::from(stride))?;
+    let len = u64::from(end - first) * u64::from(stride);
+    (base.checked_add(len)? <= binding.base.checked_add(binding.len)?).then_some(GuestRange { base, len })
+}
+
+/// The reservation covers the enclosing bytes. Receipts still describe the
+/// individual clips, so space between them does not acquire a new version.
+pub(super) fn clip_envelope(clips: &[(GuestRange, bool)]) -> Option<GuestRange> {
+    let base = clips.first()?.0.base;
+    let last = clips.last()?.0;
+    Some(GuestRange { base, len: last.base.checked_add(last.len)?.checked_sub(base)? })
+}
+
+#[test]
+fn n16e_index_intervals_keep_the_gap_and_reject_bad_bounds() {
+    let bound = GuestRange { base: 0x1000, len: 64 };
+    let a = record_clip(bound, 4, 16, 1, 3).unwrap();
+    let b = record_clip(bound, 4, 16, 6, 8).unwrap();
+    assert_eq!(a, GuestRange { base: 0x1004, len: 8 });
+    assert_eq!(b, GuestRange { base: 0x1018, len: 8 });
+    assert_eq!(clip_envelope(&[(a, true), (b, false)]), Some(GuestRange { base: 0x1004, len: 28 }));
+    assert!(record_clip(bound, 4, 16, 6, 17).is_none());
+    assert!(record_clip(bound, 8, 16, 6, 9).is_none());
+    assert!(record_clip(bound, 4, 16, 9, 8).is_none());
+    assert!(record_clip(GuestRange { base: u64::MAX - 2, len: 4 }, 4, 16, 0, 1).is_none());
 }
 
 #[test]

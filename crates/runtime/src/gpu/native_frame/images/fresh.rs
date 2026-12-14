@@ -331,7 +331,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn tail_unwritten(writers: &dyn WriterProof, dates: &[Dated], view: (u64, u64), backing: crate::mem::DirectBacking, map: u64)
         -> Result<u64, (&'static str, &'static str)> {
         let refused = |refusal: crate::mem::cell_watch::Refusal| (tail_why::CPU_WRITABLE, refusal.name());
-        match Self::dated_cover(dates, view, backing) {
+        // A Marked or Reset answer prints its own capped line (`cpu_watch verdict=`) naming this held target's tail: `cell_watch::with_site`.
+        crate::mem::cell_watch::with_site("parked_tail", view.0, || -> Result<u64, (&'static str, &'static str)> { match Self::dated_cover(dates, view, backing) {
             DatedCover::Tiled(parts) => {
                 for d in &parts {
                     writers.unwritten_since((d.lo, d.hi), d.backing, d.stamp, map).map_err(refused)?;
@@ -340,7 +341,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
             DatedCover::Moved => Err((tail_why::CPU_WRITABLE, "dated_backing_moved")),
             DatedCover::Open => writers.unwritten_since(view, backing, 0, map).map(|()| 0).map_err(refused),
-        }
+        } })
     }
 
     /// What the memory manager says of the CPU against guest `[lo, hi)`: Ok when no CPU store can have reached it (one direct allocation

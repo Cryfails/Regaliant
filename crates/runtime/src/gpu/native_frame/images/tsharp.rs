@@ -560,6 +560,8 @@ pub(in crate::gpu::native_frame) trait TextureLifetime<D: ImageDiagnostics> {
     ) -> Result<(), &'static str>;
 }
 
+type InstalledTextureLifetime<D> = Box<dyn TextureLifetime<D> + Send + Sync>;
+
 fn dcc_tail(layout: &NativeLayout) -> (u32, u32) {
     let levels = layout.mips.len() as u32;
     (levels, layout.mips.iter().position(|m| m.tail.is_some()).map_or(levels, |i| i as u32))
@@ -2415,9 +2417,26 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(None)
     }
 
+    pub(in crate::gpu::native_frame) fn set_texture_lifetime(&mut self, provider: InstalledTextureLifetime<D>) {
+        self.refills.meta_states.lifetime = Some(Box::new(provider));
+    }
+
     /// The surface of a T# (made at its first use), without the read check of [`ImageStore::texture`].
     pub(super) fn texture_surface(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>) -> Result<Surface, &'static str> {
-        self.texture_surface_with_lifetime(io, tsharp, write, uses, checked, window, None)
+        let lifetime = if tsharp[6] & DCC_ENABLE != 0 { self.refills.meta_states.lifetime.take() } else { None };
+        let Some(lifetime) = lifetime else {
+            return self.texture_surface_with_lifetime(io, tsharp, write, uses, checked, window, None);
+        };
+        let mut lifetime = match lifetime.downcast::<InstalledTextureLifetime<D>>() {
+            Ok(lifetime) => lifetime,
+            Err(lifetime) => {
+                self.refills.meta_states.lifetime = Some(lifetime);
+                return Err("resource_clear_lifetime_provider_mismatch");
+            }
+        };
+        let result = self.texture_surface_with_lifetime(io, tsharp, write, uses, checked, window, Some(lifetime.as_mut().as_mut()));
+        self.refills.meta_states.lifetime = Some(lifetime);
+        result
     }
 
     pub(in crate::gpu::native_frame) fn texture_surface_with_lifetime(&mut self, io: &mut Io<'_>, tsharp: &[u32; 8], write: bool, uses: ImageUses, checked: Option<TextureSpec>, window: Option<(u32, u32)>, lifetime: Option<&mut dyn TextureLifetime<D>>) -> Result<Surface, &'static str> {

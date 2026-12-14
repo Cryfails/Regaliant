@@ -47,6 +47,10 @@ use crate::gpu::native_frame::images::*;
 #[cfg(test)]
 use crate::gpu::native_frame::images::refill::metastate::MetaState;
 use crate::gpu::native_frame::images::refill::dcckeymap::{self, Rect};
+use crate::gpu::native_frame::resource::{
+    Backing, ClearValue, Content, Coverage, Producer, Region, Resource, ResourceHistory, Store,
+    VersionId, WriteDeclaration,
+};
 
 /// The reasons this rule leaves a texture's start hole, in the line `NFRAME LIVE dcc keys`.
 pub(in crate::gpu::native_frame::images) mod why {
@@ -655,6 +659,50 @@ pub(in crate::gpu::native_frame::images) struct Compose {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Convert the actual recorded fill to an independent metadata store.
+    /// The publisher must still consume the matching B reservation and let A
+    /// validate its backing. A target bind supplies no such receipt.
+    pub(crate) fn recorded_metadata_fill(
+        declaration: WriteDeclaration,
+        fill: issue::seam::RecordedFill,
+        piece: Region,
+    ) -> Result<Store, &'static str> {
+        let op = declaration.op;
+        if op.at != fill.at || op.batch.timeline != super::super::super::resource::Timeline::Queue(fill.point.slot)
+            || op.batch.value != fill.point.batch || fill.point.version == 0
+            || declaration.reach.bytes != fill.range
+            || declaration.reach.resource != Resource::Metadata(fill.point.buffer)
+            || declaration.overwrite != Coverage::Whole || declaration.load != Coverage::None
+        {
+            return Err("resource_clear_fill_changed");
+        }
+        let store = Store { region: piece, overwrite: Coverage::Whole, content: Content::Clear(ClearValue::Fill(fill.word)), origin: None };
+        metaclear::ByteResult::store_binding(declaration, &store, piece.bytes)?;
+        Ok(store)
+    }
+
+    /// Recover the colour-producing operation from A's current native image
+    /// version. The separately recorded metadata may contain any word. Use
+    /// this one subresource at a time with an order edge checked outside A.
+    pub(crate) fn recorded_dcc_color(
+        history: &dyn ResourceHistory,
+        version: VersionId,
+        request: Region,
+        backing: Backing,
+        order: metaclear::MetadataOrder,
+    ) -> Result<Content, &'static str> {
+        let current = history.revalidate(version, request, backing, order.reader())?;
+        let Producer::Gpu { write, .. } = &current.producer else {
+            return Err(metaclear::name::DCC_COMP_TO_SINGLE);
+        };
+        if current.id != version || !order.matches(write.declaration().op, order.reader())
+            || current.content != write.store().content
+        {
+            return Err(metaclear::name::DCC_COMP_TO_SINGLE);
+        }
+        metaclear::recorded_color(request, write.store())
+    }
+
     /// The frame starts (`begin_frame`): the proven metadata fills a target has not bound yet. A clear still pending at a frame's end carries over to
     /// the next frame (`RefillState::meta`), as a live game's fill of an earlier frame is the metadata the PS5 holds when a later frame reads it
     /// (Vulkan has no notion of a frame for memory's contents). Every void stays: a write over the bytes (`void_memory`), a write of unknown

@@ -31,8 +31,8 @@ use super::{
     issue::seam::{BufRef, RecordedFill, Recorder, Use},
     resource::{
         Access, Backing, ClearValue, Content, ContentState, Coverage, CpuWriteHistory, Dependency,
-        Evidence, Operation, Producer, QueueOrder, RecordedWrite, Region, Resource, ResourceHistory, Store, VersionId,
-        Timeline, ViewDecision, WriteCursor, checked_end,
+        Evidence, Operation, Phase, Producer, QueueOrder, RecordedWrite, Region, Resource, ResourceHistory, ResourceVersion,
+        Store, VersionId, Timeline, ViewDecision, WriteCursor, WriteDeclaration, checked_end,
     },
 };
 
@@ -44,7 +44,7 @@ pub(crate) fn record_color_materialization(
     rec: &mut dyn Recorder,
     destination: Region,
     clear: ClearValue,
-) -> Result<(), &'static str> {
+) -> Result<Store, &'static str> {
     checked_end(destination.bytes)?;
     let (Resource::Image { surface, span, .. }, ClearValue::Color { format, words }) = (destination.resource, clear)
     else { return Err(name::CLEAR_WORD_UNPROVEN); };
@@ -76,7 +76,163 @@ pub(crate) fn record_color_materialization(
         layer_count: span.count,
     };
     rec.clear_color_image(cmd, surface.image, range, vk::ClearColorValue { uint32: words });
-    Ok(())
+    if let Some(why) = rec.failed() {
+        return Err(why);
+    }
+    Ok(Store { region: destination, overwrite: Coverage::Whole, content: Content::Clear(clear), origin: None })
+}
+
+/// Keep a logical colour from an issued native clear or image write. A
+/// metadata fill can never pass as an image producer. A different view of
+/// the same native image can consume the image, but clear words stay typed
+/// in the producer's format.
+pub(super) fn recorded_color(request: Region, store: &Store) -> Result<Content, &'static str> {
+    let Resource::Image { id, surface, span } = request.resource else { return Err(name::DCC_COMP_TO_SINGLE); };
+    let Resource::Image { id: written, surface: source, span: covered } = store.region.resource else {
+        return Err(name::DCC_COMP_TO_SINGLE);
+    };
+    if id != written || surface.image != source.image || surface.format != source.format || span != covered
+        || surface.aspect != vk::ImageAspectFlags::COLOR || surface.aspect != source.aspect
+        || request.bytes != store.region.bytes || request.rect != store.region.rect
+        || request.z != store.region.z || request.samples != store.region.samples
+    {
+        return Err(name::DCC_COMP_TO_SINGLE);
+    }
+    match classify_store(store.region, store, store.origin.as_slice())? {
+        content @ (Content::Native | Content::Clear(ClearValue::Color { .. })) => Ok(content),
+        _ => Err(name::DCC_COMP_TO_SINGLE),
+    }
+}
+
+/// Build declarations before issue using the actual buffer binding. The
+/// recorder must reserve and record each destination through WriteClaims.
+pub(crate) fn metadata_write(
+    op: Operation,
+    output: u32,
+    usage: Use,
+    bytes: GuestRange,
+    buffer: BufRef,
+    overwrite: Coverage,
+) -> Result<WriteDeclaration, &'static str> {
+    let declaration = WriteDeclaration {
+        op, output, usage,
+        reach: Region { resource: Resource::Metadata(buffer), bytes, rect: None, z: None, samples: None },
+        load: Coverage::None,
+        overwrite,
+    };
+    declaration.validate()?;
+    Ok(declaration)
+}
+
+/// A byte interval clipped from an issued binding, never looked up again
+/// by guest address alone. Used for metadata receipts and completed reads.
+fn byte_binding(region: Region, bytes: GuestRange) -> Result<BufRef, &'static str> {
+    let (Resource::Buffer(buffer) | Resource::Metadata(buffer)) = region.resource else {
+        return Err("resource_byte_destination_unproven");
+    };
+    let end = checked_end(region.bytes)?;
+    if bytes.base < region.bytes.base || checked_end(bytes)? > end
+        || buffer.buffer == vk::Buffer::null() || buffer.len < region.bytes.len
+        || buffer.offset.checked_add(buffer.len).is_none()
+        || region.rect.is_some() || region.z.is_some() || region.samples.is_some()
+    {
+        return Err("resource_byte_destination_unproven");
+    }
+    Ok(BufRef { offset: buffer.offset + (bytes.base - region.bytes.base), len: bytes.len, ..buffer })
+}
+
+/// A's immutable GPU byte version captured while attributing the reader.
+/// The version and command are retained even when diagnostics roll over.
+pub(crate) struct ByteResult {
+    version: VersionId,
+    declaration: WriteDeclaration,
+    region: Region,
+    backing: Backing,
+    buffer: BufRef,
+}
+
+pub(crate) struct CompletedByteResult<'a> {
+    result: &'a ByteResult,
+    backing: Backing,
+    reader: Access,
+}
+
+impl ByteResult {
+    pub(crate) fn capture(
+        version: &ResourceVersion,
+        expected: WriteDeclaration,
+        bytes: GuestRange,
+    ) -> Result<Self, &'static str> {
+        let Producer::Gpu { write, .. } = &version.producer else {
+            return Err("resource_byte_producer_missing");
+        };
+        if *write.declaration() != expected {
+            return Err("resource_byte_producer_changed");
+        }
+        let store = write.store();
+        let buffer = Self::store_binding(expected, store, bytes)?;
+        if version.region != store.region || version.content != store.content || version.origin != store.origin
+            || version.backing.clip(bytes)? != write.backing().clip(bytes)?
+        {
+            return Err("resource_byte_producer_changed");
+        }
+        let resource = match store.region.resource {
+            Resource::Metadata(_) => Resource::Metadata(buffer),
+            _ => Resource::Buffer(buffer),
+        };
+        Ok(Self {
+            version: version.id,
+            declaration: expected,
+            region: Region { resource, bytes, ..store.region },
+            backing: version.backing,
+            buffer,
+        })
+    }
+
+    pub(super) fn store_binding(declaration: WriteDeclaration, store: &Store, bytes: GuestRange) -> Result<BufRef, &'static str> {
+        declaration.validate()?;
+        if std::mem::discriminant(&declaration.reach.resource) != std::mem::discriminant(&store.region.resource)
+            || byte_binding(store.region, store.region.bytes)? != byte_binding(declaration.reach, store.region.bytes)?
+            || !matches!(classify_store(store.region, store, store.origin.as_slice())?, Content::Plain | Content::Clear(ClearValue::Fill(_)))
+        {
+            return Err("resource_byte_destination_unproven");
+        }
+        byte_binding(store.region, bytes)
+    }
+
+    /// Run before taking A's lock. J must also make the readback available
+    /// without racing later writers. This check never submits or waits.
+    pub(crate) fn completion(&self, cpu: &dyn CpuWriteHistory, order: &dyn QueueOrder, reader: Access) -> Result<CompletedByteResult<'_>, &'static str> {
+        Self::require_completed(order, self.declaration.op, reader)?;
+        let backing = current_metadata_backing(cpu, self.backing, self.region.bytes)?;
+        Ok(CompletedByteResult { result: self, backing, reader })
+    }
+
+    pub(super) fn require_completed(order: &dyn QueueOrder, writer: Operation, reader: Access) -> Result<(), &'static str> {
+        if !matches!(reader, Access::CpuRead { .. }) {
+            return Err("resource_byte_reader_unproven");
+        }
+        if order.phase(writer.batch).map_err(|stop| stop.0)? != Phase::Completed
+            || order.dependency(writer, reader).map_err(|stop| stop.0)? != Dependency::Ready
+        {
+            return Err("resource_byte_result_pending");
+        }
+        Ok(())
+    }
+
+}
+
+impl CompletedByteResult<'_> {
+    /// Revalidate the pinned result after completion and before handing it
+    /// to J's readback. A fresh version at the same address cannot replace it.
+    pub(crate) fn revalidate(&self, history: &dyn ResourceHistory) -> Result<BufRef, &'static str> {
+        let result = self.result;
+        let version = history.revalidate(result.version, result.region, self.backing, self.reader)?;
+        if version.id != result.version || ByteResult::capture(version, result.declaration, result.region.bytes)?.buffer != result.buffer {
+            return Err("resource_byte_producer_changed");
+        }
+        Ok(result.buffer)
+    }
 }
 
 /// A borrow of the recording and A's history. E keeps no second version
@@ -109,6 +265,12 @@ impl MetadataOrder {
             Dependency::Retry => Err("resource_metadata_order_retry"),
             Dependency::Wait(_) | Dependency::Submit(_) => Err("resource_metadata_order_pending"),
         }
+    }
+
+    pub(crate) fn reader(self) -> Access { self.reader }
+
+    pub(crate) fn matches(self, writer: Operation, reader: Access) -> bool {
+        self.writer == writer && self.reader == reader
     }
 }
 
@@ -170,12 +332,11 @@ impl NativeContent<'_> {
                     };
                     let declaration = write.declaration();
                     let store = write.store();
-                    if declaration.op != fill.edge.writer
-                        || declaration.reach.bytes != fill.fill.range
-                        || declaration.reach.resource != Resource::Metadata(fill.fill.point.buffer)
-                        || store.origin.is_some()
-                        || classify_store(store.region, store, &[])? != Content::Clear(ClearValue::Fill(fill.fill.word))
-                        || version.content != store.content
+                    let expected = super::images::NativeImages::<super::images::NoDiag>::recorded_metadata_fill(
+                        *declaration, fill.fill, store.region,
+                    )?;
+                    if declaration.op != fill.edge.writer || store.origin.is_some()
+                        || classify_store(store.region, store, &[])? != expected.content || version.content != store.content
                     {
                         return Err("resource_clear_fill_changed");
                     }

@@ -463,7 +463,7 @@ fn color_remap_copies(
     record: &make::SparseRecord, change: &ImageChange, format: vk::Format, staged: &[Region],
 ) -> Result<(Vec<vk::BufferImageCopy>, Vec<Region>), &'static str> {
     use super::units::Place;
-    let mut blocks = BTreeMap::<_, Vec<_>>::new();
+    let mut blocks = BTreeMap::<_, BTreeMap<_, _>>::new();
     let mut tails = BTreeSet::new();
     for &part in &change.mapped {
         match part {
@@ -471,7 +471,7 @@ fn color_remap_copies(
                 let Some(Place::Blocks { offset, extent, .. }) = record.place(part) else {
                     return Err(name::PRT_BIND_GRANULARITY);
                 };
-                blocks.entry((unit.layer, unit.level)).or_default().push((offset, extent));
+                blocks.entry((unit.layer, unit.level)).or_default().insert(offset, extent);
             }
             Part::Tail(_) if record.fs.single_miptail() => tails.extend(0..record.layers),
             Part::Tail(tail) => { tails.insert(tail.layer); }
@@ -490,7 +490,20 @@ fn color_remap_copies(
             whole.push(stage);
         }
         let Some(parts) = blocks.get(&(stage.layer, stage.mip)) else { continue; };
-        for &(offset, extent) in parts {
+        let mip_extent = [stage.width, stage.height, stage.depth];
+        let tile_size = record.fs.granularity;
+        if !tile_size.contains(&0)
+            && parts.values().all(|extent| (0..3).all(|axis| extent[axis] <= tile_size[axis]))
+            && record.geom.get(stage.mip as usize).is_some_and(|g| mip_extent == [g.texel_w, g.texel_h, g.depth])
+            && parts.len() as u128 == (0..3).map(|axis| u128::from(mip_extent[axis].div_ceil(tile_size[axis]))).product::<u128>()
+        {
+            // The validated, distinct device blocks cover the level. Issue
+            // one bulk copy and restore the original full-level proof.
+            copies.push(copy_of(&stage, vk::ImageAspectFlags::COLOR));
+            whole.push(stage);
+            continue;
+        }
+        for (&offset, &extent) in parts {
             if offset == [0; 3] && extent == [stage.width, stage.height, stage.depth] {
                 copies.push(copy_of(&stage, vk::ImageAspectFlags::COLOR));
                 whole.push(stage);
@@ -687,6 +700,11 @@ pub(crate) mod tests {
         assert_eq!(copies[0].image_extent.width, 72);
         assert_eq!(copies[0].buffer_offset, 256 + 128 * 8);
         assert_eq!(copies[0].buffer_row_length, 200);
+        let both = ImageChange { mapped: vec![part(1), part(0)], ..change };
+        let (copies, whole) = color_remap_copies(&record, &both, vk::Format::R16G16B16A16_SFLOAT, &[mip]).unwrap();
+        assert_eq!(whole, [mip]);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].image_extent.width, 200);
     }
 
     #[test]

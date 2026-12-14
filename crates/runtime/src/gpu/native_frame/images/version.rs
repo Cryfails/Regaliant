@@ -19,7 +19,7 @@ use super::super::{
     detile::NativeLayout,
     issue::seam::{BufRef, RangeMark, Span, Surface},
     resource::{
-        Access, Batch, Coverage, Destination, Invalidation, LookupTicket, Operation, Phase,
+        Access, Batch, Coverage, CpuWriteHistory, Destination, Invalidation, LookupTicket, Operation, Phase,
         RecordedWrite, UnresolvedDestination, VerifiedWrites, WriteDeclaration,
     },
 };
@@ -86,6 +86,49 @@ pub(crate) fn checked_end(range: GuestRange) -> Result<u64, &'static str> {
         .checked_add(range.len)
         .filter(|&end| end > range.base)
         .ok_or("resource_invalid_range")
+}
+
+/// Visit the exact layout window of each selected layer of one mip.
+pub(super) fn visit_image_cells(
+    layout: &ImageLayout,
+    request: Region,
+    mut visit: impl FnMut(Region) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let Resource::Image { id, surface, span } = request.resource else {
+        return Err("resource_image_binding_required");
+    };
+    let invalid = "resource_invalid_subresource";
+    let last = span.first.checked_add(span.count).ok_or(invalid)?;
+    let end = checked_end(request.bytes)?;
+    if span.count == 0 || last > layout.layers || span.lo != span.hi
+        || span.lo as usize >= layout.layout.mips.len()
+        || request.bytes.base < layout.plane.base || end > checked_end(layout.plane)?
+    {
+        return Err(invalid);
+    }
+    let (offset, len) = layout.layout.level_bytes(span.lo).unwrap_or((0, layout.stride));
+    if len == 0 || offset.checked_add(len).is_none_or(|end| end > layout.stride) {
+        return Err(invalid);
+    }
+    let layer_start = |layer: u32| {
+        layout.stride.checked_mul(layer.into())
+            .and_then(|delta| layout.plane.base.checked_add(delta))
+            .and_then(|start| start.checked_add(offset))
+            .ok_or(invalid)
+    };
+    let start = layer_start(span.first)?;
+    let stop = layer_start(last - 1)?.checked_add(len).ok_or(invalid)?;
+    if start < request.bytes.base || stop > end {
+        return Err("resource_missing_backing");
+    }
+    for layer in span.first..last {
+        visit(Region {
+            resource: Resource::Image { id, surface, span: Span { first: layer, count: 1, ..span } },
+            bytes: GuestRange { base: layer_start(layer)?, len },
+            ..request
+        })?;
+    }
+    Ok(())
 }
 
 /// A physical interval, either a direct allocation or an independently
@@ -221,6 +264,16 @@ pub(crate) struct ResourceVersion {
     pub origin: Option<VersionId>,
 }
 
+/// One retained source clip and the producer edge the consumer must order.
+/// The current backing is kept separately from the producer's saved cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageSource {
+    pub region: Region,
+    pub backing: Backing,
+    pub version: VersionId,
+    pub writer: Option<Operation>,
+}
+
 /// A blocker cannot publish. Skipped is a known failed operation with known
 /// reach. Possible covers bounded or unbounded uncertainty until I resolves
 /// the descriptor. Preserve the original cause when splitting either kind.
@@ -262,6 +315,11 @@ pub(crate) trait ResourceHistory {
     /// Resolve the active image and view before declaring any output.
     /// Retired, parked or replaced views cannot claim the current binding.
     fn identity(&self, surface: Surface) -> Result<ImageId, &'static str>;
+    /// Resolve a known view for a read. Parking preserves the registration
+    /// until retirement, while publication still requires active identity.
+    fn retained_identity(&self, surface: Surface) -> Result<ImageId, &'static str> {
+        self.identity(surface)
+    }
     /// Retrieve the complete layout, including for parked images.
     fn layout(&self, id: ImageId, aspect: vk::ImageAspectFlags) -> Result<&ImageLayout, &'static str>;
     /// Visit an exact partition in consumer coordinates, including gaps.
@@ -288,7 +346,7 @@ pub(crate) trait ResourceHistory {
         expected: Option<&[VersionId]>,
         visit: &mut dyn FnMut(Region, &ResourceVersion) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        let Resource::Image { id, surface, span } = request.resource else {
+        let Resource::Image { id, surface, .. } = request.resource else {
             return Err("resource_image_binding_required");
         };
         if expected.is_some_and(|ids| ids.is_empty()) {
@@ -312,73 +370,9 @@ pub(crate) trait ResourceHistory {
             visit(region, version)
         };
         let layout = self.layout(id, surface.aspect)?;
-        let last = span
-            .first
-            .checked_add(span.count)
-            .ok_or("resource_invalid_subresource")?;
-        let end = checked_end(request.bytes)?;
-        let plane_end = checked_end(layout.plane)?;
-        if span.count == 0
-            || last > layout.layers
-            || span.lo != span.hi
-            || span.lo as usize >= layout.layout.mips.len()
-            || request.bytes.base < layout.plane.base
-            || end > plane_end
-        {
-            return Err("resource_invalid_subresource");
-        }
-        let (offset, len) = layout
-            .layout
-            .level_bytes(span.lo)
-            .unwrap_or((0, layout.stride));
-        if len == 0
-            || offset
-                .checked_add(len)
-                .is_none_or(|end| end > layout.stride)
-        {
-            return Err("resource_invalid_subresource");
-        }
-        let layer_start = |layer: u32| {
-            layout
-                .stride
-                .checked_mul(layer.into())
-                .and_then(|offset| layout.plane.base.checked_add(offset))
-                .and_then(|start| start.checked_add(offset))
-                .ok_or("resource_invalid_subresource")
-        };
-        let start = layer_start(span.first)?;
-        let stop = layer_start(last - 1)?
-            .checked_add(len)
-            .ok_or("resource_invalid_subresource")?;
-        if start < request.bytes.base || stop > end {
-            return Err("resource_missing_backing");
-        }
-        // The registered mip window belongs to this layer alone. A single
-        // request spanning several layers has separate byte windows.
-        for layer in span.first..last {
-            self.inspect(
-                Region {
-                    resource: Resource::Image {
-                        id,
-                        surface,
-                        span: Span {
-                            first: layer,
-                            count: 1,
-                            ..span
-                        },
-                    },
-                    bytes: GuestRange {
-                        base: layer_start(layer)?,
-                        len,
-                    },
-                    ..request
-                },
-                runs,
-                access,
-                &mut accept,
-            )?;
-        }
-        Ok(())
+        visit_image_cells(layout, request, |cell| {
+            self.inspect(cell, runs, access, &mut accept)
+        })
     }
     /// Check the same producer, physical clip, CPU history and incarnation
     /// again after a wait, split, remap or unlocked recording interval.
@@ -686,13 +680,6 @@ fn lifetime(backing: Backing) -> u64 {
     }
 }
 
-fn check_fresh(old: Backing, current: Backing) -> Result<(), &'static str> {
-    if !same_backing(old, current) {
-        return Err("cpu_write_mapping_changed");
-    }
-    super::fresh::check_resource_cpu_cursor(old, current)
-}
-
 struct ImageRecord {
     image: vk::Image,
     active: bool,
@@ -705,6 +692,7 @@ struct Record {
     pieces: Vec<ResourceVersion>,
     retired: Option<ResourceVersion>,
     original: Region,
+    original_backing: Backing,
     pending: BTreeMap<TimelineKey, u64>,
     image: Option<ImageId>,
     producer: Option<Batch>,
@@ -727,6 +715,8 @@ struct BlockRecord {
 /// this field unchanged. Index entries refer only to current pieces.
 #[derive(Default)]
 pub(super) struct History {
+    live_cpu: bool,
+    cpu: Option<Arc<dyn CpuWriteHistory + Send + Sync>>,
     next_image: u64,
     next_version: u64,
     next_blocker: u64,
@@ -734,6 +724,7 @@ pub(super) struct History {
     handles: HashMap<vk::Image, ImageId>,
     versions: BTreeMap<VersionId, Record>,
     current: Index,
+    copy_marks: BTreeMap<u64, usize>,
     blockers: BTreeMap<u64, BlockRecord>,
     blocked: Index,
     unbounded: BTreeSet<u64>,
@@ -745,6 +736,39 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn use_live_cpu(&mut self) {
+        if self.live_cpu {
+            return;
+        }
+        for piece in self.versions.values().flat_map(|record| &record.pieces) {
+            if matches!(piece.backing.storage, Storage::Direct(_)) {
+                *self.copy_marks.entry(piece.backing.mark.copies).or_default() += 1;
+            }
+        }
+        self.live_cpu = true;
+    }
+
+    pub(super) fn set_cpu(&mut self, cpu: Arc<dyn CpuWriteHistory + Send + Sync>) {
+        self.cpu = Some(cpu);
+    }
+
+    pub(super) fn oldest_copy_mark(&self) -> Option<u64> {
+        self.copy_marks.first_key_value().map(|(&mark, _)| mark)
+    }
+
+    pub(super) fn has_image_versions(&self, image: vk::Image) -> bool {
+        self.handles.get(&image).is_some_and(|id| !self.images[id].versions.is_empty())
+    }
+
+    fn check_fresh(&self, old: Backing, current: Backing) -> Result<(), &'static str> {
+        if !same_backing(old, current) {
+            return Err("cpu_write_mapping_changed");
+        }
+        let cpu = self.cpu.as_deref().map(|cpu| cpu as &dyn CpuWriteHistory)
+            .or_else(|| self.live_cpu.then_some(&super::super::cpu_writes::CpuWrites as &dyn CpuWriteHistory));
+        super::fresh::check_resource_cpu_cursor(old, current, cpu, self.live_cpu && self.cpu.is_none())
+    }
+
     pub(super) fn register_view_layout(
         &mut self, image: vk::Image, layout: Arc<ImageLayout>,
     ) -> Result<ImageId, &'static str> {
@@ -904,13 +928,18 @@ impl History {
                 .insert(id);
         }
         self.current.insert(version.backing, id.0);
+        if self.live_cpu && matches!(version.backing.storage, Storage::Direct(_)) {
+            *self.copy_marks.entry(version.backing.mark.copies).or_default() += 1;
+        }
         let original = version.region;
+        let original_backing = version.backing;
         self.versions.insert(
             id,
             Record {
                 pieces: vec![version],
                 retired: None,
                 original,
+                original_backing,
                 pending: BTreeMap::new(),
                 image,
                 producer,
@@ -934,9 +963,21 @@ impl History {
         let record = self.versions.get_mut(&id).expect("validated version");
         for old in &record.pieces {
             self.current.remove(old.backing, id.0);
+            let mark = old.backing.mark.copies;
+            if matches!(old.backing.storage, Storage::Direct(_))
+                && let Some(count) = self.copy_marks.get_mut(&mark)
+            {
+                *count -= 1;
+                if *count == 0 {
+                    self.copy_marks.remove(&mark);
+                }
+            }
         }
         for piece in &pieces {
             self.current.insert(piece.backing, id.0);
+            if self.live_cpu && matches!(piece.backing.storage, Storage::Direct(_)) {
+                *self.copy_marks.entry(piece.backing.mark.copies).or_default() += 1;
+            }
         }
         if pieces.is_empty() && record.retired.is_none() {
             record.retired = record.pieces.pop();
@@ -1104,6 +1145,14 @@ impl History {
         let belongs = |other: Backing| {
             other.allocation == backing.allocation && lifetime(other) == lifetime(backing)
         };
+        // A replacement takes a piece out of the current index but a
+        // previously recorded batch can still own a use of that piece.
+        for &id in self.pending.values().flat_map(|timeline| timeline.values().flatten()) {
+            let original = self.versions[&id].original_backing;
+            if belongs(original) && original.overlaps(backing)? {
+                return Err("allocation_gpu_use_pending");
+            }
+        }
         let mut cuts = Vec::new();
         for id in self.candidates(backing) {
             let record = &self.versions[&id];
@@ -1112,9 +1161,6 @@ impl History {
                 if let Some(cut) =
                     project(piece.region, shape, piece.backing, region, clip, backing)
                 {
-                    if !record.pending.is_empty() {
-                        return Err("allocation_gpu_use_pending");
-                    }
                     let affected = cut.region(shape, piece.region);
                     cuts.push(Invalidation {
                         previous: id,
@@ -1177,6 +1223,9 @@ impl History {
         cursor.advance(next, old.watch, old.mapping())?;
         if next.mark.copies < old.mark.copies {
             return Err("cpu_write_history_regressed");
+        }
+        if self.live_cpu || self.cpu.is_some() {
+            self.check_fresh(old, next)?;
         }
         let affected = self.clip(region)?;
         let mut planned = self.plan_cuts(&[Invalidation {
@@ -1395,7 +1444,7 @@ impl History {
                 continue;
             };
             let bytes = hit.region(clip, region).bytes;
-            check_fresh(piece.backing.clip(bytes)?, backing.clip(bytes)?)?;
+            self.check_fresh(piece.backing.clip(bytes)?, backing.clip(bytes)?)?;
             let mut rest = Vec::new();
             for part in missing {
                 match part.intersect(hit) {
@@ -1500,6 +1549,11 @@ impl History {
         own_pending: Option<u64>,
         visit: &mut dyn FnMut(Region, Evidence<'_>) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
+        if let Resource::Image { id, surface, .. } = request.resource
+            && self.retained_identity(surface)? != id
+        {
+            return Err("resource_image_identity_changed");
+        }
         let clip = self.clip(request)?;
         if let Some(id) = self.unbounded.first() {
             return visit(request, Evidence::Blocked(&self.blockers[id].cause));
@@ -1614,7 +1668,7 @@ impl History {
             {
                 Evidence::Missing("resource_writer_after_reader")
             }
-            _ => match check_fresh(source, current) {
+            _ => match self.check_fresh(source, current) {
                 Ok(()) => Evidence::Version(piece),
                 Err(why) => Evidence::Missing(why),
             },
@@ -1956,6 +2010,12 @@ impl ResourceHistory for History {
         if !image.active {
             return Err("resource_image_inactive");
         }
+        self.retained_identity(surface)
+    }
+
+    fn retained_identity(&self, surface: Surface) -> Result<ImageId, &'static str> {
+        let id = *self.handles.get(&surface.image).ok_or("resource_image_unknown")?;
+        let image = &self.images[&id];
         if image.views.get(&(surface.view, surface.aspect.as_raw())) != Some(&surface) {
             return Err("resource_view_changed");
         }

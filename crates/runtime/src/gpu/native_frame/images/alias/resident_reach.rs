@@ -18,6 +18,7 @@
 //! Cost: one pass over the image's units per partner per distinct write that reaches a sparse partner; nothing for any other partner.
 
 use crate::gpu::native_frame::images::*;
+use crate::gpu::native_frame::resource::{Backing, Region, Resource, ResourceHistory, checked_end};
 use sparse::{Part, Residency, make::SparseRecord, units};
 
 /// Of `cells` (level, layer) of the sparse image `rec` describes at `base` with `layout`, the ones a write of `spans` can change: a cell is
@@ -83,19 +84,71 @@ pub(super) fn reached_cells(
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Check the actual native object before consulting its game backing.
+    /// The active image at this base may be a different interpretation.
+    pub(in crate::gpu::native_frame::images) fn retained_resource_entry(
+        &self, reach: Region,
+    ) -> Result<&Entry, &'static str> {
+        let Resource::Image { id, surface, span } = reach.resource else {
+            return Err("resource_image_binding_required");
+        };
+        let history = &self.contents.ledger.history;
+        if history.retained_identity(surface)? != id {
+            return Err("resource_image_identity_changed");
+        }
+        let layout = history.layout(id, surface.aspect)?;
+        let end = checked_end(reach.bytes)?;
+        if reach.bytes.base < layout.plane.base || end > checked_end(layout.plane)?
+            || span.base != surface.base || span.lo != span.hi || span.lo as usize >= layout.layout.mips.len()
+            || span.count == 0 || span.first.checked_add(span.count).is_none_or(|last| last > layout.layers)
+        {
+            return Err("resource_invalid_subresource");
+        }
+        let base = self.canon(surface.base);
+        let held = self.active.surfaces.get(&base).filter(|entry| entry.image == surface.image)
+            .or_else(|| self.contents.parked.get(&base)?.iter()
+                .find(|p| p.e.image == surface.image).map(|p| &p.e))
+            .ok_or("resource_image_inactive")?;
+        if !held.aspect.contains(surface.aspect) {
+            return Err("resource_image_layout_changed");
+        }
+        if let Some(dense) = &held.dense
+            && meets_sorted(&dense.spans, reach.bytes.base, end)
+        {
+            return Err(hole::ARENA_GAP);
+        }
+        Ok(held)
+    }
+
+    /// Backing provider for AliasPlan. Use the same physical lookup for
+    /// active and retained images, with the image's own residency evidence.
+    pub(in crate::gpu::native_frame) fn history_resource_backing(
+        &self, arena: &dyn Arena, reach: Region,
+    ) -> Result<Vec<Backing>, &'static str> {
+        if let Resource::Image { .. } = reach.resource {
+            let entry = self.retained_resource_entry(reach)?;
+            if entry.sparse.is_some() && !self.resource_sparse_bound(entry, reach)? {
+                return Err(hole::ARENA_GAP);
+            }
+        }
+        let mark = arena.range_mark().ok_or("resource_backing_mark_unavailable")?;
+        crate::gpu::native_frame::cpu_writes::direct_cpu_clips(reach.bytes, mark)
+    }
+
     /// Verify that each sparse unit intersecting this resource claim is bound.
     /// Kernel mappings alone cannot prove that Vulkan accepted a sparse bind.
     pub(in crate::gpu::native_frame::images) fn resource_sparse_bound(
         &self, held: &Entry, reach: crate::gpu::native_frame::resource::Region,
     ) -> Result<bool, &'static str> {
-        use crate::gpu::native_frame::resource::{Resource, checked_end};
-        let Resource::Image { surface, span, .. } = reach.resource else { return Ok(false) };
+        let Resource::Image { surface, .. } = reach.resource else { return Ok(false) };
         let end = checked_end(reach.bytes)?;
         let Some(record) = held.sparse.and_then(|id| self.sparse.record(id))
-            .filter(|record| record.image == surface.image && self.sparse_map_current())
+            .filter(|record| record.image == surface.image
+                && (record.layers, record.levels) == (held.layers, held.levels)
+                && self.sparse_map_current())
         else { return Ok(false) };
         let layout = held.layout.as_ref().map_err(|why| why.name())?;
-        let mut found = false;
+        let mut covered = Vec::new();
         for &(part, resident) in &record.units {
             if matches!(part, Part::Meta(_)) { continue; }
             let stencil = matches!(part, Part::Stencil(_) | Part::StencilTail(_));
@@ -124,10 +177,18 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if resident != Residency::Resident || record.place(part).is_none() {
                     return Ok(false);
                 }
-                found = true;
+                covered.push((lo.max(reach.bytes.base), hi.min(end)));
             }
         }
-        Ok(found && span.count != 0)
+        covered.sort_unstable();
+        let mut at = reach.bytes.base;
+        for (lo, hi) in covered {
+            if lo > at {
+                return Ok(false);
+            }
+            at = at.max(hi);
+        }
+        Ok(at == end)
     }
 
     /// The sparse record stands for the binds now: the feed has no map work waiting and, with a live lane, the kernel's map has not moved since

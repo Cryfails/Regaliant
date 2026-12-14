@@ -28,14 +28,44 @@
 use ash::vk::Handle as _;
 use crate::gpu::native_frame::images::*;
 use crate::gpu::native_frame::images::refill::dcckeys::{KernelWriters, WriterProof};
-use crate::gpu::native_frame::resource::Backing;
+use crate::gpu::native_frame::resource::{Backing, CpuWriteHistory, Storage, WriteCursor};
 use crate::gpu::native_frame::streamnote::Cursor;
 
-/// Content lookup consumes O's mapping and CPU evidence without taking a
-/// second write-watch snapshot or resetting another reader's cursor.
+/// Look back from the producer's cursor on this piece. A different global
+/// watch stamp may be a write to an entirely different allocation.
 pub(in crate::gpu::native_frame::images) fn check_resource_cpu_cursor(
-    old: Backing, current: Backing,
+    old: Backing, current: Backing, cpu: Option<&dyn CpuWriteHistory>, live: bool,
 ) -> Result<(), &'static str> {
+    if let (Some(cpu), Storage::Direct(run)) = (cpu, old.storage) {
+        if current.mark.map < old.mark.map || current.mark.copies < old.mark.copies
+            || current.watch < old.watch
+        {
+            return Err("cpu_write_history_regressed");
+        }
+        use crate::gpu::native_frame::cpu_writes::revalidate_cpu_clip;
+        let bytes = GuestRange { base: run.guest, len: run.backing.len };
+        let checked = revalidate_cpu_clip(cpu, WriteCursor { run: old }, bytes)?.run;
+        if checked.mark.map < current.mark.map || checked.watch < current.watch {
+            return Err("resource_cpu_history_unproven");
+        }
+        if live {
+            // Stream completion also has its own event feed. Check the
+            // producer and consumer virtual exposures in addition to O's
+            // physical write-watch and port-write history.
+            let table = crate::gpu::native_frame::copyfresh::global();
+            let consumer = super::alias::run_bytes(current);
+            let exposures = [(bytes.base, bytes.len), (consumer.base, consumer.len)];
+            let now = table.latest();
+            if now < current.mark.copies
+                || (now != old.mark.copies && table.changed_since(&exposures, old.mark.copies))
+            {
+                return Err("cpu_write_clip_changed");
+            }
+        } else if old.mark.copies != current.mark.copies {
+            return Err("resource_cpu_history_unproven");
+        }
+        return Ok(());
+    }
     if old.mark.map != current.mark.map {
         return Err("cpu_write_mapping_changed");
     }
@@ -620,9 +650,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         for b in bases {
             self.retire(b);
         }
-        if !gone.is_empty() {
-            n += self.retire_parked_meeting(&gone);
-        }
+        n += self.fresh_parked(&gone);
         // Lost events cannot be met against a parked tail: every one is marked. Then the floor moves to this flip, whose events met the
         // parked images above (`retire_parked_meeting`).
         if lost {
@@ -660,10 +688,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 self.freshness.fresh.restamp(b, now);
             }
         }
-        let (mut oldest, mut unseen) = (None::<u64>, 0u64);
+        let (mut oldest, mut unseen) = (self.contents.ledger.history.oldest_copy_mark(), 0u64);
         // A carried metadata fill holds its stamp as a copy does (`meta_carried_flip` set it to the flip's number).
         if let Some(stamp) = self.refills.meta_writes.carried.iter().map(|c| c.stamp).min() {
-            oldest = Some(stamp);
+            oldest = Some(oldest.map_or(stamp, |prior| prior.min(stamp)));
         }
         // A parked image's tail is judged against the events since the floor (`judge_parked_tails`): the prune keeps them.
         if !self.contents.parked.is_empty() {
@@ -678,6 +706,38 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         self.freshness.fresh.publish(oldest, unseen);
+    }
+
+    /// A stream event can make only one layer of a retained GPU image stale.
+    /// Preserve the registered object for ordered readers. The legacy
+    /// restore has no per-piece producer cursors and keeps its refusal.
+    fn fresh_parked(&mut self, gone: &[(u64, u64)]) -> u64 {
+        if gone.is_empty() {
+            return 0;
+        }
+        let mut retired = Vec::new();
+        let history = &self.contents.ledger.history;
+        for (&base, list) in &mut self.contents.parked {
+            let removed = list.extract_if(.., |parked| {
+                if !parked.e.backing_ranges().any(|(lo, len)| meets_sorted(gone, lo, lo.saturating_add(len))) {
+                    false
+                } else if history.has_image_versions(parked.e.image) {
+                    parked.e.stale = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            retired.extend(removed.map(|parked| (base, parked.e)));
+        }
+        self.contents.parked.retain(|_, list| !list.is_empty());
+        let count = retired.len() as u64;
+        for (base, e) in retired {
+            self.srgb_views.srgb_family.remove(&base);
+            self.srgb_views.unorm_family.remove(&base);
+            self.bury(e);
+        }
+        count
     }
 }
 

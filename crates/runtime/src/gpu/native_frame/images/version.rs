@@ -2799,12 +2799,6 @@ impl History {
             Store { region, overwrite: Coverage::Whole, content: Content::Native, origin: None })];
         ResourceHistory::publish(self, VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), &[], &mut Vec::new()).unwrap();
     }
-
-    /// The id of one current version of `image` (the highest), for a test that links a copy to it.
-    pub(super) fn current_id_of(&self, image: vk::Image) -> Option<VersionId> {
-        let id = self.handles.get(&image)?;
-        self.images.get(id)?.versions.iter().copied().filter(|v| self.versions.get(v).is_some_and(|r| !r.pieces.is_empty())).max()
-    }
 }
 
 #[cfg(test)]
@@ -2935,20 +2929,18 @@ mod n18u5_order_tests {
         assert_eq!(newest(&history, buffer, reader), [(fourth, false)]);
     }
 
-    /// Another image holds the bytes of a range only while nothing later covers them. A later write in queue order over all of them
-    /// (a buffer write, or a copy out of the image that keeps its source) leaves none; a later write over half leaves the other half;
-    /// a writer on another queue covers nothing. Must change nothing: no write, another image, memory outside, and a range the
-    /// image did not write answer no.
+    /// Another image holds the bytes of a range only while nothing later covers them. A later write in queue order over them (a buffer
+    /// write) supersedes the image's version; a writer on another queue covers nothing (it is refused when published). Must change
+    /// nothing: no write, another image, and memory outside the image's write answer no.
     #[test]
     fn n19int_two_homes_another_image_holds_bytes_until_a_later_writer_covers_them() {
         let (mut history, image, buffer) = fixture();
         let handle = vk::Image::from_raw(1);
         let plane = image.bytes;
         let (lo, hi) = (plane.base, plane.base + plane.len);
-        let half = plane.len / 2;
         let holds = |history: &History, lo, hi| history.image_holds_current(handle, lo, hi);
         assert!(!holds(&history, lo, hi), "nothing was written");
-        let first = publish(&mut history, op(0, 1), image, Use::Color).unwrap();
+        publish(&mut history, op(0, 1), image, Use::Color).unwrap();
         assert!(holds(&history, lo, hi));
         assert!(holds(&history, lo + 64, lo + 128));
         assert!(!holds(&history, hi, hi + 0x1000), "memory outside the image's write");
@@ -2957,29 +2949,44 @@ mod n18u5_order_tests {
         // A writer on another queue has no order against it and covers nothing (it is refused when published).
         assert_eq!(publish(&mut history, op(1, 2), buffer, Use::Write), Err("resource_unordered_writers"));
         assert!(holds(&history, lo, hi));
-        // A later buffer write over the first half: that half is no longer the image's, the second half still is.
-        let lower = Region { bytes: GuestRange { base: lo, len: half }, ..buffer };
-        publish(&mut history, op(0, 3), lower, Use::Write).unwrap();
-        assert!(!holds(&history, lo, lo + half));
-        assert!(holds(&history, lo, hi));
-        assert!(holds(&history, lo + half, hi));
-        // A later buffer write over the rest: nothing is left.
-        let upper = Region { bytes: GuestRange { base: lo + half, len: plane.len - half }, ..buffer };
-        publish(&mut history, op(0, 4), upper, Use::Write).unwrap();
+        // A later buffer write over every byte: the image holds none of them.
+        publish(&mut history, op(0, 3), buffer, Use::Write).unwrap();
         assert!(!holds(&history, lo, hi));
-        // The image writes again after them: it holds the bytes again.
+        // The image writes again after it: it holds the bytes again.
         publish(&mut history, op(0, 5), image, Use::Color).unwrap();
         assert!(holds(&history, lo, hi));
-        // A copy out of the image keeps its version current (the origin link), yet the later copy covers the bytes: no second home.
-        let mut copy = vec![RecordedWrite::fixture(
-            WriteDeclaration { op: op(0, 6), output: 0, usage: Use::TransferDst, reach: buffer, load: Coverage::None, overwrite: Coverage::Whole },
-            backing(buffer.bytes),
-            Store { region: buffer, overwrite: Coverage::Whole, content: Content::Plain, origin: history.current_id_of(handle) },
-        )];
-        let mut ids = Vec::new();
-        history.publish(VerifiedWrites::check(&mut copy, |_| unreachable!()).unwrap(), &[], &mut ids).unwrap();
-        assert!(!holds(&history, lo, hi), "the copy is later and covers every byte");
-        let _ = first;
+    }
+
+    /// A copy out of an image keeps the image's version current (the origin link), yet the later copy holds the bytes it covers: only
+    /// the bytes no later writer covers are still the image's alone.
+    #[test]
+    fn n19int_two_homes_a_later_copy_of_the_image_covers_what_it_wrote() {
+        let (mut history, image, buffer) = fixture();
+        let handle = vk::Image::from_raw(1);
+        let plane = image.bytes;
+        let (lo, hi) = (plane.base, plane.base + plane.len);
+        let half = plane.len / 2;
+        let source = publish(&mut history, op(0, 1), image, Use::Color).unwrap();
+        assert!(history.image_holds_current(handle, lo, hi));
+        let copy_of = |history: &mut History, seq: u64, bytes: GuestRange| {
+            let region = Region { bytes, ..buffer };
+            let mut copy = vec![RecordedWrite::fixture(
+                WriteDeclaration { op: op(0, seq), output: 0, usage: Use::TransferDst, reach: region, load: Coverage::None, overwrite: Coverage::Whole },
+                backing(bytes),
+                Store { region, overwrite: Coverage::Whole, content: Content::Plain, origin: Some(source) },
+            )];
+            let published = history.publish(VerifiedWrites::check(&mut copy, |_| unreachable!()).unwrap(), &[], &mut Vec::new());
+            published
+        };
+        // A copy of the lower half: the image's version stays current, the lower half is no longer the image's alone.
+        copy_of(&mut history, 2, GuestRange { base: lo, len: half }).unwrap();
+        assert!(history.has_image_versions(handle));
+        assert!(!history.image_holds_current(handle, lo, lo + half));
+        assert!(history.image_holds_current(handle, lo, hi));
+        assert!(history.image_holds_current(handle, lo + half, hi));
+        // A copy of the rest: nothing is left.
+        copy_of(&mut history, 3, GuestRange { base: lo + half, len: plane.len - half }).unwrap();
+        assert!(!history.image_holds_current(handle, lo, hi));
     }
 
     /// Two versions over one cell (an origin link is the only way both stay current) pick the later writer; unordered ones give no answer.

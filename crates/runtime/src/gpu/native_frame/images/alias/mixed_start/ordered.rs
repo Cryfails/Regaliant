@@ -16,7 +16,16 @@ enum Proof {
     Cell { range: GuestRange, image: vk::Image, layer_stamp: u64, home_stamp: u64 },
     Fill { range: GuestRange, home_stamp: u64, word: u32 },
     Backing { range: GuestRange, recorded: Box<issue::seam::RecordedFill> },
+    /// G487 carry (live): bytes no receipt orders, copied as memory holds them in queue order. `current` asks only that they are still where they
+    /// were found (the buffer the arena places them in).
+    Located { range: GuestRange, buf: BufRef },
+    /// G487 carry (live): the source cell of a piece, with no receipt that its clip is ordered. The cell's image is the newest home by the homes
+    /// table and the plan checked it; there is nothing to check again.
+    Carried,
 }
+
+/// The census name of an ordered refill planned and run with a missing receipt (`record_ordered_alias_refill`, G487 carry): `stand_in:ordered_alias_owed`.
+pub const ORDERED_ALIAS_OWED: &str = "ordered_alias_owed";
 
 // A live import can be writable by the CPU. In that case we may not
 // materialize a constant from the old command. Copy the current bytes
@@ -46,6 +55,10 @@ pub(in crate::gpu::native_frame::images) struct OrderedAliasTransfer {
     plain: Vec<(u64, vk::Image)>,
     // Image layers written after an arena piece's home and scattered over it (`unhomed_newer`): (base, layer, image, write stamp).
     newer: Vec<(u64, u32, vk::Image, u64)>,
+    // G487 carry: some byte of the plan has no receipt (`Proof::Located`, `Proof::Carried`), so the refill is counted as an owed read.
+    carried: bool,
+    // The target image's base, for that count.
+    target: u64,
 }
 
 // A PRT cell can take an ordered copy only while all bytes remain
@@ -87,6 +100,8 @@ impl OrderedAliasTransfer {
             }
             Proof::Fill { range, home_stamp, word } => arena.ordered_arena_word(range, home_stamp) == Some(word),
             Proof::Backing { range, ref recorded } => fill_buffer(arena, range, **recorded).is_some(),
+            Proof::Located { range, buf } => arena.locate(range).ok() == Some(buf),
+            Proof::Carried => true,
         }) && arena.clip_epoch() == Some(epoch)
     }
 }
@@ -357,6 +372,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if !self.retirement.live_retire || cells.is_empty() || self.contents.ledger.homes.unplaced != 0 {
             return None;
         }
+        // G487 carry (live): a piece whose receipt is missing is not a reason to stop. The source cell's image is the newest home by the homes table,
+        // an arena piece is the memory's, and both are copied as they stand in queue order (the recorder orders each copy after the writes before it);
+        // the refill is counted (`ORDERED_ALIAS_OWED`). Strict, replays and every other store keep the receipts as the only route.
+        let carry = self.carrying();
+        let mut carried = false;
         RefillProbe::at(&mut probe, "epoch");
         let epoch = arena.clip_epoch()?;
         RefillProbe::at(&mut probe, "target_entry");
@@ -585,12 +605,24 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             Proof::Fill { range, home_stamp, word }
                         } else {
                             RefillProbe::at(&mut probe, "arena_backing");
-                            let fill = self.guest_reads.homes.lock().recorded_fill(home_stamp)?;
-                            if home_stamp <= fill.point.start.before || proofs.len() >= CELL_LIMIT {
-                                return None;
+                            let fill = self.guest_reads.homes.lock().recorded_fill(home_stamp);
+                            let backed = fill
+                                .filter(|fill| home_stamp > fill.point.start.before && proofs.len() < CELL_LIMIT)
+                                .and_then(|fill| Some((fill_buffer(arena, range, fill)?, fill)));
+                            match backed {
+                                Some((buf, fill)) => {
+                                    reads.push((a, buf));
+                                    Proof::Backing { range, recorded: Box::new(fill) }
+                                }
+                                // G487 carry: no receipt orders the arena's bytes here, so they are copied as the arena holds them.
+                                None if carry && proofs.len() < CELL_LIMIT => {
+                                    let buf = arena.locate(range).ok().filter(|b| (b.offset | b.len) & 3 == 0)?;
+                                    carried = true;
+                                    reads.push((a, buf));
+                                    Proof::Located { range, buf }
+                                }
+                                None => return None,
                             }
-                            reads.push((a, fill_buffer(arena, range, fill)?));
-                            Proof::Backing { range, recorded: Box::new(fill) }
                         }
                     }
                     Home::Cell { base: writer, level: 0, layer } => {
@@ -650,15 +682,29 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         if occupied_clip(source_layout, layer, a - slice.base, b - slice.base).is_none() {
                             // Bytes the source layout skips still hold the arena write kept under the cell.
                             RefillProbe::at(&mut probe, "cell_source_padding");
-                            let padding = self.ordered_source_padding(arena, source_layout, layer, slice, (a, b), home_stamp)?;
-                            if proofs.len() + padding.proofs.len() >= CELL_LIMIT {
-                                return None;
+                            match self.ordered_source_padding(arena, source_layout, layer, slice, (a, b), home_stamp) {
+                                Some(padding) => {
+                                    if proofs.len() + padding.proofs.len() >= CELL_LIMIT {
+                                        return None;
+                                    }
+                                    reads.extend(padding.reads);
+                                    proofs.extend(padding.proofs);
+                                }
+                                // G487 carry: the bytes the source layout skips are the memory's. The clip is seeded from the arena as it holds
+                                // it and the cell's texels are scattered over it, so only those bytes are the image's.
+                                None if carry && proofs.len() < CELL_LIMIT => {
+                                    let clip = GuestRange { base: a, len: b - a };
+                                    let buf = arena.locate(clip).ok().filter(|r| (r.offset | r.len) & 3 == 0)?;
+                                    carried = true;
+                                    reads.push((a, buf));
+                                    proofs.push(Proof::Located { range: clip, buf });
+                                }
+                                None => return None,
                             }
-                            reads.extend(padding.reads);
-                            proofs.extend(padding.proofs);
                         }
                         RefillProbe::at(&mut probe, "cell_ordered_receipt");
-                        if !arena.ordered_cell_clip(range, source.image, layer_stamp, home_stamp) {
+                        let receipted = arena.ordered_cell_clip(range, source.image, layer_stamp, home_stamp);
+                        if !receipted && !carry {
                             if probe.is_some() {
                                 self.trace_home_conflict("ordered_cell_receipt", Some(base), (a, b), writer,
                                     (slice.base, slice.base + slice.len), Some(layer), Some(layer_stamp));
@@ -676,7 +722,12 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                             .windows
                             .push((a, b));
                         scratch_base = scratch_base.min(slice.base);
-                        Proof::Cell { range, image: source.image, layer_stamp, home_stamp }
+                        if receipted {
+                            Proof::Cell { range, image: source.image, layer_stamp, home_stamp }
+                        } else {
+                            carried = true;
+                            Proof::Carried
+                        }
                     }
                     _ => return None,
                 };
@@ -757,7 +808,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         transfer.packed_len = packed.max(finish);
         RefillProbe::at(&mut probe, "planned");
-        Some(OrderedAliasTransfer { transfer, proofs, dense, pins, plain, newer })
+        Some(OrderedAliasTransfer { transfer, proofs, dense, pins, plain, newer, carried, target: base })
     }
 
     /// The layers of the `near` images (base, first byte, end) that meet `[a, b)` and were written after the piece's home was put
@@ -830,6 +881,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         if !self.record_mixed_start(io, &work.transfer, |arena| work.current(arena))? {
             return Err(name::IMAGE_UPLOAD);
+        }
+        if work.carried {
+            self.stand_note(ORDERED_ALIAS_OWED, work.target, name::IMAGE_TWO_HOMES);
         }
         Ok(work.transfer.guest_len + work.transfer.packed_len)
     }
@@ -956,6 +1010,159 @@ mod tests {
         assert!(!s.ordered_newer_held(&work.newer), "a write after planning needs a new plan");
         s.contents.ledger.refuse_levels(writer, 0, 0, (0, 1));
         assert!(plan(&s).is_none(), "a refused newer write never falls back to the older fill");
+        s.active.surfaces.clear();
+    }
+
+    /// G487 carry (R6, pm12ci q64#363 inside gfx#2064's target): the cell's ordered-clip receipt is missing (`ordered_cell_clip` false). Strict and
+    /// run-all give no plan (the refill stays `image_two_homes`); live carry plans it with `Proof::Carried`, counts it owed, and the plan is still current.
+    #[test]
+    fn n20n2_two_homes_ordered_refill_without_a_cell_receipt_is_planned_under_carry_only() {
+        use crate::gpu::native_frame::images::refill::Route;
+        use crate::gpu::native_frame::images::tests::refill::entry;
+        use ash::vk::Handle;
+
+        let tile = 1u64 << 16;
+        let target_len = 2 * tile;
+        let base = 0x1000_0000;
+        let writer = base + tile;
+        let end = base + target_len;
+        let mut s = NativeImages::new();
+        let mut src = entry(writer, thin(27, 128, 64), vk::Format::R32G32_UINT, Made::Texture, 1, 1);
+        let mut dst = entry(base, thin(9, 256, 64), vk::Format::R16G16B16A16_SFLOAT, Made::Texture, 1, 1);
+        src.image = vk::Image::from_raw(11);
+        dst.image = vk::Image::from_raw(12);
+        let image = src.image;
+        s.surf_insert(writer, src);
+        s.surf_insert(base, dst);
+        s.link_overlaps(base);
+        s.retirement.live_retire = true;
+        let fill_stamp = issue::arena::write_stamp();
+        let home_stamp = issue::arena::write_stamp();
+        s.contents.ledger.record_levels(writer, 0, 0, (0, 1));
+        s.contents.ledger.homes.put(writer, end, Home::Cell { base: writer, level: 0, layer: 0 }, home_stamp);
+        s.contents.ledger.homes.put(base, writer, Home::Arena, fill_stamp);
+        s.alias_owe(writer, base, &[(writer, end)], BTreeSet::from([(0, 0)]));
+        // The receipt names another home stamp: no receipt orders this clip.
+        let receipts = Receipts {
+            fill: GuestRange { base, len: tile },
+            source: GuestRange { base: writer, len: tile },
+            image,
+            fill_stamp,
+            layer_stamp: s.contents.ledger.latest_layer[&(writer, 0)],
+            home_stamp: home_stamp + 1,
+            stable: std::cell::Cell::new(true),
+            issued: std::cell::Cell::new(0),
+        };
+        let want = [Cell { level: 0, layer: 0, window: (0, target_len), route: Route::Cpu }];
+        let caps = TransferCaps::default();
+        let plan = |s: &NativeImages| s.plan_ordered_alias_refill(&receipts, base, &want, caps);
+        assert!(plan(&s).is_none(), "strict: no receipt, no plan");
+        s.stand.on = true;
+        s.stand.carry = true;
+        assert!(plan(&s).is_none(), "run-all stand-ins never carry");
+        s.stand.on = false;
+        assert!(s.carrying());
+        let work = plan(&s).expect("carry plans the cell without its receipt");
+        assert!(work.carried);
+        assert_eq!(work.target, base);
+        assert_eq!(work.transfer.arena_fills, [(0, tile, 0x4e7361b2)], "the arena home keeps its own receipt");
+        assert_eq!(work.transfer.source_tiles.len(), 1);
+        assert_eq!(work.transfer.source_tiles[0].guest, tile);
+        assert!(work.proofs.iter().any(|p| matches!(p, Proof::Carried)));
+        assert!(work.current(&receipts));
+        // A receipted cell is not counted owed.
+        let receipted = Receipts {
+            fill: receipts.fill,
+            source: receipts.source,
+            image,
+            fill_stamp,
+            layer_stamp: receipts.layer_stamp,
+            home_stamp,
+            stable: std::cell::Cell::new(true),
+            issued: std::cell::Cell::new(0),
+        };
+        let plain = s.plan_ordered_alias_refill(&receipted, base, &want, caps).expect("receipted");
+        assert!(!plain.carried && plain.proofs.iter().all(|p| !matches!(p, Proof::Carried | Proof::Located { .. })));
+        // Off again: the refusal is as before.
+        s.stand.carry = false;
+        assert!(plan(&s).is_none());
+        s.active.surfaces.clear();
+    }
+
+    /// G487 carry: an arena home no receipt orders (no dispatch word, no recorded fill) is copied as the arena holds it (`Proof::Located`), and the
+    /// plan stops being current once the arena places the bytes elsewhere. Strict gives no plan.
+    #[test]
+    fn n20n2_two_homes_ordered_refill_copies_an_unreceipted_arena_home_under_carry_only() {
+        use crate::gpu::native_frame::images::refill::Route;
+        use crate::gpu::native_frame::images::tests::refill::entry;
+        use ash::vk::Handle;
+
+        struct Memory {
+            image: vk::Image,
+            source: GuestRange,
+            layer_stamp: u64,
+            home_stamp: u64,
+            moved: std::cell::Cell<bool>,
+        }
+        impl Arena for Memory {
+            fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+                Ok(BufRef { buffer: vk::Buffer::from_raw(17), offset: if self.moved.get() { 8192 } else { 4096 }, len: r.len })
+            }
+            fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> {
+                panic!("device composition has no CPU read")
+            }
+            fn save_hole(&self, _: GuestRange) -> Option<&str> {
+                None
+            }
+            fn clip_epoch(&self) -> Option<(u64, u64, u64)> {
+                Some((1, 0, 0))
+            }
+            fn ordered_cell_clip(&self, clip: GuestRange, image: vk::Image, layer_stamp: u64, home_stamp: u64) -> bool {
+                (clip, image, layer_stamp, home_stamp) == (self.source, self.image, self.layer_stamp, self.home_stamp)
+            }
+        }
+
+        let tile = 1u64 << 16;
+        let target_len = 2 * tile;
+        let base = 0x1000_0000;
+        let writer = base + tile;
+        let end = base + target_len;
+        let mut s = NativeImages::new();
+        let mut src = entry(writer, thin(27, 128, 64), vk::Format::R32G32_UINT, Made::Texture, 1, 1);
+        let mut dst = entry(base, thin(9, 256, 64), vk::Format::R16G16B16A16_SFLOAT, Made::Texture, 1, 1);
+        src.image = vk::Image::from_raw(11);
+        dst.image = vk::Image::from_raw(12);
+        let image = src.image;
+        s.surf_insert(writer, src);
+        s.surf_insert(base, dst);
+        s.link_overlaps(base);
+        s.retirement.live_retire = true;
+        let fill_stamp = issue::arena::write_stamp();
+        let home_stamp = issue::arena::write_stamp();
+        s.contents.ledger.record_levels(writer, 0, 0, (0, 1));
+        s.contents.ledger.homes.put(writer, end, Home::Cell { base: writer, level: 0, layer: 0 }, home_stamp);
+        s.contents.ledger.homes.put(base, writer, Home::Arena, fill_stamp);
+        s.alias_owe(writer, base, &[(writer, end)], BTreeSet::from([(0, 0)]));
+        let memory = Memory {
+            image,
+            source: GuestRange { base: writer, len: tile },
+            layer_stamp: s.contents.ledger.latest_layer[&(writer, 0)],
+            home_stamp,
+            moved: std::cell::Cell::new(false),
+        };
+        let want = [Cell { level: 0, layer: 0, window: (0, target_len), route: Route::Cpu }];
+        let caps = TransferCaps::default();
+        assert!(s.plan_ordered_alias_refill(&memory, base, &want, caps).is_none(), "strict: an arena home with no receipt gives no plan");
+        s.stand.carry = true;
+        let work = s.plan_ordered_alias_refill(&memory, base, &want, caps).expect("carry copies the arena home as it stands");
+        assert!(work.carried);
+        assert!(work.transfer.arena_fills.is_empty());
+        assert_eq!(work.transfer.arena_reads, [BufRef { buffer: vk::Buffer::from_raw(17), offset: 4096, len: tile }]);
+        assert!(work.proofs.iter().any(|p| matches!(p, Proof::Located { .. })));
+        assert!(work.current(&memory));
+        memory.moved.set(true);
+        assert!(!work.current(&memory), "the arena placed the bytes elsewhere");
+        s.stand.carry = false;
         s.active.surfaces.clear();
     }
 

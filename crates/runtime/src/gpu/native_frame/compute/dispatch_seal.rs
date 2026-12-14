@@ -2443,6 +2443,28 @@ pub(super) const OVERWRITE_WRITE_ONLY: RowKey<'static> = RowKey {
     prerequisite: "analysed resource per kind/write/read/atomic",
 };
 
+/// Whether the code reads TEXELS of this image resource (n20cq item 2): an atomic, or a read the program's own instructions on it make
+/// (`ImageUses::reads_texels`: a sample, a gather, a fetch, a compare form, an unnamed opcode, or no declared use at all). The plan's
+/// `read` flag is set by every MIMG op that is not a store (`rdna::analysis`), so a size query (`image_get_resinfo`), a LOD query
+/// (`image_get_lod`) are `read` there although they return no texel (RDNA2 ISA 8.2 MIMG; the same rule `ImageUses::reads_texels` gives
+/// the image store). The flag is waived only when a shape query explains it and no instruction names a texel read: a `read` flag that
+/// no instruction explains stays a read (fails safe). The plan flag itself is left as it is: the translator reads it. A resource the
+/// plan does not mark `read` is never a texel read, whatever `uses` says.
+pub(in crate::gpu::native_frame) fn reads_texels_of(res: &rdna::analysis::Resource, uses: &super::super::issue::seam::ImageUses) -> bool {
+    res.atomic || (res.read && (uses.reads_texels() || !uses.queries_shape()))
+}
+
+/// The resource as the store-only gates must see it (`decide_overwrite_write_only`, the volume proof, the mip-write gate): an image the
+/// plan marks `read` only because the code asks its size or LOD is given with `read` cleared. None: the plan's own resource is already
+/// right (not an image, not `read`, an atomic, or a real texel read), so nothing is copied.
+pub(super) fn texel_free_view(res: &rdna::analysis::Resource, uses: &super::super::issue::seam::ImageUses) -> Option<rdna::analysis::Resource> {
+    (res.kind == ResKind::Image && res.read && !reads_texels_of(res, uses)).then(|| {
+        let mut view = res.clone();
+        view.read = false;
+        view
+    })
+}
+
 #[inline(always)]
 fn decide_overwrite_write_only<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>,
@@ -3424,4 +3446,117 @@ pub(super) fn read_watchdog_fence<P: EvaluationPolicy>(
 ) -> Result<(), &'static str> {
     let result = decide_watchdog_fence(evaluation, recorder, source, bytes);
     rdna::consume_decision!(P, evaluation, "wifcomp.dispatch.watchdog.use", result)
+}
+
+/// Unit CQ item 2: a size or LOD query of an image is no read of its texels. The plan marks it `read`; the store-only gates and the input
+/// pin ask `reads_texels_of`.
+#[cfg(test)]
+mod n20cq_tests {
+    use super::*;
+    use super::super::super::images::image_uses;
+    use rdna::analysis::{ResKind, Resource};
+
+    fn mimg_words(name: &str, vaddr: u32, vdata: u32, srsrc_sgpr: u32) -> [u32; 2] {
+        let op = u32::from(rdna::tables::MIMG.iter().find(|&&(_, n)| n == name).unwrap().0);
+        [0xF000_0000 | (op & 0x7F) << 18 | (op >> 7) & 1 | 0xf << 8 | 1 << 3, vaddr | vdata << 8 | (srsrc_sgpr / 4) << 16]
+    }
+
+    /// The plan of a program that runs the listed image instructions on the T# of s[0:7] (user data) and ends. None: it does not decode
+    /// or names no image.
+    fn plan_of(names: &[&str]) -> Option<(Vec<rdna::Inst>, rdna::analysis::Plan)> {
+        let mut words = Vec::new();
+        for name in names {
+            words.extend(mimg_words(name, 0, 4, 0));
+        }
+        words.push(0xbf810000);
+        let code = rdna::decode_native_program(&words).ok()?;
+        let named: Vec<_> = code.iter().filter(|i| i.enc == rdna::Enc::Mimg).map(|i| i.name()).collect();
+        if named.len() != names.len() || named.iter().zip(names).any(|(got, want)| *got != Some(*want)) {
+            return None;
+        }
+        let plan = rdna::analysis::analyze_native(&code, 8, 0, &rdna::analysis::Seeds::default());
+        plan.resources.iter().any(|r| r.kind == ResKind::Image).then_some((code, plan))
+    }
+
+    /// (reads texels, the overwrite gate on the plan's own resource, the overwrite gate on the resource the gates see, the plan's resource)
+    /// of the one image of the program.
+    fn judged(names: &[&str]) -> Option<(bool, bool, bool, Resource)> {
+        let (code, plan) = plan_of(names)?;
+        assert_eq!(plan.resources.iter().filter(|r| r.kind == ResKind::Image).count(), 1);
+        let at = plan.resources.iter().position(|r| r.kind == ResKind::Image)?;
+        let res = &plan.resources[at];
+        let uses = image_uses(&code, &plan)[at];
+        let reads = reads_texels_of(res, &uses);
+        let view = texel_free_view(res, &uses);
+        let own = overwrite_write_only(&mut Evaluation::off(), res);
+        let seen = overwrite_write_only(&mut Evaluation::off(), view.as_ref().unwrap_or(res));
+        Some((reads, own, seen, res.clone()))
+    }
+
+    /// A generator that asks its own size and stores: the plan says `read` (the flag stays), no texel is read, and the overwrite gate holds
+    /// on the resource the gates see. Must change nothing: a load, an atomic, a sample or a compare form with it is still a read; a plain
+    /// store is as it was.
+    #[test]
+    fn a_size_query_and_a_store_make_a_store_only_image_and_every_texel_read_stays_one() {
+        let (reads, own, seen, res) = judged(&["image_get_resinfo", "image_store"]).expect("decodes");
+        assert!(res.written && res.read && !res.atomic, "the premise: the plan flags a size query as a read");
+        assert!(!reads && !own && seen, "no input, and a write-only overwrite on the resource the gates see");
+        let (reads, own, seen, _) = judged(&["image_get_lod", "image_store"]).expect("decodes");
+        assert!(!reads && !own && seen, "a LOD query likewise");
+        let (reads, own, seen, res) = judged(&["image_store"]).expect("decodes");
+        assert!(!res.read && !reads && own && seen, "a plain store is as it was");
+        let (reads, own, seen, _) = judged(&["image_store_pck"]).expect("decodes");
+        assert!(!reads && own && seen, "a packed store likewise");
+        // A size query of an image that is never stored to reads nothing either.
+        let (reads, ..) = judged(&["image_get_resinfo"]).expect("decodes");
+        assert!(!reads, "a size query alone");
+        for read in ["image_load", "image_load_mip", "image_load_pck", "image_sample", "image_sample_c_lz", "image_gather4", "image_atomic_add", "image_atomic_swap"] {
+            let (reads, own, seen, _) = judged(&["image_get_resinfo", "image_store", read]).expect(read);
+            assert!(reads && !own && !seen, "{read}: a read of texels with it keeps the input and refuses the overwrite");
+            let (reads, ..) = judged(&[read]).expect(read);
+            assert!(reads, "{read} alone");
+        }
+    }
+
+    /// Every MIMG opcode of the table, through the real plan: only the stores and the two queries read no texel, alone and with a store.
+    #[test]
+    fn every_image_opcode_agrees_with_the_texel_rule_through_the_plan() {
+        let free = ["image_store", "image_store_mip", "image_store_pck", "image_store_mip_pck", "image_get_resinfo", "image_get_lod"];
+        let mut tried = 0;
+        for &(_, name) in rdna::tables::MIMG.iter() {
+            let Some((reads, ..)) = judged(&[name]) else { continue };
+            assert_eq!(reads, !free.contains(&name), "{name}");
+            let (reads, ..) = judged(&[name, "image_store"]).expect(name);
+            assert_eq!(reads, !free.contains(&name), "{name} with a store");
+            tried += 1;
+        }
+        assert!(tried > 60, "the table's opcodes were judged: {tried}");
+    }
+
+    /// The helper over made-up flags and uses: a flag no instruction explains stays a read; no use at all stays a read; the view is made only
+    /// for an image the plan flags and the code does not read.
+    #[test]
+    fn a_read_flag_no_instruction_explains_stays_a_read() {
+        use super::super::super::issue::seam::ImageUses;
+        let image = |read: bool, atomic: bool| Resource {
+            kind: ResKind::Image, dwords: Vec::new(), written: true, read, formatted: false, atomic, table: None, extent: None,
+            proven_extent: None, proven_index: 0, proven_voffset: 0, proven_soffset: 0, scalar: false,
+        };
+        let uses_of = |names: &[&str]| -> ImageUses {
+            let (code, plan) = plan_of(names).expect("decodes");
+            let at = plan.resources.iter().position(|r| r.kind == ResKind::Image).unwrap();
+            image_uses(&code, &plan)[at]
+        };
+        let (store, query) = (uses_of(&["image_store"]), uses_of(&["image_get_resinfo"]));
+        assert!(reads_texels_of(&image(true, false), &store), "a read flag with only a store: not explained");
+        assert!(reads_texels_of(&image(true, false), &ImageUses::default()), "no use at all");
+        assert!(!reads_texels_of(&image(true, false), &query), "a size query explains it");
+        assert!(!reads_texels_of(&image(false, false), &query), "no flag, no read");
+        assert!(reads_texels_of(&image(false, true), &store), "an atomic");
+        assert!(texel_free_view(&image(true, false), &query).is_some_and(|v| !v.read && v.written));
+        assert!(texel_free_view(&image(true, false), &store).is_none());
+        assert!(texel_free_view(&image(false, false), &query).is_none());
+        let buffer = Resource { kind: ResKind::Buffer, ..image(true, false) };
+        assert!(texel_free_view(&buffer, &query).is_none(), "only an image");
+    }
 }

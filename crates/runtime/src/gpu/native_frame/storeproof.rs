@@ -863,7 +863,10 @@ pub(super) fn prove_bounded_volume(code: &[Inst], plan: &Plan, rsrc2: u32) -> Op
     let r = plan.inst_res.get(&a.pc)?.0;
     let resource = plan.resources.get(r)?;
     let saved = complement.ssrc0();
-    if resource.kind != rdna::analysis::ResKind::Image || !resource.written || resource.read || resource.atomic
+    // A size or LOD query on the image is no read of its texels (`reads_texels_of`): a generator that asks its own size is still a store-only volume.
+    let uses = super::images::image_uses(code, plan).get(r).copied().unwrap_or_default();
+    if resource.kind != rdna::analysis::ResKind::Image || !resource.written
+        || super::compute::dispatch_seal::reads_texels_of(resource, &uses)
         || !matches!(split.enc, Enc::Vopc) || split.name()? != "v_cmpx_lt_u32" || split.ext != Ext::None
         || skip_first.name()? != "s_cbranch_execz" || skip_first.branch_target()? != complement.pc
         || !scalar(complement, "s_andn2_b64", exec, saved, exec) || saved != vcc

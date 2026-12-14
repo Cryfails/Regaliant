@@ -237,10 +237,11 @@ impl ComputeDestinations<'_> {
         let reach = Region { resource: buffer.unwrap_or(Resource::Host), bytes, rect: None, z: None, samples: None };
         let runs = match resident_runs(self.arena, self.images, reach) {
             Ok(runs) => runs,
-            // The game's map moved under the snapshot. That is a retake, not an unbounded store: the refusal goes up so the
-            // caller applies the map work and takes the snapshot once more (`compute::retake_after_map_work`), and a second
-            // change refuses again. Every other failure of the snapshot keeps its answer.
-            Err(why @ "cpu_write_mapping_changed") => return Err(why),
+            // The game's map moved under the snapshot, or the image store still owes the map work of a change it took
+            // (`resource_maps_pending`). Both are a retake, not an unbounded store: the refusal goes up so the caller applies
+            // the map work and takes the snapshot once more (`compute::retake_after_map_work`), and a second change refuses
+            // again. Every other failure of the snapshot keeps its answer.
+            Err(why) if map_work_owed(why) => return Err(why),
             Err(_) => return Ok(Destination::Unbounded),
         };
         let Some(aliases) = direct_aliases(self.arena, &runs) else {
@@ -256,6 +257,13 @@ impl ComputeDestinations<'_> {
             Destination::Allocation { bounds: bytes, runs: runs.into(), aliases: aliases.into() }
         })
     }
+}
+
+/// The two answers that mean "the map work is not applied yet", not "this cannot be bounded": the game's map moved under the snapshot
+/// (`cpu_write_mapping_changed`), and the image store holds map changes it has not taken (`resource_maps_pending`,
+/// `LockedImages::with_aliases`). A caller that can apply the work (`ImageStore::map_work`) applies it and asks once more.
+pub(super) fn map_work_owed(why: &str) -> bool {
+    matches!(why, "cpu_write_mapping_changed" | "resource_maps_pending")
 }
 
 pub(super) fn resident_runs(arena: &dyn Arena, images: &dyn ImageStore, reach: Region) -> Result<Vec<Backing>, &'static str> {
@@ -1088,26 +1096,48 @@ pub(super) fn pin_copy_source_with(
 }
 
 /// Whether the live game map is no longer the one `runs` were captured under (a run's map mark, or the arena's own mark, differs from a
-/// fresh snapshot). Asked only after `direct_aliases` said no; a store that is not Direct, or whose aliases do not line up, is not this.
+/// fresh snapshot). Asked only after `direct_aliases` said no; a store whose aliases do not line up is not this.
 fn map_moved_under(arena: &dyn Arena, runs: &[Backing]) -> bool {
-    // An engine-owned run says nothing about the game's map (`direct_aliases` refuses it for its own reason).
-    let direct = || runs.iter().filter(|run| matches!(run.storage, Storage::Direct(_)));
-    if direct().next().is_none() {
+    if runs.is_empty() {
         return false;
     }
     let (map, _) = super::ptrext::live_map_snapshot();
-    direct().any(|run| run.mark.map != map) || arena.range_mark().is_some_and(|mark| mark.map != map)
+    runs.iter().any(|run| run.mark.map != map) || arena.range_mark().is_some_and(|mark| mark.map != map)
+}
+
+/// Why `direct_aliases` said no for these runs, by name (refusal path only: the probe of an unbounded store names it).
+#[cold]
+pub(super) fn alias_walk_case(arena: &dyn Arena, runs: &[Backing]) -> &'static str {
+    if map_moved_under(arena, runs) {
+        return "map_moved";
+    }
+    let direct = runs.iter().any(|run| matches!(run.storage, Storage::Direct(_)));
+    let owned = runs.iter().any(|run| matches!(run.storage, Storage::Owned { .. }));
+    match (direct, owned) {
+        (true, true) => "alias_walk_mixed",
+        (true, false) => "alias_walk_direct",
+        (false, true) => "alias_walk_owned",
+        (false, false) => "alias_walk_empty",
+    }
 }
 
 fn direct_aliases(arena: &dyn Arena, runs: &[Backing]) -> Option<Vec<Backing>> {
-    use crate::mem::{BackingRun, VmaKind, direct_backing_runs};
     let (map, maps) = super::ptrext::live_map_snapshot();
+    aliases_in_map(arena, runs, map, &maps)
+}
+
+/// `direct_aliases` for the map snapshot `(map, maps)`. A Direct run is walked against every other Direct mapping of its physical
+/// bytes (a view that differs in lifetime or exposure is not proven: None). An Owned run is the engine's own allocation, which has
+/// exactly one view (`mem::resource_backing_aliases`): it has no alias, and its reach is its run. Both are held to the map they were
+/// captured under, so a moved map is a retake (`map_moved_under`) for either kind.
+fn aliases_in_map(arena: &dyn Arena, runs: &[Backing], map: u64, maps: &[crate::mem::MapRec]) -> Option<Vec<Backing>> {
+    use crate::mem::{BackingRun, VmaKind, direct_backing_runs};
     let mut aliases = Vec::new();
     for &source in runs {
-        let Storage::Direct(BackingRun { guest, backing, .. }) = source.storage else { return None };
         if source.mark.map != map {
             return None;
         }
+        let Storage::Direct(BackingRun { guest, backing, .. }) = source.storage else { continue };
         let end = backing.physical.checked_add(backing.len)?;
         for row in maps.iter().filter(|row| row.kind == VmaKind::Direct.code()) {
             let lo = backing.physical.max(row.phys);
@@ -4690,8 +4720,11 @@ mod n20ia_tests {
         let arena = memory();
         for (why, answer) in [
             ("cpu_write_mapping_changed", Err("cpu_write_mapping_changed")),
+            // n20cq item 1: map work the image store still owes is the same retake.
+            ("resource_maps_pending", Err("resource_maps_pending")),
             ("resource_missing_backing", Ok(true)),
             ("resource_map_changed", Ok(true)),
+            ("resource_alias_unproven", Ok(true)),
         ] {
             let images = Snapshots(why);
             let resolver = ComputeDestinations { arena: &arena, images: &images, verify_input: None, completed: None };
@@ -4699,6 +4732,91 @@ mod n20ia_tests {
             for _ in 0..2 {
                 assert_eq!(resolver.buffer_or_allocation(bytes(GUEST, LEN), true).map(|d| matches!(d, Destination::Unbounded)), answer, "{why}");
             }
+        }
+    }
+
+    /// Item 1 (n20cq): the snapshot answers `resource_maps_pending`; `buffer_or_allocation` hands it up (it is not an unbounded store), the
+    /// caller applies the map work and asks once more, and the second answer is the store's. Any other failure of the snapshot still answers
+    /// unbounded at once.
+    #[test]
+    fn n20cq_a_pending_map_work_answer_is_one_retake_after_the_apply() {
+        use super::super::compute::retake_on_map_change;
+        struct Snapshots(Cell<&'static str>);
+        impl ImageStore for Snapshots {
+            fn texture(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &[u32; 8], _: bool) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+            fn color_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs, _: u32) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+            fn depth_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+            fn sampler(&mut self, _: &[u32; 4]) -> Result<vk::Sampler, &'static str> { Err("resource_visibility_unavailable") }
+            fn written(&self, _: u64) -> Option<super::super::issue::seam::Surface> { None }
+            fn with_aliases(&self, _: &mut dyn FnMut(&dyn super::super::resource::AliasInvalidation) -> Result<(), &'static str>) -> Result<(), &'static str> {
+                Err(self.0.get())
+            }
+        }
+        let arena = memory();
+        // The map work lands (the apply), and the second snapshot fails for another reason: unbounded, and the apply ran once.
+        for (first, after, answer) in [
+            ("resource_maps_pending", "resource_missing_backing", Ok(true)),
+            ("cpu_write_mapping_changed", "resource_missing_backing", Ok(true)),
+            // The work is still owed after the apply: the second answer refuses with its own name.
+            ("resource_maps_pending", "resource_maps_pending", Err("resource_maps_pending")),
+            // Another failure is final at once: no apply, no second try.
+            ("resource_missing_backing", "resource_maps_pending", Ok(true)),
+        ] {
+            let images = Snapshots(Cell::new(first));
+            let resolver = ComputeDestinations { arena: &arena, images: &images, verify_input: None, completed: None };
+            let mut applied = 0u32;
+            let result = retake_on_map_change(&mut applied, |_| {
+                resolver.buffer_or_allocation(bytes(GUEST, LEN), true).map(|d| matches!(d, Destination::Unbounded))
+            }, |applied| { *applied += 1; images.0.set(after); });
+            let retaken = first == "resource_maps_pending" || first == "cpu_write_mapping_changed";
+            assert_eq!((result, applied), (answer, u32::from(retaken)), "{first} then {after}");
+        }
+        assert!(map_work_owed("resource_maps_pending") && map_work_owed("cpu_write_mapping_changed"));
+        for other in ["resource_missing_backing", "resource_map_changed", "resource_alias_unproven", "read_before_write", ""] {
+            assert!(!map_work_owed(other), "{other}");
+        }
+    }
+
+    fn marked(map: u64) -> super::super::issue::seam::RangeMark {
+        super::super::issue::seam::RangeMark { touched: 0, image: 0, cp: 0, map, copies: 0 }
+    }
+
+    /// An arena that keeps the one mark the alias walk compares with the map.
+    struct Marked(super::super::issue::seam::RangeMark);
+
+    impl Arena for Marked {
+        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err("resource_visibility_unavailable") }
+        fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { Err("desc_block_gpu_written") }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        fn range_mark(&self) -> Option<super::super::issue::seam::RangeMark> { Some(self.0) }
+    }
+
+    /// Item 3 (n20cq): an Owned run has exactly one view (`mem::resource_backing_aliases`), so the alias walk answers its run with no alias
+    /// instead of None (which made the store unbounded). Both kinds are held to the map they were captured under, so a moved map is a
+    /// retake. Must change nothing: a Direct run under a moved map is still None, and so is a mix with one.
+    #[test]
+    fn n20cq_an_owned_run_has_no_alias_and_the_walk_still_holds_every_run_to_the_map() {
+        let direct = Backing { mark: marked(7), ..direct_run(GUEST, LEN) };
+        let owned = Backing { mark: marked(7), ..owned_run() };
+        let arena = Marked(marked(7));
+        // Owned: bounded, no alias, with no map row read at all.
+        assert_eq!(aliases_in_map(&arena, &[owned], 7, &[]), Some(Vec::new()));
+        assert_eq!(aliases_in_map(&arena, &[owned, owned], 7, &[]), Some(Vec::new()));
+        // A map that moved since the capture is not an answer for either kind (the caller retakes: `map_moved_under`).
+        assert_eq!(aliases_in_map(&arena, &[owned], 8, &[]), None, "owned run, newer map");
+        assert_eq!(aliases_in_map(&arena, &[direct], 8, &[]), None, "direct run, newer map");
+        assert_eq!(aliases_in_map(&arena, &[owned, direct], 8, &[]), None);
+        assert_eq!(aliases_in_map(&Marked(marked(6)), &[owned], 7, &[]), None, "the arena's own mark is older than the map");
+        assert_eq!(aliases_in_map(&Marked(marked(6)), &[direct], 7, &[]), None);
+        let stale = Backing { mark: marked(6), ..owned };
+        assert_eq!(aliases_in_map(&arena, &[owned, stale], 7, &[]), None, "one run of an older map");
+        // A Direct run with no other Direct mapping of its physical bytes has no alias either, as before.
+        assert_eq!(aliases_in_map(&arena, &[direct], 7, &[]), Some(Vec::new()));
+        // The probe names the case, by the kinds of the runs the walk could not prove.
+        assert_eq!(alias_walk_case(&arena, &[]), "alias_walk_empty");
+        let moved = |run: Backing| Backing { mark: marked(u64::MAX), ..run };
+        for runs in [vec![moved(owned)], vec![moved(direct)], vec![moved(owned), moved(direct)]] {
+            assert_eq!(alias_walk_case(&arena, &runs), "map_moved");
         }
     }
 }

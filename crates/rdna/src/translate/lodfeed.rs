@@ -737,10 +737,14 @@ fn count_level<H: EmissionHook>(tr: &mut T<'_, H>, info: Word, in_table: Option<
         let z64 = tr.u64c(0);
         let present = e(tr.b.i_not_equal(bt, None, feed, z64))?;
         tr.guarded(present, &mut |tr| {
-            tr.b.capability(Capability::GroupNonUniform);
-            tr.b.capability(Capability::GroupNonUniformBallot);
-            tr.b.capability(Capability::GroupNonUniformArithmetic);
-            let sg = tr.u(spirv::Scope::Subgroup as u32);
+            let subgroup = if tr.subgroup_aggregation {
+                tr.b.capability(Capability::GroupNonUniform);
+                tr.b.capability(Capability::GroupNonUniformBallot);
+                tr.b.capability(Capability::GroupNonUniformArithmetic);
+                Some(tr.u(spirv::Scope::Subgroup as u32))
+            } else {
+                None
+            };
             let scope = tr.u(spirv::Scope::Device as u32);
             let sem = tr.u(0);
             let k256 = tr.u(FEED_BANKS);
@@ -752,8 +756,13 @@ fn count_level<H: EmissionHook>(tr: &mut T<'_, H>, info: Word, in_table: Option<
                 let a = e(tr.b.i_add(u64t, None, feed, by))?;
                 e(tr.b.convert_u_to_ptr(p32, None, a))
             };
-            let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, bank))?;
-            let same = e(tr.b.i_equal(bt, None, bank, first))?;
+            let grouping = if let Some(sg) = subgroup {
+                let first = e(tr.b.group_non_uniform_broadcast_first(u, None, sg, bank))?;
+                let same = e(tr.b.i_equal(bt, None, bank, first))?;
+                Some((sg, same))
+            } else {
+                None
+            };
             let count_at = e(tr.b.i_add(u, None, bank, k256))?;
             let off_slot = e(tr.b.i_mul(u, None, slot, k256))?;
             let count_at = e(tr.b.i_add(u, None, count_at, off_slot))?;
@@ -761,6 +770,10 @@ fn count_level<H: EmissionHook>(tr: &mut T<'_, H>, info: Word, in_table: Option<
             // atomic at most).
             let store_min = |tr: &mut T<'_, H>, d: Word, m: Word| -> R<()> {
                 let p = at(tr, d)?;
+                if tr.prepared {
+                    e(tr.b.atomic_u_min(u, None, p, scope, sem, m))?;
+                    return Ok(());
+                }
                 let (ma, ops) = (Some(spirv::MemoryAccess::ALIGNED), [Operand::LiteralBit32(4)]);
                 let held = e(tr.b.load(u, None, p, ma, ops))?;
                 let finer = e(tr.b.u_greater_than(bt, None, held, m))?;
@@ -788,6 +801,11 @@ fn count_level<H: EmissionHook>(tr: &mut T<'_, H>, info: Word, in_table: Option<
                     e(tr.b.atomic_or(u, None, p, scope, sem, bit))?;
                     Ok(())
                 })
+            };
+            let Some((sg, same)) = grouping else {
+                let one = tr.u(1);
+                store_min(tr, bank, mip)?;
+                return add_count(tr, one);
             };
             // Lanes of the subgroup on its first bank (usually all): one lane adds for them.
             tr.guarded(same, &mut |tr| {

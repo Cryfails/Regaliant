@@ -6624,6 +6624,21 @@ pub fn ring_name_function<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
     let addr = e(tr.b.function_parameter(u))?;
     let extra = e(tr.b.function_parameter(u))?;
     e(tr.b.begin_block(None))?;
+    if !tr.subgroup_aggregation {
+        let append = |tr: &mut T<'_, H>| ring_append(tr, ring, seq, queue, code, addr, extra, None);
+        // The unaggregated form uses the ring's original per-lane append.
+        // Fragment helpers have no defined result from an atomic.
+        if tr.spec.stage == Stage::Fragment {
+            let helper = fragment_helper(tr)?;
+            let active = e(tr.b.logical_not(bt, None, helper))?;
+            tr.guarded(active, &mut |tr| append(tr))?;
+        } else {
+            append(tr)?;
+        }
+        ok(tr.b.ret())?;
+        ok(tr.b.end_function())?;
+        return Ok(f);
+    }
     let zero = tr.u(0);
     let one = tr.u(1);
     let zero64 = tr.u64c(0);
@@ -6784,15 +6799,7 @@ pub fn ring_name_function<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
         })
     };
     if fragment {
-        let hv = match tr.helper_var {
-            Some(v) => v,
-            None => {
-                let v = tr.input(bt, Some(BuiltIn::HelperInvocation), None);
-                tr.helper_var = Some(v);
-                v
-            }
-        };
-        let h = e(tr.b.load(bt, None, hv, None, []))?;
+        let h = fragment_helper(tr)?;
         let nh = e(tr.b.logical_not(bt, None, h))?;
         tr.guarded(nh, &mut |tr| body(tr))?;
     } else {
@@ -6801,6 +6808,18 @@ pub fn ring_name_function<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
     ok(tr.b.ret())?;
     ok(tr.b.end_function())?;
     Ok(f)
+}
+
+fn fragment_helper<H: EmissionHook>(tr: &mut T<'_, H>) -> R<Word> {
+    let variable = match tr.helper_var {
+        Some(v) => v,
+        None => {
+            let v = tr.input(tr.t.bool_, Some(BuiltIn::HelperInvocation), None);
+            tr.helper_var = Some(v);
+            v
+        }
+    };
+    e(tr.b.load(tr.t.bool_, None, variable, None, []))
 }
 
 

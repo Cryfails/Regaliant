@@ -396,6 +396,16 @@ impl Dense {
     }
 }
 
+/// The guest ranges (`(start, end)`) a dense image's memory occupies, which the change feed follows it by: its layers (`slice` bytes each, `layers` of
+/// them from `base`) and, for a depth image, its depth plane, its stencil plane and its HTILE. The registration and the unregistration derive them from
+/// the same facts (the plan's, the entry's `Dense` and `depth_layout`), so the unregistration finds its own. A change outside every one of them is no
+/// work for `dense_apply` (its `Dense::meets` and `depth_remap::depth_meets` test the same ranges). Cost: a few additions, once per image made or buried.
+pub(in crate::gpu::native_frame::images) fn follow_ranges(base: u64, slice: u64, layers: u32, depth: Option<depth_layout::DepthLayout>) -> Vec<(u64, u64)> {
+    let whole = (base, base.saturating_add(slice.saturating_mul(u64::from(layers))));
+    let planes = depth.into_iter().flat_map(|d| [d.depth.map(|p| p.range()), d.stencil.map(|p| p.range()), d.htile_range()]).flatten();
+    std::iter::once(whole).chain(planes.map(|r| (r.base, r.base.saturating_add(r.len)))).filter(|r| r.0 < r.1).collect()
+}
+
 /// The parts of the sorted, disjoint `spans` inside `lo..hi`, cut to it, touching parts joined.
 pub fn cut(spans: &[(u64, u64)], lo: u64, hi: u64) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
@@ -792,7 +802,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let spans = arena.non_resident_spans(GuestRange { base: p.base, len: layout.slice_size.saturating_mul(u64::from(p.layers)) });
         self.fill_line(format!("{fallback}: surface {:#x} {:?} {}x{} lv{} x{} made dense, {} non-resident span(s) uploaded as zero bytes", p.base, p.format, p.width, p.height, p.levels, p.layers, spans.len()));
         if let Some(lane) = &self.sparse.lane {
-            lane.with(|feed, _| feed.register_dense(p.base, generation));
+            let ranges = follow_ranges(p.base, layout.slice_size, p.layers, p.depth_layout);
+            lane.with(|feed, _| feed.register_dense_planes(p.base, &ranges, generation));
         }
         let mut dense = Dense::new(p, layout, fallback, spans);
         if saved.is_none() {
@@ -1183,6 +1194,50 @@ pub(crate) mod fiximgk_witnesses {
             }
         }
         batch
+    }
+
+    /// The ranges the feed follows a dense image by are the ranges its map routes test: a plain image's layers, and a depth image's depth plane, stencil
+    /// plane and HTILE. Every event either route says meets the image is met by the ranges (the feed never withholds one `dense_apply` would act on). Must
+    /// change nothing: an event outside every part (below, above, touching an end) meets neither.
+    #[test]
+    fn follow_ranges_cover_what_the_map_routes_test() {
+        use super::super::feed::meets_ranges;
+        let (mut entry, dense, layout, desc) = fixture();
+        let whole = (dense.base, dense.base + dense.slice * u64::from(dense.layers));
+        assert_eq!(follow_ranges(dense.base, dense.slice, dense.layers, None), vec![whole]);
+        assert_eq!(follow_ranges(dense.base, 0, 2, None), Vec::<(u64, u64)>::new(), "an image with no bytes follows nothing");
+        let depth = depth_layout::PlaneLayout::from_native(dense.base, desc, &layout, 1);
+        let layout_of = DepthLayout { depth: Some(depth), stencil: None, conv: crate::gpu::native_frame::images::depth_formats::DepthConv::Exact };
+        entry.depth_layout = Some(layout_of);
+        let ranges = {
+            let mut r = follow_ranges(dense.base, dense.slice, dense.layers, Some(layout_of));
+            r.sort_unstable();
+            r
+        };
+        assert!(ranges.contains(&whole) && ranges.iter().all(|r| r.0 < r.1));
+        let plane = depth.range();
+        assert!(ranges.contains(&(plane.base, plane.base + plane.len)), "the depth plane is followed");
+        let merged = {
+            let mut m: Vec<(u64, u64)> = Vec::new();
+            for r in ranges {
+                match m.last_mut() {
+                    Some(l) if r.0 <= l.1 => l.1 = l.1.max(r.1),
+                    _ => m.push(r),
+                }
+            }
+            m
+        };
+        let (lo, end) = (whole.0, whole.1);
+        for (start, stop) in [(lo - 4096, lo), (lo - 4096, lo + 1), (lo + 1, lo + 2), (end - 1, end + 4096), (end, end + 4096), (lo, end), (lo - 4096, end + 4096)] {
+            let event = MapEvent { map_gen: 3, start, end: stop };
+            let by_range = meets_ranges(&merged, &event);
+            if dense.meets(&[event]) || super::super::depth_remap::depth_meets(&entry, &[event]) {
+                assert!(by_range, "event {start:#x}..{stop:#x} meets the image and must be handed over");
+            }
+            if start < lo && stop <= lo || start >= end {
+                assert!(!by_range, "event {start:#x}..{stop:#x} is outside every part");
+            }
+        }
     }
 
     #[test]

@@ -725,6 +725,32 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
         self.stale.overlaps(addr, addr.saturating_add(len)) || self.arena.gpu_written(GuestRange { base: addr, len })
     }
 
+    /// Whether this reader belongs to a live call (G487: a live call carries a missing proof instead of refusing, and never invents a value).
+    #[inline]
+    pub(super) fn is_live(&self) -> bool {
+        matches!(self.unrun, Some(BookRef::Live(..)))
+    }
+
+    /// Whether this reader may supply a stand-in word for a replay (`--run-all`): the lax log is given and the call is not live. A live
+    /// reader's log only holds words a skipped writer covers, read as the arena holds them (the game's own bytes).
+    #[inline]
+    pub(super) fn stands_in(&self) -> bool {
+        self.lax.is_some() && !self.is_live()
+    }
+
+    /// Whether a word read so far was a replay stand-in or a save-proof substitute: the log is not empty and the call is not live.
+    /// (A live call's words are the game's own memory; each is counted as unproven by the dispatch, never trusted as a proof.)
+    #[inline]
+    pub(super) fn substituted(&self) -> bool {
+        !self.is_live() && self.lax.is_some_and(|l| !l.borrow().is_empty())
+    }
+
+    /// How many words the log holds (0 without one): a proof that must not rest on a carried word compares it before and after its reads.
+    #[inline]
+    pub(super) fn carried_len(&self) -> usize {
+        self.lax.map_or(0, |l| l.borrow().len())
+    }
+
     /// A word a skipped command may have written is not the save's (and not a copy's destination, whose source it may have changed).
     fn unrun_check(&self, addr: u64) -> Result<(), Why> {
         let r = GuestRange { base: addr, len: 4 };
@@ -850,7 +876,8 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                 decisive_table_visit(self.watch, R::GuestContents, 0, "holed_word_has_proven_versioned_contents", version.is_some(), Some(addr));
             }
             if !seal_range!(self.watch, "guest.word.contents_proved", 0, version, check_contents_proved) {
-                match self.lax {
+                // (A live call never takes the save's word as a stand-in: the bytes are not the game's own, so the refusal stays.)
+                match self.lax.filter(|_| !self.is_live()) {
                     Some(l) => {
                         self.watch.substituted_operand();
                         l.borrow_mut().push((addr, super::draw::save_kind_name(kind)));
@@ -876,7 +903,9 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
                     // The actual run-all path keeps its stand-in. The
                     // shadow report needs an observed word: an arena gap
                     // supplies no bytes for this predicate to evaluate.
-                    Err(hole::ARENA_GAP) if self.lax.is_some() && !self.watch.surveys_operands() => {
+                    // (A live call never invents the zero word: `arena_gap` there is memory no mapping holds, a PS5 page fault, and it
+                    // refuses by that name.)
+                    Err(hole::ARENA_GAP) if self.stands_in() && !self.watch.surveys_operands() => {
                         if let Some(l) = self.lax {
                             self.watch.substituted_operand();
                             l.borrow_mut().push((addr, hole::ARENA_GAP));
@@ -1111,7 +1140,8 @@ impl<const OBSERVE: bool, W: Watch> GuestReader<'_, OBSERVE, W> {
             self.watch.exact(R::VsharpUntainted, untouched, Some(v.base));
             decisive_table_visit(self.watch, R::VsharpUntainted, 0, "vsharp_has_no_substituted_word", untouched, Some(v.base));
         }
-        if !untouched {
+        // (A live call's descriptor words that a skipped writer covers are the game's own memory: carried, counted by the dispatch.)
+        if !untouched && !self.is_live() {
             return Err(Why::at(refusal::IMAGE_TABLE_EXTENT, v.base));
         }
         Ok(v)
@@ -1436,6 +1466,144 @@ mod tests {
         refused(g.ptr_addr(&Ptr::User(0), &[0x1000, 0x0010_0000], 0), 0x0010_0000_0000_1000);
         // 0xFFFF in bits 63:48 with bit 47 clear is no sign extension: refused.
         refused(g.ptr_addr(&Ptr::User(0), &[0x1000, 0xFFFF_0000], 0), 0xFFFF_0000_0000_1000);
+    }
+
+    /// An arena of dwords like [`Words`] whose every word is a save hole (`gpu_image_contents`): a replay's save does not prove it.
+    struct Holed(Words);
+
+    impl Arena for Holed {
+        fn locate(&self, r: GuestRange) -> Result<BufRef, &'static str> {
+            self.0.locate(r)
+        }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            self.0.read(r, out)
+        }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> {
+            Some("gpu_image_contents")
+        }
+    }
+
+    const WRITTEN: u64 = 0x40;
+    const VALUE: u32 = 0xabcd_1234;
+
+    /// A memory with `VALUE` at `WRITTEN` and a shared live book on which a skipped command wrote the dword there.
+    fn skipped_writer() -> (Words, super::super::issue::seam::LiveBook) {
+        let mut mem = vec![0u32; 64];
+        mem[WRITTEN as usize / 4] = VALUE;
+        let shared = super::super::issue::seam::LiveBook::default();
+        {
+            let mut book = shared.write();
+            book.cmd = 7;
+            book.note(GuestRange { base: WRITTEN, len: 4 });
+        }
+        shared.mark();
+        (Words(mem), shared)
+    }
+
+    /// G487 (unit C, guest.rs): a word a skipped writer covers. A live reader with the log reads it from memory as it is and notes it by
+    /// name (address, `unrun_writer_read`): the bytes are the game's own, the writer never ran. The same reader without the log (every
+    /// reader that is not a dispatch's own) refuses by that name, as before. A word no skipped writer covers is read as before and notes
+    /// nothing (the must-change-nothing case).
+    #[test]
+    fn a_live_reader_carries_a_word_a_skipped_writer_covers_and_a_reader_without_the_log_refuses() {
+        let (arena, shared) = skipped_writer();
+        let (stale, delta) = (RangeSet::default(), super::super::issue::seam::Unrun::default());
+        let log = std::cell::RefCell::new(Vec::new());
+        let carrying = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Live(&shared, &delta)), blanket: true, log: None, sub: None, lax: Some(&log), watch: () };
+        assert!(carrying.is_live() && !carrying.stands_in(), "a live reader never stands in");
+        assert_eq!(carrying.word(WRITTEN).unwrap(), VALUE);
+        assert_eq!(*log.borrow(), vec![(WRITTEN, refusal::UNRUN_WRITER_READ)]);
+        assert_eq!(carrying.carried_len(), 1);
+        assert!(!carrying.substituted(), "a live reader's carried word is no replay substitute");
+        // Not covered: read as before, nothing noted.
+        assert_eq!(carrying.word(0).unwrap(), 0);
+        assert_eq!(log.borrow().len(), 1);
+        // No log: the refusal, by name and address.
+        let strict = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Live(&shared, &delta)), blanket: true, log: None, sub: None, lax: None, watch: () };
+        let why = strict.word(WRITTEN).unwrap_err();
+        assert_eq!((why.verdict, why.addr), (refusal::UNRUN_WRITER_READ, Some(WRITTEN)));
+        assert_eq!(strict.carried_len(), 0);
+    }
+
+    /// G487: the arena-gap zero word is a replay stand-in only. A `--run-all` reader (plain book, log) reads the gap as zero and notes
+    /// `arena_gap`; a live reader with the log refuses `arena_gap` (memory no mapping holds, a PS5 page fault); a reader with no log
+    /// refuses in both books.
+    #[test]
+    fn the_arena_gap_zero_word_is_a_replay_stand_in_only() {
+        let arena = Words(vec![0u32; 64]);
+        let stale = RangeSet::default();
+        let gap = 0x1000u64;
+        let replay_book = super::super::issue::seam::Unrun { run_all: true, ..Default::default() };
+        let log = std::cell::RefCell::new(Vec::new());
+        let replay = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Plain(&replay_book)), blanket: true, log: None, sub: None, lax: Some(&log), watch: () };
+        assert!(replay.stands_in());
+        assert_eq!(replay.word(gap).unwrap(), 0);
+        assert_eq!(*log.borrow(), vec![(gap, hole::ARENA_GAP)]);
+        assert!(replay.substituted());
+        let shared = super::super::issue::seam::LiveBook::default();
+        let delta = super::super::issue::seam::Unrun::default();
+        let live_log = std::cell::RefCell::new(Vec::new());
+        let live = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Live(&shared, &delta)), blanket: true, log: None, sub: None, lax: Some(&live_log), watch: () };
+        let why = live.word(gap).unwrap_err();
+        assert_eq!((why.verdict, why.addr), (hole::ARENA_GAP, Some(gap)));
+        assert!(live_log.borrow().is_empty(), "no word was invented");
+        let bare = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Plain(&replay_book)), blanket: true, log: None, sub: None, lax: None, watch: () };
+        assert_eq!(bare.word(gap).unwrap_err().verdict, hole::ARENA_GAP);
+    }
+
+    /// G487 must-change-nothing: a word the save does not prove (a hole) is a replay stand-in too. A `--run-all` reader reads it and notes the
+    /// hole's name; a live reader with the log still refuses `desc_not_proven` (the bytes are not the game's own).
+    #[test]
+    fn a_save_hole_word_is_read_by_a_run_all_reader_and_refused_by_a_live_one() {
+        let arena = Holed(Words(vec![7u32; 64]));
+        let stale = RangeSet::default();
+        let replay_book = super::super::issue::seam::Unrun { run_all: true, ..Default::default() };
+        let log = std::cell::RefCell::new(Vec::new());
+        let replay = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Plain(&replay_book)), blanket: true, log: None, sub: None, lax: Some(&log), watch: () };
+        assert_eq!(replay.word(0x10).unwrap(), 7);
+        assert_eq!(log.borrow().len(), 1);
+        let shared = super::super::issue::seam::LiveBook::default();
+        let delta = super::super::issue::seam::Unrun::default();
+        let live_log = std::cell::RefCell::new(Vec::new());
+        let live = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Live(&shared, &delta)), blanket: true, log: None, sub: None, lax: Some(&live_log), watch: () };
+        assert_eq!(live.word(0x10).unwrap_err().verdict, refusal::DESC_NOT_PROVEN);
+        assert!(live_log.borrow().is_empty());
+    }
+
+    /// G487: the descriptor of a live reader whose words a skipped writer covers is read from memory as it is (the V# `untouched` check
+    /// no longer refuses it live); a replay reader that substituted a word still refuses `image_table_extent`.
+    #[test]
+    fn a_v_sharp_with_a_carried_word_is_read_live_and_refused_in_a_replay() {
+        let g_ok = 0x1234_5600u64;
+        let v = vsharp(g_ok, 0, 0);
+        let mut mem = vec![0u32; 64];
+        mem[WRITTEN as usize / 4..WRITTEN as usize / 4 + 4].copy_from_slice(&v);
+        let arena = Words(mem);
+        let stale = RangeSet::default();
+        let words = [Prov::Mem(Ptr::User(0), 0), Prov::Mem(Ptr::User(0), 4), Prov::Mem(Ptr::User(0), 8), Prov::Mem(Ptr::User(0), 12)];
+        let user = [WRITTEN as u32, 0];
+        // A live book with a skipped writer over the first word of the descriptor.
+        let shared = super::super::issue::seam::LiveBook::default();
+        {
+            let mut book = shared.write();
+            book.cmd = 9;
+            book.note(GuestRange { base: WRITTEN, len: 4 });
+        }
+        shared.mark();
+        let delta = super::super::issue::seam::Unrun::default();
+        let log = std::cell::RefCell::new(Vec::new());
+        let live = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Live(&shared, &delta)), blanket: true, log: None, sub: None, lax: Some(&log), watch: () };
+        let got = live.binding_vsharp(&words, &user, 0).expect("a live reader carries the descriptor");
+        assert_eq!(got.base, g_ok);
+        assert_eq!(*log.borrow(), vec![(WRITTEN, refusal::UNRUN_WRITER_READ)]);
+        // The same descriptor in a replay's book: the substituted word makes the descriptor refuse, as before.
+        let mut replay_book = super::super::issue::seam::Unrun { run_all: true, ..Default::default() };
+        replay_book.cmd = 9;
+        replay_book.note(GuestRange { base: WRITTEN, len: 4 });
+        let replay_log = std::cell::RefCell::new(Vec::new());
+        let replay = Guest { arena: &arena, stale: &stale, unrun: Some(BookRef::Plain(&replay_book)), blanket: true, log: None, sub: None, lax: Some(&replay_log), watch: () };
+        assert_eq!(replay.binding_vsharp(&words, &user, 0).unwrap_err().verdict, refusal::IMAGE_TABLE_EXTENT);
+        assert_eq!(replay_log.borrow().len(), 1);
     }
 
     /// The chain the device follows (a pointer on the way a shader of the frame wrote): its known prefix is the decoded address, the same

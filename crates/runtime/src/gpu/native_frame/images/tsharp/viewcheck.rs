@@ -2,6 +2,7 @@
 //! The RT/depth alias, sparse residency and sRGB remakes have separate owners.
 
 use super::*;
+use crate::gpu::native_frame::issue::seam::ViewForm;
 use crate::gpu::native_frame::issue::allwhy::what_if::{
     Outcome,
     wifrange::{RangeRule as R, Watch},
@@ -24,6 +25,9 @@ const STORAGE_FEATURE: &str = name::IMAGE_VIEW_STORAGE_FEATURE;
 struct Facts {
     features: vk::FormatFeatureFlags,
     cube_array: bool,
+    /// `sampler2DViewOf3D` and `image2DViewOf3D` of `VK_EXT_image_2d_view_of_3d` (`vk::image_2d_view_of_3d`): what a 2D view of a volume needs.
+    sampled_2d_of_3d: bool,
+    storage_2d_of_3d: bool,
     min_lod: bool,
     msaa_storage: bool,
 }
@@ -96,10 +100,20 @@ fn view_usage(
     facts: Facts,
     mut check: impl FnMut(u8, bool, &'static str),
 ) {
-    let cube_array = texture_view_type(s.dim, storage) == vk::ImageViewType::CUBE_ARRAY;
+    // The view of the form the use reads the T# in (`viewform::form_view`: the replay of the live view maker), not the T#'s own view type: a stage that
+    // declares another dimension than its T# reads a view of another type and layers, and a refusal of the form is the live one. The T#'s own form
+    // (`ViewForm::Unset`, or a form equal to the T#'s dimension) is the spec's own view, as it was.
+    let form = uses.key_form();
+    let offer = crate::gpu::native_frame::images::view_offer_of(facts.cube_array, facts.sampled_2d_of_3d, facts.storage_2d_of_3d);
+    let own = viewform::ViewShape { ty: texture_view_type(s.dim, storage), layers: (s.base_layer, s.view_layers), slices: s.slices, own: true };
+    let (shape, refusal) = match viewform::form_view(s, form, storage, &offer) {
+        Ok(shape) => (shape, None),
+        Err(why) => (own, Some(why)),
+    };
+    let cube_array = shape.ty == vk::ImageViewType::CUBE_ARRAY;
     // VkImageViewCreateInfo-viewType-01004: "If the imageCubeArray feature is
     // not enabled, viewType must not be VK_IMAGE_VIEW_TYPE_CUBE_ARRAY."
-    check(2, !cube_array || facts.cube_array, ARRAY_OFFER);
+    check(2, refusal != Some(viewform::CUBE_ARRAY_UNOFFERED) && (!cube_array || facts.cube_array), ARRAY_OFFER);
     // VkImageViewCreateInfo-subresourceRange-01718: baseMipLevel + levelCount
     // must not exceed the mipLevels used to create the image.
     check(
@@ -111,12 +125,12 @@ fn view_usage(
     // layerCount must not exceed the source's arrayLayers for this view.
     check(
         4,
-        in_range((s.base_layer, s.view_layers), s.layers),
+        in_range(shape.layers, s.layers),
         LAYER_LIMIT,
     );
     // VkImageViewCreateInfo-viewType-02961: cube array layerCount must be a
     // multiple of six when it names a count.
-    check(5, !cube_array || s.view_layers % 6 == 0, CUBE_LAYERS);
+    check(5, refusal != Some(viewform::CUBE_LAYERS) && (!cube_array || shape.layers.1 % 6 == 0), CUBE_LAYERS);
     // VkImageViewCreateInfo-usage-02274/02275: the resultant view's features
     // must contain SAMPLED_IMAGE_BIT or STORAGE_IMAGE_BIT for the respective usage.
     check(
@@ -136,6 +150,12 @@ fn view_usage(
         check(7, false, reason);
     } else {
         check(7, true, "-");
+    }
+    // The rest of the form's own refusals (Vulkan has no view of the pair, a volume as a 2D array, a 2D view of a volume the device or the image does not
+    // allow, two forms of one T#): the live view maker's names, checked for a use that reads the T# in a form (the T#'s own view has none).
+    if form != ViewForm::Unset {
+        let other = refusal.filter(|&why| why != viewform::CUBE_ARRAY_UNOFFERED && why != viewform::CUBE_LAYERS);
+        check(9, other.is_none(), other.unwrap_or("-"));
     }
 }
 
@@ -291,9 +311,12 @@ pub(super) fn observe(
         watch.unknown(R::ImageSpec, IMAGE_OFFER);
         return;
     };
+    let image_2d_of_3d = crate::gpu::vk::image_2d_view_of_3d();
     let facts = Facts {
         features: format_features(device, spec.format),
         cube_array: offer.report.features.image_cube_array,
+        sampled_2d_of_3d: image_2d_of_3d.0,
+        storage_2d_of_3d: image_2d_of_3d.1,
         min_lod: crate::gpu::vk::image_view_min_lod(),
         msaa_storage: device.storage_image_multisample,
     };
@@ -356,6 +379,8 @@ mod tests {
         let facts = Facts {
             features: vk::FormatFeatureFlags::SAMPLED_IMAGE,
             cube_array: true,
+            sampled_2d_of_3d: false,
+            storage_2d_of_3d: false,
             min_lod: true,
             msaa_storage: false,
         };
@@ -417,6 +442,49 @@ mod tests {
             assert!(report.contains(reason), "{report}");
             assert!(!report.contains(ALLOCATION), "{report}");
         }
+    }
+
+    /// The preflight checks the view of the form the use reads the T# in (`viewform::form_view`), not the T#'s own view type: a stage that declares another
+    /// dimension than its T# reads a view of another type and layers. Collected part by part (part number, pass, the name).
+    #[test]
+    fn the_preflight_checks_the_view_of_the_form_the_use_reads_and_the_own_form_as_it_was() {
+        use rdna::translate::ImageDim;
+        let spec = |ty: u32, depth: u32| {
+            let words = [0x100, (56 << 20) | (3 << 30), 3 | (15 << 14), ty << 28, depth, 0, 0, 0];
+            texture_spec_mapped(&words, false, false, false, ImageUses::default(), vkformat::preferred).unwrap()
+        };
+        let facts = |cube_array, sampled, storage| Facts {
+            features: vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE,
+            cube_array, sampled_2d_of_3d: sampled, storage_2d_of_3d: storage, min_lod: true, msaa_storage: false,
+        };
+        let parts = |s: &TextureSpec, storage: bool, form: ViewForm, f: Facts| {
+            let mut got = Vec::new();
+            view_usage(s, storage, ImageUses::default().with_form(form), f, |part, pass, reason| got.push((part, pass, reason)));
+            got
+        };
+        let failed = |got: &[(u8, bool, &'static str)]| got.iter().filter(|c| !c.1).map(|c| (c.0, c.2)).collect::<Vec<_>>();
+        let (array6, array7, plain) = (spec(13, 5), spec(13, 6), spec(9, 0));
+        use ViewForm::{As, Unset};
+        // A 2D-array T# read as a cube array: the cube array view of its layers, which needs `imageCubeArray` and a multiple of 6 layers.
+        assert_eq!(failed(&parts(&array6, false, As(ImageDim::CubeArray), facts(true, false, false))), vec![]);
+        assert_eq!(failed(&parts(&array6, false, As(ImageDim::CubeArray), facts(false, false, false))), vec![(2, ARRAY_OFFER)]);
+        assert_eq!(failed(&parts(&array7, false, As(ImageDim::CubeArray), facts(true, false, false))), vec![(5, CUBE_LAYERS)]);
+        // The same T# read as its own dimension, or with no form: no cube array view, so neither check applies (the T#'s own view as before).
+        for form in [Unset, As(ImageDim::D2Array)] {
+            assert_eq!(failed(&parts(&array7, false, form, facts(false, false, false))), vec![], "{form:?}");
+        }
+        // A pair Vulkan has no view for, and a volume read as a 2D array: the live names, as part 9. A 2D T# read as a 2D array is a view (no refusal).
+        assert_eq!(failed(&parts(&plain, false, As(ImageDim::D3), facts(true, true, true))), vec![(9, viewform::NO_VIEW)]);
+        assert_eq!(failed(&parts(&plain, false, As(ImageDim::D2Array), facts(false, false, false))), vec![]);
+        assert_eq!(failed(&parts(&plain, false, ViewForm::Mixed, facts(true, true, true))), vec![(9, name::IMAGE_VIEW_FORMS_DIFFER)]);
+        // The layers checked are the form's: a 2D-array T# read as 2D is its first layer only (one layer), and a 2D T# as a 2D array is one layer.
+        let layers = |got: &[(u8, bool, &'static str)]| got.iter().find(|c| c.0 == 4).map(|c| c.1);
+        assert_eq!(layers(&parts(&array6, false, As(ImageDim::D2), facts(false, false, false))), Some(true));
+        assert_eq!(layers(&parts(&plain, false, As(ImageDim::D2Array), facts(false, false, false))), Some(true));
+        // Must change nothing: a use with no form emits the checks it always did (parts 2 to 7) and no part 9.
+        let own = parts(&plain, false, Unset, facts(false, false, false));
+        assert_eq!(own.iter().map(|c| c.0).collect::<Vec<_>>(), vec![2, 3, 4, 5, 6, 7]);
+        assert!(own.iter().all(|c| c.1));
     }
 
     /// covmsaast, CMS-07 (the what-if side of the live gate): a storage view of an image made without the storage use names `image_msaa_storage_unsupported`

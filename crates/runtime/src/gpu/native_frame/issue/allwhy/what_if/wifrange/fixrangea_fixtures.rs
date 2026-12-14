@@ -769,7 +769,13 @@ fn graphics_bindings(batch: &mut WitnessBatch) {
                 ..Default::default()
             };
             let agreed = domain & (1 << compatible) != 0;
-            let promoted = dim == ImageDim::D2 && domain == 1 << 5;
+            // The view the stage declares in place of the T#'s own (`translate::declared_view_offered`), under the offer the decision itself asks
+            // (`images::view_offer`: what the device reports, here whatever a test has installed) and the views the engine builds (`images::view_form_built`).
+            let offer = images::view_offer();
+            let to = if agreed { None } else {
+                translate::declared_view_offered(dim, &facts, &offer).ok().filter(|&to| images::view_form_built(dim, to))
+            };
+            let promoted = to.is_some();
             let class = if agreed { "exact" } else if promoted { "promoted" } else { "refuse" };
             let mut evaluation = exercise(batch, "stagedecode.rs::NativeStages::resolve",
                 "binding.resource.spec", class, "full set of MIMG DIM uses and a legal T# dimension",
@@ -777,7 +783,21 @@ fn graphics_bindings(batch: &mut WitnessBatch) {
             let mut actual = dim;
             let result = form_agrees_evaluated(&mut actual, &facts, &mut evaluation);
             assert_eq!(result.is_ok(), agreed || promoted);
-            assert_eq!(actual, if promoted { ImageDim::D2Array } else { dim });
+            assert_eq!(actual, to.unwrap_or(dim));
+            // The decisions this fixture must not lose, stated apart from the function it asks: a single DIM that names the T#'s one-layer array form
+            // (or its first-layer non-array form) is promoted whatever the device offers, a cube array view of a 2D array T# only with `imageCubeArray`, a 3D
+            // T# is never read as a 2D array, and a 1D or multisampled T# is never viewed as another sample or image type.
+            match (dim, domain) {
+                (ImageDim::D2, 0b10_0000) | (ImageDim::D1, 0b1_0000) | (ImageDim::D2Msaa, 0b1000_0000)
+                | (ImageDim::D2Array, 0b10) | (ImageDim::D1Array, 0b1) | (ImageDim::D2MsaaArray, 0b100_0000) => {
+                    assert!(promoted, "{dim:?} named by DIM {domain:#b} is a one-layer or first-layer view")
+                }
+                (ImageDim::D2Array, 0b1000) => assert_eq!(promoted, offer.cube_array, "a cube array view needs imageCubeArray"),
+                (ImageDim::D3, 0b10_0000) | (ImageDim::D1, 0b10) | (ImageDim::D2Msaa, 0b10) | (ImageDim::D2, 0b100_0000) => {
+                    assert!(!promoted, "{dim:?} named by DIM {domain:#b} has no view")
+                }
+                _ => {}
+            }
         }
     }
 }

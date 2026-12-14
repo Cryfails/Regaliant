@@ -1594,11 +1594,14 @@ pub(crate) fn relevant_vgprs(code: &[Inst]) -> Option<Vec<bool>> {
                 any = true;
             }
         }
-        // The slice operand of a 2D-array image instruction (`analysis::mimg_slice_zero`).
-        if ins.enc == Enc::Mimg && crate::analysis::slice_operand(ins).is_some() {
-            if let Some(l) = live.get_mut(ins.mimg_addr_vgpr(2) as usize) {
-                *l = true;
-                any = true;
+        // The slice operand of an arrayed image instruction, DIM 4, 5 or 7 (`analysis::mimg_slice_zero`, `analysis::slice_operand`: the component of the
+        // address its DIM puts the slice in).
+        if ins.enc == Enc::Mimg {
+            if let Some(slice) = crate::analysis::slice_operand(ins) {
+                if let Some(l) = live.get_mut(usize::from(slice)) {
+                    *l = true;
+                    any = true;
+                }
             }
         }
     }

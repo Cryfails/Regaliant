@@ -36,7 +36,7 @@ use rdna::seal::{Evaluation, EvaluationPolicy, Off, RowKey};
 
 type ReadBacking<'a> = dyn Fn(&dyn Arena, ResourceRegion) -> Result<Vec<Backing>, &'static str> + 'a;
 type VisitVersion<'a> = dyn FnMut(&ResourceVersion) -> Result<(), &'static str> + 'a;
-type ReadVersions<'a> = dyn Fn(Backing, &mut VisitVersion<'_>) -> Result<(), &'static str> + 'a;
+type ReadVersions<'a> = dyn for<'visit> Fn(Backing, &'visit mut VisitVersion<'visit>) -> Result<(), &'static str> + 'a;
 
 /// Borrow the map snapshot and the authoritative physical interval index.
 /// Both providers must hold a consistent read view for the duration of a plan.

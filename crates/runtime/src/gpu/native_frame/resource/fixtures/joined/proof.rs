@@ -22,15 +22,16 @@ use crate::gpu::native_frame::{
     present::validation::CopyId,
     replay_cli,
     resource::{
-        Backing, ClearValue, Content, Coverage, IndirectRecord, Operation, Phase, Producer,
-        QueueOrder, Region, Resource, ResourceVersion, Timeline, VersionId, checked_end,
+        Access, Backing, ClearValue, Content, Coverage, Dependency, IndirectRecord, Operation,
+        Phase, Producer, QueueOrder, Region, Resource, ResourceVersion, Storage, Timeline,
+        VersionId, checked_end,
     },
     submit,
 };
 
 use super::capture::{
-    COMPANION, CPU_OUTPUT, CPU_PROGRAM, Case, Command, FRAME, HDR, Inputs, LIVE_LOG, MASK, Output,
-    Packet, SCENE_DEPTH, title_mask_reference,
+    COMPANION, CPU_OUTPUT, CPU_PROGRAM, Case, Command, FRAME, HDR, Inputs, LIVE_LOG,
+    LifetimePackets, MASK, Output, Packet, SCENE_DEPTH, title_mask_reference,
 };
 use super::session::Replay;
 
@@ -139,6 +140,10 @@ pub(super) fn take() -> Vec<Observation> {
     std::mem::take(&mut *OBSERVATIONS.lock())
 }
 
+pub(super) fn observation_count() -> Option<u64> {
+    Some(OBSERVATIONS.try_lock()?.len() as u64)
+}
+
 struct Journal<'a> {
     observations: &'a [Observation],
     versions: BTreeMap<VersionId, &'a ResourceVersion>,
@@ -240,45 +245,54 @@ impl<'a> Journal<'a> {
                     backing,
                     ..
                 } if packet(reader.at) == occurrence => {
-                    let pinned = self.versions[version];
-                    assert!(contains(pinned.region.bytes, region.bytes));
-                    match (pinned.region.resource, region.resource) {
-                        (
-                            Resource::Image { id, surface, span },
-                            Resource::Image {
-                                id: bound,
-                                surface: view,
-                                span: advertised,
-                            },
-                        ) => {
-                            assert_eq!(id, bound, "pinned an earlier image lifetime");
-                            assert_eq!((surface.image, surface.aspect), (view.image, view.aspect));
-                            assert!(span.intersects(&advertised));
-                        }
-                        (version_resource, reader_resource) => assert_eq!(
-                            std::mem::discriminant(&version_resource),
-                            std::mem::discriminant(&reader_resource),
-                            "pinned a different resource kind",
-                        ),
-                    }
-                    assert_eq!(
-                        backing.allocation, pinned.backing.allocation,
-                        "pinned a different allocation"
-                    );
-                    assert!(
-                        backing
-                            .overlaps(pinned.backing)
-                            .expect("revalidate pinned physical backing")
-                    );
-                    assert!(!matches!(
-                        pinned.content,
-                        Content::Unknown(_) | Content::Pending { .. }
-                    ));
-                    Some(pinned)
+                    Some(self.pinned_version(*version, *region, *backing))
                 }
                 _ => None,
             })
             .collect()
+    }
+
+    fn pinned_version(
+        &self,
+        version: VersionId,
+        region: Region,
+        backing: Backing,
+    ) -> &'a ResourceVersion {
+        let pinned = self.versions[&version];
+        assert!(contains(pinned.region.bytes, region.bytes));
+        match (pinned.region.resource, region.resource) {
+            (
+                Resource::Image { id, surface, span },
+                Resource::Image {
+                    id: bound,
+                    surface: view,
+                    span: advertised,
+                },
+            ) => {
+                assert_eq!(id, bound, "pinned an earlier image lifetime");
+                assert_eq!((surface.image, surface.aspect), (view.image, view.aspect));
+                assert!(span.intersects(&advertised));
+            }
+            (version_resource, reader_resource) => assert_eq!(
+                std::mem::discriminant(&version_resource),
+                std::mem::discriminant(&reader_resource),
+                "pinned a different resource kind",
+            ),
+        }
+        assert_eq!(
+            backing.allocation, pinned.backing.allocation,
+            "pinned a different allocation"
+        );
+        assert!(
+            backing
+                .overlaps(pinned.backing)
+                .expect("revalidate pinned physical backing")
+        );
+        assert!(!matches!(
+            pinned.content,
+            Content::Unknown(_) | Content::Pending { .. }
+        ));
+        pinned
     }
 
     fn edge(&self, frame: usize, producer: Packet, consumer: Packet, base: u64) {
@@ -653,102 +667,192 @@ fn lighting(journal: &Journal<'_>, inputs: &Inputs) {
 
 fn lifetime(journal: &Journal<'_>, inputs: &Inputs) {
     let recorded = inputs.lifetime.as_ref().expect("recorded draw lifetime");
-    let ambient = journal.output(FRAME, recorded.ambient);
-    let older: Vec<_> = ambient
-        .into_iter()
-        .filter(|v| {
-            matches!(v.region.resource,
-        Resource::Image { surface, .. } if surface.format == vk::Format::R8G8B8A8_UNORM)
+    let order = submit::global().expect("queue order service");
+    lifetime_steps(
+        journal,
+        recorded,
+        GuestRange {
+            base: 0x10ea768000,
+            len: 0x14000,
+        },
+        0x10e0fc0000,
+        &*order,
+    );
+}
+
+fn lifetime_steps(
+    journal: &Journal<'_>,
+    recorded: &LifetimePackets,
+    metadata: GuestRange,
+    target: u64,
+    order: &dyn QueueOrder,
+) {
+    let hdr = vk::Format::R16G16B16A16_SFLOAT;
+    let rgba = vk::Format::R8G8B8A8_UNORM;
+    let ordered = |writer: Operation, op: Operation, usage| {
+        let game_position = |op: Operation| (op.at.submit, op.at.seq, op.ordinal);
+        (writer.at.queue != op.at.queue || game_position(writer) < game_position(op))
+            && order.dependency(writer, Access::Gpu { op, usage }) == Ok(Dependency::Ready)
+    };
+    let pins = || {
+        journal.events(FRAME).filter_map(|event| match event {
+            Event::Pinned {
+                reader,
+                usage,
+                region,
+                version,
+                backing,
+            } => Some((*reader, *usage, *region, *version, *backing)),
+            _ => None,
         })
+    };
+    let older: Vec<_> = journal.output(FRAME, recorded.ambient)
+        .into_iter()
+        .filter(|v| matches!(v.region.resource, Resource::Image { surface, .. } if surface.format == rgba))
         .collect();
     let old_bases: BTreeSet<_> = older.iter().filter_map(|v| image_base(v.region)).collect();
-    assert_eq!(old_bases.len(), 2);
-    let fill = journal.output(FRAME, recorded.fill);
-    let metadata = GuestRange {
-        base: 0x10ea768000,
-        len: 0x14000,
-    };
-    let mut pieces: Vec<_> = fill
-        .iter()
+    assert_eq!(
+        old_bases.len(),
+        2,
+        "ambient dispatch did not publish both RGBA8 outputs"
+    );
+    let mut fill: Vec<_> = journal
+        .output(FRAME, recorded.fill)
+        .into_iter()
         .filter(|v| {
             matches!(v.region.resource, Resource::Metadata(_))
                 && v.content == Content::Clear(ClearValue::Fill(0))
+                && stored_bytes(v, v.region.bytes)
         })
-        .map(|v| v.region.bytes)
         .collect();
-    pieces.sort_by_key(|p| p.base);
-    let end = pieces.iter().fold(metadata.base, |next, piece| {
-        assert_eq!(piece.base, next, "metadata fill has a gap or overlap");
-        checked_end(*piece).unwrap()
-    });
-    assert_eq!(end, checked_end(metadata).unwrap());
+    fill.sort_by_key(|v| v.region.bytes.base);
+    let fill_op = fill
+        .first()
+        .and_then(|v| writer(v))
+        .expect("missing original metadata fill");
     for v in &older {
-        assert!(journal.events(FRAME).any(|event| matches!(event,
-            Event::Pinned { reader, version, .. } if *version == v.id
-                && reader.at.queue == crate::gpu::GFX && reader.at.seq < writer(fill[0]).unwrap().at.seq
-        )), "ambient output did not reach a graphics-queue lighting reader");
+        assert!(
+            pins().any(|(reader, usage, region, id, backing)| {
+                if id == v.id
+                    && reader.at.queue == crate::gpu::GFX
+                    && ordered(writer(v).unwrap(), reader, usage)
+                    && ordered(reader, fill_op, Use::Write)
+                {
+                    journal.pinned_version(id, region, backing);
+                    true
+                } else {
+                    false
+                }
+            }),
+            "ambient output did not reach an ordered graphics-queue lighting reader"
+        );
     }
-    let pins = journal.pins(FRAME, recorded.draw);
-    let clear: Vec<_> = pins
-        .iter()
-        .filter(|v| {
-            image_base(v.region) == Some(0x10e0fc0000)
-                && matches!(
-                    v.content,
-                    Content::Clear(ClearValue::Color {
-                        format: vk::Format::R16G16B16A16_SFLOAT,
-                        ..
-                    })
-                )
+    let mut end = metadata.base;
+    for v in &fill {
+        assert_eq!(
+            writer(v),
+            Some(fill_op),
+            "metadata fill mixed command occurrences"
+        );
+        assert_eq!(
+            v.region.bytes.base, end,
+            "metadata fill has a gap or overlap"
+        );
+        end = checked_end(v.region.bytes).unwrap();
+    }
+    assert_eq!(
+        end,
+        checked_end(metadata).unwrap(),
+        "metadata fill did not cover the entire range"
+    );
+
+    let clear: Vec<_> = pins()
+        .filter(|(reader, _, _, _, _)| packet(reader.at) == recorded.draw)
+        .filter_map(|(reader, usage, region, id, backing)| {
+            let version = journal.pinned_version(id, region, backing);
+            (image_base(version.region) == Some(target)
+                && version.content
+                    == Content::Clear(ClearValue::Color {
+                        format: hdr,
+                        words: [0; 4],
+                    }))
+            .then_some((reader, usage, version))
         })
         .collect();
-    assert!(!clear.is_empty(), "missing typed RGBA16F initialization");
-    let clear_op = writer(clear[0]).expect("typed clear must be recorded");
-    assert!(
-        clear.iter().all(|v| writer(v) == Some(clear_op)),
-        "more than one typed clear"
-    );
+    let &(draw_reader, _, clear_version) =
+        clear.first().expect("missing typed RGBA16F initialization");
+    let clear_op = writer(clear_version).expect("typed clear must be recorded");
     let fill_ids: BTreeSet<_> = fill.iter().map(|v| v.id).collect();
     assert!(
         journal.events(FRAME).any(|event| matches!(event,
             Event::LifetimeClear { operation, metadata } if *operation == clear_op
-                && !metadata.is_empty() && metadata.iter().all(|id| fill_ids.contains(id))
+                && metadata.iter().copied().collect::<BTreeSet<_>>() == fill_ids
         )),
-        "the typed clear did not consume the recorded fill"
+        "the typed clear did not consume the complete recorded fill"
     );
-    assert!(clear.iter().all(|v| {
-        older
-            .iter()
-            .all(|old| old.region.resource != v.region.resource)
-    }));
+    assert!(
+        ordered(fill_op, clear_op, Use::TransferDst),
+        "typed clear was not ordered after the fill"
+    );
+    for (reader, usage, version) in clear {
+        let Resource::Image { id, surface, .. } = version.region.resource else {
+            unreachable!()
+        };
+        assert_eq!(surface.format, hdr);
+        assert!(older.iter().all(|old| !matches!(old.region.resource, Resource::Image { id: old_id, .. } if old_id == id)),
+            "typed clear reused the ambient image lifetime");
+        assert_eq!(writer(version), Some(clear_op), "more than one typed clear");
+        assert_eq!(
+            reader.at, draw_reader.at,
+            "different draw occurrence read the typed clear"
+        );
+        assert!(
+            ordered(clear_op, reader, usage),
+            "draw did not pin the ordered typed clear"
+        );
+    }
+    assert!(
+        journal.events(FRAME).any(|event| matches!(event,
+        Event::Issued { at, .. } if *at == draw_reader.at)),
+        "recorded draw did not issue"
+    );
     let exports = journal.output(FRAME, recorded.draw);
-    let draw_op = exports
-        .iter()
-        .find_map(|v| writer(v))
-        .expect("draw issued neither export");
-    assert!(journal.events(FRAME).any(|event| matches!(event,
-        Event::Issued { at, .. } if *at == draw_op.at)));
-    for format in [vk::Format::R16G16B16A16_SFLOAT, vk::Format::R8G8B8A8_UNORM] {
-        let ids: BTreeSet<_> = exports
+    let mut attachment = None;
+    for format in [hdr, rgba] {
+        let versions: BTreeMap<_, _> = exports
             .iter()
-            .filter(|v| {
-                matches!(v.region.resource,
-            Resource::Image { surface, .. } if surface.format == format)
-            })
-            .map(|v| v.id)
-            .collect();
-        assert!(!ids.is_empty(), "missing independent {format:?} export");
-        let readers: BTreeSet<_> = journal
-            .events(FRAME)
-            .filter_map(|event| match event {
-                Event::Pinned {
-                    reader, version, ..
-                } if ids.contains(version)
-                    && (reader.at.queue != draw_op.at.queue || reader.at.seq > draw_op.at.seq) =>
-                {
-                    Some((reader.at.queue, reader.at.seq))
+            .filter_map(|&v| {
+                let Resource::Image { id, surface, .. } = v.region.resource else {
+                    return None;
+                };
+                let op = writer(v).unwrap();
+                if op.at != draw_reader.at || surface.format != format {
+                    return None;
                 }
-                _ => None,
+                Some((v.id, (id, op)))
+            })
+            .collect();
+        let &(image, _) = versions
+            .values()
+            .next()
+            .unwrap_or_else(|| panic!("missing independent {format:?} export"));
+        assert!(
+            versions.values().all(|&(id, _)| id == image),
+            "ambiguous {format:?} export"
+        );
+        assert_ne!(
+            attachment.replace(image),
+            Some(image),
+            "both exports used the same image lifetime"
+        );
+        let readers: BTreeSet<_> = pins()
+            .filter_map(|(reader, usage, region, id, backing)| {
+                let &(_, producer) = versions.get(&id)?;
+                if reader.at == producer.at || !ordered(producer, reader, usage) {
+                    return None;
+                }
+                journal.pinned_version(id, region, backing);
+                Some(reader.at)
             })
             .collect();
         assert!(
@@ -1136,24 +1240,68 @@ fn cpu(journal: &Journal<'_>, inputs: &Inputs, replay: &Replay) {
         Some("cpu_read_of_unrun_output")
     );
 
+    if cpu_word(
+        journal,
+        command.packet,
+        replay.cpu_word.expect("CPU hook did not run"),
+        completed,
+    ) {
+        logged_dispatch(replay, command);
+    }
+}
+
+fn word_backing(backing: Backing, word: GuestRange) -> Option<(u64, Storage)> {
+    let part = backing.clip(word).ok()?;
+    let lifetime = match part.storage {
+        Storage::Direct(run) => run.backing.lifetime,
+        Storage::Owned { lifetime, .. } => lifetime,
+    };
+    (part.allocation != 0 && lifetime != 0).then_some((part.allocation, part.storage))
+}
+
+fn cpu_word(
+    journal: &Journal<'_>,
+    command: Packet,
+    (verdict, observed): (Wait, Option<[u8; 4]>),
+    completed: impl Fn(Operation) -> bool,
+) -> bool {
     let word = GuestRange {
         len: 4,
         ..CPU_OUTPUT
     };
-    let stores = journal.output(FRAME, command.packet);
-    let first_word: Vec<_> = stores
-        .into_iter()
-        .filter(|v| {
-            matches!(v.region.resource, Resource::Buffer(_))
-                && stored_bytes(v, word)
-                && matches!(
-                    v.backing.storage,
-                    crate::gpu::native_frame::resource::Storage::Direct(_)
+    let mut stores = BTreeMap::new();
+    for v in journal.output(FRAME, command) {
+        if !matches!(v.region.resource, Resource::Buffer(_))
+            || !stored_bytes(v, word)
+            || !matches!(
+                v.content,
+                Content::Plain | Content::Clear(ClearValue::Fill(_))
+            )
+        {
+            continue;
+        }
+        let Producer::Gpu { write, .. } = &v.producer else {
+            continue;
+        };
+        let declaration = write.declaration();
+        let Some(identity) = word_backing(v.backing, word) else {
+            continue;
+        };
+        if declaration.output == 0
+            && word_backing(write.backing(), word) == Some(identity)
+            && journal.events(FRAME).any(|event| {
+                matches!(event,
+                    Event::BufferBinding { at, program: CPU_PROGRAM, output: 0, bytes, backing }
+                        if *at == declaration.op.at && *bytes == CPU_OUTPUT
+                            && backing.iter().any(|&run| word_backing(run, word) == Some(identity))
                 )
-        })
-        .collect();
-    let (verdict, observed) = replay.cpu_word.expect("CPU hook did not run");
-    if first_word.is_empty() {
+            })
+            && completed(declaration.op)
+        {
+            stores.insert(v.id, identity);
+        }
+    }
+    if stores.is_empty() {
         assert_eq!(
             verdict.stop_name(),
             Some("cpu_read_of_unrun_output"),
@@ -1161,38 +1309,40 @@ fn cpu(journal: &Journal<'_>, inputs: &Inputs, replay: &Replay) {
         );
         assert!(observed.is_none());
         assert!(journal.events(FRAME).any(|event| matches!(event,
-            Event::Refused { at, program: CPU_PROGRAM, reason, .. } if packet(*at) == command.packet
+            Event::Refused { at, program: CPU_PROGRAM, reason, .. } if packet(*at) == command
                 && (reason.contains("store") || reason.contains("producer") || reason.contains("backing")
                     || reason.contains("output") || reason.contains("image"))
         )), "no exact store or named missing writer proof for saved gfx #827");
-    } else {
-        logged_dispatch(replay, command);
-        assert_eq!(verdict, Wait::Done);
-        let binding = journal
-            .events(FRAME)
-            .find_map(|event| match event {
-                Event::BufferBinding {
-                    at,
-                    program: CPU_PROGRAM,
-                    output: 0,
-                    bytes,
-                    backing,
-                } if packet(*at) == command.packet && *bytes == CPU_OUTPUT => Some(backing),
-                _ => None,
-            })
-            .expect("command-time binding of output 0 was not retained");
-        assert!(
-            first_word.iter().any(|version| binding.iter().any(|run| {
-                run.allocation == version.backing.allocation
-                    && run
-                        .clip(word)
-                        .is_ok_and(|part| part.overlaps(version.backing) == Ok(true))
-            })),
-            "issued first-word store changed the command's backing"
-        );
-        let actual = journal.readback(FRAME, &first_word, |region| region.bytes == word);
-        assert_eq!(actual, observed.expect("completed CPU word").as_slice());
+        return false;
     }
+    assert_eq!(verdict, Wait::Done);
+    let actual = journal
+        .events(FRAME)
+        .find_map(|event| match event {
+            // The naturally aligned word fits in one physical piece. A larger
+            // read, another writer, or only overlapping storage proves no bytes.
+            Event::Readback {
+                region,
+                bytes,
+                versions,
+                backing,
+            } if region.bytes == word => {
+                let ([id], [run]) = (versions.as_slice(), backing.as_slice()) else {
+                    return None;
+                };
+                (stores
+                    .get(id)
+                    .is_some_and(|&identity| word_backing(*run, word) == Some(identity)))
+                .then_some(bytes)
+            }
+            _ => None,
+        })
+        .expect("missing first-word readback from the completed store's backing");
+    assert_eq!(
+        actual.as_slice(),
+        observed.expect("completed CPU word").as_slice()
+    );
+    true
 }
 
 pub(super) fn check(inputs: &Inputs, replay: &Replay) {
@@ -1206,5 +1356,536 @@ pub(super) fn check(inputs: &Inputs, replay: &Replay) {
         Case::Pictures => three_pictures(&journal, inputs, replay),
         Case::Opening => opening(&journal, inputs, replay),
         Case::Cpu => cpu(&journal, inputs, replay),
+    }
+}
+
+#[cfg(test)]
+mod unit_l {
+    use super::*;
+    use ash::vk::Handle;
+    use std::sync::Arc;
+
+    use crate::gpu::native_frame::{
+        issue::seam::{BufRef, RangeMark, Span, Surface},
+        resource::{Batch, ImageId, RecordedWrite, Store, WriteDeclaration},
+    };
+
+    fn replay(events: Vec<Event>) -> Replay {
+        Replay {
+            observations: events
+                .into_iter()
+                .map(|event| Observation {
+                    frame: FRAME,
+                    event,
+                })
+                .collect(),
+            log: Vec::new(),
+            pictures: Vec::new(),
+            cpu_word: None,
+        }
+    }
+
+    fn operation(batch: Batch, seq: u64) -> Operation {
+        Operation {
+            at: At {
+                queue: crate::gpu::GFX,
+                submit: 1,
+                packet: 0x1000 + seq * 4,
+                seq,
+            },
+            batch,
+            recording: 1,
+            ordinal: 0,
+        }
+    }
+
+    fn backing(bytes: GuestRange) -> Backing {
+        Backing {
+            allocation: 1,
+            storage: Storage::Owned {
+                bytes,
+                offset: 0,
+                lifetime: 1,
+            },
+            mark: RangeMark {
+                touched: 0,
+                image: 0,
+                cp: 0,
+                map: 1,
+                copies: 0,
+            },
+            watch: 1,
+        }
+    }
+
+    fn buffer(bytes: GuestRange, metadata: bool) -> Region {
+        let buffer = BufRef {
+            buffer: vk::Buffer::from_raw(1),
+            offset: 0,
+            len: bytes.len,
+        };
+        let resource = if metadata {
+            Resource::Metadata(buffer)
+        } else {
+            Resource::Buffer(buffer)
+        };
+        Region {
+            resource,
+            bytes,
+            rect: None,
+            z: None,
+            samples: None,
+        }
+    }
+
+    fn version(
+        id: u64,
+        op: Operation,
+        backing: Backing,
+        region: Region,
+        content: Content,
+    ) -> ResourceVersion {
+        let store = Store {
+            region,
+            content,
+            overwrite: Coverage::Whole,
+            origin: None,
+        };
+        let declaration = WriteDeclaration {
+            op,
+            output: 0,
+            usage: Use::Write,
+            reach: region,
+            load: Coverage::None,
+            overwrite: Coverage::Whole,
+        };
+        ResourceVersion {
+            id: VersionId(id),
+            region,
+            backing,
+            producer: Producer::Gpu {
+                write: Arc::new(RecordedWrite::fixture(declaration, backing, store)),
+                phase: Phase::Recorded,
+            },
+            content,
+            origin: None,
+        }
+    }
+
+    fn binding(at: At, run: Backing) -> Event {
+        Event::BufferBinding {
+            at,
+            program: CPU_PROGRAM,
+            output: 0,
+            bytes: CPU_OUTPUT,
+            backing: vec![run],
+        }
+    }
+
+    fn cpu_op() -> Operation {
+        operation(
+            Batch {
+                timeline: Timeline::Queue(0),
+                value: 1,
+            },
+            1,
+        )
+    }
+
+    const WORD: GuestRange = GuestRange {
+        len: 4,
+        ..CPU_OUTPUT
+    };
+    const VALUE: [u8; 4] = [1, 2, 3, 4];
+
+    fn first_word_readback(run: Backing) -> Event {
+        Event::Readback {
+            region: Region {
+                resource: Resource::Host,
+                ..buffer(WORD, false)
+            },
+            bytes: VALUE.to_vec(),
+            versions: vec![VersionId(1)],
+            backing: vec![run],
+        }
+    }
+
+    #[test]
+    fn cpu_accepts_a_completed_first_word_on_owned_or_direct_storage() {
+        let op = cpu_op();
+        let owned = backing(CPU_OUTPUT);
+        let direct = Backing {
+            storage: Storage::Direct(crate::mem::BackingRun {
+                guest: CPU_OUTPUT.base,
+                backing: crate::mem::DirectBacking {
+                    physical: 0x2000,
+                    len: CPU_OUTPUT.len,
+                    lifetime: 1,
+                    exposure: 1,
+                },
+                writer_protected: true,
+            }),
+            ..owned
+        };
+        for run in [owned, direct] {
+            let piece = run.clip(WORD).unwrap();
+            let replay = replay(vec![
+                binding(op.at, run),
+                Event::Published(version(1, op, piece, buffer(WORD, false), Content::Plain)),
+                first_word_readback(piece),
+            ]);
+            assert!(cpu_word(
+                &Journal::new(&replay),
+                packet(op.at),
+                (Wait::Done, Some(VALUE)),
+                |seen| seen == op
+            ));
+        }
+    }
+
+    #[test]
+    fn cpu_retains_the_refusal_without_an_exact_completed_store_on_the_binding() {
+        let op = cpu_op();
+        let run = backing(CPU_OUTPUT);
+        let refused = Wait::UnknownWriter { rseq: 1, slot: 0 };
+        let cases = [
+            (
+                GuestRange {
+                    base: WORD.base + 4,
+                    ..WORD
+                },
+                run,
+                true,
+            ),
+            (GuestRange { len: 3, ..WORD }, run, true),
+            (WORD, run, false),
+            (
+                WORD,
+                Backing {
+                    allocation: 2,
+                    ..run
+                },
+                true,
+            ),
+            (
+                WORD,
+                Backing {
+                    storage: Storage::Owned {
+                        bytes: CPU_OUTPUT,
+                        offset: 0,
+                        lifetime: 2,
+                    },
+                    ..run
+                },
+                true,
+            ),
+            (
+                WORD,
+                Backing {
+                    storage: Storage::Owned {
+                        bytes: CPU_OUTPUT,
+                        offset: 2,
+                        lifetime: 1,
+                    },
+                    ..run
+                },
+                true,
+            ),
+        ];
+        for (bytes, store, completed) in cases {
+            let replay = replay(vec![
+                binding(op.at, run),
+                Event::Published(version(
+                    1,
+                    op,
+                    store.clip(bytes).unwrap(),
+                    buffer(bytes, false),
+                    Content::Plain,
+                )),
+                Event::Refused {
+                    at: op.at,
+                    program: CPU_PROGRAM,
+                    region: None,
+                    reason: "missing_exact_store",
+                },
+            ]);
+            assert!(!cpu_word(
+                &Journal::new(&replay),
+                packet(op.at),
+                (refused, None),
+                |_| completed
+            ));
+        }
+        let replay = replay(vec![Event::Refused {
+            at: op.at,
+            program: CPU_PROGRAM,
+            region: None,
+            reason: "resource_missing_backing",
+        }]);
+        assert!(!cpu_word(
+            &Journal::new(&replay),
+            packet(op.at),
+            (refused, None),
+            |_| true
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "missing first-word readback from the completed store's backing")]
+    fn cpu_rejects_readback_from_an_overlapping_storage_offset() {
+        let op = cpu_op();
+        let run = backing(CPU_OUTPUT);
+        let piece = run.clip(WORD).unwrap();
+        let replay = replay(vec![
+            binding(op.at, run),
+            Event::Published(version(1, op, piece, buffer(WORD, false), Content::Plain)),
+            first_word_readback(Backing {
+                storage: Storage::Owned {
+                    bytes: WORD,
+                    offset: 1,
+                    lifetime: 1,
+                },
+                ..piece
+            }),
+        ]);
+        cpu_word(
+            &Journal::new(&replay),
+            packet(op.at),
+            (Wait::Done, Some(VALUE)),
+            |_| true,
+        );
+    }
+
+    fn image(base: u64, image: u64, format: vk::Format) -> Region {
+        let handle = vk::Image::from_raw(image);
+        let aspect = vk::ImageAspectFlags::COLOR;
+        let surface = Surface {
+            base,
+            image: handle,
+            view: vk::ImageView::from_raw(image),
+            format,
+            aspect,
+            image_aspect: aspect,
+            extent: vk::Extent3D {
+                width: 2,
+                height: 2,
+                depth: 1,
+            },
+        };
+        let id = ImageId {
+            logical: image,
+            incarnation: 1,
+        };
+        Region {
+            resource: Resource::Image {
+                id,
+                surface,
+                span: Span {
+                    base,
+                    lo: 0,
+                    hi: 0,
+                    first: 0,
+                    count: 1,
+                },
+            },
+            bytes: GuestRange { base, len: 32 },
+            rect: None,
+            z: None,
+            samples: None,
+        }
+    }
+
+    fn pinned(reader: Operation, v: &ResourceVersion) -> Event {
+        Event::Pinned {
+            reader,
+            usage: Use::Read,
+            region: v.region,
+            version: v.id,
+            backing: v.backing,
+        }
+    }
+
+    fn lifetime_example(change: impl FnOnce(&mut Vec<Event>)) {
+        let (order, slot, value) = submit::resource_fixture_order();
+        let op = |seq| {
+            operation(
+                Batch {
+                    timeline: Timeline::Queue(slot),
+                    value,
+                },
+                seq,
+            )
+        };
+        let recorded = LifetimePackets {
+            ambient: packet(op(1).at),
+            fill: packet(op(3).at),
+            draw: packet(op(5).at),
+        };
+        let rgba = vk::Format::R8G8B8A8_UNORM;
+        let hdr = vk::Format::R16G16B16A16_SFLOAT;
+        let target = 0x5000;
+        let metadata = GuestRange {
+            base: 0x9000,
+            len: 16,
+        };
+        let publish = |id, seq, region: Region, content| {
+            version(id, op(seq), backing(region.bytes), region, content)
+        };
+        let ambient_a = publish(1, 1, image(target, 1, rgba), Content::Native);
+        let ambient_b = publish(2, 1, image(0x5020, 2, rgba), Content::Native);
+        let fill = |id, base| {
+            publish(
+                id,
+                3,
+                buffer(GuestRange { base, len: 8 }, true),
+                Content::Clear(ClearValue::Fill(0)),
+            )
+        };
+        let clear = publish(
+            5,
+            4,
+            image(target, 3, hdr),
+            Content::Clear(ClearValue::Color {
+                format: hdr,
+                words: [0; 4],
+            }),
+        );
+        let hdr = publish(6, 5, image(0x6000, 4, hdr), Content::Native);
+        let rgba = publish(7, 5, image(0x7000, 5, rgba), Content::Native);
+        let mut events = vec![
+            Event::Published(ambient_a.clone()),
+            Event::Published(ambient_b.clone()),
+            pinned(op(2), &ambient_a),
+            pinned(op(2), &ambient_b),
+            Event::Published(fill(3, metadata.base)),
+            Event::Published(fill(4, metadata.base + 8)),
+            Event::LifetimeClear {
+                operation: op(4),
+                metadata: vec![VersionId(3), VersionId(4)],
+            },
+            Event::Published(clear.clone()),
+            pinned(op(5), &clear),
+            Event::Issued {
+                at: op(5).at,
+                program: 1,
+            },
+            Event::Published(hdr.clone()),
+            Event::Published(rgba.clone()),
+            pinned(op(6), &hdr),
+            pinned(op(7), &hdr),
+            pinned(op(8), &rgba),
+            pinned(op(9), &rgba),
+        ];
+        change(&mut events);
+        lifetime_steps(
+            &Journal::new(&replay(events)),
+            &recorded,
+            metadata,
+            target,
+            &*order,
+        );
+    }
+
+    #[test]
+    fn lifetime_checks_the_complete_five_step_sequence() {
+        lifetime_example(|_| {});
+    }
+
+    #[test]
+    #[should_panic(expected = "metadata fill did not cover the entire range")]
+    fn lifetime_refuses_an_incomplete_fill() {
+        lifetime_example(|events| {
+            events.retain(|event| {
+                !matches!(event,
+            Event::Published(v) if v.id == VersionId(4))
+            })
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "missing typed RGBA16F initialization")]
+    fn lifetime_requires_a_typed_clear_of_the_new_image() {
+        lifetime_example(|events| {
+            events.retain(|event| {
+                !matches!(
+                    event,
+                    Event::Pinned {
+                        version: VersionId(5),
+                        ..
+                    }
+                )
+            });
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "typed clear did not consume the complete recorded fill")]
+    fn lifetime_refuses_a_clear_with_only_part_of_the_fill() {
+        lifetime_example(|events| {
+            for event in events {
+                if let Event::LifetimeClear { metadata, .. } = event {
+                    metadata.pop();
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "typed clear was not ordered after the fill")]
+    fn lifetime_refuses_a_clear_before_its_fill() {
+        lifetime_example(|events| {
+            let earlier = |op: Operation| operation(op.batch, 2);
+            for event in events {
+                match event {
+                    Event::LifetimeClear { operation, .. } => *operation = earlier(*operation),
+                    Event::Published(v) if v.id == VersionId(5) => {
+                        *v = version(
+                            5,
+                            earlier(writer(v).unwrap()),
+                            v.backing,
+                            v.region,
+                            v.content,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "recorded draw did not issue")]
+    fn lifetime_requires_the_draw_issue() {
+        lifetime_example(|events| events.retain(|event| !matches!(event, Event::Issued { .. })));
+    }
+
+    #[test]
+    #[should_panic(expected = "missing independent R8G8B8A8_UNORM export")]
+    fn lifetime_requires_a_separate_rgba8_export() {
+        lifetime_example(|events| {
+            events.retain(|event| {
+                !matches!(event,
+                    Event::Published(v) if v.id == VersionId(7)
+                )
+            });
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "export did not reach both later readers")]
+    fn lifetime_refuses_an_export_with_a_reader_before_the_draw() {
+        lifetime_example(|events| {
+            for event in events {
+                if let Event::Pinned {
+                    reader,
+                    version: VersionId(7),
+                    ..
+                } = event
+                {
+                    *reader = operation(reader.batch, 2);
+                    break;
+                }
+            }
+        });
     }
 }

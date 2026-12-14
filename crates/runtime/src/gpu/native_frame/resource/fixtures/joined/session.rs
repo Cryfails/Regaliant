@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, atomic::Ordering, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,137 @@ use nf::{
 
 use super::capture::{CPU_OUTPUT, Case, Inputs, command_occurrences};
 use super::proof::{self, Observation};
-use super::{backing, commands};
+use super::{ADVANCED, QUEUES, REPLAY_PHASE, STARTUP_PHASE, backing, commands};
+
+pub(super) struct Phases {
+    start: Instant,
+    phase: &'static str,
+    since: Instant,
+}
+
+impl Phases {
+    pub(super) fn new() -> Self {
+        let start = Instant::now();
+        let phase = "open captured inputs";
+        println!("{STARTUP_PHASE}{phase}");
+        Self {
+            start,
+            phase,
+            since: start,
+        }
+    }
+
+    fn startup(&mut self, phase: &'static str) {
+        self.begin(STARTUP_PHASE, None, phase);
+    }
+
+    pub(super) fn replay(&mut self, frame: Option<usize>, phase: &'static str) {
+        self.begin(REPLAY_PHASE, frame, phase);
+    }
+
+    fn begin(&mut self, prefix: &str, frame: Option<usize>, phase: &'static str) {
+        let now = Instant::now();
+        let frame = frame.map_or_else(String::new, |frame| format!("frame {frame} "));
+        println!(
+            "{prefix}{frame}{phase}: elapsed={:.3}s previous={} duration={:.3}s",
+            now.duration_since(self.start).as_secs_f64(),
+            self.phase,
+            now.duration_since(self.since).as_secs_f64()
+        );
+        self.phase = phase;
+        self.since = now;
+    }
+}
+
+// The replay thread can be stuck inside a queue or driver call. Sample only
+// atomics and try-locks so diagnostics can still reach the parent in that case.
+struct QueueMonitor {
+    stop: mpsc::Sender<()>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+impl QueueMonitor {
+    fn start(host: Arc<ReplayHost>, spine: Arc<Spine>) -> Self {
+        let (stop, stopped) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut last = [0; 7];
+            loop {
+                let mut current = last;
+                let mut queues = String::new();
+                if let Some(registered) = gpu::QUEUES.try_lock() {
+                    current[0] = 0;
+                    current[1] = 0;
+                    for queue in registered.iter() {
+                        let submitted = queue.submitted.load(Ordering::Relaxed);
+                        let done = queue.done.load(Ordering::Relaxed);
+                        current[0] += submitted;
+                        current[1] += done;
+                        if done < submitted {
+                            let blocked = queue.cp_waiting.load(Ordering::Relaxed);
+                            queues.push_str(&format!(
+                                " queue={:#x} walked={done}/{submitted} blocked={blocked}",
+                                queue.id
+                            ));
+                        }
+                    }
+                    if queues.is_empty() {
+                        queues.push_str(" no unfinished readers");
+                    }
+                } else {
+                    queues.push_str(" reader queue table busy");
+                }
+                current[2] = 0;
+                current[3] = 0;
+                for slot in 0..submit::MAX_QUEUES {
+                    let submitted = spine.submitted_through(slot);
+                    let done = spine.done_value(slot);
+                    current[2] += submitted;
+                    current[3] += done;
+                    if done < submitted {
+                        queues.push_str(&format!(" slot={slot} completed={done}/{submitted}"));
+                    }
+                }
+                current[4] = host.flips();
+                current[5] = host.wrote_calls();
+                current[6] = proof::observation_count().unwrap_or(last[6]);
+                let advanced = current.iter().zip(last).any(|(&now, before)| now > before);
+                let prefix = if advanced { ADVANCED } else { QUEUES };
+                println!(
+                    "{prefix}flips={} reader={}/{} native={}/{} writes={} observations={};{queues}",
+                    current[4],
+                    current[1],
+                    current[0],
+                    current[3],
+                    current[2],
+                    current[5],
+                    current[6]
+                );
+                for (before, now) in last.iter_mut().zip(current) {
+                    *before = (*before).max(now);
+                }
+                if !matches!(
+                    stopped.recv_timeout(Duration::from_secs(5)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            }
+        });
+        Self {
+            stop,
+            reader: Some(reader),
+        }
+    }
+}
+
+impl Drop for QueueMonitor {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
 
 pub(super) struct Replay {
     pub log: Vec<String>,
@@ -157,9 +287,10 @@ impl Engine for LiveEngine {
     }
 }
 
-pub(super) fn replay(inputs: &Inputs) -> Replay {
+pub(super) fn replay(inputs: &Inputs, phases: &mut Phases) -> Replay {
     let save = &inputs.save;
     let pictures = inputs.case.pictures();
+    phases.startup("initialize guest space and Vulkan");
     if !pictures {
         replay_cli::headless_setup();
     } else {
@@ -178,7 +309,9 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
             "recorded picture validation unavailable: selected Vulkan device does not expose enabled present ID and present wait (DS_PRESENT_STATS=1)"
         );
     }
+    phases.startup("restore initial backing");
     backing::load_first(save);
+    phases.startup("initialize native queues");
     let cpu = Arc::new(LiveHost::new());
     let host =
         Arc::new(ReplayHost::over(cpu.clone(), save.clone(), 0).expect("start captured host"));
@@ -187,10 +320,12 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
         save.regs(0).unwrap().expect("recorded initial registers")
     ));
     live::ensure_built_with_history(true).expect("build the native consumers and recorder");
+    phases.startup("load prepared shaders");
     player::make_forms_wait().expect("load prepared draw forms");
     let mut headerless = hdrless::Feed::new(&live::replay_keys().expect("prepared compute keys"));
     let mut registered = BTreeSet::new();
     let window = pictures.then(|| {
+        phases.startup("start production window");
         gpu::vk::present::init("Recorded native frame fixture")
             .expect("open the native fixture window");
         nf::start_present();
@@ -211,13 +346,17 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
         memory: ReplayMemory(cpu),
         commands: None,
     };
+    phases.startup("load recorded memory changes");
     let mut carry = Carry::new(save.clone()).expect("load recorded CPU and backing changes");
+    phases.replay(None, "startup complete");
+    let _monitor = QueueMonitor::start(engine.host.clone(), engine.spine.clone());
     let mut written = Vec::new();
     let mut device_wrote_calls = 0;
     let mut capture = Vec::new();
     let mut log = Vec::new();
     let mut cursor = 0;
     for frame in 0..=inputs.case.last() {
+        phases.replay(Some(frame), "read original commands");
         proof::frame(frame);
         let records = save.records(frame).expect("parse captured command buffers");
         let versions = save
@@ -230,6 +369,7 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
         plan.words.clear();
         let commands = command_occurrences(records).expect("recorded command occurrences");
         if frame != 0 {
+            phases.replay(Some(frame), "restore recorded changes");
             written.push(Written::take(&engine.host));
             let step = carry
                 .plan(frame, &written)
@@ -249,6 +389,7 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
                 .expect("carry genuine inputs and keep existing GPU versions");
             device_wrote_calls = calls;
         }
+        phases.replay(Some(frame), "register shaders");
         let programs =
             hdrless::pre_pass(save, frame).expect("find the recorded shader registrations");
         regfeed::register_all(&player::new_pairs(&mut registered, &programs.pairs));
@@ -262,6 +403,7 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
         let flips = engine.host.flips();
         let report = commands::install(commands);
         engine.commands = Some((frame, report.clone()));
+        phases.replay(Some(frame), "run native queues");
         let end = player::play_frame(&engine, &plan, &versions, flips);
         engine.commands = None;
         command_probe::finish(frame);
@@ -279,13 +421,16 @@ pub(super) fn replay(inputs: &Inputs) -> Replay {
             "expected one recorded flip in frame {frame}"
         );
         if let Some(window) = &window {
+            phases.replay(Some(frame), "read presented pixels");
             capture.push(read_picture(window));
         }
         let (rows, next) = crate::log::tap_read(cursor);
         log.extend(rows);
         cursor = next;
+        phases.replay(Some(frame), "frame complete");
     }
     let cpu_word = (inputs.case == Case::Cpu).then(|| {
+        phases.replay(Some(inputs.case.last()), "verify CPU visibility");
         let verdict =
             live::wait_for_writers(CPU_OUTPUT.base, 4).expect("installed live CPU read gate");
         let word = if verdict == Wait::Done && crate::mem::readable(CPU_OUTPUT.base, 4) {

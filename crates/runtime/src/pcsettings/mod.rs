@@ -22,7 +22,7 @@ pub mod prompts;
 pub mod store;
 pub mod value;
 
-use crate::gpu::native_frame::worker::output_settings::{AA_OFF, AA_TAA, Backend};
+use crate::gpu::native_frame::output_settings::{AA_OFF, AA_TAA, Backend, TextureFiltering};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -143,12 +143,13 @@ pub const UPSCALE_FACTORS: [u32; 5] = [100, 150, 172, 200, 300];
 /// and Controller Bindings lists. (Upscaling took Motion Blur Fix's row, 2026-11-26 evening:
 /// that one is in the Graphics & Display list now.)
 pub fn items() -> Vec<Item> {
-    visible_output_items(Backend::current())
+    let backend = Backend::current();
+    visible_output_items(backend != Backend::Native || aa_list().len() > 2)
 }
 
-fn visible_output_items(backend: Backend) -> Vec<Item> {
+fn visible_output_items(has_upscaling: bool) -> Vec<Item> {
     let mut items = output_items();
-    if backend == Backend::Native {
+    if !has_upscaling {
         items.retain(|item| item.id != "UpscaleMode");
         for item in &mut items {
             match item.id.as_str() {
@@ -366,12 +367,7 @@ pub fn game_items() -> Vec<Item> {
 pub fn apply() {
     let get = |id: &str| store::value(&format!("Setting_PC_{id}"));
     let backend = Backend::current();
-    let aniso = match get("TextureFiltering") {
-        Some(1) => 8,
-        Some(2) => 16,
-        _ => 0,
-    };
-    crate::gpu::images::ANISO.store(aniso, std::sync::atomic::Ordering::Relaxed);
+    TextureFiltering::set(get("TextureFiltering"));
     // Sharpening: the presenter's pass (amount x2: 1.00 moves a pixel twice its difference
     // from its neighbours' mean, within their range).
     let sharpen = SHARPNESS.get(get("Sharpness").unwrap_or(0) as usize).copied().unwrap_or(0.0);
@@ -531,7 +527,10 @@ pub fn state_report() {
     let backend = Backend::current();
     let up = backend.requested_upscaler();
     let upscaling = match backend {
-        Backend::Native => format!("Upscaler unavailable (render {:?})", crate::dispmode::render_size()),
+        Backend::Native => backend.upscaler_unavailable().map_or_else(
+            || format!("Render size {:?}", crate::dispmode::render_size()),
+            |why| format!("Upscaler {up} inactive ({why}, render {:?})", crate::dispmode::render_size()),
+        ),
         Backend::Legacy => format!("UpscaleMode {} (factor {:.2}, upscaler in use {}, output {:?}, render {:?})", v("UpscaleMode"), crate::dispmode::UPSCALE_FACTOR.load(Relaxed) as f32 / 100.0, backend.upscaler_active(), crate::dispmode::upscale_output(), crate::dispmode::render_size()),
     };
     let lines = [
@@ -547,7 +546,7 @@ pub fn state_report() {
         format!("QualityPreset (shown {})", presets::current()),
         format!("GeometryDetail {}", v("GeometryDetail")),
         format!("ShadowDistance {} (cap {:?})", v("ShadowDistance"), SHADOW_REACH.get(store::value("Setting_PC_ShadowDistance").unwrap_or(0) as usize).copied().flatten()),
-        format!("TextureFiltering {} (anisotropy {})", v("TextureFiltering"), crate::gpu::images::ANISO.load(Relaxed)),
+        format!("TextureFiltering {} (anisotropy {})", v("TextureFiltering"), TextureFiltering::current() as u8),
         format!("AntiAliasing {:?} (upscaler {up:?})", store::raw_value("Setting_PC_AntiAliasing")),
         format!("Bloom {} / Vignette {}", v("Bloom"), v("Vignette")),
         format!("FrameRateLimit {} (frame cap {}, uncapped {})", v("FrameRateLimit"), crate::gpu::tune::frame_cap(), crate::gpu::tune::uncapped()),
@@ -1512,16 +1511,16 @@ mod hdr_tests {
     use super::*;
 
     #[test]
-    fn native_output_menu_hides_legacy_upscaling_and_keeps_its_saved_setting() {
-        let legacy = visible_output_items(Backend::Legacy);
-        let native = visible_output_items(Backend::Native);
-        let saved = legacy.iter().find(|item| item.id == "UpscaleMode").unwrap().def();
+    fn output_menu_shows_upscaling_controls_only_when_supported_and_keeps_its_saved_setting() {
+        let supported = visible_output_items(true);
+        let unsupported = visible_output_items(false);
+        let saved = supported.iter().find(|item| item.id == "UpscaleMode").unwrap().def();
         assert_eq!(saved.name, "Setting_PC_UpscaleMode");
         assert_eq!(saved.default, 1);
-        assert!(native.iter().all(|item| item.id != "UpscaleMode"));
-        let aa = native.iter().find(|item| item.id == "AntiAliasing").unwrap();
+        assert!(unsupported.iter().all(|item| item.id != "UpscaleMode"));
+        let aa = unsupported.iter().find(|item| item.id == "AntiAliasing").unwrap();
         assert_eq!(aa.label, "Anti-Aliasing");
-        assert!(native.iter().any(|item| item.id == "FrameRateLimit"));
+        assert!(unsupported.iter().any(|item| item.id == "FrameRateLimit"));
     }
 
     #[test]

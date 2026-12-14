@@ -16,10 +16,7 @@ use ash::vk as avk;
 use std::sync::Arc;
 use std::time::Instant;
 
-#[path = "output_settings.rs"]
-pub(crate) mod output_settings;
-#[path = "scheduling.rs"]
-pub(crate) mod scheduling;
+pub(crate) use super::{output_settings, scheduling};
 
 /// Command buffers and fences in the ring (the clear for flip n uses slot n % SLOTS).
 const SLOTS: usize = 2;

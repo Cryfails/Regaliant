@@ -62,7 +62,7 @@ impl Kind {
         }
     }
 
-    fn from_u8(v: u8) -> Kind {
+    pub(crate) fn from_u8(v: u8) -> Kind {
         match v {
             1 => Kind::Xess,
             2 => Kind::Dlss,
@@ -77,6 +77,15 @@ impl Kind {
             Kind::Xess => "XeSS",
             Kind::Dlss => "DLSS",
             Kind::Fsr => "FSR",
+        }
+    }
+
+    pub(crate) const fn support_bit(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Xess => 1 << 0,
+            Self::Dlss => 1 << 1,
+            Self::Fsr => 1 << 2,
         }
     }
 }
@@ -551,39 +560,66 @@ pub fn instance_extensions(avail: &[vk::ExtensionProperties]) -> Vec<CString> {
 pub use crate::gpu::native_frame::resource::DeviceNeeds;
 use crate::gpu::native_frame::resource::feature_slot;
 
+/// SDK support and the combined Vulkan request for one physical adapter.
+/// Keep these together: an SDK can be supported even if it needs no extra feature.
+#[derive(Debug, Default)]
+pub(crate) struct DeviceUpscalers {
+    pub needs: DeviceNeeds,
+    pub mask: u8,
+}
+
+impl DeviceUpscalers {
+    fn add(&mut self, kind: Kind, request: DeviceNeeds) {
+        for extension in request.extensions {
+            if !self.needs.extensions.contains(&extension) {
+                self.needs.extensions.push(extension);
+            }
+        }
+        for feature in request.features {
+            if !self.needs.features.contains(&feature) {
+                self.needs.features.push(feature);
+            }
+        }
+        self.needs.mutable_descriptor |= request.mutable_descriptor;
+        self.mask |= kind.support_bit();
+    }
+}
+
 static XESS_DEVICE_OK: AtomicBool = AtomicBool::new(false);
 static DLSS_DEVICE_OK: AtomicBool = AtomicBool::new(false);
 static FSR_DEVICE_OK: AtomicBool = AtomicBool::new(false);
 
-/// Device extensions and features of the upscalers that can run on this
-/// device (before vkCreateDevice).
-pub fn device_needs(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> DeviceNeeds {
-    let mut n = DeviceNeeds::default();
-    for (k, needs, ok) in [
-        (Kind::Xess, xess_device_needs(instance, pdev), &XESS_DEVICE_OK),
-        (Kind::Dlss, dlss_device_needs(instance, pdev), &DLSS_DEVICE_OK),
-        (Kind::Fsr, fsr_device_needs(instance, pdev), &FSR_DEVICE_OK),
+/// Live startup probes the selected adapter before creating the device.
+/// Preparation helpers consume the resulting DeviceNeeds without repeating the SDK probe.
+pub(crate) fn probe_device(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> DeviceUpscalers {
+    let mut result = DeviceUpscalers::default();
+    for (kind, probe) in [
+        (Kind::Xess, xess_device_needs as fn(&ash::Instance, vk::PhysicalDevice) -> Option<DeviceNeeds>),
+        (Kind::Dlss, dlss_device_needs),
+        (Kind::Fsr, fsr_device_needs),
     ] {
-        let Some(d) = needs else { continue };
-        if failed_flag(k).load(Relaxed) {
+        if failed_flag(kind).load(Relaxed) {
             continue;
         }
-        for e in d.extensions {
-            if !n.extensions.contains(&e) {
-                n.extensions.push(e);
-            }
+        if let Some(request) = probe(instance, pdev) {
+            result.add(kind, request);
         }
-        for f in d.features {
-            if !n.features.contains(&f) {
-                n.features.push(f);
-            }
-        }
-        n.mutable_descriptor |= d.mutable_descriptor;
-        ok.store(true, Relaxed);
     }
-    n
+    result
 }
 
+/// The reference route still uses its process-wide SDK initialization.
+pub fn device_needs(instance: &ash::Instance, pdev: vk::PhysicalDevice) -> DeviceNeeds {
+    let probed = probe_device(instance, pdev);
+    for (kind, supported) in [
+        (Kind::Xess, &XESS_DEVICE_OK),
+        (Kind::Dlss, &DLSS_DEVICE_OK),
+        (Kind::Fsr, &FSR_DEVICE_OK),
+    ] {
+        supported.store(probed.mask & kind.support_bit() != 0, Relaxed);
+    }
+    probed.needs
+}
 
 /// Turns on the features named in `n` (those the port knows).
 pub fn apply_features(
@@ -2625,6 +2661,21 @@ fn fsr_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_output_sdk_probe_keeps_support_separate_from_device_features() {
+        let mut device = DeviceUpscalers::default();
+        device.add(Kind::Fsr, DeviceNeeds::default());
+        let request = DeviceNeeds {
+            extensions: vec![c"VK_EXT_mutable_descriptor_type".into()],
+            mutable_descriptor: true,
+            features: vec!["shaderFloat16".into()],
+        };
+        device.add(Kind::Xess, request.clone());
+        device.add(Kind::Dlss, request.clone());
+        assert_eq!(device.mask, Kind::Fsr.support_bit() | Kind::Xess.support_bit() | Kind::Dlss.support_bit());
+        assert_eq!(device.needs, request);
+    }
 
     #[test]
     fn layouts_and_halton() {

@@ -13,7 +13,7 @@ use super::{
 };
 use ash::vk;
 
-pub(crate) use crate::gpu::native_pass::rres_sampler::SamplerSpec as SamplerState;
+pub(crate) use super::super::images::rres_sampler::SamplerSpec as SamplerState;
 
 /// Plane format from E/F, not a caller-supplied byte width. Tiled here
 /// denotes a compatible native view only, never a raw swizzle operation.

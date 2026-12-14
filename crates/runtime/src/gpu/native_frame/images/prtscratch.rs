@@ -103,7 +103,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             None => {
                 let vi = vk::ImageViewCreateInfo::default().image(s.image).view_type(vk::ImageViewType::TYPE_2D_ARRAY).format(format)
                     .subresource_range(vk::ImageSubresourceRange { aspect_mask: s.aspect, base_mip_level: level, level_count: 1, base_array_layer: layers.0, layer_count: layers.1.max(1) });
-                let v = unsafe { ctx().device.create_image_view(&vi, None) }.map_err(|_| prtfault::name::SCRATCH_UNMADE)?;
+                let v = unsafe { ctx().device.create_image_view(&vi, None) }
+                    .map_err(crate::gpu::native_frame::hostlife::vk_lost("vkCreateImageView"))
+                    .map_err(|_| prtfault::name::SCRATCH_UNMADE)?;
                 s.views.push(((layers.0, layers.1, level), v));
                 v
             }

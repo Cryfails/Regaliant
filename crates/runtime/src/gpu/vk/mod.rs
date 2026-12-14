@@ -571,16 +571,17 @@ pub fn init() -> Result<(), String> {
 pub(in crate::gpu) fn init_with_cp_queue<P: rdna::seal::EvaluationPolicy>(
     queue: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<(), String> {
-    init_requested(queue, None)
+    init_requested(queue, None, None)
 }
 
-pub(crate) fn init_native(needs: &DeviceNeeds) -> Result<(), String> {
-    init_requested(&mut rdna::seal::Evaluation::off(), Some(needs))
+pub(crate) fn init_native(needs: &DeviceNeeds, adapter: Option<SelectedAdapter>) -> Result<(), String> {
+    init_requested(&mut rdna::seal::Evaluation::off(), Some(needs), adapter)
 }
 
 fn init_requested<P: rdna::seal::EvaluationPolicy>(
     queue: &mut rdna::seal::Evaluation<'_, P>,
     needs: Option<&DeviceNeeds>,
+    adapter: Option<SelectedAdapter>,
 ) -> Result<(), String> {
     // The limit exists only in a build with the `loop-watchdog` feature (default builds translate loops unchanged).
     #[cfg(feature = "loop-watchdog")]
@@ -615,7 +616,7 @@ fn init_requested<P: rdna::seal::EvaluationPolicy>(
             crate::warn!("Vulkan initialization still {} after {} s", INIT_STAGES[k], 10 * s);
         }
     });
-    let r = init_inner(queue, needs);
+    let r = init_inner(queue, needs, adapter);
     init_stage(INIT_STAGES.len() as u8 - 1);
     r
 }
@@ -913,10 +914,18 @@ fn native_sparse_buffers_are_independent_of_the_old_renderer() {
     assert!(request_sparse_buffers(false, false, || true));
 }
 
-fn init_inner<P: rdna::seal::EvaluationPolicy>(
-    cp_queue: &mut rdna::seal::Evaluation<'_, P>,
-    native_needs: Option<&DeviceNeeds>,
-) -> Result<(), String> {
+pub(crate) struct SelectedAdapter {
+    pub instance: ash::Instance,
+    pub physical: vk::PhysicalDevice,
+    entry: ash::Entry,
+    offer: &'static crate::gpu::offer::Offer,
+    surface_caps2: bool,
+    colorspaces: bool,
+    labels_on: bool,
+    validation: bool,
+}
+
+pub(crate) fn select_adapter() -> Result<SelectedAdapter, String> {
     unsafe {
         init_stage(0);
         // DS_VK_VALIDATION without a layer path of its own: the project's
@@ -976,9 +985,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         if validation || labels_on {
             exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
-        // Explicit native requests consume U's declaration. The legacy
-        // startup still asks its SDKs for their instance requirements.
-        let up_inst = if native_needs.is_none() { crate::gpu::upscale::instance_extensions(&inst_exts) } else { Vec::new() };
+        let up_inst = crate::gpu::upscale::instance_extensions(&inst_exts);
         for e in &up_inst {
             if !exts.iter().any(|&x| CStr::from_ptr(x) == e.as_c_str()) {
                 exts.push(e.as_ptr());
@@ -1041,6 +1048,18 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         if !lacks.is_empty() {
             return Err(format!("the Vulkan device {} ({}) lacks what the engine needs: {} (DS_VK_DEVICE=<index> takes another of the listed devices)", picked.index, offer.report.name, lacks.join(", ")));
         }
+        Ok(SelectedAdapter { instance, physical: pdev, entry, offer, surface_caps2, colorspaces, labels_on, validation })
+    }
+}
+
+fn init_inner<P: rdna::seal::EvaluationPolicy>(
+    cp_queue: &mut rdna::seal::Evaluation<'_, P>,
+    native_needs: Option<&DeviceNeeds>,
+    adapter: Option<SelectedAdapter>,
+) -> Result<(), String> {
+    let SelectedAdapter { instance, physical: pdev, entry, offer, surface_caps2, colorspaces, labels_on, validation } =
+        match adapter { Some(adapter) => adapter, None => select_adapter()? };
+    unsafe {
         let queue_family_properties = instance.get_physical_device_queue_family_properties(pdev);
         let qf = match decide_cp_queue_family(&queue_family_properties, cp_queue) {
             Ok(family) => family,

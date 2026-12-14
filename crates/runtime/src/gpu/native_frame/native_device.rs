@@ -76,8 +76,15 @@ pub(crate) fn verify_existing(
 /// platform services, so the host's shutdown releases its lease after drain.
 #[derive(Default)]
 pub(crate) struct RuntimeDevice {
+    adapter: Option<runtime_vk::SelectedAdapter>,
     active: bool,
     drained: bool,
+}
+
+impl RuntimeDevice {
+    pub(crate) fn for_adapter(adapter: runtime_vk::SelectedAdapter) -> Self {
+        Self { adapter: Some(adapter), ..Self::default() }
+    }
 }
 
 impl NativeDevice for RuntimeDevice {
@@ -85,7 +92,7 @@ impl NativeDevice for RuntimeDevice {
         if LEASE.swap(true, Ordering::AcqRel) {
             return Err("native_device_already_active");
         }
-        let profile = runtime_vk::init_native(needs)
+        let profile = runtime_vk::init_native(needs, self.adapter.take())
             .map_err(|error| {
                 crate::warn!("native Vulkan device: {error}");
                 match error.split(':').next().unwrap_or_default() {

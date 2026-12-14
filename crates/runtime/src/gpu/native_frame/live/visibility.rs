@@ -423,19 +423,55 @@ impl LiveShared {
         };
         let error = match checked {
             Ok(verified) => {
-                let mut cuts = Vec::new();
-                let snapshot = self.lock_images().0.with_aliases(&mut |aliases| {
-                    for write in verified.pieces() {
-                        aliases.cuts(write.store().region, &[write.backing()], &mut cuts)?;
+                let result = (|| {
+                    let order = self.arena.resource_providers()?.order()?;
+                    let mut cuts = Vec::new();
+                    let mut edges = Vec::new();
+                    {
+                        let images = self.lock_images();
+                        if self.maps_waiting() { return Err("resource_maps_pending"); }
+                        images.0.with_aliases(&mut |aliases| {
+                            for write in verified.pieces() {
+                                let first = cuts.len();
+                                aliases.cuts(write.store().region, &[write.backing()], &mut cuts)?;
+                                aliases.cut_producers(&cuts[first..], &mut |writer| {
+                                    let edge = (writer, write.declaration().usage);
+                                    if !edges.contains(&edge) {
+                                        edges.push(edge);
+                                    }
+                                    Ok(())
+                                })?;
+                            }
+                            Ok(())
+                        })?;
                     }
-                    Ok(())
-                });
-                let mut verified = Some(verified);
-                match snapshot.and_then(|()| {
-                    self.live_history(&mut |history| {
+                    for (writer, usage) in edges {
+                        if order.dependency(writer, Access::Gpu { op, usage }).map_err(|stop| stop.0)? != Dependency::Ready {
+                            return Err("resource_cut_dependency_pending");
+                        }
+                    }
+                    let mut images = self.lock_images();
+                    if self.maps_waiting() { return Err("resource_maps_pending"); }
+                    let mut current = Vec::new();
+                    let generation = self.arena.resource_providers()?.cpu.generation();
+                    images.0.with_aliases(&mut |aliases| {
+                        for write in verified.pieces() {
+                            if write.backing().mapping() != generation {
+                                return Err("cpu_write_mapping_changed");
+                            }
+                            aliases.cuts(write.store().region, &[write.backing()], &mut current)?;
+                        }
+                        Ok(())
+                    })?;
+                    if current != cuts {
+                        return Err("resource_version_changed");
+                    }
+                    let mut verified = Some(verified);
+                    images.0.with_history(&mut |history| {
                         history.publish(verified.take().ok_or("publication_reentered")?, &cuts, ids)
                     })
-                }) {
+                })();
+                match result {
                     Ok(())
                         if writes.is_empty() && ids.len().checked_sub(first_id) == Some(count) =>
                     {

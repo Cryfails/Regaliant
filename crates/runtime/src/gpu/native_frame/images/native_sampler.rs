@@ -3,7 +3,6 @@
 #![allow(dead_code)] // I and T provide the resolver and the versioned slot cache.
 
 use ash::vk;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::super::{
     bindless::{Key, Purpose, Value},
@@ -22,17 +21,15 @@ pub(crate) enum TextureFiltering {
     Anisotropic16x = 16,
 }
 
-static TEXTURE_FILTERING: AtomicU8 = AtomicU8::new(TextureFiltering::Game as u8);
-
-pub(crate) fn set_texture_filtering(filtering: TextureFiltering) {
-    TEXTURE_FILTERING.store(filtering as u8, Ordering::Relaxed);
-}
-
-pub(crate) fn texture_filtering() -> TextureFiltering {
-    match TEXTURE_FILTERING.load(Ordering::Relaxed) {
-        8 => TextureFiltering::Anisotropic8x,
-        16 => TextureFiltering::Anisotropic16x,
-        _ => TextureFiltering::Game,
+pub(crate) fn texture_filtering(visual_only: bool) -> TextureFiltering {
+    use super::super::output_settings::TextureFiltering as Setting;
+    if !visual_only {
+        return TextureFiltering::Game;
+    }
+    match Setting::current() {
+        Setting::AsOriginal => TextureFiltering::Game,
+        Setting::Anisotropic8 => TextureFiltering::Anisotropic8x,
+        Setting::Anisotropic16 => TextureFiltering::Anisotropic16x,
     }
 }
 

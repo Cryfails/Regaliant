@@ -52,6 +52,69 @@ pub(crate) use plans::*;
 pub(crate) use visibility::*;
 pub(crate) use writes::*;
 
+/// A game clear recognized by E. Metadata is still checked through E's
+/// ContentState, with A's receipts, H's runs, O's snapshots and J's order.
+pub(crate) struct LifetimeClearEvidence<'a> {
+    pub value: ClearValue,
+    pub metadata: &'a dyn ContentState,
+}
+
+pub(crate) struct LifetimeClear {
+    value: ClearValue,
+    target: ImageId,
+    plane: super::compute::GuestRange,
+    levels: usize,
+    layers: u32,
+    pub metadata: Vec<VersionId>,
+}
+
+impl LifetimeClear {
+    pub(crate) fn prove(
+        decision: ViewDecision, target: ImageId, requested: &ImageLayout, evidence: Option<LifetimeClearEvidence<'_>>,
+        access: Access,
+    ) -> Result<Self, &'static str> {
+        use ash::vk;
+        if decision != ViewDecision::NewLifetime {
+            return Err("resource_clear_lifetime_unchanged");
+        }
+        let evidence = evidence.ok_or("resource_new_lifetime_clear_missing")?;
+        if requested.aspect != vk::ImageAspectFlags::COLOR
+            || !matches!(evidence.value, ClearValue::Color { format, .. } if format == requested.format)
+            || requested.metadata.is_empty()
+        {
+            return Err("resource_new_lifetime_clear_unproven");
+        }
+        let metadata = requested.metadata.iter().map(|&bytes| evidence.metadata.metadata(bytes, access))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            value: evidence.value, target, plane: requested.plane, levels: requested.layout.mips.len(),
+            layers: requested.layers, metadata,
+        })
+    }
+
+    /// E binds the new image after proof and C records its exact native clear.
+    /// The caller publishes the actual stores through B only after recording.
+    pub(crate) fn record(
+        &self, rec: &mut dyn super::issue::seam::Recorder, destination: Region,
+    ) -> Result<Store, &'static str> {
+        let Resource::Image { id, span, .. } = destination.resource else {
+            return Err("resource_new_lifetime_clear_destination_changed");
+        };
+        if id != self.target || destination.bytes.base < self.plane.base
+            || checked_end(destination.bytes)? > checked_end(self.plane)?
+            || span.lo as usize >= self.levels
+            || span.first.checked_add(span.count).is_none_or(|end| end > self.layers)
+        {
+            return Err("resource_new_lifetime_clear_destination_changed");
+        }
+        super::metaclear::record_color_materialization(rec, destination, self.value)?;
+        if let Some(why) = rec.failed() {
+            return Err(why);
+        }
+        Ok(Store { region: destination, overwrite: Coverage::Whole, content: Content::Clear(self.value), origin: None })
+    }
+}
+
 #[cfg(test)]
 mod fixtures;
 #[cfg(test)]

@@ -21,7 +21,7 @@ use super::{
 
 /// H reports exactly the affected part of an existing version. None means
 /// that clip was unmapped or lost backing. A replacement run is not content.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Invalidation {
     pub previous: VersionId,
     pub affected: Region,
@@ -44,6 +44,13 @@ pub(crate) trait AliasInvalidation {
     /// Project one recorded or possible write through home_plan and
     /// resident_reach. Collect cuts without applying them before A commits.
     fn cuts(&self, reach: Region, runs: &[Backing], out: &mut Vec<Invalidation>) -> Result<(), &'static str>;
+    fn cut_producers(
+        &self, cuts: &[Invalidation],
+        visit: &mut dyn FnMut(Operation) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let _ = visit;
+        if cuts.is_empty() { Ok(()) } else { Err("resource_cut_order_unavailable") }
+    }
     /// Include prior runs lost on remap. Skip only revalidated unchanged
     /// pieces, even when a dense allocation or image handle did not change.
     fn remap(

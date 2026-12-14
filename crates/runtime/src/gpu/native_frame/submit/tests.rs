@@ -159,6 +159,14 @@ fn quick() -> Cfg {
     }
 }
 
+pub(in crate::gpu::native_frame) fn resource_fixture_order() -> (Arc<Spine>, usize, u64) {
+    let rig = Rig::new();
+    let slot = rig.gfx();
+    let (_, batch, _) = rig.spine.open_cmd_batch(slot).unwrap();
+    rig.spine.note_copy(slot);
+    (rig.spine, slot, batch)
+}
+
 struct Rig {
     fake: Arc<Fake>,
     host: Arc<SparseHost>,
@@ -1180,7 +1188,7 @@ fn submit_a_word_that_meets_but_has_a_newer_refused_note_is_unproven_and_the_que
 }
 
 #[test]
-fn submit_an_unknown_writer_raised_after_the_last_native_write_ends_the_wait_and_a_flip_forgets_it() {
+fn submit_an_unknown_writer_raised_after_the_last_native_write_stays_protected_across_flip() {
     let r = Rig::new();
     let (g, c) = (r.gfx(), r.cs(CS0));
     let book = with_book(&r);
@@ -1190,12 +1198,8 @@ fn submit_an_unknown_writer_raised_after_the_last_native_write_ends_the_wait_and
     assert_eq!(r.spine.wait_mem(g, eq_req(A, 2), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
     assert_eq!(r.stats(g).t_writer_unknown, 1);
     assert_eq!(r.spine.q(g).open.waits[c], 1);
-    // After the flip the unknown writer is forgotten: the wait polls again (the CPU writes the word).
     book.flip();
-    let began = flag();
-    let writer = cpu_writes_later(&r, B, 4, Duration::from_millis(30), began);
-    assert_eq!(r.spine.wait_mem(g, eq_req(B, 4), Some(began)), WaitEnd::Met { polled: true });
-    writer.join().unwrap();
+    assert_eq!(r.spine.wait_mem(g, eq_req(B, 4), None), WaitEnd::Timeout(name::WAIT_WRITER_UNKNOWN));
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -83,6 +83,53 @@ pub(super) fn reached_cells(
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    /// Verify that each sparse unit intersecting this resource claim is bound.
+    /// Kernel mappings alone cannot prove that Vulkan accepted a sparse bind.
+    pub(in crate::gpu::native_frame::images) fn resource_sparse_bound(
+        &self, held: &Entry, reach: crate::gpu::native_frame::resource::Region,
+    ) -> Result<bool, &'static str> {
+        use crate::gpu::native_frame::resource::{Resource, checked_end};
+        let Resource::Image { surface, span, .. } = reach.resource else { return Ok(false) };
+        let end = checked_end(reach.bytes)?;
+        let Some(record) = held.sparse.and_then(|id| self.sparse.record(id))
+            .filter(|record| record.image == surface.image && self.sparse_map_current())
+        else { return Ok(false) };
+        let layout = held.layout.as_ref().map_err(|why| why.name())?;
+        let mut found = false;
+        for &(part, resident) in &record.units {
+            if matches!(part, Part::Meta(_)) { continue; }
+            let stencil = matches!(part, Part::Stencil(_) | Part::StencilTail(_));
+            if stencil != (surface.aspect == vk::ImageAspectFlags::STENCIL) {
+                if !stencil && surface.aspect == vk::ImageAspectFlags::STENCIL && record.stencil.is_none() {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let range = if stencil {
+                record.stencil.as_ref().and_then(|guest| {
+                    let fs = guest.split.as_ref()?;
+                    let part = match part {
+                        Part::Stencil(unit) => Part::Unit(unit),
+                        Part::StencilTail(tail) => Part::Tail(tail),
+                        _ => return None,
+                    };
+                    units::guest_extent(&guest.layout, guest.base, record.levels, fs, units::block_mode(&guest.layout, fs), part)
+                })
+            } else {
+                units::guest_extent(layout, held.range.ok_or("resource_image_layout_unavailable")?.0, record.levels,
+                    &record.fs, record.block_mode, part)
+            };
+            let Some((lo, hi)) = range else { return Ok(false) };
+            if lo < end && reach.bytes.base < hi {
+                if resident != Residency::Resident || record.place(part).is_none() {
+                    return Ok(false);
+                }
+                found = true;
+            }
+        }
+        Ok(found && span.count != 0)
+    }
+
     /// The sparse record stands for the binds now: the feed has no map work waiting and, with a live lane, the kernel's map has not moved since
     /// the feed looked. No feed: no record is current (a record is never taken without one).
     fn sparse_map_current(&self) -> bool {

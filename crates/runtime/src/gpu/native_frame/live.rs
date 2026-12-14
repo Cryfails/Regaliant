@@ -312,7 +312,7 @@ fn take_cell_marks(r: GuestRange) -> Option<u64> {
     { return None; }
     let before = crate::mem::cell_watch::stamp();
     let mut pages = Vec::new();
-    crate::gpu::precache::take_written_for(r.base, r.len, &mut pages, None, CELL_TAKE_WHO)?;
+    super::cpu_writes::take_written(r.base, r.len, &mut pages, CELL_TAKE_WHO)?;
     sole_take_stamp(before, crate::mem::cell_watch::stamp(), !pages.is_empty())
 }
 
@@ -7470,7 +7470,7 @@ impl Hooks {
         let mut pending_cp = (len == 4 && self.mask_word_stop).then(mask_word_stop::PendingCp::default);
         let writers = self.hook_writers(start, len, &mut pending_cp);
         let quiet = self.arena.words.quiet();
-        if caught_fast && writers.is_empty() && quiet && self.arena.resource_providers.get().is_none() {
+        if caught_fast && writers.is_empty() && quiet {
             return Wait::NoWriter;
         }
         let t = std::time::Instant::now();
@@ -7533,7 +7533,7 @@ impl Hooks {
                 return stop;
             }
         }
-        if let Some(providers) = self.arena.resource_providers.get() {
+        if waited && let Some(providers) = self.arena.resource_providers.get() {
             if let Err(why) = providers.cpu_read(&self.arena, GuestRange { base: start, len }, t + stall) {
                 return Wait::ResourceRefused(why);
             }
@@ -7998,6 +7998,22 @@ struct Global {
 
 static GLOBAL: OnceLock<Result<Arc<Global>, String>> = OnceLock::new();
 
+pub(super) fn resource_batch_completed(spine: &Spine, slot: usize, value: u64) {
+    let Some(Ok(global)) = GLOBAL.get() else { return };
+    let Ok(providers) = global.shared.arena.resource_providers() else { return };
+    if !providers.order().is_ok_and(|order| {
+        let live: &dyn super::resource::QueueOrder = spine;
+        std::ptr::addr_eq(Arc::as_ptr(&order), live)
+    }) {
+        return;
+    }
+    let batch = super::resource::Batch { timeline: super::resource::Timeline::Queue(slot), value };
+    if let Err(why) = global.shared.live_history(&mut |history| history.progress(batch, super::resource::Phase::Completed)) {
+        crate::warn!("native resource retirement: {why}");
+    }
+}
+
+
 /// Whether a live engine is asked for (`DS_NATIVE_STORE` set): the game's CPU hooks that read GPU output follow its rule.
 pub fn requested() -> bool {
     env_store().is_some()
@@ -8015,6 +8031,28 @@ pub fn held_ranges() -> Vec<(u64, u64)> {
 /// Whether the live engine is installed (the hooks have a rule to follow).
 pub fn installed() -> bool {
     HOOKS.get().is_some()
+}
+
+pub(super) fn open_game_store(
+    eboot: &crate::loader::LoadedModule,
+    _: &super::resource::DeviceProfile,
+    expected: super::resource::StoreIdentity,
+) -> Result<(super::resource::StoreIdentity, Arc<super::savedstore::SavedStore>), &'static str> {
+    if !eboot.is_main || eboot.image_size == 0 || eboot.base.checked_add(eboot.image_size).is_none() {
+        return Err("eboot_unreadable");
+    }
+    let root = env_store().ok_or("native_host_store_path_missing")?;
+    let actual = super::resource::StoreIdentity::query(crate::gpu::vk::ctx())?;
+    if actual != expected {
+        return Err("store_device_identity_mismatch");
+    }
+    // The opener checks the matching device and translator namespace and
+    // verifies the recorded manifests before any reader can use the store.
+    let store = load_store(&root).map_err(|error| {
+        crate::error!("{}", super::boot::store_stop_reason_at(&root, &error));
+        "native_host_prepared_store_unavailable"
+    })?;
+    Ok((actual, store))
 }
 
 fn env_store() -> Option<PathBuf> {
@@ -8142,7 +8180,7 @@ fn seed_from(seeds: Option<&[(u32, RegSeed)]>, reader: &mut Reader, queue: u32) 
 pub fn ensure_built() -> Result<(), String> {
     let Some(root) = env_store() else { return Err("live engine: DS_NATIVE_STORE is not set".to_string()) };
     let spine = super::submit::global().map_err(|n| format!("live engine: the spine could not be made ({n})"))?;
-    GLOBAL.get_or_init(|| build(&spine, &root)).clone().map(|_| ())
+    GLOBAL.get_or_init(|| build(&spine, load_store(&root)?, false)).clone().map(|_| ())
 }
 
 /// Only the saved player requests this list. Live game registrations come from the game.
@@ -8156,9 +8194,9 @@ pub fn set_form_waits(waits: bool) -> bool {
     loaded_store().map(|s| s.set_form_waits(waits)).is_some()
 }
 
-fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, String> {
-    // (The store a device-ready prefetch loaded or is loading, else loaded now: one load per process, `load_store`.)
-    let store = load_store(root)?;
+fn build(
+    spine: &Arc<Spine>, store: Arc<super::savedstore::SavedStore>, live_game: bool,
+) -> Result<Arc<Global>, String> {
     let host: Arc<dyn Host> = host();
     let windows = Arc::new(VkWindows::new());
     let _ = LIVE_WINDOWS.set(windows.clone());
@@ -8186,6 +8224,10 @@ fn build(spine: &Arc<Spine>, root: &std::path::Path) -> Result<Arc<Global>, Stri
     GONE_ON.store(true, Ordering::Release);
     let make: DrawMaker = Box::new(|| DrawLane::live_shared_mapped().map(|l| Box::new(l) as Box<dyn DrawSkip>));
     let shared = LiveShared::new(arena.clone(), Arc::new(store.clone()), Box::new(images), Some(Box::new(draw)), make);
+    if live_game {
+        let order: Arc<dyn super::resource::QueueOrder + Send + Sync> = spine.clone();
+        shared.bind_resource_visibility(&order, Arc::new(super::cpu_writes::CpuWrites))?;
+    }
     shared.set_staging(staging);
     // The sparse binder, where the device offers sparse images (`Ctx::sparse`, usable: sparse binding, a family that binds, strict reads, a residency
     // feature): the image store makes the images over non-resident memory sparse (route B). Else it makes them dense under the named fallback (route C).
@@ -8231,7 +8273,15 @@ pub fn install(reader: &mut Reader) -> Result<bool, String> {
         return Ok(false);
     }
     // (An engine that did not build names the root it tried: the boot stops with this text, `boot::stop_boot`.)
-    let g = GLOBAL.get_or_init(|| build(&spine, &root)).clone().map_err(|e| super::boot::store_stop_reason_at(&root, &e))?;
+    let g = GLOBAL.get_or_init(|| {
+        let live_game = game_host();
+        let store = if live_game {
+            super::runtime_host::services::prepared_store().map_err(str::to_owned)?
+        } else {
+            load_store(&root)?
+        };
+        build(&spine, store, live_game)
+    }).clone().map_err(|e| super::boot::store_stop_reason_at(&root, &e))?;
     let gpu = LiveGpu::new(Box::new(super::compute::VkGpu::new()), spine.clone(), slot);
     let (queue, dispatch, draws) = queue_parts(g.shared.clone(), spine, slot, reader.queue == crate::gpu::GFX, g.slots.clone(), Box::new(VkOps), Box::new(gpu));
     reader.host = Arc::new(GuardHost { inner: reader.host.clone(), arena: g.shared.arena.clone(), holes: queue.holes.clone() });

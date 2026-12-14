@@ -574,7 +574,7 @@ fn check_fresh(old: Backing, current: Backing) -> Result<(), &'static str> {
 struct ImageRecord {
     image: vk::Image,
     active: bool,
-    views: BTreeMap<vk::ImageView, Surface>,
+    views: BTreeMap<(vk::ImageView, u32), Surface>,
     layouts: HashMap<vk::ImageAspectFlags, Arc<ImageLayout>>,
     versions: BTreeSet<VersionId>,
 }
@@ -621,6 +621,23 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn register_view_layout(
+        &mut self, image: vk::Image, layout: Arc<ImageLayout>,
+    ) -> Result<ImageId, &'static str> {
+        if let Some(&id) = self.handles.get(&image)
+            && let Some(existing) = self.images[&id].layouts.get(&layout.aspect)
+        {
+            if existing.format != layout.format || existing.extent != layout.extent
+                || existing.plane != layout.plane || existing.layers != layout.layers
+                || existing.samples != layout.samples || existing.stride != layout.stride
+            {
+                return Err("resource_image_layout_changed");
+            }
+            return Ok(id);
+        }
+        self.register(image, None, layout)
+    }
+
     /// The image store calls this after creating or finding the real VkImageView.
     pub(crate) fn bind_view(&mut self, id: ImageId, surface: Surface) -> Result<(), &'static str> {
         let layout = self.layout(id, surface.aspect)?;
@@ -640,12 +657,12 @@ impl History {
         if image.image != surface.image || !image.active {
             return Err("resource_image_inactive");
         }
-        if let Some(old) = image.views.get(&surface.view) {
+        if let Some(old) = image.views.get(&(surface.view, surface.aspect.as_raw())) {
             if *old != surface {
                 return Err("resource_view_changed");
             }
         } else {
-            image.views.insert(surface.view, surface);
+            image.views.insert((surface.view, surface.aspect.as_raw()), surface);
         }
         Ok(())
     }
@@ -684,7 +701,7 @@ impl History {
         clip.axes[0] = (region.bytes.base, end);
         if let Resource::Image { id, surface, span } = region.resource {
             let record = self.images.get(&id).ok_or("resource_image_unknown")?;
-            if record.views.get(&surface.view) != Some(&surface) {
+            if record.views.get(&(surface.view, surface.aspect.as_raw())) != Some(&surface) {
                 return Err("resource_view_changed");
             }
             let layout = self.layout(id, surface.aspect)?;
@@ -1060,6 +1077,20 @@ impl History {
             }
         }
         self.apply_cuts(planned);
+        Ok(())
+    }
+
+    pub(super) fn visit_backed(
+        &self, backing: Backing,
+        visit: &mut dyn FnMut(&ResourceVersion) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        for id in self.candidates(backing) {
+            for piece in &self.versions[&id].pieces {
+                if piece.backing.overlaps(backing)? {
+                    visit(piece)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1572,7 +1603,7 @@ impl ResourceHistory for History {
         if !image.active {
             return Err("resource_image_inactive");
         }
-        if image.views.get(&surface.view) != Some(&surface) {
+        if image.views.get(&(surface.view, surface.aspect.as_raw())) != Some(&surface) {
             return Err("resource_view_changed");
         }
         Ok(id)

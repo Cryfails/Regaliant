@@ -267,7 +267,7 @@ pub fn set_present_totals(f: PresentTotals) {
 }
 
 /// Keeps lane P's worker alive for the process (the worker's drop ends its thread).
-static PRESENT_WORKER: parking_lot::Mutex<Option<Box<dyn std::any::Any + Send>>> = parking_lot::Mutex::new(None);
+static PRESENT_WORKER: parking_lot::Mutex<Option<worker::Worker>> = parking_lot::Mutex::new(None);
 
 /// The selector path's present start, called once when the first native reader starts. `worker::start` returns the
 /// present worker with its flip sink; the worker is kept in `PRESENT_WORKER` for the process, the sink goes to the
@@ -279,10 +279,30 @@ fn start_present() {
     ONCE.call_once(|| {
         if let Some((worker, sink)) = worker::start() {
             set_present_totals(present::totals());
-            *PRESENT_WORKER.lock() = Some(Box::new(worker));
+            *PRESENT_WORKER.lock() = Some(worker);
             set_flip_sink(sink);
         }
     });
+}
+
+pub(crate) fn install_game_services() -> Result<(), &'static str> {
+    runtime_host::services::install(runtime_host::services::GameServices {
+        select: |_| {
+            let adapter = super::vk::select_adapter().map_err(|error| {
+                crate::warn!("native Vulkan adapter: {error}");
+                "native_device_adapter_unavailable"
+            })?;
+            let output = output_settings::Output::probe(&adapter.instance, adapter.physical);
+            Ok((Box::new(native_device::RuntimeDevice::for_adapter(adapter)), Box::new(output)))
+        },
+        open_store: live::open_game_store,
+        join_service_workers: || {
+            clear_flip_sink();
+            let presenter = PRESENT_WORKER.lock().take();
+            drop(presenter);
+            submit::join_completion()
+        },
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1061,6 +1081,9 @@ pub(super) fn worker(q: &'static super::Queue, name: &str) {
         let batch = {
             let mut g = q.pending.lock();
             loop {
+                if super::shutting_down() {
+                    return;
+                }
                 if let Some(b) = g.pop_front() {
                     break b;
                 }

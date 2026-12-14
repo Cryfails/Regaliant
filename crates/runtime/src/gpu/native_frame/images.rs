@@ -167,7 +167,8 @@ pub(super) fn texture_used_watched(images: &mut dyn ImageStore, io: &mut Io<'_>,
 }
 use super::regs::Regs;
 use crate::gpu::desc::Tsharp;
-use crate::gpu::native_pass::rres_sampler::{self, SamplerCaps};
+pub(super) use crate::gpu::native_pass::rres_sampler;
+use rres_sampler::SamplerCaps;
 use crate::gpu::vk::ctx;
 use super::savefmt::{SavedPlaneLayouts, SavedStencilHtile, SavedStencilLayout, SavedTexels};
 use ash::vk;
@@ -1293,6 +1294,95 @@ impl NativeImages {
 }
 
 impl<D: ImageDiagnostics> NativeImages<D> {
+    fn resource_backing(
+        &self, arena: &dyn Arena, reach: super::resource::Region,
+    ) -> Result<Vec<super::resource::Backing>, &'static str> {
+        use super::resource::{CpuWriteHistory, Resource, checked_end};
+        let end = checked_end(reach.bytes)?;
+        if let Resource::Image { surface, id, .. } = reach.resource {
+            use super::resource::ResourceHistory;
+            if self.contents.ledger.history.identity(surface)? != id {
+                return Err("resource_image_inactive");
+            }
+            let held = self.active.surfaces.get(&self.canon(surface.base))
+                .filter(|entry| entry.image == surface.image)
+                .ok_or("resource_image_inactive")?;
+            if held.sparse.is_some() && !self.resource_sparse_bound(held, reach)? {
+                return Err(hole::ARENA_GAP);
+            }
+        }
+        let cpu = super::cpu_writes::CpuWrites;
+        let mark = arena.range_mark().ok_or("resource_backing_mark_unavailable")?;
+        let direct = crate::mem::direct_backing_runs(mark.map, &[(reach.bytes.base, end)])
+            .ok_or("cpu_write_mapping_changed")?;
+        let mut runs = Vec::with_capacity(direct.len());
+        for run in direct {
+            let mut captured = cpu.capture(GuestRange { base: run.guest, len: run.backing.len })?.run;
+            if captured.mark.map != mark.map || captured.storage != super::resource::Storage::Direct(run) {
+                return Err("cpu_write_mapping_changed");
+            }
+            captured.mark = mark;
+            runs.push(captured);
+        }
+        if cpu.generation().0 != mark.map {
+            return Err("cpu_write_mapping_changed");
+        }
+        Ok(runs)
+    }
+
+    /// E calls this for an incompatible view before the legacy reshape
+    /// check. The destination layout belongs to the requested lifetime. The
+    /// held version contributes only to D's decision and supplies no texels.
+    pub(super) fn prepare_lifetime_clear(
+        &self, held: &super::resource::ResourceVersion, current: super::resource::Backing,
+        target: super::resource::ImageId, allocation: u64, requested: &super::resource::ImageLayout,
+        access: super::resource::Access, evidence: Option<super::resource::LifetimeClearEvidence<'_>>,
+    ) -> Result<super::resource::LifetimeClear, &'static str> {
+        let decision = Self::plan_resource_view(
+            &self.contents.ledger.history, None, held, current, target, allocation,
+            requested, None, None, access,
+        )?;
+        super::resource::LifetimeClear::prove(decision, target, requested, evidence, access)
+    }
+
+    fn register_bound_surface(&mut self, surface: Surface) -> Result<Surface, &'static str> {
+        use super::resource::{ImageLayout, ResourceHistory};
+        if !self.retirement.live_retire || surface.is_null() {
+            return Ok(surface);
+        }
+        let base = self.canon(surface.base);
+        let held = self.active.surfaces.get(&base).filter(|entry| entry.image == surface.image)
+            .ok_or("resource_image_inactive")?;
+        for aspect in [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
+            if !surface.aspect.contains(aspect) {
+                continue;
+            }
+            let plane_view = Surface { aspect, ..surface };
+            if self.contents.ledger.history.identity(plane_view).is_ok() {
+                continue;
+            }
+            let layout = if aspect == vk::ImageAspectFlags::STENCIL {
+                held.depth_layout.ok_or("resource_image_layout_unavailable")?
+                    .raw_db_layout(DsPlane::Stencil, held.samples > 1)?
+            } else {
+                held.layout.as_ref().map_err(|why| why.name())?.clone()
+            };
+            let (base, len) = if aspect == vk::ImageAspectFlags::STENCIL { held.stencil } else { held.range }
+                .ok_or("resource_image_layout_unavailable")?;
+            let metadata: Arc<[GuestRange]> = self.meta_span(surface.base, held)
+                .map_or_else(|| Arc::from([]), |(start, end)| Arc::from([GuestRange { base: start, len: end - start }]));
+            let layout = Arc::new(ImageLayout {
+                format: held.format, aspect,
+                extent: vk::Extent3D { width: held.width, height: held.height, depth: held.depth },
+                layers: held.layers, samples: held.samples, stride: layout.slice_size,
+                layout: Arc::new(layout), plane: GuestRange { base, len }, metadata,
+            });
+            let id = self.contents.ledger.history.register_view_layout(surface.image, layout)?;
+            self.contents.ledger.history.bind_view(id, plane_view)?;
+        }
+        Ok(surface)
+    }
+
     /// The process device, for a store method that makes or hands out a device object: the store remembers that it owns some from now on
     /// (`owned_device`). Cost: one atomic load after the first call; nothing per draw or dispatch.
     #[inline]
@@ -1427,6 +1517,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// keys) out (a slot is handed out again only after the last frame that used it is finished, `bindless::Slots`) and frees the
     /// image in `reap` once every queue has finished its last use.
     fn bury(&mut self, e: Entry) {
+        self.retire_resource_image(e.image);
         self.withdraw_image_home(e.image);
         if !self.stand.side.is_empty() && e.format == vk::Format::R16_UNORM {
             self.retire_snapshots(e.image);
@@ -1864,6 +1955,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 }
 
 impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
+    fn with_history(&mut self, visit: &mut dyn FnMut(&mut dyn super::resource::ResourceHistory)
+        -> Result<(), &'static str>) -> Result<(), &'static str> {
+        visit(self.resource_history())
+    }
+
+    fn with_aliases(&self, visit: &mut dyn FnMut(&dyn super::resource::AliasInvalidation)
+        -> Result<(), &'static str>) -> Result<(), &'static str> {
+        let backing = |arena: &dyn Arena, reach: super::resource::Region| {
+            self.resource_backing(arena, reach)
+        };
+        let versions = |run, visit: &mut dyn FnMut(&super::resource::ResourceVersion) -> Result<(), &'static str>| {
+            self.contents.ledger.history.visit_backed(run, visit)
+        };
+        visit(&Self::alias_plan(&backing, &versions))
+    }
+
     fn publish_image_write(&self, log: &mut issue::allwhy::writer_log::RecordedWrites<'_>, surface: Surface, write: ImageWrite) {
         if D::WHAT_IF {
             if let Some(e) = self.active.surfaces.get(&surface.base).filter(|e| e.image == surface.image) {
@@ -2041,11 +2148,11 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         if D::ENABLED {
             self.note_bind(stand_before, || true, || issue::allwhy::ImageWork::Texture(*tsharp, write));
         }
-        Ok(s)
+        self.register_bound_surface(s)
     }
 
     fn color_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32) -> Result<Surface, &'static str> {
-        self.bind_color(io, regs, slot, None).map(|(surface, _)| surface)
+        self.bind_color(io, regs, slot, None).and_then(|(surface, _)| self.register_bound_surface(surface))
     }
     fn color_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
         self.bind_color_with::<true>(io, regs, slot, None, Some(visit)).map(|(surface, _)| surface)
@@ -2054,7 +2161,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     fn color_pass_target(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>)
         -> Result<(Surface, Option<ColorClearJob>), &'static str>
     {
-        self.bind_color(io, regs, slot, begin)
+        let (surface, clear) = self.bind_color(io, regs, slot, begin)?;
+        Ok((self.register_bound_surface(surface)?, clear))
     }
     fn color_pass_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, slot: u32, begin: Option<(CoverRect, u32)>,
         visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<(Surface, Option<ColorClearJob>), &'static str> {
@@ -2229,7 +2337,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn depth_target(&mut self, io: &mut Io<'_>, regs: &Regs) -> Result<Surface, &'static str> {
-        self.bind_depth(io, regs, false).map(|(surface, _)| surface)
+        self.bind_depth(io, regs, false).and_then(|(surface, _)| self.register_bound_surface(surface))
     }
     fn depth_target_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, visit: &mut super::issue::allwhy::what_if::wifdraw::Visit<'_>) -> Result<Surface, &'static str> {
         self.bind_depth_with::<true, true>(io, regs, false, Some(visit)).map(|(surface, _)| surface)
@@ -2308,7 +2416,7 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
         let ty = if arrayed { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
         let key = ViewKey { ty: ty.as_raw(), format: format.as_raw(), aspect: aspect.as_raw(), comps: [0; 4], levels: (0, 1), layers, min_lod: 0, slices: (0, 0), purpose: Purpose::Sampled };
         let view = self.view(base, key)?;
-        Ok(Surface { base, image, view, format, extent: vk::Extent3D { width, height, depth: 1 }, aspect, image_aspect })
+        self.register_bound_surface(Surface { base, image, view, format, extent: vk::Extent3D { width, height, depth: 1 }, aspect, image_aspect })
     }
 
     fn depth_planned(&self, regs: &Regs) -> bool {
@@ -2360,7 +2468,8 @@ impl<D: ImageDiagnostics> ImageStore for NativeImages<D> {
     }
 
     fn depth_target_draw(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(issue::barrier::Held, bool)>, defer: bool) -> Result<(Surface, Option<DepthClearJob>), &'static str> {
-        self.bind_depth_draw_with::<false>(io, regs, pattern, defer, None)
+        let (surface, clear) = self.bind_depth_draw_with::<false>(io, regs, pattern, defer, None)?;
+        Ok((self.register_bound_surface(surface)?, clear))
     }
 
     fn depth_target_draw_what_if(&mut self, io: &mut Io<'_>, regs: &Regs, pattern: Option<(issue::barrier::Held, bool)>, defer: bool,

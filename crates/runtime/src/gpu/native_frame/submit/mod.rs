@@ -45,6 +45,8 @@ mod pending_tests;
 #[cfg(test)]
 pub(crate) use pending_tests::check_distinct_timelines;
 #[cfg(test)]
+pub(in crate::gpu::native_frame) use tests::resource_fixture_order;
+#[cfg(test)]
 pub(crate) use tests::run_queue_ordering_fixture;
 #[cfg(test)]
 mod wide_wait_tests;
@@ -1830,6 +1832,9 @@ impl Spine {
             self.advance_ct(slot, &mut q);
             self.wake_all();
         }
+        if last != 0 {
+            super::live::resource_batch_completed(self, slot, last);
+        }
     }
 
     fn run_effect(&self, slot: usize, batch: u64, e: &Effect, rseq: u64, observed: Instant, acc: &mut QStats) {
@@ -2805,6 +2810,19 @@ impl QueueOrder for Spine {
 
 static GLOBAL: OnceLock<Result<Arc<Spine>, &'static str>> = OnceLock::new();
 
+static COMPLETION: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+pub(super) fn join_completion() -> Result<(), &'static str> {
+    let completion = COMPLETION.lock().take();
+    if let Some(worker) = completion {
+        if worker.thread().id() == std::thread::current().id() {
+            return Err("native_completion_self_join");
+        }
+        worker.join().map_err(|_| "native_completion_worker_panicked")?;
+    }
+    Ok(())
+}
+
 /// The process's spine and its completion worker, built on first use.
 pub fn global() -> Result<Arc<Spine>, &'static str> {
     GLOBAL
@@ -2812,12 +2830,15 @@ pub fn global() -> Result<Arc<Spine>, &'static str> {
             let backend = device::VkBackend::new()?;
             let spine = Spine::new(Arc::new(backend), Arc::new(super::effects::LiveHost::new()), Cfg::default());
             let s = spine.clone();
-            if crate::thread::spawn_host("nframe-complete", 1 << 20, Box::new(move || {
-                super::flipstats::set_role(super::flipstats::ROLE_OTHER);
-                s.run()
-            })).is_err() {
-                return Err(name::STOP_DEVICE_SETUP);
-            }
+            let completion = std::thread::Builder::new()
+                .name("nframe-complete".into())
+                .stack_size(1 << 20)
+                .spawn(move || {
+                    crate::exception::arm_watch_current_thread(false);
+                    s.run()
+                })
+                .map_err(|_| "native_completion_worker_unavailable")?;
+            *COMPLETION.lock() = Some(completion);
             Ok(spine)
         })
         .clone()

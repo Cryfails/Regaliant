@@ -3225,7 +3225,9 @@ This happens when other software takes that range. Restart the PC and try again.
     if native {
         // The output settings and relocated executable are ready. No guest
         // module has started, so no queue can see a partly started host.
-        if let Err(reason) = gpu::native_frame::runtime_host::services::start_game(cfg.headless, &eboot) {
+        if let Err(reason) = gpu::native_frame::install_game_services()
+            .and_then(|()| gpu::native_frame::runtime_host::services::start_game(cfg.headless, &eboot))
+        {
             gpu::native_frame::boot::stop_boot(reason);
         }
     }

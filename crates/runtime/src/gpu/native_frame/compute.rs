@@ -3516,7 +3516,6 @@ impl PreparedBufferWrites {
     fn finish(
         self, cx: &mut Ctx<'_>, cb: vk::CommandBuffer, recorded: Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        use super::resource::VerifiedWrites;
         let mut pieces = Vec::new();
         let recorder = cx.io.rec.write_claims()?;
         if let Err(why) = recorded {
@@ -3537,21 +3536,8 @@ impl PreparedBufferWrites {
         if pieces.is_empty() {
             return Err("publication_empty");
         }
-        let mut cuts = Vec::new();
-        cx.images.with_aliases(&mut |aliases| {
-            for (_, stores, backings) in &self.claims {
-                for (store, backing) in stores.iter().zip(backings) {
-                    aliases.cuts(store.region, std::slice::from_ref(backing), &mut cuts)?;
-                }
-            }
-            Ok(())
-        })?;
-        let verified = VerifiedWrites::check(&mut pieces, |_| Err("lookup_unexpected_result"))?;
-        let mut verified = Some(verified);
         let mut ids = Vec::new();
-        cx.images.with_history(&mut |history| {
-            history.publish(verified.take().ok_or("publication_repeated")?, &cuts, &mut ids)
-        })
+        cx.io.rec.publish_resource_writes(&mut pieces, None, &mut ids)
     }
 }
 

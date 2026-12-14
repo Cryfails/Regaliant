@@ -28,6 +28,11 @@ pub(crate) struct RecordedWrite {
 }
 
 impl RecordedWrite {
+    #[cfg(test)]
+    pub(in crate::gpu::native_frame) fn fixture(declaration: WriteDeclaration, backing: Backing, store: Store) -> Self {
+        Self { lookup: None, claim: Claim(declaration.op.at.seq), declaration, backing, store, home_stamp: 0, layer_stamp: None }
+    }
+
     /// Dynamic tickets survive the end of command buffer recording.
     pub(crate) fn lookup(&self) -> Option<&super::super::resource::LookupTicket> {
         self.lookup.as_deref()

@@ -189,6 +189,22 @@ impl AliasInvalidation for AliasPlan<'_> {
         Ok(())
     }
 
+    fn cut_producers(
+        &self, cuts: &[Invalidation],
+        visit: &mut dyn FnMut(crate::gpu::native_frame::resource::Operation) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        use crate::gpu::native_frame::resource::Producer;
+        for cut in cuts {
+            (self.versions)(cut.old, &mut |version| {
+                if version.id == cut.previous && let Producer::Gpu { write, .. } = &version.producer {
+                    visit(write.declaration().op)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     fn remap(&self, changed: GuestRange, before: &[Backing], after: &[Backing], out: &mut Vec<Invalidation>) -> Result<(), &'static str> {
         checked_end(changed)?;
         validate_runs(before)?;

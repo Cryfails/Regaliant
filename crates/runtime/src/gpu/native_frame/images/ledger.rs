@@ -193,7 +193,7 @@ impl ColorStore {
 /// [`ImageStore::unproven_contents`] and the view check ask per level and layer: the one contents proof.
 #[derive(Default)]
 pub(super) struct Ledger<D: ImageDiagnostics> {
-    history: super::version::History,
+    pub(super) history: super::version::History,
     /// A level a draw or dispatch fetched for writing, or one a refused or skipped draw would have written.
     pub(super) attempted: BTreeSet<(u64, u32)>,
     /// The levels of `attempted`, `recorded`, `refused` and `dropped` whose write may have reached the STENCIL aspect of a depth image (fixlive6d, the

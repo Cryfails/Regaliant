@@ -67,13 +67,12 @@ fn hostlife_native_wanted_every_value() {
 }
 
 #[test]
-fn hostlife_cutover_default_changes_nothing_until_the_owners_word() {
-    // The flip of the default waits for the owner's cutover word: while CUTOVER_DONE is false neither install defaults to native.
-    assert!(!CUTOVER_DONE);
-    assert!(!default_native(true));
+fn hostlife_cutover_defaults_player_installs_to_native() {
+    assert!(CUTOVER_DONE);
+    assert!(default_native(true));
     assert!(!default_native(false));
-    assert!(!native_wanted(None, default_native(true)), "unset stays the old core on a player install");
-    assert!(native_wanted(Some("1"), default_native(true)), "DS_NATIVE_FRAME=1 selects native as before");
+    assert!(native_wanted(None, default_native(true)));
+    assert!(!native_wanted(Some("0"), default_native(true)));
 }
 
 #[test]
@@ -169,12 +168,13 @@ fn hostlife_sources_are_wired() {
     assert!(!exec.contains("crate::no_gpu_exit(&format!(\"Vulkan: {e}\"))"));
     let frame = src("src/gpu/native_frame/mod.rs");
     assert!(frame.contains("hostlife::native_wanted(setting.as_deref(), default)"), "selected() uses the pure engine rule");
-    let host = src("src/gpu/native_frame/hostlife.rs");
-    let native_init = host.split_once("fn initialize_native_device()").unwrap().1.split_once("\n}").unwrap().0;
-    assert!(native_init.contains("crate::gpu::vk::init()") && native_init.contains("crate::no_gpu_exit("));
-    assert!(!native_init.contains("exec::") && !native_init.contains("DS_GPU"));
+    assert!(frame.contains("vk::select_adapter()"));
+    assert!(frame.contains("Output::probe(&adapter.instance, adapter.physical)"));
+    let host = src("src/gpu/native_frame/native_device.rs");
+    assert!(host.contains("runtime_vk::init_native(needs, self.adapter.take())"));
     let main = src("src/main.rs");
-    assert!(main.contains("gpu::native_frame::hostlife::initialize_native_device();"));
+    assert!(main.contains("gpu::native_frame::install_game_services()"));
+    assert!(main.contains("runtime_host::services::start_game(cfg.headless, &eboot)"));
     let submit = src("src/gpu/native_frame/submit/mod.rs");
     let fail = &submit[submit.find("fn fail(&self").unwrap()..submit.find("fn fail_stop").unwrap()];
     assert!(fail.contains("if e == BackendError::DeviceLost") && fail.contains("hostlife::device_lost(what)"), "{fail}");

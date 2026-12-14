@@ -6,8 +6,8 @@ use crate::gpu::native_frame::images::{CoverRect, alias_probe};
 use super::{ColorSelect, EmitState, Group, Issue, Regs, StagePair, color_cover::Proof};
 use super::super::issue::seam::{Span, Use};
 use super::super::resource::{
-    Backing, BindingProof, Claim, Content, Coverage, Invalidation, Operation, RecordedWrite, Region,
-    Resource, Store, VerifiedWrites, VersionId, WriteDeclaration, checked_end,
+    Backing, BindingProof, Claim, Content, Coverage, Operation, RecordedWrite, Region,
+    Resource, Store, VersionId, WriteDeclaration, checked_end,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -326,7 +326,6 @@ pub(super) struct DrawWrites {
     pending: Vec<(Claim, Store)>,
     backing: Vec<Backing>,
     recorded: Vec<RecordedWrite>,
-    cuts: Vec<Invalidation>,
     published: Vec<VersionId>,
 }
 
@@ -455,20 +454,9 @@ impl DrawWrites {
                 return Err("draw_store_receipt_missing");
             }
         }
-        self.cuts.clear();
-        cx.images.with_aliases(&mut |aliases| {
-            for write in &self.recorded {
-                aliases.cuts(write.store().region, &[write.backing()], &mut self.cuts)?;
-            }
-            Ok(())
-        })?;
         let count = self.recorded.len();
-        let verified = VerifiedWrites::check(&mut self.recorded, |_| Err("lookup_pending"))?;
         self.published.clear();
-        let mut verified = Some(verified);
-        cx.images.with_history(&mut |history| {
-            history.publish(verified.take().ok_or("draw_write_publication_repeated")?, &self.cuts, &mut self.published)
-        })?;
+        cx.io.rec.publish_resource_writes(&mut self.recorded, None, &mut self.published)?;
         if !self.recorded.is_empty() || self.published.len() != count {
             return Err("draw_store_receipt_missing");
         }

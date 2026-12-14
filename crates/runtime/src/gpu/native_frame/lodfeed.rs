@@ -448,7 +448,13 @@ pub fn record(cb: vk::CommandBuffer, dst: &BufRef, plan: &PacketPlan, ring: u64,
     if base == 0 {
         return Err(name::BUFFER_UNPLACED);
     }
-    let pc: Vec<u8> = push_words(base + dst.offset, feed.address, plan.mode_word(), ring, detail).iter().flat_map(|w| w.to_le_bytes()).collect();
+    record_resolve(&c.device, cb, pipe, base + dst.offset, feed.address, plan.mode_word(), ring, detail);
+    Ok(())
+}
+
+#[inline]
+fn record_resolve(device: &ash::Device, cb: vk::CommandBuffer, pipe: &Pipe, game: u64, feed: u64, mode: u32, ring: u64, detail: u32) {
+    let pc: Vec<u8> = push_words(game, feed, mode, ring, detail).iter().flat_map(|w| w.to_le_bytes()).collect();
     let before = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -460,13 +466,12 @@ pub fn record(cb: vk::CommandBuffer, dst: &BufRef, plan: &PacketPlan, ring: u64,
         .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
     unsafe {
-        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
-        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
-        c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
-        c.device.cmd_dispatch(cb, 1, 1, 1);
-        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+        device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+        device.cmd_dispatch(cb, 1, 1, 1);
+        device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
     }
-    Ok(())
 }
 
 /// The refusal ring's name of the kernel's entry (`ring::code_name`, code [`lf::CODE_LOD_STATS_TAINT`]): its `extra` holds the taint bits
@@ -858,8 +863,29 @@ mod observer;
 
 #[cfg(test)]
 mod tests {
+    use super::super::gpudetile::command_fixture::{Command, after_game_push, compute_push};
     use super::*;
     use super::observer::{packet_labels, Census};
+    use ash::vk::Handle;
+
+    #[test]
+    fn dq_lod_resolve_pushes_game_and_feed_addresses_after_its_pipeline_bind() {
+        let pipe = Pipe { pipeline: vk::Pipeline::from_raw(10), layout: vk::PipelineLayout::from_raw(11) };
+        for (write, reset, mode) in [(false, true, 0), (true, true, 1), (false, false, 2), (true, false, 3)] {
+            let plan = PacketPlan { game: 0x1000, write, reset, taints: Vec::new() };
+            let (ring, ring_words) = if write { (0x3_0000_0060, [0x60, 3]) } else { (0, [0, 0]) };
+            let commands = after_game_push(|device, cb| {
+                record_resolve(device, cb, &pipe, 0x1_0000_0020, 0x2_0000_0040, plan.mode_word(), ring, 9);
+            });
+            assert_eq!(commands, [
+                Command::Barrier,
+                Command::Bind(vk::PipelineBindPoint::COMPUTE, pipe.pipeline),
+                compute_push(pipe.layout, &[0x20, 1, 0x40, 2, mode, ring_words[0], ring_words[1], 9]),
+                Command::Dispatch([1, 1, 1]),
+                Command::Barrier,
+            ]);
+        }
+    }
 
     /// The packet of the graphics queue (slot 0) with every other queue's work done.
     fn plan_packet(iv: &mut Interval, addr: u64, size: u32, flags: u32) -> Result<Option<PacketPlan>, &'static str> {

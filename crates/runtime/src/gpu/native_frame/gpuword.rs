@@ -113,7 +113,12 @@ pub fn record(cb: vk::CommandBuffer, jobs: &[Job]) -> Result<(), &'static str> {
         return Ok(());
     }
     let pipe = pipe()?;
-    let c = ctx();
+    record_jobs(&ctx().device, cb, pipe, jobs);
+    Ok(())
+}
+
+#[inline]
+fn record_jobs(device: &ash::Device, cb: vk::CommandBuffer, pipe: &Pipe, jobs: &[Job]) {
     let before = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -125,24 +130,42 @@ pub fn record(cb: vk::CommandBuffer, jobs: &[Job]) -> Result<(), &'static str> {
         .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
     unsafe {
-        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
-        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
         for j in jobs {
             let bytes: Vec<u8> = j.push_constants().iter().flat_map(|w| w.to_le_bytes()).collect();
-            c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             let groups = u64::from(j.count).div_ceil(u64::from(rdna::kernels::word_map::LOCAL_SIZE)).max(1);
             let gx = groups.min(65535) as u32;
             let gy = u64::from(j.count).div_ceil(u64::from(rdna::kernels::word_map::ROW)).max(1) as u32;
-            c.device.cmd_dispatch(cb, gx, gy, 1);
+            device.cmd_dispatch(cb, gx, gy, 1);
         }
-        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+        device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::gpudetile::command_fixture::{Command, after_game_push, compute_push};
     use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn dq_word_map_pushes_every_mode_and_destination_after_its_pipeline_bind() {
+        let pipe = Pipe { pipeline: vk::Pipeline::from_raw(10), layout: vk::PipelineLayout::from_raw(11) };
+        let modes = [Mode::HtileRate, Mode::F32ToD24, Mode::D24ToF32, Mode::U16ToF32, Mode::F32ToU16, Mode::U16ToD24, Mode::D24ToU16, Mode::HtileRate2Bit];
+        let mut jobs = modes.map(|mode| Job { src: 0x1_0000_0020, dst: 0x2_0000_0040, count: 65, mode, aux: 9 });
+        let mut expected = vec![Command::Barrier, Command::Bind(vk::PipelineBindPoint::COMPUTE, pipe.pipeline)];
+        for (code, job) in jobs.iter_mut().enumerate() {
+            let delta = code as u32 * 0x1000;
+            job.dst += u64::from(delta);
+            expected.push(compute_push(pipe.layout, &[0x20, 1, 0x40 + delta, 2, 65, code as u32, 9, 0]));
+            expected.push(Command::Dispatch([2, 1, 1]));
+        }
+        expected.push(Command::Barrier);
+        assert_eq!(after_game_push(|device, cb| record_jobs(device, cb, &pipe, &jobs)), expected);
+        assert!(after_game_push(|_, cb| record(cb, &[]).unwrap()).is_empty());
+    }
 
     #[test]
     fn covdbz4_the_word_map_push_constants_are_the_jobs() {

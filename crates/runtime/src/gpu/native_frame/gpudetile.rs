@@ -155,7 +155,12 @@ fn record_dir(cb: vk::CommandBuffer, jobs: &[Job], tile: bool) -> Result<(), &'s
         return Err(pipe_error(false, &why));
     }
     let pipe = pipe_of(tile)?;
-    let c = ctx();
+    record_jobs(&ctx().device, cb, pipe, jobs);
+    Ok(())
+}
+
+#[inline]
+fn record_jobs(device: &ash::Device, cb: vk::CommandBuffer, pipe: &Pipe, jobs: &[Job]) {
     let before = [vk::MemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -167,29 +172,129 @@ fn record_dir(cb: vk::CommandBuffer, jobs: &[Job], tile: bool) -> Result<(), &'s
         .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
     unsafe {
-        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
-        c.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
+        device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&before));
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
         for j in jobs {
             let pc = j.push_constants();
             let mut bytes = [0u8; 4 * PC_WORDS];
             for (dst, w) in bytes.chunks_exact_mut(4).zip(pc) {
                 dst.copy_from_slice(&w.to_le_bytes());
             }
-            c.device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+            device.cmd_push_constants(cb, pipe.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             let groups = u64::from(j.invocations()).div_ceil(u64::from(rdna::kernels::DETILE_NATIVE_LOCAL_SIZE)).max(1);
             let gx = groups.min(65535) as u32;
             let gy = u64::from(j.invocations()).div_ceil(u64::from(rdna::kernels::DETILE_NATIVE_ROW)).max(1) as u32;
-            c.device.cmd_dispatch(cb, gx, gy, 1);
+            device.cmd_dispatch(cb, gx, gy, 1);
         }
-        c.device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
+        device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&after));
     }
-    Ok(())
+}
+
+#[cfg(test)]
+pub(super) mod command_fixture {
+    use ash::vk::{self, Handle};
+    use std::{cell::RefCell, ffi::c_void};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(in crate::gpu::native_frame) enum Command {
+        Barrier,
+        Bind(vk::PipelineBindPoint, vk::Pipeline),
+        Push(vk::PipelineLayout, vk::ShaderStageFlags, u32, Vec<u8>),
+        Dispatch([u32; 3]),
+    }
+
+    thread_local! {
+        static COMMANDS: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "system" fn bind(_: vk::CommandBuffer, point: vk::PipelineBindPoint, pipeline: vk::Pipeline) {
+        COMMANDS.with_borrow_mut(|ops| ops.push(Command::Bind(point, pipeline)));
+    }
+
+    unsafe extern "system" fn push(_: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, offset: u32, size: u32, bytes: *const c_void) {
+        // Ash passes a pointer to its input slice for the duration of this call.
+        let bytes = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), size as usize) };
+        COMMANDS.with_borrow_mut(|ops| ops.push(Command::Push(layout, stages, offset, bytes.to_vec())));
+    }
+
+    unsafe extern "system" fn dispatch(_: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+        COMMANDS.with_borrow_mut(|ops| ops.push(Command::Dispatch([x, y, z])));
+    }
+
+    unsafe extern "system" fn barrier(_: vk::CommandBuffer, _: *const vk::DependencyInfo<'_>) {
+        COMMANDS.with_borrow_mut(|ops| ops.push(Command::Barrier));
+    }
+
+    /// Record the production Vulkan calls using a local function table and synthetic handles.
+    pub(in crate::gpu::native_frame) fn after_game_push(record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Vec<Command> {
+        let missing = |_: &std::ffi::CStr| std::ptr::null();
+        let mut f0 = ash::DeviceFnV1_0::load(missing);
+        f0.cmd_bind_pipeline = bind;
+        f0.cmd_push_constants = push;
+        f0.cmd_dispatch = dispatch;
+        let mut f3 = ash::DeviceFnV1_3::load(missing);
+        f3.cmd_pipeline_barrier2 = barrier;
+        let device = ash::Device::from_parts_1_3(
+            vk::Device::from_raw(1), f0, ash::DeviceFnV1_1::load(missing), ash::DeviceFnV1_2::load(missing), f3,
+        );
+        let cb = vk::CommandBuffer::from_raw(2);
+        COMMANDS.with_borrow_mut(Vec::clear);
+        let mut game = [0; super::super::bindless::PUSH_BYTES as usize];
+        game[8..12].copy_from_slice(&7u32.to_le_bytes());
+        game[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        unsafe {
+            device.cmd_push_constants(cb, vk::PipelineLayout::from_raw(3), super::super::bindless::PUSH_RANGE[0].stage_flags, 0, &game);
+        }
+        record(&device, cb);
+        COMMANDS.with_borrow_mut(|ops| std::mem::take(ops).into_iter().skip(1).collect())
+    }
+
+    pub(in crate::gpu::native_frame) fn compute_push(layout: vk::PipelineLayout, words: &[u32]) -> Command {
+        let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        Command::Push(layout, vk::ShaderStageFlags::COMPUTE, 0, bytes)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::detile::{NativeLayout, SurfaceDesc};
+    use super::command_fixture::{Command, after_game_push, compute_push};
     use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn dq_tile_and_detile_push_each_destination_after_their_pipeline_bind() {
+        let mut words = [0u32; 28];
+        words[6] = 2 << 24;
+        words[7] = 64;
+        let first = Job { src: 0x1_0000_0020, dst: 0x2_0000_0040, words };
+        words[7] = 65;
+        let second = Job { src: first.dst, dst: 0x3_0000_0060, words };
+        let expected_push = |layout, prefix: [u32; 4], words: &[u32; 28]| {
+            let mut expected = [0u32; 32];
+            expected[..4].copy_from_slice(&prefix);
+            expected[4..].copy_from_slice(words);
+            compute_push(layout, &expected)
+        };
+        // Both directions use this recorder with their own pipeline and layout.
+        for (pipeline, layout) in [(10, 11), (20, 21)] {
+            let pipe = Pipe { pipeline: vk::Pipeline::from_raw(pipeline), layout: vk::PipelineLayout::from_raw(layout) };
+            let commands = after_game_push(|device, cb| record_jobs(device, cb, &pipe, &[first, second]));
+            assert_eq!(commands, [
+                Command::Barrier,
+                Command::Bind(vk::PipelineBindPoint::COMPUTE, pipe.pipeline),
+                expected_push(pipe.layout, [0x20, 1, 0x40, 2], &first.words),
+                Command::Dispatch([1, 1, 1]),
+                expected_push(pipe.layout, [0x40, 2, 0x60, 3], &second.words),
+                Command::Dispatch([2, 1, 1]),
+                Command::Barrier,
+            ]);
+        }
+        assert!(after_game_push(|_, cb| {
+            record(cb, &[]).unwrap();
+            record_tile(cb, &[]).unwrap();
+        }).is_empty());
+    }
 
     /// The kernel's address arithmetic on the CPU, from the words `device_words` gives: the byte offset of element `el` of the part.
     fn emulate(w: &[u32; 28], el: u32) -> u32 {

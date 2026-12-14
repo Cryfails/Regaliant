@@ -20,6 +20,68 @@
 
 use crate::gpu::native_frame::images::*;
 use super::super::ledger::{family_of, reshape_of, AskedShape, Reshape};
+use crate::gpu::native_frame::resource as history;
+
+pub(super) fn byte_form(layout: &history::ImageLayout, content: history::Content) -> Result<history::ByteForm, &'static str> {
+    use history::{ByteForm, Content};
+    let format = format_table::color(layout.format).ok_or(name::SURFACE_ALIAS)?;
+    if layout.layout.repack {
+        return Err(name::IMAGE_REPACK_TRANSFER);
+    }
+    if layout.layout.linear && content == Content::Plain && !format.compressed() && layout.metadata.is_empty() {
+        Ok(ByteForm::PlainLinear)
+    } else {
+        // This describes native texels. It does not authorize a raw read of
+        // metadata, memory padding, or the contents of a tiled allocation.
+        Ok(ByteForm::Tiled(format.block))
+    }
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(in crate::gpu::native_frame) fn plan_reshape(
+        transfers: &dyn history::TransferPlanner,
+        arena: &dyn Arena,
+        op: history::Operation,
+        requested: &history::ImageLayout,
+        region: history::Region,
+    ) -> Result<Vec<history::TransferPiece>, &'static str> {
+        use history::{ByteForm, Resource, ViewDecision, checked_end};
+        Self::check_resource_layout(requested)?;
+        // A raw join is allowed for an entire proved plain allocation. A
+        // typed native image copy is planned as a set of subresource copies.
+        if region.bytes != requested.plane || region.rect.is_some() || region.samples.is_some()
+            || region.z.is_some() || !matches!(region.resource, Resource::Buffer(_))
+            || byte_form(requested, history::Content::Plain)? != ByteForm::PlainLinear
+            || requested.samples != 1
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let end = checked_end(requested.plane)?;
+        let mut plan = Vec::new();
+        transfers.plan(arena, region, history::Access::Gpu { op, usage: Use::TransferSrc }, &mut plan)?;
+        // Every byte must be assigned exactly once, including alignment,
+        // the final row's padding and the last mip/layer's allocation tail.
+        plan.sort_unstable_by_key(|p| p.to.bytes.base);
+        let mut next = requested.plane.base;
+        for piece in &plan {
+            if piece.to.bytes.base != next || piece.from.bytes.len != piece.to.bytes.len
+                || piece.to.resource != region.resource || piece.to.rect.is_some()
+                || piece.to.z.is_some() || piece.to.samples.is_some()
+                || !matches!(piece.from.resource, Resource::Host | Resource::Buffer(_))
+                || piece.from.rect.is_some() || piece.from.z.is_some() || piece.from.samples.is_some()
+                || !matches!(piece.decision, ViewDecision::Reinterpret { from: ByteForm::PlainLinear, to: ByteForm::PlainLinear })
+            {
+                return Err(name::IMAGE_TWO_HOMES);
+            }
+            checked_end(piece.from.bytes)?;
+            next = checked_end(piece.to.bytes)?;
+        }
+        if next != end {
+            return Err(name::IMAGE_TWO_HOMES);
+        }
+        Ok(plan)
+    }
+}
 
 /// The bytes of one texel of a colour format the engine reads as texels; None for a block-compressed or unlisted format (no size is guessed).
 pub(super) fn texel_bytes(format: vk::Format) -> Option<u64> {

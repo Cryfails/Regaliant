@@ -57,10 +57,152 @@
 use ash::vk::Handle as _;
 use crate::gpu::native_frame::images::*;
 use super::{Marks, Reach};
-use super::reshape_colour::{asked_min_len, route, Facts, Route};
 use super::handoff::{partner_takes_bytes, writer_gives_bytes};
 use super::super::upload::{Transfer, transfer_between, IMAGE_REFILL_DEPTH_RANGE};
 use super::super::ledger::{family_of, reshape_of, AskedShape, Reshape};
+use crate::gpu::native_frame::resource as history;
+use history::ViewPlanner as _;
+
+/// A supplies the current backing and the registered layout. A caller can
+/// only request a view of the same incarnation when it has that identity.
+struct ResourceView<'a> {
+    versions: &'a dyn history::ResourceHistory,
+    depth: Option<&'a dyn history::DepthImport>,
+    current: history::Backing,
+    target: history::ImageId,
+    target_allocation: u64,
+    mutable_format: Option<vk::Format>,
+    parked: Option<(&'a [history::Backing], Option<&'a dyn history::ContentState>)>,
+}
+
+impl history::ViewPlanner for ResourceView<'_> {
+    fn view(&self, held: &history::ResourceVersion, requested: &history::ImageLayout, access: history::Access)
+        -> Result<history::ViewDecision, &'static str>
+    {
+        use history::{Content, DepthRoute, Resource, ViewDecision};
+        let Resource::Image { id, surface, .. } = held.region.resource else {
+            return Err(name::SURFACE_ALIAS);
+        };
+        let source = self.versions.layout(id, surface.aspect)?;
+        let target = self.versions.layout(self.target, requested.aspect)?;
+        NativeImages::<NoDiag>::check_resource_layout(source)?;
+        NativeImages::<NoDiag>::check_resource_layout(requested)?;
+        if target.plane != requested.plane || !same_layout(target, requested)
+            || !declared_format_pair(target.format, requested.format, self.mutable_format)
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        if id.logical != self.target.logical || held.backing.allocation != self.target_allocation {
+            return Ok(ViewDecision::NewLifetime);
+        }
+
+        let held = self.versions.revalidate(held.id, held.region, self.current, access)?;
+        match held.content {
+            Content::Unknown(why) => return Err(why),
+            Content::Pending { .. } => return Err("resource_view_pending"),
+            _ => {}
+        }
+        if source.aspect != requested.aspect {
+            if requested.aspect == vk::ImageAspectFlags::COLOR {
+                return Ok(ViewDecision::NewLifetime);
+            }
+            return match self.depth.ok_or("resource_depth_import_unavailable")?
+                .import(held, requested, held.region, access)?
+            {
+                DepthRoute::Sample if id == self.target => Ok(ViewDecision::Compatible),
+                DepthRoute::Sample => Err(name::SURFACE_ALIAS),
+                DepthRoute::Copy => Ok(ViewDecision::NativeCopy),
+                DepthRoute::Render => Ok(ViewDecision::Convert),
+            };
+        }
+
+        let pair = declared_format_pair(source.format, requested.format, self.mutable_format);
+        if id == self.target {
+            return if pair && same_layout(source, requested) && source.plane == requested.plane {
+                match self.parked {
+                    Some((runs, metadata)) => NativeImages::<NoDiag>::verify_parked_view(self.versions, id, surface, source, runs, metadata, access),
+                    None => Ok(ViewDecision::Compatible),
+                }
+            } else {
+                Err(name::SURFACE_ALIAS)
+            };
+        }
+        if source.format == requested.format && same_layout(source, requested) {
+            return Ok(ViewDecision::NativeCopy);
+        }
+        if source.aspect != vk::ImageAspectFlags::COLOR {
+            return Err(name::SURFACE_ALIAS);
+        }
+        let from = super::reshape_colour::byte_form(source, held.content)?;
+        let to = super::reshape_colour::byte_form(requested, held.content)?;
+        match from.check_pair(to) {
+            Ok(()) if same_layout(source, requested) => Ok(ViewDecision::NativeCopy),
+            Ok(()) if from == history::ByteForm::PlainLinear => Ok(ViewDecision::Reinterpret { from, to }),
+            Ok(()) | Err("resource_new_lifetime_required") => Ok(ViewDecision::NewLifetime),
+            Err(why) => Err(why),
+        }
+    }
+}
+
+fn declared_format_pair(source: vk::Format, target: vk::Format, declared: Option<vk::Format>) -> bool {
+    source == target || (declared == Some(target)
+        && (format_table::srgb_twin(source) == Some(target) || format_table::srgb_twin(target) == Some(source)))
+}
+
+/// Physical layout equality, including padding and metadata dependencies.
+/// No decoding of tiled addresses is needed to compare two descriptions.
+fn same_layout(a: &history::ImageLayout, b: &history::ImageLayout) -> bool {
+    let (x, y) = (&a.layout, &b.layout);
+    let mip = |m: &detile::MipLayout| (m.width, m.height, m.texel_w, m.texel_h, m.pitch, m.padded_height, m.offset, m.tail);
+    a.aspect == b.aspect && a.extent == b.extent && a.layers == b.layers
+        && a.samples == b.samples && a.stride == b.stride && a.plane.len == b.plane.len
+        && a.metadata == b.metadata && x.linear == y.linear && x.sw == y.sw
+        && (x.block_w, x.block_h, x.block_log2) == (y.block_w, y.block_h, y.block_log2)
+        && x.elem_log2 == y.elem_log2 && x.repack == y.repack && x.slice_size == y.slice_size
+        && x.msaa.as_ref().map(|m| m.frags) == y.msaa.as_ref().map(|m| m.frags)
+        && x.mips.len() == y.mips.len() && x.mips.iter().map(mip).eq(y.mips.iter().map(mip))
+        && match (&x.thick, &y.thick) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.block_d == y.block_d && x.depth == y.depth && x.padded_depth == y.padded_depth
+                && x.chain_slice == y.chain_slice && x.mip_depth == y.mip_depth,
+            _ => false,
+        }
+}
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(in crate::gpu::native_frame::images) fn check_resource_layout(layout: &history::ImageLayout) -> Result<(), &'static str> {
+        history::checked_end(layout.plane)?;
+        let first = layout.layout.mips.first().ok_or(name::SURFACE_ALIAS)?;
+        if layout.aspect.as_raw().count_ones() != 1 || layout.samples == 0 || layout.layers == 0
+            || layout.stride < layout.layout.slice_size || layout.layout.slice_size == 0
+            || layout.stride.checked_mul(u64::from(layout.layers)).is_none_or(|size| size > layout.plane.len)
+            || (layout.extent.width, layout.extent.height) != (first.texel_w, first.texel_h)
+            || layout.extent.depth != layout.layout.thick.as_ref().map_or(1, |v| v.depth)
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        for &bytes in layout.metadata.iter() {
+            history::checked_end(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::gpu::native_frame) fn plan_resource_view(
+        versions: &dyn history::ResourceHistory,
+        depth: Option<&dyn history::DepthImport>,
+        held: &history::ResourceVersion,
+        current: history::Backing,
+        target: history::ImageId,
+        target_allocation: u64,
+        requested: &history::ImageLayout,
+        mutable_format: Option<vk::Format>,
+        parked: Option<(&[history::Backing], Option<&dyn history::ContentState>)>,
+        access: history::Access,
+    ) -> Result<history::ViewDecision, &'static str> {
+        ResourceView { versions, depth, current, target, target_allocation, mutable_format, parked }
+            .view(held, requested, access)
+    }
+}
 
 #[path = "split_tail.rs"]
 pub(in crate::gpu::native_frame::images) mod split_tail;
@@ -324,11 +466,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         // depth import (or a compare of a format with a depth twin) is a
         // separate operation backed by a real transfer.
         let depth_made = matches!(made, vk::Format::D32_SFLOAT | vk::Format::D16_UNORM);
-        // A colour read of a compressed image whose metadata the engine proved uncompressed (`MetaState::Plain`): its data bytes are texels, so
-        // the memory is moved as plain texels (`colour_reimport_held`). Any other colour read of another colour shape stays refused.
-        let colour_plain = !ask.write && !ask.plane_of_held && !ask.stencil && !compared && !depth_made && made == ask.family.format
-            && self.active.surfaces.get(&base).is_some_and(|e| e.compressed() && self.meta_plain_of(base, e));
-        if !colour_plain && (ask.write || ask.plane_of_held || ask.stencil || !(depth_made || (compared && depth_twin(made).is_some()))) {
+        if ask.write || ask.plane_of_held || ask.stencil || !(depth_made || (compared && depth_twin(made).is_some())) {
             // A colour read of another colour shape stays refused; the note names the proof it lacks (`reshape_colour.rs`).
             self.note_colour_reshape(base, ask, made);
             return false;
@@ -336,7 +474,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Some(e) = self.active.surfaces.get(&base) else { return false };
         if e.aspect != vk::ImageAspectFlags::COLOR
             || e.stencil.is_some()
-            || (e.compressed() && !colour_plain)
+            || e.compressed()
             || e.any_created_holes()
             || e.prior_shape_wrote
             || e.range.is_none()
@@ -349,7 +487,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let caps = self.transfer_caps();
         held.recorded
             && reshape_of(&held, ask, &parked) == Reshape::Refuse
-            && (!colour_plain || self.colour_reimport_held(base, e, ask))
             && !matches!(transfer_between(&held.family, &Family { format: made, ..ask.family }, caps), Transfer::Refuse(_))
             // A parked image of the shape whose memory reaches past the held range comes back as itself (`parked_tail`): the transfer is into
             // its own format; one whose bytes there are not proven its own is no transfer of the memory.
@@ -361,37 +498,6 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                     false
                 }
             }
-    }
-
-    /// A colour read of another shape of a compressed image whose metadata is proven uncompressed (`meta_plain_of`, the caller's test): the held
-    /// bytes are texels, so they are written back and read again through the new layout. The rest is `reshape_colour::route`'s decision from facts
-    /// of the store: nothing is defaulted. The asked image reaching past the held range needs every byte there to be one the arena holds (no
-    /// home but the arena's, no other written surface or parked image of another shape). Cost: one homes walk and one pass over the surfaces.
-    fn colour_reimport_held(&self, base: u64, e: &Entry, ask: &AskedShape) -> bool {
-        let Some((lo, len)) = e.range else { return false };
-        let Some(held_end) = lo.checked_add(len) else { return false };
-        let asked_min = asked_min_len(&ask.family);
-        let tail = match asked_min.and_then(|n| lo.checked_add(n)) {
-            Some(end) if end > held_end => (held_end, end),
-            _ => (held_end, held_end),
-        };
-        let meets = |(b, l): (u64, u64)| b < tail.1 && tail.0 < b.saturating_add(l);
-        let tail_in_arena = tail.0 >= tail.1 || {
-            let homes_arena = self.contents.ledger.homes.pieces(tail.0, tail.1).iter().all(|p| matches!(p.2, Home::Arena));
-            let held_elsewhere = self.active.surfaces.iter().any(|(&b, o)| b != base && o.backing_ranges().any(meets) && (self.wrote(b, o) || self.contents.session_written.contains(&b)))
-                || self.contents.parked.iter().any(|(&b, l)| l.iter().any(|q| q.e.backing_ranges().any(meets) && (b != base || family_of(&q.e) != ask.family)));
-            homes_arena && !held_elsewhere
-        };
-        let facts = Facts {
-            restore: None,
-            compressed: e.compressed() && !self.meta_plain_of(base, e),
-            recorded: true,
-            clean: !e.any_created_holes() && !e.prior_shape_wrote && !e.incomplete && !e.stale,
-            held_len: len,
-            asked_min,
-            tail_in_arena,
-        };
-        route(&facts) == Route::Reimport
     }
 
     /// ALIAS-14 f: a read the arena transfer serves (`read_reshape_served_for`) of a shape a parked image of the base has, whose memory reaches past
@@ -755,6 +861,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     #[allow(clippy::too_many_arguments)]
     fn creation_transfer_allowed(&self, base: u64, me: &Entry, caps: TransferCaps, w: u64, writer: &Entry, cells: &BTreeSet<(u32, u32)>) -> bool {
+        if writer.aspect == vk::ImageAspectFlags::COLOR && me.aspect == vk::ImageAspectFlags::COLOR
+            && writer.format != me.format
+            && !format_table::color(writer.format).zip(format_table::color(me.format)).is_some_and(|(from, to)| from.block == to.block)
+        {
+            // Native color images do not supply a guest byte stream across a
+            // texel size change. C can still compose separately proved bytes.
+            return false;
+        }
         self.aliases.overlap.get(&base).is_some_and(|v| v.contains(&w))
             && !cells.is_empty() && writer_gives_bytes(writer, caps) && partner_takes_bytes(me, cells, caps)
             && !matches!(transfer_between(&family_of(writer), &family_of(me), caps), Transfer::Refuse(_))
@@ -880,12 +994,9 @@ mod tests {
         (s, AskedShape { family, stencil: false, plane_of_held: false, write: false })
     }
 
-    /// Positive: the held image's metadata is proven uncompressed, so its bytes are texels and the colour read is served by the write-back. The
-    /// controls: no metadata state, a fast clear (the data bytes are not the contents, a raw reader of the memory sees older bytes), a write of the
-    /// image after the state, an unrecorded writer, a tail past the held range another home holds, an image nothing marked compressed (the
-    /// refusal it had) and a write through the other shape all keep the refusal.
+    /// Knowing the compression state does not establish a cross-size tiled view.
     #[test]
-    fn a_colour_read_of_a_compressed_image_is_served_only_under_proven_plain_metadata() {
+    fn a_colour_reshape_cannot_use_tiled_bytes_of_a_different_texel_size() {
         use crate::gpu::native_frame::images::refill::metastate::MetaState;
         let plain = |s: &mut NativeImages, state: MetaState| s.meta_set_state(A, 0x2000_0000, 0x2000_1000, state);
 
@@ -894,8 +1005,8 @@ mod tests {
         plain(&mut s, MetaState::Cleared);
         assert!(!s.read_reshape_served(A, &ask), "a cleared image's data bytes are not its contents");
         plain(&mut s, MetaState::Plain);
-        assert!(s.read_reshape_served(A, &ask), "plain metadata: the held texels are written back and read through the new layout");
-        assert!(s.read_reshape_served_synced(A, &ask));
+        assert!(!s.read_reshape_served(A, &ask), "plain metadata gives no linear byte stream");
+        assert!(!s.read_reshape_served_synced(A, &ask));
         assert!(!s.read_reshape_served(A, &AskedShape { write: true, ..ask }), "a write is not a read");
         assert!(!s.read_reshape_served(A, &AskedShape { stencil: true, ..ask }));
         assert!(!s.read_reshape_served(A, &AskedShape { plane_of_held: true, ..ask }));
@@ -905,7 +1016,7 @@ mod tests {
         s.meta_reset_image(A);
         assert!(!s.read_reshape_served(A, &ask), "a write of the image ends the plain state");
         plain(&mut s, MetaState::Plain);
-        assert!(s.read_reshape_served(A, &ask));
+        assert!(!s.read_reshape_served(A, &ask));
 
         let (_, len) = s.active.surfaces[&A].range.expect("range");
         s.contents.ledger.homes.put(A + len, A + len + 0x100, Home::Surface { base: A + 0x4000_0000 }, 1);

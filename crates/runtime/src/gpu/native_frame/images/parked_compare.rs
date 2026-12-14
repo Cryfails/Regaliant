@@ -2,6 +2,94 @@
 //! alternate color view is active, look up the same format we would allocate.
 //! Never create another copy over a shadowed or refused depth incarnation.
 use super::*;
+use crate::gpu::native_frame::resource as history;
+
+impl<D: ImageDiagnostics> NativeImages<D> {
+    pub(in crate::gpu::native_frame::images) fn verify_parked_view(
+        versions: &dyn history::ResourceHistory,
+        image: history::ImageId,
+        surface: Surface,
+        layout: &history::ImageLayout,
+        runs: &[history::Backing],
+        metadata: Option<&dyn history::ContentState>,
+        access: history::Access,
+    ) -> Result<history::ViewDecision, &'static str> {
+        use history::{Blocker, Content, Evidence, Region, Resource, checked_end};
+        let end = checked_end(layout.plane)?;
+        // A compressed native image can be retained. Metadata with an external
+        // producer must be revalidated as a separate resource before restoring.
+        if layout.layers == 0 || layout.layout.mips.is_empty()
+            || layout.stride == 0 || surface.aspect != layout.aspect || surface.base != layout.plane.base
+            || layout.stride.checked_mul(u64::from(layout.layers)) != Some(layout.plane.len)
+            || layout.layout.mips.iter().all(|mip| mip.offset != 0)
+        {
+            return Err(name::SURFACE_ALIAS);
+        }
+        for &bytes in layout.metadata.iter() {
+            metadata.ok_or("resource_view_metadata_unproven")?.metadata(bytes, access)?;
+        }
+        let mut clips = Vec::new();
+        for layer in 0..layout.layers {
+            let layer_base = layout.plane.base + layout.stride * u64::from(layer);
+            for (index, mip) in layout.layout.mips.iter().enumerate() {
+                let next = layout.layout.mips.iter().map(|m| m.offset)
+                    .filter(|&offset| offset > mip.offset).min().unwrap_or(layout.stride);
+                if next > layout.stride || next <= mip.offset || layer_base + next > end {
+                    return Err(name::SURFACE_ALIAS);
+                }
+                let level = u32::try_from(index).map_err(|_| name::SURFACE_ALIAS)?;
+                let span = Span { base: surface.base, lo: level, hi: level, first: layer, count: 1 };
+                let resource = Resource::Image { id: image, surface, span };
+                let bytes = GuestRange { base: layer_base + mip.offset, len: next - mip.offset };
+                let cell = Region { resource, bytes, rect: None, z: None, samples: None };
+                clips.clear();
+                versions.inspect(cell, runs, access, &mut |clip, evidence| {
+                    let held = match evidence {
+                        Evidence::Version(held) => held,
+                        Evidence::Missing(why) => return Err(why),
+                        Evidence::Blocked(Blocker::Skipped { why, .. }) => return Err(*why),
+                        Evidence::Blocked(Blocker::Possible(_)) => return Err("unrun_writer_read"),
+                    };
+                    let Resource::Image { id, span: actual, surface: bound } = held.region.resource else {
+                        return Err(name::SURFACE_ALIAS);
+                    };
+                    if id != image || bound.image != surface.image || bound.aspect != surface.aspect
+                        || actual.lo != level || actual.hi != level || layer < actual.first
+                        || actual.first.checked_add(actual.count).is_none_or(|end| layer >= end)
+                        || clip.resource != resource || clip.rect.is_some() || clip.z.is_some() || clip.samples.is_some()
+                    {
+                        return Err(name::SURFACE_ALIAS);
+                    }
+                    match held.content {
+                        Content::Pending { .. } => return Err("resource_view_pending"),
+                        Content::Unknown(why) => return Err(why),
+                        _ => {}
+                    }
+                    let mut resident = runs.iter().filter_map(|run| run.clip(clip.bytes).ok());
+                    let current = resident.next().ok_or("resource_missing_backing")?;
+                    if resident.next().is_some() {
+                        return Err(name::IMAGE_TWO_HOMES);
+                    }
+                    versions.revalidate(held.id, clip, current, access)?;
+                    clips.push(clip.bytes);
+                    Ok(())
+                })?;
+                clips.sort_unstable_by_key(|clip| clip.base);
+                let mut cursor = bytes.base;
+                for &clip in &clips {
+                    if clip.base != cursor {
+                        return Err(name::SURFACE_ALIAS);
+                    }
+                    cursor = checked_end(clip)?;
+                }
+                if cursor != checked_end(bytes)? {
+                    return Err(name::SURFACE_ALIAS);
+                }
+            }
+        }
+        Ok(history::ViewDecision::Restore(image))
+    }
+}
 
 impl<D: ImageDiagnostics> NativeImages<D> {
     pub(in crate::gpu::native_frame::images) fn parked_compare_family(
@@ -86,7 +174,11 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             return Err(name::SURFACE_ALIAS);
         }
         e.check_texture_plane(DsPlane::Depth, s, false)?;
-        for level in s.base_level..s.base_level + s.view_levels {
+        let level_end = s.base_level.checked_add(s.view_levels).ok_or(name::SURFACE_ALIAS)?;
+        if level_end > e.levels || s.base_level == level_end {
+            return Err(name::SURFACE_ALIAS);
+        }
+        for level in s.base_level..level_end {
             for layer in layer_span((s.base_layer, s.view_layers)) {
                 let key = (base, level, layer);
                 let full = p

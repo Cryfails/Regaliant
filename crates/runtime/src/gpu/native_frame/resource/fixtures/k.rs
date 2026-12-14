@@ -33,9 +33,10 @@ fn shader_interface() {
     let mesh_header = header(6, &[semantic_word | 5 << 8]);
     assert_eq!(link(&mesh_header, &vertex, 1).unwrap(), (vec![(5, 0)], vec![parameter]));
     assert_eq!(link(&vs_header, &vertex, 0).unwrap_err(), semantic::OVER_LOCATIONS);
-    assert_eq!(link(&vs_header, &[], 1).unwrap_err(), semantic::ABSENT);
-    let no_export = header(2, &[]);
+    // The vertex stage declares the parameter the pixel input reads but its code never exports it: the input takes the game's DEFAULT_VAL (2).
     let default = PsInput { default: Some(2), ..parameter };
+    assert_eq!(link(&vs_header, &[], 1).unwrap(), (Vec::new(), vec![default]));
+    let no_export = header(2, &[]);
     assert_eq!(link(&no_export, &[], 0).unwrap(), (Vec::new(), vec![default]));
     let reads = [0].into_iter().collect();
     assert_eq!(tool::check_draw_interface(&no_export, &ps_header, Some(&reads), 1, |_| 0x220), Ok(()));
@@ -134,7 +135,11 @@ fn ordered_skybox_registrations() {
     };
     let mut book = Book::default();
     let rejected = pair(&wrong, &skybox);
-    assert_eq!(book.ordered_interface_fixture(&regs, &rejected).unwrap_err(), semantic::ABSENT);
+    // The vertex program exports no parameter and the registers read parameters 0 and 1: the input has no value the game's vertex stage
+    // wrote, so it is the constant of the game's own DEFAULT_VAL (0 for this pixel stage), whichever way the registers read it.
+    let constant = [PsInput { param: 0, flat: false, default: Some(0) }];
+    let (chosen, inputs) = book.ordered_interface_fixture(&regs, &rejected).unwrap();
+    assert_eq!((chosen, inputs.as_slice()), (0xba65_51e3_2f0d_7b49, &constant[..]));
     let genuine = pair(&correct, &skybox);
     let mut packaged_regs = regs.clone();
     packaged_regs.set(Space::Ctx, 0x1b6, 1); // The packaged pixel header declares one interpolant.
@@ -145,8 +150,9 @@ fn ordered_skybox_registrations() {
     control_regs.set(Space::Ctx, 0x1b6, 0);
     let (chosen, _) = book.ordered_interface_fixture(&control_regs, &pair(&wrong, &control)).unwrap();
     assert_eq!(chosen, 0xba65_51e3_2f0d_7b49);
-    // The retained draw still refuses after both addresses and the cached header revisions have been reused.
-    assert_eq!(book.ordered_interface_fixture(&regs, &rejected).unwrap_err(), semantic::ABSENT);
+    // The retained draw keeps its interface after both addresses and the cached header revisions have been reused.
+    let (chosen, inputs) = book.ordered_interface_fixture(&regs, &rejected).unwrap();
+    assert_eq!((chosen, inputs.as_slice()), (0xba65_51e3_2f0d_7b49, &constant[..]));
     let mut missing_header = genuine.clone();
     missing_header.vertex.record = None;
     assert_eq!(book.ordered_interface_fixture(&regs, &missing_header).unwrap_err(), refusal::SHADER_HEADER_UNREAD);

@@ -1536,7 +1536,8 @@ pub(crate) fn audit_historical_interfaces(game: &Path) {
     use crate::gpu::native_frame::stagedecode::{exports_no_parameter, pixel_attributes_read};
     let vertex_code = rdna::decode_native_program(&vertex.code).unwrap();
     assert!(exports_no_parameter(&vertex_code));
-    for (pixel, expected) in [(skybox, Err(semantic::ABSENT)), (no_inputs, Ok(()))] {
+    // The skybox pixel stage reads attribute 0 and the vertex program exports no parameter: the input takes the game's DEFAULT_VAL.
+    for (pixel, expected) in [(skybox, Ok(())), (no_inputs, Ok(()))] {
         let code = rdna::decode_native_program(&pixel.code).unwrap();
         let read = pixel_attributes_read(&code).unwrap();
         // The two hardware controls are documented at pm10wa 22062–22075,

@@ -464,6 +464,13 @@ const CYL_WRAP_BITS: u32 = 0xF << 13;
 /// than 32) refuses as differing. Without the arrays,
 /// the registered pairs alone are used; neither refuses by name.
 pub(super) fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::translate::PsInput>, String> {
+    pixel_input_controls_with_words(vs, ps).map(|(inputs, _)| inputs)
+}
+
+/// `pixel_input_controls` with the control word of each input as well: the game's mapping rule's own control where the saved
+/// arrays exist, else the registered pair (`None`: that pair is absent). Its DEFAULT_VAL (bits 9:8) is the constant an input takes
+/// where the vertex stage does not export the parameter it reads (`linked_pixel_controls`).
+fn pixel_input_controls_with_words(vs: &[u8], ps: &[u8]) -> Result<(Vec<rdna::translate::PsInput>, Vec<Option<u32>>), String> {
     use super::super::store_id::{recorded_primitive_input_defaults, recorded_ps_in_control, recorded_vs_out_config};
     use crate::gpu::native_frame::stagedecode::{pixel_primitive_input_count, primitive_export_count, PRIM_INTERP_PRODUCER_UNSUPPORTED};
     recorded_primitive_input_defaults(ps)?;
@@ -481,9 +488,13 @@ pub(super) fn pixel_input_controls(vs: &[u8], ps: &[u8]) -> Result<Vec<rdna::tra
             Ok(Some(registered)) if registered.len() != raw.len()
                 || registered.iter().zip(&raw).any(|(registered, raw)| registered.is_some_and(|r| (r ^ *raw) & !CYL_WRAP_BITS != 0)) =>
                 Err(PIXEL_INPUT_DIFFERS.into()),
-            Ok(_) => Ok(inputs),
+            Ok(_) => Ok((inputs, raw.into_iter().map(Some).collect())),
         },
-        None => recorded_ps_input_controls(ps).ok_or_else(|| PIXEL_INPUT_CONTROL.into()),
+        None => {
+            let inputs = recorded_ps_input_controls(ps).ok_or_else(|| String::from(PIXEL_INPUT_CONTROL))?;
+            let words = recorded_ps_input_raw_controls(ps).ok().flatten().unwrap_or_default();
+            Ok((inputs, words))
+        }
     }
 }
 
@@ -545,19 +556,24 @@ fn exported_parameters(code: &[rdna::Inst]) -> u32 {
 pub(crate) fn linked_pixel_controls(
     vs: &[u8], ps: &[u8], vertex: &[rdna::Inst], pixel: &[rdna::Inst], locations: u32,
 ) -> Result<(Vec<(u8, u8)>, Vec<rdna::translate::PsInput>), String> {
-    use crate::gpu::native_frame::stagedecode::pixel_attributes_read;
+    use crate::gpu::native_frame::stagedecode::{InputForm, pixel_attributes_read, pixel_input_form};
     use rdna::translate::semantic;
-    let mut inputs = pixel_input_controls(vs, ps)?;
+    let (mut inputs, words) = pixel_input_controls_with_words(vs, ps)?;
     let read = pixel_attributes_read(pixel);
+    // The constant of an input whose parameter the vertex stage does not export: DEFAULT_VAL of the input's own control word (the
+    // game's value for it), for a plain parameter input of any semantic. Another form of control (the passthrough) names none.
+    let absent: Vec<Option<u8>> = words.iter()
+        .map(|word| word.filter(|&control| pixel_input_form(control) == Some(InputForm::Parameter)).map(|control| ((control >> 8) & 3) as u8))
+        .collect();
     let linked = if let (Some(outputs), Some(_)) = (pre_raster_semantics(vs), recorded_semantics(ps)) {
         let declared = outputs.iter().fold(0, |mask, word| mask | (1 << ((word >> 8) & 31)));
-        semantic::linked_inputs(&mut inputs, read.as_ref(), declared & exported_parameters(vertex), locations)?
+        semantic::linked_inputs(&mut inputs, read.as_ref(), &absent, declared & exported_parameters(vertex), locations)?
     } else {
         if read.as_ref().is_some_and(|attrs| attrs.last().is_some_and(|&i| i as usize >= inputs.len())) {
             return Err(PIXEL_INPUT_CONTROL.into());
         }
         let exports = exported_parameters(vertex);
-        for (i, input) in inputs.iter().enumerate() {
+        for (i, input) in inputs.iter_mut().enumerate() {
             if input.constant().is_some() || read.as_ref().is_some_and(|attrs| !attrs.contains(&(i as u32))) {
                 continue;
             }
@@ -565,7 +581,8 @@ pub(crate) fn linked_pixel_controls(
                 return Err(semantic::OVER_LOCATIONS.into());
             }
             if exports >> input.param & 1 == 0 {
-                return Err(semantic::ABSENT.into());
+                let Some(&Some(default)) = absent.get(i) else { return Err(semantic::ABSENT.into()) };
+                *input = rdna::translate::PsInput { param: 0, flat: input.flat, default: Some(default) };
             }
         }
         Vec::new()
@@ -579,9 +596,13 @@ pub(crate) fn check_draw_interface(
     vs: &[u8], ps: &[u8], read: Option<&std::collections::BTreeSet<u32>>, count: u32,
     control_at: impl Fn(u32) -> u32,
 ) -> Result<(), &'static str> {
-    use crate::gpu::native_frame::stagedecode::{PS_INPUT_CNTL_NO_EFFECT, pixel_input_dup_inert};
+    use crate::gpu::native_frame::stagedecode::{PS_INPUT_CNTL_NO_EFFECT, pixel_input_dup_inert, pixel_primitive_input_count};
     let Some(declared) = declared_pixel_controls(vs, ps) else { return Ok(()) };
     let (inputs, raw) = declared.ok_or(PIXEL_INPUT_CONTROL)?;
+    // The parameters the vertex stage's own words declare, and where the per-primitive inputs start (they keep their own rule).
+    let written = pre_raster_semantics(vs).map_or(u32::MAX, |outputs| outputs.iter().fold(0, |mask, word| mask | (1 << ((word >> 8) & 31))));
+    let vertex_inputs = super::super::store_id::recorded_ps_in_control(ps)
+        .map_or(inputs.len(), |control| inputs.len().saturating_sub(pixel_primitive_input_count(control) as usize));
     if count > 32 || read.is_some_and(|read| read.last().is_some_and(|&i| i as usize >= inputs.len())) {
         return Err(PIXEL_INPUT_CONTROL);
     }
@@ -595,8 +616,13 @@ pub(crate) fn check_draw_interface(
         let actual = control_at(i as u32);
         // CYL_WRAP is tracked separately in the stage spec. The default bits
         // are inert for an input that actually reads a parameter slot.
+        // An input the game's mapping gives no producer (the constant of its DEFAULT_VAL) that the draw's control reads as a plain
+        // parameter no word of the vertex stage declares has the same constant: the parameter holds no value the game's vertex
+        // stage wrote, and the one field that differs is OFFSET. DEFAULT_VAL, FLAT_SHADE and the rest still must agree.
+        let undeclared = i < vertex_inputs && input.constant().is_some() && rdna::translate::semantic::reads_undeclared_parameter(actual, written);
         let ignore = CYL_WRAP_BITS | PS_INPUT_CNTL_NO_EFFECT | pixel_input_dup_inert(actual)
-            | if input.constant().is_none() { 3 << 8 } else { 0 };
+            | if input.constant().is_none() { 3 << 8 } else { 0 }
+            | if undeclared { 0x3f } else { 0 };
         if (actual ^ expected) & !ignore != 0 {
             return Err(if input.constant().is_some() { rdna::translate::semantic::ABSENT } else { PIXEL_INPUT_DIFFERS });
         }
@@ -2364,7 +2390,20 @@ mod tests {
         assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_000d], &[0x2000_0010])).unwrap()), [default]);
         assert_eq!(inputs(canonical_program(arrays(&capture, &[0x0000_0040], &[0x0000_0040])).unwrap()),
             [PsInput { flat: false, ..flat }]);
-        assert_eq!(canonical_program(arrays(&capture, &[0x0000_010c], &[0x0000_000c])).unwrap_err(), "ps_input_semantic_absent");
+        // A producer the vertex stage declares (parameter 1) but its code never exports (PARAM0 and PARAM3 only) gives the input no value:
+        // it is the constant of the input's own DEFAULT_VAL (here 0), and the vertex stage writes no Location for it.
+        let mut spec_words = Vec::new();
+        for value in 0..4u32 {
+            let unexported = canonical_program(arrays(&capture, &[0x0000_010c], &[0x0000_000c | value << 28])).unwrap();
+            let stage = unexported.ps.as_ref().unwrap();
+            assert_eq!(stage.key_spec().unwrap().ps_inputs, [PsInput { param: 0, flat: false, default: Some(value as u8) }]);
+            assert_eq!(unexported.vs.key_spec().unwrap().out_semantics, []);
+            spec_words.push(stage.spec.clone());
+        }
+        // The four pairs differ only in DEFAULT_VAL, and are four different stage keys.
+        spec_words.sort();
+        spec_words.dedup();
+        assert_eq!(spec_words.len(), 4);
         // FP16 halves cannot be carried: refused by name.
         assert_eq!(canonical_program(arrays(&capture, &[0x0000_000c], &[0x0010_000c])).unwrap_err(), PIXEL_INPUT_CONTROL);
         // The array count must equal SPI_PS_IN_CONTROL.NUM_INTERP.
@@ -2397,6 +2436,70 @@ mod tests {
         assert_eq!(empty.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs, []);
         assert_eq!(ps_inputs_text(&[]), "-");
         assert_eq!(ps_inputs_text(&[flat, PsInput { param: 4, flat: false, default: Some(1) }]), "0:flat:-,4:smooth:1");
+    }
+
+    /// The tests' stage headers: kind 1 (pixel: SPI_PS_IN_CONTROL.NUM_INTERP the word count, and the words) or 2 (vertex: output words).
+    fn interface_header(kind: u8, words: &[u32]) -> Vec<u8> {
+        let mut header = vec![0; 0x1e];
+        header[0x1a] = kind;
+        if kind == 1 {
+            header[0x10..0x14].copy_from_slice(&(words.len() as u32).to_le_bytes());
+            header[0x1b] = 1;
+            header.extend_from_slice(&0x1b6u32.to_le_bytes());
+            header.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        } else {
+            header[0x16..0x18].copy_from_slice(&(words.len() as u16).to_le_bytes());
+        }
+        header.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+        header
+    }
+
+    /// An input no vertex word has the semantic of takes DEFAULT_VAL, for each of the four field values and any semantic (the old
+    /// padded list was 15 to 21): the game's mapping gives the constant, the draw's control may read a plain parameter no vertex
+    /// word declares instead (the pairs of the live run: a vertex stage that writes none of the parameters the pixel stage's
+    /// registers name), and both take the same constant. A parameter the stage does declare, a different DEFAULT_VAL, the passthrough
+    /// form and a flat control still disagree by name.
+    #[test]
+    fn an_input_the_vertex_stage_lacks_takes_the_games_default_val_for_any_semantic() {
+        let _modes = crate::gpu::offer_modes::test_scope::without_device();
+        use rdna::translate::{PsInput, semantic};
+        let pixel = rdna::decode_native_program(&[0xc816_0302, 0xbf81_0000]).unwrap(); // v_interp_mov_f32 attr0.w; s_endpgm
+        let vertex = rdna::decode_native_program(&[0xf800_023f, 0, 0xbf81_0000]).unwrap(); // PARAM3
+        for semantic_index in [3u32, 12, 14, 22, 27, 40, 200] {
+            for default in 0..4u32 {
+                // The vertex stage declares semantic 9 as parameter 3: the pixel stage's input has no producer.
+                let vs = interface_header(2, &[0x0000_0309]);
+                let ps = interface_header(1, &[semantic_index | default << 28]);
+                let constant = 0x20 | default << 8;
+                let read = [0].into_iter().collect();
+                let check = |control: u32| super::check_draw_interface(&vs, &ps, Some(&read), 1, |_| control);
+                assert_eq!(check(constant), Ok(()), "{semantic_index} {default}");
+                // A plain parameter the vertex stage does not declare (0, 1, 31) reads the same constant.
+                for offset in [0, 1, 31] {
+                    assert_eq!(check(offset | default << 8), Ok(()), "{semantic_index} {default} {offset}");
+                }
+                // Parameter 3 is the vertex stage's, the DEFAULT_VAL is the game's own, the passthrough and flat forms are other words.
+                assert_eq!(check(3 | default << 8), Err(semantic::ABSENT));
+                assert_eq!(check(1 | ((default + 1) & 3) << 8), Err(semantic::ABSENT));
+                assert_eq!(check(0x21 | default << 8), Err(semantic::ABSENT));
+                assert_eq!(check(1 | default << 8 | 1 << 10), Err(semantic::ABSENT));
+                // The pair's input is the constant of the game's DEFAULT_VAL, whichever way the draw's control reads it.
+                let (linked, inputs) = linked_pixel_controls(&vs, &ps, &vertex, &pixel, semantic::SEMANTIC_LOCATIONS).unwrap();
+                assert_eq!(inputs, [PsInput { param: 0, flat: false, default: Some(default as u8) }], "{semantic_index} {default}");
+                // The vertex stage's one real export keeps the raw-interface convention (a stage with an empty list has none).
+                assert_eq!(linked, [(3, 0)]);
+            }
+        }
+        // An input whose producer the vertex stage has, and exports, is unchanged: its parameter and Location, no constant.
+        let vs = interface_header(2, &[0x0000_0309]);
+        let ps = interface_header(1, &[9 | 2 << 28]);
+        let (linked, inputs) = linked_pixel_controls(&vs, &ps, &vertex, &pixel, semantic::SEMANTIC_LOCATIONS).unwrap();
+        assert_eq!((linked, inputs), (vec![(3, 0)], vec![PsInput { param: 0, flat: false, default: None }]));
+        assert_eq!(super::check_draw_interface(&vs, &ps, None, 1, |_| 3), Ok(()));
+        assert_eq!(super::check_draw_interface(&vs, &ps, None, 1, |_| 0x20 | 2 << 8), Err(PIXEL_INPUT_DIFFERS));
+        // Without the pixel code reading the attribute, a control that reads an undeclared parameter is still accepted as before.
+        let unread = [].into_iter().collect();
+        assert_eq!(super::check_draw_interface(&interface_header(2, &[]), &interface_header(1, &[7 | 1 << 28]), Some(&unread), 1, |_| 0), Ok(()));
     }
 
     #[test]

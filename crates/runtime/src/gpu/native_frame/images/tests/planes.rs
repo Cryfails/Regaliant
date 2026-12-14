@@ -877,13 +877,29 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         draw: u32,
     }
 
+    /// A guest run over every fill (range, word): the bytes the game's fill wrote, each fill's word repeated over its range, later fills over earlier.
+    fn fill_arena(fills: &[(u64, u64, u32)]) -> OneRun {
+        let Some((lo, hi)) = fills.iter().map(|&(base, len, _)| (base, base + len)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) else {
+            return OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        };
+        let mut bytes = vec![0u8; (hi - lo) as usize];
+        for &(base, len, word) in fills {
+            for (i, byte) in bytes[(base - lo) as usize..(base - lo + len) as usize].iter_mut().enumerate() {
+                *byte = word.to_le_bytes()[i % 4];
+            }
+        }
+        OneRun { base: lo, bytes, save_holes: Vec::new() }
+    }
+
     fn bind(mut t: TargetSpec, made: Made, fills: &[(u64, u64, u32)], meta: Option<MetaBind>) -> Run {
         if made == Made::Depth {
             t.compressed = meta.is_some();
             t.stencil_tiled = t.stencil && meta.as_ref().and_then(MetaBind::htile_layout).is_some_and(|h| !h.stencil_disabled);
         }
         let stencil = t.stencil.then(|| stencil_bytes(&t, t.stencil_sw_mode << 4, t.stencil_base).unwrap());
-        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        // A colour DCC fill is a clear ordered after the game's own fill: the bind places the fill's bytes in the arena
+        // (`target_fill_placement`), so the arena holds them (the fill word over its range). A depth fill is never placed.
+        let arena = if made == Made::Color { fill_arena(fills) } else { OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() } };
         let mut holes = HoleList::default();
         let mut rec = Rec::new();
         let mut im = NativeImages::new();
@@ -929,8 +945,8 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
             assert!(clear_at < first_draw, "no draw is recorded before the clear");
             // The plain bind (no metadata) makes the image and records its own first contents; the clear is the one use more.
             let plain = bind(self.t, self.made, &[], None);
-            assert_eq!(self.rec.dst_uses(), plain.rec.dst_uses() + 1, "one clear: one transfer-destination use more than the plain bind");
-            assert_eq!(self.rec.events.len(), plain.rec.events.len() + 2, "the clear is a use and a command, nothing else");
+            assert_eq!(self.rec.dst_uses(), plain.rec.dst_uses() + 1, "one clear: one transfer-destination use more than the plain bind\nclear bind: {:?}\nplain bind: {:?}", self.rec.events, plain.rec.events);
+            assert_eq!(self.rec.events.len(), plain.rec.events.len() + 2, "the clear is a use and a command, nothing else\nclear bind: {:?}\nplain bind: {:?}", self.rec.events, plain.rec.events);
             // Vulkan: a clear command takes the layout the image is in, TRANSFER_DST_OPTIMAL here (the recorder made it so with the use).
             assert!(self.rec.layout_at.iter().any(|&(n, i, l)| n == clear && i == image && l == vk::ImageLayout::TRANSFER_DST_OPTIMAL), "the clear's command sees the image in TRANSFER_DST_OPTIMAL");
             // The recorder never began a rendering instance: nothing but `cmd()` handouts and uses were asked of it.
@@ -996,12 +1012,11 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
     fn a_dcc_fill_is_a_clear_recorded_at_the_bind_before_the_first_draw() {
         let Some(_g) = device() else { return };
         let t = color_spec();
-        let cases: [(u32, [u32; 2], [u8; 4]); 5] = [
+        let cases: [(u32, [u32; 2], [u8; 4]); 4] = [
             (0x0000_0000, [0, 0], [0, 0, 0, 0]),
             (0x4040_4040, [0, 0], [0, 0, 0, 255]),
             (0x8080_8080, [0, 0], [255, 255, 255, 0]),
             (0xC0C0_C0C0, [0, 0], [255, 255, 255, 255]),
-            (0x2020_2020, [0x7F80_00FF, 0], [0xFF, 0x00, 0x80, 0x7F]),
         ];
         for (word, words, texel) in cases {
             let mut r = bind(t, Made::Color, &[(COLOR_DCC, 0x1000, word)], Some(dcc_bind_of(0, words, false)));
@@ -1010,6 +1025,22 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
             let got = r.rec.read(image, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR, 0, (64, 64), 64 * 64 * 4);
             assert!(got.chunks_exact(4).all(|c| c == texel), "fill word {word:#010x}: texel {:?}, wanted {texel:?}", &got[..4]);
         }
+    }
+
+    /// The fifth DCC code, the colour in CB_COLORn_CLEAR_WORD0/1 (0x20): a bind that holds no registers (this one carries only the words of its
+    /// `MetaBind`) cannot prove them (`proven_clear_words` reads them only where the registers are proven), so the fill is no clear. The bind
+    /// names why in the frame's text, makes up no colour, and records nothing beyond the image's own first contents. The live bind proves the words
+    /// from the registers (`plan_color_clear`).
+    #[test]
+    fn a_dcc_register_fill_without_proven_registers_is_named_and_makes_up_no_clear() {
+        let Some(_g) = device() else { return };
+        let t = color_spec();
+        let r = bind(t, Made::Color, &[(COLOR_DCC, 0x1000, 0x2020_2020)], Some(dcc_bind_of(0, [0x7F80_00FF, 0], false)));
+        r.image();
+        let plain = bind(t, Made::Color, &[], None);
+        assert_eq!(r.rec.events.len(), plain.rec.events.len(), "no clear is recorded: {:?}", r.rec.events);
+        assert!(r.cleared_lines().is_empty(), "{:?}", r.im.frame_census.fill_lines);
+        assert!(r.im.frame_census.fill_lines.iter().any(|l| l.contains(metaclear::name::CLEAR_WORD_UNPROVEN)), "{:?}", r.im.frame_census.fill_lines);
     }
 
     /// A fill the next fill replaced gives one clear, with the second fill's value: the pending table keeps one fill per range, and
@@ -1103,6 +1134,124 @@ pub(in crate::gpu::native_frame::images) mod fast_clear {
         }
         assert_eq!(r.rec.dst_uses(), dst_before, "a second bind records no clear: {:?}", &r.rec.events[seen..]);
         assert_eq!(r.cleared_lines().len(), 1);
+    }
+
+    /// The T# of a 64x64 RGBA8 DCC texture at `COLOR_BASE` whose metadata is the one 4 KiB block at `COLOR_DCC`.
+    fn dcc_texture_words() -> [u32; 8] {
+        let (w, h) = (64u32 - 1, 64u32 - 1);
+        let dst = 4 | (5 << 3) | (6 << 6) | (7 << 9);
+        [(COLOR_BASE >> 8) as u32, (56 << 20) | ((w & 3) << 30), (w >> 2) | (h << 14), dst | (27 << 20) | (9 << 28), 0, 0,
+            DCC_ENABLE | DCC_PIPE_ALIGNED | ((((COLOR_DCC >> 8) & 0xff) as u32) << 24), (COLOR_DCC >> 16) as u32]
+    }
+
+    /// n18u4: the first bind of a DCC texture. With the game's own fill of its metadata seen, the image is made cleared to the fill's value
+    /// (the fill is the texture's clear, spent by it) and the decision is named; a later bind of the held image changes nothing.
+    #[test]
+    fn n18u4_the_first_bind_of_a_dcc_texture_takes_the_games_fill_as_its_clear() {
+        let Some(_g) = device() else { return };
+        let words = dcc_texture_words();
+        let spec = texture_spec(&words).unwrap();
+        assert_eq!(texture_dcc_meta(&spec), Ok((COLOR_DCC, 0x1000)));
+        let arena = fill_arena(&[(COLOR_DCC, 0x1000, 0xC0C0_C0C0)]);
+        let (mut holes, mut rec, mut im) = (HoleList::default(), Rec::new(), NativeImages::new());
+        ImageStore::meta_filled(&mut im, GuestRange { base: COLOR_DCC, len: 0x1000 }, 0xC0C0_C0C0);
+        let first = im.texture_surface(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &words, false, ImageUses::default(), None, None)
+            .unwrap_or_else(|why| panic!("the first bind refused: {why}"));
+        let case = |im: &NativeImages| im.refills.meta_writes.starts.said.iter().copied().collect::<Vec<_>>();
+        assert_eq!(case(&im), [(COLOR_BASE, "game_fill_taken")]);
+        assert!(!im.active.surfaces[&COLOR_BASE].pending.iter().any(|n| n == name::TEXTURE_DCC), "no start hole: the fill is the clear");
+        assert!(matches!(im.refills.meta.find(COLOR_DCC, COLOR_DCC + 0x1000), metaclear::Found::None), "the fill is spent by the clear");
+        let texels = rec.read(first.image, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR, 0, (64, 64), 64 * 64 * 4);
+        assert!(texels.iter().all(|&b| b == 0xFF), "code 0xC0 is every channel one: {:?}", &texels[..4]);
+        // A later bind of the held image: no second decision, no second clear, the same image.
+        let (dst, events) = (rec.dst_uses(), rec.events.len());
+        let again = im.texture_surface(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &words, false, ImageUses::default(), None, None)
+            .unwrap_or_else(|why| panic!("the later bind refused: {why}"));
+        assert_eq!(again.image, first.image);
+        assert_eq!(case(&im), [(COLOR_BASE, "game_fill_taken")]);
+        assert_eq!((rec.dst_uses(), rec.events.len()), (dst, events), "a later bind records nothing");
+    }
+
+    /// n18u4: the same first bind with no fill of the game seen takes the named path: no clear is made up, the start hole `texture_dcc` stays,
+    /// and the decision says so. Must change nothing: no fill is taken or spent.
+    #[test]
+    fn n18u4_the_first_bind_of_a_dcc_texture_with_no_game_fill_keeps_the_named_hole() {
+        let Some(_g) = device() else { return };
+        let words = dcc_texture_words();
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let (mut holes, mut rec, mut im) = (HoleList::default(), Rec::new(), NativeImages::new());
+        let result = im.texture_surface(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &words, false, ImageUses::default(), None, None);
+        assert!(im.active.surfaces.contains_key(&COLOR_BASE), "the image was made: {result:?}");
+        // The hole is named to the command that made the image (`created_holes`, the hole sink), not left in `pending`.
+        assert!(holes.0.iter().any(|h| h.name == name::TEXTURE_DCC), "the start hole stays: {:?} {result:?}", holes.0.iter().map(|h| &h.name).collect::<Vec<_>>());
+        assert_eq!(im.refills.meta_writes.starts.said.iter().copied().collect::<Vec<_>>(), [(COLOR_BASE, "no_game_fill")]);
+        assert!(im.refills.meta.is_empty());
+    }
+
+    /// The claims of a recorder with no receipt of the game's fill: the clear is the plain one of the game's value (`planes::dcc_clear_unrecorded`).
+    struct NoProducer;
+
+    impl crate::gpu::native_frame::resource::WriteClaims for NoProducer {
+        fn operation(&self, _: crate::gpu::native_frame::compute::At, _: u32) -> Result<crate::gpu::native_frame::resource::Operation, &'static str> {
+            Err("resource_clear_producer_missing")
+        }
+        fn declare(&mut self, _: crate::gpu::native_frame::resource::WriteDeclaration, _: &crate::gpu::native_frame::resource::BindingProof) -> Result<crate::gpu::native_frame::resource::Claim, &'static str> { unreachable!() }
+        fn reserve(&mut self, _: crate::gpu::native_frame::resource::Claim, _: vk::CommandBuffer, _: &[crate::gpu::native_frame::resource::Backing]) -> Result<(), &'static str> { unreachable!() }
+        fn carry(&mut self, _: crate::gpu::native_frame::resource::Claim, _: crate::gpu::native_frame::resource::Operation, _: &crate::gpu::native_frame::resource::BindingProof) -> Result<crate::gpu::native_frame::resource::Claim, &'static str> { unreachable!() }
+        fn recorded(&mut self, _: crate::gpu::native_frame::resource::Claim, _: vk::CommandBuffer, _: &[crate::gpu::native_frame::resource::Store], _: &mut Vec<crate::gpu::native_frame::resource::RecordedWrite>) -> Result<(), &'static str> { unreachable!() }
+        fn cancel(&mut self, _: crate::gpu::native_frame::resource::Claim) -> Result<(), &'static str> { unreachable!() }
+        fn no_draw(&mut self, _: crate::gpu::native_frame::compute::At, _: crate::gpu::native_frame::resource::NoDraw) -> Result<(), &'static str> { unreachable!() }
+    }
+
+    /// The device recorder inside an initialization scope (what a live bind runs under): the lifetime opens and closes, the claims have no producer.
+    struct Scoped {
+        rec: Rec,
+        claims: NoProducer,
+    }
+
+    impl Recorder for Scoped {
+        fn cmd(&mut self) -> vk::CommandBuffer { self.rec.cmd() }
+        fn buffer_use(&mut self, b: BufRef, u: Use) { self.rec.buffer_use(b, u) }
+        fn image_use(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, u: Use) { self.rec.image_use(image, aspect, u) }
+        fn cp_write(&mut self, dst: BufRef, words: &[u32]) -> Result<(), &'static str> { self.rec.cp_write(dst, words) }
+        fn cp_copy(&mut self, src: BufRef, dst: BufRef) -> Result<(), &'static str> { self.rec.cp_copy(src, dst) }
+        fn cp_fill(&mut self, dst: BufRef, value: u32) -> Result<(), &'static str> { self.rec.cp_fill(dst, value) }
+        fn read_back(&mut self, src: BufRef, out: &mut [u8]) -> Result<(), &'static str> { self.rec.read_back(src, out) }
+        fn begin_texture_lifetime(&mut self, _: crate::gpu::native_frame::compute::At) -> Result<u32, &'static str> { Ok(0) }
+        fn finish_texture_lifetime(&mut self, _: bool) -> Result<(), &'static str> { Ok(()) }
+        fn write_claims(&mut self) -> Result<&mut dyn crate::gpu::native_frame::resource::WriteClaims, &'static str> { Ok(&mut self.claims) }
+    }
+
+    /// n18u4, the live case: every DCC texture bind of the live engine runs inside an initialization scope, so a game fill seen at the first bind is
+    /// the clear recorded at once after the image is made. The image must not name `texture_dcc` to the command that makes it: the clear takes the
+    /// hole before any read. Must change nothing: the same bind with no fill seen names the hole.
+    #[test]
+    fn n18u4_a_game_fill_cleared_in_an_initialization_scope_names_no_texture_dcc_hole() {
+        use crate::gpu::native_frame::compute::At;
+        let Some(_g) = device() else { return };
+        let words = dcc_texture_words();
+        let at = At { queue: 0, submit: 1, seq: 2, packet: 0x20 };
+        let arena = fill_arena(&[(COLOR_DCC, 0x1000, 0xC0C0_C0C0)]);
+        let (mut holes, mut rec, mut im) = (HoleList::default(), Scoped { rec: Rec::new(), claims: NoProducer }, NativeImages::new());
+        im.initialization_at = Some(at);
+        ImageStore::meta_filled(&mut im, GuestRange { base: COLOR_DCC, len: 0x1000 }, 0xC0C0_C0C0);
+        let surface = im.texture_surface(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &words, false, ImageUses::default(), None, None)
+            .unwrap_or_else(|why| panic!("the bind refused: {why}"));
+        let named: Vec<_> = holes.0.iter().map(|h| h.name.clone()).collect();
+        assert!(named.is_empty(), "the fill is the clear: no hole is named, got {named:?}");
+        assert_eq!(im.refills.meta_writes.starts.said.iter().copied().collect::<Vec<_>>(), [(COLOR_BASE, "game_fill_taken_in_scope")]);
+        let e = &im.active.surfaces[&COLOR_BASE];
+        assert!(e.pending.is_empty() && e.deferred.is_empty() && !e.created_holes, "{:?} {:?}", e.pending, e.deferred);
+        assert!(matches!(im.refills.meta.find(COLOR_DCC, COLOR_DCC + 0x1000), metaclear::Found::None), "the fill is spent by the clear");
+        let texels = rec.rec.read(surface.image, vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR, 0, (64, 64), 64 * 64 * 4);
+        assert!(texels.iter().all(|&b| b == 0xFF), "code 0xC0 is every channel one: {:?}", &texels[..4]);
+        // No fill seen, the same scope: the named path.
+        let arena = OneRun { base: 0, bytes: Vec::new(), save_holes: Vec::new() };
+        let (mut holes, mut rec, mut im) = (HoleList::default(), Scoped { rec: Rec::new(), claims: NoProducer }, NativeImages::new());
+        im.initialization_at = Some(at);
+        let _ = im.texture_surface(&mut Io { arena: &arena, rec: &mut rec, holes: &mut holes }, &words, false, ImageUses::default(), None, None);
+        assert!(holes.0.iter().any(|h| h.name == name::TEXTURE_DCC), "{:?}", holes.0.iter().map(|h| &h.name).collect::<Vec<_>>());
+        assert_eq!(im.refills.meta_writes.starts.said.iter().copied().collect::<Vec<_>>(), [(COLOR_BASE, "no_game_fill")]);
     }
 
     mod range;

@@ -117,6 +117,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Some(dense) = &held.dense
             && meets_sorted(&dense.spans, reach.bytes.base, end)
         {
+            super::note_gap("dense_non_resident", reach);
             return Err(hole::ARENA_GAP);
         }
         Ok(held)
@@ -130,6 +131,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         if let Resource::Image { .. } = reach.resource {
             let entry = self.retained_resource_entry(reach)?;
             if entry.sparse.is_some() && !self.resource_sparse_bound(entry, reach)? {
+                super::note_gap("sparse_unbound", reach);
                 return Err(hole::ARENA_GAP);
             }
         }

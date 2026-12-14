@@ -2020,6 +2020,19 @@ fn overlay<'a>(
                 (Some(Evidence::Missing(reason)), _) | (_, Evidence::Missing(reason)) => {
                     Evidence::Missing(reason)
                 }
+                // Two versions over one cell: the later writer in queue order is the contents. No order, no answer.
+                (Some(proof @ Evidence::Version(a)), Evidence::Version(b)) => match (&a.producer, &b.producer) {
+                    (Producer::Gpu { write: first, .. }, Producer::Gpu { write: second, .. }) => {
+                        if ordered_before(first.declaration().op, second.declaration().op) {
+                            evidence
+                        } else if ordered_before(second.declaration().op, first.declaration().op) {
+                            proof
+                        } else {
+                            Evidence::Missing("resource_unordered_writers")
+                        }
+                    }
+                    _ => Evidence::Missing("resource_unordered_writers"),
+                },
                 _ => Evidence::Missing("resource_unordered_writers"),
             };
             cells[index] = (hit, Some(pick));
@@ -2275,8 +2288,10 @@ impl ResourceHistory for History {
                         remaining.push(piece);
                         continue;
                     }
-                    if !same_plane(region.resource, piece.region.resource)
-                        || !matches!(&piece.producer,
+                    // The later writer in queue order supersedes the earlier over the bytes they share, whether both
+                    // write one plane or an image and a buffer write the same memory. Writers the history cannot order
+                    // (another queue, no edge between them) still refuse.
+                    if !matches!(&piece.producer,
                         Producer::Gpu { write, .. } if ordered_before(write.declaration().op, declaration.op))
                     {
                         return Err("resource_unordered_writers");
@@ -2715,5 +2730,148 @@ mod n17fix_padding_tests {
         history.padding_unpublished.insert(a);
         assert!(ResourceHistory::padding_unpublished(&history, a));
         assert!(!ResourceHistory::padding_unpublished(&history, b));
+    }
+}
+
+#[cfg(test)]
+mod n18u5_order_tests {
+    use super::*;
+    use super::super::super::{
+        compute::At,
+        detile::SurfaceDesc,
+        resource::{Store, Timeline},
+    };
+    use ash::vk::Handle;
+
+    fn fixture() -> (History, Region, Region) {
+        let native = NativeLayout::for_game(&SurfaceDesc {
+            sw_mode: 27, format: 56, width: 64, height: 64, levels: 1, slices: 1, linear_pitch: None,
+        }).unwrap();
+        let plane = GuestRange { base: 0x40_0000, len: native.size(1) };
+        let layout = Arc::new(ImageLayout {
+            format: vk::Format::R8G8B8A8_UNORM, aspect: vk::ImageAspectFlags::COLOR,
+            extent: vk::Extent3D { width: 64, height: 64, depth: 1 }, layers: 1, samples: 1,
+            stride: native.slice_size, plane, layout: Arc::new(native), metadata: Arc::from(Vec::new()),
+        });
+        let surface = Surface {
+            base: plane.base, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(1),
+            format: layout.format, extent: layout.extent, aspect: layout.aspect, image_aspect: layout.aspect,
+        };
+        let mut history = History::default();
+        let id = ResourceHistory::register(&mut history, surface.image, None, layout).unwrap();
+        history.bind_view(id, surface).unwrap();
+        let image = Region {
+            resource: Resource::Image { id, surface, span: Span { base: plane.base, lo: 0, hi: 0, first: 0, count: 1 } },
+            bytes: plane, rect: None, z: None, samples: None,
+        };
+        let buffer = Region {
+            resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(7), offset: 0, len: plane.len }),
+            bytes: plane, rect: None, z: None, samples: None,
+        };
+        (history, image, buffer)
+    }
+
+    fn op(queue: u32, seq: u64) -> Operation {
+        Operation {
+            at: At { queue, submit: 1, packet: seq * 4, seq },
+            batch: Batch { timeline: Timeline::Queue(queue as usize), value: 1 },
+            recording: 1, ordinal: 0,
+        }
+    }
+
+    fn backing(bytes: GuestRange) -> Backing {
+        Backing {
+            allocation: 1, storage: Storage::Owned { bytes, offset: 0, lifetime: 1 },
+            mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 }, watch: 0,
+        }
+    }
+
+    fn write(op: Operation, region: Region, usage: Use) -> RecordedWrite {
+        let content = if matches!(region.resource, Resource::Image { .. }) { Content::Native } else { Content::Plain };
+        let declaration = WriteDeclaration { op, output: 0, usage, reach: region, load: Coverage::None, overwrite: Coverage::Whole };
+        RecordedWrite::fixture(declaration, backing(region.bytes),
+            Store { region, overwrite: Coverage::Whole, content, origin: None })
+    }
+
+    fn publish(history: &mut History, op: Operation, region: Region, usage: Use) -> Result<VersionId, &'static str> {
+        let mut writes = vec![write(op, region, usage)];
+        let mut ids = Vec::new();
+        history.publish(VerifiedWrites::check(&mut writes, |_| unreachable!())?, &[], &mut ids)?;
+        ids.pop().ok_or("resource_version_changed")
+    }
+
+    /// The versions a reader after `after` finds over the reach, with whether each is an image's.
+    fn newest(history: &History, region: Region, after: Operation) -> Vec<(VersionId, bool)> {
+        let access = Access::Gpu { op: after, usage: Use::Read };
+        let mut found = Vec::new();
+        history.inspect_without(region, &[backing(region.bytes)], access, None, &mut |_, evidence| {
+            match evidence {
+                Evidence::Version(version) => found.push((version.id, matches!(version.region.resource, Resource::Image { .. }))),
+                Evidence::Missing(why) => panic!("no version: {why}"),
+                Evidence::Blocked(_) => panic!("blocked"),
+            }
+            Ok(())
+        }).unwrap();
+        found
+    }
+
+    /// An image write after a buffer write over the same memory, and a buffer write after an image write, in one queue's order:
+    /// the later writer supersedes the earlier over the shared bytes. Writers on two queues with no edge between them, and a writer
+    /// that is older than the one already published, still refuse. A same-plane write after a same-plane write is as before.
+    #[test]
+    fn n18u5_the_later_writer_in_queue_order_supersedes_an_image_and_buffer_over_one_memory() {
+        let (mut history, image, buffer) = fixture();
+        let reader = op(0, 9);
+        let first = publish(&mut history, op(0, 1), buffer, Use::Write).unwrap();
+        assert_eq!(newest(&history, buffer, reader), [(first, false)]);
+        // The image write is later in the same queue: it supersedes the buffer write over every shared byte.
+        let second = publish(&mut history, op(0, 2), image, Use::Color).unwrap();
+        assert_eq!(newest(&history, image, reader), [(second, true)]);
+        // And the other way: a buffer write later than the image write supersedes it.
+        let third = publish(&mut history, op(0, 3), buffer, Use::Write).unwrap();
+        assert_eq!(newest(&history, buffer, reader), [(third, false)]);
+        // Control: the same plane in order is unchanged.
+        let fourth = publish(&mut history, op(0, 4), buffer, Use::Write).unwrap();
+        assert_eq!(newest(&history, buffer, reader), [(fourth, false)]);
+        // Unordered: another queue's write over the same memory has no edge to the published one.
+        assert_eq!(publish(&mut history, op(1, 5), image, Use::Color), Err("resource_unordered_writers"));
+        // Older than the published writer: refused, nothing changes.
+        assert_eq!(publish(&mut history, op(0, 0), image, Use::Color), Err("resource_unordered_writers"));
+        assert_eq!(newest(&history, buffer, reader), [(fourth, false)]);
+    }
+
+    /// Two versions over one cell (an origin link is the only way both stay current) pick the later writer; unordered ones give no answer.
+    #[test]
+    fn n18u5_overlay_picks_the_later_of_two_ordered_versions_and_refuses_unordered_ones() {
+        let (mut history, image, buffer) = fixture();
+        let second = publish(&mut history, op(0, 2), image, Use::Color).unwrap();
+        let later = history.versions[&second].pieces[0].clone();
+        let earlier = |writer: Operation, id| ResourceVersion {
+            id: VersionId(id), region: buffer, backing: backing(buffer.bytes), content: Content::Plain, origin: None,
+            producer: Producer::Gpu { write: Arc::new(write(writer, buffer, Use::Write)), phase: Phase::Recorded },
+        };
+        let clip = history.clip(image).unwrap();
+        fn pick<'a>(clip: Clip, resource: Resource, current: &'a ResourceVersion, incoming: &'a ResourceVersion) -> Result<VersionId, &'static str> {
+            let mut cells = vec![(clip, None)];
+            overlay(&mut cells, clip, Evidence::Version(current), resource);
+            overlay(&mut cells, clip, Evidence::Version(incoming), resource);
+            match cells[0].1 {
+                Some(Evidence::Version(v)) => Ok(v.id),
+                Some(Evidence::Missing(why)) => Err(why),
+                _ => unreachable!(),
+            }
+        }
+        let pick = |current: &ResourceVersion, incoming: &ResourceVersion| pick(clip, image.resource, current, incoming);
+        // The buffer write (op 1) is earlier than the image write (op 2): either way round, the image write is the contents.
+        let before = earlier(op(0, 1), 90);
+        assert_eq!(pick(&later, &before), Ok(second));
+        assert_eq!(pick(&before, &later), Ok(second));
+        // A buffer write after the image write wins the other way round.
+        let after = earlier(op(0, 3), 91);
+        assert_eq!(pick(&later, &after), Ok(VersionId(91)));
+        assert_eq!(pick(&after, &later), Ok(VersionId(91)));
+        // Writers on two queues: no order, no answer.
+        let elsewhere = earlier(op(1, 1), 92);
+        assert_eq!(pick(&later, &elsewhere), Err("resource_unordered_writers"));
     }
 }

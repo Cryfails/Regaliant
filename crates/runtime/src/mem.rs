@@ -364,6 +364,44 @@ impl MemState {
         }
     }
 
+    /// The first byte of [start, end) that `backing_at` cannot cover, with the mapping state behind it. A plain sentence for the one
+    /// log line of an `arena_gap` (`backing_gap_report`): no mapping, a reserved or protected-none mapping, a direct mapping over
+    /// physical memory that no allocation holds, or a non-direct mapping that has no allocation identity.
+    pub(crate) fn first_backing_gap(&self, start: u64, end: u64) -> Option<(u64, String)> {
+        let mut at = start;
+        while at < end {
+            if let Some(run) = self.backing_at(at, end, MappingGeneration(0)) {
+                let next = match run.storage {
+                    Storage::Direct(run) => run.guest + run.backing.len,
+                    Storage::Owned { bytes, .. } => bytes.base + bytes.len,
+                };
+                at = next.max(at + 1);
+                continue;
+            }
+            let why = match self.find(at) {
+                None => "no mapping".to_string(),
+                Some(v) if v.kind == VmaKind::Reserved => {
+                    format!("reserved range {:#x}..{:#x} '{}'", v.start, v.end(), v.name)
+                }
+                Some(v) if v.prot == 0 => {
+                    format!("{:?} mapping {:#x}..{:#x} '{}' with no protection", v.kind, v.start, v.end(), v.name)
+                }
+                Some(v) if v.kind == VmaKind::Direct => {
+                    let physical = v.phys.saturating_add(at - v.start);
+                    match self.dmem.range(..=physical).next_back().filter(|(base, b)| physical < **base + b.size) {
+                        None => format!("direct mapping {:#x}..{:#x} '{}' over physical {physical:#x} that no allocation holds",
+                            v.start, v.end(), v.name),
+                        Some((base, b)) => format!("direct mapping {:#x}..{:#x} '{}' over allocation {base:#x}+{:#x} with lifetime {}",
+                            v.start, v.end(), v.name, b.size, b.lifetime),
+                    }
+                }
+                Some(v) => format!("{:?} mapping {:#x}..{:#x} '{}' with no allocation identity", v.kind, v.start, v.end(), v.name),
+            };
+            return Some((at, why));
+        }
+        None
+    }
+
     /// An alias can disappear before its Windows write marks are polled.
     /// Keep the old backing invalidation visible to earlier consumers.
     fn note_cpu_unmap(&self, vma: &Vma, generation: u64) {
@@ -394,6 +432,24 @@ pub(crate) fn resource_backing_runs(generation: u64, bytes: GuestRange) -> Optio
     let mut runs = Vec::new();
     mem.visit_resource_backing(bytes.base, end, MappingGeneration(generation), |run, _| runs.push(run));
     (MAP_GEN.load(Acquire) == generation).then_some(runs)
+}
+
+/// One plain sentence for the log when a resource reach has a gap: the first byte no backing run covers and the mapping state
+/// behind it, the first unmapped byte of the kernel map (what a partially-resident-texture aperture reads as non-resident), and the
+/// map generation now. Takes the map lock once. Never on a frame path that succeeds.
+pub(crate) fn backing_gap_report(bytes: GuestRange) -> String {
+    use std::sync::atomic::Ordering::Acquire;
+    let Ok(end) = checked_end(bytes) else { return "reach overflows the address space".to_string() };
+    let mem = MEM.lock();
+    let uncovered = match mem.first_backing_gap(bytes.base, end) {
+        Some((at, why)) => format!("first uncovered byte {at:#x}: {why}"),
+        None => "every byte has backing".to_string(),
+    };
+    let unmapped = match unmapped_runs_in(&mem.vmas, bytes.base, end).first() {
+        Some(&(lo, hi)) => format!("first unmapped span {lo:#x}..{hi:#x}"),
+        None => "no unmapped span".to_string(),
+    };
+    format!("{uncovered}; {unmapped}; map generation {}", MAP_GEN.load(Acquire))
 }
 
 /// Return every other view of these proven runs in the same map snapshot.
@@ -5940,6 +5996,37 @@ mod tests {
         mem.owned.insert(tail.base, OwnedAllocation { id: next_backing_lifetime(), base: tail.base });
         let replaced = mem.cpu_write_backing(tail, MappingGeneration(14)).unwrap();
         assert!(!runs[0].overlaps(replaced).unwrap());
+    }
+
+    /// The arena_gap log line names the first byte backing cannot cover and the mapping state behind it; a fully backed range names none.
+    #[test]
+    fn n18u5_gap_report_names_the_uncovered_mapping() {
+        let base = MMAP_BASE;
+        let mut mem = MemState::for_test();
+        let put = |mem: &mut MemState, start, kind, prot| {
+            mem.vmas.insert(start, vma_of(start, PAGE, kind, prot, 0, 0, "test"));
+        };
+        put(&mut mem, base, VmaKind::Flexible, PROT_GPU_READ);
+        mem.owned.insert(base, OwnedAllocation { id: next_backing_lifetime(), base });
+        put(&mut mem, base + PAGE, VmaKind::Direct, PROT_GPU_READ);
+        mem.dmem.insert(0, DmemBlock::test_image_allocation(PAGE / 2, next_backing_lifetime(), 0));
+        put(&mut mem, base + 3 * PAGE, VmaKind::Reserved, 0);
+        put(&mut mem, base + 4 * PAGE, VmaKind::Module, PROT_GPU_READ);
+        put(&mut mem, base + 5 * PAGE, VmaKind::Flexible, 0);
+        // A fully backed range has no gap.
+        assert_eq!(mem.first_backing_gap(base, base + PAGE), None);
+        assert_eq!(mem.first_backing_gap(base + PAGE, base + PAGE + PAGE / 2), None);
+        // A direct mapping over physical memory no allocation holds.
+        let (at, why) = mem.first_backing_gap(base, base + 4 * PAGE).unwrap();
+        assert_eq!(at, base + PAGE + PAGE / 2);
+        assert!(why.contains("no allocation holds"), "{why}");
+        // Nothing mapped.
+        let (at, why) = mem.first_backing_gap(base + 2 * PAGE, base + 3 * PAGE).unwrap();
+        assert_eq!((at, why.as_str()), (base + 2 * PAGE, "no mapping"));
+        // Reserved, a non-direct mapping without an identity, and protection none are named for what they are.
+        assert!(mem.first_backing_gap(base + 3 * PAGE, base + 4 * PAGE).unwrap().1.contains("reserved"));
+        assert!(mem.first_backing_gap(base + 4 * PAGE, base + 5 * PAGE).unwrap().1.contains("no allocation identity"));
+        assert!(mem.first_backing_gap(base + 5 * PAGE, base + 6 * PAGE).unwrap().1.contains("no protection"));
     }
 
     #[test]

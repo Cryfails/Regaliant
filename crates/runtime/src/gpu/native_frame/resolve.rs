@@ -303,6 +303,18 @@ pub(super) fn pin_selected_images<'a>(
     arena: &dyn Arena, images: &mut dyn ImageStore, consumer: Operation,
     inputs: impl Iterator<Item = ImageInput<'a>>,
 ) -> Result<ImagePin, &'static str> {
+    pin_selected_images_applying(arena, images, consumer, inputs, None)
+}
+
+/// `pin_selected_images` where the game's map can move under the pin. The map is read on other threads while a dispatch is recorded: a
+/// region whose snapshot, check or revalidation finds the map moved is taken once more, and refused only if it moves again. A caller
+/// with a recorder passes `map_work` (`|images| images.map_work(io)`), which first applies the map changes the feed left, so the second
+/// snapshot meets images that follow the new map.
+pub(super) fn pin_selected_images_applying<'a>(
+    arena: &dyn Arena, images: &mut dyn ImageStore, consumer: Operation,
+    inputs: impl Iterator<Item = ImageInput<'a>>,
+    mut map_work: Option<&mut dyn FnMut(&mut dyn ImageStore)>,
+) -> Result<ImagePin, &'static str> {
     let mut regions = Vec::new();
     // The store callback can only be called after collecting the iterator.
     let inputs: Vec<_> = inputs.collect();
@@ -322,73 +334,96 @@ pub(super) fn pin_selected_images<'a>(
         }
         Ok(())
     })?;
-    let order = arena.queue_order()?;
-    let access = Access::Gpu { op: consumer, usage: Use::Read };
+    arena.queue_order()?;
     let mut zero = !regions.is_empty();
     let mut ids = Vec::new();
     for (region, depth_compare, expected) in regions {
-        let runs = resident_runs(arena, images, region)?;
-        check_dispatch_input(arena, consumer, region, &runs).map_err(|why| {
-            if why == "dispatch_resource_input_pending" { "dispatch_image_input_pending" } else { why }
-        })?;
-        let mut versions = Vec::new();
-        let mut collect = |piece, version: &super::resource::ResourceVersion| {
-            if expected.is_some_and(|ids| !ids.contains(&version.id)) {
-                return Err("resource_history_version_changed");
-            }
-            use super::resource::ClearValue;
-            zero &= match (version.content, region.resource) {
-                (Content::Clear(ClearValue::Depth(bits)), Resource::Image { surface, .. }) =>
-                    surface.aspect == vk::ImageAspectFlags::DEPTH && f32::from_bits(bits) == 0.0,
-                (Content::Clear(ClearValue::Color { format, words }), Resource::Image { surface, .. }) =>
-                    format == vk::Format::R32_SFLOAT && surface.format == format
-                        && f32::from_bits(words[0]) == 0.0,
-                _ => false,
-            };
-            let producer = match &version.producer {
-                Producer::Gpu { write, .. } => Some(write.declaration().op),
-                Producer::Host { .. } => None,
-            };
-            versions.push((piece, version.id, producer));
-            Ok(())
-        };
-        images.with_history(&mut |history| {
-            if depth_compare {
-                super::compute::compare::require_depth_contents(history, region, &runs, consumer, &mut collect)
-            } else {
-                history.inspect_image(region, &runs, access, expected, &mut collect)
-            }
-        })?;
-        if versions.is_empty() {
-            return Err("dispatch_image_input_missing");
-        }
-        for &(_, _, producer) in &versions {
-            if let Some(writer) = producer
-                && order.dependency(writer, access).map_err(|stop| stop.0)? != Dependency::Ready
-            {
-                return Err("dispatch_image_input_pending");
-            }
-        }
-        images.with_history(&mut |history| {
-            for &(piece, id, _) in &versions {
-                for backing in argument_backings(piece.bytes, &runs)? {
-                    let bytes = backing_bytes(backing);
-                    history.revalidate(id, Region { bytes, ..piece }, backing, access)?;
-                    #[cfg(test)]
-                    super::resource::fixtures::joined::proof::observe(|| {
-                        super::resource::fixtures::joined::proof::Event::Pinned {
-                            reader: consumer, usage: Use::Read, region: Region { bytes, ..piece }, version: id, backing,
-                        }
-                    });
+        let pinned = match pin_image_region(arena, images, consumer, region, depth_compare, expected) {
+            Err("cpu_write_mapping_changed") => {
+                if let Some(apply) = map_work.as_deref_mut() {
+                    apply(&mut *images);
                 }
-                history.retain(id, consumer.batch)?;
-                ids.push(id);
+                pin_image_region(arena, images, consumer, region, depth_compare, expected)
             }
-            Ok(())
-        })?;
+            done => done,
+        }?;
+        zero &= pinned.zero;
+        ids.extend(pinned.versions);
     }
     ids.sort_unstable_by_key(|id| id.0);
     ids.dedup();
+    Ok(ImagePin { zero, versions: ids })
+}
+
+/// One image cell: its backing, the visibility check, the versions that are its newest contents, their order against the consumer,
+/// and their retention on the consumer's batch.
+fn pin_image_region(
+    arena: &dyn Arena, images: &mut dyn ImageStore, consumer: Operation,
+    region: Region, depth_compare: bool, expected: Option<&[VersionId]>,
+) -> Result<ImagePin, &'static str> {
+    let order = arena.queue_order()?;
+    let access = Access::Gpu { op: consumer, usage: Use::Read };
+    let mut zero = true;
+    let mut ids = Vec::new();
+    let runs = resident_runs(arena, images, region)?;
+    check_dispatch_input(arena, consumer, region, &runs).map_err(|why| {
+        if why == "dispatch_resource_input_pending" { "dispatch_image_input_pending" } else { why }
+    })?;
+    let mut versions = Vec::new();
+    let mut collect = |piece, version: &super::resource::ResourceVersion| {
+        if expected.is_some_and(|ids| !ids.contains(&version.id)) {
+            return Err("resource_history_version_changed");
+        }
+        use super::resource::ClearValue;
+        zero &= match (version.content, region.resource) {
+            (Content::Clear(ClearValue::Depth(bits)), Resource::Image { surface, .. }) =>
+                surface.aspect == vk::ImageAspectFlags::DEPTH && f32::from_bits(bits) == 0.0,
+            (Content::Clear(ClearValue::Color { format, words }), Resource::Image { surface, .. }) =>
+                format == vk::Format::R32_SFLOAT && surface.format == format
+                    && f32::from_bits(words[0]) == 0.0,
+            _ => false,
+        };
+        let producer = match &version.producer {
+            Producer::Gpu { write, .. } => Some(write.declaration().op),
+            Producer::Host { .. } => None,
+        };
+        versions.push((piece, version.id, producer));
+        Ok(())
+    };
+    images.with_history(&mut |history| {
+        if depth_compare {
+            super::compute::compare::require_depth_contents(history, region, &runs, consumer, &mut collect)
+        } else {
+            history.inspect_image(region, &runs, access, expected, &mut collect)
+        }
+    })?;
+    if versions.is_empty() {
+        return Err("dispatch_image_input_missing");
+    }
+    for &(_, _, producer) in &versions {
+        if let Some(writer) = producer
+            && order.dependency(writer, access).map_err(|stop| stop.0)? != Dependency::Ready
+        {
+            return Err("dispatch_image_input_pending");
+        }
+    }
+    images.with_history(&mut |history| {
+        for &(piece, id, _) in &versions {
+            for backing in argument_backings(piece.bytes, &runs)? {
+                let bytes = backing_bytes(backing);
+                history.revalidate(id, Region { bytes, ..piece }, backing, access)?;
+                #[cfg(test)]
+                super::resource::fixtures::joined::proof::observe(|| {
+                    super::resource::fixtures::joined::proof::Event::Pinned {
+                        reader: consumer, usage: Use::Read, region: Region { bytes, ..piece }, version: id, backing,
+                    }
+                });
+            }
+            history.retain(id, consumer.batch)?;
+            ids.push(id);
+        }
+        Ok(())
+    })?;
     Ok(ImagePin { zero, versions: ids })
 }
 
@@ -412,8 +447,15 @@ pub(super) fn pin_buffer_input(
         return Err("resource_missing_backing");
     }
     let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
-    let runs = resident_runs(arena, images, region)?;
-    check_dispatch_input(arena, consumer, region, &runs)
+    let attempt = || {
+        let runs = resident_runs(arena, images, region)?;
+        check_dispatch_input(arena, consumer, region, &runs)
+    };
+    // The check meets a map that moved since the snapshot: take the snapshot once more.
+    match attempt() {
+        Err("cpu_write_mapping_changed") => attempt(),
+        done => done,
+    }
 }
 
 /// The compute scalar route keeps its existing admission rule.
@@ -565,6 +607,76 @@ fn w3_reduction_buffer_versions_and_missing_initializer() {
     assert_eq!(history.revalidate(updated, first, backing(first), next_read).unwrap().id, updated);
     assert_eq!(history.revalidate(second_id, second, backing(second), next_read).unwrap().id, second_id);
     assert_eq!(history.revalidate(first_id, first, backing(first), next_read).err(), Some("resource_version_changed"));
+}
+
+/// A map that moves between the snapshot and the visibility check is taken once more; a second move refuses, and so does every other
+/// refusal at once (nothing else is retried).
+#[test]
+fn n18u5_a_buffer_pin_takes_one_more_snapshot_when_the_map_moved() {
+    use std::cell::Cell;
+    use super::issue::seam::RangeMark;
+    use super::resource::{Batch, Destination, Timeline, UnresolvedDestination, Visibility};
+    use ash::vk::Handle;
+
+    struct Gate { fail: Cell<u32>, why: &'static str, checks: Cell<u32> }
+    impl Visibility for Gate {
+        fn check(&self, _: Access, _: Region, _: &[Backing]) -> Result<Dependency, &'static str> {
+            self.checks.set(self.checks.get() + 1);
+            match self.fail.get() {
+                0 => Ok(Dependency::Ready),
+                n => { self.fail.set(n - 1); Err(self.why) }
+            }
+        }
+        fn narrow(&self, _: &UnresolvedDestination, _: Destination) -> Result<(), &'static str> { Err("resource_visibility_unavailable") }
+        fn indirect(&self, _: Operation, _: GuestRange, _: &[Backing]) -> Result<BufRef, &'static str> { Err("resource_visibility_unavailable") }
+    }
+    struct Gated(Gate);
+    impl Arena for Gated {
+        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err("resource_visibility_unavailable") }
+        fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { Err("resource_visibility_unavailable") }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        fn visibility(&self) -> Result<&dyn Visibility, &'static str> { Ok(&self.0) }
+    }
+    struct Snapshots(Cell<u32>);
+    impl ImageStore for Snapshots {
+        fn texture(&mut self, _: &mut super::issue::seam::Io<'_>, _: &[u32; 8], _: bool) -> Result<super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn color_target(&mut self, _: &mut super::issue::seam::Io<'_>, _: &super::regs::Regs, _: u32) -> Result<super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn depth_target(&mut self, _: &mut super::issue::seam::Io<'_>, _: &super::regs::Regs) -> Result<super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn sampler(&mut self, _: &[u32; 4]) -> Result<vk::Sampler, &'static str> { Err("resource_visibility_unavailable") }
+        fn written(&self, _: u64) -> Option<super::issue::seam::Surface> { None }
+        fn with_aliases(&self, visit: &mut dyn FnMut(&dyn super::resource::AliasInvalidation) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            self.0.set(self.0.get() + 1);
+            let bytes = GuestRange { base: 0x1000, len: 16 };
+            let run = Backing {
+                allocation: 1, storage: Storage::Owned { bytes, offset: 0, lifetime: 1 },
+                mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 }, watch: 0,
+            };
+            let backing = |_: &dyn Arena, _: Region| Ok(vec![run]);
+            let versions = |_, _: &mut dyn FnMut(&super::resource::ResourceVersion) -> Result<(), &'static str>| Ok(());
+            let plan = super::images::NativeImages::<super::images::NoDiag>::alias_plan(&backing, &versions);
+            visit(&plan)
+        }
+    }
+    let consumer = Operation {
+        at: At { queue: 0, submit: 1, packet: 4, seq: 1 },
+        batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0,
+    };
+    let bytes = GuestRange { base: 0x1000, len: 16 };
+    let buffer = BufRef { buffer: vk::Buffer::from_raw(1), offset: 0, len: 16 };
+    let run = |fail, why| {
+        let arena = Gated(Gate { fail: Cell::new(fail), why, checks: Cell::new(0) });
+        let images = Snapshots(Cell::new(0));
+        let result = pin_buffer_input(&arena, &images, consumer, bytes, buffer);
+        (result, arena.0.checks.get(), images.0.get())
+    };
+    // Control: a map that did not move takes one snapshot and one check.
+    assert_eq!(run(0, "cpu_write_mapping_changed"), (Ok(()), 1, 1));
+    // The map moved once: the second snapshot and check pass.
+    assert_eq!(run(1, "cpu_write_mapping_changed"), (Ok(()), 2, 2));
+    // The map moved again: refused after exactly one more snapshot.
+    assert_eq!(run(2, "cpu_write_mapping_changed"), (Err("cpu_write_mapping_changed"), 2, 2));
+    // Any other refusal is not retried.
+    assert_eq!(run(1, "dispatch_resource_input_pending"), (Err("dispatch_resource_input_pending"), 1, 1));
 }
 
 /// Capture a copy source before issuing the copy. The compact receipt

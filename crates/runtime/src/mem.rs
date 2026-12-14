@@ -452,35 +452,135 @@ pub(crate) fn backing_gap_report(bytes: GuestRange) -> String {
     format!("{uncovered}; {unmapped}; map generation {}", MAP_GEN.load(Acquire))
 }
 
+/// The command an alias check runs for, as the queue number and the queue's packet number (the key's two halves), or None when the caller
+/// has not said. Set by `with_alias_command` around a plan call; read only when a `resource_alias_unproven` line is printed.
+thread_local! {
+    static ALIAS_COMMAND: std::cell::Cell<Option<(u32, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `work` with `at` (queue, packet number) as the command the `alias_unproven` lines of this thread name. Restores the previous value.
+/// Cost: two thread-local cell writes per call; the caller makes one call per plan, not one per check.
+pub(crate) fn with_alias_command<T>(at: Option<(u32, u64)>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(u32, u64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) { ALIAS_COMMAND.set(self.0); }
+    }
+    let _restore = Restore(ALIAS_COMMAND.replace(at));
+    work()
+}
+
+/// A command key (`At::cmd`: the queue in the bits above the 40-bit packet number) as the queue and packet number; None for the
+/// "no command" key.
+pub(crate) fn alias_command_of_key(key: u64) -> Option<(u32, u64)> {
+    (key != u64::MAX).then(|| ((key >> 40) as u32, key & ((1 << 40) - 1)))
+}
+
+/// The refusal name `resource_alias_unproven` with one capped line that says which site took it (live run: which of the many sites refused
+/// q48 #17). `at` is the command when the site knows it (else the thread's `with_alias_command`, else unknown, printed `q? #?`); `storage`
+/// and `range` are built only when the line prints. Refusal path only: nothing is counted or printed when no check refuses. The cap is per
+/// site (12 lines), so one busy site does not hide the others.
+pub(crate) fn alias_unproven(
+    site: &'static str, at: Option<(u32, u64)>, storage: impl FnOnce() -> String, range: impl FnOnce() -> String,
+) -> &'static str {
+    static LINES: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
+    if !alias_line_open(&mut LINES.lock(), site) { return "resource_alias_unproven"; }
+    let line = alias_unproven_text(site, at.or_else(|| ALIAS_COMMAND.get()), &storage(), &range());
+    crate::info!("{line}");
+    "resource_alias_unproven"
+}
+
+/// Whether the site may print one more line (12 per site), counting it.
+fn alias_line_open(lines: &mut Vec<(&'static str, u32)>, site: &'static str) -> bool {
+    let at = match lines.iter().position(|(name, _)| *name == site) {
+        Some(at) => at,
+        None => { lines.push((site, 0)); lines.len() - 1 }
+    };
+    let count = &mut lines[at].1;
+    if *count >= 12 { return false; }
+    *count += 1;
+    true
+}
+
+/// The text of one `alias_unproven` line. The command is `gfx #<n>` for the graphics queue, `q<queue> #<n>` for another, `q? #?` unknown.
+fn alias_unproven_text(site: &str, at: Option<(u32, u64)>, storage: &str, range: &str) -> String {
+    let command = match at {
+        Some((queue, seq)) if queue & 0xFFFF == 0xFFFF => format!("gfx #{seq}"),
+        Some((queue, seq)) => format!("q{queue} #{seq}"),
+        None => "q? #?".to_string(),
+    };
+    format!("NFRAME LIVE alias_unproven site={site} {command} storage={storage} range={range}")
+}
+
+fn storage_kind(storage: Storage) -> &'static str {
+    match storage { Storage::Direct(_) => "direct", Storage::Owned { .. } => "owned" }
+}
+
 /// Return every other view of these proven runs in the same map snapshot.
 /// Owned allocations have one view. A Direct alias needs complete allocated
 /// backing, including the same physical offset, lifetime and exposure.
 pub(crate) fn resource_backing_aliases(generation: u64, runs: &[Backing]) -> Result<Vec<Backing>, &'static str> {
+    // The refusal line is printed after the map lock is let go.
     use std::sync::atomic::Ordering::Acquire;
-    let mem = MEM.lock();
-    if MAP_GEN.load(Acquire) != generation { return Err("cpu_write_mapping_changed"); }
+    let (why, site) = {
+        let mem = MEM.lock();
+        let moved = || -> AliasRefusal { ("cpu_write_mapping_changed", None) };
+        if MAP_GEN.load(Acquire) != generation { moved() } else {
+            match backing_aliases_locked(&mem, generation, runs) {
+                Ok(aliases) if MAP_GEN.load(Acquire) == generation => return Ok(aliases),
+                Ok(_) => moved(),
+                Err(refused) => refused,
+            }
+        }
+    };
+    let Some((site, source, view)) = site else { return Err(why) };
+    let lifetime = |b: Backing| match b.storage { Storage::Direct(run) => run.backing.lifetime, Storage::Owned { lifetime, .. } => lifetime };
+    Err(alias_unproven(
+        site, None,
+        || format!("{}+{}", storage_kind(source.storage), view.map_or("none", |view| storage_kind(view.storage))),
+        || {
+            let a = source.guest_range();
+            match view {
+                Some(view) => {
+                    let b = view.guest_range();
+                    format!("{:#x}+{:#x}/{:#x}+{:#x} allocation={}/{} lifetime={}/{}", a.base, a.len, b.base, b.len,
+                        source.allocation, view.allocation, lifetime(source), lifetime(view))
+                }
+                None => format!("{:#x}+{:#x} allocation={} lifetime={}", a.base, a.len, source.allocation, lifetime(source)),
+            }
+        },
+    ))
+}
+
+/// One refusal of `resource_backing_aliases`: its name and, for `resource_alias_unproven`, the site, the source run and the other view
+/// (None when the view has no backing).
+type AliasRefusal = (&'static str, Option<(&'static str, Backing, Option<Backing>)>);
+
+fn backing_aliases_locked(mem: &MemState, generation: u64, runs: &[Backing]) -> Result<Vec<Backing>, AliasRefusal> {
+    let moved: AliasRefusal = ("cpu_write_mapping_changed", None);
     let mut aliases = Vec::new();
     for &source in runs {
         let bytes = source.guest_range();
         let map = MappingGeneration(generation);
-        let (current, views) = mem.cpu_write_views(bytes, map)?;
+        let (current, views) = mem.cpu_write_views(bytes, map).map_err(|why| (why, None))?;
         if source.mapping() != map || current.allocation != source.allocation || current.storage != source.storage {
-            return Err("cpu_write_mapping_changed");
+            return Err(moved);
         }
         for (view, offset) in views.into_iter().filter(|(view, _)| *view != bytes) {
             let original = GuestRange { base: bytes.base + offset, len: view.len };
-            let Storage::Direct(want) = source.clip(original)?.storage else {
-                return Err("resource_alias_unproven");
+            let clipped = source.clip(original).map_err(|why| (why, None))?;
+            let Storage::Direct(want) = clipped.storage else {
+                return Err(("resource_alias_unproven", Some(("mem.backing_aliases.owned_source", source, None))));
             };
-            let alias = mem.cpu_write_backing(view, map)?;
-            let Storage::Direct(got) = alias.storage else { return Err("resource_alias_unproven"); };
+            let alias = mem.cpu_write_backing(view, map).map_err(|why| (why, None))?;
+            let Storage::Direct(got) = alias.storage else {
+                return Err(("resource_alias_unproven", Some(("mem.backing_aliases.view_not_direct", clipped, Some(alias)))));
+            };
             if actual_direct_backing(got) != actual_direct_backing(want) {
-                return Err("resource_alias_unproven");
+                return Err(("resource_alias_unproven", Some(("mem.backing_aliases.view_differs", clipped, Some(alias)))));
             }
             aliases.push(Backing { mark: source.mark, watch: source.watch, ..alias });
         }
     }
-    if MAP_GEN.load(Acquire) != generation { return Err("cpu_write_mapping_changed"); }
     Ok(aliases)
 }
 
@@ -5988,7 +6088,12 @@ mod tests {
         assert_eq!(runs[1].allocation, direct);
         assert_eq!(runs[1].mapping(), MappingGeneration(12));
         assert!(!runs[0].overlaps(runs[2]).unwrap());
-        assert_eq!(runs[0].overlaps(runs[1]), Err("resource_alias_unproven"));
+        // Different allocations of Direct and Owned memory share no byte, whichever comes first.
+        assert_eq!(runs[0].overlaps(runs[1]), Ok(false));
+        assert_eq!(runs[1].overlaps(runs[0]), Ok(false));
+        // One allocation id on both kinds contradicts the records and stays refused.
+        let same = Backing { allocation: runs[0].allocation, ..runs[1] };
+        assert_eq!(runs[0].overlaps(same), Err("resource_alias_unproven"));
         let tail = GuestRange { base: base + PAGE / 2, len: PAGE / 2 };
         mem.split_at(tail.base, crate::sections::SPLIT_PROTECT);
         assert_eq!(mem.cpu_write_views(tail, MappingGeneration(13)).unwrap().1, [(tail, 0)]);
@@ -5996,6 +6101,57 @@ mod tests {
         mem.owned.insert(tail.base, OwnedAllocation { id: next_backing_lifetime(), base: tail.base });
         let replaced = mem.cpu_write_backing(tail, MappingGeneration(14)).unwrap();
         assert!(!runs[0].overlaps(replaced).unwrap());
+    }
+
+    /// The site lines of `resource_alias_unproven`: the text names the site, the command (graphics, another queue, unknown), the storage
+    /// kinds and the range; the cap is per site; the thread's command is the fallback and is restored; and the refusal name is the same
+    /// whether or not the line prints.
+    #[test]
+    fn alias_unproven_lines_name_site_command_storage_and_range() {
+        assert_eq!(alias_unproven_text("version.overlaps.one_allocation_two_kinds", Some((48, 17)), "owned+direct", "0x1000+0x10/0x2000+0x10"),
+            "NFRAME LIVE alias_unproven site=version.overlaps.one_allocation_two_kinds q48 #17 storage=owned+direct range=0x1000+0x10/0x2000+0x10");
+        assert!(alias_unproven_text("s", Some((u32::MAX, 765)), "direct", "r").contains(" gfx #765 "));
+        assert!(alias_unproven_text("s", None, "direct", "r").contains(" q? #? "));
+        assert_eq!(alias_command_of_key(u64::MAX), None);
+        assert_eq!(alias_command_of_key((48 << 40) | 17), Some((48, 17)));
+        assert_eq!(alias_command_of_key((0xFFFF << 40) | 5), Some((0xFFFF, 5)));
+        let mut lines = Vec::new();
+        for _ in 0..12 { assert!(alias_line_open(&mut lines, "a")); }
+        assert!(!alias_line_open(&mut lines, "a"), "a site prints 12 lines");
+        assert!(alias_line_open(&mut lines, "b"), "another site has its own cap");
+        assert_eq!(with_alias_command(Some((7, 9)), || ALIAS_COMMAND.get()), Some((7, 9)));
+        assert_eq!(ALIAS_COMMAND.get(), None, "the thread's command is restored");
+        let mut built = false;
+        assert_eq!(alias_unproven("test.site", Some((1, 2)), || { built = true; "direct+owned".into() }, || "r".into()), "resource_alias_unproven");
+        assert!(built, "a line under its cap builds its detail");
+        let mut quiet = 0;
+        for _ in 0..40 { alias_unproven("test.cap", None, || { quiet += 1; String::new() }, String::new); }
+        assert_eq!(quiet, 12, "the detail is built only for the lines that print");
+    }
+
+    /// `resource_backing_aliases` splits into a pure walk and the lock and map checks: a mirror of the same backing is an alias, an Owned
+    /// run has none, and a run of another map generation is still a retake. (The three `alias_unproven` sites of the walk need a second view
+    /// over one block with another lifetime or exposure, or a non-Direct second view, which no mapping the engine makes can give.)
+    #[test]
+    fn alias_unproven_mem_sites_keep_their_refusals() {
+        let base = MMAP_BASE;
+        let mut mem = MemState::for_test();
+        let (a, b) = (base, base + 4 * PAGE);
+        mem.vmas.insert(a, vma_of(a, PAGE, VmaKind::Direct, PROT_GPU_READ, 0, 0, "a"));
+        mem.vmas.insert(b, vma_of(b, PAGE, VmaKind::Direct, PROT_GPU_READ, 0, 0, "b"));
+        mem.dmem.insert(0, DmemBlock::test_image_allocation(PAGE, next_backing_lifetime(), 0));
+        let run = |mem: &MemState, at: u64| mem.cpu_write_backing(GuestRange { base: at, len: PAGE }, MappingGeneration(5)).unwrap();
+        let first = run(&mem, a);
+        let aliases = backing_aliases_locked(&mem, 5, &[first]).unwrap();
+        assert_eq!(aliases.iter().map(|alias| alias.guest_range().base).collect::<Vec<_>>(), [b]);
+        // An Owned run has one view and no alias.
+        let owned_at = base + 8 * PAGE;
+        mem.vmas.insert(owned_at, vma_of(owned_at, PAGE, VmaKind::Flexible, PROT_GPU_READ, 0, 0, "o"));
+        mem.owned.insert(owned_at, OwnedAllocation { id: next_backing_lifetime(), base: owned_at });
+        let owned = run(&mem, owned_at);
+        assert_eq!(backing_aliases_locked(&mem, 5, &[owned]).unwrap(), Vec::new());
+        // A run of another map generation is a retake, not an alias refusal.
+        assert_eq!(backing_aliases_locked(&mem, 6, &[first]).unwrap_err().0, "cpu_write_mapping_changed");
     }
 
     /// The arena_gap log line names the first byte backing cannot cover and the mapping state behind it; a fully backed range names none.

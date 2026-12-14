@@ -470,7 +470,9 @@ fn view_min_lod_maps_every_value_the_view_can_hold() {
     assert_eq!(view_min_lod(&at(0).t, 4, true, false, ImageUses::default()), Ok(0));
     assert_eq!(view_min_lod(&s.t, 4, false, true, ImageUses::default()), Ok(0x180));
     assert_eq!(view_min_lod(&s.t, 4, false, false, ImageUses::default()), Err(name::TEXTURE_MIN_LOD));
-    assert_eq!(view_min_lod(&s.t, 4, true, true, ImageUses::default()), Err(name::TEXTURE_MIN_LOD));
+    // A storage (write) view carries no minLod on any device (ISA Tables 45 and 46: a load or store names its own level): Ok(0), never a refusal.
+    assert_eq!(view_min_lod(&s.t, 4, true, true, ImageUses::default()), Ok(0));
+    assert_eq!(view_min_lod(&s.t, 4, true, false, ImageUses::default()), Ok(0));
     // Up to the last level's index (levels - 1, BASE_LEVEL 0) maps; past it is the Vulkan VUID's refusal. 4.8 allows up to 15.996.
     assert_eq!(view_min_lod(&at(3 * 256).t, 4, false, true, ImageUses::default()), Ok(3 * 256));
     assert_eq!(view_min_lod(&at(3 * 256 + 1).t, 4, false, true, ImageUses::default()), Err(name::TEXTURE_MIN_LOD_RANGE));
@@ -508,10 +510,10 @@ fn view_min_lod_is_an_absolute_level_index_not_relative_to_base_level() {
     assert_eq!(view_min_lod(&at(0x200).t, 4, true, false, ImageUses::default()), Ok(0));
     assert_eq!(view_min_lod(&at(0x201).t, 4, false, true, ImageUses::default()), Ok(0x201));
     assert_eq!(view_min_lod(&at(0x201).t, 4, false, false, ImageUses::default()), Err(name::TEXTURE_MIN_LOD));
-    assert_eq!(view_min_lod(&at(0x201).t, 4, true, true, ImageUses::default()), Err(name::TEXTURE_MIN_LOD));
+    assert_eq!(view_min_lod(&at(0x201).t, 4, true, true, ImageUses::default()), Ok(0));
     // The feature and sampled-view rules are unchanged by the base level.
     assert_eq!(view_min_lod(&at(0x400).t, 4, false, false, ImageUses::default()), Err(name::TEXTURE_MIN_LOD));
-    assert_eq!(view_min_lod(&at(0x400).t, 4, true, true, ImageUses::default()), Err(name::TEXTURE_MIN_LOD));
+    assert_eq!(view_min_lod(&at(0x400).t, 4, true, true, ImageUses::default()), Ok(0));
     // Must change nothing: MIN_LOD 0 on the same view needs no extension and carries 0.
     assert_eq!(view_min_lod(&at(0).t, 4, false, false, ImageUses::default()), Ok(0));
     assert_eq!(view_min_lod(&at(0).t, 4, true, false, ImageUses::default()), Ok(0));
@@ -1526,9 +1528,9 @@ fn min_lod_past_the_view_clamps_for_sample_and_gather_and_is_none_for_fetch() {
         assert_eq!(view_min_lod(&at(3 * 256 + 1).t, 4, false, true, u), Ok(3 * 256));
         // In range it is the value, as before; the feature is still needed for a view of several levels.
         assert_eq!(view_min_lod(&at(0x180).t, 4, false, true, u), Ok(0x180));
-        // covdesc2t6 R1: a device without the view's `minLod` takes the clamp on the sampler (`sampler_lod_floor`), the view carries none; a storage view still refuses.
+        // covdesc2t6 R1: a device without the view's `minLod` takes the clamp on the sampler (`sampler_lod_floor`), the view carries none; a storage view carries none either (Ok(0), ISA Tables 45 and 46).
         assert_eq!(view_min_lod(&past.t, 4, false, false, u), Ok(0));
-        assert_eq!(view_min_lod(&past.t, 4, true, true, u), Err(name::TEXTURE_MIN_LOD));
+        assert_eq!(view_min_lod(&past.t, 4, true, true, u), Ok(0));
         // An in-range value still needs the feature, as before.
         assert_eq!(view_min_lod(&at(0x180).t, 4, false, false, u), Err(name::TEXTURE_MIN_LOD));
     }

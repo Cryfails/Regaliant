@@ -1,6 +1,600 @@
-//! Package W. Replace this refusal when the implementation lands.
+//! Positive evidence for a GPU-selected binding. The resolver writes one
+//! outcome per required input. A bounded indirect command reads the resulting
+//! launch record, and publication reads the same decision after completion.
+//! Neither success path depends on the shared diagnostic ring.
 
-#[allow(dead_code)]
-pub(crate) fn unavailable() -> Result<(), &'static str> {
-    Err("gpu_lookup_validation_unavailable")
+use ash::vk;
+use rspirv::{
+    binary::Assemble,
+    dr::{self, Builder, Operand},
+    spirv,
+};
+
+use super::super::{
+    live_ring::LookupResults,
+    resource::{
+        Input, LookupResult, LookupTicket, LookupValidation, Operation, Phase, QueueOrder,
+        TableVersion,
+    },
+};
+use crate::gpu::vk::ctx;
+
+const HEADER_WORDS: usize = 5;
+const ARG_WORDS: usize = 5; // Largest of the three Vulkan indirect argument records.
+const ARGS_IN: usize = HEADER_WORDS;
+const ARGS_OUT: usize = ARGS_IN + ARG_WORDS;
+pub(crate) const SLOT_WORDS: usize = ARGS_OUT + ARG_WORDS;
+/// Zero means unwritten. Other values use the existing resolver refusal codes.
+pub(crate) const SUCCESS: u32 = u32::MAX;
+
+pub(crate) fn result_header(words: &[u32]) -> Option<[u32; HEADER_WORDS]> {
+    words.get(..HEADER_WORDS)?.try_into().ok()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IndirectKind {
+    Dispatch,
+    Draw,
+    DrawIndexed,
+}
+
+pub(crate) enum GuardArgs {
+    Dispatch([u32; 3]),
+    Draw([u32; 4]),
+    DrawIndexed([u32; 5]),
+    /// I supplies the recorded, bounded argument-copy job and includes its
+    /// outcome in the required inputs. G validates index and instance bounds.
+    Resolved {
+        kind: IndirectKind,
+        binding: u32,
+    },
+}
+
+impl GuardArgs {
+    fn parts(&self) -> (IndirectKind, &[u32]) {
+        match self {
+            Self::Dispatch(words) => (IndirectKind::Dispatch, words),
+            Self::Draw(words) => (IndirectKind::Draw, words),
+            Self::DrawIndexed(words) => (IndirectKind::DrawIndexed, words),
+            Self::Resolved { kind, .. } => (*kind, &[]),
+        }
+    }
+}
+
+/// The only addresses I supplies to resolver jobs for this command. A job
+/// writes SUCCESS only after creating the actual binding or bounded args.
+/// A missing job leaves zero. Each required outcome has one final writer.
+#[derive(Clone, Copy)]
+pub(crate) struct GuardWrites {
+    buffer: vk::Buffer,
+    offset: u64,
+    address: u64,
+    required: u32,
+    args_binding: Option<u32>,
+}
+
+pub(crate) struct ArgumentWrites {
+    pub destination: (vk::Buffer, u64),
+    pub outcome: u64,
+}
+
+impl GuardWrites {
+    pub(crate) fn outcome(self, binding: u32) -> Result<u64, &'static str> {
+        if Some(binding) == self.args_binding {
+            return Err("lookup_arguments_require_own_outcome");
+        }
+        self.outcome_address(binding)
+    }
+
+    fn outcome_address(self, binding: u32) -> Result<u64, &'static str> {
+        if binding >= self.required {
+            return Err("lookup_binding_out_of_range");
+        }
+        Ok(self.address + 4 * (SLOT_WORDS as u64 + u64::from(binding)))
+    }
+
+    /// The bounded argument-copy job owns both writes. SUCCESS means the
+    /// complete legal record, including all group or index and instance
+    /// bounds, was written. Static binding outcomes cannot fill this slot.
+    pub(crate) fn arguments(self) -> Result<ArgumentWrites, &'static str> {
+        let binding = self
+            .args_binding
+            .ok_or("lookup_unexpected_device_arguments")?;
+        Ok(ArgumentWrites {
+            destination: (self.buffer, self.offset + 4 * ARGS_IN as u64),
+            outcome: self.outcome_address(binding)?,
+        })
+    }
+}
+
+pub(crate) struct GuardedIndirect {
+    cb: vk::CommandBuffer,
+    consumer: Operation,
+    buffer: vk::Buffer,
+    offset: u64,
+    kind: IndirectKind,
+}
+
+impl GuardedIndirect {
+    /// Caller rebinds the consumer's compute state after the guard or
+    /// opens the draw's rendering scope. An indirect draw does not guard
+    /// attachment clears and resolves. G records those as separate effects.
+    ///
+    /// SAFETY: The caller must use the same recording and provide the valid
+    /// pipeline, resource bindings, and rendering scope for this command.
+    pub(crate) unsafe fn record(
+        self,
+        cb: vk::CommandBuffer,
+        consumer: Operation,
+    ) -> Result<(), &'static str> {
+        if cb != self.cb || consumer != self.consumer {
+            return Err("lookup_wrong_consumer");
+        }
+        let device = &ctx().device;
+        unsafe {
+            match self.kind {
+                IndirectKind::Dispatch => {
+                    device.cmd_dispatch_indirect(cb, self.buffer, self.offset)
+                }
+                IndirectKind::Draw => device.cmd_draw_indirect(cb, self.buffer, self.offset, 1, 16),
+                IndirectKind::DrawIndexed => {
+                    device.cmd_draw_indexed_indirect(cb, self.buffer, self.offset, 1, 20)
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One bounded coherent buffer for a recording queue. B drains the exact
+/// batch and cancels discarded command buffers before dropping this storage.
+pub(crate) struct LookupBuffer {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped: *mut u32,
+    address: u64,
+    max_dispatch: [u32; 3],
+    first_instance: bool,
+    results: LookupResults,
+}
+
+// SAFETY: the mapping is owned by this buffer. The sole recorder initializes
+// disjoint reserved slots, and reads a slot only after its device batch ends.
+unsafe impl Send for LookupBuffer {}
+
+impl LookupBuffer {
+    /// T supplies the features that were enabled for this device.
+    ///
+    /// SAFETY: the owner must drain submitted slots and discard all unsubmitted
+    /// recordings using this buffer before dropping it.
+    pub(crate) unsafe fn create(
+        words: usize,
+        enabled: &vk::PhysicalDeviceFeatures,
+    ) -> Result<Self, &'static str> {
+        let c = ctx();
+        if !c.device_addresses || enabled.shader_int64 == 0 {
+            return Err("gpu_lookup_validation_unavailable");
+        }
+        let bytes = words
+            .checked_mul(4)
+            .filter(|_| words > SLOT_WORDS)
+            .ok_or("lookup_capacity")? as u64;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let (buffer, memory, mapped) = c
+            .host_buffer(bytes, usage)
+            .map_err(|_| "lookup_buffer_unavailable")?;
+        let address = c.buffer_address(buffer);
+        let create = if address == 0 || address.checked_add(bytes).is_none() {
+            Err("lookup_buffer_unavailable")
+        } else {
+            create_pipeline()
+        };
+        match create {
+            Ok((pipeline, layout)) => Ok(Self {
+                pipeline,
+                layout,
+                buffer,
+                memory,
+                address,
+                mapped: mapped.cast(),
+                max_dispatch: c.limits.max_compute_work_group_count,
+                first_instance: enabled.draw_indirect_first_instance != 0,
+                results: LookupResults::new(words),
+            }),
+            Err(why) => {
+                unsafe { destroy_buffer(buffer, memory) };
+                Err(why)
+            }
+        }
+    }
+
+    /// Read only after the recorded resolver and guarded consumer batch
+    /// completes. A flip, submission, or diagnostic drain is insufficient.
+    pub(crate) fn collect(
+        &mut self,
+        ticket: &LookupTicket,
+        order: &dyn QueueOrder,
+    ) -> Result<(), &'static str> {
+        let Some(words) = self.results.pending_words(ticket)? else {
+            return Ok(());
+        };
+        if order.phase(ticket.resolver.batch).map_err(|stop| stop.0)? != Phase::Completed {
+            return Ok(());
+        }
+        // SAFETY: the exact batch is complete and the guard recorded host
+        // visibility. The coherent header stays reserved for this ticket.
+        let header =
+            unsafe { std::slice::from_raw_parts(self.mapped.add(words.start), HEADER_WORDS) };
+        self.results.finish(ticket, header)
+    }
+
+    pub(crate) fn result(&self, ticket: &LookupTicket) -> Result<&LookupResult, &'static str> {
+        self.results.result(ticket)
+    }
+
+    /// Called even for an incomplete device result, but only after B has
+    /// retained the blocker or published the verified transaction.
+    pub(crate) fn retire(
+        &mut self,
+        ticket: &LookupTicket,
+        order: &dyn QueueOrder,
+    ) -> Result<(), &'static str> {
+        if order.phase(ticket.consumer.batch).map_err(|stop| stop.0)? != Phase::Completed {
+            return Err("lookup_pending");
+        }
+        self.results.retire(ticket)
+    }
+
+    /// SAFETY: the recorder must have discarded the command buffer and ruled
+    /// out any submission of it. A split with submitted work needs retire.
+    pub(crate) unsafe fn discard(&mut self, ticket: &LookupTicket) -> Result<(), &'static str> {
+        self.results.retire(ticket)
+    }
+}
+
+unsafe fn destroy_buffer(buffer: vk::Buffer, memory: vk::DeviceMemory) {
+    let device = &ctx().device;
+    unsafe {
+        device.unmap_memory(memory);
+        device.destroy_buffer(buffer, None);
+        device.free_memory(memory, None);
+    }
+}
+
+impl Drop for LookupBuffer {
+    fn drop(&mut self) {
+        let device = &ctx().device;
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            destroy_buffer(self.buffer, self.memory);
+        }
+    }
+}
+
+/// One command's adapter to the shared contract. I/J establish all of the
+/// table and producer edges before construction. I flushes its resolver jobs
+/// within record_resolver and must not append more jobs to that dispatch.
+pub(crate) struct ResolverValidation<'a, F> {
+    storage: &'a mut LookupBuffer,
+    cb: vk::CommandBuffer,
+    resolver: Operation,
+    args: GuardArgs,
+    record_resolver: Option<F>,
+    indirect: Option<GuardedIndirect>,
+    failed_recording: Option<LookupTicket>,
+}
+
+impl<'a, F: FnOnce(GuardWrites) -> Result<(), &'static str>> ResolverValidation<'a, F> {
+    pub(crate) fn new(
+        storage: &'a mut LookupBuffer,
+        cb: vk::CommandBuffer,
+        resolver: Operation,
+        args: GuardArgs,
+        record_resolver: F,
+    ) -> Self {
+        Self {
+            storage,
+            cb,
+            resolver,
+            args,
+            record_resolver: Some(record_resolver),
+            indirect: None,
+            failed_recording: None,
+        }
+    }
+
+    pub(crate) fn into_indirect(self) -> Result<GuardedIndirect, &'static str> {
+        self.indirect.ok_or("lookup_guard_not_recorded")
+    }
+
+    /// On a recorder error B keeps the refusal and takes this ticket to
+    /// retire or discard the slot. The callback may have enqueued writes
+    /// before it failed, so the range cannot be recycled immediately.
+    pub(crate) fn failed_recording(&mut self) -> Option<LookupTicket> {
+        self.failed_recording.take()
+    }
+}
+
+impl<F: FnOnce(GuardWrites) -> Result<(), &'static str>> LookupValidation
+    for ResolverValidation<'_, F>
+{
+    fn guard(
+        &mut self,
+        consumer: Operation,
+        inputs: &[Input],
+        tables: &[TableVersion],
+    ) -> Result<LookupTicket, &'static str> {
+        let (kind, args) = self.args.parts();
+        let args_binding = match self.args {
+            GuardArgs::Dispatch(groups)
+                if groups
+                    .into_iter()
+                    .zip(self.storage.max_dispatch)
+                    .any(|(requested, max)| requested > max) =>
+            {
+                return Err("indirect_groups_over_limit");
+            }
+            GuardArgs::Draw([_, _, _, instance])
+            | GuardArgs::DrawIndexed([_, _, _, _, instance])
+                if instance != 0 && !self.storage.first_instance =>
+            {
+                return Err(super::super::draw::refusal::INDIRECT_FIRST_INSTANCE_UNAVAILABLE);
+            }
+            GuardArgs::Resolved { binding, .. } => {
+                if binding as usize >= inputs.len() {
+                    return Err("lookup_unproven_device_arguments");
+                }
+                Some(binding)
+            }
+            _ => None,
+        };
+        if self.record_resolver.is_none() {
+            return Err("lookup_guard_already_recorded");
+        }
+        let (ticket, start) =
+            self.storage
+                .results
+                .reserve(self.resolver, consumer, inputs, tables)?;
+        let record = self.record_resolver.take().expect("checked above");
+        let words = SLOT_WORDS + inputs.len();
+        let offset = 4 * start as u64;
+        let address = self.storage.address + offset;
+        // SAFETY: this fresh slot is held exclusively until the batch ends.
+        unsafe {
+            let slot = self.storage.mapped.add(start);
+            slot.write_bytes(0, words);
+            std::ptr::copy_nonoverlapping(args.as_ptr(), slot.add(ARGS_IN), args.len());
+        }
+        let recorded = record(GuardWrites {
+            buffer: self.storage.buffer,
+            offset,
+            address,
+            required: ticket.required,
+            args_binding,
+        });
+        if let Err(why) = recorded {
+            self.failed_recording = Some(ticket);
+            return Err(why);
+        }
+        record_guard(
+            self.storage,
+            self.cb,
+            offset,
+            words as u64 * 4,
+            address,
+            &ticket,
+        );
+        self.indirect = Some(GuardedIndirect {
+            cb: self.cb,
+            consumer,
+            buffer: self.storage.buffer,
+            offset: offset + 4 * ARGS_OUT as u64,
+            kind,
+        });
+        Ok(ticket)
+    }
+
+    fn result(&self, ticket: &LookupTicket) -> Result<&LookupResult, &'static str> {
+        self.storage.result(ticket)
+    }
+}
+
+const PUSH_BYTES: u32 = 20;
+
+fn create_pipeline() -> Result<(vk::Pipeline, vk::PipelineLayout), &'static str> {
+    let device = &ctx().device;
+    let code = shader().map_err(|_| "lookup_guard_shader")?;
+    let range = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .size(PUSH_BYTES)];
+    unsafe {
+        let module = device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+            .map_err(|_| "lookup_guard_shader")?;
+        let layout = device.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range),
+            None,
+        );
+        let Ok(layout) = layout else {
+            device.destroy_shader_module(module, None);
+            return Err("lookup_guard_pipeline");
+        };
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout);
+        let created = device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+        device.destroy_shader_module(module, None);
+        match created {
+            Ok(pipelines) => Ok((pipelines[0], layout)),
+            Err((pipelines, _)) => {
+                for pipeline in pipelines.into_iter().filter(|p| *p != vk::Pipeline::null()) {
+                    device.destroy_pipeline(pipeline, None);
+                }
+                device.destroy_pipeline_layout(layout, None);
+                Err("lookup_guard_pipeline")
+            }
+        }
+    }
+}
+
+fn record_guard(
+    storage: &LookupBuffer,
+    cb: vk::CommandBuffer,
+    offset: u64,
+    size: u64,
+    address: u64,
+    ticket: &LookupTicket,
+) {
+    let device = &ctx().device;
+    let barrier = vk::BufferMemoryBarrier::default()
+        .buffer(storage.buffer)
+        .offset(offset)
+        .size(size)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+    let upload = barrier
+        .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+    let consume = barrier
+        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+        .dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::HOST_READ);
+    let mut push = [0; PUSH_BYTES as usize];
+    push[..8].copy_from_slice(&address.to_le_bytes());
+    push[8..16].copy_from_slice(&ticket.generation.to_le_bytes());
+    push[16..].copy_from_slice(&ticket.required.to_le_bytes());
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[upload],
+            &[],
+        );
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, storage.pipeline);
+        device.cmd_push_constants(cb, storage.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+        device.cmd_dispatch(cb, 1, 1, 1);
+        device.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[consume],
+            &[],
+        );
+    }
+}
+
+/// One invocation. Scan to the first failed or unwritten binding. Copy
+/// the bounded arguments on success, otherwise write a zero-work record.
+/// The same decision writes the generation, count, binding and outcome.
+pub(crate) fn shader() -> Result<Vec<u32>, dr::Error> {
+    use spirv::{Decoration, MemoryAccess, StorageClass};
+    let literal = Operand::LiteralBit32;
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(spirv::Capability::Shader);
+    b.capability(spirv::Capability::Int64);
+    b.capability(spirv::Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(
+        spirv::AddressingModel::PhysicalStorageBuffer64,
+        spirv::MemoryModel::GLSL450,
+    );
+    let void = b.type_void();
+    let boolean = b.type_bool();
+    let uint = b.type_int(32, 0);
+    let ulong = b.type_int(64, 0);
+    let raw = b.type_runtime_array(uint);
+    b.decorate(raw, Decoration::ArrayStride, [literal(4)]);
+    let slot = b.type_struct([raw]);
+    b.decorate(slot, Decoration::Block, []);
+    b.member_decorate(slot, 0, Decoration::Offset, [literal(0)]);
+    let device_slot = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, slot);
+    let device_word = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, uint);
+    let push = b.type_struct([ulong, uint, uint, uint]);
+    b.decorate(push, Decoration::Block, []);
+    for (member, offset) in [0, 8, 12, 16].into_iter().enumerate() {
+        b.member_decorate(push, member as u32, Decoration::Offset, [literal(offset)]);
+    }
+    let push_ptr = b.type_pointer(None, StorageClass::PushConstant, push);
+    let push_word = b.type_pointer(None, StorageClass::PushConstant, uint);
+    let push_addr = b.type_pointer(None, StorageClass::PushConstant, ulong);
+    let pc = b.variable(push_ptr, None, StorageClass::PushConstant, None);
+    let zero = b.constant_bit32(uint, 0);
+    let one = b.constant_bit32(uint, 1);
+    let two = b.constant_bit32(uint, 2);
+    let three = b.constant_bit32(uint, 3);
+    let statuses = b.constant_bit32(uint, SLOT_WORDS as u32);
+    let success = b.constant_bit32(uint, SUCCESS);
+
+    let ty = b.type_function(void, []);
+    let function = b.begin_function(void, None, spirv::FunctionControl::NONE, ty)?;
+    let entry = b.begin_block(None)?;
+    let addr = b.access_chain(push_addr, None, pc, [zero])?;
+    let addr = b.load(ulong, None, addr, None, [])?;
+    let base = b.convert_u_to_ptr(device_slot, None, addr)?;
+    let lo = b.access_chain(push_word, None, pc, [one])?;
+    let lo = b.load(uint, None, lo, None, [])?;
+    let hi = b.access_chain(push_word, None, pc, [two])?;
+    let hi = b.load(uint, None, hi, None, [])?;
+    let count = b.access_chain(push_word, None, pc, [three])?;
+    let count = b.load(uint, None, count, None, [])?;
+    let header = b.id();
+    let body = b.id();
+    let end = b.id();
+    let next = b.id();
+    let next_code = b.id();
+    let next_failed = b.id();
+    b.branch(header)?;
+    b.begin_block(Some(header))?;
+    let index = b.phi(uint, None, [(zero, entry), (next, body)])?;
+    let outcome = b.phi(uint, None, [(success, entry), (next_code, body)])?;
+    let failed = b.phi(uint, None, [(count, entry), (next_failed, body)])?;
+    let more = b.u_less_than(boolean, None, index, count)?;
+    b.loop_merge(end, body, spirv::LoopControl::NONE, [])?;
+    b.branch_conditional(more, body, end, [])?;
+    b.begin_block(Some(body))?;
+    let word = b.i_add(uint, None, statuses, index)?;
+    let ptr = b.access_chain(device_word, None, base, [zero, word])?;
+    let code = b.load(uint, None, ptr, Some(MemoryAccess::ALIGNED), [literal(4)])?;
+    let failure = b.i_not_equal(boolean, None, code, success)?;
+    let no_failure_yet = b.i_equal(boolean, None, outcome, success)?;
+    let take = b.logical_and(boolean, None, failure, no_failure_yet)?;
+    b.select(uint, Some(next_code), take, code, outcome)?;
+    b.select(uint, Some(next_failed), take, index, failed)?;
+    b.i_add(uint, Some(next), index, one)?;
+    b.branch(header)?;
+    b.begin_block(Some(end))?;
+    let passed = b.i_equal(boolean, None, outcome, success)?;
+    for field in 0..ARG_WORDS {
+        let input = b.constant_bit32(uint, (ARGS_IN + field) as u32);
+        let output = b.constant_bit32(uint, (ARGS_OUT + field) as u32);
+        let input = b.access_chain(device_word, None, base, [zero, input])?;
+        let value = b.load(uint, None, input, Some(MemoryAccess::ALIGNED), [literal(4)])?;
+        let value = b.select(uint, None, passed, value, zero)?;
+        let output = b.access_chain(device_word, None, base, [zero, output])?;
+        b.store(output, value, Some(MemoryAccess::ALIGNED), [literal(4)])?;
+    }
+    for (field, value) in [lo, hi, count, failed, outcome].into_iter().enumerate() {
+        let field = b.constant_bit32(uint, field as u32);
+        let ptr = b.access_chain(device_word, None, base, [zero, field])?;
+        b.store(ptr, value, Some(MemoryAccess::ALIGNED), [literal(4)])?;
+    }
+    b.ret()?;
+    b.end_function()?;
+    b.entry_point(spirv::ExecutionModel::GLCompute, function, "main", []);
+    b.execution_mode(function, spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+    Ok(b.module().assemble())
 }

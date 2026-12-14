@@ -31,8 +31,142 @@ use super::ring::{
 };
 use ash::vk;
 use parking_lot::{Mutex, RwLock};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use super::resource::{Input, LookupResult, LookupTicket, LookupValidity, Operation, TableVersion};
+
+/// Positive lookup evidence has its own storage and lifetime. The refusal
+/// ring is lossy and its flip epoch cannot establish a consumer's validity.
+/// One index serves one Vulkan buffer. B serializes recording and completion
+/// against this index and keeps it alive until the queue has drained.
+pub(crate) struct LookupResults {
+    next: u64,
+    slots: HashMap<u64, LookupSlot>,
+    free: Vec<Range<usize>>,
+}
+
+struct LookupSlot {
+    words: Range<usize>,
+    inputs: Box<[Input]>,
+    result: LookupResult,
+}
+
+impl LookupResults {
+    pub(crate) fn new(words: usize) -> Self {
+        Self { next: 0, slots: HashMap::new(), free: vec![0..words] }
+    }
+
+    pub(crate) fn reserve(
+        &mut self, resolver: Operation, consumer: Operation, inputs: &[Input], tables: &[TableVersion],
+    ) -> Result<(LookupTicket, usize), &'static str> {
+        use super::resolve::validation::SLOT_WORDS;
+
+        if resolver.at != consumer.at || resolver.batch != consumer.batch || resolver.batch.value == 0
+            || resolver.recording != consumer.recording || resolver.ordinal >= consumer.ordinal
+        {
+            return Err("lookup_resolver_order");
+        }
+        if tables.iter().any(|t| t.owner.batch.value == 0 || t.generation == 0) {
+            return Err("lookup_stale_or_invalid");
+        }
+        let required = u32::try_from(inputs.len()).map_err(|_| "lookup_capacity")?;
+        if required == 0 {
+            return Err("lookup_empty");
+        }
+        let words = SLOT_WORDS.checked_add(inputs.len()).ok_or("lookup_capacity")?;
+        // The guard uses dword indices in its device slot.
+        u32::try_from(words).map_err(|_| "lookup_capacity")?;
+        let generation = self.next.checked_add(1).ok_or("lookup_generation_exhausted")?;
+        let i = self.free.iter().position(|span| span.len() >= words).ok_or("lookup_capacity")?;
+        let start = self.free[i].start;
+        self.free[i].start += words;
+        if self.free[i].is_empty() {
+            self.free.swap_remove(i);
+        }
+        self.next = generation;
+        let ticket = LookupTicket { consumer, resolver, generation, required, tables: Arc::from(tables) };
+        let slot = LookupSlot {
+            words: start..start + words,
+            inputs: inputs.into(),
+            result: LookupResult { ticket: ticket.clone(), validity: LookupValidity::Pending },
+        };
+        self.slots.insert(generation, slot);
+        Ok((ticket, start))
+    }
+
+    fn slot(&self, ticket: &LookupTicket) -> Result<&LookupSlot, &'static str> {
+        self.slots.get(&ticket.generation)
+            .filter(|slot| &slot.result.ticket == ticket)
+            .ok_or("lookup_stale_or_invalid")
+    }
+
+    pub(crate) fn pending_words(&self, ticket: &LookupTicket) -> Result<Option<Range<usize>>, &'static str> {
+        let slot = self.slot(ticket)?;
+        Ok(matches!(slot.result.validity, LookupValidity::Pending).then(|| slot.words.clone()))
+    }
+
+    pub(crate) fn result(&self, ticket: &LookupTicket) -> Result<&LookupResult, &'static str> {
+        Ok(&self.slot(ticket)?.result)
+    }
+
+    /// Accept only the exact mapped slot after its device batch completed.
+    /// Completion without a complete, current GPU result remains a refusal.
+    pub(crate) fn finish(
+        &mut self, ticket: &LookupTicket, words: &[u32],
+    ) -> Result<(), &'static str> {
+        use super::resolve::validation::{result_header, SUCCESS};
+
+        if self.pending_words(ticket)?.is_none() {
+            return Ok(());
+        }
+        let [generation_lo, generation_hi, count, binding, code] = result_header(words)
+            .ok_or("lookup_incomplete")?;
+        let generation = u64::from(generation_lo) | (u64::from(generation_hi) << 32);
+        if generation != ticket.generation {
+            return Err("lookup_stale_or_invalid");
+        }
+        if count != ticket.required {
+            return Err("lookup_incomplete");
+        }
+        let slot = self.slots.get_mut(&generation).expect("checked ticket");
+        slot.result.validity = match code {
+            SUCCESS if binding == count => LookupValidity::Valid { resolved: count },
+            SUCCESS => return Err("lookup_incomplete"),
+            code => LookupValidity::Failed {
+                binding,
+                dependency: slot.inputs.get(binding as usize).ok_or("lookup_incomplete")?.clone(),
+                why: if code == 0 {
+                    "lookup_incomplete"
+                } else {
+                    code_name(code).unwrap_or("lookup_result_code_unknown")
+                },
+            },
+        };
+        Ok(())
+    }
+
+    /// B calls this after publishing or retaining the original dependency.
+    /// A canceled recording can be discarded only once it cannot submit.
+    pub(crate) fn retire(&mut self, ticket: &LookupTicket) -> Result<(), &'static str> {
+        self.slot(ticket)?;
+        let mut span = self.slots.remove(&ticket.generation).expect("checked ticket").words;
+        self.free.retain(|free| {
+            if span.start == free.end {
+                span.start = free.start;
+            } else if span.end == free.start {
+                span.end = free.end;
+            } else {
+                return true;
+            }
+            false
+        });
+        self.free.push(span);
+        Ok(())
+    }
+}
 
 pub(super) fn pair_probe_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -4,9 +4,11 @@
 
 - The 60 FPS limit holds on fast fixed-refresh screens such as 320 Hz (issue #60).
 - The game no longer ends at its start when the graphics card refuses DLSS Frame Generation's
-  setup. It plays on without frame generation instead (issue #63).
+  setup. It plays on without DLSS and frame generation instead (issue #63).
 - Frame generation works again when the game starts with it on. Before, it showed no generated
   frames until it was turned off and on.
+- On GTX 10 series cards the game may no longer stop at its start with the graphics card not
+  responding. It now builds its shaders the older way there. Not yet tested on such a card.
 - On AMD RX 6000 cards the game no longer closes in the first minute. AMD's driver fails on a
   few shaders there, and the game now plays on without them (issue #53).
 - DLSS Model in Graphics & Display picks NVIDIA's model letter for DLSS. Default keeps NVIDIA's

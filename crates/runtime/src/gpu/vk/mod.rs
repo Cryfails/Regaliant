@@ -19,13 +19,14 @@ pub(crate) mod test_failure;
 pub mod window;
 
 use crate::gpu::native_frame::hostlife::{lost_code, vk_lost};
+use crate::gpu::native_frame::native_device::upscaler_feature_slot;
 use crate::gpu::native_frame::resource::{DeviceNeeds, DeviceProfile};
 use super::native_pass::direct::device as direct;
 use crate::gpu::native_frame::images::sparse::SparseOffer;
 use crate::gpu::native_frame::images::sparse::offer::{self as sparse_offer, FormatEntry, FormatKey, QueuePlan, SparseMemo, SparseReport};
 use ash::vk;
 use parking_lot::Mutex;
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, CString, c_char};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -571,16 +572,21 @@ pub fn init() -> Result<(), String> {
 pub(in crate::gpu) fn init_with_cp_queue<P: rdna::seal::EvaluationPolicy>(
     queue: &mut rdna::seal::Evaluation<'_, P>,
 ) -> Result<(), String> {
-    init_requested(queue, None)
+    init_requested(queue, None, None)
 }
 
 pub(crate) fn init_native(needs: &DeviceNeeds) -> Result<(), String> {
-    init_requested(&mut rdna::seal::Evaluation::off(), Some(needs))
+    init_requested(&mut rdna::seal::Evaluation::off(), Some(needs), None)
+}
+
+pub(crate) fn init_native_selected(adapter: SelectedAdapter, needs: &DeviceNeeds) -> Result<(), String> {
+    init_requested(&mut rdna::seal::Evaluation::off(), Some(needs), Some(adapter))
 }
 
 fn init_requested<P: rdna::seal::EvaluationPolicy>(
     queue: &mut rdna::seal::Evaluation<'_, P>,
     needs: Option<&DeviceNeeds>,
+    selected: Option<SelectedAdapter>,
 ) -> Result<(), String> {
     // The limit exists only in a build with the `loop-watchdog` feature (default builds translate loops unchanged).
     #[cfg(feature = "loop-watchdog")]
@@ -591,6 +597,7 @@ fn init_requested<P: rdna::seal::EvaluationPolicy>(
         }
     }
     let existing = || match needs {
+        Some(_) if selected.is_some() => Err("native_device_already_created"),
         Some(requested) => match DEVICE_PROFILE.get() {
             Some((true, profile)) => crate::gpu::native_frame::native_device::verify_existing(profile, requested),
             _ => Err("native_device_already_started_in_reference_mode"),
@@ -615,7 +622,14 @@ fn init_requested<P: rdna::seal::EvaluationPolicy>(
             crate::warn!("Vulkan initialization still {} after {} s", INIT_STAGES[k], 10 * s);
         }
     });
-    let r = init_inner(queue, needs);
+    let r = (|| {
+        let adapter = match selected {
+            Some(adapter) => adapter,
+            None if needs.is_some() => select_adapter(|_| Vec::new())?,
+            None => select_adapter(crate::gpu::upscale::instance_extensions)?,
+        };
+        init_inner(queue, needs, adapter)
+    })();
     init_stage(INIT_STAGES.len() as u8 - 1);
     r
 }
@@ -913,10 +927,165 @@ fn native_sparse_buffers_are_independent_of_the_old_renderer() {
     assert!(request_sparse_buffers(false, false, || true));
 }
 
-fn init_inner<P: rdna::seal::EvaluationPolicy>(
-    cp_queue: &mut rdna::seal::Evaluation<'_, P>,
-    native_needs: Option<&DeviceNeeds>,
-) -> Result<(), String> {
+struct StartupInstance {
+    entry: ash::Entry,
+    instance: ash::Instance,
+    messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    retained: bool,
+}
+
+impl Drop for StartupInstance {
+    fn drop(&mut self) {
+        if self.retained {
+            return;
+        }
+        unsafe {
+            if let Some((debug, messenger)) = &self.messenger {
+                debug.destroy_debug_utils_messenger(*messenger, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// Owns the instance used for the probe and for creation of its logical device.
+pub(crate) struct SelectedAdapter {
+    startup: StartupInstance,
+    physical: vk::PhysicalDevice,
+    offer: crate::gpu::offer::Offer,
+    surface_caps2: bool,
+    colorspaces: bool,
+    validation: bool,
+    labels_on: bool,
+}
+
+impl SelectedAdapter {
+    pub(crate) fn handles(&self) -> (&ash::Instance, vk::PhysicalDevice) {
+        (&self.startup.instance, self.physical)
+    }
+}
+
+fn check_upscaler_extensions(
+    needs: &DeviceNeeds,
+    offered: impl Fn(&CStr) -> bool,
+) -> Result<bool, String> {
+    for name in &needs.extensions {
+        if name.as_c_str() == ash::ext::buffer_device_address::NAME {
+            // This obsolete extension cannot coexist with the Vulkan 1.2 feature chain.
+            return Err(format!("native_device_extension_incompatible: {}", name.to_string_lossy()));
+        }
+        if !offered(name) {
+            return Err(format!("native_device_extension_missing: {}", name.to_string_lossy()));
+        }
+    }
+    let mutable = needs.extensions.iter().any(|name| {
+        matches!(name.as_bytes(), b"VK_EXT_mutable_descriptor_type" | b"VK_VALVE_mutable_descriptor_type")
+    });
+    if needs.mutable_descriptor && !mutable {
+        return Err("native_device_extension_missing: mutableDescriptorType requires a mutable descriptor extension".into());
+    }
+    Ok(needs.mutable_descriptor)
+}
+
+#[derive(Default)]
+struct UpscalerFeatures {
+    core: vk::PhysicalDeviceFeatures,
+    f11: vk::PhysicalDeviceVulkan11Features<'static>,
+    f12: vk::PhysicalDeviceVulkan12Features<'static>,
+    f13: vk::PhysicalDeviceVulkan13Features<'static>,
+}
+
+impl UpscalerFeatures {
+    fn validate(&mut self, needs: &DeviceNeeds) -> Result<(), String> {
+        for name in &needs.features {
+            match upscaler_feature_slot(&mut self.core, &mut self.f11, &mut self.f12, &mut self.f13, name) {
+                None => return Err(format!("native_device_feature_unknown: {name}")),
+                Some(value) if *value == vk::FALSE => return Err(format!("native_device_feature_missing: {name}")),
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(
+        needs: &DeviceNeeds,
+        core: &mut vk::PhysicalDeviceFeatures,
+        f11: &mut vk::PhysicalDeviceVulkan11Features<'_>,
+        f12: &mut vk::PhysicalDeviceVulkan12Features<'_>,
+        f13: &mut vk::PhysicalDeviceVulkan13Features<'_>,
+    ) {
+        for name in &needs.features {
+            *upscaler_feature_slot(core, f11, f12, f13, name).expect("validated Vulkan feature") = vk::TRUE;
+        }
+    }
+}
+
+#[test]
+fn pc8_sdk_features_merge_without_enabling_unrequested_slots() {
+    let mut supported = UpscalerFeatures {
+        core: vk::PhysicalDeviceFeatures::default().shader_int16(true).shader_storage_image_write_without_format(true),
+        f11: vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true),
+        f12: vk::PhysicalDeviceVulkan12Features::default().runtime_descriptor_array(true).shader_float16(true),
+        f13: vk::PhysicalDeviceVulkan13Features::default().private_data(true),
+    };
+    let mut needs = DeviceNeeds::default();
+    let mut core = vk::PhysicalDeviceFeatures::default().robust_buffer_access(true);
+    let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+    UpscalerFeatures::apply(&needs, &mut core, &mut f11, &mut f12, &mut f13);
+    assert_eq!(f12.runtime_descriptor_array, vk::FALSE);
+    assert_eq!(f13.private_data, vk::FALSE);
+
+    needs.features = ["shaderInt16", "shaderStorageImageWriteWithoutFormat", "storageBuffer16BitAccess", "runtimeDescriptorArray", "privateData"]
+        .map(str::to_owned).into();
+    supported.validate(&needs).unwrap();
+    UpscalerFeatures::apply(&needs, &mut core, &mut f11, &mut f12, &mut f13);
+    assert_eq!(core.shader_int16, vk::TRUE);
+    assert_eq!(core.shader_storage_image_write_without_format, vk::TRUE);
+    assert_eq!(f11.storage_buffer16_bit_access, vk::TRUE);
+    assert_eq!(f12.runtime_descriptor_array, vk::TRUE);
+    assert_eq!(f13.private_data, vk::TRUE);
+    assert_eq!(core.robust_buffer_access, vk::TRUE);
+    assert_eq!(f12.timeline_semaphore, vk::TRUE);
+    assert_eq!(f13.dynamic_rendering, vk::TRUE);
+    assert_eq!(f12.shader_float16, vk::FALSE);
+
+    needs.features.push("subgroupSizeControl".into());
+    assert_eq!(supported.validate(&needs).unwrap_err(), "native_device_feature_missing: subgroupSizeControl");
+    needs.features.pop();
+    needs.features.push("unknownFeature".into());
+    assert_eq!(supported.validate(&needs).unwrap_err(), "native_device_feature_unknown: unknownFeature");
+}
+
+#[test]
+fn pc8_sdk_extensions_require_the_adapters_exact_offer() {
+    let mut needs = DeviceNeeds { mutable_descriptor: true, ..DeviceNeeds::default() };
+    assert!(check_upscaler_extensions(&needs, |_| true).unwrap_err().starts_with("native_device_extension_missing:"));
+    for extension in [c"VK_EXT_mutable_descriptor_type", c"VK_VALVE_mutable_descriptor_type"] {
+        needs.extensions = vec![extension.to_owned()];
+        assert!(check_upscaler_extensions(&needs, |name| name == extension).unwrap());
+        assert!(check_upscaler_extensions(&needs, |_| false).unwrap_err().starts_with("native_device_extension_missing:"));
+    }
+    needs.extensions.push(ash::ext::buffer_device_address::NAME.to_owned());
+    assert!(check_upscaler_extensions(&needs, |_| true).unwrap_err().starts_with("native_device_extension_incompatible:"));
+}
+
+/// The caller filters optional SDKs against the loader's offer before returning
+/// their instance requirements. The callback must not start a Vulkan context.
+pub(crate) fn select_native_adapter(
+    instance_extensions: impl FnOnce(&[vk::ExtensionProperties]) -> Vec<CString>,
+) -> Result<SelectedAdapter, String> {
+    let _one = INIT_ONE.lock();
+    if CTX.get().is_some() {
+        return Err("native_device_already_created".into());
+    }
+    select_adapter(instance_extensions)
+}
+
+fn select_adapter(
+    instance_extensions: impl FnOnce(&[vk::ExtensionProperties]) -> Vec<CString>,
+) -> Result<SelectedAdapter, String> {
     unsafe {
         init_stage(0);
         // DS_VK_VALIDATION without a layer path of its own: the project's
@@ -976,25 +1145,28 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         if validation || labels_on {
             exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
-        // Explicit native requests consume U's declaration. The legacy
-        // startup still asks its SDKs for their instance requirements.
-        let up_inst = if native_needs.is_none() { crate::gpu::upscale::instance_extensions(&inst_exts) } else { Vec::new() };
+        let up_inst = instance_extensions(&inst_exts);
         for e in &up_inst {
+            if !inst_has(e) {
+                return Err(format!("native_instance_extension_missing: {}", e.to_string_lossy()));
+            }
             if !exts.iter().any(|&x| CStr::from_ptr(x) == e.as_c_str()) {
                 exts.push(e.as_ptr());
             }
         }
         let ici = vk::InstanceCreateInfo::default().application_info(&app).enabled_layer_names(&layers).enabled_extension_names(&exts);
         let instance = entry.create_instance(&ici, None).map_err(|e| format!("vkCreateInstance: {e}"))?;
+        let mut startup = StartupInstance { entry, instance, messenger: None, retained: false };
+        let instance = &startup.instance;
         init_stage(2);
         if validation {
-            let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            let du = ash::ext::debug_utils::Instance::new(&startup.entry, instance);
             let mci = vk::DebugUtilsMessengerCreateInfoEXT::default()
                 .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING)
                 .message_type(vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION | vk::DebugUtilsMessageTypeFlagsEXT::GENERAL)
                 .pfn_user_callback(Some(debug_cb));
-            if du.create_debug_utils_messenger(&mci, None).is_ok() {
-                VALIDATION_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(messenger) = du.create_debug_utils_messenger(&mci, None) {
+                startup.messenger = Some((du, messenger));
             }
         }
         // Pick a device (`offer::pick`, decided only by what each device reports): one that lacks nothing the engine needs
@@ -1008,7 +1180,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         let mut offers = Vec::new();
         let mut seen = Vec::new();
         for (index, &pd) in pdevs.iter().enumerate() {
-            let mut report = crate::gpu::offer::Report::query(&instance, pd);
+            let mut report = crate::gpu::offer::Report::query(instance, pd);
             // (`DS_OFFER_WITHHOLD`: names of facts the report is cleared of before any decision reads it: a test of the fallbacks.)
             crate::gpu::offer_modes::withhold(&mut report, crate::gpu::offer_modes::withheld());
             let offer = crate::gpu::offer::Offer::from_report(report);
@@ -1035,12 +1207,50 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         let explicit = std::env::var("DS_VK_DEVICE").ok().and_then(|v| v.trim().parse::<usize>().ok());
         let picked = crate::gpu::offer::pick(&offers, explicit)?;
         let pdev = pdevs[picked.index];
-        let offer: &'static crate::gpu::offer::Offer = crate::gpu::offer::set(offers.swap_remove(picked.index));
+        let offer = offers.swap_remove(picked.index);
         crate::info!("Vulkan device taken: index {} ({}): {}", picked.index, offer.report.name, picked.why);
         let lacks = offer.lacks();
         if !lacks.is_empty() {
             return Err(format!("the Vulkan device {} ({}) lacks what the engine needs: {} (DS_VK_DEVICE=<index> takes another of the listed devices)", picked.index, offer.report.name, lacks.join(", ")));
         }
+        Ok(SelectedAdapter {
+            startup, physical: pdev, offer, surface_caps2, colorspaces, validation, labels_on,
+        })
+    }
+}
+
+fn init_inner<P: rdna::seal::EvaluationPolicy>(
+    cp_queue: &mut rdna::seal::Evaluation<'_, P>,
+    native_needs: Option<&DeviceNeeds>,
+    selected: SelectedAdapter,
+) -> Result<(), String> {
+    let SelectedAdapter { mut startup, physical: pdev, offer, surface_caps2, colorspaces, validation, labels_on } = selected;
+    let instance = &startup.instance;
+    let entry = &startup.entry;
+    unsafe {
+        let dev_exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+        let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+        let up_dev = native_needs.cloned().unwrap_or_else(|| crate::gpu::upscale::device_needs(instance, pdev));
+        let wants_mutable = check_upscaler_extensions(&up_dev, dev_has)?;
+        let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
+        let mut up_supported = UpscalerFeatures::default();
+        if wants_mutable || !up_dev.features.is_empty() {
+            let mut supported = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut up_supported.f11)
+                .push_next(&mut up_supported.f12)
+                .push_next(&mut up_supported.f13);
+            if wants_mutable {
+                supported = supported.push_next(&mut mutable);
+            }
+            instance.get_physical_device_features2(pdev, &mut supported);
+            up_supported.core = supported.features;
+            if wants_mutable && mutable.mutable_descriptor_type == vk::FALSE {
+                return Err("native_device_feature_missing: mutableDescriptorType".into());
+            }
+            up_supported.validate(&up_dev)?;
+            mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(wants_mutable);
+        }
+        let offer = crate::gpu::offer::set(offer);
         let queue_family_properties = instance.get_physical_device_queue_family_properties(pdev);
         let qf = match decide_cp_queue_family(&queue_family_properties, cp_queue) {
             Ok(family) => family,
@@ -1133,8 +1343,6 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         }
         // Exclusive fullscreen under the application's control, and borderless windows the
         // driver may not turn into exclusive mode (`present`); HDR metadata for HDR10 output.
-        let dev_exts = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
-        let dev_has = |n: &CStr| dev_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
         let has_fse = surface_caps2 && dev_has(ash::ext::full_screen_exclusive::NAME) && std::env::var("DS_NO_FSE").is_err();
         if has_fse {
             dexts.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
@@ -1161,18 +1369,6 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         let has_hdr_meta = colorspaces && dev_has(ash::ext::hdr_metadata::NAME);
         if has_hdr_meta {
             dexts.push(ash::ext::hdr_metadata::NAME.as_ptr());
-        }
-        // The upscalers' device extensions and features (`super::upscale`).
-        let up_dev = native_needs.cloned().unwrap_or_else(|| crate::gpu::upscale::device_needs(&instance, pdev));
-        for name in &up_dev.extensions {
-            if !dev_has(name) {
-                return Err(format!("native_device_extension_missing: {}", name.to_string_lossy()));
-            }
-        }
-        for e in &up_dev.extensions {
-            if !dexts.iter().any(|&x| CStr::from_ptr(x) == e.as_c_str()) {
-                dexts.push(e.as_ptr());
-            }
         }
         let memory_budget = instance
             .enumerate_device_extension_properties(pdev)
@@ -1740,24 +1936,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
-        let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default();
-        if up_dev.mutable_descriptor || !up_dev.features.is_empty() {
-            let mut supported11 = vk::PhysicalDeviceVulkan11Features::default();
-            let mut supported12 = vk::PhysicalDeviceVulkan12Features::default();
-            let mut supported13 = vk::PhysicalDeviceVulkan13Features::default();
-            let mut supported = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut supported11).push_next(&mut supported12).push_next(&mut supported13);
-            let mutable_enabled = up_dev.mutable_descriptor && dexts.iter().any(|&ext| {
-                matches!(CStr::from_ptr(ext).to_bytes(), b"VK_EXT_mutable_descriptor_type" | b"VK_VALVE_mutable_descriptor_type")
-            });
-            if mutable_enabled { supported = supported.push_next(&mut mutable); }
-            instance.get_physical_device_features2(pdev, &mut supported);
-            let mut supported_core = supported.features;
-            up_dev.verify(&mut supported_core, &mut supported11, &mut supported12, &mut supported13,
-                mutable_enabled && mutable.mutable_descriptor_type != 0,
-                |name| dexts.iter().any(|&ext| CStr::from_ptr(ext) == name))?;
-            crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
-        }
+        UpscalerFeatures::apply(&up_dev, &mut features, &mut f11, &mut f12, &mut f13);
         // The shader-object device: the tools' (`tool`), the live native frame's (`DS_NATIVE_FRAME=1` with `DS_NATIVE_STORE`,
         // whatever the old native_pass level is) or the old native_pass store's (`old_route`).
         let live_frame = !tool && crate::gpu::native_frame::live_device_wanted();
@@ -1774,6 +1953,12 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         let has_objects = direct_features.is_some();
         if let Some(enabled) = &direct_features {
             enabled.add_extensions(&mut dexts);
+        }
+        // Add SDK names after the engine's extensions so there are no duplicates.
+        for extension in &up_dev.extensions {
+            if !dexts.iter().any(|&name| CStr::from_ptr(name) == extension.as_c_str()) {
+                dexts.push(extension.as_ptr());
+            }
         }
         let pb_internal_off = pbins && std::env::var("DS_PB_NO_INTERNAL").ok().as_deref() == Some("1");
         if pbins {
@@ -1793,7 +1978,7 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
                 f11: &mut f11,
                 f12: &mut f12,
                 f13: &mut f13,
-                mutable: up_dev.mutable_descriptor.then_some(&mut mutable),
+                mutable: wants_mutable.then_some(&mut mutable),
                 r2: has_robust2.then_some(&mut r2),
                 present: has_pw.then_some((&mut pid_f, &mut pw_f)),
                 bary: barycentric.then_some(&mut bary),
@@ -1823,6 +2008,8 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
         }
         init_stage(3);
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
+        startup.retained = true;
+        VALIDATION_ON.store(startup.messenger.is_some(), Ordering::Relaxed);
         let mem_props = instance.get_physical_device_memory_properties(pdev);
         let cp_memory_types = cp_memory_type_mask(&mem_props, &dci);
         crate::gpu::offer::set_shader_offer(offer, &features, &f12, |name| {
@@ -2001,8 +2188,8 @@ fn init_inner<P: rdna::seal::EvaluationPolicy>(
             compute,
             g_progress,
             g_count: AtomicU64::new(0),
-            entry,
-            instance,
+            entry: entry.clone(),
+            instance: instance.clone(),
             pdev,
             device,
             queue: Mutex::new(queue),

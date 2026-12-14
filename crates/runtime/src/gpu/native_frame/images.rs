@@ -1595,6 +1595,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 impl<D: ImageDiagnostics> NativeImages<D> {
     /// `ImageStore::mark_written_cover`; `handoff` false is the write that only unproves its partners (a test of that rule).
     pub(super) fn mark_written_cover_with(&mut self, base: u64, lo: u32, hi: u32, layers: (u32, u32), must: Must, handoff: bool) {
+        self.note_depth_gpu_write(base, lo, hi, layers);
         self.stand.epoch += 1;
         // A write that overwrote every texel of the cells it names (a clear, a whole cover) put those cells' bytes in the surface's image: a
         // partner over them is owed them. A write of part of a cell leaves the rest of its bytes to whoever held them: today's mark.

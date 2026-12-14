@@ -7740,8 +7740,31 @@ impl LiveCp for LiveQueue {
                     return None;
                 }
             }
-        } else {
+        } else if surface.is_some() {
             presenter.prepare(surface, info, &mut *rec, &self.shared.leaf).ok()?
+        } else {
+            // No engine image holds the display address (N8): under carry the store makes the picture from the game's display memory by the
+            // registered size, pitch and tiling (`display_pick`), or answers Unmapped (black) / NoImage (strict: today's `prepare(None)`).
+            let picked = {
+                let arena = QueueArena::new(&self.shared.arena, &self.spine, self.slot);
+                let mut sink = LiveHoles::new(self.holes.clone());
+                let mut io = Io { arena: &arena, rec: &mut *rec, holes: &mut sink };
+                let mut g = self.shared.lock_images();
+                match &mut g.0 {
+                    StoredImages::Native(n) => n.display_pick(&mut io, &super::images::display_memory::DisplayBuffer::registered(info)),
+                    _ => Ok(super::images::display_memory::Picked::NoImage),
+                }
+            };
+            match picked {
+                Ok(super::images::display_memory::Picked::Surface { surface, at, from }) => presenter.prepare_picked(surface, at, from, info, &mut *rec, &self.shared.leaf).ok()?,
+                Ok(super::images::display_memory::Picked::Unmapped) => presenter.prepare_unmapped(info, &mut *rec, &self.shared.leaf).ok()?,
+                Ok(super::images::display_memory::Picked::NoImage) => presenter.prepare(None, info, &mut *rec, &self.shared.leaf).ok()?,
+                Err(why) => {
+                    super::livepresent::note_display_unproven();
+                    self.holes.lock().note(why, 1);
+                    return None;
+                }
+            }
         };
         if let Some(id) = ticket.validation_copy() {
             let effect = super::submit::Effect::PresentCopy { id, recording: rec.recording() };

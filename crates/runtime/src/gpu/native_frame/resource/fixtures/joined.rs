@@ -272,8 +272,8 @@ fn recorded_worker() {
     let store =
         PathBuf::from(std::env::var_os("RPERF_JOINED_STORE").expect("prepared live shader store"));
     assert!(store.is_dir(), "missing prepared shader store");
-    let inputs = Inputs::open(case, &saves);
-    let evidence = session::replay(&inputs, &mut phases);
+    let mut inputs = Inputs::open(case, &saves);
+    let evidence = session::replay(&mut inputs, &mut phases);
     phases.replay(None, "check recorded evidence");
     proof::check(&inputs, &evidence);
     phases.replay(None, "proof complete");

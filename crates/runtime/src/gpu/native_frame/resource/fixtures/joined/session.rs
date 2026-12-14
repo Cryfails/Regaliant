@@ -300,8 +300,9 @@ impl Engine for LiveEngine {
     }
 }
 
-pub(super) fn replay(inputs: &Inputs, phases: &mut Phases) -> Replay {
-    let save = &inputs.save;
+pub(super) fn replay(inputs: &mut Inputs, phases: &mut Phases) -> Replay {
+    let held_save = inputs.save.clone();
+    let save = &held_save;
     let pictures = inputs.case.pictures();
     phases.startup("initialize guest space and Vulkan");
     if !pictures {
@@ -365,6 +366,8 @@ pub(super) fn replay(inputs: &Inputs, phases: &mut Phases) -> Replay {
     };
     phases.startup("load recorded memory changes");
     let mut carry = Carry::new(save.clone()).expect("load recorded CPU and backing changes");
+    // The contents from before the capture close here, before the first game submission: no later hold, retry or address reuse reopens them.
+    inputs.initial.seal();
     phases.replay(None, "startup complete");
     let _monitor = QueueMonitor::start(engine.host.clone(), engine.spine.clone());
     let mut written = Vec::new();

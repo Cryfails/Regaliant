@@ -112,9 +112,11 @@ fn run(mailbox: Arc<Mailbox>, wake_pacer: &crate::thread::Waker) {
             continue;
         }
         let start = Instant::now();
-        // L4: a flip the live engine copied the display buffer for shows that native image; a flip it made no picture for (nothing wrote the
-        // display surface, `present_not_written`) shows the last native picture again; with no native picture yet, and without a live engine,
-        // the flip is the hue clear as before.
+        // L4: a flip the live engine copied the display buffer for shows that native image; a flip with a display address no command wrote and
+        // no image held carries a ticket too: the game's memory there made into an image (counted apart as `presented_from_memory`), or, where
+        // the address is not mapped at all, black (`display_unmapped`, `presented_unwritten_black`), so a run tells either from a game image;
+        // a flip it made no picture for (no display address or size, a refused copy) shows the last native picture again;
+        // with no native picture yet, and without a live engine, the flip is the hue clear as before.
         let (kind, source) = window_source(&flip, state.last.as_ref());
         let event = validation::ENABLED.then(|| flip.window_event(source));
         let ok = if let Some(t) = flip.ticket.take() {
@@ -160,7 +162,16 @@ fn run(mailbox: Arc<Mailbox>, wake_pacer: &crate::thread::Waker) {
 fn window_source(flip: &Flip, last: Option<&Ticket>) -> (livepresent::Shown, WindowSource) {
     use livepresent::Shown;
     if let Some(ticket) = &flip.ticket {
-        return (Shown::NewPicture, ticket.validation_copy().map_or(WindowSource::Untracked, WindowSource::Fresh));
+        // A black ticket and a picture made from guest memory are fresh copies for the window's record, but not game-drawn images for the counters
+        // (`presented_unwritten_black`, `presented_from_memory`, apart from `presented_new_picture`).
+        let shown = if ticket.is_unwritten() {
+            Shown::UnwrittenBlack
+        } else if ticket.is_from_memory() {
+            Shown::FromMemory
+        } else {
+            Shown::NewPicture
+        };
+        return (shown, ticket.validation_copy().map_or(WindowSource::Untracked, WindowSource::Fresh));
     }
     let Some(last) = last else { return (Shown::HueClear, WindowSource::Diagnostic) };
     match last.validation_copy() {
@@ -175,6 +186,66 @@ fn remember(last: &mut Option<Ticket>, ticket: Ticket, queued: bool) {
         // Keep the accepted copy leased for a possible repeat.
         *last = Some(ticket);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w8_a_black_ticket_is_counted_apart_from_a_game_picture_and_a_repeat_of_it_is_a_repeat() {
+    use livepresent::Shown;
+    let mailbox = Arc::new(Mailbox::new());
+    let sink = PresentSink::new(mailbox.clone());
+    let (black_info, black) = livepresent::tests::record_black_ticket();
+    let [(game_info, game), _, _] = livepresent::tests::record_three_display_tickets();
+    let post = |info: super::effects::FlipInfo, ticket| {
+        sink.flip_with(info.display_ordinal, info.address, info.width, info.height, info.pixel_format as u32, Some(ticket));
+    };
+    post(black_info, black.clone());
+    let flip = mailbox.take().unwrap();
+    assert_eq!(window_source(&flip, None).0, Shown::UnwrittenBlack);
+    post(game_info, game);
+    let flip = mailbox.take().unwrap();
+    assert_eq!(window_source(&flip, None).0, Shown::NewPicture, "a game picture is still a new picture");
+    // A flip with no ticket after the black one repeats it (the worker's last picture), as it repeats any picture.
+    sink.flip(3, black_info.address, black_info.width, black_info.height, black_info.pixel_format as u32);
+    let again = mailbox.take().unwrap();
+    assert_eq!(window_source(&again, Some(&black)).0, Shown::RefusedRepeat);
+    // The counters keep it apart: the row has its own token for it (process-wide counters: other tests may add too, so only a rise is checked).
+    let token = || livepresent::row().split(' ').find_map(|t| t.strip_prefix("presented_unwritten_black=")?.parse::<u64>().ok()).unwrap();
+    let before = token();
+    livepresent::note_shown(Shown::UnwrittenBlack, true);
+    assert!(token() > before);
+}
+
+#[cfg(test)]
+#[test]
+fn w8_a_memory_ticket_is_counted_apart_from_a_game_picture_and_from_black_and_a_repeat_of_it_is_a_repeat() {
+    use livepresent::Shown;
+    let mailbox = Arc::new(Mailbox::new());
+    let sink = PresentSink::new(mailbox.clone());
+    let (memory_info, memory) = livepresent::tests::record_memory_ticket();
+    let (black_info, black) = livepresent::tests::record_black_ticket();
+    let [(game_info, game), _, _] = livepresent::tests::record_three_display_tickets();
+    let post = |info: super::effects::FlipInfo, ticket| {
+        sink.flip_with(info.display_ordinal, info.address, info.width, info.height, info.pixel_format as u32, Some(ticket));
+    };
+    post(memory_info, memory.clone());
+    let flip = mailbox.take().unwrap();
+    assert_eq!(window_source(&flip, None).0, Shown::FromMemory, "memory contents are not a game-drawn picture");
+    post(black_info, black);
+    let flip = mailbox.take().unwrap();
+    assert_eq!(window_source(&flip, None).0, Shown::UnwrittenBlack, "and not black either");
+    post(game_info, game);
+    let flip = mailbox.take().unwrap();
+    assert_eq!(window_source(&flip, None).0, Shown::NewPicture);
+    // A flip with no ticket after the memory one repeats it, as it repeats any picture.
+    sink.flip(4, memory_info.address, memory_info.width, memory_info.height, memory_info.pixel_format as u32);
+    let again = mailbox.take().unwrap();
+    assert_eq!(window_source(&again, Some(&memory)).0, Shown::RefusedRepeat);
+    // The row has its own token (process-wide counters: other tests may add too, so only a rise is checked).
+    let token = || livepresent::row().split(' ').find_map(|t| t.strip_prefix("presented_from_memory=")?.parse::<u64>().ok()).unwrap();
+    let before = token();
+    livepresent::note_shown(Shown::FromMemory, true);
+    assert!(token() > before);
 }
 
 #[cfg(test)]

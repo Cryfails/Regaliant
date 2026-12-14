@@ -4504,7 +4504,7 @@ fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], 
     }
     let g = Graph { nodes, kids, succ, exits, pre, size, order };
     let top = g.kids[root].clone();
-    emit_tree(tr, code, starts, loops, &g, top, None, 0)
+    emit_tree(tr, code, starts, loops, &g, top, None, 0, inside.is_some())
 }
 
 /// Nodes `list` (siblings in address order) of `emit_nested`, each with
@@ -4514,7 +4514,7 @@ fn emit_nested(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], 
 /// (no exits, no loops, every edge of the parent and of the earlier
 /// siblings' subtrees into those or to it) runs without a guard: the next
 /// address is certainly its own there.
-fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32) -> R<()> {
+fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g: &Graph, list: Vec<usize>, parent: Option<usize>, depth: u32, in_loop: bool) -> R<()> {
     // The parent's region so far: its members, their edges leaving it, and
     // whether one may exit.
     let mut members: crate::HashSet<usize> = crate::HashSet::default();
@@ -4554,11 +4554,22 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
         }
         let s = node.start;
         let end = starts.get(node.lo + 1).copied().unwrap_or(u32::MAX);
-        let nested = depth < max_nest() && nest_upto_take(!g.kids[k].is_empty());
+        // (A guarded node does not nest its dominated nodes where one is a loop and loops nest
+        // there, the node inside a loop or that loop holding one: they follow its region. AMD's
+        // compiler of driver 26.10.2 (RDNA2) crashes on such a loop inside a guarded region,
+        // every runtime lighting pass's form, 2026-12-14. A lone loop, or one under a node that
+        // runs unguarded, compiles.)
+        let loop_kid = !certain
+            && g.kids[k].iter().any(|&c| {
+                let n = &g.nodes[c];
+                let span_end = starts.get(n.hi).copied().unwrap_or(u32::MAX);
+                n.header.is_some() && (in_loop || loops.iter().any(|&(h, _)| h > n.start && h < span_end))
+            });
+        let nested = depth < max_nest() && !loop_kid && nest_upto_take(!g.kids[k].is_empty());
         if certain {
             emit_block_body(tr, code, s, end)?;
             if nested && !g.kids[k].is_empty() {
-                emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+                emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1, in_loop)?;
             } else {
                 for &c in g.kids[k].iter().rev() {
                     queue.push_front(c);
@@ -4575,7 +4586,7 @@ fn emit_tree(tr: &mut T, code: &[Inst], starts: &[u32], loops: &[(u32, u32)], g:
         e(tr.b.begin_block(Some(body)))?;
         emit_block_body(tr, code, s, end)?;
         if nested && !g.kids[k].is_empty() {
-            emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1)?;
+            emit_tree(tr, code, starts, loops, g, g.kids[k].clone(), Some(k), depth + 1, in_loop)?;
         }
         ok(tr.b.branch(merge))?;
         e(tr.b.begin_block(Some(merge)))?;

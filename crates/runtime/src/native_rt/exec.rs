@@ -3829,9 +3829,12 @@ pub(crate) fn fill_wide() -> bool {
 }
 
 fn fill_skip_log(k: &crate::gpu::images::ImageKey, el: &FillElement, why: &str) {
+    // (The first 30, then at powers of two with the count: a player's session past its first
+    // minutes showed none, issue 61's log, 2026-12-14.)
     static N: AtomicU64 = AtomicU64::new(0);
-    if N.fetch_add(1, Ordering::Relaxed) < 30 {
-        crate::warn!("native exec: a fill kernel's fill over {:#x} {}x{}x{} {:?} left out: {why} (an element of {} bytes {:02x?}, stride {})", k.base, k.width, k.height, k.layers, k.format, el.size, &el.bytes[..el.size as usize], el.stride);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 30 || n.is_power_of_two() {
+        crate::warn!("native exec: a fill kernel's fill over {:#x} {}x{}x{} {:?} left out: {why} (an element of {} bytes {:02x?}, stride {}; {n} so far)", k.base, k.width, k.height, k.layers, k.format, el.size, &el.bytes[..el.size as usize], el.stride);
     }
 }
 

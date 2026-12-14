@@ -1,13 +1,14 @@
 use crate::gpu::{
     native_frame::{
         bindless::{Key, Purpose, Value},
-        compute::compare::selected_sampler,
+        bordertable::BorderSwizzle,
+        compute::compare::{active_depth_version, selected_sampler},
         images::{
             native_conversion,
             native_sampler::{self, SamplerSlots, SamplingView, TextureFiltering},
         },
         issue::seam::Surface,
-        resource::{BindingBackend, Comparison, DeviceProfile, ImageId, NativeSamplers, ShaderBackend},
+        resource::{BindingBackend, Comparison, DeviceProfile, Evidence, ImageId, NativeSamplers, ShaderBackend},
     },
     native_pass::{
         direct::work::{DeviceWork, Site},
@@ -15,7 +16,7 @@ use crate::gpu::{
     },
     vk as gvk,
 };
-use ash::vk;
+use ash::vk::{self, Handle};
 
 #[test]
 fn q_asset_rows_preserve_direct_upload_and_convert_channel_order() {
@@ -88,6 +89,95 @@ const DEPTH_LAYOUT: vk::ImageLayout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
 const MAP: [vk::ComponentSwizzle; 4] = [vk::ComponentSwizzle::IDENTITY; 4];
 const LESS: u32 = 1 << 12;
 const ALWAYS: u32 = 7 << 12;
+const LAYERS: u32 = 4;
+const SAMPLE_CASES: usize = 6;
+
+#[test]
+fn q_streaming_feedback_uses_selected_image_and_sampler() {
+    use crate::gpu::{
+        desc::Tsharp,
+        native_frame::lodfeed::{ResForm, StageLod, tsharp_info},
+    };
+    use rdna::translate::lodfeed::info_word;
+    use vk::ComponentSwizzle as C;
+
+    let caps = SamplerCaps {
+        mirror_once: false,
+        max_lod_bias: 4.0,
+        max_anisotropy: 1.0,
+        anisotropy: false,
+        non_seamless: false,
+    };
+    let texture = |address: u32, base: u32, last: u32, min: u32, perf: u32, dst: u32, bank: Option<u32>| [
+        address >> 8,
+        (min << 8) | (3 << 30),
+        (31 << 14) | 15,
+        (9 << 28) | (last << 16) | (base << 12) | dst,
+        0,
+        (last << 4) | (perf << 20) | (u32::from(bank.is_some()) << 25),
+        bank.unwrap_or(0),
+        0,
+    ];
+    let view = |id: u64, format, mapping| SamplingView {
+        image: ImageId { logical: id << 12, incarnation: 1 },
+        surface: Surface {
+            base: id << 12,
+            image: vk::Image::from_raw(id),
+            view: vk::ImageView::from_raw(id),
+            format,
+            extent: vk::Extent3D { width: 64, height: 32, depth: 1 },
+            aspect: vk::ImageAspectFlags::COLOR,
+            image_aspect: vk::ImageAspectFlags::COLOR,
+        },
+        mapping,
+        ty: vk::ImageViewType::TYPE_2D,
+        samples: vk::SampleCountFlags::TYPE_1,
+        features: vk::FormatFeatureFlags2::SAMPLED_IMAGE,
+        border_swizzle: true,
+    };
+    let image_a = texture(0x1000, 1, 3, 0x100, 0, 0xf2e, Some(19));
+    let image_b = texture(0x2000, 2, 5, 0x620, 7, 0xb27, Some(47));
+    let uncounted = texture(0x3000, 0, 0, 0, 0, 0xfac, None);
+    let view_a = view(1, vk::Format::R8G8B8A8_SRGB, [C::B, C::G, C::R, C::A]);
+    let view_b = view(2, vk::Format::R8G8B8A8_UINT, [C::A, C::R, C::R, C::G]);
+    let ordinary = view(3, vk::Format::R8G8B8A8_UNORM, MAP);
+
+    let form = ResForm { handled: true, chain: true, image_used: true };
+    let select = |image: &[u32; 8], words, view, swizzle| {
+        (
+            tsharp_info(&Tsharp::decode(image), &form, StageLod::On),
+            native_sampler::prepare_selected_sampler(
+                image, words, view, false, caps, SampleUses::default(), swizzle,
+            ).unwrap(),
+        )
+    };
+    let sampler_a = [6, 0xf00 << 12, (1 << 26) | (8 << 14), 1 << 30];
+    let sampler_b = [6, 0xf00 << 12, (1 << 26) | (4 << 14), 1 << 30];
+    let old = select(&uncounted, [0, 0, 1 << 26, 0], ordinary, BorderSwizzle::Sampler);
+    let (info_a, a) = select(&image_a, sampler_a, view_a, BorderSwizzle::Sampler);
+    let (info_b, b) = select(&image_b, sampler_b, view_b, BorderSwizzle::Sampler);
+
+    assert_eq!(info_a, (info_word(19, 1, 3, 0x100), None));
+    assert_eq!(info_b, (info_word(47, 2, 4, 0x620), None));
+    assert_eq!(a.border, Some((0xf2e, true)));
+    assert_eq!(b.border, Some((0x1b27, false)));
+    assert_eq!((a.key.words[5], b.key.words[5]), (1, 8));
+    assert_eq!((a.key.words[7], b.key.words[7]), (0, 3 * 256));
+    assert_eq!(a.feedback[0], 0.0f32.to_bits());
+    assert_eq!(b.feedback[0], 0.25f32.to_bits());
+    assert_eq!(b.feedback[1..3], [3.0f32.to_bits(); 2]);
+
+    let (_, shader) = select(&image_b, sampler_b, view_b, BorderSwizzle::Unsupported);
+    assert_eq!(shader.shader_mapping, Some(view_b.mapping));
+    assert_eq!(shader.border, Some((0x1fac, false)));
+    assert_eq!(shader.feedback, b.feedback);
+    let (_, from_image) = select(&image_b, sampler_b, view_b, BorderSwizzle::Image);
+    assert_eq!(from_image.border, shader.border);
+    assert_eq!(from_image.shader_mapping, None);
+    assert_eq!(old.0, (0, None));
+    assert_eq!(old.1.key, Key::ssharp(&[0, 0, 1 << 26, 0], false, None));
+    assert_eq!(select(&uncounted, [0, 0, 1 << 26, 0], ordinary, BorderSwizzle::Sampler), old);
+}
 
 struct DepthView {
     surface: Surface,
@@ -109,7 +199,7 @@ impl DepthView {
                         .format(TEST_FORMAT)
                         .extent(extent)
                         .mip_levels(1)
-                        .array_layers(1)
+                        .array_layers(LAYERS)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .usage(usage),
                     None,
@@ -130,7 +220,7 @@ impl DepthView {
                 .create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
                         .format(TEST_FORMAT)
                         .subresource_range(depth_range()),
                     None,
@@ -167,12 +257,12 @@ fn depth_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::DEPTH)
         .level_count(1)
-        .layer_count(1)
+        .layer_count(LAYERS)
 }
 
-/// Actual depth comparison using the ordinary/comparison forms supplied by Q.
-/// A compute writer stores the S# compare word and view selector. This uses fixed
-/// descriptor sets to isolate Q from I/T/W's production lookup and guard.
+/// Gather all four layers using Q's ordinary and comparison forms. The writer
+/// also varies comparison mode and image selection. I/S add the original mask
+/// and companion shaders and their ordered inputs. I/T/W add dynamic lookup.
 #[test]
 fn gap_gpu_comparison_sampler() {
     let _device = crate::mem::test_state::DEVICE.lock();
@@ -201,6 +291,11 @@ fn gap_gpu_comparison_sampler() {
     let first = DepthView::new(0x1000);
     let second = DepthView::new(0x2000);
     let id = |surface: Surface| ImageId { logical: surface.base, incarnation: 1 };
+    assert_eq!(
+        active_depth_version(id(first.surface), first.surface, Evidence::Missing("read_before_write"))
+            .err(),
+        Some("read_before_write"),
+    );
     let mut samplers = Vec::new();
     let cases = [(LESS, first.surface), (ALWAYS, first.surface), (LESS, second.surface)];
     let bindings_for_case = cases.map(|(compare, surface)| {
@@ -216,7 +311,7 @@ fn gap_gpu_comparison_sampler() {
                 image: id(surface),
                 surface,
                 mapping: MAP,
-                ty: vk::ImageViewType::TYPE_2D,
+                ty: vk::ImageViewType::TYPE_2D_ARRAY,
                 samples: vk::SampleCountFlags::TYPE_1,
                 features: feature.optimal_tiling_features,
                 border_swizzle: false,
@@ -267,16 +362,17 @@ fn gap_gpu_comparison_sampler() {
     }
     drop((first, second));
     assert_eq!(gvk::VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed), errors);
-    assert_eq!(result, [[0.0, 0.25], [1.0, 0.25], [1.0, 0.25]]);
+    assert_eq!(result, [[0.0, 0.25], [4.0, 0.25], [0.0, 0.25], [4.0, 0.25], [4.0, 0.25], [4.0, 0.25]]);
 }
 
 fn sample_on_device(
     c: &gvk::Ctx,
     images: &[(vk::Sampler, vk::ImageView); 4],
     depths: [&DepthView; 2],
-) -> [[f32; 2]; 3] {
+) -> [[f32; 2]; SAMPLE_CASES] {
     use vk::{AccessFlags2 as Access, PipelineStageFlags2 as Stage};
-    const SIZE: u64 = 12 * 4;
+    const INPUT_WORDS: usize = SAMPLE_CASES * 2;
+    const SIZE: u64 = (INPUT_WORDS * 2 * size_of::<u32>()) as u64;
     let d = &c.device;
     unsafe {
         let (buffer, memory, pointer) = c.host_buffer(SIZE, vk::BufferUsageFlags::STORAGE_BUFFER).unwrap();
@@ -377,7 +473,7 @@ fn sample_on_device(
             &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
         )
         .unwrap();
-        for (depth, value) in depths.into_iter().zip([0.25, 0.75]) {
+        for (depth, values) in depths.into_iter().zip([[0.25, 0.75, 0.25, 0.75], [0.75; 4]]) {
             let image = depth.surface.image;
             let transition = vk::ImageMemoryBarrier2::default()
                 .image(image)
@@ -390,13 +486,15 @@ fn sample_on_device(
                 .dst_stage_mask(Stage::CLEAR)
                 .dst_access_mask(Access::TRANSFER_WRITE)];
             d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&clear));
-            d.cmd_clear_depth_stencil_image(
-                cmd,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearDepthStencilValue { depth: value, stencil: 0 },
-                &[depth_range()],
-            );
+            for (layer, depth) in values.into_iter().enumerate() {
+                d.cmd_clear_depth_stencil_image(
+                    cmd,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearDepthStencilValue { depth, stencil: 0 },
+                    &[depth_range().base_array_layer(layer as u32).layer_count(1)],
+                );
+            }
             let sample = [transition
                 .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                 .new_layout(DEPTH_LAYOUT)
@@ -408,7 +506,7 @@ fn sample_on_device(
         }
         d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &sets, &[]);
         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipelines[0]);
-        d.cmd_dispatch(cmd, 3, 1, 1);
+        d.cmd_dispatch(cmd, SAMPLE_CASES as u32, 1, 1);
         let ready = [vk::MemoryBarrier2::default()
             .src_stage_mask(Stage::COMPUTE_SHADER)
             .src_access_mask(Access::SHADER_STORAGE_WRITE)
@@ -416,7 +514,7 @@ fn sample_on_device(
             .dst_access_mask(Access::SHADER_STORAGE_READ | Access::SHADER_STORAGE_WRITE)];
         d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&ready));
         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipelines[1]);
-        d.cmd_dispatch(cmd, 3, 1, 1);
+        d.cmd_dispatch(cmd, SAMPLE_CASES as u32, 1, 1);
         let done = [vk::MemoryBarrier2::default()
             .src_stage_mask(Stage::COMPUTE_SHADER)
             .src_access_mask(Access::SHADER_STORAGE_WRITE)
@@ -430,7 +528,7 @@ fn sample_on_device(
                 .unwrap();
             d.queue_wait_idle(*queue).unwrap();
         }
-        let values = std::slice::from_raw_parts(pointer.cast::<f32>().add(6), 6);
+        let values = std::slice::from_raw_parts(pointer.cast::<f32>().add(INPUT_WORDS), INPUT_WORDS);
         let result = std::array::from_fn(|i| [values[2 * i], values[2 * i + 1]]);
         d.destroy_command_pool(commands, None);
         for pipeline in pipelines {
@@ -461,7 +559,7 @@ fn sample_shader() -> Vec<u32> {
     let boolean = b.type_bool();
     let uint = b.type_int(32, 0);
     let float = b.type_float(32, None);
-    let v2 = b.type_vector(float, 2);
+    let v3 = b.type_vector(float, 3);
     let v4 = b.type_vector(float, 4);
     let v3u = b.type_vector(uint, 3);
     let pointer = b.type_pointer(None, StorageClass::Input, v3u);
@@ -478,7 +576,7 @@ fn sample_shader() -> Vec<u32> {
     b.decorate(buffer, Decoration::DescriptorSet, [O::LiteralBit32(0)]);
     b.decorate(buffer, Decoration::Binding, [O::LiteralBit32(4)]);
     let textures = [0, 1, 1, 1].map(|depth| {
-        let image = b.type_image(float, Dim::Dim2D, depth, 0, 0, 1, ImageFormat::Unknown, None);
+        let image = b.type_image(float, Dim::Dim2D, depth, 1, 0, 1, ImageFormat::Unknown, None);
         let sampled = b.type_sampled_image(image);
         let ptr = b.type_pointer(None, StorageClass::UniformConstant, sampled);
         (sampled, b.variable(ptr, None, StorageClass::UniformConstant, None))
@@ -487,9 +585,12 @@ fn sample_shader() -> Vec<u32> {
         b.decorate(var, Decoration::DescriptorSet, [O::LiteralBit32(0)]);
         b.decorate(var, Decoration::Binding, [O::LiteralBit32(binding as u32)]);
     }
-    let [zero, one, two, six, invalid] = [0, 1, 2, 6, u32::MAX].map(|n| b.constant_bit32(uint, n));
+    let [zero, one, two, four, five, output_base, invalid] =
+        [0, 1, 2, LAYERS, LAYERS + 1, (SAMPLE_CASES * 2) as u32, u32::MAX].map(|n| b.constant_bit32(uint, n));
     let half = b.constant_bit32(float, 0.5f32.to_bits());
     let lod = b.constant_bit32(float, 0);
+    let fone = b.constant_bit32(float, 1.0f32.to_bits());
+    let ones = b.constant_composite(v4, [fone; 4]);
     let fty = b.type_function(void, []);
     let less_word = b.constant_bit32(uint, LESS);
     let always_word = b.constant_bit32(uint, ALWAYS);
@@ -501,8 +602,8 @@ fn sample_shader() -> Vec<u32> {
     let next = b.i_add(uint, None, input, one).unwrap();
     let destination = b.access_chain(word_ptr, None, buffer, [zero, input]).unwrap();
     let image = b.access_chain(word_ptr, None, buffer, [zero, next]).unwrap();
-    let change_function = b.i_equal(boolean, None, x, one).unwrap();
-    let change_view = b.i_equal(boolean, None, x, two).unwrap();
+    let change_function = b.i_equal(boolean, None, x, four).unwrap();
+    let change_view = b.i_equal(boolean, None, x, five).unwrap();
     let word = b.select(uint, None, change_function, always_word, less_word).unwrap();
     let selected_view = b.select(uint, None, change_view, one, zero).unwrap();
     b.store(destination, word, None, []).unwrap();
@@ -522,8 +623,11 @@ fn sample_shader() -> Vec<u32> {
     let compare = b.load(uint, None, source, None, []).unwrap();
     let view = b.load(uint, None, view, None, []).unwrap();
     let selection = b.bitwise_or(uint, None, compare, view).unwrap();
-    let coord = b.composite_construct(v2, None, [half, half]).unwrap();
-    let output = b.i_add(uint, None, input, six).unwrap();
+    let layer = b.u_mod(uint, None, x, four).unwrap();
+    let layer = b.convert_u_to_f(float, None, layer).unwrap();
+    let coord = b.composite_construct(v3, None, [half, half, layer]).unwrap();
+    let ordinary_coord = b.composite_construct(v3, None, [half, half, lod]).unwrap();
+    let output = b.i_add(uint, None, input, output_base).unwrap();
     let compared = b.access_chain(word_ptr, None, buffer, [zero, output]).unwrap();
     let [merge, unexpected, less, always, other_view] = std::array::from_fn(|_| b.id());
     b.selection_merge(merge, SelectionControl::NONE).unwrap();
@@ -543,17 +647,8 @@ fn sample_shader() -> Vec<u32> {
     for ((ty, texture), branch) in textures[1..].iter().copied().zip([less, always, other_view]) {
         b.begin_block(Some(branch)).unwrap();
         let sampler = b.load(ty, None, texture, None, []).unwrap();
-        let result = b
-            .image_sample_dref_explicit_lod(
-                float,
-                None,
-                sampler,
-                coord,
-                half,
-                ImageOperands::LOD,
-                [O::IdRef(lod)],
-            )
-            .unwrap();
+        let gather = b.image_dref_gather(v4, None, sampler, coord, half, None, []).unwrap();
+        let result = b.dot(float, None, gather, ones).unwrap();
         let bits = b.bitcast(uint, None, result).unwrap();
         b.store(compared, bits, None, []).unwrap();
         b.branch(merge).unwrap();
@@ -562,7 +657,7 @@ fn sample_shader() -> Vec<u32> {
     let (ty, texture) = textures[0];
     let sampler = b.load(ty, None, texture, None, []).unwrap();
     let ordinary =
-        b.image_sample_explicit_lod(v4, None, sampler, coord, ImageOperands::LOD, [O::IdRef(lod)]).unwrap();
+        b.image_sample_explicit_lod(v4, None, sampler, ordinary_coord, ImageOperands::LOD, [O::IdRef(lod)]).unwrap();
     let value = b.composite_extract(float, None, ordinary, [0]).unwrap();
     let bits = b.bitcast(uint, None, value).unwrap();
     let output = b.i_add(uint, None, output, one).unwrap();

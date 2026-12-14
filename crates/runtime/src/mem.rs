@@ -516,8 +516,11 @@ fn storage_kind(storage: Storage) -> &'static str {
 }
 
 /// Return every other view of these proven runs in the same map snapshot.
-/// Owned allocations have one view. A Direct alias needs complete allocated
-/// backing, including the same physical offset, lifetime and exposure.
+/// Owned allocations have one view. Every other mapping of the physical bytes of a Direct run is a view, and every run it has there is
+/// an alias of the source, whatever its offset, length, contiguity, lifetime or exposure (n20xq item 1): a PC engine tracks aliased
+/// memory conservatively, so a write through one view cuts and blocks every view that can meet the bytes, and a read through another view
+/// waits on those writers. This is the same set `resolve::aliases_in_map` gives. The one refusal left is a record that contradicts the
+/// kernel's map: a view run that lies outside the physical bytes of the run it was found for, or a source that is not Direct but has views.
 pub(crate) fn resource_backing_aliases(generation: u64, runs: &[Backing]) -> Result<Vec<Backing>, &'static str> {
     // The refusal line is printed after the map lock is let go.
     use std::sync::atomic::Ordering::Acquire;
@@ -571,21 +574,32 @@ fn backing_aliases_locked(mem: &MemState, generation: u64, runs: &[Backing]) -> 
             let Storage::Direct(want) = clipped.storage else {
                 return Err(("resource_alias_unproven", Some(("mem.backing_aliases.owned_source", source, None))));
             };
-            let alias = mem.cpu_write_backing(view, map).map_err(|why| (why, None))?;
-            let Storage::Direct(got) = alias.storage else {
-                return Err(("resource_alias_unproven", Some(("mem.backing_aliases.view_not_direct", clipped, Some(alias)))));
-            };
-            if actual_direct_backing(got) != actual_direct_backing(want) {
-                return Err(("resource_alias_unproven", Some(("mem.backing_aliases.view_differs", clipped, Some(alias)))));
+            let end = checked_end(view).map_err(|why| (why, None))?;
+            // Every run the other mapping has over these physical bytes is an alias (split at the mapping's and the allocations' edges, as
+            // the map gives them), carried with the source's own mark and watch. A run of another lifetime or exposure is kept: it shares
+            // the bytes, so a write through one reaches the other.
+            let mut contradiction = None;
+            mem.visit_resource_backing(view.base, end, map, |alias, _| match alias.storage {
+                Storage::Direct(got) if inside_physical(want, got) => {
+                    aliases.push(Backing { mark: source.mark, watch: source.watch, ..alias });
+                }
+                _ => {
+                    contradiction.get_or_insert(alias);
+                }
+            });
+            if let Some(alias) = contradiction {
+                return Err(("resource_alias_unproven", Some(("mem.backing_aliases.view_outside_source", clipped, Some(alias)))));
             }
-            aliases.push(Backing { mark: source.mark, watch: source.watch, ..alias });
         }
     }
     Ok(aliases)
 }
 
-fn actual_direct_backing(run: BackingRun) -> (DirectBacking, bool) {
-    (run.backing, run.writer_protected)
+/// Whether the physical bytes of `got` lie inside those of `want`: the one fact a view run found for a source run must keep, whatever
+/// else differs. A run that does not is a record that contradicts the kernel's map.
+fn inside_physical(want: BackingRun, got: BackingRun) -> bool {
+    let end = |run: BackingRun| run.backing.physical.checked_add(run.backing.len);
+    got.backing.physical >= want.backing.physical && matches!((end(got), end(want)), (Some(g), Some(w)) if g <= w)
 }
 
 impl BackingRun {
@@ -6152,6 +6166,65 @@ mod tests {
         assert_eq!(backing_aliases_locked(&mem, 5, &[owned]).unwrap(), Vec::new());
         // A run of another map generation is a retake, not an alias refusal.
         assert_eq!(backing_aliases_locked(&mem, 6, &[first]).unwrap_err().0, "cpu_write_mapping_changed");
+    }
+
+    /// n20xq item 1: every mapping of the physical bytes of a Direct run is a view, and every run it has there is an alias, whatever its
+    /// offset, length, contiguity, lifetime or exposure. The source covers two allocations (two lifetimes and exposures); another view is
+    /// shifted by half a page and crosses from the first allocation into the second; a third is the first half page and the second half
+    /// page of the first allocation as two mappings far apart. None is refused, each run of a view is its own alias (split at the
+    /// allocation edge), and each alias keeps its own lifetime and exposure.
+    #[test]
+    fn n20xq_every_view_of_the_same_physical_bytes_is_an_alias_whatever_its_offset_or_contiguity() {
+        let base = MMAP_BASE;
+        let mut mem = MemState::for_test();
+        let (first, second) = (next_backing_lifetime(), next_backing_lifetime());
+        mem.dmem.insert(0, DmemBlock::test_image_allocation(PAGE, first, 0));
+        mem.dmem.insert(PAGE, DmemBlock::test_image_allocation(PAGE, second, 3));
+        let (a, b, c1, c2) = (base, base + 8 * PAGE, base + 16 * PAGE, base + 20 * PAGE);
+        mem.vmas.insert(a, vma_of(a, 2 * PAGE, VmaKind::Direct, PROT_GPU_READ, 0, 0, "a"));
+        mem.vmas.insert(b, vma_of(b, PAGE, VmaKind::Direct, PROT_GPU_READ, PAGE / 2, 0, "b"));
+        mem.vmas.insert(c1, vma_of(c1, PAGE / 2, VmaKind::Direct, PROT_GPU_READ, 0, 0, "c1"));
+        mem.vmas.insert(c2, vma_of(c2, PAGE / 2, VmaKind::Direct, PROT_GPU_READ, PAGE / 2, 0, "c2"));
+        let mut runs = Vec::new();
+        mem.visit_resource_backing(a, a + 2 * PAGE, MappingGeneration(5), |run, _| runs.push(run));
+        // The source is split at the allocation edge: one run for each lifetime.
+        assert_eq!(runs.len(), 2);
+        let direct = |run: &Backing| match run.storage { Storage::Direct(run) => run, Storage::Owned { .. } => panic!("direct") };
+        let of = |alias: &Backing| { let run = direct(alias); (run.guest, run.backing.physical, run.backing.len, run.backing.lifetime, run.backing.exposure) };
+        // The first allocation: the shifted view's first half page, and the two mappings of its halves.
+        let aliases = backing_aliases_locked(&mem, 5, &runs[..1]).unwrap();
+        assert_eq!(aliases.iter().map(of).collect::<Vec<_>>(), [
+            (b, PAGE / 2, PAGE / 2, first, 0),
+            (c1, 0, PAGE / 2, first, 0),
+            (c2, PAGE / 2, PAGE / 2, first, 0),
+        ]);
+        // The second allocation: the shifted view's second half page, which carries the second lifetime and exposure.
+        let aliases = backing_aliases_locked(&mem, 5, &runs[1..]).unwrap();
+        assert_eq!(aliases.iter().map(of).collect::<Vec<_>>(), [(b + PAGE / 2, PAGE, PAGE / 2, second, 3)]);
+        // Both runs together are the union, and every alias takes the source's mark and watch.
+        let all = backing_aliases_locked(&mem, 5, &runs).unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().all(|alias| alias.mark == runs[0].mark && alias.watch == runs[0].watch));
+        // Must change nothing: a run of another map generation is still a retake, and a run with no other view has no alias.
+        assert_eq!(backing_aliases_locked(&mem, 6, &runs).unwrap_err().0, "cpu_write_mapping_changed");
+        let lone = base + 40 * PAGE;
+        mem.vmas.insert(lone, vma_of(lone, PAGE, VmaKind::Direct, PROT_GPU_READ, 4 * PAGE, 0, "lone"));
+        mem.dmem.insert(4 * PAGE, DmemBlock::test_image_allocation(PAGE, next_backing_lifetime(), 0));
+        let run = mem.cpu_write_backing(GuestRange { base: lone, len: PAGE }, MappingGeneration(5)).unwrap();
+        assert_eq!(backing_aliases_locked(&mem, 5, &[run]).unwrap(), Vec::new());
+    }
+
+    /// The one contradiction left: a view run outside the physical bytes of the source run it was found for is refused, by name.
+    #[test]
+    fn n20xq_a_view_run_outside_the_source_bytes_is_the_one_contradiction() {
+        let run = |physical: u64, len: u64| BackingRun {
+            guest: 0, backing: DirectBacking { physical, len, lifetime: 1, exposure: 0 }, writer_protected: true,
+        };
+        assert!(inside_physical(run(0x1000, 0x100), run(0x1000, 0x100)));
+        assert!(inside_physical(run(0x1000, 0x100), run(0x1040, 0x40)));
+        assert!(!inside_physical(run(0x1000, 0x100), run(0x0fc0, 0x80)), "starts before the source");
+        assert!(!inside_physical(run(0x1000, 0x100), run(0x1080, 0x100)), "ends after the source");
+        assert!(!inside_physical(run(0x1000, 0x100), run(u64::MAX - 1, 8)), "a wrapping end is never inside");
     }
 
     /// The arena_gap log line names the first byte backing cannot cover and the mapping state behind it; a fully backed range names none.

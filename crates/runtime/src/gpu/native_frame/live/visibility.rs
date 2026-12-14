@@ -352,6 +352,28 @@ fn alias_unproven(site: &'static str, at: At, runs: &[Backing], range: GuestRang
     "resource_alias_unproven"
 }
 
+/// Whether `declared` (the aliases a resolved destination names) names every view `current` has (the aliases the kernel's map gives now,
+/// `mem::resource_backing_aliases`). A view is named by an alias of the same allocation that covers its guest bytes with the same
+/// physical bytes under them, or, for runs that are not Direct, by an equal run. Extra declared aliases are fine: they block more bytes,
+/// never fewer. Cost: one pass over the views, each tested against the declared aliases.
+fn views_named(declared: &[Backing], current: &[Backing]) -> bool {
+    current.iter().all(|&view| declared.iter().any(|&alias| view_covers(alias, view)))
+}
+
+fn view_covers(alias: Backing, view: Backing) -> bool {
+    if alias.allocation != view.allocation {
+        return false;
+    }
+    match (alias.storage, view.storage) {
+        (Storage::Direct(a), Storage::Direct(v)) => {
+            let ends = (a.guest.checked_add(a.backing.len), v.guest.checked_add(v.backing.len));
+            let shifted = v.guest.checked_sub(a.guest).and_then(|shift| a.backing.physical.checked_add(shift));
+            matches!(ends, (Some(a_end), Some(v_end)) if v_end <= a_end) && shifted == Some(v.backing.physical)
+        }
+        (alias, view) => alias == view,
+    }
+}
+
 /// A GPU write the memory holds in place: the device wrote the game's own window, so the bytes of a finished write are in memory.
 fn in_place(write: &RecordedWrite) -> bool {
     write.host_destination().is_some()
@@ -683,11 +705,10 @@ impl Visibility for QueueArena<'_> {
         let map = providers.cpu.generation().0;
         validate_resolution(previous, &resolved, map)?;
         let current = crate::mem::resource_backing_aliases(map, runs)?;
-        if current.len() != aliases.len()
-            || current.iter().any(|run| !aliases.iter().any(|alias| {
-                run.allocation == alias.allocation && run.storage == alias.storage
-            }))
-        {
+        // The destination must name every view the kernel's map gives now. It may name more (n20xq item 1: the resolver's walk is
+        // conservative, it keeps every run of every other mapping of the physical bytes, whatever its lifetime, exposure, offset or
+        // contiguity, so the same views are named in pieces of another size), never fewer: a view left out could be written unordered.
+        if !views_named(aliases, &current) {
             return Err(alias_unproven("narrow", previous.at, runs, reach));
         }
         store.live_history(&mut |history| {
@@ -1944,5 +1965,67 @@ mod h1_host_bytes_tests {
         assert_eq!(adopt_host_bytes(history, source, buffer(written), &[fresh], None, &|_| false).len(), 0);
         assert_eq!(adopt_host_bytes(history, source, buffer(written), &[fresh], None, &|_| true).len(), 1);
         assert_eq!(answers_as(&*history, source, buffer(written), &[fresh]), ["host"]);
+    }
+}
+
+#[cfg(test)]
+mod n20xq_tests {
+    use super::*;
+    use crate::gpu::native_frame::issue::seam::RangeMark;
+    use crate::mem::{BackingRun, DirectBacking};
+
+    fn direct(allocation: u64, guest: u64, physical: u64, len: u64, exposure: u64) -> Backing {
+        Backing {
+            allocation,
+            storage: Storage::Direct(BackingRun {
+                guest, backing: DirectBacking { physical, len, lifetime: allocation, exposure }, writer_protected: true,
+            }),
+            mark: RangeMark { map: 5, touched: 0, image: 0, cp: 0, copies: 0 },
+            watch: 0,
+        }
+    }
+
+    fn owned(allocation: u64, base: u64, len: u64) -> Backing {
+        Backing {
+            allocation,
+            storage: Storage::Owned { bytes: GuestRange { base, len }, offset: 0, lifetime: allocation },
+            mark: RangeMark { map: 5, touched: 0, image: 0, cp: 0, copies: 0 },
+            watch: 0,
+        }
+    }
+
+    /// n20xq item 1: `narrow` accepts a destination whose aliases name every view the map gives now, in pieces of any size, with any
+    /// exposure; it refuses one that leaves a view out. Must change nothing: an equal list passes, an empty `current` passes, and a
+    /// view of another allocation or another physical place is not named.
+    #[test]
+    fn n20xq_a_destination_may_name_more_views_than_the_map_gives_and_never_fewer() {
+        let view = direct(7, 0x9000, 0x4000, 0x1000, 0);
+        // Equal.
+        assert!(views_named(&[view], &[view]));
+        // Nothing to name.
+        assert!(views_named(&[], &[]));
+        assert!(views_named(&[view], &[]));
+        // The same view in one bigger piece (the resolver's walk gave the whole mapping), and under another exposure.
+        let whole = direct(7, 0x9000, 0x4000, 0x4000, 3);
+        assert!(views_named(&[whole], &[view]));
+        let inner = direct(7, 0x9800, 0x4800, 0x400, 0);
+        assert!(views_named(&[whole], &[inner]), "a piece inside a declared one");
+        // Two declared pieces name a view that lies in either; one view split across the two is named by neither alone.
+        let (lo, hi) = (direct(7, 0x9000, 0x4000, 0x800, 0), direct(7, 0x9800, 0x4800, 0x800, 0));
+        assert!(views_named(&[lo, hi], &[direct(7, 0x9800, 0x4800, 0x400, 0)]));
+        assert!(!views_named(&[lo, hi], &[view]), "a view across two declared pieces is not named by one");
+        // A view left out, a view of another allocation, one at another physical place, one that sticks out: not named.
+        assert!(!views_named(&[], &[view]));
+        assert!(!views_named(&[direct(8, 0x9000, 0x4000, 0x1000, 0)], &[view]));
+        assert!(!views_named(&[direct(7, 0x9000, 0x5000, 0x1000, 0)], &[view]));
+        assert!(!views_named(&[direct(7, 0x9000, 0x4000, 0x800, 0)], &[view]));
+        assert!(!views_named(&[direct(7, 0x9800, 0x4800, 0x1000, 0)], &[view]), "starts after the view");
+        // A wrapping end names nothing.
+        assert!(!views_named(&[direct(7, u64::MAX - 8, 0x4000, 0x100, 0)], &[direct(7, u64::MAX - 8, 0x4000, 0x10, 0)]));
+        // A run that is not Direct is named by an equal run only.
+        let held = owned(9, 0x20000, 0x100);
+        assert!(views_named(&[held], &[held]));
+        assert!(!views_named(&[owned(9, 0x20000, 0x80)], &[held]));
+        assert!(!views_named(&[view], &[held]));
     }
 }

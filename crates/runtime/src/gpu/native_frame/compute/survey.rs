@@ -919,7 +919,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                             out.push(Reason::own(refusal::SPEC_DIFFERS));
                         }
                     }
-                    survey_image::<OBSERVE>(cx, &w, res.written, res.read, uses, spec, out, evidence.as_deref_mut());
+                    survey_image::<OBSERVE>(cx, at, &w, res.written, res.read, uses, spec, out, evidence.as_deref_mut());
                     // A mip-selecting storage image: what its stores write must be proven (`mipproof.rs`).
                     if slot.is_some_and(|s| s.mips) {
                         let t = Tsharp::decode(&w);
@@ -993,7 +993,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                     // if a lane selects it (`run`: `spec_fits`), so such an entry is no reason of the command; one that fits is
                                     // checked by every rule but the spec (which `table_entry_fits` is).
                                     if table_entry_fits(slot.map(|s| s.spec), &tw) {
-                                        survey_image::<OBSERVE>(cx, &tw, false, true, uses, None, out, evidence.as_deref_mut());
+                                        survey_image::<OBSERVE>(cx, at, &tw, false, true, uses, None, out, evidence.as_deref_mut());
                                     }
                                 } else {
                                     any_unread = true;
@@ -1275,7 +1275,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                 ResKind::Image => {
                     if watch.enabled() { continue; }
                     let uses = crate::gpu::native_frame::issue::seam::ImageUses { reach: super::dispatch_reach(fetches.get(i), plan, |p| guest.prov(p, &user, code_base).ok()), ..image_uses.get(i).copied().unwrap_or_default() };
-                    survey_image::<OBSERVE>(cx, &w, res.written, res.read, uses, slot.map(|s| s.spec), out, evidence.as_deref_mut());
+                    survey_image::<OBSERVE>(cx, at, &w, res.written, res.read, uses, slot.map(|s| s.spec), out, evidence.as_deref_mut());
                     // A mip-selecting storage image: what its stores write must be proven (`mipproof.rs`).
                     if slot.is_some_and(|s| s.mips) {
                         let t = Tsharp::decode(&w);
@@ -1336,7 +1336,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> SeamComput
                                     // if a lane selects it (`run`: `spec_fits`), so such an entry is no reason of the command; one that fits is
                                     // checked by every rule but the spec (which `table_entry_fits` is).
                                     if table_entry_fits(slot.map(|s| s.spec), &tw) {
-                                        survey_image::<OBSERVE>(cx, &tw, false, true, uses, None, out, evidence.as_deref_mut());
+                                        survey_image::<OBSERVE>(cx, at, &tw, false, true, uses, None, out, evidence.as_deref_mut());
                                     }
                                 } else {
                                     any_unread = true;
@@ -2855,7 +2855,7 @@ fn hole_name(w: &Why) -> Reason {
 
 /// The reasons one image bound by a dispatch (a T# of a descriptor or a table entry) fails for on its own: its spec against the
 /// store's, what the image store refuses it by, and the contents it reads that nothing that ran proved.
-fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, read: bool, uses: crate::gpu::native_frame::issue::seam::ImageUses, spec: Option<ResSpec>, out: &mut Vec<Reason>, mut evidence: Option<&mut allwhy::Evidence>) {
+fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, at: &At, w: &[u32; 8], written: bool, read: bool, uses: crate::gpu::native_frame::issue::seam::ImageUses, spec: Option<ResSpec>, out: &mut Vec<Reason>, mut evidence: Option<&mut allwhy::Evidence>) {
     // An unbound T# (FORMAT INVALID or in no AMD table) is bound as its zero stand-in image (`stagedecode::bound_image_words`, covdesc2t2 R3, R4): it reads no guest
     // byte and no writer of the frame owes it a byte, so it has nothing to survey. A form the stand-in does not model is refused by name where the dispatch binds it.
     if crate::gpu::native_frame::images::is_unbound(w) {
@@ -2887,6 +2887,7 @@ fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, 
         let bytes = crate::gpu::native_frame::images::texture_span(&*cx.images, w, written).ok();
         if let Some(r) = bytes.filter(|&r| cx.unrun.covers_memory(r)) {
             let roots = if OBSERVE { evidence.as_deref().expect("run-all evidence").overlapping_writers(r, false) } else { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) };
+            note_roots(cx, at, t.base, &roots, bytes);
             out.push(Reason::with(hole::READ_BEFORE_WRITE, true, roots));
         }
         let view = crate::gpu::native_frame::images::view_range(&t);
@@ -2898,6 +2899,9 @@ fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, 
             } else {
                 if let Some((name, _, refused)) = cx.images.unproven_contents_why(t.base, lo, hi, layers) {
                     let roots = if refused { crate::gpu::native_frame::draw::image_roots(cx, t.base, bytes) } else { Vec::new() };
+                    if refused {
+                        note_roots(cx, at, t.base, &roots, bytes);
+                    }
                     out.push(Reason::with(name, refused, roots));
                 }
             }
@@ -2907,6 +2911,16 @@ fn survey_image<const OBSERVE: bool>(cx: &Ctx<'_>, w: &[u32; 8], written: bool, 
                 }
             }
         }
+    }
+}
+
+/// A refused image read of a dispatch hands the census what the draw path hands it: the commands that may have written the image and its
+/// memory range (`live::note_image_roots`, as `draw::check_unrun_reads` does for a draw). Only a live call's (a replay's uses are its own
+/// report): the census links the reader to its writer when the reader's refusal is booked on this thread. One thread-local store, on the
+/// refusal path.
+fn note_roots(cx: &Ctx<'_>, at: &At, base: u64, roots: &[u64], bytes: Option<GuestRange>) {
+    if !cx.unrun.records_uses() {
+        crate::gpu::native_frame::live::note_image_roots(*at, base, roots, bytes);
     }
 }
 

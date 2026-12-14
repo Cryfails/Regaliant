@@ -39,6 +39,54 @@ fn digest_of(dci: &vk::DeviceCreateInfo<'_>) -> Option<Vec<u8>> {
     unsafe { device_digest(dci) }
 }
 
+#[test]
+fn stage1b_upscaler_features_reach_the_exact_store_identity() {
+    use crate::gpu::native_frame::resource::{BindingBackend, DeviceNeeds, DeviceProfile, ShaderBackend};
+    use crate::gpu::{offer::{Offer, Report}, offer_modes::Modes};
+    let profile = |needs: DeviceNeeds| {
+        let mut core = vk::PhysicalDeviceFeatures::default();
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        if !needs.features.is_empty() {
+            assert_eq!(needs.verify(&mut core, &mut f11, &mut f12, &mut f13, false, |_| false),
+                Err("native_device_feature_missing"));
+        }
+        crate::gpu::upscale::apply_features(&mut core, &mut f11, &mut f12, &mut f13, &needs);
+        needs.verify(&mut core, &mut f11, &mut f12, &mut f13, needs.mutable_descriptor,
+            |name| needs.extensions.iter().any(|ext| ext.as_c_str() == name)).unwrap();
+        let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
+        let extensions: Vec<_> = needs.extensions.iter().map(|name| name.as_ptr()).collect();
+        let mut dci = vk::DeviceCreateInfo::default().enabled_features(&core).enabled_extension_names(&extensions)
+            .push_next(&mut f11).push_next(&mut f12).push_next(&mut f13);
+        if needs.mutable_descriptor {
+            dci = dci.push_next(&mut mutable);
+        }
+        let report = Report::everything();
+        DeviceProfile {
+            shaders: ShaderBackend::Objects { uuid: report.shader_binary_uuid.unwrap(), version: 3 },
+            offer: Offer::from_report(report), modes: Modes::NONE, bindings: BindingBackend::Indexed,
+            enabled: digest_of(&dci).unwrap().into(), upscaler: needs,
+        }
+    };
+    let base = profile(DeviceNeeds::default()).identity().unwrap();
+    profile(DeviceNeeds::default()).require_store(&base).unwrap();
+    for name in [
+        "shaderInt16", "storageBuffer16BitAccess", "uniformAndStorageBuffer16BitAccess",
+        "timelineSemaphore", "descriptorIndexing", "bufferDeviceAddress", "shaderFloat16",
+        "shaderStorageBufferArrayNonUniformIndexing", "subgroupSizeControl", "computeFullSubgroups",
+    ] {
+        let changed = profile(DeviceNeeds { features: vec![name.into()], ..Default::default() });
+        assert_eq!(changed.require_store(&base), Err("store_device_identity_mismatch"), "{name}");
+    }
+    for changed in [
+        DeviceNeeds { mutable_descriptor: true, ..Default::default() },
+        DeviceNeeds { extensions: vec![c"VK_EXT_mutable_descriptor_type".into()], ..Default::default() },
+    ] {
+        assert!(profile(changed).require_store(&base).is_err());
+    }
+}
+
 /// The sTypes of a chain, in chain order.
 fn types(dci: &vk::DeviceCreateInfo<'_>) -> Vec<i32> {
     let mut out = vec![];

@@ -32,6 +32,8 @@
 #![allow(dead_code)]
 
 mod create;
+pub(crate) mod native_conversion;
+pub(crate) mod native_sampler;
 #[cfg(test)]
 #[path = "images/wifimg_fixture.rs"]
 mod wifimg_fixture;

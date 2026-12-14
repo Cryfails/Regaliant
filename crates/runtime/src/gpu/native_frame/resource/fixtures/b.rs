@@ -11,3 +11,17 @@ fn multiple_output_receipt() {
 fn cpu_visibility() {
     panic!("package B: cpu_visibility fixture missing");
 }
+
+/// Keep an unresolved writer through multiple flips and partial overwrites. Release only after a proven full replacement.
+#[test]
+#[ignore = "package B fills this"]
+fn gap_cross_flip_writer() {
+    panic!("package B: gap_cross_flip_writer fixture missing");
+}
+
+/// Read completed CPU-visible output. Refuse an equally sized region that was never produced.
+#[test]
+#[ignore = "package B fills this"]
+fn wave3_cpu_visibility() {
+    panic!("package B: wave3_cpu_visibility fixture missing");
+}

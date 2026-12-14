@@ -43,6 +43,30 @@ pub(crate) struct Input {
     pub version: Option<VersionId>,
 }
 
+/// I pins every piece of the generated record once for one consumer.
+/// Launch and shader reads may overlap, but both use the same versions.
+/// Never substitute the final contents of a reused argument address.
+#[derive(Clone, Debug)]
+pub(crate) struct IndirectRecord {
+    pub consumer: Operation,
+    pub record: GuestRange,
+    pub launch: GuestRange,
+    pub shader_reads: Arc<[GuestRange]>,
+    pub pieces: Arc<[(GuestRange, VersionId)]>,
+}
+
+/// I and J check the actual copy receipt for each read, including a
+/// cross-queue descriptor table. Recording order cannot supply this edge.
+/// B keeps unresolved writes in the word book across flips. Neither a
+/// flip nor a lack of new writes can discharge a dependency.
+pub(crate) trait GeneratedInputs {
+    fn descriptor_copy(&self, version: VersionId, bytes: GuestRange, reader: Operation)
+        -> Result<Dependency, &'static str>;
+    /// Check both uses through Visibility and A before consuming any.
+    /// Cover the complete record. Refuse gaps or a changed producer.
+    fn arguments(&self, record: &IndirectRecord) -> Result<Dependency, &'static str>;
+}
+
 /// Conservative destination. Exact describes an address, never a guarantee
 /// of overwrite. Allocation limits the possible reach. Backings cover the
 /// entire bound and aliases include other virtual mappings. Incomplete maps

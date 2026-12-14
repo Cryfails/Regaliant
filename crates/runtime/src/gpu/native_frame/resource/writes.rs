@@ -192,14 +192,17 @@ pub(crate) trait WriteClaims {
     /// Capture the actual open recording after any waits.
     fn operation(&self, at: At, ordinal: u32) -> Result<Operation, &'static str>;
     /// Validate and declare one output. This cannot publish any contents.
-    fn declare(&mut self, declaration: WriteDeclaration) -> Result<Claim, &'static str>;
+    /// Pin the binding proof for this operation. Rebuild it after a split.
+    fn declare(&mut self, declaration: WriteDeclaration, bindings: &super::BindingProof) -> Result<Claim, &'static str>;
     /// Pin every backing piece covered by this reservation. Refuse reachable gaps.
     fn reserve(&mut self, claim: Claim, cb: vk::CommandBuffer, pieces: &[Backing]) -> Result<(), &'static str>;
     /// After a split recreate the declaration and invalidate the old ticket.
     /// Re-reserve against the new command buffer before recording.
-    fn carry(&mut self, old: Claim, next: Operation) -> Result<Claim, &'static str>;
+    fn carry(&mut self, old: Claim, next: Operation, bindings: &super::BindingProof) -> Result<Claim, &'static str>;
     /// Consume after real issue. Append one record per actual uniform piece
     /// to caller-owned scratch. On error append nothing and protect the reach.
+    /// Preserve the claim's lookup ticket. Do not wait for it at issue.
+    /// Keep outputs blocked until VerifiedWrites checks the whole transaction.
     fn recorded(
         &mut self,
         claim: Claim,

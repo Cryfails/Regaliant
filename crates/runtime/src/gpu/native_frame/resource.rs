@@ -30,6 +30,19 @@
 
 pub(crate) use super::images::version::*;
 pub(crate) use super::live::write_claims::{Claim, RecordedWrite};
+mod boundary;
+mod conversion;
+mod device;
+mod lookup;
+mod memory;
+#[allow(unused_imports)] // N, K, L, P, S and V implement these interfaces.
+pub(crate) use boundary::*;
+pub(crate) use conversion::*;
+pub(crate) use device::*;
+pub(crate) use lookup::*;
+#[allow(unused_imports)] // O supplies the service to A, B, E and J.
+pub(crate) use memory::*;
+pub use device::DeviceNeeds;
 mod order;
 mod plans;
 mod visibility;
@@ -43,3 +56,5 @@ pub(crate) use writes::*;
 mod fixtures;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod stage1b_tests;

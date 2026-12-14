@@ -1,6 +1,7 @@
 //! Each package owns only its letter file. Replace each panic and remove
 //! its ignore together. Exercise the real decisions through the recorder,
-//! including the negative controls. No live device or game required.
+//! including the negative controls. Gap and wave 3 fixtures that need
+//! devices or captures run only under separate integration authorization.
 mod a;
 mod b;
 mod c;
@@ -14,3 +15,8 @@ mod j;
 mod k;
 mod l;
 mod m;
+mod q;
+mod r;
+mod s;
+mod t;
+mod w;

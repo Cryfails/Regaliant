@@ -27,6 +27,8 @@ pub mod kernels;
 mod off_spirv_base;
 mod lanes;
 pub mod translate;
+#[path = "translate/native_lowering.rs"]
+pub mod native_lowering;
 pub mod tables;
 pub mod tableidx;
 pub mod uniform;

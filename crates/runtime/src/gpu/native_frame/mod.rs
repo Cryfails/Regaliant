@@ -88,6 +88,27 @@ pub mod regs;
 mod rejection_keys;
 pub mod resolve;
 pub(crate) mod resource;
+// Stage 1b. Keep a single owner for module registration. The two path
+// modules leave the startup and observer parents free for N and P.
+pub(crate) mod runtime_host;
+pub(crate) mod cpu_writes;
+#[path = "../native_pass/diagnostic_host.rs"]
+pub(crate) mod diagnostic_host;
+#[path = "../native_shader.rs"]
+pub(crate) mod native_shader;
+pub(crate) mod native_device;
+pub(crate) mod native_pipeline;
+pub(crate) mod resource_bindings;
+pub(crate) mod output_settings;
+pub(crate) mod scheduling;
+#[cfg(test)]
+pub(crate) mod native_boundary_tests;
+#[cfg(test)]
+pub(crate) mod native_alternative_tests;
+#[cfg(test)]
+pub(crate) mod native_capability_tests;
+#[cfg(test)]
+pub(crate) mod native_cost_tests;
 pub mod ring;
 pub(crate) mod saved_mem;
 pub mod replay_cli;

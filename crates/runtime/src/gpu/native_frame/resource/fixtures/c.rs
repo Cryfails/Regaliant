@@ -18,3 +18,10 @@ fn four_layer_fill() {
 fn metadata_buffer() {
     panic!("package C: metadata_buffer fixture missing");
 }
+
+/// Reproduce the first 64 KiB handoff through the real transfer path. Verify an independent region is unchanged.
+#[test]
+#[ignore = "package C fills this"]
+fn wave3_handoff_control() {
+    panic!("package C: wave3_handoff_control fixture missing");
+}

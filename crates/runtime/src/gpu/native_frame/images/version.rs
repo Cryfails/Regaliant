@@ -279,11 +279,12 @@ pub(crate) trait ResourceHistory {
         access: Access,
     ) -> Result<&ResourceVersion, &'static str>;
     /// Commit all actual outputs and alias cuts atomically. Check source ids,
-    /// tickets and old contents first. Drain the records on success, leaving
+    /// tickets and old contents first. B has checked the GPU lookup results.
+    /// Drain the records on success, leaving
     /// reusable scratch. Return one id per output in order. Never replay a claim.
     fn publish(
         &mut self,
-        writes: &mut Vec<RecordedWrite>,
+        writes: super::super::resource::VerifiedWrites<'_>,
         cuts: &[Invalidation],
         ids: &mut Vec<VersionId>,
     ) -> Result<(), &'static str>;

@@ -14,6 +14,9 @@ use crate::gpu::native_frame::{
 use crate::gpu::native_observe::{self as obs, group, visibility as vis};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "temporal_view.rs"]
+pub(crate) mod temporal_view;
+
 type HookHandler = extern "sysv64" fn(*const u64, u32);
 
 struct LegacyHook {
@@ -33,6 +36,8 @@ enum Change {
     /// A host function called with the registers before the instructions
     /// `at` bytes into `from` (`patch::Patcher::hook`).
     Hook { at: usize, handler: HookHandler },
+    /// Read camera construction output while preserving the title's full vector state.
+    TemporalView { handler: HookHandler },
     /// An observation handler with its own selection, typically @native_observe.
     /// A pre-existing hook keeps its original handler and predicate in legacy.
     Observe { at: usize, group: u32, handler: HookHandler, legacy: Option<LegacyHook> },
@@ -313,6 +318,26 @@ const FIXES: &[Fix] = &[
         kind: "PC settings: DLSS, FSR, XeSS",
         why: "the upscalers need each frame's jitter, which the title keeps in its projection",
         only_with: None,
+    },
+    // After the game stores the projection jitter at [rbx+0x80]. r14 is the render view.
+    Fix {
+        name: "temporal view projection and jitter",
+        offset: 0x9edb53,
+        from: (8, 0x895cac6aee99bc84),
+        change: Change::TemporalView { handler: temporal_view::jittered_hook },
+        kind: "PC upscaler input",
+        why: "read the actual camera projection and projection jitter",
+        only_with: Some("DS_TEMPORAL_VIEW=1"),
+    },
+    // This path explicitly writes zero to [rdx+0x80]. rsi is the render view.
+    Fix {
+        name: "temporal view projection without jitter",
+        offset: 0x9edb80,
+        from: (11, 0x3b0bb6a58fc45996),
+        change: Change::TemporalView { handler: temporal_view::unjittered_hook },
+        kind: "PC upscaler input",
+        why: "record the camera whose projection jitter the title clears",
+        only_with: Some("DS_TEMPORAL_VIEW=1"),
     },
     // The render resolution (`dispmode`, `DS_DISPLAY_MODE`): the per-frame
     // display mode choice (eboot+0x9fe6a3..), `test ecx,ecx; cmovne esi,ecx`
@@ -1657,6 +1682,9 @@ fn apply_title_fixes(
             Change::Insert { at, code } => p.insert((f.offset + at) as u64, ranges, &code(RUNS[i].as_ptr() as u64)).map(|_| ()),
             Change::Hook { at, handler } if observe => p.hook_native_shared((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
             Change::Hook { at, handler } => p.hook((f.offset + at) as u64, ranges, *handler as usize as u64, i as u32).map(|_| ()),
+            Change::TemporalView { handler } => p.hook_native_shared(
+                f.offset as u64, ranges, *handler as usize as u64, 0,
+            ).map(|_| ()),
             Change::Observe { at, group, handler, legacy: original }
             | Change::ObserveShared { at, group, handler, legacy: original } => {
                 let rva = (f.offset + at) as u64;

@@ -133,6 +133,91 @@ enum MapPhase<'a> {
     Depth(u64, &'a ImageChange),
 }
 
+/// The most images one apply's summary names as not current (the rest are counted).
+pub const NOT_CURRENT_NAMED: usize = 8;
+
+/// What one apply of the game's owed map work did, for the live engine's line (`NativeImages::map_work` leaves it, `take_map_applied` takes it).
+/// `dense_met` is the dense images a change met (`dense::Applied::images`), whether or not their copies finished.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MapApplied {
+    /// The events and the sparse images' changes the apply took (0 and 0: no work was owed).
+    pub events: u32,
+    pub changes: u32,
+    pub dense_met: u32,
+    pub zeroed: u32,
+    pub refilled: u32,
+    /// The images whose phase did not finish, each refused by its own name and retired: their next bind takes them again. The first
+    /// `NOT_CURRENT_NAMED` are named, `not_current_total` counts all.
+    pub not_current: Vec<u64>,
+    pub not_current_total: u32,
+    /// The error that stopped a phase: the first one of the dense phase, else of the sparse phase.
+    pub failed: Option<&'static str>,
+}
+
+impl MapApplied {
+    /// The text the live line adds: what was met, what failed, and the images left not current.
+    pub fn text(&self) -> String {
+        let mut text = format!("dense_met={} zeroed={} refilled={} ok={}", self.dense_met, self.zeroed, self.refilled, self.failed.is_none());
+        if let Some(why) = self.failed {
+            text.push_str(&format!(" failed={why}"));
+        }
+        if self.not_current_total != 0 {
+            let named = self.not_current.iter().map(|b| format!("{b:#x}")).collect::<Vec<_>>().join(",");
+            text.push_str(&format!(" not_current={} [{named}]", self.not_current_total));
+        }
+        text
+    }
+}
+
+thread_local! {
+    // The summary of the last apply on this thread. `map_work` begins it at each apply, so a reader never finds an older apply's.
+    static LAST_APPLIED: std::cell::RefCell<MapApplied> = std::cell::RefCell::new(MapApplied::default());
+}
+
+fn begin_map_applied() {
+    LAST_APPLIED.with_borrow_mut(|summary| *summary = MapApplied::default());
+}
+
+fn note_map_work(events: usize, changes: usize) {
+    LAST_APPLIED.with_borrow_mut(|summary| {
+        summary.events = u32::try_from(events).unwrap_or(u32::MAX);
+        summary.changes = u32::try_from(changes).unwrap_or(u32::MAX);
+    });
+}
+
+/// What the dense phase did (`dense_apply`, also when one of its jobs failed). A call adds to the summary.
+pub(super) fn note_dense_applied(done: super::dense::Applied) {
+    LAST_APPLIED.with_borrow_mut(|summary| {
+        summary.dense_met = summary.dense_met.saturating_add(done.images);
+        summary.zeroed = summary.zeroed.saturating_add(done.zeroed);
+        summary.refilled = summary.refilled.saturating_add(done.refilled);
+    });
+}
+
+/// An image whose phase did not finish was refused and retired (`refuse_unfinished`).
+pub(super) fn note_not_current(base: u64) {
+    LAST_APPLIED.with_borrow_mut(|summary| {
+        summary.not_current_total = summary.not_current_total.saturating_add(1);
+        if summary.not_current.len() < NOT_CURRENT_NAMED && !summary.not_current.contains(&base) {
+            summary.not_current.push(base);
+        }
+    });
+}
+
+fn note_map_failed(why: Option<&'static str>) {
+    LAST_APPLIED.with_borrow_mut(|summary| summary.failed = why);
+}
+
+/// A copy of the summary of the last apply on this thread, left for `take_map_applied`.
+pub fn peek_map_applied() -> MapApplied {
+    LAST_APPLIED.with_borrow(|summary| summary.clone())
+}
+
+/// Takes the summary of the last apply on this thread (`MapApplied::default()` when none was made since the last take).
+pub fn take_map_applied() -> MapApplied {
+    LAST_APPLIED.with_borrow_mut(std::mem::take)
+}
+
 #[inline(always)]
 fn decide_pending_map_work<P: EvaluationPolicy>(
     evaluation: &mut Evaluation<'_, P>, pending: Option<&PendingMaps>,
@@ -272,21 +357,50 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     fn apply_map_work_scoped(&mut self, io: &mut Io<'_>) -> Result<(), &'static str> {
         use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
+        begin_map_applied();
         let pending = self.sparse.pending.clone();
         let work = w::with_image_evaluation(&self.contents.ledger.diagnostics, MAP_WORK_ROW,
             MAP_WORK_ROW.prerequisite, |evaluation| take_pending_map_work(evaluation, pending.as_deref()),
             || take_pending_map_work(&mut Evaluation::<Off>::off(), pending.as_deref()));
         let Some(work) = work else { return Ok(()) };
+        note_map_work(work.events.len(), work.changes.len());
         self.invalidate_remapped_lends(&work.events, &work.changes);
-        self.apply_map_phase(io, DENSE_PHASE_ROW, MapPhase::Dense(&work.events))?;
-        self.apply_map_phase(io, SPARSE_PHASE_ROW, MapPhase::Sparse(&work.changes))
+        // Each phase runs on its own part of the work. An error in one leaves the other applied (the dense phase's events and the sparse phase's changes
+        // name different images), and each phase marks the images it did not finish as not current in their own records (`refuse_unfinished`: refused by
+        // name and retired, so the next bind takes them again), never a store-wide flag. The first error is the apply's.
+        let dense = self.apply_map_phase(io, DENSE_PHASE_ROW, MapPhase::Dense(&work.events));
+        let sparse = self.apply_map_phase(io, SPARSE_PHASE_ROW, MapPhase::Sparse(&work.changes));
+        let result = dense.and(sparse);
+        note_map_failed(result.err());
+        result
     }
 
     /// The units of `changes` that became resident are read again from the arena and copied into their image; every change updates the image's record.
+    ///
+    /// An error that stops the call (the staging buffer or the recorder) leaves the change it stopped at and every later one unapplied: the image of each
+    /// is refused by its own name and retired (`refuse_unfinished`), so its next bind takes it again from the arena. A change that fails on its own is
+    /// refused the same way inside the loop and the call goes on.
     pub(in crate::gpu::native_frame::images) fn sparse_remap(&mut self, io: &mut Io<'_>, changes: &[ImageChange]) -> Result<(), &'static str> {
+        let mut reached = 0;
+        let result = self.sparse_remap_from(io, changes, &mut reached);
+        if let Err(why) = result {
+            let mut seen = BTreeSet::new();
+            for ch in &changes[reached.min(changes.len())..] {
+                let image = self.active.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(base, _)| *base);
+                if let Some(base) = image.filter(|base| seen.insert(*base)) {
+                    self.refuse_unfinished(io, base, why, || (ch.generation, ch.generation));
+                }
+            }
+        }
+        result
+    }
+
+    /// `sparse_remap`'s loop; `reached` is the index of the change it is at (the one it stopped at, on an error).
+    fn sparse_remap_from(&mut self, io: &mut Io<'_>, changes: &[ImageChange], reached: &mut usize) -> Result<(), &'static str> {
         use crate::gpu::native_frame::issue::allwhy::what_if::wifimg as w;
         self.depth_bindings.depth_moves.finish(changes);
-        for ch in changes {
+        for (index, ch) in changes.iter().enumerate() {
+            *reached = index;
             let generations = || (ch.generation, ch.generation);
             let find = || self.active.surfaces.iter().find(|(_, e)| e.sparse == Some(ch.id)).map(|(base, e)| (*base, e));
             let matched = w::with_image_evaluation(&self.contents.ledger.diagnostics, REMAP_INCARNATION_ROW,
@@ -1171,9 +1285,13 @@ pub(crate) mod tests {
         let mut holes = HoleList::default();
         let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
         let event = super::super::MapEvent { map_gen: 7, start: BASE, end };
-        let mut e = super::super::super::alias::tests::entry(BASE, layout.clone(), 1, 1, Made::Texture);
-        e.width = desc.width;
-        e.height = desc.height;
+        let fresh = || {
+            let mut e = super::super::super::alias::tests::entry(BASE, layout.clone(), 1, 1, Made::Texture);
+            e.width = desc.width;
+            e.height = desc.height;
+            e
+        };
+        let mut e = fresh();
         e.dense = Some(super::super::dense::Dense {
             fallback: name::PRT_SPARSE_UNSUPPORTED, base: BASE, slice: layout.slice_size, layers: 1, lo: 0,
             hi: layout.slice_size, view: None, mips: 0..1, spans: vec![(BASE, end)], depth_runs: None,
@@ -1182,8 +1300,11 @@ pub(crate) mod tests {
         let fault = Call::HostBuffer(vk::BufferUsageFlags::TRANSFER_SRC);
         pending.push(vec![event], vec![]);
         assert_eq!(with_failures(&[fault], || store.apply_map_work(&mut io)), Err(name::IMAGE_UPLOAD));
-        let mut e = store.active.surfaces.remove(&BASE).unwrap();
-        assert_eq!(e.dense.take().unwrap().spans, [(BASE, end)]);
+        // The image whose job did not finish is not current: it is refused by its own name and retired, not left with the spans the lost work
+        // would have replaced. The summary names it.
+        assert!(!store.active.surfaces.contains_key(&BASE));
+        let summary = take_map_applied();
+        assert_eq!((summary.dense_met, summary.not_current, summary.failed), (1, vec![BASE], Some(name::IMAGE_UPLOAD)));
         assert!(!pending.waiting());
 
         let id = super::super::SparseId(3);
@@ -1191,20 +1312,32 @@ pub(crate) mod tests {
         let part = Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 });
         let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
             first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
-        e.sparse = Some(id);
-        e.image = image;
-        store.active.surfaces.insert(BASE, e);
-        store.sparse.insert(id, make::SparseRecord {
+        let sparse_entry = || {
+            let mut e = fresh();
+            e.sparse = Some(id);
+            e.image = image;
+            e
+        };
+        let sparse_record = || make::SparseRecord {
             image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1, compressed: false,
             block_mode: false, geom: units::LevelGeom::of(&layout), extra: Default::default(), stencil: None,
             units: vec![(part, Residency::NonResident)], mask: units::LevelMask::of(&[], 1, 1, &fs), view: None,
-        });
+        };
+        store.active.surfaces.insert(BASE, sparse_entry());
+        store.sparse.insert(id, sparse_record());
         let mut change = ImageChange {
             id, image, mapped: vec![part], unmapped: vec![], tails: vec![], bind_value: 7, depth: vec![], generation: 7,
             depth_tracked: false, refusal: None,
         };
         pending.push(vec![event], vec![change.clone()]);
         assert_eq!(with_failures(&[fault], || store.apply_map_work(&mut io)), Err(name::IMAGE_UPLOAD));
+        // The change the staging stopped at is refused the same way: its image is retired and named, and the next apply starts from a new one.
+        assert!(!store.active.surfaces.contains_key(&BASE));
+        let summary = take_map_applied();
+        assert_eq!((summary.dense_met, summary.not_current, summary.failed), (0, vec![BASE], Some(name::IMAGE_UPLOAD)));
+        store.sparse.take(id);
+        store.active.surfaces.insert(BASE, sparse_entry());
+        store.sparse.insert(id, sparse_record());
         change.mapped.clear();
         change.unmapped.push(part);
         pending.push(vec![event], vec![change.clone()]);
@@ -1423,5 +1556,107 @@ pub(crate) mod tests {
         }
         assert_eq!(upload.copies(stencil, false).unwrap_err(), "image_map_depth_stencil_copy_queue");
         assert_eq!(upload.copies(stencil, true).unwrap()[0].image_subresource.aspect_mask, stencil);
+    }
+
+    /// The summary an apply leaves: what was taken, what the dense phase met (also from a failed job), the images left not current (the first
+    /// `NOT_CURRENT_NAMED` named, each once, all counted), the error; `begin` clears it and a take empties it.
+    #[test]
+    fn wq_the_map_applied_summary_counts_what_was_met_and_names_the_images_not_current() {
+        use super::super::dense::Applied;
+        begin_map_applied();
+        assert_eq!(take_map_applied(), MapApplied::default(), "nothing was applied");
+        note_map_work(3, 2);
+        note_dense_applied(Applied { images: 2, zeroed: 1, refilled: 4 });
+        note_dense_applied(Applied { images: 1, zeroed: 1, refilled: 4 });
+        let many = NOT_CURRENT_NAMED as u64 + 3;
+        for n in 1..=many {
+            note_not_current(0x1000 * n);
+        }
+        note_not_current(0x1000);
+        note_map_failed(Some(name::IMAGE_UPLOAD));
+        let summary = take_map_applied();
+        assert_eq!((summary.events, summary.changes, summary.dense_met, summary.zeroed, summary.refilled), (3, 2, 3, 2, 8));
+        assert_eq!(summary.not_current_total as u64, many + 1, "every image is counted, the repeated one too");
+        assert_eq!(summary.not_current, (1..=NOT_CURRENT_NAMED as u64).map(|n| 0x1000 * n).collect::<Vec<_>>(), "the first ones are named, each once");
+        let text = summary.text();
+        assert!(text.starts_with(&format!("dense_met=3 zeroed=2 refilled=8 ok=false failed={} not_current={} [0x1000,0x2000,", name::IMAGE_UPLOAD, many + 1)), "{text}");
+        assert_eq!(take_map_applied(), MapApplied::default(), "a take empties it");
+        note_not_current(0x9000);
+        begin_map_applied();
+        assert_eq!(take_map_applied(), MapApplied::default(), "an apply begins with a clean summary");
+        // An apply that finished says so, and names nobody.
+        note_map_work(1, 0);
+        note_map_failed(None);
+        assert_eq!(take_map_applied().text(), "dense_met=0 zeroed=0 refilled=0 ok=true");
+    }
+
+    /// An error in the dense phase leaves the sparse phase applied (each phase runs on its own work). The dense image whose job did not finish is refused by
+    /// its own name and retired (its next bind makes it again from the arena), named in the summary, and the apply's error is the dense phase's. The sparse
+    /// image the game unmapped a unit of is not touched: its record follows the change.
+    #[test]
+    fn wq_a_failed_dense_phase_leaves_the_sparse_phase_applied_and_names_the_dense_image() {
+        use ash::vk::Handle;
+        use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder};
+        use crate::gpu::vk::test_failure::{Call, with_failures};
+        use std::sync::Arc;
+
+        let _device = crate::mem::test_state::DEVICE.lock();
+        crate::gpu::vk::init().expect("Vulkan for the real map transfer allocation path");
+        let mut store = NativeImages::<WithImageWhatIf<NoDiag>>::with_diagnostics();
+        store.contents.ledger.diagnostics.what_if(|visits| visits.staging_fixture());
+        let pending = Arc::new(PendingMaps::default());
+        store.sparse.pending = Some(pending.clone());
+        const DENSE: u64 = 0x30_0000;
+        let desc = SurfaceDesc { sw_mode: 24, format: 56, width: 128, height: 128, levels: 1, slices: 1, linear_pitch: None };
+        let layout = NativeLayout::for_game(&desc).unwrap();
+        let (dense_end, sparse_base) = (DENSE + layout.slice_size, DENSE + layout.slice_size);
+        let arena = OneRun { base: DENSE, bytes: vec![0x7f; 2 * layout.slice_size as usize], save_holes: vec![] };
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        let entry_at = |base: u64| {
+            let mut e = super::super::super::alias::tests::entry(base, layout.clone(), 1, 1, Made::Texture);
+            e.width = desc.width;
+            e.height = desc.height;
+            e
+        };
+        let mut dense = entry_at(DENSE);
+        dense.dense = Some(super::super::dense::Dense {
+            fallback: name::PRT_SPARSE_UNSUPPORTED, base: DENSE, slice: layout.slice_size, layers: 1, lo: 0,
+            hi: layout.slice_size, view: None, mips: 0..1, spans: vec![(DENSE, dense_end)], depth_runs: None,
+        });
+        store.active.surfaces.insert(DENSE, dense);
+        let id = super::super::SparseId(3);
+        let image = vk::Image::from_raw(5);
+        let part = Part::Unit(Unit { layer: 0, level: 0, block: None, slab: 0 });
+        let fs = FormatSparse { granularity: [128, 128, 1], flags: vk::SparseImageFormatFlags::empty(),
+            first_tail_lod: 1, tail_size: 0, tail_offset: 0, tail_stride: 0 };
+        let mut sparse = entry_at(sparse_base);
+        sparse.sparse = Some(id);
+        sparse.image = image;
+        store.active.surfaces.insert(sparse_base, sparse);
+        store.sparse.insert(id, make::SparseRecord {
+            image, fs, block_bytes: 65536, memory_type_bits: 1, levels: 1, layers: 1, compressed: false,
+            block_mode: false, geom: units::LevelGeom::of(&layout), extra: Default::default(), stencil: None,
+            units: vec![(part, Residency::Resident)], mask: units::LevelMask::of(&[], 1, 1, &fs), view: None,
+        });
+        let event = super::super::MapEvent { map_gen: 7, start: DENSE, end: dense_end };
+        let change = ImageChange {
+            id, image, mapped: vec![], unmapped: vec![part], tails: vec![], bind_value: 7, depth: vec![], generation: 7,
+            depth_tracked: false, refusal: None,
+        };
+        pending.push(vec![event], vec![change]);
+        let fault = Call::HostBuffer(vk::BufferUsageFlags::TRANSFER_SRC);
+        assert_eq!(with_failures(&[fault], || store.apply_map_work(&mut io)), Err(name::IMAGE_UPLOAD));
+        assert!(!store.active.surfaces.contains_key(&DENSE), "the dense image whose job did not finish is retired by its own name");
+        assert!(store.active.surfaces.contains_key(&sparse_base), "the sparse image is not touched");
+        assert!(matches!(store.sparse.records[&id].units[0].1, Residency::NonResident), "the sparse phase was applied");
+        let summary = take_map_applied();
+        assert_eq!((summary.events, summary.changes, summary.dense_met), (1, 1, 1));
+        assert_eq!((summary.not_current.clone(), summary.failed), (vec![DENSE], Some(name::IMAGE_UPLOAD)));
+        assert!(summary.text().contains("not_current=1 [0x300000]"), "{}", summary.text());
+        assert!(!pending.waiting());
+        store.active.surfaces.clear();
+        store.sparse.take(id);
     }
 }

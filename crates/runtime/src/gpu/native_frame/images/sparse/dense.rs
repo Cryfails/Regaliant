@@ -791,6 +791,17 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         self.retire(base);
     }
 
+    /// The map work of image `base` did not finish (`why` is the error that stopped it): the image is refused by its own name and retired, as a failed
+    /// copy of it is, and named in the apply's summary (`remap::note_not_current`). Its next bind makes it again from the arena. An image the store no
+    /// longer holds is left alone. Never a store-wide flag.
+    pub(super) fn refuse_unfinished(&mut self, io: &mut Io<'_>, base: u64, why: &'static str, generations: impl FnOnce() -> (u64, u64)) {
+        if !self.active.surfaces.contains_key(&base) {
+            return;
+        }
+        super::remap::note_not_current(base);
+        self.refuse_map_copy(io, base, why, generations);
+    }
+
     /// Records the notes and the record of a dense image just made: the fallback name once per image (`fill_lines`), and the non-resident spans
     /// its layers match. Returns the record for the entry.
     pub(in crate::gpu::native_frame::images) fn dense_record(&mut self, arena: &dyn Arena, p: &Plan, fallback: &'static str) -> Option<Dense> {
@@ -817,12 +828,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     /// meets takes the layers it changed, wholly unmapped ones overwritten with zero bytes and the others read again from the arena
     /// (`changes`). Nothing is recorded for an image no event meets or whose layers did not change. A layer that cannot be read again is named
     /// as a hole of the image (the layer keeps what it held). Called by the feed with the events of one read of the change log.
+    ///
+    /// What was done is kept for the live engine's line (`remap::note_dense_applied`: the dense images a change met, the layers zeroed and read again) even when
+    /// a job fails. An image whose job did not finish (the call's zero buffer or its own staging could not be made, the recorder failed) is refused by its
+    /// own name and retired (`refuse_unfinished`), so its next bind takes it again from the arena instead of finding the stale spans the lost work left.
     pub(in crate::gpu::native_frame::images) fn dense_apply(&mut self, io: &mut Io<'_>, events: &[MapEvent]) -> Result<Applied, &'static str> {
-        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         let mut done = Applied::default();
+        let result = self.dense_apply_into(io, events, &mut done);
+        super::remap::note_dense_applied(done);
+        result.map(|()| done)
+    }
+
+    fn dense_apply_into(&mut self, io: &mut Io<'_>, events: &[MapEvent], done: &mut Applied) -> Result<(), &'static str> {
+        use crate::gpu::native_frame::issue::allwhy::what_if::{Outcome, wifimg as w};
         if events.is_empty() {
             self.contents.ledger.diagnostics.what_if(|v| v.check(w::MAP_APPLY, 4, Outcome::NotApplicable("no_dense_map_events"), None, None));
-            return Ok(done);
+            return Ok(());
         }
         let generations = || (events[0].map_gen, events[events.len() - 1].map_gen);
         // What each image needs, before anything is recorded (the store is borrowed here, recording takes it mutably).
@@ -936,8 +957,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }
         }
         if jobs.is_empty() {
-            return Ok(done);
+            return Ok(());
         }
+        let bases: Vec<u64> = jobs.iter().map(|j| j.base).collect();
+        let mut finished = 0;
+        let result = self.dense_jobs(io, jobs, done, &mut finished);
+        if let Err(why) = result {
+            // The jobs from the first one that did not finish keep their old spans and no later event need meet them: each image is refused by its own
+            // name and retired, so its next bind takes it again.
+            for &base in &bases[finished..] {
+                self.refuse_unfinished(io, base, why, generations);
+            }
+        }
+        result
+    }
+
+    /// The copies of the call's jobs, in order; `finished` counts the jobs that are done (their spans are the arena's now).
+    fn dense_jobs(&mut self, io: &mut Io<'_>, jobs: Vec<Job>, done: &mut Applied, finished: &mut usize) -> Result<(), &'static str> {
         let c = self.device();
         // One zero buffer for every layer zeroed by this call: the largest region's bytes, held to the frame's fence.
         let zero_bytes = jobs.iter().map(|j| j.zero.bytes).max().unwrap_or(0);
@@ -1001,8 +1037,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             if let Some(d) = self.active.surfaces.get_mut(&j.base).and_then(|e| e.dense.as_mut()) {
                 d.spans = j.spans;
             }
+            *finished += 1;
         }
-        Ok(done)
+        Ok(())
     }
 }
 

@@ -7486,6 +7486,9 @@ pub(super) struct Finding {
     /// It depends on a command that did not run or ran on unproven data (it goes away when that one is proven), not on the
     /// save.
     pub cascade: bool,
+    /// The memory range of the image it names, when the draw knows it (`images::texture_bytes` of the texture's own descriptor). None for a
+    /// storage image and for every finding that is not an image's. The census links a refused image read by it (`live::note_image_roots`).
+    pub bytes: Option<GuestRange>,
 }
 
 /// The commands whose writes a read of the image at `base` (memory `range`, when known) may see: the refused, skipped or
@@ -7710,7 +7713,10 @@ fn bound_unrun_findings<const OBSERVE: bool>(
     let run_all = unrun.run_all();
     macro_rules! found {
         ($kind:expr, $addr:expr, $roots:expr, $cascade:expr) => {{
-            out.push(Finding { kind: $kind, addr: $addr, roots: $roots, cascade: $cascade });
+            found!($kind, $addr, $roots, $cascade, None)
+        }};
+        ($kind:expr, $addr:expr, $roots:expr, $cascade:expr, $bytes:expr) => {{
+            out.push(Finding { kind: $kind, addr: $addr, roots: $roots, cascade: $cascade, bytes: $bytes });
             if !all {
                 return (out, None);
             }
@@ -7804,7 +7810,7 @@ fn bound_unrun_findings<const OBSERVE: bool>(
                         let bytes = footprint.ok();
                         if texture_memory_writer::<OBSERVE>(unrun, WriterRead::TextureMemory, footprint, shadow.as_deref_mut()) {
                             if !all { super::live::trace_texture(hole::READ_BEFORE_WRITE, "texture_bytes", &t, None, bytes); }
-                            found!(hole::READ_BEFORE_WRITE, d.base, image_roots(cx, d.base, bytes), true);
+                            found!(hole::READ_BEFORE_WRITE, d.base, image_roots(cx, d.base, bytes), true, bytes);
                         }
                         // The image's own contents, level by level over the view: nothing that ran wrote them and the save does
                         // not prove them.
@@ -7834,7 +7840,7 @@ fn bound_unrun_findings<const OBSERVE: bool>(
                                     alias_draw::failed(unrun, name, "sample_contents", 0, Some(t), Some(uses));
                                     super::live::trace_texture(name, "sample_contents", &t, Some(_level), None);
                                 }
-                                found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused);
+                                found!(name, d.base, if refused { image_roots(cx, d.base, bytes) } else { Vec::new() }, refused, bytes);
                             }
                         }
                         // `--run-all`: something tainted or refused wrote the surface, whatever the ledger says of it now.
@@ -7881,7 +7887,7 @@ fn bound_unrun_findings<const OBSERVE: bool>(
 /// Reads that follow a skipped writer (after the other checks, so those keep their names): the draw refuses; under
 /// `--run-all` it is tainted by each of them instead.
 fn check_unrun_reads<const OBSERVE: bool>(
-    cx: &mut Ctx<'_>, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, shadow: Option<&mut DrawVisit<'_>>, group: Option<&Group>,
+    cx: &mut Ctx<'_>, at: At, pair: &StagePair, items: [&[Item]; 2], issue: &Issue, sub: Option<u32>, shadow: Option<&mut DrawVisit<'_>>, group: Option<&Group>,
 ) -> Result<(), &'static str> {
     if !cx.unrun.is_replay() {
         return Ok(());
@@ -7890,7 +7896,15 @@ fn check_unrun_reads<const OBSERVE: bool>(
     let (found, err) = bound_unrun_findings::<OBSERVE>(cx, pair, items, issue, sub, run_all, shadow, group);
     if !run_all {
         return match (found.first(), err) {
-            (Some(f), _) => Err(f.kind),
+            (Some(f), _) => {
+                // A live draw (no replay's uses): the refused image read's commands and memory reach the census on this thread, before the draw's
+                // refusal is booked, so the reader can be linked to the command that wrote the image (`live::note_image_roots`; the booking's
+                // hole is at the image's base, `live::draw_read`). Findings of other names have no image to link.
+                if !cx.unrun.records_uses() && (f.kind == hole::READ_BEFORE_WRITE || f.kind == hole::IMAGE_CONTENTS_UNPROVEN) {
+                    super::live::note_image_roots(at, f.addr, &f.roots, f.bytes);
+                }
+                Err(f.kind)
+            }
             (None, Some(e)) => Err(e),
             (None, None) => Ok(()),
         };
@@ -10968,7 +10982,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
             super::images::note_stand_ins(&mut cx.unrun, cx.images.take_stand_ins());
         }
         // Reads that follow a skipped writer (after the checks above, so those keep their names): the draw refuses.
-        check_unrun_reads::<OBSERVE>(cx, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit), shadow.as_deref_mut(), self.group.as_ref())?;
+        check_unrun_reads::<OBSERVE>(cx, *at, pair, [&v_items, &p_items], issue, cx.io.arena.submission(at.queue, at.submit), shadow.as_deref_mut(), self.group.as_ref())?;
         let proved = if replay && run_all && !cx.unrun.tainted_now() { prove(cx, &self.census, shadow.as_deref_mut()) } else { proved };
         // ALIAS-07c: whether the draw is proved to write every texel of its colour targets (`images/alias/psword.rs`), asked only of a pixel program
         // whose exports `psfillproof` proved constant. The proof is `cover_of` (`coverproof::must_rect`) from the draw's own recorded state: its

@@ -1224,6 +1224,12 @@ fn name_holes<const OBSERVE: bool>(cx: &mut Ctx<'_>, named: &mut BTreeSet<(u64, 
     if cx.unrun.run_all() {
         let roots = super::image_roots(cx, read.surface.base, None);
         cx.unrun.taint_note(refusal::COLOR_LOAD_UNPROVEN, read.surface.base, &roots);
+    } else if cx.unrun.is_replay() && !cx.unrun.records_uses() && let Some(h) = holes.iter().find(|h| h.name == super::hole::READ_BEFORE_WRITE || h.name == super::hole::IMAGE_CONTENTS_UNPROVEN) {
+        // A live draw: the commands that may have written the image its load refused over go to the live engine, which hands them to the census with
+        // the command's first hole when that hole is this image's (`live::note_load_roots`; this pass does not hold the command). Only a refused load,
+        // so one image-contents lookup on the refusal path.
+        let roots = super::image_roots(cx, h.addr, None);
+        super::super::live::note_load_roots(h.addr, &roots);
     }
     for h in holes {
         let reported = if OBSERVE {
@@ -1601,5 +1607,40 @@ mod n20vx_tests {
         let (mut stores, mut backing) = (Vec::new(), Vec::new());
         assert_eq!(collect_stores(&Bare, &arena, &declaration(), Content::Native, false, &mut stores, &mut backing), Ok(false));
         assert!(stores.is_empty() && backing.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod wq_tests {
+    use super::*;
+    use crate::gpu::native_frame::images::Fixm3b1AttachmentRig as Rig;
+    use crate::gpu::native_frame::issue::seam::{Io, LiveBook, Unrun, UnrunBook, fakes::{HoleList, NoShaders, NoteRecorder, OneRun}};
+    use crate::gpu::native_frame::issue::taint;
+
+    /// WQ2: a refused attachment load of a live draw hands the commands that may have written the image to the live engine (which gives them to the
+    /// census with the command's first hole). A hole of another name, and a replay (it has its own survey), hand over nothing.
+    #[test]
+    fn wq2_a_refused_live_load_hands_its_image_roots_to_the_live_engine_and_nothing_else_does() {
+        let mut rig = Rig::new(false);
+        let base = rig.surface.base;
+        let read = Read { surface: rig.surface, level: 0, layers: (0, 1), samples: 1 };
+        let arena = OneRun { base: 0x10_0000, bytes: vec![0; 0x1000], save_holes: Vec::new() };
+        let (mut rec, mut holes) = (NoteRecorder(Vec::new()), HoleList::default());
+        let book = LiveBook::default();
+        let mut delta = Unrun::default();
+        delta.taint.image_note(base, taint::ALL, 8);
+        let _ = super::super::super::live::take_noted_load_roots();
+        for (name, expected) in [(super::super::hole::READ_BEFORE_WRITE, Some((base, vec![8u64]))), (super::super::hole::IMAGE_CONTENTS_UNPROVEN, Some((base, vec![8u64]))), ("other_refusal", None)] {
+            let mut cx = Ctx::live_call(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, rig.images(), &NoShaders, UnrunBook::live_call(&book, &mut delta));
+            name_holes::<false>(&mut cx, &mut BTreeSet::new(), read, vec![Hole::new(name, base)], None, None);
+            drop(cx);
+            assert_eq!(super::super::super::live::take_noted_load_roots(), expected, "{name}");
+        }
+        let mut replay = Unrun::default();
+        replay.taint.image_note(base, taint::ALL, 8);
+        let mut cx = Ctx::replay(Io { arena: &arena, rec: &mut rec, holes: &mut holes }, rig.images(), &NoShaders, &mut replay);
+        name_holes::<false>(&mut cx, &mut BTreeSet::new(), read, vec![Hole::new(super::super::hole::READ_BEFORE_WRITE, base)], None, None);
+        drop(cx);
+        assert_eq!(super::super::super::live::take_noted_load_roots(), None, "a replay notes nothing");
     }
 }

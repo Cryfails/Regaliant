@@ -48,12 +48,39 @@ fn native_upscaler_refusal(kind: Kind) -> &'static str {
     }
 }
 
+/// Which start makes the game window, surface and swapchain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WindowRoute {
+    /// No window: a headless run, a tool, or a test.
+    #[default]
+    None,
+    /// The reference executor's start (`vk::present::init`: it makes its own Vulkan device first).
+    OldCore,
+    /// The native output service's start, on the device the native host made (`vk::present::init_native`).
+    Native,
+}
+
+/// The one decision for the game window. A headless run has none. A native boot makes it in `Output::start`
+/// (after the native device and before the present worker), never through the reference executor's start, which
+/// would make that executor's device ahead of the native profile (f4f027b71). Window size and mode come from the
+/// shared window's own settings (`DS_WINDOW_SIZE`, `DS_FULLSCREEN`, `DS_WINDOW_BEHIND`, the PC tab).
+pub(crate) fn window_route(native: bool, headless: bool) -> WindowRoute {
+    match (native, headless) {
+        (_, true) => WindowRoute::None,
+        (true, false) => WindowRoute::Native,
+        (false, false) => WindowRoute::OldCore,
+    }
+}
+
+const WINDOW_TITLE: &str = "Regaliant - Demon's Souls";
+
 /// The selected adapter's output service. N gets the request before starting T.
 /// T verifies the actual Vulkan feature chain before handing back the profile.
 #[derive(Default)]
 pub(crate) struct Output {
     probed: DeviceUpscalers,
     temporal: Option<NativeTemporal>,
+    window: WindowRoute,
 }
 
 impl Output {
@@ -65,7 +92,22 @@ impl Output {
     /// Live only, once T has chosen an adapter but before it creates a logical device.
     /// Instance extensions come from `upscale::instance_extensions` before this step.
     pub(crate) fn probe(instance: &ash::Instance, adapter: vk::PhysicalDevice) -> Self {
-        Self { probed: upscale::probe_device(instance, adapter), temporal: None }
+        // The window is the game's: a headless run (`--headless`, `crate::HEADLESS`, set before the host starts) has none.
+        let window = window_route(true, crate::HEADLESS.load(Relaxed));
+        Self { probed: upscale::probe_device(instance, adapter), temporal: None, window }
+    }
+
+    /// The game window, surface and swapchain, on the device `NativeDevice::start` just made. The present worker
+    /// (`worker::start`) starts later, with the first native reader, and finds them. A failure is named in the log and the
+    /// boot goes on: the worker then refuses by name (`no_presentation_window`) instead of showing flips.
+    fn start_window(&self) {
+        if self.window != WindowRoute::Native {
+            return;
+        }
+        match crate::gpu::vk::present::init_native(WINDOW_TITLE) {
+            Ok(()) => {}
+            Err(why) => crate::error!("native output: no presentation window: {why}"),
+        }
     }
 
     /// The recorder uses this device's service. A prepared parameter block
@@ -96,6 +138,7 @@ impl NativeOutput for Output {
             crate::info!("native output: {} requested ({})",
                 Backend::Native.requested_upscaler(), native_upscaler_refusal(requested));
         }
+        self.start_window();
         Ok(())
     }
 
@@ -302,6 +345,7 @@ mod tests {
         let mut output = Output {
             probed: DeviceUpscalers { mask: Kind::Fsr.support_bit(), needs: wanted.clone() },
             temporal: None,
+            window: WindowRoute::None,
         };
         let mut profile = DeviceProfile {
             offer: Offer::from_report(Report::everything()),
@@ -326,6 +370,25 @@ mod tests {
         assert_eq!(output.shutdown(), Ok(()));
         assert!(output.temporal().is_err());
         assert_eq!(Backend::Native.aa_choices(), BASE_AA);
+    }
+
+    #[test]
+    fn the_game_window_is_made_by_the_native_output_and_never_by_the_old_core_under_native() {
+        // Native, not headless: the native output makes the window. The reference executor's start is not used.
+        assert_eq!(window_route(true, false), WindowRoute::Native);
+        // Headless makes none, native or not (tests and tools stay without a window).
+        assert_eq!(window_route(true, true), WindowRoute::None);
+        assert_eq!(window_route(false, true), WindowRoute::None);
+        // The reference executor keeps its own start.
+        assert_eq!(window_route(false, false), WindowRoute::OldCore);
+        // A native boot never routes to the old core's start, whatever the headless flag.
+        for headless in [false, true] {
+            assert_ne!(window_route(true, headless), WindowRoute::OldCore);
+        }
+        // An output service that was not told to make a window (a test, a default one) makes none and starts.
+        let output = Output::default();
+        assert_eq!(output.window, WindowRoute::None);
+        output.start_window();
     }
 
     #[test]

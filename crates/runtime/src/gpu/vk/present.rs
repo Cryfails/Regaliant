@@ -1101,8 +1101,27 @@ pub fn hidden_line() -> String {
     }
 }
 
+/// The old core's start: makes the Vulkan device if none exists, then the window, surface and swapchain.
 pub fn init(title: &str) -> Result<(), String> {
     super::init()?;
+    create_window_and_swapchain(title)
+}
+
+/// A native boot's start: the window, surface and swapchain on the device the native host already made
+/// (`runtime_host`, `NativeOutput::start`). It never makes a device (`vk::init` would make the reference
+/// executor's, before the native profile), so it refuses until one exists. The window settings
+/// (`DS_WINDOW_SIZE`, `DS_FULLSCREEN`, `DS_WINDOW_BEHIND`, the PC tab's window mode) are the shared window's own.
+pub(crate) fn init_native(title: &str) -> Result<(), String> {
+    if super::try_ctx().is_none() {
+        return Err("vulkan_not_initialized".into());
+    }
+    if ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    create_window_and_swapchain(title)
+}
+
+fn create_window_and_swapchain(title: &str) -> Result<(), String> {
     let w = window::create(title, 1280, 720)?;
     let c = ctx();
     unsafe {

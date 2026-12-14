@@ -3047,7 +3047,12 @@ This happens when other software takes that range. Restart the PC and try again.
         }
     }
     let translation_tool = cfg.compile_bench.is_some() || cfg.precompile_all.is_some();
-    if !native && !cfg.headless {
+    // The reference executor's window start makes its own Vulkan device, so it never runs under a native boot (f4f027b71). A native
+    // boot makes its window, surface and swapchain in the native output service's start, on the native device
+    // (`output_settings::window_route`, `present::init_native`); headless runs make none.
+    if gpu::native_frame::output_settings::window_route(native, cfg.headless)
+        == gpu::native_frame::output_settings::WindowRoute::OldCore
+    {
         if let Err(e) = gpu::vk::present::init("Regaliant - Demon's Souls") {
             warn!("no presentation window: {e}");
         }

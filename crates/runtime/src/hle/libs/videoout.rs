@@ -214,6 +214,10 @@ fn vblank_thread() {
     let mut locked: Option<Duration> = None;
     // The pacing as last logged: (kind, refreshes or 0, the limit's time in microseconds).
     let mut logged: (u8, u32, u64) = (0, 0, 0);
+    // On the display's grid with a mix of two whole numbers of refreshes between flips
+    // (`displayclock::mixed_refreshes`): the average (0: no mix), the next flip's ideal place
+    // in the title's vblanks and the refreshes to the vblank nearest it (0: none yet).
+    let (mut mix_r, mut mix_ideal, mut mix_next) = (0.0f64, 0.0f64, 0u64);
     let mut ticked = true;
     crate::displayclock::start();
     crate::vrr::start();
@@ -345,8 +349,23 @@ fn vblank_thread() {
             // Flips apart in ticks on a grid, and the time between flips the limit asks for.
             let (interval, pace): (u64, Duration) = match locked {
                 Some(display) if grid => {
-                    let n = crate::displayclock::forced_refreshes().unwrap_or_else(|| limit_fps.map_or(1, |f| crate::displayclock::refreshes_for(1.0 / display.as_secs_f64(), f))) as u64;
-                    (n, display * n as u32)
+                    let hz = 1.0 / display.as_secs_f64();
+                    let forced = crate::displayclock::forced_refreshes();
+                    match limit_fps.filter(|_| forced.is_none()).and_then(|f| crate::displayclock::mixed_refreshes(hz, f)) {
+                        // (The pace stays the limit's own time: the game's physics step.)
+                        Some(r) => {
+                            if (r - mix_r).abs() > 0.01 {
+                                (mix_ideal, mix_next) = (0.0, 0);
+                            }
+                            mix_r = r;
+                            (if mix_next > 0 { mix_next } else { r.floor() as u64 }, display.mul_f64(r))
+                        }
+                        None => {
+                            mix_r = 0.0;
+                            let n = forced.unwrap_or_else(|| limit_fps.map_or(1, |f| crate::displayclock::refreshes_for(hz, f))) as u64;
+                            (n, display * n as u32)
+                        }
+                    }
                 }
                 _ if !grid => (1, limit_gap(p.flip_rate)),
                 _ => {
@@ -361,7 +380,8 @@ fn vblank_thread() {
                 }
             };
             // (The limit's time to the tenth of a millisecond: a display's measured period wanders.)
-            let kind = (if !grid { 3 } else if locked.is_some() { 2 } else { 1 }, if locked.is_some() && grid { interval as u32 } else { 0 }, (pace.as_micros() as u64 + 50) / 100);
+            let mixed = grid && locked.is_some() && mix_r > 0.0;
+            let kind = (if !grid { 3 } else if locked.is_some() { 2 } else { 1 }, if mixed { mix_r.floor() as u32 } else if locked.is_some() && grid { interval as u32 } else { 0 }, (pace.as_micros() as u64 + 50) / 100);
             if kind != logged || cap != last_cap {
                 logged = kind;
                 last_cap = cap;
@@ -370,7 +390,11 @@ fn vblank_thread() {
                 match (kind.0, locked) {
                     (2, Some(display)) => {
                         let rhz = 1.0 / display.as_secs_f64();
-                        crate::info!("pacing: the display's grid ({rhz:.3} Hz measured): the title's vblank at each of its vblanks, flips at least {interval} apart ({:.2} frames a second at most; {limit})", rhz / interval as f64);
+                        if mixed {
+                            crate::info!("pacing: the display's grid ({rhz:.3} Hz measured): the title's vblank at each of its vblanks, flips {} or {} apart, {mix_r:.3} on average ({:.2} frames a second at most; {limit})", mix_r.floor(), mix_r.ceil(), rhz / mix_r);
+                        } else {
+                            crate::info!("pacing: the display's grid ({rhz:.3} Hz measured): the title's vblank at each of its vblanks, flips at least {interval} apart ({:.2} frames a second at most; {limit})", rhz / interval as f64);
+                        }
                     }
                     (3, _) => crate::info!("pacing: off the grid ({}): a ready frame is shown {}; the title's vblank on its own {:.2} Hz timer", if vrr { "variable refresh" } else { "`tune flip_grid` 0" }, if pace.is_zero() { "at once".to_string() } else { format!("{:.3} ms after the last at the earliest ({limit})", pace.as_secs_f64() * 1e3) }, 1.0 / period.as_secs_f64()),
                     _ => crate::info!("pacing: the vblank thread's own {:.2} Hz timer: flips at least {interval} vblank(s) apart ({limit}{})", 1.0 / period.as_secs_f64(), if cap > 0 { format!(", `tune frame_cap` {cap}") } else { String::new() }),
@@ -393,6 +417,17 @@ fn vblank_thread() {
                     p.tsc = unsafe { core::arch::x86_64::_rdtsc() };
                 }
                 p.last_flip_vblank = p.vblanks;
+                // (The mix's next flip: at the vblank nearest the ideal place one average on.
+                // A flip later than its ideal place starts the line again there: a late frame
+                // is not made up for by shorter ones.)
+                if mixed {
+                    let v = p.vblanks as f64;
+                    let from = if mix_ideal == 0.0 || v > mix_ideal + 0.5 { v } else { mix_ideal };
+                    mix_ideal = from + mix_r;
+                    mix_next = ((mix_ideal - v).round().max(0.0) as u64).clamp(mix_r.floor() as u64, mix_r.ceil() as u64);
+                } else {
+                    (mix_ideal, mix_next) = (0.0, 0);
+                }
                 // The flip's own time: the tick's on a grid; off it the next place on the
                 // limit's line while the frame is on time (within a millisecond), else now.
                 last_flip = if grid {

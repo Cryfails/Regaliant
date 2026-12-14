@@ -28,6 +28,10 @@ pub const MERGE_LOCAL: u32 = 8;
 pub const MERGE_PC_DWORDS: u32 = 6;
 /// The mask kernel's push-constant dwords.
 pub const MASK_PC_DWORDS: u32 = 7;
+/// The longest motion vector component the upscalers are given: the title's vectors are in the
+/// picture's units (1 its whole width or height a frame, the SDKs told the render size as their
+/// scale); past it a vector is garbage, made 0.
+pub const MOTION_LIMIT: f32 = 1.0;
 
 fn global(b: &mut Builder, ptr_ty: Word, sc: StorageClass) -> Word {
     let id = b.id();
@@ -253,9 +257,10 @@ fn build_mask() -> Result<Vec<u32>, rspirv::dr::Error> {
 }
 
 /// The motion kernel's SPIR-V: the title's motion vectors (binding 0) copied to the upscalers'
-/// (binding 1) with each component that is not finite made 0 (the title's vectors hold a few NaN
-/// texels in many frames; the SDKs are owed finite ones, NATIVE-FINDINGS.md 2026-12-11). Push
-/// constants (the mask kernel's count): the size, then 1 to check, 0 not to, then unused.
+/// (binding 1) with each vector that has a component not finite or longer than `MOTION_LIMIT`
+/// made 0 (the title's vectors hold a few NaN texels in many frames; the SDKs are owed finite
+/// ones in their range, NATIVE-FINDINGS.md 2026-12-11 and 2026-12-14). Push constants (the mask
+/// kernel's count): the size, then 1 to check, 0 not to, then unused.
 pub fn motion_spirv() -> Vec<u32> {
     build_motion().expect("the upscalers' motion kernel")
 }
@@ -324,13 +329,31 @@ fn build_motion() -> Result<Vec<u32>, rspirv::dr::Error> {
     let src = b.load(img, None, imgs[0], None, [])?;
     let m = b.image_read(v4f, None, src, at, None, [])?;
     let check = b.i_not_equal(bool_, None, pcw[2], zero_u)?;
-    let mut out = Vec::new();
+    // (A vector with a component not finite or past a whole picture a frame, MOTION_LIMIT, made
+    // 0 whole: GitHub issue 61's character, white and black in blocks with DLSS, is how a
+    // network takes inputs far out of its range.)
+    let lim = b.constant_bit32(f32t, MOTION_LIMIT.to_bits());
+    let nlim = b.constant_bit32(f32t, (-MOTION_LIMIT).to_bits());
+    let mut comps = Vec::new();
+    let mut bad = None;
     for k in 0..2u32 {
         let v = b.composite_extract(f32t, None, m, [k])?;
         let n = b.is_nan(bool_, None, v)?;
         let i = b.is_inf(bool_, None, v)?;
-        let bad = b.logical_or(bool_, None, n, i)?;
-        let bad = b.logical_and(bool_, None, bad, check)?;
+        let hi = b.f_ord_greater_than(bool_, None, v, lim)?;
+        let lo = b.f_ord_less_than(bool_, None, v, nlim)?;
+        let a = b.logical_or(bool_, None, n, i)?;
+        let o = b.logical_or(bool_, None, hi, lo)?;
+        let this = b.logical_or(bool_, None, a, o)?;
+        bad = Some(match bad {
+            None => this,
+            Some(p) => b.logical_or(bool_, None, p, this)?,
+        });
+        comps.push(v);
+    }
+    let bad = b.logical_and(bool_, None, bad.expect("two components"), check)?;
+    let mut out = Vec::new();
+    for v in comps {
         out.push(b.select(f32t, None, bad, zero, v)?);
     }
     let o = b.composite_construct(v4f, None, [out[0], out[1], zero, zero])?;

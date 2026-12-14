@@ -552,6 +552,12 @@ fn make_device_dlss(dir: &std::path::Path, asks: &[::native::gpu::Ask]) -> Resul
         crate::info!("native upscaler: DLSS not offered: {why}");
         return ::native::gpu::Gpu::new_asking(None, asks);
     }
+    // (The versions of the player's own DLSS file and Streamline's, for the reports: GitHub issue
+    // 61's fault was seen with one player's DLSS only, 2026-12-14.)
+    {
+        let v = |f: &str| crate::gpu::upscale::file_version(&dir.join(f)).unwrap_or_else(|| "none".into());
+        crate::info!("native upscaler: DLSS files: nvngx_dlss.dll {}, sl.dlss.dll {}, nvngx_dlssg.dll {}", v("nvngx_dlss.dll"), v("sl.dlss.dll"), v("nvngx_dlssg.dll"));
+    }
     // (Its crash safety: `dlss_check`.)
     if let Err(why) = super::dlss_check::may_load(&dir) {
         crate::warn!("native upscaler: DLSS not offered: {why}");
@@ -819,6 +825,8 @@ pub struct Up {
     last_logged: ((u32, u32), (u32, u32)),
     /// The camera of the last evaluation (a cut against it: a new history).
     last_cam: Option<crate::jitter::Cam>,
+    /// The exposure the last evaluation's dispatch was given by the title (0: none yet).
+    last_expo: f32,
     /// Cuts seen.
     cuts: u64,
     /// New histories begun (each said with its reasons, the first 64, then at powers of two).
@@ -1097,6 +1105,8 @@ pub struct TaaInputs {
     pub output_view: vk::ImageView,
     /// The exposure's device address (0: none found).
     pub exposure: u64,
+    /// The exposure as the title wrote it for this dispatch (0: not read).
+    pub exposure_value: f32,
     /// The title's mask of what its TAA takes mostly from the current frame (`TAA_MASK`).
     pub mask: Option<(crate::gpu::images::ImageKey, Img)>,
     /// A storage view of it made for this evaluation (retired after it).
@@ -1311,7 +1321,7 @@ fn cut_of(c: &crate::jitter::Cam, l: &crate::jitter::Cam) -> Option<String> {
 
 impl Up {
     fn new() -> Up {
-        Up { ui: UiScale { k: None, failed: false, img: None }, fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, chain: Vec::new(), last_cam: None, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None, fg_in: FgIn { hudless: None, ui: None, empty: None, drawn: None } }
+        Up { ui: UiScale { k: None, failed: false, img: None }, fsr: None, dlss: None, xess: None, failed: [None, None, None, None], last_choice: Choice::Off, dlss_range: None, xess_range: None, merge: None, out: None, last: None, last_flip: 0, seen: [vk::Image::null(); 3], evals: 0, out_index: None, last_size: ((0, 0), (0, 0)), last_logged: ((0, 0), (0, 0)), view: (0, 0, 0), comp: None, tiles: None, chain: Vec::new(), last_cam: None, last_expo: 0.0, cuts: 0, resets: 0, expo_watch: None, expo: None, mask_k: None, mask_failed: false, react: None, motion_k: None, motion_failed: false, mclean: None, fg_in: FgIn { hudless: None, ui: None, empty: None, drawn: None } }
     }
 
     /// Upscaler `c` cannot run: said once, the title's TAA from now on while it is chosen.
@@ -1744,6 +1754,17 @@ pub fn after_taa(ex: &mut Exec, img: &mut super::images::Reg, flip: u64, t: &Taa
     }
     if up.evals > 0 && up.last_choice != ch {
         why_new.push(format!("{} after {}", ch.name(), up.last_choice.name()));
+    }
+    // (A jump of the exposure in one frame, a scene's own against another's, starts a new history
+    // too: the title's eye adaptation moves it by a few percent a frame. GitHub issue 61's
+    // session went from 82.7 to 833 at character creation two frames before the camera's cut,
+    // and its character was then drawn white with black blotches with DLSS.)
+    let ev = t.exposure_value;
+    if up.evals > 0 && up.last_expo > 0.0 && ev > 0.0 && (ev / up.last_expo > EXPO_JUMP || up.last_expo / ev > EXPO_JUMP) {
+        why_new.push(format!("the exposure went from {} to {ev}", up.last_expo));
+    }
+    if ev > 0.0 && ev.is_finite() {
+        up.last_expo = ev;
     }
     let reset = !why_new.is_empty();
     if reset {
@@ -2490,6 +2511,9 @@ impl SendBuf {
         self.0
     }
 }
+
+/// The factor between two frames' exposures that starts a new history.
+const EXPO_JUMP: f32 = 4.0;
 
 /// The exposure watch's slots (one a flip, read once the GPU is past it).
 const EXPO_SLOTS: u64 = 64;

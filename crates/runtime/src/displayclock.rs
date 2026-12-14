@@ -143,6 +143,23 @@ pub fn refreshes_for(display_hz: f64, limit_fps: f64) -> u32 {
     if n > 1 && display_hz / (n as f64) < limit_fps * 0.7 { n - 1 } else { n }
 }
 
+/// Under a frame limit on a fixed-refresh screen whose rate is no multiple of the limit's: the
+/// average number of refreshes between flips that keeps the limit, where no whole number keeps
+/// it within 3% (`refreshes_for`) and the screen gives at least four refreshes a frame. Flips
+/// are then one or the other of the two whole numbers around it apart, at most one refresh, a
+/// quarter of a frame or less, from each other (60 fps at 320 Hz: 5 or 6, 53.3 fps before, GitHub
+/// issue 60), and the game's step follows the flips' own times. None: a whole number serves
+/// (144 and 165 Hz keep an even 48 and 55, a mix of 2 and 3 being a third of a frame uneven).
+/// `DS_PACE_MIX=0`: never.
+pub fn mixed_refreshes(display_hz: f64, limit_fps: f64) -> Option<f64> {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !(display_hz > 0.0 && limit_fps > 0.0) || *OFF.get_or_init(|| std::env::var("DS_PACE_MIX").ok().as_deref() == Some("0")) {
+        return None;
+    }
+    let (n, r) = (refreshes_for(display_hz, limit_fps), display_hz / limit_fps);
+    (display_hz / (n as f64) < limit_fps * 0.97 && r >= 4.0).then_some(r)
+}
+
 /// The refreshes between flips the vblank thread keeps now (0: its own timer), for the status.
 pub static FLIPS_APART: AtomicU32 = AtomicU32::new(0);
 
@@ -423,5 +440,12 @@ mod tests {
         assert_eq!([n60(72.0), n60(75.0), n60(50.0)], [1, 1, 1]);
         let n30 = |hz: f64| refreshes_for(hz, 29.97);
         assert_eq!([n30(60.0), n30(120.0), n30(144.0), n30(165.0), n30(240.0)], [2, 4, 5, 6, 8]);
+    }
+
+    #[test]
+    fn a_mix_only_where_one_refresh_is_a_quarter_of_a_frame_or_less() {
+        let m60 = |hz: f64| super::mixed_refreshes(hz, 59.94).map(|r| (r * 100.0).round() / 100.0);
+        assert_eq!([m60(320.0), m60(280.0), m60(390.0)], [Some(5.34), Some(4.67), Some(6.51)]);
+        assert_eq!([m60(60.0), m60(120.0), m60(144.0), m60(165.0), m60(240.0), m60(300.0), m60(360.0), m60(500.0)], [None; 8]);
     }
 }

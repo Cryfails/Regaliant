@@ -2810,6 +2810,15 @@ struct Prebuild {
     unbegun: Option<(Duration, u8)>,
 }
 
+/// The threads waiting for a pipeline a worker builds (`Prebuild::take`).
+static PIPE_WAITERS: AtomicU32 = AtomicU32::new(0);
+
+/// A pipeline being built that work waits for: one waited for (`PIPE_WAITERS`) or one in the
+/// making (`native::exec::PIPE_PHASE`).
+fn pipe_building() -> bool {
+    PIPE_WAITERS.load(Ordering::Relaxed) > 0 || ::native::exec::PIPE_PHASE.load(Ordering::Relaxed) != 0
+}
+
 /// Who handed a pipeline to the workers (`Prebuild::began`).
 const BEGUN_BY: [&str; 4] = ["the look-ahead", "the queued work at a miss", "the preparation", "the background (a variant swapped in once made)"];
 
@@ -3356,6 +3365,16 @@ impl Prebuild {
         }
         let (m, cv) = &*self.done;
         let mut g = m.lock();
+        // (Counted while it waits: the title's reads of GPU results wait on while a pipeline is
+        // being built, `alone_wait_writes`.)
+        PIPE_WAITERS.fetch_add(1, Ordering::Relaxed);
+        struct Waiting;
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                PIPE_WAITERS.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let _waiting = Waiting;
         loop {
             if let Some(r) = g.remove(key) {
                 self.inflight.remove(key);
@@ -5819,7 +5838,34 @@ pub fn reads_waiting() -> u64 {
     READS_WAITING.load(Ordering::Relaxed)
 }
 
+/// `DS_NATIVE_ALONE_READ_SKIP` (a test): whether a read of `ranges` is one not waited for (the
+/// first 16 such logged with their first byte and the guest thread's flip).
+fn read_skipped(ranges: &[(u64, u64)]) -> bool {
+    static SIZES: OnceLock<Vec<u64>> = OnceLock::new();
+    let sizes = SIZES.get_or_init(|| {
+        std::env::var("DS_NATIVE_ALONE_READ_SKIP").map_or(Vec::new(), |v| v.split(['/', '+']).filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect())
+    });
+    if sizes.is_empty() {
+        return false;
+    }
+    let n: u64 = ranges.iter().map(|r| r.1).sum();
+    if !sizes.contains(&n) {
+        return false;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let k = SAID.fetch_add(1, Ordering::Relaxed);
+    if k < 16 {
+        crate::info!("native exec: a read of the title's GPU results of {n:#x} bytes at {:#x} not waited for (DS_NATIVE_ALONE_READ_SKIP, {} so far) at flip {}", ranges.first().map_or(0, |r| r.0), k + 1, crate::gpu::FRAMES.load(Ordering::Relaxed));
+    }
+    true
+}
+
 pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
+    // (`DS_NATIVE_ALONE_READ_SKIP=<hex size>[/<hex size>]`, a test: reads of exactly those sizes
+    // in all, from any of the title's readers, not waited for, as a read given up on.)
+    if read_skipped(ranges) {
+        return Some(false);
+    }
     // (`DS_NATIVE_ALONE_WAIT_LOG=<n>`, diagnosis: the first n waits and every 50th after, each
     // with its range, the submissions it needs, how far the walk and the guest thread were then,
     // and its time.)
@@ -5887,7 +5933,37 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
     // (Woken as the guest thread notes submissions done, `shadow::progress_notify`, instead of
     // polling in 100 us sleeps.)
     READS_WAITING.fetch_add(1, Ordering::Relaxed);
-    let ok = super::shadow::progress_wait(limit, || met() || EXEC_STOP.load(Ordering::Relaxed)) && met();
+    // (`limit` with nothing moving, not in all: the work a read needs may sit behind pipeline
+    // builds, 8-11 s at a level load in runs -213500 and -224620 and up to 9 s in the user's 0.2.0
+    // session, and the title went on with the GPU results not yet written (17 reads in -224620,
+    // 3 in that session). It waits on while the queues it needs get submissions done or a
+    // pipeline is being built, and gives up after `limit` with neither (a submission that waits
+    // for the reading thread itself) or after a minute in all.)
+    let done_sum = || {
+        let d = ALONE_DONE.lock();
+        need.iter().map(|&(q, _)| d.get(&q).copied().unwrap_or(0)).fold(0u64, u64::wrapping_add)
+    };
+    // (`DS_NATIVE_ALONE_PATIENT=0`, the A/B of 2026-12-14: given up after `limit` in all, as
+    // before.)
+    static PATIENT: OnceLock<bool> = OnceLock::new();
+    let patient = *PATIENT.get_or_init(|| std::env::var("DS_NATIVE_ALONE_PATIENT").ok().as_deref() != Some("0"));
+    let ok = if !patient {
+        super::shadow::progress_wait(limit, || met() || EXEC_STOP.load(Ordering::Relaxed)) && met()
+    } else {
+        let mut moved = (done_sum(), Instant::now());
+        loop {
+            if super::shadow::progress_wait(limit.min(Duration::from_millis(100)), || met() || EXEC_STOP.load(Ordering::Relaxed)) {
+                break met();
+            }
+            let n = done_sum();
+            if n != moved.0 || pipe_building() {
+                moved = (n, Instant::now());
+            }
+            if moved.1.elapsed() >= limit || t.elapsed() >= Duration::from_secs(60) || crate::gpu::shutting_down() {
+                break false;
+            }
+        }
+    };
     READS_WAITING.fetch_sub(1, Ordering::Relaxed);
     if let Some((done, walked)) = before {
         let k = ALONE_READ_WAITS[0].load(Ordering::Relaxed);
@@ -5899,7 +5975,7 @@ pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool>
     ALONE_READ_WAITS[0].fetch_add(1, Ordering::Relaxed);
     ALONE_READ_WAITS[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     if !ok && ALONE_READ_WAITS[2].fetch_add(1, Ordering::Relaxed) < 8 {
-        crate::warn!("native exec: alone mode: a read of the title's GPU results ({:#x}+{:#x}, allocator {}) waited {} ms for submissions {need:x?} (queue, number) and went on without them (done: {:x?})", ranges[0].0, ranges[0].1, crate::engine::owner(ranges[0].0), limit.as_millis(), ALONE_DONE.lock());
+        crate::warn!("native exec: alone mode: a read of the title's GPU results ({:#x}+{:#x}, allocator {}) waited {} ms ({} ms with nothing moving) for submissions {need:x?} (queue, number) and went on without them (done: {:x?})", ranges[0].0, ranges[0].1, crate::engine::owner(ranges[0].0), t.elapsed().as_millis(), limit.as_millis(), ALONE_DONE.lock());
     } else if ok && t.elapsed() > Duration::from_millis(900) {
         static LONG: AtomicU64 = AtomicU64::new(0);
         if LONG.fetch_add(1, Ordering::Relaxed) < 40 {
@@ -7282,15 +7358,65 @@ fn buf_writers() -> &'static [(u64, u64)] {
 fn buf_writers_note(h: u64, queue: u32, wr: &[(u64, u64)]) {
     static SEEN: parking_lot::Mutex<Option<HashMap<(u64, usize), u64>>> = parking_lot::Mutex::new(None);
     let flip = WALK_FLIP.load(Ordering::Relaxed);
+    let mut all: Vec<(u64, u64)> = buf_writers().to_vec();
+    all.extend(TRACE_BUF_WATCH.lock().iter().copied());
     let mut g = SEEN.lock();
     let seen = g.get_or_insert_with(HashMap::new);
-    for (i, &(rb, rn)) in buf_writers().iter().enumerate() {
+    for (i, &(rb, rn)) in all.iter().enumerate() {
         if let Some(&(b, n)) = wr.iter().find(|&&(b, n)| b < rb + rn && rb < b + n) {
             let c = seen.entry((h, i)).or_insert(0);
             *c += 1;
             if *c == 1 || *c % 4096 == 0 {
                 crate::info!("native exec: buffer writers: {h:016x} writes {b:#x}+{n:#x} into the watched {rb:#x}+{rn:#x} at walk flip {flip} on queue {queue:#x} (such dispatch {})", *c);
             }
+        }
+    }
+}
+
+/// Whether the buffer writers are logged (`buf_writers`, or ranges the trace watches).
+fn buf_watch_any() -> bool {
+    !buf_writers().is_empty() || TRACE_BUF_ON.load(Ordering::Relaxed)
+}
+
+/// The traced program's buffers watched by `trace_watch_arm`: their writers logged as
+/// `buf_writers`' are.
+static TRACE_BUF_WATCH: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+static TRACE_BUF_ON: AtomicBool = AtomicBool::new(false);
+
+/// `DS_NATIVE_EXEC_TRACE_WATCH=<r>+<hex offset>[/...]` (diagnosis, two at most): the first time
+/// the traced program's buffer r<r> is a MiB or more, a hardware write watchpoint on that offset
+/// of it (slots 2 and 3, `exception::set_watch`: each write's thread and frames logged, the first
+/// `DS_WATCH_MAX`), and the programs writing into the buffer logged (`buf_writers_note`). The
+/// buffer's address differs by boot (the fog's probe light, 2026-12-14: who writes it).
+fn trace_watch_arm(ranges: &[(usize, u64, u64)]) {
+    static SPEC: OnceLock<Vec<(usize, u64)>> = OnceLock::new();
+    static ARMED: AtomicU32 = AtomicU32::new(0);
+    let spec = SPEC.get_or_init(|| {
+        std::env::var("DS_NATIVE_EXEC_TRACE_WATCH").ok().map_or_else(Vec::new, |v| {
+            v.split(['/', ','])
+                .filter_map(|e| {
+                    let (r, o) = e.trim().split_once('+')?;
+                    Some((r.trim_start_matches('r').parse().ok()?, u64::from_str_radix(o.trim().trim_start_matches("0x"), 16).ok()?))
+                })
+                .take(2)
+                .collect()
+        })
+    });
+    for (i, &(r, off)) in spec.iter().enumerate() {
+        if ARMED.load(Ordering::Relaxed) & (1 << i) != 0 {
+            continue;
+        }
+        if let Some(&(_, base, size)) = ranges.iter().find(|x| x.0 == r && x.2 >= 1 << 20 && off + 8 <= x.2) {
+            ARMED.fetch_or(1 << i, Ordering::Relaxed);
+            {
+                let mut w = TRACE_BUF_WATCH.lock();
+                if !w.contains(&(base, size)) {
+                    w.push((base, size));
+                }
+            }
+            TRACE_BUF_ON.store(true, Ordering::Relaxed);
+            let n = crate::exception::set_watch(2 + i, base + off, 1, 8, false);
+            crate::info!("native exec: trace watch: r{r} {base:#x}+{size:#x}: its writers logged, writes to {:#x} watched ({n} threads armed)", base + off);
         }
     }
 }
@@ -10895,6 +11021,11 @@ impl Front {
             let (first, end) = (base >> 12, ((base + size - 1) >> 12) + 1);
             if write {
                 self.rule.note_write(first, end, base, base + size, writer);
+                // (Stamped here too: the traces' "the executor's writes" said never for every
+                // buffer the executor's work wrote, the GI's probe light among them, 2026-12-14.)
+                if own_ww() {
+                    note_exec_write(first, end);
+                }
             }
             // (`take_dedupe`: a range met already in this stretch is listed there, and its pages
             // stamped touched there: stamped at every meeting, ~66,000 ranges a flip, 91% of them
@@ -11353,7 +11484,7 @@ impl Front {
         if SLOT_TRACE_ON.load(Ordering::Relaxed) {
             walk_slot_note(prog.hash, disp_extent(&groups, local), &pre.srcs.images, self.queue);
         }
-        if !buf_writers().is_empty() && !wranges.is_empty() {
+        if buf_watch_any() && !wranges.is_empty() {
             buf_writers_note(prog.hash, self.queue, &wranges);
         }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb, h: self.load_h, gpu: Vec::new(), batch: Vec::new() })));
@@ -11742,7 +11873,7 @@ impl Front {
         if SLOT_TRACE_ON.load(Ordering::Relaxed) {
             walk_slot_note(prog.hash, disp_extent(&groups, local), &pre.srcs.images, self.queue);
         }
-        if !buf_writers().is_empty() && !wranges.is_empty() {
+        if buf_watch_any() && !wranges.is_empty() {
             buf_writers_note(prog.hash, self.queue, &wranges);
         }
         self.ops.push(Op::Dispatch(op_box(1, &mut self.disp_pool, Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges.to_vec()), wb: if alone() { alone_wb(&wranges, self.queue, prog.hash) } else { WbRanges::new() }, h: self.load_h, gpu, batch: Vec::new() })));
@@ -23786,7 +23917,9 @@ impl Lister {
             Some((_, n)) if n.storage => self.ex.image_view(n, ash::vk::ImageViewType::TYPE_2D, n.desc.format, ash::vk::ComponentMapping::default(), 0, 1, 0, 1, true).ok(),
             _ => None,
         };
-        let t = super::upscale::TaaInputs { color: c, depth: dp, motion: m, output: o, output_view: view, exposure, mask, mask_view, motion_view };
+        // (The exposure as the title wrote it, read where it wrote it: its new history at a jump.)
+        let exposure_value = constants.filter(|&b| readable(b, 4)).map_or(0.0, |b| unsafe { (b as *const f32).read_volatile() });
+        let t = super::upscale::TaaInputs { color: c, depth: dp, motion: m, output: o, output_view: view, exposure, exposure_value, mask, mask_view, motion_view };
         super::upscale::after_taa(&mut self.ex, &mut self.img, self.flips, &t);
         let done: Vec<ash::vk::ImageView> = mask_view.into_iter().chain(motion_view).collect();
         if !done.is_empty() {
@@ -23909,6 +24042,7 @@ impl Lister {
         if trace_read() && super::images::traced(d.prog.hash) && (trace_every() > 0 || self.img.title_flip >= super::images::trace_from()) && trace_every_due(self.img.title_flip) && self.stats.read_traces < trace_read_cap() {
             self.stats.read_traces += 1;
             let ranges = d.w.buffer_ranges(d.rec.user(), d.rec.code(), &mut super::shadow::Guest);
+            trace_watch_arm(&ranges);
             let mut parts: Vec<String> = Vec::new();
             for (r, base, size) in ranges {
                 let n = size.min(32) as usize & !3;

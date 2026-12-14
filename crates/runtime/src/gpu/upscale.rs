@@ -1562,6 +1562,32 @@ fn system_dir() -> Option<PathBuf> {
 /// Streamline's files, NVIDIA's driver library and the port's version, as a line
 /// (`streamline-ok.txt` and `streamline-crashed.txt` hold the line they were written for: a check
 /// is made again once it differs, a driver update included).
+/// A file's version from its version resource (`a.b.c.d`; None: no file or no version).
+pub fn file_version(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut h = 0u32;
+        let n = GetFileVersionInfoSizeW(w.as_ptr(), &mut h);
+        if n == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        if GetFileVersionInfoW(w.as_ptr(), 0, n, buf.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let root: [u16; 2] = [u16::from(b'\\'), 0];
+        let mut p: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if VerQueryValueW(buf.as_ptr().cast(), root.as_ptr(), &mut p, &mut len) == 0 || p.is_null() || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let fi = &*(p as *const VS_FIXEDFILEINFO);
+        Some(format!("{}.{}.{}.{}", fi.dwFileVersionMS >> 16, fi.dwFileVersionMS & 0xffff, fi.dwFileVersionLS >> 16, fi.dwFileVersionLS & 0xffff))
+    }
+}
+
 fn streamline_files_line(dir: &Path) -> String {
     let mut v = vec![format!("Regaliant {}", env!("REGALIANT_VERSION"))];
     let files = ["nvngx_dlss.dll", "sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"].map(|f| dir.join(f));

@@ -650,11 +650,20 @@ pub(crate) fn bind_ordered_texture_lifetime(
     let op = io.rec.write_claims()?.operation(at, ordinal)?;
     let access = history::Access::Gpu { op, usage: Use::TransferDst };
     let mut capture = None;
+    // G487 carry: a fill that changed under the receipt (`resource_clear_fill_changed`) ends the receipt route, never the bind: the ordinary bind goes on and takes the
+    // metadata as the game's memory and the held fills have it now (`carry_keys_start`). Nothing was staged or recorded before the checks that set this.
+    let mut receipt_ended = false;
     visit(&mut |images| {
         let spans = [request.plane, request.metadata_bytes].map(clear_region);
         let plane = images.resource_backing(io.arena, spans[0])?;
         let metadata = images.resource_backing(io.arena, spans[1])?;
-        let observed = images.capture_clear(request, fill, access, &plane, &metadata)?;
+        let observed = match images.capture_clear(request, fill, access, &plane, &metadata) {
+            Err(changed) if images.stand.carry && changed == refill::dcckeys::why::CLEAR_FILL_CHANGED => {
+                receipt_ended = true;
+                return Ok(());
+            }
+            other => other?,
+        };
         let mut cuts = Vec::new();
         images.with_resource_alias_plan(|aliases| aliases.lifetime_cuts(io.arena, &spans[..1], &mut cuts))?;
         if cuts != observed.cuts {
@@ -663,6 +672,9 @@ pub(crate) fn bind_ordered_texture_lifetime(
         capture = Some(observed);
         Ok(())
     })?;
+    if receipt_ended {
+        return Ok(());
+    }
     let capture = capture.ok_or("resource_clear_producer_missing")?;
     let ordered = capture.prove(request, access, cpu, io.arena.queue_order()?)?;
     let mut staged = None;
@@ -670,6 +682,10 @@ pub(crate) fn bind_ordered_texture_lifetime(
     let mut ordered = Some(ordered);
     visit(&mut |images| {
         if !images.clear_fill_matches(request, fill)? {
+            if images.stand.carry {
+                receipt_ended = true;
+                return Ok(());
+            }
             return Err("resource_clear_fill_changed");
         }
         let proof = ordered.take().ok_or("resource_clear_lifetime_mismatch")?
@@ -678,6 +694,9 @@ pub(crate) fn bind_ordered_texture_lifetime(
         clear = Some(proof);
         Ok(())
     })?;
+    if receipt_ended {
+        return Ok(());
+    }
     let (Some(staged), Some(clear)) = (staged, clear) else { return Err("resource_clear_lifetime_missing") };
     let mut provider = OrderedTextureLifetime { staged: Some(staged), clear: Some(clear), cpu, fill };
     let result = provider.staged.as_mut().unwrap().record(io.rec, provider.clear.as_ref().unwrap());
@@ -3529,10 +3548,22 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 None
             };
             self.refills.meta_writes.starts.deferring = false;
-            let (dcc_clear, dcc_plain) = match cpu_meta {
-                Some(super::planes::DccWordStart::Clear(value)) => (Some(value), false),
-                Some(super::planes::DccWordStart::Plain) => (None, true),
-                None => (dcc_clear, dcc_plain),
+            // G487 carry (`stand.carry`, live): where the strict rule took nothing for want of a proof of the keys (a stale fill, a writer that is unknown or never ran, a
+            // partial fill, keys of more than one value), the keys are taken again from the game's memory, or the data bytes are taken as plain texels (`carry_keys_start`).
+            // The same guard as above (`no_data_fill` holds the T#'s DCC bit), and only a bind that reads texels: a store-only bind keeps its deferred hole.
+            let mut carry_keys = if self.stand.carry && reads && cpu_meta.is_none() && no_data_fill && !unbound && !overwrite_volume && !deferred_clear
+                && pending_clear.is_none() && !dcc_plain && !dcc_saved && !gpu_produced(io.arena.save_hole_at(t.base))
+            {
+                self.carry_keys_start(io.arena, &s)
+            } else {
+                None
+            };
+            let (dcc_clear, dcc_plain) = match (cpu_meta, carry_keys.as_ref().map(|k| &k.keys)) {
+                (Some(super::planes::DccWordStart::Clear(value)), _) => (Some(value), false),
+                (Some(super::planes::DccWordStart::Plain), _) => (None, true),
+                (None, Some(refill::dcckeys::KeysMade::Clear(value))) => (Some(*value), false),
+                (None, Some(refill::dcckeys::KeysMade::Plain | refill::dcckeys::KeysMade::Compose(_))) => (None, true),
+                _ => (dcc_clear, dcc_plain),
             };
             let start_hole = if overwrite_volume {
                 Some(hole::IMAGE_CONTENTS_UNPROVEN)
@@ -3558,6 +3589,8 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                         super::planes::DccWordStart::Clear(_) => DccStart::CpuMetaClear,
                         super::planes::DccWordStart::Plain => DccStart::CpuMetaPlain,
                     }
+                } else if let Some(k) = &carry_keys {
+                    DccStart::KeysRetaken(k.why)
                 } else if dcc_plain {
                     DccStart::GameFillPlain
                 } else if dcc_saved {
@@ -3607,6 +3640,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             self.active.store_only_maker = !reads || deferred_clear;
             let made = self.create_reshaped(io, plan, unproven);
             self.active.store_only_maker = false;
+            if made.is_err() && let Some(k) = carry_keys.take() {
+                // The compose's scratch images were made before the texture (`carry_keys_start`): the texture was not made, so they go back.
+                self.carry_keys_abandon(k);
+            }
             made?;
             if cpu_meta.is_some() {
                 // The image holds the game's own bytes of the metadata, as a taken fill is held: a CPU write over them later drops it (`judge_carried_meta`,
@@ -3614,6 +3651,14 @@ impl<D: ImageDiagnostics> NativeImages<D> {
                 if let Some((lo, hi)) = texture_dcc_meta(&s).ok().and_then(|(lo, size)| Some((lo, lo.checked_add(size)?))) {
                     self.meta_carry_note(lo, hi);
                 }
+            }
+            if let Some(k) = carry_keys.as_mut() {
+                // The keys of a texture made under carry are the game's own bytes when they were read (held like a carried fill, as above); a compose is recorded over
+                // the plain upload (`dcccompose.rs`), and a failure of it is this bind's refusal with the texture left a hole.
+                if k.held && let Some((lo, hi)) = texture_dcc_meta(&s).ok().and_then(|(lo, size)| Some((lo, lo.checked_add(size)?))) {
+                    self.meta_carry_note(lo, hi);
+                }
+                self.carry_keys_apply(io, t.base, k)?;
             }
             if let Some(clear) = pending_clear {
                 if deferred_clear {
@@ -3725,8 +3770,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
     fn depth_plane_surface(&mut self, base: u64, s: &TextureSpec, min_lod: u32, shape: &viewform::ViewShape) -> Result<Surface, &'static str> {
         let t = &s.t;
         let e = self.active.surfaces.get(&base).ok_or(name::IMAGE_CREATE)?;
-        // `--run-all`: bytes a refused or tainted writer owes are read as the image holds them, and the read is a taint (owner G271).
-        let owed = self.check_sampled_depth_owed(e, s, self.stand.on)?;
+        // `--run-all`: bytes a refused or tainted writer owes are read as the image holds them, and the read is a taint (owner G271). Under carry (G487, live) the
+        // same arm runs for the bytes a skipped writer owes: the sample reads what the depth image holds, and the read is counted (`depth_texels_owed`).
+        let owed = self.check_sampled_depth_owed(e, s, self.stand.on || self.stand.carry)?;
         let (image, format, image_aspect) = (e.image, e.format, e.aspect);
         if owed {
             self.note_owed_read("depth_texels_owed", base);
@@ -3901,6 +3947,46 @@ fn store_only_clear_refuses_expiry_between_refill_and_bind() {
     for reads in [Some(true), None] {
         assert!(!matches!(images.texture_dcc_bind_clear(&spec, true, reads), Err(why::FILL_STALE)), "{reads:?}: not a store-only bind");
     }
+}
+
+/// G487 carry: the bind the stale span refused (`store_only_clear_refuses_expiry_between_refill_and_bind`) goes on under `stand.carry` and the pass is counted; with carry off
+/// the refusal is the same as before (checked there).
+#[cfg(test)]
+#[test]
+fn dcc_key_carry_a_stale_fill_no_longer_refuses_the_bind() {
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}};
+    use super::refill::dcckeys::{WriterProof, why};
+
+    struct MapWriters(Arc<AtomicU64>);
+
+    impl WriterProof for MapWriters {
+        fn generation(&self) -> u64 { self.0.load(Relaxed) }
+        fn backing(&self, lo: u64, hi: u64) -> Option<crate::mem::DirectBacking> {
+            Some(crate::mem::DirectBacking { physical: lo, len: hi - lo, lifetime: 1, exposure: 0 })
+        }
+        fn current(&self, backings: &[crate::mem::DirectBacking]) -> Vec<bool> {
+            vec![self.generation() == 1; backings.len()]
+        }
+    }
+
+    let words = [0x10bf9000, 0xc4700000, 0x0167c27f, 0x91b00fac, 0, 0x00700000, 0x207b0000, 0x0010ea82];
+    let spec = texture_spec(&words).unwrap();
+    let (lo, len) = texture_dcc_meta(&spec).unwrap();
+    let generation = Arc::new(AtomicU64::new(1));
+    let mut images = NativeImages::new();
+    images.retirement.live_retire = true;
+    images.stand.carry = true;
+    let table = Box::leak(Box::new(crate::gpu::native_frame::copyfresh::Freshness::new()));
+    images.freshness.fresh = crate::gpu::native_frame::streamnote::Cursor::over(table);
+    images.refills.meta_writes.writers = Some(Box::new(MapWriters(generation.clone())));
+    ImageStore::meta_filled(&mut images, GuestRange { base: lo, len }, 0);
+    images.meta_carried_flip(images.freshness.fresh.stamp());
+    assert!(images.texture_dcc_bind_clear(&spec, true, Some(false)).unwrap().is_some());
+
+    generation.store(2, Relaxed);
+    assert!(!matches!(images.texture_dcc_bind_clear(&spec, true, Some(false)), Err(why::FILL_STALE)), "carry: the stale fill is no refusal");
+    assert!(images.stale_carried_meta(lo, lo + len).is_ok());
+    assert!(images.refills.meta_writes.stale_passed.load(Relaxed) >= 1, "the pass is counted");
 }
 
 #[cfg(test)]

@@ -3451,10 +3451,12 @@ This happens when other software takes that range. Restart the PC and try again.
     // boots stalled ~40 s early in the title's start-up, FINDINGS.md
     // 2026-10-18 night; a normal boot flips within ~5 s).
     let mut boot_watch = std::env::var("DS_BOOT_WATCH").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(15);
-    // Stall watch (`DS_STALL_WATCH=<ms>`, diagnosis; 0, the default: off): once frames flip, a
-    // gap of that long without a flip logs every thread's stack and wait record while it lasts
-    // (at most `DS_STALL_WATCH_MAX` times a run, default 4; once a gap).
-    let stall_watch = std::env::var("DS_STALL_WATCH").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    // Stall watch (`DS_STALL_WATCH=<ms>`, default 10000, 0 off): once frames flip, a gap of that
+    // long without a flip logs every thread's stack and wait record while it lasts (at most
+    // `DS_STALL_WATCH_MAX` times a run, default 4; once a gap). On by default since 2026-12-15:
+    // an RTX 5080 player's picture froze with the title's threads spinning and nothing in the
+    // log, and the watch, off and tied to the old renderer's device, said nothing.
+    let stall_watch = std::env::var("DS_STALL_WATCH").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(10_000);
     let mut stall_left = std::env::var("DS_STALL_WATCH_MAX").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
     let mut stall_at = (0u64, Instant::now(), false);
     // (Time in which this loop did not run, the PC asleep or the process held: not counted
@@ -3473,7 +3475,7 @@ This happens when other software takes that range. Restart the PC and try again.
             let f = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
             if f != stall_at.0 {
                 stall_at = (f, Instant::now(), false);
-            } else if f > 30 && gpu::vk::try_ctx().is_some() && !stall_at.2 && stall_at.1.elapsed() >= Duration::from_millis(stall_watch) {
+            } else if f > 30 && !stall_at.2 && stall_at.1.elapsed() >= Duration::from_millis(stall_watch) {
                 stall_at.2 = true;
                 stall_left -= 1;
                 warn!("stall watch: no flip for {} ms after flip {f} (DS_STALL_WATCH); our threads:\n{}the title's threads and the queues:\n{}", stall_at.1.elapsed().as_millis(), host_thread_stacks(), thread_summary_ex(true));

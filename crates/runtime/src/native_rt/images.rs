@@ -3563,7 +3563,11 @@ impl Reg {
             Some(s) => s,
             None => {
                 let (held, used) = (ex.images.slab_bytes, ex.images.slab_used());
-                if held.saturating_sub(used) < ::native::exec::SLAB_BYTES + used / 4 {
+                // (From a slab's worth of holes while the eviction rounds give back nothing then,
+                // `exec::slab_drain_first`; before 2026-12-14 from a slab and a quarter of those
+                // given out, which held 790 MiB of holes at an 8 GB budget undrained, run -104124.)
+                let floor = if super::exec::slab_drain_first() { 0 } else { used / 4 };
+                if held.saturating_sub(used) < ::native::exec::SLAB_BYTES + floor {
                     return (0, 0);
                 }
                 let mut per: HashMap<u32, (u64, bool)> = HashMap::default();

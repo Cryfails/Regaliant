@@ -1300,6 +1300,15 @@ pub fn request_tex_remake() {
     TEX_REMAKE.store(true, Ordering::Relaxed);
 }
 
+/// `DS_NATIVE_SLAB_DRAIN_FIRST=0` (A/B): under pressure the eviction rounds give back unused
+/// textures whatever the image slabs' holes, and the slabs are drained only from a slab and a
+/// quarter of those given out, as before 2026-12-14. On: from a slab's worth of holes the rounds
+/// give back nothing and the slabs are drained (run -104124: the rounds' give-backs freed nothing).
+pub(crate) fn slab_drain_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_SLAB_DRAIN_FIRST").ok().as_deref() != Some("0"))
+}
+
 /// The share of the budget the eviction rounds bring video memory down to, and below which the
 /// budget's pressure goes off once on (`pressure_vram_pct` turns it on).
 fn vram_target_pct() -> u64 {
@@ -20463,7 +20472,22 @@ impl Run {
                             self.stats.evict_look = look;
                             self.stats.evict_since_look = 0;
                         }
-                        let cap = if pressed && super::tex::on() && !VRAM_PRESSURE_HARD.load(Ordering::Relaxed) && evict_keep().is_none() {
+                        // (Under pressure with the slabs' holes a slab or more, the round gives back
+                        // nothing: textures given back out of slabs that stay held free neither video
+                        // memory nor the PC's commit, and those still in use come back at once into
+                        // the holes. At an 8 GB budget with the PC's commit short (the hard pressure)
+                        // every texture unused for 30 flips went every 15 flips: 1,600-2,700 a
+                        // minute, 330-640 of them made again within 300 flips, the process's commit
+                        // flat at 22-23 GB, run -104124. The slabs are drained instead,
+                        // `Reg::evict_slabs`, which frees them whole.)
+                        let holes = {
+                            let lx = self.k.sync();
+                            lx.ex.images.slab_bytes.saturating_sub(lx.ex.images.slab_used())
+                        };
+                        let drain_first = pressed && super::tex::on() && evict_keep().is_none() && slab_drain_first() && holes >= ::native::exec::SLAB_BYTES;
+                        let cap = if drain_first {
+                            0
+                        } else if pressed && super::tex::on() && !VRAM_PRESSURE_HARD.load(Ordering::Relaxed) && evict_keep().is_none() {
                             VRAM_EXCESS.load(Ordering::Relaxed).saturating_sub(self.stats.evict_since_look)
                         } else {
                             u64::MAX

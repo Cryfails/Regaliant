@@ -41,10 +41,10 @@ use super::issue::seam::{Arena, ImageStore};
 use super::resource::{
     Access, Backing, BindingProof, Content, Dependency, Descriptor, DescriptorTables, Destination,
     DestinationResolver, Evidence, GeneratedInputs, IndirectRecord, Input, LookupValidation,
-    Operation, Phase, Producer, QueueOrder, Region, Resource, Storage, TableVersion,
+    Operation, Phase, Producer, QueueOrder, RecordedWrite, Region, Resource, Storage, TableVersion,
     UnresolvedDestination, VersionId, checked_end,
 };
-use super::issue::seam::{BufRef, Use};
+use super::issue::seam::{BufRef, Recorder, Use};
 
 /// A proved resource use in an opt-in temporal observation. Keep the exact
 /// version set even when the ledger splits an image across several pieces.
@@ -235,10 +235,19 @@ impl ComputeDestinations<'_> {
             None
         };
         let reach = Region { resource: buffer.unwrap_or(Resource::Host), bytes, rect: None, z: None, samples: None };
-        let Ok(runs) = resident_runs(self.arena, self.images, reach) else {
-            return Ok(Destination::Unbounded);
+        let runs = match resident_runs(self.arena, self.images, reach) {
+            Ok(runs) => runs,
+            // The game's map moved under the snapshot. That is a retake, not an unbounded store: the refusal goes up so the
+            // caller applies the map work and takes the snapshot once more (`compute::retake_after_map_work`), and a second
+            // change refuses again. Every other failure of the snapshot keeps its answer.
+            Err(why @ "cpu_write_mapping_changed") => return Err(why),
+            Err(_) => return Ok(Destination::Unbounded),
         };
         let Some(aliases) = direct_aliases(self.arena, &runs) else {
+            // The alias walk also says no when the live map is not the one the runs were captured under: the same moved map.
+            if map_moved_under(self.arena, &runs) {
+                return Err("cpu_write_mapping_changed");
+            }
             return Ok(Destination::Unbounded);
         };
         Ok(if buffer.is_some() {
@@ -456,6 +465,201 @@ pub(super) fn pin_buffer_input(
         Err("cpu_write_mapping_changed") => attempt(),
         done => done,
     }
+}
+
+/// The recorder side of an owned-run upload (the PC way to give a GPU read the bytes the CPU wrote into memory the device does not read in
+/// place). A caller that holds the command being recorded builds one and passes it to `pin_buffer_input_with` / `pin_copy_source_with`;
+/// a caller with none uses `pin_buffer_input` / `pin_copy_source`, which keep their refusal.
+pub(super) trait RunUploader {
+    /// A CP effect (a RELEASE_MEM label, a stamp, a deferred word) of any queue is still to be written over `start..end` and this
+    /// read is not ordered after it (`Spine::gpu_read_hits_cp_effect` for the recording slot). Such bytes stay a dependency: the
+    /// value does not exist yet, so memory cannot speak for it.
+    fn cp_pending(&self, start: u64, end: u64) -> bool;
+    /// Whether the memory holds what `write` wrote (the device wrote the game's own window in place), so a completed write of it gives
+    /// way to the CPU's later bytes (`live/visibility.rs` `in_place`). Only asked for a clip the device reads in place; an owned run
+    /// never gives way a GPU version (the device's copy holds bytes memory does not). The default says no.
+    fn in_place(&self, _write: &RecordedWrite) -> bool {
+        false
+    }
+    /// Stage `bytes` (kept until the batch that reads them is done) and record vkCmdCopyBuffer of them into `dst` on the command being
+    /// recorded, after declaring the transfer write (`Recorder::buffer_use`, which records any barrier the earlier uses need).
+    fn copy_into(&mut self, rec: &mut dyn Recorder, dst: BufRef, bytes: &[u8]) -> Result<(), &'static str>;
+}
+
+/// The Vulkan `RunUploader`: a host-visible staging buffer, one vkCmdCopyBuffer into the destination buffer on `cb`, and the staging
+/// handed to `hold` (the image store's `hold`, which frees it once a submit has completed). Vulkan, vkCmdCopyBuffer: the destination
+/// needs `TRANSFER_DST` usage and the region must lie inside both buffers; the copy is ordered against other uses by the barrier
+/// `Recorder::buffer_use(.., TransferDst)` records.
+pub(super) struct StagedCopy<'a> {
+    /// The command buffer the read being pinned is recorded into.
+    pub cb: vk::CommandBuffer,
+    pub cp_pending: &'a dyn Fn(u64, u64) -> bool,
+    pub in_place: &'a dyn Fn(&RecordedWrite) -> bool,
+    pub hold: &'a mut dyn FnMut(vk::Buffer, vk::DeviceMemory, u64),
+}
+
+impl RunUploader for StagedCopy<'_> {
+    fn cp_pending(&self, start: u64, end: u64) -> bool {
+        (self.cp_pending)(start, end)
+    }
+
+    fn in_place(&self, write: &RecordedWrite) -> bool {
+        (self.in_place)(write)
+    }
+
+    fn copy_into(&mut self, rec: &mut dyn Recorder, dst: BufRef, bytes: &[u8]) -> Result<(), &'static str> {
+        let size = bytes.len() as u64;
+        if size == 0 {
+            return Ok(());
+        }
+        if dst.len < size || dst.offset.checked_add(size).is_none() {
+            return Err("resource_missing_backing");
+        }
+        rec.buffer_use(dst, Use::TransferDst);
+        if let Some(why) = rec.failed() {
+            return Err(why);
+        }
+        if rec.cmd() != self.cb {
+            return Err("cp_recording_changed");
+        }
+        let c = ctx();
+        let (staging, memory, ptr) = c.host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC).map_err(|e| {
+            crate::warn!("native resolve: owned upload staging {size} bytes: {e}");
+            super::images::name::IMAGE_UPLOAD
+        })?;
+        // SAFETY: `host_buffer` returned a mapping of at least `size` bytes, and `bytes` does not overlap it.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+        let copy = [vk::BufferCopy { src_offset: 0, dst_offset: dst.offset, size }];
+        // SAFETY: `cb` is the open command buffer of the recorder (checked above); both buffers live until the batch is done.
+        unsafe { c.device.cmd_copy_buffer(self.cb, staging, dst.buffer, &copy) };
+        (self.hold)(staging, memory, size);
+        Ok(())
+    }
+}
+
+/// The refusals of a clip that memory can answer: nothing wrote it, or the CPU wrote since the version's own capture, or the write
+/// watch lost the history of that capture (the same three names `live/visibility.rs` `host_answerable` takes).
+fn cpu_bytes_answer(why: &str) -> bool {
+    matches!(why, "read_before_write" | "cpu_write_clip_changed" | "cpu_write_history_expired")
+}
+
+/// The owned-run upload. For each clip of `region` the history answers with a reason memory can answer (`cpu_bytes_answer`), where the
+/// bytes are the CPU's alone: no recorded GPU write of the arena covers them (`Arena::gpu_written`), no CP effect of any queue is
+/// pending over them (`RunUploader::cp_pending`), and the history accepts a Host version there (`History::host_write_fits`, asked
+/// before anything is recorded, so the device is never written for a version the history would refuse). An owned run's clip (the
+/// device reads the engine's allocation, not memory) is then read from the arena, staged and copied into its place of the region's
+/// buffer, in queue order, on the command being recorded; a clip the device reads in place (Direct, in a read that also has an owned
+/// run) needs no copy. Every adopted clip becomes a Host version numbered by its run's own capture (`History::host_write_over`), so a
+/// later CPU write of it is a change the history sees and the next read uploads again. Returns how many clips were taken.
+///
+/// An owned clip never takes a GPU version's place: `replaces` says no for it, because the device's copy holds bytes memory does not,
+/// and memory written by the CPU in part cannot say which. Those clips keep their refusal.
+///
+/// Cost: nothing unless a read was refused for one of the three reasons. Then per candidate clip one history query, the guards, one
+/// read of its bytes from the arena, one staging buffer of that size and one copy, paid once per CPU write of the bytes.
+fn upload_cpu_bytes(
+    arena: &dyn Arena, images: &mut dyn ImageStore, rec: &mut dyn Recorder, up: &mut dyn RunUploader,
+    consumer: Operation, region: Region, runs: &[Backing],
+) -> Result<usize, &'static str> {
+    let Resource::Buffer(buffer) = region.resource else { return Ok(0) };
+    if !runs.iter().any(|run| matches!(run.storage, Storage::Owned { .. })) {
+        // Every run is the game's own memory: the device reads it in place, and `Providers::check` takes the CPU's bytes itself.
+        return Ok(0);
+    }
+    let access = Access::Gpu { op: consumer, usage: Use::Read };
+    let mut found: Vec<(GuestRange, Backing)> = Vec::new();
+    images.with_history(&mut |history| {
+        found.clear();
+        history.inspect(region, runs, access, &mut |clip, evidence| {
+            if let Evidence::Missing(why) = evidence
+                && cpu_bytes_answer(why)
+            {
+                let run = runs.iter().find_map(|run| run.clip(clip.bytes).ok()).ok_or("resource_missing_backing")?;
+                found.push((clip.bytes, run));
+            }
+            Ok(())
+        })
+    })?;
+    found.retain(|&(bytes, _)| !arena.gpu_written(bytes) && !up.cp_pending(bytes.base, bytes.base.saturating_add(bytes.len)));
+    let host = |bytes| Region { resource: Resource::Host, bytes, rect: None, z: None, samples: None };
+    let owned = |run: &Backing| matches!(run.storage, Storage::Owned { .. });
+    let mut fits = Vec::new();
+    {
+        let up = &*up;
+        images.with_history(&mut |history| {
+            fits.clear();
+            for &(bytes, run) in &found {
+                let said = if owned(&run) {
+                    history.host_write_fits(host(bytes), run, run.watch, &[], &|_| false)
+                } else {
+                    history.host_write_fits(host(bytes), run, run.watch, &[], &|write| up.in_place(write))
+                };
+                if said.is_ok() {
+                    fits.push((bytes, run));
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let mut taken = Vec::new();
+    for (bytes, run) in fits {
+        if owned(&run) {
+            let (Some(skip), Ok(len)) = (bytes.base.checked_sub(region.bytes.base), usize::try_from(bytes.len)) else { continue };
+            let Some(offset) = buffer.offset.checked_add(skip) else { continue };
+            let mut data = Vec::new();
+            if data.try_reserve_exact(len).is_err() {
+                continue;
+            }
+            data.resize(len, 0);
+            // The run was captured before this read: a CPU write after the capture is newer than the version's event and is seen later.
+            if arena.read(bytes, &mut data).is_err() {
+                continue;
+            }
+            up.copy_into(rec, BufRef { buffer: buffer.buffer, offset, len: bytes.len }, &data)?;
+        }
+        taken.push((bytes, run));
+    }
+    if taken.is_empty() {
+        return Ok(0);
+    }
+    let mut adopted = 0;
+    {
+        let up = &*up;
+        images.with_history(&mut |history| {
+            adopted = 0;
+            for &(bytes, run) in &taken {
+                let done = if owned(&run) {
+                    history.host_write_over(host(bytes), run, run.watch, &[], &|_| false)
+                } else {
+                    history.host_write_over(host(bytes), run, run.watch, &[], &|write| up.in_place(write))
+                };
+                if done.is_ok() {
+                    adopted += 1;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(adopted)
+}
+
+/// `pin_buffer_input` for a caller that holds the command being recorded: where the pin is refused only because the CPU's bytes have no
+/// version and the device reads an engine-owned copy of them, the bytes are staged and copied into that copy (`upload_cpu_bytes`), and the
+/// pin is taken once more. With nothing to upload, or any other refusal, the answer is the refusal `pin_buffer_input` gave.
+pub(super) fn pin_buffer_input_with(
+    arena: &dyn Arena, images: &mut dyn ImageStore, rec: &mut dyn Recorder, up: &mut dyn RunUploader,
+    consumer: Operation, bytes: GuestRange, buffer: BufRef,
+) -> Result<(), &'static str> {
+    let why = match pin_buffer_input(arena, &*images, consumer, bytes, buffer) {
+        Err(why) if cpu_bytes_answer(why) => why,
+        done => return done,
+    };
+    let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
+    let Ok(runs) = resident_runs(arena, &*images, region) else { return Err(why) };
+    if upload_cpu_bytes(arena, images, rec, up, consumer, region, &runs)? == 0 {
+        return Err(why);
+    }
+    pin_buffer_input(arena, &*images, consumer, bytes, buffer)
 }
 
 /// The compute scalar route keeps its existing admission rule.
@@ -684,11 +888,27 @@ fn n18u5_a_buffer_pin_takes_one_more_snapshot_when_the_map_moved() {
 pub(super) fn pin_copy_source(
     cx: &mut Ctx<'_>, consumer: Operation, bytes: GuestRange, buffer: BufRef,
 ) -> Result<VersionId, &'static str> {
+    pin_copy_source_with(cx, None, consumer, bytes, buffer)
+}
+
+/// `pin_copy_source` for a caller that may hold the command being recorded: with `up` a copy source the CPU wrote into memory the device
+/// reads as an engine-owned copy is uploaded first (`upload_cpu_bytes`), as `pin_buffer_input_with` does; with None the old refusal stays.
+pub(super) fn pin_copy_source_with(
+    cx: &mut Ctx<'_>, mut up: Option<&mut dyn RunUploader>, consumer: Operation, bytes: GuestRange, buffer: BufRef,
+) -> Result<VersionId, &'static str> {
     let region = Region { resource: Resource::Buffer(buffer), bytes, rect: None, z: None, samples: None };
     let access = Access::Gpu { op: consumer, usage: Use::Read };
     let arena = cx.io.arena;
-    let runs = resident_runs(arena, &*cx.images, region)?;
-    if arena.visibility()?.check(access, region, &runs)? != Dependency::Ready {
+    let mut runs = resident_runs(arena, &*cx.images, region)?;
+    let mut checked = arena.visibility()?.check(access, region, &runs);
+    if let (Err(why), Some(up)) = (checked, up.as_deref_mut())
+        && cpu_bytes_answer(why)
+        && upload_cpu_bytes(arena, &mut *cx.images, &mut *cx.io.rec, up, consumer, region, &runs)? > 0
+    {
+        runs = resident_runs(arena, &*cx.images, region)?;
+        checked = arena.visibility()?.check(access, region, &runs);
+    }
+    if checked? != Dependency::Ready {
         return Err("descriptor_copy_unordered");
     }
     let mut source = None;
@@ -709,6 +929,18 @@ pub(super) fn pin_copy_source(
         history.retain(id, consumer.batch)
     })?;
     source.ok_or("descriptor_copy_receipt_missing")
+}
+
+/// Whether the live game map is no longer the one `runs` were captured under (a run's map mark, or the arena's own mark, differs from a
+/// fresh snapshot). Asked only after `direct_aliases` said no; a store that is not Direct, or whose aliases do not line up, is not this.
+fn map_moved_under(arena: &dyn Arena, runs: &[Backing]) -> bool {
+    // An engine-owned run says nothing about the game's map (`direct_aliases` refuses it for its own reason).
+    let direct = || runs.iter().filter(|run| matches!(run.storage, Storage::Direct(_)));
+    if direct().next().is_none() {
+        return false;
+    }
+    let (map, _) = super::ptrext::live_map_snapshot();
+    direct().any(|run| run.mark.map != map) || arena.range_mark().is_some_and(|mark| mark.map != map)
 }
 
 fn direct_aliases(arena: &dyn Arena, runs: &[Backing]) -> Option<Vec<Backing>> {
@@ -3979,5 +4211,329 @@ pub(super) mod tests {
         }, &|k| if k < 32 { gb + 0x4000 + 32 * k as u64 } else { gb + 0x5400 + 16 * (k as u64 - 32) });
         assert!(checked >= 1700, "{checked}");
         assert!(failures.is_empty(), "{} sweep differences across {checked} cases:\n{}", failures.len(), failures.join("\n"));
+    }
+}
+
+/// IA items 1 and 2: a moved map is a retake, not an unbounded store; the CPU's bytes of an engine-owned run are staged and copied
+/// into place before the read, and then are a Host version.
+#[cfg(test)]
+mod n20ia_tests {
+    use super::*;
+    use super::super::issue::seam::{RangeMark, fakes::NoteRecorder};
+    use super::super::resource::{Batch, Destination, Timeline, UnresolvedDestination, Visibility};
+    use crate::mem::{BackingRun, DirectBacking};
+    use ash::vk::Handle;
+    use std::cell::{Cell, RefCell};
+
+    const GUEST: u64 = 0x10_0000;
+    const LEN: u64 = 0x100;
+
+    fn consumer() -> Operation {
+        Operation {
+            at: At { queue: 0, submit: 1, packet: 8, seq: 2 },
+            batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0,
+        }
+    }
+
+    fn bytes(base: u64, len: u64) -> GuestRange { GuestRange { base, len } }
+
+    fn mark() -> RangeMark { RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 } }
+
+    fn owned_run() -> Backing {
+        Backing { allocation: 1, storage: Storage::Owned { bytes: bytes(GUEST, LEN), offset: 0, lifetime: 1 }, mark: mark(), watch: 3 }
+    }
+
+    fn direct_run(guest: u64, len: u64) -> Backing {
+        Backing {
+            allocation: 2,
+            storage: Storage::Direct(BackingRun {
+                guest, backing: DirectBacking { physical: guest + 0x1000, len, lifetime: 1, exposure: 0 }, writer_protected: true,
+            }),
+            mark: mark(), watch: 3,
+        }
+    }
+
+    /// The buffer the read goes to: 0x40 bytes into a buffer.
+    fn buffer() -> BufRef { BufRef { buffer: vk::Buffer::from_raw(7), offset: 0x40, len: LEN } }
+
+    fn region() -> Region {
+        Region { resource: Resource::Buffer(buffer()), bytes: bytes(GUEST, LEN), rect: None, z: None, samples: None }
+    }
+
+    fn host(bytes: GuestRange) -> Region { Region { resource: Resource::Host, bytes, rect: None, z: None, samples: None } }
+
+    /// The game's memory as the CPU walk sees it: each byte is the low byte of its address. `gpu` says a recorded GPU write covers it.
+    struct Memory {
+        gpu: Cell<bool>,
+        unreadable: Cell<bool>,
+        gate: Gate,
+    }
+
+    /// The visibility check: refused with `why` until the uploader has copied something (a made-up stand-in for the history's answer).
+    struct Gate { copied: Cell<u32>, why: Cell<&'static str> }
+
+    impl Visibility for Gate {
+        fn check(&self, _: Access, _: Region, _: &[Backing]) -> Result<Dependency, &'static str> {
+            if self.copied.get() > 0 { Ok(Dependency::Ready) } else { Err(self.why.get()) }
+        }
+        fn narrow(&self, _: &UnresolvedDestination, _: Destination) -> Result<(), &'static str> { Err("resource_visibility_unavailable") }
+        fn indirect(&self, _: Operation, _: GuestRange, _: &[Backing]) -> Result<BufRef, &'static str> { Err("resource_visibility_unavailable") }
+    }
+
+    impl Arena for Memory {
+        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err("resource_visibility_unavailable") }
+        fn read(&self, r: GuestRange, out: &mut [u8]) -> Result<(), &'static str> {
+            if self.unreadable.get() {
+                return Err("desc_block_gpu_written");
+            }
+            for (i, byte) in out.iter_mut().enumerate() { *byte = (r.base + i as u64) as u8; }
+            Ok(())
+        }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        fn gpu_written(&self, _: GuestRange) -> bool { self.gpu.get() }
+        fn visibility(&self) -> Result<&dyn Visibility, &'static str> { Ok(&self.gate) }
+    }
+
+    fn memory() -> Memory {
+        Memory { gpu: Cell::new(false), unreadable: Cell::new(false), gate: Gate { copied: Cell::new(0), why: Cell::new("read_before_write") } }
+    }
+
+    /// A store with the real history, and the one owned run the aliases name.
+    struct Store {
+        images: super::super::images::NativeImages<super::super::images::NoDiag>,
+        runs: Vec<Backing>,
+    }
+
+    impl ImageStore for Store {
+        fn texture(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &[u32; 8], _: bool) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn color_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs, _: u32) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn depth_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn sampler(&mut self, _: &[u32; 4]) -> Result<vk::Sampler, &'static str> { Err("resource_visibility_unavailable") }
+        fn written(&self, _: u64) -> Option<super::super::issue::seam::Surface> { None }
+        fn with_history(&mut self, visit: &mut dyn FnMut(&mut dyn super::super::resource::ResourceHistory) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            self.images.with_history(visit)
+        }
+        fn with_aliases(&self, visit: &mut dyn FnMut(&dyn super::super::resource::AliasInvalidation) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            let runs = self.runs.clone();
+            let backing = move |_: &dyn Arena, region: Region| {
+                let mut found = Vec::new();
+                for run in &runs {
+                    let held = run.guest_range();
+                    let lo = held.base.max(region.bytes.base);
+                    let hi = (held.base + held.len).min(region.bytes.base + region.bytes.len);
+                    if lo < hi { found.push(run.clip(bytes(lo, hi - lo))?); }
+                }
+                Ok(found)
+            };
+            let versions = |_, _: &mut dyn FnMut(&super::super::resource::ResourceVersion) -> Result<(), &'static str>| Ok(());
+            let plan = super::super::images::NativeImages::<super::super::images::NoDiag>::alias_plan(&backing, &versions);
+            visit(&plan)
+        }
+    }
+
+    fn store(runs: Vec<Backing>) -> Store {
+        Store { images: super::super::images::NativeImages::new(), runs }
+    }
+
+    /// The bytes the read finds in the history, per clip: "host", "gpu", or the reason nothing is there.
+    fn found(store: &mut Store, runs: &[Backing]) -> Vec<String> {
+        let access = Access::Gpu { op: consumer(), usage: Use::Read };
+        let mut out = Vec::new();
+        store.with_history(&mut |history| {
+            history.inspect(region(), runs, access, &mut |clip, evidence| {
+                out.push(format!("{:#x}+{:#x} {}", clip.bytes.base, clip.bytes.len, match evidence {
+                    Evidence::Version(v) => match &v.producer { Producer::Host { .. } => "host".to_string(), Producer::Gpu { .. } => "gpu".to_string() },
+                    Evidence::Missing(why) => why.to_string(),
+                    Evidence::Blocked(_) => "blocked".to_string(),
+                }));
+                Ok(())
+            })
+        }).unwrap();
+        out
+    }
+
+    /// Records each copy; `pending` says a CP effect is pending over the bytes.
+    struct Copies<'a> {
+        copies: RefCell<Vec<(BufRef, Vec<u8>)>>,
+        pending: Cell<bool>,
+        gate: Option<&'a Gate>,
+    }
+
+    impl RunUploader for Copies<'_> {
+        fn cp_pending(&self, _: u64, _: u64) -> bool { self.pending.get() }
+        fn copy_into(&mut self, rec: &mut dyn Recorder, dst: BufRef, data: &[u8]) -> Result<(), &'static str> {
+            rec.buffer_use(dst, Use::TransferDst);
+            self.copies.borrow_mut().push((dst, data.to_vec()));
+            if let Some(gate) = self.gate { gate.copied.set(gate.copied.get() + 1); }
+            Ok(())
+        }
+    }
+
+    fn copies() -> Copies<'static> { Copies { copies: RefCell::new(Vec::new()), pending: Cell::new(false), gate: None } }
+
+    /// Item 2: the CPU's bytes of an owned run, nothing else covering them, are copied into the read's buffer at their place, on the
+    /// recorder, after the transfer write is declared, and the history then holds them as Host bytes. Taken again, nothing is copied.
+    #[test]
+    fn n20ia_the_cpu_bytes_of_an_owned_run_are_staged_copied_and_become_a_host_version() {
+        let arena = memory();
+        let runs = vec![owned_run()];
+        let mut images = store(runs.clone());
+        let mut rec = NoteRecorder::default();
+        let mut up = copies();
+        assert_eq!(found(&mut images, &runs), [format!("{GUEST:#x}+{LEN:#x} read_before_write")]);
+        assert_eq!(upload_cpu_bytes(&arena, &mut images, &mut rec, &mut up, consumer(), region(), &runs), Ok(1));
+        let copied = up.copies.borrow();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].0, BufRef { buffer: vk::Buffer::from_raw(7), offset: 0x40, len: LEN });
+        assert_eq!(copied[0].1.len(), LEN as usize);
+        assert_eq!(copied[0].1[5], (GUEST + 5) as u8, "the arena's bytes, at their own addresses");
+        assert_eq!(rec.0, [format!("buffer 0x40+{LEN:#x} TransferDst")]);
+        assert_eq!(found(&mut images, &runs), [format!("{GUEST:#x}+{LEN:#x} host")]);
+        // Must change nothing: bytes that now have a version are not uploaded again.
+        drop(copied);
+        assert_eq!(upload_cpu_bytes(&arena, &mut images, &mut rec, &mut up, consumer(), region(), &runs), Ok(0));
+        assert_eq!(up.copies.borrow().len(), 1);
+    }
+
+    /// Item 2: a clip that already has a version is not copied again, and the missing clip is copied at its own place of the buffer.
+    #[test]
+    fn n20ia_only_the_clip_without_a_version_is_copied_at_its_own_offset() {
+        let arena = memory();
+        let runs = vec![owned_run()];
+        let mut images = store(runs.clone());
+        let first = bytes(GUEST, 0x80);
+        images.images.resource_history().host_write(host(first), owned_run().clip(first).unwrap(), 2, &[]).unwrap();
+        let mut rec = NoteRecorder::default();
+        let mut up = copies();
+        assert_eq!(upload_cpu_bytes(&arena, &mut images, &mut rec, &mut up, consumer(), region(), &runs), Ok(1));
+        let copied = up.copies.borrow();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].0, BufRef { buffer: vk::Buffer::from_raw(7), offset: 0x40 + 0x80, len: 0x80 });
+        assert_eq!(copied[0].1[0], (GUEST + 0x80) as u8);
+    }
+
+    /// Item 2 guards: a recorded GPU write over the bytes, a CP effect pending over them, an arena that will not give them, a read whose
+    /// every run is the game's own memory (the read path's, not this one's), and a GPU version in the history all keep the refusal
+    /// and record nothing.
+    #[test]
+    fn n20ia_a_guard_keeps_the_refusal_and_records_nothing() {
+        let runs = vec![owned_run()];
+        let run = |arena: &Memory, up: &mut Copies<'_>, images: &mut Store, runs: &[Backing]| {
+            let mut rec = NoteRecorder::default();
+            let said = upload_cpu_bytes(arena, images, &mut rec, up, consumer(), region(), runs);
+            (said, rec.0.len())
+        };
+        // A recorded GPU write of the arena covers the bytes.
+        let arena = memory();
+        arena.gpu.set(true);
+        let (mut images, mut up) = (store(runs.clone()), copies());
+        assert_eq!(run(&arena, &mut up, &mut images, &runs), (Ok(0), 0));
+        assert_eq!(found(&mut images, &runs), [format!("{GUEST:#x}+{LEN:#x} read_before_write")]);
+        // A CP effect is pending over them.
+        let arena = memory();
+        let (mut images, mut up) = (store(runs.clone()), copies());
+        up.pending.set(true);
+        assert_eq!(run(&arena, &mut up, &mut images, &runs), (Ok(0), 0));
+        // The arena refuses its bytes.
+        arena.unreadable.set(true);
+        up.pending.set(false);
+        assert_eq!(run(&arena, &mut up, &mut images, &runs), (Ok(0), 0));
+        assert_eq!(found(&mut images, &runs), [format!("{GUEST:#x}+{LEN:#x} read_before_write")]);
+        // Every run is the game's own memory: the device reads it in place, so this path does nothing.
+        let arena = memory();
+        let direct = vec![direct_run(GUEST, LEN)];
+        let (mut images, mut up) = (store(direct.clone()), copies());
+        assert_eq!(run(&arena, &mut up, &mut images, &direct), (Ok(0), 0));
+        // A GPU version of the clip, complete: the owned copy holds bytes memory does not, so memory does not replace them. Nothing is
+        // recorded for it (the history is asked first).
+        let (mut images, mut up) = (store(runs.clone()), copies());
+        let reach = region();
+        let writer = Operation { at: At { queue: 0, submit: 1, packet: 4, seq: 1 }, ..consumer() };
+        let declaration = super::super::resource::WriteDeclaration {
+            op: writer, output: 0, usage: Use::Write, reach, load: super::super::resource::Coverage::None,
+            overwrite: super::super::resource::Coverage::Whole,
+        };
+        let mut writes = vec![RecordedWrite::fixture(declaration, owned_run(), super::super::resource::Store {
+            region: reach, overwrite: super::super::resource::Coverage::Whole, content: Content::Plain, origin: None,
+        })];
+        images.images.resource_history().publish(
+            super::super::resource::VerifiedWrites::check(&mut writes, |_| unreachable!()).unwrap(), &[], &mut Vec::new()).unwrap();
+        images.images.resource_history().progress(writer.batch, Phase::Completed).unwrap();
+        assert_eq!(found(&mut images, &runs), [format!("{GUEST:#x}+{LEN:#x} gpu")]);
+        assert_eq!(run(&memory(), &mut up, &mut images, &runs), (Ok(0), 0));
+        assert_eq!(found(&mut images, &runs), [format!("{GUEST:#x}+{LEN:#x} gpu")]);
+        // The three names memory can answer, and no other.
+        for why in ["read_before_write", "cpu_write_clip_changed", "cpu_write_history_expired"] { assert!(cpu_bytes_answer(why)); }
+        for why in ["unrun_writer_read", "resource_unordered_writers", "cpu_write_mapping_changed", "dispatch_resource_input_pending"] {
+            assert!(!cpu_bytes_answer(why));
+        }
+    }
+
+    /// Item 2, the pin: refused for the CPU's bytes, the uploader copies and the pin is taken again and passes. With no uploader the
+    /// refusal is as it was. Another refusal is not retried, and a guard that holds leaves the original name.
+    #[test]
+    fn n20ia_pin_buffer_input_with_uploads_once_and_the_old_pin_keeps_its_refusal() {
+        let runs = vec![owned_run()];
+        // No recorder handle: the old function, the old refusal.
+        let arena = memory();
+        let images = store(runs.clone());
+        assert_eq!(pin_buffer_input(&arena, &images, consumer(), bytes(GUEST, LEN), buffer()), Err("read_before_write"));
+        // With one: copied, then passed.
+        let mut images = store(runs.clone());
+        let mut rec = NoteRecorder::default();
+        let mut up = Copies { copies: RefCell::new(Vec::new()), pending: Cell::new(false), gate: Some(&arena.gate) };
+        assert_eq!(pin_buffer_input_with(&arena, &mut images, &mut rec, &mut up, consumer(), bytes(GUEST, LEN), buffer()), Ok(()));
+        assert_eq!(up.copies.borrow().len(), 1);
+        // A guard holds: the original name, nothing copied.
+        let arena = memory();
+        let mut images = store(runs.clone());
+        let mut up = Copies { copies: RefCell::new(Vec::new()), pending: Cell::new(true), gate: Some(&arena.gate) };
+        assert_eq!(pin_buffer_input_with(&arena, &mut images, &mut rec, &mut up, consumer(), bytes(GUEST, LEN), buffer()), Err("read_before_write"));
+        assert!(up.copies.borrow().is_empty());
+        // Any other refusal is not retried.
+        let arena = memory();
+        arena.gate.why.set("dispatch_resource_input_pending");
+        let mut images = store(runs.clone());
+        let mut up = Copies { copies: RefCell::new(Vec::new()), pending: Cell::new(false), gate: Some(&arena.gate) };
+        assert_eq!(pin_buffer_input_with(&arena, &mut images, &mut rec, &mut up, consumer(), bytes(GUEST, LEN), buffer()),
+            Err("dispatch_resource_input_pending"));
+        assert!(up.copies.borrow().is_empty());
+        // The pin that passes with no refusal makes no upload.
+        let arena = memory();
+        arena.gate.copied.set(1);
+        let mut images = store(runs);
+        let mut up = copies();
+        assert_eq!(pin_buffer_input_with(&arena, &mut images, &mut rec, &mut up, consumer(), bytes(GUEST, LEN), buffer()), Ok(()));
+        assert!(up.copies.borrow().is_empty());
+    }
+
+    /// Item 1: a map that moved under the snapshot is the refusal (so the retake takes it, and a second change refuses again), never an
+    /// unbounded store. Any other failure of the snapshot keeps the unbounded answer (must change nothing).
+    #[test]
+    fn n20ia_a_moved_map_under_the_snapshot_is_the_refusal_not_an_unbounded_store() {
+        struct Snapshots(&'static str);
+        impl ImageStore for Snapshots {
+            fn texture(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &[u32; 8], _: bool) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+            fn color_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs, _: u32) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+            fn depth_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+            fn sampler(&mut self, _: &[u32; 4]) -> Result<vk::Sampler, &'static str> { Err("resource_visibility_unavailable") }
+            fn written(&self, _: u64) -> Option<super::super::issue::seam::Surface> { None }
+            fn with_aliases(&self, _: &mut dyn FnMut(&dyn super::super::resource::AliasInvalidation) -> Result<(), &'static str>) -> Result<(), &'static str> {
+                Err(self.0)
+            }
+        }
+        let arena = memory();
+        for (why, answer) in [
+            ("cpu_write_mapping_changed", Err("cpu_write_mapping_changed")),
+            ("resource_missing_backing", Ok(true)),
+            ("resource_map_changed", Ok(true)),
+        ] {
+            let images = Snapshots(why);
+            let resolver = ComputeDestinations { arena: &arena, images: &images, verify_input: None, completed: None };
+            // Asked twice (the retake): the same answer each time, so a second change refuses.
+            for _ in 0..2 {
+                assert_eq!(resolver.buffer_or_allocation(bytes(GUEST, LEN), true).map(|d| matches!(d, Destination::Unbounded)), answer, "{why}");
+            }
+        }
     }
 }

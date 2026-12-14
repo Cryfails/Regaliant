@@ -2599,8 +2599,9 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let homes: Vec<_> = l.homes.pieces(a, b).into_iter().take(4).collect();
         let piece = l.history.image_holds_current(held.image, a, b);
         format!("NFRAME LIVE two_homes {} site={site} ask={base:#x}[{asking}] request={request:x?} holder={owner:#x}[{}] overlap={a:#x}..{b:#x} \
-            holder_home={homes:x?} stamp={:x?} history_piece={piece} history_versions={}",
-            super::compute::cmd_name(l.cmd), shape(held), l.latest.get(&owner).copied(), l.history.has_image_versions(held.image))
+            holder_home={homes:x?} stamp={:x?} history_piece={piece} history_versions={} pieces={}",
+            super::compute::cmd_name(l.cmd), shape(held), l.latest.get(&owner).copied(), l.history.has_image_versions(held.image),
+            two_homes_pieces(&l.history.image_pieces_over(held.image, a, b)))
     }
 
     /// The layers of an image over memory the GPU wrote as a buffer that `done` lacks, put in the image's order on the device: one
@@ -2830,6 +2831,14 @@ fn take_pending_write_name(names: &mut BTreeSet<String>) -> bool {
     saved || live
 }
 
+/// The history's own pieces of the holder over the overlap, as the two-homes line names them: `[v<version> <bytes> q<queue>#<seq> batch=<timeline>/<value>
+/// <phase> <content> current=<bool>]`, the first four. This is `History::image_pieces_over`, read only.
+fn two_homes_pieces(pieces: &[super::version::ImagePiece]) -> String {
+    let each: Vec<String> = pieces.iter().take(4).map(|p| format!("[v{} {:#x}+{:#x} q{}#{} batch={:?}/{} {:?} {:?} current={}]",
+        p.version.0, p.bytes.base, p.bytes.len, p.op.at.queue, p.op.at.seq, p.op.batch.timeline, p.op.batch.value, p.phase, p.content, p.current)).collect();
+    format!("{}{}", each.join(""), if pieces.len() > 4 { format!("+{}more", pieces.len() - 4) } else { String::new() })
+}
+
 /// Whether the `two_homes` line for `key` may print: not before for the same site, asking base and holder, and fewer than 32 in all.
 fn claim_two_homes_line(seen: &mut Vec<(&'static str, u64, u64)>, key: (&'static str, u64, u64)) -> bool {
     if seen.len() >= 32 || seen.contains(&key) { return false; }
@@ -2876,7 +2885,8 @@ mod route_tests {
         assert!(store.two_homes_at("test_site", ASK, other, other + 0x1000));
         let text = store.two_homes_text("test_site", ASK, (other, other + 0x1000), other);
         for part in ["NFRAME LIVE two_homes", "site=test_site", "ask=0x10000000[not_in_store]", "holder=0x20000000[R8G8B8A8_UNORM 64x64x1lv",
-            "image=0x2a2", "overlap=0x20000000..0x20001000", "history_piece=true", "history_versions=true"] {
+            "image=0x2a2", "overlap=0x20000000..0x20001000", "history_piece=true", "history_versions=true",
+            "pieces=[v", "0x20000000+0x1000 q0#1 batch=Queue(0)/1 Recorded Native current=true]"] {
             assert!(text.contains(part), "{part} missing from {text}");
         }
         // Must change nothing: the answer is the same asked again, a request off the holder's bytes is no, and the holder asking for itself is no.

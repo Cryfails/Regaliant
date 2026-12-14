@@ -193,6 +193,101 @@ fn cp_rules_a_wide_wait_is_not_met_by_a_four_byte_label_until_memory_holds_the_e
     assert!(rig.spine.pending_for(&req(A, true, 3, 6, u64::MAX)).matching.is_none());
 }
 
+/// MF3: the dwords an effect puts on a wait's word (`Spine::effect_word`) and the compare over the word as it is and as it will be
+/// (`WaitReq::matches_landed`). Pure. Must change nothing: with no write to land the compare is `matches_value` alone.
+#[test]
+fn cp_rules_the_overlay_of_a_write_on_the_wait_word_is_its_own_dwords() {
+    let wide = req(A, true, 3, 5, u64::MAX);
+    let narrow = req(A, false, 3, 5, 0xFFFF_FFFF);
+    let label = |addr, value, wide| Effect::Label { addr, value, wide };
+    let words = |words: Vec<(u64, u32)>| Effect::Words { words, label: None, gpu: false, note: false };
+    // A 4-byte label of the word's low dword; an 8-byte label whole; a 4-byte label of the high dword (a 64-bit wait only).
+    assert_eq!(Spine::effect_word(&label(A, 5, false), &wide), Some((0xFFFF_FFFF, 5)));
+    assert_eq!(Spine::effect_word(&label(A, 0x7_0000_0005, true), &wide), Some((u64::MAX, 0x7_0000_0005)));
+    assert_eq!(Spine::effect_word(&label(A + 4, 9, false), &wide), Some((0xFFFF_FFFF << 32, 9 << 32)));
+    assert_eq!(Spine::effect_word(&label(A + 4, 9, false), &narrow), None, "the high dword is not a 32-bit wait's word");
+    // An 8-byte label one dword below: its high dword is the 32-bit wait's word.
+    assert_eq!(Spine::effect_word(&label(A - 4, 0x7_0000_0001, true), &narrow), Some((0xFFFF_FFFF, 7)));
+    // WRITE_DATA words: the last write of a dword wins, other words are not the word's.
+    assert_eq!(Spine::effect_word(&words(vec![(A, 1), (A + 0x100, 8), (A, 2)]), &wide), Some((0xFFFF_FFFF, 2)));
+    assert_eq!(Spine::effect_word(&words(vec![(A + 0x100, 8)]), &wide), None);
+    // A write whose bytes are not known here, a write off the word's dword places, and an effect that writes nothing: no overlay.
+    assert_eq!(Spine::effect_word(&Effect::Stamp { addr: A, at: 0, wide: false }, &wide), None);
+    assert_eq!(Spine::effect_word(&label(A + 2, 5, false), &wide), None, "not on the dword places");
+    assert_eq!(Spine::effect_word(&Effect::Eop { ctx: 0 }, &wide), None);
+
+    // The compare as the word is and as it will be: both must meet.
+    assert!(wide.matches_landed(5, Some((0xFFFF_FFFF, 5))));
+    assert!(!wide.matches_landed(5, Some((0xFFFF_FFFF, 3))), "the label would leave 3");
+    assert!(!wide.matches_landed(3, Some((0xFFFF_FFFF, 5))), "the word is 3 now");
+    let high = req(A, true, 3, 0x1_0000_0005, u64::MAX);
+    assert!(high.matches_landed(0x1_0000_0005, Some((0xFFFF_FFFF, 5))), "the high dword the write does not touch is kept");
+    assert!(!high.matches_landed(0x1_0000_0005, Some((0xFFFF_FFFF, 3))));
+    // Must change nothing: with nothing to land, or a zero mask, it is the plain compare.
+    for value in [4u64, 5, 6] {
+        assert_eq!(wide.matches_landed(value, None), wide.matches_value(value));
+        assert_eq!(wide.matches_landed(value, Some((0, 0))), wide.matches_value(value));
+    }
+}
+
+/// MF3: the poll reads a word that has a submitted write over it (`Pending::lands`). It ends only when the word meets the compare as it is now and
+/// as it will be once the write has landed: the 4-byte label of 5 over the CPU's 8-byte 5 leaves 5, so a 64-bit wait for 5 ends; the label of 3
+/// over a memory 5 leaves 3, so the wait holds (must change nothing); the high dword the label does not write is kept; a write whose bytes are
+/// not known (a stamp) holds; and so do the waiting queue's own WRITE_DATA words, which the CP made before the wait.
+#[test]
+fn cp_rules_a_poll_over_a_submitted_label_ends_only_when_the_word_meets_as_it_is_and_as_it_will_be() {
+    let wide = req(A, true, 3, 5, u64::MAX);
+    // The label of 5 is in flight (the fake device never completes it); the memory holds nothing yet, then the CPU's 8-byte 5.
+    let rig = Rig::new();
+    let g = rig.gfx();
+    rig.spine.release(g, vec![Effect::Label { addr: A, value: 5, wide: false }]).unwrap();
+    rig.spine.flush(g).unwrap();
+    let p = rig.spine.pending_for(&wide);
+    assert_eq!((p.mask, p.submitted, p.lands, p.ran_words), (1 << g, 1 << g, Some((0xFFFF_FFFF, 5)), 0), "{p:?}");
+    assert_eq!(rig.spine.met_after_read(g, &wide, true, false), None, "the word is 0 now");
+    rig.host.wr64(A, 5);
+    assert_eq!(rig.spine.met_after_read(g, &wide, true, false), Some(WaitEnd::Met { polled: true }));
+    // The first look (not polled) keeps queue order: any pending write holds it.
+    assert_eq!(rig.spine.met_after_read(g, &wide, false, false), None);
+
+    // The high dword the label does not write is part of the word either way.
+    let high = req(A, true, 3, 0x1_0000_0005, u64::MAX);
+    rig.host.wr64(A, 0x1_0000_0005);
+    assert_eq!(rig.spine.met_after_read(g, &high, true, false), Some(WaitEnd::Met { polled: true }));
+
+    // Must change nothing: the label of 3 over a memory that holds 5 leaves 3, which does not meet the wait for 5.
+    let rig = Rig::new();
+    let g = rig.gfx();
+    rig.spine.release(g, vec![Effect::Label { addr: A, value: 3, wide: false }]).unwrap();
+    rig.spine.flush(g).unwrap();
+    rig.host.wr64(A, 5);
+    let p = rig.spine.pending_for(&wide);
+    assert_eq!(p.lands, Some((0xFFFF_FFFF, 3)));
+    assert_eq!(rig.spine.met_after_read(g, &wide, true, false), None);
+
+    // A write whose bytes are not known here (a stamp, written at completion) holds the poll though the memory holds the value.
+    let rig = Rig::new();
+    let g = rig.gfx();
+    rig.spine.release(g, vec![Effect::Stamp { addr: A, at: 0, wide: false }]).unwrap();
+    rig.spine.flush(g).unwrap();
+    rig.host.wr64(A, 5);
+    let p = rig.spine.pending_for(&wide);
+    assert_eq!((p.submitted, p.lands), (1 << g, None), "{p:?}");
+    assert_eq!(rig.spine.met_after_read(g, &wide, true, false), None);
+
+    // The waiting queue's own WRITE_DATA words were made by the CP before the wait: the word must already hold them, so the poll holds until
+    // they publish (its memory here holds the 8-byte 5 the label of the same value leaves).
+    let rig = Rig::new();
+    let g = rig.gfx();
+    rig.spine.release(g, vec![Effect::Label { addr: A + 0x1000, value: 1, wide: false }]).unwrap();
+    rig.spine.write_words(g, vec![(A, 5)], Some((A, 5, false))).unwrap();
+    rig.spine.flush(g).unwrap();
+    rig.host.wr64(A, 5);
+    let p = rig.spine.pending_for(&wide);
+    assert_eq!((p.lands, p.ran_words), (Some((0xFFFF_FFFF, 5)), 1 << g), "{p:?}");
+    assert_eq!(rig.spine.met_after_read(g, &wide, true, false), None);
+}
+
 /// A counter already past the reference meets a greater-or-equal or a greater-than wait at the first read (`met_now`), 32 and 64-bit; a later write of
 /// a value past the reference meets it as a pending writer (ordered after it), and a write of the reference itself does not meet a greater-than wait.
 #[test]

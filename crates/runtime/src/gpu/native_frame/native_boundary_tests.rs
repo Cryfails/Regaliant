@@ -263,6 +263,8 @@ const LOCAL_ERRORS: &[(&str, &[&str])] = &[
             "cell", "dropped", "home", "overlap", "parked", "range", "shadow", "unrun",
         ],
     ),
+    // N2c: the test fake arena `Holey` answers a locate over memory it holds no bytes of with its own tag (a fixture, not a refusal).
+    ("images/alias/mixed_start/ordered.rs", &["non_resident"]),
     ("images/alias_probe.rs", &["overflow"]),
     (
         "images/dcckeys.rs",

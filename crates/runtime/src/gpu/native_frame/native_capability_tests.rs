@@ -17,7 +17,7 @@ fn native_v_capability_vk_creation_and_digest_share_the_feature_chain() {
     let source = include_str!("../vk/mod.rs");
     let (_, init) = source.split_once("fn init_inner<").unwrap();
     let (init, _) = init.split_once("\n}").unwrap();
-    let features = init.find("upscale::apply_features(").unwrap();
+    let features = init.find("UpscalerFeatures::apply(&up_dev,").unwrap();
     let digest = init.find("device_digest(&dci)").unwrap();
     let creation = init.find("instance.create_device(pdev, &dci,").unwrap();
     assert!(features < digest && digest < creation);

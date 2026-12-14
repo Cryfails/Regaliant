@@ -1575,7 +1575,10 @@ mod tests {
                 let before = CARRIED.load(std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(planner.metadata_receipt(bytes, access, mine), want, "carry {carry} receipt {:?}", receipt.0);
                 let counted = CARRIED.load(std::sync::atomic::Ordering::Relaxed) > before;
-                assert_eq!(counted, carry && receipt.0 != Ok(mine), "only a moved receipt under carry is counted: carry {carry} receipt {:?}", receipt.0);
+                // `CARRIED` is process-wide: another test may count between the two loads, so only a count that must happen is checked.
+                if carry && receipt.0 != Ok(mine) {
+                    assert!(counted, "a moved receipt under carry is counted: receipt {:?}", receipt.0);
+                }
             }
         }
     }

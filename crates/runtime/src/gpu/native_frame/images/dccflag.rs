@@ -350,6 +350,10 @@ mod tests {
         // the rest of what the entry knows (an owner's copy, the sRGB twin of a held image `srgbpair.rs`, the held-level record).
         ("depth_restore.rs", "(e.depth_contents.clone(), e.pending.clone(), e.metadata, e.stencil_hole)"),
         ("depth_restore.rs", "e.metadata = metadata;"),
+        // G487 carry (`carry_as_plain`, standin.rs): the entry's two flags are lowered for one carry call that takes the texels as they are,
+        // then put back. A save and a restore, not a hole test.
+        ("standin.rs", "let flags = self.active.surfaces.get_mut(&base).map(|e| (std::mem::take(&mut e.metadata), std::mem::take(&mut e.dcc)));"),
+        ("standin.rs", "e.metadata = metadata;"),
         ("heldlevels.rs", "entry.dcc, entry.metadata, entry.incomplete, entry.sparse.is_some());"),
         ("ledger.rs", "metadata: bool,"),
         ("ledger.rs", "native_made: owner.native_made, prior_shape_wrote: owner.prior_shape_wrote, metadata: owner.metadata,"),

@@ -10608,9 +10608,15 @@ pub(in crate::gpu::native_frame) fn seal_draw_geometry_state_fixture() -> rdna::
     }
 
     let mut regs = regs_with(0x10d0980000);
+    // 90ba0b112: a face whose scale and offset are both zero has no bias (so no unit is read), and the reserved bits of PA_SU_POLY_OFFSET_DB_FMT_CNTL
+    // (above bit 8) are ignored. Give the front face a bias so the unit is decided; the one refusal left is the unit's own, a float word on a
+    // fixed-point attachment (`depth_bias_float_word_on_unorm`).
+    set(&mut regs, 0x28B80, 1.0f32.to_bits());
+    set(&mut regs, 0x28B84, 1.0f32.to_bits());
     let depth = Some(vk::Format::D32_SFLOAT);
+    let unorm = Some(vk::Format::D16_UNORM);
     for (word, cull, format, expected) in [(0, 1 << 11, None, true), (0, 3, depth, true), (0, 0, depth, true),
-        (0x1e9, 1 << 11, depth, true), (1 << 9, 1 << 11, depth, false)] {
+        (0x1e9, 1 << 11, depth, true), (1 << 9, 1 << 11, depth, true), (0x1f0, 1 << 11, unorm, false)] {
         set(&mut regs, 0x28B78, word);
         let mut evaluation = visit.exact_guard_evaluation("draw.state.depth_bias", 0, None).unwrap();
         assert_eq!(ds::admit_depth_bias(&mut evaluation, &regs, cull, false, format).is_ok(), expected);

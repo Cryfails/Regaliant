@@ -228,7 +228,18 @@ impl ComputeDestinations<'_> {
     /// Range derivation can prove the bytes of a store without proving that
     /// the shader would overwrite them. Preserve both the original mapping
     /// and every virtual alias discovered in the same map generation.
+    ///
+    /// A failed snapshot is answered by `resident_answer`, name by name (n20rq item 2): a moved map is a retake, bytes of a partially
+    /// resident texture's aperture that hold no memory are the device's value (the reach is the bound part), and every other name keeps
+    /// `Unbounded` with the reason no PC way exists. A snapshot that fails while the game's map generation moves says nothing about the
+    /// store (a PC engine re-reads a table that changed under it), so it is a retake whatever its name.
     pub(super) fn buffer_or_allocation(&self, bytes: GuestRange, exact: bool) -> Result<Destination, &'static str> {
+        self.reach_with(bytes, exact, &direct_aliases)
+    }
+
+    /// `buffer_or_allocation` over `aliases_of`, the alias walk of the live map (`direct_aliases`; a test gives its own map).
+    fn reach_with(&self, bytes: GuestRange, exact: bool, aliases_of: &AliasWalk) -> Result<Destination, &'static str> {
+        let first = map_clock();
         let buffer = if exact {
             self.arena.locate(bytes).ok().map(Resource::Buffer)
         } else {
@@ -237,16 +248,11 @@ impl ComputeDestinations<'_> {
         let reach = Region { resource: buffer.unwrap_or(Resource::Host), bytes, rect: None, z: None, samples: None };
         let runs = match resident_runs(self.arena, self.images, reach) {
             Ok(runs) => runs,
-            // The game's map moved under the snapshot, or the image store still owes the map work of a change it took
-            // (`resource_maps_pending`). Both are a retake, not an unbounded store: the refusal goes up so the caller applies
-            // the map work and takes the snapshot once more (`compute::retake_after_map_work`), and a second change refuses
-            // again. Every other failure of the snapshot keeps its answer.
-            Err(why) if map_work_owed(why) => return Err(why),
-            Err(_) => return Ok(Destination::Unbounded),
+            Err(why) => return self.unresolved_reach(bytes, why, map_clock() != first, aliases_of),
         };
-        let Some(aliases) = direct_aliases(self.arena, &runs) else {
+        let Some(aliases) = aliases_of(self.arena, &runs) else {
             // The alias walk also says no when the live map is not the one the runs were captured under: the same moved map.
-            if map_moved_under(self.arena, &runs) {
+            if map_clock() != first || map_moved_under(self.arena, &runs) {
                 return Err("cpu_write_mapping_changed");
             }
             return Ok(Destination::Unbounded);
@@ -256,6 +262,184 @@ impl ComputeDestinations<'_> {
         } else {
             Destination::Allocation { bounds: bytes, runs: runs.into(), aliases: aliases.into() }
         })
+    }
+
+    /// What a failed snapshot of `bytes` is: see `resident_answer`. `map_moved`: the map generation is not the one the attempt began with.
+    /// Refusal path only.
+    fn unresolved_reach(
+        &self, bytes: GuestRange, why: &'static str, map_moved: bool, aliases_of: &AliasWalk,
+    ) -> Result<Destination, &'static str> {
+        if map_moved && !map_work_owed(why) {
+            return Err("cpu_write_mapping_changed");
+        }
+        match resident_answer(why) {
+            // The two names the retake takes as they are; a snapshot whose runs sit on two maps is a moved map by its own words.
+            ResidentAnswer::Retake => Err(if why == "resource_map_changed" { "cpu_write_mapping_changed" } else { why }),
+            ResidentAnswer::Bound => self.bound_reach(bytes, aliases_of),
+            ResidentAnswer::Keep(_) => Ok(Destination::Unbounded),
+        }
+    }
+
+    /// The reach of a store whose bytes have a gap in the snapshot. Only bytes of a partially-resident-texture aperture that the image's own
+    /// record says hold no memory (`AliasInvalidation::device_value`, the rule `AliasPlan::resident` itself applies: the arena's span alone
+    /// is not enough) are the device's value: a read there gives a fixed value and a write is dropped, so the store reaches the bound part
+    /// only. Any other gap is memory the game never mapped: a GPU page fault on the PS5, which has no result to reproduce (`Unbounded`).
+    /// One bound part is the destination (`Destination` is one range whose runs cover every byte of it: `resource/visibility.rs`,
+    /// `images/version.rs` `block_pieces`); several parts keep `Unbounded` until `block_pieces` takes the gaps (the exact change is in the
+    /// n20rq report); no bound part is a store the device drops: `DEVICE_VALUE_STORE`, which the caller books no blocker for.
+    fn bound_reach(&self, bytes: GuestRange, aliases_of: &AliasWalk) -> Result<Destination, &'static str> {
+        if checked_end(bytes).is_err() || !self.arena.non_resident(bytes) {
+            return Ok(Destination::Unbounded);
+        }
+        let spans = self.arena.non_resident_spans(bytes);
+        let mut all_device = !spans.is_empty();
+        for &(lo, hi) in &spans {
+            let span = Region { resource: Resource::Host, bytes: GuestRange { base: lo, len: hi.saturating_sub(lo) }, rect: None, z: None, samples: None };
+            let mut device = false;
+            let asked = self.images.with_aliases(&mut |aliases| {
+                device = aliases.device_value(self.arena, span)?;
+                Ok(())
+            });
+            match asked {
+                Ok(()) if device => {}
+                Err(why) if map_work_owed(why) => return Err(why),
+                _ => {
+                    all_device = false;
+                    break;
+                }
+            }
+        }
+        if !all_device {
+            return Ok(Destination::Unbounded);
+        }
+        let parts = bound_parts(bytes, &spans);
+        let [part] = parts.as_slice() else {
+            return if parts.is_empty() { Err(DEVICE_VALUE_STORE) } else { Ok(Destination::Unbounded) };
+        };
+        let reach = Region { resource: Resource::Host, bytes: *part, rect: None, z: None, samples: None };
+        let runs = match resident_runs(self.arena, self.images, reach) {
+            Ok(runs) => runs,
+            Err(why) if map_work_owed(why) => return Err(why),
+            Err(_) => return Ok(Destination::Unbounded),
+        };
+        let Some(aliases) = aliases_of(self.arena, &runs) else {
+            return if map_moved_under(self.arena, &runs) { Err("cpu_write_mapping_changed") } else { Ok(Destination::Unbounded) };
+        };
+        Ok(Destination::Allocation { bounds: *part, runs: runs.into(), aliases: aliases.into() })
+    }
+}
+
+/// The alias walk of a snapshot's runs: `direct_aliases` over the live map.
+type AliasWalk = dyn Fn(&dyn Arena, &[Backing]) -> Option<Vec<Backing>>;
+
+/// `buffer_or_allocation` answers this (as the refusal) for a store whose whole reach is non-resident bytes of a partially resident
+/// texture: the device drops it, so it reaches nothing and has no blocker (`compute::note_writes`). A constant, not a literal at an `Err`.
+pub(super) const DEVICE_VALUE_STORE: &str = "store_device_value";
+
+/// The parts of `bytes` that lie in none of `spans` (sorted, disjoint byte spans, each cut to `bytes` or not), in address order.
+pub(super) fn bound_parts(bytes: GuestRange, spans: &[(u64, u64)]) -> Vec<GuestRange> {
+    let Ok(end) = checked_end(bytes) else { return Vec::new() };
+    let mut parts = Vec::new();
+    let mut at = bytes.base;
+    for &(lo, hi) in spans {
+        let (lo, hi) = (lo.max(bytes.base), hi.min(end));
+        if lo >= hi {
+            continue;
+        }
+        if lo > at {
+            parts.push(GuestRange { base: at, len: lo - at });
+        }
+        at = at.max(hi);
+    }
+    if at < end {
+        parts.push(GuestRange { base: at, len: end - at });
+    }
+    parts
+}
+
+/// What a failed `resident_runs` of a store's reach means (n20rq item 2). Every name the snapshot can fail with (`RESIDENT_ERRORS`, listed
+/// from `resident_runs`, `AliasPlan::resident`, `history_resource_backing`, `cpu_writes::direct_cpu_clips` and `mem::cpu_write_views`) is
+/// answered here; a name this table does not know is kept with its own reason, never a retake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // `Keep` carries the reason a name stays unbounded: read by the tests and by anyone asking why.
+pub(super) enum ResidentAnswer {
+    /// The map (or the map work) moved: apply the work and take the snapshot again (`compute::retake_until_stable`).
+    Retake,
+    /// A hole in the snapshot the image records call the device's value (blocks of a partially resident texture with no memory): the reach is
+    /// the bound part (`bound_reach`).
+    Bound,
+    /// No PC way gives a bound for this: `Unbounded`, for this reason.
+    Keep(&'static str),
+}
+
+/// Every name `resident_runs` can fail with for a byte or host reach (the reaches `buffer_or_allocation` asks about).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const RESIDENT_ERRORS: &[&str] = &[
+    "cpu_write_mapping_changed", "resource_maps_pending", "resource_map_changed",
+    "arena_gap", "resource_missing_backing",
+    "resource_invalid_range", "resource_physical_overflow", "resource_alias_unproven",
+    "resource_backing_mark_unavailable",
+    "cpu_write_backing_unavailable", "cpu_write_multiple_runs", "cpu_writes_windows_unavailable",
+];
+
+pub(super) fn resident_answer(why: &str) -> ResidentAnswer {
+    match why {
+        // The game's map moved under the snapshot, the image store owes the map work of a change, or the runs of one snapshot sit on two
+        // maps (the map moved between two of its runs).
+        "cpu_write_mapping_changed" | "resource_maps_pending" | "resource_map_changed" => ResidentAnswer::Retake,
+        // A byte with no run that `AliasPlan::resident` accepted as the device's value (a block of a partially resident texture holding no
+        // memory) leaves a hole in the snapshot: `resource_missing_backing`. `bound_reach` checks it block by block.
+        "resource_missing_backing" => ResidentAnswer::Bound,
+        // A byte nothing maps, and no image record calls the device's value: a GPU page fault on the PS5, which has no result to reproduce.
+        "arena_gap" =>
+            ResidentAnswer::Keep("bytes no mapping covers and no image record calls the device's value are a PS5 page fault: no result to reproduce"),
+        "resource_invalid_range" =>
+            ResidentAnswer::Keep("a wrapped or empty extent is no address range; an empty store is dropped before a destination is asked"),
+        "resource_physical_overflow" =>
+            ResidentAnswer::Keep("a run whose physical end overflows contradicts the kernel's own map; no game value gives it"),
+        "resource_alias_unproven" =>
+            ResidentAnswer::Keep("runs of one snapshot overlap, which the kernel's disjoint map never gives; the engine's record is inconsistent"),
+        "resource_backing_mark_unavailable" =>
+            ResidentAnswer::Keep("the arena keeps no range mark (replay and test arenas); the live arena always has one"),
+        "cpu_write_backing_unavailable" | "cpu_write_multiple_runs" | "cpu_writes_windows_unavailable" =>
+            ResidentAnswer::Keep("the map did not move yet the capture of a run its own snapshot found failed; a moved map is a retake before this"),
+        _ => ResidentAnswer::Keep("a name the table does not know: kept until its PC way is named"),
+    }
+}
+
+/// The game's map as a count of map events: `mem::MAP_GEN` is bumped once for each event the kernel logs, which the change feed hands
+/// to the image store (`images/sparse/feed.rs`, `host.rs` `PendingMaps`). Two readings of it differ by the events that happened between
+/// them. In a test the clock is the thread's own (`clock_override`), 0 when none is set, so no test depends on another thread's map.
+pub(super) fn map_clock() -> u64 {
+    #[cfg(test)]
+    {
+        clock_override::now()
+    }
+    #[cfg(not(test))]
+    {
+        crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// The test clock of `map_clock`: set for one closure with `with`, 0 outside it.
+#[cfg(test)]
+pub(super) mod clock_override {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CLOCK: RefCell<Option<Box<dyn FnMut() -> u64>>> = RefCell::new(None);
+    }
+
+    pub(in crate::gpu::native_frame) fn now() -> u64 {
+        CLOCK.with(|clock| clock.borrow_mut().as_mut().map_or(0, |f| f()))
+    }
+
+    /// Runs `run` with `clock` as this thread's map clock; the previous clock comes back afterwards.
+    pub(in crate::gpu::native_frame) fn with<R>(clock: impl FnMut() -> u64 + 'static, run: impl FnOnce() -> R) -> R {
+        let before = CLOCK.with(|c| c.borrow_mut().replace(Box::new(clock)));
+        let result = run();
+        CLOCK.with(|c| *c.borrow_mut() = before);
+        result
     }
 }
 
@@ -354,16 +538,24 @@ pub(super) fn pin_selected_images_applying<'a>(
     arena.queue_order()?;
     let mut zero = !regions.is_empty();
     let mut ids = Vec::new();
+    let has_apply = map_work.is_some();
     for (region, depth_compare, expected) in regions {
-        let pinned = match pin_image_region(arena, images, consumer, region, depth_compare, expected) {
-            Err("cpu_write_mapping_changed") => {
-                if let Some(apply) = map_work.as_deref_mut() {
-                    apply(&mut *images);
+        // A region whose snapshot, check or revalidation meets a moved map is taken again after the map work, until the map holds still
+        // for one whole attempt (`compute::retake_until_stable`: each retake past the first is owed to a new map event). Map work
+        // the store still owes (`resource_maps_pending`) is the same retake, but only where there is a recorder to apply it.
+        let mut state = (&mut *images, map_work.as_deref_mut());
+        let (pinned, _) = super::compute::retake_until_stable(
+            "pin_image_region", &mut state,
+            |state| pin_image_region(arena, &mut *state.0, consumer, region, depth_compare, expected),
+            |state| {
+                if let Some(apply) = state.1.as_deref_mut() {
+                    apply(&mut *state.0);
                 }
-                pin_image_region(arena, images, consumer, region, depth_compare, expected)
-            }
-            done => done,
-        }?;
+            },
+            |why| why == "cpu_write_mapping_changed" || (has_apply && why == "resource_maps_pending"),
+            map_clock,
+        );
+        let pinned = pinned?;
         zero &= pinned.zero;
         ids.extend(pinned.versions);
     }
@@ -468,11 +660,11 @@ pub(super) fn pin_buffer_input(
         let runs = resident_runs(arena, images, region)?;
         check_dispatch_input(arena, consumer, region, &runs)
     };
-    // The check meets a map that moved since the snapshot: take the snapshot once more.
-    match attempt() {
-        Err("cpu_write_mapping_changed") => attempt(),
-        done => done,
-    }
+    // The check meets a map that moved since the snapshot: take the snapshot again, once for each new map event (there is no recorder here
+    // to apply map work, so the retake only follows the map).
+    super::compute::retake_until_stable(
+        "pin_buffer_input", &mut (), |_| attempt(), |_| {}, |why| why == "cpu_write_mapping_changed", map_clock,
+    ).0
 }
 
 /// The recorder side of an owned-run upload (the PC way to give a GPU read the bytes the CPU wrote into memory the device does not read in
@@ -702,7 +894,7 @@ impl Drop for StagingRing {
 
 /// The refusals of a clip that memory can answer: nothing wrote it, or the CPU wrote since the version's own capture, or the write
 /// watch lost the history of that capture (the same three names `live/visibility.rs` `host_answerable` takes).
-fn cpu_bytes_answer(why: &str) -> bool {
+pub(super) fn cpu_bytes_answer(why: &str) -> bool {
     matches!(why, "read_before_write" | "cpu_write_clip_changed" | "cpu_write_history_expired")
 }
 
@@ -1127,9 +1319,13 @@ fn direct_aliases(arena: &dyn Arena, runs: &[Backing]) -> Option<Vec<Backing>> {
 }
 
 /// `direct_aliases` for the map snapshot `(map, maps)`. A Direct run is walked against every other Direct mapping of its physical
-/// bytes (a view that differs in lifetime or exposure is not proven: None). An Owned run is the engine's own allocation, which has
-/// exactly one view (`mem::resource_backing_aliases`): it has no alias, and its reach is its run. Both are held to the map they were
-/// captured under, so a moved map is a retake (`map_moved_under`) for either kind.
+/// bytes, and every run of those mappings is an alias of it, whatever its lifetime or exposure (n20rq item 4): a view that differs in
+/// lifetime or exposure can still meet the bytes, and a PC engine tracks aliased memory conservatively (a write through any view
+/// invalidates every view that can meet the bytes; a read waits on every writer of any such view), it never gives up on the store. The
+/// history already orders by physical bytes, so the alias runs only widen what the destination blocks. An Owned run is the engine's own
+/// allocation, which has exactly one view (`mem::resource_backing_aliases`): it has no alias, and its reach is its run. Both are held
+/// to the map they were captured under, so a moved map is a retake (`map_moved_under`) for either kind. None only for a moved map, an
+/// address that overflows, or an arena with no mark.
 fn aliases_in_map(arena: &dyn Arena, runs: &[Backing], map: u64, maps: &[crate::mem::MapRec]) -> Option<Vec<Backing>> {
     use crate::mem::{BackingRun, VmaKind, direct_backing_runs};
     let mut aliases = Vec::new();
@@ -1150,26 +1346,17 @@ fn aliases_in_map(arena: &dyn Arena, runs: &[Backing], map: u64, maps: &[crate::
                 continue;
             }
             let limit = base.checked_add(hi - lo)?;
-            let mut next = base;
-            for run in direct_backing_runs(map, &[(base, limit)])? {
-                if run.guest != next || run.backing.lifetime != backing.lifetime
-                    || run.backing.exposure != backing.exposure
-                    || run.backing.physical != lo.checked_add(next - base)?
-                {
-                    return None;
-                }
-                next = run.end();
-                if next > limit {
-                    return None;
-                }
-                aliases.push(Backing { storage: Storage::Direct(run), ..source });
-            }
-            if next != limit {
-                return None;
-            }
+            aliases.extend(view_aliases(source, &direct_backing_runs(map, &[(base, limit)])?));
         }
     }
     (arena.range_mark()?.map == map).then_some(aliases)
+}
+
+/// The aliases one other mapping of a Direct run's physical bytes gives: every run `found` in it, carried with the source's own mark and
+/// watch. A run whose lifetime or exposure differs from the source's is kept: it shares the physical bytes, so a write through one
+/// reaches the other (the history cuts and blocks by physical bytes, and a changed lifetime on shared bytes invalidates the old claim).
+pub(super) fn view_aliases(source: Backing, found: &[crate::mem::BackingRun]) -> Vec<Backing> {
+    found.iter().map(|&run| Backing { storage: Storage::Direct(run), ..source }).collect()
 }
 
 /// Small snapshots from one A inspection. J can check queue dependencies
@@ -1335,10 +1522,51 @@ impl GeneratedInputs for ComputeGeneratedInputs<'_> {
     }
 }
 
+/// The visibility check of a GPU read of bytes, with the owned-run upload (n20rq item 3): where the check refuses only because the CPU's
+/// bytes have no version (`cpu_bytes_answer`) and a run is an engine-owned copy the device reads instead of memory, the bytes are staged and
+/// copied into the copy in queue order on the command being recorded (`upload_cpu_bytes`: the guards of `pin_buffer_input_with` apply), the
+/// snapshot `runs` is taken again (the upload gave the clips Host versions numbered by this read's own capture) and the check is asked once
+/// more. With no uploader, nothing to upload, or any other refusal, the answer is the check's own. Cost: nothing when the check passes.
+fn check_staged(
+    arena: &dyn Arena, images: &mut dyn ImageStore, rec: &mut dyn Recorder, up: Option<&mut dyn RunUploader>,
+    consumer: Operation, access: Access, region: Region, runs: &mut Vec<Backing>,
+) -> Result<Dependency, &'static str> {
+    let visibility = arena.visibility()?;
+    let mut checked = visibility.check(access, region, runs.as_slice());
+    if let (Some(why), Some(up)) = (checked.as_ref().err().copied(), up)
+        && cpu_bytes_answer(why)
+        && upload_cpu_bytes(arena, images, rec, up, consumer, region, runs.as_slice())? > 0
+    {
+        *runs = resident_runs(arena, &*images, region)?;
+        checked = visibility.check(access, region, runs.as_slice());
+    }
+    checked
+}
+
 /// Verify one current version set after all binding preparation. No bytes
 /// are read on the host. A split or unresolved edge invalidates this plan.
 pub(super) fn ordered_indirect(
     cx: &mut Ctx<'_>, at: At, launch: GuestRange, args: BufRef, shader_bindings: &[(GuestRange, BufRef)],
+) -> Result<BufRef, &'static str> {
+    ordered_indirect_with(cx, at, launch, args, shader_bindings, None)
+}
+
+/// `ordered_indirect` for a caller that holds the command being recorded (n20rq item 3): the record the resolver kernel reads (the launch
+/// words and the shader's own reads of it) is a GPU read of bytes, so where the check refuses only because the CPU's bytes have no
+/// version and the device reads an engine-owned copy of them, the bytes are staged and copied into the copy in queue order
+/// (`upload_cpu_bytes`, as `pin_buffer_input_with` does) and the check is taken once more. With None, or for any other refusal, the
+/// answer is the one `ordered_indirect` always gave.
+///
+/// The GPU reads of bytes (n20rq item 3), and what each does for the CPU's bytes in an engine-owned run: the dispatch buffer binding
+/// (`pin_buffer_input_with`) and the exact copy source (`pin_copy_source_with`) stage and copy, as does this record check. Not applicable:
+/// `inspect_dispatch_buffer` (the append counter and its list are written by the device, never by the CPU), `pin_guard_source`
+/// and `pin_image_region` (images have no owned run), and `preserve_dispatch_stores` (a store's old contents, not a read: a missing version
+/// is `Content::Unknown`). Kept refusals, each with its reason: a CP effect pending over the bytes (the value does not exist yet), a GPU
+/// version of the bytes (the owned copy holds bytes memory does not, so memory cannot replace them), bytes the arena will not read, and a
+/// lane with no uploader (a replay lane has no staging ring).
+pub(super) fn ordered_indirect_with(
+    cx: &mut Ctx<'_>, at: At, launch: GuestRange, args: BufRef, shader_bindings: &[(GuestRange, BufRef)],
+    up: Option<&mut dyn RunUploader>,
 ) -> Result<BufRef, &'static str> {
     let arena = cx.io.arena;
     let visibility = arena.visibility()?;
@@ -1359,8 +1587,8 @@ pub(super) fn ordered_indirect(
             bytes, rect: None, z: None, samples: None })
     };
     let region = region_of(record)?;
-    let runs = resident_runs(arena, &*cx.images, region)?;
-    if visibility.check(access, region, &runs)? != Dependency::Ready {
+    let mut runs = resident_runs(arena, &*cx.images, region)?;
+    if check_staged(arena, &mut *cx.images, &mut *cx.io.rec, up, consumer, access, region, &mut runs)? != Dependency::Ready {
         return Err("indirect_args_dependency_pending");
     }
     let launch_runs = argument_backings(launch, &runs)?;
@@ -4723,7 +4951,8 @@ mod n20ia_tests {
             // n20cq item 1: map work the image store still owes is the same retake.
             ("resource_maps_pending", Err("resource_maps_pending")),
             ("resource_missing_backing", Ok(true)),
-            ("resource_map_changed", Ok(true)),
+            // n20rq: two runs on two maps is a moved map, whatever name the snapshot gave it: the retake, never an unbounded store.
+            ("resource_map_changed", Err("cpu_write_mapping_changed")),
             ("resource_alias_unproven", Ok(true)),
         ] {
             let images = Snapshots(why);
@@ -4818,6 +5047,129 @@ mod n20ia_tests {
         for runs in [vec![moved(owned)], vec![moved(direct)], vec![moved(owned), moved(direct)]] {
             assert_eq!(alias_walk_case(&arena, &runs), "map_moved");
         }
+    }
+
+    /// Item 3 (n20rq): the GPU read check of the indirect record stages the CPU's bytes of an engine-owned run once and asks again; with
+    /// no uploader, a guard that holds (a pending CP effect) or any other refusal, the answer is the check's own and nothing is copied.
+    #[test]
+    fn n20rq_a_gpu_read_check_stages_the_cpu_bytes_once_and_every_other_refusal_stays() {
+        let access = Access::Gpu { op: consumer(), usage: Use::Read };
+        let runs = vec![owned_run()];
+        // No uploader: the refusal as it was.
+        let arena = memory();
+        let mut images = store(runs.clone());
+        let mut rec = NoteRecorder::default();
+        let mut snapshot = runs.clone();
+        assert_eq!(check_staged(&arena, &mut images, &mut rec, None, consumer(), access, region(), &mut snapshot), Err("read_before_write"));
+        // With one: copied once, the snapshot taken again, the check passes.
+        let mut up = Copies { copies: RefCell::new(Vec::new()), pending: Cell::new(false), gate: Some(&arena.gate) };
+        assert_eq!(check_staged(&arena, &mut images, &mut rec, Some(&mut up), consumer(), access, region(), &mut snapshot), Ok(Dependency::Ready));
+        assert_eq!(up.copies.borrow().len(), 1);
+        assert_eq!(snapshot.len(), 1);
+        // Must change nothing: a check that passes with no refusal makes no upload.
+        assert_eq!(check_staged(&arena, &mut images, &mut rec, Some(&mut up), consumer(), access, region(), &mut snapshot), Ok(Dependency::Ready));
+        assert_eq!(up.copies.borrow().len(), 1);
+        // A guard holds: the original name, nothing copied.
+        let arena = memory();
+        let mut images = store(runs.clone());
+        let mut up = Copies { copies: RefCell::new(Vec::new()), pending: Cell::new(true), gate: Some(&arena.gate) };
+        assert_eq!(check_staged(&arena, &mut images, &mut rec, Some(&mut up), consumer(), access, region(), &mut snapshot), Err("read_before_write"));
+        assert!(up.copies.borrow().is_empty());
+        // Any other refusal is not staged for.
+        let arena = memory();
+        arena.gate.why.set("dispatch_resource_input_pending");
+        let mut images = store(runs.clone());
+        let mut up = Copies { copies: RefCell::new(Vec::new()), pending: Cell::new(false), gate: Some(&arena.gate) };
+        assert_eq!(check_staged(&arena, &mut images, &mut rec, Some(&mut up), consumer(), access, region(), &mut snapshot),
+            Err("dispatch_resource_input_pending"));
+        assert!(up.copies.borrow().is_empty());
+        // A run that is the game's own memory is read in place: nothing to stage.
+        let arena = memory();
+        let direct = vec![direct_run(GUEST, LEN)];
+        let mut images = store(direct.clone());
+        let mut up = Copies { copies: RefCell::new(Vec::new()), pending: Cell::new(false), gate: Some(&arena.gate) };
+        let mut snapshot = direct.clone();
+        assert_eq!(check_staged(&arena, &mut images, &mut rec, Some(&mut up), consumer(), access, region(), &mut snapshot), Err("read_before_write"));
+        assert!(up.copies.borrow().is_empty());
+    }
+
+    /// Item 4 (n20rq): every run of another mapping of the same physical bytes is an alias of a Direct run, whatever its lifetime or
+    /// exposure, and it carries the source's own mark and watch. Must change nothing: no run found is no alias.
+    #[test]
+    fn n20rq_every_view_of_the_same_bytes_is_an_alias_whatever_its_lifetime_or_exposure() {
+        let source = Backing { mark: marked(7), watch: 9, ..direct_run(GUEST, LEN) };
+        let view = |guest: u64, len: u64, lifetime: u64, exposure: u64| BackingRun {
+            guest,
+            backing: DirectBacking { physical: GUEST + 0x1000, len, lifetime, exposure },
+            writer_protected: false,
+        };
+        let found = [view(0x20_0000, 0x80, 1, 0), view(0x20_0080, 0x80, 2, 0), view(0x30_0000, LEN, 1, 5)];
+        let aliases = view_aliases(source, &found);
+        assert_eq!(aliases.len(), 3, "different lifetime and different exposure are kept, not refused");
+        for (alias, run) in aliases.iter().zip(found) {
+            assert_eq!(alias.storage, Storage::Direct(run));
+            assert_eq!((alias.mark, alias.watch, alias.allocation), (source.mark, source.watch, source.allocation));
+        }
+        assert!(view_aliases(source, &[]).is_empty());
+    }
+
+    /// Item 4 (n20rq): a write through one view orders a later read through another view of the same physical bytes (the history
+    /// orders by physical bytes), and a read through a view of other bytes sees no such writer.
+    #[test]
+    fn n20rq_a_write_through_one_view_orders_a_read_through_another() {
+        use super::super::issue::seam::RangeMark;
+        use super::super::resource::{Coverage, RecordedWrite, Store, VerifiedWrites, WriteDeclaration};
+        let mut images = super::super::images::NativeImages::<super::super::images::NoDiag>::new();
+        let op = |seq: u64| Operation {
+            at: At { queue: 0, submit: 1, packet: seq * 4, seq },
+            batch: Batch { timeline: Timeline::Queue(0), value: 1 }, recording: 1, ordinal: 0,
+        };
+        let view = |guest: u64, physical: u64, buffer: u64| {
+            let region = Region {
+                resource: Resource::Buffer(BufRef { buffer: vk::Buffer::from_raw(buffer), offset: 0, len: 4 }),
+                bytes: bytes(guest, 4), rect: None, z: None, samples: None,
+            };
+            let backing = Backing {
+                allocation: 1,
+                storage: Storage::Direct(BackingRun {
+                    guest, backing: DirectBacking { physical, len: 4, lifetime: 1, exposure: 0 }, writer_protected: true,
+                }),
+                mark: RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 1 },
+                watch: 1,
+            };
+            (region, backing)
+        };
+        let (written, written_backing) = view(0x1000, 0x2000, 1);
+        let history = images.resource_history();
+        let declaration = WriteDeclaration {
+            op: op(2), output: 0, usage: Use::Write, reach: written, load: Coverage::None, overwrite: Coverage::Whole,
+        };
+        let store = Store { region: written, overwrite: Coverage::Whole, content: Content::Plain, origin: None };
+        let mut pieces = vec![RecordedWrite::fixture(declaration, written_backing, store)];
+        let mut ids = Vec::new();
+        history.publish(VerifiedWrites::check(&mut pieces, |_| Err("unexpected_lookup")).unwrap(), &[], &mut ids).unwrap();
+        let id = ids[0];
+        let read = Access::Gpu { op: op(4), usage: Use::Read };
+        let mut seen = |region: Region, backing: Backing| {
+            let mut found = Vec::new();
+            history.inspect(region, &[backing], read, &mut |_, evidence| {
+                found.push(match evidence {
+                    Evidence::Version(version) => Some(version.id),
+                    _ => None,
+                });
+                Ok(())
+            }).unwrap();
+            found
+        };
+        // The same guest bytes, the same physical bytes: the writer.
+        let (same, same_backing) = view(0x1000, 0x2000, 1);
+        assert_eq!(seen(same, same_backing), [Some(id)]);
+        // Another view of the same physical bytes, at another guest address and through another buffer: the same writer.
+        let (other, other_backing) = view(0x9000, 0x2000, 2);
+        assert_eq!(seen(other, other_backing), [Some(id)], "the read through the other view is ordered after the write");
+        // Must change nothing: a view of other physical bytes meets no writer.
+        let (apart, apart_backing) = view(0x1000, 0x8000, 1);
+        assert_eq!(seen(apart, apart_backing), [None]);
     }
 }
 
@@ -4950,5 +5302,214 @@ mod n20bc_tests {
         assert_eq!(staging_ring_bytes(&big, &odd) % 16, 0);
         let huge = vk::PhysicalDeviceLimits { optimal_buffer_copy_offset_alignment: 4 << 20, ..Default::default() };
         assert_eq!(staging_ring_bytes(&big, &huge), STAGING_RING_TARGET);
+    }
+}
+
+/// Unit R (n20rq) items 1 and 2: how a failed snapshot of a store's reach is answered, with made-up arenas and image stores.
+#[cfg(test)]
+mod n20rq_tests {
+    use super::*;
+    use super::super::resource::{AliasInvalidation, Destination, Invalidation};
+    use crate::mem::{BackingRun, DirectBacking};
+    use ash::vk::Handle;
+    use std::cell::Cell;
+
+    const GUEST: u64 = 0x40_0000;
+    const LEN: u64 = 0x100;
+
+    fn bytes(base: u64, len: u64) -> GuestRange { GuestRange { base, len } }
+
+    fn mark() -> super::super::issue::seam::RangeMark {
+        super::super::issue::seam::RangeMark { touched: 0, image: 0, cp: 0, map: 1, copies: 0 }
+    }
+
+    fn run(base: u64, len: u64) -> Backing {
+        Backing {
+            allocation: 2,
+            storage: Storage::Direct(BackingRun {
+                guest: base, backing: DirectBacking { physical: base + 0x1000, len, lifetime: 1, exposure: 0 }, writer_protected: true,
+            }),
+            mark: mark(), watch: 3,
+        }
+    }
+
+    /// An arena that names `spans` as the non-resident bytes of a partially resident texture's aperture.
+    struct Aperture(Vec<(u64, u64)>);
+
+    impl Arena for Aperture {
+        fn locate(&self, _: GuestRange) -> Result<BufRef, &'static str> { Err("resource_visibility_unavailable") }
+        fn read(&self, _: GuestRange, _: &mut [u8]) -> Result<(), &'static str> { Err("desc_block_gpu_written") }
+        fn save_hole(&self, _: GuestRange) -> Option<&str> { None }
+        fn non_resident(&self, r: GuestRange) -> bool {
+            self.0.iter().any(|&(lo, hi)| lo < r.base + r.len && r.base < hi)
+        }
+        fn non_resident_spans(&self, r: GuestRange) -> Vec<(u64, u64)> {
+            self.0.iter().filter(|&&(lo, hi)| lo < r.base + r.len && r.base < hi)
+                .map(|&(lo, hi)| (lo.max(r.base), hi.min(r.base + r.len))).collect()
+        }
+    }
+
+    /// The image store's alias plan: it answers `resident` with `runs` cut to the reach (with no run for a hole, as `AliasPlan::resident`
+    /// does for a block the image's record calls the device's value) or fails with `error`, and calls `device` the device's value.
+    struct Plan { runs: Vec<Backing>, device: Vec<(u64, u64)>, error: Option<&'static str> }
+
+    impl AliasInvalidation for Plan {
+        fn resident(&self, _: &dyn Arena, reach: Region, visit: &mut dyn FnMut(Region, Backing) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            if let Some(why) = self.error {
+                return Err(why);
+            }
+            for run in &self.runs {
+                let held = run.guest_range();
+                let lo = held.base.max(reach.bytes.base);
+                let hi = (held.base + held.len).min(reach.bytes.base + reach.bytes.len);
+                if lo < hi {
+                    visit(Region { bytes: bytes(lo, hi - lo), ..reach }, run.clip(bytes(lo, hi - lo))?)?;
+                }
+            }
+            Ok(())
+        }
+        fn device_value(&self, _: &dyn Arena, reach: Region) -> Result<bool, &'static str> {
+            let end = reach.bytes.base + reach.bytes.len;
+            Ok(self.device.iter().any(|&(lo, hi)| lo <= reach.bytes.base && end <= hi))
+        }
+        fn cuts(&self, _: Region, _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { Ok(()) }
+        fn remap(&self, _: GuestRange, _: &[Backing], _: &[Backing], _: &mut Vec<Invalidation>) -> Result<(), &'static str> { Ok(()) }
+    }
+
+    struct Images(Plan);
+
+    impl ImageStore for Images {
+        fn texture(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &[u32; 8], _: bool) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn color_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs, _: u32) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn depth_target(&mut self, _: &mut super::super::issue::seam::Io<'_>, _: &super::super::regs::Regs) -> Result<super::super::issue::seam::Surface, &'static str> { Err("resource_visibility_unavailable") }
+        fn sampler(&mut self, _: &[u32; 4]) -> Result<vk::Sampler, &'static str> { Err("resource_visibility_unavailable") }
+        fn written(&self, _: u64) -> Option<super::super::issue::seam::Surface> { None }
+        fn with_aliases(&self, visit: &mut dyn FnMut(&dyn AliasInvalidation) -> Result<(), &'static str>) -> Result<(), &'static str> {
+            visit(&self.0)
+        }
+    }
+
+    /// The alias walk of a made-up map: every run is its own and has no alias.
+    fn no_aliases(_: &dyn Arena, runs: &[Backing]) -> Option<Vec<Backing>> {
+        let _ = runs;
+        Some(Vec::new())
+    }
+
+    fn ask(arena: &dyn Arena, images: &Images, reach: GuestRange, exact: bool) -> Result<Destination, &'static str> {
+        let resolver = ComputeDestinations { arena, images, verify_input: None, completed: None };
+        resolver.reach_with(reach, exact, &no_aliases)
+    }
+
+    /// Item 2: every name `resident_runs` can fail with has an answer, and the retakes and the bound are the only ones that are not
+    /// `Keep`; a name the table does not know is kept, never retaken.
+    #[test]
+    fn n20rq_every_resident_error_has_its_answer() {
+        let answers: Vec<_> = RESIDENT_ERRORS.iter().map(|&why| (why, resident_answer(why))).collect();
+        for (why, answer) in &answers {
+            match *why {
+                "cpu_write_mapping_changed" | "resource_maps_pending" | "resource_map_changed" => assert_eq!(*answer, ResidentAnswer::Retake, "{why}"),
+                "resource_missing_backing" => assert_eq!(*answer, ResidentAnswer::Bound, "{why}"),
+                _ => assert!(matches!(answer, ResidentAnswer::Keep(reason) if !reason.is_empty()), "{why}"),
+            }
+        }
+        assert_eq!(answers.len(), 12);
+        assert!(matches!(resident_answer("arena_gap"), ResidentAnswer::Keep(_)));
+        assert!(matches!(resident_answer("a_name_nobody_listed"), ResidentAnswer::Keep(_)));
+        assert!(matches!(resident_answer(""), ResidentAnswer::Keep(_)));
+        // The retake names are the ones the loops take (`map_work_owed`), plus the two-maps name, which `buffer_or_allocation` turns into the first.
+        for why in ["cpu_write_mapping_changed", "resource_maps_pending"] { assert!(map_work_owed(why)); }
+        assert!(!map_work_owed("resource_map_changed"));
+    }
+
+    #[test]
+    fn n20rq_bound_parts_are_the_bytes_outside_the_spans_in_address_order() {
+        let reach = bytes(GUEST, LEN);
+        assert_eq!(bound_parts(reach, &[]), [reach]);
+        assert_eq!(bound_parts(reach, &[(GUEST + 0x80, GUEST + LEN)]), [bytes(GUEST, 0x80)]);
+        assert_eq!(bound_parts(reach, &[(GUEST, GUEST + 0x40)]), [bytes(GUEST + 0x40, 0xc0)]);
+        assert_eq!(bound_parts(reach, &[(GUEST + 0x40, GUEST + 0xc0)]), [bytes(GUEST, 0x40), bytes(GUEST + 0xc0, 0x40)]);
+        assert_eq!(bound_parts(reach, &[(GUEST, GUEST + LEN)]), []);
+        // Spans that run past the reach are cut to it, and spans wholly outside it change nothing.
+        assert_eq!(bound_parts(reach, &[(GUEST - 0x80, GUEST + 0x20), (GUEST + 0x80, GUEST + 0x400)]), [bytes(GUEST + 0x20, 0x60)]);
+        assert_eq!(bound_parts(reach, &[(GUEST + 0x1000, GUEST + 0x2000)]), [reach]);
+        // Spans that touch or overlap each other leave no part between them.
+        assert_eq!(bound_parts(reach, &[(GUEST + 0x40, GUEST + 0x80), (GUEST + 0x80, GUEST + 0xc0)]), [bytes(GUEST, 0x40), bytes(GUEST + 0xc0, 0x40)]);
+        // A wrapped or empty extent has no part.
+        assert_eq!(bound_parts(bytes(u64::MAX - 1, 8), &[]), []);
+        assert_eq!(bound_parts(bytes(GUEST, 0), &[]), []);
+    }
+
+    /// Item 2: the gap an image record calls the device's value. One bound part is the destination (the part, with its own runs); the whole
+    /// reach is a store the device drops; several parts and spans the record does not call the device's value stay unbounded.
+    #[test]
+    fn n20rq_a_hole_of_a_partially_resident_texture_bounds_the_store_to_its_resident_part() {
+        let reach = bytes(GUEST, LEN);
+        let tail = (GUEST + 0x80, GUEST + LEN);
+        let images = Images(Plan { runs: vec![run(GUEST, 0x80)], device: vec![tail], error: None });
+        let got = ask(&Aperture(vec![tail]), &images, reach, false).unwrap();
+        let Destination::Allocation { bounds, runs, aliases } = got else { panic!("{got:?}") };
+        assert_eq!((bounds, runs.len(), aliases.len()), (bytes(GUEST, 0x80), 1, 0));
+        assert_eq!(runs[0].guest_range(), bytes(GUEST, 0x80));
+        // The whole reach is the device's value: the device drops the store.
+        let all = (GUEST, GUEST + LEN);
+        let images = Images(Plan { runs: Vec::new(), device: vec![all], error: None });
+        assert_eq!(ask(&Aperture(vec![all]), &images, reach, false).map(|_| ()), Err(DEVICE_VALUE_STORE));
+        // Two resident parts around a hole: one destination cannot hold a gap yet, so it stays unbounded.
+        let middle = (GUEST + 0x40, GUEST + 0xc0);
+        let images = Images(Plan { runs: vec![run(GUEST, 0x40), run(GUEST + 0xc0, 0x40)], device: vec![middle], error: None });
+        assert!(matches!(ask(&Aperture(vec![middle]), &images, reach, false), Ok(Destination::Unbounded)));
+        // Must change nothing: a hole the image record does not call the device's value is memory never mapped (a PS5 page fault).
+        let images = Images(Plan { runs: vec![run(GUEST, 0x80)], device: Vec::new(), error: None });
+        assert!(matches!(ask(&Aperture(vec![tail]), &images, reach, false), Ok(Destination::Unbounded)));
+        // ... and so is a hole of no aperture at all.
+        let images = Images(Plan { runs: vec![run(GUEST, 0x80)], device: vec![tail], error: None });
+        assert!(matches!(ask(&Aperture(Vec::new()), &images, reach, false), Ok(Destination::Unbounded)));
+        // A snapshot with no hole is the whole reach, as before (the exact form too).
+        let images = Images(Plan { runs: vec![run(GUEST, LEN)], device: Vec::new(), error: None });
+        assert!(matches!(ask(&Aperture(Vec::new()), &images, reach, false), Ok(Destination::Allocation { bounds, .. }) if bounds == reach));
+    }
+
+    /// Item 2: each failed-snapshot name, by its answer. Retakes are handed up, the kept names are unbounded, and none is dropped or retaken
+    /// by mistake.
+    #[test]
+    fn n20rq_each_failed_snapshot_is_answered_by_its_name() {
+        let reach = bytes(GUEST, LEN);
+        for &why in RESIDENT_ERRORS {
+            let images = Images(Plan { runs: Vec::new(), device: Vec::new(), error: Some(why) });
+            let got = ask(&Aperture(Vec::new()), &images, reach, false);
+            match resident_answer(why) {
+                ResidentAnswer::Retake => {
+                    let name = if why == "resource_map_changed" { "cpu_write_mapping_changed" } else { why };
+                    assert_eq!(got.map(|_| ()), Err(name), "{why}");
+                }
+                _ => assert!(matches!(got, Ok(Destination::Unbounded)), "{why}: {got:?}"),
+            }
+        }
+    }
+
+    /// Item 1: the game's map generation moved while the snapshot was taken (the clock rose): the answer is the retake, whatever name the
+    /// snapshot failed with. Must change nothing: with the clock still, the same names are answered as above.
+    #[test]
+    fn n20rq_a_moving_map_makes_any_failed_snapshot_a_retake() {
+        use super::clock_override;
+        let reach = bytes(GUEST, LEN);
+        let ticks = std::rc::Rc::new(Cell::new(0u64));
+        for &why in RESIDENT_ERRORS {
+            let images = Images(Plan { runs: Vec::new(), device: Vec::new(), error: Some(why) });
+            let clock = std::rc::Rc::clone(&ticks);
+            let moving = clock_override::with(move || { clock.set(clock.get() + 1); clock.get() }, || ask(&Aperture(Vec::new()), &images, reach, false));
+            let name = if matches!(why, "cpu_write_mapping_changed" | "resource_maps_pending") { why } else { "cpu_write_mapping_changed" };
+            assert_eq!(moving.map(|_| ()), Err(name), "{why}");
+        }
+        // A snapshot that passes while the map moves is still the destination when its alias walk passes ...
+        let images = Images(Plan { runs: vec![run(GUEST, LEN)], device: Vec::new(), error: None });
+        let clock = std::rc::Rc::clone(&ticks);
+        let passed = clock_override::with(move || { clock.set(clock.get() + 1); clock.get() }, || ask(&Aperture(Vec::new()), &images, reach, false));
+        assert!(matches!(passed, Ok(Destination::Allocation { .. })), "{passed:?}");
+        // ... and a retake when the alias walk fails (the map is not the one the runs were captured under) while the clock rose.
+        let resolver = ComputeDestinations { arena: &Aperture(Vec::new()), images: &images, verify_input: None, completed: None };
+        let clock = std::rc::Rc::clone(&ticks);
+        let failed = clock_override::with(move || { clock.set(clock.get() + 1); clock.get() }, || resolver.reach_with(reach, false, &|_, _| None));
+        assert_eq!(failed.map(|_| ()), Err("cpu_write_mapping_changed"));
     }
 }

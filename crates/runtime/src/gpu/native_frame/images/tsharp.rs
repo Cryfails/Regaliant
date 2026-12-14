@@ -2871,6 +2871,13 @@ fn current_texture_dcc_clear_survives_storage_binding() {
     ImageStore::meta_filled(&mut images, meta, 0);
     assert!(images.texture_dcc_bind_clear(&spec, false, Some(true)).unwrap().is_none());
     assert!(images.texture_dcc_bind_clear(&spec, true, None).unwrap().is_none());
+    for (word, why) in [
+        (0x2020_2020, metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD),
+        (0x2222_2222, metaclear::name::DCC_CODE_UNKNOWN),
+    ] {
+        ImageStore::meta_filled(&mut images, meta, word);
+        assert_eq!(images.texture_dcc_bind_clear(&spec, true, None).err(), Some(why));
+    }
     ImageStore::meta_filled(&mut images, meta, 0xc0c0_c0c0);
     let clear = images.texture_dcc_bind_clear(&spec, true, Some(false)).unwrap().unwrap();
     assert_eq!(unsafe { clear.value.float32 }, [1.0; 4]);

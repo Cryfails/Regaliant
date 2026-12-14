@@ -1569,14 +1569,16 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         None
     }
 
-    /// A pending compression-to-single command needs its own color
-    /// producer. A literal metadata word cannot authorize a texel read.
+    /// A pending clear that supplies no color must keep its named refusal.
+    /// This only examines recorded fills, never the console's stored keys.
     pub(in crate::gpu::native_frame::images) fn require_native_dcc_color(&self, s: &TextureSpec) -> Result<(), &'static str> {
         let Ok((lo, len)) = texture_dcc_meta(s) else { return Ok(()); };
         let Some(hi) = lo.checked_add(len) else { return Err(metaclear::name::EXTENT_UNPROVEN); };
         for run in self.refills.meta.runs_meeting(lo, hi) {
-            if metaclear::dcc_code(run.word) == Err(metaclear::name::DCC_COMP_TO_SINGLE) {
-                return Err(metaclear::name::DCC_COMP_TO_SINGLE);
+            match metaclear::dcc_code(run.word) {
+                Ok(metaclear::DccCode::Register) => return Err(metaclear::name::TEXTURE_DCC_REGISTER_CLEAR_UNREAD),
+                Err(why) if why != metaclear::name::DCC_UNCOMPRESSED => return Err(why),
+                _ => (),
             }
         }
         Ok(())

@@ -25,6 +25,11 @@ use crate::gpu::native_frame::issue::seam::UnrunBook;
 use crate::gpu::native_frame::issue::taint::STAND_IN;
 use rdna::seal::{Evaluation, Off as SealOff};
 
+// The converting depth draw of a depth comparison over a colour plane (`d16_snapshot`'s Convert route; a file beside this one, declared here so no other
+// file takes a `mod` line).
+#[path = "compare_convert.rs"]
+pub(in crate::gpu::native_frame) mod compare_convert;
+
 /// The plane a draw samples and writes cannot be copied (the copy goes through a buffer, which needs the same texel size on both sides).
 pub const PLANE_COPY_UNAVAILABLE: &str = "texture_is_target:depth_written:plane_copy_unavailable";
 /// Census count, never a refusal: the plane copies a draw sampled instead of the plane it also writes (`pre_draw_copy`), one per copy made.
@@ -212,6 +217,14 @@ pub(in crate::gpu::native_frame::images) struct Img {
     levels: u32,
     layers: u32,
     samples: u32,
+}
+
+/// How a snapshot copy is made (`side_image_from`): `convert` the converting draw (else the byte copy), `min_lod` the T#'s MIN_LOD of the source view (a raw view
+/// min LOD in 1/256, the copy's view clamps the same). A plain side image is `Snap::default()`.
+#[derive(Clone, Copy, Default)]
+struct Snap {
+    convert: bool,
+    min_lod: u32,
 }
 
 impl Img {
@@ -831,9 +844,20 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         Ok(surface)
     }
 
-    /// A written color image stays the owner. Reuse only the allocation of a private sampling
-    /// image, never its contents. The complete one-level, one-layer R16 plane can pass through a
-    /// buffer as D16 without conversion or float-range assumptions. No arena data may fill it.
+    /// A written color image stays the owner. Reuse only the allocation of a private sampling image, never its contents. The plane of the colour view a depth
+    /// comparison reads is copied into a depth image the compare sampler can read (`native_sampler::compare_copy_route`, the route by the source's format):
+    /// * Bytes (R16_UNORM into D16_UNORM, R32_SFLOAT into D32_SFLOAT where the device enabled VK_EXT_depth_range_unrestricted): `copy_plane`, an image to buffer
+    ///   to image copy of every level and layer, texels unchanged;
+    /// * Convert (every other UNORM, SNORM, SFLOAT or sRGB colour format, and R32_SFLOAT without the extension): `convert_plane`, one full-screen draw per level
+    ///   and layer of the view into the D32_SFLOAT copy, the plane's red channel as the fragment depth, clamped to [0, 1] (`compare_convert`).
+    /// The view is any the compare accepts: 2D, 2D array, cube and cube array, over any window of levels and layers of the plane (the copy's view is the source
+    /// view's window). A 1D or 3D view is no image of a comparison (`compare_sampler_not_depth`, named by `native_sampler::check_copy`; here blocked with its own
+    /// reason). No arena data may fill the copy. Every copy is recorded in queue order with the barriers of its route (`image_use` of the transfer, sampled or depth
+    /// attachment use) and checked against `native_sampler::check_copy` before it is handed out.
+    ///
+    /// G487 (live carry, `stand.carry`): a source whose contents are unproven (unrecorded, owed, uncovered or written by the GPU since the arena was filled) is
+    /// copied as the image holds it and counted as an owed read (`compare_snapshot_owed`); strict and replay keep the blocks. The blocks that remain are the ones
+    /// where the copy cannot be made: another owner, a stale or partly resident image, a description the engine cannot copy.
     pub(in crate::gpu::native_frame::images) fn d16_snapshot(
         &mut self, io: &mut Io<'_>, words: &[u32; 8], source: Surface,
     ) -> Result<Option<Surface>, &'static str> {
@@ -844,21 +868,23 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             }};
         }
         let base = source.base;
-        let depth = vk::Format::D16_UNORM;
         if self.stand.on { blocked!("stand_in"); }
-        if source.format != vk::Format::R16_UNORM || source.aspect != vk::ImageAspectFlags::COLOR {
-            blocked!("source format={:?} aspect={:?}", source.format, source.aspect);
-        }
-        if !self.depth_compare_format(depth) { blocked!("d16_comparison"); }
+        let offer = native_sampler::process_copy_offer();
+        let route = match native_sampler::compare_copy_route(source.format, source.aspect, offer) {
+            Ok(route) => route,
+            Err(why) => blocked!("route format={:?} aspect={:?} reason={why}", source.format, source.aspect),
+        };
+        let depth = route.depth();
+        if !self.depth_compare_format(depth) { blocked!("depth_comparison format={depth:?}"); }
         let canonical = self.canon(base);
         if canonical != base { blocked!("alias canonical={canonical:#x}"); }
         let mut spec = match texture_spec(words) {
             Ok(spec) => spec,
             Err(why) => blocked!("texture_spec reason={why}"),
         };
-        if spec.t.base != base || spec.format != source.format || spec.dcc || spec.dim != Dim::D2
-            || (spec.samples, spec.layers, spec.levels) != (1, 1, 1)
-            || (spec.base_level, spec.view_levels, spec.base_layer, spec.view_layers) != (0, 1, 0, 1)
+        if spec.dim == Dim::D3 { blocked!("view_type_3d base={base:#x}"); }
+        if spec.t.base != base || spec.format != source.format || spec.dcc || spec.samples != 1
+            || matches!(spec.dim, Dim::D2Msaa | Dim::D2MsaaArray) || spec.view_levels == 0 || spec.view_layers == 0
             || words[3] & 7 != 4 || spec.layout.is_err()
         {
             blocked!("spec base={:#x} format={:?} dcc={} dim={:?} samples={} layers={} levels={} view={:?} x={} layout_ok={}",
@@ -867,49 +893,145 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         }
         let Some(e) = self.active.surfaces.get(&base) else { blocked!("owner_absent") };
         if e.image != source.image { blocked!("owner_changed"); }
-        if e.aspect != source.aspect || e.layers != 1 || family_of(e) != family_of_spec(&spec) {
+        if e.aspect != source.aspect || e.layers != spec.layers || family_of(e) != family_of_spec(&spec) {
             blocked!("family aspect={:?} layers={} held={:?} asked={:?}", e.aspect, e.layers, family_of(e), family_of_spec(&spec));
         }
         if e.stale { blocked!("stale"); }
         if !e.device_value.is_empty() { blocked!("device_value"); }
-        if !self.contents.ledger.is_recorded(base) { blocked!("unrecorded"); }
-        if self.refill_view_owed(base, (0, 0), (0, 1)) { blocked!("refill_owed"); }
-        if let Some((why, level, refused)) = self.unproven_view(base, base, 0, 0, (0, 1)) {
-            blocked!("coverage reason={why} level={level} refused={refused} incomplete={}", e.incomplete);
+        // The view the shader reads (it may have promoted the same descriptor to a one-layer array): its type and window are the copy's.
+        let Some((key, _)) = e.views.iter().find(|(_, view)| **view == source.view) else { blocked!("missing_view") };
+        if key.purpose != Purpose::Sampled || key.format != source.format.as_raw() {
+            blocked!("view key={key:?}");
+        }
+        let (view_levels, view_layers, min_lod) = (key.levels, key.layers, key.min_lod);
+        let view_ty = vk::ImageViewType::from_raw(key.ty);
+        match (view_ty, spec.dim) {
+            (vk::ImageViewType::TYPE_2D, Dim::D2) | (vk::ImageViewType::CUBE, Dim::Cube) | (vk::ImageViewType::CUBE_ARRAY, Dim::CubeArray) => {}
+            (vk::ImageViewType::TYPE_2D_ARRAY, Dim::D2 | Dim::D2Array) => spec.dim = Dim::D2Array,
+            (vk::ImageViewType::TYPE_1D | vk::ImageViewType::TYPE_1D_ARRAY, _) => blocked!("view_type_1d ty={}", key.ty),
+            (vk::ImageViewType::TYPE_3D, _) => blocked!("view_type_3d ty={}", key.ty),
+            _ => blocked!("view_type ty={} dim={:?}", key.ty, spec.dim),
+        }
+        let range = native_sampler::ViewRange { base_level: view_levels.0, levels: view_levels.1, base_layer: view_layers.0, layers: view_layers.1 };
+        let (level_hi, layer_end) = (view_levels.0.saturating_add(view_levels.1).saturating_sub(1), view_layers.0.saturating_add(view_layers.1));
+        if view_levels.1 == 0 || view_layers.1 == 0 || level_hi >= spec.levels || layer_end > spec.layers
+            || !native_sampler::view_layers_fit(view_ty, view_layers.1)
+        {
+            blocked!("view_window levels={view_levels:?} layers={view_layers:?} image_levels={} image_layers={}", spec.levels, spec.layers);
+        }
+        // The copy's view is the source view's window.
+        (spec.base_level, spec.view_levels, spec.base_layer, spec.view_layers) = (view_levels.0, view_levels.1, view_layers.0, view_layers.1);
+        // Contents proofs (G487: counted, not blocked, under live carry; the copy is the image's contents as they stand).
+        let carry = self.stand.carry;
+        let mut owed = false;
+        macro_rules! unproven {
+            ($why:literal, $($detail:tt)*) => {{
+                if !carry { blocked!($($detail)*); }
+                owed = true;
+            }};
+        }
+        if !self.contents.ledger.is_recorded(base) { unproven!("unrecorded", "unrecorded"); }
+        if self.refill_view_owed(base, (view_levels.0, level_hi), view_layers) { unproven!("refill_owed", "refill_owed"); }
+        if let Some((why, level, refused)) = self.unproven_view(base, base, view_levels.0, level_hi, view_layers) {
+            unproven!("coverage", "coverage reason={why} level={level} refused={refused} incomplete={}", e.incomplete);
         }
         let Some((start, len)) = e.range else { blocked!("missing_range") };
         if start != base { blocked!("range_base start={start:#x} len={len:#x}"); }
-        if io.arena.gpu_written(GuestRange { base, len }) { blocked!("gpu_written len={len:#x}"); }
+        if io.arena.gpu_written(GuestRange { base, len }) { unproven!("gpu_written", "gpu_written len={len:#x}"); }
         if (e.sparse.is_some() || e.dense.is_some())
             && let Err(why) = self.snapshot_prt(io.arena, e, &spec, GuestRange { base, len })
         {
             blocked!("{why} sparse={} dense={} len={len:#x}", e.sparse.is_some(), e.dense.is_some());
         }
-        // The shader may have promoted the same descriptor to a one-layer array.
-        let Some((key, _)) = e.views.iter().find(|(_, view)| **view == source.view) else { blocked!("missing_view") };
-        if key.purpose != Purpose::Sampled || key.format != source.format.as_raw() || key.min_lod != 0
-            || key.levels != (0, 1) || key.layers != (0, 1)
-        {
-            blocked!("view key={key:?}");
+        let (dst_need, src_need) = match route {
+            native_sampler::CompareCopyRoute::Bytes { .. } => (vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::TRANSFER_SRC, vk::FormatFeatureFlags::TRANSFER_SRC),
+            native_sampler::CompareCopyRoute::Convert { .. } => (vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT, vk::FormatFeatureFlags::SAMPLED_IMAGE),
+        };
+        if !vkformat::format_features(depth).contains(dst_need | vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+            blocked!("depth_features format={depth:?}");
         }
-        if key.ty == vk::ImageViewType::TYPE_2D_ARRAY.as_raw() {
-            spec.dim = Dim::D2Array;
-        } else if key.ty != vk::ImageViewType::TYPE_2D.as_raw() {
-            blocked!("view_type ty={}", key.ty);
-        }
-        let transfer = vk::FormatFeatureFlags::TRANSFER_DST | vk::FormatFeatureFlags::TRANSFER_SRC;
-        if !vkformat::format_features(depth).contains(transfer | vk::FormatFeatureFlags::SAMPLED_IMAGE) {
-            blocked!("d16_transfer_or_sample");
-        }
-        if !vkformat::format_features(source.format).contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
-            blocked!("r16_transfer_src");
+        if !vkformat::format_features(source.format).contains(src_need) {
+            blocked!("source_features format={:?}", source.format);
         }
         let src = Img::of(e);
         depthcopy::gate(&*io.rec)?;
+        if owed {
+            self.owe_read("compare_snapshot_owed", base);
+        }
         spec.format = depth;
-        let (surface, copied) = self.side_image_from(io, &spec, true, Some(src))?;
+        let snap = Snap { convert: matches!(route, native_sampler::CompareCopyRoute::Convert { .. }), min_lod };
+        let (surface, copied) = self.side_image_from(io, &spec, true, Some(src), snap)?;
         if !copied { return Err(io.rec.failed().unwrap_or("compare_snapshot_copy_failed")); }
+        // The copy is the depth image of exactly this view: the selection's own checks, before it is handed out (`native_sampler::check_copy`).
+        let mapping = [vk::ComponentSwizzle::IDENTITY; 4];
+        let selected = native_sampler::SamplingView {
+            image: native_sampler::handle_id(source.image), surface: source, mapping, ty: view_ty, samples: vk::SampleCountFlags::TYPE_1,
+            features: native_sampler::format_features2(source.format), border_swizzle: false,
+        };
+        let made = native_sampler::DepthCopy {
+            source: (selected.image, source, mapping), image: native_sampler::handle_id(surface.image), surface, mapping, ty: view_ty,
+            samples: vk::SampleCountFlags::TYPE_1, features: native_sampler::format_features2(depth), convert_pass: offer.convert_pass,
+            source_range: range, range,
+        };
+        if let Err(why) = native_sampler::check_copy(&selected, &made, native_sampler::CopyFilter::default(), offer) {
+            blocked!("check_copy reason={why} format={:?}", source.format);
+        }
         Ok(Some(surface))
+    }
+
+    /// The Convert route's copy: one draw per level and layer of the view's window (`s.base_level` for `s.view_levels` levels, `s.base_layer` for `s.view_layers`
+    /// layers) from the colour plane `owner` (the source image of the store) into the depth image of the side entry `side`, recorded in a graphics side batch
+    /// scope like the byte copy (`depthcopy`). The source is read through a sampled 2D view of each level and layer, the destination written through a depth
+    /// attachment view of it (both made once per image and kept with it). False: nothing was drawn (a view or the command buffer could not be made, or no
+    /// graphics work); the caller's `compare_snapshot_copy_failed` stands.
+    fn convert_plane(&mut self, io: &mut Io<'_>, owner: u64, side: &SideKey, s: &TextureSpec) -> bool {
+        depthcopy::scoped(io, |io| Ok(self.convert_plane_in(io, owner, side, s))).unwrap_or(false)
+    }
+
+    fn convert_plane_in(&mut self, io: &mut Io<'_>, owner: u64, side: &SideKey, s: &TextureSpec) -> bool {
+        let levels = (s.base_level, s.view_levels);
+        let layers = (s.base_layer, s.view_layers);
+        let Some(src) = self.active.surfaces.get_mut(&owner) else { return false };
+        let (src_image, src_aspect, src_format, width, height) = (src.image, src.aspect, src.format, src.width, src.height);
+        let passes = compare_convert::passes(width, height, levels, layers);
+        if passes.is_empty() || src.samples != 1 {
+            return false;
+        }
+        let mut from = Vec::with_capacity(passes.len());
+        for p in &passes {
+            let key = ViewKey {
+                ty: vk::ImageViewType::TYPE_2D.as_raw(), format: src_format.as_raw(), aspect: vk::ImageAspectFlags::COLOR.as_raw(), comps: [0; 4],
+                levels: (p.level, 1), layers: (p.layer, 1), min_lod: 0, slices: (0, 0), purpose: Purpose::Sampled,
+            };
+            match Self::view_in(src, owner, key) {
+                Ok(view) => from.push(view),
+                Err(_) => return false,
+            }
+        }
+        let Some(sd) = self.stand.side.get_mut(side) else { return false };
+        let (dst_image, dst_aspect) = (sd.entry.image, sd.entry.aspect);
+        let mut jobs = Vec::with_capacity(passes.len());
+        for (p, src_view) in passes.iter().zip(from) {
+            let key = ViewKey {
+                ty: vk::ImageViewType::TYPE_2D.as_raw(), format: sd.entry.format.as_raw(), aspect: vk::ImageAspectFlags::DEPTH.as_raw(), comps: [0; 4],
+                levels: (p.level, 1), layers: (p.layer, 1), min_lod: 0, slices: (0, 0), purpose: Purpose::Depth,
+            };
+            match Self::view_in(&mut sd.entry, owner, key) {
+                Ok(dst) => jobs.push(compare_convert::Job { src: src_view, dst, width: p.width, height: p.height }),
+                Err(_) => return false,
+            }
+        }
+        // The side batch (if the queue needs one) opens before either image is used: nothing of the draws was recorded before it.
+        if depthcopy::open(&mut *io.rec).is_err() {
+            return false;
+        }
+        io.rec.image_use(src_image, src_aspect, Use::Read);
+        io.rec.image_use(dst_image, dst_aspect, Use::Depth { write: true });
+        let cmd = io.rec.graphics_utility_cmd();
+        if io.rec.failed().is_some() || cmd == vk::CommandBuffer::null() {
+            return false;
+        }
+        compare_convert::record(cmd, &jobs).is_ok()
     }
 
     /// Copies one plane of `src` over one plane of `dst` through a buffer (Vulkan spec, `vkCmdCopyImageToBuffer` and
@@ -1063,10 +1185,10 @@ impl<D: ImageDiagnostics> NativeImages<D> {
 
     /// The image `side_texture` hands out and whether it holds a copy of the surface's plane (else the arena's bytes), with no note.
     fn side_image(&mut self, io: &mut Io<'_>, s: &TextureSpec, strict: bool) -> Result<(Surface, bool), &'static str> {
-        self.side_image_from(io, s, strict, None)
+        self.side_image_from(io, s, strict, None, Snap::default())
     }
 
-    fn side_image_from(&mut self, io: &mut Io<'_>, s: &TextureSpec, strict: bool, color: Option<Img>) -> Result<(Surface, bool), &'static str> {
+    fn side_image_from(&mut self, io: &mut Io<'_>, s: &TextureSpec, strict: bool, color: Option<Img>, snap: Snap) -> Result<(Surface, bool), &'static str> {
         if s.samples > 1 {
             return Err(name::IMAGE_MSAA_COPY);
         }
@@ -1135,6 +1257,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
         let Some((dst, at)) = dst else { return Err(name::IMAGE_CREATE) };
         if color.is_some() || at != epoch {
             let copied = match src {
+                Some(_) if snap.convert => self.convert_plane(io, image_base, &key, s),
                 Some((o, p)) => self.copy_plane(io, o, p, dst, plane(dst.format, false)),
                 None => false,
             };
@@ -1161,7 +1284,7 @@ impl<D: ImageDiagnostics> NativeImages<D> {
             comps: [s.swizzle.r.as_raw(), s.swizzle.g.as_raw(), s.swizzle.b.as_raw(), s.swizzle.a.as_raw()],
             levels: (s.base_level, s.view_levels),
             layers: (s.base_layer, s.view_layers),
-            min_lod: 0, slices: (0, 0),
+            min_lod: snap.min_lod, slices: (0, 0),
             purpose: Purpose::Sampled,
         };
         let view = Self::view_in(&mut sd.entry, t.base, vk_key)?;

@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 
 /// The named refusal of a depth comparison over a colour (or stencil) view that no depth copy serves.
 pub(crate) const COMPARE_ON_COLOR_FORMAT: &str = "compare_on_color_format";
+/// The named refusal of a depth comparison whose view type is no image of one (1D and 3D, array or not).
+pub(crate) const COMPARE_SAMPLER_NOT_DEPTH: &str = "compare_sampler_not_depth";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -321,8 +323,9 @@ where
 //   (Vulkan, Copying Data Between Buffers and Images), and a float T# holds any bits, so the R32 bytes copy needs that extension.
 // * Convert: a full-screen draw into the D32_SFLOAT copy whose pixel shader samples the colour plane (the format conversion to float is
 //   Vulkan's own: Conversion From Normalized Fixed-Point to Floating-Point, sRGB to linear, block decode) and writes the first channel as
-//   the fragment depth. A depth attachment of D32_SFLOAT keeps [0,1] without the extension, so the value is clamped there (Vulkan, Depth
-//   test / fragment depth clamp to the viewport range [0,1]); with the extension the R32 plane takes the Bytes route and is exact.
+//   the fragment depth (`standin::compare_convert`). A depth attachment of D32_SFLOAT holds [0,1] without the extension, so the draw clamps the value to
+//   [0,1] itself (GLSL.std.450 FClamp, the clamp Vulkan's depth write defines for a restricted-range depth attachment); with the extension the
+//   R32 plane takes the Bytes route and is exact.
 //   Every texel in [0,1] is exact in both routes. Only a float or signed-normalized texel outside [0,1] on a device without the
 //   extension is clamped, and then only a compare against a reference that orders differently after the clamp differs.
 //
@@ -414,29 +417,104 @@ pub(crate) struct DepthCopy {
     pub features: vk::FormatFeatureFlags2,
     /// The engine built the converting draw (`CompareCopyOffer::convert_pass`).
     pub convert_pass: bool,
+    /// The levels and layers the colour view reads (its T#: BASE_LEVEL, the level count, BASE_ARRAY, the layer count) and the levels and layers the copy's view reads. A
+    /// copy is made level for level and layer for layer, so a copy serves the view only when both windows are the same.
+    pub source_range: ViewRange,
+    pub range: ViewRange,
 }
 
-/// Whether `copy` is the depth image of the selected colour view for a comparing sampler `state`, and the route it was made by.
-///
-/// Field coverage:
-/// * `copy.source` must be the selection exactly (image id, surface, mapping): another view's copy is `compare_sampler_view_unresolved`.
-/// * Component mapping (DST_SEL X): IDENTITY or R only, on the source and on the copy (the compare reads the first channel); any other
-///   is `compare_sampler_swizzle_unsupported`, as the depth path names it. The first channel is what the AMD compare reads.
-/// * View type: 2D, 2D array, cube, cube array, and the copy's equals the source's. Another type is `compare_sampler_view_unresolved`.
-/// * Samples: one, on both. A multisampled image cannot be sampled with a sampler or buffer-copied (Vulkan).
-/// * Extent: the copy's width and height equal the source's: a copy of another size is `compare_sampler_view_unresolved`.
-/// * Format: the copy's is the route's depth format and its aspect DEPTH.
-/// * Format features: the copy needs SAMPLED_IMAGE and SAMPLED_IMAGE_DEPTH_COMPARISON, TRANSFER_DST (Bytes) or DEPTH_STENCIL_ATTACHMENT
-///   (Convert), FILTER_LINEAR where the state filters linearly, and FILTER_MINMAX where it reduces. The source needs TRANSFER_SRC
-///   (Bytes) or SAMPLED_IMAGE (Convert). Missing: `compare_sampler_depth_format_unsupported`.
+/// The window of mip levels and array layers a view reads (Vulkan `VkImageSubresourceRange`: `baseMipLevel`, `levelCount`, `baseArrayLayer`, `layerCount`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ViewRange {
+    pub base_level: u32,
+    pub levels: u32,
+    pub base_layer: u32,
+    pub layers: u32,
+}
+
+/// The `VkImageViewType`s a depth comparison can read (SPIR-V `OpImage*Dref*`: not a 3D image, Vulkan VUID-StandaloneSpirv-OpImage-04777; and the T# TYPEs 2D,
+/// cube and 2D array, RDNA2 ISA Table 45, `draw::compare_view_type`). 1D and 3D views, array or not, are `compare_sampler_not_depth`.
+pub(crate) fn compare_view_type_ok(ty: vk::ImageViewType) -> bool {
+    matches!(
+        ty,
+        vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY | vk::ImageViewType::CUBE | vk::ImageViewType::CUBE_ARRAY
+    )
+}
+
+/// Whether a view of type `ty` can have `layers` layers (Vulkan VkImageViewCreateInfo: a 2D view has one layer, a cube view six, a cube array view a multiple of
+/// six, a 2D array view at least one).
+pub(crate) fn view_layers_fit(ty: vk::ImageViewType, layers: u32) -> bool {
+    match ty {
+        vk::ImageViewType::TYPE_2D => layers == 1,
+        vk::ImageViewType::TYPE_2D_ARRAY => layers >= 1,
+        vk::ImageViewType::CUBE => layers == 6,
+        vk::ImageViewType::CUBE_ARRAY => layers >= 6 && layers % 6 == 0,
+        _ => false,
+    }
+}
+
+/// How many levels a mip chain whose base level is `width` by `height` has at most (Vulkan, Image Views: `floor(log2(max(width, height))) + 1`); 0 for an empty extent.
+pub(crate) fn max_levels(width: u32, height: u32) -> u32 {
+    32 - width.max(height).leading_zeros()
+}
+
+/// What the sampler state asks of the copy's format features (`FILTER_LINEAR` for a linear filter, `FILTER_MINMAX` for a min or max reduction).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CopyFilter {
+    pub linear: bool,
+    pub minmax: bool,
+}
+
+impl CopyFilter {
+    pub(crate) fn of(state: &SamplerState) -> Self {
+        Self {
+            linear: state.mag_linear || state.min_linear || state.mip == Mip::Linear,
+            minmax: state.reduction != Reduction::Average,
+        }
+    }
+}
+
+/// Whether `copy` is the depth image of the selected colour view for a comparing sampler `state`, and the route it was made by. The filter checks of `state` are
+/// those of [`check_copy`] with `CopyFilter::of(state)`.
 pub(crate) fn check_depth_copy(
     selected: &SamplingView,
     copy: &DepthCopy,
     state: &SamplerState,
     offer: CompareCopyOffer,
 ) -> Result<CompareCopyRoute, &'static str> {
+    check_copy(selected, copy, CopyFilter::of(state), offer)
+}
+
+/// Whether `copy` is the depth image of the selected colour view, and the route it was made by. `filter`: what the comparing sampler asks of the copy's features.
+///
+/// Field coverage:
+/// * View type (`selected.ty`; the T# TYPE): 2D, 2D array, cube and cube array are handled. A 1D or 3D view, array or not, is `compare_sampler_not_depth`: SPIR-V
+///   `OpImage*Dref*` must not consume a 3D image (Vulkan VUID-StandaloneSpirv-OpImage-04777) and RDNA2 ISA Table 45 gives a depth comparison no other T# TYPE (the
+///   same name `draw::compare_view_type` gives). The copy's type equals the source's, else `compare_sampler_view_unresolved`.
+/// * Mip range and layer count (`range`, `source_range`): the copy's window must be the view's window (a copy is made level for level and layer for layer), at
+///   least one level and one layer, the layer count one the view type can have (2D one, cube six, cube array a multiple of six), the level count within the mip
+///   chain of the view's base size and the windows not overflowing; any other is `compare_sampler_view_unresolved`.
+/// * `copy.source` must be the selection exactly (image id, surface, mapping): another view's copy is `compare_sampler_view_unresolved`.
+/// * Component mapping (DST_SEL X): IDENTITY or R only, on the source and on the copy (the compare reads the first channel); any other
+///   is `compare_sampler_swizzle_unsupported`, as the depth path names it. The first channel is what the AMD compare reads.
+/// * Samples: one, on both. A multisampled image cannot be sampled with a sampler or buffer-copied (Vulkan).
+/// * Extent: the copy's width and height equal the source's: a copy of another size is `compare_sampler_view_unresolved`.
+/// * Format: the copy's is the route's depth format and its aspect DEPTH.
+/// * Format features: the copy needs SAMPLED_IMAGE and SAMPLED_IMAGE_DEPTH_COMPARISON, TRANSFER_DST (Bytes) or DEPTH_STENCIL_ATTACHMENT
+///   (Convert), FILTER_LINEAR where the state filters linearly, and FILTER_MINMAX where it reduces. The source needs TRANSFER_SRC
+///   (Bytes) or SAMPLED_IMAGE (Convert). Missing: `compare_sampler_depth_format_unsupported`.
+pub(crate) fn check_copy(
+    selected: &SamplingView,
+    copy: &DepthCopy,
+    filter: CopyFilter,
+    offer: CompareCopyOffer,
+) -> Result<CompareCopyRoute, &'static str> {
     use vk::ComponentSwizzle as C;
+    if !compare_view_type_ok(selected.ty) {
+        return Err(COMPARE_SAMPLER_NOT_DEPTH);
+    }
     let route = compare_copy_route(selected.surface.format, selected.surface.aspect, offer)?;
+    let (r, w, h) = (copy.range, copy.surface.extent.width, copy.surface.extent.height);
     if copy.source != (selected.image, selected.surface, selected.mapping)
         || copy.image == selected.image
         || copy.surface.image == vk::Image::null()
@@ -444,15 +522,14 @@ pub(crate) fn check_depth_copy(
         || copy.surface.image == selected.surface.image
         || copy.surface.aspect != vk::ImageAspectFlags::DEPTH
         || copy.surface.format != route.depth()
-        || (copy.surface.extent.width, copy.surface.extent.height) != (selected.surface.extent.width, selected.surface.extent.height)
+        || (w, h) != (selected.surface.extent.width, selected.surface.extent.height)
         || copy.ty != selected.ty
-        || !matches!(
-            selected.ty,
-            vk::ImageViewType::TYPE_2D
-                | vk::ImageViewType::TYPE_2D_ARRAY
-                | vk::ImageViewType::CUBE
-                | vk::ImageViewType::CUBE_ARRAY
-        )
+        || r != copy.source_range
+        || r.levels == 0
+        || r.levels > max_levels(w, h)
+        || r.base_level.checked_add(r.levels).is_none()
+        || r.base_layer.checked_add(r.layers).is_none()
+        || !view_layers_fit(selected.ty, r.layers)
     {
         return Err("compare_sampler_view_unresolved");
     }
@@ -468,18 +545,48 @@ pub(crate) fn check_depth_copy(
             (vk::FormatFeatureFlags2::DEPTH_STENCIL_ATTACHMENT, vk::FormatFeatureFlags2::SAMPLED_IMAGE)
         }
     };
-    let linear = state.mag_linear || state.min_linear || state.mip == Mip::Linear;
     let ok = selected.features.contains(source_needs)
         && copy.features.contains(
             vk::FormatFeatureFlags2::SAMPLED_IMAGE | vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON | made_by,
         )
-        && (!linear || copy.features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR))
-        && (state.reduction == Reduction::Average
-            || copy.features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_MINMAX));
+        && (!filter.linear || copy.features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR))
+        && (!filter.minmax || copy.features.contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_MINMAX));
     if !ok {
         return Err("compare_sampler_depth_format_unsupported");
     }
     Ok(route)
+}
+
+/// What the device offers the copy: its enabled extensions (`offer::shader_current`: the extensions the logical device was made with, so an extension the
+/// physical device lists but the engine did not enable is not offered) and whether the converting draw was built (`compare_convert::available`). No card, vendor
+/// or driver is read. With no device (a unit test that builds none) nothing is offered.
+pub(crate) fn process_copy_offer() -> CompareCopyOffer {
+    let enabled = crate::gpu::offer::shader_current().map(|o| &o.report.extensions);
+    CompareCopyOffer {
+        depth_range_unrestricted: enabled.is_some_and(|e| e.contains("VK_EXT_depth_range_unrestricted")),
+        convert_pass: super::standin::compare_convert::available(),
+    }
+}
+
+/// The optimal-tiling format features of `format` (`vkGetPhysicalDeviceFormatProperties2`, the 64-bit features), asked once per format. Empty with no device.
+pub(crate) fn format_features2(format: vk::Format) -> vk::FormatFeatureFlags2 {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static FEATURES: OnceLock<Mutex<HashMap<vk::Format, vk::FormatFeatureFlags2>>> = OnceLock::new();
+    let Some(c) = crate::gpu::vk::try_ctx() else { return vk::FormatFeatureFlags2::empty() };
+    *FEATURES.get_or_init(Default::default).lock().unwrap().entry(format).or_insert_with(|| {
+        let mut p3 = vk::FormatProperties3::default();
+        let mut p2 = vk::FormatProperties2::default().push_next(&mut p3);
+        unsafe { c.instance.get_physical_device_format_properties2(c.pdev, format, &mut p2) };
+        p3.optimal_tiling_features
+    })
+}
+
+/// The image ids of a private copy and its source for `check_copy`, made from the Vulkan handles: a copy lives in the images store only (it has no ledger
+/// identity), and the check needs the two ids to differ and to be the ids the caller then states in `DepthCopy::source`. Incarnation 0.
+pub(crate) fn handle_id(image: vk::Image) -> ImageId {
+    use ash::vk::Handle;
+    ImageId { logical: image.as_raw(), incarnation: 0 }
 }
 
 /// `SamplerSlots` with the depth copy of the selected colour view, when the caller made one. Everything `SamplerSlots` serves is served
@@ -553,6 +660,8 @@ mod n21ns_tests {
     const CONVERT: CompareCopyOffer = CompareCopyOffer { depth_range_unrestricted: false, convert_pass: true };
     const NOTHING: CompareCopyOffer = CompareCopyOffer { depth_range_unrestricted: false, convert_pass: false };
     const BOTH: CompareCopyOffer = CompareCopyOffer { depth_range_unrestricted: true, convert_pass: true };
+    /// One level, one layer: the window of a plain 2D view.
+    const ONE: ViewRange = ViewRange { base_level: 0, levels: 1, base_layer: 0, layers: 1 };
 
     fn caps() -> SamplerCaps {
         SamplerCaps { mirror_once: false, max_lod_bias: 4.0, max_anisotropy: 16.0, anisotropy: false, non_seamless: false }
@@ -603,6 +712,8 @@ mod n21ns_tests {
             samples: vk::SampleCountFlags::TYPE_1,
             features: Feat::SAMPLED_IMAGE | Feat::SAMPLED_IMAGE_DEPTH_COMPARISON | Feat::TRANSFER_DST,
             convert_pass: false,
+            source_range: ONE,
+            range: ONE,
         };
         (selected, copy)
     }
@@ -726,18 +837,22 @@ mod n21ns_tests {
             assert_eq!(check_depth_copy(&selected, bad, &state, RANGE), unresolved, "case {n}");
         }
         // View types: the four a depth comparison takes, and one it does not.
-        for ty in [
-            vk::ImageViewType::TYPE_2D,
-            vk::ImageViewType::TYPE_2D_ARRAY,
-            vk::ImageViewType::CUBE,
-            vk::ImageViewType::CUBE_ARRAY,
+        for (ty, layers) in [
+            (vk::ImageViewType::TYPE_2D, 1),
+            (vk::ImageViewType::TYPE_2D_ARRAY, 3),
+            (vk::ImageViewType::CUBE, 6),
+            (vk::ImageViewType::CUBE_ARRAY, 12),
         ] {
             let sel = SamplingView { ty, ..selected };
-            assert!(check_depth_copy(&sel, &DepthCopy { ty, ..copy }, &state, RANGE).is_ok(), "{ty:?}");
+            let range = ViewRange { layers, ..ONE };
+            let c = DepthCopy { ty, source_range: range, range, ..copy };
+            assert!(check_depth_copy(&sel, &c, &state, RANGE).is_ok(), "{ty:?}");
         }
-        for ty in [vk::ImageViewType::TYPE_1D, vk::ImageViewType::TYPE_3D] {
+        // 1D and 3D views (array or not) are no image of a depth comparison: their own reason, whatever the format, copy or window.
+        for ty in [vk::ImageViewType::TYPE_1D, vk::ImageViewType::TYPE_1D_ARRAY, vk::ImageViewType::TYPE_3D] {
             let sel = SamplingView { ty, ..selected };
-            assert_eq!(check_depth_copy(&sel, &DepthCopy { ty, ..copy }, &state, RANGE), unresolved, "{ty:?}");
+            assert_eq!(check_depth_copy(&sel, &DepthCopy { ty, ..copy }, &state, RANGE), Err(COMPARE_SAMPLER_NOT_DEPTH), "{ty:?}");
+            assert_eq!(check_depth_copy(&sel, &DepthCopy { ty, ..copy }, &state, NOTHING), Err(COMPARE_SAMPLER_NOT_DEPTH), "{ty:?}: the view type is asked before the format");
         }
         // Component mapping: X is the compare channel. IDENTITY and R are taken, any other select is the swizzle name.
         for first in [vk::ComponentSwizzle::IDENTITY, vk::ComponentSwizzle::R] {
@@ -808,6 +923,113 @@ mod n21ns_tests {
         assert_eq!(check_depth_copy(&colour, &made, &state, CONVERT), unsupported, "a source that cannot be sampled");
         // Without the converting draw the same format keeps its refusal.
         assert_eq!(check_depth_copy(&colour, &made, &state, RANGE), Err(COMPARE_ON_COLOR_FORMAT));
+    }
+
+    /// The copy is made level for level and layer for layer, so it serves a view only over the same window; the window must be one the view type and the
+    /// image's mip chain can have. Must change nothing: the matching window of every view type is accepted (`n21ns_check_accepts_...`).
+    #[test]
+    fn n21ns2_check_names_the_mip_range_and_layer_count() {
+        let unresolved = Err("compare_sampler_view_unresolved");
+        let state = comparing();
+        let (selected, copy) = rig(F::R32_SFLOAT, F::D32_SFLOAT);
+        let with = |range: ViewRange| DepthCopy { range, ..copy };
+        let window = |base_level, levels, base_layer, layers| ViewRange { base_level, levels, base_layer, layers };
+        // A copy of another window than the view's: another base level, level count, base layer or layer count.
+        for other in [window(1, 1, 0, 1), window(0, 2, 0, 1), window(0, 1, 1, 1)] {
+            assert_eq!(check_depth_copy(&selected, &with(other), &state, RANGE), unresolved, "{other:?}");
+        }
+        // The same window on both sides: a mip chain inside the 64 by 32 base size (seven levels: 64, 32, 16, 8, 4, 2, 1) is accepted, the eighth level is not.
+        for levels in 1..=6 {
+            let r = window(0, levels, 0, 1);
+            let c = DepthCopy { source_range: r, range: r, ..copy };
+            assert!(check_depth_copy(&selected, &c, &state, RANGE).is_ok(), "{levels} levels");
+        }
+        let r = window(0, 8, 0, 1);
+        assert_eq!(check_depth_copy(&selected, &DepthCopy { source_range: r, range: r, ..copy }, &state, RANGE), unresolved, "more levels than the chain has");
+        let r = window(2, 3, 0, 1);
+        assert!(check_depth_copy(&selected, &DepthCopy { source_range: r, range: r, ..copy }, &state, RANGE).is_ok(), "a window past level 0: the extent is the view's base");
+        // No level, no layer, and a window that overflows.
+        for r in [window(0, 0, 0, 1), window(0, 1, 0, 0), window(u32::MAX, 2, 0, 1), window(0, 1, u32::MAX, 2)] {
+            assert_eq!(check_depth_copy(&selected, &DepthCopy { source_range: r, range: r, ..copy }, &state, RANGE), unresolved, "{r:?}");
+        }
+        // The layer count a view type can have: 2D one, 2D array any, cube six, cube array a multiple of six.
+        for (ty, layers, fits) in [
+            (vk::ImageViewType::TYPE_2D, 1, true),
+            (vk::ImageViewType::TYPE_2D, 2, false),
+            (vk::ImageViewType::TYPE_2D_ARRAY, 1, true),
+            (vk::ImageViewType::TYPE_2D_ARRAY, 9, true),
+            (vk::ImageViewType::CUBE, 6, true),
+            (vk::ImageViewType::CUBE, 5, false),
+            (vk::ImageViewType::CUBE, 12, false),
+            (vk::ImageViewType::CUBE_ARRAY, 6, true),
+            (vk::ImageViewType::CUBE_ARRAY, 18, true),
+            (vk::ImageViewType::CUBE_ARRAY, 7, false),
+            (vk::ImageViewType::CUBE_ARRAY, 0, false),
+            (vk::ImageViewType::TYPE_3D, 1, false),
+            (vk::ImageViewType::TYPE_1D, 1, false),
+        ] {
+            assert_eq!(view_layers_fit(ty, layers), fits, "{ty:?} x {layers}");
+            if compare_view_type_ok(ty) {
+                let sel = SamplingView { ty, ..selected };
+                let r = ViewRange { layers, ..ONE };
+                let c = DepthCopy { ty, source_range: r, range: r, ..copy };
+                assert_eq!(check_depth_copy(&sel, &c, &state, RANGE).is_ok(), fits, "{ty:?} x {layers}");
+            }
+        }
+        // The mip chain length: floor(log2(max side)) + 1, none for an empty extent.
+        assert_eq!([max_levels(1, 1), max_levels(64, 32), max_levels(100, 50), max_levels(32, 64), max_levels(0, 0)], [1, 7, 7, 7, 0]);
+        // The filter the state asks: linear for any linear filter or mip filter, minmax for a min or max reduction, nothing for a nearest average sampler.
+        let mut s = comparing();
+        s.mag_linear = false;
+        s.min_linear = false;
+        s.mip = Mip::Point;
+        s.reduction = Reduction::Average;
+        assert_eq!(CopyFilter::of(&s), CopyFilter { linear: false, minmax: false });
+        s.mip = Mip::Linear;
+        assert_eq!(CopyFilter::of(&s), CopyFilter { linear: true, minmax: false });
+        s.mip = Mip::Point;
+        s.min_linear = true;
+        s.reduction = Reduction::Max;
+        assert_eq!(CopyFilter::of(&s), CopyFilter { linear: true, minmax: true });
+        // A device with no filter features still takes a nearest, averaging sampler (the filter of the pair publication, `CopyFilter::default()`).
+        let bare = DepthCopy { features: Feat::SAMPLED_IMAGE | Feat::SAMPLED_IMAGE_DEPTH_COMPARISON | Feat::TRANSFER_DST, ..copy };
+        assert!(check_copy(&selected, &bare, CopyFilter::default(), RANGE).is_ok());
+        assert_eq!(check_copy(&selected, &bare, CopyFilter { linear: true, minmax: false }, RANGE), Err("compare_sampler_depth_format_unsupported"));
+        assert_eq!(check_copy(&selected, &bare, CopyFilter { linear: false, minmax: true }, RANGE), Err("compare_sampler_depth_format_unsupported"));
+    }
+
+    /// The converting route end to end through the pair: a made-up device that offers the draw serves a UNORM colour view with a D32 copy checked against the
+    /// Convert features; one that does not keeps the named refusal; an integer view is refused whatever the device offers.
+    #[test]
+    fn n21ns2_pair_over_a_converted_copy() {
+        let key = Key::ssharp(&words(), false, None);
+        let state = state_for(words(), false, caps(), SampleUses::default()).unwrap();
+        let (mut selected, mut copy) = rig(F::R8G8B8A8_UNORM, F::D32_SFLOAT);
+        selected.features = Feat::SAMPLED_IMAGE;
+        copy.features = Feat::SAMPLED_IMAGE | Feat::SAMPLED_IMAGE_DEPTH_COMPARISON | Feat::DEPTH_STENCIL_ATTACHMENT;
+        copy.convert_pass = true;
+        let (made, next) = (RefCell::new(Vec::new()), Cell::new(0));
+        let with = CopySamplerSlots { slots: slots(selected, &made, &next), depth_copy: Some(copy) };
+        let pair = with.pair(&profile(&[]), selected.image, selected.surface, MAP, key, state).unwrap();
+        assert_eq!((pair.image, pair.view), (copy.image, copy.surface));
+        assert_eq!(pair.view.format, F::D32_SFLOAT);
+        assert!(matches!(pair.comparison, Comparison::Native(_)));
+        // A copy made without the draw (`convert_pass` false) is the named refusal of the format, with no slot made.
+        let (made, next) = (RefCell::new(Vec::new()), Cell::new(0));
+        let without = CopySamplerSlots { slots: slots(selected, &made, &next), depth_copy: Some(DepthCopy { convert_pass: false, ..copy }) };
+        assert_eq!(without.pair(&profile(&[]), selected.image, selected.surface, MAP, key, state).err(), Some(COMPARE_ON_COLOR_FORMAT));
+        assert!(made.borrow().is_empty());
+        // An integer colour view has no route on any device.
+        let (int_sel, int_copy) = rig(F::R8G8B8A8_UINT, F::D32_SFLOAT);
+        let int_copy = DepthCopy { convert_pass: true, ..int_copy };
+        let (made, next) = (RefCell::new(Vec::new()), Cell::new(0));
+        let ints = CopySamplerSlots { slots: slots(int_sel, &made, &next), depth_copy: Some(int_copy) };
+        assert_eq!(ints.pair(&profile(&["VK_EXT_depth_range_unrestricted"]), int_sel.image, int_sel.surface, MAP, key, state).err(), Some(COMPARE_ON_COLOR_FORMAT));
+        // A 3D colour view: the pair refuses it by the view type's own name.
+        let sel3d = SamplingView { ty: vk::ImageViewType::TYPE_3D, ..selected };
+        let (made, next) = (RefCell::new(Vec::new()), Cell::new(0));
+        let volume = CopySamplerSlots { slots: slots(sel3d, &made, &next), depth_copy: Some(DepthCopy { ty: vk::ImageViewType::TYPE_3D, ..copy }) };
+        assert_eq!(volume.pair(&profile(&[]), sel3d.image, sel3d.surface, MAP, key, state).err(), Some(COMPARE_SAMPLER_NOT_DEPTH));
     }
 
     fn profile(extensions: &[&str]) -> DeviceProfile {

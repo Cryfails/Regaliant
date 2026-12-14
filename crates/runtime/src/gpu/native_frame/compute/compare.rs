@@ -424,69 +424,185 @@ pub(super) fn snapshot_conflict(
     })
 }
 
-/// Resolve only direct read-only comparison bindings that the device cannot sample in color.
-/// The normal view proof still validates the resulting view, sampler row, type and component.
+/// Whether the program uses the image resource `img` in a way other than a depth-comparing sample: a plain sample or gather (`SampleForms::sample`,
+/// `gather`), or an instruction with no sampler (`image_load`, a store, an atomic: its entry in `inst_res` has no sampler). A resource that a comparison snapshot
+/// replaces by a depth copy keeps only the first channel (`native_sampler::compare_copy_route`'s Convert), so a plain use of it must keep its colour. Cost: a
+/// pass over the plan's image instructions and the program's sample forms, once per compare pair of a dispatch.
+#[allow(dead_code)] // the caller's one line (compute.rs) and the resolver (I and T) use this; see the unit report.
+pub(in crate::gpu::native_frame) fn plain_image_use(plan: &Plan, forms: &[(usize, usize, SampleForms)], img: usize) -> bool {
+    plan.inst_res.values().any(|&(i, smp)| i == img && smp.is_none())
+        || forms.iter().any(|(i, _, f)| *i == img && (f.sample || f.gather))
+}
+
+/// Resolve only direct read-only comparison bindings that the device cannot sample in color, for a caller that cannot say which image resources the program
+/// also uses plainly: only the byte routes are taken (R16_UNORM and, with VK_EXT_depth_range_unrestricted, R32_SFLOAT: every texel unchanged, so a plain use
+/// of the same resource reads the same value). Callers that know the program use [`prepare_snapshots_for`].
 pub(super) fn prepare_snapshots(
     pairs: &[(usize, usize)], slots: &ComputeSlots, bound: &mut [Bound], images: &mut dyn ImageStore, io: &mut super::super::issue::seam::Io<'_>,
-    mut live: Option<(&At, u64, Option<&mut super::pair_trace::Dispatch>)>,
+    live: Option<(&At, u64, Option<&mut super::pair_trace::Dispatch>)>,
 ) -> Result<Vec<vk::ImageView>, Why> {
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    static LEFT: AtomicU32 = AtomicU32::new(16);
-    // Copies that worked have a budget of their own: the first 16 live attempts were all copies and used up the lines a later refused gate needs.
-    static COPIED_LEFT: AtomicU32 = AtomicU32::new(4);
+    prepare_snapshots_for(pairs, slots, bound, images, io, live, &|_| true)
+}
+
+/// Resolve only direct read-only comparison bindings that the device cannot sample in color: the view's plane is copied into a depth image the compare
+/// sampler reads (`ImageStore::compare_snapshot`: a byte copy for R16_UNORM and, with the extension, R32_SFLOAT; a converting draw for every other
+/// float-convertible colour format, `native_sampler::compare_copy_route`). The normal view proof still validates the resulting view, sampler row, type and component.
+///
+/// `plain(res)`: the program also uses the image resource `res` other than in a depth-comparing sample ([`plain_image_use`]). The converting draw keeps only the
+/// first channel, so a resource with a plain use is not replaced by it and keeps the named refusal; the byte routes keep every texel and are taken either way.
+/// The entries of an image table are snapshotted one by one under the same rule (a table entry's other uses are runtime-indexed, so the table's resource `plain`
+/// answer is the entry's).
+///
+/// A route the device cannot serve that names its own reason (`image_refill_depth_range`: R32_SFLOAT with neither the extension nor the draw) is that dispatch's
+/// refusal; a format no route serves (integer, scaled, stencil) keeps `compare_on_color_format` from `check_views`.
+pub(super) fn prepare_snapshots_for(
+    pairs: &[(usize, usize)], slots: &ComputeSlots, bound: &mut [Bound], images: &mut dyn ImageStore, io: &mut super::super::issue::seam::Io<'_>,
+    mut live: Option<(&At, u64, Option<&mut super::pair_trace::Dispatch>)>, plain: &dyn Fn(usize) -> bool,
+) -> Result<Vec<vk::ImageView>, Why> {
+    let offer = super::super::images::native_sampler::process_copy_offer();
     let mut private = Vec::new();
     for &(img, smp) in pairs {
         if !has_compare_row(slots, smp) { continue; }
-        let Some(i) = bound.iter().position(|b| matches!(b, Bound::Image { res, written: false, .. } if *res == img)) else { continue };
-        let Bound::Image { surface, words, .. } = &bound[i] else { continue };
-        if surface.is_null() || surface.aspect != vk::ImageAspectFlags::COLOR || surface.format != vk::Format::R16_UNORM
-            || words[3] & 7 != 4 || images.depth_compare_format(surface.format)
-        {
-            continue;
-        }
-        let probe = live.as_ref().filter(|_| probe_enabled());
-        let report = |copied: bool, detail: std::fmt::Arguments<'_>| {
-            if let Some((at, program, _)) = probe
-                && (if copied { &COPIED_LEFT } else { &LEFT }).fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
-            {
-                crate::info!("NFRAME LIVE compare_snapshot {} cs={program:016x} base={:#x} img={img} smp={smp} {detail}",
-                    cmd_name(at.cmd()), surface.base);
+        let plain_use = plain(img);
+        if let Some(i) = bound.iter().position(|b| matches!(b, Bound::Image { res, written: false, .. } if *res == img)) {
+            let Bound::Image { surface, words, .. } = &bound[i] else { continue };
+            let (words, surface) = (*words, *surface);
+            if let Some(copy) = snapshot_view(bound, &words, &surface, img, smp, plain_use, offer, images, io, &mut live)? {
+                if let Bound::Image { surface, .. } = &mut bound[i] {
+                    *surface = copy;
+                    private.push(copy.view);
+                }
             }
-        };
-        let range = match super::super::images::texture_span(images, words, false) {
-            Ok(range) => range,
-            Err(why) => {
-                report(false, format_args!("gate=texture_span reason={why}"));
-                continue;
-            }
-        };
-        if let Some((res, kind, span)) = snapshot_conflict(bound, images, range) {
-            report(false, format_args!("gate=dispatch_write src={range:x?} writer={res} kind={kind} span={span:x?}"));
-            continue;
         }
-        let mut take = || images.compare_snapshot(io, words, *surface);
-        let result = if probe.is_some() {
-            let (result, reason) = with_snapshot_reason(take);
-            match &result {
-                Ok(None) if reason.is_empty() => report(false, format_args!("gate=live_wrapper src={range:x?}")),
-                Ok(None) => report(false, format_args!("gate={reason} src={range:x?}")),
-                Ok(Some(copy)) => report(true, format_args!("gate=copy_recorded dst={:?} size={}x{}", copy.format, copy.extent.width, copy.extent.height)),
-                Err(why) => report(false, format_args!("gate=copy_error reason={why}")),
+        // The entries of an image table of this resource: each usable colour entry is replaced by its own copy.
+        let Some(t) = bound.iter().position(|b| matches!(b, Bound::Table { res, .. } if *res == img)) else { continue };
+        let Bound::Table { entries, .. } = &bound[t] else { continue };
+        let candidates: Vec<(usize, [u32; 8], Surface)> = entries.iter().enumerate().map(|(k, (_, words, surface))| (k, *words, *surface)).collect();
+        for (k, words, surface) in candidates {
+            if let Some(copy) = snapshot_view(bound, &words, &surface, img, smp, plain_use, offer, images, io, &mut live)? {
+                if let Bound::Table { entries, .. } = &mut bound[t] {
+                    entries[k].2 = copy;
+                    private.push(copy.view);
+                }
             }
-            result
-        } else {
-            take()
-        };
-        let Some(copy) = result.map_err(|why| Why::at(why, surface.base))? else { continue };
-        if let Some(trace) = live.as_mut().and_then(|(_, _, trace)| trace.as_deref_mut()) {
-            trace.compare_snapshot(img, surface, &copy);
-        }
-        if let Bound::Image { surface, .. } = &mut bound[i] {
-            *surface = copy;
-            private.push(copy.view);
         }
     }
     Ok(private)
+}
+
+/// The snapshot of one colour view of a compare pair, or None where the view needs none (a null, depth or already comparable view, a T# that does not select the
+/// red channel for X) or no route serves it. Err: the route names its own refusal, or the copy failed (`ImageStore::compare_snapshot`'s error).
+#[allow(clippy::too_many_arguments)]
+fn snapshot_view(
+    bound: &[Bound], words: &[u32; 8], surface: &Surface, img: usize, smp: usize, plain_use: bool,
+    offer: super::super::images::native_sampler::CompareCopyOffer, images: &mut dyn ImageStore, io: &mut super::super::issue::seam::Io<'_>,
+    live: &mut Option<(&At, u64, Option<&mut super::pair_trace::Dispatch>)>,
+) -> Result<Option<Surface>, Why> {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use super::super::images::native_sampler::{CompareCopyRoute, COMPARE_ON_COLOR_FORMAT};
+    static LEFT: AtomicU32 = AtomicU32::new(16);
+    // Copies that worked have a budget of their own: the first 16 live attempts were all copies and used up the lines a later refused gate needs.
+    static COPIED_LEFT: AtomicU32 = AtomicU32::new(4);
+    if surface.is_null() || surface.aspect != vk::ImageAspectFlags::COLOR || words[3] & 7 != 4 || images.depth_compare_format(surface.format) {
+        return Ok(None);
+    }
+    let route = match super::super::images::native_sampler::compare_copy_route(surface.format, surface.aspect, offer) {
+        Ok(route) => route,
+        Err(COMPARE_ON_COLOR_FORMAT) => return Ok(None),
+        Err(why) => return Err(Why::at(why, surface.base)),
+    };
+    if plain_use && matches!(route, CompareCopyRoute::Convert { .. }) {
+        return Ok(None);
+    }
+    let probe = live.as_ref().filter(|_| probe_enabled());
+    let report = |copied: bool, detail: std::fmt::Arguments<'_>| {
+        if let Some((at, program, _)) = probe
+            && (if copied { &COPIED_LEFT } else { &LEFT }).fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+        {
+            crate::info!("NFRAME LIVE compare_snapshot {} cs={program:016x} base={:#x} img={img} smp={smp} {detail}",
+                cmd_name(at.cmd()), surface.base);
+        }
+    };
+    let range = match super::super::images::texture_span(images, words, false) {
+        Ok(range) => range,
+        Err(why) => {
+            report(false, format_args!("gate=texture_span reason={why}"));
+            return Ok(None);
+        }
+    };
+    if let Some((res, kind, span)) = snapshot_conflict(bound, images, range) {
+        report(false, format_args!("gate=dispatch_write src={range:x?} writer={res} kind={kind} span={span:x?}"));
+        return Ok(None);
+    }
+    let mut take = || images.compare_snapshot(io, words, *surface);
+    let result = if probe.is_some() {
+        let (result, reason) = with_snapshot_reason(take);
+        match &result {
+            Ok(None) if reason.is_empty() => report(false, format_args!("gate=live_wrapper src={range:x?}")),
+            Ok(None) => report(false, format_args!("gate={reason} src={range:x?}")),
+            Ok(Some(copy)) => report(true, format_args!("gate=copy_recorded route={route:?} dst={:?} size={}x{}", copy.format, copy.extent.width, copy.extent.height)),
+            Err(why) => report(false, format_args!("gate=copy_error reason={why}")),
+        }
+        result
+    } else {
+        take()
+    };
+    let Some(copy) = result.map_err(|why| Why::at(why, surface.base))? else { return Ok(None) };
+    if let Some(trace) = live.as_mut().and_then(|(_, _, trace)| trace.as_deref_mut()) {
+        trace.compare_snapshot(img, surface, &copy);
+    }
+    Ok(Some(copy))
+}
+
+/// Publish the comparing form over a depth copy of a colour view, with the plain form of the same S#: both keys in one table version. `slots` carries the
+/// selection (the colour view) and the copy (`native_sampler::DepthCopy`, made by `ImageStore::compare_snapshot` and checked against the selection by
+/// `native_sampler::check_copy`). The pair's `image`, `view` and `mapping` are the copy's: [`selected_sampler_over_copy`] resolves the comparing key against them
+/// and the plain key against the colour view. Err: the pair's own refusal (a missing copy keeps `compare_on_color_format`), or the table's.
+#[allow(dead_code)] // the caller's one line (compute.rs) and the resolver (I and T) use this; see the unit report.
+pub(in crate::gpu::native_frame) fn publish_compare_copy<F>(
+    tables: &mut dyn DescriptorTables, owner: Operation, profile: &super::super::resource::DeviceProfile,
+    slots: &super::super::images::native_sampler::CopySamplerSlots<'_, F>, key: Key, state: super::super::resource::SamplerState,
+) -> Result<(SamplerPair, TableVersion), &'static str>
+where
+    F: Fn(Key, super::super::resource::SamplerState) -> Result<super::super::bindless::Value, &'static str>,
+{
+    use super::super::resource::NativeSamplers;
+    let selected = slots.slots.selected;
+    let pair = slots.pair(profile, selected.image, selected.surface, selected.mapping, key, state)?;
+    let version = publish_samplers(tables, owner, pair)?;
+    Ok((pair, version))
+}
+
+/// [`selected_sampler`] for a pair published over a depth copy (`publish_compare_copy`): the comparing key resolves against the copy's image, view and mapping (the
+/// pair's own), the plain key against the colour view the copy was made of (`copy.source`). Any other view is `compare_sampler_view_unresolved` and any other key
+/// `desc_gpu_sampler_unregistered`, as for the plain pair. A pair whose copy is not the one named (`copy.image` and `copy.surface` against the pair) is the same
+/// unresolved view.
+#[allow(dead_code)] // the caller's one line (compute.rs) and the resolver (I and T) use this; see the unit report.
+pub(in crate::gpu::native_frame) fn selected_sampler_over_copy(
+    pair: &SamplerPair,
+    copy: &super::super::images::native_sampler::DepthCopy,
+    selected_key: Key,
+    image: ImageId,
+    view: Surface,
+    mapping: [vk::ComponentSwizzle; 4],
+) -> Result<Comparison, &'static str> {
+    let [ordinary, comparing] = pair.keys()?;
+    if (copy.image, copy.surface, copy.mapping) != (pair.image, pair.view, pair.mapping) {
+        return Err(VIEW_UNRESOLVED);
+    }
+    if selected_key == ordinary {
+        if (image, view, mapping) != copy.source {
+            return Err(VIEW_UNRESOLVED);
+        }
+        return Ok(Comparison::Native(pair.ordinary));
+    }
+    if selected_key == comparing {
+        if (image, view, mapping) != (pair.image, pair.view, pair.mapping) {
+            return Err(VIEW_UNRESOLVED);
+        }
+        return Ok(pair.comparison);
+    }
+    Err("desc_gpu_sampler_unregistered")
 }
 
 /// The checks of one view a depth comparison reads (`draw.rs`, the compare pair checks of the draw): the T# type, the format
@@ -591,4 +707,231 @@ pub(super) fn color_detail(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod n21ns2_tests {
+    //! N21-NS2: the wiring of the depth copy of a colour compare view: which views are snapshotted (by the route and the plain-use rule), table entries one by one, and the
+    //! resolution of a pair published over a copy. No game, no GPU: made-up programs, device offers and stores.
+    use super::*;
+    use crate::gpu::native_frame::bindless::Value;
+    use crate::gpu::native_frame::images::native_sampler::{self, CompareCopyOffer, DepthCopy, ViewRange};
+    use crate::gpu::native_frame::issue::seam::fakes::{HoleList, NoteRecorder, OneRun};
+    use crate::gpu::native_frame::issue::seam::Io;
+    use ash::vk::Handle;
+    use vk::Format as F;
+
+    const MAP: [vk::ComponentSwizzle; 4] = [vk::ComponentSwizzle::IDENTITY; 4];
+    const NOTHING: CompareCopyOffer = CompareCopyOffer { depth_range_unrestricted: false, convert_pass: false };
+    const RANGE: CompareCopyOffer = CompareCopyOffer { depth_range_unrestricted: true, convert_pass: false };
+    const CONVERT: CompareCopyOffer = CompareCopyOffer { depth_range_unrestricted: false, convert_pass: true };
+    /// A T# whose DST_SEL_X selects R (word 3 bits 2:0 = 4) and whose type is 2D, as the existing compare snapshot test's.
+    const T: [u32; 8] = [0x40, 0xc0700000, 0x0005c00b, 0x90900204, 0, 0x00700000, 0, 0];
+
+    /// A store that depth-compares only the formats it is told to, and answers a snapshot with a D32 view of the source's size, noting the source format it was asked for.
+    #[derive(Default)]
+    struct Dev {
+        depth_formats: Vec<vk::Format>,
+        snapshots: Vec<vk::Format>,
+    }
+
+    impl ImageStore for Dev {
+        fn texture(&mut self, _io: &mut Io<'_>, _t: &[u32; 8], _write: bool) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn color_target(&mut self, _io: &mut Io<'_>, _regs: &Regs, _slot: u32) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn depth_target(&mut self, _io: &mut Io<'_>, _regs: &Regs) -> Result<Surface, &'static str> {
+            Err("image_unresolved")
+        }
+        fn sampler(&mut self, _s: &[u32; 4]) -> Result<vk::Sampler, &'static str> {
+            Ok(vk::Sampler::from_raw(100))
+        }
+        fn sampler_compare(&mut self, _s: &[u32; 4], compare: bool, _uses: rres_sampler::SampleUses) -> Result<vk::Sampler, &'static str> {
+            Ok(vk::Sampler::from_raw(200 + u64::from(compare)))
+        }
+        fn depth_compare_format(&mut self, format: vk::Format) -> bool {
+            self.depth_formats.contains(&format)
+        }
+        fn compare_snapshot(&mut self, _io: &mut Io<'_>, _words: &[u32; 8], source: Surface) -> Result<Option<Surface>, &'static str> {
+            self.snapshots.push(source.format);
+            let depth = vk::ImageAspectFlags::DEPTH;
+            Ok(Some(Surface {
+                format: F::D32_SFLOAT, aspect: depth, image_aspect: depth,
+                image: vk::Image::from_raw(30 + self.snapshots.len() as u64), view: vk::ImageView::from_raw(40 + self.snapshots.len() as u64), ..source
+            }))
+        }
+        fn written(&self, _base: u64) -> Option<Surface> {
+            None
+        }
+    }
+
+    fn colour(format: vk::Format) -> Surface {
+        Surface {
+            base: 0x4000, image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(2), format,
+            extent: vk::Extent3D { width: 4, height: 4, depth: 1 }, aspect: vk::ImageAspectFlags::COLOR, image_aspect: vk::ImageAspectFlags::COLOR,
+        }
+    }
+
+    fn with_io<R>(work: impl FnOnce(&mut Io<'_>) -> R) -> R {
+        let arena = OneRun { base: 0, bytes: vec![], save_holes: vec![] };
+        let mut rec = NoteRecorder::default();
+        let mut holes = HoleList::default();
+        let mut io = Io { arena: &arena, rec: &mut rec, holes: &mut holes };
+        work(&mut io)
+    }
+
+    /// The route and the plain-use rule decide which colour views get a copy. Must change nothing: R16_UNORM is taken on every offer, plain use or not; a depth view, a
+    /// view that already depth-compares, an X select other than R and a format no route serves are left as they were.
+    #[test]
+    fn n21ns2_the_route_and_the_plain_use_rule_decide_which_views_are_snapshotted() {
+        let ran = |format: vk::Format, offer: CompareCopyOffer, plain: bool, t: [u32; 8], native: &[vk::Format]| {
+            let mut dev = Dev { depth_formats: native.to_vec(), ..Default::default() };
+            let got = with_io(|io| snapshot_view(&[], &t, &colour(format), 0, 2, plain, offer, &mut dev, io, &mut None));
+            (got.map(|g| g.is_some()).map_err(|w| w.verdict), dev.snapshots)
+        };
+        // Twin formats: bytes, every offer, plain use or not.
+        for offer in [NOTHING, RANGE, CONVERT] {
+            for plain in [false, true] {
+                assert_eq!(ran(F::R16_UNORM, offer, plain, T, &[]), (Ok(true), vec![F::R16_UNORM]), "{offer:?} plain={plain}");
+            }
+        }
+        assert_eq!(ran(F::R32_SFLOAT, RANGE, true, T, &[]), (Ok(true), vec![F::R32_SFLOAT]));
+        // The converting draw: only where the device built it, and only where the program uses the resource in no other way.
+        assert_eq!(ran(F::R8G8B8A8_UNORM, CONVERT, false, T, &[]), (Ok(true), vec![F::R8G8B8A8_UNORM]));
+        assert_eq!(ran(F::R32_SFLOAT, CONVERT, false, T, &[]), (Ok(true), vec![F::R32_SFLOAT]));
+        assert_eq!(ran(F::R8G8B8A8_UNORM, CONVERT, true, T, &[]), (Ok(false), vec![]), "a plain use keeps its colour");
+        assert_eq!(ran(F::R32_SFLOAT, CONVERT, true, T, &[]), (Ok(false), vec![]));
+        assert_eq!(ran(F::R8G8B8A8_UNORM, NOTHING, false, T, &[]), (Ok(false), vec![]), "no draw built");
+        assert_eq!(ran(F::R8G8B8A8_UNORM, RANGE, false, T, &[]), (Ok(false), vec![]));
+        // R32_SFLOAT with neither the extension nor the draw: the route's own name, not a silent skip.
+        assert_eq!(ran(F::R32_SFLOAT, NOTHING, false, T, &[]), (Err("image_refill_depth_range"), vec![]));
+        // No route at all (integer, scaled): the dispatch keeps `compare_on_color_format` from `check_views`.
+        for format in [F::R32_UINT, F::R8G8B8A8_SINT, F::R16_USCALED] {
+            assert_eq!(ran(format, CONVERT, false, T, &[]), (Ok(false), vec![]), "{format:?}");
+        }
+        // A format the device depth-compares already needs no copy.
+        assert_eq!(ran(F::R8G8B8A8_UNORM, CONVERT, false, T, &[F::R8G8B8A8_UNORM]), (Ok(false), vec![]));
+        // DST_SEL_X other than R is left to the view check.
+        let mut x = T;
+        x[3] = (x[3] & !7) | 5;
+        assert_eq!(ran(F::R16_UNORM, CONVERT, false, x, &[]), (Ok(false), vec![]));
+        // A depth view.
+        let mut dev = Dev::default();
+        let depth = Surface { aspect: vk::ImageAspectFlags::DEPTH, format: F::D32_SFLOAT, ..colour(F::R16_UNORM) };
+        assert!(matches!(with_io(|io| snapshot_view(&[], &T, &depth, 0, 2, false, CONVERT, &mut dev, io, &mut None)), Ok(None)));
+        assert!(dev.snapshots.is_empty());
+    }
+
+    fn slots_for(smp: usize) -> ComputeSlots {
+        let row = ResSlot { res: smp as u32, binding: 5, spec: ResSpec::Buffer { format: 0, dst_sel: 0 }, unsupported: Some(SLOT), mips: false, address: false };
+        ComputeSlots { sgpr: 0, res: vec![row], watchdog: None, bindings: 0 }
+    }
+
+    /// An image resource and the entries of an image table are each replaced by their own copy, and the copy's view is what the dispatch keeps privately. Must change
+    /// nothing: an entry that no route serves keeps its colour surface.
+    #[test]
+    fn n21ns2_image_table_entries_are_snapshotted_one_by_one() {
+        let slots = slots_for(2);
+        let (r16, r8) = (colour(F::R16_UNORM), colour(F::R8_UINT));
+        let image = Bound::Image { runtime_word: None, res: 0, binding: 1, surface: r16, written: false, words: T };
+        let table = Bound::Table {
+            res: 1, binding: 3, spec: ResSpec::Buffer { format: 0, dst_sel: 0 },
+            entries: vec![(0, T, r16), (4, T, r8), (9, T, r16)], failed: vec![], len: 10, classed: None,
+        };
+        let mut bound = [image, table];
+        let mut dev = Dev::default();
+        let private = with_io(|io| prepare_snapshots_for(&[(0, 2), (1, 2)], &slots, &mut bound, &mut dev, io, None, &|_| true)).ok().unwrap();
+        assert_eq!(private.len(), 3, "the resource and the two entries with a route");
+        assert_eq!(dev.snapshots, vec![F::R16_UNORM; 3]);
+        assert!(matches!(&bound[0], Bound::Image { surface, .. } if surface.format == F::D32_SFLOAT));
+        let Bound::Table { entries, .. } = &bound[1] else { panic!("a table") };
+        assert_eq!((entries[0].2.format, entries[1].2, entries[2].2.format), (F::D32_SFLOAT, r8, F::D32_SFLOAT));
+        assert_ne!(entries[0].2.view, entries[2].2.view);
+        assert_eq!(private, vec![bound_view(&bound[0]), entries[0].2.view, entries[2].2.view]);
+        // Written images and pairs whose sampler has no comparing row are not touched.
+        let mut written = [Bound::Image { runtime_word: None, res: 0, binding: 1, surface: r16, written: true, words: T }];
+        let mut dev = Dev::default();
+        assert!(with_io(|io| prepare_snapshots_for(&[(0, 2)], &slots, &mut written, &mut dev, io, None, &|_| false)).ok().unwrap().is_empty());
+        let mut none = [Bound::Image { runtime_word: None, res: 0, binding: 1, surface: r16, written: false, words: T }];
+        assert!(with_io(|io| prepare_snapshots_for(&[(0, 7)], &slots, &mut none, &mut dev, io, None, &|_| false)).ok().unwrap().is_empty());
+        assert!(dev.snapshots.is_empty());
+    }
+
+    fn bound_view(b: &Bound) -> vk::ImageView {
+        match b {
+            Bound::Image { surface, .. } => surface.view,
+            _ => panic!("an image"),
+        }
+    }
+
+    /// A program uses an image resource plainly when it samples or gathers it without a comparison, or touches it with an instruction that has no sampler.
+    #[test]
+    fn n21ns2_plain_use_of_an_image_resource() {
+        let mut plan = Plan::default();
+        plan.inst_res.insert(0, (0, Some(10)));
+        plan.inst_res.insert(2, (1, Some(11)));
+        plan.inst_res.insert(4, (2, None));
+        plan.inst_res.insert(6, (3, Some(13)));
+        let forms = |sample, gather, other| SampleForms { sample, gather, other, ..Default::default() };
+        let all = vec![(0, 10, forms(false, false, true)), (1, 11, forms(true, false, false)), (3, 13, forms(false, true, false))];
+        assert!(!plain_image_use(&plan, &all, 0), "a depth comparison only");
+        assert!(plain_image_use(&plan, &all, 1), "a plain sample");
+        assert!(plain_image_use(&plan, &all, 2), "a load: no sampler");
+        assert!(plain_image_use(&plan, &all, 3), "a plain gather");
+        assert!(!plain_image_use(&plan, &all, 4), "an image the program never names");
+        // A resource used by a comparison and a plain sample is plain.
+        let mixed = vec![(0, 10, forms(false, false, true)), (0, 10, forms(true, false, false))];
+        assert!(plain_image_use(&plan, &mixed, 0));
+    }
+
+    fn pair_over(copy: &DepthCopy) -> SamplerPair {
+        let words = [1u32 << 12 | 0x92, 0, 1 << 26, 0];
+        let caps = rres_sampler::SamplerCaps { mirror_once: false, max_lod_bias: 4.0, max_anisotropy: 16.0, anisotropy: false, non_seamless: false };
+        let state = native_sampler::state_for(words, false, caps, rres_sampler::SampleUses::default()).unwrap();
+        let value = Value { index: 7, binding: 1, class: 0, dim: 0, layout_ok: 1 };
+        SamplerPair {
+            key: Key::ssharp(&words, false, None), state, ordinary: value, comparison: Comparison::Native(Value { index: 8, ..value }),
+            image: copy.image, view: copy.surface, mapping: copy.mapping,
+        }
+    }
+
+    /// A pair published over a depth copy resolves its comparing key against the copy's image and view, its plain key against the colour view the copy was made of.
+    /// Any other view, and a pair that is not the copy's, is `compare_sampler_view_unresolved`; a foreign key is unregistered. Must change nothing: `selected_sampler` of
+    /// the same pair keeps asking the pair's own view for both keys.
+    #[test]
+    fn n21ns2_a_pair_over_a_copy_resolves_each_key_against_its_own_view() {
+        let id = |n| ImageId { logical: n, incarnation: 0 };
+        let source = colour(F::R8G8B8A8_UNORM);
+        let depth = vk::ImageAspectFlags::DEPTH;
+        let copy_surface = Surface { image: vk::Image::from_raw(9), view: vk::ImageView::from_raw(10), format: F::D32_SFLOAT, aspect: depth, image_aspect: depth, ..source };
+        let range = ViewRange { base_level: 0, levels: 1, base_layer: 0, layers: 1 };
+        let copy = DepthCopy {
+            source: (id(1), source, MAP), image: id(2), surface: copy_surface, mapping: MAP, ty: vk::ImageViewType::TYPE_2D,
+            samples: vk::SampleCountFlags::TYPE_1, features: vk::FormatFeatureFlags2::empty(), convert_pass: true, source_range: range, range,
+        };
+        let pair = pair_over(&copy);
+        let [ordinary, comparing] = pair.keys().unwrap();
+        assert_eq!(selected_sampler_over_copy(&pair, &copy, comparing, id(2), copy_surface, MAP), Ok(pair.comparison));
+        assert_eq!(selected_sampler_over_copy(&pair, &copy, ordinary, id(1), source, MAP), Ok(Comparison::Native(pair.ordinary)));
+        let unresolved = Err(VIEW_UNRESOLVED);
+        // The comparing key is the copy's, the plain key the colour view's: swapped, they are other views.
+        assert_eq!(selected_sampler_over_copy(&pair, &copy, comparing, id(1), source, MAP), unresolved);
+        assert_eq!(selected_sampler_over_copy(&pair, &copy, ordinary, id(2), copy_surface, MAP), unresolved);
+        // Another incarnation, view or mapping.
+        assert_eq!(selected_sampler_over_copy(&pair, &copy, comparing, id(3), copy_surface, MAP), unresolved);
+        assert_eq!(selected_sampler_over_copy(&pair, &copy, comparing, id(2), Surface { view: vk::ImageView::from_raw(77), ..copy_surface }, MAP), unresolved);
+        assert_eq!(selected_sampler_over_copy(&pair, &copy, ordinary, id(1), source, [vk::ComponentSwizzle::R; 4]), unresolved);
+        // A pair that is not over this copy.
+        let other = DepthCopy { image: id(5), ..copy };
+        assert_eq!(selected_sampler_over_copy(&pair, &other, comparing, id(5), copy_surface, MAP), unresolved);
+        // A key of neither form.
+        let foreign = Key::ssharp(&[0, 1, 2, 3], false, None);
+        assert_eq!(selected_sampler_over_copy(&pair, &copy, foreign, id(2), copy_surface, MAP), Err("desc_gpu_sampler_unregistered"));
+        // Must change nothing: the plain resolver on the same pair serves the pair's view for either key.
+        assert_eq!(selected_sampler(&pair, comparing, id(2), copy_surface, MAP), Ok(pair.comparison));
+        assert_eq!(selected_sampler(&pair, ordinary, id(2), copy_surface, MAP), Ok(Comparison::Native(pair.ordinary)));
+        assert_eq!(selected_sampler(&pair, ordinary, id(1), source, MAP), unresolved);
+    }
 }

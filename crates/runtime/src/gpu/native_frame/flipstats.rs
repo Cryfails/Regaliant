@@ -26,17 +26,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// The roles of a thread (what its blocked time is booked to): the game's threads and anything unregistered (one group), the present
-/// worker, the form worker, other engine threads, and one reader per queue slot.
-pub const ROLES: usize = 4 + MAX_QUEUES;
+/// worker, the form worker, other engine threads, one reader per queue slot, and the completion thread (`nframe-complete`, which runs every
+/// batch's effects once the device has finished it; it is last so no earlier role's number moves).
+pub const ROLES: usize = 5 + MAX_QUEUES;
 pub const ROLE_GAME: usize = 0;
 pub const ROLE_PRESENT: usize = 1;
 pub const ROLE_FORMS: usize = 2;
 pub const ROLE_OTHER: usize = 3;
 pub const ROLE_READER0: usize = 4;
-pub const ROLE_NAMES: [&str; ROLES] = ["game", "present", "forms", "other", "reader_q0", "reader_q1", "reader_q2", "reader_q3", "reader_q4", "reader_q5", "reader_q6", "reader_q7"];
+pub const ROLE_COMPLETE: usize = 4 + MAX_QUEUES;
+pub const ROLE_NAMES: [&str; ROLES] = ["game", "present", "forms", "other", "reader_q0", "reader_q1", "reader_q2", "reader_q3", "reader_q4", "reader_q5", "reader_q6", "reader_q7", "complete"];
 
 /// The places a thread blocks (a site is where the clock is read).
-pub const SITES: usize = 16;
+pub const SITES: usize = 17;
 pub const SITE_NAMES: [&str; SITES] = [
     "at_flip",
     "batch_done_draw_ring",
@@ -54,6 +56,7 @@ pub const SITE_NAMES: [&str; SITES] = [
     "present_queue",
     "present_mailbox_idle",
     "feed_idle",
+    "complete_idle",
 ];
 pub const SITE_AT_FLIP: usize = 0;
 pub const SITE_DONE_DRAW_RING: usize = 1;
@@ -71,6 +74,9 @@ pub const SITE_PRESENT_ACQUIRE: usize = 12;
 pub const SITE_PRESENT_QUEUE: usize = 13;
 pub const SITE_PRESENT_MAILBOX_IDLE: usize = 14;
 pub const SITE_FEED_IDLE: usize = 15;
+/// The completion thread waiting on the queues' timelines for the next batch to finish (its idle time, so its busy time is the flip interval
+/// minus this).
+pub const SITE_COMPLETE_IDLE: usize = 16;
 
 /// Flips in a window.
 pub const WINDOW: u64 = 60;
@@ -254,11 +260,22 @@ impl Field {
 // The thread registry and the per-flip state
 // ---------------------------------------------------------------------------------------------
 
-/// A registered engine thread: its role, a handle of its own, and the CPU time read at the last window's end.
+/// A registered engine thread: its role, a handle of its own, and the CPU time read at the last window's end. `name` is the thread's own name
+/// when it was registered with one (`register_named_thread`: several threads of the role "other" are told apart by it; "" for none), and
+/// `total_us` and `win_us` are its CPU time over the counted windows and over the last one.
 struct Thread {
     role: usize,
     handle: usize,
     last_us: u64,
+    name: &'static str,
+    total_us: u64,
+    win_us: u64,
+}
+
+impl Thread {
+    fn new(role: usize, handle: usize, last_us: u64, name: &'static str) -> Thread {
+        Thread { role, handle, last_us, name, total_us: 0, win_us: 0 }
+    }
 }
 
 const F_INTERVAL: usize = 0;
@@ -349,6 +366,17 @@ fn thread_cpu_us(handle: usize) -> u64 {
 /// The calling thread is an engine thread of `role`: its role is set and its CPU time is read once a window. A handle of its own is
 /// kept for the rest of the process (a few engine threads; none is ever closed).
 pub fn register_thread(role: usize) {
+    register_named_thread(role, "");
+}
+
+/// The calling thread is an engine thread that has no role of its own (a worker, a reaper): it is booked in the role "other", under its name.
+pub fn register_other_thread(name: &'static str) {
+    register_named_thread(ROLE_OTHER, name);
+}
+
+/// [`register_thread`] for a thread that has a name of its own (a worker of the role `ROLE_OTHER`, the completion thread): its CPU time per
+/// flip is also given under that name, so one busy thread of a group is told from the rest. The name is `'static` (a thread name of the engine).
+pub fn register_named_thread(role: usize, name: &'static str) {
     use windows_sys::Win32::{
         Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
         System::Threading::{GetCurrentProcess, GetCurrentThread},
@@ -362,7 +390,7 @@ pub fn register_thread(role: usize) {
     }
     let handle = dup as usize;
     let last_us = thread_cpu_us(handle);
-    STATE.lock().get_or_insert_with(State::new).threads.push(Thread { role: role.min(ROLES - 1), handle, last_us });
+    STATE.lock().get_or_insert_with(State::new).threads.push(Thread::new(role.min(ROLES - 1), handle, last_us, name));
 }
 
 /// The gfx flip: the flip's numbers go into the histograms. `gpu` are the flips whose batches the device finished and were all read
@@ -433,11 +461,16 @@ fn close_window(s: &mut State, proc_us: u64, thread_us: &[u64]) {
     }
     let mut role_us = [0u64; ROLES];
     for (t, &now) in s.threads.iter_mut().zip(thread_us) {
-        role_us[t.role] += now.saturating_sub(t.last_us);
+        let d = now.saturating_sub(t.last_us);
+        role_us[t.role] += d;
+        t.win_us = d;
         t.last_us = now;
     }
     // (The first window has no earlier reading of the process: it only sets the start.)
     if let Some(before) = s.last_proc_us.replace(proc_us) {
+        for t in &mut s.threads {
+            t.total_us += t.win_us;
+        }
         let d = proc_us.saturating_sub(before);
         for r in 0..ROLES {
             s.role_cpu_total[r] += role_us[r];
@@ -515,6 +548,12 @@ pub fn row() -> String {
             }
         }
         o.push_str(&format!(" game_and_other_threads_cpu_ms_per_flip_mean={:.3}", per(s.proc_cpu_total.saturating_sub(engine), s.cpu_flips_total)));
+        // Each thread that was registered with a name (the completion thread, workers of the role "other"): its own CPU per flip.
+        for t in s.threads.iter().filter(|t| !t.name.is_empty()) {
+            // (A row token has no hyphen: `nframe-complete` is `nframe_complete`.)
+            let name = t.name.replace('-', "_");
+            o.push_str(&format!(" thread_cpu_ms_per_flip_t_{name}_mean={:.3} thread_cpu_ms_per_flip_t_{name}_win={:.3}", per(t.total_us, s.cpu_flips_total), per(t.win_us, s.cpu_flips_last)));
+        }
         o.push_str(&format!(" process_cpu_ms_per_flip_win={:.3}", per(s.proc_cpu_last, s.cpu_flips_last)));
         for r in 0..ROLES {
             if s.role_cpu_last[r] != 0 {
@@ -613,9 +652,9 @@ mod tests {
     fn registered_roles_follow_the_registry() {
         let mut s = State::new();
         assert_eq!(registered_roles(&s), [false; ROLES]);
-        s.threads.push(Thread { role: ROLE_PRESENT, handle: 0, last_us: 0 });
-        s.threads.push(Thread { role: reader_role(1), handle: 0, last_us: 0 });
-        s.threads.push(Thread { role: reader_role(1), handle: 0, last_us: 0 });
+        s.threads.push(Thread::new(ROLE_PRESENT, 0, 0, ""));
+        s.threads.push(Thread::new(reader_role(1), 0, 0, ""));
+        s.threads.push(Thread::new(reader_role(1), 0, 0, ""));
         let reg = registered_roles(&s);
         for r in 0..ROLES {
             assert_eq!(reg[r], r == ROLE_PRESENT || r == reader_role(1), "{r}");
@@ -653,7 +692,7 @@ mod tests {
     #[test]
     fn a_window_closes_after_its_flips() {
         let mut s = State::new();
-        s.threads.push(Thread { role: ROLE_PRESENT, handle: 0, last_us: 100 });
+        s.threads.push(Thread::new(ROLE_PRESENT, 0, 100, ""));
         for i in 0..WINDOW {
             s.fields[F_INTERVAL].rec(16_000_000 + i);
             s.flips += 1;
@@ -670,5 +709,68 @@ mod tests {
         close_window(&mut s, 7_000, &[1_400]);
         assert_eq!((s.proc_cpu_total, s.cpu_flips_total), (6_000, WINDOW));
         assert_eq!(s.role_cpu_total[ROLE_PRESENT], 1_000);
+    }
+    /// K11: the completion thread has a role of its own, after every earlier role (nothing that was numbered moves: the roles before it keep
+    /// their index and name, a reader is still `ROLE_READER0 + slot`), and the new idle site is named.
+    #[test]
+    fn k11_the_completion_role_is_last_and_changes_no_earlier_index() {
+        assert_eq!(ROLE_COMPLETE, ROLES - 1);
+        assert_eq!(ROLE_COMPLETE, ROLE_READER0 + MAX_QUEUES);
+        assert_eq!(ROLE_NAMES[ROLE_COMPLETE], "complete");
+        assert_eq!((ROLE_GAME, ROLE_PRESENT, ROLE_FORMS, ROLE_OTHER, ROLE_READER0), (0, 1, 2, 3, 4));
+        assert_eq!((ROLE_NAMES[0], ROLE_NAMES[1], ROLE_NAMES[2], ROLE_NAMES[3], ROLE_NAMES[4]), ("game", "present", "forms", "other", "reader_q0"));
+        for slot in 0..MAX_QUEUES {
+            assert_eq!(reader_role(slot), 4 + slot);
+            assert_eq!(ROLE_NAMES[reader_role(slot)], format!("reader_q{slot}"));
+        }
+        assert_eq!(SITE_NAMES[SITE_COMPLETE_IDLE], "complete_idle");
+        assert_eq!(SITE_COMPLETE_IDLE, SITES - 1);
+        assert_eq!(SITE_NAMES[SITE_FEED_IDLE], "feed_idle", "the sites before it keep their place");
+    }
+
+    /// K11: the completion thread's idle wait is booked to its role at its own site.
+    #[test]
+    fn k11_the_completion_threads_idle_time_is_booked_to_its_role() {
+        let before = snapshot();
+        std::thread::spawn(|| {
+            set_role(ROLE_COMPLETE);
+            blocked(SITE_COMPLETE_IDLE, 2_500);
+            blocked(SITE_COMPLETE_IDLE, 500);
+        })
+        .join()
+        .unwrap();
+        let d = snapshot().blocked_since(&before);
+        // (At least: another test may run the completion loop in the same process at the same time.)
+        assert!(d[ROLE_COMPLETE] >= 3_000, "{}", d[ROLE_COMPLETE]);
+        let i = SITE_COMPLETE_IDLE * ROLES + ROLE_COMPLETE;
+        assert!(BLK_N[i].load(Ordering::Relaxed) >= 2);
+        assert!(BLK_NS[i].load(Ordering::Relaxed) >= 3_000);
+        // The same ns is in no other role's row of that site (a reader's row of the site is its own).
+        let other = SITE_COMPLETE_IDLE * ROLES + reader_role(3);
+        assert_eq!(BLK_N[other].load(Ordering::Relaxed), 0, "no reader waits at the completion site");
+    }
+
+    /// K11: a thread registered with a name has its own CPU time per window and in total; the first window only sets the start (as for the
+    /// roles); an unnamed thread has no row of its own. Two named threads of the role "other" are told apart.
+    #[test]
+    fn k11_named_threads_keep_their_own_cpu_time() {
+        let mut s = State::new();
+        s.threads.push(Thread::new(ROLE_COMPLETE, 0, 100, "nframe-complete"));
+        s.threads.push(Thread::new(ROLE_OTHER, 0, 50, "img-reaper"));
+        s.threads.push(Thread::new(ROLE_OTHER, 0, 10, ""));
+        s.flips = WINDOW;
+        close_window(&mut s, 1_000, &[400, 150, 40]);
+        assert_eq!(s.cpu_flips_total, 0, "the first window only sets the start");
+        assert_eq!(s.threads.iter().map(|t| t.total_us).collect::<Vec<_>>(), vec![0, 0, 0]);
+        s.flips += WINDOW;
+        close_window(&mut s, 5_000, &[1_400, 350, 100]);
+        assert_eq!(s.threads.iter().map(|t| t.total_us).collect::<Vec<_>>(), vec![1_000, 200, 60]);
+        assert_eq!(s.threads.iter().map(|t| t.win_us).collect::<Vec<_>>(), vec![1_000, 200, 60]);
+        assert_eq!(s.role_cpu_total[ROLE_COMPLETE], 1_000);
+        assert_eq!(s.role_cpu_total[ROLE_OTHER], 260, "the role is the sum of its threads, named or not");
+        s.flips += WINDOW;
+        close_window(&mut s, 6_000, &[1_500, 400, 100]);
+        assert_eq!(s.threads.iter().map(|t| t.total_us).collect::<Vec<_>>(), vec![1_100, 250, 60]);
+        assert_eq!(s.threads.iter().map(|t| t.win_us).collect::<Vec<_>>(), vec![100, 50, 0]);
     }
 }

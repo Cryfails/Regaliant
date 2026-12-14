@@ -6,6 +6,10 @@
 //! bytes (`Arena::read_texture` already gives zero bytes under a span) and the fallback name noted once per image (`fill_lines`). The read of
 //! it is not refused (owner G391, 12-10: no stop for want of a console; the value is the one a strict device gives, zero bytes decoded).
 //!
+//! A read over an unmapped page of it is the device's value: `NativeImages::dense_reach` (`images/alias/resident_reach.rs`) names the image's non-resident
+//! spans, cut to the reach (`Dense::device_ranges`), as the zero bytes it holds, the way a sparse image's unbound block is named (unit N22-KC, K7), so no reader
+//! of the image is refused `arena_gap` for them and no run or version is asked of memory the game does not hold.
+//!
 //! The game's own map and unmap calls keep it in step ([`NativeImages::dense_apply`], called with the change log's events by the feed piece
 //! prtb4feed): a layer whose bytes are now wholly unmapped is overwritten with zero bytes by `vkCmdCopyBufferToImage` from a zero buffer
 //! (a compressed colour format has no clear, and a depth plane is written by a copy as `fill` writes it); a layer that became mapped or is
@@ -377,6 +381,20 @@ impl Dense {
         let r = self.range();
         let end = r.base.saturating_add(r.len);
         events.iter().any(|e| e.start < end && r.base < e.end)
+    }
+
+    /// Whether any non-resident span the layers match now meets `[lo, hi)`: one binary search.
+    pub(in crate::gpu::native_frame::images) fn meets_spans(&self, lo: u64, hi: u64) -> bool {
+        let first = self.spans.partition_point(|span| span.1 <= lo);
+        self.spans.get(first).is_some_and(|span| span.0 < hi)
+    }
+
+    /// The guest bytes of `[lo, hi)` the image holds zero bytes under (its non-resident spans cut to the range, sorted, disjoint, touching parts
+    /// joined): the device's value for a non-resident read, `residencyNonResidentStrict` (owner G391). The one answer route C gives a read over an
+    /// unmapped page, the one a sparse image's unbound block gives (`SparseReach::Device`). Empty when no span meets the range. Cost: two binary
+    /// searches and the parts' own allocation.
+    pub(in crate::gpu::native_frame::images) fn device_ranges(&self, lo: u64, hi: u64) -> Vec<GuestRange> {
+        cut(&self.spans, lo, hi).into_iter().map(|(a, b)| GuestRange { base: a, len: b - a }).collect()
     }
 
     /// Does this write reach the resident bytes of the given cell?

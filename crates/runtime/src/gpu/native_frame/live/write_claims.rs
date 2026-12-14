@@ -243,34 +243,110 @@ pub(super) fn covered_backing(range: GuestRange, runs: &[Backing]) -> Result<(),
 pub(super) fn covered_backing_over(
     range: GuestRange, runs: &[Backing], device: &mut dyn FnMut(GuestRange) -> Result<bool, &'static str>,
 ) -> Result<(), &'static str> {
+    let mut miss = Miss::default();
+    let answer = walk_backing_over(range, runs, device, &mut miss);
+    if answer == Err("resource_missing_backing") {
+        // The refusal path only: one capped line says which reach, which gap and which runs, so a draw's refused reservation is not invisible.
+        note_uncovered(range, runs, &miss);
+    }
+    answer
+}
+
+/// Why `walk_backing_over` refused: the first span of the reach no run covers that the device did not take as its value (`None` when the refusal
+/// is not a gap: runs out of order, a run past the reach), and the check that failed.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Miss {
+    gap: Option<GuestRange>,
+    cause: &'static str,
+}
+
+/// Asks the device about one gap. A no is the refusal, with the gap named in `miss`; an error from the device (a map change to retake) is passed on.
+fn ask_gap(
+    device: &mut dyn FnMut(GuestRange) -> Result<bool, &'static str>, from: u64, to: u64, miss: &mut Miss,
+) -> Result<(), &'static str> {
+    let gap = GuestRange { base: from, len: to - from };
+    if device(gap)? {
+        Ok(())
+    } else {
+        *miss = Miss { gap: Some(gap), cause: "gap_not_the_devices_value" };
+        Err("resource_missing_backing")
+    }
+}
+
+fn walk_backing_over(
+    range: GuestRange, runs: &[Backing], device: &mut dyn FnMut(GuestRange) -> Result<bool, &'static str>, miss: &mut Miss,
+) -> Result<(), &'static str> {
     let end = checked_end(range)?;
     let mut next = range.base;
-    let generation = runs.first().ok_or("resource_missing_backing")?.mark.map;
-    let mut gap = |from: u64, to: u64| -> Result<(), &'static str> {
-        if device(GuestRange { base: from, len: to - from })? { Ok(()) } else { Err("resource_missing_backing") }
+    let Some(first) = runs.first() else {
+        *miss = Miss { gap: Some(range), cause: "no_runs" };
+        return Err("resource_missing_backing");
     };
+    let generation = first.mark.map;
     for &run in runs {
         let bytes = backing_bytes(run);
         if bytes.base < next || run.allocation == 0 || run.mark.map != generation {
+            let cause = if bytes.base < next { "run_out_of_order" } else if run.allocation == 0 { "run_without_allocation" } else { "run_of_another_map" };
+            *miss = Miss { gap: None, cause };
             return Err("resource_missing_backing");
         }
         if bytes.base > next {
             if bytes.base >= end {
+                *miss = Miss { gap: Some(GuestRange { base: next, len: end.saturating_sub(next) }), cause: "run_past_the_reach" };
                 return Err("resource_missing_backing");
             }
-            gap(next, bytes.base)?;
+            ask_gap(device, next, bytes.base, miss)?;
         }
         next = checked_end(bytes)?;
-        run.clip(bytes)?;
+        if let Err(why) = run.clip(bytes) {
+            *miss = Miss { gap: None, cause: "run_does_not_clip" };
+            return Err(why);
+        }
     }
     if next < end {
-        gap(next, end)?;
+        ask_gap(device, next, end, miss)?;
         next = end;
     }
     if next != end {
+        *miss = Miss { gap: None, cause: "run_overruns_the_reach" };
         return Err("resource_missing_backing");
     }
     Ok(())
+}
+
+/// The kinds of the first runs, for the line of a refused reservation: where each is and whether it points at the game's memory (`direct`) or at
+/// bytes the engine owns (`owned`).
+fn run_kinds(runs: &[Backing]) -> String {
+    const SHOWN: usize = 6;
+    let mut out = String::new();
+    for run in runs.iter().take(SHOWN) {
+        let (kind, bytes) = match run.storage {
+            Storage::Direct(_) => ("direct", backing_bytes(*run)),
+            Storage::Owned { .. } => ("owned", backing_bytes(*run)),
+        };
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(&format!("{kind}@{:#x}+{:#x}", bytes.base, bytes.len));
+    }
+    if runs.len() > SHOWN {
+        out.push_str(&format!(",+{} more", runs.len() - SHOWN));
+    }
+    out
+}
+
+fn uncovered_line(range: GuestRange, runs: &[Backing], miss: &Miss) -> String {
+    let gap = miss.gap.map_or_else(|| "none".to_string(), |gap| format!("{:#x}+{:#x}", gap.base, gap.len));
+    format!("NFRAME LIVE write_reservation_uncovered reach={:#x}+{:#x} first_gap={gap} cause={} runs={} kinds=[{}]",
+        range.base, range.len, miss.cause, runs.len(), run_kinds(runs))
+}
+
+/// One capped line for a write reservation the pins did not cover.
+fn note_uncovered(range: GuestRange, runs: &[Backing], miss: &Miss) {
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 16 {
+        crate::info!("{}", uncovered_line(range, runs, miss));
+    }
 }
 
 /// The parts of `reach` a claim's pins hold: the reach itself when the pins cover it (`covered_backing`), else the bytes of each pin inside it, in order
@@ -1425,6 +1501,69 @@ mod stamp_tests {
         // A map change to retake is the device's answer, passed on.
         let retake = covered_backing_over(GuestRange { base: 0x1000, len: 0x4000 }, &[owned(1, 0x3000, 0x2000)], &mut |_| Err("cpu_write_mapping_changed"));
         assert_eq!(retake, Err("cpu_write_mapping_changed"));
+    }
+
+    /// The refused walk of `covered_backing_over`, as `walk_backing_over` reports it: the first gap (or none) and the check that failed.
+    fn walked(runs: &[Backing], device: bool) -> (Result<(), &'static str>, Miss) {
+        let mut miss = Miss::default();
+        let answer = walk_backing_over(GuestRange { base: 0x1000, len: 0x4000 }, runs, &mut |_| Ok(device), &mut miss);
+        (answer, miss)
+    }
+
+    /// N22-K6: every refusal names its cause, and the first gap where it is a gap. A covered reach reports nothing. The answers are the old ones.
+    #[test]
+    fn n22k6_a_refused_reservation_names_the_first_gap_and_the_failed_check() {
+        let reach = GuestRange { base: 0x1000, len: 0x4000 };
+        let refused = Err("resource_missing_backing");
+        let miss = |gap: Option<GuestRange>, cause| Miss { gap, cause };
+        assert_eq!(walked(&[owned(1, 0x1000, 0x4000)], false), (Ok(()), Miss::default()));
+        assert_eq!(walked(&[], false), (refused, miss(Some(reach), "no_runs")));
+        // A gap at the start, between runs and at the end: the first one is named.
+        assert_eq!(walked(&[owned(1, 0x3000, 0x2000)], false), (refused, miss(Some(GuestRange { base: 0x1000, len: 0x2000 }), "gap_not_the_devices_value")));
+        assert_eq!(walked(&[owned(1, 0x1000, 0x1000), owned(1, 0x3000, 0x2000)], false),
+            (refused, miss(Some(GuestRange { base: 0x2000, len: 0x1000 }), "gap_not_the_devices_value")));
+        assert_eq!(walked(&[owned(1, 0x1000, 0x2000)], false), (refused, miss(Some(GuestRange { base: 0x3000, len: 0x2000 }), "gap_not_the_devices_value")));
+        // The device's value is no refusal and no line.
+        assert_eq!(walked(&[owned(1, 0x1000, 0x2000)], true), (Ok(()), Miss::default()));
+        // Not gaps.
+        assert_eq!(walked(&[owned(1, 0x6000, 0x1000)], true), (refused, miss(Some(reach), "run_past_the_reach")));
+        assert_eq!(walked(&[owned(1, 0x1000, 0x5000)], true), (refused, miss(None, "run_overruns_the_reach")));
+        assert_eq!(walked(&[owned(1, 0x3000, 0x2000), owned(1, 0x1000, 0x2000)], true), (refused, miss(None, "run_out_of_order")));
+        let mut none = owned(1, 0x1000, 0x4000);
+        none.allocation = 0;
+        assert_eq!(walked(&[none], true), (refused, miss(None, "run_without_allocation")));
+        assert_eq!(walked(&[owned(1, 0x1000, 0x2000), owned(2, 0x3000, 0x2000)], true), (refused, miss(None, "run_of_another_map")));
+        // A retake is passed on and is no refusal of this name.
+        let mut taken = Miss::default();
+        assert_eq!(walk_backing_over(reach, &[owned(1, 0x3000, 0x2000)], &mut |_| Err("cpu_write_mapping_changed"), &mut taken), Err("cpu_write_mapping_changed"));
+        assert_eq!(taken, Miss::default());
+    }
+
+    /// N22-K6: the line carries the reach, the first gap and the run kinds (the first six, then a count), on the refusal path only.
+    #[test]
+    fn n22k6_the_line_for_a_refused_reservation_has_the_reach_the_gap_and_the_run_kinds() {
+        let reach = GuestRange { base: 0x1000, len: 0x4000 };
+        let runs = [owned(1, 0x1000, 0x1000), owned(1, 0x3000, 0x1000)];
+        let (_, miss) = walked(&runs, false);
+        assert_eq!(uncovered_line(reach, &runs, &miss),
+            "NFRAME LIVE write_reservation_uncovered reach=0x1000+0x4000 first_gap=0x2000+0x1000 cause=gap_not_the_devices_value runs=2 \
+             kinds=[owned@0x1000+0x1000,owned@0x3000+0x1000]");
+        let many: Vec<_> = (0..8).map(|i| owned(1, 0x1000 + 0x100 * i, 0x100)).collect();
+        assert_eq!(run_kinds(&many), "owned@0x1000+0x100,owned@0x1100+0x100,owned@0x1200+0x100,owned@0x1300+0x100,owned@0x1400+0x100,owned@0x1500+0x100,+2 more");
+        assert_eq!(run_kinds(&[]), "");
+        assert!(uncovered_line(reach, &[], &Miss { gap: None, cause: "run_out_of_order" }).contains("first_gap=none cause=run_out_of_order runs=0 kinds=[]"));
+    }
+
+    /// N22-K3 at the claim: the pins of a colour write over a cell with allocation padding are the whole cell, so the reserve is covered (no
+    /// gap asked); the texel runs alone (what the pins were) leave the padding as a gap that is not the device's value and refuse, naming it.
+    #[test]
+    fn n22k3_full_cell_pins_cover_a_reach_that_texel_only_pins_leave_a_gap_in() {
+        let cell = [owned(1, 0x1000, 0x4000)];
+        assert_eq!(over(&cell, &[]), (Ok(()), Vec::new()));
+        let texels = [owned(1, 0x1000, 0x1000), owned(1, 0x3000, 0x1000)];
+        let (answer, asked) = over(&texels, &[]);
+        assert_eq!(answer, Err("resource_missing_backing"));
+        assert_eq!(asked, vec![GuestRange { base: 0x2000, len: 0x1000 }]);
     }
 
     /// The claim book: a reserve over a partly unbound reach pins the bound run when the gap is the device's value and publishes nothing for the

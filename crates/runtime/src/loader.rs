@@ -14,6 +14,12 @@ const NATIVE_TRAMPOLINE_SPACE: u64 = 0x40000;
 const PT_GNU_RELRO: u32 = 0x6474_E552;
 const PT_NOTE: u32 = 4;
 
+/// The trampoline space a module gets: the native space for the main module when the native pass is requested at boot or the draw layer is
+/// (`DS_LIVE_DRAWLAYER=1`), the small one otherwise. Module space only: mapped once, nothing per frame.
+fn trampoline_space(is_main: bool, native_pass: bool, draw_layer: bool) -> u64 {
+    if is_main && (native_pass || draw_layer) { NATIVE_TRAMPOLINE_SPACE } else { TRAMPOLINE_SPACE }
+}
+
 /// NT_GNU_BUILD_ID descriptor of a PT_NOTE segment (PS5 module fingerprint).
 fn build_id(m: &Module) -> Option<Vec<u8>> {
     for (i, ph) in m.phdrs.iter().enumerate() {
@@ -128,11 +134,13 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
     let m = Module::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let dynamic = m.dynamic().map_err(|e| format!("{}: {e}", path.display()))?;
     let image_size = m.image_span(PAGE);
-    let tramp_space = if is_main && crate::gpu::native_pass::requested_at_boot() {
-        NATIVE_TRAMPOLINE_SPACE
-    } else {
-        TRAMPOLINE_SPACE
-    };
+    // The draw layer (owner G488) hooks about 96 title sites at 691 bytes each (measured: the native pass's 183 hooks cost 126 KB), which
+    // does not fit the 59 KB the small space leaves after the title fixes. It asks for the native pass's space when it is requested.
+    let tramp_space = trampoline_space(
+        is_main,
+        crate::gpu::native_pass::requested_at_boot(),
+        crate::gpu::native_frame::drawlayer::requested(),
+    );
     let size = image_size + tramp_space;
     let base = {
         let mut st = MEM.lock();
@@ -552,5 +560,28 @@ pub fn report_patch(m: &LoadedModule, s: &PatchStats) {
     }
     for rel in s.syscalls.iter().take(20) {
         crate::info!("{}+{:#x}: syscall replaced by ud2", m.name, rel);
+    }
+}
+
+#[cfg(test)]
+mod trampoline_space_tests {
+    use super::*;
+
+    /// The draw layer's 96 hooks (691 bytes each, about 66 KB) must fit; the small space leaves 59,536 bytes after the title fixes.
+    #[test]
+    fn trampoline_space_draw_layer_gets_the_native_space() {
+        assert_eq!(trampoline_space(true, false, true), NATIVE_TRAMPOLINE_SPACE);
+        assert_eq!(trampoline_space(true, true, false), NATIVE_TRAMPOLINE_SPACE);
+        assert_eq!(trampoline_space(true, true, true), NATIVE_TRAMPOLINE_SPACE);
+        assert!(NATIVE_TRAMPOLINE_SPACE >= 96 * 691 + 6000, "96 hooks and the title fixes fit");
+        assert!(TRAMPOLINE_SPACE - 6000 < 96 * 691, "the small space is too small for them (the reason for the change)");
+    }
+
+    /// Must change nothing: with neither request, or for another module, the space is the small one.
+    #[test]
+    fn trampoline_space_unrequested_or_other_module_is_unchanged() {
+        assert_eq!(trampoline_space(true, false, false), TRAMPOLINE_SPACE);
+        assert_eq!(trampoline_space(false, true, true), TRAMPOLINE_SPACE);
+        assert_eq!(trampoline_space(false, false, false), TRAMPOLINE_SPACE);
     }
 }

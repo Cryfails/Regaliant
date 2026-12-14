@@ -3,6 +3,10 @@
 
 use super::resource::{AlternativeReason, RefusalClass, RefusalInventory};
 
+#[cfg(test)]
+#[path = "native_pc15_fixtures/readbacks.rs"]
+pub(super) mod pc15_readbacks;
+
 pub(crate) struct Inventory;
 
 impl RefusalInventory for Inventory {

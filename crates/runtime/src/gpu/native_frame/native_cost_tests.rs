@@ -25,6 +25,29 @@ fn native_v_cost_validator_stays_out_of_the_shipped_renderer() {
     }
 }
 
+#[test]
+fn native_v_pc15_verification_is_test_only() {
+    let frame = include_str!("mod.rs").replace("\r\n", "\n");
+    for (parent, source, child, path) in [
+        (
+            "native_boundary_tests",
+            include_str!("native_boundary_tests.rs"),
+            "pub(super) mod pc15_readbacks;",
+            "readbacks.rs",
+        ),
+        (
+            "native_capability_tests",
+            include_str!("native_capability_tests.rs"),
+            "mod native_pc15_fixtures;",
+            "mod.rs",
+        ),
+    ] {
+        assert!(frame.contains(&format!("#[cfg(test)]\npub(crate) mod {parent};")));
+        let fixture = format!("#[cfg(test)]\n#[path = \"native_pc15_fixtures/{path}\"]\n{child}");
+        assert!(source.replace("\r\n", "\n").contains(&fixture));
+    }
+}
+
 fn backing() -> Backing {
     Backing {
         allocation: 2,

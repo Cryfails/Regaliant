@@ -834,6 +834,7 @@ fn call_site_draw(local: &mut Local, index: usize, regs: Regs, flip: u64) -> u32
     )
     .with_extra(extra);
     local.ring.push_draw(record);
+    super::feed::pend(&record);
     record.missing
 }
 
@@ -850,5 +851,6 @@ fn draw(
         primitive, first_index, count, instances, &state,
     );
     local.ring.push_draw(record);
+    super::feed::pend(&record);
     record.missing
 }

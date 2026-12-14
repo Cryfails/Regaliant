@@ -87,6 +87,7 @@ use prtscratch::ScratchRun;
 use targets::depth_block;
 mod indexform;
 use indexform::{IndexForm, IndexRewrite};
+pub(crate) mod lookup_guard;
 
 /// Refusal names of the draw lane (stable: holes-<i>.txt is matched by them). The target names are in
 /// `targets::refusal`, the store's and the image store's are theirs.
@@ -12057,15 +12058,27 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
                 }
             }
             if binding_jobs != 0 {
-                if !program.bindless || cx.unrun.run_all() || cx.unrun.tainted_now()
-                    || binding_jobs != stage_job_count || binding_jobs != jobs.len()
-                    || tess || mesh.is_some() || program.geometry.is_some() || back.is_some()
-                    || tgt.depth.is_some() || color_suppressed
-                    || self.group.as_ref().is_none_or(|g| g.color_clears.iter().any(Option::is_some)
-                        || g.replacement_slots != 0 || !g.feedback.is_empty() || !g.storage.is_empty())
-                    || pair.vertex.writes_memory != Some(false)
-                    || pair.pixel.as_ref().is_some_and(|stage| stage.writes_memory != Some(false))
-                {
+                // The same conditions in the same order, each counted by its own name (`lookup_guard`, owner G488): the one refusal name
+                // hid which of them held. A taint a live call publishes no longer closes the path (G487: `taint_closes_lookup`).
+                let closed = lookup_guard::Inputs {
+                    not_bindless: !program.bindless,
+                    run_all: cx.unrun.run_all(),
+                    tainted: lookup_guard::taint_closes_lookup(&cx.unrun),
+                    jobs_mismatch: binding_jobs != stage_job_count || binding_jobs != jobs.len(),
+                    tess,
+                    mesh: mesh.is_some(),
+                    geometry: program.geometry.is_some(),
+                    two_faces: back.is_some(),
+                    depth_target: tgt.depth.is_some(),
+                    color_suppressed,
+                    group_state: self.group.as_ref().is_none_or(|g| g.color_clears.iter().any(Option::is_some)
+                        || g.replacement_slots != 0 || !g.feedback.is_empty() || !g.storage.is_empty()),
+                    writes_memory: pair.vertex.writes_memory != Some(false)
+                        || pair.pixel.as_ref().is_some_and(|stage| stage.writes_memory != Some(false)),
+                }
+                .first();
+                if let Some(index) = closed {
+                    lookup_guard::note(index);
                     return Err("draw_lookup_outputs_unproven");
                 }
                 let args = guarded_draw_args(issue, c.num_instances, first_instance_of(issue, pair), index_offset_of(c.regs))?;
@@ -12155,6 +12168,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         let FaultPlan { state, back, extra, fills, layers: fill_layers, acts, scratch } = self.prt_fault_variants(cx, regs, tgt, facts, pair, state, back)?;
         let split = back.is_some() || !extra.is_empty();
         if guarded.is_some() && (split || scratch.is_some() || !fills.is_empty()) {
+            lookup_guard::note(lookup_guard::SPLIT_PIECES);
             return Err("draw_lookup_outputs_unproven");
         }
         if tess {
@@ -12353,6 +12367,7 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawLane<C
         }
         if let Some(guard) = &guarded {
             if !track_writes {
+                lookup_guard::note(lookup_guard::TRACK_WRITES);
                 return Err("draw_lookup_outputs_unproven");
             }
             self.draw_writes.set_bindings(guard.proof.clone());
@@ -15707,6 +15722,17 @@ impl<C: allwhy::Census, P: PicturePolicy, W: allwhy::what_if::Policy> DrawConsum
     }
 
     fn draw(&mut self, at: &At, c: &CommandCtx<'_>, cx: &mut Ctx<'_>) -> Verdict {
+        // Owner G488 (unit FW): the title's own record of this draw, joined by the packet's address (`drawlayer::feed`). Where the stream
+        // left registers unproven and a field of the record states them, the draw is prepared from the stream with those registers
+        // written once, before anything is booked (no draw is refused and then retried). Counted by name either way (`answer`). With the
+        // draw layer off this is one relaxed load.
+        if super::drawlayer::installed()
+            && let Some(record) = super::drawlayer::feed::take(c.at, c.opcode, c.payload)
+            && let Some(regs) = super::drawlayer::answer::attempt(&record, c.regs, c.opcode)
+        {
+            let answered = with_regs(c, &regs);
+            return self.draw_with::<false, false>(at, &answered, cx, None, None, ());
+        }
         self.draw_with::<false, false>(at, c, cx, None, None, ())
     }
 
@@ -15952,6 +15978,29 @@ fn attachment_loss_second_selector_and_budgets_are_independent() {
     assert!(budget.take(1, true));
 }
 
+/// The command `c` with the register file `regs` in place of its own (every other field as it was): what a draw whose registers a
+/// draw-layer record answered is prepared from (`drawlayer::answer::attempt`).
+fn with_regs<'b>(c: &CommandCtx<'b>, regs: &'b Regs) -> CommandCtx<'b> {
+    CommandCtx {
+        queue: c.queue,
+        submit: c.submit,
+        seq: c.seq,
+        opcode: c.opcode,
+        at: c.at,
+        payload: c.payload,
+        regs,
+        index_base: c.index_base,
+        index_count: c.index_count,
+        draw_indirect_base: c.draw_indirect_base,
+        dispatch_indirect_base: c.dispatch_indirect_base,
+        bases_unknown: c.bases_unknown,
+        num_instances: c.num_instances,
+        num_instances_set: c.num_instances_set,
+        predicated: c.predicated,
+        instance_ids: c.instance_ids,
+    }
+}
+
 #[cfg(feature = "live5-timing")]
 fn name_live_not_run() -> &'static str {
     super::live::name::LIVE_DRAW_NOT_RUN
@@ -16038,3 +16087,7 @@ mod carry_tests {
         assert!(reasons.iter().any(|(kind, addr, roots)| kind == refusal::UNRUN_WRITER_READ && *addr == READ.base && roots == &[7u64]), "{reasons:?}");
     }
 }
+
+/// The command a draw-layer answer prepares a draw from (owner G488, unit FW): tests in their own file.
+#[cfg(test)]
+mod feed_ctx_tests;
